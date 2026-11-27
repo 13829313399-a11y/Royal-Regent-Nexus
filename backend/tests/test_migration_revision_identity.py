@@ -19,7 +19,14 @@ def test_unique_revisions_and_jp_follows_both_cutting_and_carton_branches():
     config = Config(str(backend / 'alembic.ini'))
     config.set_main_option('script_location', str(backend / 'alembic'))
     graph = ScriptDirectory.from_config(config)
-    assert graph.get_heads() == ['20261124_0203']
+    assert graph.get_heads() == ['20261125_0210']
+    assert graph.get_revision('20261125_0210').down_revision == '20261125_0209'
+    assert graph.get_revision('20261125_0209').down_revision == '20261125_0208'
+    assert graph.get_revision('20261125_0208').down_revision == '20261125_0207'
+    assert graph.get_revision('20261125_0207').down_revision == '20261125_0206'
+    assert graph.get_revision('20261125_0206').down_revision == '20261125_0205'
+    assert graph.get_revision('20261125_0205').down_revision == '20261125_0204'
+    assert graph.get_revision('20261125_0204').down_revision == '20261124_0203'
     assert graph.get_revision('20261124_0203').down_revision == '20261124_0202'
     assert graph.get_revision('20261124_0202').down_revision == '20261123_shipping_merge'
     assert set(graph.get_revision('20261123_shipping_merge').down_revision) == {'20261121_inj_merge', '20261114_0201'}

@@ -40,18 +40,19 @@ def test_empty_or_symlink_backups_are_rejected(tmp_path):
     with pytest.raises(RuntimeError,match='symlink'):release.inventory(source)
 
 
-def test_release_rejects_old_unknown_main_version_before_writes(tmp_path,monkeypatch):
+@pytest.mark.parametrize("revision", ["20261022_0175", "20261125_0211"])
+def test_release_rejects_unknown_main_version_before_writes(tmp_path, monkeypatch, revision):
     release=module();engine=create_engine('sqlite:///'+str(tmp_path/'main.db'))
     with engine.begin() as conn:
         conn.execute(text('CREATE TABLE alembic_version(version_num TEXT)'))
-        conn.execute(text("INSERT INTO alembic_version VALUES('20261022_0175')"))
+        conn.execute(text("INSERT INTO alembic_version VALUES(:revision)"), {"revision": revision})
     monkeypatch.setattr(release,'engine',engine)
     with pytest.raises(RuntimeError,match='verified QC-compatible revision'):release.prepare(tmp_path)
     assert not (tmp_path/'qc-before').exists()
 
 
 @pytest.mark.parametrize("revision", ["20261116_0195", "20261116_inj_retire", "20261119_0195", "20261119_0196", "20261119_0197", "20261121_inj_merge",
-                                      "20261123_shipping_merge", "20261124_0202", "20261124_0203"])
+                                      "20261123_shipping_merge", "20261124_0202", "20261124_0203", "20261125_0204", "20261125_0205", "20261125_0206", "20261125_0207"])
 def test_qc_recognizes_existing_compatible_successors(tmp_path, monkeypatch, revision):
     release = module()
     engine = create_engine("sqlite:///" + (tmp_path / "main.db").as_posix())
@@ -72,8 +73,12 @@ def test_start_requires_preparation_and_readiness_requires_collection(tmp_path,m
     assert release.readiness()=={'enabled':False,'status':'emergency-disabled'}
 
 
-@pytest.mark.parametrize("starting_revision", ["20261110_0194", "20261116_0195", "20261119_0197", "20261121_inj_merge"])
-def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, starting_revision):
+@pytest.mark.parametrize(("starting_revision", "needs_upgrade"), [
+    ("20261110_0194", True), ("20261116_0195", True), ("20261119_0197", True),
+    ("20261121_inj_merge", True), ("20261125_0208", False), ("20261125_0209", False),
+    ("20261125_0210", False),
+])
+def test_prepare_and_start_respect_installed_schema(tmp_path, monkeypatch, starting_revision, needs_upgrade):
     release = module()
     engine = create_engine('sqlite:///' + str(tmp_path / 'main.db'))
     with engine.begin() as conn:
@@ -100,7 +105,8 @@ def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, st
     monkeypatch.setattr(release.subprocess, 'run', apply_upgrade)
     assert release.prepare(backup)['revision'] == release.REVISION
     assert release.prepare(backup)['revision'] == release.REVISION
-    assert upgrades == [release.REVISION]
+    assert upgrades == ([release.REVISION] if needs_upgrade else [])
+    assert release.version() == (release.REVISION if needs_upgrade else starting_revision)
     assert list(backup.glob('main-before-*.sqlite3'))
     assert (qc_dir / 'existing').read_text() == 'previous data'
 

@@ -86,6 +86,7 @@ backend/models/image-translation/
 !/docs/business/纸箱仓与布料仓复用对照分析.md
 !/edge/three-d-printing-agent/README.md
 !/edge/uv-printing-agent/README.md
+!/docs/injection-planning/*.md
 !/docs/uv-operations/*.md
 !/docs/uv-operations/frontend-motion/*.md
 !/docs/frontend/module-transitions/*.md
@@ -195,6 +196,7 @@ outputs/opening-inventory-template-20260909/
 
 # Private task workspaces; version the lifecycle skill, not individual tasks.
 /.task-work/
+/backend/private/injection-planning/
 !/.agents/skills/task-closeout/SKILL.md
 
 # 外部项目只读参考副本（如东莞船务代码）：仅供借鉴，不进 Git、不进镜像、不参与构建。

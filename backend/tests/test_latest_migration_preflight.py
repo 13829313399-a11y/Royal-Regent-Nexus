@@ -8,7 +8,7 @@ def latest_database(base_database, tmp_path_factory):
     path = clone(base_database, tmp_path_factory.mktemp('latest-head-preflight'))
     migrate(path, '20261102_0189')
     for revision in ('20261104_0190', '20261104_0191', '20261104_0192', '20261107_0193', '20261110_0194', '20261116_0195', '20261119_0197', '20261121_inj_merge',
-                     '20261123_shipping_merge', '20261124_0202', '20261124_0203'):
+                     '20261123_shipping_merge', '20261124_0202', '20261124_0203', '20261125_0204', '20261125_0205', '20261125_0206', '20261125_0207', '20261125_0208', '20261125_0209', '20261125_0210'):
         migrate(path, revision)
         before = snapshot(path)
         migrate(path, revision)
@@ -61,7 +61,7 @@ def test_carton_process_history_upgrades_with_its_original_note(base_database, t
     assert snapshot(damaged) == before and version_snapshot(damaged) == [('20261119_0195',)]
 
     migrate(path, 'head', extra_args=reconcile)
-    assert version_snapshot(path) == [('20261124_0203',)]
+    assert version_snapshot(path) == [('20261125_0210',)]
     after = snapshot(path)
     retired_prefixes = ('injection_v3_', 'injection_schedule_', 'injection_scheduling_', 'injection_ops_')
     assert not any(name.startswith(retired_prefixes) for name in after)
@@ -71,11 +71,19 @@ def test_carton_process_history_upgrades_with_its_original_note(base_database, t
         )
     }
     assert len(retired_permissions) == 4
+    pilot_ids = {'perm-injection_planning-' + action for action in (
+        'read','master_write','settings_write','import_preview','import_confirm','template_approve','source_download',
+        'opening_correct','cost_read','cost_write', 'plan_read','plan_write','plan_publish','material_ready',
+        'execution_write','quality_confirm','report_write','report_correct','board_read','history_read','export')}
     for name, (schema, rows) in current.items():
         if name.startswith(retired_prefixes):
             continue
         if name in {'auth_permissions', 'auth_permission_metadata'}:
             rows = [row for row in rows if row[0] not in retired_permissions]
+            new_schema, after_rows = after[name]
+            assert {row[0] for row in after_rows if row[0] in pilot_ids} == pilot_ids
+            assert (new_schema, [row for row in after_rows if row[0] not in pilot_ids]) == (schema, rows), name
+            continue
         assert after[name] == (schema, rows), name
     with sqlite3.connect(path) as db:
         assert db.execute('SELECT process_note FROM carton_order_lines WHERE id=?', ('line',)).fetchone() == ('按样分段压线',)
@@ -89,7 +97,7 @@ def test_published_retirement_upgrades_with_carton_and_3d_intact(base_database, 
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO three_d_printing_retention_cursors VALUES ('huakang-a','test-printer','now','keep')")
     migrate(path, 'head')
-    assert version_snapshot(path) == [('20261124_0203',)]
+    assert version_snapshot(path) == [('20261125_0210',)]
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT event_id FROM three_d_printing_retention_cursors").fetchall() == [('keep',)]
         assert 'process_note' in {row[1] for row in db.execute("PRAGMA table_info(carton_order_lines)")}

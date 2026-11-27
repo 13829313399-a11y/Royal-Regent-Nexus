@@ -144,8 +144,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/modules/production/injection-scheduling',
     name: 'injection-scheduling',
-    component: () => import('@/views/InjectionSchedulingPlaceholderView.vue'),
-    meta: { title: '注塑排产中枢', requiresAuth: true },
+    component: () => import('@/views/InjectionPlanningWorkspace.vue'),
+    meta: { title: '注塑排产中枢', fullPage: true, requiresAuth: true },
   },
   {
     path: '/modules/production/customer-order-inbox',
@@ -767,7 +767,9 @@ router.beforeEach(async (to, from) => {
   if (navigationVersion !== latestNavigationVersion) return false
   // QC's same-origin frame owns drafts. Check before the global factory context
   // changes, including query-only navigation and leaving the full-page host.
-  if (from.meta.qcFactoryWorkspace && to.fullPath !== from.fullPath
+  const changingPlanningFactory = from.name === 'injection-scheduling' && to.name === from.name
+    && to.query.factory !== from.query.factory
+  if ((from.meta.qcFactoryWorkspace || changingPlanningFactory) && to.fullPath !== from.fullPath
       && to.meta.requiresAuth !== false && to.name !== 'forbidden'
       && !canChangeFactory()) return false
   routeLoadingStartedAt = window.performance.now()
