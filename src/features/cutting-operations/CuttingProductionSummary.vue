@@ -3,12 +3,13 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { reportingApi, type ProductionView } from './reportingApi'
 import { errorMessage } from './api'
 import { cuttingDestination } from './location'
-const props=defineProps<{lineId:string;asOf?:string;compact?:boolean}>()
+const props=defineProps<{lineId:string;asOf?:string;month?:string;taskDay?:string;compact?:boolean}>()
 const data=ref<ProductionView|null>(null),error=ref('')
 const reportDestination = computed(() => {
-  const target = cuttingDestination(props.lineId, '', 'reporting')
-  const day = data.value?.as_of
-  return { ...target, query: { ...target.query, ...(day ? { day } : {}) } }
+  const target = cuttingDestination(props.lineId, props.month ?? '', 'reporting')
+  const day = data.value?.as_of ?? props.asOf
+  return { ...target, query: { ...target.query, ...(day ? { day } : {}),
+    ...(props.taskDay ? { task_day: props.taskDay } : {}) } }
 })
 let generation=0,alive=true
 watch(()=>[props.lineId,props.asOf] as const,async ([id,day])=>{

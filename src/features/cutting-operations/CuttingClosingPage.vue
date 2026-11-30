@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, useId, watch } from 'vue'
 import { routeLocationKey, routerKey, type LocationQueryRaw } from 'vue-router'
-import { closingPresentationKey, closingReportTabs, readClosingReportTab, type ClosingReadLocation, type ClosingReportTab } from './closingPresentation'
+import { closingCostQueryKey, closingPresentationKey, closingReportTabs, readClosingReportTab, type ClosingReadLocation, type ClosingReportTab } from './closingPresentation'
 import PageHeader from '@/components/common/PageHeader.vue'
 import SectionPanel from '@/components/common/SectionPanel.vue'
 import { Button } from '@/components/ui/button'
@@ -55,6 +55,7 @@ const presentationPaths=new Set<string>()
 let restoringLocation=true
 const appliedOverviewMonth=ref<string>()
 provide(closingPresentationKey,path=>presentationPaths.has(path))
+provide(closingCostQueryKey,persistQuery)
 async function persistOverviewLocation(){
   if(!router||!route||restoringLocation)return
   const simple=['overview','exports'].includes(closingView.value)

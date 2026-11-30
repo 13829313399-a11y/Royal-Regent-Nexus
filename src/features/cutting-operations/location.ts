@@ -4,7 +4,8 @@ import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 
 export type FocusKind = 'task' | 'issue' | 'report' | 'usage' | 'warehouse' | 'cost_event'
 export type ReportingView = 'tasks' | 'records' | 'parts' | 'external' | 'handover'
-export interface CuttingLocation { lineId: string; month?: string; day?: string; taskDay?: string; kind?: FocusKind; id?: string; costView?: 'history'|'allocation'; reportingView?: ReportingView }
+export type CostSubview = 'orders'|'issues'|'allocation'|'pending'|'history'
+export interface CuttingLocation { lineId: string; month?: string; day?: string; taskDay?: string; kind?: FocusKind; id?: string; costView?: CostSubview; reportingView?: ReportingView }
 const kinds: FocusKind[] = ['task', 'issue', 'report', 'usage', 'warehouse', 'cost_event']
 const scalar = (value: unknown) => typeof value === 'string' && value.length <= 200 && !/[\x00-\x1f]/.test(value) ? value : ''
 export function cuttingQueryDay(value: unknown) {
@@ -32,7 +33,7 @@ export function readCuttingLocation(query: LocationQuery): CuttingLocation | und
   const kind = scalar(query.focus_kind) as FocusKind, id = scalar(query.focus_id)
   const month = typeof query.month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(query.month) ? query.month : undefined
   const day=cuttingQueryDay(query.day), taskDay=cuttingQueryDay(query.task_day)
-  const costView=query.cost_view==='history'||query.cost_view==='allocation'?query.cost_view:undefined
+  const costView=typeof query.cost_view==='string'&&['orders','issues','allocation','pending','history'].includes(query.cost_view)?query.cost_view as CostSubview:undefined
   const view = query.reporting_view
   const reportingView = view === 'tasks' || view === 'records' || view === 'parts' || view === 'external' || view === 'handover' ? view : undefined
   return { lineId, month, ...(day?{day}:{}), ...(taskDay?{taskDay}:{}), ...(costView?{costView}:{}), ...(reportingView?{reportingView}:{}), ...(kinds.includes(kind) && id ? { kind, id } : {}) }
