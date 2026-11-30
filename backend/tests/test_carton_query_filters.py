@@ -44,6 +44,13 @@ def test_supplier_activity_queries_old_history_and_never_internal_or_wrong_entit
             db.add(event("WRONG-ENTITY", entity_type="supplier_shipment", created_at="2026-09-01T12:00:00"))
             db.add(event("INTERNAL-ONLY", event_type="FEEDBACK_CREATED", created_at="2026-09-01T12:00:00"))
             db.add(event("COMBINED-PURCHASE", event_type="PURCHASE_ORDER_BATCH_ISSUED", entity_type="carton_purchase_order_batch", created_at="2026-09-01T12:00:00"))
+            audited_actions = {
+                "NEW_ORDER_IMPORTED": "导入新订单",
+                "WAREHOUSE_BATCH_RECEIVED": "按送货单批量收料",
+                "SUPPLIER_RUSH_ACKNOWLEDGED": "供应商确认收到催货",
+            }
+            for code in audited_actions:
+                db.add(event(code, event_type=code))
             db.add(event("CLOSING", event_type="CLOSING_GENERATED", entity_type="carton_closing_period", created_at="2026-09-01T12:00:00"))
             db.commit()
         supplier_login(client)
@@ -59,6 +66,10 @@ def test_supplier_activity_queries_old_history_and_never_internal_or_wrong_entit
         audit = client.get("/api/carton-procurement/audit-events", params={"factory_id": "huaxing", "date_from": "2026-09-01", "date_to": "2026-09-01", "search": "员工问题", "limit": 1}).json()
         assert audit["total"] == 1 and audit["items"][0]["id"] == "INTERNAL-ONLY"
         assert "SUPPLIER_PAPER_ACCEPTED" in audit["event_types"]
+        for code, label in audited_actions.items():
+            assert audit["event_types"][code] == label
+            matching = client.get("/api/carton-procurement/audit-events", params={"factory_id": "huaxing", "search": label}).json()
+            assert [row["event_type"] for row in matching["items"]] == [code]
         for label, key in [("合并采购单", "COMBINED-PURCHASE"), ("月结草稿", "CLOSING")]:
             result = client.get("/api/carton-procurement/audit-events", params={"factory_id": "huaxing", "search": label}).json()
             assert result["total"] == 1 and result["items"][0]["id"] == key

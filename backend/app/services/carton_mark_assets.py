@@ -53,6 +53,15 @@ def identity(value):
     return " ".join(unicodedata.normalize("NFKC", value).strip().split()).casefold()
 
 
+def target_kind(order):
+    # The mark library's public name for a workshop miscellaneous order is MISC.
+    return "MISC" if order.order_kind == "WORKSHOP_MISC" else order.order_kind
+
+
+def purchase_target(row):
+    return row["kind"] == "REGULAR" or row.get("main_order") is True
+
+
 def available_orders(db, factory):
     return list(db.scalars(select(CartonOrder).where(
         CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None),
@@ -102,14 +111,18 @@ def recognize_asset(file_name, content, known_contracts):
     if kind == "image":
         # Photo contents and EXIF never provide order identity. Known, complete
         # contract tokens may appear beside Chinese labels or underscore separators.
+        lower_stem = stem.lower()
+        ascii_stem = stem.isascii()
         for contract in known_contracts:
+            if ascii_stem and contract.isascii() and contract.lower() not in lower_stem:
+                continue
             if len(contract) >= 5 and re.search(r"(?<![A-Za-z0-9./-])" + re.escape(contract) + r"(?![A-Za-z0-9./-])", stem, re.I):
                 sources.setdefault(identity(contract), (contract, "filename"))
     for candidate in re.findall(r"(?:合同(?:编号|号)?|CONTRACT\s*(?:NO\.?|NUMBER|#)?)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9._/-]{3,127})", text, flags=re.I):
         sources[identity(candidate)] = (candidate, "document")
     normalized_text = unicodedata.normalize("NFKC", text)
     for contract in known_contracts:
-        if len(contract) < 5:
+        if len(contract) < 5 or contract not in normalized_text:
             continue
         if re.search(r"(?<![\w./-])" + re.escape(contract) + r"(?![\w./-])", normalized_text, re.I):
             sources.setdefault(identity(contract), (contract, "order_contract"))
@@ -135,7 +148,9 @@ def matching_asset_orders(asset, orders):
         identifiers = {link.order_id for link in asset.order_bindings}
         # An empty/deleted explicit selection never falls back to a contract match.
         return [order for order in orders if order.id in identifiers]
-    matches = [o for o in orders if identity(o.contract_no) == identity(asset.contract_number)] if asset.contract_number else []
+    matches = [order for order in orders if
+        (getattr(order, "order_kind", "REGULAR") == "REGULAR" or order.id == asset.bound_order_id)
+        and identity(order.contract_no) == identity(asset.contract_number)] if asset.contract_number else []
     if asset.recognition_source == "manual_order" or asset.bound_order_id:
         matches = [o for o in matches if o.id == asset.bound_order_id]
     return matches
@@ -207,18 +222,20 @@ def audit(db, user, asset, event, detail):
 def save_asset(db, user, factory, content, recognition, options=None):
     from app.services import carton_mark_asset_workflow as lifecycle
     from app.schemas.carton_mark import CartonMarkAssetUploadOptions
-    from app.services.carton_procurement import _lock_receipt_factory
     from app.services.carton_mark_sharing import internal_actor
     user = internal_actor(db, user, factory)
     options = options or CartonMarkAssetUploadOptions()
     sha = hashlib.sha256(content).hexdigest()
     from app.services import carton_mark_associations as associations
+    metadata = options.model_dump(mode='json')
     request_id, saved = associations.request_event(db, user, factory, options.request_id, 'UPLOAD',
-        {'sha256': sha, 'recognition': recognition, 'options': options.model_dump(mode='json')})
+        {'sha256': sha, 'name': recognition['file_name'], 'options': metadata},
+        legacy_data={'sha256': sha, 'recognition': recognition, 'options': metadata})
     if saved and 'result' in saved:
         previous = active_asset(db, factory, saved['result']['asset_id'])
         from app.services.carton_mark_sharing import ensure_asset_access
         ensure_asset_access(db, user, previous, write=True)
+        db.rollback()
         return asset_out(previous, available_orders(db, factory)), 'duplicate'
     timestamp = _now_text()
     asset = CartonMarkAsset(id=f"CMA-{uuid4().hex}", factory_id=factory,
@@ -231,6 +248,11 @@ def save_asset(db, user, factory, content, recognition, options=None):
         created_at=timestamp, updated_at=timestamp, revision=1, is_archived=False)
     from app.services import carton_asset_access as ownership
     parent=active_asset(db,factory,options.previous_asset_id) if options.previous_asset_id else None
+    if parent and not parent.owner_department:
+        from app.services.carton_asset_context import legacy_write_access
+        if options.owner_department in ownership.WAREHOUSE_DEPARTMENTS:
+            raise HTTPException(409, '历史原件只读，请上传独立新版资料')
+        legacy_write_access(user, parent)
     if ownership.enabled() and parent:
         ownership.ensure(db,user,parent,write=True)
         if options.owner_department and options.owner_department!=parent.owner_department:

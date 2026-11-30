@@ -144,7 +144,7 @@ describe('useNotificationCenter', () => {
     const { center } = mountCenter(); await flushPromises()
     const item = center().items.value.find(row => row.id === 'PRICE')!
     expect(item.categoryLabel).toBe('供应商价格更新')
-    expect(item.route).toContain('factory=huaxing&tab=closing')
+    expect(item.route).toContain('factory=huaxing&tab=receipts&price_correction=CPR-1')
     expect(item.isPending).toBe(false); expect(item.isUnread).toBe(true)
   })
   it.each(['INTERNAL', 'SUPPLIER'])('routes %s special request notices to the exact request work panel', async audience => {

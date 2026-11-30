@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { CartonCustomerResponse } from '@/api/cartonProcurement'
-const props = defineProps<{ modelValue: string; searchText?: string; customers: CartonCustomerResponse[]; knownCustomers?: CartonCustomerResponse[]; canCreate: boolean; disabled?: boolean }>()
+const props = defineProps<{ modelValue: string; searchText?: string; customers: CartonCustomerResponse[]; knownCustomers?: CartonCustomerResponse[]; canCreate: boolean; disabled?: boolean; optional?: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [string]; 'update:searchText': [string]; create: [string]; refresh: [] }>()
 const query = ref(props.searchText ?? ''), open = ref(false), composing = ref(false), root = ref<HTMLElement>()
 watch(() => props.searchText, value => { if (value !== undefined && value !== query.value) query.value = value })
@@ -59,7 +59,7 @@ function leave(event: FocusEvent) {
 <template>
   <div ref="root" class="self-start space-y-1.5" @focusout="leave" @keydown.esc.stop="open = false">
     <div class="relative">
-    <label class="block space-y-1.5"><span class="text-[11px] font-bold text-slate-600">客户 *</span><input :value="query" aria-label="订单客户" autocomplete="off" :disabled="disabled" placeholder="输入客户名称或编号，回车或离开后关联" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50" @input="input" @keydown.enter="confirmByEnter" @compositionstart="composing = true" @compositionend="compositionEnd" @focus="open = true; emit('refresh')"></label>
+    <label class="block space-y-1.5"><span class="text-[11px] font-bold text-slate-600">{{ optional ? '客户（选填）' : '客户 *' }}</span><input :value="query" aria-label="订单客户" autocomplete="off" :disabled="disabled" placeholder="输入客户名称或编号，回车或离开后关联" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50" @input="input" @keydown.enter="confirmByEnter" @compositionstart="composing = true" @compositionend="compositionEnd" @focus="open = true; emit('refresh')"></label>
     <div v-if="open && !disabled" class="absolute left-0 top-full z-40 max-h-64 w-full overflow-auto rounded-lg border border-teal-200 bg-white p-1.5 shadow-lg" aria-label="客户候选">
       <button v-for="row in matches" :key="row.id" type="button" :aria-label="`选择客户 ${row.customer_name}`" class="block w-full rounded-md p-2 text-left text-xs hover:bg-teal-50 focus:bg-teal-50" @click="choose(row.customer_code)">{{ row.customer_name }}<span v-if="row.business_customer_code" class="ml-2 inline-flex rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] text-teal-700">来自业务</span><span v-if="duplicateNames.has(normalize(row.customer_name))" class="ml-2 text-[10px] text-slate-500">{{ row.customer_code }}</span></button>
       <p v-if="!matches.length" class="p-2 text-xs text-slate-500">没有匹配的启用客户。</p>

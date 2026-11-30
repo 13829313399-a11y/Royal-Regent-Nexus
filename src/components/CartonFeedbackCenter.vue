@@ -5,6 +5,7 @@ import { Camera, MessageSquare, Paperclip, RefreshCw, X } from '@lucide/vue'
 import { cartonFeedbackApi, type FeedbackDetail, type FeedbackState, type FeedbackWorkspace, type UpdateAudience } from '@/api/cartonFeedback'
 import { getApiErrorMessage } from '@/lib/http'
 import { captureFeedbackScreenshot } from '@/lib/feedbackScreenshot'
+import CartonFilterBar from '@/components/CartonFilterBar.vue'
 import FeedbackScreenshotAnnotator from '@/components/FeedbackScreenshotAnnotator.vue'
 
 const props = defineProps<{ factoryId: string; factoryName: string; viewerKey?: string; supplier?: boolean; supplierFactories?: { id: string; name: string }[] }>()
@@ -26,7 +27,7 @@ const updateTitle = ref(''), updateBody = ref('')
 const search = ref(''), status = ref(''), from = ref(''), to = ref(''), sort = ref('DESC'), page = ref(1)
 const queryTotal = computed(() => tab.value === 'updates' ? (data.value.updates_total ?? data.value.updates.length) : (data.value.total ?? data.value.feedbacks.length))
 let queryTimer: ReturnType<typeof setTimeout> | undefined
-function clearQueries() { search.value = ''; status.value = ''; from.value = ''; to.value = '' }
+function clearQueries() { sort.value = 'DESC'; page.value = 1; search.value = ''; status.value = ''; from.value = ''; to.value = '' }
 watch([search, status, from, to, sort, updateAudience], () => {
   page.value = 1; clearDetail(); data.value.feedbacks = []; data.value.updates = []
   listSequence++; if (queryTimer) clearTimeout(queryTimer)
@@ -182,12 +183,15 @@ defineExpose({ openFeedback: () => show('compose') })
         <p v-if="error" role="alert" class="mb-4 whitespace-pre-wrap rounded-lg bg-red-50 p-3 text-sm text-red-700">{{ error }}</p>
         <p v-if="success" role="status" class="mb-4 rounded-lg bg-teal-50 p-3 text-sm text-teal-800">{{ success }}</p>
         <p v-if="loading" role="status" class="mb-3 text-sm text-slate-500">正在读取反馈与更新说明…</p>
-        <div v-if="tab !== 'compose'" class="mb-4 flex flex-wrap items-end gap-2 rounded-lg bg-slate-50 p-3 text-xs" aria-label="反馈与更新查询">
+        <CartonFilterBar v-if="tab !== 'compose'" label="反馈与更新查询" class="mb-4" :active-more="[from, to, sort !== 'DESC']">
           <label class="min-w-44 flex-1">关键字<input v-model="search" :disabled="busy" aria-label="反馈更新关键字" placeholder="标题 / 内容 / 提交人" class="mt-1 h-9 w-full rounded-lg border px-3"></label>
           <label v-if="tab !== 'updates'">状态<select v-model="status" :disabled="busy" aria-label="反馈状态筛选" class="mt-1 block h-9 rounded-lg border px-2"><option value="">全部状态</option><option v-for="(name, state) in states" :key="state" :value="state">{{ name }}</option></select></label>
-          <label>{{ tab === 'updates' ? '发布日期从' : '提交日期从' }}<input v-model="from" :disabled="busy" type="date" aria-label="反馈更新起始日期" class="mt-1 block h-9 rounded-lg border px-2"></label><label>至<input v-model="to" :disabled="busy" type="date" aria-label="反馈更新结束日期" class="mt-1 block h-9 rounded-lg border px-2"></label>
-          <select v-model="sort" :disabled="busy" aria-label="反馈更新排序" class="h-9 rounded-lg border px-2"><option value="DESC">最近更新优先</option><option value="ASC">最早更新优先</option></select><button type="button" :disabled="busy" class="h-9 rounded-lg border px-3" @click="clearQueries">清除筛选</button><button type="button" :disabled="busy" class="h-9 rounded-lg border px-3" @click="sort = 'DESC'">恢复默认排序</button>
-        </div>
+          <template #more>
+            <label>{{ tab === 'updates' ? '发布日期从' : '提交日期从' }}<input v-model="from" :disabled="busy" type="date" aria-label="反馈更新起始日期" class="mt-1 block h-9 rounded-lg border px-2"></label><label>至<input v-model="to" :disabled="busy" type="date" aria-label="反馈更新结束日期" class="mt-1 block h-9 rounded-lg border px-2"></label>
+          <label>排序<select v-model="sort" :disabled="busy" aria-label="反馈更新排序" class="h-9 rounded-lg border px-2"><option value="DESC">最近更新优先</option><option value="ASC">最早更新优先</option></select></label>
+          </template>
+          <template #actions><button type="button" :disabled="busy" @click="clearQueries">清空筛选</button></template>
+        </CartonFilterBar>
         <form v-if="tab === 'compose'" class="space-y-4" @submit.prevent="submit">
           <label class="block text-sm font-semibold">问题标题<input v-model="title" required maxlength="120" :disabled="busy" placeholder="例如：订单页面的数量显示不正确" class="mt-2 block w-full rounded-lg border p-2.5 font-normal"></label>
           <label class="block text-sm font-semibold">问题说明<textarea v-model="description" required maxlength="4000" rows="4" :disabled="busy" placeholder="请说明操作步骤、出现的问题，以及你希望的结果。" class="mt-2 block w-full resize-y rounded-lg border p-2.5 font-normal" /></label>

@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Blob as NodeBlob } from 'node:buffer'
 import { reactive } from 'vue'
@@ -16,13 +16,19 @@ import type { SupplierChangeTask } from '@/api/cartonSupplierChanges'
 import type { MaterialCorrection } from '@/api/cartonMaterialCorrection'
 import CartonSupplierChangeTasks from '@/components/CartonSupplierChangeTasks.vue'
 import CartonPriceReviews from '@/components/CartonPriceReviews.vue'
-import type { CartonPriceReview } from '@/api/cartonPriceReviews'
+import { correctionRow, correctionWorkspace } from '@/components/__tests__/cartonPriceCorrectionsFixture'
+import { quickAsset } from '@/components/__tests__/cartonQuickAssetFixtures'
+import type { CartonDocumentContext } from '@/api/cartonQuickAssets'
+const quick = vi.hoisted(() => ({ list: vi.fn(), document: vi.fn(), sources: vi.fn() }))
+vi.mock('@/api/cartonQuickAssets', async original => ({ ...await original<typeof import('@/api/cartonQuickAssets')>(), cartonQuickAssetsApi: quick }))
 const changesApi = vi.hoisted(() => ({ list: vi.fn(), respond: vi.fn() }))
 vi.mock('@/api/cartonSupplierChanges', () => ({ cartonSupplierChangesApi: changesApi }))
 const specialApi = vi.hoisted(() => ({ factories: vi.fn(), list: vi.fn(), detail: vi.fn() }))
 vi.mock('@/api/cartonSpecialRequests', () => ({ cartonSpecialRequestsApi: specialApi }))
 const unifiedApi = vi.hoisted(() => ({ list: vi.fn(), receive: vi.fn(), dispatch: vi.fn() }))
 vi.mock('@/api/cartonUnifiedDeliveries', async importOriginal => ({ ...await importOriginal<typeof import('@/api/cartonUnifiedDeliveries')>(), cartonUnifiedDeliveriesApi: unifiedApi }))
+const unifiedPrice = vi.hoisted(() => ({ workspace: vi.fn(), detail: vi.fn(), act: vi.fn(), preview: vi.fn() }))
+vi.mock('@/api/cartonPriceCorrections', () => ({ cartonPriceCorrectionsApi: unifiedPrice, pendingPriceCorrection: () => null }))
 const priceApi = vi.hoisted(() => ({ list: vi.fn(), propose: vi.fn(), decide: vi.fn() }))
 vi.mock('@/api/cartonPriceReviews', () => ({ cartonPriceReviewsApi: priceApi }))
 const api = vi.hoisted(() => ({ acknowledgeRush: vi.fn(), acknowledgeCancellation: vi.fn(), changeNonArrival: vi.fn(), memberships: vi.fn(), workspace: vi.fn(), accept: vi.fn(), acceptBatch: vi.fn(), ship: vi.fn(), previewDeliveryImport: vi.fn(), confirmDeliveryImport: vi.fn(), receiptOptions: vi.fn(), linkReceipt: vi.fn(), receive: vi.fn(), linkSampleReceipt: vi.fn(), linkShipmentLine: vi.fn(), members: vi.fn(), member: vi.fn(), upload: vi.fn(), download: vi.fn(), markAssets: vi.fn(), markUploadOrders: vi.fn(), uploadMarkAssets: vi.fn(), markChecks: vi.fn(), createMarkCheck: vi.fn(), downloadMarkCheck: vi.fn(), previewMarkCheckUrl: vi.fn(), downloadMarkAsset: vi.fn(), previewMarkAssetUrl: vi.fn(), markTemplates: vi.fn(), downloadMarkDocument: vi.fn(), previewMarkPdfUrl: vi.fn(), documents: vi.fn(), activity: vi.fn(), activityPage: vi.fn(), exportDocuments: vi.fn(), exportOrderImport: vi.fn() }))
@@ -84,16 +90,28 @@ it('sorts and filters by the same earliest outstanding accepted promise', async 
   } finally { wrapper.unmount() }
 })
 
-it('confirms the rush version displayed on the supplier row', async () => {
+it('shows both rush states under order status and confirms the displayed rush version', async () => {
   const data = fixture()
   data.orders[0] = { ...data.orders[0]!, rush: true, rush_version: 'b'.repeat(64), rush_reason: '客户催货' }
   api.workspace.mockResolvedValue(data)
-  api.acknowledgeRush.mockResolvedValue({})
+  api.acknowledgeRush.mockImplementationOnce(async () => {
+    api.workspace.mockResolvedValue({ ...data, orders: [{ ...data.orders[0]!, rush_acknowledged: true }] })
+    return {}
+  })
   const wrapper = mount(CartonSupplierView, options); await flushPromises()
   try {
-    await wrapper.findAll('button').find(button => button.text() === '确认收到催货')!.trigger('click')
+    const row = () => wrapper.get('[data-testid="supplier-regular-order-row"]')
+    const rush = () => row().get('[data-label="订单状态"] [title="客户催货"]')
+    const actions = () => row().get('[data-label="操作"]')
+
+    expect(rush().text()).toBe('急单 · 待确认')
+    expect(actions().findAll('button').map(button => button.text())).toEqual(['确认收到催货', '更新承诺交期', '明细'])
+    await actions().findAll('button').find(button => button.text() === '确认收到催货')!.trigger('click')
     await flushPromises()
     expect(api.acknowledgeRush).toHaveBeenCalledWith(expect.objectContaining({ id: 'ORDER-A', rush_version: 'b'.repeat(64) }), 'huaxing')
+    expect(rush().text()).toBe('急单 · 已收到')
+    expect(actions().findAll('button').map(button => button.text())).toEqual(['更新承诺交期', '明细'])
+    expect(actions().text()).not.toContain('急单')
   } finally { wrapper.unmount() }
 })
 
@@ -134,7 +152,7 @@ describe('supplier order carton-mark access', () => {
     const other = mark('other-order', { orders: [{ ...pdf.orders[0]!, id: 'ORDER-B' }] })
     const obsolete = mark('old-issue', { orders: [{ ...pdf.orders[0]!, issue_id: 'OLD' }] })
     api.markAssets.mockResolvedValue([pdf, excel, other, obsolete])
-    api.downloadMarkAsset.mockRejectedValueOnce(new Error('请稍后重试'))
+    quick.sources.mockResolvedValue([pdf, excel, other, obsolete]); quick.document.mockRejectedValueOnce(new Error('请稍后重试'))
     const wrapper = mount(CartonSupplierView, options); await flushPromises()
     expect(wrapper.get('thead').text()).toContain('箱唛资料')
     expect(badge(wrapper).text()).toBe('资料2份')
@@ -150,10 +168,10 @@ describe('supplier order carton-mark access', () => {
     expect(files.text()).toContain('source.xlsx')
     expect(files.text()).not.toContain('other-order.pdf')
     expect(files.text()).not.toContain('old-issue.pdf')
-    expect(files.get('[aria-label="预览 print.pdf"]').attributes('href')).toBe('/api/preview.pdf')
+    expect(decodeURIComponent(files.get('[aria-label="预览 print.pdf"]').attributes('href')!)).toContain('ISSUE-A')
     expect(files.find('[aria-label="预览 source.xlsx"]').exists()).toBe(false)
     await files.get('[aria-label="下载 print.pdf"]').trigger('click'); await flushPromises()
-    expect(api.downloadMarkAsset).toHaveBeenCalledWith('print', 'huaxing', expect.any(AbortSignal))
+    expect(quick.document).toHaveBeenCalledWith('huaxing', 'print', true, expect.any(AbortSignal), { source: 'MAIN', kind: 'REGULAR', id: 'ORDER-A', issue_id: 'ISSUE-A' })
     expect(files.get('[role="alert"]').text()).toContain('请稍后重试')
     await wrapper.get('[aria-label="关闭供应商订单明细"]').trigger('click')
     await detail.trigger('click'); await flushPromises()
@@ -173,6 +191,7 @@ describe('supplier order carton-mark access', () => {
     api.markAssets.mockImplementation(async factory => factory === 'huaxing'
       ? [mark('history', { workflow: { status: 'HISTORY', version: 1 } as SupplierMarkAsset['workflow'] })]
       : [mark('other-factory'), mark('old-version', { orders: [{ ...mark('x').orders[0]!, id: 'ORDER-B', issue_id: 'OLD' }] })])
+    quick.sources.mockResolvedValue([mark('history', { workflow: { status: 'HISTORY', version: 1 } as SupplierMarkAsset['workflow'] })])
     const wrapper = mount(CartonSupplierView, options); await flushPromises()
     expect(badge(wrapper).text()).toBe('历史 1 份')
     expect(badge(wrapper, 'ORDER-B').text()).toBe('暂无资料')
@@ -180,8 +199,8 @@ describe('supplier order carton-mark access', () => {
     expect(badge(wrapper, 'ORDER-B').attributes('aria-haspopup')).toBe('dialog')
     await badge(wrapper).trigger('click'); await flushPromises()
     const files = wrapper.get('[data-testid="supplier-order-marks"]')
-    expect(files.find('[aria-label="下载 history.pdf"]').exists()).toBe(false)
-    await files.findAll('button').find(button => button.text().includes('历史版本'))!.trigger('click')
+    expect(files.text()).toContain('历史只读原件')
+    expect(quick.list).toHaveBeenCalledWith('huaxing', 'supplier', expect.any(AbortSignal), expect.objectContaining({ id: 'ORDER-A', issue_id: 'ISSUE-A' }))
     expect(files.find('[aria-label="下载 history.pdf"]').exists()).toBe(true)
     wrapper.unmount()
   })
@@ -284,15 +303,15 @@ describe('supplier workspace shared header search', () => {
     wrapper.unmount()
   })
 
-  it('clears shipment keywords and local filters without changing the selected sort', async () => {
+  it('clears shipment keywords and local filters and restores the default sort', async () => {
     const wrapper = mount(CartonSupplierView, options); await flushPromises()
     await tab(wrapper, '发货与仓库反馈')
     await keyword(wrapper).setValue('UNMATCHED')
     await wrapper.get('[aria-label="送货单排序"]').setValue('ASC')
     expect(wrapper.text()).toContain('暂无符合条件的发货单')
-    await wrapper.findAll('button').find(button => button.text() === '清除筛选')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
     expect(keyword(wrapper).element.value).toBe('')
-    expect(wrapper.get<HTMLSelectElement>('[aria-label="送货单排序"]').element.value).toBe('ASC')
+    expect(wrapper.get<HTMLSelectElement>('[aria-label="送货单排序"]').element.value).toBe('DESC')
     expect(wrapper.text()).toContain('DN-A')
     expect(api.confirmDeliveryImport).not.toHaveBeenCalled()
     wrapper.unmount()
@@ -320,7 +339,7 @@ describe('supplier workspace shared header search', () => {
       await keyword(wrapper).setValue('DN-A')
       await vi.advanceTimersByTimeAsync(200); await flushPromises()
       expect(api.activityPage).toHaveBeenLastCalledWith(expect.objectContaining({ search: 'DN-A', offset: 0, limit: 50 }))
-      await wrapper.findAll('button').find(button => button.text() === '清除筛选')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
       expect(keyword(wrapper).element.value).toBe('')
       await vi.advanceTimersByTimeAsync(200); await flushPromises()
       expect(api.activityPage).toHaveBeenLastCalledWith(expect.objectContaining({ search: '', offset: 0 }))
@@ -419,23 +438,21 @@ it('shows the shared monthly summary in the supplier portal without a standalone
   } finally { w.unmount(); routeState.query.settlement_view = undefined }
 })
 it('opens supplier payable receipts with the authorized factory list and an independent keyword', async () => {
-  routeState.query.settlement_view = undefined
+  routeState.query.settlement_view = 'payables'
   const w = mount(CartonSupplierView, { global: { stubs: { ...guideOptions.global.stubs, CartonSupplierReturns: true, CartonSupplierChangeTasks: true, CartonPayables: true } } }); await flushPromises()
   try {
-    await w.findAll('button').find(row => row.text() === '月结对账')!.trigger('click'); await flushPromises()
-    await w.findAll('button').find(row => row.text() === '应付与收款')!.trigger('click'); await flushPromises()
+    expect(w.get('[aria-label="供应商月结子页面"]').text()).not.toContain('往来记账')
     const panel = w.findComponent({ name: 'CartonPayables' })
     expect(panel.props('internal')).toBe(false); expect(panel.props('factories')).toMatchObject([{ factory_id: 'huaxing' }])
-    expect(router.replace).toHaveBeenCalledWith({ query: expect.objectContaining({ settlement_view: 'payables' }) })
     await w.get('[aria-label="顶部搜索"]').setValue('BANK-RECEIVED1'); expect(panel.props('search')).toBe('BANK-RECEIVED1')
-    await w.findAll('button').find(row => row.text() === '本月对账')!.trigger('click'); await flushPromises()
+    await w.findAll('button').find(row => row.text() === '返回本月对账')!.trigger('click'); await flushPromises()
     expect(w.findComponent({ name: 'CartonSettlementOverview' }).props('search')).toBe('')
   } finally { w.unmount(); routeState.query.settlement_view = undefined }
 })
 it('discovers return collaboration from supplier todos and keeps the return search separate from monthly review', async () => {
   const wrapper = mount(CartonSupplierView, { global: { stubs: { ...guideOptions.global.stubs, CartonSupplierReturns: true, CartonSupplierChangeTasks: true } } }); await flushPromises()
   await wrapper.findAll('button').find(item => item.text() === '查看退货签收与退款待办 →')!.trigger('click'); await flushPromises()
-  expect(wrapper.get('[aria-label="供应商月结子页面"]').text()).toContain('退货签收与退款')
+  expect(wrapper.get('[aria-label="供应商月结子页面"]').text()).toContain('退货核对')
   const panel = wrapper.findComponent({ name: 'CartonSupplierReturns' })
   expect(panel.exists()).toBe(true); expect(panel.props('factories')).toMatchObject([{ factory_id: 'huaxing' }])
   expect(router.replace).toHaveBeenCalledWith({ query: expect.objectContaining({ settlement_view: 'returns' }) })
@@ -447,6 +464,17 @@ it('discovers return collaboration from supplier todos and keeps the return sear
 })
 beforeEach(() => { routeState.query.shipment = undefined; vi.resetAllMocks(); can.mockReturnValue(true); api.memberships.mockResolvedValue([{ factory_id: 'huaxing', supplier_name: '河源东康' }]); api.workspace.mockResolvedValue(fixture()); api.members.mockResolvedValue([]); api.ship.mockResolvedValue({ id: 'NEW' }); api.previewDeliveryImport.mockResolvedValue({ filename: '送货明细表.xlsx', sha256: 'abc', row_count: 1, groups: [{ factory_id: 'huaxing', destination: '华兴', delivery_note_no: 'DN-NEW', delivery_date: '2026-09-24', ready: true, issues: [], rows: [{ source_sheet: '送货明细', source_row: 2, contract_no: 'SC-A', item_no: 'ITEM-A', packaging_type: '外箱', paper_quality: 'A33', specification: '10*20', delivered_quantity: 4, order_no: 'ORDER-A', child_no: 'ORDER-A/01', order_line_id: 'LINE-0', issue_id: 'ISSUE-A', status: 'READY', reason: '已匹配' }] }] }); api.confirmDeliveryImport.mockResolvedValue({ shipments: [{ id: 'NEW' }] }); api.acceptBatch.mockResolvedValue({ order_ids: [] }); api.documents.mockResolvedValue([]); api.activityPage.mockResolvedValue({ items: [{ id: 'ACT1', factory_id: 'huaxing', action: '送货单已登记', created_at: '2026-09-25', reference_no: 'DN-1', actor_name: '供应商' }], total: 1, limit: 50, offset: 0 }); api.activity.mockResolvedValue([]); api.exportDocuments.mockResolvedValue(undefined); api.exportOrderImport.mockResolvedValue(undefined); api.receiptOptions.mockResolvedValue([]); api.linkReceipt.mockResolvedValue({ id: 'SHIP-A' }); api.receive.mockResolvedValue({ id: 'SHIP-A' }); api.linkSampleReceipt.mockResolvedValue({ receipt_line_id: 'RL-SAMPLE', order_line_id: 'LINE-0', order_no: 'ORDER-A', quantity: '4' }); api.markUploadOrders.mockResolvedValue([]); api.uploadMarkAssets.mockResolvedValue([]); api.markAssets.mockResolvedValue([]); api.markChecks.mockResolvedValue([]); api.previewMarkCheckUrl.mockReturnValue("/api/check.pdf"); api.previewMarkAssetUrl.mockReturnValue('/api/preview.pdf'); api.markTemplates.mockResolvedValue([]); api.previewMarkPdfUrl.mockReturnValue('/api/preview.pdf') })
 
+beforeEach(() => {
+  quick.sources.mockResolvedValue([])
+  quick.list.mockImplementation(async (factory: string, _department: string, _signal: AbortSignal, context?: CartonDocumentContext, picker?: boolean) => {
+    const sources: SupplierMarkAsset[] = await quick.sources(factory)
+    const items = sources.filter(r => !context || r.orders.some(o => o.id === context.id && o.issue_id === context.issue_id))
+      .map(r => quickAsset({ ...r, factory_id: factory, workflow: r.workflow || quickAsset().workflow,
+        targets: r.orders.map(o => ({ kind: 'REGULAR', id: o.id, sheet: '', row: 0, customer_name: o.customer_name, contract_no: o.contract_no, item_no: o.item_no })),
+        ...(picker && { picker_source: { ...r, factory_id: factory } }) }))
+    return { items, total: items.length, document_label: context?.id, issue_id: context?.issue_id, attachments: [] }
+  })
+})
 beforeEach(() => {
   api.accept.mockImplementation(async (line: PortalWorkspace['orders'][number]['lines'][number], order: PortalWorkspace['orders'][number]) => ({
     ...order,
@@ -461,6 +489,7 @@ beforeEach(() => {
 })
 beforeEach(() => {
   routeState.query.factory = 'huaxing'; delete routeState.query.special_request
+  unifiedPrice.workspace.mockResolvedValue({ items: [], total: 0, pending_count: 0, limit: 25, offset: 0 })
   priceApi.list.mockResolvedValue([])
   priceApi.decide.mockResolvedValue({})
   changesApi.list.mockResolvedValue({ items: [], pending_count: 0, overdue_count: 0, disputed_count: 0 })
@@ -519,8 +548,8 @@ describe('combined supplier order ledger', () => {
     await regularRow.get('[data-label="客户 / 合同 / 单号"] b').trigger('click')
     await specialRow.get('[data-label="货号 / 产品"] b').trigger('click')
     expect(regularCheckbox.element.checked).toBe(true)
-    expect(specialCheckbox.element.checked).toBe(true)
-    expect(wrapper.text()).toContain('已选 2 张订单')
+    expect(specialCheckbox.element.checked).toBe(false)
+    expect(wrapper.text()).toContain('已选 1 张订单')
 
     await regularRow.get('button[aria-label="查看订单 ORDER-A 明细"]').trigger('click')
     expect(wrapper.find('[data-testid="supplier-order-detail-overlay"]').exists()).toBe(true)
@@ -534,8 +563,8 @@ describe('combined supplier order ledger', () => {
 
     await regularRow.trigger('click')
     expect(regularCheckbox.element.checked).toBe(false)
-    expect(specialCheckbox.element.checked).toBe(true)
-    await specialCheckbox.setValue(false)
+    expect(specialCheckbox.element.checked).toBe(false)
+    expect(specialCheckbox.attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('已选 0 张订单')
     wrapper.unmount()
   })
@@ -557,6 +586,11 @@ describe('combined supplier order ledger', () => {
     expect(wrapper.find('[aria-label="供应商报价表单"]').exists()).toBe(false)
     wrapper.unmount()
   })
+  function nativeShippable(kind: 'SAMPLE' | 'WORKSHOP_MISC', order_no: string) {
+    const order = fixture().orders[0]!
+    return { ...order, id: order_no, order_no, order_kind: kind, document_no: order_no + '-P00',
+      lines: order.lines.map(line => ({ ...line, id: order_no + '-' + line.id })) }
+  }
   it('fills the order list from the same shippable records counted on the homepage', async () => {
     const data = fixture()
     const order = data.orders[0]!
@@ -569,8 +603,8 @@ describe('combined supplier order ledger', () => {
     delivered.lines.forEach(line => { line.remaining_to_ship = '0' })
     const notAccepted = copy('UNACCEPTED')
     notAccepted.lines[0]!.accepted = false
-    data.orders.push(blocked, delivered, notAccepted, { ...copy('UNISSUED'), awaiting_issue: true }, { ...copy('CANCELLED'), status: 'CANCELLED' })
-    supply([special(), special({ id: 'MISC', request_no: 'SP-MISC', kind: 'WORKSHOP_MISC', status: 'PARTIALLY_RECEIVED' }),
+    data.orders.push(nativeShippable('SAMPLE', 'SP-1'), nativeShippable('WORKSHOP_MISC', 'SP-MISC'), blocked, delivered, notAccepted, { ...copy('UNISSUED'), awaiting_issue: true }, { ...copy('CANCELLED'), status: 'CANCELLED' })
+    supply([special({ request_no: 'ARCHIVED-1' }), special({ id: 'MISC', request_no: 'ARCHIVED-MISC', kind: 'WORKSHOP_MISC', status: 'PARTIALLY_RECEIVED' }),
       special({ id: 'NO-SHIP', request_no: 'SP-BLOCKED',
         supplier_confirmation: { ...special().supplier_confirmation!, status: 'DISPUTED', acceptance_id: '' } }),
       special({ id: 'STALE', request_no: 'SP-STALE', current_version_id: 'V2' })])
@@ -592,8 +626,8 @@ describe('combined supplier order ledger', () => {
       expect(wrapper.get<HTMLSelectElement>('[aria-label="供应商订单厂区筛选"]').element.value).toBe('huaxing')
       expect(wrapper.get<HTMLSelectElement>('[aria-label="供应商订单状态筛选"]').element.value).toBe('WAITING_SHIPMENT')
       expect(wrapper.get('tbody').findAll('[data-testid^="supplier-"]')).toHaveLength(3)
-      expect(wrapper.get('tbody').text()).toContain('SP-1')
-      expect(wrapper.get('tbody').text()).toContain('SP-MISC')
+      expect(wrapper.get('[aria-label="查看订单 SP-1 明细"]').exists()).toBe(true)
+      expect(wrapper.get('[aria-label="查看订单 SP-MISC 明细"]').exists()).toBe(true)
       expect(wrapper.get('[aria-label="查看订单 ORDER-A 明细"]').exists()).toBe(true)
       expect(wrapper.get('tbody').text()).toContain('待仓库验收')
       expect(wrapper.get<HTMLInputElement>('[aria-label="选择订单 ORDER-A"]').element.checked).toBe(true)
@@ -601,8 +635,11 @@ describe('combined supplier order ledger', () => {
   })
   it('lists shippable orders for a read-only supplier while keeping delivery writes unavailable', async () => {
     can.mockImplementation(permission => permission === 'carton_supplier:read')
-    const sample = special({ permissions: { can_ship: false } })
-    const misc = special({ id: 'MISC', request_no: 'SP-MISC', kind: 'WORKSHOP_MISC', permissions: { can_ship: false } })
+    const data = fixture()
+    data.orders.push(nativeShippable('SAMPLE', 'SP-1'), nativeShippable('WORKSHOP_MISC', 'SP-MISC'))
+    api.workspace.mockResolvedValue(data)
+    const sample = special({ request_no: 'ARCHIVED-1', permissions: { can_ship: false } })
+    const misc = special({ id: 'MISC', request_no: 'ARCHIVED-MISC', kind: 'WORKSHOP_MISC', permissions: { can_ship: false } })
     const own = special({ id: 'GIFT', request_no: 'SP-GIFT', kind: 'SUPPLIER_GIFT', permissions: { can_ship: false },
       supplier_confirmation: { ...special().supplier_confirmation!, status: 'SUPPLIER_ORIGIN', acceptance_id: '' } })
     supply([sample, misc, own,
@@ -612,14 +649,14 @@ describe('combined supplier order ledger', () => {
     const wrapper = mount(CartonSupplierView, options); await flushPromises()
     try {
       const card = wrapper.get('[aria-label="供应商工作统计"]').findAll('button').find(button => button.text().startsWith('待发货'))!
-      expect(card.text()).toContain('4 张订单')
+      expect(card.text()).toContain('3 张订单')
       await card.trigger('click')
       const rows = wrapper.get('tbody')
-      expect(rows.findAll('[data-testid^="supplier-"]')).toHaveLength(4)
+      expect(rows.findAll('[data-testid^="supplier-"]')).toHaveLength(3)
       expect(rows.get('[aria-label="查看订单 ORDER-A 明细"]').exists()).toBe(true)
-      expect(rows.text()).toContain('SP-1')
-      expect(rows.text()).toContain('SP-MISC')
-      expect(rows.text()).toContain('SP-GIFT')
+      expect(rows.get('[aria-label="查看订单 SP-1 明细"]').exists()).toBe(true)
+      expect(rows.get('[aria-label="查看订单 SP-MISC 明细"]').exists()).toBe(true)
+      expect(rows.text()).not.toContain('SP-GIFT')
       expect(rows.text()).not.toContain('SP-DISPUTED')
       expect(rows.text()).not.toContain('SP-SUPERSEDED')
       expect(wrapper.findAll('button').some(button => button.text() === '导入送货单')).toBe(false)
@@ -640,12 +677,12 @@ describe('combined supplier order ledger', () => {
     ], total: 3 })
     const wrapper = mount(CartonSupplierView, options); await flushPromises()
     try {
-      await wrapper.get('[aria-label="供应商订单厂区筛选"]').setValue('huaxing')
+      expect(wrapper.find('[aria-label="供应商订单厂区筛选"]').exists()).toBe(false)
       const card = wrapper.get('[aria-label="供应商工作统计"]').findAll('button').find(button => button.text().startsWith('待仓库验收'))!
       expect(card.text()).toContain('2 张送货单')
       await card.trigger('click')
       expect(wrapper.get<HTMLSelectElement>('[aria-label="送货单状态"]').element.value).toBe('PENDING_RECEIPT')
-      expect(wrapper.get<HTMLSelectElement>('[aria-label="供应商发货厂区筛选"]').element.value).toBe('huaxing')
+      expect(wrapper.get('[aria-label="供应商发货厂区筛选"]').findAll('option').map(option => option.element.value)).toEqual(['', 'huaxing'])
       expect(wrapper.text()).toContain('显示 2 张送货单')
       expect(wrapper.text()).toContain('DN-MIXED')
       expect(wrapper.text()).toContain('DN-REV')
@@ -663,13 +700,14 @@ describe('combined supplier order ledger', () => {
   it('does not present historical supplier gifts as internally locked sample orders', async () => {
     supply([special({ kind: 'SUPPLIER_GIFT', status: 'READY', request_no: 'GIFT-OLD' })])
     const wrapper = mount(CartonSupplierView, options); await flushPromises()
+    await wrapper.get('[aria-label="供应商订单状态筛选"]').setValue('ALL')
     const row = wrapper.get('[data-testid="supplier-special-order-row"]')
     expect(row.text()).toContain('待送货')
     expect(row.text()).not.toContain('已确认锁定')
     await wrapper.get('[aria-label="供应商订单状态筛选"]').setValue('ACCEPTED')
     expect(wrapper.findAll('[data-testid="supplier-special-order-row"]')).toHaveLength(0)
     await wrapper.get('[aria-label="供应商订单状态筛选"]').setValue('WAITING_SHIPMENT')
-    expect(wrapper.get('[data-testid="supplier-special-order-row"]').text()).toContain('GIFT-OLD')
+    expect(wrapper.find('[data-testid="supplier-special-order-row"]').exists()).toBe(false)
     wrapper.unmount()
   })
   it('filters real sample and miscellaneous states together with the business kind', async () => {
@@ -730,7 +768,7 @@ describe('combined supplier order ledger', () => {
     await wrapper.get('[aria-label="供应商订单厂区筛选"]').setValue('huaxing')
     routeState.query.factory = 'huakang-a'; routeState.query.special_request = 'OTHER-FACTORY'
     await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click'); await flushPromises()
-    expect(specialApi.detail).toHaveBeenCalledWith('huakang-a', 'OTHER-FACTORY', true, expect.any(AbortSignal))
+    expect(specialApi.detail).toHaveBeenCalledWith('huakang-a', 'OTHER-FACTORY', true, expect.any(AbortSignal), false)
     wrapper.unmount()
   })
 })
@@ -1008,19 +1046,19 @@ describe('supplier carton mark templates', () => {
     await choose('资料库').trigger('click')
     expect(wrapper.get<HTMLInputElement>('[aria-label="顶部搜索"]').element.value).toBe('保留原文件搜索')
     const library = wrapper.getComponent(CartonQuickAssetLibrary)
-    await library.findAll('button').find(button => button.text() === '清除筛选')!.trigger('click')
+    await library.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
     expect(wrapper.get<HTMLInputElement>('[aria-label="顶部搜索"]').element.value).toBe('')
     expect(library.props('search')).toBe('')
     wrapper.unmount()
   })
   it('selects a shared Excel into the supplier PDF form without opening the internal warehouse page', async () => {
     routeState.query.factory = 'huaxing'
-    api.markAssets.mockResolvedValue([{ id: 'excel-a', revision: 4, file_name: '客人.xlsx', kind: 'excel', size_bytes: 400,
+    quick.sources.mockResolvedValue([{ id: 'excel-a', revision: 4, file_name: '客人.xlsx', kind: 'excel', size_bytes: 400,
       contract_number: 'SC-A', created_at: '2026-10-05', orders: [{ id: 'ORDER-A', issue_id: 'ISSUE-A', customer_name: 'Dickie', customer_po: 'PO-A', contract_no: 'SC-A', item_no: 'ITEM-A' }] }])
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '文档生成 PDF')!.trigger('click')
     await wrapper.findAll('button').find(button => button.text() === '从资料库选择 Excel')!.trigger('click'); await flushPromises()
-    await wrapper.findAll('button').find(button => button.text() === '选择 Excel 并上传 PDF 核对')!.trigger('click'); await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '选择 Excel 核对')!.trigger('click'); await flushPromises()
     expect(wrapper.get('[aria-label="供应商 Excel / PDF 核对"]').isVisible()).toBe(true)
     expect(wrapper.get('[aria-label="核对关联采购订单"]').element).toHaveProperty('value', 'ORDER-A')
     expect(wrapper.get('[aria-label="供应商 Excel / PDF 核对"]').text()).toContain('客人.xlsx')
@@ -1038,49 +1076,49 @@ describe('supplier carton mark templates', () => {
   it('defaults to all service factories and can switch to a single factory', async () => {
     routeState.query.factory = ''
     api.memberships.mockResolvedValue([{ factory_id: 'huaxing', supplier_name: '河源东康' }, { factory_id: 'huakang-a', supplier_name: '河源东康' }])
-    api.markAssets.mockImplementation(async scope => [{ id: `file-${scope}`, file_name: `${scope}.pdf`, kind: 'pdf', size_bytes: 400,
+    quick.sources.mockImplementation(async scope => [{ id: `file-${scope}`, file_name: `${scope}.pdf`, kind: 'pdf', size_bytes: 400,
       contract_number: 'SC-A', created_at: '2026-10-05', orders: [] }])
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
     expect(wrapper.get<HTMLSelectElement>('select[aria-label="箱唛资料厂区"]').element.value).toBe('ALL')
-    expect(api.markAssets.mock.calls.map(call => call[0])).toEqual(['huaxing', 'huakang-a'])
-    expect(wrapper.text()).toContain('2 份资料')
+    expect(quick.list.mock.calls.map(call => call[0])).toEqual(['huaxing', 'huakang-a'])
+    expect(wrapper.text()).toContain('共 2 份')
     expect(wrapper.text()).toContain('huaxing.pdf')
     expect(wrapper.text()).toContain('huakang-a.pdf')
     await wrapper.get('select[aria-label="箱唛资料厂区"]').setValue('huaxing'); await flushPromises()
-    expect(wrapper.text()).toContain('1 份资料')
+    expect(wrapper.text()).toContain('共 1 份')
     expect(wrapper.text()).not.toContain('huakang-a.pdf')
     await wrapper.get('select[aria-label="箱唛资料厂区"]').setValue('ALL'); await flushPromises()
-    expect(wrapper.text()).toContain('2 份资料')
+    expect(wrapper.text()).toContain('共 2 份')
     wrapper.unmount(); routeState.query.factory = 'huaxing'
   })
 
   it('removes revoked-factory files and falls back to all remaining service factories on refresh', async () => {
     api.memberships.mockResolvedValueOnce([{ factory_id: 'huaxing', supplier_name: '河源东康' }, { factory_id: 'huakang-a', supplier_name: '河源东康' }])
       .mockResolvedValue([{ factory_id: 'huakang-a', supplier_name: '河源东康' }])
-    api.markAssets.mockImplementation(async scope => [{ id: `file-${scope}`, file_name: `${scope}.pdf`, kind: 'pdf', size_bytes: 400,
+    quick.sources.mockImplementation(async scope => [{ id: `file-${scope}`, file_name: `${scope}.pdf`, kind: 'pdf', size_bytes: 400,
       contract_number: 'SC-A', created_at: '2026-10-05', orders: [] }])
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
     expect(wrapper.text()).toContain('huaxing.pdf')
-    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click'); await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '重新读取服务厂区')!.trigger('click'); await flushPromises()
     expect(wrapper.get<HTMLSelectElement>('select[aria-label="箱唛资料厂区"]').element.value).toBe('ALL')
     expect(wrapper.text()).not.toContain('huaxing.pdf')
     expect(wrapper.text()).toContain('huakang-a.pdf')
-    expect(api.markAssets).toHaveBeenLastCalledWith('huakang-a', expect.any(AbortSignal))
+    expect(quick.list).toHaveBeenLastCalledWith('huakang-a', 'supplier', expect.any(AbortSignal))
     wrapper.unmount()
   })
 
   it('explains the loss of the last service factory and recovers after access is restored', async () => {
     const factories = [{ factory_id: 'huaxing', supplier_name: '河源东康' }]
     api.memberships.mockResolvedValueOnce(factories).mockResolvedValueOnce([]).mockResolvedValue(factories)
-    api.markAssets.mockResolvedValue([{ id: 'file-a', file_name: 'print.pdf', kind: 'pdf', size_bytes: 400,
+    quick.sources.mockResolvedValue([{ id: 'file-a', file_name: 'print.pdf', kind: 'pdf', size_bytes: 400,
       contract_number: 'SC-A', created_at: '2026-10-05', orders: [] }])
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
     expect(wrapper.text()).toContain('print.pdf')
-    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click'); await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '重新读取服务厂区')!.trigger('click'); await flushPromises()
     expect(wrapper.get('[role=alert]').text()).toContain('暂无已授权服务厂区')
     expect(wrapper.text()).not.toContain('print.pdf')
-    expect(api.markAssets).toHaveBeenCalledTimes(1)
-    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click'); await flushPromises()
+    expect(quick.list).toHaveBeenCalledTimes(1)
+    await wrapper.findAll('button').find(button => button.text() === '重新读取服务厂区')!.trigger('click'); await flushPromises()
     expect(wrapper.find('[role=alert]').exists()).toBe(false)
     expect(wrapper.get<HTMLSelectElement>('select[aria-label="箱唛资料厂区"]').element.value).toBe('ALL')
     expect(wrapper.text()).toContain('print.pdf')
@@ -1090,10 +1128,10 @@ describe('supplier carton mark templates', () => {
     routeState.query.factory = 'unauthorized'
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('没有所选厂区的资料库权限')
-    expect(api.markAssets).not.toHaveBeenCalled()
+    expect(quick.list).not.toHaveBeenCalled()
     await wrapper.get('select[aria-label="箱唛资料厂区"]').setValue('huaxing'); await flushPromises()
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-    expect(api.markAssets).toHaveBeenCalledWith('huaxing', expect.any(AbortSignal))
+    expect(quick.list).toHaveBeenCalledWith('huaxing', 'supplier', expect.any(AbortSignal))
     expect(wrapper.getComponent(CartonQuickAssetLibrary).props()).toMatchObject({ factoryId: 'huaxing', audience: 'supplier' })
     wrapper.unmount(); routeState.query.factory = 'huaxing'
   })
@@ -1106,22 +1144,26 @@ describe('supplier carton mark templates', () => {
     api.memberships.mockResolvedValueOnce([factories[0]]).mockResolvedValue(factories)
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
     expect(wrapper.get('select[aria-label="箱唛资料厂区"]').findAll('option')).toHaveLength(2)
-    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click'); await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '重新读取服务厂区')!.trigger('click'); await flushPromises()
     expect(wrapper.get('select[aria-label="箱唛资料厂区"]').findAll('option').map(option => option.attributes('value'))).toEqual(['ALL', 'huaxing', 'huakang-a'])
     expect(wrapper.get<HTMLSelectElement>('select[aria-label="箱唛资料厂区"]').element.value).toBe('ALL')
     expect(wrapper.getComponent(CartonQuickAssetLibrary).props()).toMatchObject({ factoryId: '', audience: 'supplier' })
-    expect(api.markAssets).toHaveBeenCalledWith('huakang-a', expect.any(AbortSignal))
+    expect(quick.list).toHaveBeenCalledWith('huakang-a', 'supplier', expect.any(AbortSignal))
     wrapper.unmount(); routeState.query.factory = 'huaxing'
   })
   it('lists scoped source files with PDF preview and authenticated download', async () => {
-    api.markAssets.mockResolvedValue([{ id: 'mark-1', file_name: 'print.pdf', kind: 'pdf', size_bytes: 400, contract_number: 'SC-A', created_at: '2026-09-21', orders: [{ id: 'ORDER-A', customer_name: 'Dickie', customer_po: 'PO-A', contract_no: 'SC-A', item_no: 'ITEM-A' }] }]); api.downloadMarkAsset.mockRejectedValueOnce(new Error('下载失败，请重试'))
+    quick.sources.mockResolvedValue([{ id: 'mark-1', file_name: 'print.pdf', kind: 'pdf', size_bytes: 400, contract_number: 'SC-A', created_at: '2026-09-21', orders: [{ id: 'ORDER-A', customer_name: 'Dickie', customer_po: 'PO-A', contract_no: 'SC-A', item_no: 'ITEM-A' }] }]); quick.document.mockRejectedValueOnce(new Error('下载失败，请重试'))
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
-    expect(api.markAssets).toHaveBeenCalledWith('huaxing', expect.any(AbortSignal))
-    expect(wrapper.text()).toContain('Dickie · SC-A · ITEM-A')
+    expect(quick.list).toHaveBeenCalledWith('huaxing', 'supplier', expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('ITEM-A')
     expect(wrapper.text()).toContain('箱唛资料库')
-    expect(wrapper.get('a[aria-label="预览 print.pdf"]').attributes('href')).toBe('/api/preview.pdf')
-    await wrapper.get('button[aria-label="下载 print.pdf"]').trigger('click'); await flushPromises()
-    expect(api.downloadMarkAsset).toHaveBeenCalledWith('mark-1', 'huaxing', expect.any(AbortSignal))
+    expect(wrapper.get('a[aria-label="预览 print.pdf"]').attributes('href')).toContain('/carton-mark/assets/quick/mark-1/document')
+    await wrapper.get('button[aria-label="更多 print.pdf 操作"]').trigger('click')
+    await flushPromises()
+    const actions = new DOMWrapper(document.body).get('[role="menu"][aria-label="print.pdf 操作"]')
+    await actions.findAll('[role="menuitem"]').find(item => item.text().startsWith('下载'))!.trigger('click')
+    await flushPromises()
+    expect(quick.document).toHaveBeenCalledWith('huaxing', 'mark-1', true, expect.any(AbortSignal))
     expect(wrapper.get('[role="alert"]').text()).toContain('下载失败')
     expect(wrapper.find('[aria-label="供应商批量选择箱唛原文件"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="批量选择箱唛原文件"]').exists()).toBe(false)
@@ -1131,7 +1173,7 @@ describe('supplier carton mark templates', () => {
     api.memberships.mockResolvedValue([])
     const wrapper = mount(CartonSupplierMarkTemplatesView, options); await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('暂无已授权服务厂区')
-    expect(api.markAssets).not.toHaveBeenCalled()
+    expect(quick.list).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })
@@ -1279,6 +1321,28 @@ describe('supplier batches and document desk', () => {
     await wrapper.get('[role="dialog"]').findAll('button').find(button => button.text() === '确认接单')!.trigger('click'); await flushPromises()
     expect(wrapper.get<HTMLInputElement>('input[aria-label="ORDER-A/02 承诺交期"]').element.value).toBe('2026-10-05')
     wrapper.unmount()
+  })
+
+  it('shows the dimension unit once in the supplier order details and acceptance dialog', async () => {
+    const data = fixture()
+    const papers = data.orders[0]!.lines
+    Object.assign(papers[0]!, { specification: '40*30*20 cm', dimension_unit: 'cm', accepted: false })
+    Object.assign(papers[1]!, { specification: '20*15*10', dimension_unit: 'mm', accepted: false })
+    api.workspace.mockResolvedValue(data)
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      await flushPromises()
+      await wrapper.get('[aria-label="查看订单 ORDER-A 明细"]').trigger('click')
+      const detail = wrapper.get('[aria-label="纸品明细"]').text()
+      expect(detail).toContain('40*30*20 cm')
+      expect(detail).not.toContain('cm cm')
+      expect(detail).toContain('20*15*10 mm')
+      await wrapper.get('[aria-label="关闭供应商订单明细"]').trigger('click')
+      await wrapper.get('[aria-label="确认订单 ORDER-A 接单"]').trigger('click')
+      const dialog = wrapper.get('[role="dialog"]').text()
+      expect(dialog).toContain('40*30*20 cm · 需求')
+      expect(dialog).toContain('20*15*10 mm · 需求')
+    } finally { wrapper.unmount() }
   })
 
   it.each([undefined, '', ' \n\t '])('only shows filled paper process notes in detail, single and batch acceptance (blank value %j)', async blank => {
@@ -2120,7 +2184,7 @@ describe('supplier collaboration entry', () => {
     api.memberships.mockResolvedValue([{ factory_id: 'huaxing', supplier_name: '河源东康' }, { factory_id: 'huadeng', supplier_name: '河源东康' }])
     const wrapper = mount(CartonSupplierView, options); await flushPromises()
     await wrapper.findAll('button').find(button => button.text().includes('发货与仓库反馈'))!.trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="供应商协同分类"]').findAll('button').find(button => button.text().startsWith('收料核价'))!.trigger('click')
+    await wrapper.get('[aria-label="供应商协同分类"]').findAll('button').find(button => button.text().startsWith('核价 / 改价'))!.trigger('click')
     const selector = wrapper.get<HTMLSelectElement>('[aria-label="供应商核价厂区"]')
     expect(selector.element.value).toBe('huaxing')
     expect(selector.text()).toContain('华兴'); expect(selector.text()).toContain('华登')
@@ -2321,6 +2385,10 @@ describe('internal supplier collaboration', () => {
     const wrapper = mount(CartonSupplierReceiving, options); await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '更正原单验收')!.trigger('click')
     for (const input of wrapper.findAll('input[aria-label$=" 实收"]')) await input.setValue(0)
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(api.receive).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('请填写至少四字更正原因')
+    await wrapper.get('input[aria-label="送货单验收更正原因"]').setValue('  待复核  ')
     await wrapper.get('form').trigger('submit'); await flushPromises()
     expect(api.receive).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('请填写至少四字更正原因')
@@ -2654,98 +2722,62 @@ describe('unified supplier acceptance', () => {
     expect(changesApi.list).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
-  it.each(['SAMPLE', 'WORKSHOP_MISC'] as const)('accepts every paper in one current %s version and updates its same-version promise', async kind => {
-    const row = source({ kind }); supply([row])
-    changesApi.respond.mockImplementation(async body => {
-      const acceptance_id = body.request_id
-      row.supplier_confirmation = { status: 'ACCEPTED', version_id: body.source_id, acceptance_id, promised_date: body.promised_date, reason: '', responded_at: '', responded_by: '供应商' }
-      return { acceptance_id, responded_at: '', responded_by: '供应商' }
-    })
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    const accept = wrapper.get('[aria-label="确认订单 SP-ACCEPT 接单"]')
-    expect(accept.element.nextElementSibling?.getAttribute('aria-label')).toBe('查看订单 SP-ACCEPT 明细')
-    expect(wrapper.get('[aria-label="供应商工作统计"]').text()).toContain('待接单1')
-    await accept.trigger('click'); await flushPromises()
-    const dialog = wrapper.get('[role="dialog"]')
-    expect(dialog.findAll('input[type="date"]')).toHaveLength(1)
-    expect(dialog.text()).toContain('外箱'); expect(dialog.text()).toContain('平卡')
-    await wrapper.get('[aria-label="SP-ACCEPT 整单承诺交期"]').setValue('2026-10-28')
-    await dialog.findAll('button').find(row => row.text() === '确认接单')!.trigger('click'); await flushPromises()
-    expect(changesApi.respond.mock.calls[0]![0]).toMatchObject({ factory_id: 'huaxing', source_kind: 'SPECIAL', source_id: 'SPECIAL-V7', expected_revision: 7, action: 'ACCEPT', promised_date: '2026-10-28' })
-    expect(changesApi.respond.mock.calls[0]![0].request_id).toMatch(/^[0-9a-f-]{36}$/)
-    expect(api.accept).not.toHaveBeenCalled()
-    await wrapper.get('[aria-label="更新订单 SP-ACCEPT 承诺交期"]').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="SP-ACCEPT 整单承诺交期"]').setValue('2026-10-30')
-    await wrapper.get('[role="dialog"]').findAll('button').find(row => row.text() === '保存承诺交期')!.trigger('click'); await flushPromises()
-    expect(changesApi.respond.mock.calls[1]![0]).toMatchObject({ source_id: 'SPECIAL-V7', expected_revision: 7, expected_acceptance_id: changesApi.respond.mock.calls[0]![0].request_id, promised_date: '2026-10-30' })
-    expect(changesApi.respond.mock.calls[1]![0].request_id).not.toBe(changesApi.respond.mock.calls[0]![0].request_id)
-    expect(wrapper.get('[data-testid="supplier-special-order-row"]').text()).toContain('承诺 2026-10-30')
+  it.each(['SAMPLE', 'WORKSHOP_MISC'] as const)('atomically accepts the native %s issue with one date for all papers', async kind => {
+    const data = fixture()
+    const order = data.orders[0]!
+    Object.assign(order, { id: 'NATIVE-SAMPLE', order_no: 'SP-NATIVE', order_kind: kind, customer_name: '', item_no: '', contract_no: '', product_name: '' })
+    const first = order.lines[0]!
+    Object.assign(first, { accepted: false, promised_date: '', commitment_revision: 0 })
+    order.lines = [first, { ...first, id: 'PAPER-2', child_no: '第二纸品', packaging_type: '平卡' }]
+    api.workspace.mockResolvedValue(data)
+    const wrapper = mount(CartonSupplierView, options)
+    await flushPromises()
+    const ledgerRow = wrapper.get('[data-testid="supplier-regular-order-row"]')
+    expect(ledgerRow.get('[data-label="客户 / 合同 / 单号"]').text()).toContain('SP-NATIVE')
+    expect(ledgerRow.get('[data-label="货号 / 产品"]').text()).toContain('未填写')
+    await wrapper.get('[aria-label="查看订单 SP-NATIVE 明细"]').trigger('click')
+    const detail = wrapper.get('[aria-label="订单资料"]')
+    expect(detail.text()).toContain(kind === 'SAMPLE' ? '样板单' : '车间杂单')
+    expect(detail.text()).toContain('合同号未填写')
+    await wrapper.get('[aria-label="关闭供应商订单明细"]').trigger('click')
+    await wrapper.get('[aria-label="确认订单 SP-NATIVE 接单"]').trigger('click')
+    const panel = wrapper.get('[role="dialog"]')
+    expect(panel.findAll('input[type="date"]')).toHaveLength(1)
+    expect(panel.text()).toContain('平卡')
+    await panel.get('input[type="date"]').setValue('2026-12-16')
+    await button(wrapper, '整版确认承诺交期').trigger('click')
+    await flushPromises()
+    expect(api.acceptBatch).toHaveBeenCalledWith('huaxing', order.lines.map(line => ({
+      order_line_id: line.id, issue_id: order.issue_id, expected_revision: 0, promised_date: '2026-12-16',
+    })))
+    expect(changesApi.respond).not.toHaveBeenCalled()
     wrapper.unmount()
   })
-  it('updates mixed promises per order and replays only the failed whole-order write', async () => {
-    const confirmation = { ...source().supplier_confirmation!, status: 'ACCEPTED', acceptance_id: 'ACCEPTANCE-V7', promised_date: '2026-10-25' }
-    const sample = source({ supplier_confirmation: confirmation })
-    const misc = source({ id: 'MISC', request_no: 'SP-MISC', kind: 'WORKSHOP_MISC', current_version_id: 'MISC-V7', supplier_confirmation: { ...confirmation, version_id: 'MISC-V7' } })
-    const stale = source({ id: 'STALE', request_no: 'SP-STALE', current_version_id: 'NEW', supplier_confirmation: confirmation })
-    supply([sample, misc, stale])
-    changesApi.respond.mockRejectedValueOnce(new Error('网络超时')).mockResolvedValue({})
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
+  it('新样板和正单可一起批量改期，各单仍按本版明细提交', async () => {
+    const data = fixture(), base = data.orders[0]!
+    const sample = structuredClone(base)
+    Object.assign(sample, { id: 'SP1', order_no: 'SP-11', order_kind: 'SAMPLE', issue_id: 'sample-issue' })
+    sample.lines = sample.lines.map((paper, index) => ({ ...paper, id: 'SP-PAPER-' + index }))
+    data.orders.push(sample)
+    api.workspace.mockResolvedValue(data)
+    const wrapper = mount(CartonSupplierView, options)
     try {
-      for (const id of ['ORDER-A', 'SP-ACCEPT', 'SP-MISC', 'SP-STALE']) await wrapper.get(`[aria-label="选择订单 ${id}"]`).setValue(true)
+      await flushPromises()
+      await wrapper.get('[aria-label="全选当前筛选订单"]').setValue(true)
       await button(wrapper, '批量改承诺交期').trigger('click')
-      expect(wrapper.get('[role="dialog"]').text()).toContain('4 张订单')
-      expect(wrapper.get('[role="dialog"]').text()).toContain('当前采购版本待接单或有异议')
-      expect(wrapper.get('[role="dialog"]').text()).toContain('原承诺 2026-10-25')
-      await wrapper.get('[aria-label="统一承诺日期"]').setValue('2026-10-29')
+      await wrapper.get('[aria-label="统一承诺日期"]').setValue('2026-12-14')
       await button(wrapper, '应用到全部可编辑项').trigger('click')
-      await button(wrapper, '确认更新承诺交期').trigger('click'); await flushPromises()
-      expect(api.acceptBatch).toHaveBeenCalledWith('huaxing', [
-        { order_line_id: 'LINE-0', issue_id: 'ISSUE-A', expected_revision: 1, promised_date: '2026-10-29' },
-        { order_line_id: 'LINE-1', issue_id: 'ISSUE-A', expected_revision: 1, promised_date: '2026-10-29' },
-      ])
-      expect(changesApi.respond.mock.calls.map(([body]) => body.source_id)).toEqual(['SPECIAL-V7', 'MISC-V7'])
-      expect(changesApi.respond.mock.calls[0]![0]).toMatchObject({ expected_acceptance_id: 'ACCEPTANCE-V7' })
-      expect(wrapper.get('[role="dialog"]').text()).toContain('已更新 2 张订单')
-      expect(wrapper.get('[role="dialog"]').text()).toContain('提交结果待核实：网络超时')
-      expect(wrapper.text()).toContain('已选 2 张订单')
-      expect(wrapper.get('[aria-label="批量改期 SP-ACCEPT 整单 承诺日期"]').attributes('disabled')).toBeDefined()
-      await button(wrapper, '关闭').trigger('click')
-      await button(wrapper, '批量改承诺交期').trigger('click')
-      await button(wrapper, '确认更新承诺交期').trigger('click'); await flushPromises()
-      expect(api.acceptBatch).toHaveBeenCalledTimes(1)
-      expect(changesApi.respond.mock.calls[2]![0]).toEqual(changesApi.respond.mock.calls[0]![0])
-      expect(wrapper.get('[role="dialog"]').text()).toContain('已更新 1 张订单')
-      expect(wrapper.text()).toContain('已选 1 张订单')
+      await button(wrapper, '确认更新承诺交期').trigger('click')
+      await flushPromises()
+      expect(api.acceptBatch).toHaveBeenCalledTimes(2)
+      expect(api.acceptBatch).toHaveBeenCalledWith('huaxing', sample.lines.map(line => ({
+        issue_id: sample.issue_id, order_line_id: line.id, promised_date: '2026-12-14', expected_revision: line.commitment_revision,
+      })))
     } finally { wrapper.unmount() }
   })
-  it('requires explicit review before replacing an uncertain same-version promise', async () => {
-    const row = source({ supplier_confirmation: { ...source().supplier_confirmation!, status: 'ACCEPTED', acceptance_id: 'ACCEPTANCE-A', promised_date: '2026-10-25' } })
-    supply([row])
-    changesApi.respond.mockImplementationOnce(async () => {
-      row.supplier_confirmation = { ...row.supplier_confirmation!, acceptance_id: 'ACCEPTANCE-B', promised_date: '2026-10-27' }
-      throw new Error('响应丢失')
-    }).mockResolvedValue({})
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="选择订单 SP-ACCEPT"]').setValue(true)
-      await button(wrapper, '批量改承诺交期').trigger('click')
-      const input = '[aria-label="批量改期 SP-ACCEPT 整单 承诺日期"]'
-      await wrapper.get(input).setValue('2026-10-29')
-      await button(wrapper, '确认更新承诺交期').trigger('click'); await flushPromises()
-      expect(button(wrapper, '确认更新承诺交期').attributes('disabled')).toBeDefined()
-      expect(wrapper.get('[role="dialog"]').text()).toContain('原提交结果待核实')
-      expect(wrapper.get(input).attributes('disabled')).toBeDefined()
-      await button(wrapper, '已核对原记录，载入当前版本').trigger('click')
-      expect(wrapper.get<HTMLInputElement>(input).element.value).toBe('2026-10-27')
-      await wrapper.get(input).setValue('2026-10-30')
-      await button(wrapper, '确认更新承诺交期').trigger('click'); await flushPromises()
-      expect(changesApi.respond.mock.calls[1]![0]).toMatchObject({ expected_acceptance_id: 'ACCEPTANCE-B', promised_date: '2026-10-30' })
-      expect(changesApi.respond.mock.calls[1]![0].request_id).not.toBe(changesApi.respond.mock.calls[0]![0].request_id)
-      expect(wrapper.text()).toContain('已更新 1 张订单')
-    } finally { wrapper.unmount() }
-  })
-  it('verifies a lost paper commitment response by the new dates and exact revisions without resending', async () => {
+  it.each(['REGULAR', 'SAMPLE', 'WORKSHOP_MISC'] as const)('verifies a lost %s commitment response by date and exact revisions without resending', async kind => {
     const data = fixture()
+    data.orders[0]!.order_kind = kind
     api.workspace.mockImplementation(async () => structuredClone(data))
     api.acceptBatch.mockImplementation(async (_factory, lines) => {
       for (const line of data.orders[0]!.lines) {
@@ -2831,237 +2863,79 @@ describe('unified supplier acceptance', () => {
     expect(wrapper.find('[aria-label="查看订单 SP-ACCEPT 明细"]').exists()).toBe(true)
     wrapper.unmount()
   })
-  it('uses typed source selection across filters even when a special and ordinary source share an ID', async () => {
-    supply([source({ id: 'ORDER-A' }), source({ id: 'MISC', request_no: 'SP-MISC', kind: 'WORKSHOP_MISC' })])
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await wrapper.get('[aria-label="全选当前筛选订单"]').setValue(true)
-    expect(wrapper.text()).toContain('已选 3 张订单')
-    await wrapper.get('[aria-label="供应商订单类型筛选"]').setValue('SAMPLE')
-    expect(wrapper.text()).toContain('筛选外 2 张')
-    await button(wrapper, '查看已选').trigger('click')
-    expect(wrapper.find('[aria-label="选择订单 ORDER-A"]').exists()).toBe(true)
-    expect(wrapper.find('[aria-label="选择订单 SP-ACCEPT"]').exists()).toBe(true)
-    expect(wrapper.find('[aria-label="选择订单 SP-MISC"]').exists()).toBe(true)
-    await wrapper.get('[aria-label="选择订单 SP-ACCEPT"]').setValue(false)
-    expect(wrapper.get<HTMLInputElement>('[aria-label="选择订单 ORDER-A"]').element.checked).toBe(true)
-    wrapper.unmount()
+  it.each(['SENT', 'QUOTED', 'READY', 'PARTIALLY_RECEIVED', 'COMPLETED'] as const)('历史 %s 单在供应商端不可勾选、接单或改期', async status => {
+    supply([source({ id: 'ORDER-A', status, permissions: { can_ship: true, can_quote: true } })])
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      await flushPromises()
+      const archived = wrapper.get('[data-testid="supplier-special-order-row"]')
+      expect(archived.get('input[type="checkbox"]').attributes('disabled')).toBeDefined()
+      expect(archived.find('[aria-label="确认订单 SP-ACCEPT 接单"]').exists()).toBe(false)
+      await wrapper.get('[aria-label="全选当前筛选订单"]').setValue(true)
+      expect(wrapper.text()).toContain('已选 1 张订单')
+      expect(changesApi.respond).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
-  it('retains only failures after mixed independent saves and retries the same special body without repeating successes', async () => {
-    const data = fixture(); data.orders[0]!.lines.forEach(line => { line.accepted = false })
+  it('原版整单改期未确认成功时保留填写，并支持关闭窗口复核', async () => {
+    const data = fixture()
+    data.orders[0]!.order_kind = 'SAMPLE'
     api.workspace.mockResolvedValue(data)
-    supply([source(), source({ id: 'MISC', request_no: 'SP-MISC', kind: 'WORKSHOP_MISC', current_version_id: 'MISC-V7', supplier_confirmation: { ...source().supplier_confirmation!, version_id: 'MISC-V7' } })])
-    changesApi.respond.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('网络结果未确认')).mockResolvedValueOnce({})
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await wrapper.get('[aria-label="全选当前筛选订单"]').setValue(true)
-    await button(wrapper, '批量确认接单').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="批量接单 SP-MISC 整单承诺交期"]').setValue('2026-10-29')
-    await button(wrapper, '确认所选订单接单').trigger('click'); await flushPromises()
-    expect(api.acceptBatch).toHaveBeenCalledTimes(1)
-    expect(changesApi.respond).toHaveBeenCalledTimes(2)
-    expect(wrapper.text()).toContain('已完成 华兴')
-    expect(wrapper.text()).toContain('SP-ACCEPT')
-    expect(wrapper.text()).toContain('已选 1 张订单')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="批量接单 SP-MISC 整单承诺交期"]').element.value).toBe('2026-10-29')
-    expect(wrapper.get('[aria-label="批量接单 SP-MISC 整单承诺交期"]').attributes('disabled')).toBeDefined()
-    const original = changesApi.respond.mock.calls[1]![0]
-    await button(wrapper, '确认所选订单接单').trigger('click'); await flushPromises()
-    expect(changesApi.respond.mock.calls[2]![0]).toEqual(original)
-    expect(api.acceptBatch).toHaveBeenCalledTimes(1)
-    expect(changesApi.respond.mock.calls.filter(call => call[0].source_id === 'SPECIAL-V7')).toHaveLength(1)
-    expect(wrapper.text()).toContain('已选 0 张订单')
-    wrapper.unmount()
+    api.acceptBatch.mockRejectedValueOnce(new Error('接单版本已变更'))
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      await flushPromises()
+      await wrapper.get('[aria-label="更新订单 ORDER-A 承诺交期"]').trigger('click')
+      await wrapper.get('[aria-label="整版承诺交期"]').setValue('2026-12-18')
+      await button(wrapper, '整版确认承诺交期').trigger('click')
+      await flushPromises()
+      expect(wrapper.get<HTMLInputElement>('[aria-label="整版承诺交期"]').element.value).toBe('2026-12-18')
+      expect(api.acceptBatch).toHaveBeenCalledTimes(1)
+      await wrapper.get('[aria-label="关闭接单窗口"]').trigger('click')
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
   })
-  it('retains special selection, date and retry body after a failed refresh and blocks writes until the source is read again', async () => {
-    const row = source(); supply([row])
-    changesApi.respond.mockRejectedValueOnce(new Error('网络结果未确认')).mockResolvedValueOnce({})
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await wrapper.get('[aria-label="供应商订单类型筛选"]').setValue('SAMPLE')
-    await wrapper.get('[aria-label="全选当前筛选订单"]').setValue(true)
-    await button(wrapper, '批量确认接单').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="批量接单 SP-ACCEPT 整单承诺交期"]').setValue('2026-10-29')
-    specialApi.list.mockRejectedValueOnce(new Error('后续读取失败'))
-    await button(wrapper, '确认所选订单接单').trigger('click'); await flushPromises()
-    expect(wrapper.text()).toContain('后续读取失败')
-    expect(wrapper.text()).toContain('已选 1 张订单')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="批量接单 SP-ACCEPT 整单承诺交期"]').element.value).toBe('2026-10-29')
-    const frozen = changesApi.respond.mock.calls[0]![0]
-    await button(wrapper, '确认所选订单接单').trigger('click'); await flushPromises()
-    expect(changesApi.respond).toHaveBeenCalledTimes(1)
-    await button(wrapper, '刷新').trigger('click'); await flushPromises()
-    await button(wrapper, '确认所选订单接单').trigger('click'); await flushPromises()
-    expect(changesApi.respond.mock.calls[1]![0]).toEqual(frozen)
-    wrapper.unmount()
-  })
-  it('invalidates an open special draft after a new requirement and clears private drafts on identity change', async () => {
-    const row = source(); supply([row])
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await wrapper.get('[aria-label="确认订单 SP-ACCEPT 接单"]').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="SP-ACCEPT 整单承诺交期"]').setValue('2026-10-29')
-    row.current_version_id = 'SPECIAL-V8'; row.revision = 8
-    await button(wrapper, '刷新').trigger('click'); await flushPromises()
-    expect(wrapper.find('[aria-label="SP-ACCEPT 整单承诺交期"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="确认订单 SP-ACCEPT 接单"]').trigger('click'); await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('[aria-label="SP-ACCEPT 整单承诺交期"]').element.value).toBe('2026-10-25')
-    await wrapper.get('[aria-label="SP-ACCEPT 整单承诺交期"]').setValue('2026-10-30')
-    authState.currentUser = { id: 'other-supplier', display_name: '其他人' }; await flushPromises()
-    expect(wrapper.find('[aria-label="SP-ACCEPT 整单承诺交期"]').exists()).toBe(false)
-    expect(changesApi.respond).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-  it('retains an unknown request across same-version revision advance, then releases it only after the exact revision rejection', async () => {
-    const row = source(); supply([row])
-    changesApi.respond.mockRejectedValueOnce(new Error('网络结果未确认')).mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail: '订单修订已变化，请刷新后重新核对' } } }).mockResolvedValueOnce({})
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await wrapper.get('[aria-label="确认订单 SP-ACCEPT 接单"]').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="SP-ACCEPT 整单承诺交期"]').setValue('2026-10-29')
-    await wrapper.get('[role="dialog"]').findAll('button').find(row => row.text() === '确认接单')!.trigger('click'); await flushPromises()
-    const frozen = changesApi.respond.mock.calls[0]![0]
-    row.revision = 8
-    await button(wrapper, '刷新').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="确认订单 SP-ACCEPT 接单"]').trigger('click'); await flushPromises()
-    expect(wrapper.get('[aria-label="SP-ACCEPT 整单承诺交期"]').attributes('disabled')).toBeDefined()
-    await button(wrapper, '重试原接单提交').trigger('click'); await flushPromises()
-    expect(changesApi.respond.mock.calls[1]![0]).toEqual(frozen)
-    expect(wrapper.get('[aria-label="SP-ACCEPT 整单承诺交期"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[role="dialog"]').text()).toContain('原提交未记录成功回执')
-    await wrapper.get('[role="dialog"]').findAll('button').find(row => row.text() === '确认接单')!.trigger('click'); await flushPromises()
-    expect(changesApi.respond.mock.calls[2]![0]).toMatchObject({ source_id: 'SPECIAL-V7', expected_revision: 8, promised_date: '2026-10-29' })
-    expect(changesApi.respond.mock.calls[2]![0].request_id).not.toBe(frozen.request_id)
-    wrapper.unmount()
-  })
-  it('requires explicit history reconciliation before replacing an unknown command with a new requirement version', async () => {
-    const row = source(); supply([row])
-    changesApi.respond.mockRejectedValueOnce(new Error('网络结果未确认')).mockResolvedValueOnce({})
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await wrapper.get('[aria-label="确认订单 SP-ACCEPT 接单"]').trigger('click'); await flushPromises()
-    await wrapper.get('[role="dialog"]').findAll('button').find(row => row.text() === '确认接单')!.trigger('click'); await flushPromises()
-    const previous = changesApi.respond.mock.calls[0]![0]
-    row.current_version_id = 'SPECIAL-V8'; row.revision = 8
-    await button(wrapper, '刷新').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="确认订单 SP-ACCEPT 接单"]').trigger('click'); await flushPromises()
-    expect(wrapper.get('[role="dialog"]').text()).toContain('采购版本已替换')
-    expect(button(wrapper, '重试原接单提交').attributes('disabled')).toBeDefined()
-    expect(changesApi.respond).toHaveBeenCalledTimes(1)
-    await button(wrapper, '已核对历史回执，处理当前版本').trigger('click')
-    expect(wrapper.get('[role="dialog"]').text()).toContain('旧版本不视为已同意')
-    await wrapper.get('[role="dialog"]').findAll('button').find(row => row.text() === '确认接单')!.trigger('click'); await flushPromises()
-    expect(changesApi.respond.mock.calls[1]![0]).toMatchObject({ source_id: 'SPECIAL-V8', expected_revision: 8 })
-    expect(changesApi.respond.mock.calls[1]![0].request_id).not.toBe(previous.request_id)
-    wrapper.unmount()
-  })
-  it('keeps the special acceptance dialog keyboard-dismissible and restores its row trigger', async () => {
-    supply([source()])
-    const wrapper = mount(CartonSupplierView, { ...options, attachTo: document.body }); await flushPromises()
-    const trigger = wrapper.get<HTMLButtonElement>('[aria-label="确认订单 SP-ACCEPT 接单"]')
-    trigger.element.focus(); await trigger.trigger('click'); await flushPromises()
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await flushPromises()
-    expect(wrapper.find('[aria-label="SP-ACCEPT 整单承诺交期"]').exists()).toBe(false)
-    expect(document.activeElement).toBe(trigger.element)
-    wrapper.unmount()
-  })
+
 })
 
 describe('supplier receipt pricing entry', () => {
-  function priceRow(id = 'PRICE-1', factory = 'huaxing', patch: Partial<CartonPriceReview> = {}): CartonPriceReview {
-    return { id, factory_id: factory, receipt_line_id: `RL-${id}`, shipment_id: 'SHIP-A', shipment_line_id: 'SL-0', source_kind: 'REGULAR', status: 'PROPOSED', revision: 2,
-      original_unit_price: null, proposed_unit_price: '3', effective_unit_price: null, original_free_confirmed: false, currency: 'CNY', document_no: id,
-      item_no: 'ITEM-A', packaging_type: '外箱', specification: '10*20', unit: '个', quantity: '6', receipt_status: 'POSTED', reason: '收料待核价', locked: false, actionable: true, history: [], ...patch }
-  }
-  const priceCategory = (wrapper: ReturnType<typeof mount>) => wrapper.get('[aria-label="供应商协同分类"]').findAll('button').find(button => button.text().startsWith('收料核价'))!
-  async function tab(wrapper: ReturnType<typeof mount>, label: string) { await wrapper.get('nav[aria-label="供应商协同功能"]').findAll('button').find(button => button.text().includes(label))!.trigger('click'); await flushPromises() }
-  it('places a single retained price editor above both order and shipment-feedback content', async () => {
-    priceApi.list.mockResolvedValue([priceRow()])
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    const workbench = wrapper.get('[aria-label="供应商协同工作台"]'), editor = wrapper.getComponent(CartonPriceReviews).element
-    const statistics = wrapper.get('[aria-label="供应商工作统计"]')
-    expect(workbench.element.compareDocumentPosition(statistics.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(priceCategory(wrapper).text()).toContain('华兴 · 缺价/异议 1 项')
-    expect(priceCategory(wrapper).attributes('aria-expanded')).toBe('false')
-    expect(wrapper.get('#supplier-collaboration-content').attributes('style')).toContain('display: none')
-    expect(wrapper.findAllComponents(CartonPriceReviews)).toHaveLength(1)
-    expect(workbench.element.contains(editor)).toBe(true)
-    await priceCategory(wrapper).trigger('click')
-    await wrapper.get('[aria-label="PRICE-1 核价原因"]').setValue('请按本批实物核对')
-    await priceCategory(wrapper).trigger('click')
-    await tab(wrapper, '发货与仓库反馈')
-    expect(workbench.attributes('style') || '').not.toContain('display: none')
-    expect(priceCategory(wrapper).attributes('aria-expanded')).toBe('false')
-    expect(wrapper.findAllComponents(CartonPriceReviews)).toHaveLength(1)
-    expect(wrapper.getComponent(CartonPriceReviews).element).toBe(editor)
-    const feedback = wrapper.findAll('section').find(section => section.find('h2').exists() && section.find('h2').text() === '发货与仓库反馈')!
-    expect(workbench.element.compareDocumentPosition(feedback.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    await priceCategory(wrapper).trigger('click')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="PRICE-1 核价原因"]').element.value).toBe('请按本批实物核对')
-    await tab(wrapper, '订单管理')
-    expect(wrapper.getComponent(CartonPriceReviews).element).toBe(editor)
-    expect(priceApi.list).toHaveBeenCalledTimes(1)
-    wrapper.unmount()
-  })
-  it('retains failed-write details and the same retry identity across disclosure and page switches', async () => {
-    priceApi.list.mockResolvedValue([priceRow()]); priceApi.decide.mockRejectedValueOnce(new Error('网络中断，结果待核实')).mockResolvedValueOnce({})
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await priceCategory(wrapper).trigger('click')
-    await wrapper.get('[aria-label="PRICE-1 核价原因"]').setValue('已核实本批单价')
-    await wrapper.getComponent(CartonPriceReviews).findAll('button').find(button => button.text() === '确认本批价格')!.trigger('click'); await flushPromises()
-    const original = priceApi.decide.mock.calls[0]![1]
-    await priceCategory(wrapper).trigger('click')
-    expect(priceCategory(wrapper).text()).toContain('华兴 · 处理待核对')
-    expect(wrapper.get('[aria-label="供应商协同工作台"]').text()).toContain('网络中断，结果待核实')
-    await tab(wrapper, '发货与仓库反馈'); await priceCategory(wrapper).trigger('click')
-    expect(wrapper.get<HTMLInputElement>('[aria-label="PRICE-1 核价原因"]').element.value).toBe('已核实本批单价')
-    expect(wrapper.getComponent(CartonPriceReviews).get('[role="alert"]').text()).toContain('网络中断')
-    await wrapper.getComponent(CartonPriceReviews).findAll('button').find(button => button.text() === '确认本批价格')!.trigger('click'); await flushPromises()
-    expect(priceApi.decide.mock.calls[1]![1]).toEqual(original)
-    wrapper.unmount()
-  })
-  it('names the selected factory and treats reading and failures as distinct from its zero count', async () => {
-    api.memberships.mockResolvedValue([{ factory_id: 'huaxing' }, { factory_id: 'huadeng' }])
-    let reject!: (reason: Error) => void
-    priceApi.list.mockResolvedValueOnce([priceRow()]).mockImplementationOnce(() => new Promise((_done, fail) => { reject = fail })).mockResolvedValueOnce([])
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    expect(priceCategory(wrapper).text()).toContain('华兴 · 缺价/异议 1 项')
-    await priceCategory(wrapper).trigger('click')
-    await wrapper.get('[aria-label="供应商核价厂区"]').setValue('huadeng'); await flushPromises()
-    expect(priceCategory(wrapper).text()).toContain('华登 · 读取中')
-    expect(priceCategory(wrapper).text()).not.toContain('0 项')
-    reject(new Error('该厂区核价读取失败')); await flushPromises()
-    expect(priceCategory(wrapper).text()).toContain('华登 · 读取失败')
-    expect(priceCategory(wrapper).text()).not.toContain('0 项')
-    await wrapper.getComponent(CartonPriceReviews).findAll('button').find(button => button.text() === '刷新核价')!.trigger('click'); await flushPromises()
-    expect(priceCategory(wrapper).text()).toContain('华登 · 缺价/异议 0 项')
-    expect(priceCategory(wrapper).text()).not.toContain('全部厂区')
-    wrapper.unmount()
-  })
-  it('clears drafts and errors on an actual factory or viewer change and retains supplier approval boundaries', async () => {
-    api.memberships.mockResolvedValue([{ factory_id: 'huaxing' }, { factory_id: 'huadeng' }])
-    priceApi.list.mockImplementation(async factory => [priceRow('PRICE-1', factory)])
-    const wrapper = mount(CartonSupplierView, options); await flushPromises()
-    await priceCategory(wrapper).trigger('click')
-    await wrapper.get('[aria-label="PRICE-1 核价原因"]').setValue('第一厂区草稿')
-    await wrapper.get('[aria-label="供应商核价厂区"]').setValue('huadeng'); await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('[aria-label="PRICE-1 核价原因"]').element.value).toBe('')
-    await wrapper.get('[aria-label="PRICE-1 核价原因"]').setValue('第二厂区草稿')
-    authState.currentUser = { id: 'other-supplier', display_name: '其他供应商' }; await flushPromises()
-    expect(wrapper.find('[aria-label="PRICE-1 核价原因"]').exists()).toBe(false)
-    can.mockImplementation(permission => !permission.endsWith(':approve'))
-    await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click'); await flushPromises()
-    await priceCategory(wrapper).trigger('click')
-    expect(wrapper.getComponent(CartonPriceReviews).text()).toContain('供应商原单价')
-    expect(wrapper.getComponent(CartonPriceReviews).findAll('button').some(button => ['确认本批价格', '退回核实'].includes(button.text()))).toBe(false)
+  const priceCategory = (w: ReturnType<typeof mount>) => w.get('[aria-label="供应商协同分类"]').findAll('button').find(b => b.text().startsWith('核价 / 改价'))!
+  const row = correctionRow({ status: 'PENDING_SUPPLIER', allowed_actions: ['SUPPLIER_CONFIRM'] })
+  it('retains the same line editor across collaboration tabs and sends only a supplier decision', async () => {
+    unifiedPrice.workspace.mockResolvedValue(correctionWorkspace(row))
+    unifiedPrice.detail.mockResolvedValue(row)
+    unifiedPrice.act.mockResolvedValue({ ...row, status: 'APPLIED', allowed_actions: [] })
+    const w = mount(CartonSupplierView, options); await flushPromises()
+    expect(priceCategory(w).text()).toContain('华兴 · 缺价/异议 1 项')
+    await priceCategory(w).trigger('click')
+    const panel = w.getComponent(CartonPriceReviews)
+    await panel.get('[aria-label="核对价格批次 LINE1"]').trigger('click'); await flushPromises()
+    await panel.findAll('button').find(b => b.text() === '确认本批新价')!.trigger('click')
+    await panel.get('textarea').setValue('按东康原单核对')
+    await priceCategory(w).trigger('click')
+    await w.get('nav[aria-label="供应商协同功能"]').findAll('button').find(b => b.text().includes('发货与仓库反馈'))!.trigger('click')
+    await priceCategory(w).trigger('click')
+    expect(w.findAllComponents(CartonPriceReviews)).toHaveLength(1)
+    expect(panel.get<HTMLTextAreaElement>('textarea').element.value).toBe('按东康原单核对')
+    await panel.get('form').trigger('submit'); await flushPromises()
+    expect(unifiedPrice.act).toHaveBeenCalledWith(false, 'LINE1', expect.objectContaining({ factory_id: 'huaxing', action: 'SUPPLIER_CONFIRM' }), expect.any(String), expect.any(AbortSignal))
     expect(priceApi.decide).not.toHaveBeenCalled()
-    wrapper.unmount()
+    expect(panel.text()).not.toContain('库存当前价')
+    w.unmount()
   })
-  it('keeps known-price corrections separate and opens the original receipt batch from a full-correction link', async () => {
-    priceApi.list.mockResolvedValue([priceRow('KNOWN', 'huaxing', { need_full_correction: true, can_propose: false })])
-    const wrapper = mount(CartonSupplierView, { global: { stubs: { ...options.global.stubs, CartonPriceCorrectionDialog: true } } }); await flushPromises()
-    await priceCategory(wrapper).trigger('click')
-    const panel = wrapper.get('[aria-label="供应商价格核对厂区"]')
-    expect(panel.text()).toContain('缺价与异议核对')
-    expect(panel.findAll('button').some(button => button.text() === '收料单价更正 / 待办')).toBe(false)
-    await panel.findAll('button').find(button => button.text() === '前往完整单价更正')!.trigger('click'); await flushPromises()
-    expect(wrapper.getComponent({ name: 'CartonPriceCorrectionDialog' }).props()).toMatchObject({ factoryId: 'huaxing', receiptLineId: 'RL-KNOWN', internal: false })
-    expect(priceApi.decide).not.toHaveBeenCalled(); expect(priceApi.propose).not.toHaveBeenCalled()
-    wrapper.unmount()
+  it('drops old detail across factories and distinguishes failed reads from a zero count', async () => {
+    api.memberships.mockResolvedValue([{ factory_id: 'huaxing' }, { factory_id: 'huadeng' }])
+    unifiedPrice.workspace.mockResolvedValueOnce(correctionWorkspace(row)).mockRejectedValueOnce(new Error('核价服务不可用'))
+    unifiedPrice.detail.mockResolvedValue(row)
+    const w = mount(CartonSupplierView, options); await flushPromises()
+    await priceCategory(w).trigger('click')
+    const panel = w.getComponent(CartonPriceReviews)
+    await panel.get('[aria-label="核对价格批次 LINE1"]').trigger('click'); await flushPromises()
+    await w.get('[aria-label="供应商核价厂区"]').setValue('huadeng'); await flushPromises()
+    expect(priceCategory(w).text()).toContain('华登 · 读取失败')
+    expect(panel.find('[aria-label="单价更正批次详情"]').exists()).toBe(false)
+    await panel.findAll('button').find(b => b.text() === '查询 / 刷新更正')!.trigger('click'); await flushPromises()
+    expect(priceCategory(w).text()).toContain('华登 · 缺价/异议 0 项')
+    w.unmount()
   })
 })
 
@@ -3133,8 +3007,8 @@ it('requires explicit ambiguous order selection and a fresh preview before dispa
   wrapper.unmount()
 })
 
-it('pins the special request version and requires explicit free confirmation on imported originals', async () => {
-  const row = { source_kind: 'SPECIAL', special_request_id: 'SP-ID', order_kind: 'SAMPLE',
+it.each(['SAMPLE', 'MISC'])('pins the native %s purchase issue and requires explicit free confirmation on imported originals', async orderKind => {
+  const row = { order_kind: orderKind,
     source_sheet: '送货明细', source_row: 2, contract_no: 'SP-001', item_no: '', packaging_type: '外箱',
     paper_quality: 'A33', specification: '10*20', delivered_quantity: 5, unit_price: 0, unit_price_provided: true,
     order_no: 'SP-001', child_no: 'SP-001/01', order_line_id: 'SPECIAL-LINE', issue_id: 'VERSION-1',
@@ -3150,7 +3024,7 @@ it('pins the special request version and requires explicit free confirmation on 
   await wrapper.get('[aria-label="送货明细 第2行确认免费"]').setValue(true)
   expect(wrapper.findAll('button').find(button => button.text() === '确认 0 张送货单发货')!.attributes('disabled')).toBeDefined()
   await wrapper.findAll('button').find(button => button.text() === '重新校验订单选择')!.trigger('click'); await flushPromises()
-  const selected = [{ source_sheet: '送货明细', source_row: 2, source_kind: 'SPECIAL', special_request_id: 'SP-ID',
+  const selected = [{ source_sheet: '送货明细', source_row: 2,
     order_line_id: 'SPECIAL-LINE', issue_id: 'VERSION-1', order_revision: 4, free_confirmed: true }]
   expect(api.previewDeliveryImport).toHaveBeenLastCalledWith(file, selected)
   await wrapper.findAll('button').find(button => button.text() === '确认 1 张送货单发货')!.trigger('click'); await flushPromises()
@@ -3250,6 +3124,26 @@ describe('supplier independent factory reads', () => {
   })
 })
 
+
+it('groups a native sample change under samples while replying against its purchase issue', async () => {
+  const sample: SupplierChangeTask = {
+    source_kind: 'REGULAR', order_kind: 'SAMPLE', source_id: 'ISSUE-SP', factory_id: 'huaxing',
+    order_id: 'ORD-SP', order_no: 'SP-NATIVE', document_no: 'SP-NATIVE-A01', expected_revision: 2,
+    status: 'PENDING', is_cancellation: false, read: false, read_at: '', reason: '', responded_by: '', responded_at: '',
+    promised_date: '', planned_date: '2026-11-30', before_date: '', created_at: '2026-11-01', age_days: 0,
+    overdue: false, action: 'APPEND', responsibility: '', material_changed: false, pending: true, can_respond: true, lines: [],
+  }
+  changesApi.list.mockResolvedValue({ items: [sample] })
+  const wrapper = mount(CartonSupplierChangeTasks, { props: { factoryId: 'huaxing', sourceKinds: ['SPECIAL'] } })
+  try {
+    await flushPromises()
+    expect(wrapper.get('details summary').text()).toContain('样板单')
+    const events = wrapper.emitted('pending-state') as [{ counts: Record<string, number> }][]
+    expect(events.at(-1)?.[0].counts).toMatchObject({ REGULAR: 0, SPECIAL: 1 })
+    await wrapper.setProps({ sourceKinds: ['REGULAR'] })
+    expect(wrapper.find('details summary').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
 
 it('initializes a partial print task before rendering while another factory is pending', async () => {
   let reject!: (reason: Error) => void

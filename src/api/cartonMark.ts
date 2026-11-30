@@ -383,6 +383,11 @@ export function createCartonMarkApi(client = http) {
       })
       return response.data
     },
+    async uploadResult(factoryId: string, requestId: string, signal?: AbortSignal) {
+      return (await client.get<CartonMarkAssetUploadResult>('/carton-mark/assets/uploads/' + encodeURIComponent(requestId), {
+        params: { factory_id: factoryId }, timeout: 4000, signal,
+      })).data
+    },
     async classifyAsset(factoryId: string, asset: CartonMarkAsset, status: Exclude<CartonMarkUsageStatus, 'UNCLASSIFIED'>, note: string, signal?: AbortSignal) {
       return (await client.put<CartonMarkAsset>(`/carton-mark/assets/${asset.id}/classification`, {
         status, note, revision: asset.revision,

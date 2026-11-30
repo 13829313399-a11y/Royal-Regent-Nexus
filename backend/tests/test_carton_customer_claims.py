@@ -53,6 +53,54 @@ def test_claim_cannot_grant_iam_or_cross_factory_and_delegation_is_owner_only(mo
         assert next(row for row in transferred.json()["customers"] if row["id"] == entry["id"])["owner"]["id"] == ids["carton_warehouse"]
 
 
+def test_owner_release_rechecks_scope_colleagues_and_revision_and_audits(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login_as(client, "admin")
+        entry = customer(client)
+        path = f"{BASE}/customers/{entry['id']}"
+
+        def current(response):
+            assert response.status_code == 200, response.text
+            return next(row for row in response.json()["customers"] if row["id"] == entry["id"])
+
+        colleague = login_as(client, "carton_warehouse")["id"]
+        owner = login_as(client, "warehouse_keeper")["id"]
+        claimed = current(client.post(path + "/claim", json={**SCOPE, "expected_revision": entry["revision"]}))
+        assert claimed["can_release"] and claimed["owner"]["id"] == owner
+        request = {**SCOPE, "expected_revision": claimed["revision"]}
+        delegated = current(client.put(path + "/responsibilities", json={**request, "user_ids": [owner, colleague]}))
+        assert client.post(path + "/release", json=request).status_code == 409
+        request["expected_revision"] = delegated["revision"]
+        denied = client.post(path + "/release", json=request)
+        assert denied.status_code == 409 and "协作人员" in denied.text
+        login_as(client, "carton_warehouse")
+        assert client.post(path + "/release", json=request).status_code == 403
+        login_as(client, "admin")
+        assert client.post(path + "/release", json=request).status_code == 403
+        assert client.post(path + "/release", json={**request, "factory_id": "huakang-a"}).status_code == 404
+        login_as(client, "warehouse_keeper")
+        solo = current(client.put(path + "/responsibilities", json={**request, "user_ids": [owner], "reason": "轮班"}))
+        request["expected_revision"] = solo["revision"]
+        released = current(client.post(path + "/release", json=request))
+        assert released["owner"] is None and released["users"] == [] and released["can_claim"] and not released["can_release"]
+        assert client.post(path + "/release", json=request).status_code == 409
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonAuditEvent
+        with SessionLocal() as db:
+            events = list(db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.entity_id == entry["id"],
+                CartonAuditEvent.event_type.in_(["CUSTOMER_RESPONSIBILITY_CHANGED", "CUSTOMER_RESPONSIBILITY_RELEASED"]))
+                .order_by(CartonAuditEvent.sequence)))
+            assert [json.loads(event.detail_json)["reason"] for event in events[:2]] == ["", "轮班"]
+            release_events = [event for event in events if event.event_type == "CUSTOMER_RESPONSIBILITY_RELEASED"]
+            assert len(release_events) == 1 and release_events[0].actor_user_id == owner
+            detail = json.loads(release_events[0].detail_json)
+            assert detail["owner_before"] == owner and detail["owner_after"] is None
+            assert detail["before"] == [owner] and detail["after"] == []
+        login_as(client, "carton_warehouse")
+        reclaimed = current(client.post(path + "/claim", json={**SCOPE, "expected_revision": released["revision"]}))
+        assert reclaimed["owner"]["id"] == colleague
+
+
 def test_delegated_colleague_summary_and_order_write_change_without_relogin(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
@@ -166,20 +214,21 @@ def test_same_filename_and_identical_bytes_are_independent_and_archive_does_not_
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
         content = _workbook_bytes("No contract")
-        def upload(client, files):
+        def upload(file):
             response = client.post('/api/carton-mark/assets/batch',
-                data={'factory_id': 'huaxing', 'options_json': json.dumps([{'owner_department': 'pmc-warehouse'} for _ in files])},
-                files=[('files', file) for file in files])
+                data={'factory_id': 'huaxing', 'options_json': json.dumps([{'owner_department': 'pmc-warehouse'}])},
+                files=[('files', file)])
             assert response.status_code == 200, response.text
-            return response.json()
-        first, second = upload(client, [("箱唛格式参考.xlsx", content), ("箱唛格式参考.xlsx", content)])
+            return response.json()[0]
+        file = ("箱唛格式参考.xlsx", content)
+        first, second = upload(file), upload(file)
         assert first["status"] == second["status"] == "created"
         a, b = first["asset"], second["asset"]
         assert a["file_name"] == b["file_name"] and a["id"] != b["id"] and a["sha256"] == b["sha256"]
         assert client.delete(f"/api/carton-mark/assets/{a['id']}", params={**SCOPE, "revision": 1}).status_code == 204
         assert client.get(f"/api/carton-mark/assets/{a['id']}/document", params=SCOPE).status_code == 404
         assert client.get(f"/api/carton-mark/assets/{b['id']}/document", params=SCOPE).content == content
-        third = upload(client, [("箱唛格式参考.xlsx", content)])[0]["asset"]
+        third = upload(file)["asset"]
         assert third["id"] not in {a["id"], b["id"]}
 
 

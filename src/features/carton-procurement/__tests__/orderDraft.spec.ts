@@ -56,6 +56,19 @@ describe('unfinished carton order storage', () => {
     expect(readOrderDraft(saved, context)).toEqual(pending)
   })
 
+  it('opens a pre-kind draft only for regular orders and preserves it when clearing a sample draft', () => {
+    const saved = storage(), legacy = draft()
+    saved.setItem('carton-order-draft:v1:warehouse-a:2:huaxing', JSON.stringify({ version: 1, context, draft: legacy }))
+    expect(readOrderDraft(saved, { ...context, orderKind: 'REGULAR' })).toEqual(legacy)
+    for (const orderKind of ['SAMPLE', 'WORKSHOP_MISC'] as const) {
+      const special = { ...context, orderKind }
+      expect(readOrderDraft(saved, special)).toBeNull()
+      writeOrderDraft(saved, special, { ...legacy, form: { ...legacy.form, requesterName: orderKind } })
+      removeOrderDraft(saved, special)
+      expect(readOrderDraft(saved, context)).toEqual(legacy)
+    }
+  })
+
   it.each([
     { ...context, userId: 'warehouse-b' },
     { ...context, employmentEpoch: 3 },

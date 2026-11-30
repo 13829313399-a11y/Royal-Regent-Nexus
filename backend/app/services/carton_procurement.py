@@ -228,6 +228,22 @@ def get_active_supplier(db: Session, factory_id: str, supplier_id: str | None) -
     return supplier
 
 
+def paper_item_no(order: CartonOrder, line: CartonOrderLine) -> str:
+    if order.order_kind == "REGULAR":
+        return order.item_no
+    return line.item_no or order.item_no
+
+
+def order_supplier(db, factory, supplier_id, kind):
+    if kind == "REGULAR":
+        return get_active_supplier(db, factory, supplier_id)
+    from app.services.carton_supplier_portal import fixed_supplier
+    supplier = fixed_supplier(db, factory)
+    if supplier_id and supplier_id != supplier.id:
+        raise HTTPException(422, "样板或杂单只能发给本厂河源东康供应商")
+    return supplier
+
+
 def list_customers(
     db: Session,
     factory_id: str,
@@ -442,7 +458,7 @@ def delete_customer(db: Session, factory_id: str, customer_id: str, user: AuthCo
 
 
 def _new_number(prefix: str) -> str:
-    return f"{prefix}-{business_now().strftime('%y%m%d')}-{uuid4().hex[:6].upper()}"
+    return f"{prefix}-{business_now().strftime('%y%m%d')}-{uuid4().hex.upper()}"
 
 
 def _input_required(payload, line, *, allow_zero=False):
@@ -520,7 +536,7 @@ def _validate_customer_po_identity(db, factory, customer, contract, item, custom
     if not customer_po:
         return
     candidates = db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
-        CartonOrder.customer_code == customer, CartonOrder.status != "CANCELLED",
+        CartonOrder.order_kind == "REGULAR", CartonOrder.customer_code == customer, CartonOrder.status != "CANCELLED",
         CartonOrder.deleted_at.is_(None),
         CartonOrder.id != exclude_id)).all()
     key = tuple(value.strip().casefold() for value in (contract, item, customer_po))
@@ -528,25 +544,29 @@ def _validate_customer_po_identity(db, factory, customer, contract, item, custom
         raise HTTPException(409, "同客户、合同号、货号及客户 PO 的订单已存在，请核对或在原单追加")
 
 
-def _paper_weight_key(line):
+def _paper_weight_key(line, *, normalize_specification=False):
     get = line.get if isinstance(line, dict) else lambda key: getattr(line, key, None)
-    return tuple(str(get(key) or "").strip() for key in
-                 ("packaging_type", "paper_quality", "specification", "dimension_unit", "unit")) + (
+    specification = str(get("specification") or "").strip()
+    if normalize_specification:
+        from app.services.carton_material_identity import normalize_order_specification
+        specification = normalize_order_specification(specification, "", require_box_height=False)
+    return (*(str(get(key) or "").strip() for key in ("packaging_type", "paper_quality")), specification,
+            *(str(get(key) or "").strip() for key in ("dimension_unit", "unit")),
         str(Decimal(str(get("usage_quantity"))).normalize()) if get("usage_quantity") is not None else "",)
 
 
-def _merge_paper_weights(lines, sources, *, preserve_positions=False):
+def _merge_paper_weights(lines, sources, *, preserve_positions=False, normalize_specification=False):
     """Inherit omitted paper settings from an explicitly selected source or saved order."""
     from app.schemas.carton_procurement import CartonOrderLineCreate
     grouped = {}
     same_paper = {}
     for source in sources:
-        key = _paper_weight_key(source)
+        key = _paper_weight_key(source, normalize_specification=normalize_specification)
         grouped.setdefault(key, []).append(source)
         same_paper.setdefault(key[:-1], []).append(source)
     merged = []
     for index, line in enumerate(lines, 1):
-        key = _paper_weight_key(line)
+        key = _paper_weight_key(line, normalize_specification=normalize_specification)
         matches = grouped.get(key, [])
         # Order edits already identify persisted line slots by position. Keep
         # their snapshots even when two papers share the same material key.
@@ -578,16 +598,32 @@ def create_order(
     order_no: str | None = None,
     commit: bool = True,
     audit_event: str = "ORDER_CREATED",
+    normalize_new_specifications: bool = False,
 ) -> CartonOrder:
     factory_id = require_carton_factory(payload.factory_id)
     _lock_receipt_factory(db, factory_id)
     payload.customer_code = payload.customer_code.strip().upper()
     ensure_customer_operation(db, user, factory_id, payload.customer_code)
     schedule_source = _schedule_source_for_order(db, factory_id, payload)
-    rules = master_data.validate_order(db, factory_id, payload.customer_code, payload.contract_no, payload.item_no, customer_po=payload.customer_po, config_id=payload.master_config_id, config_revision=payload.master_config_revision)
+    regular = payload.order_kind == "REGULAR"
+    if normalize_new_specifications:
+        from app.services.carton_material_identity import normalize_order_specification
+        for index, line in enumerate(payload.lines, 1):
+            try:
+                line.specification = normalize_order_specification(
+                    line.specification, line.packaging_type,
+                    require_box_height=regular, allow_empty=payload.quantity_basis == "EXPLICIT",
+                )
+            except ValueError as error:
+                raise HTTPException(422, f"第 {index} 条纸品：{error}") from error
+    if not regular and (schedule_source or payload.master_config_id):
+        raise HTTPException(422, "排期及货号配置仅可用于正单")
+    rules = (master_data.validate_order(db, factory_id, payload.customer_code, payload.contract_no, payload.item_no,
+        customer_po=payload.customer_po, config_id=payload.master_config_id, config_revision=payload.master_config_revision)
+        if regular else master_data.due_rules(db, factory_id, payload.customer_code))
     # Source validation holds the factory lock and checks current ownership. Distinct
     # SO demands may legitimately share the same actual P/O#.
-    if not schedule_source:
+    if regular and not schedule_source:
         _validate_customer_po_identity(db, factory_id, payload.customer_code, payload.contract_no, payload.item_no, payload.customer_po)
     planned = (derive_carton_plan_due_date(payload.order_date, payload.customer_due_date, rules["lead_days"])
                if payload.customer_due_date and payload.quantity_basis == "CALCULATED" and not payload.plan_date_manual
@@ -595,20 +631,23 @@ def create_order(
     if payload.master_config_id:
         from app.models.carton_master import CartonMasterRecord
         config = json.loads(db.get(CartonMasterRecord, payload.master_config_id).data_json)
-        payload.lines = _merge_paper_weights(payload.lines, config.get("lines", []))
-    customer = get_active_customer(db, factory_id, payload.customer_code)
+        payload.lines = _merge_paper_weights(
+            payload.lines, config.get("lines", []), normalize_specification=normalize_new_specifications,
+        )
+    customer = get_active_customer(db, factory_id, payload.customer_code) if payload.customer_code else None
     from app.services.carton_order_split import schedule_matches
-    if not schedule_source and schedule_matches(db, factory_id, {"schedule_customer_code": customer.customer_code,
+    if regular and not schedule_source and schedule_matches(db, factory_id, {"schedule_customer_code": customer.customer_code,
             "contract_no": payload.contract_no, "item_no": payload.item_no, "customer_po": payload.customer_po}):
         raise HTTPException(409, "该合同货号已关联拆分采购，请核对原单拆分记录；增加需求请另行追加，勿重复下单")
-    supplier = get_active_supplier(db, factory_id, payload.supplier_id)
+    supplier = order_supplier(db, factory_id, payload.supplier_id, payload.order_kind)
     product_name = payload.product_name
     product_name_source = "submitted"
-    if not product_name:
+    if regular and not product_name:
         historical_product_name = db.scalar(
             select(CartonOrder.product_name)
             .where(
                 CartonOrder.factory_id == factory_id,
+                CartonOrder.order_kind == "REGULAR",
                 CartonOrder.item_no == payload.item_no,
                 CartonOrder.customer_code == customer.customer_code,
                 CartonOrder.product_name != "",
@@ -621,12 +660,17 @@ def create_order(
             product_name_source = "item_history"
     timestamp = now_text()
     order_id = f"CTO-{uuid4().hex}"
+    if payload.workshop_id:
+        master_data.workshop_snapshot(db, factory_id, payload.workshop_id)
     order = CartonOrder(
         id=order_id,
         factory_id=factory_id,
-        order_no=order_no or _new_number("CT"),
-        customer_code=customer.customer_code,
-        customer_name=customer.customer_name,
+        order_no=order_no or (_new_number("CT") if regular else "SP-" + uuid4().hex[:16].upper()),
+        order_kind=payload.order_kind,
+        requester_name=payload.requester_name.strip() or ("" if regular else user.display_name),
+        workshop_id=payload.workshop_id.strip(),
+        customer_code=customer.customer_code if customer else "",
+        customer_name=customer.customer_name if customer else "",
         supplier_id=supplier.id,
         supplier_name_snapshot=supplier.supplier_name,
         customer_po=payload.customer_po,
@@ -648,7 +692,7 @@ def create_order(
         rush_reason=payload.rush_reason if payload.rush else "",
         rush_at=timestamp if payload.rush else None,
         rush_by=user.id if payload.rush else None,
-        status="CONFIRMED",
+        status="CONFIRMED" if regular else "DRAFT",
         note=payload.note,
         revision=1,
         created_by=user.id,
@@ -669,9 +713,9 @@ def create_order(
                 factory_id=factory_id,
                 order_id=order_id,
                 line_no=index,
-                customer_code=customer.customer_code,
+                customer_code=customer.customer_code if customer else "",
                 contract_no=payload.contract_no,
-                item_no=payload.item_no,
+                item_no=(line.item_no if line.item_no is not None and not regular else payload.item_no),
                 packaging_type=line.packaging_type,
                 paper_quality=line.paper_quality,
                 specification=line.specification,
@@ -710,7 +754,7 @@ def create_order(
             "product_order_quantity": order.product_order_quantity,
             "quantity_basis": order.quantity_basis,
             "paper_demand": [{"packaging_type": line.packaging_type, "paper_quality": line.paper_quality, "specification": line.specification, "unit": line.unit, "net_weight_kg": str(line.net_weight_kg) if line.net_weight_kg is not None else None, "gross_weight_kg": str(line.gross_weight_kg) if line.gross_weight_kg is not None else None, "required_quantity": str(_input_required(payload, line)), "usage_quantity": str(line.usage_quantity) if line.usage_quantity is not None else None, "quantity_rule": rule_data(line)} for line in payload.lines],
-            "status": "CONFIRMED",
+            "status": order.status, "order_kind": order.order_kind,
             "product_name_source": product_name_source,
         },
     )
@@ -736,23 +780,83 @@ def create_order(
     return order
 
 
-def get_order_by_no(db: Session, factory_id: str, order_no: str) -> CartonOrder:
-    order = db.scalar(
-        select(CartonOrder).where(
-            CartonOrder.factory_id == factory_id,
-            CartonOrder.order_no == order_no,
-            CartonOrder.deleted_at.is_(None),
-        )
-    )
+def get_order_by_no(db: Session, factory_id: str, order_no: str, *, order_kind: str | None = None) -> CartonOrder:
+    query = select(CartonOrder).where(CartonOrder.factory_id == factory_id,
+        CartonOrder.order_no == order_no, CartonOrder.deleted_at.is_(None))
+    if order_kind is not None:
+        query = query.where(CartonOrder.order_kind == order_kind)
+    order = db.scalar(query)
     if order is None:
         raise HTTPException(status_code=404, detail="纸箱订单不存在")
     return order
 
 
+def get_regular_order_by_no(db, factory_id, order_no):
+    return get_order_by_no(db, factory_id, order_no, order_kind="REGULAR")
+
+
+def ensure_draft_editor(db, user, factory, *, order=None, kind=None):
+    from app.services.carton_special_requests import allowed
+    if allowed(user, factory, "order_write"):
+        return
+    if not allowed(user, factory, "special_request_submit") or (order.order_kind if order else kind) not in {"SAMPLE", "WORKSHOP_MISC"}:
+        raise HTTPException(403, "当前岗位仅可提报自己的样板或杂单草稿")
+    if order and (order.created_by != user.id or order.status not in {"DRAFT", "CONFIRMED"}):
+        raise HTTPException(403, "只可办理本人未锁定的样板或杂单草稿")
+    if order:
+        ensure_customer_operation(db, user, factory, order.customer_code)
+
+
+def ensure_order_resources(db, user, order):
+    """Native sample/miscellaneous detail uses the same scope as its ledger."""
+    if order.order_kind == "REGULAR":
+        return
+    from app.services.carton_special_requests import allowed, can_read_others
+    if not can_read_others(user, order.factory_id) and not allowed(user, order.factory_id, "order_adjust"):
+        if not (allowed(user, order.factory_id, "read") or allowed(user, order.factory_id, "special_request_submit")):
+            raise HTTPException(403, "没有本厂纸箱订单读取权限")
+        if order.created_by != user.id or order.status not in {"DRAFT", "CONFIRMED"}:
+            raise HTTPException(403, "只可查看本人未锁定的样板或杂单草稿")
+    ensure_customer_operation(db, user, order.factory_id, order.customer_code)
+
+
+def imported_demand_order_date(required_date):
+    today = business_now().date()
+    if required_date < today:
+        raise HTTPException(422, "需用日期早于本次下单日，请核实并补正本单计划交期")
+    return today.isoformat()
+
+
+def create_imported_demand(db, user, demand):
+    ensure_draft_editor(db, user, demand.factory_id, kind=demand.kind)
+    if demand.kind not in {"SAMPLE", "WORKSHOP_MISC"}:
+        raise HTTPException(422, "仅可提报样板或杂单")
+    customer = get_active_customer(db, demand.factory_id, demand.customer_code) if demand.customer_code else None
+    item_nos = {paper.item_no for paper in demand.lines if paper.item_no}
+    body = CartonOrderCreate(factory_id=demand.factory_id, order_kind=demand.kind, quantity_basis="EXPLICIT",
+        customer_code=customer.customer_code if customer else "", customer_name=customer.customer_name if customer else "",
+        requester_name=demand.requester_name, workshop_id=demand.workshop_id, product_name=demand.title,
+        item_no=next(iter(item_nos)) if len(item_nos) == 1 else "", note=demand.purpose, order_date=imported_demand_order_date(demand.required_date),
+        due_date=demand.required_date.isoformat(), lines=[dict(item_no=item.item_no, packaging_type=item.packaging_type,
+            paper_quality=item.paper_quality, specification=item.specification, dimension_unit=item.dimension_unit,
+            required_quantity=item.quantity, unit=item.unit) for item in demand.lines])
+    return create_order(db, body, user, commit=False)
+
+
+def authorize_import_result(db, user, factory, identifier):
+    order = db.get(CartonOrder, identifier)
+    if order and order.factory_id == factory and not order.deleted_at:
+        ensure_draft_editor(db, user, factory, order=order)
+        ensure_customer_operation(db, user, factory, order.customer_code)
+    else:
+        from app.services.carton_special_requests import access
+        access(db, user, factory, identifier)
+
+
 def create_order_response(db: Session, payload: CartonOrderCreate, user: AuthContext) -> CartonOrderOut:
     """Keep a durable response for a single browser submission, including blank PO orders."""
     if payload.request_id is None:
-        return order_out(db, create_order(db, payload, user))
+        return order_out(db, create_order(db, payload, user, normalize_new_specifications=True))
     factory_id = require_carton_factory(payload.factory_id)
     _lock_receipt_factory(db, factory_id)
     ensure_customer_operation(db, user, factory_id, payload.customer_code.strip().upper())
@@ -769,7 +873,15 @@ def create_order_response(db: Session, payload: CartonOrderCreate, user: AuthCon
         return value
 
     body = canonical(payload.model_dump(exclude={"request_id"}))
+    # Preserve the pre-unification fingerprint for unchanged regular requests.
+    if body["order_kind"] == "REGULAR":
+        del body["order_kind"]
+    for key in ("requester_name", "workshop_id"):
+        if not body[key]:
+            del body[key]
     for line in body["lines"]:
+        if line["item_no"] is None:
+            del line["item_no"]
         if line["process_note"] is None:
             del line["process_note"]
     body["customer_code"] = payload.customer_code.strip().upper()
@@ -784,11 +896,18 @@ def create_order_response(db: Session, payload: CartonOrderCreate, user: AuthCon
         if order is None or order.factory_id != factory_id or order.deleted_at is not None:
             raise HTTPException(409, "本次提交的原订单已删除，请核对历史记录后重新新建")
         ensure_customer_operation(db, user, factory_id, order.customer_code)
+        ensure_draft_editor(db, user, factory_id, order=order)
         result = CartonOrderOut.model_validate(evidence["result"])
         db.commit()
         return result
+    if payload.order_kind != "REGULAR":
+        from app.services.carton_special_requests import replay_id
+        archived = db.scalar(select(CartonAuditEvent.id).where(CartonAuditEvent.id == replay_id(user, payload),
+            CartonAuditEvent.factory_id == factory_id, CartonAuditEvent.entity_type == "carton_special_request"))
+        if archived:
+            raise HTTPException(409, "此提交标识已有历史纸品单据，请先核对原记录")
     try:
-        order = create_order(db, payload, user, commit=False)
+        order = create_order(db, payload, user, commit=False, normalize_new_specifications=True)
         result = order_out(db, order)
         event = db.scalar(select(CartonAuditEvent).where(
             CartonAuditEvent.entity_id == order.id, CartonAuditEvent.event_type == "ORDER_CREATED"))
@@ -863,6 +982,7 @@ def _purchase_order_pending_change(
     lines: list[CartonOrderLine],
     latest_issue: CartonPurchaseOrderIssue | None,
 ) -> tuple[str, Decimal, int, dict[str, object]]:
+    order_kind = getattr(order, "order_kind", "REGULAR")
     previous = _purchase_order_snapshot(latest_issue)
     cancelled = order.status == "CANCELLED"
     before_product_quantity = quantity(Decimal(str(previous.get("after_product_quantity") or 0)))
@@ -885,6 +1005,7 @@ def _purchase_order_pending_change(
             {
                 "id": line.id,
                 "line_no": line.line_no,
+                **({"item_no": line.item_no} if order_kind != "REGULAR" else {}),
                 "packaging_type": line.packaging_type,
                 "paper_quality": line.paper_quality,
                 "specification": line.specification,
@@ -931,6 +1052,7 @@ def _purchase_order_pending_change(
             "id": order.id,
             "factory_id": order.factory_id,
             "order_no": order.order_no,
+            **({"order_kind": order_kind} if order_kind != "REGULAR" else {}),
             "customer_code": order.customer_code,
             "customer_name": order.customer_name,
             "supplier_id": order.supplier_id,
@@ -1375,6 +1497,9 @@ def bulk_delete_history_orders(db: Session, payload: CartonHistoryOrderBulkDelet
 
 
 def bulk_delete_orders(db: Session, payload: CartonOrderBulkDeleteRequest, user: AuthContext, *, history_only: bool = False, commit: bool = True) -> None:
+    delete_reason = (getattr(payload, "reason", "") or "").strip()
+    if len(delete_reason) < 4:
+        raise HTTPException(422, "删除原因至少需要四个字符")
     factory_id = require_carton_factory(payload.factory_id)
     _lock_receipt_factory(db, factory_id)
     orders = []
@@ -1392,7 +1517,7 @@ def bulk_delete_orders(db: Session, payload: CartonOrderBulkDeleteRequest, user:
         orders.append(order)
     operation_id = f"{'HDEL' if history_only else 'ODEL'}-{uuid4().hex}"
     for order in orders:
-        _delete_order(db, order, payload.reason, user, operation_id, "HISTORY_ORDER_DELETED" if history_only else "ORDER_DELETED")
+        _delete_order(db, order, delete_reason, user, operation_id, "HISTORY_ORDER_DELETED" if history_only else "ORDER_DELETED")
     db.commit() if commit else db.flush()
 
 
@@ -1514,6 +1639,49 @@ def update_order_dates(
     return order
 
 
+def supplement_sent_order(db, user, order_no, payload):
+    from app.services.carton_supplier_evidence_guard import ensure_evidence_open
+    factory = require_carton_factory(payload.factory_id)
+    _lock_receipt_factory(db, factory)
+    order = get_order_by_no(db, factory, order_no)
+    ensure_customer_operation(db, user, factory, order.customer_code)
+    additions = {name: getattr(payload, name).strip() for name in ("customer_code", "contract_no", "item_no")
+                 if getattr(payload, name).strip()}
+    if order.order_kind == "REGULAR" or order.status != "PENDING_SUPPLIER" or any(getattr(order, key) for key in additions):
+        raise HTTPException(409, "只可补录已锁定样板或杂单上尚未填写的资料")
+    customer = None
+    if "customer_code" in additions:
+        customer = get_active_customer(db, factory, additions["customer_code"].upper())
+        ensure_customer_operation(db, user, factory, customer.customer_code)
+        additions["customer_code"] = customer.customer_code
+    if order.revision != payload.expected_revision:
+        raise HTTPException(409, "订单版本已变化，请刷新核对")
+    rows = _order_lines(db, order.id)
+    if db.scalar(select(CartonReceiptLine.id).where(CartonReceiptLine.order_line_id.in_([row.id for row in rows])).limit(1)):
+        raise HTTPException(409, "已有收料记录，请先按原单核实收料和库存归属")
+    timestamp = now_text()
+    for code in {order.customer_code, additions.get("customer_code", order.customer_code)}:
+        for day in {order.order_date, timestamp[:10]}:
+            _ensure_period_open(db, factory, code, day)
+    ensure_evidence_open(db, factory, order.supplier_id, order.order_date, timestamp[:10])
+    for field, value in additions.items():
+        if any(getattr(row, field) and getattr(row, field) != value for row in rows):
+            raise HTTPException(409, "纸品已有不同资料，请核对逐行来源")
+    for field, value in additions.items():
+        setattr(order, field, value)
+        for row in rows:
+            setattr(row, field, value)
+    if customer:
+        order.customer_name = customer.customer_name
+    order.revision += 1
+    order.updated_by, order.updated_by_name, order.updated_at = user.id, user.display_name, timestamp
+    _audit(db, user, factory, "ORDER_INFO_SUPPLEMENTED", "carton_order", order.id,
+           {"order_no": order.order_no, "supplemented": additions,
+            "reason": payload.reason, "revision": order.revision})
+    db.commit()
+    return order
+
+
 def update_order(
     db: Session,
     order_no: str,
@@ -1524,6 +1692,11 @@ def update_order(
     factory_id = require_carton_factory(payload.factory_id)
     _lock_receipt_factory(db, factory_id)
     order = get_order_by_no(db, factory_id, order_no)
+    ensure_draft_editor(db, user, factory_id, order=order)
+    if payload.order_kind != order.order_kind:
+        raise HTTPException(422, "订单类型创建后不可修改")
+    if order.customer_code and not payload.customer_code:
+        raise HTTPException(422, "已确定的客户不得清空")
     from app.services.carton_print_split import guard as print_guard
     print_guard(db, order)
     ensure_customer_operation(db, user, factory_id, order.customer_code)
@@ -1560,7 +1733,7 @@ def update_order(
         else None
     )
     supplier = (
-        get_active_supplier(db, factory_id, payload.supplier_id)
+        order_supplier(db, factory_id, payload.supplier_id, order.order_kind)
         if payload.supplier_id and payload.supplier_id != order.supplier_id
         else None
     )
@@ -1587,7 +1760,13 @@ def update_order(
         )
         for line in payload.lines
     ]
-    structural_changed = any(
+    metadata_changes = {
+        name: getattr(payload, name).strip() for name in ("requester_name", "workshop_id")
+        if name in payload.model_fields_set and getattr(payload, name).strip() != getattr(order, name)
+    }
+    if metadata_changes.get("workshop_id"):
+        master_data.workshop_snapshot(db, factory_id, metadata_changes["workshop_id"])
+    structural_changed = bool(metadata_changes) or any(
         (
             target_customer_code != order.customer_code,
             target_supplier_id != order.supplier_id,
@@ -1601,6 +1780,10 @@ def update_order(
             payload.quantity_basis != order.quantity_basis,
             payload.quantity_basis == "EXPLICIT" and [line.required_quantity for line in payload.lines] != [line.required_quantity for line in existing_lines],
             payload.order_date != order.order_date,
+            order.order_kind != "REGULAR" and any(
+                new.item_no is not None and new.item_no != old.item_no
+                for new, old in zip(payload.lines, existing_lines)
+            ),
             target_line_signatures != [_order_line_signature(line) for line in existing_lines],
         )
     )
@@ -1616,9 +1799,9 @@ def update_order(
         target_due_date = payload.due_date
     # Existing orders retain their snapshot: changing a date/note must not reapply
     # newly introduced master rules or invalidate a previously selected configuration.
-    if structural_changed:
+    if structural_changed and order.order_kind == "REGULAR":
         master_data.validate_order(db, factory_id, target_customer_code, payload.contract_no, payload.item_no, customer_po=payload.customer_po, config_id=payload.master_config_id, config_revision=payload.master_config_revision)
-    if structural_changed:
+    if structural_changed and order.order_kind == "REGULAR":
         _validate_customer_po_identity(db, factory_id, target_customer_code, payload.contract_no, payload.item_no, payload.customer_po, order.id)
     schedule_changed = (
         target_customer_due_date != order.customer_due_date
@@ -1657,6 +1840,8 @@ def update_order(
         "required_quantities": [str(line.required_quantity) for line in existing_lines],
     }
     if structural_changed:
+        for name, value in metadata_changes.items():
+            setattr(order, name, value)
         order.customer_code = target_customer_code
         order.customer_name = target_customer_name
         order.supplier_id = target_supplier_id
@@ -1681,7 +1866,12 @@ def update_order(
             line.line_no = index
             line.customer_code = target_customer_code
             line.contract_no = payload.contract_no
-            line.item_no = payload.item_no
+            if order.order_kind == "REGULAR":
+                line.item_no = payload.item_no
+            elif input_line.item_no is not None:
+                line.item_no = input_line.item_no
+            elif payload.item_no or not line.item_no:
+                line.item_no = payload.item_no
             line.packaging_type = input_line.packaging_type
             line.paper_quality = input_line.paper_quality
             line.specification = input_line.specification
@@ -1775,7 +1965,8 @@ def submit_order_to_supplier(
         raise HTTPException(status_code=409, detail="只有待下单且尚未确认锁定的订单可以确认")
     _require_order_complete(db, order)
 
-    master_data.validate_order(db, factory_id, order.customer_code, order.contract_no, order.item_no, customer_po=order.customer_po)
+    if order.order_kind == "REGULAR":
+        master_data.validate_order(db, factory_id, order.customer_code, order.contract_no, order.item_no, customer_po=order.customer_po)
     previous_status = order.status
     order.status = "PENDING_SUPPLIER"
     order.revision += 1
@@ -1798,7 +1989,8 @@ def submit_order_to_supplier(
             "revision": order.revision,
         },
     )
-    master_data.seed_first_number_formats(db, factory_id, order, user)
+    if order.order_kind == "REGULAR":
+        master_data.seed_first_number_formats(db, factory_id, order, user)
     create_purchase_order_issue(db, order, order.revision, user, commit=False, already_locked=True)
     master_data.sync_history(db, factory_id)
     db.commit()
@@ -1828,7 +2020,8 @@ def bulk_submit_orders_to_supplier(
     timestamp = now_text()
     by_supplier = defaultdict(list)
     for order in orders:
-        by_supplier[order.supplier_id].append(order)
+        if order.order_kind == "REGULAR":
+            by_supplier[order.supplier_id].append(order)
     batches_by_order = {}
     for supplier_orders in by_supplier.values():
         if len(supplier_orders) > 1:
@@ -1836,7 +2029,8 @@ def bulk_submit_orders_to_supplier(
             for order, issue_id in zip(supplier_orders, batch["issue_ids"]):
                 batches_by_order[order.id] = (batch, issue_id)
     for order in orders:
-        master_data.validate_order(db, factory_id, order.customer_code, order.contract_no, order.item_no, customer_po=order.customer_po)
+        if order.order_kind == "REGULAR":
+            master_data.validate_order(db, factory_id, order.customer_code, order.contract_no, order.item_no, customer_po=order.customer_po)
         previous_status = order.status
         order.status = "PENDING_SUPPLIER"
         order.revision += 1
@@ -1860,7 +2054,8 @@ def bulk_submit_orders_to_supplier(
                 "bulk": True,
             },
         )
-        master_data.seed_first_number_formats(db, factory_id, order, user)
+        if order.order_kind == "REGULAR":
+            master_data.seed_first_number_formats(db, factory_id, order, user)
         batch, issue_id = batches_by_order.get(order.id, (None, None))
         create_purchase_order_issue(db, order, order.revision, user, commit=False, already_locked=True,
                                     purchase_batch=batch, issue_id=issue_id)
@@ -1940,6 +2135,7 @@ def append_order(
     if order.revision != payload.expected_revision:
         raise HTTPException(status_code=409, detail="订单已被其他人更新，请刷新后重试")
     if order.status not in {
+        "DRAFT",
         "CONFIRMED",
         "PENDING_SUPPLIER",
         "PARTIALLY_RECEIVED",
@@ -2296,7 +2492,7 @@ def return_order(
             customer_code=order.customer_code,
             customer_name=order.customer_name,
             contract_no=order.contract_no,
-            item_no=order.item_no,
+            item_no=paper_item_no(order, line),
             packaging_type=line.packaging_type,
             paper_quality=line.paper_quality,
             specification=line.specification,
@@ -2593,12 +2789,20 @@ def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -
         CartonPurchaseOrderIssue.document_type == "INITIAL",
     ).limit(1))) if order.status not in {"DRAFT", "CONFIRMED"} else None
     from app.services.carton_material_correction import records as material_records
-    corrections = material_records(db, order.factory_id, order.id)
+    corrections = projection["material_corrections"] if projection is not None else material_records(db, order.factory_id, order.id)
     approved_materials = {row['order_line_id']: row['id'] for row in corrections if row['status'] == 'APPROVED'}
     from app.services.carton_order_split_trace import schedule_split_sources
     from app.services.carton_print_split import order_info as print_order_info
     from app.services.carton_order_division import order_info as division_info
+    candidates = {item["replenishment_issue_id"]: item["document_no"]
+                  for line in lines for item in replenishment_options.get(line.id, [])}
+    if candidates:
+        from app.services.carton_replenishment_receipts import used_issue_ids
+        used = projection["used_replenishments"] if projection is not None else used_issue_ids(db, order.factory_id, candidates)
+        candidates = {key: value for key, value in candidates.items() if key not in used}
     return CartonOrderOut(
+        undoable_replenishments=[{"issue_id": key, "document_no": value} for key, value in sorted(candidates.items())],
+        order_kind=order.order_kind, requester_name=order.requester_name, workshop_id=order.workshop_id,
         order_split=division_info(db, order),
         print_split=print_order_info(db, order),
         material_corrections=corrections,
@@ -2648,6 +2852,7 @@ def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -
                                     if protected_product_quantity is not None else None),
         lines=[
             CartonOrderLineOut(
+                item_no=paper_item_no(order, line),
                 material_correction_id=approved_materials.get(line.id, ""),
                 id=line.id,
                 line_no=line.line_no,
@@ -2681,6 +2886,18 @@ def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -
     )
 
 
+def readable_order_predicate(user, factory_id, *, receiving=False):
+    from app.services.carton_special_requests import can_read_others, allowed
+    scope = customer_predicate(user, factory_id, CartonOrder.customer_code)
+    if not (can_read_others(user, factory_id) or allowed(user, factory_id, "order_adjust")):
+        scope = and_(scope, CartonOrder.created_by == user.id, CartonOrder.status.in_(("DRAFT", "CONFIRMED")))
+    if receiving:
+        from app.services.carton_customer_assignment import can_receive_all_customers
+        if can_receive_all_customers(user, factory_id):
+            scope = or_(scope, CartonOrder.status.in_(("PENDING_SUPPLIER", "PARTIALLY_RECEIVED", "COMPLETED")))
+    return or_(CartonOrder.order_kind == "REGULAR", scope)
+
+
 def list_orders(
     db: Session,
     factory_id: str,
@@ -2695,9 +2912,16 @@ def list_orders(
     customer_name: str = "", order_from: str = "", order_to: str = "",
     due_filter: str = "ALL", sort: str = "ORDER_DESC", collaboration_filter: str = "ALL",
     statistics: dict | None = None,
+    order_kind: str = "REGULAR", order_reader=None, include_regular: bool = True, receiving: bool = False,
     user: AuthContext | None = None,
 ) -> tuple[int, list[CartonOrder]]:
     query = select(CartonOrder).where(CartonOrder.factory_id == factory_id, CartonOrder.deleted_at.is_(None))
+    if order_kind != "ALL":
+        query = query.where(CartonOrder.order_kind == order_kind)
+    if not include_regular:
+        query = query.where(CartonOrder.order_kind != "REGULAR")
+    if order_reader is not None:
+        query = query.where(readable_order_predicate(order_reader, factory_id, receiving=receiving))
     if user is not None:
         query = query.where(customer_predicate(user, factory_id, CartonOrder.customer_code))
     if customer_code:
@@ -2754,6 +2978,7 @@ def list_orders(
         from app.services.carton_supplier_portal import acceptance_order_ids
         matches = acceptance_order_ids(db, list(db.scalars(query)), collaboration_filter)
         query = query.where(CartonOrder.id.in_(matches))
+    unpaginated = statistics is None and limit is None and offset == 0
     if statistics is not None:
         selected_ids = query.with_only_columns(CartonOrder.id).subquery()
         totals = db.execute(select(func.count(),
@@ -2762,7 +2987,7 @@ def list_orders(
         ).select_from(CartonOrder).where(CartonOrder.id.in_(select(selected_ids.c.id)))).one()
         total = totals[0]
         statistics.update(zip(("overdue", "today", "dueSoon", "pending"), (int(value or 0) for value in totals[1:])))
-    else:
+    elif not unpaginated:
         total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
     if limit == 0:
         return int(total), []
@@ -2782,7 +3007,7 @@ def list_orders(
             .offset(offset)
         ).all()
     )
-    return int(total), rows
+    return len(rows) if unpaginated else int(total), rows
 
 
 def _normalized_item_no(value: str) -> str:
@@ -2837,7 +3062,7 @@ def search_order_history_items(
         db.scalars(
             select(CartonOrder)
             .where(
-                CartonOrder.factory_id == factory_id,
+                CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory_id,
                 CartonOrder.status != "CANCELLED",
                 CartonOrder.customer_code.in_(list(active_customers)),
             )
@@ -2986,6 +3211,8 @@ def create_receipt(db: Session, payload: CartonReceiptCreate, user: AuthContext)
     if fingerprint_payload.get("legacy_correction_receipt_id") is None:
         fingerprint_payload.pop("legacy_correction_receipt_id", None)
     for paper in fingerprint_payload.get("lines", []):
+        if not paper.get("supplier_extra_line_id"):
+            paper.pop("supplier_extra_line_id", None)
         if not paper.get("special_source_line_id"):
             paper.pop("special_source_line_id", None)
     fingerprint = hashlib.sha256(json.dumps(fingerprint_payload,
@@ -3033,6 +3260,8 @@ def _create_receipt(db: Session, payload: CartonReceiptCreate, user: AuthContext
     _lock_receipt_factory(db, factory_id)
     from app.services.carton_print_split import guard_receipts
     guard_receipts(db, factory_id, [line.order_line_id for line in payload.lines if line.order_line_id])
+    receipt_locations = positions.selected_locations(db, factory_id, (
+        part.location_id for line in payload.lines for part in line.location_allocations))
     special_sources = {}
     classified_customers = supplier_classified_customers or {}
     if classified_customers and (not supplier_shipment_id or not set(classified_customers).issubset({"__SAMPLE__", "__WORKSHOP_MISC__", "__SUPPLIER_GIFT__"})):
@@ -3041,6 +3270,16 @@ def _create_receipt(db: Session, payload: CartonReceiptCreate, user: AuthContext
     if payload.legacy_correction_receipt_id:
         from app.services.carton_special_requests import validate_legacy_correction
         legacy_correction = validate_legacy_correction(db, user, payload)
+    extra_ids = {line.supplier_extra_line_id for line in payload.lines if line.supplier_extra_line_id}
+    if extra_ids:
+        if not supplier_shipment_id:
+            raise HTTPException(422, "额外行必须沿原供应商送货单验收")
+        from app.models.carton_supplier_portal import SupplierShipmentUnmatchedLine
+        valid = set(db.scalars(select(SupplierShipmentUnmatchedLine.id).where(
+            SupplierShipmentUnmatchedLine.shipment_id == supplier_shipment_id,
+            SupplierShipmentUnmatchedLine.id.in_(extra_ids))))
+        if valid != extra_ids or any(line.order_line_id for line in payload.lines if line.supplier_extra_line_id):
+            raise HTTPException(422, "额外行归属与原供应商送货单不一致")
     if any(line.special_source_line_id for line in payload.lines):
         if not special_request_id:
             raise HTTPException(422, "特殊需求收料必须沿原需求送货单验收，不可直接入库")
@@ -3222,7 +3461,7 @@ def _create_receipt(db: Session, payload: CartonReceiptCreate, user: AuthContext
                 "customer_code": order.customer_code,
                 "customer_name": order.customer_name,
                 "contract_no": order.contract_no,
-                "item_no": order.item_no,
+                "item_no": paper_item_no(order, order_line),
                 "packaging_type": order_line.packaging_type,
                 "paper_quality": order_line.paper_quality,
                 "specification": receipt_specification(db, order_line),
@@ -3243,7 +3482,7 @@ def _create_receipt(db: Session, payload: CartonReceiptCreate, user: AuthContext
                 "order_line_id": None,
                 "customer_code": "__UNORDERED__" if input_line.unordered_receipt else input_line.customer_code if input_line.customer_code in classified_customers else customer.customer_code,
                 "customer_name": "无落单入库" if input_line.unordered_receipt else classified_customers[input_line.customer_code] if input_line.customer_code in classified_customers else customer.customer_name,
-                "contract_no": input_line.contract_no if input_line.unordered_receipt else (input_line.contract_no or payload.delivery_note_no),
+                "contract_no": input_line.contract_no if input_line.unordered_receipt or input_line.supplier_extra_line_id else (input_line.contract_no or payload.delivery_note_no),
                 "item_no": input_line.item_no,
                 "packaging_type": input_line.packaging_type,
                 "paper_quality": input_line.paper_quality,
@@ -3285,7 +3524,7 @@ def _create_receipt(db: Session, payload: CartonReceiptCreate, user: AuthContext
                 currency=snapshot["currency"],
                 location=input_line.location,
                 location_allocations_json=json.dumps(positions.validate_allocations(db, factory_id,
-                    [a.model_dump(mode="json") for a in input_line.location_allocations], effective)),
+                    [a.model_dump(mode="json") for a in input_line.location_allocations], effective, locations=receipt_locations)),
                 feedback_note=input_line.feedback_note,
             )
         )
@@ -3424,15 +3663,31 @@ def list_receipts(
             SpecialShipment.id == SpecialShipmentLine.shipment_id).join(SpecialRequest,
             SpecialRequest.id == SpecialShipment.request_id).where(CartonReceiptLine.factory_id == factory_id,
                 SpecialReceiptLink.factory_id == factory_id, SpecialRequest.factory_id == factory_id)
+        native = select(CartonReceiptLine.receipt_id).join(CartonOrderLine,
+            CartonOrderLine.id == CartonReceiptLine.order_line_id).join(CartonOrder,
+            CartonOrder.id == CartonOrderLine.order_id).where(CartonReceiptLine.factory_id == factory_id,
+            CartonOrder.factory_id == factory_id)
         if business_kind == 'PURCHASE':
-            query = query.where(CartonReceipt.id.in_(select(CartonReceiptLine.receipt_id).where(
-                CartonReceiptLine.factory_id == factory_id, CartonReceiptLine.order_line_id.is_not(None))))
-        elif business_kind == 'LEGACY':
-            query = query.where(CartonReceipt.id.not_in(linked), CartonReceipt.id.not_in(
-                select(CartonReceiptLine.receipt_id).where(CartonReceiptLine.factory_id == factory_id,
-                    CartonReceiptLine.order_line_id.is_not(None))))
+            query = query.where(CartonReceipt.id.in_(native.where(CartonOrder.order_kind == 'REGULAR')))
         else:
-            query = query.where(CartonReceipt.id.in_(linked.where(SpecialRequest.kind == business_kind)))
+            from app.models.carton_price_review import CartonPriceReview
+            from app.services.carton_source_links import extra_classifications
+            extras = db.execute(select(CartonReceiptLine.id, CartonReceiptLine.receipt_id, CartonPriceReview.shipment_id,
+                CartonPriceReview.shipment_line_id).join(CartonPriceReview, CartonPriceReview.receipt_line_id == CartonReceiptLine.id)
+                .where(CartonReceiptLine.factory_id == factory_id, CartonReceiptLine.order_line_id.is_(None),
+                       CartonPriceReview.factory_id == factory_id, CartonPriceReview.source_kind == 'REGULAR')).all()
+            classifications = extra_classifications(db, factory_id, {row.shipment_id for row in extras})
+            if business_kind == 'LEGACY':
+                archived_lines = select(SpecialReceiptLink.receipt_line_id).where(SpecialReceiptLink.factory_id == factory_id)
+                classified_lines = [row.id for row in extras if (row.receipt_id, row.shipment_line_id) in classifications]
+                unclassified = select(CartonReceiptLine.receipt_id).where(CartonReceiptLine.factory_id == factory_id,
+                    CartonReceiptLine.order_line_id.is_(None), CartonReceiptLine.id.not_in(archived_lines),
+                    CartonReceiptLine.id.not_in(classified_lines))
+                query = query.where(CartonReceipt.id.in_(unclassified))
+            else:
+                extra_ids = {row.receipt_id for row in extras if classifications.get((row.receipt_id, row.shipment_line_id)) == business_kind}
+                query = query.where(or_(CartonReceipt.id.in_(native.where(CartonOrder.order_kind == business_kind)),
+                    CartonReceipt.id.in_(linked.where(SpecialRequest.kind == business_kind)), CartonReceipt.id.in_(extra_ids)))
     if receipt_id:
         query = query.where(CartonReceipt.id == receipt_id)
     if status_filter:
@@ -3469,9 +3724,13 @@ def list_receipts(
                 )
             )
         if search:
+            numbered_orders = select(CartonReceiptLine.receipt_id).join(CartonOrderLine,
+                CartonOrderLine.id == CartonReceiptLine.order_line_id).join(CartonOrder, CartonOrder.id == CartonOrderLine.order_id
+                ).where(CartonReceiptLine.factory_id == factory_id, CartonOrder.factory_id == factory_id,
+                        CartonOrder.order_no.ilike(pattern, escape="!"))
             query = query.where(
                 or_(
-                    CartonReceipt.id.in_(line_query),
+                    CartonReceipt.id.in_(line_query), CartonReceipt.id.in_(numbered_orders),
                     CartonReceipt.receipt_no.ilike(pattern, escape="!"),
                     CartonReceipt.delivery_note_no.ilike(pattern, escape="!"),
                     CartonReceipt.note.ilike(pattern, escape="!"),
@@ -3515,13 +3774,16 @@ def _lock_receipt_factory(db: Session, factory_id: str) -> None:
 
 
 def _refresh_order_statuses(db: Session, order_ids: set[str], user: AuthContext) -> None:
-    for order_id in order_ids:
-        order = db.get(CartonOrder, order_id)
-        if order is None or order.status == "CANCELLED":
-            continue
-        lines = _order_lines(db, order.id)
-        received = fulfilled_by_line(db, [line.id for line in lines])
-        total_received = sum(received.values(), Decimal(0))
+    if not order_ids:
+        return
+    orders = list(db.scalars(select(CartonOrder).where(CartonOrder.id.in_(order_ids), CartonOrder.status != "CANCELLED")))
+    by_order = {}
+    for line in db.scalars(select(CartonOrderLine).where(CartonOrderLine.order_id.in_([order.id for order in orders]))):
+        by_order.setdefault(line.order_id, []).append(line)
+    received = fulfilled_by_line(db, [line.id for lines in by_order.values() for line in lines])
+    for order in orders:
+        lines = by_order.get(order.id, [])
+        total_received = sum((received.get(line.id, Decimal(0)) for line in lines), Decimal(0))
         complete = bool(lines) and all(received.get(line.id, Decimal(0)) >= line.required_quantity for line in lines)
         new_status = "COMPLETED" if complete else "PARTIALLY_RECEIVED" if total_received > 0 else order.status
         if new_status != order.status:
@@ -3616,8 +3878,12 @@ def confirm_receipt(
             # Legacy unlinked drafts must be reviewed again; never silently change their payable basis.
             raise HTTPException(409, "收料草稿未关联补单，请作废后按具体补单重新登记")
     order_ids: set[str] = set()
+    movements, free_prices = [], []
+    checked_customers = set()
     for line in lines:
-        _ensure_period_open(db, factory_id, line.customer_code, timestamp)
+        if line.customer_code not in checked_customers:
+            _ensure_period_open(db, factory_id, line.customer_code, timestamp)
+            checked_customers.add(line.customer_code)
         if line.source_type == "FORMAL_ORDER":
             order_line = order_lines[line.order_line_id]
             order_ids.add(order_line.order_id)
@@ -3654,10 +3920,13 @@ def confirm_receipt(
                 actor_name=user.display_name,
                 occurred_at=timestamp,
             )
-        positions.post(db, movement, allocations=json.loads(line.location_allocations_json or "[]"), legacy_location=line.location)
+        movements.append((movement, json.loads(line.location_allocations_json or "[]"), line.location))
         if line.unit_price == 0 and (zero_prices.get(line.id) == "FREE" or replacement_links.get(line.id, {}).get("responsibility") == "SUPPLIER"):
-            _audit(db, user, factory_id, "INVENTORY_PRICE_CONFIRMED", "carton_inventory_movement", movement.id,
-                   {"unit_price": "0", "reason": "免费赠送，确认零应付" if zero_prices.get(line.id) == "FREE" else "供应商责任免费换补，原出库库存成本为零", "zero_price_confirmed": True})
+            free_prices.append((movement.id, zero_prices.get(line.id) == "FREE"))
+    positions.post_receipts(db, factory_id, movements)
+    for movement_id, free in free_prices:
+        _audit(db, user, factory_id, "INVENTORY_PRICE_CONFIRMED", "carton_inventory_movement", movement_id,
+               {"unit_price": "0", "reason": "免费赠送，确认零应付" if free else "供应商责任免费换补，原出库库存成本为零", "zero_price_confirmed": True})
     receipt.status = "POSTED"
     receipt.revision += 1
     receipt.confirmed_by = user.id
@@ -3900,7 +4169,7 @@ def _prepare_inventory_movement(
         customer_code = order.customer_code
         customer_name = order.customer_name
         contract_no = order.contract_no
-        item_no = order.item_no
+        item_no = paper_item_no(order, order_line)
         packaging_type = order_line.packaging_type
         paper_quality = order_line.paper_quality
         specification = order_line.specification
@@ -4964,7 +5233,7 @@ def _schedule_order_link_evidence(db: Session, factory_id: str):
     if not events:
         return
     orders = {order.id: order for order in db.scalars(select(CartonOrder).where(
-        CartonOrder.factory_id == factory_id, CartonOrder.status != "CANCELLED", CartonOrder.deleted_at.is_(None),
+        CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory_id, CartonOrder.status != "CANCELLED", CartonOrder.deleted_at.is_(None),
     )).all()}
     cache: dict[str, _ScheduleEventSourceIndex] = {}
     for event in events:
@@ -5038,7 +5307,7 @@ def _legacy_schedule_orders(db: Session, factory_id: str, row, customer_code: st
     if row.get("schedule_customer_code") or row.get("schedule_identity_duplicate") or not customer_code:
         return []
     from app.services.carton_schedule_tracking import normalized
-    current_orders = db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory_id,
+    current_orders = db.scalars(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory_id,
         CartonOrder.customer_code == customer_code, CartonOrder.status != "CANCELLED", CartonOrder.deleted_at.is_(None)))
     return [order for order in current_orders if normalized(order.contract_no) == normalized(row.get("contract_no"))
             and normalized(order.item_no) == normalized(row.get("item_no"))
@@ -5200,8 +5469,6 @@ def set_schedule_order_marks(
     conflict = _schedule_mark_order_conflict(db, factory_id, selected)
     if conflict is not None:
         raise HTTPException(409, f"排期 {conflict.get('contract_no')} {conflict.get('item_no')} 已关联正式订单，请查看原订单。本次标记未保存。")
-    if marked and len(reason.strip()) < 4 and any(mark_changes(row, mark_for_row(row, marks)) for _, row, _ in selected):
-        raise HTTPException(422, "需求已变化或原下单依据待核实，请填写至少四个字的核对理由后重新确认已下单")
     operation_id = f"SM-{uuid4().hex}"
     changed_count = 0
     for key, row, _ in selected:
@@ -5611,7 +5878,7 @@ def audit_query_options(db, factory_id):
     events = list(db.scalars(select(CartonAuditEvent.event_type).where(CartonAuditEvent.factory_id == factory_id, CartonAuditEvent.entity_type.notin_(['carton_material_folder', 'carton_material_default', 'carton_material_request', 'carton_print_split'])).distinct()))
     actors = db.execute(select(CartonAuditEvent.actor_user_id, CartonAuditEvent.actor_name).where(CartonAuditEvent.factory_id == factory_id, CartonAuditEvent.entity_type.notin_(['carton_material_folder', 'carton_material_default', 'carton_material_request', 'carton_print_split'])).distinct()).all()
     names = dict(actors)
-    return dict(event_types={code: AUDIT_LABELS.get(code, code) for code in sorted(events)},
+    return dict(event_types={code: AUDIT_LABELS.get(code, "其他纸箱操作") for code in sorted(events)},
                 actors=[{"id": key, "name": value or key} for key, value in sorted(names.items(), key=lambda pair: pair[1] or pair[0])])
 
 
@@ -5667,6 +5934,8 @@ def list_audit_events(
             detail = {} if summary_only else json.loads(row.detail_json or "{}")
         except (TypeError, json.JSONDecodeError):
             detail = {"message": "历史操作详情无法解析"}
+        if row.entity_type == "carton_monthly_settlement" and isinstance(detail, dict):
+            detail = {key: detail[key] for key in ("version", "reason", "fingerprint", "totals") if key in detail}
         if row.id.startswith(("CAE-REQ-", "CAE-OCR-")) and isinstance(detail, dict):
             detail.pop("request", None)  # Transport retry evidence is not a business log field.
         items.append(
@@ -5721,7 +5990,9 @@ def _pricing_issues(valuation: Valuation, customer_code: str, currency: str) -> 
         if (row.id, message) in seen:
             continue
         seen.add((row.id, message))
-        result.append(dict(movement_id=row.id, document_no=row.document_no, item_no=row.item_no,
+        result.append(dict(movement_id=row.id, source_type=row.source_type,
+                           receipt_line_id=row.source_line_id if row.source_type == "RECEIPT" else None,
+                           document_no=row.document_no, item_no=row.item_no,
                            packaging_type=row.packaging_type, occurred_at=row.occurred_at,
                            unit=row.unit, currency=currency, message=message, can_price=can_price))
     return result
@@ -5883,9 +6154,13 @@ def confirm_inventory_price(db: Session, movement_id: str, payload: CartonInvent
     if row is None or row.factory_id != factory_id:
         raise HTTPException(status_code=404, detail="库存流水不存在")
     if row.source_type == "RECEIPT":
-        receipt = db.get(CartonReceipt, row.source_id)
-        if receipt is None or receipt.factory_id != factory_id or receipt.status != "POSTED":
-            raise HTTPException(409, "原收料已冲销或未入库，请核对原收料记录")
+        raise HTTPException(409, f"收料行 {row.source_line_id} 请进入核价 / 改价，由双方核对")
+    imported = row.source_type == "HISTORY_INVENTORY" and row.movement_type == "ADJUSTMENT" and db.scalar(
+        select(CartonAuditEvent.id).where(CartonAuditEvent.factory_id == factory_id,
+            CartonAuditEvent.entity_id == row.source_id, CartonAuditEvent.event_type == "HISTORY_INVENTORY_IMPORTED").limit(1))
+    if not imported or row.reversal_of_movement_id or db.scalar(select(CartonInventoryMovement.id).where(
+            CartonInventoryMovement.factory_id == factory_id, CartonInventoryMovement.reversal_of_movement_id == row.id)):
+        raise HTTPException(409, "单边补价仅适用于有期初导入凭证且未冲销的库存")
     from app.services.carton_supplier_settlement import movement_guard
     movement_guard(db, row)
     if row.quantity <= 0 or row.movement_type == "REVERSAL" or row.unit_price != 0:

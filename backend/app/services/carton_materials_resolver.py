@@ -134,7 +134,8 @@ def ambiguous(db, factory, data, target=None):
     from app.models.customer_order_ledger import OrderLedgerLine
     from app.services.carton_schedule_tracking import effective_po
     key = signature(data)
-    purchases = select(CartonOrder.id).where(CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None),
+    purchases = select(CartonOrder.id).where(CartonOrder.factory_id == factory, CartonOrder.order_kind == "REGULAR",
+        CartonOrder.deleted_at.is_(None),
         normalized(db, CartonOrder.customer_code) == key[0], normalized(db, CartonOrder.contract_no) == key[1],
         normalized(db, CartonOrder.item_no) == key[2], normalized(db, CartonOrder.customer_po) == key[3]).limit(2)
     if len(list(db.scalars(purchases))) > 1:

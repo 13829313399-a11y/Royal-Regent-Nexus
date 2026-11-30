@@ -37,7 +37,7 @@ def merge(db, payload, user, *, refresh_user, authorize):
                 ensure_customer_operation(db, user, factory, order.customer_code)
             db.commit()
             return detail["orders"]
-        orders = [core.get_order_by_no(db, factory, number) for number in sorted(payload.expected_revisions)]
+        orders = [core.get_regular_order_by_no(db, factory, number) for number in sorted(payload.expected_revisions)]
         for order in orders:
             ensure_customer_operation(db, user, factory, order.customer_code)
         if len({(order.customer_code, order.supplier_id) for order in orders}) != 1:
@@ -58,7 +58,7 @@ def merge(db, payload, user, *, refresh_user, authorize):
                 raise HTTPException(422, "所选订单有重复的客户 PO 与货号，请先核对重复需求")
             seen.add(identity)
         contract_key = payload.contract_no.casefold()
-        old_codes = db.scalars(select(CartonOrder.contract_no).where(CartonOrder.factory_id == factory, CartonOrder.customer_code == customer))
+        old_codes = db.scalars(select(CartonOrder.contract_no).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory, CartonOrder.customer_code == customer))
         master_codes = db.scalars(select(CartonMasterRecord.code).where(CartonMasterRecord.factory_id == factory,
             CartonMasterRecord.customer_code == customer, CartonMasterRecord.kind == "CONTRACT"))
         if any(code.strip().casefold() == contract_key for code in [*old_codes, *master_codes]):

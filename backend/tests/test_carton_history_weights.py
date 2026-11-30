@@ -85,12 +85,15 @@ def test_published_template_weights_preview_save_and_invalid_batch_are_atomic(mo
     from test_carton_history_identity_api import _customer, _orders
     from test_carton_history_preview_api import upload
     template = load_workbook(ROOT / "public/templates/carton-history-order-import-template.xlsx")
-    assert [cell.value for cell in template["历史订单导入"][2]][8:10] == WEIGHT_HEADERS
+    headers = [cell.value for cell in template["历史订单导入"][2]]
+    net_column = headers.index(WEIGHT_HEADERS[0]) + 1
+    gross_column = headers.index(WEIGHT_HEADERS[1]) + 1
+    assert gross_column == net_column + 1
     for target, source in ((3, 6), (4, 7)):
         for column, cell in enumerate(template["填写示例"][source], 1):
             template["历史订单导入"].cell(target, column, cell.value)
     valid = BytesIO(); template.save(valid)
-    template["历史订单导入"].cell(4, 10, 1)  # Second order: gross below net.
+    template["历史订单导入"].cell(4, gross_column, 1)  # Second order: gross below net.
     invalid = BytesIO(); template.save(invalid)
     with make_client(monkeypatch) as client:
         login_as(client, "admin"); _customer(client, "迪奇")

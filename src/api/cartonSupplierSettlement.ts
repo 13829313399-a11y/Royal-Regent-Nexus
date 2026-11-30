@@ -73,7 +73,14 @@ export interface MonthlySettlementLine {
   customer_key?: string; reference?: MonthlySourceReference | null;
 }
 export type MonthlySettlementStatus = 'OPEN' | 'SUBMITTED' | 'CONFIRMED' | 'DISPUTED' | 'STALE' | 'LOCKED'
+export interface MonthlySnapshot {
+  version: number; as_of: string; status: MonthlySettlementStatus; source_fingerprint: string;
+  totals: MonthlyReconciliation['totals']; confirmed_at?: string; confirmed_by?: string; disputed_reason?: string;
+}
 export interface MonthlyReconciliation {
+  read_only?: boolean; version?: number; as_of?: string; source_fingerprint?: string; snapshot_net_diff?: string | null;
+  latest_confirmed?: MonthlySnapshot | null; current_submission?: MonthlySnapshot | null; confirmed_versions?: number[];
+  detail_changed?: boolean; can_submit?: boolean; can_confirm?: boolean; can_dispute?: boolean; can_export?: boolean; can_review_prices?: boolean;
   factory_id: string; supplier_name: string; period: string; currency: string;
   totals: { inbound: string | null; returns: string | null; refunds: string | null; net: string | null;
     verified_net: string | null; pending_price_lines: number;
@@ -98,7 +105,17 @@ export interface SupplierMonthlySummary extends MonthlyReconciliation {
   submitted_at: string | null; supplier_confirmed_at: string | null; disputed_reason: string;
   can_confirm: boolean; can_dispute: boolean;
 }
+export type MonthlyAction = 'submit' | 'confirm' | 'dispute'
+export type MonthlyExportScope = 'LIVE' | 'FILTERED' | 'CONFIRMED'
 export const supplierSettlementApi = {
+  async monthlyAction(action: MonthlyAction, body: { factory_id: string; period: string; currency: string; expected_version: number; source_fingerprint: string; request_id: string; reason: string }) {
+    const portal = action === 'submit' ? 'carton-procurement' : 'carton-supplier'
+    return (await http.post('/' + portal + '/monthly-settlements/' + action, body)).data
+  },
+  async monthlyExport(supplier: boolean, params: { factory_id: string; period: string; currency: string; scope: MonthlyExportScope; version?: number; customer_key?: string; search?: string }) {
+    const portal = supplier ? 'carton-supplier' : 'carton-procurement'
+    return (await http.get<Blob>('/' + portal + '/monthly-settlements/export.xlsx', { params, responseType: 'blob' })).data
+  },
   async supplierMonthlyWorkspace(factory_id: string, period: string, currency: string) { return (await http.get<SupplierMonthlySummary>('/carton-supplier/monthly-settlements/workspace', { params: { factory_id, period, currency } })).data },
   async monthlyWorkspace(factory_id: string, period: string, currency: string) { return (await http.get<MonthlySettlement>('/carton-procurement/monthly-settlements/workspace', { params: { factory_id, period, currency } })).data },
   async acceptance(receipt_id: string, factory_id: string, expected_revision: number, acceptance_date: string, reason: string) { return (await http.post(`/carton-procurement/receipts/${receipt_id}/acceptance-date`, { factory_id, expected_revision, acceptance_date, reason })).data },

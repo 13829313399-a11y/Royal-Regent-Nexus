@@ -82,23 +82,38 @@ def _unique_name_customer(db, factory, name):
     return matches[0]
 
 
-def ensure(db, factory, code, user):
-    """Caller holds factory lock and current source permission; never commits."""
-    from app.services.carton_procurement import _audit, now_text
+def _lookup(db, factory, code):
     name = catalog(factory).get(code)
     if not name:
         raise HTTPException(422, "该业务客户不属于当前厂区")
     source = next((r for r in records(db, factory) if r.code == code), None)
     if source:
         if source.status != "ACTIVE":
-            return None
+            return name, source, None
         customer = db.get(CartonCustomer, json.loads(source.data_json)["customer_id"])
         if customer is None or customer.factory_id != factory:
             raise HTTPException(409, "业务来源客户关联已失效，请联系主管核对")
-        return customer
+        return name, source, customer
     customer = _historical_customer(db, factory, code)
     if customer is None:
         customer = _unique_name_customer(db, factory, name)
+    return name, None, customer
+
+
+def existing_active(db, factory, code):
+    """Read the existing warehouse identity without creating or restoring a customer."""
+    _, _, customer = _lookup(db, factory, code)
+    if customer is None or customer.status != "ACTIVE":
+        raise HTTPException(422, "业务客户尚未对应本厂有效的仓库客户，请核对客户资料")
+    return customer
+
+
+def ensure(db, factory, code, user):
+    """Caller holds factory lock and current source permission; never commits."""
+    from app.services.carton_procurement import _audit, now_text
+    name, source, customer = _lookup(db, factory, code)
+    if source:
+        return customer
     timestamp = now_text()
     created = customer is None
     if customer is None:
@@ -123,10 +138,27 @@ def ensure(db, factory, code, user):
 
 
 def synchronize(db, factory, user):
-    before = {r.code for r in records(db, factory)}
+    missing = _missing_sources(db, factory)
     for code in catalog(factory):
-        ensure(db, factory, code, user)
-    return len({r.code for r in records(db, factory)} - before)
+        if code in missing:
+            ensure(db, factory, code, user)
+    return len(missing)
+
+
+def synchronization_needed(db, factory):
+    return bool(_missing_sources(db, factory))
+
+
+def _missing_sources(db, factory):
+    expected = set(catalog(factory))
+    sources = [row for row in records(db, factory) if row.code in expected]
+    active_ids = {json.loads(row.data_json)["customer_id"] for row in sources if row.status == "ACTIVE"}
+    if active_ids:
+        actual = set(db.scalars(select(CartonCustomer.id).where(CartonCustomer.factory_id == factory,
+            CartonCustomer.id.in_(active_ids))))
+        if actual != active_ids:
+            raise HTTPException(409, "业务来源客户关联已失效，请联系主管核对")
+    return expected - {row.code for row in sources}
 
 
 def resolve(db, factory, code, user):

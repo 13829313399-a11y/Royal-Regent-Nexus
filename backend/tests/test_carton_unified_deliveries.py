@@ -71,24 +71,57 @@ def receive_body(group, place, quantity="4"):
                 "location_allocations": [{"location_id": place["id"], "quantity": quantity}]}]}])
 
 
+def issued_sample(client, kind="SAMPLE", *, paper_count=1, accepted=True, customer_code=""):
+    from test_carton_order_kind import draft
+    login_as(client, "admin")
+    body = draft(kind)
+    body.update(customer_code=customer_code, order_date="2026-10-01", due_date="2026-10-20", lines=[dict(line, required_quantity=100) for line in body["lines"][:paper_count]])
+    order = ok(client.post("/api/carton-procurement/orders", json=body), 201)
+    ok(client.post(f"/api/carton-procurement/orders/{order['order_no']}/submit-supplier",
+                   json=dict(factory_id=FACTORY, expected_revision=order["revision"])))
+    supplier_login(client)
+    workspace = ok(client.get("/api/carton-supplier/workspace", params=dict(factory_id=FACTORY)))
+    record = next(row for row in workspace["orders"] if row["order_no"] == order["order_no"])
+    if accepted:
+        ok(client.put("/api/carton-supplier/commitments/batch", json=dict(factory_id=FACTORY, lines=[
+            dict(issue_id=record["issue_id"], order_line_id=line["id"], expected_revision=0, promised_date="2026-10-18") for line in record["lines"]])))
+    return record
+
+
+def native_dispatch(*orders):
+    return command(delivery_note_no="MIX-" + uuid4().hex[:12], delivery_date="2026-10-18", formal_lines=[
+        dict(order_line_id=line["id"], issue_id=order["issue_id"], quantity="2" if order.get("order_kind", "REGULAR") == "REGULAR" else "10",
+             unit_price="2") for order in orders for line in order["lines"]])
+
+
+def native_acceptance(group, place, sample_quantity):
+    def acceptance(line):
+        qty = sample_quantity if line["business_kind"] != "REGULAR" else line["remaining_quantity"]
+        return dict(shipment_line_id=line["id"], received_quantity=qty, unit_price="2",
+            difference_reason="部分到货，余数待送",
+            location_allocations=[dict(location_id=place["id"], quantity=qty)] if Decimal(qty) > 0 else [])
+    return command(acceptance_date="2026-10-18", formal=dict(expected_revision=group["formal"]["revision"],
+        remaining_action="WAIT", lines=[acceptance(line) for line in group["lines"]]))
+
+
 def test_mixed_dispatch_and_partial_receipt_are_one_atomic_operation(monkeypatch):
     with make_client(monkeypatch) as client:
         place = setup(client)
-        row = created(client)
         supplier_login(client)
         formal = accept_all(client)
-        payload = dispatch_body(row, formal)
+        row = issued_sample(client)
+        payload = native_dispatch(formal, row)
         group = ok(client.post(EXTERNAL, json=payload), 201)
-        assert group["formal"] and len(group["special"]) == 1
-        assert {line["source_kind"] for line in group["lines"]} == {"FORMAL", "SPECIAL"}
+        assert group["formal"] and not group["special"]
+        assert {line["source_kind"] for line in group["lines"]} == {"FORMAL"}
         formal_lines = [line for line in group["lines"] if line["source_kind"] == "FORMAL"]
         assert all(Decimal(line["delivery_unit_price"]) == 2 for line in formal_lines)
         assert all("unit_price" not in line and line["free_confirmed"] is False for line in formal_lines)
         assert all(Decimal(line["delivery_unit_price"]) == 2 for line in group["formal"]["lines"])
-        assert group["formal"]["delivery_note_no"] == group["special"][0]["shipments"][0]["delivery_note_no"]
+        assert group["formal"]["delivery_note_no"] == payload["delivery_note_no"]
         documents = ok(client.get("/api/carton-supplier/documents", params={"factory_id": FACTORY}))
         delivery = next(item for item in documents if item["kind"] == "DELIVERY")
-        assert delivery["id"] == group["id"] and len(delivery["lines"]) == len(group["lines"])
+        assert delivery["id"] in {group["id"], group["formal"]["id"]} and len(delivery["lines"]) == len(group["lines"])
         assert {line["order_kind"] for line in delivery["lines"]} == {"REGULAR", "SAMPLE"}
         assert {order["order_kind"] for order in delivery["orders"]} == {"REGULAR", "SAMPLE"}
         purchase = next(item for item in documents if item["kind"] == "PURCHASE"
@@ -97,7 +130,7 @@ def test_mixed_dispatch_and_partial_receipt_are_one_atomic_operation(monkeypatch
         from io import BytesIO
         from openpyxl import load_workbook
         exported = client.post("/api/carton-supplier/documents/export.xlsx", json={"documents": [
-            {"factory_id": FACTORY, "kind": "DELIVERY", "id": group["id"]}]})
+            {"factory_id": FACTORY, "kind": "DELIVERY", "id": delivery["id"]}]})
         assert exported.status_code == 200
         book = load_workbook(BytesIO(exported.content)); assert book["送货单"].max_row == len(group["lines"]) + 1; book.close()
         assert ok(client.post(EXTERNAL, json=payload), 201)["id"] == group["id"]
@@ -105,15 +138,14 @@ def test_mixed_dispatch_and_partial_receipt_are_one_atomic_operation(monkeypatch
         assert client.post(EXTERNAL, json=collision).status_code == 409
         login_as(client, "admin")
         pending = ok(client.get("/api/carton-supplier/internal/shipments/pending", params={"factory_id": FACTORY}))
-        assert pending["total"] == 1 and pending["items"][0]["id"] == group["id"]
-        body = receive_body(group, place)
+        assert pending["total"] == 1 and pending["items"][0]["id"] == group["formal"]["id"]
+        body = native_acceptance(group, place, "4")
         result = ok(client.post(INTERNAL + f"/{group['id']}/receive", json=body))
         assert result["status"] == "SENT"
-        assert result["formal"]["status"] == "RECEIVED"
-        assert result["special"][0]["shipments"][0]["lines"][0]["remaining_quantity"] == "6.0000"
+        assert result["formal"]["status"] == "SENT"
+        assert any(line["business_kind"] == "SAMPLE" and Decimal(line["remaining_quantity"]) == 6 for line in result["lines"])
         assert ok(client.post(INTERNAL + f"/{group['id']}/receive", json=body)) == result
-        body2 = receive_body(result, place, "6")
-        body2["formal"] = None
+        body2 = native_acceptance(result, place, "6")
         done = ok(client.post(INTERNAL + f"/{group['id']}/receive", json=body2))
         assert done["status"] == "RECEIVED"
         assert ok(client.get("/api/carton-supplier/internal/shipments/pending", params={"factory_id": FACTORY}))["total"] == 0
@@ -121,22 +153,24 @@ def test_mixed_dispatch_and_partial_receipt_are_one_atomic_operation(monkeypatch
         from app.db import SessionLocal
         from app.models.carton_special_requests import SpecialReceiptLink
         with SessionLocal() as db:
-            assert db.scalar(select(func.count()).select_from(SpecialReceiptLink)) == 2
+            assert db.scalar(select(func.count()).select_from(SpecialReceiptLink)) == 0
 
 
 def test_bad_special_line_rolls_back_formal_dispatch_and_receipt(monkeypatch):
     with make_client(monkeypatch) as client:
-        place = setup(client); row = created(client)
+        place = setup(client)
         supplier_login(client); formal = accept_all(client)
-        payload = dispatch_body(row, formal)
-        payload["special_requests"][0]["lines"][0]["quantity"] = "101"
+        row = issued_sample(client)
+        payload = native_dispatch(formal, row)
+        payload["formal_lines"][-1]["quantity"] = "101"
         assert client.post(EXTERNAL, json=payload).status_code == 409
         assert ok(client.get(EXTERNAL, params={"factory_id": FACTORY}))["items"] == []
-        payload["special_requests"][0]["lines"][0]["quantity"] = "10"
+        payload["formal_lines"][-1]["quantity"] = "10"
         group = ok(client.post(EXTERNAL, json=payload), 201)
         login_as(client, "admin")
-        bad = receive_body(group, place, "11")
-        assert client.post(INTERNAL + f"/{group['id']}/receive", json=bad).status_code == 409
+        bad = native_acceptance(group, place, "11")
+        failed = client.post(INTERNAL + f"/{group['id']}/receive", json=bad)
+        assert failed.status_code == 422 and "超过本送货单剩余待收数量" in failed.text
         unchanged = ok(client.get(INTERNAL + f"/{group['id']}", params={"factory_id": FACTORY}))
         assert unchanged["formal"]["status"] == "SENT"
         assert not unchanged["receipts"]
@@ -144,85 +178,77 @@ def test_bad_special_line_rolls_back_formal_dispatch_and_receipt(monkeypatch):
 
 
 def test_marks_pending_never_gate_accepted_dispatch_and_file_evidence_is_frozen(monkeypatch):
-    from PIL import Image
-    from io import BytesIO
-    content = BytesIO(); Image.new("RGB", (20, 20), "white").save(content, format="PNG")
+    from test_carton_mark_asset_images import photo_bytes
+    from test_carton_mark_association_api import target
+    from app.models.carton_supplier_portal import SupplierShipmentLine
+    from sqlalchemy import select
     with make_client(monkeypatch) as client:
         setup(client)
-        payload = create_body(); payload["lines"][0]["mark_mode"] = "PENDING"
-        row = ok(client.post(BASE, json=payload), 201)
-        row = ok(client.post(BASE + f"/{row['id']}/send", json=command(row)))
-        grant_supplier_permissions(permissions=('carton_asset:read', 'carton_asset:manage'))
-        supplier_login(client)
-        assert client.post(EXTERNAL, json=dispatch_body(row)).status_code == 409
-        draft = ok(client.post(SUP + f"/{row['id']}/attachments", data={**command(row), "role": "DRAFT", "line_id": row["lines"][0]["id"]},
-            files={"file": ("mark.png", content.getvalue(), "image/png")}), 201)
-        file = draft["attachments"][-1]
-        supplier_try = client.post(BASE + f"/{row['id']}/lines/{row['lines'][0]['id']}/mark", json=command(draft,
-            mark_mode="UPLOAD", attachment_id=file["id"]))
-        assert supplier_try.status_code == 403
-        asset = draft['mark_assets'][0]
-        ok(client.post(f"/api/carton-mark/assets/quick/{asset['id']}/sharing", params={'factory_id': FACTORY},
-            json={'revision': asset['revision'], 'request_id': uuid4().hex, 'shared_factory_ids': [FACTORY]}))
-        login_as(client, "admin")
-        # Shared supplier originals are readable but remain supplier-owned.
-        denied = client.post(BASE + f"/{row['id']}/lines/{row['lines'][0]['id']}/mark", json=command(draft,
-            mark_mode="UPLOAD", attachment_id=file["id"]))
-        assert denied.status_code == 403, denied.text
-        row = ok(client.get(BASE + f"/{row['id']}", params={'factory_id': FACTORY}))
-        assert row['current_version_id'] == draft['current_version_id']
-        row = accept(client, row)
-        supplier_login(client)
-        group = ok(client.post(EXTERNAL, json=dispatch_body(row)), 201)
-        login_as(client, "admin")
-        latest = group["special"][0]
-        changed = ok(client.post(BASE + f"/{row['id']}/lines/{row['lines'][0]['id']}/mark", json=command(latest, mark_mode="PENDING")))
-        assert not changed["lines"][0]["mark_ready"]
-        frozen = ok(client.get(INTERNAL + f"/{group['id']}", params={"factory_id": FACTORY}))["lines"][0]
-        assert frozen['file_manifest'][0]['asset_id'] == draft['mark_assets'][0]['id']
-        assert frozen['file_manifest'][0]['sha256'] == file['sha256']
-        assert frozen['material_manifest'] == []
-        original = client.get(BASE + f"/{row['id']}/attachments/{frozen['file_manifest'][0]['attachment_id']}", params={"factory_id": FACTORY})
-        assert original.status_code == 200 and original.content == content.getvalue()
+        row = issued_sample(client, accepted=False)
+        assert client.post(EXTERNAL, json=native_dispatch(row)).status_code == 409
+        f = {"factory_id": FACTORY}
+        assets = "/api/carton-supplier/carton-mark"
+        choice = next(x for x in ok(client.get(assets + "/binding-targets", params=f)) if x["order_id"] == row["id"])
+        import json
+        original = photo_bytes()
+        docs = ok(client.post(assets + "/assets/upload", data={**f, "targets_json":json.dumps([target(choice)]),
+            "request_id":uuid4().hex}, files=[("files", ("mark.png", original, "image/png"))]), 201)
+        asset = docs[0]["asset"]
+        assert asset["workflow"]["status"] == "PENDING"
+        ok(client.put("/api/carton-supplier/commitments/batch", json={**f, "lines":[dict(issue_id=row["issue_id"],
+            order_line_id=p["id"], expected_revision=0, promised_date="2026-10-18") for p in row["lines"]]}))
+        group = ok(client.post(EXTERNAL, json=native_dispatch(row)), 201)
+        from app.db import SessionLocal
+        with SessionLocal() as db:
+            frozen = db.scalars(select(SupplierShipmentLine.snapshot_json).where(
+                SupplierShipmentLine.order_line_id == row["lines"][0]["id"])).one()
+        entry, = json.loads(frozen)["file_manifest"]
+        from hashlib import sha256
+        assert entry["asset_id"] == asset["id"] and entry["sha256"] == sha256(original).hexdigest()
+        ok(client.put(assets + f"/assets/{asset['id']}/associations", params=f,
+            json=dict(revision=asset["revision"], request_id=uuid4().hex, targets=[])))
+        with SessionLocal() as db:
+            assert db.scalars(select(SupplierShipmentLine.snapshot_json).where(
+                SupplierShipmentLine.order_line_id == row["lines"][0]["id"])).one() == frozen
+        assert client.get(assets + f"/assets/{asset['id']}/document", params=f).content == original
+        assert group["lines"][0]["order_no"] == row["order_no"]
 
 
 def test_existing_library_selection_checks_scope_revision_and_freezes_original(monkeypatch):
+    from test_carton_mark_asset_images import photo_bytes
+    from test_carton_mark_association_api import target
+    from test_carton_mark_sharing import upload
     with make_client(monkeypatch) as client:
-        setup(client); row = created(client)
-        from app.db import SessionLocal
-        from app.models.carton_mark import CartonMarkAsset
-        with SessionLocal() as db:
-            for factory, identifier in [(FACTORY, "asset-local"), ("huakang-a", "asset-other")]:
-                db.add(CartonMarkAsset(id=identifier, factory_id=factory, file_name="mark.pdf", kind="pdf", content_type="application/pdf",
-                    size_bytes=8, sha256="a" * 64, content=b"original", contract_number="", recognition_source="", candidates_json="[]",
-                    warning="", revision=2, is_archived=False, created_by="user-admin", created_by_name="admin", created_at="2026-10-19", updated_at="2026-10-19"))
-            db.commit()
-        path = BASE + f"/{row['id']}/lines/{row['lines'][0]['id']}/mark"
-        assert client.post(path, json=command(row, mark_mode="EXISTING", asset_id="asset-other", asset_revision=2)).status_code == 404
-        assert client.post(path, json=command(row, mark_mode="EXISTING", asset_id="asset-local", asset_revision=1)).status_code == 409
-        bound = ok(client.post(path, json=command(row, mark_mode="EXISTING", asset_id="asset-local", asset_revision=2)))
-        # Association advances only the library metadata and retains DRAFT bytes.
-        assert bound['mark_assets'][0]['revision'] == 3
-        assert bound['current_version_id'] == row['current_version_id']
-        file_id = bound['attachments'][-1]['id']
-        with SessionLocal() as db:
-            asset = db.get(CartonMarkAsset, "asset-local"); asset.is_archived = True; asset.content = b"updated"; db.commit()
+        setup(client)
+        row = issued_sample(client)
+        login_as(client, "admin")
+        f = {"factory_id": FACTORY}
+        assets = "/api/carton-mark/assets"
+        selected = next(x for x in ok(client.get(assets + "/binding-targets", params=f)) if x["order_id"] == row["id"])
+        asset = upload(client)["asset"]
+        url = assets + f"/{asset['id']}/associations"
+        body = dict(revision=asset["revision"], request_id=uuid4().hex, targets=[target(selected)])
+        assert client.put(url, params={"factory_id":"huakang-a"}, json=body).status_code in (403,404)
+        assert client.put(url, params=f, json=dict(body, revision=asset["revision"]+1)).status_code == 409
+        updated = ok(client.put(url, params=f, json=body))
+        assert updated["revision"] == asset["revision"] + 1 and updated["associations"][0]["order_id"] == row["id"]
         supplier_login(client)
-        assert client.get(BASE + "/mark-options", params={"factory_id": FACTORY}).status_code == 403
-        assert client.get(SUP + f"/{row['id']}/attachments/{file_id}", params={"factory_id": FACTORY}).content == b"original"
+        note = ok(client.post(EXTERNAL, json=native_dispatch(row)), 201)
+        assert note["lines"][0]["order_no"] == row["order_no"]
+        assert client.get("/api/carton-supplier/carton-mark/assets/" + asset["id"] + "/document", params=f).content == photo_bytes()
 
 
 def test_same_note_accepts_multiple_special_requests_without_duplicate_creation(monkeypatch):
     with make_client(monkeypatch) as client:
-        setup(client); first = created(client); second = created(client)
-        supplier_login(client)
-        payload = dispatch_body(first)
-        payload["special_requests"].extend(dispatch_body(second)["special_requests"])
+        setup(client)
+        first = issued_sample(client)
+        second = issued_sample(client, "WORKSHOP_MISC")
+        payload = native_dispatch(first, second)
         group = ok(client.post(EXTERNAL, json=payload), 201)
-        assert len(group["special"]) == 2 and len(group["lines"]) == 2
-        assert len({entry["shipments"][0]["delivery_note_no"] for entry in group["special"]}) == 1
+        assert not group["special"] and len(group["lines"]) == 2
+        assert {line["order_no"] for line in group["lines"]} == {first["order_no"], second["order_no"]}
         assert ok(client.get(EXTERNAL, params={"factory_id": FACTORY}))["total"] == 1
-        duplicate = dispatch_body(first)
+        duplicate = native_dispatch(first)
         duplicate["delivery_note_no"] = payload["delivery_note_no"]
         assert client.post(EXTERNAL, json=duplicate).status_code == 409
 
@@ -255,7 +281,7 @@ def test_formal_only_group_honors_current_factory_explicit_receipt_deny(monkeypa
         assert client.post(INTERNAL + f"/{group['id']}/receive", json=body).status_code == 403
 
 
-@pytest.mark.parametrize("received_kind", ["SAMPLE", "WORKSHOP_MISC"])
+@pytest.mark.parametrize("received_kind", ["SAMPLE", "WORKSHOP_MISC", "SUPPLIER_GIFT"])
 def test_extra_goods_require_warehouse_classification_and_price_zero_confirmation(monkeypatch, received_kind):
     with make_client(monkeypatch) as client:
         place = setup(client); supplier_login(client)
@@ -264,16 +290,24 @@ def test_extra_goods_require_warehouse_classification_and_price_zero_confirmatio
         assert client.post(EXTERNAL, json=payload).status_code == 422
         payload["extra_lines"][0]["free_confirmed"] = True
         group = ok(client.post(EXTERNAL, json=payload), 201)
-        assert group["special"][0]["origin"] == "SUPPLIER_EXTRA"
+        assert not group["special"] and group["id"].startswith("FORMAL:")
+        assert group["formal"]["lines"][0]["source_type"] == "AD_HOC_REVIEW"
         documents = ok(client.get("/api/carton-supplier/documents", params={"factory_id": FACTORY}))
         extra_document = next(item for item in documents if item["document_no"] == "EXTRA-1")
         assert {line["order_kind"] for line in extra_document["lines"]} == {"UNKNOWN"}
         login_as(client, "admin")
-        body = receive_body(group, place)
+        paper = group["formal"]["lines"][0]
+        receipt_line = dict(shipment_line_id=paper["id"], received_quantity=paper["quantity"], unit_price="0",
+            paper_quality=paper["paper_quality"], specification=paper["specification"], unit=paper["unit"],
+            zero_price_kind="FREE", price_action="FREE", price_reason="已确认免费",
+            location_allocations=[dict(location_id=place["id"], quantity=paper["quantity"])])
+        body = command(acceptance_date="2026-10-18", formal=dict(expected_revision=group["formal"]["revision"], lines=[receipt_line]))
         assert client.post(INTERNAL + f"/{group['id']}/receive", json=body).status_code == 422
-        body["special"][0].update(received_kind=received_kind)
+        receipt_line.update(no_order_decision={"SAMPLE": "SAMPLE", "WORKSHOP_MISC": "MISC", "SUPPLIER_GIFT": "GIFT"}[received_kind], sample_purpose="周转用途")
         received = ok(client.post(INTERNAL + f"/{group['id']}/receive", json=body))
-        assert received["special"][0]["kind"] == received_kind
+        assert received["receipts"] and not received["special"]
+        history = ok(client.get("/api/carton-procurement/receipt-history", params=dict(factory_id=FACTORY, business_kind=received_kind)))
+        assert history["total"] == 1 and received_kind in history["items"][0]["business_kinds"]
         from app.db import SessionLocal
         from app.models.carton_procurement import CartonReceiptLine
         from sqlalchemy import select
@@ -282,4 +316,4 @@ def test_extra_goods_require_warehouse_classification_and_price_zero_confirmatio
         supplier_login(client)
         documents = ok(client.get("/api/carton-supplier/documents", params={"factory_id": FACTORY}))
         extra_document = next(item for item in documents if item["document_no"] == "EXTRA-1")
-        assert {line["order_kind"] for line in extra_document["lines"]} == {"SAMPLE" if received_kind == "SAMPLE" else "MISC"}
+        assert {line["order_kind"] for line in extra_document["lines"]} == {{"SAMPLE": "SAMPLE", "WORKSHOP_MISC": "MISC", "SUPPLIER_GIFT": "UNKNOWN"}[received_kind]}

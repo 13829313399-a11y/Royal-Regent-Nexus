@@ -1,8 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 
-const { monthlyMock } = vi.hoisted(() => ({ monthlyMock: vi.fn() }))
-vi.mock('@/api/cartonSupplierSettlement', () => ({ supplierSettlementApi: { supplierMonthlyWorkspace: monthlyMock } }))
+const { monthlyMock, monthlyAction, monthlyExport } = vi.hoisted(() => ({ monthlyMock: vi.fn(), monthlyAction: vi.fn(), monthlyExport: vi.fn() }))
+vi.mock('@/api/cartonSupplierSettlement', () => ({ supplierSettlementApi: { supplierMonthlyWorkspace: monthlyMock, monthlyAction, monthlyExport } }))
 
 import Component from '../CartonSettlementOverview.vue'
 
@@ -36,7 +36,7 @@ it('includes verified cash refunds in the source formula without displaying a go
   const wrapper = mount(Component, { props: { supplier: true, factories: [{ factory_id: 'huaxing' }] } }); await flushPromises()
   expect(wrapper.text()).toContain('1,325.00 人民币')
   expect(wrapper.text()).toContain('本月已核实现金退款')
-  expect(wrapper.text()).toContain('已核实退款 9.00')
+  expect(wrapper.text()).toContain('已退现金 9.00 · 净抵货款 55.00')
   const refund = wrapper.get('tbody tr')
   expect(refund.text()).toContain('CASH-1')
   expect(refund.findAll('td')[5]?.text()).toBe('—')
@@ -88,7 +88,7 @@ it('shows a read-only month with Chinese factory and currency labels', async () 
   expect(text).toContain('1,380.00')
   expect(text).toContain('人民币')
   expect(text).toContain('DN-1')
-  expect(text).toContain('只读对账')
+  expect(text).toContain('全月对账确认')
   const labels = wrapper.findAll('button').map(button => button.text())
   expect(labels).not.toContain('确认本月金额')
   expect(labels).not.toContain('提出异议')
@@ -106,4 +106,29 @@ it('filters the shared lines with the page search without confirmation controls'
   expect(table).not.toContain('RT-1')
   expect(wrapper.findAll('button').map(button => button.text())).not.toContain('提出异议')
   wrapper.unmount()
+})
+
+
+it('checks the supplier signs the full exact revision, shows zero-net stale and exports the chosen original', async () => {
+  monthlyMock.mockResolvedValue(summary({ version: 2, source_fingerprint: 'current', can_confirm: true, can_dispute: true,
+    can_export: true, detail_changed: true, snapshot_net_diff: '0.00', confirmed_versions: [1],
+    latest_confirmed: { version: 1, totals: { net: '1380.00' } },
+    current_submission: { version: 2, status: 'SUBMITTED', source_fingerprint: 'current' } }))
+  const wrapper = mount(Component, { props: { supplier: true, factories: [{ factory_id: 'huaxing' }], search: 'DN' } })
+  const button = (label: string) => wrapper.findAll('button').find(b => b.text() === label)!
+  try {
+    await flushPromises()
+    expect(wrapper.text()).toContain('原依据已变化（明细有变动） · 净额差 0.00')
+    expect(button('确认全月对账').attributes('disabled')).toBeDefined()
+    monthlyExport.mockRejectedValueOnce(new Error('offline'))
+    await button('导出已确认原版 Excel').trigger('click'); await flushPromises()
+    expect(monthlyExport).toHaveBeenCalledWith(true, expect.objectContaining({ scope: 'CONFIRMED', version: 1 }))
+    await wrapper.setProps({ search: '' })
+    await button('提出异议').trigger('click')
+    await wrapper.get('textarea').setValue('核对')
+    expect(button('提交异议').attributes('disabled')).toBeDefined()
+    await wrapper.get('textarea').setValue('请核对原送货单')
+    await button('提交异议').trigger('click'); await flushPromises()
+    expect(monthlyAction).toHaveBeenCalledWith('dispute', expect.objectContaining({ expected_version: 2, source_fingerprint: 'current', reason: '请核对原送货单' }))
+  } finally { wrapper.unmount() }
 })

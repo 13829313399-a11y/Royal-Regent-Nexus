@@ -14,7 +14,8 @@ def order_page_out(db, orders, *, usage=None):
     from app.services import carton_procurement as core
     from app.services.carton_order_split import plans
     from app.services.carton_order_split_trace import schedule_split_sources
-    from app.services.carton_replenishment_receipts import options_by_line, legacy_review_lines
+    from app.services.carton_replenishment_receipts import options_by_line, legacy_review_lines, used_issue_ids
+    from app.services.carton_material_correction import records as material_records
     from app.services.carton_usage import usage_by_key
 
     if not orders:
@@ -62,8 +63,14 @@ def order_page_out(db, orders, *, usage=None):
     for row in commitments:
         commitment_by_line[row.order_line_id].append(row)
     attachments = set(db.scalars(select(SupplierAttachment.order_id).where(SupplierAttachment.order_id.in_(order_ids))))
+    corrections = defaultdict(list)
+    for row in material_records(db, factory):
+        corrections[row["order_id"]].append(row)
+    options = options_by_line(db, factory, line_ids)
+    candidates = {row["replenishment_issue_id"] for values in options.values() for row in values}
     shared = {
-        "options": options_by_line(db, factory, line_ids),
+        "options": options,
+        "used_replenishments": used_issue_ids(db, factory, candidates),
         "review": legacy_review_lines(db, factory, line_ids),
         "protected": core.protected_by_line(db, line_ids),
         "received": core.fulfilled_by_line(db, line_ids),
@@ -77,6 +84,7 @@ def order_page_out(db, orders, *, usage=None):
         own_ids = {line.id for line in own_lines}
         projection = {**shared, "lines": own_lines, "issues": by_issue_order[order.id],
             "supplier_change_states": supplier_change_states,
+            "material_corrections": corrections[order.id],
             "plans": split_by_order[order.id], "history_imported": order.id in history,
             "schedule_split_source": split_sources.get(order.id),
             "append_details": append_details[order.id],

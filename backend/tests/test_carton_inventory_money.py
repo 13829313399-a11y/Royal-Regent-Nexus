@@ -34,7 +34,8 @@ def annotate(monkeypatch, rows, quantities):
     monkeypatch.setattr('app.services.carton_inventory_types.annotate_types', lambda *_: None)
     positions = [Obj(inventory_key=inventory_key(rows[0]), position_key=str(i), balance=D(q), cost_amount=None)
                  for i, q in enumerate(quantities)]
-    return display.annotate_balances(None, 'huaxing', positions)
+    db = Obj(scalars=lambda _query: ())  # These movements have no opening inventory import evidence.
+    return display.annotate_balances(db, 'huaxing', positions)
 
 
 def test_tiny_split_stock_allocates_cents_without_negative_last_bin(monkeypatch):

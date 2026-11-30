@@ -13,13 +13,19 @@ export const validHkdRate = (value: string) => /^\d{1,6}(?:\.\d{1,8})?$/.test(va
 export function convertCnyToHkd(value: string | number | null | undefined, rate: string, places: 2 | 6 = 2): string | null {
   if (value == null || !validHkdRate(rate)) return null
   const source = String(value).trim()
+  return decimalProduct(source, rate.trim(), places)
+}
+
+/** Multiply displayed quantity and price with the same half-up rounding as a credit note. */
+export function decimalProduct(source: string, multiplier: string, places: 2 | 6 = 2): string | null {
   if (!/^-?\d{1,24}(?:\.\d{1,12})?$/.test(source)) return null
+  if (!/^\d{1,24}(?:\.\d{1,12})?$/.test(multiplier)) return null
   const decimal = (text: string) => {
     const [whole = '', fraction = ''] = text.split('.')
     return { integer: BigInt(whole + fraction), scale: fraction.length }
   }
   const negative = source.startsWith('-')
-  const a = decimal(source.replace(/^-/, '')), b = decimal(rate.trim())
+  const a = decimal(source.replace(/^-/, '')), b = decimal(multiplier)
   const product = a.integer * b.integer * 10n ** BigInt(places)
   const denominator = 10n ** BigInt(a.scale + b.scale)
   const rounded = (product + denominator / 2n) / denominator

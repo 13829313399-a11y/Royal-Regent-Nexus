@@ -21,6 +21,7 @@ from app.models.carton_procurement import (
 )
 from app.schemas.carton_procurement import CartonHistoryInventoryImportOut
 from app.services.auth import AuthContext
+from app.services.carton_material_identity import carton_dimension_tokens, dimension_unit
 from app.services.transaction_lock import lock_transaction
 from app.services.carton_procurement import (
     MAX_IMPORT_BYTES,
@@ -199,6 +200,24 @@ def _source_line_id(factory_id: str, row: dict[str, Any]) -> str:
     return f"CHI-LINE-{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:48]}"
 
 
+def _same_order_specification(specification: str, line: CartonOrderLine) -> bool:
+    imported = carton_dimension_tokens(specification)
+    ordered = carton_dimension_tokens(line.specification)
+    if imported is None or ordered is None:
+        return _normalized(specification) == _normalized(line.specification)
+
+    imported_parts, imported_suffix = imported
+    ordered_parts, ordered_suffix = ordered
+    imported_unit = dimension_unit(imported_suffix)
+    embedded_unit = dimension_unit(ordered_suffix)
+    order_unit = dimension_unit(line.dimension_unit)
+    if embedded_unit and order_unit and embedded_unit != order_unit:
+        return False
+    if imported_unit and imported_unit != (order_unit or embedded_unit):
+        return False
+    return tuple(map(Decimal, imported_parts)) == tuple(map(Decimal, ordered_parts))
+
+
 def _match_order_line(
     db: Session,
     factory_id: str,
@@ -209,6 +228,7 @@ def _match_order_line(
         .join(CartonOrder, CartonOrder.id == CartonOrderLine.order_id)
         .where(
             CartonOrderLine.factory_id == factory_id,
+            CartonOrder.order_kind == "REGULAR",
             CartonOrderLine.customer_code == row["customer_code"],
             CartonOrderLine.item_no == row["item_no"],
         )
@@ -222,8 +242,8 @@ def _match_order_line(
     for line, order in db.execute(statement).all():
         if all(
             _normalized(getattr(line, field)) == _normalized(row[field])
-            for field in ("packaging_type", "paper_quality", "specification", "unit")
-        ):
+            for field in ("packaging_type", "paper_quality", "unit")
+        ) and _same_order_specification(row["specification"], line):
             exact.append((line, order))
     return exact[0] if len(exact) == 1 else (None, None)
 
@@ -241,7 +261,7 @@ def preview_history_inventory(db: Session,factory_id: str,filename: str,content:
     locations=list(db.scalars(select(CartonLocation).where(CartonLocation.factory_id==factory_id)))
     customers=list(db.scalars(select(CartonCustomer).where(CartonCustomer.factory_id==factory_id)))
     closings=list(db.scalars(select(CartonClosing).where(CartonClosing.factory_id==factory_id)))
-    evidence={"factory":factory_id,"file":hashlib.sha256(content).hexdigest(),"legacy":True,
+    evidence={"factory":factory_id,"file":hashlib.sha256(content).hexdigest(),"legacy":True,"match_version":1,
         "movements":sorted((r.id,str(r.quantity),str(r.unit_price),r.source_line_id) for r in movements),
         "locations":sorted((r.id,r.revision,r.warehouse,r.bin_code,r.status) for r in locations),
         "customers":sorted((r.id,r.revision,r.customer_name,r.status) for r in customers),

@@ -1,4 +1,5 @@
 """Sales schedule -> warehouse purchase -> supplier source visibility, isolated DB."""
+import json
 from uuid import uuid4
 from test_carton_asset_quick import BASE,F,ok,upload,action,enable,schedule
 from test_molding_sample_api import make_client,login_as
@@ -10,8 +11,8 @@ from test_carton_procurement_api import _order_payload,_submit_order
 def test_schedule_asset_follows_explicit_purchase_and_current_supplier_issue(monkeypatch):
     with make_client(monkeypatch) as client:
         unrelated=setup_portal(client)
-        # Order readers can read explicitly shared files after issuance without
-        # receiving independent library management permissions.
+        # The supplier can read an explicitly shared original. Order detail additionally
+        # requires an issued purchase and its own current source association.
         login_as(client,'admin');enable(monkeypatch)
         batch=schedule(client,[source_row(),source_row(contract='UNORDERED',item='ITEM-2')])
         def candidates(asset=''):
@@ -20,12 +21,16 @@ def test_schedule_asset_follows_explicit_purchase_and_current_supplier_issue(mon
         rows=candidates();assert len(rows)==2 and all(x['kind']=='SCHEDULE' and not x['ordered'] for x in rows)
         target=next(x for x in rows if x['contract_no']=='53135')
         ref={k:target[k] for k in ('kind','id','sheet','row','fingerprint')}
-        asset=ok(upload(client,contract_number='53135',target_scope='PENDING_SCHEDULE'))
+        asset=ok(upload(client,contract_number='53135',target_scope='PENDING_SCHEDULE',sharing_mode='SUPPLIER'))
+        def scoped_document(order_id):
+            context=json.dumps(dict(source='MAIN', kind='REGULAR', id=order_id))
+            return client.get(BASE+'/'+asset['id']+'/document', params={**F,'supplier_view':True,'context':context})
         assert len(asset['targets'])==1
         def marks():return ok(client.get('/api/carton-mark/assets/schedule',params={**F,'batch_id':batch['id']}))['rows']
         assert any(asset['id'] in r['asset_ids'] and r['pending_count']==1 for r in marks())
         supplier_login(client)
-        assert client.get(BASE+'/'+asset['id'],params={**F,'supplier_view':True}).status_code==404
+        assert scoped_document(unrelated['id']).status_code==404
+        assert client.get(BASE+'/'+asset['id'],params={**F,'supplier_view':True}).status_code==200
         login_as(client,'admin')
         payload={**_order_payload(),'contract_no':'53135','item_no':'0040220-1','customer_po':'0989551378',
             'product_order_quantity':360,'customer_due_date':'2026-09-17',
@@ -40,7 +45,7 @@ def test_schedule_asset_follows_explicit_purchase_and_current_supplier_issue(mon
         asset=ok(client.post(BASE+'/'+asset['id']+'/associations',params=F,json=dict(
             revision=asset['revision'],request_id=uuid4().hex,targets=[ref],target_scope='PENDING_SCHEDULE')))
         supplier_login(client)
-        assert client.get(BASE+'/'+asset['id'],params={**F,'supplier_view':True}).status_code==404
+        assert scoped_document(order['id']).status_code==404
         login_as(client,'admin')
         # Submit creates the current issued snapshot; exporting Excel is optional.
         order=_submit_order(client,order)
@@ -50,6 +55,7 @@ def test_schedule_asset_follows_explicit_purchase_and_current_supplier_issue(mon
         assert [o['id'] for o in shown['orders']]==[order['id']]
         assert unrelated['id'] not in [o['id'] for o in shown['orders']]
         assert shown['workflow']['status']=='PENDING'
+        assert scoped_document(order['id']).status_code==200
         assert client.get('/api/carton-supplier/carton-mark/assets/'+asset['id']+'/document',params=F).status_code==200
         assert upload(client,owner_department='supplier').status_code==403
         assert action(client,asset,'READY').status_code==403
@@ -85,8 +91,8 @@ def test_schedule_asset_follows_explicit_purchase_and_current_supplier_issue(mon
         from app.models.carton_procurement import CartonOrder
         with SessionLocal() as db:
             db.get(CartonOrder,order['id']).customer_po='DIFFERENT-ORDER';db.commit()
-        assert client.get(BASE+'/'+asset['id'],params={**F,'supplier_view':True}).status_code==404
-        assert asset['id'] not in {x['id'] for x in supplier_assets()}
+        assert scoped_document(order['id']).status_code==404
+        assert not next(x for x in supplier_assets() if x['id']==asset['id'])['orders']
 
 
 def test_duplicate_current_schedule_selection_is_exact_not_silently_lost(monkeypatch):

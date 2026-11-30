@@ -64,6 +64,7 @@ def context(db, user, factory, number):
     from app.services.carton_customer_assignment import ensure_customer_operation
     internal_access(db, user, factory)
     order = get_order(db, factory, number)
+    core.ensure_order_resources(db, user, order)
     ensure_customer_operation(db, user, factory, order.customer_code)
     issue = portal.latest_issue(db, order)
     return {'order_no': number, 'factory_id': factory, 'revision': order.revision,
@@ -253,8 +254,10 @@ def latest_approved(db, factory, line_id):
     return rows[-1] if rows else None
 
 
-def receipt_specification(db, line):
+def receipt_specification(db, line, *, approved=None):
     from app.services.carton_material_identity import dimension_unit
-    if latest_approved(db, line.factory_id, line.id) and not dimension_unit(line.specification):
+    if approved is None:
+        approved = bool(latest_approved(db, line.factory_id, line.id))
+    if approved and not dimension_unit(line.specification):
         return f'{line.specification} {line.dimension_unit}'.strip()
     return line.specification

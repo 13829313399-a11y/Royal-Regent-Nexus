@@ -1,23 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="470" viewBox="0 0 1080 470" role="img" aria-labelledby="title desc">
-  <title id="title">供应商端：接单 → 送货 → 对账</title><desc id="desc">接单：确认厂区，核对当前采购版本、纸品、数量和承诺交期。；送货：导入原送货单，核对数量和原价，再查看仓库有效入库与拒收反馈。；对账：选月份和币种，核对送货金额、退货贷项和本月应结。</desc>
-  <rect width="1080" height="470" rx="20" fill="#f1f5f9"/>
-  <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
-    <text x="28" y="43" font-size="27" font-weight="700" fill="#0f172a">供应商端：接单 → 送货 → 对账</text>
-    <text x="28" y="74" font-size="17" fill="#64748b">操作示意 · 按 1 → 2 → 3 办理，具体按钮以当前页面为准</text>
-    <rect x="28" y="100" width="328" height="266" rx="16" fill="white" stroke="#cbd5e1"/>
-      <circle cx="64" cy="134" r="18" fill="#0f766e"/>
-      <text x="64" y="141" text-anchor="middle" fill="white" font-size="21" font-weight="700">1</text>
-      <text x="94" y="141" fill="#0f766e" font-size="19" font-weight="700">先打开 / 选择</text>
-      <text x="50" y="185" font-size="20" fill="#334155"><tspan x="50" dy="0">接单：确认厂区，核对当前采购</tspan><tspan x="50" dy="32">版本、纸品、数量和承诺交期。</tspan></text>
-      <path d="M360 227 h10 m-4 -5 5 5 -5 5" stroke="#0f766e" fill="none" stroke-width="2"/><rect x="376" y="100" width="328" height="266" rx="16" fill="white" stroke="#cbd5e1"/>
-      <circle cx="412" cy="134" r="18" fill="#0f766e"/>
-      <text x="412" y="141" text-anchor="middle" fill="white" font-size="21" font-weight="700">2</text>
-      <text x="442" y="141" fill="#0f766e" font-size="19" font-weight="700">再填写 / 核对</text>
-      <text x="398" y="185" font-size="20" fill="#334155"><tspan x="398" dy="0">送货：导入原送货单，核对数量</tspan><tspan x="398" dy="32">和原价，再查看仓库有效入库与</tspan><tspan x="398" dy="32">拒收反馈。</tspan></text>
-      <path d="M708 227 h10 m-4 -5 5 5 -5 5" stroke="#0f766e" fill="none" stroke-width="2"/><rect x="724" y="100" width="328" height="266" rx="16" fill="white" stroke="#cbd5e1"/>
-      <circle cx="760" cy="134" r="18" fill="#0f766e"/>
-      <text x="760" y="141" text-anchor="middle" fill="white" font-size="21" font-weight="700">3</text>
-      <text x="790" y="141" fill="#0f766e" font-size="19" font-weight="700">最后处理 / 检查</text>
-      <text x="746" y="185" font-size="20" fill="#334155"><tspan x="746" dy="0">对账：选月份和币种，核对送货</tspan><tspan x="746" dy="32">金额、退货贷项和本月应结。</tspan></text>
-      <rect x="28" y="382" width="1024" height="70" rx="12" fill="#ccfbf1"/><text x="48" y="408" font-size="20" fill="#115e59"><tspan x="48" dy="0">本月对账只读，不需要系统内确认；收款另看“收款与往来”。</tspan></text>
-  </g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="194" viewBox="0 0 1080 194" role="img" aria-labelledby="title description">
+  <title id="title">东康纸箱协同日常流转</title>
+  <desc id="description">核对厂区和待办、接单、下载采购单、导入原送货单、查验收，月底核对并签认。</desc>
+  <rect x="1" y="1" width="1078" height="192" rx="17" fill="#f0fdfa" stroke="#99f6e4" stroke-width="2"/>
+  <g fill="white" stroke="#99f6e4" stroke-width="2">
+    <rect x="20" y="31" width="155" height="90" rx="12"/>
+    <rect x="197" y="31" width="155" height="90" rx="12"/>
+    <rect x="374" y="31" width="155" height="90" rx="12"/>
+    <rect x="551" y="31" width="155" height="90" rx="12"/>
+    <rect x="728" y="31" width="155" height="90" rx="12"/>
+    <rect x="905" y="31" width="155" height="90" rx="12"/>
+  </g>
+  <path d="M178 76h15m-7-5 7 5-7 5m169-5h15m-7-5 7 5-7 5m169-5h15m-7-5 7 5-7 5m169-5h15m-7-5 7 5-7 5m169-5h15m-7-5 7 5-7 5" stroke="#0f766e" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <g text-anchor="middle" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+    <g fill="#134e4a" font-size="20" font-weight="700">
+      <text x="97.5" y="68">看厂区与待办</text><text x="274.5" y="68">核对并接单</text><text x="451.5" y="68">下载采购单</text>
+      <text x="628.5" y="68">导入原送货单</text><text x="805.5" y="68">查仓库验收</text><text x="982.5" y="68">月结对账</text>
+    </g>
+    <g fill="#475569" font-size="15">
+      <text x="97.5" y="97">选择服务厂区</text><text x="274.5" y="97">核采购版本和交期</text><text x="451.5" y="97">按订单种类下载</text>
+      <text x="628.5" y="97">核原单与原价</text><text x="805.5" y="97">看实收和差异</text><text x="982.5" y="97">核退货和应结</text>
+      <text x="540" y="160" font-size="18" fill="#115e59">发生变更先核对原单，月底按权限办理确认或异议</text>
+    </g>
+  </g>
+</svg>

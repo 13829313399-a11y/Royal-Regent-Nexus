@@ -41,7 +41,19 @@ def request_content(payload):
         if getattr(payload, field):
             body[field] = getattr(payload, field)
     if payload.order_overrides:
-        body["order_overrides"] = [value.model_dump(mode="json", exclude_unset=True) for value in payload.order_overrides]
+        entries = []
+        for value in payload.order_overrides:
+            entry = value.model_dump(mode="json", exclude_unset=True)
+            if value.planned_due_date is None:
+                entry.pop("planned_due_date", None)
+            if not value.lines:
+                entry.pop("lines", None)
+            entries.append(entry)
+        if any(value.planned_due_date for value in payload.order_overrides):
+            # New date overrides describe a mapping from sources to changes. Keep
+            # the historical list order for requests without any single-order date.
+            entries.sort(key=lambda entry: (entry["batch_id"], entry["source_sheet"], entry["source_row"]))
+        body["order_overrides"] = entries
     return body
 
 
@@ -112,7 +124,7 @@ def apply_overrides(lines, override):
     return [CartonOrderLineCreate.model_validate(line.model_dump(exclude_unset=True)) for line in lines]
 
 
-def create(db, payload, user, *, refresh_user, authorize):
+def create(db, payload, user, *, refresh_user, authorize, verify_only=False):
     try:
         factory = core.require_carton_factory(payload.factory_id)
         lock_mutation(db)
@@ -129,6 +141,8 @@ def create(db, payload, user, *, refresh_user, authorize):
             detail = json.loads(prior.detail_json)
             if detail["fingerprint"] != fingerprint:
                 raise HTTPException(409, "该批量下单请求已有订单记录，当前内容或校验版本与原提交不一致（可能是旧版提交）；请核对原订单，勿重复下单")
+            if prior.event_type == "SCHEDULE_BATCH_NOT_CREATED" and not verify_only:
+                raise HTTPException(409, "已核实该次提交没有建单，请从当前草稿重新创建")
             for result in detail["orders"]:
                 order = db.get(CartonOrder, result["id"])
                 if not order or order.factory_id != factory or order.deleted_at is not None:
@@ -137,12 +151,22 @@ def create(db, payload, user, *, refresh_user, authorize):
             db.commit()
             return detail["orders"]
 
+        if verify_only:
+            # Retire the old request under the same lock as creation, even if its HTTP
+            # request is still in flight. It must never create orders after this answer.
+            event = core._audit(db, user, factory, "SCHEDULE_BATCH_NOT_CREATED", "carton_schedule_batch",
+                                payload.request_id, {"fingerprint": fingerprint, "orders": []})
+            event.id = event_id
+            db.commit()
+            return []
         supplier = fixed_supplier(db, factory)
         today = core.now_text()[:10]
         overrides = {(value.batch_id, value.source_sheet, value.source_row): value for value in payload.order_overrides}
         selected, bodies, scope = [], [], None
         for index, source in enumerate(payload.sources, 1):
             try:
+                if source.batch_id != payload.sources[0].batch_id:
+                    raise HTTPException(422, "只能选择同一批次的排期")
                 row, code, filename = source_row(db, factory, source)
                 ensure_customer_operation(db, user, factory, code)
                 if row.get("schedule_identity_duplicate"):
@@ -155,20 +179,27 @@ def create(db, payload, user, *, refresh_user, authorize):
                 due = str(row.get("customer_due_date") or "").strip()
                 if not due or date.fromisoformat(due).isoformat() != due:
                     raise HTTPException(422, "排期缺少完整客户交期，请先核对")
+                override = overrides.get((source.batch_id, source.source_sheet, source.source_row))
+                if override and not override.planned_due_date and not any(
+                    line.model_fields_set - {"line_no"} for line in override.lines
+                ):
+                    raise HTTPException(422, "逐单设置必须填写计划交期或纸品变更")
+                planned = (override.planned_due_date if override else None) or payload.planned_due_date
+                if date.fromisoformat(planned) < date.fromisoformat(today):
+                    raise HTTPException(422, f"{source.source_sheet} 第 {source.source_row} 行计划交期 {planned} 早于下单日 {today}")
                 body = CartonOrderCreate(factory_id=factory, customer_code=code, customer_name=customer.customer_name,
                     supplier_id=supplier.id, schedule_source=source,
                     contract_no=str(row.get("contract_no") or ""), item_no=str(row.get("item_no") or ""),
                     customer_po=str(row.get("customer_po") or ""),
                     product_name=str(row.get("product_name") or ""), product_order_quantity=row.get("quantity"),
-                    order_date=today, customer_due_date=due, due_date=payload.planned_due_date, plan_date_manual=True,
+                    order_date=today, customer_due_date=due, due_date=planned, plan_date_manual=True,
                     master_config_id=payload.master_config_id, master_config_revision=payload.master_config_revision,
                     rush=payload.rush, rush_reason=payload.rush_reason,
                     note=((payload.note.strip() + "\n") if payload.note.strip() else "") +
                          (f"来源排期：{filename} / {source.source_sheet} 第 {source.source_row} 行；"
                           f"类型：{row.get('order_type') or '未填写'}；原装箱：{row.get('carton_rule') or ''}；"
                           f"业务 SO：{row.get('source_reference') or ''}；客户 PO：{row.get('customer_po') or ''}；客户交期：{due}"),
-                    lines=apply_overrides(paper_lines(payload.lines, row),
-                        overrides.get((source.batch_id, source.source_sheet, source.source_row))))
+                    lines=apply_overrides(paper_lines(payload.lines, row), override))
                 core._schedule_source_for_order(db, factory, body)
                 bodies.append(body)
                 selected.append(source.model_dump())
@@ -179,7 +210,7 @@ def create(db, payload, user, *, refresh_user, authorize):
         orders = []
         for index, body in enumerate(bodies, 1):
             try:
-                order = core.create_order(db, body, user, commit=False)
+                order = core.create_order(db, body, user, commit=False, normalize_new_specifications=True)
                 db.flush()
                 core._require_order_complete(db, order)
                 orders.append(order)

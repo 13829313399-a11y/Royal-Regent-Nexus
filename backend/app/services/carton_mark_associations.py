@@ -9,7 +9,17 @@ from app.services import carton_mark_assets as assets, carton_mark_sharing as sh
 from app.services import carton_mark_asset_workflow as lifecycle
 
 
-def freeze_files(db, user, order, *, order_kind='REGULAR'):
+def freeze_sources(db, user, factory):
+    from app.services.carton_supplier_portal import _supplier_mark_assets
+
+    audiences = sharing.states(db, factory)
+    visible = _supplier_mark_assets(db, user, factory, audiences=audiences)
+    workflows = lifecycle.states(db, factory, [asset.id for asset, _ in visible])
+    return [(asset, orders, audiences.get(asset.id, {})) for asset, orders in visible
+            if asset.id not in workflows or workflows[asset.id].status != 'HISTORY']
+
+
+def freeze_files(db, user, order, *, order_kind='REGULAR', sources=None):
     if order_kind == 'REGULAR':
         from app.services.carton_print_split import order_info, download
         info = order_info(db, order)
@@ -24,14 +34,11 @@ def freeze_files(db, user, order, *, order_kind='REGULAR'):
     from app.models.carton_mark import CartonMarkAsset
     from app.models.carton_special_requests import SpecialAttachment
     from app.services import carton_special_requests as special
-    from app.services.carton_supplier_portal import _supplier_mark_assets
-    audiences = sharing.states(db, order.factory_id)
     result = []
-    for asset, visible_orders in _supplier_mark_assets(db, user, order.factory_id):
-        audience = audiences.get(asset.id, {})
+    candidates = freeze_sources(db, user, order.factory_id) if sources is None else sources
+    for asset, visible_orders, audience in candidates:
         if audience.get('sharing_mode') == 'INTERNAL' or (audience.get('sharing_mode') == 'SUPPLIER'
                 and audience.get('shared_supplier_id') != order.supplier_id): continue
-        if lifecycle.current(db, asset).status == 'HISTORY': continue
         if order_kind == 'REGULAR':
             if not any(x['id'] == order.id for x in visible_orders): continue
             line_ids = ['']
@@ -57,14 +64,27 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
-def request_event(db, user, factory, request_id, action, data):
+def upload_receipt(db, user, factory, action, request_id):
+    identifier = request_evidence_id(user, factory, action, request_id)
+    event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.id == identifier))
+    if event is None or event.factory_id != factory or event.actor_user_id != user.id:
+        return None
+    return json.loads(event.detail_json).get("result")
+
+
+def request_evidence_id(user, factory, action, request_id):
+    return 'CAE-MARK-' + hashlib.sha256(f'{factory}:{user.id}:{action}:{request_id}'.encode()).hexdigest()
+
+
+def request_event(db, user, factory, request_id, action, data, *, legacy_data=None):
     if not request_id: return '', None
-    identifier = 'CAE-MARK-' + hashlib.sha256(f'{factory}:{user.id}:{action}:{request_id}'.encode()).hexdigest()
+    identifier = request_evidence_id(user, factory, action, request_id)
     event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.id == identifier))
     digest = fingerprint(data)
     if event:
         saved = json.loads(event.detail_json)
-        if saved['fingerprint'] != digest: raise HTTPException(409, '此请求已使用其他文件或关联内容，请刷新后核实')
+        if saved['fingerprint'] != digest and (legacy_data is None or saved['fingerprint'] != fingerprint(legacy_data)):
+            raise HTTPException(409, '此请求已使用其他文件或关联内容，请刷新后核实')
         return identifier, saved
     return identifier, {'fingerprint': digest}
 
@@ -88,7 +108,7 @@ def projection(db, asset, regular, audience):
         row = db.get(CartonOrder, row.id)
         if not row or row.deleted_at or row.status == 'CANCELLED': continue
         issue = portal.latest_issue(db, row)
-        result.append(dict(order_kind='REGULAR', order_id=row.id, order_no=row.order_no,
+        result.append(dict(order_kind=assets.target_kind(row), order_id=row.id, order_no=row.order_no,
             contract_no=row.contract_no, customer_name=row.customer_name, item_no=row.item_no,
             expected_revision=row.revision, issue_id=issue.id if issue else '', line_id=''))
     seen = set()
@@ -106,8 +126,7 @@ def projection(db, asset, regular, audience):
 
 
 def target_rows(db, user, factory, targets, *, external=False):
-    from app.services import carton_supplier_portal as portal, carton_special_requests as special
-    from app.models.carton_special_requests import SpecialVersion
+    from app.services import carton_supplier_portal as portal
     supplier = portal.supplier_access(db, user, factory, 'carton_supplier:edit') if external else None
     eligible = portal._supplier_mark_orders(db, user, factory)[2] if external else None
     regular = {o.id: o for o in assets.available_orders(db, factory)}
@@ -116,35 +135,21 @@ def target_rows(db, user, factory, targets, *, external=False):
         key = (item.order_kind, item.order_id, item.line_id)
         if key in seen: raise HTTPException(422, '关联目标不能重复')
         seen.add(key)
-        if item.order_kind == 'REGULAR':
-            row = regular.get(item.order_id)
-            if not row or (external and row.id not in eligible): raise HTTPException(404, '未找到可关联的当前采购订单')
-            if item.line_id: raise HTTPException(422, '正单资料按订单关联，无需指定纸品')
+        row = regular.get(item.order_id)
+        if row or item.order_kind == 'REGULAR':
+            if not row or item.order_kind != assets.target_kind(row) or (external and row.id not in eligible): raise HTTPException(404, '未找到可关联的当前采购订单')
+            if item.line_id: raise HTTPException(422, '采购订单资料按整单关联，无需指定纸品')
             issue = portal.latest_issue(db, row)
             issue_id = issue.id if issue else ''
             if item.issue_id != issue_id or item.expected_revision != row.revision:
                 raise HTTPException(409, '采购订单版本已变化，请刷新关联目标')
             if not external: sharing.ensure_customer(db, user, row)
-            result.append(dict(order_kind='REGULAR', order_id=row.id, order_no=row.order_no,
+            result.append(dict(order_kind=assets.target_kind(row), order_id=row.id, order_no=row.order_no,
                 contract_no=row.contract_no, item_no=row.item_no, customer_name=row.customer_name,
                 customer_code=row.customer_code, supplier_id=row.supplier_id, expected_revision=row.revision,
-                issue_id=issue_id, line_id=''))
+                issue_id=issue_id, line_id='', **({'main_order': True} if row.order_kind != 'REGULAR' else {})))
         else:
-            row = special.access(db, user, factory, item.order_id, external=external)
-            if row.status == 'CANCELLED' or db.scalar(select(SpecialVersion.id).where(
-                    SpecialVersion.factory_id == factory, SpecialVersion.request_id == row.id, SpecialVersion.action == 'DELETED').limit(1)):
-                raise HTTPException(409, '已取消或删除的订单不能新关联资料')
-            expected_kind = 'SAMPLE' if row.kind == 'SAMPLE' else 'MISC'
-            if item.order_kind != expected_kind: raise HTTPException(422, '订单类别不匹配')
-            if row.revision != item.expected_revision or row.current_version_id != item.issue_id:
-                raise HTTPException(409, '纸品订单版本已变化，请刷新关联目标')
-            if supplier and row.supplier_id != supplier.id: raise HTTPException(404, '未找到此供应商订单')
-            if not external: sharing.ensure_customer(db, user, row)
-            if item.line_id and not any(x.id == item.line_id for x in special.lines(db, row)):
-                raise HTTPException(404, '纸品不属于此订单')
-            result.append(dict(order_kind=item.order_kind, order_id=row.id, order_no=row.request_no,
-                contract_no='', item_no='', customer_name=row.customer_name, customer_code=row.customer_code,
-                supplier_id=row.supplier_id, expected_revision=row.revision, issue_id=row.current_version_id, line_id=item.line_id))
+            raise HTTPException(409, '归档特殊单仅保留历史关联，请选择现行采购订单')
     return result
 
 
@@ -168,7 +173,7 @@ def apply(db, user, asset, targets, *, external=False, bump_revision=None):
     if asset.photo_group_id: raise HTTPException(409, '整组照片请先解除分组，再调整关联')
     if bump_revision is not None: lifecycle.bump(db, asset, bump_revision)
     existing = {x.order_id: x for x in asset.order_bindings}
-    identifiers = {x['order_id'] for x in rows if x['order_kind'] == 'REGULAR'}
+    identifiers = {x['order_id'] for x in rows if x['order_kind'] == 'REGULAR' or x.get('main_order')}
     asset.recognition_source = 'manual_orders'; asset.bound_order_id = None; asset.contract_number = ''
     asset.order_bindings[:] = [existing.get(x) or CartonMarkAssetOrderBinding(asset_id=asset.id,
         factory_id=asset.factory_id, order_id=x) for x in sorted(identifiers)]

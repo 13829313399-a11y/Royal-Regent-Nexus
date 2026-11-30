@@ -22,10 +22,36 @@ def seed_order(db, model, order_id, contract="4500222793", factory="huaxing", cu
 
 
 def upload(client, files):
-    response = client.post("/api/carton-mark/assets/batch", data={"factory_id": "huaxing"},
-        files=[("files", file) for file in files])
-    assert response.status_code == 200, response.text
-    return response.json()
+    items = []
+    for file in files:
+        response = client.post("/api/carton-mark/assets/batch", data={"factory_id": "huaxing"},
+            files=[("files", file)])
+        assert response.status_code == 200, response.text
+        items.extend(response.json())
+    return items
+
+
+def test_obsolete_batch_refuses_all_files_and_single_retry_has_durable_result(monkeypatch):
+    import json
+    from uuid import uuid4
+
+    with make_client(monkeypatch) as client:
+        login_as(client, "admin")
+        route = "/api/carton-mark/assets"
+        factory = {"factory_id": "huaxing"}
+        attachments = [("files", ("one.pdf", _pdf_bytes())), ("files", ("two.xlsx", _workbook_bytes()))]
+        stale = client.post(route + "/batch", data=factory, files=attachments)
+        assert stale.status_code == 409 and "刷新" in stale.text
+        assert client.get(route, params=factory).json() == []
+        key = uuid4().hex
+        form = factory | {"options_json": json.dumps([{"request_id": key}])}
+        first = client.post(route + "/batch", data=form, files=attachments[:1])
+        assert first.status_code == 200 and first.json()[0]["status"] == "created", first.text
+        aid = first.json()[0]["asset"]["id"]
+        assert client.get(route + f"/uploads/{key}", params=factory).json()["asset"]["id"] == aid
+        retry = client.post(route + "/batch", data=form, files=attachments[:1])
+        assert retry.json()[0]["asset"]["id"] == aid and retry.json()[0]["status"] == "duplicate"
+        assert len(client.get(route, params=factory).json()) == 1
 
 
 def test_batch_partial_failure_dedup_contract_reuse_future_order_and_factory_scope(monkeypatch):

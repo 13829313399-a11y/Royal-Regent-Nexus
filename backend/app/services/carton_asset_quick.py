@@ -89,7 +89,10 @@ def save(db,user,factory,body,prepared,refresh_actor=None):
         recognition,content=prepared
         sha=hashlib.sha256(content).hexdigest()
         # Omitted audience keeps the pre-upgrade request digest for uncertain retries.
-        body_data=body.model_dump(exclude={'sharing_mode'} if body.sharing_mode is None else set())
+        if body.order_context:
+            from app.services.carton_asset_context import check_upload
+            check_upload(db, user, factory, body, supplier)
+        body_data=body.model_dump(exclude={field for field in ('sharing_mode', 'order_context') if getattr(body, field) is None})
         rid,saved=requests.request_event(db,user,factory,body.request_id,'QUICK_UPLOAD',dict(body=body_data,sha256=sha,name=recognition['file_name']))
         if saved and 'result' in saved:
             asset=assets.active_asset(db,factory,saved['result']['asset_id'])
@@ -152,8 +155,8 @@ def save(db,user,factory,body,prepared,refresh_actor=None):
         sharing.record(db,user,asset,mode,recipient if mode=='SUPPLIER' else '')
         assets.audit(db,user,asset,'CARTON_MARK_ASSET_CREATED',dict(sha256=sha,owner_department=department,owner_supplier_id=supplier_id,purpose=body.purpose))
         requests.record_request(db,user,asset,rid,saved,dict(asset_id=asset.id))
-        result=output(db,user,asset,supplier=supplier)
-        db.commit();return result
+        db.commit()
+        return output(db,user,asset,supplier=supplier)
     except BaseException:db.rollback();raise
 
 
@@ -176,11 +179,11 @@ def output(db,user,asset,*,supplier=None,view_factory=None,schedule_rows_by_fact
     visible_targets=targets.valid(db,asset,view_factory,schedule_rows_by_factory=schedule_rows_by_factory)
     if view_factory in (None,asset.factory_id):visible_targets=collaboration.display_targets(db,asset,visible_targets)
     if supplier:
+        archived = [r for r in visible_targets if r['kind'] in {'SAMPLE', 'MISC'} and not assets.purchase_target(r) and r.get('supplier_id') == supplier.id]
         purchase_ids=targets.purchase_order_ids(db,asset)
-        special_ids={(x['kind'],x['id']) for x in visible_targets if x.get('supplier_id')==supplier.id}
         candidates=targets.candidates(db,user,asset.factory_id,supplier=supplier) if supplier_candidates is None else supplier_candidates
         visible_targets=[x for x in candidates
-            if x['kind']=='REGULAR' and x['id'] in purchase_ids or (x['kind'],x['id']) in special_ids]
+            if assets.purchase_target(x) and x['id'] in purchase_ids] + archived
     blocker=association_blocker(db,asset,supplier)
     original_manage=access.visible(db,user,asset,write=True,supplier=supplier,view_factory=view_factory)
     return dict(id=asset.id,factory_id=asset.factory_id,owner_department=asset.owner_department,
@@ -229,6 +232,12 @@ def listing(db,user,factory,department=None,*,history=False):
     schedule_rows_by_factory={}
     supplier_candidates=None
     for asset in db.scalars(query.order_by(CartonMarkAsset.created_at.desc(),CartonMarkAsset.id)):
+        if not asset.owner_department and department != 'sales-business':
+            from app.services.carton_asset_context import legacy_origin_access
+            try:
+                legacy_origin_access(db, user, asset, supplier)
+            except HTTPException:
+                continue
         if access.visible(db,user,asset,library=True,supplier=supplier,view_factory=factory):
             # The viewer, supplier and factory are fixed for this list. Build the
             # authorized order choices once, then retain each source's own links.

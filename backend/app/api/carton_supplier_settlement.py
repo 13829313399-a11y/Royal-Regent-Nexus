@@ -1,27 +1,41 @@
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.db import get_db
 from app.api.carton_procurement import _ensure_permission
 from app.services.auth import AuthContext, get_current_user
-from app.schemas.carton_supplier_settlement import SettlementSave, SettlementAction, AcceptanceDateUpdate, ReturnDateUpdate, ReturnDateCorrection, MonthlySettlementAction
+from app.schemas.carton_supplier_settlement import SettlementSave, SettlementAction, AcceptanceDateUpdate, ReturnDateUpdate, ReturnDateCorrection, MonthlySettlementAction, MonthlySnapshotAction
 from app.services import carton_supplier_settlement as service
 from app.services import carton_monthly_settlement as monthly
 
 router = APIRouter(prefix="/api/carton-procurement", tags=["carton-supplier-settlement"])
 
 
+@router.get("/monthly-settlements/export.xlsx")
+def monthly_export(factory_id: str, period: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"), currency: str = "CNY",
+                   scope: Literal["LIVE", "CONFIRMED", "FILTERED"] = "LIVE", version: int | None = Query(None, ge=1),
+                   customer_key: str = "", search: str = "", db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_monthly_export import export
+    monthly.require_monthly_read(db, user, factory_id)
+    db.close()
+    return export(factory_id, period, currency, scope, version, customer_key, search, external=False)
+
+
 @router.get("/monthly-settlements/workspace")
 def monthly_workspace(factory_id: str, period: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
                       currency: str = "CNY", db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
-    _ensure_permission(db, user, "carton_procurement:read", factory_id)
-    # Release the authorization connection before opening the reconciliation snapshot.
+    monthly.require_monthly_read(db, user, factory_id)
+    from app.services.carton_price_correction import can_role
+    authorized = monthly.can_submit(user, factory_id)
+    can_review_prices = can_role(db, user, factory_id, "propose") or can_role(db, user, factory_id, "final")
     db.close()
-    return monthly.read_workspace(factory_id, period, currency)
+    data = monthly.public_workspace(monthly.read_workspace(factory_id, period, currency), external=False, authorized=authorized)
+    return dict(data, can_review_prices=can_review_prices)
 
 
-@router.post("/monthly-settlements/submit")
-def monthly_submit(payload: MonthlySettlementAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
-    raise HTTPException(410, "新月结锁定已停用；本月对账仅供核对，请按原月结流程办理")
+@router.post("/monthly-settlements/submit", dependencies=[Depends(monthly.whole_month_request)])
+def monthly_submit(payload: MonthlySnapshotAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return monthly.snapshot_action(db, user, payload, monthly.SUBMIT_EVENT)
 
 
 @router.post("/monthly-settlements/lock")

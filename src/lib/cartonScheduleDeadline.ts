@@ -13,6 +13,19 @@ export interface ScheduleOrderReminder {
   detail: string
 }
 
+export function compactScheduleResult(result: string, reminder: ScheduleOrderReminder | null) {
+  if (!reminder?.deadline) return result
+  const [, month, day] = reminder.deadline.split('-')
+  let status = result
+  if (result === reminder.label && reminder.days !== null) {
+    if (reminder.state === 'DUE_SOON') status = `剩 ${reminder.days} 天`
+    else if (reminder.state === 'OVERDUE') status = `超时 ${-reminder.days} 天`
+    else if (reminder.state === 'DUE_TODAY') status = '今天下单'
+    else if (reminder.state === 'WAIT') status = '待下单'
+  }
+  return `${status} · 最迟 ${Number(month)} 月 ${Number(day)} 日`
+}
+
 export function completeScheduleDate(value?: string) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return ''
   const date = new Date(`${value}T00:00:00Z`)

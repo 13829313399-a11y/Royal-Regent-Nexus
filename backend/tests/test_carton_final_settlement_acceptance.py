@@ -156,7 +156,11 @@ def test_legacy_confirmation_guard_and_timestamp_variants_use_the_same_business_
     for timestamp in ("2026-09-30T16:30:00Z", "2026-09-30T16:30:00+00:00", "2026-10-01T00:30:00+08:00", "2026-10-01T00:30:00"):
         assert service._posting_date(timestamp) == "2026-10-01"
     checked = []
-    monkeypatch.setattr(service, "ensure_open", lambda db, factory, supplier, period: checked.append((factory,supplier,period)))
-    receipt = SimpleNamespace(status="POSTED", acceptance_date=None, confirmed_at="2026-09-30T16:30:00Z", factory_id="huaxing", supplier_id="SUPPLIER")
-    service.receipt_guard(None, receipt)
-    assert checked == [("huaxing","SUPPLIER","2026-10")]
+    monkeypatch.setattr(service, "ensure_open",
+                        lambda db, factory, supplier, period, currency: checked.append((factory, supplier, period, currency)))
+    receipt = SimpleNamespace(id="RECEIPT", status="POSTED", acceptance_date=None,
+                              confirmed_at="2026-09-30T16:30:00Z", factory_id="huaxing", supplier_id="SUPPLIER")
+    db = SimpleNamespace(scalars=lambda query: ["CNY", "HKD", "CNY"])
+    service.receipt_guard(db, receipt)
+    assert sorted(checked) == [("huaxing", "SUPPLIER", "2026-10", "CNY"),
+                               ("huaxing", "SUPPLIER", "2026-10", "HKD")]

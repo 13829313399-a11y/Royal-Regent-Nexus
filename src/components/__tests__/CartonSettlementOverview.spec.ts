@@ -1,9 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 
-const { workspaceMock } = vi.hoisted(() => ({ workspaceMock: vi.fn() }))
+const { workspaceMock, monthlyAction, monthlyExport } = vi.hoisted(() => ({ workspaceMock: vi.fn(), monthlyAction: vi.fn(), monthlyExport: vi.fn() }))
 vi.mock('@/api/cartonSupplierSettlement', () => ({
-  supplierSettlementApi: { monthlyWorkspace: workspaceMock, supplierMonthlyWorkspace: workspaceMock },
+  supplierSettlementApi: { monthlyAction, monthlyExport, monthlyWorkspace: workspaceMock, supplierMonthlyWorkspace: workspaceMock },
 }))
 
 import Component from '../CartonSettlementOverview.vue'
@@ -167,7 +167,7 @@ it('keeps only the latest month and currency result when responses arrive out of
   const old = deferred<ReturnType<typeof settlement>>()
   workspaceMock.mockReturnValueOnce(old.promise)
     .mockImplementation(async (factory, period, currency) => settlement({ factory_id: factory, period, currency,
-      totals: { ...settlement().totals, inbound: '25.00', net: '25.00' } }))
+      lines: [line({ amount: '25.00' })], totals: { ...settlement().totals, inbound: '25.00', net: '25.00' } }))
   const wrapper = mount(Component, { props: { factoryId: 'huaxing' } })
   try {
     await wrapper.get('[aria-label="本月对账月份"]').setValue('2025-12')
@@ -223,8 +223,8 @@ it('reloads the same factory for a different viewer and rejects inconsistent res
   } finally { wrapper.unmount() }
 })
 
-it('shows a read-only month without submit, lock or unlock actions', async () => {
-  workspaceMock.mockResolvedValue(settlement())
+it('offers Excel to a read-only account and keeps writing actions hidden', async () => {
+  workspaceMock.mockResolvedValue(settlement({ can_export: true, confirmed_versions: [1] }))
   const wrapper = mount(Component, { props: { factoryId: 'huaxing' } })
   await new Promise(resolve => setTimeout(resolve, 0)); await wrapper.vm.$nextTick()
   expect(workspaceMock).toHaveBeenCalledWith('huaxing', expect.any(String), 'CNY')
@@ -233,9 +233,15 @@ it('shows a read-only month without submit, lock or unlock actions', async () =>
   expect(text).toContain('1,380.00')
   expect(text).toContain('人民币')
   expect(text).toContain('只读')
-  expect(text).toContain('实际付款及库存锁期在对应入口按原凭证办理')
+  expect(text).toContain('已确认原版保留签认时的金额和逐行依据')
   const labels = wrapper.findAll('button').map(button => button.text())
   expect(labels).toContain('刷新')
+  expect(labels).toContain('导出实时账本 Excel')
+  expect(labels).toContain('导出已确认原版 Excel')
+  await wrapper.setProps({ search: 'DN-2' })
+  expect(wrapper.findAll('button').map(b => b.text())).toContain('导出筛选明细 Excel')
+  expect(labels).not.toContain('提交全月对账')
+  expect(labels).not.toContain('核价 / 改价')
   expect(labels).not.toContain('提交供应商核对')
   expect(labels).not.toContain('完成月结并锁定')
   expect(labels).not.toContain('解锁重核')
@@ -264,15 +270,29 @@ it('refreshes the read-only view without calling any write endpoint', async () =
   wrapper.unmount()
 })
 
-it('keeps the overview read-only even if historical metadata allows a workflow action', async () => {
-  workspaceMock.mockImplementation(async (factory, period, currency) => settlement({ factory_id: factory, period, currency,
-    status: 'CONFIRMED', can_submit: true, can_lock: true }))
-  const wrapper = mount(Component, { props: { factoryId: 'huaxing' } })
+it('keeps full-month signing separate from filtered Excel, read-only mode and a retry', async () => {
+  workspaceMock.mockResolvedValue(settlement({ read_only: false, can_submit: true, can_export: true, version: 1 }))
+  const wrapper = mount(Component, { props: { factoryId: 'huaxing', search: 'DN-2' } })
+  const button = (label: string) => wrapper.findAll('button').find(b => b.text() === label)!
   try {
     await flushPromises()
-    await wrapper.get('[aria-label="本月对账币种"]').setValue('USD'); await flushPromises()
-    expect(wrapper.findAll('button').map(button => button.text())).toEqual(['刷新'])
-    expect(wrapper.text()).toContain('只读对账')
+    expect(button('提交全月对账').attributes('disabled')).toBeDefined()
+    monthlyExport.mockRejectedValueOnce(new Error('download'))
+    await button('导出筛选明细 Excel').trigger('click'); await flushPromises()
+    expect(monthlyExport).toHaveBeenCalledWith(false, expect.objectContaining({ scope: 'FILTERED', search: 'DN-2' }))
+    const priorPeriod = (wrapper.get('[aria-label="本月对账月份"]').element as HTMLInputElement).value
+    await button('清空客户/搜索').trigger('click')
+    expect(wrapper.emitted('update:search')?.at(-1)).toEqual([''])
+    expect((wrapper.get('[aria-label="本月对账月份"]').element as HTMLInputElement).value).toBe(priorPeriod)
+    expect(workspaceMock).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ search: '', readOnly: true })
+    expect(button('提交全月对账').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ readOnly: false })
+    monthlyAction.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce({})
+    await button('提交全月对账').trigger('click'); await flushPromises()
+    await button('提交全月对账').trigger('click'); await flushPromises()
+    expect(monthlyAction.mock.calls[0]).toEqual(monthlyAction.mock.calls[1])
+    expect(monthlyAction).toHaveBeenCalledWith('submit', expect.objectContaining({ expected_version: 1, request_id: expect.any(String) }))
   } finally { wrapper.unmount() }
 })
 
@@ -305,5 +325,23 @@ it('filters details and differences by customer and opens the exact receipt with
     await wrapper.get('[aria-label="本月对账客户"]').setValue('code:BUZZ')
     expect(signal.aborted).toBe(true)
     expect(workspaceMock).toHaveBeenCalledOnce()
+  } finally { wrapper.unmount() }
+})
+
+
+it('opens 3B on the exact pending receipt line and refreshes the ledger after a change', async () => {
+  const row = line({ source_key: 'RECEIPT:line-492', unit_price: null, amount: null })
+  workspaceMock.mockResolvedValueOnce(settlement({ read_only: true, can_review_prices: true, lines: [row] })).mockResolvedValueOnce(settlement())
+  const wrapper = mount(Component, { props: { factoryId: 'huaxing', refreshKey: 0 } })
+  try {
+    await flushPromises()
+    const action = wrapper.get('[aria-label="本月对账待处理清单"]').findAll('button').find(b => b.text() === '核价 / 改价')!
+    expect(wrapper.text()).toContain('当前账号可核对价格')
+    expect(wrapper.findAll('button').some(b => b.text() === '提交全月对账')).toBe(false)
+    await action.trigger('click')
+    expect(wrapper.emitted('open-price')).toEqual([['line-492']])
+    await wrapper.setProps({ refreshKey: 1 }); await flushPromises()
+    expect(workspaceMock).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[aria-label="本月对账待处理清单"]').text()).not.toContain('核价 / 改价')
   } finally { wrapper.unmount() }
 })

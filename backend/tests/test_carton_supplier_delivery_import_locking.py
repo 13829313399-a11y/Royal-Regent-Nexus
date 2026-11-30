@@ -114,7 +114,12 @@ def test_confirmation_parses_once_before_lock_and_rechecks_revision_and_demand(m
             shipment = response.json()["shipments"][0]
             assert {row["order_line_id"] for row in shipment["lines"]} == {row["order_line_id"] for row in choices}
             events.clear()
-            replay = client.post(BASE + "/shipments/import-confirm", files=upload, data=form)
+            def unexpected_projection(*args, **kwargs):
+                pytest.fail("An identical retry should return the existing shipment without rematching orders")
+
+            with monkeypatch.context() as replay_patch:
+                replay_patch.setattr(service, "preview", unexpected_projection)
+                replay = client.post(BASE + "/shipments/import-confirm", files=upload, data=form)
             assert replay.status_code == 200, replay.text
             assert replay.json()["shipments"][0]["id"] == shipment["id"]
             assert parse_calls == 2 and events[0] == "parse"

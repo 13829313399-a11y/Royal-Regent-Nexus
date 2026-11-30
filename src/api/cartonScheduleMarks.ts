@@ -1,6 +1,7 @@
 import { http } from '@/lib/http'
 
 export interface ScheduleMarkRow {
+  source_fingerprint?: string
   materials_folder_id?: string
   materials_status?: string
   source_sheet: string

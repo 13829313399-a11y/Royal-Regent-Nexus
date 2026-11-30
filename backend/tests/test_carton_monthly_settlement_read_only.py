@@ -42,11 +42,11 @@ def test_monthly_settlement_workspace_is_read_only(monkeypatch):
         prepare(client)
         login_as(client, "admin")
         body = read_month(client, BASE, {"factory_id": "huaxing", "period": "2026-10", "currency": "CNY"})
-        assert body["read_only"] is True
-        assert body["can_submit"] is False and body["can_lock"] is False
+        assert not body["read_only"] and body["can_export"]
+        assert body["can_submit"] and not body["can_lock"]
         assert "totals" in body and "lines" in body
 
-        for action in ("submit", "lock", "unlock"):
+        for action in ("lock", "unlock"):
             response = client.post(BASE + f"/monthly-settlements/{action}",
                                    json={"factory_id": "huaxing", "period": "2026-10", "currency": "CNY", "reason": "只读验证"})
             assert response.status_code == 410, (action, response.text)
@@ -121,7 +121,7 @@ def test_monthly_customer_totals_and_original_documents_agree_between_portals(mo
         assert client.get(BASE + f"/receipts/{receipt_id}", params=factory).status_code == 403
         for action in ("confirm", "dispute"):
             retired = client.post(SUPPLIER + f"/monthly-settlements/{action}", json={**query, "reason": "只读验证"})
-            assert retired.status_code == 410, retired.text
+            assert retired.status_code == 422, retired.text
 
 
 def test_both_read_projections_follow_formal_prices_and_keep_original_quote_evidence(monkeypatch):
@@ -191,7 +191,10 @@ def test_both_read_projections_follow_formal_prices_and_keep_original_quote_evid
         sources, fingerprint, *_ = formal.sources(db, "huaxing", "dongkang-huaxing", "2026-09", "CNY")
         other_sources, *_ = formal.sources(db, "huaxing", "other-huaxing", "2026-09", "CNY")
         suggested = collaboration.build(db, "huaxing", "dongkang-huaxing", "2026-09", "CNY", sources, fingerprint)
-    assert before["source_fingerprint"] == fingerprint
+    identifier = monthly.entity_id(before["supplier_id"], before["period"], before["currency"])
+    assert before["source_fingerprint"] == monthly.snapshot_fingerprint("huaxing", identifier, fingerprint, before["lines"], before["customers"])
+    reassigned = [dict(row, customer_key="code:REASSIGNED") for row in before["lines"]]
+    assert before["source_fingerprint"] != monthly.snapshot_fingerprint("huaxing", identifier, fingerprint, reassigned, before["customers"])
     assert [(line["document_no"], line["amount"]) for line in other_sources] == [("DN-other-supplier", "10.00")]
     for source in sources:
         internal = warehouse[source["document_no"]]
@@ -213,7 +216,7 @@ def test_both_read_projections_follow_formal_prices_and_keep_original_quote_evid
 
     proposal = warehouse["DN-proposal"]
     assert proposal["amount"] is None and proposal["unit_price"] is None
-    assert any("待双方核实" in issue for issue in proposal["issues"])
+    assert any("待仓库核定" in issue for issue in proposal["issues"])
     assert Decimal(proposal["supplier_original_price"]["unit_price"]) == 2
     assert proposal["supplier_original_price"]["reference_amount"] == "20.00"
     assert warehouse["DN-zero-pending"]["amount"] is None

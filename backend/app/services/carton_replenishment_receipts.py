@@ -8,6 +8,8 @@ from sqlalchemy import select
 
 from app.models.carton_procurement import CartonAuditEvent, CartonInventoryMovement, CartonPurchaseOrderIssue, CartonReceipt, CartonReceiptLine
 
+from app.services.carton_replenishment import cancelled_issue_ids
+
 EVENT = "RECEIPT_REPLENISHMENT_LINKED"
 NORMAL_EVENT = "RECEIPT_ORDINARY_CLASSIFIED"
 
@@ -18,10 +20,20 @@ def receipt_links(db, factory):
         }
 
 
+def used_issue_ids(db, factory, candidates):
+    if not candidates:
+        return set()
+    from app.models.carton_supplier_portal import SupplierShipmentLine
+    shipped = set(db.scalars(select(SupplierShipmentLine.issue_id).where(
+        SupplierShipmentLine.factory_id == factory, SupplierShipmentLine.issue_id.in_(candidates))))
+    received = {link.get("replenishment_issue_id") for link in receipt_links(db, factory).values()}
+    return shipped | received
+
+
 def legacy_review_lines(db, factory, line_ids):
     """Never guess the responsibility of old, unlinked receipts after a B issue."""
     movements = list(db.scalars(select(CartonInventoryMovement).where(CartonInventoryMovement.factory_id == factory,
-        CartonInventoryMovement.order_line_id.in_(line_ids), CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT")))
+        CartonInventoryMovement.order_line_id.in_(line_ids), CartonInventoryMovement.source_id.not_in(cancelled_issue_ids(factory)), CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT")))
     if not movements:
         return set()
     events = list(db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
@@ -42,7 +54,7 @@ def legacy_review_lines(db, factory, line_ids):
 def options_by_line(db, factory, line_ids, *, exclude_receipt=None):
     movements = list(db.scalars(select(CartonInventoryMovement).where(
         CartonInventoryMovement.factory_id == factory, CartonInventoryMovement.order_line_id.in_(line_ids),
-        CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT")))
+        CartonInventoryMovement.source_id.not_in(cancelled_issue_ids(factory)), CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT")))
     if not movements:
         return {}
     blocked = legacy_review_lines(db, factory, line_ids)
@@ -103,7 +115,7 @@ def select_link(db, factory, order_line, qty, issue_id, *, exclude_receipt=None)
     if option["responsibility"] == "SUPPLIER":
         from app.services.carton_inventory_valuation import load_valuation, cost_key
         movements = list(db.scalars(select(CartonInventoryMovement).where(
-            CartonInventoryMovement.factory_id == factory, CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT",
+            CartonInventoryMovement.factory_id == factory, CartonInventoryMovement.source_id.not_in(cancelled_issue_ids(factory)), CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT",
             CartonInventoryMovement.source_id == issue_id, CartonInventoryMovement.order_line_id == order_line.id)))
         valuation = load_valuation(db, factory)
         if any(m.id in valuation.unpriced_movements or any(cost_key(r) == cost_key(m) for r, _ in valuation.errors) for m in movements):

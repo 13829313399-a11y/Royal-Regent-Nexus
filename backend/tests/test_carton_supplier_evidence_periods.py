@@ -16,7 +16,8 @@ from test_carton_supplier_portal import (
 )
 from test_carton_settlement_collaboration import workspace, save, review
 from test_carton_supplier_settlement_api import action
-from test_carton_special_requests import BASE as SPECIAL, SUP, command, created
+from test_carton_special_requests import command
+from test_carton_unified_deliveries import issued_sample, native_dispatch, EXTERNAL, INTERNAL
 from test_carton_procurement_api import _order_payload, _submit_order
 
 
@@ -85,7 +86,7 @@ def test_confirmed_evidence_rejects_backfill_but_allows_next_month_and_reasoned_
         from app.services import carton_procurement as core
         monkeypatch.setattr(core, "business_now", lambda: datetime(2026, 11, 5, 12))
         order = accept_all(client)
-        special = created(client)
+        special = issued_sample(client)
         supplier_login(client)
         original = ship_payload(order)
         for paper in original["lines"]:
@@ -164,9 +165,9 @@ def test_confirmed_evidence_rejects_backfill_but_allows_next_month_and_reasoned_
 
         supplier_login(client)
         blocked(client.post(PORTAL + "/shipments", json=ship_payload(order) | {"delivery_note_no": "NEW-OLD"}))
-        special_payload = command(special, version_id=special["current_version_id"], delivery_note_no="SPECIAL-OLD",
-            delivery_date="2026-09-25", lines=[{"line_id": special["lines"][0]["id"], "quantity": "1", "unit_price": "2"}])
-        blocked(client.post(SUP + f"/{special['id']}/ship", json=special_payload))
+        special_payload = native_dispatch(special)
+        special_payload.update(delivery_note_no="SPECIAL-OLD", delivery_date="2026-09-25")
+        blocked(client.post(EXTERNAL, json=special_payload))
         extra = {"packaging_type": "外箱", "paper_quality": "A33+B", "specification": "20*10*8", "dimension_unit": "cm",
             "quantity": "1", "unit": "个", "mark_mode": "NONE", "unit_price": "2", "purpose": "实物额外到货"}
         blocked(client.post(PORTAL + "/unified-deliveries", json=command(
@@ -190,10 +191,11 @@ def test_confirmed_evidence_rejects_backfill_but_allows_next_month_and_reasoned_
         blocked(client.post(PORTAL + "/shipments/import-confirm", files=late_upload, data=late_data))
 
         login_as(client, "admin")
-        manual_special = command(special, delivery_note_no="MANUAL-SP-OLD", delivery_date="2026-09-25", acceptance_date="2026-10-04",
-            lines=[{"line_id": special["lines"][0]["id"], "received_quantity": "1", "unit_price": "2",
-                "location_allocations": [{"location_id": location, "quantity": "1"}]}])
-        blocked(client.post(SPECIAL + f"/{special['id']}/manual-receive", json=manual_special))
+        manual_special = command(delivery_note_no="MANUAL-SP-OLD", delivery_date="2026-09-25", acceptance_date="2026-10-04",
+            order_revisions={special["order_no"]: special["revision"]}, formal_lines=[dict(source_type="FORMAL_ORDER",
+                order_line_id=special["lines"][0]["id"], delivered_quantity="1", received_quantity="1", unit_price="2",
+                location_allocations=[dict(location_id=location, quantity="1")])])
+        blocked(client.post(INTERNAL + "/warehouse-receive", json=manual_special))
         manual_formal = command(delivery_note_no="MANUAL-OLD", delivery_date="2026-09-25", acceptance_date="2026-10-04",
             order_revisions={order["order_no"]: current_order["revision"]}, formal_lines=manual["lines"])
         blocked(client.post("/api/carton-unified-deliveries/warehouse-receive", json=manual_formal))

@@ -268,6 +268,8 @@ def _task(db, user, row, version, kind, *, internal=False, projection=None):
         after = core._purchase_order_snapshot(version)
         order_identity = after.get("order") or {}
         item_nos = [order_identity["item_no"]] if order_identity.get("item_no") else []
+        if row.order_kind != "REGULAR":
+            item_nos = list(dict.fromkeys([*item_nos, *(line["item_no"] for line in after.get("lines", []) if line.get("item_no"))]))
         publication_version = version.issue_sequence
         previous = next((issue for issue in projection["issues"] if issue.issue_sequence < version.issue_sequence), None) if projection is not None else db.scalar(select(CartonPurchaseOrderIssue).where(CartonPurchaseOrderIssue.order_id == row.id,
             CartonPurchaseOrderIssue.factory_id == row.factory_id,
@@ -309,12 +311,18 @@ def _task(db, user, row, version, kind, *, internal=False, projection=None):
         closed_without_acceptance = bool(papers) and all(Decimal(str(paper.get("remaining_to_ship", "0"))) <= 0 for paper in papers)
     if closed_without_acceptance and state["status"] not in {"ACCEPTED", "CANCEL_ACKNOWLEDGED"}:
         state["status"] = "CLOSED_WITHOUT_ACCEPTANCE"
-    pending = state["status"] not in {"ACCEPTED", "CANCEL_ACKNOWLEDGED", "SUPPLIER_ORIGIN", "CLOSED_WITHOUT_ACCEPTANCE", "CLOSED_BY_CANCELLATION"}
+    if kind == "SPECIAL":
+        from app.services.carton_special_requests import can_continue
+        live = can_continue(db, row)
+    else:
+        live = True
+    pending = live and state["status"] not in {"ACCEPTED", "CANCEL_ACKNOWLEDGED", "SUPPLIER_ORIGIN", "CLOSED_WITHOUT_ACCEPTANCE", "CLOSED_BY_CANCELLATION"}
     try:
         age_days = (date.fromisoformat(core.now_text()[:10]) - date.fromisoformat(created[:10])).days
     except ValueError:
         age_days = 0
-    return {"source_kind": kind, "source_id": version.id, "factory_id": row.factory_id,
+    return {"source_kind": kind, "order_kind": row.kind if kind == "SPECIAL" else row.order_kind,
+        "source_id": version.id, "factory_id": row.factory_id,
         "order_id": row.id, "order_no": row.request_no if kind == "SPECIAL" else row.order_no,
         "document_no": number, "expected_revision": row.revision, "status": state["status"],
         "publication_version": publication_version, "customer_name": order_identity.get("customer_name") or "",
@@ -414,17 +422,23 @@ def respond(db, user, payload):
         if evidence.get("fingerprint") != digest:
             raise HTTPException(409, "提交标识已用于其他变更回应")
         return evidence["result"]
+    legacy = payload.source_kind == "SPECIAL"
+    if legacy:
+        special.require_continuation(db, row)
+        if payload.action == "ACCEPT":
+            confirmation = special_confirmation(db, row)
+            current_receipt = confirmation["acceptance_id"] if confirmation["status"] == "ACCEPTED" else None
+            if current_receipt != payload.expected_acceptance_id:
+                raise HTTPException(409, "接单回执已变化，请刷新核对当前接单与承诺交期")
     if row.revision != payload.expected_revision:
         raise HTTPException(409, "订单修订已变化，请刷新后重新核对")
     if payload.action != "READ" and row.status == "COMPLETED" and payload.source_kind != "REPLENISHMENT":
         raise HTTPException(409, "此订单已收料完成，仅保留历史回执，不补造供应商接单")
     cancelled = row.status == "CANCELLED" and payload.source_kind != "REPLENISHMENT"
-    if payload.source_kind == "SPECIAL" and payload.action == "ACCEPT":
-        confirmation = special_confirmation(db, row)
-        # An omitted receipt means this page saw no current acceptance.
-        current_receipt = confirmation["acceptance_id"] if confirmation["status"] == "ACCEPTED" else None
-        if current_receipt != payload.expected_acceptance_id:
-            raise HTTPException(409, "接单回执已变化，请刷新核对当前接单与承诺交期")
+    if payload.action == "ACCEPT" and not legacy and row.order_kind != "REGULAR" and not cancelled:
+        current = _task(db, user, row, version, payload.source_kind)
+        if current["status"] == "ACCEPTED":
+            raise HTTPException(409, "该版已接单。修改承诺交期请在订单台账核对各行当前版本后整版提交")
     if payload.action == "READ":
         if not response_state(db, payload.factory_id, payload.source_kind, version.id)["read"]:
             core._audit(db, user, payload.factory_id, "SUPPLIER_CHANGE_READ", "carton_supplier_change", version.id,
@@ -446,9 +460,8 @@ def respond(db, user, payload):
         if payload.promised_date is None:
             raise HTTPException(422, "确认接单须填写承诺交期")
         promise = payload.promised_date.isoformat()
-        if payload.source_kind == "SPECIAL":
+        if legacy:
             row.promised_date = promise
-            # Keep the executable requirement version stable; acknowledgement is its own evidence.
         else:
             if payload.source_kind == "REPLENISHMENT":
                 from app.services import carton_replenishment_supplier as replacements

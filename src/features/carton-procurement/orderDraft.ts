@@ -4,6 +4,7 @@ import type { OrderSubmission } from './orderSubmission'
 import { isSupplierOrderSource, type SupplierOrderSource } from './supplierOrderSource'
 
 export interface OrderDraftContext {
+  orderKind?: 'REGULAR' | 'SAMPLE' | 'WORKSHOP_MISC'
   userId: string
   employmentEpoch: number
   factoryId: string
@@ -29,6 +30,8 @@ export interface OrderDraftMaterial {
 }
 
 export interface OrderDraftForm {
+  requesterName?: string
+  workshopId?: string
   customerPo: string
   quantityBasis: 'CALCULATED' | 'EXPLICIT'
   customerCode: string
@@ -74,7 +77,7 @@ function validQuantityRule(value: unknown) {
 }
 
 export function orderDraftKey(context: OrderDraftContext) {
-  return `carton-order-draft:v1:${encodeURIComponent(context.userId)}:${context.employmentEpoch}:${encodeURIComponent(context.factoryId)}`
+  return `carton-order-draft:v1:${encodeURIComponent(context.userId)}:${context.employmentEpoch}:${encodeURIComponent(context.factoryId)}${context.orderKind && context.orderKind !== 'REGULAR' ? ':' + context.orderKind : ''}`
 }
 
 /** Ignore row IDs when deciding whether the user has changed the blank form. */
@@ -91,6 +94,7 @@ function validDraft(value: unknown, context: OrderDraftContext): value is OrderD
     || typeof value.submission.requestId !== 'string' || !/^[A-Za-z0-9_-]{16,96}$/.test(value.submission.requestId)
     || typeof value.submission.payloadFingerprint !== 'string' || value.submission.payloadFingerprint.length > MAX_DRAFT_BYTES)) return false
   const form = value.form
+  if ((form.requesterName !== undefined && !textValue(form.requesterName)) || (form.workshopId !== undefined && !textValue(form.workshopId))) return false
   if (form.planDateManual !== undefined && typeof form.planDateManual !== 'boolean') return false
   if (!formStrings.every(key => textValue(form[key])) || !['CALCULATED', 'EXPLICIT'].includes(String(form.quantityBasis))
     || !numberInput(form.orderQuantity) || !Array.isArray(form.materials) || form.materials.length < 1 || form.materials.length > 100) return false
@@ -113,7 +117,7 @@ export function readOrderDraft(storage: Pick<Storage, 'getItem'>, context: Order
     const parsed: unknown = JSON.parse(raw)
     if (!record(parsed) || parsed.version !== 1 || !record(parsed.context)
       || parsed.context.userId !== context.userId || parsed.context.employmentEpoch !== context.employmentEpoch
-      || parsed.context.factoryId !== context.factoryId || !validDraft(parsed.draft, context)) return null
+      || parsed.context.factoryId !== context.factoryId || (parsed.context.orderKind ?? 'REGULAR') !== (context.orderKind ?? 'REGULAR') || !validDraft(parsed.draft, context)) return null
     return parsed.draft
   } catch { return null }
 }
