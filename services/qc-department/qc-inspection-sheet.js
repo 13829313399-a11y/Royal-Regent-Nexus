@@ -674,7 +674,7 @@
     let readRequest;
     const scope=root.__QC_NEXUS;
     const source=root.QcPendingReviewWorkbook.create({
-      rows,columns:displayedColumns(rows,true),canEdit,reviewGroup,executionKey,options,api,requestKey,byId,
+      rows,columns:displayedColumns(rows,true),columnsFor:items=>displayedColumns(items,true),canEdit,reviewGroup,executionKey,options,api,requestKey,byId,
       scope:write=>root.__QC_NEXUS===scope&&model.view==='review'&&model.reviewTab==='pending'&&!model.loading&&!model.error&&!model.reviewBusy&&(!write||editable()),
       accept:(id,row)=>{accept(id,row);model.drafts.delete(id);},
       busy:()=>Boolean(model.detailEditing||root.QcInspectionSummary?.unsavedPhotoMarks),

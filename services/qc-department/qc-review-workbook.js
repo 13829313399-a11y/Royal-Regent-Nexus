@@ -7,6 +7,21 @@
   const scalarLimits={result:8,remark:20000,inspectionProblem:20000,improvement:20000,firstResponsible:200,
     secondResponsible:200,inspectionFactory:200,reportStatus:200,otherRemark:20000};
   const extensionLimits={analysisReason:4000,institution:255};
+  const manualColumns=new Set(['date','customer','poNo','country','productNo','productName','quantity',
+    'unitsPerCarton','cartonCount','production','agency','customerPo']);
+  const manualRow=row=>row.sourceKey?.startsWith('desk:manual:');
+  function manualDates(input){
+    const match=/^(\d{4}-\d{2}-\d{2})(?:\s*至\s*(\d{4}-\d{2}-\d{2}))?$/.exec(input.trim());
+    if(!match)throw Error('请填写 YYYY-MM-DD，跨天用「至」连接两个完整日期');
+    const [,dateFrom,dateTo=dateFrom]=match;
+    for(const value of [dateFrom,dateTo]){
+      const day=new Date(value+'T00:00:00Z');
+      if(!Number.isFinite(day.valueOf())||day.toISOString().slice(0,10)!==value||value.startsWith('0000'))
+        throw Error('请填写有效的验货日期');
+    }
+    if(dateTo<dateFrom)throw Error('结束日期不能早于开始日期');
+    return {dateFrom,dateTo};
+  }
   const detailNames={defects:'不良明细',measurements:'测量明细'};
   const longFields=new Set(['remark','inspectionProblem','improvement','otherRemark','analysisReason']);
   const results=['PASS','FAIL','PENDING','LG'];
@@ -69,8 +84,9 @@
     return el;
   }
   function create(context){
-    const {columns,api,requestKey}=context,snapshots=new Map(context.rows.map(row=>[row.id,clone(row)]));
-    const files=new Map(), removed=new Map(), receipts=new Map(), cells={};
+    const {api,requestKey}=context,snapshots=new Map(context.rows.map(row=>[row.id,clone(row)]));
+    let columns=context.columns,cells={},methodsChanged=false;
+    const files=new Map(), removed=new Map(), receipts=new Map();
     let sectionModal=null,photoViewer=null,photoBusy=false;
     const institutionOptions=context.options.institutions||[];
     const photoPath=(id,photo)=>'api/inspection-sheet/entries/'+encodeURIComponent(id)+'/photos/'+encodeURIComponent(photo);
@@ -78,6 +94,7 @@
     const scope=editable=>context.scope?.(editable)!==false;
     function value(row,col){
       const key=col.key,execution=context.executionKey(key);
+      if(key==='date'&&manualRow(row))return row.dateTo&&row.dateTo!==row.dateFrom?`${row.dateFrom} 至 ${row.dateTo}`:text(row.dateFrom);
       if(key==='photos')return JSON.stringify((row.photos||[]).map(p=>p.id));
       if(detailNames[execution])return JSON.stringify(context.detailRows(row.inspectionExecution?.[execution],execution));
       if(execution==='institution'&&context.reviewGroup(row)!=='客验')return '—';
@@ -89,6 +106,11 @@
       if(field==='photos')return writable||JSON.parse(raw).length?{...cell,special:'photos',readonly:!writable}:null;
       if(detailNames[execution])return JSON.parse(raw).length?{...cell,special:execution,readonly:!writable}:null;
       if(!writable)return null;
+      if(manualRow(row)){
+        if(root.__QC_NEXUS.workflow.manual&&manualColumns.has(field))
+          return {...cell,manualOrder:true,choices:field==='agency'?['行验','客验']:undefined};
+        if(execution==='inspector'||execution==='sampleQuantity')return {...cell,limit:255};
+      }
       if(execution==='institution'){
         if(context.reviewGroup(row)!=='客验')return null;
         if(!institutionOptions.length)return cell;
@@ -104,6 +126,20 @@
     }
     function canonical(cell,input){
       const raw=text(input).replace(/\r\n?/g,'\n'), field=cell.field, execution=context.executionKey(field);
+      if(cell.manualOrder){
+        if(field==='date'){
+          const {dateFrom,dateTo}=manualDates(raw);
+          return dateFrom===dateTo?dateFrom:`${dateFrom} 至 ${dateTo}`;
+        }
+        if(['customer','productNo','quantity','agency'].includes(field)&&!raw.trim())throw Error(cell.label+'不能为空');
+      }
+      if(cell.manualOrder&&['quantity','cartonCount'].includes(field)||execution==='sampleQuantity'){
+        const number=raw.trim();
+        if(!number)return '';
+        if(!/^\d+(?:\.\d{1,4})?$/.test(number)||Number(number)>1e12||(field==='quantity'&&Number(number)===0))
+          throw Error(cell.label+'请填写有效数量，最多四位小数');
+        return number.replace(/^0+(?=\d)/,'');
+      }
       if(cell.special){
         const list=JSON.parse(raw);
         if(!Array.isArray(list)||list.length>(cell.special==='photos'?50:200))throw Error('明细数量超出允许范围');
@@ -124,10 +160,10 @@
         }
         throw Error(cell.label+'不在可选范围内');
       }
-      const limit=scalarLimits[field]??extensionLimits[execution];
+      const limit=cell.manualOrder?300:cell.limit??scalarLimits[field]??extensionLimits[execution];
       if(!limit||[...raw].length>limit||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(raw)||(!longFields.has(execution||field)&&/[\r\n\t]/.test(raw)))
         throw Error(`${cell.label}请填写有效${longFields.has(execution||field)?'':'单行'}文本，最多 ${limit||0} 字`);
-      return execution?raw.trim():raw;
+      return execution||cell.manualOrder?raw.trim():raw;
     }
     function build(){
       const letters=columns.map((_,i)=>letter(i)),span=Math.min(14,columns.length);
@@ -137,7 +173,7 @@
         :row}</th>`;
       const title=`${esc(root.__QC_NEXUS.factoryLabel||'')} · 待审核验货明细`;
       const headings=columns.map((col,i)=>`<td data-addr="${letters[i]}2"${pin(i+1)} align="center" height="41" bgcolor="#f3f3f3" style="${border}"><strong>${esc(col.label)}</strong></td>`).join('');
-      const body=context.rows.map((row,r)=>{
+      const body=[...snapshots.values()].map((row,r)=>{
         const values=columns.map((col,j)=>{
           const addr=letters[j]+(r+3),raw=value(row,col),editable=makeCell(row,col,raw);
           if(editable)cells['0:'+addr]=editable;
@@ -162,8 +198,8 @@
     function record(current,updated){
       if(!scope(true)||updated?.id!==current.id||updated.reviewState!=='pending'||
         ![current.revision,current.revision+1].includes(updated.revision)) throw conflict('响应版本与当前待审核记录不一致，请重新读取');
-      snapshots.set(current.id,clone(updated));
       context.accept(current.id,updated);
+      snapshots.set(current.id,clone(context.byId(current.id)));
       return updated;
     }
     async function savePhotos(row,ids){
@@ -198,13 +234,16 @@
       else {
         if(operation.revision!==row.revision)throw conflict('记录已更新，填写内容未覆盖');
         const payload={revision:operation.revision,requestKey:key,result:row.result??'',remark:text(row.remark)};
-        if(execution){
+        if(cell.manualOrder){
+          payload.manualOrder=field==='date'?manualDates(value):{[field]:value};
+        }else if(execution){
           payload.inspectionExecution=detailNames[execution]?{[execution]:JSON.parse(value)}:
             execution==='institution'&&cell.choiceLabels&&value&&!value.startsWith('historical:')?{institutionId:value}:
             execution==='institution'&&cell.choiceLabels&&value.startsWith('historical:')?{institutionId:'',institution:value.slice(11)}:{[execution]:value};
         }else payload[field]=value;
         const updated=await api(entryPath(row.id,'save'),payload);
         record(row,updated);
+        if(field==='agency'&&row.agency!==updated.agency)methodsChanged=true;
       }
       receipts.delete(key);
       return {customerKey,field,value,version:sent.baseVersion+1};
@@ -386,6 +425,20 @@
         }
       }
     }
+    function rebuildAfterSave(){
+      if(!methodsChanged)return null;
+      methodsChanged=false;
+      columns=context.columnsFor([...snapshots.values()]);
+      cells={};
+      return build();
+    }
+    function validateDrafts(changes){
+      const internal=new Set([...changes].filter(([cell,v])=>cell.manualOrder&&cell.field==='agency'&&v==='行验').map(([cell])=>cell.customerKey));
+      for(const [cell,v] of changes){
+        if(internal.has(cell.customerKey)&&context.executionKey(cell.field)==='institution'&&v)
+          throw Error('行验不适用第三方机构，请先清空该行机构或保留客验');
+      }
+    }
     async function exportSheet(){
       if(!scope(false)||!root.__QC_NEXUS.exportAllowed)throw Error('无权限导出待审核数据');
       const rows=context.rows.map(r=>assertRow(r.id,false));
@@ -400,7 +453,7 @@
       x.utils.book_append_sheet(workbook,sheet,'待审核验货明细');
       x.writeFile(workbook,'待审核验货明细.xlsx');
     }
-    return {book,normalize:canonical,save,requestKey,special,refreshAudit,export:exportSheet,
+    return {book,normalize:canonical,save,requestKey,special,refreshAudit,rebuildAfterSave,validateDrafts,export:exportSheet,
       busy:()=>Boolean(sectionModal?.open||photoViewer?.open||photoBusy||context.busy?.()),
       close:()=>{for(const file of files.values())root.URL.revokeObjectURL(file.url);return context.close();}};
   }

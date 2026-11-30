@@ -643,7 +643,7 @@ def changed(conn, row, action, actor, *, before=None, location='验货台', requ
 
 
 def save(factory, entry_id, body, actor, review=False):
-    allowed={'revision','result','remark','improvement','inspectionProblem','inspectionExecution'} | (set(REVIEW_FIELDS) | {'requestKey'} if review else set())
+    allowed={'revision','result','remark','improvement','inspectionProblem','inspectionExecution'} | (set(REVIEW_FIELDS) | {'requestKey','manualOrder'} if review else set())
     if not {'revision','result','remark'} <= set(body) or set(body)-allowed or body['result'] not in EDITABLE_RESULTS:
         raise HTTPException(422,'验货结果只接受空草稿、PASS、FAIL、PENDING、LG')
     request_key,fingerprint=workbook_save_key(body)
@@ -663,6 +663,15 @@ def save(factory, entry_id, body, actor, review=False):
         if receipt:return receipt
         revision(row,body)
         before=unpack(conn,row)
+        order_changes = {}
+        if 'manualOrder' in body:
+            from app.services.qc_inspection_intake import manual_order_changes
+            order_changes = manual_order_changes(before, body['manualOrder'])
+        if review and row['source_key'].startswith('desk:manual:') and order_changes.get('agency', before.get('agency')) == '行验':
+            if execution_patch.get('institution') or execution_patch.get('institutionId'):
+                raise HTTPException(422, '行验不适用第三方机构')
+            if 'agency' in order_changes:
+                execution_patch.update(institution='', institutionId='')
         from app.services import qc_options
         for id_key, name_key, group in [('inspectorId','inspector','inspectors'),('institutionId','institution','institutions')]:
             old=before.get('inspectionExecution') or {}
@@ -675,7 +684,7 @@ def save(factory, entry_id, body, actor, review=False):
             elif name_key in execution_patch and execution_patch[name_key] != old.get(name_key):
                 # Legacy text-only clients must not retain another person's stable ID.
                 execution_patch[id_key]=''
-        if all(body.get(k,before.get(k,''))==before.get(k,'') for k in ('result','remark','improvement','inspectionProblem',*REVIEW_FIELDS)) and all((before.get('inspectionExecution') or {}).get(k)==v for k,v in execution_patch.items()):return before
+        if not order_changes and all(body.get(k,before.get(k,''))==before.get(k,'') for k in ('result','remark','improvement','inspectionProblem',*REVIEW_FIELDS)) and all((before.get('inspectionExecution') or {}).get(k)==v for k,v in execution_patch.items()):return before
         conn.execute("INSERT INTO entry_details(entry_id,improvement,inspection_problem) VALUES(?,?,?) ON CONFLICT(entry_id) DO UPDATE SET improvement=excluded.improvement,inspection_problem=excluded.inspection_problem",
             (entry_id,body.get('improvement',before['improvement']),body.get('inspectionProblem',before.get('inspectionProblem'))))
         for key, (column, _) in REVIEW_FIELDS.items():
@@ -684,12 +693,15 @@ def save(factory, entry_id, body, actor, review=False):
             saved=conn.execute('SELECT review_execution FROM entry_details WHERE entry_id=?',(entry_id,)).fetchone()[0]
             merged={**json.loads(saved or '{}'),**execution_patch}
             conn.execute('UPDATE entry_details SET review_execution=? WHERE entry_id=?',(wf.dump(merged),entry_id))
-        if body['result']!=row['result']:
-            base=json.loads(row['base']);base['resultOverride']=True
+        if order_changes or body['result']!=row['result']:
+            base = {**json.loads(row['base']), **order_changes}
+            if body['result']!=row['result']:
+                base['resultOverride']=True
             conn.execute('UPDATE entries SET base=? WHERE id=?',(wf.dump(base),entry_id))
         conn.execute('UPDATE entries SET result=?,remark=? WHERE id=?',(body['result'],body['remark'],entry_id))
         return changed(conn,row,'save',actor,before=before,location='审核中心 · 待审核' if review else '验货台',
-            request_key=request_key,request_fingerprint=fingerprint)
+            request_key=request_key,request_fingerprint=fingerprint,
+            extra={key: {'before': before.get(key), 'after': value} for key, value in order_changes.items()})
 
 
 def normalize_photo(content):

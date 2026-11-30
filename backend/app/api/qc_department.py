@@ -776,6 +776,8 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
     elif (len(parts)==3 and parts[0]=='entries' or len(parts)==4 and parts[:2]==['review','entries']) and parts[-1]=='photo-annotations':
         result=await run_in_threadpool(service.save_photo_annotations,factory_id,parts[-2],body,actor,review=len(parts)==4)
     elif len(parts)==4 and parts[:2]==['review','entries'] and parts[3] in {'save','photos','remove-photo'}:
+        if parts[3] == 'save' and 'manualOrder' in body:
+            _ensure_permission(db, user, 'qc_inspection:order_write', factory_id)
         method={'save':service.save,'photos':service.add_photo,'remove-photo':service.remove_photo}[parts[3]]
         result=await run_in_threadpool(method,factory_id,parts[2],body,actor,review=True)
     elif len(parts)==4 and parts[:2]==['review','entries'] and parts[3]=='return-to-inspection':
