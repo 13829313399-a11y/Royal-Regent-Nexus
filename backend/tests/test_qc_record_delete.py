@@ -570,6 +570,8 @@ def test_direct_review_delete_preserves_audit_and_withdraws_summary_reports_and_
         ).json()
         assert confirm_res["succeeded"] == 1
         approved_rev2 = confirm_res["results"][0]["item"]
+        # This actor-specific response flag is not part of the business snapshot.
+        assert approved_rev2.pop("canRevoke") is True
 
         # Verify all report counts start at one before deletion.
         def report_totals():

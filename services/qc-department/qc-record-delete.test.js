@@ -53,7 +53,7 @@ async function createSheetEnv({ deleteAllowed, workbenchDelete = deleteAllowed, 
       dateFrom: '2026-11-26', dateTo: '2026-11-26', updatedAt: '',
     },
     {
-      id: 'rev-approved-1', sourceKey: 'desk:manual:3', customer: 'ZURU', poNo: 'PO-APPR-1',
+      id: 'rev-approved-1', sourceKey: 'desk:manual:3', customer: 'ZURU', poNo: 'PO-APPR-1', canRevoke: true,
       productNo: 'SKU-APPR-1', productName: '已审产品', result: 'PASS', remark: '已审',
       photos: [], revision: 4, reviewState: 'approved', submittedAt: '2026-11-25T01:00:00Z',
       confirmedAt: '2026-11-25T01:30:00Z', confirmedBy: '主管',
@@ -209,7 +209,8 @@ test('QC_test can directly delete blank drafts, pending items and approved items
     // Approved uses the original reversal checkbox and a separately worded delete dialog.
     await env.w.QcInspectionSheet.loadReview('approved');
     assert.equal(env.d.querySelector('.qis-approved-delete-guide'), null);
-    env.d.querySelector('[data-review-check="rev-approved-1"]').click();
+    env.d.getElementById('qis-review-all').click();
+    assert.ok(env.d.querySelector('[data-review-check="rev-approved-1"]').checked);
     assert.equal(env.d.getElementById('qis-review-batch').disabled, false);
     assert.equal(revDelBtn.disabled, false);
     revDelBtn.click();

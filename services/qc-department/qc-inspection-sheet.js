@@ -13,6 +13,12 @@
   const canDeleteReview=()=>Boolean(root.__QC_NEXUS.workflow?.delete);
   const canDeleteWorkbench=()=>Boolean(root.__QC_NEXUS.workflow?.workbenchDelete)||canDeleteReview();
   const canDeleteInView=()=>model.view==='records'?canDeleteWorkbench():canDeleteReview();
+  const canRevokeRow=row=>editable()&&(row.canRevoke===undefined||row.canRevoke===true);
+  const approvedSelectable=row=>canDeleteReview()||canRevokeRow(row);
+  function revokeDisabledReason(row){
+    if(!editable())return '当前账号无反审核权限';
+    return row.legacyCompleted?'历史已完成记录仅限本厂 QC 主管反审核':'已过当天反审核期限（仅限验货日期或审核确认当天），请联系本厂 QC 主管处理';
+  }
   const trackReads=()=>Boolean(root.__QC_NEXUS.workflow?.reviewReads);
   const base='api/inspection-sheet/';
   const photoAccept='image/jpeg,image/png,image/webp,image/heic,image/heif,image/avif,image/tiff,image/bmp,image/gif,.mpo,.heic,.heif,.tif,.tiff';
@@ -563,7 +569,10 @@
     const d=draft(row),disabled=canEdit(row)&&!model.submitBusy&&!model.deleteBusy?'':'disabled';
     // Fixed-height inner cells keep long text, save feedback and photos within one standard row.
     const mobileKey='<small class="qis-mobile-key" title="'+esc(row.poNo+' · '+row.productNo)+'">'+esc(row.poNo)+' · '+esc(row.productNo)+'</small>';
-    const action=model.view==='review'&&model.reviewTab==='approved'?'<button class="qis-row-action" data-revoke="'+row.id+'" '+(editable()?'':'disabled')+'>反审核</button>':'';
+    const approved=model.view==='review'&&model.reviewTab==='approved';
+    const reason=approved&&!canRevokeRow(row)?esc(revokeDisabledReason(row)):'';
+    const action=approved?`<button class="qis-row-action" data-revoke="${row.id}" ${reason?`disabled title="${reason}" aria-label="反审核不可用：${reason}"`:''}>反审核</button>`:'';
+    const checkbox=!approved?'':`<input type="checkbox" data-review-check="${row.id}" aria-label="选择 ${esc(row.customer+' '+row.poNo)}" ${approvedSelectable(row)?(model.checked.has(row.id)?'checked':''):`disabled title="${reason}"`}> `;
     return '<tr tabindex="0" aria-selected="'+(row.id===model.selectedId)+'" class="'+(row.id===model.selectedId?'qis-selected ':'')+(customerStart?'qis-review-customer-start':'')+'" data-entry="'+row.id+'">'+columns.map(({key})=>{
       const cell=(content,attributes='')=>'<td data-column="'+key+'"'+attributes+'><div class="qis-cell">'+content+'</div></td>';
       if(key==='deleteSelect')return selectionCell(row);
@@ -594,7 +603,7 @@
       const note=key==='date'?[row.dateFrom,row.dateTo].filter(Boolean).join(' 至 '):scalar(value);
       const history=key==='poNo'&&row.sourceWarning?row.sourceWarning:key==='poNo'&&row.historicalResult&&!d.result?'原历史结论：'+row.historicalResult+'；请选择 PASS / FAIL / PENDING / LG':'';
       if(key==='poNo')return cell('<div class="qis-po-info" title="'+esc(note+(row.batch?' · '+row.batch:''))+'">'+esc(value??'')+(row.reviewState==='returned_to_inspection'?'<small class="qis-reinspection">退回重新验货</small>':row.batch?'<small>'+esc(row.batch)+'</small>':'')+(history?'<small class="qis-error">'+esc(history)+'</small>':'')+'</div>'+(action?'<div class="qis-row-actions">'+action+'</div>':''),' class="qis-po-actions"');
-      return cell((key==='customer'&&model.view==='review'?audit().reversalBadge(row):'')+(key==='customer'&&model.view==='review'&&model.reviewTab==='approved'?'<input type="checkbox" data-review-check="'+row.id+'" aria-label="选择 '+esc(row.customer+' '+row.poNo)+'" '+(model.checked.has(row.id)?'checked':'')+'> ':'')+esc(value??'')+(key==='customer'&&row.testData?'<small>测试数据</small>':'')+(key==='poNo'&&row.batch?'<small>'+esc(row.batch)+'</small>':'')+(history?'<small class="qis-error">'+esc(history)+'</small>':'')+(key==='customer'&&model.view==='review'?audit().badge(row):''),' title="'+esc(note+(model.view==='review'&&['customer','poNo'].includes(key)?'\n'+audit().hint(row):''))+'"');
+      return cell((key==='customer'&&model.view==='review'?audit().reversalBadge(row):'')+(key==='customer'?checkbox:'')+esc(value??'')+(key==='customer'&&row.testData?'<small>测试数据</small>':'')+(key==='poNo'&&row.batch?'<small>'+esc(row.batch)+'</small>':'')+(history?'<small class="qis-error">'+esc(history)+'</small>':'')+(key==='customer'&&model.view==='review'?audit().badge(row):''),' title="'+esc(note+(model.view==='review'&&['customer','poNo'].includes(key)?'\n'+audit().hint(row):''))+'"');
     }).join('')+'</tr>';
   }
   const scalar=value=>value==null?'':String(value);
@@ -760,7 +769,8 @@
     const all=host.querySelector(reviewing?'#qis-pending-delete-all,#qis-review-all':'#qis-record-delete-all');
     if(all)all.onchange=event=>{
       if(model.deleteBusy||model.submitBusy||model.reviewBusy)return;
-      model[selectionKey()]=new Set(event.target.checked?rows.map(row=>row.id):[]);
+      const pool=reviewing&&model.reviewTab==='approved'?rows.filter(approvedSelectable):rows;
+      model[selectionKey()]=new Set(event.target.checked?pool.map(row=>row.id):[]);
       updateRowSelection();
     };
     if(reviewing)updateReviewControls(rows);
@@ -792,7 +802,8 @@
       const check=node.querySelector('[data-review-check],[data-delete-check]');
       if(check)check.onchange=()=>{
         const selection=model[selectionKey()];
-        if(check.checked)selection.add(row.id);else selection.delete(row.id);
+        if(check.checked&&(!reviewing||model.reviewTab!=='approved'||approvedSelectable(row)))selection.add(row.id);
+        else selection.delete(row.id);
         updateRowSelection();
       };
       const revoke=node.querySelector('[data-revoke]');if(revoke)revoke.onclick=()=>reviewAction('revoke',[row.id]);
@@ -1339,8 +1350,9 @@
     });
     syncReviewFilters();
     host.querySelector('[data-reset-review]').onclick=()=>{if(model.reviewBusy||model.deleteBusy)return;resetReviewFilters();applyFilters();};
-    host.querySelector('#qis-review-batch').onclick=()=>reviewAction(model.reviewTab==='pending'?'confirm':'revoke',filtered().filter(r=>model.checked.has(r.id)&&(model.reviewTab!=='pending'||!selectionReason(r))).map(r=>r.id));
+    host.querySelector('#qis-review-batch').onclick=()=>reviewAction(model.reviewTab==='pending'?'confirm':'revoke',filtered().filter(r=>model.checked.has(r.id)&&reviewEligible(r)).map(r=>r.id));
   }
+  const reviewEligible=row=>model.reviewTab==='pending'?!selectionReason(row):canRevokeRow(row);
   function clearReviewGuide(){
     reviewGuide?.destroy();
     reviewGuide=null;
@@ -1378,7 +1390,7 @@
       button.classList.toggle('active', pressed);
       button.setAttribute('aria-pressed', String(pressed));
     }
-    const eligible=rows.filter(row=>model.reviewTab!=='pending'||!selectionReason(row));
+    const eligible=rows.filter(reviewEligible);
     const ids=new Set((canDeleteReview()?rows:eligible).map(r=>r.id));
     for(const id of model.checked)if(!ids.has(id))model.checked.delete(id);
     const selected=eligible.filter(r=>model.checked.has(r.id));
@@ -1431,7 +1443,14 @@
       const date=pendingTab ? root.document.getElementById('qisPendingDate')?.value : f.from||f.to;
       reset.hidden=!(date||f.search||f.result);
     }
-    const all=root.document.getElementById('qis-review-all');if(all){all.checked=Boolean(eligible.length&&selected.length===eligible.length);all.indeterminate=selected.length>0&&selected.length<eligible.length;all.disabled=!eligible.length||model.reviewBusy||model.deleteBusy||!(editable()||canDeleteReview());}
+    const all=root.document.getElementById('qis-review-all');
+    if(all){
+      const count=model.checked.size;
+      all.checked=ids.size>0&&count===ids.size;
+      all.indeterminate=count>0&&count<ids.size;
+      all.disabled=!ids.size||model.reviewBusy||model.deleteBusy;
+      all.title=editable()&&!canDeleteReview()&&rows.length&&!ids.size?'当前筛选中没有当天可反审核的记录，如需反审核历史记录请联系本厂 QC 主管':'全选当前筛选';
+    }
     const button=root.document.getElementById('qis-review-batch');
     if(button){
       button.disabled=!editable()||!selected.length||model.reviewBusy||model.deleteBusy||model.loading||!!model.error;
@@ -1446,7 +1465,7 @@
       node.classList.toggle('qis-selected',node.dataset.entry===model.selectedId);
       node.setAttribute('aria-selected',String(canDeleteReview()?delSelected:pendingTab?selected:node.dataset.entry===model.selectedId));
       const box=node.querySelector('[data-delete-check],[data-review-check]');
-      if(box){box.checked=model.checked.has(node.dataset.entry);box.disabled=model.deleteBusy||model.reviewBusy;}
+      if(box){box.checked=model.checked.has(node.dataset.entry);box.disabled=model.deleteBusy||model.reviewBusy||(!pendingTab&&!ids.has(node.dataset.entry));}
     });
     // Freeze edits and filters while saving the selected revisions and confirming them.
     const busy=model.reviewBusy||model.deleteBusy;
@@ -1460,7 +1479,7 @@
   function reviewAction(action,ids){
     if(!ids.length||model.reviewBusy||model.deleteBusy||model.loading||model.error||!editable()||model.view!=='review')return;
     const visible=new Set(filtered().map(row=>row.id));
-    const selected=[...new Set(ids)].filter(id=>visible.has(id)).map(byId).filter(row=>row&&(action==='confirm'?row.reviewState==='pending':row.reviewState==='approved'||row.legacyCompleted));
+    const selected=[...new Set(ids)].filter(id=>visible.has(id)).map(byId).filter(row=>row&&(action==='confirm'?row.reviewState==='pending':(row.reviewState==='approved'||row.legacyCompleted)&&canRevokeRow(row)));
     if(!selected.length)return;
     const label=action==='confirm'?'审核确认':'反审核';
     const unread=action==='confirm'&&trackReads()?selected.filter(row=>row.reviewRead===false).length:0;

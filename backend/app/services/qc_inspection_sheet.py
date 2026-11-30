@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from app.core.config import settings
+from app.core.time import business_date_from_timestamp, business_today
 from app.services import qc_workflow as wf
 from app.services import qc_photo_assets as photo_assets
 from app.services.qc_inspection_results import RESULTS, EDITABLE_RESULTS, ALLOWED_INSPECTION_RESULTS
@@ -524,7 +525,8 @@ def sync(factory, rows, copy_photos=True, legacy_generations=None, generation_st
             if numeric_legacy_key and old_base.get('workflowId') and not base.get('workflowId'):
                 # A list may have read its sources before link_legacy_record committed this binding.
                 continue
-            if previous and conn.execute("SELECT 1 FROM entry_details WHERE entry_id=? AND submitted_at<>''",(entry_id,)).fetchone():
+            if previous and conn.execute("""SELECT 1 FROM entry_details WHERE entry_id=?
+                    AND (submitted_at<>'' OR review_state IN ('pending','approved'))""",(entry_id,)).fetchone():
                 # Generation identifies what to hide; it never authorizes Node removal.
                 if '_legacyGeneration' not in old_base and '_legacyGeneration' in base:
                     old_base['_legacyGeneration'] = base['_legacyGeneration']
@@ -873,18 +875,24 @@ def migrate_pending(conn):
     finally:conn.execute('PRAGMA foreign_keys=ON')
 
 
+def is_workbench_item(item):
+    return item.get('reviewState') == 'returned_to_inspection' or (
+        item.get('reviewState') not in {'pending', 'approved', 'deleted'}
+        and not item.get('submittedAt') and not item.get('legacyCompleted')
+    )
+
+
 def ensure_editable(conn, row, review=False):
     item=unpack(conn,row,False)
     if review:
         if item['reviewState']!='pending':raise HTTPException(409,'只有待审核记录可编辑，请刷新核对状态')
-    elif item['reviewState']!='returned_to_inspection' and (item['submittedAt'] or item['legacyCompleted']):
+    elif not is_workbench_item(item):
         raise HTTPException(409,'记录已提交审核或已完成，请在审核中心核对状态')
 
 
 def workbench_items(items):
     """Submission state, independent of cumulative workbook merge/undo state."""
-    return [r for r in items if r.get('reviewState')=='returned_to_inspection' or (not r.get('submittedAt') and not r.get('legacyCompleted')
-            and r.get('reviewState') not in {'pending', 'approved', 'deleted'})]
+    return [item for item in items if is_workbench_item(item)]
 
 
 def submit(factory, entry_id, body, actor):
@@ -893,6 +901,7 @@ def submit(factory, entry_id, body, actor):
         row=get(conn,factory,entry_id);before=unpack(conn,row)
         if before['submittedAt'] and before['reviewState']!='returned_to_inspection':return before
         if before['legacyCompleted']:raise HTTPException(409,'历史已完成记录保持原状态，不能重复提交')
+        if not is_workbench_item(before):raise HTTPException(409,'记录已进入审核中心，不能重复提交')
         revision(row,body)
         if before['result'] not in ALLOWED_INSPECTION_RESULTS:raise HTTPException(422,'请先选择 PASS、FAIL、PENDING 或 LG 并保存')
         previous=conn.execute('SELECT submitted_snapshot FROM entry_details WHERE entry_id=?',(entry_id,)).fetchone()
@@ -914,7 +923,23 @@ def audit(factory, entry_id):
             'changes':json.loads(r['diff'])} for r in conn.execute('SELECT * FROM changes WHERE entry_id=? ORDER BY id DESC',(entry_id,))]}
 
 
-def review_batch(factory, action, body, actor):
+def can_revoke_approved(item, *, allow_any_date: bool, today: str | None = None) -> bool:
+    if item.get('legacyCompleted'):
+        return allow_any_date
+    if item.get('reviewState') != 'approved':
+        return False
+    if allow_any_date:
+        return True
+    today = today or business_today()
+    if business_date_from_timestamp(item.get('confirmedAt')) == today:
+        return True
+    if 'inspectionDateSource' in item:
+        return item.get('inspectionDate') == today
+    inspection_day = wf.source_date(item.get('actualDate')) or wf.source_date(item.get('dateFrom'))
+    return inspection_day == today
+
+
+def review_batch(factory, action, body, actor, *, allow_any_date_revoke=True, today=None):
     if action not in {'confirm','revoke'} or set(body)-{'entries','requestKey','reason'} or not isinstance(body.get('entries'),list) or not 1<=len(body['entries'])<=500 or not re.fullmatch(r'[a-f0-9-]{16,64}',str(body.get('requestKey',''))):
         raise HTTPException(422,'审核范围或请求编号不正确')
     entries=body['entries'];reason=body.get('reason','')
@@ -923,6 +948,8 @@ def review_batch(factory, action, body, actor):
     from app.services import qc_inspection_summary as summary
     results=[]
     with store(True,review=True) as conn:
+        # A request may wait for this write lock across Beijing midnight.
+        today_cn = today or business_today()
         for wanted in entries:
             conn.execute('SAVEPOINT review_item')
             try:
@@ -937,6 +964,10 @@ def review_batch(factory, action, body, actor):
                     expected='pending' if action=='confirm' else 'approved'
                     legacy_revoke=action=='revoke' and before['legacyCompleted']
                     if before['reviewState']!=expected and not legacy_revoke:raise HTTPException(409,'记录状态已变化，请刷新后重试')
+                    if action == 'revoke' and not can_revoke_approved(before, allow_any_date=allow_any_date_revoke, today=today_cn):
+                        message = ('历史已完成记录仅限本厂 QC 主管反审核' if legacy_revoke else
+                                   '已过当天反审核期限（仅限验货日期或审核确认当天），请联系本厂 QC 主管处理')
+                        raise HTTPException(403, message)
                     conn.execute('INSERT OR IGNORE INTO entry_details(entry_id) VALUES(?)',(row['id'],))
                     if action=='confirm':
                         if before['result'] not in ALLOWED_INSPECTION_RESULTS:raise HTTPException(422,'请选择 PASS、FAIL、PENDING 或 LG 后重新审核')
@@ -948,6 +979,11 @@ def review_batch(factory, action, body, actor):
                         location='审核中心 · 待审核' if action=='confirm' else '审核中心 · 已审核',request_key=body['requestKey'],extra={'reason':reason,'expectedRevision':wanted['revision'],**({'legacyCompleted':True} if legacy_revoke else {})})
                     if action=='confirm':
                         # Decide once in this confirmation transaction. Never fill the QC input.
+                        # Old mirrors can have null order labels; summary indexes use empty text.
+                        if item.get('legacyId') is not None:
+                            for field in ('customer', 'poNo', 'productNo'):
+                                if item.get(field) is None:
+                                    item[field] = ''
                         item.update(summary.resolve_inspection_date(item))
                         conn.execute("UPDATE changes SET snapshot=? WHERE entry_id=? AND revision=? AND action='confirm'",(wf.dump(item),row['id'],item['revision']))
                         conn.execute('UPDATE entry_details SET approved_snapshot=? WHERE entry_id=?',(wf.dump(item),row['id']))
