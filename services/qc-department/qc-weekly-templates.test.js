@@ -83,7 +83,7 @@ test('issue workbook keeps week controls and template navigation, reloads dates,
 test('reselecting the weekly period keeps its template and leaving the period cancels late loads',async()=>{
   const p=page();try{
     const source=fs.readFileSync(path.join(__dirname,'app.js'),'utf8');
-    p.w.eval('var currentPage="weekly";'+source.slice(source.indexOf('function changeReportPeriod('),source.indexOf('function changeReportType(')));
+    p.w.eval('var currentPage="weekly";'+source.slice(source.indexOf('function changeReportPeriod('),source.indexOf('function showPage(')));
     const week=p.d.querySelector('[data-report-page="weekly"]');
     await p.w.QcWeeklyTemplates.open('detail');
     assert.equal(p.d.getElementById('qwtBack'),null);
