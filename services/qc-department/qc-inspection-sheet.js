@@ -10,7 +10,15 @@
   const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const byId=id=>model.items.find(r=>r.id===id);
   const editable=()=>Boolean(root.__QC_NEXUS.workflow?.edit);
-  const canDelete=()=>Boolean(root.__QC_NEXUS.workflow?.delete);
+  const canDeleteReview=()=>Boolean(root.__QC_NEXUS.workflow?.delete);
+  const canDeleteWorkbench=()=>Boolean(root.__QC_NEXUS.workflow?.workbenchDelete)||canDeleteReview();
+  const canDeleteInView=()=>model.view==='records'?canDeleteWorkbench():canDeleteReview();
+  const canRevokeRow=row=>editable()&&(row.canRevoke===undefined||row.canRevoke===true);
+  const approvedSelectable=row=>canDeleteReview()||canRevokeRow(row);
+  function revokeDisabledReason(row){
+    if(!editable())return '当前账号无反审核权限';
+    return row.legacyCompleted?'历史已完成记录仅限本厂 QC 主管反审核':'已过当天反审核期限（仅限验货日期或审核确认当天），请联系本厂 QC 主管处理';
+  }
   const trackReads=()=>Boolean(root.__QC_NEXUS.workflow?.reviewReads);
   const base='api/inspection-sheet/';
   const photoAccept='image/jpeg,image/png,image/webp,image/heic,image/heif,image/avif,image/tiff,image/bmp,image/gif,.mpo,.heic,.heif,.tif,.tiff';
@@ -33,8 +41,16 @@
   const textFields=['remark','improvement','inspectionProblem'];
   const savedFields=d=>{const fields=Object.fromEntries(['result',...textFields.filter(k=>model.view==='review'||k!=='improvement'),...(model.view==='review'?Object.keys(reviewFields):[])].map(k=>[k,d[k]??'']));const keys=[...d.executionDirty].filter(k=>model.view==='review'||['sampleQuantity','inspector','inspectorId'].includes(k));if(keys.length)fields.inspectionExecution=Object.fromEntries(keys.map(k=>[k,JSON.parse(JSON.stringify(d.inspectionExecution[k]))]));return fields;};
   const differs=(d,sent)=>JSON.stringify(savedFields(d))!==JSON.stringify(sent);
-  function selectRow(id){model.selectedId=id;root.document.querySelectorAll('.qis-table [data-entry]').forEach(n=>{const selected=n.dataset.entry===id;n.classList.toggle('qis-selected',selected);n.setAttribute('aria-selected',String(model.view==='review'&&model.reviewTab==='approved'&&!canDelete()?selected:model[selectionKey()].has(n.dataset.entry)));});}
+  function selectRow(id){model.selectedId=id;root.document.querySelectorAll('.qis-table [data-entry]').forEach(n=>{const selected=n.dataset.entry===id;n.classList.toggle('qis-selected',selected);n.setAttribute('aria-selected',String(model.view==='review'&&model.reviewTab==='approved'&&!canDeleteReview()?selected:model[selectionKey()].has(n.dataset.entry)));});}
   function freezeColumns(host){
+    if(host.classList.contains('qis-pending-summary-wrap')){
+      for(const name of ['--qis-select-width','--qis-customer-width','--qis-frozen-width']) host.style.removeProperty(name);
+      // The summary clamps these identifiers to two lines; keep the full text available on hover.
+      for(const label of host.querySelectorAll('td:is([data-column=poNo],[data-column=productNo]) strong:not([title])')){
+        label.title=label.textContent;
+      }
+      return;
+    }
     const selectCol=host.querySelector('th[data-column=deleteSelect]');
     const selectWidth=selectCol?selectCol.getBoundingClientRect().width:0;
     host.style.setProperty('--qis-select-width',selectWidth+'px');
@@ -561,7 +577,10 @@
     const d=draft(row),disabled=canEdit(row)&&!model.submitBusy&&!model.deleteBusy?'':'disabled';
     // Fixed-height inner cells keep long text, save feedback and photos within one standard row.
     const mobileKey='<small class="qis-mobile-key" title="'+esc(row.poNo+' · '+row.productNo)+'">'+esc(row.poNo)+' · '+esc(row.productNo)+'</small>';
-    const action=model.view==='review'&&model.reviewTab==='approved'?'<button class="qis-row-action" data-revoke="'+row.id+'" '+(editable()?'':'disabled')+'>反审核</button>':'';
+    const approved=model.view==='review'&&model.reviewTab==='approved';
+    const reason=approved&&!canRevokeRow(row)?esc(revokeDisabledReason(row)):'';
+    const action=approved?`<button class="qis-row-action" data-revoke="${row.id}" ${reason?`disabled title="${reason}" aria-label="反审核不可用：${reason}"`:''}>反审核</button>`:'';
+    const checkbox=!approved?'':`<input type="checkbox" data-review-check="${row.id}" aria-label="选择 ${esc(row.customer+' '+row.poNo)}" ${approvedSelectable(row)?(model.checked.has(row.id)?'checked':''):`disabled title="${reason}"`}> `;
     return '<tr tabindex="0" aria-selected="'+(row.id===model.selectedId)+'" class="'+(row.id===model.selectedId?'qis-selected ':'')+(customerStart?'qis-review-customer-start':'')+'" data-entry="'+row.id+'">'+columns.map(({key})=>{
       const cell=(content,attributes='')=>'<td data-column="'+key+'"'+attributes+'><div class="qis-cell">'+content+'</div></td>';
       if(key==='deleteSelect')return selectionCell(row);
@@ -582,13 +601,17 @@
       }
       if(model.view==='review'&&reviewFields[key]&&canEdit(row))return cell(reviewEditor(row,key,reviewFields[key],['otherRemark','customerRequirements'].includes(key)?'multiline':key==='shipDate'?'date':key==='shippedQuantity'?'number':'text',d[key]));
       const ek=executionKey(key);
-      if(ek&&(model.view==='review'||['sampleQuantity','inspector'].includes(ek))){const [label,type]=executionFields[ek];if(type==='details'){const count=detailRows(d.inspectionExecution[ek],ek).length;return cell(count?'<button type="button" class="qis-detail-button" data-detail="'+ek+'">'+label+'（'+count+'）</button>':'');}if(canEdit(row)&&!(model.view==='review'&&['sampleQuantity','inspector'].includes(ek)))return cell(reviewEditor(row,ek,label,type,d.inspectionExecution[ek]??''));}
+      if(ek&&(model.view==='review'||['sampleQuantity','inspector'].includes(ek))){
+        const [label,type]=executionFields[ek];
+        if(type==='details'){const count=detailRows(d.inspectionExecution[ek],ek).length;return cell(count?'<button type="button" class="qis-detail-button" data-detail="'+ek+'">'+label+'（'+count+'）</button>':'');}
+        if(canEdit(row))return cell(reviewEditor(row,ek,label,type,d.inspectionExecution[ek]??''));
+      }
       const raw=key.split('.').reduce((v,k)=>v?.[k],row);
       const value=key==='date'?dateText(row):key==='reviewState'?(row.legacyCompleted?'历史已完成':{pending:'待审核',approved:'已审核'}[row.reviewState]||'—'):Array.isArray(raw)?raw.map(v=>Object.entries(v).map(([k,x])=>k+'：'+x).join('；')).join('\n'):raw;
       const note=key==='date'?[row.dateFrom,row.dateTo].filter(Boolean).join(' 至 '):scalar(value);
       const history=key==='poNo'&&row.sourceWarning?row.sourceWarning:key==='poNo'&&row.historicalResult&&!d.result?'原历史结论：'+row.historicalResult+'；请选择 PASS / FAIL / PENDING / LG':'';
       if(key==='poNo')return cell('<div class="qis-po-info" title="'+esc(note+(row.batch?' · '+row.batch:''))+'">'+esc(value??'')+(row.reviewState==='returned_to_inspection'?'<small class="qis-reinspection">退回重新验货</small>':row.batch?'<small>'+esc(row.batch)+'</small>':'')+(history?'<small class="qis-error">'+esc(history)+'</small>':'')+'</div>'+(action?'<div class="qis-row-actions">'+action+'</div>':''),' class="qis-po-actions"');
-      return cell((key==='customer'&&model.view==='review'?audit().reversalBadge(row):'')+(key==='customer'&&model.view==='review'&&model.reviewTab==='approved'?'<input type="checkbox" data-review-check="'+row.id+'" aria-label="选择 '+esc(row.customer+' '+row.poNo)+'" '+(model.checked.has(row.id)?'checked':'')+'> ':'')+esc(value??'')+(key==='customer'&&row.testData?'<small>测试数据</small>':'')+(key==='poNo'&&row.batch?'<small>'+esc(row.batch)+'</small>':'')+(history?'<small class="qis-error">'+esc(history)+'</small>':'')+(key==='customer'&&model.view==='review'?audit().badge(row):''),' title="'+esc(note+(model.view==='review'&&['customer','poNo'].includes(key)?'\n'+audit().hint(row):''))+'"');
+      return cell((key==='customer'&&model.view==='review'?audit().reversalBadge(row):'')+(key==='customer'?checkbox:'')+esc(value??'')+(key==='customer'&&row.testData?'<small>测试数据</small>':'')+(key==='poNo'&&row.batch?'<small>'+esc(row.batch)+'</small>':'')+(history?'<small class="qis-error">'+esc(history)+'</small>':'')+(key==='customer'&&model.view==='review'?audit().badge(row):''),' title="'+esc(note+(model.view==='review'&&['customer','poNo'].includes(key)?'\n'+audit().hint(row):''))+'"');
     }).join('')+'</tr>';
   }
   const scalar=value=>value==null?'':String(value);
@@ -656,7 +679,7 @@
       }
       return true;
     });
-    if(canDelete()&&(!reviewing||(model.reviewTab==='pending'&&!pendingSummaryEnabled()))){
+    if((!reviewing&&canDeleteWorkbench())||(reviewing&&canDeleteReview()&&model.reviewTab==='pending'&&!pendingSummaryEnabled())){
       return [{key:'deleteSelect',label:''},...cols];
     }
     return cols;
@@ -672,7 +695,7 @@
     let readRequest;
     const scope=root.__QC_NEXUS;
     const source=root.QcPendingReviewWorkbook.create({
-      rows,columns:displayedColumns(rows,true),canEdit,reviewGroup,executionKey,options,api,requestKey,byId,
+      rows,columns:displayedColumns(rows,true),columnsFor:items=>displayedColumns(items,true),canEdit,reviewGroup,executionKey,options,api,requestKey,byId,
       scope:write=>root.__QC_NEXUS===scope&&model.view==='review'&&model.reviewTab==='pending'&&!model.loading&&!model.error&&!model.reviewBusy&&(!write||editable()),
       accept:(id,row)=>{accept(id,row);model.drafts.delete(id);},
       busy:()=>Boolean(model.detailEditing||root.QcInspectionSummary?.unsavedPhotoMarks),
@@ -739,7 +762,7 @@
         ? '<input id="qis-review-all" type="checkbox" aria-label="全选当前筛选" title="全选当前筛选"> ' : '')+esc(c.label)+'</th>').join('');
     const patched=!reviewing&&changed?patchRecordRows(host,rows,columns,changed):null;
     if(!patched){
-      const selection=skim&&canDelete()?{head:selectionHead,cell:selectionCell}:null;
+      const selection=skim&&canDeleteReview()?{head:selectionHead,cell:selectionCell}:null;
       const body=reviewing
         ? skim?root.QcPendingReviewWorkbook.summary(orderedReviewRows(rows),{dateText,reviewGroup,draft,audit:audit(),selection}):reviewTableBody(rows,columns,headerCells)
         : '<thead><tr>'+headerCells+'</tr></thead><tbody>'+rows.map(row=>rowHTML(row,columns)).join('')+'</tbody>';
@@ -754,7 +777,8 @@
     const all=host.querySelector(reviewing?'#qis-pending-delete-all,#qis-review-all':'#qis-record-delete-all');
     if(all)all.onchange=event=>{
       if(model.deleteBusy||model.submitBusy||model.reviewBusy)return;
-      model[selectionKey()]=new Set(event.target.checked?rows.map(row=>row.id):[]);
+      const pool=reviewing&&model.reviewTab==='approved'?rows.filter(approvedSelectable):rows;
+      model[selectionKey()]=new Set(event.target.checked?pool.map(row=>row.id):[]);
       updateRowSelection();
     };
     if(reviewing)updateReviewControls(rows);
@@ -786,7 +810,8 @@
       const check=node.querySelector('[data-review-check],[data-delete-check]');
       if(check)check.onchange=()=>{
         const selection=model[selectionKey()];
-        if(check.checked)selection.add(row.id);else selection.delete(row.id);
+        if(check.checked&&(!reviewing||model.reviewTab!=='approved'||approvedSelectable(row)))selection.add(row.id);
+        else selection.delete(row.id);
         updateRowSelection();
       };
       const revoke=node.querySelector('[data-revoke]');if(revoke)revoke.onclick=()=>reviewAction('revoke',[row.id]);
@@ -863,7 +888,7 @@
   }
   function submissionRows(rows){
     const selected=rows.filter(row=>model.recordChecked.has(row.id));
-    return canDelete()?selected.filter(row=>!recordReadyReason(row)):selected;
+    return canDeleteWorkbench()?selected.filter(row=>!recordReadyReason(row)):selected;
   }
   function recordControls(){
     const table=root.document.getElementById('recordsTableWrap');
@@ -874,7 +899,7 @@
       const button=root.document.createElement('button');button.type='button';button.id='qis-record-batch';button.className='qis-submit-batch';
       actions.append(button);table.after(actions);button.onclick=submitSelected;
     }
-    if(canDelete()&&!root.document.getElementById('qis-record-delete')){
+    if(canDeleteWorkbench()&&!root.document.getElementById('qis-record-delete')){
       const delBtn=root.document.createElement('button');
       delBtn.type='button';delBtn.id='qis-record-delete';delBtn.className='qis-delete-btn';
       delBtn.textContent='删除所选记录';
@@ -894,7 +919,7 @@
     const button=root.document.getElementById('qis-record-batch');if(!button)return;
     button.disabled=!selected.length||selected.some(recordReadyReason)||model.loading||!!model.error||model.submitBusy||model.deleteBusy||!editable();
     button.textContent=model.submitBusy?'正在提交…':'提交审核'+(selected.length?'（'+selected.length+'）':'');
-    if(canDelete()){
+    if(canDeleteWorkbench()){
       const count=model.recordChecked.size;
       const delAll=root.document.getElementById('qis-record-delete-all');
       if(delAll){
@@ -910,7 +935,7 @@
     }
     root.document.querySelectorAll('#recordsTableWrap [data-entry]').forEach(node=>{
       const selected=model.recordChecked.has(node.dataset.entry);
-      const delSelected=canDelete()&&selected;
+      const delSelected=canDeleteWorkbench()&&selected;
       node.classList.toggle('qis-batch-selected',selected);
       node.classList.toggle('qis-delete-selected',delSelected);
       node.classList.toggle('qis-selected',node.dataset.entry===model.selectedId);
@@ -964,7 +989,7 @@
     updateRowSelection();
   }
   function chooseRowRange(rows,start,end,drag=null){
-    const next=new Set(rows.slice(Math.min(start,end),Math.max(start,end)+1).filter(row=>canDelete()||!selectionReason(row)).map(row=>row.id));
+    const next=new Set(rows.slice(Math.min(start,end),Math.max(start,end)+1).filter(row=>canDeleteInView()||!selectionReason(row)).map(row=>row.id));
     const previous=model[selectionKey()];
     if(next.size===previous.size&&[...next].every(id=>previous.has(id)))return;
     const previousActive=model.selectedId;
@@ -979,7 +1004,7 @@
     for(const id of changed){
       const node=drag.byId.get(id);if(!node)continue;
       node.classList.toggle('qis-batch-selected',next.has(id));
-      node.classList.toggle('qis-delete-selected',canDelete()&&next.has(id));
+      node.classList.toggle('qis-delete-selected',canDeleteInView()&&next.has(id));
       node.classList.toggle('qis-selected',id===model.selectedId);
       node.setAttribute('aria-selected',String(next.has(id)));
     }
@@ -1029,7 +1054,7 @@
   function bindRowSelection(host){
     if(host._qisDragBound)return;host._qisDragBound=true;
     const interactive=target=>target.closest('input,select,textarea,button,a,label,[data-column=deleteSelect],[contenteditable=true],[role=button]');
-    const allowed=()=>host.id===(model.view==='records'?'recordsTableWrap':'reviewTableWrap')&&(canDelete()||editable()&&(model.view==='records'||model.reviewTab==='pending'))&&!model.loading&&!model.error&&!model.submitBusy&&!model.reviewBusy&&!model.deleteBusy&&!root.document.querySelector('dialog[open]');
+    const allowed=()=>host.id===(model.view==='records'?'recordsTableWrap':'reviewTableWrap')&&(canDeleteInView()||editable()&&(model.view==='records'||model.reviewTab==='pending'))&&!model.loading&&!model.error&&!model.submitBusy&&!model.reviewBusy&&!model.deleteBusy&&!root.document.querySelector('dialog[open]');
     host.addEventListener('pointerdown',event=>{
       const handle=event.target.closest('[data-fill-name]');
       if(rowDrag||!allowed()||event.button!==0||(!handle&&(event.pointerType==='touch'||interactive(event.target))))return;
@@ -1056,7 +1081,7 @@
     host.addEventListener('click',event=>{
       if(!allowed()||suppressRowClick||interactive(event.target))return;
       const node=event.target.closest('[data-entry]'),row=node&&byId(node.dataset.entry);if(!row)return;
-      model[selectionKey()]=new Set(canDelete()||!selectionReason(row)?[row.id]:[]);model[anchorKey()]=row.id;model[cursorKey()]=row.id;model.selectedId=row.id;updateRowSelection();
+      model[selectionKey()]=new Set(canDeleteInView()||!selectionReason(row)?[row.id]:[]);model[anchorKey()]=row.id;model[cursorKey()]=row.id;model.selectedId=row.id;updateRowSelection();
     });
     host.addEventListener('keydown',event=>{
       if(!allowed()||interactive(event.target))return;
@@ -1074,7 +1099,8 @@
     });
   }
   function deleteSelectedEntries(scope){
-    if(!canDelete()||model.deleteBusy||model.submitBusy||model.reviewBusy||model.loading||model.error)return;
+    const allowed=scope==='workbench'?canDeleteWorkbench():canDeleteReview();
+    if(!allowed||model.deleteBusy||model.submitBusy||model.reviewBusy||model.loading||model.error)return;
     if(scope!==(model.view==='records'?'workbench':model.reviewTab))return;
     const selected=filtered().filter(r=>model[selectionKey()].has(r.id));
     if(!selected.length)return;
@@ -1332,8 +1358,9 @@
     });
     syncReviewFilters();
     host.querySelector('[data-reset-review]').onclick=()=>{if(model.reviewBusy||model.deleteBusy)return;resetReviewFilters();applyFilters();};
-    host.querySelector('#qis-review-batch').onclick=()=>reviewAction(model.reviewTab==='pending'?'confirm':'revoke',filtered().filter(r=>model.checked.has(r.id)&&(model.reviewTab!=='pending'||!selectionReason(r))).map(r=>r.id));
+    host.querySelector('#qis-review-batch').onclick=()=>reviewAction(model.reviewTab==='pending'?'confirm':'revoke',filtered().filter(r=>model.checked.has(r.id)&&reviewEligible(r)).map(r=>r.id));
   }
+  const reviewEligible=row=>model.reviewTab==='pending'?!selectionReason(row):canRevokeRow(row);
   function clearReviewGuide(){
     reviewGuide?.destroy();
     reviewGuide=null;
@@ -1371,16 +1398,16 @@
       button.classList.toggle('active', pressed);
       button.setAttribute('aria-pressed', String(pressed));
     }
-    const eligible=rows.filter(row=>model.reviewTab!=='pending'||!selectionReason(row));
-    const ids=new Set((canDelete()?rows:eligible).map(r=>r.id));
+    const eligible=rows.filter(reviewEligible);
+    const ids=new Set((canDeleteReview()?rows:eligible).map(r=>r.id));
     for(const id of model.checked)if(!ids.has(id))model.checked.delete(id);
     const selected=eligible.filter(r=>model.checked.has(r.id));
     const pendingTab=model.reviewTab==='pending',controls=root.document.getElementById('qis-review-controls');
     controls?.classList.toggle('qis-pending-review',pendingTab);
-    controls?.classList.toggle('qis-has-delete',canDelete());
+    controls?.classList.toggle('qis-has-delete',canDeleteReview());
     const actions=controls?.querySelector('.qis-review-batch-actions');
     let delBtn=null,delAll=null;
-    if(canDelete()&&actions){
+    if(canDeleteReview()&&actions){
       delBtn=actions.querySelector('#qis-review-delete');
       if(!delBtn){
         const delDivider=root.document.createElement('span');
@@ -1424,7 +1451,14 @@
       const date=pendingTab ? root.document.getElementById('qisPendingDate')?.value : f.from||f.to;
       reset.hidden=!(date||f.search||f.result);
     }
-    const all=root.document.getElementById('qis-review-all');if(all){all.checked=Boolean(eligible.length&&selected.length===eligible.length);all.indeterminate=selected.length>0&&selected.length<eligible.length;all.disabled=!eligible.length||model.reviewBusy||model.deleteBusy||!(editable()||canDelete());}
+    const all=root.document.getElementById('qis-review-all');
+    if(all){
+      const count=model.checked.size;
+      all.checked=ids.size>0&&count===ids.size;
+      all.indeterminate=count>0&&count<ids.size;
+      all.disabled=!ids.size||model.reviewBusy||model.deleteBusy;
+      all.title=editable()&&!canDeleteReview()&&rows.length&&!ids.size?'当前筛选中没有当天可反审核的记录，如需反审核历史记录请联系本厂 QC 主管':'全选当前筛选';
+    }
     const button=root.document.getElementById('qis-review-batch');
     if(button){
       button.disabled=!editable()||!selected.length||model.reviewBusy||model.deleteBusy||model.loading||!!model.error;
@@ -1433,13 +1467,13 @@
     }
     root.document.querySelectorAll('#reviewTableWrap [data-entry]').forEach(node=>{
       const selected=pendingTab&&model.checked.has(node.dataset.entry);
-      const delSelected=canDelete()&&model.checked.has(node.dataset.entry);
+      const delSelected=canDeleteReview()&&model.checked.has(node.dataset.entry);
       node.classList.toggle('qis-batch-selected',selected);
       node.classList.toggle('qis-delete-selected',delSelected);
       node.classList.toggle('qis-selected',node.dataset.entry===model.selectedId);
-      node.setAttribute('aria-selected',String(canDelete()?delSelected:pendingTab?selected:node.dataset.entry===model.selectedId));
+      node.setAttribute('aria-selected',String(canDeleteReview()?delSelected:pendingTab?selected:node.dataset.entry===model.selectedId));
       const box=node.querySelector('[data-delete-check],[data-review-check]');
-      if(box){box.checked=model.checked.has(node.dataset.entry);box.disabled=model.deleteBusy||model.reviewBusy;}
+      if(box){box.checked=model.checked.has(node.dataset.entry);box.disabled=model.deleteBusy||model.reviewBusy||(!pendingTab&&!ids.has(node.dataset.entry));}
     });
     // Freeze edits and filters while saving the selected revisions and confirming them.
     const busy=model.reviewBusy||model.deleteBusy;
@@ -1453,7 +1487,7 @@
   function reviewAction(action,ids){
     if(!ids.length||model.reviewBusy||model.deleteBusy||model.loading||model.error||!editable()||model.view!=='review')return;
     const visible=new Set(filtered().map(row=>row.id));
-    const selected=[...new Set(ids)].filter(id=>visible.has(id)).map(byId).filter(row=>row&&(action==='confirm'?row.reviewState==='pending':row.reviewState==='approved'||row.legacyCompleted));
+    const selected=[...new Set(ids)].filter(id=>visible.has(id)).map(byId).filter(row=>row&&(action==='confirm'?row.reviewState==='pending':(row.reviewState==='approved'||row.legacyCompleted)&&canRevokeRow(row)));
     if(!selected.length)return;
     const label=action==='confirm'?'审核确认':'反审核';
     const unread=action==='confirm'&&trackReads()?selected.filter(row=>row.reviewRead===false).length:0;

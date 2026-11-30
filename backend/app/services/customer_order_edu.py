@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import re
 
-from app.services.huaxing_order_legacy.edu_schedule import full_edu_item, parse_date, previous_workday
-from app.services.huaxing_order_legacy.edu_grouped_export import reservation_candidates
+from app.services.huaxing_order_legacy.edu_schedule import full_edu_item, parse_date, previous_workday, normalize_date
+from app.services.huaxing_order_legacy.edu_grouped_export import reservation_candidates, _po_sources, is_reservation_row
+from app.services.huaxing_order_legacy.edu_schedule import cell_edu_item
 
 
 def allocate_references(workbook, rows):
@@ -19,12 +20,34 @@ def allocate_references(workbook, rows):
             match = re.fullmatch(r'EDUHX(\d+)(?:-\d+)?', str(cell.value or '').strip(), re.I)
             if match:
                 maximum = max(maximum, int(match[1]))
-    assigned = {}
+    from app.services.customer_order_unified import _number
+    occupied = {str(workbook['ITEM表'].cell(r, 5).value or '').upper()
+                for r in range(4, workbook['ITEM表'].max_row + 1)
+                if not is_reservation_row(workbook['ITEM表'], r) and workbook['ITEM表'].cell(r, 8).value}
+    available = []
+    if 'PO订单' in workbook.sheetnames:
+        sheet = workbook['PO订单']
+        for r in range(2, sheet.max_row + 1):
+            ref = str(sheet.cell(r, 2).value or '').strip().upper()
+            if ref not in occupied and re.fullmatch(r'EDUHX\d+(?:-\d+)?', ref):
+                available.append((ref, full_edu_item(cell_edu_item(sheet.cell(r, 3))).upper(),
+                                  _number(sheet.cell(r, 5).value), parse_date(normalize_date(sheet.cell(r, 1).value))))
+    assigned, claimed = {}, set()
     for row in rows:
         key = edu_identity(row.get('contract_no'), row.get('po_no'), row.get('product_no'))
         if key not in assigned:
-            maximum += 1
-            assigned[key] = f'EDUHX{maximum:05d}'
+            source_date = parse_date(normalize_date(row.get('source_order_date')))
+            candidates = [ref for ref, product, quantity, stamp in available
+                          if ref not in claimed and product == full_edu_item(row.get('product_no'), row.get('source_product_no')).upper()
+                          and quantity is not None and quantity == _number(row.get('quantity'))
+                          and source_date is not None and stamp == source_date]
+            if len(candidates) == 1:
+                assigned[key] = candidates[0]
+                row.setdefault('lineage', {})['reference_no'] = 'PO订单：完整货号、原来单日期和数量唯一匹配，沿用现有备料编号'
+            else:
+                maximum += 1
+                assigned[key] = f'EDUHX{maximum:05d}'
+            claimed.add(assigned[key])
         row['reference_no'] = assigned[key]
 
 
@@ -37,6 +60,27 @@ def _editable(row, code, field, message):
                 edit_input_type=meta['input_type'])
 
 
+def _link_reservation(workbook, row):
+    from app.services.customer_order_unified import _number
+    reference = str(row.get('reference_no') or '')
+    matches = [c for c in reservation_candidates(workbook, row['product_no']) if c['reference_no'].upper() == reference.upper()]
+    sources = _po_sources(workbook, reference, row['product_no'])
+    reason = ''
+    if len(matches) > 1:
+        reason = '同编号和完整货号存在多条绿色备料'
+    elif not matches and len(sources) > 1:
+        reason = 'PO订单存在多条同编号和完整货号的记录'
+    elif not matches and sources and _number(workbook['PO订单'].cell(sources[0], 5).value) is None:
+        reason = 'PO订单备料数量为公式或无法读取的数值'
+    row['edu_reservation_row'] = str(matches[0]['row']) if len(matches) == 1 else ''
+    row['_edu_skip_reservation'] = bool(reason)
+    row['issues'] = [i for i in row['issues'] if i.get('code') != 'edu_reservation_link']
+    row['issues'].append(dict(severity='warning', code='edu_reservation_link', field='reservation_link',
+        message=(f'{reason}；本次可生成订单，但未自动建立或扣减备料，请在排期中核对。' if reason else
+                 f'已自动关联本次备料 {reference}；按完整货号建立或沿用对应绿色备料行，再扣本次数量，不扣其他旧备料。'),
+        can_skip=False, skip_key='', skip_label=''))
+
+
 def prepare_controls(workbook, rows):
     from app.services.customer_order_huaxing_unified import edu_order_key
     from app.services.customer_order_unified import _refresh_status
@@ -47,7 +91,7 @@ def prepare_controls(workbook, rows):
                                      'ambiguous_edu_history', 'edu_missing_business_identity'}:
                 issue.update(requires_source_correction=True, can_skip=False, can_edit=False)
         raw = row.get('source_product_no') or row.get('product_no', '')
-        row.setdefault('lineage', {})['product_no'] = f'完整货号 {row["product_no"]}；基础货号仅用于归组和备料，原单货号 {raw}'
+        row.setdefault('lineage', {})['product_no'] = f'完整货号 {row["product_no"]}；按完整货号归组和关联备料，原单货号 {raw}'
         repeated = [i for i in row['issues'] if i.get('code') in {'duplicate_existing_order', 'duplicate_batch_order_line'}]
         if repeated:
             for issue in repeated:
@@ -62,22 +106,8 @@ def prepare_controls(workbook, rows):
             continue
         row['issues'].append(_editable(row, 'edu_reference', 'reference_no',
             f"生产单号：{row.get('reference_no') or '未填'}。可更正或复用；不同合同、PO或完整货号仍独立保留。"))
-        candidates = reservation_candidates(workbook, row['product_no'])
-        po = edu_order_key('', row.get('po_no'))[1]
-        exact = [c for c in candidates if po and edu_order_key('', c['po'])[1] == po]
-        selected = (exact or candidates)[-1] if candidates else None
-        row['edu_reservation_row'] = str(selected['row']) if selected else ''
-        row['_edu_skip_reservation'] = not bool(selected)
-        if selected:
-            reason = ('同扣数 PO 有多条备料，取匹配范围内最后一条绿色行' if len(exact) > 1
-                      else '按扣数 PO 匹配' if exact else '扣数 PO 未匹配，按同货号最后一条绿色行')
-            options = '；'.join(f"第{c['row']}行 / PO {c['po'] or '未填'} / 余额 {c['quantity']}" for c in candidates)
-            row['issues'].append(_editable(row, 'edu_reservation', 'edu_reservation_row',
-                f"{reason}：扣原 ITEM表第 {selected['row']} 行。可更正为同货号的其他备料行号。候选：{options}。余额允许负数。"))
-        else:
-            row['issues'].append(dict(severity='warning', code='edu_no_reservation', field='product_no',
-                message='未找到同货号绿色备料行，将按货号分组新增订单，不扣其他货号备料。',
-                can_skip=False, skip_key='', skip_label=''))
+        row['_edu_auto_reservation'] = True
+        _link_reservation(workbook, row)
         row['issues'].append(_editable(row, 'edu_case_pack', 'units_per_carton',
             f"装箱数：{row.get('units_per_carton') or '未识别，箱数暂空'}。可手工更正；原单 1/16 按 16，箱数=数量÷装箱数。"))
         _refresh_status(row)
@@ -106,10 +136,13 @@ def validate_controls(workbook, rows, overrides):
         qty = _number(row.get('quantity'))
         row['carton_count'] = _number_text(qty / pack) if qty is not None and pack is not None and pack > 0 else ''
         candidates = reservation_candidates(workbook, row['product_no'])
-        selected = str(row.get('edu_reservation_row') or '').strip()
-        if selected and (not selected.isdigit() or int(selected) not in {c['row'] for c in candidates}):
-            row['issues'].append(_editable(row, 'edu_reservation_unresolved', 'edu_reservation_row',
-                '备料行与当前货号不匹配，本次只保留订单明细，不扣备料。'))
-            row['edu_reservation_row'] = ''
-            selected = ''
-        row['_edu_skip_reservation'] = not bool(selected)
+        if row.get('_edu_auto_reservation') and (row['id'], 'edu_reservation_row') not in explicit:
+            _link_reservation(workbook, row)
+        else:
+            # Older clients may explicitly choose an original row. Never infer
+            # that choice from a shared SKU prefix or the last row in the file.
+            selected = str(row.get('edu_reservation_row') or '').strip()
+            valid = selected.isdigit() and int(selected) in {c['row'] for c in candidates}
+            row['edu_reservation_row'] = selected if valid else ''
+            row['_edu_skip_reservation'] = not valid
+            row['_edu_auto_reservation'] = False

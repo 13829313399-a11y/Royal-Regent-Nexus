@@ -219,6 +219,78 @@ def test_denied_order_write_cannot_create_through_record_sync(monkeypatch):
         assert calls == []
 
 
+def check_retained_legacy_exports(client, sidecar):
+    from uuid import uuid4
+    from test_qc_record_delete import frame_base
+    from app.services import qc_workflow
+
+    base = frame_base(client, "huakang-b")
+    other = frame_base(client, "huakang-c")
+    company = {"company": "hy-huakang-b"}
+    names = ("records.csv", "factory-excel.xls")
+    original = {"id": 601, "status": "approved", "result": "PASS", "orderNo": "PO-WITHDRAWN",
+                "updatedAt": "2026-11-26T01:00:00Z"}
+    assert client.post(base + "api/records", json={"records": [original]}).status_code == 200
+    assert client.post(other + "api/records", json={
+        "records": [{**original, "orderNo": "PO-OTHER-FACTORY"}],
+    }).status_code == 200
+    entry, = client.get(base + "api/inspection-sheet/review/entries").json()["items"]
+    # Change the original's version in the private store while preserving its generation.
+    update = sidecar.post("/api/records", params=company, json={
+        "records": [{**original, "updatedAt": "2026-11-26T02:00:00Z", "remark": "newer private version"}],
+    })
+    assert update.status_code == 200 and update.json()["accepted"] == 1
+    deleted = client.post(base + "api/inspection-sheet/review/approved/delete", json={
+        "entries": [{"id": entry["id"], "revision": entry["revision"]}], "requestKey": uuid4().hex,
+    }).json()["results"][0]
+    assert deleted["ok"] and deleted["legacyArchive"] == "retained"
+
+    def check_exports(*, included=()):
+        for name in names:
+            route = base + "api/export/" + name
+            for query in ("", "?dateBasis=inspection-plan"):
+                result = client.get(route + query)
+                assert result.status_code == 200 and "PO-WITHDRAWN" not in result.text
+                assert all(po in result.text for po in included)
+                head = client.head(route + query)
+                assert head.status_code == 200 and head.content == b""
+                assert head.headers["content-disposition"] == result.headers["content-disposition"]
+
+    check_exports()
+    for name in names:
+        result = client.get(other + "api/export/" + name)
+        assert result.status_code == 200 and "PO-OTHER-FACTORY" in result.text
+    manual = qc_workflow.record_execution({"orderNo": "PO-MANUAL", "productNo": "SKU", "qty": 5})
+    task = client.post(base + "api/workflow/manual", json={
+        "requestKey": "manual-export-withdrawal", "method": "internal", "execution": manual,
+    })
+    assert task.status_code == 200, task.text
+    check_exports(included=("PO-MANUAL",))
+
+    def restore(id, records):
+        snapshot = sidecar.get("/api/bootstrap", params={**company, "sheetVersions": "1"}).json()
+        receipt = {"id": id, "version": snapshot["recordVersions"][str(id)], "actor": "isolated-test"}
+        result = sidecar.post("/api/records/archive-sheet", params=company, json={"items": [receipt]})
+        assert result.status_code == 200 and result.json()["results"] == ["archived"]
+        result = sidecar.post("/api/records/replace", params=company, json={"records": records})
+        assert result.status_code == 200, result.text
+        current = sidecar.get("/api/bootstrap", params={**company, "sheetVersions": "1"}).json()
+        assert current["recordGenerations"][str(id)] != snapshot["recordGenerations"][str(id)]
+
+    replacement = {**original, "orderNo": "PO-RESTORED"}
+    restore(601, [replacement])
+    check_exports(included=("PO-RESTORED", "PO-MANUAL"))
+    linked = {**original, "id": 602, "status": "rejected", "orderNo": "PO-LINKED-OLD"}
+    assert client.post(base + "api/records", json={"records": [linked]}).status_code == 200
+    revision = client.post(base + "api/workflow/legacy", json={"recordId": 602})
+    assert revision.status_code == 200, revision.text
+    check_exports(included=("PO-LINKED-OLD", "PO-RESTORED"))
+    restore(602, [replacement, {**linked, "orderNo": "PO-LINKED-RESTORED", "status": "approved"}])
+    check_exports(included=("PO-LINKED-OLD", "PO-LINKED-RESTORED", "PO-RESTORED"))
+    bootstrap = client.get(base + "api/bootstrap?sheetVersions=1").json()
+    assert not {"recordVersions", "recordGenerations", "recordGenerationStarts"} & bootstrap.keys()
+
+
 def test_real_node_service_roundtrip_and_private_port(monkeypatch, tmp_path):
     import os
     import secrets
@@ -371,6 +443,8 @@ def test_real_node_service_roundtrip_and_private_port(monkeypatch, tmp_path):
             assert client.get(base + "api/bootstrap").json()["records"][-1]["orderNo"] == "REPLACEMENT"
             restored_rows = client.get(base + "api/inspection-sheet/review/entries").json()["items"]
             assert any(row["poNo"] == "REPLACEMENT" and row["id"] != entry["id"] for row in restored_rows)
+            with httpx.Client(base_url=url, headers={"X-QC-Gateway-Token": token}, trust_env=False) as sidecar:
+                check_retained_legacy_exports(client, sidecar)
     finally:
         child.terminate()
         child.wait(timeout=10)

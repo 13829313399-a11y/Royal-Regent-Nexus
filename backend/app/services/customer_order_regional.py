@@ -245,3 +245,22 @@ def write_extras(sheet, row_number, row, factory_id, customer_code):
     for field, column in extra_columns(sheet, factory_id, customer_code).items():
         value = row.get(field)
         sheet.cell(row_number, column).value = value if value not in (None, '') else None
+
+
+def write_summary_prices(sheet, row_number, row):
+    """Write recognized prices only to newly allocated summary rows."""
+    from app.services.customer_order_unified import _number, _excel_value
+    for price_column, amount_column, currency in ((14, 15, 'hkd'), (16, 17, 'usd')):
+        price = _number(row.get('unit_price_' + currency))
+        amount = _number(row.get('amount_' + currency))
+        sheet.cell(row_number, price_column).value = _excel_value(price)
+        if amount is not None:
+            sheet.cell(row_number, amount_column).value = _excel_value(amount)
+        elif price is not None:
+            from openpyxl.utils import get_column_letter
+            col = get_column_letter(price_column)
+            sheet.cell(row_number, amount_column).value = f'=IF(OR(J{row_number}="",{col}{row_number}=""),"",J{row_number}*{col}{row_number})'
+        else:
+            sheet.cell(row_number, amount_column).value = None
+        sheet.cell(row_number, price_column).number_format = '0.00####'
+        sheet.cell(row_number, amount_column).number_format = '#,##0.00'

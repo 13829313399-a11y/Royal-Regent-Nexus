@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appendOrderFiles } from '@/lib/customerOrderFiles'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHeader from '@/components/common/PageHeader.vue'
 import SectionPanel from '@/components/common/SectionPanel.vue'
@@ -94,9 +95,16 @@ function changeCustomer() {
 }
 function chooseFiles(event: Event, kind: 'po' | 'schedule') {
   const files = Array.from((event.target as HTMLInputElement).files ?? [])
+  if (!files.length || busy.value) return
   resetPreview()
-  if (kind === 'po') poFiles.value = files
+  if (kind === 'po') poFiles.value = appendOrderFiles(poFiles.value, files)
   else scheduleFile.value = files[0] ?? null
+  ;(event.target as HTMLInputElement).value = ''
+}
+function removePo(index: number) {
+  if (busy.value) return
+  poFiles.value = poFiles.value.filter((_, i) => i !== index)
+  resetPreview()
 }
 function validateFiles() {
   if (!config.value || !customer.value) throw new Error('请先选择客户。')
@@ -216,10 +224,11 @@ onBeforeUnmount(() => { sequence += 1; clearDownload() })
             <label>来单日期<input v-model="receivedDate" data-testid="received-date" type="date" @change="resetPreview"></label>
             <label>台账资料类型<select v-model="sourceKind" @change="message = ''; clearDownload()"><option value="formal">正式 PO</option><option value="supplementary">补充资料</option></select></label>
             <div :key="fileKey" class="file-grid">
-              <label class="file-card">01 · 客户原始 PO <small>每批最多 {{ config.limits.po_files }} 份；支持 {{ customer?.po_extensions.join('、') || '先选择客户' }}</small><input data-testid="po-files" type="file" multiple :accept="customer?.po_extensions.join(',')" :disabled="!customer" @change="chooseFiles($event, 'po')"><span v-if="poFiles.length">{{ poFiles.map(file => file.name).join('；') }}</span></label>
+              <label class="file-card">01 · 客户原始 PO <small>每批最多 {{ config.limits.po_files }} 份；支持 {{ customer?.po_extensions.join('、') || '先选择客户' }}</small><input data-testid="po-files" type="file" multiple :accept="customer?.po_extensions.join(',')" :disabled="!customer" @change="chooseFiles($event, 'po')"><span v-if="poFiles.length">{{ poFiles.length }} 份 PO，可继续添加</span></label>
               <label class="file-card">02 · 客户现有排期 <small>支持 {{ customer?.schedule_extensions.join('、') || '先选择客户' }}</small><input data-testid="schedule-file" type="file" :accept="customer?.schedule_extensions.join(',')" :disabled="!customer" @change="chooseFiles($event, 'schedule')"><span>{{ scheduleFile?.name || '请选择与当前客户对应的统一排期' }}</span></label>
             </div>
           </fieldset>
+          <div v-if="poFiles.length"><Button v-for="(file, index) in poFiles" :key="index" variant="ghost" :disabled="Boolean(busy)" @click="removePo(index)">移除 {{ file.name }}</Button></div>
           <div class="trial-actions"><Button :disabled="!customer || !poFiles.length || !scheduleFile || Boolean(busy)" @click="parse">{{ busy || '解析并进入预览' }}</Button><span v-if="busy" role="status">文件较大时可能需要几分钟，请等待当前操作完成。</span></div>
         </SectionPanel>
         <p v-if="failure" class="notice error" role="alert">{{ failure }}</p>
@@ -237,7 +246,7 @@ onBeforeUnmount(() => { sequence += 1; clearDownload() })
           <label class="search-label">查找明细<input v-model="search" type="search" placeholder="客户 PO、合同号或完整货号"></label>
           <div class="preview-table" tabindex="0" aria-label="订单明细横向滚动表格"><table><thead><tr><th>核对状态</th><th>客户 PO / 合同号</th><th>完整货号</th><th>数量 / 装箱</th><th>客户交期</th><th>港币单价 / 金额</th><th>美元单价 / 金额</th><th>来源与详细字段</th></tr></thead>
             <tbody><template v-for="row in visibleRows" :key="row.id"><tr><td>{{ row.status_label }}</td><td>{{ row.po_no || '—' }}<br>{{ row.contract_no }}</td><td>{{ row.product_no }}<small v-if="row.product_version">{{ row.product_version }}</small></td><td>{{ row.quantity }} / {{ row.units_per_carton || '—' }}<small>箱数 {{ row.carton_count || '—' }}</small></td><td>{{ row.requested_ship_date || '待补' }}</td><td>{{ row.unit_price_hkd || '—' }} / {{ row.amount_hkd || '—' }}</td><td>{{ row.unit_price_usd || '—' }} / {{ row.amount_usd || '—' }}</td><td><details><summary>原始字段与来源</summary><p>{{ row.source_po_file_name }}</p><p>{{ row.price_details_text }}</p><dl class="trace-fields"><template v-for="field in businessFields({ ...row })" :key="field.key"><dt>{{ field.label }}</dt><dd>{{ field.value }}</dd></template></dl><h4>字段来源</h4><dl class="trace-fields"><template v-for="(source, key) in row.lineage" :key="key"><dt>{{ fieldLabels[key] || key }}</dt><dd>{{ source }}</dd></template></dl></details></td></tr>
-              <tr v-if="row.issues.length"><td colspan="8"><fieldset :disabled="Boolean(busy)" class="issue-list"><div v-for="(issue, index) in row.issues" :key="`${issue.skip_key}-${index}`" class="issue" :class="{ resolved: isResolved(issue, skipped, values) }"><strong>{{ issue.message }}</strong><small>{{ issue.field }} · {{ isResolved(issue, skipped, values) ? '已记录人工处理' : issue.severity === 'warning' ? '提醒' : '待处理' }}</small><label v-if="issue.can_edit && issue.edit_field && issue.skip_key">{{ issue.edit_label || issue.field }}<textarea v-if="issue.edit_input_type === 'textarea' || ['product_version', 'po_unit_prices'].includes(issue.edit_field)" :value="values[issue.skip_key] || ''" rows="3" :placeholder="issue.edit_field === 'po_unit_prices' ? '各 PO 单价（HKD），每行 PO=单价' : '按原件核对后填写'" @input="editIssue(issue, $event)" /><input v-else :value="values[issue.skip_key] || ''" :type="manualInputType(issue)" step="any" @input="editIssue(issue, $event)"></label><label v-if="issue.can_skip && issue.skip_key && issue.severity !== 'warning'" class="check"><input type="checkbox" :checked="skipped.includes(issue.skip_key)" @change="skipIssue(issue, $event)">{{ issue.skip_label || '已人工核对，确认继续' }}</label></div></fieldset></td></tr>
+              <tr v-if="row.issues.length"><td colspan="8"><fieldset :disabled="Boolean(busy)" class="issue-list"><div v-for="(issue, index) in row.issues" :key="`${issue.skip_key}-${index}`" class="issue" :class="{ resolved: isResolved(issue, skipped, values) }"><strong>{{ issue.message }}</strong><small>{{ issue.field }} · {{ isResolved(issue, skipped, values) ? '已记录人工处理' : issue.severity === 'warning' ? '提醒' : '待处理' }}</small><label v-if="issue.can_edit && issue.edit_field && issue.skip_key">{{ issue.edit_label || issue.field }}<textarea v-if="issue.edit_input_type === 'textarea' || ['product_version', 'po_unit_prices'].includes(issue.edit_field)" :value="values[issue.skip_key] ?? issue.edit_value ?? ''" rows="3" :placeholder="issue.edit_field === 'po_unit_prices' ? '各 PO 单价（HKD），每行 PO=单价' : '按原件核对后填写'" @input="editIssue(issue, $event)" /><input v-else :value="values[issue.skip_key] ?? issue.edit_value ?? ''" :type="manualInputType(issue)" step="any" @input="editIssue(issue, $event)"></label><label v-if="issue.can_skip && issue.skip_key && issue.severity !== 'warning'" class="check"><input type="checkbox" :checked="skipped.includes(issue.skip_key)" @change="skipIssue(issue, $event)">{{ issue.skip_label || '已人工核对，确认继续' }}</label></div></fieldset></td></tr>
             </template><tr v-if="!visibleRows.length"><td colspan="8">没有符合条件的明细。</td></tr></tbody></table></div>
           <div class="pagination"><span>第 {{ previewPage }} / {{ totalPages }} 页，共 {{ filteredRows.length }} 条</span><Button variant="outline" :disabled="previewPage <= 1" @click="previewPage--">上一页</Button><Button variant="outline" :disabled="previewPage >= totalPages" @click="previewPage++">下一页</Button></div>
           <label v-if="controls.keys.length" class="reason">补充说明（选填，最多 500 字）<textarea v-model="reason" maxlength="500" rows="3" :disabled="Boolean(busy)" @input="message = ''; clearDownload()"/><small>已处理 {{ controls.keys.length }} 项，其中人工更正 {{ controls.overrides.length }} 项；原始文件与人工值一起保留。{{ reason.trim().length }} / 500</small></label>

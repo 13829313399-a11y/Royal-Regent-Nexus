@@ -203,6 +203,9 @@ def decorate_manual_resolution_policy(preview: dict[str, Any]) -> dict[str, Any]
                     "edit_label": meta["label"],
                     "edit_input_type": meta["input_type"],
                 })
+            if issue.get("can_edit") and issue.get("edit_field"):
+                value = row.get(issue["edit_field"])
+                issue["edit_value"] = str(value) if value is not None else ""
             if issue.get("severity") in {"blocked", "confirmation"}:
                 issue.setdefault("source_severity", issue["severity"])
                 issue["severity"] = "warning"

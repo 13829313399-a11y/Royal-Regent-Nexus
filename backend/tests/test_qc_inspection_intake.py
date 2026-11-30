@@ -53,6 +53,68 @@ def confirm(content, factory='huaxing'):
     return intake.workbook(factory, ACTOR, content, preview['digest'])
 
 
+def test_pending_manual_corrections_keep_origin_history_and_review_state(monkeypatch):
+    original = manual_entry()
+    intake.manual('huaxing', ACTOR, original)
+    row, = journal.sync('huaxing', [])['items']
+    entry_id = row['id']
+    body = {'result': 'PASS', 'remark': ''}
+    row = journal.save('huaxing', entry_id, {**body, 'revision': row['revision']}, ACTOR)
+    row = journal.submit('huaxing', entry_id, {'revision': row['revision']}, ACTOR)
+    from app.services import qc_options, qc_weekly_templates
+    monkeypatch.setattr(qc_options, 'selection', lambda *_: '原第三方')
+    row = journal.save('huaxing', entry_id, {**body, 'revision': row['revision'],
+                       'inspectionExecution': {'institutionId': 'former-agency'}}, ACTOR, review=True)
+    changes = {**original['row'], 'dateFrom': '2026-11-23', 'dateTo': '2026-11-25',
+               'customer': '更正客户', 'productNo': '00012', 'poNo': '00018', 'quantity': '32',
+               'agency': '行验', 'unitsPerCarton': '12/箱'}
+    changes.pop('remark')
+    request = {**body, 'manualOrder': changes, 'revision': row['revision'], 'requestKey': uuid4().hex,
+               'inspectionExecution': {'sampleQuantity': '0', 'inspector': '新检验员'}}
+    for factory, review, edits, status in [
+        ('huaxing', False, changes, 422), ('huakang-a', True, changes, 404),
+        ('huaxing', True, {'quantity': '0'}, 422), ('huaxing', True, {'dateTo': '2000-01-01'}, 422),
+        ('huaxing', True, {'sourceKey': 'desk:manual:other'}, 422),
+    ]:
+        with pytest.raises(HTTPException) as exc:
+            journal.save(factory, entry_id, {**request, 'manualOrder': edits}, ACTOR, review=review)
+        assert exc.value.status_code == status
+    saved = journal.save('huaxing', entry_id, request, ACTOR, review=True)
+    assert saved == journal.save('huaxing', entry_id, request, ACTOR, review=True)
+    assert all(saved[k] == v for k,v in changes.items())
+    assert saved['reviewState'] == 'pending' and saved['sourceRecord'] == row['sourceRecord']
+    assert saved['inspectionExecution']['sampleQuantity'] == '0'
+    assert saved['inspector'] == '新检验员'
+    event = journal.audit('huaxing', entry_id)['items'][0]
+    assert event['changes']['productNo'] == {'before': '0001', 'after': '00012'}
+    assert event['changes']['inspectionExecution.institutionId'] == {'before': 'former-agency', 'after': ''}
+    with pytest.raises(HTTPException) as inapplicable:
+        journal.save('huaxing', entry_id, {**body, 'revision': saved['revision'],
+                     'inspectionExecution': {'institution': '错误机构'}}, ACTOR, review=True)
+    assert inapplicable.value.status_code == 422
+    assert intake.manual('huaxing', ACTOR, original) == {'count': 0, 'existing': 1}
+    with pytest.raises(HTTPException) as stale:
+        journal.save('huaxing', entry_id, {**request, 'requestKey': uuid4().hex}, ACTOR, review=True)
+    assert stale.value.status_code == 409
+    confirmed = journal.review_batch('huaxing', 'confirm', {'entries': [{'id': entry_id, 'revision': saved['revision']}],
+                                                           'requestKey': uuid4().hex}, ACTOR)
+    assert confirmed['results'][0]['item']['customer'] == '更正客户'
+    assert qc_weekly_templates._detail(confirmed['results'][0]['item'], '', 1)['values'][13] == '行验'
+    with pytest.raises(HTTPException) as locked:
+        journal.save('huaxing', entry_id, {**request, 'revision': saved['revision']+1}, ACTOR, review=True)
+    assert locked.value.status_code == 409
+
+
+def test_pending_import_rejects_manual_order_corrections():
+    confirm(exported_rows())
+    row = next(r for r in journal.sync('huaxing', [])['items'] if r['result'] == 'PASS')
+    pending = journal.submit('huaxing', row['id'], {'revision': row['revision']}, ACTOR)
+    with pytest.raises(HTTPException) as exc:
+        journal.save('huaxing', row['id'], {'result': 'PASS', 'remark': '', 'revision': pending['revision'],
+                     'manualOrder': {'poNo': '001'}}, ACTOR, review=True)
+    assert exc.value.status_code == 409
+
+
 def test_preview_and_append_export_same_rows_without_overwriting():
     entry = manual_entry()
     assert intake.manual('huaxing', ACTOR, entry) == {'count': 1, 'existing': 0}

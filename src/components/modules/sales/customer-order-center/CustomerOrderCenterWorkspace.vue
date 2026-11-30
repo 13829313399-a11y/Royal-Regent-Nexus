@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appendOrderFiles } from '@/lib/customerOrderFiles'
 import { isCuttingPoTestBridgeEnabled } from '@/features/cutting-operations/poTestBridge'
 import { quantityReconciliationRowId } from '@/lib/customerOrderReconciliation'
 import {
@@ -135,7 +136,7 @@ const CUSTOMER_PROFILES_BY_FACTORY: Record<string, CustomerOrderCustomerProfile[
       poDescription: 'EDU 文字或扫描 PDF、Excel PO（支持同 PO 修订版批量导入）',
       templateDescription: 'EDU 华兴排期底表',
       targetTemplate: 'HUAXING_EDU_NEW_ORDER_V1',
-      ruleDescription: '完整货号区分订单，ITEM按基础货号归组；接单表和正单评审表新单按导入顺序连续追加、统一蓝字。生产单号可手填，货期周末提前至周五，空白可保留。',
+      ruleDescription: '完整货号区分订单，ITEM按完整货号归组；接单表和正单评审表新单按导入顺序连续追加、统一蓝字。生产单号自动带入，可修改，货期周末提前至周五，空白可保留。',
     },
     {
       code: '360',
@@ -427,7 +428,7 @@ Object.entries(CUSTOMER_PROFILES_BY_FACTORY).forEach(([factoryId, profiles]) => 
         profile.ruleDescription = '按货号对应 ITEM 分类页，新正单在合计或取消区域之前追加并显示“正式PO”，沿用原明细格式。彩盒编号保留完整包装 REF 和版本，后接人工维护的系列、备注；原单、历史内容和人工字段保留。'
       }
       if (profile.code === 'edu') {
-        profile.ruleDescription = 'EDU保留完整货号，ITEM按基础货号归组到绿色备料行上方；接单表和正单评审表按导入顺序连续追加，新单统一蓝字。默认续编EDUHX，也可手填同一生产单号。货期周末提前至周五、验货期提前一周，空白可保留。先匹配扣数PO，否则扣同货号最后一条绿色行，重复单不再次扣料。'
+        profile.ruleDescription = 'EDU保留完整货号，ITEM按完整货号归组到绿色备料行上方；接单表和正单评审表按导入顺序连续追加，新单统一蓝字。默认续编EDUHX，也可手填同一生产单号。货期周末提前至周五、验货期提前一周，空白可保留。自动关联本次EDUHX编号的备料行，不扣无关旧备料；重复单不再次扣料。'
       }
     }
     if (profile.code === 'zuru') {
@@ -1150,13 +1151,27 @@ const generatedOutputDescription = computed(() => {
   return `已按 ${customerName} 映射处理 ${previewBatch.value?.po_file_count || poFiles.value.length} 份 PO，生成 ${targetTemplate}；源排期文件未被覆盖。${confirmationText}${passwordText}`
 })
 
-const canParseFiles = computed(() => Boolean(
-  selectedCustomer.value
-  && poFiles.value.length > 0
-  && scheduleFile.value
-  && receivedDate.value
-  && !fileOperationBusy.value,
-))
+const parseUnavailableReason = computed(() => {
+  if (fileOperationBusy.value) return fileOperationLabel.value
+  if (!selectedCustomer.value) return '请先选择客户'
+  if (!poFiles.value.length) return '请添加客户 PO 文件'
+  if (!scheduleFile.value) return '请添加客户现有排期文件'
+  if (!receivedDate.value) return '请填写来单日期'
+  return ''
+})
+const canParseFiles = computed(() => !parseUnavailableReason.value)
+
+function removeImportFile(kind: 'po' | 'schedule', index: number) {
+  if (fileOperationBusy.value) return
+  if (kind === 'po') poFiles.value = poFiles.value.filter((_, i) => i !== index)
+  else {
+    const remaining = [scheduleFile.value!, ...additionalSchedules.value].filter((_, i) => i !== index)
+    scheduleFile.value = remaining[0] ?? null
+    additionalSchedules.value = remaining.slice(1)
+    selectedScheduleFile.value = remaining.map(file => file.name).join('；') || '尚未选择河源业务统一排期'
+  }
+  clearPreviewState()
+}
 
 const traceFields = computed(() => {
   const row = traceRow.value
@@ -1315,7 +1330,8 @@ async function syncBuzzBeeFile(file: File) {
 }
 
 function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
-  if (files.length === 0 || (kind === 'schedule' && isOnlineBuzzBee.value && onlineSyncBusy.value)) return
+  if (fileOperationBusy.value || files.length === 0) return
+  if (kind === 'schedule' && isOnlineBuzzBee.value && onlineSyncBusy.value) return
   if (!selectedCustomer.value) {
     notify('请先选择当前厂区的客户，再导入文件。')
     return
@@ -1324,14 +1340,6 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
   const ignoredMacFiles = files.filter(isMacMetadataFile)
   const usableFiles = files.filter((file) => !isMacMetadataFile(file))
   if (usableFiles.length === 0) {
-    clearPreviewState()
-    if (kind === 'po') {
-      poFiles.value = []
-    } else {
-      scheduleFile.value = null
-  additionalSchedules.value = []
-      selectedScheduleFile.value = '尚未选择河源业务统一排期'
-    }
     const fileName = ignoredMacFiles[0]?.name ?? '所选文件'
     notify(`已忽略 ${fileName}：这是 Mac 解压产生的隐藏资源文件，不是真实${kind === 'po' ? ' PO' : '排期'}。请选择同名且不带“._”前缀的文件。`)
     return
@@ -1351,23 +1359,21 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
     )
     return
   }
-  if (kind === 'po' && usableFiles.length > 30) {
-    notify(`单批最多导入30份PO，当前拖入 ${usableFiles.length} 份。`)
+  const selectedFiles = kind === 'po'
+    ? appendOrderFiles(poFiles.value, usableFiles)
+    : isZuru.value ? appendOrderFiles(scheduleFile.value ? [scheduleFile.value, ...additionalSchedules.value] : [], usableFiles) : usableFiles
+  if (selectedFiles.length > (kind === 'po' ? 30 : isZuru.value ? 10 : 1)) {
+    notify(kind === 'po' ? '单批最多导入30份PO，请先移除不需要的文件。'
+      : isZuru.value ? 'ZURU参照排期最多10份，请先移除不需要的文件。' : '客户排期每次使用1份，请选择最新版本。')
     return
   }
-  if (kind === 'schedule' && usableFiles.length > (isZuru.value ? 10 : 1)) {
-    notify(isZuru.value ? 'ZURU参照排期最多选择10份，合计不超过35MB。' : '客户排期每次只能导入1份，请重新拖入。')
-    return
-  }
-
-  if (kind === 'po') {
-    poFiles.value = usableFiles
-  } else {
-    const file = usableFiles[0]!
+  if (kind === 'po') poFiles.value = selectedFiles
+  else {
+    const file = selectedFiles[0]!
     scheduleFile.value = file
     if (isOnlineBuzzBee.value) void syncBuzzBeeFile(file)
-    additionalSchedules.value = usableFiles.slice(1)
-    selectedScheduleFile.value = usableFiles.map(file => file.name).join("；")
+    additionalSchedules.value = selectedFiles.slice(1)
+    selectedScheduleFile.value = selectedFiles.map(file => file.name).join('；')
   }
   clearPreviewState()
   const ignoredMessage = ignoredMacFiles.length > 0
@@ -1375,7 +1381,7 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
     : ''
   notify(
     kind === 'po'
-      ? `${ignoredMessage}已选择 ${usableFiles.length} 份真实 PO；客户排期齐全后可批量解析。`
+      ? `${ignoredMessage}已选择 ${selectedFiles.length} 份真实 PO；客户排期齐全后可批量解析。`
       : `${ignoredMessage}已选择 ${usableFiles[0]!.name}；PO文件齐全后可批量解析。`,
   )
 }
@@ -2140,9 +2146,9 @@ onBeforeUnmount(() => {
                 <span class="upload-card__type">文件 01 · 客户订单来源</span>
                 <div class="upload-card__icon"><FileSpreadsheet aria-hidden="true" /></div>
                 <h3>批量导入客户原始 PO</h3>
-                <p>{{ selectedCustomer ? `${selectedCustomer.poDescription}；单批最多30份，也可直接拖入此区域。` : '请先选择客户，系统才会开放对应的 PO 文件类型。' }}</p>
+                <p>{{ selectedCustomer ? `${selectedCustomer.poDescription}；可分次添加或拖入不同格式文件，单批最多30份。` : '请先选择客户，系统才会开放对应的 PO 文件类型。' }}</p>
                 <strong :title="selectedPoFileTitle">{{ selectedPoFile }}</strong>
-                <button type="button" class="button button--primary" :disabled="!selectedCustomer" @click="selectUpload('po')"><UploadCloud aria-hidden="true" /> 批量选择PO</button>
+                <button type="button" class="button button--primary" :disabled="!selectedCustomer || fileOperationBusy" @click="selectUpload('po')"><UploadCloud aria-hidden="true" /> 批量选择PO</button>
                 <input ref="poInput" class="visually-hidden" type="file" :accept="selectedCustomer?.poAccept || ''" multiple @change="handleSelectedFile('po', $event)">
               </article>
 
@@ -2161,8 +2167,9 @@ onBeforeUnmount(() => {
                 <p v-if="isOnlineBuzzBee">选择排期文件后会同步到华兴 BuzzBee「各客排期」。</p>
                 <p v-if="isOnlineBuzzBee && onlineSyncStatus" role="status">{{ onlineSyncStatus }}</p>
                 <strong>{{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</strong>
+                <div v-if="scheduleFile"><button v-for="(file, index) in [scheduleFile, ...additionalSchedules]" :key="index" type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除排期 ${file.name}`" @click="removeImportFile('schedule', index)">移除 {{ file.name }}</button></div>
                 <small>{{ isZuru ? '生成新单汇总和原格式复制页；资料缺失可留空，后续在Excel补填。' : localOnly ? '生成新的排期副本；保存的订单保留在本机台账。' : '解析后自动同步到纸箱仓库；保存订单或生成新排期后自动更新。' }}</small>
-                <button type="button" class="button button--secondary" :disabled="!selectedCustomer || (isOnlineBuzzBee && onlineSyncBusy)" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
+                <button type="button" class="button button--secondary" :disabled="!selectedCustomer || fileOperationBusy || (isOnlineBuzzBee && onlineSyncBusy)" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
                 <input ref="scheduleInput" class="visually-hidden" type="file" :multiple="isZuru" :accept="selectedCustomer?.scheduleAccept || '.xlsx'" @change="handleSelectedFile('schedule', $event)">
               </article>
             </div>
@@ -2181,6 +2188,7 @@ onBeforeUnmount(() => {
                   <select v-model="sourceKind" aria-label="订单资料类型"><option value="formal">正式 PO</option><option value="supplementary">补充资料</option></select>
                 </label>
               </div>
+              <span v-if="parseUnavailableReason" aria-live="polite" data-testid="parse-unavailable-reason">{{ parseUnavailableReason }}</span>
               <button type="button" class="button button--primary" :disabled="!canParseFiles" @click="parseSelectedFiles">
                 {{ fileOperationLabel || '解析并进入预览' }} <ArrowRight aria-hidden="true" />
               </button>
@@ -2223,7 +2231,7 @@ onBeforeUnmount(() => {
                 <table class="import-queue-table">
                   <thead><tr><th>文件名</th><th>文件角色</th><th>客户</th><th>识别模板</th><th>状态</th><th>时间</th></tr></thead>
                   <tbody>
-                    <tr v-for="item in poImportQueue" :key="item.key"><td><FileSpreadsheet aria-hidden="true" /> {{ item.fileName }}</td><td>客户PO</td><td>{{ selectedCustomerName }}</td><td>{{ item.inputTemplate }}</td><td><span class="status-chip status-chip--active">已选择</span></td><td>本批</td></tr>
+                    <tr v-for="(item, index) in poImportQueue" :key="item.key"><td><FileSpreadsheet aria-hidden="true" /> {{ item.fileName }} <button type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除 PO ${item.fileName}`" @click="removeImportFile('po', index)">移除</button></td><td>客户PO</td><td>{{ selectedCustomerName }}</td><td>{{ item.inputTemplate }}</td><td><span class="status-chip status-chip--active">已选择</span></td><td>本批</td></tr>
                     <tr v-if="poImportQueue.length === 0"><td><FileSpreadsheet aria-hidden="true" /> 尚未选择 PO 文件</td><td>客户PO</td><td>{{ selectedCustomerName }}</td><td>解析后识别</td><td><span class="status-chip status-chip--warning">待选择</span></td><td>本批</td></tr>
                     <tr><td><FileSpreadsheet aria-hidden="true" /> {{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</td><td>{{ isZuru ? "ZURU原排期参照" : "河源统一排期" }}</td><td>{{ selectedCustomerName }} / {{ factoryName }}</td><td>{{ previewBatch?.target_template || selectedCustomer?.targetTemplate || '待选择客户' }}</td><td><span :class="['status-chip', scheduleFile ? 'status-chip--active' : 'status-chip--warning']">{{ scheduleFile ? '已选择' : '待选择' }}</span></td><td>本次</td></tr>
                   </tbody>
@@ -2271,7 +2279,7 @@ onBeforeUnmount(() => {
             <button v-if="blockingResolutionItems.length" type="button" class="button button--ghost" data-testid="open-field-resolution" @click="resolveBlockedRow">
               查看提醒 / 补录字段
             </button>
-            <button v-if="!integratedLedger" type="button" class="button button--secondary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '确认并保存订单' }}</button>
+            <button v-if="!integratedLedger" type="button" class="button button--secondary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '保存到订单台账' }}</button>
             <button v-if="!integratedLedger" type="button" class="button button--primary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndGenerateSchedule"><Download aria-hidden="true" /> {{ fileOperationLabel || '生成客户排期' }}</button>
           </div>
         </header>
@@ -2433,7 +2441,7 @@ onBeforeUnmount(() => {
               <button type="button" class="button button--ghost" :disabled="reconciliationLoading || reconciliationPage <= 1" @click="goToReconciliationPage(reconciliationPage - 1)">上一页</button>
               <button type="button" class="button button--ghost" :disabled="reconciliationLoading || reconciliationPage >= reconciliationPageCount" @click="goToReconciliationPage(reconciliationPage + 1)">下一页</button>
             </div>
-            <p v-if="quantityReconciliationId" class="reconciliation-card__scope">此数量变更将通过“确认并保存订单”修订所选原订单；单独生成排期会保留本次明细和提醒。</p>
+            <p v-if="quantityReconciliationId" class="reconciliation-card__scope">此数量变更将通过“保存到订单台账”修订所选原订单；单独生成排期会保留本次明细和提醒。</p>
             <p v-if="selectedReconciliationLine" class="reconciliation-card__selected">将关联：{{ selectedReconciliationLine.reference_no }} / {{ selectedReconciliationLine.product_no }} / 数量 {{ selectedReconciliationLine.quantity }} / 当前修订 {{ selectedReconciliationLine.revision }}</p>
             <label>正式 PO 核对原因（4–500 字）<textarea v-model="reconciliation.reason" maxlength="500" rows="2" placeholder="例如：正式 PO 补齐合同号，已核对货号、数量和交期" /></label>
           </div>
@@ -2455,6 +2463,7 @@ onBeforeUnmount(() => {
           <span><FileCheck2 aria-hidden="true" /></span>
           <div>
             <strong>解析已完成，当前尚未输出排期</strong>
+            <p>“保存到订单台账”记录本批订单；需要 Excel 文件时，请点击“生成并下载客户排期”。</p>
             <p>下方资料缺失或差异仅作提醒，可直接保存订单或生成排期；不确定的字段可先留空，无需逐项确认或填写原因。</p>
           </div>
           <button
@@ -2471,7 +2480,7 @@ onBeforeUnmount(() => {
             class="button button--secondary"
             :disabled="fileOperationBusy"
             @click="confirmAndSaveOrder"
-          >{{ fileOperationLabel || '确认并保存订单' }}</button>
+          >{{ fileOperationLabel || '保存到订单台账' }}</button>
         </article>
 
         <div class="summary-strip">
@@ -2533,7 +2542,7 @@ onBeforeUnmount(() => {
                           <div class="issue-resolution-item">
                             <p class="issue-resolution-message">{{ issue.message }}</p>
                             <label v-if="issue.can_edit" class="manual-override-field">
-                              <span><b>人工补录 {{ issue.edit_label }}</b><small>该值会写入新排期，不修改客户原 PO</small></span>
+                              <span><b>{{ issue.edit_value ? '已带入 · 可修改' : '可选补录' }} {{ issue.edit_label }}</b><small>该值会写入新排期，不修改客户原 PO</small></span>
                               <textarea
                                 v-if="issue.edit_field === 'product_version' || issue.edit_input_type === 'textarea'"
                                 :value="manualOverrideValues[issue.skip_key] ?? row.productVersion ?? ''"
@@ -2546,7 +2555,7 @@ onBeforeUnmount(() => {
                                 v-else
                                 :type="issue.edit_input_type || 'text'"
                                 :step="issue.edit_input_type === 'number' ? 'any' : undefined"
-                                :value="manualOverrideValues[issue.skip_key] || ''"
+                                :value="manualOverrideValues[issue.skip_key] ?? issue.edit_value ?? ''"
                                 :placeholder="`填写${issue.edit_label || '正确内容'}`"
                                 @input="updateManualOverride(issue, $event)"
                               >
@@ -2934,7 +2943,7 @@ onBeforeUnmount(() => {
                 <p class="blocker-resolution-item__message">{{ item.issue.message }}</p>
 
                 <label v-if="item.issue.can_edit" class="manual-override-field manual-override-field--dialog">
-                  <span><b>人工补录 {{ item.issue.edit_label }}</b><small>{{ item.issue.pending_information ? '可暂留空；补填后核对并写入新排期，不修改客户原件' : item.issue.edit_field === 'shipping_item' ? '不填写则保留当前映射；填写后写入新排期' : item.issue.severity === 'warning' ? '不填写则使用PO原值；填写后写入新排期' : '可选补录，填写后写入新排期' }}</small></span>
+                  <span><b>{{ item.issue.edit_value ? '已带入 · 可修改' : '可选补录' }} {{ item.issue.edit_label }}</b><small>{{ item.issue.pending_information ? '可暂留空；补填后核对并写入新排期，不修改客户原件' : item.issue.edit_field === 'shipping_item' ? '不填写则保留当前映射；填写后写入新排期' : item.issue.severity === 'warning' ? '不填写则使用PO原值；填写后写入新排期' : '可选补录，填写后写入新排期' }}</small></span>
                   <textarea
                     v-if="item.issue.edit_field === 'product_version' || item.issue.edit_input_type === 'textarea'"
                     :value="manualOverrideValues[item.issue.skip_key] ?? item.row.product_version ?? ''"
@@ -2947,7 +2956,7 @@ onBeforeUnmount(() => {
                     v-else
                     :type="item.issue.edit_input_type || 'text'"
                     :step="item.issue.edit_input_type === 'number' ? 'any' : undefined"
-                    :value="manualOverrideValues[item.issue.skip_key] || ''"
+                    :value="manualOverrideValues[item.issue.skip_key] ?? item.issue.edit_value ?? ''"
                     :placeholder="`填写${item.issue.edit_label || '正确内容'}`"
                     @input="updateManualOverride(item.issue, $event)"
                   >

@@ -491,7 +491,7 @@ function status(row: CuttingOrder) {
         <CuttingPurchaseProgress v-if="writable && data && !data.purchase_reconciliation_required && data.batches.some(b => b.purchase_source)"
           :key="`${selected.line_id}-${selected.current?.version}`" :order-id="selected.line_id" />
         <template v-if="workspace.path === 'planning' && data?.planning">
-          <CuttingProductionSummary v-if="access?.reporting_schema_ready && selected.current" :key="selected.current.version" :line-id="selected.line_id" />
+          <CuttingProductionSummary v-if="access?.reporting_schema_ready && selected.current" :key="selected.current.version" :line-id="selected.line_id" :as-of="location?.day" :month="location?.month" :task-day="location?.taskDay" />
           <CuttingPlanSummary v-if="data.planning.published" :plan="data.planning.published" title="当前发布计划" :stale="selected.planning_summary?.published_stale" />
           <CuttingPlanSummary v-if="data.planning.draft" :plan="data.planning.draft" title="待发布草稿" draft :stale="selected.planning_summary?.draft_stale" />
           <details v-if="data.planning.baseline"><summary>首次基准计划</summary><CuttingPlanSummary :plan="data.planning.baseline" title="首次基准" /></details>

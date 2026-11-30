@@ -183,7 +183,7 @@
       const customerSelect = doc.getElementById(customerId);
       customerSelect.hidden = false;
       if (period === 'daily') customerSelect.onchange = load;
-      input.closest('.page').classList.add('qdr-active');
+      area().closest('.page').classList.add('qdr-active');
       if (!initialized && !input.value) input.value = period === 'monthly' ? root.todayStr().slice(0,7) : root.todayStr();
       initialized = true;
       root.QcReportDates?.sync(input);
@@ -545,8 +545,7 @@
   }
   const id = name => doc.getElementById(name);
   function mountRefresh(period) {
-    const page = id('page-' + period);
-    const toolbar = page.querySelector('.report-toolbar');
+    const toolbar = id(period + 'ReportFilters');
     if (toolbar.querySelector('.report-toolbar-refresh')) return;
     const content = id({daily:'dailyReportBody', weekly:'qwtView', monthly:'qmtView'}[period]);
     const refresh = doc.createElement('button');
