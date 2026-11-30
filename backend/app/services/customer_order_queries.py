@@ -15,7 +15,7 @@ from app.services.customer_order_360_dates import shanghai_today
 
 
 def statement(factory_id, *, customer_code="", view="all", q="", resource_id=None, date_from=None, date_to=None):
-    if view not in {"all", "unshipped", "shipped", "cancelled"}:
+    if view not in {"all", "unshipped", "shipped", "cancelled", "needs_info"}:
         raise ValueError("unsupported ledger view")
     query = select(Line).where(Line.factory_id == factory_id)
     if customer_code:
@@ -28,6 +28,11 @@ def statement(factory_id, *, customer_code="", view="all", q="", resource_id=Non
         query = query.where(Line.shipped_quantity > 0)
     elif view == "cancelled":
         query = query.where(Line.status == "cancelled")
+    elif view == "needs_info":
+        query = query.where(Line.status == "active", or_(
+            Line.quantity.is_(None), Line.quantity <= 0,
+            func.coalesce(Line.data["requested_ship_date"].as_string(), "") == "",
+        ))
     if q.strip():
         query = query.where(or_(*(field.contains(q.strip(), autoescape=True) for field in (
             Line.reference_no, Line.product_no, Line.data["po_no"].as_string(),

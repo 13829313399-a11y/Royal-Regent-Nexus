@@ -55,6 +55,7 @@ from app.models import (
     carton_price_review,  # noqa: F401
     customer_order,  # noqa: F401
     customer_order_ledger,  # noqa: F401
+    buzzbee_schedule,  # noqa: F401
     qc_dossier,  # noqa: F401
     huakang_b_jp,  # noqa: F401
     internal_quote,  # noqa: F401

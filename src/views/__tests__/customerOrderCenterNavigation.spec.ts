@@ -23,7 +23,7 @@ vi.mock('@/components/modules/sales/customer-order-center/HuakangBJPIntake.vue',
   default: { props: ['factoryId'], template: '<div data-testid="jp-workspace">JP问单 {{ factoryId }}</div>' },
 }))
 vi.mock('@/components/modules/sales/customer-order-center/CustomerOrderCenterWorkspace.vue', () => ({
-  default: { name: 'CustomerOrderCenterWorkspace', props: ['activeSection', 'factoryId', 'focusLineId', 'initialCustomerCode'], emits: ['navigate'],
+  default: { name: 'CustomerOrderCenterWorkspace', props: ['activeSection', 'factoryId', 'focusLineId', 'initialCustomerCode', 'integratedLedger', 'initialLedgerView'], emits: ['navigate'],
     template: '<div data-testid="formal-workspace">{{ factoryId }} {{ activeSection }} {{ focusLineId }}</div>' },
 }))
 
@@ -117,5 +117,26 @@ it('opens the replacement ZURU link in the matching factory import workspace', a
   state.route.query.factory = 'huaxing'
   await flushPromises()
   expect(workspace.props('initialCustomerCode')).toBe('')
+  wrapper.unmount()
+})
+
+it('opens the appropriate Huaxing ledger view for old entrances and restores sibling factory navigation', async () => {
+  state.store.activeProductionFactory = { id: 'huaxing', shortName: '华兴' }
+  state.route.query = { factory: 'huaxing', section: 'exceptions' }
+  const wrapper = mount(CustomerOrderCenterView)
+  await flushPromises()
+  const nav = wrapper.get('.order-sidebar__nav')
+  expect(nav.text()).not.toContain('厂区总排期')
+  expect(nav.text()).not.toContain('异常与提醒')
+  expect(nav.text()).toContain('各客排期')
+  const workspace = wrapper.getComponent({ name: 'CustomerOrderCenterWorkspace' })
+  expect(workspace.props()).toMatchObject({ activeSection: 'ledger', integratedLedger: true, initialLedgerView: 'needs_info' })
+  workspace.vm.$emit('navigate', 'schedule')
+  await flushPromises()
+  expect(workspace.props()).toMatchObject({ activeSection: 'ledger', initialLedgerView: 'all' })
+  state.store.activeProductionFactory = { id: 'huakang-a', shortName: '华康A' }
+  await flushPromises()
+  expect(nav.text()).toContain('厂区总排期')
+  expect(nav.text()).toContain('异常与提醒')
   wrapper.unmount()
 })

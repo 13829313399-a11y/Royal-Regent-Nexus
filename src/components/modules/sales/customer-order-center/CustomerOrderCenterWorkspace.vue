@@ -34,6 +34,7 @@ import {
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { customerOrderApi } from '@/api/customerOrder'
+import { buzzbeeSchedule, importSummary } from '@/api/buzzbeeSchedule'
 import type { MappedCustomerCode } from '@/api/customerOrder'
 import { customerOrderLedgerApi } from '@/api/customerOrderLedger'
 import type { CustomerOrderLedgerLine } from '@/api/customerOrderLedger'
@@ -570,6 +571,8 @@ const props = defineProps<{
   initialCustomerCode?: string
   customerCodes?: readonly string[]
   localOnly?: boolean
+  integratedLedger?: boolean
+  initialLedgerView?: 'all' | 'needs_info'
 }>()
 
 const emit = defineEmits<{
@@ -840,6 +843,25 @@ const selectedReconciliationLine = computed(() => reconciliationCandidates.value
 const quantityReconciliationId = computed(() => quantityReconciliationRowId(
   previewBatch.value, sourceKind.value, reconciliation.value, selectedReconciliationLine.value, manualOverrides.value,
 ))
+// A receipt belongs to the exact reviewed inputs, including edits made during a request.
+const ledgerOutcome = ref<'saved' | 'partial' | 'previous' | null>(null)
+const confirmedOnlineSchedule = ref(false)
+let ledgerDraftRevision = 0
+let exportDraftRevision = 0
+function invalidateLedgerReceipt() {
+  ledgerDraftRevision += 1
+  ledgerOutcome.value = null
+  confirmedOnlineSchedule.value = false
+}
+watch([previewBatch, resolvedIssueKeys, manualOverrides, confirmationReason], () => {
+  if (!props.integratedLedger) return
+  invalidateLedgerReceipt()
+  exportDraftRevision += 1
+  scheduleGenerated.value = false
+  generatedScheduleBlob.value = null
+  exportFailureMessage.value = ''
+}, { flush: 'sync' })
+watch([sourceKind, reconciliation], invalidateLedgerReceipt, { deep: true, flush: 'sync' })
 const selectedPoFile = computed(() => {
   if (poFiles.value.length === 0) return '尚未选择 PO 文件'
   if (poFiles.value.length === 1) return poFiles.value[0]!.name
@@ -1287,9 +1309,29 @@ function isMacMetadataFile(file: File) {
   return pathParts.includes('__macosx') || baseName.startsWith('._') || baseName === '.ds_store'
 }
 
+const onlineSyncStatus = ref('')
+const onlineSyncBusy = ref(false)
+let syncSequence = 0
+const isOnlineBuzzBee = computed(() => !props.localOnly && props.factoryId === 'huaxing' && selectedCustomerCode.value === 'buzzbee')
+watch(isOnlineBuzzBee, () => { syncSequence++; onlineSyncStatus.value = ''; onlineSyncBusy.value = false })
+async function syncBuzzBeeFile(file: File) {
+  const seq = ++syncSequence
+  onlineSyncBusy.value = true
+  onlineSyncStatus.value = '正在同步至 BuzzBee 各客排期…'
+  try {
+    const settings = await buzzbeeSchedule.revisionSettings()
+    if (seq !== syncSequence) return
+    if (!settings.import_enabled) { onlineSyncStatus.value = '过渡期导入已关闭，当前文件仅用于 PO 处理。'; return }
+    const report = await buzzbeeSchedule.importFile(file, settings.import_token)
+    if (seq === syncSequence) onlineSyncStatus.value = importSummary(report)
+  } catch (error) {
+    if (seq === syncSequence) onlineSyncStatus.value = `线上排期同步失败：${getApiErrorMessage(error)}`
+  } finally { if (seq === syncSequence) onlineSyncBusy.value = false }
+}
+
 function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
-  if (fileOperationBusy.value) return
-  if (files.length === 0) return
+  if (fileOperationBusy.value || files.length === 0) return
+  if (kind === 'schedule' && isOnlineBuzzBee.value && onlineSyncBusy.value) return
   if (!selectedCustomer.value) {
     notify('请先选择当前厂区的客户，再导入文件。')
     return
@@ -1327,7 +1369,9 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
   }
   if (kind === 'po') poFiles.value = selectedFiles
   else {
-    scheduleFile.value = selectedFiles[0]!
+    const file = selectedFiles[0]!
+    scheduleFile.value = file
+    if (isOnlineBuzzBee.value) void syncBuzzBeeFile(file)
     additionalSchedules.value = selectedFiles.slice(1)
     selectedScheduleFile.value = selectedFiles.map(file => file.name).join('；')
   }
@@ -1575,6 +1619,7 @@ async function confirmAndGenerateSchedule() {
   }
 
   const requestId = ++exportRequestSequence
+  const draftRevision = exportDraftRevision
   const requestedPreview = previewBatch.value
   const requestedPoFiles = [...poFiles.value]
   const requestedScheduleFile = scheduleFile.value
@@ -1588,6 +1633,17 @@ async function confirmAndGenerateSchedule() {
   exportFailureMessage.value = ''
   try {
     const customerCode = requestedPreview.customer_code as CustomerOrderCustomerCode
+    if (customerCode === 'buzzbee' && requestedFactoryId === 'huaxing' && confirmedOnlineSchedule.value) {
+      const blob = await buzzbeeSchedule.exportBlob()
+      if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision || !confirmedOnlineSchedule.value) return
+      generatedScheduleBlob.value = blob
+      generatedScheduleFileName.value = requestedScheduleFile.name.replace(/\.xlsx$/i, '') + '_线上排期.xlsx'
+      generatedPasswordRequired.value = false
+      scheduleGenerated.value = true
+      downloadGeneratedSchedule()
+      notify('已下载各客排期的当前版本。')
+      return
+    }
     const result = customerCode === 'dickie'
       ? await customerOrderApi.exportDickieBatch(
           requestedPoFiles,
@@ -1637,7 +1693,7 @@ async function confirmAndGenerateSchedule() {
           requestedConfirmationReason,
           requestedManualOverrides,
         )
-    if (requestId !== exportRequestSequence) return
+    if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision) return
     generatedScheduleBlob.value = result.blob
     generatedScheduleFileName.value = result.fileName
     generatedPasswordRequired.value = result.passwordRequired
@@ -1651,7 +1707,7 @@ async function confirmAndGenerateSchedule() {
         : `已生成并下载 ${result.fileName}；原客户排期未被覆盖。`,
     )
   } catch (error) {
-    if (requestId !== exportRequestSequence) return
+    if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision) return
     const message = `生成失败：${getApiErrorMessage(error)}`
     exportFailureMessage.value = message
     notify(message)
@@ -1746,6 +1802,7 @@ async function confirmAndSaveOrder() {
     return
   }
   const requestId = ++saveRequestSequence
+  const draftRevision = ledgerDraftRevision
   const requestedPreview = previewBatch.value
   const requestedFactoryId = props.factoryId
   const payload = new FormData()
@@ -1771,6 +1828,14 @@ async function confirmAndSaveOrder() {
   try {
     const result = await customerOrderLedgerApi.importConfirmed(requestedPreview.customer_code, payload)
     if (requestId !== saveRequestSequence || requestedFactoryId !== props.factoryId) return
+    if (props.integratedLedger && draftRevision !== ledgerDraftRevision) {
+      ledgerOutcome.value = 'previous'
+      saveFailureMessage.value = '提交期间核对内容已更改。请在台账核对先前版本的保存结果，再决定是否保存当前内容。'
+      return
+    }
+    ledgerOutcome.value = result.unapplied_count ? 'partial' : 'saved'
+    const sync = result.schedule_sync
+    confirmedOnlineSchedule.value = Boolean(sync?.initialized)
     warehouseUpload = null
     showWarehouseSync(result.warehouse_sync, 'GENERATED')
     if (result.warnings?.length) {
@@ -1780,17 +1845,25 @@ async function confirmAndSaveOrder() {
       ? `已处理匹配订单；${result.unapplied_count} 条取消未应用，未新增订单。请查看提示。`
       : result.reconciled_count > 0
       ? '订单已关联并更新原订单，原走货与版本记录已保留。'
-      : `订单已保存：新增 ${result.created_count} 条，已存在 ${result.existing_count} 条。${result.advisory_count ? `其中 ${result.advisory_count} 条有资料差异或缺项，已保留提醒。` : ""}`)
-    // Keep the source files and preview available for the separate Excel export.
+      : `订单已保存：新增 ${result.created_count} 条，已存在 ${result.existing_count} 条。${result.advisory_count ? `其中 ${result.advisory_count} 条有资料差异或缺项，已保留提醒。` : ""}${sync ? `各客排期新增 ${sync.added} 行，沿用 ${sync.reused} 行。` : ""}`)
+    return ledgerOutcome.value === 'saved'
   } catch (error) {
     if (requestId !== saveRequestSequence || requestedFactoryId !== props.factoryId) return
     // A missing response or gateway failure does not prove the atomic save rolled back.
     const status = isAxiosError(error) ? error.response?.status : undefined
     saveResultUnknown.value = !status || ![400, 401, 403, 404, 409, 413, 422, 429].includes(status)
-    saveFailureMessage.value = getApiErrorMessage(error)
+    const prefix = props.integratedLedger && draftRevision !== ledgerDraftRevision ? '先前版本的保存请求：' : ''
+    saveFailureMessage.value = prefix + getApiErrorMessage(error)
     notify(`${saveResultUnknown.value ? '保存结果待核对' : '订单保存未完成'}：${saveFailureMessage.value}`)
   } finally {
     if (requestId === saveRequestSequence) savingOrder.value = false
+  }
+}
+
+async function saveAndDownload() {
+  if (fileOperationBusy.value || ledgerOutcome.value || saveResultUnknown.value) return
+  if (await confirmAndSaveOrder() && ledgerOutcome.value === 'saved') {
+    await confirmAndGenerateSchedule()
   }
 }
 
@@ -1868,6 +1941,9 @@ watch(receivedDate, (currentDate, previousDate) => {
 })
 
 onBeforeUnmount(() => {
+  parseRequestSequence += 1
+  saveRequestSequence += 1
+  exportRequestSequence += 1
   warehouseSyncSequence += 1
   warehouseSyncController?.abort()
   if (noticeTimer) window.clearTimeout(noticeTimer)
@@ -1948,7 +2024,7 @@ onBeforeUnmount(() => {
                 <span class="flow-card__icon flow-card__icon--green"><GitBranch aria-hidden="true" /></span>
                 <div>
                   <h3>已保存订单与走货台账</h3>
-                  <p>按客户、订单状态和走货状态查看本厂已保存订单；厂区总排期只显示这些公共字段。</p>
+                  <p>{{ integratedLedger ? '在订单台账按客户、走货状态或待补下发资料筛选全厂订单。' : '按客户、订单状态和走货状态查看本厂已保存订单；厂区总排期只显示这些公共字段。' }}</p>
                 </div>
               </div>
               <ol class="flow-steps">
@@ -1958,7 +2034,7 @@ onBeforeUnmount(() => {
                 <li><b>4</b><span>确认分批走货</span></li>
               </ol>
               <button type="button" class="flow-enter" @click="navigate('schedule')">
-                查看厂区总排期 <ArrowRight aria-hidden="true" />
+                {{ integratedLedger ? '查看全厂订单' : '查看厂区总排期' }} <ArrowRight aria-hidden="true" />
               </button>
             </article>
           </div>
@@ -1970,9 +2046,9 @@ onBeforeUnmount(() => {
               </header>
               <div class="quick-action-grid">
                 <button type="button" @click="navigate('import')"><FileUp aria-hidden="true" /><span>导入PO与排期</span></button>
-                <button type="button" @click="navigate('exceptions')"><ListChecks aria-hidden="true" /><span>查看异常提醒</span></button>
+                <button type="button" @click="navigate('exceptions')"><ListChecks aria-hidden="true" /><span>{{ integratedLedger ? '查看待处理订单' : '查看异常提醒' }}</span></button>
                 <button type="button" @click="navigate('ledger')"><Database aria-hidden="true" /><span>查看订单台账</span></button>
-                <button type="button" @click="navigate('schedule')"><GitBranch aria-hidden="true" /><span>查看厂区总排期</span></button>
+                <button v-if="!integratedLedger" type="button" @click="navigate('schedule')"><GitBranch aria-hidden="true" /><span>查看厂区总排期</span></button>
               </div>
             </article>
 
@@ -2053,7 +2129,7 @@ onBeforeUnmount(() => {
           <li :class="{ active: selectedCustomer && !poFiles.length }"><b>2</b><span>选择文件</span></li>
           <li><b>3</b><span>解析与映射</span></li>
           <li><b>4</b><span>预览与确认</span></li>
-          <li><b>5</b><span>输出客户排期</span></li>
+          <li><b>5</b><span>{{ integratedLedger ? '保存或导出' : '输出客户排期' }}</span></li>
         </ol>
 
         <div class="import-layout">
@@ -2088,10 +2164,12 @@ onBeforeUnmount(() => {
                 <div class="upload-card__icon upload-card__icon--green"><Layers3 aria-hidden="true" /></div>
                 <h3>{{ isZuru ? "导入原有ZURU排期（可多选）" : "导入客户现有排期" }}</h3>
                 <p>{{ selectedCustomer ? `目标：${selectedCustomer.templateDescription}；${isZuru ? '最多10份原周排期作参照，原文件不会被修改。' : selectedCustomer.code === 'edu' ? '按货号归组到绿色备料行上方，并同步三张排期与PO订单。' : '仅在“取消单”上方追加，写入可取得的映射字段。'}` : '请先选择客户，再导入河源业务统一排期。' }}</p>
+                <p v-if="isOnlineBuzzBee">选择排期文件后会同步到华兴 BuzzBee「各客排期」。</p>
+                <p v-if="isOnlineBuzzBee && onlineSyncStatus" role="status">{{ onlineSyncStatus }}</p>
                 <strong>{{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</strong>
                 <div v-if="scheduleFile"><button v-for="(file, index) in [scheduleFile, ...additionalSchedules]" :key="index" type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除排期 ${file.name}`" @click="removeImportFile('schedule', index)">移除 {{ file.name }}</button></div>
                 <small>{{ isZuru ? '生成新单汇总和原格式复制页；资料缺失可留空，后续在Excel补填。' : localOnly ? '生成新的排期副本；保存的订单保留在本机台账。' : '解析后自动同步到纸箱仓库；保存订单或生成新排期后自动更新。' }}</small>
-                <button type="button" class="button button--secondary" :disabled="!selectedCustomer || fileOperationBusy" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
+                <button type="button" class="button button--secondary" :disabled="!selectedCustomer || fileOperationBusy || (isOnlineBuzzBee && onlineSyncBusy)" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
                 <input ref="scheduleInput" class="visually-hidden" type="file" :multiple="isZuru" :accept="selectedCustomer?.scheduleAccept || '.xlsx'" @change="handleSelectedFile('schedule', $event)">
               </article>
             </div>
@@ -2201,8 +2279,8 @@ onBeforeUnmount(() => {
             <button v-if="blockingResolutionItems.length" type="button" class="button button--ghost" data-testid="open-field-resolution" @click="resolveBlockedRow">
               查看提醒 / 补录字段
             </button>
-            <button type="button" class="button button--secondary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '保存到订单台账' }}</button>
-            <button type="button" class="button button--primary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndGenerateSchedule"><Download aria-hidden="true" /> {{ fileOperationLabel || '生成客户排期' }}</button>
+            <button v-if="!integratedLedger" type="button" class="button button--secondary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '保存到订单台账' }}</button>
+            <button v-if="!integratedLedger" type="button" class="button button--primary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndGenerateSchedule"><Download aria-hidden="true" /> {{ fileOperationLabel || '生成客户排期' }}</button>
           </div>
         </header>
 
@@ -2214,7 +2292,7 @@ onBeforeUnmount(() => {
         >
           <span class="persistent-parse-alert__icon"><AlertTriangle aria-hidden="true" /></span>
           <div class="persistent-parse-alert__content">
-            <h3>{{ saveResultUnknown ? '保存结果待核对' : '订单保存未完成' }}</h3>
+            <h3>{{ saveResultUnknown || ledgerOutcome === 'previous' ? '保存结果待核对' : '订单保存未完成' }}</h3>
             <p>{{ saveFailureMessage }}</p>
             <p v-if="saveResultUnknown">未收到完整保存结果，订单可能已经保存。请先到订单台账核对本批 PO；确认未保存后，再手动保存，系统不会自动重试。</p>
           </div>
@@ -2235,6 +2313,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="button button--secondary"
+            v-if="!integratedLedger"
             data-testid="retry-schedule-export"
             :disabled="!previewBatch || fileOperationBusy"
             @click="confirmAndGenerateSchedule"
@@ -2258,6 +2337,24 @@ onBeforeUnmount(() => {
             </ul>
           </div>
         </article>
+
+        <section v-if="integratedLedger && previewBatch" class="panel-card preview-receipt" aria-label="本批订单操作">
+          <p role="status" aria-live="polite">
+            <strong>订单台账</strong>
+            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? '有取消未应用' : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : '待保存' }}
+            <span><strong>客户排期 Excel</strong> {{ exportingSchedule ? '生成中' : scheduleGenerated ? '已生成' : exportFailureMessage ? '生成失败' : '未生成' }}</span>
+          </p>
+          <div class="view-heading__actions">
+            <button v-if="!ledgerOutcome && !saveResultUnknown && !scheduleGenerated" type="button" class="button button--primary"
+              :disabled="fileOperationBusy" @click="saveAndDownload">保存并下载排期</button>
+            <button v-if="ledgerOutcome !== 'saved'" type="button" class="button button--secondary"
+              :disabled="fileOperationBusy" @click="confirmAndSaveOrder">确认并保存订单</button>
+            <button v-if="!scheduleGenerated" type="button" class="button button--secondary" :disabled="fileOperationBusy"
+              @click="confirmAndGenerateSchedule">{{ exportFailureMessage ? '重试生成排期' : '仅生成客户排期' }}</button>
+            <button v-else type="button" class="button button--secondary" :disabled="fileOperationBusy" @click="downloadGeneratedSchedule">再次下载排期</button>
+            <button v-if="ledgerOutcome && !saveFailureMessage" type="button" class="button button--ghost" @click="navigate('ledger')">查看订单台账</button>
+          </div>
+        </section>
 
         <CustomerOrderAIReview v-if="previewBatch?.ai_recognition" :preview="previewBatch" />
 
@@ -2350,7 +2447,7 @@ onBeforeUnmount(() => {
           </div>
         </article>
 
-        <ol class="wizard-steps wizard-steps--preview">
+        <ol v-if="!integratedLedger" class="wizard-steps wizard-steps--preview">
           <li class="done"><b>✓</b><span>选择客户</span></li>
           <li class="done"><b>✓</b><span>选择文件</span></li>
           <li class="done"><b>✓</b><span>解析与映射</span></li>
@@ -2359,7 +2456,7 @@ onBeforeUnmount(() => {
         </ol>
 
         <article
-          v-if="previewBatch && !scheduleGenerated"
+          v-if="!integratedLedger && previewBatch && !scheduleGenerated"
           class="preview-next-step"
           data-testid="preview-next-step"
         >
@@ -2511,7 +2608,7 @@ onBeforeUnmount(() => {
               <div><dt>文件名</dt><dd>按本批次生成独立文件 · 不覆盖原排期</dd></div>
             </dl>
           </div>
-          <div class="generated-output-card__actions">
+          <div v-if="!integratedLedger" class="generated-output-card__actions">
             <button type="button" class="button button--ghost" @click="downloadGeneratedSchedule"><Download aria-hidden="true" /> 再次下载排期</button>
             <button type="button" class="button button--primary" @click="navigate('schedule')">下一步：查看厂区总排期 <ArrowRight aria-hidden="true" /></button>
           </div>
@@ -2519,7 +2616,7 @@ onBeforeUnmount(() => {
       </section>
 
       <section v-else-if="activeSection === 'ledger'" key="ledger" class="order-view" data-testid="order-ledger">
-        <CustomerOrderLedger :factory-id="factoryId" :factory-name="factoryName" :local-only="localOnly" :focus-line-id="focusLineId" @close-detail="emit('close-order')" @import="navigate('import')" @feedback="emit('feedback', $event)" />
+        <CustomerOrderLedger :factory-id="factoryId" :factory-name="factoryName" :local-only="localOnly" :integrated-ledger="integratedLedger" :initial-view="initialLedgerView" :focus-line-id="focusLineId" @close-detail="emit('close-order')" @import="navigate('import')" @feedback="emit('feedback', $event)" />
       </section>
 
       <section v-else-if="activeSection === 'exceptions'" key="exceptions" class="order-view" data-testid="order-exceptions">
@@ -4367,6 +4464,11 @@ tbody tr:hover td {
   grid-template-columns: 220px minmax(0, 1fr);
   gap: 12px;
 }
+
+.preview-receipt { display: grid; gap: 12px; }
+.preview-receipt p { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin: 0; }
+.preview-receipt p span { margin-inline-start: 12px; }
+.preview-receipt .view-heading__actions { justify-content: flex-start; flex-wrap: wrap; }
 
 .preview-next-step {
   display: grid;

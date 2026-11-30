@@ -4,7 +4,7 @@ import { readYinhuiSource, selectYinhuiMainSheet, selectYinhuiToolPlan, yinhuiMa
 export { selectYinhuiMainSheet } from './yinhuiSource'
 import { parseP4InternalQuoteArtifact, type P4InternalQuoteArtifact, type P4SectionCode } from './p4Artifact'
 import { extractYinhuiProductImage, type YinhuiProductImage } from './yinhuiTemplate'
-import { isYinhuiIc, splitYinhuiElectronicRow, splitYinhuiLegacyElectronics, yinhuiIcCost } from './yinhuiElectronic'
+import { isYinhuiIc, splitYinhuiElectronicRow, splitYinhuiLegacyElectronics, yinhuiIcCost, yinhuiNamedAssembly } from './yinhuiElectronic'
 import { YINHUI_PROFILES, YINHUI_MATERIAL_PRICES_HKD_KG, YINHUI_MAX_ELECTRONIC_ROWS, YINHUI_MAX_MECHANICAL_ROWS, YINHUI_MAX_PACKAGING_ROWS, yinhuiProfileForModel, type YinhuiProfileId } from './yinhuiProfiles'
 
 export const YINHUI_CUSTOMER_QUOTE_TEMPLATE_URL = '/templates/yinhui-customer-quote-template.bin'
@@ -188,6 +188,7 @@ function addCost(data: YinhuiQuoteData, category: string, description: string, q
   // A priced legacy BOM component, not a Tool Plan operation or an inferred resin price.
   else if (/^(?:吹气|吹氣|吹塑)$/.test(category.trim())) data.plastic.push(line)
   else if (/电子|電子|电池|電池|electronic/i.test(category)) {
+    line.quantity = yinhuiNamedAssembly(description)?.quantity ?? quantity
     data.electronic.push(line)
     if (/电池|電池|battery/i.test(`${category} ${description}`)) { line.isBattery = true; data.battery = [data.battery, line.description].filter(Boolean).join('; ') }
   } else if (/车身贴纸|產品貼紙|产品贴纸|(?:PC|PVC)\s*片|(?:PC|PVC)\s+sheet/i.test(description)) data.mechanical.push(line)
