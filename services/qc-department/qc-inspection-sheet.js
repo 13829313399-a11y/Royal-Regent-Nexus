@@ -43,6 +43,14 @@
   const differs=(d,sent)=>JSON.stringify(savedFields(d))!==JSON.stringify(sent);
   function selectRow(id){model.selectedId=id;root.document.querySelectorAll('.qis-table [data-entry]').forEach(n=>{const selected=n.dataset.entry===id;n.classList.toggle('qis-selected',selected);n.setAttribute('aria-selected',String(model.view==='review'&&model.reviewTab==='approved'&&!canDeleteReview()?selected:model[selectionKey()].has(n.dataset.entry)));});}
   function freezeColumns(host){
+    if(host.classList.contains('qis-pending-summary-wrap')){
+      for(const name of ['--qis-select-width','--qis-customer-width','--qis-frozen-width']) host.style.removeProperty(name);
+      // The summary clamps these identifiers to two lines; keep the full text available on hover.
+      for(const label of host.querySelectorAll('td:is([data-column=poNo],[data-column=productNo]) strong:not([title])')){
+        label.title=label.textContent;
+      }
+      return;
+    }
     const selectCol=host.querySelector('th[data-column=deleteSelect]');
     const selectWidth=selectCol?selectCol.getBoundingClientRect().width:0;
     host.style.setProperty('--qis-select-width',selectWidth+'px');
