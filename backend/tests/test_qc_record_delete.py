@@ -181,6 +181,7 @@ def test_qc_test_seeded_without_default_accounts_across_all_six_factories(monkey
             ctx = read_ui_context(client, base)
             assert ctx["deleteAllowed"] is True
             assert ctx["workflow"]["delete"] is True
+            assert ctx["workflow"]["workbenchDelete"] is True
             assert ctx["user"]["perms"]["records"]["m"] == 1
             assert ctx["user"]["perms"]["review"]["m"] == 1
             assert ctx["user"]["perms"]["import"]["m"] == 1
@@ -226,7 +227,7 @@ def test_upgrade_repairs_missing_binding_and_revokes_old_admin_frame(monkeypatch
             assert qc.password_hash == saved_hash and qc.status == "suspended"
 
 
-def test_ordinary_qc_accounts_have_no_delete_permission_and_get_403(monkeypatch):
+def test_ordinary_qc_accounts_can_delete_only_in_the_workbench(monkeypatch):
     with make_client(monkeypatch) as client:
         install_stateful_upstream(
             monkeypatch,
@@ -240,6 +241,7 @@ def test_ordinary_qc_accounts_have_no_delete_permission_and_get_403(monkeypatch)
             ctx = read_ui_context(client, base)
             assert ctx["deleteAllowed"] is False
             assert ctx["workflow"]["delete"] is False
+            assert ctx["workflow"]["workbenchDelete"] is True
             assert ctx["user"]["perms"]["records"]["m"] == 0
             assert ctx["user"]["perms"]["review"]["m"] == 0
             assert ctx["user"]["perms"]["import"]["m"] == 0
@@ -251,7 +253,6 @@ def test_ordinary_qc_accounts_have_no_delete_permission_and_get_403(monkeypatch)
                 assert ctx["workflow"]["review"] is True
 
             req = {"requestKey": uuid4().hex, "entries": [{"id": "deadbeef" * 4, "revision": 0}], "reason": ""}
-            assert client.post(base + "api/inspection-sheet/entries/delete", json=req).status_code == 403
             assert client.post(base + "api/inspection-sheet/review/delete", json=req).status_code == 403
             assert client.post(base + "api/inspection-sheet/review/approved/delete", json=req).status_code == 403
             assert client.get(base + "api/inspection-summary/history/batches").status_code == 403
@@ -285,6 +286,29 @@ def test_ordinary_qc_accounts_have_no_delete_permission_and_get_403(monkeypatch)
                     base + "api/partners",
                     json={"partners": [{"type": "supplier", "name": "天一"}]},
                 ).status_code == 403
+
+
+@pytest.mark.parametrize("mode", ["legacy", "enforce"])
+@pytest.mark.parametrize("writes", [set(), {"result_write"}, {"order_write"}])
+def test_workbench_delete_requires_both_local_write_grants(monkeypatch, mode, writes):
+    monkeypatch.setenv("AUTHZ_MODE", mode)
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.models.auth import AuthPermission, AuthRolePermission
+        install_stateful_upstream(monkeypatch)
+        login_as(client, "qc_inspector")
+        with SessionLocal() as db:
+            # Restrict the synthetic role to read and the indicated write grants.
+            keep = {"qc_inspection:" + action for action in writes | {"read"}}
+            db.query(AuthRolePermission).filter(
+                AuthRolePermission.role_id == "position_qc_inspector",
+                AuthRolePermission.permission_id.in_(db.query(AuthPermission.id).filter(~AuthPermission.code.in_(keep))),
+            ).delete(synchronize_session=False)
+            db.commit()
+        base = frame_base(client)
+        assert read_ui_context(client, base)["workflow"]["workbenchDelete"] is False
+        request = {"requestKey": uuid4().hex, "entries": [{"id": "a" * 32, "revision": 0}]}
+        assert client.post(base + "api/inspection-sheet/entries/delete", json=request).status_code == 403
 
 
 @pytest.mark.parametrize("mode", ["legacy", "shadow", "enforce"])
@@ -346,7 +370,8 @@ def seed_sales_order():
         return {column.name: getattr(line, column.name) for column in OrderLedgerLine.__table__.columns}
 
 
-def test_workbench_delete_covers_blank_draft_workflow_and_legacy_without_touching_sales_order(monkeypatch):
+@pytest.mark.parametrize("account", ["QC_test", "qc_inspector", "qc_supervisor"])
+def test_workbench_delete_covers_blank_draft_workflow_and_legacy_without_touching_sales_order(monkeypatch, account):
     with make_client(monkeypatch) as client:
         upstream_state = install_stateful_upstream(
             monkeypatch,
@@ -355,12 +380,16 @@ def test_workbench_delete_covers_blank_draft_workflow_and_legacy_without_touchin
         db_module = importlib.import_module("app.db")
         from app.models.customer_order_ledger import OrderLedgerLine
 
-        seed_sales_order()
+        original = seed_sales_order()
 
-        login_qc_test(client)
+        profile = login_qc_test(client) if account == "QC_test" else login_as(client, account)
         base = frame_base(client, "huaxing")
 
         # 1) Create a blank manual workbench draft (result is empty "").
+        if account != "QC_test":
+            assert client.get("/api/qc-department/huakang-a/api/health").status_code == 403
+            cross_factory = base.replace("/huaxing/", "/huakang-a/")
+            assert client.post(cross_factory + "api/inspection-sheet/entries/delete", json={}).status_code == 403
         manual_res = client.post(
             base + "api/inspection-sheet/intake/manual",
             json=manual_row("DRAFT-CUST", "PO-DRAFT-1", "SKU-DRAFT-1"),
@@ -418,8 +447,10 @@ def test_workbench_delete_covers_blank_draft_workflow_and_legacy_without_touchin
         sheet_mod = importlib.import_module("app.services.qc_inspection_sheet")
         wf_mod = importlib.import_module("app.services.qc_workflow")
         with sheet_mod.store() as conn:
-            audit_rows = conn.execute("SELECT action, diff FROM changes WHERE action='delete'").fetchall()
+            audit_rows = conn.execute("SELECT actor, location, diff FROM changes WHERE action='delete'").fetchall()
             assert len(audit_rows) == 3
+            assert all(json.loads(row["actor"])["id"] == profile["id"] and row["location"] == "验货台"
+                       for row in audit_rows)
             assert json.loads(audit_rows[0]["diff"])["reason"] == "清理测试草稿与误推记录"
         with wf_mod.store() as conn:
             assert conn.execute("SELECT count(*) FROM deleted_tasks WHERE factory='huaxing'").fetchone()[0] == 1
@@ -429,6 +460,7 @@ def test_workbench_delete_covers_blank_draft_workflow_and_legacy_without_touchin
         with db_module.SessionLocal() as db:
             persisted = db.get(OrderLedgerLine, "sales-line-delete-test")
             assert persisted is not None and persisted.status == "active"
+            assert {key: getattr(persisted, key) for key in original} == original
             src = wf_mod.sources(db, "huaxing")["items"]
             sales_src = next(item for item in src if item["id"] == "sales-line-delete-test")
             assert sales_src["tasks"] == []
@@ -440,6 +472,45 @@ def test_workbench_delete_covers_blank_draft_workflow_and_legacy_without_touchin
         assert repush.status_code == 200, repush.text
         repushed_entries = client.get(base + "api/inspection-sheet/entries").json()["items"]
         assert any(e["poNo"] == "PO-SALES-1" for e in repushed_entries)
+
+
+@pytest.mark.parametrize("workflow_state", ["pending", "approved"])
+def test_workbench_delete_preserves_independently_reviewed_task(monkeypatch, workflow_state):
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.services import qc_inspection_sheet as sheet, qc_workflow as wf
+        install_stateful_upstream(monkeypatch)
+        seed_sales_order()
+        login_as(client, "qc_inspector")
+        base = frame_base(client) + "api/inspection-sheet/"
+        actor = {"id": "user-qc-inspector", "name": "测试检验员"}
+        supervisor = {"id": "user-qc-supervisor", "name": "测试主管"}
+        with SessionLocal() as db:
+            task = wf.create_tasks(db, "huaxing", {"requestKey": uuid4().hex, "items": [{
+                "sourceId": "sales-line-delete-test", "sourceRevision": 1, "method": "internal",
+                "batch": "第一批", "plannedDate": "2026-11-26", "plannedQuantity": 500,
+            }]}, actor)["items"][0]
+            task_id = task["id"]
+            execution = {**task["execution"], "actualDate": "2026-11-26", "actualQuantity": "500",
+                         "sampleQuantity": "10", "inspector": actor["name"], "result": "PASS"}
+            task = wf.act(db, "huaxing", task_id, "save", {"revision": task["revision"], "execution": execution}, actor)
+            task = wf.add_file("huaxing", task_id, {"revision": task["revision"], "name": "inspection.pdf",
+                               "content": base64.b64encode(b"%PDF-1.4\nSynthetic fixture").decode(), "caption": ""}, actor)
+            row, = client.get(base + "entries").json()["items"]
+            task = wf.act(db, "huaxing", task_id, "submit", {"revision": task["revision"]}, actor)
+            if workflow_state == "approved":
+                wf.act(db, "huaxing", task_id, "approve", {"revision": task["revision"], "reason": ""}, supervisor)
+            expected = wf.detail(db, "huaxing", task_id)
+            projections = wf.projections(db, "huaxing")
+            request = {"requestKey": uuid4().hex, "entries": [{"id": row["id"], "revision": row["revision"]}]}
+            result = client.post(base + "entries/delete", json=request).json()
+            assert result["failed"] == 1 and result["results"][0]["status"] == 409
+            assert "关联任务" in result["results"][0]["message"]
+            assert wf.detail(db, "huaxing", task_id) == expected
+            assert wf.projections(db, "huaxing") == projections
+            assert client.get(base + "entries").json()["items"] == []
+        with sheet.store() as conn:
+            assert conn.execute("SELECT count(*) FROM changes WHERE action='delete'").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("dossier_enabled", [False, True])
@@ -491,13 +562,6 @@ def test_direct_review_delete_preserves_audit_and_withdraws_summary_reports_and_
         ]}).json()
         assert wrong_tab["results"][0]["status"] == 409
 
-        # Pending delete removes PO-REV-1 cleanly without entering summary.
-        del_pending = client.post(
-            base + "api/inspection-sheet/review/delete",
-            json={"requestKey": uuid4().hex, "entries": [{"id": review_items["PO-REV-1"]["id"], "revision": review_items["PO-REV-1"]["revision"]}], "reason": "误提待审"},
-        ).json()
-        assert del_pending["succeeded"] == 1
-
         # Confirm the pushed task (writes into 验货汇总).
         rev2 = review_items["PO-SALES-1"]
         confirm_res = client.post(
@@ -518,6 +582,23 @@ def test_direct_review_delete_preserves_audit_and_withdraws_summary_reports_and_
         summary_rows = client.get(base + "api/inspection-summary/records").json()["items"]
         assert len(summary_rows) == 1 and summary_rows[0]["poNo"] == "PO-SALES-1"
         summary_id = summary_rows[0]["id"]
+
+        for account in ("qc_inspector", "qc_supervisor"):
+            login_as(client, account)
+            staff = frame_base(client)
+            for record in (pending, approved_rev2):
+                result = client.post(staff + "api/inspection-sheet/entries/delete", json={
+                    "requestKey": uuid4().hex, "entries": [{"id": record["id"], "revision": record["revision"]}],
+                }).json()
+                assert result["failed"] == 1 and result["results"][0]["status"] == 409
+        login_qc_test(client)
+        base = frame_base(client)
+        assert report_totals() == [1, 1, 1, 1]
+        del_pending = client.post(base + "api/inspection-sheet/review/delete", json={
+            "requestKey": uuid4().hex, "entries": [{"id": pending["id"], "revision": pending["revision"]}],
+            "reason": "误提待审",
+        }).json()
+        assert del_pending["succeeded"] == 1
 
         # The pending route still rejects approved records.
         wrong_tab = client.post(
@@ -900,7 +981,15 @@ def test_defect_reference_protection_partner_delete_and_mobile_boundary(monkeypa
         del_partner = client.post(base + "api/partners", json={"partners": [{"type": "supplier", "name": "天一"}]})
         assert del_partner.status_code == 200
 
-        # Mobile gateway strictly rejects delete paths (404) even with a valid paired QC_test mobile session.
+
+@pytest.mark.parametrize("account", ["QC_test", "qc_inspector"])
+def test_mobile_pairing_does_not_allow_deletion(monkeypatch, account):
+    with make_client(monkeypatch) as client:
+        install_stateful_upstream(monkeypatch)
+        if account == "QC_test":
+            login_qc_test(client)
+        else:
+            login_as(client, account)
         mobile_mod = importlib.import_module("app.api.qc_mobile")
         monkeypatch.setattr(mobile_mod, "configured_origin", lambda: ("http://127.0.0.1:8000", mobile_mod.urlsplit("http://127.0.0.1:8000")))
         async def _noop(*args, **kwargs):

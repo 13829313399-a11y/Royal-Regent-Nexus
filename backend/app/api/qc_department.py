@@ -129,6 +129,10 @@ def ui_context(user: AuthContext, factory_id: str) -> dict:
     write = allowed("result_write") and allowed("order_write")
     manage, export = allowed("customer_manage"), allowed("report_export")
     record_delete = allowed("record_delete")
+    result_write = has_permission_in_scope(user, "qc_inspection:result_write", factory_id, "qc")
+    workbench_delete = record_delete or (
+        result_write and has_permission_in_scope(user, "qc_inspection:order_write", factory_id, "qc")
+    )
     menus = ["dashboard", "sales-schedule", "records", "review", "inspection-summary", "analysis", "suppliers",
              "daily", "weekly", "monthly", "yearly", "supplier-report", "defectlib", "import"]
     perms = {key: {"v": 1, "e": 0, "a": 0, "m": 0} for key in menus}
@@ -143,7 +147,7 @@ def ui_context(user: AuthContext, factory_id: str) -> dict:
             "deleteAllowed": record_delete,
             "workflow": {"create": allowed("schedule_write") and allowed("order_write"), "edit": allowed("result_write"),
                          "review": allowed("review"),
-                         "reviewReads": has_permission_in_scope(user, "qc_inspection:result_write", factory_id, "qc"),
+                         "reviewReads": result_write, "workbenchDelete": workbench_delete,
                          "export": export, "manual": write, "delete": record_delete},
             "inspector": {"id": user.id, "name": user.display_name or user.username},
             "user": {"username": "nexus:" + user.id, "name": user.display_name or user.username,
@@ -341,7 +345,8 @@ async def gateway(factory_id: str, asset_path: str, request: Request,
     if asset_path.startswith("api/inspection-summary/"):
         return await inspection_summary_request(asset_path.removeprefix("api/inspection-summary/"), request, db, user, factory_id)
     if asset_path.startswith("api/inspection-sheet/"):
-        return await inspection_sheet_request(asset_path.removeprefix("api/inspection-sheet/"), request, db, user, factory_id)
+        return await inspection_sheet_request(asset_path.removeprefix("api/inspection-sheet/"), request, db, user,
+                                              factory_id, desktop_workbench=True)
     if asset_path.startswith("api/schedule-example"):
         raise HTTPException(410,"示例功能已移除")
     if asset_path == "nexus-context.js" and request.method == "GET":
@@ -654,7 +659,7 @@ async def archive_deleted_legacy_records(factory_id, entry_ids=None):
                             [(row['entry_id'], status) for row, status in zip(pending, results)])
 
 
-async def inspection_sheet_request(path, request, db, user, factory_id):
+async def inspection_sheet_request(path, request, db, user, factory_id, *, desktop_workbench=False):
     service = qc_inspection_sheet
     parts = path.split('/')
     actor = {'id': user.id, 'name': user.display_name or user.username}
@@ -689,6 +694,10 @@ async def inspection_sheet_request(path, request, db, user, factory_id):
                         item['reviewRead'] = reads.get(item['id']) == item['revision']
         else:
             result['items']=service.workbench_items(all_items)
+            if desktop_workbench:
+                # Sync can discover a newly linked task after list_tasks took its snapshot.
+                locked_tasks = {task['id'] for task in tasks if task['state'] not in qc_workflow.EDITABLE}
+                result['items'] = [item for item in result['items'] if item.get('workflowId') not in locked_tasks]
         return result
     if request.method in {'GET','HEAD'}:
         if path == 'options' and request.method == 'GET':
@@ -722,7 +731,10 @@ async def inspection_sheet_request(path, request, db, user, factory_id):
     exporting = path in {'print-preview', 'schedule-excel'}
     delete_scope = {'entries/delete': 'workbench', 'review/delete': 'pending',
                     'review/approved/delete': 'approved'}.get(path)
-    if delete_scope:
+    if delete_scope == 'workbench' and not can(user, 'qc_inspection:record_delete', factory_id, 'qc'):
+        _ensure_permission(db, user, 'qc_inspection:order_write', factory_id)
+        _ensure_permission(db, user, 'qc_inspection:result_write', factory_id)
+    elif delete_scope:
         _ensure_permission(db, user, 'qc_inspection:record_delete', factory_id)
     else:
         _ensure_permission(db, user, 'qc_inspection:report_export' if exporting else 'qc_inspection:result_write', factory_id)

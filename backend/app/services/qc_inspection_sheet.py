@@ -1056,6 +1056,12 @@ def delete_batch(factory, scope, body, actor):
                 if scope == 'workbench':
                     if not workbench_items([before]):
                         raise HTTPException(409, '该记录已进入审核中心，请在审核中心处理')
+                    if task_id := before.get('workflowId'):
+                        # The sheet revision does not cover independent workflow approvals.
+                        task = conn.execute('SELECT state FROM qflow.tasks WHERE factory=? AND id=?',
+                                            (factory, task_id)).fetchone()
+                        if task is None or task['state'] not in wf.EDITABLE:
+                            raise HTTPException(409, '关联任务已不在验货台可编辑队列，请刷新后核对')
                 elif scope == 'pending' and (before['reviewState'] != 'pending' or was_approved):
                     raise HTTPException(409, '记录状态已变化，不再属于待审核队列，请刷新后重试')
                 elif scope == 'approved' and not was_approved:

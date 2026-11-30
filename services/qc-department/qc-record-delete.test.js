@@ -25,7 +25,7 @@ const columns = [
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 const copy = (v) => JSON.parse(JSON.stringify(v));
 
-async function createSheetEnv({ deleteAllowed, extraRows = 0, waitForSave, deleteFailure } = {}) {
+async function createSheetEnv({ deleteAllowed, workbenchDelete = deleteAllowed, extraRows = 0, waitForSave, deleteFailure } = {}) {
   const dom = new JSDOM(html, {
     runScripts: 'outside-only',
     url: 'http://localhost/api/qc-department/huaxing/u-test/',
@@ -70,7 +70,7 @@ async function createSheetEnv({ deleteAllowed, extraRows = 0, waitForSave, delet
   w.__QC_NEXUS = {
     exportAllowed: true,
     deleteAllowed,
-    workflow: { edit: true, review: true, manual: true, delete: deleteAllowed },
+    workflow: { edit: true, review: true, manual: true, delete: deleteAllowed, workbenchDelete },
   };
   w.QcReportWorkbook = {
     openReview: () => {},
@@ -123,7 +123,7 @@ async function createSheetEnv({ deleteAllowed, extraRows = 0, waitForSave, delet
   return { dom, w, d, calls };
 }
 
-test('ordinary user sees zero delete UI in workbench and review center', async () => {
+test('user without either delete capability sees zero delete UI in workbench and review center', async () => {
   const env = await createSheetEnv({ deleteAllowed: false });
   try {
     assert.equal(env.d.querySelector('th[data-column="deleteSelect"]'), null);
@@ -223,6 +223,34 @@ test('QC_test can directly delete blank drafts, pending items and approved items
   } finally {
     env.dom.window.close();
   }
+});
+
+test('staff can select blank drafts and delete only on the workbench', async (t) => {
+  const env = await createSheetEnv({ deleteAllowed: false, workbenchDelete: true });
+  t.after(() => env.dom.window.close());
+  const { d, w } = env;
+  const host = d.getElementById('recordsTableWrap');
+  const del = d.getElementById('qis-record-delete');
+  assert.deepEqual([...del.parentNode.children].map(el => el.id),
+    ['qis-record-delete', 'qc-mobile-entry', 'qis-record-batch']);
+  d.querySelector('[data-remark="wb-blank"]').click();
+  assert.ok(del.disabled);
+  dragRows(env, host, [...host.querySelectorAll('[data-entry]')].map(row => row.dataset.entry));
+  assert.ok(d.getElementById('qis-record-delete-all').checked);
+  assert.equal(del.textContent, '删除所选记录（2）');
+  assert.equal(d.getElementById('qis-record-batch').textContent, '提交审核（1）');
+  host.querySelector('[data-delete-check="wb-filled"]').closest('label').click();
+  del.click();
+  d.querySelector('dialog[open] [data-execute]').click();
+  await tick(20);
+  assert.ok(!host.querySelector('[data-entry="wb-blank"]'));
+  for (const tab of ['pending', 'approved']) {
+    await w.QcInspectionSheet.loadReview(tab);
+    assert.equal(d.querySelector('#qis-review-delete, #reviewTableWrap [data-column="deleteSelect"]'), null);
+    assert.equal(d.querySelector('#qis-review-batch')?.parentElement.closest('.qis-has-delete'), null);
+  }
+  assert.deepEqual(env.calls.filter(c => c.url?.endsWith('/delete')).map(c => c.body.entries),
+    [[{ id: 'wb-blank', revision: 1 }]]);
 });
 
 function dragRows(env, host, entries) {
@@ -410,7 +438,7 @@ async function createSummaryEnv({ deleteAllowed }) {
   ];
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
-  w.__QC_NEXUS = { summaryImportAllowed: true, deleteAllowed, workflow: { delete: deleteAllowed } };
+  w.__QC_NEXUS = { summaryImportAllowed: true, deleteAllowed, workflow: { delete: deleteAllowed, workbenchDelete: true } };
   w.showToast = (msg, type) => calls.push({ toast: msg, type });
   w.showPage = (page) => calls.push({ page });
   w.QcInspectionSheet = { loadReview: (tab) => calls.push({ loadReview: tab }) };
@@ -513,7 +541,7 @@ test('app.js isolates user badge pill, defect delete, partner delete, and destru
       company: 'hy-huaxing',
       exportAllowed: true,
       deleteAllowed,
-      workflow: { create: true, edit: true, review: true, export: true, manual: true, delete: deleteAllowed },
+      workflow: { create: true, edit: true, review: true, export: true, manual: true, delete: deleteAllowed, workbenchDelete: true },
       user: {
         username: deleteAllowed ? 'nexus:user-qc-test' : 'nexus:user-supervisor',
         name: deleteAllowed ? 'QC 数据管理员' : '普通主管',
