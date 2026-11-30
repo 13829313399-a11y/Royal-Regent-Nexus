@@ -100,7 +100,7 @@ test('manual pending rows expose their original fields and save only explicitly'
     p.d.querySelector('#qis-review-controls .wb-open').click();await tick();
     const grid=p.d.getElementById('wb-grid').shadowRoot;
     const cell=(id,key)=>grid.querySelector(`[data-review-entry="${id}"] td[data-field="${key}"]`);
-    for(const key of ['date','customer','productNo','poNo','quantity','agency','inspectionExecution.sampleQuantity','inspector']){
+    for(const key of ['date','customer','productNo','poNo','quantity','agency']){
       assert.ok(cell('a',key).classList.contains('writable'),key);
       assert.ok(!cell('b',key).classList.contains('writable'),key);
     }
@@ -128,6 +128,34 @@ test('manual pending rows expose their original fields and save only explicitly'
     await edit('agency','行验');
     assert.equal(cell('a','inspectionExecution.institution'),null);
     assert.equal(p.rows[0].reviewState,'pending');
+  }finally{p.dom.window.close();}
+});
+test('pushed and imported inspections allow double-click corrections without editing order data',async()=>{
+  const p=await page(true);try{
+    p.rows[0].sourceKey='task:fixture';
+    p.rows[1].sourceKey='desk:excel:fixture:1';
+    for(const row of p.rows.slice(0,2))row.inspectionExecution={sampleQuantity:'0',inspector:'原检验员'};
+    await p.w.QcInspectionSheet.loadReview('pending');
+    p.d.querySelector('#qis-review-controls .wb-open').click();await tick();
+    const grid=p.d.getElementById('wb-grid').shadowRoot;
+    for(const id of ['a','b']){
+      const cell=key=>grid.querySelector(`[data-review-entry="${id}"] td[data-field="${key}"]`);
+      for(const key of ['customer','poNo','quantity'])assert.ok(!cell(key).classList.contains('writable'));
+      for(const [field,value] of [['inspectionExecution.sampleQuantity','18'],['inspector','复检员']]){
+        const td=cell(field);
+        td.dispatchEvent(new p.w.MouseEvent('dblclick',{bubbles:true}));
+        const input=td.querySelector('.cell-editor');assert.ok(input,field);
+        input.value=value;input.dispatchEvent(new p.w.Event('input',{bubbles:true}));input.blur();td.click();
+      }
+    }
+    assert.equal(p.calls.filter(c=>c.url.endsWith('/save')).length,0);
+    grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,composed:true,cancelable:true}));
+    await tick();
+    for(const row of p.rows.slice(0,2)){
+      assert.deepEqual(row.inspectionExecution,{sampleQuantity:'18',inspector:'复检员'});
+      assert.equal(row.reviewState,'pending');
+    }
+    for(const call of p.calls.filter(c=>c.url.endsWith('/save')))assert.equal(call.body.manualOrder,undefined);
   }finally{p.dom.window.close();}
 });
 test('a saved method change updates the grid while a different row keeps its conflicting draft',async()=>{
@@ -489,13 +517,13 @@ test('manual responsibility names retain history, save independently, and become
  }finally{p.dom.window.close();}
 });
 
-test('review inherits sample and inspector, saves analysis and leaves source status readonly',async()=>{
+test('pending review inherits editable sample and inspector and only saves changed execution fields',async()=>{
  const p=await page();try{
   p.rows[0].inspectionExecution={sampleQuantity:0,inspector:'历史检验员'};p.rows[0].inspector='历史检验员';await p.w.QcInspectionSheet.loadReview('pending');
   const row=p.d.querySelector('[data-entry=a]');
-  for(const key of ['sampleQuantity','inspector','actualQuantity','reportNo'])assert.equal(row.querySelector('[data-execution-field="'+key+'"]'),null);
-  assert.equal(row.querySelector('[data-column="inspectionExecution.sampleQuantity"]').textContent,'0');
-  assert.match(row.querySelector('[data-column=inspector]').textContent,/历史检验员/);
+  for(const key of ['actualQuantity','reportNo'])assert.equal(row.querySelector('[data-execution-field="'+key+'"]'),null);
+  assert.equal(row.querySelector('[data-execution-field=sampleQuantity]').value,'0');
+  assert.equal(row.querySelector('[data-execution-field=inspector]').value,'历史检验员');
   const input=row.querySelector('[data-execution-field=analysisReason]');input.value='设备参数未校正\n待复核';input.dispatchEvent(new p.w.Event('input'));await p.w.QcInspectionSheet.flush();
   assert.deepEqual(p.calls.find(c=>c.url.endsWith('/save')).body.inspectionExecution,{analysisReason:'设备参数未校正\n待复核'});
   await p.w.QcInspectionSheet.loadReview('pending');assert.equal(p.d.querySelector('[data-execution-field=analysisReason]').value,'设备参数未校正\n待复核');
