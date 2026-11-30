@@ -45,6 +45,7 @@ def orders(client):
 def test_creates_independent_calculated_orders_without_sending_and_replays(monkeypatch):
     with make_client(monkeypatch) as client:
         batch, body = setup(client, monkeypatch)
+        body["lines"][0]["specification"] = "25 20 15"
         result = client.post(URL, json=body)
         assert result.status_code == 201, result.text
         rows = result.json()
@@ -54,8 +55,10 @@ def test_creates_independent_calculated_orders_without_sending_and_replays(monke
         assert [r["customer_due_date"] for r in rows] == ["2026-12-01", "2026-12-02"]
         assert [Decimal(r["lines"][0]["usage_quantity"]) for r in rows] == [6, 12]
         assert [Decimal(r["lines"][0]["required_quantity"]) for r in rows] == [808, 49]
+        assert [r["lines"][0]["specification"] for r in rows] == ["25*20*15", "25*20*15"]
         assert all(r["due_date"] == "2026-11-20" and r["plan_date_manual"] and r["status"] == "CONFIRMED" for r in rows)
         assert all("batch.xlsx" in r["note"] and "正单" in r["note"] for r in rows)
+        assert client.post(URL, params={"verify_only": True}, json=body).json() == rows
         assert client.post(URL, json=body).json() == rows
         assert len(orders(client)) == 2
         changed = deepcopy(body); changed["planned_due_date"] = "2026-11-21"
@@ -72,7 +75,7 @@ def test_creates_independent_calculated_orders_without_sending_and_replays(monke
 
 
 @pytest.mark.parametrize("failure", ["other_item", "bad_packing", "missing_due", "other_factory", "duplicate_source",
-    "manual_quantity", "missing_spec", "missing_supplier", "stale_config"])
+    "manual_quantity", "missing_spec", "invalid_spec", "missing_supplier", "stale_config"])
 def test_invalid_batch_never_creates_partial_orders(monkeypatch, failure):
     with make_client(monkeypatch) as client:
         batch, body = setup(client, monkeypatch,
@@ -83,6 +86,7 @@ def test_invalid_batch_never_creates_partial_orders(monkeypatch, failure):
         elif failure == "duplicate_source": body["sources"][1] = body["sources"][0]
         elif failure == "manual_quantity": body["lines"][0]["required_quantity"] = 5
         elif failure == "missing_spec": body["lines"][0]["specification"] = ""
+        elif failure == "invalid_spec": body["lines"][0]["specification"] = "25*20*0"
         elif failure == "stale_config": body.update(master_config_id="MISSING", master_config_revision=1)
         elif failure == "missing_supplier":
             from app.db import SessionLocal
@@ -93,6 +97,8 @@ def test_invalid_batch_never_creates_partial_orders(monkeypatch, failure):
                 db.commit()
         response = client.post(URL, json=body)
         assert response.status_code in {404, 409, 422}, response.text
+        if failure == "invalid_spec":
+            assert "请按 长*宽*高 填写三组正数" in response.json()["detail"]
         assert orders(client) == []
 
 
@@ -350,6 +356,7 @@ def test_invalid_overrides_and_rules_reject_whole_batch(monkeypatch):
         cases = []
         unknown = override(base, 1, [{"line_no": 1, "manual_quantity": 2}]); unknown["source_row"] = 9999
         cases.append({"order_overrides": [unknown]})
+        cases.append({"order_overrides": [override(base, 1, [{"line_no": 1}])]})
         one = override(base, 1, [{"line_no": 1, "manual_quantity": 2}])
         cases.append({"order_overrides": [one, one]})
         cases.append({"order_overrides": [override(base, 1, [{"line_no": 1}, {"line_no": 1}])]})
@@ -390,5 +397,98 @@ def test_legacy_request_fingerprint_and_null_override_semantics():
     omitted = {**original, "order_overrides": [override(original, 0, [{"line_no": 1}])]}
     explicit = {**original, "order_overrides": [override(original, 0, [{"line_no": 1, "net_weight_kg": None}])]}
     assert request_content(ScheduleBatchCreate.model_validate(omitted)) != request_content(ScheduleBatchCreate.model_validate(explicit))
+    # Before per-order dates, the fingerprint stored exactly this nested paper override.
+    expected = {**legacy_body, "order_overrides": deepcopy(explicit["order_overrides"])}
+    assert request_content(ScheduleBatchCreate.model_validate(explicit)) == expected
+    explicit["order_overrides"][0]["planned_due_date"] = None
+    assert request_content(ScheduleBatchCreate.model_validate(explicit)) == expected
     common_clear = deepcopy(original); common_clear["lines"][0]["gross_weight_kg"] = None
     assert request_content(ScheduleBatchCreate.model_validate(original)) != request_content(ScheduleBatchCreate.model_validate(common_clear))
+
+@pytest.mark.parametrize("with_paper", [False, True])
+def test_effective_dates_and_replay(monkeypatch, with_paper):
+    with make_client(monkeypatch) as client:
+        _, body = setup(client, monkeypatch)
+        change = {**body["sources"][1], "planned_due_date": "2026-12-01"}
+        if with_paper:
+            change["lines"] = [{"line_no": 1, "manual_quantity": 60}]
+        body["order_overrides"] = [change]
+        body["planned_due_date"] = "2026-11-24"
+        response = client.post(URL, json=body)
+        assert response.status_code == 201, response.text
+        first, second = response.json()
+        assert [first["due_date"], second["due_date"]] == ["2026-11-24", "2026-12-01"]
+        assert [first["planned_lead_days"], second["planned_lead_days"]] == [7, 1]
+        assert not first["planned_due_warning"] and second["planned_due_warning"]
+        assert Decimal(second["lines"][0]["required_quantity"]) == (60 if with_paper else 49)
+        assert client.post(URL, json=body).json() == [first, second]
+        change["planned_due_date"] = "2026-12-02"
+        assert client.post(URL, json=body).status_code == 409
+        assert len(orders(client)) == 2
+
+
+def test_early_second_row_rejects_batch_and_allows_corrected_request(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _, body = setup(client, monkeypatch)
+        source = body["sources"][1]
+        change = {**source, "planned_due_date": "2026-11-03"}
+        body["order_overrides"] = [change]
+        response = client.post(URL, json=body)
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert source["source_sheet"] in detail and f'第 {source["source_row"]} 行' in detail
+        assert "早于下单日 2026-11-04" in detail
+        assert orders(client) == []
+        change["planned_due_date"] = "2026-11-04"
+        assert client.post(URL, json=body).status_code == 201
+
+
+def test_zero_lead_allows_same_customer_date_but_flags_late_row(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _, body = setup(client, monkeypatch)
+        from app.db import SessionLocal
+        from app.models.carton_master import CartonMasterRecord
+
+        with SessionLocal() as db:
+            db.add(CartonMasterRecord(id="ZERO", factory_id="huaxing", kind="RULE", identity="qa-zero",
+                                      customer_code="", code="ZERO", status="ACTIVE", revision=1,
+                                      data_json='{"lead_days":0}'))
+            db.commit()
+        body["planned_due_date"] = "2026-12-01"
+        body["order_overrides"] = [{**body["sources"][1], "planned_due_date": "2026-12-03"}]
+        response = client.post(URL, json=body)
+        assert response.status_code == 201, response.text
+        first, second = response.json()
+        assert first["safety_lead_days"] == second["safety_lead_days"] == 0
+        assert first["planned_lead_days"] == 0 and not first["planned_due_warning"]
+        assert second["planned_lead_days"] == -1 and "晚于客户交期" in second["planned_due_warning"]
+
+
+def test_dated_fingerprint_binds_dates_to_sources_independently_of_override_order():
+    from app.schemas.carton_schedule_batch import ScheduleBatchCreate
+    from app.services.carton_schedule_batch import request_content
+    sources = [{"batch_id": "B", "source_sheet": "ITEM", "source_row": i} for i in (2, 3)]
+    body = dict(factory_id="huaxing", request_id="dated-request-1234", sources=sources,
+                planned_due_date="2026-12-01", lines=[_order_payload()["lines"][0]],
+                order_overrides=[{**sources[0], "planned_due_date": "2026-12-03"},
+                                 {**sources[1], "planned_due_date": "2026-12-02"}])
+    original = request_content(ScheduleBatchCreate.model_validate(body))
+    body["order_overrides"].reverse()
+    assert request_content(ScheduleBatchCreate.model_validate(body)) == original
+    body["order_overrides"][0].update(sources[0])
+    body["order_overrides"][1].update(sources[1])
+    assert request_content(ScheduleBatchCreate.model_validate(body)) != original
+
+
+def test_checking_uncommitted_request_retires_it_without_creating_orders(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _, body = setup(client, monkeypatch)
+        for _ in range(2):
+            verified = client.post(URL, params={"verify_only": True}, json=body)
+            assert verified.status_code == 201, verified.text
+            assert verified.json() == []
+        delayed = client.post(URL, json=body)
+        assert delayed.status_code == 409
+        assert orders(client) == []
+        body["request_id"] = uuid4().hex
+        assert len(client.post(URL, json=body).json()) == 2

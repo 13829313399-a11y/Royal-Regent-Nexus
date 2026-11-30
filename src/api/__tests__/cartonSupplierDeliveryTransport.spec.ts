@@ -1,3 +1,4 @@
+import { AxiosError } from 'axios'
 import { afterEach, describe, expect, it } from 'vitest'
 import { http } from '@/lib/http'
 import { cartonSupplierPortalApi, type DeliveryImportPreview } from '../cartonSupplierPortal'
@@ -25,6 +26,7 @@ describe('supplier delivery import transport', () => {
     const selections = [{ factory_id: 'huakang-b', delivery_note_no: '2026100074', registration_mode: 'EXISTING_RECEIPT' as const }]
     http.defaults.adapter = async config => {
       expect(config.url).toBe('/carton-supplier/shipments/import-confirm')
+      expect(config.timeout).toBe(15000)
       expect(config.data).toBeInstanceOf(FormData)
       expect(config.headers.getContentType()).toBe('multipart/form-data')
       const form = config.data as FormData
@@ -36,6 +38,12 @@ describe('supplier delivery import transport', () => {
     await cartonSupplierPortalApi.confirmDeliveryImport(file, {
       filename: file.name, sha256: 'preview-hash', row_count: 1, groups: [],
     }, selections)
+  })
+  it('reports that the result is unknown on a lost save response', async () => {
+    http.defaults.adapter = async () => { throw new AxiosError('connection lost', 'ERR_NETWORK') }
+    await expect(cartonSupplierPortalApi.confirmDeliveryImport(file, {
+      filename: file.name, sha256: 'preview-hash', row_count: 1, groups: [],
+    }, [{ factory_id: 'huakang-a', delivery_note_no: 'RETRY-A' }])).rejects.toThrow('本次保存结果待核对')
   })
 })
 

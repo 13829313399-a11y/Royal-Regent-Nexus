@@ -148,10 +148,16 @@ def test_master_reuses_formula_without_order_manual_override_and_split_uses_boxe
         assert config['data']['lines'][1]['usage_quantity'] is None
         # Manual card quantities are allocated explicitly; normal boxes still follow packing.
         body = {'factory_id': 'huaxing', 'request_id': uuid4().hex, 'expected_revision': order['revision'], 'reason': '核对按箱配套拆单',
-            'targets': [{'contract_no': 'SPLIT-CARD', 'customer_po': 'NEW-CARD', 'product_quantity': 600,
-                'lines': [{'order_line_id': line['id'], 'pending_quantity': q, 'stock': []} for line, q in zip(order['lines'], [50, 155])]}]}
-        response = client.post(BASE + '/orders/' + order['order_no'] + '/splits', json=body)
+            'targets': [{'contract_no': 'SPLIT-CARD', 'customer_po': 'NEW-CARD', 'product_quantity': 600, 'due_date': '2026-08-12',
+                'lines': [{'order_line_id': line['id'], 'quantity': q} for line, q in zip(order['lines'], [50, 155])]}]}
+        response = client.post(BASE + '/orders/' + order['order_no'] + '/independent-splits', json=body)
         assert response.status_code == 201, response.text
+        orders = client.get(BASE + '/orders', params={'factory_id': 'huaxing'}).json()['items']
+        assert len(orders) == 2
+        for part in orders:
+            assert Decimal(part['product_order_quantity']) == 600
+            assert [Decimal(line['required_quantity']) for line in part['lines']] == [50, 155]
+            assert Decimal(part['lines'][1]['quantity_rule']['manual_quantity']) == 155
 
 
 def test_additive_migration_keeps_all_old_quantities():

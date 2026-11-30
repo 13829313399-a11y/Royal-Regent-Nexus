@@ -51,7 +51,7 @@ def states(db, factory, ids=None):
         elif event.event_type == ASSOCIATED:
             state['associations'] = data['targets']
             state['special_orders'] = [dict(x, confirmed=False, attachment_id='') for x in data['targets']
-                if x['order_kind'] != 'REGULAR']
+                if x['order_kind'] != 'REGULAR' and not x.get('main_order')]
             state.setdefault('_decided', set()).update(data.get('resolved_pending_ids', []))
     for state in result.values():
         state.pop('_revision', None)
@@ -67,7 +67,10 @@ def current(db, asset):
 
 def ensure_customer(db, user, order):
     from app.services.carton_special_requests import ensure_customer_operation
-    if order.customer_code: ensure_customer_operation(db, user, order.factory_id, order.customer_code)
+    if getattr(order, "order_kind", "REGULAR") != "REGULAR":
+        from app.services.carton_procurement import ensure_order_resources
+        ensure_order_resources(db, user, order)
+    elif order.customer_code: ensure_customer_operation(db, user, order.factory_id, order.customer_code)
 
 
 def related_orders(db, asset, seen=None):
@@ -136,6 +139,9 @@ def filter_internal(db, user, values, *, target_read=False):
 
 
 def ensure_asset_access(db, user, asset, *, write=False):
+    if write and not asset.owner_department:
+        from app.services.carton_asset_context import legacy_write_access
+        legacy_write_access(user, asset)
     if asset.recognition_source == 'materials_folder':
         raise HTTPException(404, '请通过所属订单资料夹查看或处理此版本')
     from app.services import carton_asset_access as ownership
@@ -331,7 +337,6 @@ def confirm(db, user, factory, identifier, binding_id, payload):
 
 def binding_targets(db, user, factory, external=False):
     from app.services import carton_supplier_portal as portal
-    from app.services import carton_special_requests as special
     if external:
         portal.supplier_access(db, user, factory, 'carton_supplier:edit')
         _, _, eligible = portal._supplier_mark_orders(db, user, factory)
@@ -341,22 +346,13 @@ def binding_targets(db, user, factory, external=False):
         if eligible is not None and o.id not in eligible: continue
         if external:
             issued = eligible[o.id]
-            result.append(dict(order_id=o.id, order_kind='REGULAR', contract_no=issued['contract_no'],
+            result.append(dict(order_id=o.id, order_kind=assets.target_kind(o), contract_no=issued['contract_no'],
                 customer_name=issued['customer_name'], item_no=issued['item_no'], revision=o.revision,
                 issue_id=issued['issue_id'], lines=[]))
             continue
         try: ensure_customer(db, user, o)
         except HTTPException: continue
         issue = portal.latest_issue(db, o)
-        result.append(dict(order_id=o.id, order_kind='REGULAR', order_no=o.order_no, contract_no=o.contract_no,
+        result.append(dict(order_id=o.id, order_kind=assets.target_kind(o), order_no=o.order_no, contract_no=o.contract_no,
             customer_name=o.customer_name, item_no=o.item_no, revision=o.revision, issue_id=issue.id if issue else '', lines=[]))
-    from app.models.carton_special_requests import SpecialRequest
-    for row in db.scalars(select(SpecialRequest).where(SpecialRequest.factory_id == factory, SpecialRequest.status != 'CANCELLED')):
-        try: special.access(db, user, factory, row.id, external=external)
-        except HTTPException: continue
-        if db.scalar(select(special.SpecialVersion.id).where(special.SpecialVersion.request_id == row.id,
-                special.SpecialVersion.action == 'DELETED').limit(1)): continue
-        result.append(dict(order_id=row.id, order_kind='SAMPLE' if row.kind == 'SAMPLE' else 'MISC', order_no=row.request_no, contract_no='',
-            customer_name=row.customer_name, item_no='', revision=row.revision, issue_id=row.current_version_id, ordered_at=row.created_at,
-            lines=[dict(id=line.id, label=f'{line.packaging_type} · {line.item_no}') for line in special.lines(db, row)]))
     return result

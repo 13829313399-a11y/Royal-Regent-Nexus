@@ -25,10 +25,14 @@ RESULT_SECONDS = 1800
 MAX_RESULT_BYTES = 32 * 1024 * 1024
 MAX_JOBS = 8
 OPERATIONS = {"parse", "combined_export", "sheets", "master_parse", "demand_parse", "order_import_read", "issue_photo"}
-_slot = BoundedSemaphore(1)
+_slots = {name: BoundedSemaphore(1) for name in ("import", "export")}
 _registry_lock = Lock()
 _jobs = {}
-LOCK_PATH = Path(tempfile.gettempdir()) / "rr-carton-file-job.lock"
+LOCK_ROOT = Path(tempfile.gettempdir())
+
+
+def _lane(operation):
+    return "export" if operation == "combined_export" else "import"
 
 
 @dataclass
@@ -72,7 +76,8 @@ def _compute(folder, operation, args):
     photo = operation == "issue_photo"
     budget = Budget(deadline=time.monotonic() + (45 if photo else JOB_SECONDS))
     code = _run_worker([sys.executable, "-m", "app.workers.carton_file_job",
-        str(source), str(result), str(budget.deadline), str(LOCK_PATH), str(2 if photo else 1)], budget)
+        str(source), str(result), str(budget.deadline),
+        str(LOCK_ROOT / f"rr-carton-file-{_lane(operation)}.lock"), str(2 if photo else 1)], budget)
     if not result.is_file() or result.stat().st_size > MAX_RESULT_BYTES:
         raise HTTPException(422, "纸箱文件超出处理资源限制，请拆分后重试；未保存导入批次。")
     with result.open("rb") as stream:
@@ -84,13 +89,14 @@ def _compute(folder, operation, args):
 
 def run_file_job(operation, *args):
     """Compatibility endpoints also isolate computation; caller is a sync route."""
-    if not _slot.acquire(blocking=False):
+    slot = _slots[_lane(operation)]
+    if not slot.acquire(blocking=False):
         raise HTTPException(429, "已有纸箱文件正在处理，请稍后重试，勿重复提交。")
     try:
         with tempfile.TemporaryDirectory(prefix="rr-carton-file-") as folder:
             return _compute(Path(folder), operation, args)
     finally:
-        _slot.release()
+        slot.release()
 
 
 def _expire(identifier):
@@ -110,6 +116,7 @@ def _expire(identifier):
 
 
 def start_job(owner, factory, operation, args, metadata):
+    slot = _slots[_lane(operation)]
     fingerprint = hashlib.sha256(pickle.dumps((operation, args, metadata), protocol=5)).hexdigest()
     with _registry_lock:
         # Claimed/failed results must not occupy the bounded work capacity.
@@ -126,14 +133,14 @@ def start_job(owner, factory, operation, args, metadata):
         for job in _jobs.values():
             if (job.owner, job.factory, job.fingerprint) == (owner, factory, fingerprint) and job.status in {"PROCESSING", "READY"}:
                 return job_status(job)
-        if len(_jobs) >= MAX_JOBS or not _slot.acquire(blocking=False):
+        if len(_jobs) >= MAX_JOBS or not slot.acquire(blocking=False):
             raise HTTPException(429, "已有纸箱文件任务待处理或待领取，请领取结果或稍后重试。")
         try:
             job = Job(uuid4().hex, owner, factory, operation, fingerprint,
                 tempfile.TemporaryDirectory(prefix="rr-carton-job-"), metadata)
             _jobs[job.id] = job
         except BaseException:
-            _slot.release()
+            slot.release()
             raise
 
     def work():
@@ -145,7 +152,7 @@ def start_job(owner, factory, operation, args, metadata):
         except Exception:
             job.error, job.status = "文件处理失败，请核对文件或联系管理员；未保存导入批次。", "FAILED"
         finally:
-            _slot.release()
+            slot.release()
             timer = Timer(RESULT_SECONDS, _expire, (job.id,)); timer.daemon = True; timer.start()
 
     try:
@@ -154,7 +161,7 @@ def start_job(owner, factory, operation, args, metadata):
         with _registry_lock:
             _jobs.pop(job.id, None)
         job.folder.cleanup()
-        _slot.release()
+        slot.release()
         raise
     return job_status(job)
 

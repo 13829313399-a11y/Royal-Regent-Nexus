@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import CartonPrintSplitInfo from '@/components/CartonPrintSplitInfo.vue'
+import CartonSpecialOrderActions from '@/components/CartonSpecialOrderActions.vue'
 import CartonOrderOperations from '@/components/CartonOrderOperations.vue'
 import CartonRecordSource from '@/features/carton-procurement/CartonRecordSource.vue'
 import { cartonSelection, isCartonInventoryIdentity } from '@/features/carton-procurement/assistantContext'
@@ -20,28 +21,29 @@ import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
 import CartonOrderPaperEditor from '@/components/CartonOrderPaperEditor.vue'
 import CartonScheduleBatchDialog from '@/components/CartonScheduleBatchDialog.vue'
 import CartonPaperWeightFields from '@/components/CartonPaperWeightFields.vue'
-import { batchSourceError, matchesScheduleBatchSearch, sameScheduleItem, pendingScheduleBatches, readScheduleBatchDraft, scheduleBatchDraftVersion, type ScheduleBatchPreview } from '@/features/carton-procurement/scheduleBatch'
+import type { ScheduleBatchResult } from '@/api/cartonScheduleBatch'
+import { batchSourceError, matchesScheduleBatchSearch, scheduleBatchGroupKey, pendingScheduleBatches, readScheduleBatchDraft, clearScheduleBatchDraft, scheduleBatchDraftKey, scheduleSourceKey, scheduleBatchDraftVersion, type ScheduleBatchPreview } from '@/features/carton-procurement/scheduleBatch'
 import CartonOrderLedgerRow, { type LedgerOrderPresentation } from '@/components/CartonOrderLedgerRow.vue'
 import CartonOrderEditorForm from '@/components/CartonOrderEditorForm.vue'
 import CartonOrderActionDialog from '@/components/CartonOrderActionDialog.vue'
+import CartonReasonQuickPicks from '@/components/CartonReasonQuickPicks.vue'
+import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
 import CartonOrderStockFields from '@/components/CartonOrderStockFields.vue'
 import CartonFilterBar from '@/components/CartonFilterBar.vue'
 import CartonSourceLinks from '@/components/CartonSourceLinks.vue'
 import { sourceDeliveryRoute, type CartonSourceRequest } from '@/features/carton-procurement/sourceLinks'
 import { cartonUnifiedDeliveriesApi } from '@/api/cartonUnifiedDeliveries'
 import CartonSpecialRequests from '@/components/CartonSpecialRequests.vue'
-import CartonSpecialOrderActions from '@/components/CartonSpecialOrderActions.vue'
 import CartonOrderAdjustmentForm from '@/components/CartonOrderAdjustmentForm.vue'
 import CartonSpecialStockActionDialog from '@/components/CartonSpecialStockActionDialog.vue'
 import type { SpecialStockAction } from '@/api/cartonSpecialStockActions'
-import { isSpecialAdjustmentAction, specialAdjustmentCopy, type SpecialOrderAction } from '@/features/carton-procurement/specialOrderActions'
 import { cartonSpecialRequestsApi, type UnifiedOrderEntry, type SpecialRequest } from '@/api/cartonSpecialRequests'
 import { cartonDimensionParts, formatCartonSpecification, UNORDERED_CUSTOMER_CODE } from '@/lib/cartonDimensions'
 import { paperStandard, showPaperWeightInputs } from '@/features/carton-procurement/paperCatalog'
 import CartonQuantityRuleInput from '@/components/CartonQuantityRuleInput.vue'
 import { paperDemands, reusableQuantityRule, referencesAfterRemoval, quantityRuleLabel } from '@/features/carton-procurement/paperQuantity'
 
-import CartonMarkAssetLibrary from '@/components/CartonMarkAssetLibrary.vue'
+import { mainDocument, type CartonDocumentContext } from '@/api/cartonQuickAssets'
 import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
 import { canQuickAsset } from '@/features/carton-procurement/quickAssets'
 import { useScheduleMarks } from '@/features/carton-procurement/useScheduleMarks'
@@ -71,7 +73,7 @@ import type { PriceCorrectionBlocker } from '@/api/cartonPriceCorrections'
 import { useMoneyPreference } from '@/features/carton-procurement/moneyPreference'
 import { estimateMoney, moneyLabel, unitCostLabel, moneyTotals, type InventoryMoney } from '@/lib/cartonInventoryMoney'
 import { formatBusinessDate } from '@/lib/dateTime'
-import { scheduleOrderReminder, type ScheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
+import { compactScheduleResult, scheduleOrderReminder, type ScheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
 import { scheduleMarkChanges, effectiveSchedulePo, scheduleCustomerPo, scheduleLinkedPoMatches, scheduleDemandSnapshot, scheduleMarkState, scheduleQuantityCandidates, scheduleQuantityMatchBasis } from '@/features/carton-procurement/scheduleDemand'
 import { buildBusinessOrderAlerts, type BusinessOrderAlert, type BusinessOrderAlertKind } from '@/features/carton-procurement/businessAlerts'
 import { orderDraftKey, orderDraftFormFingerprint, readOrderDraft, writeOrderDraft, removeOrderDraft, type OrderDraftContext, type OrderDraftForm, type OrderDraftMaterial } from '@/features/carton-procurement/orderDraft'
@@ -80,6 +82,7 @@ import { useDimensionPreference } from '@/features/carton-procurement/dimensionP
 import CartonMaterialCorrectionDialog from '@/components/CartonMaterialCorrectionDialog.vue'
 import CartonOrderMergeDialog from '@/components/CartonOrderMergeDialog.vue'
 import { orderSubmissionFor, type OrderSubmission } from '@/features/carton-procurement/orderSubmission'
+import { cartonBoxSpecificationError, invalidCartonBoxSpecification, normalizeCartonOrderSpecification } from '@/lib/cartonDimensionPaste'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { isSupplierOrderSource, type SupplierOrderSource } from '@/features/carton-procurement/supplierOrderSource'
 import { useCartonMovementHistory } from '@/features/carton-procurement/useCartonMovementHistory'
@@ -91,6 +94,7 @@ import { cartonCustomerResponsibilitiesApi, emptyResponsibilities } from '@/api/
 import CartonMasterOrderAssist from '@/components/CartonMasterOrderAssist.vue'
 import CartonNumberRuleHint from '@/components/CartonNumberRuleHint.vue'
 import CartonMasterLookup from '@/components/CartonMasterLookup.vue'
+import CartonScheduleCustomerFilter from '@/components/CartonScheduleCustomerFilter.vue'
 import CartonCustomerPicker from '@/components/CartonCustomerPicker.vue'
 import { cartonMasterApi, emptyMaster, masterDueRules, masterPaperOptions, type MasterRecord } from '@/api/cartonMaster'
 
@@ -148,7 +152,6 @@ import DateRangeFilter from '@/components/DateRangeFilter.vue'
 import CartonStocktakeWorkspace from '@/components/CartonStocktakeWorkspace.vue'
 import CartonExceptionDeliverySource from '@/components/CartonExceptionDeliverySource.vue'
 import { exceptionGuide } from '@/features/carton-procurement/exceptionGuide'
-import CartonOrderReceiptDialog from '@/components/CartonOrderReceiptDialog.vue'
 import CartonOrderBatchActionDialog from '@/components/CartonOrderBatchActionDialog.vue'
 import CartonSelectionSummary from '@/components/CartonSelectionSummary.vue'
 import CartonInventoryProgress from '@/components/CartonInventoryProgress.vue'
@@ -187,7 +190,6 @@ import {
   cartonClosings as cartonClosingDemo,
   cartonCustomers,
   cartonExceptions,
-  cartonOrders,
   inventoryMovements as inventoryMovementDemo,
   receiptSeed,
   weeklyChecks,
@@ -294,17 +296,16 @@ const scheduleMarkReason = ref('')
 const scheduleMarkBusy = ref('')
 let scheduleMarkGeneration = 0
 const selectedScheduleRowIds = ref<string[]>([])
-const scheduleItemGroupKey = ref('')
+const schedulePickerOpen = ref(false)
+const draftChoice = ref<{ rows: WeeklyCheckRow[]; raw: string | null } | null>(null)
+const draftChoiceError = ref('')
 const scheduleItemSearch = ref('')
-const scheduleGroupSearch = ref('')
-const scheduleGroupStatus = ref<'ALL' | 'ELIGIBLE' | 'BLOCKED' | 'SELECTED'>('ALL')
-const scheduleGroupPage = ref(1)
-const scheduleGroupScroller = ref<HTMLElement | null>(null)
-const scheduleSelectionMode = ref<'MARK' | 'CREATE'>('MARK')
+const replaceScheduleGroup = ref('')
+const scheduleAnchorId = ref('')
 const scheduleBatchOpen = ref(false)
 const scheduleBatchSelection = ref<ScheduleBatchPreview[]>([])
 const scheduleBatchButton = ref<HTMLButtonElement | null>(null)
-const scheduleCreateModeInput = ref<HTMLInputElement | null>(null)
+let scheduleBatchOpener: HTMLElement | null = null
 const payablesSearch = ref('')
 const monthlySearch = ref('')
 const monthlyPeriod = ref(businessTodayIso().slice(0, 7))
@@ -312,8 +313,7 @@ const monthlyCurrency = ref('CNY')
 const monthlyReturnSource = ref<{ id: string; refundId?: string } | null>(null)
 const closingView = ref(route.query.closing_view === 'inventory' ? 'INVENTORY' : route.query.closing_view === 'returns' ? 'RETURNS' : route.query.closing_view === 'payables' ? 'PAYABLES' : 'OVERVIEW')
 const closingNavigation = [
-  { label: '日常核对', tabs: [{ id: 'OVERVIEW', label: '本月对账' }, { id: 'RETURNS', label: '退货签收与退款' }] },
-  { label: '资金与库存记录', tabs: [{ id: 'PAYABLES', label: '应付与付款' }, { id: 'INVENTORY', label: '库存月结记录' }] },
+  { id: 'OVERVIEW', label: '本月对账' }, { id: 'RETURNS', label: '退货核对' },
 ] as const
 watch(() => route.query.closing_view, value => { closingView.value = value === 'inventory' ? 'INVENTORY' : value === 'returns' ? 'RETURNS' : value === 'payables' ? 'PAYABLES' : 'OVERVIEW' })
 function selectClosingView(value: 'OVERVIEW' | 'RETURNS' | 'PAYABLES' | 'INVENTORY') {
@@ -325,15 +325,20 @@ const exceptionStatusFilter = ref('OPEN'), exceptionTypeFilter = ref('ALL')
 const exceptionOwner = ref(''), exceptionSort = ref('DEFAULT')
 const exceptionOwners = computed(() => [...new Set(localExceptions.map(row => row.owner))].sort((a, b) => a.localeCompare(b, 'zh-CN')))
 function clearOrderFilters() {
+  orderSort.value = 'DUE_ASC'
+  orderPage.value = 1
   selectedCustomer.value = '全部客户'; globalSearch.value = ''; unifiedKind.value = 'ALL'; orderStatusFilter.value = 'ALL'; orderDueFilter.value = 'ALL'; collaborationFilter.value = 'ALL'
   orderDateRange.value = { start: undefined, end: undefined }
 }
 function clearMovementFilters() {
+  movementPage.value = 1
   selectedCustomer.value = '全部客户'; globalSearch.value = ''; inventoryMovementFilter.value = 'ALL'
   inventoryMovementDateRange.value = { start: undefined, end: undefined }
 }
 function clearWeeklyFilters() {
-  scheduleCustomer.value = '全部客户'; scheduleSectionFilter.value = 'ALL'
+  schedulePage.value = 1
+  scheduleSort.value = 'WORK_PRIORITY'
+  selectScheduleCustomer('全部客户'); scheduleSectionFilter.value = 'ALL'
   scheduleOrderTypeFilter.value = 'ALL'
   scheduleOrderFilter.value = 'ALL'; scheduleChangeFilter.value = 'ALL'; scheduleDateField.value = 'CUSTOMER_DUE'
   scheduleDateFrom.value = ''; scheduleDateTo.value = ''
@@ -375,7 +380,8 @@ const headerSearchPlaceholder = computed(() => activeTab.value === 'inventory' &
   : activeTab.value === 'closing' && closingView.value === 'RETURNS' ? '搜索退货客户 / 合同 / 货号 / 退货单...'
   : activeTab.value === 'closing' && closingView.value === 'PAYABLES' ? '搜索往来凭证 / 摘要 / 依据...'
   : '搜索合同 / PO / 货号 / 单据...')
-const actionMessage = ref('正在读取纸箱采购台账…')
+const initialReadMessage = '正在读取纸箱采购台账…'
+const actionMessage = ref(initialReadMessage)
 const actionNoticeMessage = ref('')
 const actionNoticeTone = ref<'error' | 'warning' | 'success'>('error')
 function reportActionFailure(message: string, tone: 'error' | 'warning' = 'error') {
@@ -384,9 +390,31 @@ function reportActionFailure(message: string, tone: 'error' | 'warning' = 'error
   actionNoticeMessage.value = message
 }
 function clearActionNotice() { actionNoticeMessage.value = '' }
-const apiConnected = ref(false)
+const ledgerConnected = ref(false)
+const browserOnline = ref(navigator.onLine)
+const apiConnected = computed({
+  get: () => browserOnline.value && ledgerConnected.value,
+  set: (connected: boolean) => { ledgerConnected.value = connected },
+})
+function updateNetworkStatus() {
+  browserOnline.value = navigator.onLine
+  ledgerConnected.value = false
+  if (browserOnline.value) void loadBackendData(selectedFactoryId.value, { supersede: true })
+}
+window.addEventListener('offline', updateNetworkStatus)
+window.addEventListener('online', updateNetworkStatus)
+onBeforeUnmount(() => {
+  window.removeEventListener('offline', updateNetworkStatus)
+  window.removeEventListener('online', updateNetworkStatus)
+})
 const pageReadErrors = ref<Record<string, string>>({})
 const backendLoading = ref(false)
+const connectionBadge = computed(() => {
+  if (backendLoading.value) return { text: '正在读取', tone: 'bg-slate-100 text-slate-700 ring-slate-200' }
+  if (!apiConnected.value) return { text: '未连接 · 只读预览', tone: 'bg-amber-50 text-amber-700 ring-amber-200' }
+  if (Object.keys(pageReadErrors.value).length) return { text: '部分资料待重试', tone: 'bg-amber-50 text-amber-700 ring-amber-200' }
+  return { text: '正式台账', tone: 'bg-emerald-50 text-emerald-700 ring-emerald-200' }
+})
 const pendingSupplierReminders = ref<PendingSupplierShipment[]>([])
 const supplierReminderTotal = ref(0)
 const workCenter = useWorkCenterStore()
@@ -440,8 +468,6 @@ const downloadingPurchaseOrderIssueId = ref('')
 const selectedOrderNos = ref<string[]>([])
 const selectedSpecialOrderIds = ref<string[]>([])
 const selectedSpecialCache = ref<SpecialRequest[]>([])
-const specialReceiptId = ref('')
-const specialReceiptOpen = ref(false)
 const orderStockActionTarget = ref<{ id: string; requestNo: string; action: SpecialStockAction; regularOrder?: boolean } | null>(null)
 const unifiedBatchOpen = ref(false)
 const batchAppendOpen = ref(false), demandImportOpen = ref(false), downloadingDemandTemplate = ref(false)
@@ -509,13 +535,13 @@ const orderDateRange = shallowRef<DateRange>({ start: undefined, end: undefined 
 const orderSort = ref<'DUE_ASC' | 'DUE_DESC' | 'ORDER_DESC'>('DUE_ASC')
 const secondaryOrderFilters = computed(() => [
   collaborationFilter.value !== 'ALL' ? `接单：${collaborationOptions.find(option => option.id === collaborationFilter.value)?.label}` : '',
-  orderDueFilter.value !== 'ALL' ? `交期：${({ OVERDUE: '已逾期', TODAY: '今日', DUE_SOON: '未来 3 天', UPCOMING: '后续' } as Record<string, string>)[orderDueFilter.value]}` : '',
-  orderDateRange.value.start ? `下单：${orderDateRange.value.start} 至 ${orderDateRange.value.end || '未选结束日期'}` : '',
+  orderDateRange.value.start || orderDateRange.value.end ? `下单：${orderDateRange.value.start || '未选开始日期'} 至 ${orderDateRange.value.end || '未选结束日期'}` : '',
   orderSort.value !== 'DUE_ASC' ? `排序：${orderSort.value === 'DUE_DESC' ? '交期由远到近' : '下单日期最新'}` : '',
 ].filter(Boolean))
 const orderPage = ref(1)
 const orderPageSize = 50
 const orderTotal = ref(0)
+const upcomingOrderCount = ref<number | null>(null)
 const orderStatistics = ref({ overdue: 0, today: 0, dueSoon: 0, pending: 0 })
 const orderPageNumbers = ref<string[]>([])
 const orderPageCount = computed(() => Math.max(1, Math.ceil(orderTotal.value / orderPageSize)))
@@ -678,24 +704,42 @@ let customerEditGeneration = 0
 const savingCustomer = ref(false)
 const editingCustomerId = ref('')
 const receiptFeedbackMessage = ref('')
-const receiptFeedbackTone = ref<'error' | 'success'>('error')
+const receiptFeedbackTone = ref<'error' | 'warning'>('error')
 const manualDeliveryNoteInput = ref<HTMLInputElement | null>(null)
 const manualDeliveryDateInput = ref<HTMLInputElement | null>(null)
 const manualAcceptanceDateInput = ref<HTMLInputElement | null>(null)
 const receiptEntryMode = ref<'IMPORT' | 'MANUAL' | 'UNORDERED'>('MANUAL')
 const receiptPage = ref<'PENDING' | 'SUPPLIER' | 'HISTORY'>(route.query.receipt_page === 'pending' ? 'PENDING' : route.query.receipt_page === 'history' ? 'HISTORY' : 'SUPPLIER')
+const receiptHistoryStartsPending = ref(false)
+const receiptNavigation = ref<HTMLElement | null>(null)
 watch(() => route.query.receipt_page, page => { receiptPage.value = page === 'pending' ? 'PENDING' : page === 'history' ? 'HISTORY' : 'SUPPLIER' })
 const quickAssetRefresh = ref(0)
 const canReadMarks = computed(() => ['pmc-warehouse', 'carton', 'qa', 'qc'].some(d => authStore.can('carton_mark:read', selectedFactoryId.value, d)))
 const canReadQuickAssets = computed(() => (['pmc-warehouse', 'carton'] as const).some(d => canQuickAsset(authStore, selectedFactoryId.value, d, 'read')))
 const canReadAnyMarks = computed(() => canReadMarks.value || canReadQuickAssets.value)
-async function openReceiptPage(page: typeof receiptPage.value) {
+async function openReceiptPage(page: typeof receiptPage.value, blockedOrderNos: string[] = []) {
   if (!canLeaveCarton()) return
+  const previousSearch = globalSearch.value, previousCustomer = selectedCustomer.value
+  const previousPendingFilter = receiptHistoryStartsPending.value
+  receiptHistoryStartsPending.value = blockedOrderNos.length > 0
+  if (receiptHistoryStartsPending.value) {
+    globalSearch.value = blockedOrderNos.length === 1 ? blockedOrderNos[0]! : ''
+    selectedCustomer.value = '全部客户'
+  }
   const failure = await router.replace({ query: { ...route.query, receipt_page: page === 'SUPPLIER' ? 'supplier' : page === 'HISTORY' ? 'history' : 'pending', shipment: undefined, shipment_ids: undefined } })
-  if (failure) return
+  if (failure) {
+    globalSearch.value = previousSearch; selectedCustomer.value = previousCustomer
+    receiptHistoryStartsPending.value = previousPendingFilter
+    return
+  }
   receiptPage.value = page
   closeReceiptDetails()
+  if (blockedOrderNos.length) {
+    await nextTick()
+    receiptNavigation.value?.querySelector<HTMLButtonElement>('[aria-current="page"]')?.focus()
+  }
 }
+watch(receiptPage, page => { if (page !== 'HISTORY') receiptHistoryStartsPending.value = false })
 const receiptOrderSort = ref<'DUE_ASC' | 'DUE_DESC' | 'DEFAULT'>('DUE_ASC')
 const showReceiptDialog = ref(false)
 const receiptDialogTrigger = ref<HTMLButtonElement | null>(null)
@@ -718,6 +762,7 @@ const importingWeekly = ref(false)
 const businessAlertStatusFilter = ref<'ACTIONABLE' | 'ALL'>('ACTIONABLE')
 const businessAlertKindFilter = ref<'ALL' | 'ACTIONABLE' | 'TIMING' | 'REDUCTION' | 'MISSING_ORDER' | 'NEW_ORDER' | 'QUANTITY_INCREASE' | 'QUANTITY_DECREASE' | 'SCHEDULE_CANCELLED' | 'CANCELLED_AFTER_ORDER'>('ACTIONABLE')
 type WeeklyCheckMode = 'ORDER_GAP' | 'INSPECTION_REMINDER' | 'HISTORY'
+const scheduleRulesOpen = ref(false)
 const weeklyCheckMode = ref<WeeklyCheckMode>('ORDER_GAP')
 const inspectionFileInput = ref<HTMLInputElement | null>(null)
 const selectedInspectionFileName = ref('')
@@ -742,7 +787,7 @@ const scheduleHistoryLoading = ref(false), scheduleHistoryError = ref('')
 const importDetailLoading = ref(false), importDetailError = ref('')
 const activeWeeklyBatch = ref<CartonImportBatchResponse | null>(null)
 const activeInspectionBatch = ref<CartonImportBatchResponse | null>(null)
-const scheduleMarkPreview = ref<{ contract: string; assetIds: string[] } | null>(null)
+const scheduleMarkPreview = ref<{ contract: string; context: CartonDocumentContext } | null>(null)
 let scheduleHistorySequence = 0, importDetailSequence = 0
 async function viewImportResult(batch: CartonImportBatchResponse) {
   const token = ++importDetailSequence, factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
@@ -936,7 +981,7 @@ function applyMaster(row: MasterRecord) {
   })))
   chosenMaster.value = row
 }
-function orderFromMaster(row: MasterRecord) { if (prepareOrderFromSource()) { showOrderModal.value = true; applyMaster(row) } }
+function orderFromMaster(row: MasterRecord) { if (apiConnected.value && prepareOrderFromSource()) { showOrderModal.value = true; applyMaster(row) } }
 const outboundKind = ref('USAGE')
 const inventoryReturnDate = ref('')
 const outboundKinds = [{ id: 'USAGE', label: '正常领用／发货' }, { id: 'RETURN', label: '退供应商' }, { id: 'LOSS', label: '损耗／报损' }, { id: 'LOAN', label: '借出' }, { id: 'OTHER', label: '其他用途' }]
@@ -959,12 +1004,19 @@ function supplierAcceptanceTone(orderNo: string) {
   return 'bg-slate-50 text-slate-500 ring-slate-200'
 }
 
+function supplierAcceptanceShortLabel(orderNo: string) {
+  const label = supplierAcceptance(orderNo)?.label || '接单状态待同步'
+  if (label === '未下单已取消，无需通知供应商') return '未下单已取消'
+  if (label === '取消通知待供应商确认') return '取消待确认'
+  return label
+}
+
 function supplierAcceptanceDescription(orderNo: string) {
   const acceptance = supplierAcceptance(orderNo)
   if (!acceptance) return '接单状态待同步，请刷新订单台账。'
   if (acceptance.status === 'PENDING_CHANGE') return '订单已变更；生成变更采购单后，需要供应商重新确认。'
   if (acceptance.status === 'NOT_ISSUED') return '发送给供应商后，供应商可以确认接单。'
-  if (acceptance.status === 'CANCELLED') return '订单已取消。'
+  if (acceptance.status === 'CANCELLED') return acceptance.label || '订单已取消。'
   const parts = [acceptance.document_no, `已接单 ${acceptance.accepted_line_count}/${acceptance.total_line_count} 项纸品`]
   if (acceptance.accepted_at) {
     const acceptedAt = new Date(acceptance.accepted_at)
@@ -1087,10 +1139,7 @@ let historyItemSearchTimer: ReturnType<typeof setTimeout> | null = null
 let historyItemSearchGeneration = 0
 let skipHistoryItemSearchFor = ''
 const resolutionNotes = reactive<Record<string, string>>({})
-const localOrders = reactive<CartonOrderRow[]>(cartonOrders.map((row) => ({
-  ...row,
-  materials: row.materials.map((material) => ({ ...material })),
-})))
+const localOrders = reactive<CartonOrderRow[]>([])
 type InventoryMovementViewRow = InventoryMovementRow & {
   isReversed?: boolean
   sourceType?: string
@@ -1125,24 +1174,8 @@ interface InventoryBalanceRow {
   date: string
 }
 
-const localInventoryBalances = reactive<InventoryBalanceRow[]>(inventoryMovementDemo.map((row) => ({
-  id: `${row.customer}|${row.poNumber}|${row.itemNo}|${row.packagingType}|${row.paperQuality}|${row.specification}`,
-  customer: row.customer,
-  poNumber: row.poNumber,
-  itemNo: row.itemNo,
-  packagingType: row.packagingType,
-  paperQuality: row.paperQuality,
-  specification: row.specification,
-  unit: '',
-  orderLineId: null,
-  latestMovementId: row.id,
-  latestDocumentNo: row.documentNo,
-  inboundDate: row.movementType === '入库' ? row.date : '',
-  locationRevision: 0,
-  balance: row.balance,
-  location: row.location,
-  date: row.date,
-})))
+const localInventoryBalances = reactive<InventoryBalanceRow[]>([])
+const inventoryReadPending = computed(() => backendLoading.value && !localInventoryBalances.length && !pageReadErrors.value['实时库存'])
 const localClosings = reactive(cartonClosingDemo.map((row) => ({ ...row })))
 const localWeeklyChecks = reactive<WeeklyCheckRow[]>(weeklyChecks.map((row) => ({ ...row })))
 const localInspectionChecks = reactive<InspectionReminderRow[]>([])
@@ -1266,6 +1299,8 @@ const mobileIssuePositions = computed(() => localInventoryBalances.map(row => ({
   ...row, customerPo: customerPoForLine(row.orderLineId || ''),
 })))
 const orderForm = reactive<OrderDraftForm>({
+  requesterName: '',
+  workshopId: '',
   customerPo: '',
   quantityBasis: 'CALCULATED' as 'CALCULATED' | 'EXPLICIT',
   customerCode: '',
@@ -1375,36 +1410,41 @@ watch([selectedFactoryId, () => authStore.currentUser?.id, () => authStore.autho
   newOrderEntryOpen.value = false; orderImportMenuOpen.value = false; orderImportKind.value = ''
 })
 function openOrderImport(kind: 'HISTORY' | 'DEMAND' | 'REGULAR') {
+  if (!apiConnected.value) return
   orderImportMenuOpen.value = false
   if (kind !== 'HISTORY') newImportMode.value = kind === 'REGULAR' ? 'REGULAR' : 'SPECIAL'
   orderImportKind.value = kind
 }
 function startNewOrder(kind: 'PURCHASE' | 'SAMPLE' | 'WORKSHOP_MISC') {
+  if (!apiConnected.value) return
   newOrderEntryOpen.value = false
   newOrderKind.value = kind
   createUnifiedOrder()
 }
-const specialEditorMode = ref<'' | 'editor' | 'append' | 'reduce' | 'date'>('')
-const specialDialogBusy = ref(false)
 const specialDetailId = ref(typeof route.query.special_request === 'string' ? route.query.special_request : '')
-const specialCreate = ref(false)
 const specialPreviewRequest = ref<SpecialRequest | null>(null)
-const specialInitialAction = ref<SpecialOrderAction>()
-const specialDialogTitle = computed(() => specialCreate.value ? '新建订单'
-  : isSpecialAdjustmentAction(specialInitialAction.value) ? specialAdjustmentCopy[specialInitialAction.value].title
-    : specialInitialAction.value === 'edit' ? '修改订单' : specialInitialAction.value === 'copy' ? '复制并新建订单'
-      : '订单明细')
-const specialOpenSequence = ref(0)
-const specialDialogOpen = computed({ get: () => specialCreate.value || Boolean(specialDetailId.value), set: value => { if (!value) { specialInitialAction.value = undefined; specialCreate.value = false; specialDetailId.value = ''; void router.replace({ query: { ...route.query, special_request: undefined, order_kind: undefined } }) } } })
-watch(specialDialogOpen, open => {
-  if (!open) { specialEditorMode.value = ''; specialDialogBusy.value = false }
-}, { flush: 'sync' })
-watch(() => route.query.special_request, id => { specialInitialAction.value = undefined; specialOpenSequence.value++; specialDetailId.value = typeof id === 'string' ? id : '' })
-watch([selectedFactoryId, () => authStore.currentUser?.id, () => authStore.authorizationVersion], () => { unifiedEntries.value = []; pendingSpecialOrders.value = []; specialCreate.value = false; specialDetailId.value = ''; canCreateSpecial.value = false; clearUnifiedSelection(); specialReceiptOpen.value = false; unifiedBatchOpen.value = false }, { flush: 'sync' })
+const specialDialogOpen = computed({
+  get: () => Boolean(specialDetailId.value),
+  set: open => {
+    if (open) return
+    specialDetailId.value = ''
+    void router.replace({ query: { ...route.query, special_request: undefined, order_kind: undefined } })
+  },
+})
+watch(() => route.query.special_request, id => { specialDetailId.value = typeof id === 'string' ? id : '' })
+watch([selectedFactoryId, () => authStore.currentUser?.id, () => authStore.authorizationVersion], () => { unifiedEntries.value = []; pendingSpecialOrders.value = []; specialDetailId.value = ''; canCreateSpecial.value = false; clearUnifiedSelection(); unifiedBatchOpen.value = false }, { flush: 'sync' })
+const editorKind = ref<'REGULAR' | 'SAMPLE' | 'WORKSHOP_MISC'>('REGULAR')
+const specialEditor = computed(() => editorKind.value !== 'REGULAR')
+const orderEditorKinds = computed(() => [
+  ...(canIssuePurchaseOrders.value ? [{ value: 'REGULAR', label: '正单' }] : []),
+  ...(canCreateSpecial.value ? [{ value: 'SAMPLE', label: '样板单' }, { value: 'WORKSHOP_MISC', label: '杂单' }] : []),
+])
+const orderEditorKindLocked = computed(() => Boolean(editingOrderNo.value || scheduleOrderSource.value || supplierOrderSource.value || savingOrder.value || pendingOrderSubmission.value))
+const orderCreateLabel = computed(() => ({ REGULAR: '创建正单', SAMPLE: '创建样板单', WORKSHOP_MISC: '创建杂单' }[editorKind.value]))
 function createUnifiedOrder() {
-  if (newOrderKind.value === 'PURCHASE' && !specialOnlyAccess.value) { openOrderModal(); return }
-  if (!canCreateSpecial.value) return
-  specialDetailId.value = ''; specialCreate.value = true
+  const kind = newOrderKind.value
+  if (kind === 'PURCHASE' ? !canIssuePurchaseOrders.value : !canCreateSpecial.value) return
+  openOrderModal(kind === 'PURCHASE' ? 'REGULAR' : kind)
 }
 const specialKindLabels: Record<string, string> = { SAMPLE: '样板', WORKSHOP_MISC: '杂单', SUPPLIER_GIFT: '历史赠送' }
 const specialStatusLabels: Record<string, string> = { SUBMITTED: '待确认锁定', SENT: '已确认锁定', QUOTED: '已确认锁定', READY: '已确认锁定', PARTIALLY_RECEIVED: '部分收料', COMPLETED: '已完成', CANCELLED: '已取消' }
@@ -1419,37 +1459,14 @@ function specialDueReminder(row: SpecialRequest) {
   return orderDueReminder({ status: specialStatusLabels[row.status] || row.status, dueDate: row.required_date })
 }
 function previewSpecialDetails(row: SpecialRequest) {
-  if (orderDetailPinned.value || specialDialogOpen.value || specialReceiptOpen.value || unifiedBatchOpen.value) return
+  if (orderDetailPinned.value || specialDialogOpen.value || unifiedBatchOpen.value) return
   orderDetailNo.value = ''; specialPreviewRequest.value = row
 }
 function closeSpecialDetailsPreview(id: string) { if (specialPreviewRequest.value?.id === id) specialPreviewRequest.value = null }
-function openSpecialDetails(row: SpecialRequest, action?: SpecialOrderAction) {
-  if (!action && row.factory_id === selectedFactoryId.value && !row.deleted) selectAssistantCarton(`${row.kind}:${row.id}`, row.request_no)
+function openSpecialDetails(row: SpecialRequest) {
+  if (row.factory_id !== selectedFactoryId.value) return
+  selectAssistantCarton(`${row.kind}:${row.id}`, row.request_no)
   specialPreviewRequest.value = null
-  specialReceiptOpen.value = false
-  if (action === 'return-stock' || action === 'replenish' || action === 'undo-replenish') {
-    const operation = { 'return-stock': { action: 'RETURN', permission: 'can_return_stock' }, replenish: { action: 'REPLENISH', permission: 'can_replenish' }, 'undo-replenish': { action: 'UNDO', permission: 'can_undo_replenish' } } as const
-    const target = operation[action]
-    if (!apiConnected.value || row.factory_id !== selectedFactoryId.value || row.deleted || row.permissions[target.permission] !== true) return
-    specialDialogOpen.value = false
-    orderStockActionTarget.value = { id: row.id, requestNo: row.request_no, action: target.action }
-    return
-  }
-  if (action === 'receive') {
-    specialDialogOpen.value = false
-    manualReceiptOrderNos.value = []; manualReceiptSpecialIds.value = [row.id]
-    pendingSpecialOrders.value = [...pendingSpecialOrders.value.filter(value => value.id !== row.id), row]
-    receiptLines.splice(0); currentReceipt.value = null
-    void openManualReceipt()
-    return
-  }
-  if (action === 'confirm' || action === 'cancel' || action === 'delete') {
-    specialDialogOpen.value = false
-    openUnifiedBatch(action === 'confirm' ? 'CONFIRM' : action === 'cancel' ? 'CANCEL' : 'DELETE', [{ kind: row.kind, special: row }]); return
-  }
-  specialInitialAction.value = action
-  specialOpenSequence.value++
-  specialCreate.value = false
   specialDetailId.value = row.id
 }
 function orderStockActionChanged() {
@@ -1457,23 +1474,8 @@ function orderStockActionChanged() {
   void refreshAfterSavedAction('订单与库存资料已更新。')
   void loadSupplierReminders()
 }
-async function openSpecialDelivery(deliveryNoteNo: string) {
-  const factory = selectedFactoryId.value, viewer = specialViewerKey.value
-  try {
-    const result = await cartonUnifiedDeliveriesApi.list(factory)
-    if (factory !== selectedFactoryId.value || viewer !== specialViewerKey.value) return
-    const group = result.items.find(row => row.delivery_note_no === deliveryNoteNo)
-    if (!group) { reportActionFailure('未找到当前权限内的原送货单，请刷新后核实。'); return }
-    globalSearch.value = ''
-    await router.replace(sourceDeliveryRoute(factory, group.id))
-  } catch (cause) { if (factory === selectedFactoryId.value && viewer === specialViewerKey.value) reportActionFailure(getApiErrorMessage(cause)); return }
-  specialReceiptOpen.value = false
-  specialDialogOpen.value = false
-  receiptPage.value = 'SUPPLIER'
-}
 function openMarkLibrary() {
   if (!canReadMarks.value) return
-  specialReceiptOpen.value = false
   showReceiptDialog.value = false
   markSearch.value = ''
   void router.replace({ query: { factory: selectedFactoryId.value, tab: 'carton-marks' } })
@@ -1489,6 +1491,13 @@ const savedScheduleDraft = computed(() => {
   void scheduleBatchDraftVersion.value
   try { return readScheduleBatchDraft(window.localStorage, batchIdentityKey.value, selectedFactoryId.value) } catch { return null }
 })
+const scheduleNeedsVerification = computed(() => pendingScheduleCreate.value || !!savedScheduleDraft.value?.attempt)
+function syncBatchStorage(event: StorageEvent) {
+  if (event.key === null || event.key === scheduleBatchDraftKey(batchIdentityKey.value, selectedFactoryId.value))
+    scheduleBatchDraftVersion.value++
+}
+window.addEventListener('storage', syncBatchStorage)
+onBeforeUnmount(() => window.removeEventListener('storage', syncBatchStorage))
 const pendingNewImport = computed(() => newImportMode.value === 'REGULAR' ? pendingRegularImport.value : pendingDemandImport.value)
 watch([selectedFactoryId, specialViewerKey], () => { batchAppendOpen.value = false; demandImportOpen.value = false; demandImportFile.value = null }, { flush: 'sync' })
 function chooseDemandFile() {
@@ -1563,10 +1572,10 @@ async function navigatePriceBlocker(blocker: PriceCorrectionBlocker, currency: s
   if (factory === selectedFactoryId.value && viewer === specialViewerKey.value) priceCorrectionOpen.value = false
 }
 watch([selectedFactoryId, specialViewerKey], () => { priceCorrectionOpen.value = false; priceCorrectionLineId.value = '' }, { flush: 'sync' })
-watch(() => route.query.price_correction, value => { if (typeof value === 'string' && value) openPriceCorrection(value === 'workspace' ? '' : value) }, { immediate: true })
+watch(() => route.query.receipt_line_id || route.query.price_correction, value => { if (typeof value === 'string' && value) openPriceCorrection(value === 'workspace' ? '' : value) }, { immediate: true })
 watch([selectedFactoryId, specialViewerKey, () => route.query.tab, receiptPage, customerViewScope], () => { specialPreviewRequest.value = null }, { flush: 'sync' })
 watch(unifiedEntries, entries => { if (specialPreviewRequest.value && activeTab.value === 'orders') specialPreviewRequest.value = entries.find(entry => entry.special?.id === specialPreviewRequest.value?.id)?.special || null })
-watch(specialViewerKey, () => { clearUnifiedSelection(); unifiedEntries.value = []; pendingSpecialOrders.value = []; specialReceiptOpen.value = false; unifiedBatchOpen.value = false; unifiedBatchEntries.value = []; specialCreate.value = false; specialDetailId.value = '' }, { flush: 'sync' })
+watch(specialViewerKey, () => { clearUnifiedSelection(); unifiedEntries.value = []; pendingSpecialOrders.value = []; unifiedBatchOpen.value = false; unifiedBatchEntries.value = []; specialDetailId.value = '' }, { flush: 'sync' })
 const canWriteCartonInventory = computed(() =>
   authStore.can('carton_procurement:inventory_write', selectedFactoryId.value, 'carton')
   || authStore.can('carton_procurement:inventory_write', selectedFactoryId.value, 'pmc-warehouse'),
@@ -1595,7 +1604,7 @@ const canManageClosingPrices = computed(() =>
 )
 const currentOrderDraftContext = computed<OrderDraftContext | null>(() => {
   const user = authStore.currentUser
-  return user?.id ? { userId: user.id, employmentEpoch: user.identity?.employment_epoch ?? 1, factoryId: selectedFactoryId.value } : null
+  return user?.id ? { userId: user.id, employmentEpoch: user.identity?.employment_epoch ?? 1, factoryId: selectedFactoryId.value, orderKind: editorKind.value } : null
 })
 let activeOrderDraftContext = currentOrderDraftContext.value
 const { reference: moneyReference } = useMoneyPreference(currentOrderDraftContext)
@@ -1608,7 +1617,7 @@ const orderDraftStorageError = ref('')
 const orderDraftNotice = ref('')
 const hasStoredOrderDraft = ref(false)
 const orderDraftCustomerQuery = ref('')
-let pendingOrderSubmission: OrderSubmission | null = null
+const pendingOrderSubmission = ref<OrderSubmission | null>(null)
 const pricingTarget = ref<Pick<CartonPricingIssue, 'movement_id' | 'document_no' | 'item_no' | 'packaging_type' | 'currency' | 'unit'> | null>(null)
 const pricingAmount = ref('')
 const pricingZeroConfirmed = ref(false)
@@ -1698,6 +1707,34 @@ const purchaseOrderDialogRecord = computed(() =>
 const orderDetailRecord = computed(() =>
   orderRecords.value.find((order) => order.order_no === orderDetailNo.value) ?? null,
 )
+const supplementCode = ref('')
+const supplementContract = ref('')
+const supplementItem = ref('')
+const supplementReason = ref('')
+const supplementBusy = ref(false)
+watch(() => [orderDetailRecord.value?.id, selectedFactoryId.value, authStore.authorizationVersion], () => {
+  supplementCode.value = ''
+  supplementContract.value = ''
+  supplementItem.value = ''
+  supplementReason.value = ''
+})
+const detailMissingValue = computed(() => orderDetailRecord.value?.order_kind && orderDetailRecord.value.order_kind !== 'REGULAR' ? '未填写' : '未记录')
+const canSaveSupplement = computed(() => !!(supplementCode.value || supplementContract.value.trim() || supplementItem.value.trim())
+  && (!supplementCode.value || responsibleForCustomer(supplementCode.value)) && supplementReason.value.trim().length >= 4)
+async function saveOrderSupplement() {
+  const order = orderDetailRecord.value
+  if (!order || !canIssuePurchaseOrders.value || !apiConnected.value || supplementBusy.value
+    || !canSaveSupplement.value) return
+  supplementBusy.value = true
+  try {
+    const factory = selectedFactoryId.value
+    await cartonProcurementApi.supplementOrder(order, { customer_code: supplementCode.value, contract_no: supplementContract.value.trim(),
+      item_no: supplementItem.value.trim() }, supplementReason.value.trim())
+    await refreshAfterSavedAction('已保存补录资料。', factory)
+  } catch (cause) { reportActionFailure(getApiErrorMessage(cause)) }
+  finally { supplementBusy.value = false }
+}
+
 const orderDetailRow = computed(() =>
   localOrders.find((order) => order.id === orderDetailNo.value) ?? null,
 )
@@ -1737,7 +1774,7 @@ const paperQualitySuggestions = computed(() => masterPaperOptions(masterWorkspac
 const specificationSuggestions = computed(() => masterPaperOptions(masterWorkspace.value.records, 'specification', masterWorkspace.value.paper_history))
 
 const activeTab = computed<CartonTab>(() => {
-  const routeTab = route.query.tab
+  const routeTab = route.query.tab ?? (route.query.closing_view === 'payables' ? 'closing' : undefined)
   if (routeTab === 'carton-marks' && !canReadAnyMarks.value) return 'orders'
   if (specialOnlyAccess.value) return routeTab === 'carton-marks' ? 'carton-marks' : 'orders'
   return typeof routeTab === 'string' && validTabs.has(routeTab as CartonTab)
@@ -1752,6 +1789,7 @@ phoneMedia?.addEventListener('change', updatePhoneWidth)
 onBeforeUnmount(() => phoneMedia?.removeEventListener('change', updatePhoneWidth))
 const mobileWorkspace = computed(() => {
   if (!canReadRegularCarton.value || (!canReviewSupplierDeliveries.value && !canWriteCartonInventory.value)) return ''
+  if (activeTab.value === 'closing' && route.query.closing_view === 'payables') return ''
   if (route.query.view !== 'mobile') {
     return phoneWidth.value && route.query.view !== 'desktop' && !route.query.tab && !route.query.carton_record && !route.query.special_request ? 'home' : ''
   }
@@ -1780,9 +1818,9 @@ const scheduleMarks = useScheduleMarks(() => ({ factory: selectedFactoryId.value
 }))
 watch([selectedFactoryId, selectedWeeklyBatchId, specialViewerKey, customerViewScope, activeTab, weeklyCheckMode,
   () => canReadAnyMarks.value], () => { scheduleMarkPreview.value = null }, { flush: 'sync' })
-watch([selectedFactoryId, selectedWeeklyBatchId, specialViewerKey, customerViewScope, activeTab, scheduleSelectionMode, canIssuePurchaseOrders], () => {
-  selectedScheduleRowIds.value = []; scheduleItemGroupKey.value = ''; scheduleBatchOpen.value = false; scheduleBatchSelection.value = []
-  scheduleItemSearch.value = ''; scheduleGroupSearch.value = ''; scheduleGroupStatus.value = 'ALL'
+watch([selectedFactoryId, selectedWeeklyBatchId, specialViewerKey, customerViewScope, activeTab, canIssuePurchaseOrders], () => {
+  draftChoice.value = null; selectedScheduleRowIds.value = []; schedulePickerOpen.value = false; replaceScheduleGroup.value = ''; scheduleBatchOpen.value = false; scheduleBatchSelection.value = []
+  scheduleItemSearch.value = ''
 }, { flush: 'sync' })
 function scheduleMarkLabel(row: WeeklyCheckRow) {
   if (!canReadAnyMarks.value) return '箱唛：无查看权限'
@@ -1802,7 +1840,9 @@ function scheduleMarkTone(row: WeeklyCheckRow) {
 }
 function openScheduleMarks(row: WeeklyCheckRow) {
   const current = scheduleMarks.find(row)
-  if (canReadAnyMarks.value && current?.status === 'UPLOADED') scheduleMarkPreview.value = { contract: row.reference, assetIds: current.asset_ids }
+  if (canReadAnyMarks.value && current && current.status !== 'RESTRICTED' && current.source_fingerprint)
+    scheduleMarkPreview.value = { contract: row.reference, context: { source: 'SCHEDULE', kind: 'SCHEDULE', id: selectedWeeklyBatchId.value,
+      sheet: current.source_sheet, row: current.source_row, fingerprint: current.source_fingerprint } }
 }
 
 const activeModule = computed<CartonTab>(() => ['weekly-check', 'business-alerts', 'carton-marks'].includes(activeTab.value) ? 'orders'
@@ -1892,7 +1932,7 @@ const selectedOrders = computed(() => orderRecords.value.filter((order) =>
 ))
 const selectedSpecialOrders = computed(() => [...new Map([...selectedSpecialCache.value, ...unifiedEntries.value.flatMap(entry => entry.special ? [entry.special] : [])].map(row => [row.id, row])).values()].filter(row => selectedSpecialOrderIds.value.includes(row.id)))
 const selectedUnifiedEntries = computed<UnifiedOrderEntry[]>(() => [
-  ...selectedOrders.value.map(order => ({ kind: 'PURCHASE' as const, order })),
+  ...selectedOrders.value.map(order => ({ kind: mainLedgerKind(order), order })),
   ...selectedSpecialOrders.value.map(special => ({ kind: special.kind, special })),
 ])
 const unifiedSelectionCount = computed(() => selectedOrderNos.value.length + selectedSpecialOrderIds.value.length)
@@ -1901,7 +1941,7 @@ const batchAppendSelection = computed(() => selectedUnifiedEntries.value.map(ent
 const canBatchAppend = computed(() => apiConnected.value && canIssuePurchaseOrders.value && (pendingAppend.value || (selectionComplete.value && unifiedSelectionCount.value > 0 && unifiedSelectionCount.value <= 100
   && selectedUnifiedEntries.value.every(entry => entry.order ? canAppendOrder(entry.order.order_no) : entry.special?.kind !== 'SUPPLIER_GIFT' && entry.special?.permissions.can_append))))
 const selectedUnifiedSummary = computed(() => selectedUnifiedEntries.value.map(entry => ({
-  id: entry.order ? `PURCHASE:${entry.order.order_no}` : `SPECIAL:${entry.special!.id}`,
+  id: entry.order ? `${mainLedgerKind(entry.order)}:${entry.order.order_no}` : `SPECIAL:${entry.special!.id}`,
   label: entry.order ? `${entry.order.customer_name} · ${entry.order.contract_no} · ${entry.order.item_no}` : `${specialKindLabels[entry.kind]} · ${entry.special!.request_no} · ${entry.special!.customer_name || '未关联客户'}`,
 })))
 const visibleUnifiedIds = computed(() => displayedUnifiedEntries.value.map(entry => entry.order ? `PURCHASE:${entry.order.id}` : `SPECIAL:${entry.special!.id}`))
@@ -1964,7 +2004,7 @@ function ledgerRow(entry: LedgerEntry): LedgerOrderPresentation {
     return { orderNo: row.request_no, orderDate: row.created_at?.slice(0, 10) || '', kind: specialKindLabels[row.kind] || row.kind, customer: row.customer_name || '未关联客户', identity: row.request_no, item: row.lines.map(line => line.item_no).filter(Boolean).join('、') || '未填写', papers: row.lines.map(line => ({ label: line.packaging_type, quantity: Number(line.quantity), unit: line.unit })), quantity: specialQuantity(row), received: specialQuantity(row, true), remaining: specialRemaining(row), progress: specialProgress(row), dates: [{ label: '需', value: row.required_date }], status: specialStatusLabel(row), tone: toneClass(orderTone(['SENT', 'QUOTED', 'READY'].includes(row.status) ? 'PENDING_SUPPLIER' : row.status)), due: reminder.label, dueTone }
   }
   const row = entry.order!
-  const base: LedgerOrderPresentation = { orderNo: row.id, orderDate: row.orderDate, kind: '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
+  const base: LedgerOrderPresentation = { orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
   const split = splitLedgerByOrder.value.get(row.id)
   if (!split?.valid || !split.children.length) return { ...base, quantityNote: split?.errors[0] }
   const active = split.children.some(child => child.status === 'ACTIVE')
@@ -2043,6 +2083,7 @@ const filteredWeeklyChecks = computed(() => localWeeklyChecks.filter((row) =>
     row.itemNo,
     row.productName,
     scheduleAssessment(row).result,
+    scheduleAssessment(row).displayResult,
     row.procurementState ?? '',
     row.businessCustomer ?? '',
   ]),
@@ -2066,74 +2107,148 @@ const visibleWeeklyChecks = computed(() => filteredWeeklyChecks.value.filter(row
   return !a ? (!b ? 0 : 1) : !b ? -1 : a.localeCompare(b) * (scheduleSort.value === 'DATE_DESC' ? -1 : 1)
 }))
 const selectedScheduleRows = computed(() => localWeeklyChecks.filter(row => selectedScheduleRowIds.value.includes(row.id)))
-type ScheduleGroupRow = { row: WeeklyCheckRow; blockedReason: string }
-const scheduleItemGroups = computed(() => {
-  const groups = new Map<string, { key: string; item: string; customer: string; code: string; rows: ScheduleGroupRow[]; eligible: number }>()
-  for (const row of localWeeklyChecks) {
-    const source = scheduleBatchSource(row)
-    if (!source || !source.customer_code || (scheduleCustomer.value !== '全部客户' && source.customer_code !== scheduleCustomer.value)) continue
-    const key = JSON.stringify([source.customer_code, (source.item_no || '').normalize('NFKC').trim().toLocaleLowerCase()])
-    const group = groups.get(key) ?? { key, item: source.item_no || '未填写货号', customer: source.customer_name || row.customer,
-      code: source.customer_code, rows: [], eligible: 0 }
-    const blockedReason = scheduleBatchBlockedReason(row, false)
-    group.rows.push({ row, blockedReason })
-    if (!blockedReason) group.eligible++
-    groups.set(key, group)
+type ScheduleItemGroup = { key: string; item: string; customer: string; code: string; rows: WeeklyCheckRow[]; blocked: Map<string, number> }
+const batchCandidates = computed(() => {
+  const groups = new Map<string, ScheduleItemGroup>()
+  const byRow = new Map<string, ScheduleItemGroup>()
+  const seen = new Set<string>()
+  if (canIssuePurchaseOrders.value && activeWeeklyBatch.value?.id === selectedWeeklyBatchId.value) {
+    for (const row of localWeeklyChecks) {
+      const source = scheduleBatchSource(row)
+      if (!source?.customer_code || source.can_operate_source === false || !responsibleForCustomer(source.customer_code)) continue
+      const key = scheduleBatchGroupKey(source)
+      const identity = JSON.stringify([selectedWeeklyBatchId.value, source.source_sheet, source.source_row])
+      if (!key || seen.has(identity)) continue
+      seen.add(identity)
+      const group: ScheduleItemGroup = groups.get(key) ?? { key, item: source.item_no!, customer: source.customer_name || row.customer, code: source.customer_code, rows: [], blocked: new Map<string, number>() }
+      const reason = scheduleBatchBlockedReason(row)
+      if (reason) group.blocked.set(reason, (group.blocked.get(reason) ?? 0) + 1)
+      else {
+        group.rows.push(row)
+        byRow.set(row.id, group)
+      }
+      groups.set(key, group)
+    }
   }
-  return [...groups.values()]
+  return { groups, byRow }
 })
-const matchingScheduleItemGroups = computed(() => scheduleItemGroups.value.filter(group =>
-  matchesScheduleBatchSearch(scheduleItemSearch.value, group.item, group.customer, group.code)))
-const activeScheduleItemGroup = computed(() => scheduleItemGroupKey.value
-  ? scheduleItemGroups.value.find(group => group.key === scheduleItemGroupKey.value) : undefined)
-const selectedScheduleGroupCount = computed(() => activeScheduleItemGroup.value?.rows
-  .filter(({ row }) => selectedScheduleRowIds.value.includes(row.id)).length ?? 0)
-const matchingScheduleGroupRows = computed(() => (activeScheduleItemGroup.value?.rows ?? []).filter(({ row, blockedReason }) =>
-  (scheduleGroupStatus.value === 'ALL'
-    || (scheduleGroupStatus.value === 'ELIGIBLE' && !blockedReason)
-    || (scheduleGroupStatus.value === 'BLOCKED' && Boolean(blockedReason))
-    || (scheduleGroupStatus.value === 'SELECTED' && selectedScheduleRowIds.value.includes(row.id)))
-  && matchesScheduleBatchSearch(scheduleGroupSearch.value, row.reference, row.poNumbers, row.sourceReference, row.productName)))
-const scheduleGroupPageSize = 25
-const scheduleGroupPageCount = computed(() => Math.max(1, Math.ceil(matchingScheduleGroupRows.value.length / scheduleGroupPageSize)))
-const pagedScheduleGroupRows = computed(() => matchingScheduleGroupRows.value
-  .slice((scheduleGroupPage.value - 1) * scheduleGroupPageSize, scheduleGroupPage.value * scheduleGroupPageSize))
-watch([scheduleGroupSearch, scheduleGroupStatus, scheduleItemGroupKey], () => { scheduleGroupPage.value = 1 }, { flush: 'sync' })
-watch(scheduleGroupPageCount, count => { scheduleGroupPage.value = Math.min(scheduleGroupPage.value, count) }, { flush: 'sync' })
-watch(pagedScheduleGroupRows, () => { if (scheduleGroupScroller.value) scheduleGroupScroller.value.scrollTop = 0 }, { flush: 'post' })
-const scheduleSelectionCapacity = computed(() => Math.max(0, 100 - selectedScheduleRowIds.value.length))
-const scheduleGroupCompatible = computed(() => !selectedScheduleRows.value.length || selectedScheduleGroupCount.value > 0)
-const unselectedEligibleGroupRows = computed(() => (activeScheduleItemGroup.value?.rows ?? [])
-  .filter(({ row, blockedReason }) => !blockedReason && !selectedScheduleRowIds.value.includes(row.id)))
-const scheduleGroupSegmentToAdd = computed(() => pagedScheduleGroupRows.value
-  .filter(({ row, blockedReason }) => !blockedReason && !selectedScheduleRowIds.value.includes(row.id))
-  .slice(0, scheduleSelectionCapacity.value))
-const selectedScheduleGroupSegment = computed(() => new Set(pagedScheduleGroupRows.value
-  .filter(({ row }) => selectedScheduleRowIds.value.includes(row.id)).map(({ row }) => row.id)))
-function chooseScheduleItemGroup(key: string) {
-  if (scheduleItemGroupKey.value === key) return
-  scheduleGroupSearch.value = ''; scheduleGroupStatus.value = 'ALL'
-  scheduleItemGroupKey.value = key
+const matchingScheduleItemGroups = computed(() => [...batchCandidates.value.groups.values()].filter(group =>
+  group.rows.length && matchesScheduleBatchSearch(scheduleItemSearch.value, group.item, group.customer, group.code)))
+const visibleScheduleIds = computed(() => new Set(visibleWeeklyChecks.value.map(row => row.id)))
+const selectedBatchRows = computed(() => selectedScheduleRows.value.filter(row => batchCandidates.value.byRow.has(row.id)))
+const selectedMarkRows = computed(() => selectedScheduleRows.value.filter(row => canMarkScheduleRow(row)))
+const selectedBatchGroup = computed(() => {
+  const group = batchCandidates.value.byRow.get(selectedScheduleRows.value[0]?.id || '')
+  return group && selectedScheduleRows.value.every(row => batchCandidates.value.byRow.get(row.id) === group) ? group : undefined
+})
+const invalidScheduleBatchSelection = computed(() => selectedScheduleRows.value.length > 0
+  && (!selectedBatchGroup.value || selectedScheduleRows.value.length > 100))
+const canResumeScheduleBatch = computed(() => Boolean(pendingScheduleCreate.value || savedScheduleDraft.value))
+const scheduleBatchBusy = computed(() => !apiConnected.value || Boolean(scheduleMarkBusy.value) || importDetailLoading.value)
+const scheduleBatchDisabled = computed(() => scheduleBatchBusy.value || (invalidScheduleBatchSelection.value && !canResumeScheduleBatch.value))
+const remainingGroupRows = computed(() => {
+  const selected = new Set(selectedScheduleRowIds.value)
+  return selectedBatchGroup.value?.rows.filter(row => !selected.has(row.id)) ?? []
+})
+const batchSelectionHint = computed(() => {
+  const reasons = new Map<string, { reference: string; count: number }>()
+  const groups = new Set<string>()
+  for (const row of selectedScheduleRows.value) {
+    const group = batchCandidates.value.byRow.get(row.id)
+    if (group) groups.add(group.key)
+    else {
+      const reason = scheduleBatchBlockedReason(row) || '当前来源不可办理'
+      const entry = reasons.get(reason) ?? { reference: row.reference, count: 0 }
+      entry.count++
+      reasons.set(reason, entry)
+    }
+  }
+  const messages = [...reasons].map(([reason, entry]) => `${entry.reference} 等 ${entry.count} 条：${reason}`)
+  if (groups.size > 1) messages.push('已选排期跨客户或跨货号')
+  return messages.length ? messages.join('；') + '。请按组选择后下单。' : ''
+})
+function groupWithinFilters(group: ScheduleItemGroup) {
+  return group.rows.filter(row => visibleScheduleIds.value.has(row.id))
 }
-function addScheduleGroupRows(rows: ScheduleGroupRow[]) {
-  if (scheduleMarkBusy.value || !scheduleGroupCompatible.value || rows.length > scheduleSelectionCapacity.value) return
-  const eligible = rows.filter(({ row }) => canSelectScheduleRow(row)).map(({ row }) => row.id)
-  selectedScheduleRowIds.value = [...new Set([...selectedScheduleRowIds.value, ...eligible])]
+function showScheduleGroups(event?: Event) {
+  scheduleItemSearch.value = ''
+  replaceScheduleGroup.value = ''
+  scheduleAnchorId.value = ''
+  scheduleBatchOpener = event?.currentTarget instanceof HTMLElement ? event.currentTarget : scheduleBatchButton.value
+  schedulePickerOpen.value = true
 }
-function clearScheduleGroupSegment() {
-  if (scheduleMarkBusy.value) return
-  selectedScheduleRowIds.value = selectedScheduleRowIds.value.filter(id => !selectedScheduleGroupSegment.value.has(id))
+function takeScheduleGroup(group: ScheduleItemGroup, all: boolean) {
+  if (scheduleNeedsVerification.value || !apiConnected.value || scheduleMarkBusy.value) return
+  if (batchCandidates.value.groups.get(group.key) !== group) return
+  if (!savedScheduleDraft.value && selectedScheduleRows.value.length && !selectedScheduleRows.value.every(row => batchCandidates.value.byRow.get(row.id) === group) && replaceScheduleGroup.value !== group.key) {
+    schedulePickerOpen.value = true
+    replaceScheduleGroup.value = group.key
+    return
+  }
+  const candidates = all ? group.rows : groupWithinFilters(group)
+  if (!candidates.length) return
+  const allowed = new Set(candidates.map(row => row.id))
+  const keep = selectedScheduleRows.value.filter(row => allowed.has(row.id))
+  const anchor = group.rows.find(row => row.id === scheduleAnchorId.value)
+  const ids = new Set([...(anchor ? [anchor] : []), ...keep, ...candidates].map(row => row.id))
+  const candidatesById = new Map(candidates.map(row => [row.id, row]))
+  const chosen = [...ids].slice(0, 100).map(id => candidatesById.get(id)!)
+  schedulePickerOpen.value = false
+  const draft = savedScheduleDraft.value
+  if (draft) {
+    const priorRows = new Set(draft.preview.map(scheduleSourceKey))
+    const sameSelection = chosen.length === priorRows.size && chosen.every(row => priorRows.has(scheduleSourceKey({ batchId: selectedWeeklyBatchId.value, source: scheduleBatchSource(row)! })))
+    if (sameSelection) { openScheduleBatch(); return }
+    draftChoiceError.value = ''
+    draftChoice.value = { rows: chosen, raw: window.localStorage.getItem(scheduleBatchDraftKey(batchIdentityKey.value, selectedFactoryId.value)) }
+    return
+  }
+  selectedScheduleRowIds.value = chosen.map(row => row.id)
+  openScheduleBatch()
+}
+function resolveDraftChoice(replace: boolean) {
+  const choice = draftChoice.value
+  if (!choice) return
+  if (replace) {
+    try {
+      const key = scheduleBatchDraftKey(batchIdentityKey.value, selectedFactoryId.value)
+      if (window.localStorage.getItem(key) !== choice.raw || scheduleNeedsVerification.value) {
+        draftChoiceError.value = '草稿已在其他页面更新，请关闭后重新选择或核对原提交结果。'
+        return
+      }
+      clearScheduleBatchDraft(window.localStorage, batchIdentityKey.value, selectedFactoryId.value)
+    } catch {
+      draftChoiceError.value = '未能清空本机草稿，请检查浏览器存储后再试。'
+      return
+    }
+    selectedScheduleRowIds.value = choice.rows.map(row => row.id)
+  }
+  draftChoice.value = null
+  openScheduleBatch()
+}
+function openRowBatch(row: WeeklyCheckRow, event: Event) {
+  const group = batchCandidates.value.byRow.get(row.id)
+  if (!group) return
+  scheduleBatchOpener = event.currentTarget as HTMLElement
+  scheduleItemSearch.value = group.item
+  scheduleAnchorId.value = row.id
+  replaceScheduleGroup.value = ''
+  takeScheduleGroup(group, true)
+}
+function includeRemainingRows() {
+  if (!selectedBatchGroup.value) return
+  selectedScheduleRowIds.value = [...selectedScheduleRowIds.value, ...remainingGroupRows.value.map(row => row.id)].slice(0, 100)
+}
+function removeScheduleBatchSource(entry: ScheduleBatchPreview) {
+  if (entry.batchId !== selectedWeeklyBatchId.value) return
+  const row = localWeeklyChecks.find(row => row.sourceSheet === entry.source.source_sheet && row.sourceRow === entry.source.source_row)
+  if (row) selectedScheduleRowIds.value = selectedScheduleRowIds.value.filter(id => id !== row.id)
 }
 const schedulePage = ref(1)
 const schedulePageSize = 50
 const schedulePageCount = computed(() => Math.max(1, Math.ceil(visibleWeeklyChecks.value.length / schedulePageSize)))
 const pagedWeeklyChecks = computed(() => visibleWeeklyChecks.value.slice((schedulePage.value - 1) * schedulePageSize, schedulePage.value * schedulePageSize))
-const selectableVisibleScheduleRows = computed(() => {
-  const rows = pagedWeeklyChecks.value.filter(row => canSelectScheduleRow(row))
-  if (scheduleSelectionMode.value !== 'CREATE' || selectedScheduleRows.value.length || !rows.length) return rows
-  const first = scheduleBatchSource(rows[0]!)
-  return rows.filter(row => sameScheduleItem(first!, scheduleBatchSource(row)!))
-})
+const selectableVisibleScheduleRows = computed(() => pagedWeeklyChecks.value.filter(canSelectScheduleRow))
 const allVisibleScheduleRowsSelected = computed(() => selectableVisibleScheduleRows.value.length > 0
   && selectableVisibleScheduleRows.value.every(row => selectedScheduleRowIds.value.includes(row.id)))
 const hiddenScheduleSelectionCount = computed(() => selectedScheduleRows.value.filter(row => !pagedWeeklyChecks.value.includes(row)).length)
@@ -2222,7 +2337,9 @@ function calculateScheduleAssessment(row: WeeklyCheckRow) {
   const staleAmbiguity = source?.match_basis === scheduleQuantityMatchBasis && source.match_status === 'AMBIGUOUS'
   const preserveMatch = !quantityReview && !staleAmbiguity && source && !source.schedule_identity_duplicate && (['QUANTITY_MISMATCH', 'DATE_MISMATCH', 'AMBIGUOUS'].includes(source.match_status || '')
     || (source.match_status === 'REVIEW_REQUIRED' && reminder?.state === 'ORDERED'))
-  return { result: preserveMatch || !reminder ? row.result : reminder.label,
+  const result = preserveMatch || !reminder ? row.result : reminder.label
+  return { result, displayResult: compactScheduleResult(result, reminder),
+    reminderTitle: reminder ? `${reminder.label}。${reminder.detail}` : undefined,
     tone: preserveMatch || !reminder ? row.tone : reminder.tone, reminder,
     suggestion: reminder && !preserveMatch ? reminder.detail : row.suggestion }
 }
@@ -2482,6 +2599,9 @@ const manualReceiptOrders = computed(() => orderRecords.value.filter((order) =>
   ['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED'].includes(order.status)
   && order.lines.some((line) => Number(line.remaining_quantity) > 0),
 ))
+const fullyReservedReceiptOrders = computed(() => new Set(manualReceiptOrders.value.filter(order =>
+  order.lines.every(line => Number(line.remaining_quantity) <= Number(line.pending_received_quantity ?? 0)),
+).map(order => order.order_no)))
 function contractReceiptKey(order: CartonOrderResponse) {
   return JSON.stringify([order.customer_code, order.contract_no])
 }
@@ -2489,7 +2609,7 @@ const filteredManualReceiptOrders = computed(() => manualReceiptOrders.value.fil
   const term = globalSearch.value.trim().toLowerCase()
   const text = [order.order_no, order.customer_name, order.contract_no, order.customer_po || '', order.item_no, order.product_name,
     ...order.lines.flatMap((line) => [line.packaging_type, line.paper_quality, line.specification])].join(' ').toLowerCase()
-  return ['ALL', 'PURCHASE'].includes(receiptBusinessKind.value) && matchesCustomer(order.customer_name)
+  return (receiptBusinessKind.value === 'ALL' || receiptBusinessKind.value === (order.order_kind && order.order_kind !== 'REGULAR' ? order.order_kind : 'PURCHASE')) && matchesCustomer(order.customer_name)
     && (!receiptPlannedDueFrom.value || order.due_date >= receiptPlannedDueFrom.value)
     && (!receiptPlannedDueTo.value || order.due_date <= receiptPlannedDueTo.value)
     && (!term || term.split(/\s+/).every((word) => text.includes(word)))
@@ -2534,6 +2654,10 @@ const visiblePendingSpecialOrders = computed(() => pendingSpecialOrders.value.fi
     && (!receiptPlannedDueTo.value || row.required_date <= receiptPlannedDueTo.value)
     && terms.every(term => text.includes(term))
 }))
+watch([filteredManualReceiptOrders, receiptPage], ([rows, page]) => {
+  if (activeTab.value === 'receipts' && !orderDetailPinned.value && orderDetailNo.value
+    && (page !== 'PENDING' || !rows.some(row => row.order_no === orderDetailNo.value))) closeOrderDetails()
+})
 watch(visiblePendingSpecialOrders, rows => {
   if (activeTab.value === 'receipts' && specialPreviewRequest.value) specialPreviewRequest.value = rows.find(row => row.id === specialPreviewRequest.value?.id) || null
 }, { flush: 'sync' })
@@ -2622,17 +2746,18 @@ const orderedVisibleOrders = computed(() => [...visibleOrders.value].sort((left,
 }))
 
 const displayedUnifiedEntries = computed(() => {
-  if (!apiConnected.value) return specialOnlyAccess.value ? [] : orderedVisibleOrders.value.map(order => ({ order, special: undefined }))
   const regular = new Map(orderedVisibleOrders.value.map(row => [row.id, row]))
   return unifiedEntries.value.map(entry => ({ special: entry.special, order: entry.order ? regular.get(entry.order.order_no) : undefined })).filter(entry => entry.special || entry.order)
 })
-const orderDueSummary = computed(() => apiConnected.value && activeTab.value === 'orders' ? orderStatistics.value : visibleOrders.value.reduce((summary, order) => {
+const orderReadPending = computed(() => backendLoading.value && !displayedUnifiedEntries.value.length && !pageReadErrors.value['订单台账'])
+const orderDueSummary = computed(() => apiConnected.value && activeTab.value === 'orders' ? { ...orderStatistics.value, upcoming: upcomingOrderCount.value } : visibleOrders.value.reduce((summary, order) => {
   const level = orderDueReminder(order).level
   if (level === 'OVERDUE') summary.overdue += 1
   if (level === 'TODAY') summary.today += 1
   if (level === 'DUE_SOON') summary.dueSoon += 1
+  if (level === 'UPCOMING') summary.upcoming += 1
   return summary
-}, { overdue: 0, today: 0, dueSoon: 0 }))
+}, { overdue: 0, today: 0, dueSoon: 0, upcoming: 0 }))
 
 const selectedManualReceiptSpecials = computed(() => pendingSpecialOrders.value.filter(row => manualReceiptSpecialIds.value.includes(row.id)))
 const manualReceiptSelection = computed(() => [
@@ -2643,6 +2768,52 @@ const usesWarehouseReceipt = computed(() => selectedReceiptLines.value.length > 
 const selectedManualReceiptOrders = computed(() => manualReceiptOrders.value.filter((order) =>
   manualReceiptOrderNos.value.includes(order.order_no),
 ))
+const blockedManualReceiptOrders = computed(() => {
+  if (!showReceiptDialog.value || receiptEntryMode.value !== 'MANUAL' || currentReceipt.value || receiptDialogRows.value.length
+    || selectedManualReceiptSpecials.value.length) return []
+  const orders = selectedManualReceiptOrders.value
+  return orders.every(order => fullyReservedReceiptOrders.value.has(order.order_no)) ? orders : []
+})
+const blockedReceiptDocuments = shallowRef<CartonReceiptResponse[]>([])
+const blockedReceiptLoading = ref(false)
+const blockedReceiptIncomplete = ref(false)
+const blockingReceiptPapers = computed(() => {
+  const lineIds = new Set(blockedManualReceiptOrders.value.flatMap(order => order.lines
+    .filter(line => Number(line.remaining_quantity) > 0).map(line => line.id)))
+  return blockedReceiptDocuments.value.map(receipt => ({
+    receipt,
+    lines: receipt.lines.filter(line => line.order_line_id && lineIds.has(line.order_line_id) && Number(line.effective_quantity) > 0),
+  })).filter(document => document.lines.length)
+})
+watch([blockedManualReceiptOrders, selectedFactoryId, specialViewerKey], async ([orders, factory], _, onCleanup) => {
+  blockedReceiptDocuments.value = []
+  blockedReceiptIncomplete.value = false
+  blockedReceiptLoading.value = orders.length > 0
+  if (!orders.length) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  // Look up a bounded set of references only on opening the blocked form. History remains paginated.
+  const limit = 8
+  const orderNumbers = orders.slice(0, limit).map(order => order.order_no)
+  const summaries = await Promise.allSettled(orderNumbers.map(search => cartonProcurementApi.receiptHistory(factory, {
+    responsibility_scope: receiptViewScope, status_filter: 'PENDING_CONFIRMATION', search, limit,
+  })))
+  if (controller.signal.aborted) return
+  const ids = [...new Set(summaries.flatMap(result => result.status === 'fulfilled' ? result.value.items.map(row => row.id) : []))]
+  const details = await Promise.allSettled(ids.slice(0, limit).map(id => cartonProcurementApi.receiptDetail(factory, id, receiptViewScope, controller.signal)))
+  if (controller.signal.aborted) return
+  blockedReceiptDocuments.value = details.flatMap(result => result.status === 'fulfilled' && result.value.status === 'PENDING_CONFIRMATION' ? [result.value] : [])
+  blockedReceiptIncomplete.value = orders.length > limit || ids.length > limit || blockedReceiptDocuments.value.length !== details.length
+    || summaries.some(result => result.status === 'rejected' || result.value.total > result.value.items.length)
+  blockedReceiptLoading.value = false
+})
+
+async function openBlockedReceiptHistory() {
+  const orderNumbers = blockedManualReceiptOrders.value.map(order => order.order_no)
+  if (!orderNumbers.length) return
+  showReceiptDialog.value = false
+  await openReceiptPage('HISTORY', orderNumbers)
+}
 
 function receiptLineEffectiveQuantity(row: ReceiptReviewLine) {
   const values = [receiptLineGrossQuantity(row), row.damagedQuantity, row.rejectedQuantity, row.unusableQuantity].map(Number)
@@ -2744,6 +2915,7 @@ const inventoryBalances = computed(() => {
   })
 })
 const hasInventoryBalanceFilters = computed(() => Boolean(
+  inventoryBalanceSort.value !== 'DEFAULT' ||
   inventoryBusinessKind.value !== 'ALL' || inventoryPaperType.value || inventoryUnit.value
   ||
   selectedCustomer.value !== '全部客户'
@@ -2759,7 +2931,9 @@ const auditEventOptions = computed(() => [...new Set([...Object.keys(auditLabels
 const auditActorOptions = computed(() => auditActors.value)
 const visibleAuditRecords = computed(() => auditPageRows.value)
 const hasAuditFilters = computed(() => Boolean(
-  auditSearch.value
+  auditPage.value > 1
+  || auditSort.value !== 'DESC'
+  || auditSearch.value
   || auditEventFilter.value !== 'ALL'
   || auditActorFilter.value !== 'ALL'
   || auditDateFrom.value
@@ -3036,7 +3210,7 @@ watch(
 
 watch([selectedCustomer, globalSearch], () => {
   actionMessage.value = selectedCustomer.value === '全部客户'
-    ? `当前显示全部客户的${apiConnected.value ? '正式台账' : '只读演示记录'}。`
+    ? `当前显示全部客户的${apiConnected.value ? '正式台账' : '只读视图'}。`
     : `当前已筛选客户：${selectedCustomer.value}。`
 })
 watch(selectedCustomer, () => { receiptContractKey.value = '' })
@@ -3076,12 +3250,13 @@ function populateManualReceipt(orderNos: string[]) {
       : '当前没有待收料的正式订单。'
     return
   }
+  const lineAvailableToReceive = (line: { id: string; remaining_quantity: string | number; pending_received_quantity?: string | number | null }) => Math.max(0, Number(line.remaining_quantity) - Number(line.pending_received_quantity ?? pendingReceiptQuantity(line.id)))
   receiptLines.push(...orders.flatMap((order) => order.lines
-    .filter((line) => Number(line.remaining_quantity) > 0)
+    .filter((line) => lineAvailableToReceive(line) > 0)
     .map((line): ReceiptReviewLine => previous.get(`REGULAR:${order.order_no}:${line.id}`) ?? ({
         id: `MANUAL-${line.id}`,
         manualSourceKey: `REGULAR:${order.order_no}`,
-        selectedForReceipt: orderNos.includes(order.order_no) && order.lines.filter(row => Number(row.remaining_quantity) > 0).length === 1,
+        selectedForReceipt: orderNos.includes(order.order_no) && order.lines.filter(row => lineAvailableToReceive(row) > 0).length === 1,
         orderNo: `${order.order_no} · ${order.contract_no}-${order.item_no}`,
         description: `${line.packaging_type} ${line.paper_quality}`.trim(),
         specification: formatCartonSpecification(line.specification, line.dimension_unit),
@@ -3211,6 +3386,7 @@ function clearReceiptPlannedDueRange() {
 }
 
 function clearReceiptOrderFilters() {
+  receiptOrderSort.value = 'DUE_ASC'
   receiptBusinessKind.value = 'ALL'
   receiptContractKey.value = ''
   globalSearch.value = ''
@@ -3304,7 +3480,8 @@ async function openManualReceipt(orderNo = '') {
   }
   const lookupCurrent = () => generation === manualReceiptLookup && factory === selectedFactoryId.value
     && viewer === specialViewerKey.value && sourceRoute === JSON.stringify(route.query)
-  if (canReviewSupplierDeliveries.value && (regularOrders.length || specialOrders.length)) {
+  const fullyReserved = !specialOrders.length && regularOrders.length > 0 && regularOrders.every(no => fullyReservedReceiptOrders.value.has(no))
+  if (!fullyReserved && canReviewSupplierDeliveries.value && (regularOrders.length || specialOrders.length)) {
     try {
       const matches = new Map<string, string[]>()
       if (specialOrders.length) {
@@ -3613,6 +3790,7 @@ function persistNewOrderDraft(context = activeOrderDraftContext) {
   if (suspendOrderDraft || !orderDraftSessionActive || editingOrderNo.value || !context) return true
   try {
     if (orderDraftFormFingerprint(orderForm) === blankOrderDraftFingerprint && !orderDraftCustomerQuery.value && !copiedOrderNo.value && !scheduleOrderSource.value) {
+      if (hasStoredOrderDraft.value) return true
       removeOrderDraft(window.localStorage, context)
       orderDraftStatus.value = ''
     } else {
@@ -3624,8 +3802,9 @@ function persistNewOrderDraft(context = activeOrderDraftContext) {
         history: selectedHistoryItemSource.value,
         schedule: scheduleOrderSource.value,
         supplierDelivery: supplierOrderSource.value,
-        ...(pendingOrderSubmission ? { submission: pendingOrderSubmission } : {}),
+        ...(pendingOrderSubmission.value ? { submission: pendingOrderSubmission.value } : {}),
       })
+      hasStoredOrderDraft.value = false
       orderDraftStatus.value = '草稿已保存在本机；关闭、离开或刷新后，点“新建纸箱订单”继续填写。'
     }
     orderDraftStorageError.value = ''
@@ -3658,20 +3837,21 @@ function clearNewOrderDraft() {
     orderDraftStorageError.value = `本机草稿未清空：${getApiErrorMessage(error)}`
     return
   }
-  resetOrderForm()
+  resetOrderForm(editorKind.value)
   hasStoredOrderDraft.value = false
   orderDraftSessionActive = true
 }
 
 function restoreNewOrderDraft() {
   const context = currentOrderDraftContext.value
-  if (!context || !canIssuePurchaseOrders.value) return false
+  if (!context || !(specialEditor.value ? canCreateSpecial.value : canIssuePurchaseOrders.value)) return false
   let draft
   try { draft = readOrderDraft(window.localStorage, context) }
   catch (error) { orderDraftStorageError.value = `无法读取本机草稿：${getApiErrorMessage(error)}`; return false }
   if (!draft) return false
   suspendOrderDraft = true
-  Object.assign(orderForm, draft.form)
+  Object.assign(orderForm, { requesterName: '', workshopId: '' }, draft.form)
+  if (specialEditor.value && !draft.submission && orderForm.orderQuantity === 0) orderForm.orderQuantity = ''
   orderDueDateManual.value = Boolean(draft.form.planDateManual)
   // Empty specifications have no source size to relabel. Preserve any in-flight submission.
   if (!draft.submission) {
@@ -3692,7 +3872,7 @@ function restoreNewOrderDraft() {
     orderForm.customerPo = scheduleCustomerPo(draft.schedule.row)
   }
   supplierOrderSource.value = draft.supplierDelivery ?? null
-  pendingOrderSubmission = draft.submission ?? null
+  pendingOrderSubmission.value = draft.submission ?? null
   // Do not automatically replace a restored product name with a history guess.
   autoFilledProductName.value = ''
   skipHistoryItemSearchFor = orderForm.itemNo.trim()
@@ -3705,7 +3885,7 @@ function restoreNewOrderDraft() {
 function prepareOrderFromSource() {
   // A deliberately chosen source wins over a leftover local draft. Replace the
   // draft immediately so the clicked row is what the operator sees.
-  const context = currentOrderDraftContext.value
+  const context = currentOrderDraftContext.value && { ...currentOrderDraftContext.value, orderKind: 'REGULAR' as const }
   let replacedDraft = false
   if (context) {
     try { replacedDraft = Boolean(readOrderDraft(window.localStorage, context)) } catch { replacedDraft = false }
@@ -3846,8 +4026,18 @@ function rawOrderStatus(orderNo: string) {
   return orderRecords.value.find((order) => order.order_no === orderNo)?.status ?? ''
 }
 
+function mainLedgerKind(order: CartonOrderResponse) {
+  return order.order_kind && order.order_kind !== 'REGULAR' ? order.order_kind : 'PURCHASE' as const
+}
+
+function canEditDraft(orderNo: string) {
+  const row = orderRecords.value.find(order => order.order_no === orderNo)
+  return canEditConfirmedOrder(orderNo) || !!(canCreateSpecial.value && row?.order_kind && row.order_kind !== 'REGULAR'
+    && row.created_by === authStore.currentUser?.id && ['DRAFT', 'CONFIRMED'].includes(row.status))
+}
+
 function canEditConfirmedOrder(orderNo: string) {
-  return canIssuePurchaseOrders.value && responsibleForOrder(orderNo) && rawOrderStatus(orderNo) === 'CONFIRMED'
+  return canIssuePurchaseOrders.value && responsibleForOrder(orderNo) && ['DRAFT', 'CONFIRMED'].includes(rawOrderStatus(orderNo))
 }
 
 function canCancelUnreceivedOrder(orderNo: string) {
@@ -3909,6 +4099,11 @@ function canDeleteOrder(orderNo: string) {
   return responsibleForOrder(orderNo) && canDeleteOrders.value && orderRecords.value.find(order => order.order_no === orderNo)?.can_delete === true
 }
 
+function showDeleteOrder(orderNo: string) {
+  const order = orderRecords.value.find(item => item.order_no === orderNo)
+  return !!order && ['DRAFT', 'CONFIRMED', 'CANCELLED'].includes(order.status) && canDeleteOrder(orderNo)
+}
+
 function orderDeleteHint(orderNo: string) {
   if (!responsibleForOrder(orderNo)) return '未获授权操作该客户，不能删除此订单'
   return orderRecords.value.find(order => order.order_no === orderNo)?.deletion_block_reason
@@ -3925,7 +4120,7 @@ function openDeleteOrder(orderNo: string) {
 
 async function deleteOrder() {
   const orders = deleteOrderTarget.value ? [deleteOrderTarget.value] : deleteOrderTargets.value
-  if (!orders.length || !canDeleteOrders.value || deletingOrders.value || deleteOrderReason.value.trim().length < 4) return
+  if (!apiConnected.value || !orders.length || !canDeleteOrders.value || deletingOrders.value || deleteOrderReason.value.trim().length < 4) return
   if (!orders.every(order => canDeleteOrder(order.order_no))) {
     reportActionFailure('所选订单的客户授权或可删除状态已变化，请刷新后重试。')
     return
@@ -3949,8 +4144,8 @@ async function deleteOrder() {
 
 function canAppendOrder(orderNo: string) {
   const status = rawOrderStatus(orderNo)
-  return responsibleForOrder(orderNo) && canIssuePurchaseOrders.value && (status === 'CONFIRMED'
-    || (['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED', 'COMPLETED'].includes(status) && canAdjustSubmittedOrders.value))
+  return responsibleForOrder(orderNo) && (['DRAFT', 'CONFIRMED'].includes(status) ? canIssuePurchaseOrders.value
+    : ['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED', 'COMPLETED'].includes(status) && canAdjustSubmittedOrders.value)
 }
 
 function canAdjustOrderDates(orderNo: string) {
@@ -3975,9 +4170,6 @@ async function confirmDateAdjustment() {
   if (!order || dateAdjustmentBusy.value) return
   const factory = selectedFactoryId.value
   if (order.factory_id !== factory || !canAdjustOrderDates(order.order_no)) return
-  if (dateAdjustmentReason.value.trim().length < 4) {
-    reportActionFailure('请填写至少 4 个字的交期调整原因。'); return
-  }
   if (dateAdjustmentCustomerDue.value === (order.customer_due_date || '') && dateAdjustmentPlan.value === order.due_date) {
     reportActionFailure('交期没有变化，请修改日期后再保存。'); return
   }
@@ -4047,9 +4239,9 @@ function mapOrder(row: CartonOrderResponse): CartonOrderRow {
     orderDate: row.order_date,
     customerDueDate: row.customer_due_date,
     safetyLeadDays: row.safety_lead_days ?? DEFAULT_CARTON_SAFETY_LEAD_DAYS,
-    customer: row.customer_name,
-    contractNo: row.contract_no,
-    itemNo: row.item_no,
+    customer: row.customer_name || '未填写',
+    contractNo: row.contract_no || '未填写',
+    itemNo: row.item_no || '未填写',
     rush: Boolean(row.rush),
     rushReason: row.rush_reason || '',
     rushAcknowledged: Boolean(row.rush_acknowledged),
@@ -4329,12 +4521,6 @@ function scheduleSectionLabel(section: WeeklyCheckRow['scheduleSection']) {
   return ({ PENDING: '待下单', SHIPPED: '已送货', CANCELLED: '退单' } as Record<string, string>)[section ?? ''] ?? '待确认'
 }
 
-function setScheduleSection(section: string) {
-  if (section === 'ALL' || section === 'PENDING' || section === 'SHIPPED' || section === 'CANCELLED') {
-    scheduleSectionFilter.value = section
-  }
-}
-
 function scheduleChangeLabel(change: string | undefined) {
   return ({ BASELINE: '首次记录', UNCHANGED: '无变化', MODIFIED: '需求有变', NEW: '新加单', CANCELLED: '新增退单', CANCELLED_AFTER_ORDER: '已下单后退单', SHIPPED: '转已送货', REOPENED: '退单恢复', REVIEW_REQUIRED: '身份待核', NOT_TRACKED: '非正单待核' } as Record<string, string>)[change ?? ''] ?? '—'
 }
@@ -4407,7 +4593,8 @@ function scheduleChangeMatches(row: WeeklyCheckRow) {
 }
 
 function selectScheduleCustomer(code: string) {
-  if (scheduleCustomer.value !== code) scheduleOrderTypeFilter.value = 'ALL'
+  if (scheduleCustomer.value === code) return
+  scheduleOrderTypeFilter.value = 'ALL'
   scheduleCustomer.value = code
   activeWeeklyBatch.value = null; selectedWeeklyBatchId.value = ''; selectedWeeklyFileName.value = ''; selectedScheduleRowIds.value = []
   localWeeklyChecks.splice(0)
@@ -4456,7 +4643,6 @@ function toggleScheduleSelection(row: WeeklyCheckRow) {
     return
   }
   if (!canSelectScheduleRow(row)) return
-  if (scheduleSelectionMode.value === 'CREATE' && selectedScheduleRowIds.value.length >= 100 && !selectedScheduleRowIds.value.includes(row.id)) return
   selectedScheduleRowIds.value = [...selectedScheduleRowIds.value, row.id]
 }
 
@@ -4464,32 +4650,37 @@ function scheduleBatchSource(row: WeeklyCheckRow) {
   const source = scheduleSourceRow(row)
   if (!source) return undefined
   const customer = activeWeeklyBatch.value?.parse_summary.schedule_customer
-  return { ...source, customer_code: source.customer_code || customer?.customer_code || '', customer_name: source.customer_name || customer?.customer_name || '' }
+  return { ...source, customer_code: source.schedule_customer_code || source.customer_code || customer?.customer_code || '', customer_name: source.schedule_customer_name || source.customer_name || customer?.customer_name || '' }
 }
-function scheduleBatchBlockedReason(row: WeeklyCheckRow, enforceSelection = true) {
+function scheduleBatchBlockedReason(row: WeeklyCheckRow) {
   const source = scheduleBatchSource(row)
-  if (!source || scheduleOrderActionDisabled(row)) return '此排期暂不可批量下单，请先核对提示'
-  if (scheduleOrdersForSource(source).length) return '已有关联订单，请从原订单办理'
-  const reason = batchSourceError(source)
-  if (reason) return reason
-  const first = enforceSelection && selectedScheduleRows.value[0] && scheduleBatchSource(selectedScheduleRows.value[0])
-  return first && !sameScheduleItem(first, source) ? '本次只能勾选同客户、同货号的排期' : ''
+  if (!source) return '找不到原排期行'
+  if (pageReadErrors.value['排期关联订单'] || pageReadErrors.value['排期处理标记']) return '关联订单或处理标记读取失败，请先重试'
+  if (scheduleMarkRecords.value[source.schedule_identity || '']?.ambiguous_order_ids?.length) return 'SO 或 PO 匹配多个订单，请先核对'
+  if (scheduleOrdersForSource(source).length || scheduleSplitsForSource(source).length) return '已有关联订单或拆分记录，请从原订单办理'
+  if (scheduleIsMarked(row) || scheduleMarkNeedsReview(row)) return '人工已下单标记需核对'
+  return batchSourceError(source) || (scheduleOrderActionDisabled(row) ? '下单权限或来源匹配待核对' : '')
 }
 function canSelectScheduleRow(row: WeeklyCheckRow) {
-  return scheduleSelectionMode.value === 'MARK' ? canMarkScheduleRow(row) : !scheduleBatchBlockedReason(row)
+  return canMarkScheduleRow(row) || batchCandidates.value.byRow.has(row.id)
 }
-function openScheduleBatch() {
-  if (!canIssuePurchaseOrders.value || !apiConnected.value) return
-  if (!pendingScheduleCreate.value && !savedScheduleDraft.value) {
-    if (!selectedScheduleRows.value.length || selectedScheduleRows.value.length > 100 || selectedScheduleRows.value.some(row => !!scheduleBatchBlockedReason(row))) return
+function openScheduleBatch(event?: Event) {
+  if (!canIssuePurchaseOrders.value || scheduleBatchDisabled.value) return
+  if (event?.currentTarget instanceof HTMLElement) scheduleBatchOpener = event.currentTarget
+  if (!canResumeScheduleBatch.value) {
+    if (!selectedScheduleRows.value.length) {
+      showScheduleGroups(event)
+      return
+    }
     scheduleBatchSelection.value = selectedScheduleRows.value.map(row => ({ batchId: selectedWeeklyBatchId.value, source: scheduleBatchSource(row)! }))
   }
   scheduleBatchOpen.value = true
 }
-async function scheduleBatchSaved(orders: CartonOrderResponse[]) {
+async function scheduleBatchSaved(orders: ScheduleBatchResult[]) {
   selectedScheduleRowIds.value = []
   for (const order of orders) replaceOrderState(order, { refreshSchedule: false })
-  actionMessage.value = `已分别创建 ${orders.length} 张待发送订单；请核对后从订单台账发送供应商。`
+  const warnings = orders.filter(order => order.planned_due_warning).length
+  actionMessage.value = `已分别创建 ${orders.length} 张待发送订单。${warnings ? `其中 ${warnings} 张需重点核对计划交期。` : ''}请核对后从订单台账发送供应商。`
   await refreshScheduleEvidence({ includeMarks: true })
 }
 
@@ -4497,9 +4688,8 @@ function restoreScheduleBatchFocus(event: Event) {
   if (activeTab.value !== 'weekly-check') return
   event.preventDefault()
   void nextTick(() => {
-    const button = scheduleBatchButton.value
-    if (button && !button.disabled) button.focus()
-    else scheduleCreateModeInput.value?.focus()
+    if (scheduleBatchOpener?.isConnected) scheduleBatchOpener.focus()
+    else scheduleBatchButton.value?.focus()
   })
 }
 
@@ -4507,14 +4697,14 @@ function toggleVisibleScheduleSelection(event: Event) {
   if (scheduleMarkBusy.value) return
   const ids = new Set(selectableVisibleScheduleRows.value.map(row => row.id))
   selectedScheduleRowIds.value = allVisibleScheduleRowsSelected.value
-    ? selectedScheduleRowIds.value.filter(id => !ids.has(id)) : [...new Set([...selectedScheduleRowIds.value, ...ids])].slice(0, scheduleSelectionMode.value === 'CREATE' ? 100 : undefined)
+    ? selectedScheduleRowIds.value.filter(id => !ids.has(id)) : [...new Set([...selectedScheduleRowIds.value, ...ids])]
   const checkbox = event.currentTarget as HTMLInputElement
   checkbox.checked = allVisibleScheduleRowsSelected.value
 }
 
-async function markScheduleRows(rows: WeeklyCheckRow[], batchId = selectedWeeklyBatchId.value, reason?: string, marked = true) {
+async function markScheduleRows(rows: WeeklyCheckRow[], batchId = selectedWeeklyBatchId.value, reason?: string, marked = true, reviewed = false) {
   if (!rows.length || rows.length > 100 || scheduleMarkBusy.value || !rows.every(row => canMarkScheduleRow(row, batchId, marked))) return
-  if (marked && !reason && rows.some(scheduleMarkNeedsReview)) {
+  if (marked && !reviewed && !reason && rows.some(scheduleMarkNeedsReview)) {
     scheduleMarkReason.value = ''; scheduleMarkReview.value = { rows, batchId, single: false }; return
   }
   const factoryId = selectedFactoryId.value
@@ -4540,11 +4730,11 @@ async function markScheduleRows(rows: WeeklyCheckRow[], batchId = selectedWeekly
   }
 }
 
-async function toggleScheduleMark(row: WeeklyCheckRow, reason?: string) {
+async function toggleScheduleMark(row: WeeklyCheckRow, reason?: string, reviewed = false) {
   const needsReview = scheduleMarkNeedsReview(row)
   const marked = needsReview || !scheduleIsMarked(row)
   if (!canMarkScheduleRow(row, selectedWeeklyBatchId.value, marked) || scheduleMarkBusy.value) return
-  if (needsReview && !reason) { scheduleMarkReason.value = ''; scheduleMarkReview.value = { rows: [row], batchId: selectedWeeklyBatchId.value, single: true }; return }
+  if (needsReview && !reviewed && !reason) { scheduleMarkReason.value = ''; scheduleMarkReview.value = { rows: [row], batchId: selectedWeeklyBatchId.value, single: true }; return }
   const factoryId = selectedFactoryId.value
   const generation = ++scheduleMarkGeneration
   scheduleMarkBusy.value = row.scheduleIdentity!
@@ -4562,9 +4752,9 @@ async function toggleScheduleMark(row: WeeklyCheckRow, reason?: string) {
 
 async function confirmScheduleMarkReview(marked = true) {
   const review = scheduleMarkReview.value, reason = scheduleMarkReason.value.trim()
-  if (!review || reason.length < 4 || scheduleMarkBusy.value) return
-  if (marked && review.single && review.rows[0]) await toggleScheduleMark(review.rows[0], reason)
-  else await markScheduleRows(review.rows, review.batchId, reason, marked)
+  if (!review || scheduleMarkBusy.value) return
+  if (marked && review.single && review.rows[0]) await toggleScheduleMark(review.rows[0], reason, true)
+  else await markScheduleRows(review.rows, review.batchId, reason, marked, true)
 }
 
 function selectImportedDeliveryNote(noteNo: string) {
@@ -4649,15 +4839,17 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
   const current = () => !controller.signal.aborted && factoryId === selectedFactoryId.value && generation === backendLoadGeneration
   const selectedRefs = selectedSpecialOrders.value.map(row => ({ kind: row.kind, id: row.id }))
   const selectedBatches = Array.from({ length: Math.ceil(selectedRefs.length / 100) }, (_, index) => selectedRefs.slice(index * 100, (index + 1) * 100))
+  const filters = {
+    kind: unifiedKind.value,
+    responsibility_scope: customerViewScope.value, limit: orderPageSize, offset: (orderPage.value - 1) * orderPageSize,
+    customer_name: selectedCustomer.value === '全部客户' ? '' : selectedCustomer.value,
+    status_filter: orderStatusFilter.value === 'ALL' ? '' : orderStatusFilter.value, collaboration_filter: collaborationFilter.value,
+    due_filter: orderDueFilter.value, sort: orderSort.value, search: globalSearch.value.trim(),
+    order_from: orderDateRange.value.start?.toString() ?? '', order_to: orderDateRange.value.end?.toString() ?? '',
+  }
+  upcomingOrderCount.value = null
   const [page, selected, selectedSpecial] = await Promise.all([
-    cartonSpecialRequestsApi.ledger(factoryId, {
-      kind: unifiedKind.value,
-      responsibility_scope: customerViewScope.value, limit: orderPageSize, offset: (orderPage.value - 1) * orderPageSize,
-      customer_name: selectedCustomer.value === '全部客户' ? '' : selectedCustomer.value,
-      status_filter: orderStatusFilter.value === 'ALL' ? '' : orderStatusFilter.value, collaboration_filter: collaborationFilter.value,
-      due_filter: orderDueFilter.value, sort: orderSort.value, search: globalSearch.value.trim(),
-      order_from: orderDateRange.value.start?.toString() ?? '', order_to: orderDateRange.value.end?.toString() ?? '',
-    }, controller.signal),
+    cartonSpecialRequestsApi.ledger(factoryId, filters, controller.signal),
     !specialOnlyAccess.value && selectedOrderNos.value.length ? cartonProcurementApi.selectedOrders(factoryId, selectedOrderNos.value, controller.signal) : Promise.resolve([]),
     Promise.all(selectedBatches.map(items => cartonSpecialRequestsApi.selected(factoryId, items, controller.signal))).then(pages => pages.flat()).catch(cause => {
       if (current()) { clearUnifiedSelection(); unifiedBatchOpen.value = false; unifiedBatchEntries.value = [] }
@@ -4671,6 +4863,22 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
     selectedSpecialOrderIds.value = selectedSpecialOrderIds.value.filter(id => availableSpecial.has(id))
     unifiedEntries.value = page.items; canCreateSpecial.value = page.can_create
     orderTotal.value = page.total
+    if (filters.due_filter === 'UPCOMING') upcomingOrderCount.value = page.total
+    else if (filters.due_filter !== 'ALL' || page.total === 0) upcomingOrderCount.value = 0
+    else if (page.statistics?.upcoming !== undefined) upcomingOrderCount.value = page.statistics.upcoming
+    else if (page.statistics && page.total === page.items.length) {
+      const missingDates = page.items.filter(({ order, special }) => {
+        const status = order?.status ?? special?.status
+        return status !== 'CANCELLED' && status !== 'COMPLETED' && !(order?.due_date || special?.required_date)
+      }).length
+      const { pending, overdue, today, dueSoon } = page.statistics
+      upcomingOrderCount.value = pending - overdue - today - dueSoon - missingDates
+    } else {
+      // The pending statistic also includes orders without a due date.
+      void cartonSpecialRequestsApi.ledger(factoryId, { ...filters, due_filter: 'UPCOMING', limit: 1, offset: 0 }, controller.signal)
+        .then(result => { if (current()) upcomingOrderCount.value = result.total })
+        .catch(() => { if (current()) upcomingOrderCount.value = null })
+    }
     orderStatistics.value = page.statistics ?? { overdue: 0, today: 0, dueSoon: 0, pending: 0 }
     if (orderPage.value > Math.max(1, Math.ceil(page.total / orderPageSize))) {
       orderPage.value = Math.max(1, Math.ceil(page.total / orderPageSize))
@@ -4692,7 +4900,14 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
   if (specialOnlyAccess.value) {
     const generation = ++backendLoadGeneration
     backendLoading.value = true; pageReadErrors.value = {}
-    try { await loadLedgerOrders(factoryId, generation); if (generation === backendLoadGeneration) { apiConnected.value = true; orderRecords.value = []; localOrders.splice(0) } }
+    try {
+      const records = await loadLedgerOrders(factoryId, generation)
+      if (generation === backendLoadGeneration) {
+        apiConnected.value = true
+        orderRecords.value = records
+        localOrders.splice(0, localOrders.length, ...records.map(mapOrder))
+      }
+    }
     catch (error) { if (generation === backendLoadGeneration) { unifiedEntries.value = []; apiConnected.value = false; pageReadErrors.value = { '订单台账': getApiErrorMessage(error) } } }
     finally { if (generation === backendLoadGeneration) backendLoading.value = false }
     return
@@ -4715,7 +4930,11 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
   if (ordersOnly) delete pageReadErrors.value['订单台账']
   else if (dashboardOnly) delete pageReadErrors.value[dashboardLabel]
   else pageReadErrors.value = {}
-  if (backendLoadWorkspace !== workspaceKey) { apiConnected.value = false; pendingSpecialOrders.value = [] }
+  if (backendLoadWorkspace !== workspaceKey) {
+    apiConnected.value = false
+    pendingSpecialOrders.value = []
+    if (tab === 'orders') unifiedEntries.value = []
+  }
   backendLoadWorkspace = workspaceKey
   const request = dashboardKey ? { key: dashboardKey, controller: new AbortController() } : undefined
   if (request) {
@@ -4744,9 +4963,10 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
     if (!dashboardKey || !auxiliary) tasks.push(task)
   }
   const needsCustomers = !ordersOnly && !dashboardOnly && !['audit', 'carton-marks', 'inventory-movements'].includes(tab)
+  const syncAfterLedger = needsCustomers && tab === 'orders' && !options.readCustomersOnly
   if (dashboardKey && needsCustomers) dashboardCustomersLoading.value = true
   if (needsCustomers) read('客户资料', () => {
-    const syncCustomers = !dashboardKey && tab !== 'closing' && !options.readCustomersOnly
+    const syncCustomers = !dashboardKey && tab !== 'closing' && tab !== 'orders' && !options.readCustomersOnly
     const key = JSON.stringify([factoryId, viewer, authorization, authStore.currentUser?.identity?.effective_context_key, syncCustomers])
     const pending = customerReads.get(key)
     if (pending) return pending
@@ -4782,14 +5002,12 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
     if (weeklyCheckMode.value === 'HISTORY') read('核对历史', () => loadHistory(), () => {}, true)
     else read('排期历史', () => loadScheduleHistory(true), () => {}, true)
   } else if (tab === 'receipts' && receiptPage.value === 'PENDING') {
-    read('样板与杂单待收', () => cartonSpecialRequestsApi.list(factoryId, false, undefined, receiptViewScope, canReviewSupplierDeliveries.value), data => {
-      pendingSpecialOrders.value = data.items
-    }, true)
-    read('待收订单', () => cartonProcurementApi.listOrders(factoryId, { responsibilityScope: receiptViewScope }), data => {
+    pendingSpecialOrders.value = []
+    read('待收订单', () => cartonProcurementApi.listOrders(factoryId, { responsibilityScope: receiptViewScope, orderKind: 'ALL', receiving: true }), data => {
       orderRecords.value = data; localOrders.splice(0, localOrders.length, ...data.map(mapOrder))
     }, true)
   } else if (tab === 'inventory') {
-    read('库存关联订单', () => cartonProcurementApi.listOrders(factoryId, { responsibilityScope: 'ALL' }), data => { orderRecords.value = data })
+    read('库存关联订单', () => cartonProcurementApi.listOrders(factoryId, { responsibilityScope: 'ALL', orderKind: 'ALL' }), data => { orderRecords.value = data })
     read('实时库存', () => cartonProcurementApi.listInventoryBalances(factoryId), data => {
       localInventoryBalances.splice(0, localInventoryBalances.length, ...data.map(mapInventoryBalance))
     }, true)
@@ -4803,12 +5021,25 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
       exceptionRecords.value = data; localExceptions.splice(0, localExceptions.length, ...data.map(mapException))
     }, true)
   }
-  if (!ordersOnly && (['orders', 'weekly-check', 'inventory'].includes(tab) || (tab === 'receipts' && receiptPage.value === 'PENDING'))) void refreshMaster()
+  if (!ordersOnly && (['weekly-check', 'inventory'].includes(tab) || (tab === 'receipts' && receiptPage.value === 'PENDING'))) void refreshMaster()
   if (tab === 'inventory' || tab === 'receipts' && receiptPage.value === 'PENDING') read('仓位资料', () => cartonPositionsApi.locations(factoryId), data => { inventoryLocations.value = data })
   try {
     await Promise.all(tasks)
     if (!current()) return
     apiConnected.value = primaryReady
+    if (!ordersOnly && tab === 'orders') {
+      if (primaryReady) void refreshMaster()
+      else void refreshResponsibilities()
+    }
+    if (syncAfterLedger && primaryReady) {
+      void Promise.resolve(cartonProcurementApi.synchronizeBusinessCustomers(factoryId)).then(async result => {
+        if (!result?.added || !auxiliaryCurrent()) return
+        const customers = await cartonProcurementApi.listCustomers(factoryId)
+        if (auxiliaryCurrent()) customerRecords.value = customers
+      }).catch(cause => {
+        if (auxiliaryCurrent()) pageReadErrors.value['客户业务同步'] = getApiErrorMessage(cause)
+      })
+    }
     inventoryReportRefreshKey.value += 1
     const errors = Object.entries(pageReadErrors.value).map(([label, reason]) => `${label}读取失败：${reason}`)
     if (!errors.length) actionMessage.value = `已连接 ${activeFactory.value.shortName} ${activeTabItem.value.label}。`
@@ -4860,15 +5091,17 @@ function refreshScheduleEvidence({ includeMarks = false } = {}) {
 }
 
 function replaceOrderState(order: CartonOrderResponse, { refreshSchedule = true } = {}) {
-  if (activeTab.value === 'orders') {
+  const kind = mainLedgerKind(order)
+  const inLedger = activeTab.value === 'orders' && (unifiedKind.value === 'ALL' || unifiedKind.value === kind)
+  if (inLedger) {
     const index = unifiedEntries.value.findIndex(entry => entry.order?.order_no === order.order_no)
-    if (index < 0) unifiedEntries.value.unshift({ kind: 'PURCHASE', order })
-    else unifiedEntries.value[index] = { kind: 'PURCHASE', order }
+    if (index < 0) unifiedEntries.value.unshift({ kind, order })
+    else unifiedEntries.value[index] = { kind, order }
   }
   const scheduleIndex = scheduleOrderRecords.value.findIndex(item => item.id === order.id)
   scheduleOrderRecords.value = scheduleIndex < 0 ? [...scheduleOrderRecords.value, order]
     : scheduleOrderRecords.value.map(item => item.id === order.id ? order : item)
-  if (activeTab.value === 'orders' && !orderPageNumbers.value.includes(order.order_no)) {
+  if (inLedger && !orderPageNumbers.value.includes(order.order_no)) {
     orderPageNumbers.value = [order.order_no, ...orderPageNumbers.value]
     orderTotal.value += 1
   }
@@ -4882,8 +5115,9 @@ function replaceOrderState(order: CartonOrderResponse, { refreshSchedule = true 
 }
 
 async function createLocalOrder() {
+  if (!apiConnected.value) return
   orderFeedbackMessage.value = ''
-  if (!canIssuePurchaseOrders.value) {
+  if (!(specialEditor.value ? canCreateSpecial.value : canIssuePurchaseOrders.value)) {
     setOrderFeedback('当前没有本厂区订单维护权限，草稿保留在本机；请刷新权限后再创建订单。')
     return
   }
@@ -4908,6 +5142,11 @@ async function createLocalOrder() {
     setOrderFeedback('补建订单的合同号和货号须对应原送货行；其他合同或货号请分别补建。')
     return
   }
+  if (!editingOrderNo.value && !specialEditor.value && orderForm.materials.some(material =>
+    invalidCartonBoxSpecification(material.packagingType, material.specification, orderForm.quantityBasis === 'EXPLICIT'))) {
+    setOrderFeedback(cartonBoxSpecificationError)
+    return
+  }
   const validMaterials = orderForm.materials.filter((material) =>
     material.packagingType.trim()
     && (orderForm.quantityBasis === 'EXPLICIT' ? Number(material.requiredQuantity) > 0 : material.paperQuality.trim() && material.specification.trim() && !orderFormDemands.value[orderForm.materials.indexOf(material)]?.error && Number(orderFormDemands.value[orderForm.materials.indexOf(material)]?.actual) > 0),
@@ -4917,12 +5156,12 @@ async function createLocalOrder() {
     ?? (currentOrder && currentOrder.customer_code === orderForm.customerCode ? {
       customer_code: currentOrder.customer_code,
       customer_name: currentOrder.customer_name,
-    } : null)
+    } : specialEditor.value && !orderForm.customerCode && !orderDraftCustomerQuery.value.trim() ? { customer_code: '', customer_name: '' } : null)
   if (!selectedCustomer) {
     setOrderFeedback('表单核对未通过：请先搜索并选择客户；新客户须由有高级维护权限的人员核对并保存。')
     return
   }
-  if (!responsibleForCustomer(selectedCustomer.customer_code)) {
+  if (selectedCustomer.customer_code && !specialOnlyAccess.value && !responsibleForCustomer(selectedCustomer.customer_code)) {
     setOrderFeedback('当前未获该客户的操作授权；若负责人已授权，请重新点选客户后重试，否则请联系负责人或主管核对。')
     return
   }
@@ -4931,7 +5170,7 @@ async function createLocalOrder() {
     setOrderFeedback('请核对每条纸品的每箱重量：重量不得为负，毛重不能小于净重。')
     return
   }
-  if (!orderForm.contractNo.trim() || !orderForm.itemNo.trim() || validMaterials.length !== orderForm.materials.length) {
+  if ((!specialEditor.value && (!orderForm.contractNo.trim() || !orderForm.itemNo.trim())) || validMaterials.length !== orderForm.materials.length) {
     setOrderFeedback('表单核对未通过：请填写合同号、货号，并补齐每条纸品明细的类型、纸质、规格和每箱个数。')
     return
   }
@@ -4939,7 +5178,7 @@ async function createLocalOrder() {
     setOrderFeedback('原尺寸缺少单位，请在基础资料核实并补齐包装尺寸单位后重新选用；个人尺寸习惯不会覆盖已有规格。')
     return
   }
-  if (!BUSINESS_IDENTIFIER_RE.test(orderForm.contractNo.trim()) || !BUSINESS_IDENTIFIER_RE.test(orderForm.itemNo.trim())) {
+  if ([orderForm.contractNo, orderForm.itemNo].some(value => value.trim() && !BUSINESS_IDENTIFIER_RE.test(value.trim()))) {
     setOrderFeedback('表单核对未通过：合同号和货号仅允许中英文、数字、空格及 - _ . / # ( ) + &，且首尾必须为文字或数字。')
     return
   }
@@ -4951,7 +5190,7 @@ async function createLocalOrder() {
     setOrderFeedback('表单核对未通过：请选择下单日期。')
     return
   }
-  if (!currentOrder && !orderForm.customerDueDate) {
+  if (!specialEditor.value && !currentOrder && !orderForm.customerDueDate) {
     setOrderFeedback('表单核对未通过：请选择客户交期，系统会自动生成计划交期。')
     return
   }
@@ -4966,12 +5205,8 @@ async function createLocalOrder() {
   const matchingProduct = orderRecords.value.find((order) =>
     order.item_no.trim().toLowerCase() === orderForm.itemNo.trim().toLowerCase() && order.product_name.trim(),
   )
-  if (!currentOrder && !orderForm.productName.trim() && !matchingProduct) {
+  if (!specialEditor.value && !currentOrder && !orderForm.productName.trim() && !matchingProduct) {
     setOrderFeedback('表单核对未通过：该货号尚无历史产品名称，请先填写产品名称；后续再用同一货号时会自动带出。')
-    return
-  }
-  if (currentOrder && orderChangeReason.value.trim().length < 4) {
-    setOrderFeedback('表单核对未通过：修改正式订单必须填写至少 4 个字的修改原因。')
     return
   }
 
@@ -4992,11 +5227,13 @@ async function createLocalOrder() {
   try {
     const payload = {
       factory_id: factoryId,
+      ...(specialEditor.value ? { order_kind: editorKind.value } : {}),
       customer_code: selectedCustomer.customer_code,
       customer_name: selectedCustomer.customer_name,
       supplier_id: orderForm.supplierId || undefined,
       contract_no: orderForm.contractNo.trim(),
       customer_po: orderForm.customerPo.trim(),
+      ...(specialEditor.value ? { requester_name: orderForm.requesterName?.trim(), workshop_id: orderForm.workshopId } : {}),
       item_no: orderForm.itemNo.trim(),
       product_name: orderForm.productName.trim(),
       quantity_basis: orderForm.quantityBasis,
@@ -5015,7 +5252,7 @@ async function createLocalOrder() {
         gross_weight_kg: material.grossWeight == null || material.grossWeight === '' ? null : Number(material.grossWeight),
         packaging_type: material.packagingType.trim(),
         paper_quality: material.paperQuality.trim(),
-        specification: material.specification.trim(),
+        specification: editingOrderNo.value ? material.specification.trim() : normalizeCartonOrderSpecification(material.specification),
         dimension_unit: material.dimensionUnit,
         quantity_rule: orderForm.quantityBasis === 'CALCULATED' ? material.quantityRule ?? null : null,
         usage_quantity: material.quantityRule?.mode === 'PER_CARTON' || material.unitsPerCarton === '' ? null : Number(material.unitsPerCarton),
@@ -5032,7 +5269,7 @@ async function createLocalOrder() {
       ...(scheduleSource ? { schedule_source: { batch_id: scheduleSource.batchId,
         source_sheet: scheduleSource.row.source_sheet!, source_row: scheduleSource.row.source_row! } } : {}) }
     if (!currentOrder) {
-      pendingOrderSubmission = orderSubmissionFor(createPayload, pendingOrderSubmission)
+      pendingOrderSubmission.value = orderSubmissionFor(createPayload, pendingOrderSubmission.value)
       persistNewOrderDraft()
       try { if (savedDraftContext) submittedDraftRaw = window.localStorage.getItem(orderDraftKey(savedDraftContext)) } catch { /* Preserve the in-memory request identity. */ }
     }
@@ -5043,7 +5280,7 @@ async function createLocalOrder() {
       })
       : await cartonProcurementApi.createOrder({
         ...createPayload,
-        request_id: pendingOrderSubmission!.requestId,
+        request_id: pendingOrderSubmission.value!.requestId,
       })
     savedOrderNo = saved.order_no
     if (supplierSource && factoryId === selectedFactoryId.value && formGeneration === orderFormContextGeneration) {
@@ -5154,6 +5391,7 @@ function closeSubmitSupplierDialog() {
 }
 
 async function confirmSubmitSupplierOrder() {
+  if (!apiConnected.value) return
   if (submittingSupplierOrder.value) return
   clearActionNotice()
   if (bulkSubmitSupplierOrderNos.value.length) {
@@ -5268,10 +5506,11 @@ function openCancelOrder(orderNo: string) {
     return
   }
   cancelOrderNo.value = orderNo
-  cancelOrderReason.value = '客户取消订单'
+  cancelOrderReason.value = ''
 }
 
 async function confirmCancelOrder() {
+  if (!apiConnected.value) return
   clearActionNotice()
   const factoryId = selectedFactoryId.value
   const isBulk = cancelOrderNo.value === '__BULK__'
@@ -5284,10 +5523,6 @@ async function confirmCancelOrder() {
   }
   if (!orders.length) {
     reportActionFailure('未找到需要取消的正式订单，请刷新后重试。')
-    return
-  }
-  if (cancelOrderReason.value.trim().length < 4) {
-    reportActionFailure('取消正式订单必须填写至少 4 个字的原因。')
     return
   }
   cancellingOrder.value = true
@@ -5314,6 +5549,7 @@ async function confirmCancelOrder() {
 }
 
 function auditEventLabel(eventType: string) {
+  const serverLabel = auditLabels.value[eventType]
   return ({
     ORDER_DATES_CHANGED: '订单交期调整', ORDER_RUSH_MARKED: '标记催货', ORDER_RUSH_CLEARED: '取消催货', SUPPLIER_CANCELLATION_ACKNOWLEDGED: '供应商收到取消通知',
     SUPPLIER_SHIPMENT_DEFERRED: '暂未到货，继续待收', SUPPLIER_SHIPMENT_NON_ARRIVAL_REOPENED: '更正未到货，重新待收',
@@ -5371,7 +5607,7 @@ function auditEventLabel(eventType: string) {
     CLOSING_UNLOCKED: '主管解锁月结',
     CARTON_MARK_TEMPLATE_CREATED: '唛头模板创建',
     CARTON_MARK_TEMPLATE_RECHECKED: '唛头模板复核',
-  } as Record<string, string>)[eventType] ?? auditLabels.value[eventType] ?? eventType
+  } as Record<string, string>)[eventType] ?? (serverLabel && serverLabel !== eventType ? serverLabel : '其他纸箱操作')
 }
 
 function auditEntityLabel(row: CartonAuditEventResponse) {
@@ -5383,6 +5619,8 @@ function auditEntityLabel(row: CartonAuditEventResponse) {
 }
 
 function clearAuditFilters() {
+  auditPage.value = 1
+  auditSort.value = 'DESC'
   auditSearch.value = ''
   auditEventFilter.value = 'ALL'
   auditActorFilter.value = 'ALL'
@@ -5444,7 +5682,7 @@ function openBulkCancelOrders() {
   }
   if (selectedSpecialOrderIds.value.length) { openUnifiedBatch('CANCEL', selectedUnifiedEntries.value); return }
   cancelOrderNo.value = '__BULK__'
-  cancelOrderReason.value = '客户取消订单'
+  cancelOrderReason.value = ''
 }
 
 function toggleVisibleOrders(selected: boolean) {
@@ -5457,7 +5695,8 @@ function toggleVisibleOrders(selected: boolean) {
 }
 
 function openOrderDetails(orderNo: string) {
-  if (apiConnected.value && orderRecords.value.some(row => row.factory_id === selectedFactoryId.value && row.order_no === orderNo)) selectAssistantCarton(`PURCHASE:${orderNo}`, orderNo)
+  const row = orderRecords.value.find(item => item.factory_id === selectedFactoryId.value && item.order_no === orderNo)
+  if (apiConnected.value && row) selectAssistantCarton(`${row.order_kind && row.order_kind !== 'REGULAR' ? row.order_kind : 'PURCHASE'}:${orderNo}`, orderNo)
   specialPreviewRequest.value = null
   orderDetailNo.value = orderNo
   orderDetailPinned.value = true
@@ -5495,6 +5734,7 @@ function toggleVisibleInventoryBalances(selected: boolean) {
 }
 
 function clearInventoryBalanceFilters() {
+  inventoryBalanceSort.value = 'DEFAULT'
   inventoryBusinessKind.value = 'ALL'; inventoryPaperType.value = ''; inventoryUnit.value = ''
   warehouseFilter.value = ''; locationFilter.value = ''
   selectedCustomer.value = '全部客户'
@@ -5552,6 +5792,44 @@ function validatePaperTargets(order: CartonOrderResponse, targets: Record<string
   return changed
 }
 const appendByPaper = ref(false), reduceByPaper = ref(false)
+const undoOrder = ref<CartonOrderResponse | null>(null)
+const undoIssue = ref('')
+const undoReason = ref('')
+const undoBusy = ref(false)
+let undoRequestId = ''
+function openUndoReplenishment(number: string) {
+  const order = orderRecords.value.find(item => item.order_no === number)
+  if (!order?.undoable_replenishments?.length || !canIssuePurchaseOrders.value || !canWriteCartonInventory.value || !responsibleForOrder(number)) return
+  undoOrder.value = order
+  undoIssue.value = order.undoable_replenishments[0]!.issue_id
+  undoReason.value = ''
+  undoRequestId = createRandomUuid()
+  openOrderMoreMenu.value = ''
+}
+async function confirmUndoReplenishment() {
+  const order = undoOrder.value
+  if (!apiConnected.value || !order || undoBusy.value || order.factory_id !== selectedFactoryId.value
+    || !canIssuePurchaseOrders.value || !canWriteCartonInventory.value || !responsibleForOrder(order.order_no)) return
+  undoBusy.value = true
+  try {
+    await cartonProcurementApi.undoReplenishment(order, undoIssue.value, undoReason.value.trim(), undoRequestId)
+    undoOrder.value = null
+    await refreshAfterSavedAction('补单已撤销，原坏损库存已回补，已通知东康停供。', order.factory_id)
+  } catch (error) { reportActionFailure(getApiErrorMessage(error)) }
+  finally { undoBusy.value = false }
+}
+
+function switchQuantityTab(orderNo: string, tab: 'append' | 'reduce') {
+  if (!apiConnected.value || appendingOrder.value || reducingOrder.value) return
+  if (tab === 'append' && canAppendOrder(orderNo)) {
+    reduceOrderNo.value = ''
+    openAppendOrder(orderNo)
+  } else if (tab === 'reduce' && canReduceSubmittedOrder(orderNo)) {
+    appendOrderNo.value = ''
+    openReduceOrder(orderNo)
+  }
+}
+
 function openAppendOrder(orderNo: string) {
   const order = orderRecords.value.find((item) => item.order_no === orderNo)
   if (!order || !canAppendOrder(orderNo)) {
@@ -5571,6 +5849,7 @@ function openAppendOrder(orderNo: string) {
 }
 
 async function confirmAppendOrder() {
+  if (!apiConnected.value || !canAppendOrder(appendOrderNo.value)) return
   clearActionNotice()
   const factoryId = selectedFactoryId.value
   const order = orderRecords.value.find((item) => item.order_no === appendOrderNo.value)
@@ -5626,6 +5905,7 @@ function openReduceOrder(orderNo: string) {
 }
 
 async function confirmReduceOrder() {
+  if (!apiConnected.value || !canReduceSubmittedOrder(reduceOrderNo.value)) return
   clearActionNotice()
   const factoryId = selectedFactoryId.value
   const order = orderRecords.value.find((item) => item.order_no === reduceOrderNo.value)
@@ -5732,7 +6012,7 @@ function closePurchaseOrderDialog() {
 async function issuePendingPurchaseOrder() {
   const order = purchaseOrderDialogRecord.value
   const context = purchaseOrderContextRecord.value
-  if (!order || !context?.can_generate || !canIssuePurchaseOrders.value || !responsibleForCustomer(order.customer_code) || issuingPurchaseOrder.value) return
+  if (!apiConnected.value || !order || !context?.can_generate || !canIssuePurchaseOrders.value || !responsibleForCustomer(order.customer_code) || issuingPurchaseOrder.value) return
   issuingPurchaseOrder.value = true
   const factoryId = selectedFactoryId.value
   let issuedDocumentNo = ''
@@ -5828,7 +6108,7 @@ async function exportSelectedPurchaseOrders() {
   if (!selectedOrderNos.value.length || exportingSelectedOrders.value) return
   if (!apiConnected.value) {
     combinedPurchaseOrderTone.value = 'error'
-    combinedPurchaseOrderMessage.value = '后端未连接，当前演示订单不能导出；请刷新页面或重新登录后再试。'
+    combinedPurchaseOrderMessage.value = '后端未连接，当前订单不能导出；请刷新页面或重新登录后再试。'
     return
   }
 
@@ -5938,6 +6218,7 @@ function openInventoryRelocation(row: InventoryBalanceRow, event: Event) {
 }
 
 async function submitInventoryRelocation() {
+  if (!apiConnected.value) return
   const target = relocationTarget.value
   const factoryId = selectedFactoryId.value
   if (!target || relocationBusy.value) return
@@ -6064,6 +6345,7 @@ async function refreshInventoryLedger() {
 }
 
 async function submitInventoryOperation() {
+  if (!apiConnected.value) return
   if (inventoryOperationBusy.value) return
   if (outboundKind.value === 'RETURN' && (!inventoryReturnDate.value || inventoryReturnDate.value > businessTodayIso())) {
     inventoryOperationFeedback.value = '请填写不晚于今天的实际退货交接日期。'
@@ -6342,7 +6624,7 @@ async function openReceiptHistoryDocument(receipt: CartonReceiptResponse, reente
   const factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
   try {
     const [orders, locations] = await Promise.all([
-      cartonProcurementApi.listOrders(factory, { responsibilityScope: receiptViewScope }), cartonPositionsApi.locations(factory),
+      cartonProcurementApi.listOrders(factory, { responsibilityScope: receiptViewScope, orderKind: 'ALL', receiving: true }), cartonPositionsApi.locations(factory),
     ])
     if (factory !== selectedFactoryId.value || viewer !== authStore.currentUser?.id || authorization !== authStore.authorizationVersion) return
     orderRecords.value = orders; localOrders.splice(0, localOrders.length, ...orders.map(mapOrder)); inventoryLocations.value = locations
@@ -6488,6 +6770,7 @@ async function deleteEditingCustomer() {
 }
 
 async function saveCustomer() {
+  if (!apiConnected.value) return
   if (savingCustomer.value) return
   customerEditError.value = ''
   if (customerForm.factory_id !== selectedFactoryId.value) { customerEditError.value = '厂区已变更，请重新打开客户资料。'; return }
@@ -6538,7 +6821,7 @@ async function issueSelectedPurchaseOrders() {
   if (!selectedOrderNos.value.length || issuingSelectedPurchaseOrders.value) return
   if (!apiConnected.value) {
     combinedPurchaseOrderTone.value = 'error'
-    combinedPurchaseOrderMessage.value = '后端未连接，当前演示订单不能生成供应商采购单。'
+    combinedPurchaseOrderMessage.value = '后端未连接，当前订单不能生成供应商采购单。'
     return
   }
   const orders = selectedOrders.value.map(order => ({ ...order }))
@@ -6623,15 +6906,17 @@ async function issueSelectedPurchaseOrders() {
   }
 }
 
-function resetOrderForm() {
+function resetOrderForm(kind: typeof editorKind.value = 'REGULAR') {
   const previousSuspend = suspendOrderDraft
   suspendOrderDraft = true
   orderDraftSessionActive = false
+  editorKind.value = kind
+  activeOrderDraftContext = currentOrderDraftContext.value
   orderDraftStatus.value = ''
   orderDraftStorageError.value = ''
   orderDraftNotice.value = ''
   orderDraftCustomerQuery.value = ''
-  pendingOrderSubmission = null
+  pendingOrderSubmission.value = null
   orderFeedbackMessage.value = ''
   chosenMaster.value = null
   const remembered = readOrderFormMemory()
@@ -6642,17 +6927,18 @@ function resetOrderForm() {
   orderChangeReason.value = ''
   orderForm.customerCode = ''
   orderForm.supplierId = ''
+  orderForm.requesterName = ''
+  orderForm.workshopId = ''
   orderForm.customerPo = ''
   orderForm.contractNo = ''
   orderForm.itemNo = ''
   orderForm.productName = ''
-  orderForm.quantityBasis = 'CALCULATED'
-  orderForm.orderQuantity = 0
+  orderForm.quantityBasis = kind === 'REGULAR' ? 'CALCULATED' : 'EXPLICIT'
+  orderForm.orderQuantity = kind === 'REGULAR' ? 0 : ''
   orderForm.orderDate = businessTodayIso()
   orderForm.customerDueDate = ''
   orderForm.dueDate = ''
-  orderDueDateManual.value = false
-  orderForm.planDateManual = false
+  orderDueDateManual.value = kind !== 'REGULAR'
   orderForm.rush = false
   orderForm.rushReason = ''
   orderForm.note = ''
@@ -6729,9 +7015,10 @@ function applyHistoryItemSuggestion(suggestion: CartonOrderHistorySuggestionResp
   actionMessage.value = `已复用历史货号 ${suggestion.item_no} 最近订单 ${suggestion.latest_order_no} 的客户、产品名称和 ${suggestion.lines.length} 条纸品资料；本次合同、数量和日期未覆盖。`
 }
 
-function openOrderModal() {
-  if (savingOrder.value || !canIssuePurchaseOrders.value) return
-  resetOrderForm()
+function openOrderModal(kind: typeof editorKind.value = 'REGULAR') {
+  if (savingOrder.value || (kind === 'REGULAR' ? !canIssuePurchaseOrders.value : !canCreateSpecial.value)) return
+  const wasOpen = showOrderModal.value
+  resetOrderForm(kind)
   orderDraftStatus.value = ''
   orderDraftNotice.value = ''
   const context = currentOrderDraftContext.value
@@ -6739,7 +7026,15 @@ function openOrderModal() {
   if (hasStoredOrderDraft.value) orderDraftStatus.value = '本机有未完成的草稿；点“继续上次草稿”恢复，或直接填写新单。'
   orderDraftSessionActive = true
   showOrderModal.value = true
-  void refreshResponsibilities()
+  if (!wasOpen) void refreshResponsibilities()
+}
+
+function switchNewOrderKind(kind: string) {
+  if (orderEditorKindLocked.value || kind === editorKind.value
+    || (kind !== 'REGULAR' && kind !== 'SAMPLE' && kind !== 'WORKSHOP_MISC')
+    || !orderEditorKinds.value.some(option => option.value === kind) || !persistNewOrderDraft()) return
+  openOrderModal(kind)
+  if (hasStoredOrderDraft.value) resumeNewOrderDraft()
 }
 
 function scheduleSourceRow(row: WeeklyCheckRow) {
@@ -7002,6 +7297,8 @@ function copyOrderInformation(orderNo: string) {
   copiedOrderNo.value = order.order_no
   orderForm.customerCode = order.customer_code
   orderForm.supplierId = order.supplier_id
+  orderForm.requesterName = order.requester_name || ''
+  orderForm.workshopId = order.workshop_id || ''
   orderForm.customerPo = order.customer_po || ''
   orderForm.contractNo = order.contract_no
   orderForm.itemNo = order.item_no
@@ -7038,12 +7335,13 @@ function openEditOrderModal(orderNo: string) {
     reportActionFailure('未找到需要修改的正式订单，请刷新后重试。')
     return
   }
-  if (order.status !== 'CONFIRMED') {
+  if (!canEditDraft(orderNo)) {
     reportActionFailure('订单确认并锁定后不能再修改。')
     return
   }
   if (!persistNewOrderDraft()) return
   orderDraftSessionActive = false
+  editorKind.value = order.order_kind || 'REGULAR'
   editingOrderNo.value = order.order_no
   orderFeedbackMessage.value = ''
   copiedOrderNo.value = ''
@@ -7051,6 +7349,8 @@ function openEditOrderModal(orderNo: string) {
   orderChangeReason.value = '修正订单录入信息'
   orderForm.customerCode = order.customer_code
   orderForm.supplierId = order.supplier_id
+  orderForm.requesterName = order.requester_name || ''
+  orderForm.workshopId = order.workshop_id || ''
   orderForm.customerPo = order.customer_po || ''
   orderForm.contractNo = order.contract_no
   orderForm.itemNo = order.item_no
@@ -7586,22 +7886,20 @@ function reportEmptyImport(batch: CartonImportBatchResponse, label: string) {
   reportActionFailure(`${label}文件已接收，但未识别到有效明细：${reasons}。导入记录已保留，请核对原文件后重试。`, 'warning')
 }
 
-function setReceiptFeedback(message: string, tone: 'error' | 'success' = 'error') {
+function setReceiptFeedback(message: string, tone: 'error' | 'warning' = 'error') {
   receiptFeedbackMessage.value = message
   receiptFeedbackTone.value = tone
-  if (tone === 'error') reportActionFailure(message)
-  else actionMessage.value = message
+  reportActionFailure(message, tone)
 }
 
 async function finishPostedReceipt(message: string, factoryId: ProductionFactoryContextId) {
   const viewerKey = specialViewerKey.value
-  setReceiptFeedback(message, 'success')
+  receiptFeedbackMessage.value = ''
+  actionMessage.value = message
+  actionNoticeTone.value = 'success'
+  actionNoticeMessage.value = message
   const closeManualEntry = receiptEntryMode.value === 'MANUAL'
-  if (closeManualEntry) {
-    showReceiptDialog.value = false
-    actionNoticeTone.value = 'success'
-    actionNoticeMessage.value = message
-  }
+  if (closeManualEntry) showReceiptDialog.value = false
   let refreshError: string | undefined
   try {
     const refresh = await refreshAfterSavedAction(message, factoryId)
@@ -7612,7 +7910,7 @@ async function finishPostedReceipt(message: string, factoryId: ProductionFactory
     reportActionFailure(`${message} 台账刷新失败：${refreshError}。请刷新页面查看，勿重复入库。`, 'warning')
   }
   if (!closeManualEntry && refreshError && factoryId === selectedFactoryId.value && viewerKey === specialViewerKey.value) {
-    setReceiptFeedback(`${message} 台账刷新失败：${refreshError}。请刷新页面查看，勿重复入库。`, 'success')
+    setReceiptFeedback(`${message} 台账刷新失败：${refreshError}。请刷新页面查看，勿重复入库。`, 'warning')
   }
 }
 
@@ -7974,15 +8272,6 @@ async function confirmClosingDecision() {
   }
 }
 
-function openReceiptCostPricing(line: CartonReceiptResponse['lines'][number]) {
-  const receipt = receiptDetailTarget.value
-  if (!receipt || receipt.factory_id !== selectedFactoryId.value || receipt.status !== 'POSTED' || !line.pending_cost_movement_id) return
-  openPriceConfirmation({ movement_id: line.pending_cost_movement_id,
-    document_no: receipt.original_delivery_note_no || receipt.delivery_note_no,
-    item_no: line.item_no, packaging_type: line.packaging_type, currency: line.currency, unit: line.unit })
-  closeReceiptDetails()
-}
-
 function openPriceConfirmation(issue: NonNullable<typeof pricingTarget.value>) {
   pricingTarget.value = issue
   pricingAmount.value = ''
@@ -8000,10 +8289,6 @@ async function confirmClosingPrice() {
   }
   if (Number(pricingAmount.value) === 0 && !pricingZeroConfirmed.value) {
     pricingFeedback.value = '零单价需要明确勾选免费物料。'
-    return
-  }
-  if (pricingReason.value.trim().length < 4) {
-    pricingFeedback.value = '请填写至少 4 个字的核价依据。'
     return
   }
   const factoryId = selectedFactoryId.value
@@ -8201,6 +8486,7 @@ async function advanceException(displayId: string) {
 }
 
 function refreshDemo() {
+  if (activeTab.value === 'carton-marks') quickAssetRefresh.value++
   void loadBackendData(selectedFactoryId.value, { forceDashboard: true })
   void loadSupplierReminders()
   void supplierChangeTasksRef.value?.refresh?.()
@@ -8210,7 +8496,12 @@ function refreshDemo() {
 const splitOrder = ref<CartonOrderResponse | null>(null)
 const splitReceiptConfirmation = ref('')
 const canCreateSplits = computed(() => canIssuePurchaseOrders.value && !!splitOrder.value && (!splitOrder.value.supplier_acceptance?.issue_id || canAdjustSubmittedOrders.value) && responsibleForCustomer(splitOrder.value.customer_code))
+function isRegularOrder(number: string) {
+  return (orderRecords.value.find(order => order.order_no === number)?.order_kind || 'REGULAR') === 'REGULAR'
+}
+
 function splitEntryVisible(number: string) {
+  if (!isRegularOrder(number)) return false
   const order = orderRecords.value.find(order => order.order_no === number)
   if (order && ['DRAFT', 'CONFIRMED'].includes(order.status) && !order.order_split && !order.split_records?.length) return canIssuePurchaseOrders.value
   return !!order && (['DRAFT', 'CONFIRMED', 'PENDING_SUPPLIER', 'PARTIALLY_RECEIVED'].includes(order.status) || !!order.split_records?.length || !!order.order_split || !!order.print_split)
@@ -8244,7 +8535,13 @@ watch(customerViewScope, () => { clearUnifiedSelection(); orderPage.value = 1;
 watch([selectedFactoryId, () => authStore.currentUser?.id, () => authStore.authorizationVersion,
   () => authStore.authzMode, () => authStore.currentUser?.identity?.effective_context_key,
   () => authStore.currentUser?.identity?.employment_epoch,
-], () => { legacyReceiptCorrection.value = null; responsibilities.value = emptyResponsibilities(); void refreshResponsibilities() }, { immediate: true })
+], () => {
+  legacyReceiptCorrection.value = null
+  responsibilities.value = emptyResponsibilities()
+  responsibilityGeneration++
+  // On ledger entry, start the order and customer reads before the auxiliary responsibility query.
+  if (activeTab.value !== 'orders' || showOrderModal.value) void refreshResponsibilities()
+}, { immediate: true })
 watch(selectedFactoryId, () => { closeOrderSplit(); splitReceiptConfirmation.value = '' })
 watch(showReceiptDialog, () => { splitReceiptConfirmation.value = '' })
 const splitReceiptLines = computed(() => currentReceipt.value
@@ -8353,7 +8650,7 @@ watch([activeTab, selectedFactoryId], () => {
 watch([selectedFactoryId, selectedWeeklyBatchId, activeTab, specialViewerKey], () => {
   scheduleMarkReview.value = null; scheduleMarkReason.value = ''; scheduleMarkGeneration++; scheduleMarkBusy.value = ''
 }, { flush: 'sync' })
-watch(() => currentOrderDraftContext.value ? orderDraftKey(currentOrderDraftContext.value) : `anonymous:${selectedFactoryId.value}`, () => {
+watch([() => authStore.currentUser?.id, () => authStore.currentUser?.identity?.employment_epoch ?? 1, selectedFactoryId], () => {
   persistNewOrderDraft()
   orderFormContextGeneration++
   savingOrder.value = false
@@ -8361,11 +8658,10 @@ watch(() => currentOrderDraftContext.value ? orderDraftKey(currentOrderDraftCont
   submitSupplierOrderNo.value = ''; bulkSubmitSupplierOrderNos.value = []; submittingSupplierOrder.value = false
   showOrderModal.value = false
   resetOrderForm()
-  activeOrderDraftContext = currentOrderDraftContext.value
   historyItemSearchGeneration++
 }, { flush: 'sync' })
 watch(canIssuePurchaseOrders, allowed => {
-  if (!allowed && showOrderModal.value) {
+  if (!allowed && !specialEditor.value && showOrderModal.value) {
     persistNewOrderDraft()
     orderFormContextGeneration++
     savingOrder.value = false
@@ -8427,7 +8723,6 @@ const cartonNavigationMessage = computed(() => {
     [closingBusyId.value, '处理月结'], [exceptionBusyId.value, '处理异常'], [pricingBusy.value, '保存核价结果'],
     [relocationBusy.value, '提交调仓'], [replenishing.value, '提交补单'], [deletingOrders.value, '删除订单'],
     [undoingImport.value, '撤销导入'], [receiptCorrectionBusy.value || reversalBusy.value, '处理收料冲销或更正'],
-    [specialDialogOpen.value && specialDialogBusy.value, '提交样板／杂单操作'],
   ]
   const running = pending.find(([enabled]) => enabled)
   if (running) return `正在${running[1]}，请等待完成后再切换页面。`
@@ -8445,8 +8740,7 @@ const cartonNavigationMessage = computed(() => {
     [replenishTarget.value, '补单'], [receiptCorrectionTarget.value, '收料更正'], [closingDecision.value, '月结确认'],
     [deleteOrderTarget.value || deleteOrderTargets.value.length, '删除订单确认'], [undoImportTarget.value, '撤销导入确认'],
     [unifiedBatchOpen.value, '订单批量处理'], [batchAppendOpen.value, '批量追加'], [demandImportOpen.value, '订单导入'],
-    [specialDialogOpen.value && (specialCreate.value || specialEditorMode.value), '样板／杂单编辑'],
-    [specialReceiptOpen.value, '样板／杂单收料'], [orderStockActionTarget.value, '订单库存操作'],
+    [orderStockActionTarget.value, '订单库存操作'],
     [submitSupplierOrderNo.value || bulkSubmitSupplierOrderNos.value.length, '发送采购单确认'], [cancelOrderNo.value, '取消订单确认'],
   ]
   const editor = editors.find(([enabled]) => enabled)
@@ -8472,7 +8766,7 @@ onBeforeUnmount(registerAssistantSelection('carton-procurement', () => {
   if (cartonSourceId.value && !assistantCarton.value) return failed('原记录正在读取或已不可用，请完成读取后再带入曜灵。')
   if (activeTab.value === 'orders' && unifiedSelectionCount.value) {
     if (!selectionComplete.value) return failed('选中订单尚未完整读取，请刷新后重试。')
-    return cartonSelection(selectedFactoryId.value, selectedUnifiedEntries.value.map(entry => entry.order ? `PURCHASE:${entry.order.order_no}` : `${entry.kind}:${entry.special!.id}`), {})
+    return cartonSelection(selectedFactoryId.value, selectedUnifiedEntries.value.map(entry => entry.order ? `${mainLedgerKind(entry.order)}:${entry.order.order_no}` : `${entry.kind}:${entry.special!.id}`), {})
   }
   if (assistantCarton.value) {
     const selection = assistantCarton.value
@@ -8590,10 +8884,11 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               <h1 class="text-[14px] font-bold text-slate-950">{{ activeTabItem.label }}</h1>
               <span
                 class="rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset"
-                :class="apiConnected ? 'bg-emerald-50 text-emerald-700 ring-emerald-200' : 'bg-amber-50 text-amber-700 ring-amber-200'"
-              >{{ backendLoading ? '正在读取' : Object.keys(pageReadErrors).length ? '部分资料待重试' : '正式台账' }}</span>
+                :class="connectionBadge.tone"
+              >{{ connectionBadge.text }}</span>
             </div>
-            <p v-if="(!usesDashboardWorkspace && !apiConnected) || !actionMessage.startsWith('已连接 ')" class="mt-0.5 text-[11px] text-slate-500">{{ actionMessage }}</p>
+            <p v-if="!apiConnected && !backendLoading" class="mt-0.5 text-[11px] text-slate-500">当前仅可查看，恢复连接后可继续办理。</p>
+            <p v-if="!actionMessage.startsWith('已连接 ') && (apiConnected || backendLoading || actionMessage !== initialReadMessage)" class="mt-0.5 text-[11px] text-slate-500">{{ actionMessage }}</p>
           </div>
         </div>
 
@@ -8822,7 +9117,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <input ref="historyOrderFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" aria-label="选择历史订单文件" @change="handleHistoryOrderFile">
             <input ref="demandFileInput" type="file" accept=".xlsx" class="hidden" aria-label="选择样板杂单新建需求文件" @change="selectedDemandFile">
             <PopoverRoot v-model:open="orderImportMenuOpen">
-              <PopoverTrigger as-child><button type="button" class="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold" aria-label="订单导入入口" @click="orderImportTrigger = $event.currentTarget as HTMLButtonElement"><Upload class="size-4" />导入 / 模板<ChevronDown class="size-3" /></button></PopoverTrigger>
+              <PopoverTrigger as-child><button type="button" class="inline-flex h-9 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold disabled:opacity-40" :disabled="!apiConnected" aria-label="订单导入入口" @click="orderImportTrigger = $event.currentTarget as HTMLButtonElement"><Upload class="size-4" />导入 / 模板<ChevronDown class="size-3" /></button></PopoverTrigger>
               <PopoverPortal><PopoverContent @close-auto-focus="event => { if (orderImportKind) event.preventDefault() }" align="end" :side-offset="6" :collision-padding="8" class="z-[75] w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
                 <button v-if="canIssuePurchaseOrders" type="button" :disabled="!apiConnected" class="w-full rounded-lg px-3 py-2.5 text-left text-xs font-semibold hover:bg-teal-50 disabled:opacity-40" @click="openOrderImport('REGULAR')">{{ pendingRegularImport ? '核对正单导入结果' : '导入正单' }}<span class="mt-1 block text-[11px] font-normal text-slate-500">新下正单 / 支持自有 Excel</span></button>
                 <button type="button" :disabled="!apiConnected || !canCreateSpecial" class="w-full rounded-lg px-3 py-2.5 text-left text-xs font-semibold hover:bg-teal-50 disabled:opacity-40" @click="openOrderImport('DEMAND')">{{ pendingDemandImport ? '核对需求导入结果' : '导入样板／杂单需求' }}<span class="mt-1 block text-[11px] font-normal text-slate-500">支持自有 Excel / 下载参考模板</span></button>
@@ -8830,9 +9125,9 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               </PopoverContent></PopoverPortal>
             </PopoverRoot>
             <PopoverRoot v-model:open="newOrderEntryOpen">
-              <PopoverTrigger :disabled="!canIssuePurchaseOrders && (!apiConnected || !canCreateSpecial)" class="inline-flex h-9 items-center gap-2 rounded-lg bg-teal-700 px-3.5 text-xs font-bold text-white disabled:opacity-40" aria-label="新建订单"><Plus class="size-4" />新建订单<ChevronDown class="size-3" /></PopoverTrigger>
+              <PopoverTrigger :disabled="!apiConnected || (!canIssuePurchaseOrders && !canCreateSpecial)" class="inline-flex h-9 items-center gap-2 rounded-lg bg-teal-700 px-3.5 text-xs font-bold text-white disabled:opacity-40" aria-label="新建订单"><Plus class="size-4" />新建订单<ChevronDown class="size-3" /></PopoverTrigger>
               <PopoverPortal><PopoverContent @close-auto-focus="event => { if (showOrderModal || specialDialogOpen) event.preventDefault() }" align="end" :side-offset="6" :collision-padding="8" aria-label="选择新建订单类型" class="z-[75] w-44 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
-                <button v-if="canIssuePurchaseOrders" type="button" aria-label="新建正单" class="w-full rounded-lg px-3 py-2.5 text-left text-xs font-semibold hover:bg-teal-50" @click="startNewOrder('PURCHASE')">正单</button>
+                <button v-if="canIssuePurchaseOrders" type="button" :disabled="!apiConnected" aria-label="新建正单" class="w-full rounded-lg px-3 py-2.5 text-left text-xs font-semibold hover:bg-teal-50" @click="startNewOrder('PURCHASE')">正单</button>
                 <button type="button" :disabled="!apiConnected || !canCreateSpecial" aria-label="新建样板单" class="w-full rounded-lg px-3 py-2.5 text-left text-xs font-semibold hover:bg-teal-50 disabled:opacity-40" @click="startNewOrder('SAMPLE')">样板</button>
                 <button type="button" :disabled="!apiConnected || !canCreateSpecial" aria-label="新建杂单" class="w-full rounded-lg px-3 py-2.5 text-left text-xs font-semibold hover:bg-teal-50 disabled:opacity-40" @click="startNewOrder('WORKSHOP_MISC')">杂单</button>
               </PopoverContent></PopoverPortal>
@@ -8841,53 +9136,58 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         </div>
 
         <div aria-label="订单台账与筛选" class="rounded-xl border border-slate-200 bg-white shadow-sm">
-        <div aria-label="订单交期提醒汇总" class="flex flex-wrap items-center gap-2 rounded-t-xl border-b border-slate-200 bg-white px-4 py-3 text-xs">
+        <div aria-label="订单交期提醒汇总" class="flex items-center overflow-x-auto whitespace-nowrap [&>button]:shrink-0 gap-2 rounded-t-xl border-b border-slate-200 bg-white px-4 py-3 text-xs">
           <span class="mr-1 font-semibold text-slate-600">计划交期</span>
-          <button v-for="item in ([{ value: 'ALL', label: '全部交期' }, { value: 'OVERDUE', label: '逾期', count: orderDueSummary.overdue }, { value: 'TODAY', label: '今日', count: orderDueSummary.today }, { value: 'DUE_SOON', label: '未来 3 天', count: orderDueSummary.dueSoon }] as const)" :key="item.value" type="button" :aria-label="`按交期查看：${item.label}`" :aria-pressed="orderDueFilter === item.value" :disabled="backendLoading" class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 font-semibold disabled:opacity-50" :class="orderDueFilter === item.value ? 'border-teal-700 bg-teal-700 text-white' : item.value === 'OVERDUE' && orderDueSummary.overdue > 0 ? 'border-red-200 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'" @click="orderDueFilter = item.value">{{ item.label }}<span v-if="'count' in item" class="tabular-nums">{{ ' ' + (backendLoading || pageReadErrors['订单台账'] ? '—' : item.count) }}</span></button>
+          <button v-for="item in ([{ value: 'ALL', label: '全部交期' }, { value: 'OVERDUE', label: '逾期', count: orderDueSummary.overdue }, { value: 'TODAY', label: '今日', count: orderDueSummary.today }, { value: 'DUE_SOON', label: '未来 3 天', count: orderDueSummary.dueSoon }, { value: 'UPCOMING', label: '后续交期', count: orderDueSummary.upcoming }] as const)" :key="item.value" type="button" :aria-label="`按交期查看：${item.label}`" :aria-pressed="orderDueFilter === item.value" :disabled="backendLoading" class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 font-semibold disabled:opacity-50" :class="orderDueFilter === item.value ? 'border-teal-700 bg-teal-700 text-white' : item.value === 'OVERDUE' && orderDueSummary.overdue > 0 ? 'border-red-200 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'" @click="orderDueFilter = item.value">{{ item.label }}<span v-if="'count' in item" class="tabular-nums">{{ ' ' + (backendLoading || pageReadErrors['订单台账'] ? '—' : item.count ?? '—') }}</span></button>
           <span class="text-[11px] text-slate-500">按当前筛选统计</span>
         </div>
 
-        <CartonFilterBar inline-actions label="订单筛选与批量操作" :more-label="secondaryOrderFilters.length ? `更多筛选（${secondaryOrderFilters.length} 项已设置）` : '更多筛选'" class="carton-order-filters">
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">类型</span><select v-model="unifiedKind" aria-label="订单类型筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option value="ALL">全部类型</option><option v-if="!specialOnlyAccess" value="PURCHASE">正单</option><option value="SAMPLE">样板</option><option value="WORKSHOP_MISC">杂单</option></select></label>
-<label v-if="!specialOnlyAccess" class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">客户</span><select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">订单状态</span><select v-model="orderStatusFilter" aria-label="订单状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option v-for="option in orderStatusOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
-<template #more>
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">供应商接单</span><select v-model="collaborationFilter" aria-label="供应商接单状态筛选" class="h-9 rounded-lg border bg-white px-3 text-[11px]"><option v-for="option in collaborationOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">计划交期</span><select v-model="orderDueFilter" aria-label="订单计划交期筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option value="ALL">全部计划交期</option><option value="OVERDUE">已逾期</option><option value="TODAY">今日交期</option><option value="DUE_SOON">3 天内</option><option value="UPCOMING">后续交期</option></select></label>
-<div class="carton-filter-field space-y-1"><span class="block text-[10px] font-bold text-slate-500">下单日期</span><DateRangeFilter v-model="orderDateRange" label="订单下单日期筛选" /></div>
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">排序</span><select v-model="orderSort" aria-label="订单排序" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option value="DUE_ASC">交期由近到远</option><option value="DUE_DESC">交期由远到近</option><option value="ORDER_DESC">下单日期最新</option></select></label>
-</template>
-<template #actions><button v-if="orderSort !== 'DUE_ASC'" type="button" class="h-9 rounded-lg border px-3 text-[11px]" @click="orderSort = 'DUE_ASC'">恢复默认排序</button><button type="button" aria-label="清空订单筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-600" @click="clearOrderFilters">清空筛选</button></template>
-<template #footer>
+        <CartonFilterBar label="订单筛选与批量操作" class="carton-order-filters" :active-more="secondaryOrderFilters">
+          <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">类型</span><select v-model="unifiedKind" aria-label="订单类型筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option value="ALL">全部类型</option><option v-if="!specialOnlyAccess" value="PURCHASE">正单</option><option value="SAMPLE">样板</option><option value="WORKSHOP_MISC">杂单</option></select></label>
+          <label v-if="!specialOnlyAccess" class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">客户</span><select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
+          <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">订单状态</span><select v-model="orderStatusFilter" aria-label="订单状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option v-for="option in orderStatusOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
+          <template #more>
+            <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">供应商接单</span><select v-model="collaborationFilter" aria-label="供应商接单状态筛选" class="h-9 rounded-lg border bg-white px-3 text-[11px]"><option v-for="option in collaborationOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
+            <div class="carton-filter-field space-y-1"><span class="block text-[10px] font-bold text-slate-500">下单日期</span><DateRangeFilter v-model="orderDateRange" label="订单下单日期筛选" /></div>
+            <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">排序</span><select v-model="orderSort" aria-label="订单排序" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option value="DUE_ASC">交期由近到远</option><option value="DUE_DESC">交期由远到近</option><option value="ORDER_DESC">下单日期最新</option></select></label>
+          </template>
+          <template #actions>
+            <button type="button" aria-label="清空筛选" @click="clearOrderFilters">清空筛选</button>
+          </template>
+          <template #footer>
 <p v-if="secondaryOrderFilters.length" aria-label="已设置的更多筛选" class="mt-2 text-xs leading-5 text-teal-800">{{ secondaryOrderFilters.join(' · ') }}</p>
-<button v-if="pendingAppend && !unifiedSelectionCount" type="button" :disabled="!canBatchAppend" class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 disabled:opacity-40" @click="batchAppendOpen = true">核对追加结果</button>
-<div v-if="unifiedSelectionCount" aria-label="所选订单批量操作" class="mt-3 space-y-2 border-t border-teal-100 pt-3">
-<div class="flex flex-wrap items-center gap-2">
-<button type="button" :disabled="!apiConnected || !selectedSubmittableOrderCount || submittingSupplierOrder" class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 text-[11px] font-bold text-teal-700 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-white disabled:text-slate-400" @click="openBulkSubmitSupplierOrders"><ShieldCheck class="size-3.5" />{{ submittingSupplierOrder ? '正在发送…' : `发给供应商（${selectedSubmittableOrderCount}）` }}</button>
-<button type="button" :disabled="!apiConnected || !selectedOrderNos.length || selectedSpecialOrderIds.length > 0 || issuingSelectedPurchaseOrders || !canIssuePurchaseOrders" title="适用于正单；样板和杂单在确认锁定后直接进入供应商协同" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-[11px] font-bold text-white disabled:cursor-not-allowed disabled:bg-slate-300" @click="issueSelectedPurchaseOrders"><Send class="size-3.5" />{{ issuingSelectedPurchaseOrders ? '生成中…' : `生成供应商采购单（${selectedOrderNos.length}）` }}</button>
-<button type="button" :disabled="!apiConnected || !selectedOrderNos.length || selectedSpecialOrderIds.length > 0 || exportingSelectedOrders" :title="!apiConnected ? '后端未连接，当前演示订单不能导出' : selectedSpecialOrderIds.length ? '累计对账表适用于正单，请单独选择正单' : '累计对账表不代表向供应商新增下单'" class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-teal-200 px-3 text-[11px] font-bold text-teal-700 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400" @click="exportSelectedPurchaseOrders"><Download class="size-3.5" />{{ exportingSelectedOrders ? '合并生成中…' : '导出累计对账表' }}</button>
-<button type="button" :disabled="!canBatchAppend" title="最多 100 张，逐纸品填写追加数量；所选订单须均可追加" class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 text-[11px] font-bold text-amber-800 disabled:opacity-40" @click="batchAppendOpen = true"><Plus class="size-3.5" />{{ pendingAppend ? '核对追加结果' : `批量追加（${unifiedSelectionCount}）` }}</button>
-<button type="button" :disabled="!selectedOrdersCanCancel || cancellingOrder" title="取消所选符合条件且无执行记录的订单" class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-200 px-3 text-[11px] font-bold text-red-700 disabled:opacity-40" @click="openBulkCancelOrders"><X class="size-3.5" />批量取消</button>
-<button v-if="canDeleteOrders" type="button" :disabled="!selectedOrdersCanDelete || deletingOrders" title="主管或仓管可删除客户授权范围内的草稿或已完成取消回执的订单。已发布订单须先取消并由供应商确认收到停止通知。最多 100 张，全部校验通过后一次删除" class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-200 px-3 text-[11px] font-bold text-red-700 disabled:opacity-40" @click="openBulkDeleteOrders"><Trash2 class="size-3.5" />批量删除订单</button>
-</div>
-<p class="text-[11px] text-slate-500">确认订单会同时生成首版采购单并发给供应商。</p>
-<p v-if="canDeleteOrders && orderStatusFilter === 'CANCELLED'" aria-label="已取消订单删除说明" class="basis-full text-[11px] text-slate-600">客户授权范围内的已取消订单，须完成供应商停止通知回执后才可删除；未发布的取消订单无需回执。勾选后点击“批量删除订单”，或在“更多”中删除，原订单和业务历史保留。</p>
-<p v-if="canDeleteOrders && selectedOrders.length && !selectedOrdersCanDelete" class="basis-full text-[11px] text-red-700">只能删除客户授权范围内符合条件的订单。已发布订单须先取消并由供应商确认收到停止通知；未取消且已有收料、库存或拆单历史的订单不可删除。每次最多 100 张，全部校验通过后一次删除。</p>
-<CartonSelectionSummary :rows="selectedUnifiedSummary" :visible-ids="visibleUnifiedIds" unit="张" @clear="clearUnifiedSelection" @remove="removeUnifiedSelection" />
-<p
+<p v-if="canDeleteOrders && orderStatusFilter === 'CANCELLED'" aria-label="已取消订单删除说明" class="mt-2 text-[11px] text-slate-600">已发布订单须完成供应商停止通知回执后才可删除，业务历史保留。</p>
+          </template>
+        </CartonFilterBar>
+
+        <div aria-label="订单批量操作栏" class="min-h-[3.25rem] border-b border-slate-200 bg-white px-4 py-2">
+          <div v-if="unifiedSelectionCount" role="group" aria-label="所选订单批量操作" class="flex flex-wrap items-center gap-3 xl:flex-nowrap">
+            <CartonSelectionSummary class="min-w-0 flex-1" :rows="selectedUnifiedSummary" :visible-ids="visibleUnifiedIds" unit="张" @clear="clearUnifiedSelection" @remove="removeUnifiedSelection" />
+            <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
+              <button type="button" :disabled="!apiConnected || !selectedSubmittableOrderCount || submittingSupplierOrder" class="carton-workspace-button carton-button-primary" @click="openBulkSubmitSupplierOrders"><ShieldCheck class="size-3.5" />{{ submittingSupplierOrder ? '正在发送…' : `发给供应商（${selectedSubmittableOrderCount}）` }}</button>
+              <button type="button" :disabled="!apiConnected || !selectedOrderNos.length || selectedSpecialOrderIds.length > 0 || issuingSelectedPurchaseOrders || !canIssuePurchaseOrders" title="适用于正单；样板和杂单在确认锁定后直接进入供应商协同" class="carton-workspace-button carton-button-primary" @click="issueSelectedPurchaseOrders"><Send class="size-3.5" />{{ issuingSelectedPurchaseOrders ? '生成中…' : `生成供应商采购单（${selectedOrderNos.length}）` }}</button>
+              <button type="button" :disabled="!apiConnected || !selectedOrderNos.length || selectedSpecialOrderIds.length > 0 || exportingSelectedOrders" :title="!apiConnected ? '后端未连接，当前订单不能导出' : selectedSpecialOrderIds.length ? '累计对账表适用于正单，请单独选择正单' : '累计对账表不代表向供应商新增下单'" class="carton-workspace-button" @click="exportSelectedPurchaseOrders"><Download class="size-3.5" />{{ exportingSelectedOrders ? '合并生成中…' : '导出累计对账表' }}</button>
+              <button type="button" :disabled="!canBatchAppend" title="最多 100 张，逐纸品填写追加数量；所选订单须均可追加" class="carton-workspace-button" @click="batchAppendOpen = true"><Plus class="size-3.5" />{{ pendingAppend ? '核对追加结果' : `批量追加（${unifiedSelectionCount}）` }}</button>
+              <button type="button" :disabled="!apiConnected || !selectedOrdersCanCancel || cancellingOrder" title="取消所选符合条件且无执行记录的订单" class="carton-workspace-button" @click="openBulkCancelOrders"><X class="size-3.5" />批量取消</button>
+              <button v-if="canDeleteOrders" type="button" :disabled="!selectedOrdersCanDelete || deletingOrders" title="主管或仓管可删除客户授权范围内的草稿或已完成取消回执的订单。已发布订单须先取消并由供应商确认收到停止通知。最多 100 张，全部校验通过后一次删除" class="carton-workspace-button" @click="openBulkDeleteOrders"><Trash2 class="size-3.5" />批量删除订单</button>
+            </div>
+          </div>
+          <button v-else-if="pendingAppend" type="button" :disabled="!canBatchAppend" class="carton-workspace-button" @click="batchAppendOpen = true">核对追加结果</button>
+          <p v-else class="flex min-h-9 items-center text-xs text-slate-500">勾选订单后可批量操作</p>
+          <p
             v-if="selectedOrderNos.length && (!apiConnected || combinedPurchaseOrderMessage)"
             role="status"
             aria-live="polite"
-            class="basis-full rounded-lg border px-3 py-2 text-[11px] font-semibold"
+            class="mt-2 rounded-lg border px-3 py-1.5 text-[11px] font-semibold"
             :class="!apiConnected || combinedPurchaseOrderTone === 'error'
               ? 'border-red-200 bg-red-50 text-red-700'
               : combinedPurchaseOrderTone === 'success'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
                 : 'border-blue-200 bg-blue-50 text-blue-700'"
           >
-            {{ !apiConnected ? '后端未连接，当前演示订单不能导出；请刷新页面或重新登录后再试。' : combinedPurchaseOrderMessage }}
-          </p></div></template>
-</CartonFilterBar>
+            {{ !apiConnected ? '后端未连接，当前订单不能导出；请刷新页面或重新登录后再试。' : combinedPurchaseOrderMessage }}
+          </p>
+        </div>
 
         <div aria-label="订单批量选择" class="border-b border-slate-100 bg-slate-50 px-4 py-2.5">
             <div class="flex min-h-10 items-center justify-between gap-3 xl:hidden">
@@ -8920,7 +9220,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               <span class="text-left">合同 / 单号</span>
               <span class="text-left">货号</span>
               <span class="text-left">纸品明细</span>
-              <span class="text-left">交期（客户 / 计划）</span>
+              <span class="truncate text-left" title="交期（客户 / 计划）">交期（客/计）</span>
               <span class="text-left">到货进度</span>
               <span class="text-left">订单状态</span>
               <span class="text-left">交期提醒</span>
@@ -8929,46 +9229,47 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </div>
           <template v-for="entry in displayedUnifiedEntries" :key="entry.order ? 'REGULAR:' + entry.order.id : 'SPECIAL:' + entry.special!.id">
           <CartonOrderLedgerRow v-for="display in ledgerDisplayRows(entry)" :key="display.key" :data-order-no="display.child ? undefined : entry.order?.id" :data-special-request="entry.special?.id" :data-split-child="display.child?.key" :data-source-order="display.child ? entry.order!.id : undefined" :row="display.child ? splitChildRow(entry, display.child) : ledgerRow(entry)" :child="!!display.child" :selectable="!display.child" :selected="!display.child && (entry.order ? selectedOrderNos.includes(entry.order.id) : selectedSpecialOrderIds.includes(entry.special!.id))" @select="value => !display.child && toggleLedgerSelection(entry, value)">
-            <template #status><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><button v-if="heldMaterialCorrection(row.id)" type="button" class="mt-1 block text-left text-[10px] font-semibold text-amber-800" @click="correctionOrderNo = row.id">{{ heldMaterialCorrection(row.id)?.status === 'RETURNED' ? '资料更正退回核实' : '资料更正待供应商确认' }}</button>
-                <div class="mt-1" :aria-label="`${row.id} 供应商接单状态`" :title="supplierAcceptanceDescription(row.id)"><span class="inline-flex whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset" :class="supplierAcceptanceTone(row.id)">{{ supplierAcceptance(row.id)?.label || '接单状态待同步' }}</span><span v-if="supplierAcceptance(row.id)?.status === 'PARTIAL'" class="ml-1 text-[10px] tabular-nums text-sky-700">{{ supplierAcceptance(row.id)?.accepted_line_count }}/{{ supplierAcceptance(row.id)?.total_line_count }}</span></div></template></template>
-            <template #reminders><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><p v-if="row.rush" class="mt-1 inline-flex items-center gap-1 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-700" :aria-label="`急单 ${row.id}`">急单 · {{ row.rushReason || '优先处理' }}<span v-if="row.rushAcknowledged" class="font-normal text-red-600">· 供应商已收到</span><span v-else class="font-normal text-red-500">· 待供应商确认</span></p><p v-for="difference in supplierAcceptance(row.id)?.delivery_differences || []" :key="difference.order_line_id" class="mt-1 text-[10px] font-semibold" :class="difference.difference_days > 0 ? 'text-red-600' : 'text-amber-700'">{{ difference.packaging_type }}承诺 {{ difference.promised_date }}，比计划{{ difference.difference_days > 0 ? '晚' : '早' }} {{ Math.abs(difference.difference_days) }} 天</p></template></template>
-            <template #actions><CartonSpecialOrderActions :can-copy="canCreateSpecial" v-if="entry.special" :request="entry.special" :disabled="!apiConnected" @action="openSpecialDetails(entry.special, $event)" @preview="previewSpecialDetails(entry.special)" @close-preview="closeSpecialDetailsPreview(entry.special.id)" /><template v-for="row in entry.order ? [entry.order] : []" :key="row.id">                <div class="grid w-full grid-cols-[7.25rem_3.25rem_2.5rem] items-center justify-start gap-1 overflow-visible">
+            <template #status><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><button v-if="heldMaterialCorrection(row.id)" type="button" class="mt-1 block max-w-full truncate text-left text-[10px] font-semibold text-amber-800" :title="heldMaterialCorrection(row.id)?.status === 'RETURNED' ? '资料更正退回核实' : '资料更正待供应商确认'" @click="correctionOrderNo = row.id">{{ heldMaterialCorrection(row.id)?.status === 'RETURNED' ? '资料更正退回核实' : '资料更正待供应商确认' }}</button>
+                <div class="mt-1 flex max-w-full items-center gap-1" :aria-label="`${row.id} 供应商接单状态`" :title="supplierAcceptanceDescription(row.id)"><span class="inline-block max-w-full truncate whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold leading-4 ring-1 ring-inset" :class="supplierAcceptanceTone(row.id)">{{ supplierAcceptanceShortLabel(row.id) }}</span><span v-if="supplierAcceptance(row.id)?.status === 'PARTIAL'" class="shrink-0 text-[10px] tabular-nums text-sky-700">{{ supplierAcceptance(row.id)?.accepted_line_count }}/{{ supplierAcceptance(row.id)?.total_line_count }}</span></div></template></template>
+            <template #reminders><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><p v-if="row.rush" class="mt-1 inline-flex max-w-full items-center rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-bold leading-4 text-red-700 ring-1 ring-inset ring-red-200" :aria-label="`急单 ${row.id}`" :title="`急单 · ${row.rushReason || '优先处理'} · ${row.rushAcknowledged ? '供应商已收到' : '待供应商确认'}`"><span class="truncate whitespace-nowrap">急单 · {{ row.rushAcknowledged ? '已确认' : '待确认' }}</span><span class="sr-only"> · {{ row.rushReason || '优先处理' }} · {{ row.rushAcknowledged ? '供应商已收到' : '待供应商确认' }}</span></p><p v-for="difference in supplierAcceptance(row.id)?.delivery_differences || []" :key="difference.order_line_id" class="mt-1 truncate whitespace-nowrap text-[10px] font-semibold leading-4" :class="difference.difference_days > 0 ? 'text-red-600' : 'text-amber-700'" :title="`${difference.packaging_type}承诺 ${difference.promised_date}，比计划${difference.difference_days > 0 ? '晚' : '早'} ${Math.abs(difference.difference_days)} 天`">{{ difference.packaging_type }}承诺 {{ difference.promised_date.slice(5) }}（{{ difference.difference_days > 0 ? '晚' : '早' }}{{ Math.abs(difference.difference_days) }}天）<span class="sr-only">{{ difference.packaging_type }}承诺 {{ difference.promised_date }}，比计划{{ difference.difference_days > 0 ? '晚' : '早' }} {{ Math.abs(difference.difference_days) }} 天</span></p></template></template>
+            <template #actions><CartonSpecialOrderActions v-if="entry.special" :request="entry.special" @action="openSpecialDetails(entry.special)" @preview="previewSpecialDetails(entry.special)" @close-preview="closeSpecialDetailsPreview(entry.special.id)" /><template v-for="row in entry.order ? [entry.order] : []" :key="row.id">                <div class="grid w-full grid-cols-[7.25rem_3.25rem_2.5rem] items-center justify-start gap-1 overflow-visible">
                   <button v-if="display.child" type="button" :disabled="!apiConnected" class="inline-flex h-8 w-full items-center justify-center whitespace-nowrap rounded-md border border-teal-300 px-2 text-[10px] font-bold text-teal-700" @click="openOrderSplit(row.id)">转为独立订单</button>
                   <button v-else-if="canEditConfirmedOrder(row.id)" type="button" :disabled="!apiConnected || submittingSupplierOrder" class="inline-flex h-8 w-full items-center justify-center gap-1 whitespace-nowrap rounded-md bg-teal-700 px-2 text-[10px] font-bold text-white transition hover:bg-teal-800 disabled:opacity-40" :aria-label="`发送订单 ${row.id} 给供应商`" @click="openSubmitSupplierOrder(row.id)"><ShieldCheck class="size-3.5" />发给供应商</button>
                   <button v-else-if="canReceiveOrder(row.id)" type="button" :disabled="!apiConnected" class="inline-flex h-8 w-full items-center justify-center gap-1 whitespace-nowrap rounded-md bg-teal-700 px-2 text-[10px] font-bold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-300" :aria-label="`登记 ${row.id} 收料`" @click="openManualReceipt(row.id)"><Truck class="size-3.5" />登记收料</button>
-                  <button v-else type="button" :disabled="!apiConnected" class="inline-flex h-8 w-full items-center justify-center gap-1 whitespace-nowrap rounded-md bg-teal-700 px-2 text-[10px] font-bold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-300" :aria-label="`管理 ${row.id} 采购单`" @click="openPurchaseOrderDialog(row.id)"><Download class="size-3.5" />采购单</button>
+                  <button v-else-if="!specialOnlyAccess" type="button" :disabled="!apiConnected" class="inline-flex h-8 w-full items-center justify-center gap-1 whitespace-nowrap rounded-md bg-teal-700 px-2 text-[10px] font-bold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-300" :aria-label="`管理 ${row.id} 采购单`" @click="openPurchaseOrderDialog(row.id)"><Download class="size-3.5" />采购单</button>
 
-                  <CartonOrderOperations v-if="canEditConfirmedOrder(row.id) || canReceiveOrder(row.id) || canAppendOrder(row.id) || canReduceSubmittedOrder(row.id) || canReplenishOrder(row.id) || canIssuePurchaseOrders || splitEntryVisible(row.id) || materialCorrectionEntry(row.id)" :order-no="row.id" :open="openOrderMoreMenu === display.key" :disabled="!apiConnected" class="col-start-2 row-start-1" @update:open="openOrderMoreMenu = $event ? display.key : openOrderMoreMenu === display.key ? '' : openOrderMoreMenu" :actions="[
-{ key: 'correction', visible: materialCorrectionEntry(row.id), disabled: !apiConnected, run: () => { openOrderMoreMenu = ''; correctionOrderNo = row.id } },
-{ key: 'edit', visible: canEditConfirmedOrder(row.id), disabled: !apiConnected, aria: `修改 ${row.id} 订单`, run: () => { openOrderMoreMenu = ''; openEditOrderModal(row.id) } },
-{ key: 'merge', visible: canEditConfirmedOrder(row.id), disabled: !apiConnected, aria: `合单 ${row.id}`, run: () => { openOrderMoreMenu = ''; mergeOrderNo = row.id } },
+                  <CartonOrderOperations v-if="canEditDraft(row.id) || canReceiveOrder(row.id) || canAppendOrder(row.id) || canReduceSubmittedOrder(row.id) || canReplenishOrder(row.id) || canIssuePurchaseOrders || splitEntryVisible(row.id) || materialCorrectionEntry(row.id)" :order-no="row.id" :open="openOrderMoreMenu === display.key" :disabled="!apiConnected" class="col-start-2 row-start-1" @update:open="openOrderMoreMenu = $event ? display.key : openOrderMoreMenu === display.key ? '' : openOrderMoreMenu" :actions="[
+{ key: 'purchase-order', visible: !display.child && (canEditConfirmedOrder(row.id) || canReceiveOrder(row.id)) && canIssuePurchaseOrders, disabled: !apiConnected, aria: `管理 ${row.id} 采购单`, run: () => { openOrderMoreMenu = ''; openPurchaseOrderDialog(row.id) } },
+{ key: 'correction', visible: !canEditDraft(row.id) && materialCorrectionEntry(row.id), disabled: !apiConnected, run: () => { openOrderMoreMenu = ''; correctionOrderNo = row.id } },
+{ key: 'edit', visible: canEditDraft(row.id), disabled: !apiConnected, aria: `修改 ${row.id} 订单`, run: () => { openOrderMoreMenu = ''; openEditOrderModal(row.id) } },
+{ key: 'merge', visible: isRegularOrder(row.id) && canEditConfirmedOrder(row.id), disabled: !apiConnected, aria: `合单 ${row.id}`, run: () => { openOrderMoreMenu = ''; mergeOrderNo = row.id } },
 { key: 'copy', visible: canIssuePurchaseOrders, disabled: !apiConnected || savingOrder, aria: `复制 ${row.id} 订单信息`, run: () => { copyOrderInformation(row.id) } },
 { key: 'split', visible: splitEntryVisible(row.id), disabled: !apiConnected, aria: `拆单 ${row.id}`, run: () => { openOrderSplit(row.id) } },
 { key: 'rush', visible: canManageRush(row.id), disabled: !apiConnected, hint: row.rush ? '取消催货标记' : '催货，让供应商优先处理这一单', aria: `${row.rush ? '取消' : '标记'} ${row.id} 催货`, run: () => { openOrderMoreMenu = ''; openRushDialog(row.id) } },
-{ key: 'purchase', visible: canIssuePurchaseOrders || canReceiveOrder(row.id), disabled: !apiConnected, aria: `管理 ${row.id} 采购单`, run: () => { openOrderMoreMenu = ''; openPurchaseOrderDialog(row.id) } },
 { key: 'date', visible: canAdjustOrderDates(row.id), disabled: !apiConnected, aria: `调整 ${row.id} 交期`, run: () => { openDateAdjustment(row.id) } },
 { key: 'replenish', visible: canReplenishOrder(row.id), disabled: !apiConnected || replenishing, aria: `补单 ${row.id}`, run: () => { openOrderMoreMenu = ''; openReplenishOrder(row.id) } },
-{ key: 'append', visible: canAppendOrder(row.id), disabled: !apiConnected, hint: rawOrderStatus(row.id) === 'COMPLETED' ? '追加后恢复为部分到货，新增数量可继续入库' : '追加订单数量', aria: `追加 ${row.id} 订单`, run: () => { openOrderMoreMenu = ''; openAppendOrder(row.id) } },
-{ key: 'reduce', visible: canReduceSubmittedOrder(row.id), disabled: !apiConnected || reducingOrder, aria: `减单 ${row.id}`, label: rawOrderStatus(row.id) === 'PARTIALLY_RECEIVED' ? '减少未入库量' : '减单 / 退单', run: () => { openOrderMoreMenu = ''; openReduceOrder(row.id) } },
+{ key: 'quantity', aria: `加减 ${row.id} 数量`, visible: canAppendOrder(row.id) || canReduceSubmittedOrder(row.id), run: () => { openOrderMoreMenu = ''; switchQuantityTab(row.id, canAppendOrder(row.id) ? 'append' : 'reduce') } },
+{ key: 'undo-replenish', visible: canIssuePurchaseOrders && canWriteCartonInventory && responsibleForOrder(row.id) && !!orderRecords.find(item => item.order_no === row.id)?.undoable_replenishments?.length, run: () => openUndoReplenishment(row.id) },
 { key: 'return-stock', visible: canReturnOrder(row.id), disabled: !apiConnected, aria: `订单退货 ${row.id}`, run: () => { openOrderMoreMenu = ''; openOrderStockReturn(row.id) } },
-{ key: 'cancel', visible: canCancelUnreceivedOrder(row.id), disabled: !apiConnected || cancellingOrder, aria: `取消 ${row.id}`, run: () => { openOrderMoreMenu = ''; openCancelOrder(row.id) } },
-{ key: 'delete', visible: canDeleteOrders, disabled: !apiConnected || !canDeleteOrder(row.id) || deletingOrders, hint: orderDeleteHint(row.id), aria: `删除订单 ${row.id}`, run: () => { openDeleteOrder(row.id) } }
+{ key: 'cancel', visible: !showDeleteOrder(row.id) && canCancelUnreceivedOrder(row.id), disabled: !apiConnected || cancellingOrder, aria: `取消 ${row.id}`, run: () => { openOrderMoreMenu = ''; openCancelOrder(row.id) } },
+{ key: 'delete', visible: showDeleteOrder(row.id), disabled: !apiConnected || !canDeleteOrder(row.id) || deletingOrders, hint: orderDeleteHint(row.id), aria: `删除订单 ${row.id}`, run: () => { openDeleteOrder(row.id) } }
 ]" />
                   <button type="button" title="悬停预览完整明细，单击后保持显示" class="col-start-3 row-start-1 inline-flex h-8 w-full items-center justify-center whitespace-nowrap rounded-md border border-slate-200 bg-white text-[10px] font-bold text-slate-600 transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-700" :aria-label="`查看 ${row.id} 完整订单明细`" @mouseenter="previewOrderDetails(row.id)" @mouseleave="closeOrderDetailsPreview(row.id)" @focus="previewOrderDetails(row.id)" @blur="closeOrderDetailsPreview(row.id)" @click="openOrderDetails(row.id)">明细</button>
                 </div></template></template>
           </CartonOrderLedgerRow>
           </template>
-          <div v-if="displayedUnifiedEntries.length === 0" class="px-4 py-12 text-center text-slate-400">没有符合当前筛选条件的订单</div>
-          <nav aria-label="订单分页" class="flex items-center justify-end gap-3 border-t border-slate-200 px-4 py-3 text-xs">
+          <div v-if="displayedUnifiedEntries.length === 0" class="px-4 py-12 text-center text-slate-400" role="status">{{ orderReadPending ? '正在读取订单台账…' : pageReadErrors['订单台账'] ? '订单读取失败，请重试' : '没有符合当前筛选条件的订单' }}</div>
+          <nav v-if="!orderReadPending && !pageReadErrors['订单台账']" aria-label="订单分页" class="flex items-center justify-end gap-3 border-t border-slate-200 px-4 py-3 text-xs">
             <span>共 {{ orderTotal }} 张 · 第 {{ orderPage }} / {{ orderPageCount }} 页 · 每页 {{ orderPageSize }} 张<span v-if="displayedUnifiedEntries.some(entry => ledgerSplitChildren(entry).length)"> · 拆分子单随原单展示，不重复计采购数</span></span>
             <button type="button" :disabled="backendLoading || orderPage <= 1" class="rounded border px-3 py-1 disabled:opacity-40" @click="orderPage--">上一页</button>
             <button type="button" :disabled="backendLoading || orderPage >= orderPageCount" class="rounded border px-3 py-1 disabled:opacity-40" @click="orderPage++">下一页</button>
           </nav>
         </div>
+
       </section>
 
       <section v-else-if="activeTab === 'carton-marks'" class="space-y-4">
-        <CartonQuickAssetLibrary v-model:search="markSearch" :factory-id="selectedFactoryId" audience="warehouse" :refresh-key="quickAssetRefresh" @changed="quickAssetRefresh++; scheduleMarks.refresh()" />
+        <CartonQuickAssetLibrary carton-filters :read-only="!apiConnected" v-model:search="markSearch" :factory-id="selectedFactoryId" audience="warehouse" :refresh-key="quickAssetRefresh" @changed="quickAssetRefresh++; scheduleMarks.refresh()" />
         <div v-if="canReadMarks" class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50 p-4"><p class="text-xs leading-5 text-teal-900">资料状态由业务、仓库和供应商协作维护，可关联多个订单；排期显示资料情况，供订购时参考。</p></div>
 
       </section>
@@ -8979,12 +9280,12 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <button type="button" class="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-teal-300 hover:text-teal-700" @click="setActiveTab('dashboard')">返回工作看板</button>
         </div>
         <article id="business-order-alerts" aria-label="业务排期提醒明细" data-testid="business-order-collaboration-panel" class="scroll-mt-32 overflow-hidden rounded-xl border border-teal-200 bg-white shadow-sm">
-          <div class="flex flex-wrap items-end gap-3 border-b border-slate-200 bg-slate-50/70 px-4 py-3">
+          <CartonFilterBar label="业务排期提醒筛选">
             <label class="space-y-1"><span class="block text-[9px] font-bold text-slate-500">处理状态</span><select v-model="businessAlertStatusFilter" aria-label="业务提醒处理状态" class="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-[10px] font-semibold"><option value="ACTIONABLE">待处理 / 处理中</option><option value="ALL">全部状态</option></select></label>
             <label class="space-y-1"><span class="block text-[9px] font-bold text-slate-500">提醒类型</span><select v-model="businessAlertKindFilter" aria-label="业务提醒类型" class="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-[10px] font-semibold"><option value="ALL">全部类型</option><option value="ACTIONABLE">当前待处理</option><option value="TIMING">下单时限待处理</option><option value="REDUCTION">需减单 / 退单变化</option><option value="MISSING_ORDER">未下单</option><option value="NEW_ORDER">新加单</option><option value="QUANTITY_INCREASE">需追加</option><option value="QUANTITY_DECREASE">需减单</option><option value="SCHEDULE_CANCELLED">业务退单</option><option value="CANCELLED_AFTER_ORDER">已下单后退单</option></select></label>
-            <button type="button" class="h-8 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-600" @click="selectedCustomer = '全部客户'; globalSearch = ''; businessAlertStatusFilter = 'ACTIONABLE'; businessAlertKindFilter = 'ALL'">清空业务提醒筛选</button>
-            <span class="ml-auto text-[10px] text-slate-500">{{ dashboardActive ? `共 ${dashboardAlertTotal} 条 · 按最新有效业务排期核对` : `业务提醒${dashboardReadStatus}` }}</span>
-          </div>
+            <template #actions><button type="button" @click="selectedCustomer = '全部客户'; globalSearch = ''; businessAlertStatusFilter = 'ACTIONABLE'; businessAlertKindFilter = 'ALL'">清空筛选</button></template>
+            <template #footer><span class="ml-auto text-[10px] text-slate-500">{{ dashboardActive ? `共 ${dashboardAlertTotal} 条 · 按最新有效业务排期核对` : `业务提醒${dashboardReadStatus}` }}</span></template>
+          </CartonFilterBar>
 
           <div v-if="visibleBusinessOrderAlerts.length" class="divide-y divide-slate-100">
             <div v-for="alert in visibleBusinessOrderAlerts.slice(0, 8)" :key="alert.id" class="grid gap-3 px-4 py-3 lg:grid-cols-[minmax(0,1.2fr)_minmax(240px,0.8fr)_auto] lg:items-center">
@@ -9092,38 +9393,36 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         </div>
         <CartonBusinessImportSummary v-if="weeklyCheckMode === 'ORDER_GAP'" class="mt-4" :batch="activeWeeklyBatch || undefined" :ordered-marks="scheduleMarkRecords" />
         </component>
-        <article v-if="weeklyCheckMode === 'ORDER_GAP'" class="rounded-xl border border-teal-200 bg-white p-4 shadow-sm">
-          <div class="grid gap-2 sm:grid-cols-4" role="group" aria-label="排期工作视图">
-            <button v-for="view in scheduleWorkViewOptions" :key="view.id" type="button" :aria-label="view.label" :aria-pressed="scheduleWorkView === view.id" class="flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-left text-xs font-semibold" :class="scheduleWorkView === view.id ? 'border-teal-500 bg-teal-50 text-teal-900 ring-1 ring-teal-100' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'" @click="scheduleWorkView = view.id">
-              <span>{{ view.label }}</span><strong class="text-lg tabular-nums">{{ scheduleWorkCounts[view.id] }}</strong>
+        <article v-if="weeklyCheckMode === 'ORDER_GAP'" class="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+          <header class="flex items-center justify-between gap-3 px-4 py-3">
+            <h2 class="font-bold text-slate-950">按客户查看排期变化</h2>
+            <button type="button" class="carton-workspace-button" aria-controls="carton-schedule-rules" :aria-expanded="scheduleRulesOpen" @click="scheduleRulesOpen = !scheduleRulesOpen">规则说明</button>
+          </header>
+          <div v-show="scheduleRulesOpen" id="carton-schedule-rules" class="mx-4 mb-3 space-y-1 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600">
+            <p>最迟下单日已到或 3 天内到期、已建单待确认、退单变更、数量差异等事项列入「当前需处理」。已下单或已完单且只有交期差异的排期可在「已下单 / 历史」查看。上方数量按当前筛选统计。</p>
+            <p>首次导入作为基准；以后按同一客户的上次有效排期识别新加单、退单和已送货。未出现在新文件里的订单不自动判退单。</p>
+            <p>人工“已下单”标记跨批次保留；退单仍需人工核实采购单</p>
+            <p aria-label="排期箱唛提示">{{ scheduleMarks.data.value?.source_policy === 'ASSET_V1' ? '按有效订单或排期关联显示有资料、待确认及已确认；资料状态不限制下单。' : '箱唛按合同号关联，仅提示分类为“已确认可用”的资料；没有已确认箱唛也可下单。' }}</p>
+          </div>
+          <div class="grid grid-cols-2 gap-2 px-4 pb-4 sm:grid-cols-4" role="group" aria-label="排期工作视图">
+            <button v-for="view in scheduleWorkViewOptions" :key="view.id" type="button" :aria-label="view.label" :aria-pressed="scheduleWorkView === view.id" class="flex min-w-0 items-center justify-between gap-2 whitespace-nowrap rounded-xl border px-4 py-3 text-left text-xs font-semibold" :class="scheduleWorkView === view.id ? 'border-teal-500 bg-teal-50 text-teal-900 ring-1 ring-teal-100' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'" @click="scheduleWorkView = view.id">
+              <span>{{ view.label }}</span><strong class="text-lg font-bold tabular-nums">{{ scheduleWorkCounts[view.id] }}</strong>
             </button>
           </div>
-          <p class="mb-4 mt-2 text-[11px] text-slate-500">最迟下单日已到或 3 天内到期、已建单待确认、退单变更、数量差异等事项列入「当前需处理」。已下单或已完单且只有交期差异的排期可在「已下单 / 历史」查看。上方数量按当前筛选统计。</p>
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div><h2 class="font-bold text-slate-950">按客户查看排期变化</h2><p class="mt-1 text-[11px] text-slate-500">首次导入作为基准；以后按同一客户的上次有效排期识别新加单、退单和已送货。未出现在新文件里的订单不自动判退单。</p></div>
-            <span class="text-[11px] text-slate-500">人工“已下单”标记跨批次保留；退单仍需人工核实采购单</span>
-          </div>
-          <div class="mt-3 flex flex-wrap gap-1.5" role="group" aria-label="排期客户界面">
-            <button v-for="customer in scheduleCustomerOptions" :key="customer.code" type="button" :aria-pressed="scheduleCustomer === customer.code" class="rounded-lg border px-3 py-1.5 text-[11px] font-semibold" :class="scheduleCustomer === customer.code ? 'border-teal-500 bg-teal-50 text-teal-800' : 'border-slate-200 text-slate-600 hover:border-teal-300'" @click="selectScheduleCustomer(customer.code)">{{ customer.label }}</button>
-          </div>
-          <div class="mt-3 flex flex-wrap gap-1.5" role="group" aria-label="排期分区筛选">
-            <button v-for="section in [{ id: 'ALL', label: '全部' }, { id: 'PENDING', label: '待下单' }, { id: 'SHIPPED', label: '已送货' }, { id: 'CANCELLED', label: '退单' }]" :key="section.id" type="button" :aria-pressed="scheduleSectionFilter === section.id" class="rounded-lg border px-3 py-1.5 text-[11px] font-semibold" :class="scheduleSectionFilter === section.id ? 'border-teal-500 bg-teal-50 text-teal-800' : 'border-slate-200 text-slate-600 hover:border-teal-300'" @click="setScheduleSection(section.id)">{{ section.label }}</button>
-          </div>
-          <div class="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="排期订单类型筛选">
-            <button v-for="type in scheduleOrderTypeOptions" :key="type.id" type="button" :aria-pressed="scheduleOrderTypeFilter === type.id" class="rounded-lg border px-3 py-1.5 text-[11px] font-semibold" :class="scheduleOrderTypeFilter === type.id ? 'border-teal-500 bg-teal-50 text-teal-800' : 'border-slate-200 text-slate-600 hover:border-teal-300'" @click="scheduleOrderTypeFilter = type.id">{{ type.label }}</button>
-          </div>
-          <CartonFilterBar inline-actions label="排期筛选" :more-label="scheduleDateFrom || scheduleDateTo ? '日期筛选（已设置）' : '日期筛选'">
+          <CartonFilterBar label="排期筛选" :active-more="[scheduleOrderTypeFilter !== 'ALL', scheduleSectionFilter !== 'ALL', scheduleDateField !== 'CUSTOMER_DUE', scheduleDateFrom, scheduleDateTo, scheduleSort !== 'WORK_PRIORITY']">
+            <CartonScheduleCustomerFilter :model-value="scheduleCustomer" :options="scheduleCustomerOptions" @update:model-value="selectScheduleCustomer" />
             <label>下单状态<select v-model="scheduleOrderFilter" aria-label="排期下单状态筛选"><option value="ALL">全部状态</option><option value="UNPLACED">未下单</option><option value="CREATED">已建单待确认</option><option value="ORDERED">已下单</option><option value="COMPLETED">已完单</option><option value="REVIEW">待核对</option></select></label>
             <label>排期变化<select v-model="scheduleChangeFilter" aria-label="排期变化筛选"><option value="ALL">全部变化</option><option value="NEW">新加单</option><option value="MODIFIED">需求有变</option><option value="QUANTITY_INCREASE">需追加（排期大于订单）</option><option value="QUANTITY_DECREASE">需减单（排期小于订单）</option><option value="CANCELLED">退单提醒</option><option value="REOPENED">恢复下单</option><option value="REVIEW">待人工核对</option><option value="UNCHANGED">基准 / 无变化</option></select></label>
-            <label>排序<select v-model="scheduleSort" aria-label="排期日期排序"><option value="WORK_PRIORITY">处理优先顺序</option><option value="SOURCE">原表顺序</option><option value="DATE_ASC">日期由近到远</option><option value="DATE_DESC">日期由远到近</option></select></label>
             <template #more>
+              <label>订单类型<select v-model="scheduleOrderTypeFilter" aria-label="排期订单类型筛选"><option v-for="type in scheduleOrderTypeOptions" :key="type.id" :value="type.id">{{ type.label }}</option></select></label>
+              <label>排期分区<select v-model="scheduleSectionFilter" aria-label="排期分区筛选"><option value="ALL">全部</option><option value="PENDING">待下单</option><option value="SHIPPED">已送货</option><option value="CANCELLED">退单</option></select></label>
               <label>按哪个日期筛选及排序<select v-model="scheduleDateField" aria-label="排期日期字段"><option value="CUSTOMER_DUE">客户交期</option><option value="INSPECTION">验货日期</option></select></label>
               <label>开始日期<input v-model="scheduleDateFrom" aria-label="排期开始日期" type="date"></label>
               <label>结束日期<input v-model="scheduleDateTo" aria-label="排期结束日期" type="date" :min="scheduleDateFrom || undefined"></label>
+              <label>排序<select v-model="scheduleSort" aria-label="排期日期排序"><option value="WORK_PRIORITY">处理优先顺序</option><option value="SOURCE">原表顺序</option><option value="DATE_ASC">日期由近到远</option><option value="DATE_DESC">日期由远到近</option></select></label>
             </template>
             <template #actions>
-              <button type="button" class="text-slate-600" @click="clearWeeklyFilters">清空排期筛选</button>
-              <button v-if="scheduleSort !== 'WORK_PRIORITY'" type="button" @click="scheduleSort = 'WORK_PRIORITY'">恢复默认排序</button>
+              <button type="button" @click="clearWeeklyFilters">清空筛选</button>
             </template>
             <template #footer>
               <p class="mt-2 text-[11px] text-slate-500">
@@ -9132,76 +9431,36 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               </p>
             </template>
           </CartonFilterBar>
-          <p v-if="scheduleDateRangeInvalid" role="alert" class="mt-2 text-xs text-red-700">结束日期不能早于开始日期。</p>
-          <p v-else-if="scheduleDateFrom || scheduleDateTo" class="mt-2 text-[11px] text-slate-500">日期范围包含起止当天；日期未填或原文待确认的记录不计入该范围。</p>
-          <p v-if="activeWeeklyBatch && !activeWeeklyBatch.parse_summary.schedule_customer" class="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">此旧批次尚未绑定基础客户。请在上方选择客户并重新导入；旧标记保留在原批次，新批次的已下单状态需重新确认。</p>
-          <p v-else-if="activeWeeklyBatch" class="mt-3 text-[11px] text-slate-500">当前批次客户：{{ activeWeeklyBatch.parse_summary.schedule_customer?.customer_name }} · 排期版本 {{ activeWeeklyBatch.parse_summary.schedule_coverage?.as_of_date || '未声明' }} · 导入时间 {{ activeWeeklyBatch.created_at.replace('T', ' ').slice(0, 16) }}</p>
-        </article>
-        <div v-if="weeklyCheckMode === 'ORDER_GAP'" class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-2 text-[11px] text-slate-500" aria-label="排期箱唛提示">
-            <span>{{ scheduleMarks.data.value?.source_policy === 'ASSET_V1' ? '按有效订单或排期关联显示有资料、待确认及已确认；资料状态不限制下单。' : '箱唛按合同号关联，仅提示分类为“已确认可用”的资料；没有已确认箱唛也可下单。' }}</span>
-            <p v-if="scheduleMarks.error.value" role="alert" class="basis-full text-red-700">箱唛状态读取失败：{{ scheduleMarks.error.value }}；不影响下单，可刷新重试。</p>
-          </div>
-          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-3" aria-label="排期多选下单标记">
-            <div class="flex basis-full flex-wrap items-center gap-3 text-xs" aria-label="排期多选用途"><label v-if="canIssuePurchaseOrders" class="flex items-center gap-2"><input ref="scheduleCreateModeInput" v-model="scheduleSelectionMode" type="radio" value="CREATE" name="schedule-selection-mode" class="accent-teal-700">同货号批量下单</label><label v-if="canUndoScheduleImport" class="flex items-center gap-2"><input v-model="scheduleSelectionMode" type="radio" value="MARK" name="schedule-selection-mode" class="accent-teal-700">标记外部已下单</label><span v-if="scheduleSelectionMode === 'CREATE'" class="text-[11px] text-slate-500">按货号查看当前排期全部页，选择同客户同货号需求。</span></div>
-            <div class="flex flex-wrap items-center gap-3 text-[11px]"><span>已选 <strong class="text-teal-700">{{ selectedScheduleRows.length }}</strong> 条<template v-if="hiddenScheduleSelectionCount">（{{ hiddenScheduleSelectionCount }} 条不在主表当前页）</template></span><button type="button" :disabled="!selectedScheduleRows.length || Boolean(scheduleMarkBusy)" class="text-slate-500 disabled:opacity-40" @click="selectedScheduleRowIds = []">清空排期选择</button><span class="text-slate-500">{{ scheduleSelectionMode === 'CREATE' ? '每次最多 100 条，每条生成独立订单' : '每次最多 100 条；标记会在后续导入中保留' }}</span></div>
-            <button v-if="canUndoScheduleImport && scheduleSelectionMode === 'MARK'" type="button" :disabled="!selectedScheduleRows.length || selectedScheduleRows.length > 100 || Boolean(scheduleMarkBusy) || !selectedScheduleRows.every(row => canMarkScheduleRow(row))" aria-label="批量标记排期已下单" class="h-9 rounded-lg bg-teal-700 px-3 text-[11px] font-bold text-white disabled:opacity-40" @click="markScheduleRows(selectedScheduleRows)">{{ scheduleMarkBusy === 'BULK' ? '正在保存…' : `多选标记已下单（${selectedScheduleRows.length}）` }}</button>
-            <button v-if="canIssuePurchaseOrders && (scheduleSelectionMode === 'CREATE' || pendingScheduleCreate || savedScheduleDraft)" ref="scheduleBatchButton" type="button" :disabled="!apiConnected || !pendingScheduleCreate && !savedScheduleDraft && (!selectedScheduleRows.length || selectedScheduleRows.length > 100 || selectedScheduleRows.some(row => !!scheduleBatchBlockedReason(row)))" aria-label="批量创建排期订单" class="h-9 rounded-lg bg-teal-700 px-3 text-[11px] font-bold text-white disabled:opacity-40" @click="openScheduleBatch">{{ pendingScheduleCreate || savedScheduleDraft?.attempt ? '核对原提交结果' : savedScheduleDraft ? '继续批量下单草稿' : `批量下单（${selectedScheduleRows.length}）` }}</button>
-            <p v-if="selectedScheduleRows.length > 100" role="alert" class="basis-full text-xs text-red-700">一次最多{{ scheduleSelectionMode === 'CREATE' ? '下单' : '标记' }} 100 条，请减少选择后再保存。</p>
-          </div>
-          <section v-if="scheduleSelectionMode === 'CREATE' && canIssuePurchaseOrders && activeWeeklyBatch" aria-label="按货号查同类需求" class="border-b border-slate-200 bg-slate-50 px-4 py-3">
-            <h3 class="text-xs font-bold text-slate-800">按货号查同类需求</h3>
-            <p class="mt-1 text-[11px] text-slate-500">范围为当前排期全部页。组内查找、翻页和查看其他货号会保留已选。</p>
-            <label class="mt-2 block max-w-sm text-xs font-semibold">查找货号组<input v-model="scheduleItemSearch" aria-label="查找货号组" type="search" placeholder="输入客户或货号" class="mt-1 block h-9 w-full rounded-lg border border-slate-300 bg-white px-3 font-normal"></label>
-            <div v-if="matchingScheduleItemGroups.length" role="region" aria-label="货号分组结果" tabindex="0" class="mt-2 grid max-h-48 gap-2 overflow-y-auto p-1 sm:grid-cols-2 lg:grid-cols-3">
-              <button v-for="group in matchingScheduleItemGroups" :key="group.key" type="button" :aria-pressed="scheduleItemGroupKey === group.key" class="min-w-0 rounded-lg border px-3 py-2 text-left text-xs [overflow-wrap:anywhere]" :class="scheduleItemGroupKey === group.key ? 'border-teal-500 bg-teal-50 text-teal-900' : 'border-slate-200 bg-white text-slate-700 hover:border-teal-300'" @click="chooseScheduleItemGroup(group.key)">
-                <b class="block">{{ group.item }}</b><span class="block text-slate-600">{{ group.customer || group.code }} · 可下单 {{ group.eligible }} · 待核对或已下单 {{ group.rows.length - group.eligible }}</span>
-              </button>
+          <p v-if="scheduleDateRangeInvalid" role="alert" class="mx-4 mt-2 text-xs text-red-700">结束日期不能早于开始日期。</p>
+          <p v-else-if="scheduleDateFrom || scheduleDateTo" class="mx-4 mt-2 text-[11px] text-slate-500">日期范围包含起止当天；日期未填或原文待确认的记录不计入该范围。</p>
+          <p v-if="activeWeeklyBatch && !activeWeeklyBatch.parse_summary.schedule_customer" class="mx-4 mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">此旧批次尚未绑定基础客户。请在上方选择客户并重新导入；旧标记保留在原批次，新批次的已下单状态需重新确认。</p>
+          <p v-else-if="activeWeeklyBatch" class="mx-4 mt-3 text-[11px] text-slate-500">当前批次客户：{{ activeWeeklyBatch.parse_summary.schedule_customer?.customer_name }} · 排期版本 {{ activeWeeklyBatch.parse_summary.schedule_coverage?.as_of_date || '未声明' }} · 导入时间 {{ activeWeeklyBatch.created_at.replace('T', ' ').slice(0, 16) }}</p>
+          <p v-if="scheduleMarks.error.value" role="alert" class="mx-4 my-2 text-xs text-red-700">箱唛状态读取失败：{{ scheduleMarks.error.value }}；不影响下单，可刷新重试。</p>
+          <div class="flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3" aria-label="排期多选下单标记">
+            <div class="flex flex-wrap items-center gap-3 text-xs" aria-label="排期所选范围">
+              <span>已选 <strong>{{ selectedScheduleRows.length }}</strong> 条<template v-if="hiddenScheduleSelectionCount">（{{ hiddenScheduleSelectionCount }} 条不在主表当前页）</template></span>
+              <button type="button" :disabled="!selectedScheduleRows.length || !!scheduleMarkBusy" class="text-slate-500 disabled:opacity-40" @click="selectedScheduleRowIds = []">清空排期选择</button>
+              <button v-if="remainingGroupRows.length && selectedScheduleRows.length < 100 && !scheduleNeedsVerification" type="button" class="font-semibold text-teal-800 underline" @click="includeRemainingRows">一键带上同货号其余 {{ remainingGroupRows.length }} 条{{ remainingGroupRows.length + selectedScheduleRows.length > 100 ? '（本批带至 100 条）' : '' }}</button>
+              <button v-if="canIssuePurchaseOrders && invalidScheduleBatchSelection && !canResumeScheduleBatch" type="button" :disabled="scheduleBatchBusy" class="font-semibold text-teal-800 underline disabled:opacity-40" @click="showScheduleGroups">按货号重新选择</button>
             </div>
-            <p v-else class="mt-2 text-xs text-slate-500">{{ scheduleItemGroups.length ? '没有匹配的货号组。' : '当前排期暂无可分组的客户货号。' }}</p>
-            <div v-if="activeScheduleItemGroup" class="mt-3 min-w-0 space-y-3 rounded-lg border border-slate-200 bg-white p-3" aria-label="同货号需求列表">
-              <div class="flex flex-wrap items-start justify-between gap-2">
-                <div class="min-w-0 text-xs [overflow-wrap:anywhere]">
-                  <h4 class="font-bold text-slate-900">{{ activeScheduleItemGroup.customer || activeScheduleItemGroup.code }} · {{ activeScheduleItemGroup.item }}</h4>
-                  <p aria-live="polite" class="mt-1 text-slate-600">共 {{ activeScheduleItemGroup.rows.length }} 条 · 可下单 {{ activeScheduleItemGroup.eligible }} · 本组已选 {{ selectedScheduleGroupCount }} · 本批还可选 {{ scheduleSelectionCapacity }}</p>
-                </div>
-                <button type="button" class="rounded-lg border px-3 py-1.5 text-xs disabled:opacity-40" :disabled="!scheduleGroupCompatible || !unselectedEligibleGroupRows.length || unselectedEligibleGroupRows.length > scheduleSelectionCapacity || Boolean(scheduleMarkBusy)" @click="addScheduleGroupRows(unselectedEligibleGroupRows)">选择本货号全部可下单需求</button>
-              </div>
-              <p v-if="!scheduleGroupCompatible" class="text-xs text-amber-800">已选其他客户或货号，请先清空排期选择，再选择本组。</p>
-              <p v-else-if="unselectedEligibleGroupRows.length > scheduleSelectionCapacity" class="text-xs text-amber-800">剩余可下单需求超过本批容量。可逐段选取，每次按当前段显示顺序选至 100 条上限。</p>
-              <div class="grid gap-2 sm:grid-cols-2">
-                <label class="min-w-0 text-xs font-semibold">组内查找<input v-model="scheduleGroupSearch" type="search" aria-label="组内查找排期" placeholder="合同、客户 PO、业务 SO 或产品名" class="mt-1 block h-9 w-full rounded-lg border border-slate-300 px-3 font-normal"></label>
-                <label class="min-w-0 text-xs font-semibold">需求状态<select v-model="scheduleGroupStatus" aria-label="组内需求状态" class="mt-1 block h-9 w-full rounded-lg border border-slate-300 bg-white px-2 font-normal"><option value="ALL">全部需求</option><option value="ELIGIBLE">可下单</option><option value="BLOCKED">待核对或已下单</option><option value="SELECTED">已选</option></select></label>
-              </div>
-              <div class="flex flex-wrap items-center gap-2 text-xs" aria-label="同货号分段操作">
-                <button type="button" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 font-semibold text-teal-800 disabled:opacity-40" :disabled="!scheduleGroupCompatible || !scheduleGroupSegmentToAdd.length || Boolean(scheduleMarkBusy)" @click="addScheduleGroupRows(scheduleGroupSegmentToAdd)">选择本段可下单（{{ scheduleGroupSegmentToAdd.length }} 条）</button>
-                <button type="button" class="rounded-lg border px-3 py-1.5 disabled:opacity-40" :disabled="!selectedScheduleGroupSegment.size || Boolean(scheduleMarkBusy)" @click="clearScheduleGroupSegment">取消本段已选</button>
-                <span aria-live="polite" class="text-slate-600">匹配 {{ matchingScheduleGroupRows.length }} 条</span>
-              </div>
-              <div v-if="pagedScheduleGroupRows.length" ref="scheduleGroupScroller" role="region" aria-label="本段排期需求" tabindex="0" class="max-h-72 space-y-1 overflow-y-auto rounded-md border border-slate-100 p-1">
-                <label v-for="{ row, blockedReason } in pagedScheduleGroupRows" :key="row.id" class="flex min-w-0 items-start gap-2 rounded px-2 py-2 text-xs text-slate-700" :class="selectedScheduleRowIds.includes(row.id) ? 'bg-teal-50' : 'hover:bg-slate-50'">
-                  <input type="checkbox" :aria-label="`同货号选择 ${row.reference} ${row.itemNo}`" :checked="selectedScheduleRowIds.includes(row.id)" :disabled="Boolean(scheduleMarkBusy) || (!selectedScheduleRowIds.includes(row.id) && (Boolean(blockedReason) || !scheduleGroupCompatible || !scheduleSelectionCapacity))" class="mt-0.5 shrink-0 accent-teal-700 disabled:opacity-40" @change="toggleScheduleSelection(row)">
-                  <span class="min-w-0 [overflow-wrap:anywhere]"><b>{{ row.reference }}</b><span class="block">PO {{ row.poNumbers || '未填' }}<template v-if="row.sourceReference"> · SO {{ row.sourceReference }}</template> · 产品数量 {{ row.quantity }}</span><span v-if="blockedReason" class="block text-amber-800">{{ blockedReason }}</span></span>
-                </label>
-              </div>
-              <p v-else class="text-xs text-slate-500">没有符合组内条件的需求。</p>
-              <nav v-if="scheduleGroupPageCount > 1" aria-label="同货号需求分段" class="flex flex-wrap items-center justify-end gap-2 text-xs">
-                <span aria-live="polite">第 {{ scheduleGroupPage }} / {{ scheduleGroupPageCount }} 段</span>
-                <button type="button" :disabled="scheduleGroupPage <= 1" class="rounded-lg border px-2 py-1.5 disabled:opacity-40" @click="scheduleGroupPage--">上一段</button>
-                <button type="button" :disabled="scheduleGroupPage >= scheduleGroupPageCount" class="rounded-lg border px-2 py-1.5 disabled:opacity-40" @click="scheduleGroupPage++">下一段</button>
-              </nav>
+            <div class="ml-auto flex flex-wrap justify-end gap-2" aria-label="排期批量操作">
+              <button v-if="canUndoScheduleImport" type="button" aria-label="批量标记排期已下单" :disabled="!selectedMarkRows.length || selectedMarkRows.length !== selectedScheduleRows.length || selectedMarkRows.length > 100 || !!scheduleMarkBusy" class="h-9 rounded-lg border border-input px-3 text-xs disabled:opacity-40" @click="markScheduleRows(selectedMarkRows)">多选标记已下单（{{ selectedMarkRows.length }}）</button>
+              <button v-if="canIssuePurchaseOrders" ref="scheduleBatchButton" type="button" aria-label="批量创建排期订单" :disabled="scheduleBatchDisabled" class="h-9 rounded-lg bg-teal-700 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600" @click="openScheduleBatch($event)">{{ pendingScheduleCreate || savedScheduleDraft?.attempt ? '核对原提交结果' : savedScheduleDraft ? '继续上次草稿' : `同货号批量下单（${selectedBatchRows.length}）` }}</button>
             </div>
-          </section>
+            <p v-if="selectedMarkRows.length < selectedScheduleRows.length && canUndoScheduleImport" class="basis-full text-xs text-amber-800">所选排期含不可标记的来源，请核对后再标记。</p>
+            <p v-if="selectedScheduleRows.length > 100" role="alert" class="basis-full text-xs text-amber-800">每批最多 100 条，请分批办理。</p>
+            <p v-if="batchSelectionHint && canIssuePurchaseOrders" role="status" class="basis-full text-xs text-amber-800">{{ batchSelectionHint }}</p>
+          </div>
           <div class="overflow-x-auto carton-table-wrap">
             <table aria-label="业务排期明细" class="weekly-schedule-table min-w-[1200px] w-full table-fixed text-left text-[12px] carton-table-fit">
               <colgroup>
-                <col class="w-[2.8%]"><col class="w-[10.3%]"><col class="w-[9.7%]"><col class="w-[7.8%]">
-                <col class="w-[6.7%]"><col class="w-[6.25%]"><col class="w-[6.6%]"><col class="w-[11.6%]">
-                <col class="w-[7.5%]"><col class="w-[9.1%]"><col class="w-[7.5%]"><col>
+                <col class="w-[2.8%]"><col class="w-[10%]"><col class="w-[9.5%]"><col class="w-[7.5%]">
+                <col class="w-[6.5%]"><col class="w-[4.5%]"><col class="w-[4.2%]"><col class="w-[8.5%]">
+                <col class="w-[10.5rem]"><col class="w-[8%]"><col class="w-[6%]"><col>
               </colgroup>
               <thead class="bg-slate-50 text-[10px] font-bold text-slate-500">
                 <tr>
-                  <th class="w-10 px-3 py-3"><input type="checkbox" :aria-label="scheduleSelectionMode === 'CREATE' ? '全选本页同货号可下单排期' : '全选当前可标记排期'" :checked="allVisibleScheduleRowsSelected" :disabled="!selectableVisibleScheduleRows.length || Boolean(scheduleMarkBusy) || (scheduleSelectionMode === 'CREATE' && !scheduleSelectionCapacity && !allVisibleScheduleRowsSelected)" class="size-4 accent-teal-700" @change="toggleVisibleScheduleSelection"></th>
+                  <th class="w-10 px-3 py-3"><input type="checkbox" aria-label="全选本页可办理排期" :checked="allVisibleScheduleRowsSelected" :disabled="!selectableVisibleScheduleRows.length || Boolean(scheduleMarkBusy)" class="size-4 accent-teal-700" @change="toggleVisibleScheduleSelection"></th>
                   <th class="px-4 py-3">客户 / 产品</th>
                   <th class="px-4 py-3">合同</th>
                   <th class="px-4 py-3">货号 / 订单类型</th>
@@ -9212,18 +9471,18 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   <th class="px-4 py-3">核对结果</th>
                   <th class="px-4 py-3"><span class="block">关联订单</span><span class="block">下单状态</span></th>
                   <th class="px-4 py-3">人工已下单</th>
-                  <th class="px-4 py-3">下单 / 提示</th>
+                  <th class="px-4 py-3 text-right">下单 / 提示</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-100">
                 <tr v-for="row in pagedWeeklyChecks" :key="row.id" class="hover:bg-slate-50/80">
-                  <td data-label="选择" class="px-3 py-3" :title="scheduleSelectionMode === 'CREATE' ? scheduleBatchBlockedReason(row) : ''"><input type="checkbox" :aria-label="`选择排期 ${row.reference} ${row.itemNo}`" :checked="selectedScheduleRowIds.includes(row.id)" :disabled="Boolean(scheduleMarkBusy) || (!selectedScheduleRowIds.includes(row.id) && (!canSelectScheduleRow(row) || (scheduleSelectionMode === 'CREATE' && !scheduleSelectionCapacity)))" class="size-4 accent-teal-700 disabled:opacity-30" @change="toggleScheduleSelection(row)"></td>
+                  <td data-label="选择" class="px-3 py-3"><input type="checkbox" :aria-label="`选择排期 ${row.reference} ${row.itemNo}`" :checked="selectedScheduleRowIds.includes(row.id)" :disabled="Boolean(scheduleMarkBusy) || (!selectedScheduleRowIds.includes(row.id) && !canSelectScheduleRow(row))" class="size-4 accent-teal-700 disabled:opacity-30" @change="toggleScheduleSelection(row)"></td>
                   <td data-label="客户 / 产品" class="px-4 py-3"><div class="font-semibold">{{ row.customer }}</div><div v-if="row.businessCustomer && row.businessCustomer !== row.customer" class="text-[10px] text-slate-500">业务客名：{{ row.businessCustomer }}</div><div class="mt-0.5 text-[10px] text-slate-500">{{ row.productName }}</div></td>
                   <td data-label="合同" class="px-4 py-3"><div class="break-words font-semibold">{{ row.reference || '合同待确认' }}</div>
                     <div v-if="row.splitSource" class="mt-2 rounded-md border border-sky-200 bg-sky-50 p-2 text-[11px] text-sky-800"><strong class="block">排期拆单 · 来源</strong><span class="break-words">{{ row.splitSource }}</span><span class="mt-1 block">→ 本合同</span></div>
-                    <div v-for="hint in schedulePurchaseSplitHints(row)" :key="hint" class="mt-2 rounded-md border border-sky-200 bg-sky-50 p-2 text-[11px] text-sky-800"><strong class="block">采购拆单</strong>{{ hint }}</div><details v-if="row.poNumbers || row.sourceReference || row.sourceItemNo" class="mt-1 text-[10px] text-slate-500"><summary class="cursor-pointer">原表信息</summary><div v-if="row.poNumbers">P/O#: {{ row.poNumbers }}</div><div v-if="row.sourceReference">SO: {{ row.sourceReference }}</div><div v-if="row.sourceItemNo" class="break-words">原表产品编号：{{ row.sourceItemNo }}</div></details>
-                    <button v-if="scheduleMarks.find(row)?.status === 'UPLOADED' && canReadAnyMarks && !scheduleMarks.loading.value" type="button" :aria-label="`查看排期箱唛 ${row.reference} ${row.itemNo}`" class="mt-2 flex w-full flex-col rounded-md border px-2 py-1.5 text-left text-[11px] font-semibold" :class="scheduleMarkTone(row)" @click="openScheduleMarks(row)"><span class="text-[10px]">箱唛资料 · 查看</span><span>{{ scheduleMarkLabel(row) }}</span></button>
-                    <div v-else :aria-label="`排期箱唛状态 ${row.reference} ${row.itemNo}`" class="mt-2 rounded-md border px-2 py-1.5 text-[11px] font-semibold" :class="scheduleMarkTone(row)"><span class="block text-[10px]">箱唛资料</span>{{ scheduleMarkLabel(row) }}</div>
+                    <div v-for="hint in schedulePurchaseSplitHints(row)" :key="hint" class="mt-2 rounded-md border border-sky-200 bg-sky-50 p-2 text-[11px] text-sky-800"><strong class="block">采购拆单</strong>{{ hint }}</div><details v-if="row.poNumbers || row.sourceReference || row.sourceItemNo || row.sourceLocation || scheduleAssessment(row).suggestion" class="mt-1 text-[10px] text-slate-500"><summary class="cursor-pointer">原表信息</summary><div v-if="row.poNumbers">P/O#: {{ row.poNumbers }}</div><div v-if="row.sourceReference">SO: {{ row.sourceReference }}</div><div v-if="row.sourceItemNo" class="break-words">原表产品编号：{{ row.sourceItemNo }}</div><div v-if="row.sourceLocation" class="mt-0.5 text-slate-400">{{ row.sourceLocation }}</div><div v-if="scheduleAssessment(row).suggestion" class="mt-0.5 leading-4 text-slate-600">{{ scheduleAssessment(row).suggestion }}</div></details>
+                    <button v-if="scheduleMarks.find(row)?.source_fingerprint && scheduleMarks.find(row)?.status !== 'RESTRICTED' && canReadAnyMarks && !scheduleMarks.loading.value" type="button" :aria-label="`查看排期箱唛 ${row.reference} ${row.itemNo}`" class="mt-1.5 inline-flex max-w-full items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-[10px] font-semibold" :class="scheduleMarkTone(row)" @click="openScheduleMarks(row)">箱唛 · {{ scheduleMarkLabel(row) }}</button>
+                    <span v-else :aria-label="`排期箱唛状态 ${row.reference} ${row.itemNo}`" class="mt-1.5 inline-flex max-w-full items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-[10px] font-semibold" :class="scheduleMarkTone(row)">箱唛 · {{ scheduleMarkLabel(row) }}</span>
 
                   </td>
                   <td data-label="货号 / 订单类型" class="px-4 py-3"><div class="font-mono font-semibold">{{ row.itemNo }}</div><span v-if="row.orderType?.trim() === '加单'" :aria-label="`加单提醒 ${row.reference} ${row.itemNo}`" class="mt-1 inline-flex rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800 ring-1 ring-inset ring-amber-200">加单</span><div v-else class="text-[10px] text-slate-500">{{ row.orderType }}</div></td>
@@ -9231,14 +9490,17 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   <td data-label="数量" class="px-4 py-3 text-right font-semibold tabular-nums">{{ row.quantityMissing ? '待确认' : formatNumber(row.quantity) }}</td>
                   <td data-label="装箱" class="px-4 py-3">{{ row.cartonRule }}</td>
                   <td data-label="验货期 客户走货期" class="px-4 py-3"><div class="font-semibold">{{ row.inspectionWindow || '验货期未填' }}</div><div v-if="row.customerDueDate" class="text-[10px] text-slate-500">走货 {{ row.customerDueDate }}</div><div v-if="row.dateReviewRequired" class="text-[10px] text-amber-800">日期原文待确认</div></td>
-                  <td data-label="核对结果" class="px-4 py-3"><span class="rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset" :class="toneClass(scheduleAssessment(row).tone)">{{ scheduleAssessment(row).result }}</span><div v-if="scheduleAssessment(row).reminder?.deadline" class="mt-1 text-[10px] text-slate-500" :title="scheduleAssessment(row).reminder?.detail">最迟下单 {{ scheduleAssessment(row).reminder?.deadline }}</div></td>
+                  <td data-label="核对结果" class="px-4 py-3">
+                    <span class="inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset" :class="toneClass(scheduleAssessment(row).tone)"
+                      :title="[scheduleAssessment(row).reminderTitle, scheduleAssessment(row).suggestion].filter(Boolean).join('；')">{{ scheduleAssessment(row).displayResult }}</span>
+                  </td>
                   <td data-label="关联订单 下单状态" class="px-4 py-3 text-[11px]"><div class="font-mono">{{ scheduleLinkedOrderLabel(row) }}</div><div class="mt-1 font-semibold" :class="scheduleProcurementLabel(row) === '需要下单' ? 'text-amber-800' : 'text-teal-800'">{{ scheduleProcurementLabel(row) }}</div></td>
                   <td data-label="人工已下单" class="px-4 py-3">
                     <span v-if="scheduleHasFormalOrder(scheduleSourceRow(row))" class="text-[10px] text-slate-400">—</span>
                     <button v-else-if="row.scheduleSection === 'PENDING' && row.scheduleIdentity && ['正单', '正式PO', '加单', '改单'].includes(row.orderType || '')" type="button" :disabled="!canMarkScheduleRow(row, selectedWeeklyBatchId, scheduleMarkNeedsReview(row) || !scheduleIsMarked(row)) || Boolean(scheduleMarkBusy)" :aria-label="`${scheduleMarkNeedsReview(row) ? '重新确认已下单' : scheduleIsMarked(row) ? '取消已下单标记' : '标记已下单'} ${row.reference} ${row.itemNo}`" class="whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[10px] font-bold disabled:opacity-40" :class="scheduleMarkNeedsReview(row) ? 'border-amber-300 bg-amber-50 text-amber-800' : scheduleIsMarked(row) ? 'border-teal-300 bg-teal-50 text-teal-800' : 'border-slate-200 bg-white text-slate-600'" @click="toggleScheduleMark(row)">{{ scheduleMarkNeedsReview(row) ? '待复核 · 重新确认' : scheduleIsMarked(row) ? '✓ 已下单' : '标记已下单' }}</button>
                     <span v-else class="text-[10px] text-slate-400">{{ scheduleIsMarked(row) ? '✓ 已下单' : '—' }}</span>
                   </td>
-                  <td data-label="下单 / 提示" class="px-4 py-3 text-[11px] text-slate-500"><button v-if="!row.scheduleSection || row.scheduleSection === 'PENDING'" type="button" :aria-label="`${scheduleOrderActionLabel(row)} ${row.reference} ${row.itemNo}`" :data-schedule-action="`${row.reference} ${row.itemNo}`" :disabled="scheduleOrderActionDisabled(row)" class="mb-2 whitespace-nowrap rounded-lg bg-teal-700 px-3 py-1.5 text-[10px] font-bold text-white disabled:bg-slate-200 disabled:text-slate-500" @click="openScheduleOrder(row)">{{ scheduleOrderActionLabel(row) }}</button><button v-if="scheduleSendOrder(row)" type="button" :aria-label="`发送排期订单 ${row.reference} 给供应商`" :disabled="!apiConnected || Boolean(scheduleSendBusy) || submittingSupplierOrder" class="mb-2 block whitespace-nowrap rounded-lg border border-teal-300 bg-teal-50 px-3 py-1.5 text-[10px] font-bold text-teal-800 disabled:opacity-40" @click="openScheduleSend(row)">{{ scheduleSendBusy === row.id ? '正在读取…' : '发给供应商' }}</button><div>{{ scheduleAssessment(row).suggestion }}</div><div v-if="scheduleSourceRow(row)?.missing_review" class="mt-2 rounded bg-amber-50 p-2 text-amber-900">缺行核实：{{ scheduleMissingStatusLabel(scheduleSourceRow(row)!.missing_review!.status) }}<p v-if="scheduleSourceRow(row)?.missing_review?.reason">{{ scheduleSourceRow(row)!.missing_review!.reason }}</p><p class="mt-1 text-[10px]">缺行核实清单入口已关闭；如需从该来源下单，请先联系主管核对原批次。</p></div><div v-if="scheduleSourceRow(row)?.legacy_match_stale" class="mt-1 text-amber-700">此旧批次的下单匹配需按 SO 重新核对；重新导入原文件可刷新结果。</div><div v-if="row.identityDuplicate && scheduleSourceRow(row) && scheduleDuplicateCandidates(scheduleSourceRow(row)!).length" class="mt-1 text-amber-700">已有同 SO 候选订单：{{ scheduleDuplicateCandidates(scheduleSourceRow(row)!).map(order => order.order_no).join('、') }}；请核实后操作。</div><div v-if="scheduleSourceRow(row) && scheduleOtherPoCandidates(scheduleSourceRow(row)!).length" class="mt-1 text-amber-700">同合同货号已有其他 PO 或未填 PO 的订单：{{ scheduleOtherPoCandidates(scheduleSourceRow(row)!).map(order => order.order_no).join('、') }}；请确认不是同一需求。</div><div class="mt-1 text-[10px]">{{ row.sourceLocation }}</div></td>
+                  <td data-label="下单 / 提示" class="px-4 py-3 text-[11px] text-slate-500"><div class="flex flex-nowrap items-center gap-1.5 lg:justify-end"><button v-if="batchCandidates.byRow.has(row.id)" type="button" :disabled="!apiConnected || importDetailLoading || !!scheduleMarkBusy || scheduleNeedsVerification" :aria-label="`同货号批下 ${row.reference}`" class="whitespace-nowrap rounded-md border border-teal-200 px-2 py-1 text-[10px] font-semibold text-teal-800 disabled:opacity-40" @click="openRowBatch(row, $event)">同货号批下（{{ batchCandidates.byRow.get(row.id)!.rows.length }}）<span v-if="batchCandidates.byRow.get(row.id)!.rows.length > 100"> · 本批 100 条</span></button><button v-if="!row.scheduleSection || row.scheduleSection === 'PENDING'" type="button" :aria-label="`${scheduleOrderActionLabel(row)} ${row.reference} ${row.itemNo}`" :data-schedule-action="`${row.reference} ${row.itemNo}`" :disabled="scheduleOrderActionDisabled(row)" class="whitespace-nowrap rounded-lg bg-teal-700 px-2.5 py-1.5 text-[10px] font-bold text-white disabled:bg-slate-200 disabled:text-slate-500" @click="openScheduleOrder(row)">{{ scheduleOrderActionLabel(row) }}</button><button v-if="scheduleSendOrder(row)" type="button" :aria-label="`发送排期订单 ${row.reference} 给供应商`" :disabled="!apiConnected || Boolean(scheduleSendBusy) || submittingSupplierOrder" class="whitespace-nowrap rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-[10px] font-bold text-teal-800 disabled:opacity-40" @click="openScheduleSend(row)">{{ scheduleSendBusy === row.id ? '正在读取…' : '发给供应商' }}</button></div><div v-if="scheduleSourceRow(row)?.missing_review" class="mt-2 rounded bg-amber-50 p-2 text-amber-900">缺行核实：{{ scheduleMissingStatusLabel(scheduleSourceRow(row)!.missing_review!.status) }}<p v-if="scheduleSourceRow(row)?.missing_review?.reason">{{ scheduleSourceRow(row)!.missing_review!.reason }}</p><p class="mt-1 text-[10px]">缺行核实清单入口已关闭；如需从该来源下单，请先联系主管核对原批次。</p></div><div v-if="scheduleSourceRow(row)?.legacy_match_stale" class="mt-1 text-amber-700">此旧批次的下单匹配需按 SO 重新核对；重新导入原文件可刷新结果。</div><div v-if="row.identityDuplicate && scheduleSourceRow(row) && scheduleDuplicateCandidates(scheduleSourceRow(row)!).length" class="mt-1 text-amber-700">已有同 SO 候选订单：{{ scheduleDuplicateCandidates(scheduleSourceRow(row)!).map(order => order.order_no).join('、') }}；请核实后操作。</div><div v-if="scheduleSourceRow(row) && scheduleOtherPoCandidates(scheduleSourceRow(row)!).length" class="mt-1 text-amber-700">同合同货号已有其他 PO 或未填 PO 的订单：{{ scheduleOtherPoCandidates(scheduleSourceRow(row)!).map(order => order.order_no).join('、') }}；请确认不是同一需求。</div></td>
                 </tr>
                 <tr v-if="visibleWeeklyChecks.length === 0"><td colspan="12" class="px-4 py-12 text-center text-slate-400">没有符合当前筛选条件的核对记录</td></tr>
               </tbody>
@@ -9249,7 +9511,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <button type="button" aria-label="排期上一页" :disabled="schedulePage <= 1" class="rounded border px-3 py-2 disabled:opacity-40" @click="schedulePage--">上一页</button>
             <button type="button" aria-label="排期下一页" :disabled="schedulePage >= schedulePageCount" class="rounded border px-3 py-2 disabled:opacity-40" @click="schedulePage++">下一页</button>
           </nav>
-        </div>
+        </article>
         <div v-else class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <div class="overflow-x-auto carton-table-wrap">
             <table class="min-w-[1260px] w-full text-left carton-table-fit">
@@ -9329,7 +9591,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         </template>
       </section>
       <section v-else-if="activeTab === 'receipts'" class="space-y-4" :class="{ 'mx-auto max-w-xl': mobileWorkspace === 'receive' }">
-        <nav v-if="!mobileWorkspace" aria-label="收料入库子页面" class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
+        <nav v-if="!mobileWorkspace" ref="receiptNavigation" aria-label="收料入库子页面" class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
           <button v-for="page in [{ id: 'SUPPLIER' as const, label: '供应商发货待收' }, { id: 'PENDING' as const, label: '待收订单（手动收料）' }, { id: 'HISTORY' as const, label: '收料历史' }]" :key="page.id" type="button" :aria-current="receiptPage === page.id ? 'page' : undefined" class="rounded-lg px-4 py-2 text-xs font-semibold" :class="receiptPage === page.id ? 'bg-teal-50 text-teal-800 ring-1 ring-teal-200' : 'text-slate-500 hover:bg-slate-50'" @click="openReceiptPage(page.id)">{{ page.label }}</button>
 
           <p class="ml-auto text-xs leading-5 text-slate-600" aria-label="收料客户范围">本厂全部客户 · 有收料岗位权限的仓管可收货，支持同单多个客户；订单操作仍按客户责任。</p>
@@ -9341,21 +9603,26 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               <p class="mt-1 text-sm text-slate-500">正单、样板和杂单可一起勾选收料。已有送货单沿原单验收；未登记送货时按真实凭证一次代录，各纸品可分批入库。</p>
             </div>
           </div>
-          <CartonFilterBar label="待收订单筛选" >
-<label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>类型</span><select v-model="receiptBusinessKind" aria-label="待收订单类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option value="ALL">全部类型</option><option value="PURCHASE">正单</option><option value="SAMPLE">样板单</option><option value="WORKSHOP_MISC">杂单</option><option value="SUPPLIER_GIFT">历史赠送</option></select></label>
-<label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>客户</span><select v-model="selectedCustomer" aria-label="待收订单客户筛选" class="h-9 min-w-28 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-700 outline-none focus:border-teal-500"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
-<label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>选择大单（合同）</span><select v-model="receiptContractKey" aria-label="选择收料合同" class="h-9 max-w-80 rounded-lg border border-slate-200 bg-white px-3 text-xs" @change="selectReceiptContract"><option value="">全部合同</option><option v-for="contract in receiptContractOptions" :key="contract.key" :value="contract.key">{{ contract.label }} · {{ contract.count }} 张订单</option></select></label>
-<div role="group" aria-label="计划交期筛选" class="carton-filter-field flex items-center gap-2 text-xs font-semibold text-slate-600">
+          <CartonFilterBar label="待收订单筛选" :active-more="[receiptPlannedDueFrom || receiptPlannedDueTo, receiptOrderSort !== 'DUE_ASC']">
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>类型</span><select v-model="receiptBusinessKind" aria-label="待收订单类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option value="ALL">全部类型</option><option value="PURCHASE">正单</option><option value="SAMPLE">样板单</option><option value="WORKSHOP_MISC">杂单</option><option value="SUPPLIER_GIFT">历史赠送</option></select></label>
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>客户</span><select v-model="selectedCustomer" aria-label="待收订单客户筛选" class="h-9 min-w-28 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-700 outline-none focus:border-teal-500"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
+            <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>选择大单（合同）</span><select v-model="receiptContractKey" aria-label="选择收料合同" class="h-9 max-w-80 rounded-lg border border-slate-200 bg-white px-3 text-xs" @change="selectReceiptContract"><option value="">全部合同</option><option v-for="contract in receiptContractOptions" :key="contract.key" :value="contract.key">{{ contract.label }} · {{ contract.count }} 张订单</option></select></label>
+            <template #more>
+              <div role="group" aria-label="计划交期筛选" class="carton-filter-field flex items-center gap-2 text-xs font-semibold text-slate-600">
                 <span>计划交期</span>
                 <DateRangeFilter v-model="receiptDueCalendarValue" label="选择计划交期范围" />
               </div>
-<label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>排序</span><select v-model="receiptOrderSort" aria-label="待收订单排序" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-700 outline-none focus:border-teal-500"><option value="DUE_ASC">交期由近到远</option><option value="DUE_DESC">交期由远到近</option><option value="DEFAULT">下单日期最新</option></select></label>
-
-<template #actions><span class="text-sm text-slate-600">已选 <strong class="text-teal-700">{{ manualReceiptSelection.length }}</strong> 张</span>
-<button ref="receiptDialogTrigger" type="button" :disabled="!manualReceiptSelection.length || !apiConnected" class="inline-flex h-10 items-center gap-2 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-40" @click="openManualReceipt()"><Plus class="size-4" />登记所选订单收料</button>
-<button v-if="receiptBusinessKind !== 'ALL' || selectedCustomer !== '全部客户' || globalSearch || receiptPlannedDueFrom || receiptPlannedDueTo || receiptContractKey" type="button" class="h-9 px-2 text-xs font-semibold text-teal-700 hover:text-teal-900" @click="clearReceiptOrderFilters">清除筛选</button></template>
-<template #footer><CartonSelectionSummary :rows="manualReceiptSelection" :visible-ids="pendingReceiptEntries.map(row => row.id)" unit="张" @clear="clearManualReceiptSelection" @remove="removeManualReceiptSelection" /></template>
-</CartonFilterBar>
+              <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>排序</span><select v-model="receiptOrderSort" aria-label="待收订单排序" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-700 outline-none focus:border-teal-500"><option value="DUE_ASC">交期由近到远</option><option value="DUE_DESC">交期由远到近</option><option value="DEFAULT">下单日期最新</option></select></label>
+            </template>
+            <template #actions>
+              <button type="button" @click="clearReceiptOrderFilters">清空筛选</button>
+            </template>
+            <template #toolbar>
+              <span class="mr-auto text-sm text-slate-600">已选 <strong class="text-teal-700">{{ manualReceiptSelection.length }}</strong> 张</span>
+              <button ref="receiptDialogTrigger" type="button" :disabled="!manualReceiptSelection.length || !apiConnected" class="carton-button-primary" @click="openManualReceipt()"><Plus class="size-4" />登记所选订单收料</button>
+            </template>
+            <template #footer><CartonSelectionSummary :rows="manualReceiptSelection" :visible-ids="pendingReceiptEntries.map(row => row.id)" unit="张" @clear="clearManualReceiptSelection" @remove="removeManualReceiptSelection" /></template>
+          </CartonFilterBar>
           <div class="bg-white">
             <div class="receipt-order-ledger-grid grid min-h-11 items-center gap-x-3 border-b border-slate-100 bg-slate-50 px-4 text-[11px] font-bold tracking-wide text-slate-700" aria-label="待收订单列表表头">
               <div class="grid min-w-0 grid-cols-[1.25rem_minmax(0,1fr)] items-center gap-x-1.5">
@@ -9382,7 +9649,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 <div v-else class="mt-1 text-[10px] font-semibold text-emerald-700">已齐</div></div>
               <div class="min-w-0 text-left"><div class="mb-1 text-[10px] font-bold text-slate-400 xl:hidden">订单状态</div><span class="inline-flex whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset" :class="toneClass(orderTone(['SENT', 'QUOTED', 'READY'].includes(entry.special.status) ? 'PENDING_SUPPLIER' : entry.special.status))">{{ specialStatusLabel(entry.special) }}</span></div>
               <div class="min-w-0 text-left" :aria-label="`${entry.special.request_no} 交期提醒`"><div class="mb-1 text-[10px] font-bold text-slate-400 xl:hidden">交期提醒</div><span class="text-[11px] font-semibold" :class="['OVERDUE', 'TODAY'].includes(specialDueReminder(entry.special).level) ? 'text-red-600' : specialDueReminder(entry.special).level === 'DUE_SOON' ? 'text-amber-700' : 'text-slate-500'">{{ specialDueReminder(entry.special).label }}</span></div>
-              <div class="relative col-span-2 flex h-full min-w-0 items-center xl:col-span-1" @click.stop><CartonSpecialOrderActions :request="entry.special" :disabled="!apiConnected" receiving @action="openSpecialDetails(entry.special, $event)" @preview="previewSpecialDetails(entry.special)" @close-preview="closeSpecialDetailsPreview(entry.special.id)" /></div>
+              <div class="relative col-span-2 flex h-full min-w-0 items-center xl:col-span-1" @click.stop><CartonSpecialOrderActions :request="entry.special" :disabled="!apiConnected" receiving @action="openSpecialDetails(entry.special)" @preview="previewSpecialDetails(entry.special)" @close-preview="closeSpecialDetailsPreview(entry.special.id)" /></div>
             </div>
             <CartonReceiptPaperSelection v-if="expandedReceiptSources.includes(`SPECIAL:${entry.special.id}`) && pendingReceiptPaperCount(`SPECIAL:${entry.special.id}`) > 1 && receiptEntryMode === 'MANUAL' && !currentReceipt && !showReceiptDialog" :order="specialReceiptPaperOrder(entry.special)" :drafts="receiptLines.filter(line => line.specialRequestId === entry.special!.id)" :disabled="savingReceipt" @select="selectReceiptPaper" />
           </article>
@@ -9433,6 +9700,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 </div>
                 <div v-if="entry.arrival.remaining" class="mt-1 text-[10px] font-semibold tabular-nums text-red-600">待 {{ entry.arrival.remaining }}</div>
                 <div v-else class="mt-1 text-[10px] font-semibold text-emerald-700">已齐</div>
+                <div v-if="fullyReservedReceiptOrders.has(row.id)" class="mt-1 text-[10px] font-semibold text-amber-700">待确认已占满</div>
               </div>
               <div class="min-w-0 text-left">
                 <div class="mb-1 text-[10px] font-bold text-slate-400 xl:hidden">订单状态</div>
@@ -9459,15 +9727,15 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 
         <CartonSupplierReceiving v-if="receiptPage === 'SUPPLIER'" ref="supplierReceivingRef" v-model:search="globalSearch" :mobile="mobileWorkspace === 'receive'" :hide-search="true" :responsibility-scope="receiptViewScope" :factory-id="selectedFactoryId" :shipment-id="typeof route.query.shipment === 'string' ? route.query.shipment : undefined" :receipt-entry-papers="supplierReceiptEntryPapers" @changed="refreshDemo" @reverse="openSupplierReceiptReversal" @create-order="orderFromSupplierDelivery" @clear-focus="clearSupplierReceiptFocus" />
 
-        <CartonReceiptHistory v-if="receiptPage === 'HISTORY'" :factory-id="selectedFactoryId" :responsibility-scope="receiptViewScope" :customers="customerRecords" :search="globalSearch" :customer="selectedCustomer" :refresh-key="inventoryReportRefreshKey" :can-correct="canCorrectReceipt" @detail="showReceiptDetails($event, true)" @correct="openReceiptCorrection" @register="openReceiptHistoryDocument($event, true)" @clear="clearReceiptHistoryFilters" @customer="selectedCustomer = $event" />
+        <CartonReceiptHistory v-if="receiptPage === 'HISTORY'" :factory-id="selectedFactoryId" :responsibility-scope="receiptViewScope" :customers="customerRecords" :search="globalSearch" :customer="selectedCustomer" :refresh-key="inventoryReportRefreshKey" :can-correct="canCorrectReceipt" :start-pending="receiptHistoryStartsPending" @detail="showReceiptDetails($event, true)" @correct="openReceiptCorrection" @register="openReceiptHistoryDocument($event, true)" @clear="clearReceiptHistoryFilters" @customer="selectedCustomer = $event" />
       </section>
 
-      <CartonMasterWorkspace v-else-if="activeTab === 'master-data'" :key="selectedFactoryId" :factory-id="selectedFactoryId" :customers="customerRecords" :initial-tab="masterSection" :preference-scope="currentOrderDraftContext" :dimension-unit="newPaperDimensionUnit" :dimension-preference-error="dimensionPreferenceError" @update:dimension-unit="setDimensionPreference" v-model:search="masterSearch" @changed="masterChanged" @customers="openCustomerManager" @use="orderFromMaster" />
+      <CartonMasterWorkspace :read-only="!apiConnected" v-else-if="activeTab === 'master-data'" :key="selectedFactoryId" :factory-id="selectedFactoryId" :customers="customerRecords" :initial-tab="masterSection" :preference-scope="currentOrderDraftContext" :dimension-unit="newPaperDimensionUnit" :dimension-preference-error="dimensionPreferenceError" @update:dimension-unit="setDimensionPreference" v-model:search="masterSearch" @changed="masterChanged" @customers="openCustomerManager" @use="orderFromMaster" />
       <section v-else-if="activeTab === 'inventory' || activeTab === 'inventory-movements'" class="space-y-4">
         <CartonStocktakeWorkspace
           v-if="showStocktake && activeTab === 'inventory'" ref="stocktakeWorkspace" v-model:search="stocktakeSearch"
           :key="`${selectedFactoryId}:${stocktakeSourceId}:${stocktakeSourceId ? specialViewerKey : ''}`"
-          :factory-id="selectedFactoryId" :initial-document-id="stocktakeSourceId || undefined"
+          :factory-id="selectedFactoryId" :read-only="!apiConnected" :initial-document-id="stocktakeSourceId || undefined"
           :initial-position-keys="stocktakeSourceId ? undefined : selectedInventoryBalances.map(row => row.id)"
           @close="showStocktake = false; stocktakeSourceId = ''" @posted="refreshInventoryLedger"
         />
@@ -9477,25 +9745,30 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <div class="border-b border-slate-200 px-4 py-3">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div><h2 class="flex items-center gap-2 text-lg font-bold text-slate-950"><Boxes class="size-5 text-teal-700" />实时库存结存台账</h2><p class="mt-1 text-[11px] text-slate-500">收、发、存按本仓位累计；结余 = 期初 + 入库 − 出库 + 调仓净额 + 调整。冲销抵减原收发数量。</p></div>
-              <div class="flex flex-wrap items-center gap-2"><label class="mr-2 inline-flex items-center gap-2 text-xs text-slate-600"><input v-model="showInventoryMoney" type="checkbox" class="accent-teal-700">显示金额</label><span data-yl-help="carton.inventory.scope" aria-label="实时库存数量合计" class="mr-2 text-xs text-slate-500">当前结存 {{ inventoryBalanceSummary }} · 显示 {{ inventoryBalances.length }} / {{ localInventoryBalances.length }} 条</span><button type="button" class="h-9 rounded-lg border border-slate-200 px-3 text-xs font-bold text-slate-600" @click="setActiveTab('closing')">月结对账</button></div>
+              <div class="flex flex-wrap items-center gap-2"><button type="button" :disabled="!apiConnected" class="h-9 rounded-lg border px-3 text-xs font-bold text-teal-800 disabled:opacity-40" @click="openPriceCorrection('')">核价 / 改价</button><label class="mr-2 inline-flex items-center gap-2 text-xs text-slate-600"><input v-model="showInventoryMoney" type="checkbox" class="accent-teal-700">显示金额</label><span data-yl-help="carton.inventory.scope" aria-label="实时库存数量合计" class="mr-2 text-xs text-slate-500"><template v-if="inventoryReadPending">正在读取库存…</template><template v-else-if="pageReadErrors['实时库存'] && !localInventoryBalances.length">暂时无法读取库存</template><template v-else>当前结存 {{ inventoryBalanceSummary }} · 显示 {{ inventoryBalances.length }} / {{ localInventoryBalances.length }} 条</template></span><button type="button" class="h-9 rounded-lg border border-slate-200 px-3 text-xs font-bold text-slate-600" @click="setActiveTab('closing')">月结对账</button></div>
             </div>
 
           </div>
-          <CartonFilterBar label="库存筛选" >
-<label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">客户</span><select v-model="selectedCustomer" aria-label="库存台账客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
-<label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">仓库</span><select v-model="warehouseFilter" aria-label="库存仓库筛选" class="h-9 w-32 rounded-lg border border-slate-200 bg-white px-2 text-xs" @change="locationFilter = ''"><option value="">全部仓库</option><option v-for="place in [...new Set(inventoryLocations.map(row => row.warehouse))]" :key="place">{{ place }}</option></select></label>
-<label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">仓位</span><select v-model="locationFilter" aria-label="库存仓位筛选" class="h-9 w-44 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部仓位</option><option v-for="place in inventoryLocations.filter(row => !warehouseFilter || row.warehouse === warehouseFilter)" :key="place.id" :value="place.id">{{ place.label }}</option></select></label>
-<div class="carton-filter-field inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">最近入库日期</span><DateRangeFilter v-model="inventoryBalanceDateRange" label="结存台账最近入库日期范围" title="按最近入库日期筛选" /></div>
-<label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">类型</span><select v-model="inventoryBusinessKind" aria-label="库存订单类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option value="ALL">全部类型</option><option v-for="(label, kind) in inventoryKindLabels" :key="kind" :value="kind">{{ label }}</option></select></label>
-<label >纸品类型<select v-model="inventoryPaperType" aria-label="库存纸品类型" class="h-9 rounded-lg border px-3 text-xs"><option value="">全部纸品类型</option><option v-for="paper in inventoryPaperOptions" :key="paper">{{ paper }}</option></select></label>
-<label >计数单位<select v-model="inventoryUnit" aria-label="库存单位" class="h-9 rounded-lg border px-3 text-xs"><option value="">全部单位</option><option v-for="unit in inventoryUnitOptions" :key="unit">{{ unit }}</option></select></label>
-<label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">排序</span><select v-model="inventoryBalanceSort" aria-label="实时库存排序" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"><option value="DEFAULT">默认顺序</option><option value="CUSTOMER_ASC">客户名称顺序</option><option value="CONTRACT_ASC">合同号顺序</option><option value="ITEM_ASC">货号顺序</option><option value="LOCATION_ASC">仓位顺序</option><option value="BALANCE_ASC">结余从少到多</option><option value="BALANCE_DESC">结余从多到少</option><option value="INBOUND_DESC">最近入库最新</option><option value="INBOUND_ASC">最近入库最早</option></select></label>
-
-<template #actions>
-<button type="button" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs" @click="inventoryBalanceSort = 'DEFAULT'">恢复默认排序</button>
-<button type="button" aria-label="清空结存台账筛选" :disabled="!hasInventoryBalanceFilters" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-600 disabled:cursor-not-allowed disabled:opacity-40" @click="clearInventoryBalanceFilters">清空筛选</button><button type="button" :disabled="!apiConnected || !selectedInventoryTargetIds.length" class="inline-flex h-9 items-center gap-2 rounded-lg bg-teal-700 px-4 font-bold text-white disabled:opacity-40" @click="openInventoryOperation('', true, $event)"><PackageCheck class="size-4" />登记所选库存出库</button><button v-if="canWriteCartonInventory" type="button" :disabled="!apiConnected || !selectedInventoryTargetIds.length" class="h-9 rounded-lg border border-teal-200 bg-white px-3 font-semibold text-teal-800 disabled:opacity-40" @click="openInventoryPage('inventory', true)">盘点所选库存</button></template>
-<template #footer><CartonSelectionSummary :rows="selectedInventoryBalances.map(row => ({ id: row.id, label: `${row.customer} · ${row.poNumber} · ${row.itemNo} · ${row.packagingType} ${row.paperQuality} · ${row.location}` }))" :visible-ids="inventoryBalances.map(row => row.id)" @clear="selectedInventoryTargetIds = []" @remove="selectedInventoryTargetIds = selectedInventoryTargetIds.filter(id => id !== $event)" /></template>
-</CartonFilterBar>
+          <CartonFilterBar label="库存筛选" :active-more="[inventoryBusinessKind !== 'ALL', inventoryPaperType, inventoryUnit, inventoryBalanceDateFrom || inventoryBalanceDateTo, inventoryBalanceSort !== 'DEFAULT']">
+            <label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">客户</span><select v-model="selectedCustomer" aria-label="库存台账客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
+            <label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">仓库</span><select v-model="warehouseFilter" aria-label="库存仓库筛选" class="h-9 w-32 rounded-lg border border-slate-200 bg-white px-2 text-xs" @change="locationFilter = ''"><option value="">全部仓库</option><option v-for="place in [...new Set(inventoryLocations.map(row => row.warehouse))]" :key="place">{{ place }}</option></select></label>
+            <label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">仓位</span><select v-model="locationFilter" aria-label="库存仓位筛选" class="h-9 w-44 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部仓位</option><option v-for="place in inventoryLocations.filter(row => !warehouseFilter || row.warehouse === warehouseFilter)" :key="place.id" :value="place.id">{{ place.label }}</option></select></label>
+            <template #more>
+              <label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">类型</span><select v-model="inventoryBusinessKind" aria-label="库存订单类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option value="ALL">全部类型</option><option v-for="(label, kind) in inventoryKindLabels" :key="kind" :value="kind">{{ label }}</option></select></label>
+              <label >纸品类型<select v-model="inventoryPaperType" aria-label="库存纸品类型" class="h-9 rounded-lg border px-3 text-xs"><option value="">全部纸品类型</option><option v-for="paper in inventoryPaperOptions" :key="paper">{{ paper }}</option></select></label>
+              <label >计数单位<select v-model="inventoryUnit" aria-label="库存单位" class="h-9 rounded-lg border px-3 text-xs"><option value="">全部单位</option><option v-for="unit in inventoryUnitOptions" :key="unit">{{ unit }}</option></select></label>
+              <div class="carton-filter-field inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">最近入库日期</span><DateRangeFilter v-model="inventoryBalanceDateRange" label="结存台账最近入库日期范围" title="按最近入库日期筛选" /></div>
+              <label class="inline-flex items-center gap-2 whitespace-nowrap"><span class="text-xs font-semibold text-slate-600">排序</span><select v-model="inventoryBalanceSort" aria-label="实时库存排序" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"><option value="DEFAULT">默认顺序</option><option value="CUSTOMER_ASC">客户名称顺序</option><option value="CONTRACT_ASC">合同号顺序</option><option value="ITEM_ASC">货号顺序</option><option value="LOCATION_ASC">仓位顺序</option><option value="BALANCE_ASC">结余从少到多</option><option value="BALANCE_DESC">结余从多到少</option><option value="INBOUND_DESC">最近入库最新</option><option value="INBOUND_ASC">最近入库最早</option></select></label>
+            </template>
+            <template #actions>
+              <button type="button" aria-label="清空筛选" :disabled="!hasInventoryBalanceFilters" @click="clearInventoryBalanceFilters">清空筛选</button>
+            </template>
+            <template #toolbar>
+              <button type="button" :disabled="!apiConnected || !selectedInventoryTargetIds.length" class="carton-button-primary" @click="openInventoryOperation('', true, $event)"><PackageCheck class="size-4" />登记所选库存出库</button>
+              <button v-if="canWriteCartonInventory" type="button" :disabled="!apiConnected || !selectedInventoryTargetIds.length" @click="openInventoryPage('inventory', true)">盘点所选库存</button>
+            </template>
+            <template #footer><CartonSelectionSummary :rows="selectedInventoryBalances.map(row => ({ id: row.id, label: `${row.customer} · ${row.poNumber} · ${row.itemNo} · ${row.packagingType} ${row.paperQuality} · ${row.location}` }))" :visible-ids="inventoryBalances.map(row => row.id)" @clear="selectedInventoryTargetIds = []" @remove="selectedInventoryTargetIds = selectedInventoryTargetIds.filter(id => id !== $event)" /></template>
+          </CartonFilterBar>
           <div v-if="showInventoryMoney" class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b bg-teal-50/50 px-4 py-3 text-xs" aria-label="库存金额汇总" data-yl-help="carton.inventory.valuation">
             <span class="text-slate-600">筛选范围 · {{ inventoryMoneySummary.pending ? '已计价小计' : '库存金额' }}</span><b v-for="amount in inventoryMoneySummary.amounts" :key="amount" class="text-teal-800">{{ amount }}</b><span v-if="inventoryMoneySummary.pending" class="text-amber-700">{{ inventoryMoneySummary.pending }} 条待核价／核算，未计入金额</span><span v-if="!inventoryBalances.length" class="text-slate-500">暂无库存</span>
           </div>
@@ -9515,11 +9788,11 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   <td data-label="仓位" class="break-words px-2 py-3">{{ row.location }}</td>
                   <td data-label="累计入库" class="px-2 py-3 text-right tabular-nums text-sm whitespace-nowrap">{{ inventoryQuantity(row.money?.inbound_quantity) }} <span class="text-[10px] text-slate-400">{{ row.unit }}</span></td>
                   <td data-label="累计出库" class="px-2 py-3 text-right tabular-nums text-sm whitespace-nowrap">{{ inventoryQuantity(row.money?.outbound_quantity) }} <span class="text-[10px] text-slate-400">{{ row.unit }}</span></td>
-                  <td data-label="当前结余" :data-yl-help="row.id === inventoryBalances[0]?.id ? 'carton.inventory.balance' : undefined" class="bg-teal-50/40 px-2 py-3 text-right"><div class="whitespace-nowrap text-base font-bold tabular-nums text-teal-800">{{ inventoryQuantity(String(row.balance)) }} <span class="text-xs font-normal">{{ row.unit }}</span></div><div v-if="showInventoryMoney" class="mt-1 break-words text-[11px] text-slate-600" :title="unitCostLabel(row.money)">{{ moneyLabel(row.money) }}</div><div v-for="note in inventoryQuantityNotes(row.money)" :key="note" class="mt-1 text-[11px] leading-4 text-slate-500">{{ note }}</div></td>
+                  <td data-label="当前结余" :data-yl-help="row.id === inventoryBalances[0]?.id ? 'carton.inventory.balance' : undefined" class="bg-teal-50/40 px-2 py-3 text-right"><div class="whitespace-nowrap text-base font-bold tabular-nums text-teal-800">{{ inventoryQuantity(String(row.balance)) }} <span class="text-xs font-normal">{{ row.unit }}</span></div><div v-if="showInventoryMoney" class="mt-1 break-words text-[11px] text-slate-600" :title="unitCostLabel(row.money)">{{ moneyLabel(row.money) }}</div><div v-for="issue in row.money?.pricing_sources" :key="issue.movement_id" class="mt-1"><button v-if="issue.receipt_line_id" type="button" class="text-xs font-semibold text-teal-800 underline" :disabled="!apiConnected" @click="openPriceCorrection(issue.receipt_line_id)">{{ issue.document_no }} · 核价 / 改价</button><button v-else-if="issue.source_type === 'HISTORY_INVENTORY' && canManageClosingPrices" type="button" class="text-xs font-semibold text-teal-800 underline" :disabled="!apiConnected" @click="openPriceConfirmation(issue)">{{ issue.document_no }} · 期初库存补价</button></div><div v-for="note in inventoryQuantityNotes(row.money)" :key="note" class="mt-1 text-[11px] leading-4 text-slate-500">{{ note }}</div></td>
                   <td data-label="到货情况" class="px-2 py-3"><CartonInventoryProgress :factory-id="selectedFactoryId" :sources="row.sourceRequests" :balance="row.balance" :unit="row.unit" :formal="Boolean(row.orderLineId)" :line="inventoryOrderLines.get(row.orderLineId || '')" /></td>
 <td data-label="操作" class="px-2 py-3"><div class="flex justify-end gap-2"><button type="button" :aria-label="`出库 ${row.id}`" :disabled="!apiConnected || row.balance <= 0" class="h-8 whitespace-nowrap rounded-md bg-teal-700 px-2 text-xs font-bold text-white disabled:opacity-40" @click="openInventoryOperation(row.id, false, $event)">出库</button><button type="button" :aria-label="`调仓 ${row.id}`" :disabled="!apiConnected || row.balance <= 0 || !authStore.can('carton_procurement:inventory_write')" class="h-8 whitespace-nowrap rounded-md border border-teal-200 px-2 text-xs font-bold text-teal-700 hover:bg-teal-50 disabled:opacity-40" @click="openInventoryRelocation(row, $event)">调仓</button></div></td>
                 </tr>
-                <tr v-if="inventoryBalances.length === 0"><td colspan="11" class="px-2 py-12 text-center text-slate-400">没有符合当前筛选条件的实时结存</td></tr>
+                <tr v-if="inventoryBalances.length === 0"><td colspan="11" class="px-2 py-12 text-center text-slate-400">{{ inventoryReadPending ? '正在读取实时库存…' : pageReadErrors['实时库存'] ? '库存读取失败，请重试' : '没有符合当前筛选条件的实时结存' }}</td></tr>
               </tbody>
             </table>
           </div>
@@ -9530,10 +9803,17 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               <div><h2 class="font-bold text-slate-950">逐笔交易流水</h2><p class="mt-1 text-[11px] text-slate-500">本表追踪库存数量与成本变化；提交、追加、退单和修改请在操作日志中追溯。</p></div>
               <label class="ml-auto inline-flex items-center gap-2 text-xs text-slate-600"><input v-model="showInventoryMoney" type="checkbox" class="accent-teal-700">显示金额</label>
             </div>
-            <CartonFilterBar label="库存流水筛选" class="mt-3 rounded-lg"><label>客户<select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
+            <CartonFilterBar label="库存流水筛选" class="mt-3 rounded-lg" :active-more="[!!inventoryMovementDateRange.start || !!inventoryMovementDateRange.end]">
+              <label>客户<select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
               <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">流水类型</span><select v-model="inventoryMovementFilter" aria-label="库存流水类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px]"><option value="ALL">全部</option><option value="INBOUND">入库</option><option value="OUTBOUND">出库</option><option value="ADJUSTMENT">调整</option><option value="REVERSAL">冲销</option></select></label>
-              <div class="carton-filter-field"><span class="block text-[10px] font-bold text-slate-500">记账时间</span><DateRangeFilter v-model="inventoryMovementDateRange" label="库存流水记账时间范围" /></div>
-            <template #actions><button type="button" aria-label="清空流水筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-600" @click="clearMovementFilters">清空筛选</button></template><template #footer><p class="w-full text-xs text-slate-500">按客户、合同或货号、流水类型和记账时间查询；仓位及最近入库日期筛选仅用于实时库存。</p></template></CartonFilterBar>
+              <template #more>
+                <div class="carton-filter-field"><span class="block text-[10px] font-bold text-slate-500">记账时间</span><DateRangeFilter v-model="inventoryMovementDateRange" label="库存流水记账时间范围" /></div>
+              </template>
+              <template #actions>
+                <button type="button" aria-label="清空筛选" @click="clearMovementFilters">清空筛选</button>
+              </template>
+              <template #footer><p class="w-full text-xs text-slate-500">按客户、合同或货号、流水类型和记账时间查询；仓位及最近入库日期筛选仅用于实时库存。</p></template>
+            </CartonFilterBar>
           </div>
           <div class="overflow-x-auto carton-table-wrap">
             <table class="min-w-[1380px] w-full text-left carton-table-fit">
@@ -9568,34 +9848,33 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 
       <section v-else-if="activeTab === 'closing'" class="space-y-4">
         <nav aria-label="月结对账子页面" class="flex flex-wrap gap-2 rounded-xl border bg-white p-2 text-xs">
-          <div v-for="group in closingNavigation" :key="group.label" role="group" :aria-label="group.label" class="min-w-0 rounded-lg bg-slate-50 p-2">
-            <p class="px-2 pb-1 font-semibold text-slate-600">{{ group.label }}</p>
-            <div class="flex flex-wrap gap-1">
-              <button v-for="tab in group.tabs" :key="tab.id" type="button" :aria-pressed="closingView === tab.id"
-                class="min-h-9 rounded-md px-3 py-1.5 font-semibold" :class="closingView === tab.id ? 'bg-teal-700 text-white' : 'text-slate-700 hover:bg-slate-200'"
-                @click="selectClosingView(tab.id)">{{ tab.label }}</button>
-            </div>
-          </div>
+          <button v-for="tab in closingNavigation" :key="tab.id" type="button" :aria-pressed="closingView === tab.id"
+            class="min-h-9 rounded-md px-3 font-semibold" :class="closingView === tab.id ? 'bg-teal-700 text-white' : 'hover:bg-slate-100'"
+            @click="selectClosingView(tab.id)">{{ tab.label }}</button>
+          <button type="button" :aria-pressed="closingView === 'INVENTORY'" class="ml-auto min-h-9 rounded-md border px-3 text-slate-700" @click="selectClosingView('INVENTORY')">仓库内部 · 库存成本月结</button>
         </nav>
         <CartonSettlementOverview v-if="closingView === 'OVERVIEW'" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :money-reference="moneyReference"
-          v-model:period="monthlyPeriod" v-model:currency="monthlyCurrency" :search="monthlySearch" :refresh-key="inventoryReportRefreshKey"
-          @open-receipt="openMonthlyReceipt" @open-return="openMonthlyReturn" />
+          v-model:period="monthlyPeriod" v-model:currency="monthlyCurrency" v-model:search="monthlySearch" :refresh-key="inventoryReportRefreshKey"
+          :read-only="!apiConnected" @open-price="openPriceCorrection" @open-receipt="openMonthlyReceipt" @open-return="openMonthlyReturn" />
         <CartonSupplierReturns v-if="closingView === 'RETURNS'" :factory-id="selectedFactoryId" internal :viewer-key="specialViewerKey"
           v-model:search="returnSearch" :source-id="monthlyReturnSource?.id" :refund-id="monthlyReturnSource?.refundId"
           @close-source="monthlyReturnSource = null" />
-        <CartonPayables ref="payablesRef" v-if="closingView === 'PAYABLES'" :factory-id="selectedFactoryId" internal :viewer-key="specialViewerKey" v-model:search="payablesSearch" />
+        <button v-if="closingView === 'PAYABLES'" type="button" class="carton-workspace-button" @click="selectClosingView('OVERVIEW')">返回本月对账</button>
+        <CartonPayables :read-only="!apiConnected" ref="payablesRef" v-if="closingView === 'PAYABLES'" :factory-id="selectedFactoryId" internal :viewer-key="specialViewerKey" v-model:search="payablesSearch" />
         <template v-if="closingView === 'INVENTORY'">
         <div v-if="exceptionRecords.some(row => row.category === 'STOCKTAKE_REVIEW' && ['OPEN', 'IN_PROGRESS'].includes(row.status) && (!closingQueryPeriod || row.created_at.startsWith(closingQueryPeriod)))" class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           <div class="flex flex-wrap items-center justify-between gap-2"><strong>{{ closingQueryPeriod || '全部月份' }}盘点差异待抽查 / 复核</strong><button type="button" class="underline" @click="setActiveTab('exceptions')">去异常处理填写结论</button></div>
           <p v-for="row in exceptionRecords.filter(item => item.category === 'STOCKTAKE_REVIEW' && ['OPEN', 'IN_PROGRESS'].includes(item.status) && (!closingQueryPeriod || item.created_at.startsWith(closingQueryPeriod)))" :key="row.id" class="mt-2 text-xs">{{ row.created_at.slice(0, 10) }} · {{ row.customer_name }} · {{ row.contract_no }} · {{ row.item_no }} · {{ row.description }}</p>
         </div>
-        <CartonFilterBar label="月结记录筛选"><label>客户<select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
-<label>查询月份 <input v-model="closingQueryPeriod" aria-label="月结查询月份" type="month" class="h-9 rounded-lg border px-3"></label>
-<label >状态<select v-model="closingStatusFilter" aria-label="月结状态筛选" class="h-9 rounded-lg border px-3"><option value="ALL">全部状态</option><option value="OPEN">待处理</option><option value="LOCKED">已锁账</option></select></label>
-
-<template #actions><button type="button" class="h-9 rounded-lg border px-3" @click="closingQueryPeriod = ''; closingStatusFilter = 'ALL'; selectedCustomer = '全部客户'; globalSearch = ''">清空筛选</button></template>
-<template #footer><span class="text-slate-500">{{ closingQueryPeriod || '全部月份' }} · 查询不会生成或修改月结</span></template>
-</CartonFilterBar>
+        <CartonFilterBar label="月结记录筛选">
+          <label>客户<select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
+          <label>查询月份 <input v-model="closingQueryPeriod" aria-label="月结查询月份" type="month" class="h-9 rounded-lg border px-3"></label>
+          <label >状态<select v-model="closingStatusFilter" aria-label="月结状态筛选" class="h-9 rounded-lg border px-3"><option value="ALL">全部状态</option><option value="OPEN">待处理</option><option value="LOCKED">已锁账</option></select></label>
+          <template #actions>
+            <button type="button" @click="closingQueryPeriod = ''; closingStatusFilter = 'ALL'; selectedCustomer = '全部客户'; globalSearch = ''">清空筛选</button>
+          </template>
+          <template #footer><span class="text-slate-500">{{ closingQueryPeriod || '全部月份' }} · 查询不会生成或修改月结</span></template>
+        </CartonFilterBar>
         <div class="grid gap-4 xl:grid-cols-[1fr_380px]">
           <article class="rounded-xl border border-violet-200 bg-violet-50 p-4 shadow-sm"><div class="flex items-center gap-2 font-bold text-violet-950"><FileSpreadsheet class="size-4" />期间库存月结核对页</div><p class="mt-1 text-[11px] leading-5 text-violet-800">回答“某客户在选定期间的期初、入库、出库、调整和期末是否对平”。此页核对库存账；供应商送货账单需另行逐笔核对。当月可以核对确认并继续收发货；月份结束、数据核对完成后，再由主管最终锁账。</p></article>
           <article class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"><div class="text-[11px] font-bold text-slate-900">与库存页面的区别</div><p class="mt-1 text-[11px] text-slate-500">要看当前余量、仓位或某一笔收发来源，应返回实时库存台账。</p><button type="button" class="mt-3 text-[11px] font-bold text-teal-700" @click="setActiveTab('inventory')">去实时库存台账 →</button></article>
@@ -9625,23 +9904,26 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <p class="mt-1 text-xs text-amber-800">以下记录会影响库存金额，处理完成前不能确认或锁账。补价将保留原始记录，并重新核对相关月结。</p>
           <div v-for="issue in closing.pricing_issues" :key="issue.movement_id + issue.message" class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white p-3 text-xs">
             <div><div class="font-semibold">{{ issue.document_no }} · {{ issue.item_no }} · {{ issue.packaging_type }}</div><div class="mt-1 text-slate-500">{{ issue.occurred_at.slice(0, 10) }} · {{ issue.message }}</div></div>
-            <button v-if="issue.can_price" type="button" :disabled="!canManageClosingPrices" class="h-8 rounded-lg border border-amber-300 px-3 font-semibold text-amber-800 disabled:opacity-40" @click="openPriceConfirmation(issue)">核实单价</button>
+            <button v-if="issue.can_price && issue.receipt_line_id" type="button" :disabled="!apiConnected" class="h-8 rounded-lg border px-3 font-semibold disabled:opacity-40" @click="openPriceCorrection(issue.receipt_line_id)">核价 / 改价</button>
+            <button v-else-if="issue.can_price && issue.source_type === 'HISTORY_INVENTORY'" type="button" :disabled="!apiConnected || !canManageClosingPrices" class="h-8 rounded-lg border border-amber-300 px-3 font-semibold text-amber-800 disabled:opacity-40" @click="openPriceConfirmation(issue)">期初库存补价</button>
           </div>
         </div>
         </template>
       </section>
 
       <section v-else-if="activeTab === 'exceptions'" class="space-y-4">
-        <CartonFilterBar label="异常筛选"><label>客户<select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
-<label >状态<select v-model="exceptionStatusFilter" aria-label="异常状态筛选" class="h-9 rounded-lg border px-3"><option value="OPEN">待处理 / 处理中</option><option value="ALL">全部状态</option><option>待处理</option><option>处理中</option><option>已解决</option><option>已关闭</option></select></label>
-<label >类型<select v-model="exceptionTypeFilter" aria-label="异常类型筛选" class="h-9 rounded-lg border px-3"><option value="ALL">全部类型</option><option v-for="type in exceptionTypeOptions" :key="type">{{ type }}</option></select></label>
-<label >责任部门<select v-model="exceptionOwner" aria-label="异常责任部门筛选" class="h-9 rounded-lg border px-3"><option value="">全部责任部门</option><option v-for="owner in exceptionOwners" :key="owner">{{ owner }}</option></select></label>
-<label >排序<select v-model="exceptionSort" aria-label="异常排序" class="h-9 rounded-lg border px-3"><option value="DEFAULT">原顺序</option><option value="OPEN_FIRST">未关闭优先</option><option value="OLDEST">最早创建优先</option><option value="LATEST">最近创建优先</option></select></label>
-
-<template #actions><button type="button" class="h-9 rounded-lg border px-3" @click="exceptionSort = 'DEFAULT'">恢复默认排序</button>
-<button type="button" class="h-9 rounded-lg border px-3" @click="exceptionStatusFilter = 'ALL'; exceptionTypeFilter = 'ALL'; exceptionOwner = ''; selectedCustomer = '全部客户'; globalSearch = ''">清空筛选</button></template>
-
-</CartonFilterBar>
+        <CartonFilterBar label="异常筛选" :active-more="[exceptionOwner, exceptionSort !== 'DEFAULT']">
+          <label>客户<select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
+          <label >状态<select v-model="exceptionStatusFilter" aria-label="异常状态筛选" class="h-9 rounded-lg border px-3"><option value="OPEN">待处理 / 处理中</option><option value="ALL">全部状态</option><option>待处理</option><option>处理中</option><option>已解决</option><option>已关闭</option></select></label>
+          <label >类型<select v-model="exceptionTypeFilter" aria-label="异常类型筛选" class="h-9 rounded-lg border px-3"><option value="ALL">全部类型</option><option v-for="type in exceptionTypeOptions" :key="type">{{ type }}</option></select></label>
+          <template #more>
+            <label >责任部门<select v-model="exceptionOwner" aria-label="异常责任部门筛选" class="h-9 rounded-lg border px-3"><option value="">全部责任部门</option><option v-for="owner in exceptionOwners" :key="owner">{{ owner }}</option></select></label>
+            <label >排序<select v-model="exceptionSort" aria-label="异常排序" class="h-9 rounded-lg border px-3"><option value="DEFAULT">原顺序</option><option value="OPEN_FIRST">未关闭优先</option><option value="OLDEST">最早创建优先</option><option value="LATEST">最近创建优先</option></select></label>
+          </template>
+          <template #actions>
+            <button type="button" @click="exceptionSort = 'DEFAULT'; exceptionStatusFilter = 'OPEN'; exceptionTypeFilter = 'ALL'; exceptionOwner = ''; selectedCustomer = '全部客户'; globalSearch = ''">清空筛选</button>
+          </template>
+        </CartonFilterBar>
         <div class="rounded-xl border border-blue-200 bg-blue-50 p-4 text-xs leading-5 text-blue-800">
           <div class="font-bold text-blue-950">先核对原单，再记录处理结论</div>
           <p class="mt-1">这里记录异常的跟进状态。下单、收料和库存更正请到对应业务单据办理。盘点差异由有主管调整权限的人员填写复核结论。</p>
@@ -9703,18 +9985,22 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 
       <section v-else-if="activeTab === 'audit'" class="space-y-4">
         <div class="rounded-xl border border-violet-200 bg-violet-50 p-4"><div class="flex items-center gap-2 font-bold text-violet-950"><GitBranch class="size-4" />统一操作日志</div><p class="mt-1 text-[11px] leading-5 text-violet-800">发送供应商、追加、退单、修改、收料和出入库均写入同一份不可变日志，统一记录时间、操作人、操作、业务对象和关键变更。</p></div>
-        <CartonFilterBar label="操作日志筛选" >
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">开始日期</span><input v-model="auditDateFrom" aria-label="操作日志开始日期" type="date" class="h-9 rounded-lg border border-slate-200 px-3 text-[11px]"></label>
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">结束日期</span><input v-model="auditDateTo" aria-label="操作日志结束日期" type="date" class="h-9 rounded-lg border border-slate-200 px-3 text-[11px]"></label>
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">操作人</span><select v-model="auditActorFilter" aria-label="操作日志操作人" class="h-9 min-w-36 rounded-lg border border-slate-200 bg-white px-3 text-[11px]"><option value="ALL">全部操作人</option><option v-for="actor in auditActorOptions" :key="actor.id" :value="actor.id">{{ actor.name }}</option></select></label>
-<label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">操作</span><select v-model="auditEventFilter" aria-label="操作日志操作" class="h-9 min-w-36 rounded-lg border border-slate-200 bg-white px-3 text-[11px]"><option value="ALL">全部操作</option><option v-for="eventType in auditEventOptions" :key="eventType" :value="eventType">{{ auditEventLabel(eventType) }}</option></select></label>
-<label >排序<select v-model="auditSort" aria-label="操作日志排序" class="h-9 rounded-lg border px-3 text-xs"><option value="DESC">最新操作优先</option><option value="ASC">最早操作优先</option></select></label>
-
-<template #actions><button type="button" class="h-9 rounded-lg border px-3 text-xs" @click="auditSort = 'DESC'">恢复默认排序</button>
-<button type="button" :disabled="auditLoading" class="h-9 rounded-lg border px-3 text-xs" @click="loadAuditPage">刷新日志</button>
-<button type="button" aria-label="清空操作日志筛选" :disabled="!hasAuditFilters" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-600 disabled:cursor-not-allowed disabled:opacity-40" @click="clearAuditFilters">清空筛选</button></template>
-<template #footer><span class="h-9 rounded-lg bg-slate-100 px-3 py-2 text-[11px] font-bold text-slate-600">共 {{ auditTotal }} 条（本页 {{ visibleAuditRecords.length }} 条）</span></template>
-</CartonFilterBar>
+        <CartonFilterBar label="操作日志筛选" :active-more="[auditDateFrom, auditDateTo, auditSort !== 'DESC']">
+          <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">操作人</span><select v-model="auditActorFilter" aria-label="操作日志操作人" class="h-9 min-w-36 rounded-lg border border-slate-200 bg-white px-3 text-[11px]"><option value="ALL">全部操作人</option><option v-for="actor in auditActorOptions" :key="actor.id" :value="actor.id">{{ actor.name }}</option></select></label>
+          <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">操作</span><select v-model="auditEventFilter" aria-label="操作日志操作" class="h-9 min-w-36 rounded-lg border border-slate-200 bg-white px-3 text-[11px]"><option value="ALL">全部操作</option><option v-for="eventType in auditEventOptions" :key="eventType" :value="eventType">{{ auditEventLabel(eventType) }}</option></select></label>
+          <template #more>
+            <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">开始日期</span><input v-model="auditDateFrom" aria-label="操作日志开始日期" type="date" class="h-9 rounded-lg border border-slate-200 px-3 text-[11px]"></label>
+            <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">结束日期</span><input v-model="auditDateTo" aria-label="操作日志结束日期" type="date" class="h-9 rounded-lg border border-slate-200 px-3 text-[11px]"></label>
+            <label >排序<select v-model="auditSort" aria-label="操作日志排序" class="h-9 rounded-lg border px-3 text-xs"><option value="DESC">最新操作优先</option><option value="ASC">最早操作优先</option></select></label>
+          </template>
+          <template #actions>
+            <button type="button" aria-label="清空筛选" :disabled="!hasAuditFilters" @click="clearAuditFilters">清空筛选</button>
+          </template>
+          <template #toolbar>
+            <span class="mr-auto rounded-lg bg-slate-100 px-3 py-2 text-[11px] font-bold text-slate-600">共 {{ auditTotal }} 条（本页 {{ visibleAuditRecords.length }} 条）</span>
+            <button type="button" :disabled="auditLoading" @click="loadAuditPage">刷新日志</button>
+          </template>
+        </CartonFilterBar>
         <div class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm"><div class="overflow-x-auto carton-table-wrap"><table class="min-w-[1120px] w-full text-left carton-table-fit"><thead class="bg-slate-50 text-[10px] font-bold text-slate-500"><tr><th class="px-4 py-3">时间</th><th class="px-4 py-3">操作人</th><th class="px-4 py-3">操作</th><th class="px-4 py-3">业务对象</th><th class="px-4 py-3">变更内容</th></tr></thead><tbody class="divide-y divide-slate-100"><tr v-for="row in visibleAuditRecords" :key="row.id" class="hover:bg-slate-50/80"><td data-label="时间" class="px-4 py-3"><div class="font-semibold">{{ row.created_at.replace('T', ' ').slice(0, 16) }}</div><div class="mt-0.5 font-mono text-[9px] text-slate-400">#{{ row.sequence }}</div></td><td data-label="操作人" class="px-4 py-3"><div class="font-semibold">{{ row.actor_name || row.actor_user_id }}</div><div class="mt-0.5 font-mono text-[9px] text-slate-400">{{ row.actor_user_id }}</div></td><td data-label="操作" class="px-4 py-3"><span class="rounded-full bg-violet-50 px-2 py-1 text-[10px] font-bold text-violet-700 ring-1 ring-inset ring-violet-200">{{ auditEventLabel(row.event_type) }}</span></td><td data-label="业务对象" class="px-4 py-3"><div class="font-semibold">{{ auditEntityLabel(row) }}</div><div class="text-[9px] text-slate-400">{{ row.entity_type }} · {{ row.entity_id }}</div></td><td data-label="变更内容" class="max-w-[480px] px-4 py-3 text-[11px] leading-5 text-slate-600"><details @toggle="expandAudit(row, $event)"><summary class="cursor-pointer font-semibold text-teal-700">查看变更内容</summary><p v-if="auditDetailBusy[row.id]" class="mt-2">正在读取…</p><p v-else-if="auditDetailErrors[row.id]" role="alert" class="mt-2 text-red-700">{{ auditDetailErrors[row.id] }}；收起后可重新展开重试。</p><p v-else-if="auditDetails[row.id]" class="mt-2 whitespace-pre-wrap">{{ auditDetailSummary(auditDetails[row.id]!.detail) }}</p></details></td></tr><tr v-if="!visibleAuditRecords.length"><td colspan="5" class="px-4 py-12 text-center text-slate-400">没有符合当前筛选条件的操作日志</td></tr></tbody></table></div></div>
         <p v-if="auditError" role="alert" class="rounded-lg bg-red-50 p-3 text-xs text-red-700">{{ auditError }}</p><p v-if="auditLoading" class="text-xs text-slate-500">正在查询操作日志…</p><div class="flex items-center justify-end gap-3 text-xs"><button type="button" :disabled="auditLoading || auditPage <= 1" class="rounded-lg border px-3 py-2 disabled:opacity-40" @click="auditPage--">上一页</button><span>第 {{ auditPage }} / {{ Math.max(1, Math.ceil(auditTotal / 50)) }} 页</span><button type="button" :disabled="auditLoading || auditPage * 50 >= auditTotal" class="rounded-lg border px-3 py-2 disabled:opacity-40" @click="auditPage++">下一页</button></div>
       </section>
@@ -9750,7 +10036,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </DialogContent>
     </DialogRoot>
 
-    <CartonOrderActionDialog v-if="deleteOrderTarget || deleteOrderTargets.length" :title="deleteOrderTarget ? '删除订单 ' + deleteOrderTarget.order_no : '批量删除 ' + deleteOrderTargets.length + ' 张订单'" description="主管或仓管可删除客户授权范围内的已取消订单，删除后从台账移除，原收料、库存、供应商及拆单历史保留。未取消订单须无收料、库存、供应商执行及拆单记录。全部校验通过后一次生效，操作日志保留原始明细。" :busy="deletingOrders" :disabled="!canDeleteOrders" danger reason-label="删除原因" reason-aria="订单删除原因" v-model:reason="deleteOrderReason" submit-label="确认删除订单" @close="deleteOrderTarget = null; deleteOrderTargets = []" @submit="deleteOrder"><p v-if="deleteOrderTargets.length" class="text-xs text-slate-600">{{ deleteOrderTargets.map(order => order.order_no).join('、') }}</p></CartonOrderActionDialog>
+    <CartonOrderActionDialog v-if="deleteOrderTarget || deleteOrderTargets.length" :title="deleteOrderTarget ? '删除订单 ' + deleteOrderTarget.order_no : '批量删除 ' + deleteOrderTargets.length + ' 张订单'" description="主管或仓管可删除客户授权范围内的已取消订单，删除后从台账移除，原收料、库存、供应商及拆单历史保留。未取消订单须无收料、库存、供应商执行及拆单记录。全部校验通过后一次生效，操作日志保留原始明细。" :busy="deletingOrders" :disabled="!apiConnected || !canDeleteOrders" danger reason-label="删除原因" reason-aria="订单删除原因" v-model:reason="deleteOrderReason" submit-label="确认删除订单" @close="deleteOrderTarget = null; deleteOrderTargets = []" @submit="deleteOrder"><p v-if="deleteOrderTargets.length" class="text-xs text-slate-600">{{ deleteOrderTargets.map(order => order.order_no).join('、') }}</p></CartonOrderActionDialog>
 
     <DialogRoot :open="Boolean(scheduleMarkReview)" @update:open="open => { if (!open && !scheduleMarkBusy) scheduleMarkReview = null }">
       <DialogOverlay class="fixed inset-0 z-[70] bg-slate-950/40" />
@@ -9760,11 +10046,15 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         <div class="my-4 max-h-52 space-y-2 overflow-auto">
           <div v-for="row in scheduleMarkReview?.rows" :key="row.id" class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><b>{{ row.reference }} · {{ row.itemNo }}</b><p class="mt-1 break-words">{{ scheduleMarkReviewDetail(row) }}</p></div>
         </div>
-        <label class="block space-y-2 text-xs font-semibold text-slate-700">核对理由 *<textarea v-model="scheduleMarkReason" aria-label="排期下单复核理由" maxlength="500" rows="3" :disabled="Boolean(scheduleMarkBusy)" placeholder="至少四个字，说明核对结果及供应商确认情况" class="block w-full rounded-lg border border-slate-200 p-3 font-normal" /></label>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-semibold text-slate-700">核对理由（选填）</label>
+          <CartonReasonQuickPicks v-model="scheduleMarkReason" :options="CARTON_REASON_PRESETS.scheduleMark" :disabled="Boolean(scheduleMarkBusy)" />
+          <textarea v-model="scheduleMarkReason" aria-label="排期下单复核理由" maxlength="500" rows="3" :disabled="Boolean(scheduleMarkBusy)" placeholder="可点选上方常见理由，或自行补充说明（选填）" class="block w-full rounded-lg border border-slate-200 p-3 text-xs font-normal" />
+        </div>
         <div class="mt-4 flex flex-wrap justify-end gap-2">
           <DialogClose as-child><button type="button" :disabled="Boolean(scheduleMarkBusy)" class="h-9 rounded-lg border px-3 text-xs">返回核对</button></DialogClose>
-          <button type="button" aria-label="复核后改为待下单" :disabled="scheduleMarkReason.trim().length < 4 || Boolean(scheduleMarkBusy)" class="h-9 rounded-lg border px-3 text-xs disabled:opacity-40" @click="confirmScheduleMarkReview(false)">改为待下单</button>
-          <button type="button" aria-label="确认复核排期已下单" :disabled="scheduleMarkReason.trim().length < 4 || Boolean(scheduleMarkBusy)" class="h-9 rounded-lg bg-teal-700 px-3 text-xs font-bold text-white disabled:opacity-40" @click="confirmScheduleMarkReview()">确认当前需求已下单</button>
+          <button type="button" aria-label="复核后改为待下单" :disabled="Boolean(scheduleMarkBusy)" class="h-9 rounded-lg border px-3 text-xs disabled:opacity-40" @click="confirmScheduleMarkReview(false)">改为待下单</button>
+          <button type="button" aria-label="确认复核排期已下单" :disabled="Boolean(scheduleMarkBusy)" class="h-9 rounded-lg bg-teal-700 px-3 text-xs font-bold text-white disabled:opacity-40" @click="confirmScheduleMarkReview()">确认当前需求已下单</button>
         </div>
       </DialogContent>
     </DialogRoot>
@@ -9875,15 +10165,31 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </DialogContent>
     </DialogRoot>
 
-    <CartonOrderSplitDialog v-if="splitOrder" :order="splitOrder" :can-create="canCreateSplits" :can-confirm="canReviewSupplierDeliveries" @close="closeOrderSplit" @changed="loadBackendData(selectedFactoryId, { supersede: true, forceDashboard: true })" @completed="orderSplitCompleted" />
+    <CartonOrderSplitDialog v-if="splitOrder" :order="splitOrder" :can-create="apiConnected && canCreateSplits" :can-confirm="apiConnected && canReviewSupplierDeliveries" @close="closeOrderSplit" @changed="loadBackendData(selectedFactoryId, { supersede: true, forceDashboard: true })" @completed="orderSplitCompleted" />
     <DialogRoot v-model:open="showReceiptDialog">
       <DialogOverlay class="fixed inset-0 z-[70] bg-slate-950/45" />
-      <DialogContent class="receipt-entry-dialog fixed left-1/2 top-1/2 z-[71] flex max-h-[94dvh] w-[calc(100%-2rem)] max-w-[1440px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" @interact-outside.prevent @close-auto-focus="restoreReceiptFocus">
+      <DialogContent class="receipt-entry-dialog fixed left-1/2 top-1/2 z-[71] flex max-h-[94dvh] w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" :class="blockedManualReceiptOrders.length ? 'max-w-3xl' : 'max-w-[1440px]'" @interact-outside.prevent @close-auto-focus="restoreReceiptFocus">
         <div class="flex shrink-0 items-start justify-between gap-4 border-b border-slate-200 px-4 py-3 sm:px-5">
-          <div><DialogTitle class="text-lg font-bold text-slate-950">{{ receiptEntryMode === 'UNORDERED' ? '无落单入库' : receiptEntryMode === 'MANUAL' ? '人工录入订单收料' : '送货单收料反馈' }}</DialogTitle><DialogDescription class="mt-1 text-sm text-slate-500">{{ manualReceiptDialogSelection ? '每次填写一张送货单，可勾选多种纸品。同单分次录入时填写原单号及原送货日期，只勾选尚未登记的纸品。' : '核对送货信息、单价、数量及仓位，点击确认入库后立即更新库存。' }}</DialogDescription></div>
+          <div><DialogTitle class="text-lg font-bold text-slate-950">{{ receiptEntryMode === 'UNORDERED' ? '无落单入库' : receiptEntryMode === 'MANUAL' ? '人工录入订单收料' : '送货单收料反馈' }}</DialogTitle><DialogDescription class="mt-1 text-sm text-slate-500">{{ blockedManualReceiptOrders.length ? '请先处理占用余量的待确认收料单。' : manualReceiptDialogSelection ? '每次填写一张送货单，可勾选多种纸品。同单分次录入时填写原单号及原送货日期，只勾选尚未登记的纸品。' : '核对送货信息、单价、数量及仓位，点击确认入库后立即更新库存。' }}</DialogDescription></div>
           <DialogClose as-child><button type="button" aria-label="关闭收料录入" class="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X class="size-5" /></button></DialogClose>
         </div>
         <div data-testid="receipt-entry-body" class="min-h-0 min-w-0 space-y-3 overflow-y-auto p-3 sm:p-4">
+          <section v-if="blockedManualReceiptOrders.length" aria-labelledby="carton-receipt-blocked-heading" class="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 sm:p-5">
+            <h2 id="carton-receipt-blocked-heading" class="flex items-start gap-2 font-bold"><AlertTriangle class="mt-0.5 size-4 shrink-0" aria-hidden="true" />当前所选订单的剩余待收数量已全部被待确认收料单占用</h2>
+            <p>已到货就确认原单入库。原单录错时，作废后重新登记。</p>
+            <p v-if="blockedReceiptLoading" role="status">正在查找占用余量的收料单…</p>
+            <ul v-else-if="blockingReceiptPapers.length" class="divide-y divide-amber-100 rounded-lg border border-amber-200 bg-white px-3" aria-label="占用余量的待确认收料单">
+              <li v-for="{ receipt, lines } in blockingReceiptPapers" :key="receipt.id" class="flex flex-wrap justify-between gap-x-5 gap-y-1 py-2">
+                <span class="min-w-0 break-all"><strong>{{ receipt.delivery_note_no ? `送货单 ${receipt.delivery_note_no}` : receipt.receipt_no }}</strong><span v-if="receipt.delivery_note_no" class="ml-2 text-xs text-slate-600">收料单 {{ receipt.receipt_no }}</span></span>
+                <span class="text-xs leading-5"><span v-for="line in lines" :key="line.id" class="mr-3 inline-block">{{ line.packaging_type }} {{ receiptQuantityLabel(Number(line.effective_quantity)) }} {{ line.unit }}</span></span>
+              </li>
+            </ul>
+            <p v-if="!blockedReceiptLoading && (blockedReceiptIncomplete || !blockingReceiptPapers.length)" class="text-xs">此处未列出全部原单，请到收料历史核对。</p>
+            <button type="button" class="inline-flex min-h-9 items-center gap-2 rounded-lg bg-teal-700 px-3 py-2 text-xs font-bold text-white hover:bg-teal-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" @click="openBlockedReceiptHistory">
+              前往收料历史处理 <ArrowRight class="size-4" aria-hidden="true" />
+            </button>
+          </section>
+          <template v-else>
           <div class="receipt-document-fields grid min-w-0 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 sm:grid-cols-3">
             <label class="space-y-1.5"><span class="text-sm font-bold text-slate-600">送货单号 *</span><input ref="manualDeliveryNoteInput" v-model="receiptDeliveryNoteNo" :disabled="Boolean(currentReceipt) || savingReceipt" aria-label="人工送货单号" :aria-invalid="receiptFeedbackTone === 'error' && receiptFeedbackMessage.includes('送货单号')" placeholder="例如 DN26081001" class="h-11 w-full rounded-lg border bg-white px-3 font-mono outline-none focus:border-blue-500" :class="receiptFeedbackTone === 'error' && receiptFeedbackMessage.includes('送货单号') ? 'border-red-400 ring-2 ring-red-100' : 'border-slate-200'" @input="receiptFeedbackMessage = ''"></label>
             <label class="space-y-1.5"><span class="text-sm font-bold text-slate-600">送货日期 *</span><input ref="manualDeliveryDateInput" v-model="receiptDeliveryDate" :disabled="Boolean(currentReceipt) || savingReceipt" aria-label="人工送货日期" type="date" class="h-11 w-full rounded-lg border border-slate-200 bg-white px-3 outline-none focus:border-blue-500"></label>
@@ -9928,7 +10234,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                       <div class="break-all font-mono text-sm font-semibold">{{ row.specialRequestId ? row.orderNo : row.contractNo || '—' }}</div>
                       <div v-if="!row.specialRequestId" class="text-xs text-slate-500">{{ orderRecords.find(order => order.lines.some(line => line.id === row.orderLineId))?.customer_name }} · {{ row.orderNo }}</div>
                       <div v-else class="text-xs text-slate-500">{{ row.sourceLabel }}</div>
-                      <button v-if="row.specialRequestId && canReadMarks" type="button" class="text-xs text-teal-700 underline" :disabled="savingReceipt" @click="openMarkLibrary">箱唛资料库</button>
+                      <button v-if="canReadMarks && (row.specialRequestId || (row.manualSourceKey?.startsWith('REGULAR:') && !isRegularOrder(row.manualSourceKey.slice(8))))" type="button" class="text-xs text-teal-700 underline" :disabled="savingReceipt" @click="openMarkLibrary">箱唛资料库</button>
                       <div v-if="customerPoForLine(row.orderLineId)" class="break-all text-xs text-teal-700">客户 PO {{ customerPoForLine(row.orderLineId) }}</div>
                       <div class="break-all font-mono text-xs text-slate-500">货号 {{ row.itemNo || '—' }}</div>
                     </div>
@@ -9964,7 +10270,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                       <div v-else class="mt-1 text-xs text-slate-500">{{ row.currency === 'CNY' ? '人民币 CNY' : row.currency }} / {{ row.unit }}</div><p v-if="!freeReplacement(row) && moneyReference(row.unitPrice, row.currency, 6)" class="mt-1 text-[10px] text-teal-700" title="基础资料设置的参考汇率，不改变收料原价">{{ moneyReference(row.unitPrice, row.currency, 6) }} / {{ row.unit }}</p>
                       <div v-if="row.deliveryUnitPrice && row.currency.toUpperCase() !== 'CNY'" class="mt-1 text-[10px] text-amber-700">送货单价按 CNY 识别；采购单为 {{ row.currency }}，已带采购单价，请核对</div>
                       <div v-else-if="row.deliveryUnitPrice && row.orderUnitPrice && row.deliveryUnitPrice !== row.orderUnitPrice" class="mt-1 text-[10px] text-amber-700">送货单 CNY {{ row.deliveryUnitPrice }} · 采购单 {{ row.currency }} {{ row.orderUnitPrice }}</div>
-                      <label v-if="!row.unorderedReceipt && !freeReplacement(row) && hasExplicitZeroReceiptPrice(row)" class="mt-2 block text-xs text-amber-800">零价处理<select :value="row.zeroPriceKind ?? (derivedManualReceipt(row) ? '' : 'PENDING')" :aria-label="`${row.id} 零价处理`" :disabled="Boolean(currentReceipt) || savingReceipt" class="mt-1 h-8 w-full rounded border px-1" @change="row.zeroPriceKind = ($event.target as HTMLSelectElement).value as 'FREE' | 'PENDING'"><option v-if="derivedManualReceipt(row)" value="" disabled>请选择零价处理</option><option value="PENDING">暂未定价 · 后续核价</option><option value="FREE">{{ usesWarehouseReceipt ? '建议免费 · 待双方核实' : '免费赠送 · 应付 0' }}</option></select></label>
+                      <label v-if="!row.unorderedReceipt && !freeReplacement(row) && hasExplicitZeroReceiptPrice(row)" class="mt-2 block text-xs text-amber-800">零价处理<select :value="row.zeroPriceKind ?? (derivedManualReceipt(row) ? '' : 'PENDING')" :aria-label="`${row.id} 零价处理`" :disabled="Boolean(currentReceipt) || savingReceipt" class="mt-1 h-8 w-full rounded border px-1" @change="row.zeroPriceKind = ($event.target as HTMLSelectElement).value as 'FREE' | 'PENDING'"><option v-if="derivedManualReceipt(row)" value="" disabled>请选择零价处理</option><option value="PENDING">暂未定价 · 后续核价</option><option value="FREE">{{ usesWarehouseReceipt ? '建议免费 · 待主管核定' : '免费赠送 · 应付 0' }}</option></select></label>
                     </div>
                   </td>
                   <td v-if="!derivedManualReceipt(row)" class="receipt-actual" data-label="实收"><input :value="row.receivedQuantity || ''" @input="updateReceiptActual(row, Number(($event.target as HTMLInputElement).value))" :aria-label="`${row.id} 实收`" :max="receiptEntryMode === 'MANUAL' ? row.remainingQuantity : undefined" step="0.0001" :disabled="Boolean(currentReceipt) || savingReceipt || row.selectedForReceipt === false" type="number" min="0" class="ml-auto block h-8 w-20 rounded-md border border-slate-200 px-2 text-right font-semibold outline-none focus:border-teal-500 disabled:bg-slate-50"></td>
@@ -9982,8 +10288,9 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             </table>
           </div>
         </div>
+          </template>
         </div>
-          <div class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white px-4 py-3 sm:px-5">
+          <div v-if="!blockedManualReceiptOrders.length" class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white px-4 py-3 sm:px-5">
             <div class="min-w-0 basis-full sm:basis-0 sm:flex-1">
               <CartonSplitReceiptReview v-if="hasReceiptSplits && currentReceipt?.status !== 'POSTED'" :factory="selectedFactoryId" :lines="splitReceiptLines" @update:confirmation="splitReceiptConfirmation = $event" />
               <p v-if="usesWarehouseReceipt" class="text-xs leading-5 text-amber-700">仓库记录价待供应商核实。确认入库后可在收料历史按送货单核对。</p>
@@ -9991,13 +10298,12 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               <div
                 v-if="receiptFeedbackMessage"
                 data-testid="receipt-save-feedback"
-                :role="receiptFeedbackTone === 'error' ? 'alert' : 'status'"
+                role="alert"
                 aria-live="polite"
                 class="mt-2 flex items-start gap-2 rounded-lg border px-3 py-2 text-sm font-semibold leading-5"
-                :class="receiptFeedbackTone === 'error' ? 'border-red-200 bg-red-50 text-red-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'"
+                :class="receiptFeedbackTone === 'error' ? 'border-red-200 bg-red-50 text-red-700' : 'border-amber-200 bg-amber-50 text-amber-800'"
               >
-                <AlertTriangle v-if="receiptFeedbackTone === 'error'" class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                <CheckCircle2 v-else class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                <AlertTriangle class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
                 <span>{{ receiptFeedbackMessage }}</span>
               </div>
             </div>
@@ -10030,13 +10336,20 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </form>
     </div>
 
-    <CartonOrderDetailDialog v-if="orderDetailRow" data-testid="order-detail-overlay" :pinned="orderDetailPinned" :title="'订单明细 — ' + orderDetailRow.contractNo + ' / ' + orderDetailRow.itemNo" @close="closeOrderDetails">
-          <CartonOrderDetailContent :order="orderDetailRecord ?? undefined" :fields="[{ label: '客户', value: orderDetailRow.customer }, { label: '订单类型', value: '正单' }, { label: '订单单号', value: orderDetailRow.id }, { label: '客户 PO', value: customerPoForOrder(orderDetailRow.id) || '未填写' }, { label: '产品名称', value: orderDetailRecord?.product_name || '未记录' }, { label: '产品订单数量', value: orderDetailRow.orderQuantity == null ? '未记录' : formatNumber(orderDetailRow.orderQuantity) }, { label: '状态', value: orderDetailRow.status }, { label: '下单日期', value: formatMonthDay(orderDetailRow.orderDate) }, { label: '客户要求交期', value: formatMonthDay(orderDetailRow.customerDueDate) || '未记录' }, { label: '计划交期', value: formatMonthDay(orderDetailRow.dueDate) }, { label: '备注', value: orderDetailRow.note || '—' }]" :rows="orderDetailRow.materials.map(material => ({ id: material.id, label: material.packagingType, quality: material.paperQuality, specification: material.specification, unit: material.unit, rule: orderDetailSourceLine(material)?.quantity_rule?.mode === 'PER_CARTON' ? quantityRuleLabel(orderDetailSourceLine(material)!) : material.unitsPerCarton == null ? '未记录' : formatUnitsPerCarton(material.unitsPerCarton), required: orderDetailRequiredQuantity(material), received: orderDetailReceivedQuantity(material), remaining: orderDetailRemainingQuantity(material), progress: orderDetailProgress(material), note: orderDetailPaperWeights(material.id), processNote: orderDetailSourceLine(material)?.process_note }))">
+    <CartonOrderDetailDialog v-if="orderDetailRow" data-testid="order-detail-overlay" :pinned="orderDetailPinned" :title="'订单明细 — ' + (orderDetailRecord?.order_kind && orderDetailRecord.order_kind !== 'REGULAR' && !orderDetailRecord.contract_no && !orderDetailRecord.item_no ? orderDetailRow.id : orderDetailRow.contractNo + ' / ' + orderDetailRow.itemNo)" @close="closeOrderDetails">
+      <form v-if="orderDetailPinned && orderDetailRecord?.order_kind && orderDetailRecord.order_kind !== 'REGULAR' && (!orderDetailRecord.customer_code || !orderDetailRecord.contract_no || !orderDetailRecord.item_no) && orderDetailRecord.status === 'PENDING_SUPPLIER' && canIssuePurchaseOrders" class="flex flex-wrap items-end gap-3 border-b p-4 text-sm" @submit.prevent="saveOrderSupplement">
+        <label v-if="!orderDetailRecord.customer_code">补录客户<select v-model="supplementCode" class="ml-2 rounded border p-2"><option value="">选择客户</option><option v-for="customer in orderCustomers" :key="customer.customer_code" :value="customer.customer_code">{{ customer.customer_name }}</option></select></label>
+        <label v-if="!orderDetailRecord.contract_no">补录合同号<input v-model="supplementContract" aria-label="补录合同号" maxlength="128" class="ml-2 rounded border p-2"></label>
+        <label v-if="!orderDetailRecord.item_no">补录货号<input v-model="supplementItem" aria-label="补录货号" maxlength="128" class="ml-2 rounded border p-2"></label>
+        <label>补录原因<input v-model="supplementReason" aria-label="补录原因" required minlength="4" maxlength="500" class="ml-2 rounded border p-2"></label>
+        <button type="submit" :disabled="!apiConnected || supplementBusy || !canSaveSupplement" class="rounded border px-3 py-2">保存补录资料</button>
+      </form>
+          <CartonOrderDetailContent :order="orderDetailRecord ?? undefined" :fields="[{ label: '客户', value: orderDetailRow.customer }, { label: '订单类型', value: specialKindLabels[orderDetailRecord?.order_kind || ''] || '正单' }, { label: '订单单号', value: orderDetailRow.id }, { label: '客户 PO', value: customerPoForOrder(orderDetailRow.id) || '未填写' }, { label: '产品名称', value: orderDetailRecord?.product_name || detailMissingValue }, { label: '产品订单数量', value: orderDetailRow.orderQuantity == null ? detailMissingValue : formatNumber(orderDetailRow.orderQuantity) }, { label: '状态', value: orderDetailRow.status }, { label: '下单日期', value: formatMonthDay(orderDetailRow.orderDate) }, { label: '客户要求交期', value: formatMonthDay(orderDetailRow.customerDueDate) || detailMissingValue }, { label: '计划交期', value: formatMonthDay(orderDetailRow.dueDate) }, { label: '备注', value: orderDetailRow.note || (detailMissingValue === '未填写' ? detailMissingValue : '—') }]" :rows="orderDetailRow.materials.map(material => ({ id: material.id, label: material.packagingType, quality: material.paperQuality, specification: material.specification, unit: material.unit, rule: orderDetailSourceLine(material)?.quantity_rule?.mode === 'PER_CARTON' ? quantityRuleLabel(orderDetailSourceLine(material)!) : material.unitsPerCarton == null ? detailMissingValue : formatUnitsPerCarton(material.unitsPerCarton), required: orderDetailRequiredQuantity(material), received: orderDetailReceivedQuantity(material), remaining: orderDetailRemainingQuantity(material), progress: orderDetailProgress(material), note: orderDetailPaperWeights(material.id), processNote: orderDetailSourceLine(material)?.process_note }))">
 <template #status>
 
           <p v-if="orderDetailRecord && (orderDetailRecord.net_weight_kg != null || orderDetailRecord.gross_weight_kg != null)" class="px-5 py-2 text-xs text-slate-600">历史整单每箱净重：{{ orderDetailRecord.net_weight_kg ?? '未记录' }} kg · 毛重：{{ orderDetailRecord.gross_weight_kg ?? '未记录' }} kg</p>
 
-          <details v-if="orderDetailPinned && orderDetailRecord" class="rounded-xl border p-3 text-xs"><summary class="cursor-pointer font-semibold">本单箱唛资料</summary><CartonMarkAssetLibrary :factory-id="selectedFactoryId" :order-id="orderDetailRecord.id" read-only /></details>
+          <details v-if="orderDetailPinned && orderDetailRecord" class="rounded-xl border p-3 text-xs"><summary class="cursor-pointer font-semibold">本单箱唛资料</summary><CartonQuickAssetLibrary :factory-id="selectedFactoryId" audience="warehouse" :document-context="mainDocument(orderDetailRecord)" :read-only="!apiConnected" /></details>
 
           <section aria-label="订单供应商接单信息" class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[12px]">
             <div class="flex flex-wrap items-center gap-2"><span class="font-semibold text-slate-600">供应商接单</span><span class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-bold ring-1 ring-inset" :class="supplierAcceptanceTone(orderDetailRow.id)">{{ supplierAcceptance(orderDetailRow.id)?.label || '接单状态待同步' }}</span></div><p v-for="difference in supplierAcceptance(orderDetailRow.id)?.delivery_differences || []" :key="difference.order_line_id" class="mt-2 font-semibold text-amber-700">{{ difference.packaging_type }}：我方计划 {{ difference.planned_date }}，供应商承诺 {{ difference.promised_date }}，{{ difference.difference_days > 0 ? '延后' : '提前' }} {{ Math.abs(difference.difference_days) }} 天，请核对。</p>
@@ -10064,7 +10377,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </div>
     </div>
     <div v-if="showOrderModal" data-testid="order-form-overlay" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <CartonOrderEditorForm :title="editingOrderNo ? '修改纸箱合同订单 ' + editingOrderNo : '新建纸箱订单'" :description="editingOrderNo ? '待发送且尚未确认的订单可以修订，保存后生成新版本并保留原因。' : '先创建为待发送订单；复核无误后再从台账发给供应商。'" :busy="savingOrder" :disabled="Boolean(supplierOrderSource?.createdOrderNo)" :submit-disabled="!canIssuePurchaseOrders" :close-label="editingOrderNo ? '关闭修改订单' : '关闭新建订单'" :back-label="editingOrderNo ? '返回' : '保存草稿并离开'" :submit-label="supplierOrderSource?.createdOrderNo ? '继续办理已保存订单' : editingOrderNo ? '保存订单修订' : '创建待下单订单'" @submit="createLocalOrder" @close="closeOrderForm">
+      <CartonOrderEditorForm :title="editingOrderNo ? '修改纸箱合同订单 ' + editingOrderNo : '新建纸箱订单'" :description="editingOrderNo ? '待发送且尚未确认的订单可以修订，保存后生成新版本并保留原因。' : specialEditor ? '创建后可在订单台账复核并确认锁定。' : '先创建为待发送订单；复核无误后再从台账发给供应商。'" :busy="savingOrder" :disabled="Boolean(supplierOrderSource?.createdOrderNo)" :submit-disabled="!apiConnected || !(specialEditor ? canCreateSpecial : canIssuePurchaseOrders)" :close-label="editingOrderNo ? '关闭修改订单' : '关闭新建订单'" :back-label="editingOrderNo ? '返回' : '保存草稿并离开'" :submit-label="supplierOrderSource?.createdOrderNo ? '继续办理已保存订单' : editingOrderNo ? '保存订单修订' : orderCreateLabel" @submit="createLocalOrder" @close="closeOrderForm">
           <section v-if="supplierOrderSource" aria-label="送货单补建订单来源" class="rounded-xl border border-teal-200 bg-teal-50 p-4 text-xs leading-6 text-teal-900">
             <strong>补录正单 · 原送货单 {{ supplierOrderSource.deliveryNoteNo }}</strong>
             <p>填写整张订单的全部纸品和总需求，可新增本次未送的纸品。本次送货只作为核对参考，产品数量不反推，总需求不自动按送货量填写。</p>
@@ -10081,13 +10394,13 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <div v-if="scheduleOrderSource" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-[11px] leading-5 text-teal-800"><p>来自业务排期 {{ scheduleOrderSource.filename }} · {{ scheduleOrderSource.row.source_sheet }} 第 {{ scheduleOrderSource.row.source_row }} 行。已带入下单资料，请补齐纸质、规格并核对后保存。</p><p v-if="scheduleOrderSource.row.schedule_identity_duplicate" class="font-bold text-amber-800">合同、货号和 SO#/Reference 在本批次重复，请确认是否为分批需求；可继续保存本行订单。</p><p v-if="scheduleOrderSource.row.legacy_match_stale" class="font-bold text-amber-800">此旧批次的历史匹配不能直接证明该 SO 已下单，请核对原订单；重新导入原文件可刷新结果。</p><p v-if="scheduleDuplicateCandidates(scheduleOrderSource.row).length" class="font-bold text-amber-800">已有同 SO 候选订单：{{ scheduleDuplicateCandidates(scheduleOrderSource.row).map(order => order.order_no).join('、') }}。请核实是否需要再建一张订单。</p><p v-if="scheduleOtherPoCandidates(scheduleOrderSource.row).length" class="font-bold text-amber-800">同合同货号已有其他 PO 或未填 PO 的订单：{{ scheduleOtherPoCandidates(scheduleOrderSource.row).map(order => order.order_no).join('、') }}。请确认不是同一需求。</p><p v-if="scheduleOrderSource.row.order_type?.trim() === '加单'" aria-label="业务排期加单提示" class="font-bold text-amber-800">加单提示：本次下单来源于业务加单。</p><p v-if="!orderForm.customerCode" class="font-bold text-amber-800">原表客户尚未匹配本厂客户资料，请先选择正确客户。</p><p v-if="scheduleOrderSource.row.date_review_required" class="font-bold text-amber-800">原表日期需要人工确认：{{ scheduleOrderSource.row.source_customer_due_date || scheduleOrderSource.row.source_inspection_window }}，请填写完整交期。</p></div>
           <p v-if="copiedOrderNo" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-[11px] leading-5 text-teal-800">复制自订单 {{ copiedOrderNo }}，已带入 {{ orderForm.materials.length }} 条纸品资料。请核对本次合同、客户 PO、数量和纸品信息，并重新选择交期；保存后生成新的待发送订单。</p>
           <div v-if="editingOrderStructureLocked" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-800">该订单已确认锁定或发生正式收料，不能再保存修改。</div>
-<CartonOrderMainFields kind="PURCHASE"><template #customer><CartonCustomerPicker v-model="orderForm.customerCode" v-model:search-text="orderDraftCustomerQuery" :customers="orderCustomers" :known-customers="customerRecords" :can-create="masterLoaded && masterWorkspace.can_manage && !responsibilityLoading && !responsibilityError" :disabled="editingOrderStructureLocked" @create="createOrderCustomer" @refresh="refreshResponsibilities" /></template>
+<CartonOrderMainFields :kind="editorKind" :kind-choices="orderEditorKinds" :type-locked="orderEditorKindLocked || orderEditorKinds.length === 1" hide-date @update:kind="switchNewOrderKind"><template #customer><CartonCustomerPicker :optional="specialEditor" v-model="orderForm.customerCode" v-model:search-text="orderDraftCustomerQuery" :customers="orderCustomers" :known-customers="customerRecords" :can-create="apiConnected && masterLoaded && masterWorkspace.can_manage && !responsibilityLoading && !responsibilityError" :disabled="editingOrderStructureLocked" @create="createOrderCustomer" @refresh="refreshResponsibilities" /></template>
 
 
               <label class="block space-y-1.5"><span class="text-[11px] font-bold text-slate-600">客户 PO（选填）</span><input v-model="orderForm.customerPo" aria-label="客户 PO" maxlength="128" :disabled="editingOrderStructureLocked" placeholder="同合同同货号时，用客户 PO 区分" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50"><CartonNumberRuleHint v-if="masterLoaded && orderForm.customerCode && orderForm.customerPo" :rule="orderMasterRules.customer_po_rule" :value="orderForm.customerPo" label="客户 PO" /><span v-else class="block text-[9px] text-slate-400">选填；格式规则可在基础资料按客户设置</span></label>
-              <CartonMasterLookup :records="masterLoaded ? masterWorkspace.records : []" :customer="orderForm.customerCode" :query="orderForm.contractNo" field="contract" :disabled="editingOrderStructureLocked || !masterLoaded" @select="orderForm.contractNo = $event.code"><label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">合同号 *</span><input v-model="orderForm.contractNo" aria-label="合同号" :disabled="editingOrderStructureLocked" placeholder="例如 SC700145365" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500"></label><template #hint><CartonNumberRuleHint v-if="masterLoaded && orderForm.customerCode" :rule="masterDueRules(masterWorkspace.records, orderForm.customerCode).contract_rule" :value="orderForm.contractNo" label="合同号" /><span v-else class="mt-1.5 block text-[9px] text-slate-400">支持中英文、数字及 - _ . / # ( ) + &</span></template></CartonMasterLookup>
+              <CartonMasterLookup :records="masterLoaded ? masterWorkspace.records : []" :customer="orderForm.customerCode" :query="orderForm.contractNo" field="contract" :disabled="editingOrderStructureLocked || !masterLoaded" @select="orderForm.contractNo = $event.code"><label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">{{ specialEditor ? '合同号（选填）' : '合同号 *' }}</span><input v-model="orderForm.contractNo" aria-label="合同号" :disabled="editingOrderStructureLocked" placeholder="例如 SC700145365" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500"></label><template #hint><CartonNumberRuleHint v-if="masterLoaded && orderForm.customerCode" :rule="masterDueRules(masterWorkspace.records, orderForm.customerCode).contract_rule" :value="orderForm.contractNo" label="合同号" /><span v-else class="mt-1.5 block text-[9px] text-slate-400">支持中英文、数字及 - _ . / # ( ) + &</span></template></CartonMasterLookup>
               <div class="relative space-y-1.5">
-                <CartonMasterLookup :records="masterLoaded ? masterWorkspace.records : []" :customer="orderForm.customerCode" :query="orderForm.itemNo" field="item" :disabled="editingOrderStructureLocked || !masterLoaded" @select="applyMaster($event)"><label class="block space-y-1.5"><span class="text-[11px] font-bold text-slate-600">货号 *</span><input v-model="orderForm.itemNo" aria-label="货号" :disabled="editingOrderStructureLocked" autocomplete="off" placeholder="例如 203302044" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500" @focus="showHistoryItemSuggestions = historyItemSuggestionsLoading || historyItemSuggestions.length > 0" @keydown.esc="showHistoryItemSuggestions = false"></label><template #hint><CartonNumberRuleHint v-if="masterLoaded && orderForm.customerCode" :rule="masterDueRules(masterWorkspace.records, orderForm.customerCode).item_rule" :value="orderForm.itemNo" label="货号" /></template></CartonMasterLookup>
+                <CartonMasterLookup :records="masterLoaded ? masterWorkspace.records : []" :customer="orderForm.customerCode" :query="orderForm.itemNo" field="item" :disabled="editingOrderStructureLocked || !masterLoaded" @select="applyMaster($event)"><label class="block space-y-1.5"><span class="text-[11px] font-bold text-slate-600">{{ specialEditor ? '货号（选填）' : '货号 *' }}</span><input v-model="orderForm.itemNo" aria-label="货号" :disabled="editingOrderStructureLocked" autocomplete="off" placeholder="例如 203302044" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500" @focus="showHistoryItemSuggestions = historyItemSuggestionsLoading || historyItemSuggestions.length > 0" @keydown.esc="showHistoryItemSuggestions = false"></label><template #hint><CartonNumberRuleHint v-if="masterLoaded && orderForm.customerCode" :rule="masterDueRules(masterWorkspace.records, orderForm.customerCode).item_rule" :value="orderForm.itemNo" label="货号" /></template></CartonMasterLookup>
                 <p v-if="historyItemSuggestionsError" role="alert" class="text-xs text-red-700">{{ historyItemSuggestionsError }}</p>
                 <div v-if="!masterLoaded && showHistoryItemSuggestions && (historyItemSuggestionsLoading || historyItemSuggestions.length > 0)" class="absolute left-0 top-[60px] z-30 max-h-80 w-[min(42rem,90vw)] overflow-y-auto rounded-xl border border-teal-200 bg-white p-1.5 shadow-2xl" aria-label="历史货号候选">
                   <div v-if="historyItemSuggestionsLoading" class="px-3 py-3 text-[11px] font-semibold text-slate-500">正在查找近似历史货号…</div>
@@ -10099,12 +10412,12 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 </div>
                 <span v-if="selectedHistoryItemSource" class="block text-[9px] font-semibold text-teal-700">已复用 {{ selectedHistoryItemSource.latest_order_no }}；本次合同、数量和日期仍需单独填写</span><span v-else class="block text-[9px] text-slate-400">输入货号后，可在下方选择本客户的基础资料；不同配置请逐项核对</span>
               </div>
-              <CartonMasterLookup :records="masterLoaded ? masterWorkspace.records : []" :customer="orderForm.customerCode" :query="orderForm.productName" field="product" :disabled="editingOrderStructureLocked || !masterLoaded" @select="applyMaster($event)"><label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">产品名称 *</span><input v-model="orderForm.productName" aria-label="产品名称" :disabled="editingOrderStructureLocked" placeholder="例如 仿真消防车" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500"></label></CartonMasterLookup>
+              <CartonMasterLookup :records="masterLoaded ? masterWorkspace.records : []" :customer="orderForm.customerCode" :query="orderForm.productName" field="product" :disabled="editingOrderStructureLocked || !masterLoaded" @select="applyMaster($event)"><label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">{{ specialEditor ? '产品名称（选填）' : '产品名称 *' }}</span><input v-model="orderForm.productName" aria-label="产品名称" :disabled="editingOrderStructureLocked" placeholder="例如 仿真消防车" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500"></label></CartonMasterLookup>
               <label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">产品订单数量{{ orderForm.quantityBasis === 'EXPLICIT' ? '（选填）' : ' *' }}</span><input v-model.number="orderForm.orderQuantity" aria-label="订单数量" type="number" min="1" placeholder="请填写实际数量" :disabled="editingOrderStructureLocked" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500"></label>
               <div class="grid gap-4 sm:col-span-2 sm:grid-cols-3">
                 <label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">下单日期</span><input v-model="orderForm.orderDate" aria-label="下单日期" type="date" :disabled="editingOrderStructureLocked" class="h-10 w-full rounded-lg border border-slate-200 px-3 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500"></label>
-                <label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">客户交期 *</span><input v-model="orderForm.customerDueDate" aria-label="客户交期" type="date" :min="orderForm.orderDate || undefined" class="h-10 w-full rounded-lg border border-blue-200 px-3 outline-none focus:border-blue-500"><span v-if="editingOrderRecord && !editingOrderRecord.customer_due_date && !orderForm.customerDueDate" class="block text-[9px] text-slate-400">历史订单未记录，可在本次修改时补充</span></label>
-                <label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">{{ orderForm.quantityBasis === 'EXPLICIT' ? supplierOrderSource ? '计划交期（请核实）' : '计划交期（原表）' : '计划交期' }}</span><input v-model="orderForm.dueDate" aria-label="计划交期" type="date" :disabled="editingOrderStructureLocked" class="h-10 w-full rounded-lg border border-teal-200 bg-white px-3 font-semibold text-teal-800 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500" @input="orderForm.quantityBasis === 'EXPLICIT' || (orderDueDateManual = true)"><span class="block text-[9px] text-slate-500">{{ orderForm.quantityBasis === 'EXPLICIT' ? supplierOrderSource ? '按原订单实际计划填写，不用送货日期代替' : '保留原表计划，不自动覆盖' : orderDueDateManual ? `已手动调整；默认按客户交期减 ${orderLeadDays} 个自然日` : `默认按客户交期减 ${orderLeadDays} 个自然日，可手动改` }}</span></label>
+                <label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">{{ specialEditor ? '客户交期（选填）' : '客户交期 *' }}</span><input v-model="orderForm.customerDueDate" aria-label="客户交期" type="date" :min="orderForm.orderDate || undefined" class="h-10 w-full rounded-lg border border-blue-200 px-3 outline-none focus:border-blue-500"><span v-if="editingOrderRecord && !editingOrderRecord.customer_due_date && !orderForm.customerDueDate" class="block text-[9px] text-slate-400">历史订单未记录，可在本次修改时补充</span></label>
+                <label class="space-y-1.5"><span class="text-[11px] font-bold text-slate-600">{{ specialEditor ? '计划交期 *' : orderForm.quantityBasis === 'EXPLICIT' ? supplierOrderSource ? '计划交期（请核实）' : '计划交期（原表）' : '计划交期' }}</span><input v-model="orderForm.dueDate" aria-label="计划交期" type="date" :required="specialEditor" :disabled="editingOrderStructureLocked" class="h-10 w-full rounded-lg border border-teal-200 bg-white px-3 font-semibold text-teal-800 outline-none focus:border-teal-500 disabled:bg-slate-50 disabled:text-slate-500" @input="orderForm.quantityBasis === 'EXPLICIT' || (orderDueDateManual = true)"><span class="block text-[9px] text-slate-500">{{ specialEditor ? '请填写本单纸品的计划交期' : orderForm.quantityBasis === 'EXPLICIT' ? supplierOrderSource ? '按原订单实际计划填写，不用送货日期代替' : '保留原表计划，不自动覆盖' : orderDueDateManual ? `已手动调整；默认按客户交期减 ${orderLeadDays} 个自然日` : `默认按客户交期减 ${orderLeadDays} 个自然日，可手动改` }}</span></label>
                 <button v-if="!editingOrderNo && !orderForm.customerDueDate && orderMasterRules.customer_days != null" type="button" class="text-left text-xs text-teal-700 sm:col-span-3" @click="orderForm.customerDueDate = dateOffsetIso(orderForm.orderDate, orderMasterRules.customer_days)">采纳建议客户交期 {{ dateOffsetIso(orderForm.orderDate, orderMasterRules.customer_days) }}（请先核对客户要求）</button>
                 <p v-if="orderSafetyLeadWarning" role="alert" class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[10px] font-semibold text-red-700 sm:col-span-3">{{ orderSafetyLeadWarning }}</p>
                 <div class="flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 sm:col-span-3">
@@ -10113,7 +10426,11 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   <span v-if="orderForm.rush" class="text-[10px] text-red-700">加急只提醒供应商优先处理，不改变计划交期；供应商确认收到后本厂可见。</span>
                 </div>
               </div>
-            <template #dates /></CartonOrderMainFields>
+            <template v-if="specialEditor">
+              <label class="space-y-1.5 text-xs">提报人（选填）<input v-model="orderForm.requesterName" aria-label="提报人" maxlength="128" :disabled="editingOrderStructureLocked" class="h-10 w-full rounded-lg border px-3"></label>
+              <label class="space-y-1.5 text-xs">使用车间（选填）<select v-model="orderForm.workshopId" aria-label="使用车间" :disabled="editingOrderStructureLocked" class="h-10 w-full rounded-lg border px-3"><option value="">未填写</option><option v-for="place in workshops" :key="place.id" :value="place.id">{{ place.code }}</option></select></label>
+            </template>
+            </CartonOrderMainFields>
 
           <div v-if="responsibilityLoading || responsibilityError || !orderCustomers.length" class="text-xs">
             <p v-if="responsibilityLoading" role="status" class="text-slate-500">正在核对客户授权…</p>
@@ -10122,7 +10439,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </div>
           <CartonMasterOrderAssist v-if="masterLoaded && orderForm.quantityBasis !== 'EXPLICIT'" :records="masterWorkspace.records" :customer="orderForm.customerCode" :item="orderForm.itemNo" :contract="orderForm.contractNo" :product="orderForm.productName" :disabled="editingOrderStructureLocked" :lines="orderForm.materials.map(l => ({ packaging_type: l.packagingType, paper_quality: l.paperQuality, specification: l.specification, dimension_unit: l.dimensionUnit, unit: l.unit, usage_quantity: l.quantityRule?.mode === 'PER_CARTON' ? null : l.unitsPerCarton, quantity_rule: reusableQuantityRule(l.quantityRule), net_weight_kg: l.netWeight == null || l.netWeight === '' ? null : l.netWeight, gross_weight_kg: l.grossWeight == null || l.grossWeight === '' ? null : l.grossWeight }))" @select="applyMaster" />
           <p v-else-if="masterError" class="text-xs text-amber-700">基础资料暂未读到，可稍后刷新；{{ masterError }}</p>
-<CartonOrderPaperSection :disabled="editingOrderStructureLocked" :guidance="editingOrderNo ? '尺寸单位按每条纸品分别保存；更正单位保留规格数字，不做数值换算。' : '优先带出基础资料的规格和单位；本单可逐项选择尺寸单位，规格数字不会自动换算。'" @add="addOrderMaterialLine"><template #help><p class="mt-0.5 text-[10px] text-slate-500">{{ orderForm.quantityBasis === 'EXPLICIT' ? supplierOrderSource ? '逐项填写整张订单的纸品总需求；可补齐其他纸品，每箱个数和产品数量选填。本次送货只关联对应纸品，未送数量仍待收。' : '按历史纸品需求数量登记；每箱个数选填，不用反推产品数量。缺失纸质、规格可先保存，确认锁定前须补齐。' : '默认自动计算，数量可直接修改；手动数量会保留，点击“恢复自动”重新计算。' }}</p></template><CartonOrderPaperEditor v-for="(material, index) in orderForm.materials" :key="material.id" :index="index" process-notes :note-source="material" v-model:process-note="material.processNote" v-model:packaging="material.packagingType" v-model:quality="material.paperQuality" v-model:specification="material.specification" v-model:dimension="material.dimensionUnit" v-model:unit="material.unit" :packaging-options="orderPackagingOptions" :quality-options="paperQualitySuggestions" :specification-options="specificationSuggestions" :unit-options="orderUnitOptions" :preferred-unit="newPaperDimensionUnit" dimension-editable allow-millimeters :disabled="editingOrderStructureLocked" @update:packaging="suggestOrderQuantityMode(material, index)" @remove="removeOrderMaterialLine(index)">
+<CartonOrderPaperSection :disabled="editingOrderStructureLocked" :guidance="editingOrderNo ? '尺寸单位按每条纸品分别保存；更正单位保留规格数字，不做数值换算。' : '优先带出基础资料的规格和单位；本单可逐项选择尺寸单位，规格数字不会自动换算。'" @add="addOrderMaterialLine"><template #help><p class="mt-0.5 text-[10px] text-slate-500">{{ orderForm.quantityBasis === 'EXPLICIT' ? supplierOrderSource ? '逐项填写整张订单的纸品总需求；可补齐其他纸品，每箱个数和产品数量选填。本次送货只关联对应纸品，未送数量仍待收。' : '按历史纸品需求数量登记；每箱个数选填，不用反推产品数量。缺失纸质、规格可先保存，确认锁定前须补齐。' : '默认自动计算，数量可直接修改；手动数量会保留，点击“恢复自动”重新计算。' }}</p></template><CartonOrderPaperEditor v-for="(material, index) in orderForm.materials" :key="material.id" :index="index" process-notes :note-source="material" v-model:process-note="material.processNote" v-model:packaging="material.packagingType" v-model:quality="material.paperQuality" v-model:specification="material.specification" :format-order-specification="!editingOrderNo" v-model:dimension="material.dimensionUnit" v-model:unit="material.unit" :packaging-options="orderPackagingOptions" :quality-options="paperQualitySuggestions" :specification-options="specificationSuggestions" :unit-options="orderUnitOptions" :preferred-unit="newPaperDimensionUnit" dimension-editable allow-millimeters :disabled="editingOrderStructureLocked" @update:packaging="suggestOrderQuantityMode(material, index)" @remove="removeOrderMaterialLine(index)">
                 <template #basis>                  <label v-if="material.quantityRule?.mode !== 'PER_CARTON'" class="min-w-0 space-y-1.5"><span class="block whitespace-nowrap text-[11px] font-bold leading-4 text-slate-500">{{ orderForm.quantityBasis === 'EXPLICIT' ? '装箱数（选填）' : '每箱装产品数 *' }}</span><input v-model.number="material.unitsPerCarton" :aria-label="`每箱个数 ${index + 1}`" type="number" min="0.00000001" step="any" :disabled="editingOrderStructureLocked" class="h-9 w-full rounded-lg border border-slate-200 bg-white px-2 text-right outline-none focus:border-teal-500 disabled:bg-slate-100"></label>
                   <div v-else class="min-w-0 space-y-1.5"><span class="block text-[11px] font-bold leading-4 text-slate-500">配套方式</span><div class="flex h-9 items-center text-xs text-slate-500">按箱配套</div></div>
 </template>
@@ -10136,7 +10453,11 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <datalist id="carton-specification-history"><option v-for="value in specificationSuggestions" :key="value" :value="value" /></datalist>
 
           <CartonOrderNoteField v-model="orderForm.note" />
-          <label v-if="editingOrderNo" class="block space-y-1.5"><span class="text-[11px] font-bold text-slate-600">修改原因（默认已填写，可修改）</span><textarea v-model="orderChangeReason" aria-label="订单修改原因" rows="2" minlength="4" maxlength="500" placeholder="说明客户通知、数量修正或交期变化原因" class="w-full rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 outline-none focus:border-amber-500"></textarea></label>
+          <div v-if="editingOrderNo" class="space-y-1.5">
+            <label class="block text-[11px] font-bold text-slate-600">修改原因（选填）</label>
+            <CartonReasonQuickPicks v-model="orderChangeReason" :options="CARTON_REASON_PRESETS.orderModify" :disabled="savingOrder" />
+            <textarea v-model="orderChangeReason" aria-label="订单修改原因" rows="2" maxlength="500" placeholder="可点选上方常见理由，或自行补充说明（选填）" class="w-full rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 outline-none focus:border-amber-500"></textarea>
+          </div>
         <template #feedback><p v-if="orderFeedbackMessage" ref="orderFeedbackElement" data-testid="order-save-feedback" role="alert" aria-live="polite" class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold leading-5 text-red-700">{{ orderFeedbackMessage }}</p><p v-else class="text-[10px] text-slate-500">{{ editingOrderNo ? '保存后版本号递增并写入修改原因。' : '创建后仍可修改、追加或取消；必须另行“确认订单并锁定”后才允许入库。' }}</p></template>
       </CartonOrderEditorForm>
     </div>
@@ -10162,17 +10483,20 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       <CartonOrderAdjustmentForm action="date" :order-no="dateAdjustmentOrder.order_no" :busy="dateAdjustmentBusy" customer-date-enabled :customer-date-required="Boolean(dateAdjustmentOrder.customer_due_date)" v-model:customer-date="dateAdjustmentCustomerDue" v-model:due-date="dateAdjustmentDue" :manual-plan="dateAdjustmentManualPlan" :planned-date="dateAdjustmentPlan" :min-date="dateAdjustmentOrder.order_date" v-model:reason="dateAdjustmentReason" guidance="仅修改交期；沿用原订单提前天数，保留原数量和纸品。" :date-help="dateAdjustmentManualPlan ? '历史未记录客户交期时无需猜测补填' : '客户交期减原订单 ' + (dateAdjustmentOrder.safety_lead_days ?? DEFAULT_CARTON_SAFETY_LEAD_DAYS) + ' 个自然日'" :submit-label="dateAdjustmentOrder.status === 'CONFIRMED' ? '保存交期' : '保存并同步供应商'" @submit="confirmDateAdjustment" @close="dateAdjustmentOrder = null" />
     </div>
 
-    <CartonOrderActionDialog v-if="cancelOrderNo" :title="cancelOrderNo === '__BULK__' ? '批量取消 ' + selectedOrders.length + ' 张订单' : '取消订单 ' + cancelOrderNo" :description="cancelOrderNo === '__BULK__' ? '仅无收料及在途送货的订单可批量取消，全部校验通过后一次生效。已发布订单会产生停止通知，供应商确认收到后才可删除。' : '取消后暂停继续执行并保留原订单。已发布订单会产生停止通知，供应商确认收到后才可删除；此回执不代表费用争议已解决。'" :busy="cancellingOrder" danger close-label="关闭取消订单" reason-label="取消原因" reason-aria="订单取消退单原因" v-model:reason="cancelOrderReason" :submit-label="cancelOrderNo === '__BULK__' ? '确认批量取消' : '确认取消'" @close="cancelOrderNo = ''" @submit="confirmCancelOrder" />
+    <CartonOrderActionDialog v-if="undoOrder" title="撤销补单并回补库存" description="选择尚未发货的补单，系统将原仓位的坏损扣库冲回并通知东康停供。" submit-label="撤销补单并回补库存" reason-label="撤销原因" v-model:reason="undoReason" :busy="undoBusy" :disabled="!apiConnected" danger @submit="confirmUndoReplenishment" @close="undoOrder = null">
+      <label>补单版本 <select v-model="undoIssue" :disabled="undoBusy"><option v-for="issue in undoOrder.undoable_replenishments" :key="issue.issue_id" :value="issue.issue_id">{{ issue.document_no }}</option></select></label>
+    </CartonOrderActionDialog>
+    <CartonOrderActionDialog v-if="cancelOrderNo" :title="cancelOrderNo === '__BULK__' ? '批量取消 ' + selectedOrders.length + ' 张订单' : '取消订单 ' + cancelOrderNo" :description="cancelOrderNo === '__BULK__' ? '仅无收料及在途送货的订单可批量取消，全部校验通过后一次生效。已发布订单会产生停止通知，供应商确认收到后才可删除。' : '取消后暂停继续执行并保留原订单。已发布订单会产生停止通知，供应商确认收到后才可删除；此回执不代表费用争议已解决。'" :busy="cancellingOrder" danger close-label="关闭取消订单" reason-label="取消原因" reason-aria="订单取消退单原因" reason-optional :reason-presets="CARTON_REASON_PRESETS.orderCancel" v-model:reason="cancelOrderReason" :submit-label="cancelOrderNo === '__BULK__' ? '确认批量取消' : '确认取消'" @close="cancelOrderNo = ''" @submit="confirmCancelOrder" />
 
-    <CartonPurchaseOrderDialog v-if="purchaseOrderDialogNo" :order-no="purchaseOrderDialogNo" :context="purchaseOrderContextRecord" :loading="loadingPurchaseOrderContext" :generating="issuingPurchaseOrder" :downloading-id="downloadingPurchaseOrderIssueId" :exporting="Boolean(exportingOrderNo)" :can-generate="canIssuePurchaseOrders && responsibleForOrder(purchaseOrderDialogNo)" reference-enabled @close="closePurchaseOrderDialog" @generate="issuePendingPurchaseOrder" @download="downloadPurchaseOrderIssue" @batch="downloadPurchaseOrderBatch" @reference="exportCumulativePurchaseOrderReference" />
+    <CartonPurchaseOrderDialog v-if="purchaseOrderDialogNo" :order-no="purchaseOrderDialogNo" :context="purchaseOrderContextRecord" :loading="loadingPurchaseOrderContext" :generating="issuingPurchaseOrder" :downloading-id="downloadingPurchaseOrderIssueId" :exporting="Boolean(exportingOrderNo)" :can-generate="apiConnected && canIssuePurchaseOrders && responsibleForOrder(purchaseOrderDialogNo)" reference-enabled @close="closePurchaseOrderDialog" @generate="issuePendingPurchaseOrder" @download="downloadPurchaseOrderIssue" @batch="downloadPurchaseOrderBatch" @reference="exportCumulativePurchaseOrderReference" />
 
     <CartonHistoryImportDialog v-if="historyImportFile" :file="historyImportFile" :factory-id="selectedFactoryId" @close="historyImportFile = null" @imported="completeHistoryImport" />
     <div v-if="appendOrderNo" class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/45 p-4">
-      <CartonOrderAdjustmentForm action="append" :order-no="appendOrderNo" :busy="appendingOrder" :product-enabled="appendingOrderRecord?.quantity_basis !== 'EXPLICIT'" :product-current="Number(appendingOrderRecord?.product_order_quantity || 0)" v-model:by-paper="appendByPaper" v-model:quantity="appendOrderQuantity" :targets="appendLineTargets" @update:targets="Object.assign(appendLineTargets, $event)" :lines="(appendingOrderRecord?.lines || []).map(line => ({ id: line.id, label: [line.packaging_type, line.paper_quality, line.specification].join(' · '), unit: line.unit, current: Number(line.required_quantity), protected: paperProtectedQuantity(line) }))" customer-date-enabled v-model:customer-date="appendOrderCustomerDueDate" v-model:due-date="appendOrderDueDate" :manual-plan="appendingOrderRecord?.quantity_basis === 'EXPLICIT'" :planned-date="calculatedAppendOrderDueDate" :min-date="appendingOrderRecord?.order_date" :date-help="appendingOrderRecord?.quantity_basis === 'EXPLICIT' ? '沿用原计划，可按实际修改' : '客户交期减 ' + appendLeadDays + ' 个自然日'" v-model:reason="appendOrderReason" :guidance="appendOrderGuidance" :error="appendSafetyLeadWarning" notice="保存后同步变更采购单，供应商需核对新版重新确认。" @submit="confirmAppendOrder" @close="appendOrderNo = ''" />
+      <CartonOrderAdjustmentForm action="append" :quantity-tabs="{ append: canAppendOrder(appendOrderNo), reduce: canReduceSubmittedOrder(appendOrderNo) }" @switch-tab="switchQuantityTab(appendOrderNo, $event)" :order-no="appendOrderNo" :busy="appendingOrder" :product-enabled="appendingOrderRecord?.quantity_basis !== 'EXPLICIT'" :product-current="Number(appendingOrderRecord?.product_order_quantity || 0)" v-model:by-paper="appendByPaper" v-model:quantity="appendOrderQuantity" :targets="appendLineTargets" @update:targets="Object.assign(appendLineTargets, $event)" :lines="(appendingOrderRecord?.lines || []).map(line => ({ id: line.id, label: [line.packaging_type, line.paper_quality, line.specification].join(' · '), unit: line.unit, current: Number(line.required_quantity), protected: paperProtectedQuantity(line) }))" customer-date-enabled v-model:customer-date="appendOrderCustomerDueDate" v-model:due-date="appendOrderDueDate" :manual-plan="appendingOrderRecord?.quantity_basis === 'EXPLICIT'" :planned-date="calculatedAppendOrderDueDate" :min-date="appendingOrderRecord?.order_date" :date-help="appendingOrderRecord?.quantity_basis === 'EXPLICIT' ? '沿用原计划，可按实际修改' : '客户交期减 ' + appendLeadDays + ' 个自然日'" v-model:reason="appendOrderReason" :guidance="appendOrderGuidance" :error="appendSafetyLeadWarning" notice="保存后同步变更采购单，供应商需核对新版重新确认。" @submit="confirmAppendOrder" @close="appendOrderNo = ''" />
     </div>
 
     <div v-if="reduceOrderNo" class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/45 p-4">
-      <CartonOrderAdjustmentForm action="reduce" :order-no="reduceOrderNo" :busy="reducingOrder" :title="reducingOrderRecord?.status === 'PARTIALLY_RECEIVED' ? '减少未入库量' : '减单 / 退单'" :product-enabled="reducingOrderRecord?.quantity_basis !== 'EXPLICIT'" :product-current="Number(reducingOrderRecord?.product_order_quantity || 0)" :product-maximum="reduceOrderMaximumQuantity" v-model:by-paper="reduceByPaper" v-model:quantity="reduceOrderQuantity" :targets="reduceLineTargets" @update:targets="Object.assign(reduceLineTargets, $event)" :lines="(reducingOrderRecord?.lines || []).map(line => ({ id: line.id, label: [line.packaging_type, line.paper_quality, line.specification].join(' · '), unit: line.unit, current: Number(line.required_quantity), protected: paperProtectedQuantity(line) }))" v-model:reason="reduceOrderReason" notice="保存后同步变更采购单，供应商需核对新版重新确认。" guidance="仅可减少尚未入库且未进入待确认收料单的数量；不改写既有收料单或库存流水。" :submit-label="reduceByPaper ? '确认按纸品减单' : reduceOrderRemainingQuantity === 0 ? '确认整单退单' : reducingOrderRecord?.status === 'PARTIALLY_RECEIVED' ? '确认减少未入库量' : '确认减单并同步供应商'" @submit="confirmReduceOrder" @close="reduceOrderNo = ''" />
+      <CartonOrderAdjustmentForm action="reduce" :quantity-tabs="{ append: canAppendOrder(reduceOrderNo), reduce: canReduceSubmittedOrder(reduceOrderNo) }" @switch-tab="switchQuantityTab(reduceOrderNo, $event)" :order-no="reduceOrderNo" :busy="reducingOrder" :title="reducingOrderRecord?.status === 'PARTIALLY_RECEIVED' ? '减少未入库量' : '减单 / 退单'" :product-enabled="reducingOrderRecord?.quantity_basis !== 'EXPLICIT'" :product-current="Number(reducingOrderRecord?.product_order_quantity || 0)" :product-maximum="reduceOrderMaximumQuantity" v-model:by-paper="reduceByPaper" v-model:quantity="reduceOrderQuantity" :targets="reduceLineTargets" @update:targets="Object.assign(reduceLineTargets, $event)" :lines="(reducingOrderRecord?.lines || []).map(line => ({ id: line.id, label: [line.packaging_type, line.paper_quality, line.specification].join(' · '), unit: line.unit, current: Number(line.required_quantity), protected: paperProtectedQuantity(line) }))" v-model:reason="reduceOrderReason" notice="保存后同步变更采购单，供应商需核对新版重新确认。" guidance="仅可减少尚未入库且未进入待确认收料单的数量；不改写既有收料单或库存流水。" :submit-label="reduceByPaper ? '确认按纸品减单' : reduceOrderRemainingQuantity === 0 ? '确认整单退单' : reducingOrderRecord?.status === 'PARTIALLY_RECEIVED' ? '确认减少未入库量' : '确认减单并同步供应商'" @submit="confirmReduceOrder" @close="reduceOrderNo = ''" />
     </div>
 
     <div v-if="closingDecision" class="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4">
@@ -10185,8 +10509,8 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         <div class="mt-5 flex justify-end gap-3"><button type="button" :disabled="Boolean(closingBusyId)" class="h-9 rounded-lg border px-4" @click="closingDecision = null">取消</button><button type="submit" :disabled="Boolean(closingBusyId)" class="h-9 rounded-lg bg-teal-700 px-4 font-bold text-white disabled:opacity-50">{{ closingBusyId ? '正在处理…' : closingDecision.action === 'LOCK' ? '确认最终锁账' : '确认解锁' }}</button></div>
       </form>
     </div>
-    <CartonReceiptDetail v-if="receiptDetailTarget" :receipt="receiptDetailTarget" :pinned="receiptDetailPinned" :can-continue="canCorrectReceipt && canOperateReceipt(receiptDetailTarget)" :can-report-price="canReviewSupplierDeliveries && responsibleForReceipt(receiptDetailTarget)" @price="openPriceCorrection" @price-cost="openReceiptCostPricing" @close="closeReceiptDetails" @continue="continueReceiptDetails" />
-    <CartonPriceCorrectionDialog v-if="priceCorrectionOpen && canReadRegularCarton" v-model:open="priceCorrectionOpen" :factory-id="selectedFactoryId" internal :receipt-line-id="priceCorrectionLineId" :viewer-key="specialViewerKey" @changed="priceCorrectionChanged" @navigate="navigatePriceBlocker" />
+    <CartonReceiptDetail v-if="receiptDetailTarget" :receipt="receiptDetailTarget" :pinned="receiptDetailPinned" :can-continue="canCorrectReceipt && canOperateReceipt(receiptDetailTarget)" :can-report-price="apiConnected && canReviewSupplierDeliveries && responsibleForReceipt(receiptDetailTarget)" @price="openPriceCorrection" @close="closeReceiptDetails" @continue="continueReceiptDetails" />
+    <CartonPriceCorrectionDialog :read-only="!apiConnected" v-if="priceCorrectionOpen && canReadRegularCarton" v-model:open="priceCorrectionOpen" :factory-id="selectedFactoryId" internal :receipt-line-id="priceCorrectionLineId" :viewer-key="specialViewerKey" @changed="priceCorrectionChanged" @navigate="navigatePriceBlocker" />
 
     <div v-if="receiptCorrectionTarget" class="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/45 p-4">
       <form role="dialog" aria-modal="true" aria-label="收料纠错确认" class="max-h-[90vh] w-full max-w-2xl overflow-auto rounded-2xl bg-white p-5 shadow-xl" @submit.prevent="confirmReceiptCorrection">
@@ -10194,7 +10518,11 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         <p class="mt-2 text-sm text-slate-600">收料单 {{ receiptCorrectionTarget.receipt_no }} · 送货单 {{ receiptCorrectionTarget.delivery_note_no }}</p>
         <p class="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{{ receiptCorrectionTarget.status === 'POSTED' ? '本操作会冲销这张收料单的全部明细，并恢复关联订单的待收数量。已锁账、库存不足或金额无法对平时会阻止操作。' : '本单尚未入库，作废会释放待确认数量，不改变库存。' }}原单长期保留；处理后可重新登记正确信息。</p>
         <ul class="my-3 divide-y divide-slate-100 text-sm"><li v-for="line in receiptCorrectionTarget.lines" :key="line.id" class="flex justify-between gap-3 py-2"><span>{{ line.contract_no }} / {{ line.item_no }} · {{ line.packaging_type }} {{ line.paper_quality }}</span><strong class="whitespace-nowrap">{{ formatNumber(Number(line.effective_quantity)) }} {{ line.unit }}</strong></li></ul>
-        <label class="block text-sm font-semibold">{{ receiptCorrectionTarget.status === 'POSTED' ? '冲销原因（选填）' : '作废原因（必填）' }}<textarea v-model="receiptCorrectionReason" :disabled="receiptCorrectionBusy" :aria-required="receiptCorrectionTarget.status === 'PENDING_CONFIRMATION'" aria-label="收料纠错原因" rows="3" maxlength="2000" class="mt-2 w-full rounded-lg border border-slate-200 p-3" placeholder="说明录错的信息及更正原因"></textarea></label>
+        <div class="space-y-1.5">
+          <label class="block text-sm font-semibold">{{ receiptCorrectionTarget.status === 'POSTED' ? '冲销原因（选填）' : '作废原因（必填）' }}</label>
+          <CartonReasonQuickPicks v-if="receiptCorrectionTarget.status === 'POSTED'" v-model="receiptCorrectionReason" :options="CARTON_REASON_PRESETS.receiptReversal" :disabled="receiptCorrectionBusy" />
+          <textarea v-model="receiptCorrectionReason" :disabled="receiptCorrectionBusy" :aria-required="receiptCorrectionTarget.status === 'PENDING_CONFIRMATION'" aria-label="收料纠错原因" rows="3" maxlength="2000" class="mt-1 w-full rounded-lg border border-slate-200 p-3 text-sm" :placeholder="receiptCorrectionTarget.status === 'POSTED' ? '可点选上方常见理由，或自行补充说明（选填）' : '说明录错的信息及作废原因（必填）'"></textarea>
+        </div>
         <p v-if="receiptCorrectionError" role="alert" class="my-3 text-sm text-red-600">{{ receiptCorrectionError }}</p>
         <div class="mt-4 flex justify-end gap-3"><button type="button" :disabled="receiptCorrectionBusy" class="h-9 rounded-lg border px-4" @click="receiptCorrectionTarget = null">取消</button><button type="submit" :disabled="receiptCorrectionBusy" class="h-9 rounded-lg bg-red-600 px-4 font-bold text-white disabled:opacity-50">{{ receiptCorrectionBusy ? '正在处理…' : receiptCorrectionTarget.status === 'POSTED' ? '确认整单冲销' : '确认作废' }}</button></div>
       </form>
@@ -10216,28 +10544,56 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         <form role="dialog" aria-modal="true" aria-labelledby="inventory-price-title" class="w-full max-w-lg rounded-2xl bg-white p-5 shadow-xl" @submit.prevent="confirmClosingPrice">
           <h2 id="inventory-price-title" class="text-lg font-bold">核实入库单价</h2>
           <p class="mt-2 text-sm text-slate-600">{{ pricingTarget.document_no }} · {{ pricingTarget.item_no }} · {{ pricingTarget.packaging_type }}</p>
-          <p class="mt-2 text-xs text-slate-600">用于核实本批库存成本。供应商货款按供应商凭证另行核对。</p>
+          <p class="mt-2 text-xs text-slate-600">依据期初导入凭证核实这批库存的成本，单价按下方币种和单位填写。</p>
           <p v-if="!canManageClosingPrices" class="mt-3 text-sm text-amber-800">请由本厂有月结权限的同事填写单价和依据。</p>
           <label class="mt-4 block text-sm font-semibold">单价（{{ pricingTarget.currency }} / {{ pricingTarget.unit }}）<input v-model="pricingAmount" :disabled="pricingBusy || !canManageClosingPrices" aria-label="核实入库单价" type="text" inputmode="decimal" class="mt-2 h-10 w-full rounded-lg border border-slate-200 px-3"></label>
           <label v-if="pricingAmount !== '' && Number(pricingAmount) === 0" class="mt-3 flex items-center gap-2 text-sm"><input v-model="pricingZeroConfirmed" :disabled="pricingBusy || !canManageClosingPrices" aria-label="确认免费物料" type="checkbox">已核实为免费物料，实际单价为 0</label>
-          <label class="mt-4 block text-sm font-semibold">核价依据<textarea v-model="pricingReason" :disabled="pricingBusy || !canManageClosingPrices" aria-label="核价依据" maxlength="500" rows="3" placeholder="填写报价单、对账单或免费供料依据" class="mt-2 w-full rounded-lg border border-slate-200 p-3" /></label>
+          <div class="mt-4 space-y-1.5">
+            <label class="block text-sm font-semibold">核价依据（选填）</label>
+            <CartonReasonQuickPicks v-model="pricingReason" :options="CARTON_REASON_PRESETS.priceCorrection" :disabled="pricingBusy || !canManageClosingPrices" />
+            <textarea v-model="pricingReason" :disabled="pricingBusy || !canManageClosingPrices" aria-label="核价依据" maxlength="500" rows="3" placeholder="可点选上方常见理由，或补充期初清单/原始报价（选填）" class="mt-1 w-full rounded-lg border border-slate-200 p-3 text-sm" />
+          </div>
           <p v-if="pricingFeedback" role="alert" class="mt-3 text-sm text-red-600">{{ pricingFeedback }}</p>
           <div class="mt-5 flex justify-end gap-2"><button type="button" :disabled="pricingBusy" class="h-9 rounded-lg border px-4" @click="pricingTarget = null">取消</button><button type="submit" :disabled="pricingBusy || !canManageClosingPrices" class="h-9 rounded-lg bg-teal-700 px-4 font-semibold text-white disabled:opacity-40">{{ pricingBusy ? '保存中…' : '确认单价' }}</button></div>
         </form>
       </div>
   </main>
   <CartonOrderDetailDialog v-if="scheduleMarkPreview && canReadAnyMarks" :title="`排期箱唛资料 · ${scheduleMarkPreview.contract}`" close-label="关闭排期箱唛资料" :description="scheduleMarks.data.value?.source_policy === 'ASSET_V1' ? '列入有效关联的待处理、待确认及已确认原件；资料状态不代表 QC 放行，也不影响下单。' : '仅列入分类为已确认可用的关联原文件；资料分类不代替 QC 放行，也不影响下单。'" @close="scheduleMarkPreview = null">
-    <CartonQuickAssetLibrary v-if="scheduleMarks.data.value?.source_policy === 'ASSET_V1'" :factory-id="selectedFactoryId" audience="warehouse" :asset-ids="scheduleMarkPreview.assetIds" read-only />
-    <CartonMarkAssetLibrary v-else :key="`${selectedFactoryId}:${selectedWeeklyBatchId}:${scheduleMarkPreview.contract}`" :factory-id="selectedFactoryId" :asset-ids="scheduleMarkPreview.assetIds" read-only />
+    <CartonQuickAssetLibrary :factory-id="selectedFactoryId" audience="warehouse" :document-context="scheduleMarkPreview.context" read-only />
   </CartonOrderDetailDialog>
     <CartonSpecialStockActionDialog v-if="orderStockActionTarget" :key="`${selectedFactoryId}:${specialViewerKey}:${customerViewScope}:${orderStockActionTarget.id}:${orderStockActionTarget.action}:${Boolean(orderStockActionTarget.regularOrder)}`" :factory-id="selectedFactoryId" :request-id="orderStockActionTarget.id" :request-no="orderStockActionTarget.requestNo" :action="orderStockActionTarget.action" :regular-order="orderStockActionTarget.regularOrder" :viewer-key="specialViewerKey" @close="orderStockActionTarget = null" @changed="orderStockActionChanged" />
-    <CartonOrderReceiptDialog v-model:open="specialReceiptOpen" :factory-id="selectedFactoryId" :request-id="specialReceiptId" :viewer-key="specialViewerKey" :library-enabled="canReadMarks" @saved="loadBackendData(selectedFactoryId, { supersede: true })" @open-delivery="openSpecialDelivery" @open-library="openMarkLibrary" />
     <CartonOrderBatchActionDialog v-model:open="unifiedBatchOpen" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :action="unifiedBatchAction" :entries="unifiedBatchEntries" @saved="unifiedBatchSaved" />
-    <CartonScheduleBatchDialog v-model:open="scheduleBatchOpen" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="scheduleBatchSelection" :default-dimension="newPaperDimensionUnit" @saved="scheduleBatchSaved" @close-auto-focus="restoreScheduleBatchFocus" />
+    <CartonOrderDetailDialog v-if="schedulePickerOpen" narrow title="选择同货号分组" close-label="关闭分组选择"
+      description="按当前批次的客户和货号选取可下单排期，每批最多 100 条。"
+      @close="schedulePickerOpen = false" @close-auto-focus="event => { if (!scheduleBatchOpen) restoreScheduleBatchFocus(event); else event.preventDefault() }">
+      <label class="grid gap-1 text-sm">查找客户或货号<input v-model="scheduleItemSearch" type="search" aria-label="查找货号组" class="h-9 rounded-lg border border-input px-3"></label>
+      <div v-for="group in matchingScheduleItemGroups" :key="group.key" class="space-y-1 border-b border-border py-2 text-xs">
+        <strong>{{ group.customer }} · {{ group.item }}</strong><p>可下单 {{ group.rows.length }} 条 · 筛选内 {{ groupWithinFilters(group).length }} 条 · 已选 {{ group.rows.filter(row => selectedScheduleRowIds.includes(row.id)).length }} 条</p>
+        <p v-if="group.rows.length > 100" class="text-amber-800">每批最多 100 条，其余排期请分批办理。</p>
+        <p v-if="group.blocked.size" class="text-muted-foreground">已排除：{{ [...group.blocked].map(([reason, count]) => `${reason}（${count} 条）`).join('；') }}</p>
+        <p v-if="replaceScheduleGroup === group.key" class="text-amber-800">继续将替换主表当前选择。</p>
+        <button v-if="groupWithinFilters(group).length && !(scheduleAnchorId && replaceScheduleGroup === group.key && group.rows.length > groupWithinFilters(group).length)" type="button" :aria-label="`选择分组 ${group.customer} ${group.item}`" class="rounded-lg border px-3 py-2 font-semibold text-teal-800" @click="takeScheduleGroup(group, false)">{{ replaceScheduleGroup === group.key ? '确认替换并带入' : '带入排期' }}（{{ Math.min(100, groupWithinFilters(group).length) }} 条）</button>
+        <button v-if="group.rows.length > groupWithinFilters(group).length" type="button" class="ml-1 rounded-lg border px-3 py-2" @click="takeScheduleGroup(group, true)">{{ replaceScheduleGroup === group.key ? '确认替换，' : '' }}含筛选外 {{ group.rows.length - groupWithinFilters(group).length }} 条，带入 {{ Math.min(100, group.rows.length) }} 条</button>
+      </div>
+      <p v-if="!matchingScheduleItemGroups.length" class="text-sm text-muted-foreground">当前批次没有匹配的可下单分组。</p>
+    </CartonOrderDetailDialog>
+    <CartonOrderDetailDialog v-if="draftChoice" narrow title="还有一份未提交的批量草稿" close-label="关闭草稿选择"
+      description="可接着填旧草稿，也可以放弃旧草稿，从这次选的排期重新填写。"
+      @close="draftChoice = null" @close-auto-focus="event => { if (scheduleBatchOpen) event.preventDefault(); else restoreScheduleBatchFocus(event) }">
+      <p class="text-sm">本次选择：{{ draftChoice.rows[0]?.itemNo }} · {{ draftChoice.rows.length }} 条排期</p>
+      <p v-if="draftChoiceError" role="alert" class="text-sm text-red-700">{{ draftChoiceError }}</p>
+      <div class="mt-3 flex flex-wrap justify-end gap-2">
+        <button type="button" class="rounded-lg border px-3 py-2 text-sm" @click="resolveDraftChoice(false)">继续旧草稿</button>
+        <button type="button" class="rounded-lg bg-teal-700 px-3 py-2 text-sm font-semibold text-white" @click="resolveDraftChoice(true)">放弃旧草稿，按这次选的排期重开</button>
+      </div>
+    </CartonOrderDetailDialog>
+    <CartonScheduleBatchDialog v-model:open="scheduleBatchOpen" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="scheduleBatchSelection" :default-dimension="newPaperDimensionUnit" @saved="scheduleBatchSaved" @remove-source="removeScheduleBatchSource" @close-auto-focus="restoreScheduleBatchFocus" />
     <CartonBatchAppendDialog v-model:open="batchAppendOpen" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="batchAppendSelection" @saved="result => batchOrderSaved(result)" />
     <CartonOrderImportDialog v-model:open="demandImportOpen" :file="demandImportFile" :mode="newImportMode" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" @saved="result => batchOrderSaved(result, true)" @close-auto-focus="restoreOrderImportFocus" />
     <CartonOrderDetailDialog v-if="specialPreviewRequest" data-testid="special-order-detail-preview" :pinned="false" :title="'订单明细 — ' + specialPreviewRequest.request_no"><CartonSpecialRequests :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" mode="detail" :preview-request="specialPreviewRequest" /></CartonOrderDetailDialog>
-    <CartonOrderDetailDialog v-if="specialDialogOpen" :title="specialDialogTitle" :form="Boolean(specialEditorMode)" :compact="specialEditorMode === 'append'" :narrow="['reduce', 'date'].includes(specialEditorMode)" :hide-footer="Boolean(specialEditorMode)" :busy="specialDialogBusy" @close="specialDialogOpen = false"><CartonSpecialRequests @editor-mode="specialEditorMode = $event" @busy="specialDialogBusy = $event" :key="`${selectedFactoryId}:${specialDetailId}:${specialCreate}:${specialOpenSequence}`" :initial-action="specialCreate ? undefined : specialInitialAction" @open-delivery="openSpecialDelivery" @stock-action="openSpecialDetails" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :requester-name="authStore.currentUser?.display_name" mode="detail" :request-id="specialDetailId || undefined" :receiving="activeTab === 'receipts' && canReviewSupplierDeliveries" :create-new="specialCreate" :initial-kind="newOrderKind === 'WORKSHOP_MISC' ? 'WORKSHOP_MISC' : 'SAMPLE'" @close="specialDialogOpen = false" @changed="loadBackendData(selectedFactoryId, { supersede: true })" /></CartonOrderDetailDialog>
+    <CartonOrderDetailDialog v-if="specialDialogOpen" title="历史订单明细" @close="specialDialogOpen = false">
+      <CartonSpecialRequests :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :request-id="specialDetailId" :receiving="activeTab === 'receipts' && canReviewSupplierDeliveries" @changed="refreshDemo" @open-delivery="specialDialogOpen = false" />
+    </CartonOrderDetailDialog>
 
 </template>
 
@@ -10388,10 +10744,10 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       minmax(0, 0.78fr)
       minmax(0, 0.55fr)
       minmax(0, 0.85fr)
-      minmax(0, 0.74fr)
-      8.75rem
-      6.5rem
-      6.25rem
+      minmax(0, 0.54fr)
+      7.75rem
+      7.5rem
+      7.5rem
       14.5rem;
   }
 }

@@ -22,7 +22,7 @@ def test_1154_absent_materials_use_bounded_key_queries_and_never_resolve_or_writ
     with make_client(monkeypatch) as client:
         from app.services import carton_file_jobs
         import test_molding_sample_api
-        monkeypatch.setattr(carton_file_jobs, 'LOCK_PATH', test_molding_sample_api.TEST_TMP_DIR / 'file-job.lock')
+        monkeypatch.setattr(carton_file_jobs, 'LOCK_ROOT', test_molding_sample_api.TEST_TMP_DIR)
         _, target = setup(client)
         from app.db import SessionLocal, engine
         from app.models.carton_procurement import CartonImportBatch

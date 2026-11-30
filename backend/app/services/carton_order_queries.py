@@ -76,14 +76,10 @@ def follow_up_count(db, user, factory, *, responsibility_scope, customer, search
     """Count the dashboard's ledger filter without expanding any order details."""
     special.access(db, user, factory)
     statuses = ORDER_STATUS_GROUPS["FOLLOW_UP"]
-    total = 0
-    if special.allowed(user, factory, "read"):
-        total, _ = core.list_orders(db, factory, user=user if responsibility_scope == "OWN" else None,
-                                     customer_name=customer, status_filter=statuses, search=search.strip(), limit=0)
-    query = _special_order_query(user, factory, responsibility_scope, customer, statuses)
-    if search.strip():
-        return total + sum(1 for _ in _matching_special_orders(db, query, factory, search, "ALL"))
-    return total + db.scalar(select(func.count()).select_from(query.with_only_columns(SpecialRequest.id).subquery()))
+    total, _ = core.list_orders(db, factory, user=user if responsibility_scope == "OWN" else None,
+        order_kind="ALL", order_reader=user, include_regular=special.allowed(user, factory, "read"),
+        customer_name=customer, status_filter=statuses, search=search.strip(), limit=0)
+    return total
 
 
 def ledger(db, user, factory_id, *, responsibility_scope="OWN", kind="ALL", search="", customer_name="",
@@ -101,21 +97,23 @@ def ledger(db, user, factory_id, *, responsibility_scope="OWN", kind="ALL", sear
         if not due: return 4
         return 0 if due < today else 1 if due == today else 2 if due <= soon else 3
 
-    if special.allowed(user, factory_id, "read") and kind in {"ALL", "PURCHASE"}:
+    if kind != "SUPPLIER_GIFT":
         # SQLAlchemy limit(None) leaves this authorized query untruncated. Only
         # the final combined page is projected into full purchase order outputs.
         _, regular = core.list_orders(db, factory_id, limit=None, offset=0,
+            order_kind={"PURCHASE": "REGULAR"}.get(kind, kind), order_reader=user,
+            include_regular=special.allowed(user, factory_id, "read"),
             user=user if responsibility_scope == "OWN" else None, search=search.strip(), customer_name=customer_name,
             status_filter=statuses, order_from=order_from, order_to=order_to, due_filter=due_filter,
             sort=sort, collaboration_filter=collaboration_filter)
-        rows.extend({"kind": "PURCHASE", "model": row, "date": row.order_date, "due": row.due_date or "", "number": row.order_no,
+        rows.extend({"kind": "PURCHASE" if row.order_kind == "REGULAR" else row.order_kind, "main": True, "model": row, "date": row.order_date, "due": row.due_date or "", "number": row.order_no,
                      "level": due_level(row.status, row.due_date)} for row in regular)
-    if kind != "PURCHASE":
+    if kind != "PURCHASE" and status_filter != "FOLLOW_UP":
         query = _special_order_query(user, factory_id, responsibility_scope, customer_name, statuses, kind, order_from, order_to)
         for row in _matching_special_orders(db, query, factory_id, search, collaboration_filter):
             level = due_level(row.status, row.required_date)
             if due_filter != "ALL" and level != {"OVERDUE": 0, "TODAY": 1, "DUE_SOON": 2, "UPCOMING": 3}[due_filter]: continue
-            rows.append({"kind": row.kind, "model": row, "date": row.created_at[:10], "due": row.required_date,
+            rows.append({"main": False, "kind": row.kind, "model": row, "date": row.created_at[:10], "due": row.required_date,
                          "number": row.request_no, "level": level})
     if sort == "DUE_ASC": rows.sort(key=lambda row: (row["level"], row["due"], row["number"]))
     elif sort == "DUE_DESC":
@@ -123,13 +121,14 @@ def ledger(db, user, factory_id, *, responsibility_scope="OWN", kind="ALL", sear
         rows.sort(key=lambda row: row["due"], reverse=True)
     else: rows.sort(key=lambda row: (row["date"], row["number"]), reverse=True)
     page = rows[offset:] if limit is None else rows[offset:offset + limit]
-    projected = {row.order_no: row for row in order_page_out(db, [item["model"] for item in page if item["kind"] == "PURCHASE"])}
+    projected = {row.order_no: row for row in order_page_out(db, [item["model"] for item in page if item.get("main")])}
     from app.services.carton_special_marks import associated_files
-    special_ids = {item["model"].id for item in page if item["kind"] != "PURCHASE"}
+    special_ids = {item["model"].id for item in page if not item.get("main")}
     marks = associated_files(db, user, factory_id, request_ids=special_ids) if special_ids else {}
-    return {"items": [{"kind": item["kind"], "order": projected[item["number"]]} if item["kind"] == "PURCHASE"
+    return {"items": [{"kind": item["kind"], "order": projected[item["number"]]} if item.get("main")
                       else {"kind": item["kind"], "special": special.detail(db, user, factory_id, item["model"].id,
                                                                             mark_assets_by_order=marks)} for item in page],
             "total": len(rows), "can_create": special.can_submit(user, factory_id),
             "statistics": {"overdue": sum(item["level"] == 0 for item in rows), "today": sum(item["level"] == 1 for item in rows),
-                           "dueSoon": sum(item["level"] == 2 for item in rows), "pending": sum(item["level"] != 5 for item in rows)}}
+                           "dueSoon": sum(item["level"] == 2 for item in rows), "upcoming": sum(item["level"] == 3 for item in rows),
+                           "pending": sum(item["level"] != 5 for item in rows)}}

@@ -5,7 +5,7 @@ import Responsibilities from '../CartonCustomerResponsibilities.vue'
 import type { CartonCustomerResponsibilities } from '@/api/cartonCustomerResponsibilities'
 import type { AuthMeResponse } from '@/api/auth'
 
-const api = vi.hoisted(() => ({ get: vi.fn(), save: vi.fn(), claim: vi.fn() }))
+const api = vi.hoisted(() => ({ get: vi.fn(), save: vi.fn(), claim: vi.fn(), release: vi.fn() }))
 type Actor = {
   currentUser: { id: string; identity?: Pick<NonNullable<AuthMeResponse['identity']>, 'effective_context_key' | 'employment_epoch' | 'server_now'> }
   authorizationVersion: number
@@ -38,10 +38,48 @@ describe('carton customer responsibilities', () => {
     expect(api.save).toHaveBeenCalledWith('huaxing', 'customer', ['one', 'two'], 4, '客户订单交接安排', expect.any(AbortSignal), undefined)
     expect(wrapper.emitted('changed')).toHaveLength(1); wrapper.unmount()
   })
+  it('saves an assignment without a reason', async () => {
+    const wrapper = mount(Responsibilities, { props: { factoryId: 'huaxing' } }); await flushPromises()
+    await wrapper.get('[aria-label="分配客户 迪奇"]').trigger('click')
+    expect(wrapper.get('textarea').element.required).toBe(false)
+    await wrapper.findAll('input[type=checkbox]')[1]!.setValue(true)
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(api.save).toHaveBeenCalledWith('huaxing', 'customer', ['one', 'two'], 4, '', expect.any(AbortSignal), undefined)
+    wrapper.unmount()
+  })
+  it('confirms or cancels an owner release without colleagues and only sends it once', async () => {
+    api.get.mockResolvedValue({ ...scope, customers: [{ ...scope.customers[0], owner: scope.users[0], can_release: true }] })
+    api.release.mockResolvedValue({ ...scope, customers: [{ ...scope.customers[0], owner: null, users: [], can_claim: true, can_release: false }] })
+    const wrapper = mount(Responsibilities, { props: { factoryId: 'huaxing' } }); await flushPromises()
+    const release = wrapper.get('[aria-label="退出负责 迪奇"]')
+    await release.trigger('click')
+    expect(wrapper.text()).toContain('退出后客户恢复未认领')
+    await wrapper.findAll('button').find(b => b.text() === '取消')!.trigger('click')
+    expect(api.release).not.toHaveBeenCalled()
+    await release.trigger('click')
+    await wrapper.findAll('button').find(b => b.text() === '确认退出')!.trigger('click'); await flushPromises()
+    expect(api.release).toHaveBeenCalledExactlyOnceWith('huaxing', 'customer', 4, expect.any(AbortSignal))
+    expect(wrapper.find('[aria-label="认领客户 迪奇"]').exists()).toBe(true)
+    expect(wrapper.emitted('changed')).toHaveLength(1)
+    wrapper.unmount()
+  })
+  it('explains why the owner cannot leave active colleagues', async () => {
+    api.get.mockResolvedValue({ ...scope, customers: [{ ...scope.customers[0], owner: scope.users[0], users: scope.users, can_release: true }] })
+    const wrapper = mount(Responsibilities, { props: { factoryId: 'huaxing' } }); await flushPromises()
+    expect(wrapper.get<HTMLButtonElement>('[aria-label="退出负责 迪奇"]').element.disabled).toBe(true)
+    expect(wrapper.text()).toContain('仍有协作人员')
+    expect(wrapper.text()).toContain('协作人员：乙')
+    expect(api.release).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('claims only an open customer and uses the displayed version', async () => {
     api.get.mockResolvedValue({ ...scope, unrestricted: false, customers: [{ ...scope.customers[0], users: [], owner: null, can_claim: true, can_manage: false }] })
     api.claim.mockResolvedValue(scope)
     const wrapper = mount(Responsibilities, { props: { factoryId: 'huaxing' } }); await flushPromises()
+    expect(wrapper.text()).toContain('暂无已认领客户')
+    expect(wrapper.find('[aria-label="认领客户 迪奇"]').exists()).toBe(false)
+    await wrapper.get('button[aria-expanded="false"]').trigger('click')
+    expect(wrapper.get('[aria-label="搜索责任客户"]').exists()).toBe(true)
     expect(wrapper.find('[aria-label="分配客户 迪奇"]').exists()).toBe(false)
     await wrapper.get('[aria-label="认领客户 迪奇"]').trigger('click'); await flushPromises()
     expect(api.claim).toHaveBeenCalledWith('huaxing', 'customer', 4, expect.any(AbortSignal))
@@ -55,6 +93,25 @@ describe('carton customer responsibilities', () => {
     expect(wrapper.find('[aria-label="客户负责人"]').exists()).toBe(false)
     wrapper.unmount()
   })
+  it('evaluates the new factory independently of manual folding and opens a read error', async () => {
+    const wrapper = mount(Responsibilities, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      await wrapper.get('button[aria-expanded="true"]').trigger('click')
+      expect(wrapper.find('[aria-label="分配客户 迪奇"]').exists()).toBe(false)
+      await wrapper.setProps({ factoryId: 'huakang-a' })
+      await flushPromises()
+      expect(wrapper.get('button[aria-expanded="true"]').text()).toBe('收起')
+      expect(wrapper.get('[aria-label="分配客户 迪奇"]').exists()).toBe(true)
+
+      api.get.mockRejectedValueOnce(new Error('读取失败'))
+      await wrapper.setProps({ factoryId: 'huakang-b' })
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toContain('读取失败')
+      await wrapper.get('button[aria-expanded="true"]').trigger('click')
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
   it('clears the previous factory and rejects a late response', async () => {
     let finish!: (result: CartonCustomerResponsibilities) => void
     api.get.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
@@ -62,7 +119,7 @@ describe('carton customer responsibilities', () => {
     const wrapper = mount(Responsibilities, { props: { factoryId: 'huaxing' } })
     await wrapper.setProps({ factoryId: 'huakang-b' }); await flushPromises()
     finish(scope); await flushPromises()
-    expect(wrapper.text()).not.toContain('迪奇'); expect(wrapper.text()).toContain('未设置责任范围')
+    expect(wrapper.text()).not.toContain('迪奇'); expect(wrapper.text()).toContain('暂无已认领客户')
     expect(wrapper.find('form').exists()).toBe(false); wrapper.unmount()
   })
   it('clears management controls on a rejected authorization refresh', async () => {

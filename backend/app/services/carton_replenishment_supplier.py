@@ -22,6 +22,9 @@ def validate_issue(db, order, issue_id, *, allow_dispute=False):
     issue = db.get(CartonPurchaseOrderIssue, issue_id)
     if not issue or issue.factory_id != order.factory_id or issue.order_id != order.id or not json.loads(issue.snapshot_json).get("replenishment"):
         raise HTTPException(409, "补单版本不属于当前订单，请刷新核对")
+    from app.services.carton_replenishment import cancelled_issue_ids
+    if db.scalar(cancelled_issue_ids(order.factory_id).where(CartonAuditEvent.entity_id == issue_id)):
+        raise HTTPException(409, "该补单已撤销并停供")
     if order.deleted_at or order.status not in {"PENDING_SUPPLIER", "PARTIALLY_RECEIVED"}:
         raise HTTPException(409, "原订单已结束或删除，不能执行补单")
     from app.services.carton_supplier_changes import response_state
@@ -66,6 +69,8 @@ def sources(db, order, *, projection=None):
                 key = (links[paper.id]["replenishment_issue_id"], paper.order_line_id)
                 posted[key] = posted.get(key, Decimal(0)) + paper.effective_quantity
     result = []
+    from app.services.carton_replenishment import cancelled_issue_ids
+    cancelled = set(db.scalars(cancelled_issue_ids(order.factory_id)))
     issues = projection["issues"] if projection is not None else list(core._purchase_order_issues(db, order.id))
     states = projection["replacement_states"] if projection is not None else response_states(db, order.factory_id, "REPLENISHMENT", [issue.id for issue in issues
         if core._purchase_order_snapshot(issue).get("replenishment")])
@@ -87,7 +92,7 @@ def sources(db, order, *, projection=None):
                 "received_quantity": str(posted.get((issue.id, line["id"]), Decimal(0))), "in_transit_quantity": str(shipping),
                 "accepted": bool(promise) and not disputed, "commitment_revision": promise.get("revision", 0), "promised_date": promise.get("promised_date", ""),
                 "shipping_blocked_reason": "印刷拆单待回应，原单暂停执行" if print_hold else "供应商有异议，请在变更待办重新确认" if disputed else "", "responsibility": replacement["responsibility"]})
-        result.append({"issue_id": issue.id, "document_no": issue.document_no, "responsibility": replacement["responsibility"],
+        result.append({"cancelled": issue.id in cancelled, "issue_id": issue.id, "document_no": issue.document_no, "responsibility": replacement["responsibility"],
             "planned_date": snapshot.get("after_due_date", ""), "lines": papers})
     return result
 

@@ -872,8 +872,10 @@ def test_state_changes_unissued_versions_and_permission_revocation(monkeypatch):
 def test_replacement_sources_cannot_be_misclassified_as_ordinary_supplier_delivery(monkeypatch):
     with make_client(monkeypatch) as client:
         raw=setup_portal(client);order=accept_all(client)
-        import app.services.carton_supplier_portal as portal
-        monkeypatch.setattr(portal,"blocked_replacement_lines",lambda db,factory,ids:{order["lines"][0]["id"]})
+        from app.services import carton_replenishment_receipts as receipts
+        held_line = order["lines"][0]["id"]
+        monkeypatch.setattr(receipts, "legacy_review_lines",
+            lambda db, factory, ids: {held_line}.intersection(ids) if factory == "huaxing" else set())
         result=client.get(BASE+"/workspace",params={"factory_id":"huaxing"}).json()["orders"][0]
         assert "补单" in result["lines"][0]["shipping_blocked_reason"]
         response=client.post(BASE+"/shipments",json=ship_payload(order))
@@ -945,17 +947,24 @@ def test_attachment_formats_version_scope_and_download(monkeypatch):
         url=BASE+f"/internal/orders/{raw['id']}/attachments"
         assert client.post(url,data={"factory_id":"huaxing"},files={"file":("drawing.pdf",content)}).status_code == 403
         login_as(client,"admin")
-        for filename,data in (("evil.html",b"<html>"),("fake.pdf",b"not pdf"),("../x.pdf",content),("fake.docx",b"not office"),("huge.pdf",b"x"*(10*1024*1024+1))):
-            response=client.post(url,data={"factory_id":"huaxing"},files={"file":(filename,data)})
-            assert response.status_code == 422,(filename,response.text)
-        result=client.post(url,data={"factory_id":"huaxing"},files={"file":("drawing.pdf",content)})
-        assert result.status_code == 201,result.text
-        attachment=result.json();assert attachment["version"] == 1
-        assert client.post(url,data={"factory_id":"huaxing"},files={"file":("drawing.pdf",content)}).json()["id"] == attachment["id"]
-        writer.add_blank_page(width=100,height=100);next_buffer=BytesIO();writer.write(next_buffer)
-        next_version=client.post(url,data={"factory_id":"huaxing"},files={"file":("drawing.pdf",next_buffer.getvalue())})
-        assert next_version.status_code == 201 and next_version.json()["version"] == 2
-        assert next_version.json()["sha256"] != attachment["sha256"]
+        assert client.post(url,data={"factory_id":"huaxing"},files={"file":("drawing.pdf",content)}).status_code == 409
+        from app.db import SessionLocal
+        from app.models.carton_supplier_portal import SupplierAttachment
+        import hashlib
+        with SessionLocal() as db:
+            for version in (1, 2):
+                original = content if version == 1 else content + b'\n'
+                db.add(SupplierAttachment(id=f"history-{version}", factory_id="huaxing", order_id=raw['id'],
+                    filename="drawing.pdf", content=original, media_type="application/pdf", version=version,
+                    size=len(original), sha256=hashlib.sha256(original).hexdigest(), created_by="user-admin",
+                    created_at="2026-09-21"))
+            db.commit()
+        attachment = {"id": "history-1"}
+        import json
+        ctx = json.dumps(dict(source='MAIN', kind='REGULAR', id=raw['id']))
+        listing = client.get('/api/carton-mark/assets/quick', params=dict(factory_id='huaxing', context=ctx))
+        assert listing.status_code == 200, listing.text
+        assert [(row['filename'], row['version']) for row in listing.json()['attachments']] == [('drawing.pdf', 2), ('drawing.pdf', 1)]
         supplier_login(client)
         download=client.get(BASE+f"/attachments/{attachment['id']}",params={"factory_id":"huaxing"})
         assert download.status_code == 200 and download.content == content

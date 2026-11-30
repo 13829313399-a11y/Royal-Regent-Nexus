@@ -21,6 +21,6 @@ class OrderDivisionCreate(BaseModel):
     factory_id: str = Field(min_length=1, max_length=64)
     request_id: str = Field(min_length=8, max_length=96)
     expected_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
     legacy_splits: dict[str, int] = Field(default_factory=dict, max_length=20)
     targets: list[DivisionTarget] = Field(min_length=1, max_length=20)

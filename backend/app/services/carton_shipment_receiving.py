@@ -4,6 +4,7 @@ The shipment's receipt_id remains a compatibility/current-correction pointer.
 All receipt ownership, quantities and accounting use the complete batch history.
 """
 import json
+from collections import defaultdict
 from decimal import Decimal
 from sqlalchemy import select
 from app.models.carton_procurement import CartonAuditEvent, CartonReceipt
@@ -14,15 +15,29 @@ EVENTS = {"SUPPLIER_SHIPMENT_RECEIVED", "SUPPLIER_SHIPMENT_NOT_RECEIVED",
 QUANTITIES = ("received_quantity", "damaged_quantity", "rejected_quantity", "unusable_quantity")
 
 
-def batches(db, shipment, *, period=None):
-    from app.services.carton_delivery_reopening import totals
-    reopened = totals(db, shipment.factory_id, "supplier_shipment", [shipment.id])
-    events = db.scalars(select(CartonAuditEvent).where(
-        CartonAuditEvent.factory_id == shipment.factory_id,
-        CartonAuditEvent.entity_type == "supplier_shipment",
-        CartonAuditEvent.entity_id == shipment.id,
-        CartonAuditEvent.event_type.in_(EVENTS | {"SUPPLIER_SHIPMENT_NON_ARRIVAL_REOPENED"}))
-        .order_by(CartonAuditEvent.sequence)).all()
+def read_batch_inputs(db, factory, shipment_ids):
+    from app.services import carton_delivery_reopening as reopening
+    from app.services.carton_supplier_read_inputs import batches as chunks
+
+    history, reopened = defaultdict(list), defaultdict(list)
+    for identifiers in chunks(shipment_ids):
+        for event in reopening.events(db, factory, "supplier_shipment", identifiers):
+            reopened[event.entity_id].append(event)
+        for event in db.scalars(select(CartonAuditEvent).where(
+            CartonAuditEvent.factory_id == factory,
+            CartonAuditEvent.entity_type == "supplier_shipment",
+            CartonAuditEvent.entity_id.in_(identifiers),
+            CartonAuditEvent.event_type.in_(EVENTS | {"SUPPLIER_SHIPMENT_NON_ARRIVAL_REOPENED"}))
+            .order_by(CartonAuditEvent.sequence)):
+            history[event.entity_id].append(event)
+    return {identifier: (reopening.allocation_totals(reopened[identifier]), history[identifier])
+            for identifier in shipment_ids}
+
+
+def batches(db, shipment, *, period=None, inputs=None):
+    if inputs is None:
+        inputs = read_batch_inputs(db, shipment.factory_id, [shipment.id])[shipment.id]
+    reopened, events = inputs
     result = []
     for event in events:
         detail = json.loads(event.detail_json)

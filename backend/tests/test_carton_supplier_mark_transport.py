@@ -35,15 +35,20 @@ def test_stored_pair_and_mixed_originals_parse_multipart_instead_of_json(monkeyp
         assert checked.status_code == 201, checked.text
         assert checked.json()["order_id"] == order["id"] and checked.json()["excel_asset_id"] == payload["excel_asset_id"]
         assert checked.json()["qc_ready"]
-        upload = client.post(base + "/assets/upload", files=[("factory_id", (None, "huaxing")),
-            ("order_id", (None, order["id"])), ("issue_id", (None, payload["issue_id"])),
-            ("files", (order["contract_no"] + ".xlsx", excel, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
-            ("files", (order["contract_no"] + ".pdf", pdf, "application/pdf")),
-            ("files", ("camera.png", photo_bytes(), "image/png"))])
-        assert upload.request.headers["content-type"].startswith("multipart/form-data; boundary=")
-        assert upload.status_code == 201, upload.text
-        assert [row["status"] for row in upload.json()] == ["duplicate", "duplicate", "created"]
-        assert all(row["asset"]["orders"][0]["id"] == order["id"] for row in upload.json())
+        upload_context = [("factory_id", (None, "huaxing")),
+            ("order_id", (None, order["id"])), ("issue_id", (None, payload["issue_id"]))]
+        originals = [
+            (order["contract_no"] + ".xlsx", excel, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            (order["contract_no"] + ".pdf", pdf, "application/pdf"),
+            ("camera.png", photo_bytes(), "image/png"),
+        ]
+        for original, expected in zip(originals, ("duplicate", "duplicate", "created"), strict=True):
+            upload = client.post(base + "/assets/upload", files=[*upload_context, ("files", original)])
+            assert upload.request.headers["content-type"].startswith("multipart/form-data; boundary=")
+            assert upload.status_code == 201, upload.text
+            [row] = upload.json()
+            assert row["status"] == expected
+            assert row["asset"]["orders"][0]["id"] == order["id"]
 
 
 def test_session_revoked_during_recognition_cannot_persist_supplier_originals(monkeypatch):

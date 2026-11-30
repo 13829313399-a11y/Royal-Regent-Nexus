@@ -425,7 +425,8 @@ def test_grouped_order_calculation_and_factory_scope(monkeypatch):
         assert len(order["lines"]) == 2
         assert order["lines"][0]["packaging_type"] == "外箱"
         assert order["lines"][0]["paper_quality"] == "A33+B"
-        assert order["lines"][0]["specification"] == "31.5 × 11.125 × 11.25"
+        assert order["lines"][0]["specification"] == "31.5*11.125*11.25"
+        assert order["lines"][1]["specification"] == "30.75 × 10.5"
         assert Decimal(order["lines"][0]["required_quantity"]) == Decimal("30.0000")
         assert Decimal(order["lines"][1]["required_quantity"]) == Decimal("3600.0000")
 
@@ -516,29 +517,29 @@ def test_supplier_submission_transition_is_audited_and_required_before_receipt(m
         )
         assert allowed_append.status_code == 200, allowed_append.text
         submitted = allowed_append.json()
-        blocked_cancel = client.post(
-            f"/api/carton-procurement/orders/{order['order_no']}/cancel",
-            json={
-                "factory_id": "huaxing",
-                "expected_revision": submitted["revision"],
-                "reason": "确认锁定后尝试取消订单",
-            },
-        )
-        assert blocked_cancel.status_code == 409
-        assert "不能取消" in blocked_cancel.json()["detail"]
         blocked_return = client.post(
             f"/api/carton-procurement/orders/{order['order_no']}/return",
             json={
                 "factory_id": "huaxing",
                 "expected_revision": submitted["revision"],
-                "reason": "提交未入库时尝试绕过取消锁定",
+                "reason": "尚未收料时尝试退单",
             },
         )
         assert blocked_return.status_code == 409
-        assert "已确认锁定但未入库的订单不可取消" in blocked_return.json()["detail"]
+        assert "尚未收料" in blocked_return.json()["detail"]
 
         receipt = _create_receipt(client, submitted)
         assert receipt["status"] == "PENDING_CONFIRMATION"
+        blocked_cancel = client.post(
+            f"/api/carton-procurement/orders/{order['order_no']}/cancel",
+            json={
+                "factory_id": "huaxing",
+                "expected_revision": submitted["revision"],
+                "reason": "尝试取消已有待确认收料的订单",
+            },
+        )
+        assert blocked_cancel.status_code == 409, blocked_cancel.text
+        assert "已有收料或库存流水" in blocked_cancel.json()["detail"]
         database_path = os.environ["DATABASE_URL"].removeprefix("sqlite:///")
         with sqlite3.connect(database_path) as connection:
             connection.execute(
@@ -1036,6 +1037,7 @@ def test_completed_order_append_locks_exact_completed_product_baseline(monkeypat
                 "factory_id": "huaxing",
                 "expected_revision": appended["revision"],
                 "reduction_quantity": "1000",
+                "reason": "客人退单",
             },
         )
         assert reduced_response.status_code == 200, reduced_response.text
@@ -1051,7 +1053,7 @@ def test_completed_order_append_locks_exact_completed_product_baseline(monkeypat
         events = audit_response.json()["items"]
         append_event = next(item for item in events if item["event_type"] == "ORDER_APPENDED")
         reduce_event = next(item for item in events if item["event_type"] == "ORDER_REDUCED")
-        assert append_event["detail"]["reason"] == "客人追加订单"
+        assert append_event["detail"]["reason"] == ""
         assert reduce_event["detail"]["reason"] == "客人退单"
 
 
@@ -1704,15 +1706,39 @@ def test_receipt_confirmation_is_human_gated_idempotent_and_creates_inventory(mo
         assert Decimal(refreshed_order["lines"][0]["remaining_quantity"]) == Decimal("21.0000")
 
 
+def _seed_legacy_ad_hoc_draft(order, body):
+    from uuid import uuid4
+
+    from app.db import SessionLocal
+    from app.models.carton_procurement import CartonReceipt, CartonReceiptLine, CartonSupplier
+    from app.services.carton_procurement import now_text
+
+    receipt_id = f"LEGACY-{uuid4().hex}"
+    timestamp = now_text()
+    with SessionLocal.begin() as db:
+        supplier = db.get(CartonSupplier, order["supplier_id"])
+        db.add(CartonReceipt(id=receipt_id, receipt_no=receipt_id, factory_id=body["factory_id"],
+            delivery_note_no=body["delivery_note_no"], delivery_date=body["delivery_date"],
+            supplier_id=supplier.id, supplier_name_snapshot=supplier.supplier_name, note=body.get("note", ""),
+            status="PENDING_CONFIRMATION", created_by="user-warehouse-keeper", created_by_name="历史仓管",
+            created_at=timestamp, updated_at=timestamp))
+        db.flush()
+        for index, paper in enumerate(body["lines"], start=1):
+            effective = Decimal(str(paper["received_quantity"])) - sum(
+                Decimal(str(paper.get(field, 0))) for field in ("damaged_quantity", "rejected_quantity", "unusable_quantity"))
+            db.add(CartonReceiptLine(id=f"{receipt_id}-{index}", receipt_id=receipt_id,
+                factory_id=body["factory_id"], line_no=index, customer_name=order["customer_name"],
+                effective_quantity=effective, **paper))
+    return receipt_id
+
+
 def test_ad_hoc_receipt_requires_human_confirmation_before_inventory_and_month_end(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "warehouse_keeper")
         _freeze_carton_time(monkeypatch)
-        _create_order(client)
+        order = _create_order(client)
 
-        created = client.post(
-            "/api/carton-procurement/receipts",
-            json={
+        body = {
                 "factory_id": "huaxing",
                 "delivery_note_no": "DN-SAMPLE-260805-001",
                 "delivery_date": "2026-08-05",
@@ -1739,10 +1765,14 @@ def test_ad_hoc_receipt_requires_human_confirmation_before_inventory_and_month_e
                         "feedback_note": "非正式打板收料",
                     }
                 ],
-            },
-        )
-        assert created.status_code == 201, created.text
-        receipt = created.json()
+        }
+        rejected = client.post("/api/carton-procurement/receipts", json=body)
+        assert rejected.status_code == 422 and "无来源到货" in rejected.text
+        # A draft saved before the cutover retains its normal confirmation path.
+        receipt_id = _seed_legacy_ad_hoc_draft(order, body)
+        draft = client.get(f"/api/carton-procurement/receipts/{receipt_id}", params={"factory_id": "huaxing"})
+        assert draft.status_code == 200, draft.text
+        receipt = draft.json()
         assert receipt["status"] == "PENDING_CONFIRMATION"
         assert receipt["lines"][0]["source_type"] == "AD_HOC"
         assert receipt["lines"][0]["order_line_id"] is None
@@ -2207,7 +2237,7 @@ def test_delivery_heic_photo_uses_quality_and_specification_to_select_order_line
         assert row["order_line_id"] == order["lines"][0]["id"]
         assert row["packaging_type"] == "外箱"
         assert row["paper_quality"] == "A33+B"
-        assert row["specification"] == "31.5 × 11.125 × 11.25"
+        assert row["specification"] == "31.5*11.125*11.25"
         assert "物料身份核实" in row["match_basis"]
         assert row["source_material"]["paper_quality"] == "A33+B"
         assert row["source_material"]["specification"] == "31.5 × 11.125 × 11.25 in"
@@ -2602,6 +2632,8 @@ def test_history_inventory_import_is_idempotent_and_supports_standalone_stock(mo
         login_as(client, "warehouse_keeper")
         _freeze_carton_time(monkeypatch)
         order = _create_order(client)
+        order_line_id = order["lines"][0]["id"]
+        assert order["lines"][0]["specification"] == "31.5*11.125*11.25"
         content = _history_inventory_workbook_bytes(
             [
                 [
@@ -2622,6 +2654,16 @@ def test_history_inventory_import_is_idempotent_and_supports_standalone_stock(mo
                     "STOCKTAKE-20250805",
                     "系统上线前盘点",
                     None,
+                ],
+                [
+                    "HSTOCK-2025-003", "Dickie", order["order_no"], order["contract_no"], order["item_no"],
+                    "外箱", "A33+B", "31.5 11.125 11.25 in", "个", 7, 3.46, "CNY",
+                    "纸箱仓 A-01", "2025-08-05", "STOCKTAKE-SPACE", "", None,
+                ],
+                [
+                    "HSTOCK-2025-004", "Dickie", order["order_no"], order["contract_no"], order["item_no"],
+                    "外箱", "A33+B", "31.5 × 11.125 × 11.25 cm", "个", 5, 3.46, "CNY",
+                    "纸箱仓 A-01", "2025-08-05", "STOCKTAKE-OTHER-UNIT", "", None,
                 ],
                 [
                     "HSTOCK-2025-002",
@@ -2651,21 +2693,28 @@ def test_history_inventory_import_is_idempotent_and_supports_standalone_stock(mo
         )
         assert first.status_code == 201, first.text
         result = first.json()
-        assert result["row_count"] == 2
-        assert result["imported_count"] == 2
-        assert result["matched_order_line_count"] == 1
-        assert result["standalone_count"] == 1
-        assert Decimal(result["total_quantity"]) == Decimal("130.0000")
+        assert result["row_count"] == 4
+        assert result["imported_count"] == 4
+        assert result["matched_order_line_count"] == 2
+        assert result["standalone_count"] == 2
+        assert Decimal(result["total_quantity"]) == Decimal("142.0000")
         assert result["duplicate"] is False
 
         movements = client.get(
             "/api/carton-procurement/inventory/movements",
             params={"factory_id": "huaxing"},
         ).json()
-        assert movements["total"] == 2
+        assert movements["total"] == 4
         assert {item["source_type"] for item in movements["items"]} == {"HISTORY_INVENTORY"}
         assert {item["movement_type"] for item in movements["items"]} == {"ADJUSTMENT"}
-        assert sum(item["order_line_id"] is None for item in movements["items"]) == 1
+        by_document = {item["document_no"]: item for item in movements["items"] if item["order_line_id"]}
+        assert {document: item["order_line_id"] for document, item in by_document.items()} == {
+            "STOCKTAKE-20250805": order_line_id,
+            "STOCKTAKE-SPACE": order_line_id,
+        }
+        assert by_document["STOCKTAKE-SPACE"]["specification"] == "31.5 11.125 11.25 in"
+        other_unit = next(item for item in movements["items"] if item["document_no"] == "STOCKTAKE-OTHER-UNIT")
+        assert other_unit["order_line_id"] is None
 
         duplicate = client.post(
             "/api/carton-procurement/inventory/history-imports",
@@ -2675,11 +2724,11 @@ def test_history_inventory_import_is_idempotent_and_supports_standalone_stock(mo
         assert duplicate.status_code == 201, duplicate.text
         assert duplicate.json()["duplicate"] is True
         assert duplicate.json()["imported_count"] == 0
-        assert duplicate.json()["skipped_count"] == 2
+        assert duplicate.json()["skipped_count"] == 4
         assert client.get(
             "/api/carton-procurement/inventory/movements",
             params={"factory_id": "huaxing"},
-        ).json()["total"] == 2
+        ).json()["total"] == 4
 
         invalid = _history_inventory_workbook_bytes(
             [["BAD-1", "Dickie", "", "", "203302044", "外箱", "A33+B", "31 × 11 × 11", "个", 0, 1, "CNY", "A-01", "2025-08-05", "", "", None]]

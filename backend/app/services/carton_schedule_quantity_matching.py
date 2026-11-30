@@ -148,7 +148,7 @@ def read_matches(db, factory, incoming_rows=None):
     from app.services.carton_print_split import records, HELD
     fields = ("id", "factory_id", "customer_code", "contract_no", "item_no", "customer_po", "status", "quantity_basis", "product_order_quantity")
     orders = [dict(row) for row in db.execute(select(*(getattr(CartonOrder, key) for key in fields)).where(
-        CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED")).mappings()]
+        CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED")).mappings()]
     eligible = {order["id"] for order in orders if not normalized(order.get("customer_po")) and order.get("quantity_basis") == "CALCULATED"}
     if not eligible:
         return {}
@@ -191,7 +191,7 @@ def read_matches(db, factory, incoming_rows=None):
         row["has_split"] = (*scope(row, source=True), effective_po(row)) in split_scopes
     lines = defaultdict(list)
     for line in db.scalars(select(CartonOrderLine).join(CartonOrder, CartonOrder.id == CartonOrderLine.order_id).where(
-            CartonOrderLine.factory_id == factory, CartonOrder.factory_id == factory,
+            CartonOrderLine.factory_id == factory, CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory,
             CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED",
             CartonOrder.quantity_basis == "CALCULATED", CartonOrderLine.order_id.in_(eligible))):
         if line.order_id not in eligible:
@@ -211,7 +211,7 @@ def refresh_snapshot_matches(db, result, *, matches=None):
         return result
     matches = read_matches(db, result.factory_id) if matches is None else matches
     proofs = [(identifier, proof) for identifier, values in matches.items() for proof in values]
-    orders = {order.id: order for order in db.scalars(select(CartonOrder).where(CartonOrder.factory_id == result.factory_id,
+    orders = {order.id: order for order in db.scalars(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == result.factory_id,
         CartonOrder.status != "CANCELLED", CartonOrder.deleted_at.is_(None)))}
     by_scope = defaultdict(list)
     for order in orders.values():

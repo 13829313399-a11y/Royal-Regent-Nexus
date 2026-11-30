@@ -15,8 +15,12 @@ def events(db, factory, entity_type, identifiers):
 
 
 def totals(db, factory, entity_type, identifiers):
+    return allocation_totals(events(db, factory, entity_type, identifiers))
+
+
+def allocation_totals(records):
     result = {}
-    for event in events(db, factory, entity_type, identifiers):
+    for event in records:
         for item in json.loads(event.detail_json)["allocations"]:
             key = (item["closure_event_id"], item["shipment_line_id"])
             result[key] = result.get(key, Decimal(0)) + Decimal(item["quantity"])
@@ -53,6 +57,8 @@ def record(db, user, shipment, entity_type, allocations, reason, revision):
 
 
 def formal(db, user, shipment, command, reason):
+    from app.services.carton_source_links import ensure_native_shipment_writable
+    ensure_native_shipment_writable(db, shipment)
     from app.services import carton_supplier_portal as portal, carton_shipment_receiving as receiving
     from app.services import carton_replenishment_supplier as replacement
     from app.services.carton_material_correction import guard_lines
@@ -153,6 +159,8 @@ def legacy_non_arrival(db, user, shipment, payload):
     portal.ensure_shipment_customers(db, user, shipment)
     digest, saved = service.replay(db, user, payload, "LEGACY_REOPEN_SHORTFALL", shipment.id)
     if saved: return saved
+    from app.services.carton_source_links import ensure_native_shipment_writable
+    ensure_native_shipment_writable(db, shipment)
     if shipment.status != "NOT_RECEIVED" or shipment.receipt_id:
         raise HTTPException(409, "此入口仅更正整张零到货记录；部分实收请在原统一送货单逐纸品重开")
     papers, unmatched = portal._shipment_sources(db, shipment)

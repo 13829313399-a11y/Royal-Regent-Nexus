@@ -52,11 +52,19 @@ def locations(db, factory):
         CartonLocation.factory_id == factory).order_by(CartonLocation.warehouse, CartonLocation.bin_code))]
 
 
-def get_location(db, factory, identifier):
-    row = db.get(CartonLocation, identifier)
+def get_location(db, factory, identifier, *, loaded=None):
+    row = db.get(CartonLocation, identifier) if loaded is None else loaded.get(identifier)
     if not row or row.factory_id != factory:
         raise HTTPException(422, "仓位不存在或不属于当前工厂")
     return row
+
+
+def selected_locations(db, factory, identifiers):
+    identifiers = set(identifiers)
+    if not identifiers:
+        return {}
+    return {row.id: row for row in db.scalars(select(CartonLocation).where(
+        CartonLocation.factory_id == factory, CartonLocation.id.in_(identifiers)))}
 
 
 def create_location(db, factory, warehouse, bin_code):
@@ -101,10 +109,10 @@ def state(db, factory):
 def seed_unallocated(db, factory):
     """Compatibility for fixture/legacy rows: never infer physical location from old text."""
     db.flush()
-    allocated = set(db.scalars(select(CartonPositionEntry.movement_id).where(
-        CartonPositionEntry.factory_id == factory, CartonPositionEntry.movement_id.is_not(None))))
-    missing = [row for row in db.scalars(select(CartonInventoryMovement).where(
-        CartonInventoryMovement.factory_id == factory)) if row.id not in allocated]
+    allocated = select(CartonPositionEntry.id).where(CartonPositionEntry.factory_id == factory,
+        CartonPositionEntry.movement_id == CartonInventoryMovement.id).exists()
+    missing = list(db.scalars(select(CartonInventoryMovement).where(
+        CartonInventoryMovement.factory_id == factory, ~allocated)))
     if missing:
         location = unknown_location(db, factory)
         for row in missing:
@@ -114,12 +122,12 @@ def seed_unallocated(db, factory):
         db.flush()
 
 
-def validate_allocations(db, factory, allocations, effective):
+def validate_allocations(db, factory, allocations, effective, *, locations=None):
     seen, result = set(), []
     for item in allocations:
         identifier = item["location_id"]
         amount = Decimal(str(item["quantity"]))
-        location = get_location(db, factory, identifier)
+        location = get_location(db, factory, identifier, loaded=locations)
         if location.status != "ACTIVE":
             raise HTTPException(422, "该仓位已停用，请选择有效入库仓位")
         if identifier in seen or amount <= 0 or amount != amount.quantize(Decimal("0.0001")):
@@ -137,6 +145,27 @@ def post(db, movement, *, allocations=None, location_id="", legacy_location="", 
     # A new identity must not make an existing legacy transfer ambiguous.
     # Validate its aliases before adding either ledger entry to this transaction.
     _position_snapshot(db, movement.factory_id, prospective=[movement])
+    _post_position(db, movement, allocations=allocations, location_id=location_id,
+                   legacy_location=legacy_location, reverse=reverse)
+
+
+def post_receipts(db, factory, entries):
+    if not entries:
+        return
+    movements = [movement for movement, _, _ in entries]
+    if any(row.factory_id != factory or row.movement_type != "INBOUND" or row.quantity <= 0 for row in movements):
+        raise ValueError("Receipt positions require positive receipts from one factory")
+    seed_unallocated(db, factory)
+    totals = defaultdict(Decimal)
+    for part, _, _, key in _position_snapshot(db, factory, prospective=movements):
+        totals[position_key(key, part.location_id)] += part.quantity
+    locations = selected_locations(db, factory, (part["location_id"] for _, parts, _ in entries for part in (parts or [])))
+    for movement, allocations, legacy_location in entries:
+        _post_position(db, movement, allocations=allocations, legacy_location=legacy_location, totals=totals,
+                       locations=locations if allocations else None)
+
+
+def _post_position(db, movement, *, allocations=None, location_id="", legacy_location="", reverse=None, totals=None, locations=None):
     key = inventory_key(movement)
     if reverse is not None:
         parts = list(db.scalars(select(CartonPositionEntry).where(
@@ -147,7 +176,8 @@ def post(db, movement, *, allocations=None, location_id="", legacy_location="", 
         allocations = [{"location_id": a["location_id"], "quantity": str(a["quantity"])} for a in allocations]
     else:
         if not location_id:
-            totals, _, _ = state(db, movement.factory_id)
+            if totals is None:
+                totals, _, _ = state(db, movement.factory_id)
             candidates = [json.loads(k)[1] for k, q in totals.items() if json.loads(k)[0] == key and q > 0]
             if (movement.quantity < 0 or movement.movement_type == "ADJUSTMENT") and len(candidates) > 1:
                 raise HTTPException(422, "该库存分布在多个仓位，请选择实际操作仓位")
@@ -163,10 +193,11 @@ def post(db, movement, *, allocations=None, location_id="", legacy_location="", 
         allocations = [{"location_id": location_id, "quantity": str(movement.quantity)}]
     if sum((Decimal(a["quantity"]) for a in allocations), Decimal(0)) != movement.quantity:
         raise HTTPException(409, "仓位分账数量与库存流水不一致")
-    totals, _, _ = state(db, movement.factory_id)
+    if totals is None:
+        totals, _, _ = state(db, movement.factory_id)
     labels, seen = [], set()
     for part in allocations:
-        loc = get_location(db, movement.factory_id, part["location_id"])
+        loc = get_location(db, movement.factory_id, part["location_id"], loaded=locations)
         amount = Decimal(part["quantity"])
         if amount > 0 and reverse is None and loc.status != "ACTIVE":
             raise HTTPException(422, "该仓位已停用，不能新增入库")
@@ -185,6 +216,7 @@ def post(db, movement, *, allocations=None, location_id="", legacy_location="", 
         db.add(CartonPositionEntry(factory_id=movement.factory_id, inventory_key=key,
             location_id=part["location_id"], movement_id=movement.id,
             transfer_id="", quantity=Decimal(part["quantity"]), occurred_at=movement.occurred_at))
+        totals[position_key(key, part["location_id"])] += Decimal(part["quantity"])
     db.flush()
 
 

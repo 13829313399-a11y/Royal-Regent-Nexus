@@ -9,7 +9,7 @@ describe('shipment keyword placement', () => {
     expect(w.get('[aria-label="送货单业务类型"]').findAll('option').map(option => option.text())).toEqual(['全部类型', '正单', '样板', '杂单', '历史或无单'])
     await w.get('[aria-label="送货单业务类型"]').setValue('SAMPLE')
     expect(w.props('modelValue').businessKind).toBe('SAMPLE')
-    await w.findAll('button').find(button => button.text() === '清除筛选')!.trigger('click')
+    await w.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
     expect(w.emitted('update:modelValue')?.[0]).toEqual([emptyShipmentFilters()])
     w.unmount()
   })
@@ -20,11 +20,16 @@ describe('shipment keyword placement', () => {
     w.unmount()
   })
 
-  it('hides the local field for a header-controlled model and clears its keyword while preserving sorting', async () => {
+  it('hides the local field for a header-controlled model and clears its keyword and restores the default date basis and sort', async () => {
     const w = mount(Component, { props: { rows: [], hideSearch: true, modelValue: { ...emptyShipmentFilters(), search: '合同-1', customer: '客户', sort: 'ASC', dateField: 'ACCEPTANCE' } } })
+    const more = w.get('button[aria-expanded]')
+    expect(more.attributes('aria-expanded')).toBe('false')
+    expect(more.text()).toContain('2 项已设置')
+    await more.trigger('click')
+    expect(more.attributes('aria-expanded')).toBe('true')
     expect(w.find('[aria-label="送货单关键字"]').exists()).toBe(false)
-    await w.findAll('button').find(button => button.text() === '清除筛选')!.trigger('click')
-    expect(w.emitted('update:modelValue')?.[0]).toEqual([{ ...emptyShipmentFilters(), sort: 'ASC', dateField: 'ACCEPTANCE' }])
+    await w.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
+    expect(w.emitted('update:modelValue')?.[0]).toEqual([emptyShipmentFilters()])
     expect(w.emitted('clear')).toHaveLength(1)
     w.unmount()
   })

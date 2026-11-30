@@ -26,7 +26,34 @@ export interface QuickTarget {
   association_locked?: boolean
 }
 export type QuickTargetRef = Pick<QuickTarget, 'kind' | 'id' | 'sheet' | 'row' | 'fingerprint'>
+export interface CartonDocumentContext {
+  source: 'MAIN' | 'ARCHIVE' | 'SCHEDULE'
+  kind: QuickTarget['kind']
+  id: string
+  issue_id?: string
+  sheet?: string
+  row?: number
+  fingerprint?: string
+}
+export function mainDocument(order: { id: string; order_kind?: string; issue_id?: string }): CartonDocumentContext {
+  return { source: 'MAIN', kind: order.order_kind === 'WORKSHOP_MISC' ? 'MISC' : order.order_kind === 'SAMPLE' ? 'SAMPLE' : 'REGULAR',
+    id: order.id, issue_id: order.issue_id }
+}
+export interface HistoricalAttachment { id: string; filename: string; version: number; sha256: string }
+export interface DocumentListing {
+  items: QuickAsset[]
+  total: number
+  attachments?: HistoricalAttachment[]
+  anchor?: QuickTargetRef | null
+  document_label?: string
+  issue_id?: string
+  document_no?: string
+}
+export type SupplierPickerSource = import('./cartonSupplierPortal').SupplierMarkAsset & { factory_id: string }
+export type PickerSource = import('./cartonMark').CartonMarkAsset | SupplierPickerSource
 export interface QuickAsset {
+  linked_document_no?: string
+  picker_source?: PickerSource
   legacy_source?: boolean
   association_blocker?: string
   can_manage_original?: boolean
@@ -60,6 +87,7 @@ export interface QuickAsset {
   warning: string
 }
 export interface QuickUploadBody {
+  order_context?: CartonDocumentContext
   sharing_mode?: QuickAssetAudience
   request_id: string
   owner_department: AssetDepartment
@@ -79,9 +107,9 @@ function scoped(asset: QuickAsset, factory: string) {
 }
 export function createCartonQuickAssetsApi(client = http) {
   return {
-    async list(factory: string, department: AssetDepartment, signal?: AbortSignal) {
-      const { data } = await client.get<{ items: QuickAsset[]; total: number }>(BASE, {
-        params: { factory_id: factory, owner_department: department }, signal,
+    async list(factory: string, department: AssetDepartment, signal?: AbortSignal, context?: CartonDocumentContext, sourcePicker?: boolean) {
+      const { data } = await client.get<DocumentListing>(BASE, {
+        params: { factory_id: factory, owner_department: department, ...(sourcePicker && { source_picker: true }), ...(context && { context: JSON.stringify(context) }) }, signal,
       })
       for (const asset of data.items) {
         scoped(asset, factory)
@@ -92,6 +120,16 @@ export function createCartonQuickAssetsApi(client = http) {
       return (await client.get<{ items: QuickTarget[]; total: number }>(BASE + '/candidates', {
         params: { factory_id: factory, owner_department: department, contract_number: contract, target_scope: scope, asset_id: assetId }, signal,
       })).data.items
+    },
+    async uploadResult(factory: string, body: QuickUploadBody, signal?: AbortSignal) {
+      const { data } = await client.get<QuickAsset>(BASE + '/uploads/' + encodeURIComponent(body.request_id), {
+        params: { factory_id: factory }, timeout: 4000, signal,
+      })
+      scoped(data, factory)
+      if (data.owner_department !== body.owner_department || data.purpose !== 'MATERIAL'
+        || (body.sharing_mode && data.sharing_mode !== body.sharing_mode))
+        throw new Error('保存结果与原文件的提交范围不一致，请核对。')
+      return data
     },
     async upload(factory: string, body: QuickUploadBody, file?: File, signal?: AbortSignal) {
       const form = new FormData()
@@ -141,9 +179,9 @@ export function createCartonQuickAssetsApi(client = http) {
       if (data.id !== asset.id) throw new Error('保存结果与当前资料不一致，请原样重试核实。')
       return data
     },
-    async document(factory: string, identifier: string, supplier: boolean, signal?: AbortSignal) {
+    async document(factory: string, identifier: string, supplier: boolean, signal?: AbortSignal, context?: CartonDocumentContext) {
       return (await client.get<Blob>(BASE + '/' + encodeURIComponent(identifier) + '/document', {
-        params: { factory_id: factory, supplier_view: supplier }, responseType: 'blob', signal,
+        params: { factory_id: factory, supplier_view: supplier, ...(context && { context: JSON.stringify(context) }) }, responseType: 'blob', signal,
       })).data
     },
   }

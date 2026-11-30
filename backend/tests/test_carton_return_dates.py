@@ -253,7 +253,8 @@ def test_all_return_entries_use_actual_month_without_backdating_stock_or_inventi
         assert reverse.status_code == 409 and '有效签收、贷项或退款证据' in reverse.text
 
 
-def test_legacy_return_keeps_fingerprint_and_retry_until_supervisor_verifies_both_open_months(monkeypatch):
+@pytest.mark.parametrize('reason', ['', ' 原退货交接单；  经手人已核实\n按原单记录 '])
+def test_legacy_return_keeps_fingerprint_and_retry_until_supervisor_verifies_both_open_months(monkeypatch, reason):
     from sqlalchemy import select, delete
     with make_client(monkeypatch) as client:
         row = setup(client, monkeypatch)
@@ -298,7 +299,7 @@ def test_legacy_return_keeps_fingerprint_and_retry_until_supervisor_verifies_bot
         assert fresh.status_code == 201, fresh.text
         assert view(client)['documents'][0]['stale'] is False
         verify = dict(factory_id='huaxing', expected_posting_date='2026-10-05', expected_date_basis='RETURN_POSTING',
-                      return_date='2026-09-30', reason='原退货交接单及经手人已核实')
+                      return_date='2026-09-30', reason=reason)
         url = BASE + f'/inventory/movements/{movement_id}/return-date'
         assert client.post(url, json=verify).status_code == 409  # Original month confirmed.
         reopened = action(client, confirmed, 'reopen', reason='补充真实退货交接日期')
@@ -320,6 +321,10 @@ def test_legacy_return_keeps_fingerprint_and_retry_until_supervisor_verifies_bot
         before = ledger(client)
         saved = client.post(url, json=verify)
         assert saved.status_code == 200, saved.text
+        with SessionLocal() as db:
+            event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.entity_id == movement_id,
+                CartonAuditEvent.event_type == EVENT))
+            assert json.loads(event.detail_json)['reason'] == reason
         verified = client.get(detail_url, params={'factory_id': 'huaxing'}).json()
         assert 'VERIFY_DATE' not in verified['allowed_actions']
         assert 'CORRECT_DATE' in verified['allowed_actions']

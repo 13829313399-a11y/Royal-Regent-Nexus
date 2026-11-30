@@ -144,8 +144,9 @@ def options(db, user, factory, shipment_id):
 
 def associate(db, user, shipment_id, payload):
     from app.services import carton_supplier_portal as portal, carton_supplier_settlement as settlement
+    from app.services.carton_special_requests import locked_actor
+    user = locked_actor(db, user, payload.factory_id)
     portal.internal_permission(user, payload.factory_id, "carton_procurement:read", "carton_procurement:receipt_write", "carton_procurement:inventory_write")
-    portal._lock_receipt_factory(db, payload.factory_id)
     shipment = db.scalar(select(SupplierShipment).where(SupplierShipment.factory_id == payload.factory_id, SupplierShipment.id == shipment_id))
     if shipment is None:
         raise HTTPException(404, "未找到此厂区的发货单")
@@ -169,8 +170,9 @@ def associate(db, user, shipment_id, payload):
     if receipt.revision != payload.expected_receipt_revision:
         raise HTTPException(409, "原收料版本已变更，请刷新")
     day = acceptance_day(receipt)
-    settlement.ensure_open(db, payload.factory_id, shipment.supplier_id, day[:7])
-    settlement.ensure_open(db, payload.factory_id, shipment.supplier_id, shipment.delivery_date[:7])
+    for currency in {line.currency for line in receipt_lines}:
+        for period in {day[:7], shipment.delivery_date[:7]}:
+            settlement.ensure_open(db, payload.factory_id, shipment.supplier_id, period, currency)
     formal, _ = portal._shipment_sources(db, shipment)
     by_id = {line.order_line_id: line for line in receipt_lines}
     accepted = {"acceptance_date": day, "linked_existing_receipt": True,
@@ -189,6 +191,7 @@ def associate(db, user, shipment_id, payload):
         {"request_fingerprint": digest, "request_id": payload.request_id, "receipt_id": receipt.id,
          "receipt_revision": receipt.revision, "reason": payload.reason, "acceptance": accepted})
     event.id = event_id
+    db.flush()
     if receipt.status == "REVERSED":
         # Candidate may have been reversed after the vendor uploaded its late document.
         # Bind the original lineage, then use the existing reasoned correction flow.
@@ -200,7 +203,7 @@ def associate(db, user, shipment_id, payload):
             value, free = original_price(source, "REGULAR")
             adopt(db, user, by_id[source.order_line_id], supplier_id=shipment.supplier_id,
                 shipment_id=shipment.id, shipment_line_id=source.id, source_kind="REGULAR",
-                raw_price=value, free=free, evidence={"shipment_id": shipment.id})
+                raw_price=value, free=free, linked_original=shipment, evidence={"shipment_id": shipment.id, "uploaded_by": shipment.created_by})
         portal.shipment_notifications.handle_notification(db, shipment)
     db.commit()
     return portal.shipment_out(db, shipment, internal=True)

@@ -142,7 +142,7 @@ def _resolve_target(db, factory, audience, target, *, allow_ambiguous=False):
             contract_no=str(row.get('contract_no') or ''), item_no=str(row.get('item_no') or ''), po=effective_po(row), supplier_id='')
     if target.kind == 'PURCHASE':
         if audience == 'sales': raise HTTPException(403, '业务请从订单台账或排期选择资料归属')
-        matches = list(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
+        matches = list(db.scalars(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory,
             or_(CartonOrder.id == target.id, CartonOrder.order_no == target.id), CartonOrder.deleted_at.is_(None))))
         if len(matches) != 1: raise HTTPException(404, '采购单不存在或身份不明确')
         order = matches[0]
@@ -150,11 +150,10 @@ def _resolve_target(db, factory, audience, target, *, allow_ambiguous=False):
             item_no=order.item_no, po=order.customer_po or '', supplier_id=order.supplier_id)
     if audience != 'sales': raise HTTPException(403, '请从仓库排期或采购单选择资料归属')
     from app.models.customer_order_ledger import OrderLedgerLine
-    from app.services.customer_order_carton_schedule import resolve_customer
-    from app.api.customer_order import CUSTOMER_NAMES
+    from app.services.carton_business_customers import existing_active
     line = db.get(OrderLedgerLine, target.id)
     if not line or line.factory_id != factory: raise HTTPException(404, '业务订单不存在')
-    customer = resolve_customer(db, factory, line.customer_code, CUSTOMER_NAMES.get(line.customer_code, line.customer_code))
+    customer = existing_active(db, factory, line.customer_code)
     data = line.data or {}
     return dict(customer_id=customer.id, customer_code=customer.customer_code, customer_name=customer.customer_name, contract_no=data.get('contract_no') or line.reference_no,
         item_no=line.product_no, po=data.get('reference_no') or line.reference_no or data.get('po_no') or '', supplier_id='')
@@ -543,7 +542,7 @@ def candidates(db, user, factory, audience, q=''):
         targets += [Target(kind='LEDGER', id=row.id) for row in db.scalars(select(OrderLedgerLine).where(OrderLedgerLine.factory_id == factory,
             OrderLedgerLine.status == 'active').limit(1000))]
     else:
-        targets += [Target(kind='PURCHASE', id=row.id) for row in db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
+        targets += [Target(kind='PURCHASE', id=row.id) for row in db.scalars(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory,
             CartonOrder.deleted_at.is_(None)).limit(1000))]
     result = []
     for target in targets:

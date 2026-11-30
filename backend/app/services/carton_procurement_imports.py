@@ -4,6 +4,7 @@ import json
 import hashlib
 from contextvars import ContextVar
 from contextlib import contextmanager
+from copy import deepcopy
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -1072,14 +1073,14 @@ def _parse_delivery_document(filename: str, content: bytes) -> dict[str, Any]:
 def _match_rows(db: Session, factory_id: str, import_type: str, rows: list[dict[str, Any]],
                 schedule_order_links: dict[str, list[str]] | None = None) -> None:
     from app.services.carton_order_split import live_plans, annotate_schedule, remaining_products
-    from app.services.carton_schedule_quantity_matching import read_matches, candidates as quantity_candidates, BASIS
+    from app.services.carton_schedule_quantity_matching import read_matches, candidates as quantity_candidates, scope as quantity_scope, BASIS
     split_plans = live_plans(db, factory_id) if import_type == "WEEKLY_SCHEDULE" else []
     joined = list(
         db.execute(
             select(CartonOrderLine, CartonOrder)
             .join(CartonOrder, CartonOrder.id == CartonOrderLine.order_id)
             .where(
-                CartonOrder.factory_id == factory_id,
+                CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory_id,
                 CartonOrder.status != "CANCELLED",
                 CartonOrder.deleted_at.is_(None),
             )
@@ -1101,10 +1102,15 @@ def _match_rows(db: Session, factory_id: str, import_type: str, rows: list[dict[
     for line, order in joined:
         by_id[order.id].append((line, order))
     quantity_matches = read_matches(db, factory_id, incoming_rows=rows) if import_type == "WEEKLY_SCHEDULE" else {}
-    quantity_orders = [dict(id=order.id, factory_id=order.factory_id, customer_code=order.customer_code,
-        contract_no=order.contract_no, item_no=order.item_no, customer_po=order.customer_po, status=order.status,
-        product_order_quantity=order.product_order_quantity, schedule_quantity_matches=quantity_matches.get(order.id, []))
-        for order in {order.id: order for _, order in joined}.values()]
+    quantity_by_scope = defaultdict(list)
+    for identifier, proofs in quantity_matches.items():
+        if not proofs or identifier not in by_id:
+            continue
+        order = by_id[identifier][0][1]
+        candidate = dict(id=order.id, factory_id=order.factory_id, customer_code=order.customer_code,
+            contract_no=order.contract_no, item_no=order.item_no, customer_po=order.customer_po, status=order.status,
+            product_order_quantity=order.product_order_quantity, schedule_quantity_matches=proofs)
+        quantity_by_scope[quantity_scope(candidate)].append(candidate)
     from app.services.carton_schedule_order_matching import read_matches as read_po_matches
     po_matches = read_po_matches(db, factory_id, incoming_rows=rows) if import_type == 'WEEKLY_SCHEDULE' else {'matches': {}, 'ambiguous': {}}
     counts = Counter(schedule_identity(row) for row in rows if tracked(row))
@@ -1138,8 +1144,9 @@ def _match_rows(db: Session, factory_id: str, import_type: str, rows: list[dict[
                 if needs_review:
                     row["match_status"] = "REVIEW_REQUIRED"
                 continue
-        fallback = quantity_candidates(row, quantity_orders) if import_type == "WEEKLY_SCHEDULE" else []
-        fallback_review = quantity_candidates(row, quantity_orders, ambiguous=True) if import_type == "WEEKLY_SCHEDULE" else []
+        quantity_orders = quantity_by_scope.get(quantity_scope(row, source=True), ())
+        fallback = quantity_candidates(row, quantity_orders)
+        fallback_review = quantity_candidates(row, quantity_orders, ambiguous=True)
         if not linked_pairs and fallback_review:
             row.update(match_status="AMBIGUOUS", procurement_state="REVIEW", match_basis=BASIS,
                        suggestion="合同、货号、产品数量及装箱存在多个候选或来源待核实；请核对原订单，勿重复下单")
@@ -1360,7 +1367,9 @@ def parse_carton_import(
     *, parsed_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     options = options or {}
-    parsed = parsed_source if parsed_source is not None else parse_carton_file(import_type, filename, content)
+    # Matching adds review messages and rewrites item numbers. Keep reusable
+    # parse output intact so retries compute the same parser version and import key.
+    parsed = deepcopy(parsed_source) if parsed_source is not None else parse_carton_file(import_type, filename, content)
     return match_carton_import(db, factory_id, import_type, parsed, options)
 
 

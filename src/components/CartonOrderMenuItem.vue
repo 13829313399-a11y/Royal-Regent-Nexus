@@ -15,7 +15,7 @@ const tones = {
 
 <template>
   <DropdownMenuItem as-child :disabled="disabled" @select="emit('select', $event)">
-    <button type="button" :disabled="disabled" :class="tones[tone]" class="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[10px] font-semibold outline-none data-[disabled]:pointer-events-none data-[disabled]:cursor-not-allowed data-[disabled]:text-slate-400 data-[disabled]:opacity-40">
+    <button type="button" :disabled="disabled" :class="tones[tone]" class="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] font-semibold outline-none data-[disabled]:pointer-events-none data-[disabled]:cursor-not-allowed data-[disabled]:text-slate-400 data-[disabled]:opacity-40">
       <slot />
     </button>
   </DropdownMenuItem>

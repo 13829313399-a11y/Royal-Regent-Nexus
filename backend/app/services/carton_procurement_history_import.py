@@ -416,7 +416,7 @@ def _preview(db: Session, factory: str, filename: str, content: bytes, user=None
     """The fingerprint freezes both the uploaded file and mutable lookup/duplicate evidence."""
     masters=db.scalars(select(CartonMasterRecord).where(CartonMasterRecord.factory_id==factory)).all()
     customers=db.scalars(select(CartonCustomer).where(CartonCustomer.factory_id==factory)).all()
-    existing=db.scalars(select(CartonOrder).where(CartonOrder.factory_id==factory)).all()
+    existing=db.scalars(select(CartonOrder).where(CartonOrder.factory_id==factory, CartonOrder.order_kind=="REGULAR")).all()
     suppliers=db.scalars(select(CartonSupplier).where(CartonSupplier.factory_id==factory)).all()
     evidence={"factory":factory,"file":hashlib.sha256(content).hexdigest(),"parser":6,
         "masters":sorted((r.id,r.kind,r.code,r.revision,r.status,r.data_json) for r in masters),

@@ -152,7 +152,7 @@ describe('supplier-origin ordinary order entry', () => {
   })
   it.each([
     { price: null, free: false, shown: '', hint: '原单未填写单价', action: 'PENDING' },
-    { price: '0', free: false, shown: '0', hint: '原单单价为0，未确认免费', action: 'PENDING' },
+    { price: '0', free: false, shown: '0', hint: '原单单价为0，尚未确认免费，请转仓库核价', action: 'PENDING' },
     { price: '0', free: true, shown: '0', hint: '供应商已明确确认免费', action: 'FREE' },
   ])('shows and submits the actual ordinary original price: $hint', async ({ price, free, shown, hint, action }) => {
     const data = fixture(); data.shipments = [data.shipments[0]!]
@@ -311,7 +311,7 @@ describe('supplier-origin ordinary order entry', () => {
     await wrapper.get('[aria-label="短送结案选项"]').trigger('click')
     await wrapper.get('[aria-label="未收余货处理"]').setValue('CLOSE')
     await wrapper.get('[aria-label="SOURCE 实收"]').setValue(30)
-    expect(wrapper.get('[aria-label="短送结案原因"]').attributes('required')).toBeDefined()
+    expect(wrapper.get('[aria-label="短送结案原因"]').attributes('required')).toBeUndefined()
     expect(wrapper.get('[aria-label="本批验收汇总"]').findAll('dd').map(item => item.text())).toEqual(['30 个', '0 个', '10 个'])
     await wrapper.get('form').trigger('submit'); await flushPromises()
     expect(api.receive).not.toHaveBeenCalled()

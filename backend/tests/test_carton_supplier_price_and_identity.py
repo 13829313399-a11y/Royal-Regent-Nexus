@@ -122,9 +122,8 @@ def test_late_blank_original_does_not_confirm_warehouse_recorded_price(monkeypat
     from test_carton_warehouse_receiving import batch
     from test_carton_supplier_manual_evidence import workbook_for, import_note
     with make_client(monkeypatch) as client:
-        place = setup(client); payload, _, _ = batch(client, place)
+        place = setup(client); payload, _, _ = batch(client, place, regular_only=True)
         payload['formal_lines'][0]['unit_price'] = None
-        payload['special_requests'] = []
         saved = ok(client.post('/api/carton-unified-deliveries/warehouse-receive', json=payload))
         group = ok(client.get('/api/carton-unified-deliveries/' + saved['delivery_id'], params={'factory_id': FACTORY}))
         reviews = ok(client.get('/api/carton-price-reviews/internal', params={'factory_id': FACTORY}))['items']
@@ -165,7 +164,9 @@ def test_excel_zero_without_free_is_preserved_and_received_pending(monkeypatch):
 
 def test_mixed_special_formal_and_unmatched_original_keeps_blank_prices(monkeypatch):
     with make_client(monkeypatch) as client:
-        setup(client); special = created(client); supplier_login(client); formal = accept_all(client)
+        from test_carton_unified_deliveries import issued_sample
+        setup(client); supplier_login(client); formal = accept_all(client)
+        special = issued_sample(client)
         unknown = dict(formal, contract_no='UNKNOWN-FORMAL', item_no='UNKNOWN-ITEM')
         upload = file_for([(formal, 'MIX-UNKNOWN', 1, None), (special, 'MIX-UNKNOWN', 1, 2), (unknown, 'MIX-UNKNOWN', 1, None)])
         preview = ok(client.post(IMPORT + 'preview', files=upload))
@@ -175,7 +176,10 @@ def test_mixed_special_formal_and_unmatched_original_keeps_blank_prices(monkeypa
         selected = choices(preview)
         result = ok(confirm(client, upload, preview, selected))['shipments'][0]
         assert len(result['lines']) == 3
-        assert [line['delivery_unit_price'] for line in result['lines']].count(None) == 2
+        login_as(client, 'admin')
+        detail = ok(client.get('/api/carton-unified-deliveries/FORMAL:' + result['id'], params=dict(factory_id=FACTORY)))
+        assert [line['delivery_unit_price'] for line in detail['lines']].count(None) == 2
+        supplier_login(client)
         assert ok(confirm(client, upload, preview, selected))['shipments'][0]['id'] == result['id']
 
 
@@ -184,7 +188,7 @@ def test_historical_manual_missing_item_cannot_attach_but_saved_file_replays(mon
     from test_carton_warehouse_receiving import batch
     from test_carton_supplier_manual_evidence import workbook_for, import_note
     with make_client(monkeypatch) as client:
-        place = setup(client); payload, _, _ = batch(client, place); payload['special_requests'] = []
+        place = setup(client); payload, _, _ = batch(client, place, regular_only=True)
         saved = ok(client.post('/api/carton-unified-deliveries/warehouse-receive', json=payload))
         from app.db import SessionLocal
         from app.models.carton_supplier_portal import SupplierShipmentLine

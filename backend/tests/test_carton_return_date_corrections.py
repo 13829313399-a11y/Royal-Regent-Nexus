@@ -57,7 +57,7 @@ def test_correction_versions_replay_and_aba_keep_initial_evidence_and_stock_immu
         with SessionLocal() as db:
             original = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.id == initial['event_id'])).detail_json
         url = BASE + f'/inventory/movements/{identifier}/return-date/corrections'
-        payload = command(initial)
+        payload = {**command(initial), 'reason': ''}
         corrected = client.post(url, json=payload)
         assert corrected.status_code == 200, corrected.text
         assert corrected.json()['date_evidence']['revision'] == 2
@@ -72,7 +72,8 @@ def test_correction_versions_replay_and_aba_keep_initial_evidence_and_stock_immu
         assert client.post(url, json=command(latest, '2026-10-06')).status_code == 422
         moved = next(source for source in view(client)['sources'] if source['source_key'] == 'RETURN:' + identifier)
         assert moved['acceptance_date'] == '2026-10-01'
-        back = client.post(url, json=command(latest, '2026-09-30'))
+        reason = ' 原退货交接单；  经手人查证\n按原单更正 '
+        back = client.post(url, json={**command(latest, '2026-09-30'), 'reason': reason})
         assert back.status_code == 200, back.text
         assert back.json()['date_evidence']['revision'] == 3
         assert back.json()['date_evidence']['fingerprint'] not in {initial['fingerprint'], latest['fingerprint']}
@@ -82,6 +83,8 @@ def test_correction_versions_replay_and_aba_keep_initial_evidence_and_stock_immu
             events = list(db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.entity_id == identifier,
                 CartonAuditEvent.event_type == dates.CORRECTION_EVENT).order_by(CartonAuditEvent.sequence)))
             assert len(events) == 2
+            assert json.loads(events[0].detail_json)['reason'] == ''
+            assert json.loads(events[1].detail_json)['reason'] == reason
             assert json.loads(events[0].detail_json)['previous_event_id'] == initial['event_id']
             assert json.loads(events[1].detail_json)['previous_event_id'] == events[0].id
             assert len(dates.history(db, db.get(CartonInventoryMovement, identifier))) == 3
@@ -122,6 +125,18 @@ def test_correction_protects_both_supplier_months_and_reversed_sources(monkeypat
         september = save_and_confirm(client, monkeypatch, '2026-09')
         before = stock_facts(client)
         assert client.post(url, json=body).status_code == 409
+        # A signed HKD supplier bill cannot freeze the independent CNY supplier ledger.
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonInventoryMovement
+        from app.models.carton_supplier_settlement import CartonSupplierSettlement
+        from app.services.carton_return_dates import ensure_date_months_open
+        with SessionLocal() as db:
+            bill = db.get(CartonSupplierSettlement, september["id"])
+            bill.currency = "HKD"
+            db.flush()
+            ensure_date_months_open(db, db.get(CartonInventoryMovement, identifier), bill.supplier_id,
+                                   "2026-09-30", "2026-10-01")
+            db.rollback()
         assert action(client, september, 'reopen', reason='原退货日期核实后重新核对').status_code == 200
         october = save_and_confirm(client, monkeypatch, '2026-10')
         assert client.post(url, json=body).status_code == 409

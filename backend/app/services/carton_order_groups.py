@@ -21,8 +21,14 @@ def create(db, payload, user, *, refresh_user, authorize):
         user = current
         authorize(user)
         for row in payload.rows:
+            if row.order.order_kind != "REGULAR":
+                raise HTTPException(422, "合单仅适用于正单")
             ensure_customer_operation(db, user, payload.factory_id, row.order.customer_code)
-        fingerprint = hashlib.sha256(json.dumps(payload.model_dump(mode="json"), sort_keys=True,
+        body = payload.model_dump(mode="json")
+        for item in body["rows"]:
+            for key in ("order_kind", "requester_name", "workshop_id"):
+                item["order"].pop(key, None)
+        fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True,
             ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
         scope = json.dumps([payload.factory_id, user.id, payload.request_id], separators=(",", ":"))
         event_id = "CAE-OCG-" + hashlib.sha256(scope.encode()).hexdigest()
@@ -47,7 +53,7 @@ def create(db, payload, user, *, refresh_user, authorize):
             row.order.customer_code = row.order.customer_code.strip().upper()
             rules = core.master_data.due_rules(db, payload.factory_id, row.order.customer_code)
             row.order.due_date = core.derive_carton_plan_due_date(row.order.order_date, row.order.customer_due_date, rules["lead_days"])
-            order = core.create_order(db, row.order, user, commit=False)
+            order = core.create_order(db, row.order, user, commit=False, normalize_new_specifications=True)
             core._require_order_complete(db, order)
             results.append(order)
             # Written within the same transaction, retaining each PO/style/source.

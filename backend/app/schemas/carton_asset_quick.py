@@ -13,10 +13,23 @@ class Target(BaseModel):
     fingerprint: str = Field(min_length=64,max_length=64)
 
 
+class DocumentContext(BaseModel):
+    """Identifiers are validated against the source table selected by source."""
+    model_config = ConfigDict(extra='forbid')
+    source: Literal['MAIN', 'ARCHIVE', 'SCHEDULE']
+    kind: Literal['REGULAR', 'SAMPLE', 'MISC', 'SCHEDULE']
+    id: str = Field(min_length=1, max_length=96)
+    issue_id: str = Field(default='', max_length=96)
+    sheet: str = Field(default='', max_length=128)
+    row: int = Field(default=0, ge=0)
+    fingerprint: str = Field(default='', max_length=64)
+
+
 class Upload(BaseModel):
     model_config = ConfigDict(extra='forbid')
     request_id: str = Field(min_length=8,max_length=96,pattern=r'^[A-Za-z0-9_-]+$')
     owner_department: str | None = Field(default=None,max_length=64)
+    order_context: DocumentContext | None = None
     purpose: Literal['MATERIAL','EVIDENCE'] = 'MATERIAL'
     title: str = Field(default='',max_length=200)
     text: str = Field(default='',max_length=20000)

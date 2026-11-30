@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { saveUploadQueue, uploadSelection, validateUploadFiles, type QueuedUpload } from '../quickUploadQueue'
+import { saveUploadQueue, uploadSelection, validateUploadFile, validateUploadFiles, type QueuedUpload } from '../quickUploadQueue'
 import type { QuickAsset } from '@/api/cartonQuickAssets'
 
 function row(id: string): QueuedUpload {
@@ -13,14 +13,14 @@ function asset(id: string) { return { id } as QuickAsset }
 function sized(size: number) { const file = new File(['x'], 'source.pdf'); Object.defineProperty(file, 'size', { value: size }); return file }
 
 describe('file queue limits', () => {
-  it('checks file count, total bytes and each source before adding files', () => {
+  it('checks batch limits separately from per-file validation', () => {
     expect(validateUploadFiles(Array.from({ length: 50 }, () => sized(1)))).toBe('')
     expect(validateUploadFiles(Array.from({ length: 51 }, () => sized(1)))).toContain('50')
     expect(validateUploadFiles(Array.from({ length: 5 }, () => sized(20 * 1024 * 1024)))).toBe('')
     expect(validateUploadFiles(Array.from({ length: 6 }, () => sized(20 * 1024 * 1024)))).toContain('100MB')
-    expect(validateUploadFiles([sized(20 * 1024 * 1024 + 1)])).toContain('20MB')
-    expect(validateUploadFiles([sized(0)])).toContain('1字节')
-    expect(validateUploadFiles([new File(['x'], 'source.exe')])).toContain('source.exe')
+    expect(validateUploadFile(sized(20 * 1024 * 1024 + 1))).toContain('20MB')
+    expect(validateUploadFile(sized(0))).toContain('1字节')
+    expect(validateUploadFile(new File(['x'], 'source.exe'))).toContain('请选择')
   })
 })
 

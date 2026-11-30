@@ -62,7 +62,7 @@ class ReturnDateUpdate(BaseModel):
     expected_posting_date: str
     expected_date_basis: Literal["RETURN_POSTING"]
     return_date: str
-    reason: str = Field(min_length=4, max_length=2000)
+    reason: str = Field(default="", max_length=2000)
 
     @field_validator("return_date", "expected_posting_date")
     @classmethod
@@ -76,7 +76,7 @@ class ReturnDateCorrection(BaseModel):
     expected_evidence_revision: int = Field(ge=1)
     expected_evidence_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     return_date: str
-    reason: str = Field(min_length=4, max_length=2000)
+    reason: str = Field(default="", max_length=2000)
 
     @field_validator("return_date")
     @classmethod
@@ -89,3 +89,10 @@ class MonthlySettlementAction(BaseModel):
     period: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     currency: str = Field(default="CNY", min_length=1, max_length=8)
     reason: str = Field(default="", max_length=2000)
+
+
+class MonthlySnapshotAction(MonthlySettlementAction):
+    model_config = {"extra": "forbid"}
+    request_id: str = Field(min_length=16, max_length=96, pattern=r"^[A-Za-z0-9_-]+$")
+    expected_version: int = Field(ge=0)
+    source_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")

@@ -30,17 +30,21 @@ def known_schedule_contracts(db, factory, user):
         return set()
     from app.services.carton_customer_assignment import ensure_customer_operation
     result = set()
+    access_by_customer = {}
     for rows in schedule_sources(db, factory).values():
         for row in rows:
             code = row.get('schedule_customer_code')
-            if not code:
+            contract = row.get('contract_no')
+            if not code or not contract:
                 continue
-            try:
-                ensure_customer_operation(db, user, factory, code)
-            except HTTPException:
-                continue
-            if row.get('contract_no'):
-                result.add(row['contract_no'])
+            if code not in access_by_customer:
+                try:
+                    ensure_customer_operation(db, user, factory, code)
+                    access_by_customer[code] = True
+                except HTTPException:
+                    access_by_customer[code] = False
+            if access_by_customer[code]:
+                result.add(contract)
     return result
 
 
@@ -113,8 +117,16 @@ def workspace(db, user, factory, batch_id):
             restricted.append(dict(source_sheet=row.get('source_sheet') or '', source_row=row.get('source_row') or 0,
                                    status='RESTRICTED', asset_ids=[]))
     from app.services import carton_asset_access as ownership
+    from app.services.carton_asset_targets import digest
+    fingerprints = {(row.get('source_sheet'), row.get('source_row')): digest([factory, batch_id, row])
+                    for row in permitted}
+    def with_fingerprints(result):
+        for item in result['rows']:
+            item['source_fingerprint'] = fingerprints.get((item['source_sheet'], item['source_row']), '')
+        return result
+
     if ownership.enabled():
-        return quick_workspace(db,user,factory,batch_id,permitted,restricted)
+        return with_fingerprints(quick_workspace(db,user,factory,batch_id,permitted,restricted))
     files = sharing.filter_internal(db, user, assets.list_assets(db, factory))
     from app.services import carton_procurement as core
     result, files = project(permitted, [row for rows in sources.values() for row in rows],
@@ -122,7 +134,7 @@ def workspace(db, user, factory, batch_id):
     material_hints = legacy_material_hints(db, user, factory, batch_id, permitted)
     for item in result:
         item.update(material_hints.get((item['source_sheet'], item['source_row']), {}))
-    return dict(factory_id=factory, batch_id=batch_id, rows=result + restricted, assets=files)
+    return with_fingerprints(dict(factory_id=factory, batch_id=batch_id, rows=result + restricted, assets=files))
 
 
 def legacy_material_hints(db, user, factory, batch_id, rows):

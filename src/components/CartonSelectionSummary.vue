@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-const props = defineProps<{ rows: { id: string; label: string }[]; visibleIds: string[]; unit?: string }>()
+const props = defineProps<{ rows: { id: string; label: string }[]; visibleIds: string[]; unit?: string; dropUp?: boolean }>()
 const emit = defineEmits<{ clear: []; remove: [id: string] }>()
 const details = ref<HTMLDetailsElement>()
 watch(() => props.rows.length, count => { if (!count && details.value) details.value.open = false })
@@ -14,7 +14,10 @@ const hidden = computed(() => props.rows.filter(row => !props.visibleIds.include
       <button type="button" :disabled="!rows.length" class="shrink-0 text-teal-700 disabled:text-slate-400" @click="emit('clear')">清空选择</button>
     </div>
     <details ref="details" class="shrink-0"><summary class="cursor-pointer text-teal-700" :aria-disabled="!rows.length" @click="!rows.length && $event.preventDefault()">查看已选</summary>
-      <ul class="absolute right-0 top-full z-30 mt-1 max-h-64 w-full max-w-xl overflow-auto rounded-lg border border-teal-100 bg-white px-3 shadow-lg">
+      <ul
+        class="absolute right-0 z-30 max-h-[min(16rem,50vh)] w-full max-w-xl overflow-auto rounded-lg border border-teal-100 bg-white px-3 shadow-lg"
+        :class="dropUp ? 'bottom-full mb-1' : 'top-full mt-1'"
+      >
         <li v-for="row in rows" :key="row.id" class="flex items-center justify-between gap-3 border-b border-slate-100 py-2 last:border-0">
           <span>{{ row.label }}<span v-if="!visibleIds.includes(row.id)" class="ml-2 text-amber-700">当前筛选外</span></span>
           <button type="button" :aria-label="`取消选择 ${row.label}`" class="shrink-0 text-slate-500 underline" @click="emit('remove', row.id)">取消选择</button>

@@ -23,8 +23,8 @@ it('uses server pending scope, distinguishes real quantities and verified cash, 
   expect(w.text()).toContain('此退货累计净抵扣（跨月合计）')
   expect(w.text()).not.toMatch(/平均成本|仓位|库存估值/)
   await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
-  expect(w.text()).toContain('SIGN-1'); expect(w.findAll('[aria-label="退货处理动作"] option').map(item => item.text())).toEqual(['选择处理事项', '登记本次签收', '登记本次异议'])
-  expect(w.get<HTMLSelectElement>('[aria-label="退货处理动作"]').element.value).toBe('RECEIVE')
+  expect(w.text()).toContain('SIGN-1'); expect(w.findAll('[data-return-action]').map(item => item.text())).toEqual(['登记本次签收', '提出到货异议'])
+  expect(w.get('[data-return-action="RECEIVE"]').attributes('aria-pressed')).toBe('true')
   expect(api.act).not.toHaveBeenCalled()
   w.unmount()
 })
@@ -44,7 +44,7 @@ it('posts exact partial receipt evidence and retains one idempotency key after a
   const w = mount(Component, { props }); await flushPromises()
   try {
     await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
-    await w.get('[aria-label="退货处理动作"]').setValue('RECEIVE')
+    await w.get('[data-return-action="RECEIVE"]').trigger('click')
     await w.get('[aria-label="本次签收或异议数量"]').setValue('2.5000')
     await w.get('[aria-label="签收或异议日期"]').setValue('2026-10-03')
     await w.get('[aria-label="退货处理凭证单号"]').setValue('SIGN-2')
@@ -66,7 +66,7 @@ it('requires an exact refund target and internal reference without treating a su
   expect(w.text()).toContain('已核实现金 0.00')
   await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
   expect(w.text()).toContain('现金退款 · 2026-10-04 · BANK1 · 6.00 CNY · 待内部核实')
-  await w.get('[aria-label="退货处理动作"]').setValue('CONFIRM_REFUND')
+  await w.get('[data-return-action="CONFIRM_REFUND"]').trigger('click')
   await w.get('[aria-label="退货处理原因"]').setValue('财务核对银行流水')
   await w.get('form').trigger('submit'); expect(api.act).not.toHaveBeenCalled()
   await w.get('[aria-label="内部到账或抵扣核实凭证"]').setValue('BANK-VERIFIED-1')
@@ -98,14 +98,14 @@ it('discards late factory/viewer results and removes draft evidence after an aut
 })
 it('uses server search/pagination and makes successful write plus failed refresh distinguishable', async () => {
   vi.mocked(api.list).mockResolvedValue(workspace([row()], 21))
-  const w = mount(Component, { props: { ...props, search: '' } }); await flushPromises()
+  const w = mount(Component, { props: { ...props, search: '', internal: true } }); await flushPromises()
   await button(w, '下一页').trigger('click'); await flushPromises()
   expect(vi.mocked(api.list).mock.calls.at(-1)![2].offset).toBe(20)
   await w.setProps({ search: '合同A' }); await vi.advanceTimersByTimeAsync(250); await flushPromises()
   expect(vi.mocked(api.list).mock.calls.at(-1)![2]).toEqual({ limit: 20, offset: 0, status: 'PENDING', keyword: '合同A' })
-  vi.mocked(api.detail).mockResolvedValue({ ...row(), allowed_actions: ['RECONFIRM_DATE'] })
+  vi.mocked(api.detail).mockResolvedValue({ ...row(), allowed_actions: ['ENROLL'] })
   await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
-  await w.get('[aria-label="退货处理动作"]').setValue('RECONFIRM_DATE')
+  await w.get('[data-return-action="ENROLL"]').trigger('click')
   await w.get('[aria-label="退货处理原因"]').setValue('已核对新实际退货日')
   vi.mocked(api.list).mockRejectedValueOnce(new Error('列表暂不可用'))
   await w.get('form').trigger('submit'); await flushPromises()
@@ -119,7 +119,7 @@ it.each(['CASH', 'OFFSET'] as const)('sends %s declaration as evidence without i
   vi.mocked(api.detail).mockResolvedValue(detail)
   const w = mount(Component, { props }); await flushPromises()
   await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
-  await w.get('[aria-label="退货处理动作"]').setValue('DECLARE_REFUND')
+  await w.get('[data-return-action="DECLARE_REFUND"]').trigger('click')
   await w.get('[aria-label="退款或抵扣方式"]').setValue(kind)
   await w.get('[aria-label="本次退款或抵扣金额"]').setValue('0.10')
   await w.get('[aria-label="退款或抵扣日期"]').setValue('2026-10-04')
@@ -135,7 +135,7 @@ it('requires exact server-projected void targets and separate internal evidence 
   vi.mocked(api.detail).mockResolvedValue(detail)
   const w = mount(Component, { props: { ...props, internal: true } }); await flushPromises()
   await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
-  await w.get('[aria-label="退货处理动作"]').setValue('VOID')
+  await w.get('[data-return-action="VOID"]').trigger('click')
   const targetOptions = w.findAll('[aria-label="对应退货凭证"] option')
   expect(targetOptions.map(item => item.attributes('value'))).toEqual(['', 'CASH1'])
   expect(targetOptions.map(item => item.text()).join('')).not.toContain('SIGN-1')
@@ -146,15 +146,72 @@ it('requires exact server-projected void targets and separate internal evidence 
   expect(api.act).toHaveBeenCalledWith('M1', true, expect.objectContaining({ action: 'VOID', target_event_id: 'CASH1', confirmation_reference: 'CORRECT-BANK-1' }), expect.any(AbortSignal))
   w.unmount()
 })
-it('shows prior credit/date evidence and keeps dates needing reconfirmation separate from cash facts', async () => {
-  const detail: SupplierReturn = { ...row(), allowed_actions: ['RECONFIRM_DATE'], date_reconfirmation_required: true, cash_confirmed_amount: '6.00',
-    credits: [{ id: 'C1', unit_price: '2', amount: '20.00', document_no: 'CR-OLD', credit_date: '2026-10-02', status: 'SUPERSEDED' }, { id: 'C2', unit_price: '2.5', amount: '25.00', document_no: 'CR-NEW', credit_date: '2026-10-03', status: 'CONFIRMED' }],
+it('keeps credit and date history visible after a supervisor correction without another date action', async () => {
+  const detail: SupplierReturn = { ...row(), allowed_actions: ['RECONFIRM_DATE'], date_reconfirmation_required: false, cash_confirmed_amount: '6.00',
+    credits: [{ id: 'C1', unit_price: '2', amount: '20.00', document_no: 'CR-OLD', credit_date: '2026-10-02', status: 'SUPERSEDED', actor_name: '供方', created_at: '2026-10-02T23:31:07Z', confirmed_by: '主管', confirmed_at: '2026-10-03T09:45:18+08:00' }, { id: 'C2', unit_price: '2.5', amount: '25.00', document_no: 'CR-NEW', credit_date: '2026-10-03', status: 'CONFIRMED' }],
     date_history: [{ id: 'D1', event_type: 'RETURN_DATE_CORRECTED', actor_name: '主管', created_at: '2026-10-20', before_date: '2026-10-01', return_date: '2026-09-30', revision: 2, reason: '原交接日期核实更正' }] }
   vi.mocked(api.detail).mockResolvedValue(detail)
   const w = mount(Component, { props }); await flushPromises()
   await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
-  expect(w.text()).toContain('原签收和真实到账记录保留'); expect(w.text()).toContain('CR-OLD'); expect(w.text()).toContain('CR-NEW')
+  expect(w.text()).not.toContain('待双方复核'); expect(w.text()).toContain('CR-OLD'); expect(w.text()).toContain('CR-NEW')
   expect(w.text()).toContain('2026-10-01 → 2026-09-30'); expect(w.text()).toContain('已被新版本替代')
-  expect(w.findAll('[aria-label="退货处理动作"] option').map(item => item.attributes('value'))).toEqual(['', 'RECONFIRM_DATE'])
+  expect(w.text()).toContain('提议 供方 · 2026-10-03 07:31')
+  expect(w.text()).toContain('内部核实 主管 · 2026-10-03 09:45')
+  expect(w.text()).not.toContain('T23:31:07Z')
+  expect(w.findAll('[data-return-action]').map(item => item.attributes('data-return-action'))).toEqual([])
+  w.unmount()
+})
+
+it('submits the full receipt and credit together and keeps partial receipts available', async () => {
+  const fresh = { ...row(), allowed_actions: ['RECEIVE_AND_PROPOSE_CREDIT', 'RECEIVE', 'DISPUTE'], remaining_quantity: '10', received_quantity: '0', disputed_quantity: '0' }
+  vi.mocked(api.list).mockResolvedValue(workspace([fresh]))
+  vi.mocked(api.detail).mockResolvedValue(fresh)
+  const w = mount(Component, { props }); await flushPromises()
+  await button(w, '签收并填写退货价').trigger('click'); await flushPromises()
+  await button(w, '部分签收 / 提出异议').trigger('click')
+  expect(w.get('[aria-label="分次到货处理"]').text()).toContain('提出到货异议')
+  await w.get('[data-return-action="RECEIVE_AND_PROPOSE_CREDIT"]').trigger('click')
+  expect(w.get<HTMLInputElement>('[aria-label="本次签收或异议数量"]').element.value).toBe('10')
+  for (const [label, value] of Object.entries({ 签收或异议日期: '2026-10-03', 整笔退货贷项单价: '2.50', 退货贷项日期: '2026-10-03', 退货处理凭证单号: 'CR-4B', 退货处理原因: '全数收到并核价' })) {
+    await w.get(`[aria-label="${label}"]`).setValue(value)
+  }
+  await w.get('form').trigger('submit'); await flushPromises()
+  expect(api.act).toHaveBeenCalledWith('M1', false, expect.objectContaining({ action: 'RECEIVE_AND_PROPOSE_CREDIT', quantity: '10', unit_price: '2.50', receipt_date: '2026-10-03', credit_date: '2026-10-03' }), expect.any(AbortSignal))
+  w.unmount()
+})
+it('selects the proposed credit for the warehouse and requires its confirmation reason', async () => {
+  const credit = { id: 'CR', status: 'PROPOSED', amount: '25', unit_price: '2.5', document_no: 'CR-4B', credit_date: '2026-10-03' }
+  const item = { ...row(), allowed_actions: ['CONFIRM_CREDIT'], credit }
+  vi.mocked(api.detail).mockResolvedValue(item); vi.mocked(api.list).mockResolvedValue(workspace([item]))
+  const w = mount(Component, { props: { ...props, internal: true } }); await flushPromises()
+  await button(w, '确认退货金额').trigger('click'); await flushPromises()
+  expect(w.get<HTMLSelectElement>('[aria-label="对应退货凭证"]').element.value).toBe('CR')
+  await w.get('[aria-label="退货处理原因"]').setValue('退货价款已核实')
+  await w.get('form').trigger('submit'); await flushPromises()
+  expect(api.act).toHaveBeenCalledWith('M1', true, expect.objectContaining({ action: 'CONFIRM_CREDIT', target_event_id: 'CR' }), expect.any(AbortSignal))
+  w.unmount()
+})
+
+it.each(['RECEIVE_AND_PROPOSE_CREDIT', 'PROPOSE_CREDIT'] as const)('opens %s with the original price and updates the whole credit for an agreed discount', async action => {
+  const item = { ...row(), quantity: '0.5', source_unit_price: '2.35', allowed_actions: [action] }
+  vi.mocked(api.detail).mockResolvedValue(item)
+  const w = mount(Component, { props }); await flushPromises()
+  await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
+  const price = w.get<HTMLInputElement>('[aria-label="整笔退货贷项单价"]')
+  expect(price.element.value).toBe('2.35')
+  expect(w.text()).toContain('整笔退货金额 1.18 CNY')
+  await price.setValue('0.05')
+  await w.get(`[data-return-action="${action}"]`).trigger('click')
+  expect(price.element.value).toBe('0.05')
+  expect(w.text()).toContain('整笔退货金额 0.03 CNY')
+  w.unmount()
+})
+
+it.each([[null, '', '待填写单价'], ['0', '0', '0.00']])('distinguishes an unknown original price from an explicitly free original price', async (source, input, amount) => {
+  vi.mocked(api.detail).mockResolvedValue({ ...row(), source_unit_price: source, allowed_actions: ['PROPOSE_CREDIT'] })
+  const w = mount(Component, { props }); await flushPromises()
+  await w.get('[aria-label^="查看退货 "]').trigger('click'); await flushPromises()
+  expect(w.get<HTMLInputElement>('[aria-label="整笔退货贷项单价"]').element.value).toBe(input)
+  expect(w.text()).toContain(`整笔退货金额 ${amount} CNY`)
   w.unmount()
 })

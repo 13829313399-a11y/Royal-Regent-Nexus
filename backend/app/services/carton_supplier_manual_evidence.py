@@ -6,11 +6,10 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app.models.auth import SystemNotification
 from app.models.carton_price_review import CartonPriceReview
 from app.models.carton_procurement import CartonAuditEvent, CartonReceipt, CartonReceiptLine
 from app.models.carton_special_requests import UnifiedDelivery
-from app.services import carton_price_review as prices, carton_procurement as core
+from app.services import carton_procurement as core
 
 EVENT = "SUPPLIER_ORIGINAL_PRICE_ADOPTED"
 DOCUMENT_EVENT = "MANUAL_DELIVERY_ORIGINAL_ATTACHED"
@@ -22,15 +21,37 @@ def updates(db, factory):
             CartonAuditEvent.event_type == EVENT).order_by(CartonAuditEvent.sequence))}
 
 
-def adopt(db, user, receipt_line, *, supplier_id, shipment_id, shipment_line_id, source_kind, raw_price, evidence, free=False):
-    """Set payable evidence only. Frozen manual receipt and stock valuation survive."""
-    from app.services.carton_supplier_settlement import receipt_guard, money, _posting_date
+PRICE_EVIDENCE = "SUPPLIER_ORIGINAL_PRICE_RECORDED"
+
+
+def price_evidence(records, line_id):
+    for event in reversed(records):
+        if event.event_type == PRICE_EVIDENCE and event.entity_id == line_id:
+            return json.loads(event.detail_json)
+    return None
+
+
+def adopt(db, user, receipt_line, *, supplier_id, shipment_id, shipment_line_id, source_kind, raw_price, evidence, free=False, linked_original=None):
+    """Attach supplier evidence inside the enclosing upload transaction."""
+    from app.services import carton_price_correction as correction
+    from app.services.carton_supplier_portal import supplier_access
+    if linked_original is None:
+        vendor = supplier_access(db, user, receipt_line.factory_id, "carton_supplier:edit")
+        if vendor.id != supplier_id:
+            raise HTTPException(403, "原单供应商不在当前授权范围")
+    else:
+        from app.services import carton_supplier_portal as portal
+        portal.internal_permission(user, receipt_line.factory_id, "carton_procurement:read", "carton_procurement:receipt_write", "carton_procurement:inventory_write")
+        portal.ensure_shipment_customers(db, user, linked_original)
+        if (linked_original.id != shipment_id or linked_original.supplier_id != supplier_id
+                or linked_original.factory_id != receipt_line.factory_id or linked_original.receipt_id != receipt_line.receipt_id
+                or not linked_original.created_by):
+            raise HTTPException(409, "关联送货原件的厂区、供应商或收料依据不一致")
     receipt = db.get(CartonReceipt, receipt_line.receipt_id)
     if receipt.status != "POSTED":
         raise HTTPException(409, "原收料已冲销或未入库，请先处理原记录")
     if receipt.factory_id != receipt_line.factory_id or receipt.supplier_id != supplier_id:
         raise HTTPException(409, "供应商与原收料不一致")
-    receipt_guard(db, receipt)
     if receipt_line.effective_quantity <= 0:
         return None
     try:
@@ -40,54 +61,72 @@ def adopt(db, user, receipt_line, *, supplier_id, shipment_id, shipment_line_id,
     except (InvalidOperation, ValueError):
         raise HTTPException(422, "供应商原单价无效") from None
     if value is None or value == 0 and not free:
-        return None  # A missing price or unclassified zero is not a supplier quotation.
-    previous = updates(db, receipt.factory_id).get(receipt_line.id)
+        return None  # A missing price or unclassified zero supplies no quotation.
+    current = correction.source(db, receipt.factory_id, receipt_line.id)
+    previous = current["evidence"] or updates(db, receipt.factory_id).get(receipt_line.id)
+    if linked_original is not None and current["review"] is None:
+        # The warehouse associates an existing supplier submission. Establish a pending
+        # payable basis before projecting it, never adopt its quoted price unilaterally.
+        review = CartonPriceReview(id="CPR-"+uuid4().hex, factory_id=receipt.factory_id,
+            supplier_id=supplier_id, receipt_line_id=receipt_line.id, source_kind=source_kind,
+            shipment_id=shipment_id, shipment_line_id=shipment_line_id, original_unit_price=value,
+            status="PENDING", revision=1, created_by=user.id, updated_by=user.id, updated_at=core.now_text())
+        db.add(review)
+        db.flush()
+        current = correction.source(db, receipt.factory_id, receipt_line.id)
+    if current["binding"] != (source_kind, shipment_id, shipment_line_id):
+        raise HTTPException(409, "原单与收料行的唯一送货来源不一致")
     if previous:
         if previous["evidence"] != evidence or Decimal(previous["supplier_unit_price"]) != value:
-            raise HTTPException(409, "已采用过供应商原价，后续变价请使用价格更正流程")
+            raise HTTPException(409, "本行已有不同原单价格证据，请在核价 / 改价核实")
         return previous
-    if receipt_line.id in prices.applied_corrections(db, receipt.factory_id):
-        raise HTTPException(409, "该批次已有已生效价格更正，请沿原更正流程核对")
-    review = db.scalar(select(CartonPriceReview).where(CartonPriceReview.receipt_line_id == receipt_line.id,
-        CartonPriceReview.factory_id == receipt.factory_id))
-    if review and prices.free_contract(db, review) and value != 0:
-        raise HTTPException(409, "免费赠送或供应商责任补货不能转为收费")
-    old = review.proposed_unit_price if review else receipt_line.unit_price if receipt_line.unit_price > 0 else None
-    if review is None:
-        review = CartonPriceReview(id="CPR-" + uuid4().hex, factory_id=receipt.factory_id, supplier_id=supplier_id,
-            receipt_line_id=receipt_line.id, source_kind=source_kind, shipment_id=shipment_id,
-            shipment_line_id=shipment_line_id, revision=0, created_by=user.id)
-        db.add(review)
-    review.original_unit_price = value
-    review.proposed_unit_price = value
-    review.status = "CONFIRMED"
-    review.revision += 1
-    review.updated_by = user.id
-    review.updated_at = core.now_text()
-    review.reason = "后补供应商原单已匹配原入库批次，自动采用供应商价；库存原始成本记录保留"
-    detail = dict(receipt_line_id=receipt_line.id, receipt_id=receipt.id, document_no=receipt.delivery_note_no,
-        manual_unit_price=str(old) if old is not None else None, supplier_unit_price=str(value), quantity=str(receipt_line.effective_quantity),
-        amount_difference=str(money(receipt_line.effective_quantity * (value - old))) if old is not None else None, currency=receipt_line.currency,
-        period=(receipt.acceptance_date or _posting_date(receipt.confirmed_at))[:7], evidence=evidence,
-        revision=review.revision, status=review.status, original_free_confirmed=free, reason=review.reason)
-    event = core._audit(db, user, receipt.factory_id, EVENT, "carton_price_review", review.id, detail)
-    if old != value:
-        db.add(SystemNotification(id="carton-price-original:" + event.id, target_user_id="",
-            target_permission="carton_procurement:receipt_write", target_factory_id=receipt.factory_id,
-            target_department="pmc-warehouse", type="carton_supplier_price_adopted",
-            title=f"送货单 {receipt.delivery_note_no[:90]} 已采用供应商单价",
-            message=f"{detail['period']} 手工价 {old if old is not None else '待核实'} → 供应商价 {value} {receipt_line.currency}/{receipt_line.unit}；"
-                + (f"货款差额 {detail['amount_difference']}。" if old is not None else "已补齐原缺失价格。") + "沿用原入库数量，请仓库知悉。",
-            payload_json=json.dumps(dict(review_id=review.id, factory_id=receipt.factory_id, period=detail["period"]), ensure_ascii=False),
-            status="unread", created_at=core.now_text(), read_at="", handled_at=""))
+    detail = dict(receipt_line_id=receipt_line.id, receipt_id=receipt.id, shipment_line_id=shipment_line_id,
+                  document_no=receipt.delivery_note_no, supplier_unit_price=str(value),
+                  currency=core.normalize_currency(receipt_line.currency), unit=receipt_line.unit,
+                  evidence=evidence, uploaded_by=linked_original.created_by if linked_original else user.id, original_free_confirmed=free, reason="东康补传含价原单")
+    core._audit(db, user, receipt.factory_id, PRICE_EVIDENCE, "carton_receipt_line", receipt_line.id, detail)
     db.flush()
+    fresh = correction.source(db, receipt.factory_id, receipt_line.id)
+    proposal = current["state"]["proposal"]
+    review = current["review"]
+    if fresh["invalid"]:
+        return detail
+    if proposal and proposal["status"] not in {"APPLIED","WITHDRAWN"}:
+        if proposal["status"] != "PENDING_SUPPLIER" or proposal["source_fingerprint"] != current["source_fingerprint"]:
+            return detail
+    elif not proposal and review and review.status == "PROPOSED" and review.proposed_unit_price == value:
+        proposal = correction.legacy_proposal(db, user, fresh)
+    elif not proposal and current["cost"] == value and current["payable"] is None and (not review or review.status != "PROPOSED"):
+        data = dict(proposal_id="CPC-"+uuid4().hex, proposed_unit_price=str(value), free_confirmed=free,
+                    document_no=receipt.delivery_note_no, document_date=receipt.acceptance_date,
+                    reason="仓库原收料已确认同价同单位", warehouse_actor=receipt.confirmed_by or receipt.created_by, source_fingerprint=fresh["source_fingerprint"])
+        correction.append_step(db, user, fresh, "PROPOSE", data)
+        proposal = dict(data, id=data["proposal_id"])
+    else:
+        return detail
+    if Decimal(proposal["proposed_unit_price"]) == value and all(
+            p is None or p == value for p in (fresh["cost"],fresh["payable"])):
+        correction.append_step(db, user, fresh, "SUPPLIER_CONFIRM", dict(proposal_id=proposal["id"],
+            reason="东康原单与仓库同价同单位", supplier_actor=detail["uploaded_by"], agreed_source_fingerprint=fresh["source_fingerprint"], evidence=evidence))
     return detail
 
 
 def manual_group(db, factory, supplier, note):
     groups = list(db.scalars(select(UnifiedDelivery).where(UnifiedDelivery.factory_id == factory,
         UnifiedDelivery.supplier_id == supplier, UnifiedDelivery.delivery_note_no == note)))
-    return next((group for group in groups if json.loads(group.children_json).get("source_origin") == "WAREHOUSE_MANUAL"), None)
+    historical = next((group for group in groups if json.loads(group.children_json).get("source_origin") == "WAREHOUSE_MANUAL"), None)
+    if historical:
+        return historical
+    from app.models.carton_supplier_portal import SupplierShipment, SupplierShipmentLine
+    from types import SimpleNamespace
+    note_row = db.scalar(select(SupplierShipment).where(SupplierShipment.factory_id == factory,
+        SupplierShipment.supplier_id == supplier, SupplierShipment.delivery_note_no == note))
+    if note_row:
+        snapshots = list(db.scalars(select(SupplierShipmentLine.snapshot_json).where(SupplierShipmentLine.shipment_id == note_row.id)))
+        if snapshots and all(json.loads(data).get("source_origin") == "WAREHOUSE_MANUAL" for data in snapshots):
+            return SimpleNamespace(id="FORMAL:" + note_row.id, factory_id=factory, supplier_id=supplier,
+                                   delivery_note_no=note, delivery_date=note_row.delivery_date)
+    return None
 
 
 def match(db, user, group, rows, day):
@@ -102,23 +141,44 @@ def match(db, user, group, rows, day):
         raise HTTPException(409, "后补原单的日期、纸品行数与原手工收料不一致，请核对原单")
     if data["status"] != "RECEIVED" or data["requires_correction"]:
         raise HTTPException(409, "原手工收料尚未完成或已冲销，请先处理原记录")
-    for batch in data["receipts"]:
-        receipt = db.get(CartonReceipt, batch.get("receipt_id") or batch.get("id"))
-        if not receipt or receipt.status != "POSTED" or receipt.factory_id != group.factory_id or receipt.supplier_id != group.supplier_id:
-            raise HTTPException(409, "原手工收料状态或来源异常，请先核实")
-        receipt_guard(db, receipt)  # Includes all-rejected batches without a price review.
     from app.services.carton_shipment_receiving import batches
     from app.services.carton_unified_deliveries import descriptors
     formal, _, _, _, _ = descriptors(db, user, group.factory_id, group.id, external=True)
-    legacy_papers = {source_id: receipt_line_id for batch in batches(db, formal)
-        for source_id, receipt_line_id in batch.get('warehouse_legacy_lines', {}).items()} if formal else {}
+    formal_batches = batches(db, formal) if formal else []
+    # Supplier-facing projections omit internal receipt IDs. Check the original
+    # posted batches even when every unit was rejected and no price review exists.
+    receipt_ids = {batch["receipt_id"] for batch in formal_batches if batch.get("receipt_id")}
+    receipt_ids.update(batch.get("receipt_id") or batch.get("id") for batch in data["receipts"])
+    for identifier in receipt_ids:
+        receipt = db.get(CartonReceipt, identifier) if identifier else None
+        if not receipt or receipt.status != "POSTED" or receipt.factory_id != group.factory_id or receipt.supplier_id != group.supplier_id:
+            raise HTTPException(409, "原手工收料状态或来源异常，请先核实")
+        receipt_guard(db, receipt)
+    legacy_papers = {source_id: receipt_line_id for batch in formal_batches
+        for source_id, receipt_line_id in batch.get('warehouse_legacy_lines', {}).items()}
+
+    def same_identity(row, paper):
+        contract, item = (_dongkang_identity(row.get(key)) for key in ("contract_no", "item_no"))
+        old_contract, old_item = (_dongkang_identity(paper.get(key)) for key in ("contract_no", "item_no"))
+        if paper.get("business_kind") in {"SAMPLE", "MISC"} and paper.get("order_line_id"):
+            number = _dongkang_identity(paper.get("order_no"))
+            if row.get("order_line_id") and row["order_line_id"] != paper["order_line_id"]:
+                return False
+            if number and contract == number:
+                return not item or item == old_item
+            if number and item == number:
+                return not contract or contract == old_contract
+            if not contract or not item:
+                return False
+        return (contract, item) == (old_contract, old_item)
+
     used, result = set(), []
     for row in rows:
         if any(not row.get(key) or row[key] == "待复核" for key in ("paper_quality", "specification")):
             raise HTTPException(409, "后补原单缺少纸质或规格，不能自动匹配")
         matches = [paper for paper in data["lines"] if paper["id"] not in used
             and not material_conflicts(row, paper, dongkang_delivery=True)
-            and all(_dongkang_identity(row.get(key)) == _dongkang_identity(paper.get(key)) for key in ("contract_no", "item_no"))
+            and same_identity(row, paper)
             and row.get("unit") == paper.get("unit") and paper.get("currency", "CNY") == "CNY"
             and Decimal(str(row["delivered_quantity"])) == Decimal(str(paper["quantity"]))]
         if len(matches) != 1:

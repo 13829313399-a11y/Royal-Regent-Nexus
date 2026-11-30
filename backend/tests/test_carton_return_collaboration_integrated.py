@@ -126,22 +126,18 @@ def test_cross_month_cash_and_corrected_return_date_preserve_both_ledgers(monkey
         assert corrected.status_code == 200, corrected.text
         assert client.post(url, json=correction).json() == corrected.json()
         row = return_detail(client, movement_id)
-        assert row["date_reconfirmation_required"] and D(row["cash_confirmed_amount"]) == 6
+        assert not row["date_reconfirmation_required"] and D(row["cash_confirmed_amount"]) == 6
         assert stock_facts(client) == original_stock
         for period, document in [("2026-10", october), ("2026-11", november)]:
             frozen = next(doc for doc in workspace(client, period)["documents"] if doc["id"] == document["id"])
             assert frozen["stale"] is False and frozen["sources"] == document["sources"]
-        pending = save(client, workspace(client, "2026-08"))
-        assert pending["result"]["issues"]  # A date correction never silently reuses old acknowledgements.
+        assert "CONFIRM_DATE" not in row["allowed_actions"]
         supplier_login(client)
         row = return_detail(client, movement_id, external=True)
-        row, _ = return_action(client, row, "RECONFIRM_DATE", external=True)
+        assert "RECONFIRM_DATE" not in row["allowed_actions"]
         login_as(client, "carton_supervisor")
-        row = return_detail(client, movement_id)
-        row, _ = return_action(client, row, "CONFIRM_DATE")
-        assert not row["date_reconfirmation_required"] and D(row["cash_confirmed_amount"]) == 6
         refreshed = workspace(client, "2026-08")
-        document = save(client, refreshed, doc=pending)
+        document = save(client, refreshed)
         assert not document["result"]["issues"], document["result"]
         assert D(document["result"]["return_amount"]) == 6 and D(document["result"]["net_amount"]) == -6
         assert stock_facts(client) == original_stock

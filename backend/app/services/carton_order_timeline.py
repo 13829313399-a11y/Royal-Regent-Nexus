@@ -58,7 +58,7 @@ def _key(row):
 
 def order_timeline(db: Session, factory_id: str, *, customer_code: str = "", date_from: str = "",
                    date_to: str = "", search: str = "", order_id: str = "",
-                   inventory_key: str = "") -> CartonOrderTimelineOut:
+                   inventory_key: str = "", user=None) -> CartonOrderTimelineOut:
     _validate_dates(date_from, date_to)
     if order_id and inventory_key:
         raise HTTPException(422, "订单和无单库存筛选不能同时指定")
@@ -66,8 +66,13 @@ def order_timeline(db: Session, factory_id: str, *, customer_code: str = "", dat
     def scoped(model):
         return list(db.scalars(select(model).where(model.factory_id == factory_id)))
 
-    orders = {row.id: row for row in scoped(CartonOrder)
-              if not customer_code or row.customer_code == customer_code}
+    order_query = select(CartonOrder).where(CartonOrder.factory_id == factory_id)
+    if user is not None:
+        from app.services.carton_procurement import readable_order_predicate
+        order_query = order_query.where(readable_order_predicate(user, factory_id))
+    if customer_code:
+        order_query = order_query.where(CartonOrder.customer_code == customer_code)
+    orders = {row.id: row for row in db.scalars(order_query)}
     lines = {row.id: row for row in scoped(CartonOrderLine) if row.order_id in orders}
     from app.services.carton_order_split import plans
     split_records = {plan["id"]: plan for plan in plans(db, factory_id) if plan["order_id"] in orders}

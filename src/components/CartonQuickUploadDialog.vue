@@ -4,14 +4,14 @@ import { DialogRoot, DialogTrigger, DialogPortal, DialogOverlay, DialogContent, 
 import { FileUp, X } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { useAuthStore } from '@/stores/auth'
-import { cartonQuickAssetsApi, type AssetDepartment, type QuickAsset, type QuickAssetStatus, type QuickTarget, type QuickUploadBody } from '@/api/cartonQuickAssets'
+import { cartonQuickAssetsApi, type AssetDepartment, type QuickAsset, type QuickAssetStatus, type QuickTarget, type QuickUploadBody, type CartonDocumentContext } from '@/api/cartonQuickAssets'
 import { canBindWarehouseSchedule, canQuickAsset, departmentLabel, matchesTargetSearch, quickStatusLabel, responseStatus, suggestedContract, targetLabel, targetOrderTime, targetPurchaseReferences, targetRef, uploadDepartments, viewerKey, warehouseTargetLabel, type QuickAudience } from '@/features/carton-procurement/quickAssets'
 import { getApiErrorMessage } from '@/lib/http'
 import { factoryContexts } from '@/data/enterpriseMock'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { saveUploadQueue, uploadSelection, validateUploadFiles, type QueuedUpload } from '@/features/carton-procurement/quickUploadQueue'
 
-const props = defineProps<{ factoryId: string; audience: QuickAudience; disabled?: boolean; supplierFactories?: string[] }>()
+const props = defineProps<{ factoryId: string; audience: QuickAudience; orderContext?: CartonDocumentContext; disabled?: boolean; supplierFactories?: string[] }>()
 const emit = defineEmits<{ saved: [asset: QuickAsset] }>()
 const auth = useAuthStore(), formId = useId()
 const open = ref(false), mode = ref<'file' | 'text'>('file'), text = ref('')
@@ -30,7 +30,7 @@ const frozen = shallowRef<{ factory: string; body: QuickUploadBody; file?: File 
 const departments = computed(() => uploadDepartments(auth, props.factoryId, props.audience).filter(d => canQuickAsset(auth, props.factoryId, d, 'read')))
 const canWrite = computed(() => !!department.value && departments.value.includes(department.value))
 const canConfirm = computed(() => canWrite.value)
-const context = computed(() => JSON.stringify([props.factoryId, props.audience, viewerKey(auth)]))
+const context = computed(() => JSON.stringify([props.factoryId, props.audience, props.orderContext, viewerKey(auth)]))
 const sharedFactories = ref<string[]>([])
 const sharingMode = ref<'SUPPLIER' | 'INTERNAL'>('SUPPLIER')
 const hasUnknown = computed(() => queue.value.some(row => row.state === 'unknown'))
@@ -38,8 +38,10 @@ const batchStarted = computed(() => queue.value.some(row => row.state !== 'pendi
 const activeLocked = computed(() => activeFile.value?.state === 'saved' || activeFile.value?.state === 'unknown')
 const savedCount = computed(() => queue.value.filter(row => row.state === 'saved').length)
 const pendingCount = computed(() => queue.value.length - savedCount.value)
+const unlinkedForLater = computed(() => queue.value.filter(row => row.state === 'pending'
+  && !row.request && !row.needsReview && !row.associationTouched && !row.chosenTargets.length))
 const rowState = { pending: '待保存', saving: '保存中', saved: '已保存', failed: '保存失败', unknown: '结果待核实' }
-const warehouseScope = computed(() => props.audience === 'warehouse' && canBindWarehouseSchedule(auth, props.factoryId, department.value))
+const warehouseScope = computed(() => !props.orderContext && props.audience === 'warehouse' && canBindWarehouseSchedule(auth, props.factoryId, department.value))
 const targetScope = computed(() => warehouseScope.value ? 'WAREHOUSE' as const : props.audience === 'sales' ? 'PENDING_SCHEDULE' as const : 'ORDERS' as const)
 const visibleTargets = computed(() => candidates.value.filter(target => matchesTargetSearch(target, orderSearch.value)))
 const contractMatches = computed(() => contract.value ? candidates.value.filter(x => x.contract_no.trim().toUpperCase() === contract.value.trim().toUpperCase()) : [])
@@ -47,6 +49,11 @@ const shareOptions = computed(() => factoryContexts.filter(x => (props.supplierF
 const validContent = computed(() => !!text.value.trim() && text.value.length <= 20000)
 const canSave = computed(() => {
   if (!canWrite.value || busy.value) return false
+  if (props.orderContext) {
+    const key = props.orderContext.fingerprint
+    const rows = mode.value === 'text' ? [textSelection] : queue.value.filter(row => row.state !== 'saved')
+    if (!key || !loaded.value || candidateError.value || !rows.every(row => row.chosenTargets.includes(key))) return false
+  }
   if (mode.value === 'file') return pendingCount.value > 0 && queue.value.every(row => row.state === 'saved' || row.request
     || !row.needsReview && row.chosenTargets.length <= 100 && (row.associationTouched && !row.chosenTargets.length || !row.contract && !row.chosenTargets.length
       || loaded.value && !loading.value && !candidateError.value))
@@ -93,6 +100,7 @@ function removeFile(id: string) {
 }
 watch([mode, text], () => {
   if (mode.value !== 'text') return
+  if (props.orderContext) { suggestSingleTarget(); return }
   Object.assign(textSelection, uploadSelection(), { contract: suggestedContract(text.value, false) })
   textSelection.orderSearch = textSelection.contract
   suggestSingleTarget()
@@ -101,6 +109,12 @@ function suggestSingleTarget() {
   if (!loaded.value || loading.value) return
   for (const row of [...queue.value, textSelection]) {
     if (row.needsReview || row.associationTouched || 'request' in row && row.request || 'state' in row && row.state === 'saved') continue
+    if (props.orderContext) {
+      const anchor = candidates.value.find(t => t.id === props.orderContext?.id && t.kind === props.orderContext.kind
+        && t.fingerprint === props.orderContext.fingerprint)
+      if (anchor) { row.chosenTargets = [anchor.fingerprint]; row.associationTouched = true; row.orderSearch = '' }
+      continue
+    }
     const matches = row.contract ? candidates.value.filter(target => target.contract_no.trim().toUpperCase() === row.contract.trim().toUpperCase()) : []
     row.chosenTargets = matches.length === 1 && matches[0]!.schedule_state !== 'REVIEW' ? [matches[0]!.fingerprint] : []
   }
@@ -108,6 +122,10 @@ function suggestSingleTarget() {
 watch([contract, candidates, loaded, loading], suggestSingleTarget)
 function clearLinks() { selection.value.needsReview = false; associationTouched.value = true; chosenTargets.value = []; orderSearch.value = '' }
 function confirmSelection() { selection.value.needsReview = false; associationTouched.value = true }
+function leaveUnlinkedForLater() {
+  if (props.orderContext || busy.value || hasUnknown.value) return
+  for (const row of unlinkedForLater.value) row.associationTouched = true
+}
 function applyLinksToOthers() {
   if (busy.value || hasUnknown.value || !activeFile.value || selection.value.needsReview || !loaded.value || loading.value || candidateError.value) return
   for (const row of queue.value) if (!row.request && row.state !== 'saved') {
@@ -123,6 +141,9 @@ async function loadCandidates(token: number) {
     const response = await cartonQuickAssetsApi.candidates(props.factoryId, department.value as AssetDepartment, '', searchController.signal, targetScope.value)
     if (token !== searchGeneration || original !== context.value) return
     const rows = response.filter(row => targetScope.value !== 'ORDERS' || row.kind !== 'SCHEDULE')
+    if (props.orderContext && !rows.some(t => t.kind === props.orderContext?.kind && t.id === props.orderContext.id && t.fingerprint === props.orderContext.fingerprint)) {
+      throw new Error('本单版本或权限已变化，请重新打开订单核对。')
+    }
     const available = new Set(rows.map(row => row.fingerprint))
     for (const row of [...queue.value, textSelection]) {
       if ('request' in row && row.request || 'state' in row && row.state === 'saved') continue
@@ -165,7 +186,8 @@ async function submit() {
     body: { request_id: createRandomUuid(), owner_department: department.value as AssetDepartment,
       shared_factory_ids: props.audience === 'supplier' ? [...sharedFactories.value] : [],
       ...(props.audience !== 'supplier' ? { sharing_mode: sharingMode.value } : {}),
-      targets: candidates.value.filter(x => chosenTargets.value.includes(x.fingerprint)).map(targetRef), target_scope: targetScope.value,
+      ...(props.orderContext ? { order_context: props.orderContext } : {}),
+        targets: candidates.value.filter(x => chosenTargets.value.includes(x.fingerprint)).map(targetRef), target_scope: targetScope.value,
       text: text.value, contract_number: contract.value.trim(), status: status.value,
       association: chosenTargets.value.length ? 'MANUAL' as const : 'NONE' as const,
     } }
@@ -186,21 +208,24 @@ async function submit() {
     } else { frozen.value = null; error.value = getApiErrorMessage(cause) }
   } finally { if (token === generation) busy.value = false }
 }
-async function submitFiles() {
+async function submitFiles(only?: QueuedUpload) {
+  if (busy.value) return
   const original = context.value, token = ++generation
   const current = () => token === generation && original === context.value
   busy.value = true; error.value = ''; saveController = new AbortController()
   try {
-    const latest = await saveUploadQueue(queue.value, {
+    const latest = await saveUploadQueue(only ? [only] : queue.value, {
       current,
       request: row => ({ factory: props.factoryId, file: row.file, body: {
         request_id: createRandomUuid(), owner_department: department.value as AssetDepartment,
         shared_factory_ids: props.audience === 'supplier' ? [...sharedFactories.value] : [],
         ...(props.audience !== 'supplier' ? { sharing_mode: sharingMode.value } : {}),
+        ...(props.orderContext ? { order_context: props.orderContext } : {}),
         targets: candidates.value.filter(target => row.chosenTargets.includes(target.fingerprint)).map(targetRef), target_scope: targetScope.value,
         text: '', contract_number: row.contract, status: status.value, association: row.chosenTargets.length ? 'MANUAL' : 'NONE',
       } }),
       upload: request => cartonQuickAssetsApi.upload(request.factory, request.body, request.file, saveController.signal),
+      verify: request => cartonQuickAssetsApi.uploadResult(request.factory, request.body, saveController.signal),
     })
     if (!current()) return
     success.value = `已保存 ${savedCount.value} 个文件${pendingCount.value ? `，还有 ${pendingCount.value} 个待处理` : ''}`
@@ -208,7 +233,7 @@ async function submitFiles() {
     if (!pendingCount.value) open.value = false
     else {
       activeId.value = queue.value.find(row => row.state !== 'saved')?.id || ''
-      error.value = hasUnknown.value ? '部分文件保存结果尚未确认。成功文件不会重传，请原样重试核实其余文件。' : '部分文件未保存，请按文件旁的提示处理后重试。'
+      error.value = hasUnknown.value ? '这一件保存结果待核对，后面的文件已暂停。请重试该件，再继续上传。' : '部分文件未保存，请按文件旁的提示处理后重试。'
       if (!hasUnknown.value && queue.value.some(row => row.needsReview)) search()
     }
   } finally { if (current()) busy.value = false }
@@ -228,10 +253,14 @@ onBeforeUnmount(() => { generation++; searchGeneration++; clearTimeout(timer); s
         </header>
         <div class="min-h-0 space-y-4 overflow-y-auto p-4 sm:p-5">
           <section v-if="mode === 'file' && (queue.length > 1 || queue.some(row => row.error))" aria-label="本批文件" class="space-y-2">
-            <p class="text-sm font-semibold" role="status">共 {{ queue.length }} 个文件 · 已保存 {{ savedCount }} 个 · 待处理 {{ pendingCount }} 个</p>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="text-sm font-semibold" role="status">共 {{ queue.length }} 个文件 · 已保存 {{ savedCount }} 个 · 待处理 {{ pendingCount }} 个</p>
+              <Button v-if="!orderContext && queue.length > 1 && unlinkedForLater.length" type="button" variant="outline" size="sm"
+                :disabled="busy || hasUnknown" @click="leaveUnlinkedForLater">未选订单的文件先不关联</Button>
+            </div>
             <ul class="max-h-48 space-y-2 overflow-y-auto">
               <li v-for="(row, index) in queue" :key="row.id" class="rounded-lg border p-2" :class="row.id === activeId ? 'border-primary bg-primary/5' : 'border-border'">
-                <div class="flex items-start gap-2"><button type="button" :disabled="busy" :aria-label="`查看文件 ${index + 1} ${row.file.name}`" :aria-pressed="row.id === activeId" class="min-w-0 flex-1 break-all text-left text-sm font-semibold underline-offset-2 hover:underline" @click="activeId = row.id">{{ index + 1 }}. {{ row.file.name }}<span class="mt-1 block text-xs font-normal text-muted-foreground">{{ rowState[row.state] }} · {{ row.chosenTargets.length ? `关联 ${row.chosenTargets.length} 条` : '暂不关联' }}</span></button><button v-if="!row.request && row.state !== 'saved'" type="button" :disabled="busy || hasUnknown" :aria-label="`移除文件 ${index + 1} ${row.file.name}`" class="shrink-0 text-xs text-primary underline" @click="removeFile(row.id)">移除</button></div>
+                <div class="flex items-start gap-2"><button type="button" :disabled="busy" :aria-label="`查看文件 ${index + 1} ${row.file.name}`" :aria-pressed="row.id === activeId" class="min-w-0 flex-1 break-all text-left text-sm font-semibold underline-offset-2 hover:underline" @click="activeId = row.id">{{ index + 1 }}. {{ row.file.name }}<span class="mt-1 block text-xs font-normal text-muted-foreground">{{ rowState[row.state] }} · {{ row.chosenTargets.length ? `关联 ${row.chosenTargets.length} 条` : '暂不关联' }}</span></button><button v-if="!row.request && row.state !== 'saved'" type="button" :disabled="busy || hasUnknown" :aria-label="`移除文件 ${index + 1} ${row.file.name}`" class="shrink-0 text-xs text-primary underline" @click="removeFile(row.id)">移除</button><button v-if="!busy && (row.state === 'unknown' || (row.state === 'failed' && !row.needsReview))" type="button" class="shrink-0 text-xs text-primary underline" :aria-label="'重试 ' + row.file.name" @click="submitFiles(row)">重试本件</button></div>
                 <p v-if="row.error" role="alert" class="mt-2 break-words text-xs text-destructive">{{ row.error }}</p>
               </li>
             </ul>
@@ -255,7 +284,8 @@ onBeforeUnmount(() => { generation++; searchGeneration++; clearTimeout(timer); s
               <p class="text-xs text-muted-foreground">选择这份资料适用的订单，货号和 PO 从订单带出，不用重复填写。同合同的资料不一定通用。</p>
               <p class="text-xs text-muted-foreground">{{ warehouseScope ? '未建单可以先勾选排期。从同一条排期建单后，订单里可查看这份资料。' : audience === 'sales' ? '勾选后，仓库能在对应排期看到资料，下单时会沿用关联。' : '这里只显示可关联的已建采购单、样板和杂单。勾选关联不会提交采购。' }}</p>
               <input v-model="orderSearch" aria-label="搜索关联订单" :placeholder="warehouseScope ? '搜索客户、合同、货号、PO / SO 或单号' : '搜索客户、合同 / PO、货号'" class="h-10 w-full min-w-0 rounded-lg border border-input bg-card px-3 text-sm">
-              <p v-if="contract && loaded && !associationTouched" class="text-xs text-muted-foreground">识别到合同 {{ contract }}；{{ contractMatches.length > 1 ? `找到 ${contractMatches.length} 条订单，请按货号、PO 勾选适用订单，不会自动全选。` : chosenTargets.length ? '仅找到一条匹配订单，已推荐勾选，请核对后保存。' : '请核对并勾选对应订单，也可暂不关联。' }}</p>
+              <p v-if="orderContext" class="text-sm font-semibold text-primary">将关联本单。其他适用订单可在下方勾选。</p>
+              <p v-if="!orderContext && contract && loaded && !associationTouched" class="text-xs text-muted-foreground">识别到合同 {{ contract }}；{{ contractMatches.length > 1 ? `找到 ${contractMatches.length} 条订单，请按货号、PO 勾选适用订单，不会自动全选。` : chosenTargets.length ? '仅找到一条匹配订单，已推荐勾选，请核对后保存。' : '请核对并勾选对应订单，也可暂不关联。' }}</p>
               <p v-if="loading" role="status" class="text-sm text-muted-foreground">正在读取可关联订单…</p>
               <div v-else-if="candidateError" role="alert" class="space-y-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm" data-testid="association-load-error">
                 <p class="font-semibold text-destructive">未能读取可关联订单。</p>
@@ -265,12 +295,12 @@ onBeforeUnmount(() => { generation++; searchGeneration++; clearTimeout(timer); s
                 <p v-else>可重新查询；也可选择暂不关联，再点击下方“保存”。暂不关联的资料不会自动挂到订单上。</p>
                 <div class="flex flex-wrap gap-2">
                   <Button type="button" variant="outline" size="sm" @click="search()">重新查询</Button>
-                  <Button v-if="!associationTouched || chosenTargets.length" type="button" variant="outline" size="sm" @click="clearLinks">暂不关联，继续保存</Button>
+                  <Button v-if="!orderContext && (!associationTouched || chosenTargets.length)" type="button" variant="outline" size="sm" @click="clearLinks">暂不关联，继续保存</Button>
                 </div>
               </div>
               <div v-else class="max-h-56 space-y-1 overflow-y-auto">
                 <label v-for="target in visibleTargets" :key="target.fingerprint" class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3 text-sm has-[:checked]:border-primary has-[:checked]:bg-primary/5">
-                  <input v-model="chosenTargets" type="checkbox" :value="target.fingerprint" class="mt-1 shrink-0" @change="confirmSelection">
+                  <input v-model="chosenTargets" :disabled="!!orderContext && target.fingerprint === orderContext.fingerprint" type="checkbox" :value="target.fingerprint" class="mt-1 shrink-0" @change="confirmSelection">
                   <span v-if="warehouseScope" class="min-w-0">
                     <span class="block break-words font-semibold">{{ warehouseTargetLabel(target) }}</span>
                     <span v-if="targetPurchaseReferences(target, true)" class="mt-1 block break-words text-xs text-muted-foreground">{{ targetPurchaseReferences(target, true) }}</span>
