@@ -58,7 +58,7 @@
       {
         "path": "backend/app/api/qc_department.py",
         "symbol": "inspection_sheet_request",
-        "sha256": "3b210072bd3bf30bd2854fe8e8b35ee5d65f18d856c3c213a2046814ca1027e3"
+        "sha256": "ce7ca058662400228c33667e7e23632e5d9fc789e05d88b72ede2afccddee51f"
       },
       {
         "path": "src/views/QcOperationsCenterView.vue",
@@ -68,12 +68,12 @@
       {
         "path": "backend/app/services/qc_workflow.py",
         "symbol": "create_tasks",
-        "sha256": "0c4b5fbdcdbdb3cea777044250d16b3f0372041c195b665cd917ec59effa2fb9"
+        "sha256": "7bed39dfedc3ce42cc48312e8b16ce359de69f9e7c52ffbc9f2c075f09333003"
       },
       {
         "path": "backend/app/services/qc_inspection_sheet.py",
         "symbol": "def save",
-        "sha256": "aea0723e2df960c33502a821ba2793210a0339416c2fe181f6a81f33fa6254cd"
+        "sha256": "e0c77ed22ddd59082e384695b5a15bf7116eb89cc21f3856621631912bdf9a12"
       },
       {
         "path": "services/qc-department/qc-inspection-sheet.js",

@@ -69,6 +69,13 @@ def install_stateful_upstream(monkeypatch, *, records=None, defect_lib=None, par
                 state["versions"].pop(str(record_id), None)
                 state["generations"].pop(str(record_id), None)
             return httpx.Response(200, json={"ok": True, "results": outcome})
+        if path == "api/records":
+            rows = {row["id"]: row for row in state["records"]}
+            for record in json.loads(body).get("records", []):
+                rows[record["id"]] = record
+                state["versions"][str(record["id"])] = uuid4().hex
+            state["records"] = list(rows.values())
+            return httpx.Response(200, json={"ok": True})
         if path == "api/defects":
             payload = json.loads(body) if body else {}
             state["defectLib"] = list(payload.get("defectLib") or [])
@@ -803,8 +810,10 @@ def test_withdrawn_linked_legacy_record_does_not_reappear_as_standalone(monkeypa
         legacy = {"id": 402, "status": "rejected", "result": "PASS", "client": "OLD",
                   "orderNo": "LINKED", "productNo": "SKU", "inspDate": "2026-11-26"}
         actor = {"id": "user-qc-test", "name": "QC 数据管理员"}
-        qc_workflow.create_entry("huaxing", {"recordId": 402}, actor, legacy)
         state = install_stateful_upstream(monkeypatch, records=[legacy])
+        task = qc_workflow.create_entry("huaxing", {"recordId": 402}, actor, legacy)
+        with qc_workflow.store(True) as conn:
+            conn.execute("UPDATE tasks SET payload=json_remove(payload,'$.legacyGeneration') WHERE id=?", (task["id"],))
         login_qc_test(client)
         entries = frame_base(client) + "api/inspection-sheet/entries"
         review = frame_base(client) + "api/inspection-sheet/review"
@@ -854,6 +863,194 @@ def test_replacement_cannot_be_bound_to_a_legacy_workflow_on_its_first_sheet_rea
         current, = client.get(review + "/entries").json()["items"]
         assert current["poNo"] == "FIRST-RESTORATION" and not current.get("workflowId")
         assert state["deleted_calls"] == [] and state["records"] == [newer]
+
+
+@pytest.mark.parametrize("has_start", (False, True))
+def test_history_link_and_delete_keep_same_id_generations_independent(monkeypatch, has_start):
+    with make_client(monkeypatch) as client:
+        from app.services import qc_workflow
+
+        original = {"id": 501, "status": "rejected", "result": "PASS", "client": "DEMO",
+                    "orderNo": "PO-OLD", "productNo": "SKU", "updatedAt": "2026-11-26T01:00:00Z"}
+        state = install_stateful_upstream(monkeypatch, records=[original])
+        login_qc_test(client)
+        base = frame_base(client)
+        workbench = base + "api/inspection-sheet/entries"
+        review = base + "api/inspection-sheet/review/entries"
+        link = base + "api/workflow/legacy"
+        old_entry, = client.get(workbench).json()["items"]
+        linked = client.post(link, json={"recordId": 501})
+        assert linked.status_code == 200, linked.text
+        old = linked.json()
+
+        restored = {**original, "status": "approved", "orderNo": "PO-NEW"}
+        state["records"] = [restored]
+        state["versions"]["501"] = uuid4().hex
+        state["generations"]["501"] = uuid4().hex
+        if has_start:
+            state["generation_starts"]["501"] = qc_workflow.now()
+        login_as(client, "qc_supervisor")
+        supervisor = frame_base(client)
+        returned = client.post(supervisor + "api/workflow/legacy-review", json={
+            "recordId": 501, "updatedAt": restored["updatedAt"], "action": "return", "reason": "补充验货",
+        })
+        assert returned.status_code == 200, returned.text
+        assert returned.json()["orderNo"] == "PO-NEW" and returned.json()["status"] == "rejected"
+
+        login_qc_test(client)
+        restored = state["records"][0]
+        corrected = {**restored, "remark": "新订单备注"}
+        assert client.post(base + "api/records", json={"records": [corrected]}).status_code == 200
+        assert state["records"] == [corrected]
+        def get_rows():
+            return {row["poNo"]: row for path in (workbench, review) for row in client.get(path).json()["items"]}
+        before = get_rows()
+        assert before["PO-OLD"]["id"] == old_entry["id"] and before["PO-OLD"]["workflowId"] == old["id"]
+        assert not before["PO-NEW"].get("workflowId")
+        linked = client.post(link, json={"recordId": 501})
+        assert linked.status_code == 200, linked.text
+        new = linked.json()
+        assert new["id"] != old["id"] and new["legacyOriginal"]["orderNo"] == "PO-NEW"
+        assert client.post(link, json={"recordId": 501}).json()["id"] == new["id"]
+        assert client.post(base + "api/records/delete", json={"ids": [501]}).status_code == 409
+
+        rows = get_rows()
+        assert {name: row["workflowId"] for name, row in rows.items()} == {"PO-OLD": old["id"], "PO-NEW": new["id"]}
+        assert rows["PO-NEW"]["id"] == before["PO-NEW"]["id"]
+        item = rows["PO-NEW"]
+        delete = review.removesuffix('/entries') + '/delete' if item["reviewState"] == "pending" else workbench + '/delete'
+        response = client.post(delete, json={
+            "entries": [{"id": item["id"], "revision": item["revision"]}], "requestKey": uuid4().hex,
+        })
+        assert response.status_code == 200 and response.json()["succeeded"] == 1, response.text
+        assert get_rows()["PO-OLD"]["workflowId"] == old["id"]
+        with qc_workflow.store() as conn:
+            assert qc_workflow.unpack(conn, qc_workflow.get(conn, "huaxing", old["id"])) == old
+            assert [row["id"] for row in conn.execute("SELECT id FROM tasks")] == [old["id"]]
+            assert [row["id"] for row in conn.execute("SELECT id FROM deleted_tasks")] == [new["id"]]
+
+
+@pytest.mark.parametrize(("duplicate_mirror", "same_po"), ((False, False), (True, False), (False, True)))
+def test_delete_rejects_preupgrade_wrong_legacy_workflow_binding(monkeypatch, duplicate_mirror, same_po):
+    with make_client(monkeypatch) as client:
+        from app.services import qc_inspection_sheet as sheet, qc_workflow
+
+        original = {"id": 502, "status": "rejected", "client": "DEMO",
+                    "orderNo": "PO-OLD", "productNo": "SKU", "deliveryNo": "DEL-OLD"}
+        state = install_stateful_upstream(monkeypatch, records=[original])
+        login_qc_test(client)
+        base = frame_base(client)
+        entries = base + "api/inspection-sheet/entries"
+        old, = client.get(entries).json()["items"]
+        linked = client.post(base + "api/workflow/legacy", json={"recordId": 502})
+        assert linked.status_code == 200, linked.text
+        task_id = linked.json()["id"]
+        with qc_workflow.store(True) as conn:
+            payload = json.loads(qc_workflow.get(conn, "huaxing", task_id)["payload"])
+            payload.pop("legacyGeneration")
+            conn.execute("UPDATE tasks SET payload=? WHERE id=?", (qc_workflow.dump(payload), task_id))
+        state["records"] = [{**original, "orderNo": "PO-OLD" if same_po else "PO-NEW", "deliveryNo": "DEL-NEW"}]
+        state["versions"]["502"] = uuid4().hex
+        state["generations"]["502"] = uuid4().hex
+        state["generation_starts"]["502"] = qc_workflow.now()
+        new = next(row for row in client.get(entries).json()["items"] if row["id"] != old["id"])
+        with sheet.store(True) as conn:
+            conn.execute("UPDATE entries SET base=json_set(base,'$.workflowId',?) WHERE id=?", (task_id, new["id"]))
+            if not duplicate_mirror:
+                conn.execute("UPDATE entry_details SET deleted_at=? WHERE entry_id=?", (qc_workflow.now(), old["id"]))
+
+        response = client.post(entries + "/delete", json={
+            "entries": [{"id": new["id"], "revision": new["revision"]}], "requestKey": uuid4().hex,
+        })
+        result = response.json()["results"][0]
+        assert result["status"] == 409 and "核对后才能删除" in result["message"]
+        with qc_workflow.store() as conn:
+            assert qc_workflow.get(conn, "huaxing", task_id)
+            assert not conn.execute("SELECT 1 FROM deleted_tasks").fetchone()
+        assert state["deleted_calls"] == []
+
+
+def test_out_of_order_history_sync_reuses_a_rekeyed_generation(monkeypatch, tmp_path):
+    from app.services import qc_inspection_sheet as sheet, qc_workflow
+    monkeypatch.setattr(sheet.settings, "qc_department_data_dir", str(tmp_path / "sync-companies"))
+
+    factory = "huaxing"
+    actor = {"id": "actor", "name": "QC"}
+    prior = {"id": 503, "status": "rejected", "orderNo": "PO-OLD"}
+    restored = {**prior, "orderNo": "PO-NEW"}
+    original_generation = {"503": uuid4().hex}
+    new_generation = {"503": uuid4().hex}
+    request = {"recordId": 503}
+    original = qc_workflow.create_entry(factory, request, actor, prior, legacy_generation=original_generation["503"])
+    starts = {"503": qc_workflow.now()}
+
+    def candidates(record, tasks, generations, since=None):
+        return sheet.candidates(factory, [record], tasks, [], legacy_generations=generations, generation_starts=since)
+
+    sheet.sync(factory, candidates(prior, [original], original_generation), legacy_generations=original_generation)
+    held = candidates(restored, [original], new_generation, starts)
+    rows = sheet.sync(factory, candidates(restored, [original], new_generation, starts),
+                      legacy_generations=new_generation, generation_starts=starts)["items"]
+    entry_id = next(row["id"] for row in rows if row["poNo"] == "PO-NEW")
+    new = sheet.link_legacy_record(factory, request, actor, restored, False, new_generation, starts)
+
+    sheet.sync(factory, candidates(prior, [original, new], original_generation), legacy_generations=original_generation)
+    rows = sheet.sync(factory, held, legacy_generations=new_generation, generation_starts=starts)["items"]
+    by_po = {row["poNo"]: row for row in rows}
+    assert len(rows) == 2 and by_po["PO-NEW"]["id"] == entry_id
+    assert by_po["PO-NEW"]["workflowId"] == new["id"] and by_po["PO-OLD"]["workflowId"] == original["id"]
+
+
+def test_delayed_raw_history_sync_preserves_the_original_link_after_restore(monkeypatch, tmp_path):
+    from app.services import qc_inspection_sheet as sheet, qc_workflow
+    monkeypatch.setattr(sheet.settings, "qc_department_data_dir", str(tmp_path / "sync-companies"))
+
+    factory = "huaxing"
+    actor = {"id": "actor", "name": "QC"}
+    original = {"id": 504, "status": "rejected", "orderNo": "PO-OLD"}
+    original_generation = {"504": uuid4().hex}
+    held = sheet.candidates(factory, [original], [], [], legacy_generations=original_generation)
+    prior, = sheet.sync(factory, held, legacy_generations=original_generation)["items"]
+    task = sheet.link_legacy_record(factory, {"recordId": 504}, actor, original, False, original_generation, {})
+
+    restored = {**original, "orderNo": "PO-NEW"}
+    generation = {"504": uuid4().hex}
+    starts = {"504": qc_workflow.now()}
+    fresh = sheet.candidates(factory, [restored], [task], [], legacy_generations=generation, generation_starts=starts)
+    sheet.sync(factory, fresh, legacy_generations=generation, generation_starts=starts)
+    delayed, = sheet.sync(factory, held, legacy_generations=original_generation)["items"]
+    assert delayed["id"] == prior["id"] and delayed["workflowId"] == task["id"]
+    with sheet.store() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM entries WHERE factory=?", (factory,)).fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("wrong_key", (False, True))
+def test_sync_preserves_new_mirror_evidence_when_old_binding_was_wrong(monkeypatch, tmp_path, wrong_key):
+    from app.services import qc_inspection_sheet as sheet, qc_workflow
+    monkeypatch.setattr(sheet.settings, "qc_department_data_dir", str(tmp_path / "sync-companies"))
+
+    factory = "huaxing"
+    actor = {"id": "actor", "name": "QC"}
+    original = {"id": 505, "status": "rejected", "orderNo": "PO-OLD"}
+    old = qc_workflow.create_entry(factory, {"recordId": 505}, actor, original)
+    with qc_workflow.store(True) as conn:
+        conn.execute("UPDATE tasks SET payload=json_remove(payload,'$.legacyGeneration') WHERE id=?", (old["id"],))
+        old = qc_workflow.unpack(conn, qc_workflow.get(conn, factory, old["id"]))
+    restored = {**original, "orderNo": "PO-NEW"}
+    generation = {"505": uuid4().hex}
+    starts = {"505": qc_workflow.now()}
+    new, = sheet.sync(factory, sheet.candidates(factory, [restored], [], [], legacy_generations=generation),
+                     legacy_generations=generation)["items"]
+    with sheet.store(True) as conn:
+        conn.execute("""UPDATE entries SET source_key=coalesce(?,source_key),
+            base=json_set(base,'$.workflowId',?),remark='replacement evidence',edited=1 WHERE id=?""",
+            ("workflow:" + old["id"] if wrong_key else None, old["id"], new["id"]))
+    candidates = sheet.candidates(factory, [restored], [old], [], legacy_generations=generation, generation_starts=starts)
+    rows = sheet.sync(factory, candidates, legacy_generations=generation, generation_starts=starts)["items"]
+    by_po = {row["poNo"]: row for row in rows}
+    assert len(rows) == 2 and by_po["PO-OLD"]["workflowId"] == old["id"]
+    assert by_po["PO-NEW"]["id"] == new["id"] and by_po["PO-NEW"]["remark"] == "replacement evidence"
+    assert not by_po["PO-NEW"].get("workflowId")
 
 
 def test_linking_a_visible_legacy_row_invalidates_its_stale_delete(monkeypatch):

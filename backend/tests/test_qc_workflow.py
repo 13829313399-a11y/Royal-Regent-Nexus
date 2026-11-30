@@ -244,6 +244,28 @@ def test_returned_legacy_keeps_original_snapshot_and_new_revision_attachments(db
     with pytest.raises(HTTPException):wf.create_entry('huaxing',{'recordId':23},ACTOR,{**record,'id':23,'status':'approved'})
 
 
+def test_pre_generation_task_reuses_only_compatible_original():
+    factory = 'huaxing'
+    original = {'id': 501, 'status': 'rejected', 'orderNo': 'PO-OLD', 'productNo': '001'}
+    request = {'recordId': original['id']}
+    task = wf.create_entry(factory, request, ACTOR, original)
+    with wf.store(True) as conn:
+        payload = json.loads(wf.get(conn, factory, task['id'])['payload'])
+        payload.pop('legacyGeneration')
+        conn.execute('UPDATE tasks SET payload=? WHERE id=?', (wf.dump(payload), task['id']))
+    gen1, gen2 = 'a' * 32, 'b' * 32
+    starts = {'501': '2099-01-01T00:00:00.000000+00:00'}
+    newer = {**original, 'orderNo': 'PO-NEW'}
+    assert wf.legacy_links(factory, generations={'501': gen1}, records=[original]) == {501: task['id']}
+    assert wf.legacy_links(factory, generations={'501': gen1}, records=[newer]) == {}
+    assert wf.legacy_links(factory, generations={'501': gen2}, generation_starts=starts, records=[original]) == {}
+    reused = wf.create_entry(factory, request, ACTOR, original, legacy_generation=gen1)
+    assert reused['id'] == task['id'] and reused['legacyGeneration'] == gen1
+    fresh = wf.create_entry(factory, request, ACTOR, newer, legacy_generation=gen2, generation_starts=starts)
+    assert fresh['id'] != task['id'] and fresh['sourceId'] == 'legacy-501:' + gen2
+    assert wf.legacy_links(factory, generations={'501': gen2}, records=[newer]) == {501: fresh['id']}
+
+
 def test_schedule_feedback_keeps_sales_notes_separate_from_inspection_issues(db):
     line=ingest(db)
     row=wf.sources(db,'huaxing')['items'][0]
