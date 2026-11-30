@@ -78,7 +78,7 @@
       {
         "path": "services/qc-department/qc-inspection-sheet.js",
         "symbol": "function pump",
-        "sha256": "edc5a7f6e28abd43c84ddc6123344b3a902f42d6c6833d5905b388c746a0c8ef"
+        "sha256": "bd90ca17a8d016e24f1ead7a70f1189b2e594c289d92b5194b80b7e9a14d3fd3"
       },
       {
         "path": "backend/app/services/qc_cumulative.py",
