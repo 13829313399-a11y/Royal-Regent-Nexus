@@ -113,21 +113,6 @@
     }
   }
 
-  function reviewToolbarGap(controls, host, anchor, width, height) {
-    const top = anchor.top + (anchor.height - height) / 2;
-    const occupied = [...controls.querySelectorAll('.qis-review-tabs,.qis-review-selects,.qis-review-search,.qis-review-batch-actions')]
-      .map(el => el.getBoundingClientRect())
-      .filter(rect => rect.width && rect.top < top + height && rect.bottom > top)
-      .sort((a, b) => b.right - a.right);
-    let right = anchor.left - 8;
-    for (const rect of occupied) {
-      if (rect.left >= right) continue;
-      if (rect.right + width + 8 <= right) break;
-      right = rect.left - 8;
-    }
-    return right - width < host.left + 8 ? null : {left:right - width - host.left, top:top - host.top};
-  }
-
   function followAnchor(host, rootEl, {mode, anchor, controls, mobile, onPlace}) {
     const img = mode === 'photo' ? host.querySelector('img') : null;
     const balloon = rootEl.querySelector('.qc-guide-balloon');
@@ -196,13 +181,10 @@
         const desiredRight = Math.min(hostRect.width - 4, anchorRect.right - hostRect.left + 8);
         const left = clamp(desiredRight - bodyW, 8, Math.max(8, hostRect.width - bodyW - 8));
         const top = ay + 3;
-        const table = host.querySelector('#reviewTableWrap')?.getBoundingClientRect();
-        const needsGap = table?.height && hostRect.top + top + bodyH + NECK + 4 > table.top;
-        const gap = needsGap ? reviewToolbarGap(controls, hostRect, anchorRect, bodyW + NECK, bodyH) : null;
-        const neckPos = gap ? bodyH / 2 : clamp(ax - left, 26, Math.max(26, bodyW - 26));
-        applyBalloonGeometry(balloon, {side: gap ? 'right' : 'top', bodyW, bodyH, neckPos});
-        balloon.style.left = `${Math.round(gap?.left ?? left)}px`;
-        balloon.style.top = `${Math.round(gap?.top ?? top)}px`;
+        const neckPos = clamp(ax - left, 26, Math.max(26, bodyW - 26));
+        applyBalloonGeometry(balloon, {side: 'top', bodyW, bodyH, neckPos});
+        balloon.style.left = `${Math.round(left)}px`;
+        balloon.style.top = `${Math.round(top)}px`;
       }
 
       if (!placed) {
