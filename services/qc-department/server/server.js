@@ -871,7 +871,12 @@ function getFilteredExportRecords(db, searchParams, overlay = {}) {
   const from = String(searchParams.get('dateFrom') || '').trim();
   const to = String(searchParams.get('dateTo') || '').trim();
   const referenceIds = new Set(referenceData(db).ids);
-  return getBootstrap(db).records.filter(r => !(overlay.hiddenIds || []).includes(r.id)).concat(overlay.records || []).filter(r => {
+  const hidden = new Set(overlay.hiddenIds || []);
+  const hiddenGenerations = overlay.hiddenGenerations || {};
+  const snapshot = getBootstrap(db, Object.keys(hiddenGenerations).length > 0);
+  const originals = snapshot.records.filter(r => !hidden.has(r.id) ||
+    (Object.hasOwn(hiddenGenerations, r.id) && hiddenGenerations[r.id] !== snapshot.recordGenerations[r.id]));
+  return originals.concat(overlay.records || []).filter(r => {
     if (search) {
       const haystack = [
         r.supplier, r.productNo, r.productName, r.client, r.processType, r.orderNo, r.deliveryNo,

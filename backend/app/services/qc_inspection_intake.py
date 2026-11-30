@@ -273,6 +273,17 @@ def manual(factory, actor, body):
     return append(factory, actor, 'manual:' + key, digest, [{'line': 1, 'fields': fields, 'photos': []}])
 
 
+def manual_order_changes(entry, patch):
+    """Validate corrections against the same contract as manual creation."""
+    if not entry['sourceKey'].startswith('desk:manual:'):
+        raise HTTPException(409, '只有验货台手动录入的记录可以更正订单字段')
+    fields = MANUAL_FIELDS - {'remark'}
+    if not isinstance(patch, dict) or not patch or patch.keys() - fields:
+        raise HTTPException(422, '手动录入更正字段不正确')
+    clean = clean_fields({key: patch.get(key, entry.get(key, '')) for key in fields}, manual=True)
+    return {key: value for key, value in clean.items() if entry.get(key) != value}
+
+
 def append(factory, actor, batch, digest, rows):
     prefix = 'desk:' + batch + ':'
     is_excel = batch.startswith('excel:')

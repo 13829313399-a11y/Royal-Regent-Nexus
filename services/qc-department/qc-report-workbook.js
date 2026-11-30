@@ -324,8 +324,8 @@ img{max-width:none}
 .wb-review-table [data-review-pin="1"]{--wb-pin:var(--wb-review-pin-1)}
 .wb-review-table [data-review-pin="2"]{--wb-pin:var(--wb-review-pin-2)}
 .wb-review-table [data-review-pin="3"]{--wb-pin:var(--wb-review-pin-3);box-shadow:1px 0 #a2b5a8}
-.wb-review-table [data-review-active]>td{background:#eff8f2}
-.wb-review-table [data-review-active]>td[data-review-pin]{background:#e4f2e8}
+.wb-review-table [data-review-active]>td.blank{background:#eff8f2}
+.wb-review-table [data-review-active]>td.blank[data-review-pin]{background:#e4f2e8}
 .wb-review-table [data-review-active]>th,.wb-review-table .wb-review-column{color:#205738;background:#d9ecdf}
 .wb-review-table .wb-review-row-button{width:100%;min-height:34px;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
 .wb-review-table .wb-review-row-button:is(:hover,:focus-visible){outline:2px solid #287447;outline-offset:-2px}
@@ -1147,6 +1147,8 @@ dialog.addEventListener('keydown',event=>{
   statusText.textContent='正在保存…';
   saving=(async()=>{
     let count=0;
+    try{reviewSource?.validateDrafts?.(changes);}
+    catch(error){statusText.textContent='未保存：'+error.message;return false;}
     while(changes.size){
       const [cell,value]=changes.entries().next().value;
       if(!receipt&&value===cell.value){changes.delete(cell);continue;}
@@ -1180,6 +1182,26 @@ dialog.addEventListener('keydown',event=>{
      setReviewNavigationDisabled(false);
     byId('wb-close').disabled=false;
     byId('wb-export').disabled=!book?.sheets.length;
+    const rebuilt=reviewSource?.rebuildAfterSave?.();
+    if(rebuilt){
+      // One row can change method before another row's save fails. Preserve the
+      // latter's draft, receipt and undo history across the conditional columns.
+      const id=reviewRow?.dataset.reviewEntry,field=active?.dataset.field;
+      const pending=new Map([...changes.keys()].map(cell=>[JSON.stringify([cell.customerKey,cell.field]),cell]));
+      for(const [addr,cell] of Object.entries(rebuilt.cells)){
+        rebuilt.cells[addr]=pending.get(JSON.stringify([cell.customerKey,cell.field]))??cell;
+      }
+      book=rebuilt;linkCells(book.cells);
+      for(const stack of [history.undo,history.redo]){
+        const retained=stack.map(step=>step.filter(({cell})=>changes.has(cell))).filter(step=>step.length);
+        stack.splice(0,stack.length,...retained);
+      }
+      const message=statusText.textContent;
+      drawSheet(sheet);
+      const target=sheetCells.find(td=>td.dataset.field===field&&td.closest('tr')?.dataset.reviewEntry===id);
+      if(target)selectCell(target,{focus:true,scroll:true});
+      statusText.textContent=message;
+    }
     reviewSource?.refreshAudit?.(grid);
     if(active){const cell=cellAt(active);valueInput.readOnly=!cell||Boolean(cell.choices);syncSelection();focusing=true;active.focus({preventScroll:true});focusing=false;}
   });

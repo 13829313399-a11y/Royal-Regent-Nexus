@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.time import business_today
 from app.db import get_db
 from app.models.auth import AuthUser
 from app.services.auth import AuthContext, can, get_current_user, has_permission_in_scope
@@ -129,6 +130,10 @@ def ui_context(user: AuthContext, factory_id: str) -> dict:
     write = allowed("result_write") and allowed("order_write")
     manage, export = allowed("customer_manage"), allowed("report_export")
     record_delete = allowed("record_delete")
+    result_write = has_permission_in_scope(user, "qc_inspection:result_write", factory_id, "qc")
+    workbench_delete = record_delete or (
+        result_write and has_permission_in_scope(user, "qc_inspection:order_write", factory_id, "qc")
+    )
     menus = ["dashboard", "sales-schedule", "records", "review", "inspection-summary", "analysis", "suppliers",
              "daily", "weekly", "monthly", "yearly", "supplier-report", "defectlib", "import"]
     perms = {key: {"v": 1, "e": 0, "a": 0, "m": 0} for key in menus}
@@ -143,7 +148,7 @@ def ui_context(user: AuthContext, factory_id: str) -> dict:
             "deleteAllowed": record_delete,
             "workflow": {"create": allowed("schedule_write") and allowed("order_write"), "edit": allowed("result_write"),
                          "review": allowed("review"),
-                         "reviewReads": has_permission_in_scope(user, "qc_inspection:result_write", factory_id, "qc"),
+                         "reviewReads": result_write, "workbenchDelete": workbench_delete,
                          "export": export, "manual": write, "delete": record_delete},
             "inspector": {"id": user.id, "name": user.display_name or user.username},
             "user": {"username": "nexus:" + user.id, "name": user.display_name or user.username,
@@ -165,6 +170,20 @@ async def upstream(method: str, path: str, params: list, body: bytes) -> httpx.R
 
 def _legacy_status(record: dict) -> str:
     return str(record.get("status") or "").strip() or "approved"
+
+
+async def legacy_snapshot(factory_id, message='历史记录读取失败，请重试'):
+    response = await upstream('GET', 'api/bootstrap',
+                              [('company', COMPANIES[factory_id]), ('sheetVersions', '1')], b'')
+    if response.status_code != 200:
+        raise HTTPException(503, message)
+    return response.json()
+
+
+def current_legacy_links(factory_id, snapshot):
+    return qc_workflow.legacy_links(factory_id, records=snapshot.get('records', []),
+                                    generations=snapshot.get('recordGenerations'),
+                                    generation_starts=snapshot.get('recordGenerationStarts'))
 
 
 @router.api_route("/{factory_id}/{asset_path:path}", methods=["GET", "HEAD", "POST"])
@@ -341,7 +360,8 @@ async def gateway(factory_id: str, asset_path: str, request: Request,
     if asset_path.startswith("api/inspection-summary/"):
         return await inspection_summary_request(asset_path.removeprefix("api/inspection-summary/"), request, db, user, factory_id)
     if asset_path.startswith("api/inspection-sheet/"):
-        return await inspection_sheet_request(asset_path.removeprefix("api/inspection-sheet/"), request, db, user, factory_id)
+        return await inspection_sheet_request(asset_path.removeprefix("api/inspection-sheet/"), request, db, user,
+                                              factory_id, desktop_workbench=True)
     if asset_path.startswith("api/schedule-example"):
         raise HTTPException(410,"示例功能已移除")
     if asset_path == "nexus-context.js" and request.method == "GET":
@@ -386,6 +406,7 @@ async def gateway(factory_id: str, asset_path: str, request: Request,
             raise HTTPException(413, "提交内容超过 32 MB")
     legacy_write = request.method == "POST" and asset_path in WRITE_PERMISSIONS and asset_path != "api/ai/ocr-extract"
     removed_keys = []
+    legacy_data = None
     if legacy_write:
         try:
             payload = json.loads(body)
@@ -403,10 +424,9 @@ async def gateway(factory_id: str, asset_path: str, request: Request,
             raise HTTPException(422, "删除编号必须为正整数")
         if not isinstance(payload.get("records", [] if asset_path == "api/records" else None), list):
             raise HTTPException(422, "缺少有效的记录列表")
-        if payload.get('records'):
-            existing_response = await upstream('GET','api/bootstrap',[('company',company)],b'')
-            if existing_response.status_code != 200: raise HTTPException(503,'无法核对历史记录锁定状态')
-            existing = {r['id']:r for r in existing_response.json().get('records',[])}
+        if payload.get('records') or payload.get('deletedIds') or asset_path == 'api/records/replace':
+            legacy_data = await legacy_snapshot(factory_id, '无法核对历史记录锁定状态')
+            existing = {r['id']: r for r in legacy_data.get('records', [])}
             for r in payload.get('records',[]):
                 if not isinstance(r, dict) or type(r.get('id')) is not int or not 0 < r['id'] <= 9007199254740991:
                     raise HTTPException(400, '记录 ID 必须为正整数')
@@ -419,11 +439,13 @@ async def gateway(factory_id: str, asset_path: str, request: Request,
                 if (asset_path == 'api/records' and prev
                         and _legacy_status(prev) in {'pending','approved'} and r != prev):
                     raise HTTPException(409,'已提交记录锁定，请由主管退回后修改')
-        links = qc_workflow.legacy_links(factory_id)
-        if set(payload.get("deletedIds", [])) & set(links):
-            raise HTTPException(409, "记录已进入验货修订流程，不能通过历史同步删除")
-        if links:
-            payload['records'] = [r for r in payload.get('records', []) if r.get('id') not in links]
+            links = current_legacy_links(factory_id, legacy_data)
+            if links and asset_path == 'api/records/replace':
+                raise HTTPException(409, '已有历史记录进入验货修订流程，不能批量清除或替换历史库')
+            if set(payload.get("deletedIds", [])) & set(links):
+                raise HTTPException(409, "记录已进入验货修订流程，不能通过历史同步删除")
+            if links:
+                payload['records'] = [r for r in payload.get('records', []) if r['id'] not in links]
     if asset_path in {"api/defects", "api/partners"} and request.method == "POST":
         key = "defectLib" if asset_path == "api/defects" else "partners"
         if "baseRevision" in payload and not (
@@ -480,30 +502,44 @@ async def gateway(factory_id: str, asset_path: str, request: Request,
         deleting = payload.get('ids', [])
         if not isinstance(deleting, list) or any(type(i) is not int or not 0 < i <= 9007199254740991 for i in deleting):
             raise HTTPException(422, '删除编号必须为正整数')
-        if set(deleting) & set(qc_workflow.legacy_links(factory_id)): raise HTTPException(409,'修订中的历史记录不能删除')
-    if asset_path == 'api/records/replace' and request.method == 'POST' and qc_workflow.legacy_links(factory_id):
-        raise HTTPException(409, '已有历史记录进入验货修订流程，不能批量清除或替换历史库')
+        if deleting:
+            legacy_data = await legacy_snapshot(factory_id, '无法核对历史记录锁定状态')
+            if set(deleting) & set(current_legacy_links(factory_id, legacy_data)):
+                raise HTTPException(409,'修订中的历史记录不能删除')
     if legacy_write:
         payload["_qc"] = {"actor": user.id, "removed": removed_keys}
         if asset_path in {"api/defects", "api/partners"} and "baseRevision" in payload:
             payload["_qc"]["baseRevision"] = payload["baseRevision"]
         if asset_path in {"api/records/delete", "api/records/replace", "api/reference-data/clear"} or payload.get("deletedIds"):
-            payload["_qc"]["protectedIds"] = await run_in_threadpool(qc_inspection_sheet.submitted_legacy_ids, factory_id)
+            snapshot = legacy_data or {}
+            payload["_qc"]["protectedIds"] = await run_in_threadpool(
+                qc_inspection_sheet.submitted_legacy_ids, factory_id,
+                generations=snapshot.get('recordGenerations'), generation_starts=snapshot.get('recordGenerationStarts'))
         body = json.dumps(payload).encode()
     params = [(k, v) for k, v in request.query_params.multi_items() if k not in {"company", "sheetVersions"}]
     params.append(("company", company))
-    export_records = qc_workflow.ledger_records(db, factory_id) if asset_path.startswith('api/export/') else []
-    plan_export = asset_path.startswith('api/export/') and request.query_params.get('dateBasis') == 'inspection-plan'
-    if export_records or plan_export:
-        export_body={'records':export_records,'hiddenIds':list(qc_workflow.legacy_links(factory_id))}
-        if plan_export:
-            snapshot = await upstream('GET', 'api/bootstrap', [('company',company)], b'')
-            if snapshot.status_code != 200:
-                raise HTTPException(503, '验货日期来源读取失败，请重试')
-            export_body['inspectionPlans'] = inspection_plan_dates(factory_id, snapshot.json().get('records', []))
-        result=await upstream('POST',asset_path,params,json.dumps(export_body).encode())
-    else:
-        result = await upstream(request.method, asset_path, params, bytes(body))
+    method = request.method
+    if asset_path.startswith('api/export/'):
+        has_deleted = await run_in_threadpool(qc_inspection_sheet.has_deleted_legacy_records, factory_id)
+        if has_deleted:
+            await archive_deleted_legacy_records(factory_id)
+        export_records = qc_workflow.ledger_records(db, factory_id)
+        plan_export = request.query_params.get('dateBasis') == 'inspection-plan'
+        if export_records or plan_export or has_deleted or qc_workflow.legacy_links(factory_id):
+            snapshot = await legacy_snapshot(factory_id, '验货来源读取失败，请重试')
+            records = snapshot.get('records', [])
+            generations = snapshot.get('recordGenerations') or {}
+            withdrawn = await run_in_threadpool(qc_inspection_sheet.isolated_legacy_ids, factory_id, records,
+                                                generations, snapshot.get('recordGenerationStarts'))
+            hidden = sorted(set(current_legacy_links(factory_id, snapshot)) | withdrawn)
+            # The sidecar rechecks the generation while reading the export rows.
+            hidden_generations = {record_id: token for record_id in hidden
+                                  if (token := qc_workflow.legacy_token(generations.get(str(record_id))))}
+            export_body = {'records': export_records, 'hiddenIds': hidden, 'hiddenGenerations': hidden_generations}
+            if plan_export:
+                export_body['inspectionPlans'] = inspection_plan_dates(factory_id, records)
+            method, body = 'POST', json.dumps(export_body).encode()
+    result = await upstream(method, asset_path, params, bytes(body))
     if asset_path == "api/bootstrap" and result.status_code == 200:
         payload = result.json()
         # An older private service may still return its legacy account data.
@@ -518,7 +554,7 @@ async def gateway(factory_id: str, asset_path: str, request: Request,
         return JSONResponse({"ready": bool(result.json().get("ready"))}, headers=NO_CACHE)
     headers = {**NO_CACHE, **{k: v for k, v in result.headers.items()
                             if k.lower() in {"content-type", "content-disposition"}}}
-    return Response(result.content, status_code=result.status_code, headers=headers)
+    return Response(result.content if request.method != 'HEAD' else b'', status_code=result.status_code, headers=headers)
 
 
 async def weekly_templates_request(path, request, db, user, factory_id):
@@ -654,7 +690,7 @@ async def archive_deleted_legacy_records(factory_id, entry_ids=None):
                             [(row['entry_id'], status) for row, status in zip(pending, results)])
 
 
-async def inspection_sheet_request(path, request, db, user, factory_id):
+async def inspection_sheet_request(path, request, db, user, factory_id, *, desktop_workbench=False):
     service = qc_inspection_sheet
     parts = path.split('/')
     actor = {'id': user.id, 'name': user.display_name or user.username}
@@ -681,14 +717,23 @@ async def inspection_sheet_request(path, request, db, user, factory_id):
         if view=='review':
             result['items']=[r for r in all_items if r.get('reviewState') in {'pending','approved'} or r.get('legacyCompleted')]
             # The inspection sheet supports self-review under result_write.
-            # The separate supervisor workflow keeps its own review permission.
-            if has_permission_in_scope(user, 'qc_inspection:result_write', factory_id, 'qc'):
+            can_edit = has_permission_in_scope(user, 'qc_inspection:result_write', factory_id, 'qc')
+            any_date = has_permission_in_scope(user, 'qc_inspection:review', factory_id, 'qc')
+            today = business_today()
+            for item in result['items']:
+                if item.get('reviewState') == 'approved' or item.get('legacyCompleted'):
+                    item['canRevoke'] = can_edit and service.can_revoke_approved(item, allow_any_date=any_date, today=today)
+            if can_edit:
                 reads = await run_in_threadpool(service.review_read_versions, factory_id, user.id)
                 for item in result['items']:
                     if item.get('reviewState') == 'pending':
                         item['reviewRead'] = reads.get(item['id']) == item['revision']
         else:
             result['items']=service.workbench_items(all_items)
+            if desktop_workbench:
+                # Sync can discover a newly linked task after list_tasks took its snapshot.
+                locked_tasks = {task['id'] for task in tasks if task['state'] not in qc_workflow.EDITABLE}
+                result['items'] = [item for item in result['items'] if item.get('workflowId') not in locked_tasks]
         return result
     if request.method in {'GET','HEAD'}:
         if path == 'options' and request.method == 'GET':
@@ -722,7 +767,10 @@ async def inspection_sheet_request(path, request, db, user, factory_id):
     exporting = path in {'print-preview', 'schedule-excel'}
     delete_scope = {'entries/delete': 'workbench', 'review/delete': 'pending',
                     'review/approved/delete': 'approved'}.get(path)
-    if delete_scope:
+    if delete_scope == 'workbench' and not can(user, 'qc_inspection:record_delete', factory_id, 'qc'):
+        _ensure_permission(db, user, 'qc_inspection:order_write', factory_id)
+        _ensure_permission(db, user, 'qc_inspection:result_write', factory_id)
+    elif delete_scope:
         _ensure_permission(db, user, 'qc_inspection:record_delete', factory_id)
     else:
         _ensure_permission(db, user, 'qc_inspection:report_export' if exporting else 'qc_inspection:result_write', factory_id)
@@ -751,9 +799,24 @@ async def inspection_sheet_request(path, request, db, user, factory_id):
     elif path == 'review/mark-read':
         result = await run_in_threadpool(service.mark_review_read, factory_id, user.id, body)
     elif path in {'review/confirm','review/revoke'}:
-        result=await run_in_threadpool(service.review_batch,factory_id,parts[1],body,actor)
+        any_date = has_permission_in_scope(user, 'qc_inspection:review', factory_id, 'qc')
+        result = await run_in_threadpool(service.review_batch, factory_id, parts[1], body, actor,
+                                         allow_any_date_revoke=any_date)
+        if path == 'review/confirm':
+            today = business_today()
+            for entry in result['results']:
+                if entry['ok']:
+                    entry['item']['canRevoke'] = service.can_revoke_approved(entry['item'], allow_any_date=any_date, today=today)
     elif delete_scope:
-        result = await run_in_threadpool(service.delete_batch, factory_id, delete_scope, body, actor)
+        snapshot = None
+        if await run_in_threadpool(service.legacy_archive_needs_snapshot, factory_id, body):
+            try:
+                snapshot = await legacy_snapshot(factory_id)
+            except HTTPException:
+                # Only unprovable legacy bindings fail; the rest of the batch can proceed.
+                pass
+        result = await run_in_threadpool(service.delete_batch, factory_id, delete_scope, body, actor,
+                                         legacy_snapshot=snapshot)
         pending = [item for item in result['results'] if item.get('legacyArchive') == 'pending']
         if pending:
             entry_ids = [item['id'] for item in pending]
@@ -764,6 +827,8 @@ async def inspection_sheet_request(path, request, db, user, factory_id):
     elif (len(parts)==3 and parts[0]=='entries' or len(parts)==4 and parts[:2]==['review','entries']) and parts[-1]=='photo-annotations':
         result=await run_in_threadpool(service.save_photo_annotations,factory_id,parts[-2],body,actor,review=len(parts)==4)
     elif len(parts)==4 and parts[:2]==['review','entries'] and parts[3] in {'save','photos','remove-photo'}:
+        if parts[3] == 'save' and 'manualOrder' in body:
+            _ensure_permission(db, user, 'qc_inspection:order_write', factory_id)
         method={'save':service.save,'photos':service.add_photo,'remove-photo':service.remove_photo}[parts[3]]
         result=await run_in_threadpool(method,factory_id,parts[2],body,actor,review=True)
     elif len(parts)==4 and parts[:2]==['review','entries'] and parts[3]=='return-to-inspection':
@@ -871,12 +936,11 @@ async def workflow_request(path, request, db, user, factory_id):
     elif path == "legacy-review":
         if set(body) != {'recordId','updatedAt','action','reason'} or body['action'] not in {'approve','return'}:
             raise HTTPException(422, '审核字段不正确')
-        if body['recordId'] in qc_workflow.legacy_links(factory_id):
-            raise HTTPException(409, '该记录已接入验货修订，请刷新后在新表单审核')
-        response = await upstream('GET','api/bootstrap',[('company',COMPANIES[factory_id])],b'')
-        if response.status_code != 200: raise HTTPException(503, '历史记录读取失败')
-        record = next((r for r in response.json().get('records',[]) if type(body['recordId']) is int and r['id']==body['recordId']), None)
+        data = await legacy_snapshot(factory_id)
+        record = next((r for r in data.get('records',[]) if type(body['recordId']) is int and r['id']==body['recordId']), None)
         if not record: raise HTTPException(404,'历史记录不存在')
+        if record['id'] in current_legacy_links(factory_id, data):
+            raise HTTPException(409, '该记录已接入验货修订，请刷新后在新表单审核')
         if (record.get('updatedAt') or '') != body['updatedAt']: raise HTTPException(409,'记录已变化，请刷新核对')
         action=body['action'];reason=qc_workflow.text(body['reason']);stamp=qc_workflow.now()
         status = _legacy_status(record)
@@ -891,10 +955,7 @@ async def workflow_request(path, request, db, user, factory_id):
     elif path == "manual":
         result = qc_workflow.create_entry(factory_id, body, actor)
     elif path == "legacy":
-        response = await upstream("GET", "api/bootstrap", [("company", COMPANIES[factory_id]), ("sheetVersions", "1")], b"")
-        if response.status_code != 200:
-            raise HTTPException(503, "历史记录读取失败，请重试")
-        data = response.json()
+        data = await legacy_snapshot(factory_id)
         record = next((r for r in data.get("records", []) if type(body.get("recordId")) is int and r["id"] == body["recordId"]), None)
         if record is None: raise HTTPException(404, "历史记录不存在")
         result = await run_in_threadpool(qc_inspection_sheet.link_legacy_record, factory_id, body, actor, record,
