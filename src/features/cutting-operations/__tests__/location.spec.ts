@@ -40,6 +40,17 @@ async function open(workspace:string, showProductionSummary = false){
   await flushPromises();return router
 }
 describe('monthly reconciliation destinations',()=>{
+  it('keeps the planning summary cutoff, month and original task day when entering daily records',async()=>{
+    vi.mocked(ordersApi.read).mockResolvedValue({...order,current:{...order.current!,data:{...order.current!.data,planning:{}}}})
+    const router=await open('planning',true)
+    vi.mocked(reportingApi.read).mockResolvedValue({...view,as_of:'2026-09-18'})
+    await router.push({path:router.currentRoute.value.path,query:{factory:'huakang-c',line_id:order.line_id,month:'2026-09',day:'2026-09-18',task_day:'2026-09-15'}})
+    await flushPromises()
+    expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18')
+    await wrapper.findAll('a').find(a=>a.text()==='进入每日记录查看明细')!.trigger('click');await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({line_id:order.line_id,month:'2026-09',day:'2026-09-18',task_day:'2026-09-15'})
+    expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18',1,undefined,undefined)
+  })
   it.each(['planning','materials','reporting','costs'])('opens the exact %s order without relying on the first list page',async workspace=>{
     await open(workspace)
     expect(ordersApi.read).toHaveBeenCalledWith(order.line_id);expect(ordersApi.list).not.toHaveBeenCalled()
