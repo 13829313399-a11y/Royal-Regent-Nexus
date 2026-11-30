@@ -33,7 +33,7 @@ P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang
 
 华兴、华登、华康 A/B 保留生产部卡片和 `/modules/production/injection-scheduling` 路径，按厂显示「待重新设计」。旧排程 API、曜灵查询与注塑排程专属权限已退役。啤办继续使用 `/api/injection`。
 
-重建从上述空白入口开始，字段、算法与开账数据按本次重建确认的资料建立。
+重建从上述空白入口开始。现行设计基线见 [四厂注塑排产 PRD](../injection-planning/PRD.md)、[数据合同](../injection-planning/DATA_CONTRACT.md)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)、[UI 简报](../injection-planning/UI_BRIEF.md) 与 [阶段验收](../injection-planning/IMPLEMENTATION_PLAN.md)。四厂共用代码、规则引擎与字段结构，按显式厂区隔离数据；华兴为首个真实样本，其余三厂待资料核验。原 Excel 273 行起不自动接管为正式排程；有效啤数、机安24h固定目标、内部交期一般提前20天、后加工一般3天、1%工艺损耗、转模转色1.2倍等用户确认规则在合同内定义。实际参数、特殊工艺及QC门禁需按合同核实。当前仅文档设计，功能、数据、授权及现场验收未实施，不恢复已退役域。
 
 已发布的退役版本 `20261116_inj_retire` 以 `20261116_0195` 为父版本，在 `20261121_inj_merge` 与 `20261119_0197` 汇合。升级会删除旧排程表和专属授权，并检查其他业务依赖。部署前须停止相关写入，备份数据库与私有文件，在独立副本验证升级、恢复和其他业务数据。遇到同名迁移以 `20261107_0193` 为父版本的早期草稿时，先核对实际库结构与迁移来源。[退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py) · [退役测试](../../backend/tests/test_injection_retirement.py)
 
