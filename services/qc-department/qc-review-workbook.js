@@ -6,7 +6,7 @@
     ['result','验货结果'],['inspectionProblem','验货问题'],['reportStatus','报告状态'],['remark','备注']];
   const scalarLimits={result:8,remark:20000,inspectionProblem:20000,improvement:20000,firstResponsible:200,
     secondResponsible:200,inspectionFactory:200,reportStatus:200,otherRemark:20000};
-  const extensionLimits={analysisReason:4000,institution:255};
+  const extensionLimits={analysisReason:4000,institution:255,inspector:255,sampleQuantity:255};
   const manualColumns=new Set(['date','customer','poNo','country','productNo','productName','quantity',
     'unitsPerCarton','cartonCount','production','agency','customerPo']);
   const manualRow=row=>row.sourceKey?.startsWith('desk:manual:');
@@ -106,11 +106,8 @@
       if(field==='photos')return writable||JSON.parse(raw).length?{...cell,special:'photos',readonly:!writable}:null;
       if(detailNames[execution])return JSON.parse(raw).length?{...cell,special:execution,readonly:!writable}:null;
       if(!writable)return null;
-      if(manualRow(row)){
-        if(root.__QC_NEXUS.workflow.manual&&manualColumns.has(field))
-          return {...cell,manualOrder:true,choices:field==='agency'?['行验','客验']:undefined};
-        if(execution==='inspector'||execution==='sampleQuantity')return {...cell,limit:255};
-      }
+      if(manualRow(row)&&root.__QC_NEXUS.workflow.manual&&manualColumns.has(field))
+        return {...cell,manualOrder:true,choices:field==='agency'?['行验','客验']:undefined};
       if(execution==='institution'){
         if(context.reviewGroup(row)!=='客验')return null;
         if(!institutionOptions.length)return cell;
@@ -160,7 +157,7 @@
         }
         throw Error(cell.label+'不在可选范围内');
       }
-      const limit=cell.manualOrder?300:cell.limit??scalarLimits[field]??extensionLimits[execution];
+      const limit=cell.manualOrder?300:scalarLimits[field]??extensionLimits[execution];
       if(!limit||[...raw].length>limit||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(raw)||(!longFields.has(execution||field)&&/[\r\n\t]/.test(raw)))
         throw Error(`${cell.label}请填写有效${longFields.has(execution||field)?'':'单行'}文本，最多 ${limit||0} 字`);
       return execution||cell.manualOrder?raw.trim():raw;

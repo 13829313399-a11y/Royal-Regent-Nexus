@@ -324,8 +324,8 @@ img{max-width:none}
 .wb-review-table [data-review-pin="1"]{--wb-pin:var(--wb-review-pin-1)}
 .wb-review-table [data-review-pin="2"]{--wb-pin:var(--wb-review-pin-2)}
 .wb-review-table [data-review-pin="3"]{--wb-pin:var(--wb-review-pin-3);box-shadow:1px 0 #a2b5a8}
-.wb-review-table [data-review-active]>td{background:#eff8f2}
-.wb-review-table [data-review-active]>td[data-review-pin]{background:#e4f2e8}
+.wb-review-table [data-review-active]>td.blank{background:#eff8f2}
+.wb-review-table [data-review-active]>td.blank[data-review-pin]{background:#e4f2e8}
 .wb-review-table [data-review-active]>th,.wb-review-table .wb-review-column{color:#205738;background:#d9ecdf}
 .wb-review-table .wb-review-row-button{width:100%;min-height:34px;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
 .wb-review-table .wb-review-row-button:is(:hover,:focus-visible){outline:2px solid #287447;outline-offset:-2px}
