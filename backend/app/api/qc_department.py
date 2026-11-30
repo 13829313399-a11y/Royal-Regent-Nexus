@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.time import business_today
 from app.db import get_db
 from app.models.auth import AuthUser
 from app.services.auth import AuthContext, can, get_current_user, has_permission_in_scope
@@ -686,8 +687,13 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
         if view=='review':
             result['items']=[r for r in all_items if r.get('reviewState') in {'pending','approved'} or r.get('legacyCompleted')]
             # The inspection sheet supports self-review under result_write.
-            # The separate supervisor workflow keeps its own review permission.
-            if has_permission_in_scope(user, 'qc_inspection:result_write', factory_id, 'qc'):
+            can_edit = has_permission_in_scope(user, 'qc_inspection:result_write', factory_id, 'qc')
+            any_date = has_permission_in_scope(user, 'qc_inspection:review', factory_id, 'qc')
+            today = business_today()
+            for item in result['items']:
+                if item.get('reviewState') == 'approved' or item.get('legacyCompleted'):
+                    item['canRevoke'] = can_edit and service.can_revoke_approved(item, allow_any_date=any_date, today=today)
+            if can_edit:
                 reads = await run_in_threadpool(service.review_read_versions, factory_id, user.id)
                 for item in result['items']:
                     if item.get('reviewState') == 'pending':
@@ -763,7 +769,14 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
     elif path == 'review/mark-read':
         result = await run_in_threadpool(service.mark_review_read, factory_id, user.id, body)
     elif path in {'review/confirm','review/revoke'}:
-        result=await run_in_threadpool(service.review_batch,factory_id,parts[1],body,actor)
+        any_date = has_permission_in_scope(user, 'qc_inspection:review', factory_id, 'qc')
+        result = await run_in_threadpool(service.review_batch, factory_id, parts[1], body, actor,
+                                         allow_any_date_revoke=any_date)
+        if path == 'review/confirm':
+            today = business_today()
+            for entry in result['results']:
+                if entry['ok']:
+                    entry['item']['canRevoke'] = service.can_revoke_approved(entry['item'], allow_any_date=any_date, today=today)
     elif delete_scope:
         result = await run_in_threadpool(service.delete_batch, factory_id, delete_scope, body, actor)
         pending = [item for item in result['results'] if item.get('legacyArchive') == 'pending']

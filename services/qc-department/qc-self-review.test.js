@@ -46,6 +46,40 @@ function dragReview(p,from,to,cancel=false){
  pointer(p,nodes[a].querySelector('td'),'pointerdown',115+a*64);pointer(p,host,'pointermove',115+b*64);pointer(p,host,cancel?'pointercancel':'pointerup',115+b*64);
 }
 function confirmRow(p,id){dragReview(p,id,id);p.d.getElementById('qis-review-batch').click();}
+test('approved selection respects server dates and shows a refusal after midnight',async()=>{
+ const p=await page();
+ try{
+  p.rows.forEach((row,i)=>Object.assign(row,{reviewState:'approved',canRevoke:i===0,legacyCompleted:i===2}));
+  await p.w.QcInspectionSheet.loadReview('approved');
+  const q=selector=>p.d.querySelector(selector);
+  for(const control of ['data-revoke','data-review-check']){
+   assert.equal(q(`[${control}=a]`).disabled,false);
+   for(const [id,reason] of [['b',/已过当天/],['c',/历史已完成/]]){
+    const input=q(`[${control}=${id}]`);
+    assert.ok(input.disabled);
+    assert.match(input.title,reason);
+   }
+  }
+  q('#qis-review-all').click();
+  assert.deepEqual([...p.w.QcInspectionSheet.model.checked],['a']);
+  assert.equal(q('#qis-review-batch').textContent,'反审核所选（1）');
+  const fetch=p.w.fetch;
+  let entries;
+  p.w.fetch=async(url,options)=>{
+   if(!url.endsWith('review/revoke'))return fetch(url,options);
+   entries=JSON.parse(options.body).entries;
+   return {ok:true,json:async()=>({succeeded:0,failed:1,results:[{id:'a',ok:false,status:403,message:'已过当天反审核期限'}]})};
+  };
+  q('#qis-review-batch').click();q('[data-execute]').click();await tick();await tick();
+  assert.deepEqual(entries,[{id:'a',revision:1}]);
+  assert.match(q('[data-feedback]').textContent,/成功 0 条，失败 1 条.*已过当天.*刷新/);
+  q('[data-close]').click();
+  p.rows[0].canRevoke=false;
+  await p.w.QcInspectionSheet.loadReview('approved');
+  assert.ok(q('#qis-review-all').disabled&&q('#qis-review-batch').disabled);
+  assert.match(q('#qis-review-all').title,/没有当天可反审核/);
+ }finally{p.dom.window.close();}
+});
 test('review guidance appears once on entering review, does not re-pop on row clicks, and marks displayed revisions after opening',async()=>{
  const p=await page(true,true);try{
   const q=s=>p.d.querySelector(s);
