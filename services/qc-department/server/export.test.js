@@ -102,4 +102,31 @@ test('CSV export neutralizes spreadsheet formulas in text fields', async t => {
   const excel = await excelResponse.text();
   assert.match(excel, /<th class="head">PO号<\/th>/);
   assert.match(excel, /<td>PO-2026-001<\/td>/);
+
+  const write = (route, body) => gatewayFetch(baseUrl + route, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  const issued = await gatewayFetch(baseUrl + '/api/bootstrap?sheetVersions=1').then(response => response.json());
+  const id = records[0].id;
+  const overlay = {hiddenIds: [id], hiddenGenerations: {[id]: issued.recordGenerations[id]}};
+  for (const name of ['records.csv', 'factory-excel.xls']) {
+    const response = await write('/api/export/' + name, overlay);
+    assert.equal(response.status, 200);
+    assert.doesNotMatch(await response.text(), /PO-2026-001/);
+  }
+  const archived = await write('/api/records/archive-sheet', {
+    items: [{id, version: issued.recordVersions[id], actor: 'fixture'}],
+  });
+  assert.deepEqual((await archived.json()).results, ['archived']);
+  const restored = await write('/api/records/replace', {
+    records: [...issued.records.filter(row => row.id !== id), {...records[0], orderNo: 'PO-RESTORED'}],
+  });
+  assert.equal(restored.status, 200);
+  for (const name of ['records.csv', 'factory-excel.xls']) {
+    const response = await write('/api/export/' + name, overlay);
+    assert.equal(response.status, 200);
+    const content = await response.text();
+    assert.match(content, /PO-RESTORED/);
+    assert.doesNotMatch(content, /PO-2026-001/);
+  }
 });
