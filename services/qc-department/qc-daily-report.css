@@ -283,15 +283,32 @@ body:has(.page.active.qdr-active) #topbarKpis { display: none !important; }
     flex-wrap:wrap; gap:6px 12px; border:1px solid var(--border); border-radius:12px;
   }
   #qcTopbar #reportCenterNav {
-    order:0; display:flex; gap:3px; align-items:center;
+    --period-gap:3px;
+    order:0; position:relative; isolation:isolate; display:grid; grid-auto-flow:column;
+    grid-auto-columns:calc(2em + 22px); gap:var(--period-gap); align-items:center; font-size:14px;
     padding-inline:12px; border-inline:1px solid var(--border);
+  }
+  /* Anchor the glass to the first grid cell; hidden periods occupy no tracks. */
+  #reportCenterNav::before {
+    content:""; position:absolute; grid-area:1 / 1 / 2 / 2; inset:0; z-index:-1; pointer-events:none;
+    border:1px solid color-mix(in srgb,var(--accent) 22%,transparent); border-radius:9px;
+    background:linear-gradient(155deg,var(--bg-card),var(--qs-sidebar-active,var(--bg-hover)));
+    box-shadow:var(--pearl-rim,inset 0 1px 0 #ffffff26),0 2px 5px #152c211c;
+    transform:translateX(calc(var(--period-index,0) * (100% + var(--period-gap))));
+  }
+  #reportCenterNav:has(:nth-child(2 of button:not([hidden]))[aria-pressed=true]) { --period-index:1; }
+  #reportCenterNav:has(:nth-child(3 of button:not([hidden]))[aria-pressed=true]) { --period-index:2; }
+  #reportCenterNav:has(:nth-child(4 of button:not([hidden]))[aria-pressed=true]) { --period-index:3; }
+  @media (prefers-reduced-motion:no-preference) {
+    #reportCenterNav::before { transition:transform 300ms cubic-bezier(.2,.8,.2,1); }
+    #reportCenterNav button { transition:color 150ms ease; }
   }
   #reportCenterNav button {
     padding:0 11px; min-height:32px; border:0; border-radius:7px; background:transparent;
     color:var(--text-dim); font:500 14px/1.35 var(--font-body); white-space:nowrap; cursor:pointer;
   }
-  #reportCenterNav button:hover { background:var(--bg-hover); color:var(--text-hi); }
-  #reportCenterNav button[aria-pressed=true] { background:var(--qs-sidebar-active,var(--bg-hover)); color:var(--accent); font-weight:650; }
+  #reportCenterNav button:hover { color:var(--text-hi); }
+  #reportCenterNav button[aria-pressed=true] { color:var(--accent); font-weight:650; }
   #qcTopbar #reportCenterFilters { order:1; min-width:0; max-width:100%; }
   #reportCenterFilters > .report-toolbar {
     display:flex; flex-flow:row wrap; align-items:center; justify-content:flex-start; gap:6px 8px;
