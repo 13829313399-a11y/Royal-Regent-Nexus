@@ -121,6 +121,41 @@ describe('Silverlit temporary independent mapping', () => {
     expect(loadYinhuiDraft(JSON.stringify(saved)).result.quoteData.electronic.map(row => row.description))
       .toEqual(['Reviewed TX', 'IC,OTP,BURN,PMS152', 'Reviewed battery'])
   })
+  function hostTrailerSource(trailerTitle = '拖车（副机*16）') {
+    const sheets = parseXlsxWorkbook(icLegacy()).sheets
+    const main = sheets[0]!
+    main.rows[37]![2] = '毛毛虫（主机）（1pc）'
+    main.rows.splice(38, 0, [null, '电子', '拖车（副机*16pcs）', 20, null, null, 21])
+    const quotes = sheets.find(s => s.name === '电子报价')!
+    const header = quotes.rows[1]!
+    // The supplier lists the trailers first; the customer BOM lists the host first.
+    quotes.rows = [
+      ['产品名称：' + trailerTitle + ' 产品编号：00012'], header, ['IC', 'IC,TRAILER', 1, .35, .35],
+      ['产品名称：毛毛虫（主机） 产品编号：00012'], header, ['IC', 'IC,HOST', 1, .6, .6],
+    ]
+    return buffer(createXlsxWorkbook(sheets))
+  }
+  it('matches named host and trailer quotes and prices each trailer IC exactly once', () => {
+    const draft = createYinhuiDraft(hostTrailerSource(), '银辉00012.xlsx')
+    const rows = draft.result.quoteData.electronic
+    expect(rows.map(r => [r.description, r.quantity])).toEqual([
+      ['毛毛虫（主机）（1pc）', 1], ['IC,HOST', 1], ['拖车（副机*16pcs）', 16], ['IC,TRAILER', 16],
+    ])
+    expect(rows[3]!.amountHkd / rows[3]!.quantity).toBeCloseTo(.35 / .84 * 1.08 / .96, 10)
+    expect(rows[0]!.amountHkd + rows[1]!.amountHkd).toBeCloseTo(5.25, 8)
+    expect(rows[2]!.amountHkd + rows[3]!.amountHkd).toBeCloseTo(21, 8)
+    const saved = JSON.parse(saveYinhuiDraft(draft))
+    saved.review.names.electronic = [{ description: 'Reviewed host' }, { description: 'Reviewed trailer' }]
+    const restored = loadYinhuiDraft(JSON.stringify(saved)).result.quoteData.electronic
+    expect(restored.map(r => r.description)).toEqual(['Reviewed host', 'IC,HOST', 'Reviewed trailer', 'IC,TRAILER'])
+  })
+  it.each(['另款拖车（副机*16）', '拖车（主机*16）', '拖车（副机*8）', '毛毛虫（主机）'])(
+    'keeps both original group prices when supplier evidence conflicts: %s', title => {
+      const result = createYinhuiDraft(hostTrailerSource(title), '银辉00012.xlsx').result
+      expect(result.quoteData.importIssues?.some(issue => issue.source.includes('IC 拆分'))).toBe(true)
+      expect(result.quoteData.electronic.map(row => row.amountHkd)).toEqual([5.25, 21])
+    },
+  )
   function icP4() {
     const artifact = p4()
     const tx = [{ kind: 'electronic_component', item: 'IC', specification: 'IC,OTP,TX', quantity: 2,

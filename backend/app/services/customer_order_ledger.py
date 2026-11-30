@@ -386,9 +386,14 @@ def _apply_jakks_cancellation(db, row, factory, customer, actor, sources, peers,
 
 
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
-                   actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None, authorize_dispatch=None) -> dict:
+                   actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
+                   authorize_dispatch=None, sync_buzzbee=False) -> dict:
     factory = preview["factory_id"]
     customer = preview["customer_code"]
+    scheduled = []
+    if sync_buzzbee:
+        from .buzzbee_schedule import reserve
+        reserve(db)
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
     if reconcile_line:
         if any(row.get('document_kind') == 'cancellation' for row in details):
@@ -548,6 +553,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             db.flush()
             record_version(db, line, reason or "保存原始 PO 明细（业务提醒保留）", actor)
             created += 1
+        if sync_buzzbee:
+            scheduled.append((line, row))
         if alias is None:
             db.add(Identity(factory_id=factory, customer_code=customer, identity_key=identity, line_id=line.id))
         for source in sources:
@@ -560,10 +567,18 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     if not lines and not cancellation_warnings:
         raise HTTPException(400, "当前批次没有可保存的订单明细")
     db.flush()
-    return {"items": [line_out(db, line) for line in lines], "created_count": created,
+    schedule_result = {}
+    if sync_buzzbee:
+        from .buzzbee_schedule_po import sync_confirmed
+        report = sync_confirmed(db, scheduled, actor)
+        schedule_result["schedule_sync"] = report
+        schedule_warnings = report["warnings"]
+    else:
+        schedule_warnings = []
+    return {**schedule_result, "items": [line_out(db, line) for line in lines], "created_count": created,
             "existing_count": len(lines) - created, "reconciled_count": 1 if reconcile_line else 0,
             "advisory_count": sum(bool(line.data.get("intake_notice")) for line in lines),
-            "warnings": cancellation_warnings, "unapplied_count": len(cancellation_warnings)}
+            "warnings": cancellation_warnings + schedule_warnings, "unapplied_count": len(cancellation_warnings)}
 
 
 def amend(db: Session, line: Line, body, actor: str, *, authorize_dispatch=None) -> None:

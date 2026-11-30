@@ -407,6 +407,9 @@ def prepare_row(row, history, customer_code, available_sheets, factory_id='huaxi
         lane = ''
         row.setdefault('issues', []).append(_issue('blocked', 'unmapped_item_sheet', 'item_sheet_name',
             '货号无法唯一匹配最新排期的 ITEM 分类页，请核对分类后再录入'))
+        if customer_code == 'buzzbee' and factory_id == 'huaxing' and set(available_sheets) == set(BUZZBEE_SHEETS):
+            row['issues'][-1].update(can_edit=True, edit_field='buzzbee_item_lane',
+                edit_label='ITEM 分类（子弹枪、水枪、套装、公仔）', edit_input_type='text')
     row['item_sheet_name'] = lane
     row['units_per_carton'] = outer_pack(row.get('units_per_carton'))
     factory_name = '华康D' if factory_id == 'huakang-d' else '华兴'

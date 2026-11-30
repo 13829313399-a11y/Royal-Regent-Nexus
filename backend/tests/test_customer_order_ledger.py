@@ -589,3 +589,29 @@ def test_api_reconciles_changed_po_against_schedule_containing_old_quantity(clie
     assert result["items"][0]["id"] == line.id
     assert result["items"][0]["quantity"] == "3000"
     assert result["items"][0]["version"] == 2
+
+
+def test_needs_info_filters_active_missing_dispatch_fields_before_pagination(db):
+    from app.services import customer_order_queries as queries
+
+    complete = ingest(db, preview(reference="complete"))
+    complete.data = {**complete.data, "intake_notice": "已确认"}
+    undated = ingest(db, preview(reference="undated"))
+    undated.data = {**undated.data, "requested_ship_date": None, "ship_date": "2026-10-01"}
+    unknown_qty = ingest(db, preview(reference="unknown-qty"))
+    unknown_qty.quantity = None
+    cancelled = ingest(db, preview(reference="cancelled"))
+    cancelled.quantity = None
+    cancelled.status = "cancelled"
+    other = ingest(db, preview(factory="huakang-a", reference="other"))
+    other.quantity = None
+    db.commit()
+
+    query = queries.statement("huaxing", view="needs_info")
+    total, first = queries.page(db, query, page_size=1)
+    _, second = queries.page(db, query, page_number=2, page_size=1)
+    assert total == 2
+    assert {first[0].id, second[0].id} == {undated.id, unknown_qty.id}
+    undated.data = {**undated.data, "requested_ship_date": "2026-10-01"}
+    db.commit()
+    assert queries.page(db, query)[0] == 1

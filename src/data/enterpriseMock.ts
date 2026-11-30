@@ -422,6 +422,18 @@ export function getFactoryScopedModule(
 ): EnterpriseModule {
   const resolvedFactoryId = resolveProductionFactoryContextId(factoryId)
   const isNewFactoryContext = resolvedFactoryId === 'huakang-c' || resolvedFactoryId === 'huakang-d'
+  if (factoryId === 'huaxing' && module.id === 'po-schedule-intake') {
+    module = { ...module,
+      summary: '导入客户 PO，核对并保存订单，按客户跟踪下发、走货和剩余数量。',
+      stats: '订单台账 · 客户排期导出',
+      todos: ['核对本批 PO 的导入差异', '查看待补下发资料的订单', '登记分批走货并核对余量'],
+      children: [
+        { label: 'PO 与排期导入', summary: '按客户模板核对本批文件并生成排期' },
+        { label: '订单数据台账', summary: '查看全厂订单、待补资料、下发与走货记录' },
+        { label: '各客排期', summary: '按客户核对订单数量和走货余量' },
+      ],
+    }
+  }
   const usesSharedRawMaterialCatalog = module.id === 'raw-material-management'
   const usesIndependentEmptyState = isNewFactoryContext && !usesSharedRawMaterialCatalog
   const factoryName = factoryContexts.find((factory) => factory.id === resolvedFactoryId)?.shortName ?? resolvedFactoryId

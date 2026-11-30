@@ -18,6 +18,7 @@ const props = withDefaults(defineProps<{
   factoryId: string
   factoryName: string
   initialView?: CustomerOrderLedgerView
+  integratedLedger?: boolean
   displayMode?: 'ledger' | 'schedule'
   detailOnly?: boolean
   focusLineId?: string
@@ -391,11 +392,19 @@ function confirmStatusChange() {
     }))
 }
 
-const deliveryDateMissing = computed(() => Boolean(selected.value && !stringField(selected.value.line.data, ['requested_ship_date', 'ship_date'])))
+function dispatchDate(data: Record<string, unknown>) {
+  return stringField(data, props.integratedLedger ? ['requested_ship_date'] : ['requested_ship_date', 'ship_date'])
+}
+const deliveryDateMissing = computed(() => Boolean(selected.value && !dispatchDate(selected.value.line.data)))
+const dispatchQuantityMissing = computed(() => props.integratedLedger && selected.value && !(Number(selected.value.line.quantity) > 0))
 
 function submitDispatch() {
   if (deliveryDateMissing.value) {
     actionError.value = '客户交期待补，请在修改订单中补齐交期并保存后再发送。'
+    return
+  }
+  if (dispatchQuantityMissing.value) {
+    actionError.value = '请补齐有效订单数量并保存后再发送。'
     return
   }
   if (!selected.value || recipients.value.length === 0) {
@@ -500,16 +509,17 @@ onBeforeUnmount(() => {
     <div class="ledger__filters" data-yl-help="customer-orders.filters">
       <input v-model="query" type="search" placeholder="搜索客户、参考号或产品编号" @keyup.enter="applyFilters">
       <select v-model="customerCode" aria-label="筛选客户" @change="applyFilters"><option value="">全部客户</option><option v-for="customer in customers" :key="customer.code" :value="customer.code">{{ customer.name || customer.code }}</option></select>
-      <select v-model="view" aria-label="筛选走货状态" @change="applyFilters"><option value="all">全部订单</option><option value="unshipped">未走货</option><option value="shipped">已走货</option><option value="cancelled">已取消</option></select>
+      <select v-model="view" :aria-label="integratedLedger ? '筛选订单' : '筛选走货状态'" @change="applyFilters"><option value="all">{{ integratedLedger ? '全厂订单' : '全部订单' }}</option><option v-if="integratedLedger" value="needs_info">待处理 · 待补下发资料</option><option value="unshipped">未走货</option><option value="shipped">已走货</option><option value="cancelled">已取消</option></select>
       <button class="ledger__button" type="button" :disabled="loading" @click="loadList">{{ loading ? '加载中…' : '刷新' }}</button>
       <span>共 {{ total }} 条</span>
     </div>
+    <p v-if="integratedLedger && view === 'needs_info'" class="ledger__muted">显示有效订单中数量缺失、数量小于等于零或缺少客户要求交期的记录。</p>
     <p v-if="message" class="ledger__message">{{ message }}</p>
     <div class="ledger__table-wrap">
       <table>
         <thead><tr><th>客户</th><th>参考号 / P/O</th><th>产品编号</th><th data-yl-help="customer-orders.quantity">订单数量</th><th>客户要求交期</th><th>已走货</th><th data-yl-help="customer-orders.remaining">未走货</th><th data-yl-help="customer-orders.status">状态</th><th>发送</th><th>版本</th><th></th></tr></thead>
         <tbody>
-          <tr v-for="line in displayLines" :key="line.id"><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}</td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity }}</td><td>{{ stringField(line.data, ['requested_ship_date', 'ship_date']) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
+          <tr v-for="line in displayLines" :key="line.id"><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}</td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
           <tr v-if="!loading && displayLines.length === 0"><td colspan="11">当前筛选范围没有订单记录。</td></tr>
         </tbody>
       </table>
@@ -540,7 +550,7 @@ onBeforeUnmount(() => {
           <section><h4>版本记录</h4><div class="ledger__versions"><details v-for="item in selected.versions" :key="`${item.version}-${item.created_at}`" class="ledger__details"><summary>V{{ item.version }} · {{ item.reason || '初始确认' }} · {{ item.actor }} · {{ item.created_at }}</summary><dl v-if="businessFields(item.data).length"><template v-for="field in businessFields(item.data)" :key="field.key"><dt>{{ field.label }}</dt><dd>{{ field.value }}</dd></template></dl><p v-else class="ledger__muted">该版本没有可展示的客户字段。</p></details></div></section>
           <section><h4>发送记录</h4><p v-if="localOnly" class="ledger__recheck">本机试用：发送只写入这台电脑的部门收件记录，不会通知线上员工或更新正式仓库。</p><p v-if="selected.dispatches.length === 0" class="ledger__muted">尚未发送给接收部门。</p><ul v-else><li v-for="item in selected.dispatches" :key="item.id">{{ recipientLabel(item.recipient) }} · V{{ item.version }} · {{ item.status === 'received' ? '已接收' : '已发送' }} · {{ item.created_at }}<template v-if="item.received_at"> · 接收于 {{ item.received_at }}{{ item.received_by ? `（${item.received_by}）` : '' }}</template></li></ul></section>
           <section v-if="capabilities.write && selected.line.status === 'active'"><h4>修改订单</h4><p v-if="requiresDispatchForEdit && !capabilities.dispatch" class="ledger__muted">该订单已发送；修改或取消需要订单发送权限。</p><div class="ledger__form"><label>数量<input v-model="amend.quantity" type="text"></label><label>客户要求交期<input v-model="amend.requested_ship_date" type="date"></label><label>备注<textarea v-model="amend.note" rows="2" /></label><label>修改原因（必填）<textarea v-model="amend.reason" rows="2" /></label><button class="ledger__button ledger__button--primary" type="button" :disabled="actionBusy || !canEdit" @click="submitAmend">保存修改</button></div></section>
-          <section v-if="capabilities.dispatch && selected.line.status === 'active'"><h4>发送接收部门</h4><p v-if="deliveryDateMissing" class="ledger__recheck" data-testid="pending-delivery-date">客户交期待补，订单已保留。请在修改订单中补齐交期并保存后再发送；仅在输入框填写尚未生效。</p><div class="ledger__checks"><label><input v-model="recipients" type="checkbox" value="pmc"> PMC</label><label><input v-model="recipients" type="checkbox" value="warehouse"> 仓库</label><label><input v-model="recipients" type="checkbox" value="injection"> 啤机部</label><label v-if="capabilities.cutting_dispatch_enabled"><input v-model="recipients" type="checkbox" value="cutting"> 裁床部</label></div><button class="ledger__button" type="button" :disabled="actionBusy || deliveryDateMissing" @click="submitDispatch">发送订单</button></section>
+          <section v-if="capabilities.dispatch && selected.line.status === 'active'"><h4>发送接收部门</h4><p v-if="dispatchQuantityMissing" class="ledger__recheck">请补齐有效订单数量并保存后再发送。</p><p v-if="deliveryDateMissing" class="ledger__recheck" data-testid="pending-delivery-date">客户交期待补，订单已保留。请在修改订单中补齐交期并保存后再发送；仅在输入框填写尚未生效。</p><div class="ledger__checks"><label><input v-model="recipients" type="checkbox" value="pmc"> PMC</label><label><input v-model="recipients" type="checkbox" value="warehouse"> 仓库</label><label><input v-model="recipients" type="checkbox" value="injection"> 啤机部</label><label v-if="capabilities.cutting_dispatch_enabled"><input v-model="recipients" type="checkbox" value="cutting"> 裁床部</label></div><button class="ledger__button" type="button" :disabled="actionBusy || deliveryDateMissing || !!dispatchQuantityMissing" @click="submitDispatch">发送订单</button></section>
           <section v-if="!localOnly && capabilities.indonesia_schedule_import && selected.line.status === 'active'">
             <h4>印尼接单排期</h4>
             <p class="ledger__muted">确认这条明细属于印尼订单后，将按当前厂区和客户导入。</p>

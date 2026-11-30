@@ -19,6 +19,7 @@ MANUAL_EDITABLE_FIELDS: dict[str, dict[str, str]] = {
     "quantity": {"label": "数量", "input_type": "number"},
     "units_per_carton": {"label": "装箱数", "input_type": "number"},
     "edu_reservation_row": {"label": "EDU 备料行号（原 ITEM表）", "input_type": "text"},
+    "buzzbee_item_lane": {"label": "ITEM 分类（子弹枪、水枪、套装、公仔）", "input_type": "text"},
     "carton_count": {"label": "箱数", "input_type": "number"},
     "standard": {"label": "国家标准", "input_type": "text"},
     "unit_price_hkd": {"label": "单价 HKD", "input_type": "number"},
@@ -231,6 +232,12 @@ def decorate_manual_resolution_policy(preview: dict[str, Any]) -> dict[str, Any]
 def coerce_manual_value(field: str, value: str) -> Any:
     meta = MANUAL_EDITABLE_FIELDS[field]
     normalized = value.strip()
+    if field == "buzzbee_item_lane":
+        from .customer_order_huaxing_unified import BUZZBEE_SHEETS
+        name = normalized if normalized.startswith("ITEM表-") else "ITEM表-" + normalized
+        if name not in BUZZBEE_SHEETS:
+            raise ValueError("ITEM 分类请选择子弹枪、水枪、套装或公仔")
+        return name
     if meta["input_type"] == "number":
         try:
             number = Decimal(normalized.replace(",", ""))

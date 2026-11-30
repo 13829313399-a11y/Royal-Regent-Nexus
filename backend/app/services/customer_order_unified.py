@@ -1870,6 +1870,14 @@ def export_unified_customer_schedule(
                 huaxing.read_history(workbook, customer_code), huaxing.item_sheets(workbook, customer_code), manual_overrides or [])
         finally:
             workbook.close()
+    if (factory_id, customer_code) == ('huaxing', 'buzzbee') and manual_overrides:
+        from .customer_order_manual import coerce_manual_value
+        for row in preview['rows']:
+            for control in manual_overrides:
+                if control['row_id'] == row['id'] and control['field'] == 'buzzbee_item_lane' and any(
+                    issue.get('edit_field') == 'buzzbee_item_lane' and issue.get('skip_key') == control['issue_key']
+                    for issue in row.get('issues', [])):
+                    row['item_sheet_name'] = coerce_manual_value('buzzbee_item_lane', control['value'])
     if customer_code == 'zuru' and manual_overrides:
         from .customer_order_zuru import refresh_edited_history
         refresh_edited_history(preview, original_zuru,
