@@ -116,6 +116,166 @@
       window.__QC_SYNC_FAILURE();
     }
   };
+  // Keep the authorized native links (and their navigation guards) as the
+  // source for the desktop rail. The phone drawer continues to use them directly.
+  function mountNavigationRail() {
+    const sidebar = document.getElementById('sidebar');
+    if (!sidebar) return;
+    const shortcuts = {
+      dashboard: ['仪表', 'yb'], 'sales-schedule': ['排期', 'pq'], records: ['验货', 'yh'],
+      review: ['审核', 'sh'], 'report-center': ['报告', 'bg'],
+    };
+    const toolInitials = {
+      'inspection-summary': 'yhhz', defectlib: 'blmsk', import: 'sjdr',
+      suppliers: 'gyskh', 'supplier-report': 'gyszlbg',
+    };
+    const rail = document.createElement('nav');
+    rail.id = 'qc-nav-rail';
+    rail.setAttribute('aria-label', 'QC 工作台导航');
+    rail.innerHTML = `
+      <div class="qc-rail-tools">
+        <button type="button" aria-label="数据中心" aria-expanded="false" aria-controls="qc-rail-menu">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg>数据
+        </button>
+        <div id="qc-rail-menu" hidden></div>
+      </div>
+      <button type="button" class="qc-rail-find" aria-label="快速跳页" title="快速跳页（⌘K / Ctrl+K）">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>
+      </button>`;
+    const tools = rail.querySelector('.qc-rail-tools');
+    const toggle = tools.querySelector('button');
+    const menu = tools.querySelector('#qc-rail-menu');
+    const finder = rail.querySelector('.qc-rail-find');
+    const search = document.createElement('dialog');
+    search.id = 'qc-rail-search';
+    search.setAttribute('aria-label', '快速跳页');
+    search.innerHTML = '<input type="search" aria-label="搜索页面" placeholder="搜索页面名或拼音首字母"><div></div>';
+    const input = search.querySelector('input');
+    const results = search.querySelector('div');
+    let hoverTimer;
+    let selected = 0;
+
+    function setMenu(open) {
+      clearTimeout(hoverTimer);
+      menu.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+    }
+    function navigate(link) {
+      link.click();
+      // A rejected transition leaves the active link and menu intact.
+      if (link.classList.contains('active')) {
+        setMenu(false);
+        if (search.open) search.close();
+        if (menu.contains(document.activeElement)) toggle.focus();
+      }
+    }
+    const entries = Array.from(sidebar.querySelectorAll('.nav-item[data-page]'), link => {
+      const key = link.dataset.page;
+      const title = link.querySelector('.nav-icon + span').textContent.trim();
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.title = title;
+      button.setAttribute('aria-label', title);
+      button.append(link.querySelector('svg').cloneNode(true), shortcuts[key]?.[0] || title);
+      button.onclick = () => navigate(link);
+      if (shortcuts[key]) rail.insertBefore(button, tools);
+      else menu.append(button);
+      return {link, button, title, initials: shortcuts[key]?.[1] || toolInitials[key] || ''};
+    });
+    const nativeBadge = sidebar.querySelector('#reviewNavBadge');
+    const badge = document.createElement('span');
+    badge.className = 'qc-rail-count';
+    entries.find(e => e.link.dataset.page === 'review')?.button.append(badge);
+    function sync() {
+      for (const {link, button} of entries) {
+        button.hidden = link.hidden || getComputedStyle(link).display === 'none';
+        if (link.classList.contains('active')) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      }
+      badge.textContent = nativeBadge?.textContent || '';
+      badge.hidden = !badge.textContent || getComputedStyle(nativeBadge).display === 'none';
+      tools.hidden = !menu.querySelector('button:not([hidden])');
+      toggle.classList.toggle('active', !!menu.querySelector('[aria-current]:not([hidden])'));
+      if (search.open) drawResults();
+    }
+    function matches() {
+      const term = input.value.trim().toLowerCase();
+      return entries.filter(e => !e.button.hidden && (e.title.includes(term) || e.initials.includes(term)));
+    }
+    function drawResults() {
+      const list = matches();
+      selected = Math.min(selected, Math.max(0, list.length - 1));
+      results.replaceChildren(...list.map((entry, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = entry.title;
+        button.classList.toggle('active', index === selected);
+        button.onclick = () => navigate(entry.link);
+        return button;
+      }));
+      if (!list.length) results.textContent = '没有匹配的页面';
+    }
+    finder.onclick = () => {
+      setMenu(false);
+      input.value = '';
+      selected = 0;
+      drawResults();
+      search.showModal();
+      input.focus();
+    };
+    input.oninput = () => { selected = 0; drawResults(); };
+    input.onkeydown = event => {
+      if (event.isComposing) return;
+      const list = matches();
+      if (!list.length) return;
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        navigate(list[selected].link);
+      } else if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
+        event.preventDefault();
+        selected = (selected + list.length + (event.key === 'ArrowDown' ? 1 : -1)) % list.length;
+        drawResults();
+        results.children[selected].scrollIntoView({block:'nearest'});
+      }
+    };
+    toggle.onclick = () => setMenu(menu.hidden);
+    tools.onpointerenter = () => {
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => setMenu(true), 150);
+    };
+    tools.onpointerleave = () => {
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => { if (!menu.contains(document.activeElement)) setMenu(false); }, 280);
+    };
+    tools.onfocusout = event => { if (!tools.contains(event.relatedTarget)) setMenu(false); };
+    document.addEventListener('pointerdown', event => { if (!tools.contains(event.target)) setMenu(false); });
+    document.addEventListener('keydown', event => {
+      if (!rail.offsetWidth || event.defaultPrevented || event.isComposing) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        if (document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])')?.getClientRects().length) return;
+        event.preventDefault();
+        finder.click();
+      } else if (event.key === 'Escape' && !menu.hidden) {
+        setMenu(false);
+        toggle.focus();
+      } else if (event.key === '[' && !event.target.closest('input,textarea,select,[contenteditable="true"],dialog')) {
+        event.preventDefault();
+        setMenu(menu.hidden);
+        toggle.focus();
+      }
+    });
+    sidebar.after(rail);
+    document.body.append(search);
+    sync();
+    new MutationObserver(sync).observe(sidebar, {attributes:true, subtree:true, childList:true, characterData:true});
+    document.documentElement.classList.add('qc-rail-ready');
+    window.addEventListener('resize', () => {
+      if (!rail.offsetWidth) {
+        setMenu(false);
+        if (search.open) search.close();
+      }
+    });
+  }
   document.addEventListener('DOMContentLoaded', async function () {
     if (!window.__QC_NEXUS) return;
     // A title can be returned safely without building HTML from account data.
@@ -125,6 +285,7 @@
 
     await window.__QC_BOOTSTRAP;
     if (window.__QC_BACKEND_OK !== true) return;
+    mountNavigationRail();
     var reference = window.__QC_REFERENCE_DATA || { count: 0 };
     var banner = document.getElementById('qcReferenceBanner');
     if (banner && reference.count) {
