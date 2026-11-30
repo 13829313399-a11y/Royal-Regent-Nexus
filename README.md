@@ -1,5 +1,9 @@
 <!-- Repository presentation assets: docs/readme/. Keep business claims aligned with PROJECT_MEMORY.md. -->
 <p align="center">
+  <img src="docs/readme/royal-regent-logo.png" alt="Royal Regent Nexus 双 R 标识" width="112" height="112">
+</p>
+
+<p align="center">
   <img src="docs/readme/nexus-hero.svg" alt="Royal Regent Nexus | Enterprise Operations Platform | Six factory sites, connected workflows, governed access" width="100%">
 </p>
 
