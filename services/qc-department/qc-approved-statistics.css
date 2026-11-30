@@ -727,6 +727,45 @@ body.qc-liquid-glass #page-records .records-search svg {color:var(--text-dim)}
     padding-left:var(--rail-gap);
     padding-top:var(--rail-gap);
   }
+  html.qc-rail-ready:not(.qc-mobile) {
+    .main-wrap:has(> :is(#page-review,#page-dashboard).active) > #qcTopbar {
+      margin-right:var(--rail-gap);
+    }
+    :is(#page-review,#page-dashboard) > .page-inner {
+      max-width:none;
+      padding:var(--rail-gap);
+    }
+    #page-review .qis-review-surface > #qis-review-controls {
+      padding-block:6px;
+    }
+
+    /* The report header and filter form one surface; keep their seam flush. */
+    body.qc-report-center {
+      --report-gutter:var(--rail-gap);
+      --report-inset:12px;
+    }
+    body.qc-report-center :is(#page-daily,#page-weekly,#page-monthly,#page-analysis).active > .page-inner {
+      gap:var(--rail-gap);
+    }
+    body.qc-report-center :is(#dailyReportContent,#weeklyReportContent,#monthlyReportContent) > .report-toolbar,
+    body.qc-report-center #qstats-root .qc-filter {
+      padding-block:6px;
+      min-height:46px;
+    }
+    body.qc-report-center #qstats-root .annual-report-page .template-sheet {
+      margin-top:var(--rail-gap);
+    }
+
+    #page-dashboard > .page-inner,
+    #qcDashboardData:not([hidden]),
+    #page-dashboard :is(.cards-row,.qc-dashboard-row) {
+      gap:8px;
+    }
+    #page-dashboard :is(.chart-header,.section-header) { padding:8px 12px; }
+    #page-dashboard :is(#chartInspectionTrend,#chartResultPie) {
+      height:clamp(230px,29vh,280px);
+    }
+  }
 }
 #qc-nav-rail button, #qc-rail-search button {
   border:0;
