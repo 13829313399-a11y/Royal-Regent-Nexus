@@ -335,83 +335,32 @@ const PAGE_TITLES = {
 };
 
 const REPORT_CENTER_PAGES = ['weekly', 'daily', 'monthly', 'analysis'];
-let lastIntraReportPage = 'weekly';
-function intraReportLandingPage() {
-  return canView(lastIntraReportPage) ? lastIntraReportPage : REPORT_CENTER_PAGES.find(page => page !== 'analysis' && canView(page));
-}
-
 function reportCenterLandingPage() {
   return REPORT_CENTER_PAGES.find(page => canView(page));
 }
 
 function syncReportCenterNav(name) {
   const nav = document.getElementById('reportCenterNav');
-  if (!nav) return;
+  const host = document.getElementById('reportCenterFilters');
+  if (!nav || !host) return;
   const visible = !!window.__QC_NEXUS?.factory && REPORT_CENTER_PAGES.includes(name);
-  nav.hidden = !visible;
+  nav.hidden = host.hidden = !visible;
   document.body.classList.toggle('qc-report-center', visible);
   if (!visible) return;
-  for (const button of nav.querySelectorAll('[data-report-mode]')) {
-    const annual = button.dataset.reportMode === 'analysis';
-    button.hidden = button.disabled = annual ? !canView('analysis') : !intraReportLandingPage();
-    button.setAttribute('aria-pressed', String(annual === (name === 'analysis')));
-  }
-}
-
-function mountReportTypeSelect(page, name) {
-  const slot = page?.querySelector('[data-report-type-slot]');
-  const select = document.getElementById('reportTypeSelect');
-  const control = document.getElementById('reportPeriodSwitch');
-  if (!slot || !select || !control) return;
-  const glass = control.querySelector('.report-period-glass');
-  // Preserve the in-flight visual position before moving the shared control.
-  const previousTransform = control._previousTransform ?? getComputedStyle(glass).transform;
-  const wasVisible = control._wasVisible ?? (glass.getBoundingClientRect().width > 0);
-  delete control._previousTransform;
-  delete control._wasVisible;
-  const previousPage = control.dataset.page;
-  if (previousPage !== name) glass.getAnimations?.().forEach(animation => animation.cancel());
-  for (const option of select.options) {
-    const allowed = option.value === 'intra-month' ? !!intraReportLandingPage() : canView(option.value);
-    option.hidden = option.disabled = !allowed;
-  }
-  const buttons = [...control.querySelectorAll('[data-report-page]')];
-  for (const button of buttons) {
+  for (const button of nav.querySelectorAll('[data-report-page]')) {
     button.hidden = button.disabled = !canView(button.dataset.reportPage);
     button.setAttribute('aria-pressed', String(button.dataset.reportPage === name));
   }
-  const visible = buttons.filter(button => !button.hidden);
-  const index = Math.max(0, visible.findIndex(button => button.dataset.reportPage === name));
-  control.style.setProperty('--report-period-count', String(visible.length || 1));
-  if (['daily', 'weekly', 'monthly'].includes(name) && window.__QC_NEXUS?.factory) {
-    if (slot.firstElementChild !== select || select.nextElementSibling !== control) slot.prepend(select, control);
-  } else {
-    if (control.parentElement !== slot) slot.append(control);
-    if (select.parentElement !== slot) slot.append(select);
-  }
-  control.hidden = name === 'analysis';
-  if (name !== 'analysis') lastIntraReportPage = name;
-  select.value = name === 'analysis' ? 'analysis' : 'intra-month';
-  control.dataset.page = name;
-  glass.style.transform = 'translateX(' + index * 100 + '%)';
-  if (wasVisible && previousPage !== name && glass.animate &&
-      !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-    glass.animate([{transform: previousTransform}, {transform: 'translateX(' + index * 100 + '%)'}],
-      {duration:300, easing:'cubic-bezier(0.2, 0.8, 0.2, 1)'});
-  }
+  // Keep each report's real controls, values and listeners across page changes.
+  const filters = document.getElementById(name + 'ReportFilters');
+  if (filters && filters.parentElement !== host) host.append(filters);
+  for (const group of host.children) group.hidden = group !== filters;
 }
 
 function changeReportPeriod(button) {
   if (button.disabled) return;
   if (button.dataset.reportPage === currentPage) return;
   showPage(button.dataset.reportPage, true);
-}
-
-function changeReportType(control) {
-  const mode = control.dataset.reportMode || control.value;
-  const nextPage = mode === 'intra-month' ? intraReportLandingPage() : mode;
-  if (!control.dataset.reportMode) control.value = currentPage === 'analysis' ? 'analysis' : 'intra-month';
-  if (nextPage !== currentPage && REPORT_CENTER_PAGES.includes(nextPage)) showPage(nextPage, control.dataset.reportMode ? 'mode' : true);
 }
 
 function showPage(name, focusReportType = false) {
@@ -443,12 +392,6 @@ function showPage(name, focusReportType = false) {
   window.QcWeeklyTemplates?.pageChanged(name);
   window.QcMonthlyTemplates?.pageChanged(name);
   window.__QC_PAGE_CHANGED?.(name);
-  const periodControl = document.getElementById('reportPeriodSwitch');
-  const periodGlass = periodControl?.querySelector('.report-period-glass');
-  if (periodGlass && REPORT_CENTER_PAGES.includes(name)) {
-    periodControl._previousTransform = getComputedStyle(periodGlass).transform;
-    periodControl._wasVisible = periodGlass.getBoundingClientRect().width > 0;
-  }
   /* 切换 active page */
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
@@ -462,7 +405,6 @@ function showPage(name, focusReportType = false) {
   if (pg)  pg.classList.add('active');
   if (nav) nav.classList.add('active');
   syncReportCenterNav(name);
-  if (inReportCenter) mountReportTypeSelect(pg, name);
   const titleEl = document.getElementById('pageTitle');
   if (titleEl) titleEl.textContent = inReportCenter ? '报告中心' : (PAGE_TITLES[name] || name);
 
@@ -491,10 +433,7 @@ function showPage(name, focusReportType = false) {
         if (name === 'import')           _backupStats();
         if (name === 'defectlib')        renderDefectLibPage();
         if (focusReportType && inReportCenter && currentPage === name) {
-          const activeMode = document.querySelector('#reportCenterNav:not([hidden]) [data-report-mode][aria-pressed="true"]');
-          const period = document.querySelector('#reportPeriodSwitch:not([hidden]) [aria-pressed="true"]');
-          const target = activeMode && (focusReportType === 'mode' || name === 'analysis') ? activeMode : period || document.getElementById('reportTypeSelect');
-          target?.focus({ preventScroll: true });
+          document.querySelector('#reportCenterNav [aria-pressed="true"]')?.focus({ preventScroll: true });
         }
       } catch(e) { console.error('[showPage] render error:', e); }
     });
