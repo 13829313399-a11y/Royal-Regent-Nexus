@@ -12,7 +12,7 @@ from test_edu_order_identity import preview_args, po_bytes
 from test_customer_order_edu_controls import stock_book
 
 
-def test_full_colour_variants_share_group_but_never_order_identity():
+def test_full_colour_variants_have_separate_stock_and_order_identity():
     wb=stock_book()
     args=preview_args(po_bytes(['SAME','SAME'],products=[PRODUCT+'0017',PRODUCT+'0023'],pos=['P1','P1'],quantities=[3000,3000]),wb)
     preview=service.create_unified_customer_preview(**args)
@@ -20,12 +20,15 @@ def test_full_colour_variants_share_group_but_never_order_identity():
     assert len({r['reference_no'] for r in preview['rows']})==2
     output,_,_=service.export_unified_customer_schedule(**args)
     after=openpyxl.load_workbook(BytesIO(output))
-    stock=next(r for r in writer.reservation_candidates(after,PRODUCT) if r['po']=='P1')
-    assert stock['quantity']=='=0-3000-3000'
+    stock=next(r for r in writer.reservation_candidates(after,PRODUCT+'0000') if r['po']=='P1')
+    assert stock['quantity']==0
+    for product in (PRODUCT+'0017', PRODUCT+'0023'):
+        reserve = writer.reservation_candidates(after, product)
+        assert len(reserve)==1 and reserve[0]['quantity']=='=3000-3000'
     assert after['PO订单'].max_row==3
     for sheet in writer.SHEETS:
         productcol=writer._columns(after[sheet])[1]
-        assert sum(after[sheet].cell(r,productcol).value in [PRODUCT+'0017',PRODUCT+'0023'] for r in range(4,after[sheet].max_row+1))==2
+        assert sum(after[sheet].cell(r,productcol).value in [PRODUCT+'0017',PRODUCT+'0023'] for r in range(4,after[sheet].max_row+1))==(4 if sheet=='ITEM表' else 2)
     retried,_,_=service.export_unified_customer_schedule(**{**args,'schedule_content':output})
     assert contents(after)==contents(openpyxl.load_workbook(BytesIO(retried)))
 
@@ -41,14 +44,16 @@ def test_shared_manual_number_exports_both_customer_orders_and_retries_once():
     assert all(r['reference_no']=='EDUHX00666' for r in resolved['rows'])
     assert not any(i['code']=='edited_identity_overlap' for r in resolved['rows'] for i in r['issues'])
     book=openpyxl.load_workbook(BytesIO(output))
-    assert sum(c.value=='EDUHX00666' for c in book['ITEM表']['E'])==2
+    assert sum(c.value=='EDUHX00666' for c in book['ITEM表']['E'])==3
+    assert len(writer.reservation_candidates(book, PRODUCT+'0000'))==3
+    assert book['PO订单'].max_row==2
     retry,_,_=service.export_unified_customer_schedule(**{**args,'schedule_content':output})
     assert contents(book)==contents(openpyxl.load_workbook(BytesIO(retry)))
 
 
 def test_summary_batch_is_contiguous_in_input_order_and_blue_without_history_restyle():
     wb=template();reserve(wb,6)
-    second='F12-YY902-C902';reserve(wb,9,product=second+'0000',reference='EDUHX00011')
+    second='F12-YY902-C902';reserve(wb,9,product=second+'0001',reference='EDUHX00011')
     for name in writer.SHEETS[1:]:
         wb[name]['D7']='OLD-SECOND';wb[name]['G7']=second+'0000';wb[name]['J7']=100
         wb[name]['N7'].fill=PatternFill('solid',fgColor='FFFFFF00')

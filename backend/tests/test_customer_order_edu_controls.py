@@ -35,12 +35,13 @@ def stock_book():
     return wb
 
 
-@pytest.mark.parametrize('po,expected', [('PO#P1', '4'), ('P2', '5'), ('NEW', '5')])
-def test_po_match_then_last_green_row_and_normalized_pack(po, expected):
+@pytest.mark.parametrize('po', ['PO#P1', 'P2', 'NEW'])
+def test_new_reference_uses_own_reservation_not_old_po_or_last_green_row(po):
     args = preview_args(po_bytes(['C1'], pos=[po]), stock_book())
     preview = service.create_unified_customer_preview(**args)
     row = preview['rows'][0]
-    assert row['edu_reservation_row'] == expected
+    assert row['edu_reservation_row'] == ''
+    assert row['_edu_auto_reservation']
     assert row['reference_no'] == 'EDUHX00104'
     assert row['product_no'] == PRODUCT + '0000'
     assert row['source_product_no'] == PRODUCT + '0000'
@@ -50,9 +51,12 @@ def test_po_match_then_last_green_row_and_normalized_pack(po, expected):
     output, _, _ = service.export_unified_customer_schedule(**args)
     book = openpyxl.load_workbook(BytesIO(output))
     sheet = book['ITEM表']
-    reserve_ref = 'EDUHX00101' if expected == '4' else 'EDUHX00103'
-    reserve = next(r for r in range(4, sheet.max_row + 1) if sheet.cell(r, 5).value == reserve_ref)
-    assert sheet.cell(reserve, 11).value == '=0-600'
+    for old_ref in ('EDUHX00101', 'EDUHX00103'):
+        r = next(r for r in range(4, sheet.max_row + 1) if sheet.cell(r, 5).value == old_ref)
+        assert sheet.cell(r, 11).value == 0
+    from app.services.huaxing_order_legacy.edu_grouped_export import is_reservation_row
+    r = next(r for r in range(4, sheet.max_row + 1) if sheet.cell(r, 5).value == 'EDUHX00104' and is_reservation_row(sheet, r))
+    assert sheet.cell(r, 11).value == '=600-600'
     assert book['PO订单']['B2'].value == 'EDUHX00104'
     assert str(book['PO订单']['A2'].value).startswith('2026-09-29')
 
@@ -94,11 +98,15 @@ def test_manual_pack_is_used_in_excel_and_resolved_preview():
     assert f'K{r}/L{r}' in sheet.cell(r, 13).value
 
 
-def test_wrong_manual_stock_row_rejected():
-    content, _, resolved = export_with_override(preview_args(po_bytes(['C1']), stock_book()), 'edu_reservation_row', '7')
-    assert content.startswith(b'PK')
-    assert resolved['rows'][0]['_edu_skip_reservation']
-    assert any(i['code'] == 'edu_reservation_unresolved' for i in resolved['rows'][0]['issues'])
+def test_no_second_ambiguous_row_input_and_known_values_cross_api_schema():
+    from app.schemas.customer_order import CustomerOrderImportPreviewOut
+    preview = decorate_manual_resolution_policy(service.create_unified_customer_preview(**preview_args(po_bytes(['C1']), stock_book())))
+    result = CustomerOrderImportPreviewOut.model_validate(dict(preview, preview_fingerprint='fixture'))
+    edits = {i.edit_field:i.edit_value for i in result.rows[0].issues if i.can_edit}
+    assert edits['reference_no'] == 'EDUHX00104'
+    assert edits['units_per_carton'] == '16'
+    assert 'edu_reservation_row' not in edits
+    assert sum(i.can_edit and i.edit_field=='reference_no' for i in result.rows[0].issues)==1
 
 
 def test_repeat_prefers_its_own_manual_pack_over_other_orders_or_stock():
