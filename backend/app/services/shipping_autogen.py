@@ -330,10 +330,65 @@ def download(db, user: AuthContext, factory_id: str, doc_id: str, *, archive: bo
 
 
 def open_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
-    from app.services.file_open import open_bytes, workbook_preview
+    from app.services import file_open, shipping_exports
+    filename, content, _ = download_with_path(db, user, factory_id, doc_id, archive=False)
+    folder = shipping_exports.EXPORT_ROOT / shipping_exports.FOLDERS.get(
+        db.scalar(select(ShippingGeneratedDoc).where(ShippingGeneratedDoc.id == doc_id)).module,
+        '',
+    )
+    target = shipping_exports.build_so_target(folder, filename)
+    if not target.exists():
+        safe = shipping_exports._safe_name(filename)
+        target = next((item for item in folder.glob(f'*年*月/{safe}') if item.exists()), target)
+    if target.exists():
+        path = file_open.open_path(str(target))
+    else:
+        saved = shipping_exports.save_import_file(
+            db.scalar(select(ShippingGeneratedDoc).where(ShippingGeneratedDoc.id == doc_id)).module,
+            filename, content,
+        )
+        path = file_open.open_path(saved) if saved and Path(saved).exists() else file_open.open_bytes(filename, content)
+    return {'opened': True, 'path': path, 'filename': filename, 'sheets': file_open.workbook_preview(filename, content)}
+
+
+def preview_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
+    from app.services.file_open import workbook_preview
     filename, content = download(db, user, factory_id, doc_id, archive=False)
-    path = open_bytes(filename, content)
-    return {'opened': True, 'path': path, 'filename': filename, 'sheets': workbook_preview(filename, content)}
+    return {'opened': False, 'path': '', 'filename': filename, 'sheets': workbook_preview(filename, content)}
+
+
+def update_doc_header(db, user: AuthContext, factory_id: str, doc_id: str, payload: dict) -> dict:
+    from fastapi import HTTPException
+    from app.services.shipping_mail_service import authorize
+    authorize(user, factory_id, 'write')
+    doc = db.scalar(select(ShippingGeneratedDoc).where(
+        ShippingGeneratedDoc.id == doc_id, ShippingGeneratedDoc.factory_id == factory_id,
+    ))
+    if doc is None:
+        raise HTTPException(404, '文件不存在')
+    header = json.loads(doc.header_json or '{}')
+    for key in ('contractNo', 'plate'):
+        if key in payload:
+            header[key] = str(payload.get(key) or '')
+    doc.header_json = json.dumps(header, ensure_ascii=False)
+    remark = str(payload.get('remark') or '').strip()
+    if remark:
+        previous = str(header.get('exceptionNote') or '').strip()
+        lines = json.loads(doc.lines_json or '[]')
+        for line in lines:
+            if not isinstance(line, dict):
+                continue
+            text = str(line.get('remark') or '')
+            for token in (previous, remark):
+                if token:
+                    text = text.replace(token, '')
+            line['remark'] = ' '.join(text.split())
+        doc.lines_json = json.dumps(lines, ensure_ascii=False)
+        header['exceptionNote'] = remark
+        doc.header_json = json.dumps(header, ensure_ascii=False)
+    db.commit()
+    filename, _content, saved_path = download_with_path(db, user, factory_id, doc_id, archive=True)
+    return {'updated': True, 'filename': filename, 'path': saved_path}
 
 
 def delete_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:

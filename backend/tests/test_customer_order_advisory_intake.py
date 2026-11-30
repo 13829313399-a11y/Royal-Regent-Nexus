@@ -35,12 +35,16 @@ def test_quantity_conflicts_and_missing_packaging_export_each_original_row(monke
     assert any(i['code'] == 'existing_quantity_conflict' for r in result['rows'] for i in r['issues'])
     assert all(i['severity'] == 'warning' for r in result['rows'] for i in r['issues'])
     book = openpyxl.load_workbook(BytesIO(output))
-    item = book['ITEM表']
+    # Seasons keeps conflicting revisions together for review, outside totals.
+    item = book['ITEM待补资料'] if customer == 'seasons' else book['ITEM表']
     added = [r for r in range(4, item.max_row + 1) if item.cell(r, 8).value == '58174 A']
     assert len(added) == 2 and [item.cell(r, 11).value for r in added] == [120, 240]
     for name in ('接单表', '正单评审表'):
-        assert sum(book[name].cell(r, 7).value == '58174 A' for r in range(4, book[name].max_row + 1)) == 2
-    assert item['E4'].value == 'SO-DEMO-4'
+        assert sum(book[name].cell(r, 7).value == '58174 A' for r in range(4, book[name].max_row + 1)) == (0 if customer == 'seasons' else 2)
+    assert book['ITEM表']['E4'].value == 'SO-DEMO-4'
+    if customer == 'seasons':
+        original = openpyxl.load_workbook(BytesIO(_template_bytes()))
+        assert book['ITEM表']['K4'].value == original['ITEM表']['K4'].value
     book.close()
 
 

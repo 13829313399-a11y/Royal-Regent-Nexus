@@ -133,7 +133,7 @@
       if(img.complete&&!img.naturalWidth)show();
     });
   }
-  function photoMarkup(dialog,viewport,img,saveAnnotations){
+  function photoMarkup(dialog,viewport,img,saveAnnotations,guideAllowed){
     const doc=dialog.ownerDocument;
     const shapes=root.QcPhotoShapes,editable=Boolean(saveAnnotations&&shapes);
     const svg=name=>doc.createElementNS('http://www.w3.org/2000/svg',name);
@@ -145,7 +145,8 @@
     const redoStack=[];
     const isDirty=()=>editable&&!shapes.equal(marks,photo?.annotations);
     const toolbar=doc.createElement('div');
-    let undoButton,redoButton,feedback,retryButton;
+    let undoButton,redoButton,feedback,retryButton,guide;
+    const actor=root.__QC_NEXUS?.inspector?.id;
     if(editable){
       toolbar.className='qis-photo-markup-toolbar';
       toolbar.setAttribute('role','group');
@@ -157,12 +158,18 @@
       feedback.hidden=true;
       feedback.innerHTML='<span></span> <button type="button" data-mark-retry hidden>重试</button>';
       viewport.before(toolbar,feedback);
+      if(guideAllowed)guide=root.QcGlassGuide?.photo(toolbar,{actor});
+      dialog.addEventListener('close',()=>guide?.destroy(),{once:true});
       retryButton=feedback.querySelector('[data-mark-retry]');
       retryButton.onclick=saveMarks;
       undoButton=toolbar.querySelector('[data-mark-undo]');
       redoButton=toolbar.querySelector('[data-mark-redo]');
       for(const button of toolbar.querySelectorAll('[data-mark-tool]')){
-        button.onclick=()=>{mode=button.dataset.markTool;controls();};
+        button.onclick=()=>{
+          mode=button.dataset.markTool;
+          if(mode!=='browse')guide?.fade();
+          controls();
+        };
       }
       undoButton.onclick=()=>{
         if(drawing||!marks.length)return;
@@ -276,6 +283,7 @@
           const {mark,bounds}=drawing;
           const dx=(mark.x2-mark.x1)*bounds.width,dy=(mark.y2-mark.y1)*bounds.height;
           if(mark.type==='circle'?Math.abs(dx)>=4&&Math.abs(dy)>=4:Math.hypot(dx,dy)>=4){
+            if(guideAllowed)root.QcGlassGuide?.completePhoto(actor);
             drawing=null;redoStack.length=0;
             editMarks([...marks,mark]);return true;
           }
@@ -285,7 +293,7 @@
     };
   }
 
-  function photoPreview(row,photos,start,detailDialog=null,trigger=root.document.activeElement,saveAnnotations=null){
+  function photoPreview(row,photos,start,detailDialog=null,trigger=root.document.activeElement,saveAnnotations=null,refreshPhotos=null){
     const embedded=row===null;
     const overlay=embedded||!detailDialog;
     if(!photos[start]||(!embedded&&!row.entryId)||(detailDialog&&!detailDialog.isConnected))return;
@@ -305,23 +313,26 @@
     originalDownload.hidden=true;
     el.querySelector('footer').append(originalDownload);
     let actions;
-    if(overlay&&!embedded){
-      el.querySelector('[data-photo-close]').remove();
+    if(overlay){
       actions=root.document.createElement('div');
       actions.className='qis-photo-viewer-actions';
-      for(const [action,label] of [['prev','‹'],['next','›'],['original'],['download'],['retry']]){
-        const control=el.querySelector('[data-photo-'+action+']');
-        if(label)control.textContent=label;
-        actions.append(control);
+      if(embedded)actions.append(el.querySelector('[data-photo-retry]'));
+      else{
+        el.querySelector('[data-photo-close]').remove();
+        for(const [action,label] of [['prev','‹'],['next','›'],['original'],['download'],['retry']]){
+          const control=el.querySelector('[data-photo-'+action+']');
+          if(label)control.textContent=label;
+          actions.append(control);
+        }
+        actions.querySelector('[data-photo-prev]').hidden=actions.querySelector('[data-photo-next]').hidden=photos.length===1;
       }
-      actions.querySelector('[data-photo-prev]').hidden=actions.querySelector('[data-photo-next]').hidden=photos.length===1;
       el.append(actions);
     }
     const updateActions=()=>{if(actions)actions.hidden=[...actions.children].every(control=>control.hidden);};
     root.document.body.append(el);
     let variant='preview',index=start,scale=1,fit=1,x=0,y=0,width=0,height=0,loaded=false,raf=null,closed=false,nativeGesture=null,lastPointer=null;
     const viewport=el.querySelector('.qsum-lightbox-viewport'),img=el.querySelector('img'),error=el.querySelector('[data-photo-error]'),retry=el.querySelector('[data-photo-retry]');
-    const markup=embedded?null:photoMarkup(el,viewport,img,saveAnnotations);
+    const markup=embedded?null:photoMarkup(el,viewport,img,saveAnnotations,row.offerGuide);
     const pointers=new Map(),requestFrame=root.requestAnimationFrame?.bind(root)||((fn)=>root.setTimeout(fn,16));
     function bounds(){
       const w=img.naturalWidth*fit*scale,h=img.naturalHeight*fit*scale;
@@ -352,7 +363,7 @@
       if(variant==='preview')return photo.originalAvailable?'预览图':'预览图 · 原图不可用';
       return loaded?'原始高清图':'正在加载原图…';
     }
-    function show(original=false){
+    function show(original=false,forceReload=false){
       variant=original===true?'original-display':'preview';
       if(closed)return;
       endNativeGesture();loaded=false;pointers.clear();lastPointer=null;scale=1;width=height=0;img.style.visibility='hidden';error.hidden=retry.hidden=true;
@@ -362,9 +373,11 @@
       const originalButton=el.querySelector('[data-photo-original]');
       originalButton.hidden=embedded;
       if(embedded){
+        if(forceReload)img.removeAttribute('src');
         img.src=p.src;
       }else{
         const path='api/inspection-sheet/entries/'+encodeURIComponent(row.entryId)+'/photos/'+encodeURIComponent(p.id);
+        if(forceReload)img.removeAttribute('src');
         img.src=path+(variant==='preview'?'':'?variant='+variant);
         originalDownload.hidden=!p.originalAvailable;
         originalDownload.href=path+'?variant=original';
@@ -455,7 +468,21 @@
     el.querySelector('[data-photo-prev]').onclick=()=>stepPhoto(-1);
     el.querySelector('[data-photo-next]').onclick=()=>stepPhoto(1);
     el.querySelector('[data-photo-minus]').onclick=()=>zoom(scale-.25);el.querySelector('[data-photo-plus]').onclick=()=>zoom(scale+.25);
-    el.querySelector('[data-photo-fit]').onclick=reset;retry.onclick=()=>show(variant!=='preview');el.querySelector('[data-photo-original]').onclick=()=>show(variant==='preview');
+    let retrying=false;
+    async function retryPhoto(){
+      if(closed||retrying)return;
+      const requestedIndex=index;
+      if(embedded&&typeof refreshPhotos==='function'){
+        retrying=true;retry.disabled=true;
+        try{await refreshPhotos(photos,requestedIndex);}
+        catch{/* Keep the retry button available if refreshing the preview fails. */}
+        finally{retrying=false;if(!closed)retry.disabled=false;}
+        if(closed||index!==requestedIndex)return;
+      }
+      show(variant!=='preview',true);
+      if(embedded)viewport.focus({preventScroll:true});
+    }
+    el.querySelector('[data-photo-fit]').onclick=reset;retry.onclick=()=>{void retryPhoto();};el.querySelector('[data-photo-original]').onclick=()=>show(variant==='preview');
     el.addEventListener('keydown',event=>{if(event.key==='ArrowRight'&&index<photos.length-1){event.preventDefault();stepPhoto(1);}else if(event.key==='ArrowLeft'&&index>0){event.preventDefault();stepPhoto(-1);}});
     const observer=root.ResizeObserver?new root.ResizeObserver(resize):null;observer?.observe(viewport);
     const retryMarks=()=>markup?.retry();
@@ -473,6 +500,7 @@
     el.addEventListener('close',cleanup);detailDialog?.addEventListener('close',closePhoto,{once:true});
     activePhoto={el,close:closePhoto,markup};
     el.showModal();show();
+    return el;
   }
   const dossierLabels={customer_q:'客 Q',line_q:'行 Q',requested_ship_date:'客户要求交期',received_date:'来单日期',packaging:'包装方式',standard:'国家 / 客户标准',contact:'联系人',date_code:'日期码',production_no:'生产参考号',label:'产品或包装标签',customer_label:'外箱贴纸',remarks:'业务备注',note:'订单备注',product_name_zh:'中文品名',product_name_en:'英文品名',contract_no:'合同号',po_no:'客户 PO',units_per_carton:'每箱数量',carton_count:'箱数',country:'出口国原始值',id:'订单标识',reference_no:'参考号',product_no:'货号',quantity:'订单数量',shipped_quantity:'已走货数量',customer_name:'客户',customer_code:'客户编码',status:'业务订单状态',result:'验货结果',remark:'验货备注',inspectionProblem:'验货问题',improvement:'改善措施',firstResponsible:'第一责任人',secondResponsible:'第二责任人',otherRemark:'其他备注',actualDate:'实际验货日期',actualQuantity:'实际数量',reportStatus:'报告状态',contractNo:'合同号',shipDate:'走货日期'};
   const hasBusinessValue=value=>value!==null&&value!==undefined&&(typeof value!=='string'||value.trim()!=='')&&(typeof value!=='object'||Object.values(value).some(hasBusinessValue));
@@ -679,7 +707,7 @@
       const adminZone=canDelete()
         ?(row.sourceKind==='history'
           ?'<div class="qsum-admin-zone qsum-admin-danger"><div class="qsum-admin-info"><strong>数据管理（历史工作簿导入）</strong><span>'+(row.sourceFilename?'来源文件：'+esc(row.sourceFilename):'仅删除此历史导入记录，保留后台变更留痕')+'</span></div><div class="qsum-admin-actions">'+(row.historyBatchId?'<button type="button" class="btn btn-secondary" data-rollback-same-batch>撤回同批次记录</button>':'')+'<button type="button" class="btn qsum-danger-outline" data-delete-history-record>删除这条历史汇总</button></div></div>'
-          :'<div class="qsum-admin-zone qsum-admin-guard"><div class="qsum-admin-info"><strong>一致性保护</strong><span>此记录由审核中心同步入账，为保障汇总与报表口径一致，不提供直接删除。</span></div><div class="qsum-admin-actions"><button type="button" class="btn btn-secondary" data-goto-review-approved>前往审核中心反审核后再删除 →</button></div></div>')
+          :'<div class="qsum-admin-zone qsum-admin-guard"><div class="qsum-admin-info"><strong>删除审核入账记录</strong><span>请在「审核中心 → 已审核」选择要删除的记录。删除后会同步撤出验货汇总和报表。</span></div><div class="qsum-admin-actions"><button type="button" class="btn btn-secondary" data-goto-review-approved>前往已审核 →</button></div></div>')
         :'';
       body.innerHTML='<div class="qrd-toolbar">'+identity+
         '<div class="qsum-dossier-tabs" role="tablist" aria-label="验货资料分类">'+tabs+'</div></div>'+
@@ -804,9 +832,9 @@
       message('历史预览完成，请核对后确认导入。');
     }catch(error){message(error.message,true);}finally{state.busy=false;}
   }
-  function openWorkbookPhotos(images,start,workbook){
-    const photos=images.map(image=>({src:image.currentSrc||image.src,name:'现场照片 · '+image.closest('td').dataset.addr}));
-    photoPreview(null,photos,start,workbook,images[start].closest('button'));
+  function openWorkbookPhotos(images,start,workbook,refreshPhotos=null){
+    const photos=images.map(image=>({src:image.getAttribute('src')||image.currentSrc||image.src,name:'现场照片 · '+image.closest('td').dataset.addr}));
+    photoPreview(null,photos,start,workbook,images[start].closest('button'),null,refreshPhotos);
   }
   root.QcInspectionSummary={load,openPhoto:photoPreview,openWorkbookPhotos,get busy(){return state.busy;},get unsavedPhotoMarks(){return Boolean(activePhoto?.markup?.pending);}};
 })(window);

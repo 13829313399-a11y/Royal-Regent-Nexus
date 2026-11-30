@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { newId } from './ids'
 import { ref } from 'vue'
 import ShippingLoadingSheetPanel from './ShippingLoadingSheetPanel.vue'
 import ShippingGeneratedDocs from './ShippingGeneratedDocs.vue'
@@ -17,7 +18,7 @@ function text(value: unknown) {
 function toLine(line: Record<string, unknown>): LoadingLine {
   const productCode = text(line.filingCode) || text(line.declareCode)
   return {
-    id: crypto.randomUUID(),
+    id: newId(),
     tradingCompany: text(line.tradingCompany) || 'DK',
     contract: text(line.contract),
     filingCode: productCode,
@@ -72,11 +73,13 @@ async function importCabinet(payload: { taskId: string; filename: string; header
     department: 'W',
   }
   const contract = text(source.contractNo)
+  const distinctContracts = new Set(payload.lines.map((line) => text(line.contract_no || line.contract)).filter(Boolean))
   const lines = payload.lines.map((line) => {
     const mapped = toLine(line)
-    if (contract) mapped.contract = contract
+    if (contract && distinctContracts.size <= 1) mapped.contract = contract
     return mapped
   })
+  if (!header.contractNo && distinctContracts.size > 0) header.contractNo = [...distinctContracts][0]
   cabinetDraft.value = {
     number: text(source.number),
     taskId: payload.taskId,
@@ -96,12 +99,6 @@ async function importCabinet(payload: { taskId: string; filename: string; header
         <div class="flex flex-wrap items-center gap-2">
           <h2 class="text-[14px] font-bold text-emerald-950">SO 出货表</h2>
           <p class="text-[10px] text-slate-500">柜货单模块 · 使用 DK 盐田 W11 柜模板，填色与公式与原表一致</p>
-          <div class="inline-flex rounded-lg border border-emerald-200 bg-white p-0.5">
-            <button
-              type="button"
-              class="h-7 rounded-md bg-emerald-700 px-2.5 text-[11px] font-semibold text-white"
-            >柜表</button>
-          </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <input

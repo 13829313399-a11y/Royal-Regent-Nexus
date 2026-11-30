@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { newId } from './ids'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download, Plus, Trash2 } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
@@ -169,13 +170,7 @@ async function openGenerated(doc: GeneratedDoc) {
   message.value = ''
   try {
     const result = await openGeneratedDoc(props.factoryId, doc.id)
-    previewState.value = {
-      doc,
-      filename: result.filename || doc.filename,
-      path: result.path,
-      sheets: result.sheets ?? [],
-    }
-    emit('notify', result.opened ? `已打开 ${doc.filename}` : `已保存 ${result.path}`)
+    emit('notify', result.opened ? `已在 WPS 打开 ${doc.filename}` : `已保存 ${result.path}`)
   } catch (error) {
     message.value = `打开失败：${getApiErrorMessage(error)}`
   }
@@ -242,7 +237,7 @@ async function importCabinet(detail: LoadingSheetDetail) {
     ].filter(Boolean))]
     if (contracts.length) base.header.invoice = contracts.join(' / ')
     base.lines = detail.lines.map((line) => ({
-      id: crypto.randomUUID(),
+      id: newId(),
       mixNo: '',
       containerNo: detail.header.containerNo || '',
       sealNo: detail.header.sealNo || '',
@@ -286,7 +281,7 @@ function recalc(line: SupplementLine) {
 function addLine() {
   if (!draft.value) return
   draft.value.lines.push({
-    id: crypto.randomUUID(), mixNo: '', containerNo: '', sealNo: '', size: draft.value.lines[0]?.size ?? '',
+    id: newId(), mixNo: '', containerNo: '', sealNo: '', size: draft.value.lines[0]?.size ?? '',
     itemNo: '', description: '', salesConf: '', po: '', ctns: null, pallet: '', qty: null,
     booking: '', deliveryDate: '', cbmPerCarton: null, cbm: null, gwPerCarton: null, gw: null,
     pack: '', tare: null, vgm: null,
@@ -353,11 +348,12 @@ watch(selectedTaskId, (id) => {
             {{ sheet.filename }} · {{ String(sheet.createdAt || '').replace('T', ' ').slice(0, 16) }}
           </option>
         </select>
-        <button type="button" class="h-9 rounded-lg border border-emerald-200 px-3 text-[11px] font-semibold text-emerald-700" @click="loadSheets">刷新</button>
-        <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800" @click="emit('back')">← 返回工厂排期</button>
-        <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="!draft || exporting" @click="download">
-          <Download class="size-3.5" />{{ exporting ? '生成中…' : '导出补料单' }}
-        </button>
+        <div class="ml-auto flex flex-wrap items-center gap-2">
+          <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800" @click="emit('back')">← 返回工厂排期</button>
+          <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="!draft || exporting" @click="download">
+            <Download class="size-3.5" />{{ exporting ? '生成中…' : '导出补料单' }}
+          </button>
+        </div>
       </div>
       <p v-if="message" class="mt-2 text-[11px] text-rose-600">{{ message }}</p>
       <p v-if="loading" class="mt-2 text-[11px] text-slate-500">正在生成…</p>

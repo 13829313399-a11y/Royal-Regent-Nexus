@@ -23,6 +23,7 @@ function page() {
       rows:[{values:['客户','001','英国','SKU','积木',20,'','','FAIL','压痕','','',''],improvement:'复验'}],
     })};
   };
+  w.eval(fs.readFileSync(path.join(__dirname,'qc-export-columns.js'),'utf8'));
   w.eval(fs.readFileSync(path.join(__dirname,'qc-daily-report.js'),'utf8'));
   return {dom,w,d:w.document,calls};
 }
@@ -127,11 +128,22 @@ test('themed pickers commit one original field change and respect a template vet
     assert.equal(weekTrigger.textContent,'11月16–22日');
     let changes = 0;
     week.addEventListener('change', () => { changes++; });
+    const selector=p.d.getElementById('qwtChoice');
+    selector.add(new p.w.Option('问题整改跟踪','issues'));
+    selector.value='issues';
     weekTrigger.click();
+    choice('2026-11-25').click();
+    assert.equal(changes,0);
     choice('下个月').click();
     choice('2026-12-02').click();
-    assert.equal(week.value,'2026-12-02');
-    assert.equal(weekTrigger.textContent,'11月30日–12月6日');
+    assert.equal(week.value,'2026-11-25');
+    assert.equal(week.dataset.endDate,'2026-12-02');
+    assert.equal(weekTrigger.textContent,'11月25日–12月2日');
+    weekTrigger.click();
+    choice('2026-11-29').click();
+    p.d.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    assert.equal(week.dataset.endDate,'2026-12-02');
+    selector.value='';
     week.value='2027-01-01';
     p.w.QcReportDates.sync(week);
     assert.equal(weekTrigger.textContent,'12月28日–1月3日');

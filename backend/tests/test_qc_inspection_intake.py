@@ -53,6 +53,68 @@ def confirm(content, factory='huaxing'):
     return intake.workbook(factory, ACTOR, content, preview['digest'])
 
 
+def test_pending_manual_corrections_keep_origin_history_and_review_state(monkeypatch):
+    original = manual_entry()
+    intake.manual('huaxing', ACTOR, original)
+    row, = journal.sync('huaxing', [])['items']
+    entry_id = row['id']
+    body = {'result': 'PASS', 'remark': ''}
+    row = journal.save('huaxing', entry_id, {**body, 'revision': row['revision']}, ACTOR)
+    row = journal.submit('huaxing', entry_id, {'revision': row['revision']}, ACTOR)
+    from app.services import qc_options, qc_weekly_templates
+    monkeypatch.setattr(qc_options, 'selection', lambda *_: '原第三方')
+    row = journal.save('huaxing', entry_id, {**body, 'revision': row['revision'],
+                       'inspectionExecution': {'institutionId': 'former-agency'}}, ACTOR, review=True)
+    changes = {**original['row'], 'dateFrom': '2026-11-23', 'dateTo': '2026-11-25',
+               'customer': '更正客户', 'productNo': '00012', 'poNo': '00018', 'quantity': '32',
+               'agency': '行验', 'unitsPerCarton': '12/箱'}
+    changes.pop('remark')
+    request = {**body, 'manualOrder': changes, 'revision': row['revision'], 'requestKey': uuid4().hex,
+               'inspectionExecution': {'sampleQuantity': '0', 'inspector': '新检验员'}}
+    for factory, review, edits, status in [
+        ('huaxing', False, changes, 422), ('huakang-a', True, changes, 404),
+        ('huaxing', True, {'quantity': '0'}, 422), ('huaxing', True, {'dateTo': '2000-01-01'}, 422),
+        ('huaxing', True, {'sourceKey': 'desk:manual:other'}, 422),
+    ]:
+        with pytest.raises(HTTPException) as exc:
+            journal.save(factory, entry_id, {**request, 'manualOrder': edits}, ACTOR, review=review)
+        assert exc.value.status_code == status
+    saved = journal.save('huaxing', entry_id, request, ACTOR, review=True)
+    assert saved == journal.save('huaxing', entry_id, request, ACTOR, review=True)
+    assert all(saved[k] == v for k,v in changes.items())
+    assert saved['reviewState'] == 'pending' and saved['sourceRecord'] == row['sourceRecord']
+    assert saved['inspectionExecution']['sampleQuantity'] == '0'
+    assert saved['inspector'] == '新检验员'
+    event = journal.audit('huaxing', entry_id)['items'][0]
+    assert event['changes']['productNo'] == {'before': '0001', 'after': '00012'}
+    assert event['changes']['inspectionExecution.institutionId'] == {'before': 'former-agency', 'after': ''}
+    with pytest.raises(HTTPException) as inapplicable:
+        journal.save('huaxing', entry_id, {**body, 'revision': saved['revision'],
+                     'inspectionExecution': {'institution': '错误机构'}}, ACTOR, review=True)
+    assert inapplicable.value.status_code == 422
+    assert intake.manual('huaxing', ACTOR, original) == {'count': 0, 'existing': 1}
+    with pytest.raises(HTTPException) as stale:
+        journal.save('huaxing', entry_id, {**request, 'requestKey': uuid4().hex}, ACTOR, review=True)
+    assert stale.value.status_code == 409
+    confirmed = journal.review_batch('huaxing', 'confirm', {'entries': [{'id': entry_id, 'revision': saved['revision']}],
+                                                           'requestKey': uuid4().hex}, ACTOR)
+    assert confirmed['results'][0]['item']['customer'] == '更正客户'
+    assert qc_weekly_templates._detail(confirmed['results'][0]['item'], '', 1)['values'][13] == '行验'
+    with pytest.raises(HTTPException) as locked:
+        journal.save('huaxing', entry_id, {**request, 'revision': saved['revision']+1}, ACTOR, review=True)
+    assert locked.value.status_code == 409
+
+
+def test_pending_import_rejects_manual_order_corrections():
+    confirm(exported_rows())
+    row = next(r for r in journal.sync('huaxing', [])['items'] if r['result'] == 'PASS')
+    pending = journal.submit('huaxing', row['id'], {'revision': row['revision']}, ACTOR)
+    with pytest.raises(HTTPException) as exc:
+        journal.save('huaxing', row['id'], {'result': 'PASS', 'remark': '', 'revision': pending['revision'],
+                     'manualOrder': {'poNo': '001'}}, ACTOR, review=True)
+    assert exc.value.status_code == 409
+
+
 def test_preview_and_append_export_same_rows_without_overwriting():
     entry = manual_entry()
     assert intake.manual('huaxing', ACTOR, entry) == {'count': 1, 'existing': 0}
@@ -110,18 +172,20 @@ def test_legacy_date_bands_and_subtotals_are_not_records(monkeypatch):
     assert parsed[0]['fields']['completion'] == '旧完成状态' and 'result' not in parsed[0]['fields']
 
 
-def test_preview_marks_existing_and_same_workbook_rows_without_initializing_store():
+def test_identical_lines_and_identical_file_append_again_without_overwriting():
     row = manual_entry()['row']
     raw = excel.schedule_workbook([row, dict(row)])
     preview = intake.workbook('huaxing', ACTOR, raw)
     assert not journal.database_path().exists()
-    assert (preview['count'], preview['existing']) == (1, 1)
-    assert [r['duplicate'] for r in preview['rows']] == [False, True]
+    assert (preview['count'], preview['existing']) == (2, 0)
+    assert [r['duplicate'] for r in preview['rows']] == [False, False]
     intake.manual('huaxing', ACTOR, manual_entry())
     old, = journal.sync('huaxing', [])['items']
-    assert intake.workbook('huaxing', ACTOR, raw, preview['digest']) == {'count': 0, 'existing': 2}
-    assert journal.sync('huaxing', [])['items'] == [old]
-    assert confirm(raw, 'huakang-a') == {'count': 1, 'existing': 1}
+    assert intake.workbook('huaxing', ACTOR, raw, preview['digest']) == {'count': 2, 'existing': 0}
+    assert confirm(raw) == {'count': 2, 'existing': 0}
+    current = journal.sync('huaxing', [])['items']
+    assert len({item['id'] for item in current}) == 5 and old in current
+    assert confirm(raw, 'huakang-a') == {'count': 2, 'existing': 0}
 
 
 def test_different_file_same_fields_and_workbench_photo_reexport():
@@ -130,21 +194,85 @@ def test_different_file_same_fields_and_workbench_photo_reexport():
     original = journal.sync('huaxing', [])['items']
     edited_container = repack(raw)
     p = intake.workbook('huaxing', ACTOR, edited_container)
-    assert (p['count'], p['existing']) == (0, 2)
-    assert all(r['duplicate'] for r in p['rows'])
+    assert (p['count'], p['existing']) == (2, 0)
+    assert not any(r['duplicate'] for r in p['rows'])
     assert edited_container != raw
-    assert confirm(edited_container) == {'count': 0, 'existing': 2}
+    assert confirm(edited_container) == {'count': 2, 'existing': 0}
     reexport = excel.export('huaxing', {'entries': [{'id': r['id'], 'revision': r['revision']} for r in original]})
     assert intake.parse(reexport)[1][0]['photos'][0][0] != intake.parse(raw)[1][0]['photos'][0][0]
-    assert confirm(reexport) == {'count': 0, 'existing': 2}
-    assert journal.sync('huaxing', [])['items'] == original
+    assert confirm(reexport) == {'count': 2, 'existing': 0}
+    assert len(journal.sync('huaxing', [])['items']) == 6
 
     changed_photo = exported_rows('green')
-    assert confirm(changed_photo) == {'count': 1, 'existing': 1}
+    assert confirm(changed_photo) == {'count': 2, 'existing': 0}
     assert all(row in journal.sync('huaxing', [])['items'] for row in original)
 
 
-def test_mixed_batch_first_row_skipped_and_retry_preserves_existing():
+def test_schedule_reimport_matches_annotated_and_preexisting_plain_workbooks(monkeypatch):
+    from base64 import b64encode
+    from contextlib import closing
+    from pydantic import SecretStr
+    from test_qc_photo_assets import EXPORT_MARKS, neutral_photo, assert_rendered_marks
+
+    monkeypatch.setattr(journal.settings, 'qc_department_gateway_token', SecretStr('isolated-schedule-test-key'))
+    intake.manual('huaxing', ACTOR, manual_entry())
+    original, = journal.sync('huaxing', [])['items']
+    eid = original['id']
+    for number, size in enumerate(((720, 640), (420, 300))):
+        original = journal.add_photo('huaxing', eid, dict(revision=original['revision'],
+            name=f'合成{number}.png', content=b64encode(neutral_photo(size=size)).decode(),
+            requestKey=uuid4().hex), ACTOR)
+
+    def schedule(entry):
+        return excel.export('huaxing', {'entries': [{'id': eid, 'revision': entry['revision']}]})
+
+    plain = schedule(original)
+    pid = original['photos'][0]['id']
+    marked = journal.save_photo_annotations('huaxing', eid, dict(photoId=original['photos'][0]['id'],
+        annotationVersion=0, annotations=EXPORT_MARKS), ACTOR)['entry']
+    annotated = schedule(marked)
+    _, rows = intake.parse(annotated)
+    unmarked_photos = [p[0] for p in intake.parse(plain)[1][0]['photos']]
+    assert any(photo[0] not in unmarked_photos for photo in rows[0]['photos'])
+    with ZipFile(BytesIO(annotated)) as book:
+        assert_rendered_marks(book.read('xl/media/image1.jpeg'))
+    for attachment in (plain, annotated):
+        preview = intake.workbook('huaxing', ACTOR, attachment)
+        assert (preview['count'], preview['existing']) == (1, 0)
+        assert not preview['rows'][0]['duplicate']
+        assert intake.workbook('huaxing', ACTOR, attachment, preview['digest']) == {'count': 1, 'existing': 0}
+    assert marked in journal.sync('huaxing', [])['items']
+
+    # Both rows append even if the original's marks change after preview.
+    mixed = BytesIO()
+    with closing(load_workbook(BytesIO(annotated))) as book:
+        cells = [cell.value for cell in book.active[7]]
+        cells[4] = 'NEW-SKU'
+        book.active.append(cells)
+        book.save(mixed)
+    preview = intake.workbook('huaxing', ACTOR, mixed.getvalue())
+    assert not any(row['duplicate'] for row in preview['rows'])
+    journal.save_photo_annotations('huaxing', eid, dict(photoId=pid, annotationVersion=1,
+        annotations=[]), ACTOR)
+    assert intake.workbook('huaxing', ACTOR, mixed.getvalue(), preview['digest']) == {'count': 2, 'existing': 0}
+    assert confirm(annotated) == {'count': 1, 'existing': 0}
+    assert len(journal.sync('huaxing', [])['items']) == 6
+
+    # Replacing a JPEG or tampering with the proof does not match the existing record.
+    changed, forged = BytesIO(), BytesIO()
+    with ZipFile(BytesIO(annotated)) as original_book, ZipFile(changed, 'w') as modified:
+        for name in original_book.namelist():
+            image = neutral_photo('JPEG', size=(510, 300)) if name == 'xl/media/image1.jpeg' else original_book.read(name)
+            modified.writestr(name, image)
+    with closing(load_workbook(BytesIO(annotated))) as book:
+        prop, = book.custom_doc_props
+        prop.value = prop.value[:-64] + '0' * 64
+        book.save(forged)
+    for attachment in (changed, forged):
+        assert intake.workbook('huaxing', ACTOR, attachment.getvalue())['count'] == 1
+
+
+def test_mixed_batch_appends_all_rows_and_retry_preserves_later_edits():
     raw = exported_rows()
     confirm(raw)
     original = journal.sync('huaxing', [])['items']
@@ -155,14 +283,14 @@ def test_mixed_batch_first_row_skipped_and_retry_preserves_existing():
     book.close()
     changed = output.getvalue()
     preview = intake.workbook('huaxing', ACTOR, changed)
-    assert [r['duplicate'] for r in preview['rows']] == [True, False]
-    assert confirm(changed) == {'count': 1, 'existing': 1}
+    assert [r['duplicate'] for r in preview['rows']] == [False, False]
+    assert intake.workbook('huaxing', ACTOR, changed, preview['digest']) == {'count': 2, 'existing': 0}
     current = journal.sync('huaxing', [])['items']
-    assert len(current) == 3 and all(row in current for row in original)
+    assert len(current) == 4 and all(row in current for row in original)
     added, = [row for row in current if row['remark'] == '只改第二条备注']
     journal.save('huaxing', added['id'], {'revision': added['revision'], 'result': '', 'remark': '后来编辑'}, ACTOR)
     after_edit = journal.sync('huaxing', [])['items']
-    assert confirm(changed) == {'count': 0, 'existing': 2}
+    assert intake.workbook('huaxing', ACTOR, changed, preview['digest']) == {'count': 0, 'existing': 2}
     assert journal.sync('huaxing', [])['items'] == after_edit
 
 
@@ -176,7 +304,7 @@ def test_effective_saved_fields_and_literal_identifiers_are_compared():
                  'inspectionExecution': {'sampleQuantity': '0', 'inspector': '现有验货员'}}, ACTOR)
     row = {**body['row'], 'quantity': '20', 'remark': '第一行\n第二行', 'result': 'FAIL',
            'sampleQuantity': '0', 'inspectionProblem': '问题', 'inspector': '现有验货员'}
-    assert confirm(excel.schedule_workbook([row])) == {'count': 0, 'existing': 1}
+    assert confirm(excel.schedule_workbook([row])) == {'count': 1, 'existing': 0}
     for change in ({'poNo': '19'}, {'sampleQuantity': ''}, {'result': 'PASS'}, {'inspectionProblem': ''},
                    {'inspector': '另一位验货员'}, {'dateTo': '2026-11-11'}):
         assert confirm(excel.schedule_workbook([{**row, **change}])) == {'count': 1, 'existing': 0}
@@ -195,7 +323,7 @@ def test_legacy_completion_is_original_data_not_derived_status(monkeypatch):
     assert confirm(legacy_file('first')) == {'count': 1, 'existing': 0}
     old, = journal.sync('huaxing', [])['items']
     assert old['completion'] == '未完成' and old['sourceRecord']['completion'] == '已完成'
-    assert confirm(legacy_file('repacked')) == {'count': 0, 'existing': 1}
+    assert confirm(legacy_file('repacked')) == {'count': 1, 'existing': 0}
     assert confirm(legacy_file('changed')) == {'count': 1, 'existing': 0}
     assert old in journal.sync('huaxing', [])['items']
 
@@ -209,5 +337,5 @@ def test_concurrent_confirmations_of_different_files_check_in_the_write_transact
     with ThreadPoolExecutor(max_workers=2) as pool:
         commits = [pool.submit(intake.workbook, 'huaxing', ACTOR, data, p['digest'])
                    for data, p in zip(content, previews)]
-        assert sorted((f.result()['count'], f.result()['existing']) for f in commits) == [(0, 1), (1, 0)]
-    assert len(journal.sync('huaxing', [])['items']) == 1
+        assert [f.result()['count'] for f in commits] == [1, 1]
+    assert len(journal.sync('huaxing', [])['items']) == 2

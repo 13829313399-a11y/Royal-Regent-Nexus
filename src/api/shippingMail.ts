@@ -37,6 +37,8 @@ export interface ShippingMailBatch {
   id: string
   file_name?: string
   filename?: string
+  subject?: string
+  sender?: string
   status: string
   total_count: number
   parsed_count: number
@@ -166,6 +168,17 @@ export interface WorkbookPreviewSheet {
   cells?: WorkbookPreviewCell[][]
 }
 
+export async function updateLoadingSheetHeader(
+  factoryId: string,
+  sheetId: string,
+  header: Partial<Pick<LoadingHeader, 'contractNo' | 'soNo' | 'vessel' | 'voyage' | 'plate' | 'containerNo' | 'sealNo' | 'tareWeight'>>,
+) {
+  const { data } = await http.patch<{ updated: boolean; filename: string; path: string }>(
+    `/shipping/loading-sheets/${sheetId}/header`, header, { params: { factory_id: factoryId } },
+  )
+  return data
+}
+
 export async function openLoadingSheet(factoryId: string, sheetId: string) {
   const { data } = await http.post<{ opened?: boolean; path: string; filename: string; sheets?: WorkbookPreviewSheet[] }>(`/shipping/loading-sheets/${sheetId}/open`, null, {
     params: { factory_id: factoryId },
@@ -269,10 +282,17 @@ export async function testShippingMailAccount(factoryId: string, password = '') 
   return data
 }
 
-export async function syncShippingMailAccount(factoryId: string) {
-  const { data } = await http.post<{ run: ShippingMailSyncRun }>('/shipping/mail/account/sync', null, {
-    params: { factory_id: factoryId },
-    timeout: 120_000,
+export async function syncShippingMailAccount(
+  factoryId: string,
+  options: { sinceDays?: number; limit?: number; includeSynced?: boolean } = {},
+) {
+  const { data } = await http.post<{ run: ShippingMailSyncRun }>('/shipping/mail/account/sync', {
+    factory_id: factoryId,
+    since_days: options.sinceDays ?? 8,
+    limit: options.limit ?? 50,
+    include_synced: options.includeSynced ?? false,
+  }, {
+    timeout: 300_000,
   })
   return data.run
 }
@@ -592,6 +612,7 @@ export interface BulkTruckLine {
   po: string
   shippingNote: string
   remark: string
+  manual?: boolean
 }
 
 export interface BulkTruckHeader {
@@ -760,6 +781,56 @@ export async function importFactorySchedule(factoryId: string, history = false) 
   return data
 }
 
+export interface CodeMappingImportRow {
+  date: string
+  contractNo: string
+  code: string
+  name: string
+  quantity: string
+  cartons: string
+  perCarton: string
+  category: string
+  note: string
+  gross: string
+  net: string
+  volume: string
+  source: string
+  country: string
+  customer: string
+  transport: string
+  containerMode: string
+  trip: string
+  containerType: string
+  plate: string
+  containerNo: string
+  sealNo: string
+  port: string
+  mode: string
+  po: string
+  status: string
+  tone: 'blue' | 'orange' | 'red'
+}
+
+export async function exportCodeMappingRows(factoryId: string, date: string, rows: Array<Record<string, unknown>>) {
+  const { data } = await http.post<{ path: string; filename: string; count: number }>('/shipping/code-mappings/export', {
+    factory_id: factoryId,
+    date,
+    rows,
+  })
+  return data
+}
+
+export async function importCodeMappingFile(factoryId: string, file: File): Promise<{ filename: string; rows: CodeMappingImportRow[]; count: number }> {
+  const form = new FormData()
+  form.append('factory_id', factoryId)
+  form.append('file', file)
+  const { data } = await http.post<{ filename: string; rows: CodeMappingImportRow[]; count: number }>('/shipping/code-mappings/import', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120_000,
+  })
+  return data
+}
+
 export interface ScheduleFileImportResult {
   filename: string
   rows: number
@@ -829,6 +900,27 @@ export async function downloadGeneratedDoc(factoryId: string, docId: string) {
     timeout: 120_000,
   })
   return data as Blob
+}
+
+export async function previewGeneratedDoc(factoryId: string, docId: string) {
+  const { data } = await http.post<{ opened: boolean; path: string; filename?: string; sheets?: WorkbookPreviewSheet[] }>(
+    `/shipping/generated-docs/${docId}/preview`, null, { params: { factory_id: factoryId } },
+  )
+  return data
+}
+
+export async function previewLoadingSheet(factoryId: string, sheetId: string) {
+  const { data } = await http.post<{ opened: boolean; path: string; filename?: string; sheets?: WorkbookPreviewSheet[] }>(
+    `/shipping/loading-sheets/${sheetId}/preview`, null, { params: { factory_id: factoryId } },
+  )
+  return data
+}
+
+export async function updateGeneratedDocHeader(factoryId: string, docId: string, header: { contractNo?: string; plate?: string; remark?: string }) {
+  const { data } = await http.patch<{ updated: boolean; filename: string; path: string }>(
+    `/shipping/generated-docs/${docId}/header`, header, { params: { factory_id: factoryId } },
+  )
+  return data
 }
 
 export async function openGeneratedDoc(factoryId: string, docId: string) {

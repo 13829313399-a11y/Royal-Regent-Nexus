@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { newId } from './ids'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download, Plus, Trash2 } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
@@ -11,6 +12,7 @@ import {
 } from '@/api/shippingMail'
 import { listShippingTasks, type ShippingScheduleTask } from '@/api/shippingTasks'
 import { filingCodeFilename } from './contracts'
+import { productNameForCode } from './productName'
 import ShippingTruckExportHistory from './ShippingTruckExportHistory.vue'
 
 const props = defineProps<{
@@ -56,9 +58,10 @@ async function loadDraft() {
   message.value = ''
   try {
     draft.value = await draftBulkTruckSheet(props.factoryId, selectedTaskId.value)
-    applyInitialHeader()
+    applyInitialHeader(true)
     await applyImportedOrScheduleLines()
     dedupeLines()
+    await fillMissingNames()
     applyHeaderBrandToLines()
     syncTableName()
   } catch (error) {
@@ -68,9 +71,34 @@ async function loadDraft() {
   }
 }
 
-function applyInitialHeader() {
+async function fillMissingNames() {
+  if (!draft.value) return
+  const blank = draft.value.lines.filter((line) => !String(line.name || '').trim() && String(line.filingCode || '').trim())
+  if (!blank.length) return
+  const names = new Map<string, string>()
+  for (const line of blank) {
+    const code = String(line.filingCode || '').trim()
+    const contract = String(line.contract || '').trim()
+    try {
+      const items = await searchScheduleProducts(props.factoryId, code)
+      const candidates = items.filter((item) => item.product_name && (String(item.product_code || '').replace(/\s+/g, '') === code.replace(/\s+/g, '') || String(item.product_name).includes(code)))
+      const hit = candidates.find((item) => contract && String(item.contract_no || '').trim() === contract) || candidates[0]
+      if (hit?.product_name) names.set(`${contract}|${code}`, String(hit.product_name))
+    } catch {
+      // keep names blank when schedule lookup fails
+    }
+  }
+  for (const line of draft.value.lines) {
+    const code = String(line.filingCode || '').trim()
+    const contract = String(line.contract || '').trim()
+    const name = names.get(`${contract}|${code}`) || names.get(`|${code}`)
+    line.name = productNameForCode(line.name || name, code)
+  }
+}
+
+function applyInitialHeader(force = false) {
   if (!draft.value || !props.initialHeader) return
-  if (props.initialTaskId && selectedTaskId.value !== props.initialTaskId) return
+  if (!force && props.initialTaskId && selectedTaskId.value !== props.initialTaskId) return
   const source = props.initialHeader
   const text = (value: unknown) => String(value ?? '').trim()
   const brand = text(source.brandName) || text(source.brandNote) || text(source.brand)
@@ -121,7 +149,7 @@ function lineFromSeed(row: Record<string, unknown>): BulkTruckLine {
   const cbm = row.cbm == null ? null : Number(row.cbm)
   const code = String(row.filingCode || row.declareCode || row.product_code || '').trim()
   return {
-    id: crypto.randomUUID(),
+    id: newId(),
     tradingHouse: String(row.tradingHouse || header.tradingHouse || header.brandName || 'ZURU').trim(),
     contract: String(row.contract || row.contract_no || header.contractNo || '').trim(),
     filingCode: code,
@@ -202,6 +230,7 @@ watch(() => [props.initialHeader, props.initialLines] as const, async () => {
   applyInitialHeader()
   await applyImportedOrScheduleLines()
   dedupeLines()
+  await fillMissingNames()
   applyHeaderBrandToLines()
   syncTableName()
 })
@@ -243,7 +272,7 @@ async function runSearch() {
       if (!code) continue
       const cartons = Number(item.cartons) || 0
       const mapped: BulkTruckLine = {
-        id: crypto.randomUUID(),
+        id: newId(),
         tradingHouse: draft.value.header.tradingHouse || String(item.customer || '') || 'ZURU',
         contract: String(item.contract_no || ''),
         filingCode: code,
@@ -331,11 +360,16 @@ function recalc(line: BulkTruckLine) {
 function addLine() {
   if (!draft.value) return
   draft.value.lines.push({
-    id: crypto.randomUUID(), tradingHouse: 'ZURU', contract: '', filingCode: '', declareCode: '',
+    id: newId(), tradingHouse: 'ZURU', contract: '', filingCode: '', declareCode: '',
     coefficient: null, quantity: null, cartons: null, boards: '', grossWeight: null, netWeight: null,
     cbm: null, country: draft.value.lines[0]?.country ?? '', grossPerCarton: null, netPerCarton: null,
-    cbmPerCarton: null, brand: '', so: '', po: '', shippingNote: '', remark: '',
+    cbmPerCarton: null, brand: '', so: '', po: '', shippingNote: '', remark: '', manual: true,
   })
+}
+
+function removeLine(index: number) {
+  if (!draft.value) return
+  draft.value.lines.splice(index, 1)
 }
 
 async function download() {
@@ -471,11 +505,12 @@ watch(() => props.initialTaskId, (taskId) => {
             </select>
           </label>
           <label class="text-[11px] text-slate-500">出港口
-            <input v-model="draft.header.originPort" list="truck-port-options" placeholder="从邮件识别，可改盐田/蛇口" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="syncTableName">
-            <datalist id="truck-port-options">
-              <option value="盐田" />
-              <option value="蛇口" />
-            </datalist>
+            <select v-model="draft.header.originPort" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-white px-2 text-[12px]" @change="syncTableName">
+              <option value="">请选择</option>
+              <option v-if="draft.header.originPort && !['盐田', '蛇口'].includes(draft.header.originPort)" :value="draft.header.originPort">{{ draft.header.originPort }}</option>
+              <option value="盐田">盐田</option>
+              <option value="蛇口">蛇口</option>
+            </select>
           </label>
           <label class="text-[11px] text-slate-500">截单日期
             <input v-model="draft.header.cutoff" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
@@ -557,30 +592,37 @@ watch(() => props.initialTaskId, (taskId) => {
           <tbody class="divide-y divide-emerald-50">
             <tr v-for="(line, index) in draft.lines" :key="line.id">
               <td class="px-1 py-1 text-center">{{ index + 1 }}</td>
-              <td class="px-1 py-1"><input v-model="line.tradingHouse" readonly class="h-7 w-14 rounded border border-emerald-100 bg-slate-50 px-1"></td>
-              <td class="px-1 py-1"><input v-model="line.contract" readonly class="h-7 w-28 rounded border border-emerald-100 bg-slate-50 px-1"></td>
-              <td class="px-1 py-1"><input v-model="line.filingCode" readonly class="h-7 w-28 rounded border border-emerald-100 bg-slate-50 px-1"></td>
-              <td class="px-1 py-1"><input v-model="line.declareCode" readonly class="h-7 w-28 rounded border border-emerald-100 bg-slate-50 px-1"></td>
-              <td class="px-1 py-1"><input v-model="line.name" readonly class="h-7 w-36 rounded border border-emerald-100 bg-slate-50 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.tradingHouse" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-14 rounded border border-emerald-100 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.contract" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.filingCode" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.declareCode" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.name" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-36 rounded border border-emerald-100 px-1"></td>
               <td class="px-1 py-1"><input v-model.number="line.quantity" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right"></td>
               <td class="px-1 py-1"><input v-model.number="line.cartons" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="recalc(line)"></td>
               <td class="px-1 py-1"><input v-model="line.boards" class="h-7 w-12 rounded border border-emerald-100 px-1"></td>
               <td class="px-1 py-1"><input v-model.number="line.grossWeight" type="number" readonly class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right"></td>
               <td class="px-1 py-1"><input v-model.number="line.netWeight" type="number" readonly class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right"></td>
               <td class="px-1 py-1"><input v-model.number="line.cbm" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right"></td>
-              <td class="px-1 py-1"><input v-model="line.country" readonly class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.country" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-20 rounded border border-emerald-100 px-1"></td>
               <td class="px-1 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="recalc(line)"></td>
               <td class="px-1 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="recalc(line)"></td>
               <td class="px-1 py-1"><input v-model.number="line.cbmPerCarton" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="recalc(line)"></td>
-              <td class="px-1 py-1"><input v-model="line.brand" readonly class="h-7 w-28 rounded border border-emerald-100 bg-slate-50 px-1"></td>
-              <td class="px-1 py-1"><input v-model="line.so" readonly class="h-7 w-28 rounded border border-emerald-100 bg-slate-50 px-1"></td>
-              <td class="px-1 py-1"><input v-model="line.po" readonly class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.brand" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.so" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+              <td class="px-1 py-1"><input v-model="line.po" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-20 rounded border border-emerald-100 px-1"></td>
               <td class="px-1 py-1"><input v-model="line.shippingNote" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
               <td class="px-1 py-1"><input v-model="line.remark" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
-              <td class="px-1 py-1 text-center text-slate-400">—</td>
+              <td class="px-1 py-1 text-center"><button type="button" class="inline-flex size-6 items-center justify-center rounded text-rose-500 hover:bg-rose-50" aria-label="删除明细" @click="removeLine(index)"><Trash2 class="size-3.5" /></button></td>
             </tr>
             <tr class="bg-emerald-50/60 font-semibold text-emerald-950">
-              <td class="px-2 py-2" colspan="6">合计</td>
+              <td class="px-2 py-2" colspan="6">
+                <div class="flex flex-col items-start gap-2">
+                  <span>合计</span>
+                  <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-semibold text-emerald-800 hover:bg-emerald-50" @click="addLine">
+                    <Plus class="size-3.5" />添加明细
+                  </button>
+                </div>
+              </td>
               <td class="px-2 py-2 text-right">{{ totals.quantity }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cartons }}</td>
               <td class="px-2 py-2"></td>

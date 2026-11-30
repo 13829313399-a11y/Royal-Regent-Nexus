@@ -1,5 +1,5 @@
 """QC execution tasks. Authoritative Sales rows are read-only; legacy QC stores are untouched."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -10,6 +10,7 @@ import base64
 import csv
 import html
 import json
+import re
 import sqlite3
 import time
 import zipfile
@@ -395,7 +396,31 @@ def test_entry_allowed(factory, record):
         return False
 
 
-def create_entry(factory, body, actor, legacy=None, reference=False):
+def legacy_token(value):
+    return value if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{32}', value) else None
+
+
+def legacy_original_matches(payload, record):
+    original = payload.get('legacyOriginal') or {}
+    return all(
+        not original.get(key) or not record.get(key) or str(original[key]).strip() == str(record[key]).strip()
+        for key in ('orderNo', 'deliveryNo', 'productNo', 'client')
+    )
+
+
+def legacy_task_matches_generation(payload, created_at, legacy_id, generation, generation_starts, *, record=None):
+    saved = payload.get('legacyGeneration')
+    generation = legacy_token(generation) or ''
+    if saved is not None:
+        return saved == generation
+    start = (generation_starts or {}).get(str(legacy_id))
+    if start and (not created_at or start > created_at):
+        return False
+    return record is None or legacy_original_matches(payload, record)
+
+
+def create_entry(factory, body, actor, legacy=None, reference=False, *, connection=None,
+                 legacy_generation=None, generation_starts=None):
     expected = {'recordId'} if legacy is not None else {'requestKey','method','execution'}
     if set(body) != expected:
         raise HTTPException(422, '新增记录字段不正确')
@@ -413,23 +438,48 @@ def create_entry(factory, body, actor, legacy=None, reference=False):
         method=text(body['method'],20)
         if method not in METHODS: raise HTTPException(422,'请选择行验或客验')
         execution=clean_execution(body['execution'])
-    r=execution.get('record',{})
-    source={'id':identity,'kind':'legacy' if legacy is not None else 'manual','sourceRevision':1,'sourceVersion':1,
-        'factory':factory,'sourceStatus':'active','customer':r.get('client',''),'poNo':r.get('orderNo',''),
-        'customerPo':'','productNo':r.get('productNo',''),'productName':r.get('productName',''),'quantity':execution['actualQuantity']}
-    with store(True) as conn:
-        found=conn.execute('SELECT * FROM tasks WHERE factory=? AND source_id=?', (factory,identity)).fetchone()
-        if found:
-            previous=unpack(conn,found)
-            if legacy is None and previous.get('creationDigest') != sha256(dump(body).encode()).hexdigest():
-                raise HTTPException(409, '这次新增已保存，请刷新后打开原草稿，不要重复新增')
-            return previous
+    with (store(True) if connection is None else nullcontext(connection)) as conn:
+        generation = legacy_token(legacy_generation) or ''
+        if legacy is not None:
+            matches = []
+            for row in conn.execute("SELECT * FROM tasks WHERE factory=? AND json_extract(payload,'$.legacyId')=?",
+                                    (factory, legacy['id'])):
+                payload = json.loads(row['payload'])
+                if legacy_task_matches_generation(payload, row['created_at'], legacy['id'], generation,
+                                                  generation_starts, record=legacy):
+                    matches.append((row, payload))
+            if len(matches) > 1:
+                raise HTTPException(409, '该历史原件有多条修订任务，请刷新核对')
+            if matches:
+                row, payload = matches[0]
+                if generation and payload.get('legacyGeneration') is None:
+                    payload['legacyGeneration'] = generation
+                    conn.execute('UPDATE tasks SET payload=? WHERE id=?', (dump(payload), row['id']))
+                    row = get(conn, factory, row['id'])
+                return unpack(conn, row)
+            if conn.execute('SELECT 1 FROM tasks WHERE factory=? AND source_id=?', (factory, identity)).fetchone():
+                if not generation:
+                    raise HTTPException(409, '无法核对同编号历史原件的代际，请刷新后重试')
+                identity += ':' + generation
+                if conn.execute('SELECT 1 FROM tasks WHERE factory=? AND source_id=?', (factory, identity)).fetchone():
+                    raise HTTPException(409, '该历史原件的修订编号发生冲突，请刷新核对')
+        else:
+            found = conn.execute('SELECT * FROM tasks WHERE factory=? AND source_id=?', (factory, identity)).fetchone()
+            if found:
+                previous = unpack(conn, found)
+                if previous.get('creationDigest') != sha256(dump(body).encode()).hexdigest():
+                    raise HTTPException(409, '这次新增已保存，请刷新后打开原草稿，不要重复新增')
+                return previous
+        r=execution.get('record',{})
+        source={'id':identity,'kind':'legacy' if legacy is not None else 'manual','sourceRevision':1,'sourceVersion':1,
+            'factory':factory,'sourceStatus':'active','customer':r.get('client',''),'poNo':r.get('orderNo',''),
+            'customerPo':'','productNo':r.get('productNo',''),'productName':r.get('productName',''),'quantity':execution['actualQuantity']}
         stamp=now();task_id=uuid4().hex
         payload={'source':source,'plannedDate':'','plannedQuantity':None,'createdBy':actor,'execution':execution,'creationDigest':sha256(dump(body).encode()).hexdigest()}
         if legacy is None or test_entry: bind_inspector(payload, actor)
         if test_entry: payload['testEntry'] = True
         if legacy is not None:
-            payload.update(legacyId=legacy['id'],legacyOriginal=legacy,reference=reference or test_entry,
+            payload.update(legacyId=legacy['id'],legacyGeneration=generation,legacyOriginal=legacy,reference=reference or test_entry,
                 reviewReason=legacy.get('rejectReason',''),methodConfirmed=legacy.get('inspectionMethod') in METHODS)
         conn.execute('INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?)',
             (task_id,factory,identity,method,'历史修订' if legacy is not None else '手工录入',
@@ -438,10 +488,22 @@ def create_entry(factory, body, actor, legacy=None, reference=False):
         return unpack(conn,get(conn,factory,task_id))
 
 
-def legacy_links(factory):
+def legacy_links(factory, *, generations=None, generation_starts=None, records=None):
+    current = None if records is None else {record['id']: record for record in records}
+    filtered = generations is not None or generation_starts is not None or current is not None
+    links = {}
     with store() as conn:
-        return {p['legacyId']:r['id'] for r in conn.execute('SELECT id,payload FROM tasks WHERE factory=?',(factory,))
-                if 'legacyId' in (p:=json.loads(r['payload']))}
+        for row in conn.execute("SELECT id,payload,created_at FROM tasks WHERE factory=? AND json_type(payload,'$.legacyId')='integer'",
+                                (factory,)):
+            payload = json.loads(row['payload'])
+            legacy_id = payload['legacyId']
+            if current is not None and legacy_id not in current:
+                continue
+            if not filtered or legacy_task_matches_generation(
+                    payload, row['created_at'], legacy_id, (generations or {}).get(str(legacy_id)), generation_starts,
+                    record=current.get(legacy_id) if current is not None else None):
+                links[legacy_id] = row['id']
+    return links
 
 
 def clean_execution(raw):

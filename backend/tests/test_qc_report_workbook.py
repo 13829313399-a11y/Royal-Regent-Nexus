@@ -15,6 +15,56 @@ from test_qc_approved_statistics import approval, transition, hashes
 from test_qc_monthly_templates import issue, db, engine, isolated, ACTOR, DAY
 
 
+def test_preview_wire_encoding_preserves_workbook_and_cache_headers():
+    import gzip
+    import json
+    payload = {'sheets': [{'html': '<td>验货问题</td>' * 500}], 'cells': {'0:A1': {'version': 2}}}
+    for accepted, compressed in [('br, gzip', True), ('gzip;q=0.2', True), ('gzip;q=0', False), ('', False)]:
+        response = workbooks.preview_response(payload, accepted, {'Cache-Control':'no-store'})
+        assert ('content-encoding' in response.headers) == compressed
+        assert response.headers['vary'] == 'Accept-Encoding' and response.headers['cache-control'] == 'no-store'
+        assert int(response.headers['content-length']) == len(response.body)
+        assert json.loads(gzip.decompress(response.body) if compressed else response.body) == payload
+
+
+def test_idle_visit_starts_one_engine_and_does_not_block_summary(monkeypatch):
+    from threading import Event, Lock
+    started, release = Event(), Event()
+    calls = []
+    def start(exe):
+        calls.append(exe)
+        started.set()
+        assert release.wait(3)
+    lock = Lock()
+    monkeypatch.setattr(workbooks, '_render_lock', lock)
+    monkeypatch.setattr(workbooks, '_warm_attempted', False)
+    monkeypatch.setattr(workbooks, 'office_executable', lambda:'calc')
+    monkeypatch.setattr(workbooks, 'start_worker', start)
+    try:
+        workbooks.warm_on_report_visit()
+        assert started.wait(2)
+        workbooks.warm_on_report_visit()
+    finally:
+        release.set()
+    assert lock.acquire(timeout=2)
+    lock.release()
+    assert calls == ['calc']
+
+
+def test_hot_preview_does_not_queue_behind_an_unrelated_conversion(db):
+    from concurrent.futures import ThreadPoolExecutor
+    issue(db, 1)
+    first = workbooks.preview('huaxing', 'quality', DAY, '', True)
+    assert first['sheets'] and first['cells']
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # A separate template is using Calc. A viewer can read the finished
+        # preview immediately, with the current request's read-only cell map.
+        with workbooks._render_lock:
+            future = pool.submit(workbooks.preview, 'huaxing', 'quality', DAY, '', False)
+            result = future.result(timeout=2)
+        assert result['sheets'] == first['sheets'] and not result['cells']
+
+
 def test_visible_catalog_and_versioned_edit(db):
     issue(db, 1)
     assert workbooks.KINDS == {'daily','detail','issues','orders','tracking','quality','annual-stats','annual-issues'}
@@ -52,8 +102,11 @@ def test_native_preview_and_readonly_cache(db):
             table = html.fromstring(sheet['html'])
             shown.update(f'{i}:{addr}' for addr in table.xpath('.//td/@data-addr'))
             assert not table.xpath('.//script|.//a|.//*[@onclick]')
-            if kind in ('tracking','issues','quality','annual-issues','annual-stats') and i == 0:
+            if kind in ('quality','annual-stats') and i == 0:
                 assert table.xpath('.//img[starts-with(@src,"data:image/")]')
+            if kind in ('tracking','issues','annual-issues'):
+                assert table.xpath('.//td[@data-addr="M7"]//img[@loading="lazy"][starts-with(@src,"api/report-workbook/photo?")]')
+                assert 'data:image/' not in sheet['html']
         assert set(book['cells']) <= shown
         assert not workbooks.preview('huaxing', kind, '2026-11-03', '', False)['cells']
 
@@ -77,13 +130,158 @@ def test_engine_missing_and_timeout_use_same_editable_grid(db, monkeypatch):
             table=html.fromstring(sheet['html'])
             shown.update(f'{i}:{c}' for c in table.xpath('.//td/@data-addr'))
             if kind in ('tracking','issues','annual-issues'):
-                assert table.xpath('.//img[starts-with(@src,"data:image/")]')
+                assert table.xpath('.//td[@data-addr="M7"]//img[@loading="lazy"][starts-with(@src,"api/report-workbook/photo?")]')
+                assert 'data:image/' not in sheet['html']
         assert set(book['cells'])<=shown
         assert not workbooks.preview('huaxing',kind,'2026-11-03','',False)['cells']
     assert len(attempts)==1  # The failed engine does not block every template.
     monkeypatch.setattr(workbooks,'_try_native_at',0)
     monkeypatch.setattr(workbooks,'office_executable',lambda:None)
     assert workbooks.preview('huaxing','daily','2026-11-03','',True)['previewMode']=='grid'
+
+
+def test_deferred_previews_use_approved_revision_and_export_keeps_photos(db, monkeypatch):
+    from urllib.parse import urlsplit, parse_qs
+    entry = issue(db, 1, photos=3)
+    data = workbooks.projection('huaxing', 'tracking', DAY, '')
+    with monkeypatch.context() as patch:
+        patch.setattr(qc_monthly_excel, '_photo', lambda *a: pytest.fail('read image bytes before opening table'))
+        sheets, _ = workbooks.render('huaxing', 'tracking', data)
+    images = html.fromstring(sheets[0]['html']).xpath('.//td[@data-addr="M7"]//img')
+    ids = []
+    for image in images:
+        params = parse_qs(urlsplit(image.get('src')).query)
+        photo = params['photo'][0]
+        ids.append(photo)
+        assert params['entry'] == [entry['id']] and params['revision'] == [str(entry['revision'])]
+        content, mime = qc_monthly_excel.approved_photo('huaxing', entry['id'], entry['revision'], photo)
+        assert content and mime.startswith('image/')
+    assert ids == [p['id'] for p in data['tables']['tracking'][0]['photos']]
+    assert len(load_workbook(BytesIO(qc_monthly_excel.render(data,'tracking'))).active._images) == 3
+    for factory, rev in [('huadeng', entry['revision']), ('huaxing', entry['revision'] - 1)]:
+        with pytest.raises(HTTPException, match='409'):
+            qc_monthly_excel.approved_photo(factory, entry['id'], rev, ids[0])
+    revoked = transition(entry, 'revoke')
+    with pytest.raises(HTTPException, match='409'):
+        qc_monthly_excel.approved_photo('huaxing', entry['id'], entry['revision'], ids[0])
+    reapproved = transition(revoked, 'confirm')
+    assert reapproved['revision'] > entry['revision']
+    refreshed = workbooks.preview('huaxing', 'tracking', DAY, '', True)
+    refreshed_images = html.fromstring(refreshed['sheets'][0]['html']).xpath('.//td[@data-addr="M7"]//img')
+    assert len(refreshed_images) == 3
+    refreshed_params = parse_qs(urlsplit(refreshed_images[0].get('src')).query)
+    assert refreshed_params['entry'] == [entry['id']]
+    assert refreshed_params['revision'] == [str(reapproved['revision'])]
+    content, mime = qc_monthly_excel.approved_photo('huaxing', entry['id'], reapproved['revision'], refreshed_params['photo'][0])
+    assert content and mime.startswith('image/')
+    with pytest.raises(HTTPException, match='409'):
+        qc_monthly_excel.approved_photo('huaxing', entry['id'], entry['revision'], ids[0])
+
+
+def test_report_photo_http_and_excel_follow_frozen_annotations(monkeypatch, tmp_path):
+    from base64 import b64encode
+    from json import dumps, loads
+    from zipfile import ZipFile
+    import test_molding_sample_api
+    from test_molding_sample_api import make_client, login_as
+    from test_qc_daily_report import DAY as report_day, EXAMPLES, isolated_upstream, seed
+    from test_qc_photo_assets import EXPORT_MARKS, neutral_photo, assert_rendered_marks
+
+    monkeypatch.setattr(test_molding_sample_api, 'TEST_TMP_DIR', tmp_path / 'main')
+    monkeypatch.setenv('QC_DEPARTMENT_DATA_DIR', str(tmp_path / 'companies'))
+    monkeypatch.setenv('AUTHZ_MODE', 'enforce')
+    with make_client(monkeypatch) as client:
+        from app.services import qc_inspection_sheet as sheet, qc_issue_reports as issues
+        from app.services import qc_monthly_excel as excel, qc_monthly_templates as templates
+        from app.services import qc_report_workbook as report
+
+        isolated_upstream(monkeypatch)
+        monkeypatch.setattr(report, 'office_executable', lambda: None)
+        health = '/api/qc-department/huaxing/api/health'
+        login_as(client, 'qc_inspector')
+        base = client.get(health).json()['frame_url'] + 'api/'
+        seed(client, base.removesuffix('api/'), EXAMPLES[1:2])
+        entry, = client.get(base + 'inspection-sheet/review/entries').json()['items']
+        eid = entry['id']
+        review_path = 'inspection-sheet/review/entries/' + eid
+
+        def post(path, **body):
+            response = client.post(base + path, json=body)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def review(action, revision):
+            result = post('inspection-sheet/review/' + action,
+                          entries=[dict(id=eid, revision=revision)], requestKey=uuid4().hex)
+            assert result['succeeded'] == 1, result
+            with sheet.store() as conn:
+                return sheet.get(conn, 'huaxing', eid)['revision']
+
+        revision = review('revoke', entry['revision'])
+        uploaded = post(review_path + '/photos', revision=revision, name='合成照片',
+                        content=b64encode(neutral_photo()).decode(), requestKey=uuid4().hex)
+        pid = uploaded['photos'][0]['id']
+        marked = post(review_path + '/photo-annotations', photoId=pid, annotationVersion=0,
+                      annotations=EXPORT_MARKS)['entry']
+        revision = review('confirm', marked['revision'])
+        raw = sheet.read_photo('huaxing', eid, pid)
+        path = base + 'report-workbook/photo'
+        params = dict(entry=eid, photo=pid, revision=revision)
+
+        # A nonempty frozen snapshot remains authoritative even when the live marks differ.
+        with sheet.store(True) as conn:
+            conn.execute("UPDATE photo_annotations SET annotations='[]' WHERE photo_id=?", (pid,))
+        response = client.get(path, params=params)
+        annotated, mime = excel.approved_photo('huaxing', eid, revision, pid)
+        assert response.status_code == 200 and response.headers['content-type'] == mime == 'image/jpeg'
+        assert response.content == annotated and annotated != raw
+        assert_rendered_marks(annotated)
+
+        for kind, period in [('issues', 'weekly'), ('tracking', 'monthly'), ('annual-issues', 'yearly')]:
+            preview = client.get(base + 'report-workbook', params=dict(kind=kind, day=report_day, customer=''))
+            assert preview.status_code == 200, preview.text
+            image, = html.fromstring(preview.json()['sheets'][0]['html']).xpath('.//img')
+            assert client.get(base.removesuffix('api/') + image.get('src')).content == annotated
+            data = report.projection('huaxing', kind, report_day, '')
+            rows = data['tables']['tracking' if kind == 'tracking' else 'issues']
+            assert rows[0]['photos'][0]['annotations'] == EXPORT_MARKS
+            export_kind = 'tracking' if kind == 'tracking' else 'issues'
+            with ZipFile(BytesIO(excel.render(data, export_kind, 'huaxing'))) as book:
+                assert_rendered_marks(book.read('xl/media/image1.jpeg'))
+            assert issues.query('huaxing', report_day, period)['tables']['issues'][0]['revision'] == revision
+        with ZipFile(BytesIO(excel.render(templates.query('huaxing', report_day), 'issues', 'huaxing'))) as book:
+            assert_rendered_marks(book.read('xl/media/image1.jpeg'))
+
+        # If the main snapshot is absent, recover only the same frozen
+        # confirmation from the audit. A current photo row alone proves nothing.
+        with sheet.store(True) as conn:
+            frozen = conn.execute('SELECT approved_snapshot FROM entry_details WHERE entry_id=?', (eid,)).fetchone()[0]
+            conn.execute("UPDATE entry_details SET approved_snapshot='' WHERE entry_id=?", (eid,))
+        recovered = client.get(path, params=params)
+        assert recovered.status_code == 200 and recovered.content == annotated
+        with sheet.store(True) as conn:
+            conn.execute("UPDATE changes SET snapshot='' WHERE entry_id=? AND revision=? AND action='confirm'",
+                         (eid, revision))
+        assert client.get(path, params=params).status_code == 409
+        for bad in ({**loads(frozen), 'photos': []}, {**loads(frozen), 'revision': revision-1}):
+            with sheet.store(True) as conn:
+                conn.execute('UPDATE entry_details SET approved_snapshot=? WHERE entry_id=?', (dumps(bad), eid))
+            assert client.get(path, params=params).status_code == 409
+        with sheet.store(True) as conn:
+            conn.execute('UPDATE entry_details SET approved_snapshot=? WHERE entry_id=?', (frozen, eid))
+            conn.execute("UPDATE changes SET snapshot=? WHERE entry_id=? AND revision=? AND action='confirm'",
+                         (frozen, eid, revision))
+            conn.execute('UPDATE photo_annotations SET annotations=? WHERE photo_id=?',
+                         (dumps(EXPORT_MARKS), pid))
+        review('revoke', revision)
+        assert client.get(path, params=params).status_code == 409
+        cleared = post(review_path + '/photo-annotations', photoId=pid, annotationVersion=1,
+                       annotations=[])['entry']
+        latest = review('confirm', cleared['revision'])
+        assert latest > revision
+        assert client.get(path, params=params).status_code == 409
+        updated = client.get(path, params={**params, 'revision': latest})
+        assert updated.status_code == 200 and updated.content == raw
 
 
 def save_request(cell, value, **changes):

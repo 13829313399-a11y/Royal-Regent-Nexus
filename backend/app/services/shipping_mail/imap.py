@@ -3,6 +3,8 @@ import base64
 import hashlib
 import imaplib
 from datetime import date, timedelta
+from email import message_from_bytes
+from email.header import decode_header, make_header
 
 from app.core.config import settings
 
@@ -62,11 +64,45 @@ def _identify(conn) -> None:
         pass
 
 
+def _message_label(uid: str, raw: bytes) -> str:
+    try:
+        message = message_from_bytes(raw)
+        subject = str(make_header(decode_header(str(message.get('Subject') or '')))).strip()
+    except Exception:  # noqa: BLE001
+        subject = ''
+    if not subject:
+        return f'mail-{uid}.eml'
+    return f"{subject[:120]}.eml"
+
+
+def _login(conn, host: str, username: str, password: str) -> None:
+    """Log in; NetEase requires an IMAP ID handshake and an authorization code."""
+    username = username.strip()
+    password = password.replace(' ', '').strip()
+    is_netease = any(token in host.lower() for token in ('163.com', '126.com', 'yeah.net', 'qiye.163.com'))
+    if is_netease:
+        _identify(conn)
+    try:
+        conn.login(username, password)
+    except imaplib.IMAP4.error as error:
+        if not is_netease:
+            raise
+        # Some NetEase tenants require ID before accepting LOGIN.
+        _identify(conn)
+        try:
+            conn.login(username, password)
+        except imaplib.IMAP4.error:
+            raise ImapError(
+                '邮箱登录失败：请确认已开启 IMAP/SMTP，并使用网易邮箱生成的授权码，'
+                '不要使用网页登录密码。'
+            ) from error
+    _identify(conn)
+
+
 def test_connection(host: str, port: int, username: str, password: str, use_ssl: bool, folder: str) -> None:
     conn = _connect(host, port, use_ssl)
     try:
-        conn.login(username, password)
-        _identify(conn)
+        _login(conn, host, username, password)
         status, _ = conn.select(folder or 'INBOX', readonly=True)
         if status != 'OK':
             raise ImapError(f'无法打开邮箱文件夹 {folder or "INBOX"}')
@@ -95,8 +131,7 @@ def fetch_recent(
     conn = _connect(host, port, use_ssl)
     messages: list[tuple[str, str, bytes]] = []
     try:
-        conn.login(username, password)
-        _identify(conn)
+        _login(conn, host, username, password)
         status, _ = conn.select(folder or 'INBOX', readonly=True)
         if status != 'OK':
             raise ImapError(f'无法打开邮箱文件夹 {folder or "INBOX"}')
@@ -114,7 +149,7 @@ def fetch_recent(
                 continue
             raw = parts[0][1] if isinstance(parts[0], tuple) else b''
             if raw:
-                messages.append((uid, f'mail-{uid}.eml', raw))
+                messages.append((uid, _message_label(uid, raw), raw))
         return messages[-limit:]
     except imaplib.IMAP4.error as error:
         raise ImapError(f'收取邮件失败：{error}') from error

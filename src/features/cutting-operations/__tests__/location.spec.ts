@@ -1,10 +1,11 @@
 vi.mock('../workspaceApi',()=>import('./workspaceFixtures'))
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createMemoryHistory, createRouter, RouterView, type RouteRecordRaw } from 'vue-router'
 import { defineComponent } from 'vue'
 import CuttingOrdersPage from '../CuttingOrdersPage.vue'
 import CuttingReportingPage from '../CuttingReportingPage.vue'
+import CuttingDashboardPage from '../CuttingDashboardPage.vue'
 import CuttingCostsPage from '../CuttingCostsPage.vue'
 import CuttingLocationNotice from '../CuttingLocationNotice.vue'
 import { cuttingApi } from '../api'
@@ -31,7 +32,7 @@ afterEach(()=>wrapper?.unmount())
 async function open(workspace:string, showProductionSummary = false){
   const path='/modules/production/cutting/'+workspace
   const component=workspace==='reporting'?CuttingReportingPage:workspace==='costs'?CuttingCostsPage:CuttingOrdersPage
-  const routes = [{path, component, props:{workspace:CUTTING_WORKSPACES.find(w=>w.path===workspace)}}]
+  const routes:RouteRecordRaw[] = [{path, component, props:{workspace:CUTTING_WORKSPACES.find(w=>w.path===workspace)}},{path:'/modules/production/cutting/dashboard',component:CuttingDashboardPage}]
   if (showProductionSummary) routes.push({path:'/modules/production/cutting/reporting', component:CuttingReportingPage, props:{workspace:undefined}})
   const router=createRouter({history:createMemoryHistory(),routes})
   await router.push(cuttingDestination(order.line_id,'2026-09',workspace));await router.isReady()
@@ -39,6 +40,17 @@ async function open(workspace:string, showProductionSummary = false){
   await flushPromises();return router
 }
 describe('monthly reconciliation destinations',()=>{
+  it('keeps the planning summary cutoff, month and original task day when entering daily records',async()=>{
+    vi.mocked(ordersApi.read).mockResolvedValue({...order,current:{...order.current!,data:{...order.current!.data,planning:{}}}})
+    const router=await open('planning',true)
+    vi.mocked(reportingApi.read).mockResolvedValue({...view,as_of:'2026-09-18'})
+    await router.push({path:router.currentRoute.value.path,query:{factory:'huakang-c',line_id:order.line_id,month:'2026-09',day:'2026-09-18',task_day:'2026-09-15'}})
+    await flushPromises()
+    expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18')
+    await wrapper.findAll('a').find(a=>a.text()==='进入每日记录查看明细')!.trigger('click');await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({line_id:order.line_id,month:'2026-09',day:'2026-09-18',task_day:'2026-09-15'})
+    expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18',1,undefined,undefined)
+  })
   it.each(['planning','materials','reporting','costs'])('opens the exact %s order without relying on the first list page',async workspace=>{
     await open(workspace)
     expect(ordersApi.read).toHaveBeenCalledWith(order.line_id);expect(ordersApi.list).not.toHaveBeenCalled()

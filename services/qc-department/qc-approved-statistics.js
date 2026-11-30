@@ -26,7 +26,10 @@
     if (el('root')) return;
     const page = root.document.getElementById('page-analysis');
     page.querySelector('.page-inner').innerHTML = "<div id=\"qstats-root\" aria-label=\"验货年报\"><div class=\"qc-content\">\n        <section class=\"qc-filter\" aria-label=\"验货数据筛选\">\n          <div class=\"qc-filter-fields\">\n            <div class=\"qc-year-field report-date-field\"><label for=\"qstats-year\">年份</label><select id=\"qstats-year\" aria-label=\"年份\"></select></div>\n            <label class=\"qc-client-field\">客户<select id=\"qstats-client\" class=\"\" aria-label=\"客户\"></select></label>\n            <button type=\"button\" id=\"qstats-reset\" class=\"qc-reset\">重置</button>\n            <button type=\"button\" id=\"qstats-refresh\" class=\"qc-refresh-icon\" aria-label=\"刷新数据\" title=\"刷新数据\"></button>\n          </div>\n          <p id=\"qstats-message\" class=\"qstats-status\" role=\"status\" aria-live=\"polite\"></p>\n          <div class=\"report-type-slot\" data-report-type-slot></div></section>\n        <section class=\"qc-metrics\" aria-label=\"当前筛选范围汇总\">\n          <div class=\"qc-metric\"><div class=\"qc-metric-label\">验货总数</div><div class=\"qc-metric-value\"><span id=\"qstats-total\">—</span><span class=\"qc-unit\">条</span></div></div>\n          <div class=\"qc-metric\"><div class=\"qc-metric-label\">合格率</div><div class=\"qc-metric-value\" id=\"qstats-rate\">—</div></div>\n          <div class=\"qc-metric\"><div class=\"qc-metric-label\">PASS / FAIL</div><div class=\"qc-metric-value\" id=\"qstats-decided\">—</div></div>\n          <div class=\"qc-metric\"><div class=\"qc-metric-label\">PENDING / LG</div><div class=\"qc-metric-value\" id=\"qstats-other\">—</div></div>\n        </section>\n        <section class=\"qc-report\" aria-label=\"年度验货统计表\">\n          <div class=\"qc-report-title\"><h2 id=\"qstats-report-title\">年度验货统计表</h2></div>\n          <div class=\"qc-report-grid\">\n            <div class=\"qc-table-panel qc-scroll\"><table class=\"qc-month-table\" aria-label=\"月度验货统计\"><thead><tr><th>月份</th><th>总数</th><th>PASS</th><th>FAIL</th><th>PENDING</th><th>LG</th><th>合格率</th></tr></thead><tbody id=\"qstats-month-rows\"></tbody><tfoot id=\"qstats-month-total\"></tfoot></table></div>\n            <div class=\"qc-chart-panel\">\n              <div class=\"qc-chart-title\">1—12月合格率统计对比图</div><div class=\"qc-legend\"><span id=\"qstats-chart-year\"></span><span>· 合格率（%）</span></div>\n              <div class=\"qc-color-legend\" aria-label=\"合格率自动配色规则\"><span><i class=\"qc-swatch\" aria-hidden=\"true\"></i>≥90%</span><span><i class=\"qc-swatch\" style=\"background:var(--qc-rate-yellow-light)\" aria-hidden=\"true\"></i>80%–&lt;90%</span><span><i class=\"qc-swatch\" style=\"background:var(--qc-rate-yellow-deep)\" aria-hidden=\"true\"></i>70%–&lt;80%</span><span><i class=\"qc-swatch\" style=\"background:var(--qc-rate-red-light)\" aria-hidden=\"true\"></i>60%–&lt;70%</span><span><i class=\"qc-swatch\" style=\"background:var(--qc-rate-red)\" aria-hidden=\"true\"></i>&lt;60%</span></div>\n              <div class=\"qc-chart\" role=\"group\" aria-label=\"月度合格率柱状图\">\n                <div class=\"qc-chart-lines\" aria-hidden=\"true\"><div class=\"qc-gridline\"><span>100%</span></div><div class=\"qc-gridline\"><span>80%</span></div><div class=\"qc-gridline\"><span>60%</span></div><div class=\"qc-gridline\"><span>40%</span></div><div class=\"qc-gridline\"><span>20%</span></div><div class=\"qc-gridline\"><span>0%</span></div></div>\n                <div class=\"qc-bars\" id=\"qstats-bars\"></div>\n              </div>\n              <div class=\"qc-chart-detail\" id=\"qstats-chart-detail\"></div>\n            </div>\n          </div>\n          \n        </section>\n        <section class=\"qc-detail\" aria-label=\"验货结果明细\">\n          <div class=\"qc-detail-head\"><h2 id=\"qstats-detail-title\">不合格验货明细</h2><div class=\"qc-tabs\" aria-label=\"明细结果筛选\"><button type=\"button\" class=\"qc-tab \" data-result=\"ALL\" aria-pressed=\"false\">全部</button><button type=\"button\" class=\"qc-tab \" data-result=\"FAIL\" aria-pressed=\"true\">FAIL</button><button type=\"button\" class=\"qc-tab \" data-result=\"PENDING\" aria-pressed=\"false\">PENDING</button><button type=\"button\" class=\"qc-tab \" data-result=\"LG\" aria-pressed=\"false\">LG</button><button type=\"button\" class=\"qc-tab\" data-result=\"OTHER\" aria-pressed=\"false\" hidden=\"\">其他</button></div></div>\n          <div class=\"qc-scroll\"><table class=\"qc-detail-table\" aria-label=\"当前筛选的验货明细\"><thead><tr><th>统计日期</th><th>客户</th><th>产品 PO</th><th>产品名称</th><th>验货结果</th><th>不良原因 / 备注</th></tr></thead><tbody id=\"qstats-detail-rows\"></tbody></table></div>\n          <div class=\"qc-pagination\"><span id=\"qstats-detail-count\" aria-live=\"polite\"></span><div class=\"qc-page-actions\"><button type=\"button\" id=\"qstats-prev\" class=\"qc-page-btn \" aria-label=\"上一页\">上一页</button><span id=\"qstats-page\"></span><button type=\"button\" id=\"qstats-next\" class=\"qc-page-btn \" aria-label=\"下一页\">下一页</button></div></div>\n        </section>\n        \n      </div></div>";
-    root.mountReportTypeSelect?.(page, 'analysis');
+    const filters = el('root').querySelector('.qc-filter-fields');
+    filters.id = 'analysisReportFilters';
+    filters.classList.add('report-toolbar');
+    root.syncReportCenterNav?.('analysis');
     for (const key of ['year','customer']) {
       const control = el(key==='customer'?'client':key);
       control.onchange = () => {
@@ -69,6 +72,7 @@
     if(root.__QC_NEXUS.exportAllowed){
       summary.insertAdjacentHTML('beforeend','<div class="report-export-footer"><span role="status" id="qstats-export-status"></span><button type="button" id="qstats-export">导出 Excel</button></div>');
       el('export').onclick=exportSummary;
+      root.QcExportColumns.mount(el('export'),'annual-stats');
     }
     const tabs=[el('summary-tab'),el('tracking-tab')];
     const select=tab=>{
@@ -128,7 +132,7 @@
       link.href=url;link.download=factoryName()+year+'年验货统计表.xlsx';
       root.document.body.append(link);link.click();link.remove();
       root.setTimeout(()=>root.URL.revokeObjectURL(url),30000);
-      status.textContent='已发起下载';
+      status.textContent=root.QcExportColumns.message(false);
     }catch(error){if(state.data===data)status.textContent=error.message;}
     finally{if(state.data===data)button.disabled=false;}
   }
@@ -150,7 +154,7 @@
     for (const name of ['month-rows','month-total','detail-rows']) el(name).replaceChildren();
     el('detail-count').textContent='';el('page').textContent='';
     el('root').querySelectorAll('.qc-bar-fill').forEach(fill=>{fill.style.height='0%';fill.style.backgroundColor='transparent';fill.dataset.band='empty';fill.querySelector('.qc-bar-label').textContent='';});
-    el('root').querySelectorAll('.qc-filter-fields button,.qc-filter-fields select,[data-result],.qc-page-btn,#qstats-export').forEach(c=>c.disabled=true);
+    setControlsDisabled(true);
     el('refresh').disabled=false;
     root.QcReportDates?.sync(el('year'));
     el('chart-detail').textContent=text;
@@ -158,10 +162,15 @@
   function cell(row,text,className='') {
     const c=root.document.createElement('td');c.textContent=text;c.className=className;row.append(c);return c;
   }
+  function setControlsDisabled(disabled) {
+    root.document.querySelectorAll('#analysisReportFilters :is(button,select),#qstats-root :is([data-result],.qc-page-btn,#qstats-export)').forEach(control => {
+      control.disabled = disabled;
+    });
+  }
   function redraw() {
     if (!active() || !state.data) return;
     const data=state.data, f=data.filters, t=data.totals;
-    el('root').querySelectorAll('.qc-filter-fields button,.qc-filter-fields select,[data-result],.qc-page-btn,#qstats-export').forEach(c=>c.disabled=false);
+    setControlsDisabled(false);
     if(el('export'))el('export').disabled=!t.total;
     options(el('year'),data.options.years,data.options.years.length?'':'暂无年份',f.year,'年');el('year').disabled=!data.options.years.length;
     root.QcReportDates?.sync(el('year'));

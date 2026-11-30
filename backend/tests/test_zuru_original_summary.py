@@ -141,3 +141,20 @@ def test_real_http_manual_missing_name_and_date_remain_authorized(client):
     w=openpyxl.load_workbook(BytesIO(response.content))
     assert w['新单数据']['H3'].value=='补录品名'
     assert str(w['新单数据']['M2'].value).startswith('2027-01-05')
+
+
+def test_style_only_cells_do_not_consume_data_limit_but_formulas_do(monkeypatch):
+    from app.services import zuru_original
+    monkeypatch.setattr(zuru_original, 'MAX_DATA_CELLS', 3)
+    w=openpyxl.Workbook();s=w.active
+    from openpyxl.styles import PatternFill
+    for row in s.iter_rows(min_row=1,max_row=100,min_col=1,max_col=10):
+        for cell in row:cell.fill=PatternFill('solid',fgColor='FFFFFF00')
+    s['A2']='history';s['B2']=10;s['C2']='=B2'
+    book=zuru_original.SourceBook(data(w),'test.xlsx')
+    assert list(book.rows(s.title))==[(2,{'A':'history','B':'10'},{'C'})]
+    book.close()
+    s['A3']='=B2'
+    book=zuru_original.SourceBook(data(w),'test.xlsx')
+    with pytest.raises(ValueError,match='有效数据单元格过多'):list(book.rows(s.title))
+    book.close()

@@ -19,6 +19,7 @@ from app.services import shipping_supplement
 from app.services import shipping_customs
 from app.services import shipping_schedule_import
 from app.services import shipping_schedule_file
+from app.services import shipping_code_mapping
 from app.services import shipping_autogen
 from app.services import shipping_pallets
 from app.services import shipping_product_history
@@ -51,6 +52,13 @@ class ManualTaskRequest(BaseModel):
 class StatusRequest(BaseModel):
     factory_id: str
     status: str
+
+
+class MailSyncRequest(BaseModel):
+    factory_id: str
+    since_days: int = 8
+    limit: int = 50
+    include_synced: bool = False
 
 
 class MailAccountRequest(BaseModel):
@@ -148,9 +156,12 @@ def test_mail_account(db: Db, user: User, body: MailTestRequest):
 
 
 @router.post('/mail/account/sync')
-def sync_mail_account(db: Db, user: User, factory_id: str = Query(...)):
-    service.authorize(user, factory_id, 'import')
-    return {'run': accounts.sync_account(db, factory_id, trigger='manual')}
+def sync_mail_account(db: Db, user: User, body: MailSyncRequest):
+    service.authorize(user, body.factory_id, 'import')
+    return {'run': accounts.sync_account(
+        db, body.factory_id, trigger='manual',
+        since_days=body.since_days, limit=body.limit, include_synced=body.include_synced,
+    )}
 
 
 @router.get('/mail/account/runs')
@@ -340,6 +351,16 @@ def loading_sheet_open(db: Db, user: User, sheet_id: str, factory_id: str = Quer
     return shipping_loading.open_sheet(db, user, factory_id, sheet_id)
 
 
+@router.post('/loading-sheets/{sheet_id}/preview')
+def loading_sheet_preview(db: Db, user: User, sheet_id: str, factory_id: str = Query(...)):
+    return shipping_loading.preview_sheet(db, user, factory_id, sheet_id)
+
+
+@router.patch('/loading-sheets/{sheet_id}/header')
+def loading_sheet_header_update(db: Db, user: User, sheet_id: str, body: dict, factory_id: str = Query(...)):
+    return shipping_loading.update_sheet_header(db, user, factory_id, sheet_id, body)
+
+
 @router.delete('/loading-sheets/{sheet_id}')
 def loading_sheet_delete(db: Db, user: User, sheet_id: str, factory_id: str = Query(...)):
     return shipping_loading.delete_sheet(db, user, factory_id, sheet_id)
@@ -397,6 +418,11 @@ def generated_doc_save(db: Db, user: User, doc_id: str, factory_id: str = Query(
     return shipping_autogen.save_doc(db, user, factory_id, doc_id)
 
 
+@router.patch('/generated-docs/{doc_id}/header')
+def generated_doc_header_update(db: Db, user: User, doc_id: str, body: dict, factory_id: str = Query(...)):
+    return shipping_autogen.update_doc_header(db, user, factory_id, doc_id, body)
+
+
 @router.delete('/generated-docs/{doc_id}')
 def generated_doc_delete(db: Db, user: User, doc_id: str, factory_id: str = Query(...)):
     return shipping_autogen.delete_doc(db, user, factory_id, doc_id)
@@ -405,6 +431,11 @@ def generated_doc_delete(db: Db, user: User, doc_id: str, factory_id: str = Quer
 @router.post('/generated-docs/{doc_id}/open')
 def generated_doc_open(db: Db, user: User, doc_id: str, factory_id: str = Query(...)):
     return shipping_autogen.open_doc(db, user, factory_id, doc_id)
+
+
+@router.post('/generated-docs/{doc_id}/preview')
+def generated_doc_preview(db: Db, user: User, doc_id: str, factory_id: str = Query(...)):
+    return shipping_autogen.preview_doc(db, user, factory_id, doc_id)
 
 
 @router.get('/generated-docs/{doc_id}')
@@ -440,6 +471,26 @@ def schedule_import(db: Db, user: User, factory_id: str = Query(...), history: b
     return shipping_schedule_import.import_factory_schedule(db, factory_id, include_history=history)
 
 
+@router.post('/code-mappings/export')
+def code_mapping_export(db: Db, user: User, body: dict):
+    factory_id = str(body.get('factory_id') or '')
+    service.authorize(user, factory_id, 'write')
+    rows = body.get('rows') if isinstance(body.get('rows'), list) else []
+    return shipping_code_mapping.export_rows(rows, str(body.get('date') or ''))
+
+
+@router.post('/code-mappings/import')
+async def code_mapping_import(
+    user: User,
+    factory_id: Annotated[str, Form()],
+    file: Annotated[UploadFile, File()],
+):
+    service.authorize(user, factory_id, 'write')
+    raw = await file.read()
+    rows = shipping_code_mapping.parse_code_mapping_workbook(raw, file.filename or 'mapping.xlsx')
+    return {'filename': file.filename or 'mapping.xlsx', 'rows': rows, 'count': len(rows)}
+
+
 @router.post('/schedule-import/file')
 async def schedule_file_import(
     db: Db, user: User,
@@ -454,6 +505,8 @@ async def schedule_file_import(
 
 @router.get('/schedule/rows')
 def schedule_rows(db: Db, user: User, factory_id: str = Query(...)):
+    service.authorize(user, factory_id, 'read')
+    shipping_schedule_import.maybe_purge_previous_month(db, factory_id)
     return service.schedule_rows(db, user, factory_id)
 
 

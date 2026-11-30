@@ -197,7 +197,10 @@ def test_ambiguous_batch_pdf_is_staged_without_extra_stock_debit(monkeypatch, pe
     book = openpyxl.load_workbook(BytesIO(output))
     sheet = book['ITEM待补资料']
     assert sum(sheet.cell(r,6).value=='990001234' for r in range(4,sheet.max_row+1)) == 1
-    assert book['ITEM表'].cell(find_row(book['ITEM表'],'EDUHX00010'),11).value == '=10000' + '-1200'*len(peers)
+    assert book['ITEM表'].cell(find_row(book['ITEM表'],'EDUHX00010'),11).value == 10000
+    from app.services.huaxing_order_legacy.edu_grouped_export import reservation_candidates
+    stocks = reservation_candidates(book, pending['product_no'])
+    assert sum(s['quantity'] == '=1200-1200' for s in stocks) == len(peers)
     assert book['PO订单'].max_row == 1 + len(peers)
 
 
@@ -219,5 +222,8 @@ def test_ambiguous_pdf_does_not_stage_duplicate_or_prevent_normal_new_order(monk
     item = book['ITEM表']
     assert sum(item.cell(r,6).value=='990001235' for r in range(4,item.max_row+1)) == 1
     assert sum(item.cell(r,6).value=='990001236' for r in range(4,item.max_row+1)) == 1
-    assert item.cell(find_row(item,'EDUHX00010'),11).value == '=10000-1200'
+    assert item.cell(find_row(item,'EDUHX00010'),11).value == 10000
+    from app.services.huaxing_order_legacy.edu_grouped_export import reservation_candidates
+    stocks = reservation_candidates(book, next(r['product_no'] for r in preview['rows'] if r['po_no']=='990001236'))
+    assert sum(s['quantity'] == '=1200-1200' for s in stocks) == 1
     assert book['PO订单'].max_row == 2

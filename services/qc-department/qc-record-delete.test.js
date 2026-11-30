@@ -25,7 +25,7 @@ const columns = [
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 const copy = (v) => JSON.parse(JSON.stringify(v));
 
-async function createSheetEnv({ deleteAllowed }) {
+async function createSheetEnv({ deleteAllowed, workbenchDelete = deleteAllowed, extraRows = 0, waitForSave, deleteFailure } = {}) {
   const dom = new JSDOM(html, {
     runScripts: 'outside-only',
     url: 'http://localhost/api/qc-department/huaxing/u-test/',
@@ -53,13 +53,16 @@ async function createSheetEnv({ deleteAllowed }) {
       dateFrom: '2026-11-26', dateTo: '2026-11-26', updatedAt: '',
     },
     {
-      id: 'rev-approved-1', sourceKey: 'desk:manual:3', customer: 'ZURU', poNo: 'PO-APPR-1',
+      id: 'rev-approved-1', sourceKey: 'desk:manual:3', customer: 'ZURU', poNo: 'PO-APPR-1', canRevoke: true,
       productNo: 'SKU-APPR-1', productName: '已审产品', result: 'PASS', remark: '已审',
       photos: [], revision: 4, reviewState: 'approved', submittedAt: '2026-11-25T01:00:00Z',
       confirmedAt: '2026-11-25T01:30:00Z', confirmedBy: '主管',
       dateFrom: '2026-11-26', dateTo: '2026-11-26', updatedAt: '',
     },
   ];
+  entries.push(...Array.from({ length: extraRows }, (_, i) => ({
+    ...entries[0], id: `extra-${i}`, poNo: `PO-EXTRA-${i}`,
+  })));
   w.requestAnimationFrame = (fn) => w.setTimeout(fn, 1);
   w.cancelAnimationFrame = (id) => w.clearTimeout(id);
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -67,7 +70,7 @@ async function createSheetEnv({ deleteAllowed }) {
   w.__QC_NEXUS = {
     exportAllowed: true,
     deleteAllowed,
-    workflow: { edit: true, review: true, manual: true, delete: deleteAllowed },
+    workflow: { edit: true, review: true, manual: true, delete: deleteAllowed, workbenchDelete },
   };
   w.QcReportWorkbook = {
     openReview: () => {},
@@ -87,15 +90,25 @@ async function createSheetEnv({ deleteAllowed }) {
     if (url.endsWith('/review/entries')) return { ok: true, json: async () => ({ items: copy(reviewEntries), columns }) };
     if (url.endsWith('/entries')) return { ok: true, json: async () => ({ items: copy(entries), columns }) };
     if (url.endsWith('/notifications')) return { ok: true, json: async () => ({ items: [] }) };
-    if (url.endsWith('/entries/delete')) {
-      const ids = new Set(body.entries.map((e) => e.id));
-      entries = entries.filter((e) => !ids.has(e.id));
-      return { ok: true, json: async () => ({ results: body.entries.map((e) => ({ id: e.id, ok: true })), succeeded: ids.size, failed: 0 }) };
+    if (url.endsWith('/save')) {
+      const row = entries.find((entry) => entry.id === url.split('/').at(-2));
+      if (waitForSave) await waitForSave;
+      Object.assign(row, body, { revision: row.revision + 1 });
+      return { ok: true, json: async () => copy(row) };
     }
-    if (url.endsWith('/review/delete')) {
-      const ids = new Set(body.entries.map((e) => e.id));
-      reviewEntries = reviewEntries.filter((e) => !ids.has(e.id));
-      return { ok: true, json: async () => ({ results: body.entries.map((e) => ({ id: e.id, ok: true })), succeeded: ids.size, failed: 0 }) };
+    if (url.endsWith('/delete')) {
+      const isWorkbench = url.endsWith('/entries/delete');
+      const items = isWorkbench ? entries : reviewEntries;
+      const failure = deleteFailure?.(body, items);
+      if (failure) return { ok: false, status: failure, json: async () => ({ detail: '历史库归档尚未确认' }) };
+      const results = body.entries.map(({ id, revision }) => {
+        const row = items.find((entry) => entry.id === id);
+        return row?.revision === revision ? { id, ok: true } : { id, ok: false, status: 409, message: '记录已更新' };
+      });
+      const ids = new Set(results.filter((r) => r.ok).map((r) => r.id));
+      if (isWorkbench) entries = entries.filter((e) => !ids.has(e.id));
+      else reviewEntries = reviewEntries.filter((e) => !ids.has(e.id));
+      return { ok: true, json: async () => ({ results, succeeded: ids.size, failed: results.length - ids.size }) };
     }
     return { ok: true, json: async () => ({}) };
   };
@@ -110,7 +123,7 @@ async function createSheetEnv({ deleteAllowed }) {
   return { dom, w, d, calls };
 }
 
-test('ordinary user sees zero delete UI in workbench and review center', async () => {
+test('user without either delete capability sees zero delete UI in workbench and review center', async () => {
   const env = await createSheetEnv({ deleteAllowed: false });
   try {
     assert.equal(env.d.querySelector('th[data-column="deleteSelect"]'), null);
@@ -130,7 +143,7 @@ test('ordinary user sees zero delete UI in workbench and review center', async (
   }
 });
 
-test('QC_test can delete blank drafts in workbench, pending items in review, and sees revoke-first guard on approved tab', async () => {
+test('QC_test can directly delete blank drafts, pending items and approved items using the shared selection', async () => {
   const env = await createSheetEnv({ deleteAllowed: true });
   try {
     // Workbench shows frozen delete checkbox column + bottom-left delete button.
@@ -146,10 +159,14 @@ test('QC_test can delete blank drafts in workbench, pending items in review, and
     assert.equal(env.w.getComputedStyle(delBtn).marginRight, 'auto');
     assert.equal(env.w.getComputedStyle(submitBtn.parentNode).justifyContent, 'flex-end');
 
-    // Check a BLANK draft row -> enables delete button while submit stays disabled!
+    // Editing focus alone does not select a row.
+    env.d.querySelector('[data-remark="wb-blank"]').click();
+    assert.equal(delBtn.disabled, true);
+
+    // Clicking the non-editable area of a blank row selects it for deletion.
     const blankCheck = env.d.querySelector('[data-delete-check="wb-blank"]');
-    blankCheck.checked = true;
-    blankCheck.dispatchEvent(new env.w.Event('change'));
+    env.d.querySelector('[data-entry="wb-blank"] [data-column=poNo]').click();
+    assert.equal(blankCheck.checked, true);
     assert.equal(delBtn.disabled, false);
     assert.equal(delBtn.textContent, '删除所选记录（1）');
     assert.equal(submitBtn.disabled, true);
@@ -175,12 +192,10 @@ test('QC_test can delete blank drafts in workbench, pending items in review, and
     await env.w.QcInspectionSheet.loadReview('pending');
     const revDelBtn = env.d.getElementById('qis-review-delete');
     assert.ok(revDelBtn && !revDelBtn.hidden && revDelBtn.disabled);
-    const guide = env.d.querySelector('.qis-approved-delete-guide');
-    assert.ok(guide && guide.hidden);
-
     const pendCheck = env.d.querySelector('[data-delete-check="rev-pending-1"]');
-    pendCheck.checked = true;
-    pendCheck.dispatchEvent(new env.w.Event('change'));
+    pendCheck.closest('label').click();
+    assert.equal(pendCheck.checked, true);
+    assert.equal(env.d.getElementById('qis-review-batch').disabled, false);
     assert.equal(revDelBtn.disabled, false);
     assert.equal(revDelBtn.textContent, '删除所选（1）');
     revDelBtn.click();
@@ -191,14 +206,214 @@ test('QC_test can delete blank drafts in workbench, pending items in review, and
     assert.ok(env.calls.some((c) => c.url?.endsWith('/review/delete')));
     assert.equal(env.d.getElementById('reviewCountPending').textContent, '0');
 
-    // Review center -> approved tab hides delete button and shows amber revoke-first guidance.
+    // Approved uses the original reversal checkbox and a separately worded delete dialog.
     await env.w.QcInspectionSheet.loadReview('approved');
-    assert.equal(env.d.getElementById('qis-review-delete').hidden, true);
-    assert.equal(env.d.querySelector('.qis-approved-delete-guide').hidden, false);
-    assert.match(env.d.querySelector('.qis-approved-delete-guide').textContent, /反审核/);
+    assert.equal(env.d.querySelector('.qis-approved-delete-guide'), null);
+    env.d.getElementById('qis-review-all').click();
+    assert.ok(env.d.querySelector('[data-review-check="rev-approved-1"]').checked);
+    assert.equal(env.d.getElementById('qis-review-batch').disabled, false);
+    assert.equal(revDelBtn.disabled, false);
+    revDelBtn.click();
+    const approved = env.d.querySelector('dialog[open]');
+    assert.match(approved.getAttribute('aria-label'), /删除已审核/);
+    assert.match(approved.textContent, /验货汇总.*日、周、月、年报表/);
+    approved.querySelector('[data-execute]').click();
+    await tick(20);
+    assert.deepEqual(env.calls.find((c) => c.url?.endsWith('/review/approved/delete')).body.entries, [{ id: 'rev-approved-1', revision: 4 }]);
+    assert.equal(env.d.querySelector('[data-entry="rev-approved-1"]'), null);
   } finally {
     env.dom.window.close();
   }
+});
+
+test('staff can select blank drafts and delete only on the workbench', async (t) => {
+  const env = await createSheetEnv({ deleteAllowed: false, workbenchDelete: true });
+  t.after(() => env.dom.window.close());
+  const { d, w } = env;
+  const host = d.getElementById('recordsTableWrap');
+  const del = d.getElementById('qis-record-delete');
+  assert.deepEqual([...del.parentNode.children].map(el => el.id),
+    ['qis-record-delete', 'qc-mobile-entry', 'qis-record-batch']);
+  d.querySelector('[data-remark="wb-blank"]').click();
+  assert.ok(del.disabled);
+  dragRows(env, host, [...host.querySelectorAll('[data-entry]')].map(row => row.dataset.entry));
+  assert.ok(d.getElementById('qis-record-delete-all').checked);
+  assert.equal(del.textContent, '删除所选记录（2）');
+  assert.equal(d.getElementById('qis-record-batch').textContent, '提交审核（1）');
+  host.querySelector('[data-delete-check="wb-filled"]').closest('label').click();
+  del.click();
+  d.querySelector('dialog[open] [data-execute]').click();
+  await tick(20);
+  assert.ok(!host.querySelector('[data-entry="wb-blank"]'));
+  for (const tab of ['pending', 'approved']) {
+    await w.QcInspectionSheet.loadReview(tab);
+    assert.equal(d.querySelector('#qis-review-delete, #reviewTableWrap [data-column="deleteSelect"]'), null);
+    assert.equal(d.querySelector('#qis-review-batch')?.parentElement.closest('.qis-has-delete'), null);
+  }
+  assert.deepEqual(env.calls.filter(c => c.url?.endsWith('/delete')).map(c => c.body.entries),
+    [[{ id: 'wb-blank', revision: 1 }]]);
+});
+
+function dragRows(env, host, entries) {
+  const rows = entries.map((id) => host.querySelector(`[data-entry="${id}"]`));
+  host.getBoundingClientRect = () => ({ top: 0, bottom: 700 });
+  rows.forEach((row, i) => { row.getBoundingClientRect = () => ({ top: 100 + i * 60, bottom: 160 + i * 60 }); });
+  const pointer = (type, y) => new env.w.PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: 'mouse', button: 0, clientY: y });
+  rows[0].querySelector('[data-column=poNo]').dispatchEvent(pointer('pointerdown', 110));
+  const end = 110 + (rows.length - 1) * 60;
+  env.w.dispatchEvent(pointer('pointermove', end));
+  env.w.dispatchEvent(pointer('pointerup', end));
+}
+
+test('drag and full-cell checkboxes share the same selection in workbench and pending review', async (t) => {
+  const env = await createSheetEnv({ deleteAllowed: true });
+  t.after(() => env.dom.window.close());
+  const host = env.d.getElementById('recordsTableWrap');
+  const ids = [...host.querySelectorAll('[data-entry]')].map(row => row.dataset.entry);
+  dragRows(env, host, ids);
+  assert.equal(env.d.getElementById('qis-record-delete').textContent, '删除所选记录（2）');
+  assert.equal(env.d.getElementById('qis-record-batch').textContent, '提交审核（1）');
+  assert.equal(env.d.getElementById('qis-record-delete-all').checked, true);
+  env.d.querySelector('[data-delete-check="wb-blank"]').closest('label').click();
+  assert.equal(env.d.getElementById('qis-record-delete-all').indeterminate, true);
+  assert.equal(env.d.getElementById('qis-record-delete').textContent, '删除所选记录（1）');
+
+  await env.w.QcInspectionSheet.loadReview('pending');
+  dragRows(env, env.d.getElementById('reviewTableWrap'), ['rev-pending-1']);
+  assert.equal(env.d.getElementById('qis-pending-delete-all').checked, true);
+  assert.equal(env.d.getElementById('qis-review-delete').disabled, false);
+  assert.equal(env.d.getElementById('qis-review-batch').disabled, false);
+});
+
+test('delete cancels a debounced edit and waits for an in-flight save revision', async (t) => {
+  let releaseSave;
+  const waitForSave = new Promise((resolve) => { releaseSave = resolve; });
+  const env = await createSheetEnv({ deleteAllowed: true, waitForSave });
+  t.after(() => env.dom.window.close());
+  const result = env.d.querySelector('[data-result="wb-filled"]');
+  result.value = 'FAIL';
+  result.dispatchEvent(new env.w.Event('change', { bubbles: true }));
+  assert.ok(env.calls.some((call) => call.url?.endsWith('/wb-filled/save')));
+  const remark = env.d.querySelector('[data-remark="wb-blank"]');
+  remark.value = '未落盘';
+  remark.dispatchEvent(new env.w.Event('input', { bubbles: true }));
+  env.d.getElementById('qis-record-delete-all').closest('label').click();
+  env.d.getElementById('qis-record-delete').click();
+  env.d.querySelector('dialog[open] [data-execute]').click();
+  await tick(40);
+  assert.ok(!env.calls.some((call) => call.url?.endsWith('/delete')));
+  releaseSave();
+  await tick(60);
+  const req = env.calls.find((call) => call.url?.endsWith('/delete')).body;
+  assert.deepEqual(Object.fromEntries(req.entries.map((e) => [e.id, e.revision])), { 'wb-blank': 1, 'wb-filled': 3 });
+  assert.ok(!env.calls.some((call) => call.url?.endsWith('/wb-blank/save')));
+  assert.equal(env.d.querySelector('dialog[open]'), null);
+});
+
+test('full-cell select-all splits more than 500 records and retries a failed batch with the same key', async (t) => {
+  let requests = 0;
+  const env = await createSheetEnv({ deleteAllowed: true, extraRows: 500, deleteFailure: () => (++requests === 2 ? 503 : null) });
+  t.after(() => env.dom.window.close());
+  env.d.getElementById('qis-record-delete-all').closest('label').click();
+  env.d.getElementById('qis-record-delete').click();
+  const confirm = env.d.querySelector('dialog[open] [data-execute]');
+  confirm.click();
+  await tick(30);
+  assert.equal(confirm.textContent, '重试当前批次');
+  assert.match(env.d.querySelector('dialog[open] [data-feedback]').textContent, /已确认删除 200 条/);
+  confirm.click();
+  await tick(30);
+  const batches = env.calls.filter((call) => call.url?.endsWith('/delete')).map((call) => call.body);
+  assert.deepEqual(batches.map((batch) => batch.entries.length), [200, 200, 200, 102]);
+  assert.deepEqual(batches[1], batches[2]);
+  assert.equal(new Set(batches.map((batch) => batch.requestKey)).size, 3);
+  assert.equal(env.d.querySelector('#recordsTableWrap [data-entry]'), null);
+});
+
+test('a partial revision conflict requires refreshing and confirming only the remaining row', async (t) => {
+  let changed = false;
+  const env = await createSheetEnv({ deleteAllowed: true, deleteFailure: (_, rows) => {
+    if (changed) return;
+    changed = true;
+    const latest = rows.find((row) => row.id === 'wb-filled');
+    Object.assign(latest, { revision: 3, result: 'FAIL' });
+  } });
+  t.after(() => env.dom.window.close());
+  env.d.getElementById('qis-record-delete-all').click();
+  env.d.getElementById('qis-record-delete').click();
+  const dialog = env.d.querySelector('dialog[open]');
+  const confirm = dialog.querySelector('[data-execute]');
+  confirm.click();
+  await tick(20);
+  assert.equal(confirm.textContent, '刷新版本');
+  confirm.click();
+  await tick(20);
+  assert.equal(confirm.textContent, '确认删除 1 条');
+  assert.match(dialog.querySelector('.qis-delete-list').textContent, /PO-FILLED.*FAIL/);
+  confirm.click();
+  await tick(20);
+  const [first, retry] = env.calls.filter((call) => call.url?.endsWith('/delete')).map((call) => call.body);
+  assert.notEqual(first.requestKey, retry.requestKey);
+  assert.deepEqual(retry.entries, [{ id: 'wb-filled', revision: 3 }]);
+  assert.equal(env.d.querySelector('dialog[open]'), null);
+});
+
+test('leaving a delete dialog after zero successes shows the row conflict and preserves its draft', async (t) => {
+  const env = await createSheetEnv({ deleteAllowed: true, deleteFailure: (_, rows) => {
+    rows.find((row) => row.id === 'wb-filled').revision++;
+  } });
+  t.after(() => env.dom.window.close());
+  const row = env.d.querySelector('[data-entry="wb-filled"]');
+  const remark = row.querySelector('[data-remark]');
+  remark.value = '尚未保存的输入';
+  remark.dispatchEvent(new env.w.Event('input', { bubbles: true }));
+  row.querySelector('[data-delete-check]').click();
+  env.d.getElementById('qis-record-delete').click();
+  const dialog = env.d.querySelector('dialog[open]');
+  dialog.querySelector('[data-execute]').click();
+  await tick(20);
+  assert.match(dialog.querySelector('[data-feedback]').textContent, /已删除 0 \/ 1 条/);
+  dialog.querySelector('[data-cancel]').click();
+
+  assert.ok(row.isConnected);
+  assert.equal(remark.value, '尚未保存的输入');
+  const status = row.querySelector('[data-save-status]');
+  assert.equal(status.closest('.qis-save-feedback').hidden, false);
+  assert.match(status.textContent, /记录已更新/);
+  const retry = row.querySelector('[data-retry]');
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, '核对版本并重试');
+});
+
+test('a row that left the workbench can keep its draft or explicitly discard it in conflict recovery', async (t) => {
+  const env = await createSheetEnv({ deleteAllowed: true, deleteFailure: (_, rows) => {
+    rows.splice(rows.findIndex((row) => row.id === 'wb-filled'), 1);
+  } });
+  t.after(() => env.dom.window.close());
+  const row = env.d.querySelector('[data-entry="wb-filled"]');
+  const remark = row.querySelector('[data-remark]');
+  remark.value = '另一个会话提交前的输入';
+  remark.dispatchEvent(new env.w.Event('input', { bubbles: true }));
+  row.querySelector('[data-delete-check]').click();
+  env.d.getElementById('qis-record-delete').click();
+  const dialog = env.d.querySelector('dialog[open]');
+  dialog.querySelector('[data-execute]').click();
+  await tick(20);
+  dialog.querySelector('[data-cancel]').click();
+
+  let confirmation;
+  env.w.confirm = (message) => { confirmation = message; return false; };
+  row.querySelector('[data-retry]').click();
+  await tick(20);
+  assert.match(confirmation, /已移出当前列表/);
+  assert.match(confirmation, /另一个会话提交前的输入/);
+  assert.equal(env.w.QcInspectionSheet.navigationState().dirty, true);
+
+  env.w.confirm = () => true;
+  row.querySelector('[data-retry]').click();
+  await tick(20);
+  assert.equal(env.d.querySelector('[data-entry="wb-filled"]'), null);
+  assert.equal(env.w.QcInspectionSheet.navigationState().dirty, false);
 });
 
 async function createSummaryEnv({ deleteAllowed }) {
@@ -224,7 +439,7 @@ async function createSummaryEnv({ deleteAllowed }) {
   ];
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
-  w.__QC_NEXUS = { summaryImportAllowed: true, deleteAllowed, workflow: { delete: deleteAllowed } };
+  w.__QC_NEXUS = { summaryImportAllowed: true, deleteAllowed, workflow: { delete: deleteAllowed, workbenchDelete: true } };
   w.showToast = (msg, type) => calls.push({ toast: msg, type });
   w.showPage = (page) => calls.push({ page });
   w.QcInspectionSheet = { loadReview: (tab) => calls.push({ loadReview: tab }) };
@@ -307,7 +522,7 @@ test('inspection summary hides admin controls for ordinary user and provides his
   }
 });
 
-test('app.js isolates user badge pill, defect delete, partner delete, and destructive import cards behind record_delete', async () => {
+test('app.js isolates user badge pill, defect delete, partner delete, and destructive import cards behind record_delete', async t => {
   const appScript = fs.readFileSync(path.join(sourceRoot, 'services/qc-department/app.js'), 'utf8');
 
   async function mountApp({ deleteAllowed }) {
@@ -327,7 +542,7 @@ test('app.js isolates user badge pill, defect delete, partner delete, and destru
       company: 'hy-huaxing',
       exportAllowed: true,
       deleteAllowed,
-      workflow: { create: true, edit: true, review: true, export: true, manual: true, delete: deleteAllowed },
+      workflow: { create: true, edit: true, review: true, export: true, manual: true, delete: deleteAllowed, workbenchDelete: true },
       user: {
         username: deleteAllowed ? 'nexus:user-qc-test' : 'nexus:user-supervisor',
         name: deleteAllowed ? 'QC 数据管理员' : '普通主管',
@@ -404,7 +619,101 @@ test('app.js isolates user badge pill, defect delete, partner delete, and destru
     await adm.w._deleteDefLibItem(1);
     const storedAfter200 = adm.w.eval('_getDefectLib()');
     assert.deepEqual(Array.from(storedAfter200, (x) => x.name), ['缩水']);
+
+    // An earlier deletion completing while another entry is open must not shift the edit target.
+    adm.w.eval("_saveDefectLib([{name:'甲',enabled:true},{name:'乙',enabled:true},{name:'丙',enabled:true}]); renderDefectLibPage();");
+    let finishDelete;
+    adm.w.__QC_SAVE_DEFECTS = () => new Promise(resolve => { finishDelete = resolve; });
+    const deletion = adm.w._deleteDefLibItem(0);
+    adm.w._openDefLibModal(1);
+    finishDelete({ ok: true });
+    await deletion;
+    adm.d.getElementById('dlKeywords').value = '乙的同义词';
+    adm.w.__QC_SAVE_DEFECTS = async () => ({ ok: true });
+    await adm.w._saveDefLibItem();
+    const [edited, untouched] = adm.w.eval('_getDefectLib()');
+    assert.equal(edited.name, '乙');
+    assert.equal(edited.keywords[0], '乙的同义词');
+    assert.equal(untouched.name, '丙');
+    adm.w.eval("_saveDefectLib([{name:'同名',category:'功能',enabled:true},{name:'同名',category:'外观/质量',enabled:true}]); renderDefectLibPage();");
+    adm.w._openDefLibModal(1);
+    adm.d.getElementById('dlKeywords').value = '只修改第二项';
+    await adm.w._saveDefLibItem();
+    const duplicates = adm.w.eval('_getDefectLib()');
+    assert.equal(duplicates[0].keywords, undefined);
+    assert.equal(duplicates[1].keywords[0], '只修改第二项');
   } finally {
     adm.dom.window.close();
   }
+
+  await t.test('catalog conflicts keep inputs and cache, success saves and advances revisions', async () => {
+    const { dom, w, d, toasts } = await mountApp({ deleteAllowed: false });
+    try {
+      const requests = [];
+      let status = 409;
+      const conflict = '名单已在其他窗口更新，请刷新后重试';
+      w.fetch = async (url, options) => {
+        if (options?.method !== 'POST') return { ok: true, json: async () => ({
+          records: [], partners: w.eval('_loadPartners()'), defectLib: w.eval('_getDefectLib()'),
+          catalogVersions: { partners: 2, defectLib: 5 },
+        }) };
+        const body = JSON.parse(options.body);
+        requests.push({ url, body });
+        return { ok: status === 200, status, json: async () =>
+          status === 200 ? { revision: body.baseRevision + 1 } : { detail: conflict } };
+      };
+      w.eval(fs.readFileSync(path.join(sourceRoot, 'services/qc-department/qc-backend.js'), 'utf8'));
+      await w.__QC_BOOTSTRAP;
+      const partnerInput = d.getElementById('partnerInput_supplier');
+      w._openDefLibModal();
+      const nameInput = d.getElementById('dlName');
+      partnerInput.value = '测试供应商';
+      nameInput.value = '测试描述';
+      await w.addPartner('supplier');
+      await w._saveDefLibItem();
+      await w._toggleDefLibItem(0);
+      assert.equal(partnerInput.value, '测试供应商');
+      assert.equal(nameInput.value, '测试描述');
+      assert.equal(d.getElementById('defLibModal').style.display, 'flex');
+      assert.deepEqual(Array.from(w.eval('_loadPartners()'), p => p.name), ['天一']);
+      assert.deepEqual(Array.from(w.eval('_getDefectLib()'), d => d.name), ['缩水', '未用词条']);
+      assert.equal(w.eval('_getDefectLib()[0].enabled'), true);
+      assert.equal(toasts.filter(toast => toast.msg === conflict && toast.type === 'error').length, 3);
+      assert.equal(toasts.some(toast => toast.type === 'success'), false);
+      assert.deepEqual(requests.map(({ body }) => body.baseRevision), [2, 5, 5]);
+
+      status = 200;
+      await w.addPartner('supplier');
+      const save = w._saveDefLibItem();
+      nameInput.value = '后续修改';
+      await save;
+      await w._toggleDefLibItem(0);
+      assert.equal(partnerInput.value, '');
+      assert.equal(nameInput.value, '后续修改');
+      assert.equal(d.getElementById('defLibModal').style.display, 'flex');
+      assert.deepEqual(Array.from(w.eval('_loadPartners()'), p => p.name), ['天一', '测试供应商']);
+      assert.deepEqual(Array.from(w.eval('_getDefectLib()'), d => d.name), ['缩水', '未用词条', '测试描述']);
+      assert.equal(w.eval('_getDefectLib()[0].enabled'), false);
+      assert.equal(w.__QC_CATALOG_VERSIONS.partners, 3);
+      assert.equal(w.__QC_CATALOG_VERSIONS.defectLib, 7);
+      assert.deepEqual(requests.slice(3).map(({ body }) => body.baseRevision), [2, 5, 6]);
+      const storedPartners = JSON.parse(w.sessionStorage.getItem('xingxin_qms_partners'));
+      assert.equal(storedPartners.at(-1).name, '测试供应商');
+
+      const setItem = w.Storage.prototype.setItem;
+      w.Storage.prototype.setItem = function (key, value) {
+        if (key === 'xingxin_qms_defect_library') throw new Error('cache unavailable');
+        return setItem.call(this, key, value);
+      };
+      const callsBeforeCacheFailure = requests.length;
+      await w._toggleDefLibItem(0);
+      await w._toggleDefLibItem(1);
+      assert.equal(requests.length, callsBeforeCacheFailure + 1);
+      assert.equal(w.eval('_getDefectLib()[0].enabled'), false);
+      assert.ok(toasts.some(toast => toast.msg === '名单已保存，请刷新后继续操作'));
+      assert.ok(toasts.some(toast => toast.msg === '请刷新后再继续保存名单'));
+    } finally {
+      dom.window.close();
+    }
+  });
 });

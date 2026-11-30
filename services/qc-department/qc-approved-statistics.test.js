@@ -11,6 +11,7 @@ function page(){
   const perms=Object.fromEntries(['daily','weekly','monthly','analysis'].map(page=>[page,{v:1}]));
   w.__QC_NEXUS={factory:'huaxing',exportAllowed:true,user:{username:'test-admin',perms}};
   w.eval(fs.readFileSync(path.join(__dirname,'app.js'),'utf8'));
+  w.eval(fs.readFileSync(path.join(__dirname,'qc-export-columns.js'),'utf8'));
   w.eval(fs.readFileSync(path.join(__dirname,'qc-approved-statistics.js'),'utf8'));
   d.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));d.getElementById('page-analysis').classList.add('active');w.eval("currentPage='analysis'");
   const data={factory:'huaxing',source:'current-inline-approved-summary-v1',ready:true,
@@ -50,31 +51,24 @@ test('report center defaults to weekly and switches reports even while annual da
     p.w.renderDailyReport=()=>{};
     p.w.renderMonthlyReport=()=>{};
     const flush=()=>{while(frameQueue.length)frameQueue.shift()();};
-    const select=p.d.getElementById('reportTypeSelect');
+    const filters=p.d.getElementById('reportCenterFilters');
     const nav=p.d.querySelector('#sidebar [data-page="report-center"]');
     assert.equal(nav.textContent.trim(),'报告中心');
     assert.equal(p.d.querySelectorAll('#sidebar [data-page]:is([data-page="daily"],[data-page="weekly"],[data-page="monthly"],[data-page="yearly"],[data-page="analysis"])').length,0);
     p.w.showPage('report-center');flush();
-    assert.equal(select.value,'intra-month');
-    assert.equal(select.closest('.page.active').id,'page-weekly');
+    assert.equal(filters.querySelector(':scope > :not([hidden])').id,'weeklyReportFilters');
     assert(nav.classList.contains('active'));
     p.w.fetch=()=>new Promise(()=>{});
-    assert.deepEqual(Array.from(select.options, option=>option.textContent),['月内报告','年报']);
+    assert.deepEqual(Array.from(p.d.querySelectorAll('#reportCenterNav button'), b=>b.textContent),['日报','周报','月报','年报']);
     for(const key of ['daily','monthly','analysis','monthly','weekly']){
-      if(key==='analysis' || select.value==='analysis') {
-        const mode = key==='analysis' ? 'analysis' : 'intra-month';
-        p.w.changeReportType(p.d.querySelector('[data-report-mode="'+mode+'"]'));
-      } else p.w.changeReportPeriod(p.d.querySelector('[data-report-page="'+key+'"]'));
+      p.w.changeReportPeriod(p.d.querySelector('[data-report-page="'+key+'"]'));
       flush();
-      assert.equal(select.value,key==='analysis' ? 'analysis' : 'intra-month');
-      assert.equal(p.d.getElementById('reportPeriodSwitch').hidden,key==='analysis');
-      assert.equal(select.closest('.page.active').id,'page-'+key);
-      if(p.d.activeElement.hasAttribute('data-report-mode')) assert.equal(p.d.activeElement.dataset.reportMode,key==='analysis'?'analysis':'intra-month');
-      else assert.equal(p.d.activeElement.dataset.reportPage,key);
+      assert.equal(p.d.querySelector('.page.active').id,'page-'+key);
+      assert.deepEqual(Array.from(filters.children).filter(group=>!group.hidden).map(group=>group.id),[key+'ReportFilters']);
+      assert.equal(p.d.activeElement.dataset.reportPage,key);
       assert.equal(p.d.activeElement.disabled,false);
       assert.equal(p.d.activeElement.getAttribute('aria-pressed'),'true');
-      assert.equal(p.d.querySelector('#reportCenterNav [aria-pressed="true"]').dataset.reportMode,key==='analysis'?'analysis':'intra-month');
-      assert(!select.disabled);
+      assert.equal(p.d.querySelector('#reportCenterNav [aria-pressed="true"]').dataset.reportPage,key);
     }
     const rendered=[];
     p.w.renderDailyReport=()=>rendered.push('daily');
@@ -85,12 +79,11 @@ test('report center defaults to weekly and switches reports even while annual da
     }
     flush();
     assert.deepEqual(rendered,['weekly']);
-    assert.equal(select.value,'intra-month');
+    assert.equal(filters.querySelector(':scope > :not([hidden])').id,'weeklyReportFilters');
     p.w.__QC_NEXUS.user.perms={daily:{v:1}};
     p.w.showPage('report-center');flush();
-    assert.equal(select.value,'intra-month');
+    assert.equal(filters.querySelector(':scope > :not([hidden])').id,'dailyReportFilters');
     assert.deepEqual(Array.from(p.d.querySelectorAll('[data-report-page]')).filter(b=>!b.hidden).map(b=>b.dataset.reportPage),['daily']);
-    assert.deepEqual(Array.from(select.options).filter(option=>!option.disabled).map(option=>option.value),['intra-month']);
   }finally{p.dom.window.close();}
 });
 test('five colors use exact boundaries; null stays blank and true zero stays red',async()=>{
@@ -117,7 +110,7 @@ test('annual filters use only year and customer, and monthly chart remains a ful
     assert.match(p.calls.at(-1).url,/customer=a+/);assert.doesNotMatch(p.calls.at(-1).url,/month=|day=/);
     p.el('year').value='2025';p.el('year').dispatchEvent(new p.w.Event('change'));await tick();
     assert.match(p.calls.at(-1).url,/year=2025/);assert.doesNotMatch(p.calls.at(-1).url,/month=|day=/);
-    assert.equal(p.el('root').querySelector('.qc-filter > .report-type-slot #reportTypeSelect'),p.d.getElementById('reportTypeSelect'));
+    assert(p.d.getElementById('reportCenterFilters').contains(p.el('year')));
     p.el('reset').click();await tick();assert.doesNotMatch(p.calls.at(-1).url,/year=|customer=|month=|day=/);
   }finally{p.dom.window.close();}
 });

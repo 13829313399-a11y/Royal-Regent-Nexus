@@ -10,6 +10,7 @@ export interface CustomerOrderIssue {
   can_edit?: boolean
   edit_field?: string
   edit_label?: string
+  edit_value?: string
   edit_input_type?: 'text' | 'number' | 'date' | string
 }
 

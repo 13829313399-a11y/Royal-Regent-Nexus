@@ -335,70 +335,26 @@ const PAGE_TITLES = {
 };
 
 const REPORT_CENTER_PAGES = ['weekly', 'daily', 'monthly', 'analysis'];
-let lastIntraReportPage = 'weekly';
-function intraReportLandingPage() {
-  return canView(lastIntraReportPage) ? lastIntraReportPage : REPORT_CENTER_PAGES.find(page => page !== 'analysis' && canView(page));
-}
-
 function reportCenterLandingPage() {
   return REPORT_CENTER_PAGES.find(page => canView(page));
 }
 
 function syncReportCenterNav(name) {
   const nav = document.getElementById('reportCenterNav');
-  if (!nav) return;
+  const host = document.getElementById('reportCenterFilters');
+  if (!nav || !host) return;
   const visible = !!window.__QC_NEXUS?.factory && REPORT_CENTER_PAGES.includes(name);
-  nav.hidden = !visible;
+  nav.hidden = host.hidden = !visible;
   document.body.classList.toggle('qc-report-center', visible);
   if (!visible) return;
-  for (const button of nav.querySelectorAll('[data-report-mode]')) {
-    const annual = button.dataset.reportMode === 'analysis';
-    button.hidden = button.disabled = annual ? !canView('analysis') : !intraReportLandingPage();
-    button.setAttribute('aria-pressed', String(annual === (name === 'analysis')));
-  }
-}
-
-function mountReportTypeSelect(page, name) {
-  const slot = page?.querySelector('[data-report-type-slot]');
-  const select = document.getElementById('reportTypeSelect');
-  const control = document.getElementById('reportPeriodSwitch');
-  if (!slot || !select || !control) return;
-  const glass = control.querySelector('.report-period-glass');
-  // Preserve the in-flight visual position before moving the shared control.
-  const previousTransform = control._previousTransform ?? getComputedStyle(glass).transform;
-  const wasVisible = control._wasVisible ?? (glass.getBoundingClientRect().width > 0);
-  delete control._previousTransform;
-  delete control._wasVisible;
-  const previousPage = control.dataset.page;
-  if (previousPage !== name) glass.getAnimations?.().forEach(animation => animation.cancel());
-  for (const option of select.options) {
-    const allowed = option.value === 'intra-month' ? !!intraReportLandingPage() : canView(option.value);
-    option.hidden = option.disabled = !allowed;
-  }
-  const buttons = [...control.querySelectorAll('[data-report-page]')];
-  for (const button of buttons) {
+  for (const button of nav.querySelectorAll('[data-report-page]')) {
     button.hidden = button.disabled = !canView(button.dataset.reportPage);
     button.setAttribute('aria-pressed', String(button.dataset.reportPage === name));
   }
-  const visible = buttons.filter(button => !button.hidden);
-  const index = Math.max(0, visible.findIndex(button => button.dataset.reportPage === name));
-  control.style.setProperty('--report-period-count', String(visible.length || 1));
-  if (['daily', 'weekly', 'monthly'].includes(name) && window.__QC_NEXUS?.factory) {
-    if (slot.firstElementChild !== select || select.nextElementSibling !== control) slot.prepend(select, control);
-  } else {
-    if (control.parentElement !== slot) slot.append(control);
-    if (select.parentElement !== slot) slot.append(select);
-  }
-  control.hidden = name === 'analysis';
-  if (name !== 'analysis') lastIntraReportPage = name;
-  select.value = name === 'analysis' ? 'analysis' : 'intra-month';
-  control.dataset.page = name;
-  glass.style.transform = 'translateX(' + index * 100 + '%)';
-  if (wasVisible && previousPage !== name && glass.animate &&
-      !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-    glass.animate([{transform: previousTransform}, {transform: 'translateX(' + index * 100 + '%)'}],
-      {duration:300, easing:'cubic-bezier(0.2, 0.8, 0.2, 1)'});
-  }
+  // Keep each report's real controls, values and listeners across page changes.
+  const filters = document.getElementById(name + 'ReportFilters');
+  if (filters && filters.parentElement !== host) host.append(filters);
+  for (const group of host.children) group.hidden = group !== filters;
 }
 
 function changeReportPeriod(button) {
@@ -407,19 +363,14 @@ function changeReportPeriod(button) {
   showPage(button.dataset.reportPage, true);
 }
 
-function changeReportType(control) {
-  const mode = control.dataset.reportMode || control.value;
-  const nextPage = mode === 'intra-month' ? intraReportLandingPage() : mode;
-  if (!control.dataset.reportMode) control.value = currentPage === 'analysis' ? 'analysis' : 'intra-month';
-  if (nextPage !== currentPage && REPORT_CENTER_PAGES.includes(nextPage)) showPage(nextPage, control.dataset.reportMode ? 'mode' : true);
-}
-
 function showPage(name, focusReportType = false) {
   const workbook=window.QcReportWorkbook?.navigationState?.();
   if(workbook?.dirty||workbook?.busy){showToast('请先在工作簿中保存或放弃更改，再切换页面','error');return;}
   if(window.QcMonthlyTemplates?.navigationState().dirty){showToast('请先完成月报补充内容的保存或处理保存冲突','error');return;}
   if(window.QcWeeklyTemplates?.navigationState().dirty){showToast('请先完成周报补充内容的保存或处理保存冲突','error');return;}
-  if(window.QcInspectionSheet?.navigationState().dirty){if(!window.QcInspectionSheet.offerConflictRecovery?.())showToast('请先等待自动保存完成，或重试失败的内容后再切换页面','error');return;}
+  const inspection=window.QcInspectionSheet?.navigationState();
+  if(inspection?.busy){showToast('正在处理验货记录，请稍候再切换页面','error');return;}
+  if(inspection?.dirty){if(!window.QcInspectionSheet.offerConflictRecovery?.())showToast('请先等待自动保存完成，或重试失败的内容后再切换页面','error');return;}
   if (window.QcInspectionSummary?.busy) { showToast('历史导入正在保存，请稍候', 'warning'); return; }
   if (window.QcWorkflow?.navigationState().busy) { showToast('正在处理验货记录，请稍候再切换页面', 'error'); return; }
   if (name === 'report-center') name = reportCenterLandingPage() || name;
@@ -441,12 +392,6 @@ function showPage(name, focusReportType = false) {
   window.QcWeeklyTemplates?.pageChanged(name);
   window.QcMonthlyTemplates?.pageChanged(name);
   window.__QC_PAGE_CHANGED?.(name);
-  const periodControl = document.getElementById('reportPeriodSwitch');
-  const periodGlass = periodControl?.querySelector('.report-period-glass');
-  if (periodGlass && REPORT_CENTER_PAGES.includes(name)) {
-    periodControl._previousTransform = getComputedStyle(periodGlass).transform;
-    periodControl._wasVisible = periodGlass.getBoundingClientRect().width > 0;
-  }
   /* 切换 active page */
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
@@ -460,7 +405,6 @@ function showPage(name, focusReportType = false) {
   if (pg)  pg.classList.add('active');
   if (nav) nav.classList.add('active');
   syncReportCenterNav(name);
-  if (inReportCenter) mountReportTypeSelect(pg, name);
   const titleEl = document.getElementById('pageTitle');
   if (titleEl) titleEl.textContent = inReportCenter ? '报告中心' : (PAGE_TITLES[name] || name);
 
@@ -489,10 +433,7 @@ function showPage(name, focusReportType = false) {
         if (name === 'import')           _backupStats();
         if (name === 'defectlib')        renderDefectLibPage();
         if (focusReportType && inReportCenter && currentPage === name) {
-          const activeMode = document.querySelector('#reportCenterNav:not([hidden]) [data-report-mode][aria-pressed="true"]');
-          const period = document.querySelector('#reportPeriodSwitch:not([hidden]) [aria-pressed="true"]');
-          const target = activeMode && (focusReportType === 'mode' || name === 'analysis') ? activeMode : period || document.getElementById('reportTypeSelect');
-          target?.focus({ preventScroll: true });
+          document.querySelector('#reportCenterNav [aria-pressed="true"]')?.focus({ preventScroll: true });
         }
       } catch(e) { console.error('[showPage] render error:', e); }
     });
@@ -1856,7 +1797,33 @@ function setPartnerTab(tab) {
   });
 }
 
-function addPartner(type) {
+const _catalogCacheFailures = new Set();
+
+async function _saveNexusCatalog(save, list, storageKey, fallbackMessage) {
+  if (_catalogCacheFailures.has(storageKey)) {
+    showToast('请刷新后再继续保存名单', 'error');
+    return false;
+  }
+  if (typeof save !== 'function') {
+    showToast('尚未连接服务器，请刷新后重试', 'error');
+    return false;
+  }
+  const res = await save(list);
+  if (!res.ok) {
+    showToast(res.detail || fallbackMessage, 'error');
+    return false;
+  }
+  try {
+    sessionStorage.setItem(storageKey, JSON.stringify(list));
+  } catch (error) {
+    _catalogCacheFailures.add(storageKey);
+    showToast('名单已保存，请刷新后继续操作', 'error');
+    return false;
+  }
+  return true;
+}
+
+async function addPartner(type) {
   if (!canManagePartners()) { showToast('当前账号无权限执行此操作', 'error'); return; }
   const label = { supplier:'供应商', customer:'客户', processType:'加工类型' }[type] || type;
   const inp   = document.getElementById('partnerInput_' + type);
@@ -1866,8 +1833,13 @@ function addPartner(type) {
   if (known.includes(name)) { showToast(label + '「' + name + '」已在名单中', 'info'); return; }
   const list = _loadPartners().slice();
   list.push({ name, type, createdAt: nowIso() });
-  _savePartners(list);
-  if (inp) inp.value = '';
+  if (window.__QC_NEXUS) {
+    if (!await _saveNexusCatalog(window.__QC_SAVE_PARTNERS, list, STORAGE_KEYS.partners, '保存失败，请刷新后重试')) return;
+    _partners = list;
+  } else {
+    _savePartners(list);
+  }
+  if (inp?.value.trim() === name) inp.value = '';
   renderPartners(type);
   renderSupplierDatalist();
   renderCustomerDatalist();
@@ -1882,11 +1854,8 @@ async function delPartner(type, name) {
   if (!confirm('确认从名单删除' + label + '「' + name + '」？\n（不影响已有的验货记录；若历史记录里用过该名称，下拉候选中仍可能出现）')) return;
   const nextList = _loadPartners().filter(p => !(p.type === type && p.name === name));
   if (window.__QC_NEXUS) {
-    if (typeof window.__QC_SAVE_PARTNERS !== 'function') { showToast('尚未连接服务器，请刷新后重试', 'error'); return; }
-    const res = await window.__QC_SAVE_PARTNERS(nextList);
-    if (!res.ok) { showToast(res.detail || '删除失败，当前账号可能无删除权限', 'error'); return; }
+    if (!await _saveNexusCatalog(window.__QC_SAVE_PARTNERS, nextList, STORAGE_KEYS.partners, '删除失败，当前账号可能无删除权限')) return;
     _partners = nextList;
-    try { (window.__QC_NEXUS ? sessionStorage : localStorage).setItem(STORAGE_KEYS.partners, JSON.stringify(_partners)); } catch(e) {}
   } else {
     _savePartners(nextList);
   }
@@ -2967,7 +2936,7 @@ function _saveDefectLib(lib) {
 
 /* 首次启动初始化 */
 function initDefectLib() {
-  if (!_getDefectLib()) _saveDefectLib(_DEFAULT_DEFECT_LIB);
+  if (!window.__QC_NEXUS && !_getDefectLib()) _saveDefectLib(_DEFAULT_DEFECT_LIB);
 }
 
 /* 获取启用的条目 */
@@ -3031,11 +3000,22 @@ function _checkUnknownDefects(validDefects) {
 ${unknown.map(u=>`「${u}」`).join('、')}
 是否将其加入内容库？`;
   if (confirm(msg)) {
-    unknown.forEach(u => {
-      const row = validDefects.find(d=>d.desc===u);
-      addToDefectLib(u, row?.category, row?.level);
-    });
-    showToast('✓ 新描述已加入内容库', 'success');
+    if (window.__QC_NEXUS) {
+      const nextLib = [...lib];
+      for (const name of new Set(unknown)) {
+        const row = validDefects.find(d => d.desc === name);
+        nextLib.push({ name, category: row?.category || '外观/质量', defaultLevel: row?.level || 'MIN 2.5',
+                       keywords: [], enabled: true, createdAt: new Date().toISOString().slice(0,10) });
+      }
+      void _saveNexusCatalog(window.__QC_SAVE_DEFECTS, nextLib, _DEFECT_LIB_KEY, '保存失败，请刷新后重试')
+        .then(saved => { if (saved) showToast('✓ 新描述已加入内容库', 'success'); });
+    } else {
+      unknown.forEach(u => {
+        const row = validDefects.find(d=>d.desc===u);
+        addToDefectLib(u, row?.category, row?.level);
+      });
+      showToast('✓ 新描述已加入内容库', 'success');
+    }
   }
   return true; /* 无论用户选择与否，都允许保存 */
 }
@@ -3644,10 +3624,24 @@ function renderDefectLibPage() {
 }
 
 let _editingDefLibIdx = null;
+let _editingDefLibItem = null;
+let _defLibEditGeneration = 0;
+let _defLibListNeedsRefresh = false;
+
+function _refreshSavedDefectLib() {
+  if (document.getElementById('defLibModal')?.style.display === 'flex') {
+    _defLibListNeedsRefresh = true;
+  } else {
+    renderDefectLibPage();
+  }
+  refreshDefectDescDatalist();
+}
 
 function _openDefLibModal(idx) {
   if (!can('manageDefectLib')) { showToast('当前账号无权限管理不良描述库', 'error'); return; }
+  _defLibEditGeneration++;
   _editingDefLibIdx = idx ?? null;
+  _editingDefLibItem = null;
   const modal = document.getElementById('defLibModal');
   if (!modal) return;
   modal.style.display = 'flex';
@@ -3658,6 +3652,7 @@ function _openDefLibModal(idx) {
   if (idx !== undefined && idx !== null) {
     const d = lib[idx];
     if (!d) return;
+    _editingDefLibItem = d;
     if (titleEl) titleEl.textContent = `编辑：${d.name}`;
     document.getElementById('dlName').value    = d.name;
     document.getElementById('dlCat').value     = d.category || '外观/质量';
@@ -3673,12 +3668,18 @@ function _openDefLibModal(idx) {
 }
 
 function _closeDefLibModal() {
+  _defLibEditGeneration++;
   const modal = document.getElementById('defLibModal');
   if (modal) modal.style.display = 'none';
   _editingDefLibIdx = null;
+  _editingDefLibItem = null;
+  if (_defLibListNeedsRefresh) {
+    _defLibListNeedsRefresh = false;
+    renderDefectLibPage();
+  }
 }
 
-function _saveDefLibItem() {
+async function _saveDefLibItem() {
   if (!can('manageDefectLib')) { showToast('当前账号无权限管理不良描述库', 'error'); return; }
   const errEl = document.getElementById('defLibModalErr');
   const show  = msg => { if(errEl){errEl.textContent=msg;errEl.style.display='';} };
@@ -3689,27 +3690,50 @@ function _saveDefLibItem() {
   if (!name) { show('请输入描述名称'); return; }
 
   const lib = _getDefectLib() || [];
-  if (_editingDefLibIdx !== null) {
-    lib[_editingDefLibIdx] = { ...lib[_editingDefLibIdx], name, category, defaultLevel:level, keywords:kw };
+  let editIndex = _editingDefLibIdx;
+  if (editIndex !== null) {
+    const original = JSON.stringify(_editingDefLibItem);
+    if (window.__QC_NEXUS && JSON.stringify(lib[editIndex]) !== original) {
+      const matches = lib.flatMap((entry, i) => JSON.stringify(entry) === original ? [i] : []);
+      if (matches.length !== 1) { showToast('名单已更新，请刷新后重试', 'error'); return; }
+      editIndex = matches[0];
+    }
+    lib[editIndex] = { ...lib[editIndex], name, category, defaultLevel:level, keywords:kw };
   } else {
     if (lib.find(d=>d.name===name)) { show('描述名称已存在'); return; }
     lib.push({ name, category, defaultLevel:level, keywords:kw, enabled:true, createdAt:new Date().toISOString().slice(0,10) });
   }
-  _saveDefectLib(lib);
-  _closeDefLibModal();
+  if (window.__QC_NEXUS) {
+    const generation = _defLibEditGeneration;
+    const fields = ['dlName', 'dlCat', 'dlLvl', 'dlKeywords'].map(id => document.getElementById(id));
+    const inputs = fields.map(field => field?.value);
+    if (!await _saveNexusCatalog(window.__QC_SAVE_DEFECTS, lib, _DEFECT_LIB_KEY, '保存失败，请刷新后重试')) return;
+    if (generation === _defLibEditGeneration) {
+      if (editIndex !== null) {
+        _editingDefLibIdx = editIndex;
+        _editingDefLibItem = lib[editIndex];
+      }
+      if (fields.every((field, i) => field?.value === inputs[i])) _closeDefLibModal();
+    }
+  } else {
+    _saveDefectLib(lib);
+    _closeDefLibModal();
+  }
   showToast('✓ 已保存', 'success');
-  renderDefectLibPage();
-  refreshDefectDescDatalist();
+  _refreshSavedDefectLib();
 }
 
-function _toggleDefLibItem(idx) {
+async function _toggleDefLibItem(idx) {
   if (!can('manageDefectLib')) { showToast('当前账号无权限管理不良描述库', 'error'); return; }
   const lib = _getDefectLib() || [];
   if (!lib[idx]) return;
   lib[idx].enabled = !lib[idx].enabled;
-  _saveDefectLib(lib);
-  renderDefectLibPage();
-  refreshDefectDescDatalist();
+  if (window.__QC_NEXUS) {
+    if (!await _saveNexusCatalog(window.__QC_SAVE_DEFECTS, lib, _DEFECT_LIB_KEY, '保存失败，请刷新后重试')) return;
+  } else {
+    _saveDefectLib(lib);
+  }
+  _refreshSavedDefectLib();
   showToast(lib[idx].enabled ? '✓ 已启用' : '已停用', lib[idx].enabled?'success':'info');
 }
 
@@ -3720,15 +3744,11 @@ async function _deleteDefLibItem(idx) {
   if (!confirm(`确认删除不良描述「${lib[idx].name}」？\n若该词条已被历史验货引用，系统将拦截并提示改用「停用」。`)) return;
   const nextLib = lib.filter((_, i) => i !== idx);
   if (window.__QC_NEXUS) {
-    if (typeof window.__QC_SAVE_DEFECTS !== 'function') { showToast('尚未连接服务器，请刷新后重试', 'error'); return; }
-    const res = await window.__QC_SAVE_DEFECTS(nextLib);
-    if (!res.ok) { showToast(res.detail || '删除失败，如已被历史引用请改用「停用」', 'error'); return; }
-    (window.__QC_NEXUS ? sessionStorage : localStorage).setItem(_DEFECT_LIB_KEY, JSON.stringify(nextLib));
+    if (!await _saveNexusCatalog(window.__QC_SAVE_DEFECTS, nextLib, _DEFECT_LIB_KEY, '删除失败，如已被历史引用请改用「停用」')) return;
   } else {
     _saveDefectLib(nextLib);
   }
-  renderDefectLibPage();
-  refreshDefectDescDatalist();
+  _refreshSavedDefectLib();
   showToast('✓ 已删除描述', 'success');
 }
 
