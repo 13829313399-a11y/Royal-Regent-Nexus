@@ -251,7 +251,7 @@ describe('customer order center static frontend', () => {
     expect(wrapper.find('[data-testid="preview-save-alert"]').exists()).toBe(false)
   })
 
-  it.each(['factory', 'file', 'date', 'customer'].flatMap(scope => [
+  it.each(['factory', 'date', 'customer'].flatMap(scope => [
     { scope, outcome: 'success' }, { scope, outcome: 'failure' },
   ]))('discards a late save $outcome after the $scope changes', async ({ scope, outcome }) => {
     const wrapper = await mountDickieExportPreview()
@@ -283,6 +283,29 @@ describe('customer order center static frontend', () => {
     expect(wrapper.text()).not.toContain('旧批次已同步')
     expect(wrapper.text()).not.toContain('订单已确认并保存')
     expect(wrapper.text()).not.toContain('正在保存')
+  })
+
+  it.each(['save', 'export'] as const)('does not replace uploads during an active %s or discard its result', async operation => {
+    const wrapper = await mountDickieExportPreview()
+    onTestFinished(() => wrapper.unmount())
+    let fail!: (reason: Error) => void
+    const pending = new Promise((_, reject) => { fail = reject })
+    if (operation === 'save') customerOrderLedgerApiMock.importConfirmed.mockReturnValueOnce(pending)
+    else customerOrderApiMock.exportDickieBatch.mockReturnValueOnce(pending)
+    await wrapper.get(operation === 'save'
+      ? '[data-testid="order-preview"] > .view-heading .button--secondary'
+      : '[data-testid="preview-next-step"] .button').trigger('click')
+    await wrapper.setProps({ activeSection: 'import' })
+    const input = wrapper.findAll('input[type="file"]')[0]!
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['new'], 'replacement.pdf')] })
+    await input.trigger('change')
+    await wrapper.get('.upload-card').trigger('drop', { dataTransfer: { files: [new File(['new'], 'dropped.pdf')] } })
+    expect(wrapper.text()).not.toContain('replacement.pdf')
+    expect(wrapper.text()).not.toContain('dropped.pdf')
+    fail(new Error('当前请求失败，请重试'))
+    await flushPromises()
+    await wrapper.setProps({ activeSection: 'preview' })
+    expect(wrapper.get(operation === 'save' ? '[data-testid="preview-save-alert"]' : '[data-testid="preview-export-alert"]').text()).toContain('当前请求失败')
   })
 
   it('keeps a successful ledger save separate from a failed warehouse sync', async () => {
@@ -395,7 +418,7 @@ describe('customer order center static frontend', () => {
     wrapper.unmount()
   })
 
-  it.each(['factory', 'file'] as const)('discards a late export failure after the %s changes', async scope => {
+  it.each(['factory'] as const)('discards a late export failure after the %s changes', async scope => {
     const wrapper = await mountDickieExportPreview()
     let fail!: (reason: Error) => void
     customerOrderApiMock.exportDickieBatch.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
@@ -511,7 +534,7 @@ describe('customer order center static frontend', () => {
   })
 
   it('offers manual field entry and controlled release for hard blockers', () => {
-    expect(workspaceSource).toContain('人工补录 {{ issue.edit_label }}')
+    expect(workspaceSource).toContain("'已带入 · 可修改' : '可选补录'")
     expect(workspaceSource).toContain('该值会写入新排期，不修改客户原 PO')
     expect(workspaceSource).toContain('确认缺失并放行')
     expect(workspaceSource).toContain('requestedManualOverrides')
@@ -1234,7 +1257,7 @@ describe('customer order center static frontend', () => {
     expect(select.text()).toContain('SUP-NEXT · 000123 · 数量 0100')
     await select.setValue('existing-next')
     await card.get('textarea').setValue('正式 PO 已核对数量与交期')
-    await wrapper.findAll('button').find((button) => button.text().includes('确认并保存订单'))!.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text().includes('保存到订单台账'))!.trigger('click')
     await flushPromises()
     const payload = customerOrderLedgerApiMock.importConfirmed.mock.calls[0]![1] as FormData
     expect(payload.get('reconcile_line_id')).toBe('existing-next')
@@ -1324,7 +1347,7 @@ describe('customer order center static frontend', () => {
     await wrapper.findAll('button').find((b) => b.text().includes('解析并进入预览'))!.trigger('click')
     await flushPromises()
     await wrapper.setProps({ activeSection: 'preview' })
-    expect(wrapper.text()).toContain('同货号最后一条绿色行')
+    expect(wrapper.text()).toContain('不扣无关旧备料')
     const pack = wrapper.get('.manual-override-field input')
     await pack.setValue('16')
     expect(wrapper.get('.unified-table tbody tr').text()).toContain('62.5')
@@ -1551,6 +1574,27 @@ describe('customer order center static frontend', () => {
     expect(huakangExceptions.text()).not.toContain('BuzzBee')
   })
 
+  it.each([['huaxing', 'edu'], ['huakang-d', 'maxx'], ['huakang-a', 'zuru'], ['huadeng', 'casdon']])('appends mixed PO selections without losing existing files for %s/%s', async (factory, customer) => {
+    const wrapper = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: factory, factoryName: factory } })
+    await wrapper.get(`[data-testid="customer-choice-${customer}"]`).trigger('click')
+    expect(wrapper.get('[data-testid="parse-unavailable-reason"]').text()).toContain('PO')
+    const zone = wrapper.get('[data-testid="po-drop-zone"]')
+    const pdf = new File(['one'], 'first.pdf', { lastModified: 1 })
+    const excel = new File(['two'], 'second.xlsx', { lastModified: 2 })
+    await zone.trigger('drop', { dataTransfer: { files: [pdf] } })
+    await zone.trigger('drop', { dataTransfer: { files: [excel, pdf] } })
+    expect(zone.get('strong').text()).toBe('已选择 2 份 PO')
+    await zone.trigger('drop', { dataTransfer: { files: [new File(['meta'], '._first.pdf')] } })
+    expect(zone.get('strong').text()).toBe('已选择 2 份 PO')
+    expect(wrapper.get('[data-testid="parse-unavailable-reason"]').text()).toContain('排期')
+    await wrapper.get('button[aria-label="移除 PO first.pdf"]').trigger('click')
+    expect(zone.get('strong').text()).toBe('second.xlsx')
+    await zone.trigger('drop', { dataTransfer: { files: Array.from({ length: 30 }, (_, i) => new File([String(i)], `batch-${i}.pdf`)) } })
+    expect(zone.get('strong').text()).toBe('second.xlsx')
+    expect(wrapper.text()).toContain('单批最多导入30份PO')
+    wrapper.unmount()
+  })
+
   it('accepts multiple PO files and one schedule through the upload drop zones', async () => {
     const wrapper = mount(CustomerOrderCenterWorkspace, {
       props: {
@@ -1584,7 +1628,18 @@ describe('customer order center static frontend', () => {
     expect(poDropZone.get('strong').text()).toBe('已选择 2 份 PO')
     expect(poDropZone.get('strong').attributes('title')).toBe('PO-1.xls\nPO-2.xlsx')
     expect(scheduleDropZone.get('strong').text()).toBe('2026年 BUZZ BEE 生产排期表.xls.xlsx')
-    expect(wrapper.text()).toContain('也可直接拖入此区域')
+    expect(wrapper.text()).toContain('可分次添加或拖入不同格式文件')
+  })
+
+  it('keeps different PO contents even when their file metadata is identical', async () => {
+    const wrapper = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: 'huaxing', factoryName: '华兴' } })
+    onTestFinished(() => wrapper.unmount())
+    await wrapper.get('[data-testid="customer-choice-edu"]').trigger('click')
+    const zone = wrapper.get('[data-testid="po-drop-zone"]')
+    await zone.trigger('drop', { dataTransfer: { files: [new File(['one'], 'order.pdf', { lastModified: 1 })] } })
+    await zone.trigger('drop', { dataTransfer: { files: [new File(['two'], 'order.pdf', { lastModified: 1 })] } })
+    expect(zone.get('strong').text()).toBe('已选择 2 份 PO')
+    expect(wrapper.findAll('button[aria-label="移除 PO order.pdf"]')).toHaveLength(2)
   })
 
   it('ignores macOS metadata files and keeps only the real Yinhui PO', async () => {

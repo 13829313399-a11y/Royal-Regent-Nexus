@@ -14,6 +14,7 @@ class CustomerOrderIssueOut(BaseModel):
     edit_field: str = ""
     edit_label: str = ""
     edit_input_type: str = "text"
+    edit_value: str = ""
 
 
 class CustomerOrderLineOut(BaseModel):
