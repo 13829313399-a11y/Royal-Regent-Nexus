@@ -8,6 +8,7 @@ const props = defineProps<{
   disabled?: boolean
   label?: string
   shortHelp?: boolean
+  hideZoneHint?: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [string] }>()
 const query = ref(''), input = ref<HTMLInputElement>(), listId = useId()
@@ -57,7 +58,7 @@ function choose(event: Event) {
     <small v-if="category === ''" role="status">先选择物料分类，再选择对应架位或区域。</small>
     <small v-else-if="!places.length" role="status">没有可用仓位，请先在基础资料建立或分类对应原料分区。</small>
     <small v-else-if="query && !modelValue" role="alert">请选择已有仓位，不能直接填写新仓位。</small>
-    <small v-else-if="category" class="location-zone-hint">
+    <small v-else-if="category && !hideZoneHint" class="location-zone-hint">
       {{ shortHelp ? `仅限${locationCategoryLabels[category]}仓位` : `仅限${locationCategoryLabels[category]}分区 · 请选择具体架／区` }}
     </small>
   </div>

@@ -25,7 +25,7 @@ const source: PurchaseDetail = { id: 'L1', revision: 2, receipt_count: 0, prior_
 let wrapper: VueWrapper | undefined
 const body = () => new DOMWrapper(document.body)
 const button = (label: string) => body().findAll('button').find(item => item.text() === label)!
-const deliveryQuantityInput = () => body().get<HTMLInputElement>('input[name="delivery_quantity"]')
+const openPrice = () => button('补充本次入库单价').trigger('click')
 async function router() {
   const instance = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }] })
   await instance.push('/'); await instance.isReady(); return instance
@@ -35,19 +35,32 @@ afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHT
 async function open(receiptSource = source) { wrapper = mount(Dialog, { props: { source: receiptSource }, attachTo: document.body, global: { plugins: [await router(), createPinia()] } }); await flushPromises() }
 async function fill() {
   await body().get('[aria-label="送货依据编号"]').setValue('DN-001')
-  await deliveryQuantityInput().setValue('1000')
   await body().get('[aria-label="入库物料分类"]').setValue('FABRIC')
   await body().get('[aria-label="第1项实点数量"]').setValue('0.1')
   await body().get('[aria-label="第1项仓位"]').setValue('一仓／A01')
   await body().get('[aria-label="第1项缸号"]').setValue('0001')
 }
 describe('fabric actual receiving', () => {
+  it.each([['北岸客户', '北岸客户'], ['', '未注明客户']])('shows the purchase customer %s without submitting a warehouse override', async (name, label) => {
+    await open({ ...source, facts: { ...source.facts, customer_name: name } }); await fill()
+    expect(body().get('.fabric-intake-readonly').text()).toContain(label)
+    expect(body().find('.fabric-customer-field input').exists()).toBe(false)
+    api.receive.mockResolvedValue({ id: 'customer-clear' })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(api.receive.mock.calls[0]![1]).not.toHaveProperty('customer_name')
+  })
   it('copies the zero procurement price as CNY only on request and preserves entered prices', async () => {
     await open()
     const price = body().get<HTMLInputElement>('[aria-label="入库单价"]')
     const currency = body().get<HTMLSelectElement>('[aria-label="入库币种"]')
     expect(price.element.value).toBe('')
-    expect(body().get('.receipt-price-reference').text()).toContain('0 元／码')
+    expect(body().get('.receipt-price-status').text()).toContain('0 元／码')
+    expect(price.isVisible()).toBe(false)
+    await openPrice()
+    expect(price.isVisible()).toBe(true)
+    await button('收起本次入库单价').trigger('click')
+    expect(price.isVisible()).toBe(false)
+    await openPrice()
     await currency.setValue('HKD')
     await button('带入人民币参考价').trigger('click')
     expect(price.element.value).toBe('0')
@@ -55,19 +68,26 @@ describe('fabric actual receiving', () => {
     await price.setValue('8.5')
     expect(button('带入人民币参考价').attributes('disabled')).toBeDefined()
     expect(price.element.value).toBe('8.5')
+    expect(button('收起本次入库单价').attributes('disabled')).toBeDefined()
   })
   it('shows a missing price without suggesting a zero receipt price', async () => {
     await open({ ...source, facts: { ...source.facts, unit_price: null } })
-    expect(body().get('.receipt-price-reference').text()).toContain('待补价')
+    expect(body().get('.receipt-price-status').text()).toContain('待补价')
     expect(button('带入人民币参考价')).toBeUndefined()
     expect(body().get<HTMLInputElement>('[aria-label="入库单价"]').element.value).toBe('')
   })
-  it.each([['8.5000000', '8.5'], ['8.5000001', '']])('copies %s only when its exact value fits the receipt price', async (reference, expected) => {
+  it.each([
+    ['8.5000000', '8.5'], ['8.5000001', ''], ['8.800000000000001', '8.8'],
+    ['8.799999999999999', '8.8'], ['12345.678000000002', '12345.678'], ['0.0000001', ''],
+    ['123456789012.1234560000000001', ''],
+  ])('copies %s only when its exact value fits the receipt price', async (reference, expected) => {
     await open({ ...source, facts: { ...source.facts, unit_price: reference } })
+    await openPrice()
     const copy = button('带入人民币参考价')
     if (expected) await copy.trigger('click')
     else expect(copy).toBeUndefined()
     expect(body().get<HTMLInputElement>('[aria-label="入库单价"]').element.value).toBe(expected)
+    if (expected === '8.8') expect(body().get('.receipt-price-status').text()).toContain('8.8 元／码')
   })
   it.each([
     [' PＣＳ ', undefined, 'ACCESSORY'], ['米', undefined, 'FABRIC'], ['卷', undefined, 'ACCESSORY'],
@@ -78,21 +98,23 @@ describe('fabric actual receiving', () => {
     expect(body().get<HTMLSelectElement>('[aria-label="入库物料分类"]').element.value).toBe(expected)
     expect(api.receive).not.toHaveBeenCalled()
   })
-  it('blocks split totals above the delivery quantity even with an overage reason', async () => {
+  it('keeps the required field order and automatically submits the exact split counts', async () => {
     await open(); await fill()
-    await deliveryQuantityInput().setValue('0.3')
+    const cells = body().get('tbody tr').findAll('td')
+    expect(cells.slice(1, 4).map(cell => cell.get('input').attributes('aria-label'))).toEqual([
+      '第1项实点数量', '第1项缸号', '第1项仓位',
+    ])
+    expect(body().find('input[name="delivery_quantity"]').exists()).toBe(false)
     await button('＋ 增加明细').trigger('click')
     await body().get('[aria-label="第2项实点数量"]').setValue('0.200001')
     await body().get('[aria-label="第2项仓位"]').setValue('一仓／A02')
     await body().get('[aria-label="第2项缸号"]').setValue('0001')
-    expect(body().text()).toContain('实点合计超过送货单数量')
-    expect(button('保存并入库').attributes('disabled')).toBeDefined()
-    expect(api.receive).not.toHaveBeenCalled()
-    await body().get('[aria-label="第2项实点数量"]').setValue('0.2')
     expect(button('保存并入库').attributes('disabled')).toBeUndefined()
     api.receive.mockResolvedValue({ id: 'split' })
     await button('保存并入库').trigger('click'); await flushPromises()
-    expect(api.receive.mock.calls[0]![1]).toEqual(expect.objectContaining({ delivery_quantity: '0.3', batches: expect.arrayContaining([expect.objectContaining({ quantity: '0.2' })]) }))
+    expect(api.receive.mock.calls[0]![1]).toMatchObject({ delivery_quantity: '0.300001', batches: [
+      { quantity: '0.1', counted_quantity: '0.1' }, { quantity: '0.200001', counted_quantity: '0.200001' },
+    ] })
   })
   it('calculates amounts exactly with whole-receipt rounding, without floating-point or missing-price zeroes', () => {
     expect(receiptAmount('0.125', '0.04')).toBe('0.01')
@@ -106,6 +128,7 @@ describe('fabric actual receiving', () => {
   it('adds optional price and currency, previews amount and submits frozen receipt evidence', async () => {
     await open(); await fill()
     expect(body().get<HTMLSelectElement>('[aria-label="入库币种"]').element.value).toBe('CNY')
+    await openPrice()
     await body().get('[aria-label="入库单价"]').setValue('0.05')
     expect(button('保存并入库').attributes('disabled')).toBeUndefined()
     expect(body().get('.receipt-price-amount').text()).toContain('0.01 CNY')
@@ -132,7 +155,8 @@ describe('fabric actual receiving', () => {
     expect(body().find('[aria-label="此前实收基数"]').exists()).toBe(false)
     expect(body().find('[aria-label="此前没收过"]').exists()).toBe(false)
     expect(body().find('[aria-label="确认实际入库"]').exists()).toBe(false)
-    expect(body().get<HTMLDetailsElement>('.fabric-receipt-more').element.open).toBe(false)
+    expect(body().get('[aria-label="收料备注"]').isVisible()).toBe(true)
+    expect(body().get('[aria-label="送货单日期"]').isVisible()).toBe(true)
     const confirm = vi.spyOn(window, 'confirm')
     await button('返回待收料').trigger('click')
     expect(confirm).not.toHaveBeenCalled(); expect(wrapper!.emitted('close')).toHaveLength(1)
@@ -140,7 +164,6 @@ describe('fabric actual receiving', () => {
   it('requires manual category, every location and dye lot for fabric, with no first-receipt question', async () => {
     await open()
     await body().get('[aria-label="送货依据编号"]').setValue('DN-001')
-  await deliveryQuantityInput().setValue('1000')
     await body().get('[aria-label="第1项实点数量"]').setValue('29')
     await body().get('[aria-label="第1项仓位"]').setValue('一仓／A01')
     expect(button('保存并入库').attributes('disabled')).toBeDefined()
@@ -243,7 +266,7 @@ describe('fabric actual receiving', () => {
     await body().get('[aria-label="第2项仓位"]').setValue('一仓／A02')
     await body().get('[aria-label="第2项缸号"]').setValue('0002')
     await body().get('[aria-label="第1项卷号"]').setValue('00001')
-    expect(body().get('[aria-label="本次数量汇总"]').text()).toContain('净入库合计0.3 码')
+    expect(body().get('[aria-label="本次数量汇总"]').text()).toContain('净入库合计 0.3 码')
     api.receive.mockResolvedValue({ id: 'R1', quantity: '0.3', unit: '码', stock_posted: true })
     await button('保存并入库').trigger('click'); await flushPromises()
     expect(api.receive).toHaveBeenCalledWith('L1', expect.objectContaining({ expected_source_revision: 2, expected_receipt_count: 0, confirmed: true,
@@ -307,7 +330,7 @@ describe('fabric actual receiving', () => {
     } as Record<string, object[]>)[kind] ?? [] }))
     wrapper = mount(Workspace, { props: { mode: 'pending' }, attachTo: document.body, global: { plugins: [await router(), createPinia()] } })
     await flushPromises()
-    expect(wrapper.get('.fabric-receiving-actions').findAll('button')).toHaveLength(0)
+    expect(wrapper.get('.fabric-receiving-actions').findAll('button').map(item => item.text())).toEqual(['无单手动入库'])
     await button('按采购明细').trigger('click'); await flushPromises()
     await wrapper.get('tbody').findAll('button').find(item => item.text() === '登记入库')!.trigger('click'); await flushPromises()
     if (mode === 'ORDER') {
@@ -338,6 +361,32 @@ describe('fabric actual receiving', () => {
       expect(api.receive).not.toHaveBeenCalled()
     }
   })
+  it('opens pending-purchase manual receiving directly from the grouped toolbar even with no purchase rows', async () => {
+    sourceApi.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [], can_receive: false, can_receive_pending_purchase: true })
+    masterApi.list.mockImplementation(async (kind: string) => ({ items: ({
+      MATERIAL: [{ id: 'M1', code: '001', name: '白色布', revision: 3, data: { category: 'FABRIC', unit: '码' } }],
+      SUPPLIER: [{ id: 'S1', code: 'SUP1', name: '供应商', revision: 4, data: {} }],
+      LOCATION: [{ id: 'A01', code: 'A01', data: { warehouse: '一仓', category: 'FABRIC' } }],
+    } as Record<string, object[]>)[kind] ?? [] }))
+    wrapper = mount(Workspace, { props: { mode: 'pending' }, attachTo: document.body, global: { plugins: [await router(), createPinia()] } })
+    await flushPromises()
+    await button('无单手动入库').trigger('click'); await flushPromises()
+    expect(body().get('[aria-label="入库单价"]').isVisible()).toBe(true)
+    expect(button('补充本次入库单价')).toBeUndefined()
+    await body().get('[aria-label="选择入库物料"]').setValue('M1')
+    await body().get('[aria-label="选择入库供应商"]').setValue('S1')
+    await fill()
+    await body().get('[aria-label="采购待核对原因"]').setValue('紧急到货暂无采购单')
+    api.receiveManual.mockResolvedValueOnce({ id: 'FM-DIRECT', quantity: '0.1', unit: '码', purchase_status: 'PENDING' })
+    await button('保存并入库').trigger('click'); await flushPromises()
+    expect(api.receiveManual).toHaveBeenCalledWith(expect.objectContaining({
+      material_id: 'M1', supplier_id: 'S1', procurement_pending_reason: '紧急到货暂无采购单',
+    }))
+    expect(wrapper!.text()).toContain('FM-DIRECT')
+    sourceApi.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [], can_receive: true, can_receive_pending_purchase: false })
+    await wrapper!.get('form').trigger('submit'); await flushPromises()
+    expect(wrapper!.get('.fabric-receiving-actions').findAll('button')).toHaveLength(0)
+  })
   it('loads posted receipt/stock views and clears protected records on a denied query', async () => {
     api.stock.mockResolvedValue({ total: 1, items: [{ id: 'B1', receipt_id: 'R1', movement_id: 'M1', facts: source.facts, quantity: '0.3', unit: '码', material_category: 'FABRIC', location_id: 'A01', location: '一仓／A01', dye_lot: '', roll_no: '', receipt_date: '2026-09-16', accounting_month: '2026-09', delivery_reference: 'DN1' }] })
     wrapper = mount(Records, { props: { mode: 'stock' }, global: { plugins: [await router(), createPinia()] } }); await flushPromises()
@@ -354,44 +403,49 @@ describe('fabric actual receiving', () => {
 
 
 describe('purchase receipt v2 differences', () => {
-  it('calculates accepted quantity and keeps shortage and returned quantities separate', async () => {
+  it('shows default zero anomalies and updates the return summary as they change', async () => {
+    await open(); await fill()
+    for (const label of ['破损数量', '拒收数量', '其他不可用']) {
+      const field = body().get<HTMLInputElement>('[aria-label="第1项' + label + '"]')
+      expect(field.isVisible()).toBe(true)
+      expect(field.element.value).toBe('0')
+    }
+    expect(button('记录破损 / 拒收')).toBeUndefined()
+    expect(body().get('[aria-label="本次数量汇总"]').text()).not.toContain('当场退供应商')
+    await body().get('[aria-label="第1项拒收数量"]').setValue('0.05')
+    expect(body().get('[aria-label="本次数量汇总"]').text()).toContain('当场退供应商 0.05 码')
+  })
+  it('calculates net quantity separately from actual counted and returned quantities', async () => {
     await open({ ...source, warehouse_outstanding_quantity: '1000' }); await fill()
     await body().get('[aria-label="第1项实点数量"]').setValue('980')
     await body().get('[aria-label="第1项拒收数量"]').setValue('20')
     expect(body().get('[aria-label="第1项入库数量"]').text()).toBe('960')
     const summary = body().get('[aria-label="本次数量汇总"]')
-    expect(summary.text()).toContain('实点合计980 码净入库合计960 码短少20 码')
-    expect(summary.text()).toContain('破损合计0 码拒收合计20 码其他不可用合计0 码退供应商合计20 码')
+    expect(summary.text()).toContain('实点合计 980 码 · 净入库合计 960 码')
+    expect(summary.text()).toContain('当场退供应商 20 码（破损 0 / 拒收 20 / 其他 0）')
     api.receive.mockResolvedValue({ id: 'V2', quantity: '960', stock_posted: true })
     await button('保存并入库').trigger('click'); await flushPromises()
     expect(api.receive).toHaveBeenCalledWith('L1', expect.objectContaining({
-      expected_source_revision: 2, expected_receipt_count: 0, delivery_quantity: '1000',
+      expected_source_revision: 2, expected_receipt_count: 0, delivery_quantity: '980',
       batches: [expect.objectContaining({ quantity: '960', counted_quantity: '980', damaged_quantity: '0', rejected_quantity: '20', other_unusable_quantity: '0' })],
     }))
   })
-  it('copies the exact counted total on demand and keeps it separate from later counts and net stock', async () => {
+  it('recomputes the exact delivery total at save after editing a split', async () => {
     await open(); await fill()
-    await deliveryQuantityInput().setValue('')
     await body().get('[aria-label="第1项实点数量"]').setValue('0')
-    expect(button('与实点一致').attributes('disabled')).toBeDefined()
+    expect(button('保存并入库').attributes('disabled')).toBeDefined()
     await body().get('[aria-label="第1项实点数量"]').setValue('10.125')
     await body().get('[aria-label="第1项拒收数量"]').setValue('0.125')
     await button('＋ 增加明细').trigger('click')
-    expect(button('与实点一致').attributes('disabled')).toBeDefined()
+    expect(button('保存并入库').attributes('disabled')).toBeDefined()
     await body().get('[aria-label="第2项实点数量"]').setValue('5.375')
     await body().get('[aria-label="第2项仓位"]').setValue('一仓／A02')
     await body().get('[aria-label="第2项缸号"]').setValue('0002')
-    expect(deliveryQuantityInput().element.value).toBe('')
-    expect(button('保存并入库').attributes('disabled')).toBeDefined()
-    await button('与实点一致').trigger('click')
-    expect(deliveryQuantityInput().element.value).toBe('15.5')
-    expect(api.receive).not.toHaveBeenCalled()
     await body().get('[aria-label="第2项实点数量"]').setValue('5.25')
-    expect(deliveryQuantityInput().element.value).toBe('15.5')
-    expect(body().get('[aria-label="本次数量汇总"]').text()).toContain('净入库合计15.25 码短少0.125 码')
+    expect(body().get('[aria-label="本次数量汇总"]').text()).toContain('实点合计 15.375 码 · 净入库合计 15.25 码')
     api.receive.mockResolvedValue({ id: 'split-counted' })
     await button('保存并入库').trigger('click'); await flushPromises()
-    expect(api.receive).toHaveBeenCalledWith('L1', expect.objectContaining({ delivery_quantity: '15.5', batches: [
+    expect(api.receive).toHaveBeenCalledWith('L1', expect.objectContaining({ delivery_quantity: '15.375', batches: [
       expect.objectContaining({ counted_quantity: '10.125', rejected_quantity: '0.125', quantity: '10' }),
       expect.objectContaining({ counted_quantity: '5.25', quantity: '5.25' }),
     ] }))
@@ -405,21 +459,13 @@ describe('purchase receipt v2 differences', () => {
     expect(button('保存并入库').attributes('disabled')).toBeDefined()
     await body().get('form').trigger('submit'); expect(api.receive).not.toHaveBeenCalled()
   })
-  it('uses counted for the delivery limit even when accepted is below it', async () => {
-    await open(); await fill()
-    await deliveryQuantityInput().setValue('10')
-    await body().get('[aria-label="第1项实点数量"]').setValue('11')
-    await body().get('[aria-label="第1项拒收数量"]').setValue('10')
-    expect(body().get('[aria-label="第1项入库数量"]').text()).toBe('1')
-    expect(button('保存并入库').attributes('disabled')).toBeDefined()
-    expect(body().text()).toContain('实点合计超过送货单数量')
-  })
   it('accepts zero stock with separate damage and other evidence and zero price amount', async () => {
     await open(); await fill()
     await body().get('[aria-label="第1项实点数量"]').setValue('10')
     await body().get('[aria-label="第1项破损数量"]').setValue('2')
     await body().get('[aria-label="第1项拒收数量"]').setValue('5')
     await body().get('[aria-label="第1项其他不可用"]').setValue('3')
+    await openPrice()
     await body().get('[aria-label="入库单价"]').setValue('5')
     expect(body().text()).toContain('本次全部不可用，只登记差异，不增加库存')
     expect(body().get('.receipt-price-amount').text()).toContain('0.00 CNY')

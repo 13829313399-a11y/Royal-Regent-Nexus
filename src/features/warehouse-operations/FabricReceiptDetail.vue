@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { fabricCustomerLabel } from './fabricDisplay'
 import { computed, shallowRef, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { ArrowUpRight, Boxes, Check, CircleAlert, ClipboardList, RotateCcw } from '@lucide/vue'
@@ -9,9 +10,12 @@ import { getApiErrorMessage } from '@/lib/http'
 import { quantityText, receiptQuantity } from './receiptQuantities'
 import { purchasePriceText } from './purchasePrice'
 import WarehouseDetailDialog from '@/features/warehouse-foundation/WarehouseDetailDialog.vue'
+import FabricReceiptMetadataDialog from './FabricReceiptMetadataDialog.vue'
+import FabricReceiptMetadataHistory from './FabricReceiptMetadataHistory.vue'
 
-const props = defineProps<{ record: FabricReceipt }>()
-const emit = defineEmits<{ close: [] }>()
+const props = defineProps<{ record: FabricReceipt; canCorrect?: boolean }>()
+const emit = defineEmits<{ close: []; metadataSaved: [] }>()
+const editingMetadata = ref(false)
 
 const isFabric = computed(() => props.record.material_category === 'FABRIC')
 const isHandover = computed(() => props.record.receipt_origin === 'HANDOVER' || !!props.record.handover_document_id)
@@ -19,7 +23,7 @@ const handover = shallowRef<HandoverReceiptDetail>()
 const handoverLoading = ref(false)
 const handoverError = ref('')
 const detailAttempt = ref(0)
-watch([() => isHandover.value ? props.record.id : undefined, detailAttempt], async ([id], _, onCleanup) => {
+watch([() => isHandover.value ? props.record.id : undefined, detailAttempt, () => props.record.metadata_history?.[0]?.id], async ([id], _, onCleanup) => {
   handover.value = undefined
   handoverError.value = ''
   handoverLoading.value = !!id
@@ -44,6 +48,12 @@ const allReversed = computed(() => handover.value
   ? batches.value.length > 0 && correctedBatches.value.length === batches.value.length
   : !!props.record.reversed)
 const partlyReversed = computed(() => correctedBatches.value.length > 0 && !allReversed.value)
+const canEditMetadata = computed(() => props.canCorrect
+  && !allReversed.value && (!isHandover.value || !!handover.value))
+function metadataSaved() {
+  editingMetadata.value = false
+  emit('metadataSaved')
+}
 const originalQuantity = computed(() => handover.value?.original_quantity ?? props.record.quantity)
 const shownQuantity = computed(() => partlyReversed.value ? handover.value?.effective_quantity : originalQuantity.value)
 const zeroReceipt = computed(() => props.record.stock_posted === false && receiptQuantity(props.record.quantity) === 0n)
@@ -142,6 +152,7 @@ function displayedQuantity(value?: string | null) {
       </dl>
     </section>
 
+    <FabricReceiptMetadataHistory v-if="record.metadata_history?.length" :events="record.metadata_history" />
     <div class="receipt-detail-grid">
       <section v-if="batches.length" class="fabric-detail-section receipt-detail-card">
         <div class="receipt-detail-section-title">
@@ -172,6 +183,7 @@ function displayedQuantity(value?: string | null) {
               <td v-if="isFabric">{{ batch.dye_lot || '—' }}<small>卷号 {{ batch.roll_no || '—' }}</small></td>
               <td class="numeric">
                 <strong>{{ displayedQuantity(batch.quantity) }}</strong> {{ record.unit }}
+                <small v-if="batch.customer_name !== undefined && batch.customer_name !== (record.customer_name || '')">客户 {{ fabricCustomerLabel(batch.customer_name) }}</small>
                 <small v-if="batch.reversal">已冲销</small>
               </td>
               <td><span class="receipt-detail-quality">待检</span></td>
@@ -192,6 +204,7 @@ function displayedQuantity(value?: string | null) {
           <div class="receipt-detail-supplier"><dt>供应商</dt><dd>{{ record.facts.supplier || '—' }}</dd></div>
           <div v-if="record.facts.order_no"><dt>采购单号</dt><dd>{{ record.facts.order_no }}</dd></div>
           <div><dt>送货依据</dt><dd>{{ record.delivery_reference || '—' }}</dd></div>
+          <div><dt>收料客户</dt><dd>{{ fabricCustomerLabel(record.customer_name) }}</dd></div>
           <div v-if="record.purchase_status">
             <dt>采购归属</dt>
             <dd><span v-if="record.purchase_status === 'PENDING'" class="receipt-detail-quality">采购待核对</span><template v-else>已补关联采购</template></dd>
@@ -290,6 +303,7 @@ function displayedQuantity(value?: string | null) {
     </details>
 
     <template #actions>
+      <Button v-if="canEditMetadata" type="button" variant="outline" @click="editingMetadata = true">{{ record.subcontract_order_id ? '更正客户名称' : '更正单号 / 缸卷号 / 客户' }}</Button>
       <Button v-if="record.handover_document_id" as-child variant="soft">
         <RouterLink :to="{ path: '/modules/pmc-warehouse/material-handover', query: { factory: 'huakang-c', tab: 'documents', document: record.handover_document_id } }">
           查看原送货单<ArrowUpRight :size="15" aria-hidden="true" />
@@ -302,6 +316,8 @@ function displayedQuantity(value?: string | null) {
       </Button>
     </template>
   </WarehouseDetailDialog>
+  <FabricReceiptMetadataDialog v-if="editingMetadata && canEditMetadata" :target="{ receipt_id: record.id }"
+    @close="editingMetadata = false" @saved="metadataSaved" />
 </template>
 
 <style scoped>

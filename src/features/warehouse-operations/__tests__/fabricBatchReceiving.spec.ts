@@ -37,13 +37,24 @@ async function openDialog(sources = [source('L1'), source('L2', '个', 'ACCESSOR
 async function fill() {
   await body().get('[aria-label="批量送货依据编号"]').setValue('DN-ALL')
   for (const index of [1, 2]) {
-    await body().get(`[aria-label="第${index}项本单到货量"]`).setValue('1000')
-    await body().get(`[aria-label="物料${index}明细1实收数量"]`).setValue('0.125')
+    await body().get(`[aria-label="物料${index}明细1实点数量"]`).setValue('0.125')
     await body().get(`[aria-label="物料${index}明细1仓位"]`).setValue(`一仓／A0${index}`)
   }
   await body().get('[aria-label="物料1明细1缸号"]').setValue('0001')
 }
 describe('carton-style fabric selection and batch receiving', () => {
+  it('shows each purchase customer and leaves ownership to the backend', async () => {
+    const first = source('L1'), second = source('L2', '个', 'ACCESSORY')
+    first.facts.customer_name = '甲客户'; second.facts.customer_name = '乙客户'
+    await openDialog([first, second]); await fill()
+    const customers = body().findAll('.fabric-intake-readonly')
+    expect(customers.map(field => field.text())).toEqual(['客户名称 · 甲客户', '客户名称 · 乙客户'])
+    expect(body().find('.fabric-customer-field input').exists()).toBe(false)
+    api.receiveBatch.mockResolvedValue({ receipts: [] })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(api.receiveBatch.mock.calls[0]![0].items[0]).not.toHaveProperty('customer_name')
+    expect(api.receiveBatch.mock.calls[0]![0].items[1]).not.toHaveProperty('customer_name')
+  })
   it('suggests per source, preserves confirmed categories and closes untouched suggestions', async () => {
     const inputs = [source('L1'), source('L2', 'Pcs'), source('L3', '公斤'), source('L4', '码', 'ACCESSORY')]
     inputs.slice(0, 3).forEach(item => { item.material_category = null })
@@ -57,18 +68,35 @@ describe('carton-style fabric selection and batch receiving', () => {
     expect(wrapper!.emitted('close')).toHaveLength(1)
     expect(api.receiveBatch).not.toHaveBeenCalled()
   })
-  it('blocks the entire batch when one delivery line exceeds its physical limit', async () => {
+  it('shares the table order and posts per-item counted, damages and zero-stock evidence', async () => {
     await openDialog(); await fill()
-    await body().get('[aria-label="第2项本单到货量"]').setValue('0.124999')
+    const tables = body().findAll('table')
+    const orderedFields = tables[0]!.get('tbody tr').findAll('td').slice(1, 4)
+    expect(orderedFields.map(cell => cell.get('input').attributes('aria-label'))).toEqual([
+      '物料1明细1实点数量', '物料1明细1缸号', '物料1明细1仓位',
+    ])
+    expect(body().get<HTMLInputElement>('[aria-label="物料2明细1拒收数量"]').element.value).toBe('0')
+    expect(body().get('[aria-label="第1项入库单价"]').isVisible()).toBe(false)
+    expect(body().get('[aria-label="批量送货单日期"]').isVisible()).toBe(true)
+    await body().get('[aria-label="物料2明细1拒收数量"]').setValue('0.126')
     expect(button('保存全部并入库').attributes('disabled')).toBeDefined()
     expect(api.receiveBatch).not.toHaveBeenCalled()
-    await body().get('[aria-label="第2项本单到货量"]').setValue('0.125')
-    expect(button('保存全部并入库').attributes('disabled')).toBeUndefined()
+    await body().get('[aria-label="物料2明细1拒收数量"]').setValue('0.125')
+    await body().get('[aria-label="物料1明细1破损数量"]').setValue('0.02')
+    expect(body().get('[aria-label="物料1明细1入库数量"]').text()).toBe('0.105')
+    expect(body().get('[aria-label="物料2明细1入库数量"]').text()).toBe('0')
+    expect(body().text()).toContain('本项全部不可用，只登记差异')
+    api.receiveBatch.mockResolvedValue({ receipts: [] })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(api.receiveBatch.mock.calls[0]![0].items).toMatchObject([
+      { delivery_quantity: '0.125', batches: [{ quantity: '0.105', damaged_quantity: '0.02' }] },
+      { delivery_quantity: '0.125', batches: [{ quantity: '0', rejected_quantity: '0.125' }] },
+    ])
   })
   it('blocks a repeated known roll in one item without requiring roll numbers', async () => {
     await openDialog(); await fill()
     await button('＋ 增加明细').trigger('click')
-    await body().get('[aria-label="物料1明细2实收数量"]').setValue('0.125')
+    await body().get('[aria-label="物料1明细2实点数量"]').setValue('0.125')
     await body().get('[aria-label="物料1明细2仓位"]').setValue('一仓／A01')
     await body().get('[aria-label="物料1明细2缸号"]').setValue('0001')
     expect(button('保存全部并入库').attributes('disabled')).toBeUndefined()
@@ -83,6 +111,9 @@ describe('carton-style fabric selection and batch receiving', () => {
     await openDialog([first, source('L2', '个', 'ACCESSORY')]); await fill()
     expect(body().get<HTMLSelectElement>('[aria-label="第1项入库币种"]').element.value).toBe('CNY')
     expect(body().get<HTMLSelectElement>('[aria-label="第2项入库币种"]').element.value).toBe('CNY')
+    const priceToggles = () => body().findAll('button').filter(item => item.text() === '补充本次入库单价')
+    await priceToggles()[0]!.trigger('click')
+    await priceToggles()[0]!.trigger('click')
     await button('带入人民币参考价').trigger('click')
     expect(body().get<HTMLInputElement>('[aria-label="第2项入库单价"]').element.value).toBe('')
     await body().get('[aria-label="第2项入库单价"]').setValue('10')
@@ -184,7 +215,7 @@ describe('carton-style fabric selection and batch receiving', () => {
   })
   it('never fills actual quantities from chase; requires each bin and fabric dye, and posts unlike units separately', async () => {
     await openDialog()
-    expect(body().get<HTMLInputElement>('[aria-label="物料1明细1实收数量"]').element.value).toBe('')
+    expect(body().get<HTMLInputElement>('[aria-label="物料1明细1实点数量"]').element.value).toBe('')
     expect(body().find('[aria-label="物料2明细1缸号"]').exists()).toBe(false)
     await fill()
     await body().get('[aria-label="物料1明细1缸号"]').setValue('')
@@ -196,15 +227,15 @@ describe('carton-style fabric selection and batch receiving', () => {
     api.receiveBatch.mockResolvedValue({ request_id: 'R', receipts: [{ id: 'R1' }, { id: 'R2' }] })
     await body().get('form').trigger('submit'); await flushPromises()
     expect(api.receiveBatch).toHaveBeenCalledWith(expect.objectContaining({ delivery_reference: 'DN-ALL', confirmed: true, items: [
-      expect.objectContaining({ source_line_id: 'L1', material_category: 'FABRIC', batches: [{ quantity: '0.125', location_id: 'A01', location: '一仓／A01', dye_lot: '0001', roll_no: '' }] }),
-      expect.objectContaining({ source_line_id: 'L2', material_category: 'ACCESSORY', batches: [{ quantity: '0.125', location_id: 'A02', location: '一仓／A02', dye_lot: '', roll_no: '' }] }),
+      expect.objectContaining({ source_line_id: 'L1', material_category: 'FABRIC', delivery_quantity: '0.125', batches: [expect.objectContaining({ quantity: '0.125', location_id: 'A01', location: '一仓／A01', dye_lot: '0001', roll_no: '' })] }),
+      expect.objectContaining({ source_line_id: 'L2', material_category: 'ACCESSORY', delivery_quantity: '0.125', batches: [expect.objectContaining({ quantity: '0.125', location_id: 'A02', location: '一仓／A02', dye_lot: '', roll_no: '' })] }),
     ] }))
     expect(wrapper!.emitted('saved')).toHaveLength(1)
   })
   it('requires an explanation only for known per-item overage, and leaves unknown chase receivable', async () => {
     await openDialog(); await fill()
-    await body().get('[aria-label="物料1明细1实收数量"]').setValue('6')
-    await body().get('[aria-label="物料2明细1实收数量"]').setValue('600')
+    await body().get('[aria-label="物料1明细1实点数量"]').setValue('6')
+    await body().get('[aria-label="物料2明细1实点数量"]').setValue('600')
     expect(body().find('[aria-label="第2项超收说明"]').exists()).toBe(false)
     expect(button('保存全部并入库').attributes('disabled')).toBeDefined()
     await body().get('[aria-label="第1项超收说明"]').setValue('供应商多送1码')
@@ -226,6 +257,6 @@ describe('carton-style fabric selection and batch receiving', () => {
     api.receiveBatch.mockRejectedValueOnce({ isAxiosError: true, response: { status: 422, data: { detail: '仓位资料已停用' } } })
     await body().get('form').trigger('submit'); await flushPromises()
     expect(body().find('fieldset[disabled]').exists()).toBe(false)
-    expect(body().get<HTMLInputElement>('[aria-label="物料1明细1实收数量"]').element.value).toBe('0.125')
+    expect(body().get<HTMLInputElement>('[aria-label="物料1明细1实点数量"]').element.value).toBe('0.125')
   })
 })

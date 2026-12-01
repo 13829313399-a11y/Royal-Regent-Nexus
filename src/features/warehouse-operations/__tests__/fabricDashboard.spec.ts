@@ -3,9 +3,8 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { reactive } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import Dashboard from '../FabricDashboard.vue'
-import type { WarehouseDocument } from '@/api/warehouseOperations'
 
-const api = vi.hoisted(() => ({ lines: vi.fn(), pendingDeliveries: vi.fn(), workspace: vi.fn() }))
+const api = vi.hoisted(() => ({ lines: vi.fn(), pendingDeliveries: vi.fn(), pendingRequests: vi.fn() }))
 vi.mock('@/api/fabricProcurement', () => ({ fabricProcurementApi: api }))
 vi.mock('@/api/materialHandover', () => ({ handoverApi: () => api }))
 vi.mock('@/api/warehouseOperations', () => ({ warehouseOperationsApi: api }))
@@ -13,15 +12,11 @@ const auth = reactive({ currentUser: { id: 'staff' }, authorizationVersion: 1 })
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
 const procurement = () => ({ summary: { outstanding: 75, overdue: 12, due_today: 3, awaiting_date: 6 }, items: [{ id: 'L1', facts: { order_no: 'PO-01', supplier: '供应商甲', material_name: '测试布料', unit: '码' }, tracking: { overdue: true }, overdue_days: 2, warehouse_outstanding_quantity: null }] })
 const delivery = () => ({ total: 8, items: [{ id: 'D1', data: { source_no: 'DN-01', counterparty: '供应商甲', document_date: '2026-10-12' }, pending_line_count: 2, processing_status: 'PARTIAL', first_item_name: '布料甲' }], stock_totals: [{ quantity: '0.3', unit: '米' }, { quantity: '15.75', unit: '码' }], limit: 4, offset: 0 })
-const request: WarehouseDocument = {
-  id: 'CUT-1', sequence: 1, kind: 'REQUEST', business_date: '2026-10-12', occurred_at: '', actor_name: '仓管',
-  issued_quantity: '1.25',
-  data: { source_no: 'CUT-1', production_no: 'O-01', item_name: '蓝布', quantity: '3', unit: '米', purpose: '裁床第一批' } as WarehouseDocument['data'],
-}
+const request = { id: 'CUT-1', item_name: '蓝布', order_no: 'O-01', task_name: '', remaining: '1.75', unit: '米' }
 let wrapper: VueWrapper | undefined
 beforeEach(() => {
   vi.resetAllMocks(); auth.currentUser.id = 'staff'; auth.authorizationVersion = 1
-  api.lines.mockResolvedValue(procurement()); api.pendingDeliveries.mockResolvedValue(delivery()); api.workspace.mockResolvedValue({ documents: [] })
+  api.lines.mockResolvedValue(procurement()); api.pendingDeliveries.mockResolvedValue(delivery()); api.pendingRequests.mockResolvedValue({ total: 0, items: [] })
 })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.restoreAllMocks() })
 async function open() {
@@ -57,19 +52,13 @@ describe('fabric daily dashboard', () => {
     expect(wrapper!.text()).toContain('待追货 75 项')
   })
   it('counts open requests with a positive remainder and shows the three latest with exact links', async () => {
-    api.workspace.mockResolvedValue({ documents: [
+    api.pendingRequests.mockResolvedValue({ total: 4, items: [
+      { ...request, id: 'CUT-3', order_no: 'O-02', task_name: '裁床第二批' },
+      { ...request, id: 'CUT-2', order_no: 'O-02', task_name: '裁床第一批' },
       request,
-      { ...request, id: 'OLDER', sequence: 2, business_date: '2026-10-10' },
-      { ...request, id: 'CUT-2', sequence: 3, business_date: '2026-10-13',
-        data: { ...request.data, cutting_request: { order_no: 'O-02', task_name: '裁床第一批' } } },
-      { ...request, id: 'CUT-3', sequence: 4, business_date: '2026-10-13',
-        data: { ...request.data, cutting_request: { order_no: 'O-02', task_name: '裁床第二批' } } },
-      { ...request, id: 'DONE', issued_quantity: '3.000000' },
-      { ...request, id: 'CLOSED', closed: true },
-      { ...request, id: 'REVERSED', reversed: true },
     ] })
     await open()
-    expect(api.workspace).toHaveBeenCalledWith('fabric')
+    expect(api.pendingRequests).toHaveBeenCalledOnce()
     const panel = wrapper!.get('.request-panel')
     expect(panel.text()).toContain('待发 4 张')
     const rows = panel.findAll('.warehouse-todo-row')
@@ -88,7 +77,7 @@ describe('fabric daily dashboard', () => {
     const panel = wrapper!.get('.request-panel')
     expect(panel.text()).toContain('待发 0 张')
     expect(panel.text()).toContain('当前没有待发的领料申请')
-    api.workspace.mockRejectedValueOnce(new Error('不能查询'))
+    api.pendingRequests.mockRejectedValueOnce(new Error('不能查询'))
     await wrapper!.get('button').trigger('click'); await flushPromises()
     expect(panel.get('[role="alert"]').text()).toContain('不能查询')
     expect(panel.text()).not.toContain('待发 0 张')
@@ -97,7 +86,7 @@ describe('fabric daily dashboard', () => {
   it('clears private data and ignores old requests after the viewer changes', async () => {
     let finish!: (value: unknown) => void
     api.pendingDeliveries.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    api.workspace.mockResolvedValueOnce({ documents: [request] })
+    api.pendingRequests.mockResolvedValueOnce({ total: 1, items: [request] })
     await open()
     api.lines.mockResolvedValue({ summary: { outstanding: 0 }, items: [] })
     api.pendingDeliveries.mockRejectedValue(new Error('没有查询权限'))

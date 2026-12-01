@@ -36,6 +36,42 @@ async function fillRequest(body: DOMWrapper<Element>) {
   await body.get('[aria-label="本次数量"]').setValue('0.3')
 }
 describe('warehouse actual operations', () => {
+  const subcontractSend = {id:'FB-send', kind:'ISSUE', sequence:1, business_date:'2026-01-01', actor_name:'仓管', occurred_at:'',
+    data:{source_no:'发-1', item_name:'原布', quantity:'8', unit:'米', allocations:[],
+      subcontract_order_id:'WW-order', subcontract_stage:'SEND'}} as WarehouseDocument
+  it('routes the original subcontract send to its raw-return form and excludes historical subcontract returns from ordinary correction', async () => {
+    const legacy = {...subcontractSend, kind:'RETURN', id:'FB-legacy', data:{...subcontractSend.data, source_no:'历史退-1',
+      original_id:subcontractSend.id, subcontract_order_id:undefined, subcontract_stage:undefined}} as WarehouseDocument
+    const body = await open('inventory','movements',{...empty(), documents:[subcontractSend,legacy],
+      permissions:{...empty().permissions,correct:true}})
+    const rows = wrapper!.findAll('tbody tr')
+    const returned = rows.find(row=>row.text().includes('历史退-1'))!
+    expect(returned.text()).toContain('委外原料退回')
+    expect(returned.findAll('button').map(b=>b.text())).toEqual(['详情'])
+    const send = rows.find(row=>row.text().includes('发-1'))!
+    await send.findAll('button').find(b=>b.text()==='委外原料退回')!.trigger('click')
+    await flushPromises()
+    expect(wrapper!.vm.$router.currentRoute.value.query).toEqual({factory:'huakang-c',view:'subcontract',subcontract_id:'WW-order',raw_return_from:'FB-send'})
+    expect(body.find('form[role=dialog]').exists()).toBe(false)
+    expect(api.post).not.toHaveBeenCalled()
+  })
+  it('filters rework as a separate movement, shows details, and excludes it from the issue export', async () => {
+    const rework = {...subcontractSend, kind:'SUB_REWORK', id:'FB-rework', data:{...subcontractSend.data,
+      subcontract_stage:'REWORK', source_no:'退修-1', counterparty:'原加工厂', reason:'起皱'}} as WarehouseDocument
+    const body = await open('inventory','movements',{...empty(), documents:[subcontractSend,rework]})
+    await wrapper!.get('[aria-label="收发业务类型"]').setValue('SUB_REWORK')
+    await flushPromises()
+    expect(wrapper!.findAll('tbody tr')).toHaveLength(1)
+    const row = wrapper!.get('tbody tr')
+    expect(row.text()).toContain('委外退厂返工')
+    expect(row.findAll('button').map(button => button.text())).toEqual(['详情'])
+    expect(wrapper!.findAll('button').find(button => button.text() === '导出领用记录')!.attributes()).toHaveProperty('disabled')
+    await row.get('button').trigger('click')
+    const detail = body.get('[role=dialog]')
+    expect(detail.text()).toContain('委外退厂返工详情')
+    expect(detail.text()).toContain('退修原因起皱')
+    expect(detail.text()).toContain('加工厂原加工厂')
+  })
   const semiRelease = {
     id: 'REL-1', kind: 'SEMI_RELEASE', sequence: 1, business_date: '2026-11-01', actor_name: '仓管', occurred_at: '',
     data: { item_code: 'TEST-01', item_name: '测试车衣', process_state: '车缝完成', production_no: 'JP-TEST',
@@ -124,6 +160,7 @@ describe('warehouse actual operations', () => {
     const note = { document: { write: vi.fn(), close: vi.fn() }, focus: vi.fn(), print: vi.fn(), closed: false }
     const popup = vi.spyOn(window, 'open').mockReturnValue(note as unknown as Window)
     const body = await open('inventory', 'movements', data)
+    expect(wrapper!.get('.warehouse-record-actions').findAll('button').map(button => button.text())).toEqual(['详情'])
     await wrapper!.findAll('button').find(button => button.text() === '详情')!.trigger('click')
     const dialog = body.get('[role="dialog"]')
     const action = dialog.findAll('button').find(button => button.text() === '打印发料单')!
@@ -396,7 +433,8 @@ describe('warehouse actual operations', () => {
     const issueRow = rows.find(row => row.text().includes('ISSUE-DN'))!
     expect(issueRow.text()).toContain('退料')
     const issueCorrection = issueRow.findAll('button').find(button => button.text() === '冲销')
-    expect(issueCorrection!.attributes('disabled') === undefined).toBe(correct)
+    expect(Boolean(issueCorrection)).toBe(correct)
+    if (correct) expect(issueCorrection!.attributes('disabled')).toBeUndefined()
     await wrapper!.vm.$router.push('/?record=OP-1'); await flushPromises()
     const dialog = body.get('[role="dialog"]')
     expect(dialog.get('h2').text()).toBe('入库详情')
@@ -476,7 +514,7 @@ describe('warehouse actual operations', () => {
     expect(wrapper!.get('tbody tr').text()).toContain('旧实收来源')
     wrapper!.getComponent(DateRangeFilter).vm.$emit('update:modelValue', { start: parseDate('2026-10-10'), end: parseDate('2026-10-13') }); await flushPromises()
     expect(wrapper!.get('tbody tr').text()).toContain('IS-1')
-    await wrapper!.findAll('button').find(button => button.text() === '重置筛选')!.trigger('click')
+    await wrapper!.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
     expect(wrapper!.get('[aria-label="收发记录日期范围"]').text()).toContain('选择日期范围')
     expect(api.post).not.toHaveBeenCalled()
   })
@@ -490,6 +528,55 @@ describe('warehouse actual operations', () => {
       expect(wrapper!.get('tbody').text()).toContain(label)
     }
     expect(api.post).not.toHaveBeenCalled()
+  })
+  it.each([true, false])('defaults to the full returnable batch and allows partial supplier returns (%s)', async full => {
+    const receipt = { id: 'ROLL-1', kind: 'RECEIPT', read_only: true, sequence: 0, business_date: '2026-11-01',
+      data: { quantity: '10', unit: '米', item_name: '蓝布', source_no: 'DN-1', counterparty: '样布供应商' },
+      supplier_return_batches: [{ id: 'ROLL-1', quantity: '7', location: 'A01' }] } as WarehouseDocument
+    const body = await open('inventory', 'movements', { ...empty(), original_receipts: [receipt] })
+    await wrapper!.findAll('tbody button').find(button => button.text() === '退给供应商')!.trigger('click')
+    const quantity = body.get<HTMLInputElement>('[aria-label="本次数量"]')
+    expect(quantity.element.value).toBe('7')
+    expect(quantity.element.readOnly).toBe(true)
+    if (!full) {
+      await body.get('[aria-label="退料方式"]').setValue('partial')
+      await quantity.setValue('2')
+      await body.get('[aria-label="退料原因"]').setValue('色差或缸差')
+      await body.get('[aria-label="退货处理方式"]').setValue('NO_REPLACEMENT')
+    }
+    await body.get('form[role="dialog"]').trigger('submit')
+    await flushPromises()
+    expect(api.post.mock.calls[0]?.[1]).toMatchObject({ kind: 'SUPPLIER_RETURN', original_id: 'ROLL-1',
+      batch_id: 'ROLL-1', quantity: full ? '7' : '2', reason: full ? '' : '色差或缸差',
+      supplier_return_policy: full ? 'SUPPLIER_FREE' : 'NO_REPLACEMENT' })
+  })
+  it('shows a no-replacement return without offering replenishment or counting it as due', async () => {
+    const row = { id: 'RT', kind: 'SUPPLIER_RETURN', business_date: '2026-11-01', occurred_at: '2026-11-01T10:00:00+08:00',
+      data: { quantity: '5', unit: '米', supplier_return_policy: 'NO_REPLACEMENT', allocations: [] } } as WarehouseDocument
+    const body = await open('inventory', 'movements', { ...empty(), documents: [row] })
+    expect(wrapper!.get('tbody').text()).toContain('退货不补 · 直接扣减对账')
+    expect(wrapper!.get('tbody').text()).not.toMatch(/待补|登记补回/)
+    await wrapper!.get('tbody').findAll('button').find(button => button.text() === '详情')!.trigger('click')
+    expect(body.text()).toContain('退货处理方式')
+    const original = { ...row, kind: 'RECEIPT', supplier_returned_quantity: '7', no_replacement_quantity: '5', replaced_quantity: '1' } as WarehouseDocument
+    expect(documentProgress(original)).toContain('待补 1 米')
+    expect(documentProgress({ ...row, kind: 'CORRECTION', data: {...row.data, reversed_kind: 'SUPPLIER_RETURN'} }))
+      .toBe('冲销退给供应商，恢复库存 5 米')
+  })
+  it('opens replacement from its supplier return and posts the actual new lot and quantity', async () => {
+    const row = { id: 'RT-1', kind: 'SUPPLIER_RETURN', sequence: 2, business_date: '2026-07-18', replaced_quantity: '2',
+      data: { quantity: '5', unit: '米', item_name: '蓝布', location_id: 'A01', material_category: 'FABRIC',
+        counterparty: '样布供应商', original_id: 'RC-1', allocations: [] } } as unknown as WarehouseDocument
+    const body = await open('inventory', 'movements', { ...empty(), documents: [row] })
+    expect(wrapper!.text()).toContain('已退 5 · 已补 2 · 待补 3 米')
+    await wrapper!.findAll('button').find(button => button.text() === '登记补回')!.trigger('click')
+    expect(body.get<HTMLInputElement>('[aria-label="本次数量"]').element.value).toBe('3')
+    await body.get('[aria-label="本次数量"]').setValue('1')
+    await body.get('[aria-label="缸号批号"]').setValue('NEW-LOT')
+    await body.get('form[role="dialog"]').trigger('submit')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('fabric', expect.objectContaining({ kind: 'SUPPLIER_REPLACEMENT',
+      original_id: 'RT-1', quantity: '1', lot: 'NEW-LOT', location_id: 'A01' }))
   })
   it('opens an issue row reversal with the locked original, reason and whole confirmation', async () => {
     const input = { quantity: '2.2', unit: '码', item_name: '紫色布', counterparty: '车间二', source_no: 'ISS-1', allocations: [] } as unknown as WarehouseDocumentInput
@@ -517,7 +604,7 @@ describe('warehouse actual operations', () => {
   })
   it.each(['issues', 'transfers', 'returns'])('keeps the fabric %s toolbar for querying existing records', async view => {
     await open('inventory', view)
-    expect(wrapper!.findAll('.warehouse-operation-toolbar button').map(button => button.text())).toEqual(['选择日期范围', '重置筛选'])
+    expect(wrapper!.findAll('.warehouse-operation-toolbar button').map(button => button.text())).toEqual(['选择日期范围', '清空筛选'])
     expect(api.post).not.toHaveBeenCalled()
   })
   it.each(['issues', 'movements'])('returns stock from an eligible original issue in %s with locked identity and actual returned quantity', async view => {
@@ -528,14 +615,14 @@ describe('warehouse actual operations', () => {
     const body = await open('inventory', view, { ...empty(), documents })
     const returns = wrapper!.findAll('tbody button').filter(button => button.text() === '退料')
     expect(returns).toHaveLength(1)
-    expect(wrapper!.get('tbody tr').text()).toContain('已退 0.2 · 可退 2.0 码')
+    expect(wrapper!.get('tbody tr').text()).toContain('已退 0.2 · 可退 2 码')
     await returns[0]!.trigger('click')
     expect(api.post).not.toHaveBeenCalled()
     const original = body.get<HTMLSelectElement>('[aria-label="关联原单"]')
     expect(original.element.value).toBe(issue.id)
     expect(original.attributes('disabled')).toBeDefined()
     expect(body.get('[role="dialog"]').text()).toContain('领用方：车间二')
-    expect(body.get('[role="dialog"]').text()).toContain('可退 2.0 码')
+    expect(body.get('[role="dialog"]').text()).toContain('可退 2 码')
     expect(body.get<HTMLInputElement>('[aria-label="本次数量"]').element.value).toBe('')
     expect(body.find('[aria-label="物料产品编码"]').exists()).toBe(false)
     expect(body.get('[aria-label="来源单号"]').attributes('required')).toBeUndefined()
@@ -554,9 +641,13 @@ describe('warehouse actual operations', () => {
       data: { quantity: '1', unit: '码', item_name: '白布', allocations: [] },
     } as WarehouseDocument
     const body = await open('inventory', view, { ...empty(), documents: [issue], permissions: { ...empty().permissions, operate: false } })
-    const action = wrapper!.findAll('tbody button').find(button => button.text() === '退料')!
-    expect(action.attributes('disabled')).toBeDefined()
-    await action.trigger('click')
+    const action = wrapper!.findAll('tbody button').find(button => button.text() === '退料')
+    if (view === 'movements') {
+      expect(action).toBeUndefined()
+    } else {
+      expect(action!.attributes('disabled')).toBeDefined()
+      await action!.trigger('click')
+    }
     expect(body.find('[role="dialog"]').exists()).toBe(false)
     expect(api.post).not.toHaveBeenCalled()
   })

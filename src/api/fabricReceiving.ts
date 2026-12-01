@@ -8,7 +8,7 @@ export interface ReceiptCounts {
   rejected_quantity: string
   other_unusable_quantity: string
 }
-export interface ReceiptPriceInput { unit_price?: string; price_unit?: string; currency?: '' | 'CNY' | 'HKD' | 'USD' | 'EUR' }
+export interface ReceiptPriceInput { unit_price?: string; price_unit?: string; currency?: '' | 'CNY' | 'HKD' | 'USD' | 'EUR'; customer_name?: string }
 export interface ReceiptBatchInput { location_id?: string; quantity: string; location: string; dye_lot: string; roll_no: string
   counted_quantity?: string; damaged_quantity?: string; rejected_quantity?: string; other_unusable_quantity?: string }
 export interface ReceiptLineEvidence extends Omit<ReceiptBatchInput, 'quantity'> {
@@ -30,10 +30,30 @@ export interface ReceiveManualRequest extends ReceiptInput {
   material_id: string; material_revision: number; supplier_id: string; supplier_revision: number; procurement_pending_reason: string
 }
 export interface FabricReceiptReversal { id: string; date: string; reason: string; actor_name: string }
+export interface ReceiptMetadataEvent {
+  id: string; actor_name: string; occurred_at: string; reason: string
+  changes: { field: 'delivery_reference' | 'note' | 'dye_lot' | 'roll_no' | 'customer_name'; batch_id?: string; before: string; after: string }[]
+}
+export interface ReceiptMetadataBatch {
+  batch_id: string; location: string; dye_lot: string; roll_no: string
+}
+export type ReceiptMetadataTarget = { receipt_id: string; batch_id?: never } | { batch_id: string; receipt_id?: never }
+export interface ReceiptMetadataPreview {
+  receipt_id: string; batch_id: string | null; revision: number
+  delivery_reference: string; note: string; reference_locked: boolean
+  customer_name?: string; customer_only?: boolean
+  batches: ReceiptMetadataBatch[]; history: ReceiptMetadataEvent[]
+}
+export type ReceiptMetadataRequest = ReceiptMetadataTarget & {
+  factory_id: 'huakang-c'; request_id: string; expected_revision: number; reason: string
+  delivery_reference?: string; note?: string; customer_name?: string; batches: Omit<ReceiptMetadataBatch, 'location'>[]
+}
 export interface FabricReceiptBatch extends ReceiptBatchInput {
-  id: string; quality_status: 'PENDING_INSPECTION'; reversal?: FabricReceiptReversal | null
+  id: string; quality_status: 'PENDING_INSPECTION'; reversal?: FabricReceiptReversal | null; customer_name?: string
 }
 export interface FabricReceipt {
+  metadata_history?: ReceiptMetadataEvent[]
+  customer_name?: string
   receipt_lines?: ReceiptLineEvidence[]; delivered_quantity?: string; counted_quantity?: string; accepted_quantity?: string
   damaged_quantity?: string; rejected_quantity?: string; other_unusable_quantity?: string; shortage_quantity?: string; returned_to_supplier?: string
   delivery_quantity?: string
@@ -82,6 +102,14 @@ export interface ReceiptFilters {
 }
 export const materialCategoryLabels: Record<MaterialCategory, string> = { FABRIC: '布料', ACCESSORY: '辅料', THREAD: '线' }
 export const fabricReceivingApi = {
+  async metadata(target: ReceiptMetadataTarget, signal?: AbortSignal) {
+    return (await http.get<ReceiptMetadataPreview>('/warehouse-operations/fabric/receipt-metadata', {
+      params: { factory_id: 'huakang-c', ...target }, signal,
+    })).data
+  },
+  async correctMetadata(payload: ReceiptMetadataRequest) {
+    return (await http.post<ReceiptMetadataEvent>('/warehouse-operations/fabric/receipt-metadata', payload)).data
+  },
   async receiveBatch(payload: ReceiveSourcesRequest) {
     return (await http.post<ReceiveSourcesResult>('/fabric-warehouse/procurement/receipts/batch', payload)).data
   },

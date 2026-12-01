@@ -26,6 +26,23 @@ function button(name:string){return wrapper.findAll('button').find(item=>item.te
 async function inspect(){await wrapper.get('[aria-label="原始清单编号"]').setValue('OLD-1');const input=wrapper.get('[aria-label="期初库存文件"]');Object.defineProperty(input.element,'files',{value:[new File(['sample'],'opening.xlsx')],configurable:true});await input.trigger('change');await button('预览导入').trigger('click');await flushPromises()}
 
 describe('fabric opening and stocktaking',()=>{
+  it('clears batch and history filters independently and disables each clear button at its defaults', async () => {
+    await open('stocktake')
+    const [batches, history] = wrapper.findAll('.setup-filters')
+    const batchClear = batches!.get('button')
+    const historyClear = history!.get('.fabric-filter-clear')
+    expect(batchClear.attributes('disabled')).toBeDefined()
+    expect(historyClear.attributes('disabled')).toBeDefined()
+
+    await batches!.get('[aria-label="盘点仓库"]').setValue('A')
+    await history!.get('select').setValue('POSTED')
+    await historyClear.trigger('click')
+    expect(historyClear.attributes('disabled')).toBeDefined()
+    expect(batches!.get<HTMLSelectElement>('[aria-label="盘点仓库"]').element.value).toBe('A')
+    await batchClear.trigger('click')
+    expect(batchClear.attributes('disabled')).toBeDefined()
+    expect(api.create).not.toHaveBeenCalled()
+  })
   it('opens the independent legacy preview with read permission and closes it on context changes',async()=>{
     api.workspace.mockResolvedValue({openings:[],counts:[],permissions:{read:true,operate:false,correct:false}})
     await open('opening')
@@ -149,6 +166,44 @@ describe('fabric opening and stocktaking',()=>{
   it('requires a successful preview and acknowledgement before importing, and resets preview when source changes',async()=>{await open('opening');await inspect();expect(button('确认导入期初库存').attributes('disabled')).toBeDefined();await wrapper.get('.setup-footer input[type=checkbox]').setValue(true);expect(button('确认导入期初库存').attributes('disabled')).toBeUndefined();await wrapper.get('[aria-label="原始清单编号"]').setValue('OLD-2');expect(wrapper.find('.setup-preview').exists()).toBe(false);expect(api.apply).not.toHaveBeenCalled()})
   it('blocks an import with row errors and preserves leading-zero identity in preview',async()=>{api.preview.mockResolvedValue({...preview,error_count:1,rows:[{...preview.rows[0],action:'ERROR',errors:['仓位无效']}]});await open('opening');await inspect();expect(wrapper.text()).toContain('0001 / 01');expect(wrapper.text()).toContain('仓位无效');expect(button('确认导入期初库存').attributes('disabled')).toBeDefined()})
   it('locks an unknown import outcome and retries the identical form and request ID',async()=>{api.apply.mockRejectedValueOnce({isAxiosError:true,response:{status:408}}).mockResolvedValueOnce({id:'O',source_no:'OLD-1',posted_count:1,skipped_count:0,rows:[]});await open('opening');await inspect();await wrapper.get('.setup-footer input[type=checkbox]').setValue(true);await button('确认导入期初库存').trigger('click');await flushPromises();const original=api.apply.mock.calls[0]![0] as FormData;expect(original.get('request_id')).toBeTruthy();expect(wrapper.get('fieldset').attributes('disabled')).toBeDefined();await button('用原请求重试').trigger('click');await flushPromises();expect(api.apply.mock.calls[1]![0]).toBe(original);expect(wrapper.text()).toContain('期初导入完成')})
+  it('saves a partial draft and gates posting on valid quantities and discrepancy reasons',async()=>{
+    const partial = {...structuredClone(count), lines: [
+      {...structuredClone(count.lines[0]!), actual: '10.000001'},
+      {batch_id:'B2',snapshot:{...batch,id:'B2',quantity:'1'},actual:'',reason:''},
+    ]}
+    api.workspace.mockResolvedValue({openings:[],counts:[partial],permissions:{read:true,operate:true,correct:true}})
+    api.act.mockResolvedValue({...partial,revision:2})
+    await open('stocktake')
+    await button('继续盘点').trigger('click')
+    const actual = wrapper.get('[aria-label="实盘数量 2"]')
+    expect(actual.element.closest('tr')?.children[4]?.textContent).toBe('未盘点')
+    expect(wrapper.text()).toContain('还有 1 个批次未填写实盘数量（实物为零请明确填 0）')
+    expect(button('确认盘点并入账').attributes('disabled')).toBeDefined()
+    await button('确认盘点并入账').trigger('click')
+    expect(api.act).not.toHaveBeenCalled()
+    await button('保存实盘草稿').trigger('click')
+    await flushPromises()
+    expect(api.act).toHaveBeenCalledWith('COUNT1',expect.objectContaining({action:'SAVE',lines:[
+      {batch_id:'B1',actual:'10.000001',reason:''}, {batch_id:'B2',actual:'',reason:''},
+    ]}))
+    for (const invalid of ['-1','1.1234567','1000000000000','1e2']) {
+      await actual.setValue(invalid)
+      expect(actual.attributes('aria-invalid')).toBe('true')
+      expect(wrapper.get('[id="'+actual.attributes('aria-describedby')+'"]').text()).toContain('实盘数量须为非负数')
+      expect(button('确认盘点并入账').attributes('disabled')).toBeDefined()
+    }
+    await actual.setValue('0')
+    expect(actual.element.closest('tr')?.children[4]?.textContent).toBe('-1 码')
+    expect(wrapper.text()).toContain('请填写差异原因')
+    expect(button('确认盘点并入账').attributes('disabled')).toBeDefined()
+    await wrapper.get('[aria-label="差异原因 2"]').setValue('实物为零')
+    await wrapper.get('.confirm-count input').setValue(true)
+    await button('确认盘点并入账').trigger('click')
+    expect(api.act).toHaveBeenLastCalledWith('COUNT1',expect.objectContaining({action:'POST',confirmed:true,lines:[
+      {batch_id:'B1',actual:'10.000001',reason:''}, {batch_id:'B2',actual:'0',reason:'实物为零'},
+    ]}))
+  })
+
   it('opens a reactive saved draft, leaves uncounted blank, and posts explicit zero with a reason',async()=>{api.act.mockImplementation(async(_id,body)=>({...structuredClone(count),status:'POSTED',revision:2,lines:[{...structuredClone(count.lines[0]),actual:body.lines[0].actual,reason:body.lines[0].reason}]}));await open('stocktake');await button('继续盘点').trigger('click');expect(wrapper.get<HTMLInputElement>('[aria-label="实盘数量 1"]').element.value).toBe('');await wrapper.get('[aria-label="实盘数量 1"]').setValue('0');await wrapper.get('[aria-label="差异原因 1"]').setValue('实物已用完');expect(wrapper.text()).toContain('-10.000001');await wrapper.get('.confirm-count input').setValue(true);await button('确认盘点并入账').trigger('click');await flushPromises();expect(api.act).toHaveBeenCalledWith('COUNT1',expect.objectContaining({action:'POST',confirmed:true,lines:[{batch_id:'B1',actual:'0',reason:'实物已用完'}]}));expect(wrapper.text()).toContain('盘点已入账')})
   it('clears selection on header filter changes and does not duplicate a search field',async()=>{await open('stocktake');await wrapper.get('[aria-label="选择本页全部批次"]').setValue(true);expect(wrapper.text()).toContain('已选 1 个批次');search.value='找不到';await flushPromises();expect(wrapper.text()).toContain('已选 0 个批次');expect(wrapper.find('input[type=search]').exists()).toBe(false);expect(api.create).not.toHaveBeenCalled()})
   it('keeps read-only users from drafting or posting inventory changes',async()=>{api.workspace.mockResolvedValue({openings:[],counts:[],permissions:{read:true,operate:false,correct:false}});await open('stocktake');expect(button('生成盘点单').attributes('disabled')).toBeDefined();await wrapper.setProps({mode:'opening'});await flushPromises();expect(wrapper.get('fieldset').attributes('disabled')).toBeDefined();expect(wrapper.text()).toContain('库存更正权限')})

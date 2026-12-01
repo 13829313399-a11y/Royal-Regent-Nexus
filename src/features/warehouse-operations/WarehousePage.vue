@@ -15,6 +15,7 @@ import FabricMasterWorkspace from './FabricMasterWorkspace.vue'
 import SemiLocationWorkspace from './SemiLocationWorkspace.vue'
 import FabricSourcePlaceholder from './FabricSourcePlaceholder.vue'
 import FabricMonthlyWorkspace from './FabricMonthlyWorkspace.vue'
+import FabricCustomerInventory from './FabricCustomerInventory.vue'
 import FabricOrderSummary from './FabricOrderSummary.vue'
 import FabricInventorySetup from './FabricInventorySetup.vue'
 import FabricActivityLog from './FabricActivityLog.vue'
@@ -43,7 +44,7 @@ function selectView(view: WarehouseView) {
   if (currentView.value.id === view.id && !route.query.source && !route.query.receipt && !route.query.purchase_id) return
   return router.push({ path: route.path, query: { ...route.query, view: view.id,
     source: undefined, receipt: undefined, purchase_id: undefined, subcontract_id: undefined,
-    ...(fabricInventory.value ? { kind: undefined, record: undefined } : {}),
+    ...(fabricInventory.value ? { kind: undefined, record: undefined, raw_return_from: undefined } : {}),
     ...(semi.value ? { record: undefined, release: undefined, receipt_progress: undefined, followup: undefined } : {}),
   } })
 }
@@ -59,11 +60,7 @@ const inventoryPage = computed(() => props.section.path === 'inventory')
 const fabricInventory = computed(() => inventoryPage.value && !semi.value)
 const fabricActivity = computed(() => !semi.value && props.section.path === 'activity')
 const fabricExceptions = computed(() => !semi.value && props.section.path === 'exceptions')
-const navigationViews = computed(() => fabricInventory.value
-  ? ['stock', 'subcontract', 'order-summary', 'movements', 'pending-issues', 'opening', 'stocktake'].map(id => {
-    const view = props.section.views.find(item => item.id === id)!
-    return id === 'movements' ? { ...view, title: '收发记录' } : view
-  }) : props.section.views)
+const navigationViews = computed(() => props.section.views)
 function navigationActive(id: string) { return currentView.value.id === id }
 const fabricReceipts = computed(() => !semi.value && props.section.path === 'receipts')
 const masterMode = computed(() => !semi.value && props.section.path === 'master')
@@ -138,9 +135,7 @@ const dateLabel = computed(() => {
 
 <template>
   <section class="warehouse-page" :class="{ 'fabric-receipts-page': fabricReceipts, 'fabric-master-page': masterMode, 'warehouse-inventory-page': inventoryPage, 'fabric-inventory-page': fabricInventory || fabricExceptions || fabricClosing }">
-    <FabricDashboard v-if="!semi && section.path === 'overview'">
-      <details class="fabric-receiving-help"><summary><FileText :size="17" />查看单据字段样式</summary><div class="fabric-receiving-help-content"><p>样式预览只用于查看字段。</p><Button v-for="action in previewActions" :key="action.kind" variant="outline" size="sm" @click="previewKind = action.kind">{{ action.label }}</Button></div></details>
-    </FabricDashboard>
+    <FabricDashboard v-if="!semi && section.path === 'overview'" />
     <SemiDashboard v-else-if="section.path === 'overview'">
       <details class="fabric-receiving-help"><summary><FileText :size="17" />查看单据字段样式</summary><div class="fabric-receiving-help-content"><Button v-for="action in previewActions" :key="action.kind" variant="outline" size="sm" @click="previewKind = action.kind">{{ action.label }}</Button></div></details>
     </SemiDashboard>
@@ -165,12 +160,12 @@ const dateLabel = computed(() => {
         <div class="fabric-receiving-help-content">
           <strong>按本次实物登记入库</strong>
           <p>在「待收料」打开「查看采购明细」，或切换到「按采购明细」，从对应行点「登记入库」。也可勾选多条采购明细后批量登记。</p>
-          <p>送货单可从「送货单入库」列表打开，也可扫码定位。核对本次实物后确认入库，按实收量扣减已关联采购单的待收量。同一批货只登记一次。采购归属暂不明确时，可在送货单收料时选「采购待核对」，之后到「入库记录」补关联。</p>
-          <p>入库录错，到「入库记录」冲销。出库和调仓从库存台账办理；退料或出库冲销到「收发记录」找原出库单。数量在月结对账汇总，质检由 QC 负责。</p>
+          <p>送货单可从「送货单入库」列表打开，也可扫码定位。采购归属暂不明确或尚未导入采购单时，可直接点「无单手动入库」或在送货单收料时选「采购待核对」，之后到「入库记录」补关联。同一批货只登记一次。</p>
+          <p>入库录错，到「入库记录」冲销。出库和调仓在「库存台账」办理；车间退料、退给供应商、补回或出库冲销到「收发记录」找原单办理。数量在月结对账汇总，质检由 QC 负责。</p>
           <div class="fabric-receiving-preview"><span>单据样式预览 · 不保存业务</span><Button v-for="action in previewActions" :key="action.kind" variant="outline" size="sm" @click="previewKind = action.kind">{{ action.label }}</Button></div>
         </div>
       </details>
-      <details v-if="fabricClosing" class="fabric-receiving-help"><summary><Info :size="15" />对账说明</summary><div class="fabric-receiving-help-content"><strong>按实际收发核对当月数量</strong><p>收发数量汇总看全貌，供应商收料和领用方发料分别核对；不同单位不相加。采购实收归入手动，车间退料扣减净发料，冲销按更正发生月份扣回。</p><p>期初库存、盘点和调仓不计入供应商进货或车间领料；库存结余到库存管理查看。参考价格保留原单依据，不计算应付金额。</p><p>裁床接口领料 · 待接入。供应商双方确认、应付结算和正式月结记录尚未开放。</p></div></details><details v-if="fabricExceptions" class="fabric-receiving-help"><summary><Info :size="15" />处理说明</summary><div class="fabric-receiving-help-content"><strong>按原业务核对，再办理更正</strong><p>录错入库数量或仓位，到「收料入库 → 入库记录」冲销；录错出库，到「库存管理 → 收发记录」找原出库单。冲销需填写原因，原单仍保留。</p><p>正常分批到货继续在待收料追货，车间退料在库存管理办理。物料缺资料到基础资料补齐。质量问题由 QC 负责，本页可查看历史受限批次，调仓不会解除限制。</p><p>短收、超收、责任分派与处理关闭的独立异常流程尚未接入。</p></div></details>
+      <details v-if="fabricClosing" class="fabric-receiving-help"><summary><Info :size="15" />对账说明</summary><div class="fabric-receiving-help-content"><strong>按实际收发核对当月数量</strong><p>收发数量汇总看全貌，供应商收料和领用方发料分别核对；不同单位不相加。采购实收归入手动，车间退料扣减净发料，冲销按更正发生月份扣回。</p><p>期初库存、盘点和调仓不计入供应商进货或车间领料；库存结余到库存管理查看。参考价格保留原单依据，不计算应付金额。</p><p>已纳入裁床领料实发。供应商双方确认、应付结算和正式月结记录尚未开放。</p></div></details><details v-if="fabricExceptions" class="fabric-receiving-help"><summary><Info :size="15" />处理说明</summary><div class="fabric-receiving-help-content"><strong>按原业务核对，再办理更正</strong><p>录错入库数量或仓位，到「收料入库 → 入库记录」冲销；录错出库，到「库存管理 → 收发记录」找原出库单。冲销需填写原因，原单仍保留。</p><p>正常分批到货继续在待收料追货，车间退料在库存管理办理。物料缺资料到基础资料补齐。质量问题由 QC 负责，本页可查看历史受限批次，调仓不会解除限制。</p><p>短收、超收、责任分派与处理关闭的独立异常流程尚未接入。</p></div></details>
       <details v-if="masterMode" class="fabric-receiving-help"><summary><Info :size="15" />资料说明</summary><div class="fabric-receiving-help-content"><strong>基础资料已启用 · 先满足仓库收发</strong><p>仓库与仓位由仓库日常维护。工程、采购模块接入前，物料、计量单位和供应商资料先在这里补齐；当前供应商资料不包含客户或内部领料部门。</p><p>物料先确认编码、名称、分类和库存单位；规格、颜色、材质按已确认资料补充。供应商固定编号用于送货识别、专用入口和收料对账。单位换算只保存有依据的资料，不自动换算收发数量。</p><p>后续衔接工程和采购资料时，应沿用已有编号及对应关系，避免重复建档。资料可修改、停用，导入候选须人工确认后启用；历史单据保留当时资料。</p></div></details>
       </div>
       <div :class="{ 'fabric-receipts-content': fabricReceipts, 'fabric-master-content': masterMode, 'fabric-inventory-content': fabricInventory || fabricExceptions || fabricClosing }">
@@ -185,6 +180,7 @@ const dateLabel = computed(() => {
       <SemiLocationWorkspace v-else-if="semiLocations" /><FabricMasterWorkspace v-else-if="masterMode" :view="currentView.id" />
       <FabricSourcePlaceholder v-else-if="sourcePlaceholder" :mode="sourcePlaceholder" />
       <FabricMonthlyWorkspace v-else-if="monthlyView" :view="monthlyView" />
+      <FabricCustomerInventory v-else-if="fabricClosing && currentView.id === 'customer-inventory'" />
       <section v-else-if="fabricClosingRecords" class="fabric-closing-pending"><header class="warehouse-table-heading"><div><h2>月结记录</h2><p>正式月结确认与历史版本尚未开放。</p></div><StatusPill label="待开放" tone="amber" /></header><div class="warehouse-empty" role="status"><ClipboardList :size="30" aria-hidden="true" /><h3>当前可先核对、导出当月收发数量</h3><p>正式关账需要保存核对版本、确认人及差异处理依据，目前还不能确认或锁定月份。</p><Button variant="outline" @click="selectView(section.views[0]!)">查看收发数量汇总</Button></div></section><template v-else>
       <div class="warehouse-table-heading"><div><h2>{{ currentView.title }}</h2><p>{{ currentView.description }}</p></div></div>
       <div v-if="section.path !== 'overview'" class="warehouse-list-toolbar">
