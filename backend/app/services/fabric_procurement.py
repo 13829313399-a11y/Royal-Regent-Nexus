@@ -11,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 from app.core.time import business_now
 from app.models.fabric_procurement import FabricProcurementState, FabricProcurementLine, FabricProcurementImport, FabricProcurementEvidence
 from app.services.fabric_procurement_parser import PARSER_VERSION, digest, dump, document_identity, upstream_identity, number
+from app.services.fabric_receipt_pricing import excel_reference_price
 
 FACTORY = "huakang-c"
 
@@ -53,6 +54,43 @@ def lock_factory(db):
     return db.scalar(select(FabricProcurementState).where(FabricProcurementState.factory_id == FACTORY).with_for_update().execution_options(populate_existing=True))
 
 
+def compatible_price(facts):
+    price = excel_reference_price(facts.get("unit_price"))
+    return {**facts, "unit_price": price} if price != facts.get("unit_price") else facts
+
+
+def unchanged_matches(old, group, *, partial=False):
+    if not old or (not partial and len(old) != len(group)):
+        return {}
+    remaining = {line.id: json.loads(line.payload_json) for line in old}
+    matches = {}
+    # Prefer original cell values. When old prices converge after removing a
+    # tail, that convergence alone cannot identify distinct anonymous lines.
+    for mode in ("original", "exact", "compatible"):
+        by_facts = defaultdict(deque)
+        signatures = defaultdict(set)
+        for line in old:
+            if line.id in remaining:
+                facts = remaining[line.id]
+                key = digest(compatible_price(facts) if mode == "compatible" else facts)
+                by_facts[key].append(line)
+                signatures[key].add(digest(facts))
+        for row in group:
+            if row["row_key"] in matches:
+                continue
+            facts = row["facts"]
+            if mode == "original" and "legacy_unit_price" in row["raw"]:
+                facts = {**facts, "unit_price": row["raw"]["legacy_unit_price"]}
+            key = digest(facts)
+            if by_facts[key] and len(signatures[key]) == 1:
+                line = by_facts[key].popleft()
+                matches[row["row_key"]] = line
+                remaining.pop(line.id)
+        if not remaining:
+            return matches
+    return matches if partial else {}
+
+
 def empty_reference_upgrade_matches(db, old, group, source_digest):
     """Bridge only a proven v3 empty-arrival interpretation, never guess row IDs."""
     if len(old) != len(group):
@@ -83,6 +121,8 @@ def empty_reference_upgrade_matches(db, old, group, source_digest):
             return None
         legacy = {key: value for key, value in facts.items() if key != "reported_received_quantity_basis"}
         legacy["reported_received_quantity"] = None
+        if "legacy_unit_price" in row["raw"]:
+            legacy["unit_price"] = row["raw"]["legacy_unit_price"]
         raw_hash = digest({key: row["raw"].get(key, {}) for key in ("values", "formulas", "number_formats")})
         candidates = evidence[(digest(legacy), row["sheet"], row["row_number"], raw_hash)] & remaining.keys()
         if len(candidates) > 1:
@@ -96,19 +136,8 @@ def empty_reference_upgrade_matches(db, old, group, source_digest):
         return None
     # Reserve uniquely proven upgrade rows before matching identical unchanged
     # facts, so an unchanged duplicate cannot consume the upgrade's source ID.
-    exact = defaultdict(deque)
-    for line in remaining.values():
-        exact[digest(json.loads(line.payload_json))].append(line)
-    for row in group:
-        if row["row_key"] in matches:
-            continue
-        candidates = exact[digest(row["facts"])]
-        if not candidates:
-            return None
-        line = candidates.popleft()
-        matches[row["row_key"]] = line
-        remaining.pop(line.id)
-    return matches if not remaining else None
+    rest = unchanged_matches(remaining.values(), [row for row in group if row["row_key"] not in matches])
+    return {**matches, **rest} if len(rest) == len(remaining) else None
 
 
 def prepare(db, parsed):
@@ -167,7 +196,8 @@ def prepare(db, parsed):
         if len(old) == len(group) == 1 and not group[0]["facts"]["source_line_id"]:
             # A later file cannot erase an explicitly linked upstream identifier.
             group[0]["facts"]["source_line_id"] = old_facts[0].get("source_line_id", "")
-        equal = Counter(digest(f) for f in old_facts) == Counter(digest(row["facts"]) for row in group)
+        matching = unchanged_matches(old, group)
+        equal = bool(matching)
         group_error = any(row["errors"] for row in group)
         if group_error:
             for row in group:
@@ -183,38 +213,27 @@ def prepare(db, parsed):
         if len(group) > 1 and group[0]["facts"]["source_line_id"]:
             for row in group:
                 row["errors"].append("采购明细 ID 重复，不能接入")
-        matching = defaultdict(deque)
-        for line, facts in zip(old, old_facts):
-            matching[digest(facts)].append(line)
         # Reordered exact re-imports retain their original IDs even after withdrawal.
         # For changed ambiguous groups, allocate new slots instead of reassigning history.
-        resurrection = {}
-        inactive_matches = defaultdict(deque)
-        for line in withdrawn[key]:
-            inactive_matches[digest(json.loads(line.payload_json))].append(line)
-        if not old:
-            for row in group:
-                candidates = inactive_matches[digest(row["facts"])]
-                if candidates:
-                    resurrection[row["row_key"]] = candidates.popleft()
-            if len(group) == len(withdrawn[key]) == 1:
-                resurrection[group[0]["row_key"]] = withdrawn[key][0]
+        resurrection = unchanged_matches(withdrawn[key], group, partial=True) if not old else {}
+        if not old and len(group) == len(withdrawn[key]) == 1:
+            resurrection[group[0]["row_key"]] = withdrawn[key][0]
         next_ordinal = max((line.ordinal for line in withdrawn[key]), default=0) + 1
         for ordinal, row in enumerate(group, start=1):
             row.update(action="BLOCKED", existing_id=None, previous=None, changes=[], ordinal=ordinal)
             if row["errors"]:
                 continue
             if equal:
-                line = matching[digest(row["facts"])].popleft()
+                line = matching[row["row_key"]]
                 row.update(action="UNCHANGED", existing_id=line.id, ordinal=line.ordinal)
             elif upgrade_matches:
                 line = upgrade_matches[row["row_key"]]
-                previous = json.loads(line.payload_json)
+                previous = compatible_price(json.loads(line.payload_json))
                 action = "UNCHANGED" if previous == row["facts"] else "UPDATE"
                 row.update(action=action, existing_id=line.id, previous=previous, ordinal=line.ordinal,
                            changes=[key for key, val in row["facts"].items() if previous.get(key) != val])
             elif old:
-                previous = old_facts[0]
+                previous = compatible_price(old_facts[0])
                 row.update(action="UPDATE", existing_id=old[0].id, previous=previous, ordinal=old[0].ordinal,
                            changes=[key for key, val in row["facts"].items() if previous.get(key) != val])
             else:
@@ -324,7 +343,7 @@ def list_lines(db, status="PENDING", search="", offset=0, limit=50, view=None, f
     from app.services.fabric_procurement_tracking import tracking_context, line_tracking
     context = tracking_context(db)
     lines = db.scalars(select(FabricProcurementLine).where(*where).order_by(FabricProcurementLine.updated_at.desc(), FabricProcurementLine.id))
-    items = [{"id": line.id, "revision": line.revision, "updated_at": line.updated_at, "facts": json.loads(line.payload_json),
+    items = [{"id": line.id, "revision": line.revision, "updated_at": line.updated_at, "facts": compatible_price(json.loads(line.payload_json)),
               **line_tracking(line, context)} for line in lines]
     from app.services.fabric_master import material_info, records
     master_records = records(db)
@@ -407,7 +426,7 @@ def line_detail(db, line_id):
     from app.services.fabric_master import material_info, records, ready
     from app.models.fabric_master import FabricChaseResolution
     resolutions = list(db.scalars(select(FabricChaseResolution).where(FabricChaseResolution.factory_id == FACTORY, FabricChaseResolution.source_line_id == line_id).order_by(FabricChaseResolution.revision.desc()))) if ready(db) else []
-    return {"id": line.id, "active": line.status != "WITHDRAWN", "facts": json.loads(line.payload_json), "revision": line.revision, **line_tracking(line, tracking_context(db)),
+    return {"id": line.id, "active": line.status != "WITHDRAWN", "facts": compatible_price(json.loads(line.payload_json)), "revision": line.revision, **line_tracking(line, tracking_context(db)),
             **material_info(json.loads(line.payload_json), records(db)),
             "available_locations": [{"id": r.id, "label": f"{json.loads(r.data_json).get('warehouse', '')}／{r.code}", "code": r.code, "name": r.name, "warehouse": json.loads(r.data_json).get("warehouse", ""), "category": json.loads(r.data_json).get("category", "")} for r in records(db) if r.kind == "LOCATION" and r.status == "ACTIVE"],
             "chase_resolution_history": [{"id": r.id, "revision": r.revision, "starting_quantity": r.starting_quantity, "evidence": r.evidence, "cutoff": json.loads(r.cutoff_json), "actor_name": r.actor_name, "occurred_at": r.occurred_at} for r in resolutions],

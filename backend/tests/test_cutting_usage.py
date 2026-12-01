@@ -7,7 +7,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import text
-from test_cutting_materials import (bridge, client, flow, planned, actor, request_body, send, issue,
+from test_cutting_materials import (bridge, client, flow, planned, actor, request_body, send,
     decision, warehouse_post, warehouse_view, ledger)
 from test_cutting_ops import BASE, command
 from app.services import cutting_usage as usage
@@ -23,7 +23,10 @@ def custody(bridge):
         with Operations.context(MigrationContext.configure(conn)):
             migration['upgrade']()
     p.cutting_auth['user']=actor('material_request','material_receive','usage_write','usage_review','cost_read','cost_write')
-    r=send(p,'request',request_body(p));i=issue(p,r)
+    r=send(p,'request',request_body(p))
+    i=warehouse_post(p, 'ISSUE', original_id=r['id'], batch_id=p.stock_id, quantity='4',
+                     counterparty='R01', source_no='CUT-PAPER-004')
+    assert i['data']['source_no'] == 'CUT-PAPER-004'
     receipt=send(p,'receive',decision(p,i,quantity='4'))
     p.issue_id=i['id'];p.receipt_id=receipt['id']
     return p
@@ -173,6 +176,34 @@ def test_dependency_removing_void_day_limits_later_returns_and_receipt_voids(cus
     warehouse_post(p,'RETURN',409,original_id=p.issue_id,quantity='2',location_id='bin',business_date='2026-10-11')
     send(p,'void',decision(p,{'id':p.receipt_id})|{'business_date':'2026-10-11'},409)
     warehouse_post(p,'RETURN',original_id=p.issue_id,quantity='2',location_id='bin',business_date='2026-10-12')
+
+
+def test_return_limit_keeps_old_snapshot_while_cutting_consumption_commits_in_wal(custody, monkeypatch):
+    from threading import Event
+    from app.services import warehouse_operations as wh
+    p = custody
+    with p.engine.connect() as conn:
+        assert conn.exec_driver_sql('PRAGMA journal_mode=WAL').scalar_one() == 'wal'
+    started, committed = Event(), Event()
+    original = wh.warehouse_return_limits
+    def pause_before_reading_usage(db, entries, day, issue_id=None):
+        if issue_id == p.issue_id and not committed.is_set():
+            started.set()
+            assert committed.wait(10)
+        return original(db, entries, day, issue_id)
+    monkeypatch.setattr(wh, 'warehouse_return_limits', pause_before_reading_usage)
+    url = '/api/warehouse-operations/fabric/return-limit'
+    params = dict(factory_id='huakang-c', issue_id=p.issue_id, day='2026-10-10')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(p.get, url, params=params)
+        try:
+            assert started.wait(10)
+            consume(p)
+        finally:
+            committed.set()
+        result = first.result(timeout=10)
+    assert result.status_code == 200 and result.json()['quantity'] == '4'
+    assert p.get(url, params=params).json()['quantity'] == '1.5'
 
 
 def test_usage_read_serializes_warehouse_and_usage_snapshots(custody,monkeypatch):

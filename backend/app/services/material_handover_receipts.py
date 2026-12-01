@@ -51,6 +51,9 @@ def reversals_by_receipt(entries):
 
 
 def manual_receipts(db, entries, *, include_purchase=True):
+    from app.services.fabric_receipt_metadata import ReceiptMetadata
+    from app.services.warehouse_operations import RECEIPT_METADATA_KIND
+    metadata = ReceiptMetadata(entry for entry in entries.values() if entry['kind'] == RECEIPT_METADATA_KIND)
     for entry in entries.values():
         body = entry['data']
         if entry['kind'] == handover.inventory.MANUAL_RECEIPT_KIND:
@@ -59,6 +62,7 @@ def manual_receipts(db, entries, *, include_purchase=True):
                 continue
             purchase = entries.get(ids[0], {}).get('data', {}).get('procurement_receipt', {})
             facts = purchase.get('source_facts', {})
+            body = metadata.receipt({**body, 'id': entry['id']})
             yield dict(id=ids[0], reference=body['delivery_reference'], date=entry['business_date'],
                 counterparty=body['facts']['supplier'], supplier_id=body['supplier_id'], item_code=body['facts']['material_code'],
                 unit=body['unit'], quantity=body['quantity'], production_no=facts.get('production_no', ''),
@@ -68,11 +72,13 @@ def manual_receipts(db, entries, *, include_purchase=True):
             continue
         if entry['kind'] != 'RECEIPT' or body.get('handover_document_id') or body.get('manual_receipt_id'):
             continue
-        yield dict(id=entry['id'], reference=body.get('source_no', ''), date=entry['business_date'],
+        displayed = metadata.batch({'dye_lot': body.get('lot', ''), 'roll_no': body.get('roll_no', '')}, entry['id'])
+        yield dict(id=entry['id'], reference=metadata.headers.get(entry['id'], {}).get('delivery_reference', body.get('source_no', '')),
+            date=entry['business_date'],
             counterparty=body.get('counterparty', ''), supplier_id='', item_code=body['item_code'], unit=body['unit'],
             quantity=body['quantity'], production_no=body.get('production_no', ''),
             contract_no=body.get('contract_no', ''), order_no='', purchase_ids=(), parts=[{
-                'lot': body.get('lot', ''), 'roll_no': body.get('roll_no', ''), 'location': body.get('location', ''),
+                'lot': displayed['dye_lot'], 'roll_no': displayed['roll_no'], 'location': body.get('location', ''),
             }])
     if not include_purchase:
         return
@@ -80,6 +86,7 @@ def manual_receipts(db, entries, *, include_purchase=True):
         if Decimal(row.quantity) <= 0:
             continue
         facts, body = json.loads(row.source_json), json.loads(row.payload_json)
+        body = metadata.receipt({**body, 'id': row.id})
         supplier = (body.get('master_references') or {}).get('supplier') or {}
         parts = [{'lot': part.get('dye_lot', ''), 'roll_no': part.get('roll_no', ''), 'location': part.get('location', '')}
                  for part in (body.get('receipt_lines') or []) if part.get('batch_id')]

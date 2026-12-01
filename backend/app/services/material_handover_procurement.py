@@ -5,7 +5,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import inspect, select
+from sqlalchemy import func, inspect, select
 
 from app.models.fabric_procurement import FabricProcurementLine
 from app.models.material_handover import HandoverDocument, HandoverEvent
@@ -39,7 +39,7 @@ def purchase_choice(source, facts, progress, *, can_receive=True, exact=False, q
         production_no=facts.get('production_no', ''), plan_no=facts.get('plan_no', ''),
         contract_no=facts.get('contract_no', ''), supplier=facts.get('supplier', ''),
         item_code=facts.get('material_code', ''), item_name=facts.get('material_name', ''), unit=facts.get('unit', ''),
-        purchase_price=purchase_price_reference(facts), ordered_quantity=facts.get('ordered_quantity'),
+        purchase_price=purchase_price_reference(facts), ordered_quantity=facts.get('ordered_quantity'), customer_name=facts.get('customer_name', ''),
         ordered_quantity_matches=quantity_match, primary_match=exact, suggested=suggested,
         can_receive=can_receive and not progress['receipt_identity_review_required'] and not progress['receipt_quantity_conflict'])
 
@@ -161,7 +161,7 @@ def prepare_links(db, actor, row, data, selections):
                 raise HTTPException(422, '请为本次实收选择对应采购待收明细，避免库存与欠货不同步')
             if part.expected_source_revision is not None or part.expected_receipt_count is not None or part.difference_reason:
                 raise HTTPException(422, '没有采购来源时不能提交采购版本或超收说明')
-            results.append({})
+            results.append({'procurement_pending_reason': '收料时未匹配采购明细'})
             continue
         if not all(can(actor, permission, FACTORY, 'pmc-warehouse') for permission in
                    ('fabric_warehouse:read', 'fabric_warehouse:receive')):
@@ -180,22 +180,36 @@ def prepare_links(db, actor, row, data, selections):
     return results
 
 
-def purchase_attributions(db):
+def purchase_attributions(db, *, through=None):
     """Read later purchase attribution without updating the original stock operation."""
     result = {}
     inspector = inspect(db.connection())
     streams = []
     if inspector.has_table(HandoverEvent.__tablename__):
-        streams.append(select(HandoverEvent.detail_json).where(
-            HandoverEvent.factory_id == FACTORY, HandoverEvent.kind == PURCHASE_LINK_KIND))
+        rows = select(HandoverEvent.detail_json).where(
+            HandoverEvent.factory_id == FACTORY, HandoverEvent.kind == PURCHASE_LINK_KIND)
+        if through:
+            rows = rows.where(func.substr(HandoverEvent.occurred_at, 1, 10) <= through)
+        streams.append(rows)
     if inspector.has_table(WarehouseOperation.__tablename__):
-        streams.append(select(WarehouseOperation.payload_json).where(WarehouseOperation.factory_id == FACTORY,
-            WarehouseOperation.warehouse == 'fabric', WarehouseOperation.kind == MANUAL_PURCHASE_LINK_KIND))
+        rows = select(WarehouseOperation.payload_json).where(WarehouseOperation.factory_id == FACTORY,
+            WarehouseOperation.warehouse == 'fabric', WarehouseOperation.kind == MANUAL_PURCHASE_LINK_KIND)
+        if through:
+            rows = rows.where(WarehouseOperation.business_date <= through)
+        streams.append(rows)
     for raw in (raw for stream in streams for raw in db.scalars(stream)):
         event = json.loads(raw)
         for identifier in event['operation_ids']:
             result[identifier] = event['procurement_receipt']
     return result
+
+
+def apply_purchase_attribution(entry, links, *, include_customer=True):
+    body = entry['data']
+    if entry['kind'] == 'RECEIPT' and not body.get('procurement_receipt') and (link := links.get(entry['id'])):
+        body['procurement_receipt'] = link
+        if include_customer:
+            body['customer_name'] = (link.get('source_facts', {}).get('customer_name') or '').strip()
 
 
 def linked_operations(db):

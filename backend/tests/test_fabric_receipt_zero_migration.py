@@ -93,5 +93,7 @@ def test_postgresql_upgrade_emits_only_drop_add_check_and_head_is_linear():
     config = Config()
     config.set_main_option('script_location', str(VERSIONS.parent))
     script = ScriptDirectory.from_config(config)
-    assert script.get_current_head() == current.revision
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert current.revision in {revision.revision for revision in script.iterate_revisions(heads[0], 'base')}
     assert current.down_revision == '20261022_0175'
