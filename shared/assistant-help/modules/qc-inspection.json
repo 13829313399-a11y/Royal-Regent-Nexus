@@ -198,7 +198,7 @@
       {
         "path": "services/qc-department/qc-photo-shapes.js",
         "symbol": "function textEditor",
-        "sha256": "4b9b77f6caaf3eaab698a0682116c4c74d48daea285629c73b39145d40d5f4fc"
+        "sha256": "76a6e276f4969063bce1497c3675811d5dde6cf088a40b494d6674e51bbc06fd"
       },
       {
         "path": "services/qc-department/mobile-inspection/app.js",
@@ -206,8 +206,8 @@
         "sha256": "72c4b2e3edf58390a7f4f3a53ac50a74c2b54e72cc92be90755cd4333c9cedc6"
       }
     ],
-    "knowledge_version": "2026-12-01-qc-review-photo-fixes",
-    "verified_commit": "6bfca1a9",
+    "knowledge_version": "2026-12-01-qc-photo-text-anchor",
+    "verified_commit": "1cc2816a",
     "status": "verified"
   }
 ]
