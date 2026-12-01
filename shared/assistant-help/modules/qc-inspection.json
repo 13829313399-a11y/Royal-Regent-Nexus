@@ -44,7 +44,7 @@
         "description": "在电脑验货台（本厂主管、经理也可在待审核列表操作；已审核列表仅限 QC_test）点击或拖选非编辑区、勾选记录或按当前筛选全选，然后点击「删除所选」并核对确认。已审核记录删除后同步撤出验货汇总和日、周、月、年报表；保留后台审计快照，客排期原始订单保持不变，可重新推送已删除的任务。升级前的历史记录也能直接删除；无法核验版本时，QC 记录仍会撤出，历史库原件标记待核对。",
         "anchor_id": "qc-inspection.overview",
         "precondition": "电脑验货台：本厂同时具备 qc_inspection:order_write 和 qc_inspection:result_write，或持有专用删权。待审核：本厂具备审核、订单及结果写入权的固定 QC 主管、经理，或该厂的 QC_test。已审核直接删除：仅限持有该厂 qc_inspection:record_delete 的 QC_test。",
-        "completion": "核对删除条数与历史库处理状态；已审核记录可同时核对验货汇总和报告中心。"
+        "completion": "核对删除条数与逐条结果。待审核单的关联任务若已审核，会保留该单；先核对任务并反审核，再决定是否删除。已审核记录删除后可核对验货汇总和报告中心。"
       },
       {
         "title": "在完整报告中补录",
@@ -58,7 +58,7 @@
       {
         "path": "backend/app/api/qc_department.py",
         "symbol": "inspection_sheet_request",
-        "sha256": "b85ead6faa1189a82f084614c7147dc9358673adbfe1eefa54cbbde09d2478bb"
+        "sha256": "42a8b8155032f74c11571da316cb3cbd3e5ed1856d6271c93438c1f7912e1957"
       },
       {
         "path": "src/views/QcOperationsCenterView.vue",
@@ -73,7 +73,7 @@
       {
         "path": "backend/app/services/qc_inspection_sheet.py",
         "symbol": "def save",
-        "sha256": "0aef2d243c0bebab0ab616ae0de11a72553b0d43d06e9a9594b7a94a0df6d2b1"
+        "sha256": "1868336325ebbec345b25b5b1501f9619be836cb13a247d698672beb4745a62e"
       },
       {
         "path": "services/qc-department/qc-inspection-sheet.js",
@@ -103,7 +103,7 @@
       {
         "path": "services/qc-department/qc-inspection-summary.js",
         "symbol": "async function load",
-        "sha256": "f569a5e27a626dda8ec05a31ddee50a3c94ed6021a5143019e7d7236c2a84c5f"
+        "sha256": "2670aeaa7a8dc93299159131236889767fd92296f0b78f96637fd9eed488a72a"
       },
       {
         "path": "backend/app/services/qc_weekly_templates.py",
@@ -198,16 +198,16 @@
       {
         "path": "services/qc-department/qc-photo-shapes.js",
         "symbol": "function textEditor",
-        "sha256": "a2e1add699e7efba7d947d7c654a2791d92bea6736c6d81e71e6197b3ef0afaa"
+        "sha256": "76a6e276f4969063bce1497c3675811d5dde6cf088a40b494d6674e51bbc06fd"
       },
       {
         "path": "services/qc-department/mobile-inspection/app.js",
         "symbol": "function showPhoto",
-        "sha256": "76ea596e93a011430b1da1e27c4dfd2a75ccbd2b7102c2d6edd093e9b605a011"
+        "sha256": "72c4b2e3edf58390a7f4f3a53ac50a74c2b54e72cc92be90755cd4333c9cedc6"
       }
     ],
-    "knowledge_version": "2026-12-01-qc-photo-text",
-    "verified_commit": "54724620",
+    "knowledge_version": "2026-12-01-qc-photo-text-anchor",
+    "verified_commit": "1cc2816a",
     "status": "verified"
   }
 ]

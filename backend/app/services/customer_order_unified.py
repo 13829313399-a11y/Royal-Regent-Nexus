@@ -410,6 +410,8 @@ def _enrich_row(
         "unit_price_hkd": "unit_price_hkd",
     }
     for target, source in inherited.items():
+        if row.get('_zuru_special_pack') and target == 'units_per_carton':
+            continue  # Historical packaging cannot establish this mixed order's unit basis.
         if row.get('_huakang_customer') == '360' and target in {'standard', 'packaging'}:
             continue
         if (row.get('_regional_customer') == 'ubtech' or row.get('_zuru_customer') or row.get('_jakks_supplementary') or row.get('price_basis') == 'incomplete' or row.get('_huaxing_customer') == 'shushupapa') and target == 'unit_price_hkd':
@@ -1424,7 +1426,9 @@ def create_unified_customer_preview(
                            for issue in row.get('issues', []))
     _mark_batch_duplicates(detail_rows)
     if customer_code == 'zuru':
+        from .customer_order_zuru import finish_row
         for row in detail_rows:
+            finish_row(row)
             for issue in row['issues']:
                 if issue.get('code') in huaxing.DUPLICATE_CODES:
                     issue.update(severity='warning', can_skip=False, skip_key='', skip_label='')
@@ -1648,7 +1652,9 @@ def _write_item_row(worksheet, row_number: int, row: dict[str, Any]) -> None:
             worksheet.cell(row_number, column).data_type = 's'
     quantity_cell = worksheet.cell(row_number, 11)
     units_cell = worksheet.cell(row_number, 12)
-    if quantity_cell.value is not None and units_cell.value not in (None, 0):
+    if row.get('_zuru_special_pack'):
+        worksheet.cell(row_number, 13).value = _excel_value(_number(row.get('carton_count')))
+    elif quantity_cell.value is not None and units_cell.value not in (None, 0):
         worksheet.cell(row_number, 13).value = (
             f"=CEILING(K{row_number}/L{row_number},1)" if row.get("_huakang_customer") or row.get("_zuru_customer") or row.get('_regional_customer') == 'ubtech'
             else f"=K{row_number}/L{row_number}"

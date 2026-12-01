@@ -70,6 +70,11 @@ def _out(row, *, merge_current_defaults=False):
         # A frozen snapshot must never acquire parameters introduced after creation.
         return result
     defaults = _default(result.factory_id, result.customer_id)
+    # Current EDU settings no longer expose a multiplier on the quoted route price.
+    if result.customer_id == "edu":
+        result.rates.pop("small_order_multiplier", None)
+        if result.rate_definitions:
+            result.rate_definitions.pop("small_order_multiplier", None)
     return result.model_copy(update={
         "rates": {**defaults.rates, **result.rates},
         "texts": {**defaults.texts, **result.texts},

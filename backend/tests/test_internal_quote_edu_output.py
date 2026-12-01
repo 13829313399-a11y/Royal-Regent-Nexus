@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -138,6 +139,17 @@ def test_edu_preview_and_download_use_the_same_price(monkeypatch, tmp_path):
         path.write_bytes(download.content)
         with closing(load_workbook(path)) as book:
             sheet = book["报价明细"]
+            mapping = json.loads("".join(
+                row[10] for row in book["结构化数据"].values if row[0] == "customer_mapping"
+            ))
+            assert mapping["version"] == "edu-v1"
+            assert set(mapping["offer_cells"]) == {"3000", "5000", "10000"}
+            values = WorkbookValues(book)
+            for tier_refs in mapping["offer_cells"].values():
+                ref, = tier_refs
+                assert mapping["amount_cells"][ref] == pytest.approx(values.cell(sheet.title, ref))
+            resin_ref = f"D{_find_row(sheet, 2, '料价')}"
+            assert mapping["amount_cells"][resin_ref] == pytest.approx(values.cell(sheet.title, resin_ref))
             row = _find_row(sheet, 2, "报价（MOQ5K）")
             price = WorkbookValues(book).cell(sheet.title, f"D{row}")
             assert float(layout["quote_price_hkd"]) == pytest.approx(price, abs=.00005)

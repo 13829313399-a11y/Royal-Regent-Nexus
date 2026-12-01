@@ -17,7 +17,8 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from .zuru_original import SourceBook, key, text, iso_date, xml_bytes, NS, XML
 
 MAX_FILES = 10
-MAX_BYTES = 35 * 1024**2  # aggregate references, not per-file allowance
+MAX_FILE_BYTES = 35 * 1024**2
+MAX_BYTES = 100 * 1024**2  # aggregate references; each XLSX remains bounded
 BUNDLE_MARKER = 'zuru-references-v1.json'
 SCHEMA = 'zuru-original-summary-v1'
 SUMMARY = [
@@ -35,7 +36,7 @@ ALIASES = {
     'country': ['走货国家', '走货国家/规格'],
     'contract_no': ['ZURU PO NO#', '正单合同号', 'PO号'],
     'po_no': ['第三方客户 PO NO#', '客PO'],
-    'reference_no': ['SKU'], 'product_no': ['ITEM#(货号)', 'ITEM#', '产品货号', '货号#'],
+    'reference_no': ['SKU', '序号'], 'product_no': ['ITEM#(货号)', 'ITEM#', '产品货号', '货号#', '货号'],
     'product_name_zh': ['货品名称', '产品名称', '中文名'],
     'quantity': ['PO数量(只)', 'PO数量', 'PO数量(pcs)'],
     'inner_pack': ['内箱装箱数量(只)', '内箱装箱数量(pcs)'],
@@ -51,9 +52,11 @@ DATES = {'source_order_date', 'requested_ship_date', 'inspection_date'}
 
 def pack_references(files):
     if not 1 <= len(files) <= MAX_FILES or sum(len(b) for _, b in files) > MAX_BYTES:
-        raise ValueError('ZURU 参照排期最多10份，合计不超过35MB')
+        raise ValueError('ZURU 参照排期最多10份，合计不超过100MB')
     if any(not b or not n.lower().endswith('.xlsx') for n, b in files):
         raise ValueError('ZURU 参照排期必须是非空 XLSX 文件')
+    if any(len(b) > MAX_FILE_BYTES for _, b in files):
+        raise ValueError('每份 ZURU 参照排期不能超过35MB')
     if len(files) == 1:
         return files[0]
     output = BytesIO()
@@ -70,9 +73,11 @@ def pack_references(files):
 
 def unpack_references(name, content):
     if len(content) > MAX_BYTES + 65536:
-        raise ValueError('ZURU 参照排期超过35MB')
+        raise ValueError('ZURU 参照排期合计超过100MB')
     with ZipFile(BytesIO(content)) as archive:
         if BUNDLE_MARKER not in archive.namelist():
+            if not content or len(content) > MAX_FILE_BYTES:
+                raise ValueError('每份 ZURU 参照排期必须非空且不能超过35MB')
             return [(name, content)]
         infos = archive.infolist()
         if len(infos) > MAX_FILES + 1 or len({i.filename for i in infos}) != len(infos) or any(i.flag_bits & 1 for i in infos):
@@ -86,6 +91,8 @@ def unpack_references(name, content):
         for i, entry in enumerate(entries):
             if entry.get('path') != f'reference-{i:02d}.xlsx' or not entry.get('name', '').lower().endswith('.xlsx'):
                 raise ValueError('ZURU 参照文件路径无效')
+            if not 0 < archive.getinfo(entry['path']).file_size <= MAX_FILE_BYTES:
+                raise ValueError('每份 ZURU 参照排期必须非空且不能超过35MB')
             data = archive.read(entry['path'])
             if sha256(data).hexdigest() != entry['sha256']:
                 raise ValueError('ZURU 参照文件校验失败')
@@ -105,16 +112,20 @@ async def read_uploads(customer, first, extra=()):
         name = (upload.filename or '').replace('\\', '/').rsplit('/', 1)[-1]
         if not name.lower().endswith('.xlsx') or name.startswith('._'):
             raise HTTPException(400, '客户排期只支持真实的 XLSX 文件')
-        content = await upload.read(MAX_BYTES + 1)
+        content = await upload.read(MAX_FILE_BYTES + 1)
         total += len(content)
-        if not content or total > MAX_BYTES:
-            raise HTTPException(400, '客户排期为空或合计超过35MB')
+        if not content:
+            raise HTTPException(400, f'{name}：客户排期为空，请重新选择文件')
+        if len(content) > MAX_FILE_BYTES:
+            raise HTTPException(400, f'{name}：单份客户排期超过35MB')
+        if total > MAX_BYTES:
+            raise HTTPException(400, 'ZURU 参照排期合计超过100MB，请缩小批次')
         files.append((name, content))
     return pack_references(files)
 
 
 def family(value):
-    match = re.match(r'^(\d{4,5})(?:[A-Z]|-|$)', key(value))
+    match = re.match(r'^(\d{4,14})(?:[A-Z]|-|$)', key(value))
     return match.group(1) if match else ''
 
 
@@ -146,8 +157,10 @@ def references(name, content):
                         mapping = {field: col for field, aliases in ALIASES.items() for col, v in values.items() if key(v) in {key(a) for a in aliases}}
                         if {'contract_no', 'product_no', 'quantity'} <= mapping.keys() and ('requested_ship_date' in mapping or 'reference_no' in mapping):
                             header, fields = number, mapping
-                            labels = {column_index_from_string(c): v for c, v in values.items()}
-                            if max(labels) > 256:
+                            # WPS can leave a stray date at XFD1; only mapped
+                            # headers beyond the supported range are a schema error.
+                            labels = {column_index_from_string(c): v for c, v in values.items() if column_index_from_string(c) <= 256}
+                            if any(column_index_from_string(c) > 256 for c in fields.values()):
                                 raise ValueError(f'{filename}/{sheet}有效表头超过256列')
                         continue
                     if header and number > header:
@@ -232,11 +245,8 @@ def resolve(rows, layouts, history, edited=()):
         for field, label in [('requested_ship_date', '走货期'), ('product_name_zh', '中文品名'), ('unit_price_usd', '美元单价')]:
             if not row.get(field):
                 warning(row, 'zuru_reference_missing_' + field, f'{label}暂无可靠来源，留空，可直接生成后补填。', field)
-        try:
-            q, pack = Decimal(text(row['quantity'])), Decimal(text(row['units_per_carton']))
-            row['carton_count'] = str(q / pack) if pack > 0 else ''
-        except (InvalidOperation, ZeroDivisionError):
-            row['carton_count'] = ''
+        from .customer_order_zuru import refresh_cartons
+        refresh_cartons(row)
         row['target_template'] = 'ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1'
         row['item_sheet_name'] = '新单数据'
         row['customer_country'] = ' / '.join(filter(None, [row['customer_name'], row['country']]))

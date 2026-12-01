@@ -1856,6 +1856,12 @@ def _write_transport_inputs(sheet, start_row, routes, sales_section, cuft_ref, q
     return start_row + len(labels), results
 
 
+def _is_huaxing_edu(quote):
+    return getattr(quote, "factory_id", "") == "huaxing" and re.fullmatch(
+        r"edu(?:[\s-]*science)?", _plain_text(getattr(quote, "customer", "")), re.IGNORECASE
+    ) is not None
+
+
 def _highlight_edu_route_prices(sheet, routes, first_column, pricing_by_moq):
     # Older saved summaries have route names only. Prefer the frozen key when present.
     legacy_keys = {"".join(name.lower().split()): key for key, name, *_ in FREIGHT_ROUTE_DEFINITIONS}
@@ -1865,6 +1871,7 @@ def _highlight_edu_route_prices(sheet, routes, first_column, pricing_by_moq):
         for moq, route_key in EDU_ROUTE_BY_MOQ.items():
             if key == route_key and moq in pricing_by_moq:
                 tier = pricing_by_moq[moq]
+                sheet._edu_offer_cells.setdefault(str(moq), []).append(sheet.cell(tier["quote_row"], column).coordinate)
                 for row in ("markup_row", "settlement_row", "quote_row", "usd_row"):
                     sheet.cell(tier[row], column).fill = EDU_HIGHLIGHT
 
@@ -1912,9 +1919,7 @@ def _build_summary_sheet(
     sheet = workbook.active
     sheet.title = "报价明细"
     sheet.sheet_view.showGridLines = True
-    is_edu = getattr(quote, "factory_id", "") == "huaxing" and re.fullmatch(
-        r"edu(?:[\s-]*science)?", _plain_text(getattr(quote, "customer", "")), re.IGNORECASE
-    ) is not None
+    is_edu = _is_huaxing_edu(quote)
     by_code = {section.department: section for section in sections}
     sales_section = by_code.get("sales")
     carton_inputs_incomplete = False
@@ -3211,7 +3216,11 @@ def _build_summary_sheet(
     if edu_molding_detail_indices:
         sheet._quote_output_price_cell = f"D{active_pricing['quote_row']}"
     if is_edu and rendered_route_fee_rows:
+        sheet._edu_offer_cells = {}
         _highlight_edu_route_prices(sheet, route_rows, route_start_column, pricing_by_moq)
+        sheet._edu_amount_cells = [
+            f"D{row}" for row in range(detail_start_row, detail_data_end_row + 1)
+        ] + [f"D{subtotal_row}", f"E{mold_total_row}"]
 
     test_adjusted_cells: dict[int, str] = {}
     for offset, test_tier in enumerate(testing_display_rows, start=1):
@@ -5203,7 +5212,7 @@ def _build_structured_data_sheet(
     reference_snapshot: dict[str, Any],
     customer_mapping: dict[str, Any] | None = None,
 ) -> None:
-    sheet = workbook.create_sheet("结构化数据")
+    sheet = workbook["结构化数据"] if "结构化数据" in workbook.sheetnames else workbook.create_sheet("结构化数据")
     _style_title(sheet, "P4 客价转换结构化数据", 12)
     _body_row(
         sheet,
@@ -5707,19 +5716,28 @@ def build_internal_quote_workbook_model(
     _build_sewing_sheet(workbook, by_code.get("sewing"), reference_snapshot or {})
     _build_hair_sheet(workbook, by_code.get("hair"))
     _build_assembly_sheet(workbook, by_code.get("assembly"))
+    edu_mapping = None
     if manifest.get("release_stage") in {"p4_final_approved", "p4_direct_issued"}:
         from app.services.internal_quote_dickie import build_dickie_handoff
         customer_mapping = build_dickie_handoff(quote, sections, reference_snapshot or {}, cost_context or {})
-        if quote.factory_id == "huaxing" and quote.customer.strip().lower() == "buzzbee":
+        edu = _is_huaxing_edu(quote)
+        if edu or (quote.factory_id == "huaxing" and quote.customer.strip().lower() == "buzzbee"):
             customer_mapping = {
-                "version": "buzzbee-v2", "factory_id": quote.factory_id,
+                "version": "edu-v1" if edu else "buzzbee-v2", "factory_id": quote.factory_id,
                 "quote_no": quote.quote_no, "version_label": quote.version_label,
                 "customer": quote.customer, "product_name": quote.product_name,
                 "quote_date": str(quote.created_at)[:10],
                 "formula_version": quote.formula_version,
                 "reference_snapshot_id": quote.reference_snapshot_id,
             }
-        _build_structured_data_sheet(workbook, quote, sections, reference_snapshot or {}, customer_mapping)
+            if edu:
+                customer_mapping["offer_cells"] = getattr(workbook["报价明细"], "_edu_offer_cells", {})
+                edu_mapping = customer_mapping
+        if edu_mapping is None:
+            _build_structured_data_sheet(workbook, quote, sections, reference_snapshot or {}, customer_mapping)
+        else:
+            # Preserve the original sheet position until price-basis formulas are bound.
+            workbook.create_sheet("结构化数据")
     _build_approval_sheet(workbook, quote, sections, manifest)
     for technical_sheet in workbook.worksheets[1:]:
         technical_sheet.sheet_state = "veryHidden"
@@ -5733,6 +5751,21 @@ def build_internal_quote_workbook_model(
     from app.services.internal_quote_price_basis import append_price_basis
     material_cells = append_price_basis(workbook, quote, sections, reference_snapshot or {})
     _append_purchase_formulas(workbook, by_code.get("engineering"), material_cells)
+    if edu_mapping is not None:
+        from app.services.internal_quote_workbook_view import WorkbookValues
+        summary = workbook["报价明细"]
+        evaluator = WorkbookValues(workbook)
+        addresses = list(getattr(summary, "_edu_amount_cells", ()))
+        for references in edu_mapping["offer_cells"].values():
+            addresses.extend(references)
+        amounts = {}
+        for address in addresses:
+            try:
+                amounts[address] = evaluator.cell(summary.title, address)
+            except (ArithmeticError, ValueError):
+                amounts[address] = None
+        edu_mapping["amount_cells"] = amounts
+        _build_structured_data_sheet(workbook, quote, sections, reference_snapshot or {}, edu_mapping)
     workbook.active = 0
     workbook.calculation.fullCalcOnLoad = True
     workbook.calculation.forceFullCalc = True

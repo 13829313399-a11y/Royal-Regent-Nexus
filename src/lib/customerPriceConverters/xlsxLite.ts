@@ -110,7 +110,7 @@ function columnNameToIndex(columnName: string) {
   return columnName.split('').reduce((total, char) => total * 26 + char.charCodeAt(0) - 64, 0) - 1
 }
 
-function columnIndexToName(columnIndex: number) {
+export function columnIndexToName(columnIndex: number) {
   let index = columnIndex + 1
   let name = ''
 
