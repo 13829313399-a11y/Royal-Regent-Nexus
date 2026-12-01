@@ -14,7 +14,8 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from .zuru_original import SourceBook, iso_date, key, numeric, text
 
 INPUT_TEMPLATE = 'HUAXING_ZURU_PO_V2'
-UNSUPPORTED = r'CANCEL(?:LED|ED|LATION)?|DO\s+NOT\s+SHIP|\bMPO\b|\bRFQ\b|MIXED|PALLET|取消|撤销|混装|卡板'
+UNSUPPORTED = r'CANCEL(?:LED|ED|LATION)?|DO\s+NOT\s+SHIP|\bMPO\b|\bRFQ\b|取消|撤销'
+SPECIAL_PACK = r'\bMIX(?:ED)?\b|\bPALLET\b|\bDISPLAY\b|\bPDQ\b|混装|卡板|展示架'
 CRITICAL = {'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS', 'DELIVERYDATE', 'OUTER',
             'INNER', 'PRICEUSD', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO'}
 
@@ -132,7 +133,7 @@ def parse_po(name, content):
     if suffix not in {'.xlsx', '.pdf'}:
         raise ValueError(f'{name}：请上传 ZURU 原生 PDF 或转换并核对后的 .xlsx 订单')
     if re.search(UNSUPPORTED, Path(name).stem, re.I):
-        raise ValueError(f'{name}：取消/MPO/混装/卡板文件不能作为普通正单导入')
+        raise ValueError(f'{name}：取消/MPO/RFQ 文件不能作为普通正单导入')
     if suffix == '.pdf':
         from .customer_order_zuru_pdf import PdfSourceBook
         book = PdfSourceBook(content, name)
@@ -150,7 +151,7 @@ def parse_po(name, content):
                for _, cells, _ in rows for v in cells.values()):
             raise ValueError('PO 含 Excel 错误值，请核对原件')
         if any(re.search(UNSUPPORTED, text(v), re.I) for n, cells, _ in rows if n <= 4 for v in cells.values()):
-            raise ValueError('标题为取消/MPO/混装/卡板等未支持类型')
+            raise ValueError('标题为取消/MPO/RFQ 等未支持类型')
         if not any('ZURU' in key(v) for n, cells, _ in rows if n <= 12 for v in cells.values()):
             raise ValueError('未识别 ZURU 标识')
 
@@ -182,10 +183,11 @@ def parse_po(name, content):
         if len(headers) != 1:
             raise ValueError('未找到唯一的 SKU-SPEC / QTY PCS 明细表头')
         start, columns = headers[0]
-        if not {'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS', 'DELIVERYDATE', 'PRICEUSD'} <= columns.keys():
+        if not {'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS'} <= columns.keys():
             raise ValueError('PO 明细缺少已确认字段，不能猜测列位置')
         raw_lines, total = _details(rows, start, columns)
         lines, seen = [], set()
+        special_title = any(re.search(SPECIAL_PACK, text(v), re.I) for n, cells, _ in rows if n <= 4 for v in cells.values())
         for source_rows, cells in raw_lines:
             def get(field):
                 return cells.get(columns.get(field))
@@ -198,13 +200,21 @@ def parse_po(name, content):
                 raise ValueError(f'Line {line} SKU 与完整 SKU-SPEC 缺失或不一致')
             qty = numeric(get('QTYPCS'), '数量', integer=True, positive=True)
             outer = numeric(get('OUTER'), '外箱装箱数', integer=True, positive=True, optional=True)
-            boxes = numeric(get('TOTALCTNS'), '箱数', integer=True, optional=True)
+            special_pack = bool(special_title or re.search(SPECIAL_PACK, text(get('NAME')), re.I))
+            boxes = numeric(get('TOTALCTNS'), '箱数', integer=not special_pack, optional=True)
             warnings = []
-            if outer is None and boxes and qty % boxes == 0:
+            if special_pack:
+                warnings.append('混装／卡板／展示架：按原单 PCS 数量及完整货号录入，保留原箱数、单价和金额，不拆分子件或换算包装单位；请核对口径')
+            for field, label in [('PRICEUSD', '美元单价'), ('TOTALUSD', '美元金额')]:
+                if not text(get(field)):
+                    warnings.append(f'{label}未提供，留空；可先录入后补填')
+            if outer is None and boxes and qty % boxes == 0 and not special_pack:
                 outer = qty // boxes
                 warnings.append('转换表未提供明确 Outer，装箱数由数量÷总箱数核对得出，请复核')
             if outer is not None and boxes is not None and qty != outer * boxes:
-                raise ValueError(f'Line {line} 数量与外箱装箱数×箱数不符，须核对混装口径')
+                if not special_pack:
+                    raise ValueError(f'Line {line} 数量与外箱装箱数×箱数不符，须核对混装口径')
+                warnings.append('原单数量与装箱数×箱数不一致，分别保留原值，不自动重算箱数')
             price = numeric(get('PRICEUSD'), 'USD单价', optional=True)
             amount = numeric(get('TOTALUSD'), 'USD金额', optional=True)
             if price is not None and amount is not None:
@@ -214,8 +224,11 @@ def parse_po(name, content):
                     digits = len(printed.partition('.')[2])
                     tolerance = Decimal(qty) * Decimal(10) ** -digits / 2 + Decimal('.005')
                     if not 4 <= digits <= 6 or delta > tolerance:
-                        raise ValueError(f'Line {line} 数量×单价与金额不符')
-                    warnings.append('原单显示单价有舍入差，保留原USD单价和原金额，请复核；不自动换算HKD')
+                        if not special_pack:
+                            raise ValueError(f'Line {line} 数量×单价与金额不符')
+                        warnings.append('混装／展示架原金额与 PCS数量×单价不一致，保留原USD单价和原金额；不自动换算')
+                    else:
+                        warnings.append('原单显示单价有舍入差，保留原USD单价和原金额，请复核；不自动换算HKD')
             barcode_columns = [c for c, v in next(c for n, c, _ in rows if n == start).items() if key(v) == 'INDIVIDUALBARCODE']
             barcode = key(cells.get(barcode_columns[0])) if len(barcode_columns) == 1 else ''
             if len(barcode_columns) > 1:
@@ -224,7 +237,7 @@ def parse_po(name, content):
                 inner=numeric(get('INNER'), '内箱装箱数', integer=True, optional=True),
                 name=text(get('NAME')), delivery=_date(get('DELIVERYDATE') or shipment, book.epoch) if text(get('DELIVERYDATE') or shipment) else '',
                 price=price, amount=amount, customer_po=' '.join(text(get('CUSTOMERPO')).split()), barcode=barcode,
-                warnings=warnings, source_rows=source_rows))
+                warnings=warnings, source_rows=source_rows, special_pack=special_pack))
         total_qty = numeric(total.get(columns['QTYPCS']), 'PO总数量', integer=True, positive=True)
         if not lines or sum(r['qty'] for r in lines) != total_qty:
             raise ValueError('明细数量与 PO 总计不一致，不能输出部分订单')
@@ -296,7 +309,10 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
                 po_no=line['customer_po'], customer_name=parsed['customer'] or 'ZURU', country=parsed['country'],
                 product_no=line['spec'], product_name_en=line['name'], product_name_zh='',
                 quantity=str(line['qty']), units_per_carton=str(line['outer']) if line['outer'] else '',
-                carton_count='', standard='', packaging='',
+                carton_count=str(line['boxes']) if line['boxes'] is not None else '', standard='', packaging='',
+                _zuru_special_pack=line.get('special_pack', False),
+                _zuru_source_boxes=str(line['boxes']) if line['boxes'] is not None else '',
+                _zuru_source_outer=str(line['outer']) if line['outer'] is not None else '',
                 requested_ship_date=line['delivery'], line_q='', customer_q='',
                 unit_price_usd=str(line['price']) if line['price'] is not None else '',
                 amount_usd=str(line['amount']) if line['amount'] is not None else '',
@@ -344,12 +360,32 @@ def refresh_edited_history(preview, original, history, overrides=()):
             row['lineage'][field] = '人工更正货号或终端客户后重新核对最新排期唯一历史值'
 
 
+def refresh_cartons(row):
+    """Keep printed cartons when present; mixed units cannot be derived as PCS/Outer."""
+    from .customer_order_unified import _number, _number_text
+    qty, outer = _number(row.get('quantity')), _number(row.get('units_per_carton'))
+    unchanged = qty == _number(row.get('_zuru_source_quantity')) and outer == _number(row.get('_zuru_source_outer'))
+    source = row.get('_zuru_source_boxes', '')
+    if unchanged and source != '':
+        row['carton_count'] = _number_text(_number(source))
+    elif row.get('_zuru_special_pack'):
+        row['carton_count'] = ''
+    else:
+        row['carton_count'] = _number_text(qty / outer) if qty is not None and outer is not None and outer > 0 else ''
+
+
 def finish_row(row):
     from .customer_order_unified import _number, _number_text
+    if row.get('_zuru_special_pack'):
+        refresh_cartons(row)
     qty, price = _number(row.get('quantity')), _number(row.get('unit_price_usd'))
     if qty != _number(row.get('_zuru_source_quantity')) or price != _number(row.get('_zuru_source_price')):
-        row['amount_usd'] = _number_text(qty * price, 2) if qty is not None and price is not None else ''
-        row.setdefault('lineage', {})['amount_usd'] = '人工更正后的数量×USD单价；原单金额保留在原始PO'
+        if row.get('_zuru_special_pack'):
+            row['amount_usd'] = ''
+            row.setdefault('lineage', {})['amount_usd'] = '混装包装口径未确认，数量或单价更正后金额留空，请核对原单'
+        else:
+            row['amount_usd'] = _number_text(qty * price, 2) if qty is not None and price is not None else ''
+            row.setdefault('lineage', {})['amount_usd'] = '人工更正后的数量×USD单价；原单金额保留在原始PO'
 
 
 def write_summary(sheet, number, row):
