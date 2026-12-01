@@ -1,6 +1,7 @@
 """Release safety gates, data preservation and repeat behavior."""
 from pathlib import Path
 import importlib.util
+import json
 import pytest
 from sqlalchemy import create_engine,text
 
@@ -51,7 +52,8 @@ def test_release_rejects_old_unknown_main_version_before_writes(tmp_path,monkeyp
 
 
 @pytest.mark.parametrize("revision", ["20261116_0195", "20261116_inj_retire", "20261119_0195", "20261119_0196", "20261119_0197", "20261121_inj_merge",
-                                      "20261123_shipping_merge", "20261124_0202", "20261124_0203"])
+                                      "20261123_shipping_merge", "20261124_0202", "20261124_0203",
+                                      "20261129_0204", "20261130_0205", "20261130_0206"])
 def test_qc_recognizes_existing_compatible_successors(tmp_path, monkeypatch, revision):
     release = module()
     engine = create_engine("sqlite:///" + (tmp_path / "main.db").as_posix())
@@ -72,7 +74,8 @@ def test_start_requires_preparation_and_readiness_requires_collection(tmp_path,m
     assert release.readiness()=={'enabled':False,'status':'emergency-disabled'}
 
 
-@pytest.mark.parametrize("starting_revision", ["20261110_0194", "20261116_0195", "20261119_0197", "20261121_inj_merge"])
+@pytest.mark.parametrize("starting_revision", ["20261110_0194", "20261116_0195", "20261119_0197", "20261121_inj_merge",
+                                              "20261124_0203", "20261129_0204", "20261130_0205", "20261130_0206"])
 def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, starting_revision):
     release = module()
     engine = create_engine('sqlite:///' + str(tmp_path / 'main.db'))
@@ -100,7 +103,7 @@ def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, st
     monkeypatch.setattr(release.subprocess, 'run', apply_upgrade)
     assert release.prepare(backup)['revision'] == release.REVISION
     assert release.prepare(backup)['revision'] == release.REVISION
-    assert upgrades == [release.REVISION]
+    assert upgrades == ([] if starting_revision == release.REVISION else [release.REVISION])
     assert list(backup.glob('main-before-*.sqlite3'))
     assert (qc_dir / 'existing').read_text() == 'previous data'
 
@@ -108,6 +111,29 @@ def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, st
     monkeypatch.setattr(release.os, 'execvp', lambda program, args: started.append((program, args)))
     release.start()
     assert started[0][0] == 'uvicorn'
+    engine.dispose()
+
+
+@pytest.mark.parametrize('marker_revision,schema,heads', [
+    ('20261124_0203', 1, ['20261130_0206']),
+    ('20261130_0206', 0, ['20261130_0206']),
+    ('20261130_0206', 1, ['20261124_0203']),
+    ('20261130_0206', 1, ['unknown']),
+    ('20261130_0206', 1, ['20261130_0206', 'unrelated']),
+])
+def test_start_rejects_unprepared_revision_or_schema(tmp_path, monkeypatch, marker_revision, schema, heads):
+    release = module()
+    engine = create_engine('sqlite://')
+    with engine.begin() as conn:
+        conn.execute(text('CREATE TABLE alembic_version(version_num TEXT)'))
+        conn.execute(text('INSERT INTO alembic_version VALUES (:rev)'), [{'rev': head} for head in heads])
+    monkeypatch.setattr(release, 'engine', engine)
+    monkeypatch.setattr(release.archive.settings, 'qc_dossier_enabled', True)
+    monkeypatch.setattr(release.archive.settings, 'qc_department_data_dir', str(tmp_path))
+    (tmp_path / '.qc-dossier-ready.json').write_text(json.dumps({'revision': marker_revision, 'qcSchema': schema}))
+    monkeypatch.setattr(release.os, 'execvp', lambda *args: pytest.fail('started before preparation'))
+    with pytest.raises(RuntimeError, match='preparation missing|migration is not ready|verified QC-compatible'):
+        release.start()
     engine.dispose()
 
 
