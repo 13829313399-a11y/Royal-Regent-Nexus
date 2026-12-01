@@ -188,12 +188,22 @@ def test_dongkang_remark_omits_delivery_bookkeeping_but_preserves_instructions()
     purchase = "CT-261109-E20F52-P00"
     header = "补录供应商送货单 2026100127 的正式需求；来源行 CSS-899acd2ca40541908844753caabef7f1-U007。本次送货数量不代表整张订单需求。"
     paper = "送货单 2026100127 本次已送 692.0000 个；总需求另行核对"
-    assert _dongkang_remark(purchase, header, "", paper, "") == purchase
-    assert _dongkang_remark(purchase, header + "按样生产", "压三道线", paper + "；加防潮袋", "") == (
-        purchase + "；按样生产；压三道线；加防潮袋")
-    assert _dongkang_remark(purchase, "先打样；" + header + "；确认后生产", "", None, "") == (
+    assert _dongkang_remark(purchase, header, paper, "") == purchase
+    assert _dongkang_remark(purchase, header + "按样生产", paper + "；加防潮袋", "补单说明") == (
+        purchase + "；按样生产；加防潮袋；补单说明")
+    assert _dongkang_remark(purchase, "先打样；" + header + "；确认后生产", None, "") == (
         purchase + "；先打样；确认后生产")
-    assert _dongkang_remark(purchase, "分两批交货", "分两批交货", "送货单 请盖章", "") == purchase + "；分两批交货；送货单 请盖章"
+    assert _dongkang_remark(purchase, "分两批交货", "分两批交货", "送货单 请盖章") == purchase + "；分两批交货；送货单 请盖章"
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, ""), ("  ", ""), ("工艺备注：   ", ""), ("压三道线", "工艺备注：压三道线"),
+    (" 工艺备注:  压三道线 ", "工艺备注：压三道线"), ("工艺备注：工艺备注:压三道线", "工艺备注：压三道线"),
+])
+def test_dongkang_production_remark_prefix(value, expected):
+    from app.services.carton_supplier_portal import _dongkang_production_remark
+
+    assert _dongkang_production_remark(value) == expected
 
 
 def test_supplier_order_import_template_uses_issued_delta_and_business_keys(monkeypatch):
@@ -229,8 +239,10 @@ def test_supplier_order_import_template_uses_issued_delta_and_business_keys(monk
         assert rows[2][3:6] == (24.375, 6, None)
         source_no = purchase["document_no"]
         assert rows[1][18] == f"{source_no}；按签样生产"
-        assert rows[2][18] == f"{source_no}；按签样生产；{note}；旧纸品说明"
-        assert all(row[12:14] == (None, None) and row[19:21] == (None, None) for row in rows[1:])
+        assert rows[2][18] == f"{source_no}；按签样生产；旧纸品说明"
+        assert rows[1][12:14] == (None, None)
+        assert rows[2][12:14] == (f"工艺备注：{note}", None)
+        assert all(row[19:21] == (None, None) for row in rows[1:])
         assert purchase["lines"][1]["process_note"] == note
         book.close()
         counted = next(row for row in client.get(BASE + "/documents", params={"factory_id": "huaxing"}).json()
@@ -268,6 +280,7 @@ def test_supplier_order_import_template_uses_issued_delta_and_business_keys(monk
         assert cm_row[3:6] == (18, 12.5, 17.25)
         assert cm_row[9] == "cm"
         assert cm_row[18] == source_no and legacy_paper[18] == f"{source_no}；旧纸品说明"
+        assert cm_row[12] is None and legacy_paper[12] is None
         cm_book.close()
         plain = client.post(BASE + "/documents/export.xlsx", json={"documents": [selection]})
         assert plain.status_code == 200, plain.text
