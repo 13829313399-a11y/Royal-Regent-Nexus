@@ -24,9 +24,10 @@ from app.services.qc_dossier_worker import validate_installed
 
 PARENT = '20261107_0193'
 OUTBOX_REVISION = '20261110_0194'
-REVISION = '20261124_0203'
+REVISION = '20261130_0206'
 QC_READY_REVISIONS = (OUTBOX_REVISION, '20261116_0195', '20261116_inj_retire', '20261119_0195', '20261119_0196', '20261119_0197',
-                      '20261121_inj_merge', '20261123_shipping_merge', '20261124_0202', REVISION)
+                      '20261121_inj_merge', '20261123_shipping_merge', '20261124_0202', '20261124_0203',
+                      '20261129_0204', '20261130_0205', REVISION)
 
 
 def version():
@@ -175,7 +176,8 @@ def readiness():
 def start():
     if archive.settings.qc_dossier_enabled:
         marker = Path(archive.settings.qc_department_data_dir)/'.qc-dossier-ready.json'
-        if not marker.is_file() or json.loads(marker.read_text()).get('revision') != REVISION:
+        prepared = json.loads(marker.read_text()) if marker.is_file() else {}
+        if prepared.get('revision') != REVISION or prepared.get('qcSchema') != archive.VERSION:
             raise RuntimeError('QC release preparation missing; run the versioned deployment flow before startup')
         if version() != REVISION:
             raise RuntimeError('QC main migration is not ready')
