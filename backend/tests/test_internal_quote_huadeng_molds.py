@@ -371,7 +371,7 @@ def test_huadeng_api_save_preview_copy_and_issued_history_keep_exact_part_costs(
     from copy import deepcopy
     from openpyxl import load_workbook
     from test_internal_quote_api import make_client, login, create_payload
-    from test_internal_quote_alternatives import fill, fork
+    from test_internal_quote_alternatives import fill, fork, freeze_versions
 
     with make_client(monkeypatch) as client:
         login(client, "huadeng-owner", "sales_customer_owner", "sales-business", "huadeng")
@@ -422,16 +422,22 @@ def test_huadeng_api_save_preview_copy_and_issued_history_keep_exact_part_costs(
         book = load_workbook(BytesIO(frozen_bytes))
         assert any("J9:J10" in {str(value) for value in sheet.merged_cells.ranges} for sheet in book.worksheets)
         book.close()
-        frozen = client.get(base).json()
-        frozen_molding = next(row for row in frozen["sections"] if row["department"] == "molding")
-        assert frozen_molding["payload"] == molding_section["payload"]
-        copied = fork(client, frozen, "version")
+        output = client.get(base).json()
+        assert output["final_release_status"] == "output"
+        output_molding = next(row for row in output["sections"] if row["department"] == "molding")
+        assert output_molding["payload"] == molding_section["payload"]
+        copied = fork(client, output, "version")
         copied_molding = next(row for row in copied["sections"] if row["department"] == "molding")
-        assert copied_molding["payload"] == frozen_molding["payload"]
+        assert copied_molding["payload"] == output_molding["payload"]
         assert copied_molding["calculation"]["totals"] == calculation["totals"]
         assert client.get(download).content == frozen_bytes
-        denied = client.put(base + "/sections/engineering", json={"revision": sections["engineering"]["revision"], "payload": deepcopy(source)})
+        freeze_versions(client, [output])
+        frozen = client.get(base).json()
+        assert frozen["final_release_status"] == "issued"
+        engineering_revision = next(row["revision"] for row in frozen["sections"] if row["department"] == "engineering")
+        denied = client.put(base + "/sections/engineering", json={"revision": engineering_revision, "payload": deepcopy(source)})
         assert denied.status_code == 409
+        assert client.get(download).content == frozen_bytes
 
 
 def test_huadeng_api_import_profile_is_bound_to_persisted_factory(monkeypatch):
