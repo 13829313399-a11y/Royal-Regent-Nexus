@@ -9,7 +9,7 @@ import CuttingAcceptanceNotice from '@/features/cutting-operations/CuttingAccept
 import { readRecentAccount, saveRecentAccount, removeRecentAccount, takeRegistrationUsername } from '@/lib/authAccountPreference'
 import { authProblem } from '@/lib/authProblem'
 import { focusFirstError, passwordError, type FieldErrors } from '@/lib/authFormValidation'
-import { resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
+import { applyDefaultLanding, resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
 import { useAuthStore } from '@/stores/auth'
 import { useAuthDeadline } from '@/composables/useAuthDeadline'
 import { usePasswordResetClaim } from '@/composables/usePasswordResetClaim'
@@ -32,7 +32,7 @@ function clearRecentAccount() { removeRecentAccount(); recentAccount.value = nul
 function continueRecent() { username.value = recentAccount.value?.username ?? ''; passwordInput.value?.focus() }
 async function navigate() {
   try {
-    const target = resolvePostLoginRedirect(router, route.query.redirect)
+    const target = applyDefaultLanding(resolvePostLoginRedirect(router, route.query.redirect), authStore)
     const failure = await router.replace(authStore.currentUser?.force_password_change ? { name: 'change-password', query: target === '/' ? {} : { redirect: target } } : target)
     if (failure) throw failure
     navigationFailed.value = false

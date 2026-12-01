@@ -6,7 +6,10 @@ const api = vi.hoisted(() => ({ getMe: vi.fn() }))
 const revalidate = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
 vi.mock('@/api/auth', () => ({ authApi: api }))
 vi.mock('@/router', () => ({ refreshAndRevalidateAuthorization: revalidate }))
-vi.mock('@/lib/postLoginRedirect', () => ({ resolvePostLoginRedirect: () => '/modules?tab=mine#work' }))
+vi.mock('@/lib/postLoginRedirect', async importOriginal => ({
+  ...await importOriginal<typeof import('@/lib/postLoginRedirect')>(),
+  resolvePostLoginRedirect: () => '/modules?tab=mine#work',
+}))
 import { installIdentitySync } from '../identitySync'
 import { useAuthStore } from '@/stores/auth'
 import { announceSessionBoundary } from '../authenticationGeneration'

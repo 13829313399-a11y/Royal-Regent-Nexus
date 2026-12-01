@@ -21,15 +21,17 @@ def _create_engine():
     database_url = settings.database_url
 
     if database_url.startswith("sqlite:///"):
-        db_path = database_url.replace("sqlite:///", "", 1)
-        if db_path and db_path != ":memory:":
-            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-
         sqlite_engine = create_engine(
             database_url,
             connect_args={"check_same_thread": False, "timeout": 30},
             future=True,
         )
+
+        # Importing ORM models must not create directories for offline tools.
+        @event.listens_for(sqlite_engine, "do_connect")
+        def _prepare_sqlite_directory(dialect, record, args, params):
+            if args[0] != ":memory:":
+                Path(args[0]).parent.mkdir(parents=True, exist_ok=True)
 
         @event.listens_for(sqlite_engine, "connect")
         def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):

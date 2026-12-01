@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.core.time import business_today
 from app.db import get_db
 from app.models.auth import AuthUser
-from app.services.auth import AuthContext, can, get_current_user, has_permission_in_scope
+from app.services.auth import AuthContext, authorization_decision, can, get_current_user, has_permission_in_scope, time_window_is_active
 from app.api.qc_inspection import _ensure_permission
 from app.services import qc_workflow, qc_inspection_sheet, qc_inspection_summary, qc_approved_statistics, qc_daily_report, qc_weekly_templates
 from starlette.concurrency import run_in_threadpool
@@ -125,6 +125,24 @@ def inspection_plan_dates(factory_id: str, records: list, eligible_ids=None) -> 
     return plans
 
 
+def _can_delete_pending(user: AuthContext, factory_id: str) -> bool:
+    if can(user, "qc_inspection:record_delete", factory_id, "qc"):
+        return True
+    if factory_id not in COMPANIES or not any(
+        grant.role_id in {"position_qc_supervisor", "position_qc_manager"}
+        and grant.department == "qc" and grant.factory_id == factory_id
+        and (grant.factory_ceiling is None or factory_id in grant.factory_ceiling)
+        and time_window_is_active(grant.valid_from, grant.valid_until)
+        for grant in user.grants
+    ):
+        return False
+    for permission in ("qc_inspection:review", "qc_inspection:order_write", "qc_inspection:result_write"):
+        allowed, source, _, _ = authorization_decision(user, permission, factory_id, "qc")
+        if not allowed or source == "superadmin" or not has_permission_in_scope(user, permission, factory_id, "qc"):
+            return False
+    return True
+
+
 def ui_context(user: AuthContext, factory_id: str) -> dict:
     allowed = lambda p: can(user, "qc_inspection:" + p, factory_id, "qc")
     write = allowed("result_write") and allowed("order_write")
@@ -147,7 +165,7 @@ def ui_context(user: AuthContext, factory_id: str) -> dict:
             "weeklyTemplatesEditAllowed": allowed("result_write"),
             "deleteAllowed": record_delete,
             "workflow": {"create": allowed("schedule_write") and allowed("order_write"), "edit": allowed("result_write"),
-                         "review": allowed("review"),
+                         "review": allowed("review"), "pendingDelete": _can_delete_pending(user, factory_id),
                          "reviewReads": result_write, "workbenchDelete": workbench_delete,
                          "export": export, "manual": write, "delete": record_delete},
             "inspector": {"id": user.id, "name": user.display_name or user.username},
@@ -770,9 +788,9 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
     if delete_scope == 'workbench' and not can(user, 'qc_inspection:record_delete', factory_id, 'qc'):
         _ensure_permission(db, user, 'qc_inspection:order_write', factory_id)
         _ensure_permission(db, user, 'qc_inspection:result_write', factory_id)
-    elif delete_scope:
+    elif delete_scope and not (delete_scope == 'pending' and _can_delete_pending(user, factory_id)):
         _ensure_permission(db, user, 'qc_inspection:record_delete', factory_id)
-    else:
+    elif not delete_scope:
         _ensure_permission(db, user, 'qc_inspection:report_export' if exporting else 'qc_inspection:result_write', factory_id)
     if request.headers.get('sec-fetch-site')=='cross-site':raise HTTPException(403,'不接受跨站写入')
     if request.headers.get('content-type','').split(';')[0].lower()!='application/json':raise HTTPException(415,'请使用 JSON 提交')

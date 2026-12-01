@@ -234,7 +234,38 @@ def test_upgrade_repairs_missing_binding_and_revokes_old_admin_frame(monkeypatch
             assert qc.password_hash == saved_hash and qc.status == "suspended"
 
 
-def test_ordinary_qc_accounts_can_delete_only_in_the_workbench(monkeypatch):
+@pytest.mark.parametrize("mode", ["legacy", "enforce"])
+@pytest.mark.parametrize("role", ["position_qc_manager", "position_qc_supervisor"])
+def test_pending_delete_requires_own_factory_active_leader_without_deny(monkeypatch, mode, role):
+    from test_molding_sample_api import TEST_USER_SPECS, grant_permission_override
+    monkeypatch.setenv("AUTHZ_MODE", mode)
+    monkeypatch.setitem(TEST_USER_SPECS, "local_lead", ("user-local-lead", "演练负责人", role, "huaxing", "qc"))
+    with make_client(monkeypatch) as client:
+        install_stateful_upstream(monkeypatch)
+        login_as(client, "local_lead")
+        base = frame_base(client)
+        ctx = read_ui_context(client, base)
+        assert ctx["workflow"]["pendingDelete"] and not ctx["deleteAllowed"]
+        assert client.get("/api/qc-department/huadeng/api/health").status_code == 403
+        sheet = base + "api/inspection-sheet/"
+        assert client.post(sheet + "intake/manual", json=manual_row()).status_code == 200
+        row = client.get(sheet + "entries").json()["items"][0]
+        path = sheet + "entries/" + row["id"]
+        saved = client.post(path + "/save", json={"revision": row["revision"], "result": "PASS", "remark": ""})
+        assert saved.status_code == 200, saved.text
+        submitted = client.post(path + "/submit", json={"revision": saved.json()["revision"]})
+        assert submitted.status_code == 200, submitted.text
+        pending = submitted.json()
+        command = {"requestKey": uuid4().hex, "entries": [{"id": pending["id"], "revision": pending["revision"]}]}
+        assert client.post(sheet + "review/approved/delete", json=command).status_code == 403
+        assert client.post(sheet + "review/delete", json=command).json()["succeeded"] == 1
+        grant_permission_override("local_lead", "qc_inspection:review", factory_id="huaxing", department="qc", effect="deny")
+        base = frame_base(client)
+        assert not read_ui_context(client, base)["workflow"]["pendingDelete"]
+        assert client.post(base + "api/inspection-sheet/review/delete", json=command).status_code == 403
+
+
+def test_only_fixed_qc_leaders_gain_pending_deletion(monkeypatch):
     with make_client(monkeypatch) as client:
         install_stateful_upstream(
             monkeypatch,
@@ -260,7 +291,12 @@ def test_ordinary_qc_accounts_can_delete_only_in_the_workbench(monkeypatch):
                 assert ctx["workflow"]["review"] is True
 
             req = {"requestKey": uuid4().hex, "entries": [{"id": "deadbeef" * 4, "revision": 0}], "reason": ""}
-            assert client.post(base + "api/inspection-sheet/review/delete", json=req).status_code == 403
+            assert ctx["workflow"]["pendingDelete"] is (account == "qc_supervisor")
+            pending = client.post(base + "api/inspection-sheet/review/delete", json=req)
+            if account == "qc_supervisor":
+                assert pending.status_code == 200 and pending.json()["succeeded"] == 0
+            else:
+                assert pending.status_code == 403
             assert client.post(base + "api/inspection-sheet/review/approved/delete", json=req).status_code == 403
             assert client.get(base + "api/inspection-summary/history/batches").status_code == 403
             assert client.post(base + f"api/inspection-summary/records/{'a'*32}/delete", json={"requestKey": uuid4().hex}).status_code == 403

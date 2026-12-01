@@ -4,13 +4,13 @@ import { useRoute, useRouter } from 'vue-router'
 import { CircleAlert } from '@lucide/vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import { useAuthStore } from '@/stores/auth'
-import { resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
+import { applyDefaultLanding, resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
 import { authProblem } from '@/lib/authProblem'
 import { newPasswordErrors, passwordError, focusFirstError, type FieldErrors } from '@/lib/authFormValidation'
 const authStore = useAuthStore(), route = useRoute(), router = useRouter()
 const currentPassword = ref(''), newPassword = ref(''), confirmPassword = ref(''), submitting = ref(false), changed = ref(false), errorMessage = ref(''), errors = ref<FieldErrors>({})
 let disposed = false
-async function navigate() { try { const failure = await router.replace(resolvePostLoginRedirect(router, route.query.redirect)); if (failure) throw failure } catch { errorMessage.value = '密码已更新，暂时无法打开工作页面，请重试进入。' } }
+async function navigate() { try { const target = applyDefaultLanding(resolvePostLoginRedirect(router, route.query.redirect), authStore); const failure = await router.replace(target); if (failure) throw failure } catch { errorMessage.value = '密码已更新，暂时无法打开工作页面，请重试进入。' } }
 async function submitPasswordChange() {
   if (submitting.value) return
   if (changed.value) { await navigate(); return }
