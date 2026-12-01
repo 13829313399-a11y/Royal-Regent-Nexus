@@ -32,7 +32,7 @@ const hasConfiguredCustomerMappings = computed(() => ['huaxing', 'huakang-a'].in
     >
       <strong class="text-base text-slate-900">当前厂区尚未配置报客映射</strong>
       <p class="mt-2 text-sm text-slate-500">
-        华兴支持 BuzzBee、迪士尼、Dickie、彩星、银辉及独立的360临时路线；华康 A 保留原360路线。请先为本厂区新增独立客户映射链路。
+        华兴支持 BuzzBee、迪士尼、Dickie、彩星、银辉、EDU及独立的360临时路线；华康 A 保留原360路线。请先为本厂区新增独立客户映射链路。
       </p>
     </section>
   </SalesModuleWorkbench>

@@ -49,7 +49,7 @@
       {
         "path": "backend/app/services/internal_quote_excel.py",
         "symbol": "_merge_molding_labor_jobs",
-        "sha256": "01b511e2b1fc672baf860f7519c40138962f478ed10f3a8c3ef88370d83b6aac"
+        "sha256": "e53e8a216ed5823a91f3532376929616d246d8bc4174b423f005f5ef7eed5d1f"
       },
       {
         "path": "backend/app/services/internal_quote_metrics.py",
