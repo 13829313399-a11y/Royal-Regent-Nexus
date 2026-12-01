@@ -59,6 +59,7 @@ class MailSyncRequest(BaseModel):
     since_days: int = 8
     limit: int = 50
     include_synced: bool = False
+    request_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
 
 
 class MailAccountRequest(BaseModel):
@@ -160,7 +161,7 @@ def sync_mail_account(db: Db, user: User, body: MailSyncRequest):
     service.authorize(user, body.factory_id, 'import')
     return {'run': accounts.sync_account(
         db, body.factory_id, trigger='manual',
-        since_days=body.since_days, limit=body.limit, include_synced=body.include_synced,
+        since_days=body.since_days, limit=body.limit, include_synced=body.include_synced, request_id=body.request_id,
     )}
 
 

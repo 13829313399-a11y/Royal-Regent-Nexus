@@ -28,6 +28,7 @@
 | [纸箱采购与仓库](../project-memory/warehouse.md#carton) | [纸箱模块业务逻辑说明书.md](../business/纸箱模块业务逻辑说明书.md) | [carton_procurement.py](../../backend/app/api/carton_procurement.py) | [test_carton_procurement_api.py](../../backend/tests/test_carton_procurement_api.py) |
 | [华康 C 布料仓与半成品仓](../project-memory/warehouse.md#fabric) | [warehouse-framework-reuse-plan.md](../business/warehouse-framework-reuse-plan.md) | [warehouse_operations.py](../../backend/app/api/warehouse_operations.py) | [test_warehouse_operations.py](../../backend/tests/test_warehouse_operations.py) |
 | [华康 C 工程 BOM 与物料计划](../project-memory/warehouse.md#bom) | [huakang-c-engineering-bom-requirements.md](../business/huakang-c-engineering-bom-requirements.md) | [engineering_bom.py](../../backend/app/api/engineering_bom.py) | [test_engineering_bom.py](../../backend/tests/test_engineering_bom.py) |
+| [船务邮箱同步](../project-memory/warehouse.md#shipping-mail) | [同步回执与重复请求](../project-memory/warehouse.md#shipping-mail) | [shipping_mail.py](../../backend/app/api/shipping_mail.py) · [shipping_mail_account_service.py](../../backend/app/services/shipping_mail_account_service.py) | [test_shipping_mail_imap.py](../../backend/tests/test_shipping_mail_imap.py) · [shippingMailSyncFeedback.spec.ts](../../src/features/shipping-management/__tests__/shippingMailSyncFeedback.spec.ts) |
 
 ## 生产与质量
 

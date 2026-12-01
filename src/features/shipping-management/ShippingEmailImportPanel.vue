@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { ChevronDown, CloudUpload, RefreshCw, Trash2, UserRound } from '@lucide/vue'
+import { isAxiosError } from 'axios'
 import {
   confirmShippingMailBatch,  createShippingMailBatch,
   deleteShippingMailBatch,
@@ -8,6 +9,7 @@ import {
   getShippingMailAccount,
   getShippingMailBatch,
   listShippingMailBatches,
+  listShippingMailRuns,
   previewShippingMail,
   searchScheduleProducts,
   saveShippingMailAccount,
@@ -17,8 +19,10 @@ import {
   type ShippingMailBatch,
   type ShippingMailLine,
   type ShippingMailPreview,
+  type ShippingMailSyncRun,
 } from '@/api/shippingMail'
 import { getApiErrorMessage } from '@/lib/http'
+import { createRandomUuidHex } from '@/lib/randomUuid'
 import { SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from './contracts'
 
 const props = defineProps<{ factoryId: string }>()
@@ -50,6 +54,12 @@ const account = ref<ShippingMailAccount | null>(null)
 const accountError = ref('')
 const accountBusy = ref(false)
 const syncing = ref(false)
+const latestSyncRun = ref<ShippingMailSyncRun | null>(null)
+const syncError = ref('')
+const syncInProgress = computed(() => syncing.value || latestSyncRun.value?.status === 'running')
+let mailboxScope = 0
+let syncRunRequest = 0
+let syncPollTimer: ReturnType<typeof setTimeout> | undefined
 
 const summary = reactive({
   terminal: '',
@@ -133,23 +143,40 @@ function previewMessage(title: string) {
 
 const accountStatus = computed(() => {
   if (!account.value?.configured) return '尚未配置邮箱，保存并连接后可同步邮件。'
-  if (account.value.last_status === 'error') return `上次同步失败：${account.value.last_error}`
-  if (account.value.last_sync_at) return `上次同步：${account.value.last_sync_at.replace('T', ' ')}`
+  if (account.value.last_status === 'error') return `上次连接或同步失败：${account.value.last_error}`
+  if (account.value.last_sync_at) return `上次成功同步：${account.value.last_sync_at.replace('T', ' ')}`
+  if (account.value.last_status === 'connected') return '邮箱已连接，等待首次同步。'
   return '邮箱已配置，等待首次同步。'
 })
 
+const syncFeedback = computed(() => {
+  if (syncInProgress.value) return { tone: 'pending', message: '正在同步邮箱，完成后会在这里显示结果。' }
+  if (syncError.value) return { tone: 'error', message: syncError.value }
+  const run = latestSyncRun.value
+  if (!run) return null
+  if (run.status !== 'ok') return { tone: 'error', message: `同步失败。${run.message || '请检查邮箱配置后重试。'}` }
+  const result = run.fetched > 0
+    ? `拉取 ${run.fetched} 封，新增 ${run.imported} 封，生成 ${run.confirmed} 条 SO 排期。`
+    : '没有新邮件。'
+  return { tone: 'success', message: `同步完成。${result}` }
+})
+
 async function loadAccount() {
+  const scope = mailboxScope
   try {
-    account.value = await getShippingMailAccount(props.factoryId)
-    mailServer.value = account.value.host
-    mailAddress.value = account.value.username
+    const result = await getShippingMailAccount(props.factoryId)
+    if (scope !== mailboxScope) return
+    account.value = result
+    mailServer.value = result.host
+    mailAddress.value = result.username
     accountError.value = ''
   } catch (error) {
-    accountError.value = getApiErrorMessage(error)
+    if (scope === mailboxScope) accountError.value = getApiErrorMessage(error)
   }
 }
 
 async function saveAndConnect() {
+  const factoryId = props.factoryId
   accountBusy.value = true
   accountError.value = ''
   try {
@@ -165,7 +192,7 @@ async function saveAndConnect() {
     const [host, portText] = mailServer.value.trim().split(':')
     const port = Number(portText) || 993
     account.value = await saveShippingMailAccount({
-      factory_id: props.factoryId,
+      factory_id: factoryId,
       host: (host ?? '').trim(),
       port,
       username: mailAddress.value.trim(),
@@ -175,33 +202,101 @@ async function saveAndConnect() {
       enabled: false,
     })
     mailPassword.value = ''
-    const tested = await testShippingMailAccount(props.factoryId)
+    const tested = await testShippingMailAccount(factoryId)
+    await loadAccount()
     emit('notify', tested.message || '邮箱连接成功。')
   } catch (error) {
-    accountError.value = getApiErrorMessage(error)
+    const message = getApiErrorMessage(error)
     await loadAccount()
-    emit('notify', `邮箱配置失败：${accountError.value}`)
+    if (props.factoryId === factoryId) accountError.value = message
+    emit('notify', `邮箱配置失败：${message}`)
   } finally {
     accountBusy.value = false
   }
 }
 
-async function syncNow() {
-  syncing.value = true
+async function loadLatestSyncRun(scope: number, expectedRunId?: string) {
+  if (scope !== mailboxScope) return null
+  const request = ++syncRunRequest
   try {
-    const run = await syncShippingMailAccount(props.factoryId)
-    emit('notify', `同步完成：拉取 ${run.fetched} 封，新增 ${run.imported} 封，自动生成 ${run.confirmed} 条排期。`)
-    await loadBatches()
-    await loadAccount()
-  } catch (error) {
-    emit('notify', `同步失败：${getApiErrorMessage(error)}`)
+    const runs = await listShippingMailRuns(props.factoryId)
+    if (scope !== mailboxScope || request !== syncRunRequest) return null
+    const previous = latestSyncRun.value
+    const current = expectedRunId
+      ? runs.find((run) => run.id === expectedRunId) ?? null
+      : runs.find((run) => run.status === 'running') ?? runs[0] ?? null
+    if (expectedRunId && !current) return null
+    latestSyncRun.value = current
+    if (current && current.status !== 'running' && (current.id !== previous?.id || previous?.status === 'running')) {
+      await Promise.all([loadBatches(), loadAccount()])
+    }
+    return current
+  } catch {
+    return null
   } finally {
-    syncing.value = false
+    if (scope === mailboxScope && request === syncRunRequest && latestSyncRun.value?.status === 'running') {
+      clearTimeout(syncPollTimer)
+      syncPollTimer = setTimeout(() => { void loadLatestSyncRun(scope, expectedRunId) }, 3000)
+    }
   }
 }
 
-onMounted(loadAccount)
-watch(() => props.factoryId, () => { void loadAccount() })
+async function syncNow() {
+  if (syncInProgress.value) return
+  const scope = mailboxScope
+  const factoryId = props.factoryId
+  let expectedRunId = ''
+  syncRunRequest++
+  clearTimeout(syncPollTimer)
+  syncError.value = ''
+  syncing.value = true
+  try {
+    const requestId = createRandomUuidHex()
+    expectedRunId = `mailrun-${factoryId}-${requestId}`
+    const run = await syncShippingMailAccount(factoryId, { requestId })
+    if (scope !== mailboxScope) return
+    latestSyncRun.value = run
+    if (run.status === 'running') {
+      void loadLatestSyncRun(scope, run.id)
+    } else {
+      await Promise.all([loadBatches(), loadAccount()])
+    }
+  } catch (error) {
+    if (scope !== mailboxScope) return
+    const status = isAxiosError(error) ? error.response?.status : undefined
+    const uncertain = isAxiosError(error) && (!status || status === 408 || status >= 500)
+    const run = uncertain && expectedRunId
+      ? await loadLatestSyncRun(scope, expectedRunId)
+      : status === 409 ? await loadLatestSyncRun(scope) : null
+    if (scope !== mailboxScope || (run && (run.id === expectedRunId || run.status === 'running'))) return
+    syncError.value = uncertain ? '暂未确认同步结果，请刷新页面查看同步记录。' : `同步失败。${getApiErrorMessage(error)}`
+  } finally {
+    if (scope === mailboxScope) syncing.value = false
+  }
+}
+
+watch(() => props.factoryId, () => {
+  const scope = ++mailboxScope
+  clearTimeout(syncPollTimer)
+  latestSyncRun.value = null
+  syncError.value = ''
+  syncing.value = false
+  account.value = null
+  accountError.value = ''
+  mailServer.value = ''
+  mailAddress.value = ''
+  mailPassword.value = ''
+  batches.value = []
+  selectedBatchIds.value = []
+  void loadAccount()
+  void loadLatestSyncRun(scope)
+  if (recordsOpen.value) void loadBatches()
+}, { immediate: true })
+
+onUnmounted(() => {
+  mailboxScope++
+  clearTimeout(syncPollTimer)
+})
 
 function onFileChange(event: Event) {
   const files = [...((event.target as HTMLInputElement).files ?? [])]
@@ -500,13 +595,16 @@ async function confirmDeleteBatch(batchId: string) {
 }
 
 async function loadBatches() {
+  const scope = mailboxScope
   try {
-    batches.value = await listShippingMailBatches(props.factoryId)
+    const result = await listShippingMailBatches(props.factoryId)
+    if (scope !== mailboxScope) return
+    batches.value = result
     const ids = new Set(batches.value.map((batch) => batch.id))
     selectedBatchIds.value = selectedBatchIds.value.filter((id) => ids.has(id))
     loadError.value = ''
   } catch (error) {
-    loadError.value = getApiErrorMessage(error)
+    if (scope === mailboxScope) loadError.value = getApiErrorMessage(error)
   }
 }
 
@@ -677,14 +775,19 @@ async function refreshRecords() {
         网易 163/126 邮箱请填写弹窗上方那串授权码（通常 16 位）；「使用设备」名称最多 10 个字符，不是授权码。
       </p>
       <div class="mt-4 flex flex-wrap items-center gap-2">
-        <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 text-[12px] font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60" :disabled="accountBusy" @click="saveAndConnect">
+        <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-4 text-[12px] font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60" :disabled="accountBusy || syncInProgress" @click="saveAndConnect">
           {{ accountBusy ? '连接中…' : '保存并连接' }}
         </button>
-        <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-100 disabled:opacity-60" :disabled="syncing || !account?.configured || !account?.has_password" @click="syncNow">
-          <RefreshCw class="size-3.5" aria-hidden="true" />{{ syncing ? '同步中…' : '立即同步' }}
+        <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-100 disabled:opacity-60" :disabled="syncInProgress || accountBusy || !account?.configured || !account?.has_password" @click="syncNow">
+          <RefreshCw class="size-3.5" :class="syncInProgress ? 'motion-safe:animate-spin' : ''" aria-hidden="true" />{{ syncInProgress ? '同步中…' : '立即同步' }}
         </button>
       </div>
-      <p class="mt-2 text-[11px]" :class="accountError || account?.last_status === 'error' ? 'text-rose-600' : 'text-emerald-800/70'">
+      <div role="status" aria-atomic="true">
+        <p v-if="syncFeedback" class="mt-2 w-fit max-w-full rounded-lg border px-3 py-2 text-[12px] font-medium break-words" :class="syncFeedback.tone === 'error' ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-emerald-200 bg-emerald-50 text-emerald-900'">
+          {{ syncFeedback.message }}
+        </p>
+      </div>
+      <p v-if="accountError || !syncInProgress" class="mt-2 text-[11px]" :class="accountError || account?.last_status === 'error' ? 'text-rose-600' : 'text-emerald-800/70'">
         {{ accountError || accountStatus }}
         <button v-if="accountError" type="button" class="ml-2 font-semibold underline underline-offset-2" @click="loadAccount">重试</button>
       </p>

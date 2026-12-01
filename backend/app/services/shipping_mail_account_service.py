@@ -1,6 +1,7 @@
 """Per-factory IMAP mailbox configuration, connection test and weekly sync."""
 import json
 from datetime import date, datetime
+from threading import Lock
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -24,6 +25,11 @@ from app.services.shipping_mail_service import (
     create_batch_internal,
 )
 from app.services.shipping_schedule import resolve_planned_ship_date
+
+
+# The scheduler and manual requests share the deployment's single API process.
+_sync_lock = Lock()
+_active_sync_runs: dict[str, str] = {}
 
 
 def _now() -> str:
@@ -112,7 +118,6 @@ def test_account(db, user: AuthContext, factory_id: str, password: str = '') -> 
     try:
         secret = password or decrypt_password(account.password_enc)
         test_connection(account.host, account.port, account.username, secret, account.use_ssl, account.folder)
-        return {'ok': True, 'message': '邮箱连接成功'}
     except ImapError as error:
         account.password_enc = ''
         account.last_status = 'error'
@@ -120,21 +125,46 @@ def test_account(db, user: AuthContext, factory_id: str, password: str = '') -> 
         account.updated_at = _now()
         db.commit()
         raise HTTPException(400, str(error)) from error
+    account.last_status = 'connected'
+    account.last_error = ''
+    account.updated_at = _now()
+    db.commit()
+    return {'ok': True, 'message': '邮箱连接成功'}
 
 
-def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthContext | None = None, since_days: int = 8, limit: int = 50, include_synced: bool = False) -> dict:
+def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthContext | None = None, since_days: int = 8, limit: int = 50, include_synced: bool = False, request_id: str | None = None) -> dict:
     account = get_account(db, factory_id)
     if account is None:
         raise HTTPException(404, '该厂区尚未配置邮箱')
-    if not account.enabled:
+    if trigger != 'manual' and not account.enabled:
         raise HTTPException(409, '该厂区邮箱已停用')
-    started = _now()
-    run = ShippingMailSyncRun(
-        id=_new_id('mailrun'), factory_id=factory_id, trigger=trigger, status='running',
-        fetched=0, imported=0, confirmed=0, failed=0, message='', started_at=started, finished_at='',
-    )
-    db.add(run)
-    db.commit()
+    if not account.password_enc:
+        raise HTTPException(409, '请先保存并连接该厂区邮箱')
+    with _sync_lock:
+        active_run_id = _active_sync_runs.get(factory_id)
+        run_id = f'mailrun-{factory_id}-{request_id}' if request_id else _new_id('mailrun')
+        if request_id:
+            existing = db.get(ShippingMailSyncRun, run_id)
+            if existing is not None and existing.factory_id == factory_id:
+                return run_payload(existing, interrupted=existing.status == 'running' and run_id != active_run_id)
+        if active_run_id:
+            raise HTTPException(409, '该厂区邮箱正在同步，请等待当前同步完成')
+        run = ShippingMailSyncRun(
+            id=run_id, factory_id=factory_id, trigger=trigger, status='running',
+            fetched=0, imported=0, confirmed=0, failed=0, message='', started_at=_now(), finished_at='',
+        )
+        db.add(run)
+        db.commit()
+        _active_sync_runs[factory_id] = run_id
+    try:
+        return _complete_sync(db, account, run, since_days=since_days, limit=limit, include_synced=include_synced)
+    finally:
+        with _sync_lock:
+            _active_sync_runs.pop(factory_id, None)
+
+
+def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *, since_days: int, limit: int, include_synced: bool) -> dict:
+    factory_id = run.factory_id
     generated_task_ids: list[str] = []
     try:
         password = decrypt_password(account.password_enc)
@@ -229,24 +259,26 @@ def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthCont
     return run_payload(run)
 
 
-def run_payload(run: ShippingMailSyncRun) -> dict:
+def run_payload(run: ShippingMailSyncRun, *, interrupted: bool = False) -> dict:
     return {
-        'id': run.id, 'factory_id': run.factory_id, 'trigger': run.trigger, 'status': run.status,
+        'id': run.id, 'factory_id': run.factory_id, 'trigger': run.trigger, 'status': 'error' if interrupted else run.status,
         'fetched': run.fetched, 'imported': run.imported, 'confirmed': run.confirmed,
-        'failed': run.failed, 'message': run.message,
+        'failed': run.failed, 'message': '上次同步已中断，可以重新同步。' if interrupted else run.message,
         'started_at': run.started_at, 'finished_at': run.finished_at,
     }
 
 
 def list_runs(db, user: AuthContext, factory_id: str, limit: int = 20) -> list[dict]:
     authorize(user, factory_id, 'read')
-    rows = db.scalars(
-        select(ShippingMailSyncRun)
-        .where(ShippingMailSyncRun.factory_id == factory_id)
-        .order_by(ShippingMailSyncRun.started_at.desc())
-        .limit(limit)
-    ).all()
-    return [run_payload(row) for row in rows]
+    with _sync_lock:
+        active_run_id = _active_sync_runs.get(factory_id)
+        rows = db.scalars(
+            select(ShippingMailSyncRun)
+            .where(ShippingMailSyncRun.factory_id == factory_id)
+            .order_by(ShippingMailSyncRun.started_at.desc())
+            .limit(limit)
+        ).all()
+    return [run_payload(row, interrupted=row.status == 'running' and row.id != active_run_id) for row in rows]
 
 
 def configured_weekdays() -> list[int]:

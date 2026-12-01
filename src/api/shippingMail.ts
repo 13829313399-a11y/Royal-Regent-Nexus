@@ -284,15 +284,16 @@ export async function testShippingMailAccount(factoryId: string, password = '') 
 
 export async function syncShippingMailAccount(
   factoryId: string,
-  options: { sinceDays?: number; limit?: number; includeSynced?: boolean } = {},
+  options: { sinceDays?: number; limit?: number; includeSynced?: boolean; requestId?: string } = {},
 ) {
   const { data } = await http.post<{ run: ShippingMailSyncRun }>('/shipping/mail/account/sync', {
     factory_id: factoryId,
     since_days: options.sinceDays ?? 8,
     limit: options.limit ?? 50,
     include_synced: options.includeSynced ?? false,
+    request_id: options.requestId,
   }, {
-    timeout: 300_000,
+    timeout: 900_000,
   })
   return data.run
 }

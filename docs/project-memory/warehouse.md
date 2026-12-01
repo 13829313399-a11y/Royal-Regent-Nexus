@@ -44,3 +44,8 @@
 [huakang-c-engineering-bom-requirements.md](../business/huakang-c-engineering-bom-requirements.md) · [engineering_bom.py](../../backend/app/api/engineering_bom.py) · [test_engineering_bom.py](../../backend/tests/test_engineering_bom.py)
 
 旧版字段和例外可追溯至[工程 BOM 与物料接续](../archive/memory/bom.md)。
+
+<a id="shipping-mail"></a>
+## 船务邮箱同步
+
+手动同步按所选厂区授权。「立即同步」旁显示处理中和完成回执，完成回执包括拉取、导入和生成的 SO 排期。连接中断时按本次请求编号查同步历史。重复提交同一编号返回已有结果，单个 API 进程内同一厂区同时只执行一轮同步。定时收件由现有开关控制。[同步接口](../../backend/app/api/shipping_mail.py) · [同步服务](../../backend/app/services/shipping_mail_account_service.py) · [页面回归](../../src/features/shipping-management/__tests__/shippingMailSyncFeedback.spec.ts)
