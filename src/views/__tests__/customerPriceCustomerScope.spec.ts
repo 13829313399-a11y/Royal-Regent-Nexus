@@ -170,7 +170,7 @@ describe('QuoteCenterPanel customer visibility', () => {
       expect(result.sheets[0]!.quoteData.injectionBeer).toBe(2.4)
       await output().trigger('click'); await flushPromises()
       const selector = wrapper.get('[data-testid="pricing-settings-customer"]')
-      expect(selector.findAll('option').map(option => option.text())).toEqual(['BuzzBee', '迪士尼', 'Dickie', '彩星', '银辉', '360（华兴临时）'])
+      expect(selector.findAll('option').map(option => option.text())).toEqual(['BuzzBee', '迪士尼', 'Dickie', '彩星', '银辉', 'EDU', '360（华兴临时）'])
       await wrapper.get('[data-testid="customer-pricing-settings"] button').trigger('click'); await flushPromises()
       for (const customer of ['yinhui', 'disney', 'dicky', 'caixing', 'buzzbee']) {
         await selector.setValue(customer); await flushPromises()
@@ -242,6 +242,7 @@ describe('QuoteCenterPanel customer visibility', () => {
       'Dickie',
       '彩星',
       '银辉',
+      'EDU',
       '360（华兴临时）',
     ])
 
@@ -261,6 +262,34 @@ describe('QuoteCenterPanel customer visibility', () => {
 
     expect(wrapper.get('input[type="file"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.text()).toContain('全部客户按相同权限操作')
+  })
+
+  it.skipIf(!process.env.EDU_NET_SAMPLE)('imports EDU, confirms both sheets, downloads the workbook and records each MOQ', async () => {
+    const panel = mountPanel('edu-sales')
+    const bytes = Uint8Array.from(readFileSync(process.env.EDU_NET_SAMPLE!)).buffer
+    const template = Uint8Array.from(readFileSync('public/templates/edu-supplied-quote.bin')).buffer
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, arrayBuffer: async () => template })))
+    Object.defineProperty(window.URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:edu-test') })
+    Object.defineProperty(window.URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    try {
+      await panel.get('[data-testid="customer-tab-edu"]').trigger('click')
+      const file = new File([bytes], '配对明细.xlsx')
+      Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes })
+      const input = panel.get('[data-testid="quote-import-input"]')
+      Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
+      await input.trigger('change'); await flushPromises()
+      const detail = parseXlsxWorkbook(bytes, { valuesOnly: true }).sheets.find((sheet) => sheet.name.startsWith('F12-'))!
+      expect(panel.text()).toContain(Number(detail.rows[54]![4]).toFixed(2))
+      const confirm = panel.findAll('label').find(el => el.text().includes('已核对 BOM、三档报价'))!
+      await confirm.get('input').setValue(true)
+      await panel.findAll('button').find(button => button.text() === '输出报客价 Excel')!.trigger('click')
+      await flushPromises()
+      expect(download).toHaveBeenCalledOnce()
+      expect(panel.text()).toContain('EDU 输出记录')
+    } finally {
+      panel.unmount(); download.mockRestore(); vi.unstubAllGlobals()
+    }
   })
 
   it('still honors an explicit user-level import deny', () => {

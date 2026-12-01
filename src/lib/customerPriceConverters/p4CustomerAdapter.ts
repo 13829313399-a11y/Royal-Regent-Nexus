@@ -1,3 +1,4 @@
+import { convertEduQuote, type EduQuote } from './edu'
 import { assertPricingCustomer, type CustomerPricingSettings } from './pricingSettings'
 import { convertYinhuiP4InternalQuote, type YinhuiConversionResult } from './yinhui'
 import { extractYinhuiProductImage } from './yinhuiTemplate'
@@ -27,7 +28,7 @@ import {
   type P4InternalQuoteArtifact,
 } from './p4Artifact'
 
-export type P4ConfiguredCustomerId = 'buzzbee' | 'disney' | 'dicky' | 'caixing' | 'three-sixty' | 'yinhui'
+export type P4ConfiguredCustomerId = 'edu' | 'buzzbee' | 'disney' | 'dicky' | 'caixing' | 'three-sixty' | 'yinhui'
 
 export interface P4BuzzBeePreparedConversion {
   customerId: 'buzzbee'
@@ -65,7 +66,7 @@ export interface P4YinhuiPreparedConversion {
   result: YinhuiConversionResult
 }
 
-export type P4PreparedCustomerConversion = P4YinhuiPreparedConversion | P4BuzzBeePreparedConversion | P4DisneyPreparedConversion | P4DickyPreparedConversion | P4CaixingPreparedConversion | P4ThreeSixtyPreparedConversion
+export type P4PreparedCustomerConversion = { customerId: 'edu'; artifact: P4InternalQuoteArtifact; result: EduQuote } | P4YinhuiPreparedConversion | P4BuzzBeePreparedConversion | P4DisneyPreparedConversion | P4DickyPreparedConversion | P4CaixingPreparedConversion | P4ThreeSixtyPreparedConversion
 
 export class P4CustomerMappingError extends Error {
   constructor(message: string) {
@@ -77,6 +78,7 @@ export class P4CustomerMappingError extends Error {
 function customerNameMatches(customerId: P4ConfiguredCustomerId, value: string) {
   const normalized = value.trim().toLowerCase().replace(/[\s_-]+/g, '')
   const accepted: Record<P4ConfiguredCustomerId, string[]> = {
+    edu: ['edu', 'eduscience'],
     buzzbee: ['buzzbee'],
     yinhui: ['银辉', '銀輝', '银辉客', '銀輝客', 'yinhui', 'silverlit'],
     disney: ['迪士尼', 'disney'],
@@ -95,6 +97,11 @@ export function prepareP4CustomerConversion(
   pricing?: CustomerPricingSettings,
 ): P4PreparedCustomerConversion {
   assertPricingCustomer(pricing, customerId)
+  if (customerId === 'edu') {
+    if (!pricing) throw new P4CustomerMappingError('缺少 EDU 报价参数快照')
+    const artifact = parseP4InternalQuoteArtifact(buffer, handoffMetadata, true)
+    return { customerId, artifact, result: convertEduQuote(buffer, sourceFileName, pricing, artifact, !!handoffMetadata.quoteNo && !!handoffMetadata.customer) }
+  }
   const artifact = parseP4InternalQuoteArtifact(buffer, handoffMetadata)
   if (!customerNameMatches(customerId, artifact.customer)) {
     throw new P4CustomerMappingError(`受控文件客户“${artifact.customer || '未填写'}”与当前客户模板不一致`)
