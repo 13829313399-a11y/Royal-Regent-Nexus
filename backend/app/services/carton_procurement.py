@@ -5760,7 +5760,7 @@ def list_import_batches(
             & (CartonAuditEvent.entity_id == CartonImportBatch.id)
             & (CartonAuditEvent.entity_type == "carton_import_batch")
             & (CartonAuditEvent.event_type == "IMPORT_BATCH_CREATED"))
-        query = query.order_by(CartonAuditEvent.sequence.desc(), CartonImportBatch.created_at.desc())
+        query = query.order_by(CartonAuditEvent.sequence.desc().nulls_last(), CartonImportBatch.created_at.desc(), CartonImportBatch.id.desc())
     else:
         query = query.order_by(CartonImportBatch.created_at.desc(), CartonImportBatch.id.desc())
     rows = list(

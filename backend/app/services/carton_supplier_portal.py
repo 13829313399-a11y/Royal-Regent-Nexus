@@ -1397,7 +1397,7 @@ SUPPLIER_ORDER_IMPORT_HEADERS = [
 ]
 
 
-def _dongkang_remark(document_no, order_note, process_note, paper_note, replacement_note):
+def _dongkang_remark(document_no, order_note, paper_note, replacement_note):
     # Remove only the two default messages from orderFromSupplierDelivery.
     # Operators can add real instructions before or after either message.
     delivery_no = r"(?:(?!送货单 )[^\r\n；;。]){1,128}?"
@@ -1409,7 +1409,12 @@ def _dongkang_remark(document_no, order_note, process_note, paper_note, replacem
         rf"送货单 {delivery_no} 本次已送 \d+(?:\.\d+)? [^\s；;。]+；总需求另行核对(?=$|[。；;，,\s])[。；;]?",
         "", paper_note or "",
     ).strip(" \t\r\n；;")
-    return _purchase_remark(document_no, order_note, process_note, paper_note, replacement_note)
+    return _purchase_remark(document_no, order_note, paper_note, replacement_note)
+
+
+def _dongkang_production_remark(process_note: str | None) -> str:
+    note = re.sub(r"^(?:\s*工艺备注\s*[:：]\s*)+", "", process_note or "").strip()
+    return f"工艺备注：{note}" if note else ""
 
 
 def _supplier_import_dimensions(specification: str, document_no: str) -> list[float | None]:
@@ -1519,12 +1524,13 @@ def export_supplier_order_import(db, user, payload: SupplierDocumentExport):
                 _excel_text(contract_no), _excel_text(item_no), _excel_text(header.get("product_name")),
                 length, width, height, float(change), _excel_text(line.get("paper_quality")),
                 _excel_text(line.get("packaging_type")), supplier_unit, unit_price,
-                promised_date, None, None, _excel_text(line.get("unit")), None, None, None,
-                _excel_text(_dongkang_remark(issue.document_no, header.get("note"), line.get("process_note"),
-                                             line.get("note"), replacement_note)),
+                promised_date, _excel_text(_dongkang_production_remark(line.get("process_note"))), None,
+                _excel_text(line.get("unit")), None, None, None,
+                _excel_text(_dongkang_remark(issue.document_no, header.get("note"), line.get("note"), replacement_note)),
                 _excel_text(document["document_no"]) if document.get("is_batch") else "", "",
             ])
             sheet.cell(sheet.max_row, 12).number_format = "yyyy-mm-dd"
+            sheet.cell(sheet.max_row, 13).alignment = Alignment(wrap_text=True)
             sheet.cell(sheet.max_row, 19).alignment = Alignment(wrap_text=True)
     sheet.auto_filter.ref = sheet.dimensions
     for column in sheet.columns:

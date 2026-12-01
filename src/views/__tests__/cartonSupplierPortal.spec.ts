@@ -1948,6 +1948,8 @@ describe('supplier collaboration entry', () => {
     await wrapper.get('button[aria-label="查看订单 ORDER-A 明细"]').trigger('click'); await flushPromises()
     const parent = wrapper.get('[data-testid="supplier-order-detail-overlay"] [role="dialog"]')
     const trigger = parent.findAll('button').find(button => button.text() === '查看采购单')!
+    const close = parent.findAll('button').find(button => button.text() === '关闭')!
+    expect(trigger.element.parentElement).toBe(close.element.parentElement)
     trigger.element.focus()
     await trigger.trigger('click'); await flushPromises()
     const purchaseDialog = parent.get('[role="dialog"]')

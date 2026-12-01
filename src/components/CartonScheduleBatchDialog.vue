@@ -22,7 +22,7 @@ import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
 import '@/features/carton-procurement/layout.css'
 
-const props = defineProps<{ open: boolean; factoryId: string; viewerKey: string; identityKey: string; selection: ScheduleBatchPreview[]; defaultDimension?: 'cm' | 'inch' | 'mm' }>()
+const props = defineProps<{ open: boolean; factoryId: string; viewerKey: string; identityKey: string; selection: ScheduleBatchPreview[]; expectedDraft?: string | null; defaultDimension?: 'cm' | 'inch' | 'mm' }>()
 const emit = defineEmits<{ 'update:open': [value: boolean]; saved: [orders: ScheduleBatchResult[]]; 'remove-source': [row: ScheduleBatchPreview]; 'draft-change': []; 'close-auto-focus': [event: Event] }>()
 const rows = ref<ScheduleBatchPreview[]>([]), records = ref<MasterRecord[]>([]), papers = ref<BatchPaper[]>([])
 const planned = ref(''), configId = ref(''), configRevision = ref(0), error = ref(''), busy = ref(false), loading = ref(false), frozen = ref(false)
@@ -171,7 +171,8 @@ async function load() {
   loading.value = true
   try {
     storedRaw = window.localStorage.getItem(scheduleBatchDraftKey(scope.identity, scope.factory))
-    const saved = readScheduleBatchDraft(window.localStorage, scope.identity, scope.factory)
+    if (props.expectedDraft !== undefined && storedRaw !== props.expectedDraft) throw new Error('本机草稿已在其他页面更新，请关闭后重新选择。')
+    const saved = readScheduleBatchDraft({ getItem: () => storedRaw }, scope.identity, scope.factory)
     const cached = saved?.attempt || pendingScheduleBatches.get(key)
     // A reload/context interruption can happen after dispatch but before catch persisted
     // its flag. Any retained request must stay frozen until its exact replay succeeds.
@@ -223,7 +224,7 @@ async function load() {
   } catch (cause) { if (token === generation) error.value = getApiErrorMessage(cause) }
   finally { if (token === generation) loading.value = false }
 }
-watch(() => [props.open, props.factoryId, props.viewerKey, props.identityKey, props.selection], load, { immediate: true, flush: 'sync' })
+watch(() => [props.open, props.factoryId, props.viewerKey, props.identityKey, props.selection, props.expectedDraft], load, { immediate: true, flush: 'sync' })
 watch([papers, planned, configId, configRevision, note, rush, rushReason, overrides, plannedDates], () => { if (!frozen.value) { error.value = ''; persist() } }, { deep: true, flush: 'sync' })
 onBeforeUnmount(() => { generation++; controller.abort() })
 const validation = computed(() => {

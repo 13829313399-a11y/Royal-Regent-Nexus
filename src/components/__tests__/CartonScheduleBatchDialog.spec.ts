@@ -51,6 +51,17 @@ it('can exit a conflicting tab without overwriting the other tab’s saved draft
   wrapper.unmount()
 })
 
+it('does not substitute a different draft saved after the picker confirmed its sources', async () => {
+  writeScheduleBatchDraft(window.localStorage, 'actor', 'huaxing', { preview: [selection[1]!], papers: [configuredPaper],
+    planned: '', configId: '', configRevision: 0, note: '其他页面的草稿', rush: false, rushReason: '', overrides: {} })
+  const wrapper = render({ selection: [selection[0]!], expectedDraft: null }); await flushPromises()
+  expect(wrapper.text()).toContain('本机草稿已在其他页面更新，请关闭后重新选择。')
+  expect(api.get).not.toHaveBeenCalled()
+  expect(api.create).not.toHaveBeenCalled()
+  expect(readScheduleBatchDraft(window.localStorage, 'actor', 'huaxing')?.note).toBe('其他页面的草稿')
+  wrapper.unmount()
+})
+
 it('removes only the chosen source, persists the remaining draft and submits only its remaining order', async () => {
   const wrapper = render(); await flushPromises()
   await wrapper.get('[aria-label="批量下单计划交期"]').setValue('2026-11-25')
