@@ -7,6 +7,7 @@ import CartonSupplierOrderRow, { type SupplierRowPresentation } from '@/componen
 import CartonPaperProcessNote from '@/components/CartonPaperProcessNote.vue'
 import CartonSupplierAcceptanceFields from '@/components/CartonSupplierAcceptanceFields.vue'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
+import { Button } from '@/components/ui/button'
 import CartonFilterBar from '@/components/CartonFilterBar.vue'
 import type { DeliveryRegistrationMode } from '@/api/cartonSupplierPortal'
 import CartonSpecialRequests from '@/components/CartonSpecialRequests.vue'
@@ -241,6 +242,10 @@ function changePendingLabel(category: 'ORDERS' | 'REPLENISHMENT') {
   return discovering.value || state.loading ? '读取中…' : membershipReadError.value || state.error ? '暂不可用' : `${category === 'ORDERS' ? state.counts.REGULAR + state.counts.SPECIAL + (state.counts.PRINT || 0) : state.counts.REPLENISHMENT} 项待确认`
 }
 const purchaseSelection = ref<{ factoryId: string; orderNo: string } | null>(null)
+function openDetailPurchase() {
+  const order = detailOrder.value
+  if (order) purchaseSelection.value = { factoryId: order.factory_id, orderNo: order.order_no }
+}
 const acceptedPurchase = ref<{ receipt: string; factory: string; documentNo: string } | null>(null)
 const activeTab = ref<'orders' | 'shipments' | 'documents' | 'activity' | 'settlements'>('orders')
 const settlementView = ref(route.query.settlement_view === 'returns' ? 'RETURNS' : route.query.settlement_view === 'payables' ? 'PAYABLES' : 'MONTHLY')
@@ -1844,20 +1849,21 @@ async function confirmDeliveryImport() {
             </div>
           </section>
 
-          <CartonOrderDetailDialog v-if="detailOrder || specialSelection" data-testid="supplier-order-detail-overlay" :pinned="detailPinned" :title="'订单明细 · ' + factoryDisplayName(detailOrder?.factory_id || specialSelection!.factoryId) + ' · ' + (detailOrder?.customer_name || detailSpecial?.customer_name || '未关联客户')" close-label="关闭供应商订单明细" @close="closeOrderDetail">
+          <CartonOrderDetailDialog v-if="detailOrder || specialSelection" data-testid="supplier-order-detail-overlay" :order-actions="Boolean(detailOrder)" :pinned="detailPinned" :title="'订单明细 · ' + factoryDisplayName(detailOrder?.factory_id || specialSelection!.factoryId) + ' · ' + (detailOrder?.customer_name || detailSpecial?.customer_name || '未关联客户')" close-label="关闭供应商订单明细" @close="closeOrderDetail">
             <template v-if="detailOrder">
               <p v-if="detailOrder.schedule_split_source" class="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900">排期拆单来源：{{ detailOrder.schedule_split_source.source_contract_no }} → {{ detailOrder.contract_no }}。按本合同及对应资料核对印刷、送货，勿与来源单混合。</p>
               <p v-if="detailOrder.order_split?.source_order_no" class="rounded-lg bg-sky-50 p-3 text-sm text-sky-900">拆单来源：{{ detailOrder.order_split.source_contract_no }}（{{ detailOrder.order_split.source_order_no }}）。本单独立送货及收料。</p>
               <CartonPrintSplitInfo v-if="detailOrder.print_split" :info="detailOrder.print_split" :factory="detailOrder.factory_id" supplier />
-              <CartonOrderDetailContent :fields="[{ label: '客户', value: detailOrder.customer_name || '未填写' }, { label: '订单类型', value: specialKinds[detailOrder.order_kind || ''] || '正单' }, { label: '合同号', value: detailOrder.contract_no || '未填写' }, { label: '状态', value: orderStatus(detailOrder) }, { label: '货号', value: supplierOrderItems(detailOrder) }, { label: '产品名称', value: detailOrder.product_name || '未填写' }, { label: '客户 PO', value: detailOrder.customer_po || '纸箱订单未填写' }, { label: '下单日期', value: detailOrder.order_date || '历史未记录' }, { label: '计划交期', value: detailOrder.planned_date || '待确认' }, { label: '当前采购版本', value: detailOrder.document_no }]" :rows="detailOrder.lines.map(line => ({ id: line.id, label: line.packaging_type + ' · ' + line.child_no, quality: line.paper_quality, specification: supplierPaperSpecification(line), unit: line.unit, rule: '', required: Number(line.required_quantity), received: Number(line.received_quantity), remaining: Math.max(0, Number(line.required_quantity) - Number(line.received_quantity)), progress: 0, note: line.shipping_blocked_reason, processNote: line.process_note, inTransit: Number(line.in_transit_quantity), remainingToShip: Number(line.remaining_to_ship), acceptance: Number(line.required_quantity) <= 0 ? '无需接单' : line.accepted ? '已确认' : '待确认', promised: Number(line.required_quantity) <= 0 ? '需求已归零' : line.promised_date || '未承诺' }))" supplier>
+              <CartonOrderDetailContent :fields="[{ label: '客户', value: detailOrder.customer_name || '未填写' }, { label: '订单类型', value: specialKinds[detailOrder.order_kind || ''] || '正单' }, { label: '合同号', value: detailOrder.contract_no || '未填写' }, { label: '状态', value: orderStatus(detailOrder) }, { label: '货号', value: supplierOrderItems(detailOrder) }, { label: '产品名称', value: detailOrder.product_name || '未填写' }, { label: '客户 PO', value: detailOrder.customer_po || '纸箱订单未填写' }, { label: '下单日期', value: detailOrder.order_date || '历史未记录' }, { label: '计划交期', value: detailOrder.planned_date || '待确认' }, { label: '当前采购版本', value: detailOrder.document_no }]" :rows="detailOrder.lines.map(line => ({ id: line.id, label: line.packaging_type, childNo: line.child_no, quality: line.paper_quality, specification: supplierPaperSpecification(line), unit: line.unit, rule: '', required: Number(line.required_quantity), received: Number(line.received_quantity), remaining: Math.max(0, Number(line.required_quantity) - Number(line.received_quantity)), progress: 0, note: line.shipping_blocked_reason, processNote: line.process_note, inTransit: Number(line.in_transit_quantity), remainingToShip: Number(line.remaining_to_ship), acceptance: Number(line.required_quantity) <= 0 ? '无需接单' : line.accepted ? '已确认' : '待确认', promised: Number(line.required_quantity) <= 0 ? '需求已归零' : line.promised_date || '未承诺' }))" supplier>
 <template #status>
               <p v-if="detailOrder.awaiting_issue" class="text-xs font-semibold text-amber-700">订单有尚未生成的变更，旧承诺暂停执行；请等待新版本生成后重新确认接单。</p><p v-else-if="!open(detailOrder)" class="text-xs text-slate-500">{{ detailOrder.status === 'COMPLETED' ? '订单已收齐' : '订单已取消' }}，不可接单或发货。</p>
               </template>
-</CartonOrderDetailContent><div v-if="detailPinned" class="flex justify-end"><button type="button" class="h-9 rounded-lg bg-teal-700 px-4 text-xs font-bold text-white" @click="purchaseSelection = { factoryId: detailOrder.factory_id, orderNo: detailOrder.order_no }">查看采购单</button></div>
+</CartonOrderDetailContent>
               <div v-if="detailPinned" data-testid="supplier-order-marks"><CartonQuickAssetLibrary :factory-id="detailOrder.factory_id" audience="supplier" :document-context="mainDocument(detailOrder)" /></div>
               <CartonSupplierPurchaseOrders v-if="purchaseSelection" :key="purchaseSelection.factoryId + purchaseSelection.orderNo" :factory-id="purchaseSelection.factoryId" :order-no="purchaseSelection.orderNo" @close="purchaseSelection = null" />
             </template>
             <CartonSpecialRequests v-else-if="specialSelection" :key="specialSelection.factoryId + ':' + specialSelection.id + ':' + detailPinned" :factory-id="specialSelection.factoryId" :viewer-key="importContext" supplier mode="detail" :request-id="detailPinned ? specialSelection.id : undefined" :preview-request="detailPinned ? undefined : detailSpecial || undefined" @changed="loadSpecialRequests" />
+            <template v-if="detailOrder" #footer><Button type="button" @click="openDetailPurchase">查看采购单</Button></template>
           </CartonOrderDetailDialog>
 
           <CartonOrderDetailDialog v-if="canApprove && acceptOrder" :title="(!acceptOrder.lines.some(needsAcceptance) ? '更新承诺交期' : '确认接单') + ' · ' + factoryDisplayName(acceptOrder.factory_id)" :description="acceptOrder.order_no + ' · 客户 ' + (acceptOrder.customer_name || '未填写') + ' · 合同 ' + (acceptOrder.contract_no || '未填写') + ' · 货号 ' + (acceptOrder.item_no || '未填写')" :busy="busy" close-label="关闭接单窗口" @close="acceptOrderId = ''">

@@ -7,6 +7,7 @@ import { paperDemands } from './paperQuantity'
 export type BatchPaper = ScheduleBatchBody['lines'][number]
 export interface ScheduleBatchPreview { source: CartonImportPreviewRow; batchId: string }
 export interface ScheduleBatchAttempt { body: ScheduleBatchBody; preview: ScheduleBatchPreview[]; uncertain: boolean }
+export const SCHEDULE_BATCH_LIMIT = 100
 export type BatchOverrides = Record<string, ScheduleBatchLineOverride[]>
 export interface ScheduleBatchDraft {
   preview: ScheduleBatchPreview[]; papers: BatchPaper[]; planned: string; configId: string; configRevision: number

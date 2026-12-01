@@ -898,17 +898,11 @@ def save_photo_annotations(factory, entry_id, body, actor, review=False):
             or type(body['annotationVersion']) is not int or body['annotationVersion'] < 0
             or not isinstance(body['annotations'], list) or len(body['annotations']) > 40):
         raise HTTPException(422,'照片标记格式不正确，每张最多 40 笔')
-    coordinates = ('x1','y1','x2','y2')
     shapes = []
     for shape in body['annotations']:
-        if (not isinstance(shape, dict) or set(shape) != {'type',*coordinates}
-                or shape['type'] not in ('arrow','circle')
-                or any(type(shape[k]) not in (float,int) or not 0 <= shape[k] <= 1 for k in coordinates)):
-            raise HTTPException(422,'照片标记的形状或坐标不正确')
-        mark = {'type':shape['type'], **{k:round(shape[k], 6) for k in coordinates}}
-        same_x, same_y = mark['x1']==mark['x2'], mark['y1']==mark['y2']
-        if (same_x and same_y) or (mark['type']=='circle' and (same_x or same_y)):
-            raise HTTPException(422,'照片标记需要可见的大小')
+        mark = photo_assets.normalize_annotation(shape, strict=True)
+        if mark is None:
+            raise HTTPException(422,'照片标记的文字、形状或坐标不正确')
         shapes.append(mark)
     with store(True) as conn:
         row=get(conn,factory,entry_id)

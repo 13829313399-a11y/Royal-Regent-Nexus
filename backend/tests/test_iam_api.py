@@ -758,8 +758,9 @@ def test_permission_catalog_supports_active_inactive_and_all(monkeypatch):
         assert invalid.status_code == 400
         assert inactive_code not in {item["code"] for item in default_active.json()}
         assert inactive_code not in {item["code"] for item in explicit_active.json()}
-        assert {item["code"] for item in inactive.json()} == {inactive_code}
         permission_codes = importlib.import_module("app.services.permission_codes")
+        catalog_retired = permission_codes.RETIRED_PERMISSION_CODES.intersection(permission_codes.APPLICATION_PERMISSION_CODES)
+        assert {item["code"] for item in inactive.json()} == catalog_retired | {inactive_code}
         assert {item["code"] for item in all_permissions.json()} == set(
             permission_codes.APPLICATION_PERMISSION_CODES
         )

@@ -142,10 +142,10 @@
     layer.setAttribute('aria-hidden','true');
     img.after(layer);
     let photo,marks=[],mode='browse',drawing=null,ready=false,saving=false,pendingWrite=null,afterSave=null;
-    const redoStack=[];
+    const history=shapes?.history();
     const isDirty=()=>editable&&!shapes.equal(marks,photo?.annotations);
     const toolbar=doc.createElement('div');
-    let undoButton,redoButton,feedback,retryButton,guide;
+    let undoButton,redoButton,feedback,retryButton,guide,text;
     const actor=root.__QC_NEXUS?.inspector?.id;
     if(editable){
       toolbar.className='qis-photo-markup-toolbar';
@@ -164,22 +164,19 @@
       retryButton.onclick=saveMarks;
       undoButton=toolbar.querySelector('[data-mark-undo]');
       redoButton=toolbar.querySelector('[data-mark-redo]');
-      for(const button of toolbar.querySelectorAll('[data-mark-tool]')){
-        button.onclick=()=>{
-          mode=button.dataset.markTool;
-          if(mode!=='browse')guide?.fade();
-          controls();
-        };
+      text=shapes.textEditor({parent:dialog,surface:viewport,binHost:viewport,image:img,layer,
+        button:toolbar.querySelector('[data-mark-text]'),mobile:false,read:()=>marks,
+        edit:next=>alter('edit',next),selectBrowse:()=>selectTool('browse'),redraw,message});
+      function selectTool(next){
+        mode=next;
+        if(mode!=='browse')guide?.fade();
+        redraw();
       }
-      undoButton.onclick=()=>{
-        if(drawing||!marks.length)return;
-        redoStack.push(marks.at(-1));
-        editMarks(marks.slice(0,-1));
-      };
-      redoButton.onclick=()=>{
-        if(drawing||!redoStack.length)return;
-        editMarks([...marks,redoStack.pop()]);
-      };
+      for(const button of toolbar.querySelectorAll('[data-mark-tool]')){
+        button.onclick=()=>selectTool(button.dataset.markTool);
+      }
+      undoButton.onclick=()=>alter('undo');
+      redoButton.onclick=()=>alter('redo');
     }
     function message(text,retry=false){
       if(!feedback)return;
@@ -213,8 +210,14 @@
     function editMarks(next){
       marks=next;
       message('');
-      paintMarks();controls();
       void saveMarks();
+      return true;
+    }
+    function alter(action,next){
+      if(drawing||text?.active)return;
+      if(action==='edit')history.edit(marks,next,editMarks);
+      else{history[action](marks,editMarks);text.reset();}
+      redraw();
     }
     function controls(){
       if(!editable)return;
@@ -223,23 +226,27 @@
         button.setAttribute('aria-pressed',String(mode===button.dataset.markTool));
         button.disabled=!ready;
       }
-      undoButton.disabled=!ready||!marks.length;
-      redoButton.disabled=!ready||!redoStack.length;
+      text.controls(ready,mode==='browse');
+      undoButton.disabled=!ready||!history.canUndo;
+      redoButton.disabled=!ready||!history.canRedo;
     }
     function paintMarks(){
-      shapes?.paint(layer,img.naturalWidth,img.naturalHeight,drawing?[...marks,drawing.mark]:marks);
+      shapes?.paint(layer,img.naturalWidth,img.naturalHeight,drawing?[...marks,drawing.mark]:marks,text?.paint);
     }
+    function redraw(){controls();paintMarks();}
     const fraction=(distance,dimension)=>Math.round(Math.max(0,Math.min(1,distance/dimension))*1e6)/1e6;
     const point=(event,bounds)=>[fraction(event.clientX-bounds.left,bounds.width),fraction(event.clientY-bounds.top,bounds.height)];
     function cancel(){
+      text?.cancel();
       if(!drawing)return;
       drawing=null;paintMarks();
     }
     return {
       layer,
-      get pending(){return saving||Boolean(drawing)||Boolean(pendingWrite)||isDirty();},
-      get drawing(){return Boolean(drawing);},
+      get pending(){return saving||Boolean(drawing)||text?.active||text?.composing||Boolean(pendingWrite)||isDirty();},
+      get drawing(){return Boolean(drawing)||text?.active;},
       leave(action){
+        if(text?.composing)return;
         if(saving){afterSave=action;return;}
         if((pendingWrite||isDirty())&&!root.confirm('此照片有未同步的标记。放弃这些修改？'))return;
         cancel();action();
@@ -247,7 +254,7 @@
       retry(){if(retryButton&&!retryButton.hidden)void saveMarks();},
       show(next){
         if(photo!==next){
-          photo=next;marks=photo.annotations||[];mode='browse';redoStack.length=0;pendingWrite=null;message('');
+          photo=next;marks=photo.annotations||[];mode='browse';history?.reset(marks);text?.reset();pendingWrite=null;message('');
         }
         ready=false;layer.style.visibility='hidden';cancel();controls();
       },
@@ -255,11 +262,12 @@
         ready=true;
         layer.setAttribute('viewBox',`0 0 ${img.naturalWidth} ${img.naturalHeight}`);
         layer.style.width=img.style.width;layer.style.height=img.style.height;
-        paintMarks();controls();
+        redraw();
       },
       fail(){ready=false;layer.style.visibility='hidden';cancel();controls();},
       cancel,
       start(event){
+        if(text?.start(event))return true;
         if(!ready||!editable||mode==='browse'||event.target!==img||event.button!==0)return false;
         if(!drawing&&marks.length<40){
           const bounds=img.getBoundingClientRect();
@@ -272,11 +280,13 @@
         event.preventDefault();return true;
       },
       move(event){
+        if(text?.update(event))return true;
         if(drawing?.id!==event.pointerId||!drawing)return false;
         const [x,y]=point(event,drawing.bounds);
         Object.assign(drawing.mark,{x2:x,y2:y});paintMarks();return true;
       },
       finish(event,commit){
+        if(text?.finish(event,commit))return true;
         if(drawing?.id!==event.pointerId||!drawing)return false;
         if(commit){
           this.move(event);
@@ -284,8 +294,8 @@
           const dx=(mark.x2-mark.x1)*bounds.width,dy=(mark.y2-mark.y1)*bounds.height;
           if(mark.type==='circle'?Math.abs(dx)>=4&&Math.abs(dy)>=4:Math.hypot(dx,dy)>=4){
             if(guideAllowed)root.QcGlassGuide?.completePhoto(actor);
-            drawing=null;redoStack.length=0;
-            editMarks([...marks,mark]);return true;
+            drawing=null;
+            alter('edit',[...marks,mark]);return true;
           }
         }
         cancel();controls();return true;
@@ -431,9 +441,11 @@
     },{passive:false});
     let pressedOnBackground=false;
     viewport.addEventListener('pointerdown',event=>{
-      pressedOnBackground=overlay&&event.target!==img&&!pointers.size&&event.button===0;
-      if(pressedOnBackground||!loaded||event.button>0||nativeGesture)return;
-      if(markup?.start(event))return;
+      const textTarget=event.target.closest?.('[data-mark-text-index]');
+      pressedOnBackground=overlay&&event.target!==img&&!textTarget&&!pointers.size&&event.button===0;
+      if(!loaded||event.button>0||nativeGesture)return;
+      if(markup?.start(event)){pressedOnBackground=false;return;}
+      if(pressedOnBackground)return;
       event.preventDefault();viewport.focus({preventScroll:true});pointers.set(event.pointerId,local(event));viewport.setPointerCapture?.(event.pointerId);viewport.classList.add('is-dragging');});
     viewport.addEventListener('pointermove',event=>{
       const hover=local(event);if(inside(hover))lastPointer=hover;if(nativeGesture)return;
@@ -548,28 +560,49 @@
     if(['submittedAt','confirmedAt','updated_at','eventAt'].includes(field))return esc(historyTime(value));
     return esc(value);
   }
-  function dossierHistory(events,source=false){
+  const historyPair=value=>value&&typeof value==='object'&&(Object.hasOwn(value,'before')||Object.hasOwn(value,'after'));
+  const historySide=(value,key,side)=>historyValue(value[side],key,Object.hasOwn(value,side)&&value[side+'Present']!==false);
+
+  function historyTransition(value,key){
+    if (!historyPair(value)) return value&&typeof value==='object'?'展开查看明细':historyValue(value,key);
+    if (['before','after'].some(side=>value[side]&&typeof value[side]==='object')) return '展开查看明细';
+    return historySide(value,key,'before')+' → '+historySide(value,key,'after');
+  }
+
+  function dossierHistory(events,{review=false,source=false}={}){
     if(!events?.length)return '<p class="qsum-note">暂无可确认的历史记录。</p>';
     const actions={save:'修改验货资料','report-supplement':'保存报告补录',submit:'提交审核',confirm:'确认审核',revoke:'反审核','return-to-inspection':'退回验货台',upload:'添加验货照片','photo-annotations':'保存照片标记','remove-photo':'移除验货照片','source-change':'采集业务资料更新','task-linked':'关联任务资料','approval-linked':'关联审核资料'};
     const ordered=[...events].sort((a,b)=>(Date.parse(b.at)||0)-(Date.parse(a.at)||0)||(Number(b.id)||0)-(Number(a.id)||0));
-    return '<div class="qsum-history"><div class="qsum-history-heading" aria-hidden="true"><span>操作 / 人员</span><span>'+(source?'采集时间':'操作时间')+' / 详情</span></div>'+ordered.map(event=>{
+    const headings=review?['操作时间','审核动作','操作人','状态变化']:['修改字段 / 动作','修改前 → 修改后',source?'采集时间':'操作时间'];
+    return '<div class="qsum-history '+(review?'qsum-history-review':'qsum-history-changes')+'"><div class="qsum-history-heading" aria-hidden="true">'+
+      headings.map(label=>'<span>'+label+'</span>').join('')+'</div>'+ordered.map(event=>{
       const who=source?'业务原操作人未记录':typeof event.actor==='object'?(event.actor?.name||'操作人未记录'):(event.actor||'操作人未记录');
-      const delta=event.changes||{};
-      const changes=Object.entries(delta).map(([key,value])=>{
-        const pair=value&&typeof value==='object'&&(Object.hasOwn(value,'before')||Object.hasOwn(value,'after'));
-        return '<div class="qsum-history-field"><strong>'+esc(historyName(key))+'</strong>'+(pair?'<div class="qsum-history-diff"><div><span>修改前</span>'+historyValue(value.before,key,Object.hasOwn(value,'before')&&value.beforePresent!==false)+'</div><div><span>修改后</span>'+historyValue(value.after,key,Object.hasOwn(value,'after')&&value.afterPresent!==false)+'</div></div>':'<div class="qsum-history-value">'+historyValue(value,key)+'</div>')+'</div>';
+      const location=event.location||(source?'业务资料采集':'操作位置未记录');
+      const action=esc(actions[event.action]||event.action||'操作类型未记录');
+      const at='<time>'+esc(historyTime(event.at))+'</time>';
+      const fields=Object.entries(event.changes||{});
+      const primary=fields.find(([,value])=>historyPair(value))||fields[0];
+      const toggle='<span class="qsum-history-toggle"><span>查看记录</span><span>收起记录</span></span>';
+      const summary=review
+        ?at+'<strong>'+action+'</strong><span>'+esc(who)+'</span><span class="qsum-history-state">'+historyTransition(event.changes?.reviewState,'reviewState')+toggle+'</span>'
+        :'<strong>'+ (primary?esc(historyName(primary[0].replace(/^inspectionExecution\./,''))):action)+'</strong><span class="qsum-history-preview">'+
+          (primary?historyTransition(primary[1],primary[0]):'展开查看详情')+'</span><span class="qsum-history-time">'+at+toggle+'</span>';
+      const changes=fields.map(([key,value])=>{
+        return '<div class="qsum-history-field"><strong>'+esc(historyName(key))+'</strong>'+(historyPair(value)?'<div class="qsum-history-diff"><div><span>修改前</span>'+historySide(value,key,'before')+'</div><div><span>修改后</span>'+historySide(value,key,'after')+'</div></div>':'<div class="qsum-history-value">'+historyValue(value,key)+'</div>')+'</div>';
       }).join('');
       const extra=Object.entries(event.detail||{}).filter(([,v])=>hasBusinessValue(v)).map(([k,v])=>[historyName(k),v]);
-      return '<details class="qsum-history-entry"><summary><span class="qsum-history-identity"><strong>'+esc(actions[event.action]||event.action||'操作类型未记录')+'</strong><span>'+esc(who)+'</span><span>'+esc(event.location||(source?'业务资料采集':'操作位置未记录'))+'</span></span><span class="qsum-history-time"><time>'+esc(historyTime(event.at))+'</time><span class="qsum-history-toggle"><span>查看记录</span><span>收起记录</span></span></span></summary><div class="qsum-history-content">'+(changes||'<p class="qsum-note">此事件未记录可确认的字段差异或说明。</p>')+(extra.length?dossierGroup('来源说明',extra):'')+'</div></details>';
+      const metadata=(review?'':'<strong>'+action+'</strong><span>'+esc(who)+'</span>')+'<span>操作位置 '+esc(location)+'</span>';
+      return '<details class="qsum-history-entry"><summary>'+summary+'</summary><div class="qsum-history-content"><div class="qsum-history-meta">'+metadata+'</div>'+
+        (changes||'<p class="qsum-note">此事件未记录可确认的字段差异或说明。</p>')+(extra.length?dossierGroup('来源说明',extra):'')+'</div></details>';
     }).join('')+'</div>';
   }
   function detailPanelSection(title, content) {
     return '<section class="qrd-section"><h3>'+esc(title)+'</h3>'+content+'</section>';
   }
 
-  function historySection(title, events, source = false) {
+  function historySection(title, events, options) {
     const caption = events?.length ? '<p class="qrd-meta qrd-history-meta">北京时间 · 最新记录在前</p>' : '';
-    return detailPanelSection(title, caption + dossierHistory(events, source));
+    return detailPanelSection(title, caption + dossierHistory(events, options));
   }
 
   const reportSupplementNotice = '<p class="qsum-note" role="status">部分报告补录暂不可读取。已保存内容未修改，请稍后重新打开详情。</p>';
@@ -597,6 +630,16 @@
     }));
     return (report.status === 'unavailable' ? reportSupplementNotice : '') +
       historySection('报告补录修改记录', events);
+  }
+
+  function modificationHistory(changes, data, provenance) {
+    const filters=[['all','全部'],['qc','QC验货'],['report','报告补录'],['business','业务资料']];
+    const report=reportSupplementHistory(data.reportSupplements);
+    return '<div class="qsum-history-filters" role="group" aria-label="修改来源">'+filters.map(([key,label])=>
+      '<button type="button" class="btn btn-secondary" data-history-filter="'+key+'" aria-pressed="'+(key==='all')+'">'+label+'</button>').join('')+'</div>'+
+      '<div data-history-source="qc">'+historySection('QC 修改记录',changes)+'</div>'+
+      '<div data-history-source="report"'+(report?'':' data-history-empty hidden')+'>'+ (report||detailPanelSection('报告补录修改记录','<p class="qsum-note">暂无可确认的报告补录修改记录。</p>'))+'</div>'+
+      '<div data-history-source="business">'+historySection('业务资料与关联变化',data.sourceEvents,{source:true})+provenance+'</div>';
   }
 
   function detailBadge(label, tone = '') {
@@ -689,11 +732,9 @@
       const panels = {
         qc: inspectionOverview(row,basic,inspection,photographs,extra) + reportSupplementValues(data.reportSupplements),
         business: dossierBusiness(data.business||{status:'missing'}),
-        review: historySection('审核记录',data.audit) +
+        review: historySection('审核记录',data.audit,{review:true}) +
           '<details class="qsum-dossier-more"><summary>审核与归档信息</summary>'+dossierGroup('审核与归档',record)+'</details>',
-        changes: historySection('QC 修改记录',changes) +
-          reportSupplementHistory(data.reportSupplements) +
-          historySection('业务资料与关联变化',data.sourceEvents,true) + provenance,
+        changes: modificationHistory(changes,data,provenance),
       };
       const groups=[['qc','QC验货'],['business','业务资料'],['review','审核记录'],['changes','修改记录']];
       el.classList.add('qsum-dossier');
@@ -713,7 +754,18 @@
         '<div class="qsum-dossier-tabs" role="tablist" aria-label="验货资料分类">'+tabs+'</div></div>'+
         '<div class="qrd-content">'+content+'</div>'+adminZone;
       const scroller = body.querySelector('.qrd-content');
+      const adminFooter = body.querySelector('.qsum-admin-zone');
+      const historyFilters = body.querySelectorAll('[data-history-filter]');
+      const historySources = body.querySelectorAll('[data-history-source]');
+      historyFilters.forEach(button=>button.onclick=()=>{
+        const filter=button.dataset.historyFilter;
+        historyFilters.forEach(option=>option.setAttribute('aria-pressed',String(option===button)));
+        historySources.forEach(section=>{
+          section.hidden=filter==='all'?section.hasAttribute('data-history-empty'):section.dataset.historySource!==filter;
+        });
+      });
       const select = key => {
+        if(adminFooter)adminFooter.hidden=key==='review'||key==='changes';
         body.querySelectorAll('[data-dossier-tab]').forEach(button => {
           const active = button.dataset.dossierTab === key;
           button.setAttribute('aria-selected',String(active));
