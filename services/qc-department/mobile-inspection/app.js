@@ -857,7 +857,7 @@ function showPhoto(photo) {
   sheet.addEventListener('close',()=>guide?.destroy(),{once:true});
   for(const button of tools)button.onclick=()=>selectTool(button.dataset.markTool);
   text=shapes.textEditor({parent:sheet,surface:frame,binHost:stage,image,layer,mobile:true,
-    button:content.querySelector('[data-mark-text]'),read:()=>marks,
+    button:content.querySelector('[data-mark-text]'),read:()=>marks,target:()=>photo.id,
     edit:next=>alter('edit',next),selectBrowse:()=>selectTool('browse'),redraw,message});
   controls();
   function commitMarks(next){
@@ -876,10 +876,12 @@ function showPhoto(photo) {
     return true;
   }
   function alter(action,next){
-    if(drawing||text.active)return;
-    if(action==='edit')history.edit(marks,next,commitMarks);
-    else{history[action](marks,commitMarks);text.reset();}
+    if(drawing||text.active)return false;
+    let ok=false;
+    if(action==='edit')ok=history.edit(marks,next,commitMarks);
+    else{ok=history[action](marks,commitMarks);if(ok)text.reset();}
     redraw();
+    return ok;
   }
   undo.onclick=()=>alter('undo');
   redo.onclick=()=>alter('redo');

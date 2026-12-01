@@ -380,3 +380,78 @@ test('product identity precedes QC and photos; original is only requested explic
   box.querySelector('[data-photo-close]').click();assert.equal(img.getAttribute('src'),null);
  }finally{p.dom.window.close();}
 });
+
+test('queued photo navigation disables editing and composer stays bound to its original photo ID',async()=>{
+ const p=page();try{
+  p.w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new p.w.Event('close'));};
+  const photos=[
+   {id:'photo-a',name:'A.jpg',annotations:[],annotationVersion:0},
+   {id:'photo-b',name:'B.jpg',annotations:[],annotationVersion:0},
+  ];
+  const writes=[];
+  let releaseSave;
+  const saveAnnotations=payload=>{
+   writes.push(JSON.parse(JSON.stringify(payload)));
+   return new Promise(resolve=>{
+    releaseSave=()=>resolve({annotations:payload.annotations,annotationVersion:payload.annotationVersion+1});
+   });
+  };
+  p.w.QcInspectionSummary.openPhoto({entryId:'entry-1'},photos,0,null,null,saveAnnotations);
+  const box=p.d.querySelector('.qsum-lightbox'),img=box.querySelector('img');
+  Object.defineProperties(img,{naturalWidth:{value:800,configurable:true},naturalHeight:{value:600,configurable:true}});
+  img.getBoundingClientRect=()=>({left:0,top:0,width:400,height:300});
+  img.onload();
+
+  // Trigger an in-flight save on photo A by drawing an arrow.
+  box.querySelector('[data-mark-tool=arrow]').click();
+  for(const [type,clientX,clientY] of [['pointerdown',40,30],['pointermove',200,150],['pointerup',200,150]]){
+   const ev=new p.w.MouseEvent(type,{bubbles:true,cancelable:true,clientX,clientY});
+   Object.defineProperty(ev,'pointerId',{value:1});
+   img.dispatchEvent(ev);
+  }
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].photoId,'photo-a');
+
+  // Queue navigation to photo B while save is in flight: text tool and editing must disable immediately.
+  box.querySelector('[data-photo-next]').click();
+  assert.equal(box.querySelector('[data-mark-text]').disabled,true);
+  assert.equal(box.querySelector('[data-mark-tool=arrow]').disabled,true);
+  box.querySelector('[data-mark-text]').click();
+  assert.equal(p.d.querySelector('.qc-photo-text-dialog'),null);
+
+  // Release photo A's save -> navigation advances to photo B and re-enables editing after B loads.
+  releaseSave();
+  await tick();
+  assert.match(img.src,/photos\/photo-b$/);
+  img.onload();
+  assert.equal(box.querySelector('[data-mark-text]').disabled,false);
+  assert.equal(writes.length,1);
+
+  // Also test composer photo-ID binding directly: even if the current photo changes beneath an open composer,
+  // submitting the composer must never write into photo B and keeps the typed text intact.
+  const host=p.d.createElement('dialog');host.open=true;p.d.body.append(host);
+  const surface=p.d.createElement('div'),layer=p.d.createElementNS('http://www.w3.org/2000/svg','svg');
+  const textBtn=p.d.createElement('button');host.append(surface,layer,textBtn);
+  let currentId='photo-a';
+  const committed=[];
+  const editor=p.w.QcPhotoShapes.textEditor({
+   parent:host,surface,binHost:surface,image:img,layer,button:textBtn,mobile:false,
+   read:()=>[],target:()=>currentId,edit:next=>{committed.push({id:currentId,next});return true;},
+   selectBrowse:()=>{},redraw:()=>{},message:()=>{},
+  });
+  editor.controls(true,true);
+  textBtn.click();
+  const dlg=p.d.querySelector('.qc-photo-text-dialog');
+  const textarea=dlg.querySelector('textarea');
+  textarea.value='属于照片A的说明';
+  textarea.dispatchEvent(new p.w.Event('input'));
+  currentId='photo-b';
+  dlg.querySelector('form').dispatchEvent(new p.w.Event('submit',{bubbles:true,cancelable:true}));
+  assert.equal(committed.length,0,'composer must reject saving against a different photo ID');
+  assert.equal(dlg.open,true,'composer must stay open so the typed note is not lost');
+  assert.equal(textarea.value,'属于照片A的说明');
+  assert.equal(dlg.querySelector('[role=status]').hidden,false);
+  dlg.close();
+  box.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+ }finally{p.dom.window.close();}
+});
