@@ -309,6 +309,41 @@ test('dossier loading aborts on close and ignores late response; denied read can
 });
 
 
+test('editing a label preserves its visible image anchor, including older labels clamped at an edge',async()=>{
+ const p=page();try{
+  p.w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new p.w.Event('close'));};
+  const original={type:'text',text:'外箱右上角破损',x:.99,y:.01,size:.08,rotation:30,color:'red',background:true};
+  const photo={id:'a',annotations:[original]},writes=[];
+  p.w.QcInspectionSummary.openPhoto({entryId:'e'},[photo],0,null,null,async payload=>{
+   writes.push(payload);return {annotations:payload.annotations,annotationVersion:payload.annotationVersion+1};
+  });
+  const img=p.d.querySelector('.qsum-lightbox img');
+  Object.defineProperties(img,{naturalWidth:{value:800},naturalHeight:{value:600}});
+  img.onload();
+  const label=()=>p.d.querySelector('[data-mark-text-index="0"]');
+  const center=()=>label().getAttribute('transform').match(/translate\(([^)]+)\)/)[1].split(' ').map(Number);
+  const edit=async value=>{
+   label().dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+   const dialog=p.d.querySelector('.qc-photo-text-dialog');
+   dialog.querySelector('textarea').value=value;
+   dialog.querySelector('form').dispatchEvent(new p.w.Event('submit',{cancelable:true}));
+   await tick();
+  };
+  const before=center();
+  await edit(original.text);
+  assert.equal(writes.length,0,'opening and accepting unchanged legacy text must not rewrite it');
+  await edit('破损');
+  const [x,y]=center();
+  assert.ok(Math.hypot(x-before[0],y-before[1])<.001,`visible anchor moved from ${before} to ${[x,y]}`);
+  const saved=writes[0].annotations[0];
+  assert.ok(Math.hypot(saved.x*800-x,saved.y*600-y)<.001,'save the visible anchor for reopening and export');
+  await edit('破损，右上角外包装需要更换');
+  const expanded=center();
+  await edit('破损');
+  assert.ok(Math.hypot(center()[0]-expanded[0],center()[1]-expanded[1])<.001);
+ }finally{p.dom.window.close();}
+});
+
 test('ten photo cycles own exactly one detail and preview; document gesture listeners are released',async()=>{
  const p=page();try{
   p.w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new p.w.Event('close'));};

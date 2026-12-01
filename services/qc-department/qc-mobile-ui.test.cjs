@@ -145,18 +145,26 @@ test('live phone starts from server, switches fields with focus, saves locally a
   touch(box,'pointerdown',11,160,148);
   assert.equal(q('.photo-markup-stage').classList.contains('qc-photo-text-touch'),true);
   touch(q('.photo-markup-stage'),'pointerdown',12,187,150);
-  touch(frame,'pointermove',12,217,169);
+  touch(frame,'pointermove',12,208,158);
   await wait(40);
   assert.equal(annotationWrites.length,writeCount,'pinching must not save a partial gesture');
-  touch(frame,'pointerup',12,217,169);
+  touch(frame,'pointerup',12,208,158);
   await wait(40);
   assert.equal(annotationWrites.length,writeCount,'the remaining finger is still active');
-  touch(frame,'pointerup',11,160,148);
+  touch(frame,'pointermove',11,166,144);
+  touch(frame,'pointerup',11,166,144);
   assert.equal(q('.photo-markup-stage').classList.contains('qc-photo-text-touch'),false);
   await wait(100);
   const adjusted=row.photos[0].annotations.at(-1);
   assert.equal(annotationWrites.length,writeCount+1);
   assert.ok(adjusted.size>firstText.size&&adjusted.rotation>firstText.rotation);
+  // The first finger grabbed 10px left and 2px above center. Its grip stays
+  // on the same part of the label through the pinch and the final one-finger drag.
+  const scale=adjusted.size/firstText.size,angle=adjusted.rotation*Math.PI/180;
+  const centerX=166+scale*(10*Math.cos(angle)-2*Math.sin(angle));
+  const centerY=144+scale*(10*Math.sin(angle)+2*Math.cos(angle));
+  assert.ok(Math.abs(10+320*adjusted.x-centerX)<.01);
+  assert.ok(Math.abs(30+240*adjusted.y-centerY)<.01);
   assert.equal(q('[data-mark-text-box]')?.nextElementSibling?.textContent,'边角刮花');
   q('[data-mark-undo]').click();
   await wait(100);
