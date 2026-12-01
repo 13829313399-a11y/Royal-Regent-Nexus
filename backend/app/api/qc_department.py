@@ -44,7 +44,7 @@ STATIC_FILES = {
     *EMPTY_ART_FILES,
     "qc-select.js", "qc-select.css",
     "qc-empty-state.js", "qc-empty-state.css", "qc-empty-motion.js",
-    "qc-mobile-entry.js", "qc-mobile-entry.css", "qc-photo-shapes.js", "qc-glass-guide.js", "qc-glass-guide.css",
+    "qc-mobile-entry.js", "qc-mobile-entry.css", "qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css",
     "qc-export-columns.js", "qc-report-workbook.js", "qc-report-workbook.css", "qc-review-workbook.js",
     "qc-daily-report.js", "qc-daily-report.css",
     "qc-weekly-templates.js", "qc-weekly-templates.css",

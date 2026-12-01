@@ -802,7 +802,8 @@ function showPhoto(photo) {
   const row=current,shapes=window.QcPhotoShapes;
   const editable=!row.submittedAt&&shapes;
   let marks=photo.annotations||[],tool='browse',drawing=null,loaded=false;
-  const redoStack=[];
+  const history=shapes?.history();
+  history?.reset(marks);
   showSheet(photo.name,(editable?`<div class="photo-markup-tools" role="group" aria-label="照片标记">${shapes.toolButtons}</div>`:'')+
     '<p class="photo-markup-status" role="status" hidden></p><div class="photo-markup-stage"><div class="photo-markup-image"><img class="photo-preview" alt="验货照片"><svg aria-hidden="true"></svg></div></div>');
   sheet.classList.add('photo-markup-sheet');
@@ -813,7 +814,9 @@ function showPhoto(photo) {
   const tools=content.querySelectorAll('[data-mark-tool]');
   const status=content.querySelector('[role=status]');
   const message=text=>{status.textContent=text;status.hidden=!text;};
-  const paint=()=>shapes?.paint(layer,image.naturalWidth,image.naturalHeight,drawing?[...marks,drawing.mark]:marks);
+  let text;
+  const paint=()=>shapes?.paint(layer,image.naturalWidth,image.naturalHeight,drawing?[...marks,drawing.mark]:marks,text?.paint);
+  const redraw=()=>{controls();paint();};
   function fitPhoto(){
     if(!loaded||!stage.clientWidth||!stage.clientHeight)return;
     const scale=Math.min(1,Math.max(1,stage.clientWidth-32)/image.naturalWidth,Math.max(1,stage.clientHeight-32)/image.naturalHeight);
@@ -830,12 +833,13 @@ function showPhoto(photo) {
       button.disabled=!loaded;
       button.setAttribute('aria-pressed',String(button.dataset.markTool===tool));
     }
-    undo.disabled=!loaded||!marks.length;
-    redo.disabled=!loaded||!redoStack.length;
+    text?.controls(loaded,tool==='browse');
+    undo.disabled=!loaded||!history.canUndo;
+    redo.disabled=!loaded||!history.canRedo;
   }
   image.onload=()=>{
     loaded=true;layer.setAttribute('viewBox',`0 0 ${image.naturalWidth} ${image.naturalHeight}`);
-    fitPhoto();paint();controls();
+    fitPhoto();redraw();
   };
   image.onerror=()=>{loaded=false;frame.hidden=true;message('无法加载照片，请联网后重试。');controls();};
   image.draggable=false;
@@ -847,11 +851,15 @@ function showPhoto(photo) {
   function selectTool(next){
     tool=next;
     if(next!=='browse')guide?.fade();
-    controls();
+    redraw();
   }
   guide=window.QcGlassGuide?.photo(content.querySelector('.photo-markup-tools'),{actor,mobile:true});
   sheet.addEventListener('close',()=>guide?.destroy(),{once:true});
   for(const button of tools)button.onclick=()=>selectTool(button.dataset.markTool);
+  text=shapes.textEditor({parent:sheet,surface:frame,binHost:stage,image,layer,mobile:true,
+    button:content.querySelector('[data-mark-text]'),read:()=>marks,
+    edit:next=>alter('edit',next),selectBrowse:()=>selectTool('browse'),redraw,message});
+  controls();
   function commitMarks(next){
     const target=remote.findPhoto(row,photo.id);
     if(!target||row.submittedAt){message('照片已移除或任务已提交，请核对当前记录。');return false;}
@@ -867,22 +875,20 @@ function showPhoto(photo) {
     });
     return true;
   }
-  undo.onclick=()=>{
-    if(drawing||!marks.length)return;
-    const last=marks.at(-1);
-    if(commitMarks(marks.slice(0,-1)))redoStack.push(last);
-    paint();controls();
-  };
-  redo.onclick=()=>{
-    if(drawing||!redoStack.length)return;
-    if(commitMarks([...marks,redoStack.at(-1)]))redoStack.pop();
-    paint();controls();
-  };
+  function alter(action,next){
+    if(drawing||text.active)return;
+    if(action==='edit')history.edit(marks,next,commitMarks);
+    else{history[action](marks,commitMarks);text.reset();}
+    redraw();
+  }
+  undo.onclick=()=>alter('undo');
+  redo.onclick=()=>alter('redo');
   const fraction=value=>Math.round(Math.max(0,Math.min(1,value))*1e6)/1e6;
   const point=(event,bounds)=>[
     fraction((event.clientX-bounds.left)/bounds.width),fraction((event.clientY-bounds.top)/bounds.height),
   ];
   frame.addEventListener('pointerdown',event=>{
+    if(text.start(event))return;
     if(!loaded||tool==='browse'||event.button!==0||drawing)return;
     if(marks.length>=40){message('每张照片最多 40 笔标记');return;}
     const bounds=image.getBoundingClientRect();
@@ -892,23 +898,30 @@ function showPhoto(photo) {
     drawing={id:event.pointerId,bounds,mark:{type:tool,x1:x,y1:y,x2:x,y2:y}};
     frame.setPointerCapture?.(event.pointerId);
   });
+  stage.addEventListener('pointerdown',event=>{
+    if(text.active&&!frame.contains(event.target))text.start(event);
+  });
   function move(event){
+    if(text.update(event))return;
     if(!drawing||drawing.id!==event.pointerId)return;
     const [x,y]=point(event,drawing.bounds);
     Object.assign(drawing.mark,{x2:x,y2:y});paint();
   }
   frame.addEventListener('pointermove',move);
   for(const name of ['pointerup','pointercancel','lostpointercapture'])frame.addEventListener(name,event=>{
+    if(text.finish(event,name==='pointerup'))return;
     if(!drawing||drawing.id!==event.pointerId)return;
     if(name==='pointerup'){
       move(event);
       const {mark,bounds}=drawing;
       const dx=(mark.x2-mark.x1)*bounds.width,dy=(mark.y2-mark.y1)*bounds.height;
       if(mark.type==='circle'?Math.abs(dx)>=4&&Math.abs(dy)>=4:Math.hypot(dx,dy)>=4){
-        if(commitMarks([...marks,mark])){
-          redoStack.length=0;
+        drawing=null;
+        history.edit(marks,[...marks,mark],next=>{
+          if(!commitMarks(next))return false;
           window.QcGlassGuide?.completePhoto(actor);
-        }
+          return true;
+        });
       }
     }
     drawing=null;paint();controls();
