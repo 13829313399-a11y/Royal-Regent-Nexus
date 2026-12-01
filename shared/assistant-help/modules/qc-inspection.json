@@ -103,7 +103,7 @@
       {
         "path": "services/qc-department/qc-inspection-summary.js",
         "symbol": "async function load",
-        "sha256": "cf03e44b91dde97a7440fbf1060dc70c891ced3fc066fc89d71a93e26335b5be"
+        "sha256": "f569a5e27a626dda8ec05a31ddee50a3c94ed6021a5143019e7d7236c2a84c5f"
       },
       {
         "path": "backend/app/services/qc_weekly_templates.py",

@@ -13,6 +13,7 @@ test('structured history separates audit, QC edits and source updates without in
   const review=p.d.querySelector('#qsum-panel-review'),changes=p.d.querySelector('#qsum-panel-changes');
   assert.equal(review.querySelectorAll('.qsum-history-entry').length,2);
   assert.match(review.querySelector('.qsum-history-entry').textContent,/反审核.*审核人.*实际保存的原因/s);
+  assert.match(review.querySelector('.qsum-history-entry summary').textContent,/反审核.*审核人.*已审核 → 待审核/s);
   assert.match(review.textContent,/待审核/);assert.doesNotMatch(review.textContent,/一审|二审/);
   assert.equal(changes.querySelectorAll('.qsum-history-entry').length,2);assert.doesNotMatch(changes.textContent,/提交审核|反审核|不得假冒/);
   assert.match(changes.textContent,/操作人未记录/);assert.match(changes.textContent,/业务原操作人未记录/);
@@ -21,6 +22,16 @@ test('structured history separates audit, QC edits and source updates without in
   assert.match(fields[1].textContent,/修改前0修改后3/);assert.match(fields[2].textContent,/修改前未记录修改后补充说明/);
   assert.match(fields[3].textContent,/修改前未记录修改后false/);assert.match(fields[4].textContent,/000123.*000124/);
   const detail=changes.querySelector('.qsum-history-entry');assert.ok(detail.querySelector('summary'));detail.open=true;assert.equal(detail.open,true);
+  assert.match(detail.querySelector('summary').textContent,/QC备注.*旧备注 → 新备注/);
+  const group=key=>changes.querySelector('[data-history-source='+key+']');
+  assert.equal(group('report').hidden,true);
+  changes.querySelector('[data-history-filter=report]').click();
+  assert.equal(group('qc').hidden,true);assert.equal(group('report').hidden,false);
+  assert.match(group('report').textContent,/暂无可确认的报告补录修改记录/);
+  changes.querySelector('[data-history-filter=business]').click();
+  assert.equal(group('business').hidden,false);assert.equal(group('report').hidden,true);
+  changes.querySelector('[data-history-filter=all]').click();
+  assert.equal(group('qc').hidden,false);assert.equal(group('business').hidden,false);assert.equal(group('report').hidden,true);
   assert.equal(p.d.querySelector('.qsum-dossier-timeline'),null);
  }finally{p.dom.window.close();}
 });
