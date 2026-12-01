@@ -34,14 +34,20 @@
       get canUndo(){return past.length>0;},
       get canRedo(){return future.length>0;},
       edit(current,next,commit){
-        if(equal(current,next)||!commit(next))return;
+        if(equal(current,next))return true;
+        if(!commit(next))return false;
         past.push(current);future=[];
+        return true;
       },
       undo(current,commit){
-        if(past.length&&commit(past.at(-1))){past.pop();future.push(current);}
+        if(!past.length||!commit(past.at(-1)))return false;
+        past.pop();future.push(current);
+        return true;
       },
       redo(current,commit){
-        if(future.length&&commit(future.at(-1))){future.pop();past.push(current);}
+        if(!future.length||!commit(future.at(-1)))return false;
+        future.pop();past.push(current);
+        return true;
       },
     };
   }
@@ -181,7 +187,14 @@
       event.preventDefault();
       update();
       if(done.disabled)return;
-      save({text:input.value.trim(),color,background});dialog.close();
+      const saved=save({text:input.value.trim(),color,background});
+      if(saved===false||typeof saved==='string'){
+        error.textContent=typeof saved==='string'&&saved?saved:'照片状态已变化，未能保存，已保留输入文字，请核对后重试。';
+        error.hidden=false;
+        input.focus({preventScroll:true});
+        return;
+      }
+      dialog.close();
     });
     const visual=root.visualViewport;
     function fit(){
@@ -207,7 +220,7 @@
     return dialog;
   }
 
-  function textEditor({parent,surface,binHost,image,layer,button,mobile,read,edit,selectBrowse,redraw,message}){
+  function textEditor({parent,surface,binHost,image,layer,button,mobile,read,edit,selectBrowse,redraw,message,target}){
     let selected=-1,gesture=null,request=0,lastTap=null,enabled=false,composer=null;
     const bin=parent.ownerDocument.createElement('div');
     bin.className='qc-photo-text-bin';bin.textContent='拖到这里删除';bin.hidden=true;
@@ -228,18 +241,23 @@
       const next=marks.slice();
       if(mark)next[index]=mark;
       else next.splice(index,1);
+      if(edit(next)===false)return false;
       selected=mark?index:-1;
-      edit(next);
+      return true;
     }
     function open(index=-1){
-      if(composer?.open)return;
+      if((index<0?button.disabled:!enabled)||composer?.open)return;
+      const owner=target?.();
       const mark=read()[index];
       if(!mark&&read().length>=40){message('每张照片最多 40 笔标记');return;}
       selectBrowse();
       select(index);
-      composer=composeText(parent,mark,fields=>apply(index,{
-        type:'text',x:.5,y:.5,size:.065,rotation:0,...mark,...fields,
-      }),()=>(find(selected)||button).focus({preventScroll:true}));
+      composer=composeText(parent,mark,fields=>{
+        if(target&&target()!==owner)return '照片已切换，未能保存，已保留输入文字。';
+        return apply(index,{
+          type:'text',x:.5,y:.5,size:.065,rotation:0,...mark,...fields,
+        });
+      },()=>(find(selected)||button).focus({preventScroll:true}));
     }
     button.addEventListener('click',()=>open());
     function start(event){
@@ -265,6 +283,7 @@
         select(index);
         gesture={index,rect,original:mark,live:visible,center:{x:px,y:py},base:{mark:visible,at},
           points:new Map([[id,at]]),resize:event.target.hasAttribute('data-mark-text-handle')};
+        if(mobile)binHost.classList.add('qc-photo-text-touch');
       }
       event.preventDefault();
       surface.setPointerCapture?.(id);
@@ -311,6 +330,7 @@
     function stop(){
       if(request){root.cancelAnimationFrame(request);request=0;}
       gesture=null;hideBin();
+      if(mobile)binHost.classList.remove('qc-photo-text-touch');
     }
     function finish(event,commit){
       if(!gesture?.points.has(event.pointerId))return false;
@@ -334,10 +354,12 @@
       return true;
     }
     layer.addEventListener('click',event=>{
+      if(!enabled)return;
       const group=event.target.closest?.('[data-mark-text-index]');
       if(group&&event.detail===0)open(Number(group.getAttribute('data-mark-text-index')));
     });
     layer.addEventListener('keydown',event=>{
+      if(!enabled)return;
       const group=event.target.closest?.('[data-mark-text-index]');
       if(!group||event.ctrlKey||event.metaKey||event.altKey)return;
       const index=Number(group.getAttribute('data-mark-text-index')),mark=read()[index];
@@ -366,7 +388,6 @@
       controls(ready,browsing){
         button.disabled=!ready;
         enabled=ready&&browsing;
-        if(mobile)binHost.classList.toggle('qc-photo-text-touch',enabled&&read().some(mark=>mark.type==='text'));
       },
       reset(){stop();select(-1);lastTap=null;},
       cancel(){if(gesture){stop();redraw();}},

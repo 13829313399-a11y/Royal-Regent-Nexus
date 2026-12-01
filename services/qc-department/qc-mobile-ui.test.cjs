@@ -130,6 +130,10 @@ test('live phone starts from server, switches fields with focus, saves locally a
   await wait(100);
   const firstText=row.photos[0].annotations.at(-1);
   assert.equal(firstText.text,'边角刮花');assert.equal(firstText.background,true);
+  // Adding a label must NOT suppress pinch-zoom on the mobile stage outside an active label gesture.
+  assert.equal(q('.photo-markup-stage').classList.contains('qc-photo-text-touch'),false);
+  const cssText=fs.readFileSync(__dirname+'/qc-photo-text.css','utf8');
+  assert.match(cssText,/\[data-mark-text-index\][^}]*touch-action:\s*none/);
   const writeCount=annotationWrites.length;
   const frame=q('.photo-markup-image');
   const box=q('[data-mark-text-box]');
@@ -139,6 +143,7 @@ test('live phone starts from server, switches fields with focus, saves locally a
     target.dispatchEvent(event);
   };
   touch(box,'pointerdown',11,160,148);
+  assert.equal(q('.photo-markup-stage').classList.contains('qc-photo-text-touch'),true);
   touch(q('.photo-markup-stage'),'pointerdown',12,187,150);
   touch(frame,'pointermove',12,217,169);
   await wait(40);
@@ -147,6 +152,7 @@ test('live phone starts from server, switches fields with focus, saves locally a
   await wait(40);
   assert.equal(annotationWrites.length,writeCount,'the remaining finger is still active');
   touch(frame,'pointerup',11,160,148);
+  assert.equal(q('.photo-markup-stage').classList.contains('qc-photo-text-touch'),false);
   await wait(100);
   const adjusted=row.photos[0].annotations.at(-1);
   assert.equal(annotationWrites.length,writeCount+1);
@@ -158,6 +164,40 @@ test('live phone starts from server, switches fields with focus, saves locally a
   q('[data-mark-redo]').click();
   await wait(100);
   assert.deepEqual(row.photos[0].annotations.at(-1),adjusted);
+
+  // If an in-flight sync changes the photo annotations underneath the open text composer,
+  // the rejected edit must keep the dialog open with the typed text intact for retry.
+  const originalFetch=w.fetch;
+  let resumeDiverged;
+  const divergedStarted=new Promise(resolve=>{
+    pauseAnnotation=()=>new Promise(resume=>{resumeDiverged=resume;resolve();});
+  });
+  w.fetch=async(url,options={})=>{
+    if(url.endsWith('/photo-annotations')&&options.body){
+      const body=JSON.parse(options.body);
+      if(pauseAnnotation){const p=pauseAnnotation;pauseAnnotation=null;await p();}
+      row.revision++;
+      const serverMarks=[...body.annotations,{type:'arrow',x1:.2,y1:.2,x2:.8,y2:.8}];
+      Object.assign(row.photos[0],{annotations:serverMarks,annotationVersion:(row.photos[0].annotationVersion||0)+1});
+      return {ok:true,json:async()=>JSON.parse(JSON.stringify({entry:row,photo:row.photos[0]}))};
+    }
+    return originalFetch(url,options);
+  };
+  q('[data-mark-undo]').click();
+  await divergedStarted;
+  q('[data-mark-text]').click();
+  const keptDialog=q('.qc-photo-text-dialog');
+  const keptInput=keptDialog.querySelector('textarea');
+  keptInput.value='不可丢失的现场批注';
+  keptInput.dispatchEvent(new w.Event('input'));
+  resumeDiverged();
+  await wait(120);
+  w.fetch=originalFetch;
+  keptDialog.querySelector('form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+  assert.equal(keptDialog.open,true,'rejected mobile edit must keep text dialog open');
+  assert.equal(keptInput.value,'不可丢失的现场批注','typed text must remain available for retry');
+  assert.equal(keptDialog.querySelector('[role=status]').hidden,false);
+  keptDialog.close();
   q('.photo-markup-stage').click();
   assert.equal($('sheet').open,false);
   assert.equal($('save-return').disabled,false);$('save-return').click();await wait(150);

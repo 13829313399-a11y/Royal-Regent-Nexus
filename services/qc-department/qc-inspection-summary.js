@@ -165,9 +165,10 @@
       undoButton=toolbar.querySelector('[data-mark-undo]');
       redoButton=toolbar.querySelector('[data-mark-redo]');
       text=shapes.textEditor({parent:dialog,surface:viewport,binHost:viewport,image:img,layer,
-        button:toolbar.querySelector('[data-mark-text]'),mobile:false,read:()=>marks,
+        button:toolbar.querySelector('[data-mark-text]'),mobile:false,read:()=>marks,target:()=>photo?.id,
         edit:next=>alter('edit',next),selectBrowse:()=>selectTool('browse'),redraw,message});
       function selectTool(next){
+        if(afterSave)return;
         mode=next;
         if(mode!=='browse')guide?.fade();
         redraw();
@@ -204,7 +205,8 @@
         saving=false;
         const action=afterSave;
         afterSave=null;
-        if(!pendingWrite&&!isDirty())action?.();
+        if(!pendingWrite&&!isDirty()&&!text?.composing&&action){action();return;}
+        controls();
       }
     }
     function editMarks(next){
@@ -214,21 +216,24 @@
       return true;
     }
     function alter(action,next){
-      if(drawing||text?.active)return;
-      if(action==='edit')history.edit(marks,next,editMarks);
-      else{history[action](marks,editMarks);text.reset();}
+      if(drawing||text?.active||afterSave)return false;
+      let ok=false;
+      if(action==='edit')ok=history.edit(marks,next,editMarks);
+      else{ok=history[action](marks,editMarks);if(ok)text.reset();}
       redraw();
+      return ok;
     }
     function controls(){
       if(!editable)return;
-      viewport.classList.toggle('is-marking',mode!=='browse'&&ready);
+      const interactive=ready&&!afterSave;
+      viewport.classList.toggle('is-marking',mode!=='browse'&&interactive);
       for(const button of toolbar.querySelectorAll('[data-mark-tool]')){
         button.setAttribute('aria-pressed',String(mode===button.dataset.markTool));
-        button.disabled=!ready;
+        button.disabled=!interactive;
       }
-      text.controls(ready,mode==='browse');
-      undoButton.disabled=!ready||!history.canUndo;
-      redoButton.disabled=!ready||!history.canRedo;
+      text.controls(interactive,mode==='browse');
+      undoButton.disabled=!interactive||!history.canUndo;
+      redoButton.disabled=!interactive||!history.canRedo;
     }
     function paintMarks(){
       shapes?.paint(layer,img.naturalWidth,img.naturalHeight,drawing?[...marks,drawing.mark]:marks,text?.paint);
@@ -247,12 +252,13 @@
       get drawing(){return Boolean(drawing)||text?.active;},
       leave(action){
         if(text?.composing)return;
-        if(saving){afterSave=action;return;}
+        if(saving){afterSave=action;cancel();controls();return;}
         if((pendingWrite||isDirty())&&!root.confirm('此照片有未同步的标记。放弃这些修改？'))return;
         cancel();action();
       },
       retry(){if(retryButton&&!retryButton.hidden)void saveMarks();},
       show(next){
+        afterSave=null;
         if(photo!==next){
           photo=next;marks=photo.annotations||[];mode='browse';history?.reset(marks);text?.reset();pendingWrite=null;message('');
         }
@@ -267,6 +273,7 @@
       fail(){ready=false;layer.style.visibility='hidden';cancel();controls();},
       cancel,
       start(event){
+        if(afterSave)return false;
         if(text?.start(event))return true;
         if(!ready||!editable||mode==='browse'||event.target!==img||event.button!==0)return false;
         if(!drawing&&marks.length<40){

@@ -128,10 +128,20 @@ def inspection_plan_dates(factory_id: str, records: list, eligible_ids=None) -> 
 def _can_delete_pending(user: AuthContext, factory_id: str) -> bool:
     if can(user, "qc_inspection:record_delete", factory_id, "qc"):
         return True
+    v2_identity = bool(user.identity and user.identity.get("identity_mode") == "v2")
+    local_qc_assignments = {
+        assignment["id"]
+        for assignment in (user.identity.get("active_assignments_summary") or ())
+        if assignment.get("id")
+        and assignment.get("factory_id") == factory_id
+        and assignment.get("department_code") == "qc"
+        and assignment.get("state", "current") == "current"
+    } if v2_identity else None
     if factory_id not in COMPANIES or not any(
         grant.role_id in {"position_qc_supervisor", "position_qc_manager"}
         and grant.department == "qc" and grant.factory_id == factory_id
         and (grant.factory_ceiling is None or factory_id in grant.factory_ceiling)
+        and (not v2_identity or (bool(grant.assignment_id) and grant.assignment_id in local_qc_assignments))
         and time_window_is_active(grant.valid_from, grant.valid_until)
         for grant in user.grants
     ):

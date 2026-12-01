@@ -10,11 +10,11 @@ import argparse
 import csv
 from collections import Counter
 from contextlib import contextmanager
-from getpass import getpass
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -50,6 +50,28 @@ HEADERS = ("厂区", "姓名", "原职位", "系统固定岗位", "登录账号"
            "已绑定邮箱", "首次登录强制改密", "登录默认入口", "权限核验结果", "备注")
 WORKBOOK_NAME = "账号分发.xlsx"
 CSV_NAME = "仅供机器导入-勿用Excel打开.csv"
+PASSWORD_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+PASSWORD_LOWER = "abcdefghijkmnopqrstuvwxyz"
+PASSWORD_DIGITS = "23456789"
+PASSWORD_ALPHABET = PASSWORD_UPPER + PASSWORD_LOWER + PASSWORD_DIGITS
+PASSWORD_LENGTH = 16
+
+
+def generate_initial_password(used=()):
+    rng = secrets.SystemRandom()
+    for _ in range(32):
+        chars = [
+            secrets.choice(PASSWORD_UPPER),
+            secrets.choice(PASSWORD_LOWER),
+            secrets.choice(PASSWORD_DIGITS),
+            *(secrets.choice(PASSWORD_ALPHABET) for _ in range(PASSWORD_LENGTH - 3)),
+        ]
+        rng.shuffle(chars)
+        candidate = "".join(chars)
+        if candidate not in used:
+            auth.validate_password_characters(candidate)
+            return candidate
+    raise ValueError("无法生成唯一初始密码")
 
 
 class Entry(BaseModel):
@@ -131,20 +153,19 @@ def verify(db, entry, user):
         raise ValueError("建后厂区、首次改密或权限回读不一致，整批回滚")
 
 
-def provision(db, entries, actor_name, password, batch_id):
+def provision(db, entries, actor_name, batch_id):
     require_writes()
-    if not 6 <= len(password) <= 256:
-        raise ValueError("初始密码须为 6–256 个字符")
-    if not password.isprintable() or password.lstrip().startswith(("=", "+", "-", "@")):
-        raise ValueError("初始密码不能含控制字符或以表格公式符号开头")
-    auth.validate_password_characters(password)
     lock_mutation(db)
     operator = db.scalar(select(AuthUser).where(AuthUser.username == actor_name, AuthUser.status == "active"))
     actor = auth.build_auth_context(db, operator) if operator else None
     if not actor or not is_superadmin(actor) or actor.force_password_change:
         raise ValueError("须指定已启用且已完成改密的管理员")
     preflight(db, entries)
+    passwords = {}
+    used = set()
     for entry in entries:
+        password = generate_initial_password(used)
+        used.add(password)
         profile = entry.profile()
         registration = auth.register_user_tx(db, RegisterRequest(
             **profile.model_dump(), username=entry.username, password=password, confirm_password=password))
@@ -156,17 +177,20 @@ def provision(db, entries, actor_name, password, batch_id):
         auth.add_auth_audit(db, "batch_provision_force_password_change", username=user.username,
                             user_id=user.id, detail=f"batch={batch_id};actor={actor.id};factory={entry.factory_id}")
         verify(db, entry, user)
+        passwords[entry.username] = password
+    return passwords
 
 
-def export_files(directory, entries, password, machine_csv):
+def export_files(directory, entries, passwords, machine_csv):
     book = Workbook()
     sheet = book.active
     sheet.title = "账号分发"
     sheet.append(HEADERS)
     for entry in entries:
         values = [FACTORIES[entry.factory_id], entry.display_name, entry.position,
-                  get_system_position(entry.system_position_role_id).name, entry.username, password,
-                  entry.phone, entry.email, "是", f"/modules/qc/inspection-operations?factory={entry.factory_id}",
+                  get_system_position(entry.system_position_role_id).name, entry.username,
+                  passwords[entry.username], entry.phone, entry.email, "是",
+                  f"/modules/qc/inspection-operations?factory={entry.factory_id}",
                   "通过", entry.note]
         sheet.append(values)
         for cell in sheet[sheet.max_row]:
@@ -178,7 +202,7 @@ def export_files(directory, entries, password, machine_csv):
         with (directory / CSV_NAME).open("x", newline="", encoding="utf-8-sig") as stream:
             writer = csv.writer(stream)
             for row in sheet.values:
-                writer.writerow(["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) else v for v in row])
+                writer.writerow(row)
 
 
 def copy_sqlite_for_preflight(path, destination):
@@ -280,7 +304,6 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--actor")
-    parser.add_argument("--initial-password-env")
     parser.add_argument("--machine-csv", action="store_true", help="额外生成机器导入 CSV；人工分发使用 XLSX")
     args = parser.parse_args()
     if args.apply and (not args.actor or not args.output):
@@ -300,33 +323,44 @@ def main():
               dict(Counter((e.factory_id, e.system_position_role_id) for e in entries)))
         return
     with batch_transaction() as (db, commit):
-        password = os.environ.get(args.initial_password_env, "") if args.initial_password_env else getpass("初始密码：")
         batch_id = uuid4().hex
-        args.output.mkdir(mode=0o700, parents=False, exist_ok=False)
-        stage = Path(mkdtemp(dir=args.output.parent, prefix=f".待核对-{batch_id}-"))
+        output = args.output
+        if not output.name:
+            raise ValueError("--output 须指定新的输出目录名")
+        reserve = output.parent / f".{output.name}.provisioning-lock"
         try:
-            provision(db, entries, args.actor, password, batch_id)
+            fd = os.open(reserve, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            raise FileExistsError(f"输出目录已被另一批开户任务占用：{output}") from None
+        try:
+            if output.exists() or output.is_symlink():
+                raise FileExistsError(f"输出目录已存在：{output}")
+            stage = Path(mkdtemp(dir=output.parent, prefix=f".待核对-{batch_id}-"))
             try:
-                export_files(stage, entries, password, args.machine_csv)
-            except Exception:
-                raise ValueError("分发表写入失败，整批取消；请核对表格字段和输出目录") from None
-            for file in stage.iterdir():
-                file.chmod(0o600)
-        except BaseException:
-            for name in (WORKBOOK_NAME, CSV_NAME):
-                (stage / name).unlink(missing_ok=True)
-            stage.rmdir()
-            args.output.rmdir()
-            raise
-        # A commit error can mean the acknowledgement was lost. Keep the
-        # unpublished pair until its batch audit has been reconciled.
-        try:
-            commit()
-            stage.replace(args.output)
-        except (Exception, KeyboardInterrupt):
-            raise ValueError(f"分发表未确认发布。请按审计 batch={batch_id} 核对 {len(entries)} 条开户事务；"
-                             f"确认全部已提交后才可将暂存目录 {stage} 重命名为 {args.output}。") from None
-        print(f"已开通并核验 {len(entries)} 人；Excel 分发表：{args.output / WORKBOOK_NAME}")
+                passwords = provision(db, entries, args.actor, batch_id)
+                try:
+                    export_files(stage, entries, passwords, args.machine_csv)
+                except Exception:
+                    raise ValueError("分发表写入失败，整批取消；请核对表格字段和输出目录") from None
+                for file in stage.iterdir():
+                    file.chmod(0o600)
+            except BaseException:
+                for name in (WORKBOOK_NAME, CSV_NAME):
+                    (stage / name).unlink(missing_ok=True)
+                stage.rmdir()
+                raise
+            # A commit error can mean the acknowledgement was lost. Keep the
+            # unpublished pair until its batch audit has been reconciled.
+            try:
+                commit()
+                stage.rename(output)
+            except (Exception, KeyboardInterrupt):
+                raise ValueError(f"分发表未确认发布。请按审计 batch={batch_id} 核对 {len(entries)} 条开户事务；"
+                                 f"确认全部已提交后才可将暂存目录 {stage} 重命名为 {output}。") from None
+        finally:
+            reserve.unlink(missing_ok=True)
+        print(f"已开通并核验 {len(entries)} 人；Excel 分发表：{output / WORKBOOK_NAME}")
 
 
 if __name__ == "__main__":

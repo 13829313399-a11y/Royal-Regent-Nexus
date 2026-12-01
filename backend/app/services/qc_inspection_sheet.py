@@ -1228,7 +1228,7 @@ def delete_batch(factory, scope, body, actor, *, legacy_snapshot=None):
                 task_id = before.get('workflowId')
                 legacy_task = task_id and type(before.get('legacyId')) is int
                 task = None
-                if task_id and (scope == 'workbench' or legacy_task):
+                if task_id and (scope in {'workbench', 'pending'} or legacy_task):
                     task = conn.execute('SELECT state,payload,created_at FROM qflow.tasks WHERE factory=? AND id=?',
                                         (factory, task_id)).fetchone()
                 if scope == 'workbench':
@@ -1237,8 +1237,12 @@ def delete_batch(factory, scope, body, actor, *, legacy_snapshot=None):
                     # The sheet revision does not cover independent workflow approvals.
                     if task_id and (task is None or task['state'] not in wf.EDITABLE):
                         raise HTTPException(409, '关联任务已不在验货台可编辑队列，请刷新后核对')
-                elif scope == 'pending' and (before['reviewState'] != 'pending' or was_approved):
-                    raise HTTPException(409, '记录状态已变化，不再属于待审核队列，请刷新后重试')
+                elif scope == 'pending':
+                    if before['reviewState'] != 'pending' or was_approved:
+                        raise HTTPException(409, '记录状态已变化，不再属于待审核队列，请刷新后重试')
+                    # The sheet revision does not cover independent workflow approvals.
+                    if task_id and (task is None or task['state'] not in (wf.EDITABLE | {'pending'})):
+                        raise HTTPException(409, '关联任务已审核或已不在待审核队列，请先反审核退回后再删除')
                 elif scope == 'approved' and not was_approved:
                     raise HTTPException(409, '记录状态已变化，不再属于已审核列表，请刷新后重试')
                 if legacy_task and task is not None:

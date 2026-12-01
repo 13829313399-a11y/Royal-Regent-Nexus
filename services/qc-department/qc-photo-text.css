@@ -1,6 +1,7 @@
 /* Text controls live in the existing photo overlays. */
 .qis-photo-markup-toolbar [data-mark-text],.photo-markup-tools [data-mark-text]{color:inherit;font:inherit}
 .qc-photo-text-touch{touch-action:none}
+[data-mark-text-index],[data-mark-text-index] [data-mark-text-box]{touch-action:none}
 [data-mark-text-index] [data-mark-text-box]{pointer-events:all;cursor:grab}
 [data-mark-text-index]:active [data-mark-text-box]{cursor:grabbing}
 [data-mark-text-index][aria-pressed=true] [data-mark-text-box],
