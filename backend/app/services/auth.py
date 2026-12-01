@@ -2242,6 +2242,12 @@ def authenticate_user(db: Session, username: str, password: str, request: Reques
 
 
 def register_user(db: Session, payload: RegisterRequest, request: Request | None = None) -> RegisterResponse:
+    result = register_user_tx(db, payload, request)
+    db.commit()
+    return result
+
+
+def register_user_tx(db: Session, payload: RegisterRequest, request: Request | None = None) -> RegisterResponse:
     from app.services.identity_policy import lock_mutation
     lock_mutation(db)
     username = payload.username.strip()
@@ -2377,8 +2383,7 @@ def register_user(db: Session, payload: RegisterRequest, request: Request | None
         detail=f"账号申请提交：{factory_id}/{department}/{position}",
         request=request,
     )
-    db.commit()
-
+    db.flush()
     return RegisterResponse(status="pending", message="账号申请已提交，请等待管理员审批",
                             request_id=registration_request_id, submitted_at=serialize_process_local_timestamp(now))
 

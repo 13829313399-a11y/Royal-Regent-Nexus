@@ -25,7 +25,7 @@ const columns = [
 const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
 const copy = (v) => JSON.parse(JSON.stringify(v));
 
-async function createSheetEnv({ deleteAllowed, workbenchDelete = deleteAllowed, extraRows = 0, waitForSave, deleteFailure } = {}) {
+async function createSheetEnv({ deleteAllowed, pendingDelete = deleteAllowed, workbenchDelete = deleteAllowed, extraRows = 0, waitForSave, deleteFailure } = {}) {
   const dom = new JSDOM(html, {
     runScripts: 'outside-only',
     url: 'http://localhost/api/qc-department/huaxing/u-test/',
@@ -70,7 +70,7 @@ async function createSheetEnv({ deleteAllowed, workbenchDelete = deleteAllowed, 
   w.__QC_NEXUS = {
     exportAllowed: true,
     deleteAllowed,
-    workflow: { edit: true, review: true, manual: true, delete: deleteAllowed, workbenchDelete },
+    workflow: { edit: true, review: true, manual: true, delete: deleteAllowed, pendingDelete, workbenchDelete },
   };
   w.QcReportWorkbook = {
     openReview: () => {},
@@ -141,6 +141,28 @@ test('user without either delete capability sees zero delete UI in workbench and
   } finally {
     env.dom.window.close();
   }
+});
+
+test('QC supervisor can delete only on the pending tab', async () => {
+  const { w, d, dom, calls } = await createSheetEnv({ deleteAllowed: false, pendingDelete: true });
+  try {
+    await w.QcInspectionSheet.loadReview('pending');
+    assert.ok(d.querySelector('[data-delete-check="rev-pending-1"]'));
+    await w.QcInspectionSheet.loadReview('approved');
+    const button = d.getElementById('qis-review-delete');
+    assert.ok(button.hidden && d.querySelector('.qis-delete-divider').hidden);
+    d.getElementById('qis-review-all').click();
+    button.click();
+    assert.equal(d.querySelector('dialog[open]'), null);
+    await w.QcInspectionSheet.loadReview('pending');
+    assert.ok(!button.hidden && !d.querySelector('.qis-delete-divider').hidden);
+    d.querySelector('[data-delete-check="rev-pending-1"]').closest('label').click();
+    button.click();
+    d.querySelector('dialog[open] [data-execute]').click();
+    await tick(20);
+    assert.ok(calls.some(call => call.url?.endsWith('/review/delete')));
+    assert.ok(!calls.some(call => call.url?.endsWith('/approved/delete')));
+  } finally { dom.window.close(); }
 });
 
 test('QC_test can directly delete blank drafts, pending items and approved items using the shared selection', async () => {

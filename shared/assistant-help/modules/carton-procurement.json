@@ -55,7 +55,7 @@
       {
         "path": "src/router/index.ts",
         "symbol": "carton-supplier-management",
-        "sha256": "1b6ccd2b060ecde7bd0473c74048fe72d5412a4d51dfe94eb6a2ac585853bf69"
+        "sha256": "e47858b95e89000cc8827979ce09f42c5a873c9c27e627db0f9af3e385167010"
       },
       {
         "path": "backend/app/services/carton_customer_assignment.py",
