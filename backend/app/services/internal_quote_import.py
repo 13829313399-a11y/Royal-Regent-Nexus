@@ -63,6 +63,8 @@ class ParsedInternalQuoteImport:
     payload_fragment: dict[str, Any]
     warnings: list[str] = field(default_factory=list)
     embedded_images: list[EmbeddedWorkbookImage] = field(default_factory=list)
+    painting_options: list[dict[str, Any]] = field(default_factory=list)
+    painting_style_row: int | None = None
 
 
 def text(value: object) -> str:
@@ -156,7 +158,7 @@ def _xls_workbook_rows(content: bytes) -> list[tuple[str, list[list[object]]]]:
     return sheets
 
 
-def workbook_rows(content: bytes, *, allow_xls: bool = False) -> list[tuple[str, list[list[object]]]]:
+def workbook_rows(content: bytes, *, allow_xls: bool = False, row_limit: int = MAX_WORKBOOK_ROWS) -> list[tuple[str, list[list[object]]]]:
     if allow_xls and content.startswith(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"):
         return _xls_workbook_rows(content)
     _validate_ooxml(content)
@@ -171,7 +173,7 @@ def workbook_rows(content: bytes, *, allow_xls: bool = False) -> list[tuple[str,
                     list(row[:MAX_WORKBOOK_COLUMNS])
                     for row in sheet.iter_rows(
                         min_row=1,
-                        max_row=min(sheet.max_row or MAX_WORKBOOK_ROWS, MAX_WORKBOOK_ROWS),
+                        max_row=min(sheet.max_row or row_limit, row_limit),
                         values_only=True,
                 )
             ]
@@ -1016,10 +1018,71 @@ def _parse_molding(
     return fragment, len(injection_lines) + len(blow_lines), warnings
 
 
+class PaintingStyleInputError(ValueError):
+    """Recognized grouped workbook whose rows must be corrected before confirmation."""
+
+
+def _painting_detail_input(row):
+    # Ignore calculated columns, including cached zeroes on unused lines.
+    return text(value_at(row, 0)) != "本款小计" and any(text(v) for v in [*row[:21], value_at(row, 22), value_at(row, 24)])
+
+
+def _painting_input_number(raw, formula, source_row, column_name):
+    value = text(raw)
+    if not value:
+        if text(formula).startswith("="):
+            raise PaintingStyleInputError(f"喷油第 {source_row} 行{column_name}公式缺少结果，请在 Excel 重算并保存")
+        return Decimal(0)
+    try:
+        result = Decimal(value)
+    except InvalidOperation:
+        result = None
+    if result is None or not result.is_finite() or result < 0:
+        raise PaintingStyleInputError(f"喷油第 {source_row} 行{column_name}必须填写有效的非负数值")
+    return result
+
+
+def _painting_blocks(rows, header_index, sheet_name):
+    """Use the repeated column headers as boundaries, preserving physical Excel row numbers."""
+    header = rows[header_index]
+    markers = [i for i, row in enumerate(rows) if text(value_at(row, 0)) == "款号"
+               and text(value_at(row, 3)) == "款名"]
+    headers = [i for i, row in enumerate(rows) if row[:25] == header[:25]]
+    if not markers:
+        if (sheet_name == "同系列喷油报价" or text(value_at(rows[0], 0)) == "同系列喷油报价单"
+            or (len(headers) > 1 and any(text(value_at(row, 0)) in {"款号", "本款小计"} for row in rows))):
+            raise PaintingStyleInputError("请保留喷油模板每款的款号、款名标记")
+        return []
+    expected = ["图片", "名称", "位置"]
+    for label, _key in PAINTING_PROCESSES:
+        expected.extend([label, label + ("价格" if label == "油色" else "单价")])
+    expected.extend(["总报价", "油漆", "人工", "备注"])
+    if [normalized(v) for v in header[:25]] != [normalized(v) for v in expected]:
+        raise PaintingStyleInputError("喷油分款表头不完整，请保留原模板的九类工序、油漆和人工列")
+    if len(rows) > MAX_WORKBOOK_ROWS:
+        raise PaintingStyleInputError(f"喷油工作表超过 {MAX_WORKBOOK_ROWS} 行，请缩短后再导入")
+    if headers != [i + 1 for i in markers]:
+        raise PaintingStyleInputError("喷油分款模板的每个款号、款名下方都需要保留同一行工序表头")
+    blocks = []
+    for pos, marker in enumerate(markers):
+        end = markers[pos + 1] if pos + 1 < len(markers) else len(rows)
+        code, name = (text(value_at(rows[marker], c)) for c in (1, 5))
+        used = sum(_painting_detail_input(row) for row in rows[marker + 2:end])
+        if not used:
+            continue
+        if not (code or name):
+            raise PaintingStyleInputError(f"喷油第 {marker + 1} 行有明细，请填写款号或款名")
+        blocks.append(({"row": marker + 1, "code": code, "name": name, "detail_count": used}, end))
+    if not blocks:
+        raise PaintingStyleInputError("喷油分款模板没有已填写的明细")
+    return blocks
+
+
 def _parse_painting(
     rows: list[list[object]],
     header_index: int,
     formula_rows: list[list[object]] | None = None,
+    series_template: bool = False,
     **_: object,
 ) -> tuple[dict[str, Any], int, list[str]]:
     header = rows[header_index]
@@ -1060,9 +1123,14 @@ def _parse_painting(
         name = text(value_at(row, name_column))
         position = text(value_at(row, position_column))
         row_label = position or name
-        if not row_label or re.search(r"合计|小计|总报价|[:：]$", row_label) or any(
+        if series_template:
+            if not _painting_detail_input(row):
+                continue
+            if not row_label:
+                raise PaintingStyleInputError(f"喷油第 {source_row} 行请填写名称或位置")
+        if not series_template and (not row_label or re.search(r"合计|小计|总报价|[:：]$", row_label) or any(
             normalized(value) in {"合计", "小计", "总计"} for value in row[:3]
-        ):
+        )):
             continue
         operations = {
             key: {"quantity": "0.0000", "unit_price_hkd": "0.0000"}
@@ -1070,8 +1138,15 @@ def _parse_painting(
         }
         has_quantity = False
         for label, key, qty_column, unit_column in process_columns:
-            qty = number(value_at(row, qty_column), Decimal("0")) or Decimal("0")
-            unit = number(value_at(row, unit_column), Decimal("0")) or Decimal("0")
+            if series_template:
+                formulas = formula_rows[source_row - 1] if formula_rows else []
+                qty = _painting_input_number(value_at(row, qty_column), value_at(formulas, qty_column), source_row, label + "数量")
+                unit = _painting_input_number(value_at(row, unit_column), value_at(formulas, unit_column), source_row, label + "单价")
+                if bool(qty) != bool(unit):
+                    raise PaintingStyleInputError(f"喷油第 {source_row} 行请核对{label}的数量和单价")
+            else:
+                qty = number(value_at(row, qty_column), Decimal("0")) or Decimal("0")
+                unit = number(value_at(row, unit_column), Decimal("0")) or Decimal("0")
             if qty > 0:
                 has_quantity = True
                 if unit <= 0:
@@ -1080,6 +1155,8 @@ def _parse_painting(
                 "quantity": decimal_text(max(qty, Decimal("0"))),
                 "unit_price_hkd": decimal_text(max(unit, Decimal("0"))),
             }
+        if series_template and not has_quantity:
+            raise PaintingStyleInputError(f"喷油第 {source_row} 行请填写工序数量和单价")
         if has_quantity:
             split_fields: dict[str, Any] = {}
             if split_columns:
@@ -1090,16 +1167,22 @@ def _parse_painting(
                     formula = text(value_at(formula_rows[source_row - 1], column)) if formula_rows else ""
                     # Recompute the supplied same-row labor formula even when Excel's cache is stale/missing.
                     expected = f"={get_column_letter(total_column + 1)}{source_row}-{get_column_letter(paint_column + 1)}{source_row}" if total_column is not None else ""
-                    if key == "labor_cost_hkd" and expected and re.sub(r"\s|\$", "", formula).upper() == expected:
+                    labor_formulas = {expected} if expected else set()
+                    if series_template:
+                        v, w = f"V{source_row}", f"W{source_row}"
+                        labor_formulas.add(f'=IF(ISNUMBER({v}),IF({w}="","待填油漆",IF(OR(NOT(ISNUMBER({w})),{w}<0,{w}>{v}+0.000000001),"核对油漆",MAX(0,{v}-{w}))),"")')
+                    if key == "labor_cost_hkd" and re.sub(r"\s|\$", "", formula).upper() in labor_formulas:
                         raw = None
                     elif formula.startswith("=") and raw is None:
-                        raise ValueError(f"第 {source_row} 行油漆/人工公式没有计算结果，请在 Excel 中重新计算并保存")
+                        error = PaintingStyleInputError if series_template else ValueError
+                        raise error(f"第 {source_row} 行油漆/人工公式没有计算结果，请在 Excel 中重新计算并保存")
                     split_fields[key] = None if raw is None or raw == "" else text(raw)
                 operation_total = sum((Decimal(v["quantity"]) * Decimal(v["unit_price_hkd"]) for v in operations.values()), Decimal("0"))
                 try:
                     split = split_painting_cost(split_fields, operation_total)
                 except ValueError as exc:
-                    raise ValueError(f"第 {source_row} 行 {row_label}：{exc}") from exc
+                    error = PaintingStyleInputError if series_template else ValueError
+                    raise error(f"第 {source_row} 行 {row_label}：{exc}") from exc
                 if split is None:
                     warnings.append(f"第 {source_row} 行 {row_label} 油漆、人工待填写")
             output.append(
@@ -1659,13 +1742,36 @@ def parse_internal_quote_workbook(
     fallback_qty: Decimal = Decimal("1"),
     fallback_product_name: str = "",
     factory_id: str = "",
+    painting_style_row: int | None = None,
 ) -> ParsedInternalQuoteImport:
     if import_type not in IMPORT_TYPE_DEPARTMENTS:
         raise ValueError("不支持的内部报价导入类型")
-    sheets = workbook_rows(content, allow_xls=import_type in {"hair", "sewing"})
-    sheet_name, rows, header_index = find_header(sheets, import_type)
+    sheets = workbook_rows(content, allow_xls=import_type in {"hair", "sewing"},
+                           row_limit=MAX_WORKBOOK_ROWS + (1 if import_type == "painting" else 0))
+    try:
+        sheet_name, rows, header_index = find_header(sheets, import_type)
+    except ValueError as exc:
+        if import_type == "painting" and any(name == "同系列喷油报价" or text(value_at(sheet[0], 0)) == "同系列喷油报价单" for name, sheet in sheets):
+            raise PaintingStyleInputError("请保留喷油分款模板的工序表头") from exc
+        raise
     rows = [list(row) for row in rows]
-    if header_index + 1 < len(rows):
+    blocks = _painting_blocks(rows, header_index, sheet_name) if import_type == "painting" else []
+    options = [option for option, _end in blocks]
+    if blocks:
+        if painting_style_row is None and len(blocks) > 1:
+            return ParsedInternalQuoteImport("painting", sheet_name, header_index + 1, 0, {"rows": []},
+                                             painting_options=options)
+        selected = next(((o, end) for o, end in blocks if o["row"] == (painting_style_row or options[0]["row"])), None)
+        if selected is None:
+            raise ValueError("请选择此喷油报价单中有效的款式")
+        option, end = selected
+        painting_style_row = header_index = option["row"]
+        rows = rows[:end]
+    elif painting_style_row is not None:
+        raise ValueError("该报价单没有分款标记")
+    elif import_type == "painting":
+        rows = rows[:MAX_WORKBOOK_ROWS]
+    if header_index + 1 < len(rows) and not blocks:
         next_row = rows[header_index + 1]
         header_words = (
             "名称",
@@ -1743,7 +1849,7 @@ def parse_internal_quote_workbook(
         sheet_name=sheet_name,
         factory_id=factory_id,
         embedded_images_by_row=embedded_images_by_row,
-        **({"formula_rows": formula_rows} if import_type == "painting" else {}),
+        **({"formula_rows": formula_rows, "series_template": bool(blocks)} if import_type == "painting" else {}),
         **({"sewing_formulas": sewing_workbook_formulas(content, sheet_name, len(rows), MAX_WORKBOOK_COLUMNS)} if import_type == "sewing" else {}),
         **({"fallback_product_name": fallback_product_name} if import_type == "hair" else {}),
     )
@@ -1764,4 +1870,6 @@ def parse_internal_quote_workbook(
         payload_fragment=fragment,
         warnings=warnings,
         embedded_images=embedded_images,
+        painting_options=options,
+        painting_style_row=painting_style_row,
     )

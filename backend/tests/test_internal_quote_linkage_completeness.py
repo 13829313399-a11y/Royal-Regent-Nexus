@@ -270,13 +270,15 @@ def test_painting_image_import_confirm_preview_export_and_source_delete_keep_man
         assert len(remaining["payload"]["rows"]) == 1
         assert remaining["payload"]["rows"][0]["row_id"] == "manual-image"
         assert client.get(base + f"/attachments/{image_id}/preview").status_code == 200
-        from test_internal_quote_alternatives import fill, fork
+        from test_internal_quote_alternatives import fill, fork, freeze_versions
         ready = fill(client, client.get(base).json())
         issued = client.post(base + "/direct-issue", json={"revision": ready["header_revision"]})
         assert issued.status_code == 200, issued.text
         download = base + f"/exports/{issued.json()['id']}/download"
         frozen_bytes = client.get(download).content
         assert len(load_workbook(BytesIO(frozen_bytes))["喷油图片明细"]._images) == 1
+        # Output leaves the quote editable; the freeze check below needs an explicit freeze.
+        freeze_versions(client, [client.get(base).json()])
         frozen = client.get(base).json()
         copied = fork(client, frozen, "version")
         copied_row = next(item for item in copied["sections"] if item["department"] == "painting")["payload"]["rows"][0]
