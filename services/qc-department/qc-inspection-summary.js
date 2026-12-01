@@ -560,28 +560,49 @@
     if(['submittedAt','confirmedAt','updated_at','eventAt'].includes(field))return esc(historyTime(value));
     return esc(value);
   }
-  function dossierHistory(events,source=false){
+  const historyPair=value=>value&&typeof value==='object'&&(Object.hasOwn(value,'before')||Object.hasOwn(value,'after'));
+  const historySide=(value,key,side)=>historyValue(value[side],key,Object.hasOwn(value,side)&&value[side+'Present']!==false);
+
+  function historyTransition(value,key){
+    if (!historyPair(value)) return value&&typeof value==='object'?'展开查看明细':historyValue(value,key);
+    if (['before','after'].some(side=>value[side]&&typeof value[side]==='object')) return '展开查看明细';
+    return historySide(value,key,'before')+' → '+historySide(value,key,'after');
+  }
+
+  function dossierHistory(events,{review=false,source=false}={}){
     if(!events?.length)return '<p class="qsum-note">暂无可确认的历史记录。</p>';
     const actions={save:'修改验货资料','report-supplement':'保存报告补录',submit:'提交审核',confirm:'确认审核',revoke:'反审核','return-to-inspection':'退回验货台',upload:'添加验货照片','photo-annotations':'保存照片标记','remove-photo':'移除验货照片','source-change':'采集业务资料更新','task-linked':'关联任务资料','approval-linked':'关联审核资料'};
     const ordered=[...events].sort((a,b)=>(Date.parse(b.at)||0)-(Date.parse(a.at)||0)||(Number(b.id)||0)-(Number(a.id)||0));
-    return '<div class="qsum-history"><div class="qsum-history-heading" aria-hidden="true"><span>操作 / 人员</span><span>'+(source?'采集时间':'操作时间')+' / 详情</span></div>'+ordered.map(event=>{
+    const headings=review?['操作时间','审核动作','操作人','状态变化']:['修改字段 / 动作','修改前 → 修改后',source?'采集时间':'操作时间'];
+    return '<div class="qsum-history '+(review?'qsum-history-review':'qsum-history-changes')+'"><div class="qsum-history-heading" aria-hidden="true">'+
+      headings.map(label=>'<span>'+label+'</span>').join('')+'</div>'+ordered.map(event=>{
       const who=source?'业务原操作人未记录':typeof event.actor==='object'?(event.actor?.name||'操作人未记录'):(event.actor||'操作人未记录');
-      const delta=event.changes||{};
-      const changes=Object.entries(delta).map(([key,value])=>{
-        const pair=value&&typeof value==='object'&&(Object.hasOwn(value,'before')||Object.hasOwn(value,'after'));
-        return '<div class="qsum-history-field"><strong>'+esc(historyName(key))+'</strong>'+(pair?'<div class="qsum-history-diff"><div><span>修改前</span>'+historyValue(value.before,key,Object.hasOwn(value,'before')&&value.beforePresent!==false)+'</div><div><span>修改后</span>'+historyValue(value.after,key,Object.hasOwn(value,'after')&&value.afterPresent!==false)+'</div></div>':'<div class="qsum-history-value">'+historyValue(value,key)+'</div>')+'</div>';
+      const location=event.location||(source?'业务资料采集':'操作位置未记录');
+      const action=esc(actions[event.action]||event.action||'操作类型未记录');
+      const at='<time>'+esc(historyTime(event.at))+'</time>';
+      const fields=Object.entries(event.changes||{});
+      const primary=fields.find(([,value])=>historyPair(value))||fields[0];
+      const toggle='<span class="qsum-history-toggle"><span>查看记录</span><span>收起记录</span></span>';
+      const summary=review
+        ?at+'<strong>'+action+'</strong><span>'+esc(who)+'</span><span class="qsum-history-state">'+historyTransition(event.changes?.reviewState,'reviewState')+toggle+'</span>'
+        :'<strong>'+ (primary?esc(historyName(primary[0].replace(/^inspectionExecution\./,''))):action)+'</strong><span class="qsum-history-preview">'+
+          (primary?historyTransition(primary[1],primary[0]):'展开查看详情')+'</span><span class="qsum-history-time">'+at+toggle+'</span>';
+      const changes=fields.map(([key,value])=>{
+        return '<div class="qsum-history-field"><strong>'+esc(historyName(key))+'</strong>'+(historyPair(value)?'<div class="qsum-history-diff"><div><span>修改前</span>'+historySide(value,key,'before')+'</div><div><span>修改后</span>'+historySide(value,key,'after')+'</div></div>':'<div class="qsum-history-value">'+historyValue(value,key)+'</div>')+'</div>';
       }).join('');
       const extra=Object.entries(event.detail||{}).filter(([,v])=>hasBusinessValue(v)).map(([k,v])=>[historyName(k),v]);
-      return '<details class="qsum-history-entry"><summary><span class="qsum-history-identity"><strong>'+esc(actions[event.action]||event.action||'操作类型未记录')+'</strong><span>'+esc(who)+'</span><span>'+esc(event.location||(source?'业务资料采集':'操作位置未记录'))+'</span></span><span class="qsum-history-time"><time>'+esc(historyTime(event.at))+'</time><span class="qsum-history-toggle"><span>查看记录</span><span>收起记录</span></span></span></summary><div class="qsum-history-content">'+(changes||'<p class="qsum-note">此事件未记录可确认的字段差异或说明。</p>')+(extra.length?dossierGroup('来源说明',extra):'')+'</div></details>';
+      const metadata=(review?'':'<strong>'+action+'</strong><span>'+esc(who)+'</span>')+'<span>操作位置 '+esc(location)+'</span>';
+      return '<details class="qsum-history-entry"><summary>'+summary+'</summary><div class="qsum-history-content"><div class="qsum-history-meta">'+metadata+'</div>'+
+        (changes||'<p class="qsum-note">此事件未记录可确认的字段差异或说明。</p>')+(extra.length?dossierGroup('来源说明',extra):'')+'</div></details>';
     }).join('')+'</div>';
   }
   function detailPanelSection(title, content) {
     return '<section class="qrd-section"><h3>'+esc(title)+'</h3>'+content+'</section>';
   }
 
-  function historySection(title, events, source = false) {
+  function historySection(title, events, options) {
     const caption = events?.length ? '<p class="qrd-meta qrd-history-meta">北京时间 · 最新记录在前</p>' : '';
-    return detailPanelSection(title, caption + dossierHistory(events, source));
+    return detailPanelSection(title, caption + dossierHistory(events, options));
   }
 
   const reportSupplementNotice = '<p class="qsum-note" role="status">部分报告补录暂不可读取。已保存内容未修改，请稍后重新打开详情。</p>';
@@ -609,6 +630,16 @@
     }));
     return (report.status === 'unavailable' ? reportSupplementNotice : '') +
       historySection('报告补录修改记录', events);
+  }
+
+  function modificationHistory(changes, data, provenance) {
+    const filters=[['all','全部'],['qc','QC验货'],['report','报告补录'],['business','业务资料']];
+    const report=reportSupplementHistory(data.reportSupplements);
+    return '<div class="qsum-history-filters" role="group" aria-label="修改来源">'+filters.map(([key,label])=>
+      '<button type="button" class="btn btn-secondary" data-history-filter="'+key+'" aria-pressed="'+(key==='all')+'">'+label+'</button>').join('')+'</div>'+
+      '<div data-history-source="qc">'+historySection('QC 修改记录',changes)+'</div>'+
+      '<div data-history-source="report"'+(report?'':' data-history-empty hidden')+'>'+ (report||detailPanelSection('报告补录修改记录','<p class="qsum-note">暂无可确认的报告补录修改记录。</p>'))+'</div>'+
+      '<div data-history-source="business">'+historySection('业务资料与关联变化',data.sourceEvents,{source:true})+provenance+'</div>';
   }
 
   function detailBadge(label, tone = '') {
@@ -701,11 +732,9 @@
       const panels = {
         qc: inspectionOverview(row,basic,inspection,photographs,extra) + reportSupplementValues(data.reportSupplements),
         business: dossierBusiness(data.business||{status:'missing'}),
-        review: historySection('审核记录',data.audit) +
+        review: historySection('审核记录',data.audit,{review:true}) +
           '<details class="qsum-dossier-more"><summary>审核与归档信息</summary>'+dossierGroup('审核与归档',record)+'</details>',
-        changes: historySection('QC 修改记录',changes) +
-          reportSupplementHistory(data.reportSupplements) +
-          historySection('业务资料与关联变化',data.sourceEvents,true) + provenance,
+        changes: modificationHistory(changes,data,provenance),
       };
       const groups=[['qc','QC验货'],['business','业务资料'],['review','审核记录'],['changes','修改记录']];
       el.classList.add('qsum-dossier');
@@ -725,7 +754,18 @@
         '<div class="qsum-dossier-tabs" role="tablist" aria-label="验货资料分类">'+tabs+'</div></div>'+
         '<div class="qrd-content">'+content+'</div>'+adminZone;
       const scroller = body.querySelector('.qrd-content');
+      const adminFooter = body.querySelector('.qsum-admin-zone');
+      const historyFilters = body.querySelectorAll('[data-history-filter]');
+      const historySources = body.querySelectorAll('[data-history-source]');
+      historyFilters.forEach(button=>button.onclick=()=>{
+        const filter=button.dataset.historyFilter;
+        historyFilters.forEach(option=>option.setAttribute('aria-pressed',String(option===button)));
+        historySources.forEach(section=>{
+          section.hidden=filter==='all'?section.hasAttribute('data-history-empty'):section.dataset.historySource!==filter;
+        });
+      });
       const select = key => {
+        if(adminFooter)adminFooter.hidden=key==='review'||key==='changes';
         body.querySelectorAll('[data-dossier-tab]').forEach(button => {
           const active = button.dataset.dossierTab === key;
           button.setAttribute('aria-selected',String(active));
