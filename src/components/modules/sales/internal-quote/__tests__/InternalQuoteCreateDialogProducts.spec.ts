@@ -26,6 +26,87 @@ async function addProduct() {
   await wrapper.findAll('button').find(button => button.text() === '新增产品')!.trigger('click')
 }
 
+const chooseDepartmentsFor = (index: number) => wrapper.get('.quote-department-product select').setValue(String(index))
+const department = (code: string) => wrapper.get<HTMLInputElement>(`.quote-optional-segments input[value="${code}"]`)
+
+describe('同系列多款参与部门', () => {
+  it.each(['JustPlay', '普通客'])('%s keeps manual selections and lets untouched and newly added products follow the first', async customer => {
+    await createDialog()
+    await wrapper.findAll('.quote-form-grid select')[0]!.setValue(customer)
+    await wrapper.get('input[value="series"]').setValue(true)
+    await department('molding').setValue(true)
+    await addProduct()
+    await addProduct()
+    await chooseDepartmentsFor(1)
+    expect(department('molding').element.checked).toBe(true)
+    await department('molding').setValue(false)
+    await department('painting').setValue(true)
+    await chooseDepartmentsFor(0)
+    await department('engineering').setValue(false)
+    await addProduct()
+    for (const index of [2, 3]) {
+      await chooseDepartmentsFor(index)
+      expect(department('engineering').element.checked).toBe(false)
+      expect(department('molding').element.checked).toBe(true)
+    }
+    await chooseDepartmentsFor(1)
+    expect(department('engineering').element.checked).toBe(true)
+    for (const [index, input] of wrapper.findAll('.quote-product-name input').entries()) await input.setValue(`款${index + 1}`)
+    await wrapper.get('.quote-primary-button').trigger('click')
+    const baseline = ['molding', 'assembly', 'sales']
+    const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(payload.products!.map(p => p.participatingSections)).toEqual([
+      baseline, ['engineering', 'assembly', 'painting', 'sales'], baseline, baseline,
+    ])
+  })
+
+  it('promotes the next product with its own selection when removing the baseline', async () => {
+    await createDialog()
+    await wrapper.get('input[value="series"]').setValue(true)
+    await addProduct()
+    await addProduct()
+    await chooseDepartmentsFor(1)
+    await department('slush').setValue(true)
+    await wrapper.get('[aria-label="移除产品"]').trigger('click')
+    await chooseDepartmentsFor(1)
+    expect(department('slush').element.checked).toBe(true)
+    await chooseDepartmentsFor(0)
+    await department('slush').setValue(false)
+    await chooseDepartmentsFor(1)
+    expect(department('slush').element.checked).toBe(false)
+  })
+
+  it('remembers that a product was edited even when its selection matches the first again', async () => {
+    await createDialog()
+    await wrapper.get('input[value="series"]').setValue(true)
+    await addProduct()
+    await chooseDepartmentsFor(1)
+    await department('painting').setValue(true)
+    await department('painting').setValue(false)
+    await chooseDepartmentsFor(0)
+    await department('painting').setValue(true)
+    await chooseDepartmentsFor(1)
+    expect(department('painting').element.checked).toBe(false)
+  })
+
+  it('requires reassignment of a file only when its own product drops that department', async () => {
+    await createDialog()
+    await wrapper.get('input[value="series"]').setValue(true)
+    await addProduct()
+    await wrapper.findAll('.quote-product-name input')[1]!.setValue('B款')
+    const upload = wrapper.findAll('.quote-product-documents input')[1]!
+    Object.defineProperty(upload.element, 'files', { value: [new File(['file'], 'B.pdf')] })
+    await upload.trigger('change')
+    await chooseDepartmentsFor(1)
+    await department('engineering').setValue(false)
+    await wrapper.get('.quote-primary-button').trigger('click')
+    expect(wrapper.get('[role="alert"]').text()).toContain('第 2 款的「B.pdf」')
+    await wrapper.get('[aria-label="B.pdf 分配部门"]').setValue('sales')
+    await wrapper.get('.quote-primary-button').trigger('click')
+    expect(wrapper.emitted('confirm')).toHaveLength(1)
+  })
+})
+
 describe('JustPlay per-product component creation', () => {
   it.each(['JustPlay', '普通客'])('lets %s omit engineering without adding it back on submit', async (customer) => {
     await createDialog()

@@ -20,12 +20,12 @@ from app.services.internal_quote import (
     _can_project_molding_read, _project_molding_parts, _molding_projection_warning,
     molding_projection_pending, _authoritative_factory_quote, _pricing_completeness,
 )
-from app.services.internal_quote_calculator import canonical_json
+from app.services.internal_quote_calculator import canonical_json, decimal_text
 from app.services.internal_quote_artifacts import _can_access_attachment_department
 from app.services.internal_quote_document import document_archive
 from app.services.internal_quote_excel import build_internal_quote_workbook_model, _append_spreadsheet_attachment_sheets
 from app.services.internal_quote_output_fields import source_groups, _bind_aggregate_cells
-from app.services.internal_quote_workbook_view import serialize_workbook
+from app.services.internal_quote_workbook_view import WorkbookValues, serialize_workbook
 
 
 class PriceAnnotationEdit(BaseModel):
@@ -248,7 +248,11 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
         _bind_aggregate_cells(workbook, groups)
         if include_source_workbooks:
             _append_spreadsheet_attachment_sheets(workbook, source_attachments, cached_values_only=True)
-        sheets, errors = serialize_workbook(workbook)
+        evaluator = WorkbookValues(workbook)
+        sheets, errors = serialize_workbook(workbook, evaluator=evaluator)
+        sheet = workbook["报价明细"]
+        price_cell = getattr(sheet, "_quote_output_price_cell", None)
+        output_price = evaluator.cell(sheet.title, price_cell) if price_cell and not errors else None
     finally:
         workbook.close()
     for group in groups:
@@ -277,10 +281,13 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
                             "revision": next(s.revision for s in sections if s.department == attachment.department)})
     if projection_pending:
         warnings.append(_molding_projection_warning())
+    quote_price = _authoritative_factory_quote(summary, warnings or errors)
+    if quote_price is not None and output_price is not None:
+        quote_price = decimal_text(Decimal(str(output_price)))
     return {"quote_id": quote.id, "version_label": quote.version_label, "base_token": token,
             "sheets": sheets, "groups": groups, "formula_errors": errors,
             "factory_price_hkd": str(context["factory_price_hkd"]), "preview": preview is not None,
-            "quote_price_hkd": _authoritative_factory_quote(summary, warnings or errors),
+            "quote_price_hkd": quote_price,
             "target_customer_price": quote.target_customer_price,
             "exchange_rates": snapshot.get("fx", {}),
             "removed_adjustments": [{"name": item.get("name", "旧装工组"), "section_name": section.department_name,
