@@ -235,14 +235,19 @@
       selected=index;
       find(index)?.setAttribute('aria-pressed','true');
     };
+    function visibleMark(mark){
+      const width=image.naturalWidth,height=image.naturalHeight;
+      const layout=textLayout(mark,width,height);
+      return {...mark,x:rounded(layout.x/width),y:rounded(layout.y/height)};
+    }
     function apply(index,mark){
       const marks=read();
       if(index<0)index=marks.length;
       const next=marks.slice();
-      if(mark)next[index]=mark;
+      if(mark)next[index]=visibleMark(mark);
       else next.splice(index,1);
       if(edit(next)===false)return false;
-      selected=mark?index:-1;
+      select(mark?index:-1);
       return true;
     }
     function open(index=-1){
@@ -254,9 +259,11 @@
       select(index);
       composer=composeText(parent,mark,fields=>{
         if(target&&target()!==owner)return '照片已切换，未能保存，已保留输入文字。';
-        return apply(index,{
-          type:'text',x:.5,y:.5,size:.065,rotation:0,...mark,...fields,
-        });
+        if(!image.naturalWidth||!image.naturalHeight)return '照片尚未载入，已保留输入文字。';
+        if(mark&&mark.text===fields.text&&mark.color===fields.color&&mark.background===fields.background)return true;
+        // Older labels may store a center outside the space their text actually occupied.
+        const anchor=mark?visibleMark(mark):{type:'text',x:.5,y:.5,size:.065,rotation:0};
+        return apply(index,{...anchor,...fields});
       },()=>(find(selected)||button).focus({preventScroll:true}));
     }
     button.addEventListener('click',()=>open());
@@ -267,7 +274,9 @@
         if(!mobile||event.pointerType!=='touch'||gesture.points.size!==1)return true;
         gesture.points.set(id,at);
         const [first,second]=gesture.points.values();
-        gesture.base={mark:gesture.live,at:midpoint(first,second),vector:vector(first,second)};
+        const mark=visibleMark(gesture.live);
+        const size=textLayout(mark,image.naturalWidth,image.naturalHeight).size;
+        gesture.base={mark,size,at:midpoint(first,second),vector:vector(first,second)};
         gesture.usedPinch=true;gesture.inBin=false;hideBin();
       }else{
         const target=event.target.closest?.('[data-mark-text-index]');
@@ -276,10 +285,9 @@
         if(mark?.type!=='text')return false;
         const rect=image.getBoundingClientRect();
         if(!rect.width||!rect.height)return false;
-        const layout=textLayout(mark,image.naturalWidth,image.naturalHeight);
-        const px=rect.left+layout.x*rect.width/image.naturalWidth;
-        const py=rect.top+layout.y*rect.height/image.naturalHeight;
-        const visible={...mark,x:(px-rect.left)/rect.width,y:(py-rect.top)/rect.height};
+        const visible=visibleMark(mark);
+        const px=rect.left+visible.x*rect.width;
+        const py=rect.top+visible.y*rect.height;
         select(index);
         gesture={index,rect,original:mark,live:visible,center:{x:px,y:py},base:{mark:visible,at},
           points:new Map([[id,at]]),resize:event.target.hasAttribute('data-mark-text-handle')};
@@ -313,6 +321,15 @@
       gesture.live={...mark,x:rounded(clamp(mark.x+(resize?0:dx/rect.width),0,1)),
         y:rounded(clamp(mark.y+(resize?0:dy/rect.height),0,1)),
         size:rounded(clamp(mark.size*scale,.025,.14)),rotation:rounded(wrap(mark.rotation+rotation))};
+      if(points.size===2){
+        // Scale and rotate about the fingers, even if they grabbed one end of a label.
+        const factor=textLayout(gesture.live,image.naturalWidth,image.naturalHeight).size/base.size;
+        const radians=rotation*Math.PI/180,cos=Math.cos(radians),sin=Math.sin(radians);
+        const fromX=rect.left+mark.x*rect.width-base.at.x;
+        const fromY=rect.top+mark.y*rect.height-base.at.y;
+        gesture.live.x=(focus.x-rect.left+factor*(fromX*cos-fromY*sin))/rect.width;
+        gesture.live.y=(focus.y-rect.top+factor*(fromX*sin+fromY*cos))/rect.height;
+      }
       if(mobile&&!gesture.usedPinch){
         bin.hidden=false;
         const bounds=gesture.binBounds??=bin.getBoundingClientRect();
@@ -339,7 +356,7 @@
       const {points,index,live,moved,inBin,resize,usedPinch}=gesture;
       points.delete(event.pointerId);
       if(points.size){
-        gesture.base={mark:live,at:points.values().next().value};
+        gesture.base={mark:visibleMark(live),at:points.values().next().value};
         return true;
       }
       stop();
@@ -369,13 +386,13 @@
       else{
         const step=event.shiftKey?.035:.012;
         const shifts={ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]};
-        const shift=shifts[event.key],next={...mark};
+        const shift=shifts[event.key],next=visibleMark(mark);
         if(shift){
-          next.x=rounded(clamp(mark.x+shift[0],0,1));next.y=rounded(clamp(mark.y+shift[1],0,1));
+          next.x+=shift[0];next.y+=shift[1];
         }else if(['+','=','-'].includes(event.key))next.size=rounded(clamp(mark.size+(event.key==='-'?-.008:.008),.025,.14));
         else if(['[',']'].includes(event.key))next.rotation=wrap(mark.rotation+(event.key==='['?-7.5:7.5));
         else return;
-        apply(index,next);find(index)?.focus();
+        apply(index,next);find(index)?.focus({preventScroll:true});
       }
       event.preventDefault();event.stopPropagation();
     });
