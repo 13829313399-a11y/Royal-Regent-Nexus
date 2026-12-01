@@ -1074,6 +1074,37 @@ def test_create_validates_mandatory_sections_and_can_select_optional_departments
         assert required == {"sales", "engineering", "electronic", "assembly"}
 
 
+def test_series_creates_each_products_sections_and_routes_its_tasks(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "iq_series_sections", "admin", "*", "*")
+        payload = create_payload(suffix="SERIES-DEPTS")
+        baseline = ["molding", "sales", "assembly"]
+        secondary = ["painting", "sales", "assembly"]
+        payload.update(quote_type="series", products=[
+            {"product_name": "A款", "qty": 100, "participating_sections": baseline},
+            {"product_name": "B款", "qty": 200, "participating_sections": ["painting", "sales"]},
+            {"product_name": "C款", "qty": 300},
+        ])
+        url = "/api/internal-quotes"
+        assert client.post(url, json=payload).status_code == 422
+        payload["products"][1]["participating_sections"] = secondary
+        created = client.post(url, json=payload)
+        assert created.status_code == 201, created.text
+        batch = client.get(f"{url}/{created.json()['id']}/batch-products").json()
+        notifications = client.get("/api/system/notifications").json()
+        for product, departments in zip(batch, [baseline, secondary, baseline], strict=True):
+            quote_id = product["quote_id"]
+            detail = client.get(f"{url}/{quote_id}").json()
+            assert {s["department"] for s in detail["sections"] if s["is_required"]} == set(departments)
+            tasks = [n["payload"] for n in notifications
+                     if n["payload"].get("event") == "quote_created" and n["payload"].get("quote_id") == quote_id]
+            assert {task["department"] for task in tasks} == set(departments)
+            for task in tasks:
+                assert task["route"].endswith(f"{quote_id}/collaboration?factory=huaxing&section={task['department']}")
+        rejected = client.put(f"{url}/{batch[1]['quote_id']}/sections/molding", json={"revision": 1, "payload": {}})
+        assert rejected.status_code == 409
+
+
 def test_business_or_engineering_can_add_optional_participation_later(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "iq_participation_admin", "admin", "*", "*")

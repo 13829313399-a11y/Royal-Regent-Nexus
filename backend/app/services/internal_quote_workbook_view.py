@@ -205,8 +205,9 @@ def display_value(value, number_format):
     return format(value, f"{',' if ',' in pattern else ''}.{precision}f")
 
 
-def serialize_workbook(workbook):
-    evaluator = WorkbookValues(workbook)
+def serialize_workbook(workbook, *, evaluator=None):
+    if evaluator is None:
+        evaluator = WorkbookValues(workbook)
     sheets, errors = [], []
     for sheet in workbook:
         if sheet.sheet_state != "visible":

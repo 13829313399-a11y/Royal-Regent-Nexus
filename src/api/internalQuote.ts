@@ -598,6 +598,7 @@ export interface InternalQuoteCreateRequest {
     product_name: string
     qty: number
     region_code: '' | 'mainland' | 'indonesia'
+    participating_sections?: InternalQuoteSectionCode[]
     pricing_components?: string[]
     history_source?: InternalQuoteHistorySelection
     history_reference_mode?: 'source' | 'current'

@@ -359,12 +359,11 @@ def test_export_formulas_charge_jobs_once_and_never_merge_across_transfer():
         sheet.cell(index, 8).value = float(line["sets"])
         sheet.cell(index, 9).value = float(line["target_output"])
         _apply_molding_row_formulas(sheet, index, line, {}, {})
-        sheet.cell(index, 12).value = f"=J{index}*1.15"
     assert sheet["J10"].value == "=0"
     assert sheet["J12"].value == "=0"
     assert sheet["J9"].value != "=0" and sheet["J11"].value != "=0"
     _merge_molding_labor_jobs(sheet, lines, 9)
-    assert {str(value) for value in sheet.merged_cells.ranges} == {"J9:J10", "L9:L10"}
+    assert {str(value) for value in sheet.merged_cells.ranges} == {"J9:J10"}
 
 
 def test_huadeng_api_save_preview_copy_and_issued_history_keep_exact_part_costs(monkeypatch):

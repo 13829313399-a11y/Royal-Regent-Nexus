@@ -263,3 +263,17 @@ def test_partial_component_copy_only_enables_departments_with_selected_content(m
         result = client.post("/api/internal-quotes", json=payload)
         assert result.status_code == 201, result.text
         assert {s["department"] for s in result.json()["sections"] if s["is_required"]} == {"engineering", "assembly", "sales", "hair"}
+
+        # Explicit series selections also apply to imported component content.
+        payload.update(quote_no="HISTORY-SERIES-SECTIONS", quote_type="series", products=[
+            {**payload["products"][0], "participating_sections": ["sales", "assembly"]},
+            {**payload["products"][0], "participating_sections": ["sales", "assembly", "hair"]},
+        ])
+        series = client.post("/api/internal-quotes", json=payload)
+        assert series.status_code == 201, series.text
+        first, second = client.get(f"/api/internal-quotes/{series.json()['id']}/batch-products").json()
+        for item, included in [(first, False), (second, True)]:
+            quote = client.get(f"/api/internal-quotes/{item['quote_id']}").json()
+            hair = next(s for s in quote["sections"] if s["department"] == "hair")
+            assert hair["is_required"] is included
+            assert bool(hair["payload"].get("lines")) is included

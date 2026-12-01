@@ -73,6 +73,33 @@ def test_slush_quote_without_engineering_can_copy_and_issue(monkeypatch, factory
             workbook.close()
 
 
+def test_series_output_uses_only_the_current_products_participants(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "series-output-owner", "admin", "*", "*")
+        departments = ["sales", "assembly", "slush"]
+        payload = create_payload(suffix="SERIES-OUTPUT")
+        payload.update(workflow_mode="direct_output", quote_type="series", products=[
+            {"product_name": "工程款", "qty": 100, "participating_sections": [*departments, "engineering"]},
+            {"product_name": "搪胶款", "qty": 100, "participating_sections": departments},
+        ])
+        created = client.post("/api/internal-quotes", json=payload)
+        assert created.status_code == 201, created.text
+        root = f"/api/internal-quotes/{created.json()['id']}"
+        first, second = client.get(root + "/batch-products").json()
+        for product, expected_count in [(first, 4), (second, 3)]:
+            url = f"/api/internal-quotes/{product['quote_id']}"
+            detail = fill_without_engineering(client, client.get(url).json())
+            assert detail["readiness"]["required_sections"] == expected_count
+            assert detail["readiness"]["ready_sections"] == 3
+            issued = client.post(url + "/direct-issue", json={"revision": detail["header_revision"]})
+            if product == first:
+                assert issued.status_code == 409
+                assert {b["section_code"] for b in detail["readiness"]["blockers"]} == {"engineering"}
+            else:
+                assert issued.status_code == 200, issued.text
+                assert client.get(url + f"/exports/{issued.json()['id']}/download").content.startswith(b"PK")
+
+
 def test_selected_engineering_blocks_until_removed_and_can_be_added_back(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "engineering-participation-owner", "admin", "*", "*")

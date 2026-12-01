@@ -7,6 +7,7 @@ from openpyxl import Workbook, load_workbook
 
 from app.services.internal_quote_excel import _build_summary_sheet
 from app.services.internal_quote_calculator import calculate_section
+from app.services.internal_quote_workbook_view import WorkbookValues, serialize_workbook
 
 
 def _section(
@@ -188,6 +189,58 @@ def test_carton_override_keeps_live_carton_and_own_flat_card_formulas(detached_i
         assert sheet.cell(detail_rows[1] + 2, 4).value == 1.08
     finally:
         workbook.close()
+
+
+@pytest.mark.parametrize("customer", ["普通客", "JustPlay"])
+def test_molding_summary_follows_visible_cost_details_after_export(tmp_path, customer):
+    quote = SimpleNamespace(customer=customer, product_name="啤工汇总验证", quote_no="TEST", remark="")
+    molding = _section("molding", calculation={"line_breakdown": [
+        {"kind": "injection", "item": "主体", "material_cost_hkd": 0.420,
+         "molding_cost_hkd": 0.3387, "customer_price_hkd": 0.3895},
+        {"kind": "injection", "item": "底座", "material_cost_hkd": 0.310, "molding_cost_hkd": 0.9546},
+    ]})
+    shipping = {"markup": 1.15, "misc_ratio": 0.03, "freight_enabled": False, "lifting_enabled": False}
+    if customer == "JustPlay":
+        shipping.update(pricing_mode="component", pricing_groups=[
+            {"id": "main", "name": "主体", "markup": 1.15, "cost_hkd": 2.0233},
+        ])
+    summary = {"shipping_pricing": shipping, "t1": [{"key": "material", "value": 0.730}],
+               "t3": [{"key": "injection_labor", "value": 1.2933}]}
+    workbook = Workbook()
+    _build_summary_sheet(workbook, quote, [molding], {"fx": {"rmb_hkd": 0.84, "hkd_usd": 7.78}},
+                         summary, {"molding_hkd": 2.0233})
+    path = tmp_path / f"{customer}.xlsx"
+    workbook.save(path)
+    workbook.close()
+
+    book = load_workbook(path)
+    try:
+        sheet = book["报价明细"]
+        header = _find_row(sheet, 11, "料金额")
+        mold_total = _find_row(sheet, 3, "模具合计")
+        assert all(sheet.cell(row, 12).value is None for row in range(header, mold_total + 1))
+        material = sheet.cell(_find_row(sheet, 5, "料价") + 1, 5)
+        labor = sheet.cell(_find_row(sheet, 5, "啤工") + 1, 5)
+        for amount in (material, labor):
+            assert amount.value.startswith("=SUMIF($B$")
+        material_detail = sheet.cell(_find_row(sheet, 2, "料价"), 4)
+        labor_detail = sheet.cell(_find_row(sheet, 2, "啤工"), 4)
+        assert material_detail.value == f"=K{mold_total}"
+        assert labor_detail.value == f"=J{mold_total}"
+
+        def preview_amounts():
+            sheets, errors = serialize_workbook(book)
+            assert not errors
+            cells = {cell["address"]: cell["text"] for row in sheets[0]["rows"] for cell in row["cells"]}
+            return cells[labor.coordinate], cells[material.coordinate]
+
+        assert preview_amounts() == ("1.29", "0.73")
+        labor_detail.value = 1.40
+        assert preview_amounts() == ("1.40", "0.73")
+        material_detail.value = 0.85
+        assert preview_amounts() == ("1.40", "0.85")
+    finally:
+        book.close()
 
 
 def test_export_links_molding_assembly_cartons_and_flat_cards_to_source_cells():
@@ -871,6 +924,11 @@ def test_export_renders_justplay_components_before_one_global_packaging_block(pa
         )
         assert str(sheet.cell(legacy_header_row + 1, 5).value).count("SUMIF") >= 3
         third_header_row = legacy_header_row + 6
+        values = WorkbookValues(workbook)
+        assert values.cell(sheet.title, f"E{legacy_header_row + 1}") == pytest.approx(
+            (99.91 * 6.8 + 31.93 * 8.5) / 454
+        )
+        assert values.cell(sheet.title, f"E{third_header_row + 1}") == pytest.approx(0.8 + 0.4)
         assert str(sheet.cell(third_header_row + 1, 8).value).count("SUMIF") >= 3
         tax_amount_row = legacy_header_row + 10
         assert str(sheet.cell(tax_amount_row, 4).value).count("SUMIF") >= 3

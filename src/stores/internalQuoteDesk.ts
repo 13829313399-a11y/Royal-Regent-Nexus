@@ -1282,6 +1282,7 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
             product_name: product.productName.trim(),
             qty: Number(product.quantity),
             region_code: product.regionCode,
+            ...(product.participatingSections ? { participating_sections: orderedParticipatingSections(product.participatingSections) } : {}),
             ...(product.pricingComponents !== undefined ? { pricing_components: [...product.pricingComponents] } : {}),
             ...(product.historySource ? { history_source: {
               quote_id: product.historySource.quote_id, fingerprint: product.historySource.fingerprint,

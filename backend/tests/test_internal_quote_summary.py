@@ -927,6 +927,7 @@ def test_rr2_shipping_price_uses_48_52_markup_settlement_and_mold_share_when_ena
     assert shipping["settlement"] == "0.9800"
     assert [row["name"] for row in shipping["rows"]] == ["出厂价", "YT 40 柜"]
     yt40 = shipping["rows"][1]
+    assert yt40["route_key"] == "yt40"
     assert yt40["freight_hkd"] == "4.8000"
     assert yt40["lift_hkd"] == "5.2000"
     assert yt40["with_freight_hkd"] == "60.5000"
