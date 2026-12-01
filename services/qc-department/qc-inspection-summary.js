@@ -142,10 +142,10 @@
     layer.setAttribute('aria-hidden','true');
     img.after(layer);
     let photo,marks=[],mode='browse',drawing=null,ready=false,saving=false,pendingWrite=null,afterSave=null;
-    const redoStack=[];
+    const history=shapes?.history();
     const isDirty=()=>editable&&!shapes.equal(marks,photo?.annotations);
     const toolbar=doc.createElement('div');
-    let undoButton,redoButton,feedback,retryButton,guide;
+    let undoButton,redoButton,feedback,retryButton,guide,text;
     const actor=root.__QC_NEXUS?.inspector?.id;
     if(editable){
       toolbar.className='qis-photo-markup-toolbar';
@@ -164,22 +164,19 @@
       retryButton.onclick=saveMarks;
       undoButton=toolbar.querySelector('[data-mark-undo]');
       redoButton=toolbar.querySelector('[data-mark-redo]');
-      for(const button of toolbar.querySelectorAll('[data-mark-tool]')){
-        button.onclick=()=>{
-          mode=button.dataset.markTool;
-          if(mode!=='browse')guide?.fade();
-          controls();
-        };
+      text=shapes.textEditor({parent:dialog,surface:viewport,binHost:viewport,image:img,layer,
+        button:toolbar.querySelector('[data-mark-text]'),mobile:false,read:()=>marks,
+        edit:next=>alter('edit',next),selectBrowse:()=>selectTool('browse'),redraw,message});
+      function selectTool(next){
+        mode=next;
+        if(mode!=='browse')guide?.fade();
+        redraw();
       }
-      undoButton.onclick=()=>{
-        if(drawing||!marks.length)return;
-        redoStack.push(marks.at(-1));
-        editMarks(marks.slice(0,-1));
-      };
-      redoButton.onclick=()=>{
-        if(drawing||!redoStack.length)return;
-        editMarks([...marks,redoStack.pop()]);
-      };
+      for(const button of toolbar.querySelectorAll('[data-mark-tool]')){
+        button.onclick=()=>selectTool(button.dataset.markTool);
+      }
+      undoButton.onclick=()=>alter('undo');
+      redoButton.onclick=()=>alter('redo');
     }
     function message(text,retry=false){
       if(!feedback)return;
@@ -213,8 +210,14 @@
     function editMarks(next){
       marks=next;
       message('');
-      paintMarks();controls();
       void saveMarks();
+      return true;
+    }
+    function alter(action,next){
+      if(drawing||text?.active)return;
+      if(action==='edit')history.edit(marks,next,editMarks);
+      else{history[action](marks,editMarks);text.reset();}
+      redraw();
     }
     function controls(){
       if(!editable)return;
@@ -223,23 +226,27 @@
         button.setAttribute('aria-pressed',String(mode===button.dataset.markTool));
         button.disabled=!ready;
       }
-      undoButton.disabled=!ready||!marks.length;
-      redoButton.disabled=!ready||!redoStack.length;
+      text.controls(ready,mode==='browse');
+      undoButton.disabled=!ready||!history.canUndo;
+      redoButton.disabled=!ready||!history.canRedo;
     }
     function paintMarks(){
-      shapes?.paint(layer,img.naturalWidth,img.naturalHeight,drawing?[...marks,drawing.mark]:marks);
+      shapes?.paint(layer,img.naturalWidth,img.naturalHeight,drawing?[...marks,drawing.mark]:marks,text?.paint);
     }
+    function redraw(){controls();paintMarks();}
     const fraction=(distance,dimension)=>Math.round(Math.max(0,Math.min(1,distance/dimension))*1e6)/1e6;
     const point=(event,bounds)=>[fraction(event.clientX-bounds.left,bounds.width),fraction(event.clientY-bounds.top,bounds.height)];
     function cancel(){
+      text?.cancel();
       if(!drawing)return;
       drawing=null;paintMarks();
     }
     return {
       layer,
-      get pending(){return saving||Boolean(drawing)||Boolean(pendingWrite)||isDirty();},
-      get drawing(){return Boolean(drawing);},
+      get pending(){return saving||Boolean(drawing)||text?.active||text?.composing||Boolean(pendingWrite)||isDirty();},
+      get drawing(){return Boolean(drawing)||text?.active;},
       leave(action){
+        if(text?.composing)return;
         if(saving){afterSave=action;return;}
         if((pendingWrite||isDirty())&&!root.confirm('此照片有未同步的标记。放弃这些修改？'))return;
         cancel();action();
@@ -247,7 +254,7 @@
       retry(){if(retryButton&&!retryButton.hidden)void saveMarks();},
       show(next){
         if(photo!==next){
-          photo=next;marks=photo.annotations||[];mode='browse';redoStack.length=0;pendingWrite=null;message('');
+          photo=next;marks=photo.annotations||[];mode='browse';history?.reset(marks);text?.reset();pendingWrite=null;message('');
         }
         ready=false;layer.style.visibility='hidden';cancel();controls();
       },
@@ -255,11 +262,12 @@
         ready=true;
         layer.setAttribute('viewBox',`0 0 ${img.naturalWidth} ${img.naturalHeight}`);
         layer.style.width=img.style.width;layer.style.height=img.style.height;
-        paintMarks();controls();
+        redraw();
       },
       fail(){ready=false;layer.style.visibility='hidden';cancel();controls();},
       cancel,
       start(event){
+        if(text?.start(event))return true;
         if(!ready||!editable||mode==='browse'||event.target!==img||event.button!==0)return false;
         if(!drawing&&marks.length<40){
           const bounds=img.getBoundingClientRect();
@@ -272,11 +280,13 @@
         event.preventDefault();return true;
       },
       move(event){
+        if(text?.update(event))return true;
         if(drawing?.id!==event.pointerId||!drawing)return false;
         const [x,y]=point(event,drawing.bounds);
         Object.assign(drawing.mark,{x2:x,y2:y});paintMarks();return true;
       },
       finish(event,commit){
+        if(text?.finish(event,commit))return true;
         if(drawing?.id!==event.pointerId||!drawing)return false;
         if(commit){
           this.move(event);
@@ -284,8 +294,8 @@
           const dx=(mark.x2-mark.x1)*bounds.width,dy=(mark.y2-mark.y1)*bounds.height;
           if(mark.type==='circle'?Math.abs(dx)>=4&&Math.abs(dy)>=4:Math.hypot(dx,dy)>=4){
             if(guideAllowed)root.QcGlassGuide?.completePhoto(actor);
-            drawing=null;redoStack.length=0;
-            editMarks([...marks,mark]);return true;
+            drawing=null;
+            alter('edit',[...marks,mark]);return true;
           }
         }
         cancel();controls();return true;
@@ -431,9 +441,11 @@
     },{passive:false});
     let pressedOnBackground=false;
     viewport.addEventListener('pointerdown',event=>{
-      pressedOnBackground=overlay&&event.target!==img&&!pointers.size&&event.button===0;
-      if(pressedOnBackground||!loaded||event.button>0||nativeGesture)return;
-      if(markup?.start(event))return;
+      const textTarget=event.target.closest?.('[data-mark-text-index]');
+      pressedOnBackground=overlay&&event.target!==img&&!textTarget&&!pointers.size&&event.button===0;
+      if(!loaded||event.button>0||nativeGesture)return;
+      if(markup?.start(event)){pressedOnBackground=false;return;}
+      if(pressedOnBackground)return;
       event.preventDefault();viewport.focus({preventScroll:true});pointers.set(event.pointerId,local(event));viewport.setPointerCapture?.(event.pointerId);viewport.classList.add('is-dragging');});
     viewport.addEventListener('pointermove',event=>{
       const hover=local(event);if(inside(hover))lastPointer=hover;if(nativeGesture)return;

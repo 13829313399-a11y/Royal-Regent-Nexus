@@ -23,6 +23,7 @@ def test_mobile_scoped_lifecycle_and_real_save_photo_submit(monkeypatch,tmp_path
     monkeypatch.setenv('QC_DEPARTMENT_DATA_DIR',str(tmp_path/'companies'))
     monkeypatch.setenv('QC_MOBILE_PUBLIC_ORIGIN','http://testserver')
     import test_molding_sample_api
+    from test_qc_photo_assets import TEXT_MARK
     monkeypatch.setattr(test_molding_sample_api,'TEST_TMP_DIR',tmp_path/'main')
     with make_client(monkeypatch) as client:
         install_upstream(monkeypatch)
@@ -73,9 +74,18 @@ def test_mobile_scoped_lifecycle_and_real_save_photo_submit(monkeypatch,tmp_path
         row=marked.json()['entry']
         removed=client.post(endpoint+'/remove-photo',json={'revision':row['revision'],'photoId':photo});assert removed.status_code==200
         row=removed.json();assert not row['photos']
-        submitted=client.post(endpoint+'/submit',json={'revision':row['revision']});assert submitted.status_code==200,submitted.text
+        retained=client.post(endpoint+'/photos',json={**payload,'revision':row['revision'],'requestKey':'234567890abcdef1'})
+        assert retained.status_code==200,retained.text
+        retained_id=retained.json()['uploadedPhotoId']
+        text_annotation=dict(photoId=retained_id,annotationVersion=0,annotations=[arrow,TEXT_MARK])
+        marked=client.post(endpoint+'/photo-annotations',json=text_annotation)
+        assert marked.status_code==200,marked.text
+        submitted=client.post(endpoint+'/submit',json={'revision':marked.json()['entry']['revision']})
+        assert submitted.status_code==200,submitted.text
         assert submitted.json()['reviewState']=='pending'
-        assert client.post(endpoint+'/photo-annotations',json={**annotation,'annotationVersion':1}).status_code==409
+        assert submitted.json()['photos'][0]['annotations']==[arrow,TEXT_MARK]
+        assert service.photo_info('huaxing',row['id'])['items'][0]['annotations']==[arrow,TEXT_MARK]
+        assert client.post(endpoint+'/photo-annotations',json={**text_annotation,'annotationVersion':1,'annotations':[]}).status_code==409
         assert client.post(endpoint+'/save',json={'revision':submitted.json()['revision'],'result':'PASS','remark':'late'}).status_code==409
         # Logout of the issuing desktop revokes the phone's authority too.
         client.post('/api/auth/logout')
@@ -94,6 +104,7 @@ def test_expiry_and_public_assets(monkeypatch,tmp_path):
         assert client.get('/api/qc-mobile/ready').status_code==404
         assert client.get('/api/qc-mobile/app/remote.js').status_code==200
         assert client.get('/api/qc-mobile/app/qc-photo-shapes.js').status_code==200
+        assert client.get('/api/qc-mobile/app/qc-photo-text.css').status_code==200
         assert client.get('/api/qc-mobile/app/../../.isolation/main.sqlite3').status_code==404
         assert client.get('/api/qc-mobile/app/source-manifest.json').status_code==404
         login_as(client,'qc_inspector');ticket=pair(client)

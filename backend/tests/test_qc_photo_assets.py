@@ -23,6 +23,36 @@ EXPORT_MARKS = [
 ]
 
 
+TEXT_MARK = dict(type='text', text='边角刮花\nQC 复查', x=.57, y=.64,
+                 size=.085, rotation=13, color='yellow', background=True)
+
+
+def assert_rendered_text(raw):
+    with Image.open(BytesIO(raw)) as image:
+        rgb = image.convert('RGB')
+        region = rgb.crop(tuple(round(a * (rgb.width if i % 2 == 0 else rgb.height))
+                                for i, a in enumerate((.40, .46, .75, .80))))
+        pixels = region.get_flattened_data()
+        assert sum(r > 210 and g > 165 and b < 125 for r, g, b in pixels) > 150
+        assert sum(max(r, g, b) < 88 for r, g, b in pixels) > 30
+
+
+def test_text_annotation_validation_and_chinese_rendering():
+    assert assets.normalize_annotation(TEXT_MARK, strict=True) == TEXT_MARK
+    invalid = [
+        {**TEXT_MARK, 'text': value} for value in ('   ', '字' * 101, '甲\x00乙', '字\n' * 6 + '字', '⚠️刮花', '\u200b')
+    ] + [{**TEXT_MARK, key: value} for key, value in (
+        ('background', 1), ('rotation', float('nan')), ('rotation', 181),
+        ('x', False), ('color', 'url(example)'), ('size', .001), ('unexpected', 1),
+    )]
+    assert all(assets.normalize_annotation(mark, strict=True) is None for mark in invalid)
+    assert assets.valid_annotations([*invalid, TEXT_MARK]) == [TEXT_MARK]
+    original = neutral_photo()
+    rendered, mime = assets.render_annotated(original, [TEXT_MARK], mime='image/png', quality='original')
+    assert mime == 'image/png'
+    assert_rendered_text(rendered)
+
+
 def neutral_photo(fmt='PNG', orientation=1, size=(720, 640)):
     out = BytesIO()
     exif = Image.Exif()

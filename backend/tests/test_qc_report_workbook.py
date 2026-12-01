@@ -185,7 +185,8 @@ def test_report_photo_http_and_excel_follow_frozen_annotations(monkeypatch, tmp_
     import test_molding_sample_api
     from test_molding_sample_api import make_client, login_as
     from test_qc_daily_report import DAY as report_day, EXAMPLES, isolated_upstream, seed
-    from test_qc_photo_assets import EXPORT_MARKS, neutral_photo, assert_rendered_marks
+    from test_qc_photo_assets import EXPORT_MARKS, TEXT_MARK, neutral_photo, assert_rendered_marks, assert_rendered_text
+    marks = [*EXPORT_MARKS, TEXT_MARK]
 
     monkeypatch.setattr(test_molding_sample_api, 'TEST_TMP_DIR', tmp_path / 'main')
     monkeypatch.setenv('QC_DEPARTMENT_DATA_DIR', str(tmp_path / 'companies'))
@@ -222,7 +223,10 @@ def test_report_photo_http_and_excel_follow_frozen_annotations(monkeypatch, tmp_
                         content=b64encode(neutral_photo()).decode(), requestKey=uuid4().hex)
         pid = uploaded['photos'][0]['id']
         marked = post(review_path + '/photo-annotations', photoId=pid, annotationVersion=0,
-                      annotations=EXPORT_MARKS)['entry']
+                      annotations=marks)['entry']
+        info = client.get(base + 'inspection-sheet/entries/' + eid + '/photo-info')
+        assert info.status_code == 200, info.text
+        assert info.json()['items'][0]['annotations'] == marks
         revision = review('confirm', marked['revision'])
         raw = sheet.read_photo('huaxing', eid, pid)
         path = base + 'report-workbook/photo'
@@ -236,6 +240,7 @@ def test_report_photo_http_and_excel_follow_frozen_annotations(monkeypatch, tmp_
         assert response.status_code == 200 and response.headers['content-type'] == mime == 'image/jpeg'
         assert response.content == annotated and annotated != raw
         assert_rendered_marks(annotated)
+        assert_rendered_text(annotated)
 
         for kind, period in [('issues', 'weekly'), ('tracking', 'monthly'), ('annual-issues', 'yearly')]:
             preview = client.get(base + 'report-workbook', params=dict(kind=kind, day=report_day, customer=''))
@@ -244,13 +249,15 @@ def test_report_photo_http_and_excel_follow_frozen_annotations(monkeypatch, tmp_
             assert client.get(base.removesuffix('api/') + image.get('src')).content == annotated
             data = report.projection('huaxing', kind, report_day, '')
             rows = data['tables']['tracking' if kind == 'tracking' else 'issues']
-            assert rows[0]['photos'][0]['annotations'] == EXPORT_MARKS
+            assert rows[0]['photos'][0]['annotations'] == marks
             export_kind = 'tracking' if kind == 'tracking' else 'issues'
             with ZipFile(BytesIO(excel.render(data, export_kind, 'huaxing'))) as book:
                 assert_rendered_marks(book.read('xl/media/image1.jpeg'))
+                assert_rendered_text(book.read('xl/media/image1.jpeg'))
             assert issues.query('huaxing', report_day, period)['tables']['issues'][0]['revision'] == revision
         with ZipFile(BytesIO(excel.render(templates.query('huaxing', report_day), 'issues', 'huaxing'))) as book:
             assert_rendered_marks(book.read('xl/media/image1.jpeg'))
+            assert_rendered_text(book.read('xl/media/image1.jpeg'))
 
         # If the main snapshot is absent, recover only the same frozen
         # confirmation from the audit. A current photo row alone proves nothing.
@@ -272,7 +279,7 @@ def test_report_photo_http_and_excel_follow_frozen_annotations(monkeypatch, tmp_
             conn.execute("UPDATE changes SET snapshot=? WHERE entry_id=? AND revision=? AND action='confirm'",
                          (frozen, eid, revision))
             conn.execute('UPDATE photo_annotations SET annotations=? WHERE photo_id=?',
-                         (dumps(EXPORT_MARKS), pid))
+                         (dumps(marks), pid))
         review('revoke', revision)
         assert client.get(path, params=params).status_code == 409
         cleared = post(review_path + '/photo-annotations', photoId=pid, annotationVersion=1,
