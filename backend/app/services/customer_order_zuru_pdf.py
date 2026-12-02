@@ -16,7 +16,8 @@ def _key(value):
 
 
 FIELDS = ('LINE', 'SKU', 'SKU-SPEC', 'NAME', 'OUTER', 'INDIVIDUALBARCODE',
-          'DELIVERYDATE', 'PRICEUSD', 'QTYPCS', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO', 'SHIPTYPE', 'INNER')
+          'DELIVERYDATE', 'PRICEUSD', 'QTYPCS', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO', 'SHIPTYPE', 'INNER',
+          'PRICECNY', 'TOTALCNY')
 LETTERS = {field: chr(65 + i) for i, field in enumerate(FIELDS)}
 
 
@@ -42,8 +43,8 @@ class PdfSourceBook:
                 # footer/revision history. These are source text, never instructions.
                 note = re.search(r'PRODUCT\s+REQU[A-Z]+\s*(.*?)(?=Order\s+Modifiable\s+Records|Special\s+\d|Confirmed And|\Z)', fulltext, re.I | re.S)
                 self.source_notes = note.group(1).strip() if note else ''
-                contact = re.search(r'^From:\s*([^\n]+)', fulltext, re.M)
-                self.merchandiser = contact.group(1).strip() if contact else ''
+                legacy_contact = re.search(r'^From:\s*([^\n]+)', fulltext, re.M)
+                self.legacy_merchandiser = legacy_contact.group(1).strip() if legacy_contact else ''
                 self.content_identity = sha256(re.sub(r'\s+', '', fulltext).encode()).hexdigest()
                 self.revision_history = _revisions(fulltext)
                 self._rows = self._extract(pdf, texts)
@@ -63,7 +64,7 @@ class PdfSourceBook:
         table, values = candidates[0]
         # The heading ends before labelled metadata. A customer named DISPLAY
         # SALES or PALLET LOGISTICS must never change the arithmetic contract.
-        metadata_labels = {'DATE', 'ZURUINCPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'DESTINATIONCOUNTRY'}
+        metadata_labels = {'DATE', 'ZURUINCPO#', 'ZURUPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'DESTINATIONCOUNTRY', 'FROM'}
         metadata_tops = [t.bbox[1] for t in tables if t.bbox[1] < table.bbox[1]
                          and any(len(c) == 2 and _key(c[0]).rstrip(':：') in metadata_labels for c in t.extract())]
         heading_bottom = min(metadata_tops, default=table.bbox[1])
@@ -105,13 +106,16 @@ class PdfSourceBook:
                     continue
                 label = _key(cells[0]).rstrip(':：')
                 if label in metadata_labels:
+                    if label == 'ZURUPO#':
+                        label = 'ZURUINCPO#'  # canonical key; both are explicit PO labels
                     value = (cells[1] or '').replace('\n', ' ')
                     if label in metadata and metadata[label] != value:
                         raise ValueError('PDF 基本信息冲突')
                     metadata[label] = value
-        all_po = re.findall(r'ZURU\s+Inc\s+PO#\s*(\d{8,14})', '\n'.join(texts), re.I)
+        all_po = re.findall(r'ZURU\s+(?:Inc\s+)?PO#\s*[:：]?\s*(\d{8,14})(?!\d)', '\n'.join(texts), re.I)
         if len(all_po) != 1 or metadata.get('ZURUINCPO#') not in all_po:
             raise ValueError('PDF 必须只包含一张真实 ZURU PO')
+        self.merchandiser = metadata.get('FROM', '')
         rows = [(1, {'A': title}, {})]
         for n, (label, value) in enumerate(metadata.items(), 5):
             rows.append((n, {'A': label, 'B': value}, {}))

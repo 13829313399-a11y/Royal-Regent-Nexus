@@ -2028,6 +2028,9 @@ def export_unified_customer_schedule(
         workbook.calculation.calcMode = "auto"
         workbook.calculation.fullCalcOnLoad = True
         workbook.calculation.forceFullCalc = True
+        if customer_code == 'zuru':
+            from .customer_order_zuru import write_cny_prices
+            write_cny_prices(workbook, preview['rows'])
         output = BytesIO()
         workbook.save(output)
     finally:

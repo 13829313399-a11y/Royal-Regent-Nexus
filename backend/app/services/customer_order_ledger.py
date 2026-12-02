@@ -385,6 +385,19 @@ def _apply_jakks_cancellation(db, row, factory, customer, actor, sources, peers,
     return line, ''
 
 
+def _same_zuru_contact_representation(db, key, row, line, sources):
+    """Same original PDF, corrected physical cell; do not duplicate or amend an old order."""
+    if (key != 'merchandiser' or line.customer_code != 'zuru'
+            or not isinstance(row.get('_zuru_legacy_merchandiser'), str)
+            or row.get('merchandiser') != row.get('_zuru_source_merchandiser')
+            or row['_zuru_legacy_merchandiser'] != line.data.get('merchandiser')):
+        return False
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    return any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_zuru_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources)
+
+
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
                    actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
                    authorize_dispatch=None, sync_buzzbee=False) -> dict:
@@ -506,6 +519,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 and not (customer == 'edu' and _same_edu_import_representation(key, data, line))
                 and not _same_360_shipping_item_representation(key, data, line)
                 and not _same_jakks_source_metadata(key, data, line)
+                and not _same_zuru_contact_representation(db, key, row, line, sources)
                 and data.get(key) != line.data.get(key)]
             if line.quantity != qty or changed_fields:
                 # An advisory must not become an unrequested amendment. Keep a
@@ -605,9 +619,12 @@ def amend(db: Session, line: Line, body, actor: str, *, authorize_dispatch=None)
     previous_version = line.version
     notices = []
     if qty != line.quantity:
-        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount", "total_amount", "total_cartons"):
+        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount_cny", "amount", "total_amount", "total_cartons"):
             if key in data:
                 data[key] = ""
+        if line.customer_code == "zuru" and "amount_cny" in data:
+            from .customer_order_zuru import refresh_cny_notice
+            refresh_cny_notice(data)
         if line.factory_id == "huaxing" and line.customer_code == "shushupapa":
             price = data.get("unit_price_usd")
             price_text = "" if price is None else str(price).strip()

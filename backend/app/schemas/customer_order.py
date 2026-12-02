@@ -61,6 +61,8 @@ class CustomerOrderLineOut(BaseModel):
     amount_hkd: str
     unit_price_usd: str = ""
     amount_usd: str = ""
+    unit_price_cny: str = ""
+    amount_cny: str = ""
     packaging: str
     line_q: str
     customer_q: str
@@ -73,10 +75,10 @@ class CustomerOrderLineOut(BaseModel):
     issues: list[CustomerOrderIssueOut]
     ai_candidates: list[dict] = []
 
-    @field_validator('unit_price_usd', 'amount_usd', mode='before')
+    @field_validator('unit_price_usd', 'amount_usd', 'unit_price_cny', 'amount_cny', mode='before')
     @classmethod
-    def normalize_optional_usd(cls, value):
-        # Other customer parsers may already expose numeric or absent USD facts.
+    def normalize_optional_price(cls, value):
+        # Other customer parsers may already expose numeric or absent price facts.
         return '' if value is None else str(value)
 
 
