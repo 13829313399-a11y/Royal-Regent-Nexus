@@ -12,6 +12,15 @@ export function cuttingQueryDay(value: unknown) {
   const day = scalar(value)
   return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0,10) === day ? day : undefined
 }
+export function readInventoryOrderView(query?: LocationQuery) {
+  if (!query || query.factory !== CUTTING_FACTORY || query.view !== 'orders') return
+  const material = scalar(query.material)
+  if (query.material !== undefined && !/^[0-9a-f]{64}$/.test(material)) return
+  return { material: material || undefined, day: cuttingQueryDay(query.day) }
+}
+export function cuttingInventoryDestination(view?: 'orders', day?: string, material?: string) {
+  return { path: `${CUTTING_BASE}/materials`, query: { factory: CUTTING_FACTORY, view, day, material } }
+}
 export interface TaskFilters { day: string; q: string; execution: string; scope: string }
 export function reportingTaskFilters(query: LocationQuery, defaultDay: string): TaskFilters {
   const keyword = scalar(query.task_q)

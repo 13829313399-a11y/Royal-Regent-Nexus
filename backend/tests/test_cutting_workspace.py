@@ -11,6 +11,7 @@ from test_cutting_settlement import fees, price as fee_price, save as fee_save, 
 from test_cutting_payments import paid_setup, save as payment_save, decision as payment_decision, reviewer
 from app.models.cutting_material_usage import CuttingMaterialEvent
 from app.models.warehouse_operations import WarehouseOperation
+from app.services.cutting_workspace import material_order_requests, order_balances, stock_inventory
 
 
 def get(p, path, **params):
@@ -83,9 +84,87 @@ def test_inventory_preserves_signed_balance_and_has_no_costs(custody):
     grouped=get(p,'inventory',view='orders')
     assert grouped['total']==1 and grouped['data'][0]['issue_count']==1
     assert grouped['units']==value['units']
+    stock=get(p,'inventory',view='stock',q='fab-01',day='2026-10-10')
+    assert stock['total']==1
+    material=stock['data'][0]
+    assert (material['code'],material['unit'],material['internal_quantity'],material['outsourced_quantity'],material['total_quantity'])==('FAB-01','米','1.5','0','1.5')
+    detail=get(p,'inventory',view='orders',day=stock['day'],material=material['key'])
+    assert detail['material']['code']=='FAB-01' and detail['total']==1
+    assert detail['data'][0]['remaining_quantity']==material['total_quantity']
+    assert detail['data'][0]['requests'][0]['issues'][0]['id']==p.issue_id
+    orders=get(p,'inventory',view='order-balances',day=stock['day'],material=material['key'])
+    assert (orders['total'],orders['page_size'],orders['total_quantity'])==(1,20,'1.5')
+    order=orders['data'][0]
+    assert (order['line_id'],order['received_quantity'],order['remaining_quantity'],order['remaining_percent'])==('line-1','4','1.5','37.5')
+    params=dict(view='orders',day=stock['day'],material=material['key'])
+    assert get(p,'inventory',**params,line_id=order['line_id'])==detail
+    assert get(p,'inventory',**params,line_id='missing-order')['total']==0
+    assert get(p,'inventory',view='orders',day=stock['day'],material='0'*64)['total']==0
+    assert get(p,'inventory',view='stock',q='missing-material')['total']==0
     with Session(p.engine) as db:
         assert before==(db.scalar(select(func.count()).select_from(WarehouseOperation)),
                         db.scalar(select(func.count()).select_from(CuttingMaterialEvent)))
+
+
+def test_stock_projects_both_locations_separately_before_pagination():
+    from decimal import Decimal
+
+    identities = []
+    entries, issue_index, docs = {}, {}, {}
+    for line, execution, unit, spec, signed, issued in [
+            ('one', 'internal', '米', 'A', '6', '9'), ('two', 'outsourced', '米', 'A', '8', '9'),
+            ('three', 'internal', '公斤', 'A', '2', '2'), ('four', 'outsourced', '米', 'B', '4', '4')]:
+        order = 'one' if line == 'two' else line
+        if line != 'two':
+            identities.append(dict(line_id=order, order_no='PO-'+order, item_no='PRODUCT', customer='客户'))
+        request_id, issue_id = 'request-'+line, 'issue-'+line
+        frozen = dict(line_id=order, execution=execution, resource_name='合成外发' if execution == 'outsourced' else '裁床',
+                      warehouse_material=dict(id='same-material', revision=1, spec=spec, color='蓝'))
+        entries[request_id] = dict(kind='REQUEST', id=request_id, business_date='2026-10-10',
+                                   data=dict(cutting_request=frozen, item_code='FAB-01', item_name='蓝布', unit=unit))
+        issue = dict(kind='ISSUE', id=issue_id, business_date='2026-10-10', data=dict(original_id=request_id, quantity=issued))
+        entries[issue_id] = issue
+        issue_index.setdefault(order, []).append(issue)
+        entries['sign-'+line] = dict(kind='CUTTING_RECEIPT', id='sign-'+line, business_date='2026-10-10', sequence=1,
+                                    data=dict(original_id=issue_id, quantity=signed))
+    entries['return-one'] = dict(kind='RETURN', id='return-one', business_date='2026-10-10', sequence=2,
+                                 data=dict(original_id='issue-one', quantity='0.6'))
+    docs['used-two'] = dict(posted=dict(data=dict(entry=dict(issue_id='issue-two', day='2026-10-10',
+                                                            consumed_quantity='1.25', loss_quantity='0.25'))))
+    snapshot = dict(projection=(entries, [], docs, {}, {}), issues=issue_index)
+    result = stock_inventory(identities, snapshot, '2026-10-10', '蓝布', 1)
+    assert result['total'] == 3
+    rows = {(row['unit'], row['spec']): row for row in result['data']}
+    meter = rows['米', 'A']
+    assert [Decimal(meter[key]) for key in ('internal_quantity', 'outsourced_quantity', 'total_quantity')] == [Decimal('5.4'), Decimal('6.5'), Decimal('11.9')]
+    assert rows['公斤', 'A']['total_quantity'] == '2'
+    assert rows['米', 'B']['outsourced_quantity'] == '4'
+    assert len({row['key'] for row in result['data']}) == 3
+    assert stock_inventory(identities, snapshot, '2026-10-10', 'fab-01', 2)['data'] == []
+    assert stock_inventory(identities, snapshot, '2026-10-09', '', 1)['total'] == 0
+
+    for index in range(21):
+        line = f'pending-{index:02}'
+        identities.append(dict(line_id=line, order_no='PO-'+line, item_no='PRODUCT', customer='客户'))
+        identifier = 'request-'+line
+        data = entries['request-one']['data']
+        entries[identifier] = dict(entries['request-one'], id=identifier,
+                                   data=dict(data, cutting_request=dict(data['cutting_request'], line_id=line)))
+    day = '2026-10-10'
+    requests, material = material_order_requests(identities, snapshot, day, meter['key'], '', '', None)
+    first = order_balances(identities, snapshot, requests, material, day, 1)
+    after = order_balances(identities, snapshot, requests, material, day, 2)
+    assert first['total'] == after['total'] == 22
+    assert len(first['data']) == 20 and len(after['data']) == 2
+    assert first['total_quantity'] == after['total_quantity'] == meter['total_quantity']
+    order = first['data'][0]
+    assert order['line_id'] == 'one' and len(order['locations']) == 2
+    assert tuple(Decimal(order[key]) for key in ('remaining_quantity', 'received_quantity', 'remaining_percent')) == (
+        Decimal('11.9'), Decimal('14'), Decimal('85'))
+    assert after['data'][0]['remaining_percent'] is None
+    filtered, material = material_order_requests(identities, snapshot, day, meter['key'], '合成外发', 'outsourced', None)
+    external = order_balances(identities, snapshot, filtered, material, day, 1)
+    assert external['total'] == 1 and Decimal(external['total_quantity']) == Decimal('6.5')
 
 
 def test_activity_factory_cost_permissions_and_linked_warehouse(custody):

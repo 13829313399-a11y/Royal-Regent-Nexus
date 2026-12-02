@@ -5,7 +5,7 @@ over immutable original fabric receipts; transfer/return lots retain their linea
 """
 import copy
 import json
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from uuid import uuid4, uuid5
 from fastapi import HTTPException
 from sqlalchemy import inspect, select
@@ -459,51 +459,72 @@ def warehouse_return_limits(db, entries, day, issue_id=None):
         return {}
     if day > business_now().date():
         raise HTTPException(422, '实际业务日期不能晚于今天')
-    date = day.isoformat()
+    from app.services import cutting_usage
+    history = []
+    if inspect(db.connection()).has_table(cutting_usage.TABLE.name):
+        cutting_usage.ensure_schema(db)
+        history = cutting_usage.events(db)
+    positions = cutting_return_positions(issues, entries, cutting_usage.documents(history), history, day.isoformat())
+    return {key: {'day': day.isoformat(), 'quantity': text(row['returnable']), 'reason': row['reason']}
+            for key, row in positions.items()}
+
+
+def cutting_return_positions(issues, entries, docs, history, day):
+    """Use the same effective facts and future dependencies for both read views."""
+    with localcontext() as precision:
+        precision.prec = 60
+        return _cutting_return_positions(issues, entries, docs, history, day)
+
+
+def _cutting_return_positions(issues, entries, docs, history, day):
     ledger = {key: [] for key in issues}
     for row in entries.values():
         key = row['data'].get('original_id')
         if key in ledger and row['kind'] in {'CUTTING_RECEIPT', 'RETURN'} and not row.get('reversed'):
             ledger[key].append(row)
-    usage = {key: Decimal(0) for key in issues}
-    later_usage = set()
-    from app.services import cutting_usage
-    if inspect(db.connection()).has_table(cutting_usage.TABLE.name):
-        cutting_usage.ensure_schema(db)
-        history = cutting_usage.events(db)
-        for document in cutting_usage.documents(history).values():
-            if event := document['posted']:
-                entry = event['data']['entry']
-                key = entry['issue_id']
-                if key in issues:
-                    if entry['day'] > date:
-                        later_usage.add(key)
-                    else:
-                        usage[key] += decimal(entry['consumed_quantity']) + decimal(entry['loss_quantity'])
-        later_usage.update(event['data']['context']['issue_id'] for event in history
-                           if event['action'] == 'void' and event['data']['entry']['day'] > date)
+    usage = {key: [Decimal(0), Decimal(0)] for key in issues}
+    later_usage = {event['data']['context']['issue_id'] for event in history
+                   if event['action'] == 'void' and event['data']['entry']['day'] > day}
+    for document in docs.values():
+        if event := document['posted']:
+            entry = event['data']['entry']
+            key = entry['issue_id']
+            if key in issues:
+                if entry['day'] > day:
+                    later_usage.add(key)
+                else:
+                    usage[key][0] += decimal(entry['consumed_quantity'])
+                    usage[key][1] += decimal(entry['loss_quantity'])
     result = {}
     for key, issue in issues.items():
-        balance = -usage[key]
+        consumed, loss = usage[key]
+        received = returned = Decimal(0)
         future = []
+        receipts = []
         for row in sorted(ledger[key], key=lambda item: (item['business_date'], item['sequence'])):
-            quantity = decimal(row['data']['quantity']) * (1 if row['kind'] == 'CUTTING_RECEIPT' else -1)
-            if row['business_date'] <= date:
-                balance += quantity
+            quantity = decimal(row['data']['quantity'])
+            incoming = row['kind'] == 'CUTTING_RECEIPT'
+            if row['business_date'] > day:
+                future.append(quantity if incoming else -quantity)
+            elif incoming:
+                received += quantity
+                receipts.append(row)
             else:
-                future.append(quantity)
-        limit = balance
+                returned += quantity
+        remaining = balance = received - returned - consumed - loss
+        limit = remaining
         for quantity in future:
             balance += quantity
             limit = min(limit, balance)
         reason = ''
-        if date < issue['business_date']:
+        if day < issue['business_date']:
             reason = '退料日期不能早于原发料日期。'
         elif key in later_usage:
             reason = '该日期之后有耗用或撤销记录，请核对退料日期及后续盘余依据。'
         elif limit <= 0:
             reason = '截至所选业务日期，扣除退仓、正常耗用和损耗后，没有可退的已签收余料。'
-        result[key] = {'day': date, 'quantity': text(Decimal(0) if reason else limit), 'reason': reason}
+        result[key] = dict(received=received, returned=returned, consumed=consumed, loss=loss, remaining=remaining,
+                           returnable=Decimal(0) if reason else limit, reason=reason, receipts=receipts)
     return result
 
 

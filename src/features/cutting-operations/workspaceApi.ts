@@ -12,7 +12,26 @@ export interface TaskView extends Page<TaskRow> {
   day:string;stats:{tasks:number;reported:number;unreported:number;planned:number;completed:number;handed:number;abnormal:number;unplanned_facts:number;order_changes?:number}
 }
 export interface PlanningView extends Page<CuttingOrder> { stats:{total:number;scheduled:number;unscheduled:number;partial:number;review:number} }
-export interface InventoryView extends Page<UsageIssue & Identity & {unsigned_quantity:string;issue_count?:number}> {units:Record<string,Record<string,string>>}
+export interface InventoryDocument {id:string;day:string;quantity:string}
+export interface InventoryBatch extends InventoryDocument {
+  batch_id:string;lot:string;roll_no:string;location:string;received_quantity:string
+  returnable_quantity:string;return_reason:string;receipts:InventoryDocument[]
+}
+export interface InventoryRequest extends InventoryDocument {issues:InventoryBatch[]}
+export interface InventoryRow extends UsageIssue, Identity {
+  unsigned_quantity:string;issue_count?:number;requested_quantity?:string;returnable_quantity?:string;requests?:InventoryRequest[]
+}
+export interface InventoryMaterial {key:string;code:string;name:string;spec:string;color:string;unit:string}
+export interface InventoryView extends Page<InventoryRow> {units:Record<string,Record<string,string>>;day?:string;material?:InventoryMaterial|null}
+export interface StockInventoryRow extends InventoryMaterial {internal_quantity:string;outsourced_quantity:string;total_quantity:string}
+export interface StockInventoryView extends Page<StockInventoryRow> {day:string}
+export interface InventoryOrderBalance extends Identity {
+  received_quantity:string;remaining_quantity:string;remaining_percent:string|null
+  locations:Array<{execution:'internal'|'outsourced';name:string}>
+}
+export interface InventoryOrderBalances extends Page<InventoryOrderBalance> {
+  day:string;material:InventoryMaterial|null;internal_quantity:string;outsourced_quantity:string;total_quantity:string
+}
 export interface CostRow extends Identity {normal:Record<string,string>;loss:Record<string,string>;completed:Record<string,string|null>;wip:Record<string,string|null>;pending_pricing:number;allocation_pending:number}
 export interface CostView extends Page<CostRow> {currencies:Record<string,{normal:string;loss:string;completed:string|null;wip:string|null}>;pending_pricing:number}
 export type FinancialDomain='period'|'settlement'|'payment'
@@ -24,6 +43,8 @@ export const workspaceApi={
   planning:(params:Record<string,unknown>)=>get<PlanningView>('planning',params),
   tasks:(params:Record<string,unknown>)=>get<TaskView>('tasks',params),
   inventory:(params:Record<string,unknown>)=>get<InventoryView>('inventory',params),
+  stockInventory:(params:Record<string,unknown>)=>get<StockInventoryView>('inventory',{...params,view:'stock'}),
+  orderStockBalances:(params:Record<string,unknown>)=>get<InventoryOrderBalances>('inventory',{...params,view:'order-balances'}),
   costs:(params:Record<string,unknown>)=>get<CostView>('costs',params),
   activity:(params:Record<string,unknown>)=>get<Page<ActivityRow>>('activity',params),
   masters:()=>get<{bom:number;draft:number;material:number;resource:number}>('masters'),
