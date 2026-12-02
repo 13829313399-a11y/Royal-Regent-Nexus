@@ -10,6 +10,9 @@ import { newPasswordErrors, focusFirstError, type FieldErrors } from '@/lib/auth
 import { formatBusinessDateTime } from '@/lib/dateTime'
 import { useAuthStore } from '@/stores/auth'
 import { announceSessionBoundary } from '@/lib/authenticationGeneration'
+import { useLoginUsernameOnReturn } from '@/lib/authAccountPreference'
+const recoveredUsername = ref('')
+useLoginUsernameOnReturn(() => recoveredUsername.value)
 const { claim, refreshing, refreshError, refresh } = usePasswordResetClaim()
 const auth = useAuthStore()
 const newPassword = ref(''), confirmPassword = ref(''), submitting = ref(false), completed = ref(false), message = ref(''), errors = ref<FieldErrors>({})
@@ -25,6 +28,7 @@ async function submit() {
     const result = await authApi.completePasswordResetClaim({ new_password: newPassword.value, confirm_password: confirmPassword.value })
     if (disposed) return
     newPassword.value = ''; confirmPassword.value = ''; completed.value = true; message.value = result.message
+    recoveredUsername.value = result.username
     auth.clearSession(); announceSessionBoundary()
     await nextTick(); document.querySelector<HTMLElement>('h1')?.focus()
   } catch (error) {
@@ -53,6 +57,7 @@ onBeforeUnmount(() => { disposed = true; newPassword.value = ''; confirmPassword
       </form>
       <button class="ng-text-link" type="button" :disabled="refreshing || submitting" @click="refresh">{{ refreshing ? '正在刷新' : '刷新申请状态' }}</button>
     </template>
+    <p v-if="completed && recoveredUsername" class="auth-status">你的登录账号：<strong class="break-all">{{ recoveredUsername }}</strong></p>
     <RouterLink :class="completed ? 'ng-primary' : 'ng-text-link auth-restart'" :to="{ name: 'login', query: completed ? { logged_out: '1' } : {} }">返回登录</RouterLink>
   </div>
 </template>

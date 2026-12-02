@@ -62,7 +62,9 @@ describe('LoginView password reset request', () => {
     await passwordHelpButton!.trigger('click')
     await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
-    await dialog.get('input[autocomplete="username"]').setValue('admin')
+    const accountInput = dialog.get('#recovery-username')
+    expect(dialog.get('label[for="recovery-username"]').text()).toBe('企业账号（忘记可不填）')
+    expect(accountInput.attributes('required')).toBeUndefined()
     await dialog.get('input[autocomplete="name"]').setValue('系统管理员')
 
     await dialog.get('form').trigger('submit')
@@ -81,7 +83,7 @@ describe('LoginView password reset request', () => {
     await flushPromises()
 
     expect(authMocks.requestPasswordReset).toHaveBeenCalledWith({
-      username: 'admin',
+      username: '',
       display_name: '系统管理员',
       contact: '13800000000',
       note: '',

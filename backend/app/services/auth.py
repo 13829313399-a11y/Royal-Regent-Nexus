@@ -780,6 +780,13 @@ def latest_issued_password_reset_request(
     )
 
 
+def password_reset_notification_payload(reset_request: AuthPasswordResetRequest) -> str:
+    return json.dumps({
+        "password_reset_request_id": reset_request.id,
+        "matched_user_id": reset_request.user_id or "",
+    }, ensure_ascii=False)
+
+
 def mark_password_reset_notification_handled(
     db: Session,
     reset_request: AuthPasswordResetRequest,
@@ -790,6 +797,7 @@ def mark_password_reset_notification_handled(
     notification = db.get(SystemNotification, reset_request.notification_id)
     if notification is None:
         return
+    notification.payload_json = password_reset_notification_payload(reset_request)
     notification.status = "handled"
     if not notification.read_at:
         notification.read_at = handled_at
@@ -2402,18 +2410,15 @@ def submit_password_reset_request(
     contact = payload.contact.strip()
     note = payload.note.strip()
 
-    if not username:
-        raise HTTPException(status_code=400, detail="请输入需要重置密码的账号")
     if not display_name:
         raise HTTPException(status_code=400, detail="请输入姓名")
     if not contact:
         raise HTTPException(status_code=400, detail="请填写联系电话或邮箱")
 
     now = now_text()
-    matched_user = db.scalar(select(AuthUser).where(AuthUser.username == username))
+    matched_user = db.scalar(select(AuthUser).where(AuthUser.username == username)) if username else None
     # Exact matching is the login contract. No SQL lower/Python casefold guess
     # may silently attach a recovery request to another historical account.
-    normalized_username = matched_user.username if matched_user else username
     request_ip = request_ip_address(request)
     cutoff = (datetime.now() - timedelta(minutes=PASSWORD_RESET_RATE_WINDOW_MINUTES)).strftime(
         "%Y-%m-%d %H:%M:%S"
@@ -2428,7 +2433,7 @@ def submit_password_reset_request(
         add_auth_audit(
             db,
             "password_reset_rate_limited",
-            username=normalized_username,
+            username=username,
             user_id=matched_user.id if matched_user else "",
             detail="密码重置公开申请触发 IP 限流",
             request=request,
@@ -2462,7 +2467,7 @@ def submit_password_reset_request(
     reset_request = AuthPasswordResetRequest(
         id=f"password-reset-{secrets.token_hex(12)}",
         user_id=matched_user.id if matched_user else None,
-        username=normalized_username,
+        username=username,
         display_name=display_name,
         contact=contact,
         note=note,
@@ -2481,11 +2486,6 @@ def submit_password_reset_request(
     db.flush()
 
     notification_id = f"system-notification-{secrets.token_hex(12)}"
-    payload_json = {
-        "password_reset_request_id": reset_request.id,
-        "matched_user_id": matched_user.id if matched_user else "",
-    }
-
     notification = SystemNotification(
         id=notification_id,
         target_permission="system:user_manage",
@@ -2494,7 +2494,7 @@ def submit_password_reset_request(
         type="password_reset",
         title="密码重置待处理",
         message="收到新的密码重置申请，请进入账号管理页核验申请资料。",
-        payload_json=json.dumps(payload_json, ensure_ascii=False),
+        payload_json=password_reset_notification_payload(reset_request),
         status="unread",
         created_at=now,
     )
@@ -2507,7 +2507,7 @@ def submit_password_reset_request(
     add_auth_audit(
         db,
         "password_reset_requested",
-        username=normalized_username,
+        username=username,
         user_id=matched_user.id if matched_user else "",
         detail=f"密码重置申请已提交：{reset_request.id}",
         request=request,
@@ -2769,6 +2769,7 @@ def complete_password_reset_claim(
     db.commit()
     return PasswordResetClaimCompleteResponse(
         status="completed",
+        username=user.username,
         message="密码已成功重置，请使用新密码登录",
     )
 

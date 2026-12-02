@@ -42,7 +42,7 @@ class RegisterResponse(BaseModel):
 
 
 class PasswordResetRequest(BaseModel):
-    username: str = Field(max_length=64)
+    username: str = Field(default="", max_length=64)
     display_name: str = Field(max_length=128)
     contact: str = Field(max_length=128)
     note: str = Field(default="", max_length=500)
@@ -79,6 +79,7 @@ class PasswordResetClaimCompleteRequest(BaseModel):
 
 class PasswordResetClaimCompleteResponse(BaseModel):
     status: Literal["completed"]
+    username: str
     message: str
 
 
