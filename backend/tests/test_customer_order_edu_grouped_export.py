@@ -225,13 +225,13 @@ def test_insertion_shifts_formulas_local_global_names_validation_cf_and_print_ra
     assert item.freeze_panes=='A8' and '$AE$31' in str(item.print_area)
 
 
-def test_batch_duplicates_only_create_one_po_row_and_one_deduction():
+def test_batch_duplicates_reuse_existing_budget_and_only_deduct_once():
     wb=template(); reserve(wb,6)
     first=order(edu_reservation_row='6')
     report=exporter.export_rows(wb,[first,dict(first,id='same',reference_no='EDUHX00999')])
     assert report['written']==1 and report['skipped_existing']==1
     assert wb['ITEM表']['K7'].value=='=3000-300-300'
-    assert wb['PO订单'].max_row==2
+    assert 'PO订单' not in wb.sheetnames
 
 
 def test_existing_drawings_move_once_with_two_cell_size_preserved():

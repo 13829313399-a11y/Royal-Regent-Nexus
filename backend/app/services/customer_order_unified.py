@@ -1483,11 +1483,11 @@ def create_unified_customer_preview(
             warnings[0] = '银辉三表按实际表头写入，兼容接单表没有订单类型、ITEM增加放版及抽版日期的排期；两项手填日期保留。'
             warnings[1] = '新单在各表首个合计、取消或已走货边界前追加；数量、价格和日期关联实际列，源排期不会被覆盖。'
         if customer_code == 'edu':
-            warnings[0] = 'EDU ITEM按完整货号归组到本次对应绿色备料行上方；接单表和正单评审表按导入顺序连续追加到活动区末尾，新单统一蓝字，货号完整显示。'
+            warnings[0] = 'EDU ITEM新单插在对应绿色备料行上方；接单表和正单评审表按导入顺序连续追加到活动区末尾，新单统一蓝字，货号完整显示。'
             warnings[2] = 'EDU 按客户完整合同/PO＋完整货号查重；同货号可手填相同生产单号，不合并不同订单，源排期不会被覆盖。'
             warnings.extend([
-                'EDU默认续编EDUHX，可手动更正；重复单保留原编号，不再次写入或扣备料。货期遇周末提前到周五，验货期提前一周，空白日期保持空白。',
-                '绿色行是备料：优先匹配扣数PO，否则扣同货号最后一条绿色行；余额可为负数。浅绿色为公式，浅黄色为人工填写区。',
+                '已有同PO备料时沿用原EDUHX编号并续编子号，未匹配时续编新编号；重复单不再次写入或扣料。货期遇周末提前到周五，验货期提前一周，空白日期保持空白。',
+                '绿色行是备料：按纯PO号和货号匹配有余额的原备料；匹配不唯一或余额无法读取时提示核对，不扣最后一行。MK050-C301允许同PO下按该系列归组，其他颜色尾码保持独立。',
             ])
     if cancel_only:
         warnings[:3] = [
@@ -1496,7 +1496,7 @@ def create_unified_customer_preview(
             '下载的是更新后的排期副本，上传的原文件保持不变。',
         ]
     preview = {
-        "preview_schema_version": PREVIEW_SCHEMA_VERSION + ('-huadeng-source-price-v1' if factory_id == 'huadeng' else '') + ('-casdon-original-sku-v1' if (factory_id, customer_code) == ('huadeng', 'casdon') else '') + ('-yinhui-layout-v1' if factory_id == 'huaxing' and customer_code == 'yinhui' else '-edu-reservation-reference-v3' if factory_id == 'huaxing' and customer_code == 'edu' else '-caixing-mix-price-v1' if factory_id == 'huaxing' and customer_code == 'caixing' else '-jakks-cancel-original-v3' if factory_id == 'huadeng' and customer_code == 'jakks' else ''),
+        "preview_schema_version": PREVIEW_SCHEMA_VERSION + ('-huadeng-source-price-v1' if factory_id == 'huadeng' else '') + ('-casdon-original-sku-v1' if (factory_id, customer_code) == ('huadeng', 'casdon') else '') + ('-yinhui-layout-v1' if factory_id == 'huaxing' and customer_code == 'yinhui' else '-edu-existing-po-reservation-v4' if factory_id == 'huaxing' and customer_code == 'edu' else '-caixing-mix-price-v1' if factory_id == 'huaxing' and customer_code == 'caixing' else '-jakks-cancel-original-v3' if factory_id == 'huadeng' and customer_code == 'jakks' else ''),
         "customer_code": customer_code,
         "factory_id": factory_id,
         "po_file_name": file_names[0] if len(file_names) == 1 else f"{len(file_names)}个文件",

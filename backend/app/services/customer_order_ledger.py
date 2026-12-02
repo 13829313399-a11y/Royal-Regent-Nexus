@@ -54,8 +54,11 @@ def digest(value) -> str:
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _edu_identity_key(row: dict, product: str) -> str | None:
+def _edu_identity_key(row: dict, product: str, *, legacy_po: bool = False) -> str | None:
+    from app.services.huaxing_order_legacy.edu_schedule import normalize_edu_po
     contract, po = (str(row.get(key) or "").strip().casefold() for key in ("contract_no", "po_no"))
+    if not legacy_po:
+        po = normalize_edu_po(po).casefold()
     return digest(["edu-po", contract, po, product]) if contract or po else None
 
 
@@ -87,13 +90,14 @@ def resolve_existing_line(db: Session, factory: str, customer: str, row: dict,
         raise HTTPException(409, "EDU 订单身份归属异常，请先核对当前厂区台账")
 
     product = normalize_edu_item(row.get("product_no")).casefold()
-    # Only the evidenced short EDU layout can have a legacy four-digit identity.
-    if normalize_edu_item(product + "0000").casefold() != product:
-        return direct
+    # Every full SKU can own an old annotated-PO identity. Only the evidenced
+    # short layout may also match legacy four-digit product representations.
+    has_legacy_tail = normalize_edu_item(product + "0000").casefold() == product
     stored_product = func.lower(func.trim(Line.product_no))
+    product_scope = or_(stored_product == product, stored_product.like(product + "____")) if has_legacy_tail else stored_product == product
     scoped = {line.id: line for line in db.scalars(select(Line).where(
         Line.factory_id == factory, Line.customer_code == customer,
-        or_(stored_product == product, stored_product.like(product + "____"))))
+        product_scope))
         if normalize_edu_item(line.product_no).casefold() == product}
     candidates = {}
     if scoped:
@@ -111,7 +115,8 @@ def resolve_existing_line(db: Session, factory: str, customer: str, row: dict,
             # resolves previous contract/PO aliases retained by explicit reconciliation.
             complete = full_edu_item(old_product, data.get('source_product_no')).casefold()
             exact = _edu_identity_key(data, complete)
-            proven = raw in owned[line_id] or normalized in owned[line_id] or exact in owned[line_id]
+            legacy = {_edu_identity_key(data, p, legacy_po=True) for p in (old_product, normalize_edu_item(old_product).casefold(), complete)}
+            proven = bool(({raw, normalized, exact} | legacy) & owned[line_id])
             if proven and complete != product:
                 complete_identities[line_id].add(complete)
             if exact == identity and proven:
@@ -138,6 +143,9 @@ def resolve_existing_line(db: Session, factory: str, customer: str, row: dict,
 
 
 def _same_edu_import_representation(key: str, data: dict, line: Line) -> bool:
+    if key == 'po_no':
+        from app.services.huaxing_order_legacy.edu_schedule import normalize_edu_po
+        return normalize_edu_po(data.get(key)).casefold() == normalize_edu_po(line.data.get(key)).casefold()
     if key == "edu_reservation_row":
         return True  # An uploaded workbook coordinate is not a persisted order fact.
     if key in {"source_order_date", "source_ship_date"} and not line.data.get(key):
