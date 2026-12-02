@@ -26,6 +26,8 @@
 
 按本厂订单来源、BOM 执行版本和已发布任务领料。`POST /api/cutting-operations/orders/{line_id}/materials/{action}` 接受 request、receive、void、close、reuse，所属路由、授权和幂等身份见源码。仓库分批实发后裁床签收，工资、月结、委外对账和付款另有锁定与纠错流程。
 
+库存台账默认以物料卡片跨订单按仓库物料、编码、规格、颜色和单位汇总账面余料，分别展示本厂现场、外发在外及合计。原实发按有效签收减退仓、正常耗用及损耗计算余额。从卡片进入所选物料的订单库存明细时保留确切物料和截至业务日期。明细按订单来源行归并、按余料降序每页 20 笔，余额、已签收量和余料比例按同一筛选口径计算。无有效签收显示未签收。单据与原批次按当前筛选和订单单独读取。订单领用汇总按同一日期取最新有效申请、实发、签收及退耗凭据，尚未实发的申请也纳入。汇总保留原任务／执行资源／BOM 和仓库物料版本，按单位分别汇总。可退量按布料仓同一条原实发的退料额度逐笔计算，保留后续盘余依赖限制，并可点开申请、实发批次、分批签收及可退依据。
+
 P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang-c-cutting-independent-acceptance.md)和后续各期实录。正式切换仍依赖真实订单、岗位和凭单的闭环记录。
 
 [huakang-c-cutting-module-plan.md](../business/huakang-c-cutting-module-plan.md) · [cutting_operations.py](../../backend/app/api/cutting_operations.py) · [test_cutting_materials.py](../../backend/tests/test_cutting_materials.py)
