@@ -275,6 +275,14 @@ def map_record(row, record, customer_code):
                    _seasons_explicit_qf=bool(record.get('_explicit_qf')),
                    _seasons_source_difference=bool(record.get('_advisory_source_difference')),
                    product_name_en=get('english_name'))
+        row['_seasons_source_sha256'] = get('_source_sha256')
+        row['_seasons_legacy_fields'] = dict(record.get('_legacy_product_fields') or {})
+        row['_seasons_legacy_fields']['product_name_zh'] = row['_seasons_legacy_fields'].get('product_name_en', '')
+        row['_seasons_source_fields'] = {key: row.get(key) for key in row['_seasons_legacy_fields']}
+        if get('document_type') == 'QF预备单':
+            for key in ('reference_no', 'po_no', 'production_no'):
+                row['_seasons_legacy_fields'][key] = get('_legacy_oqf_no')
+                row['_seasons_source_fields'][key] = row.get(key)
         if record.get('unit_price') is None:
             row.update(unit_price_hkd='', amount_hkd='')
     elif customer_code in {'maxx', 'shushupapa', 'barter'}:

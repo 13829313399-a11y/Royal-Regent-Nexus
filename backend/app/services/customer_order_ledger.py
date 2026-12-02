@@ -398,6 +398,23 @@ def _same_zuru_contact_representation(db, key, row, line, sources):
                and db.get(LineSource, (line.id, source.id)) is not None for source in sources)
 
 
+def _seasons_parser_replay_fields(db, row, line, sources):
+    """Prove an old display extraction from the same linked original, not a revision."""
+    if line.factory_id not in {'huaxing', 'huakang-d'} or line.customer_code != 'seasons':
+        return set()
+    legacy, current = row.get('_seasons_legacy_fields'), row.get('_seasons_source_fields')
+    if not isinstance(legacy, dict) or not isinstance(current, dict):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_seasons_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources):
+        return set()
+    return {key for key in ('product_name_en', 'product_name_zh', 'packaging', 'standard', 'reference_no', 'po_no', 'production_no')
+            if key in legacy and key in current and row.get(key) == current[key]
+            and line.data.get(key) == legacy[key]}
+
+
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
                    actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
                    authorize_dispatch=None, sync_buzzbee=False) -> dict:
@@ -431,6 +448,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         sources.append(source)
     created = 0
     cancellation_warnings = []
+    parser_replay_warnings = []
     cancellation_rows = [r for r in details if factory == "huadeng" and customer == "jakks" and r.get("document_kind") == "cancellation"]
     lines = []
     seen = set()
@@ -486,6 +504,17 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
             alias = db.get(Identity, (factory, customer, identity))
             line = db.get(Line, alias.line_id) if alias else None
+        if line is None and not reconcile_line and factory in {'huaxing', 'huakang-d'} and customer == 'seasons':
+            legacy_fields = row.get('_seasons_legacy_fields') or {}
+            if legacy_fields.get('reference_no') and legacy_fields['reference_no'] != row.get('reference_no'):
+                legacy_row = {**row, **legacy_fields}
+                previous = resolve_existing_line(db, factory, customer, legacy_row)
+                if previous:
+                    proven = _seasons_parser_replay_fields(db, row, previous, sources)
+                    if previous.quantity == qty and all(key in IMPORT_METADATA_FIELDS or key in proven
+                            or value == previous.data.get(key) for key, value in data.items()):
+                        line = previous
+        replay_fields = _seasons_parser_replay_fields(db, row, line, sources) if line and not reconcile_line else set()
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
         if transition == 'upgrade':
             lock_line(db, line, line.revision)
@@ -520,6 +549,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 and not _same_360_shipping_item_representation(key, data, line)
                 and not _same_jakks_source_metadata(key, data, line)
                 and not _same_zuru_contact_representation(db, key, row, line, sources)
+                and key not in replay_fields
                 and data.get(key) != line.data.get(key)]
             if line.quantity != qty or changed_fields:
                 # An advisory must not become an unrequested amendment. Keep a
@@ -531,6 +561,10 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 alias = db.get(Identity, (factory, customer, identity))
                 line = db.get(Line, alias.line_id) if alias else db.scalar(select(Line).where(
                     Line.factory_id == factory, Line.customer_code == customer, Line.identity_key == identity))
+            elif any(data.get(key) != line.data.get(key) for key in replay_fields):
+                parser_replay_warnings.append(
+                    f"{reference} / {product}：同一原件已保存，本次识别修正未重复新增数量；"
+                    '下载排期使用本次识别值，已存台账及历史版本保留，需更正旧记录时请在台账核对修改。')
         if reconcile_line:
             incoming_product = full_edu_item(product, row.get('source_product_no')) if customer == "edu" else product
             existing_product = full_edu_item(reconcile_line.product_no, reconcile_line.data.get('source_product_no')) if customer == "edu" else reconcile_line.product_no
@@ -592,7 +626,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     return {**schedule_result, "items": [line_out(db, line) for line in lines], "created_count": created,
             "existing_count": len(lines) - created, "reconciled_count": 1 if reconcile_line else 0,
             "advisory_count": sum(bool(line.data.get("intake_notice")) for line in lines),
-            "warnings": cancellation_warnings + schedule_warnings, "unapplied_count": len(cancellation_warnings)}
+            "warnings": cancellation_warnings + schedule_warnings + parser_replay_warnings, "unapplied_count": len(cancellation_warnings)}
 
 
 def amend(db: Session, line: Line, body, actor: str, *, authorize_dispatch=None) -> None:

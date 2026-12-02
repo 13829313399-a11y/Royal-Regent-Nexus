@@ -1411,11 +1411,15 @@ def create_unified_customer_preview(
                 for row in detail_rows:
                     describe_history(row, history, book)
         finally: book.close()
-    if (factory_id, customer_code) == ('huaxing', 'seasons'):
-        from .customer_order_seasons_layout import annotate
+    if factory_id in {'huaxing', 'huakang-d'} and customer_code == 'seasons':
+        from .customer_order_seasons_layout import annotate, old_filename_conflict
         book = _load_workbook(schedule_content)
         try:
-            annotate(book, detail_rows)
+            if factory_id == 'huaxing':
+                annotate(book, detail_rows)
+            else:
+                for row in detail_rows:
+                    old_filename_conflict(book, row)
         finally:
             book.close()
     for row in rows:
@@ -1920,6 +1924,9 @@ def export_unified_customer_schedule(
         if huaxing.enabled(factory_id, customer_code):
             huaxing.export_rows(workbook, rows)
         elif huakang_unified.enabled(factory_id, customer_code) or regional.enabled(factory_id, customer_code):
+            if (factory_id, customer_code) == ('huakang-d', 'seasons'):
+                from .customer_order_seasons_layout import hold_old_filename_rows
+                rows = hold_old_filename_rows(workbook, rows)
             if factory_id == 'huakang-a' and customer_code == '360':
                 from app.services.customer_order_360_shipping_item import backfill_shipping_items, ShippingItemError
                 try:
