@@ -8,6 +8,9 @@ from app.services.auth import AuthContext, authorization_decision, get_current_u
 from .catalog import ACTIONS, FACTORIES
 
 
+EMPLOYEE_VIEWS = frozenset({"board_read", "history_read"})
+
+
 def revalidator(request, db):
     def verify(scope):
         session_id = getattr(request.state, "auth_session_id", None)
@@ -44,8 +47,23 @@ class Scope:
     factory: str
     user: AuthContext
 
+    def employee_view(self, action: str) -> bool:
+        return (
+            settings.injection_planning_employee_read_enabled
+            and self.factory in FACTORIES
+            and action in EMPLOYEE_VIEWS
+        )
+
+    def enabled_for(self, action: str) -> bool:
+        return self.enabled or self.employee_view(action)
+
     def allows(self, action: str) -> bool:
         code = "injection_planning:" + action
+        if self.employee_view(action):
+            # A board spans departments. Check the entire factory so an effective
+            # personal deny cannot be bypassed by reading through another department.
+            allowed, source, _, _ = authorization_decision(self.user, code, self.factory)
+            return allowed or source == "default"
         # Only concrete-factory assignments participate. Retain all denies,
         # including global denies, and evaluate dates and ceilings canonically.
         for dep in ACTIONS[action][1]:
@@ -79,7 +97,7 @@ class Scope:
     def require(self, *actions: str):
         if not all(self.allows(a) for a in actions):
             raise HTTPException(403, "当前厂区缺少该操作授权")
-        if not self.enabled:
+        if not all(self.enabled_for(a) for a in actions):
             raise HTTPException(503, "本厂尚未启用注塑接管")
         return self
 
