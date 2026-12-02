@@ -159,7 +159,7 @@ onBeforeUnmount(() => {
           <h1>{{ auth.currentUser?.display_name || auth.currentUser?.username }}<span v-if="auth.currentUser"> · </span>{{ data.official_position?.position || '岗位待管理员确认' }}</h1>
           <p class="self-byline">
             <span v-if="data.official_position">{{ orgName(data.official_position.org_unit_id) }} · {{ departmentName(data.official_position.department_code) }}</span>
-            <span v-if="auth.currentUser?.username">@{{ auth.currentUser.username }}</span>
+            <span v-if="auth.currentUser?.username">{{ auth.currentUser.username }}</span>
           </p>
           <ul v-if="packages.length" class="self-pills" aria-label="生效权限包"><li v-for="pack in packages" :key="pack.role_id"><ShieldCheck :size="13" /><span>{{ pack.role_name }}<small v-if="pack.description">{{ pack.description }}</small></span></li></ul>
           <span v-else class="self-no-pack">{{ data.current_packages ? '当前没有生效的权限包' : '权限包明细暂不可用' }}</span>

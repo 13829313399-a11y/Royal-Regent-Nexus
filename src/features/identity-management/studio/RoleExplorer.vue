@@ -209,7 +209,7 @@ const comparison = computed(() => {
               <table><thead><tr><th>员工</th><th>归属组织 / 岗位</th><th>绑定来源与业务厂区</th><th>操作</th></tr></thead>
                 <tbody>
                   <tr v-for="member in members.items" :key="member.user_id">
-                    <td><strong>{{ member.display_name }}</strong><small>@{{ member.username }}</small></td>
+                    <td><strong>{{ member.display_name }}</strong><small>{{ member.username }}</small></td>
                     <td>{{ factoryName(member.primary_org_unit_id) || '未登记' }}<small>{{ [departmentName(member.primary_department), member.position].filter(Boolean).join(' · ') }}</small></td>
                     <td><details><summary>{{ member.bindings.length }} 条绑定来源 <span v-if="member.bindings.some(b => b.version_outdated)" class="iam-catalog-badge tone-amber">含旧版本</span></summary>
                       <ul><li v-for="binding in member.bindings" :key="binding.binding_id">

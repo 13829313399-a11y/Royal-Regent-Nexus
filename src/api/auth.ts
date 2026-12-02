@@ -36,7 +36,7 @@ export interface RegisterResponse {
 }
 
 export interface PasswordResetRequest {
-  username: string
+  username?: string
   display_name: string
   contact: string
   note: string
@@ -75,6 +75,7 @@ export interface PasswordResetClaimCompleteRequest {
 export interface PasswordResetClaimCompleteResponse {
   status: 'completed'
   message: string
+  username: string
 }
 
 export interface ChangePasswordRequest {

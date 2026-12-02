@@ -2,6 +2,12 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { getDepartmentModule, getFactoryScopedModule } from '@/data/enterpriseMock'
+import { createApp } from 'vue'
+import { createPinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { useVisibleModules } from '@/composables/useVisibleModules'
+import { useAppStore } from '@/stores/app'
+import { planningFactories } from '@/features/injection-planning/navigation'
 
 const enterpriseSource = readFileSync(join(process.cwd(), 'src/data/enterpriseMock.ts'), 'utf8')
 const moduleCenterSource = readFileSync(join(process.cwd(), 'src/views/ModuleCenterView.vue'), 'utf8')
@@ -15,24 +21,55 @@ const customerPriceArtifactPanelSource = readFileSync(join(process.cwd(), 'src/c
 const customerPriceConversionViewSource = readFileSync(join(process.cwd(), 'src/views/CustomerPriceConversionView.vue'), 'utf8')
 
 describe('production module entry', () => {
-  it('keeps one scheduling placeholder without retired permissions or workbench', () => {
+  it('keeps one four-factory entry and rejects unsupported factory contexts', () => {
     expect(enterpriseSource).toContain("id: 'injection-scheduling'")
     expect(enterpriseSource).toContain("title: '注塑排产中枢'")
     expect(enterpriseSource.match(/id: 'injection-scheduling'/g)).toHaveLength(1)
     expect(enterpriseSource).toContain("route: getDepartmentRoute('production', 'injection-scheduling')")
     expect(enterpriseSource).not.toContain("injection_scheduling:read")
-    expect(enterpriseSource).toContain("status: '待重新设计'")
+    expect(enterpriseSource).toContain("status: '日计划与生产接管'")
     expect(enterpriseSource).not.toContain('production:injection_scheduling:')
     expect(routerSource).toContain("path: '/modules/production/injection-scheduling'")
-    expect(routerSource).toContain('InjectionSchedulingPlaceholderView.vue')
+    expect(routerSource).toContain('InjectionPlanningWorkspace.vue')
     expect(routerSource).not.toContain('InjectionSchedulingView.vue')
     expect(routerSource).not.toContain('injection_scheduling:read')
 
     const entry = getDepartmentModule('production', 'injection-scheduling')!
-    for (const factory of ['huaxing', 'huakang-c', 'huakang-d'] as const) {
+    for (const factory of ['group', 'huakang-c', 'huakang-d'] as const) {
+      expect(getFactoryScopedModule(entry, factory).route).toBeUndefined()
+    }
+    for (const factory of ['huaxing', 'huakang-a', 'huakang-b', 'huadeng'] as const) {
       const scoped = getFactoryScopedModule(entry, factory)
       expect(scoped).toMatchObject({ stats: '', statusMetrics: [], children: [], todos: [] })
       expect(scoped.route).toBe('/modules/production/injection-scheduling?factory=' + factory)
+    }
+  })
+
+  it.each(['/modules/production', '/me'])('requires one matching factory in the URL for an injection shortcut on %s', async (path) => {
+    const app = createApp({})
+    const pinia = createPinia()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: {} }],
+    })
+    app.use(pinia)
+    app.use(router)
+    const store = useAppStore(pinia)
+    store.setActiveFactory('huaxing')
+    const catalog = app.runWithContext(() => useVisibleModules('production'))
+    const entry = () => catalog.value.find(module => module.id === 'injection-scheduling')
+    for (const query of ['', '?factory', '?factory=', '?factory=unknown', '?factory=HUAXING',
+      '?factory=group', '?factory=huakang-c', '?factory=huakang-d', '?factory=huaxing&factory=huaxing',
+      '?factory=group&factory=huaxing', '?factory=huaxing&factory=group']) {
+      await router.push(path + query)
+      expect(entry(), query || 'missing factory').toBeUndefined()
+    }
+    for (const factory of planningFactories) {
+      store.setActiveFactory('group')
+      await router.push(path + '?factory=' + factory)
+      expect(entry()).toBeUndefined()
+      store.setActiveFactory(factory)
+      expect(entry()?.route).toBe('/modules/production/injection-scheduling?factory=' + factory)
     }
   })
 
