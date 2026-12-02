@@ -37,7 +37,7 @@ P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang
 <a id="injection"></a>
 ## 四厂注塑排产入口
 
-华兴、华登、华康 A/B 的生产部入口共用 `/modules/production/injection-scheduling`。V1 工作区同时核验原始厂参、厂区启用状态和新域具体部门/动作授权。华兴开关 `INJECTION_PLANNING_HUAXING_ENABLED` 默认关闭。新接口使用 `/api/injection-planning`。旧排程 API、曜灵查询和专属权限已退役。啤办使用 `/api/injection`。
+华兴、华登、华康 A/B 的生产部入口共用 `/modules/production/injection-scheduling`。工作区核验请求厂区及登录状态。启用临时开关 `INJECTION_PLANNING_EMPLOYEE_READ_ENABLED` 后，已登录员工可查看四厂各自的已发布车间看板和生产历史。页面按所选厂区取数，未发布时显示空态。明确拒绝仍生效。关闭开关恢复具体厂区、部门和动作授权。该开关不授予接管、排程编辑、发布、成本、导出或原件下载权限。华兴开关 `INJECTION_PLANNING_HUAXING_ENABLED` 默认关闭。新接口使用 `/api/injection-planning`。旧排程 API、曜灵查询和专属权限已退役。啤办使用 `/api/injection`。
 
 P1 领域使用版本化主档、私有原件、分组冻结、有效啤期初与源行分摊。确认、冲正、映射批准及原件/成本各有独立权限。0204–0206 继承 0203；启动时不会用 create_all 补齐接管表。资料员选择上海交班截止，核对班次和现场证据。华兴旧 v1 原件第 273 行起为参考。新版按独立签名读取 Sheet1、N 累计及 BB 起的班次。11 月 26 日原件的排机和待排区均须现场确认。其他三厂尚待真实样本。标准机安日目标、现场工艺、日历和质量放行参数须按来源和有效期核实。受管隔离库验证与真实接管签认分别记录。业务、排产及字段口径沿用六份审核合同。[四厂注塑排产 PRD](../injection-planning/PRD.md)、[数据合同](../injection-planning/DATA_CONTRACT.md)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)、[UI 简报](../injection-planning/UI_BRIEF.md)、[阶段验收](../injection-planning/IMPLEMENTATION_PLAN.md)
 

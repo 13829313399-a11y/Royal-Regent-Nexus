@@ -54,16 +54,17 @@ router.include_router(optimizer_router)
 @router.get("/access")
 def access(response: Response, scope: Scope = Depends(get_scope), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "private, no-store"
+    actions = [a for a in ACTIONS if scope.enabled_for(a) and scope.allows(a)]
     return {
         "factory_id": scope.factory,
-        "enabled": scope.enabled,
+        "enabled": scope.enabled or bool(actions),
         "authorization_version": scope.user.authorization_version,
         "readiness_enabled": scope.enabled and scope.factory == "huaxing" and any(scope.allows(a) for a in ("read","plan_read","plan_write","plan_publish","import_preview")),
         "optimizer_enabled": (
             scope.enabled and any(scope.allows(a) for a in ("plan_read","plan_write","plan_publish"))
             and all(sa.inspect(db.get_bind()).has_table(T[name].name) for name in ("solver_jobs","solver_images"))
         ),
-        "actions": [a for a in ACTIONS if scope.enabled and scope.allows(a)],
+        "actions": actions,
     }
 
 
