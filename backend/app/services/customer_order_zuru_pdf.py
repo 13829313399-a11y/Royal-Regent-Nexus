@@ -16,7 +16,8 @@ def _key(value):
 
 
 FIELDS = ('LINE', 'SKU', 'SKU-SPEC', 'NAME', 'OUTER', 'INDIVIDUALBARCODE',
-          'DELIVERYDATE', 'PRICEUSD', 'QTYPCS', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO', 'SHIPTYPE', 'INNER')
+          'DELIVERYDATE', 'PRICEUSD', 'QTYPCS', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO', 'SHIPTYPE', 'INNER',
+          'PRICECNY', 'TOTALCNY')
 LETTERS = {field: chr(65 + i) for i, field in enumerate(FIELDS)}
 
 
@@ -42,8 +43,8 @@ class PdfSourceBook:
                 # footer/revision history. These are source text, never instructions.
                 note = re.search(r'PRODUCT\s+REQU[A-Z]+\s*(.*?)(?=Order\s+Modifiable\s+Records|Special\s+\d|Confirmed And|\Z)', fulltext, re.I | re.S)
                 self.source_notes = note.group(1).strip() if note else ''
-                contact = re.search(r'^From:\s*([^\n]+)', fulltext, re.M)
-                self.merchandiser = contact.group(1).strip() if contact else ''
+                legacy_contact = re.search(r'^From:\s*([^\n]+)', fulltext, re.M)
+                self.legacy_merchandiser = legacy_contact.group(1).strip() if legacy_contact else ''
                 self.content_identity = sha256(re.sub(r'\s+', '', fulltext).encode()).hexdigest()
                 self.revision_history = _revisions(fulltext)
                 self._rows = self._extract(pdf, texts)
@@ -61,12 +62,18 @@ class PdfSourceBook:
         if len(candidates) != 1:
             raise ValueError('未找到唯一 ZURU PO 明细网格；箱唛、扫描件及不支持格式不能作为订单')
         table, values = candidates[0]
-        title = first.crop((0, 0, first.width, table.bbox[1])).extract_text() or ''
+        # The heading ends before labelled metadata. A customer named DISPLAY
+        # SALES or PALLET LOGISTICS must never change the arithmetic contract.
+        metadata_labels = {'DATE', 'ZURUINCPO#', 'ZURUPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'DESTINATIONCOUNTRY', 'FROM'}
+        metadata_tops = [t.bbox[1] for t in tables if t.bbox[1] < table.bbox[1]
+                         and any(len(c) == 2 and _key(c[0]).rstrip(':：') in metadata_labels for c in t.extract())]
+        heading_bottom = min(metadata_tops, default=table.bbox[1])
+        title = first.crop((0, 0, first.width, heading_bottom)).extract_text() or ''
         # Restrict cancellation/document-type checks to the actual PO heading;
         # ordinary contractual footer text discusses cancellation and pallets.
         from .customer_order_zuru import UNSUPPORTED
         if re.search(UNSUPPORTED, title, re.I):
-            raise ValueError('PDF 标题为取消/MPO/混装/卡板等未支持类型，不能当普通正单导入')
+            raise ValueError('PDF 标题为取消/MPO/RFQ 等未支持类型，不能当普通正单导入')
         if len(values) < 3:
             raise ValueError('ZURU PDF 缺少明细')
         columns = {}
@@ -85,7 +92,7 @@ class PdfSourceBook:
                 if cell is None:
                     raise ValueError('PDF 列边界不完整')
                 columns[label] = cell[0], cell[2]
-        required = set(FIELDS) - {'SHIPTYPE', 'INDIVIDUALBARCODE', 'INNER'}
+        required = {'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS'}
         if not required <= columns.keys():
             raise ValueError('PDF 明细缺少已确认字段：' + ', '.join(sorted(required - columns.keys())))
 
@@ -98,15 +105,18 @@ class PdfSourceBook:
                 if len(cells) != 2:
                     continue
                 label = _key(cells[0]).rstrip(':：')
-                if label in {'DATE', 'ZURUINCPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'DESTINATIONCOUNTRY'}:
+                if label in metadata_labels:
+                    if label == 'ZURUPO#':
+                        label = 'ZURUINCPO#'  # canonical key; both are explicit PO labels
                     value = (cells[1] or '').replace('\n', ' ')
                     if label in metadata and metadata[label] != value:
                         raise ValueError('PDF 基本信息冲突')
                     metadata[label] = value
-        all_po = re.findall(r'ZURU\s+Inc\s+PO#\s*(\d{8,14})', '\n'.join(texts), re.I)
+        all_po = re.findall(r'ZURU\s+(?:Inc\s+)?PO#\s*[:：]?\s*(\d{8,14})(?!\d)', '\n'.join(texts), re.I)
         if len(all_po) != 1 or metadata.get('ZURUINCPO#') not in all_po:
             raise ValueError('PDF 必须只包含一张真实 ZURU PO')
-        rows = [(1, {'A': 'ZURU PURCHASE ORDER'}, {})]
+        self.merchandiser = metadata.get('FROM', '')
+        rows = [(1, {'A': title}, {})]
         for n, (label, value) in enumerate(metadata.items(), 5):
             rows.append((n, {'A': label, 'B': value}, {}))
         rows.append((13, {LETTERS[field]: field for field in columns}, {}))
@@ -161,9 +171,6 @@ class PdfSourceBook:
                         continue
                     if re.search(r'\bCANCEL(?:LED|ED)?\b|DO\s+NOT\s+SHIP|取消|撤销', ' '.join(cells.values()), re.I):
                         raise ValueError('PDF 明细有取消标记，不能当普通正单导入')
-                    description = cells.get(LETTERS['NAME'], '')
-                    if re.search(r'\bMIX(?:ED)?\b|\bPALLET\b|混装|卡板', description, re.I):
-                        raise ValueError('PDF 明细为混装/卡板，需先核对独立件数与价格口径')
                     location = f'第{page_number}页网格第{physical_number}行'
                     # Native grid boundaries establish a page break in a physical
                     # cell. Only descriptive tails may extend an otherwise complete

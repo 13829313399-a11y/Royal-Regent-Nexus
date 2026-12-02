@@ -15,7 +15,7 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
-it.each([['huakang-a', 'zuru'], ...['casdon','jakks','goliath','simba','spin'].map(code => ['huadeng',code])])('uses the actual GitHub workspace and exports blank dates without a waiver or warehouse sync: %s %s', async (factory, customer) => {
+it.each([['huakang-a', 'zuru'], ['huaxing', 'zuru'], ...['casdon','jakks','goliath','simba','spin'].map(code => ['huadeng',code])])('uses the actual GitHub workspace and exports blank dates without a waiver or warehouse sync: %s %s', async (factory, customer) => {
   mocks.config.mockResolvedValue({ factory_id: factory, customers: [{code: customer}] })
   const wrapper = mount(SingleCustomerApp)
   await flushPromises()
@@ -59,7 +59,7 @@ it.each([['huakang-a', 'zuru'], ...['casdon','jakks','goliath','simba','spin'].m
 
 it('rejects another factory or customer at the local API adapter', async () => {
   const file = new File(['x'], 'source.xlsx')
-  await expect(customerOrderApi.previewMappedBatch('zuru', [file], file, '2026-11-19', 'huaxing')).rejects.toThrow('仅开放')
+  await expect(customerOrderApi.previewMappedBatch('zuru', [file], file, '2026-11-19', 'huakang-d')).rejects.toThrow('仅开放')
   await expect(customerOrderApi.previewMappedBatch('headstart', [file], file, '2026-11-19', 'huakang-a')).rejects.toThrow('仅开放')
   expect(mocks.post).not.toHaveBeenCalled()
 })

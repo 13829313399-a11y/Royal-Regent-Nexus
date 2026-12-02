@@ -40,7 +40,7 @@ export function appendItems(drafts: AppendDraft[], commonReason: string): Append
     })
     if (!lines.length && !row.new_lines.length) return []
     const reason = (row.reason || commonReason).trim()
-    if (reason.length < 4 || reason.length > 500) throw new Error(`${row.number}：请填写 4–500 字的追加原因`)
+    if (reason.length > 500) throw new Error(`${row.number}：追加原因不能超过 500 字`)
     for (const paper of row.new_lines) {
       if (!paper.packaging_type.trim() || !paper.paper_quality.trim() || !paper.specification.trim() || !paper.unit.trim() || (scaledQuantity(paper.quantity) ?? 0n) <= 0n)
         throw new Error(`${row.number}：请补齐新增纸品资料和正数数量`)

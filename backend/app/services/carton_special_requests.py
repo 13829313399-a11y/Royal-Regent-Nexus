@@ -76,7 +76,7 @@ def access(db, user, factory, identifier=None, *, external=False, receiving=Fals
         if row is None or row.factory_id != factory or (external and (row.supplier_id != vendor.id or row.status == "SUBMITTED" or not is_published(db, row))):
             raise HTTPException(404, "未找到此厂区纸品需求")
         if not external:
-            if not can_read_others(user, factory) and row.created_by != user.id:
+            if not can_read_others(user, factory) and (row.created_by != user.id or row.status != "SUBMITTED"):
                 raise HTTPException(403, "只可查看自己提交的纸品需求")
             from app.services.carton_customer_assignment import can_receive_all_customers
             if not (receiving and can_receive_all_customers(user, factory)):
@@ -188,6 +188,13 @@ def replay(db, user, payload, action, identifier="", extra=None):
     return digest, None
 
 
+def archived_replay(db, user, payload, action, identifier="", extra=None):
+    digest, result = replay(db, user, payload, action, identifier, extra)
+    if result is None:
+        raise HTTPException(409, "历史纸品单据只可追溯，新增业务请从当前订单台账或送货单办理")
+    return digest, result
+
+
 def finish(db, user, payload, row, action, digest, *, external=False, commit=True, response_extra=None, receiving=False):
     response = detail(db, user, row.factory_id, row.id, external=external, receiving=receiving)
     response.update(response_extra or {})
@@ -244,53 +251,53 @@ def deletion_allowed(db, user, row):
         and not db.scalar(select(SpecialAttachment.id).where(SpecialAttachment.request_id == row.id).limit(1))
 
 
+def can_continue(db, row, *, return_stock=False):
+    from app.models.carton_legacy_guards import ACTIVE
+    from app.models.carton_special_requests import SpecialContinuation
+
+    states = (*ACTIVE, "COMPLETED") if return_stock else ACTIVE
+    if row.status not in states:
+        return False
+    membership = db.get(SpecialContinuation, row.id)
+    return membership is not None and membership.factory_id == row.factory_id
+
+
+def require_continuation(db, row, *, return_stock=False):
+    if not can_continue(db, row, return_stock=return_stock):
+        raise HTTPException(409, "该历史纸品单据已完结或取消，只可查阅原记录")
+
+
 def flags(db, user, row, external, *, receiving=False):
-    from app.services.carton_supplier_changes import special_confirmation
-    confirmation = special_confirmation(db, row)
-    manager = not external and allowed(user, row.factory_id, "order_write")
-    from app.services.carton_mark_library import CARTON_MARK_WRITE_DEPARTMENTS
-    from app.services.auth import authorization_decision
-    mark_writer = not external and any(authorization_decision(user, 'carton_mark:template_upload', row.factory_id, dept)[0]
-        for dept in CARTON_MARK_WRITE_DEPARTMENTS)
-    active = row.status not in {"CANCELLED", "COMPLETED"}
-    result = dict(can_edit=not external and active and row.status == "SUBMITTED" and (manager or row.created_by == user.id),
-        can_confirm=manager and row.status == "SUBMITTED",
-        can_adjust=manager and active and row.status != "SUBMITTED" and row.origin not in {"SUPPLIER_EXTRA", "REPLENISHMENT"}
-        and row.kind in {"SAMPLE", "WORKSHOP_MISC"},
-        can_append=manager and row.status not in {"SUBMITTED", "CANCELLED"} and row.origin not in {"SUPPLIER_EXTRA", "REPLENISHMENT"}
-        and row.kind in {"SAMPLE", "WORKSHOP_MISC"},
-        can_manual_receive=not external and can_receive(user, row.factory_id) and row.kind in {"SAMPLE", "WORKSHOP_MISC"} and row.status in {"SENT", "QUOTED", "READY", "PARTIALLY_RECEIVED"} and row.origin != "SUPPLIER_EXTRA",
-        can_send=manager and row.status == "SUBMITTED", can_approve=manager and row.status == "QUOTED",
-        can_cancel=manager and active, can_quote=external and active and row.status in {"SENT", "QUOTED"}
-        and portal.supplier_permission(user, "carton_supplier:approve", row.factory_id),
-        can_ship=external and row.status in {"SENT", "QUOTED", "READY", "PARTIALLY_RECEIVED"}
-        and confirmation["status"] in {"ACCEPTED", "SUPPLIER_ORIGIN"}
-        and portal.supplier_permission(user, "carton_supplier:edit", row.factory_id),
-        can_receive=not external and can_receive(user, row.factory_id),
-        can_attach=row.status != 'CANCELLED' and (manager or mark_writer or (not external and row.created_by == user.id) or
-            (external and portal.supplier_permission(user, "carton_supplier:edit", row.factory_id))),
-        can_message=not external or portal.supplier_permission(user, "carton_supplier:edit", row.factory_id),
-        can_confirm_material=manager and active,
-        can_delete=not external and deletion_allowed(db, user, row),
-        can_view_order_resources=True)
-    from app.services import carton_special_stock
-    stock_writer = manager and allowed(user, row.factory_id, "inventory_write")
-    result.update(can_return_stock=stock_writer and carton_special_stock.eligible(db, row),
-        can_replenish=stock_writer and carton_special_stock.eligible(db, row),
-        can_undo_replenish=stock_writer and row.origin == carton_special_stock.ORIGIN and not carton_special_stock.undo_blockers(db, row, carton_special_stock.replacement(db, row)))
-    if row.origin == carton_special_stock.ORIGIN:
-        for key in ("can_edit", "can_confirm", "can_adjust", "can_append", "can_send", "can_cancel", "can_delete", "can_confirm_material"):
-            result[key] = False
-    if db.scalar(select(SpecialVersion.id).where(SpecialVersion.request_id == row.id, SpecialVersion.action == "DELETED").limit(1)):
-        result = {key: key == "can_view_order_resources" for key in result}
+    resources = True
     if receiving and not external:
         try:
             customer_access(db, user, row)
-        except HTTPException as error:
-            if error.status_code != 403: raise
-            # A receipt projection must not advertise order or asset write rights.
-            result = {key: value if key in {"can_receive", "can_manual_receive"} else False
-                      for key, value in result.items()}
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            resources = False
+    result = {key: resources and key == "can_view_order_resources" for key in (
+        'can_adjust', 'can_append', 'can_approve', 'can_attach', 'can_cancel', 'can_confirm', 'can_confirm_material', 'can_delete', 'can_edit', 'can_manual_receive', 'can_message', 'can_quote', 'can_receive', 'can_replenish', 'can_return_stock', 'can_send', 'can_ship', 'can_undo_replenish', 'can_view_order_resources',
+    )}
+
+    from app.models.carton_legacy_guards import RECEIVABLE
+
+    active = can_continue(db, row)
+    manager = not external and resources and allowed(user, row.factory_id, "order_write")
+    vendor = external and active
+    if vendor and row.status in RECEIVABLE and portal.supplier_permission(user, "carton_supplier:edit", row.factory_id):
+        from app.services.carton_supplier_changes import special_confirmation
+        result["can_ship"] = special_confirmation(db, row)["status"] in {"ACCEPTED", "SUPPLIER_ORIGIN"}
+    result.update(
+        can_send=manager and active and row.status == "SUBMITTED" and row.origin == "INTERNAL",
+        can_approve=manager and active and row.status == "QUOTED",
+        can_quote=vendor and row.status in {"SENT", "QUOTED"}
+        and portal.supplier_permission(user, "carton_supplier:approve", row.factory_id),
+        can_receive=not external and active and row.status in RECEIVABLE and can_receive(user, row.factory_id),
+        can_return_stock=manager and row.status in {"PARTIALLY_RECEIVED", "COMPLETED"}
+        and allowed(user, row.factory_id, "inventory_write") and can_continue(db, row, return_stock=True)
+        and row.origin in {"INTERNAL", "REPLENISHMENT"},
+    )
     return result
 
 
@@ -300,7 +307,7 @@ def delete_request(db, user, identifier, payload, *, commit=True):
     if not allowed(user, row.factory_id, "order_write") or not (
         allowed(user, row.factory_id, "inventory_write") or allowed(user, row.factory_id, "order_adjust")):
         raise HTTPException(403, "只有本厂主管或仓管可删除订单")
-    digest, saved = replay(db, user, payload, "DELETE", identifier)
+    digest, saved = archived_replay(db, user, payload, "DELETE", identifier)
     if saved: return saved
     require_revision(row, payload)
     if not flags(db, user, row, False)["can_delete"]:
@@ -339,12 +346,15 @@ def detail(db, user, factory, identifier, *, external=False, mark_assets_by_orde
     from app.services.carton_special_receiving import closed_quantities, closures
     closed = closed_quantities(db, factory, [paper.shipment_id for paper in shipped])
     response["shipments"] = []
+    from app.services.carton_source_links import delivery_ids
+    delivery_groups = delivery_ids(db, factory) if shipped and not external else {}
     for shipment in db.scalars(select(SpecialShipment).where(SpecialShipment.request_id == row.id).order_by(SpecialShipment.created_at)):
         papers = [paper for paper in shipped if paper.shipment_id == shipment.id]
         linked_ids = set(db.scalars(select(CartonReceiptLine.receipt_id).join(SpecialReceiptLink,
             SpecialReceiptLink.receipt_line_id == CartonReceiptLine.id).where(SpecialReceiptLink.shipment_line_id.in_([paper.id for paper in papers]))))
         response["shipments"].append({key: getattr(shipment, key) for key in ("id", "version_id", "delivery_note_no", "delivery_date", "created_at")} |
-            {"source_origin": "WAREHOUSE_MANUAL" if any(json.loads(paper.snapshot_json).get("source_origin") == "WAREHOUSE_MANUAL" for paper in papers) else "SUPPLIER",
+            {"delivery_group_id": delivery_groups.get(shipment.id, "SPECIAL:" + shipment.id),
+             "source_origin": "WAREHOUSE_MANUAL" if any(json.loads(paper.snapshot_json).get("source_origin") == "WAREHOUSE_MANUAL" for paper in papers) else "SUPPLIER",
              "lines": [{"id": paper.id, "request_line_id": paper.request_line_id, "quantity": str(paper.quantity),
                 "snapshot": json.loads(paper.snapshot_json), "gross_received_quantity": str(consumed.get(paper.id, Decimal(0)) - closed.get(paper.id, Decimal(0))),
                 "closed_quantity": str(closed.get(paper.id, Decimal(0))),
@@ -354,7 +364,13 @@ def detail(db, user, factory, identifier, *, external=False, mark_assets_by_orde
              "closures": [dict(detail, created_at=event.created_at) for event, detail in closures(db, factory, [shipment.id])],
              "receipts": [{key: getattr(receipt_rows[rid], key) for key in ("id", "receipt_no", "status", "revision", "acceptance_date")} |
                 {"lines": [receipt_line_out(paper, external=external, replacement_link=receipt_price_links.get(paper.id)) for paper in core._receipt_lines(db, rid)]} for rid in sorted(linked_ids)]})
+    response["continuation"] = can_continue(db, row)
     response["permissions"] = flags(db, user, row, external, receiving=receiving)
+    if response["permissions"]["can_ship"]:
+        response["permissions"]["can_ship"] = any(Decimal(line["remaining_to_ship"]) > 0 for line in response["lines"])
+    if not response["permissions"]["can_view_order_resources"]:
+        for field in ("attachments", "mark_assets", "history", "messages"):
+            response[field] = []
     from app.services import carton_asset_access as ownership
     if not external and response["permissions"]["can_attach"] and ownership.enabled():
         response["mark_upload_departments"] = ([d for d in ownership.DEPARTMENTS if ownership.allowed(user, factory, d, "manage")]
@@ -380,7 +396,7 @@ def internal_request_query(user, factory, responsibility_scope, *, receiving=Fal
         raise HTTPException(422, "客户范围无效")
     query = select(SpecialRequest).where(SpecialRequest.factory_id == factory, ~deleted_predicate())
     if not can_read_others(user, factory):
-        query = query.where(SpecialRequest.created_by == user.id)
+        query = query.where(SpecialRequest.created_by == user.id, SpecialRequest.status == "SUBMITTED")
     if not receiving:
         if responsibility_scope == "OWN":
             query = query.where(customer_predicate(user, factory, SpecialRequest.customer_code))
@@ -415,7 +431,7 @@ def workspace(db, user, factory, *, external=False, responsibility_scope="OWN", 
         options["workshops"] = [{"id": row.id, "name": row.code} for row in db.scalars(select(CartonMasterRecord).where(
             CartonMasterRecord.factory_id == factory, CartonMasterRecord.kind == "WORKSHOP", CartonMasterRecord.status == "ACTIVE"))]
         if can_receive(user, factory): options["locations"] = [{"id": item["id"], "label": item["label"]} for item in positions.locations(db, factory) if item["status"] == "ACTIVE"]
-    return {"items": items, "total": len(items), "can_create": portal.supplier_permission(user, "carton_supplier:edit", factory) if external else can_submit(user, factory), "options": options}
+    return {"items": items, "total": len(items), "can_create": False, "options": options}
 
 
 def require_revision(row, payload):
@@ -482,7 +498,7 @@ def create(db, user, payload: schema.Create, *, external=False, commit=True):
     if not external and not can_submit(user, payload.factory_id): raise HTTPException(403, "没有纸品需求提交权限")
     if external != (payload.kind == "SUPPLIER_GIFT"):
         raise HTTPException(422, "赠送只能由供应商发起；内部需求请选择样板或车间杂用")
-    digest, saved = replay(db, user, payload, "CREATE")
+    digest, saved = archived_replay(db, user, payload, "CREATE")
     if saved:
         access(db, user, payload.factory_id, saved["id"], external=external)
         return saved
@@ -509,7 +525,7 @@ def update(db, user, identifier, payload: schema.Create, *, adjusting=False, com
     if not (allowed(user, row.factory_id, "order_write") or (not adjusting and row.created_by == user.id and can_submit(user, row.factory_id))):
         raise HTTPException(403, "没有此订单修改权限")
     action_name = "ADJUST" if adjusting else "UPDATE"
-    digest, saved = replay(db, user, payload, action_name, identifier)
+    digest, saved = archived_replay(db, user, payload, action_name, identifier)
     if saved: return saved
     require_revision(row, payload)
     capabilities = flags(db, user, row, False)
@@ -569,6 +585,7 @@ def action(db, user, identifier, payload, name, *, external=False, commit=True):
     if not permitted: raise HTTPException(403, "没有此需求操作权限")
     digest, saved = replay(db, user, payload, name, identifier)
     if saved: return saved
+    require_continuation(db, row)
     require_revision(row, payload)
     if not flags(db, user, row, external)[flag]: raise HTTPException(409, "需求当前阶段不允许此操作")
     was_published = is_published(db, row)
@@ -607,6 +624,7 @@ def ship(db, user, identifier, payload: schema.Ship, *, commit=True, allow_share
     supplier(db, user, row.factory_id, "carton_supplier:edit")
     digest, saved = replay(db, user, payload, "SHIP", identifier)
     if saved: return saved
+    require_continuation(db, row)
     from app.services.carton_supplier_evidence_guard import ensure_evidence_open
     ensure_evidence_open(db, row.factory_id, row.supplier_id, payload.delivery_date)
     require_revision(row, payload)
@@ -673,6 +691,7 @@ def receive(db, user, identifier, shipment_id, payload: schema.Receive, *, commi
     if not can_receive(user, row.factory_id): raise HTTPException(403, "验收须同时具备本厂收料及库存权限")
     digest, saved = replay(db, user, payload, "RECEIVE", identifier, shipment_id)
     if saved: return saved
+    require_continuation(db, row)
     require_revision(row, payload)
     if row.origin == "SUPPLIER_EXTRA" and any(item.received_quantity - item.damaged_quantity - item.rejected_quantity - item.unusable_quantity > 0 for item in payload.lines):
         if not payload.received_kind:
@@ -683,7 +702,7 @@ def receive(db, user, identifier, shipment_id, payload: schema.Receive, *, commi
         from app.services.carton_master import workshop_snapshot
         workshop_snapshot(db, row.factory_id, payload.workshop_id)
         row.kind = payload.received_kind; row.workshop_id = payload.workshop_id; row.requester_name = payload.requester_name
-    if row.status not in {"SENT", "QUOTED", "READY", "PARTIALLY_RECEIVED", "COMPLETED"}:
+    if row.status not in {"SENT", "QUOTED", "READY", "PARTIALLY_RECEIVED"}:
         raise HTTPException(409, "当前需求不可验收，请核对需求及原送货单")
     shipment = db.get(SpecialShipment, shipment_id)
     if shipment is None or shipment.factory_id != row.factory_id or shipment.request_id != row.id:
@@ -691,8 +710,6 @@ def receive(db, user, identifier, shipment_id, payload: schema.Receive, *, commi
     if len({item.shipment_line_id for item in payload.lines}) != len(payload.lines): raise HTTPException(422, "验收纸品不能重复")
     shipped, _, consumed, _, _ = state_counts(db, row)
     sources = {paper.id: paper for paper in shipped if paper.shipment_id == shipment.id}
-    if (payload.remaining_action == "CLOSE" or any(item.close_remaining for item in payload.lines)) and len(payload.close_reason.strip()) < 4:
-        raise HTTPException(422, "短送结束须填写至少四字原因；采购欠数仍保留")
     from app.services.carton_supplier_settlement import date_check, ensure_open
     date_check(payload.acceptance_date.isoformat())
     ensure_open(db, row.factory_id, row.supplier_id, payload.acceptance_date.isoformat()[:7])
@@ -785,7 +802,7 @@ def attachment(db, user, identifier, payload, role, filename, content, *, extern
         if role == "REFERENCE" or external and owner_department != "supplier" or not external and owner_department == "supplier":
             raise HTTPException(422, "此附件不能使用所选资料归属部门")
         extra["owner_department"] = owner_department
-    digest, saved = replay(db, user, payload, "ATTACHMENT", identifier, extra)
+    digest, saved = archived_replay(db, user, payload, "ATTACHMENT", identifier, extra)
     if saved: return saved
     if owner_department is not None:
         from app.services.carton_asset_access import writes
@@ -815,7 +832,7 @@ def message(db, user, identifier, payload: schema.Message, *, external=False):
     user = locked_actor(db, user, payload.factory_id)
     row = access(db, user, payload.factory_id, identifier, external=external)
     if not flags(db, user, row, external)["can_message"]: raise HTTPException(403, "没有留言权限")
-    digest, saved = replay(db, user, payload, "MESSAGE", identifier)
+    digest, saved = archived_replay(db, user, payload, "MESSAGE", identifier)
     if saved: return saved
     require_revision(row, payload)
     db.add(SpecialMessage(id=uid("CSM-"), factory_id=row.factory_id, request_id=row.id, body=payload.body,

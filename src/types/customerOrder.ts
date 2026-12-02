@@ -66,6 +66,8 @@ export interface CustomerOrderPreviewRow {
   amount_hkd: string
   unit_price_usd?: string
   amount_usd?: string
+  unit_price_cny?: string
+  amount_cny?: string
   packaging: string
   line_q: string
   customer_q: string

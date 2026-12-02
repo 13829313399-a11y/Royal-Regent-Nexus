@@ -244,8 +244,8 @@ def act_stocktake(db: Session, identifier: str, payload: StocktakeAction, user, 
             count = counts[line.id]
             book = quantities[line.inventory_key] if accept_basis else line.count_book_quantity
             diff = None if count.actual_quantity is None else ledger.quantity(count.actual_quantity - book)
-            if action in ("SUBMIT", "CONFIRM") and (diff is None or (diff != 0 and not count.reason)):
-                _fail("实盘数量不可留空，有差异的明细必须填写原因", 422)
+            if action in ("SUBMIT", "CONFIRM") and diff is None:
+                _fail("实盘数量不可留空", 422)
             line.actual_quantity, line.difference, line.reason = count.actual_quantity, diff, count.reason
             line.count_book_quantity = book
             if accept_basis:
@@ -267,11 +267,9 @@ def act_stocktake(db: Session, identifier: str, payload: StocktakeAction, user, 
         posting_at = ledger.now_text()
         references = {row.id: row for row in rows}
         assessment = review_policy.assess(lines, references, valuation, review_policy.policy(db, doc.factory_id))
-        if (action == "APPROVE" or assessment["requires_supervisor"]) and user.id in (doc.created_by, doc.submitted_by):
-            _fail("请提交另一位具备主管调整权限的人员复核，创建人或提交人不能自行入账", 403)
         if assessment["requires_supervisor"]:
             review_policy.require(user, "carton_procurement:order_adjust", doc.factory_id)
-        assessment["same_actor_confirmation"] = user.id == doc.created_by
+        assessment["same_actor_confirmation"] = user.id in (doc.created_by, doc.submitted_by)
         assessment["supervisor_authorized"] = review_policy.allowed(user, "carton_procurement:order_adjust", doc.factory_id)
         for line in lines:
             if locations.get(line.inventory_key, ("", 0)) != (json.loads(line.snapshot_json)["latest_location"], line.location_revision):

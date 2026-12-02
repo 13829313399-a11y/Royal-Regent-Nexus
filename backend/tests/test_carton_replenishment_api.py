@@ -13,13 +13,16 @@ from test_carton_direct_receipt_api import payload as receipt_payload
 from test_carton_history_identity_api import _orders
 
 
-def setup(client, monkeypatch):
+def setup(client, monkeypatch, *, original_zero_price_kind=None):
     login_as(client, "admin")
     _freeze_carton_time(monkeypatch)
     row = order(client)
     issued = client.post(f"{BASE}/orders/{row['order_no']}/purchase-order-issues.xlsx", json={"factory_id": "huaxing", "expected_revision": row["revision"]})
     assert issued.status_code == 200, issued.text
-    response = client.post(BASE + "/receipts", json={**receipt_payload(row), "acceptance_date": "2026-08-05"})
+    original = {**receipt_payload(row), "acceptance_date": "2026-08-05"}
+    if original_zero_price_kind is not None:
+        original["lines"][0].update(unit_price="0", zero_price_kind=original_zero_price_kind)
+    response = client.post(BASE + "/receipts", json=original)
     assert response.status_code == 201, response.text
     row = _orders(client)[0]
     stocks = client.get(BASE + "/inventory/positions", params={"factory_id": "huaxing"}).json()
@@ -346,21 +349,10 @@ def test_ordinary_receipts_after_replacement_do_not_consume_its_free_quota(monke
 @pytest.mark.parametrize("verified_zero", [False, True])
 def test_free_replacement_distinguishes_unknown_cost_from_verified_zero(monkeypatch, verified_zero):
     with make_client(monkeypatch) as client:
-        from app import db as app_db
-        from app.models.carton_procurement import CartonInventoryMovement, CartonReceiptLine
-        row, stocks = setup(client, monkeypatch)
+        row, stocks = setup(client, monkeypatch, original_zero_price_kind="FREE" if verified_zero else "PENDING")
         original = next(m for m in ledger(client) if m["order_line_id"] == row["lines"][0]["id"])
-        # Isolated legacy fixture, not a production price edit.
-        with app_db.SessionLocal() as db:
-            movement = db.get(CartonInventoryMovement, original["id"])
-            movement.unit_price = D(0)
-            db.get(CartonReceiptLine, movement.source_line_id).unit_price = D(0)
-            db.commit()
+        assert (D(original["cost_amount"]) == 0) if verified_zero else original["cost_amount"] is None
         login_as(client, "carton_supervisor")
-        if verified_zero:
-            result = client.post(f"{BASE}/inventory/movements/{original['id']}/price-confirmation", json={
-                "factory_id": "huaxing", "unit_price": "0", "zero_price_confirmed": True, "reason": "已核对原货为免费物料"})
-            assert result.status_code == 204, result.text
         result = replenish(client, row, body(row, stocks, "SUPPLIER", 1))
         assert result.status_code == 201, result.text
         request = receipt_payload(result.json()["order"])

@@ -258,8 +258,11 @@ export function useNotificationCenter() {
 
   function getSystemRoute(notification: SystemNotificationResponse) {
     if (notification.type === 'carton_supplier_price_adopted') {
-      return isProductionFactoryContextId(notification.target_factory_id)
-        ? `/modules/pmc-warehouse/carton-procurement?${new URLSearchParams({ factory: notification.target_factory_id, tab: 'closing' })}` : ''
+      if (!isProductionFactoryContextId(notification.target_factory_id)) return ''
+      const target = notification.payload.receipt_line_id || notification.payload.review_id
+      const params = new URLSearchParams({ factory: notification.target_factory_id, tab: 'receipts',
+        price_correction: typeof target === 'string' && /^[A-Za-z0-9-]{1,100}$/.test(target) ? target : 'workspace' })
+      return `/modules/pmc-warehouse/carton-procurement?${params}`
     }
     if (notification.type === 'carton_special_request') {
       const requestId = typeof notification.payload.request_id === 'string' ? notification.payload.request_id : ''

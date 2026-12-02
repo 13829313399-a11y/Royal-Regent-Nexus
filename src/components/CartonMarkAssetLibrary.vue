@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import CartonFilterBar from '@/components/CartonFilterBar.vue'
 import CartonSupplierAssetStatus from '@/components/CartonSupplierAssetStatus.vue'
+import CartonReasonQuickPicks from '@/components/CartonReasonQuickPicks.vue'
+import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
 import { Button } from '@/components/ui/button'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { checkUploadReceipt, validateUploadFile } from '@/features/carton-procurement/quickUploadQueue'
+import { responseStatus } from '@/features/carton-procurement/quickAssets'
 import { Download, Eye, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, RefreshCw, UploadCloud } from '@lucide/vue'
 import { cartonSupplierPortalApi, type SupplierMarkAsset } from '@/api/cartonSupplierPortal'
 import { http } from '@/lib/http'
@@ -14,7 +18,7 @@ import { useAuthStore } from '@/stores/auth'
 import { factoryContexts } from '@/data/enterpriseMock'
 import { canQuickAsset, internalDepartments } from '@/features/carton-procurement/quickAssets'
 
-const props = defineProps<{ title?: string; factoryId: string; search?: string; assetIds?: string[]; supplierFactories?: string[]; orderId?: string; supplierIssueId?: string; readOnly?: boolean; supplier?: boolean; supplierCheckEnabled?: boolean; checkEnabled?: boolean; quickRead?: boolean; detailsOnly?: boolean; manageOriginal?: boolean; legacyAssociations?: boolean; sourcePicker?: boolean; initialPhotoIds?: string[]; managementMode?: 'association' | 'photos'; initialAssetId?: string; associationLabels?: Record<string, string[]> }>()
+const props = defineProps<{ title?: string; cartonFilters?: boolean; factoryId: string; search?: string; assetIds?: string[]; supplierFactories?: string[]; orderId?: string; supplierIssueId?: string; readOnly?: boolean; supplier?: boolean; supplierCheckEnabled?: boolean; checkEnabled?: boolean; quickRead?: boolean; detailsOnly?: boolean; manageOriginal?: boolean; legacyAssociations?: boolean; sourcePicker?: boolean; initialPhotoIds?: string[]; managementMode?: 'association' | 'photos'; initialAssetId?: string; savedAudienceRevision?: number; associationLabels?: Record<string, string[]> }>()
 const emit = defineEmits<{ busy: [value: boolean]; changed: []; completed: []; 'update:search': [value: string]; use: [asset: CartonMarkAsset]; useSources: [assets: CartonMarkAsset[]]; manualReview: [assets: CartonMarkAsset[]]; supplierReview: [assets: (SupplierMarkAsset & { factory_id: string })[]]; supplierExcel: [asset: SupplierMarkAsset & { factory_id: string }]; supplierGeneratePdf: [asset: SupplierMarkAsset & { factory_id: string }]; supplierSources: [assets: (SupplierMarkAsset & { factory_id: string })[]] }>()
 const auth = useAuthStore()
 const canRead = computed(() => props.supplier ? (props.supplierFactories?.length ? props.supplierFactories : [props.factoryId]).some(factory => auth.can('carton_supplier:read', factory, '*')) : props.quickRead && !!props.assetIds?.length ? internalDepartments.some(d => canQuickAsset(auth, props.factoryId, d, 'read')) : ['pmc-warehouse', 'carton', 'qa', 'qc'].some(d => auth.can('carton_mark:read', props.factoryId, d)))
@@ -140,6 +144,11 @@ function chooseSupplierExcel(asset: CartonMarkAsset, generate = false) {
 const results = ref<CartonMarkAssetUploadResult[]>([])
 const pendingFiles = ref<File[]>([])
 const pendingOptions = ref<import('@/api/cartonMark').CartonMarkUploadOptions[]>([])
+const activeUpload = ref('')
+const outcomeSlots = new Map<string, number>()
+const frozenOptions = new Map<string, import('@/api/cartonMark').CartonMarkUploadOptions>()
+const uploadOwners = computed(() => internalDepartments.filter(department => canQuickAsset(auth, props.factoryId, department, 'manage')))
+const uploadOwner = ref<import('@/api/cartonQuickAssets').AssetDepartment | ''>('')
 const replacement = ref<CartonMarkAsset | null>(null)
 const usageLabels = { UNCLASSIFIED: '待分类', DRAFT: '待打版', PENDING: '待确认', READY: '已确认可用', HISTORY: '历史版本' }
 const usageFilter = ref('ALL')
@@ -217,7 +226,7 @@ async function saveStatus() {
 }
 function uploadRevision(asset: CartonMarkAsset) {
   if (!canWrite.value || busy.value || props.managementMode || usageOf(asset) === 'HISTORY' || asset.workflow?.superseded_by_asset_id || asset.photo_group_id || asset.kind === 'text') return
-  replacement.value = asset; pendingFiles.value = []; pendingOptions.value = []; results.value = []
+  replacement.value = asset; pendingFiles.value = []; pendingOptions.value = []; results.value = []; outcomeSlots.clear(); frozenOptions.clear()
   void nextTick(() => fileInput.value?.click())
 }
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -271,7 +280,7 @@ const kindFilter = ref('ALL')
 const bindingFilter = ref('ALL'), customerFilter = ref(''), sort = ref('LATEST')
 const customers = computed(() => [...new Set(entries.value.flatMap(asset => asset.orders.map(order => order.customer_name)))].sort((a, b) => a.localeCompare(b, 'zh-CN')))
 function resetFilters() { kindFilter.value = 'ALL'; onlyUnbound.value = false; bindingFilter.value = 'ALL'; customerFilter.value = ''; usageFilter.value = 'ALL'; orderTypeFilter.value = 'ALL' }
-function clearFilters() { query.value = ''; resetFilters() }
+function clearFilters() { query.value = ''; resetFilters(); if (props.cartonFilters) sort.value = 'LATEST' }
 const busy = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -387,46 +396,95 @@ async function refresh() {
 }
 
 function selectFiles(files: File[]) {
+  if (frozenOptions.size) { error.value = '请先核对上一件上传结果，再选择新文件。'; return }
   if (!canWrite.value || busy.value) return
   if (replacement.value && files.length > 1) { error.value = '每次请选择一个修改稿文件。'; return }
   pendingFiles.value = files
   pendingOptions.value = files.map(() => ({ status: replacement.value ? 'PENDING' : 'DRAFT', note: '', request_id: createRandomUuid(),
-    ...(replacement.value ? { previous_asset_id: replacement.value.id, previous_revision: replacement.value.revision } : {}) }))
+    ...(replacement.value ? { previous_asset_id: replacement.value.id,
+      previous_revision: replacement.value.id === props.initialAssetId
+        ? Math.max(replacement.value.revision, props.savedAudienceRevision ?? 0) : replacement.value.revision } : {}) }))
   results.value = []
+  frozenOptions.clear(); outcomeSlots.clear()
   error.value = ''
   if (fileInput.value) fileInput.value.value = ''
 }
 
-async function upload() {
+async function upload(only?: number) {
   if (!canWrite.value || busy.value || !pendingFiles.value.length) return
   const current = generation
   const factory = props.factoryId
   const files = [...pendingFiles.value]
   const options = pendingOptions.value.map(option => ({ ...option }))
+  const selected = only === undefined ? files.map((_, index) => index) : [only]
   if (!replacement.value && uploadSharing.value === 'SUPPLIER' && !recipients.value.some(row => row.id === uploadSupplierId.value)) {
     error.value = '请选择共享给哪家供应商，或选择仅内部可见。'; return
   }
-  if (!replacement.value) options.forEach(option => { option.sharing_mode = uploadSharing.value; option.supplier_id = uploadSharing.value === 'SUPPLIER' ? uploadSupplierId.value : undefined })
-  if (files.length > 50 || files.reduce((sum, file) => sum + file.size, 0) > 100 * 1024 * 1024 || files.some(file => file.size > 20 * 1024 * 1024)) {
+  if (files.length > 50 || files.reduce((sum, file) => sum + file.size, 0) > 100 * 1024 * 1024) {
     error.value = '每批最多 50 个文件、合计 100 MB，单个文件最多 20 MB。'
     return
   }
+  if (uploadOwners.value.length > 1 && !uploadOwners.value.some(owner => owner === uploadOwner.value) && !replacement.value) {
+    error.value = '请选择本次资料归属部门。'; return
+  }
   busy.value = true
   error.value = ''
+  const done = new Set<number>()
   try {
-    const outcomes = await cartonMarkApi.uploadAssets(factory, files, controller.signal, options)
-    if (current !== generation) return
-    results.value = outcomes
-    if (props.detailsOnly) addedRevisionIds.value.push(...outcomes.flatMap(result => result.asset && result.status !== 'failed' ? [result.asset.id] : []))
-    pendingFiles.value = files.filter((_, index) => !outcomes[index] || outcomes[index]?.status === 'failed')
-    pendingOptions.value = options.filter((_, index) => !outcomes[index] || outcomes[index]?.status === 'failed')
+    for (const index of selected) {
+      const file = files[index]!
+      const option = options[index]!
+      const key = option.request_id!
+      const body = frozenOptions.get(key) ?? {
+        ...option,
+        ...(!replacement.value ? { sharing_mode: uploadSharing.value,
+          supplier_id: uploadSharing.value === 'SUPPLIER' ? uploadSupplierId.value : undefined,
+          owner_department: uploadOwner.value || uploadOwners.value[0] } : {}),
+      }
+      activeUpload.value = file.name
+      let outcome: Awaited<ReturnType<typeof cartonMarkApi.uploadAssets>>[number] | undefined
+      const validation = validateUploadFile(file)
+      try {
+        if (validation) outcome = { file_name: file.name, status: 'failed', message: validation, asset: null }
+        else [outcome] = await cartonMarkApi.uploadAssets(factory, [file], controller.signal, [body])
+      } catch (cause) {
+        if (current !== generation) return
+        const status = responseStatus(cause)
+        if (status === undefined || status >= 500 || frozenOptions.has(key)) {
+          outcome = await checkUploadReceipt(() => cartonMarkApi.uploadResult(factory, key, controller.signal))
+          if (current !== generation) return
+          if (!outcome) {
+            frozenOptions.set(key, body)
+            error.value = `${file.name} 的保存结果待核对。请重试该件，后面的文件已暂停。`
+            break
+          }
+        } else {
+          outcome = { file_name: file.name, status: 'failed', message: getApiErrorMessage(cause), asset: null }
+        }
+      }
+      if (current !== generation) return
+      if (!outcome) {
+        frozenOptions.set(key, body)
+        error.value = `${file.name} 未返回保存结果，请原样重试该件。`
+        break
+      }
+      frozenOptions.delete(key)
+      const existing = outcomeSlots.get(key)
+      if (existing === undefined) {
+        outcomeSlots.set(key, results.value.length)
+        results.value.push(outcome)
+      } else results.value[existing] = outcome
+      if (outcome.status !== 'failed') {
+        done.add(index)
+        if (props.detailsOnly && outcome.asset) addedRevisionIds.value.push(outcome.asset.id)
+      }
+    }
+    pendingFiles.value = files.filter((_, index) => !done.has(index))
+    pendingOptions.value = options.filter((_, index) => !done.has(index))
     if (!pendingFiles.value.length) replacement.value = null
-    if (outcomes.some(result => result.asset && result.status !== 'failed')) emit('changed')
-    await refresh()
-  } catch (cause) {
-    if (current === generation) error.value = `上传结果尚未确认：${getApiErrorMessage(cause)}。请先刷新核实结果；保持原文件和选项不变重试会核实原请求，选择新文件才另建副本。`
+    if (done.size) { emit('changed'); await refresh() }
   } finally {
-    if (current === generation) busy.value = false
+    if (current === generation) { busy.value = false; activeUpload.value = '' }
   }
 }
 
@@ -558,7 +616,7 @@ watch([() => props.factoryId, () => props.supplierFactories?.join('\0'), () => p
   supplierSources.value = []
   results.value = []
   pendingFiles.value = []
-  pendingOptions.value = []; replacement.value = null; closeStatus()
+  pendingOptions.value = []; replacement.value = null; frozenOptions.clear(); outcomeSlots.clear(); uploadOwner.value = ''; activeUpload.value = ''; closeStatus()
   recipients.value = []; recipientsError.value = ''; recipientsLoading.value = false; uploadSharing.value = 'SUPPLIER'; uploadSupplierId.value = ''
   sharingAsset.value = null; closeTarget()
   closeBinding(); selectedPhotos.value = [...(props.initialPhotoIds || [])]; allOrders.value = []; gallery.value = []
@@ -598,13 +656,21 @@ onBeforeUnmount(() => { generation++; controller.abort() })
       <div class="flex flex-wrap items-center gap-3">
         <button type="button" :disabled="busy" class="inline-flex items-center gap-2 rounded-lg border bg-white px-3 py-2 font-semibold disabled:opacity-50" @click="chooseFiles"><UploadCloud class="size-4" />{{ replacement ? '选择修改稿文件' : '选择多个文件' }}</button>
         <span class="text-xs text-slate-500">{{ replacement ? '或拖入一个文件 · 最大 20 MB' : '或拖入文件 · 单个 20 MB · 每批最多 50 个 / 100 MB' }}</span>
-        <button type="button" :disabled="busy || !pendingFiles.length" class="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50" @click="upload">{{ busy ? '处理中…' : `上传入库${pendingFiles.length ? `（${pendingFiles.length}）` : ''}` }}</button>
+        <button type="button" :disabled="busy || !pendingFiles.length" class="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50" @click="upload()">{{ busy ? '处理中…' : `上传入库${pendingFiles.length ? `（${pendingFiles.length}）` : ''}` }}</button>
       </div>
+      <label v-if="pendingFiles.length && !replacement && uploadOwners.length > 1" class="mt-3 flex items-center gap-2 text-xs">资料归属部门
+        <select v-model="uploadOwner" :disabled="busy" class="rounded border bg-white px-2 py-1">
+          <option value="">请选择</option>
+          <option v-for="owner in uploadOwners" :key="owner" :value="owner">{{ owner === 'pmc-warehouse' ? '仓管' : owner === 'carton' ? '纸箱' : '业务' }}</option>
+        </select>
+      </label>
+      <p v-if="activeUpload" role="status" class="mt-2 text-xs">正在保存 {{ activeUpload }} · 已完成 {{ results.filter(row => row.status !== 'failed').length }} 件</p>
       <div v-if="pendingFiles.length" class="mt-3 max-h-72 space-y-3 overflow-y-auto">
         <div v-for="(file, index) in pendingFiles" :key="index" class="grid gap-2 rounded-lg border border-teal-100 bg-white p-3 sm:grid-cols-[minmax(0,1fr)_auto]">
           <p class="break-all text-xs font-semibold text-slate-700">{{ file.name }}</p>
           <select v-if="!detailsOnly" v-model="pendingOptions[index]!.status" :disabled="busy" :aria-label="`${file.name} 上传分类 ${index + 1}`" class="h-9 rounded-lg border px-2 text-xs"><option value="DRAFT">待打版</option><option value="PENDING">待确认</option><option v-if="!replacement" value="READY">已确认可用</option></select>
           <input v-model="pendingOptions[index]!.note" :disabled="busy" maxlength="500" :aria-label="`${file.name} 资料备注 ${index + 1}`" :placeholder="pendingOptions[index]!.status === 'READY' ? '确认依据（选填），如客户邮件、签样或历史确认稿' : '资料备注（选填）'" class="h-9 rounded-lg border px-3 text-xs sm:col-span-2">
+          <button type="button" :disabled="busy" class="justify-self-start text-xs text-teal-800 underline" @click="upload(index)">仅上传这件</button>
         </div>
       </div>
       <p class="mt-2 text-xs text-slate-500">{{ replacement ? '修改稿另存为新版本，沿用原来的共享和订单关联；上传后回资料库管理状态。' : '每份文件可单独选择分类，上传后仍可修改；已确认的历史稿可直接登记为“已确认可用”。' }}</p>
@@ -659,7 +725,11 @@ onBeforeUnmount(() => { generation++; controller.abort() })
       <button type="button" :aria-current="usageFilter === 'ALL' ? 'page' : undefined" class="rounded-lg border px-3 py-2 text-xs font-semibold" :class="usageFilter === 'ALL' ? 'border-teal-600 bg-teal-700 text-white' : 'bg-white text-slate-600'" @click="usageFilter = 'ALL'">全部</button>
       <button v-for="state in (['DRAFT', 'PENDING', 'READY', 'UNCLASSIFIED', 'HISTORY'] as const)" :key="state" type="button" :aria-current="usageFilter === state ? 'page' : undefined" class="rounded-lg border px-3 py-2 text-xs font-semibold" :class="usageFilter === state ? 'border-teal-600 bg-teal-700 text-white' : 'bg-white text-slate-600'" @click="usageFilter = state">{{ usageLabels[state] }} <span class="ml-1 tabular-nums">{{ entries.filter(asset => usageOf(asset) === state).length }}</span></button>
     </nav>
-    <CartonFilterBar v-if="!orderId && !detailsOnly" label="箱唛资料筛选" class="mt-4 rounded-lg"><label v-if="search === undefined">关键字<input v-if="search === undefined" v-model="query" aria-label="搜索箱唛资料" placeholder="搜索合同号、客户、货号或文件名…" class="h-10 min-w-0 basis-full flex-1 rounded-lg border border-slate-200 bg-white px-3 text-sm sm:basis-auto"></label><label>文件格式<select v-model="kindFilter" aria-label="箱唛文件类型" class="h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm"><option value="ALL">全部格式</option><option value="pdf">PDF</option><option value="excel">Excel</option><option value="image">图片</option><option value="text">文字</option></select></label><label>订单类型<select v-model="orderTypeFilter" aria-label="箱唛关联订单类型" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="ALL">全部订单类型</option><option v-for="(label, kind) in orderKindLabels" :key="kind" :value="kind">{{ label }}</option></select></label><label>客户<select v-model="customerFilter" aria-label="箱唛客户筛选" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="">全部客户</option><option v-for="customer in customers" :key="customer">{{ customer }}</option></select></label><label>关联状态<select v-model="bindingFilter" aria-label="箱唛关联状态" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="ALL">全部关联状态</option><option v-for="(label, state) in statuses" :key="state" :value="state">{{ label }}</option></select></label><label>排序<select v-model="sort" aria-label="箱唛资料排序" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="LATEST">最近上传的合同优先</option><option value="CONTRACT">合同号排序</option><option value="CUSTOMER">客户排序</option></select></label><label class="carton-filter-check"><input v-model="onlyUnbound" type="checkbox">只看待关联</label><template #actions><button type="button" class="h-10 rounded-lg border bg-white px-3 text-xs" @click="clearFilters">清除筛选</button><button type="button" class="h-10 rounded-lg border bg-white px-3 text-xs" @click="sort = 'LATEST'">恢复默认排序</button></template><template #footer><span class="whitespace-nowrap text-xs text-slate-500">{{ visible.length }} 份资料</span></template></CartonFilterBar>
+    <CartonFilterBar :unified-buttons="!!cartonFilters" v-if="!orderId && !detailsOnly" :inline-actions="!!cartonFilters" :active-more="[kindFilter !== 'ALL', sort !== 'LATEST', onlyUnbound]" label="箱唛资料筛选" class="mt-4 rounded-lg"><label v-if="search === undefined">关键字<input v-if="search === undefined" v-model="query" aria-label="搜索箱唛资料" placeholder="搜索合同号、客户、货号或文件名…" class="h-10 min-w-0 basis-full flex-1 rounded-lg border border-slate-200 bg-white px-3 text-sm sm:basis-auto"></label><label v-if="!cartonFilters">文件格式<select v-model="kindFilter" aria-label="箱唛文件类型" class="h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm"><option value="ALL">全部格式</option><option value="pdf">PDF</option><option value="excel">Excel</option><option value="image">图片</option><option value="text">文字</option></select></label><label>订单类型<select v-model="orderTypeFilter" aria-label="箱唛关联订单类型" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="ALL">全部订单类型</option><option v-for="(label, kind) in orderKindLabels" :key="kind" :value="kind">{{ label }}</option></select></label><label>客户<select v-model="customerFilter" aria-label="箱唛客户筛选" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="">全部客户</option><option v-for="customer in customers" :key="customer">{{ customer }}</option></select></label><label>关联状态<select v-model="bindingFilter" aria-label="箱唛关联状态" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="ALL">全部关联状态</option><option v-for="(label, state) in statuses" :key="state" :value="state">{{ label }}</option></select></label><label v-if="!cartonFilters">排序<select v-model="sort" aria-label="箱唛资料排序" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="LATEST">最近上传的合同优先</option><option value="CONTRACT">合同号排序</option><option value="CUSTOMER">客户排序</option></select></label><label v-if="!cartonFilters" class="carton-filter-check"><input v-model="onlyUnbound" type="checkbox">只看待关联</label><template v-if="cartonFilters" #more>
+<label>文件格式<select v-model="kindFilter" aria-label="箱唛文件类型" class="h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm"><option value="ALL">全部格式</option><option value="pdf">PDF</option><option value="excel">Excel</option><option value="image">图片</option><option value="text">文字</option></select></label>
+<label>排序<select v-model="sort" aria-label="箱唛资料排序" class="h-10 rounded-lg border bg-white px-3 text-sm"><option value="LATEST">最近上传的合同优先</option><option value="CONTRACT">合同号排序</option><option value="CUSTOMER">客户排序</option></select></label>
+<label class="carton-filter-check"><input v-model="onlyUnbound" type="checkbox">只看待关联</label>
+</template><template #actions><button type="button" :class="cartonFilters ? undefined : 'h-10 rounded-lg border bg-white px-3 text-xs'" @click="clearFilters">{{ cartonFilters ? '清空筛选' : '清除筛选' }}</button><button v-if="!cartonFilters" type="button" class="h-10 rounded-lg border bg-white px-3 text-xs" @click="sort = 'LATEST'">恢复默认排序</button></template><template #footer><span class="whitespace-nowrap text-xs text-slate-500">{{ visible.length }} 份资料</span></template></CartonFilterBar>
     <div v-if="canWrite && !detailsOnly" class="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-600">
       <span>已选 {{ selectedPhotoAssets.length }} 张照片</span>
       <button type="button" :disabled="busy || selectedPhotoAssets.length < 2 || selectedPhotoAssets.length > 50" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 font-semibold text-teal-700 disabled:opacity-50" @click="createPhotoGroup">组成照片组</button>
@@ -782,7 +852,11 @@ onBeforeUnmount(() => { generation++; controller.abort() })
         <div class="flex items-center justify-between gap-3"><h3 class="font-bold">修改资料状态</h3><button type="button" :disabled="busy" aria-label="关闭资料状态" @click="closeStatus">关闭</button></div>
         <p class="break-all text-sm text-slate-600">{{ statusEditing.file_name }} · V{{ statusEditing.workflow?.version || 1 }}</p>
         <label class="block text-sm font-semibold">资料状态<select v-model="statusValue" :disabled="busy || !!statusEditing.workflow?.superseded_by_asset_id" aria-label="箱唛资料状态" class="mt-2 h-10 w-full rounded-lg border px-3"><option value="DRAFT">待打版</option><option value="PENDING">待确认</option><option value="READY">已确认可用</option><option value="HISTORY">历史版本 / 作废</option></select></label>
-        <label class="block text-sm font-semibold">{{ statusValue === 'READY' ? '确认依据（选填）' : '备注（选填）' }}<textarea v-model="statusNote" :disabled="busy" aria-label="箱唛资料状态备注" maxlength="500" rows="3" class="mt-2 w-full rounded-lg border p-3 text-sm" placeholder="例如客户邮件、签样、历史确认稿，或待修改内容"></textarea></label>
+        <div class="space-y-1.5">
+          <label class="block text-sm font-semibold">{{ statusValue === 'READY' ? '确认依据（选填）' : '备注（选填）' }}</label>
+          <CartonReasonQuickPicks v-model="statusNote" :options="CARTON_REASON_PRESETS.markStatusNote" :disabled="busy" />
+          <textarea v-model="statusNote" :disabled="busy" aria-label="箱唛资料状态备注" maxlength="500" rows="3" class="mt-1 w-full rounded-lg border p-3 text-sm" placeholder="可点选上方常见理由，或自行补充说明（选填）"></textarea>
+        </div>
         <p v-if="statusValue === 'READY' && statusEditing.workflow?.previous_asset_id" class="text-xs text-amber-700">确认此修改稿后，原稿会移入历史版本。</p>
         <p v-if="statusEditing.workflow?.superseded_by_asset_id" class="text-xs text-slate-500">此稿已被新版本替代，可查看记录或补充备注。</p>
         <p class="text-xs text-slate-500">系统记录操作人、时间和具体版本；资料分类不替代内容核对及 QC 审核。</p>

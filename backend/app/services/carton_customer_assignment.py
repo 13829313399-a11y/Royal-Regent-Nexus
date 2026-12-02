@@ -97,6 +97,7 @@ def workspace(db, user, factory, *, summary=False):
         revision=row.revision, status=row.status,
         owner=dict(id=owners[row.id], name=names.get(owners[row.id], "账号已停用")) if row.id in owners else None,
         can_manage=manager or (eligible(user, factory) and owners.get(row.id) == user.id),
+        can_release=owners.get(row.id) == user.id and (manager or eligible(user, factory)),
         can_claim=eligible(user, factory) and row.status == "ACTIVE" and row.id not in restricted,
         users=[dict(id=b.user_id, name=names.get(b.user_id, "账号已停用")) for b in bindings if b.customer_id == row.id])
         for row in customers])
@@ -142,6 +143,22 @@ def claim(db, user, customer_id, payload):
     db.add(Assignment(customer_id=customer.id, factory_id=factory, user_id=user.id))
     db.add(Owner(customer_id=customer.id, factory_id=factory, user_id=user.id))
     return _finish(db, user, customer, [], [user.id], None, user.id, "员工自主认领客户", "CUSTOMER_RESPONSIBILITY_CLAIMED")
+
+
+def release(db, user, customer_id, payload):
+    factory = payload.factory_id
+    user, customer = _locked_actor_customer(db, user, factory, customer_id, payload.expected_revision)
+    owner = db.get(Owner, customer.id)
+    if not allowed(user, factory, "read") or owner is None or owner.user_id != user.id:
+        raise HTTPException(403, "只有本厂客户负责人可以退出负责")
+    bindings = list(db.scalars(select(Assignment).where(Assignment.customer_id == customer.id, Assignment.factory_id == factory)))
+    if any(binding.user_id != user.id for binding in bindings):
+        raise HTTPException(409, "该客户仍有协作人员，请先移除协作人员，或联系主管转交负责人")
+    before = [binding.user_id for binding in bindings]
+    for binding in bindings:
+        db.delete(binding)
+    db.delete(owner)
+    return _finish(db, user, customer, before, [], user.id, None, "负责人主动退出，客户恢复未认领", "CUSTOMER_RESPONSIBILITY_RELEASED")
 
 
 def save(db, user, customer_id, payload):

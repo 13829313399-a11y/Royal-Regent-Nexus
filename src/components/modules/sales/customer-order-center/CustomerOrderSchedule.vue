@@ -13,6 +13,7 @@ import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { listShippingTasks, type ShippingScheduleTask } from '@/api/shippingTasks'
 import CustomerOrderLedger from './CustomerOrderLedger.vue'
 import CasdonWorkbookTools from './CasdonWorkbookTools.vue'
+import BuzzBeeScheduleBook from './BuzzBeeScheduleBook.vue'
 
 const props = withDefaults(defineProps<{ factoryId: string; factoryName: string; workbookToolsEnabled?: boolean; historyImportEnabled?: boolean; localOnly?: boolean }>(), { workbookToolsEnabled: true, historyImportEnabled: true, localOnly: false })
 const emit = defineEmits<{ import: []; feedback: [context: FeedbackContext] }>()
@@ -26,6 +27,10 @@ const loading = ref(false)
 const message = ref('')
 const customerMessage = ref('')
 const draft = ref<AppliedFilters>({ customerCode: '', q: '', dateFrom: '', dateTo: '' })
+const bookRef = ref<InstanceType<typeof BuzzBeeScheduleBook> | null>(null)
+const showSavedOrders = ref(false)
+const buzzbeeSelected = computed(() => !props.localOnly && props.factoryId === 'huaxing' && draft.value.customerCode === 'buzzbee')
+const onlineBook = computed(() => buzzbeeSelected.value && !showSavedOrders.value)
 const applied = ref<AppliedFilters | null>(null)
 const schedule = ref<CustomerOrderScheduleResult | null>(null)
 function initialPages(): Record<SectionKey, number> {
@@ -74,6 +79,7 @@ function pageCount(key: SectionKey) {
 }
 
 function resetForFactory() {
+  showSavedOrders.value = false
   customersRequestSequence += 1
   scheduleRequestSequence += 1
   shippingRequestSequence += 1
@@ -96,7 +102,7 @@ function resetForFactory() {
 
 async function loadShippingSchedule() {
   const factoryId = props.factoryId
-  if (!factoryId) return
+  if (!factoryId || !props.localOnly) return
   const token = ++shippingRequestSequence
   shippingBusy.value = true
   shippingMessage.value = ''
@@ -121,6 +127,7 @@ function shippingStatusLabel(status: string) {
 }
 
 function resetForCustomer() {
+  showSavedOrders.value = false
   scheduleRequestSequence += 1
   loading.value = false
   message.value = ''
@@ -221,6 +228,11 @@ async function loadSchedule(resetColumns = false, keepDetail = false, background
 }
 
 function applyFilters() {
+  if (bookRef.value?.hasPending()) {
+    message.value = '请先保存或放弃当前编辑。'
+    return
+  }
+  if (buzzbeeSelected.value) showSavedOrders.value = true
   if (!draft.value.customerCode) {
     schedule.value = null
     applied.value = null
@@ -369,13 +381,14 @@ watch(() => props.factoryId, () => {
       <div>
         <p class="customer-schedule__eyebrow">客户订单中心</p>
         <h2>{{ factoryName }}客户排期</h2>
-        <p v-if="is360Selected">选择客户后查看已保存订单。360 按现有验货日期归类，走货情况独立显示，数量汇总按订单只计算一次。</p>
+        <p v-if="onlineBook">在客户工作表中维护排期，也可查询已保存的正式订单。</p>
+        <p v-else-if="is360Selected">选择客户后查看已保存订单。360 按现有验货日期归类，走货情况独立显示，数量汇总按订单只计算一次。</p>
         <p v-else>选择客户后查看已保存订单。未走货、已走货和已取消订单分开列示，数量汇总按订单只计算一次。</p>
       </div>
-      <button class="customer-schedule__button customer-schedule__button--primary" type="button" @click="emit('import')">导入客户订单</button>
+      <button v-if="localOnly" class="customer-schedule__button customer-schedule__button--primary" type="button" @click="emit('import')">导入客户订单</button>
     </header>
 
-    <section class="shipping-schedule mb-4 rounded-xl border border-slate-200 bg-white p-4" aria-label="客户订单中心船务排期">
+    <section v-if="localOnly" class="shipping-schedule mb-4 rounded-xl border border-slate-200 bg-white p-4" aria-label="客户订单中心船务排期">
       <h3 class="text-[14px] font-bold text-slate-900">船务排期（来自邮件导入）</h3>
       <p class="mt-1 text-[11px] text-slate-500">从船务管理的邮件导入结果拿取 SO 排期，可按订仓号 / 客户 / 港口筛选；确认建单后的排期会出现在这里。</p>
       <div class="mt-3 flex flex-wrap items-end gap-2">
@@ -413,10 +426,14 @@ watch(() => props.factoryId, () => {
           <option v-for="customer in customers" :key="customer.code" :value="customer.code">{{ customer.name }}（{{ customer.code }}）</option>
         </select>
       </label>
+      <template v-if="!onlineBook">
       <label>订单号或货号<input v-model="draft.q" type="search" placeholder="输入后点击查询"></label>
       <label>交期从<input v-model="draft.dateFrom" type="date"></label>
       <label>交期至<input v-model="draft.dateTo" type="date"></label>
       <button class="customer-schedule__button" type="submit" :disabled="loading">{{ loading ? '查询中…' : '查询' }}</button>
+      </template>
+      <button v-if="onlineBook" class="customer-schedule__button" type="submit">查看已保存订单</button>
+      <button v-else-if="buzzbeeSelected" class="customer-schedule__button" type="button" @click="showSavedOrders = false">返回在线排期</button>
     </form>
     <p v-if="customerMessage" class="customer-schedule__message">{{ customerMessage }}</p>
     <p v-if="message" class="customer-schedule__message">{{ message }}</p>
@@ -438,7 +455,8 @@ watch(() => props.factoryId, () => {
 
     <CasdonWorkbookTools v-if="workbookToolsEnabled && factoryId === 'huadeng' && draft.customerCode === 'casdon'" :key="factoryId + draft.customerCode" :factory-id="factoryId" />
 
-    <template v-if="schedule">
+    <BuzzBeeScheduleBook v-if="onlineBook" ref="bookRef" />
+    <template v-if="schedule && !onlineBook">
       <section class="customer-schedule__summary" aria-label="订单汇总">
         <div><span>客户</span><strong>{{ customerName }}</strong></div>
         <div><span>订单数</span><strong>{{ schedule.summary.order_count }}</strong></div>

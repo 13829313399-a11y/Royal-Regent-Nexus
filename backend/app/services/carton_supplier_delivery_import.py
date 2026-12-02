@@ -97,9 +97,11 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
     # Confirmation supplies private, already validated server-generated rows.
     # Candidate identities and demand are still read freshly under its locks.
     rows = _parse_source_rows(filename, content, selections) if _parsed_rows is None else _parsed_rows
-    workspaces = {factory: portal.workspace(db, user, factory) for factory in factories}
-    from app.services import carton_special_requests as special
-    special_orders = {factory: special.workspace(db, user, factory, external=True)['items'] for factory in factories}
+    factories &= {row.get("destination_factory_id") for row in rows}
+    workspaces = {factory: portal.workspace(db, user, factory, include_shipments=False) for factory in factories}
+    suppliers = {factory: portal.supplier_access(db, user, factory, "carton_supplier:edit") for factory in factories}
+    archived_numbers = {factory: special_import.archived_order_numbers(db, factory, vendor.id)
+                        for factory, vendor in suppliers.items()}
     # One paper can have ordinary and B demand. Preserve both explicit source
     # identities; never merge their quotas or infer a replacement responsibility.
     for workspace in workspaces.values():
@@ -107,7 +109,7 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
             dict(order, issue_id=source["issue_id"], document_no=source["document_no"],
                 planned_date=source["planned_date"], awaiting_issue=False, lines=source["lines"],
                 replenishment=True, responsibility=source["responsibility"])
-            for source in order.get("replenishment_sources", [])]]]
+            for source in order.get("replenishment_sources", []) if not source.get("cancelled")]]]
     groups = {}
     for source_row in rows:
         factory = source_row.get("destination_factory_id") or ""
@@ -143,21 +145,32 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
             item["reason"] = "发货数量或送货日期无效"
             continue
         contract_orders = [order for order in workspaces[factory]["orders"]
-            if _same_text(order["contract_no"], source_row["contract_no"])] if source_row.get("contract_no") else []
+            if order.get("order_kind", "REGULAR") == "REGULAR" and _same_text(order["contract_no"], source_row["contract_no"])] if source_row.get("contract_no") else []
         orders = [order for order in contract_orders if _same_text(order["item_no"], source_row["item_no"])]
-        selected = chosen.get((item['source_sheet'], item['source_row']))
-        typed = special_import.matches(source_row, special_orders[factory])
-        if (_dongkang_identity(source_row.get("contract_no")) and not _dongkang_identity(source_row.get("item_no"))
-                and not (len(typed) == 1 and not contract_orders)):
+        # New sample and workshop papers may have no contract/item. A real SP
+        # document on the original note is sufficient to identify the order.
+        main_special = [order for order in workspaces[factory]["orders"] if order.get("order_kind") in {"SAMPLE", "WORKSHOP_MISC"}
+            and any(_same_text(order["order_no"], source_row.get(field) or "") for field in ("contract_no", "item_no"))]
+        if main_special:
+            main_ids = {order["id"] for order in main_special}
+            if len(main_ids) > 1 or any(order["id"] not in main_ids for order in orders):
+                item["requires_source_correction"] = True
+                item["reason"] = "送货单号与合同货号指向不同订单，请核对原单"
+                continue
+            orders = main_special
+            item["order_kind"] = "SAMPLE" if main_special[0]["order_kind"] == "SAMPLE" else "MISC"
+        if _dongkang_identity(source_row.get("contract_no")) in archived_numbers[factory]:
+            item["requires_source_correction"] = True
+            item["reason"] = ("原单号同时对应主订单和历史申请，请核对原送货单" if orders else
+                              "该单号属于历史纸品申请，只可追溯原送货单")
+            continue
+        if _dongkang_identity(source_row.get("contract_no")) and not _dongkang_identity(source_row.get("item_no")) and not main_special:
             item["requires_source_correction"] = True
             item["reason"] = "缺少货号，请补齐原送货单货号后重新导入；已填正式合同不能直接归入无单待核"
-            if not typed:
-                continue
-        if typed or (not contract_orders and str(source_row.get('contract_no') or '').strip().upper().startswith('SP-')):
-            if contract_orders and typed:
-                item['reason'] = '原单号同时对应正式合同与样板或杂单，请核对供应商原单'
-            else:
-                special_import.match_row(item, source_row, typed, selected)
+            continue
+        if not orders and str(source_row.get("contract_no") or "").strip().upper().startswith("SP-"):
+            item["requires_source_correction"] = True
+            item["reason"] = "未找到此厂区的样板或杂单，请核对原送货单号"
             continue
         if not orders:
             if all(source_row.get(key) not in (None, "", "待复核")
@@ -168,6 +181,16 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
             continue
         candidates = [(order, line) for order in orders for line in order["lines"]
             if Decimal(line["required_quantity"]) > 0 and (not order.get("replenishment") or Decimal(line["remaining_to_ship"]) > 0)]
+        original_item = source_row.get("item_no") or ""
+        if main_special and original_item and not _same_text(original_item, main_special[0]["order_no"]):
+            identified = [(order, line) for order, line in candidates if line.get("item_no") or order.get("item_no")]
+            if identified:
+                candidates = [(order, line) for order, line in identified if _same_text(
+                    line.get("item_no") or order.get("item_no"), original_item)]
+                if not candidates:
+                    item["requires_source_correction"] = True
+                    item["reason"] = "原单客户料号与所指样板或杂单纸品不一致，请核对原单"
+                    continue
         checked = [(order, line, material_conflicts(source_row, line, dongkang_delivery=True))
                    for order, line in candidates]
         candidates = [(order, line) for order, line, conflicts in checked if not conflicts]
@@ -179,6 +202,9 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
             "responsibility": order.get("responsibility")} for order, line in candidates] if len(candidates) > 1 else []
         selected = chosen.get((item["source_sheet"], item["source_row"]))
         if selected:
+            if selected.get("free_confirmed") and not main_special:
+                item["reason"] = "仅可对已匹配的样板或杂单原表确认免费"
+                continue
             if selected.get('source_kind', 'REGULAR') != 'REGULAR':
                 item['reason'] = '所选订单类型与当前原单不一致'
                 continue
@@ -209,6 +235,8 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
             item["reason"] = line["shipping_blocked_reason"]
         elif quantity > Decimal(line["remaining_to_ship"]):
             item["reason"] = f"发货数量超过剩余未送 {line['remaining_to_ship']} {line['unit']}"
+        elif main_special and order.get("responsibility") != "SUPPLIER":
+            special_import.validate_native_price(item, selected)
         else:
             item.update(status="READY", reason="已匹配")
     for group in groups.values():
@@ -223,7 +251,7 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
         receipt_exists = False
         if factory in factories and note_no:
             from app.services.carton_supplier_evidence_guard import ensure_evidence_open
-            supplier = portal.supplier_access(db, user, factory, "carton_supplier:edit")
+            supplier = suppliers[factory]
             try:
                 ensure_evidence_open(db, factory, supplier.id, group["delivery_date"])
             except HTTPException as error:
@@ -265,9 +293,12 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
             group["issues"].append("一张送货单最多 200 条纸品")
         group["existing_receipt_count"] = 0
         if factory in factories and note_no and not group["issues"] and all(row.get("receipt_link_eligible") for row in group["rows"]):
-            by_id = {line["id"]: line | {"contract_no": order["contract_no"], "item_no": order["item_no"],
-                "currency": db.get(portal.CartonOrderLine, line["id"]).currency}
-                for order in workspaces[factory]["orders"] for line in order["lines"]}
+            paper_ids = {row["order_line_id"] for row in group["rows"]}
+            currencies = dict(db.execute(select(portal.CartonOrderLine.id, portal.CartonOrderLine.currency)
+                .where(portal.CartonOrderLine.id.in_(paper_ids))).all())
+            by_id = {line["id"]: line | {"contract_no": order["contract_no"], "item_no": line.get("item_no") or order["item_no"],
+                "currency": currencies[line["id"]]}
+                for order in workspaces[factory]["orders"] for line in order["lines"] if line["id"] in paper_ids}
             papers = [by_id[row["order_line_id"]] | {"order_line_id": row["order_line_id"], "quantity": row["delivered_quantity"]} for row in group["rows"]]
             supplier = portal.supplier_access(db, user, factory, "carton_supplier:edit")
             group["existing_receipt_count"] = len(receipt_link.matching_receipts(db, factory, supplier.id, papers, note_no=note_no))
@@ -277,6 +308,46 @@ def preview(db, user, filename, content, row_selections=None, *, _parsed_rows=No
         if receipt_exists:
             group["issues"].append("此单号已有收料；后补原文件请选择仅关联已有入库")
     return {"filename": filename, "sha256": digest, "row_count": len(rows), "groups": list(groups.values())}
+
+
+def _confirmed_shipment(db, user, factory, note_no, mode, request_id, selected_rows):
+    import json
+    from app.models.carton_procurement import CartonAuditEvent
+    from app.models.carton_special_requests import UnifiedDelivery
+    from app.services import carton_unified_deliveries as unified
+
+    old_group = db.scalar(select(UnifiedDelivery).where(UnifiedDelivery.factory_id == factory,
+        UnifiedDelivery.created_by == user.id, UnifiedDelivery.request_key == request_id))
+    if old_group:
+        supplier = portal.supplier_access(db, user, factory, 'carton_supplier:edit')
+        if manual_evidence.manual_group(db, factory, supplier.id, note_no):
+            return None
+        if old_group.supplier_id != supplier.id:
+            raise HTTPException(403, '账号无权访问此供应商的原送货单')
+        event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.entity_id == old_group.id,
+            CartonAuditEvent.factory_id == factory, CartonAuditEvent.event_type == 'SUPPLIER_DELIVERY_IMPORTED'))
+        saved = json.loads(event.detail_json) if event else {}
+        if mode != 'SHIPMENT' or not event or saved.get('source_file', {}).get('row_selections', []) != selected_rows:
+            raise HTTPException(409, '此原文件已按另一订单选择或方式登记，请核对原送货单')
+        return unified.project(db, user, factory, old_group.id, external=True)
+    existing = db.scalar(select(SupplierShipment).where(SupplierShipment.factory_id == factory,
+        SupplierShipment.created_by == user.id, SupplierShipment.request_id == request_id))
+    if existing:
+        supplier = portal.supplier_access(db, user, factory, "carton_supplier:edit")
+        if manual_evidence.manual_group(db, factory, supplier.id, note_no):
+            return None
+        if existing.supplier_id != supplier.id:
+            raise HTTPException(403, "账号无权访问此供应商的原送货单")
+        evidence = db.scalar(select(portal.CartonAuditEvent).where(portal.CartonAuditEvent.entity_id == existing.id,
+            portal.CartonAuditEvent.event_type == "SUPPLIER_SHIPMENT_CREATED", portal.CartonAuditEvent.factory_id == factory))
+        saved = json.loads(evidence.detail_json) if evidence else {}
+        old_mode = saved.get("registration_mode", "SHIPMENT")
+        if saved.get("source_file", {}).get("row_selections", []) != selected_rows:
+            raise HTTPException(409, "此原文件已按另一订单选择登记，请核对原送货单")
+        if old_mode != mode:
+            raise HTTPException(409, "此原文件已按另一种提交方式登记，不可改为再次发货")
+        return portal.shipment_out(db, existing)
+    return None
 
 
 def confirm(db, user, filename, content, expected_sha256, selections, row_selections=None, *, refresh_actor=None):
@@ -297,11 +368,31 @@ def confirm(db, user, filename, content, expected_sha256, selections, row_select
         for factory in sorted({key[0] for key in keys}):
             portal._lock_receipt_factory(db, factory)
         user = refresh_actor() if refresh_actor else fresh_actor(db, user.id)
+        coordinates = {}
+        for row in rows:
+            key = row.get("destination_factory_id") or "", row.get("delivery_note_no") or ""
+            coordinates.setdefault(key, set()).add((row["source_sheet"], row["source_row"]))
+        choices_by_note = {key: [item for item in row_selections if
+            (item["source_sheet"], item["source_row"]) in coordinates.get(key, ())] for key in keys}
+        replayed = {}
+        for factory, note_no, mode in selections:
+            key = factory, note_no
+            if key in coordinates:
+                saved = _confirmed_shipment(db, user, factory, note_no, mode,
+                    _request_id(expected_sha256, factory, note_no), choices_by_note[key])
+                if saved is not None:
+                    replayed[key] = saved
+        if len(replayed) == len(keys):
+            db.commit()
+            return {"shipments": [replayed[factory, note] for factory, note, _ in sorted(selections)]}
         result = preview(db, user, filename, content, row_selections, _parsed_rows=rows)
         groups = {(group["factory_id"], group["delivery_note_no"]): group for group in result["groups"]}
         if any(key not in groups for key in keys):
             raise HTTPException(422, "所选送货单不在上传文件中")
         for factory, note_no, mode in sorted(selections):
+            if (factory, note_no) in replayed:
+                sent.append(replayed[factory, note_no])
+                continue
             group = groups[(factory, note_no)]
             if group.get("manual_delivery_id"):
                 if mode != "EXISTING_RECEIPT":
@@ -314,44 +405,7 @@ def confirm(db, user, filename, content, expected_sha256, selections, row_select
                     {"filename": filename, "sha256": expected_sha256}))
                 continue
             request_id = _request_id(expected_sha256, factory, note_no)
-            from app.models.carton_special_requests import UnifiedDelivery
-            from app.services import carton_unified_deliveries as unified
-            from app.models.carton_procurement import CartonAuditEvent
-            import json
-            selected_rows = [item for item in row_selections if (item['source_sheet'], item['source_row']) in
-                {(row['source_sheet'], row['source_row']) for row in group['rows']}]
-            old_group = db.scalar(select(UnifiedDelivery).where(UnifiedDelivery.factory_id == factory,
-                UnifiedDelivery.created_by == user.id, UnifiedDelivery.request_key == request_id))
-            if old_group:
-                supplier = portal.supplier_access(db, user, factory, 'carton_supplier:edit')
-                if old_group.supplier_id != supplier.id:
-                    raise HTTPException(403, '账号无权访问此供应商的原送货单')
-                event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.entity_id == old_group.id,
-                    CartonAuditEvent.factory_id == factory, CartonAuditEvent.event_type == 'SUPPLIER_DELIVERY_IMPORTED'))
-                saved = json.loads(event.detail_json) if event else {}
-                if mode != 'SHIPMENT' or not event or saved.get('source_file', {}).get('row_selections', []) != selected_rows:
-                    raise HTTPException(409, '此原文件已按另一订单选择或方式登记，请核对原送货单')
-                sent.append(unified.project(db, user, factory, old_group.id, external=True))
-                continue
-            existing = db.scalar(select(SupplierShipment).where(SupplierShipment.factory_id == factory,
-                SupplierShipment.created_by == user.id, SupplierShipment.request_id == request_id))
-            if existing:
-                supplier = portal.supplier_access(db, user, factory, "carton_supplier:edit")
-                if existing.supplier_id != supplier.id:
-                    raise HTTPException(403, "账号无权访问此供应商的原送货单")
-                import json
-                evidence = db.scalar(select(portal.CartonAuditEvent).where(portal.CartonAuditEvent.entity_id == existing.id,
-                    portal.CartonAuditEvent.event_type == "SUPPLIER_SHIPMENT_CREATED", portal.CartonAuditEvent.factory_id == factory))
-                saved = json.loads(evidence.detail_json) if evidence else {}
-                old_mode = saved.get("registration_mode", "SHIPMENT")
-                source_coordinates = {(item["source_sheet"], item["source_row"]) for item in group["rows"]}
-                selected_rows = [item for item in row_selections if (item["source_sheet"], item["source_row"]) in source_coordinates]
-                if saved.get("source_file", {}).get("row_selections", []) != selected_rows:
-                    raise HTTPException(409, "此原文件已按另一订单选择登记，请核对原送货单")
-                if old_mode != mode:
-                    raise HTTPException(409, "此原文件已按另一种提交方式登记，不可改为再次发货")
-                sent.append(portal.shipment_out(db, existing))
-                continue
+            selected_rows = choices_by_note[factory, note_no]
             if not group["receipt_link_ready" if mode == "EXISTING_RECEIPT" else "ready"]:
                 problem = next((row["reason"] for row in group["rows"] if row["status"] == "BLOCKED"), "")
                 raise HTTPException(409, f"送货单 {note_no} 无法确认：{problem or '；'.join(group['issues'])}")
@@ -362,26 +416,17 @@ def confirm(db, user, filename, content, expected_sha256, selections, row_select
                     for row in group['rows'] if row['order_line_id']},
                 "delivery_unit_prices": {row['order_line_id']: row['unit_price']
                     for row in group['rows'] if row['order_line_id']}}
-            if any(row.get('source_kind') == 'SPECIAL' for row in group['rows']):
-                if mode != 'SHIPMENT':
-                    raise HTTPException(409, '样板或杂单原表请使用当前送货流程，不能套用正单后补入库关联')
-                chosen = {(item['source_sheet'], item['source_row']) for item in selected_rows}
-                if any((row['source_sheet'], row['source_row']) not in chosen for row in group['rows']
-                       if row.get('source_kind') == 'SPECIAL'):
-                    raise HTTPException(409, '请重新预览并核对样板或杂单的当前需求版本')
-                from app.schemas.carton_supplier_portal import UnmatchedShipLine
-                extra = [UnmatchedShipLine(**{key: row.get(key) for key in (
-                    'source_sheet', 'source_row', 'contract_no', 'item_no', 'packaging_type',
-                    'paper_quality', 'specification', 'unit')}, quantity=row['delivered_quantity'],
-                    unit_price=row['unit_price']) for row in group['rows'] if row['status'] == 'AD_HOC_REVIEW']
-                sent.append(unified.dispatch(db, user, special_import.dispatch_payload(factory, request_id, group),
-                    commit=False, source=source, unmatched_lines=extra))
-                continue
+            reviewed = {(item['source_sheet'], item['source_row']) for item in selected_rows}
+            if any((row['source_sheet'], row['source_row']) not in reviewed for row in group['rows']
+                   if row.get('order_kind') in {'SAMPLE', 'MISC'}):
+                raise HTTPException(409, '请重新预览并核对样板或杂单的当前订单版本')
             payload = ShipmentCreate(factory_id=factory, request_id=request_id, delivery_note_no=note_no,
                 registration_mode=mode,
                 delivery_date=date.fromisoformat(group["delivery_date"]), lines=[{
                     "order_line_id": row["order_line_id"], "issue_id": row["issue_id"],
-                    "quantity": row["delivered_quantity"]} for row in group["rows"] if row["status"] == "READY" or mode == "EXISTING_RECEIPT"],
+                    "quantity": row["delivered_quantity"],
+                    **({"unit_price": row["unit_price"], "free_confirmed": True} if row.get("free_confirmed") else {})
+                } for row in group["rows"] if row["status"] == "READY" or mode == "EXISTING_RECEIPT"],
                 unmatched_lines=[{"source_sheet": row["source_sheet"], "source_row": row["source_row"],
                     "contract_no": row["contract_no"] or "", "item_no": row["item_no"],
                     "packaging_type": row["packaging_type"], "paper_quality": row["paper_quality"],

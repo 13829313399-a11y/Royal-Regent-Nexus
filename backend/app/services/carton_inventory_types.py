@@ -3,6 +3,7 @@ import json
 from collections import defaultdict
 from sqlalchemy import select
 from app.models.carton_special_requests import SpecialReceiptLink, SpecialShipmentLine, SpecialShipment, SpecialRequest
+from app.models.carton_procurement import CartonOrder, CartonOrderLine
 from app.services.carton_inventory_identity import inventory_key
 
 
@@ -17,13 +18,18 @@ def annotate_types(db, factory, balances, movements):
         .join(SpecialRequest, SpecialRequest.id == SpecialShipment.request_id)
         .where(SpecialReceiptLink.factory_id == factory, SpecialRequest.factory_id == factory)):
         sources[receipt_line_id] = kind if origin == "SUPPLIER_EXTRA" else json.loads(snapshot).get("kind", kind)
+    ids = {m.order_line_id for m in movements if m.order_line_id}
+    order_kinds = dict(db.execute(select(CartonOrderLine.id, CartonOrder.order_kind).join(CartonOrder,
+        CartonOrder.id == CartonOrderLine.order_id).where(CartonOrder.factory_id == factory,
+        CartonOrderLine.id.in_(ids))).all()) if ids else {}
     kinds = defaultdict(set)
     links = defaultdict(dict)
     reversed_ids = {movement.reversal_of_movement_id for movement in movements if movement.movement_type == "REVERSAL"}
     for movement in movements:
         if movement.quantity <= 0 or movement.movement_type == "REVERSAL" or movement.id in reversed_ids: continue
         kind = (sources.get(movement.source_line_id) or refs.get(movement.source_line_id, {}).get("kind")) if movement.source_type == "RECEIPT" else None
-        kinds[inventory_key(movement)].add(kind or ("PURCHASE" if movement.order_line_id else "LEGACY"))
+        kind = kind or order_kinds.get(movement.order_line_id) or "LEGACY"
+        kinds[inventory_key(movement)].add("PURCHASE" if kind == "REGULAR" else kind)
         source = refs.get(movement.source_line_id)
         if source and source.get('id'):
             links[inventory_key(movement)][source['id']] = source

@@ -12,6 +12,9 @@ from app.models.carton_procurement import (
     CartonOrderLine as Line, CartonPurchaseOrderIssue as Issue,
     CartonReceipt as Receipt, CartonReceiptLine as ReceiptLine,
 )
+from app.models.carton_customer_assignment import CartonCustomerAssignment
+from app.models.carton_procurement import CartonCustomer
+from app.services.auth import AuthContext
 from app.services.carton_order_timeline import order_timeline
 from test_carton_inventory_report import movement, order_line, seed
 
@@ -19,7 +22,7 @@ from test_carton_inventory_report import movement, order_line, seed
 @pytest.fixture
 def db():
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    for model in (Order, Line, Movement, Audit, Receipt, ReceiptLine, Issue):
+    for model in (Order, Line, Movement, Audit, Receipt, ReceiptLine, Issue, CartonCustomer, CartonCustomerAssignment):
         model.__table__.create(engine)
     with Session(engine) as session:
         yield session
@@ -206,7 +209,17 @@ def test_route_requires_scoped_read_and_rejects_invalid_dates(db, monkeypatch):
     app = FastAPI()
     app.include_router(api.router)
     app.dependency_overrides[api.get_db] = lambda: db
-    app.dependency_overrides[api.get_current_user] = lambda: object()
+    reader = AuthContext(id="reader", username="reader", display_name="仓库只读", roles=(), role_codes=(),
+                         permissions=frozenset({"carton_procurement:read"}),
+                         factory_scopes=("huaxing",), department_scopes=("carton",))
+    order_line(db, "other-paper", order_id="other-sample")
+    other = db.get(Order, "other-sample")
+    other.order_kind = "SAMPLE"
+    other.quantity_basis = "EXPLICIT"
+    other.product_order_quantity = None
+    other.created_by = "another-user"
+    seed(db, audit("other-event", "ORDER_CREATED", other.id))
+    app.dependency_overrides[api.get_current_user] = lambda: reader
     with TestClient(app) as client:
         url = "/api/carton-procurement/inventory/order-timeline"
         response = client.get(url, params={"factory_id": "huaxing"})

@@ -70,7 +70,7 @@ def guard_order_change(db, order):
 
 
 def _get_order(db, factory, number):
-    order = db.scalar(select(CartonOrder).where(CartonOrder.factory_id == factory, CartonOrder.order_no == number,
+    order = db.scalar(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory, CartonOrder.order_no == number,
         CartonOrder.deleted_at.is_(None)))
     if not order:
         raise HTTPException(404, "原纸箱订单不存在")
@@ -149,7 +149,7 @@ def create(db, number, payload: SplitCreate, user):
         if key == (norm(order.contract_no), norm(order.customer_po)) or key in existing_targets:
             raise HTTPException(409, "拆分去向与原单或已有拆分合同／PO重复，请核对")
         existing_targets.add(key)
-        occupied = db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
+        occupied = db.scalars(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory,
             CartonOrder.customer_code == order.customer_code, CartonOrder.status != "CANCELLED")).all()
         if any(norm(row.contract_no) == key[0] and norm(row.item_no) == norm(order.item_no)
                and norm(row.customer_po) == key[1] for row in occupied):
@@ -412,7 +412,7 @@ def annotate_schedule(db, factory, row, records=None):
         return True
     plan, target = matches[0]
     parent = db.get(CartonOrder, plan["order_id"])
-    exact_orders = list(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
+    exact_orders = list(db.scalars(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory,
         CartonOrder.customer_code == plan["customer_code"], CartonOrder.status != "CANCELLED", CartonOrder.deleted_at.is_(None))))
     po = row.get("source_reference") if row.get("template") == "unified-item" and row.get("source_reference") else row.get("customer_po")
     if any(norm(order.contract_no) == norm(target["contract_no"]) and norm(order.item_no) == norm(plan["item_no"])

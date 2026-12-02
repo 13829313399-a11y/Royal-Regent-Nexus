@@ -30,6 +30,7 @@ from app.schemas.internal_quote import (
     InternalQuoteExportFileOut,
     InternalQuoteImportConfirmOut,
     InternalQuoteImportConfirmRequest,
+    InternalQuotePaintingSourcePreview,
     InternalQuoteImportPreviewOut,
     InternalQuoteFinalReleaseOut,
     InternalQuoteFinalReviewOut,
@@ -123,6 +124,8 @@ from app.services.internal_quote_artifacts import (
     create_engineering_workbook_export,
     get_engineering_export_options,
     create_import_preview,
+    list_painting_sources,
+    preview_painting_source,
     get_attachment_download,
     get_attachment_content_preview,
     get_attachment_preview,
@@ -870,16 +873,28 @@ async def post_internal_quote_import_preview(
     )
 
 
+@router.get("/{quote_id}/painting-sources")
+def get_series_painting_sources(quote_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return list_painting_sources(db, quote_id, current_user)
+
+
+@router.post("/{quote_id}/painting-sources/{source_id}/preview", response_model=InternalQuoteImportPreviewOut)
+def preview_series_painting_source(quote_id: str, source_id: str, payload: InternalQuotePaintingSourcePreview,
+                                   request: Request, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return preview_painting_source(db, quote_id, source_id, payload, current_user, request)
+
+
 @router.get("/{quote_id}/imports/{import_type}/template")
 def get_internal_quote_import_template(
     quote_id: str,
     import_type: str,
+    series_template: bool = False,
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
     ensure_quote_read_access(db, current_user, quote_id)
     try:
-        content, file_name = build_internal_quote_import_template(import_type)
+        content, file_name = build_internal_quote_import_template(import_type, series_painting=series_template)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return Response(

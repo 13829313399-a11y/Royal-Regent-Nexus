@@ -77,13 +77,16 @@ def test_adjustment_checks_each_scoped_permission_and_explicit_denies(monkeypatc
                             frozenset(p for g in grants for p in g.permissions), ("huaxing",), ("pmc-warehouse",),
                             grants=tuple(grants), overrides=overrides)
         client.app.dependency_overrides[get_current_user] = lambda: actor
+        revision = row["revision"]
         for action in ("append", "reduce"):
             response = client.post(f"/api/carton-procurement/orders/{row['order_no']}/{action}", json={
-                "factory_id": "huaxing", "expected_revision": row["revision"],
+                "factory_id": "huaxing", "expected_revision": revision,
                 "additional_quantity" if action == "append" else "reduction_quantity": "600",
             })
-            expected = 200 if case == "supervisor_only" and action == "reduce" else 403
+            expected = 200 if case == "supervisor_only" else 403
             assert response.status_code == expected, response.text
+            if expected == 200:
+                revision = response.json()["revision"]
         client.app.dependency_overrides.clear()
         current = client.get("/api/carton-procurement/orders", params={"factory_id": "huaxing"}).json()["items"][0]
-        assert current["revision"] == row["revision"] + (1 if case == "supervisor_only" else 0)
+        assert current["revision"] == revision

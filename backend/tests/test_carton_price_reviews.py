@@ -22,7 +22,17 @@ def decision(client, row, **changes):
     return client.post(PRICES + f"/supplier/{row['id']}/decide", json=data)
 
 
-def test_pending_price_receives_stock_then_supplier_agrees_without_mutating_original(monkeypatch):
+def approve_batches(client, pending):
+    from test_carton_price_corrections_integrated import command
+    for row in pending:
+        url = "/api/carton-procurement/price-corrections/" + row["receipt_line_id"]
+        current = client.get(url, params={"factory_id": "huaxing"}).json()
+        assert current["current_unit_price"] is None and "FINAL_CONFIRM" in current["allowed_actions"]
+        approved = client.post(url + "/actions", json=command(current, "FINAL_CONFIRM"))
+        assert approved.status_code == 200 and approved.json()["status"] == "APPLIED", approved.text
+
+
+def test_legacy_supplier_reply_records_evidence_until_supervisor_approves(monkeypatch):
     with make_client(monkeypatch) as client:
         _, shipment = begin(client, monkeypatch)
         data = payload(client, shipment, 6)
@@ -40,14 +50,16 @@ def test_pending_price_receives_stock_then_supplier_agrees_without_mutating_orig
         login_as(client, "carton_supervisor")
         before = workspace(client)
         assert all(row["amount"] is None for row in before["sources"])
-        assert all("送货价格待双方核实" in " ".join(row["issues"]) for row in before["sources"])
+        assert all("送货价格待仓库核定" in " ".join(row["issues"]) for row in before["sources"])
         supplier_login(client)
         for row in rows(client, True):
             confirmed = decision(client, row)
             assert confirmed.status_code == 200, confirmed.text
-            assert confirmed.json()["status"] == "CONFIRMED"
+            assert confirmed.json()["status"] == "PENDING"
             assert decision(client, row).status_code == 409
         login_as(client, "carton_supervisor")
+        assert all(row["amount"] is None for row in workspace(client)["sources"])
+        approve_batches(client, pending)
         after = workspace(client)
         assert all(Decimal(row["unit_price"]) == 3 and Decimal(row["amount"]) == 18 for row in after["sources"])
         assert all(Decimal(row["amount"]) == 18 for row in after["collaboration"]["lines"])
@@ -59,7 +71,7 @@ def test_pending_price_receives_stock_then_supplier_agrees_without_mutating_orig
             assert all(json.loads(line.snapshot_json)["delivery_unit_price"] == "2" for line in db.scalars(select(SupplierShipmentLine)))
 
 
-def test_explicit_free_needs_supplier_confirmation_and_closed_month_is_immutable(monkeypatch):
+def test_proposed_free_needs_supervisor_approval_and_closed_month_is_immutable(monkeypatch):
     with make_client(monkeypatch) as client:
         _, shipment = begin(client, monkeypatch)
         data = payload(client, shipment, 6)
@@ -71,6 +83,8 @@ def test_explicit_free_needs_supplier_confirmation_and_closed_month_is_immutable
             result = decision(client, row)
             assert result.status_code == 200, result.text
         login_as(client, "carton_supervisor")
+        assert all(row["amount"] is None for row in workspace(client)["sources"])
+        approve_batches(client, rows(client))
         current = workspace(client)
         assert all(Decimal(row["amount"]) == 0 and not row["issues"] for row in current["sources"])
         saved = save(client, current)
@@ -109,10 +123,10 @@ def test_supplier_permission_factory_revision_and_rejection(monkeypatch):
         assert client.post(url, json=proposal | {"proposed_unit_price": 1, "free_confirmed": False}).status_code == 409
         supplier_login(client)
         rejected = decision(client, proposed.json(), decision="REJECT", reason="供应商核实不是赠品")
-        assert rejected.status_code == 200 and rejected.json()["status"] == "PENDING"
+        assert rejected.status_code == 409 and "主管审核" in rejected.text
         revoke_supplier_permission("carton_supplier:approve")
         supplier_login(client)
-        assert decision(client, rejected.json()).status_code == 403
+        assert decision(client, proposed.json()).status_code == 403
 
 
 def test_blank_price_is_not_free():

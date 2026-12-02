@@ -105,44 +105,41 @@ def test_read_dispute_and_stop_receipts_never_authorize_stale_execution(monkeypa
 def test_special_new_requirement_and_cancellation_each_need_exact_response(monkeypatch):
     with make_client(monkeypatch) as client:
         setup_portal(client)
-        login_as(client, "admin")
-        row = ok(client.post(SPECIAL, json=create_body()), 201)
-        row = ok(client.post(SPECIAL + f"/{row['id']}/send", json=command(row)))
-        supplier_login(client)
-
-        def shipment(current):
-            return client.post(PORTAL + f"/special-requests/{current['id']}/ship", json=command(current,
-                version_id=current["current_version_id"], delivery_note_no="P1-SP-" + uuid4().hex[:12],
-                delivery_date="2026-10-18", lines=[{"line_id": current["lines"][0]["id"],
-                    "quantity": "1", "unit_price": "2"}]))
-
-        original = task_for(client, "SPECIAL", row["id"])
-        assert shipment(row).status_code == 409
+        from test_carton_unified_deliveries import issued_sample, native_dispatch, EXTERNAL
+        row = issued_sample(client, accepted=False)
+        order_url = INTERNAL + "/orders/" + row["order_no"]
+        def shipment(issue):
+            payload = native_dispatch(row)
+            payload["formal_lines"][0]["issue_id"] = issue
+            return client.post(EXTERNAL, json=payload)
+        original = task_for(client, "REGULAR", row["id"])
+        assert original["order_kind"] == "SAMPLE"
+        assert shipment(original["source_id"]).status_code == 409
         ok(respond(client, original, "ACCEPT", promised_date="2026-10-20"))
         login_as(client, "admin")
-        adjustment = create_body()
-        adjustment.update(expected_revision=row["revision"], reason="客户调整实际需要数量")
-        adjustment["lines"][0].update(id=row["lines"][0]["id"], quantity="80")
-        row = ok(client.post(SPECIAL + f"/{row['id']}/adjust", json=adjustment))
+        updated = ok(client.post(order_url + "/append", json=dict(factory_id=FACTORY, expected_revision=row["revision"],
+            reason="客户调整实际需要数量", issue_to_supplier=True,
+            line_quantities=[dict(order_line_id=row["lines"][0]["id"], required_quantity=120)])))
         supplier_login(client)
-        changed = task_for(client, "SPECIAL", row["id"])
+        changed = task_for(client, "REGULAR", row["id"])
         assert changed["source_id"] != original["source_id"] and changed["pending"]
         assert respond(client, original, "ACCEPT", promised_date="2026-10-20").status_code == 409
-        assert shipment(row).status_code == 409
+        assert shipment(changed["source_id"]).status_code == 409
         ok(respond(client, changed, "DISPUTE", reason="已生产部分需要核对"))
-        assert shipment(row).status_code == 409
+        assert shipment(changed["source_id"]).status_code == 409
         ok(respond(client, changed, "ACCEPT", promised_date="2026-10-21"))
         login_as(client, "admin")
-        row = ok(client.post(SPECIAL + f"/{row['id']}/cancel", json=command(row)))
-        delete_payload = command(row, reason="完成停止通知后归档")
-        assert client.post(SPECIAL + f"/{row['id']}/delete", json=delete_payload).status_code == 409
+        stopped = ok(client.post(order_url + "/cancel", json=dict(factory_id=FACTORY,
+            expected_revision=updated["revision"], reason="购买方取消本次需求")))
+        delete_payload = dict(factory_id=FACTORY, expected_revision=stopped["revision"], reason="完成停止通知后归档")
+        assert client.post(order_url + "/delete", json=delete_payload).status_code == 409
         supplier_login(client)
-        cancellation = task_for(client, "SPECIAL", row["id"])
+        cancellation = task_for(client, "REGULAR", row["id"])
         assert cancellation["is_cancellation"] and cancellation["pending"]
         assert ok(respond(client, cancellation, "READ"))["pending"]
         ok(respond(client, cancellation, "ACK_CANCEL"))
         login_as(client, "admin")
-        ok(client.post(SPECIAL + f"/{row['id']}/delete", json=delete_payload))
+        assert client.post(order_url + "/delete", json=delete_payload).status_code == 204
         supplier_login(client)
-        assert shipment(row).status_code in {404, 409}
+        assert shipment(changed["source_id"]).status_code in {403, 404, 409}
         no_inventory_writes()

@@ -12,13 +12,22 @@ from app.models.carton_procurement import CartonAuditEvent, CartonInventoryMovem
 from app.schemas.carton_procurement import CartonInventoryMovementCreate, CartonReplenishmentOut
 
 
+CANCELLED_EVENT = "ORDER_REPLENISHMENT_CANCELLED"
+
+
+def cancelled_issue_ids(factory=None):
+    query = select(CartonAuditEvent.entity_id).where(CartonAuditEvent.event_type == CANCELLED_EVENT)
+    return query.where(CartonAuditEvent.factory_id == factory) if factory else query
+
+
 def replenished_by_line(db, line_ids):
     if not line_ids:
         return {}
     return {line_id: -total for line_id, total in db.execute(select(
         CartonInventoryMovement.order_line_id, func.sum(CartonInventoryMovement.quantity),
     ).where(CartonInventoryMovement.order_line_id.in_(line_ids),
-            CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT")
+            CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT",
+            CartonInventoryMovement.source_id.not_in(cancelled_issue_ids()))
         .group_by(CartonInventoryMovement.order_line_id))}
 
 
@@ -195,3 +204,71 @@ def replenish_order(db, order_no, payload, user):
     event.id = event_id
     db.commit()
     return result
+
+def undo_replenishment(db, order_no, issue_id, payload, user):
+    from app.models.auth import SystemNotification
+    from app.models.carton_supplier_portal import SupplierShipmentLine
+    from app.services import carton_procurement as core, carton_positions as positions
+    from app.services.carton_supplier_evidence_guard import ensure_evidence_open
+    factory = core.require_carton_factory(payload.factory_id)
+    core._lock_receipt_factory(db, factory)
+    order = core.get_order_by_no(db, factory, order_no)
+    core.ensure_customer_operation(db, user, factory, order.customer_code)
+    issue = db.get(CartonPurchaseOrderIssue, issue_id)
+    if not issue or issue.order_id != order.id or issue.factory_id != factory or not core._purchase_order_snapshot(issue).get("replenishment"):
+        raise HTTPException(404, "未找到此订单的补单版本")
+    key = hashlib.sha256(f"{factory}:{user.id}:{payload.request_id}".encode()).hexdigest()
+    event_id = "CAE-B-UNDO-" + key
+    used = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.id == event_id))
+    if used and used.entity_id != issue_id:
+        raise HTTPException(409, "提交标识已用于撤销另一张补单")
+    prior = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
+        CartonAuditEvent.entity_id == issue_id, CartonAuditEvent.event_type == CANCELLED_EVENT))
+    if prior:
+        evidence = json.loads(prior.detail_json)
+        if evidence["request_id"] == payload.request_id and prior.actor_user_id == user.id and evidence["reason"] == payload.reason and evidence["expected_revision"] == payload.expected_revision:
+            return evidence
+        raise HTTPException(409, "此补单已撤销")
+    if order.revision != payload.expected_revision:
+        raise HTTPException(409, "订单已变化，请重新核对补单")
+    if db.scalar(select(SupplierShipmentLine.id).where(SupplierShipmentLine.issue_id == issue_id).limit(1)):
+        raise HTTPException(409, "已有发货记录，不能撤销补单")
+    from app.services.carton_replenishment_receipts import receipt_links
+    if any(link.get("replenishment_issue_id") == issue_id for link in receipt_links(db, factory).values()):
+        raise HTTPException(409, "已有补单收料记录，不能撤销")
+    stock = list(db.scalars(select(CartonInventoryMovement).where(CartonInventoryMovement.factory_id == factory,
+        CartonInventoryMovement.source_type == "ORDER_REPLENISHMENT", CartonInventoryMovement.source_id == issue_id)))
+    if not stock:
+        raise HTTPException(409, "缺少原补单扣库记录")
+    now = core.now_text()
+    ensure_evidence_open(db, factory, order.supplier_id, issue.generated_at[:10], now[:10])
+    reversals = []
+    for debit in stock:
+        for timestamp in (debit.occurred_at, now):
+            core._ensure_period_open(db, factory, debit.customer_code, timestamp)
+        if db.scalar(select(CartonInventoryMovement.id).where(CartonInventoryMovement.reversal_of_movement_id == debit.id)):
+            raise HTTPException(409, "原坏损扣库已冲回，请核对库存流水")
+        reversal = CartonInventoryMovement(**{key: getattr(debit, key) for key in (
+            "factory_id", "order_line_id", "customer_code", "customer_name", "contract_no", "item_no", "packaging_type",
+            "paper_quality", "specification", "unit", "currency", "unit_price", "location", "workshop_id", "workshop_name", "issue_kind")},
+            id="CIM-" + uuid4().hex, movement_type="REVERSAL", quantity=-debit.quantity, document_no="REV-" + issue.document_no,
+            source_type="REVERSAL", source_id=debit.id, source_line_id=debit.id, reversal_of_movement_id=debit.id,
+            reason=payload.reason, actor_user_id=user.id, actor_name=user.display_name, occurred_at=now)
+        positions.post(db, reversal, reverse=debit)
+        core._audit(db, user, factory, "INVENTORY_MOVEMENT_REVERSED", "carton_inventory_movement", debit.id,
+                    {"reversal_id": reversal.id, "reason": payload.reason})
+        reversals.append(reversal.id)
+    evidence = dict(request_id=payload.request_id, expected_revision=payload.expected_revision, reason=payload.reason,
+                    order_no=order_no, issue_id=issue_id, document_no=issue.document_no, movement_ids=reversals)
+    cancel_event = core._audit(db, user, factory, CANCELLED_EVENT, "carton_purchase_order_issue", issue_id, evidence)
+    cancel_event.id = event_id
+    db.add(SystemNotification(id="carton-stop-" + issue_id, target_user_id="", target_permission="carton_supplier:read",
+        target_factory_id=factory, target_department="", type="carton_replenishment_cancelled", title=f"停止供应补单 {issue.document_no}",
+        message=payload.reason, payload_json=json.dumps({"factory_id": factory, "order_no": order_no, "issue_id": issue_id}),
+        status="unread", created_at=now, read_at="", handled_at=""))
+    order.revision += 1
+    order.updated_at, order.updated_by, order.updated_by_name = now, user.id, user.display_name
+    db.flush()
+    core._refresh_order_statuses(db, {order.id}, user)
+    db.commit()
+    return evidence

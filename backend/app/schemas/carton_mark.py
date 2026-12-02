@@ -113,6 +113,7 @@ class CartonMarkAssetBindingRequest(BaseModel):
 
 
 class CartonScheduleMarkRow(BaseModel):
+    source_fingerprint: str = ""
     source_sheet: str
     source_row: int
     status: Literal['UPLOADED', 'MISSING', 'REVIEW', 'RESTRICTED']

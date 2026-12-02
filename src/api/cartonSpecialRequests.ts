@@ -12,6 +12,7 @@ export interface SpecialLine {
   quantity: string; unit: string; item_no: string; unit_price?: string; received_quantity?: string; remaining_quantity?: string; remaining_to_ship?: string
 }
 export interface SpecialShipment {
+  delivery_group_id?: string
   closures?: { quantities: Record<string, string>; reason: string; acceptance_date: string }[]
   source_origin?: 'WAREHOUSE_MANUAL' | 'SUPPLIER'
   id: string; version_id: string; delivery_note_no: string; delivery_date: string; status?: string
@@ -19,6 +20,7 @@ export interface SpecialShipment {
   receipts: { id: string; receipt_no?: string; acceptance_date?: string; status?: string; lines?: { id?: string; shipment_line_id?: string; packaging_type?: string; paper_quality?: string; specification?: string; unit?: string; received_quantity?: string; damaged_quantity?: string; rejected_quantity?: string; unusable_quantity?: string; effective_quantity?: string; unit_price?: string }[] }[]
 }
 export interface SpecialRequest {
+  continuation?: boolean
   mark_upload_departments?: Exclude<AssetDepartment, 'supplier'>[]
   updated_at?: string
   replacement?: { parent_request_id: string; parent_request_no: string; responsibility: 'OWN' | 'SUPPLIER'; can_undo: boolean; blockers: string[] } | null
@@ -51,7 +53,7 @@ export interface SpecialManualReceipt extends SpecialAction {
 const prefix = (supplier: boolean) => supplier ? '/carton-supplier/special-requests' : '/carton-special-requests'
 export interface UnifiedOrderEntry { kind: 'PURCHASE' | SpecialKind; order?: CartonOrderResponse; special?: SpecialRequest }
 export interface UnifiedOrderRef { kind: UnifiedOrderEntry['kind']; id: string; expected_revision?: number }
-export interface UnifiedOrderPage { items: UnifiedOrderEntry[]; total: number; can_create: boolean; statistics: { overdue: number; today: number; dueSoon: number; pending: number } }
+export interface UnifiedOrderPage { items: UnifiedOrderEntry[]; total: number; can_create: boolean; statistics: { overdue: number; today: number; dueSoon: number; pending: number; upcoming?: number } }
 export interface MarkOption { id: string; file_name: string; revision: number; contract_number?: string }
 export const cartonSpecialRequestsApi = {
   async purchaseContext(factory: string, id: string, supplier = false, signal?: AbortSignal) { return (await http.get<import('./cartonProcurement').CartonPurchaseOrderContextResponse>(`${prefix(supplier)}/${encodeURIComponent(id)}/purchase-orders`, { params: { factory_id: factory }, signal })).data },

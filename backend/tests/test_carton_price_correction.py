@@ -44,7 +44,8 @@ def test_effective_price_atomicity_old_route_fence_and_supplier_recursive_privac
         assert cleared.status_code==409,cleared.text
         proposed,_=command(client,row,"PROPOSE",proposed_unit_price="3",document_no="PRICE-OWNER",document_date="2026-09-30")
         supplier_login(client)
-        signed,_=command(client,get(client,identifier,True),"SUPPLIER_CONFIRM",True)
+        signed=get(client,identifier,True)
+        assert "SUPPLIER_CONFIRM" not in signed["allowed_actions"]
         assert "current_cost_unit_price" not in signed and "raw_unit_price" not in signed
         login_as(client,"carton_supervisor")
         row=get(client,identifier)
@@ -99,12 +100,15 @@ def test_other_currency_bill_does_not_block_exact_source_price_correction(monkey
             db.commit()
             current=service.source(db,"huaxing",row["receipt_line_id"])
             result=service.impact(db,current,D(3))
+            from app.services.carton_price_review import review_out
+            assert not review_out(db, current["review"])["locked"]
         assert result["can_apply"],result["blockers"]
         assert not any(item["code"]=="CONFIRMED_SUPPLIER_MONTH" for item in result["blockers"])
         with SessionLocal() as db:
             current=service.source(db,"huaxing",row["receipt_line_id"])
             current["receipt"].acceptance_date=None
             db.commit()
+            assert not review_out(db, current["review"])["actionable"]
         undated=get(client,row["receipt_line_id"])
         assert not undated["can_propose"] and any("实际验收日期待核实" in item["message"] for item in undated["blockers"])
         response=client.post(BASE+"/"+row["receipt_line_id"]+"/actions",json=dict(factory_id="huaxing",request_id=uuid4().hex,expected_revision=undated["revision"],
@@ -113,34 +117,50 @@ def test_other_currency_bill_does_not_block_exact_source_price_correction(monkey
 
 
 def test_legacy_special_gift_without_price_review_cannot_become_chargeable(monkeypatch):
-    from test_carton_special_requests import setup,create_body,ok,ship,receive,SUP as SPECIAL_SUP
-    with make_client(monkeypatch) as client:
-        place=setup(client)
-        supplier_login(client)
-        gift=ok(client.post(SPECIAL_SUP+"/gifts",json=create_body("SUPPLIER_GIFT")),201)
-        gift=ship(client,gift)
-        receive(client,gift,place,"10")
-        from app.db import SessionLocal
-        from app.models.carton_special_requests import SpecialReceiptLink
-        from app.models.carton_procurement import CartonReceiptLine,CartonInventoryMovement
-        from app.models.carton_price_review import CartonPriceReview
-        from sqlalchemy import select,delete
-        from app.services import carton_procurement as core
-        from types import SimpleNamespace
-        with SessionLocal() as db:
-            line=db.scalar(select(CartonReceiptLine).join(SpecialReceiptLink,SpecialReceiptLink.receipt_line_id==CartonReceiptLine.id))
-            identifier=line.id
-            movement=db.scalar(select(CartonInventoryMovement).where(CartonInventoryMovement.source_type=="RECEIPT",CartonInventoryMovement.source_line_id==identifier))
-            db.execute(delete(CartonPriceReview).where(CartonPriceReview.receipt_line_id==identifier))
-            # Old erroneous known-price evidence must not convert the explicit gift contract.
-            core._audit(db,SimpleNamespace(id="synthetic",display_name="历史隔离凭证"),"huaxing","INVENTORY_PRICE_CONFIRMED","carton_inventory_movement",movement.id,{"unit_price":"2","reason":"旧已知价隔离夹具"})
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from test_carton_special_stock import source, NOW, FACTORY, USER
+    client = make_client(monkeypatch)
+    from app.db import Base
+    from app.models.carton_procurement import CartonSupplier
+    from app.services import carton_procurement as core
+    def historical_gift(metadata, connection, **kwargs):
+        with Session(bind=connection) as db:
+            db.add(CartonSupplier(id="CSP-huaxing-HEYUAN-DONGKANG", factory_id=FACTORY, supplier_code="HEYUAN-DONGKANG",
+                supplier_name="河源东康", status="ACTIVE", created_at=NOW, updated_at=NOW))
+            db.flush()
+            _, _, _, _, movement, _ = source(db, kind="SUPPLIER_GIFT", price="0", supplier_id="CSP-huaxing-HEYUAN-DONGKANG")
+            core._audit(db, USER, FACTORY, "INVENTORY_PRICE_CONFIRMED", "carton_inventory_movement", movement.id,
+                {"unit_price":"2", "reason":"旧已知价隔离夹具"})
             db.commit()
+    event.listen(Base.metadata, "after_create", historical_gift, once=True)
+    with client:
+        identifier = "receipt-paper"
         login_as(client,"warehouse_keeper")
         row=get(client,identifier)
         assert not row["can_propose"] and any("赠送" in item["message"] for item in row["blockers"])
         response=client.post(BASE+"/"+identifier+"/actions",json=dict(factory_id="huaxing",request_id=uuid4().hex,expected_revision=row["revision"],
             source_fingerprint=row["source_fingerprint"],action="PROPOSE",reason="不能将原免费赠送变采购",proposed_unit_price="3",document_no="INVALID-GIFT-CHARGE",document_date="2026-10-18"))
         assert response.status_code==409,response.text
+
+
+def test_classified_supplier_extra_gift_for_real_customer_stays_free(monkeypatch):
+    from test_carton_special_requests import setup, extra_note, accept_extra, ok
+    with make_client(monkeypatch) as client:
+        place = setup(client)
+        gift = extra_note(client)
+        ok(accept_extra(client, gift, place, customer="DICKIE"))
+        from app.db import SessionLocal
+        from app.models.carton_price_review import CartonPriceReview
+        from app.services.carton_price_review import free_contract
+        from sqlalchemy import select
+        with SessionLocal() as db:
+            review = db.scalar(select(CartonPriceReview))
+            assert free_contract(db, review)
+            identifier = review.receipt_line_id
+        login_as(client, "warehouse_keeper")
+        row = get(client, identifier)
+        assert not row["can_propose"] and any("免费赠送" in item["message"] for item in row["blockers"])
 
 
 def test_unrelated_correction_does_not_reclassify_legacy_ambiguous_b_cost_pool():

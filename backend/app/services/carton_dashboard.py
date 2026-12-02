@@ -280,7 +280,8 @@ ORDER_FIELDS = ("id", "factory_id", "order_no", "customer_code", "customer_name"
 
 def read_context(db, factory):
     fields = [getattr(CartonOrder, k) for k in ORDER_FIELDS]
-    orders = [dict(row) for row in db.execute(select(*fields).where(CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None))).mappings()]
+    orders = [dict(row) for row in db.execute(select(*fields).where(CartonOrder.factory_id == factory,
+        CartonOrder.order_kind == "REGULAR", CartonOrder.deleted_at.is_(None))).mappings()]
     splits = defaultdict(list)
     for plan in carton_order_split.plans(db, factory):
         splits[plan["order_id"]].append(plan)

@@ -75,7 +75,7 @@ class QuoteLine(BaseModel):
 
 
 class Adjust(Create):
-    reason: str = Field(min_length=4, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
 
 class Quote(Command):

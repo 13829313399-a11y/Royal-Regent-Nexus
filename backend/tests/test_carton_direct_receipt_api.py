@@ -47,23 +47,22 @@ def test_direct_receipt_failure_rolls_back_header_lines_stock_audit_and_capacity
         _freeze_carton_time(monkeypatch)
         row = order(client)
         body = payload(row)
-        import app.services.carton_procurement as service
-        original = service._ensure_period_open
-        calls = []
-        def fail_second(*args):
-            calls.append(1)
-            if len(calls) == 2:
-                raise HTTPException(409, "测试第二条入库锁账失败")
-            return original(*args)
+        from app.services import carton_order_split as splits
+        original = splits.allocate_receipt
+
+        def fail_before_commit(*args, **kwargs):
+            original(*args, **kwargs)
+            raise HTTPException(409, "测试入库后、提交前失败")
+
         before_audit = client.get(f"{BASE}/audit-events", params={"factory_id": "huaxing"}).json()
-        monkeypatch.setattr(service, "_ensure_period_open", fail_second)
-        failed = client.post(f"{BASE}/receipts", json=body)
+        with monkeypatch.context() as fault:
+            fault.setattr(splits, "allocate_receipt", fail_before_commit)
+            failed = client.post(f"{BASE}/receipts", json=body)
         assert failed.status_code == 409, failed.text
-        assert len(calls) == 2
+        assert failed.json()["detail"] == "测试入库后、提交前失败"
         assert ledger(client) == []
         assert client.get(f"{BASE}/receipts", params={"factory_id": "huaxing"}).json()["total"] == 0
         assert client.get(f"{BASE}/audit-events", params={"factory_id": "huaxing"}).json() == before_audit
-        monkeypatch.setattr(service, "_ensure_period_open", original)
         retried = client.post(f"{BASE}/receipts", json=body)
         assert retried.status_code == 201 and retried.json()["status"] == "POSTED", retried.text
 

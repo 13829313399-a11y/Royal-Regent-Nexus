@@ -188,7 +188,7 @@ def test_bad_source_is_rejected_without_partial_output(address, value, message):
         zuru.parse_po('PO.xlsx', data(w))
 
 
-@pytest.mark.parametrize('name', ['PO Cancel.xlsx', 'MPO.xlsx', 'mixed.xlsx', 'PO.pdf', 'PO.xlsm'])
+@pytest.mark.parametrize('name', ['PO Cancel.xlsx', 'MPO.xlsx', 'PO.pdf', 'PO.xlsm'])
 def test_unsupported_inputs_not_treated_as_formal(name):
     with pytest.raises(ValueError):
         zuru.parse_po(name, data(po_book()))
@@ -381,3 +381,38 @@ def test_export_rechecks_zuru_history_after_sku_or_terminal_correction(factory, 
     assert added[19].value == ('Manual pack' if explicit else None)
     assert book['ITEM表']['L4'].value == 25
     book.close()
+
+
+
+def test_special_pack_uniform_preview_and_output_preserve_printed_cartons():
+    book=po_book();sheet=book.active
+    sheet['G15']='Mixed display stand';sheet['N15']=12;sheet['AA15']=3.5
+    sheet['Z15']=10;sheet['Z17']=510;sheet['AA17']=53.5
+    params=args(book=book)
+    preview=unified.create_unified_customer_preview(**params)
+    assert preview['rows'][0]['carton_count']=='3.5'
+    assert preview['rows'][0]['amount_usd']=='10.0'
+    output,_,resolved=unified.export_unified_customer_schedule(**params)
+    w=openpyxl.load_workbook(BytesIO(output))
+    row=next(c.row for c in w['ITEM表']._cells.values() if c.column==5 and c.value=='4500999001-10')
+    assert w['ITEM表'].cell(row,13).value==3.5
+    assert resolved['rows'][0]['amount_usd']=='10.0'
+
+
+def test_converted_po_without_money_columns_remains_importable():
+    book=po_book();s=book.active
+    for n in (13,15,16,17):s[f'W{n}']=None;s[f'Z{n}']=None
+    parsed=zuru.parse_po('missing-prices.xlsx',data(book))
+    assert len(parsed['lines'])==2
+    assert all(line['price'] is None and line['amount'] is None for line in parsed['lines'])
+
+
+
+def test_special_pack_missing_outer_never_borrows_old_pack_or_loses_printed_cartons():
+    book=po_book();s=book.active
+    s['G15']='Mixed assortment';s['N15']=None;s['AA15']=3.5;s['AA17']=53.5
+    schedule=openpyxl.load_workbook(BytesIO(template()))
+    schedule['ITEM表']['H4']='9560-S001';schedule['ITEM表']['G4']='Example Retail';schedule['ITEM表']['L4']=25
+    preview=unified.create_unified_customer_preview(**args(book=book,schedule=data(schedule)))
+    assert preview['rows'][0]['units_per_carton']==''
+    assert preview['rows'][0]['carton_count']=='3.5'

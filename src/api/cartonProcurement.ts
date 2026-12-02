@@ -41,6 +41,7 @@ export interface CartonCustomerSaveRequest {
 
 export interface CartonReplenishmentOption { replenishment_issue_id: string; document_no: string; responsibility: 'OWN' | 'SUPPLIER'; remaining_quantity: string }
 export interface CartonOrderLineResponse {
+  item_no?: string
   material_correction_id?: string
   net_weight_kg?: string | null
   gross_weight_kg?: string | null
@@ -144,6 +145,10 @@ export interface CartonScheduleSplitSource {
 }
 
 export interface CartonOrderResponse {
+  undoable_replenishments?: { issue_id: string; document_no: string }[]
+  order_kind?: 'REGULAR' | 'SAMPLE' | 'WORKSHOP_MISC'
+  requester_name?: string
+  workshop_id?: string
   order_split?: import('./cartonOrderDivisions').OrderDivisionInfo | null
   material_corrections?: MaterialCorrection[]
   net_weight_kg?: string | null
@@ -230,6 +235,9 @@ export interface CartonPurchaseOrderContextResponse {
 }
 
 export interface CartonOrderCreateRequest {
+  order_kind?: 'REGULAR' | 'SAMPLE' | 'WORKSHOP_MISC'
+  requester_name?: string
+  workshop_id?: string
   request_id?: string
   net_weight_kg?: number | null
   gross_weight_kg?: number | null
@@ -409,6 +417,7 @@ export interface CartonInventoryMovementResponse {
 }
 
 export interface CartonInventoryBalanceResponse {
+  pricing_sources?: CartonPricingIssue[]
   source_requests?: CartonSourceRequest[]
   business_kinds?: ('PURCHASE' | 'SAMPLE' | 'WORKSHOP_MISC' | 'SUPPLIER_GIFT' | 'LEGACY')[]
   inbound_quantity?: string | null
@@ -485,6 +494,8 @@ export interface CartonAuditEventResponse {
 }
 
 export interface CartonPricingIssue {
+  source_type?: string
+  receipt_line_id?: string | null
   movement_id: string
   document_no: string
   item_no: string
@@ -818,7 +829,8 @@ export const cartonProcurementApi = {
     await http.post(`/carton-procurement/inventory/movements/${encodeURIComponent(movementId)}/price-confirmation`, payload)
   },
   async synchronizeBusinessCustomers(factoryId: string) {
-    await http.post('/carton-procurement/customers/business-sync', null, { params: { factory_id: factoryId } })
+    const { data } = await http.post<{ added: number }>('/carton-procurement/customers/business-sync', null, { params: { factory_id: factoryId } })
+    return data
   },
   async listCustomers(factoryId: string, includeInactive = true) {
     const response = await http.get<{ items: CartonCustomerResponse[] }>('/carton-procurement/customers', {
@@ -849,6 +861,8 @@ export const cartonProcurementApi = {
     return response.data
   },
   async listOrders(factoryId: string, filters: {
+    orderKind?: 'ALL' | 'REGULAR' | 'SAMPLE' | 'WORKSHOP_MISC'
+    receiving?: boolean
     status?: string
     dueFrom?: string
     dueTo?: string
@@ -858,7 +872,7 @@ export const cartonProcurementApi = {
     const items: CartonOrderResponse[] = []
     while (true) {
       const response = await http.get<{ items: CartonOrderResponse[]; total: number }>('/carton-procurement/orders', {
-        params: { factory_id: factoryId, status_filter: filters.status ?? '', due_from: filters.dueFrom ?? '',
+        params: { factory_id: factoryId, ...(filters.receiving ? { receiving: true } : {}), ...(filters.orderKind ? { order_kind: filters.orderKind } : {}), status_filter: filters.status ?? '', due_from: filters.dueFrom ?? '',
           due_to: filters.dueTo ?? '', search: filters.search ?? '', responsibility_scope: filters.responsibilityScope ?? 'OWN', limit: 200, offset: items.length },
       })
       items.push(...response.data.items)
@@ -868,6 +882,12 @@ export const cartonProcurementApi = {
   async createOrder(payload: CartonOrderCreateRequest) {
     const response = await http.post<CartonOrderResponse>('/carton-procurement/orders', payload)
     return response.data
+  },
+  async supplementOrder(order: CartonOrderResponse, additions: { customer_code: string; contract_no: string; item_no: string }, reason: string) {
+    const result = await http.patch<CartonOrderResponse>(`/carton-procurement/orders/${encodeURIComponent(order.order_no)}/supplement`, {
+      factory_id: order.factory_id, expected_revision: order.revision, ...additions, reason,
+    })
+    return result.data
   },
   async updateOrder(order: CartonOrderResponse, payload: CartonOrderUpdateRequest) {
     const response = await http.patch<CartonOrderResponse>(
@@ -898,6 +918,10 @@ export const cartonProcurementApi = {
       },
     )
     return response.data
+  },
+  async undoReplenishment(order: CartonOrderResponse, issue: string, reason: string, requestId: string) {
+    return http.post(`/carton-procurement/orders/${encodeURIComponent(order.order_no)}/replenishments/${encodeURIComponent(issue)}/undo`,
+      { factory_id: order.factory_id, expected_revision: order.revision, request_id: requestId, reason })
   },
   async replenishOrder(factoryId: string, order: CartonOrderResponse, responsibility: 'OWN' | 'SUPPLIER', reason: string, lines: { order_line_id: string; location_id: string; quantity: number }[]) {
     return postCartonInventoryRequest<{ order: CartonOrderResponse; issue: CartonPurchaseOrderIssueResponse }>(

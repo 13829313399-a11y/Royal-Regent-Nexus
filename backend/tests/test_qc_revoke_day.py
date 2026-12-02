@@ -121,6 +121,8 @@ def test_scoped_revoke_over_midnight(monkeypatch, tmp_path, mode):
         assert all(row["canRevoke"] for row in listing() if row["id"] in {expired["id"], old["id"]})
         revoked = post("review/revoke", command(expired, old))
         assert revoked["succeeded"] == 2
+        deleted = post("review/delete", command(revoked["results"][0]["item"]))
+        assert deleted["succeeded"] == 1
         historical = revoked["results"][1]["item"]
         assert not historical["submittedAt"]
         historical = post("review/confirm", command(historical))["results"][0]["item"]
@@ -144,3 +146,8 @@ def test_scoped_revoke_over_midnight(monkeypatch, tmp_path, mode):
         assert client.post(url + "/submit", json=revision).status_code == 409
         assert next(r for r in listing() if r["id"] == row["id"]) == row
         assert client.get(url + "/audit").json() == audit and total() == before
+        login_as(client, "qc_supervisor")
+        base = frame_base(client) + "api/"
+        returned = post("review/revoke", command(row))["results"][0]["item"]
+        assert post("review/delete", command(returned))["succeeded"] == 1
+        assert total() == before - 1

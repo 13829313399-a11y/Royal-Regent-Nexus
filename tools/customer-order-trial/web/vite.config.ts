@@ -19,6 +19,10 @@ const reused = ['src/components/common/PageHeader.vue', 'src/components/common/S
   'src/components/modules/sales/customer-order-center/CustomerOrderHistoryImport.vue',
   'src/components/modules/sales/customer-order-center/CustomerOrderSchedule.vue',
   'src/components/modules/sales/customer-order-center/CasdonWorkbookTools.vue',
+  // The shared schedule component imports the online BuzzBee book. localOnly
+  // keeps it unmounted; its HTTP client still resolves to the loopback adapter.
+  'src/components/modules/sales/customer-order-center/BuzzBeeScheduleBook.vue',
+  'src/api/buzzbeeSchedule.ts', 'src/lib/authenticationGeneration.ts',
   'src/api/customerOrderSchedule.ts', 'src/api/casdonWorkbook.ts',
   'src/api/customerOrderLedger.ts', 'src/api/customerOrderHistory.ts', 'src/composables/useDialogFocus.ts']
 const greenToysReused = ['src/components/modules/sales/customer-order-center/CustomerOrderCenterWorkspace.vue',

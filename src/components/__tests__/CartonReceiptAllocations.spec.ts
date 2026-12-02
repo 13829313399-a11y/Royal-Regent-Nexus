@@ -1,7 +1,7 @@
 import { defineComponent, ref } from 'vue'
 import { createPinia } from 'pinia'
 import { mount, flushPromises } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import CartonReceiptAllocations from '../CartonReceiptAllocations.vue'
 import type { LocationAllocation } from '@/api/cartonPositions'
 
@@ -10,6 +10,38 @@ const locations = [{ id: 'A', factory_id: 'huaxing', warehouse: '一仓', bin_co
   { id: 'B', factory_id: 'huaxing', warehouse: '二仓', bin_code: '02', label: '二仓／02' }]
 
 describe('收料分仓分配', () => {
+  const needsScrollIntoView = typeof HTMLElement.prototype.scrollIntoView !== 'function'
+  beforeAll(() => {
+    if (needsScrollIntoView) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+  })
+  afterAll(() => {
+    if (needsScrollIntoView) Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+  })
+
+  it('offers enabled factory bins as soon as the field is clicked', async () => {
+    const Host = defineComponent({
+      components: { CartonReceiptAllocations },
+      setup: () => ({ rows: ref<LocationAllocation[]>([]), locations: [...locations,
+        { ...locations[0]!, id: 'closed', label: '旧仓位', status: 'INACTIVE' },
+        { ...locations[0]!, id: 'other-factory', label: '外厂仓位', factory_id: 'huakang-a' },
+      ] }),
+      template: '<CartonReceiptAllocations v-model="rows" :effective="10" :locations="locations" factory-id="huaxing" />',
+    })
+    const wrapper = mount(Host, { attachTo: document.body, global: { plugins: [createPinia()] } })
+    try {
+      const input = wrapper.get('input[aria-label="仓库及仓位"]')
+      await input.trigger('click')
+      await flushPromises()
+      const choices = () => Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+      expect(choices().map(option => option.textContent)).toEqual(['一仓／01', '二仓／02'])
+      await input.setValue('02')
+      await flushPromises()
+      expect(choices().map(option => option.textContent)).toEqual(['二仓／02'])
+      choices()[0]?.click()
+      await flushPromises()
+      expect(wrapper.vm.rows).toEqual([{ location_id: 'B', quantity: 10 }])
+    } finally { wrapper.unmount() }
+  })
   it('keeps single-bin quantities synchronized while only location lookup is unavailable', async () => {
     const Host = defineComponent({
       components: { CartonReceiptAllocations },

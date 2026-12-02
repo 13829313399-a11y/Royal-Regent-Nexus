@@ -237,20 +237,19 @@ def test_same_360_file_can_be_reimported_after_mapping_changes(monkeypatch):
 @pytest.mark.parametrize('shipping,matched_item', [('001021884', '001021884'), ('', '10218840069')])
 def test_shipping_matching_preserves_existing_purchase_quantity(monkeypatch, shipping, matched_item):
     from app.services.carton_procurement_imports import _parse_weekly, match_carton_import
-    from app.services import carton_schedule_order_matching as po_matching
-    from test_carton_item_schedule import MatchingDb, order
-    monkeypatch.setattr('app.services.carton_schedule_quantity_matching.read_matches', lambda *args, **kwargs: {})
-    monkeypatch.setattr(po_matching, 'read_matches', lambda db, factory, incoming_rows:
-        po_matching.solve(incoming_rows, [vars(order) for order in db.orders], {}, factory_id=factory))
+    from test_carton_item_schedule import match_with_orders, order
     original = order(contract_no='A', item_no=matched_item, customer_code='360', product_order_quantity=1000)
-    foreign = order(id='foreign', contract_no='B', item_no=matched_item, customer_code='DICKIE', product_order_quantity=300)
+    foreign = order(id='foreign', order_no='OTHER', contract_no='B', item_no=matched_item, customer_code='DICKIE', product_order_quantity=300)
+    def match(db, factory, kind, rows, links):
+        match_with_orders(rows, original, foreign, linked_orders=links)
+    monkeypatch.setattr('app.services.carton_procurement_imports._match_rows', match)
     parsed = _parse_weekly('schedule.xlsx', schedule(shipping=shipping))
-    rows = match_carton_import(MatchingDb([original, foreign]), 'huaxing', 'WEEKLY_SCHEDULE', parsed,
+    rows = match_carton_import(None, 'huaxing', 'WEEKLY_SCHEDULE', parsed,
         dict(customer_code='360', customer_name='360'))['rows']
-    assert rows[0]['order_id'] == original.id
+    assert rows[0]['order_id'] == original['id']
     assert rows[0]['match_status'] == 'QUANTITY_MISMATCH'
     assert rows[1]['match_status'] == 'MISSING_ORDER'
-    assert original.product_order_quantity == 1000
+    assert original['product_order_quantity'] == 1000
     assert [row['quantity'] for row in rows] == [700, 300]
 
 

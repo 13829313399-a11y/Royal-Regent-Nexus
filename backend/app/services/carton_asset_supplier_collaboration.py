@@ -85,7 +85,8 @@ def purchase_ids(db, asset, source_ids):
     supplier_id, rows = state
     kept = {identifier for identifier in source_ids
         if (order := db.get(CartonOrder, identifier)) and order.supplier_id != supplier_id}
-    return kept | {row['id'] for row in rows if row['kind'] == 'REGULAR'}
+    from app.services.carton_mark_assets import purchase_target
+    return kept | {row['id'] for row in rows if purchase_target(row)}
 
 
 def display_targets(db, asset, rows):

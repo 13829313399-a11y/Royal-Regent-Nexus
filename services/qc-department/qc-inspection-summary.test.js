@@ -13,6 +13,7 @@ test('structured history separates audit, QC edits and source updates without in
   const review=p.d.querySelector('#qsum-panel-review'),changes=p.d.querySelector('#qsum-panel-changes');
   assert.equal(review.querySelectorAll('.qsum-history-entry').length,2);
   assert.match(review.querySelector('.qsum-history-entry').textContent,/反审核.*审核人.*实际保存的原因/s);
+  assert.match(review.querySelector('.qsum-history-entry summary').textContent,/反审核.*审核人.*已审核 → 待审核/s);
   assert.match(review.textContent,/待审核/);assert.doesNotMatch(review.textContent,/一审|二审/);
   assert.equal(changes.querySelectorAll('.qsum-history-entry').length,2);assert.doesNotMatch(changes.textContent,/提交审核|反审核|不得假冒/);
   assert.match(changes.textContent,/操作人未记录/);assert.match(changes.textContent,/业务原操作人未记录/);
@@ -21,6 +22,16 @@ test('structured history separates audit, QC edits and source updates without in
   assert.match(fields[1].textContent,/修改前0修改后3/);assert.match(fields[2].textContent,/修改前未记录修改后补充说明/);
   assert.match(fields[3].textContent,/修改前未记录修改后false/);assert.match(fields[4].textContent,/000123.*000124/);
   const detail=changes.querySelector('.qsum-history-entry');assert.ok(detail.querySelector('summary'));detail.open=true;assert.equal(detail.open,true);
+  assert.match(detail.querySelector('summary').textContent,/QC备注.*旧备注 → 新备注/);
+  const group=key=>changes.querySelector('[data-history-source='+key+']');
+  assert.equal(group('report').hidden,true);
+  changes.querySelector('[data-history-filter=report]').click();
+  assert.equal(group('qc').hidden,true);assert.equal(group('report').hidden,false);
+  assert.match(group('report').textContent,/暂无可确认的报告补录修改记录/);
+  changes.querySelector('[data-history-filter=business]').click();
+  assert.equal(group('business').hidden,false);assert.equal(group('report').hidden,true);
+  changes.querySelector('[data-history-filter=all]').click();
+  assert.equal(group('qc').hidden,false);assert.equal(group('business').hidden,false);assert.equal(group('report').hidden,true);
   assert.equal(p.d.querySelector('.qsum-dossier-timeline'),null);
  }finally{p.dom.window.close();}
 });
@@ -298,6 +309,41 @@ test('dossier loading aborts on close and ignores late response; denied read can
 });
 
 
+test('editing a label preserves its visible image anchor, including older labels clamped at an edge',async()=>{
+ const p=page();try{
+  p.w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new p.w.Event('close'));};
+  const original={type:'text',text:'外箱右上角破损',x:.99,y:.01,size:.08,rotation:30,color:'red',background:true};
+  const photo={id:'a',annotations:[original]},writes=[];
+  p.w.QcInspectionSummary.openPhoto({entryId:'e'},[photo],0,null,null,async payload=>{
+   writes.push(payload);return {annotations:payload.annotations,annotationVersion:payload.annotationVersion+1};
+  });
+  const img=p.d.querySelector('.qsum-lightbox img');
+  Object.defineProperties(img,{naturalWidth:{value:800},naturalHeight:{value:600}});
+  img.onload();
+  const label=()=>p.d.querySelector('[data-mark-text-index="0"]');
+  const center=()=>label().getAttribute('transform').match(/translate\(([^)]+)\)/)[1].split(' ').map(Number);
+  const edit=async value=>{
+   label().dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+   const dialog=p.d.querySelector('.qc-photo-text-dialog');
+   dialog.querySelector('textarea').value=value;
+   dialog.querySelector('form').dispatchEvent(new p.w.Event('submit',{cancelable:true}));
+   await tick();
+  };
+  const before=center();
+  await edit(original.text);
+  assert.equal(writes.length,0,'opening and accepting unchanged legacy text must not rewrite it');
+  await edit('破损');
+  const [x,y]=center();
+  assert.ok(Math.hypot(x-before[0],y-before[1])<.001,`visible anchor moved from ${before} to ${[x,y]}`);
+  const saved=writes[0].annotations[0];
+  assert.ok(Math.hypot(saved.x*800-x,saved.y*600-y)<.001,'save the visible anchor for reopening and export');
+  await edit('破损，右上角外包装需要更换');
+  const expanded=center();
+  await edit('破损');
+  assert.ok(Math.hypot(center()[0]-expanded[0],center()[1]-expanded[1])<.001);
+ }finally{p.dom.window.close();}
+});
+
 test('ten photo cycles own exactly one detail and preview; document gesture listeners are released',async()=>{
  const p=page();try{
   p.w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new p.w.Event('close'));};
@@ -367,5 +413,80 @@ test('product identity precedes QC and photos; original is only requested explic
   box.querySelector('[data-photo-original]').click();assert.ok(!img.src.includes('original'));
   box.querySelector('[data-photo-next]').click();assert.ok(!img.src.includes('original'));assert.equal(box.querySelector('[data-photo-original]').disabled,true);
   box.querySelector('[data-photo-close]').click();assert.equal(img.getAttribute('src'),null);
+ }finally{p.dom.window.close();}
+});
+
+test('queued photo navigation disables editing and composer stays bound to its original photo ID',async()=>{
+ const p=page();try{
+  p.w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new p.w.Event('close'));};
+  const photos=[
+   {id:'photo-a',name:'A.jpg',annotations:[],annotationVersion:0},
+   {id:'photo-b',name:'B.jpg',annotations:[],annotationVersion:0},
+  ];
+  const writes=[];
+  let releaseSave;
+  const saveAnnotations=payload=>{
+   writes.push(JSON.parse(JSON.stringify(payload)));
+   return new Promise(resolve=>{
+    releaseSave=()=>resolve({annotations:payload.annotations,annotationVersion:payload.annotationVersion+1});
+   });
+  };
+  p.w.QcInspectionSummary.openPhoto({entryId:'entry-1'},photos,0,null,null,saveAnnotations);
+  const box=p.d.querySelector('.qsum-lightbox'),img=box.querySelector('img');
+  Object.defineProperties(img,{naturalWidth:{value:800,configurable:true},naturalHeight:{value:600,configurable:true}});
+  img.getBoundingClientRect=()=>({left:0,top:0,width:400,height:300});
+  img.onload();
+
+  // Trigger an in-flight save on photo A by drawing an arrow.
+  box.querySelector('[data-mark-tool=arrow]').click();
+  for(const [type,clientX,clientY] of [['pointerdown',40,30],['pointermove',200,150],['pointerup',200,150]]){
+   const ev=new p.w.MouseEvent(type,{bubbles:true,cancelable:true,clientX,clientY});
+   Object.defineProperty(ev,'pointerId',{value:1});
+   img.dispatchEvent(ev);
+  }
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].photoId,'photo-a');
+
+  // Queue navigation to photo B while save is in flight: text tool and editing must disable immediately.
+  box.querySelector('[data-photo-next]').click();
+  assert.equal(box.querySelector('[data-mark-text]').disabled,true);
+  assert.equal(box.querySelector('[data-mark-tool=arrow]').disabled,true);
+  box.querySelector('[data-mark-text]').click();
+  assert.equal(p.d.querySelector('.qc-photo-text-dialog'),null);
+
+  // Release photo A's save -> navigation advances to photo B and re-enables editing after B loads.
+  releaseSave();
+  await tick();
+  assert.match(img.src,/photos\/photo-b$/);
+  img.onload();
+  assert.equal(box.querySelector('[data-mark-text]').disabled,false);
+  assert.equal(writes.length,1);
+
+  // Also test composer photo-ID binding directly: even if the current photo changes beneath an open composer,
+  // submitting the composer must never write into photo B and keeps the typed text intact.
+  const host=p.d.createElement('dialog');host.open=true;p.d.body.append(host);
+  const surface=p.d.createElement('div'),layer=p.d.createElementNS('http://www.w3.org/2000/svg','svg');
+  const textBtn=p.d.createElement('button');host.append(surface,layer,textBtn);
+  let currentId='photo-a';
+  const committed=[];
+  const editor=p.w.QcPhotoShapes.textEditor({
+   parent:host,surface,binHost:surface,image:img,layer,button:textBtn,mobile:false,
+   read:()=>[],target:()=>currentId,edit:next=>{committed.push({id:currentId,next});return true;},
+   selectBrowse:()=>{},redraw:()=>{},message:()=>{},
+  });
+  editor.controls(true,true);
+  textBtn.click();
+  const dlg=p.d.querySelector('.qc-photo-text-dialog');
+  const textarea=dlg.querySelector('textarea');
+  textarea.value='属于照片A的说明';
+  textarea.dispatchEvent(new p.w.Event('input'));
+  currentId='photo-b';
+  dlg.querySelector('form').dispatchEvent(new p.w.Event('submit',{bubbles:true,cancelable:true}));
+  assert.equal(committed.length,0,'composer must reject saving against a different photo ID');
+  assert.equal(dlg.open,true,'composer must stay open so the typed note is not lost');
+  assert.equal(textarea.value,'属于照片A的说明');
+  assert.equal(dlg.querySelector('[role=status]').hidden,false);
+  dlg.close();
+  box.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
  }finally{p.dom.window.close();}
 });

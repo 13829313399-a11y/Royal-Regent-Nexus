@@ -680,13 +680,13 @@ describe('internal quote desk real API state', () => {
       pricingComponents: ['主体', '镜子', '梳子'],
       products: [
         { productName: 'A款', quantity: 1000, regionCode: '', pricingComponents: ['主体', '镜子', '梳子'] },
-        { productName: 'B款', quantity: 2000, regionCode: '', pricingComponents: ['主体', '发夹'] },
+        { productName: 'B款', quantity: 2000, regionCode: '', pricingComponents: ['主体', '发夹'], participatingSections: ['sales', 'painting', 'assembly'] },
         { productName: 'C款', quantity: 3000, regionCode: '', pricingComponents: ['主体'] },
       ],
     }, 'huakang-b')
     expect(apiMock.create.mock.calls[0][0].products).toEqual([
       { product_name: 'A款', qty: 1000, region_code: '', pricing_components: ['主体', '镜子', '梳子'] },
-      { product_name: 'B款', qty: 2000, region_code: '', pricing_components: ['主体', '发夹'] },
+      { product_name: 'B款', qty: 2000, region_code: '', pricing_components: ['主体', '发夹'], participating_sections: ['assembly', 'painting', 'sales'] },
       { product_name: 'C款', qty: 3000, region_code: '', pricing_components: ['主体'] },
     ])
   })

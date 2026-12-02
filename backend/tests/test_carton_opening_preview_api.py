@@ -340,7 +340,10 @@ def test_dimensions_units_gate_order_matching_and_opening_never_changes_arrival_
                 "order_date":"2026-08-01","due_date":"2026-08-10","lines":[{"packaging_type":"外箱","paper_quality":"A33",
                     "specification":"30*20*15","dimension_unit":dimension_unit,"unit":"个","required_quantity":100,"usage_quantity":None,"unit_price":2}]}).json()
             assert order.get("order_no"),order
-            content=workbook([["PO-UNITS",item,"A33外箱",30,20,15,"A1",10,2]])
+            content = workbook(
+                [["PO-UNITS", item, "A33外箱", "30 20 15", "A1", 10, 2]],
+                ["PO", "货号", "纸品／纸质", "规格", "仓位", "期初库存数量", "单价"],
+            )
             preview=upload(client,content).json()
             assert preview["errors"]==[]
             if dimension_unit=="in": assert preview["rows"][0]["order_line_id"] is None
@@ -350,3 +353,18 @@ def test_dimensions_units_gate_order_matching_and_opening_never_changes_arrival_
             refreshed=client.get(f"{BASE}/orders",params={"factory_id":"huaxing"}).json()["items"]
             saved=next(o for o in refreshed if o["order_no"]==order["order_no"])
             assert Decimal(saved["lines"][0]["received_quantity"])==0
+            if dimension_unit == "cm":
+                from app.db import SessionLocal
+                from app.models.carton_procurement import CartonInventoryMovement
+
+                # Simulate a carried-forward linked movement whose recorded unit conflicts with its order.
+                with SessionLocal() as db:
+                    movement = db.get(CartonInventoryMovement, response.json()["movement_ids"][0])
+                    movement.specification = "30 20 15 in"
+                    db.commit()
+                conflicting = upload(client, content).json()
+                assert "单位冲突" in conflicting["errors"][0]
+                assert conflicting["skipped_count"] == 0
+                rejected = upload(client, content, preview=False, token=conflicting["source_fingerprint"])
+                assert rejected.status_code == 422, rejected.text
+                assert client.get(f"{BASE}/inventory/movements", params={"factory_id": "huaxing"}).json()["total"] == 2

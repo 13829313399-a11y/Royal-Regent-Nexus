@@ -8,7 +8,7 @@ import type { CartonCustomerResponse } from '@/api/cartonProcurement'
 import type { CartonLocation } from '@/api/cartonPositions'
 import { describeNumberTemplate } from '@/lib/cartonNumberPatterns'
 
-const props = defineProps<{ workspace: MasterWorkspace; customers: CartonCustomerResponse[]; busy?: boolean; search?: string }>()
+const props = defineProps<{ readOnly?: boolean; workspace: MasterWorkspace; customers: CartonCustomerResponse[]; busy?: boolean; search?: string }>()
 const emit = defineEmits<{
   'update:search': [value: string];
   paper: [];
@@ -41,7 +41,7 @@ const workshops = computed(() => props.workspace.records.filter(r => r.kind === 
 const warehouseGroups = computed(() => [...new Set(props.workspace.locations.map(p => p.warehouse))].map(warehouse => ({
   warehouse, places: props.workspace.locations.filter(p => p.warehouse === warehouse && matches([p.warehouse, p.bin_code], placeQuery.value)),
 })).filter(g => g.places.length))
-const canPlace = (warehouse: string) => props.workspace.can_manage || props.workspace.warehouses.includes(warehouse)
+const canPlace = (warehouse: string) => !props.readOnly && (props.workspace.can_manage || props.workspace.warehouses.includes(warehouse))
 const formatText = (rule: NumberRule) => rule.mode === 'OFF' ? '不检查' : rule.frozen && rule.templates?.length
   ? rule.templates.map(describeNumberTemplate).join('；') : rule.mode === 'AUTO' ? '未设置格式'
   : `前缀 ${rule.prefix || '不限'} · ${rule.min_length}–${rule.max_length} 字 · ${rule.characters === 'DIGITS' ? '纯数字' : rule.characters === 'ALNUM_DASH' ? '字母数字及 -_' : '合法字符'}`
@@ -57,7 +57,16 @@ const modeText = (rule: NumberRule) => rule.mode === 'OFF' ? '' : rule.mode === 
 
     <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" aria-label="客户与规则">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b p-4"><div><h3 class="font-bold">客户与规则</h3><p class="mt-1 text-xs text-slate-500">客户资料、编号格式、交期与关联合同集中维护。停用保留历史。</p></div></div>
-      <CartonFilterBar label="客户合同筛选"><label v-if="search === undefined">关键字<input v-if="search === undefined" v-model="query" aria-label="查找客户与合同" placeholder="客户 / 合同 / 货号" class="h-9 w-52 max-w-full rounded-lg border px-3 text-xs"></label><label>合同状态<select v-model="contractStatus" aria-label="关联合同状态" class="h-9 rounded-lg border px-3 text-xs"><option value="ACTIVE">合同状态：启用</option><option value="INACTIVE">合同状态：停用</option><option value="ALL">合同状态：全部</option></select></label><template #actions><button v-if="query || contractStatus !== 'ACTIVE'" type="button" class="text-xs text-teal-700" @click="query = ''; contractStatus = 'ACTIVE'">清空筛选</button><button v-if="workspace.can_manage" type="button" class="whitespace-nowrap rounded-lg bg-teal-700 px-3 py-2 text-xs font-bold text-white" @click="emit('customer')">新增客户</button></template></CartonFilterBar><div class="overflow-x-auto carton-table-wrap"><table class="w-full min-w-[960px] text-left text-xs carton-table-fit">
+      <CartonFilterBar label="客户合同筛选">
+        <label v-if="search === undefined">关键字<input v-if="search === undefined" v-model="query" aria-label="查找客户与合同" placeholder="客户 / 合同 / 货号" class="h-9 w-52 max-w-full rounded-lg border px-3 text-xs"></label>
+        <label>合同状态<select v-model="contractStatus" aria-label="关联合同状态" class="h-9 rounded-lg border px-3 text-xs"><option value="ACTIVE">合同状态：启用</option><option value="INACTIVE">合同状态：停用</option><option value="ALL">合同状态：全部</option></select></label>
+        <template #actions>
+          <button :disabled="!query && contractStatus === 'ACTIVE'" type="button" @click="query = ''; contractStatus = 'ACTIVE'">清空筛选</button>
+        </template>
+        <template #toolbar>
+          <button v-if="workspace.can_manage" type="button" class="carton-button-primary" @click="emit('customer')">新增客户</button>
+        </template>
+      </CartonFilterBar><div class="overflow-x-auto carton-table-wrap"><table class="w-full min-w-[960px] text-left text-xs carton-table-fit">
         <thead class="bg-slate-50 text-slate-500"><tr><th class="p-3">客户 / 联系人</th><th class="p-3">合同号格式</th><th class="p-3">货号格式</th><th class="p-3">客户 PO 格式（选填）</th><th class="p-3">当前交期规则</th><th class="p-3">状态</th><th class="p-3 text-right">操作</th></tr></thead>
         <tbody v-for="c in customersShown" :key="c.id" class="border-b border-slate-100 last:border-0">
           <tr class="align-top hover:bg-slate-50/60"><td data-label="客户 / 联系人" class="p-3"><b>{{ c.customer_name }}</b><span v-if="c.business_customer_code" :title="`业务原名：${c.business_customer_name}`" class="ml-2 inline-flex rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] text-teal-700">来自业务</span><p v-if="c.business_customer_code && c.business_customer_name !== c.customer_name" class="mt-1 text-[10px] text-slate-500">业务原名：{{ c.business_customer_name }}</p><p class="mt-1 text-slate-500">{{ c.contact_name || '未填写联系人' }} {{ c.contact_phone }}</p></td>

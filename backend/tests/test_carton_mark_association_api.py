@@ -25,9 +25,8 @@ def test_supplier_upload_and_direct_special_order_association_retries_without_du
     with make_client(monkeypatch) as client:
         setup_portal(client)
         login_as(client, 'admin')
-        row = ok(client.post(SPECIAL, json=create_body()), 201)
-        row = ok(client.post(SPECIAL + f"/{row['id']}/send", json=command(row)))
-        supplier_login(client)
+        from test_carton_unified_deliveries import issued_sample
+        row = issued_sample(client, accepted=False)
         selected = next(x for x in ok(client.get(SUP + '/binding-targets', params=SCOPE)) if x['order_id'] == row['id'])
         body = {**SCOPE, 'request_id': 'supplier-upload-simple1', 'targets_json': json.dumps([target(selected)])}
         def upload():
@@ -39,10 +38,10 @@ def test_supplier_upload_and_direct_special_order_association_retries_without_du
         assert asset['associations'][0]['order_id'] == row['id']
         assert asset['associations'][0]['line_id'] == ''
         assert asset['workflow']['status'] == 'PENDING' and not asset['pending_bindings']
-        current = ok(client.get(SPECIAL_SUP + f"/{row['id']}", params=SCOPE))
-        assert (current['revision'], current['current_version_id'], current['quote_version_id'], current['promised_date']) == (
-            row['revision'], row['current_version_id'], row['quote_version_id'], row['promised_date'])
-        assert current['mark_assets'][0]['id'] == asset['id']
+        workspace = ok(client.get("/api/carton-supplier/workspace", params=SCOPE))
+        current = next(order for order in workspace["orders"] if order["id"] == row["id"])
+        assert current["issue_id"] == row["issue_id"] and not any(p["accepted"] for p in current["lines"])
+        assert asset["associations"][0]["order_kind"] == "SAMPLE"
         clear = {'revision': asset['revision'], 'request_id': 'supplier-clear-simple1', 'targets': []}
         cleared = ok(client.put(SUP + f"/assets/{asset['id']}/associations", params=SCOPE, json=clear))
         assert not cleared['associations'] and not cleared['special_orders']
@@ -77,38 +76,51 @@ def test_new_special_attachments_never_replace_historical_confirmed_material_or_
     with make_client(monkeypatch) as client:
         setup_portal(client)
         login_as(client, 'admin')
-        row = ok(client.post(SPECIAL, json=create_body()), 201)
-        row = ok(client.post(SPECIAL + f"/{row['id']}/send", json=command(row)))
-        uploaded = ok(client.post(SPECIAL + f"/{row['id']}/attachments", data={**command(row), 'role': 'CONFIRMED'},
-            files={'file': ('photo.png', photo_bytes(), 'image/png')}), 201)
-        assert uploaded['current_version_id'] == row['current_version_id'] and uploaded['revision'] == row['revision']
-        assert uploaded['attachments'][-1]['role'] == 'DRAFT'
-        assert uploaded['lines'][0]['mark_attachment_id'] == row['lines'][0]['mark_attachment_id']
-        assert ok(client.get(BASE, params=SCOPE))[0]['workflow']['status'] == 'PENDING'
+        from test_carton_unified_deliveries import issued_sample
+        row = issued_sample(client, accepted=False)
+        login_as(client, "admin")
+        data = {**SCOPE, "expected_revision": 1, "request_id": "old-attachment-main-order", "role": "CONFIRMED"}
+        response = client.post(SPECIAL + f"/{row['id']}/attachments", data=data,
+                               files={"file": ("photo.png", photo_bytes(), "image/png")})
+        assert response.status_code in (404, 409)
+        selected = next(x for x in ok(client.get(BASE + "/binding-targets", params=SCOPE)) if x["order_id"] == row["id"])
+        option = {"status":"PENDING", "request_id":"typed-attachment-main-order", "targets":[target(selected)], "sharing_mode":"SUPPLIER"}
+        linked = ok(client.post(BASE + "/batch", data={**SCOPE, "options_json": json.dumps([option])},
+            files=[("files", ("photo.png", photo_bytes(), "image/png"))]))[0]["asset"]
+        assert linked["workflow"]["status"] == "PENDING"
+        supplier_login(client)
+        workspace = ok(client.get("/api/carton-supplier/workspace", params=SCOPE))
+        current = next(item for item in workspace["orders"] if item["id"] == row["id"])
+        assert current["issue_id"] == row["issue_id"] and not current["lines"][0]["accepted"]
 
 
 def test_revision_inherits_special_evidence_without_changing_regular_contract_matching(monkeypatch):
     with make_client(monkeypatch) as client:
         order = setup_portal(client)
         login_as(client, 'admin')
-        body = create_body(); body['customer_code'] = order['customer_code']
-        special = ok(client.post(SPECIAL, json=body), 201)
-        special = ok(client.post(SPECIAL + f"/{special['id']}/send", json=command(special)))
+        from test_carton_unified_deliveries import issued_sample
+        special = issued_sample(client, accepted=False, customer_code=order["customer_code"])
+        login_as(client, "admin")
         def upload(name, options):
             return ok(client.post(BASE + '/batch', data={**SCOPE, 'options_json': json.dumps([options])},
                 files=[('files', (name, photo_bytes(), 'image/png'))]))[0]['asset']
         first = upload(order['contract_no'] + '.png', {'sharing_mode': 'SUPPLIER'})
-        ok(client.post(SPECIAL + f"/{special['id']}/lines/{special['lines'][0]['id']}/mark",
-            json=command(special, mark_mode='EXISTING', asset_id=first['id'], asset_revision=first['revision'])))
+        options = ok(client.get(BASE + "/binding-targets", params=SCOPE))
+        targets = [target(x) for x in options if x["order_id"] in {order["id"], special["id"]}]
+        assert len(targets) == 2
+        ok(client.put(BASE + f"/{first['id']}/associations", params=SCOPE, json={
+            "revision": first["revision"], "request_id": "link-native-and-regular", "targets": targets}))
         first = next(x for x in ok(client.get(BASE, params=SCOPE)) if x['id'] == first['id'])
         second = upload('revised.png', {'status': 'PENDING', 'previous_asset_id': first['id'], 'previous_revision': first['revision']})
         assert second['recognition_source'] == first['recognition_source']
         assert second['contract_number'] == first['contract_number']
         assert second['orders'] == first['orders']
-        assert second['special_orders'][0]['order_id'] == special['id']
-        assert not second['special_orders'][0]['confirmed'] and second['workflow']['status'] == 'PENDING'
+        assert {x['order_id'] for x in second['associations']} == {special['id'], order['id']}
+        assert second['workflow']['status'] == 'PENDING'
         ready = ok(client.put(BASE + f"/{second['id']}/classification", params=SCOPE,
             json={'revision': second['revision'], 'status': 'READY', 'note': '经办人独立分类核实'}))
         assert ready['workflow']['status'] == 'READY'
-        current = ok(client.get(SPECIAL + f"/{special['id']}", params=SCOPE))
-        assert (current['revision'], current['current_version_id']) == (special['revision'], special['current_version_id'])
+        supplier_login(client)
+        workspace = ok(client.get("/api/carton-supplier/workspace", params=SCOPE))
+        current = next(x for x in workspace["orders"] if x["id"] == special["id"])
+        assert current["issue_id"] == special["issue_id"] and not current["lines"][0]["accepted"]

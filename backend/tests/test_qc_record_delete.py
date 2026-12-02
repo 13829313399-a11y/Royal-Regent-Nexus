@@ -234,7 +234,38 @@ def test_upgrade_repairs_missing_binding_and_revokes_old_admin_frame(monkeypatch
             assert qc.password_hash == saved_hash and qc.status == "suspended"
 
 
-def test_ordinary_qc_accounts_can_delete_only_in_the_workbench(monkeypatch):
+@pytest.mark.parametrize("mode", ["legacy", "enforce"])
+@pytest.mark.parametrize("role", ["position_qc_manager", "position_qc_supervisor"])
+def test_pending_delete_requires_own_factory_active_leader_without_deny(monkeypatch, mode, role):
+    from test_molding_sample_api import TEST_USER_SPECS, grant_permission_override
+    monkeypatch.setenv("AUTHZ_MODE", mode)
+    monkeypatch.setitem(TEST_USER_SPECS, "local_lead", ("user-local-lead", "演练负责人", role, "huaxing", "qc"))
+    with make_client(monkeypatch) as client:
+        install_stateful_upstream(monkeypatch)
+        login_as(client, "local_lead")
+        base = frame_base(client)
+        ctx = read_ui_context(client, base)
+        assert ctx["workflow"]["pendingDelete"] and not ctx["deleteAllowed"]
+        assert client.get("/api/qc-department/huadeng/api/health").status_code == 403
+        sheet = base + "api/inspection-sheet/"
+        assert client.post(sheet + "intake/manual", json=manual_row()).status_code == 200
+        row = client.get(sheet + "entries").json()["items"][0]
+        path = sheet + "entries/" + row["id"]
+        saved = client.post(path + "/save", json={"revision": row["revision"], "result": "PASS", "remark": ""})
+        assert saved.status_code == 200, saved.text
+        submitted = client.post(path + "/submit", json={"revision": saved.json()["revision"]})
+        assert submitted.status_code == 200, submitted.text
+        pending = submitted.json()
+        command = {"requestKey": uuid4().hex, "entries": [{"id": pending["id"], "revision": pending["revision"]}]}
+        assert client.post(sheet + "review/approved/delete", json=command).status_code == 403
+        assert client.post(sheet + "review/delete", json=command).json()["succeeded"] == 1
+        grant_permission_override("local_lead", "qc_inspection:review", factory_id="huaxing", department="qc", effect="deny")
+        base = frame_base(client)
+        assert not read_ui_context(client, base)["workflow"]["pendingDelete"]
+        assert client.post(base + "api/inspection-sheet/review/delete", json=command).status_code == 403
+
+
+def test_only_fixed_qc_leaders_gain_pending_deletion(monkeypatch):
     with make_client(monkeypatch) as client:
         install_stateful_upstream(
             monkeypatch,
@@ -260,7 +291,12 @@ def test_ordinary_qc_accounts_can_delete_only_in_the_workbench(monkeypatch):
                 assert ctx["workflow"]["review"] is True
 
             req = {"requestKey": uuid4().hex, "entries": [{"id": "deadbeef" * 4, "revision": 0}], "reason": ""}
-            assert client.post(base + "api/inspection-sheet/review/delete", json=req).status_code == 403
+            assert ctx["workflow"]["pendingDelete"] is (account == "qc_supervisor")
+            pending = client.post(base + "api/inspection-sheet/review/delete", json=req)
+            if account == "qc_supervisor":
+                assert pending.status_code == 200 and pending.json()["succeeded"] == 0
+            else:
+                assert pending.status_code == 403
             assert client.post(base + "api/inspection-sheet/review/approved/delete", json=req).status_code == 403
             assert client.get(base + "api/inspection-summary/history/batches").status_code == 403
             assert client.post(base + f"api/inspection-summary/records/{'a'*32}/delete", json={"requestKey": uuid4().hex}).status_code == 403
@@ -1207,3 +1243,135 @@ def test_mobile_pairing_does_not_allow_deletion(monkeypatch, account):
             "/api/qc-mobile/sheet/review/delete",
             json={"requestKey": uuid4().hex, "entries": [{"id": "a" * 32, "revision": 0}]},
         ).status_code == 404
+
+
+def test_pending_delete_rejects_independently_approved_workflow_task_until_reversed(monkeypatch):
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.services import qc_inspection_sheet as sheet, qc_workflow as wf
+        install_stateful_upstream(monkeypatch)
+        seed_sales_order()
+        login_as(client, "qc_supervisor")
+        base = frame_base(client) + "api/inspection-sheet/"
+        actor = {"id": "user-qc-inspector", "name": "测试检验员"}
+        supervisor = {"id": "user-qc-supervisor", "name": "测试主管"}
+        with SessionLocal() as db:
+            task = wf.create_tasks(db, "huaxing", {"requestKey": uuid4().hex, "items": [{
+                "sourceId": "sales-line-delete-test", "sourceRevision": 1, "method": "internal",
+                "batch": "第一批", "plannedDate": "2026-11-26", "plannedQuantity": 500,
+            }]}, actor)["items"][0]
+            task_id = task["id"]
+            row, = client.get(base + "entries").json()["items"]
+            saved = client.post(base + f"entries/{row['id']}/save", json={"revision": row["revision"], "result": "PASS", "remark": ""})
+            assert saved.status_code == 200, saved.text
+            pending = client.post(base + f"entries/{row['id']}/submit", json={"revision": saved.json()["revision"]})
+            assert pending.status_code == 200, pending.text
+            pending_row = pending.json()
+            assert pending_row["reviewState"] == "pending"
+
+            # Independently submit and approve the linked workflow task.
+            execution = {**task["execution"], "actualDate": "2026-11-26", "actualQuantity": "500",
+                         "sampleQuantity": "10", "inspector": actor["name"], "result": "PASS"}
+            task = wf.act(db, "huaxing", task_id, "save", {"revision": task["revision"], "execution": execution}, actor)
+            task = wf.act(db, "huaxing", task_id, "submit", {"revision": task["revision"]}, actor)
+            task = wf.act(db, "huaxing", task_id, "approve", {"revision": task["revision"], "reason": ""}, supervisor)
+            assert task["state"] == "approved"
+            expected = wf.detail(db, "huaxing", task_id)
+
+            # Deleting the pending sheet must fail closed and preserve the approved task.
+            blocked = client.post(base + "review/delete", json={
+                "requestKey": uuid4().hex,
+                "entries": [{"id": pending_row["id"], "revision": pending_row["revision"]}],
+            }).json()
+            assert blocked["failed"] == 1 and blocked["results"][0]["status"] == 409
+            assert "反审核" in blocked["results"][0]["message"]
+            assert wf.detail(db, "huaxing", task_id) == expected
+            with sheet.store() as conn:
+                assert conn.execute("SELECT count(*) FROM changes WHERE action='delete'").fetchone()[0] == 0
+
+            # Reversing (reopening) the approved workflow task allows the pending delete to proceed.
+            reopened = wf.act(db, "huaxing", task_id, "reopen", {"revision": task["revision"], "reason": "需重核"}, supervisor)
+            assert reopened["state"] == "returned"
+            allowed = client.post(base + "review/delete", json={
+                "requestKey": uuid4().hex,
+                "entries": [{"id": pending_row["id"], "revision": pending_row["revision"]}],
+            }).json()
+            assert allowed["succeeded"] == 1 and allowed["failed"] == 0
+
+
+def test_v2_group_coverage_grant_is_not_mistaken_for_local_qc_appointment(monkeypatch):
+    from test_auth_api import make_client as make_auth_client
+    with make_auth_client(monkeypatch, AUTHZ_MODE="enforce", AUTHZ_WRITES_ENABLED="true",
+                          IAM_IDENTITY_WRITES_ENABLED="true") as client:
+        from app.db import SessionLocal
+        from app.models.auth import AuthRoleBindingMetadata, AuthUser, AuthUserRole, EmployeeProfile
+        from app.models.identity import EmployeeAssignment
+        from app.services import auth
+        from app.services.identity_resolver import stamp
+        from app.services.identity_sources import snapshot_role
+
+        install_stateful_upstream(monkeypatch)
+        now = stamp()
+        with SessionLocal() as db:
+            role_ver = snapshot_role(db, "position_qc_manager", "user-admin")
+
+            def seed_v2_manager(user_id, username, org_unit_id, assign_dept, bind_factory):
+                salt, digest = auth.make_password_hash("StrongPass-2026")
+                db.add(AuthUser(
+                    id=user_id, username=username, display_name=username,
+                    password_salt=salt, password_hash=digest, status="active",
+                    force_password_change=0, created_at=now, updated_at=now,
+                ))
+                db.flush()
+                assign_id = f"assign-{user_id}"
+                profile = EmployeeProfile(
+                    user_id=user_id, primary_factory_id="" if org_unit_id == "group" else org_unit_id,
+                    primary_org_unit_id=org_unit_id, primary_department=assign_dept,
+                    position="QC经理", confirmation_status="confirmed", identity_mode="v2",
+                    employment_status="active", employment_epoch=1, primary_assignment_id=None,
+                    created_at=now, updated_at=now,
+                )
+                db.add(profile)
+                db.add(EmployeeAssignment(
+                    id=assign_id, user_id=user_id, org_unit_id=org_unit_id, department_code=assign_dept,
+                    official_position_title="QC经理", assignment_type="regular", is_primary=True,
+                    lifecycle_state="approved", valid_from="2020-01-01T00:00:00Z", valid_until=None,
+                    employment_epoch=1, created_by="user-admin", confirmed_by="user-admin",
+                    revision=1, created_at=now, updated_at=now,
+                ))
+                binding_id = f"bind-{user_id}-{bind_factory}"
+                db.add(AuthUserRole(
+                    id=binding_id, user_id=user_id, role_id="position_qc_manager",
+                    factory_id=bind_factory, department="qc",
+                ))
+                db.flush()
+                profile.primary_assignment_id = assign_id
+                db.add(AuthRoleBindingMetadata(
+                    user_role_id=binding_id, state="active", source_type="assignment",
+                    assignment_id=assign_id, role_version_id=role_ver.id,
+                    valid_from="2020-01-01T00:00:00Z", valid_until="", employment_epoch=1,
+                    version=1, created_at=now, updated_at=now,
+                ))
+
+            # Group employee assigned business coverage at huaxing (no local QC appointment).
+            seed_v2_manager("user-v2-group-qc", "v2groupqc", "group-management", "management", "huaxing")
+            # Another factory's QC manager assigned business coverage at huaxing.
+            seed_v2_manager("user-v2-other-qc", "v2otherqc", "huadeng", "qc", "huaxing")
+            # Local huaxing QC manager with an active local QC appointment.
+            seed_v2_manager("user-v2-local-qc", "v2localqc", "huaxing", "qc", "huaxing")
+            db.commit()
+
+        req = {"requestKey": uuid4().hex, "entries": [{"id": "deadbeef" * 4, "revision": 0}]}
+        for username in ("v2groupqc", "v2otherqc"):
+            assert client.post("/api/auth/login", json={"username": username, "password": "StrongPass-2026"}).status_code == 200
+            coverage_base = frame_base(client, "huaxing")
+            ctx = read_ui_context(client, coverage_base)
+            assert ctx["workflow"]["review"] is True
+            assert ctx["workflow"]["pendingDelete"] is False
+            assert client.post(coverage_base + "api/inspection-sheet/review/delete", json=req).status_code == 403
+
+        assert client.post("/api/auth/login", json={"username": "v2localqc", "password": "StrongPass-2026"}).status_code == 200
+        local_base = frame_base(client, "huaxing")
+        assert read_ui_context(client, local_base)["workflow"]["pendingDelete"] is True
+        local_res = client.post(local_base + "api/inspection-sheet/review/delete", json=req)
+        assert local_res.status_code == 200 and local_res.json()["succeeded"] == 0

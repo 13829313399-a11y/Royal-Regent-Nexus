@@ -137,7 +137,7 @@ def _mark_evidence(db, user, identifier, line_id, payload, *, external=False):
     if not special.flags(db, user, row, external)['can_attach']:
         raise HTTPException(403, '当前订单不可维护资料')
     action = 'MARK_PROPOSE' if external else 'MARK_SET'
-    digest, saved = special.replay(db, user, payload, action, identifier, line_id)
+    digest, saved = special.archived_replay(db, user, payload, action, identifier, line_id)
     if saved: return saved
     special.require_revision(row, payload)
     line = db.get(SpecialLine, line_id)

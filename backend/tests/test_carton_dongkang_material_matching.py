@@ -53,12 +53,19 @@ def test_supplier_preview_alias_and_specific_conflicts(monkeypatch, case):
         second["lines"][0]["id"] = "paper-2"
         orders.append(second)
     if case == "no_order": orders = []
+
+    def orders_only(_db, _user, _factory, *, include_shipments):
+        assert include_shipments is False
+        return {"orders": orders}
+
     monkeypatch.setattr(service.portal, "supplier_factories", lambda *args: [SimpleNamespace(factory_id="huaxing")])
     monkeypatch.setattr(service.portal, "supplier_permission", lambda *args: True)
-    monkeypatch.setattr(service.portal, "workspace", lambda *args: {"orders": orders})
+    monkeypatch.setattr(service.portal, "workspace", orders_only)
     monkeypatch.setattr(service.portal, "supplier_access", lambda *args: SimpleNamespace(id="supplier-1"))
     monkeypatch.setattr(service.receipt_link, "matching_receipts", lambda *args, **kwargs: [])
-    db = SimpleNamespace(scalar=lambda *args: None, get=lambda *args: SimpleNamespace(currency="CNY"))
+    currencies = [(paper["id"], "CNY") for entry in orders for paper in entry["lines"]]
+    db = SimpleNamespace(scalar=lambda *args: None, scalars=lambda *args: [],
+                         execute=lambda _query: SimpleNamespace(all=lambda: currencies))
     upload = delivery_file(order["contract_no"], order["item_no"], SOURCE)
     result = service.preview(db, None, *upload["file"])
     group = result["groups"][0]; row = group["rows"][0]

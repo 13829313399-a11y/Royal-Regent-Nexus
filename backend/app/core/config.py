@@ -164,6 +164,7 @@ class Settings(BaseSettings):
     document_tools_translation_base_url: str = ""
     document_tools_translation_protocol: Literal["inherit", "dashscope", "openai", "mimo"] = "inherit"
     document_tools_qwen_timeout_seconds: int = Field(default=90, ge=5, le=300)
+    buzzbee_schedule_excel_import: bool = True
     customer_order_ai_enabled: bool = False
     customer_order_ai_connection: Literal["document_tools", "assistant"] = "document_tools"
     customer_order_ai_model: str = ""

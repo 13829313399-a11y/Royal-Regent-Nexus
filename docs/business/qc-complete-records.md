@@ -110,7 +110,7 @@ SQLite maintenance migrate 会先用 SQLite backup API 备份现有两个文件�
 
 仓库实际入口是 `deploy/update-from-github.sh`、`docker-compose.prod.yml` 和 `Dockerfile.backend`。本次没有登录生产服务器核实它当前使用的覆写配置或执行发布。
 
-发布脚本维护窗口内停止 API、文档 worker、QC 服务；从停止的原 API 完整备份 QC 目录，并备份 QC 服务全部工作簿/附件以及 PostgreSQL。校验 pg_dump 校验和与 pg_restore 目录后，新镜像通过 `qc_dossier_release.py prepare` 将原 QC 目录保全到持久卷，检查 SQLite 完整性，显式运行主库0193→0194新增迁移、独立资料表幂等迁移并写准备标记。非空目的卷若与旧容器备份不同则拒绝覆盖；部分失败保留旧容器和所有备份，不自动还原整库。旧于0193或未知版本必须先按其既有升级流程解决，不能用 stamp 绕过。
+发布脚本在维护窗口停止 API、文档 worker 和 QC 服务，完整备份 QC 目录、工作簿、附件及 PostgreSQL。校验 pg_dump 校验和与 pg_restore 目录后，`qc_dossier_release.py prepare` 核对持久卷与停写备份、检查 SQLite 完整性，并从已验证的单一主库版本显式迁移到 `20261130_0206`。独立资料库完成幂等迁移与结构检查后才写入准备标记。API 启动时同时核对主库版本、标记版本、QC 资料库版本和实际结构。已有 0203 标记的部署须在停写窗口重新执行 prepare。若源卷与非空目标卷不同、主库版本未知或存在多个迁移头，发布停止并保留数据和备份。
 
 Compose 为 API 固定提供 `QC_DOSSIER_ENABLED=true`，不依赖记住手动开关；Docker 启动先核对准备标记和实际结构。后台完整扫描后，发布脚本轮询 `verify` 的来源覆盖、待处理队列、最近成功状态及详情只读检查，随后才解除维护。失败明确阻止完成，保留维护页。发布是单 API 停写切换，避免旧新 SQLite 写入者交叠。
 

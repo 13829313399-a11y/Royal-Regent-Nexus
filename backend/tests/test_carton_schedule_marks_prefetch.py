@@ -50,7 +50,7 @@ def test_prefetch_matches_legacy_reader_for_bindings_conflicts_and_scope(monkeyp
         from app.services import carton_materials as m, carton_schedule_marks as marks
         from app.services.carton_materials_resolver import BINDINGS, Resolver, target_key
         from app.services import carton_file_jobs
-        monkeypatch.setattr(carton_file_jobs, 'LOCK_PATH', test_molding_sample_api.TEST_TMP_DIR / 'file-job.lock')
+        monkeypatch.setattr(carton_file_jobs, 'LOCK_ROOT', test_molding_sample_api.TEST_TMP_DIR)
         state, target_data = setup(client)
         target = Target(**target_data)
         with SessionLocal() as db:

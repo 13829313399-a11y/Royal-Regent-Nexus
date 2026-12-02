@@ -1,6 +1,6 @@
 import type { CustomerPricingSettings } from './pricingSettings'
 import { convertYinhuiInternalQuote, parseYinhuiMoq, type YinhuiConversionResult, type YinhuiSourceOverride } from './yinhui'
-import { readYinhuiSource, isYinhuiToolPlanSheet, yinhuiSheetKey, yinhuiToolIdentityColumns } from './yinhuiSource'
+import { readYinhuiSource, isYinhuiElectronicSheet, isYinhuiToolPlanSheet, yinhuiSheetKey, yinhuiToolIdentityColumns } from './yinhuiSource'
 
 export interface YinhuiToolCandidate { source: string; moldNo: string; partNo: string; description: string }
 export interface YinhuiHeaderMapping { sheet: string; row: number; moldCell: string; descriptionCell: string }
@@ -163,6 +163,10 @@ export function loadYinhuiDraft(content: string, pricing?: CustomerPricingSettin
     if (group === 'electronic' && names.length !== rows.length) {
       // Older drafts saved reviewed names before ICs from these tabs were imported.
       rows = data.electronic.filter(row => !/^[电電]子(?:tx|rx)报价/.test(yinhuiSheetKey(row.source)))
+      // A blocked split kept only main-sheet rows in the saved review.
+      if (rows.length !== names.length) {
+        rows = data.electronic.filter(row => !isYinhuiElectronicSheet(row.source.slice(0, row.source.lastIndexOf('!'))))
+      }
     }
     if (names.length !== rows.length) continue
     names.forEach((value, i) => { const name = record(value).description; if (typeof name === 'string' && name.length < 2000) rows[i]!.description = name })

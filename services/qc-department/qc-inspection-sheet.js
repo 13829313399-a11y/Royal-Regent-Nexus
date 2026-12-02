@@ -10,11 +10,13 @@
   const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const byId=id=>model.items.find(r=>r.id===id);
   const editable=()=>Boolean(root.__QC_NEXUS.workflow?.edit);
-  const canDeleteReview=()=>Boolean(root.__QC_NEXUS.workflow?.delete);
-  const canDeleteWorkbench=()=>Boolean(root.__QC_NEXUS.workflow?.workbenchDelete)||canDeleteReview();
+  const canDeleteApproved=()=>Boolean(root.__QC_NEXUS.workflow?.delete);
+  const canDeletePending=()=>Boolean(root.__QC_NEXUS.workflow?.pendingDelete)||canDeleteApproved();
+  const canDeleteReview=()=>model.reviewTab==='pending'?canDeletePending():canDeleteApproved();
+  const canDeleteWorkbench=()=>Boolean(root.__QC_NEXUS.workflow?.workbenchDelete)||canDeleteApproved();
   const canDeleteInView=()=>model.view==='records'?canDeleteWorkbench():canDeleteReview();
   const canRevokeRow=row=>editable()&&(row.canRevoke===undefined||row.canRevoke===true);
-  const approvedSelectable=row=>canDeleteReview()||canRevokeRow(row);
+  const approvedSelectable=row=>canDeleteApproved()||canRevokeRow(row);
   function revokeDisabledReason(row){
     if(!editable())return '当前账号无反审核权限';
     return row.legacyCompleted?'历史已完成记录仅限本厂 QC 主管反审核':'已过当天反审核期限（仅限验货日期或审核确认当天），请联系本厂 QC 主管处理';
@@ -43,6 +45,14 @@
   const differs=(d,sent)=>JSON.stringify(savedFields(d))!==JSON.stringify(sent);
   function selectRow(id){model.selectedId=id;root.document.querySelectorAll('.qis-table [data-entry]').forEach(n=>{const selected=n.dataset.entry===id;n.classList.toggle('qis-selected',selected);n.setAttribute('aria-selected',String(model.view==='review'&&model.reviewTab==='approved'&&!canDeleteReview()?selected:model[selectionKey()].has(n.dataset.entry)));});}
   function freezeColumns(host){
+    if(host.classList.contains('qis-pending-summary-wrap')){
+      for(const name of ['--qis-select-width','--qis-customer-width','--qis-frozen-width']) host.style.removeProperty(name);
+      // The summary clamps these identifiers to two lines; keep the full text available on hover.
+      for(const label of host.querySelectorAll('td:is([data-column=poNo],[data-column=productNo]) strong:not([title])')){
+        label.title=label.textContent;
+      }
+      return;
+    }
     const selectCol=host.querySelector('th[data-column=deleteSelect]');
     const selectWidth=selectCol?selectCol.getBoundingClientRect().width:0;
     host.style.setProperty('--qis-select-width',selectWidth+'px');
@@ -1091,7 +1101,7 @@
     });
   }
   function deleteSelectedEntries(scope){
-    const allowed=scope==='workbench'?canDeleteWorkbench():canDeleteReview();
+    const allowed=scope==='workbench'?canDeleteWorkbench():scope==='pending'?canDeletePending():canDeleteApproved();
     if(!allowed||model.deleteBusy||model.submitBusy||model.reviewBusy||model.loading||model.error)return;
     if(scope!==(model.view==='records'?'workbench':model.reviewTab))return;
     const selected=filtered().filter(r=>model[selectionKey()].has(r.id));
@@ -1399,11 +1409,11 @@
     controls?.classList.toggle('qis-has-delete',canDeleteReview());
     const actions=controls?.querySelector('.qis-review-batch-actions');
     let delBtn=null,delAll=null;
-    if(canDeleteReview()&&actions){
+    if(canDeletePending()&&actions){
       delBtn=actions.querySelector('#qis-review-delete');
       if(!delBtn){
         const delDivider=root.document.createElement('span');
-        delDivider.className='qis-action-divider';
+        delDivider.className='qis-action-divider qis-delete-divider';
         delDivider.setAttribute('aria-hidden','true');
         delBtn=root.document.createElement('button');
         delBtn.id='qis-review-delete';
@@ -1414,6 +1424,8 @@
         if(batchBtn)batchBtn.after(delDivider,delBtn);
         else actions.append(delDivider,delBtn);
       }
+      delBtn.hidden=!canDeleteReview();
+      actions.querySelector('.qis-delete-divider').hidden=delBtn.hidden;
       const count=model.checked.size;
       delBtn.disabled=!count||model.deleteBusy||model.reviewBusy||model.loading||!!model.error;
       delBtn.textContent=model.deleteBusy?'正在删除…':'删除所选'+(count?'（'+count+'）':'');

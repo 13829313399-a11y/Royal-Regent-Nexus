@@ -65,12 +65,45 @@ def note(row, message):
     row.setdefault('issues', []).append(_issue('warning', 'seasons_reservation', 'row', message))
 
 
+def _old_filename_entries(existing, row):
+    legacy = row.get('_seasons_legacy_fields') or {}
+    current = row.get('_seasons_source_fields') or {}
+    old_po, po = text(legacy.get('po_no')).upper(), text(row.get('po_no')).upper()
+    if (row.get('order_type') != 'QF预备单' or not old_po or old_po == po
+            or row.get('po_no') != current.get('po_no')):
+        return []
+    return [e for e in existing if e['po'] == old_po and e['product'] == text(row.get('product_no')).upper()]
+
+
+_OLD_FILENAME_NOTICE = ('原排期已有文件名旧 QF 号的同货号明细，正文单号已更正；'
+                        '本次另列待补资料，不重复增加业务数量。请核对旧排期编号后重新生成。')
+
+
+def old_filename_conflict(workbook, row):
+    existing = entries(workbook['ITEM表'], active=False)
+    if any(e['po'] == text(row.get('po_no')).upper() and e['product'] == text(row.get('product_no')).upper()
+           for e in existing):
+        return False
+    if _old_filename_entries(existing, row):
+        note(row, _OLD_FILENAME_NOTICE)
+        return True
+    return False
+
+
+def hold_old_filename_rows(workbook, rows):
+    pending = [row for row in rows if old_filename_conflict(workbook, row)]
+    write_pending_rows(workbook, pending)
+    return [row for row in rows if row not in pending]
+
+
 def annotate(workbook, rows):
     """Expose existing-row and explicit-link behavior before generation."""
     existing = entries(workbook['ITEM表'], active=False)
     for row in rows:
         sku, po = text(row.get('product_no')).upper(), text(row.get('po_no')).upper()
         matches = [e for e in existing if e['product'] == sku and e['po'] == po and po]
+        if not matches and _old_filename_entries(existing, row):
+            note(row, _OLD_FILENAME_NOTICE)
         if matches:
             note(row, '当前排期已有此单及货号；相同单据不重复新增、不重复扣预备数量。差异保留提醒。')
         if row.get('order_type') == '正式PO' and not row.get('_seasons_explicit_qf'):
@@ -257,6 +290,32 @@ def _formal_same(workbook, row, match):
     return True
 
 
+def _enrich_product_fields(workbook, row, match):
+    """Fill source gaps and recognizable parser artifacts, never manual values."""
+    for name in SHEETS:
+        sheet = workbook[name]
+        matches = [e for e in entries(sheet) if e['po'] == match['po'] and e['product'] == match['product']]
+        if len(matches) != 1:
+            continue
+        fields = [('product_name_en', 10 if name == 'ITEM表' else 9),
+                  ('standard', 14 if name == 'ITEM表' else 13)]
+        if name == 'ITEM表':
+            fields.append(('packaging', 20))
+        for field, col in fields:
+            value = row.get(field)
+            if not text(value):
+                continue
+            cell = sheet.cell(matches[0]['cell'].row, col)
+            old = text(cell.value)
+            artifact = (
+                field == 'packaging' and bool(re.match(r'^Packing\s*(?:/ Cube)?\s*:', old, re.I))
+                or field == 'product_name_en' and old.upper() in {
+                    'SEASONS ORDER QUICK FORM', 'QUICK FORM', 'PURCHASE ORDER'}
+            )
+            if cell.value in (None, '') or artifact:
+                cell.value = value
+
+
 def _totals(workbook):
     for name in SHEETS[1:]:
         sheet = workbook[name]
@@ -300,6 +359,10 @@ def export_rows(workbook, rows):
         is_qf = row.get('order_type') == 'QF预备单'
         all_existing = entries(workbook['ITEM表'], active=False)
         matches = [e for e in all_existing if e['product'] == sku and e['po'] == po and po]
+        if not matches and _old_filename_entries(all_existing, row):
+            pending.append(row)
+            note(row, _OLD_FILENAME_NOTICE)
+            continue
         if matches:
             if len(matches) == 1 and matches[0]['cell'].row < boundary(workbook['ITEM表']):
                 match = matches[0]
@@ -312,12 +375,10 @@ def export_rows(workbook, rows):
                     _fix_reference(workbook, row, match)
                     # Existing reservation quantities may already be consumed;
                     # never reset them from the original QF or replace prices.
-                    for field, col in (('packaging', 20), ('product_name_en', 10), ('standard', 14)):
-                        cell = workbook['ITEM表'].cell(match['cell'].row, col)
-                        if not cell.value or (field == 'packaging' and text(cell.value).lower().startswith('packing')):
-                            cell.value = row.get(field) or None
+                    _enrich_product_fields(workbook, row, match)
                     continue
                 if _formal_same(workbook, row, match):
+                    _enrich_product_fields(workbook, row, match)
                     continue
             pending.append(row)
             note(row, '排期已有此单但数量/身份不同；原行和预备余量保留，差异另列待补资料。')
@@ -370,6 +431,11 @@ def export_rows(workbook, rows):
             # paired order row. This also avoids WPS _xlfn.SINGLE price blanks.
             _link_template_price(workbook, paired['接单表']['cell'].row, paired['正单评审表']['cell'].row)
     _totals(workbook)
+    write_pending_rows(workbook, pending)
+
+
+def write_pending_rows(workbook, pending):
+    from .customer_order_unified import _write_item_row, _number
     if pending:
         # Differences are visible without counting competing versions as two
         # business orders or changing formal/reservation subtotals.

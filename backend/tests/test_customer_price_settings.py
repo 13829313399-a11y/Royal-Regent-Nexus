@@ -27,6 +27,17 @@ from app.services.auth import AuthContext, AuthGrantContext, AuthOverrideContext
 PERMISSIONS = frozenset({"customer_price:settings_read", "customer_price:settings_manage", "customer_price:import_internal_quote"})
 
 
+def test_retired_edu_markup_is_removed_only_from_current_settings():
+    historical = service._default("huaxing", "edu").model_dump()
+    historical["rates"]["small_order_multiplier"] = 1.03
+    historical["rate_definitions"]["small_order_multiplier"] = {"label": "3K 报客倍率", "kind": "multiplier"}
+    row = CustomerPriceSettings(settings_json=json.dumps(historical))
+    current = service._out(row, merge_current_defaults=True)
+    assert "small_order_multiplier" not in current.rates
+    assert "small_order_multiplier" not in current.rate_definitions
+    assert service._out(row).rates["small_order_multiplier"] == 1.03
+
+
 def user(permissions=PERMISSIONS, factory="huaxing", department="sales-business"):
     return AuthContext(
         id="sales-user", username="sales", display_name="业务人员", roles=("sales",), role_codes=("sales",),

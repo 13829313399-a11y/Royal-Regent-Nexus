@@ -77,7 +77,7 @@ def matching_order(db, user, factory, source):
     item_no = str(source.get("product_no") or "").strip()
     if not contract or not item_no:
         raise HTTPException(409, "业务通知缺少合同或货号，不能确定采购单")
-    orders = list(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
+    orders = list(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory, CartonOrder.order_kind == "REGULAR",
         CartonOrder.customer_code == customer.customer_code, CartonOrder.contract_no == contract,
         CartonOrder.item_no == item_no)))
     if not orders:

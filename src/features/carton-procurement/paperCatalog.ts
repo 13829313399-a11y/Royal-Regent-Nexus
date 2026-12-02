@@ -15,6 +15,21 @@ export const paperFlute = (value: string) => paperQualities.find(row => key(row.
 export const paperStandard = (value: string) => standardPaperTypes.find(row => key(row.name) === key(value))
 // Old names remain exact historical identities. Do not rename or merge their stock.
 export const isCardPaper = (value: string) => !!paperStandard(value)?.card || ['卡纸', '隔卡'].includes(key(value))
+export function defaultUnitForPaperType(packaging: string): string {
+  const normalized = key(packaging)
+  if (!normalized) return '个'
+  if (!isCardPaper(packaging) && /箱|盒/.test(normalized)) return '个'
+  if (isCardPaper(packaging) || /卡|滑板纸|垫纸|隔纸|隔板|垫板|纸板/.test(normalized)) return '张'
+  return '个'
+}
+export function applyDefaultPaperUnit(currentUnit: string, nextPackaging: string, previousPackaging = ''): string {
+  const nextDefault = defaultUnitForPaperType(nextPackaging)
+  const trimmed = currentUnit.trim()
+  if (!trimmed) return nextDefault
+  if (previousPackaging && trimmed === defaultUnitForPaperType(previousPackaging)) return nextDefault
+  if (!previousPackaging && (trimmed === '个' || trimmed === '张')) return nextDefault
+  return currentUnit
+}
 // This controls order-editor inputs only; historical weights and paper identities stay intact.
 export const showPaperWeightInputs = (packaging: string, quantityMode?: string) =>
   !isCardPaper(packaging) && key(packaging) !== '配卡' && quantityMode !== 'PER_CARTON'

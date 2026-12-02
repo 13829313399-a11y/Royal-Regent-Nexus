@@ -225,7 +225,8 @@ def sync_history(db, factory):
     # Confirmed supplier orders plus explicitly accepted historical imports; OCR/drafts are excluded.
     imported = set(db.scalars(select(CartonAuditEvent.entity_id).where(CartonAuditEvent.factory_id == factory,
         CartonAuditEvent.event_type.in_(["HISTORY_ORDER_IMPORTED", "ORDER_SUBMITTED_SUPPLIER"]))))
-    orders = [o for o in db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory).order_by(CartonOrder.created_at, CartonOrder.id))
+    orders = [o for o in db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
+              CartonOrder.order_kind == "REGULAR").order_by(CartonOrder.created_at, CartonOrder.id))
               if o.status in {"PENDING_SUPPLIER", "PARTIALLY_RECEIVED", "COMPLETED"} or o.id in imported]
     lines = {}
     for line in db.scalars(select(CartonOrderLine).where(CartonOrderLine.factory_id == factory).order_by(CartonOrderLine.line_no)):

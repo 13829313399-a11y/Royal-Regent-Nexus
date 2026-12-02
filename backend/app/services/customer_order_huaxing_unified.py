@@ -158,7 +158,8 @@ def extra_columns(sheet):
 
 def edu_order_key(contract, po):
     from app.services.customer_order_unified import _key, _text
-    return _key(contract), _key(re.sub(r'^PO\s*#?\s*', '', _text(po), flags=re.I))
+    from app.services.huaxing_order_legacy.edu_schedule import normalize_edu_po
+    return _key(contract), _key(normalize_edu_po(po))
 
 
 def edu_identity(contract, po, product):
@@ -232,10 +233,15 @@ def map_record(row, record, customer_code):
     from app.services.customer_order_unified import _text
     get = lambda field: _text(record.get(field))
     if customer_code == 'edu':
-        row.update(reference_no=get('huaxing_po'), production_no='',
-                   contract_no=get('contract_no'), po_no=get('customer_po'),
+        from app.services.huaxing_order_legacy.edu_schedule import normalize_edu_po
+        row.update(reference_no=get('huaxing_po'), production_no=get('so_no'),
+                   contract_no=get('contract_no'), po_no=normalize_edu_po(get('customer_po')),
+                   standard=get('standards') or get('country'),
                    source_product_no=get('source_item_no') or get('item_no'),
                    source_order_date=get('order_date'), source_ship_date=get('source_ship_date'))
+        row['_edu_source_case_pack'] = get('source_case_pack') or get('case_pack')
+        if row['po_no'] != get('customer_po'):
+            row.setdefault('lineage', {})['po_no'] = '原单 PO 栏：' + get('customer_po')
         if get('source_ship_date') and get('source_ship_date') != get('ship_date'):
             row.setdefault('lineage', {})['requested_ship_date'] = f"原单货期 {get('source_ship_date')}；周末提前至周五 {get('ship_date')}"
         if record.get('source_pdf'):
@@ -275,6 +281,14 @@ def map_record(row, record, customer_code):
                    _seasons_explicit_qf=bool(record.get('_explicit_qf')),
                    _seasons_source_difference=bool(record.get('_advisory_source_difference')),
                    product_name_en=get('english_name'))
+        row['_seasons_source_sha256'] = get('_source_sha256')
+        row['_seasons_legacy_fields'] = dict(record.get('_legacy_product_fields') or {})
+        row['_seasons_legacy_fields']['product_name_zh'] = row['_seasons_legacy_fields'].get('product_name_en', '')
+        row['_seasons_source_fields'] = {key: row.get(key) for key in row['_seasons_legacy_fields']}
+        if get('document_type') == 'QF预备单':
+            for key in ('reference_no', 'po_no', 'production_no'):
+                row['_seasons_legacy_fields'][key] = get('_legacy_oqf_no')
+                row['_seasons_source_fields'][key] = row.get(key)
         if record.get('unit_price') is None:
             row.update(unit_price_hkd='', amount_hkd='')
     elif customer_code in {'maxx', 'shushupapa', 'barter'}:
@@ -407,6 +421,9 @@ def prepare_row(row, history, customer_code, available_sheets, factory_id='huaxi
         lane = ''
         row.setdefault('issues', []).append(_issue('blocked', 'unmapped_item_sheet', 'item_sheet_name',
             '货号无法唯一匹配最新排期的 ITEM 分类页，请核对分类后再录入'))
+        if customer_code == 'buzzbee' and factory_id == 'huaxing' and set(available_sheets) == set(BUZZBEE_SHEETS):
+            row['issues'][-1].update(can_edit=True, edit_field='buzzbee_item_lane',
+                edit_label='ITEM 分类（子弹枪、水枪、套装、公仔）', edit_input_type='text')
     row['item_sheet_name'] = lane
     row['units_per_carton'] = outer_pack(row.get('units_per_carton'))
     factory_name = '华康D' if factory_id == 'huakang-d' else '华兴'

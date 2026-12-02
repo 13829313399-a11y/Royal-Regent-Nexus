@@ -17,60 +17,70 @@ def isolated_directory(monkeypatch, tmp_path):
 def test_delete_is_audited_idempotent_hidden_from_both_ledgers_and_read_only(monkeypatch):
     with make_client(monkeypatch) as client:
         setup(client)
-        row = ok(client.post(BASE, json=create_body()), 201)
-        assert row["permissions"]["can_delete"]
-        path = BASE + f"/{row['id']}/delete"
-        payload = command(row, reason="重复录入需求")
+        from test_carton_order_kind import draft, BASE as ORDERS
+        row = ok(client.post(ORDERS, json=draft()), 201)
+        assert row["can_delete"]
+        path = ORDERS + "/" + row["order_no"] + "/delete"
+        payload = dict(factory_id=FACTORY, expected_revision=row["revision"], reason="重复录入需求")
         assert client.post(path, json={**payload, "expected_revision": row["revision"] + 1}).status_code == 409
         assert client.post(path, json={**payload, "reason": "短"}).status_code == 422
-        result = ok(client.post(path, json=payload))
-        assert result["deleted"] and result["status"] == "CANCELLED"
-        assert all(value is False for value in result["permissions"].values())
-        assert result["history"][-1]["snapshot"]["reason"] == payload["reason"]
-        assert ok(client.post(path, json=payload)) == result
-        assert client.post(path, json={**payload, "reason": "改动删除原因"}).status_code == 409
-        assert row["id"] not in {item["id"] for item in ok(client.get(BASE, params={"factory_id": FACTORY}))["items"]}
-        combined = ok(client.get('/api/carton-unified-orders', params={"factory_id": FACTORY, "kind": "SAMPLE", "status_filter": "CANCELLED"}))
-        assert combined["total"] == 0
-        assert ok(client.get(BASE + f"/{row['id']}", params={"factory_id": FACTORY}))["deleted"]
-        assert client.put(BASE + f"/{row['id']}", json={**create_body(), "expected_revision": result["revision"]}).status_code == 409
+        assert client.post(path, json=payload).status_code == 204
+        assert client.post(path, json=payload).status_code == 404
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonAuditEvent
+        from sqlalchemy import select
+        with SessionLocal() as db:
+            event, = db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.entity_id == row["id"],
+                                                              CartonAuditEvent.event_type == "ORDER_DELETED"))
+            archived = json.loads(event.detail_json)
+            assert archived["reason"] == payload["reason"] and archived["order"]["order_kind"] == "SAMPLE"
+            assert archived["order"]["lines"][0]["id"] == row["lines"][0]["id"]
+        for url, params in [(ORDERS, {"order_kind": "ALL"}), ("/api/carton-unified-orders", {"kind": "SAMPLE"})]:
+            ledger = ok(client.get(url, params={"factory_id": FACTORY, **params}))
+            assert row["id"] not in {item["id"] for item in ledger["items"]}
         supplier_login(client)
-        assert row["id"] not in {item["id"] for item in ok(client.get(SUP, params={"factory_id": FACTORY}))["items"]}
+        portal = ok(client.get("/api/carton-supplier/workspace", params={"factory_id": FACTORY}))
+        assert row["id"] not in {item["id"] for item in portal["orders"]}
 
 
 def test_delete_rechecks_permission_factory_and_supplier_activity(monkeypatch):
+    from test_carton_order_kind import draft, BASE as ORDERS
+    from test_carton_unified_deliveries import issued_sample, native_dispatch, EXTERNAL
     with make_client(monkeypatch) as client:
         setup(client)
-        row = created(client)
-        ensure_test_user('engineer')
-        grant_supplier_permissions('user-engineer', permissions=('carton_procurement:order_write',))
-        login_as(client, 'engineer')
-        assert client.post(BASE + f"/{row['id']}/delete", json=command(row, reason="测试权限边界")).status_code == 403
-        login_as(client, 'admin')
-        assert client.post(BASE + f"/{row['id']}/delete", json={**command(row, reason="测试厂区边界"), "factory_id": "huakang-a"}).status_code in {403, 404}
-        row = ship(client, row, quantity='20')
-        login_as(client, 'admin')
-        assert not ok(client.get(BASE + f"/{row['id']}", params={"factory_id": FACTORY}))["permissions"]["can_delete"]
-        assert client.post(BASE + f"/{row['id']}/delete", json=command(row, reason="已有送货证据")).status_code == 409
+        row = ok(client.post(ORDERS, json=draft()), 201)
+        payload = dict(factory_id=FACTORY, expected_revision=row["revision"], reason="测试删除权限边界")
+        path = ORDERS + "/" + row["order_no"] + "/delete"
+        ensure_test_user("engineer")
+        grant_supplier_permissions("user-engineer", permissions=("carton_procurement:order_write",))
+        login_as(client, "engineer")
+        assert client.post(path, json=payload).status_code == 403
+        login_as(client, "admin")
+        assert client.post(path, json={**payload, "factory_id": "huakang-a"}).status_code in {403, 404}
+        sent = issued_sample(client)
+        ok(client.post(EXTERNAL, json=native_dispatch(sent)), 201)
+        login_as(client, "admin")
+        doc = ok(client.get(ORDERS, params={"factory_id": FACTORY, "order_kind":"SAMPLE"}))["items"]
+        active = next(i for i in doc if i["id"] == sent["id"])
+        assert not active["can_delete"]
+        assert client.post(ORDERS + "/" + active["order_no"] + "/delete", json={
+            **payload, "expected_revision": active["revision"]}).status_code == 409
 
 
 def test_customer_linked_sample_stock_uses_its_actual_receipt_source(monkeypatch):
+    from test_carton_unified_deliveries import issued_sample, native_dispatch, native_acceptance, EXTERNAL, INTERNAL
     with make_client(monkeypatch) as client:
         place = setup(client)
-        from app.db import SessionLocal
-        from app.models.carton_procurement import CartonCustomer
-        from sqlalchemy import select
-        with SessionLocal() as db:
-            code = db.scalar(select(CartonCustomer.customer_code).where(CartonCustomer.factory_id == FACTORY))
-        row = ok(client.post(BASE, json={**create_body(), "customer_code": code}), 201)
-        row = ok(client.post(BASE + f"/{row['id']}/send", json=command(row)))
-        row = ship(client, row, quantity='20')
-        receive(client, row, place, quantity='20')
-        positions = ok(client.get('/api/carton-procurement/inventory/positions', params={"factory_id": FACTORY}))
-        stock = next(item for item in positions if item['location_id'] == place['id'])
-        assert stock['customer_code'] == code
-        assert stock['business_kinds'] == ['SAMPLE']
-        assert Decimal(stock['balance']) == 20
+        row = issued_sample(client, customer_code="DICKIE")
+        dispatch = native_dispatch(row)
+        dispatch["formal_lines"][0]["quantity"] = "20"
+        note = ok(client.post(EXTERNAL, json=dispatch), 201)
+        login_as(client, "admin")
+        ok(client.post(INTERNAL + "/" + note["id"] + "/receive", json=native_acceptance(note, place, "20")))
+        positions = ok(client.get("/api/carton-procurement/inventory/positions", params={"factory_id": FACTORY}))
+        stock = next(item for item in positions if item["location_id"] == place["id"])
+        assert stock["customer_code"] == "DICKIE" and stock["business_kinds"] == ["SAMPLE"]
+        assert Decimal(stock["balance"]) == 20
 
 
 def test_origin_projection_preserves_mixed_pool_and_excludes_reversed_sources(monkeypatch):

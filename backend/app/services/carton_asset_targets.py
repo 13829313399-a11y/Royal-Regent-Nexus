@@ -19,13 +19,14 @@ def identity(row):
     return list(material_identity(row))
 
 
-def schedules(db,factory,*,warehouse=False):
+def schedules(db,factory,*,warehouse=False,contract_key=""):
     seen=set(); result=[]
     from app.services import carton_procurement as core
     from app.services.carton_schedule_tracking import mark_for_row
     state=core.schedule_order_state(db,factory)
     purchase_identities = {material_identity(dict(customer_code=order.customer_code, contract_no=order.contract_no,
-        item_no=order.item_no, customer_po=order.customer_po)) for order in assets.available_orders(db, factory)}
+        item_no=order.item_no, customer_po=order.customer_po)) for order in assets.available_orders(db, factory)
+        if order.order_kind == 'REGULAR'}
     from app.services.carton_schedule_coverage import batches
     # Reimports may share the same second. The existing immutable import audit
     # sequence, rather than random batch IDs, defines the newest source.
@@ -38,6 +39,8 @@ def schedules(db,factory,*,warehouse=False):
         seen.add(assets.identity(code))
         for row in summary.get('rows',[]):
             if not isinstance(row,dict) or row.get('schedule_section') not in (None,'','PENDING'): continue
+            if contract_key and assets.identity(row.get('contract_no') or '') != contract_key:
+                continue
             item=dict(kind='SCHEDULE',id=batch.id,sheet=row.get('source_sheet',''),row=row.get('source_row',0),
                 customer_code=row.get('schedule_customer_code') or code,customer_name=customer.get('customer_name',''),
                 contract_no=row.get('contract_no',''),item_no=row.get('item_no',''),customer_po=effective_po(row),supplier_id='')
@@ -85,44 +88,38 @@ def candidates(db,user,factory,contract='',*,supplier=None,scope='ALL',retain=No
         require_warehouse_targets(user, factory, supplier=supplier, asset=retain)
         return warehouse_picker(db, user, factory, contract=contract, asset=retain).rows
     result=[]
+    contract_key = assets.identity(contract)
     eligible=portal._supplier_mark_orders(db,user,factory)[2] if supplier else None
     for order in assets.available_orders(db,factory):
         if supplier and order.id not in eligible:continue
+        snapshot = eligible[order.id] if supplier else {}
+        contract_no = snapshot.get('contract_no', order.contract_no)
+        if contract_key and assets.identity(contract_no) != contract_key:
+            continue
         try:
-            if not supplier:customer_allowed(db,user,factory,order.customer_code)
+            if not supplier:
+                if order.order_kind == 'REGULAR':
+                    customer_allowed(db, user, factory, order.customer_code)
+                else:
+                    from app.services.carton_procurement import ensure_order_resources
+                    ensure_order_resources(db, user, order)
         except HTTPException:continue
         issue=portal.latest_issue(db,order)
-        snapshot=eligible[order.id] if supplier else {}
-        row=dict(kind='REGULAR',id=order.id,sheet='',row=0,contract_no=snapshot.get('contract_no',order.contract_no),
+        row=dict(kind=assets.target_kind(order),id=order.id,sheet='',row=0,contract_no=contract_no,
             item_no=snapshot.get('item_no',order.item_no),customer_code=order.customer_code,
             customer_name=snapshot.get('customer_name',order.customer_name),customer_po=snapshot.get('customer_po',order.customer_po),
             supplier_id=order.supplier_id,revision=order.revision,issue_id=issue.id if issue else '')
+        if order.order_kind != 'REGULAR':
+            row.update(main_order=True, order_no=order.order_no, ordered_at=order.created_at)
         row['identity']=identity(row);row['fingerprint']=digest(row)
         if not supplier:
             row['order_no'] = order.order_no
         result.append(row)
     if not supplier and scope!='ORDERS':
-        for row in schedules(db,factory):
+        for row in schedules(db,factory,contract_key=contract_key):
             try:schedule_customer_allowed(db,user,factory,row['customer_code'])
             except HTTPException:continue
             result.append(row)
-    # Existing explicit sample/misc association contracts remain reusable.
-    from app.services import carton_mark_sharing as sharing
-    try: special_rows=sharing.binding_targets(db,user,factory,external=bool(supplier))
-    except HTTPException: special_rows=[]
-    for value in special_rows:
-        if value['order_kind']=='REGULAR':continue
-        from app.models.carton_special_requests import SpecialRequest
-        special=db.get(SpecialRequest,value['order_id'])
-        if not special:continue
-        row=dict(kind=value['order_kind'],id=value['order_id'],sheet='',row=0,
-            contract_no=value.get('contract_no',''),item_no=value.get('item_no',''),
-            customer_code=special.customer_code,customer_name=value.get('customer_name',''),customer_po='',
-            supplier_id=special.supplier_id,revision=value.get('revision',value.get('expected_revision',0)),issue_id=value.get('issue_id',''))
-        row['identity']=identity(row);row['fingerprint']=digest(row)
-        # Display metadata must not invalidate existing applicability fingerprints.
-        row.update(order_no=value.get('order_no',''),ordered_at=value.get('ordered_at',''))
-        result.append(row)
     # Do not collapse an unproven order/schedule match into a fictitious singleton.
     if contract:result=[x for x in result if assets.identity(x['contract_no'])==assets.identity(contract)]
     if supplier and retain is not None:
@@ -137,7 +134,7 @@ def candidates(db,user,factory,contract='',*,supplier=None,scope='ALL',retain=No
             (x['kind'],x['id'],x['sheet'],x['row']) in retained]
         existing={(x['kind'],x['id'],x['sheet'],x['row']) for x in result}
         for row in retained_rows:
-            if supplier or (row['kind'],row['id'],row['sheet'],row['row']) in existing:continue
+            if supplier or row['kind'] in {'SAMPLE','MISC'} and not row.get('main_order') or target_key(row) in existing:continue
             try:
                 (schedule_customer_allowed if row['kind']=='SCHEDULE' else customer_allowed)(db,user,factory,row['customer_code'])
             except HTTPException:continue
@@ -194,9 +191,10 @@ def legacy_targets(db,asset,*,current_authorized=False):
             if len({assets.identity(o.customer_code) for o in orders})>1:orders=[]
         result=[]
         for order in orders:
-            row=dict(kind='REGULAR',id=order.id,sheet='',row=0,customer_code=order.customer_code,
+            row=dict(kind=assets.target_kind(order),id=order.id,sheet='',row=0,customer_code=order.customer_code,
                 customer_name=order.customer_name,contract_no=order.contract_no,item_no=order.item_no,
                 customer_po=order.customer_po,supplier_id=order.supplier_id,revision=order.revision)
+            if order.order_kind != 'REGULAR':row['main_order'] = True
             row['identity']=identity(row);row['fingerprint']=digest(row);result.append(row)
         # Special links already carry their frozen customer/supplier evidence.
         from app.services.carton_mark_sharing import current as sharing_current
@@ -216,7 +214,7 @@ def legacy_targets(db,asset,*,current_authorized=False):
     snapshots={}
     audience=sharing.current(db,asset)
     for target in audience.get('associations',[]):
-        if target['order_kind']=='REGULAR' and target.get('customer_code'):
+        if (target['order_kind']=='REGULAR' or target.get('main_order')) and target.get('customer_code'):
             snapshots[target['order_id']]=target
     from app.models.carton_procurement import CartonPurchaseOrderIssue
     for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id==asset.factory_id,
@@ -236,9 +234,10 @@ def legacy_targets(db,asset,*,current_authorized=False):
         if not current_authorized and not original:continue
         value=(dict(customer_code=order.customer_code,contract_no=order.contract_no,item_no=order.item_no,
             customer_po=order.customer_po,supplier_id=order.supplier_id) if current_authorized else original)
-        row=dict(kind='REGULAR',id=order.id,sheet='',row=0,customer_code=order.customer_code,
+        row=dict(kind=assets.target_kind(order),id=order.id,sheet='',row=0,customer_code=order.customer_code,
             contract_no=order.contract_no,item_no=order.item_no,customer_po=order.customer_po,
             supplier_id=order.supplier_id,revision=order.revision)
+        if order.order_kind != 'REGULAR':row['main_order'] = True
         row.update({k:value.get(k,'') for k in ('customer_code','contract_no','item_no','customer_po','supplier_id')})
         row['identity']=identity(row);row['fingerprint']=digest(row);result.append(row)
     for link in audience['special_orders']:
@@ -403,6 +402,18 @@ def warehouse_picker(db, user, factory, *, contract='', asset=None):
     return WarehousePicker(rows, bindings, preserved)
 
 
+def order_identity_matches(order, target):
+    fields = dict(customer_code=order.customer_code, contract_no=order.contract_no,
+                  item_no=order.item_no, customer_po=order.customer_po)
+    if target.get('main_order'):
+        # Native samples can be explicitly bound with incomplete identifying fields.
+        # Keep checking every frozen value and authorize against the current customer.
+        for key in fields:
+            if not target.get(key):
+                fields[key] = ''
+    return identity(fields) == target['identity']
+
+
 def valid(db,asset,factory=None,*,schedule_rows_by_factory=None):
     factory=factory or asset.factory_id
     from app.models.carton_procurement import CartonOrder
@@ -436,11 +447,11 @@ def valid(db,asset,factory=None,*,schedule_rows_by_factory=None):
                     links = _purchase_links(db, factory)
                 if _schedule_purchase_ids(target, original, unique, links.get(key, ())):
                     result.append(dict(target, ordered=True))
-        elif target['kind']=='REGULAR':
+        elif assets.purchase_target(target):
             order=db.get(CartonOrder,target['id'])
-            if order and order.factory_id==factory and not order.deleted_at and order.status!='CANCELLED':
-                row=dict(customer_code=order.customer_code,contract_no=order.contract_no,item_no=order.item_no,customer_po=order.customer_po)
-                if identity(row)==target['identity'] and order.supplier_id==target['supplier_id']:result.append(target)
+            if order and assets.target_kind(order)==target['kind'] and order.factory_id==factory and not order.deleted_at and order.status!='CANCELLED':
+                if order_identity_matches(order, target) and order.supplier_id == target['supplier_id']:
+                    result.append(dict(target, customer_code=order.customer_code, customer_name=order.customer_name))
         elif target['kind'] in {'SAMPLE','MISC'}:
             from app.models.carton_special_requests import SpecialRequest,SpecialVersion,SpecialLine
             order=db.get(SpecialRequest,target['id'])
@@ -461,7 +472,7 @@ def record(db,user,asset,rows,factory=None):
         return
     from app.models.carton_mark import CartonMarkAssetOrderBinding
     asset.recognition_source='manual_orders';asset.bound_order_id=None
-    asset.order_bindings[:]=[CartonMarkAssetOrderBinding(asset_id=asset.id,factory_id=asset.factory_id,order_id=x['id']) for x in rows if x['kind']=='REGULAR']
+    asset.order_bindings[:]=[CartonMarkAssetOrderBinding(asset_id=asset.id,factory_id=asset.factory_id,order_id=x['id']) for x in rows if assets.purchase_target(x)]
     assets.audit(db,user,asset,EVENT,dict(revision=asset.revision,targets=rows,sha256=asset.sha256))
     db.flush()
 
@@ -477,10 +488,9 @@ def source_purchase_order_ids(db,asset,*,schedule_target=None):
     source_cache = {}
     links = None
     for target in [schedule_target] if schedule_target else current(db,asset):
-        if target['kind']=='REGULAR':
+        if assets.purchase_target(target):
             order=db.get(CartonOrder,target['id'])
-            if order and order.factory_id==asset.factory_id and not order.deleted_at and order.status!='CANCELLED' and order.supplier_id==target.get('supplier_id') and identity(dict(
-                customer_code=order.customer_code,contract_no=order.contract_no,item_no=order.item_no,customer_po=order.customer_po))==target['identity']:result.add(order.id)
+            if order and assets.target_kind(order)==target['kind'] and order.factory_id==asset.factory_id and not order.deleted_at and order.status!='CANCELLED' and order.supplier_id==target.get('supplier_id') and order_identity_matches(order, target):result.add(order.id)
             continue
         if target['kind']!='SCHEDULE':continue
         source, key, unique = _saved_schedule_source(db, asset.factory_id, target, source_cache)
@@ -501,6 +511,11 @@ def purchase_order_ids(db,asset,*,schedule_target=None):
 def shared_with_internal(db,user,asset):
     for target in valid(db,asset):
         try:
+            if target.get('main_order'):
+                from app.models.carton_procurement import CartonOrder
+                from app.services.carton_procurement import ensure_order_resources
+                ensure_order_resources(db, user, db.get(CartonOrder, target['id']))
+                return True
             if target['kind'] in {'SAMPLE','MISC'}:
                 from app.services import carton_special_requests
                 carton_special_requests.access(db,user,asset.factory_id,target['id'])
@@ -529,7 +544,7 @@ def shared_with_supplier(db,asset,supplier):
             if order.supplier_id==supplier.id and header.get('supplier_id')==supplier.id and order.status in portal.OPEN_STATES | {'COMPLETED'} and identity(header)==identity(dict(
                 customer_code=order.customer_code,contract_no=order.contract_no,item_no=order.item_no,customer_po=order.customer_po)):
                 return True
-        return any(x['kind'] in {'SAMPLE','MISC'} and x.get('supplier_id')==supplier.id for x in rows)
+        return any(not x.get('main_order') and x['kind'] in {'SAMPLE','MISC'} and x.get('supplier_id')==supplier.id for x in rows)
     return False
 
 

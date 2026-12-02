@@ -60,6 +60,8 @@ def value_movements(rows: list[CartonInventoryMovement], events: list[CartonAudi
     recorded. Only subsequent correction deltas are inherited, so a B received
     after an earlier correction never receives that difference twice.
     """
+    # Every projection, including month-end reads, must replay corrections in journal order.
+    events = sorted(events, key=lambda event: event.sequence)
     corrections = [event for event in events if event.event_type == "INVENTORY_PRICE_CORRECTED"]
     by_line = {row.source_line_id: row for row in rows if row.source_type == "RECEIPT" and row.quantity > 0}
     by_id = {row.id: row for row in rows}
@@ -104,10 +106,12 @@ def value_movements(rows: list[CartonInventoryMovement], events: list[CartonAudi
                 continue
             reference = build(link["event"].sequence)
             replacements[identifier] = (link["sources"], link["quantity"], reference.amounts)
-            if (any(source in reference.unpriced_movements for source in link["sources"])
-                or any(bad.id in link["sources"] for bad, _ in reference.errors)):
+            if any(bad.id in link["sources"] for bad, _ in reference.errors):
                 invalid_special.append(by_id[identifier])
         result = _value_movements(rows, selected, replacements, special_links)
+        for identifier, link in special_links.items():
+            if identifier in replacements and any(source in result.unpriced_movements for source in link["sources"]):
+                invalid_special.append(by_id[identifier])
         result.errors.extend(special_errors)
         result.errors.extend((row, "样板杂单免费补货原出库在冻结时尚无可靠成本，请核对历史凭证") for row in invalid_special)
         result.errors.extend((row, "免费补货缺少可验证的原补单出库成本来源，不能自动承接单价更正") for row in invalid)

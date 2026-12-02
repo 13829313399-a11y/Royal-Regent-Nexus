@@ -16,7 +16,7 @@ from app.services import customer_order_jobs as jobs
 
 OPERATIONS=frozenset({'_create_special_batch_preview','_export_special_batch_schedule',
  '_create_mapped_customer_preview','_export_mapped_customer_schedule','parse_workbook','_casdon_preview','_casdon_export','organize_workbook'})
-MAX_REQUEST_BYTES=120*1024**2
+MAX_REQUEST_BYTES=192*1024**2
 
 
 class LocalBoundary:
@@ -37,14 +37,14 @@ class LocalBoundary:
         try: size=int(lengths[0]) if len(lengths)==1 else 0
         except ValueError: size=-1
         if len(lengths)>1 or size<0 or size>MAX_REQUEST_BYTES:
-            return await JSONResponse({'detail':'本次上传内容超过 120MB。'},status_code=413)(scope,receive,send)
+            return await JSONResponse({'detail':'本次上传内容超过 192MB。'},status_code=413)(scope,receive,send)
         consumed=0
         async def bounded_receive():
             nonlocal consumed
             message=await receive()
             if message['type']=='http.request':
                 consumed+=len(message.get('body',b''))
-                if consumed>MAX_REQUEST_BYTES: raise HTTPException(413,'本次上传内容超过 120MB。')
+                if consumed>MAX_REQUEST_BYTES: raise HTTPException(413,'本次上传内容超过 192MB。')
             return message
         async def private_send(message):
             if message['type']=='http.response.start':

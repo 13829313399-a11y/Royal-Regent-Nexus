@@ -450,6 +450,14 @@ body.qc-liquid-glass .qsum-record-detail .qrd-section > h3 {
   border-radius: 7px;
 }
 
+.qsum-record-detail .qsum-history-review {
+  --qrd-history-columns: minmax(0, 1.35fr) minmax(0, .8fr) minmax(0, .8fr) minmax(0, 1.3fr);
+}
+
+.qsum-record-detail .qsum-history-changes {
+  --qrd-history-columns: minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 1.12fr);
+}
+
 .qsum-record-detail .qsum-history :is(.qsum-history-heading, .qsum-history-entry > summary) {
   grid-template-columns: var(--qrd-history-columns);
   gap: 12px;
@@ -468,25 +476,59 @@ body.qc-liquid-glass .qsum-record-detail .qrd-section > h3 {
 }
 
 .qsum-record-detail .qsum-history-entry:last-child { border-bottom: 0; }
-.qsum-record-detail .qsum-history-entry > summary { min-height: 60px; }
+.qsum-record-detail .qsum-history-entry > summary { min-height: 44px; }
 .qsum-record-detail .qsum-history-entry[open] > summary { background: var(--bg-panel); }
 .qsum-record-detail .qsum-history-entry > summary:focus-visible { outline-offset: -2px; }
 
-.qsum-record-detail .qsum-history-identity, .qsum-record-detail .qsum-history-time { gap: 2px; }
-.qsum-record-detail .qsum-history-time > time { font-variant-numeric: tabular-nums; }
+.qsum-record-detail .qsum-history-entry summary > * { min-width: 0; overflow-wrap: anywhere; }
+.qsum-record-detail .qsum-history-entry summary time { font-size: 12px; font-variant-numeric: tabular-nums; }
+.qsum-record-detail .qsum-history-state { display: grid; gap: 2px; color: var(--accent); }
+.qsum-record-detail .qsum-history-time { gap: 2px; }
+.qsum-record-detail .qsum-history-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  white-space: pre-wrap;
+}
 .qsum-record-detail .qsum-history-toggle { color: var(--accent); }
 .qsum-record-detail .qsum-history-entry:not([open]) .qsum-history-toggle span:last-child,
 .qsum-record-detail .qsum-history-entry[open] .qsum-history-toggle span:first-child { display: none; }
 
 .qsum-record-detail .qsum-history-content {
-  display: grid;
-  grid-template-columns: var(--qrd-history-columns);
-  gap: 0 12px;
   margin: 0;
   padding: 0 10px 10px;
 }
 
-.qsum-record-detail .qsum-history-content > * { grid-column: 2; min-width: 0; }
+.qsum-record-detail .qsum-history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 7px 8px;
+  border-radius: 5px;
+  background: var(--qrd-section);
+  color: var(--text-main);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.qsum-record-detail .qsum-history-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.qsum-record-detail .qsum-history-filters .btn { min-height: 34px; padding: 5px 9px; font-size: 12px; }
+.qsum-record-detail .qsum-history-filters [aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--qrd-section);
+  font-weight: 650;
+}
+
+.qsum-record-detail :is([data-history-source], .qsum-admin-zone)[hidden] { display: none; }
+.qsum-record-detail [data-history-source]:not([hidden]) ~ [data-history-source]:not([hidden]) { margin-top: 12px; }
 .qsum-record-detail .qsum-history-field { padding: 10px 0; }
 .qsum-record-detail .qsum-history-diff > div { background: var(--bg-panel); padding: 8px; }
 .qsum-record-detail .qsum-history-diff > div:last-child { background: var(--qrd-section); }
@@ -555,7 +597,13 @@ body.qc-liquid-glass .qsum-record-detail .qsum-photo-thumb {
   .qrd-fields > div, .qrd-fields:nth-child(2) > div { grid-template-columns: 105px minmax(0, 1fr); }
   .qsum-record-detail .qsum-history-heading { display: none; }
   .qsum-record-detail .qsum-history-entry > summary { row-gap: 5px; }
-  .qsum-record-detail .qsum-history-content > * { grid-column: 1; }
+}
+
+@media (max-width: 520px) {
+  .qsum-record-detail .qsum-history-review { --qrd-history-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .qsum-record-detail .qsum-history-changes { --qrd-history-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+  .qsum-record-detail .qsum-history-changes .qsum-history-time { grid-column: 1 / -1; flex-direction: row; gap: 8px; }
+  .qsum-record-detail .qsum-history-filters .btn { min-height: 44px; }
 }
 
 @media screen {

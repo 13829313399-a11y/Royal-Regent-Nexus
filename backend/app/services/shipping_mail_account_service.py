@@ -126,8 +126,10 @@ def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthCont
     account = get_account(db, factory_id)
     if account is None:
         raise HTTPException(404, '该厂区尚未配置邮箱')
-    if not account.enabled:
+    if trigger != 'manual' and not account.enabled:
         raise HTTPException(409, '该厂区邮箱已停用')
+    if not account.password_enc:
+        raise HTTPException(409, '请先保存并连接该厂区邮箱')
     started = _now()
     run = ShippingMailSyncRun(
         id=_new_id('mailrun'), factory_id=factory_id, trigger=trigger, status='running',

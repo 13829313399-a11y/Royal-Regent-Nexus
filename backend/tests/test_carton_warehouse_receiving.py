@@ -6,24 +6,28 @@ from test_molding_sample_api import make_client, login_as, ensure_test_user
 from test_carton_special_requests import setup, created, create_body, command, ok, BASE, FACTORY, isolated_database_directory
 
 
-def batch(client, place):
+def batch(client, place, *, regular_only=False):
     from app.db import SessionLocal
     from app.models.carton_master import CartonMasterRecord
     with SessionLocal() as db:
         db.add(CartonMasterRecord(id='batch-workshop', factory_id=FACTORY, kind='WORKSHOP', identity='batch-workshop', code='混合验收车间', data_json='{}', status='ACTIVE'))
         db.commit()
-    sample_body = create_body(); sample_body['lines'][0]['mark_mode'] = 'PENDING'
-    sample = ok(client.post(BASE, json=sample_body), 201)
-    sample = ok(client.post(BASE + f"/{sample['id']}/confirm", json=command(sample)))
-    body = create_body('WORKSHOP_MISC'); body['workshop_id'] = 'batch-workshop'
-    misc = ok(client.post(BASE, json=body), 201)
-    misc = ok(client.post(BASE + f"/{misc['id']}/confirm", json=command(misc)))
-    order = ok(client.get('/api/carton-procurement/orders', params={'factory_id': FACTORY}))['items'][0]
-    def allocation(): return [{'location_id': place['id'], 'quantity': '10'}]
+    orders = '/api/carton-procurement/orders'
+    def create_kind(kind):
+        body = dict(factory_id=FACTORY, order_kind=kind, quantity_basis='EXPLICIT',
+            workshop_id='batch-workshop' if kind == 'WORKSHOP_MISC' else '', order_date='2026-10-15',
+            due_date='2026-10-20', lines=[dict(packaging_type='外箱', paper_quality='A33+B', specification='20*10*8',
+                dimension_unit='cm', required_quantity=100, unit='个')])
+        row = ok(client.post(orders, json=body), 201)
+        return ok(client.post(f"{orders}/{row['order_no']}/submit-supplier", json=dict(factory_id=FACTORY, expected_revision=row['revision'])))
+    order = ok(client.get(orders, params={'factory_id': FACTORY}))['items'][0]
+    sample, misc = (None, None) if regular_only else (create_kind('SAMPLE'), create_kind('WORKSHOP_MISC'))
+    documents = [order] if regular_only else [order, sample, misc]
     payload = command(delivery_note_no='WB-' + uuid4().hex[:16], delivery_date='2026-10-18', acceptance_date='2026-10-18',
-        order_revisions={order['order_no']: order['revision']},
-        formal_lines=[dict(source_type='FORMAL_ORDER', order_line_id=order['lines'][0]['id'], delivered_quantity='10', received_quantity='10', unit_price='1', location_allocations=allocation())],
-        special_requests=[dict(id=row['id'], expected_revision=row['revision'], lines=[dict(line_id=row['lines'][0]['id'], received_quantity='10', unit_price=None, location_allocations=allocation())]) for row in (sample, misc)])
+        order_revisions={row['order_no']: row['revision'] for row in documents},
+        formal_lines=[dict(source_type='FORMAL_ORDER', order_line_id=row['lines'][0]['id'], delivered_quantity='10',
+            received_quantity='10', unit_price='1' if row is order else None,
+            location_allocations=[dict(location_id=place['id'], quantity='10')]) for row in documents])
     return payload, sample, misc
 
 
@@ -35,7 +39,7 @@ def test_atomic_mixed_note_sources_retry_history_and_original_group_correction(m
         ensure_test_user('warehouse_keeper')
         login_as(client, 'warehouse_keeper')
         result = ok(client.post(path, json=payload))
-        assert len(result['receipts']) == 3
+        assert len(result['receipts']) == 1 and len(result['receipts'][0]['lines']) == 3
         assert all(row['status'] == 'POSTED' for row in result['receipts'])
         assert ok(client.post(path, json=payload)) == result
         changed = deepcopy(payload); changed['formal_lines'][0]['unit_price'] = '2'
@@ -45,31 +49,31 @@ def test_atomic_mixed_note_sources_retry_history_and_original_group_correction(m
         from app.models.carton_procurement import CartonInventoryMovement
         from app.models.carton_price_review import CartonPriceReview
         with SessionLocal() as db:
-            assert db.scalar(select(func.count()).select_from(UnifiedDelivery)) == 1
+            assert db.scalar(select(func.count()).select_from(UnifiedDelivery)) == 0
             assert db.scalar(select(func.sum(CartonInventoryMovement.quantity)).where(CartonInventoryMovement.movement_type == 'INBOUND')) == Decimal(30)
             reviews = list(db.scalars(select(CartonPriceReview)))
             assert len(reviews) == 3 and all(row.original_unit_price is None and row.status != 'CONFIRMED' for row in reviews)
-        history = ok(client.get('/api/carton-procurement/receipt-history', params={'factory_id': FACTORY, 'business_kind': 'SAMPLE', 'search': sample['request_no']}))
-        assert history['total'] == 1 and history['items'][0]['source_requests'][0]['id'] == sample['id']
+        history = ok(client.get('/api/carton-procurement/receipt-history', params={'factory_id': FACTORY, 'business_kind': 'SAMPLE', 'search': sample['order_no']}))
+        assert history['total'] == 1 and set(history['items'][0]['business_kinds']) == {'PURCHASE', 'SAMPLE', 'WORKSHOP_MISC'}
         assert history['items'][0]['delivery_id'] == result['delivery_id']
         balances = ok(client.get('/api/carton-procurement/inventory/balances', params={'factory_id': FACTORY}))
-        source_ids = {source['id'] for row in balances for source in row['source_requests']}
-        assert {sample['id'], misc['id']} <= source_ids
+        assert {kind for row in balances for kind in row['business_kinds']} == {'SAMPLE', 'WORKSHOP_MISC', 'PURCHASE'}
         positions = ok(client.get('/api/carton-procurement/inventory/positions', params={'factory_id': FACTORY}))
-        assert {sample['id'], misc['id']} <= {source['id'] for row in positions for source in row['source_requests']}
+        assert {row['lines'][0]['id'] for row in (sample, misc)} <= {row['order_line_id'] for row in positions}
         settlement = ok(client.get('/api/carton-procurement/supplier-settlements/workspace', params={'factory_id': FACTORY, 'period': '2026-10'}))
-        linked = [row for row in settlement['sources'] if row.get('special_request_id') == sample['id']]
-        assert linked and linked[0]['special_request_no'] == sample['request_no'] and linked[0]['delivery_id'] == result['delivery_id']
+        assert {f"RECEIPT:{line['id']}" for line in result['receipts'][0]['lines']} <= {row['source_key'] for row in settlement['sources']}
         duplicate = deepcopy(payload); duplicate['request_id'] = uuid4().hex
         assert client.post(path, json=duplicate).status_code == 409
-        receipt = next(row for row in result['receipts'] if row.get('special_request_id') == sample['id'])
+        receipt = result['receipts'][0]
         login_as(client, 'admin')
         ok(client.post(f"/api/carton-procurement/receipts/{receipt['id']}/reverse", json={'factory_id': FACTORY, 'expected_revision': receipt['revision'], 'reason': '更正原单验收记录'}))
         group = ok(client.get('/api/carton-unified-deliveries/' + result['delivery_id'], params={'factory_id': FACTORY}))
         assert group['requires_correction']
-        request = next(row for row in group['special'] if row['id'] == sample['id'])
-        shipment = request['shipments'][0]
-        correction = command(acceptance_date='2026-10-18', special=[dict(request_id=sample['id'], shipment_id=shipment['id'], expected_revision=request['revision'], lines=[dict(shipment_line_id=shipment['lines'][0]['id'], received_quantity='10', price_action='PENDING', location_allocations=[{'location_id': place['id'], 'quantity': '10'}])])])
+        original = group['formal']
+        correction = command(acceptance_date='2026-10-18', formal=dict(expected_revision=original['revision'],
+            new_delivery_confirmation=True, correction_reason='按原送货单更正', lines=[
+                dict(shipment_line_id=line['id'], received_quantity='10', unit_price='0', price_action='PENDING', price_reason='等待东康核价',
+                     location_allocations=[dict(location_id=place['id'], quantity='10')]) for line in original['lines']]))
         updated = ok(client.post('/api/carton-unified-deliveries/' + group['id'] + '/receive', json=correction))
         assert not updated['requires_correction']
         login_as(client, 'warehouse_keeper')
@@ -91,7 +95,7 @@ def test_mixed_note_rolls_back_all_sources_when_last_bin_is_invalid(monkeypatch)
     with make_client(monkeypatch) as client:
         place = setup(client)
         payload, _, _ = batch(client, place)
-        payload['special_requests'][-1]['lines'][0]['location_allocations'][0]['location_id'] = 'other-factory-bin'
+        payload['formal_lines'][-1]['location_allocations'][0]['location_id'] = 'other-factory-bin'
         response = client.post('/api/carton-unified-deliveries/warehouse-receive', json=payload)
         assert response.status_code in (404, 409, 422), response.text
         from app.db import SessionLocal
@@ -114,12 +118,12 @@ def test_manual_note_continues_distinct_papers_and_keeps_one_original(monkeypatc
         order = ok(client.post(f"{orders}/{order['order_no']}/append", json={
             'factory_id': FACTORY, 'expected_revision': order['revision'], 'additional_quantity': '120',
             'issue_to_supplier': False}))
-        first_payload = dict(payload, formal_lines=[], special_requests=[payload['special_requests'][0]])
+        first_payload = dict(payload, formal_lines=payload['formal_lines'][1:2], order_revisions={sample['order_no']: sample['revision']})
         first = ok(client.post(endpoint, json=first_payload))
-        continued = dict(payload, request_id=uuid4().hex, special_requests=[payload['special_requests'][1]],
-            order_revisions={order['order_no']: order['revision']})
+        continued = dict(payload, request_id=uuid4().hex, formal_lines=payload['formal_lines'][::2],
+            order_revisions={order['order_no']: order['revision'], misc['order_no']: misc['revision']})
         second = ok(client.post(endpoint, json=continued))
-        assert second['delivery_id'] == first['delivery_id'] and len(second['receipts']) == 2
+        assert second['delivery_id'] == first['delivery_id'] and len(second['receipts']) == 1
         assert ok(client.post(endpoint, json=continued)) == second
         current = ok(client.get(orders, params={'factory_id': FACTORY}))['items'][0]
         third = dict(payload, request_id=uuid4().hex, special_requests=[],
@@ -132,36 +136,43 @@ def test_manual_note_continues_distinct_papers_and_keeps_one_original(monkeypatc
         duplicate = client.post(endpoint, json=dict(third, request_id=uuid4().hex))
         assert duplicate.status_code == 409 and '所选纸品已在此送货单登记' in duplicate.json()['detail']
         group = ok(client.get('/api/carton-unified-deliveries/' + first['delivery_id'], params={'factory_id': FACTORY}))
-        assert group['status'] == 'RECEIVED' and len(group['lines']) == 4 and len(group['receipts']) == 4
-        assert {entry['id'] for entry in group['special']} == {sample['id'], misc['id']}
+        assert group['status'] == 'RECEIVED' and len(group['lines']) == 4 and len(group['receipts']) == 3
+        assert {sample['order_no'], misc['order_no']} <= {line['order_no'] for line in group['formal']['lines']}
+        assert not group['special']
+
+
+def continued_legacy_note(client, warehouse_price):
+    place = setup(client)
+    payload, _, _ = batch(client, place, regular_only=True)
+    order_url = '/api/carton-procurement/orders'
+    order = ok(client.get(order_url, params={'factory_id': FACTORY}))['items'][0]
+    payload['formal_lines'][0].update(unit_price=warehouse_price, zero_price_kind='PENDING' if warehouse_price == '0' else None)
+    original = ok(client.post('/api/carton-procurement/receipts', json={
+        **{key: payload[key] for key in ('factory_id', 'delivery_note_no', 'delivery_date', 'acceptance_date')},
+        'supplier_id': order['supplier_id'], 'post_immediately': True, 'request_id': uuid4().hex,
+        'lines': payload['formal_lines']}), 201)
+    order = ok(client.get(order_url, params={'factory_id': FACTORY}))['items'][0]
+    payload['order_revisions'][order['order_no']] = order['revision']
+    payload['formal_lines'][0]['order_line_id'] = order['lines'][1]['id']
+    payload['special_requests'] = []
+    result = ok(client.post('/api/carton-unified-deliveries/warehouse-receive', json=payload))
+    assert len(result['receipts']) == 1
+    receipt = result['receipts'][0]
+    assert receipt['id'] != original['id'] and receipt['original_delivery_note_no'] == original['delivery_note_no']
+    group = ok(client.get('/api/carton-unified-deliveries/' + result['delivery_id'], params={'factory_id': FACTORY}))
+    return original, receipt, group
 
 
 def test_legacy_manual_note_continues_without_reposting_first_paper(monkeypatch):
     with make_client(monkeypatch) as client:
-        place = setup(client)
-        payload, _, _ = batch(client, place)
-        order_url = '/api/carton-procurement/orders'
-        order = ok(client.get(order_url, params={'factory_id': FACTORY}))['items'][0]
-        original = ok(client.post('/api/carton-procurement/receipts', json={
-            **{key: payload[key] for key in ('factory_id', 'delivery_note_no', 'delivery_date', 'acceptance_date')},
-            'supplier_id': order['supplier_id'], 'post_immediately': True, 'request_id': uuid4().hex,
-            'lines': payload['formal_lines']}), 201)
-        order = ok(client.get(order_url, params={'factory_id': FACTORY}))['items'][0]
-        payload['order_revisions'][order['order_no']] = order['revision']
-        payload['formal_lines'][0]['order_line_id'] = order['lines'][1]['id']
-        payload['special_requests'] = []
-        result = ok(client.post('/api/carton-unified-deliveries/warehouse-receive', json=payload))
-        assert len(result['receipts']) == 1
-        receipt = result['receipts'][0]
-        assert receipt['id'] != original['id'] and receipt['original_delivery_note_no'] == original['delivery_note_no']
-        group = ok(client.get('/api/carton-unified-deliveries/' + result['delivery_id'], params={'factory_id': FACTORY}))
+        original, receipt, group = continued_legacy_note(client, '1')
         assert group['status'] == 'RECEIVED'
         assert {batch['receipt_id'] for batch in group['receipts']} == {original['id'], receipt['id']}
         from test_carton_supplier_manual_evidence import import_note, workbook_for
         from test_carton_supplier_portal import supplier_login
         from app.db import SessionLocal
         from app.models.carton_procurement import CartonInventoryMovement
-        from app.models.carton_price_review import CartonPriceReview
+        from app.services.carton_price_correction import source
         supplier_login(client)
         original_file = workbook_for(group)
         preview = import_note(client, original_file, confirm=False)
@@ -170,9 +181,65 @@ def test_legacy_manual_note_continues_without_reposting_first_paper(monkeypatch)
         with SessionLocal() as db:
             movements = list(db.scalars(select(CartonInventoryMovement).where(CartonInventoryMovement.movement_type == 'INBOUND')))
             assert {row.source_id: row.quantity for row in movements} == {original['id']: Decimal(10), receipt['id']: Decimal(10)}
-            reviews = list(db.scalars(select(CartonPriceReview)))
-            assert {row.receipt_line_id for row in reviews} == {original['lines'][0]['id'], receipt['lines'][0]['id']}
-            assert all(row.status == 'CONFIRMED' and row.proposed_unit_price == 3 for row in reviews)
+            for batch in (original, receipt):
+                row = source(db, FACTORY, batch['lines'][0]['id'])
+                assert row['cost'] == Decimal(1)
+                assert Decimal(row['evidence']['supplier_unit_price']) == 3
+                assert row['payable'] is None
+
+
+def test_unreviewed_manual_receipt_uses_supplemental_original_for_first_price(monkeypatch):
+    import csv
+    from io import StringIO
+    import pytest
+    from fastapi import HTTPException
+    from scripts.audit_carton_price_cutover import audit
+    from test_carton_supplier_manual_evidence import workbook_for, import_note
+    from test_carton_supplier_portal import supplier_login
+    from test_carton_price_corrections_integrated import command as price_command
+
+    with make_client(monkeypatch) as client:
+        original, _, group = continued_legacy_note(client, '0')
+        line_id = original['lines'][0]['id']
+        from app.db import SessionLocal
+        from app.services import carton_price_correction as pricing, carton_supplier_manual_evidence as evidence
+        from app.services.identity_policy import fresh_actor
+        with SessionLocal() as db:
+            before = pricing.source(db, FACTORY, line_id)
+            assert before['review'] is None and before['evidence'] is None
+            old_fingerprint = before['source_fingerprint']
+
+        supplier_login(client)
+        original_file = workbook_for(group, price=3)
+        ok(import_note(client, original_file))
+        with SessionLocal() as db:
+            current = pricing.source(db, FACTORY, line_id)
+            assert current['review'] is None and current['evidence'] is not None
+            assert current['source_fingerprint'] != old_fingerprint
+            quote = current['evidence']
+            assert Decimal(quote['supplier_unit_price']) == 3
+            snapshot = StringIO()
+            audit(db, snapshot, FACTORY)
+            row = next(row for row in csv.DictReader(snapshot.getvalue().splitlines()) if row['收料行'] == line_id)
+            assert Decimal(row['后补供应商报价']) == 3 and '在途提议' in row['分类']
+            # Exercise the per-line conflict check separately from the whole-file duplicate guard.
+            kind, shipment, paper = current['binding']
+            actor = fresh_actor(db, quote['uploaded_by'])
+            with pytest.raises(HTTPException) as conflict:
+                evidence.adopt(db, actor, current['line'], supplier_id=original['supplier_id'], shipment_id=shipment,
+                               shipment_line_id=paper, source_kind=kind, raw_price=4, evidence=quote['evidence'])
+            assert conflict.value.status_code == 409
+        assert import_note(client, workbook_for(group, price=4)).status_code == 409
+
+        login_as(client, 'admin')
+        url = '/api/carton-procurement/price-corrections/' + line_id
+        current = ok(client.get(url, params={'factory_id': FACTORY}))
+        assert current['supplier_evidence'] == quote and current['status'] == 'PENDING_WAREHOUSE'
+        proposal = price_command(current, 'PROPOSE', proposed_unit_price='3', document_no='历史含价原单',
+                                 document_date=original['acceptance_date'])
+        applied = ok(client.post(url + '/actions', json=proposal))
+        assert applied['status'] == 'APPLIED'
+        assert Decimal(applied['current_cost_unit_price']) == Decimal(applied['current_unit_price']) == 3
 
 
 def test_concurrent_retry_and_explicit_warehouse_zero_remain_one_unconfirmed_proposal(monkeypatch):
@@ -193,7 +260,7 @@ def test_concurrent_retry_and_explicit_warehouse_zero_remain_one_unconfirmed_pro
         with SessionLocal() as db:
             row = db.scalar(select(CartonPriceReview).where(CartonPriceReview.source_kind == 'REGULAR'))
             assert row.original_unit_price is None and row.proposed_unit_price == 0 and row.status == 'PROPOSED'
-            assert db.scalar(select(func.count()).select_from(UnifiedDelivery)) == 1
+            assert db.scalar(select(func.count()).select_from(UnifiedDelivery)) == 0
 
 
 def test_pre_bridge_direct_and_unified_receipt_request_fingerprints_remain_replayable():
@@ -257,7 +324,9 @@ def test_all_rejected_superseded_receipt_keeps_original_delivery_link(monkeypatc
     with make_client(monkeypatch) as client:
         place = setup(client)
         payload, _, _ = batch(client, place)
-        payload['special_requests'] = []
+        payload['formal_lines'] = payload['formal_lines'][:1]
+        order = ok(client.get('/api/carton-procurement/orders', params={'factory_id': FACTORY}))['items'][0]
+        payload['order_revisions'] = {order['order_no']: order['revision']}
         payload['formal_lines'][0].update(rejected_quantity='10', location_allocations=[])
         result = ok(client.post('/api/carton-unified-deliveries/warehouse-receive', json=payload))
         receipt = result['receipts'][0]

@@ -190,7 +190,7 @@ def test_saved_marks_render_in_schedule_photos_and_keep_unmarked_jpeg(monkeypatc
     from zipfile import ZipFile
     from PIL import Image, ImageOps
     from app.services.qc_inspection_schedule_excel import export
-    from test_qc_photo_assets import EXPORT_MARKS, neutral_photo, assert_rendered_marks
+    from test_qc_photo_assets import EXPORT_MARKS, TEXT_MARK, neutral_photo, assert_rendered_marks, assert_rendered_text
 
     monkeypatch.setattr(journal.settings, 'qc_department_data_dir', str(tmp_path))
     eid = 'a' * 32
@@ -213,10 +213,11 @@ def test_saved_marks_render_in_schedule_photos_and_keep_unmarked_jpeg(monkeypatc
         assert printing.export_photo(plain, marks) == expected.getvalue()
 
     marked = journal.save_photo_annotations('huaxing', eid, dict(photoId=photo_id,
-        annotationVersion=0, annotations=EXPORT_MARKS), actor)['entry']
+        annotationVersion=0, annotations=[*EXPORT_MARKS, TEXT_MARK]), actor)['entry']
     identities = dict(entries=[dict(id=eid, revision=marked['revision'])])
     photo, = printing.saved_records('huaxing', identities['entries'])[0]['photos']
     assert_rendered_marks(photo)
+    assert_rendered_text(photo)
     attachment = export('huaxing', identities)
     with ZipFile(BytesIO(attachment)) as book:
         assert book.read('xl/media/image1.jpeg') == photo

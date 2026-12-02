@@ -169,17 +169,17 @@
       {
         "path": "src/components/modules/sales/customer-order-center/CustomerOrderLedger.vue",
         "symbol": "remaining_quantity",
-        "sha256": "ea91e4c3a49db3ce280b37aec93a39d7376eac3b0186b137e8bc634219eeea09"
+        "sha256": "7a4dc145400a2997cbd0d0491c0fe27abec6448fd4b898acbda04c820ef170b0"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def amend",
-        "sha256": "4a8447bcce3fcae050271a9466443b3b484ca702c5882d9e935c3116c42c4c7c"
+        "sha256": "b3e2b112d1b1d5974c9037ec283790549777007c573704030dbd62a159428741"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def _apply_jakks_cancellation",
-        "sha256": "4a8447bcce3fcae050271a9466443b3b484ca702c5882d9e935c3116c42c4c7c"
+        "sha256": "b3e2b112d1b1d5974c9037ec283790549777007c573704030dbd62a159428741"
       }
     ],
     "knowledge_version": "2026.11.20-indonesia-order-intake",
@@ -230,7 +230,7 @@
       {
         "path": "src/views/CartonProcurementView.vue",
         "symbol": "inventoryMoneySummary",
-        "sha256": "9670625ca6325f08f5fc58ee017872a9b72fd590fe9657559d252090029d2c68"
+        "sha256": "08d07b5e9c0bdcb5866308a2a20566f658ead15fb90d71aeb28518b5fd8c2da2"
       },
       {
         "path": "backend/app/services/carton_inventory_report.py",

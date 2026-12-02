@@ -236,7 +236,7 @@ def order(**updates):
     return fields | updates
 
 
-def match_with_orders(rows, *orders):
+def match_with_orders(rows, *orders, linked_orders=None):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
     from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch, CartonOrder, CartonOrderLine
@@ -253,7 +253,7 @@ def match_with_orders(rows, *orders):
                     item_no=values['item_no'], packaging_type='外箱', paper_quality='A33', specification='30*20*15',
                     usage_quantity=6, required_quantity=60, unit='个'))
             db.flush()
-            _match_rows(db, 'huaxing', 'WEEKLY_SCHEDULE', rows)
+            _match_rows(db, 'huaxing', 'WEEKLY_SCHEDULE', rows, linked_orders)
     finally:
         engine.dispose()
 

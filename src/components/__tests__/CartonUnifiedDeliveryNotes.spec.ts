@@ -122,7 +122,7 @@ describe('unified delivery receipt', () => {
   })
   it.each([
     { price: null, free: false, shown: '', hint: '原单未填写单价', action: 'PENDING' },
-    { price: '0', free: false, shown: '0', hint: '原单单价为0，未确认免费', action: 'PENDING' },
+    { price: '0', free: false, shown: '0', hint: '原单单价为0，尚未确认免费，请转仓库核价', action: 'PENDING' },
     { price: '0', free: true, shown: '0', hint: '供应商已明确确认免费', action: 'FREE' },
   ])('shows and submits the actual unified original price: $hint', async ({ price, free, shown, hint, action }) => {
     const source = group(); source.lines[0]!.delivery_unit_price = price; source.lines[0]!.free_confirmed = free
@@ -223,8 +223,15 @@ describe('unified delivery receipt', () => {
     expect(api.reopenShortfall).not.toHaveBeenCalled()
     await wrapper.get('[aria-label="L1选择重开"]').setValue(true)
     await wrapper.get('[aria-label="L1重开数量"]').setValue('1')
-    await wrapper.get('[aria-label="重开短送原因"]').setValue('核对原单误关闭')
-    await wrapper.get('form[aria-label="重开短送余量"]').trigger('submit'); await flushPromises()
+    const reopen = wrapper.get('form[aria-label="重开短送余量"]')
+    const reason = reopen.get('[aria-label="重开短送原因"]')
+    expect(reason.attributes('required')).toBeDefined()
+    expect(reopen.find('[aria-label="常见理由快捷选择"]').exists()).toBe(false)
+    await reason.setValue('    ')
+    await reopen.trigger('submit'); await flushPromises()
+    expect(api.reopenShortfall).not.toHaveBeenCalled()
+    await reason.setValue('核对原单误关闭')
+    await reopen.trigger('submit'); await flushPromises()
     expect(api.reopenShortfall).toHaveBeenCalledWith('U1', expect.objectContaining({ factory_id: 'huaxing', reason: '核对原单误关闭',
       special: [{ request_id: 'R1', shipment_id: 'S1', expected_revision: 2, lines: [{ shipment_line_id: 'L1', quantity: '1' }] }] }), expect.any(AbortSignal))
     expect(api.receive).not.toHaveBeenCalled()
@@ -265,7 +272,7 @@ describe('unified delivery receipt', () => {
     expect(payload.special[0].lines[1].close_remaining).toBeUndefined()
     wrapper.unmount()
   })
-  it('records a reasoned zero-arrival closure without inventing quantities or locations', async () => {
+  it.each(['', '供应商确认本单不再送'])('records a zero-arrival closure with an optional reason (%j)', async reason => {
     const wrapper = setup(); await open(wrapper)
     await wrapper.get('[aria-label="短送结案选项"]').trigger('click')
     await wrapper.get('[aria-label="统一未收余货处理"]').setValue('CLOSE')
@@ -273,14 +280,10 @@ describe('unified delivery receipt', () => {
     expect(api.receive).not.toHaveBeenCalled()
     expect(wrapper.get('form').text()).toContain('请填写结案纸品的本批实到数量')
     await wrapper.get('[aria-label="L1实收"]').setValue('0')
-    expect(wrapper.get('[aria-label="统一短送结束原因"]').attributes('required')).toBeDefined()
-    await wrapper.get('[aria-label="统一短送结束原因"]').setValue('少字')
+    expect(wrapper.get('[aria-label="统一短送结束原因"]').attributes('required')).toBeUndefined()
+    await wrapper.get('[aria-label="统一短送结束原因"]').setValue(reason)
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive).not.toHaveBeenCalled()
-    expect(wrapper.get('form').text()).toContain('至少四字原因')
-    await wrapper.get('[aria-label="统一短送结束原因"]').setValue('供应商确认本单不再送')
-    await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive).toHaveBeenCalledWith('U1', expect.objectContaining({ special: [expect.objectContaining({ remaining_action: 'CLOSE', close_reason: '供应商确认本单不再送', lines: [expect.objectContaining({ received_quantity: '0', location_allocations: [] })] })] }), expect.any(AbortSignal))
+    expect(api.receive).toHaveBeenCalledWith('U1', expect.objectContaining({ special: [expect.objectContaining({ remaining_action: 'CLOSE', close_reason: reason, lines: [expect.objectContaining({ received_quantity: '0', location_allocations: [] })] })] }), expect.any(AbortSignal))
     wrapper.unmount()
   })
   it('opens the precise pending original note from a source link without a second click', async () => {
@@ -312,7 +315,7 @@ describe('unified delivery receipt', () => {
     expect(api.receive).toHaveBeenCalledWith('U1', expect.objectContaining({ special: [], formal: expect.objectContaining({ expected_revision: 3, lines: [expect.objectContaining({ shipment_line_id: 'F1', received_quantity: '10' }), expect.objectContaining({ shipment_line_id: 'F2', received_quantity: '0', location_allocations: [] })] }) }), expect.any(AbortSignal))
     wrapper.unmount()
   })
-  it('keeps both the defect note and shortfall reason on the selected formal paper', async () => {
+  it.each(['', '外箱压坏一件'])('keeps the optional defect note and shortfall reason on the selected formal paper (%j)', async defectNote => {
     const source = group()
     source.special = []
     source.lines[0]!.source_kind = 'FORMAL'
@@ -323,17 +326,14 @@ describe('unified delivery receipt', () => {
       await open(wrapper)
       await wrapper.get('[aria-label="L1实收"]').setValue('5')
       await wrapper.get('[aria-label="L1破损"]').setValue('1')
-      await wrapper.get('form').trigger('submit')
-      expect(api.receive).not.toHaveBeenCalled()
-      expect(wrapper.get('form').text()).toContain('填写至少四字差异说明')
-      await wrapper.get('[aria-label="L1差异说明"]').setValue('外箱压坏一件')
+      await wrapper.get('[aria-label="L1差异说明"]').setValue(defectNote)
       await wrapper.get('[aria-label="L1关闭此纸品余量"]').setValue(true)
       await wrapper.get('[aria-label="统一短送结束原因"]').setValue('供应商确认不再补送')
       expect(wrapper.get('[aria-label="本批验收汇总"]').findAll('dd').map(item => item.text())).toEqual(['4 个', '0 个', '5 个'])
       await wrapper.get('[aria-label="选择测试仓位"]').trigger('click')
       await wrapper.get('form').trigger('submit'); await flushPromises()
       expect(api.receive.mock.calls[0]![1].formal).toMatchObject({ remaining_action: 'WAIT', lines: [
-        { received_quantity: '5', damaged_quantity: '1', close_remaining: true, difference_reason: '外箱压坏一件；供应商确认不再补送' },
+        { received_quantity: '5', damaged_quantity: '1', close_remaining: true, difference_reason: [defectNote, '供应商确认不再补送'].filter(Boolean).join('；') },
       ] })
     } finally { wrapper.unmount() }
   })

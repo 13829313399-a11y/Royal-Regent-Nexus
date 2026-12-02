@@ -18,6 +18,7 @@ export interface YinhuiIcSource {
 export interface YinhuiElectronicSource {
   model: string
   role: 'TX' | 'RX' | 'RFID' | 'TAG' | ''
+  assembly?: { name: string; quantity?: number }
   source: string
   chips: YinhuiIcSource[]
 }
@@ -44,6 +45,18 @@ function sourceFx(main: XlsxParsedSheet) {
 
 const roleOf = (value: string) => text(value).toUpperCase().match(/(?:^|[^A-Z0-9])(TX|RX)(?=$|[^A-Z0-9])/)?.[1] || ''
 
+// Both the BOM and supplier title can identify an assembly as e.g. 拖车(副机*16pcs).
+export function yinhuiNamedAssembly(value: string): YinhuiElectronicSource['assembly'] {
+  const label = text(value).replace(/\s+/g, '').replace(/機/g, '机')
+  const match = label.match(/^([^()]+)\(([主副]机)(?:[*×x](\d+)(?:pcs?|[件个個只])?)?\)(?:\((\d+)(?:pcs?|[件个個只])\))?$/i)
+  if (!match) return
+  const counts = [match[3], match[4]].filter(n => n !== undefined).map(Number)
+  if (counts.some(n => !Number.isSafeInteger(n) || n <= 0 || n !== counts[0])) {
+    throw new Error('银辉电子组件用量无效或不一致：' + value)
+  }
+  return { name: match[1] + '(' + match[2] + ')', quantity: counts[0] }
+}
+
 function rfidComponent(value: string): 'RFID' | 'TAG' | '' {
   const name = text(value).replace(/\s+/g, '')
     .replace(/(?:[*×x]\d+(?:\.\d+)?(?:pcs?|件|只|[个個])?|\(\d+(?:pcs?)\))$/i, '')
@@ -67,16 +80,22 @@ export function splitYinhuiLegacyElectronics(rows: YinhuiCostRow[], sheets: Xlsx
     if (group.model !== model && !tagVariant) throw new Error(`银辉 ${group.source}：电子报价型号 ${group.model || '缺失'} 与当前 ${model} 不一致，无法拆分 IC`)
     const namedComponent = group.role === 'RFID' || group.role === 'TAG'
     const componentOf = namedComponent ? rfidComponent : roleOf
-    const candidates = parents.filter(row => componentOf(row.description) === group.role)
+    const assembly = group.assembly
+    const candidates = assembly
+      ? parents.filter(row => yinhuiNamedAssembly(row.description)?.name === assembly.name)
+      : parents.filter(row => componentOf(row.description) === group.role)
     // A standalone full-SKU quotation could already match its single unlabelled BOM assembly.
     if (namedComponent && !candidates.length && groups.length === 1 && parents.length === 1 && group.model === model) {
       const only = parents[0]!
-      if (!rfidComponent(only.description) && !roleOf(only.description)) candidates.push(only)
+      if (!rfidComponent(only.description) && !roleOf(only.description) && !yinhuiNamedAssembly(only.description)) candidates.push(only)
     }
     const parent = candidates.length === 1 ? candidates[0] : undefined
     if (!parent || matchedParents.has(parent) || (!group.role && rfidComponent(parent.description)))
-      throw new Error(`银辉 ${group.source}：IC 无法唯一对应 ${group.role || '电子'} 报价，不能按顺序或跨组扣价`)
+      throw new Error(`银辉 ${group.source}：IC 无法唯一对应 ${assembly?.name || group.role || '电子'} 报价，不能按顺序或跨组扣价`)
     matchedParents.add(parent)
+    if (assembly?.quantity !== undefined && assembly.quantity !== parent.quantity) {
+      throw new Error(`银辉 ${group.source}：${assembly.name} 用量与主明细不一致，请核对电子报价原表`)
+    }
     // Keep an unpriced group intact until its total is supplied; splitting priced
     // ICs out of an unknown total would manufacture a remainder.
     if (parent.pricePending) continue
@@ -121,6 +140,7 @@ export function readYinhuiElectronicSources(sheets: XlsxParsedSheet[]): YinhuiEl
   for (const sheet of sheets.filter(s => isYinhuiElectronicSheet(s.name))) {
     let identity = ''
     let productRole: ReturnType<typeof rfidComponent> = ''
+    let assembly: YinhuiElectronicSource['assembly']
     let group: YinhuiElectronicSource | undefined
     let columns: { kind: number; description: number; quantity: number; unit: number; amount: number; currency: 'RMB' | 'HKD' } | undefined
     for (const [index, row] of sheet.rows.entries()) {
@@ -141,6 +161,7 @@ export function readYinhuiElectronicSources(sheets: XlsxParsedSheet[]): YinhuiEl
           .split(/\s*(?:客户|客戶|报价日期|報價日期|产品名称|產品名稱|日期)\s*[:：]/, 1)[0]!.trim()
         const name = title.match(/(?:产品名称|產品名稱)\s*:\s*(.*?)(?=\s*(?:产品编号|產品編號|产品型号|產品型號|客户|客戶|报价日期|報價日期|日期)\s*:|$)/)
         productRole = rfidComponent(name?.[1] || '')
+        assembly = yinhuiNamedAssembly(name?.[1] || '')
         group = undefined; columns = undefined
       }
       if (columnHeader) {
@@ -155,6 +176,7 @@ export function readYinhuiElectronicSources(sheets: XlsxParsedSheet[]): YinhuiEl
           // Preserve real alphanumeric suffixes and leave unknown text unmatched.
           const match = identity.match(/^([A-Z0-9][\w-]*?)(?:[-_\s]+(?:红外|紅外))?[-_\s]+(TX|RX)$/i)
           group = { model: match?.[1] || identity, role: match ? match[2]!.toUpperCase() as 'TX' | 'RX' : productRole, source: `${sheet.name}!${index + 1}`, chips: [] }
+          if (!group.role && assembly) group.assembly = assembly
           groups.push(group)
           columns = { kind, description, quantity, unit, amount, currency }
         }

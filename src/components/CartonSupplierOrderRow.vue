@@ -6,6 +6,7 @@ export interface SupplierRowPresentation {
   orderDate: string; plannedDate: string; due: string; dueTone: string; differences: string[]
   progress: string; lines: { id: string; label: string; required: number; received: number; inTransit?: number; unit: string }[]
   status: string; statusTone: string; notice?: string; noticeTone?: string
+  rush?: { acknowledged: boolean; reason: string }
 }
 const props = defineProps<{ row: SupplierRowPresentation; selected: boolean; selectable: boolean }>()
 const emit = defineEmits<{ select: [selected: boolean]; marks: []; preview: []; leave: []; detail: [] }>()
@@ -47,7 +48,23 @@ function selectFromRow(event: MouseEvent) {
     </td>
     <td data-label="日期 / 交期"><p class="text-slate-500">下单 {{ row.orderDate }}</p><p class="mt-1">计划 {{ row.plannedDate }}</p><span class="mt-1 block font-semibold" :class="row.dueTone">{{ row.due }}</span><details v-if="row.differences.length" class="mt-1 text-amber-700"><summary class="cursor-pointer font-semibold">承诺交期有差异</summary><p v-for="difference in row.differences" :key="difference" class="mt-1 leading-5">{{ difference }}</p></details></td>
     <td data-label="纸品 / 收货进度"><p class="mb-1 text-slate-500">{{ row.progress }}</p><div v-for="line in row.lines" :key="line.id" class="mb-1"><b>{{ line.label }}</b> {{ format(line.received) }} / {{ format(line.required) }} {{ line.unit }}<span v-if="line.inTransit && line.inTransit > 0" class="block text-amber-700">在途 {{ format(line.inTransit) }} {{ line.unit }}</span></div><span v-if="!row.lines.length" class="text-slate-400">无有效需求</span></td>
-    <td data-label="订单状态"><span class="inline-flex rounded-lg px-2 py-1 font-bold ring-1 ring-inset" :class="row.statusTone">{{ row.status }}</span><p v-if="row.notice" class="mt-1" :class="row.noticeTone || 'text-amber-700'">{{ row.notice }}</p></td>
-    <td data-label="操作" class="supplier-order-actions"><div class="flex flex-wrap justify-end gap-1"><slot name="actions" /><button type="button" :aria-label="`查看订单 ${row.orderNo} 明细`" title="悬停预览整单明细，单击后保持显示" aria-haspopup="dialog" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:border-teal-300 hover:text-teal-700" @mouseenter="emit('preview')" @mouseleave="emit('leave')" @focus="emit('preview')" @blur="emit('leave')" @click="emit('detail')">明细</button></div></td>
+    <td data-label="订单状态">
+      <span class="inline-flex rounded-lg px-2 py-1 font-bold ring-1 ring-inset" :class="row.statusTone">{{ row.status }}</span>
+      <div v-if="row.rush" class="mt-1">
+        <span
+          class="inline-flex whitespace-nowrap rounded-md px-2 py-0.5 text-[10px] font-semibold leading-4"
+          :class="row.rush.acknowledged ? 'bg-red-50 text-red-700' : 'bg-red-100 text-red-800'"
+          :title="row.rush.reason"
+          :aria-description="row.rush.reason"
+        >急单 · {{ row.rush.acknowledged ? '已收到' : '待确认' }}</span>
+      </div>
+      <p v-if="row.notice" class="mt-1" :class="row.noticeTone || 'text-amber-700'">{{ row.notice }}</p>
+    </td>
+    <td data-label="操作" class="supplier-order-actions">
+      <div class="flex flex-wrap items-center justify-end gap-1">
+        <slot name="actions" />
+        <button type="button" :aria-label="`查看订单 ${row.orderNo} 明细`" title="悬停预览整单明细，单击后保持显示" aria-haspopup="dialog" class="rounded-lg border border-slate-200 bg-white font-semibold text-slate-700 hover:border-teal-300 hover:text-teal-700" @mouseenter="emit('preview')" @mouseleave="emit('leave')" @focus="emit('preview')" @blur="emit('leave')" @click="emit('detail')">明细</button>
+      </div>
+    </td>
   </tr>
 </template>

@@ -86,6 +86,7 @@ backend/models/image-translation/
 !/docs/business/纸箱仓与布料仓复用对照分析.md
 !/edge/three-d-printing-agent/README.md
 !/edge/uv-printing-agent/README.md
+!/docs/injection-planning/*.md
 !/docs/uv-operations/*.md
 !/docs/uv-operations/frontend-motion/*.md
 !/docs/frontend/module-transitions/*.md

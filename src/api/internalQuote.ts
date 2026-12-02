@@ -239,7 +239,15 @@ export interface ApiInternalQuoteExport {
   superseded_at: string
 }
 
+export interface ApiPaintingSource {
+  batch_id: string
+  file_name: string
+  product_name: string
+}
+
 export interface ApiInternalQuoteImportPreview {
+  painting_options?: Array<{ row: number; code: string; name: string; detail_count: number }>
+  painting_style_row?: number | null
   embedded_images?: Array<{ source_row: number; file_name: string; content_type: string; data_base64: string }>
   assignment_rows?: Array<{ key: string; label: string; source_row: string | number; mold_no: string }>
   assignment_components?: Array<{ id: string; name: string }>
@@ -598,6 +606,7 @@ export interface InternalQuoteCreateRequest {
     product_name: string
     qty: number
     region_code: '' | 'mainland' | 'indonesia'
+    participating_sections?: InternalQuoteSectionCode[]
     pricing_components?: string[]
     history_source?: InternalQuoteHistorySelection
     history_reference_mode?: 'source' | 'current'
@@ -962,10 +971,17 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       )
       return response.data
     },
+    async paintingSources(quoteId: string) {
+      return (await client.get<ApiPaintingSource[]>(`/internal-quotes/${quoteId}/painting-sources`)).data
+    },
+    async previewPaintingSource(quoteId: string, sourceId: string, revision: number, payload?: Record<string, unknown>, styleRow?: number) {
+      return (await client.post<ApiInternalQuoteImportPreview>(`/internal-quotes/${quoteId}/painting-sources/${sourceId}/preview`,
+        { revision, draft_payload: payload, style_row: styleRow })).data
+    },
     async downloadImportTemplate(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type']) {
       const response = await client.get<Blob>(
         `/internal-quotes/${quoteId}/imports/${importType}/template`,
-        { responseType: 'blob', timeout: 60_000 },
+        { ...(importType === 'painting' ? { params: { series_template: true } } : {}), responseType: 'blob', timeout: 60_000 },
       )
       return response.data
     },

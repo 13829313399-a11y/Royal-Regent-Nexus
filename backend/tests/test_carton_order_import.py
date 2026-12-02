@@ -83,6 +83,9 @@ def checked(client, content, body, selected=None):
 
 
 def setup(client, monkeypatch, *, fast=True):
+    from datetime import datetime
+    from app.services import carton_procurement as core
+    monkeypatch.setattr(core, 'business_now', lambda: datetime.fromisoformat('2026-11-01T12:00:00+08:00'))
     login_as(client, 'admin'); _ensure_dickie_customer(client); login_as(client, 'admin')
     if fast:
         from app.services import carton_file_jobs
@@ -183,6 +186,26 @@ def test_real_worker_regular_calculated_pairing_replay_and_source_evidence(monke
         assert post(client, 'confirm', content, duplicate).status_code == 409
 
 
+def test_regular_import_normalizes_dimensions_and_gates_invalid_source_rows(monkeypatch):
+    with make_client(monkeypatch) as client:
+        setup(client, monkeypatch)
+        good = regular() | {"specification": "25 20 15"}
+        bad = regular() | {"contract_no": "IMPORT-BAD", "specification": "25*20*0"}
+        card = good | {"packaging_type": "压线卡", "specification": "(6+6+6+6)*10"}
+        content = workbook([good, card, bad])
+        body = read_body(client, content)
+        command, preview = checked(client, content, body)
+        assert [group["status"] for group in preview["groups"]] == ["READY", "INVALID"]
+        assert "第 6 行：请按 长*宽*高 填写三组正数" in preview["groups"][1]["errors"][0]
+        result = ok(post(client, "confirm", content, command))
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonOrderLine
+        with SessionLocal() as db:
+            specs = list(db.scalars(select(CartonOrderLine.specification)
+                .where(CartonOrderLine.order_id == result["orders"][0]["id"]).order_by(CartonOrderLine.line_no)))
+        assert specs == ["25*20*15", "(6+6+6+6)*10"]
+
+
 def test_partial_import_whole_groups_then_correct_remaining_without_duplicate(monkeypatch):
     with make_client(monkeypatch) as client:
         setup(client, monkeypatch)
@@ -220,8 +243,12 @@ def test_special_same_import_pipeline_draft_partial_and_legacy_claim(monkeypatch
         command, preview = checked(client, content, body)
         assert [g['status'] for g in preview['groups']] == ['READY', 'INVALID']
         result = ok(post(client, 'confirm', content, command))
-        row = ok(client.get('/api/carton-special-requests/' + result['orders'][0]['id'], params={'factory_id': FACTORY}))
-        assert row['status'] == 'SUBMITTED' and not row['customer_code'] and not row['workshop_id']
+        imported = result['orders'][0]
+        selected = ok(client.post('/api/carton-unified-orders/selected', json=dict(factory_id=FACTORY,
+            items=[dict(kind=imported['kind'], id=imported['number'])])))
+        row = selected[0]['order']
+        assert row['status'] in ('DRAFT', 'CONFIRMED') and row['order_kind'] == 'WORKSHOP_MISC'
+        assert not row['customer_code'] and not row['workshop_id']
         from app.db import SessionLocal
         from app.models.carton_procurement import CartonAuditEvent
         with SessionLocal() as db:
@@ -345,14 +372,14 @@ def test_explicit_groups_cannot_isolate_an_invalid_paper_of_the_same_regular_ord
 
 
 def test_legacy_demand_endpoint_rejects_paper_subset_and_changed_source_group(monkeypatch):
-    from test_carton_batch_demand import workbook as old_workbook, preview as old_preview, confirm as old_confirm, import_body
+    from test_carton_batch_demand import workbook as old_workbook, preview as old_preview, confirm as old_confirm
     with make_client(monkeypatch) as client:
         setup(client, monkeypatch)
         content = old_workbook([
             ['A', '样板单', '', '外箱', 'A33', '20*10*8', 'cm', '10', '个', '2026-11-01', ''],
             ['A', '样板单', '', '平卡', 'A33', '20*10', 'cm', '20', '张', '2026-11-01', ''],
         ])
-        body = import_body(old_preview(client, content))
+        body = dict(factory_id=FACTORY, request_id=uuid4().hex, **old_preview(client, content))
         subset = deepcopy(body); subset['rows'].pop()
         assert old_confirm(client, content, subset).status_code == 422
         split = deepcopy(body); split['rows'][1]['group'] = 'B'

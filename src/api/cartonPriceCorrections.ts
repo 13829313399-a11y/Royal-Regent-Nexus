@@ -2,25 +2,32 @@ import { http } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
 
 export type PriceCorrectionAction = 'PROPOSE' | 'SUPPLIER_CONFIRM' | 'SUPPLIER_DISPUTE' | 'FINAL_CONFIRM' | 'WITHDRAW'
-export type PriceCorrectionStatus = 'NONE' | 'PENDING_SUPPLIER' | 'SUPPLIER_CONFIRMED' | 'DISPUTED' | 'WITHDRAWN' | 'APPLIED' | 'STALE'
-export interface PriceCorrectionBlocker { code: string; message: string; kind: 'INVENTORY_CLOSING' | 'SUPPLIER_SETTLEMENT' | 'ALLOCATION' | 'SOURCE' | 'VALUATION'; id?: string; period?: string }
+export type PriceCorrectionStatus = 'NONE' | 'PENDING_WAREHOUSE' | 'PENDING_APPROVAL' | 'PENDING_SUPPLIER' | 'SUPPLIER_CONFIRMED' | 'DISPUTED' | 'WITHDRAWN' | 'APPLIED' | 'STALE'
+export interface PriceCorrectionBlocker { code: string; message: string; kind: 'INVENTORY_CLOSING' | 'SUPPLIER_SETTLEMENT' | 'ALLOCATION' | 'SOURCE' | 'VALUATION' | 'RETURN'; id?: string; period?: string }
 export interface PriceCorrectionProposal {
   id: string; version: number; status: string; proposed_unit_price: string; free_confirmed: boolean; document_no: string; document_date: string;
   reason: string; source_fingerprint: string; created_at: string; created_by: string;
+  warehouse_approval?: boolean; previous_cost_price?: string | null; previous_payable_price?: string | null
   supplier_review?: { decision: string; by: string; at: string; reason: string }; applied_at?: string; applied_by?: string;
 }
 export interface PriceCorrectionEvent { id: string; action: string; actor_name: string; created_at: string; reason: string; proposal_id?: string; data: Record<string, unknown> }
 export interface PriceCorrectionImpact {
+  return_documents?: { movement_id: string; signed_receipts: number; confirmed_credits: number; confirmed_refunds: number; cross_period_refund?: boolean }[]
+  monthly_confirmations?: { period: string; version: number }[];
   impact_fingerprint: string; can_apply: boolean; blockers: PriceCorrectionBlocker[];
-  summary: { currency: string; source_cost_difference: string; inbound_cost_difference: string; outbound_cost_difference: string; other_cost_difference: string; ending_cost_difference: string; bridge_difference: string; payable_difference: string | null };
-  movements: { movement_id: string; document_no: string; movement_type: string; issue_kind: string; source_type: string; occurred_at: string; quantity: string; unit: string; currency: string; customer_name: string; contract_no: string; item_no: string; old_cost_amount: string; new_cost_amount: string; cost_difference: string }[];
-  pools: { id: string; customer_code: string; currency: string; unit: string; quantity: string; old_amount: string; new_amount: string; difference: string }[];
-  closings: { id: string; period: string; customer_code: string; currency: string; status: string; revision: number; old_ending_amount: string; new_ending_amount: string; amount_difference: string }[];
+  summary: { currency: string; source_cost_difference: string | null; inbound_cost_difference: string | null; outbound_cost_difference: string | null; other_cost_difference: string | null; ending_cost_difference: string | null; bridge_difference: string | null; payable_difference: string | null };
+  movements: { movement_id: string; document_no: string; movement_type: string; issue_kind: string; source_type: string; occurred_at: string; quantity: string; unit: string; currency: string; customer_name: string; contract_no: string; item_no: string; old_cost_amount: string | null; new_cost_amount: string; cost_difference: string | null }[];
+  pools: { id: string; customer_code: string; currency: string; unit: string; quantity: string; old_amount: string | null; new_amount: string; difference: string | null }[];
+  closings: { id: string; period: string; customer_code: string; currency: string; status: string; revision: number; old_ending_amount: string | null; new_ending_amount: string; amount_difference: string | null }[];
 }
 export interface PriceCorrectionDetail {
   receipt_line_id: string; receipt_id: string; movement_id: string | null; factory_id: string; supplier_id: string; currency: string; quantity: string; unit: string;
   document_no: string; acceptance_date: string | null; customer_name: string; contract_no: string; item_no: string; packaging_type: string; paper_quality: string; specification: string;
   revision: number; source_fingerprint: string; status: PriceCorrectionStatus; can_propose: boolean; allowed_actions: string[];
+  approval_path?: 'BILATERAL' | 'SUPERVISOR' | 'CORRECTION' | 'BLOCKED'
+  cost_basis_label?: string | null; payable_basis_label?: string | null
+  cost_basis?: string | null; payable_basis?: string | null; supplier_evidence?: { document_no?: string; supplier_unit_price: string; currency: string; unit: string } | null
+  supplemental_supplier_unit_price?: string | null
   raw_unit_price?: string | null; current_cost_unit_price?: string | null; current_unit_price: string | null; original_supplier_unit_price: string | null;
   proposed_unit_price: string | null; proposal: PriceCorrectionProposal | null; versions?: PriceCorrectionProposal[]; history: PriceCorrectionEvent[]; blockers: PriceCorrectionBlocker[];
   impact?: PriceCorrectionImpact; replayed?: boolean;

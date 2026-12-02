@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from app.models.carton_procurement import CartonAuditEvent, CartonOrder, CartonSupplier
 from app.schemas.carton_procurement import CartonOrderCreate, CartonOrderLineCreate
+from app.services.carton_material_identity import dimension_unit as specification_unit, normalize_order_specification
 from app.schemas.carton_special_requests import Create
 from app.services import carton_procurement as core, carton_special_requests as special, carton_demand_import as demand
 from app.services.carton_customer_assignment import ensure_customer_operation
@@ -160,9 +161,12 @@ def regular_body(db, user, factory, rows):
         dimension = {"厘米": "cm", "英寸": "in", "inch": "in", "毫米": "mm"}.get(d.get("dimension_unit", "").lower(), d.get("dimension_unit", "").lower()) or "cm"
         if dimension not in {"cm", "in", "mm"}:
             raise HTTPException(422, f"第 {row.source_row} 行尺寸单位须为 cm、inch 或 mm")
-        from app.services.carton_material_identity import dimension_unit
-        embedded = dimension_unit(d["specification"])
-        if embedded and embedded != dimension:
+        try:
+            specification = normalize_order_specification(d["specification"], d["packaging_type"])
+        except ValueError as error:
+            raise HTTPException(422, f"第 {row.source_row} 行：{error}") from error
+        embedded = specification_unit(specification)
+        if embedded and embedded != specification_unit(dimension):
             raise HTTPException(422, f"第 {row.source_row} 行规格与尺寸单位冲突")
         if not d.get("dimension_unit"):
             warnings.append(f"第 {row.source_row} 行尺寸单位按 cm")
@@ -180,7 +184,7 @@ def regular_body(db, user, factory, rows):
                 rule = {"mode": "PACKING"}
             if d.get("quantity"):
                 rule["manual_quantity"] = d["quantity"]
-        papers.append(CartonOrderLineCreate(packaging_type=d["packaging_type"], paper_quality=d["paper_quality"], specification=d["specification"],
+        papers.append(CartonOrderLineCreate(packaging_type=d["packaging_type"], paper_quality=d["paper_quality"], specification=specification,
             dimension_unit=dimension, unit=d["unit"], usage_quantity=d.get("usage_quantity") or None,
             required_quantity=d.get("quantity") or None, quantity_rule=rule,
             net_weight_kg=d.get("net_weight_kg") or None, gross_weight_kg=d.get("gross_weight_kg") or None, note=d.get("note", "")))
@@ -213,12 +217,17 @@ def special_body(db, factory, rows):
         require_fields(d, ("group", "kind", "required_date", "packaging_type", "paper_quality", "specification", "quantity", "unit"))
         if not d.get("dimension_unit"):
             warnings.append(f"第 {row.source_row} 行尺寸单位按 cm")
-        inputs.append(demand.ImportRow(source_row=row.source_row, **{key: d.get(key, "") for key in demand.KEYS if key != "dimension_unit"}, dimension_unit=d.get("dimension_unit") or "cm"))
+        fields = {key: d.get(key, "") for key in demand.KEYS if key != "dimension_unit"}
+        fields["specification"] = normalize_order_specification(
+            d["specification"], d["packaging_type"], require_box_height=False,
+        )
+        inputs.append(demand.ImportRow(source_row=row.source_row, **fields, dimension_unit=d.get("dimension_unit") or "cm"))
     grouped = demand.grouped(inputs)
     if len(grouped) != 1:
         raise HTTPException(422, "同一订单分组不一致")
     item = next(iter(grouped.values()))
     body = Create(factory_id=factory, request_id="preview-order-import", kind=item["kind"], required_date=item["required_date"], purpose="\n".join(item["notes"]), lines=item["lines"])
+    core.imported_demand_order_date(body.required_date)
     vendor = special.portal.fixed_supplier(db, factory)
     return body, [str(line.quantity) for line in body.lines], warnings, {"supplier": [vendor.id, vendor.supplier_code, vendor.supplier_name, vendor.status]}
 
@@ -285,7 +294,7 @@ def confirm(db, user, payload, original, filename, *, refresh_actor):
                         raise HTTPException(409, "原导入订单已删除，请核对历史记录")
                     ensure_customer_operation(db, user, payload.factory_id, order.customer_code)
                 else:
-                    special.access(db, user, payload.factory_id, item["id"])
+                    core.authorize_import_result(db, user, payload.factory_id, item["id"])
             db.commit()
             return saved
         preview, bodies = assessment(db, user, payload, original)
@@ -307,11 +316,11 @@ def confirm(db, user, payload, original, filename, *, refresh_actor):
                 identifier, number, kind = created.id, created.order_no, "PURCHASE"
             else:
                 body.request_id = "OI-" + digest([payload.request_id, group["id"]])
-                created = special.create(db, user, body, commit=False)
-                identifier, number, kind = created["id"], created["request_no"], created["kind"]
+                created = core.create_imported_demand(db, user, body)
+                identifier, number, kind = created.id, created.order_no, created.order_kind
             orders.append({"id": identifier, "number": number, "kind": kind, "source_rows": group["source_rows"]})
             for n in group["source_rows"]:
-                event = core._audit(db, user, payload.factory_id, "NEW_ORDER_IMPORTED", "carton_order" if payload.mode == "REGULAR" else "carton_special_request", identifier,
+                event = core._audit(db, user, payload.factory_id, "NEW_ORDER_IMPORTED", "carton_order", identifier,
                     {"batch_id": payload.request_id, "filename": filename, "sha256": payload.fingerprint, "sheet": original["sheet"], "source_row": n,
                      "mapping": original["mapping"], "header_row": original["header_row"], "mode": payload.mode, "basis": basis,
                      "original": next(r for r in original["rows"] if r["source_row"] == n), "confirmed": next(r.model_dump() for r in payload.rows if r.source_row == n)})

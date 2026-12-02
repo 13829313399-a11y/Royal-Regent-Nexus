@@ -331,6 +331,7 @@ export interface InternalQuoteCreatePayload {
 }
 
 export interface InternalQuoteCreateProduct {
+  participatingSections?: InternalQuoteSectionCode[]
   cloneSourceQuoteId?: string
   cloneSourceRevision?: number
   cloneSourceVersion?: string
