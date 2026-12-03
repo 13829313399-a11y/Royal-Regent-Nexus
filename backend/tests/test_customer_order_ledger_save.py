@@ -1,9 +1,11 @@
 """Save reuses the writer's authoritative preview without weakening import controls."""
 from copy import deepcopy
+from io import BytesIO
 import json
 
 from fastapi import HTTPException
 import pytest
+from pypdf import PdfWriter
 from sqlalchemy import func, select
 
 from app.api import customer_order_ledger as api
@@ -12,6 +14,15 @@ from app.services import customer_order_carton_schedule as handoff
 from app.services import customer_order_dickie as dickie
 from app.services import customer_order_unified as unified
 from test_customer_order_ledger import client, db, engine, user
+
+
+def readable_ocr_fixture():
+    """Valid scanned-page container; text is supplied by the OCR fixture below."""
+    writer = PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
 
 
 def confirmed_upload(monkeypatch, variant="dickie"):
@@ -30,7 +41,7 @@ def confirmed_upload(monkeypatch, variant="dickie"):
         sheet["H4"], sheet["I4"], sheet["E4"] = "20 330 2028", "小消防车", "OLD"
         sheet["K4"], sheet["L4"] = 120, 24
         args = dict(customer_code="dickie", factory_id="huaxing", received_date="2026-03-18",
-            po_files=[("po.pdf", b"%PDF-test-ocr-fixture")], schedule_file_name="schedule.xlsx",
+            po_files=[("po.pdf", readable_ocr_fixture())], schedule_file_name="schedule.xlsx",
             schedule_content=build_dickie_schedule() if variant == "dickie-legacy" else data(workbook))
         create = api.mapping._create_special_batch_preview
     preview = create(**args)
