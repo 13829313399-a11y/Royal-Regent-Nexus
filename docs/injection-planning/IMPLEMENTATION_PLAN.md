@@ -1,12 +1,12 @@
 # 注塑排产中枢实施路线、API/IAM及验收合同
 
-v1.0 | 供后续 Codex 分阶段实施。当前仅文档设计，禁止在本轮生成业务迁移、真实数据、修改权限或上线。启动阶段前阅读 [AGENTS.md](../../AGENTS.md)、[PROJECT_MEMORY.md](../../PROJECT_MEMORY.md)、[PRD](PRD.md)、[数据](DATA_CONTRACT.md)、[导入](IMPORT_CONTRACT.md)、[算法](SCHEDULER_CONTRACT.md)、[UI](UI_BRIEF.md)。实际检出源码、分支、HEAD、迁移图及用户最新要求优先，不把拟议路径当已实现。
+v1.1 | 供后续 Codex 分阶段实施。P0 只交付复核、验证材料与 P1 计划，禁止在本轮生成业务迁移、真实数据、修改权限或上线。启动阶段前阅读 [AGENTS.md](../../AGENTS.md)、[PROJECT_MEMORY.md](../../PROJECT_MEMORY.md)、[PRD](PRD.md)、[数据](DATA_CONTRACT.md)、[导入](IMPORT_CONTRACT.md)、[算法](SCHEDULER_CONTRACT.md)、[UI](UI_BRIEF.md)。实际检出源码、分支、HEAD、迁移图及用户最新要求优先，不把拟议路径当已实现。
 
 ## 1. 拟议代码组织
 
 前端 src/views/InjectionPlanningWorkspace.vue；src/features/injection-planning/{workbench,gantt,master-data,importing,reporting,execution,board,history,components,composables,contracts.ts,navigation.ts}；src/api/injectionPlanning.ts。后端 app/api/injection_planning.py、app/models/injection_planning.py、app/schemas/injection_planning.py、app/services/injection_planning/{authz,master_data,calculations,compatibility,scheduler,execution,reporting,importing,queries,commands}。新表前缀 injection_planning_，先核对退役匹配规则及迁移heads，避免与旧表/接口冲突。采用现有数据库会话/事务/异常结构、审计、私有文件、worker能力，避免新开微服务或重写认证。
 
-接入点：[router](../../src/router/index.ts)、[enterpriseMock](../../src/data/enterpriseMock.ts)、[useVisibleModules](../../src/composables/useVisibleModules.ts)、[pageAccessPolicy](../../src/config/pageAccessPolicy.ts)、[app store](../../src/stores/app.ts)、[backend main](../../backend/app/main.py)、[permission_codes](../../backend/app/services/permission_codes.py)。喷油域 [API](../../backend/app/api/spray_operations.py) 的厂区授权/修订/幂等、[导入](../../backend/app/services/spray_ops/imports.py) 的冻结预览作参考，不能直接复用其业务模型。旧 [入口测试](../../src/views/__tests__/productionModuleEntry.spec.ts) 明确保留占位，待正式接入时以同等/更强的新行为断言替换旧占位断言（四厂白名单、卡片/URL/权限）；[退役测试](../../backend/tests/test_injection_retirement.py) 继续保护旧接口/旧表/旧权限及啤办，不为新实现删弱断言。正式环境迁移只在授权副本验证，禁止操作当前真实数据库。
+接入点：[router](../../src/router/index.ts)、[enterpriseMock](../../src/data/enterpriseMock.ts)、[useVisibleModules](../../src/composables/useVisibleModules.ts)、[pageAccessPolicy](../../src/config/pageAccessPolicy.ts)、[app store](../../src/stores/app.ts)、[backend main](../../backend/app/main.py)、[permission_codes](../../backend/app/services/permission_codes.py)。喷油域 [API](../../backend/app/api/spray_operations.py) 的厂区授权/修订/幂等、[导入](../../backend/app/services/spray_ops/imports.py) 的冻结预览作参考，不能直接复用其业务模型。旧 [入口测试](../../src/views/__tests__/productionModuleEntry.spec.ts) 明确保留占位，待正式接入时以同等/更强的新行为断言替换旧占位断言（四厂白名单、卡片/URL/权限）；[退役测试](../../backend/tests/test_injection_retirement.py) 继续保护旧接口/旧表/旧权限及啤办，不为新实现删弱断言。P1 工程迁移只在专用空库和获准的隔离副本演练。生产升级、正式导入、部署分别取得明确授权。每阶段重新读取目标源码 heads 和目标副本的版本、结构及恢复证据。
 
 ## 2. API 草案（所有业务路由 /api/injection-planning）
 
@@ -30,6 +30,8 @@ v1.0 | 供后续 Codex 分阶段实施。当前仅文档设计，禁止在本轮
 | GET /commands/{operation_id} | 本操作者回执及当前权限复验 |
 | GET/POST /views, GET /exports | 用户视图与受权导出 |
 
+P1 接口约定。缺失/空/重复的 factory 参数或格式无效返回 422；已识别的 group、华康 C/D 或合法厂无动作授权返回 403；已授权但未启用的合法厂返回明确的未启用状态，零业务数据。详情/原件以本厂与 ID 联查，其他厂的 ID 与不存在的 ID 同样 404。已登记的动作仍须检查厂区启用及对象归属。原件上传仅接收字节/私有引用，不向 API 发送本机路径。P1 需补模板版本的批准/停用、逐行及批量决策、期初/候选核对和受权回执接口，确定并发版本与失败语义。
+
 长任务由受限worker处理，返回任务ID和进度/取消/重试；仅本次需求允许的异步服务机制，不在HTTP请求无限执行。响应、缓存和下载使用厂区、用户、权限版本及快照键；鉴权撤销即停止/清空；不通过静态公开目录暴露源文件。
 
 ## 3. IAM 权限建议（新命名空间，不恢复历史授权）
@@ -49,6 +51,10 @@ v1.0 | 供后续 Codex 分阶段实施。当前仅文档设计，禁止在本轮
 
 board_read 投影不含成本、原件及非必需内部信息；查询/筛选/排序/统计/搜索/导出/错误信息也不能侧漏未授权字段。权限缺失默认拒绝；权限与工厂 ID 双重验证；显式拒绝、任职变更、账号切换即时生效。启用按厂区配置，其他三厂无样本不填模拟数据。生产发布前经岗位负责人授权确认。
 
+P1 在 IAM 目录/元数据与厂区、岗位适用策略中登记本阶段用到的最小动作。模板批准/停用、原始文件下载与期初冲正（opening_correct）分别显式授权；混合成本的原件与逐格原值另验 cost_read，任何写入价格的导入另验 cost_write。无成本权可核对裁剪后的非敏感行，并用仅含非敏感目标的预览确认。board_read、history_read、未来 group_read 各有专用接口与投影。对字段搜索、排序、错误、历史、导出与异步回执同样执行投影。确认工序、QC 与成本岗位分离；导入确认不带计划发布权。
+
+canonical 判权需传实际厂区与该动作适用的部门。当前系统管理员存在通配分支、总经理有显式允许/排除清单，新增业务码须归类；位置模板的部门敏感动作与厂区上限须核验。通配 IAM 成功不足以证明已获本次试点业务或跨厂操作授权；P1 对敏感/跨厂动作另核实受批的操作者及厂区范围，缺批准默认关闭。显式拒绝、权限目录停用、任职失效/撤回优先。全局认证与全局只读导航策略沿用，由新域做自己的范围和动作校验。
+
 ## 4. 分阶段交付与退出门槛
 
 | 阶段 | 交付范围 | 退出门槛 |
@@ -61,6 +67,8 @@ board_read 投影不含成本、原件及非必需内部信息；查询/筛选/�
 | P5 四厂推广 | A/B/华登各自真实输入、配置与试点，集团只读；可选上下游桥接 | 每厂真实样本、金样/权限/开账及岗位验收独立通过，未验收厂区不开正式写 |
 
 P0缺确切机安产能表、10A/40A等切换规则、机台胶量/宽度/材料限制、颜色深浅、工艺特殊模式参数、班次时段/节假日及质量门现场确认，不需要阻塞所有开发，但必须阻塞使用未确认数据的正式计算/上机；待核实项不要用演示值种子覆盖。华兴先行，四厂架构从第一天落地。
+
+P1 分四步验收。先固定工作树/退役保护、四厂入口与 IAM 投影；再在隔离库实现版本化主档、实体模、需求计量及参数待核状态；然后做受限后台解析、映射/核对、冻结预览和脱敏证据；最后仅在隔离库联通受权确认、期初和接管候选，验证并发、恢复、投影及华兴逐行对照。未取得现场依据时可验证技术行为，P1 真实开账与 P2 日常切换各自单列签认。
 
 ## 5. 验收矩阵（每项实际证据与阶段版本关联）
 
@@ -87,4 +95,4 @@ P0缺确切机安产能表、10A/40A等切换规则、机台胶量/宽度/材料
 
 每阶段独立工作区/任务，先确认HEAD/未提交文件、依据、计划和范围；复杂高风险使用 high-risk 或 high-risk-ui profile，遵循 [task lifecycle](../agent-routing/task-lifecycle.md) 和 [task-closeout](../../.agents/skills/task-closeout/SKILL.md)。先实现再真实验证，独立review、design-review（适用）、cross-review；未执行不能记PASS。不为通过测试删弱退役或授权保护；独立评审与现场验收不是同一件事。每阶段记录实际文件、命令和输出、基线/候选、迁移副本、浏览器截图（适用）、不足和下一阶段入口。文档、代码、测试及实际业务证据分别维护，现行规则变更原位更新并同步项目记忆。生产发布、正式导入、Git提交/推送/PR均需用户明确范围，不由本文自动授权。
 
-当前文档交付仅设计基线：所有A01-A14未执行，待P0复核。下一次启动P0/P1时先取得原样本、逐列合同金样、真实标准产能、机台资料及现场试点授权；不用一次性实现全部阶段。可以在缺参数时开发字段及导入核对界面，不能生成假生产事实。
+A01–A14 是分阶段的产品与现场验收矩阵。P0 的源码核查、原件结构取证与现有退役回归仅作基线，不能代替 P1–P5 的功能验收。每项记录来源、实际环境、待核岗位、影响与放行条件；核实前只开发/验证不依赖该参数的部分。

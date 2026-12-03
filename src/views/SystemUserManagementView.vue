@@ -30,6 +30,8 @@ import {
 import { TabsRoot, TabsList, TabsTrigger, TabsContent } from 'reka-ui'
 import IamLeaveGuard from '@/components/iam/workspace/IamLeaveGuard.vue'
 import IamDialogSurface from '@/components/iam/workspace/IamDialogSurface.vue'
+import PasswordResetTargetPicker from '@/features/identity-management/workspace/PasswordResetTargetPicker.vue'
+import { initialResetTarget, resetApprovalTarget } from '@/features/identity-management/workspace/resetTarget'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import {
   systemApi,
@@ -71,6 +73,9 @@ const passwordResetReviewTarget = ref<PasswordResetRequestDetail | null>(null)
 const passwordResetReviewMode = ref<'approve' | 'reject' | 'reissue' | ''>('')
 const passwordResetReviewComment = ref('')
 const passwordResetIdentityVerified = ref(false)
+const resetTargetChoice = ref(initialResetTarget())
+const selectedApprovalTarget = computed(() => passwordResetReviewTarget.value && resetApprovalTarget(passwordResetReviewTarget.value, resetTargetChoice.value))
+watch([() => resetTargetChoice.value.manual, () => resetTargetChoice.value.person?.id], () => { passwordResetIdentityVerified.value = false })
 const selectedSystemPositions = ref<Record<string, string>>({})
 const approvalBaselines = ref<Record<string, string>>({})
 const leaveGuard = ref<InstanceType<typeof IamLeaveGuard>>()
@@ -361,15 +366,9 @@ function ensureUserManagementPermission() {
 async function loadData() {
   const generation = ++loadGeneration
   if (!canManageUsers.value) {
-    requests.value = []
-    users.value = []
-    systemPositions.value = []
-    passwordResetRequests.value = []
-    selectedRequestId.value = ''
+    clearViewerData()
     isLoading.value = false
     actionKey.value = ''
-    errorMessage.value = ''
-    successMessage.value = ''
     return
   }
   isLoading.value = true
@@ -406,17 +405,8 @@ async function loadData() {
       requestedResetId && !requested ? '指定申请不存在或不在当前可见范围，请从列表另选申请。' : ''
   } catch (error) {
     if (generation !== loadGeneration) return
+    if ((error as { response?: { status?: number } }).response?.status === 403) clearViewerData()
     errorMessage.value = getApiErrorMessage(error)
-    if ((error as { response?: { status?: number } }).response?.status === 403) {
-      requests.value = []
-      users.value = []
-      passwordResetRequests.value = []
-      systemPositions.value = []
-      selectedRequestId.value = ''
-      selectedPasswordResetId.value = ''
-      resetReviewOpen.value = false
-      clearPasswordReview()
-    }
   } finally {
     if (generation === loadGeneration) isLoading.value = false
   }
@@ -544,6 +534,8 @@ function openPasswordResetReview(
   resetRequest: PasswordResetRequestDetail,
   mode: 'approve' | 'reject' | 'reissue',
 ) {
+  if (!resetRequest.available_actions?.includes(mode)) return
+  resetTargetChoice.value = initialResetTarget()
   resetReviewOpen.value = true
   passwordResetReviewTarget.value = resetRequest
   passwordResetReviewMode.value = mode
@@ -556,6 +548,7 @@ function closePasswordResetReview() {
   void resetSurface.value?.requestClose()
 }
 function clearPasswordReview() {
+  resetTargetChoice.value = initialResetTarget()
   passwordResetReviewTarget.value = null
   passwordResetReviewMode.value = ''
   passwordResetReviewComment.value = ''
@@ -574,35 +567,38 @@ async function submitPasswordResetReview() {
   const target = passwordResetReviewTarget.value
   const mode = passwordResetReviewMode.value
   const comment = passwordResetReviewComment.value.trim()
-  if (mode === 'reject' && !comment) {
-    errorMessage.value = '驳回申请时必须填写原因'
+  if (!target.available_actions?.includes(mode) || (mode === 'approve' && !selectedApprovalTarget.value)) return
+  if (!comment || comment.length > 1000) {
+    errorMessage.value = '请填写核验说明或驳回原因，最多 1000 字。'
     return
   }
   if (mode !== 'reject' && !passwordResetIdentityVerified.value) {
     errorMessage.value = '批准或重新开放前，必须确认已完成申请人身份核验'
     return
   }
-  const reviewComment = comment || '已确认完成员工身份核验'
+  const review = { review_comment: comment, expected_issue_count: target.issue_count }
   actionKey.value = `password-reset:${mode}:${target.id}`
   errorMessage.value = ''
   successMessage.value = ''
   try {
     if (mode === 'reject') {
-      await systemApi.rejectPasswordResetRequest(target.id, { review_comment: reviewComment })
+      const reviewed = await systemApi.rejectPasswordResetRequest(target.id, review)
       if (generation !== routeGeneration) return
+      if (route.query.request_id === target.id) passwordResetStatus.value = reviewed.status
       successMessage.value = `已驳回密码重置申请 ${target.id}`
     } else {
       const response =
         mode === 'approve'
           ? await systemApi.approvePasswordResetRequest(target.id, {
-              review_comment: reviewComment,
+              ...review, ...selectedApprovalTarget.value,
               identity_verified: true,
             })
           : await systemApi.reissuePasswordResetRequest(target.id, {
-              review_comment: reviewComment,
+              ...review,
               identity_verified: true,
             })
       if (generation !== routeGeneration) return
+      if (route.query.request_id === target.id) passwordResetStatus.value = response.request.status
       successMessage.value = response.message
     }
     resetReviewOpen.value = false
@@ -613,10 +609,38 @@ async function submitPasswordResetReview() {
     await loadData()
   } catch (error) {
     if (generation !== routeGeneration) return
+    const status = (error as { response?: { status?: number } }).response?.status
+    if (status === 401 || status === 403 || status === 409 || !status || status >= 500 || status === 408) {
+      resetReviewOpen.value = false
+      clearPasswordReview()
+      await loadData()
+      if (generation !== routeGeneration) return
+    }
     errorMessage.value = getApiErrorMessage(error)
   } finally {
     if (generation === routeGeneration) actionKey.value = ''
   }
+}
+
+function clearViewerData() {
+  requests.value = []
+  users.value = []
+  systemPositions.value = []
+  passwordResetRequests.value = []
+  organizations.value = []
+  selectedRequestId.value = ''
+  selectedPasswordResetId.value = ''
+  approvalProfiles.value = {}
+  approvalBaselines.value = {}
+  selectedSystemPositions.value = {}
+  approvalComments.value = {}
+  rejectComments.value = {}
+  userSearch.value = ''
+  errorMessage.value = ''
+  successMessage.value = ''
+  requestedUnavailable.value = ''
+  resetReviewOpen.value = false
+  clearPasswordReview()
 }
 
 async function initializeData() {
@@ -685,13 +709,17 @@ async function permitRouteLeave() {
 }
 onBeforeRouteLeave(permitRouteLeave)
 onBeforeRouteUpdate(permitRouteLeave)
-watch(
-  () => route.fullPath,
-  () => {
-    void initializeData()
-  },
-  { immediate: true },
-)
+const managementViewer = computed(() => JSON.stringify([
+  authStore.currentUser?.id,
+  authStore.authorizationVersion,
+  authStore.currentUser?.identity?.employment_epoch,
+  authStore.currentUser?.identity?.effective_context_key,
+  canManageUsers.value,
+]))
+watch([() => route.fullPath, managementViewer], ([, viewer], previous) => {
+  if (viewer !== previous?.[1]) clearViewerData()
+  void initializeData()
+}, { immediate: true })
 onBeforeUnmount(() => {
   ++loadGeneration
   ++routeGeneration
@@ -1319,22 +1347,22 @@ onBeforeUnmount(() => {
                   </div>
                   <div v-else class="recommend-box">
                     <CircleAlert class="size-4 shrink-0 text-amber-700" aria-hidden="true" />
-                    <b>未匹配系统账号，不能批准。请人工核验后驳回，禁止通过前端猜测或关联账号。</b>
+                    <b>{{ resetRequest.status === 'pending' ? '待关联账号' : '未关联系统账号' }}</b>
                   </div>
 
                   <div class="request-actions">
                     <button
-                      v-if="resetRequest.status === 'pending' && resetRequest.matched_user"
+                      v-if="resetRequest.available_actions?.includes('approve')"
                       type="button"
                       class="btn btn-primary"
                       :disabled="Boolean(actionKey)"
                       @click.stop="openPasswordResetReview(resetRequest, 'approve')"
                     >
                       <KeyRound class="size-4" aria-hidden="true" />
-                      批准并开放自助改密
+                      {{ resetRequest.matched_user ? '批准并开放自助改密' : '选择账号并核验' }}
                     </button>
                     <button
-                      v-if="resetRequest.status === 'pending'"
+                      v-if="resetRequest.available_actions?.includes('reject')"
                       type="button"
                       class="btn btn-danger"
                       :disabled="Boolean(actionKey)"
@@ -1344,7 +1372,7 @@ onBeforeUnmount(() => {
                       驳回
                     </button>
                     <button
-                      v-if="resetRequest.can_reopen && resetRequest.matched_user"
+                      v-if="resetRequest.available_actions?.includes('reissue')"
                       type="button"
                       class="btn btn-primary"
                       :disabled="Boolean(actionKey)"
@@ -1545,7 +1573,7 @@ onBeforeUnmount(() => {
             : ''
         "
         :busy="Boolean(actionKey)"
-        :dirty="Boolean(passwordResetReviewComment || passwordResetIdentityVerified)"
+        :dirty="Boolean(passwordResetReviewComment || passwordResetIdentityVerified || resetTargetChoice.manual)"
         @closed="clearPasswordReview"
         ><template v-if="passwordResetReviewTarget">
           <div
@@ -1560,12 +1588,22 @@ onBeforeUnmount(() => {
           >
             审核通过后，申请人只能在提交申请的原浏览器中设置新密码。系统不会生成或显示临时密码。
           </div>
+          <PasswordResetTargetPicker
+            v-if="passwordResetReviewMode === 'approve' && passwordResetReviewTarget.can_select_target"
+            :key="passwordResetReviewTarget.id"
+            v-model="resetTargetChoice"
+            :request="passwordResetReviewTarget"
+            :disabled="Boolean(actionKey)"
+          />
+          <p v-if="errorMessage" class="mt-3 text-sm text-destructive" role="alert">{{ errorMessage }}</p>
           <label class="mt-4 block">
             <span class="mb-1.5 block text-xs font-bold text-slate-700">{{
               passwordResetReviewMode === 'reject' ? '驳回原因' : '审核 / 核验说明'
             }}</span>
             <textarea
               v-model="passwordResetReviewComment"
+              maxlength="1000"
+              :disabled="Boolean(actionKey)"
               class="min-h-24 w-full resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none focus:border-teal-700 focus:bg-white focus:ring-[3px] focus:ring-teal-700/15"
               :placeholder="
                 passwordResetReviewMode === 'reject'
@@ -1578,8 +1616,8 @@ onBeforeUnmount(() => {
             v-if="passwordResetReviewMode !== 'reject'"
             class="mt-3 flex cursor-pointer items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs leading-5 text-slate-700"
           >
-            <input v-model="passwordResetIdentityVerified" class="mt-0.5 size-4" type="checkbox" />
-            <span>我已通过内部资料或本人确认，核验申请人与账号本人一致。</span>
+            <input v-model="passwordResetIdentityVerified" class="mt-0.5 size-4" type="checkbox" :disabled="Boolean(actionKey)" />
+            <span>我已当面或通过登记的联系方式核实本人，并核对其原浏览器的申请编号。</span>
           </label>
           <div class="mt-5 flex justify-end gap-2">
             <button
@@ -1595,8 +1633,9 @@ onBeforeUnmount(() => {
               class="btn"
               :class="passwordResetReviewMode === 'reject' ? 'btn-danger' : 'btn-primary'"
               :disabled="
-                Boolean(actionKey) ||
-                (passwordResetReviewMode !== 'reject' && !passwordResetIdentityVerified)
+                Boolean(actionKey) || !passwordResetReviewComment.trim() ||
+                (passwordResetReviewMode !== 'reject' && !passwordResetIdentityVerified) ||
+                (passwordResetReviewMode === 'approve' && !selectedApprovalTarget)
               "
               @click="submitPasswordResetReview"
             >
@@ -1606,12 +1645,12 @@ onBeforeUnmount(() => {
                 aria-hidden="true"
               />
               <CheckCircle2 v-else class="size-4" aria-hidden="true" />
-              确认{{
+              {{
                 passwordResetReviewMode === 'reject'
-                  ? '驳回'
+                  ? '确认驳回'
                   : passwordResetReviewMode === 'reissue'
-                    ? '重新开放'
-                    : '批准'
+                    ? '确认重新开放'
+                    : resetTargetChoice.manual || !passwordResetReviewTarget.matched_user ? '关联此账号并批准' : '确认批准'
               }}
             </button>
           </div>

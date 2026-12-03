@@ -28,7 +28,7 @@ from .prices import PriceTable
 
 FACTORY = "huakang-b"
 CUSTOMER = "jp-huakang-b"
-PREVIEW_SCHEMA_VERSION = "huakang-b-jp-preview-v6"
+PREVIEW_SCHEMA_VERSION = "huakang-b-jp-preview-v7"
 KINDS = {"schedule", "price", "confirmed"}
 MAX_FILE = 20 * 1024 * 1024
 MAX_TOTAL = 50 * 1024 * 1024
@@ -38,6 +38,9 @@ COLUMNS = ["订单编号","客名","客PO","来单日期","合同","货号T","�
  "截数期","货价(HKD)T","产值(HKD)T","总产值(HKD)","出厂价(HKD)T","抽办货期","客Q货期","箱唛",
  "订单备注","生产备注","备料备注","MO/转单","来料采购T","ERP系统","化验报告","备注","来料采购",
  "接单类型","做货厂区","填写检查","业务跟单","订单创建人","创建时间T","创建时间","更新时间"]
+# Display grouping applies only to quantities and prices, never identifiers.
+NUMBER_FORMATS = {13: '#,##0', 15: '#,##0', 21: '#,##0.###############',
+                  22: '#,##0.###############', 23: '#,##0.###############', 24: '#,##0.###############'}
 
 
 def digest(value):
@@ -401,7 +404,7 @@ def workbook(rows, first, prefix, actor, merchandiser=""):
             row.get("product_t", ""), row["baby_item"], row.get("pkg", ""), int(Decimal(row["qty"])), "",
             int(Decimal(row["carton_t"])) if row["carton_t"] else "", row.get("country", ""), "", row["ship_date"], "", row["cutoff_date"],
             Decimal(row["price_t"]) if row["price_t"] else "", "", "", Decimal(row["factory_price_t"]) if row["factory_price_t"] else "",
-            "", "", "", row.get("note", ""), "", "", "", "", "", "", "", "", "问单", "华康B", "待核对", merchandiser, actor, "", "", ""]
+            "", "", "", row.get("note", ""), "", "", "", "", "", "", "", "", "问单", "华康B", "", merchandiser, actor, "", "", ""]
         for index in (3, 17, 19):
             if values[index]:
                 values[index] = datetime.strptime(values[index], "%Y/%m/%d")
@@ -412,6 +415,8 @@ def workbook(rows, first, prefix, actor, merchandiser=""):
                 cell.data_type = "s"
         for index in (4, 18, 20):
             s.cell(s.max_row, index).number_format = "yyyy/mm/dd"
+        for index, number_format in NUMBER_FORMATS.items():
+            s.cell(s.max_row, index).number_format = number_format
     b = BytesIO()
     w.save(b)
     return b.getvalue()

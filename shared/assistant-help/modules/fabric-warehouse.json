@@ -192,7 +192,7 @@
       {
         "path": "backend/app/services/warehouse_operations.py",
         "symbol": "SUPPLIER_REPLACEMENT",
-        "sha256": "b532bfa9c90235fb193a35413e6141b322b78f6db6d376936bd16b957f44a808"
+        "sha256": "f2eb20504ffa735eecd1d4f5abb561ca20c94646e7f7e3f8f86680543f4081d1"
       }
     ],
     "knowledge_version": "2026-12-fabric-warehouse",

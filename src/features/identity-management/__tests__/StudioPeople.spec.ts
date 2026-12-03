@@ -54,6 +54,13 @@ function directory() {
     },
   })
 }
+it('displays the stored account verbatim, including its own at sign', async () => {
+  const w = directory()
+  await w.setProps({ people: [{ ...employee, username: 'staff@example.test' }] })
+  expect(w.get('tbody tr td small').text()).toBe('staff@example.test')
+  w.unmount()
+})
+
 it('keeps reading and configuring separate and offers reading to self or read-only viewers', async () => {
   const w = directory()
   await w.get('tbody tr').trigger('click')

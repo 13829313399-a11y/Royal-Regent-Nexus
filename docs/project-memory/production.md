@@ -26,6 +26,12 @@
 
 按本厂订单来源、BOM 执行版本和已发布任务领料。`POST /api/cutting-operations/orders/{line_id}/materials/{action}` 接受 request、receive、void、close、reuse，所属路由、授权和幂等身份见源码。仓库分批实发后裁床签收，工资、月结、委外对账和付款另有锁定与纠错流程。
 
+库存台账默认以物料卡片跨订单按仓库物料、编码、规格、颜色和单位汇总账面余料，分别展示本厂现场、外发在外及合计。原实发按有效签收减退仓、正常耗用及损耗计算余额。从卡片进入所选物料的订单库存明细时保留确切物料和截至业务日期。明细按订单来源行归并、按余料降序每页 20 笔，余额、已签收量和余料比例按同一筛选口径计算。无有效签收显示未签收。单据与原批次按当前筛选和订单单独读取。订单领用汇总按同一日期取最新有效申请、实发、签收及退耗凭据，尚未实发的申请也纳入。汇总保留原任务／执行资源／BOM 和仓库物料版本，按单位分别汇总。可退量按布料仓同一条原实发的退料额度逐笔计算，保留后续盘余依赖限制，并可点开申请、实发批次、分批签收及可退依据。
+
+库存台账和指定物料的订单库存明细在读取失败时保留上次成功结果与北京时间取数时间，另存本次失败条件用于重试。失权或会话切换清除旧结果。成功查询后将已应用筛选及页码写入链接，原实发明细链接携带同一查询条件供返回，未查询条件不写入链接。
+
+独立验收前端通过 `VITE_CUTTING_ACCEPTANCE_STOCK_SAMPLE_CODE` 指定一个专项校验物料编码。仅在配置了验收发布标识的构建中，从默认库存卡片隐藏该样本，按编码查询仍可读取。
+
 P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang-c-cutting-independent-acceptance.md)和后续各期实录。正式切换仍依赖真实订单、岗位和凭单的闭环记录。
 
 [huakang-c-cutting-module-plan.md](../business/huakang-c-cutting-module-plan.md) · [cutting_operations.py](../../backend/app/api/cutting_operations.py) · [test_cutting_materials.py](../../backend/tests/test_cutting_materials.py)
@@ -35,11 +41,25 @@ P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang
 <a id="injection"></a>
 ## 四厂注塑排产入口
 
-华兴、华登、华康 A/B 保留生产部卡片和 `/modules/production/injection-scheduling` 路径，按厂显示「待重新设计」。旧排程 API、曜灵查询与注塑排程专属权限已退役。啤办继续使用 `/api/injection`。
+华兴、华登、华康 A/B 的生产部入口共用 `/modules/production/injection-scheduling`。登录会话和明确厂区由 `/api/injection-planning` 核验。临时设置 `INJECTION_PLANNING_EMPLOYEE_OPERATIONS_ENABLED=true` 后，内部员工可在四厂办理导入、映射确认、日计划修改及发布、成本、原件下载、班次报工和其余注塑动作。记录仍按厂区和实际办理人保存，显式拒绝、业务校验、版本和发布条件继续生效。华兴现场核对模板和两份已核实的华兴原件只适用于华兴。其他厂区用本厂原件核对映射和接管范围。
 
-重建从上述空白入口开始。现行设计基线见 [四厂注塑排产 PRD](../injection-planning/PRD.md)、[数据合同](../injection-planning/DATA_CONTRACT.md)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)、[UI 简报](../injection-planning/UI_BRIEF.md) 与 [阶段验收](../injection-planning/IMPLEMENTATION_PLAN.md)。四厂共用代码、规则引擎与字段结构，按显式厂区隔离数据；华兴为首个真实样本，其余三厂待资料核验。原 Excel 273 行起不自动接管为正式排程；有效啤数、机安24h固定目标、内部交期一般提前20天、后加工一般3天、1%工艺损耗、转模转色1.2倍等用户确认规则在合同内定义。实际参数、特殊工艺及QC门禁需按合同核实。当前仅文档设计，功能、数据、授权及现场验收未实施，不恢复已退役域。
+API 与可选的独立求解 worker 均读取 `.env.production`。在所有相关服务使用同一开关，更新配置后重建容器以生效。关闭员工操作开关后恢复原有华兴试点 `INJECTION_PLANNING_HUAXING_ENABLED` 和具体岗位授权。此时 `INJECTION_PLANNING_EMPLOYEE_READ_ENABLED=true` 可继续向内部员工开放四厂的已发布车间看板与生产历史。两个员工开关默认均关闭。旧排程 API、曜灵查询和专属权限已退役。啤办使用 `/api/injection`。
+
+P1 领域使用版本化主档、私有原件、分组冻结、有效啤期初与源行分摊。确认、冲正、映射批准及原件/成本各有独立权限。0204–0206 继承 0203；启动时不会用 create_all 补齐接管表。资料员选择上海交班截止，核对班次和现场证据。华兴旧 v1 原件第 273 行起为参考。新版按独立签名读取 Sheet1、N 累计及 BB 起的班次。11 月 26 日原件的排机和待排区均须现场确认。其他三厂尚待真实样本。标准机安日目标、现场工艺、日历和质量放行参数须按来源和有效期核实。受管隔离库验证与真实接管签认分别记录。业务、排产及字段口径沿用六份审核合同。[四厂注塑排产 PRD](../injection-planning/PRD.md)、[数据合同](../injection-planning/DATA_CONTRACT.md)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)、[UI 简报](../injection-planning/UI_BRIEF.md)、[阶段验收](../injection-planning/IMPLEMENTATION_PLAN.md)
+
+P2 在同一入口提供日计划、手工草稿与发布、班次和现场、大屏及历史。0207 继承 0206。正式指令为厂区当前发布快照；有效啤实绩、逐笔更正、实时预测独立。日计划按需求汇总一次期初，分列待生产与超啤；业务日白夜班按核准班界，班组另行确认。显式授权的车间屏只读取发布投影。操作用厂区修订、受权本人回执及数据库事务；发布受 H01–H10、已占用实体模和锁定任务保护。机安标准、工艺例外、日历与质量须有本厂生效版本。现场试运行和正式部署另行签认。[日计划 API](../../backend/app/api/injection_daily.py) · [日计划工作台](../../src/features/injection-planning/DailyWorkspace.vue)
+
+P2.6 沿用四厂原路径，使用 `fullPage` 及显式 `factory`，以 `view` 定位岗位页面。日计划默认通栏底表，手工排程按需展开完整双机对照。正式队列与草稿各有明确版本依据，日计划工艺依据、拟定机位与服务端校验分列。用户体验和现场参数分别签认。[岗位视图定义](../../src/features/injection-planning/navigation.ts) · [UI 简报](../injection-planning/UI_BRIEF.md)
 
 已发布的退役版本 `20261116_inj_retire` 以 `20261116_0195` 为父版本，在 `20261121_inj_merge` 与 `20261119_0197` 汇合。升级会删除旧排程表和专属授权，并检查其他业务依赖。部署前须停止相关写入，备份数据库与私有文件，在独立副本验证升级、恢复和其他业务数据。遇到同名迁移以 `20261107_0193` 为父版本的早期草稿时，先核对实际库结构与迁移来源。[退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py) · [退役测试](../../backend/tests/test_injection_retirement.py)
+
+### 注塑 P3 辅助排产
+
+四厂原独立页的 `view=gantt` 连接机台/实体模时间轴、建议与局部试算。时窗按上海时间显示，有效产能按每 24 小时计算。推荐、预览、正式发布共享机模判定和排程校验。已确认的工艺单臂许可、同款组、齐料喷油和颜色等级参与有界的人工调整。已签实绩、现场占用及锁定作业受保护。接受方案持厂修订和签名产生版本化草稿，并沿用 P2 发布；故障假设不登记现场事件。实际入库或交班时间以现场签认为准。[规则和版本边界](../injection-planning/SCHEDULER_CONTRACT.md) · [交互设计](../injection-planning/UI_BRIEF.md)
+
+### 注塑 P4 智能排产
+
+注塑厂区在原全页的 `view=optimizer` 提供增量、急单、故障与显式全局范围的可解释试算。请核对后端开关、0208 作业与 0209 计算快照、同厂权限和现场修订。跨版本影子复演与 P2 受权发布是独立操作。新的机台、色级、工艺和目标参数由本厂确认，其他厂仍需单独验证输入与授权。[智能排产 API](../../backend/app/api/injection_optimizer.py) · [排产合同](../injection-planning/SCHEDULER_CONTRACT.md)
 
 <a id="three-d"></a>
 ## 华康 A 3D 打印
@@ -110,3 +130,7 @@ P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang
 [API 契约](../uv-operations/API_CONTRACT.md) · [阶段验收](../uv-operations/ACCEPTANCE.md) · [uv_operations.py](../../backend/app/api/uv_operations.py) · [test_uv_ops.py](../../backend/tests/test_uv_ops.py)
 
 旧版字段和例外可追溯至[UV 工作区与设备证据](../archive/memory/uv.md)。
+
+### 注塑 P5.0 华兴现场准备
+
+现场就绪入口为独立工作区的 `view=readiness`。现场模板、主档核对、原行追踪和批量核对记录沿用厂区与岗位投影。生产交接以签认的原件、范围、截止及唯一实绩写入方为依据。独立求解使用可选 Compose overlay、数据库队列、会话与工厂资源槽。影子 CLI 仅从显式只读隔离副本生成报告。详细约定见[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)及[界面简报](../injection-planning/UI_BRIEF.md)。

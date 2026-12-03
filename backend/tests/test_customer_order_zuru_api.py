@@ -83,12 +83,40 @@ def test_real_api_respects_scope_and_permission(client, user, route):
     assert response.status_code == 403, response.text
 
 
-def test_real_api_rejects_invalid_source_with_client_error(client):
+def test_real_api_generates_pending_copy_for_readable_duplicate_line_source(client):
     book = po_book()
     book.active['A16'] = 10
+    fields = dict(factory_id='huaxing', received_date='2026-10-29')
+    files = uploads(book)
     response = client.post('/api/customer-orders/zuru/preview-batch',
-        data=dict(factory_id='huaxing', received_date='2026-10-29'), files=uploads(book))
-    assert response.status_code == 400 and '重复' in response.text
+        data=fields, files=files)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview['generation_notice']['mode'] == 'pending'
+    assert preview['generation_notice']['unrecognized_file_count'] == 1
+    assert preview['rows'] == [] and preview['summary']['total'] == 0
+    assert any('重复' in warning for warning in preview['warnings'])
+    response = client.post('/api/customer-orders/zuru/export-batch',
+        data=dict(fields, confirmed='true', preview_fingerprint=preview['preview_fingerprint']), files=files)
+    assert response.status_code == 200, response.text
+    assert response.headers['x-export-audit-id'].startswith('customer-order-export-')
+    output = openpyxl.load_workbook(BytesIO(response.content))
+    original = openpyxl.load_workbook(BytesIO(args(book)['schedule_content']))
+    try:
+        for sheet in original:
+            for row in sheet:
+                for cell in row:
+                    assert output[sheet.title][cell.coordinate].value == cell.value
+        # Generating a reviewable file does not turn duplicate Line identities
+        # into invented positive orders or silently renumber them.
+        assert output['本次识别结果'].max_row == 1
+        notes = '\n'.join(str(cell.value or '') for row in output['生成说明'] for cell in row)
+        assert '重复' in notes and '待核对' in notes
+        raw = '\n'.join(str(cell.value or '') for row in output['待核对原文'] for cell in row)
+        assert '9560-S001' in raw and '9560-S004-MB' in raw
+    finally:
+        output.close()
+        original.close()
 
 
 def test_zuru_ledger_import_is_idempotent_preserves_identity_and_rejects_conflicts(db):

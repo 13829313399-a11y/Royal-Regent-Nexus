@@ -52,6 +52,7 @@ describe('systemApi', () => {
     await api.updateUserStatus('user-1', { status: 'suspended' })
     await api.listRoles()
     await api.listSystemPositions()
+    await api.searchPasswordResetCandidates('reset/1', 'E & C')
 
     expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
       'get /system/notifications',
@@ -69,6 +70,7 @@ describe('systemApi', () => {
       'patch /system/users/user-1/status',
       'get /system/roles',
       'get /system/positions',
+      'get /system/password-reset-requests/reset%2F1/candidates?q=E%20%26%20C',
     ])
     expect(calls[9].data).toEqual({
       system_position_role_id: 'engineer',

@@ -50,7 +50,7 @@
       {
         "path": "backend/app/services/work_center/registry.py",
         "symbol": "def position_queries",
-        "sha256": "792d897a3ebfadc26a879562729a41219d0c04a16cf75bf311524eaa98e58409"
+        "sha256": "206c2c876156cd9ef40a3e9940b286a322b3c4cbef6b76aaeac51bb347e91fd9"
       },
       {
         "path": "src/features/work-center/routes.ts",

@@ -286,12 +286,22 @@ def test_warehouse_return_limit_matches_posting_and_historical_count(custody):
         assert response.status_code == 200, response.text
         return response.json()
 
+    def summary(day):
+        response = p.get(BASE + '/workspace/inventory', params={'factory_id': 'huakang-c', 'view': 'orders', 'day': day})
+        assert response.status_code == 200, response.text
+        return response.json()['data'][0]
+
     historical = limit('2026-10-10')
     assert historical['quantity'] == '0' and '后续盘余' in historical['reason']
+    early = summary('2026-10-10')
+    assert early['remaining_quantity'] == '4' and early['returnable_quantity'] == '0'
+    assert early['requests'][0]['issues'][0]['return_reason'] == historical['reason']
     assert limit('2026-10-11')['quantity'] == '1.5'
+    assert summary('2026-10-11')['returnable_quantity'] == '1.5'
     warehouse_post(p, 'RETURN', original_id=p.issue_id, quantity='1.5', location_id='bin', business_date='2026-10-11')
     exhausted = limit('2026-10-11')
     assert exhausted['quantity'] == '0' and '没有可退' in exhausted['reason']
+    assert summary('2026-10-11')['returnable_quantity'] == '0'
     response = p.get(url, params={'factory_id': 'huakang-c', 'include_cutting_returns': True})
     assert response.status_code == 200, response.text
     issue_row = next(row for row in response.json()['documents'] if row['id'] == p.issue_id)

@@ -12,6 +12,40 @@ export function cuttingQueryDay(value: unknown) {
   const day = scalar(value)
   return /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0,10) === day ? day : undefined
 }
+export function readInventoryOrderView(query?: LocationQuery) {
+  if (!query || query.factory !== CUTTING_FACTORY || query.view !== 'orders') return
+  const material = scalar(query.material)
+  if (query.material !== undefined && !/^[0-9a-f]{64}$/.test(material)) return
+  return { material: material || undefined, day: cuttingQueryDay(query.day) }
+}
+export function cuttingInventoryDestination(view?: 'orders', day?: string, material?: string) {
+  return { path: `${CUTTING_BASE}/materials`, query: { factory: CUTTING_FACTORY, view, day, material } }
+}
+export type StockFilters = { q: string; page: number }
+export type OrderStockFilters = StockFilters & { day: string; execution: string }
+function inventoryPage(value: unknown) {
+  const page = Number(scalar(value))
+  return Number.isInteger(page) && page > 0 && page <= 2147483647 ? page : 1
+}
+function inventoryKeyword(value: unknown) {
+  const keyword = scalar(value)
+  return keyword.length <= 80 ? keyword : ''
+}
+export function readStockFilters(query?: LocationQuery): StockFilters {
+  if (query?.factory !== CUTTING_FACTORY) return { q: '', page: 1 }
+  return { q: inventoryKeyword(query.stock_q), page: inventoryPage(query.stock_page) }
+}
+export function readOrderStockFilters(query: LocationQuery | undefined, day: string): OrderStockFilters {
+  const execution = query?.order_execution
+  return { q: inventoryKeyword(query?.order_q), page: inventoryPage(query?.order_page), day,
+    execution: execution === 'internal' || execution === 'outsourced' ? execution : '' }
+}
+export function stockInventoryLocation(home: StockFilters, material?: string, orders?: OrderStockFilters) {
+  const to = cuttingInventoryDestination(orders ? 'orders' : undefined, orders?.day, material)
+  return { ...to, query: { ...to.query, stock_q: home.q || undefined, stock_page: home.page > 1 ? String(home.page) : undefined,
+    order_q: orders?.q || undefined, order_execution: orders?.execution || undefined,
+    order_page: orders && orders.page > 1 ? String(orders.page) : undefined } }
+}
 export interface TaskFilters { day: string; q: string; execution: string; scope: string }
 export function reportingTaskFilters(query: LocationQuery, defaultDay: string): TaskFilters {
   const keyword = scalar(query.task_q)
@@ -43,13 +77,13 @@ export function cuttingDestination(lineId: string, month: string, workspace: str
   return { path: `${CUTTING_BASE}/${path}`, query: { factory: CUTTING_FACTORY, line_id: lineId, month,
     ...(kind && id ? { focus_kind: kind, focus_id: id } : {}) } }
 }
-export function useCuttingLocation(discard: () => boolean, reload: () => void, presentationOnly?: (path: string) => boolean) {
+export function useCuttingLocation(discard: () => boolean, reload: () => void, presentationOnly?: (path: string) => boolean, reloadKey?: () => unknown) {
   const route = inject(routeLocationKey, undefined)
   const location = computed(() => route ? readCuttingLocation(route.query) : undefined)
   if (route) {
     const path = route.path
     onBeforeRouteUpdate((to, from) => to.fullPath === from.fullPath || presentationOnly?.(to.fullPath) || discard())
-    watch(() => route.fullPath, () => { if (route.path === path) reload() })
+    watch(reloadKey ?? (() => route.fullPath), () => { if (route.path === path) reload() })
   }
   return location
 }

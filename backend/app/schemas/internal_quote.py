@@ -1004,7 +1004,15 @@ class InternalQuoteEngineeringExportRequest(BaseModel):
     electronic_selection: list[str] | None = Field(default=None, max_length=2000)
 
 
+class InternalQuotePaintingSourcePreview(BaseModel):
+    style_row: int | None = Field(default=None, ge=1)
+    revision: int = Field(ge=1)
+    draft_payload: dict[str, Any] | None = None
+
+
 class InternalQuoteImportPreviewOut(BaseModel):
+    painting_options: list[dict[str, Any]] = Field(default_factory=list)
+    painting_style_row: int | None = None
     embedded_images: list[dict[str, Any]] = Field(default_factory=list)
     assignment_rows: list[dict[str, Any]] = Field(default_factory=list)
     assignment_components: list[dict[str, Any]] = Field(default_factory=list)

@@ -175,7 +175,7 @@ def test_real_converted_excel_parser_and_http_import_keep_version_and_audit_cont
         po.active.cell(n, 1, value)
     args = kwargs(template('360'))
     args['po_files'] = [('po.xlsx', workbook_bytes(po))]
-    raw = service.create_unified_customer_preview(**args)
+    raw = api._create_mapped_customer_preview(**args)
     api._finalize_preview(raw, received_date=args['received_date'], current_user=user(['read', 'write'], factory='huakang-a'), factory_id='huakang-a')
     row = raw['rows'][0]
     assert row['product_no'] == '7654002' and row['product_version'] == ''

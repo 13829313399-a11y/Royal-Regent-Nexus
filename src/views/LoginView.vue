@@ -6,7 +6,7 @@ import AuthField from '@/components/auth/AuthField.vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import PasswordRecoveryDialog from '@/components/auth/PasswordRecoveryDialog.vue'
 import CuttingAcceptanceNotice from '@/features/cutting-operations/CuttingAcceptanceNotice.vue'
-import { readRecentAccount, saveRecentAccount, removeRecentAccount, takeRegistrationUsername } from '@/lib/authAccountPreference'
+import { readRecentAccount, saveRecentAccount, removeRecentAccount, takeLoginUsername } from '@/lib/authAccountPreference'
 import { authProblem } from '@/lib/authProblem'
 import { focusFirstError, passwordError, type FieldErrors } from '@/lib/authFormValidation'
 import { applyDefaultLanding, resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
@@ -15,8 +15,8 @@ import { useAuthDeadline } from '@/composables/useAuthDeadline'
 import { usePasswordResetClaim } from '@/composables/usePasswordResetClaim'
 const route = useRoute(), router = useRouter(), authStore = useAuthStore()
 const recentAccount = ref(readRecentAccount())
-const username = ref(takeRegistrationUsername() || recentAccount.value?.username || '')
-const password = ref(''), rememberAccount = ref(Boolean(recentAccount.value))
+const username = ref(takeLoginUsername(route.meta) || recentAccount.value?.username || '')
+const password = ref(''), rememberAccount = ref(Boolean(recentAccount.value && recentAccount.value.username === username.value))
 const passwordInput = ref<InstanceType<typeof AuthPasswordField>>()
 const isSubmitting = ref(false), errorMessage = ref(''), errors = ref<FieldErrors>({})
 const navigationFailed = ref(false), recoveryOpen = ref(false)

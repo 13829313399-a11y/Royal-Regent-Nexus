@@ -173,10 +173,12 @@ def workspace_tasks(db: Db, user: User, day: ps.BusinessDate, factory_id: str = 
 @router.get('/workspace/inventory')
 def workspace_inventory(db: Db, user: User, factory_id: str = '', q: str = Query('', max_length=80),
                         execution: Literal['', 'internal', 'outsourced'] = '', page: int = Query(1, ge=1),
-                        view: Literal['issues', 'orders'] = 'issues'):
+                        view: Literal['issues', 'orders', 'stock', 'order-balances'] = 'issues', day: ps.BusinessDate | None = None,
+                        material: str | None = Query(None, pattern=r'^[0-9a-f]{64}$'),
+                        line_id: str | None = Query(None, min_length=1, max_length=200)):
     c.authorize(user, factory_id)
     orders_ready(db)
-    result = workspace.inventory(db, q, execution, page, view)
+    result = workspace.inventory(db, q, execution, page, view, day=day, material=material, line_id=line_id)
     db.rollback()
     return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
