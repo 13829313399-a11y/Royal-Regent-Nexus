@@ -30,6 +30,8 @@ def test_photo_filename_recognition_uses_contract_without_reading_picture(extens
     ("手工单.jpg", ["4500222793"], ""),
     ("手工单_45002227930.jpg", ["4500222793"], ""),
     ("4500222793-1.jpg", ["4500222793"], "4500222793-1"),
+    ("ABC-102-SIDE.jpg", ["ABC-102-SIDE"], "ABC-102-SIDE"),
+    ("56001_56002-正唛2.jpg", ["56001", "56002"], ""),
     ("手工单_4500222793_4500222794.jpg", ["4500222793", "4500222794"], ""),
 ])
 def test_photo_recognition_keeps_unknown_and_conflicting_names_optional(filename, contracts, expected):

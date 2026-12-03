@@ -215,7 +215,7 @@
       {
         "path": "src/components/CartonQuickAssetLibrary.vue",
         "symbol": "quick-department-library",
-        "sha256": "3cf37f1b4e7f06598590edfde076e77f06ced4e87f5170bd0f485bb27f037ebd"
+        "sha256": "6783854e4d98a6cfe577b129476e2c4807183141b6b732fdc5751bed1ad10f2f"
       },
       {
         "path": "src/components/CartonQuickRowActions.vue",
@@ -225,7 +225,7 @@
       {
         "path": "src/components/CartonQuickUploadDialog.vue",
         "symbol": "async function submit()",
-        "sha256": "e71d4d3e064aedc4ccf18f3adf1603309c7a6424193f5601f8e9b0536e082392"
+        "sha256": "08cce05a92ce24dfc9395ae988367d391dec88c542cb3e27efb08eab8ac50855"
       },
       {
         "path": "backend/app/services/carton_business_changes.py",
@@ -265,7 +265,7 @@
       {
         "path": "src/features/carton-procurement/quickUploadQueue.ts",
         "symbol": "saveUploadQueue",
-        "sha256": "42114e1297484cbb4c38ff8efc336e61c7bf8f2f8caff8681bf075b40f304e99"
+        "sha256": "19aa8c9b8642dc72ed5069c89b5d779a68343f57ed47c091b6a2f3c4f8d33c98"
       },
       {
         "path": "backend/app/services/customer_order_casdon.py",

@@ -25,14 +25,17 @@ def _period(value):
         raise HTTPException(422, "原送货或验收日期缺失、无效，无法核实已确认月份；请先核实原凭证")
 
 
-def ensure_evidence_open(db, factory, supplier, *dates):
+def ensure_evidence_open(db, factory, supplier, *dates, blocked_periods=None):
     from app.services.carton_supplier_settlement import ensure_open
 
     if not dates:
         raise HTTPException(422, "缺少原送货或验收日期，无法核实已确认月份")
     for period in sorted({_period(value) for value in dates}):
         try:
-            ensure_open(db, factory, supplier, period)
+            if blocked_periods is None:
+                ensure_open(db, factory, supplier, period)
+            elif period in blocked_periods:
+                raise HTTPException(409)
         except HTTPException as error:
             if error.status_code != 409:
                 raise

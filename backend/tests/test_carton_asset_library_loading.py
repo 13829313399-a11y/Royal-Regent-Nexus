@@ -170,3 +170,33 @@ def test_schedule_source_still_resolves_its_explicit_purchase(monkeypatch):
         result = next(x for x in ok(client.get(BASE, params={**F, 'owner_department': 'supplier'}))['items'] if x['id'] == asset['id'])
         assert {x['id'] for x in result['targets']} == {order['id']}
         assert unrelated['id'] not in {x['id'] for x in result['targets']}
+
+
+def test_text_library_reads_audit_permissions_and_content_in_batches(monkeypatch):
+    from sqlalchemy import event
+    with make_client(monkeypatch) as client:
+        from app.db import engine
+        login_as(client, 'admin')
+        enable(monkeypatch)
+        def read():
+            statements = []
+            def count(conn, cursor, sql, parameters, context, many):
+                if sql.lstrip().upper().startswith('SELECT'):
+                    statements.append(sql)
+            event.listen(engine, 'before_cursor_execute', count)
+            try:
+                items = ok(client.get(BASE, params=F))['items']
+            finally:
+                event.remove(engine, 'before_cursor_execute', count)
+            return {item['id']: item['text'] for item in items}, len(statements)
+        first = ok(upload(client, text='first source', association='NONE'))
+        originals, initial_count = read()
+        assert originals == {first['id']: 'first source'}
+        expected = dict(originals)
+        for i in range(8):
+            text = f'material note {i}'
+            source = ok(upload(client, text=text, association='NONE'))
+            expected[source['id']] = text
+        expanded, expanded_count = read()
+        assert expanded == expected
+        assert expanded_count == initial_count

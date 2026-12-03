@@ -2,6 +2,7 @@
 import json
 from fastapi import HTTPException
 from sqlalchemy import select
+from app.services.carton_asset_read_inputs import asset_inputs
 from app.models.carton_procurement import CartonAuditEvent
 
 EVENT = 'CARTON_ASSET_SHARED_FACTORIES'
@@ -11,11 +12,15 @@ def factories(db, asset):
     from app.services import carton_asset_supplier_collaboration as collaboration
     if collaboration.internal(asset):
         return collaboration.shared_factories(db,asset)
-    event = db.scalar(select(CartonAuditEvent).where(
-        CartonAuditEvent.entity_type == 'carton_mark_asset',
-        CartonAuditEvent.entity_id == asset.id,
-        CartonAuditEvent.factory_id == asset.factory_id,
-        CartonAuditEvent.event_type == EVENT).order_by(CartonAuditEvent.sequence.desc()).limit(1))
+    projected = asset_inputs(db, asset)
+    if projected is not None:
+        events = projected["events"][EVENT]
+        event = events[-1] if events else None
+    else:
+        event = db.scalar(select(CartonAuditEvent).where(
+            CartonAuditEvent.entity_type == 'carton_mark_asset', CartonAuditEvent.entity_id == asset.id,
+            CartonAuditEvent.factory_id == asset.factory_id, CartonAuditEvent.event_type == EVENT)
+            .order_by(CartonAuditEvent.sequence.desc()).limit(1))
     if event:return json.loads(event.detail_json).get('factory_ids', [])
     # Preserve existing supplier-to-order sharing. New uploads always record an
     # explicit empty list, which must never fall back to an order association.

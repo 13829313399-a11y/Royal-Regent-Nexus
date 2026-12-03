@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
-import { canQuickAsset, suggestedContract, targetLabel, targetOrderTime, uploadDepartments, viewerKey } from '../quickAssets'
+import { canQuickAsset, filenameContractMatches, suggestedContract, targetLabel, targetOrderTime, uploadDepartments, viewerKey } from '../quickAssets'
 import { quickTarget } from '@/components/__tests__/cartonQuickAssetFixtures'
 import { quickSession, supplierQuickSession } from '@/components/__tests__/cartonQuickAssetFixtures'
 
@@ -42,6 +42,12 @@ describe('quick asset departmental affordances', () => {
     const auth = useAuthStore(), session = quickSession()
     session.grants[0]!.permissions = []; session.effective_access = []; auth.applySession(session)
     expect(uploadDepartments(auth, 'huaxing', 'sales')).toEqual([])
+  })
+  it('matches whole known contracts even when a print label or a second contract is present', () => {
+    const known = ['56001', '56002', 'ABC-102-SIDE']
+    expect(filenameContractMatches('56001_56002-正唛2.png', known)).toEqual(['56001', '56002'])
+    expect(filenameContractMatches('560012_56002.png', known)).toEqual(['56002'])
+    expect(filenameContractMatches('ABC-102-SIDE.pdf', known)).toEqual(['ABC-102-SIDE'])
   })
   it.each([
     ['4500222793_正唛2.jpg', true, '4500222793'], ['QUICK-1234.pdf', true, 'QUICK-1234'],

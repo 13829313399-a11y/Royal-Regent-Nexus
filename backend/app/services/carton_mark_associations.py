@@ -99,7 +99,7 @@ def record_request(db, user, asset, identifier, saved, result):
     db.flush()
 
 
-def projection(db, asset, regular, audience):
+def projection(db, asset, regular, audience, *, special_orders=None):
     from app.services import carton_supplier_portal as portal, carton_special_requests as special
     from app.models.carton_special_requests import SpecialRequest, SpecialVersion
     result = []
@@ -116,9 +116,12 @@ def projection(db, asset, regular, audience):
         key = (link['order_id'], link.get('line_id', ''))
         if key in seen: continue
         seen.add(key)
-        row = db.get(SpecialRequest, link['order_id'])
-        if not row or row.factory_id != asset.factory_id or row.status == 'CANCELLED' or db.scalar(select(SpecialVersion.id).where(
-                SpecialVersion.request_id == row.id, SpecialVersion.action == 'DELETED').limit(1)): continue
+        row = special_orders.get(link['order_id']) if special_orders is not None else db.get(SpecialRequest, link['order_id'])
+        if not row or row.factory_id != asset.factory_id or row.status == 'CANCELLED':
+            continue
+        if special_orders is None and db.scalar(select(SpecialVersion.id).where(
+                SpecialVersion.request_id == row.id, SpecialVersion.action == 'DELETED').limit(1)):
+            continue
         result.append(dict(order_kind='SAMPLE' if row.kind == 'SAMPLE' else 'MISC', order_id=row.id,
             order_no=row.request_no, contract_no='', customer_name=row.customer_name, item_no='',
             expected_revision=row.revision, issue_id=row.current_version_id, line_id=link.get('line_id', '')))

@@ -41,46 +41,62 @@ def can_read_others(user, factory):
     return allowed(user, factory, "order_write") or can_receive(user, factory)
 
 
-def customer_access(db, user, row):
+def customer_access(db, user, row, *, assignees=None):
     if row.customer_code:
-        ensure_customer_operation(db, user, row.factory_id, row.customer_code)
+        ensure_customer_operation(db, user, row.factory_id, row.customer_code, assignees=assignees)
 
 
-def ensure_customer_operation(db, user, factory, customer_code):
+def _detail_customer_access(db, user, row, inputs):
+    if inputs is None:
+        customer_access(db, user, row)
+    else:
+        customer_access(db, user, row, assignees=inputs["assignees"])
+
+
+def ensure_customer_operation(db, user, factory, customer_code, *, assignees=None):
     """Current customer responsibility, with canonical denies in this new domain."""
     if allowed(user, factory, "order_adjust"):
         return
     from app.models.carton_customer_assignment import CartonCustomerAssignment as Assignment
-    assignees = set(db.scalars(select(Assignment.user_id).join(CartonCustomer,
-        CartonCustomer.id == Assignment.customer_id).where(Assignment.factory_id == factory,
-            CartonCustomer.factory_id == factory, CartonCustomer.customer_code == customer_code.strip().upper())))
+    from app.services.carton_asset_read_inputs import customer_assignees
+    if assignees is None:
+        assignees = customer_assignees(db, factory, customer_code)
+    if assignees is None:
+        assignees = set(db.scalars(select(Assignment.user_id).join(CartonCustomer,
+            CartonCustomer.id == Assignment.customer_id).where(Assignment.factory_id == factory,
+                CartonCustomer.factory_id == factory, CartonCustomer.customer_code == customer_code.strip().upper())))
     if assignees and user.id not in assignees:
         raise HTTPException(403, "该客户由其他人员负责，请联系客户负责人发送或确认需求")
 
 
-def supplier(db, user, factory, permission="carton_supplier:read"):
+def require_supplier_permission(user, factory, permission="carton_supplier:read"):
     core.require_carton_factory(factory)
     if not portal.supplier_permission(user, permission, factory):
         raise HTTPException(403, "没有本厂供应商协同权限")
+
+
+def supplier(db, user, factory, permission="carton_supplier:read"):
+    require_supplier_permission(user, factory, permission)
     return portal.fixed_supplier(db, factory)
 
 
-def access(db, user, factory, identifier=None, *, external=False, receiving=False):
+def access(db, user, factory, identifier=None, *, external=False, receiving=False, inputs=None):
     core.require_carton_factory(factory)
     if external:
-        vendor = supplier(db, user, factory)
+        require_supplier_permission(user, factory)
+        vendor = inputs["authorized_vendor"] if inputs is not None else portal.fixed_supplier(db, factory).id
     elif not (can_submit(user, factory) or can_receive(user, factory) or allowed(user, factory, "read")):
         raise HTTPException(403, "没有本厂纸品需求权限")
-    row = db.get(SpecialRequest, identifier) if identifier else None
+    row = inputs["row"] if inputs is not None else (db.get(SpecialRequest, identifier) if identifier else None)
     if identifier:
-        if row is None or row.factory_id != factory or (external and (row.supplier_id != vendor.id or row.status == "SUBMITTED" or not is_published(db, row))):
+        if row is None or row.id != identifier or row.factory_id != factory or (external and (row.supplier_id != vendor or row.status == "SUBMITTED" or not is_published(db, row, inputs=inputs))):
             raise HTTPException(404, "未找到此厂区纸品需求")
         if not external:
             if not can_read_others(user, factory) and (row.created_by != user.id or row.status != "SUBMITTED"):
                 raise HTTPException(403, "只可查看自己提交的纸品需求")
             from app.services.carton_customer_assignment import can_receive_all_customers
             if not (receiving and can_receive_all_customers(user, factory)):
-                customer_access(db, user, row)
+                _detail_customer_access(db, user, row, inputs)
     return row
 
 
@@ -209,17 +225,23 @@ def finish(db, user, payload, row, action, digest, *, external=False, commit=Tru
 def state_counts(db, row):
     shipped = list(db.scalars(select(SpecialShipmentLine).join(SpecialShipment,
         SpecialShipment.id == SpecialShipmentLine.shipment_id).where(SpecialShipment.request_id == row.id)))
-    received, consumed, receipt_rows = {}, {}, {}
-    for link, paper, receipt in db.execute(select(SpecialReceiptLink, CartonReceiptLine, CartonReceipt)
+    receipt_links = db.execute(select(SpecialReceiptLink, CartonReceiptLine, CartonReceipt)
         .join(CartonReceiptLine, CartonReceiptLine.id == SpecialReceiptLink.receipt_line_id)
         .join(CartonReceipt, CartonReceipt.id == CartonReceiptLine.receipt_id)
-        .where(SpecialReceiptLink.shipment_line_id.in_([line.id for line in shipped]))).all() if shipped else []:
+        .where(SpecialReceiptLink.shipment_line_id.in_([line.id for line in shipped]))).all() if shipped else []
+    from app.services.carton_special_receiving import closed_quantities
+    closed = closed_quantities(db, row.factory_id, [paper.shipment_id for paper in shipped])
+    return count_evidence(shipped, receipt_links, closed)
+
+
+def count_evidence(shipped, receipt_links, closed):
+    received, consumed, receipt_rows = {}, {}, {}
+    for link, paper, receipt in receipt_links:
         receipt_rows[receipt.id] = receipt
         if receipt.status == "POSTED":
             received[link.shipment_line_id] = received.get(link.shipment_line_id, Decimal(0)) + paper.effective_quantity
             consumed[link.shipment_line_id] = consumed.get(link.shipment_line_id, Decimal(0)) + paper.received_quantity
-    from app.services.carton_special_receiving import closed_quantities
-    for key, value in closed_quantities(db, row.factory_id, [paper.shipment_id for paper in shipped]).items():
+    for key, value in closed.items():
         consumed[key] = consumed.get(key, Decimal(0)) + value
     by_request = {}
     for paper in shipped:
@@ -232,8 +254,12 @@ def deleted_predicate():
         SpecialVersion.factory_id == SpecialRequest.factory_id, SpecialVersion.action == "DELETED").exists()
 
 
-def is_published(db, row):
-    return row.origin == "SUPPLIER_EXTRA" or row.kind == "SUPPLIER_GIFT" or bool(db.scalar(select(SpecialVersion.id).where(
+def is_published(db, row, *, inputs=None):
+    if row.origin == "SUPPLIER_EXTRA" or row.kind == "SUPPLIER_GIFT":
+        return True
+    if inputs is not None:
+        return any(version.action == "SEND" for version in inputs["versions"])
+    return bool(db.scalar(select(SpecialVersion.id).where(
         SpecialVersion.factory_id == row.factory_id, SpecialVersion.request_id == row.id,
         SpecialVersion.action == "SEND").limit(1)))
 
@@ -251,13 +277,15 @@ def deletion_allowed(db, user, row):
         and not db.scalar(select(SpecialAttachment.id).where(SpecialAttachment.request_id == row.id).limit(1))
 
 
-def can_continue(db, row, *, return_stock=False):
+def can_continue(db, row, *, return_stock=False, inputs=None):
     from app.models.carton_legacy_guards import ACTIVE
     from app.models.carton_special_requests import SpecialContinuation
 
     states = (*ACTIVE, "COMPLETED") if return_stock else ACTIVE
     if row.status not in states:
         return False
+    if inputs is not None:
+        return inputs["member"]
     membership = db.get(SpecialContinuation, row.id)
     return membership is not None and membership.factory_id == row.factory_id
 
@@ -267,11 +295,11 @@ def require_continuation(db, row, *, return_stock=False):
         raise HTTPException(409, "该历史纸品单据已完结或取消，只可查阅原记录")
 
 
-def flags(db, user, row, external, *, receiving=False):
+def flags(db, user, row, external, *, receiving=False, inputs=None):
     resources = True
     if receiving and not external:
         try:
-            customer_access(db, user, row)
+            _detail_customer_access(db, user, row, inputs)
         except HTTPException as exc:
             if exc.status_code != 403:
                 raise
@@ -282,12 +310,13 @@ def flags(db, user, row, external, *, receiving=False):
 
     from app.models.carton_legacy_guards import RECEIVABLE
 
-    active = can_continue(db, row)
+    active = can_continue(db, row, inputs=inputs)
     manager = not external and resources and allowed(user, row.factory_id, "order_write")
     vendor = external and active
     if vendor and row.status in RECEIVABLE and portal.supplier_permission(user, "carton_supplier:edit", row.factory_id):
         from app.services.carton_supplier_changes import special_confirmation
-        result["can_ship"] = special_confirmation(db, row)["status"] in {"ACCEPTED", "SUPPLIER_ORIGIN"}
+        confirmation = inputs["confirmation"] if inputs is not None else special_confirmation(db, row)
+        result["can_ship"] = confirmation["status"] in {"ACCEPTED", "SUPPLIER_ORIGIN"}
     result.update(
         can_send=manager and active and row.status == "SUBMITTED" and row.origin == "INTERNAL",
         can_approve=manager and active and row.status == "QUOTED",
@@ -295,7 +324,7 @@ def flags(db, user, row, external, *, receiving=False):
         and portal.supplier_permission(user, "carton_supplier:approve", row.factory_id),
         can_receive=not external and active and row.status in RECEIVABLE and can_receive(user, row.factory_id),
         can_return_stock=manager and row.status in {"PARTIALLY_RECEIVED", "COMPLETED"}
-        and allowed(user, row.factory_id, "inventory_write") and can_continue(db, row, return_stock=True)
+        and allowed(user, row.factory_id, "inventory_write") and can_continue(db, row, return_stock=True, inputs=inputs)
         and row.origin in {"INTERNAL", "REPLENISHMENT"},
     )
     return result
@@ -318,39 +347,46 @@ def delete_request(db, user, identifier, payload, *, commit=True):
     return finish(db, user, payload, row, "DELETED", digest, response_extra={"deleted": True}, commit=commit)
 
 
-def detail(db, user, factory, identifier, *, external=False, mark_assets_by_order=None, receiving=False):
-    row = access(db, user, factory, identifier, external=external, receiving=receiving)
+def detail(db, user, factory, identifier, *, external=False, mark_assets_by_order=None, receiving=False, inputs=None):
+    row = access(db, user, factory, identifier, external=external, receiving=receiving, inputs=inputs)
     from app.services.carton_replenishment_receipts import receipt_links
-    receipt_price_links = receipt_links(db, factory) if external else {}
-    shipped, received, consumed, received_by_request, receipt_rows = state_counts(db, row)
+    receipt_price_links = inputs["price_links"] if inputs is not None else (receipt_links(db, factory) if external else {})
+    counts = inputs["counts"] if inputs is not None else state_counts(db, row)
+    shipped, received, consumed, received_by_request, receipt_rows = counts
     response = {key: getattr(row, key) for key in ("id", "factory_id", "request_no", "kind", "title", "requester_name",
         "customer_code", "customer_name", "workshop_id", "purpose", "required_date", "status", "revision", "current_version_id",
         "quote_version_id", "pricing_kind", "promised_date", "created_by", "created_at", "updated_at", "origin")}
-    response["deleted"] = bool(db.scalar(select(SpecialVersion.id).where(SpecialVersion.request_id == row.id, SpecialVersion.action == "DELETED").limit(1)))
+    response["deleted"] = inputs["deleted"] if inputs is not None else bool(db.scalar(select(SpecialVersion.id).where(SpecialVersion.request_id == row.id, SpecialVersion.action == "DELETED").limit(1)))
     from app.services.carton_supplier_changes import special_confirmation
-    response["supplier_confirmation"] = special_confirmation(db, row)
+    response["supplier_confirmation"] = inputs["confirmation"] if inputs is not None else special_confirmation(db, row)
     from app.services.carton_special_stock import replacement_out
-    response["replacement"] = replacement_out(db, row, user=user, external=external)
+    response["replacement"] = replacement_out(db, row, user=user, external=external, inputs=inputs["stock"] if inputs is not None else None)
     response["lines"] = [line_out(line) | {"received_quantity": str(received_by_request.get(line.id, Decimal(0))),
         "remaining_quantity": str(max(Decimal(0), line.quantity - received_by_request.get(line.id, Decimal(0)))),
         "remaining_to_ship": str(max(Decimal(0), line.quantity - received_by_request.get(line.id, Decimal(0)) -
-            sum((paper.quantity - consumed.get(paper.id, Decimal(0)) for paper in shipped if paper.request_line_id == line.id), Decimal(0))))} for line in lines(db, row)]
-    response["attachments"] = [{key: getattr(file, key) for key in ("id", "role", "filename", "media_type", "sha256", "size", "version", "created_by", "created_at", "line_id")} for file in attachments(db, row)]
+            sum((paper.quantity - consumed.get(paper.id, Decimal(0)) for paper in shipped if paper.request_line_id == line.id), Decimal(0))))} for line in (inputs["lines"] if inputs is not None else lines(db, row))]
+    response["attachments"] = [{key: getattr(file, key) for key in ("id", "role", "filename", "media_type", "sha256", "size", "version", "created_by", "created_at", "line_id")} for file in (inputs["attachments"] if inputs is not None else attachments(db, row))]
     from app.services.carton_special_marks import associated_files
     if mark_assets_by_order is None: mark_assets_by_order = associated_files(db, user, factory, external=external, request_ids={row.id})
     response['mark_assets'] = mark_assets_by_order.get(row.id, [])
+    message_rows = inputs["messages"] if inputs is not None else db.scalars(select(SpecialMessage)
+        .where(SpecialMessage.request_id == row.id).order_by(SpecialMessage.created_at, SpecialMessage.id))
+    versions = inputs["versions"] if inputs is not None else db.scalars(select(SpecialVersion)
+        .where(SpecialVersion.request_id == row.id).order_by(SpecialVersion.revision))
     response["messages"] = [{key: getattr(message, key) for key in ("id", "body", "actor_id", "actor_name", "audience", "created_at")}
-        for message in db.scalars(select(SpecialMessage).where(SpecialMessage.request_id == row.id).order_by(SpecialMessage.created_at, SpecialMessage.id))]
+        for message in message_rows]
     response["history"] = [{key: getattr(event, key) for key in ("id", "revision", "action", "actor_id", "actor_name", "created_at")} |
-        {"snapshot": json.loads(event.snapshot_json)} for event in db.scalars(select(SpecialVersion).where(SpecialVersion.request_id == row.id).order_by(SpecialVersion.revision))]
+        {"snapshot": json.loads(event.snapshot_json)} for event in versions]
     from app.services.carton_special_receiving import closed_quantities, closures
-    closed = closed_quantities(db, factory, [paper.shipment_id for paper in shipped])
+    closed = inputs["closed"] if inputs is not None else closed_quantities(db, factory, [paper.shipment_id for paper in shipped])
     response["shipments"] = []
     from app.services.carton_source_links import delivery_ids
-    delivery_groups = delivery_ids(db, factory) if shipped and not external else {}
-    for shipment in db.scalars(select(SpecialShipment).where(SpecialShipment.request_id == row.id).order_by(SpecialShipment.created_at)):
+    delivery_groups = inputs["groups"] if inputs is not None else (delivery_ids(db, factory) if shipped and not external else {})
+    shipments = inputs["shipments"] if inputs is not None else db.scalars(select(SpecialShipment)
+        .where(SpecialShipment.request_id == row.id).order_by(SpecialShipment.created_at))
+    for shipment in shipments:
         papers = [paper for paper in shipped if paper.shipment_id == shipment.id]
-        linked_ids = set(db.scalars(select(CartonReceiptLine.receipt_id).join(SpecialReceiptLink,
+        linked_ids = inputs["receipt_ids"][shipment.id] if inputs is not None else set(db.scalars(select(CartonReceiptLine.receipt_id).join(SpecialReceiptLink,
             SpecialReceiptLink.receipt_line_id == CartonReceiptLine.id).where(SpecialReceiptLink.shipment_line_id.in_([paper.id for paper in papers]))))
         response["shipments"].append({key: getattr(shipment, key) for key in ("id", "version_id", "delivery_note_no", "delivery_date", "created_at")} |
             {"delivery_group_id": delivery_groups.get(shipment.id, "SPECIAL:" + shipment.id),
@@ -361,11 +397,11 @@ def detail(db, user, factory, identifier, *, external=False, mark_assets_by_orde
                 "effective_received_quantity": str(received.get(paper.id, Decimal(0))),
                 "received_quantity": str(received.get(paper.id, Decimal(0))),
                 "remaining_quantity": str(max(Decimal(0), paper.quantity - consumed.get(paper.id, Decimal(0))))} for paper in papers],
-             "closures": [dict(detail, created_at=event.created_at) for event, detail in closures(db, factory, [shipment.id])],
+             "closures": [dict(detail, created_at=event.created_at) for event, detail in (inputs["closures"][shipment.id] if inputs is not None else closures(db, factory, [shipment.id]))],
              "receipts": [{key: getattr(receipt_rows[rid], key) for key in ("id", "receipt_no", "status", "revision", "acceptance_date")} |
-                {"lines": [receipt_line_out(paper, external=external, replacement_link=receipt_price_links.get(paper.id)) for paper in core._receipt_lines(db, rid)]} for rid in sorted(linked_ids)]})
-    response["continuation"] = can_continue(db, row)
-    response["permissions"] = flags(db, user, row, external, receiving=receiving)
+                {"lines": [receipt_line_out(paper, external=external, replacement_link=receipt_price_links.get(paper.id)) for paper in (inputs["receipt_lines"][rid] if inputs is not None else core._receipt_lines(db, rid))]} for rid in sorted(linked_ids)]})
+    response["continuation"] = can_continue(db, row, inputs=inputs)
+    response["permissions"] = flags(db, user, row, external, receiving=receiving, inputs=inputs)
     if response["permissions"]["can_ship"]:
         response["permissions"]["can_ship"] = any(Decimal(line["remaining_to_ship"]) > 0 for line in response["lines"])
     if not response["permissions"]["can_view_order_resources"]:
