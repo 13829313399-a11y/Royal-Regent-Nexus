@@ -43,6 +43,35 @@ async function fill() {
   await body().get('[aria-label="物料1明细1缸号"]').setValue('0001')
 }
 describe('carton-style fabric selection and batch receiving', () => {
+  it('keeps all splits through a conflict and a failed refresh until every source has been reviewed', async () => {
+    await openDialog(); await fill()
+    await body().get('[aria-label="物料1明细1卷号"]').setValue('B-002')
+    await body().get('[aria-label="批量收料备注"]').setValue('同纸单两项')
+    api.receiveBatch.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail: '采购来源已变化' } } })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(wrapper!.emitted('stale')).toBeUndefined()
+    expect(wrapper!.emitted('conflict')).toHaveLength(1)
+    expect(body().get('[role="dialog"]').text()).toContain('采购来源已变化')
+    sourceApi.detail.mockRejectedValueOnce(new Error('刷新暂时失败'))
+    await button('刷新最新来源').trigger('click'); await flushPromises()
+    expect(body().get('button[type="submit"]').attributes('disabled')).toBeDefined()
+    sourceApi.detail.mockImplementation(async id => ({
+      ...(id === 'L1' ? source(id) : source(id, '个', 'ACCESSORY')), revision: 4, receipt_count: id === 'L1' ? 1 : 2,
+    }))
+    await button('刷新最新来源').trigger('click'); await flushPromises()
+    expect(api.receiveBatch).toHaveBeenCalledOnce()
+    const original = api.receiveBatch.mock.calls[0]![0]
+    expect(original.items[0].batches[0].roll_no).toBe('B-002')
+    api.receiveBatch.mockResolvedValueOnce({ receipts: [] })
+    await body().get('form').trigger('submit'); await flushPromises()
+    const retried = api.receiveBatch.mock.calls[1]![0]
+    expect(retried).toEqual({ ...original, request_id: expect.any(String), items: [
+      { ...original.items[0], expected_source_revision: 4, expected_receipt_count: 1 },
+      { ...original.items[1], expected_source_revision: 4, expected_receipt_count: 2 },
+    ] })
+    expect(retried.request_id).not.toBe(original.request_id)
+    expect(wrapper!.emitted('saved')).toHaveLength(1)
+  })
   it('shows each purchase customer and leaves ownership to the backend', async () => {
     const first = source('L1'), second = source('L2', '个', 'ACCESSORY')
     first.facts.customer_name = '甲客户'; second.facts.customer_name = '乙客户'

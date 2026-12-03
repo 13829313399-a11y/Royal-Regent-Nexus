@@ -295,7 +295,7 @@ describe('fabric actual receiving', () => {
     expect(body().get('fieldset').attributes('disabled')).toBeDefined()
     expect(button('重试本次入库').exists()).toBe(true)
   })
-  it('guards losing filled rows, permits correcting rejected input and closes a stale source', async () => {
+  it('guards losing filled rows, permits correcting rejected input and reloads a changed source without losing the paper receipt', async () => {
     await open(); await fill()
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     await button('返回待收料').trigger('click')
@@ -303,9 +303,30 @@ describe('fabric actual receiving', () => {
     api.receive.mockRejectedValueOnce({ response: { status: 422, data: { detail: '请输入差异原因' } }, isAxiosError: true })
     await button('保存并入库').trigger('click'); await flushPromises()
     expect(body().get('fieldset').attributes('disabled')).toBeUndefined()
+    await body().get('[aria-label="第1项卷号"]').setValue('R-009')
+    await body().get('[aria-label="收料备注"]').setValue('纸单短少半码')
     api.receive.mockRejectedValueOnce({ response: { status: 409, data: { detail: '来源已变化' } }, isAxiosError: true })
     await button('保存并入库').trigger('click'); await flushPromises()
-    expect(wrapper!.emitted('stale')?.[0]?.[0]).toContain('来源已变化')
+    expect(wrapper!.emitted('conflict')).toHaveLength(1)
+    expect(wrapper!.emitted('stale')).toBeUndefined()
+    expect(body().get('[role="dialog"]').text()).toContain('来源已变化')
+    expect(button('保存并入库').attributes('disabled')).toBeDefined()
+    const original = api.receive.mock.calls[1]![1]
+    sourceApi.detail.mockResolvedValueOnce({ ...source, revision: 4, receipt_count: 1,
+      available_locations: source.available_locations!.filter(bin => bin.id !== 'A01') })
+    await button('刷新最新来源').trigger('click'); await flushPromises()
+    expect(body().get<HTMLInputElement>('[aria-label="第1项仓位"]').element.value).toBe('一仓／A01')
+    expect(body().text()).toContain('原仓位「一仓／A01」已不可用')
+    expect(button('保存并入库').attributes('disabled')).toBeDefined()
+    expect(api.receive).toHaveBeenCalledTimes(2)
+    await body().get('[aria-label="第1项仓位"]').setValue('一仓／A02')
+    api.receive.mockResolvedValueOnce({ id: 'rechecked' })
+    await button('保存并入库').trigger('click'); await flushPromises()
+    const retried = api.receive.mock.calls[2]![1]
+    expect(retried).toMatchObject({ delivery_reference: 'DN-001', note: '纸单短少半码', expected_source_revision: 4,
+      expected_receipt_count: 1, batches: [expect.objectContaining({ location_id: 'A02', dye_lot: '0001', roll_no: 'R-009', counted_quantity: '0.1' })] })
+    expect(retried.request_id).not.toBe(original.request_id)
+    expect(wrapper!.emitted('saved')).toHaveLength(1)
   })
   it('opens receiving from a freshly read source, refreshes the list after posting, and respects read-only accounts', async () => {
     wrapper = mount(Workspace, { props: { mode: 'pending' }, attachTo: document.body, global: { plugins: [await router(), createPinia()] } }); await flushPromises()

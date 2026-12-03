@@ -55,7 +55,7 @@
       {
         "path": "src/features/warehouse-operations/navigation.ts",
         "symbol": "WAREHOUSE_FACTORY",
-        "sha256": "892586cbc13638d945d4d353f969bf3866d81f4c2618e70ad1b107856a4ea564"
+        "sha256": "0a45f313b9fc59777ce174ca89bffff2e5847dc932a9c6c5ab5da269a59e46f8"
       }
     ],
     "knowledge_version": "2026-11-04-material-trial",

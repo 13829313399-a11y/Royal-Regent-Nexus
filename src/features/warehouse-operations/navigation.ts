@@ -1,5 +1,14 @@
 export const WAREHOUSE_FACTORY = 'huakang-c'
 export const WAREHOUSE_HOME = '/modules/pmc-warehouse'
+export const fabricWarehouseRouteNames: Record<string, string> = {
+  overview: 'fabric-warehouse-overview',
+  receipts: 'fabric-warehouse-receipts',
+  inventory: 'fabric-warehouse-inventory',
+  exceptions: 'fabric-warehouse-exceptions',
+  closing: 'fabric-warehouse-closing',
+  master: 'fabric-warehouse-master',
+  activity: 'fabric-warehouse-activity',
+}
 export const FABRIC_RECORD_KIND_BY_VIEW: Record<string, string> = { issues: 'ISSUE', transfers: 'TRANSFER', returns: 'RETURN' }
 export const isWarehouseFactory = (value: unknown) => value === WAREHOUSE_FACTORY
 
@@ -62,7 +71,7 @@ export const WAREHOUSES: WarehouseWorkspace[] = [
     id: 'fabric-warehouse', title: '布料仓', summary: '布料与辅料的收货、领用、批次库存和月结。',
     sections: [
       section('overview', '工作看板', '集中查看待收、待发、缺料和待处理事项。', [
-        view('pending', '仓库待办', '采购到货、领料需求与异常处理将在这里集中展示。', '事项｜来源单据｜往来单位｜要求日期｜办理状态'),
+        view('pending', '仓库待办', '查看待追采购明细、待入库送货单和待发领料申请，进入对应业务办理。', '事项｜来源单据｜往来单位｜要求日期｜办理状态'),
       ]),
       section('receipts', '收料入库', '接收采购提供的订单资料、核对待收物料，再登记实际入库。', [
         view('import-review', '订单导入', '导入采购跟踪表，核对后保存采购来源；已回料只作历史参考，实际入库另行登记。', '导入批次｜文件名｜工作表 / 行号｜采购订单｜来源明细｜物料｜数量｜单位｜重复检查｜校验问题｜核对状态', '导入采购订单'),

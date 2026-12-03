@@ -5,6 +5,8 @@ over immutable original fabric receipts; transfer/return lots retain their linea
 """
 import copy
 import json
+from bisect import insort
+from collections import defaultdict
 from contextlib import contextmanager
 from decimal import Decimal
 from uuid import uuid4, uuid5
@@ -249,7 +251,44 @@ def validate_current_master(db, warehouse, body, stock, entries):
                 raise HTTPException(422, '所选物料或单位已停用，请核对基础资料')
 
 
-def apply_entry(stock, entries, entry, warehouse):
+SOURCE_KINDS = {'RECEIPT', 'REQUEST', 'TASK', 'SEMI_RELEASE'}
+
+
+def source_key(entry):
+    data = entry['data']
+    return entry['kind'], data.get('source_system', ''), data.get('source_no', ''), data.get('source_line', '')
+
+
+class SourceIndex:
+    """Source identity at this point in this warehouse's replay, including corrected vouchers."""
+    def __init__(self, rows=()):
+        self.active = defaultdict(set)
+        self.history = defaultdict(list)
+        for row in rows:
+            if row['kind'] in SOURCE_KINDS:
+                self.add(row)
+
+    def add(self, row):
+        key = source_key(row)
+        insort(self.history[key], (row['sequence'], row['id']))
+        if not row.get('reversed'):
+            self.active[key].add(row['id'])
+
+    def rekey(self, row, previous):
+        if previous != source_key(row):
+            self.history[previous].remove((row['sequence'], row['id']))
+            self.active[previous].discard(row['id'])
+            self.add(row)
+
+    def check(self, row):
+        key = source_key(row)
+        if self.active.get(key):
+            raise HTTPException(409, '该来源明细已登记，请查看原单；版本变化不能重复记账')
+        if prior := self.history.get(key):
+            row['data']['replaces_id'] = prior[-1][1]
+
+
+def apply_entry(stock, entries, entry, warehouse, sources=None):
     """Validate and apply a document to an isolated projection, before writing any row."""
     data, kind, identifier = entry['data'], entry['kind'], entry['id']
     from app.services.cutting_materials import projection_event
@@ -264,7 +303,11 @@ def apply_entry(stock, entries, entry, warehouse):
         return
     if warehouse == 'fabric' and kind == RECEIPT_METADATA_KIND:
         from app.services.fabric_receipt_metadata import apply_metadata
+        renamed = [(old, source_key(old)) for key in data['receipt_ids']
+                   if sources is not None and (old := entries.get(key)) and old['kind'] == 'RECEIPT']
         apply_metadata(stock, entries, entry)
+        for old, previous in renamed:
+            sources.rekey(old, previous)
     if kind in INTERNAL_RECORDS:
         entries[identifier] = entry
         return
@@ -285,7 +328,7 @@ def apply_entry(stock, entries, entry, warehouse):
         batch = batch_for(stock, data['batch_id'])
         if entry['business_date'] < batch.get('last_business_date', batch['received_on']):
             raise HTTPException(409, '业务日期早于该批次最近一次操作，请核对实际日期及补录依据')
-    if kind in {'RECEIPT', 'REQUEST', 'TASK', 'SEMI_RELEASE'}:
+    if kind in SOURCE_KINDS:
         if kind == 'SEMI_RELEASE':
             required(data, 'production_no', 'part')
         else:
@@ -295,12 +338,9 @@ def apply_entry(stock, entries, entry, warehouse):
         required(data, 'source_no', 'item_code', 'item_name', 'unit', 'source_line')
         if warehouse == 'semi':
             required(data, 'process_state')
-        for old in entries.values():
-            old_data = old['data']
-            if old['kind'] == kind and all(data.get(k, '') == old_data.get(k, '') for k in ('source_system', 'source_no', 'source_line')):
-                if not old.get('reversed'):
-                    raise HTTPException(409, '该来源明细已登记，请查看原单；版本变化不能重复记账')
-                data['replaces_id'] = old['id']
+        if sources is None:
+            sources = SourceIndex(entries.values())
+        sources.check(entry)
         if kind == 'RECEIPT':
             required(data, 'location')
             if warehouse == 'fabric' and data['material_category'] == 'FABRIC':
@@ -328,7 +368,7 @@ def apply_entry(stock, entries, entry, warehouse):
             raise HTTPException(409, '本次补回超过这笔退料尚待补回的数量')
         root_id = returned['data']['original_id']
         root = stock[root_id]
-        for key in ('item_code', 'item_name', 'unit', 'material_category', 'counterparty', 'production_no'):
+        for key in ('item_code', 'item_name', 'unit', 'material_category', 'counterparty', 'production_no', 'customer_name'):
             data[key] = root.get(key, '')
         required(data, 'location')
         if data['material_category'] == 'FABRIC':
@@ -340,6 +380,10 @@ def apply_entry(stock, entries, entry, warehouse):
         new_batch(stock, entry, data, q)
         batch = stock[identifier]
         batch['order_root_batch_id'] = root.get('order_root_batch_id', root_id)
+        # The replacement has its own return quota. Only its valuation comes from the original receipt.
+        origin = stock[batch['order_root_batch_id']]
+        pricing = origin.get('receipt_origin', {}).get('pricing') or origin.get('pricing', {})
+        batch['pricing'] = {key: pricing[key] for key in ('unit_price', 'price_unit', 'currency', 'price_basis', 'price_note') if key in pricing}
         if root.get('procurement_receipt'):
             batch['procurement_receipt'] = copy.deepcopy(root['procurement_receipt'])
         returned['replaced_quantity'] = text(replaced)
@@ -486,6 +530,8 @@ def apply_entry(stock, entries, entry, warehouse):
                 data[key] = target['data'].get(key, '')
             data.update(release_id=target['data'].get('release_id') or target['id'], reversed_kind=target['kind'])
             target['reversed'] = True
+            if sources is not None:
+                sources.active[source_key(target)].discard(target['id'])
             entries[identifier] = entry
             return
         affected = {target['id'], target['data'].get('batch_id')}
@@ -533,19 +579,24 @@ def apply_entry(stock, entries, entry, warehouse):
             request = entries[target['data']['original_id']]
             request['issued_quantity'] = text(decimal(request['issued_quantity']) - tq)
         target['reversed'] = True
+        if sources is not None and target['kind'] in SOURCE_KINDS:
+            sources.active[source_key(target)].discard(target['id'])
     else:
         raise HTTPException(422, '不支持的仓库业务')
     entries[identifier] = entry
+    if kind in SOURCE_KINDS:
+        sources.add(entry)
 
 
 def replay(db, warehouse, stock, daily=None, *, through=None):
     entries = {}
+    sources = SourceIndex()
     for entry in operation_entries(db, warehouse, through=through):
         if through is not None and entry['business_date'] > through:
             continue
         if daily:
             before = daily.before(entry, stock, entries)
-        apply_entry(stock, entries, entry, warehouse)
+        apply_entry(stock, entries, entry, warehouse, sources)
         if daily and before:
             daily.after(entry['business_date'], before, stock, entries)
     if warehouse == 'fabric':

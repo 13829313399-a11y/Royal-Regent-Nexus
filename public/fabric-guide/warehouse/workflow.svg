@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="240" viewBox="0 0 1320 240" role="img" aria-labelledby="title description">
+  <title id="title">布料仓每天的工作顺序</title>
+  <desc id="description">看工作看板 → 导采购追货 → 实收验货入库 → 按卷发料 / 委外 → 退料与冲销更正 → 月底核账与客户库存</desc>
+  <rect x="1" y="1" width="1318" height="238" rx="18" fill="#eaf5f5" stroke="#bddee0" stroke-width="2"/>
+  <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" text-anchor="middle">
+    <rect x="26" y="52" width="198" height="143" rx="15" fill="#fff" stroke="#b8d8d4" stroke-width="2"/>
+    <circle cx="125" cy="96" r="21" fill="#126c63"/>
+    <text x="125" y="103" fill="white" font-size="19" font-weight="700">1</text>
+    <text x="125" y="153" fill="#164149" font-size="20" font-weight="700">看工作看板</text>
+    <path d="M225 129h11m-5-5 5 5-5 5" stroke="#35958a" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="240" y="52" width="198" height="143" rx="15" fill="#fff" stroke="#b8d8d4" stroke-width="2"/>
+    <circle cx="339" cy="96" r="21" fill="#126c63"/>
+    <text x="339" y="103" fill="white" font-size="19" font-weight="700">2</text>
+    <text x="339" y="153" fill="#164149" font-size="20" font-weight="700">导采购追货</text>
+    <path d="M439 129h11m-5-5 5 5-5 5" stroke="#35958a" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="454" y="52" width="198" height="143" rx="15" fill="#fff" stroke="#b8d8d4" stroke-width="2"/>
+    <circle cx="553" cy="96" r="21" fill="#126c63"/>
+    <text x="553" y="103" fill="white" font-size="19" font-weight="700">3</text>
+    <text x="553" y="153" fill="#164149" font-size="20" font-weight="700">实收验货入库</text>
+    <path d="M653 129h11m-5-5 5 5-5 5" stroke="#35958a" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="668" y="52" width="198" height="143" rx="15" fill="#fff" stroke="#b8d8d4" stroke-width="2"/>
+    <circle cx="767" cy="96" r="21" fill="#126c63"/>
+    <text x="767" y="103" fill="white" font-size="19" font-weight="700">4</text>
+    <text x="767" y="153" fill="#164149" font-size="20" font-weight="700">按卷发料 / 委外</text>
+    <path d="M867 129h11m-5-5 5 5-5 5" stroke="#35958a" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="882" y="52" width="198" height="143" rx="15" fill="#fff" stroke="#b8d8d4" stroke-width="2"/>
+    <circle cx="981" cy="96" r="21" fill="#126c63"/>
+    <text x="981" y="103" fill="white" font-size="19" font-weight="700">5</text>
+    <text x="981" y="153" fill="#164149" font-size="20" font-weight="700">退料与冲销更正</text>
+    <path d="M1081 129h11m-5-5 5 5-5 5" stroke="#35958a" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="1096" y="52" width="198" height="143" rx="15" fill="#fff" stroke="#b8d8d4" stroke-width="2"/>
+    <circle cx="1195" cy="96" r="21" fill="#126c63"/>
+    <text x="1195" y="103" fill="white" font-size="19" font-weight="700">6</text>
+    <text x="1195" y="153" fill="#164149" font-size="20" font-weight="700">月底核账与客户库存</text>
+  </g>
+</svg>

@@ -12,6 +12,7 @@ const props = defineProps<{
   unit: string
   item?: number
   disabled?: boolean
+  retainUnavailable?: boolean
   atLimit: boolean
 }>()
 const emit = defineEmits<{ add: [sameLot?: ReceiptRow]; remove: [key: number] }>()
@@ -53,7 +54,7 @@ function accepted(row: ReceiptRow) {
           <td class="fabric-intake-index">{{ index + 1 }}</td>
           <td data-label="实点数量 *"><input v-model="row.counted_quantity" :aria-label="quantityLabel(index, '实点数量')" inputmode="decimal" maxlength="32" placeholder="现场实点" required /></td>
           <td v-if="fabric" data-label="缸号 *"><input v-model="row.dye_lot" :aria-label="quantityLabel(index, '缸号')" placeholder="染色批次号" maxlength="128" required /></td>
-          <td data-label="仓位 *"><WarehouseLocationPicker v-model="row.location_id" :locations="locations" :category="category" :disabled="disabled" :label="quantityLabel(index, '仓位')" short-help hide-zone-hint /></td>
+          <td data-label="仓位 *"><WarehouseLocationPicker v-model="row.location_id" :locations="locations" :category="category" :disabled="disabled" :label="quantityLabel(index, '仓位')" :retain-unavailable="retainUnavailable" short-help hide-zone-hint /></td>
           <td v-if="fabric" data-label="卷号（选填）" class="receipt-lines-optional receipt-lines-divider"><input v-model="row.roll_no" :aria-label="quantityLabel(index, '卷号')" placeholder="单卷编号" maxlength="128" /></td>
           <td v-for="(field, fieldIndex) in anomalies" :key="field.key" :data-label="field.label.replace(/数量$/, '')" class="receipt-lines-optional receipt-lines-number"
             :class="{ 'receipt-lines-divider': !fabric && fieldIndex === 0, 'receipt-lines-nonzero': (receiptQuantity(row[field.key]) ?? 0n) > 0n }">

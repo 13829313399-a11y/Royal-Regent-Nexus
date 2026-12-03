@@ -255,8 +255,9 @@ def capture_materials(db, q='', *, costs=False):
         production = (ready, docs, {key: SimpleNamespace(data=row.data) for key, row in versions.items()})
     db.rollback()
     entries = {}
+    sources = usage.wh.SourceIndex()
     for document in documents:
-        usage.wh.apply_entry(stock, entries, document, 'fabric')
+        usage.wh.apply_entry(stock, entries, document, 'fabric', sources)
     snapshot = material_index(entries, history)
     if production is not None:
         snapshot['production'] = production

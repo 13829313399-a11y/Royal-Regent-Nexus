@@ -59,7 +59,7 @@ def stock_row(batch, root, catalog):
     snapshot = batch.get('location_snapshot') or {}
     place = catalog.get(batch.get('location_id')) or snapshot
     location = place.get('label') or batch['location']
-    return dict(id=batch['id'], original_batch_id=root['id'], item_code=batch['item_code'], item_name=batch['item_name'],
+    return dict(id=batch['id'], original_batch_id=batch['original_batch_id'], item_code=batch['item_code'], item_name=batch['item_name'],
         customer_name=batch.get('customer_name', ''), unit=unit, currency=currency, quantity=batch['quantity'],
         unit_price=wh.text(price) if price is not None else None, price_unit=price_unit,
         amount=wh.text(amount) if amount is not None else None, status=status,
@@ -94,7 +94,7 @@ def report(db, *, through=None, customer=None, search='', warehouse='', location
     catalog = {} if through else {place['id']: place for place in wh.locations.catalog(db, 'fabric')}
     with localcontext() as context:
         context.prec = 56
-        rows = [stock_row(batch, stock[batch['original_batch_id']], catalog)
+        rows = [stock_row(batch, stock[batch.get('order_root_batch_id') or batch['original_batch_id']], catalog)
                 for batch in stock.values() if Decimal(batch['quantity']) > 0]
         rows.sort(key=lambda row: (row['customer_name'].casefold(), row['currency'], row['item_code'], row['unit'], row['location'], row['id']))
         filters = dict(through=through or '', customer=customer, search=search.strip(), warehouse=warehouse,

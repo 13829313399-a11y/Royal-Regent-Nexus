@@ -648,8 +648,8 @@ const returnedOrdersTarget = { ...importTarget, query: { ...importTarget.query, 
     </WarehouseDetailDialog>
   </div>
   <FabricChaseDialog v-if="chaseSource" :source="chaseSource" @close="chaseSource = undefined" @saved="chaseSaved" @stale="message => { chaseSource = undefined; receiptStale(message) }" />
-  <FabricBatchReceiptDialog v-if="batchSources" :sources="batchSources" @close="batchSources = undefined" @saved="batchSaved" @stale="receiptStale" />
-  <FabricReceiptDialog v-if="receiptSource || manualReceiptOpen" :source="receiptSource" :can-purchase="canReceive" :can-pending-purchase="canPendingPurchase" :initial-mode="receiptSource ? 'ORDER' : 'PENDING'" @close="receiptSource = undefined; manualReceiptOpen = false" @saved="receiptSaved" @stale="receiptStale" />
+  <FabricBatchReceiptDialog v-if="batchSources" :sources="batchSources" @close="batchSources = undefined" @saved="batchSaved" @conflict="notice = ''" @stale="receiptStale" />
+  <FabricReceiptDialog v-if="receiptSource || manualReceiptOpen" :source="receiptSource" :can-purchase="canReceive" :can-pending-purchase="canPendingPurchase" :initial-mode="receiptSource ? 'ORDER' : 'PENDING'" @close="receiptSource = undefined; manualReceiptOpen = false" @saved="receiptSaved" @conflict="notice = ''" @stale="receiptStale" />
 </template>
 
 <style scoped>

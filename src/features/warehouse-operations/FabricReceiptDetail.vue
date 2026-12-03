@@ -232,7 +232,7 @@ function displayedQuantity(value?: string | null) {
         <p class="receipt-detail-hint" v-if="observation && !observation.complete">
           部分批次只登记了入库数量。下表显示已记录的实点和差异，未完整登记的合计留空。
         </p>
-        <p class="receipt-detail-hint" v-else-if="!isHandover">短少按整单记录。各项不可用量已当场退供应商。</p>
+        <p class="receipt-detail-hint" v-else-if="!isHandover">手工入库按实点合计记送货量，纸单短少写备注。各项不可用量已当场退供应商。</p>
         <div class="receipt-detail-difference-scroll" tabindex="0" role="region" :aria-label="isFabric ? '逐卷差异' : '逐项差异'">
           <table class="receipt-detail-difference-table" :class="{ 'receipt-detail-observed-table': isHandover }">
             <thead>

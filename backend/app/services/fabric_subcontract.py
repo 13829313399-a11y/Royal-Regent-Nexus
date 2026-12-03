@@ -1,5 +1,6 @@
 """Fabric subcontract orders. Stock postings and their order vouchers commit together."""
 from collections import defaultdict
+from dataclasses import dataclass, field
 from decimal import Decimal
 from uuid import uuid4, uuid5
 
@@ -49,13 +50,55 @@ def usable(batch, places):
             and Decimal(batch['quantity']) > 0)
 
 
-def order_events(order_id, entries):
+@dataclass
+class OrderRecords:
+    actions: list = field(default_factory=list)
+    legacy_returns: list = field(default_factory=list)
+    movements: list = field(default_factory=list)
+    batches: list = field(default_factory=list)
+
+
+def group_order_records(entries, stock):
+    groups = defaultdict(OrderRecords)
+    sends, receipts = defaultdict(set), defaultdict(set)
+    movements = []
+    for entry in entries.values():
+        body = entry['data']
+        if entry['kind'] == ACTION:
+            order_id = body['order_id']
+            groups[order_id].actions.append(entry)
+            if body['kind'] == 'SEND':
+                sends[body['stock_id']].add(order_id)
+            elif body['kind'] == 'RECEIVE':
+                receipts[body['stock_id']].add(order_id)
+        elif entry['kind'] in {'ISSUE', 'TRANSFER', 'RETURN', 'CORRECTION'}:
+            movements.append(entry)
+
+    # Stock postings can precede their order voucher. Resolve ownership after all vouchers are known.
+    for entry in movements:
+        target = entries.get(entry['data'].get('original_id'), {}) if entry['kind'] == 'CORRECTION' else entry
+        body = target.get('data', {})
+        if target.get('kind') == 'RETURN':
+            for order_id in sends.get(body.get('original_id'), ()):
+                groups[order_id].legacy_returns.append(entry)
+            batch = stock.get(target['id'], {})
+        else:
+            batch = stock.get(body.get('batch_id'), {})
+        for order_id in receipts.get(batch.get('original_batch_id'), ()):
+            groups[order_id].movements.append(entry)
+    for batch in stock.values():
+        for order_id in receipts.get(batch['original_batch_id'], ()):
+            groups[order_id].batches.append(batch)
+    return groups
+
+
+def order_events(order_id, entries, records):
     rows = {e['id']: dict(**e['data'], id=e['id'], actor=e['actor_name'], recorded_at=e['occurred_at'])
-            for e in entries.values() if e['kind'] == ACTION and e['data']['order_id'] == order_id}
+            for e in records.actions}
     sends = {r['stock_id']: r for r in rows.values() if r['kind'] == 'SEND'}
     linked = {r['stock_id'] for r in rows.values() if r.get('stock_id')}
     legacy = {}
-    for e in entries.values():
+    for e in records.legacy_returns:
         if e['id'] in linked:
             continue
         body = e['data']
@@ -74,8 +117,8 @@ def order_events(order_id, entries):
     return sorted(rows.values(), key=lambda row: entries[row['id']]['sequence'])
 
 
-def detail(order, entries, stock, places):
-    rows = order_events(order['id'], entries)
+def detail(order, entries, stock, places, records):
+    rows = order_events(order['id'], entries, records)
     voided = {r['target_id'] for r in rows if r['kind'] == 'VOID'}
     active = [r for r in rows if r['id'] not in voided]
     closure = next((r for r in active if r['kind'] == 'CLOSE'), None)
@@ -95,25 +138,23 @@ def detail(order, entries, stock, places):
         line['returned'] = wh.text(returned)
         line['net_sent'] = wh.text(Decimal(line['sent']) - returned)
     receipts = {r['stock_id']: r['output_id'] for r in active if r['kind'] == 'RECEIVE'}
-    all_roots = {r['stock_id'] for r in rows if r['kind'] == 'RECEIVE'}
     linked_stock = {r['stock_id'] for r in rows if r.get('stock_id')}
     other_movements = []
-    for entry in entries.values():
+    for entry in records.movements:
         kind, body = entry['kind'], entry['data']
-        if kind not in {'ISSUE', 'TRANSFER', 'RETURN', 'CORRECTION'} or entry['id'] in linked_stock:
+        if entry['id'] in linked_stock:
             continue
         original = entries.get(body.get('original_id', ''), {})
         target = original if kind == 'CORRECTION' else entry
         target_body = target.get('data', {})
         batch = stock.get(target['id'] if target.get('kind') == 'RETURN' else target_body.get('batch_id', ''), {})
-        if batch.get('original_batch_id') in all_roots:
-            other_movements.append(dict(id=entry['id'], kind=kind, business_date=entry['business_date'],
-                actor=entry['actor_name'], voucher=body.get('source_no'), original_id=body.get('original_id', ''),
-                item_name=batch['item_name'], unit=batch['unit'], quantity=target_body.get('quantity', ''),
-                recipient=target_body.get('counterparty',''), destination=target_body.get('purpose',''),
-                reversed=entry.get('reversed', False)))
+        other_movements.append(dict(id=entry['id'], kind=kind, business_date=entry['business_date'],
+            actor=entry['actor_name'], voucher=body.get('source_no'), original_id=body.get('original_id', ''),
+            item_name=batch['item_name'], unit=batch['unit'], quantity=target_body.get('quantity', ''),
+            recipient=target_body.get('counterparty',''), destination=target_body.get('purpose',''),
+            reversed=entry.get('reversed', False)))
     batches, rework_batches = [], []
-    for batch in stock.values():
+    for batch in records.batches:
         output_id = receipts.get(batch['original_batch_id'])
         if output_id is None or batch.get('location_id') not in places or Decimal(batch['quantity']) <= 0:
             continue
@@ -158,10 +199,11 @@ def workspace(db):
     locations = wh.locations.catalog(db, 'fabric')
     places = {loc['id'] for loc in locations}
     orders = indexed(entries, ORDER, 'id')
+    records = group_order_records(entries, stock)
     return dict(revision=max((e['sequence'] for e in entries.values()), default=0),
                 processors=list(indexed(entries, PROCESSOR, 'id').values()), materials=list(materials(db).values()),
                 stock=[{**batch_info(b), 'available': b['quantity']} for b in stock.values() if usable(b, places)],
-                locations=locations, orders=[detail(o, entries, stock, places) for o in reversed(orders.values())])
+                locations=locations, orders=[detail(o, entries, stock, places, records[o['id']]) for o in reversed(orders.values())])
 
 
 def processor_catalog(db):
@@ -249,7 +291,7 @@ def delivery_allowance(view, output, day):
 def record_action(db, actor, state, payload, order_id, stock, entries, places):
     order = indexed(entries, ORDER, 'id').get(order_id)
     require(order, '布料仓委外单不存在', 404)
-    view = detail(order, entries, stock, places)
+    view = detail(order, entries, stock, places, group_order_records(entries, stock)[order_id])
     kind, target = payload.kind, payload.target_id
     require(kind in {'SELECT', 'ADD_INPUT', 'CLOSE'} or payload.voucher, '请填写原始凭证号')
     day = payload.business_date.isoformat()

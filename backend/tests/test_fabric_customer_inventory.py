@@ -132,6 +132,49 @@ def test_inventory_valuation_history_filters_corrections_and_excel(client):
     assert client.get(REPORT, params=dict(factory_id=FACTORY, export=True, search='另一个筛选', version=latest['version'])).status_code == 409
 
 
+def test_free_replacement_keeps_original_customer_and_value_across_bins_and_months(client):
+    save(client, customer_book('蓝衣客户'))
+    source = stored(client)['items'][0]
+    order = receive(client, source, request(source, receipt_date='2026-10-29',
+        delivery_reference='DN-RET', delivery_quantity='20', unit_price='5', currency='CNY', price_unit='码',
+        batches=[dict(quantity='20', location='A01', dye_lot='原缸')]))
+    assert order.status_code == 200, order.text
+    root = order.json()['batches'][0]['id']
+
+    def move(kind, day, quantity='1', **fields):
+        return post(client, payload(client, kind, quantity=quantity, business_date=day, **fields))['id']
+
+    west = move('TRANSFER', '2026-10-30', '12', batch_id=root, location='B03')
+    free = move('SUPPLIER_RETURN', '2026-10-31', '4', batch_id=root, original_id=root)
+    debit = move('SUPPLIER_RETURN', '2026-11-01', '6', batch_id=west, original_id=root,
+                 supplier_return_policy='NO_REPLACEMENT')
+    first = move('SUPPLIER_REPLACEMENT', '2026-11-02', original_id=free)
+    voided = move('SUPPLIER_REPLACEMENT', '2026-11-03', '3', original_id=free)
+    move('CORRECTION', '2026-11-04', original_id=voided)
+    move('CORRECTION', '2026-11-05', original_id=debit)
+    last = move('SUPPLIER_REPLACEMENT', '2026-11-06', '3', original_id=free)
+
+    group, = report(client, through='2026-11-06')['groups']
+    assert (group['customer_name'], group['currency'], group['amount']) == ('蓝衣客户', 'CNY', '100.00')
+    assert group['units'] == [dict(unit='码', quantity='20', unpriced_quantity='0', conversion_quantity='0')]
+    assert not report(client, customer='')['groups']
+    batches = {row['id']: row for row in group['items'][0]['batches']}
+    for replacement in (first, last):
+        row = batches[replacement]
+        assert row['original_batch_id'] == replacement
+        assert (row['unit_price'], row['source_no'], row['source_document'], row['status']) == ('5', 'DN-RET', order.json()['id'], 'VALUED')
+        assert row['price_basis']
+
+    warehouse = '/api/warehouse-operations/fabric'
+    months = [client.get(warehouse + '/monthly', params=dict(factory_id=FACTORY, month=month)).json()
+              for month in ('2026-10', '2026-11')]
+    assert [m['totals'][0]['net_received'] for m in months] == ['16', '4']
+    assert all(m['amounts_calculated'] is False for m in months)
+    summary = client.get(warehouse + '/order-summary', params=dict(factory_id=FACTORY)).json()
+    assert next(row['balance'] for row in summary['rows'] if row['source_line_id'] == source['id']) == '20'
+    assert stored(client)['items'][0]['warehouse_received_quantity'] == '20'
+
+
 def test_new_receipts_read_customer_from_purchase_including_explicit_shared(client):
     save(client, customer_book('采购客户'))
     source = stored(client)['items'][0]

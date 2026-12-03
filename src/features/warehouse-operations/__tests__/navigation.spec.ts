@@ -103,16 +103,17 @@ describe('warehouse framework navigation', () => {
   })
   it('shows fabric dashboard counting rules in the guide and keeps document previews off the dashboard', async () => {
     await open(`${WAREHOUSE_HOME}/fabric-warehouse/overview?factory=huakang-c&view=pending`)
+    expect(wrapper!.get('[data-yl-help="fabric-warehouse.guide"]').attributes('aria-label')).toBe('打开仓库使用说明')
     const dashboard = wrapper!.get('.fabric-dashboard')
     expect(dashboard.findAll('.stat-card')).toHaveLength(4)
     expect(dashboard.text()).not.toMatch(/统计口径|查看单据字段样式|预览收料单|预览发料单|预览库存详情/)
     await wrapper!.get('[aria-label="打开仓库使用说明"]').trigger('click')
     await flushPromises()
     const dialog = new DOMWrapper(document.body).get('[role="dialog"]')
-    await dialog.get('[aria-label="查找仓库使用说明"]').setValue('统计口径')
+    await dialog.get('[aria-label="查找教程步骤"]').setValue('统计口径')
     expect(dialog.text()).toContain('工作看板统计口径')
     expect(dialog.text()).toContain('两项不能相加作为订单总数')
-    expect(dialog.text()).not.toContain('没有匹配的说明')
+    expect(dialog.findAll('.fabric-guide-chapter')).toHaveLength(1)
   })
 
   it('previews entered receipt details without posting, protects dismissal and clears discarded values', async () => {

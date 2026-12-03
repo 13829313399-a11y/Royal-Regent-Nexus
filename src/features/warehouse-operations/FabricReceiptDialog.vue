@@ -11,12 +11,13 @@ import { duplicateReceiptSplitMessage, newReceiptRow, quantityText, receiptQuant
 import FabricReceiptPriceFields from './FabricReceiptPriceFields.vue'
 import type { ReceiptPriceInput } from '@/api/fabricReceiving'
 import { warehouseRequestId } from './requestIdentity'
+import { matchesLocationCategory } from './fabricLocationZones'
 import FabricReceiptLines from './FabricReceiptLines.vue'
 import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
 import { suggestMaterialCategory } from './materialCategorySuggestion'
 
 const props = defineProps<{ source?: PurchaseDetail; canPurchase?: boolean; canPendingPurchase?: boolean; initialMode?: 'ORDER' | 'PENDING' }>()
-const emit = defineEmits<{ close: []; saved: [receipt: FabricReceipt]; stale: [message: string] }>()
+const emit = defineEmits<{ close: []; saved: [receipt: FabricReceipt]; stale: [message: string]; conflict: [] }>()
 const canChoosePurchase = computed(() => !!props.source || !!props.canPurchase)
 const mode = ref<'ORDER' | 'PENDING'>(props.initialMode ?? (canChoosePurchase.value ? 'ORDER' : 'PENDING'))
 const pickedPurchase = shallowRef(props.source)
@@ -52,7 +53,8 @@ function addRow(sameLot?: ReceiptRow) {
   rows.value.push(sameLot ? { ...row, location_id: sameLot.location_id, dye_lot: sameLot.dye_lot } : row)
 }
 let nextKey = 2, alive = true, saved = false
-const requestId = warehouseRequestId()
+let requestId = warehouseRequestId()
+const needsRefresh = ref(false), refreshed = ref('')
 const submitted = ref<{ sourceId: string; input: ReceiveRequest } | { sourceId: null; input: ReceiveManualRequest }>()
 let catalogReady = false
 function clearPhysicalForSourceChange() {
@@ -138,7 +140,7 @@ const overage = computed(() => {
 })
 const sourceReady = computed(() => mode.value === 'ORDER' ? source.value?.can_receive :
   props.canPendingPurchase && manualMaterial.value && manualSupplier.value && (total.value === '0' || pendingReason.value.trim()))
-const valid = computed(() => !sourceBusy.value && sourceReady.value && total.value !== undefined && counted.value !== undefined && counted.value !== '0' && !duplicate.value && (!unitPrice.value.trim() || (currency.value && receiptQuantity(unitPrice.value) !== undefined)) && rows.value.every(row => locations.value.some(bin => bin.id === row.location_id) && (category.value !== 'FABRIC' || row.dye_lot.trim())) && (!overage.value || reason.value.trim()) && category.value && deliveryReference.value.trim() && receiptDate.value && receiptDate.value <= today)
+const valid = computed(() => !sourceBusy.value && sourceReady.value && total.value !== undefined && counted.value !== undefined && counted.value !== '0' && !duplicate.value && (!unitPrice.value.trim() || (currency.value && receiptQuantity(unitPrice.value) !== undefined)) && rows.value.every(row => locations.value.some(bin => bin.id === row.location_id && matchesLocationCategory(bin, category.value)) && (category.value !== 'FABRIC' || row.dye_lot.trim())) && (!overage.value || reason.value.trim()) && category.value && deliveryReference.value.trim() && receiptDate.value && receiptDate.value <= today)
 const dirty = computed(() => unitPrice.value || currency.value !== 'CNY' || rows.value.some(receiptRowDirty) || deliveryReference.value || deliveryDate.value !== today || receiptDate.value !== today || category.value !== initialCategory || reason.value || pendingReason.value || note.value)
 function allowLeave() {
   if (busy.value) return false
@@ -156,8 +158,33 @@ function removeRow(key: number) {
   if (receiptRowDirty(row) && !window.confirm('此项已填写，确定删除？')) return
   rows.value = rows.value.filter(item => item.key !== key)
 }
+async function refreshConflict() {
+  if (busy.value || sourceBusy.value || !needsRefresh.value) return
+  busy.value = true
+  try {
+    if (source.value) {
+      const latest = await fabricProcurementApi.detail(source.value.id)
+      if (!alive) return
+      pickedPurchase.value = latest
+      if (!latest.can_receive) { error.value = '此采购明细目前不可收料，请核对来源或权限。'; return }
+    } else {
+      await loadMasters()
+      if (!alive) return
+      if (sourceError.value || !manualMaterial.value || !manualSupplier.value) {
+        error.value = sourceError.value || '物料或供应商已停用，请重新核对所选资料。'
+        return
+      }
+    }
+    needsRefresh.value = false
+    error.value = ''
+    refreshed.value = '已刷新来源。请核对物料、待收量、仓位和原纸单，再保存入库。'
+  } catch (e) {
+    if (alive) error.value = getApiErrorMessage(e)
+  } finally { if (alive) busy.value = false }
+}
+
 async function save() {
-  if (busy.value || (!submitted.value && !valid.value)) return
+  if (busy.value || needsRefresh.value || (!submitted.value && !valid.value)) return
   if (!submitted.value) {
     const input: ReceiptInput = {
     factory_id: 'huakang-c', request_id: requestId,
@@ -186,7 +213,13 @@ async function save() {
     if (!alive) return
     error.value = getApiErrorMessage(e)
     const status = (e as { response?: { status?: number } }).response?.status
-    if (status === 403 || status === 401 || (submitted.value?.sourceId && (status === 409 || status === 404))) { saved = true; emit('stale', error.value) }
+    if (status === 409) {
+      submitted.value = undefined
+      needsRefresh.value = true
+      refreshed.value = ''
+      requestId = warehouseRequestId()
+      emit('conflict')
+    } else if (status === 403 || status === 401 || (submitted.value?.sourceId && status === 404)) { saved = true; emit('stale', error.value) }
     else if (status && status < 500 && status !== 408 && status !== 429) submitted.value = undefined
   } finally { if (alive) busy.value = false }
 }
@@ -232,7 +265,7 @@ async function save() {
               <p class="fabric-intake-readonly">客户名称 · {{ fabricCustomerLabel(source?.facts.customer_name) }}<small v-if="!source && mode === 'PENDING'">补关联采购后自动同步</small></p>
             </div>
           </div>
-          <FabricReceiptLines :rows="rows" :category="category" :unit="unit" :locations="locations"
+          <FabricReceiptLines :retain-unavailable="needsRefresh || !!refreshed" :rows="rows" :category="category" :unit="unit" :locations="locations"
             :disabled="busy || !!submitted" :at-limit="rows.length >= 200" @add="addRow" @remove="removeRow" />
           <p v-if="duplicate" class="fabric-intake-error" role="alert">{{ duplicate }}</p>
           <p v-if="total === '0'" class="fabric-intake-alert" role="status">本次全部不可用，只登记差异，不增加库存</p>
@@ -240,7 +273,7 @@ async function save() {
           <label v-if="overage" class="fabric-receipt-overage">超出待收数量 {{ overage }} {{ unit }} · 超收说明<textarea v-model="reason" aria-label="超收说明" placeholder="说明本次超收的原因" maxlength="1000" rows="2" required /></label>
         </fieldset>
       </div>
-      <footer class="fabric-intake-footer"><div class="fabric-intake-feedback"><p v-if="submitted && !busy" role="status">保存结果尚未确认。填写内容已锁定，重试会查询同一次入库结果。</p><p v-if="error" class="fabric-intake-error" role="alert">{{ error }}</p><span v-if="!error && !submitted">{{ total === '0' ? '保存后保留差异证据，不增加库存' : '保存后，仅可用入库量计入待检库存；不可用量当场退供应商' }}</span></div><div class="fabric-intake-actions"><Button type="button" variant="outline" :disabled="busy" @click="close">返回待收料</Button><Button type="submit" :disabled="busy || (!submitted && !valid)">{{ busy ? '正在保存…' : submitted ? '重试本次入库' : '保存并入库' }}</Button></div></footer>
+      <footer class="fabric-intake-footer"><div class="fabric-intake-feedback"><p v-if="submitted && !busy" role="status">保存结果尚未确认。填写内容已锁定，重试会查询同一次入库结果。</p><p v-if="error" class="fabric-intake-error" role="alert">{{ error }}</p><p v-if="needsRefresh">草稿已保留。请刷新来源并核对后再提交。</p><p v-else-if="refreshed" role="status">{{ refreshed }}</p><span v-if="!error && !submitted && !refreshed">{{ total === '0' ? '保存后保留差异证据，不增加库存' : '保存后，仅可用入库量计入待检库存；不可用量当场退供应商' }}</span></div><div class="fabric-intake-actions"><Button type="button" variant="outline" :disabled="busy" @click="close">返回待收料</Button><Button v-if="needsRefresh" type="button" variant="outline" :disabled="busy" @click="refreshConflict">刷新最新来源</Button><Button type="submit" :disabled="busy || needsRefresh || (!submitted && !valid)">{{ busy ? '正在保存…' : submitted ? '重试本次入库' : '保存并入库' }}</Button></div></footer>
     </form>
   </DialogContent></DialogPortal></DialogRoot>
 </template>
