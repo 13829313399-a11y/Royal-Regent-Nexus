@@ -21,6 +21,28 @@ def _decimal(text, field):
     except InvalidOperation as exc:raise ValueError(f'Goliath {field}无法识别：{text}') from exc
 
 
+def _compact_quantity_left(words, items, headers, page_number):
+    """Use the evidenced right-aligned quantity cells, never numbers in a name."""
+    starts=[]
+    for item in items:
+        candidates=[w for w in words if abs(w['top']-item['top'])<3
+            and headers['Qty']['x0']-12 <= w['x1'] <= headers['Qty']['x1']+4
+            and w['x0'] > headers['Description']['x1']
+            and re.fullmatch(r'\d[\d,]*',w['text'])]
+        if len(candidates)!=1:
+            raise ValueError(f'Goliath 第{page_number}页商品 {item["text"]} 数量列无法明确定位')
+        starts.append(candidates[0]['x0']-3)
+    return min(starts)
+
+
+def _compact_description(text, page_number, product):
+    label=r'(?im)^[ \t]*OUTER[ \t]+BARCODE[ \t]*:[ \t]*([^\n]*)'
+    barcodes=re.findall(label,text)
+    if barcodes and (len(set(barcodes))!=1 or not re.fullmatch(r'\d{14}[ \t]*',barcodes[0])):
+        raise ValueError(f'Goliath 第{page_number}页商品 {product} 外箱条码不明确')
+    return ' '.join(re.sub(label,'',text).split()), barcodes[0].strip() if barcodes else ''
+
+
 def _order_type(text):
     explicit = re.findall(r'(?:\bOrder[ \t]+Type|\bDocument[ \t]+Type|订单类型|訂單類型)[ \t]*[:：]?[ \t]*([^\n]*)', text, re.I)
     kinds = {value.strip() for value in explicit}
@@ -63,7 +85,7 @@ def parse_po(content: bytes, filename: str):
         order=orders.pop()
         order_type, order_type_source = _order_type(text)
         order_date=re.search(r'Order date\s+(\d{1,2}\s+\w+\s+\d{4})',text,re.I)
-        cargo=re.findall(r'CARGO READY DATE:\s*(\d{1,2}[ -]+[A-Z]+[ -]+\d{4})',text,re.I)
+        cargo=re.findall(r'\b(?:CARGO READY DATE|CRD)\s*:\s*(\d{1,2}[ -]+[A-Z]+[ -]+\d{4})',text,re.I)
         po_refs=set(re.findall(r'(?:US|UK|EU)\s+PO\s+NO\.?\s*:?\s*(P[A-Z]{2}\d+_\d+)',text,re.I))
         if len(set(cargo))>1 or len(po_refs)>1:
             raise ValueError('Goliath PO 含多个交期或客户 PO，请按对应明细核对后导入')
@@ -91,21 +113,34 @@ def parse_po(content: bytes, filename: str):
             words=page.extract_words(x_tolerance=2,y_tolerance=3)
             header=next((w for w in words if w['text'] in {'ITF14','Casepack','Casepacks'}),None)
             if header is None:
+                header=next((w for w in words if w['text']=='Description'),None)
+            if header is None:
                 if re.search(r'(?m)^\s*\d{5,}\.[A-Z0-9]{3,}\s',texts[page_number-1]):
-                    raise ValueError('Goliath 续页存在未识别商品表格，未生成不完整订单')
+                    raise ValueError(f'Goliath 第{page_number}页存在未识别商品表格，未生成不完整订单')
                 continue  # legal-terms page is not an order line
             headers=[w for w in words if abs(w['top']-header['top'])<3]
             by_name={w['text']:w for w in headers}
             page_items=[w for w in words if w['top']>header['top']+8 and w['x0']<by_name.get('Description',{'x0':100})['x0']-5 and re.fullmatch(r'\d{5,}\.[A-Z0-9]{3,}',w['text'])]
             if not page_items:
                 if re.search(r'(?m)^\s*\d{5,}\.[A-Z0-9]{3,}\s',texts[page_number-1]):
-                    raise ValueError('Goliath 续页存在未识别商品表格，未生成不完整订单')
+                    raise ValueError(f'Goliath 第{page_number}页存在未识别商品表格，未生成不完整订单')
                 continue  # Repeated empty table headers on the final page.
             european=header['text'] in {'Casepack','Casepacks'}
+            compact=len(headers)==5 and set(by_name)=={'Item','Description','Qty','price','Amount'}
             required={'Description','delivery','date','Casepack','Qty','price','Amount'} if european else {'Description','Barcode','No.','Qty','price','Amount'}
-            if not required <= by_name.keys():
-                raise ValueError('Goliath 明细列布局不匹配，未导入未知格式')
-            edges=([0,by_name['Description']['x0']-5,by_name['delivery']['x0']-5,
+            if not compact and not required <= by_name.keys():
+                raise ValueError(f'Goliath 第{page_number}页存在未识别商品表格：明细列布局不匹配，未导入未知格式')
+            if compact:
+                labels=[by_name[name] for name in ('Item','Description','Qty','price','Amount')]
+                if any(left['x1']>=right['x0'] for left,right in zip(labels,labels[1:])):
+                    raise ValueError(f'Goliath 第{page_number}页简表列次序不明确')
+                quantity_left=_compact_quantity_left(words,page_items,by_name,page_number)
+                # Empty slots preserve the existing column indices; this layout
+                # has neither a barcode column nor a casepack column.
+                edges=[0,by_name['Description']['x0']-5,quantity_left,quantity_left,
+                    quantity_left,by_name['Qty']['x1']+4,by_name['price']['x1']+5,page.width]
+            else:
+                edges=([0,by_name['Description']['x0']-5,by_name['delivery']['x0']-5,
                    by_name['Casepack']['x0']-5,by_name['Casepack']['x1']+4,
                    by_name['Qty']['x1']+4,by_name['price']['x1']+5,page.width] if european else
                    [0,by_name['Description']['x0']-5,header['x0']-16,
@@ -117,11 +152,15 @@ def parse_po(content: bytes, filename: str):
                 end=items[i+1]['top']-1 if i+1<len(items) else page.height
                 stops=[w['top']-1 for w in words if w['top']>top+3 and (
                     (w['x0']<edges[1] and re.match(r'(?:(?:US|UK|EU)DOMPO|EXPORTPO|POAMEND)',w['text'])) or
-                    (edges[1]<=w['x0']<edges[2] and w['text']=='CARGO') or
+                    (edges[1]<=w['x0']<edges[2] and w['text'] in {'CARGO','CRD:'}) or
                     (w['text']=='Total' and w['x0']>edges[3]))]
                 end=min([end,*stops])
                 def column(n):
                     return (page.crop((edges[n],top,edges[n+1],end)).extract_text(x_tolerance=2,y_tolerance=3) or '').strip()
+                description=' '.join(column(1).split())
+                barcode='' if european else (re.sub(r'\s+','',column(2)) if not compact else '')
+                if compact:
+                    description,barcode=_compact_description(column(1),page_number,item['text'])
                 qty=_decimal(column(4),'数量')
                 price_text=column(5)
                 price=_decimal(price_text,'USD 单价') if price_text else None
@@ -150,9 +189,9 @@ def parse_po(content: bytes, filename: str):
                     'order_type':order_type,
                     'order_type_source':order_type_source,
                     'customer':customer,
-                    'item_no':item['text'],'english_name':' '.join(column(1).split()),
+                    'item_no':item['text'],'english_name':description,
                     'quantity':str(qty),'unit_price_usd':str(price) if price is not None else '', 'amount_usd':str(amount),
-                    'barcode':'' if european else re.sub(r'\s+','',column(2)),
+                    'barcode':barcode,
                     'outer_pack':outer_pack,'requested_delivery_date':delivery_date,
                     'ship_date':line_ship_date,'inspection_date':inspection_date,'customer_inspection_date':_date(bv[1]) if bv else '',
                     'remarks':'SAFETY NETTING IS REQUIRED FOR ALL CONTAINERS.' if re.search(r'SAFETY NETTING IS REQUIRED FOR\s+ALL\s+CONTAINERS',text,re.I) else '',
