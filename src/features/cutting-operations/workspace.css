@@ -311,6 +311,8 @@
 .cutting-inventory-position strong { margin-inline-start:4px; color:var(--cutting-teal); font-size:19px; font-variant-numeric:tabular-nums; }
 @media (max-width:767px) {
   .cutting-stock-cards { grid-template-columns:minmax(0,1fr); }
+  .cutting-stock-card > footer { display:grid; justify-content:stretch; }
+  .cutting-stock-card > footer a[data-slot='button'] { justify-self:stretch; min-height:44px; }
   .cutting-order-stock-panel > div:first-child > div { min-width:0; max-width:100%; }
   .cutting-order-stock-table { display:block; }
   .cutting-order-stock-table thead { position:absolute; width:1px; height:1px; padding:0; margin:-1px; clip-path:inset(50%); overflow:hidden; white-space:nowrap; }
