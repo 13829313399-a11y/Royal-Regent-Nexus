@@ -3,7 +3,7 @@ from fastapi import HTTPException
 import sqlalchemy as sa
 from app.models.injection_planning import tables as T
 from app.schemas.injection_planning import Freeze
-from .importing import original
+from .importing import intake_batch, original
 from .ledger import command, eq, find, insert, digest, now
 from .preview import checked_group
 from .workbook import file_digest
@@ -29,7 +29,7 @@ def confirm(db, scope, batch_id, body, verify=None):
         return tuple(rights)
 
     def apply(_):
-        batch = find(db, "batches", f, batch_id, lock=True)
+        batch = intake_batch(db, f, batch_id, lock=True)
         p = find(db, "previews", f, body.preview_id, lock=True)
         if p["batch_id"] != batch_id:
             raise HTTPException(404, "本厂批次内无此预览")

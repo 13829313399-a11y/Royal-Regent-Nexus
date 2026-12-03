@@ -27,7 +27,7 @@ from app.services.injection_planning.authz import Scope, get_scope
 from app.services.injection_planning.catalog import ACTIONS
 
 
-from app.api.injection_readiness import router as readiness_router
+from app.api.injection_readiness import SITE_TEMPLATES, router as readiness_router
 from app.api.injection_daily import router as daily_router
 from app.api.injection_assist import router as assist_router
 from app.api.injection_optimizer import router as optimizer_router
@@ -55,11 +55,13 @@ router.include_router(optimizer_router)
 def access(response: Response, scope: Scope = Depends(get_scope), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "private, no-store"
     actions = [a for a in ACTIONS if scope.enabled_for(a) and scope.allows(a)]
+    readiness_enabled = any(a in actions for a in ("read", "plan_read", "plan_write", "plan_publish", "import_preview"))
     return {
         "factory_id": scope.factory,
         "enabled": scope.enabled or bool(actions),
         "authorization_version": scope.user.authorization_version,
-        "readiness_enabled": scope.enabled and scope.factory == "huaxing" and any(scope.allows(a) for a in ("read","plan_read","plan_write","plan_publish","import_preview")),
+        "readiness_enabled": readiness_enabled,
+        "readiness_template_available": readiness_enabled and scope.factory in SITE_TEMPLATES,
         "optimizer_enabled": (
             scope.enabled and any(scope.allows(a) for a in ("plan_read","plan_write","plan_publish"))
             and all(sa.inspect(db.get_bind()).has_table(T[name].name) for name in ("solver_jobs","solver_images"))
@@ -204,9 +206,8 @@ def download_source(
     ident: str, scope: Scope = Depends(get_scope), db: Session = Depends(get_db)
 ):
     scope.require("source_download", "cost_read")
-    batch = find(db, "batches", scope.factory, ident)
-    source = find(db, "sources", scope.factory, batch["source_id"])
-    path = importing.original(scope.factory, source["digest"])
+    batch = importing.intake_batch(db, scope.factory, ident)
+    path = importing.original(scope.factory, batch["source_digest"])
     if not path.is_file():
         raise HTTPException(409, "原件待恢复")
     return FileResponse(
@@ -237,7 +238,7 @@ def import_choices(
     db: Session = Depends(get_db),
 ):
     scope.require("import_preview")
-    find(db, "batches", scope.factory, ident)
+    importing.intake_batch(db, scope.factory, ident)
     m, v = T["masters"], T["versions"]
     stamp = at.astimezone(timezone.utc).isoformat()
     newer = v.alias()

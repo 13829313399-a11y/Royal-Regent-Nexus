@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from app.models.injection_planning import tables as T
 
-from .importing import review_scope
+from .importing import intake_batch, review_scope
 from .ledger import digest, find, insert
 from .master_data import effective
 from .workbook import numeric, ordinal
@@ -502,7 +502,7 @@ def freeze(db, scope, batch_id, body, verify=None):
         if verify:
             scope = verify(scope)
             scope.require("import_preview")
-        batch = find(db, "batches", f, batch_id, lock=True)
+        batch = intake_batch(db, f, batch_id, lock=True)
         if (
             batch["state"] != "ready"
             or batch["version"] != body.batch_version
@@ -548,7 +548,7 @@ def freeze(db, scope, batch_id, body, verify=None):
 
 def frozen_previews(db, scope, batch_id):
     review_scope(scope)
-    find(db, "batches", scope.factory, batch_id)
+    intake_batch(db, scope.factory, batch_id)
     t = T["previews"]
     rows = (
         db.execute(

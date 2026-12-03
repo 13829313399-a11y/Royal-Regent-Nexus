@@ -132,7 +132,9 @@ async def application_lifespan(app: FastAPI):
     import asyncio
 
     init_db()
-    if settings.injection_planning_huaxing_enabled:
+    from app.services.injection_planning.authz import operating_factories
+    intake_enabled = bool(operating_factories())
+    if intake_enabled:
         from app.db import engine
         from app.services.injection_planning.worker import validate_installed as validate_intake
         validate_intake(engine)
@@ -164,7 +166,7 @@ async def application_lifespan(app: FastAPI):
     from app.services import shipping_schedule_import as shipping_schedule_bridge
     shipping_schedule_task = asyncio.create_task(shipping_schedule_bridge.worker()) if settings.shipping_schedule_import_enabled else None
     from app.services.injection_planning.worker import worker as intake_worker
-    intake_task = asyncio.create_task(intake_worker()) if settings.injection_planning_huaxing_enabled else None
+    intake_task = asyncio.create_task(intake_worker()) if intake_enabled else None
     try:
         yield
     finally:

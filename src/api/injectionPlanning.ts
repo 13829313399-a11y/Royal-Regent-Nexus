@@ -6,6 +6,7 @@ export interface Access {
   enabled: boolean
   optimizer_enabled?: boolean
   readiness_enabled?: boolean
+  readiness_template_available?: boolean
   authorization_version: number
   actions: string[]
 }
