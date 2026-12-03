@@ -44,6 +44,12 @@ def ensure_customer_operation(db, user, factory, customer_code):
     # Business writers hold the same factory lock as claim/delegation writers.
     if unrestricted(user, factory):
         return
+    from app.services.carton_asset_read_inputs import customer_assignees
+    assignees = customer_assignees(db, factory, customer_code)
+    if assignees is not None:
+        if assignees and user.id not in assignees:
+            raise HTTPException(403, "该客户已由其他人员负责，你未获授权；请联系客户负责人或主管")
+        return
     if not db.scalar(select(CartonCustomer.id).where(CartonCustomer.factory_id == factory,
             CartonCustomer.customer_code == customer_code.strip().upper(),
             ~customer_predicate(user, factory, CartonCustomer.customer_code))):

@@ -77,12 +77,12 @@
       {
         "path": "backend/app/services/carton_supplier_portal.py",
         "symbol": "change_non_arrival",
-        "sha256": "9d42213a45826dec04d118a340e75020b032e82f029ff68ae1d25de7adb15f20"
+        "sha256": "d508433a84e21a394131d69d4c583b65d65c9bb0ad3d0c6976d36f0c443321c5"
       },
       {
         "path": "backend/app/services/carton_special_requests.py",
         "symbol": "def receive(",
-        "sha256": "074dadd60b31264714287a6ff6075e5b157e6d822f66d09439bdd5af0623214e"
+        "sha256": "0334652ab237a6f0f51d0aaee66d9ed272142db161b61d5764ca85c74951305d"
       },
       {
         "path": "src/components/CartonSpecialRequests.vue",
@@ -102,7 +102,7 @@
       {
         "path": "backend/app/services/carton_replenishment_supplier.py",
         "symbol": "def sources(",
-        "sha256": "ae8f96099ef12ac9c08148bd39605cb1b06d28476c57623275b58c34f3f86641"
+        "sha256": "eb359fd2ed1980e5fff2df162dbbb9858f4358f999b086887f8c0732123a8d07"
       },
       {
         "path": "backend/app/services/carton_special_receiving.py",
@@ -117,12 +117,12 @@
       {
         "path": "backend/app/services/carton_supplier_evidence_guard.py",
         "symbol": "ensure_evidence_open",
-        "sha256": "72af3574b68a0b8bc4dd2f0d97e0047290439f601093e09eb1f2732f8dece656"
+        "sha256": "e51e8879d7cdccf0ffcc456c1769312693dbb88d188b2cbfd767292f3f5d377e"
       },
       {
         "path": "backend/app/services/carton_return_dates.py",
         "symbol": "RETURN_DATE_RECORDED",
-        "sha256": "0b7c7c30f64fb489babd8c9e98fc24fcf2f1fc83aed084aa58371b928004ced1"
+        "sha256": "f3a3e49c5baf8df7bec23a475cac33900f5fe4d3e8ad431f04b022ab2dd3417e"
       },
       {
         "path": "backend/app/services/carton_delivery_reopening.py",
@@ -167,7 +167,7 @@
       {
         "path": "backend/app/services/carton_price_correction.py",
         "symbol": "def act(",
-        "sha256": "c9b54a7183b56f6ff428119c2f6effc01533857b0f61b630f93d8e038b59fb75"
+        "sha256": "d6c6c977e897d0769159b17d8d40d1355a76f54c6a090f479108428335109b89"
       },
       {
         "path": "backend/app/services/carton_price_review.py",
@@ -187,12 +187,12 @@
       {
         "path": "backend/app/services/carton_mark_associations.py",
         "symbol": "def apply(",
-        "sha256": "f80b127670a7d35bed6397c17f15aea816ebe117b80bbe98832d67c4f727fa3a"
+        "sha256": "5e2fc7b41b44b7bb5bd55b5af80f1749e7f94bf71b698a1831d44aa9da27b17f"
       },
       {
         "path": "backend/app/services/carton_mark_sharing.py",
         "symbol": "def binding_targets(",
-        "sha256": "7e0ee4012a024979faae257e9969f35ebfd3415eda5c9a4229ecffb64405569d"
+        "sha256": "4784ea79ed5d0b57ea7f9913286a5b73ecaaccac2408c5102e6f91926a1731d5"
       },
       {
         "path": "src/components/CartonOrderAdjustmentForm.vue",
@@ -227,7 +227,7 @@
       {
         "path": "backend/app/services/carton_special_stock.py",
         "symbol": "def submit(",
-        "sha256": "3ebbf8cff19eaf8b1b56ccf1f1cb21bf4086c0d4d0c4d24fce26731bdbc608e5"
+        "sha256": "978dac03d3d90a8551dbc985396d9aa0350b6730da9c24a3d161f42c8405e8e9"
       },
       {
         "path": "src/components/CartonOrderDetailContent.vue",
@@ -262,7 +262,7 @@
       {
         "path": "src/features/carton-procurement/supplierUsageGuide.ts",
         "symbol": "supplier-help",
-        "sha256": "19403602ed7a5eb612c25ddd6010851fdee6959c70797573b67d10559745c556"
+        "sha256": "026c02132030f000972cf7d3d95189e48c8bd5b3f9a446d13622fad87193bd5e"
       },
       {
         "path": "backend/app/services/carton_mark_kroger.py",
@@ -357,12 +357,12 @@
       {
         "path": "src/components/CartonQuickAssetLibrary.vue",
         "symbol": "quick-department-library",
-        "sha256": "3cf37f1b4e7f06598590edfde076e77f06ced4e87f5170bd0f485bb27f037ebd"
+        "sha256": "6783854e4d98a6cfe577b129476e2c4807183141b6b732fdc5751bed1ad10f2f"
       },
       {
         "path": "src/components/CartonQuickUploadDialog.vue",
         "symbol": "async function submit()",
-        "sha256": "e71d4d3e064aedc4ccf18f3adf1603309c7a6424193f5601f8e9b0536e082392"
+        "sha256": "08cce05a92ce24dfc9395ae988367d391dec88c542cb3e27efb08eab8ac50855"
       },
       {
         "path": "src/components/CartonQuickRowActions.vue",
@@ -392,12 +392,12 @@
       {
         "path": "backend/app/services/carton_asset_supplier_collaboration.py",
         "symbol": "def authorized_event(",
-        "sha256": "0bff7ab0d5c703312cfd3612fdb76aff5bcc3be126f5af371fce77aad533165b"
+        "sha256": "622caad69bb0283be42b61c0ec79843964e8e5c207b843647d79940462c0896f"
       },
       {
         "path": "src/features/carton-procurement/quickUploadQueue.ts",
         "symbol": "saveUploadQueue",
-        "sha256": "42114e1297484cbb4c38ff8efc336e61c7bf8f2f8caff8681bf075b40f304e99"
+        "sha256": "19aa8c9b8642dc72ed5069c89b5d779a68343f57ed47c091b6a2f3c4f8d33c98"
       },
       {
         "path": "src/features/carton-procurement/supplierWork.ts",

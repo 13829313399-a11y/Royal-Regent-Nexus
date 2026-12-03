@@ -34,7 +34,7 @@ def read_batch_inputs(db, factory, shipment_ids):
             for identifier in shipment_ids}
 
 
-def batches(db, shipment, *, period=None, inputs=None):
+def batches(db, shipment, *, period=None, inputs=None, receipts=None):
     if inputs is None:
         inputs = read_batch_inputs(db, shipment.factory_id, [shipment.id])[shipment.id]
     reopened, events = inputs
@@ -58,7 +58,8 @@ def batches(db, shipment, *, period=None, inputs=None):
                    "event_id": shipment.id, "confirmed_at": shipment.confirmed_at,
                    "closure_reopens": reopened, "legacy_unsequenced": True}]
     for batch in result:
-        receipt = db.get(CartonReceipt, batch.get("receipt_id")) if batch.get("receipt_id") else None
+        receipt_id = batch.get("receipt_id")
+        receipt = (receipts.get(receipt_id) if receipts is not None else db.get(CartonReceipt, receipt_id)) if receipt_id else None
         batch["receipt"] = receipt if receipt and receipt.factory_id == shipment.factory_id else None
     return result
 

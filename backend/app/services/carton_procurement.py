@@ -2438,7 +2438,6 @@ def return_order(
     from app.services.carton_supplier_settlement import ensure_open
     from app.services import carton_return_dates
     return_day = carton_return_dates.require_date(payload.return_date)
-    ensure_open(db, factory_id, order.supplier_id, return_day[:7])
     lines = _order_lines(db, order.id)
     line_ids = [line.id for line in lines]
     pending_receipts = list(
@@ -2479,6 +2478,7 @@ def return_order(
 
     returned_quantities: dict[str, Decimal] = {}
     movement_ids: list[str] = []
+    checked_currencies: set[str] = set()
     for line in lines:
         current = _inventory_balance_for_key(db, factory_id, line.id)
         if current <= 0:
@@ -2512,6 +2512,9 @@ def return_order(
             actor_name=user.display_name,
             occurred_at=timestamp,
         )
+        if movement.currency not in checked_currencies:
+            carton_return_dates.ensure_date_months_open(db, movement, order.supplier_id, return_day)
+            checked_currencies.add(movement.currency)
         movement.unit_price = _issue_cost_price(db, movement)
         movement.issue_kind = "RETURN"
         positions.seed_unallocated(db, factory_id)
@@ -2525,6 +2528,8 @@ def return_order(
         returned_quantities[line.id] = quantity(current)
         movement_ids.append(movement_id)
 
+    # Cancelling the order also preserves its original all-currency supplier guard.
+    ensure_open(db, factory_id, order.supplier_id, return_day[:7])
     previous_status = order.status
     order.status = "CANCELLED"
     order.revision += 1
