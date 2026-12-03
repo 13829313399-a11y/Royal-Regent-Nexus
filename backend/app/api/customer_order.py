@@ -78,6 +78,7 @@ from app.services.customer_order_unified import (
     export_unified_customer_schedule,
     is_unified_schedule,
 )
+from app.services.customer_order_generation import preview_readable, export_readable
 
 
 router = APIRouter(prefix="/api/customer-orders", tags=["customer-orders"], dependencies=[Depends(order_job_request)])
@@ -232,61 +233,45 @@ def _get_mapped_customer_spec(customer_code: str, factory_id: str):
 
 
 def _create_mapped_customer_preview(*, customer_code: str, **kwargs):
-    return create_unified_customer_preview(customer_code=customer_code, **kwargs)
+    return preview_readable(lambda **values: create_unified_customer_preview(customer_code=customer_code, **values),
+        customer_code=customer_code, **kwargs)
 
 
 def _export_mapped_customer_schedule(*, customer_code: str, **kwargs):
-    return export_unified_customer_schedule(customer_code=customer_code, **kwargs)
+    return export_readable(
+        lambda **values: create_unified_customer_preview(customer_code=customer_code, **values),
+        lambda **values: export_unified_customer_schedule(customer_code=customer_code, **values),
+        customer_code=customer_code, **kwargs)
 
 
 def _create_unified_single_preview(
     *, customer_code: str, po_file_name: str, po_content: bytes, **kwargs,
 ):
-    if not is_unified_schedule(kwargs["schedule_content"]):
-        if customer_code == "buzzbee":
-            return create_buzzbee_preview(
-                po_file_name=po_file_name,
-                po_content=po_content,
-                **kwargs,
-            )
-    return create_unified_customer_preview(
-        customer_code=customer_code,
-        po_files=[(po_file_name, po_content)],
-        **kwargs,
-    )
+    return _create_special_batch_preview(customer_code=customer_code,
+        po_files=[(po_file_name, po_content)], **kwargs)
 
 
 def _export_unified_single_schedule(
     *, customer_code: str, po_file_name: str, po_content: bytes, **kwargs,
 ):
-    if not is_unified_schedule(kwargs["schedule_content"]):
-        if customer_code == "buzzbee":
-            return export_buzzbee_schedule(
-                po_file_name=po_file_name,
-                po_content=po_content,
-                **kwargs,
-            )
-    return export_unified_customer_schedule(
-        customer_code=customer_code,
-        po_files=[(po_file_name, po_content)],
-        **kwargs,
-    )
+    return _export_special_batch_schedule(customer_code=customer_code,
+        po_files=[(po_file_name, po_content)], **kwargs)
 
 
 def _create_special_batch_preview(*, customer_code: str, **kwargs):
     if is_unified_schedule(kwargs["schedule_content"]):
-        return create_unified_customer_preview(customer_code=customer_code, **kwargs)
+        return _create_mapped_customer_preview(customer_code=customer_code, **kwargs)
     legacy = {
         "buzzbee": create_buzzbee_batch_preview,
         "dickie": create_dickie_batch_preview,
         "caixing": create_caixing_batch_preview,
     }
-    return legacy[customer_code](**kwargs)
+    return preview_readable(legacy[customer_code], customer_code=customer_code, **kwargs)
 
 
 def _export_special_batch_schedule(*, customer_code: str, **kwargs):
     if is_unified_schedule(kwargs["schedule_content"]):
-        return export_unified_customer_schedule(customer_code=customer_code, **kwargs)
+        return _export_mapped_customer_schedule(customer_code=customer_code, **kwargs)
     # The scoped quantity reconciliation contract belongs to the unified writer.
     kwargs.pop("reconciliation_target", None)
     legacy = {
@@ -294,7 +279,9 @@ def _export_special_batch_schedule(*, customer_code: str, **kwargs):
         "dickie": export_dickie_batch_schedule,
         "caixing": export_caixing_batch_schedule,
     }
-    return legacy[customer_code](**kwargs)
+    previews = {'buzzbee': create_buzzbee_batch_preview, 'dickie': create_dickie_batch_preview,
+                'caixing': create_caixing_batch_preview}
+    return export_readable(previews[customer_code], legacy[customer_code], customer_code=customer_code, **kwargs)
 
 
 def _validate_upload(
