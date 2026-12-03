@@ -37,18 +37,26 @@ def test_wmus_underscore_and_summary_row():
     assert parser.pick_country('XWMUSCODE') == ''
 
 
-def test_exact_long_code_variant_fills_children_and_version_but_mail_name_wins(tmp_path):
+def test_exact_long_code_variant_fills_children_version_and_prefers_schedule_name(tmp_path):
     result = parser.parse_order_email(inquiry(), 'WMUS_', date(2026, 11, 23))
     annotate(result, history(tmp_path, ('2A', '2F')), PriceTable())
     row = result['orders'][0]
     assert row['item_t'] == '77780-2A'
     assert row['sub_item_t'] == '77791/77792/77796'
-    assert row['product_t'] == 'Mail product description'
+    assert row['product_t'] == '历史中文品名'
     assert row['pkg'] == 'AC' and row['pkg_from_ref']
     assert row['carton_t'] == '6'
     row['description'] = ''
     annotate(result, history(tmp_path), PriceTable())
     assert row['product_t'] == '历史中文品名'
+
+
+def test_blank_schedule_name_falls_back_to_mail(tmp_path, monkeypatch):
+    result = parser.parse_order_email(inquiry(), 'WMUS_', date(2026, 11, 23))
+    ref = history(tmp_path)
+    monkeypatch.setattr(ref, 'get_item_detail', lambda *args: {'产品名称': '  '})
+    annotate(result, ref, PriceTable())
+    assert result['orders'][0]['product_t'] == 'Mail product description'
 
 
 def test_no_history_never_invents_child_items_or_ac_version():
