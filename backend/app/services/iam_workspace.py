@@ -14,7 +14,7 @@ from app.core.time import parse_business_timestamp, serialize_process_local_time
 from app.models.auth import AuthUser, EmployeeProfile, AuthRegistrationRequest, AuthPasswordResetRequest, AuthAccessRequest, AuthUserPermissionOverride, AuthUserRole, AuthRoleBindingMetadata
 from app.models.identity import IamOrgUnit, EmployeeAssignment, IamRoleVersion, IamMutationReceipt
 from app.models.position_review import PositionReview
-from app.services.auth import can, parse_time
+from app.services.auth import can
 from app.services.identity_policy import fail, is_group_manager, additional_source_scopes, ensure_change_authority
 from app.services.identity_resolver import identity_columns, instant, stamp, utc_now
 from app.services.identity_catalog import FACTORIES
@@ -29,24 +29,6 @@ def local_stamp(value):
     return serialize_process_local_timestamp(value) or ""
 
 
-def password_state(row, user, now):
-    raw = row.status
-    expires = instant(parse_time(row.expires_at))
-    if not row.claim_token_hash and raw in {"pending", "approved", "expired"}:
-        return "legacy_invalid", "closed", [], ["旧申请已失效，请本人重新申请"]
-    if raw == "approved" and (not expires or expires <= now):
-        raw = "expired"
-    if raw == "approved":
-        return raw, "waiting_employee", [], []
-    enabled = settings.authz_mode == "enforce" and settings.authz_writes_enabled
-    if raw == "pending":
-        actions = (["approve", "reject"] if user and user.status == "active" else ["reject"]) if enabled else []
-        return raw, "actionable" if actions else "blocked", actions, ([] if actions else ["当前仅可查看"])
-    if raw == "expired" and row.claim_token_hash and expires and expires <= now and user and user.status == "active":
-        return raw, "actionable" if enabled else "blocked", ["reissue"] if enabled else [], [] if enabled else ["当前仅可查看"]
-    return raw, "closed", [], []
-
-
 def password_detail(db, actor, request_id):
     # The legacy GET expires rows, emits audit events and commits. This adapter
     # derives expiry without changing the request, notifications or audit log.
@@ -57,9 +39,7 @@ def password_detail(db, actor, request_id):
         fail("NOT_FOUND", "申请不存在", 404)
     if not system.can_access_password_reset_request(db, actor, row):
         fail("OUTSIDE_MANAGEABLE_SCOPE", "申请超出管理范围", 403)
-    out = system.password_reset_request_to_out(db, row)
-    raw, _, actions, _ = password_state(row, db.get(AuthUser, row.user_id) if row.user_id else None, utc_now())
-    return {**out.model_dump(), "status": raw, "can_reopen": "reissue" in actions, "available_actions": actions}
+    return system.password_reset_request_to_out(db, row, actor).model_dump()
 
 
 class Projection:
@@ -170,7 +150,7 @@ class Projection:
                     target_scopes=self.scopes.get(row.user_id, set())):
                 continue
             person = self.people.get(row.user_id)
-            raw, state, actions, blocked = password_state(row, person[0] if person else None, self.now)
+            raw, state, actions, blocked = system.password_reset_state(row, person[0] if person else None, self.now, self.actor)
             output.append(self.task("password-reset", row, row.user_id, row.factory_id, row.department, "密码找回", row.status, state, actions,
                 blocked, local_stamp(row.submitted_at or row.created_at), f"{row.status}:{row.issue_count}:{row.updated_at}"))
         return output

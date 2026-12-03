@@ -8,7 +8,6 @@ from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
 from test_customer_order_ledger import engine, db, client, user
 from test_customer_order_regional import template
 from app.api import customer_order as mapping
-from app.services import customer_order_unified as service
 from app.services.auth import get_current_user
 
 
@@ -39,7 +38,7 @@ def test_maxx_http_save_missing_cartons_nonblocking_and_permissions(client, db, 
     args = arguments()
     identity = user(['read', 'write'] if authorized else ['read'], factory='huakang-d')
     client.test_app.dependency_overrides[get_current_user] = lambda: identity
-    preview = service.create_unified_customer_preview(**args)
+    preview = mapping._create_mapped_customer_preview(**args)
     assert preview['summary']['blocked'] == 0
     assert preview['rows'][0]['units_per_carton'] == preview['rows'][0]['carton_count'] == ''
     mapping._finalize_preview(preview, received_date=args['received_date'], current_user=identity, factory_id='huakang-d')

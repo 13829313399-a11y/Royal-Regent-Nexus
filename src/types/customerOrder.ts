@@ -88,6 +88,11 @@ export interface WarehouseScheduleSyncResult {
 }
 
 export interface CustomerOrderImportPreview {
+  generation_notice?: {
+    mode: 'standard' | 'pending'
+    unrecognized_file_count: number
+    message: string
+  } | null
   ai_recognition?: {
     state: 'complete' | 'partial' | 'unavailable'
     files: number

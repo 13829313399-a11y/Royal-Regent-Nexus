@@ -53,6 +53,8 @@ export interface PasswordResetReviewRequest {
   review_comment: string
   identity_verified?: boolean
   expected_issue_count?: number
+  target_user_id?: string
+  confirm_target_change?: boolean
 }
 
 export interface SystemNotificationUpdateRequest {
@@ -153,6 +155,8 @@ export interface PasswordResetMatchedUser {
 }
 
 export interface PasswordResetRequestDetail {
+  can_select_target: boolean
+  available_actions: string[]
   can_reopen?: boolean
   id: string
   user_id?: string | null
@@ -214,6 +218,12 @@ export function createSystemApi(client: SystemHttpClient = http) {
     async getPasswordResetRequest(requestId: string) {
       const response = await client.get<PasswordResetRequestDetail>(
         `/system/password-reset-requests/${encodeURIComponent(requestId)}`,
+      )
+      return response.data
+    },
+    async searchPasswordResetCandidates(requestId: string, query: string) {
+      const response = await client.get<PasswordResetMatchedUser[]>(
+        `/system/password-reset-requests/${encodeURIComponent(requestId)}/candidates?q=${encodeURIComponent(query)}`,
       )
       return response.data
     },

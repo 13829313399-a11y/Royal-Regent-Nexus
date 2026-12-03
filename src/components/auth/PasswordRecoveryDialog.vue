@@ -11,6 +11,12 @@ import AuthField from './AuthField.vue'
 const props = defineProps<{ open: boolean; username: string; claim: PasswordResetClaimResponse | null; refreshing: boolean; refreshError: string }>()
 const emit = defineEmits<{ 'update:open': [boolean]; refresh: [] }>()
 const router = useRouter()
+const recoveryFields = [
+  { key: 'username', label: '企业账号（忘记可不填）', required: false, max: 64, autocomplete: 'username' },
+  { key: 'display_name', label: '姓名', required: true, max: 128, autocomplete: 'name' },
+  { key: 'contact', label: '联系电话或邮箱', required: true, max: 128, autocomplete: 'email' },
+  { key: 'note', label: '说明（选填）', required: false, max: 500, autocomplete: 'off' },
+] as const
 const form = reactive({ username: '', display_name: '', contact: '', note: '' })
 const errors = ref<FieldErrors>({}), message = ref(''), submitting = ref(false)
 const submittedId = ref(''), previousClaimId = ref('')
@@ -38,9 +44,10 @@ function initialFocus(event: Event) { event.preventDefault(); void nextTick(() =
 async function submit() {
   if (submitting.value) return
   errors.value = {}; message.value = ''; messageTone.value = 'error'
-  for (const [field, label, max] of [['username','企业账号',64],['display_name','姓名',128],['contact','联系电话或邮箱',128],['note','说明',500]] as const) {
-    if (!form[field].trim() && field !== 'note') errors.value[field] = `请填写${label}`
-    else if (form[field].trim().length > max) errors.value[field] = `${label}不能超过 ${max} 个字符`
+  for (const { key, label, required, max } of recoveryFields) {
+    const value = form[key].trim()
+    if (required && !value) errors.value[key] = `请填写${label}`
+    else if (value.length > max) errors.value[key] = `${label}不能超过 ${max} 个字符`
   }
   if (Object.keys(errors.value).length) { message.value = '请检查标出的信息'; await nextTick(); const first = Object.keys(errors.value)[0]; document.querySelector<HTMLElement>(`.ng-dialog [name="${first}"]`)?.focus(); return }
   submitting.value = true
@@ -65,7 +72,7 @@ onBeforeUnmount(() => { disposed = true })
         <div v-if="message" class="ng-alert" :data-tone="messageTone" role="alert"><CircleAlert class="ng-icon" aria-hidden="true" />{{ message }}</div>
         <section v-if="claim && claim.status !== 'none' && !waitingForSubmittedClaim" class="auth-status"><strong>{{ claim.message }}</strong><p v-if="claim.expires_at" class="auth-hint">有效期至 {{ formatBusinessDateTime(claim.expires_at) }}<template v-if="claim.expires_in_seconds != null">（刷新时剩余 {{ Math.ceil(claim.expires_in_seconds / 60) }} 分钟）</template></p><button v-if="claim.can_complete" class="ng-primary" type="button" @click="complete">进入设置密码</button></section>
         <form v-if="showForm" novalidate :aria-busy="submitting" @submit.prevent="submit" @keydown.enter="event => { if (event.isComposing) event.preventDefault() }">
-          <AuthField v-for="item in [{key:'username' as const,label:'企业账号'},{key:'display_name' as const,label:'姓名'},{key:'contact' as const,label:'联系电话或邮箱'},{key:'note' as const,label:'说明（选填）'}]" :key="item.key" :id="`recovery-${item.key}`" :label="item.label" :error="errors[item.key]" :required="item.key !== 'note'" v-slot="field"><div class="ng-control"><input :id="`recovery-${item.key}`" v-model="form[item.key]" :name="item.key" :placeholder="item.label" :autocomplete="item.key === 'username' ? 'username' : item.key === 'display_name' ? 'name' : item.key === 'contact' ? 'email' : 'off'" :aria-invalid="field.invalid" :aria-describedby="field.describedby" :disabled="submitting" @input="delete errors[item.key]" /></div></AuthField>
+          <AuthField v-for="item in recoveryFields" :key="item.key" :id="`recovery-${item.key}`" :label="item.label" :error="errors[item.key]" :required="item.required" v-slot="field"><div class="ng-control"><input :id="`recovery-${item.key}`" v-model="form[item.key]" :name="item.key" :placeholder="item.label" :autocomplete="item.autocomplete" :required="item.required" :maxlength="item.max" :aria-invalid="field.invalid" :aria-describedby="field.describedby" :disabled="submitting" @input="delete errors[item.key]" /></div></AuthField>
           <button class="ng-primary" type="submit" :disabled="submitting">{{ submitting ? '正在提交' : '提交密码重置申请' }}</button>
         </form>
         <button type="button" class="ng-text-link" :disabled="refreshing || submitting" @click="emit('refresh')">{{ refreshing ? '正在刷新状态' : '刷新申请状态' }}</button>

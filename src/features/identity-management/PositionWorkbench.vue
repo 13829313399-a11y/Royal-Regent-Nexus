@@ -350,7 +350,7 @@ onBeforeUnmount(() => { ++generation; window.removeEventListener('beforeunload',
           </template>
           <template v-else-if="inbox">
             <button v-for="task in tasks" :key="task.key" class="iam2-task-card" :data-kind="task.kind" :aria-pressed="selected === task.key" :disabled="locked" @click="choose(task.key)">
-              <span class="iam2-task-title"><span><strong>{{ task.subject.display_name }}</strong> <small>@{{ task.subject.username }}</small></span><span class="iam2-kind-pill">{{ taskLabels[task.kind] }}</span></span>
+              <span class="iam2-task-title"><span><strong>{{ task.subject.display_name }}</strong> <small>{{ task.subject.username }}</small></span><span class="iam2-kind-pill">{{ taskLabels[task.kind] }}</span></span>
               <span class="iam2-task-change">{{ task.kind === 'position' && task.current_position ? task.current_position + ' → ' : '' }}{{ task.proposed_position || taskLabels[task.kind] }}</span>
               <span v-if="task.blocked_reasons.length || task.state !== 'actionable'" class="iam2-task-status">{{ task.blocked_reasons[0] || taskStatusText(task) }}</span>
               <span class="iam2-task-foot"><span>{{ orgName(task.org_unit_id) }} · {{ departmentName(task.department) }}</span><time :datetime="task.created_at">{{ formatBusinessDateTime(task.created_at) }}</time></span>

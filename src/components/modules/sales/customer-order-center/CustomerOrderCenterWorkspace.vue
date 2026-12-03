@@ -599,6 +599,8 @@ const draggingUpload = ref<'po' | 'schedule' | null>(null)
 const selectedScheduleFile = ref('尚未选择河源业务统一排期')
 const receivedDate = ref(formatLocalDate(new Date()))
 const previewBatch = ref<CustomerOrderImportPreview | null>(null)
+const generationPending = computed(() => previewBatch.value?.generation_notice?.mode === 'pending')
+const hasPreviewDetails = computed(() => Boolean(previewBatch.value?.rows.some(row => row.row_role !== 'parent')))
 const parseFailureMessage = ref('')
 const exportFailureMessage = ref('')
 const saveFailureMessage = ref('')
@@ -1148,7 +1150,8 @@ const generatedOutputDescription = computed(() => {
     ? `本批已人工确认/跳过 ${skippedIssueCount.value} 项。`
     : '本批没有人工确认或跳过项。'
   const passwordText = generatedPasswordRequired.value ? '工作簿打开密码为 2026。' : ''
-  return `已按 ${customerName} 映射处理 ${previewBatch.value?.po_file_count || poFiles.value.length} 份 PO，生成 ${targetTemplate}；源排期文件未被覆盖。${confirmationText}${passwordText}`
+  if (generationPending.value) return `已生成 ${customerName} 待核对文件。未识别来源及已识别结果见文件中的待核对页，请补充后核对；源排期文件未被覆盖。${passwordText}`
+  return `已根据本批 ${previewBatch.value?.po_file_count || poFiles.value.length} 份 PO 生成 ${customerName} 文件（${targetTemplate}）；请核对文件中的明细及提醒，源排期文件未被覆盖。${confirmationText}${passwordText}`
 })
 
 const parseUnavailableReason = computed(() => {
@@ -1533,7 +1536,9 @@ async function parseSelectedFiles() {
     manualOverrideValues.value = {}
     warehouseUpload = { file: requestedScheduleFile, kind: 'UPLOADED', customer: customerCode, factory: requestedFactoryId }
     showWarehouseSync(preview.warehouse_sync, 'UPLOADED')
-    notify(`批量解析完成：${preview.po_file_count} 份PO、${preview.summary.total} 条明细，有提醒 ${preview.summary.warning} 条，可直接保存或生成。`)
+    notify(preview.generation_notice?.mode === 'pending'
+      ? `文件读取完成：${preview.po_file_count} 份 PO，已识别 ${preview.summary.total} 条明细，部分内容待核对，可先生成文件。`
+      : `批量解析完成：${preview.po_file_count} 份PO、${preview.summary.total} 条明细，有提醒 ${preview.summary.warning} 条，可直接保存或生成。`)
     navigate('preview')
   } catch (error) {
     if (requestId !== parseRequestSequence) return
@@ -1703,8 +1708,8 @@ async function confirmAndGenerateSchedule() {
     downloadGeneratedSchedule()
     notify(
       result.passwordRequired
-        ? `已生成并下载 ${result.fileName}；工作簿打开密码为 2026。`
-        : `已生成并下载 ${result.fileName}；原客户排期未被覆盖。`,
+        ? `已生成并下载${generationPending.value ? '待核对文件 ' : ' '}${result.fileName}；工作簿打开密码为 2026。`
+        : `已生成并下载${generationPending.value ? '待核对文件 ' : ' '}${result.fileName}；请核对文件中的明细及提醒，原客户排期未被覆盖。`,
     )
   } catch (error) {
     if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision) return
@@ -1796,6 +1801,10 @@ async function confirmAndSaveOrder() {
     notify('请先从“PO 与客户排期导入”完成真实解析。')
     return
   }
+  if (!hasPreviewDetails.value) {
+    notify('尚未识别到可保存的订单明细，可先生成待核对文件。')
+    return
+  }
 
   if (reconciliation.value.enabled && (!reconciliation.value.lineId || reconciliation.value.expectedRevision < 1 || reconciliation.value.reason.trim().length < 4)) {
     notify('关联已有订单时，请选择订单并填写至少 4 个字的核对原因。')
@@ -1862,6 +1871,10 @@ async function confirmAndSaveOrder() {
 
 async function saveAndDownload() {
   if (fileOperationBusy.value || ledgerOutcome.value || saveResultUnknown.value) return
+  if (!hasPreviewDetails.value) {
+    await confirmAndGenerateSchedule()
+    return
+  }
   if (await confirmAndSaveOrder() && ledgerOutcome.value === 'saved') {
     await confirmAndGenerateSchedule()
   }
@@ -2279,7 +2292,7 @@ onBeforeUnmount(() => {
             <button v-if="blockingResolutionItems.length" type="button" class="button button--ghost" data-testid="open-field-resolution" @click="resolveBlockedRow">
               查看提醒 / 补录字段
             </button>
-            <button v-if="!integratedLedger" type="button" class="button button--secondary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '保存到订单台账' }}</button>
+            <button v-if="!integratedLedger" type="button" class="button button--secondary" :disabled="!hasPreviewDetails || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '保存到订单台账' }}</button>
             <button v-if="!integratedLedger" type="button" class="button button--primary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndGenerateSchedule"><Download aria-hidden="true" /> {{ fileOperationLabel || '生成客户排期' }}</button>
           </div>
         </header>
@@ -2320,6 +2333,16 @@ onBeforeUnmount(() => {
           >{{ fileOperationLabel || '重试生成排期' }}</button>
         </article>
 
+        <article v-if="generationPending" class="panel-card pending-information-card" data-testid="generation-pending" role="status">
+          <h3>识别待核对，可先生成文件</h3>
+          <p>{{ previewBatch?.generation_notice?.message }}</p>
+          <p>未识别来源及已识别结果会列在输出文件的待核对页，可下载后补充；没有识别到明细时也可生成。</p>
+        </article>
+        <article v-if="previewBatch?.warnings.length" class="panel-card pending-information-card" data-testid="file-recognition-warnings" role="status">
+          <h3>文件读取与识别提醒</h3>
+          <ul><li v-for="(warning, index) in previewBatch.warnings" :key="index">{{ warning }}</li></ul>
+        </article>
+
         <article
           v-if="blockingIssueDetails.length"
           class="panel-card pending-information-card"
@@ -2341,15 +2364,15 @@ onBeforeUnmount(() => {
         <section v-if="integratedLedger && previewBatch" class="panel-card preview-receipt" aria-label="本批订单操作">
           <p role="status" aria-live="polite">
             <strong>订单台账</strong>
-            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? '有取消未应用' : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : '待保存' }}
+            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? '有取消未应用' : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : hasPreviewDetails ? '待保存' : '无已识别明细' }}
             <span><strong>客户排期 Excel</strong> {{ exportingSchedule ? '生成中' : scheduleGenerated ? '已生成' : exportFailureMessage ? '生成失败' : '未生成' }}</span>
           </p>
           <div class="view-heading__actions">
-            <button v-if="!ledgerOutcome && !saveResultUnknown && !scheduleGenerated" type="button" class="button button--primary"
+            <button v-if="hasPreviewDetails && !ledgerOutcome && !saveResultUnknown && !scheduleGenerated" type="button" class="button button--primary"
               :disabled="fileOperationBusy" @click="saveAndDownload">保存并下载排期</button>
-            <button v-if="ledgerOutcome !== 'saved'" type="button" class="button button--secondary"
+            <button v-if="hasPreviewDetails && ledgerOutcome !== 'saved'" type="button" class="button button--secondary"
               :disabled="fileOperationBusy" @click="confirmAndSaveOrder">确认并保存订单</button>
-            <button v-if="!scheduleGenerated" type="button" class="button button--secondary" :disabled="fileOperationBusy"
+            <button v-if="!scheduleGenerated" type="button" class="button" :class="hasPreviewDetails ? 'button--secondary' : 'button--primary'" :disabled="fileOperationBusy"
               @click="confirmAndGenerateSchedule">{{ exportFailureMessage ? '重试生成排期' : '仅生成客户排期' }}</button>
             <button v-else type="button" class="button button--secondary" :disabled="fileOperationBusy" @click="downloadGeneratedSchedule">再次下载排期</button>
             <button v-if="ledgerOutcome && !saveFailureMessage" type="button" class="button button--ghost" @click="navigate('ledger')">查看订单台账</button>
@@ -2462,7 +2485,7 @@ onBeforeUnmount(() => {
         >
           <span><FileCheck2 aria-hidden="true" /></span>
           <div>
-            <strong>解析已完成，当前尚未输出排期</strong>
+            <strong>{{ generationPending ? '文件已读取，部分内容待核对，当前尚未输出文件' : '解析已完成，当前尚未输出排期' }}</strong>
             <p>“保存到订单台账”记录本批订单；需要 Excel 文件时，请点击“生成并下载客户排期”。</p>
             <p>下方资料缺失或差异仅作提醒，可直接保存订单或生成排期；不确定的字段可先留空，无需逐项确认或填写原因。</p>
           </div>
@@ -2478,7 +2501,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="button button--secondary"
-            :disabled="fileOperationBusy"
+            :disabled="fileOperationBusy || !hasPreviewDetails"
             @click="confirmAndSaveOrder"
           >{{ fileOperationLabel || '保存到订单台账' }}</button>
         </article>

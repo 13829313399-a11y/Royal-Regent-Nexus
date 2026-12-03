@@ -13,6 +13,7 @@ vi.mock('@/api/auth', () => ({
 }))
 
 vi.mock('vue-router', () => ({
+  onBeforeRouteLeave: vi.fn(),
   useRoute: () => ({ query: {} }),
   useRouter: () => ({
     push: routerReplaceMock,

@@ -1,7 +1,8 @@
 """Native ZURU PO grids, extracted by labelled physical columns, never text order.
 
-The normalized cells feed the same strict validation as checked XLSX inputs.
-No OCR, inferred line numbers, filename revisions or partial-file success.
+The normalized cells feed the same validation as checked XLSX inputs.
+The generation policy may retain identified rows with explicit page/total reminders.
+No OCR, inferred line numbers or filename revisions.
 """
 from datetime import datetime
 from hashlib import sha256
@@ -31,13 +32,16 @@ class PdfSourceBook:
             raise ValueError(f'{name}：不是有效 PDF 文件')
         self.revision_history = None
         self.page_rows = {}
+        self.source_warnings = []
         try:
             with pdfplumber.open(BytesIO(content)) as pdf:
                 if not 1 <= len(pdf.pages) <= 100:
                     raise ValueError('PDF 页数超出范围')
                 texts = [p.extract_text() or '' for p in pdf.pages]
-                if any(not t.strip() for t in texts):
-                    raise ValueError('PDF 含无原生文字的页面，请提供核对后的 XLSX')
+                from .customer_order_zuru import _finding
+                for page_number, page_text in enumerate(texts, 1):
+                    if not page_text.strip():
+                        _finding(self.source_warnings, f'PDF 第{page_number}页无原生文字；该页内容待核对')
                 fulltext = '\n'.join(texts)
                 # Keep explicitly labelled current-PO notes, excluding contractual
                 # footer/revision history. These are source text, never instructions.
@@ -46,7 +50,10 @@ class PdfSourceBook:
                 legacy_contact = re.search(r'^From:\s*([^\n]+)', fulltext, re.M)
                 self.legacy_merchandiser = legacy_contact.group(1).strip() if legacy_contact else ''
                 self.content_identity = sha256(re.sub(r'\s+', '', fulltext).encode()).hexdigest()
-                self.revision_history = _revisions(fulltext)
+                try:
+                    self.revision_history = _revisions(fulltext)
+                except ValueError as exc:
+                    _finding(self.source_warnings, str(exc))
                 self._rows = self._extract(pdf, texts)
         except ValueError:
             raise
@@ -125,7 +132,9 @@ class PdfSourceBook:
         original_width = original_right - original_left
         for page_number, page in enumerate(pdf.pages, 1):
             if abs(page.width - first.width) > 1:
-                raise ValueError('PDF 跨页尺寸变化，不能套用前页列映射')
+                from .customer_order_zuru import _finding
+                _finding(self.source_warnings, f'PDF 第{page_number}页尺寸变化；该页明细无法沿用前页映射，待核对')
+                continue
             page_tables = page.find_tables()
             grids = [t for t in page_tables if t.bbox[2] - t.bbox[0] > original_width * .95]
             if page_number == 1:
@@ -136,7 +145,9 @@ class PdfSourceBook:
                 if abs(scale - 1) > .015:
                     if found_total:
                         continue
-                    raise ValueError('PDF 跨页表格宽度不一致')
+                    from .customer_order_zuru import _finding
+                    _finding(self.source_warnings, f'PDF 第{page_number}页表格宽度不一致；该页网格明细待核对')
+                    continue
                 for physical_number, row in enumerate(grid.rows, 1):
                     if page_number == 1 and row.bbox[1] < table.rows[2].bbox[1] - 1:
                         continue
@@ -205,7 +216,8 @@ class PdfSourceBook:
                     if line_key in {'TOTAL', 'TOTALS'}:
                         found_total = True
         if not found_total:
-            raise ValueError('PDF 缺少可核对的订单总计')
+            from .customer_order_zuru import _finding
+            _finding(self.source_warnings, 'PDF 缺少可核对的订单总计')
         return rows
 
     def rows(self, sheet, max_rows=2000):

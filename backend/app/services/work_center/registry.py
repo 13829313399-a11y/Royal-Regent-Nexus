@@ -224,7 +224,7 @@ def account_queries(db, user):
 
 def applicant_reference(request):
     name, username = func.trim(request.display_name), func.trim(request.username)
-    return case((and_(name != "", name != username), name + "（" + username + "）"), else_=username)
+    return case((username == "", name), (and_(name != "", name != username), name + "（" + username + "）"), else_=username)
 
 
 def reset_visibility(db, user, *, history=False):
