@@ -64,6 +64,8 @@ const props = defineProps<{
   api: PlanningApi;
   actions: string[];
   identity: string;
+  factoryLabel: string;
+  templateAvailable: boolean;
 }>();
 const emit = defineEmits<{ dirty: [boolean]; saving: [boolean] }>();
 const route = useRoute(),
@@ -402,7 +404,7 @@ function changeDomain(id: string) {
   >
     <header class="field-head">
       <div>
-        <span class="field-context"><i />华兴 · 接管准备</span>
+        <span class="field-context"><i />{{ factoryLabel }} · 接管准备</span>
         <h2 id="field-title">现场资料就绪</h2>
       </div>
       <div class="field-summary">
@@ -412,7 +414,7 @@ function changeDomain(id: string) {
           ><b>{{ page ? all - unresolved : "—" }}</b> 资料齐备</span
         >
       </div>
-      <button class="field-download" :disabled="!!busy" @click="download">
+      <button v-if="templateAvailable" class="field-download" :disabled="!!busy" @click="download">
         <Download :size="16" />现场填写模板
       </button>
     </header>

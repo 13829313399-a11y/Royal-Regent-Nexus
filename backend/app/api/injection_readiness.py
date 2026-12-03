@@ -1,9 +1,9 @@
-"""Huaxing field verification, scoped evidence and immutable review receipts."""
+"""Factory field verification, scoped evidence and immutable review receipts."""
 
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import Field, field_validator
 from sqlalchemy.orm import Session
@@ -14,6 +14,7 @@ from app.services.injection_planning import importing, master_data, readiness
 from app.services.injection_planning.authz import Scope, get_scope, revalidator
 
 router = APIRouter(prefix="/readiness")
+SITE_TEMPLATES = {"huaxing": ("huaxing-site-intake.xlsx", "华兴现场资料核对模板.xlsx")}
 ScopeDependency = Depends(get_scope)
 DbDependency = Depends(get_db)
 RowKey = Annotated[str, Field(min_length=3, max_length=200)]
@@ -91,14 +92,12 @@ def evidence(key: RowKey, scope: Scope = ScopeDependency, db: Session = DbDepend
 @router.get("/template")
 def template(scope: Scope = ScopeDependency):
     readiness.permissions(scope)
-    path = (
-        Path(__file__).resolve().parents[1]
-        / "assets"
-        / "injection"
-        / "huaxing-site-intake.xlsx"
-    )
+    if scope.factory not in SITE_TEMPLATES:
+        raise HTTPException(404, "本厂暂无已核实的现场资料模板")
+    asset, filename = SITE_TEMPLATES[scope.factory]
+    path = Path(__file__).resolve().parents[1] / "assets" / "injection" / asset
     return FileResponse(
         path,
-        filename="华兴现场资料核对模板.xlsx",
+        filename=filename,
         headers={"Cache-Control": "private, no-store"},
     )

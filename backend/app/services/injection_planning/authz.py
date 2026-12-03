@@ -5,10 +5,17 @@ from app.models.auth import AuthSession, AuthUserAuthorizationRevision
 from app.services.auth import authenticated_session_user
 from app.core.config import settings
 from app.services.auth import AuthContext, authorization_decision, get_current_user
+from app.services.internal_members import is_internal
 from .catalog import ACTIONS, FACTORIES
 
 
 EMPLOYEE_VIEWS = frozenset({"board_read", "history_read"})
+
+
+def operating_factories() -> tuple[str, ...]:
+    if settings.injection_planning_employee_operations_enabled:
+        return FACTORIES
+    return ("huaxing",) if settings.injection_planning_huaxing_enabled else ()
 
 
 def revalidator(request, db):
@@ -47,21 +54,20 @@ class Scope:
     factory: str
     user: AuthContext
 
-    def employee_view(self, action: str) -> bool:
-        return (
-            settings.injection_planning_employee_read_enabled
-            and self.factory in FACTORIES
-            and action in EMPLOYEE_VIEWS
-        )
+    def employee_access(self, action: str) -> bool:
+        return self.factory in FACTORIES and (
+            (settings.injection_planning_employee_operations_enabled and action in ACTIONS)
+            or (settings.injection_planning_employee_read_enabled and action in EMPLOYEE_VIEWS)
+        ) and is_internal(self.user)
 
     def enabled_for(self, action: str) -> bool:
-        return self.enabled or self.employee_view(action)
+        return self.enabled or self.employee_access(action)
 
     def allows(self, action: str) -> bool:
         code = "injection_planning:" + action
-        if self.employee_view(action):
-            # A board spans departments. Check the entire factory so an effective
-            # personal deny cannot be bypassed by reading through another department.
+        if self.employee_access(action):
+            # Default access spans departments. An effective personal deny in the
+            # selected factory must still apply to that action.
             allowed, source, _, _ = authorization_decision(self.user, code, self.factory)
             return allowed or source == "default"
         # Only concrete-factory assignments participate. Retain all denies,
@@ -92,7 +98,7 @@ class Scope:
 
     @property
     def enabled(self) -> bool:
-        return self.factory == "huaxing" and settings.injection_planning_huaxing_enabled
+        return self.factory in operating_factories()
 
     def require(self, *actions: str):
         if not all(self.allows(a) for a in actions):

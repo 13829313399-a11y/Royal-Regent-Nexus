@@ -13,10 +13,11 @@ from app.db import SessionLocal
 from app.models.auth import AuthUser
 from app.models.injection_planning import tables as T
 from app.services.auth import build_auth_context
-from .authz import Scope
+from .authz import Scope, operating_factories
 from .importing import root, original
 from .ledger import eq, epoch, find, now, uid
 from .workbook import read_workbook
+from .workbook_layout import source_matches_factory
 
 LIMIT_OUTPUT = 96 * 1024 * 1024
 
@@ -29,7 +30,7 @@ def validate_installed(engine):
             any(t.name not in names for key, t in T.items() if key not in ("solver_jobs","solver_images","solver_dispatch"))
             or "alembic_version" not in names
         ):
-            raise RuntimeError("华兴接管试点须先在获授权的环境完成 0207 迁移")
+            raise RuntimeError("注塑接管须先在获授权的环境完成 0207 迁移")
         revisions = (
             connection.exec_driver_sql("SELECT version_num FROM alembic_version")
             .scalars()
@@ -80,7 +81,7 @@ def claim():
         row = (
             db.execute(
                 sa.select(t)
-                .where(t.c.factory_id == "huaxing", eligible)
+                .where(t.c.factory_id.in_(operating_factories()), eligible)
                 .order_by(t.c.updated_at)
                 .limit(1)
                 .with_for_update(skip_locked=True)
@@ -187,6 +188,8 @@ async def run(job):
     f, ident, lease, sha = job
     process = None
     try:
+        if not source_matches_factory(f, sha):
+            raise ValueError("source_factory_mismatch")
         mode = await asyncio.to_thread(check, job)
         if not mode:
             return
@@ -229,7 +232,7 @@ async def run(job):
         reason = (
             str(exc)
             if str(exc)
-            in ("parse_timeout", "authorization_changed", "workbook_rejected")
+            in ("parse_timeout", "authorization_changed", "workbook_rejected", "source_factory_mismatch")
             else "processing_failed"
         )
         await asyncio.to_thread(failed, job, reason)

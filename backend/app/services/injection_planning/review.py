@@ -3,6 +3,7 @@ from fastapi import HTTPException
 
 from app.models.injection_planning import tables as T
 
+from .importing import intake_batch
 from .ledger import command, eq, find, insert, now
 from .workbook import KNOWN, ordinal
 from .workbook_layout import ALIASES, V2, allowed_end, layout_for, plan_sheet
@@ -44,7 +45,7 @@ def bind(db, f, batch, profile_id, mapping, end_row):
 def approve(db, scope, body, verify):
     def apply(_):
         f = scope.factory
-        b = find(db, "batches", f, body.batch_id, lock=True)
+        b = intake_batch(db, f, body.batch_id, lock=True)
         if b["state"] != "ready":
             raise HTTPException(409, "先完成原件解析")
         cov = b["coverage"]
@@ -121,7 +122,7 @@ def retire(db, scope, profile_id, body, verify):
 
 def templates(db, scope, batch_id):
     scope.require("import_preview")
-    batch = find(db, "batches", scope.factory, batch_id)
+    batch = intake_batch(db, scope.factory, batch_id)
     t = T["profiles"]
     return (
         db.execute(
@@ -142,7 +143,7 @@ def templates(db, scope, batch_id):
 def use_template(db, scope, batch_id, body, verify):
     def apply(_):
         f = scope.factory
-        batch = find(db, "batches", f, batch_id, lock=True)
+        batch = intake_batch(db, f, batch_id, lock=True)
         if batch["version"] != body.batch_version or batch["state"] != "ready":
             raise HTTPException(409, "批次已变化")
         profile = find(db, "profiles", f, body.profile_id)
@@ -167,7 +168,7 @@ def decide(db, scope, batch_id, body, verify):
 
     def apply(_):
         f = scope.factory
-        b = find(db, "batches", f, batch_id, lock=True)
+        b = intake_batch(db, f, batch_id, lock=True)
         if b["state"] != "ready" or b["version"] != body.batch_version:
             raise HTTPException(409, "核对批次已变化")
         ids = [d.row_id for d in body.decisions]

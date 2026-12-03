@@ -319,7 +319,9 @@ watch(
       />
       <OptimizationCenter v-else-if="activeTab === 'optimizer'" :api="api" :actions="access.actions"
         @dirty="dirty = $event" @saving="optimizerSaving = $event" @draft="(id,demand) => router.push({ path: route.path, query: { ...route.query, view: 'schedule', draft: id, demand } })" />
-      <ReadinessDesk v-else-if="activeTab === 'readiness'" :api="api" :actions="access.actions" :identity="accessIdentity" @dirty="dirty = $event" @saving="optimizerSaving = $event" />
+      <ReadinessDesk v-else-if="activeTab === 'readiness'" :api="api" :actions="access.actions" :identity="accessIdentity"
+        :factory-label="factoryLabel" :template-available="access.readiness_template_available === true"
+        @dirty="dirty = $event" @saving="optimizerSaving = $event" />
       <ShopFloor v-else-if="activeTab === 'board'" :api="api" />
       <ProductionHistory v-else-if="activeTab === 'history'" :api="api" :actions="access.actions" />
       <ImportPanel

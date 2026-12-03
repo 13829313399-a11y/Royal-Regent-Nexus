@@ -60,6 +60,8 @@ async function workspace(
     attachTo: document.body,
     props: {
       identity: "test-huaxing-engineer",
+      factoryLabel: "华兴",
+      templateAvailable: true,
       api: { get, post, fieldTemplate: vi.fn() } as unknown as PlanningApi,
       actions: ["read", "master_write"],
     },
@@ -70,6 +72,14 @@ async function workspace(
 }
 
 describe("独立复核 · 资料来源与在途操作", () => {
+  it("接管准备显示当前厂区，只提供已登记的现场模板", async () => {
+    const w = await workspace(() => page());
+    expect(w.get(".field-download").text()).toContain("现场填写模板");
+    await w.setProps({ factoryLabel: "华康 A", templateAvailable: false });
+    expect(w.get(".field-context").text()).toContain("华康 A");
+    expect(w.find(".field-download").exists()).toBe(false);
+  });
+
   it.each([
     ["计划表", "I", "M"],
     ["Sheet1", "J", "N"],

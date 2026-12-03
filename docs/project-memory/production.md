@@ -37,11 +37,13 @@ P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang
 <a id="injection"></a>
 ## 四厂注塑排产入口
 
-华兴、华登、华康 A/B 的生产部入口共用 `/modules/production/injection-scheduling`。工作区核验请求厂区及登录状态。启用临时开关 `INJECTION_PLANNING_EMPLOYEE_READ_ENABLED` 后，已登录员工可查看四厂各自的已发布车间看板和生产历史。页面按所选厂区取数，未发布时显示空态。明确拒绝仍生效。关闭开关恢复具体厂区、部门和动作授权。该开关不授予接管、排程编辑、发布、成本、导出或原件下载权限。华兴开关 `INJECTION_PLANNING_HUAXING_ENABLED` 默认关闭。新接口使用 `/api/injection-planning`。旧排程 API、曜灵查询和专属权限已退役。啤办使用 `/api/injection`。
+华兴、华登、华康 A/B 的生产部入口共用 `/modules/production/injection-scheduling`。登录会话和明确厂区由 `/api/injection-planning` 核验。临时设置 `INJECTION_PLANNING_EMPLOYEE_OPERATIONS_ENABLED=true` 后，内部员工可在四厂办理导入、映射确认、日计划修改及发布、成本、原件下载、班次报工和其余注塑动作。记录仍按厂区和实际办理人保存，显式拒绝、业务校验、版本和发布条件继续生效。华兴现场核对模板和两份已核实的华兴原件只适用于华兴。其他厂区用本厂原件核对映射和接管范围。
+
+API 与可选的独立求解 worker 均读取 `.env.production`。在所有相关服务使用同一开关，更新配置后重建容器以生效。关闭员工操作开关后恢复原有华兴试点 `INJECTION_PLANNING_HUAXING_ENABLED` 和具体岗位授权。此时 `INJECTION_PLANNING_EMPLOYEE_READ_ENABLED=true` 可继续向内部员工开放四厂的已发布车间看板与生产历史。两个员工开关默认均关闭。旧排程 API、曜灵查询和专属权限已退役。啤办使用 `/api/injection`。
 
 P1 领域使用版本化主档、私有原件、分组冻结、有效啤期初与源行分摊。确认、冲正、映射批准及原件/成本各有独立权限。0204–0206 继承 0203；启动时不会用 create_all 补齐接管表。资料员选择上海交班截止，核对班次和现场证据。华兴旧 v1 原件第 273 行起为参考。新版按独立签名读取 Sheet1、N 累计及 BB 起的班次。11 月 26 日原件的排机和待排区均须现场确认。其他三厂尚待真实样本。标准机安日目标、现场工艺、日历和质量放行参数须按来源和有效期核实。受管隔离库验证与真实接管签认分别记录。业务、排产及字段口径沿用六份审核合同。[四厂注塑排产 PRD](../injection-planning/PRD.md)、[数据合同](../injection-planning/DATA_CONTRACT.md)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)、[UI 简报](../injection-planning/UI_BRIEF.md)、[阶段验收](../injection-planning/IMPLEMENTATION_PLAN.md)
 
-P2 在同一入口按专岗开放日计划、手工草稿与发布、班次和现场、大屏及历史。0207 继承 0206。正式指令为厂区当前发布快照；有效啤实绩、逐笔更正、实时预测独立。日计划按需求汇总一次期初，分列待生产与超啤；业务日白夜班按核准班界，班组另行确认。显式授权的车间屏只读取发布投影。操作用厂区修订、受权本人回执及数据库事务；发布受 H01–H10、已占用实体模和锁定任务保护。机安标准、工艺例外、日历与质量须有本厂生效版本。现场试运行和正式部署另行签认。[日计划 API](../../backend/app/api/injection_daily.py) · [日计划工作台](../../src/features/injection-planning/DailyWorkspace.vue)
+P2 在同一入口提供日计划、手工草稿与发布、班次和现场、大屏及历史。0207 继承 0206。正式指令为厂区当前发布快照；有效啤实绩、逐笔更正、实时预测独立。日计划按需求汇总一次期初，分列待生产与超啤；业务日白夜班按核准班界，班组另行确认。显式授权的车间屏只读取发布投影。操作用厂区修订、受权本人回执及数据库事务；发布受 H01–H10、已占用实体模和锁定任务保护。机安标准、工艺例外、日历与质量须有本厂生效版本。现场试运行和正式部署另行签认。[日计划 API](../../backend/app/api/injection_daily.py) · [日计划工作台](../../src/features/injection-planning/DailyWorkspace.vue)
 
 P2.6 沿用四厂原路径，使用 `fullPage` 及显式 `factory`，以 `view` 定位岗位页面。日计划默认通栏底表，手工排程按需展开完整双机对照。正式队列与草稿各有明确版本依据，日计划工艺依据、拟定机位与服务端校验分列。用户体验和现场参数分别签认。[岗位视图定义](../../src/features/injection-planning/navigation.ts) · [UI 简报](../injection-planning/UI_BRIEF.md)
 
@@ -53,7 +55,7 @@ P2.6 沿用四厂原路径，使用 `fullPage` 及显式 `factory`，以 `view` 
 
 ### 注塑 P4 智能排产
 
-华兴在原全页的 `view=optimizer` 提供增量、急单、故障与显式全局范围的可解释试算。请核对后端开关、0208 作业与 0209 计算快照、同厂权限和现场修订。跨版本影子复演与 P2 受权发布是独立操作。新的机台、色级、工艺和目标参数由本厂确认，其他厂仍需单独验证输入与授权。[智能排产 API](../../backend/app/api/injection_optimizer.py) · [排产合同](../injection-planning/SCHEDULER_CONTRACT.md)
+注塑厂区在原全页的 `view=optimizer` 提供增量、急单、故障与显式全局范围的可解释试算。请核对后端开关、0208 作业与 0209 计算快照、同厂权限和现场修订。跨版本影子复演与 P2 受权发布是独立操作。新的机台、色级、工艺和目标参数由本厂确认，其他厂仍需单独验证输入与授权。[智能排产 API](../../backend/app/api/injection_optimizer.py) · [排产合同](../injection-planning/SCHEDULER_CONTRACT.md)
 
 <a id="three-d"></a>
 ## 华康 A 3D 打印

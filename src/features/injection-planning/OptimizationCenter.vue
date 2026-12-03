@@ -30,6 +30,7 @@ import {
   PanelLeftOpen,
 } from "@lucide/vue";
 import type { PlanningApi } from "@/api/injectionPlanning";
+import { factoryNames, isPlanningFactory } from "./navigation";
 import OptimizationChart from "./OptimizationChart.vue";
 import { modeNames, runState, strategyNames } from "./optimizerTypes";
 import { hourMinute } from "./assistTypes";
@@ -376,7 +377,7 @@ const {
             <div>
               <span class="opt-kicker"
                 ><Factory :size="13" />
-                {{ scope?.factory_id === "huaxing" ? "华兴厂区" : "厂区" }} ·
+                {{ isPlanningFactory(scope?.factory_id) ? factoryNames[scope.factory_id] + "厂区" : "厂区" }} ·
                 计算输入</span
               >
               <h3>选择本次可调整的订单</h3>

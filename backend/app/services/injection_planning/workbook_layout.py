@@ -158,6 +158,10 @@ SAMPLE_REGIONS = {
 }
 
 
+def source_matches_factory(factory, fingerprint):
+    return factory == "huaxing" or fingerprint not in SAMPLE_REGIONS
+
+
 def layout_for(coverage):
     # Pre-versioned P1 batches were parsed only against the original V1 layout.
     meta = coverage.get("layout")

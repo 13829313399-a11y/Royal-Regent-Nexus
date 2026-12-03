@@ -14,7 +14,7 @@ from .forecast import refs
 from .importing import approved_profile
 from .ledger import command, digest, now, revision
 from .workbook import KNOWN
-from .workbook_layout import layout_for, plan_sheet, reviewed_source
+from .workbook_layout import layout_for, plan_sheet, reviewed_source, source_matches_factory
 
 DOMAINS = {
     "machine": ("机台能力", "engineering"),
@@ -34,8 +34,6 @@ def permissions(scope):
     keys = ("read", *PLANNING, *IMPORT)
     grant = next((k for k in keys if scope.allows(k)), None)
     scope.require(grant or "read")
-    if scope.factory != "huaxing":
-        raise HTTPException(403, "本阶段只开放华兴现场准备")
     return (
         scope.allows("read"),
         any(scope.allows(k) for k in PLANNING),
@@ -374,7 +372,7 @@ def opening_rows(db, scope, facts):
 
 
 def import_rows(db, scope):
-    b, r = T["batches"], T["rows"]
+    b, r, s = T["batches"], T["rows"], T["sources"]
     batches = (
         db.execute(
             sa.select(
@@ -385,7 +383,9 @@ def import_rows(db, scope):
                 b.c.profile_id,
                 b.c.region_end,
                 b.c.version,
-            ).where(b.c.factory_id == scope.factory)
+                s.c.digest,
+            ).join(s, (s.c.id == b.c.source_id) & (s.c.factory_id == b.c.factory_id))
+            .where(b.c.factory_id == scope.factory)
         )
         .mappings()
         .all()
@@ -402,12 +402,16 @@ def import_rows(db, scope):
         ident = batch["id"]
         if batch["state"] == "cancelled":
             continue
+        info = batch["coverage"] or {}
+        if not all(source_matches_factory(scope.factory, value) for value in (batch["digest"], info.get("sha256"))):
+            yield record("source", ident, "批次 " + ident[:10], ["该原件已核实属于华兴，请选择本厂原件"],
+                         {"kind": "imports", "batch": ident}, batch["version"])
+            continue
         issues = []
         if batch["state"] not in ("ready", "confirmed"):
             issues.append("原件状态：" + batch["state"])
         if not batch["profile_id"] or not batch["region_end"]:
             issues.append("字段映射或接管行界尚未批准")
-        info = batch["coverage"] or {}
         yield record(
             "source",
             ident,

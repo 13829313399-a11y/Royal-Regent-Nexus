@@ -5,18 +5,18 @@ from fastapi import HTTPException
 
 from app.models.injection_planning import tables as T
 
-from .ledger import find
-from .workbook_layout import plan_sheet
+from .importing import intake_batch
+from .workbook_layout import SAMPLE_REGIONS, plan_sheet
 
 
 def report(db, scope, ident, offset, limit):
     scope.require("import_preview")
     f = scope.factory
-    batch = find(db, "batches", f, ident)
+    batch = intake_batch(db, f, ident)
     if batch["mode"] != "incremental":
         raise HTTPException(422, "此项适用于增量需求")
-    rows, batches = T["rows"], T["batches"]
-    previous = db.execute(
+    rows, batches, sources = T["rows"], T["batches"], T["sources"]
+    prior_batches = (
         sa.select(batches.c.id)
         .where(
             batches.c.factory_id == f,
@@ -28,7 +28,15 @@ def report(db, scope, ident, offset, limit):
         )
         .order_by(batches.c.updated_at.desc(), batches.c.id)
         .limit(1)
-    ).scalar()
+    )
+    if f != "huaxing":
+        prior_batches = prior_batches.join(
+            sources, (sources.c.id == batches.c.source_id) & (sources.c.factory_id == batches.c.factory_id)
+        ).where(
+            sources.c.digest.not_in(SAMPLE_REGIONS),
+            sa.func.coalesce(batches.c.coverage["sha256"].as_string(), "").not_in(SAMPLE_REGIONS),
+        )
+    previous = db.scalar(prior_batches)
 
     def scope_rows(batch_id):
         ids = set()

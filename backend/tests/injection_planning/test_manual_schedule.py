@@ -32,6 +32,10 @@ def quantity(value, unit):
 
 @pytest.fixture
 def flow(db, scope):
+    return seed_schedule(db, scope)
+
+
+def seed_schedule(db, scope):
     stamp = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
     def master(kind, code, **fields):

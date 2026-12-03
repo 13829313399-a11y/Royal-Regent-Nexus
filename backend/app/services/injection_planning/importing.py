@@ -12,7 +12,7 @@ from app.models.injection_planning import tables as T
 
 from .ledger import epoch, eq, find, insert, now
 from .workbook import KNOWN, MAX_FILE, file_digest
-from .workbook_layout import V1, layout_for, plan_sheet, reviewed_source
+from .workbook_layout import V1, layout_for, plan_sheet, reviewed_source, source_matches_factory
 
 # Each anchor points to the original Huaxing evidence. An empty anchor denotes
 # a row-level decision, with no single source cell or proposed value.
@@ -54,6 +54,26 @@ def original(factory, digest):
     return root(factory) / (digest + ".xlsx")
 
 
+def require_source_factory(factory, digest):
+    if not source_matches_factory(factory, digest):
+        raise HTTPException(422, "该原件已核实属于华兴，请选择本厂原件")
+
+
+def intake_batch(db, factory, ident, *, lock=False):
+    batches, sources = T["batches"], T["sources"]
+    query = (
+        sa.select(batches, sources.c.digest.label("source_digest"))
+        .join(sources, eq(sources, factory, batches.c.source_id))
+        .where(eq(batches, factory, ident))
+    )
+    batch = db.execute(query.with_for_update(of=batches) if lock else query).mappings().first()
+    if batch is None:
+        raise HTTPException(404, "本厂记录不存在")
+    require_source_factory(factory, batch["source_digest"])
+    require_source_factory(factory, (batch["coverage"] or {}).get("sha256"))
+    return batch
+
+
 async def upload(request, db, scope, mode, verify):
     scope.require("import_preview")
     if request.headers.get("content-type", "").split(";")[0] not in (
@@ -88,6 +108,8 @@ async def upload(request, db, scope, mode, verify):
         if not size or not zipped:
             raise HTTPException(422, "文件缺少 XLSX 压缩包头")
         f = scope.factory
+        hexdigest = sha.hexdigest()
+        require_source_factory(f, hexdigest)
         table = T["factories"]
         db.execute(
             table.update().where(table.c.id == f).values(revision=table.c.revision)
@@ -95,7 +117,6 @@ async def upload(request, db, scope, mode, verify):
         scope = verify(scope)
         scope.require("import_preview")
         s, b = T["sources"], T["batches"]
-        hexdigest = sha.hexdigest()
         existing = (
             db.execute(sa.select(s).where(s.c.factory_id == f, s.c.digest == hexdigest))
             .mappings()
@@ -225,7 +246,7 @@ def approved_profile(db, factory, batch):
 
 def batch_info(db, scope, ident):
     review_scope(scope, template=True)
-    b = find(db, "batches", scope.factory, ident)
+    b = intake_batch(db, scope.factory, ident)
     if not any(
         scope.allows(a)
         for a in ("import_preview", "import_confirm", "template_approve")
@@ -393,7 +414,7 @@ def rows_page(
     row_id=None,
 ):
     scope.require("import_preview")
-    batch = find(db, "batches", scope.factory, ident)
+    batch = intake_batch(db, scope.factory, ident)
     coverage = batch["coverage"]
     layout, sheet = layout_for(coverage), plan_sheet(coverage)
     known = reviewed_source(coverage)
@@ -528,7 +549,11 @@ def transition(db, scope, batch_id, version, state, verify):
         ft.update().where(ft.c.id == scope.factory).values(revision=ft.c.revision)
     )
     verify(scope).require("import_preview")
-    item = find(db, "batches", scope.factory, batch_id, lock=True)
+    # A legacy mismatched source can be cancelled, but must not be requeued.
+    item = (
+        intake_batch(db, scope.factory, batch_id, lock=True)
+        if state == "queued" else find(db, "batches", scope.factory, batch_id, lock=True)
+    )
     allowed = (
         ("failed", "cancelled") if state == "queued" else ("queued", "parsing", "ready")
     )
