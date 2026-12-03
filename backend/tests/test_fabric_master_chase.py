@@ -90,12 +90,15 @@ def test_master_candidates_require_confirmation_preserve_receipt_snapshots_and_e
         assert client.post(MASTER, json=body).json() == record
         assert client.post(MASTER, json={**body, "name": "different"}).status_code == 409
         assert client.post(MASTER, json=master()).status_code == 409
-        location = client.post(MASTER, json=master("LOCATION", "A1", "布料货架一", id="fabric-A1", expected_revision=1, data={"warehouse": "布料一仓"})).json()
+        location = client.post(MASTER, json=master("LOCATION", "A1", "布料货架一", id="fabric-A1", expected_revision=1,
+                                                  data={"warehouse": "布料一仓", "category": "FABRIC"})).json()
         assert location["status"] == "ACTIVE"
         line = stored(client)["items"][0]
         detail = client.get(f"{BASE}/lines/{line['id']}", params={"factory_id": "huakang-c"}).json()
         assert detail["material_category"] == "FABRIC" and any(r["code"] == "A1" for r in detail["available_locations"])
-        posted = receive(client, line, request(line, batches=[{"quantity": "10", "location": "A1", "dye_lot": "0001"}])).json()
+        response = receive(client, line, request(line, batches=[{"quantity": "10", "location": "A1", "dye_lot": "0001"}]))
+        assert response.status_code == 200, response.text
+        posted = response.json()
         assert posted["master_references"]["material"]["revision"] == 1
         update = {**body, "id": record["id"], "expected_revision": 1, "request_id": str(uuid4()), "status": "INACTIVE"}
         assert client.post(MASTER, json=update).status_code == 200
@@ -153,6 +156,7 @@ def test_master_and_chase_use_import_permission_and_explicit_denies(monkeypatch)
     from dataclasses import replace
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
+        assert client.get(BASE + "/imports", params={"factory_id": "huakang-c"}).json()["can_import"] is True
         save(client, book([row()]))
         line = stored(client)["items"][0]
         from test_raw_material_api import create_fixed_position_user
@@ -164,6 +168,10 @@ def test_master_and_chase_use_import_permission_and_explicit_denies(monkeypatch)
             actor = auth.build_auth_context(db, db.get(models.AuthUser, "user-fabric_manager"))
         denied = replace(actor, overrides=(auth.AuthOverrideContext(id="deny", permission_code="fabric_warehouse:import", effect="deny", factory_id="huakang-c", department="pmc-warehouse"),))
         client.app.dependency_overrides[auth.get_current_user] = lambda: denied
+        history = client.get(BASE + "/imports", params={"factory_id": "huakang-c"}).json()
+        assert history["can_import"] is False and not history["items"][0]["can_withdraw"]
+        from test_fabric_procurement import upload
+        assert upload(client, book([row()])).status_code == 403
         assert client.get(MASTER, params={"factory_id": "huakang-c", "kind": "MATERIAL"}).json()["can_manage"] is False
         assert client.post(MASTER, json=master()).status_code == 403
         assert resolve(client, line)[0].status_code == 403

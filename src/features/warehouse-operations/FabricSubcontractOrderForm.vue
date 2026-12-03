@@ -40,7 +40,7 @@ function submit() {
       <Button v-if="outputs.length > 1" type="button" variant="ghost" @click="outputs.splice(i,1)">移除</Button>
     </div>
     <Button type="button" variant="outline" @click="outputs.push({id:'',quantity:''})">添加产物</Button>
-    <h3>计划投入原料</h3><p class="sub-note">可以在开单后选料。仓管确认实发时扣减相应批次。</p>
+    <h3>计划投入原料</h3><p class="sub-note">可以在开单后选料。确认实发时扣减对应批次。回仓客户名称按净实发原料带出。</p>
     <div v-for="(line, i) in inputs" :key="i" class="sub-line">
       <label>原料批次<select v-model="line.id" required><option value="">请选择库存批次</option><option v-for="b in data.stock" :key="b.id" :value="b.id" :disabled="inputs.some(r => r !== line && r.id === b.id)">{{ batchLabel(b) }}</option></select></label>
       <label>计划投入数量<input v-model="line.quantity" type="text" inputmode="decimal" pattern="(?:[0-9]{1,12})(?:[.][0-9]{1,6})?" required /></label>

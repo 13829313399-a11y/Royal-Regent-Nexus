@@ -1,5 +1,5 @@
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from datetime import date
 from uuid import UUID
 from fastapi.responses import Response
@@ -9,7 +9,9 @@ from app.services.auth import AuthContext, can, get_current_user
 from app.schemas.warehouse_operations import WarehouseDocumentRequest, WarehouseLocationSave, WarehouseBulkIssue
 from app.services import warehouse_locations
 from app.services import warehouse_operations as service
+from app.core.time import business_now
 from app.schemas.fabric_inventory_setup import CountCreate, CountAction
+from app.schemas.fabric_receiving import ReceiptMetadataRequest
 from app.services import fabric_inventory_setup as setup
 from app.services import fabric_legacy_stock
 from app.services import fabric_subcontract
@@ -39,7 +41,9 @@ def save_issue_group(payload: GroupSave, db: Session = Depends(get_db), actor: A
 def preview_issue_group(payload: GroupPreview, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     group_access(actor, payload.factory_id)
     from fastapi.responses import JSONResponse
-    return JSONResponse(fabric_issue_groups.preview(db, actor, payload), headers={'Cache-Control': 'no-store'})
+    with service.read_snapshot(db) as reader:
+        plan = fabric_issue_groups.preview(reader, actor, payload)
+    return JSONResponse(plan, headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/fabric/issue-groups/issue')
@@ -67,6 +71,30 @@ def setup_access(actor, factory_id, action='read'):
     if not permissions['read'] or not permissions[action]:
         raise HTTPException(403, '无布料仓本项权限；期初和盘点入账需要库存更正权限')
     return permissions
+
+
+def receipt_metadata_access(actor, factory_id):
+    permissions = capabilities(actor, 'fabric', factory_id)
+    if not permissions['read'] or not permissions['correct']:
+        raise HTTPException(403, '更正入库标识需要当前布料仓更正权限')
+
+
+@router.get('/fabric/receipt-metadata')
+def receipt_metadata(factory_id: str, receipt_id: str | None = Query(None, max_length=64),
+                     batch_id: str | None = Query(None, max_length=64),
+                     db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    receipt_metadata_access(actor, factory_id)
+    from app.services.fabric_receipt_metadata import preview
+    with service.read_snapshot(db) as reader:
+        return preview(reader, receipt_id, batch_id)
+
+
+@router.post('/fabric/receipt-metadata')
+def correct_receipt_metadata(payload: ReceiptMetadataRequest, db: Session = Depends(get_db),
+                             actor: AuthContext = Depends(get_current_user)):
+    receipt_metadata_access(actor, payload.factory_id)
+    from app.services.fabric_receipt_metadata import correct
+    return correct(db, actor, payload)
 
 
 def processor_access(actor, factory_id):
@@ -165,8 +193,9 @@ def quantity_monthly(db, actor, factory_id, month, direction, channel, party_key
     if not capabilities(actor, 'fabric', factory_id)['read']:
         raise HTTPException(403, '无布料仓月度数量查询权限')
     from app.services.fabric_quantity_monthly import report
-    return report(db, month, direction, channel, party_key, search, unit, date_order, source=source,
-                  include_purchase_price=can(actor, 'fabric_warehouse:read', factory_id, 'pmc-warehouse'))
+    with service.read_snapshot(db) as reader:
+        return report(reader, month, direction, channel, party_key, search, unit, date_order, source=source,
+                      include_purchase_price=can(actor, 'fabric_warehouse:read', factory_id, 'pmc-warehouse'))
 
 
 @router.get('/fabric/monthly')
@@ -192,6 +221,40 @@ def export_monthly(factory_id: str, month: str, direction: str = '', channel: st
         headers={'Cache-Control': 'no-store', 'Content-Disposition': f'attachment; filename="fabric-{month}-quantities.xlsx"'})
 
 
+@router.get('/fabric/customer-names')
+def fabric_customer_names(factory_id: str, search: str = Query('', max_length=255),
+                          db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    if not capabilities(actor, 'fabric', factory_id)['read'] and not can(actor, 'fabric_warehouse:receive', factory_id, 'pmc-warehouse'):
+        raise HTTPException(403, '无布料仓客户名称查询权限')
+    from app.services.fabric_customer_inventory import suggestions
+    with service.read_snapshot(db) as reader:
+        return {'items': suggestions(reader, search)}
+
+
+@router.get('/fabric/customer-inventory')
+def fabric_customer_inventory(factory_id: str, through: date | None = None, customer: str | None = Query(None, max_length=255),
+                              search: str = Query('', max_length=255), warehouse: str = Query('', max_length=128),
+                              location_key: str = Query('', max_length=260), currency: str | None = Query(None, max_length=16),
+                              export: bool = False, version: str = Query('', max_length=64),
+                              db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    if not capabilities(actor, 'fabric', factory_id)['read']:
+        raise HTTPException(403, '无布料仓客户库存查询权限')
+    if through and through > business_now().date():
+        raise HTTPException(422, '库存截止日期不能晚于今天')
+    from fastapi.responses import JSONResponse
+    from app.services.fabric_customer_inventory import export_xlsx, report
+    with service.read_snapshot(db) as reader:
+        result = report(reader, through=through.isoformat() if through else None, customer=customer,
+                        search=search, warehouse=warehouse, location_key=location_key, currency=currency)
+    headers = {'Cache-Control': 'no-store'}
+    if not export:
+        return JSONResponse(result, headers=headers)
+    if version and version != result['version']:
+        raise HTTPException(409, '客户库存已变化，请刷新后重新导出')
+    headers['Content-Disposition'] = 'attachment; filename="fabric-customer-inventory.xlsx"'
+    return Response(export_xlsx(result), media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', headers=headers)
+
+
 @router.get('/fabric/order-summary')
 def order_summary(factory_id: str, date_from: str = '', date_to: str = '', search: str = '', supplier: str = '',
                   db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
@@ -199,7 +262,9 @@ def order_summary(factory_id: str, date_from: str = '', date_to: str = '', searc
         raise HTTPException(403, '无布料仓订单收发查询权限')
     from fastapi.responses import JSONResponse
     from app.services.fabric_order_summary import report
-    return JSONResponse(report(db, date_from, date_to, search, supplier), headers={'Cache-Control': 'no-store'})
+    with service.read_snapshot(db) as reader:
+        result = report(reader, date_from, date_to, search, supplier)
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
 
 @router.get('/fabric/return-limit')
@@ -207,13 +272,22 @@ def return_limit(factory_id: str, issue_id: str, day: date,
                  db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     if not capabilities(actor, 'fabric', factory_id)['read']:
         raise HTTPException(403, '无布料仓收发查询权限')
-    service.ensure_schema(db)
-    service.lock_cutting_returns(db)
-    _, entries = service.projection(db, 'fabric')
-    limit = service.warehouse_return_limits(db, entries, day, issue_id).get(issue_id)
+    with service.read_snapshot(db) as reader:
+        service.ensure_schema(reader)
+        _, entries = service.projection(reader, 'fabric')
+        limit = service.warehouse_return_limits(reader, entries, day, issue_id).get(issue_id)
     if limit is None:
         raise HTTPException(404, '原裁床发料单不存在或已冲销')
     return limit
+
+
+@router.get('/fabric/pending-requests')
+def pending_requests(factory_id: str, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    if not capabilities(actor, 'fabric', factory_id)['read']:
+        raise HTTPException(403, '无当前仓库收发查询权限')
+    from app.services.fabric_pending_requests import summary
+    from fastapi.responses import JSONResponse
+    return JSONResponse(summary(db), headers={'Cache-Control': 'no-store'})
 
 
 @router.get('/{warehouse}')
@@ -222,6 +296,11 @@ def workspace(warehouse: Warehouse, factory_id: str, include_cutting_returns: bo
     permissions = capabilities(actor, warehouse, factory_id)
     if not permissions['read']:
         raise HTTPException(403, '无当前仓库收发查询权限')
+    if warehouse == 'fabric' and include_cutting_returns:
+        with service.read_snapshot(db) as reader:
+            data = service.workspace(reader, warehouse, include_cutting_returns=True,
+                                     include_order_progress=include_order_progress)
+        return {**data, 'permissions': permissions}
     return {**service.workspace(db, warehouse, include_cutting_returns=include_cutting_returns,
                                 include_order_progress=include_order_progress), 'permissions': permissions}
 

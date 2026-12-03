@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { fabricQuantity } from './fabricDisplay'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { ArrowUpRight, Boxes, ClipboardList, Clock3, ScanLine, Truck } from '@lucide/vue'
@@ -9,15 +10,14 @@ import { useAuthStore } from '@/stores/auth'
 import { getApiErrorMessage } from '@/lib/http'
 import { fabricProcurementApi, type PurchaseLine } from '@/api/fabricProcurement'
 import { handoverApi, type PendingDeliveries } from '@/api/materialHandover'
-import { warehouseOperationsApi, type WarehouseDocument } from '@/api/warehouseOperations'
+import { warehouseOperationsApi, type PendingRequestSummary } from '@/api/warehouseOperations'
 import HandoverRejectionSummary from '../material-handover/HandoverRejectionSummary.vue'
 import { WAREHOUSE_FACTORY, WAREHOUSE_HOME } from './navigation'
-import { hasUnissuedRemainder, remaining } from './operations'
 
 const auth = useAuthStore(), route = useRoute()
 const purchases = ref<Awaited<ReturnType<typeof fabricProcurementApi.lines>>>()
 const deliveries = ref<PendingDeliveries>()
-const pendingRequests = ref<WarehouseDocument[]>()
+const pendingRequests = ref<PendingRequestSummary>()
 const purchaseError = ref(''), deliveryError = ref(''), requestError = ref(''), loading = ref(false), updatedAt = ref('')
 let generation = 0, backgroundRead = false
 const base = `${WAREHOUSE_HOME}/fabric-warehouse`
@@ -25,16 +25,12 @@ const warehouseLink = (section: string, view: string, extra: Record<string, stri
 const chaseLink = (tracking = 'OUTSTANDING', orderNo = '') => warehouseLink('receipts', 'pending', { tracking, ...(orderNo ? { order_no: orderNo } : {}) })
 const deliveryLink = (document?: string) => ({ path: `${WAREHOUSE_HOME}/material-handover`, query: { factory: WAREHOUSE_FACTORY, tab: 'documents', deliveries: 'pending', ...(document ? { document } : {}) } })
 const requestLink = (record?: string) => warehouseLink('inventory', 'pending-issues', record ? { record } : {})
-function requestOrderLabel(row: WarehouseDocument) {
-  const order = row.data.cutting_request?.order_no || row.data.production_no
-  return order ? `订单 ${order}` : '未填订单号'
-}
 const scanLink = { path: `${WAREHOUSE_HOME}/material-handover`, query: { factory: WAREHOUSE_FACTORY, tab: 'scan' } }
 const summary = computed(() => purchases.value?.summary)
 const purchaseRows = computed(() => purchases.value?.items.map(line => ({
   id: line.id, title: line.facts.material_name || line.facts.material_code,
   context: `${line.facts.order_no || '未提供采购单号'} · ${line.facts.supplier}`,
-  quantity: line.warehouse_outstanding_quantity == null ? '数量待核对' : `待收 ${line.warehouse_outstanding_quantity} ${line.facts.unit}`,
+  quantity: line.warehouse_outstanding_quantity == null ? '数量待核对' : `待收 ${fabricQuantity(line.warehouse_outstanding_quantity)} ${line.facts.unit}`,
   date: chaseReason(line), overdue: line.tracking?.overdue, to: chaseLink('OUTSTANDING', line.facts.order_no),
 })))
 const deliveryRows = computed(() => deliveries.value?.items.map(row => ({
@@ -44,11 +40,12 @@ const deliveryRows = computed(() => deliveries.value?.items.map(row => ({
   to: deliveryLink(row.id),
 })))
 const deliveryRejections = computed(() => new Map(deliveries.value?.items.map(row => [row.id, row.receipt_rejection])))
-const requestRows = computed(() => pendingRequests.value?.map(row => ({
-  id: row.id, title: row.data.item_name || row.data.item_code, subtitle: row.data.cutting_request?.task_name,
-  context: requestOrderLabel(row), quantity: `待发 ${remaining(row.data.quantity, row.issued_quantity)} ${row.data.unit}`, to: requestLink(row.id),
+const requestRows = computed(() => pendingRequests.value?.items.map(row => ({
+  id: row.id, title: row.item_name, subtitle: row.task_name,
+  context: row.order_no ? `订单 ${row.order_no}` : '未填订单号',
+  quantity: `待发 ${fabricQuantity(row.remaining)} ${row.unit}`, to: requestLink(row.id),
 })))
-const stockLabel = computed(() => deliveries.value ? deliveries.value.stock_totals.map(row => `${row.quantity} ${row.unit}`).join(' · ') || '暂无库存' : '—')
+const stockLabel = computed(() => deliveries.value ? deliveries.value.stock_totals.map(row => `${fabricQuantity(row.quantity)} ${row.unit}`).join(' · ') || '暂无库存' : '—')
 const steps = [
   { title: '采购资料', detail: '导入已下达采购与补数', to: warehouseLink('receipts', 'import-review') },
   { title: '追货与核对', detail: '按复期跟进未到物料', to: chaseLink() },
@@ -72,7 +69,7 @@ async function load(reset = false, background = false) {
   const results = await Promise.allSettled([
     fabricProcurementApi.lines('PENDING', '', 0, 'OUTSTANDING', { sort: 'OVERDUE' }),
     handoverApi().pendingDeliveries(0, 3),
-    warehouseOperationsApi.workspace('fabric'),
+    warehouseOperationsApi.pendingRequests(),
   ])
   if (ticket !== generation) return
   const [purchaseResult, deliveryResult, requestResult] = results
@@ -82,8 +79,7 @@ async function load(reset = false, background = false) {
   else { deliveries.value = undefined; deliveryError.value = getApiErrorMessage(deliveryResult.reason) }
   if (requestResult.status === 'fulfilled') {
     requestError.value = ''
-    pendingRequests.value = requestResult.value.documents.filter(hasUnissuedRemainder)
-      .sort((a, b) => b.business_date.localeCompare(a.business_date) || b.sequence - a.sequence)
+    pendingRequests.value = requestResult.value
   } else { pendingRequests.value = undefined; requestError.value = getApiErrorMessage(requestResult.reason) }
   updatedAt.value = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' }).format(new Date())
   loading.value = false
@@ -118,12 +114,12 @@ onBeforeUnmount(() => { generation++; clearInterval(timer); window.removeEventLi
         <template #rowEvidence="{ id }"><HandoverRejectionSummary v-if="deliveryRejections.get(id)" :summary="deliveryRejections.get(id)!" /></template>
       </WarehouseTodoPanel>
       <WarehouseTodoPanel class="request-panel" title="领料申请" :icon="ClipboardList" :destination="requestLink()" action="查看申请"
-        :count-label="pendingRequests ? `待发 ${pendingRequests.length} 张` : undefined" :rows="requestRows" wide
+        :count-label="pendingRequests ? `待发 ${pendingRequests.total} 张` : undefined" :rows="requestRows" wide
         loading-text="正在读取领料申请…" empty="当前没有待发的领料申请。" :error="requestError && `领料申请未能读取。${requestError}`" />
     </template>
 
     <section class="dashboard-stats" aria-label="布料仓统计">
-      <RouterLink :to="chaseLink()" class="stat-card"><span>待追货采购明细<ClipboardList :size="17" /></span><strong>{{ summary?.outstanding ?? '—' }}<small>项</small></strong><p>{{ purchaseError ? '读取失败，请刷新重试' : '包括未到货和部分到货的采购、补数' }}</p></RouterLink>
+      <RouterLink :to="chaseLink()" class="stat-card"><span>待追货采购明细<ClipboardList :size="17" /></span><strong>{{ fabricQuantity(summary?.outstanding ?? '—') }}<small>项</small></strong><p>{{ purchaseError ? '读取失败，请刷新重试' : '包括未到货和部分到货的采购、补数' }}</p></RouterLink>
       <RouterLink :to="chaseLink('OVERDUE')" class="stat-card"><span>逾期需追货<Clock3 :size="17" /></span><strong class="overdue">{{ summary?.overdue ?? '—' }}<small>项</small></strong><p>超过供应商复期且仍有明确欠货</p></RouterLink>
       <RouterLink :to="deliveryLink()" class="stat-card"><span>送货单待入库<Truck :size="17" /></span><strong>{{ deliveries?.total ?? '—' }}<small>张</small></strong><p>{{ deliveryError ? '读取失败，请刷新重试' : '按整张送货单统计，部分入库不重复计数' }}</p></RouterLink>
       <RouterLink :to="warehouseLink('inventory', 'stock')" class="stat-card stock-card"><span>当前库存结存<Boxes :size="17" /></span><strong>{{ stockLabel }}</strong><p>按已登记收发汇总，各单位分别列示</p></RouterLink>
@@ -134,36 +130,50 @@ onBeforeUnmount(() => { generation++; clearInterval(timer); window.removeEventLi
       <ol><li v-for="(step, index) in steps" :key="step.title"><RouterLink :to="step.to"><span>0{{ index + 1 }}<ArrowUpRight :size="14" /></span><strong>{{ step.title }}</strong><small>{{ step.detail }}</small></RouterLink></li></ol>
       <div class="flow-note">导入采购资料、确认送货单和扫码定位均不增加库存；核实本次实物并确认入库后，才更新库存与已关联采购的待收进度。</div>
     </section>
-    <details class="dashboard-help"><summary>统计口径与使用说明</summary><p>待追货按采购明细计数，一张采购单可能包含多项物料；采购报到货待核对可在待收料页查看。供应商送货只统计已确认、尚未收完的单据。两类待办可能涉及同一批物料，不能相加作为订单总数。</p><p>库存结存包含已登记收发、已导入期初和已确认盘点差异，不含尚未建账的历史实物。月度数量对账已开放，正式月结锁定和计价尚未开放。</p><slot /></details>
   </WarehouseDashboard>
 </template>
 
 <style scoped>
-.fabric-dashboard { color: var(--foreground); font-size: 12px; }
-.dashboard-flow, .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+.fabric-dashboard { color: var(--foreground); font-size: 13px; }
+.dashboard-flow, .stat-card {
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  border-radius: 14px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+.chase-panel { background: #fffcf5; border-color: rgba(217, 119, 6, 0.14); }
+.chase-panel :deep(.warehouse-todo-list > li + li) { border-top-color: rgba(217, 119, 6, 0.12); }
+.chase-panel :deep(.warehouse-todo-row:hover) { background: rgba(255, 255, 255, 0.85); }
+.delivery-panel { background: #f5fbfa; border-color: rgba(15, 118, 110, 0.14); }
+.delivery-panel :deep(.warehouse-todo-list > li + li) { border-top-color: rgba(15, 118, 110, 0.11); }
+.delivery-panel :deep(.warehouse-todo-row:hover) { background: rgba(255, 255, 255, 0.88); }
+.request-panel { background: #f7fbfa; border-color: rgba(15, 118, 110, 0.12); }
+.request-panel :deep(.warehouse-todo-list > li + li) { border-top-color: rgba(15, 118, 110, 0.10); }
+.request-panel :deep(.warehouse-todo-row:hover) { background: rgba(255, 255, 255, 0.9); }
 .chase-filters { display: flex; flex-wrap: wrap; gap: 8px; }
-.chase-filters a { display: flex; gap: 8px; padding: 4px 8px; border-radius: 5px; background: #fff7e6; color: #785426; font-size: 11px; }
+.chase-filters a { display: flex; gap: 8px; padding: 4px 10px; border-radius: 6px; background: #fef3c7; color: #785426; font-size: 12px; text-decoration: none; }
 .panel-note { color: var(--muted-foreground); font-size: 12px; }
 .dashboard-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-.stat-card{display:block;padding:16px;text-decoration:none;min-width:0;color:inherit}
-.stat-card>span{display:flex;justify-content:space-between;gap:8px;color:#64748b;font-size:11px}
-.stat-card>span svg{color:#087f73}
-.stat-card>strong{display:block;margin:12px 0 8px;font-size:27px;line-height:1.25;font-weight:750}
-.stat-card strong small{font-size:11px;color:#64748b;font-weight:400;margin-left:6px}
-.stat-card p{color:#64748b;font-size:10px;line-height:1.5}
+.stat-card{display:block;padding:16px;text-decoration:none;min-width:0;color:inherit;transition:border-color 140ms ease, background-color 140ms ease}
+.stat-card>span{display:flex;justify-content:space-between;align-items:center;gap:8px;color:#475569;font-size:13px;font-weight:500}
+.stat-card>span svg{color:#087f73;flex-shrink:0}
+.stat-card>strong{display:block;margin:10px 0 6px;font-size:27px;line-height:1.25;font-weight:700;font-variant-numeric:tabular-nums}
+.stat-card strong small{font-size:13px;color:#64748b;font-weight:400;margin-left:6px}
+.stat-card p{color:#64748b;font-size:12px;line-height:1.5}
 .stock-card>strong{font-size:20px;overflow-wrap:anywhere}
 .overdue{color:#c2410c!important}
-.dashboard-flow{padding:18px}
+.dashboard-flow{padding:18px 20px}
+.dashboard-flow>header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.dashboard-flow>header>div{min-width:0}
+.dashboard-flow>header a{display:inline-flex;align-items:center;gap:4px;padding:6px 10px;border-radius:7px;color:var(--primary);font-size:13px;font-weight:600;white-space:nowrap;text-decoration:none}
 .dashboard-flow ol{list-style:none;padding:0;margin:16px 0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
-.dashboard-flow li a{display:flex;height:100%;flex-direction:column;gap:9px;padding:14px;border:1px solid #dce8e6;background:#f7fbfa;border-radius:9px;text-decoration:none;color:#0f172a}
-.dashboard-flow li span{display:flex;justify-content:space-between;color:#087f73;font-size:10px}
-.dashboard-flow li small{color:#64748b;font-size:10px;line-height:1.5}
-.flow-note{border-top:1px solid #edf2f3;padding-top:13px;color:#64748b;font-size:11px;line-height:1.6}
-.dashboard-help{padding:0 4px;color:#64748b;font-size:11px;line-height:1.8}
-.dashboard-help summary{cursor:pointer;width:fit-content}
-.dashboard-help p{margin-top:8px}
+.dashboard-flow li a{display:flex;height:100%;flex-direction:column;gap:8px;padding:14px;border:1px solid rgba(15, 118, 110, 0.12);background:#f7fbfa;border-radius:10px;text-decoration:none;color:#0f172a;transition:border-color 140ms ease, background-color 140ms ease}
+.dashboard-flow li span{display:flex;justify-content:space-between;align-items:center;color:#087f73;font-size:12px;font-weight:600}
+.dashboard-flow li strong{font-size:14px;font-weight:600}
+.dashboard-flow li small{color:#64748b;font-size:12px;line-height:1.5}
+.flow-note{border-top:1px solid rgba(15, 23, 42, 0.06);padding-top:13px;color:#64748b;font-size:12px;line-height:1.6}
 :is(.dashboard-stats, .dashboard-flow, .chase-filters) a:hover { background: var(--accent); }
-:is(.dashboard-stats, .dashboard-flow, .chase-filters) a:focus-visible, .dashboard-help summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+:is(.dashboard-stats, .dashboard-flow, .chase-filters) a:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 @media (min-width: 768px) {
   @supports (grid-template-rows: subgrid) {
     .fabric-dashboard :deep(.warehouse-dashboard-panels) { row-gap: 0; }
@@ -172,7 +182,7 @@ onBeforeUnmount(() => { generation++; clearInterval(timer); window.removeEventLi
     .todo-column :deep(.warehouse-todo-before) { grid-row: 2; align-self: center; }
     .todo-column :deep(:is(.warehouse-todo-list, .warehouse-todo-empty)) { grid-row: 3 / -1; }
     .todo-column :deep(.warehouse-todo-list) { display: grid; grid-template-rows: subgrid; }
-    .request-panel { margin-top: 10px; }
+    .request-panel { margin-top: 14px; }
   }
 }
 @media (max-width: 1000px) {

@@ -27,9 +27,33 @@ beforeEach(() => { vi.resetAllMocks(); search.value = ''; submitted.value = 0; a
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('warehouse unified month reconciliation', () => {
+  it('shows processor rework and raw returns under their own labels and quantities', async () => {
+    const report = fixture()
+    Object.assign(report.totals[0]!, { subcontract_reworked: '2.125', subcontract_raw_returned: '3' })
+    const detail = report.details[0]!
+    report.details = [
+      { ...detail, kind: 'SUB_REWORK', quantity: '-2.125', party_name: '加工厂', subcontract_order_id: 'WW-01' },
+      { ...detail, id: 'RR-2', kind: 'RETURN', kind_label: '委外原料退回', quantity: '-3', correction: true },
+    ]
+    api.monthly.mockResolvedValueOnce(report)
+    await open()
+    const totals = wrapper!.get('.monthly-totals').text()
+    expect(totals).toContain('委外退厂返工 2.125')
+    expect(totals).toContain('委外原料退回 3')
+    await wrapper!.findAll('.monthly-modes button')[1]!.trigger('click')
+    const rows = wrapper!.get('tbody').text()
+    expect(rows).toContain('委外退厂返工')
+    expect(rows).toContain('冲销 · 委外原料退回')
+    expect(rows).not.toContain('车间退料')
+    await wrapper!.get('[aria-label="查看凭证 FB-1"]').trigger('click')
+    const dialog = new DOMWrapper(document.body).get('[role="dialog"]').text()
+    expect(dialog).toContain('WW-01')
+    expect(dialog).toContain('-2.125 码')
+  })
   it('queries supplier/recipient views with relevant sources and party filters, retaining zero price evidence', async () => {
     const report = fixture()
     report.details[0]!.purchase_price = { unit_price: '8.5', price_unit: '码', currency: 'CNY' }
+    Object.assign(report.details[0]!, { kind: 'SUPPLIER_RETURN', quantity: '-3', supplier_return_policy: 'NO_REPLACEMENT' })
     api.monthly.mockResolvedValueOnce(report)
     const router = await open('reconciliation')
     expect(api.monthly).toHaveBeenLastCalledWith(expect.objectContaining({ direction: 'IN', source: '', party_key: '' }))
@@ -40,6 +64,7 @@ describe('warehouse unified month reconciliation', () => {
     const body = new DOMWrapper(document.body)
     expect(body.get('[role="dialog"]').text()).toContain('0 / 码')
     expect(body.get('[role="dialog"]').text()).toContain('8.5 元／码')
+    expect(body.get('[role="dialog"]').text()).toContain('退货不补 · 直接扣减对账')
     expect(body.get('[role="dialog"] a').attributes('href')).toBe('/modules/pmc-warehouse/material-handover?factory=huakang-c&tab=documents&document=MHD-1')
     await body.findAll('button').find(button => button.text() === '关闭')!.trigger('click')
     await wrapper!.get('[aria-label="月结登记来源"]').setValue('HANDOVER'); await flushPromises()

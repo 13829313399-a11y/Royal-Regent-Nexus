@@ -39,13 +39,16 @@ def display_reference(receipt):
 
 
 def same_reference_receipts(db, reference, source_id=None):
+    from app.services.fabric_receipt_metadata import ReceiptMetadata, events
     from app.services.material_handover_procurement import reference_key
 
     key = reference_key(reference)
     query = select(FabricReceipt).where(FabricReceipt.factory_id == FACTORY)
     if source_id:
         query = query.where(FabricReceipt.source_line_id == source_id)
-    return [receipt for receipt in db.scalars(query) if reference_key(display_reference(receipt)) == key]
+    headers = ReceiptMetadata(events(db)).headers
+    return [receipt for receipt in db.scalars(query)
+            if reference_key(headers.get(receipt.id, {}).get('delivery_reference', display_reference(receipt))) == key]
 
 
 def apply_original_reversal(stock, entries, entry):

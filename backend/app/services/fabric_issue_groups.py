@@ -112,10 +112,11 @@ def proportional(total, needs):
     return [Decimal(value) / SCALE for value in result]
 
 
-def recommend(stock, entries, group, date, eligible_ids):
+def recommend(stock, entries, group, date, eligible_ids, daily):
     if date > business_now().date().isoformat():
         raise HTTPException(422, '实际发料日期不能晚于今天')
     requests = []
+    remaining = {}
     for rid in group['request_ids']:
         request = wh.original_for(entries, rid, {'REQUEST'})
         if request.get('closed'):
@@ -126,6 +127,7 @@ def recommend(stock, entries, group, date, eligible_ids):
         if date < request['business_date']:
             raise HTTPException(422, '发料日期不能早于组内领料申请日期')
         requests.append(request)
+        remaining[rid] = max(Decimal(0), daily.minimum(('request', rid), stock, entries))
     requests.sort(key=lambda r: (r['sequence'], r['id']))
     lots_used = defaultdict(lambda: defaultdict(Decimal))
     for entry in entries.values():
@@ -139,17 +141,24 @@ def recommend(stock, entries, group, date, eligible_ids):
         buckets[identity(request['data'])].append(request)
     allocations, demands, candidates = [], [], []
     for key, members in buckets.items():
-        needs = [wh.decimal(r['data']['quantity']) - wh.decimal(r['issued_quantity']) for r in members]
-        original_needs = list(needs)
-        batches = [b for b in stock.values() if identity(b) == key and b['id'] in eligible_ids
-                   and wh.decimal(b['quantity']) > 0 and b['quality_status'] not in {'HOLD', 'REJECTED'}
-                   and date >= b.get('last_business_date', b['received_on'])]
+        needs = [remaining[r['id']] for r in members]
+        batches = []
+        for batch in stock.values():
+            if (identity(batch) != key or batch['id'] not in eligible_ids
+                    or batch['quality_status'] in {'HOLD', 'REJECTED'} or daily.restricted_on_day(batch)
+                    or daily.date_error(batch, entries)):
+                continue
+            available = daily.minimum(('stock', batch['id']), stock, entries)
+            if available > 0:
+                if available < wh.decimal(batch['quantity']):
+                    batch = {**batch, 'available_quantity': wh.text(available)}
+                batches.append(batch)
         batches.sort(key=lambda b: (b['received_on'], b.get('occurred_at', ''), b['id']))
         candidates.extend(batches)
         lots = defaultdict(list)
         for batch in batches:
             lots[lot_identity(batch)].append(batch)
-        totals = {lot: sum((wh.decimal(b['quantity']) for b in rows), Decimal(0)) for lot, rows in lots.items()}
+        totals = {lot: sum((wh.decimal(b.get('available_quantity', b['quantity'])) for b in rows), Decimal(0)) for lot, rows in lots.items()}
         total_need = sum(needs, Decimal(0))
         def lot_rank(lot):
             used = lots_used[key].get(lot, Decimal(0))
@@ -161,7 +170,7 @@ def recommend(stock, entries, group, date, eligible_ids):
             if amount <= 0:
                 break
             shares = proportional(amount, needs)
-            batch_left = [wh.decimal(b['quantity']) for b in lots[lot]]
+            batch_left = [wh.decimal(b.get('available_quantity', b['quantity'])) for b in lots[lot]]
             for i, share in enumerate(shares):
                 needs[i] -= share
                 for j, batch in enumerate(lots[lot]):
@@ -173,16 +182,22 @@ def recommend(stock, entries, group, date, eligible_ids):
                     if share == 0:
                         break
         for i, request in enumerate(members):
-            demands.append({'request': request, 'remaining': wh.text(original_needs[i]),
-                            'recommended': wh.text(original_needs[i]-needs[i]), 'shortage': wh.text(needs[i])})
+            pending = wh.decimal(request['data']['quantity']) - wh.decimal(request['issued_quantity'])
+            limit = remaining[request['id']]
+            recommended = limit - needs[i]
+            demand = {'request': request, 'remaining': wh.text(pending),
+                      'recommended': wh.text(recommended), 'shortage': wh.text(pending - recommended)}
+            if limit < pending:
+                demand['available_on_date'] = wh.text(limit)
+            demands.append(demand)
     if len(allocations) > 500:
         raise HTTPException(422, '本次推荐超过 500 条批次明细，请先处理部分领料需求')
     return {'items': allocations, 'demands': demands, 'candidates': candidates}
 
 
-def build_plan(db, actor, payload, entries=None, stock=None):
-    if entries is None:
-        stock, entries = wh.projection(db, 'fabric')
+def build_plan(db, actor, payload):
+    daily = wh.DailyLimits(payload.business_date.isoformat(), business_now().date().isoformat())
+    stock, entries = wh.projection(db, 'fabric', daily)
     group = current_group(entries, payload.group_id)
     from app.services import fabric_master
     inactive = fabric_master.records(db)
@@ -190,18 +205,14 @@ def build_plan(db, actor, payload, entries=None, stock=None):
     eligible = {b['id'] for b in stock.values() if b.get('location_id') in locations and not any(
         r.status == 'INACTIVE' and ((r.kind == 'MATERIAL' and r.code == b['item_code']) or
         (r.kind == 'UNIT' and b['unit'] in (r.code, r.name))) for r in inactive)}
-    result = recommend(stock, entries, group, payload.business_date.isoformat(), eligible)
+    result = recommend(stock, entries, group, payload.business_date.isoformat(), eligible, daily)
     token = wh.digest(['fabric-kit-v1', actor.id, payload.group_id, payload.business_date.isoformat(), revision(entries), result])
     return {**result, 'group': group, 'revision': revision(entries), 'token': token}
 
 
 def preview(db, actor, payload):
     wh.ensure_schema(db)
-    try:
-        wh.procurement.lock_factory(db)
-        return build_plan(db, actor, payload)
-    finally:
-        db.rollback()
+    return build_plan(db, actor, payload)
 
 
 def post(db, actor, payload):
@@ -229,10 +240,8 @@ def post(db, actor, payload):
             result = {'documents': [wh.entry_data(r) for r in sorted(existing, key=lambda r: r.sequence)]}
             db.rollback()
             return result
-        stock, entries = wh.projection(db, 'fabric')
-        ensure_revision(entries, payload.expected_revision)
-        plan = build_plan(db, actor, payload, entries, stock)
-        if plan['token'] != payload.token:
+        plan = build_plan(db, actor, payload)
+        if plan['revision'] != payload.expected_revision or plan['token'] != payload.token:
             raise HTTPException(409, '方案依据已变化，请重新生成并核对')
         if not payload.confirmed:
             raise HTTPException(422, '请核对逐单缸号和实际数量后确认发料')

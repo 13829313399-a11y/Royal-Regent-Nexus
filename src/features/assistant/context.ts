@@ -1,6 +1,8 @@
 import type { AuthMeResponse } from '@/api/auth'
+import { fabricWarehouseRouteNames } from '../warehouse-operations/navigation'
 import type { PageContext } from './types'
 export const moduleRoutes: Record<string, string[]> = {
+  'fabric-warehouse': Object.values(fabricWarehouseRouteNames),
   portal: ['dashboard', 'modules-department'],
   'work-center': ['notification-center'],
   'three-d-printing': ['three-d-printing-management'],
@@ -21,7 +23,7 @@ export function pageContext(routeName: unknown, factory: string, queryFactory?: 
   if (typeof routeName !== 'string') return null
   const entry = Object.entries(moduleRoutes).find(([, routes]) => routes.includes(routeName))
   if (!entry) return null
-  const scopedQuery = ['three-d-printing','spray-production','carton-procurement','internal-quote'].includes(entry[0]) && typeof queryFactory === 'string'
+  const scopedQuery = ['three-d-printing','spray-production','carton-procurement','internal-quote','fabric-warehouse'].includes(entry[0]) && typeof queryFactory === 'string'
   return { module_id: entry[0], route_name: routeName, factory_id: ['uv-operations','three-d-printing'].includes(entry[0]) ? 'huakang-a' : scopedQuery ? queryFactory : factory }
 }
 export function eligible(user: AuthMeResponse | null, routeName: unknown) {

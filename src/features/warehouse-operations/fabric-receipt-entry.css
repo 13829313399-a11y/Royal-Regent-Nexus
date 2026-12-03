@@ -1,0 +1,67 @@
+.fabric-entry-document {
+  display: grid;
+  gap: 12px;
+}
+.fabric-entry-document .fabric-intake-extra-fields {
+  margin-top: 0;
+}
+.fabric-entry-document label b {
+  color: var(--destructive);
+}
+.fabric-entry-document textarea {
+  resize: vertical;
+}
+.fabric-entry-receipt .fabric-batch-customer { max-width: 23rem; margin-bottom: 12px; }
+.fabric-entry-receipt .fabric-receipt-fields {
+  margin-top: 0;
+  gap: 14px;
+}
+.fabric-entry-receipt .fabric-intake-source-choice {
+  margin-bottom: 0;
+}
+@media (min-width: 701px) {
+  .fabric-batch-receipt.fabric-receipt-dialog {
+    width: min(1280px, calc(100vw - 32px));
+  }
+  .fabric-entry-document .fabric-entry-document-batch {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .fabric-entry-receipt:not(.fabric-batch-receipt) .fabric-entry-document .fabric-intake-extra-fields {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.2fr);
+  }
+  .fabric-entry-receipt .fabric-intake-header,
+  .fabric-entry-receipt .fabric-intake-body {
+    padding-block: 14px;
+  }
+  .fabric-entry-receipt .fabric-intake-source {
+    padding-block: 10px;
+  }
+  .fabric-entry-receipt .fabric-intake-source strong {
+    margin-top: 4px;
+  }
+  .fabric-entry-receipt .fabric-intake-source p {
+    margin-top: 2px;
+  }
+  .fabric-entry-receipt .fabric-intake-progress strong {
+    font-size: 22px;
+  }
+  .fabric-entry-receipt .fabric-intake-footer {
+    padding-block: 12px;
+  }
+}
+@media (max-width: 700px) {
+  .fabric-entry-receipt.fabric-touch-dialog[role="dialog"] .receipt-lines-table tr {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .fabric-entry-receipt.fabric-touch-dialog[role="dialog"] .receipt-lines-table td {
+    grid-column: span 3;
+  }
+  .fabric-entry-receipt.fabric-touch-dialog[role="dialog"] .receipt-lines-table :is(.fabric-intake-index, [data-label="仓位 *"], [data-label="卷号（选填）"]) {
+    grid-column: 1 / -1;
+  }
+  .fabric-entry-receipt.fabric-touch-dialog[role="dialog"] .receipt-lines-table .receipt-lines-number {
+    grid-column: span 2;
+    padding: 5px;
+  }
+}

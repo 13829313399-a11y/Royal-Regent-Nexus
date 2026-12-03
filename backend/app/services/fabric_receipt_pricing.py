@@ -6,13 +6,26 @@ from fastapi import HTTPException
 PRICE_FIELDS = ('unit_price', 'price_unit', 'currency')
 
 
+def excel_reference_price(value):
+    """Remove a binary serialization tail only at an otherwise valid six-decimal price."""
+    if not isinstance(value, str) or not re.fullmatch(r'\d{1,12}\.\d{7,40}', value):
+        return value
+    price = Decimal(value)
+    rounded = Decimal(format(price, '.15g')).normalize()
+    # Excel carries 15 significant digits. Keep genuine sub-micro prices and
+    # higher-precision quotes for review rather than rounding them to fit.
+    if rounded.as_tuple().exponent < -6 or abs(price - rounded) > Decimal('1e-9'):
+        return value
+    return format(rounded, 'f')
+
+
 def purchase_price_reference(facts):
     """Huakang C tracking prices use CNY per the source row's basic unit."""
     unit = facts.get('unit')
     if not unit:
         return None
     price = facts.get('unit_price')
-    return dict(unit_price=None if price in (None, '') else str(price), price_unit=unit, currency='CNY')
+    return dict(unit_price=None if price in (None, '') else excel_reference_price(str(price)), price_unit=unit, currency='CNY')
 
 
 def omit_empty_prices(body):

@@ -26,6 +26,22 @@ function open(rows: WarehouseBatch[], canOperate = true) {
 afterEach(() => { wrapper?.unmount(); wrapper = undefined })
 
 describe('fabric stock queries and selection', () => {
+  it('separates net outbound and rework in the row and batch details', async () => {
+    const view = open([batch('RW', { outbound_quantity:'2', rework_quantity:'3' })])
+    const row = view.get('tbody tr')
+    expect(row.text()).toContain('出 2')
+    expect(row.text()).toContain('委外退厂返工 3 码')
+    await row.findAll('button').find(b => b.text() === '详情')!.trigger('click')
+    await flushPromises()
+    expect(new DOMWrapper(document.body).get('[role=dialog]').text()).toContain('委外退厂返工3 码')
+  })
+  it('shows physical supplier returns separately from issues, only on the affected batch', () => {
+    const view = open([batch('A', { outbound_quantity: '1', supplier_returned_quantity: '8' }),
+      batch('B', { outbound_quantity: '0', supplier_returned_quantity: '0' })])
+    const rows = view.findAll('tbody tr').map(row => row.text())
+    expect(rows.find(row => row.includes('退供应商 8 码'))).toContain('出 1')
+    expect(rows.filter(row => row.includes('退供应商'))).toHaveLength(1)
+  })
   it('shows current quantity and location while keeping batch identifiers in the collapsed history', async () => {
     const view = open([batch('BATCH-1', { quality_status: 'HOLD' })])
     const trigger = view.findAll('tbody button').find(button => button.text() === '详情')!
@@ -82,7 +98,7 @@ describe('fabric stock queries and selection', () => {
     expect(view.get('.stock-total-quantity').text()).toContain('0.1筒')
     view.findComponent({ name: 'DateRangeFilter' }).vm.$emit('update:modelValue', { start: new CalendarDate(2026, 10, 13), end: undefined })
     await flushPromises(); expect(view.findAll('tbody tr')).toHaveLength(0)
-    await view.findAll('button').find(button => button.text() === '重置筛选')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
     expect(view.findAll('tbody tr')).toHaveLength(2)
     expect(search.value).toBe('')
   })
@@ -94,6 +110,11 @@ describe('fabric stock queries and selection', () => {
       expect(view.get('tbody').text()).toContain('布料' + name)
     }
     expect(view.text()).toContain('只读查看')
+    expect(view.find('.stock-check').exists()).toBe(false)
+    expect(view.get('.stock-actions').findAll('button').map(button => button.text())).toEqual(['详情'])
+    await view.get('.stock-actions button').trigger('click')
+    await flushPromises()
+    expect(new DOMWrapper(document.body).get('[role="dialog"]').find('.fabric-detail-actions').exists()).toBe(false)
     expect(view.emitted('action')).toBeUndefined()
   })
   it('keeps stable selected batches across sorting, flags hidden choices, and removes unavailable choices after refresh', async () => {

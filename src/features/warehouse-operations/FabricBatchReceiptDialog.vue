@@ -4,32 +4,33 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
 import { Button } from '@/components/ui/button'
 import { getApiErrorMessage } from '@/lib/http'
-import type { PurchaseDetail } from '@/api/fabricProcurement'
+import { fabricProcurementApi, type PurchaseDetail } from '@/api/fabricProcurement'
 import { fabricReceivingApi as api, materialCategoryLabels, type MaterialCategory, type ReceiveSourcesRequest, type ReceiveSourcesResult } from '@/api/fabricReceiving'
-import { duplicateReceiptSplitMessage, quantityText, receiptQuantity, receiptTotal, receiptAmount, receiptAmountTotals } from './receiptQuantities'
+import { duplicateReceiptSplitMessage, newReceiptRow, quantityText, receiptQuantity, receiptRowDirty, receiptRowPayload, receiptRowTotal, receiptAmount, receiptAmountTotals, type ReceiptRow } from './receiptQuantities'
 import FabricReceiptPriceFields from './FabricReceiptPriceFields.vue'
 import type { ReceiptPriceInput } from '@/api/fabricReceiving'
 import { warehouseRequestId } from './requestIdentity'
-import WarehouseLocationPicker from './WarehouseLocationPicker.vue'
+import { matchesLocationCategory } from './fabricLocationZones'
+import FabricReceiptLines from './FabricReceiptLines.vue'
+import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
 import { suggestMaterialCategory } from './materialCategorySuggestion'
 
 const props = defineProps<{ sources: PurchaseDetail[] }>()
-const emit = defineEmits<{ close: []; saved: [result: ReceiveSourcesResult]; stale: [message: string] }>()
+const emit = defineEmits<{ close: []; saved: [result: ReceiveSourcesResult]; stale: [message: string]; conflict: [] }>()
 const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
 const receiptDate = ref(today), deliveryReference = ref(''), deliveryDate = ref(today), note = ref('')
-const newRow = (key: number) => ({ key, quantity: '', location: '', location_id: '', dye_lot: '', roll_no: '' })
-const entries = ref(props.sources.map(source => ({ source, category: (source.material_category || suggestMaterialCategory(source.facts.unit)) as MaterialCategory | '', deliveryQuantity: '', unitPrice: '', currency: 'CNY' as NonNullable<ReceiptPriceInput['currency']>, reason: '', rows: [newRow(1)] })))
+const entries = ref(props.sources.map(source => ({ source, category: (source.material_category || suggestMaterialCategory(source.facts.unit)) as MaterialCategory | '', unitPrice: '', currency: 'CNY' as NonNullable<ReceiptPriceInput['currency']>, reason: '', rows: [newReceiptRow(1)] })))
 const busy = ref(false), error = ref(''), submitted = ref<ReceiveSourcesRequest>()
 let nextKey = 2, alive = true, saved = false
-const requestId = warehouseRequestId()
+let requestId = warehouseRequestId()
+const needsRefresh = ref(false), refreshed = ref('')
 const progress = computed(() => entries.value.map(entry => {
-  const total = receiptTotal(entry.rows.map(row => row.quantity))
+  const { accepted: total, counted } = receiptRowTotal(entry.rows)
   const remaining = entry.source.warehouse_outstanding_quantity ?? undefined
   const amount = receiptQuantity(total ?? ''), pending = receiptQuantity(remaining ?? '')
   const overage = amount !== undefined && pending !== undefined && amount > pending ? quantityText(amount - pending) : undefined
-  const deliveryLimit = receiptQuantity(entry.deliveryQuantity)
   const duplicate = entry.category === 'FABRIC' ? duplicateReceiptSplitMessage(entry.rows) : undefined
-  return { total, remaining, overage, duplicate, deliveryValid: deliveryLimit !== undefined && deliveryLimit > 0n && amount !== undefined && amount <= deliveryLimit }
+  return { total, counted, remaining, overage, duplicate }
 }))
 const splitCount = computed(() => entries.value.reduce((sum, entry) => sum + entry.rows.length, 0))
 const amounts = computed(() => entries.value.map((entry, i) => ({ currency: entry.currency, amount: receiptAmount(progress.value[i]?.total ?? '', entry.unitPrice) })))
@@ -37,12 +38,12 @@ const amountTotals = computed(() => receiptAmountTotals(amounts.value))
 const unpriced = computed(() => amounts.value.filter(row => !row.currency || row.amount === undefined).length)
 const valid = computed(() => entries.value.length > 0 && entries.value.length <= 50 && splitCount.value <= 500 &&
   receiptDate.value && receiptDate.value <= today && deliveryReference.value.trim() && entries.value.every((entry, index) =>
-    entry.source.can_receive && entry.category && progress.value[index]?.total && progress.value[index]?.deliveryValid && !progress.value[index]?.duplicate &&
+    entry.source.can_receive && entry.category && progress.value[index]?.total !== undefined && !!progress.value[index]?.counted && progress.value[index]?.counted !== '0' && !progress.value[index]?.duplicate &&
     (!entry.unitPrice.trim() || (entry.currency && amounts.value[index]?.amount !== undefined)) &&
-    entry.rows.every(row => row.location_id && (entry.category !== 'FABRIC' || row.dye_lot.trim())) &&
+    entry.rows.every(row => entry.source.available_locations?.some(bin => bin.id === row.location_id && matchesLocationCategory(bin, entry.category)) && (entry.category !== 'FABRIC' || row.dye_lot.trim())) &&
     (!progress.value[index]?.overage || entry.reason.trim())))
 const dirty = computed(() => deliveryReference.value || receiptDate.value !== today || deliveryDate.value !== today || note.value ||
-  entries.value.some(entry => entry.deliveryQuantity || entry.unitPrice || entry.currency !== 'CNY' || entry.category !== (entry.source.material_category || suggestMaterialCategory(entry.source.facts.unit)) || entry.reason || entry.rows.some(row => row.quantity || row.location_id || row.location || row.dye_lot || row.roll_no)))
+  entries.value.some(entry => entry.unitPrice || entry.currency !== 'CNY' || entry.category !== (entry.source.material_category || suggestMaterialCategory(entry.source.facts.unit)) || entry.reason || entry.rows.some(receiptRowDirty)))
 function allowLeave() {
   if (busy.value) return false
   return saved || !dirty.value || window.confirm(submitted.value ? '保存结果尚未确认，系统可能已入库。离开后请先查入库记录，避免重复登记。确定离开？' : '本次批量收料尚未保存，离开会清空填写内容。确定离开？')
@@ -56,21 +57,46 @@ onBeforeUnmount(() => { alive = false })
 function removeRow(index: number, key: number) {
   const entry = entries.value[index], row = entry?.rows.find(item => item.key === key)
   if (!entry || !row || entry.rows.length === 1) return
-  if (Object.entries(row).some(([name, value]) => name !== 'key' && value) && !window.confirm('此项已填写，确定删除？')) return
+  if (receiptRowDirty(row) && !window.confirm('此项已填写，确定删除？')) return
   entry.rows = entry.rows.filter(item => item.key !== key)
 }
+function addRow(index: number, sameLot?: ReceiptRow) {
+  const entry = entries.value[index]
+  if (!entry || entry.rows.length >= 200 || splitCount.value >= 500) return
+  const row = newReceiptRow(nextKey++)
+  entry.rows.push(sameLot ? { ...row, location_id: sameLot.location_id, dye_lot: sameLot.dye_lot } : row)
+}
+async function refreshConflict() {
+  if (busy.value || !needsRefresh.value) return
+  busy.value = true
+  try {
+    const latest = await Promise.all(entries.value.map(entry => fabricProcurementApi.detail(entry.source.id)))
+    if (!alive) return
+    for (const [index, source] of latest.entries()) entries.value[index]!.source = source
+    if (latest.some(source => !source.can_receive)) {
+      error.value = '所选明细中有来源目前不可收料，请核对来源或权限。'
+      return
+    }
+    needsRefresh.value = false
+    error.value = ''
+    refreshed.value = '已刷新全部来源。请逐项核对物料、待收量、仓位和原纸单，再保存入库。'
+  } catch (e) {
+    if (alive) error.value = getApiErrorMessage(e)
+  } finally { if (alive) busy.value = false }
+}
+
 async function save() {
-  if (busy.value || (!submitted.value && !valid.value)) return
+  if (busy.value || needsRefresh.value || (!submitted.value && !valid.value)) return
   if (!submitted.value) submitted.value = {
     factory_id: 'huakang-c', request_id: requestId, receipt_date: receiptDate.value,
     delivery_reference: deliveryReference.value.trim(), delivery_note_date: deliveryDate.value || null, note: note.value.trim(), confirmed: true,
     items: entries.value.map((entry, index) => ({ source_line_id: entry.source.id, expected_source_revision: entry.source.revision,
       expected_receipt_count: entry.source.receipt_count ?? 0, material_category: entry.category as MaterialCategory,
       difference_reason: progress.value[index]?.overage ? entry.reason.trim() : '',
-      delivery_quantity: entry.deliveryQuantity.trim(),
+      delivery_quantity: progress.value[index]!.counted!,
       ...(entry.unitPrice.trim() ? { unit_price: entry.unitPrice.trim(), price_unit: entry.source.facts.unit, currency: entry.currency } : {}),
-      batches: entry.rows.map(row => ({ quantity: row.quantity, location_id: row.location_id, location: (entry.source.available_locations ?? []).find(bin => bin.id === row.location_id)?.label ?? '',
-        dye_lot: entry.category === 'FABRIC' ? row.dye_lot : '', roll_no: entry.category === 'FABRIC' ? row.roll_no : '' })),
+      batches: entry.rows.map(row => receiptRowPayload(row, entry.category === 'FABRIC',
+        (entry.source.available_locations ?? []).find(bin => bin.id === row.location_id)?.label ?? '')),
     })),
   }
   busy.value = true; error.value = ''
@@ -81,31 +107,47 @@ async function save() {
     if (!alive) return
     error.value = getApiErrorMessage(e)
     const status = (e as { response?: { status?: number } }).response?.status
-    if ([401, 403, 404, 409].includes(status ?? 0)) { saved = true; emit('stale', error.value) }
-    else if (status && status < 500 && status !== 408) submitted.value = undefined
+    if (status === 409) {
+      submitted.value = undefined
+      needsRefresh.value = true
+      refreshed.value = ''
+      requestId = warehouseRequestId()
+      emit('conflict')
+    } else if ([401, 403, 404].includes(status ?? 0)) { saved = true; emit('stale', error.value) }
+    else if (status && status < 500 && status !== 408 && status !== 429) submitted.value = undefined
   } finally { if (alive) busy.value = false }
 }
 </script>
 
 <template>
-  <DialogRoot :open="true" @update:open="value => { if (!value) close() }"><DialogPortal><DialogOverlay class="warehouse-guide-overlay" /><DialogContent class="fabric-receipt-dialog fabric-batch-receipt fabric-touch-dialog">
+  <DialogRoot :open="true" @update:open="value => { if (!value) close() }"><DialogPortal><DialogOverlay class="warehouse-guide-overlay" /><DialogContent class="fabric-receipt-dialog fabric-batch-receipt fabric-touch-dialog fabric-entry-receipt">
     <header class="fabric-intake-header"><div><span class="fabric-intake-eyebrow">布料仓 · 收料入库</span><DialogTitle>批量登记入库 · {{ sources.length }} 项物料</DialogTitle><DialogDescription>共用收货日期和收料依据，每项按实物填写。全部核对通过后一起入库。</DialogDescription></div><Button variant="outline" :disabled="busy" @click="close">关闭</Button></header>
     <form class="fabric-intake-form" @submit.prevent="save"><div class="fabric-intake-body"><fieldset :disabled="busy || !!submitted" class="fabric-receipt-fields">
-      <div class="fabric-intake-document-fields"><label>收货日期<input v-model="receiptDate" type="date" aria-label="批量收货日期" :max="today" required /></label><label>送货单号 / 收料依据<input v-model="deliveryReference" aria-label="批量送货依据编号" placeholder="送货单号或本批手工收料编号" maxlength="128" required /></label></div>
+      <div class="fabric-entry-document">
+        <div class="fabric-intake-document-fields fabric-entry-document-batch">
+          <label><span>送货单号 / 收料依据 <b>*</b></span><input v-model="deliveryReference" aria-label="批量送货依据编号" placeholder="送货单号或本批手工收料编号" maxlength="128" required /></label>
+          <label><span>实际收货日期 <b>*</b></span><input v-model="receiptDate" type="date" aria-label="批量收货日期" :max="today" required /></label>
+        </div>
+        <div class="fabric-intake-extra-fields">
+          <label>送货单日期（选填）<input v-model="deliveryDate" type="date" aria-label="批量送货单日期" /></label>
+          <label>收料备注（选填）<textarea v-model="note" aria-label="批量收料备注" maxlength="2000" rows="1" /></label>
+        </div>
+      </div>
       <section v-for="(entry, itemIndex) in entries" :key="entry.source.id" class="fabric-batch-item" :aria-label="`第${itemIndex + 1}项物料 ${entry.source.facts.order_no}`">
-        <div class="fabric-batch-item-heading"><div><span class="fabric-intake-tag">{{ itemIndex + 1 }} · {{ entry.source.facts.source_category === 'SUPPLEMENT' ? '补数' : '正常采购' }}</span><h3>{{ entry.source.facts.material_name }}</h3><p>{{ entry.source.facts.order_no }} · {{ entry.source.facts.material_code }} · {{ entry.source.facts.supplier }}</p><p>剩余待收 {{ progress[itemIndex]?.remaining ?? '待核对' }} {{ entry.source.facts.unit }} · 本系统已入库 {{ entry.source.warehouse_received_quantity ?? '0' }} {{ entry.source.facts.unit }}</p></div><label>物料分类<select v-model="entry.category" :aria-label="`第${itemIndex + 1}项物料分类`" required><option value="" disabled>请选择</option><option v-for="(label, value) in materialCategoryLabels" :key="value" :value="value">{{ label }}</option></select><small v-if="!entry.source.material_category && suggestMaterialCategory(entry.source.facts.unit)">已按单位建议分类，可修改。</small></label></div>
+        <div class="fabric-batch-item-heading"><div><span class="fabric-intake-tag">{{ itemIndex + 1 }} · {{ entry.source.facts.source_category === 'SUPPLEMENT' ? '补数' : '正常采购' }}</span><h3>{{ entry.source.facts.material_name }}</h3><p>{{ entry.source.facts.order_no }} · {{ entry.source.facts.material_code }} · {{ entry.source.facts.supplier }}</p><p>剩余待收 {{ fabricQuantity(progress[itemIndex]?.remaining ?? '待核对') }} {{ entry.source.facts.unit }} · 本系统已入库 {{ fabricQuantity(entry.source.warehouse_received_quantity ?? '0') }} {{ entry.source.facts.unit }}</p></div><label>物料分类<select v-model="entry.category" :aria-label="`第${itemIndex + 1}项物料分类`" required><option value="" disabled>请选择</option><option v-for="(label, value) in materialCategoryLabels" :key="value" :value="value">{{ label }}</option></select><small v-if="!entry.source.material_category && suggestMaterialCategory(entry.source.facts.unit)">已按单位建议分类，可修改。</small></label></div>
         <p v-if="progress[itemIndex]?.remaining === undefined" class="fabric-intake-alert" role="note">起始数量待核对，本次可按实物入库。</p>
-        <label>本单该采购明细到货量（{{ entry.source.facts.unit }}）<input v-model.trim="entry.deliveryQuantity" :aria-label="`第${itemIndex + 1}项本单到货量`" inputmode="decimal" maxlength="32" required placeholder="填写本单分配给这条采购明细的到货量" /></label>
-        <p v-if="entry.deliveryQuantity && !progress[itemIndex]?.deliveryValid" class="fabric-intake-error" role="alert">请核对本单到货量，分仓实收合计不可超量。</p>
-
-        <div class="fabric-intake-table-wrap"><table class="fabric-intake-table"><thead><tr><th class="fabric-intake-index">序号</th><th>本次实收（{{ entry.source.facts.unit }}）</th><th>仓位 *</th><th v-if="entry.category === 'FABRIC'">缸号 *</th><th v-if="entry.category === 'FABRIC'">卷号（选填）</th><th class="fabric-intake-remove"></th></tr></thead><tbody><tr v-for="(row, rowIndex) in entry.rows" :key="row.key"><td class="fabric-intake-index">{{ rowIndex + 1 }}</td><td data-label="本次实收"><input v-model="row.quantity" :aria-label="`物料${itemIndex + 1}明细${rowIndex + 1}实收数量`" inputmode="decimal" placeholder="填写数量" maxlength="32" required /></td><td data-label="仓位"><WarehouseLocationPicker :category="entry.category" :disabled="busy || !!submitted" v-model="row.location_id" :locations="entry.source.available_locations ?? []" :label="`物料${itemIndex + 1}明细${rowIndex + 1}仓位`" /></td><td v-if="entry.category === 'FABRIC'" data-label="缸号"><input v-model="row.dye_lot" :aria-label="`物料${itemIndex + 1}明细${rowIndex + 1}缸号`" placeholder="染色批次号" maxlength="128" required /></td><td v-if="entry.category === 'FABRIC'" data-label="卷号（选填）"><input v-model="row.roll_no" :aria-label="`物料${itemIndex + 1}明细${rowIndex + 1}卷号`" placeholder="单卷编号" maxlength="128" /></td><td class="fabric-intake-remove"><Button v-if="entry.rows.length > 1" type="button" variant="ghost" size="sm" :aria-label="`删除物料${itemIndex + 1}明细${rowIndex + 1}`" @click="removeRow(itemIndex, row.key)">删除</Button></td></tr></tbody></table></div>
+        <p class="fabric-intake-readonly">客户名称 · {{ fabricCustomerLabel(entry.source.facts.customer_name) }}</p>
+        <FabricReceiptLines :retain-unavailable="needsRefresh || !!refreshed" :rows="entry.rows" :category="entry.category" :unit="entry.source.facts.unit"
+          :locations="entry.source.available_locations ?? []" :item="itemIndex + 1" :disabled="busy || !!submitted"
+          :at-limit="entry.rows.length >= 200 || splitCount >= 500" @add="row => addRow(itemIndex, row)" @remove="key => removeRow(itemIndex, key)" />
         <p v-if="progress[itemIndex]?.duplicate" class="fabric-intake-error" role="alert">{{ progress[itemIndex]?.duplicate }}</p>
-        <div class="fabric-intake-totals"><Button type="button" variant="outline" size="sm" :disabled="entry.rows.length >= 200 || splitCount >= 500" @click="entry.rows.push(newRow(nextKey++))">＋ 增加明细</Button><strong>本项实收：{{ progress[itemIndex]?.total ?? '—' }} {{ entry.source.facts.unit }}</strong></div>
-        <FabricReceiptPriceFields v-model:price="entry.unitPrice" v-model:currency="entry.currency" :quantity="progress[itemIndex]?.total" :unit="entry.source.facts.unit" :reference="entry.source.facts.unit_price" :label="`第${itemIndex + 1}项`" />
+        <p v-if="progress[itemIndex]?.total === '0' && progress[itemIndex]?.counted !== '0'" class="fabric-intake-alert" role="status">本项全部不可用，只登记差异，不增加库存</p>
+        <FabricReceiptPriceFields v-model:price="entry.unitPrice" v-model:currency="entry.currency" :quantity="progress[itemIndex]?.total" :unit="entry.source.facts.unit" :reference="entry.source.facts.unit_price" :label="`第${itemIndex + 1}项`" purchase-linked />
         <label v-if="progress[itemIndex]?.overage" class="fabric-receipt-overage">超出待收 {{ progress[itemIndex]?.overage }} {{ entry.source.facts.unit }} · 超收说明<textarea v-model="entry.reason" :aria-label="`第${itemIndex + 1}项超收说明`" maxlength="1000" rows="2" required /></label>
       </section>
       <div class="fabric-intake-totals"><strong v-for="amount in amountTotals" :key="amount.currency">本批已填写金额合计：{{ amount.amount }} {{ amount.currency }}</strong><span v-if="unpriced">{{ unpriced }} 项金额待补，不按零价计入合计</span></div>
-      <details class="fabric-receipt-more"><summary>补充信息（选填）</summary><div class="fabric-intake-extra-fields"><label>送货单日期<input v-model="deliveryDate" type="date" aria-label="批量送货单日期" /></label><label>收料备注<textarea v-model="note" aria-label="批量收料备注" maxlength="2000" rows="2" /></label></div></details>
-    </fieldset></div><footer class="fabric-intake-footer"><div class="fabric-intake-feedback"><p v-if="submitted && !busy" role="status">保存结果尚未确认。填写内容已锁定，重试会查询同一次入库结果。</p><p v-if="error" class="fabric-intake-error" role="alert">{{ error }}</p><span v-if="!error && !submitted">{{ sources.length }} 项物料 · {{ splitCount }} 项实物明细，保存后计入待检库存</span></div><div class="fabric-intake-actions"><Button type="button" variant="outline" :disabled="busy" @click="close">返回待收料</Button><Button type="submit" :disabled="busy || (!submitted && !valid)">{{ busy ? '正在保存…' : submitted ? '重试本次入库' : '保存全部并入库' }}</Button></div></footer></form>
+    </fieldset></div><footer class="fabric-intake-footer"><div class="fabric-intake-feedback"><p v-if="submitted && !busy" role="status">保存结果尚未确认。填写内容已锁定，重试会查询同一次入库结果。</p><p v-if="error" class="fabric-intake-error" role="alert">{{ error }}</p><p v-if="needsRefresh">草稿已保留。请刷新来源并核对后再提交。</p><p v-else-if="refreshed" role="status">{{ refreshed }}</p><span v-if="!error && !submitted && !refreshed">{{ sources.length }} 项物料 · {{ splitCount }} 项实物明细，保存后计入待检库存</span></div><div class="fabric-intake-actions"><Button type="button" variant="outline" :disabled="busy" @click="close">返回待收料</Button><Button v-if="needsRefresh" type="button" variant="outline" :disabled="busy" @click="refreshConflict">刷新最新来源</Button><Button type="submit" :disabled="busy || needsRefresh || (!submitted && !valid)">{{ busy ? '正在保存…' : submitted ? '重试本次入库' : '保存全部并入库' }}</Button></div></footer></form>
   </DialogContent></DialogPortal></DialogRoot>
 </template>
+
+<style src="./fabric-receipt-entry.css"></style>
