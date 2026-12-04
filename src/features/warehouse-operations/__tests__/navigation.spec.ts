@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises, DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { warehouseOperationsRoutes } from '../routes'
@@ -10,7 +10,7 @@ vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ currentUser: { id: 'war
 const api = vi.hoisted(() => ({
   lines: vi.fn().mockResolvedValue({ total: 0, items: [] }),
   groups: vi.fn().mockResolvedValue({ total: 0, line_total: 0, groups: [] }),
-  imports: vi.fn().mockResolvedValue([]),
+  imports: vi.fn().mockResolvedValue({ items: [], can_import: true }),
   apply: vi.fn(),
 }))
 vi.mock('@/api/fabricProcurement', () => ({ fabricProcurementApi: api }))
@@ -18,9 +18,15 @@ vi.mock('@/api/materialHandover', () => ({ handoverApi: () => ({ pendingDeliveri
 const receivingApi = vi.hoisted(() => ({ receipts: vi.fn().mockResolvedValue({ total: 0, items: [] }), stock: vi.fn().mockResolvedValue({ total: 0, items: [] }) }))
 vi.mock('@/api/fabricMaster', () => ({ fabricMasterApi: { list: vi.fn().mockResolvedValue({ items: [], total: 0, can_manage: true }), candidates: vi.fn().mockResolvedValue([]) } }))
 vi.mock('@/api/fabricReceiving', () => ({ fabricReceivingApi: receivingApi, materialCategoryLabels: { FABRIC: '布料', ACCESSORY: '辅料', THREAD: '线' } }))
-vi.mock('@/api/warehouseOperations', () => ({ warehouseOperationsApi: { orderSummary: vi.fn().mockResolvedValue({ rows: [], details: [], totals: [], suppliers: [], basis: '仅已记收发', version: 'test' }), monthly: vi.fn().mockResolvedValue({ parties: [], summary: [], totals: [], details: [], basis: '按业务月份核对', version: 'test' }), workspace: vi.fn().mockResolvedValue({ revision: 0, stock: [], documents: [], order_progress: [], permissions: { read: true, operate: true, quality: false, correct: false } }), post: vi.fn() } }))
+vi.mock('@/api/warehouseOperations', () => ({ warehouseOperationsApi: { pendingRequests: vi.fn().mockResolvedValue({ total: 0, items: [] }), orderSummary: vi.fn().mockResolvedValue({ rows: [], details: [], totals: [], suppliers: [], basis: '仅已记收发', version: 'test' }), monthly: vi.fn().mockResolvedValue({ parties: [], summary: [], totals: [], details: [], basis: '按业务月份核对', version: 'test' }), workspace: vi.fn().mockResolvedValue({ revision: 0, stock: [], documents: [], order_progress: [], permissions: { read: true, operate: true, quality: false, correct: false } }), post: vi.fn() } }))
 vi.mock('@/api/fabricInventorySetup', () => ({ fabricInventorySetupApi: { workspace: vi.fn().mockResolvedValue({ openings: [], counts: [], permissions: { read: true, operate: true, correct: false } }) } }))
+vi.mock('@/api/fabricCustomerInventory', () => ({ unassignedCustomer: '未注明客户', fabricCustomerInventoryApi: {
+  report: vi.fn().mockResolvedValue({ groups: [], units: [], options: { customers: [], currencies: [], locations: [], warehouses: [] }, batch_count: 0, version: 'test' }),
+} }))
 let wrapper: VueWrapper | undefined
+beforeAll(async () => {
+  await Promise.all([import('../WarehouseShell.vue'), import('../WarehousePage.vue')])
+}, 60_000)
 beforeEach(() => { vi.spyOn(window, 'scrollTo').mockImplementation(() => {}) })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.restoreAllMocks() })
 
@@ -95,8 +101,23 @@ describe('warehouse framework navigation', () => {
     await router.push(`${WAREHOUSE_HOME}/semi-finished-warehouse/receipts?factory=huakang-c`); await flushPromises()
     expect(wrapper!.find('.fabric-header-search input').exists()).toBe(false)
   })
+  it('shows fabric dashboard counting rules in the guide and keeps document previews off the dashboard', async () => {
+    await open(`${WAREHOUSE_HOME}/fabric-warehouse/overview?factory=huakang-c&view=pending`)
+    expect(wrapper!.get('[data-yl-help="fabric-warehouse.guide"]').attributes('aria-label')).toBe('打开仓库使用说明')
+    const dashboard = wrapper!.get('.fabric-dashboard')
+    expect(dashboard.findAll('.stat-card')).toHaveLength(4)
+    expect(dashboard.text()).not.toMatch(/统计口径|查看单据字段样式|预览收料单|预览发料单|预览库存详情/)
+    await wrapper!.get('[aria-label="打开仓库使用说明"]').trigger('click')
+    await flushPromises()
+    const dialog = new DOMWrapper(document.body).get('[role="dialog"]')
+    await dialog.get('[aria-label="查找教程步骤"]').setValue('统计口径')
+    expect(dialog.text()).toContain('工作看板统计口径')
+    expect(dialog.text()).toContain('两项不能相加作为订单总数')
+    expect(dialog.findAll('.fabric-guide-chapter')).toHaveLength(1)
+  })
+
   it('previews entered receipt details without posting, protects dismissal and clears discarded values', async () => {
-    await open(`${WAREHOUSE_HOME}/fabric-warehouse/overview?factory=huakang-c`)
+    await open(`${WAREHOUSE_HOME}/fabric-warehouse/receipts?factory=huakang-c`)
     const body = new DOMWrapper(document.body)
     const previewButton = () => wrapper!.findAll('button').find(button => button.text() === '预览收料单')!
     await previewButton().trigger('click'); await flushPromises()
@@ -119,14 +140,14 @@ describe('warehouse framework navigation', () => {
   })
 
   it('guards leaving a filled preview, then opens the other warehouse with its own fields', async () => {
-    const router = await open(`${WAREHOUSE_HOME}/fabric-warehouse/overview?factory=huakang-c`)
+    const router = await open(`${WAREHOUSE_HOME}/fabric-warehouse/receipts?factory=huakang-c`)
     const body = new DOMWrapper(document.body)
-    await wrapper!.findAll('button').find(button => button.text() === '预览发料单')!.trigger('click'); await flushPromises()
+    await wrapper!.findAll('button').find(button => button.text() === '预览收料单')!.trigger('click'); await flushPromises()
     await body.get('input[aria-label="物料编码"]').setValue('FAB-001')
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     const destination = `${WAREHOUSE_HOME}/semi-finished-warehouse/receipts?factory=huakang-c`
     await router.push(destination); await flushPromises()
-    expect(router.currentRoute.value.path).toContain('/fabric-warehouse/overview')
+    expect(router.currentRoute.value.path).toContain('/fabric-warehouse/receipts')
     expect(body.get<HTMLInputElement>('input[aria-label="物料编码"]').element.value).toBe('FAB-001')
     confirm.mockReturnValue(true)
     await router.push(destination); await flushPromises()
@@ -139,17 +160,17 @@ describe('warehouse framework navigation', () => {
     expect(api.apply).not.toHaveBeenCalled()
   })
 
-  it('guards route changes when only a repeatable allocation row is filled', async () => {
-    const router = await open(`${WAREHOUSE_HOME}/fabric-warehouse/overview?factory=huakang-c`)
+  it('guards route changes when only a repeatable receipt batch row is filled', async () => {
+    const router = await open(`${WAREHOUSE_HOME}/fabric-warehouse/receipts?factory=huakang-c`)
     const body = new DOMWrapper(document.body)
-    await wrapper!.findAll('button').find(button => button.text() === '预览发料单')!.trigger('click'); await flushPromises()
-    await body.get('fieldset[aria-label="用料分配 1"] input[aria-label="放产单号"]').setValue('FC-0001')
+    await wrapper!.findAll('button').find(button => button.text() === '预览收料单')!.trigger('click'); await flushPromises()
+    await body.get('fieldset[aria-label="分仓明细 1"] input[aria-label="批次编号"]').setValue('LOT-0001')
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     const destination = `${WAREHOUSE_HOME}/fabric-warehouse/inventory?factory=huakang-c`
     await router.push(destination); await flushPromises()
     expect(confirm).toHaveBeenCalledOnce()
-    expect(router.currentRoute.value.path).toContain('/overview')
-    expect(body.get<HTMLInputElement>('input[aria-label="放产单号"]').element.value).toBe('FC-0001')
+    expect(router.currentRoute.value.path).toContain('/receipts')
+    expect(body.get<HTMLInputElement>('input[aria-label="批次编号"]').element.value).toBe('LOT-0001')
     confirm.mockReturnValue(true)
     await router.push(destination); await flushPromises()
     expect(body.find('[role="dialog"]').exists()).toBe(false)
@@ -157,7 +178,7 @@ describe('warehouse framework navigation', () => {
   })
 
   it('retains an explicitly entered zero and protects a numeric-only preview from accidental dismissal', async () => {
-    await open(`${WAREHOUSE_HOME}/fabric-warehouse/overview?factory=huakang-c`)
+    await open(`${WAREHOUSE_HOME}/fabric-warehouse/receipts?factory=huakang-c`)
     const body = new DOMWrapper(document.body)
     await wrapper!.findAll('button').find(button => button.text() === '预览收料单')!.trigger('click'); await flushPromises()
     await body.get('input[aria-label="本次实收数量"]').setValue('0')
@@ -248,8 +269,14 @@ describe('warehouse framework navigation', () => {
         if (wrapper!.find('.fabric-monthly').exists()) {
           expect(wrapper!.get('.fabric-monthly h2').text()).toBe(view.title)
           expect(wrapper!.text()).toContain('实时数量核对 · 未关账')
-          expect(wrapper!.text()).toContain('裁床接口领料 · 待接入')
+          expect(wrapper!.text()).toContain('已纳入裁床领料实发')
           expect(wrapper!.find('.warehouse-empty').exists()).toBe(false)
+          continue
+        }
+        if (wrapper!.find('.customer-inventory').exists()) {
+          expect(warehouse.id).toBe('fabric-warehouse')
+          expect(wrapper!.get('.customer-inventory h2').text()).toBe(view.title)
+          expect(wrapper!.text()).toContain('当前筛选没有在库批次')
           continue
         }
         if (wrapper!.find('.fabric-closing-pending').exists()) {
@@ -359,12 +386,12 @@ describe('warehouse framework navigation', () => {
     expect(filterIds.every(Boolean)).toBe(true)
     expect(new Set(filterIds).size).toBe(filters.length)
     expect(filters.map(field => field.attributes('name'))).toEqual(['inventory_q', 'record_kind', 'record_state', 'record_sort', 'warehouse_view'])
-    expect(wrapper!.findAll('.warehouse-tabs button').map(button => button.text())).toEqual(['库存台账', '委外加工', '订单收发汇总', '收发记录', '领料申请', '期初库存', '库存盘点'])
+    expect(wrapper!.findAll('.warehouse-tabs button').map(button => button.text())).toEqual(['库存台账', '领料申请', '委外加工', '收发记录', '订单收发汇总', '库存盘点', '期初库存'])
     expect(wrapper!.get('.warehouse-tabs button[aria-pressed=true]').text()).toBe('收发记录')
     expect(wrapper!.find('.fabric-inventory-record-tabs').exists()).toBe(false)
     expect(wrapper!.get<HTMLSelectElement>('[aria-label="收发业务类型"]').element.value).toBe('TRANSFER')
     expect(wrapper!.get('.warehouse-table-heading h2').text()).toBe('收发记录')
-    expect(wrapper!.findAll('[aria-label="选择业务分区"] option').map(option => option.text())).toEqual(['库存台账', '委外加工', '订单收发汇总', '收发记录', '领料申请', '期初库存', '库存盘点'])
+    expect(wrapper!.findAll('[aria-label="选择业务分区"] option').map(option => option.text())).toEqual(['库存台账', '领料申请', '委外加工', '收发记录', '订单收发汇总', '库存盘点', '期初库存'])
     expect(wrapper!.find('[aria-label="查找仓库收发"]').exists()).toBe(false)
     await wrapper!.get('.fabric-header-search input').setValue('布料')
     await router.push(`${WAREHOUSE_HOME}/fabric-warehouse/inventory?factory=huakang-c&view=stock`); await flushPromises()
@@ -374,6 +401,10 @@ describe('warehouse framework navigation', () => {
     await router.push(`${WAREHOUSE_HOME}/fabric-warehouse/inventory?factory=huakang-c&view=order-summary`); await flushPromises()
     expect(wrapper!.find('[aria-label="订单收发关键字"]').exists()).toBe(false)
     expect(wrapper!.get<HTMLInputElement>('.fabric-header-search input').element.value).toBe('布料')
+    await router.push(`${WAREHOUSE_HOME}/fabric-warehouse/inventory?factory=huakang-c&view=pending-issues`); await flushPromises()
+    const heading = wrapper!.get('.warehouse-table-heading')
+    expect(heading.findAll('button').map(button => button.text())).toEqual(['刷新', '同订单配套发料'])
+    expect(heading.text()).toContain('多张领料单统一选缸，确认后分别更新进度。')
   })
 
   it.each([['issues', 'ISSUE'], ['transfers', 'TRANSFER'], ['returns', 'RETURN']])('opens legacy %s as a filter and allows clearing or sharing the selected type', async (oldView, kind) => {
@@ -384,7 +415,7 @@ describe('warehouse framework navigation', () => {
     expect(router.currentRoute.value.query).toMatchObject({factory:'huakang-c',view:'movements',kind:'RECEIPT'})
     await router.push(`${WAREHOUSE_HOME}/fabric-warehouse/inventory?factory=huakang-c&view=movements&kind=RETURN`); await flushPromises()
     expect(wrapper!.get<HTMLSelectElement>('[aria-label="收发业务类型"]').element.value).toBe('RETURN')
-    const reset = wrapper!.findAll('button').find(button => button.text() === '重置筛选')!
+    const reset = wrapper!.findAll('button').find(button => button.text() === '清空筛选')!
     const inventorySearch = wrapper!.get<HTMLInputElement>('[aria-label="查找库存物料与单据"]')
     await inventorySearch.setValue('布料')
     reset.element.focus()

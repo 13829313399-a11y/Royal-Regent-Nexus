@@ -27,7 +27,7 @@ def post(client, body, warehouse='fabric', status=200):
     return response.json()
 
 
-def quality(client, batch, warehouse='fabric', state='QUALIFIED'):
+def quality(client, batch, warehouse='fabric', state='QUALIFIED', business_date='2026-07-18'):
     """Seed a historical QC document in the isolated test DB; new QC posting is closed."""
     from sqlalchemy import select
     from copy import deepcopy
@@ -36,7 +36,8 @@ def quality(client, batch, warehouse='fabric', state='QUALIFIED'):
     model = importlib.import_module('app.models.warehouse_operations').WarehouseOperation
     user_model = importlib.import_module('app.models.auth').AuthUser
     schema = importlib.import_module('app.schemas.warehouse_operations').WarehouseDocumentRequest
-    request = schema(**payload(client, 'QUALITY', warehouse, batch_id=batch, quality_status=state, responsible_person='QC张师傅')).model_dump(mode='json')
+    request = schema(**payload(client, 'QUALITY', warehouse, batch_id=batch, quality_status=state,
+                             responsible_person='QC张师傅', business_date=business_date)).model_dump(mode='json')
     with db_module.SessionLocal() as db:
         actor = db.scalar(select(user_model).where(user_model.username == 'admin'))
         entry = {'id': 'LEGACY-' + uuid4().hex, 'kind': 'QUALITY', 'sequence': request['expected_revision'] + 1,
@@ -223,6 +224,150 @@ def test_existing_source_receipts_remain_read_only_and_are_available_to_new_ledg
         assert stored(client)['items'][0]['warehouse_received_quantity'] == '50.0'
         api = client.get('/api/fabric-warehouse/procurement/receipts', params={'factory_id': 'huakang-c'}).json()
         assert api['items'][0]['batches'] == original['batches']
+
+
+def test_supplier_replacement_tracks_partial_receipts_and_reversals(monkeypatch):
+    from test_fabric_quantity_monthly import report
+    from test_fabric_order_summary import report as orders
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+        receipt = post(client, payload(client, 'RECEIPT', quantity='50'))
+        returned = post(client, payload(client, 'SUPPLIER_RETURN', original_id=receipt['id'],
+                                        batch_id=receipt['id'], quantity='5'))
+        def replacement(q):
+            return payload(client, 'SUPPLIER_REPLACEMENT', original_id=returned['id'], quantity=q,
+                           lot='NEW', roll_no='02', location='A02', counterparty='错误供应商')
+        command = replacement('3')
+        first = post(client, command)
+        assert post(client, command)['id'] == first['id']
+        assert first['data']['counterparty'] == receipt['data']['counterparty']
+        state = workspace(client)
+        documents = {r['id']: r for r in state['documents']}
+        assert documents[receipt['id']]['replaced_quantity'] == documents[returned['id']]['replaced_quantity'] == '3'
+        assert documents[receipt['id']]['supplier_returned_quantity'] == '5'
+        lot = next(r for r in state['stock'] if r['id'] == first['id'])
+        assert (lot['quantity'], lot['lot'], lot['roll_no'], lot['location_id']) == ('3', 'NEW', '02', 'fabric-A02')
+        assert orders(client)['rows'][0]['balance'] == report(client)['totals'][0]['net_received'] == '48'
+        assert len(orders(client)['rows']) == 1
+        post(client, replacement('3'), status=409)
+        post(client, payload(client, 'CORRECTION', original_id=returned['id'], confirmed=True), status=409)
+        second = post(client, replacement('2'))
+        post(client, replacement('1'), status=409)
+        post(client, payload(client, 'CORRECTION', original_id=second['id'], confirmed=True))
+        assert report(client)['totals'][0]['net_received'] == '48'
+        again = post(client, replacement('2'))
+        post(client, payload(client, 'ISSUE', batch_id=again['id'], quantity='1'))
+        post(client, payload(client, 'CORRECTION', original_id=again['id'], confirmed=True), status=409)
+
+
+def test_supplier_return_uses_receipt_line_and_actual_stock_with_retry_and_reversal(monkeypatch):
+    from test_fabric_quantity_monthly import report
+    from test_fabric_order_summary import report as orders
+
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+        receipt = post(client, payload(client, 'RECEIPT', quantity='10'))
+        root = receipt['id']
+        moved = post(client, payload(client, 'TRANSFER', batch_id=root, quantity='6', location='A02'))
+        quality(client, moved['id'], state='HOLD')
+        source = next(r for r in workspace(client)['documents'] if r['id'] == root)
+        assert {r['id']: r['quantity'] for r in source['supplier_return_batches']} == {root: '4', moved['id']: '6'}
+        command = payload(client, 'SUPPLIER_RETURN', original_id=root, batch_id=moved['id'],
+                          quantity='5', counterparty='wrong', reason='')
+        returned = post(client, command)
+        assert post(client, command)['id'] == returned['id']
+        assert post(client, {**command, 'supplier_return_policy': 'SUPPLIER_FREE'})['id'] == returned['id']
+        post(client, {**command, 'supplier_return_policy': 'NO_REPLACEMENT'}, status=409)
+        bins = {b['id']: b for b in workspace(client)['stock']}
+        assert bins[root].get('supplier_returned_quantity', '0') == '0'
+        assert (bins[moved['id']]['supplier_returned_quantity'], bins[moved['id']]['outbound_quantity']) == ('5', '0')
+        assert returned['data']['counterparty'] == receipt['data']['counterparty']
+        assert returned['data']['reason'] == ''
+        post(client, payload(client, 'SUPPLIER_RETURN', original_id=root, batch_id=moved['id'], quantity='2'), status=409)
+        post(client, payload(client, 'SUPPLIER_RETURN', original_id=moved['id'], batch_id=root, quantity='1'), status=409)
+        assert report(client)['totals'][0]['net_received'] == '5'
+        assert orders(client)['totals'][0]['balance'] == '5'
+        post(client, payload(client, 'CORRECTION', original_id=returned['id'], confirmed=True))
+        restored = next(b for b in workspace(client)['stock'] if b['id'] == moved['id'])
+        assert (restored['supplier_returned_quantity'], restored['outbound_quantity']) == ('0', '0')
+        assert report(client)['totals'][0]['net_received'] == '10'
+        assert orders(client)['totals'][0]['balance'] == '10'
+
+
+def test_supplier_return_in_another_bin_does_not_stale_original_bin_count():
+    from app.services.fabric_inventory_setup import count_tokens
+
+    stock = {'original': {'quantity': '4'}}
+    before = count_tokens(stock, {}, ['original'])
+    stock['original']['receipt_line_returned_quantity'] = '5'
+    returned = {'id': 'return', 'kind': 'SUPPLIER_RETURN', 'sequence': 2,
+                'data': {'batch_id': 'other-bin', 'original_id': 'original'}}
+    assert count_tokens(stock, {'return': returned}, ['original']) == before
+
+
+def test_supplier_return_policy_and_legacy_retry(monkeypatch):
+    import json
+    from test_fabric_quantity_monthly import report
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+        receipt = post(client, payload(client, 'RECEIPT', quantity='20'))
+        root = receipt['id']
+        def return_command(quantity):
+            return payload(client, 'SUPPLIER_RETURN', original_id=root, batch_id=root, quantity=quantity, reason='')
+        old_command = return_command('2')
+        legacy = post(client, old_command)
+        # Simulate an already-saved pre-policy operation. The old request hash is unchanged.
+        database = importlib.import_module('app.db')
+        model = importlib.import_module('app.models.warehouse_operations').WarehouseOperation
+        with database.SessionLocal() as db:
+            row = db.get(model, legacy['id'])
+            data = json.loads(row.payload_json)
+            del data['supplier_return_policy']
+            row.payload_json = json.dumps(data)
+            db.commit()
+        assert post(client, {**old_command, 'supplier_return_policy': 'SUPPLIER_FREE'})['id'] == legacy['id']
+        no_replace = post(client, {**return_command('3.000001'), 'supplier_return_policy': 'NO_REPLACEMENT'})
+        blocked = payload(client, 'SUPPLIER_REPLACEMENT', original_id=no_replace['id'], quantity='1')
+        assert '退货不补' in post(client, blocked, status=409)['detail']
+        post(client, payload(client, 'SUPPLIER_REPLACEMENT', original_id=legacy['id'], quantity='1'))
+        state = workspace(client)
+        source = next(r for r in state['documents'] if r['id'] == root)
+        assert (source['supplier_returned_quantity'], source['no_replacement_quantity'], source['replaced_quantity']) == ('5.000001', '3.000001', '1')
+        line = next(r for r in report(client)['details'] if r['id'] == no_replace['id'])
+        assert line['supplier_return_policy'] == 'NO_REPLACEMENT' and line['quantity'] == '-3.000001'
+        undone = post(client, payload(client, 'CORRECTION', original_id=no_replace['id'], confirmed=True))
+        assert undone['data']['supplier_return_policy'] == 'NO_REPLACEMENT'
+        source = next(r for r in workspace(client)['documents'] if r['id'] == root)
+        assert source['supplier_returned_quantity'] == '2' and not source.get('no_replacement_quantity')
+
+
+def test_supplier_return_flow_preserves_existing_count_token_shape():
+    from app.services.fabric_inventory_setup import count_tokens, inventory_token, digest
+    stock = {'A': {'quantity': '4', 'outbound_quantity': '1', 'supplier_returned_quantity': '2',
+                   'receipt_line_returned_quantity': '5'}}
+    event = {'id': 'R', 'kind': 'SUPPLIER_RETURN', 'sequence': 2, 'data': {'batch_id': 'A'}}
+    events = {'R': event}
+    assert count_tokens(stock, events, ['A'])['A'] == digest([{'quantity': '4', 'outbound_quantity': '3'}, [('R', 2)]])
+    old_stock = {'A': {'quantity': '4', 'outbound_quantity': '3', 'supplier_returned_quantity': '5'}}
+    assert inventory_token(stock, events) == digest([old_stock, [('R', 2)]])
+
+
+def test_return_from_one_original_purchase_roll_does_not_debit_its_sibling(monkeypatch):
+    from test_fabric_procurement import book, row, stored
+    from test_fabric_procurement_tracking import save
+    from test_fabric_receiving import request, receive
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+        save(client, book([row()]))
+        source = stored(client)['items'][0]
+        assert receive(client, source, request(source, receipt_date='2026-07-18')).status_code == 200
+        first, second = workspace(client)['original_receipts']
+        limit = first['supplier_return_batches'][0]
+        post(client, payload(client, 'SUPPLIER_RETURN', original_id=first['id'], batch_id=limit['id'],
+                             quantity=limit['quantity'], reason='色差或缸差'))
+        receipts = {r['id']: r for r in workspace(client)['original_receipts']}
+        assert not receipts[first['id']].get('supplier_return_batches')
+        assert receipts[second['id']]['supplier_return_batches'] == second['supplier_return_batches']
 
 
 def test_factory_authority_and_missing_schema(monkeypatch):

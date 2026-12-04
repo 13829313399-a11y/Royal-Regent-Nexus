@@ -74,8 +74,12 @@ def movement_guard(db, movement, *, return_date=None):
             receipt_guard(db, receipt)
     elif movement.source_type == "ORDER_RETURN" or (movement.movement_type == "OUTBOUND" and movement.issue_kind == "RETURN"):
         supplier = return_supplier(db, movement)
-        from app.services.carton_return_dates import dates
-        period = (return_date or dates(db, movement.factory_id).get(movement.id) or _posting_date(movement.occurred_at))[:7]
+        from app.services.carton_return_dates import dates, ensure_date_months_open
+        actual_day = return_date or dates(db, movement.factory_id).get(movement.id)
+        if actual_day and supplier:
+            ensure_date_months_open(db, movement, supplier, actual_day)
+            return
+        period = (actual_day or _posting_date(movement.occurred_at))[:7]
         if supplier:
             ensure_open(db, movement.factory_id, supplier, period, movement.currency)
         elif db.scalar(select(CartonSupplierSettlement.id).where(

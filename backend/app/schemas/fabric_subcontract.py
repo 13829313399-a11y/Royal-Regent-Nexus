@@ -42,6 +42,7 @@ class Order(Command):
     business_date: date
     due_date: date
     source_no: str = Field(default='', max_length=128)
+    customer_name: str | None = Field(default=None, max_length=255, exclude_if=lambda value: value is None)
     previous_order_id: Identifier | None = None
     inputs: list[PlanLine] = Field(max_length=100)
     outputs: list[PlanLine] = Field(min_length=1, max_length=100)
@@ -55,11 +56,12 @@ class Order(Command):
 
 
 class Action(Command):
-    kind: Literal['SELECT', 'SEND', 'SIGN', 'DELIVER', 'RECEIVE', 'DELIVER_AND_RECEIVE', 'ISSUE', 'VOID', 'SOURCE']
+    kind: Literal['SELECT', 'ADD_INPUT', 'SEND', 'SIGN', 'RAW_RETURN', 'DELIVER', 'RECEIVE', 'DELIVER_AND_RECEIVE', 'REWORK', 'ISSUE', 'VOID', 'SOURCE', 'CLOSE']
     target_id: Identifier
     business_date: date
     quantity: Quantity | None = None
     received_quantity: Quantity | None = None
+    customer_name: str | None = Field(default=None, max_length=255, exclude_if=lambda value: value is None)
     voucher: str = Field(default='', max_length=128)
     location_id: str = Field(default='', max_length=64)
     lot: str = Field(default='', max_length=128)
@@ -70,6 +72,8 @@ class Action(Command):
 
     @model_validator(mode='after')
     def check_received_quantity(self):
+        if self.customer_name is not None and self.kind not in {'RECEIVE', 'DELIVER_AND_RECEIVE'}:
+            raise ValueError('仅在委外回仓点收时填写客户名称')
         if self.kind == 'DELIVER_AND_RECEIVE' and self.received_quantity is None:
             raise ValueError('请填写本次实收数量')
         if self.kind != 'DELIVER_AND_RECEIVE' and self.received_quantity is not None:

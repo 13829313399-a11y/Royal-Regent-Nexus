@@ -42,7 +42,7 @@
       {
         "path": "backend/app/api/carton_mark.py",
         "symbol": "auto-check",
-        "sha256": "4f90540710508b3286faece6adc2c006d5e09cb3a7a8c56c1d72c62c0873eddf"
+        "sha256": "4afb00d850d8f7eda03ebd8d02358c57e7c24f1a07a2deeb04ab09abde8e1e73"
       },
       {
         "path": "backend/app/services/carton_mark_library.py",
@@ -62,12 +62,12 @@
       {
         "path": "backend/app/services/carton_mark_associations.py",
         "symbol": "def apply(",
-        "sha256": "f80b127670a7d35bed6397c17f15aea816ebe117b80bbe98832d67c4f727fa3a"
+        "sha256": "5e2fc7b41b44b7bb5bd55b5af80f1749e7f94bf71b698a1831d44aa9da27b17f"
       },
       {
         "path": "backend/app/services/carton_mark_sharing.py",
         "symbol": "def binding_targets(",
-        "sha256": "7e0ee4012a024979faae257e9969f35ebfd3415eda5c9a4229ecffb64405569d"
+        "sha256": "4784ea79ed5d0b57ea7f9913286a5b73ecaaccac2408c5102e6f91926a1731d5"
       },
       {
         "path": "backend/app/services/carton_materials.py",
@@ -77,12 +77,12 @@
       {
         "path": "src/components/CartonQuickAssetLibrary.vue",
         "symbol": "quick-department-library",
-        "sha256": "3cf37f1b4e7f06598590edfde076e77f06ced4e87f5170bd0f485bb27f037ebd"
+        "sha256": "6783854e4d98a6cfe577b129476e2c4807183141b6b732fdc5751bed1ad10f2f"
       },
       {
         "path": "src/components/CartonQuickUploadDialog.vue",
         "symbol": "async function submit()",
-        "sha256": "e71d4d3e064aedc4ccf18f3adf1603309c7a6424193f5601f8e9b0536e082392"
+        "sha256": "08cce05a92ce24dfc9395ae988367d391dec88c542cb3e27efb08eab8ac50855"
       },
       {
         "path": "src/components/CartonQuickRowActions.vue",
@@ -102,7 +102,7 @@
       {
         "path": "src/features/carton-procurement/quickUploadQueue.ts",
         "symbol": "saveUploadQueue",
-        "sha256": "42114e1297484cbb4c38ff8efc336e61c7bf8f2f8caff8681bf075b40f304e99"
+        "sha256": "19aa8c9b8642dc72ed5069c89b5d779a68343f57ed47c091b6a2f3c4f8d33c98"
       },
       {
         "path": "src/views/CartonMarkWorkspaceView.vue",
@@ -112,17 +112,17 @@
       {
         "path": "backend/app/services/carton_asset_targets.py",
         "symbol": "def legacy_targets(",
-        "sha256": "8000d72e1970541602a1bea149e1c2a7787f2e2391741fc28314fa86bd9d17d5"
+        "sha256": "206be0fcb3c4a355b8f09fe72fe109bb74b756919c3ffbd767615d0cdba89660"
       },
       {
         "path": "backend/app/services/carton_asset_quick.py",
         "symbol": "def association_blocker(",
-        "sha256": "ca811c508bba283908345a3254357928727b576e2c201871d751a2a3eab49a28"
+        "sha256": "4cae3991d5f7f904db66ecbed5602796f5d30eca0b9a7b768384f57c58224368"
       },
       {
         "path": "backend/app/services/carton_mark_assets.py",
         "symbol": "def save_asset(",
-        "sha256": "ff7cee6edf50470fb73422888df183453e304926b340a21f0a3d8c20ea6ebef4"
+        "sha256": "9cfdea54294a0a459adf7a926f6d851f2827c1959e5c7714e47a34113fd336c5"
       }
     ],
     "knowledge_version": "2026-11-09-carton-sharing-and-order-time",

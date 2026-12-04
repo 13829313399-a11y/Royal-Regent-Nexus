@@ -138,6 +138,72 @@ def test_only_business_confirmed_series_members_share_group_but_keep_full_codes(
             assert s.cell(r+1,2).value=='MO单'
 
 
+def test_letter_suffix_uses_numeric_group_when_exact_code_absent_without_consuming_stock():
+    wb = fixture_workbook()
+    item = wb['ITEM表']
+    for number in (4, 5, 6):
+        item.cell(number, 8, '20 330 8378')
+    old_stock = [(item.cell(number, 11).value, item.cell(number, 40).value) for number in (5, 6)]
+    mapping.export_rows(wb, [record('SC-GIO', '20 330 8378GIO')])
+    row = find(item, 'SC-GIO')
+    assert row == find(item, 'SC-OLD-A') + 1
+    assert item.cell(row, 8).value == '20 330 8378GIO'
+    assert [(item.cell(number, 11).value, item.cell(number, 40).value)
+            for number in (row + 1, row + 2)] == old_stock
+    assert all(item.cell(number, 2).value == 'MO单' for number in (row + 1, row + 2))
+    for name in ('接单表', '正单评审表'):
+        sheet = wb[name]
+        summary_row = find(sheet, 'SC-GIO')
+        assert summary_row == 11
+        assert sheet.cell(summary_row, 7).value == '20 330 8378GIO'
+        assert sheet.cell(summary_row, 10).value == f'=IF(LEN(\'ITEM表\'!K{row})=0,"",\'ITEM表\'!K{row})'
+
+
+def test_existing_exact_suffix_group_wins_over_an_earlier_numeric_group():
+    wb = fixture_workbook()
+    item = wb['ITEM表']
+    for number in (4, 5, 6):
+        item.cell(number, 8, '20 330 8378')
+    for number in (8, 9):
+        item.cell(number, 8, '20 330 8378GIO')
+    mapping.export_rows(wb, [record('SC-GIO', '203308378GIO')])
+    assert find(item, 'SC-GIO') == find(item, 'SC-OLD-B') + 1
+    assert item.cell(5, 8).value == '20 330 8378' and item.cell(5, 2).value == 'MO单'
+
+
+@pytest.mark.parametrize('historical', ['203308379', '2033083781', '20A3308378'])
+def test_suffix_placement_does_not_match_numeric_prefix_or_embedded_letters(historical):
+    wb = fixture_workbook()
+    item = wb['ITEM表']
+    for number in (4, 5, 6):
+        item.cell(number, 8, historical)
+    # Even an exact base in cancelled history or another ITEM category cannot be used.
+    item.cell(16, 8, '20 330 8378')
+    wb[mapping.DICKIE_EXTRA].cell(4, 8, '20 330 8378')
+    mapping.export_rows(wb, [record('SC-GIO', '203308378GIO')])
+    assert find(item, 'SC-GIO') == 10
+    assert find(wb[mapping.DICKIE_EXTRA], 'SC-OLD-A') == 4
+    assert item.cell(5, 2).value == 'MO单'
+
+
+def test_suffix_batches_keep_full_identifiers_and_each_summary_link_after_insertions():
+    wb = fixture_workbook()
+    item = wb['ITEM表']
+    for number in (4, 5, 6):
+        item.cell(number, 8, '20 330 8378')
+    new = [record('SC-GIO', '203308378GIO'), record('SC-BASE', '20 330 8378'),
+           record('SC-OTHER', '203308378ABC')]
+    mapping.export_rows(wb, new)
+    for row in new:
+        number = find(item, row['reference_no'])
+        assert number < find(item, 'SC-OLD-B')
+        assert item.cell(number, 8).value == row['product_no']
+        for name in ('接单表', '正单评审表'):
+            summary = wb[name]
+            number_summary = find(summary, row['reference_no'])
+            assert summary.cell(number_summary, 10).value == f'=IF(LEN(\'ITEM表\'!K{number})=0,"",\'ITEM表\'!K{number})'
+
+
 def test_dinosaur_lane_is_independent_and_duplicate_font_is_retained():
     wb=fixture_workbook()
     mapping.export_rows(wb,[record('SC-DINO','203747020',lane=mapping.DICKIE_EXTRA,duplicate=True)])

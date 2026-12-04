@@ -808,3 +808,33 @@ def test_inventory_report_starts_new_attribution_after_mixed_pool_is_emptied(db,
         (0, 10), (10, 7)]
     assert inventory_report(db, FACTORY, search=first.request_no).order_rows[0].balance_unconfirmed
     assert next(item for item in inventory_report(db, FACTORY).movements if item.id == ambiguous.id).unattributed
+
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_archived_delivery_list_batches_distinct_requests_and_matches_single_notes(db, monkeypatch, external):
+    from app.services import carton_unified_deliveries as deliveries
+    from app.services.carton_source_links import delivery_ids
+
+    archived_stock(db, "chain")
+    monkeypatch.setattr(special, "detail", REAL_DETAIL)
+    notes = list(db.scalars(select(SpecialShipment.id)))
+    assert len(notes) == 3
+    groups = delivery_ids(db, FACTORY)
+    assert any(note in groups for note in notes)
+    identifiers = {groups.get(note, "SPECIAL:" + note) for note in notes}
+    expected = {key: deliveries.project(db, USER, FACTORY, key, external=external) for key in identifiers}
+    db.expunge_all()
+    statements = []
+
+    def count_selects(connection, cursor, statement, parameters, context, many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(db.bind, "before_cursor_execute", count_selects)
+    try:
+        result = deliveries.workspace(db, USER, FACTORY, external=external)
+    finally:
+        event.remove(db.bind, "before_cursor_execute", count_selects)
+    assert {row["id"]: row for row in result["items"]} == expected
+    assert len(statements) <= 35

@@ -1260,7 +1260,8 @@ def _match_rows(db: Session, factory_id: str, import_type: str, rows: list[dict[
                     if import_type == "INSPECTION_SCHEDULE"
                     else "未找到正式纸箱订单，仅生成异常待办"
                 )
-            if row.get("date_review_required"):
+            from app.services.carton_schedule_decisions import row_dates
+            if row.get("date_review_required") and not any(row_dates(row, field) for field in ("inspection_window", "customer_due_date")):
                 row["suggestion"] += "；日期原文需人工确认，不自动计算交期"
                 if row["match_status"] == "MATCHED":
                     row["match_status"] = "REVIEW_REQUIRED"

@@ -120,9 +120,12 @@ def read_matches(db, factory_id, incoming_rows=None):
     sources = []
     if incoming_rows is not None:
         sources.append(('', incoming_rows))
-    sources.extend((entry['batch'].id, core.import_batch_out(entry['batch']).parse_summary.get('rows', []))
-                   for entry in coverage.batches(db, factory_id) if entry['batch'].status != 'REJECTED')
-    reviews = coverage.source_reviews(db, factory_id)
+    from app.services.carton_schedule_read import current_read
+    read = current_read(db, factory_id)
+    sources.extend(read.matching_rows if read else (
+        (entry['batch'].id, core.import_batch_out(entry['batch']).parse_summary.get('rows', []))
+        for entry in coverage.batches(db, factory_id) if entry['batch'].status != 'REJECTED'))
+    reviews = read.reviews if read else coverage.source_reviews(db, factory_id)
     latest, seen = [], set()
     for batch_id, rows in sources:
         groups = defaultdict(list)
@@ -152,6 +155,7 @@ def read_matches(db, factory_id, incoming_rows=None):
             semantics[detail['order_id']] = detail.get('po_semantics', '')
     for order in orders:
         order['source_po_semantics'] = semantics.get(order['id'], '')
-    result = solve(latest, orders, core._schedule_order_links(db, factory_id), factory_id=factory_id)
+    links = read.links if read else core._schedule_order_links(db, factory_id)
+    result = solve(latest, orders, links, factory_id=factory_id)
     result['rows'] = latest
     return result

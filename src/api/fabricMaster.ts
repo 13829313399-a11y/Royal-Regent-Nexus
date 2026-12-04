@@ -24,7 +24,7 @@ export const fabricMasterApi = {
   async history(id: string) { return (await http.get<{ items: { before: Partial<MasterRecord>; after: MasterRecord; actor_name: string; occurred_at: string }[] }>(`/fabric-warehouse/master/${encodeURIComponent(id)}/history`, { params: { factory_id: 'huakang-c' } })).data.items },
   async locationTemplate() { return (await http.get<Blob>('/fabric-warehouse/master/locations/template', { params: { factory_id: 'huakang-c' }, responseType: 'blob' })).data },
   async previewLocations(rows: LocationInput[]) { return (await http.post<LocationPreview>('/fabric-warehouse/master/locations/preview', { factory_id: 'huakang-c', rows })).data },
-  async previewLocationFile(file: File) { const body = new FormData(); body.append('factory_id', 'huakang-c'); body.append('file', file); return (await http.post<LocationPreview>('/fabric-warehouse/master/locations/file-preview', body)).data },
+  async previewLocationFile(file: File) { const body = new FormData(); body.append('factory_id', 'huakang-c'); body.append('file', file); return (await http.postForm<LocationPreview>('/fabric-warehouse/master/locations/file-preview', body)).data },
   async applyLocations(body: LocationApply) { return (await http.post<{ new: number; unchanged: number; stock_posted: false }>('/fabric-warehouse/master/locations/apply', body)).data },
   async renameWarehouse(body: WarehouseRename) { return (await http.post<{ warehouse: string; updated: number; stock_posted: false }>('/fabric-warehouse/master/locations/rename-warehouse', body)).data },
 }

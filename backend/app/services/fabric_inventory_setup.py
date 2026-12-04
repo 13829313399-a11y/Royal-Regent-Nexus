@@ -53,8 +53,8 @@ def template(db):
                  '仅导入尚未在本系统登记的历史结余，已收料的实物不能再次导入。',
                  '来源清单编号、库存截止日由页面统一填写；同一清单同一来源行号不能重复。',
                  '编码、缸号和卷号按文本填写，保留前导零。分类填写：布料、辅料、线。',
-                 '货号、客户名称、物料明细必填；货号填写产品/款号，物料明细填写规格、颜色、成分等实物说明。',
-                 '客户和货号记录本行库存的来源/用途，不改变共用物料资料；共用库存须填写经核实的共用说明。',
+                 '货号、物料明细必填；货号填写产品/款号，物料明细填写规格、颜色、成分等实物说明。',
+                 '客户名称可留空，库存显示为未注明客户；共用库存请明确填写「共用」。',
                  '数量为正数，最多六位小数；不同单位不自动换算。布料必须填写缸号。',
                  '仓库与仓位填写基础资料中的名称/编号。须与物料分类匹配，停用或未分类仓位不能导入。',
                  '预览不会入账；确认后建立期初批次，不增加采购实收及供应商本期进货。',
@@ -128,10 +128,25 @@ def physical_key(row):
     return tuple(row.get(key, '') for key in ('item_code', 'unit', 'location_id', 'lot', 'roll_no'))
 
 
+def count_batch_evidence(batch, *, include_receipt_limit=False):
+    """Keep the historical token representation when presenting returns separately on the ledger."""
+    if not batch or not ('receipt_line_returned_quantity' in batch or 'supplier_returned_quantity' in batch):
+        return batch
+    evidence = dict(batch)
+    returned = evidence.pop('supplier_returned_quantity', '0')
+    if Decimal(returned):
+        evidence['outbound_quantity'] = ops.text(Decimal(evidence.get('outbound_quantity', '0')) + Decimal(returned))
+    receipt_limit = evidence.pop('receipt_line_returned_quantity', None)
+    if include_receipt_limit and receipt_limit is not None:
+        evidence['supplier_returned_quantity'] = receipt_limit
+    return evidence
+
+
 def inventory_token(stock, entries):
     # Include event identities as well as quantities: issue+reversal must invalidate
     # a count even when the numerical balance returns to its prior value.
-    return digest([stock, [(e['id'], e['sequence']) for e in entries.values() if e['kind'] not in META]])
+    original_shape = {key: count_batch_evidence(batch, include_receipt_limit=True) for key, batch in stock.items()}
+    return digest([original_shape, [(e['id'], e['sequence']) for e in entries.values() if e['kind'] not in META]])
 
 
 def count_tokens(stock, entries, batch_ids):
@@ -156,7 +171,11 @@ def count_tokens(stock, entries, batch_ids):
         affected_by_entry[entry['id']] = affected
         for identifier in selected.intersection(affected):
             events[identifier].append((entry['id'], entry['sequence']))
-    return {identifier: digest([stock.get(identifier), events[identifier]]) for identifier in sorted(selected)}
+    tokens = {}
+    for identifier in sorted(selected):
+        batch = count_batch_evidence(stock.get(identifier))
+        tokens[identifier] = digest([batch, events[identifier]])
+    return tokens
 
 
 def set_count_scope(document, stock, entries):
@@ -196,7 +215,7 @@ def opening_preview(db, actor, filename, content, cutoff, source_no):
         if row['material_category'] not in CATEGORIES.values():
             row['errors'].append('物料分类须为布料、辅料或线')
         for key, label in [('source_line', '来源行号'), ('item_code', '物料编码'), ('item_name', '物料名称'), ('unit', '单位'),
-                           ('style_no', '货号'), ('customer_name', '客户名称'), ('material_detail', '物料明细')]:
+                           ('style_no', '货号'), ('material_detail', '物料明细')]:
             if not row[key]:
                 row['errors'].append(f'请填写{label}')
         if any(len(row[key]) > limit for key, limit in [('source_line',128),('item_code',128),('unit',32),('lot',128),('roll_no',128)]):

@@ -8,6 +8,7 @@ import json
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
+from app.services.carton_asset_read_inputs import asset_inputs
 from app.models.carton_mark import CartonMarkAsset, CartonMarkAssetOrderBinding
 from app.models.carton_procurement import CartonAuditEvent
 from app.schemas.carton_mark import CartonMarkAssetWorkflow
@@ -32,7 +33,9 @@ def states(db, factory, ids=None):
 
 
 def current(db, asset):
-    return states(db, asset.factory_id, [asset.id]).get(asset.id, CartonMarkAssetWorkflow())
+    projected = asset_inputs(db, asset)
+    state = projected["workflow"] if projected is not None else states(db, asset.factory_id, [asset.id]).get(asset.id)
+    return state or CartonMarkAssetWorkflow()
 
 
 def record(db, user, asset, state):

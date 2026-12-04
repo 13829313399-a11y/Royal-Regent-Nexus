@@ -1,6 +1,6 @@
 from urllib.parse import quote as url_quote
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from fastapi import (
     APIRouter,
@@ -96,12 +96,14 @@ async def quick_upload(request: Request, factory_id: str, metadata: str = Form(.
     try: body=quick_schema.Upload.model_validate_json(metadata)
     except ValidationError as exc: raise HTTPException(422,'快速资料参数不正确') from exc
     asset_access.writes()
-    if body.owner_department=='supplier':asset_access.owner(db,user,factory_id,'supplier',supplier=True)
-    else:asset_access.owner(db,user,factory_id,body.owner_department)
+    department,_=asset_access.owner(db,user,factory_id,body.owner_department,supplier=body.owner_department=='supplier')
     db.rollback()
     content=await file.read(20*1024*1024+1) if file else None
     try:
-        prepared=await run_in_threadpool(quick_assets.prepare,body,file.filename if file else None,content)
+        known_contracts = ()
+        if file and content and not body.text and len(content) <= 20 * 1024 * 1024:
+            known_contracts = await run_in_threadpool(quick_assets.upload_contracts, db, user, factory_id, department, body.target_scope)
+        prepared=await run_in_threadpool(quick_assets.prepare,body,file.filename if file else None,content,known_contracts)
     except CartonMarkDocumentConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CartonMarkDocumentError as exc:
@@ -300,16 +302,36 @@ def get_assets(factory_id: str, order_id: str | None = None, asset_ids: str = Qu
     return sharing.filter_internal(db,user,values,target_read=bool(order_id or identifiers))
 
 
+class ScheduleMarkCoordinate(BaseModel):
+    source_sheet: str = Field(max_length=255)
+    source_row: int = Field(ge=0)
+
+
+class ScheduleMarkPage(BaseModel):
+    coordinates: list[ScheduleMarkCoordinate] = Field(max_length=100)
+
+
+@router.post('/api/carton-mark/assets/schedule/read', response_model=CartonScheduleMarksOut)
+def schedule_asset_page(factory_id: str, batch_id: str, selection: ScheduleMarkPage,
+                        db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    coordinates = {(value.source_sheet, value.source_row) for value in selection.coordinates}
+    return _schedule_assets(db, user, factory_id, batch_id, coordinates)
+
+
 @router.get('/api/carton-mark/assets/schedule', response_model=CartonScheduleMarksOut)
 def schedule_assets(factory_id: str, batch_id: str,
                     db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return _schedule_assets(db, user, factory_id, batch_id)
+
+
+def _schedule_assets(db, user, factory_id, batch_id, coordinates=None):
     from app.services.auth import has_permission_in_scope, ensure_permission_in_scope
     from app.services.carton_schedule_marks import workspace
     factory = _asset_scope(db, user, factory_id)
     if not any(has_permission_in_scope(user, 'carton_procurement:read', factory, dep)
                for dep in ('carton', 'pmc-warehouse')):
         ensure_permission_in_scope(db, user, 'carton_procurement:read', factory, 'pmc-warehouse')
-    return workspace(db, user, factory, batch_id)
+    return workspace(db, user, factory, batch_id, coordinates=coordinates)
 
 
 @router.get('/api/carton-mark/assets/share-recipients')

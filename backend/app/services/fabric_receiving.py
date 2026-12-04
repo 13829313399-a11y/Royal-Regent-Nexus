@@ -21,6 +21,8 @@ MODELS = (FabricReceipt, FabricStockBatch, FabricInventoryMovement)
 def receipt_request_body(payload):
     body = omit_empty_prices(payload.model_dump(mode='json'))
     for item in body.get('items', [body]):
+        if item.get('customer_name') is None:
+            item.pop('customer_name', None)
         # Old committed requests must retain their exact canonical hash.
         if not item.get('delivery_quantity'):
             item.pop('delivery_quantity', None)
@@ -31,6 +33,13 @@ def receipt_request_body(payload):
                 if part.get(field) == default:
                     part.pop(field, None)
     return body
+
+
+def receipt_customer(source_customer, supplied):
+    customer = (source_customer or '').strip()
+    if supplied is not None and supplied.strip() != customer:
+        raise HTTPException(422, '客户名称由关联的采购明细带出，不能在入库时手工修改')
+    return customer
 
 
 def validate_delivery_quantity(total, declared, *, label='本单该采购明细到货量'):
@@ -188,8 +197,10 @@ def receipt_data(db, receipt, *, reversals=None):
     from app.services.fabric_receipt_corrections import reversal_rows
     reversal = (reversal_rows(db) if reversals is None else reversals).get(receipt.id)
     facts = json.loads(receipt.source_json)
+    payload = json.loads(receipt.payload_json)
     return {"id": receipt.id, "source_line_id": receipt.source_line_id, "source_revision": receipt.source_revision,
-        "facts": facts, **json.loads(receipt.payload_json), "quantity": receipt.quantity,
+        "facts": facts, **payload, "quantity": receipt.quantity,
+        'customer_name': payload.get('customer_name', facts.get('customer_name', '')),
         'purchase_price': purchase_price_reference(facts),
         "unit": receipt.unit, "actor_name": receipt.actor_name, "occurred_at": receipt.occurred_at, "stock_posted": Decimal(receipt.quantity) > 0,
         'reversed': reversal is not None, 'reversal': {'id': reversal.id, 'date': reversal.business_date,
@@ -294,6 +305,7 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
     if line.revision != payload.expected_source_revision:
         raise HTTPException(409, "采购来源已变化，请重新查看后登记入库")
     facts = json.loads(line.payload_json)
+    customer = receipt_customer(facts.get('customer_name'), payload.customer_name)
     context = receipt_context(db).get(line_id)
     progress = receipt_progress(facts, context)
     if payload.expected_receipt_count != progress["receipt_count"] or progress["receipt_identity_review_required"]:
@@ -320,7 +332,11 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
     reversed_originals = reversal_rows(db)
     if any(receipt.id not in reversed_originals for receipt in same_notes):
         raise HTTPException(409, "该来源的这张送货依据已入库，请查看入库记录；同单分仓位在一次收料中填写")
-    storage_reference = ('reposted:' + str(payload.request_id)) if same_notes else reference
+    # A previous immutable row can still occupy the storage key after its
+    # displayed reference was corrected. Give the new receipt its own key.
+    occupied = db.scalar(select(FabricReceipt.id).where(FabricReceipt.factory_id == source.FACTORY,
+        FabricReceipt.source_line_id == line_id, FabricReceipt.delivery_reference == reference))
+    storage_reference = ('reposted:' + str(payload.request_id)) if same_notes or occupied else reference
     if same_notes and payload.receipt_date.isoformat() < max(reversed_originals[receipt.id].business_date for receipt in same_notes):
         raise HTTPException(422, '更正重收日期不能早于原单冲销日期，请保留原期间记录')
     batches, totals, delivered, shortage, master_references = prepare_receipt(db, facts, payload)
@@ -338,6 +354,7 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
         frozen_body.update(_batch_metadata)
     frozen_body.update(delivery_reference=reference, prior_received_quantity=decimal_text(prior), accounting_month=month,
         starting_chase_quantity=progress["starting_chase_quantity"], chase_resolution=progress["chase_resolution"], master_references=master_references)
+    frozen_body['customer_name'] = customer
     if same_notes:
         frozen_body['replaces_receipt_ids'] = [receipt.id for receipt in same_notes]
     frozen_body.update(pricing)
@@ -433,6 +450,8 @@ def list_receipts(db, search="", offset=0, limit=50, *, supplier="", category=""
     needle = search.strip().casefold()
     records = db.scalars(select(FabricReceipt).where(FabricReceipt.factory_id == source.FACTORY).order_by(FabricReceipt.receipt_date.desc(), FabricReceipt.occurred_at.desc(), FabricReceipt.id))
     from app.services.fabric_receipt_corrections import display_reference, reversal_rows
+    from app.services.fabric_receipt_metadata import ReceiptMetadata, events
+    metadata = ReceiptMetadata(events(db))
     reversals = reversal_rows(db)
     items, suppliers = [], set()
     for record in records:
@@ -448,7 +467,9 @@ def list_receipts(db, search="", offset=0, limit=50, *, supplier="", category=""
             continue
         if state == "ACTIVE" and record.id in reversals or state == "REVERSED" and record.id not in reversals:
             continue
-        if needle and needle not in (record.source_json + display_reference(record) + record.id + record.actor_name).casefold():
+        identifiers = metadata.headers.get(record.id, {})
+        if needle and needle not in (record.source_json + identifiers.get('delivery_reference', display_reference(record))
+                                    + identifiers.get('note', payload.get('note', '')) + record.id + record.actor_name).casefold():
             continue
         items.append((record, name))
     # Stable secondary order keeps equal dates/suppliers consistent between pages.
@@ -459,11 +480,13 @@ def list_receipts(db, search="", offset=0, limit=50, *, supplier="", category=""
     elif sort == "SUPPLIER":
         items.sort(key=lambda item: item[1].casefold())
     return {"total": len(items), "offset": offset, "limit": limit, "options": {"suppliers": sorted(suppliers, key=str.casefold)},
-        "items": [receipt_data(db, record, reversals=reversals) for record, _ in items[offset:offset+limit]]}
+        "items": [metadata.receipt(receipt_data(db, record, reversals=reversals)) for record, _ in items[offset:offset+limit]]}
 
 
 def list_stock(db, search="", offset=0, limit=50):
     ensure_schema(db)
+    from app.services.fabric_receipt_metadata import ReceiptMetadata, events
+    metadata = ReceiptMetadata(events(db))
     rows = db.execute(select(FabricStockBatch, FabricReceipt, FabricInventoryMovement).join(FabricReceipt,
         FabricReceipt.id == FabricStockBatch.receipt_id).join(FabricInventoryMovement, FabricInventoryMovement.batch_id == FabricStockBatch.id)
         .where(FabricStockBatch.factory_id == source.FACTORY).order_by(FabricReceipt.receipt_date.desc(), FabricStockBatch.id))
@@ -475,6 +498,7 @@ def list_stock(db, search="", offset=0, limit=50):
             "location": batch.location, "dye_lot": batch.dye_lot, "roll_no": batch.roll_no, "material_category": batch.material_category,
             "quality_status": batch.quality_status, "receipt_date": receipt.receipt_date, "accounting_month": receipt.accounting_month,
             "delivery_reference": json.loads(receipt.payload_json).get('delivery_reference', receipt.delivery_reference), "actor_name": receipt.actor_name, "occurred_at": receipt.occurred_at}
+        item = metadata.batch({**item, **metadata.headers.get(receipt.id, {})})
         if not needle or needle in dump(item).casefold():
             items.append(item)
     # Deliberately no total across different materials/units and no inferred opening balance.

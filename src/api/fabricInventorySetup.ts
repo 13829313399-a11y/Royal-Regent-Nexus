@@ -18,8 +18,8 @@ const base = '/warehouse-operations/fabric/inventory-setup'
 export const fabricInventorySetupApi = {
   async workspace() { return (await http.get<SetupWorkspace>(base, { params: {factory_id:'huakang-c'} })).data },
   async template() { return (await http.get<Blob>(`${base}/template`, {params:{factory_id:'huakang-c'},responseType:'blob'})).data },
-  async preview(input:FormData) { return (await http.post<OpeningPreview>(`${base}/preview`,input)).data },
-  async apply(input:FormData) { return (await http.post<OpeningRecord>(`${base}/import`,input)).data },
+  async preview(input:FormData) { return (await http.postForm<OpeningPreview>(`${base}/preview`,input)).data },
+  async apply(input:FormData) { return (await http.postForm<OpeningRecord>(`${base}/import`,input)).data },
   async create(input:CountCreate) { return (await http.post<CountDocument>(`${base}/counts`,input)).data },
   async act(id:string,input:CountAction) { return (await http.post<CountDocument>(`${base}/counts/${encodeURIComponent(id)}`,input)).data },
 }

@@ -2,7 +2,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     session_cookie_secure: bool = False
     qc_mobile_public_origin: str = ""
     qc_mobile_require_https: bool = False
+    qc_mobile_lan_interface: str = ""
+    qc_mobile_lan_port: int = Field(default=5298, ge=1, le=65535)
+    _qc_mobile_lan_bind_errno: int | None = PrivateAttr(default=None)
     seed_default_accounts: bool = True
     seed_admin_password: str = ""
     qc_record_admin_bootstrap_secret: SecretStr = SecretStr("")

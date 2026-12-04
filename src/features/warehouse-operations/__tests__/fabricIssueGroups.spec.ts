@@ -130,6 +130,20 @@ describe('fabric coordinated issue workflow', () => {
     await body.get('[aria-label="配套发料日期"]').setValue('2026-10-15')
     expect(body.find('[aria-label="配套数量 1"]').exists()).toBe(false)
   })
+  it('checks the selected day against both the batch balance and the request allowance', async () => {
+    const plan = proposal()
+    plan.candidates[0]!.available_quantity = '4'
+    plan.demands[0]!.available_on_date = '1'
+    plan.items[0]!.quantity = '1'
+    api.previewIssueGroup.mockResolvedValue(plan)
+    const body = await open(); await generate(body)
+    expect(body.text()).toContain('所选日可发 4 米')
+    await body.get('[aria-label="配套数量 1"]').setValue('2')
+    await body.get('[aria-label="配套数量 2"]').setValue('2')
+    await confirm(body)
+    expect(api.issueGroup).not.toHaveBeenCalled()
+    expect(body.text()).toContain('累计不能超过')
+  })
   it('keeps an identical uncertain request for retry and never silently changes it', async () => {
     api.issueGroup.mockRejectedValueOnce(new Error('connection lost'))
     const body = await open(); await generate(body); await confirm(body)

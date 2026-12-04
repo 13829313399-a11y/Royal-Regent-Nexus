@@ -176,7 +176,8 @@
           if(editable)cells['0:'+addr]=editable;
           const display=col.key==='photos'?(JSON.parse(raw).length?JSON.parse(raw).length+' 张':''):
             detailNames[context.executionKey(col.key)]?(JSON.parse(raw).length?JSON.parse(raw).length+' 条':''):raw;
-          return `<td data-addr="${addr}"${pin(j+1)} data-field="${esc(col.key)}" data-field-label="${esc(col.label)}" aria-label="${addr} ${esc(col.label)}：${esc(display||'空白')}"${j<3?` title="${esc(display)}"`:''} align="center" height="41" valign="middle" bgcolor="#ffffff" style="${border}"><font color="#222222">${esc(display)}</font></td>`;
+          const optionalImprovement=col.key==='improvement'&&context.reviewGroup(row)==='行验';
+          return `<td data-addr="${addr}"${pin(j+1)}${optionalImprovement?' data-no-blank-fill':''} data-field="${esc(col.key)}" data-field-label="${esc(col.label)}" aria-label="${addr} ${esc(col.label)}：${esc(display||'空白')}"${j<3?` title="${esc(display)}"`:''} align="center" height="41" valign="middle" bgcolor="#ffffff" style="${border}"><font color="#222222">${esc(display)}</font></td>`;
         }).join('');
         return `<tr data-review-entry="${esc(row.id)}">${numeric(r+3,row)}${values}</tr>`;
       }).join('');

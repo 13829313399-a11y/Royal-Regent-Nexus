@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { isAxiosError } from 'axios'
@@ -103,7 +104,7 @@ async function submit() {
         <form class="warehouse-guide-body purchase-review" @submit.prevent="submit">
           <p v-if="loading" role="status">正在读取本批实收与采购候选…</p>
           <template v-if="review">
-            <p><strong>{{ material }}</strong> · 送货依据 {{ review.reference }} · 本批净实收 {{ review.quantity }} {{ review.unit }}</p>
+            <p><strong>{{ material }}</strong> · 送货依据 {{ review.reference }} · 本批净实收 {{ fabricQuantity(review.quantity) }} {{ review.unit }}</p>
             <p v-if="review.locations.length">入库仓位 {{ review.locations.join(' / ') }}</p>
             <p>待核对原因 {{ review.reason }}</p>
             <p v-if="!review.sources.length" role="status">暂未找到同供应商、物料编码和单位的采购明细。采购资料补齐后可重新读取。</p>
@@ -112,11 +113,12 @@ async function submit() {
                 <select v-model="sourceId" aria-label="选择补关联采购明细">
                   <option value="">请选择正确的采购明细</option>
                   <option v-for="source in review.sources" :key="source.id" :value="source.id" :disabled="!source.can_receive">
-                    {{ [source.order_no, source.contract_no, source.production_no, source.id.slice(-8)].filter(Boolean).join(' · ') }}{{ source.primary_match ? ' · 原单编号相符' : '' }} · 尚欠 {{ source.remaining ?? '待核对' }} {{ source.unit }}{{ source.can_receive ? '' : ' · 须核对' }}
+                    {{ [source.order_no, source.contract_no, source.production_no, source.id.slice(-8)].filter(Boolean).join(' · ') }}{{ source.primary_match ? ' · 原单编号相符' : '' }} · 尚欠 {{ fabricQuantity(source.remaining ?? '待核对') }} {{ source.unit }}{{ source.can_receive ? '' : ' · 须核对' }}
                   </option>
                 </select>
               </label>
-              <p v-if="choice">采购待收 {{ choice.remaining ?? '待核对' }} {{ choice.unit }}<template v-if="remainingAfter !== undefined"> → {{ quantityText(remainingAfter < 0n ? 0n : remainingAfter) }} {{ choice.unit }}</template></p>
+              <p v-if="choice">客户名称 · {{ fabricCustomerLabel(choice.customer_name) }}</p>
+              <p v-if="choice">采购待收 {{ fabricQuantity(choice.remaining ?? '待核对') }} {{ choice.unit }}<template v-if="remainingAfter !== undefined"> → {{ quantityText(remainingAfter < 0n ? 0n : remainingAfter) }} {{ choice.unit }}</template></p>
               <label v-if="overage">超收说明<textarea v-model="differenceReason" required maxlength="1000" rows="2" /></label>
             </fieldset>
           </template>

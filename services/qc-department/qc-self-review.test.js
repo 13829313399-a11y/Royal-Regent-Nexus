@@ -272,6 +272,40 @@ test('formal pending preview keeps the B columns and uses the shared sheet with 
     assert.ok(p.d.querySelector('#qis-review-controls .wb-open').closest('div').hidden);
   }finally{p.dom.window.close();}
 });
+test('internal improvements stay editable without the blank-cell hint in the pending workbook',async()=>{
+  const p=await page(true);
+  try{
+    for(const row of p.rows)row.improvement='';
+    p.rows[1].inspectionMethod='external';
+    Object.assign(p.rows[2],{inspectionMethod:'',agency:'行验'});
+    await p.w.QcInspectionSheet.loadReview('pending');
+    p.d.querySelector('#qis-review-controls .wb-open').click();
+    await tick();
+    const grid=p.d.getElementById('wb-grid').shadowRoot;
+    const cell=id=>grid.querySelector(`[data-review-entry="${id}"] [data-field="improvement"]`);
+    for(const id of ['a','b','c']){
+      assert.ok(cell(id).matches('.writable.blank'));
+      assert.equal(cell(id).hasAttribute('data-no-blank-fill'),id!=='b');
+    }
+    for(const value of ['复核标签定位','']){
+      const previous=p.rows[0].improvement;
+      cell('a').dispatchEvent(new p.w.MouseEvent('dblclick',{bubbles:true}));
+      const editor=cell('a').querySelector('.cell-editor');
+      assert.equal(editor.value,previous);
+      editor.value=value;
+      editor.dispatchEvent(new p.w.Event('input',{bubbles:true}));
+      editor.blur();
+      assert.equal(p.rows[0].improvement,previous);
+      cell('a').click();
+      grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,composed:true,cancelable:true}));
+      await tick();
+      assert.equal(p.rows[0].improvement,value);
+      assert.ok(cell('a').getAttribute('aria-label').endsWith('：'+(value||'空白')));
+    }
+    assert.deepEqual(p.calls.filter(c=>c.url.endsWith('/save')).map(c=>c.body.improvement),['复核标签定位','']);
+    assert.ok(cell('a').matches('.writable.blank[data-no-blank-fill]'));
+  }finally{p.dom.window.close();}
+});
 test('pending workbook opens the workbench photo editor directly and keeps attachment edits staged',async()=>{
   const p=await page(true);try{
     p.rows[0].photos=[{id:'p1',name:'第一张.jpg'},{id:'p2',name:'第二张.jpg'}];

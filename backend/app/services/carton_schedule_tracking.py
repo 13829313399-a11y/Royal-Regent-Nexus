@@ -87,11 +87,11 @@ def mark_changes(row: dict[str, Any], mark: dict[str, Any] | None) -> list[str]:
         return ["原下单依据待核实"]
     if not mark or not mark.get("marked"):
         return []
-    frozen = mark.get("demand_snapshot")
+    frozen = mark.get("effective_snapshot", mark.get("demand_snapshot"))
     if not isinstance(frozen, dict) or set(frozen) != set(demand_snapshot(row)):
-        return ["原下单依据待核实"]
-    labels = {"quantity": "数量", "carton_rule": "装箱", "inspection_window": "验货日期", "customer_due_date": "客户交期"}
-    return [labels[key] for key, value in demand_snapshot(row).items() if frozen[key] != value]
+        return []
+    from app.services.carton_schedule_decisions import changes
+    return changes(frozen, demand_snapshot(row), manual=True)
 
 
 def mark_for_row(row: dict[str, Any], marks: dict[str, dict[str, Any]]) -> dict[str, Any]:

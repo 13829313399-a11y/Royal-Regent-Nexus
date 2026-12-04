@@ -103,3 +103,53 @@ def test_supplier_projection_keeps_partial_receipt_quantities(monkeypatch, tmp_p
         response = client.get(BASE + "/internal/workspace", params={"factory_id": "huaxing"})
         assert response.status_code == 200, response.text
         assert len(compared) >= 3
+
+
+def test_shipment_page_matches_single_note_without_per_note_reads(monkeypatch, tmp_path):
+    import test_molding_sample_api
+    from test_carton_supplier_portal import setup_portal, accept_all, ship_payload, receive_payload, BASE
+    from test_molding_sample_api import make_client, login_as
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        from sqlalchemy import event, select
+        from app.db import SessionLocal, engine
+        from app.models.carton_supplier_portal import SupplierShipment, SupplierShipmentUnmatchedLine
+        from app.services import carton_supplier_portal as portal, carton_supplier_projection as projection
+        setup_portal(client)
+        order = accept_all(client)
+        sent = client.post(BASE + "/shipments", json=ship_payload(order))
+        assert sent.status_code == 201, sent.text
+        login_as(client, "warehouse_keeper")
+        received = client.post(BASE + f"/internal/shipments/{sent.json()['id']}/receive",
+            json=receive_payload(client, sent.json()))
+        assert received.status_code == 200, received.text
+        with SessionLocal() as db:
+            original = db.get(SupplierShipment, sent.json()["id"])
+            for index in range(30):
+                identifier = f"page-{index}"
+                db.add(SupplierShipment(id=identifier, factory_id=original.factory_id, supplier_id=original.supplier_id,
+                    delivery_note_no=identifier, delivery_date=original.delivery_date, request_id=identifier,
+                    fingerprint=identifier, created_by=original.created_by, created_at=original.created_at))
+                db.flush()
+                db.add(SupplierShipmentUnmatchedLine(id=f"line-{index}", factory_id=original.factory_id,
+                    shipment_id=identifier, source_sheet="Sheet1", source_row=1, quantity=Decimal("4"),
+                    snapshot_json=json.dumps({"customer_code": "TEST", "unit_price": "3", "unit": "PCS"})))
+            db.commit()
+        for internal in (False, True):
+            with SessionLocal() as db:
+                notes = db.scalars(select(SupplierShipment).order_by(SupplierShipment.id)).all()
+                expected = [portal.shipment_out(db, row, internal=internal) for row in notes]
+            with SessionLocal() as db:
+                notes = db.scalars(select(SupplierShipment).order_by(SupplierShipment.id)).all()
+                statements = []
+                def count(conn, cursor, statement, parameters, context, many):
+                    statements.append(statement)
+                event.listen(engine, "before_cursor_execute", count)
+                try:
+                    inputs = projection.shipment_page_inputs(db, notes, internal=internal)
+                    actual = [portal.shipment_out(db, row, internal=internal, projection=inputs[row.id]) for row in notes]
+                finally:
+                    event.remove(engine, "before_cursor_execute", count)
+                assert actual == expected
+                assert len(statements) <= 12
+                assert all(statement.lstrip().upper().startswith("SELECT") for statement in statements)

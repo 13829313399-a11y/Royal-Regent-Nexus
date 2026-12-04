@@ -297,13 +297,14 @@ table{border-spacing:0;table-layout:fixed;background:white;color:#181c19;font:13
 td,th{box-sizing:border-box}
 td{position:relative;overflow-wrap:anywhere;cursor:cell;min-width:16px;white-space:pre-wrap}
 td.selected{outline:2px solid #287447;outline-offset:-2px}
+:host(.qc-pan-active) *{cursor:grabbing!important;user-select:none!important}
 td.wb-range{--wb-t:0px;--wb-r:0px;--wb-b:0px;--wb-l:0px}
 td.wb-range::after{content:"";position:absolute;inset:0;pointer-events:none;border:solid #287447;
   border-width:var(--wb-t) var(--wb-r) var(--wb-b) var(--wb-l);box-shadow:inset 0 0 0 100vmax #28744724}
 td.wb-range-top{--wb-t:2px}td.wb-range-right{--wb-r:2px}td.wb-range-bottom{--wb-b:2px}td.wb-range-left{--wb-l:2px}
 td.wb-copied::after{border-style:dashed}
 td>.cell-editor{cursor:text}
-td.writable.blank:not(.selected){box-shadow:inset 0 0 0 100vmax #c9ead899}
+td.writable.blank:not(.selected,[data-no-blank-fill]){box-shadow:inset 0 0 0 100vmax #c9ead899}
 td.writable:hover{box-shadow:inset 0 0 0 1px #73947e}
 .cell-value{display:contents}
 td>.cell-editor{position:absolute;z-index:1;inset:0;width:100%;height:100%;box-sizing:border-box;resize:none;border:2px solid #287447;outline:0;background:white;color:#17231c;padding:2px 3px;font:inherit;text-align:inherit}
@@ -324,7 +325,7 @@ img{max-width:none}
 .wb-review-table [data-review-pin="1"]{--wb-pin:var(--wb-review-pin-1)}
 .wb-review-table [data-review-pin="2"]{--wb-pin:var(--wb-review-pin-2)}
 .wb-review-table [data-review-pin="3"]{--wb-pin:var(--wb-review-pin-3);box-shadow:1px 0 #a2b5a8}
-.wb-review-table [data-review-active]>td.blank{background:#eff8f2}
+.wb-review-table [data-review-active]>td.blank:not([data-no-blank-fill]){background:#eff8f2}
 .wb-review-table [data-review-active]>td.blank[data-review-pin]{background:#e4f2e8}
 .wb-review-table [data-review-active]>th,.wb-review-table .wb-review-column{color:#205738;background:#d9ecdf}
 .wb-review-table .wb-review-row-button{width:100%;min-height:34px;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
@@ -338,6 +339,13 @@ const history={undo:[],redo:[]};
 let visibleCells=new Map(),composition=null,drag=null,dragFrame=0;
 let sheetCells=[],merged=[],addresses=new Map(),coords=new WeakMap(),lastRow=0,lastCol=0;
 let anchor=null,edge=null,painted=[],copyRange=null,selectionDrag=null,swept=false,focusing=false;
+view.addEventListener('qc-pan-start',()=>{
+  if(!selectionDrag)return;
+  const {previousAnchor,previousEdge}=selectionDrag;
+  selectionDrag=null;swept=true;
+  selectCell(previousAnchor,{focus:true});
+  if(previousEdge&&previousEdge!==previousAnchor)selectCell(previousEdge,{extend:true});
+});
 let internalClipboard=null,pasteTicket=0;
 const mappedCell=td=>td&&book?.cells[sheet+':'+td.dataset.addr];
 const cellAt=td=>{const cell=mappedCell(td);return cell?.special?null:cell;};
@@ -700,8 +708,8 @@ function drawSheet(index){
     const td=e.target.closest('td[data-addr]');
     if(e.button!==0||e.pointerType==='touch'||!td||e.target.closest('.cell-editor,.wb-fill-handle,.wb-photo,.wb-review-action'))return;
     e.preventDefault();commitInput();swept=false;
+    selectionDrag={id:e.pointerId,origin:td,previousAnchor:anchor,previousEdge:edge};
     selectCell(td,{extend:e.shiftKey,focus:true});
-    selectionDrag={id:e.pointerId,origin:td};
   };
   table.onpointermove=e=>{
     if(selectionDrag?.id!==e.pointerId||!(e.buttons&1))return;
@@ -742,7 +750,9 @@ function drawSheet(index){
 function setText(td,value){
   if(td.wbReviewRender){td.wbReviewRender(value);return;}
   const content=td.querySelector('.cell-value');
-  (content.querySelector('font')||content).textContent=displayValue(cellAt(td),value);
+  const displayed=displayValue(cellAt(td),value);
+  (content.querySelector('font')||content).textContent=displayed;
+  if(td.dataset.fieldLabel)td.setAttribute('aria-label',`${td.dataset.addr} ${td.dataset.fieldLabel}：${displayed||'空白'}`);
   td.classList.toggle('blank', !value.trim());
 }
 function startEdit(td,initial){
@@ -1129,7 +1139,9 @@ dialog.addEventListener('keydown',event=>{
     return;
   }
     if(event.key.length===1&&cellAt(active)&&!cellAt(active).choices&&cellAt(active).type!=='completion'){
-    event.preventDefault();startEdit(active,event.key);
+    event.preventDefault();
+    const td=active,edit=()=>{if(dialog.open&&active===td)startEdit(td,event.key);};
+    if(!window.QcMousePan?.deferSpace(event,edit))edit();
   }
 });
 

@@ -76,7 +76,7 @@ import { useMoneyPreference } from '@/features/carton-procurement/moneyPreferenc
 import { estimateMoney, moneyLabel, unitCostLabel, moneyTotals, type InventoryMoney } from '@/lib/cartonInventoryMoney'
 import { formatBusinessDate } from '@/lib/dateTime'
 import { compactScheduleResult, scheduleOrderReminder, type ScheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
-import { scheduleMarkChanges, effectiveSchedulePo, scheduleCustomerPo, scheduleLinkedPoMatches, scheduleDemandSnapshot, scheduleMarkState, scheduleQuantityCandidates, scheduleQuantityMatchBasis } from '@/features/carton-procurement/scheduleDemand'
+import { effectiveMarkSnapshot, scheduleMarkChanges, effectiveSchedulePo, scheduleCustomerPo, scheduleLinkedPoMatches, scheduleDemandSnapshot, scheduleMarkState, scheduleQuantityCandidates, scheduleQuantityMatchBasis } from '@/features/carton-procurement/scheduleDemand'
 import { buildBusinessOrderAlerts, type BusinessOrderAlert, type BusinessOrderAlertKind } from '@/features/carton-procurement/businessAlerts'
 import { orderDraftKey, orderDraftFormFingerprint, readOrderDraft, writeOrderDraft, removeOrderDraft, type OrderDraftContext, type OrderDraftForm, type OrderDraftMaterial } from '@/features/carton-procurement/orderDraft'
 import CartonDimensionInput from '@/components/CartonDimensionInput.vue'
@@ -89,6 +89,7 @@ import { createRandomUuid } from '@/lib/randomUuid'
 import { isSupplierOrderSource, type SupplierOrderSource } from '@/features/carton-procurement/supplierOrderSource'
 import { useCartonMovementHistory } from '@/features/carton-procurement/useCartonMovementHistory'
 import { formatShanghaiMovementTime } from '@/lib/cartonMovementTime'
+import { scheduleDates } from '@/lib/cartonScheduleDeadline'
 import { scheduleWorkItem, scheduleWorkViewMatches, compareScheduleWorkPriority, type ScheduleWorkView, type ScheduleWorkItem, type ScheduleOrderCategory } from '@/features/carton-procurement/scheduleWorkViews'
 import CartonPaperPicker from '@/components/CartonPaperPicker.vue'
 import CartonMasterWorkspace from '@/components/CartonMasterWorkspace.vue'
@@ -105,7 +106,7 @@ import CartonReceiptAllocations from '@/components/CartonReceiptAllocations.vue'
 import CartonReceiptPaperSelection from '@/components/CartonReceiptPaperSelection.vue'
 import { cartonPositionsApi, type CartonLocation, type LocationAllocation } from '@/api/cartonPositions'
 
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch, type Component } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Component } from 'vue'
 import axios from 'axios'
 import {
   AlertTriangle,
@@ -330,7 +331,7 @@ const exceptionOwners = computed(() => [...new Set(localExceptions.map(row => ro
 function clearOrderFilters() {
   orderSort.value = 'DUE_ASC'
   orderPage.value = 1
-  selectedCustomer.value = '全部客户'; globalSearch.value = ''; unifiedKind.value = 'ALL'; orderStatusFilter.value = 'ALL'; orderDueFilter.value = 'ALL'; collaborationFilter.value = 'ALL'
+  selectedCustomer.value = '全部客户'; globalSearch.value = ''; unifiedKind.value = 'ALL'; orderStatusFilter.value = 'ALL'; orderDueFilter.value = 'ALL'; collaborationFilter.value = 'ALL'; scheduleDifferenceOnly.value = false
   orderDateRange.value = { start: undefined, end: undefined }
 }
 function clearMovementFilters() {
@@ -532,11 +533,14 @@ const collaborationOptions = [
   { id: 'LATE_PROMISE', label: '承诺晚于计划' },
 ]
 const orderStatusFilter = ref('ALL')
+const scheduleDifferenceOnly = ref(false)
+const retryScheduleLabels = shallowRef<(() => void) | null>(null)
 const collaborationFilter = ref('ALL')
 const orderDueFilter = ref<'ALL' | 'OVERDUE' | 'TODAY' | 'DUE_SOON' | 'UPCOMING'>('ALL')
 const orderDateRange = shallowRef<DateRange>({ start: undefined, end: undefined })
 const orderSort = ref<'DUE_ASC' | 'DUE_DESC' | 'ORDER_DESC'>('DUE_ASC')
 const secondaryOrderFilters = computed(() => [
+  scheduleDifferenceOnly.value ? '仅看与排期有差异' : '',
   collaborationFilter.value !== 'ALL' ? `接单：${collaborationOptions.find(option => option.id === collaborationFilter.value)?.label}` : '',
   orderDateRange.value.start || orderDateRange.value.end ? `下单：${orderDateRange.value.start || '未选开始日期'} 至 ${orderDateRange.value.end || '未选结束日期'}` : '',
   orderSort.value !== 'DUE_ASC' ? `排序：${orderSort.value === 'DUE_DESC' ? '交期由远到近' : '下单日期最新'}` : '',
@@ -625,7 +629,7 @@ const supplierTaskFilter = computed(() => supplierNoticeFilter.value === 'promis
 function supplierNoticeCount(filter: SupplierNoticeFilter) {
   if (filter === 'promise') {
     if (promiseChangeError.value) return '暂不可用'
-    return promiseChangeLoading.value && promiseNoticeTotal.value === null ? '读取中' : promiseNoticeCount.value
+    return (!dashboardAuxReady.value || promiseChangeLoading.value) && promiseNoticeTotal.value === null ? '读取中' : promiseNoticeCount.value
   }
   if (supplierChangeState.value.error) return '暂不可用'
   if (supplierChangeState.value.loading) return '读取中'
@@ -790,22 +794,24 @@ const scheduleHistoryLoading = ref(false), scheduleHistoryError = ref('')
 const importDetailLoading = ref(false), importDetailError = ref('')
 const activeWeeklyBatch = ref<CartonImportBatchResponse | null>(null)
 const latestCustomerWeeklyBatchId = ref('')
+let latestKnownForRestoredBatch = ''
 const activeInspectionBatch = ref<CartonImportBatchResponse | null>(null)
 const scheduleMarkPreview = ref<{ contract: string; context: CartonDocumentContext } | null>(null)
 let scheduleHistorySequence = 0, importDetailSequence = 0
-async function viewImportResult(batch: CartonImportBatchResponse) {
+async function viewImportResult(batch: CartonImportBatchResponse, knownLatest = '', prepared?: CartonImportBatchResponse) {
   const token = ++importDetailSequence, factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
   importDetailLoading.value = true; importDetailError.value = ''
   try {
-    const data = batch.detail_loaded === false ? await cartonProcurementApi.importDetail(factory, batch.id) : batch
+    const data = prepared ?? (batch.detail_loaded === false ? await cartonProcurementApi.importDetail(factory, batch.id) : batch)
     if (token !== importDetailSequence || factory !== selectedFactoryId.value || viewer !== authStore.currentUser?.id || authorization !== authStore.authorizationVersion || activeTab.value !== 'weekly-check') return
+    if (data.id !== batch.id || (data.factory_id && data.factory_id !== factory) || data.import_type !== batch.import_type) throw new Error('排期明细与当前批次不一致，请重试')
     if (data.status === 'REJECTED') throw new Error('该批次已撤销，请刷新历史列表')
-    if (data.import_type === 'WEEKLY_SCHEDULE') restoreWeeklyImport(data)
+    if (data.import_type === 'WEEKLY_SCHEDULE') restoreWeeklyImport(data, knownLatest)
     else restoreInspectionImport(data)
   } catch (cause) { if (token === importDetailSequence) importDetailError.value = getApiErrorMessage(cause) }
   finally { if (token === importDetailSequence) importDetailLoading.value = false }
 }
-async function loadScheduleHistory(restore = false) {
+async function loadScheduleHistory(restore = false, loadEvidence?: (batchId?: string) => Promise<CartonImportBatchResponse | undefined>) {
   if (weeklyCheckMode.value === 'HISTORY') return
   const token = ++scheduleHistorySequence, factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
   const kind: 'WEEKLY_SCHEDULE' | 'INSPECTION_SCHEDULE' = weeklyCheckMode.value === 'ORDER_GAP' ? 'WEEKLY_SCHEDULE' : 'INSPECTION_SCHEDULE'
@@ -819,6 +825,17 @@ async function loadScheduleHistory(restore = false) {
     const history = kind === 'WEEKLY_SCHEDULE' ? weeklyImportHistory : inspectionImportHistory
     history.value = page.items
     const navigation = pendingScheduleNavigation.value
+    const selected = kind === 'WEEKLY_SCHEDULE' ? activeWeeklyBatch.value : activeInspectionBatch.value
+    const batch = page.items.find(item => item.id === selected?.id) ?? (selected ? { ...selected, detail_loaded: false } : page.items.find(item => item.status !== 'REJECTED'))
+    const batchId = navigation?.kind !== kind && restore && batch?.status !== 'REJECTED' && batch?.detail_loaded === false ? batch.id : undefined
+    let prepared: CartonImportBatchResponse | undefined
+    let evidenceFailure: { cause: unknown } | undefined
+    try {
+      if (loadEvidence) prepared = await loadEvidence(batchId)
+    } catch (cause) {
+      evidenceFailure = { cause }
+    }
+    if (!current()) return
     if (navigation?.kind === kind) {
       const batch = kind === 'WEEKLY_SCHEDULE'
         ? await cartonDashboardApi.batch(factory, navigation.batchId)
@@ -832,13 +849,18 @@ async function loadScheduleHistory(restore = false) {
       if (navigation.search) globalSearch.value = navigation.search
       pendingScheduleNavigation.value = null
     } else if (restore) {
-      const selected = kind === 'WEEKLY_SCHEDULE' ? activeWeeklyBatch.value : activeInspectionBatch.value
-      const batch = page.items.find(item => item.id === selected?.id) ?? (selected ? { ...selected, detail_loaded: false } : page.items.find(item => item.status !== 'REJECTED'))
       if (batch?.status === 'REJECTED') {
         if (kind === 'WEEKLY_SCHEDULE') { activeWeeklyBatch.value = null; selectedWeeklyBatchId.value = ''; selectedWeeklyFileName.value = ''; localWeeklyChecks.splice(0) }
         else { activeInspectionBatch.value = null; selectedInspectionBatchId.value = ''; selectedInspectionFileName.value = ''; localInspectionChecks.splice(0) }
-      } else if (batch) await viewImportResult(batch)
+      } else if (batch) {
+        const code = batch.parse_summary.schedule_customer?.customer_code || ''
+        const knownLatest = kind === 'WEEKLY_SCHEDULE'
+          ? page.items.find(item => item.status !== 'REJECTED' && (item.parse_summary.schedule_customer?.customer_code || '') === code)?.id
+          : undefined
+        await viewImportResult(batch, knownLatest, prepared)
+      }
     }
+    if (evidenceFailure) throw evidenceFailure.cause
   } catch (cause) { if (current()) { scheduleHistoryError.value = getApiErrorMessage(cause); throw cause } }
   finally { if (token === scheduleHistorySequence) scheduleHistoryLoading.value = false }
 }
@@ -851,6 +873,9 @@ const historyStatus = ref<'ALL' | 'ACTIVE' | 'REJECTED'>('ALL')
 const historyDateFrom = ref(''), historyDateTo = ref('')
 const historySearch = ref(''), historyCustomer = ref('全部客户')
 const latestScheduleBatch = ref<CartonImportBatchResponse | null>(null)
+let latestHistoryChecked = false
+const importedCustomerOptions = ref<{ code: string; label: string }[]>([])
+const historyCustomerOptionsError = ref('')
 let historySequence = 0, historySearchTimer: ReturnType<typeof setTimeout> | null = null
 let openingHistoryResult = false
 const historyTypeOptions = [{ id: 'ALL', label: '全部类型' }, { id: 'WEEKLY_SCHEDULE', label: '下单排期' }, { id: 'INSPECTION_SCHEDULE', label: '查货排期' }] as const
@@ -893,15 +918,31 @@ async function loadHistory(propagateError = false) {
       if (!current()) return
     }
     historyItems.value = page.items; historyTotal.value = page.total
-    const latest = await cartonProcurementApi.listImportsPage(factory, { types: ['WEEKLY_SCHEDULE'], limit: 1, offset: 0 })
-    if (!current()) return
-    latestScheduleBatch.value = latest.items[0] ?? null
+    if (propagateError || !latestHistoryChecked) {
+      const latest = await cartonProcurementApi.listImportsPage(factory, { types: ['WEEKLY_SCHEDULE'], limit: 1, offset: 0 })
+      if (!current()) return
+      latestScheduleBatch.value = latest.items[0] ?? null
+      latestHistoryChecked = true
+      void refreshHistoryCustomerOptions()
+    }
   } catch (cause) {
     if (!current()) return
     historyError.value = getApiErrorMessage(cause)
     if (propagateError) throw cause
   } finally {
     if (token === historySequence) historyLoading.value = false
+  }
+}
+async function refreshHistoryCustomerOptions() {
+  const factory = selectedFactoryId.value, viewer = specialViewerKey.value
+  const current = () => factory === selectedFactoryId.value && viewer === specialViewerKey.value
+    && activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'HISTORY'
+  historyCustomerOptionsError.value = ''
+  try {
+    const options = await cartonProcurementApi.importCustomerOptions(factory)
+    if (current()) importedCustomerOptions.value = options
+  } catch (error) {
+    if (current()) historyCustomerOptionsError.value = getApiErrorMessage(error)
   }
 }
 async function openHistoryBatch(batch: CartonImportBatchResponse) {
@@ -938,6 +979,8 @@ const warehouseFilter = ref(''), locationFilter = ref('')
 const masterWorkspace = ref(emptyMaster())
 const masterSection = ref('SETTINGS')
 const masterLoaded = ref(false), masterError = ref('')
+const scheduleRuleRecords = ref<MasterRecord[]>([])
+const scheduleRulesLoaded = ref(false)
 const chosenMaster = ref<Pick<MasterRecord, 'id' | 'revision' | 'code'> | null>(null)
 const outboundWorkshop = ref(''), bulkWorkshops = ref<Record<string, string>>({})
 const workshops = computed(() => masterWorkspace.value.records.filter(r => r.kind === 'WORKSHOP' && r.status === 'ACTIVE'))
@@ -1050,7 +1093,7 @@ const inventoryBulkMode = ref(false)
 const inventoryBulkQuantities = ref<Record<string, string | number>>({})
 const inventoryDialogTrigger = shallowRef<HTMLElement | null>(null)
 const inventoryTargetId = ref('')
-const inventoryOperationQuantity = ref(0)
+const inventoryOperationQuantity = ref<number | ''>('')
 const inventoryOperationLocation = ref('')
 const inventoryOperationDocumentNo = ref('')
 const inventoryOutboundReasons = computed(() => ({ USAGE: ['客户要货', '补货', '生产领用'], RETURN: ['退供应商'], LOSS: ['损耗', '报损'], LOAN: ['借出'], OTHER: ['其他'] }[outboundKind.value] ?? ['其他']))
@@ -1212,7 +1255,7 @@ function openLatePromiseOrders() { collaborationFilter.value = 'LATE_PROMISE'; s
 function openFollowUpOrders() {
   unifiedKind.value = 'ALL'
   orderStatusFilter.value = 'FOLLOW_UP'
-  collaborationFilter.value = 'ALL'
+  collaborationFilter.value = 'ALL'; scheduleDifferenceOnly.value = false
   orderDueFilter.value = 'ALL'
   orderDateRange.value = { start: undefined, end: undefined }
   orderPage.value = 1
@@ -1652,7 +1695,9 @@ const editingOrderRecord = computed(() =>
 const appendingOrderRecord = computed(() =>
   orderRecords.value.find((order) => order.order_no === appendOrderNo.value) ?? null,
 )
-const orderMasterRules = computed(() => masterDueRules(masterWorkspace.value.records, orderForm.customerCode))
+const orderMasterRules = computed(() => masterDueRules(
+  masterLoaded.value ? masterWorkspace.value.records : scheduleRuleRecords.value, orderForm.customerCode,
+))
 const orderLeadDays = computed(() => editingOrderRecord.value?.safety_lead_days ?? orderMasterRules.value.lead_days)
 const appendLeadDays = computed(() => appendingOrderRecord.value?.safety_lead_days ?? DEFAULT_CARTON_SAFETY_LEAD_DAYS)
 const orderDueDateManual = computed({ get: () => orderForm.planDateManual, set: value => { orderForm.planDateManual = value } })
@@ -1781,7 +1826,8 @@ const orderMasterPapers = computed(() => masterWorkspace.value.records
   .flatMap(r => r.data.lines || []))
 const { unit: newPaperDimensionUnit, error: dimensionPreferenceError, setUnit: setDimensionPreference } = useDimensionPreference(
   currentOrderDraftContext,
-  () => masterWorkspace.value.records.find(row => row.kind === 'RULE' && !row.customer_code)?.data.default_dimension_unit || 'cm',
+  () => (masterLoaded.value ? masterWorkspace.value.records : scheduleRuleRecords.value)
+    .find(row => row.kind === 'RULE' && !row.customer_code)?.data.default_dimension_unit || 'cm',
 )
 const mergeOrderNo = ref('')
 const mergeSourceOrder = computed(() => mergeOrderNo.value ? orderRecords.value.find(order => order.order_no === mergeOrderNo.value && order.factory_id === selectedFactoryId.value) ?? null : null)
@@ -1830,10 +1876,7 @@ watch(mobileWorkspace, (workspace, previous) => {
   }
 }, { flush: 'post' })
 
-const scheduleMarks = useScheduleMarks(() => ({ factory: selectedFactoryId.value,
-  batch: selectedWeeklyBatchId.value, viewer: JSON.stringify([specialViewerKey.value, customerViewScope.value]),
-  enabled: activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'ORDER_GAP' && canReadRegularCarton.value && canReadAnyMarks.value && apiConnected.value,
-}))
+
 watch([selectedFactoryId, selectedWeeklyBatchId, specialViewerKey, customerViewScope, activeTab, weeklyCheckMode,
   () => canReadAnyMarks.value], () => { scheduleMarkPreview.value = null }, { flush: 'sync' })
 watch([selectedFactoryId, selectedWeeklyBatchId, specialViewerKey, customerViewScope, activeTab, canIssuePurchaseOrders], () => {
@@ -1965,7 +2008,7 @@ const selectedUnifiedSummary = computed(() => selectedUnifiedEntries.value.map(e
   label: entry.order ? `${entry.order.customer_name} · ${entry.order.contract_no} · ${entry.order.item_no}` : `${specialKindLabels[entry.kind]} · ${entry.special!.request_no} · ${entry.special!.customer_name || '未关联客户'}`,
 })))
 const visibleUnifiedIds = computed(() => displayedUnifiedEntries.value.map(entry => entry.order ? `PURCHASE:${entry.order.id}` : `SPECIAL:${entry.special!.id}`))
-type LedgerEntry = { order?: CartonOrderRow; special?: SpecialRequest }
+type LedgerEntry = { difference?: string; order?: CartonOrderRow; special?: SpecialRequest }
 function toggleLedgerSelection(entry: LedgerEntry, checked: boolean) {
   const target = entry.order ? selectedOrderNos : selectedSpecialOrderIds, id = entry.order?.id || entry.special!.id
   target.value = checked ? [...new Set([...target.value, id])] : target.value.filter(value => value !== id)
@@ -2024,7 +2067,7 @@ function ledgerRow(entry: LedgerEntry): LedgerOrderPresentation {
     return { orderNo: row.request_no, orderDate: row.created_at?.slice(0, 10) || '', kind: specialKindLabels[row.kind] || row.kind, customer: row.customer_name || '未关联客户', identity: row.request_no, item: row.lines.map(line => line.item_no).filter(Boolean).join('、') || '未填写', papers: row.lines.map(line => ({ label: line.packaging_type, quantity: Number(line.quantity), unit: line.unit })), quantity: specialQuantity(row), received: specialQuantity(row, true), remaining: specialRemaining(row), progress: specialProgress(row), dates: [{ label: '需', value: row.required_date }], status: specialStatusLabel(row), tone: toneClass(orderTone(['SENT', 'QUOTED', 'READY'].includes(row.status) ? 'PENDING_SUPPLIER' : row.status)), due: reminder.label, dueTone }
   }
   const row = entry.order!
-  const base: LedgerOrderPresentation = { orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
+  const base: LedgerOrderPresentation = { difference: entry.difference, orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
   const split = splitLedgerByOrder.value.get(row.id)
   if (!split?.valid || !split.children.length) return { ...base, quantityNote: split?.errors[0] }
   const active = split.children.some(child => child.status === 'ACTIVE')
@@ -2055,6 +2098,12 @@ const scheduleCustomers = computed(() => customerRecords.value.filter(customer =
   .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')))
 const scheduleCustomerOptions = computed(() => [{ code: '全部客户', label: '全部客户' }, ...scheduleCustomers.value,
   { code: '__UNBOUND__', label: '未绑定客户' }])
+const historyCustomerOptions = computed(() => {
+  const current = new Set(scheduleCustomers.value.map(customer => customer.code))
+  const archived = importedCustomerOptions.value.filter(customer => !current.has(customer.code))
+    .map(customer => ({ ...customer, label: customer.label + '（历史客户）' }))
+  return [...scheduleCustomerOptions.value.slice(0, -1), ...archived, { code: '__UNBOUND__', label: '未绑定客户' }]
+})
 const weeklyImportCustomers = computed(() => activeCustomers.value.filter(customer => customer.factory_id === selectedFactoryId.value))
 const weeklyImportCustomer = computed(() => weeklyImportCustomers.value.find(customer => customer.customer_code === weeklyImportCustomerCode.value))
 function scheduleOrderTypeGroup(type: string | undefined) {
@@ -2121,6 +2170,12 @@ const scheduleWorkCounts = computed(() => {
 const visibleWeeklyChecks = computed(() => filteredWeeklyChecks.value.filter(row =>
   scheduleWorkViewMatches(scheduleWorkProjections.value.get(row.id)!.work, scheduleWorkView.value),
 ).sort((left, right) => {
+  if (scheduleSort.value === 'WORK_PRIORITY' && scheduleWorkView.value === 'ORDERED') {
+    const due = (row: WeeklyCheckRow) => [...scheduleDates(row.customerDueDate),
+      ...scheduleDates(scheduleSourceRow(row)?.customer_due_date), ...scheduleDates(scheduleSourceRow(row)?.source_customer_due_date)].sort()[0]
+    const a = due(left), b = due(right)
+    return a && b ? a.localeCompare(b) : a ? -1 : b ? 1 : 0
+  }
   if (scheduleSort.value === 'WORK_PRIORITY') return compareScheduleWorkPriority(scheduleWorkProjections.value.get(left.id)!.work, scheduleWorkProjections.value.get(right.id)!.work)
   if (scheduleSort.value === 'SOURCE') return 0
   const a = scheduleFilterDate(left), b = scheduleFilterDate(right)
@@ -2167,7 +2222,7 @@ const scheduleBatchBusy = computed(() => !apiConnected.value || backendLoading.v
   || importDetailLoading.value || scheduleEvidenceLoading.value)
 const scheduleBatchStartDisabled = computed(() => !canIssuePurchaseOrders.value || scheduleBatchBusy.value || scheduleNeedsVerification.value
   || !!importDetailError.value || scheduleEvidenceError.value
-  || Boolean(pageReadErrors.value['排期关联订单'] || pageReadErrors.value['排期处理标记']))
+  || Boolean(pageReadErrors.value['排期关联订单与处理标记']))
 const scheduleBatchDisabled = computed(() => scheduleNeedsVerification.value ? scheduleBatchBusy.value
   : scheduleBatchStartDisabled.value || invalidScheduleBatchSelection.value)
 const remainingGroupRows = computed(() => {
@@ -2308,6 +2363,15 @@ const schedulePage = ref(1)
 const schedulePageSize = 50
 const schedulePageCount = computed(() => Math.max(1, Math.ceil(visibleWeeklyChecks.value.length / schedulePageSize)))
 const pagedWeeklyChecks = computed(() => visibleWeeklyChecks.value.slice((schedulePage.value - 1) * schedulePageSize, schedulePage.value * schedulePageSize))
+const scheduleMarkPageMounted = ref(false)
+onMounted(() => { scheduleMarkPageMounted.value = true })
+const scheduleMarks = useScheduleMarks(() => ({ factory: selectedFactoryId.value,
+  batch: selectedWeeklyBatchId.value, viewer: JSON.stringify([specialViewerKey.value, customerViewScope.value]),
+  coordinates: scheduleMarkPageMounted.value && activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'ORDER_GAP'
+    ? pagedWeeklyChecks.value.flatMap(row => row.sourceRow === undefined ? [] : [{ source_sheet: row.sourceSheet || '', source_row: row.sourceRow }])
+    : [],
+  enabled: activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'ORDER_GAP' && canReadRegularCarton.value && canReadAnyMarks.value && apiConnected.value,
+}))
 const selectableVisibleScheduleRows = computed(() => pagedWeeklyChecks.value.filter(canSelectScheduleRow))
 const allVisibleScheduleRowsSelected = computed(() => selectableVisibleScheduleRows.value.length > 0
   && selectableVisibleScheduleRows.value.every(row => selectedScheduleRowIds.value.includes(row.id)))
@@ -2368,20 +2432,21 @@ const latestScheduleRowsByIdentity = computed(() => {
 const scheduleDueRulesByCustomer = computed(() => {
   const codes = new Set(['', ...customerRecords.value.map(customer => customer.customer_code),
     ...[...activeScheduleSourceRows.value.values()].map(row => row.schedule_customer_code || '')])
-  return new Map([...codes].map(code => [code, masterDueRules(masterWorkspace.value.records, code)]))
+  return new Map([...codes].map(code => [code, masterDueRules(scheduleRuleRecords.value, code)]))
 })
 
 function currentScheduleReminder(source: CartonImportPreviewRow) {
   const customerCode = source.schedule_customer_code || scheduleCustomerForSource(source)?.customer_code
-  const rules = scheduleDueRulesByCustomer.value.get(customerCode || '') ?? masterDueRules(masterWorkspace.value.records, customerCode || '')
+  const rules = scheduleDueRulesByCustomer.value.get(customerCode || '') ?? masterDueRules(scheduleRuleRecords.value, customerCode || '')
   const orders = scheduleOrdersForSource(source)
   const review = !orders.length && scheduleQuantityReview(source).length > 0
   const current = source.match_basis === scheduleQuantityMatchBasis
     ? { ...source, match_status: orders.length ? 'MATCHED' as const : 'MISSING_ORDER' as const } : source
   const reminder = scheduleOrderReminder(review ? { ...current, match_status: 'AMBIGUOUS' } : current, {
     today: scheduleToday.value, leadDays: rules.lead_days,
-    productionDays: masterLoaded.value ? rules.production_days : null,
-    marked: scheduleSourceIsMarked(source), orderStatus: orders[0]?.status, orderCount: orders.length,
+    productionDays: scheduleRulesLoaded.value ? rules.production_days : null,
+    marked: scheduleSourceIsMarked(source), orderStatus: orders[0]?.status ?? (scheduleMarkRecords.value[source.schedule_identity || '']?.decision?.order_id ? 'PENDING_SUPPLIER' : undefined),
+    orderCount: orders.length || Number(!!scheduleMarkRecords.value[source.schedule_identity || '']?.decision?.order_id),
     markChanges: scheduleMarkChanges(source, scheduleMarkState(source, scheduleMarkRecords.value)),
     identityReview: Boolean(source.schedule_customer_code && !customerCode) || scheduleEvidenceLoading.value || scheduleEvidenceError.value,
   })
@@ -2395,7 +2460,7 @@ function calculateScheduleAssessment(row: WeeklyCheckRow) {
   // Quantity/date matching evidence is independent of the current ordering deadline.
   const quantityReview = source && scheduleQuantityReview(source).length > 0 && !scheduleOrdersForSource(source).length
   const staleAmbiguity = source?.match_basis === scheduleQuantityMatchBasis && source.match_status === 'AMBIGUOUS'
-  const preserveMatch = !quantityReview && !staleAmbiguity && source && !source.schedule_identity_duplicate && (['QUANTITY_MISMATCH', 'DATE_MISMATCH', 'AMBIGUOUS'].includes(source.match_status || '')
+  const preserveMatch = !['ORDERED', 'CHANGE_REVIEW'].includes(reminder?.state || '') && !quantityReview && !staleAmbiguity && source && !source.schedule_identity_duplicate && (['QUANTITY_MISMATCH', 'DATE_MISMATCH', 'AMBIGUOUS'].includes(source.match_status || '')
     || (source.match_status === 'REVIEW_REQUIRED' && reminder?.state === 'ORDERED'))
   const result = preserveMatch || !reminder ? row.result : reminder.label
   return { result, displayResult: compactScheduleResult(result, reminder),
@@ -2409,11 +2474,7 @@ function scheduleAssessment(row: WeeklyCheckRow) {
 }
 
 function scheduleNeedsAttention(row: WeeklyCheckRow) {
-  const assessment = scheduleAssessment(row)
-  return Boolean(assessment.reminder?.attention || row.dateReviewRequired
-    || ['CANCELLED', 'CANCELLED_AFTER_ORDER', 'REOPENED'].includes(row.scheduleChange || '')
-    || ['数量差异', '交期差异', '待人工选择', '待人工确认'].includes(assessment.result)
-    || (!assessment.reminder && !scheduleIsMarked(row) && row.result !== '已匹配'))
+  return scheduleWorkProjections.value.get(row.id)?.work.attention ?? false
 }
 
 function businessIdentity(value: string | undefined) {
@@ -2506,8 +2567,12 @@ function supplierReminderRoute(shipment: PendingSupplierShipment) {
   return { path: '/modules/pmc-warehouse/carton-procurement', query: { factory: selectedFactoryId.value, tab: 'receipts', receipt_page: 'supplier', shipment: shipment.id } }
 }
 
+const dashboardAuxWorkspace = ref('')
+const dashboardAuxReady = computed(() => activeTab.value === 'dashboard' && dashboardAuxWorkspace.value === supplierChangeContext.value)
+watch(activeTab, tab => { if (tab !== 'dashboard') dashboardAuxWorkspace.value = '' })
+
 async function loadSupplierReminders() {
-  if (activeTab.value !== 'dashboard' || !canReviewSupplierDeliveries.value) return
+  if (!dashboardAuxReady.value || !canReviewSupplierDeliveries.value || supplierReminderLoading.value) return
   const factoryId = selectedFactoryId.value
   const generation = ++supplierReminderGeneration
   supplierReminderLoading.value = true
@@ -2525,7 +2590,7 @@ async function loadSupplierReminders() {
   }
 }
 
-watch([selectedFactoryId, activeTab, canReviewSupplierDeliveries, () => authStore.currentUser?.id, () => workCenter.bell?.context.viewer_key], () => {
+watch([dashboardAuxReady, selectedFactoryId, activeTab, canReviewSupplierDeliveries, () => authStore.currentUser?.id, () => workCenter.bell?.context.viewer_key], () => {
   supplierReminderGeneration++
   pendingSupplierReminders.value = []
   supplierReminderError.value = ''
@@ -2538,13 +2603,13 @@ watch([selectedFactoryId, activeTab, canReviewSupplierDeliveries, () => authStor
 }, { immediate: true })
 
 watch(() => workCenter.bell?.health.as_of, () => { void loadSupplierReminders() })
-watch([activeTab, selectedFactoryId, canReadRegularCarton, () => authStore.currentUser?.id,
+watch([dashboardAuxReady, activeTab, selectedFactoryId, canReadRegularCarton, () => authStore.currentUser?.id,
   () => authStore.authorizationVersion, () => authStore.currentUser?.identity?.employment_epoch], () => {
   promiseChangeGeneration++
   promiseChanges.value = []; promiseLate.value = []; promiseAcks.value = new Set()
   promiseNoticeOffset.value = 0; promiseNoticeTotal.value = null; promiseNoticeMore.value = false
   promiseChangeLoading.value = false; promiseChangeError.value = ''; promiseAcking.value = ''
-  if (activeTab.value !== 'dashboard' || !canReadRegularCarton.value) return
+  if (!dashboardAuxReady.value || !canReadRegularCarton.value) return
   void loadPromiseChanges()
 }, { immediate: true })
 
@@ -2807,7 +2872,7 @@ const orderedVisibleOrders = computed(() => [...visibleOrders.value].sort((left,
 
 const displayedUnifiedEntries = computed(() => {
   const regular = new Map(orderedVisibleOrders.value.map(row => [row.id, row]))
-  return unifiedEntries.value.map(entry => ({ special: entry.special, order: entry.order ? regular.get(entry.order.order_no) : undefined })).filter(entry => entry.special || entry.order)
+  return unifiedEntries.value.map(entry => ({ special: entry.special, difference: entry.schedule_difference, order: entry.order ? regular.get(entry.order.order_no) : undefined })).filter(entry => entry.special || entry.order)
 })
 const orderReadPending = computed(() => backendLoading.value && !displayedUnifiedEntries.value.length && !pageReadErrors.value['订单台账'])
 const orderDueSummary = computed(() => apiConnected.value && activeTab.value === 'orders' ? { ...orderStatistics.value, upcoming: upcomingOrderCount.value } : visibleOrders.value.reduce((summary, order) => {
@@ -3190,10 +3255,11 @@ watch(selectedFactoryId, (factoryId, previousFactory) => {
   weeklyHistoryExpanded.value = false
   closingQueryPeriod.value = ''; closingStatusFilter.value = 'ALL'; exceptionStatusFilter.value = 'OPEN'; exceptionTypeFilter.value = 'ALL'
   orderStatusFilter.value = 'ALL'
-  collaborationFilter.value = 'ALL'
+  collaborationFilter.value = 'ALL'; scheduleDifferenceOnly.value = false
   orderDueFilter.value = 'ALL'
   orderDateRange.value = { start: undefined, end: undefined }
   orderSort.value = 'DUE_ASC'
+  scheduleRuleRecords.value = []; scheduleRulesLoaded.value = false
   masterWorkspace.value = emptyMaster(); masterLoaded.value = false; chosenMaster.value = null; outboundWorkshop.value = ''; bulkWorkshops.value = {}
   void loadBackendData(factoryId)
 }, { immediate: true })
@@ -4603,12 +4669,27 @@ function scheduleMarkNeedsReview(row: WeeklyCheckRow) {
 function scheduleMarkReviewDetail(row: WeeklyCheckRow) {
   const source = scheduleSourceRow(row)
   if (!source) return '来源待核实'
-  const mark = scheduleMarkRecords.value[source.schedule_identity || ''], frozen = mark?.demand_snapshot
+  const mark = scheduleMarkState(source, scheduleMarkRecords.value)
+  const changed = scheduleMarkChanges(source, mark)
+  if (changed.includes('退单')) return '新排期已退单，请核对供应商和在途数量。'
+  const frozen = effectiveMarkSnapshot(mark)
   if (!frozen) return '原下单依据待核实，请先核对原采购记录与供应商。'
   const current = scheduleDemandSnapshot(source)
-  const fields = { quantity: '产品数量', carton_rule: '装箱', inspection_window: '验货日期', customer_due_date: '客户交期' }
-  return (Object.keys(fields) as Array<keyof typeof fields>).filter(key => frozen[key] !== current[key])
-    .map(key => `${fields[key]}：${frozen[key] || '未填'} → ${current[key] || '未填'}`).join('；')
+  const fields = { quantity: '数量', carton_rule: '装箱', inspection_window: '验货日期', customer_due_date: '客户交期' }
+  return (Object.keys(fields) as Array<keyof typeof fields>).filter(key => changed.includes(fields[key]))
+    .map(key => `${key === 'quantity' ? '产品数量' : fields[key]}：${frozen[key] || '未填'} → ${current[key] || '未填'}`).join('；')
+}
+
+async function reviewPlacedChange(row: WeeklyCheckRow) {
+  const factory = selectedFactoryId.value, batch = selectedWeeklyBatchId.value
+  if (scheduleMarkBusy.value || !row.sourceSheet || !row.sourceRow) return
+  scheduleMarkBusy.value = row.id
+  try {
+    await cartonProcurementApi.reviewScheduleChange(factory, batch, row.sourceSheet, row.sourceRow)
+    if (factory === selectedFactoryId.value && batch === selectedWeeklyBatchId.value) await loadBackendData(factory, { supersede: true })
+  } catch (error) {
+    actionMessage.value = getApiErrorMessage(error)
+  } finally { scheduleMarkBusy.value = '' }
 }
 
 function scheduleFilterDate(row: WeeklyCheckRow) {
@@ -4623,6 +4704,10 @@ function scheduleFilterDate(row: WeeklyCheckRow) {
 function scheduleOrderCategory(row: WeeklyCheckRow): ScheduleOrderCategory {
   const source = scheduleSourceRow(row)
   const orders = source ? scheduleOrdersForSource(source) : []
+  const splitOnly = source && !scheduleIsMarked(row) && scheduleSplitsForSource(source).some(link => link.plan.status === 'PENDING_WAREHOUSE')
+    && !orders.some(order => scheduleIdentifier(order.contract_no) === scheduleIdentifier(source.contract_no))
+  if (splitOnly) return 'REVIEW'
+  if (source && scheduleMarkRecords.value[source.schedule_identity || '']?.decision?.order_id && orders.length <= 1) return orders[0]?.status === 'COMPLETED' ? 'COMPLETED' : 'ORDERED'
   if (orders.length > 1) return 'REVIEW'
   if (source && !orders.length && scheduleQuantityReview(source).length) return 'REVIEW'
   if (orders[0]?.status === 'COMPLETED') return 'COMPLETED'
@@ -4659,7 +4744,13 @@ function selectScheduleCustomer(code: string) {
   scheduleCustomer.value = code
   activeWeeklyBatch.value = null; selectedWeeklyBatchId.value = ''; selectedWeeklyFileName.value = ''; selectedScheduleRowIds.value = []
   localWeeklyChecks.splice(0)
-  void loadScheduleHistory(true).catch(() => {})
+  reloadScheduleSelection(true)
+}
+
+function reloadScheduleSelection(restoreSchedule: boolean) {
+  if (backendLoading.value || !apiConnected.value) {
+    void loadBackendData(selectedFactoryId.value, { supersede: true, restoreSchedule })
+  } else void loadScheduleHistory(restoreSchedule).catch(() => {})
 }
 
 function scheduleSourceForMark(row: WeeklyCheckRow, batchId: string) {
@@ -4688,7 +4779,7 @@ function canMarkScheduleRow(row: WeeklyCheckRow, batchId = selectedWeeklyBatchId
   return apiConnected.value && !importDetailError.value && !importDetailLoading.value && canUndoScheduleImport.value
     && Boolean(source) && !scheduleHasFormalOrder(source)
     && (!marked || source?.can_operate_source !== false && !scheduleEvidenceLoading.value && !scheduleEvidenceError.value
-      && !pageReadErrors.value['排期关联订单'] && !pageReadErrors.value['排期处理标记'])
+      && !pageReadErrors.value['排期关联订单与处理标记'])
     && (activeWeeklyBatch.value?.id === batchId && activeWeeklyBatch.value?.status !== 'REJECTED'
       || weeklyImportHistory.value.some(batch => batch.id === batchId && batch.status !== 'REJECTED'))
     && row.scheduleSection === 'PENDING' && Boolean(row.scheduleIdentity && row.sourceSheet && row.sourceRow)
@@ -4717,7 +4808,7 @@ function scheduleBatchBlockedReason(row: WeeklyCheckRow) {
   const source = scheduleBatchSource(row)
   if (!source) return '找不到原排期行'
   if (source.can_operate_source === false) return '来源资料需要先核对'
-  if (pageReadErrors.value['排期关联订单'] || pageReadErrors.value['排期处理标记']) return '关联订单或处理标记读取失败，请先重试'
+  if (pageReadErrors.value['排期关联订单与处理标记']) return '关联订单或处理标记读取失败，请先重试'
   if (scheduleMarkRecords.value[source.schedule_identity || '']?.ambiguous_order_ids?.length) return 'SO 或 PO 匹配多个订单，请先核对'
   if (scheduleOrdersForSource(source).length || scheduleSplitsForSource(source).length) return '已有关联订单或拆分记录，请从原订单办理'
   if (scheduleIsMarked(row) || scheduleMarkNeedsReview(row)) return '人工已下单标记需核对'
@@ -4775,6 +4866,12 @@ function toggleVisibleScheduleSelection(event: Event) {
   checkbox.checked = allVisibleScheduleRowsSelected.value
 }
 
+function applySavedScheduleMark(existing: CartonScheduleOrderMark | undefined,
+  saved: { marked: boolean; demand_snapshot: CartonScheduleOrderMark['demand_snapshot'] }): CartonScheduleOrderMark {
+  return { ...existing, marked: saved.marked, demand_snapshot: saved.demand_snapshot, effective_snapshot: undefined,
+    decision: undefined, review_required: false, actor: '', updated_at: '' }
+}
+
 async function markScheduleRows(rows: WeeklyCheckRow[], batchId = selectedWeeklyBatchId.value, reason?: string, marked = true, reviewed = false) {
   if (!rows.length || rows.length > 100 || scheduleMarkBusy.value || !rows.every(row => canMarkScheduleRow(row, batchId, marked))) return
   if (marked && !reviewed && !reason && rows.some(scheduleMarkNeedsReview)) {
@@ -4789,7 +4886,7 @@ async function markScheduleRows(rows: WeeklyCheckRow[], batchId = selectedWeekly
       : await cartonProcurementApi.setScheduleOrderMarks(factoryId, batchId, sources, marked)
     if (factoryId !== selectedFactoryId.value || generation !== scheduleMarkGeneration) return
     const marks = { ...scheduleMarkRecords.value }
-    for (const item of result.items) marks[item.identity] = { ...marks[item.identity], marked: item.marked, demand_snapshot: item.demand_snapshot, review_required: false, actor: '', updated_at: '' }
+    for (const item of result.items) marks[item.identity] = applySavedScheduleMark(marks[item.identity], item)
     scheduleMarkRecords.value = marks
     scheduleMarkReview.value = null; scheduleMarkReason.value = ''
     if (batchId === selectedWeeklyBatchId.value) selectedScheduleRowIds.value = []
@@ -4815,7 +4912,7 @@ async function toggleScheduleMark(row: WeeklyCheckRow, reason?: string, reviewed
     const response = reason ? await cartonProcurementApi.setScheduleOrderMark(factoryId, selectedWeeklyBatchId.value, row.sourceSheet!, row.sourceRow!, marked, reason)
       : await cartonProcurementApi.setScheduleOrderMark(factoryId, selectedWeeklyBatchId.value, row.sourceSheet!, row.sourceRow!, marked)
     if (factoryId !== selectedFactoryId.value || generation !== scheduleMarkGeneration) return
-    scheduleMarkRecords.value = { ...scheduleMarkRecords.value, [response.identity]: { ...scheduleMarkRecords.value[response.identity], marked: response.marked, demand_snapshot: response.demand_snapshot, review_required: false, actor: '', updated_at: '' } }
+    scheduleMarkRecords.value = { ...scheduleMarkRecords.value, [response.identity]: applySavedScheduleMark(scheduleMarkRecords.value[response.identity], response) }
     scheduleMarkReview.value = null; scheduleMarkReason.value = ''
     actionMessage.value = `${row.customer} · ${row.reference} · ${row.itemNo} 已${response.marked ? '标记' : '取消标记'}“已下单”。后续排期会沿用此记录。`
   } catch (error) {
@@ -4909,6 +5006,7 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
   ledgerController?.abort()
   const controller = new AbortController()
   ledgerController = controller
+  retryScheduleLabels.value = null
   const current = () => !controller.signal.aborted && factoryId === selectedFactoryId.value && generation === backendLoadGeneration
   const selectedRefs = selectedSpecialOrders.value.map(row => ({ kind: row.kind, id: row.id }))
   const selectedBatches = Array.from({ length: Math.ceil(selectedRefs.length / 100) }, (_, index) => selectedRefs.slice(index * 100, (index + 1) * 100))
@@ -4916,7 +5014,7 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
     kind: unifiedKind.value,
     responsibility_scope: customerViewScope.value, limit: orderPageSize, offset: (orderPage.value - 1) * orderPageSize,
     customer_name: selectedCustomer.value === '全部客户' ? '' : selectedCustomer.value,
-    status_filter: orderStatusFilter.value === 'ALL' ? '' : orderStatusFilter.value, collaboration_filter: collaborationFilter.value,
+    status_filter: orderStatusFilter.value === 'ALL' ? '' : orderStatusFilter.value, collaboration_filter: collaborationFilter.value, schedule_difference: Number(scheduleDifferenceOnly.value),
     due_filter: orderDueFilter.value, sort: orderSort.value, search: globalSearch.value.trim(),
     order_from: orderDateRange.value.start?.toString() ?? '', order_to: orderDateRange.value.end?.toString() ?? '',
   }
@@ -4935,6 +5033,21 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
     const availableSpecial = new Set(selectedSpecialCache.value.map(row => row.id))
     selectedSpecialOrderIds.value = selectedSpecialOrderIds.value.filter(id => availableSpecial.has(id))
     unifiedEntries.value = page.items; canCreateSpecial.value = page.can_create
+    const displayed = page.items.flatMap(entry => entry.kind === 'PURCHASE' && entry.order ? [entry.order.id] : [])
+    if (!filters.schedule_difference && displayed.length) {
+      const loadLabels = async () => {
+        if (!current()) return
+        retryScheduleLabels.value = null
+        try {
+          const labels = await cartonSpecialRequestsApi.scheduleDifferences(factoryId, filters.responsibility_scope, displayed, controller.signal)
+          if (current()) unifiedEntries.value = page.items.map(entry => entry.order
+            ? { ...entry, schedule_difference: labels[entry.order.id] } : entry)
+        } catch {
+          if (current()) retryScheduleLabels.value = loadLabels
+        }
+      }
+      void loadLabels()
+    }
     orderTotal.value = page.total
     if (filters.due_filter === 'UPCOMING') upcomingOrderCount.value = page.total
     else if (filters.due_filter !== 'ALL' || page.total === 0) upcomingOrderCount.value = 0
@@ -4963,7 +5076,7 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
   return [...new Map([...selected, ...purchases].map(row => [row.order_no, row])).values()]
 }
 
-async function loadBackendData(factoryId = selectedFactoryId.value, options: { supersede?: boolean; ordersOnly?: boolean; dashboardOnly?: boolean; forceDashboard?: boolean; readCustomersOnly?: boolean; historyOnly?: boolean; restoreSchedule?: boolean } = {}) {
+async function loadBackendData(factoryId = selectedFactoryId.value, options: { supersede?: boolean; ordersOnly?: boolean; dashboardOnly?: boolean; forceDashboard?: boolean; restoreSchedule?: boolean } = {}) {
   if (orderSearchTimer) { clearTimeout(orderSearchTimer); orderSearchTimer = undefined }
   if (dashboardFilterTimer) { clearTimeout(dashboardFilterTimer); dashboardFilterTimer = undefined }
   const dashboardKey = usesDashboardWorkspace.value && !specialOnlyAccess.value ? dashboardReadKey(factoryId) : ''
@@ -5036,52 +5149,74 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
       }
     })()
     if (!dashboardKey || !auxiliary) tasks.push(task)
+    return task
   }
   const needsCustomers = !ordersOnly && !dashboardOnly && !['audit', 'carton-marks', 'inventory-movements'].includes(tab)
-  const syncAfterLedger = needsCustomers && tab === 'orders' && !options.readCustomersOnly
   if (dashboardKey && needsCustomers) dashboardCustomersLoading.value = true
-  if (needsCustomers) read('客户资料', () => {
-    const syncCustomers = !dashboardKey && tab !== 'closing' && tab !== 'orders' && !options.readCustomersOnly
-    const key = JSON.stringify([factoryId, viewer, authorization, authStore.currentUser?.identity?.effective_context_key, syncCustomers])
+  const loadCustomers = () => read('客户资料', () => {
+    const key = JSON.stringify([factoryId, viewer, authorization, authStore.currentUser?.identity?.effective_context_key])
     const pending = customerReads.get(key)
     if (pending) return pending
-    const request = (async () => {
-      if (syncCustomers) await cartonProcurementApi.synchronizeBusinessCustomers(factoryId)
-      return cartonProcurementApi.listCustomers(factoryId)
-    })()
+    const request = cartonProcurementApi.listCustomers(factoryId)
     customerReads.set(key, request)
     void request.finally(() => { if (customerReads.get(key) === request) customerReads.delete(key) }).catch(() => {})
     return request
   }, data => { customerRecords.value = data }, false, true)
+  if (!request && needsCustomers) loadCustomers()
   if (request) {
-    read(dashboardLabel, () => cartonDashboardApi.workspace(factoryId, {
+    const mainRead = read(dashboardLabel, () => cartonDashboardApi.workspace(factoryId, {
       ...dashboardFilters.value, signal: request.controller.signal,
     }), data => {
       if (data.factory_id !== factoryId) throw new Error('服务器返回的看板厂区与当前选择不一致，请重试')
       dashboardData.value = data
     }, true)
+    void mainRead.then(() => {
+      if (!current()) return
+      if (needsCustomers || dashboardCustomersLoading.value) loadCustomers()
+      if (tab === 'dashboard') dashboardAuxWorkspace.value = supplierChangeContext.value
+    })
   } else if (tab === 'orders') {
     read('订单台账', () => loadLedgerOrders(factoryId, generation), data => {
       orderRecords.value = data; localOrders.splice(0, localOrders.length, ...data.map(mapOrder))
     }, true)
   } else if (tab === 'weekly-check') {
     const showingHistory = weeklyCheckMode.value === 'HISTORY'
-    if (!options.historyOnly) {
-      read('排期关联订单', async () => {
-        const evidenceGeneration = scheduleEvidenceGeneration
-        return { orders: await cartonProcurementApi.scheduleOrders(factoryId), evidenceGeneration }
-      }, ({ orders, evidenceGeneration }) => {
-        if (evidenceGeneration !== scheduleEvidenceGeneration) return
-        scheduleOrderRecords.value = orders; scheduleEvidenceGeneration++; scheduleEvidenceLoading.value = false; scheduleEvidenceError.value = false
-      }, !showingHistory)
-      read('排期处理标记', () => cartonProcurementApi.listScheduleOrderMarks(factoryId), data => { scheduleMarkRecords.value = data }, !showingHistory)
-      read('排期异常', () => cartonProcurementApi.listExceptions(factoryId), data => { exceptionRecords.value = data })
+    async function loadEntryEvidence(batchId?: string) {
+      const evidenceGeneration = scheduleEvidenceGeneration
+      const result = await cartonProcurementApi.scheduleEvidence(factoryId, batchId).catch(error => {
+        if (!batchId || !axios.isAxiosError(error) || error.response?.status !== 404 || !current()) throw error
+        return cartonProcurementApi.scheduleEvidence(factoryId)
+      }).catch(error => {
+        if (current() && evidenceGeneration === scheduleEvidenceGeneration) {
+          scheduleEvidenceGeneration++
+          scheduleEvidenceLoading.value = false
+          scheduleEvidenceError.value = true
+        }
+        throw error
+      })
+      if (current() && evidenceGeneration === scheduleEvidenceGeneration) {
+        scheduleOrderRecords.value = result.orders; scheduleMarkRecords.value = result.marks
+        scheduleEvidenceGeneration++; scheduleEvidenceLoading.value = false; scheduleEvidenceError.value = false
+      }
+      return result.batch
+    }
+    if (!showingHistory) {
+      if (!responsibilityLoading.value) void refreshResponsibilities()
+      if (weeklyMode !== 'ORDER_GAP') read('排期关联订单与处理标记', async () => {
+        await loadEntryEvidence()
+        return true
+      }, () => {}, true)
+      scheduleRulesLoaded.value = false
+      read('排期交期规则', () => cartonMasterApi.get(factoryId, true), data => {
+        scheduleRuleRecords.value = data.records; scheduleRulesLoaded.value = true
+      }, true)
     }
     if (showingHistory) read('核对历史', async () => {
       await loadHistory(true)
       return true
     }, () => {}, true)
-    else read('排期历史', () => loadScheduleHistory(options.restoreSchedule ?? true), () => {}, true)
+    else read('排期历史', () => loadScheduleHistory(options.restoreSchedule ?? true,
+      weeklyMode === 'ORDER_GAP' ? loadEntryEvidence : undefined), () => {}, true)
   } else if (tab === 'receipts' && receiptPage.value === 'PENDING') {
     pendingSpecialOrders.value = []
     read('待收订单', () => cartonProcurementApi.listOrders(factoryId, { responsibilityScope: receiptViewScope, orderKind: 'ALL', receiving: true }), data => {
@@ -5102,7 +5237,7 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
       exceptionRecords.value = data; localExceptions.splice(0, localExceptions.length, ...data.map(mapException))
     }, true)
   }
-  if (!ordersOnly && (['weekly-check', 'inventory'].includes(tab) || (tab === 'receipts' && receiptPage.value === 'PENDING'))) void refreshMaster()
+  if (!ordersOnly && (tab === 'inventory' || (tab === 'receipts' && receiptPage.value === 'PENDING'))) void refreshMaster()
   if (tab === 'inventory' || tab === 'receipts' && receiptPage.value === 'PENDING') read('仓位资料', () => cartonPositionsApi.locations(factoryId), data => { inventoryLocations.value = data })
   try {
     await Promise.all(tasks)
@@ -5111,15 +5246,6 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
     if (!ordersOnly && tab === 'orders') {
       if (primaryReady) void refreshMaster()
       else void refreshResponsibilities()
-    }
-    if (syncAfterLedger && primaryReady) {
-      void Promise.resolve(cartonProcurementApi.synchronizeBusinessCustomers(factoryId)).then(async result => {
-        if (!result?.added || !auxiliaryCurrent()) return
-        const customers = await cartonProcurementApi.listCustomers(factoryId)
-        if (auxiliaryCurrent()) customerRecords.value = customers
-      }).catch(cause => {
-        if (auxiliaryCurrent()) pageReadErrors.value['客户业务同步'] = getApiErrorMessage(cause)
-      })
     }
     inventoryReportRefreshKey.value += 1
     const errors = Object.entries(pageReadErrors.value).map(([label, reason]) => `${label}读取失败：${reason}`)
@@ -6367,7 +6493,7 @@ function openInventoryOperation(targetId: string, bulk: boolean, event?: Event) 
   inventoryBulkMode.value = bulk
   inventoryBulkQuantities.value = bulk
     ? Object.fromEntries(selectedInventoryBalances.value.map((row) => [
-      row.id, mobile ? (resumeMobile ? inventoryBulkQuantities.value[row.id] ?? '' : '') : String(row.balance),
+      row.id, resumeMobile ? inventoryBulkQuantities.value[row.id] ?? '' : '',
     ]))
     : {}
   mobileIssueEditor.value = mobile
@@ -6414,7 +6540,7 @@ function selectInventoryTarget(targetId: string) {
   inventoryTargetId.value = targetId
   const target = localInventoryBalances.find((row) => row.id === targetId)
   inventoryOperationLocation.value = target?.location ?? ''
-  inventoryOperationQuantity.value = Number(target?.balance ?? 0)
+  inventoryOperationQuantity.value = ''
   inventoryOperationFeedback.value = ''
 }
 
@@ -6465,7 +6591,7 @@ async function submitInventoryOperation() {
     })
     if (selectedFactoryId.value !== factoryId) return
     // A successful write stays successful even if the following read fails.
-    inventoryOperationQuantity.value = 0
+    inventoryOperationQuantity.value = ''
     inventoryOperationDocumentNo.value = ''
     inventoryOperationReason.value = '客户要货'
     inventoryOperationFeedback.value = '出库已登记。'
@@ -6810,6 +6936,21 @@ function openCustomerManager(customer?: CartonCustomerResponse) {
   customerEditError.value = ''
   if (customer) editCustomer(customer)
   showCustomerModal.value = true
+  if (!customer && activeTab.value === 'master-data' && apiConnected.value) void syncManagedCustomers()
+}
+
+async function syncManagedCustomers() {
+  const factory = selectedFactoryId.value, edit = customerEditGeneration, auxiliary = backendAuxGeneration, viewer = specialViewerKey.value
+  const current = () => factory === selectedFactoryId.value && edit === customerEditGeneration
+    && auxiliary === backendAuxGeneration && viewer === specialViewerKey.value
+  try {
+    const result = await cartonProcurementApi.synchronizeBusinessCustomers(factory)
+    if (!result?.added || !current()) return
+    const customers = await cartonProcurementApi.listCustomers(factory)
+    if (current()) customerRecords.value = customers
+  } catch (error) {
+    if (current()) customerEditError.value = getApiErrorMessage(error)
+  }
 }
 
 function createOrderCustomer(name: string) {
@@ -7832,7 +7973,8 @@ function rememberImportBatch(history: CartonImportBatchResponse[], batch: Carton
   history.unshift(batch)
 }
 
-function restoreWeeklyImport(batch: CartonImportBatchResponse) {
+function restoreWeeklyImport(batch: CartonImportBatchResponse, knownLatest = '') {
+  latestKnownForRestoredBatch = knownLatest
   activeWeeklyBatch.value = batch
   if (batch.status === 'REJECTED') return
   const customerCode = batch.parse_summary.schedule_customer?.customer_code || '__UNBOUND__'
@@ -8582,10 +8724,13 @@ async function advanceException(displayId: string) {
 
 function refreshDemo() {
   if (activeTab.value === 'carton-marks') quickAssetRefresh.value++
-  void loadBackendData(selectedFactoryId.value, { forceDashboard: true })
-  void loadSupplierReminders()
-  void supplierChangeTasksRef.value?.refresh?.()
-  if (activeTab.value === 'dashboard') void loadPromiseChanges()
+  const dashboardContext = dashboardAuxReady.value ? supplierChangeContext.value : ''
+  void loadBackendData(selectedFactoryId.value, { forceDashboard: true }).then(() => {
+    if (!dashboardAuxReady.value || supplierChangeContext.value !== dashboardContext) return
+    void loadSupplierReminders()
+    void supplierChangeTasksRef.value?.refresh?.()
+    void loadPromiseChanges()
+  })
   if (activeTab.value === 'audit') void loadAuditPage()
 }
 const splitOrder = ref<CartonOrderResponse | null>(null)
@@ -8650,7 +8795,7 @@ function refreshOrderFilters() {
   if (orderPage.value !== 1) orderPage.value = 1
   else void loadBackendData(selectedFactoryId.value, { supersede: true, ordersOnly: true })
 }
-watch([unifiedKind, selectedCustomer, orderStatusFilter, collaborationFilter, orderDueFilter, orderDateRange, orderSort], refreshOrderFilters)
+watch([unifiedKind, selectedCustomer, orderStatusFilter, collaborationFilter, scheduleDifferenceOnly, orderDueFilter, orderDateRange, orderSort], refreshOrderFilters)
 watch(globalSearch, () => {
   if (activeTab.value !== 'orders') return
   if (orderSearchTimer) clearTimeout(orderSearchTimer)
@@ -8678,21 +8823,29 @@ watch([selectedFactoryId, () => authStore.currentUser?.id, () => authStore.autho
 })
 watch(weeklyCheckMode, (mode, previous) => {
   if (activeTab.value !== 'weekly-check') return
-  if (mode === 'HISTORY') void loadBackendData(selectedFactoryId.value, { supersede: true, historyOnly: true })
+  if (mode === 'HISTORY') void loadBackendData(selectedFactoryId.value, { supersede: true })
   else if (previous === 'HISTORY') {
     void loadBackendData(selectedFactoryId.value, { supersede: true, restoreSchedule: !openingHistoryResult })
-  } else void loadScheduleHistory(!openingHistoryResult).catch(() => {})
+  } else reloadScheduleSelection(!openingHistoryResult)
 })
 watch([selectedFactoryId, specialViewerKey], () => {
   historySequence++
   if (historySearchTimer) clearTimeout(historySearchTimer)
   historyItems.value = []; historyTotal.value = 0; historyPage.value = 1
-  latestScheduleBatch.value = null; historyLoading.value = false; historyError.value = ''
+  latestScheduleBatch.value = null; latestHistoryChecked = false; historyLoading.value = false; historyError.value = ''
+  historyCustomer.value = '全部客户'
+  importedCustomerOptions.value = []; historyCustomerOptionsError.value = ''
 }, { flush: 'sync' })
 watch([activeWeeklyBatch, selectedFactoryId, specialViewerKey, activeTab, weeklyCheckMode], async ([batch, factory, , tab, mode], _, onCleanup) => {
+  const knownLatest = latestKnownForRestoredBatch
+  latestKnownForRestoredBatch = ''
   latestCustomerWeeklyBatchId.value = ''
   if (tab !== 'weekly-check' || mode !== 'ORDER_GAP' || !batch || batch.factory_id !== factory || batch.status === 'REJECTED'
     || !batch.parse_summary.rows?.some(row => row.schedule_change === 'NEW')) return
+  if (knownLatest) {
+    latestCustomerWeeklyBatchId.value = knownLatest
+    return
+  }
   let current = true
   onCleanup(() => { current = false })
   try {
@@ -8723,7 +8876,7 @@ watch(activeTab, (tab, previous) => {
     if (tab !== 'weekly-check') pendingScheduleNavigation.value = null
     if (previous === 'dashboard') splitOrder.value = null
     if (usesDashboardWorkspace.value || ['dashboard', 'business-alerts'].includes(previous)) dashboardData.value = null
-    void loadBackendData(selectedFactoryId.value, { supersede: true, readCustomersOnly: previous === 'dashboard' && tab === 'orders' })
+    void loadBackendData(selectedFactoryId.value, { supersede: true })
   }
 })
 watch([selectedCustomer, () => globalSearch.value.trim(), businessAlertStatusFilter, businessAlertKindFilter], ([customer, search], [previousCustomer, previousSearch]) => {
@@ -8750,6 +8903,7 @@ watch(specialViewerKey, () => {
   backendLoadGeneration++; scheduleHistorySequence++; importDetailSequence++; masterGeneration++
   apiConnected.value = false; customerRecords.value = []; orderRecords.value = []; selectedOrderNos.value = []
   localOrders.splice(0); localInventoryBalances.splice(0); localClosings.splice(0); localExceptions.splice(0)
+  scheduleRuleRecords.value = []; scheduleRulesLoaded.value = false
   masterWorkspace.value = emptyMaster(); masterLoaded.value = false
   activeWeeklyBatch.value = null; activeInspectionBatch.value = null; weeklyImportHistory.value = []; inspectionImportHistory.value = []
   localWeeklyChecks.splice(0); localInspectionChecks.splice(0); selectedWeeklyBatchId.value = ''; selectedInspectionBatchId.value = ''
@@ -8898,7 +9052,7 @@ onBeforeUnmount(registerAssistantSelection('carton-procurement', () => {
   if (!apiConnected.value || backendLoading.value) return failed('订单台账尚未读取成功，请重试后再查询。')
   return cartonSelection(selectedFactoryId.value, [], { view: 'orders', responsibility_scope: customerViewScope.value,
     kind: unifiedKind.value, customer_name: selectedCustomer.value === '全部客户' ? '' : selectedCustomer.value,
-    status_filter: orderStatusFilter.value === 'ALL' ? '' : orderStatusFilter.value, collaboration_filter: collaborationFilter.value,
+    status_filter: orderStatusFilter.value === 'ALL' ? '' : orderStatusFilter.value, collaboration_filter: collaborationFilter.value, schedule_difference: Number(scheduleDifferenceOnly.value),
     due_filter: orderDueFilter.value, sort: orderSort.value, search: globalSearch.value.trim(),
     date_from: orderDateRange.value.start?.toString() ?? '', date_to: orderDateRange.value.end?.toString() ?? '' })
 }))
@@ -9052,7 +9206,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <span class="flex size-12 shrink-0 items-center justify-center rounded-xl bg-white/15"><PackageCheck class="size-6" aria-hidden="true" /></span>
           <span class="min-w-0 flex-1">
             <strong class="block text-lg">供应商收料</strong>
-            <span class="block text-sm text-teal-50">{{ supplierReminderLoading ? '正在读取待收单' : supplierReminderError ? '待收单数量暂不可用' : `${supplierReminderTotal} 张送货单待核实` }}</span>
+            <span class="block text-sm text-teal-50">{{ (!dashboardAuxReady || supplierReminderLoading) ? '正在读取待收单' : supplierReminderError ? '待收单数量暂不可用' : `${supplierReminderTotal} 张送货单待核实` }}</span>
           </span>
           <ArrowRight class="size-5 shrink-0" aria-hidden="true" />
         </RouterLink>
@@ -9088,7 +9242,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             </div>
             <div class="flex flex-wrap items-center gap-2 text-[11px] font-bold" aria-live="polite">
               <span class="rounded-full bg-red-600 px-3 py-1 text-white">业务排期 {{ dashboardActive ? businessAlertSummary.total : dashboardReadStatus }}</span>
-              <span v-if="canReviewSupplierDeliveries" class="rounded-full bg-teal-700 px-3 py-1 text-white">供应商送货 {{ supplierReminderLoading && !pendingSupplierReminders.length ? '读取中' : supplierReminderError && !pendingSupplierReminders.length ? '暂不可用' : supplierReminderTotal }}</span>
+              <span v-if="canReviewSupplierDeliveries" class="rounded-full bg-teal-700 px-3 py-1 text-white">供应商送货 {{ (!dashboardAuxReady || supplierReminderLoading) && !pendingSupplierReminders.length ? '读取中' : supplierReminderError && !pendingSupplierReminders.length ? '暂不可用' : supplierReminderTotal }}</span>
             </div>
           </div>
           <div class="grid gap-3 p-3 sm:p-4" :class="{ 'lg:grid-cols-2': canReadRegularCarton || canReviewSupplierDeliveries }">
@@ -9143,7 +9297,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                     </template>
                     <button v-if="supplierNoticeFilter === 'promise' || promiseChangeError" type="button" :disabled="promiseChangeLoading || Boolean(promiseAcking)" class="ml-3 text-[11px] font-bold text-amber-800 underline disabled:opacity-40" @click="loadPromiseChanges()">重新读取提醒</button>
                   </div>
-                  <CartonSupplierChangeTasks v-show="supplierNoticeFilter !== 'promise'" :key="supplierChangeContext" ref="supplierChangeTasksRef" v-model:show-closed="supplierChangeShowClosed" internal read-only embedded :factory-id="selectedFactoryId" :viewer-key="supplierChangeContext" :task-filter="supplierTaskFilter" @pending-state="supplierChangePendingHandler" />
+                  <CartonSupplierChangeTasks v-if="dashboardAuxReady" v-show="supplierNoticeFilter !== 'promise'" :key="supplierChangeContext" ref="supplierChangeTasksRef" v-model:show-closed="supplierChangeShowClosed" internal read-only embedded :factory-id="selectedFactoryId" :viewer-key="supplierChangeContext" :task-filter="supplierTaskFilter" @pending-state="supplierChangePendingHandler" />
                 </div>
               </section>
               <div v-if="canReviewSupplierDeliveries" aria-label="供应商送货待核实" class="min-w-0" :class="{ 'mt-3 border-t border-teal-100 pt-3': canReadRegularCarton }">
@@ -9152,7 +9306,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   <RouterLink :to="{ path: '/modules/pmc-warehouse/carton-procurement', query: { factory: selectedFactoryId, tab: 'receipts', receipt_page: 'supplier' } }" class="text-[11px] font-bold text-teal-800 hover:underline">查看全部</RouterLink>
                 </div>
                 <p v-if="supplierReminderError" role="alert" class="mt-3 text-xs text-red-700">送货提醒暂未更新：{{ supplierReminderError }} <button type="button" class="font-bold underline" @click="loadSupplierReminders">重试</button></p>
-                <p v-if="supplierReminderLoading && !pendingSupplierReminders.length" class="mt-3 text-xs text-slate-500">正在读取本厂区送货提醒…</p>
+                <p v-if="(!dashboardAuxReady || supplierReminderLoading) && !pendingSupplierReminders.length" class="mt-3 text-xs text-slate-500">正在读取本厂区送货提醒…</p>
                 <p v-else-if="!supplierReminderError && !pendingSupplierReminders.length" class="mt-3 text-xs text-slate-500">本厂区当前没有待核实的供应商送货单。</p>
                 <div v-if="pendingSupplierReminders.length" class="mt-2 divide-y divide-teal-100">
                   <div v-for="shipment in pendingSupplierReminders.slice(0, 3)" :key="shipment.id" class="flex flex-wrap items-center justify-between gap-2 py-2">
@@ -9266,6 +9420,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <label v-if="!specialOnlyAccess" class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">客户</span><select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
           <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">订单状态</span><select v-model="orderStatusFilter" aria-label="订单状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option v-for="option in orderStatusOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
           <template #more>
+            <label class="flex items-center gap-2 text-xs text-slate-600"><input v-model="scheduleDifferenceOnly" type="checkbox" aria-label="仅看与排期有差异" class="size-4 accent-teal-700">仅看与排期有差异</label>
             <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">供应商接单</span><select v-model="collaborationFilter" aria-label="供应商接单状态筛选" class="h-9 rounded-lg border bg-white px-3 text-[11px]"><option v-for="option in collaborationOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
             <div class="carton-filter-field space-y-1"><span class="block text-[10px] font-bold text-slate-500">下单日期</span><DateRangeFilter v-model="orderDateRange" label="订单下单日期筛选" /></div>
             <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">排序</span><select v-model="orderSort" aria-label="订单排序" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold outline-none focus:border-teal-500"><option value="DUE_ASC">交期由近到远</option><option value="DUE_DESC">交期由远到近</option><option value="ORDER_DESC">下单日期最新</option></select></label>
@@ -9279,6 +9434,9 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </template>
         </CartonFilterBar>
 
+        <p v-if="retryScheduleLabels" role="status" class="px-4 py-2 text-xs text-slate-600">
+          排期差异标签暂未载入。<button type="button" class="font-semibold text-teal-800 underline" @click="retryScheduleLabels?.()">重试标签</button>
+        </p>
         <div aria-label="订单批量操作栏" class="min-h-[3.25rem] border-b border-slate-200 bg-white px-4 py-2">
           <div v-if="unifiedSelectionCount" role="group" aria-label="所选订单批量操作" class="flex flex-wrap items-center gap-3 xl:flex-nowrap">
             <CartonSelectionSummary class="min-w-0 flex-1" :rows="selectedUnifiedSummary" :visible-ids="visibleUnifiedIds" unit="张" @clear="clearUnifiedSelection" @remove="removeUnifiedSelection" />
@@ -9518,7 +9676,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <button type="button" class="carton-workspace-button" aria-controls="carton-schedule-rules" :aria-expanded="scheduleRulesOpen" @click="scheduleRulesOpen = !scheduleRulesOpen">规则说明</button>
           </header>
           <div v-show="scheduleRulesOpen" id="carton-schedule-rules" class="mx-4 mb-3 space-y-1 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600">
-            <p>最迟下单日已到或 3 天内到期、已建单待确认、退单变更、数量差异等事项列入「当前需处理」。已下单或已完单且只有交期差异的排期可在「已下单 / 历史」查看。上方数量按当前筛选统计。</p>
+            <p>下单时已确认的差异归入历史。下单后业务改量、改期或退单会重新提醒，仓库核对最新排期后归回历史。三组互斥，合计为全部排期。</p><p>未下单取验货期和客户走货期中最早的有效日期倒推。验货待定时使用有效走货期，两项均无有效日期时才提示核实日期。</p>
             <p>首次导入作为基准；以后按同一客户的上次有效排期识别新加单、退单和已送货。未出现在新文件里的订单不自动判退单。</p>
             <p>人工“已下单”标记跨批次保留；退单仍需人工核实采购单</p>
             <p aria-label="排期箱唛提示">{{ scheduleMarks.data.value?.source_policy === 'ASSET_V1' ? '按有效订单或排期关联显示有资料、待确认及已确认；资料状态不限制下单。' : '箱唛按合同号关联，仅提示分类为“已确认可用”的资料；没有已确认箱唛也可下单。' }}</p>
@@ -9554,6 +9712,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <p v-else-if="scheduleDateFrom || scheduleDateTo" class="mx-4 mt-2 text-[11px] text-slate-500">日期范围包含起止当天；日期未填或原文待确认的记录不计入该范围。</p>
           <p v-if="activeWeeklyBatch && !activeWeeklyBatch.parse_summary.schedule_customer" class="mx-4 mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">此旧批次尚未绑定基础客户。请在上方选择客户并重新导入；旧标记保留在原批次，新批次的已下单状态需重新确认。</p>
           <p v-else-if="activeWeeklyBatch" class="mx-4 mt-3 text-[11px] text-slate-500">当前批次客户：{{ activeWeeklyBatch.parse_summary.schedule_customer?.customer_name }} · 排期版本 {{ activeWeeklyBatch.parse_summary.schedule_coverage?.as_of_date || '未声明' }} · 导入时间 {{ activeWeeklyBatch.created_at.replace('T', ' ').slice(0, 16) }}</p>
+          <p v-if="activeWeeklyBatch && scheduleCustomer === '全部客户'" class="mx-4 mt-1 text-[11px] text-slate-500">默认展示本厂最近一次导入的单个客户批次。查看其他客户，请在上方选择具体客户或前往核对历史。</p>
           <p v-if="scheduleMarks.error.value" role="alert" class="mx-4 my-2 text-xs text-red-700">箱唛状态读取失败：{{ scheduleMarks.error.value }}；不影响下单，可刷新重试。</p>
           <div class="flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3" aria-label="排期多选下单标记">
             <div class="flex flex-wrap items-center gap-3 text-xs" aria-label="排期所选范围">
@@ -9609,14 +9768,15 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   <td data-label="排期区 变化" class="px-4 py-3 text-[11px]"><div class="font-bold" :class="row.scheduleSection === 'CANCELLED' ? 'text-red-700' : row.scheduleSection === 'SHIPPED' ? 'text-blue-700' : 'text-teal-700'">{{ scheduleSectionLabel(row.scheduleSection) }}</div><div v-if="row.scheduleChange !== 'NEW' || scheduleShowsNewOrder(row)" class="mt-1" :class="row.scheduleChange === 'CANCELLED_AFTER_ORDER' ? 'font-bold text-red-700' : row.scheduleChange === 'NEW' ? 'font-bold text-amber-700' : 'text-slate-500'">{{ scheduleChangeLabel(row.scheduleChange) }}</div></td>
                   <td data-label="数量" class="px-4 py-3 text-right font-semibold tabular-nums">{{ row.quantityMissing ? '待确认' : formatNumber(row.quantity) }}</td>
                   <td data-label="装箱" class="px-4 py-3">{{ row.cartonRule }}</td>
-                  <td data-label="验货期 客户走货期" class="px-4 py-3"><div class="font-semibold">{{ row.inspectionWindow || '验货期未填' }}</div><div v-if="row.customerDueDate" class="text-[10px] text-slate-500">走货 {{ row.customerDueDate }}</div><div v-if="row.dateReviewRequired" class="text-[10px] text-amber-800">日期原文待确认</div></td>
+                  <td data-label="验货期 客户走货期" class="px-4 py-3"><div class="font-semibold">{{ row.inspectionWindow || '验货期未填' }}</div><div v-if="row.customerDueDate" class="text-[10px] text-slate-500">走货 {{ row.customerDueDate }}</div><div v-if="scheduleAssessment(row).reminder?.state === 'DATE_REVIEW'" class="text-[10px] text-amber-800">日期原文待确认</div></td>
                   <td data-label="核对结果" class="px-4 py-3">
                     <span class="inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset" :class="toneClass(scheduleAssessment(row).tone)"
                       :title="[scheduleAssessment(row).reminderTitle, scheduleAssessment(row).suggestion].filter(Boolean).join('；')">{{ scheduleAssessment(row).displayResult }}</span>
                   </td>
                   <td data-label="关联订单 下单状态" class="px-4 py-3 text-[11px]"><div class="font-mono">{{ scheduleLinkedOrderLabel(row) }}</div><div class="mt-1 font-semibold" :class="scheduleProcurementLabel(row) === '需要下单' ? 'text-amber-800' : 'text-teal-800'">{{ scheduleProcurementLabel(row) }}</div></td>
                   <td data-label="人工已下单" class="px-4 py-3">
-                    <span v-if="scheduleHasFormalOrder(scheduleSourceRow(row))" class="text-[10px] text-slate-400">—</span>
+                    <button v-if="scheduleAssessment(row).reminder?.state === 'CHANGE_REVIEW' && (scheduleHasFormalOrder(scheduleSourceRow(row)) || row.scheduleSection === 'CANCELLED')" type="button" class="carton-workspace-button" :disabled="!canUndoScheduleImport || !!scheduleMarkBusy" @click="reviewPlacedChange(row)">确认已核对</button>
+                    <span v-else-if="scheduleHasFormalOrder(scheduleSourceRow(row))" class="text-[10px] text-slate-400">—</span>
                     <button v-else-if="row.scheduleSection === 'PENDING' && row.scheduleIdentity && ['正单', '正式PO', '加单', '改单'].includes(row.orderType || '')" type="button" :disabled="!canMarkScheduleRow(row, selectedWeeklyBatchId, scheduleMarkNeedsReview(row) || !scheduleIsMarked(row)) || Boolean(scheduleMarkBusy)" :aria-label="`${scheduleMarkNeedsReview(row) ? '重新确认已下单' : scheduleIsMarked(row) ? '取消已下单标记' : '标记已下单'} ${row.reference} ${row.itemNo}`" class="whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[10px] font-bold disabled:opacity-40" :class="scheduleMarkNeedsReview(row) ? 'border-amber-300 bg-amber-50 text-amber-800' : scheduleIsMarked(row) ? 'border-teal-300 bg-teal-50 text-teal-800' : 'border-slate-200 bg-white text-slate-600'" @click="toggleScheduleMark(row)">{{ scheduleMarkNeedsReview(row) ? '待复核 · 重新确认' : scheduleIsMarked(row) ? '✓ 已下单' : '标记已下单' }}</button>
                     <span v-else class="text-[10px] text-slate-400">{{ scheduleIsMarked(row) ? '✓ 已下单' : '—' }}</span>
                   </td>
@@ -9673,13 +9833,14 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             </div>
             <div class="mt-3 flex flex-wrap items-end gap-3 text-xs">
               <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">类型</span><select v-model="historyType" aria-label="核对历史类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="option in historyTypeOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
-              <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">客户</span><select v-model="historyCustomer" aria-label="核对历史客户" class="h-9 min-w-32 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
+              <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">客户</span><select v-model="historyCustomer" aria-label="核对历史客户" class="h-9 min-w-32 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="customer in historyCustomerOptions" :key="customer.code" :value="customer.code">{{ customer.label }}</option></select></label>
               <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">状态</span><select v-model="historyStatus" aria-label="核对历史状态" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="option in historyStatusOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
               <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">开始日期</span><input v-model="historyDateFrom" aria-label="核对历史开始日期" type="date" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
               <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">结束日期</span><input v-model="historyDateTo" aria-label="核对历史结束日期" type="date" :min="historyDateFrom || undefined" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
             </div>
             <p v-if="historyDateInvalid" role="alert" class="mt-2 text-xs text-red-700">结束日期不能早于开始日期。</p>
           </article>
+          <p v-if="historyCustomerOptionsError" role="status" class="px-4 text-xs text-amber-800">历史客户列表暂时无法加载。<button type="button" class="ml-2 underline" @click="refreshHistoryCustomerOptions">重试客户列表</button></p>
           <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" aria-label="核对历史批次">
             <div v-if="historyItems.length" class="divide-y divide-slate-100">
               <div v-for="batch in historyItems" :key="batch.id" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -10238,7 +10399,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 <td data-label="本次出库 *" class="px-3 py-3">
                   <div class="flex items-center gap-2">
                     <input v-model="inventoryBulkQuantities[row.id]" :aria-label="`本次出库数量 ${row.id}`" type="number" inputmode="decimal" step="0.0001" min="0.0001" :max="row.balance" :disabled="inventoryOperationBusy" required class="h-10 w-28 min-w-0 rounded-lg border border-teal-200 bg-white px-3 text-right font-semibold outline-none focus:border-teal-500">
-                    <button v-if="mobileIssueEditor" type="button" :disabled="inventoryOperationBusy" class="min-h-11 shrink-0 rounded-lg border px-2 text-xs font-semibold text-teal-800" @click="inventoryBulkQuantities[row.id] = String(row.balance)">全发</button>
+                    <button type="button" :disabled="inventoryOperationBusy" class="min-h-11 shrink-0 rounded-lg border px-2 text-xs font-semibold text-teal-800" @click="inventoryBulkQuantities[row.id] = String(row.balance)">全发</button>
                   </div>
                   <div v-if="mobileIssueEditor && mobileIssueRequested[row.id]" class="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-700">
                     <span>纸单领料数参考 {{ mobileIssueRequested[row.id] }}，请核对单位</span>
@@ -10253,7 +10414,13 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </div>
           <div class="grid gap-4 sm:grid-cols-3" :class="{ 'order-first': mobileIssueEditor }">
             <label v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5 sm:col-span-3"><span class="block text-xs font-bold text-slate-600">库存记录 *</span><select v-model="inventoryTargetId" aria-label="库存作业记录" class="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 outline-none focus:border-teal-500" @change="selectInventoryTarget(inventoryTargetId)"><option value="">请选择客户、合同、货号和纸品</option><option v-for="row in operableInventoryBalances" :key="row.id" :value="row.id">{{ row.customer }} · {{ row.poNumber || '无合同' }} · {{ customerPoForLine(row.orderLineId || '') ? '客户 PO ' + customerPoForLine(row.orderLineId || '') + ' · ' : '' }}{{ row.itemNo }} · {{ row.packagingType }} {{ row.paperQuality }} · {{ row.location || '待核仓位' }} · 结存 {{ row.balance }}</option></select></label>
-            <label v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5"><span class="block text-xs font-bold text-slate-600">出库数量 *</span><input v-model.number="inventoryOperationQuantity" aria-label="库存作业数量" type="number" step="0.0001" min="0.0001" placeholder="大于 0" class="h-10 w-full rounded-lg border border-slate-200 px-3 text-right font-semibold outline-none focus:border-teal-500"></label>
+            <div v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5">
+              <label for="carton-outbound-quantity" class="block text-xs font-bold text-slate-600">出库数量 *</label>
+              <div class="flex items-center gap-2">
+                <input id="carton-outbound-quantity" v-model.number="inventoryOperationQuantity" aria-label="库存作业数量" type="number" inputmode="decimal" step="0.0001" min="0.0001" :max="selectedInventoryBalance?.balance" :disabled="inventoryOperationBusy" placeholder="大于 0" class="h-10 w-full min-w-0 rounded-lg border border-slate-200 px-3 text-right font-semibold outline-none focus:border-teal-500">
+                <button type="button" :disabled="inventoryOperationBusy || !selectedInventoryBalance" class="h-10 shrink-0 rounded-lg border px-2 text-xs font-semibold text-teal-800" @click="selectedInventoryBalance && (inventoryOperationQuantity = selectedInventoryBalance.balance)">全发</button>
+              </div>
+            </div>
             <label class="min-w-0 space-y-1.5"><span class="block text-xs font-bold text-slate-600">来源单据号 *</span><input v-model="inventoryOperationDocumentNo" aria-label="库存作业单据号" placeholder="例如 OUT-260811-001" class="h-10 w-full rounded-lg border border-slate-200 px-3 font-mono outline-none focus:border-teal-500"></label>
             <label v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5"><span class="block text-xs font-bold text-slate-600">仓位</span><input :value="selectedInventoryBalance?.location" aria-label="库存作业仓位" readonly class="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3"></label>
           </div>

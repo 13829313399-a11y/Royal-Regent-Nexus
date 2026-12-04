@@ -14,6 +14,20 @@ def batches(rows):
         yield rows[start:start + BATCH_SIZE]
 
 
+def latest_ordinary_issues(db, factory, order_ids):
+    from app.services.carton_procurement import _purchase_order_snapshot
+
+    latest = {}
+    for ids in batches(order_ids):
+        query = select(CartonPurchaseOrderIssue).where(
+            CartonPurchaseOrderIssue.factory_id == factory, CartonPurchaseOrderIssue.order_id.in_(ids)
+        ).order_by(CartonPurchaseOrderIssue.issue_sequence.desc())
+        for issue in db.scalars(query):
+            if issue.order_id not in latest and not _purchase_order_snapshot(issue).get("replenishment"):
+                latest[issue.order_id] = issue
+    return latest
+
+
 def order_inputs(db, orders):
     from app.services.carton_procurement import _purchase_order_snapshot
     from app.services.carton_supplier_changes import response_states

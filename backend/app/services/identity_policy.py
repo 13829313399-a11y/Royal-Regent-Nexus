@@ -41,20 +41,20 @@ def is_group_manager(actor):
     return can(actor, "system:user_manage", "*", "*") and can(actor, "system:access_manage", "*", "*")
 
 
-def ensure_reader(db, actor, target_id=None):
+def ensure_reader(db, actor, target_id=None, *, readable=None, identity=None, source_scopes=None):
     from app.services.auth import can
     from app.services.iam_management_scopes import complete_scopes
-    scopes = readable_scopes(db, actor)
+    scopes = readable_scopes(db, actor) if readable is None else readable
     if not scopes:
         fail("OUTSIDE_MANAGEABLE_SCOPE", "无权限查看人员管理", 403)
     if target_id:
         from app.services.identity_resolver import resolve_identity_at
-        identity = resolve_identity_at(db, target_id)
+        identity = resolve_identity_at(db, target_id) if identity is None else identity
         required = [(a["factory_id"] or a["org_unit_id"], a["department_code"]) for a in identity["assignments"]
                     if a["state"] in {"current", "scheduled"} and a["employment_epoch"] == identity["employment_epoch"]]
         if not required:
             required = [(identity.get("primary_org_unit_id") or identity["primary_factory_id"], identity["primary_department"])]
-        required.extend(additional_source_scopes(db, [target_id]).get(target_id, set()))
+        required.extend(additional_source_scopes(db, [target_id]).get(target_id, set()) if source_scopes is None else source_scopes)
         if any(not can(actor, "system:user_manage", f, d) for f, d in complete_scopes(
                 (f or "*", d or "*") for f, d in required)):
             fail("OUTSIDE_MANAGEABLE_SCOPE", "完整人员资料超出管理范围", 403)
@@ -124,7 +124,7 @@ def readable_scopes(db, actor):
     return scopes
 
 
-def ensure_change_authority(db, actor, subject_id, scopes, roles):
+def ensure_change_authority(db, actor, subject_id, scopes, roles, *, load_delegations=None):
     from app.services.auth import can
     from app.services.iam_management_scopes import complete_scopes
     required = complete_scopes((factory or org, department) for org, factory, department in scopes)
@@ -141,7 +141,8 @@ def ensure_change_authority(db, actor, subject_id, scopes, roles):
         return
     if subject_id == actor.id:
         fail("SELF_ESCALATION", "本人任职与权限变更须由有权管理员办理", 403)
-    delegations = list(db.scalars(select(IamDelegation).where(IamDelegation.user_id == actor.id, IamDelegation.status == "active")))
+    delegations = load_delegations() if load_delegations else list(db.scalars(select(IamDelegation).where(
+        IamDelegation.user_id == actor.id, IamDelegation.status == "active")))
     for org, factory, department in scopes:
         if not can(actor, "system:user_manage", factory or org, department) or not can(actor, "system:access_manage", factory or org, department):
             fail("OUTSIDE_MANAGEABLE_SCOPE", "请提交覆盖来源与目标组织的管理员办理", 403)

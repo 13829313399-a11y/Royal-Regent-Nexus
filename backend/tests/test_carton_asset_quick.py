@@ -188,6 +188,46 @@ def test_schedule_unique_ambiguous_none_reimport_and_counts(monkeypatch):
         assert client.post(BASE+'/'+multi['id']+'/associations',params=F,json=dict(revision=linked['revision'],request_id=uuid4().hex,target=chosen)).status_code==404
 
 
+def test_sales_schedule_references_and_ambiguous_filename(monkeypatch):
+    from test_carton_mark_asset_images import photo_bytes
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        first, second = source_row(contract='56001'), source_row(contract='56002')
+        first[2:4] = ['SO-X1', 'PO-X1']
+        second[2:4] = ['SO-X2', '']
+        schedule(client, [first, second])
+        login_as(client, 'admin')
+        enable(monkeypatch)
+        params = {**F, 'owner_department': 'sales-business', 'target_scope': 'PENDING_SCHEDULE'}
+        choices = ok(client.get(BASE + '/candidates', params=params))['items']
+        by_contract = {row['contract_no']: row for row in choices}
+        assert [(row['customer_po'], row['schedule_po'], row['schedule_so'])
+                for row in (by_contract['56001'], by_contract['56002'])] == [
+                    ('PO-X1', 'PO-X1', 'SO-X1'), ('', '', 'SO-X2')]
+
+        metadata = dict(owner_department='sales-business', target_scope='PENDING_SCHEDULE',
+                        sharing_mode='INTERNAL', request_id=uuid4().hex)
+        asset = ok(client.post(BASE, params=F, data={'metadata': json.dumps(metadata)},
+                               files={'file': ('56001_56002.png', photo_bytes(), 'image/png')}))
+        assert asset['contract_number'] == '' and not asset['targets']
+        assert '多个合同号' in asset['warning']
+        from app.db import SessionLocal
+        from app.models.carton_mark import CartonMarkAsset
+        with SessionLocal() as db:
+            original = db.get(CartonMarkAsset, asset['id'])
+            assert json.loads(original.candidates_json) == ['56001', '56002']
+        target = by_contract['56001']
+        ref = {key: target[key] for key in ('kind', 'id', 'sheet', 'row', 'fingerprint')}
+        bound = ok(client.post(BASE + '/' + asset['id'] + '/associations', params=F, json=dict(
+            request_id=uuid4().hex, revision=asset['revision'], target_scope='PENDING_SCHEDULE', targets=[ref])))
+        assert bound['targets'][0]['customer_po'] == 'PO-X1'
+        schedule(client, [second, first])
+        relocated = ok(client.get(BASE + '/' + asset['id'], params=F))['targets']
+        assert [(row['customer_po'], row['schedule_so']) for row in relocated] == [('PO-X1', 'SO-X1')]
+        assert relocated[0]['id'] != target['id']
+
+
 def test_supplier_own_shared_evidence_and_confirmation(monkeypatch):
     from test_carton_supplier_portal import setup_portal,supplier_login,grant_supplier_permissions
     with make_client(monkeypatch) as client:

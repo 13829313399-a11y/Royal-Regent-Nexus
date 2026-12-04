@@ -95,29 +95,47 @@ def project(rows, sources, orders, files, links=None):
                     for file in selected.values()]
 
 
-def workspace(db, user, factory, batch_id):
-    sources = schedule_sources(db, factory)
-    if batch_id not in sources:
-        raise HTTPException(404, '有效的本厂业务排期不存在')
+def workspace(db, user, factory, batch_id, *, coordinates=None):
+    from app.services.carton_schedule_read import schedule_read
+
+    with schedule_read(db, factory) as scope:
+        batch = scope.batch(batch_id)
+        if not batch or batch.import_type != 'WEEKLY_SCHEDULE' or batch.status == 'REJECTED':
+            raise HTTPException(404, '有效的本厂业务排期不存在')
+        return _workspace(db, user, factory, batch_id, scope, scope.summary(batch), coordinates)
+
+
+def _workspace(db, user, factory, batch_id, scope, summary, coordinates):
     from app.services.carton_customer_assignment import ensure_customer_operation
-    rows = sources[batch_id]
-    permitted, restricted, customer_access = [], [], {}
-    for row in rows:
-        code = row.get('schedule_customer_code')
-        if code not in customer_access:
-            try:
-                if code:
-                    ensure_customer_operation(db, user, factory, code)
-                customer_access[code] = True
-            except HTTPException:
-                customer_access[code] = False
-        if customer_access[code]:
-            permitted.append(row)
-        else:
-            restricted.append(dict(source_sheet=row.get('source_sheet') or '', source_row=row.get('source_row') or 0,
-                                   status='RESTRICTED', asset_ids=[]))
     from app.services import carton_asset_access as ownership
     from app.services.carton_asset_targets import digest
+    asset_library = ownership.enabled()
+    code = (summary.get('schedule_customer') or {}).get('customer_code', '')
+    permitted, restricted, customer_access = [], [], {}
+    batch_rows = []
+    for source in summary.get('rows', []):
+        if not isinstance(source, dict):
+            continue
+        coordinate = (source.get('source_sheet') or '', source.get('source_row') or 0)
+        selected = coordinates is None or coordinate in coordinates
+        if not selected and not asset_library:
+            continue
+        row = {**source, 'schedule_customer_code': source.get('schedule_customer_code') or code}
+        row_code = row.get('schedule_customer_code')
+        if row_code not in customer_access:
+            try:
+                if row_code:
+                    ensure_customer_operation(db, user, factory, row_code)
+                customer_access[row_code] = True
+            except HTTPException:
+                customer_access[row_code] = False
+        if customer_access[row_code]:
+            if selected:
+                permitted.append(row)
+            if asset_library:
+                batch_rows.append(row)
+        elif selected:
+            restricted.append(dict(source_sheet=coordinate[0], source_row=coordinate[1], status='RESTRICTED', asset_ids=[]))
     fingerprints = {(row.get('source_sheet'), row.get('source_row')): digest([factory, batch_id, row])
                     for row in permitted}
     def with_fingerprints(result):
@@ -125,19 +143,31 @@ def workspace(db, user, factory, batch_id):
             item['source_fingerprint'] = fingerprints.get((item['source_sheet'], item['source_row']), '')
         return result
 
-    if ownership.enabled():
-        return with_fingerprints(quick_workspace(db,user,factory,batch_id,permitted,restricted))
+    if asset_library:
+        return with_fingerprints(quick_workspace(db, user, factory, batch_id, permitted, restricted, batch_rows=batch_rows))
+    if not permitted:
+        return with_fingerprints(dict(factory_id=factory, batch_id=batch_id, rows=restricted, assets=[]))
     files = sharing.filter_internal(db, user, assets.list_assets(db, factory))
-    from app.services import carton_procurement as core
-    result, files = project(permitted, [row for rows in sources.values() for row in rows],
-                            assets.available_orders(db, factory), files, core._schedule_order_links(db, factory))
-    material_hints = legacy_material_hints(db, user, factory, batch_id, permitted)
+    contracts = {assets.identity(str(row.get('contract_no') or '')) for row in permitted}
+
+    def ownership_sources():
+        for batch, _ in scope.ordered_entries:
+            if batch.status == 'REJECTED':
+                continue
+            candidate = scope.summary(batch)
+            owner = (candidate.get('schedule_customer') or {}).get('customer_code', '')
+            for row in candidate.get('rows', []):
+                if isinstance(row, dict) and assets.identity(str(row.get('contract_no') or '')) in contracts:
+                    yield {'contract_no': row.get('contract_no'), 'schedule_customer_code': row.get('schedule_customer_code') or owner}
+
+    result, files = project(permitted, ownership_sources(), assets.available_orders(db, factory), files, scope.links)
+    material_hints = legacy_material_hints(db, user, factory, batch_id, permitted, summary=summary)
     for item in result:
         item.update(material_hints.get((item['source_sheet'], item['source_row']), {}))
     return with_fingerprints(dict(factory_id=factory, batch_id=batch_id, rows=result + restricted, assets=files))
 
 
-def legacy_material_hints(db, user, factory, batch_id, rows):
+def legacy_material_hints(db, user, factory, batch_id, rows, *, summary=None):
     """Prefetch exact authority keys; resolve only rows with stored materials.
 
     Absence is cached for this read only. Existing authorities still pass through
@@ -148,10 +178,11 @@ def legacy_material_hints(db, user, factory, batch_id, rows):
     from app.schemas.carton_materials import Target
     if not rows:
         return {}
-    batch = db.get(CartonImportBatch, batch_id)
-    if not batch or batch.factory_id != factory or batch.import_type != 'WEEKLY_SCHEDULE' or batch.status == 'REJECTED':
-        return {}
-    summary = json.loads(batch.parse_summary_json or '{}')
+    if summary is None:
+        batch = db.get(CartonImportBatch, batch_id)
+        if not batch or batch.factory_id != factory or batch.import_type != 'WEEKLY_SCHEDULE' or batch.status == 'REJECTED':
+            return {}
+        summary = json.loads(batch.parse_summary_json or '{}')
     try:
         # Match _resolve_target: the persisted batch customer is authoritative.
         customer = core.get_active_customer(db, factory, (summary.get('schedule_customer') or {}).get('customer_code') or '')
@@ -201,27 +232,47 @@ def legacy_material_hints(db, user, factory, batch_id, rows):
     return hints
 
 
-def quick_workspace(db,user,factory,batch_id,rows,restricted):
+def quick_workspace(db, user, factory, batch_id, rows, restricted, *, batch_rows=None):
     """One old-library projection; never count order-materials originals."""
     from app.models.carton_mark import CartonMarkAsset
     from app.services import carton_asset_access as access,carton_asset_targets as targets,carton_mark_asset_workflow as lifecycle
-    selected={};matches=defaultdict(dict)
-    for asset in db.scalars(select(CartonMarkAsset).where(or_(CartonMarkAsset.factory_id==factory,CartonMarkAsset.owner_department=='supplier'),
-            CartonMarkAsset.is_archived.is_(False),CartonMarkAsset.recognition_source!='materials_folder',
-            CartonMarkAsset.asset_purpose=='MATERIAL',CartonMarkAsset.owner_department.is_not(None))):
-        state=lifecycle.current(db,asset)
-        if state.status not in {'DRAFT','PENDING','READY'} or not access.visible(db,user,asset,view_factory=factory):continue
-        linked=targets.valid(db,asset,factory)
-        for row in rows:
-            row_key=(row.get('source_sheet',''),row.get('source_row',0))
-            value=dict(customer_code=row.get('schedule_customer_code',''),contract_no=row.get('contract_no',''),
-                item_no=row.get('item_no',''),customer_po=effective_po(row))
-            if any((target['kind']=='SCHEDULE' and target['id']==batch_id and target['sheet']==row_key[0] and target['row']==row_key[1])
-                    or (target['kind']=='REGULAR' and target['identity']==targets.identity(value)
-                        and sum(targets.identity(dict(customer_code=r.get('schedule_customer_code',''),contract_no=r.get('contract_no',''),
-                            item_no=r.get('item_no',''),customer_po=effective_po(r)))==target['identity'] for r in rows)==1) for target in linked):
-                matches[row_key][asset.id]=state.status
-                selected[asset.id]=dict(id=asset.id,file_name=asset.file_name,usage_status=state.status)
+    from sqlalchemy.orm import selectinload
+    from app.services.carton_asset_read_inputs import listing_inputs
+    def identity(row):
+        return tuple(targets.identity(dict(customer_code=row.get('schedule_customer_code',''), contract_no=row.get('contract_no',''),
+                                           item_no=row.get('item_no',''), customer_po=effective_po(row))))
+
+    identities = Counter(identity(row) for row in (rows if batch_rows is None else batch_rows))
+    selected, matches = {}, defaultdict(dict)
+    positions, by_identity = set(), defaultdict(list)
+    for row in rows:
+        key = row.get('source_sheet', ''), row.get('source_row', 0)
+        positions.add(key)
+        by_identity[identity(row)].append(key)
+    assets = list(db.scalars(select(CartonMarkAsset).where(
+        or_(CartonMarkAsset.factory_id == factory, CartonMarkAsset.owner_department == 'supplier'),
+        CartonMarkAsset.is_archived.is_(False), CartonMarkAsset.recognition_source != 'materials_folder',
+        CartonMarkAsset.asset_purpose == 'MATERIAL', CartonMarkAsset.owner_department.is_not(None))
+        .options(selectinload(CartonMarkAsset.order_bindings))))
+    with listing_inputs(db, assets, factory):
+        for asset in assets:
+            state = lifecycle.current(db, asset)
+            if state.status not in {'DRAFT', 'PENDING', 'READY'} or not access.visible(db, user, asset, view_factory=factory):
+                continue
+            for target in targets.valid(db, asset, factory):
+                if target['kind'] == 'SCHEDULE' and target['id'] == batch_id:
+                    key = target['sheet'], target['row']
+                    if key not in positions:
+                        continue
+                elif target['kind'] == 'REGULAR':
+                    candidates = by_identity[tuple(target['identity'])]
+                    if len(candidates) != 1 or identities[tuple(target['identity'])] != 1:
+                        continue
+                    key = candidates[0]
+                else:
+                    continue
+                matches[key][asset.id] = state.status
+                selected[asset.id] = dict(id=asset.id, file_name=asset.file_name, usage_status=state.status)
     result=[]
     for row in rows:
         values=matches[(row.get('source_sheet',''),row.get('source_row',0))]

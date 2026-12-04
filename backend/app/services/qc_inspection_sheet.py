@@ -19,7 +19,9 @@ from app.core.config import settings
 from app.core.time import business_date_from_timestamp, business_today
 from app.services import qc_workflow as wf
 from app.services import qc_photo_assets as photo_assets
-from app.services.qc_inspection_results import RESULTS, EDITABLE_RESULTS, ALLOWED_INSPECTION_RESULTS
+from app.services.qc_inspection_results import (
+    RESULTS, EDITABLE_RESULTS, ALLOWED_INSPECTION_RESULTS, is_historical_rejection, workbench_result,
+)
 
 # Shared Excel MIME for summary/report downloads.
 MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -371,6 +373,8 @@ def unpack(conn, row, include_photos=True):
     base=json.loads(row['base'])
     base.pop('_legacyVersion', None)
     base.pop('_legacyGeneration', None)
+    if row['source_key'].startswith('desk:excel:') and not base.get('inspectionMethod'):
+        base['inspectionMethod'] = wf.template_inspection_method(base.get('agency'))
     base.update(improvement=extension['improvement'] if extension else '',submittedAt=extension['submitted_at'] if extension else '')
     base.update(flowVersion=extension['flow_version'] if extension else 0,
         reviewState=extension['review_state'] if extension else '',
@@ -403,9 +407,17 @@ def unpack(conn, row, include_photos=True):
         if not extension or extension[REVIEW_FIELDS[key][0]] is None:
             base[key]=scalar((base.get('sourceRecord') or {}).get(key))
     raw=base.get('sourceResult','')
-    cumulative_result=raw if raw in {'REJ','COND','HOLD'} and not base.get('resultOverride') else row['result']
+    source_rejection = is_historical_rejection(raw)
+    historical = raw in ('COND','HOLD') or source_rejection
+    cumulative_result=raw if historical and not base.get('resultOverride') else row['result']
+    result = row['result']
+    if is_workbench_item(base) or base['reviewState'] == 'pending':
+        # Older mirrors stored mixed-case REJ as blank. A later QC decision always wins.
+        if result == '' and source_rejection and not base.get('resultOverride'):
+            result = raw
+        result = workbench_result(result)
     return {**base, 'id':row['id'], 'sourceKey':row['source_key'], 'cumulativeResult':cumulative_result,
-            'result':row['result'], 'completion':'已完成' if row['result']=='PASS' else '未完成',
+            'result':result, 'completion':'已完成' if result=='PASS' else '未完成',
             'remark':row['remark'], 'revision':row['revision'],
             'updatedAt':row['updated_at'], 'photos':photos}
 
@@ -647,7 +659,8 @@ def sync(factory, rows, copy_photos=True, legacy_generations=None, generation_st
                 if previous['base'] != wf.dump(base) and not stale:
                     conn.execute('UPDATE entries SET base=?,revision=revision+1 WHERE id=?',(wf.dump(base),entry_id))
             else:
-                normalized = result if result in RESULTS else ''
+                initial = result if base.get('legacyReviewState') == 'approved' else workbench_result(result)
+                normalized = initial if initial in RESULTS else ''
                 conn.execute('INSERT INTO entries VALUES(?,?,?,?,?,?,0,0,?)',
                     (entry_id,factory,key,wf.dump(base),normalized,remark or '',wf.now()))
                 conn.execute('INSERT INTO entry_details(entry_id,flow_version) VALUES(?,?)',(entry_id,0 if base.get('legacyReviewState') in {'pending','approved','returned'} else 2))
@@ -778,7 +791,8 @@ def save(factory, entry_id, body, actor, review=False):
             elif name_key in execution_patch and execution_patch[name_key] != old.get(name_key):
                 # Legacy text-only clients must not retain another person's stable ID.
                 execution_patch[id_key]=''
-        if not order_changes and all(body.get(k,before.get(k,''))==before.get(k,'') for k in ('result','remark','improvement','inspectionProblem',*REVIEW_FIELDS)) and all((before.get('inspectionExecution') or {}).get(k)==v for k,v in execution_patch.items()):return before
+        result_changed = body['result'] != before['result']
+        if not result_changed and body['result']==row['result'] and not order_changes and all(body.get(k,before.get(k,''))==before.get(k,'') for k in ('remark','improvement','inspectionProblem',*REVIEW_FIELDS)) and all((before.get('inspectionExecution') or {}).get(k)==v for k,v in execution_patch.items()):return before
         conn.execute("INSERT INTO entry_details(entry_id,improvement,inspection_problem) VALUES(?,?,?) ON CONFLICT(entry_id) DO UPDATE SET improvement=excluded.improvement,inspection_problem=excluded.inspection_problem",
             (entry_id,body.get('improvement',before['improvement']),body.get('inspectionProblem',before.get('inspectionProblem'))))
         for key, (column, _) in REVIEW_FIELDS.items():
@@ -787,12 +801,14 @@ def save(factory, entry_id, body, actor, review=False):
             saved=conn.execute('SELECT review_execution FROM entry_details WHERE entry_id=?',(entry_id,)).fetchone()[0]
             merged={**json.loads(saved or '{}'),**execution_patch}
             conn.execute('UPDATE entry_details SET review_execution=? WHERE entry_id=?',(wf.dump(merged),entry_id))
-        if order_changes or body['result']!=row['result']:
+        if order_changes or result_changed:
             base = {**json.loads(row['base']), **order_changes}
-            if body['result']!=row['result']:
+            if result_changed:
                 base['resultOverride']=True
             conn.execute('UPDATE entries SET base=? WHERE id=?',(wf.dump(base),entry_id))
         conn.execute('UPDATE entries SET result=?,remark=? WHERE id=?',(body['result'],body['remark'],entry_id))
+        if not result_changed:
+            before['result'] = row['result']  # Record a storage-only normalization in the audit.
         return changed(conn,row,'save',actor,before=before,location='审核中心 · 待审核' if review else '验货台',
             request_key=request_key,request_fingerprint=fingerprint,
             extra={key: {'before': before.get(key), 'after': value} for key, value in order_changes.items()})
@@ -981,6 +997,12 @@ def workbench_items(items):
     return [item for item in items if is_workbench_item(item)]
 
 
+def freeze_result(conn, row, item):
+    # A direct submit or confirmation must freeze the displayed value even without a prior save.
+    if row['result'] != item['result']:
+        conn.execute('UPDATE entries SET result=? WHERE id=?', (item['result'], row['id']))
+
+
 def submit(factory, entry_id, body, actor):
     if set(body)!={'revision'}:raise HTTPException(422,'提交字段不正确')
     with store(True) as conn:
@@ -993,8 +1015,9 @@ def submit(factory, entry_id, body, actor):
         previous=conn.execute('SELECT submitted_snapshot FROM entry_details WHERE entry_id=?',(entry_id,)).fetchone()
         previous_snapshot=json.loads(previous[0]) if previous and previous[0] and before['reviewState']=='returned_to_inspection' else None
         stamp=wf.now()
+        freeze_result(conn, row, before)
         conn.execute("INSERT INTO entry_details(entry_id,submitted_at,flow_version,review_state) VALUES(?,?,2,'pending') ON CONFLICT(entry_id) DO UPDATE SET submitted_at=excluded.submitted_at,flow_version=2,review_state='pending'",(entry_id,stamp))
-        item=changed(conn,row,'submit',actor,before=before,extra={'resubmission':before['reviewState']=='returned_to_inspection',**({'previousSubmissionSnapshot':previous_snapshot} if previous_snapshot else {})})
+        item=changed(conn,row,'submit',actor,before={**before, 'result':row['result']},extra={'resubmission':before['reviewState']=='returned_to_inspection',**({'previousSubmissionSnapshot':previous_snapshot} if previous_snapshot else {})})
         item['submittedBy']=actor['name']
         conn.execute("UPDATE changes SET snapshot=? WHERE entry_id=? AND revision=? AND action='submit'",(wf.dump(item),entry_id,item['revision']))
         conn.execute('UPDATE entry_details SET submitted_snapshot=? WHERE entry_id=?',(wf.dump(item),entry_id))
@@ -1055,14 +1078,24 @@ def review_batch(factory, action, body, actor, *, allow_any_date_revoke=True, to
                                    '已过当天反审核期限（仅限验货日期或审核确认当天），请联系本厂 QC 主管处理')
                         raise HTTPException(403, message)
                     conn.execute('INSERT OR IGNORE INTO entry_details(entry_id) VALUES(?)',(row['id'],))
+                    extra = {'reason':reason, 'expectedRevision':wanted['revision']}
                     if action=='confirm':
                         if before['result'] not in ALLOWED_INSPECTION_RESULTS:raise HTTPException(422,'请选择 PASS、FAIL、PENDING 或 LG 后重新审核')
+                        freeze_result(conn, row, before)
+                        previous = conn.execute('SELECT approved_snapshot FROM entry_details WHERE entry_id=?', (row['id'],)).fetchone()[0]
+                        if previous:
+                            snapshot = json.loads(previous)
+                            raw = snapshot.get('result') or snapshot.get('sourceResult')
+                            if is_historical_rejection(raw):
+                                # Legacy confirmations may have no separate confirm event.
+                                extra['previousApprovalSnapshot'] = snapshot
                         conn.execute("UPDATE entry_details SET flow_version=2,review_state='approved',confirmed_at=?,confirmed_by=? WHERE entry_id=?",(wf.now(),actor['name'],row['id']))
                     else:
                         # An explicit revoke adopts the new review flow; never invent a historical confirmation time.
+                        if legacy_revoke:extra['legacyCompleted']=True
                         conn.execute("UPDATE entry_details SET flow_version=2,review_state='pending',approved_snapshot=CASE WHEN approved_snapshot='' THEN ? ELSE approved_snapshot END WHERE entry_id=?",(wf.dump(before),row['id']))
-                    item=changed(conn,row,action,actor,before=before,
-                        location='审核中心 · 待审核' if action=='confirm' else '审核中心 · 已审核',request_key=body['requestKey'],extra={'reason':reason,'expectedRevision':wanted['revision'],**({'legacyCompleted':True} if legacy_revoke else {})})
+                    item=changed(conn,row,action,actor,before={**before, 'result':row['result']},
+                        location='审核中心 · 待审核' if action=='confirm' else '审核中心 · 已审核',request_key=body['requestKey'],extra=extra)
                     if action=='confirm':
                         # Decide once in this confirmation transaction. Never fill the QC input.
                         # Old mirrors can have null order labels; summary indexes use empty text.
