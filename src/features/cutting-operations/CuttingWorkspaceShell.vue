@@ -98,14 +98,16 @@ onBeforeUnmount(() => {
     <a class="cutting-skip" href="#cutting-main">跳到工作区内容</a>
     <header class="cutting-header">
       <CuttingAcceptanceNotice :show-samples="samplesAllowed" :permissions="samplePermissions" />
-      <div class="cutting-header-return">
-        <Button as-child class="cutting-back min-h-11">
-          <RouterLink :to="productionRoute"><ArrowLeft :size="18" aria-hidden="true" />返回生产部</RouterLink>
+      <div class="cutting-header-identity">
+        <Button as-child variant="outline" size="icon-lg" class="cutting-back">
+          <RouterLink :to="productionRoute" aria-label="返回生产部" title="返回生产部">
+            <ArrowLeft class="size-5" aria-hidden="true" />
+          </RouterLink>
         </Button>
-      </div>
-      <div class="cutting-brand">
-        <img :src="logoUrl" alt="华登集团" />
-        <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
+        <div class="cutting-brand">
+          <img :src="logoUrl" alt="华登集团" />
+          <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
+        </div>
       </div>
       <span class="cutting-factory"><Building2 :size="17" aria-hidden="true" />华康 C</span>
       <AccountMenu compact />
