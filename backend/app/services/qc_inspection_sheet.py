@@ -373,6 +373,8 @@ def unpack(conn, row, include_photos=True):
     base=json.loads(row['base'])
     base.pop('_legacyVersion', None)
     base.pop('_legacyGeneration', None)
+    if row['source_key'].startswith('desk:excel:') and not base.get('inspectionMethod'):
+        base['inspectionMethod'] = wf.template_inspection_method(base.get('agency'))
     base.update(improvement=extension['improvement'] if extension else '',submittedAt=extension['submitted_at'] if extension else '')
     base.update(flowVersion=extension['flow_version'] if extension else 0,
         reviewState=extension['review_state'] if extension else '',

@@ -367,6 +367,75 @@ def test_imported_rejection_is_fail_and_source_is_retained(raw_result):
     assert pending['result'] == 'FAIL' and pending['reviewState'] == 'pending'
 
 
+@pytest.mark.parametrize('agency,method', [
+    ('Goliath', 'external'), ('  Acme & Co., Ltd.  ', 'external'), ('3M', 'external'),
+    ('客验', 'external'), ('行验', 'internal'), ('', ''), ('N/A', ''), ('N / A', ''),
+    ('N.A.', ''), ('Not Applicable', ''), ('待定', ''), ('2026', ''),
+])
+def test_imported_agency_is_classified_without_renaming(agency, method):
+    from app.services import qc_inspection_summary as summary
+    raw = excel.schedule_workbook([{**manual_entry()['row'], 'agency': agency}])
+    row, = intake.workbook('huaxing', ACTOR, raw)['rows']
+    assert (row['agency'], row['inspectionMethod']) == (agency, method)
+    assert summary.sheet_inspection_type({**row, 'sourceKey':'desk:excel:test:7'}) == {
+        'external':'客验', 'internal':'行验', '':'待确认'}[method]
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_english_agency_is_external_through_review_summary_and_export(legacy):
+    from app.services import qc_inspection_summary as summary
+    name = 'Goliath'
+    if legacy:
+        book = xlwt.Workbook()
+        sheet = book.add_sheet(intake.LEGACY_SHEET)
+        for col, title in enumerate(intake.LEGACY_HEADERS):
+            sheet.write(2, col, title)
+        for col, value in [(0, '2026-12-04'), (1, '客户'), (4, 'SKU'), (10, name)]:
+            sheet.write(3, col, value)
+        stream = BytesIO()
+        book.save(stream)
+        raw = stream.getvalue()
+    else:
+        raw = excel.schedule_workbook([{**manual_entry()['row'], 'agency': name}])
+    assert confirm(raw)['count'] == 1
+    item, = journal.sync('huaxing', [])['items']
+    assert item['sourceRecord']['agency'] == item['agency'] == name
+    assert item['inspectionMethod'] == 'external'
+    saved = journal.save('huaxing', item['id'], {'revision': item['revision'], 'result': 'PASS', 'remark': ''}, ACTOR)
+    pending = journal.submit('huaxing', item['id'], {'revision': saved['revision']}, ACTOR)
+    assert (pending['agency'], pending['inspectionMethod']) == (name, 'external')
+    response = journal.review_batch('huaxing', 'confirm', {'requestKey': uuid4().hex, 'entries': [
+        {'id': item['id'], 'revision': pending['revision']}]}, ACTOR)
+    approved = response['results'][0]['item']
+    historical_snapshot = {k:v for k,v in approved.items() if k != 'inspectionMethod'}
+    assert summary.review_item(historical_snapshot)['inspectionType'] == '客验'
+    assert historical_snapshot['agency'] == name and 'inspectionMethod' not in historical_snapshot
+    assert load_workbook(BytesIO(excel.schedule_workbook([approved])), read_only=True).active['K7'].value == name
+
+    # A first report read after upgrading must work even before summary reconciliation.
+    from app.services import qc_approved_statistics as stats
+    import json
+    with journal.store(True) as conn:
+        conn.execute('UPDATE entry_details SET approved_snapshot=? WHERE entry_id=?',
+                     (json.dumps(historical_snapshot), item['id']))
+    with summary.store(True) as conn:
+        projection = conn.execute('SELECT payload FROM records WHERE source_key=?', ('entry:'+item['id'],)).fetchone()
+        old = json.loads(projection[0])
+        del old['inspectionMethod']
+        old['inspectionType'] = name
+        conn.execute('UPDATE records SET inspection_type=?,payload=? WHERE source_key=?',
+                     (name, json.dumps(old), 'entry:'+item['id']))
+    report = stats.query('huaxing', {})
+    assert report['totals']['PASS'] == 1 and report['excluded'] == {}
+    for index_type, payload_type in [(name, '客验'), ('客验', name)]:
+        with summary.store(True) as conn:
+            conn.execute('UPDATE records SET inspection_type=?,payload=? WHERE source_key=?',
+                         (index_type, json.dumps({**old, 'inspectionType':payload_type}), 'entry:'+item['id']))
+        assert stats.query('huaxing', {})['excluded'] == {'invalidLineage':1}
+    assert summary.listing('huaxing', {'type':'客验'})['items'][0]['agency'] == name
+    assert stats.query('huaxing', {})['excluded'] == {}
+
+
 def test_legacy_date_bands_and_subtotals_are_not_records(monkeypatch):
     row = ['11月16日-19日', '客户甲', '00012', 'UK', '00021', '玩具', 20, 4, 5, '组装', '客验', '00096', '旧完成状态', '备注']
     band = [date(2026, 11, 20), *([''] * 13)]
