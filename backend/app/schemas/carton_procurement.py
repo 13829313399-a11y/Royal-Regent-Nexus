@@ -1460,12 +1460,15 @@ class CartonImportBatchListOut(BaseModel):
     items: list[CartonImportBatchOut]
 
 
-class CartonScheduleOrderMarkRequest(BaseModel):
-    reason: str = Field(default="", max_length=500)
+class CartonScheduleChangeReviewRequest(BaseModel):
     factory_id: str = Field(min_length=1, max_length=64)
     batch_id: str = Field(min_length=1, max_length=96)
     source_sheet: str = Field(min_length=1, max_length=128)
     source_row: int = Field(ge=1)
+
+
+class CartonScheduleOrderMarkRequest(CartonScheduleChangeReviewRequest):
+    reason: str = Field(default="", max_length=500)
     marked: bool
 
 

@@ -583,6 +583,7 @@ export interface CartonScheduleDemandSnapshot {
   customer_due_date: string
 }
 export interface CartonScheduleOrderMark {
+  decision?: { batch_id: string; order_id: string; changes: string[]; confirmed: boolean }
   marked: boolean
   actor: string
   updated_at: string
@@ -591,10 +592,12 @@ export interface CartonScheduleOrderMark {
   matching_order_ids?: string[]
   ambiguous_order_ids?: string[]
   demand_snapshot?: CartonScheduleDemandSnapshot | null
+  effective_snapshot?: CartonScheduleDemandSnapshot | null
   review_required?: boolean
 }
 
 export interface CartonImportPreviewRow {
+  schedule_batch_id?: string
   can_operate_source?: boolean
   missing_review?: { id: string; status: string; can_operate_source: boolean; reason: string }
   dimension_unit?: string
@@ -804,6 +807,14 @@ export const cartonProcurementApi = {
     const response = await http.post<{ key: string }>('/carton-procurement/promise-notices/ack',
       { factory_id: factoryId, key })
     return response.data
+  },
+  async reviewScheduleChange(factory_id: string, batch_id: string, source_sheet: string, source_row: number) {
+    await http.post('/carton-procurement/schedule-change-review', { factory_id, batch_id, source_sheet, source_row })
+  },
+  async scheduleEvidence(factoryId: string, batchId?: string) {
+    return (await http.get<{ orders: CartonScheduleOrder[]; marks: Record<string, CartonScheduleOrderMark>; batch?: CartonImportBatchResponse }>(
+      '/carton-procurement/schedule-evidence', { params: { factory_id: factoryId, batch_id: batchId } },
+    )).data
   },
   async scheduleOrders(factoryId: string) {
     const items: CartonScheduleOrder[] = []
@@ -1305,6 +1316,9 @@ export const cartonProcurementApi = {
       params: { factory_id: factoryId, import_type: importType, limit: 50 },
     })
     return response.data.items
+  },
+  async importCustomerOptions(factoryId: string) {
+    return (await http.get<{ code: string; label: string }[]>('/carton-procurement/import-customers', { params: { factory_id: factoryId } })).data
   },
   async listImportsPage(
     factoryId: string,

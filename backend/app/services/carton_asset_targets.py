@@ -26,11 +26,13 @@ def schedules(db,factory,*,warehouse=False,contract_key=""):
     from app.services.carton_schedule_tracking import mark_for_row
     from app.services.carton_schedule_coverage import batches
     entries = batches(db, factory)
-    scope = db.info.get("carton_asset_listing")
-    if scope is not None:
+    listing = db.info.get("carton_asset_listing")
+    if listing is not None:
         for entry in entries:
             batch = entry["batch"]
-            scope["target_rows"][CartonImportBatch, factory, batch.id] = batch
+            listing["target_rows"][CartonImportBatch, factory, batch.id] = batch
+    from app.services.carton_schedule_read import current_read
+    scope = current_read(db, factory)
     state=core.schedule_order_state(db,factory)
     purchase_identities = {material_identity(dict(customer_code=order.customer_code, contract_no=order.contract_no,
         item_no=order.item_no, customer_po=order.customer_po)) for order in assets.available_orders(db, factory)
@@ -40,7 +42,7 @@ def schedules(db,factory,*,warehouse=False,contract_key=""):
     for entry in entries:
         batch=entry['batch']
         if batch.status=='REJECTED':continue
-        summary=core.import_batch_out(batch).parse_summary
+        summary=scope.projection(batch) if scope else core.import_batch_out(batch).parse_summary
         customer=summary.get('schedule_customer') or {};code=customer.get('customer_code','')
         if not code or assets.identity(code) in seen:continue
         seen.add(assets.identity(code))

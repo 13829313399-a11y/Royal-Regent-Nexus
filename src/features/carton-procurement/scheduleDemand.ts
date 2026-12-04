@@ -1,5 +1,7 @@
 import type { CartonImportPreviewRow, CartonScheduleDemandSnapshot, CartonScheduleOrderMark, CartonScheduleOrder } from '@/api/cartonProcurement'
 
+import { scheduleDates } from '@/lib/cartonScheduleDeadline'
+
 const normalized = (value?: string) => (value || '').normalize('NFKC').trim().toLowerCase()
 export const effectiveSchedulePo = (row: CartonImportPreviewRow) => normalized(row.source_reference) || normalized(row.customer_po)
 // SO identifies the schedule; only the source P/O# fills the order's PO field.
@@ -38,14 +40,23 @@ export function scheduleDemandSnapshot(row: CartonImportPreviewRow): CartonSched
     customer_due_date: normalized(row.customer_due_date || row.source_customer_due_date) }
 }
 
+/** An explicit null means the withdrawn confirmation has no verifiable comparison. */
+export function effectiveMarkSnapshot(mark?: Partial<CartonScheduleOrderMark>) {
+  return mark?.effective_snapshot === undefined ? mark?.demand_snapshot : mark.effective_snapshot
+}
+
 export function scheduleMarkChanges(row: CartonImportPreviewRow, mark?: Partial<CartonScheduleOrderMark>): string[] {
+  if (mark?.decision) return !row.schedule_batch_id || row.schedule_batch_id === mark.decision.batch_id ? mark.decision.changes : []
   if (mark?.review_required) return ['原下单依据待核实']
   if (!(mark?.marked ?? row.manual_ordered)) return []
-  const frozen = mark?.demand_snapshot
-  if (!frozen || Object.keys(frozen).length !== 4) return ['原下单依据待核实']
+  const frozen = effectiveMarkSnapshot(mark)
+  if (!frozen || Object.keys(frozen).length !== 4) return []
   const labels: Record<keyof CartonScheduleDemandSnapshot, string> = { quantity: '数量', carton_rule: '装箱', inspection_window: '验货日期', customer_due_date: '客户交期' }
   const current = scheduleDemandSnapshot(row)
-  return (Object.keys(labels) as Array<keyof CartonScheduleDemandSnapshot>).filter(key => frozen[key] !== current[key]).map(key => labels[key])
+  const fields: Array<keyof CartonScheduleDemandSnapshot> = ['quantity', 'carton_rule']
+  if (scheduleDates(current.customer_due_date).length &&
+      scheduleDates(current.customer_due_date).join() !== scheduleDates(frozen.customer_due_date).join()) fields.push('customer_due_date')
+  return fields.filter(key => frozen[key] !== current[key]).map(key => labels[key])
 }
 
 export function scheduleMarkState(row: CartonImportPreviewRow, marks: Record<string, Partial<CartonScheduleOrderMark>>) {

@@ -50,17 +50,15 @@ describe('carton schedule staff work views', () => {
     })
   })
 
-  it.each(['CANCELLED', 'CANCELLED_AFTER_ORDER', 'REOPENED'])('retains an ordered %s hand-off in both attention and placed views', schedule_change => {
-    const item = work({ schedule_change, schedule_section: schedule_change === 'REOPENED' ? 'PENDING' : 'CANCELLED' },
-      '2026-10-04', 'ORDERED', 'PENDING_SUPPLIER')
-    expect(item).toMatchObject({ attention: true, future: false, ordered: true })
-    expect(scheduleWorkViewMatches(item, 'ATTENTION')).toBe(true)
+  it.each(['CANCELLED', 'CANCELLED_AFTER_ORDER', 'REOPENED'])('requires post-placement evidence for %s', schedule_change => {
+    const item = work({ schedule_change, schedule_section: 'CANCELLED' }, '2026-10-04', 'ORDERED', 'PENDING_SUPPLIER')
+    expect(scheduleWorkViewMatches(item, 'ATTENTION')).toBe(false)
     expect(scheduleWorkViewMatches(item, 'ORDERED')).toBe(true)
   })
 
-  it.each(['QUANTITY_MISMATCH', 'AMBIGUOUS'] as const)('keeps ordered %s evidence in the queue', match_status => {
+  it.each(['QUANTITY_MISMATCH', 'AMBIGUOUS'] as const)('keeps an established placement with old %s evidence in history', match_status => {
     expect(work({ match_status }, '2026-10-04', 'ORDERED', 'PENDING_SUPPLIER'))
-      .toMatchObject({ attention: true, future: false, ordered: true })
+      .toMatchObject({ attention: false, future: false, ordered: true })
   })
 
   it.each([
@@ -72,25 +70,14 @@ describe('carton schedule staff work views', () => {
     expect(scheduleWorkViewMatches(item, 'ORDERED')).toBe(true)
   })
 
-  it('keeps a pending warehouse split visible when its order has a date mismatch', () => {
-    const mismatch = { ...source, match_status: 'DATE_MISMATCH' as const }
-    const reminder = scheduleOrderReminder(mismatch, { ...options, orderStatus: 'PENDING_SUPPLIER', orderCount: 1 })
-    const item = scheduleWorkItem(row, { category: 'ORDERED', reminder, result: '交期差异', source: mismatch, pendingSplit: true })
-    expect(item).toMatchObject({ attention: true, ordered: true, future: false, priority: 4, reason: '拆单待仓库确认' })
-    expect(scheduleWorkViewMatches(item, 'ATTENTION')).toBe(true)
-    expect(scheduleWorkViewMatches(item, 'ORDERED')).toBe(true)
-    expect(scheduleWorkItem(row, { category: 'ORDERED', reminder, result: '交期差异', source: mismatch, pendingSplit: false }))
-      .toMatchObject({ attention: false, ordered: true, future: false })
+  it('keeps the unconfirmed split destination exclusively in current work', () => {
+    const item = scheduleWorkItem(row, { category: 'REVIEW', reminder: null, result: '交期差异', source, pendingSplit: true })
+    expect(item).toMatchObject({ attention: true, ordered: false, future: false, reason: '拆单待仓库确认' })
+    expect(scheduleWorkItem(row, { category: 'CREATED', reminder: null, result: '交期差异', source, pendingSplit: true }))
+      .toMatchObject({ attention: true, ordered: false, priority: 4 })
   })
 
-  it.each([
-    { customer_due_date: '', inspection_window: '' },
-    { customer_due_date: '10/20' },
-    { inspection_window: '2026-02-30' },
-    { inspection_window: '9/1-10% 9/14-100%' },
-    { date_review_required: true },
-    { schedule_identity_duplicate: true },
-  ])('shows incomplete/ambiguous evidence for review without inventing a date', changes => {
+  it.each([{ customer_due_date: '', inspection_window: '' }, { schedule_identity_duplicate: true }])('reviews missing dates or ambiguous identity', changes => {
     expect(work(changes, '2026-10-04')).toMatchObject({ attention: true, future: false, deadline: '' })
   })
 
@@ -129,23 +116,29 @@ describe('carton schedule staff work views', () => {
       .toMatchObject({ attention: true, historical: false, priority: 4 })
   })
 
-  it.each(['ORDERED', 'COMPLETED', 'CREATED'] as const)('keeps an existing %s order in an unchanged cancellation source for explicit hand-off', category => {
+  it.each(['ORDERED', 'COMPLETED'] as const)('archives an unchanged cancellation source on a %s order', category => {
     expect(scheduleWorkItem({ ...row, scheduleSection: 'CANCELLED', scheduleChange: 'NOT_TRACKED' },
-      { category, reminder: null, result: '待人工确认', source: { ...source, schedule_section: 'CANCELLED', match_status: 'REVIEW_REQUIRED' } }))
-      .toMatchObject({ attention: true, historical: false, priority: 0, reason: '核实退单' })
+      { category, reminder: null, result: '待人工确认' })).toMatchObject({ attention: false, ordered: true })
+  })
+  it('keeps unplaced changes and drafts for review', () => {
+    expect(scheduleWorkItem({ ...row, scheduleSection: 'CANCELLED', scheduleChange: 'CANCELLED' },
+      { category: 'REVIEW', reminder: null, result: '待人工确认' })).toMatchObject({ attention: true, priority: 4 })
+    expect(scheduleWorkItem(row, { category: 'CREATED', reminder: null, result: '待人工确认' }))
+      .toMatchObject({ attention: true, ordered: false, reason: '待核对并确认锁定' })
   })
 
-  it.each(['CANCELLED', 'CANCELLED_AFTER_ORDER'] as const)('keeps a genuine new %s change even without a current purchase', scheduleChange => {
-    expect(scheduleWorkItem({ ...row, scheduleSection: 'CANCELLED', scheduleChange },
-      { category: 'REVIEW', reminder: null, result: '待人工确认' })).toMatchObject({ attention: true, historical: false, priority: 0 })
-  })
-
-  it('keeps pending split confirmation and created orders ahead of historical archive hints', () => {
-    const shipped = { ...row, scheduleSection: 'SHIPPED' as const, scheduleChange: 'BASELINE', dateReviewRequired: true }
-    expect(scheduleWorkItem(shipped, { category: 'ORDERED', reminder: null, result: '待人工确认', pendingSplit: true }))
-      .toMatchObject({ attention: true, ordered: true, historical: false, reason: '拆单待仓库确认' })
-    expect(scheduleWorkItem(shipped, { category: 'CREATED', reminder: null, result: '待人工确认' }))
-      .toMatchObject({ attention: true, ordered: false, historical: false, reason: '待核对并确认锁定' })
+  it('partitions all 102 distinct 360 fixture source coordinates exactly once', () => {
+    const rows = Array.from({ length: 102 }, (_, index) => {
+      const i = index % 4
+      const decision = i === 0 ? work({ inspection_window: 'TBD', date_review_required: true }, '2026-11-01', 'COMPLETED', 'COMPLETED')
+        : i === 1 ? work({ inspection_window: 'TBD' }, '2026-09-01')
+        : i === 2 ? work({ inspection_window: 'TBD' }, '2026-12-01') : work({ inspection_window: '', customer_due_date: '' })
+      return { source: 'ITEM:' + (index + 4), decision }
+    })
+    const groups = (['ATTENTION', 'FUTURE', 'ORDERED'] as const).map(view => rows.filter(row => scheduleWorkViewMatches(row.decision, view)).map(row => row.source))
+    expect(groups.flat()).toHaveLength(102)
+    expect(new Set(groups.flat())).toEqual(new Set(rows.map(row => row.source)))
+    expect(groups.map(group => group.length)).toEqual([50, 26, 26])
   })
 
   it('prioritizes cancellation, overdue, today, soon and review, then nearest deadline without mutating evidence', () => {
@@ -155,7 +148,8 @@ describe('carton schedule staff work views', () => {
       work({ customer_due_date: '', inspection_window: '' }),
       work({}, '2026-10-09'),
       work(),
-      work({ schedule_section: 'CANCELLED', schedule_change: 'CANCELLED_AFTER_ORDER' }, undefined, 'ORDERED'),
+      scheduleWorkItem({ ...row, scheduleSection: 'CANCELLED' }, { category: 'ORDERED', result: '退单待核对',
+        reminder: scheduleOrderReminder(source, { ...options, markChanges: ['退单'] }) }),
     ]
     expect([...entries].sort(compareScheduleWorkPriority).map(item => [item.priority, item.deadline]))
       .toEqual([[0, ''], [1, '2026-10-08'], [2, '2026-10-08'], [3, '2026-10-09'], [3, '2026-10-10'], [4, '']])

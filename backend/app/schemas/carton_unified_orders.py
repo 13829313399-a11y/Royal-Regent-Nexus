@@ -69,3 +69,9 @@ class BatchAppend(Command):
         if len(keys) != len(set(keys)):
             raise ValueError("不能重复选择同一订单")
         return self
+
+
+class ScheduleLabelSelection(BaseModel):
+    factory_id: str = Field(min_length=1, max_length=64)
+    responsibility_scope: Literal["OWN", "ALL"] = "OWN"
+    order_ids: list[str] = Field(min_length=1, max_length=200)
