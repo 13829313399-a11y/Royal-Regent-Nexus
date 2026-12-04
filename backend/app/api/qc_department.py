@@ -866,8 +866,10 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
         method={'save':service.save,'photos':service.add_photo,'remove-photo':service.remove_photo,'submit':service.submit}[parts[2]]
         if parts[2]=='photos':
             result=await run_in_threadpool(method,factory_id,parts[1],body,actor,include_upload_id=True)
-        else:
+        elif desktop_workbench:
             result=method(factory_id,parts[1],body,actor)
+        else:
+            result=await run_in_threadpool(method,factory_id,parts[1],body,actor)
     else:raise HTTPException(404,'接口不存在')
     return JSONResponse(result,headers=NO_CACHE)
 
