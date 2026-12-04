@@ -59,7 +59,7 @@ from app.schemas.internal_quote import (
     InternalQuoteWholeProductSaveOut,
     InternalQuoteWholeProductSaveRequest,
 )
-from app.services.auth import AuthContext, get_current_user
+from app.services.auth import ALLOWED_FACTORY_IDS, AuthContext, get_current_user
 from app.schemas.internal_quote_alternatives import AlternativeCopyRequest, AlternativeSelectionRequest, AlternativeArchiveRequest, AlternativeSyncRequest
 from app.services.internal_quote_packaging_copy import PackagingCopyRequest, preview_packaging_copy, apply_packaging_copy
 from app.services.internal_quote_sync import sync_options, preview_sync, apply_sync
@@ -117,7 +117,8 @@ from app.services.internal_quote_customers import (
     list_customers,
     update_customer,
 )
-from app.services.internal_quote_templates import XLS_CONTENT_TYPE, XLSX_CONTENT_TYPE, build_internal_quote_import_template
+from app.services.internal_quote_templates import XLS_CONTENT_TYPE, XLSX_CONTENT_TYPE, build_internal_quote_download_template
+from app.services.internal_quote_template_library import build_template_bundle, template_catalog
 from app.services.internal_quote_artifacts import (
     confirm_import_batch,
     create_controlled_export,
@@ -157,6 +158,43 @@ from app.services.internal_quote_output_layout import (
 
 
 router = APIRouter(prefix="/api/internal-quotes", tags=["internal-quotes"])
+
+
+def require_template_read(factory_id: str = Query(min_length=1, max_length=64),
+                          db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    if factory_id not in ALLOWED_FACTORY_IDS:
+        raise HTTPException(status_code=422, detail="请选择有效厂区")
+    ensure_quote_read(db, current_user, factory_id)
+
+
+def template_file_response(content: bytes, name: str, media_type: str) -> Response:
+    return Response(content, media_type=media_type, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{url_quote(name)}",
+        "Cache-Control": "private, no-store",
+    })
+
+
+def import_template_response(import_type: str, *, series_painting: bool) -> Response:
+    try:
+        data, name = build_internal_quote_download_template(import_type, series_painting=series_painting)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return template_file_response(data, name, XLS_CONTENT_TYPE if name.endswith(".xls") else XLSX_CONTENT_TYPE)
+
+
+@router.get("/templates", dependencies=[Depends(require_template_read)])
+def list_downloadable_templates() -> list[dict[str, str]]:
+    return template_catalog()
+
+
+@router.get("/templates/bundle", dependencies=[Depends(require_template_read)])
+def download_template_bundle():
+    return template_file_response(build_template_bundle(), "内部报价模板.zip", "application/zip")
+
+
+@router.get("/templates/{import_type}/download", dependencies=[Depends(require_template_read)])
+def download_department_template(import_type: str):
+    return import_template_response(import_type, series_painting=True)
 
 
 @router.get("/{quote_id}/output-layout")
@@ -893,18 +931,7 @@ def get_internal_quote_import_template(
     current_user: AuthContext = Depends(get_current_user),
 ):
     ensure_quote_read_access(db, current_user, quote_id)
-    try:
-        content, file_name = build_internal_quote_import_template(import_type, series_painting=series_template)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    return Response(
-        content=content,
-        media_type=XLS_CONTENT_TYPE if file_name.lower().endswith(".xls") else XLSX_CONTENT_TYPE,
-        headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{url_quote(file_name)}",
-            "Cache-Control": "private, max-age=300",
-        },
-    )
+    return import_template_response(import_type, series_painting=series_template)
 
 
 @router.post(

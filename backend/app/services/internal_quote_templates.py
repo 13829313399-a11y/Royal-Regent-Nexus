@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
@@ -174,38 +175,56 @@ def _build_molding_sheet(workbook: Workbook) -> None:
     sheet.freeze_panes = "A2"
 
 
-def build_internal_quote_import_template(import_type: str, *, series_painting: bool = False) -> tuple[bytes, str]:
-    label = TEMPLATE_LABELS.get(import_type)
-    if label is None:
+def internal_quote_template_filename(import_type: str, *, series_painting: bool = False) -> str:
+    if import_type not in TEMPLATE_LABELS:
         raise ValueError("不支持的内部报价导入模板类型")
-
-    fixed_file_name = FIXED_TEMPLATE_FILE_NAMES.get(import_type)
+    if import_type == "auxiliary":
+        return "辅助材料外购件报价单.xlsx"
     if series_painting and import_type == "painting":
-        fixed_file_name = "同系列喷油报价单.xlsx"
-    if fixed_file_name is not None:
-        template_path = FIXED_TEMPLATE_DIRECTORY / fixed_file_name
-        try:
-            content = template_path.read_bytes()
-        except OSError as error:
-            raise RuntimeError(
-                f"内部报价固定模板缺失：{fixed_file_name}"
-            ) from error
-        signature = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" if template_path.suffix.lower() == ".xls" else b"PK"
-        if not content.startswith(signature):
-            raise RuntimeError(
-                f"内部报价固定模板格式无效：{fixed_file_name}"
-            )
-        return content, "辅助材料外购件报价单.xlsx" if import_type == "auxiliary" else fixed_file_name
+        return "同系列喷油报价单.xlsx"
+    return FIXED_TEMPLATE_FILE_NAMES.get(import_type) or f"{TEMPLATE_LABELS[import_type]}导入模板-{TEMPLATE_VERSION}.xlsx"
 
+
+def _read_fixed_template(path: Path) -> bytes:
+    try:
+        content = path.read_bytes()
+    except OSError as error:
+        raise RuntimeError(f"内部报价固定模板缺失：{path.name}") from error
+    signature = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" if path.suffix.lower() == ".xls" else b"PK"
+    if not content.startswith(signature):
+        raise RuntimeError(f"内部报价固定模板格式无效：{path.name}")
+    return content
+
+
+def _build_template(import_type: str, series_painting: bool, directory: Path) -> tuple[bytes, str]:
+    file_name = internal_quote_template_filename(import_type, series_painting=series_painting)
+    if import_type in FIXED_TEMPLATE_FILE_NAMES:
+        fixed_file_name = FIXED_TEMPLATE_FILE_NAMES["auxiliary"] if import_type == "auxiliary" else file_name
+        return _read_fixed_template(directory / fixed_file_name), file_name
+    return _generated_template(import_type), file_name
+
+
+def build_internal_quote_import_template(import_type: str, *, series_painting: bool = False) -> tuple[bytes, str]:
+    """Historical import formats include filled reference workbooks."""
+    return _build_template(import_type, series_painting, FIXED_TEMPLATE_DIRECTORY)
+
+
+def build_internal_quote_download_template(import_type: str, *, series_painting: bool = True) -> tuple[bytes, str]:
+    # Never fall back to the populated reference workbook if a published file is missing.
+    return _build_template(import_type, series_painting, FIXED_TEMPLATE_DIRECTORY / "blank")
+
+
+@lru_cache(maxsize=2)
+def _generated_template(import_type: str) -> bytes:
     workbook = Workbook()
     if import_type == "molding":
         _build_molding_sheet(workbook)
     else:
         _build_standard_sheet(workbook, import_type)
-    _add_instructions(workbook, label)
+    _add_instructions(workbook, TEMPLATE_LABELS[import_type])
     workbook.active = 0
 
     output = BytesIO()
     workbook.save(output)
     workbook.close()
-    return output.getvalue(), f"{label}导入模板-{TEMPLATE_VERSION}.xlsx"
+    return output.getvalue()
