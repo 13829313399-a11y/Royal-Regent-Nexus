@@ -1,10 +1,10 @@
 """Read the two workbench templates and append checked rows to the journal."""
-from collections import defaultdict
 from datetime import date, datetime
 from hashlib import sha256
 from io import BytesIO
 import json
 import re
+from struct import unpack_from
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -14,7 +14,9 @@ import xlrd
 
 from app.services import qc_inspection_sheet as journal, qc_photo_assets, qc_workflow as wf
 from app.services.qc_inspection_print import HEADERS as LEGACY_HEADERS
+from app.services.qc_inspection_results import workbench_result
 from app.services.qc_inspection_schedule_excel import ORDER_FIELDS
+from app.services.qc_intake_photos import read_photos
 
 MAX_BYTES = 35 * 1024 * 1024
 MAX_ROWS = 500
@@ -54,7 +56,7 @@ def clean_fields(raw, manual=False):
                 raise HTTPException(422, f'{label}：{error.detail}') from error
     if manual and fields.get('agency') not in wf.METHODS.values():
         raise HTTPException(422, '机构请选择行验或客验')
-    if fields.get('result', '') not in ('', *journal.RESULTS):
+    if workbench_result(fields.get('result', '')) not in ('', *journal.RESULTS):
         raise HTTPException(422, '验货结果不在系统支持范围内')
     if fields.get('photos'):
         raise HTTPException(422, '请把图片嵌入照片列，或导入后在验货台上传')
@@ -106,6 +108,23 @@ def read_xls(content):
         if len(names) != 1:
             raise HTTPException(422, '旧模板须包含「各客验货排期 (2)」工作表')
         sheet = book.sheet_by_name(names[0])
+        # xlrd reads cell values but skips pictures. The legacy sheet has
+        # no photo column; never silently import its records without evidence.
+        pos = book._sh_abs_posn[book.sheet_names().index(names[0])]
+        depth = 0
+        while pos + 4 <= len(book.mem):
+            tag, size = unpack_from('<HH', book.mem, pos)
+            pos += 4
+            if tag in (0x0009, 0x0209, 0x0409, 0x0809):  # BOF, including embedded chart substreams
+                depth += 1
+            if tag == 0x000A:  # worksheet EOF
+                depth -= 1
+                if depth <= 0:
+                    break
+            if tag == 0x007F or (tag == 0x005D and size >= 6 and
+                    book.mem[pos:pos + 6] == b'\x15\x00\x12\x00\x08\x00'):  # IMDATA or picture OBJ
+                raise HTTPException(422, '旧 XLS 排期表含有图片，请使用客户验货排期 XLSX 模板，将照片放在对应行的 Q 列')
+            pos += size
         if sheet.nrows > 5000 or sheet.ncols < len(LEGACY_HEADERS):
             raise ValueError()
         rows = []
@@ -134,40 +153,52 @@ def read_xlsx(content):
                 or len(set(archive.namelist())) != len(members) or any(item.flag_bits & 1 for item in members)
                 or any(name.startswith('xl/vbaProject') for name in archive.namelist())):
             raise ValueError()
-    book = load_workbook(BytesIO(content), keep_links=False)
+    book = load_workbook(BytesIO(content), read_only=True, keep_links=False)
     try:
         if DESK_SHEET not in book:
             raise HTTPException(422, '请使用验货台导出的「客户验货排期」工作表')
         sheet = book[DESK_SHEET]
-        if sheet.max_row > 5000 or sheet.max_column > 100:
+        if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 100:
             raise ValueError()
+        sheet.reset_dimensions()  # Some editors save a smaller range than the actual data.
         rows = []
+        cell_ids = {}
+        error_rows = set()
         for n, cells in enumerate(sheet.iter_rows(max_col=len(DESK_HEADERS)), 1):
+            if n > 5000:
+                raise ValueError()
             values = []
             for i, cell in enumerate(cells):
                 value = cell.value
                 if cell.data_type == 'f' and i == 8 and value == f'=G{n}/H{n}':
                     quantity, pack = cells[6].value, cells[7].value
+                    if all(c.value in (None, '') for j, c in enumerate(cells) if j != i):
+                        values.append(None)
+                        continue
                     if type(quantity) in (int, float) and type(pack) in (int, float) and pack > 0:
                         value = quantity / pack
                         if abs(round(value, 4) - value) < 1e-10:
                             value = round(value, 4)
+                if i == 16 and cell.data_type == 'f' and isinstance(value, str):
+                    ref = re.fullmatch(r'\s*=(?:_xlfn\.)?DISPIMG\(\s*"([^"\r\n]{1,200})"\s*[,;]\s*1\s*\)\s*', value, re.I)
+                    if ref:
+                        cell_ids[n] = ref[1]
+                        values.append(None)
+                        continue
+                if i == 16 and cell.data_type == 'e' and value == '#VALUE!':
+                    error_rows.add(n)  # Excel stores a local in-cell photo as #VALUE! + value metadata.
+                    values.append(None)
+                    continue
+                if i == 16 and cell.data_type in ('e', 'f'):
+                    raise HTTPException(422, f'Q{n} 的单元格图片无法读取，请改为浮动图片后导入')
                 if cell.data_type == 'e' or (cell.data_type == 'f' and type(value) not in (int, float)):
                     raise HTTPException(422, f'第 {n} 行含公式或错误值，请填写实际数值')
                 if i in (2, 4, 11):
                     value = cell_value(value, cell.number_format)
                 values.append(value)
             rows.append(values)
-        photos = defaultdict(list)
-        for image in sheet._images:
-            anchor = getattr(image.anchor, '_from', None)
-            if anchor is None or anchor.col != 16 or anchor.row < 6:
-                raise HTTPException(422, '请将验货照片放在对应记录的照片列内')
-            n = anchor.row + 1
-            if len(photos[n]) >= 50:
-                raise HTTPException(422, f'第 {n} 行最多支持 50 张照片')
-            raw = image._data()
-            photos[n].append((raw, qc_photo_assets.inspect(raw)))
+        with ZipFile(BytesIO(content)) as archive:
+            photos = read_photos(archive, sheet._worksheet_path, cell_ids, error_rows)
         return rows, photos
     finally:
         book.close()
@@ -235,8 +266,10 @@ def parse(content, *, factory=None):
         result.append(row)
     if photos:
         raise HTTPException(422, f'第 {min(photos)} 行的照片没有对应验货记录')
-    if not 1 <= len(result) <= MAX_ROWS:
-        raise HTTPException(422, f'每次请选择含 1 至 {MAX_ROWS} 条验货记录的模板')
+    if not result:
+        raise HTTPException(422, f'没有读到验货记录，请从第 {header + 2} 行填写验货日期、客户和货号，保存后再选择文件')
+    if len(result) > MAX_ROWS:
+        raise HTTPException(422, f'读到 {len(result)} 条验货记录，每次最多导入 {MAX_ROWS} 条，请分批导入')
     return LEGACY_SHEET if legacy else DESK_SHEET, result
 
 
@@ -252,7 +285,8 @@ def workbook(factory, actor, content, confirmed_digest=None):
     name, rows = parse(content, factory=factory)
     if confirmed_digest is None:
         return {'digest': digest + '.' + uuid4().hex, 'sheet': name, 'count': len(rows), 'existing': 0,
-                'rows': [{'line': row['line'], **row['fields'], 'photos': len(row['photos']),
+                'rows': [{'line': row['line'], **row['fields'], 'result': workbench_result(row['fields'].get('result', '')),
+                          'photos': len(row['photos']),
                           'duplicate': False} for row in rows]}
     checksum, _, request_id = confirmed_digest.partition('.')
     if checksum != digest or not re.fullmatch(r'[a-f0-9]{32}', request_id):
@@ -303,7 +337,7 @@ def append(factory, actor, batch, digest, rows):
             base.update(creationDigest=digest, sourceResult=fields.get('result', ''), resultOverride=False)
             stamp = wf.now()
             conn.execute('INSERT INTO entries VALUES(?,?,?,?,?,?,0,0,?)',
-                         (identity, factory, key, wf.dump(base), fields.get('result', ''), fields['remark'], stamp))
+                          (identity, factory, key, wf.dump(base), workbench_result(fields.get('result', '')), fields['remark'], stamp))
             execution = journal.clean_review_execution({k: fields[k] for k in ('sampleQuantity', 'inspector') if k in fields})
             conn.execute('INSERT INTO entry_details(entry_id,flow_version,review_execution) VALUES(?,2,?)',
                          (identity, wf.dump(execution)))

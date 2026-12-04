@@ -303,7 +303,7 @@ td.wb-range::after{content:"";position:absolute;inset:0;pointer-events:none;bord
 td.wb-range-top{--wb-t:2px}td.wb-range-right{--wb-r:2px}td.wb-range-bottom{--wb-b:2px}td.wb-range-left{--wb-l:2px}
 td.wb-copied::after{border-style:dashed}
 td>.cell-editor{cursor:text}
-td.writable.blank:not(.selected){box-shadow:inset 0 0 0 100vmax #c9ead899}
+td.writable.blank:not(.selected,[data-no-blank-fill]){box-shadow:inset 0 0 0 100vmax #c9ead899}
 td.writable:hover{box-shadow:inset 0 0 0 1px #73947e}
 .cell-value{display:contents}
 td>.cell-editor{position:absolute;z-index:1;inset:0;width:100%;height:100%;box-sizing:border-box;resize:none;border:2px solid #287447;outline:0;background:white;color:#17231c;padding:2px 3px;font:inherit;text-align:inherit}
@@ -324,7 +324,7 @@ img{max-width:none}
 .wb-review-table [data-review-pin="1"]{--wb-pin:var(--wb-review-pin-1)}
 .wb-review-table [data-review-pin="2"]{--wb-pin:var(--wb-review-pin-2)}
 .wb-review-table [data-review-pin="3"]{--wb-pin:var(--wb-review-pin-3);box-shadow:1px 0 #a2b5a8}
-.wb-review-table [data-review-active]>td.blank{background:#eff8f2}
+.wb-review-table [data-review-active]>td.blank:not([data-no-blank-fill]){background:#eff8f2}
 .wb-review-table [data-review-active]>td.blank[data-review-pin]{background:#e4f2e8}
 .wb-review-table [data-review-active]>th,.wb-review-table .wb-review-column{color:#205738;background:#d9ecdf}
 .wb-review-table .wb-review-row-button{width:100%;min-height:34px;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
@@ -742,7 +742,9 @@ function drawSheet(index){
 function setText(td,value){
   if(td.wbReviewRender){td.wbReviewRender(value);return;}
   const content=td.querySelector('.cell-value');
-  (content.querySelector('font')||content).textContent=displayValue(cellAt(td),value);
+  const displayed=displayValue(cellAt(td),value);
+  (content.querySelector('font')||content).textContent=displayed;
+  if(td.dataset.fieldLabel)td.setAttribute('aria-label',`${td.dataset.addr} ${td.dataset.fieldLabel}：${displayed||'空白'}`);
   td.classList.toggle('blank', !value.trim());
 }
 function startEdit(td,initial){
