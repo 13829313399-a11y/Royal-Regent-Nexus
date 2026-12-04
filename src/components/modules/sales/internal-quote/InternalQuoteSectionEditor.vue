@@ -373,7 +373,7 @@ const importOptions = computed<ImportOption[]>(() => ({
   ],
   electronic: [{ type: 'electronic', label: '电子报价单', fileName: '电子报价单.xlsx' }],
   molding: [{ type: 'molding', label: '啤机报价单', fileName: '啤机部报价导入模板-2026.07.xlsx' }],
-  painting: [{ type: 'painting', label: '喷油报价单', fileName: '喷油报价单.xlsx' }],
+  painting: [{ type: 'painting', label: '同系列喷油报价单', fileName: '同系列喷油报价单.xlsx' }],
   slush: [{ type: 'slush', label: '搪胶报价单', fileName: '搪胶部报价导入模板-2026.07.xlsx' }],
   sewing: [{ type: 'sewing', label: '车缝报价单', fileName: '车缝报价单.xlsx' }],
   hair: [{ type: 'hair', label: '车发部报价单', fileName: '车发部报价单.xls' }],
@@ -914,8 +914,8 @@ async function downloadImportTemplate(option?: ImportOption) {
   try {
     await quoteStore.downloadImportTemplate(props.quote.id, target.type, target.fileName)
     localMessage.value = target.type === 'hair'
-      ? '车发部原版模板已下载；填写“明细”页的单价和重量，保存后从“上传附件”导入。'
-      : `${target.label}映射模板已下载；请按绿色表头填写黄色区域后，从“上传附件”导入。`
+      ? '车发部空白模板已下载。填写“明细”页的单价和重量，保存后从“上传附件”导入。'
+      : `${target.label}已下载。填写后可从“上传附件”导入。`
   } catch (error) {
     localError.value = errorText(error)
   }

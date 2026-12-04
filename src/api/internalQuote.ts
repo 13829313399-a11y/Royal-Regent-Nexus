@@ -9,6 +9,15 @@ export interface InternalQuoteHttpClient {
   delete<T = unknown>(url: string, config?: unknown): Promise<{ data: T; headers?: Record<string, unknown> }>
 }
 
+export interface ApiInternalQuoteTemplate {
+  import_type: ApiInternalQuoteImportPreview['import_type']
+  department: string
+  department_name: string
+  title: string
+  note: string
+  file_name: string
+}
+
 export interface ApiInternalQuoteSection {
   id: string
   department: string
@@ -977,6 +986,17 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
     async previewPaintingSource(quoteId: string, sourceId: string, revision: number, payload?: Record<string, unknown>, styleRow?: number) {
       return (await client.post<ApiInternalQuoteImportPreview>(`/internal-quotes/${quoteId}/painting-sources/${sourceId}/preview`,
         { revision, draft_payload: payload, style_row: styleRow })).data
+    },
+    async listTemplates(factoryId: string, signal: AbortSignal) {
+      return (await client.get<ApiInternalQuoteTemplate[]>('/internal-quotes/templates', {
+        params: { factory_id: factoryId }, signal,
+      })).data
+    },
+    async downloadLibraryTemplate(factoryId: string, type: ApiInternalQuoteTemplate['import_type'] | 'bundle', signal: AbortSignal) {
+      const path = type === 'bundle' ? 'bundle' : `${type}/download`
+      return (await client.get<Blob>(`/internal-quotes/templates/${path}`, {
+        params: { factory_id: factoryId }, responseType: 'blob', timeout: 60_000, signal,
+      })).data
     },
     async downloadImportTemplate(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type']) {
       const response = await client.get<Blob>(
