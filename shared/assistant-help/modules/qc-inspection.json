@@ -40,6 +40,13 @@
         "completion": "在实际页面核对结果；业务写入需由用户操作"
       },
       {
+        "title": "换 Wi-Fi 后扫码验货",
+        "description": "本机 Mac 使用自动 Wi-Fi 入口时，手机和电脑连上同一可互访的 Wi-Fi 后，在验货台重新点「移动验货」扫描新码。切网前打开的二维码含旧地址，不用修改 IP 或重启系统。",
+        "anchor_id": "qc-inspection.overview",
+        "precondition": "已登录验货台，并有当前厂区的验货填写权限",
+        "completion": "手机打开当前厂区的移动验货页面"
+      },
+      {
         "title": "删除所选验货记录",
         "description": "在电脑验货台（本厂主管、经理也可在待审核列表操作；已审核列表仅限 QC_test）点击或拖选非编辑区、勾选记录或按当前筛选全选，然后点击「删除所选」并核对确认。已审核记录删除后同步撤出验货汇总和日、周、月、年报表；保留后台审计快照，客排期原始订单保持不变，可重新推送已删除的任务。升级前的历史记录也能直接删除；无法核验版本时，QC 记录仍会撤出，历史库原件标记待核对。",
         "anchor_id": "qc-inspection.overview",
@@ -58,7 +65,7 @@
       {
         "path": "backend/app/api/qc_department.py",
         "symbol": "inspection_sheet_request",
-        "sha256": "42a8b8155032f74c11571da316cb3cbd3e5ed1856d6271c93438c1f7912e1957"
+        "sha256": "29c73a5fe461e215db18aff59931fcfd9c26780f5c1d3613f40ee3bf84e6b98a"
       },
       {
         "path": "src/views/QcOperationsCenterView.vue",
@@ -168,7 +175,7 @@
       {
         "path": "backend/app/api/qc_mobile.py",
         "symbol": "def create_pairing",
-        "sha256": "76b30abf19195a2a0297b3276f244d9dc1e9d60b2a9722293c336dd41d79bee5"
+        "sha256": "3924eff4da59e24ce9dadae597df936aa17d61216422b95d3e2180c7cc6f77a4"
       },
       {
         "path": "services/qc-department/mobile-inspection/remote.js",
@@ -206,7 +213,7 @@
         "sha256": "72c4b2e3edf58390a7f4f3a53ac50a74c2b54e72cc92be90755cd4333c9cedc6"
       }
     ],
-    "knowledge_version": "2026-12-01-qc-photo-text-anchor",
+    "knowledge_version": "2026-12-04-qc-mobile-wifi",
     "verified_commit": "1cc2816a",
     "status": "verified"
   }
