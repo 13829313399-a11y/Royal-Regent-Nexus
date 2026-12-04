@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 from fastapi import HTTPException
 from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 import xlrd
 
 from app.services import qc_inspection_sheet as journal, qc_photo_assets, qc_workflow as wf
@@ -127,6 +128,25 @@ def read_xls(content):
         book.release_resources()
 
 
+def photo_row(drawing):
+    start = getattr(drawing, '_from', None)
+    if start is None or start.row < 6:
+        raise HTTPException(422, '请将验货照片放在第 7 行起对应记录的照片列（Q 列）内')
+    photo_col = DESK_FIELDS.index('photos')
+    if start.col == photo_col:
+        return start.row + 1
+    # A floating photo may be anchored to P even though its centre lies in Q.
+    # Use the picture's displayed width (EMU), not the original image's pixels.
+    end = getattr(drawing, 'to', None)
+    if (end is not None and start.col == photo_col - 1
+            and end.col == photo_col and start.row == end.row and drawing.pic is not None):
+        transform = drawing.pic.spPr.xfrm
+        if transform and transform.ext and 0 < transform.ext.cx < 2 * end.colOff:
+            return start.row + 1
+    cell = f'{get_column_letter(start.col + 1)}{start.row + 1}'
+    raise HTTPException(422, f'{cell} 的照片无法归入照片列，请移至对应记录的 Q 列')
+
+
 def read_xlsx(content):
     with ZipFile(BytesIO(content)) as archive:
         members = archive.infolist()
@@ -160,10 +180,7 @@ def read_xlsx(content):
             rows.append(values)
         photos = defaultdict(list)
         for image in sheet._images:
-            anchor = getattr(image.anchor, '_from', None)
-            if anchor is None or anchor.col != 16 or anchor.row < 6:
-                raise HTTPException(422, '请将验货照片放在对应记录的照片列内')
-            n = anchor.row + 1
+            n = photo_row(image.anchor)
             if len(photos[n]) >= 50:
                 raise HTTPException(422, f'第 {n} 行最多支持 50 张照片')
             raw = image._data()
@@ -235,8 +252,10 @@ def parse(content, *, factory=None):
         result.append(row)
     if photos:
         raise HTTPException(422, f'第 {min(photos)} 行的照片没有对应验货记录')
-    if not 1 <= len(result) <= MAX_ROWS:
-        raise HTTPException(422, f'每次请选择含 1 至 {MAX_ROWS} 条验货记录的模板')
+    if not result:
+        raise HTTPException(422, f'没有读到验货记录，请从第 {header + 2} 行填写验货日期、客户和货号，保存后再选择文件')
+    if len(result) > MAX_ROWS:
+        raise HTTPException(422, f'读到 {len(result)} 条验货记录，每次最多导入 {MAX_ROWS} 条，请分批导入')
     return LEGACY_SHEET if legacy else DESK_SHEET, result
 
 

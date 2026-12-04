@@ -5,7 +5,8 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from fastapi import HTTPException
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.drawing.geometry import PositiveSize2D, Transform2D
 from PIL import Image
 import pytest
 
@@ -154,6 +155,68 @@ def test_invalid_excel_row_prevents_entire_batch():
     with pytest.raises(HTTPException, match='第 8 行'):
         intake.workbook('huaxing', ACTOR, corrupt.getvalue())
     assert not journal.database_path().exists()
+
+
+def test_offset_photo_in_p_ending_in_q_is_imported_with_its_row():
+    photos = []
+    for color in ('red', 'green', 'blue'):
+        photo = BytesIO()
+        Image.new('RGB', (24, 30), color).save(photo, format='PNG')
+        photos.append(photo.getvalue())
+    book = load_workbook(BytesIO(excel.schedule_workbook([{**manual_entry()['row'], 'photos': photos}])))
+    sheet = book.active
+    anchor = sheet._images[0].anchor
+    anchor._from.col, anchor._from.colOff = 15, 1368425
+    anchor.to.colOff = 243205
+    anchor.pic.spPr.xfrm = Transform2D(ext=PositiveSize2D(cx=243205, cy=319405))
+    sheet['R506'].number_format = '@'
+    output = BytesIO()
+    book.save(output)
+    book.close()
+    raw = output.getvalue()
+    preview = intake.workbook('huadeng', ACTOR, raw)
+    row, = preview['rows']
+    assert (preview['count'], row['line'], row['photos']) == (1, 7, 3)
+    assert [data for data, _ in intake.parse(raw)[1][0]['photos']] == photos
+    assert intake.workbook('huadeng', ACTOR, raw, preview['digest']) == {'count': 1, 'existing': 0}
+    entry, = journal.sync('huadeng', [])['items']
+    assert len(entry['photos']) == 3
+
+
+@pytest.mark.parametrize('end_col,end_row,end_offset', [(15, 6, 243205), (16, 7, 243205), (16, 6, 0), (16, 6, 1)])
+def test_misplaced_photo_identifies_its_cell(end_col, end_row, end_offset):
+    book = load_workbook(BytesIO(exported_rows()))
+    anchor = book.active._images[0].anchor
+    anchor._from.col = 15
+    anchor.to.col, anchor.to.row, anchor.to.colOff = end_col, end_row, end_offset
+    anchor.pic.spPr.xfrm = Transform2D(ext=PositiveSize2D(cx=243205, cy=319405))
+    output = BytesIO()
+    book.save(output)
+    book.close()
+    with pytest.raises(HTTPException, match='P7.*Q 列'):
+        intake.workbook('huadeng', ACTOR, output.getvalue())
+    assert not journal.database_path().exists()
+
+
+@pytest.mark.parametrize('count', [0, 500, 501])
+def test_record_limit_counts_filled_rows_and_explains_empty_templates(count):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = intake.DESK_SHEET
+    for col, title in enumerate(intake.DESK_HEADERS, 1):
+        sheet.cell(6, col, title)
+    for n in range(count):
+        sheet.append([date(2026, 11, 27), '客户', '', '', str(n)])
+    sheet['R600'].number_format = '@'
+    raw = BytesIO()
+    book.save(raw)
+    book.close()
+    if count == 500:
+        assert intake.workbook('huadeng', ACTOR, raw.getvalue())['count'] == 500
+    else:
+        message = '没有读到验货记录.*第 7 行' if not count else '读到 501 条.*最多导入 500 条'
+        with pytest.raises(HTTPException, match=message):
+            intake.workbook('huadeng', ACTOR, raw.getvalue())
 
 
 def test_legacy_date_bands_and_subtotals_are_not_records(monkeypatch):
