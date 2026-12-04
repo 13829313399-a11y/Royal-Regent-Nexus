@@ -297,6 +297,7 @@ table{border-spacing:0;table-layout:fixed;background:white;color:#181c19;font:13
 td,th{box-sizing:border-box}
 td{position:relative;overflow-wrap:anywhere;cursor:cell;min-width:16px;white-space:pre-wrap}
 td.selected{outline:2px solid #287447;outline-offset:-2px}
+:host(.qc-pan-active) *{cursor:grabbing!important;user-select:none!important}
 td.wb-range{--wb-t:0px;--wb-r:0px;--wb-b:0px;--wb-l:0px}
 td.wb-range::after{content:"";position:absolute;inset:0;pointer-events:none;border:solid #287447;
   border-width:var(--wb-t) var(--wb-r) var(--wb-b) var(--wb-l);box-shadow:inset 0 0 0 100vmax #28744724}
@@ -338,6 +339,13 @@ const history={undo:[],redo:[]};
 let visibleCells=new Map(),composition=null,drag=null,dragFrame=0;
 let sheetCells=[],merged=[],addresses=new Map(),coords=new WeakMap(),lastRow=0,lastCol=0;
 let anchor=null,edge=null,painted=[],copyRange=null,selectionDrag=null,swept=false,focusing=false;
+view.addEventListener('qc-pan-start',()=>{
+  if(!selectionDrag)return;
+  const {previousAnchor,previousEdge}=selectionDrag;
+  selectionDrag=null;swept=true;
+  selectCell(previousAnchor,{focus:true});
+  if(previousEdge&&previousEdge!==previousAnchor)selectCell(previousEdge,{extend:true});
+});
 let internalClipboard=null,pasteTicket=0;
 const mappedCell=td=>td&&book?.cells[sheet+':'+td.dataset.addr];
 const cellAt=td=>{const cell=mappedCell(td);return cell?.special?null:cell;};
@@ -700,8 +708,8 @@ function drawSheet(index){
     const td=e.target.closest('td[data-addr]');
     if(e.button!==0||e.pointerType==='touch'||!td||e.target.closest('.cell-editor,.wb-fill-handle,.wb-photo,.wb-review-action'))return;
     e.preventDefault();commitInput();swept=false;
+    selectionDrag={id:e.pointerId,origin:td,previousAnchor:anchor,previousEdge:edge};
     selectCell(td,{extend:e.shiftKey,focus:true});
-    selectionDrag={id:e.pointerId,origin:td};
   };
   table.onpointermove=e=>{
     if(selectionDrag?.id!==e.pointerId||!(e.buttons&1))return;
@@ -1131,7 +1139,9 @@ dialog.addEventListener('keydown',event=>{
     return;
   }
     if(event.key.length===1&&cellAt(active)&&!cellAt(active).choices&&cellAt(active).type!=='completion'){
-    event.preventDefault();startEdit(active,event.key);
+    event.preventDefault();
+    const td=active,edit=()=>{if(dialog.open&&active===td)startEdit(td,event.key);};
+    if(!window.QcMousePan?.deferSpace(event,edit))edit();
   }
 });
 

@@ -985,8 +985,12 @@
       if(changes.length){typingStep=null;rememberFields(drag.fill.key,changes);}
       return;
     }
-    if(cancel)model[selectionKey()]=drag.before;
-    model.selectedId=model[selectionKey()].size===1?[...model[selectionKey()]][0]:'';
+    if(cancel){
+      model[selectionKey()]=drag.before;
+      model[anchorKey()]=drag.beforeAnchor;
+      model[cursorKey()]=drag.beforeCursor;
+    }
+    model.selectedId=cancel?drag.beforeSelectedId:model[selectionKey()].size===1?[...model[selectionKey()]][0]:'';
     suppressRowClick=true;setTimeout(()=>{suppressRowClick=false;},0);
     updateRowSelection();
   }
@@ -1055,6 +1059,9 @@
   root.addEventListener('pagehide',()=>finishRowDrag(true));
   function bindRowSelection(host){
     if(host._qisDragBound)return;host._qisDragBound=true;
+    host.addEventListener('qc-pan-start',()=>{
+      if(rowDrag?.host===host&&!rowDrag.fill)finishRowDrag(true);
+    });
     const interactive=target=>target.closest('input,select,textarea,button,a,label,[data-column=deleteSelect],[contenteditable=true],[role=button]');
     const allowed=()=>host.id===(model.view==='records'?'recordsTableWrap':'reviewTableWrap')&&(canDeleteInView()||editable()&&(model.view==='records'||model.reviewTab==='pending'))&&!model.loading&&!model.error&&!model.submitBusy&&!model.reviewBusy&&!model.deleteBusy&&!root.document.querySelector('dialog[open]');
     host.addEventListener('pointerdown',event=>{
@@ -1065,6 +1072,7 @@
       const nodes=[...host.querySelectorAll('[data-entry]')].filter(n=>items.has(n.dataset.entry));
       const rows=nodes.map(n=>items.get(n.dataset.entry)),start=nodes.indexOf(node);if(start<0)return;
       const byEntry=new Map(nodes.map(n=>[n.dataset.entry,n]));
+      const beforeAnchor=model[anchorKey()],beforeCursor=model[cursorKey()],beforeSelectedId=model.selectedId;
       let fill=null;
       if(handle){
         const key=handle.dataset.fillName,snapshot=fieldValue(rows[start],key);
@@ -1074,7 +1082,7 @@
         model[anchorKey()]=node.dataset.entry;model[cursorKey()]=node.dataset.entry;
       }
       event.preventDefault();host.focus({preventScroll:true});
-      rowDrag={host,pointer:event.pointerId,start,rows,fill,targets:new Set(),nodes,byId:byEntry,originY:event.clientY,y:event.clientY,before:new Set(model[selectionKey()])};
+      rowDrag={host,pointer:event.pointerId,start,rows,fill,targets:new Set(),nodes,byId:byEntry,originY:event.clientY,y:event.clientY,before:new Set(model[selectionKey()]),beforeAnchor,beforeCursor,beforeSelectedId};
       try{host.setPointerCapture?.(event.pointerId);}catch{/* Window handlers still track the release. */}
       host.classList.add('qis-drag-selecting');updateRowDrag(start);queueRowDragScroll();
     });
@@ -1090,15 +1098,21 @@
       if(event.key==='Escape'&&rowDrag?.fill){event.preventDefault();finishRowDrag(true);return;}
       if(event.key==='Escape'){event.preventDefault();finishRowDrag(true);model[selectionKey()].clear();model.selectedId='';updateRowSelection();return;}
       if(!['ArrowUp','ArrowDown',' '].includes(event.key))return;
-      event.preventDefault();const rows=visibleSelectionRows(host);if(!rows.length)return;
+      event.preventDefault();
+      const apply=()=>moveRowCursor(event.key,event.shiftKey);
+      if(!root.QcMousePan?.deferSpace(event,apply))apply();
+    });
+    function moveRowCursor(key,shift){
+      if(!allowed())return;
+      const rows=visibleSelectionRows(host);if(!rows.length)return;
       let current=rows.findIndex(r=>r.id===model[cursorKey()]);
-      current=event.key===' '?Math.max(0,current):current<0?(event.key==='ArrowDown'?0:rows.length-1):Math.max(0,Math.min(rows.length-1,current+(event.key==='ArrowDown'?1:-1)));
+      current=key===' '?Math.max(0,current):current<0?(key==='ArrowDown'?0:rows.length-1):Math.max(0,Math.min(rows.length-1,current+(key==='ArrowDown'?1:-1)));
       model[cursorKey()]=rows[current].id;
-      const anchor=event.shiftKey?rows.findIndex(r=>r.id===model[anchorKey()]):-1;
+      const anchor=shift?rows.findIndex(r=>r.id===model[anchorKey()]):-1;
       if(anchor<0)model[anchorKey()]=rows[current].id;
       chooseRowRange(rows,anchor<0?current:anchor,current);
       host.querySelector('[data-entry="'+rows[current].id+'"]')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
-    });
+    }
   }
   function deleteSelectedEntries(scope){
     const allowed=scope==='workbench'?canDeleteWorkbench():scope==='pending'?canDeletePending():canDeleteApproved();

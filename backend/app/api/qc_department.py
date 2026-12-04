@@ -51,7 +51,7 @@ STATIC_FILES = {
     "qc-monthly-templates.js", "qc-monthly-templates.css", "qc-issue-reports.js", "qc-issue-reports.css",
     "qc-approved-statistics.js", "qc-approved-statistics.css",
     "qc-inspection-print.js", "qc-inspection-print.css",
-    "index.html", "app.js", "style.css", "mobile.js", "mobile.css",
+    "index.html", "app.js", "style.css", "mobile.js", "mobile.css", "qc-mouse-pan.js",
     "qc-backend.js", "report_export.js", "ai-ocr.js", "nexus-integration.js", "qc-schedule.js", "qc-workflow.js", "qc-workflow.css", "qc-photo-paste.js", "qc-inspection-audit.js", "qc-inspection-sheet.js", "qc-inspection-sheet.css", "qc-inspection-summary.js", "qc-inspection-summary.css",
 }
 WRITE_PERMISSIONS = {
