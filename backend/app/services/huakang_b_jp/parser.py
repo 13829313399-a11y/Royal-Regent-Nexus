@@ -547,8 +547,9 @@ def normalize_note(note):
     # 附加费样板说明（金额已由"运输附加费用USD xxx"携带）
     if re.match(r'(?i)extra shipment surcharge', note):
         return ''
-    # All component要在12/22送到 → 散件12/22送到
-    note = re.sub(r'(?i)all\s+compon\w*\s*(?:要)?在\s*([\d/]+)\s*送到', r'散件\1送到', note)
+    # Keep item-scoped delivery dates, including the recurring "componnet" typo.
+    note = re.sub(r'(?i)\ball\s+(?:components?|componnets?)(?![a-z])\s*(?:要)?(?:在)?\s*'
+                  r'(\d{1,2}/\d{1,2}(?:/\d{4})?)\s*(送到|送达)', r'散件\1\2', note)
     # 8L pkg. / 8L pkg 这种包装说明不进备注（版本列已有）
     note = re.sub(r'(?i)\b\d+L\b\s*pkg\.?\s*', '', note)
     return note.strip(' /,，;；.')
@@ -1069,6 +1070,13 @@ def _parse_headered_table(table, source, warnings, reply_info, ref_date):
     col_sd = find_col(header, ['fty sd'])
     if col_sd is None:
         col_sd = find_col(header, ['factory ship date'])
+    if col_sd is None:
+        vendor_columns = [i for i, value in enumerate(header)
+                          if norm_header(value) in ('vendor sd', 'vendor s d', 'vendor ship date')]
+        if len(vendor_columns) == 1:
+            col_sd = vendor_columns[0]
+        elif len(vendor_columns) > 1:
+            warnings.append(f'【{source}】Vendor SD 列不唯一，未自动选取截数期，请核对')
     if vsk_columns:
         col_sd = vsk_columns['sd']
     col_promised = find_col(header, ['promised crd'])

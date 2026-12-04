@@ -5,6 +5,7 @@ tools/mainland-invoice-offline/
 .gitignore
 .netlify
 .pytest_cache
+.task-work
 .tmp
 .tmp-tests
 .deployment-notice
@@ -25,6 +26,7 @@ backend/.venv
 backend/.pytest_cache
 backend/.pytest-tmp
 backend/data
+backend/private/injection-planning
 services/mainland-invoice/private
 services/mainland-invoice/public
 services/mainland-invoice/dist

@@ -49,6 +49,26 @@ beforeEach(() => { vi.resetAllMocks(); auth.currentUser.id = 'warehouse'; auth.a
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; originalRender.ready = true; vi.restoreAllMocks();vi.unstubAllGlobals() })
 
 describe('material handover workflow', () => {
+  it.each([false, true])('shows public receipt facts and keeps the operation number internal (external=%s)', async (external) => {
+    const row = fixture()
+    row.movements = [
+      { line_id: 'A', quantity: '2', business_date: '2026-11-25', reversed: false, operation_id: 'FB-INTERNAL' },
+      { line_id: 'A', quantity: '1', business_date: '2026-11-25', reversed: true, ...(external ? {} : { operation_id: 'FB-REVERSED' }) },
+    ]
+    api.detail.mockResolvedValue(row)
+    await open(external, external ? '/#key=public-test-key' : '/?factory=huakang-c')
+    await select()
+    const entries = wrapper!.findAll('.receipt-history-entry')
+    expect(entries).toHaveLength(2)
+    if (external) {
+      expect(entries[0]!.findAll('span').map(span => span.text())).toEqual(['2026-11-25', '第 1 行 物料A', '2 码', '已入库'])
+      expect(entries[1]!.text()).toContain('已冲销')
+      expect(wrapper!.text()).not.toContain('FB-INTERNAL')
+    } else {
+      expect(entries[0]!.text()).toContain('FB-INTERNAL')
+      expect(entries[1]!.text()).toContain('FB-REVERSED')
+    }
+  })
   it.each([false, true])('uses the receiving unit for a price without a second unit input (external=%s)', async (external) => {
     const row = fixture(); row.status = 'DRAFT'; row.data.lines[1]!.unit_price = '0'; row.data.lines[1]!.price_unit = '码'
     api.detail.mockResolvedValue(row)

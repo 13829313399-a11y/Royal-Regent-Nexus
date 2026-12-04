@@ -119,11 +119,17 @@ def supplier_access(db, user, factory, permission="carton_supplier:read", *, req
     # service factory. Keep read and operation permissions live on every call.
     if not supplier_permission(user, "carton_supplier:read", factory) or not supplier_permission(user, permission, factory):
         raise HTTPException(403, "账号无权访问此厂区的供应商订单")
+    scope = db.info.get("carton_asset_listing")
+    key = (factory, require_sources)
+    if scope is not None and key in scope["supplier"]:
+        return scope["supplier"][key]
     suppliers = db.scalars(select(CartonSupplier).where(CartonSupplier.factory_id == factory,
         CartonSupplier.supplier_code == "HEYUAN-DONGKANG", CartonSupplier.status == "ACTIVE"))
     supplier = next((item for item in suppliers if not require_sources or _supplier_has_sources(db, item)), None)
     if supplier is None:
         raise HTTPException(403, "账号无权访问此厂区的供应商订单")
+    if scope is not None:
+        scope["supplier"][key] = supplier
     return supplier
 
 
@@ -257,18 +263,12 @@ def _mark_identity(customer_name, po, item, contract_number):
 def _supplier_mark_orders(db, user, factory):
     """Current issued identities; unissued orders still take part in ambiguity checks."""
     from app.services.carton_asset_targets import identity
-    from app.services.carton_supplier_read_inputs import batches
+    from app.services.carton_supplier_read_inputs import latest_ordinary_issues
 
     supplier = supplier_access(db, user, factory)
     projections, eligible = [], {}
     orders = mark_assets.available_orders(db, factory)
-    latest = {}
-    for order_ids in batches([order.id for order in orders]):
-        for issue in db.scalars(select(CartonPurchaseOrderIssue).where(
-                CartonPurchaseOrderIssue.factory_id == factory, CartonPurchaseOrderIssue.order_id.in_(order_ids))
-                .order_by(CartonPurchaseOrderIssue.issue_sequence.desc())):
-            if issue.order_id not in latest and not _purchase_order_snapshot(issue).get("replenishment"):
-                latest[issue.order_id] = issue
+    latest = latest_ordinary_issues(db, factory, [order.id for order in orders])
     for order in orders:
         issue = latest.get(order.id)
         header = _purchase_order_snapshot(issue).get("order", {}) if issue else {}
@@ -292,49 +292,81 @@ def _supplier_mark_orders(db, user, factory):
     return supplier, projections, eligible
 
 
-def _supplier_mark_assets(db, user, factory, *, asset_ids=None, audiences=None):
+def _supplier_special_orders(db, factory, supplier, audiences):
+    from app.models.carton_special_requests import SpecialRequest, SpecialVersion
+    from app.services.carton_supplier_read_inputs import batches
+    identifiers = {link['order_id'] for audience in audiences.values() for link in audience.get('special_orders', [])}
+    visible = {}
+    for part in batches(sorted(identifiers)):
+        deleted = select(SpecialVersion.id).where(SpecialVersion.request_id == SpecialRequest.id, SpecialVersion.action == 'DELETED').exists()
+        for order in db.scalars(select(SpecialRequest).where(SpecialRequest.factory_id == factory,
+                SpecialRequest.supplier_id == supplier.id, SpecialRequest.status.not_in(['SUBMITTED', 'CANCELLED']),
+                SpecialRequest.id.in_(part), ~deleted)):
+            visible[order.id] = order
+    return visible
+
+
+def _mark_library_rows(db, factory, asset_ids):
+    from sqlalchemy.orm import selectinload
+    query = select(CartonMarkAsset).where(CartonMarkAsset.factory_id == factory, CartonMarkAsset.is_archived.is_(False),
+        CartonMarkAsset.recognition_source != 'materials_folder')
+    if asset_ids is not None:
+        query = query.where(CartonMarkAsset.id.in_(asset_ids))
+    return list(db.scalars(query.options(selectinload(CartonMarkAsset.order_bindings))
+        .order_by(CartonMarkAsset.created_at.desc(), CartonMarkAsset.id.desc())))
+
+
+def _supplier_mark_assets(db, user, factory, *, asset_ids=None, audiences=None, orders_input=None, special_orders=None, rows=None):
     """Share source files by contract using issued headers, with factory-wide ambiguity checks."""
-    from app.schemas.carton_mark import CartonMarkAssetWorkflow
-    supplier, projections, eligible = _supplier_mark_orders(db, user, factory)
-    from app.services import carton_mark_sharing as sharing
+    from contextlib import nullcontext
+    from app.services import carton_asset_access as ownership, carton_mark_sharing as sharing
+    from app.services.carton_asset_read_inputs import listing_inputs, asset_inputs
+    supplier, projections, eligible = orders_input or _supplier_mark_orders(db, user, factory)
     audiences = sharing.states(db, factory) if audiences is None else audiences
     current_matches = {row.id for row in projections if row.current_source_matches}
     result = []
-    query = select(CartonMarkAsset).where(CartonMarkAsset.factory_id == factory, CartonMarkAsset.is_archived.is_(False),
-        CartonMarkAsset.recognition_source != 'materials_folder')
-    if asset_ids is not None: query = query.where(CartonMarkAsset.id.in_(asset_ids))
-    for asset in db.scalars(query.order_by(CartonMarkAsset.created_at.desc(), CartonMarkAsset.id.desc())):
-        from app.services import carton_asset_access as ownership
-        if asset.asset_purpose=='EVIDENCE':continue
-        if ownership.managed(asset) and not ownership.visible(db,user,asset,supplier=supplier):continue
-        audience = audiences.get(asset.id, {})
-        if audience.get('sharing_mode') == 'INTERNAL':
-            continue
-        explicitly_shared = audience.get('sharing_mode') == 'SUPPLIER'
-        if explicitly_shared and audience.get('shared_supplier_id') != supplier.id:
-            continue
-        projected = mark_assets.asset_out(asset, projections, CartonMarkAssetWorkflow(), {})
-        orders = [eligible[o.id] for o in projected.orders if o.id in eligible]
-        if asset.owner_department:
-            orders = [order for order in orders if order['id'] in current_matches]
-        from app.models.carton_special_requests import SpecialRequest, SpecialVersion
-        special_visible = any((row := db.get(SpecialRequest, link['order_id'])) and row.factory_id == factory
-            and row.supplier_id == supplier.id and row.status not in {'SUBMITTED', 'CANCELLED'}
-            and not db.scalar(select(SpecialVersion.id).where(SpecialVersion.request_id == row.id, SpecialVersion.action == 'DELETED').limit(1))
-            for link in audience.get('special_orders', []))
-        if explicitly_shared or (projected.binding_status == 'BOUND' and orders) or special_visible:
-            result.append((asset, orders))
+    if rows is None:
+        rows = _mark_library_rows(db, factory, asset_ids)
+    if special_orders is None:
+        special_orders = _supplier_special_orders(db, factory, supplier, audiences)
+    scope = nullcontext() if all(asset_inputs(db, row) is not None for row in rows) else listing_inputs(db, rows, factory)
+    with scope:
+        for asset in rows:
+            if asset.asset_purpose=='EVIDENCE':continue
+            if ownership.managed(asset) and not ownership.visible(db,user,asset,supplier=supplier):continue
+            audience = audiences.get(asset.id, {})
+            if audience.get('sharing_mode') == 'INTERNAL':
+                continue
+            explicitly_shared = audience.get('sharing_mode') == 'SUPPLIER'
+            if explicitly_shared and audience.get('shared_supplier_id') != supplier.id:
+                continue
+            matches = mark_assets.matching_asset_orders(asset, projections)
+            explicit = asset.recognition_source in {"manual_order", "manual_orders"} or bool(asset.bound_order_id)
+            ambiguous = not explicit and len({mark_assets.identity(o.customer_code) for o in matches}) > 1
+            orders = [eligible[o.id] for o in matches if o.id in eligible]
+            if asset.owner_department:
+                orders = [order for order in orders if order['id'] in current_matches]
+            special_visible = any(link['order_id'] in special_orders for link in audience.get('special_orders', []))
+            if explicitly_shared or (not ambiguous and orders) or special_visible:
+                result.append((asset, orders))
     return result
 
 
 def supplier_mark_assets(db, user, factory, *, asset_ids=None):
-    from app.services import carton_mark_asset_workflow as lifecycle
+    from app.services.carton_asset_read_inputs import listing_inputs
+    orders = _supplier_mark_orders(db, user, factory)
+    rows = _mark_library_rows(db, factory, asset_ids)
+    with listing_inputs(db, rows, factory) as scope:
+        audiences = {row.id: record["audience"] for row in rows if (record := scope["assets"][factory, row.id])["audience"]}
+        special_orders = _supplier_special_orders(db, factory, orders[0], audiences)
+        visible = _supplier_mark_assets(db, user, factory, audiences=audiences, orders_input=orders, special_orders=special_orders, rows=rows)
+        workflows = {row.id: scope["assets"][factory, row.id]["workflow"] for row in rows if scope["assets"][factory, row.id]["workflow"]}
+        return _supplier_asset_output(db, user, factory, visible, orders, audiences, special_orders, workflows)
+
+
+def _supplier_asset_output(db, user, factory, visible, orders, audiences, special_orders, workflows):
     from app.schemas.carton_mark import CartonMarkAssetWorkflow
-    visible = _supplier_mark_assets(db, user, factory, asset_ids=asset_ids)
-    workflows = lifecycle.states(db, factory, [asset.id for asset, _ in visible])
-    from app.services import carton_mark_sharing as sharing
-    audiences = sharing.states(db, factory, [asset.id for asset, _ in visible])
-    supplier, _, eligible = _supplier_mark_orders(db, user, factory)
+    supplier, _, eligible = orders
     from app.services.carton_supplier_asset_status import can_classify, legacy_origins
     origins = legacy_origins(db, [asset for asset, _ in visible])
     revisions = dict(db.execute(select(CartonOrder.id, CartonOrder.revision).where(
@@ -343,11 +375,7 @@ def supplier_mark_assets(db, user, factory, *, asset_ids=None):
         state = dict(audiences.get(asset.id, {}))
         state['pending_bindings'] = [x for x in state.get('pending_bindings', [])
             if x['supplier_id'] == supplier.id and x['order_id'] in eligible]
-        from app.models.carton_special_requests import SpecialRequest
-        from app.models.carton_special_requests import SpecialVersion
-        state['special_orders'] = [x for x in state.get('special_orders', []) if (row := db.get(SpecialRequest, x['order_id']))
-            and row.factory_id == factory and row.supplier_id == supplier.id and row.status not in {'SUBMITTED', 'CANCELLED'}
-            and not db.scalar(select(SpecialVersion.id).where(SpecialVersion.request_id == row.id, SpecialVersion.action == 'DELETED').limit(1))]
+        state['special_orders'] = [x for x in state.get('special_orders', []) if x['order_id'] in special_orders]
         from app.services.carton_mark_associations import projection
         # The public identity belongs to the issued purchase order. Only the
         # compare-and-save revision comes from the mutable internal order.
@@ -355,7 +383,7 @@ def supplier_mark_assets(db, user, factory, *, asset_ids=None):
             contract_no=order['contract_no'], customer_name=order['customer_name'], item_no=order['item_no'],
             expected_revision=revisions[order['id']], issue_id=order['issue_id'], line_id='')
             for order in orders if order['id'] in eligible]
-        state['associations'] += projection(db, asset, [], state)
+        state['associations'] += projection(db, asset, [], state, special_orders=special_orders)
         return state
     result = []
     for asset, orders in visible:
@@ -481,15 +509,11 @@ def outstanding(db, line_ids):
         .where(or_(SupplierShipment.status == "SENT", and_(SupplierShipment.status == "RECEIVED", CartonReceipt.status == "REVERSED")),
             SupplierShipmentLine.order_line_id.in_(line_ids))).all()
     result = {}
-    from app.services import carton_shipment_receiving as receiving
-    projections = {}
-    for paper, shipment, receipt_status in rows:
-        if receipt_link.link_only(shipment):
-            continue  # A document for already posted goods is not another in-transit quantity.
-        if shipment.id not in projections:
-            formal, unmatched = _shipment_sources(db, shipment)
-            projections[shipment.id] = receiving.progress(db, shipment, formal + unmatched)[2]
-        reserved = projections[shipment.id][paper.id]["reserved_quantity"]
+    from app.services.carton_supplier_projection import shipment_progress
+    pending = [(paper, shipment) for paper, shipment, _ in rows if not receipt_link.link_only(shipment)]
+    projections = shipment_progress(db, [shipment for _, shipment in pending])
+    for paper, shipment in pending:
+        reserved = projections[shipment.id]["progress"][2][paper.id]["reserved_quantity"]
         result[paper.order_line_id] = result.get(paper.order_line_id, Decimal(0)) + reserved
     return result
 
@@ -556,11 +580,11 @@ def order_out(db, order, *, internal=False, projection=None):
         planned_date=snapshot.get("after_due_date", ""), awaiting_issue=changed, lines=[],
         rush=bool(order.rush), rush_reason=order.rush_reason,
         rush_at=order.rush_at, rush_acknowledged=bool(order.rush and order.rush_ack_at),
-        rush_ack_at=order.rush_ack_at, rush_version=rush_version(db, order))
+        rush_ack_at=order.rush_ack_at, rush_version=rush_version(db, order, projection=projection))
     from app.services.carton_material_correction import records, blocked_lines
     result["material_corrections"] = projection["corrections"] if projection is not None else records(db, order.factory_id, order.id)
     material_holds = {row["order_line_id"] for row in projection["corrections"] if row["status"] in {"PENDING", "RETURNED"}} if projection is not None else blocked_lines(db, order.factory_id, ids)
-    result["cancellation_notice"] = cancellation_notice(db, order, issue)
+    result["cancellation_notice"] = cancellation_notice(db, order, issue, projection=projection)
     from app.services.carton_supplier_changes import response_state
     disputed = bool(issue and (projection["supplier_change_states"][issue.id] if projection is not None else response_state(db, order.factory_id, "REGULAR", issue.id))["status"] == "DISPUTED")
     if internal:
@@ -601,18 +625,20 @@ def order_out(db, order, *, internal=False, projection=None):
     return result
 
 
-def cancellation_notice(db, order, issue=None):
+def cancellation_notice(db, order, issue=None, *, projection=None):
     if order.status != "CANCELLED":
         return None
-    issue = issue or latest_issue(db, order)
+    issue = issue or latest_issue(db, order, projection=projection)
     if not issue:
         return None
     issued = bool(issue and _purchase_order_snapshot(issue).get("cancellation"))
-    event = db.scalar(select(CartonAuditEvent).where(
-        CartonAuditEvent.factory_id == order.factory_id,
-        CartonAuditEvent.entity_type == "carton_order", CartonAuditEvent.entity_id == order.id,
-        CartonAuditEvent.event_type == "SUPPLIER_CANCELLATION_ACKNOWLEDGED")
-        .order_by(CartonAuditEvent.sequence.desc()).limit(1)) if issued else None
+    if issued and projection is not None:
+        event = projection["order_events"].get((order.id, "SUPPLIER_CANCELLATION_ACKNOWLEDGED"))
+    else:
+        event = db.scalar(select(CartonAuditEvent).where(
+            CartonAuditEvent.factory_id == order.factory_id, CartonAuditEvent.entity_type == "carton_order",
+            CartonAuditEvent.entity_id == order.id, CartonAuditEvent.event_type == "SUPPLIER_CANCELLATION_ACKNOWLEDGED")
+            .order_by(CartonAuditEvent.sequence.desc()).limit(1)) if issued else None
     saved = json.loads(event.detail_json) if event else {}
     acknowledged = bool(event and saved.get("issue_id") == issue.id
                         and (saved.get("order_revision") == order.revision or (
@@ -639,15 +665,19 @@ def acknowledge_cancellation(db, user, order_id, payload: CancellationAcknowledg
     return order_out(db, order)
 
 
-def rush_version(db, order):
+def rush_version(db, order, *, projection=None):
     """Bind acknowledgement to immutable marking evidence, including same-second re-marks."""
     if not order.rush:
         return ""
-    marked = db.scalar(select(CartonAuditEvent.id).where(
-        CartonAuditEvent.factory_id == order.factory_id,
-        CartonAuditEvent.entity_type == "carton_order", CartonAuditEvent.entity_id == order.id,
-        CartonAuditEvent.event_type == "ORDER_RUSH_MARKED",
-    ).order_by(CartonAuditEvent.sequence.desc()).limit(1))
+    if projection is not None:
+        event = projection["order_events"].get((order.id, "ORDER_RUSH_MARKED"))
+        marked = event.id if event else None
+    else:
+        marked = db.scalar(select(CartonAuditEvent.id).where(
+            CartonAuditEvent.factory_id == order.factory_id,
+            CartonAuditEvent.entity_type == "carton_order", CartonAuditEvent.entity_id == order.id,
+            CartonAuditEvent.event_type == "ORDER_RUSH_MARKED",
+        ).order_by(CartonAuditEvent.sequence.desc()).limit(1))
     return hashlib.sha256(json.dumps([order.factory_id, order.id, marked, order.rush_at,
         order.rush_reason, order.rush_by], ensure_ascii=False).encode()).hexdigest()
 
@@ -690,6 +720,32 @@ def visible_shipment(db, user, shipment):
         return False
 
 
+def visible_shipment_ids(db, user, factory, shipments):
+    from app.services import carton_customer_assignment as assignment
+    from app.services.carton_supplier_read_inputs import batches
+    from app.models.carton_procurement import CartonCustomer
+    ids = [row.id for row in shipments]
+    if assignment.can_receive_all_customers(user, factory) or assignment.unrestricted(user, factory):
+        return set(ids)
+    denied = set(db.scalars(select(CartonCustomer.customer_code).where(CartonCustomer.factory_id == factory,
+        ~assignment.customer_predicate(user, factory, CartonCustomer.customer_code))))
+    if not denied:
+        return set(ids)
+    sources = shipment_sources(db, ids)
+    line_codes = {}
+    for part in batches(list({line.order_line_id for formal, _ in sources.values() for line in formal})):
+        line_codes.update(db.execute(select(CartonOrderLine.id, CartonOrder.customer_code)
+            .join(CartonOrder, CartonOrder.id == CartonOrderLine.order_id)
+            .where(CartonOrder.factory_id == factory, CartonOrderLine.id.in_(part))).all())
+    allowed = set()
+    for identifier, (formal, unmatched) in sources.items():
+        codes = [line_codes.get(line.order_line_id, "") for line in formal]
+        codes.extend(json.loads(line.snapshot_json).get("customer_code", "") for line in unmatched)
+        if all(code.strip().upper() not in denied for code in codes):
+            allowed.add(identifier)
+    return allowed
+
+
 def pending_shipments(db, user, factory, *, limit=3):
     """The dashboard counts original notes across all authorized paper sources."""
     from app.services.carton_unified_deliveries import pending
@@ -714,7 +770,7 @@ def workspace(db, user, factory, *, internal=False, responsibility_scope="OWN", 
             from app.services.carton_customer_assignment import customer_predicate
             order_query = order_query.where(customer_predicate(user, factory, CartonOrder.customer_code))
     orders = list(db.scalars(order_query.order_by(CartonOrder.due_date, CartonOrder.order_no)))
-    from app.services.carton_supplier_projection import order_page_out
+    from app.services.carton_supplier_projection import order_page_out, shipment_page_inputs
     result = order_page_out(db, orders, internal=internal)
     supplier_name = db.get(CartonSupplier, supplier_id).supplier_name
     if not include_shipments:
@@ -728,10 +784,12 @@ def workspace(db, user, factory, *, internal=False, responsibility_scope="OWN", 
             .where(CartonOrder.factory_id == factory, ~resource_scope))
         shipment_query = shipment_query.where(SupplierShipment.id.not_in(hidden))
     shipments = list(db.scalars(shipment_query.order_by(SupplierShipment.created_at.desc())))
+    allowed = visible_shipment_ids(db, user, factory, shipments) if internal else set()
     if internal and responsibility_scope == "OWN":
-        shipments = [row for row in shipments if visible_shipment(db, user, row)]
+        shipments = [row for row in shipments if row.id in allowed]
+    projected = shipment_page_inputs(db, shipments, internal=internal)
     return {"factory_id": factory, "supplier_name": supplier_name,
-        "orders": [row for row in result if row], "shipments": [dict(shipment_out(db, row, internal=internal), **({"can_operate": visible_shipment(db, user, row)} if internal else {})) for row in shipments]}
+        "orders": [row for row in result if row], "shipments": [dict(shipment_out(db, row, internal=internal, projection=projected[row.id]), **({"can_operate": row.id in allowed} if internal else {})) for row in shipments]}
 
 
 def _closed_source_linkable(shipment, source, history, progress):
@@ -743,9 +801,9 @@ def _closed_source_linkable(shipment, source, history, progress):
             and receiving.amount(receiving.entry(batch, source), "received_quantity") == 0 for batch in history))
 
 
-def shipment_out(db, row, *, internal=False):
+def shipment_out(db, row, *, internal=False, projection=None):
     result = {key: getattr(row, key) for key in ("id", "delivery_note_no", "delivery_date", "status", "revision", "created_at", "confirmed_at")}
-    receipt = db.get(CartonReceipt, row.receipt_id) if row.receipt_id else None
+    receipt = projection["receipt"] if projection is not None else db.get(CartonReceipt, row.receipt_id) if row.receipt_id else None
     correction = bool(receipt and receipt.status == "REVERSED")
     result["requires_correction"] = correction
     if correction:
@@ -753,22 +811,22 @@ def shipment_out(db, row, *, internal=False):
     result["lines"] = []
     result["source_filename"] = ""
     result["source_sha256"] = ""
-    formal, unmatched = _shipment_sources(db, row)
+    formal, unmatched = projection["sources"] if projection is not None else _shipment_sources(db, row)
     from app.services import carton_shipment_receiving as receiving
     from app.services.carton_material_correction import HOLD, receipt_specification, records as material_records
     formal_ids = {paper.order_line_id for paper in formal}
-    corrections = [entry for entry in material_records(db, row.factory_id)
+    corrections = projection["corrections"] if projection is not None else [entry for entry in material_records(db, row.factory_id)
                    if entry["order_line_id"] in formal_ids] if formal_ids else []
     held = {entry["order_line_id"] for entry in corrections if entry["status"] in HOLD}
-    batches, correction_batch, progress = receiving.progress(db, row, formal + unmatched)
+    batches, correction_batch, progress = projection["progress"] if projection is not None else receiving.progress(db, row, formal + unmatched)
     correction = correction_batch is not None
     result["requires_correction"] = correction
     if correction:
         result["status"] = "RECEIPT_REVERSED"
         receipt = correction_batch["receipt"]
     approved_ids = {entry["order_line_id"] for entry in corrections if entry["status"] == "APPROVED"}
-    corrected_papers = {paper.id: paper for paper in db.scalars(select(CartonOrderLine).where(
-        CartonOrderLine.id.in_(approved_ids)))} if approved_ids and (row.status == "SENT" or correction) else {}
+    corrected_papers = (projection["corrected"] if projection is not None else {paper.id: paper for paper in db.scalars(select(CartonOrderLine).where(
+        CartonOrderLine.id.in_(approved_ids)))}) if approved_ids and (row.status == "SENT" or correction) else {}
     for line in formal:
         snapshot = json.loads(line.snapshot_json)
         source_file = snapshot.get("source_file") or {}
@@ -780,7 +838,7 @@ def shipment_out(db, row, *, internal=False):
         item.update(replenishment_issue_id=snapshot.get("replenishment_issue_id"),
             replenishment_document_no=snapshot.get("replenishment_document_no"), responsibility=snapshot.get("responsibility"))
         item["material_correction_pending"] = line.order_line_id in held
-        current_paper = corrected_papers.get(line.order_line_id)
+        current_paper = corrected_papers.get(line.order_line_id) if line.order_line_id in approved_ids else None
         if current_paper is not None:
             item.update(packaging_type=current_paper.packaging_type, paper_quality=current_paper.paper_quality,
                 specification=receipt_specification(db, current_paper, approved=True), dimension_unit=current_paper.dimension_unit,
@@ -840,20 +898,20 @@ def shipment_out(db, row, *, internal=False):
                 **{key: str(progress[paper.id][key]) for key in receiving.QUANTITIES},
                 "difference_reason": "；".join(dict.fromkeys(item.get("difference_reason", "") for item in entries if item.get("difference_reason"))),
                 "no_order_decision": next((item.get("no_order_decision") for item in reversed(entries) if item.get("no_order_decision")), "")})
-    last_status_event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == row.factory_id,
+    last_status_event = projection["last_status"] if projection is not None else db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == row.factory_id,
         CartonAuditEvent.entity_type == "supplier_shipment", CartonAuditEvent.entity_id == row.id,
         CartonAuditEvent.event_type.in_({"SUPPLIER_SHIPMENT_DEFERRED", "SUPPLIER_SHIPMENT_NON_ARRIVAL_REOPENED"}))
         .order_by(CartonAuditEvent.sequence.desc()).limit(1))
     pending_detail = json.loads(last_status_event.detail_json) if last_status_event else {}
     result["pending_reason"] = pending_detail.get("reason", "") if row.status == "SENT" and pending_detail.get("revision") == row.revision else ""
     result["acceptance_history"] = []
-    events = db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == row.factory_id,
+    events = projection["events"] if projection is not None else db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == row.factory_id,
         CartonAuditEvent.entity_type == "supplier_shipment", CartonAuditEvent.entity_id == row.id,
         CartonAuditEvent.event_type.in_({"SUPPLIER_SHIPMENT_RECEIVED", "SUPPLIER_SHIPMENT_NOT_RECEIVED", receipt_link.EVENT}))
         .order_by(CartonAuditEvent.sequence)).all()
     for event in events:
         detail = json.loads(event.detail_json)
-        prior = db.get(CartonReceipt, detail.get("receipt_id")) if detail.get("receipt_id") else None
+        prior = projection["receipts"].get(detail.get("receipt_id")) if projection is not None else db.get(CartonReceipt, detail["receipt_id"]) if detail.get("receipt_id") else None
         acceptance = detail.get("acceptance") or {}
         result["acceptance_history"].append({**({"receipt_id": prior.id} if internal and prior else {}), "confirmed_at": event.created_at,
             "acceptance_date": acceptance.get("acceptance_date"), "status": prior.status if prior else ("NOT_RECEIVED" if event.event_type == "SUPPLIER_SHIPMENT_NOT_RECEIVED" else "RECEIVED"),
@@ -867,12 +925,12 @@ def shipment_out(db, row, *, internal=False):
             if item.get("no_order_decision") in {"SAMPLE", "MISC", "GIFT", "UNORDERED"} and Decimal(str(item.get("received_quantity") or 0)) > 0]
         result["receipt_id"] = receipt.id if receipt else row.receipt_id
         result["receipt_status"] = receipt.status if receipt else None
-        receipt_lines = db.scalars(select(CartonReceiptLine).where(
+        receipt_lines = projection["samples"] if projection is not None else db.scalars(select(CartonReceiptLine).where(
             CartonReceiptLine.receipt_id.in_([batch["receipt_id"] for batch in batches if batch["receipt"] and batch["receipt"].status == "POSTED"]),
             CartonReceiptLine.source_type == "AD_HOC").order_by(CartonReceiptLine.line_no)).all()
         result["sample_receipts"] = []
         for receipt_line in receipt_lines:
-            link = db.scalar(select(CartonAuditEvent).where(
+            link = projection["sample_links"].get(_sample_link_id(receipt_line.id)) if projection is not None else db.scalar(select(CartonAuditEvent).where(
                 CartonAuditEvent.id == _sample_link_id(receipt_line.id),
                 CartonAuditEvent.factory_id == row.factory_id))
             result["sample_receipts"].append({

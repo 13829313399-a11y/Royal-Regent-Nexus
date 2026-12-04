@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FabricClearFilters from './FabricClearFilters.vue'
 import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, type RouteLocationNormalized } from 'vue-router'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
@@ -31,10 +32,21 @@ const records = ref<MasterRecord[]>([]), candidates = ref<MasterCandidate[]>([])
 const headerSearch = inject(purchaseSearchKey, undefined)
 const search = headerSearch?.search ?? ref(''), status = ref('ALL'), sort = ref('CODE'), offset = ref(0), candidateOffset = ref(0), showCandidates = ref(false)
 const category = ref('ALL'), unitMode = ref('ALL'), unitFormMode = ref('STANDARD'), locationOpen = ref(false)
+const hasFilters = computed(() => !!search.value || status.value !== 'ALL' || sort.value !== 'CODE' || category.value !== 'ALL' || unitMode.value !== 'ALL')
+function clearFilters() {
+  search.value = ''
+  status.value = 'ALL'
+  sort.value = 'CODE'
+  category.value = 'ALL'
+  unitMode.value = 'ALL'
+  query()
+}
 const standardUnits = ref<MasterRecord[]>([]), confirmedMaterials = ref<MasterRecord[]>([])
 const warehouseTokens = ref<Record<string, string>>({})
 const busy = ref(false), error = ref(''), notice = ref(''), candidateError = ref('')
 const draft = ref<SaveMasterRequest>(), initialDraft = ref(''), submitted = ref<SaveMasterRequest>(), candidateConflict = ref<MasterCandidate>()
+const needsRefresh = ref(false), refreshing = ref(false), refreshNotice = ref('')
+const conflictingFields = ref<string[]>([])
 const changes = ref<Awaited<ReturnType<typeof api.history>>>([]), historyOpen = ref(false)
 let sequence = 0, alive = true, deferredLoad = false
 const filtered = computed(() => records.value.filter(row => kind.value !== 'MATERIAL' || category.value === 'ALL' || (row.data.category || 'UNCLASSIFIED') === category.value)
@@ -85,6 +97,9 @@ function query() { offset.value = 0; candidateOffset.value = 0; void load() }
 const categoryManuallySet = ref(false)
 function edit(record?: MasterRecord, candidate?: MasterCandidate) {
   if (!canManage.value || busy.value || pendingSave.value) return
+  needsRefresh.value = false
+  refreshNotice.value = ''
+  conflictingFields.value = []
   candidateConflict.value = candidate
   unitFormMode.value = record?.data.ratio ? 'CONVERSION' : 'STANDARD'
   draft.value = { factory_id: 'huakang-c', request_id: warehouseRequestId(), id: record?.id ?? null, expected_revision: record?.revision ?? 0,
@@ -101,22 +116,74 @@ function suggestDraftCategory() {
 function fieldRequired(field: keyof MasterFields) { return draft.value?.status === 'ACTIVE' && (kind.value === 'MATERIAL' && ['category','unit'].includes(field) || kind.value === 'LOCATION' && field === 'warehouse') || kind.value === 'UNIT' && unitFormMode.value === 'CONVERSION' && fields.value.includes(field) }
 function fieldLimit(field: keyof MasterFields) { return field === 'evidence' || field === 'conditions' ? 1000 : field === 'phone' ? 64 : ['unit','price_unit','ratio'].includes(field) ? 32 : ['old_code','color','contact','warehouse','material_code'].includes(field) ? 128 : 255 }
 function newConversion() { edit(); unitFormMode.value = 'CONVERSION' }
+async function refreshConflict() {
+  const form = draft.value
+  if (!form || refreshing.value || !needsRefresh.value) return
+  refreshing.value = true
+  const generation = authGeneration
+  try {
+    const latest = await api.list(form.kind, '', 'ALL')
+    if (!alive || generation !== authGeneration || draft.value !== form) return
+    canManage.value = latest.can_manage
+    if (!latest.can_manage) { error.value = '当前账号已不能维护这项资料。'; return }
+    if (form.id) {
+      const record = latest.items.find(row => row.id === form.id)
+      if (!record) { error.value = '这项资料已不存在，请核对当前目录。'; return }
+      const previous: SaveMasterRequest = JSON.parse(initialDraft.value)
+      const differences: string[] = []
+      function merge<T>(field: string, base: T, mine: T, current: T): T {
+        if ((mine ?? '') === (base ?? '')) return current
+        if ((current ?? '') !== (base ?? '') && (current ?? '') !== (mine ?? '')) {
+          differences.push(field + '：当前记录「' + shown(current) + '」，草稿「' + shown(mine) + '」')
+        }
+        return mine
+      }
+      for (const key of ['code', 'name', 'status'] as const) {
+        Object.assign(form, { [key]: merge({ code: '编码', name: '名称', status: '状态' }[key], previous[key], form[key], record[key]) })
+      }
+      const keys = new Set([...Object.keys(previous.data), ...Object.keys(record.data), ...Object.keys(form.data)] as (keyof MasterFields)[])
+      for (const key of keys) {
+        const value = merge(fieldLabel(key), previous.data[key], form.data[key], record.data[key])
+        if (value === undefined) delete form.data[key]
+        else Object.assign(form.data, { [key]: value })
+      }
+      conflictingFields.value = differences
+      form.expected_revision = record.revision
+      form.request_id = warehouseRequestId()
+      initialDraft.value = JSON.stringify({ ...form, code: record.code, name: record.name, status: record.status, data: record.data })
+      refreshNotice.value = '已读取第 ' + record.revision + ' 版。未编辑字段已同步，请核对草稿后保存。'
+    } else {
+      form.request_id = warehouseRequestId()
+      refreshNotice.value = '已刷新目录。请核对新资料的编码与名称，再保存。'
+    }
+    needsRefresh.value = false
+    error.value = ''
+  } catch (e) {
+    if (alive && generation === authGeneration && draft.value === form) error.value = getApiErrorMessage(e)
+  } finally { refreshing.value = false }
+}
+
 async function save() {
-  if (!draft.value || saving.value || !canManage.value) return
+  if (!draft.value || saving.value || refreshing.value || needsRefresh.value || !canManage.value) return
   if (!submitted.value && kind.value === 'UNIT' && unitFormMode.value === 'CONVERSION' && fields.value.some(field => !draft.value?.data[field])) { error.value = '换算资料须补齐物料、两种单位、系数、依据、条件和生效日期。'; return }
   submitted.value ??= clone({ ...draft.value, data: { ...draft.value.data, effective_date: draft.value.data.effective_date || null } })
   if (!pendingSave.value) pendingFabricMasterSaves.set(auth.currentUser?.id ?? '', { body: submitted.value, actorId: auth.currentUser?.id, inFlight: false })
   const request = pendingSave.value!
   if (request.actorId !== auth.currentUser?.id) return
   const generation = authGeneration
-  request.inFlight = true; error.value = ''
+  request.inFlight = true; error.value = ''; notice.value = ''
   try { await api.save(request.body); pendingFabricMasterSaves.delete(request.actorId ?? ''); if (!alive || generation !== authGeneration) return; draft.value = undefined; submitted.value = undefined; notice.value = '资料已保存；历史入库单保留当时的资料。'; await load() }
   catch (e) {
     const code = (e as { response?: { status?: number } }).response?.status
     if (code && code < 500 && ![401,403,408,429].includes(code)) pendingFabricMasterSaves.delete(request.actorId ?? '')
     if (!alive || generation !== authGeneration) return
     error.value = getApiErrorMessage(e)
-    if ([401,403,404,409].includes(code ?? 0)) { draft.value = undefined; submitted.value = undefined; await load(); error.value = getApiErrorMessage(e) }
+    if (code === 409) {
+      submitted.value = undefined
+      needsRefresh.value = true
+      refreshNotice.value = ''
+      conflictingFields.value = []
+    } else if ([401,403,404].includes(code ?? 0)) { draft.value = undefined; submitted.value = undefined; await load(); error.value = getApiErrorMessage(e) }
     else if (!pendingSave.value) submitted.value = undefined
   } finally { request.inFlight = false }
 }
@@ -150,7 +217,7 @@ function categoryLabel(value: unknown) { return value === 'FABRIC' ? '布料' : 
     <details v-if="kind === 'UNIT'" class="fabric-unit-guide"><summary>计量单位怎么用？</summary><ol><li><strong>先建标准单位</strong>：例如编码 YD、名称“码”，核对后设为启用。编码和名称各自保持唯一。</li><li><strong>物料选择库存单位</strong>：在物料资料选择“码”。同一种物料尽量统一用同一单位登记，入库和出库核对原单位。</li><li><strong>按原单位看库存</strong>：例如实收 100 码、发出 20 码，结存 80 码；米、公斤分别统计。</li></ol><p>“新增物料换算”用于保存有依据的计价换算资料，目前不会自动换算实收、库存或价格。每卷长度不同，不能统一设为“1 卷＝固定码数”。</p></details>
     <p v-if="pendingSave && !draft" class="fabric-message" role="status">资料保存结果尚未确认。<Button v-if="pendingSave.actorId === auth.currentUser?.id && canManage" variant="outline" size="sm" :disabled="busy || saving" @click="retrySave">核对原保存结果</Button><span v-else>请由原提交账号恢复权限后核对。</span></p>
     <p v-if="error && !draft" class="fabric-error" role="alert">{{ error }}</p><p v-if="notice" class="fabric-success" role="status">{{ notice }}</p>
-    <form v-if="!headerSearch || kind !== 'MATERIAL' || !showCandidates" class="fabric-master-filters" @submit.prevent="query"><fieldset :disabled="busy || locationOpen" class="fabric-filter-bar"><label v-if="!headerSearch" class="fabric-master-search">查找资料<input v-model="search" aria-label="基础资料关键字" type="search" maxlength="128" placeholder="编码 / 名称 / 规格 / 仓库" /></label><label v-if="kind !== 'MATERIAL' || !showCandidates">状态<select v-model="status" aria-label="基础资料状态" @change="query"><option value="ALL">全部状态</option><option value="DRAFT">待完善</option><option value="ACTIVE">启用</option><option value="INACTIVE">停用</option></select></label><label v-if="kind === 'MATERIAL' && !showCandidates">分类<select v-model="category" aria-label="基础物料分类"><option value="ALL">全部分类</option><option value="FABRIC">布料</option><option value="ACCESSORY">辅料</option><option value="THREAD">线</option><option value="UNCLASSIFIED">待分类</option></select></label><label v-if="kind === 'UNIT'">类型<select v-model="unitMode" aria-label="单位资料类型"><option value="ALL">全部类型</option><option value="STANDARD">标准单位</option><option value="CONVERSION">物料换算</option></select></label><label v-if="kind !== 'MATERIAL' || !showCandidates">排序<select v-model="sort" aria-label="基础资料排序" @change="query"><option value="CODE">编码顺序</option><option value="NAME">名称顺序</option><option value="UPDATED">最近更新</option></select></label><Button variant="outline" size="sm" type="submit">查询</Button><Button variant="ghost" size="sm" type="button" @click="search = ''; status = 'ALL'; sort = 'CODE'; category = 'ALL'; unitMode = 'ALL'; query()">清空筛选</Button><span class="fabric-master-count">{{ kind === 'MATERIAL' && showCandidates ? (busy || candidateError || error ? '—' : filteredCandidates.length) : kind === 'LOCATION' ? records.length : filtered.length }} {{ kind === 'MATERIAL' && showCandidates ? '项待确认' : '条资料' }}</span></fieldset></form>
+    <form v-if="!headerSearch || kind !== 'MATERIAL' || !showCandidates" class="fabric-master-filters fabric-filter-surface" @submit.prevent="query"><fieldset :disabled="busy || locationOpen" class="fabric-filter-grid"><label v-if="!headerSearch" class="fabric-master-search">查找资料<input v-model="search" aria-label="基础资料关键字" type="search" maxlength="128" placeholder="编码 / 名称 / 规格 / 仓库" /></label><label v-if="kind !== 'MATERIAL' || !showCandidates">状态<select v-model="status" aria-label="基础资料状态" @change="query"><option value="ALL">全部状态</option><option value="DRAFT">待完善</option><option value="ACTIVE">启用</option><option value="INACTIVE">停用</option></select></label><label v-if="kind === 'MATERIAL' && !showCandidates">分类<select v-model="category" aria-label="基础物料分类"><option value="ALL">全部分类</option><option value="FABRIC">布料</option><option value="ACCESSORY">辅料</option><option value="THREAD">线</option><option value="UNCLASSIFIED">待分类</option></select></label><label v-if="kind === 'UNIT'">类型<select v-model="unitMode" aria-label="单位资料类型"><option value="ALL">全部类型</option><option value="STANDARD">标准单位</option><option value="CONVERSION">物料换算</option></select></label><label v-if="kind !== 'MATERIAL' || !showCandidates">排序<select v-model="sort" aria-label="基础资料排序" @change="query"><option value="CODE">编码顺序</option><option value="NAME">名称顺序</option><option value="UPDATED">最近更新</option></select></label><Button variant="outline" size="sm" type="submit">查询</Button><FabricClearFilters :disabled="!hasFilters" @click="clearFilters" /><span class="fabric-master-count">{{ kind === 'MATERIAL' && showCandidates ? (busy || candidateError || error ? '—' : filteredCandidates.length) : kind === 'LOCATION' ? records.length : filtered.length }} {{ kind === 'MATERIAL' && showCandidates ? '项待确认' : '条资料' }}</span></fieldset></form>
     <p v-if="busy" class="fabric-message" role="status">正在查询资料…</p><p v-else-if="!canManage" class="fabric-master-note">当前账号可查看，资料维护由负责人办理。</p>
     <FabricLocationSettings v-if="kind === 'LOCATION'" :records="records" :deleted-records="deletedLocations" :warehouse-tokens="warehouseTokens" :can-manage="canManage" :busy="busy" :search="search" :status="status" @edit="edit($event)" @history="history($event)" @refresh="load" @locked="locationOpen = $event" />
     <template v-else>
@@ -160,6 +227,9 @@ function categoryLabel(value: unknown) { return value === 'FABRIC' ? '布料' : 
     </template>
   </div>
   <DialogRoot :open="!!draft" @update:open="value => { if (!value) closeDraft() }"><DialogPortal><DialogOverlay class="warehouse-guide-overlay" /><DialogContent class="warehouse-guide fabric-edit-dialog fabric-master-dialog"><header class="warehouse-guide-heading"><div><DialogTitle>{{ candidateConflict && kind === 'MATERIAL' ? '核对并建立' : draft?.id ? '修改' : '新增' }}{{ titles[kind] }}</DialogTitle><DialogDescription>{{ help[kind] }}</DialogDescription></div><Button variant="ghost" size="sm" :disabled="saving" @click="closeDraft">关闭</Button></header><form v-if="draft" class="warehouse-guide-body fabric-master-form" @submit.prevent="save"><p v-if="candidateConflict && kind === 'MATERIAL'" class="fabric-intake-alert">已带入采购来源资料。核对名称、分类和库存单位后，将状态选为“启用（已确认资料）”再保存；未核对完整可先保存为“待完善”。</p><p v-if="candidateConflict?.conflict" class="fabric-intake-alert">该编码在采购表有多种资料，请确认正确名称和单位：{{ candidateConflict.variants.map(v => `${v.name} · ${v.unit}`).join('；') }}</p><fieldset :disabled="saving || !!submitted"><legend>基本资料</legend><label>{{ kind === 'SUPPLIER' ? '供应商编号' : kind === 'LOCATION' ? '仓位编码' : '编码' }} <span>*</span><input v-model="draft.code" :aria-label="kind === 'SUPPLIER' ? '供应商编号' : '资料编码'" :readonly="!!draft.id" maxlength="128" required /><small v-if="draft.id">{{ kind === 'SUPPLIER' ? '供应商编号保留，修改名称不会改写历史单据。' : '编码保留，修改名称不会改写历史单据。' }}</small><small v-else-if="kind === 'SUPPLIER'">每家供应商一个固定编号，例如 GYS001；可沿用原系统编号。</small></label><label>{{ kind === 'LOCATION' ? '仓位名称' : '名称' }} <span>*</span><input v-model="draft.name" aria-label="资料名称" maxlength="255" required /></label><label>状态<select v-model="draft.status" aria-label="资料启用状态"><option value="DRAFT">待完善</option><option value="ACTIVE">启用（已确认资料）</option><option value="INACTIVE">停用</option></select></label><template v-for="field in mainFields" :key="field"><label :class="{ 'fabric-master-wide': field === 'evidence' || field === 'conditions' }">{{ fieldLabel(field) }} <span v-if="fieldRequired(field)">*</span><select v-if="field === 'category'" v-model="draft.data.category" @change="categoryManuallySet = true" :aria-label="fieldLabel(field)" :required="fieldRequired(field)"><option value="">{{ kind === 'LOCATION' ? '未分类（禁止新入库）' : '待分类' }}</option><option value="FABRIC">布料</option><option value="ACCESSORY">辅料</option><option value="THREAD">线</option></select><select v-else-if="field === 'material_code'" v-model="draft.data.material_code" :aria-label="fieldLabel(field)" :required="fieldRequired(field)"><option value="">选择已启用物料</option><option v-if="draft.data.material_code && !confirmedMaterials.some(row => row.code === draft?.data.material_code)" :value="draft.data.material_code">{{ draft.data.material_code }}（当前未启用）</option><option v-for="row in confirmedMaterials" :key="row.id" :value="row.code">{{ row.code }} · {{ row.name }}</option></select><textarea v-else-if="field === 'evidence' || field === 'conditions'" v-model="draft.data[field]" :aria-label="fieldLabel(field)" maxlength="1000" :required="fieldRequired(field)" /><input v-else v-model="draft.data[field]" :aria-label="fieldLabel(field)" :list="field === 'unit' ? 'fabric-master-standard-units' : undefined" @input="field === 'unit' && suggestDraftCategory()" :readonly="kind === 'LOCATION' && !!draft.id && !!draft.data.warehouse" :type="field === 'effective_date' ? 'date' : 'text'" :inputmode="field === 'ratio' ? 'decimal' : 'text'" :maxlength="fieldLimit(field)" :required="fieldRequired(field)" /></label></template></fieldset>
-    <fieldset v-if="optionalFields.length" :disabled="saving || !!submitted"><legend>补充资料 · 选填</legend><label v-for="field in optionalFields" :key="field">{{ fieldLabel(field) }}<input v-model="draft.data[field]" :aria-label="fieldLabel(field)" :maxlength="fieldLimit(field)" /></label></fieldset><fieldset :disabled="saving || !!submitted"><label class="fabric-master-wide">备注<textarea v-model="draft.data.note" aria-label="资料备注" maxlength="2000" /></label></fieldset><datalist id="fabric-master-standard-units"><option v-for="row in standardUnits" :key="row.id" :value="row.name">{{ row.code }}</option></datalist><p v-if="kind === 'UNIT'" class="fabric-master-note">{{ unitFormMode === 'CONVERSION' ? '换算系数必须有物料依据；当前只保存配置，收料不会自动换算。' : '标准单位填写编码、名称及状态即可，例如码、米、卷。' }}</p><p v-if="kind === 'MATERIAL'" class="fabric-master-note">未分类时按单位建议，可手动修改；公斤、片等单位请自行核对分类。</p><p v-if="error" class="fabric-error" role="alert">{{ error }}</p><p v-if="submitted" class="fabric-intake-alert">保存结果待确认，内容已锁定；重试会使用同一个请求。</p><div class="fabric-dialog-actions"><Button variant="outline" type="button" :disabled="saving" @click="closeDraft">返回</Button><Button type="submit" :disabled="saving">{{ saving ? '正在保存…' : submitted ? '重试保存' : '保存资料' }}</Button></div></form></DialogContent></DialogPortal></DialogRoot>
+    <fieldset v-if="optionalFields.length" :disabled="saving || !!submitted"><legend>补充资料 · 选填</legend><label v-for="field in optionalFields" :key="field">{{ fieldLabel(field) }}<input v-model="draft.data[field]" :aria-label="fieldLabel(field)" :maxlength="fieldLimit(field)" /></label></fieldset><fieldset :disabled="saving || !!submitted"><label class="fabric-master-wide">备注<textarea v-model="draft.data.note" aria-label="资料备注" maxlength="2000" /></label></fieldset><datalist id="fabric-master-standard-units"><option v-for="row in standardUnits" :key="row.id" :value="row.name">{{ row.code }}</option></datalist><p v-if="kind === 'UNIT'" class="fabric-master-note">{{ unitFormMode === 'CONVERSION' ? '换算系数必须有物料依据；当前只保存配置，收料不会自动换算。' : '标准单位填写编码、名称及状态即可，例如码、米、卷。' }}</p><p v-if="kind === 'MATERIAL'" class="fabric-master-note">未分类时按单位建议，可手动修改；公斤、片等单位请自行核对分类。</p><p v-if="error" class="fabric-error" role="alert">{{ error }}</p>
+    <div v-if="needsRefresh" class="fabric-intake-alert"><p>草稿已保留。请刷新最新资料并核对后再保存。</p><Button type="button" variant="outline" :disabled="refreshing" @click="refreshConflict">刷新最新资料</Button></div>
+    <div v-if="refreshNotice" role="status"><p>{{ refreshNotice }}</p><ul v-if="conflictingFields.length"><li v-for="field in conflictingFields" :key="field">{{ field }}</li></ul></div>
+    <p v-if="submitted" class="fabric-intake-alert">保存结果待确认，内容已锁定；重试会使用同一个请求。</p><div class="fabric-dialog-actions"><Button variant="outline" type="button" :disabled="saving" @click="closeDraft">返回</Button><Button type="submit" :disabled="saving || refreshing || needsRefresh || !canManage">{{ saving ? '正在保存…' : submitted ? '重试保存' : '保存资料' }}</Button></div></form></DialogContent></DialogPortal></DialogRoot>
   <DialogRoot v-model:open="historyOpen"><DialogPortal><DialogOverlay class="warehouse-guide-overlay" /><DialogContent class="warehouse-guide fabric-edit-dialog fabric-master-dialog"><header class="warehouse-guide-heading"><div><DialogTitle>资料修改记录</DialogTitle><DialogDescription>保留每次保存时的资料和经办人。</DialogDescription></div><Button variant="ghost" @click="historyOpen = false">关闭</Button></header><div class="warehouse-guide-body"><section v-for="entry in changes" :key="entry.after.revision" class="fabric-source-evidence"><h3>第 {{ entry.after.revision }} 版 · {{ entry.actor_name }}</h3><p>{{ entry.occurred_at }}</p><p>{{ entry.after.code }} · {{ entry.after.name }} · {{ deletedRecord(entry.after) ? '已删除' : deletedRecord(entry.before) ? `已恢复 · ${statusNames[entry.after.status]}` : statusNames[entry.after.status] }}</p><p v-for="field in changedFields(entry.before, entry.after)" :key="field"><template v-if="entry.before.data?.[field] !== entry.after.data[field]">{{ fieldLabel(field) }}：{{ field === 'category' ? categoryLabel(entry.before.data?.[field]) : shown(entry.before.data?.[field]) }} → {{ field === 'category' ? categoryLabel(entry.after.data[field]) : shown(entry.after.data[field]) }}</template></p></section><p v-if="!changes.length">暂无修改记录。</p></div></DialogContent></DialogPortal></DialogRoot>
 </template>

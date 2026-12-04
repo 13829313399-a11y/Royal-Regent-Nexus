@@ -1,6 +1,7 @@
 import importlib
 from decimal import Decimal
 from uuid import uuid4
+from unittest.mock import patch
 import pytest
 from test_material_handover import client
 from test_fabric_receipt_corrections import original, reverse
@@ -25,6 +26,13 @@ def test_original_split_receipt_issue_reversal_return_transfer_and_period_balanc
     source, receipt, _, _ = original(client)
     batch = receipt['batches'][0]['id']
     issue = post(client, payload(client, 'ISSUE', batch_id=batch, quantity='8', business_date='2026-10-10', counterparty='裁床一'))
+    wh = importlib.import_module('app.services.warehouse_operations')
+    with patch.object(wh, 'initial_stock', wraps=wh.initial_stock) as read_batches:
+        view = workspace(client)
+    read_batches.assert_called_once()
+    receipt_line = next(r for r in view['original_receipts'] if r['id'] == batch)
+    balance = next(r for r in view['stock'] if r['id'] == batch)
+    assert Decimal(receipt_line['data']['quantity']) == Decimal(balance['quantity']) + 8
     post(client, payload(client, 'CORRECTION', original_id=issue['id'], reason='领用方录错', business_date='2026-10-11'))
     issue2 = post(client, payload(client, 'ISSUE', batch_id=batch, quantity='6', business_date='2026-10-11', counterparty='车间二'))
     returned = post(client, payload(client, 'RETURN', original_id=issue2['id'], quantity='2', business_date='2026-10-11'))

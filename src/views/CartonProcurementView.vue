@@ -1050,7 +1050,7 @@ const inventoryBulkMode = ref(false)
 const inventoryBulkQuantities = ref<Record<string, string | number>>({})
 const inventoryDialogTrigger = shallowRef<HTMLElement | null>(null)
 const inventoryTargetId = ref('')
-const inventoryOperationQuantity = ref(0)
+const inventoryOperationQuantity = ref<number | ''>('')
 const inventoryOperationLocation = ref('')
 const inventoryOperationDocumentNo = ref('')
 const inventoryOutboundReasons = computed(() => ({ USAGE: ['客户要货', '补货', '生产领用'], RETURN: ['退供应商'], LOSS: ['损耗', '报损'], LOAN: ['借出'], OTHER: ['其他'] }[outboundKind.value] ?? ['其他']))
@@ -6367,7 +6367,7 @@ function openInventoryOperation(targetId: string, bulk: boolean, event?: Event) 
   inventoryBulkMode.value = bulk
   inventoryBulkQuantities.value = bulk
     ? Object.fromEntries(selectedInventoryBalances.value.map((row) => [
-      row.id, mobile ? (resumeMobile ? inventoryBulkQuantities.value[row.id] ?? '' : '') : String(row.balance),
+      row.id, resumeMobile ? inventoryBulkQuantities.value[row.id] ?? '' : '',
     ]))
     : {}
   mobileIssueEditor.value = mobile
@@ -6414,7 +6414,7 @@ function selectInventoryTarget(targetId: string) {
   inventoryTargetId.value = targetId
   const target = localInventoryBalances.find((row) => row.id === targetId)
   inventoryOperationLocation.value = target?.location ?? ''
-  inventoryOperationQuantity.value = Number(target?.balance ?? 0)
+  inventoryOperationQuantity.value = ''
   inventoryOperationFeedback.value = ''
 }
 
@@ -6465,7 +6465,7 @@ async function submitInventoryOperation() {
     })
     if (selectedFactoryId.value !== factoryId) return
     // A successful write stays successful even if the following read fails.
-    inventoryOperationQuantity.value = 0
+    inventoryOperationQuantity.value = ''
     inventoryOperationDocumentNo.value = ''
     inventoryOperationReason.value = '客户要货'
     inventoryOperationFeedback.value = '出库已登记。'
@@ -10238,7 +10238,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 <td data-label="本次出库 *" class="px-3 py-3">
                   <div class="flex items-center gap-2">
                     <input v-model="inventoryBulkQuantities[row.id]" :aria-label="`本次出库数量 ${row.id}`" type="number" inputmode="decimal" step="0.0001" min="0.0001" :max="row.balance" :disabled="inventoryOperationBusy" required class="h-10 w-28 min-w-0 rounded-lg border border-teal-200 bg-white px-3 text-right font-semibold outline-none focus:border-teal-500">
-                    <button v-if="mobileIssueEditor" type="button" :disabled="inventoryOperationBusy" class="min-h-11 shrink-0 rounded-lg border px-2 text-xs font-semibold text-teal-800" @click="inventoryBulkQuantities[row.id] = String(row.balance)">全发</button>
+                    <button type="button" :disabled="inventoryOperationBusy" class="min-h-11 shrink-0 rounded-lg border px-2 text-xs font-semibold text-teal-800" @click="inventoryBulkQuantities[row.id] = String(row.balance)">全发</button>
                   </div>
                   <div v-if="mobileIssueEditor && mobileIssueRequested[row.id]" class="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-700">
                     <span>纸单领料数参考 {{ mobileIssueRequested[row.id] }}，请核对单位</span>
@@ -10253,7 +10253,13 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </div>
           <div class="grid gap-4 sm:grid-cols-3" :class="{ 'order-first': mobileIssueEditor }">
             <label v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5 sm:col-span-3"><span class="block text-xs font-bold text-slate-600">库存记录 *</span><select v-model="inventoryTargetId" aria-label="库存作业记录" class="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 outline-none focus:border-teal-500" @change="selectInventoryTarget(inventoryTargetId)"><option value="">请选择客户、合同、货号和纸品</option><option v-for="row in operableInventoryBalances" :key="row.id" :value="row.id">{{ row.customer }} · {{ row.poNumber || '无合同' }} · {{ customerPoForLine(row.orderLineId || '') ? '客户 PO ' + customerPoForLine(row.orderLineId || '') + ' · ' : '' }}{{ row.itemNo }} · {{ row.packagingType }} {{ row.paperQuality }} · {{ row.location || '待核仓位' }} · 结存 {{ row.balance }}</option></select></label>
-            <label v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5"><span class="block text-xs font-bold text-slate-600">出库数量 *</span><input v-model.number="inventoryOperationQuantity" aria-label="库存作业数量" type="number" step="0.0001" min="0.0001" placeholder="大于 0" class="h-10 w-full rounded-lg border border-slate-200 px-3 text-right font-semibold outline-none focus:border-teal-500"></label>
+            <div v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5">
+              <label for="carton-outbound-quantity" class="block text-xs font-bold text-slate-600">出库数量 *</label>
+              <div class="flex items-center gap-2">
+                <input id="carton-outbound-quantity" v-model.number="inventoryOperationQuantity" aria-label="库存作业数量" type="number" inputmode="decimal" step="0.0001" min="0.0001" :max="selectedInventoryBalance?.balance" :disabled="inventoryOperationBusy" placeholder="大于 0" class="h-10 w-full min-w-0 rounded-lg border border-slate-200 px-3 text-right font-semibold outline-none focus:border-teal-500">
+                <button type="button" :disabled="inventoryOperationBusy || !selectedInventoryBalance" class="h-10 shrink-0 rounded-lg border px-2 text-xs font-semibold text-teal-800" @click="selectedInventoryBalance && (inventoryOperationQuantity = selectedInventoryBalance.balance)">全发</button>
+              </div>
+            </div>
             <label class="min-w-0 space-y-1.5"><span class="block text-xs font-bold text-slate-600">来源单据号 *</span><input v-model="inventoryOperationDocumentNo" aria-label="库存作业单据号" placeholder="例如 OUT-260811-001" class="h-10 w-full rounded-lg border border-slate-200 px-3 font-mono outline-none focus:border-teal-500"></label>
             <label v-if="!inventoryBulkMode" class="min-w-0 space-y-1.5"><span class="block text-xs font-bold text-slate-600">仓位</span><input :value="selectedInventoryBalance?.location" aria-label="库存作业仓位" readonly class="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 px-3"></label>
           </div>

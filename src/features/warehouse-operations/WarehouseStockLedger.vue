@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
+import FabricClearFilters from './FabricClearFilters.vue'
 import { computed, inject, ref, shallowRef, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { FocusScope } from 'reka-ui'
@@ -8,18 +10,30 @@ import type { WarehouseBatch, WarehouseDomain } from '@/api/warehouseOperations'
 import { sumQuantities } from './operations'
 import WarehouseDetailDialog from '@/features/warehouse-foundation/WarehouseDetailDialog.vue'
 import DateRangeFilter from '@/components/DateRangeFilter.vue'
+import FabricReceiptMetadataDialog from './FabricReceiptMetadataDialog.vue'
+import FabricReceiptMetadataHistory from './FabricReceiptMetadataHistory.vue'
 import type { DateRange } from 'reka-ui'
 import { inventorySearchKey, exceptionSearchKey } from './inventorySearch'
 import { stockLocationKey, stockRestricted, stockStateMatches, sortStockRows, type StockSort, type StockState } from './stockLedger'
 
-const props = defineProps<{ rows: WarehouseBatch[]; warehouse: WarehouseDomain; canOperate: boolean; canBind?: boolean; loading: boolean; title?: string; restrictedOnly?: boolean }>()
+const props = defineProps<{ rows: WarehouseBatch[]; warehouse: WarehouseDomain; canOperate: boolean; canBind?: boolean; canCorrectMetadata?: boolean; loading: boolean; title?: string; restrictedOnly?: boolean }>()
 const emit = defineEmits<{ action: [kind: 'ISSUE' | 'TRANSFER' | 'LOCATION_BIND', batchId: string]; refresh: []; bulk: [ids: string[]] }>()
 const fabric = computed(() => props.warehouse === 'fabric')
+const displayQuantity = (value: string | number | null | undefined) => fabric.value ? fabricQuantity(value) : value
+const showSelection = computed(() => !props.restrictedOnly && (!fabric.value || props.canOperate))
 const headerSearch = inject(props.restrictedOnly ? exceptionSearchKey : inventorySearchKey, undefined)
 const useHeaderSearch = computed(() => fabric.value && headerSearch?.active.value)
 const localSearch = ref('')
 const search = computed({ get: () => useHeaderSearch.value ? headerSearch!.search.value : localSearch.value, set: value => { if (useHeaderSearch.value) headerSearch!.search.value = value; else localSearch.value = value } })
 const location = ref(''), onlyStock = ref(true), page = ref(0), selected = ref<WarehouseBatch>()
+const editingMetadata = ref(false)
+let refreshBatch = ''
+const metadataAllowed = computed(() => fabric.value && props.canCorrectMetadata && selected.value?.metadata_editable)
+function metadataSaved() {
+  refreshBatch = selected.value?.id ?? ''
+  editingMetadata.value = false
+  emit('refresh')
+}
 const warehouseName = ref(''), category = ref(''), unit = ref(''), counterparty = ref('')
 const stockState = ref<StockState>('IN_STOCK'), sort = ref<StockSort>('DEFAULT'), moreFilters = ref(false)
 const restriction = ref('')
@@ -52,8 +66,15 @@ const visible = computed(() => filtered.value.slice(page.value * 30, page.value 
 const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / 30)))
 watch([search, location, onlyStock, warehouseName, category, unit, counterparty, stockState, sort, dateFrom, dateTo, restriction], () => { page.value = 0 })
 watch(warehouseName, () => { if (!locations.value.some(row => row.id === location.value)) location.value = '' })
-watch(() => [props.rows, props.canOperate], () => { page.value = Math.min(page.value, pages.value - 1); selected.value = undefined; checked.value = checked.value.filter(id => props.canOperate && props.rows.some(row => row.id === id && stockStateMatches(row, 'AVAILABLE'))) })
+watch(() => [props.rows, props.canOperate], () => {
+  page.value = Math.min(page.value, pages.value - 1)
+  selected.value = fabric.value && refreshBatch ? props.rows.find(row => row.id === refreshBatch) : undefined
+  refreshBatch = ''
+  checked.value = checked.value.filter(id => props.canOperate && props.rows.some(row => row.id === id && stockStateMatches(row, 'AVAILABLE')))
+})
+watch(() => selected.value?.id, () => { editingMetadata.value = false })
 const restricted = stockRestricted
+const needsLocation = (row: WarehouseBatch) => !row.location_verified && Number(row.quantity) > 0
 const canIssue = (row: WarehouseBatch) => props.canOperate && row.location_verified && Number(row.quantity) > 0 && !restricted(row) && !props.loading
 const canTransfer = (row: WarehouseBatch) => props.canOperate && row.location_verified && Number(row.quantity) > 0 && !props.loading
 const selectable = computed(() => visible.value.filter(canIssue))
@@ -66,6 +87,7 @@ function start(kind: 'ISSUE' | 'TRANSFER' | 'LOCATION_BIND', row: WarehouseBatch
   emit('action', kind, row.id)
 }
 const receiptsPath = computed(() => `/modules/pmc-warehouse/${props.warehouse === 'fabric' ? 'fabric-warehouse' : 'semi-finished-warehouse'}/receipts?factory=huakang-c&view=history`)
+const movementsPath = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory=huakang-c&view=movements'
 </script>
 
 <template>
@@ -77,9 +99,9 @@ const receiptsPath = computed(() => `/modules/pmc-warehouse/${props.warehouse ==
     <div class="stock-totals" aria-label="当前库存概况">
       <div><span>{{ fabric && hasFilters ? '筛选内' : '' }}在库{{ warehouse === 'fabric' ? '物料' : '产品状态' }}</span><strong>{{ materialCount }}<small>种</small></strong></div>
       <div><span>在库批次</span><strong>{{ inStock.length }}<small>批</small></strong></div>
-      <div class="stock-total-quantity"><span>{{ fabric && hasFilters ? '筛选内库存' : '库存' }}合计 · 按原单位</span><strong v-if="!totals.length">—</strong><strong v-for="total in totals" :key="total.unit">{{ total.quantity }}<small>{{ total.unit }}</small></strong></div>
+      <div class="stock-total-quantity"><span>{{ fabric && hasFilters ? '筛选内库存' : '库存' }}合计 · 按原单位</span><strong v-if="!totals.length">—</strong><strong v-for="total in totals" :key="total.unit">{{ displayQuantity(total.quantity) }}<small>{{ total.unit }}</small></strong></div>
     </div>
-    <div class="stock-filters">
+    <div class="stock-filters" :class="{ 'fabric-filter-grid fabric-filter-surface': fabric }">
       <label v-if="!useHeaderSearch" class="stock-search"><span>查找物料</span><div><Search :size="16" /><input v-model="search" type="search" aria-label="查找库存物料" placeholder="物料名称、编码、缸号或送货单号" /></div></label>
       <label v-if="fabric"><span>仓库</span><select v-model="warehouseName" aria-label="库存仓库"><option value="">全部仓库</option><option v-for="name in warehouses" :key="name" :value="name">{{ name }}</option></select></label>
       <label><span>仓位</span><select v-model="location" aria-label="库存仓位"><option value="">全部仓位</option><option v-for="value in locations" :key="value.id" :value="value.id">{{ value.label }}</option></select></label>
@@ -91,34 +113,35 @@ const receiptsPath = computed(() => `/modules/pmc-warehouse/${props.warehouse ==
         <Button variant="outline" :aria-expanded="moreFilters" aria-controls="stock-more-filters" @click="moreFilters = !moreFilters">{{ moreFilters ? '收起筛选' : '更多筛选' }}{{ advancedCount ? `（${advancedCount}）` : '' }}</Button>
       </template>
       <label v-else class="stock-checkbox"><input v-model="onlyStock" type="checkbox" />只看有库存</label>
-      <Button v-if="fabric || hasFilters" variant="ghost" :disabled="!hasFilters" @click="resetFilters">重置筛选</Button>
+      <FabricClearFilters v-if="fabric" :disabled="!hasFilters" @click="resetFilters" />
+      <Button v-else-if="hasFilters" variant="ghost" @click="resetFilters">重置筛选</Button>
     </div>
-    <div v-if="fabric" v-show="moreFilters" id="stock-more-filters" class="stock-more-filters">
+    <div v-if="fabric" v-show="moreFilters" id="stock-more-filters" class="stock-more-filters fabric-filter-grid fabric-filter-surface">
       <label>来源单位<select v-model="counterparty" aria-label="库存来源单位"><option value="">全部来源单位</option><option v-for="name in counterparties" :key="name" :value="name">{{ name }}</option></select></label>
       <label>原单位<select v-model="unit" aria-label="库存原单位"><option value="">全部单位</option><option v-for="value in units" :key="value" :value="value">{{ value }}</option></select></label>
-      <div class="stock-date-filter"><span>入库日期</span><DateRangeFilter v-model="dates" label="库存入库日期范围" /></div>
+      <div class="stock-date-filter fabric-filter-calendar"><span>入库日期</span><DateRangeFilter v-model="dates" label="库存入库日期范围" /></div>
       <small>按本批次原入库日期筛选，调仓不会重置日期。</small>
     </div>
     <div v-if="rows.some(row => !row.location_verified && Number(row.quantity) > 0)" class="stock-location-notice">部分旧记录的仓位尚未核实，数量保留；请先建立仓位，再由有更正权限的人员点击“核实仓位”。</div>
     <div class="stock-selection"><template v-if="checked.length || !fabric"><span>已选 <b>{{ checked.length }}</b> 项库存</span><Button size="sm" :disabled="!checked.length || loading || !canOperate" @click="emit('bulk', checked)">登记所选库存出库</Button><Button size="sm" variant="ghost" :disabled="!checked.length" @click="checked = []">清空选择</Button><template v-if="fabric && hiddenSelectionCount"><span class="stock-selection-warning">其中 {{ hiddenSelectionCount }} 项不在当前页</span><Button size="sm" variant="outline" @click="checked = checked.filter(id => visible.some(row => row.id === id))">仅保留当前页选择</Button></template></template><span v-else>{{ restrictedOnly ? '受限批次不可出库；调仓后仍保留原限制。' : canOperate ? '勾选库存可批量出库；也可在行内办理出库或调仓。' : '当前为只读查看，可打开详情追溯批次。' }}</span><span v-if="fabric" class="stock-result-count">{{ hasFilters ? '筛选结果' : '当前列表' }} {{ filtered.length }} 批</span></div>
     <div class="stock-table-wrap">
       <table class="stock-table" aria-label="库存物料与仓位">
-        <thead><tr><th v-if="!restrictedOnly" class="stock-check"><input type="checkbox" aria-label="选择当前页可出库库存" :checked="!!selectable.length && selectable.every(row => checked.includes(row.id))" :indeterminate="partlySelected" :disabled="!selectable.length" @change="selectVisible" /></th><th>物料名称 / 编码</th><th v-if="warehouse === 'semi'">加工状态</th><th class="stock-number">当前库存</th><th>仓位</th><th>缸号 / 卷号</th><th>{{ fabric ? '入库日期 / 来源' : '入账日期 / 送货依据' }}</th><th class="stock-action-column">操作</th></tr></thead>
+        <thead><tr><th v-if="showSelection" class="stock-check"><input type="checkbox" aria-label="选择当前页可出库库存" :checked="!!selectable.length && selectable.every(row => checked.includes(row.id))" :indeterminate="partlySelected" :disabled="!selectable.length" @change="selectVisible" /></th><th>物料名称 / 编码</th><th v-if="warehouse === 'semi'">加工状态</th><th class="stock-number">当前库存</th><th>仓位</th><th>缸号 / 卷号</th><th>{{ fabric ? '入库日期 / 来源' : '入账日期 / 送货依据' }}</th><th class="stock-action-column">操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
-          <td v-if="!restrictedOnly" class="stock-check"><input v-model="checked" type="checkbox" :value="row.id" :disabled="!canIssue(row)" :aria-label="`选择库存 ${row.id}`" /></td>
-          <td data-label="物料" class="stock-material"><strong>{{ row.item_name }}</strong><small>{{ row.item_code }} <span v-if="fabric" class="stock-category">{{ categoryLabels[row.material_category] || '分类待核对' }}</span></small></td>
+          <td v-if="showSelection" class="stock-check"><input v-model="checked" type="checkbox" :value="row.id" :disabled="!canIssue(row)" :aria-label="`选择库存 ${row.id}`" /></td>
+          <td data-label="物料" class="stock-material"><strong>{{ row.item_name }}</strong><small>{{ row.item_code }} <span v-if="fabric" class="stock-category">{{ categoryLabels[row.material_category] || '分类待核对' }}</span></small><small v-if="fabric">客户 · {{ fabricCustomerLabel(row.customer_name) }}</small></td>
           <td v-if="warehouse === 'semi'" data-label="加工状态">{{ row.process_state || '—' }}</td>
-          <td data-label="当前库存" class="stock-number"><strong>{{ row.quantity }}</strong><span class="stock-unit">{{ row.unit }}</span><small v-if="row.opening_quantity">期初 {{ row.opening_quantity }}</small><small v-if="row.adjustment_quantity && Number(row.adjustment_quantity)">盘点调整 {{ row.adjustment_quantity }}</small><small>累计入 {{ row.inbound_quantity ?? '—' }} · 出 {{ row.outbound_quantity ?? '—' }}</small><small v-if="row.transfer_quantity && Number(row.transfer_quantity)">调仓净额 {{ row.transfer_quantity }}</small><small v-if="restricted(row)" class="stock-restriction">{{ row.quality_status === 'HOLD' ? '暂停出库' : '不合格，暂不可出库' }}</small></td>
+          <td data-label="当前库存" class="stock-number"><strong>{{ displayQuantity(row.quantity) }}</strong><span class="stock-unit">{{ row.unit }}</span><small v-if="row.opening_quantity">期初 {{ displayQuantity(row.opening_quantity) }}</small><small v-if="row.adjustment_quantity && Number(row.adjustment_quantity)">盘点调整 {{ displayQuantity(row.adjustment_quantity) }}</small><small>累计入 {{ displayQuantity(row.inbound_quantity ?? '—') }} · 出 {{ displayQuantity(row.outbound_quantity ?? '—') }}</small><small v-if="fabric && Number(row.rework_quantity) > 0">委外退厂返工 {{ displayQuantity(row.rework_quantity) }} {{ row.unit }}</small><small v-if="fabric && Number(row.supplier_returned_quantity) > 0">退供应商 {{ displayQuantity(row.supplier_returned_quantity) }} {{ row.unit }}</small><small v-if="row.transfer_quantity && Number(row.transfer_quantity)">调仓净额 {{ displayQuantity(row.transfer_quantity) }}</small><small v-if="restricted(row)" class="stock-restriction">{{ row.quality_status === 'HOLD' ? '暂停出库' : '不合格，暂不可出库' }}</small></td>
           <td data-label="仓位"><span class="stock-bin">{{ row.location_label || row.location || '未填仓位' }}</span><small v-if="!row.location_verified" class="stock-restriction">仓位待核实</small><small v-else-if="row.location_status !== 'ACTIVE'">仓位已停用 · 可出不可入</small></td>
           <td data-label="缸号 / 卷号"><span>{{ row.lot || '—' }}</span><small v-if="row.roll_no">卷号 {{ row.roll_no }}</small></td>
-          <td :data-label="fabric ? '入库日期 / 来源' : '入账日期 / 送货依据'"><span>{{ row.received_on || '日期未记录' }}</span><small v-if="fabric && row.counterparty">{{ row.counterparty }}</small><small>{{ row.source_no || '系统收发单，见详情' }}</small></td>
-          <td class="stock-actions"><Button v-if="!row.location_verified && Number(row.quantity) > 0" size="sm" :disabled="!canBind || loading" @click="start('LOCATION_BIND', row)">核实仓位</Button><template v-else><Button v-if="!restrictedOnly" size="sm" :disabled="!canIssue(row)" :title="restricted(row) ? '已有暂停或不合格记录，请交 QC 处理' : ''" @click="start('ISSUE', row)">出库</Button><Button size="sm" variant="outline" :disabled="!canTransfer(row)" @click="start('TRANSFER', row)">调仓</Button></template><Button size="sm" variant="ghost" @click="selected = row">详情</Button></td>
+          <td :data-label="fabric ? '入库日期 / 来源' : '入账日期 / 送货依据'"><span>{{ row.received_on || '日期未记录' }}</span><small v-if="fabric && row.counterparty">{{ row.counterparty }}</small><small>{{ row.source_no || '系统收发单，见详情' }}</small><small v-if="fabric && row.receipt_note" class="line-clamp-2" :title="row.receipt_note">{{ row.receipt_note }}</small></td>
+          <td class="stock-actions"><Button v-if="needsLocation(row)" v-show="!fabric || canBind" size="sm" :disabled="!canBind || loading" @click="start('LOCATION_BIND', row)">核实仓位</Button><template v-else-if="!fabric || canOperate"><Button v-if="!restrictedOnly" size="sm" :disabled="!canIssue(row)" :title="restricted(row) ? '已有暂停或不合格记录，请交 QC 处理' : ''" @click="start('ISSUE', row)">出库</Button><Button size="sm" variant="outline" :disabled="!canTransfer(row)" @click="start('TRANSFER', row)">调仓</Button></template><Button size="sm" variant="ghost" @click="selected = row">详情</Button></td>
         </tr></tbody>
       </table>
     </div>
-    <div v-if="!filtered.length" class="stock-empty" role="status"><Package :size="28" /><strong>{{ rows.length ? '没有符合筛选条件的库存' : restrictedOnly ? '暂无受限库存' : '还没有实际入库记录' }}</strong><p>{{ rows.length ? fabric ? '重置筛选，或选择“全部库存”查看已清零批次。' : '清空筛选或取消“只看有库存”后重试。' : restrictedOnly ? '当前没有历史暂停或不合格批次。' : '实际收料保存后，物料和仓位会显示在这里。' }}</p><Button v-if="fabric && hasFilters" variant="outline" size="sm" @click="resetFilters">重置筛选</Button></div>
+    <div v-if="!filtered.length" class="stock-empty" role="status"><Package :size="28" /><strong>{{ rows.length ? '没有符合筛选条件的库存' : restrictedOnly ? '暂无受限库存' : '还没有实际入库记录' }}</strong><p>{{ rows.length ? fabric ? '可以清空筛选，或选择“全部库存”查看已清零批次。' : '清空筛选或取消“只看有库存”后重试。' : restrictedOnly ? '当前没有历史暂停或不合格批次。' : '实际收料保存后，物料和仓位会显示在这里。' }}</p><FabricClearFilters v-if="fabric && hasFilters" @click="resetFilters" /></div>
     <footer class="stock-footer"><span>共 {{ filtered.length }} 个批次<span v-if="filtered.length"> · 显示 {{ page * 30 + 1 }}–{{ Math.min((page + 1) * 30, filtered.length) }}</span></span><div><Button size="sm" variant="outline" :disabled="page === 0" @click="page--">上一页</Button><span>{{ page + 1 }} / {{ pages }}</span><Button size="sm" variant="outline" :disabled="page + 1 >= pages" @click="page++">下一页</Button></div></footer>
-    <p class="stock-footnote">数量来自已登记收发、期初库存及盘点差异；尚未导入的历史实物不计入。质检由 QC 模块负责。</p>
+    <p class="stock-footnote">数量来自已登记收发、期初库存及盘点差异；尚未导入的历史实物不计入。质检由 QC 模块负责。<template v-if="fabric && !restrictedOnly">车间退料、退给供应商及冲销请到<RouterLink :to="movementsPath">收发记录</RouterLink>办理。</template></p>
     <WarehouseDetailDialog v-if="fabric && selected" title="库存批次详情" :icon="Package" close-label="关闭库存批次详情" @close="selected = undefined">
       <template #status>
         <span v-if="restricted(selected)" class="fabric-detail-badge" data-tone="warning">{{ selected.quality_status === 'HOLD' ? '暂停发料' : '不合格' }}</span>
@@ -128,7 +151,8 @@ const receiptsPath = computed(() => `/modules/pmc-warehouse/${props.warehouse ==
       <section class="fabric-detail-overview" aria-label="批次概览">
         <div class="fabric-detail-identity"><h3>{{ selected.item_name }}</h3><p>{{ [categoryLabels[selected.material_category], selected.item_code].filter(Boolean).join(' · ') }}</p></div>
         <dl class="fabric-detail-metrics">
-          <div><dt>当前库存</dt><dd><strong>{{ selected.quantity }}</strong> <small>{{ selected.unit }}</small></dd></div>
+          <div><dt>当前库存</dt><dd><strong>{{ displayQuantity(selected.quantity) }}</strong> <small>{{ selected.unit }}</small></dd></div>
+          <div v-if="Number(selected.rework_quantity) > 0"><dt>委外退厂返工</dt><dd>{{ displayQuantity(selected.rework_quantity) }} {{ selected.unit }}</dd></div>
           <div><dt>仓位</dt><dd>{{ selected.location_label || selected.location || '未记录' }}</dd></div>
         </dl>
       </section>
@@ -142,7 +166,8 @@ const receiptsPath = computed(() => `/modules/pmc-warehouse/${props.warehouse ==
           <div v-if="selected.source_no"><dt>来源凭证</dt><dd>{{ selected.source_no }}</dd></div>
           <div v-if="selected.production_no"><dt>生产 / 放产单号</dt><dd>{{ selected.production_no }}</dd></div>
           <div v-if="selected.style_no"><dt>货号</dt><dd>{{ selected.style_no }}</dd></div>
-          <div v-if="selected.customer_name"><dt>客户名称</dt><dd>{{ selected.customer_name }}</dd></div>
+          <div><dt>客户名称</dt><dd>{{ fabricCustomerLabel(selected.customer_name) }}</dd></div>
+          <div v-if="selected.receipt_note" class="wide"><dt>收料备注</dt><dd>{{ selected.receipt_note }}</dd></div>
           <div v-if="selected.material_detail" class="wide"><dt>物料明细</dt><dd>{{ selected.material_detail }}</dd></div>
         </dl>
       </section>
@@ -153,14 +178,20 @@ const receiptsPath = computed(() => `/modules/pmc-warehouse/${props.warehouse ==
           <div v-if="selected.source_document" class="wide"><dt>来源记录编号</dt><dd class="fabric-detail-code">{{ selected.source_document }}</dd></div>
         </dl>
       </details>
-      <template #actions>
+      <FabricReceiptMetadataHistory v-if="fabric && canCorrectMetadata && selected.metadata_history?.length" :events="selected.metadata_history" />
+      <template v-if="metadataAllowed || (needsLocation(selected) ? canBind : canOperate)" #actions>
+        <Button v-if="metadataAllowed" type="button" variant="outline" :disabled="loading" @click="editingMetadata = true">{{ selected.metadata_customer_only ? '更正客户名称' : '更正缸卷号 / 客户' }}</Button>
+
         <Button v-if="!selected.location_verified && Number(selected.quantity) > 0" :disabled="!canBind || loading" @click="start('LOCATION_BIND', selected)">核实仓位</Button>
-        <template v-else>
+        <template v-else-if="canOperate">
           <Button variant="outline" :disabled="!canTransfer(selected)" @click="start('TRANSFER', selected)"><MoveHorizontal :size="16" />调仓</Button>
           <Button v-if="!restrictedOnly" :disabled="!canIssue(selected)" @click="start('ISSUE', selected)">办理出库</Button>
         </template>
       </template>
     </WarehouseDetailDialog>
+    <FabricReceiptMetadataDialog v-if="editingMetadata && metadataAllowed && selected" :target="{ batch_id: selected.id }"
+      @close="editingMetadata = false" @saved="metadataSaved" />
+
     <Teleport to="body"><div v-if="!fabric && selected" class="stock-detail-overlay" @click.self="selected = undefined"><FocusScope as-child loop trapped><section class="stock-detail" role="dialog" aria-modal="true" aria-label="库存批次详情" @keydown.esc.prevent="selected = undefined">
       <header><div><h2>{{ selected.item_name }}</h2><p>{{ selected.item_code }}</p></div><Button variant="outline" @click="selected = undefined">关闭详情</Button></header>
       <dl><template v-if="warehouse === 'fabric' && (selected.style_no || selected.customer_name || selected.material_detail)"><div><dt>货号</dt><dd>{{ selected.style_no || '未记录' }}</dd></div><div><dt>客户名称</dt><dd>{{ selected.customer_name || '未记录' }}</dd></div><div><dt>物料明细</dt><dd>{{ selected.material_detail || '未记录' }}</dd></div></template><div><dt>当前库存</dt><dd>{{ selected.quantity }} {{ selected.unit }}</dd></div><div><dt>仓位</dt><dd>{{ selected.location_label || selected.location }}</dd></div><div><dt>缸号 / 批号</dt><dd>{{ selected.lot || '—' }}</dd></div><div><dt>卷号</dt><dd>{{ selected.roll_no || '—' }}</dd></div><div v-if="warehouse === 'semi'"><dt>加工状态</dt><dd>{{ selected.process_state }}</dd></div><div><dt>入账日期</dt><dd>{{ selected.received_on }}</dd></div><div><dt>来源单位</dt><dd>{{ selected.counterparty || '—' }}</dd></div><div><dt>送货依据</dt><dd>{{ selected.source_no || '未另填凭证' }}</dd></div><div><dt>生产 / 放产单</dt><dd>{{ selected.production_no || '—' }}</dd></div><div class="full"><dt>完整批次编号</dt><dd>{{ selected.id }}</dd></div><div class="full"><dt>来源记录编号</dt><dd>{{ selected.source_document }}</dd></div></dl>

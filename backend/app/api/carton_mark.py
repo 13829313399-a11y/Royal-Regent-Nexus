@@ -96,12 +96,14 @@ async def quick_upload(request: Request, factory_id: str, metadata: str = Form(.
     try: body=quick_schema.Upload.model_validate_json(metadata)
     except ValidationError as exc: raise HTTPException(422,'快速资料参数不正确') from exc
     asset_access.writes()
-    if body.owner_department=='supplier':asset_access.owner(db,user,factory_id,'supplier',supplier=True)
-    else:asset_access.owner(db,user,factory_id,body.owner_department)
+    department,_=asset_access.owner(db,user,factory_id,body.owner_department,supplier=body.owner_department=='supplier')
     db.rollback()
     content=await file.read(20*1024*1024+1) if file else None
     try:
-        prepared=await run_in_threadpool(quick_assets.prepare,body,file.filename if file else None,content)
+        known_contracts = ()
+        if file and content and not body.text and len(content) <= 20 * 1024 * 1024:
+            known_contracts = await run_in_threadpool(quick_assets.upload_contracts, db, user, factory_id, department, body.target_scope)
+        prepared=await run_in_threadpool(quick_assets.prepare,body,file.filename if file else None,content,known_contracts)
     except CartonMarkDocumentConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CartonMarkDocumentError as exc:

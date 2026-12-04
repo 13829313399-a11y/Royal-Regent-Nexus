@@ -73,6 +73,7 @@ def test_request_partial_issue_receipt_return_close_single_inventory(bridge):
     assert send(p,'request',body)==r
     assert warehouse_view(p)['stock'][0]['quantity']=='20'
     issued=issue(p,r)
+    assert issued['data']['source_no'] == r['data']['source_no']
     assert warehouse_view(p)['stock'][0]['quantity']=='16'
     receipt=send(p,'receive',decision(p,issued,quantity='2.5'))
     assert ledger(p)['requests'][0]['issues'][0]['received_quantity']=='2.5'
@@ -112,10 +113,17 @@ def test_monthly_source_counts_cutting_issues_returns_and_corrections(bridge):
 
     assert monthly(source='CUTTING')['details'] == []
     warehouse_post(p, 'ISSUE', batch_id=p.stock_id, quantity='2', counterparty='R01')
-    issued = issue(p, request)
+    issue_fields = dict(request_id=str(uuid4()), expected_revision=warehouse_view(p)['revision'],
+                        original_id=request['id'], batch_id=p.stock_id, quantity='4', counterparty='R01',
+                        source_no='CUT-PAPER-001')
+    issued = warehouse_post(p, 'ISSUE', **issue_fields)
+    assert issued['data']['source_no'] == 'CUT-PAPER-001'
+    assert warehouse_post(p, 'ISSUE', **issue_fields) == issued
+    warehouse_post(p, 'ISSUE', status=409, **(issue_fields | {'source_no': 'CUT-PAPER-002'}))
     signed = send(p, 'receive', decision(p, issued, quantity='2.5'))
     returned = warehouse_post(p, 'RETURN', original_id=issued['id'], quantity='1', location_id='bin')
     active = monthly(source='CUTTING')
+    assert next(row['source_no'] for row in active['details'] if row['id'] == issued['id']) == 'CUT-PAPER-001'
     assert active['totals'][0]['net_outbound'] == '3'
     assert {row['id'] for row in active['details']} == {issued['id'], returned['id']}
     assert monthly(source='MANUAL')['totals'][0]['net_outbound'] == '2'

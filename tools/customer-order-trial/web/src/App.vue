@@ -54,7 +54,8 @@ const reconciliationProductNo = computed(() => {
 })
 const reasonInvalid = computed(() => reason.value.trim().length > 500)
 const canSaveLink = computed(() => !existingOrder.value.enabled || Boolean(existingOrder.value.lineId && existingOrder.value.expectedRevision > 0 && existingOrder.value.reason.trim().length >= 4 && existingOrder.value.reason.trim().length <= 500))
-const canConfirm = computed(() => Boolean(preview.value?.rows.length && !controls.value.unresolved.length && !reasonInvalid.value && !busy.value))
+const canConfirm = computed(() => Boolean(preview.value && !controls.value.unresolved.length && !reasonInvalid.value && !busy.value))
+const generationPending = computed(() => preview.value?.generation_notice?.mode === 'pending')
 const quantityReconciliationId = computed(() => quantityReconciliationRowId(
   preview.value, sourceKind.value, existingOrder.value, existingOrder.value.target, controls.value.overrides,
 ))
@@ -198,7 +199,9 @@ async function confirm(kind: 'save' | 'export') {
       message.value = `本机订单保存完成：新增 ${result.created_count} 条，已有 ${result.existing_count} 条，关联修订 ${result.reconciled_count} 条。请在订单台账核对；排期副本可到文件历史下载。`
     } else {
       retainDownload(await api.export(body))
-      message.value = '客户排期已生成并保存到本机文件历史。需要台账及发送、走货记录时，请另点“确认并保存订单”。'
+      message.value = generationPending.value
+        ? '待核对文件已生成并保存到本机文件历史。请查看文件中的未识别来源及已识别结果，再补充待核对内容。'
+        : '客户排期已生成并保存到本机文件历史。需要台账及发送、走货记录时，请另点“确认并保存订单”。'
     }
   } catch (error) { failure.value = await errorMessage(error) }
   finally { busy.value = '' }
@@ -235,6 +238,11 @@ onBeforeUnmount(() => { sequence += 1; clearDownload() })
         <p v-if="message" class="notice success" role="status">{{ message }}</p>
         <SectionPanel v-if="preview" title="预览与人工核对" :subtitle="`${preview.po_file_count} 份 PO · ${preview.rows.length} 条明细 · 输出 ${preview.output_file_name}`">
           <div class="trial-actions"><StatusPill :label="`原始有效 ${preview.summary.valid}`" tone="teal" /><StatusPill :label="`提醒 ${preview.summary.warning}`" tone="amber" /><StatusPill :label="`仍待处理 ${controls.unresolved.length}`" :tone="controls.unresolved.length ? 'red' : 'teal'" /></div>
+          <div v-if="generationPending" class="notice warning" data-testid="generation-pending" role="status">
+            <strong>识别待核对，可先生成文件</strong>
+            <p>{{ preview.generation_notice?.message }}</p>
+            <p>未识别来源及已识别结果会列在输出文件的待核对页，可下载后补充；没有识别到明细时也可生成。</p>
+          </div>
           <ul v-if="preview.warnings.length" class="notice warning"><li v-for="(warning, index) in preview.warnings" :key="index">{{ warning }}</li></ul>
           <div v-if="pendingInformationItems.length" class="notice warning" data-testid="pending-information" role="status">
             <strong>资料待补：{{ pendingInformationItems.length }} 项</strong>

@@ -3,8 +3,8 @@
 .warehouse-shell.fabric-warehouse-presentation {
   --fabric-page-title: 20px;
   --fabric-page-gutter: 24px;
-  --fabric-page-heading-space: 20px;
-  --fabric-body-size: 13px;
+  --fabric-page-heading-space: 18px;
+  --fabric-body-size: 14px;
   --fabric-meta-size: 12px;
 }
 
@@ -82,7 +82,13 @@
   .warehouse-operation-toolbar.fabric-inventory-toolbar, .stock-filters,
   .stock-more-filters, .activity-filters, .monthly-filters, .setup-filters
 ) {
-  padding: 14px var(--fabric-page-gutter);
+  padding: 12px var(--fabric-page-gutter);
+}
+
+.fabric-warehouse-presentation #warehouse-main :is(
+  .fabric-follow-up, .fabric-selection-toolbar
+) {
+  padding-inline: var(--fabric-page-gutter);
 }
 
 .fabric-warehouse-presentation #warehouse-main :is(
@@ -186,6 +192,157 @@
 }
 
 .fabric-warehouse-presentation #warehouse-main .fabric-closing-pending .warehouse-empty button { margin-top: 16px; }
+
+/* Receipt-history filters are the model for fabric list pages. Keep document
+   forms and the semi-finished warehouse outside this layout. */
+.fabric-filter-grid, .fabric-filter-clear { --fabric-filter-height: 36px; }
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-surface {
+  padding: 12px var(--fabric-page-gutter);
+  background: var(--color-gray-50);
+  border-bottom: 1px solid var(--border);
+}
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: end;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid > :is(label, .fabric-filter-calendar, .fabric-filter-search-field) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 4px;
+  min-width: 0;
+  width: auto;
+  max-width: 280px;
+  flex: 1 1 150px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid > .fabric-filter-calendar {
+  flex-basis: 210px;
+}
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid label > span { margin: 0; }
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid :is(select, input:not([type='checkbox']), .fabric-filter-calendar button) {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: white;
+  color: var(--foreground);
+  font-size: var(--fabric-body-size);
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-calendar button {
+  justify-content: space-between;
+}
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-calendar button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fabric-warehouse-presentation #warehouse-main .receipt-records-query { width: 100%; }
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid :is(.stock-search > div, .receipt-records-search) {
+  min-width: 0;
+  height: 36px;
+  background: white;
+}
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid :is(.stock-search, .receipt-records-search) input {
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+}
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid :is(select, input, button):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid > .fabric-filter-check {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  justify-content: start;
+  gap: 8px;
+  height: 36px;
+}
+
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid :is(button, .fabric-import-link),
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-clear {
+  height: 36px;
+  min-height: 36px;
+}
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-clear {
+  border-color: var(--border);
+  background: white;
+  color: var(--foreground);
+}
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-grid > :is(small, span) {
+  align-self: end;
+  padding-block: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.fabric-warehouse-presentation #warehouse-main .fabric-filter-extra-fields {
+  margin-top: 12px;
+  padding: 12px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+@media (min-width: 1240px) {
+  .fabric-warehouse-presentation #warehouse-main .receipt-records-controls > .receipt-sort-field {
+    flex-basis: 190px;
+  }
+}
+@media (max-width: 1239px) {
+  .fabric-warehouse-presentation #warehouse-main .fabric-filter-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .fabric-warehouse-presentation #warehouse-main .fabric-filter-grid > :is(label, .fabric-filter-calendar, .fabric-filter-search-field) {
+    max-width: none;
+    width: 100%;
+  }
+  .fabric-warehouse-presentation #warehouse-main .receipt-records-toolbar-actions {
+    grid-column: span 2;
+    justify-content: start;
+  }
+}
+@media (max-width: 899px) {
+  .fabric-warehouse-presentation #warehouse-main .fabric-filter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 599px) {
+  .fabric-warehouse-presentation #warehouse-main .fabric-filter-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 8px;
+  }
+  .fabric-warehouse-presentation #warehouse-main .fabric-filter-grid > :is(label, .fabric-filter-calendar, .fabric-filter-search-field) {
+    flex: 1 0 100%;
+  }
+  .fabric-warehouse-presentation #warehouse-main .fabric-filter-grid > .fabric-filter-check {
+    flex-basis: 100%;
+  }
+}
 
 /* Dashboard section titles are deliberately one level below the page title. */
 .fabric-warehouse-presentation #warehouse-main .fabric-dashboard h2 { font-size: 16px; font-weight: 600; }

@@ -1,11 +1,11 @@
 import io
 import importlib
-from datetime import date
 from decimal import Decimal
 from uuid import uuid4
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from app.core.time import business_today
 from test_molding_sample_api import login_as
 from warehouse_location_fixtures import make_client
 from test_warehouse_operations import payload, post, workspace, quality
@@ -43,7 +43,7 @@ def count(client, ids):
 
 
 def act(client, doc, action='POST', actual='7.000001', **changes):
-    body=dict(factory_id='huakang-c',request_id=str(uuid4()),expected_revision=doc['revision'],action=action,business_date=date.today().isoformat(),confirmed=True,reason='核对实物',
+    body=dict(factory_id='huakang-c',request_id=str(uuid4()),expected_revision=doc['revision'],action=action,business_date=business_today(),confirmed=True,reason='核对实物',
         lines=[dict(batch_id=l['batch_id'],actual=actual,reason='核实差异') for l in doc['lines']])
     body.update(changes)
     return client.post(BASE+'/counts/'+doc['id'],json=body),body
@@ -87,11 +87,13 @@ def test_opening_invalid_rows_and_stale_preview_never_partially_post(monkeypatch
     with make_client(monkeypatch) as client:
         login_as(client,'admin')
         for changed in [{'期初数量':'0'},{'期初数量':'1.0000001'},{'物料编码':12},{'期初数量':'=SUM(1,2)'},{'仓位':'不存在'},{'缸号':''},
-                        {'货号':''},{'货号':7},{'客户名称':' '},{'物料明细':''},{'仓位':'未分类位'}]:
+                        {'货号':''},{'货号':7},{'物料明细':''},{'仓位':'未分类位'}]:
             content=book([line(),line(**{'来源行号':'002','物料编码':'00013',**changed})])
             result=preview(client,content).json();assert result['error_count']>0
             assert apply(client,content,result).status_code==422
             assert workspace(client)['stock']==[]
+        optional=preview(client,book([line(**{'客户名称':' '})])).json()
+        assert optional['error_count']==0 and optional['rows'][0]['customer_name']==''
         content=book();result=preview(client,content).json()
         existing=post(client,payload(client,'RECEIPT',lot='别的缸号'))
         assert apply(client,content,result).status_code==409
@@ -115,7 +117,7 @@ def test_count_drafts_zero_variance_replay_and_prior_issue_correction_protection
         posted,body=act(client,doc,actual='7');assert posted.status_code==200,posted.text
         assert client.post(BASE+'/counts/'+doc['id'],json=body).json()==posted.json()
         assert act(client,doc,actual='7')[0].status_code==409
-        post(client,payload(client,'CORRECTION',original_id=issue['id'],business_date=date.today().isoformat()),status=409)
+        post(client,payload(client,'CORRECTION',original_id=issue['id'],business_date=business_today()),status=409)
         assert workspace(client)['stock'][0]['quantity']=='7'
         # Generic operation endpoint cannot bypass the specialized posting authority.
         post(client,payload(client,'STOCKTAKE',batch_id=receipt['id'],quantity='20'),status=422)
@@ -154,11 +156,11 @@ def test_count_transfer_and_original_receipt_correction_dependencies(monkeypatch
         receipt=post(client,payload(client,'RECEIPT'))
         move=post(client,payload(client,'TRANSFER',batch_id=receipt['id'],quantity='4',location='A02'))
         doc=count(client,[receipt['id']]);assert act(client,doc,actual='6')[0].status_code==200
-        post(client,payload(client,'CORRECTION',original_id=move['id'],business_date=date.today().isoformat()),status=409)
+        post(client,payload(client,'CORRECTION',original_id=move['id'],business_date=business_today()),status=409)
         from test_fabric_receipt_corrections import original,reverse
         _,original_receipt,_,_=original(client)
         doc=count(client,[original_receipt['batches'][0]['id']]);assert act(client,doc,actual=doc['lines'][0]['snapshot']['quantity'])[0].status_code==200
-        response,_=reverse(client,original_receipt,business_date=date.today().isoformat())
+        response,_=reverse(client,original_receipt,business_date=business_today())
         assert response.status_code==409,response.text
 
 

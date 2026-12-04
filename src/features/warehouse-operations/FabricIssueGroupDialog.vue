@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { fabricQuantity } from './fabricDisplay'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { FocusScope } from 'reka-ui'
@@ -10,6 +11,7 @@ import { pendingGroupCommands, type PendingGroupCommand } from './fabricIssueGro
 import { warehouseRequestId } from './requestIdentity'
 import { quantityText, receiptQuantity } from './receiptQuantities'
 import { remaining } from './operations'
+import { matchesDocument, searchTerm } from './warehouseSearch'
 
 const emit = defineEmits<{ close: []; saved: [] }>()
 const auth = useAuthStore()
@@ -34,9 +36,10 @@ const order = computed({
   get: () => associatedOrder.value || manualOrder.value,
   set: value => { if (!orderReadOnly.value) manualOrder.value = value },
 })
+const requestTerm = computed(() => searchTerm(requestSearch.value))
 const requests = computed(() => eligibleRequests.value.filter(r =>
   (!associatedOrder.value || !requestOrder(r) || requestOrder(r) === associatedOrder.value)
-  && (!requestSearch.value || JSON.stringify(r).toLowerCase().includes(requestSearch.value.toLowerCase()))))
+  && matchesDocument(r, requestTerm.value)))
 const canSaveGroup = computed(() => selected.value.length >= 2 && selected.value.length <= 100
   && !!order.value && !!name.value
   && selected.value.every(id => eligibleRequests.value.some(r => r.id === id) || group.value?.request_ids.includes(id)))
@@ -156,9 +159,12 @@ async function issue() {
     if (!row.batch_id || value === undefined || value <= 0n || pairs.has(key)) { error.value = '请填写有效批次和正数数量，同一领料单的同批次请合并。'; return }
     pairs.add(key); batches.set(row.batch_id, (batches.get(row.batch_id) ?? 0n) + value)
   }
-  if (!lines.value.length || plan.value.demands.some(d => assigned(d.request.id) > (receiptQuantity(d.remaining) ?? 0n))
-    || [...batches].some(([id, q]) => q > (receiptQuantity(plan.value!.candidates.find(b => b.id === id)?.quantity ?? '') ?? 0n))) {
-    error.value = '发料须有明细，且累计不能超过领料单待发量或批次库存。'; return
+  if (!lines.value.length || plan.value.demands.some(d => assigned(d.request.id) > (receiptQuantity(d.available_on_date ?? d.remaining) ?? 0n))
+    || [...batches].some(([id, q]) => {
+      const batch = plan.value!.candidates.find(b => b.id === id)
+      return q > (receiptQuantity(batch?.available_quantity ?? batch?.quantity ?? '') ?? 0n)
+    })) {
+    error.value = '发料须有明细，且累计不能超过领料单待发量或所选日期可发量。'; return
   }
   await command({ kind: 'issue', body: { factory_id: 'huakang-c', group_id: groupId.value, request_id: warehouseRequestId(),
     expected_revision: plan.value.revision, token: plan.value.token, business_date: date.value, confirmed: true,
@@ -180,15 +186,15 @@ async function issue() {
             {{ group ? '沿用配套组订单号。' : associatedOrder ? '订单号已从领料单带入。' : selected.length ? '所选领料单未带订单号，请填写订单 / 放产单号。' : '先勾选领料单，系统会带入已有订单号。' }}
           </p>
           <details :open="!group"><summary>关联领料单 · 已选 {{ selected.length }} 张</summary><input v-model.trim="requestSearch" type="search" aria-label="查找配套领料单" placeholder="查单号、物料、部件或领用方" />
-            <div class="kit-requests"><label v-for="r in requests" :key="r.id" class="kit-check"><input type="checkbox" :checked="selected.includes(r.id)" :disabled="group?.request_ids.includes(r.id)" :aria-label="`关联领料单 ${r.id}`" @change="selectRequest(r.id, ($event.target as HTMLInputElement).checked)" /><span><strong>{{ r.data.source_no }} / {{ r.data.source_line }}</strong> · {{ r.data.counterparty }} · {{ r.data.purpose || '未填部件 / 用途' }}<small>{{ r.data.item_code }} {{ r.data.item_name }} · 待发 {{ remaining(r.data.quantity, r.issued_quantity) }} {{ r.data.unit }} · {{ requestOrder(r) || '未填订单号' }}</small></span></label><p v-if="!requests.length">暂无符合条件的领料单。</p></div>
+            <div class="kit-requests"><label v-for="r in requests" :key="r.id" class="kit-check"><input type="checkbox" :checked="selected.includes(r.id)" :disabled="group?.request_ids.includes(r.id)" :aria-label="`关联领料单 ${r.id}`" @change="selectRequest(r.id, ($event.target as HTMLInputElement).checked)" /><span><strong>{{ r.data.source_no }} / {{ r.data.source_line }}</strong> · {{ r.data.counterparty }} · {{ r.data.purpose || '未填部件 / 用途' }}<small>{{ r.data.item_code }} {{ r.data.item_name }} · 待发 {{ fabricQuantity(remaining(r.data.quantity, r.issued_quantity)) }} {{ r.data.unit }} · {{ requestOrder(r) || '未填订单号' }}</small></span></label><p v-if="!requests.length">暂无符合条件的领料单。</p></div>
           </details><Button type="submit" variant="outline" :disabled="!canSaveGroup">{{ group ? '保存追加关联' : '保存配套组' }}</Button>
         </form>
         <div v-if="group" class="kit-generate"><label>发料日期<input v-model="date" type="date" aria-label="配套发料日期" /></label><Button @click="generate">生成推荐方案</Button></div>
       </fieldset>
       <section v-if="plan" class="kit-plan"><h3>{{ plan.group.order_no }} · {{ plan.group.name }}</h3><p>优先沿用本组已发缸号；尚未发料时优先可满足整组的缸，均不足则先选可供量最大的缸。同缸内按原入库日期发旧料；不足自动补其他缸，各部件按待发量比例分摊。方案不占库存。</p>
         <fieldset :disabled="busy || !!frozen || !canOperate" @input="acknowledged = false" @change="acknowledged = false">
-          <article v-for="d in plan.demands" :key="d.request.id" class="kit-demand"><div class="kit-demand-title"><div><strong>{{ d.request.data.source_no }} / {{ d.request.data.source_line }} · {{ d.request.data.counterparty }}</strong><small>{{ d.request.data.purpose || '未填部件 / 用途' }} · {{ d.request.data.item_code }} {{ d.request.data.item_name }}</small></div><span>待发 {{ d.remaining }} · 本次 {{ quantityText(assigned(d.request.id)) }} · 尚缺 {{ shortage(d.request.id, d.remaining) }} {{ d.request.data.unit }}</span></div>
-            <div v-for="(line, index) in lines" :key="index"><div v-if="line.original_id === d.request.id" class="kit-line"><label>批次 / 缸号 / 卷号 / 仓位<select v-model="line.batch_id" :aria-label="`配套批次 ${index + 1}`"><option value="">选择同物料批次</option><option v-for="b in candidates(line.original_id)" :key="b.id" :value="b.id">{{ b.lot || '缸号未知' }} · 卷 {{ b.roll_no || '—' }} · {{ b.location }} · {{ b.counterparty || '来源未知' }} · {{ b.received_on }} · 余 {{ b.quantity }} {{ b.unit }}</option></select></label><label>实发数量<input v-model.trim="line.quantity" inputmode="decimal" :aria-label="`配套数量 ${index + 1}`" /></label><Button variant="ghost" @click="lines.splice(index, 1); acknowledged = false">移除</Button></div></div>
+          <article v-for="d in plan.demands" :key="d.request.id" class="kit-demand"><div class="kit-demand-title"><div><strong>{{ d.request.data.source_no }} / {{ d.request.data.source_line }} · {{ d.request.data.counterparty }}</strong><small>{{ d.request.data.purpose || '未填部件 / 用途' }} · {{ d.request.data.item_code }} {{ d.request.data.item_name }}</small></div><span>待发 {{ fabricQuantity(d.remaining) }} · 本次 {{ quantityText(assigned(d.request.id)) }} · 尚缺 {{ shortage(d.request.id, d.remaining) }} {{ d.request.data.unit }}</span></div>
+            <div v-for="(line, index) in lines" :key="index"><div v-if="line.original_id === d.request.id" class="kit-line"><label>批次 / 缸号 / 卷号 / 仓位<select v-model="line.batch_id" :aria-label="`配套批次 ${index + 1}`"><option value="">选择同物料批次</option><option v-for="b in candidates(line.original_id)" :key="b.id" :value="b.id">{{ b.lot || '缸号未知' }} · 卷 {{ b.roll_no || '—' }} · {{ b.location }} · {{ b.counterparty || '来源未知' }} · {{ b.received_on }} · 所选日可发 {{ fabricQuantity(b.available_quantity ?? b.quantity) }} {{ b.unit }}</option></select></label><label>实发数量<input v-model.trim="line.quantity" inputmode="decimal" :aria-label="`配套数量 ${index + 1}`" /></label><Button variant="ghost" @click="lines.splice(index, 1); acknowledged = false">移除</Button></div></div>
             <Button variant="outline" size="sm" :disabled="lines.length >= 500 || !candidates(d.request.id).length" @click="addLine(d.request.id)">添加批次</Button>
           </article><p v-if="!plan.demands.length">组内领料单已发完或已关闭。</p>
           <label>备注（选填）<textarea v-model.trim="reason" rows="2" maxlength="1000" /></label>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { fabricQuantity } from './fabricDisplay'
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
@@ -45,7 +46,7 @@ async function save() {
           <textarea v-model="evidence" aria-label="采购确认依据" placeholder="填写原始欠料记录或与采购核对的结果" maxlength="2000" required />
         </label>
       </fieldset>
-      <p class="fabric-chase-equation">{{ amount || '待填写' }} − {{ source.warehouse_received_quantity ?? '0' }} = <strong>{{ remaining }} {{ source.facts.unit }}</strong><small>原欠量 − 本系统已入库 = 保存后的剩余待收（最低为 0）</small></p>
+      <p class="fabric-chase-equation">{{ amount || '待填写' }} − {{ fabricQuantity(source.warehouse_received_quantity ?? '0') }} = <strong>{{ fabricQuantity(remaining) }} {{ source.facts.unit }}</strong><small>原欠量 − 本系统已入库 = 保存后的剩余待收（最低为 0）</small></p>
       <p v-if="error" class="fabric-error" role="alert">{{ error }}</p>
       <div class="fabric-dialog-actions"><Button variant="outline" type="button" :disabled="busy" @click="close">返回采购详情</Button><Button type="submit" :disabled="busy || (!submitted && (receiptQuantity(amount) === undefined || !evidence.trim()))">{{ busy ? '正在保存…' : submitted ? '重试保存' : '保存原欠数量' }}</Button></div>
     </form>

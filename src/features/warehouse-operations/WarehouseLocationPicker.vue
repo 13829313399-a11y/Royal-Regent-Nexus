@@ -8,6 +8,8 @@ const props = defineProps<{
   disabled?: boolean
   label?: string
   shortHelp?: boolean
+  retainUnavailable?: boolean
+  hideZoneHint?: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [string] }>()
 const query = ref(''), input = ref<HTMLInputElement>(), listId = useId()
@@ -28,6 +30,7 @@ function selectPlace(id: string) {
 watch([() => props.modelValue, places], () => {
   if (props.modelValue && !props.disabled) {
     const selected = places.value.find(row => row.id === props.modelValue)
+    if (!selected && props.retainUnavailable) return
     query.value = selected?.label ?? ''
     if (!selected) emit('update:modelValue', '')
   }
@@ -44,7 +47,7 @@ function choose(event: Event) {
 </script>
 <template>
   <div class="warehouse-location-picker">
-    <input ref="input" :value="query" :list="listId" required :disabled="disabled || !places.length" :aria-label="label || '目标仓位'" :aria-invalid="Boolean(query && !modelValue)" autocomplete="off" :placeholder="shortHelp ? '搜索仓位' : '搜索并选择已有仓库／仓位'" @input="choose" />
+    <input ref="input" :value="query" :list="listId" required :disabled="disabled || !places.length" :aria-label="label || '目标仓位'" :aria-invalid="Boolean(query && !places.some(place => place.id === modelValue))" autocomplete="off" :placeholder="shortHelp ? '搜索仓位' : '搜索并选择已有仓库／仓位'" @input="choose" />
     <datalist :id="listId"><option v-for="row in places" :key="row.id" :value="row.label" /></datalist>
   <details v-if="places.length && !disabled" ref="choices" class="location-touch-choices">
     <summary>点选仓位</summary>
@@ -54,10 +57,11 @@ function choose(event: Event) {
       <small v-else-if="filteredPlaces.length > 50">仅显示前 50 个仓位，可在上方输入架号缩小范围。</small>
     </div>
   </details>
-    <small v-if="category === ''" role="status">先选择物料分类，再选择对应架位或区域。</small>
+    <small v-if="retainUnavailable && modelValue && !places.some(place => place.id === modelValue)" role="alert">原仓位「{{ query || modelValue }}」已不可用，请重新选择。</small>
+    <small v-else-if="category === ''" role="status">先选择物料分类，再选择对应架位或区域。</small>
     <small v-else-if="!places.length" role="status">没有可用仓位，请先在基础资料建立或分类对应原料分区。</small>
     <small v-else-if="query && !modelValue" role="alert">请选择已有仓位，不能直接填写新仓位。</small>
-    <small v-else-if="category" class="location-zone-hint">
+    <small v-else-if="category && !hideZoneHint" class="location-zone-hint">
       {{ shortHelp ? `仅限${locationCategoryLabels[category]}仓位` : `仅限${locationCategoryLabels[category]}分区 · 请选择具体架／区` }}
     </small>
   </div>

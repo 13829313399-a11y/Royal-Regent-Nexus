@@ -25,6 +25,26 @@ function mountLedger() {
 
 describe('CustomerOrderLedger', () => {
   beforeEach(() => { vi.clearAllMocks() })
+  it('shows saved CNY money with currency labels and its source evidence', async () => {
+    const wrapper = mountLedger()
+    api.detail.mockResolvedValue({ line: { ...line, customer_code: 'zuru', data: {
+      unit_price_cny: '322.9279', amount_cny: '775026.90', unit_price_usd: '', amount_usd: '',
+      lineage: { unit_price_cny: 'domestic.pdf · Price CNY', amount_cny: 'domestic.pdf · Total CNY' },
+    } }, versions: [], dispatches: [], shipments: [], sources: [] })
+    await flushPromises()
+    await wrapper.get('button.ledger__link').trigger('click')
+    await flushPromises()
+    const detail = wrapper.get('[role="dialog"]').text()
+    expect(detail).toContain('单价（CNY）')
+    expect(detail).toContain('322.9279')
+    expect(detail).toContain('金额（CNY）')
+    expect(detail).toContain('775026.90')
+    expect(detail).toContain('domestic.pdf · Price CNY')
+    expect(detail).toContain('单价（USD）—')
+    expect(detail).toContain('金额（USD）—')
+    wrapper.unmount()
+  })
+
   it('imports only the selected order after choosing its Indonesia source', async () => {
     api.capabilities.mockResolvedValue({ read: true, indonesia_schedule_import: true })
     api.list.mockResolvedValue({ items: [line], total: 1, customers: [] })

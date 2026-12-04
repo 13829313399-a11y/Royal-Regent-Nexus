@@ -3,7 +3,7 @@ from typing import Literal
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
-Kind = Literal['RECEIPT', 'REQUEST', 'ISSUE', 'RETURN', 'TRANSFER', 'QUALITY', 'CORRECTION', 'SEMI_RELEASE', 'TASK', 'PROCESS_SEND', 'PROCESS_RETURN', 'PACK_SEND', 'PACK_RECEIVE', 'LOCATION_BIND', 'CUTTING_RECEIPT', 'CUTTING_RECEIPT_VOID', 'CUTTING_REQUEST_REUSE', 'REQUEST_CLOSE']
+Kind = Literal['RECEIPT', 'REQUEST', 'ISSUE', 'SUPPLIER_RETURN', 'SUPPLIER_REPLACEMENT', 'RETURN', 'SUB_REWORK', 'TRANSFER', 'QUALITY', 'CORRECTION', 'SEMI_RELEASE', 'TASK', 'PROCESS_SEND', 'PROCESS_RETURN', 'PACK_SEND', 'PACK_RECEIVE', 'LOCATION_BIND', 'CUTTING_RECEIPT', 'CUTTING_RECEIPT_VOID', 'CUTTING_REQUEST_REUSE', 'REQUEST_CLOSE']
 
 
 class Allocation(BaseModel):
@@ -36,6 +36,7 @@ class WarehouseDocumentRequest(BaseModel):
     quantity: str = Field(default='', max_length=32)
     consumed_quantity: str = Field(default='', max_length=32)
     counterparty: str = Field(default='', max_length=255)
+    customer_name: str = Field(default='', max_length=255, exclude_if=lambda value: not value)
     production_no: str = Field(default='', max_length=128)
     release_id: str = Field(default='', max_length=64)
     part: str = Field(default='', max_length=128)
@@ -48,6 +49,8 @@ class WarehouseDocumentRequest(BaseModel):
     quality_status: Literal['PENDING_INSPECTION', 'QUALIFIED', 'REJECTED', 'HOLD'] = 'PENDING_INSPECTION'
     responsible_person: str = Field(default='', max_length=128)
     reason: str = Field(default='', max_length=1000)
+    supplier_return_policy: Literal['SUPPLIER_FREE', 'NO_REPLACEMENT'] | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     allocations: list[Allocation] = Field(default_factory=list, max_length=100)
 
 

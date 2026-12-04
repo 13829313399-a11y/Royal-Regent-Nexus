@@ -242,7 +242,8 @@ def resolve(rows, layouts, history, edited=()):
                 warning(row, 'zuru_reference_ambiguous_' + role, '同系列匹配多种原排期列结构；明细保留在新单汇总，请自行选择复制位置。')
         if not row['_zuru_targets']:
             warning(row, 'zuru_reference_unmapped', '参照排期未找到唯一对应产品页；明细保留在新单汇总。')
-        for field, label in [('requested_ship_date', '走货期'), ('product_name_zh', '中文品名'), ('unit_price_usd', '美元单价')]:
+        price_field, price_label = ('unit_price_cny', '人民币单价') if row.get('_zuru_currency') == 'CNY' else ('unit_price_usd', '美元单价')
+        for field, label in [('requested_ship_date', '走货期'), ('product_name_zh', '中文品名'), (price_field, price_label)]:
             if not row.get(field):
                 warning(row, 'zuru_reference_missing_' + field, f'{label}暂无可靠来源，留空，可直接生成后补填。', field)
         from .customer_order_zuru import refresh_cartons
@@ -372,10 +373,12 @@ def export(*, manual_overrides=None, skipped_issue_keys=None, **args):
                 for field,col in layout['fields'].items():
                     write_value(ws[f'{col}{n}'], row.get(field), field)
                 ws.row_dimensions[n].height=40
+        from .customer_order_zuru import write_cny_prices
+        write_cny_prices(wb, result['rows'])
         notes=wb.create_sheet('复制说明')
         for line in ['先在“新单数据”查看全部新单；按对应“_新单”页复制数据行（不含表头），粘贴值到原排期。',
             '已有订单及本批重复列入“已有订单参考”，不重复加入新单；差异请在原表人工处理。',
-            '原格式页保留列顺序，后续人工进度/验货/MA/港币价留空；美元单价金额在新单数据页。',
+            '原格式页保留列顺序，后续人工进度/验货/MA/港币价留空；美元单价金额在新单数据页；人民币价格单独列在ZURU人民币价格明细，不填入美元列。',
             '可复制页均为数值或文本，不带依赖其他工作簿行号的公式。', *result['warnings']]: notes.append([line])
         for r in result['rows']:
             for issue in r['issues']: notes.append([r['reference_no']+' / '+r['product_no']+'：'+issue['message']])

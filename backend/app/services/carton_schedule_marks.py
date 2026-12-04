@@ -205,23 +205,40 @@ def quick_workspace(db,user,factory,batch_id,rows,restricted):
     """One old-library projection; never count order-materials originals."""
     from app.models.carton_mark import CartonMarkAsset
     from app.services import carton_asset_access as access,carton_asset_targets as targets,carton_mark_asset_workflow as lifecycle
-    selected={};matches=defaultdict(dict)
-    for asset in db.scalars(select(CartonMarkAsset).where(or_(CartonMarkAsset.factory_id==factory,CartonMarkAsset.owner_department=='supplier'),
-            CartonMarkAsset.is_archived.is_(False),CartonMarkAsset.recognition_source!='materials_folder',
-            CartonMarkAsset.asset_purpose=='MATERIAL',CartonMarkAsset.owner_department.is_not(None))):
-        state=lifecycle.current(db,asset)
-        if state.status not in {'DRAFT','PENDING','READY'} or not access.visible(db,user,asset,view_factory=factory):continue
-        linked=targets.valid(db,asset,factory)
-        for row in rows:
-            row_key=(row.get('source_sheet',''),row.get('source_row',0))
-            value=dict(customer_code=row.get('schedule_customer_code',''),contract_no=row.get('contract_no',''),
-                item_no=row.get('item_no',''),customer_po=effective_po(row))
-            if any((target['kind']=='SCHEDULE' and target['id']==batch_id and target['sheet']==row_key[0] and target['row']==row_key[1])
-                    or (target['kind']=='REGULAR' and target['identity']==targets.identity(value)
-                        and sum(targets.identity(dict(customer_code=r.get('schedule_customer_code',''),contract_no=r.get('contract_no',''),
-                            item_no=r.get('item_no',''),customer_po=effective_po(r)))==target['identity'] for r in rows)==1) for target in linked):
-                matches[row_key][asset.id]=state.status
-                selected[asset.id]=dict(id=asset.id,file_name=asset.file_name,usage_status=state.status)
+    from sqlalchemy.orm import selectinload
+    from app.services.carton_asset_read_inputs import listing_inputs
+    selected, matches = {}, defaultdict(dict)
+    positions, by_identity = set(), defaultdict(list)
+    for row in rows:
+        key = row.get('source_sheet', ''), row.get('source_row', 0)
+        positions.add(key)
+        identity = targets.identity(dict(customer_code=row.get('schedule_customer_code', ''), contract_no=row.get('contract_no', ''),
+            item_no=row.get('item_no', ''), customer_po=effective_po(row)))
+        by_identity[tuple(identity)].append(key)
+    assets = list(db.scalars(select(CartonMarkAsset).where(
+        or_(CartonMarkAsset.factory_id == factory, CartonMarkAsset.owner_department == 'supplier'),
+        CartonMarkAsset.is_archived.is_(False), CartonMarkAsset.recognition_source != 'materials_folder',
+        CartonMarkAsset.asset_purpose == 'MATERIAL', CartonMarkAsset.owner_department.is_not(None))
+        .options(selectinload(CartonMarkAsset.order_bindings))))
+    with listing_inputs(db, assets, factory):
+        for asset in assets:
+            state = lifecycle.current(db, asset)
+            if state.status not in {'DRAFT', 'PENDING', 'READY'} or not access.visible(db, user, asset, view_factory=factory):
+                continue
+            for target in targets.valid(db, asset, factory):
+                if target['kind'] == 'SCHEDULE' and target['id'] == batch_id:
+                    key = target['sheet'], target['row']
+                    if key not in positions:
+                        continue
+                elif target['kind'] == 'REGULAR':
+                    candidates = by_identity[tuple(target['identity'])]
+                    if len(candidates) != 1:
+                        continue
+                    key = candidates[0]
+                else:
+                    continue
+                matches[key][asset.id] = state.status
+                selected[asset.id] = dict(id=asset.id, file_name=asset.file_name, usage_status=state.status)
     result=[]
     for row in rows:
         values=matches[(row.get('source_sheet',''),row.get('source_row',0))]

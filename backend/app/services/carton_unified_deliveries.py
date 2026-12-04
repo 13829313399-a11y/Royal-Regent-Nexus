@@ -19,7 +19,8 @@ def child_key(root, suffix):
 def authorize(db, user, factory, external=False):
     if external: return special.supplier(db, user, factory).id
     special.core.require_carton_factory(factory)
-    if not all(special.allowed(user, factory, permission) for permission in ("read", "receipt_write", "inventory_write")):
+    from app.services.carton_customer_assignment import can_receive_all_customers
+    if not can_receive_all_customers(user, factory):
         raise HTTPException(403, "没有本厂统一收料权限")
     return portal.fixed_supplier(db, factory).id
 
@@ -55,15 +56,35 @@ def descriptors(db, user, factory, identifier, *, external=False, read_only_all=
     return formal, specials, note, day, created
 
 
-def project(db, user, factory, identifier, *, external=False, read_only_all=False):
-    formal, shipments, note, day, created = descriptors(db, user, factory, identifier, external=external, read_only_all=read_only_all)
-    formal_out = portal.shipment_out(db, formal, internal=not external) if formal else None
+def special_defects(db, factory, shipment_ids):
+    if not shipment_ids:
+        return {}
+    return {row[0]: dict(zip(("damaged_quantity", "rejected_quantity", "unusable_quantity"), map(str, row[1:])))
+        for row in db.execute(select(SpecialReceiptLink.shipment_line_id,
+            func.sum(CartonReceiptLine.damaged_quantity), func.sum(CartonReceiptLine.rejected_quantity),
+            func.sum(CartonReceiptLine.unusable_quantity)).join(CartonReceiptLine,
+                CartonReceiptLine.id == SpecialReceiptLink.receipt_line_id).join(CartonReceipt,
+                CartonReceipt.id == CartonReceiptLine.receipt_id).join(SpecialShipmentLine,
+                SpecialShipmentLine.id == SpecialReceiptLink.shipment_line_id).where(
+                SpecialReceiptLink.factory_id == factory, CartonReceipt.factory_id == factory,
+                SpecialShipmentLine.shipment_id.in_(shipment_ids),
+                CartonReceipt.status == "POSTED").group_by(SpecialReceiptLink.shipment_line_id))}
+
+
+def project(db, user, factory, identifier, *, external=False, read_only_all=False, inputs=None):
+    if inputs is None:
+        source = descriptors(db, user, factory, identifier, external=external, read_only_all=read_only_all)
+    else:
+        source = inputs["sources"][identifier]
+    formal, shipments, note, day, created = source
+    formal_input = inputs["formal"][formal.id] if inputs is not None and formal else None
+    formal_out = portal.shipment_out(db, formal, internal=not external, projection=formal_input) if formal else None
     output, papers, receipts = [], [], []
     if formal_out:
         # Unified notes share the supplier's own frozen price with both sides.
         # Do not substitute the separate internal order cost for missing evidence,
         # or change the legacy portal's intentionally restricted projection.
-        formal_sources, unmatched_sources = portal._shipment_sources(db, formal)
+        formal_sources, unmatched_sources = formal_input["sources"] if formal_input is not None else portal._shipment_sources(db, formal)
         original_by_id = {line.id: json.loads(line.snapshot_json) for line in formal_sources}
         original_by_id.update({line.id: dict(json.loads(line.snapshot_json),
             delivery_unit_price=json.loads(line.snapshot_json).get("unit_price")) for line in unmatched_sources})
@@ -75,19 +96,16 @@ def project(db, user, factory, identifier, *, external=False, read_only_all=Fals
                     source_origin=original.get("source_origin"), warehouse_unit_price=original.get("warehouse_unit_price"))
             papers.append(dict(line, source_kind="FORMAL", formal_shipment_id=formal.id))
         receipts.extend(batch for batch in formal_out.get("acceptance_history", []) if batch.get("receipt_id"))
-    defect_totals = {row[0]: dict(zip(("damaged_quantity", "rejected_quantity", "unusable_quantity"), map(str, row[1:])))
-        for row in db.execute(select(SpecialReceiptLink.shipment_line_id,
-            func.sum(CartonReceiptLine.damaged_quantity), func.sum(CartonReceiptLine.rejected_quantity),
-            func.sum(CartonReceiptLine.unusable_quantity)).join(CartonReceiptLine,
-                CartonReceiptLine.id == SpecialReceiptLink.receipt_line_id).join(CartonReceipt,
-                CartonReceipt.id == CartonReceiptLine.receipt_id).join(SpecialShipmentLine,
-                SpecialShipmentLine.id == SpecialReceiptLink.shipment_line_id).where(
-                SpecialReceiptLink.factory_id == factory, CartonReceipt.factory_id == factory,
-                SpecialShipmentLine.shipment_id.in_([shipment.id for shipment in shipments]),
-                CartonReceipt.status == "POSTED").group_by(SpecialReceiptLink.shipment_line_id))}
+    defect_totals = inputs["defects"] if inputs is not None else special_defects(db, factory, [row.id for row in shipments])
     correction = bool(formal_out and formal_out["requires_correction"])
     for shipment in shipments:
-        detail = special.detail(db, user, factory, shipment.request_id, external=external, receiving=not external)
+        if inputs is not None and shipment.request_id in inputs["special_details"]:
+            detail = dict(inputs["special_details"][shipment.request_id])
+        else:
+            options = {"mark_assets_by_order": inputs["special_marks"], "inputs": inputs["special_requests"][shipment.request_id]} if inputs is not None else {}
+            detail = special.detail(db, user, factory, shipment.request_id, external=external, receiving=not external, **options)
+            if inputs is not None:
+                inputs["special_details"][shipment.request_id] = dict(detail)
         chosen = next(value for value in detail["shipments"] if value["id"] == shipment.id)
         detail["shipments"] = [chosen]
         output.append(detail)
@@ -109,7 +127,7 @@ def project(db, user, factory, identifier, *, external=False, read_only_all=Fals
                 "closed_quantity": line.get("closed_quantity", "0"),
                 "received_quantity": line["gross_received_quantity"], "effective_quantity": line["effective_received_quantity"]})
     from app.services.carton_supplier_manual_evidence import DOCUMENT_EVENT
-    supplement = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
+    supplement = inputs["notes"].get((identifier, DOCUMENT_EVENT)) if inputs is not None else db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
         CartonAuditEvent.entity_id == identifier, CartonAuditEvent.event_type == DOCUMENT_EVENT))
     if supplement:
         original = json.loads(supplement.detail_json)
@@ -124,11 +142,12 @@ def project(db, user, factory, identifier, *, external=False, read_only_all=Fals
     from app.services.carton_delivery_reopening import events as reopen_events
     reopen_history = [dict(json.loads(event.detail_json), created_at=event.created_at) for kind, ids in [
         ("supplier_shipment", [formal.id] if formal else []), ("carton_special_shipment", [item.id for item in shipments])]
-        for event in reopen_events(db, factory, kind, ids)]
-    imported = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
+        for event in (sorted((e for i in set(ids) for e in inputs["reopened"].get((kind, i), [])), key=lambda e: e.sequence)
+                      if inputs is not None else reopen_events(db, factory, kind, ids))]
+    imported = inputs["notes"].get((identifier, 'SUPPLIER_DELIVERY_IMPORTED')) if inputs is not None else db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
         CartonAuditEvent.entity_id == identifier, CartonAuditEvent.event_type == 'SUPPLIER_DELIVERY_IMPORTED'))
     source_file = json.loads(imported.detail_json).get('source_file', {}) if imported else {}
-    formal_allowed = bool(formal and (external or portal.visible_shipment(db, user, formal)))
+    formal_allowed = bool(formal and (external or (formal.id in inputs["allowed"] if inputs is not None else portal.visible_shipment(db, user, formal))))
     formal_pending = bool(formal_out and (
         formal_out.get("requires_correction") or any(
             Decimal(str(line.get("receivable_quantity", line.get("remaining_quantity")) or 0)) > 0
@@ -147,23 +166,65 @@ def project(db, user, factory, identifier, *, external=False, read_only_all=Fals
 def workspace(db, user, factory, *, external=False, responsibility_scope="OWN"):
     if responsibility_scope not in {"OWN", "ALL"}: raise HTTPException(422, "客户范围无效")
     vendor = authorize(db, user, factory, external)
+    from app.services.carton_supplier_projection import shipment_page_inputs
+    from app.services.carton_special_marks import associated_files
+    from app.services.carton_special_delivery_inputs import request_inputs
+    from app.services.carton_supplier_read_inputs import batches
+    from app.services.carton_delivery_reopening import events as reopen_events
+    from app.services.carton_supplier_manual_evidence import DOCUMENT_EVENT
+
     groups = list(db.scalars(select(UnifiedDelivery).where(UnifiedDelivery.factory_id == factory, UnifiedDelivery.supplier_id == vendor)))
-    linked_formal, linked_special = set(), set()
-    identifiers = []
-    extensions = delivery_extensions(db, factory, [group.id for group in groups])
+    formal = {r.id: r for r in db.scalars(select(SupplierShipment).where(
+        SupplierShipment.factory_id == factory, SupplierShipment.supplier_id == vendor))}
+    specials = {r.id: r for r in db.scalars(select(SpecialShipment).where(
+        SpecialShipment.factory_id == factory, SpecialShipment.supplier_id == vendor))}
+    allowed = set(formal) if external else portal.visible_shipment_ids(db, user, factory, list(formal.values()))
+    linked_formal, linked_special, sources = set(), set(), {}
+    extensions = {}
+    for ids in batches([group.id for group in groups]):
+        extensions.update(delivery_extensions(db, factory, ids))
     for group in groups:
         children = delivery_children(db, group, extensions)
-        linked_formal.add(children["formal_id"]); linked_special.update(children["special_ids"])
-        identifiers.append(group.id)
-    identifiers.extend("FORMAL:" + row.id for row in db.scalars(select(SupplierShipment).where(
-        SupplierShipment.factory_id == factory, SupplierShipment.supplier_id == vendor)) if row.id not in linked_formal)
-    identifiers.extend("SPECIAL:" + row.id for row in db.scalars(select(SpecialShipment).where(
-        SpecialShipment.factory_id == factory, SpecialShipment.supplier_id == vendor)) if row.id not in linked_special)
+        formal_id, special_ids = children["formal_id"], children["special_ids"]
+        linked_formal.add(formal_id)
+        linked_special.update(special_ids)
+        if formal_id in formal and formal_id not in allowed and responsibility_scope == "OWN":
+            continue
+        if any(i not in specials for i in special_ids):
+            raise HTTPException(409, "送货来源关联异常，请核对原单")
+        sources[group.id] = (formal.get(formal_id), [specials[i] for i in special_ids],
+            group.delivery_note_no, group.delivery_date, group.created_at)
+    for row in formal.values():
+        if row.id not in linked_formal and (row.id in allowed or responsibility_scope == "ALL"):
+            sources["FORMAL:" + row.id] = (row, [], row.delivery_note_no, row.delivery_date, row.created_at)
+    for row in specials.values():
+        if row.id not in linked_special:
+            sources["SPECIAL:" + row.id] = (None, [row], row.delivery_note_no, row.delivery_date, row.created_at)
+    notes, reopened = {}, {}
+    for ids in batches(list(sources)):
+        for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
+                CartonAuditEvent.entity_id.in_(ids), CartonAuditEvent.event_type.in_([DOCUMENT_EVENT, 'SUPPLIER_DELIVERY_IMPORTED']))):
+            notes.setdefault((event.entity_id, event.event_type), event)
+    for kind, lookup in [("supplier_shipment", formal), ("carton_special_shipment", specials)]:
+        for ids in batches(list(lookup)):
+            for event in reopen_events(db, factory, kind, ids):
+                reopened.setdefault((kind, event.entity_id), []).append(event)
+    projected_rows = {formal_row.id: formal_row for formal_row, _, _, _, _ in sources.values() if formal_row is not None}
+    request_ids = {row.request_id for _, own, _, _, _ in sources.values() for row in own}
+    special_inputs = request_inputs(db, factory, vendor, request_ids, external=external)
+    marks = associated_files(db, user, factory, external=external, request_ids=request_ids) if request_ids else {}
+    defects = {}
+    for ids in batches(list(specials)):
+        defects.update(special_defects(db, factory, ids))
+    inputs = dict(sources=sources, special_marks=marks, formal=shipment_page_inputs(db, list(projected_rows.values()), internal=not external),
+        special_requests=special_inputs, special_details={}, defects=defects, allowed=allowed, notes=notes, reopened=reopened)
     items = []
-    for identifier in identifiers:
-        try: items.append(project(db, user, factory, identifier, external=external, read_only_all=not external and responsibility_scope == "ALL"))
+    for identifier in sources:
+        try:
+            items.append(project(db, user, factory, identifier, external=external, inputs=inputs))
         except HTTPException as exc:
-            if exc.status_code not in {403, 404}: raise
+            if exc.status_code not in {403, 404}:
+                raise
     items.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
     options = {"workshops": []}
     if not external:
@@ -179,14 +240,17 @@ def pending(db, user, factory, *, limit=3):
     archived = select(UnifiedDelivery.id).where(UnifiedDelivery.factory_id == SupplierShipment.factory_id,
         UnifiedDelivery.supplier_id == SupplierShipment.supplier_id,
         UnifiedDelivery.delivery_note_no == SupplierShipment.delivery_note_no).exists()
-    query = (select(SupplierShipment, CartonReceipt.status).outerjoin(CartonReceipt, CartonReceipt.id == SupplierShipment.receipt_id)
+    query = (select(SupplierShipment.id, SupplierShipment.delivery_note_no, SupplierShipment.delivery_date,
+           CartonReceipt.status, func.count().over().label("total"))
+        .outerjoin(CartonReceipt, CartonReceipt.id == SupplierShipment.receipt_id)
         .where(SupplierShipment.factory_id == factory, SupplierShipment.supplier_id == vendor, ~archived,
                or_(SupplierShipment.status == "SENT", CartonReceipt.status == "REVERSED"))
         .order_by(SupplierShipment.created_at.desc(), SupplierShipment.id.desc()))
-    result = [{"id": row.id, "delivery_note_no": row.delivery_note_no, "delivery_date": row.delivery_date,
-               "requires_correction": receipt_status == "REVERSED"}
-              for row, receipt_status in db.execute(query) if portal.visible_shipment(db, user, row)]
-    return {"factory_id": factory, "total": len(result), "items": result[:limit]}
+    # Receiving authorization is factory-wide. The window and preview see one database snapshot.
+    rows = db.execute(query.limit(max(1, limit))).all()
+    return {"factory_id": factory, "total": rows[0].total if rows else 0, "items": [
+        {"id": row.id, "delivery_note_no": row.delivery_note_no, "delivery_date": row.delivery_date,
+         "requires_correction": row.status == "REVERSED"} for row in rows[:limit]]}
 
 
 def dispatch(db, user, payload, *, commit=True, source=None, unmatched_lines=None):

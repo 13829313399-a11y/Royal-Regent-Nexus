@@ -30,6 +30,28 @@ async function prepare() {
   return wrapper
 }
 describe('factory trial operations', () => {
+  it.each([false, true])('generates a pending workbook when readable inputs have partial or no recognized rows (%s)', async noRows => {
+    const data = result()
+    mock.preview.mockResolvedValue({
+      ...data, rows: noRows ? [] : data.rows,
+      generation_notice: { mode: 'pending', unrecognized_file_count: 1, message: 'extra.pdf 的商品表格待核对。' },
+      warnings: ['extra.pdf：未识别到明确商品明细，原文保留在待核对页。'],
+    })
+    mock.export.mockResolvedValue({ blob: new Blob(['pending-workbook']), fileName: '待核对.xlsx', passwordRequired: false })
+    const wrapper = await prepare()
+    expect(wrapper.get('[data-testid=generation-pending]').text()).toContain('没有识别到明细时也可生成')
+    expect(wrapper.text()).toContain('extra.pdf')
+    const generate = wrapper.get('[data-testid=export]')
+    expect(generate.attributes('disabled')).toBeUndefined()
+    await generate.trigger('click')
+    await flushPromises()
+    expect(mock.export).toHaveBeenCalledTimes(1)
+    const body = mock.export.mock.calls[0]![0] as FormData
+    expect(body.get('preview_fingerprint')).toBe('fingerprint-1')
+    expect(mock.save).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('待核对文件已生成并保存到本机文件历史')
+  })
+
   it.each([false, true])('requires explicit selection and reason for a revision; other reminders do not gate (%s)', async (otherBlocker) => {
     const data = result(true)
     mock.preview.mockResolvedValue({ ...data, rows: [{ ...data.rows[0], reference_no: 'REF-001', issues: [

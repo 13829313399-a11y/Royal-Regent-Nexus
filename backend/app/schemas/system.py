@@ -38,6 +38,8 @@ class PasswordResetReviewRequest(BaseModel):
     review_comment: str = Field(min_length=1, max_length=1000)
     identity_verified: bool = False
     expected_issue_count: int | None = Field(default=None, ge=0)
+    target_user_id: str | None = Field(default=None, min_length=1, max_length=64)
+    confirm_target_change: bool = False
 
 
 class SystemNotificationUpdateRequest(BaseModel):
@@ -124,6 +126,8 @@ class PasswordResetMatchedUserOut(BaseModel):
 
 class PasswordResetRequestOut(BaseModel):
     can_reopen: bool = False
+    can_select_target: bool = False
+    available_actions: list[str] = Field(default_factory=list)
     id: str
     user_id: str | None = None
     username: str

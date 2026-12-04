@@ -4,13 +4,14 @@ from __future__ import annotations
 import re
 
 from app.services.huaxing_order_legacy.edu_schedule import full_edu_item, parse_date, previous_workday, normalize_date
-from app.services.huaxing_order_legacy.edu_grouped_export import reservation_candidates, _po_sources, is_reservation_row
-from app.services.huaxing_order_legacy.edu_schedule import cell_edu_item
+from app.services.huaxing_order_legacy.edu_grouped_export import eligible_reservations, po_reservations, reservation_balance, _po_sources, is_reservation_row
+from app.services.huaxing_order_legacy.edu_schedule import cell_edu_item, normalize_edu_po, _edu_case_pack
 
 
 def allocate_references(workbook, rows):
     from app.services.customer_order_huaxing_unified import edu_identity
     maximum = 0
+    child_maximum = {}
     for name, column in (('ITEM表', 5), ('接单表', 4), ('正单评审表', 4), ('PO订单', 2)):
         if name not in workbook.sheetnames:
             continue
@@ -20,6 +21,8 @@ def allocate_references(workbook, rows):
             match = re.fullmatch(r'EDUHX(\d+)(?:-\d+)?', str(cell.value or '').strip(), re.I)
             if match:
                 maximum = max(maximum, int(match[1]))
+                base, _, child = str(cell.value).strip().upper().partition('-')
+                child_maximum[base] = max(child_maximum.get(base, 0), int(child or 0))
     from app.services.customer_order_unified import _number
     occupied = {str(workbook['ITEM表'].cell(r, 5).value or '').upper()
                 for r in range(4, workbook['ITEM表'].max_row + 1)
@@ -36,6 +39,15 @@ def allocate_references(workbook, rows):
     for row in rows:
         key = edu_identity(row.get('contract_no'), row.get('po_no'), row.get('product_no'))
         if key not in assigned:
+            stock = po_reservations(workbook, row)
+            if len(stock) == 1 and reservation_balance(stock[0]['quantity']) is not None:
+                base = stock[0]['reference_no'].upper()
+                if re.fullmatch(r'EDUHX\d+', base):
+                    child_maximum[base] = child_maximum.get(base, 0) + 1
+                    assigned[key] = f'{base}-{child_maximum[base]}'
+                    row['reference_no'] = assigned[key]
+                    row.setdefault('lineage', {})['reference_no'] = '沿用同 PO 的原备料编号并续编子号'
+                    continue
             source_date = parse_date(normalize_date(row.get('source_order_date')))
             candidates = [ref for ref, product, quantity, stamp in available
                           if ref not in claimed and product == full_edu_item(row.get('product_no'), row.get('source_product_no')).upper()
@@ -63,21 +75,39 @@ def _editable(row, code, field, message):
 def _link_reservation(workbook, row):
     from app.services.customer_order_unified import _number
     reference = str(row.get('reference_no') or '')
-    matches = [c for c in reservation_candidates(workbook, row['product_no']) if c['reference_no'].upper() == reference.upper()]
+    candidates = eligible_reservations(workbook, row)
+    po_matches = po_reservations(workbook, row)
+    matches = po_matches or [c for c in candidates if c['reference_no'].upper() == reference.upper()
+                                     and c['product_no'].upper() == row['product_no'].upper()]
     sources = _po_sources(workbook, reference, row['product_no'])
     reason = ''
     if len(matches) > 1:
-        reason = '同编号和完整货号存在多条绿色备料'
+        reason = '当前 PO 和货号匹配到多条绿色备料' if po_matches else '同编号和完整货号存在多条绿色备料'
+    elif po_matches and reservation_balance(po_matches[0]['quantity']) is None:
+        reason = '原 PO 备料余额无法可靠读取'
     elif not matches and len(sources) > 1:
         reason = 'PO订单存在多条同编号和完整货号的记录'
     elif not matches and sources and _number(workbook['PO订单'].cell(sources[0], 5).value) is None:
         reason = 'PO订单备料数量为公式或无法读取的数值'
-    row['edu_reservation_row'] = str(matches[0]['row']) if len(matches) == 1 else ''
+    row['edu_reservation_row'] = str(matches[0]['row']) if len(matches) == 1 and not reason else ''
+    row.pop('_edu_display_pack', None)
+    if row['edu_reservation_row'] and not row.get('_edu_pack_overridden') and not row.get('_edu_source_case_pack'):
+        pack = workbook['ITEM表'].cell(matches[0]['row'], 12).value
+        number = _edu_case_pack(pack)
+        if number:
+            from app.services.customer_order_unified import _number_text
+            row['units_per_carton'] = _number_text(number)
+            quantity = _number(row.get('quantity'))
+            row['carton_count'] = _number_text(quantity / _number(number)) if quantity is not None else ''
+            if isinstance(pack, str) and '/' in pack:
+                row['_edu_display_pack'] = pack
+            row.setdefault('lineage', {})['units_per_carton'] = '同 PO 对应备料行的装箱数'
     row['_edu_skip_reservation'] = bool(reason)
     row['issues'] = [i for i in row['issues'] if i.get('code') != 'edu_reservation_link']
     row['issues'].append(dict(severity='warning', code='edu_reservation_link', field='reservation_link',
         message=(f'{reason}；本次可生成订单，但未自动建立或扣减备料，请在排期中核对。' if reason else
-                 f'已自动关联本次备料 {reference}；按完整货号建立或沿用对应绿色备料行，再扣本次数量，不扣其他旧备料。'),
+                 f"已关联原备料 {matches[0]['reference_no']}（PO {normalize_edu_po(matches[0]['po'])}）；扣减本次数量，不重复新建备料。" if matches else
+                 f'已自动关联本次备料 {reference}；未匹配到已有 PO 备料，按当前编号建立对应绿色备料行，再扣本次数量。'),
         can_skip=False, skip_key='', skip_label=''))
 
 
@@ -91,7 +121,7 @@ def prepare_controls(workbook, rows):
                                      'ambiguous_edu_history', 'edu_missing_business_identity'}:
                 issue.update(requires_source_correction=True, can_skip=False, can_edit=False)
         raw = row.get('source_product_no') or row.get('product_no', '')
-        row.setdefault('lineage', {})['product_no'] = f'完整货号 {row["product_no"]}；按完整货号归组和关联备料，原单货号 {raw}'
+        row.setdefault('lineage', {})['product_no'] = f'完整货号 {row["product_no"]}；保留完整货号查重，按 PO 和货号关联备料，原单货号 {raw}'
         repeated = [i for i in row['issues'] if i.get('code') in {'duplicate_existing_order', 'duplicate_batch_order_line'}]
         if repeated:
             for issue in repeated:
@@ -122,6 +152,7 @@ def validate_controls(workbook, rows, overrides):
                 raise CustomerOrderUnifiedError('EDU 重复单沿用原订单，不能通过重复导入修改字段；请修订已有订单或原排期')
             continue
         row['product_no'] = full_edu_item(row.get('product_no'), row.get('source_product_no'))
+        row['_edu_pack_overridden'] = (row['id'], 'units_per_carton') in explicit
         for field in ('requested_ship_date', 'customer_q', 'line_q'):
             value = parse_date(row.get(field))
             if value:
@@ -135,7 +166,7 @@ def validate_controls(workbook, rows, overrides):
             raise CustomerOrderUnifiedError('EDU 装箱数必须大于 0')
         qty = _number(row.get('quantity'))
         row['carton_count'] = _number_text(qty / pack) if qty is not None and pack is not None and pack > 0 else ''
-        candidates = reservation_candidates(workbook, row['product_no'])
+        candidates = eligible_reservations(workbook, row)
         if row.get('_edu_auto_reservation') and (row['id'], 'edu_reservation_row') not in explicit:
             _link_reservation(workbook, row)
         else:

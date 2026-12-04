@@ -63,9 +63,14 @@ def purchase_target(row):
 
 
 def available_orders(db, factory):
-    return list(db.scalars(select(CartonOrder).where(
-        CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None),
-        CartonOrder.status != "CANCELLED")))
+    scope = db.info.get("carton_asset_listing")
+    if scope is not None and factory in scope["orders"]:
+        return scope["orders"][factory]
+    result = list(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
+        CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED")))
+    if scope is not None:
+        scope["orders"][factory] = result
+    return result
 
 
 def recognize_asset(file_name, content, known_contracts):
@@ -103,21 +108,22 @@ def recognize_asset(file_name, content, known_contracts):
             raise
         except Exception as exc:
             raise CartonMarkDocumentError("PDF 无法读取，请检查是否损坏或加密") from exc
-    stem = unicodedata.normalize("NFKC", Path(safe_name).stem).strip()
-    stem = re.sub(r"[ _-]*(?:shipping[ _-]*marks?|carton[ _-]*marks?|箱唛|打印版|正唛|侧唛|照片|图片)(?:[ _-]*\(?\d+\)?)?$", "", stem, flags=re.I)
+    raw_stem = unicodedata.normalize("NFKC", Path(safe_name).stem).strip()
+    stem = re.sub(r"(?:[ _-]*(?:shipping[ _-]*marks?|carton[ _-]*marks?|箱唛|打印版|正唛|侧唛|照片|图片|初稿|待确认|已确认)|[ _-]+(?:front|side))(?:[ _-]*\(?\d+\)?)?$", "", raw_stem, flags=re.I)
     sources = {}
-    if len(stem) >= 5 and len(stem) <= 128 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", stem) and re.search(r"\d", stem):
+    original_key = identity(raw_stem)
+    lower_stem = stem.casefold()
+    for contract in known_contracts:
+        if len(contract) >= 5 and identity(contract) == original_key:
+            sources.setdefault(original_key, (contract, "filename"))
+            continue
+        if len(contract) < 5 or contract.casefold() not in lower_stem:
+            continue
+        if re.search(r"(?<![A-Za-z0-9./-])" + re.escape(contract) + r"(?![A-Za-z0-9./-])", stem, re.I):
+            sources.setdefault(identity(contract), (contract, "filename"))
+    # Only infer a whole filename when it contains no known contract token.
+    if not sources and 5 <= len(stem) <= 128 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", stem) and re.search(r"\d", stem):
         sources[identity(stem)] = (stem, "filename")
-    if kind == "image":
-        # Photo contents and EXIF never provide order identity. Known, complete
-        # contract tokens may appear beside Chinese labels or underscore separators.
-        lower_stem = stem.lower()
-        ascii_stem = stem.isascii()
-        for contract in known_contracts:
-            if ascii_stem and contract.isascii() and contract.lower() not in lower_stem:
-                continue
-            if len(contract) >= 5 and re.search(r"(?<![A-Za-z0-9./-])" + re.escape(contract) + r"(?![A-Za-z0-9./-])", stem, re.I):
-                sources.setdefault(identity(contract), (contract, "filename"))
     for candidate in re.findall(r"(?:合同(?:编号|号)?|CONTRACT\s*(?:NO\.?|NUMBER|#)?)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9._/-]{3,127})", text, flags=re.I):
         sources[identity(candidate)] = (candidate, "document")
     normalized_text = unicodedata.normalize("NFKC", text)

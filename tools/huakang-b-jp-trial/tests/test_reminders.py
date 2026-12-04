@@ -25,7 +25,7 @@ def test_unreferenced_unconfirmed_export_and_copy_survive_restart_then_accept_nu
         content = client.get(path + '/download', params=SCOPE).content
         sheet = openpyxl.load_workbook(BytesIO(content)).active
         assert sheet.cell(2, 1).value is None and sheet.cell(2, 21).value is None
-        assert sheet.cell(2, 39).value == '待核对'
+        assert sheet.cell(2, 39).value is None
         assert sheet.cell(2, 40).value is None
         copied = client.get(path + '/clipboard', params=SCOPE).json()
         assert copied['row_count'] == 1 and copied['column_count'] == 44

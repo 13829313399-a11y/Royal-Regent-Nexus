@@ -2,13 +2,21 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
+    injection_planning_huaxing_enabled: bool = False
+    injection_planning_employee_read_enabled: bool = False
+    injection_planning_employee_operations_enabled: bool = False
+    injection_optimizer_dispatch: Literal["inline", "worker"] = "inline"
+    injection_optimizer_lease_seconds: int = Field(30, ge=5, le=180)
+    injection_optimizer_max_seconds: int = Field(180, ge=1, le=600)
+    injection_optimizer_memory_mib: int = Field(1536, ge=128, le=8192)
+    injection_planning_private_dir: Path = BACKEND_DIR / "private" / "injection-planning"
     # Explicit activation after both the ledger outbox and local archive migration.
     qc_photo_preview_max_edge: int = Field(default=1920, ge=960, le=2560)
     qc_photo_preview_quality: int = Field(default=85, ge=75, le=95)
@@ -47,6 +55,9 @@ class Settings(BaseSettings):
     session_cookie_secure: bool = False
     qc_mobile_public_origin: str = ""
     qc_mobile_require_https: bool = False
+    qc_mobile_lan_interface: str = ""
+    qc_mobile_lan_port: int = Field(default=5298, ge=1, le=65535)
+    _qc_mobile_lan_bind_errno: int | None = PrivateAttr(default=None)
     seed_default_accounts: bool = True
     seed_admin_password: str = ""
     qc_record_admin_bootstrap_secret: SecretStr = SecretStr("")

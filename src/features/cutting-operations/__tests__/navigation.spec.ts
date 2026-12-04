@@ -223,7 +223,10 @@ describe('cutting workspace entry', () => {
       }
       expect(router.currentRoute.value.query.factory).toBe('huakang-c')
     }
-    await wrapper!.get('a.cutting-back').trigger('click')
+    const returnLink = wrapper!.get('header a.cutting-back')
+    expect(returnLink.text()).toBe('返回生产部')
+    expect(wrapper!.get('header').text()).not.toContain('使用说明')
+    await returnLink.trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.fullPath).toBe('/modules/production?factory=huakang-c')
   },20000)

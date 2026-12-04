@@ -1,6 +1,9 @@
 from datetime import datetime
 from types import SimpleNamespace
 
+import pytest
+from fastapi import HTTPException
+
 from test_shipping_mail_api import booking_email
 from test_identity_changes import client  # noqa: F401 - shared authenticated TestClient fixture
 
@@ -15,7 +18,7 @@ def test_mail_account_configuration_test_and_sync(client, monkeypatch):  # noqa:
     saved = client.put('/api/shipping/mail/account', json={
         'factory_id': 'huaxing', 'host': 'imap.example.com', 'port': 993,
         'username': 'shipping@example.com', 'password': 'secret', 'use_ssl': True,
-        'folder': 'INBOX', 'enabled': True,
+        'folder': 'INBOX', 'enabled': False,
     })
     assert saved.status_code == 200, saved.text
     account = saved.json()['account']
@@ -34,13 +37,15 @@ def test_mail_account_configuration_test_and_sync(client, monkeypatch):  # noqa:
     monkeypatch.setattr(accounts, 'fetch_recent', lambda *args, **kwargs: [
         ('10', 'mail-10.eml', booking_email()),
     ])
-    synced = client.post('/api/shipping/mail/account/sync', params={'factory_id': 'huaxing'})
+    synced = client.post('/api/shipping/mail/account/sync', json={'factory_id': 'huaxing'})
     assert synced.status_code == 200, synced.text
     run = synced.json()['run']
     assert run['status'] == 'ok'
     assert run['fetched'] == 1
     assert run['imported'] == 1
     assert run['confirmed'] == 1
+    assert run['trigger'] == 'manual'
+    assert client.get('/api/shipping/mail/account', params={'factory_id': 'huaxing'}).json()['account']['enabled'] is False
 
     tasks = client.get('/api/shipping/tasks', params={'factory_id': 'huaxing'})
     assert tasks.status_code == 200
@@ -52,6 +57,22 @@ def test_mail_account_configuration_test_and_sync(client, monkeypatch):  # noqa:
     runs = client.get('/api/shipping/mail/account/runs', params={'factory_id': 'huaxing'})
     assert runs.status_code == 200
     assert runs.json()['runs'][0]['imported'] == 1
+
+
+@pytest.mark.parametrize(('trigger', 'enabled', 'credential', 'detail'), [
+    ('weekly', False, 'configured', '该厂区邮箱已停用'),
+    ('weekly', True, '', '请先保存并连接该厂区邮箱'),
+    ('manual', False, '', '请先保存并连接该厂区邮箱'),
+    ('manual', True, '', '请先保存并连接该厂区邮箱'),
+])
+def test_sync_rejects_before_creating_run(monkeypatch, trigger, enabled, credential, detail):
+    from app.services import shipping_mail_account_service as accounts
+
+    account = SimpleNamespace(enabled=enabled, password_enc=credential)
+    monkeypatch.setattr(accounts, 'get_account', lambda db, factory_id: account)
+    with pytest.raises(HTTPException) as error:
+        accounts.sync_account(None, 'huaxing', trigger=trigger)
+    assert (error.value.status_code, error.value.detail) == (409, detail)
 
 
 def test_mail_account_rejects_unsupported_factory_and_missing_password(client):  # noqa: F811

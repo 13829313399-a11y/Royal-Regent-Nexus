@@ -11,7 +11,7 @@ def place(client, domain, code='A01', warehouse='一仓'):
     common = dict(factory_id='huakang-c', request_id=str(uuid4()), expected_revision=0)
     if domain == 'fabric':
         response = client.post('/api/fabric-warehouse/master', json={**common, 'kind': 'LOCATION', 'code': code,
-            'name': code, 'status': 'ACTIVE', 'data': {'warehouse': warehouse}})
+            'name': code, 'status': 'ACTIVE', 'data': {'warehouse': warehouse, 'category': 'FABRIC'}})
     else:
         response = client.post(BASE + '/semi/locations', json={**common, 'warehouse': warehouse, 'code': code, 'status': 'ACTIVE'})
     assert response.status_code == 200, response.text
