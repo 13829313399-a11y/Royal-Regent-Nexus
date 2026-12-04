@@ -683,7 +683,7 @@
     const productLeft = ['PO#','客户','产品名称','货号'];
     const productRight = ['客PO#','合同号','数量'];
     const inspectionLeft = ['实际验货日期','最终采用日期','最终日期来源'];
-    const inspectionRight = ['检验人员','验货工厂'];
+    const inspectionRight = ['检验人员'];
     const noteLabels = ['验货问题','分析原因','改善措施','QC备注'];
     const present = (fields, labels) => labels.filter(label => hasBusinessValue(fields.get(label)));
     const displayFields = (fields, labels) => labels.map(label => [label,display(fields.get(label))]);
