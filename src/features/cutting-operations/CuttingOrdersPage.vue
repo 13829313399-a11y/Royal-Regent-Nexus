@@ -17,12 +17,13 @@ import CuttingMaterialUsage from './CuttingMaterialUsage.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import { taskInput, type PlanTaskInput } from './planning'
 import { orderHistoryTime, orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
-import { cuttingDestination, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readStockFilters, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
+import { cuttingDestination, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readStockFilters, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
 import { businessDay } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingPlanningMetrics from './CuttingPlanningMetrics.vue'
 import CuttingInventory from './CuttingInventory.vue'
 import CuttingStockSummary from './CuttingStockSummary.vue'
+import CuttingStockLink from './CuttingStockLink.vue'
 import CuttingOrderStockList from './CuttingOrderStockList.vue'
 import CuttingActivityPage from './CuttingActivityPage.vue'
 import CuttingSubnav from './CuttingSubnav.vue'
@@ -41,18 +42,27 @@ const filterId=`cutting-orders-${useId()}`
 const editorId = (name: string, row?: number) => `${filterId}-editor-${name}${row === undefined ? '' : `-${row}`}`
 const linkedInventory=computed(()=>props.workspace.path==='materials'?readInventoryOrderView(route?.query):undefined)
 const stockHome=computed(()=>stockInventoryLocation(readStockFilters(route?.query)))
+const stockPreview=ref<{key:string;day:string}>()
+const stockSummary=ref<InstanceType<typeof CuttingStockSummary>>()
+const orderStock=ref<InstanceType<typeof CuttingOrderStockList>>()
 const stockOrderList=computed(()=>{
   const target=linkedInventory.value
   if(target?.material)return stockInventoryLocation(readStockFilters(route?.query),target.material,readOrderStockFilters(route?.query,target.day??businessDay()))
 })
 const stockReturn=computed(()=>stockOrderList.value&&route?.query&&readCuttingLocation(route.query)?.kind==='issue'?stockOrderList.value:undefined)
-const materialsView=ref(stockReturn.value?'usage':linkedInventory.value?'orders':'inventory')
-watch([()=>!!linkedInventory.value,()=>!!stockReturn.value],([orders,issue],[wasOrders])=>{
-  if(orders||wasOrders)materialsView.value=issue?'usage':orders?'orders':'inventory'
+const materialsView=ref(stockReturn.value?'usage':linkedInventory.value&&!linkedInventory.value.material?'orders':'inventory')
+const stockMaterial=computed(()=>linkedInventory.value?.material??stockPreview.value?.key)
+const stockDay=computed(()=>linkedInventory.value?.material?linkedInventory.value.day??businessDay():stockPreview.value?.day)
+watch([linkedInventory,()=>!!stockReturn.value],([orders,issue],[previous])=>{
+  if(orders||previous)materialsView.value=issue?'usage':orders&&!orders.material?'orders':'inventory'
 })
 function changeMaterialsView(view:string){
-  if(view==='inventory'&&linkedInventory.value&&router){void router.push(stockHome.value);return}
-  if(view==='orders'&&stockReturn.value&&router){void router.push(stockReturn.value);return}
+  if(view===materialsView.value)return
+  if(view==='inventory'&&linkedInventory.value&&router){navigateStockLocation(router,()=>stockHome.value);return}
+  if(view==='orders'&&router){
+    const ledger=()=>({...stockHome.value,query:{...stockHome.value.query,view:'orders'}})
+    if(router.resolve(ledger()).fullPath!==route?.fullPath){navigateStockLocation(router,ledger);return}
+  }
   materialsView.value=view
 }
 const manualLocation=ref<CuttingLocation>()
@@ -186,10 +196,12 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
   } catch (e) { if (alive && request === generation) { error.value = errorMessage(e); readFailureStatus.value=(e as {response?:{status?:number}}).response?.status; access.value = null } }
   finally { if (alive && request === generation) loading.value = false }
 }
-function openStockIssue(lineId:string,issueId:string){
-  const list=stockOrderList.value
-  if(!router||!list){void openMaterial(lineId,issueId);return}
-  void router.push({...list,query:{...list.query,line_id:lineId,focus_kind:'issue',focus_id:issueId}})
+function openStockIssue(lineId:string,issueId:string,material:string,filters:ReturnType<typeof readOrderStockFilters>){
+  if(!router){void openMaterial(lineId,issueId);return}
+  navigateStockLocation(router,current=>{
+    const list=stockInventoryLocation(readStockFilters(current),material,filters)
+    return {...list,query:{...list.query,line_id:lineId,focus_kind:'issue',focus_id:issueId}}
+  })
 }
 function select(row: CuttingOrder) {
   if (!discard()) return
@@ -373,28 +385,43 @@ function status(row: CuttingOrder) {
     <p v-else-if="access&&!access.enabled" class="cutting-notice">裁床订单模块尚未启用，请联系系统负责人。</p>
     <p v-else class="cutting-notice">裁床订单结构尚未就绪，请先完成显式迁移；当前不读取或录入业务数据。</p>
   </section>
-  <section v-else class="cutting-page cutting-review-page orders-page">
+  <section v-else class="cutting-page cutting-review-page orders-page" :class="{'cutting-stock-workspace':workspace.path==='materials'&&materialsView==='inventory'}">
     <CuttingWorkViews v-if="workspace.path==='planning'" active="planning" />
     <CuttingLocationNotice :location="manualLocation??location" :selected-id="selected?.line_id" />
-    <PageHeader :title="workspace.title" :description="workspace.path === 'materials' ? '本厂现场、外发在外物料与订单领用，按原实发追溯。' : '订单、工程需求与生产预排'" />
+    <PageHeader :title="workspace.title" :description="workspace.path === 'materials' ? '查看各物料的本厂余料和外发余料，按订单追溯原实发。' : '订单、工程需求与生产预排'" />
     <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
       <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
       <p>原订单单位：{{selected.snapshot.order_unit}}；目标套数仍由工程按 BOM 明确核定。</p>
       <details><summary>批次与原文件指纹</summary><p style="overflow-wrap:anywhere">{{selected.snapshot.intake_batch}}<br>{{selected.snapshot.intake_sha256}}</p></details>
     </SectionPanel>
     <CuttingSubnav v-if="workspace.path==='materials'" :model-value="materialsView" :items="materialTabs" label="物料库存工作视图" @update:model-value="changeMaterialsView" />
-    <p v-if="workspace.path==='materials'" class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
+    <details v-if="workspace.path==='materials'&&materialsView!=='inventory'" class="cutting-comparison cutting-material-basis">
+      <summary>收发与计价口径</summary>
+      <p class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
+    </details>
     <p v-if="error" role="alert">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="needsLogin" role="alert">登录已失效，请在新标签页重新登录后重试。<a href="/login" target="_blank" rel="noopener">重新登录</a></p>
     <Button variant="outline" v-if="pending" :disabled="saving" @click="save">{{ saving ? '正在保存…' : '重试原操作' }}</Button>
     <Button variant="outline" v-if="pending" :disabled="saving" @click="recover">核对保存结果／停止未执行操作</Button>
     <template v-if="!needsLogin">
       <template v-if="workspace.path==='materials'">
-        <RouterLink v-if="materialsView==='usage'&&stockReturn" class="cutting-detail-link cutting-stock-return" :to="stockReturn">← 返回订单库存明细</RouterLink>
-        <CuttingStockSummary v-show="materialsView==='inventory'" :active="materialsView==='inventory'" />
-        <CuttingOrderStockList v-if="linkedInventory?.material" v-show="materialsView==='orders'" :active="materialsView==='orders'"
-          :material="linkedInventory.material" :day="linkedInventory.day" @open="openStockIssue" />
-        <CuttingInventory v-else v-show="materialsView==='orders'" :active="materialsView==='orders'" :linked="linkedInventory" @open="openMaterial" />
+        <CuttingStockLink v-if="materialsView==='usage'&&stockReturn" class="cutting-detail-link cutting-stock-return" :to="stockReturn">← 返回订单库存明细</CuttingStockLink>
+        <div v-show="materialsView==='inventory'" class="cutting-stock-split">
+          <CuttingStockSummary ref="stockSummary" :active="materialsView==='inventory'" :selected-material="stockMaterial"
+            @preview="stockPreview=$event" @reselect="orderStock?.focusTitle()" />
+          <CuttingOrderStockList v-if="stockMaterial" ref="orderStock" :active="materialsView==='inventory'"
+            :material="stockMaterial" :day="stockDay" :preview="!linkedInventory?.material"
+            @open="openStockIssue" @return-to-stock="stockSummary?.focusSearch()" />
+          <SectionPanel v-else title="订单余料" class="cutting-content-panel cutting-order-stock-panel">
+            <p class="cutting-muted">选择物料后查看对应订单的余料。</p>
+          </SectionPanel>
+        </div>
+        <details v-if="materialsView==='inventory'" class="cutting-comparison cutting-material-basis">
+          <summary>收发与计价口径</summary>
+          <p class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
+        </details>
+        <CuttingInventory v-if="!linkedInventory?.material" v-show="materialsView==='orders'"
+          :active="materialsView==='orders'" :linked="linkedInventory" @open="openMaterial" />
       </template>
       <CuttingActivityPage v-if="workspace.path==='materials'&&materialsView==='movements'" embedded initial-source="warehouse" />
       <div v-show="workspace.path!=='materials'||!['inventory','orders','movements'].includes(materialsView)" class="cutting-overview">

@@ -153,9 +153,11 @@ watchCuttingWorkspace(()=>void load())
         <label :for="`${filterId}-day`">业务日期<input :id="`${filterId}-day`" v-model="day" name="day" type="date" required /></label>
         <label :for="`${filterId}-order`">订单号／货号<input :id="`${filterId}-order`" v-model="query" name="q" maxlength="80" placeholder="查询全部匹配订单" /></label>
         <label :for="`${filterId}-execution`">执行方<select :id="`${filterId}-execution`" v-model="execution" name="execution"><option value="">本厂与外发</option><option value="internal">本厂</option><option value="outsourced">外发</option></select></label>
-        <Button type="submit" :disabled="busy">查询</Button>
-        <Button type="button" variant="outline" :disabled="busy" @click="load()">刷新当前结果</Button>
-        <Button type="button" variant="outline" :disabled="busy" @click="resetFilters">清除订单／执行方筛选</Button>
+        <div class="cutting-task-filter-actions">
+          <Button type="submit" :disabled="busy">查询</Button>
+          <Button type="button" variant="outline" :disabled="busy" @click="load()">刷新当前结果</Button>
+          <Button type="button" variant="outline" :disabled="busy" @click="resetFilters">清除订单／执行方筛选</Button>
+        </div>
       </form>
       <p v-if="applied" class="cutting-muted">上次成功查询：{{cards?`${applied.day} · ${applied.q||'全部订单'} · ${viewLabel(applied.scope)}`:targetLabel(applied)}}。</p>
       <p v-if="unapplied" class="cutting-muted" role="status">{{failedQuery?'当前输入尚未成功应用。':'筛选有未查询的修改。'}}切换任务视图、翻页及刷新沿用已应用筛选。</p>

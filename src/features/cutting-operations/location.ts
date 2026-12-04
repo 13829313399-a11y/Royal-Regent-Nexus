@@ -1,5 +1,5 @@
 import { computed, inject, watch } from 'vue'
-import { onBeforeRouteUpdate, routeLocationKey, type LocationQuery } from 'vue-router'
+import { onBeforeRouteUpdate, routeLocationKey, type LocationQuery, type RouteLocationRaw, type Router } from 'vue-router'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 
 export type FocusKind = 'task' | 'issue' | 'report' | 'usage' | 'warehouse' | 'cost_event'
@@ -45,6 +45,29 @@ export function stockInventoryLocation(home: StockFilters, material?: string, or
   return { ...to, query: { ...to.query, stock_q: home.q || undefined, stock_page: home.page > 1 ? String(home.page) : undefined,
     order_q: orders?.q || undefined, order_execution: orders?.execution || undefined,
     order_page: orders && orders.page > 1 ? String(orders.page) : undefined } }
+}
+const stockLocationUpdates=new WeakMap<Router,Promise<void>>()
+function queueStockLocation(router:Router|undefined,update:(query:LocationQuery)=>RouteLocationRaw|undefined,mode:'push'|'replace'){
+  if(!router)return
+  // Serialize explicit navigation and both panes' URL updates so a read cannot cancel an in-flight click.
+  const apply=async()=>{
+    const current=router.currentRoute.value
+    if(current.path!==`${CUTTING_BASE}/materials`||current.query.factory!==CUTTING_FACTORY)return
+    if(mode==='replace'&&current.query.line_id)return
+    const to=update(current.query)
+    if(to&&router.resolve(to).fullPath!==current.fullPath)await router[mode](to)
+  }
+  const queue=stockLocationUpdates.get(router)??Promise.resolve()
+  const pending=queue.then(apply,apply)
+  stockLocationUpdates.set(router,pending)
+  const release=()=>{if(stockLocationUpdates.get(router)===pending)stockLocationUpdates.delete(router)}
+  void pending.then(release,release)
+}
+export function replaceStockLocation(router:Router|undefined,update:(query:LocationQuery)=>RouteLocationRaw|undefined){
+  queueStockLocation(router,update,'replace')
+}
+export function navigateStockLocation(router:Router|undefined,target:(query:LocationQuery)=>RouteLocationRaw|undefined){
+  queueStockLocation(router,target,'push')
 }
 export interface TaskFilters { day: string; q: string; execution: string; scope: string }
 export function reportingTaskFilters(query: LocationQuery, defaultDay: string): TaskFilters {

@@ -22,6 +22,7 @@ const samplePermissions = ref<string[]>([])
 const validFactory = computed(() => isCuttingFactory(route.query.factory))
 const icons = { LayoutDashboard, History, CalendarRange, ClipboardCheck, Boxes, CalendarCheck2, Settings2, Calculator }
 const productionRoute = { path: '/modules/production', query: { factory: CUTTING_FACTORY } }
+const compactLabels:Record<string,string> = { dashboard:'工作台', materials:'库存', closing:'月结', master:'资料', activity:'日志' }
 // Parent beforeEnter does not run for query-only or sibling navigation.
 onBeforeRouteUpdate(guardCuttingFactory)
 const authorizationEpoch = ref(0), verifying = ref(true), denied = ref(false), authorizationError = ref('')
@@ -93,7 +94,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="validFactory" class="cutting-shell">
+  <div v-if="validFactory" class="cutting-shell" :class="{'cutting-shell-stock':cuttingMainWorkspace(route.path)==='materials'}">
     <a class="cutting-skip" href="#cutting-main">跳到工作区内容</a>
     <header class="cutting-header">
       <CuttingAcceptanceNotice :show-samples="samplesAllowed" :permissions="samplePermissions" />
@@ -114,7 +115,8 @@ onBeforeUnmount(() => {
         :to="{ path: `${CUTTING_BASE}/${workspace.path}`, query: { factory: CUTTING_FACTORY } }"
         :aria-label="workspace.title" :aria-current="cuttingMainWorkspace(route.path) === workspace.path ? 'page' : undefined">
         <component :is="icons[workspace.icon]" :size="21" aria-hidden="true" />
-        <span>{{ workspace.path === 'planning' ? '生产排期' : workspace.short }}</span>
+        <span class="cutting-rail-label">{{ workspace.short }}</span>
+        <span class="cutting-rail-compact" aria-hidden="true">{{ compactLabels[workspace.path] }}</span>
       </RouterLink>
     </nav>
     <main ref="main" id="cutting-main" data-rr-motion-focus class="cutting-main" tabindex="-1">

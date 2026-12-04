@@ -47,7 +47,7 @@ describe('inventory read recovery',()=>{
     expect(client).toHaveBeenLastCalledWith(expect.objectContaining({q:'FAILED',page:1}))
     expect(router.currentRoute.value.query[kind==='stock'?'stock_q':'order_q']).toBe('FAILED')
     expect(field.element.value).toBe('UNQUERIED')
-    expect(document.activeElement?.textContent).toBe(kind==='stock'?'物料库存总览':'订单库存明细')
+    expect(document.activeElement?.textContent).toBe(kind==='stock'?'物料余料':'订单余料')
     expect(wrapper.find('button[aria-disabled]').exists()).toBe(false)
   })
 
@@ -81,5 +81,22 @@ describe('inventory read recovery',()=>{
     await wrapper.get('input').setValue('QA-UNIT-KG')
     await wrapper.get('form').trigger('submit');await flushPromises()
     expect(wrapper.text()).toContain('单位不一致校验样本')
+  })
+
+  it('discards late order balances after switching from one material and back',async()=>{
+    const second='b'.repeat(64)
+    const client=vi.spyOn(workspaceApi,'orderStockBalances').mockResolvedValue(orders)
+    await mountStock('orders')
+    let finish!: (value:typeof orders)=>void
+    client.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await wrapper.setProps({material:second})
+    expect(wrapper.find('.cutting-order-stock-record').exists()).toBe(false)
+    await wrapper.setProps({material})
+    await flushPromises()
+    expect(client).toHaveBeenLastCalledWith(expect.objectContaining({material}))
+    finish({...orders,material:{...model,key:second,name:'另一物料'}})
+    await flushPromises()
+    expect(wrapper.get('.cutting-order-stock-header').text()).toContain('蓝布')
+    expect(wrapper.text()).not.toContain('另一物料')
   })
 })
