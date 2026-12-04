@@ -9,7 +9,6 @@ import { cuttingApi, errorMessage, type Access, type Kind, type MasterRecord, ty
 import CuttingCalendarEditor from './CuttingCalendarEditor.vue'
 import CuttingBomImport from './CuttingBomImport.vue'
 import { CUTTING_FACTORY } from './navigation'
-import CuttingVisualCard from './CuttingVisualCard.vue'
 import { workspaceApi } from './workspaceApi'
 const masterStats=ref<{bom:number;draft:number;material:number;resource:number}>()
 const statsError=ref('')
@@ -246,24 +245,24 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
 <template>
   <section class="cutting-page cutting-review-page cutting-master">
     <PageHeader title="基础资料" description="登记物料、执行方及工程生产 BOM；修订保留原版本。"></PageHeader>
-    <p class="cutting-notice">BOM 由工程核对并发布；物料与执行方分别维护版本，工作日历沿用执行方资料。历史订单保留原 BOM，不自动改用新版本。</p>
     <p v-if="error" role="alert" class="cutting-error">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
     <Button variant="outline" v-if="pending" type="button" :disabled="saving" @click="executePending">重试原操作</Button>
     <a v-if="pending && needsLogin" href="/login" target="_blank" rel="noopener noreferrer">在新标签页重新登录</a>
     <nav class="cutting-section-nav cutting-subnav" aria-label="基础资料分类"><Button variant="outline" v-for="(label, key) in labels" :key="key" :disabled="saving || !!pending" :aria-pressed="kind === key&&!calendarView" @click="switchKind(key)">{{ label }}</Button><Button variant="outline" :disabled="saving||!!pending" :aria-pressed="calendarView" @click="showCalendar">工作日历</Button></nav>
+    <dl v-if="available" class="cutting-master-counts" aria-label="基础资料汇总">
+      <div><dt>产品 BOM</dt><dd>{{masterStats?.bom??'—'}} 项</dd></div>
+      <div><dt>待发布草稿</dt><dd>{{masterStats?.draft??'—'}} 项</dd></div>
+      <div><dt>有效物料</dt><dd>{{masterStats?.material??'—'}} 项</dd></div>
+      <div><dt>有效执行方</dt><dd>{{masterStats?.resource??'—'}} 个</dd></div>
+    </dl>
     <div v-if="available&&!loading" class="cutting-review-filters">
-      <div class="cutting-master-toolbar"><form @submit.prevent="load(true)"><label :for="queryId">编码／名称／货号 <input :id="queryId" v-model="query" name="q" maxlength="80" /></label><Button :disabled="saving || !!pending">查询</Button></form><Button v-if="canEdit" :disabled="saving || !!pending" type="button" variant="outline" @click="openEditor()">新增资料</Button><span v-else>当前为只读</span></div>
-    </div>
-    <div v-if="available" class="cutting-visual-grid">
-      <CuttingVisualCard title="产品与配套 BOM" :value="masterStats?.bom??'—'" unit="项" :status="`待发布草稿 ${masterStats?.draft??'—'} 项`" :unavailable="saving||!!pending" @detail="switchKind('bom')"><p class="cutting-muted">工程核对与发布，保留来源及执行版本；旧订单不自动切换新版本。</p></CuttingVisualCard>
-      <CuttingVisualCard title="物料与单位" :value="masterStats?.material??'—'" unit="项有效物料" :unavailable="saving||!!pending" @detail="switchKind('material')"><p class="cutting-muted">物料编码、规格与基本单位。领料申请单位沿用选用的 BOM 行。</p></CuttingVisualCard>
-      <CuttingVisualCard title="本厂与外发资源" :value="masterStats?.resource??'—'" unit="个有效执行方" :unavailable="saving||!!pending" @detail="switchKind('resource')"><p class="cutting-muted">本厂裁剪与外发裁剪分开维护，保留执行方版本。</p></CuttingVisualCard>
-      <CuttingVisualCard title="工作日历" value="按执行方" unit="维护" :unavailable="saving||!!pending" @detail="showCalendar"><p class="cutting-muted">核对工作周、例外日期及准备周期；已发布计划保留原依据。</p></CuttingVisualCard>
+      <div class="cutting-master-search"><form class="order-toolbar cutting-compact-query" @submit.prevent="load(true)"><label :for="queryId">编码／名称／货号 <input :id="queryId" v-model="query" name="q" maxlength="80" /></label><Button :disabled="saving || !!pending">查询</Button></form><Button v-if="canEdit" :disabled="saving || !!pending" type="button" variant="outline" @click="openEditor()">新增资料</Button><span v-else class="cutting-muted">当前为只读</span></div>
     </div>
     <p v-if="statsError" role="alert">统计暂不可用：{{statsError}}</p>
     <CuttingBomImport v-if="available && kind === 'bom' && canEdit && !editor && !transition && !pending"
       ref="bomImport" @imported="showImportedBom" />
     <SectionPanel class="cutting-content-panel" :title="calendarView?'工作日历':labels[kind]">
+      <details v-if="available&&kind==='bom'&&!calendarView" class="cutting-comparison"><summary>BOM 发布与版本</summary><p class="cutting-muted">BOM 由工程核对并发布。历史订单保留原执行版本。</p></details>
       <p v-if="calendarView" class="cutting-notice">未配置日历时按周一至周六工作、周日休息。休息、调休或加班需登记例外及依据；日历修订会提示关联计划复核，不自动改写已发布日期。</p><p v-if="loading" role="status" class="cutting-master-message">正在读取基础资料…</p>
       <div v-else-if="!available" class="cutting-master-message"><p>{{ access ? '基础资料尚未启用，请由管理员完成迁移与启用。' : '基础资料暂不可读取，请检查账号权限或服务状态。' }}</p><Button variant="outline" type="button" @click="load()">重新检查</Button></div>
       <template v-else>

@@ -73,7 +73,12 @@ watchCuttingWorkspace(()=>void load())
     </div>
     <p v-if="access&&!access.enabled" class="cutting-notice">生产工作台尚未启用，请联系授权负责人。</p>
     <template v-if="access?.enabled&&access.orders_schema_ready">
-      <div class="cutting-workbench-summary" aria-label="订单排期汇总"><span>总订单 <strong>{{result?.stats.total??'—'}}</strong> 笔</span><span>已排期 <strong>{{result?.stats.scheduled??'—'}}</strong> 笔</span><span>未排期 <strong>{{result?.stats.unscheduled??'—'}}</strong> 笔</span><span>部分排期 <strong>{{result?.stats.partial??'—'}}</strong> 笔</span></div>
+      <dl class="cutting-workbench-summary" aria-label="订单排期汇总">
+        <div><dt>总订单</dt><dd><strong>{{result?.stats.total??'—'}}</strong> 笔</dd></div>
+        <div><dt>已排期</dt><dd><strong>{{result?.stats.scheduled??'—'}}</strong> 笔</dd></div>
+        <div class="cutting-workbench-pending"><dt>未排期</dt><dd><strong>{{result?.stats.unscheduled??'—'}}</strong> 笔</dd></div>
+        <div><dt>部分排期</dt><dd><strong>{{result?.stats.partial??'—'}}</strong> 笔</dd></div>
+      </dl>
       <div class="cutting-workbench-body">
       <section aria-label="订单进度" class="cutting-workbench-orders">
         <div class="cutting-card-section-heading"><h2 ref="resultTitle" tabindex="-1">订单进度</h2><form class="order-toolbar" @submit.prevent="load(true,$event)"><label :for="id">订单／货号<input :id="id" v-model="query" name="workbench_order_q" maxlength="80" /></label><Button type="submit" :disabled="busy">查询订单</Button></form><RouterLink class="cutting-detail-link" :to="{path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY}}">全部订单 →</RouterLink></div>

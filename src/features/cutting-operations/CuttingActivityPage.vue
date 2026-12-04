@@ -121,7 +121,17 @@ watchCuttingWorkspace(()=>void load())
   <section :class="embedded?'cutting-overview':'cutting-page cutting-overview'">
     <PageHeader v-if="!embedded" title="操作日志" description="追溯原单、版本、操作人及更正依据；仅展示当前权限可查看的业务记录。" />
     <SectionPanel title="业务操作与关联记录" class="cutting-content-panel">
-      <form class="order-toolbar" @submit.prevent="load(1,true)"><label :for="`${filterId}-source`">业务来源<select :id="`${filterId}-source`" v-model="source" name="source"><option value="">全部授权来源</option><option v-for="(label,key) in sources" :key="key" :value="key">{{label}}</option></select></label><label :for="`${filterId}-order`">订单号／货号<input :id="`${filterId}-order`" v-model="orderQuery" name="order_q" maxlength="80" /></label><label :for="`${filterId}-month`">业务期间<input :id="`${filterId}-month`" v-model="month" name="month" type="month" min="2000-01" /></label><label :for="`${filterId}-query`">单据／操作人／原因<input :id="`${filterId}-query`" v-model="query" name="q" maxlength="80" /></label><Button type="submit" :disabled="busy">查询</Button><Button :id="refreshButtonId" type="button" variant="outline" :disabled="busy" :title="embedded ? refreshHint : undefined" @click="refresh">刷新当前结果</Button><Button type="button" variant="outline" :disabled="busy" @click="clearFilters">清除筛选</Button></form>
+      <form class="cutting-activity-filters" @submit.prevent="load(1,true)">
+        <label :for="`${filterId}-source`">业务来源<select :id="`${filterId}-source`" v-model="source" name="source"><option value="">全部授权来源</option><option v-for="(label,key) in sources" :key="key" :value="key">{{label}}</option></select></label>
+        <label :for="`${filterId}-order`">订单号／货号<input :id="`${filterId}-order`" v-model="orderQuery" name="order_q" maxlength="80" /></label>
+        <label :for="`${filterId}-month`">业务期间<input :id="`${filterId}-month`" v-model="month" name="month" type="month" min="2000-01" /></label>
+        <label :for="`${filterId}-query`">单据／操作人／原因<input :id="`${filterId}-query`" v-model="query" name="q" maxlength="80" /></label>
+        <div class="cutting-activity-filter-actions">
+          <Button type="submit" :disabled="busy">查询</Button>
+          <Button :id="refreshButtonId" type="button" variant="outline" :disabled="busy" :title="embedded ? refreshHint : undefined" @click="refresh">刷新当前结果</Button>
+          <Button type="button" variant="outline" :disabled="busy" @click="clearFilters">清除筛选</Button>
+        </div>
+      </form>
       <p v-if="embedded && result && lastSuccessAt" class="cutting-muted activity-summary">当前结果：{{appliedSummary}}<span class="activity-read-time"> · 更新于 <time :datetime="lastSuccessAt" :title="`${readTimeLabel(lastSuccessAt)}（页面读取时间）`">{{readClockLabel(lastSuccessAt)}}</time></span></p>
       <template v-if="!embedded">
         <details class="cutting-comparison"><summary>查看已应用的筛选条件</summary>

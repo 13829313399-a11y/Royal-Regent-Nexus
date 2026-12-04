@@ -182,6 +182,6 @@ describe('cutting master data', () => {
     expect(wrapper.text()).toContain('001 · 原版蓝布 / V1')
     expect(wrapper.text()).not.toContain('新版红布 / V1')
     await button('版本记录').trigger('click'); await flushPromises()
-    expect(wrapper.get('details').text()).toContain('原版蓝布 / V1')
+    expect(wrapper.get('#cutting-master-version-1').text()).toContain('原版蓝布 / V1')
   })
 })

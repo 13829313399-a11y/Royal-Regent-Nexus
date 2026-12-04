@@ -280,7 +280,7 @@ onMounted(()=>void loadLocation())
 <template>
   <section class="cutting-page cutting-review-page cutting-master">
     <PageHeader :title="workspace.title" description="内部月结、外发加工费与付款分别办理，实时核对和冻结快照分别追溯。" />
-    <div class="cutting-closing-navigation"><CuttingSubnav :model-value="closingView" @update:model-value="changeClosingView" :items="closingTabs.filter(tab=>['overview','costs','period','settlement'].includes(tab.id))" label="月结工作视图" /><details class="cutting-more-views"><summary>{{closingTabs.find(tab=>tab.id===closingView)&&['payment','exports','opening'].includes(closingView)?closingTabs.find(tab=>tab.id===closingView)?.label:'更多'}}</summary><CuttingSubnav :model-value="closingView" @update:model-value="changeClosingView" :items="closingTabs.filter(tab=>['payment','exports','opening'].includes(tab.id))" label="更多月结视图" /></details></div>
+    <CuttingSubnav :model-value="closingView" :items="closingTabs" label="月结工作视图" @update:model-value="changeClosingView" />
     <CuttingCostsPage v-if="closingView==='costs'" ref="costsPanel" :workspace="costsWorkspace" embedded />
     <details class="cutting-comparison"><summary>月结与冻结口径</summary><p class="cutting-notice">内部材料月结与外发加工费结算分别办理。实时核对不代表锁月；冻结报表按所选版本追溯，当前有效状态以版本提示为准。付款登记与核销不操作银行。</p></details>
     <CuttingMonthlyOverview v-model:month="month" v-if="access?.enabled" v-show="closingView==='overview'||closingView==='exports'" :access="access" :exports-only="closingView==='exports'" @open="openMonthly" @loaded="overviewLoaded" @costs="changeClosingView('costs')" />
@@ -298,7 +298,7 @@ onMounted(()=>void loadLocation())
     <p v-else-if="access&&!ready(access)" class="cutting-notice">请先完成订单、每日填数及耗用的显式迁移；缺少依据时不以零数代替。</p>
     <div v-if="(access&&ready(access))||previousResult" v-show="closingView==='overview'" class="cutting-overview">
       <SectionPanel v-if="access&&ready(access)" title="实时核对 · 选择订单与月份" class="cutting-content-panel">
-        <form class="order-toolbar" @submit.prevent="load(1,false,true)">
+        <form class="order-toolbar cutting-compact-query" @submit.prevent="load(1,false,true)">
           <label :for="`${formId}-month`">核对月份<input :id="`${formId}-month`" name="month" v-model="month" aria-label="核对月份" type="month" min="2000-01" :max="currentMonth" required @change="clearPreview" /></label>
           <label :for="`${formId}-query`">订单号／货号<input :id="`${formId}-query`" name="order_q" v-model="query" maxlength="80" /></label>
           <Button type="submit" variant="outline" :disabled="loading">查询订单</Button>
