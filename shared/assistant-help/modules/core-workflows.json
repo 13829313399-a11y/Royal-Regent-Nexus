@@ -48,7 +48,7 @@
       {
         "path": "backend/app/services/work_center/service.py",
         "symbol": "actionable",
-        "sha256": "97f4216074fed28affdbdf213eeef306ad138490b8e1ea91880fe4ca738c6886"
+        "sha256": "b829dd773dc874f736a79fb7f191fc53431fbb37861b51dfe80e018fcc73a802"
       }
     ],
     "knowledge_version": "2026.10.26-core-workflows-v1",
@@ -230,7 +230,7 @@
       {
         "path": "src/views/CartonProcurementView.vue",
         "symbol": "inventoryMoneySummary",
-        "sha256": "d7fe1e180f7fea1a573578728a6058b2f07b21f05a873661d19ccb7aa03b1bfd"
+        "sha256": "2a35e3d3cbd0d807ee5356456b1d49033b5b4fb4915459c34cb5318b1988d2c3"
       },
       {
         "path": "backend/app/services/carton_inventory_report.py",

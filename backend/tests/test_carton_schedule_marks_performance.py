@@ -64,6 +64,14 @@ def test_1154_absent_materials_use_bounded_key_queries_and_never_resolve_or_writ
             params={'factory_id': 'huaxing', 'batch_id': target['id']}))
         assert len(response['rows']) == 1154
         assert all('materials_folder_id' not in row and row['status'] == 'MISSING' for row in response['rows'])
+        selection = rows[50:100]
+        coordinates = [{key: row[key] for key in ('source_sheet', 'source_row')} for row in selection]
+        params = {'factory_id': 'huaxing', 'batch_id': target['id']}
+        page = ok(client.post('/api/carton-mark/assets/schedule/read', params=params, json={'coordinates': coordinates}))
+        assert page['rows'] == response['rows'][50:100]
+        assert page['assets'] == []
+        assert client.post('/api/carton-mark/assets/schedule/read', params=params,
+                           json={'coordinates': coordinates * 3}).status_code == 422
         assert _audit_total() == before
         print(json.dumps({'rows': 1154, 'material_hint_queries': len(queries),
                           'material_hint_seconds': round(elapsed, 4), 'read_only': True}))

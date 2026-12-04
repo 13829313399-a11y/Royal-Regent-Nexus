@@ -73,7 +73,7 @@ export const cartonMasterApi = {
   async renameWarehouse(factory_id: string, warehouse: string, new_name: string, expected_locations: Record<string, number>, reason: string) {
     return (await http.patch<CartonLocation[]>('/carton-procurement/inventory/warehouses', { factory_id, warehouse, new_name, expected_locations, reason })).data
   },
-  async get(factory_id: string) { return (await http.get<MasterWorkspace>('/carton-procurement/master-data', { params: { factory_id } })).data },
+  async get(factory_id: string, rulesOnly = false) { return (await http.get<MasterWorkspace>('/carton-procurement/master-data', { params: { factory_id, ...(rulesOnly ? { rules_only: true } : {}) } })).data },
   async save(factory_id: string, row: Pick<MasterRecord, 'kind' | 'customer_code' | 'code' | 'status' | 'preferred'> & { data: MasterData; expected_revision: number; reason: string }, id = '') {
     return (await (id ? http.patch<MasterRecord>(`/carton-procurement/master-data/${id}`, { factory_id, ...row }) : http.post<MasterRecord>('/carton-procurement/master-data', { factory_id, ...row }))).data
   },

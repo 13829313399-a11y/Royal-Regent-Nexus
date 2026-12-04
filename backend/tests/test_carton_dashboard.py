@@ -99,7 +99,8 @@ def test_deadline_zero_override_incomplete_date_and_business_midnight():
     assert ctx.reminder(r)["state"] == "DUE_SOON"
     assert context(rules=ctx.rules, today=date(2026, 10, 3)).reminder(r)["state"] == "DUE_TODAY"
     assert context(rules=ctx.rules, today=date(2026, 10, 4)).reminder(r)["state"] == "OVERDUE"
-    assert ctx.reminder({**r, "customer_due_date": "2026-09-31"})["state"] == "DATE_REVIEW"
+    assert ctx.reminder({**r, "customer_due_date": "2026-09-31"})["deadline"] == "2026-10-03"
+    assert ctx.reminder({**r, "inspection_window": "TBD", "customer_due_date": "2026-09-31"})["state"] == "DATE_REVIEW"
 
 
 def test_split_target_stops_timing_and_does_not_cross_customer_or_factory():

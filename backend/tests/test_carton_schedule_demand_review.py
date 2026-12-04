@@ -29,13 +29,13 @@ def test_effective_po_is_shared_by_identity_duplicate_detection_and_linked_match
 
 
 @pytest.mark.parametrize('field,value,label', [('quantity', 720, '数量'), ('carton_rule', '12', '装箱'),
-    ('inspection_window', '2026-09-01', '验货日期'), ('customer_due_date', '2026-09-01', '客户交期')])
+    ('inspection_window', '2026-09-01', None), ('inspection_window', 'TBD', None), ('customer_due_date', '2026-09-01', '客户交期')])
 def test_acknowledged_demand_detects_every_material_change(field, value, label):
     baseline = {'quantity': 360, 'carton_rule': '6', 'inspection_window': '2026-09-10', 'customer_due_date': '2026-09-17'}
     mark = {'marked': True, 'demand_snapshot': demand_snapshot(baseline)}
-    assert mark_changes({**baseline, field: value}, mark) == [label]
+    assert mark_changes({**baseline, field: value}, mark) == ([label] if label else [])
     assert not mark_changes({**baseline, 'quantity': 360.0, 'carton_rule': ' 6.0 '}, mark)
-    assert mark_changes(baseline, {'marked': True}) == ['原下单依据待核实']
+    assert mark_changes(baseline, {'marked': True}) == []
 
 
 def test_old_fallback_po_evidence_is_projected_only_when_its_source_is_provable():
@@ -116,7 +116,7 @@ def dashboard(client):
     return response.json()
 
 
-def test_manual_acknowledgement_requires_reviewed_reason_and_never_mutates_orders_or_stock(monkeypatch):
+def test_manual_acknowledgement_records_optional_reason_and_never_mutates_orders_or_stock(monkeypatch):
     with make_client(monkeypatch) as client:
         _prepare_schedule_customer(client); login_as(client, 'admin')
         values = source_row(contract='REVIEW-001')
@@ -143,7 +143,12 @@ def test_manual_acknowledgement_requires_reviewed_reason_and_never_mutates_order
         duplicate = upload(client, 'changed.xlsx', [changed], changed_content)
         assert duplicate['id'] == current['id'] and duplicate['duplicate']
         assert dashboard(client)['total'] == 1
-        assert client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(current)).status_code == 422
+        confirmed_without_note = client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(current))
+        assert confirmed_without_note.status_code == 200, confirmed_without_note.text
+        assert dashboard(client)['total'] == 0
+        changed[7] = 732
+        current = upload(client, 'second-quantity-change.xlsx', [changed])
+        assert dashboard(client)['weekly_attention_count'] == 1
         assert client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(baseline, reason='供应商已确认')).status_code == 409
         bulk = {'factory_id': 'huaxing', 'batch_id': current['id'], 'marked': True,
                 'rows': [{'source_sheet': '子弹枪ITEM表', 'source_row': 4}], 'reason': '供应商确认追加并提前交付'}
@@ -156,9 +161,10 @@ def test_manual_acknowledgement_requires_reviewed_reason_and_never_mutates_order
         assert client.get('/api/carton-procurement/inventory/balances', params={'factory_id': 'huaxing'}).json() == []
         with SessionLocal() as db:
             events = db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.event_type == 'SCHEDULE_ORDER_MARK_CHANGED').order_by(CartonAuditEvent.sequence)).all()
-            assert len(events) == 2
+            assert len(events) == 3
+            assert not json.loads(events[1].detail_json).get('reason')
             detail = json.loads(events[-1].detail_json)
-            assert detail['reason'] == bulk['reason'] and detail['demand_snapshot']['quantity'] == '720'
+            assert detail['reason'] == bulk['reason'] and detail['demand_snapshot']['quantity'] == '732'
 
 
 def test_po_fallback_keeps_purchases_separate_and_stale_demand_cannot_create_or_mark(monkeypatch):

@@ -339,7 +339,10 @@ def test_snapshot_is_one_read_transaction_during_concurrent_completion(monkeypat
             db.add(auth.AuthRegistrationRequest(id="concurrent", user_id=uid, username="test", factory_id="huakang-a", department="engineering"))
             db.commit()
         completed = False
+        materialized_statements = []
         def complete_after_summary(conn, cursor, statement, params, context, many):
+            if "snapshot_authorized AS MATERIALIZED" in statement:
+                materialized_statements.append(statement)
             nonlocal completed
             if not completed and " AS actionable_total" in statement:
                 completed = True
@@ -349,6 +352,7 @@ def test_snapshot_is_one_read_transaction_during_concurrent_completion(monkeypat
         try:
             data = client.get("/api/work-center/snapshot").json()
             assert completed and data["summary"]["actionable_total"] == data["query"]["filtered_total"] == len(data["items"]) == 1
+            assert len(materialized_statements) == 1
         finally:
             event.remove(dbm.engine, "after_cursor_execute", complete_after_summary)
         assert client.get("/api/work-center/snapshot").json()["summary"]["actionable_total"] == 0
@@ -527,3 +531,38 @@ def test_shipment_facts_and_supplier_search_are_factory_scoped(monkeypatch):
             assert {"label": "明细项数", "value": "1"} in item["details"]
             assert snap["facets"]["factories"][0]["count"] == 1
             assert svc.snapshot(db, reader, q="乙方纸业")["facets"] == {"factories": [], "modules": []}
+
+
+def test_identity_approval_reads_only_changes_linked_to_this_recipient(monkeypatch):
+    with make_client(monkeypatch) as client:
+        uid = login(client)
+        dbm, _ = services()
+        auth = importlib.import_module("app.models.auth")
+        registry = importlib.import_module("app.services.work_center.registry")
+        workspace = importlib.import_module("app.services.iam_workspace")
+        calls = []
+
+        def changes(projection, *, change_ids):
+            calls.append((set(change_ids), projection.user_ids))
+            return [{"source_id": "identity-linked", "state": "actionable"}]
+
+        monkeypatch.setattr(workspace.Projection, "changes", changes)
+        reader = actor(uid, permissions=("system:user_manage",))
+        with dbm.SessionLocal() as db:
+            db.add_all([
+                auth.AuthAccessRequest(id="identity-linked", target_user_id=uid,
+                                       request_type="identity:transfer", lifecycle_state="pending_approval"),
+                auth.AuthAccessRequest(id="identity-unrelated", target_user_id=uid,
+                                       request_type="identity:transfer", lifecycle_state="pending_approval"),
+                auth.SystemNotification(id="approval-other", type="identity_change_submitted", target_user_id="someone-else",
+                                        payload_json=json.dumps({"change_id": "identity-unrelated"})),
+            ])
+            db.commit()
+            assert len(list(registry.identity_queries(db, reader))) == 1
+            assert not calls
+            db.add(auth.SystemNotification(id="approval-this", type="identity_change_submitted", target_user_id=uid,
+                                           payload_json=json.dumps({"change_id": "identity-linked"})))
+            db.commit()
+            branches = list(registry.identity_queries(db, reader))
+            assert len(branches) == 2 and calls == [({"identity-linked"}, {uid})]
+            assert db.execute(branches[1]).mappings().one()["entity_id"] == "approval-this"

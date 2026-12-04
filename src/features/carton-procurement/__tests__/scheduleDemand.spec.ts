@@ -31,16 +31,15 @@ describe('weekly demand acknowledgements', () => {
     expect(work.attention).toBe(true)
     expect(scheduleMarkChanges(changed, { ...frozen, demand_snapshot: scheduleDemandSnapshot(changed) })).toEqual([])
   })
-  it('shows unverifiable historical acknowledgement as review, and creates an actionable alert', () => {
-    expect(scheduleMarkChanges(row, { marked: true })).toEqual(['原下单依据待核实'])
+  it('keeps unverifiable historical acknowledgements off the actionable list', () => {
+    expect(scheduleMarkChanges(row, { marked: true })).toEqual([])
     expect(scheduleMarkState({ ...row, schedule_identity: 'PO-A', schedule_identity_aliases: ['OLD'] }, { OLD: { marked: true } }))
       .toMatchObject({ marked: false, review_required: true, demand_snapshot: null })
     const reminder = scheduleOrderReminder(row, { today: '2026-10-10', leadDays: 3, productionDays: 7,
       marked: true, orderCount: 0, markChanges: scheduleMarkChanges(row, { marked: true }) })!
     const alerts = buildBusinessOrderAlerts({ factoryId: 'huaxing', exceptions: [], ordersForSource: () => [], reminder: () => reminder,
       batches: [{ id: 'B', factory_id: 'huaxing', status: 'REQUIRES_REVIEW', parse_summary: { rows: [row] } } as never] })
-    expect(alerts).toHaveLength(1)
-    expect(alerts[0]).toMatchObject({ kind: 'QUANTITY_REVIEW', status: 'OPEN', reminder: { attention: true } })
+    expect(alerts).toHaveLength(0)
   })
 })
 

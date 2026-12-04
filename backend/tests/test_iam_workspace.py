@@ -261,3 +261,36 @@ def test_confirmation_checks_latest_definition_without_legacy_ceiling(client):
     assert not result["partial"], result
     assert "confirmation-latest" not in {r["source_id"] for r in result["items"]}
     assert client.get("/api/iam/workspace/identity-changes/confirmation-latest").status_code == 403
+
+
+def test_legacy_change_with_missing_source_skips_unread_package_fields(client):
+    uid = employee(client)
+    login(client, "admin")
+    dbm, auth, _, workspace = modules()
+    with dbm.SessionLocal() as db:
+        db.add(auth.AuthAccessRequest(
+            id="dangling-legacy-change", requester_user_id="user-admin", target_user_id=uid,
+            request_type="identity:adjust_packages", lifecycle_state="applied",
+            payload_json=json.dumps({"source_assignment_id": "missing-r3-source",
+                                     "package_delta": {"upgrade_binding_ids": None},
+                                     "exception_decisions": [None]}),
+        ))
+        permission = db.scalar(select(auth.AuthPermission).limit(1))
+        db.add(auth.AuthUserPermissionOverride(
+            id="123", user_id=uid, permission_id=permission.id, effect="allow",
+            factory_id="huakang-a", department="engineering", status="revoked",
+        ))
+        db.add(auth.AuthUserPermissionOverride(
+            id="", user_id=uid, permission_id=permission.id, effect="allow",
+            factory_id="huakang-a", department="engineering", status="revoked",
+        ))
+        db.commit()
+        lookup = workspace.ChangeInputs(db, [])
+        for identifier in (123, ["123"]):
+            assert lookup.lookup(auth.AuthUserPermissionOverride, {}, identifier).id == "123"
+        empty_key = workspace.indexed(db, auth.AuthUserPermissionOverride, auth.AuthUserPermissionOverride.id, [""])
+        assert lookup.lookup(auth.AuthUserPermissionOverride, empty_key, "").id == ""
+    result = client.get("/api/iam/workspace/tasks", params={"kind": "identity-change", "state": "", "target_user_id": uid})
+    assert result.status_code == 200, result.text
+    assert result.json()["partial"] is False
+    assert all(row["source_id"] != "dangling-legacy-change" for row in result.json()["items"])

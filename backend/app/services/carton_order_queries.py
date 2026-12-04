@@ -84,7 +84,7 @@ def follow_up_count(db, user, factory, *, responsibility_scope, customer, search
 
 def ledger(db, user, factory_id, *, responsibility_scope="OWN", kind="ALL", search="", customer_name="",
            status_filter="", order_from="", order_to="", due_filter="ALL", sort="DUE_ASC",
-           collaboration_filter="ALL", limit=50, offset=0):
+           collaboration_filter="ALL", schedule_difference=False, limit=50, offset=0):
     special.access(db, user, factory_id)
     rows = []
     statuses = ORDER_STATUS_GROUPS.get(status_filter, (status_filter,) if status_filter else ())
@@ -115,6 +115,11 @@ def ledger(db, user, factory_id, *, responsibility_scope="OWN", kind="ALL", sear
             if due_filter != "ALL" and level != {"OVERDUE": 0, "TODAY": 1, "DUE_SOON": 2, "UPCOMING": 3}[due_filter]: continue
             rows.append({"main": False, "kind": row.kind, "model": row, "date": row.created_at[:10], "due": row.required_date,
                          "number": row.request_no, "level": level})
+    labels = {}
+    if schedule_difference:
+        from app.services.carton_schedule_decisions import ledger_labels
+        labels = ledger_labels(db, factory_id, [item["model"] for item in rows if item["main"]])
+        rows = [item for item in rows if item["main"] and item["model"].id in labels]
     if sort == "DUE_ASC": rows.sort(key=lambda row: (row["level"], row["due"], row["number"]))
     elif sort == "DUE_DESC":
         rows.sort(key=lambda row: row["number"])
@@ -125,10 +130,14 @@ def ledger(db, user, factory_id, *, responsibility_scope="OWN", kind="ALL", sear
     from app.services.carton_special_marks import associated_files
     special_ids = {item["model"].id for item in page if not item.get("main")}
     marks = associated_files(db, user, factory_id, request_ids=special_ids) if special_ids else {}
-    return {"items": [{"kind": item["kind"], "order": projected[item["number"]]} if item.get("main")
+    result = {"items": [{"kind": item["kind"], "order": projected[item["number"]]} if item.get("main")
                       else {"kind": item["kind"], "special": special.detail(db, user, factory_id, item["model"].id,
                                                                             mark_assets_by_order=marks)} for item in page],
             "total": len(rows), "can_create": special.can_submit(user, factory_id),
             "statistics": {"overdue": sum(item["level"] == 0 for item in rows), "today": sum(item["level"] == 1 for item in rows),
                            "dueSoon": sum(item["level"] == 2 for item in rows), "upcoming": sum(item["level"] == 3 for item in rows),
                            "pending": sum(item["level"] != 5 for item in rows)}}
+    if labels:
+        for item in result["items"]:
+            item["schedule_difference"] = labels[item["order"].id]
+    return result

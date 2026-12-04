@@ -50,13 +50,16 @@ describe('current schedule order deadline', () => {
   })
 
   it.each([
-    { customer_due_date: '', inspection_window: '' },
-    { customer_due_date: '10/20' },
-    { inspection_window: '2026-02-30' },
-    { inspection_window: '9/1-10% 9/14-100%' },
-    { date_review_required: true },
-  ])('keeps incomplete or staged dates for review without guessing', changes => {
-    expect(scheduleOrderReminder({ ...source, ...changes }, options)).toMatchObject({ state: 'DATE_REVIEW', deadline: '' })
+    [{ inspection_window: 'TBD' }, '2026-10-10'],
+    [{ inspection_window: '2026-02-30' }, '2026-10-10'],
+    [{ inspection_window: '10% 2026-10-15 / 100% 2026-10-18' }, '2026-10-05'],
+    [{ customer_due_date: '10/20' }, '2026-10-08'],
+    [{ date_review_required: true }, '2026-10-08'],
+  ] as const)('derives a deadline from all valid complete dates in either field', (changes, deadline) => {
+    expect(scheduleOrderReminder({ ...source, ...changes }, options)?.deadline).toBe(deadline)
+  })
+  it('asks for a date when neither field contains a complete calendar date', () => {
+    expect(scheduleOrderReminder({ ...source, inspection_window: 'TBD', customer_due_date: '2026-02-30' }, options)?.state).toBe('DATE_REVIEW')
   })
 
   it('blocks ambiguous identities and nonpositive quantities before reporting a missing order', () => {

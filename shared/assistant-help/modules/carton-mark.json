@@ -42,7 +42,7 @@
       {
         "path": "backend/app/api/carton_mark.py",
         "symbol": "auto-check",
-        "sha256": "718317b28f151c812f3e436e233e434f95fe3d1272d3d4fc327d6212dbda0530"
+        "sha256": "4afb00d850d8f7eda03ebd8d02358c57e7c24f1a07a2deeb04ab09abde8e1e73"
       },
       {
         "path": "backend/app/services/carton_mark_library.py",
@@ -112,7 +112,7 @@
       {
         "path": "backend/app/services/carton_asset_targets.py",
         "symbol": "def legacy_targets(",
-        "sha256": "36b3afe7d2214a4abc87623bcbb6ab44ae618d39c44a080bca2ea26412574bb9"
+        "sha256": "206be0fcb3c4a355b8f09fe72fe109bb74b756919c3ffbd767615d0cdba89660"
       },
       {
         "path": "backend/app/services/carton_asset_quick.py",
