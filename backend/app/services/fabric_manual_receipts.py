@@ -62,9 +62,10 @@ def history_record(header, entries, corrections):
     purchase = entries.get(first, {}).get('data', {}).get('procurement_receipt') or {}
     correction = corrections.get(first)
     facts = {**(purchase.get('source_facts') or {}), **body['facts']}
-    return dict(**{key: value for key, value in body.items() if key not in ('facts', 'operation_ids', 'supplier_id')},
+    return dict(**{key: value for key, value in body.items() if key not in ('facts', 'operation_ids', 'supplier_id', 'customer_name')},
         id=header['id'], history_key='MANUAL:' + header['id'], receipt_origin='MANUAL', operation_id=first,
-        facts=facts, source_line_id=purchase.get('source_line_id', ''), source_revision=purchase.get('source_revision', 0),
+        facts=facts, customer_name=entries.get(first, {}).get('data', {}).get('customer_name', body.get('customer_name', '')),
+        source_line_id=purchase.get('source_line_id', ''), source_revision=purchase.get('source_revision', 0),
         prior_received_quantity=None, difference_reason=purchase.get('difference_reason', ''),
         purchase_status=('LINKED' if purchase else 'PENDING') if first and not correction else '',
         purchase_price=purchase_price_reference(purchase.get('source_facts') or {}),
@@ -115,6 +116,8 @@ def receive(db, actor, payload):
     wh.ensure_schema(db)
     master.ensure_schema(db)
     request_body = payload.model_dump(mode='json')
+    if request_body.get('customer_name') is None:
+        request_body.pop('customer_name', None)
     signature = wh.digest([wh.MANUAL_RECEIPT_KIND, actor.id, request_body])
     try:
         state = wh.procurement.lock_factory(db)
@@ -125,6 +128,7 @@ def receive(db, actor, payload):
             result = history_record(entries[previous.id], entries, reversals_by_receipt(entries))
             db.rollback()
             return result
+        receiving.receipt_customer('', payload.customer_name)
         if not payload.confirmed:
             raise HTTPException(422, '请核实本次实物数量并确认入库')
         if payload.receipt_date > business_now().date():
@@ -160,7 +164,7 @@ def receive(db, actor, payload):
             quantity=receiving.decimal_text(total), receipt_date=day, accounting_month=day[:7], delivery_reference=reference,
             delivery_note_date=request_body['delivery_note_date'], note=payload.note.strip(), procurement_pending_reason=pending,
             delivered_quantity=receiving.decimal_text(delivered), shortage_quantity=shortage,
-            receipt_lines=[], batches=[], operation_ids=[], **pricing,
+            customer_name='', receipt_lines=[], batches=[], operation_ids=[], **pricing,
             **{key: receiving.decimal_text(value) for key, value in totals.items()})
         detail_key = wh.digest([supplier.id, item.id])[:24]
         for index, batch in enumerate(batches):

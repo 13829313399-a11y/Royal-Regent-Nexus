@@ -124,6 +124,25 @@ def test_known_overage_requires_reason_and_failed_request_can_be_corrected(wareh
         assert receiving.list_stock(db)["total"] == 2
 
 
+def test_batch_counts_allow_one_item_with_no_usable_stock(warehouse):
+    engine, actor, lines, receiving = warehouse
+    data = body(lines)
+    fabric, accessory = data["items"]
+    fabric["delivery_quantity"] = "12"
+    fabric["batches"][0].update(quantity="9", counted_quantity="12", damaged_quantity="1", rejected_quantity="2")
+    accessory["delivery_quantity"] = "5"
+    accessory["batches"][0].update(quantity="0", counted_quantity="5", rejected_quantity="5")
+
+    with Session(engine) as db:
+        fabric_receipt, accessory_receipt = post(db, receiving, actor, data)["receipts"]
+        assert (fabric_receipt["quantity"], accessory_receipt["quantity"]) == ("9", "0")
+        assert (fabric_receipt["delivery_quantity"], accessory_receipt["delivery_quantity"]) == ("12", "5")
+        assert accessory_receipt["receipt_lines"][0]["rejected_quantity"] == "5"
+        assert accessory_receipt["batches"] == []
+        assert receiving.list_receipts(db)["total"] == 2
+        assert receiving.list_stock(db)["total"] == 1
+
+
 def test_batch_bounds_reject_excess_sources_splits_and_duplicate_single_request(warehouse):
     from pydantic import ValidationError
     schemas = importlib.import_module("app.schemas.fabric_receiving")

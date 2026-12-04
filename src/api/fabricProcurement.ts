@@ -22,6 +22,7 @@ export interface PurchaseGroupResult {
 export type ImportAction = 'ALL' | 'NEW' | 'UPDATE' | 'UNCHANGED' | 'BLOCKED'
 export interface PurchasePriceReference { unit_price: string | null; price_unit: string; currency: 'CNY' }
 export interface PurchaseFacts {
+  customer_name?: string
   source_category?: 'PURCHASE' | 'SUPPLEMENT'
   supplement_no?: string
   style_no?: string
@@ -103,7 +104,7 @@ export const fabricProcurementApi = {
     return (await http.get<PurchaseDetail>(`/fabric-warehouse/procurement/lines/${encodeURIComponent(id)}`, { params: { factory_id: 'huakang-c' } })).data
   },
   async imports(offset = 0) {
-    return (await http.get<{ items: PurchaseImport[] }>('/fabric-warehouse/procurement/imports', { params: { factory_id: 'huakang-c', offset } })).data.items
+    return (await http.get<{ items: PurchaseImport[]; can_import: boolean }>('/fabric-warehouse/procurement/imports', { params: { factory_id: 'huakang-c', offset } })).data
   },
   async withdrawalPreview(id: string) {
     return (await http.get<WithdrawalPreview>(`/fabric-warehouse/procurement/imports/${encodeURIComponent(id)}/withdraw-preview`, { params: { factory_id: 'huakang-c' } })).data

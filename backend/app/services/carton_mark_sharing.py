@@ -7,6 +7,7 @@ import json
 from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
+from app.services.carton_asset_read_inputs import asset_inputs
 from app.models.carton_procurement import CartonAuditEvent, CartonSupplier
 from app.models.carton_mark import CartonMarkAssetOrderBinding
 from app.services import carton_mark_assets as assets
@@ -61,8 +62,9 @@ def states(db, factory, ids=None):
 
 
 def current(db, asset):
-    return states(db, asset.factory_id, [asset.id]).get(asset.id, dict(sharing_mode='ORDER_BOUND',
-        shared_supplier_id='', shared_supplier_name='', pending_bindings=[], special_orders=[]))
+    projected = asset_inputs(db, asset)
+    state = projected["audience"] if projected is not None else states(db, asset.factory_id, [asset.id]).get(asset.id)
+    return state or dict(sharing_mode='ORDER_BOUND', shared_supplier_id='', shared_supplier_name='', pending_bindings=[], special_orders=[])
 
 
 def ensure_customer(db, user, order):
@@ -86,8 +88,13 @@ def related_orders(db, asset, seen=None):
     # orders retain their customer scope until an authorized operator unlinks.
     identifiers = {link.order_id for link in asset.order_bindings}
     if asset.bound_order_id: identifiers.add(asset.bound_order_id)
-    orders.extend(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == asset.factory_id,
-        CartonOrder.id.in_(identifiers))))
+    if identifiers:
+        scope = db.info.get("carton_asset_listing")
+        if scope is None:
+            orders.extend(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == asset.factory_id,
+                CartonOrder.id.in_(identifiers))))
+        else:
+            orders.extend(order for i in identifiers if (order := db.get(CartonOrder, i)) and order.factory_id == asset.factory_id)
     audience = current(db, asset)
     for link in audience.get('associations', []):
         if link.get('supplier_id') and 'customer_code' in link:

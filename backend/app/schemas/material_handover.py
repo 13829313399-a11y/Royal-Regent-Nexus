@@ -144,6 +144,7 @@ class PostingLine(Strict):
     difference_reason: str = Field(default='', max_length=1000)
     procurement_pending_reason: str = Field(default='', max_length=1000)
     receipt_counts: ReceiptCounts | None = None
+    customer_name: str | None = Field(default=None, max_length=255, exclude_if=lambda value: value is None)
 
 
 class PostingInput(Strict):

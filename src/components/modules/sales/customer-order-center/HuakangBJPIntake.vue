@@ -475,7 +475,7 @@ onBeforeUnmount(() => { epoch += 1; controller.abort() })
               </table>
             </div>
             <div class="jp-confirm-area surface-subtle">
-              <p class="jp-muted">可直接生成，无需勾选核对或填写原因。缺项保持空白，文件保留“待核对”状态，候选价仍需后续核价。</p>
+              <p class="jp-muted">可直接生成，无需勾选核对或填写原因。缺项及“填写检查”列留空，提醒保留在页面，候选价仍需后续核价。品名优先取匹配排期，找不到再用邮件品名。</p>
               <p class="jp-muted">更改客名或装箱数后旧价格会清空；可先生成，之后再补充价格。</p>
               <div v-if="generationReminders.length" class="jp-message jp-message--warning" data-testid="jp-generation-reminders"><div class="jp-message__content"><strong>资料提醒（不影响生成）</strong><ul><li v-for="reminder in generationReminders" :key="reminder">{{ reminder }}</li></ul></div></div>
               <div class="jp-section-footer">
@@ -503,7 +503,7 @@ onBeforeUnmount(() => { epoch += 1; controller.abort() })
         <div v-else class="jp-empty"><div class="jp-state-icon"><Inbox aria-hidden="true" /></div><h3>暂无历史导出记录</h3><p>生成 Excel 后，可在这里重复下载原导出。</p></div>
         <div v-if="clipboardText" class="jp-copy-result surface-subtle" data-testid="jp-copy-result">
           <p role="status">{{ clipboardMessage }}</p>
-          <p class="jp-muted">复制的是这条已生成记录的完整数据，不含表头。粘贴到 Excel 对应的首个数据单元格；文本保护符用于保留前导零、避免公式执行，请勿自行删除。</p>
+          <p class="jp-muted">一次复制44列，不含表头，数量和价格保留千位逗号。“填写检查”中的系统占位“待核对”复制为空，原文件和历史状态保留。粘贴到 Excel 对应的首个数据单元格；纯文本粘贴时请将编号列设为文本，保留前导零。</p>
           <label class="jp-field"><span>已生成的44列数据（只读）</span><textarea ref="clipboardTextarea" :value="clipboardText" readonly rows="4" wrap="off" spellcheck="false" aria-label="已生成的44列数据" /></label>
           <Button variant="outline" :disabled="busy" @click="selectClipboardText">选中全部文本</Button>
         </div>

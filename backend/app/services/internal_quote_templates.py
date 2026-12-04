@@ -174,12 +174,14 @@ def _build_molding_sheet(workbook: Workbook) -> None:
     sheet.freeze_panes = "A2"
 
 
-def build_internal_quote_import_template(import_type: str) -> tuple[bytes, str]:
+def build_internal_quote_import_template(import_type: str, *, series_painting: bool = False) -> tuple[bytes, str]:
     label = TEMPLATE_LABELS.get(import_type)
     if label is None:
         raise ValueError("不支持的内部报价导入模板类型")
 
     fixed_file_name = FIXED_TEMPLATE_FILE_NAMES.get(import_type)
+    if series_painting and import_type == "painting":
+        fixed_file_name = "同系列喷油报价单.xlsx"
     if fixed_file_name is not None:
         template_path = FIXED_TEMPLATE_DIRECTORY / fixed_file_name
         try:

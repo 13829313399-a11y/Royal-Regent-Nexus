@@ -77,8 +77,8 @@
   .warehouse-operations-live.fabric-touch-workspace .warehouse-records-table td[data-label]::before { content: attr(data-label); display: block; font-size: 12px; color: var(--muted-foreground); margin-bottom: 4px; }
   .warehouse-operations-live.fabric-touch-workspace .warehouse-records-table .warehouse-record-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
   .warehouse-operations-live.fabric-touch-workspace .warehouse-record-actions button { flex: 1; margin: 0; }
-  .warehouse-shell.fabric-warehouse-presentation #warehouse-main :is(button, a[role='button'], .fabric-receiving-actions a) { min-height: 44px; height: auto; }
-  .warehouse-shell.fabric-warehouse-presentation #warehouse-main :is(input:not([type='checkbox']), select, textarea) { font-size: 16px; min-height: 44px; height: auto; max-width: 100%; }
+  .warehouse-shell.fabric-warehouse-presentation #warehouse-main :is(button, a[role='button'], .fabric-receiving-actions a) { min-height: var(--fabric-filter-height, 44px); height: var(--fabric-filter-height, auto); }
+  .warehouse-shell.fabric-warehouse-presentation #warehouse-main :is(input:not([type='checkbox']), select, textarea) { font-size: 16px; min-height: var(--fabric-filter-height, 44px); height: var(--fabric-filter-height, auto); max-width: 100%; }
   .warehouse-shell.fabric-warehouse-presentation #warehouse-main input[type='checkbox'] { width: 20px; height: 20px; }
   .warehouse-shell.fabric-warehouse-presentation .fabric-receiving-actions { flex-wrap: wrap; }
   .warehouse-shell.fabric-warehouse-presentation .stock-bin { white-space: normal; overflow-wrap: anywhere; }

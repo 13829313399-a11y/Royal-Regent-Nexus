@@ -30,11 +30,11 @@ def locked(db,user,factory,extra_factories=()):
     return locked_actor(db,user,require_carton_factory(factory))
 
 
-def prepare(body,name=None,content=None):
+def prepare(body,name=None,content=None,known_contracts=()):
     if content is not None:
         if body.text:raise HTTPException(422,'文件和纯文字请选择一种保存')
         if not content or len(content)>20*1024*1024:raise HTTPException(422,'文件须为1字节至20MB')
-        result=assets.recognize_asset(name or '',content,[])
+        result=assets.recognize_asset(name or '',content,known_contracts)
         return result,content
     if not body.text.strip():raise HTTPException(422,'请上传文件或填写文字')
     content=body.text.encode('utf-8')
@@ -54,6 +54,18 @@ def supplier_for(db,user,factory,department,*,write=False):
     if department!='supplier':return None
     from app.services.carton_supplier_portal import supplier_access
     return supplier_access(db,user,factory,'carton_supplier:edit' if write else 'carton_supplier:read')
+
+
+def upload_contracts(db, user, factory, department, scope):
+    from app.services.carton_asset_read_inputs import listing_inputs
+    supplier = supplier_for(db, user, factory, department)
+    if scope == 'WAREHOUSE':
+        access.require_warehouse_targets(user, factory, department=department, supplier=supplier)
+    with listing_inputs(db, [], factory):
+        rows = targets.candidates(db, user, factory, supplier=supplier, scope=scope)
+        contracts = {row['contract_no'] for row in rows if row.get('contract_no')}
+    db.rollback()
+    return contracts
 
 
 def receiver(db,asset,rows):
@@ -164,6 +176,16 @@ def audience_editable(asset):
     return collaboration.internal(asset) or (asset.owner_department is None and asset.asset_purpose == 'MATERIAL')
 
 
+def can_change_audience(db, user, asset):
+    try:
+        sharing.ensure_audience_scope(db, user, asset)
+    except HTTPException as exc:
+        if exc.status_code in (403, 409):
+            return False
+        raise
+    return True
+
+
 def output(db,user,asset,*,supplier=None,view_factory=None,schedule_rows_by_factory=None,supplier_candidates=None):
     if supplier is None and view_factory in (None,asset.factory_id):supplier=access.external_actor(db,user,asset)
     access.ensure(db,user,asset,supplier=supplier,view_factory=view_factory)
@@ -191,7 +213,7 @@ def output(db,user,asset,*,supplier=None,view_factory=None,schedule_rows_by_fact
         can_manage_original=original_manage,photo_group_id=asset.photo_group_id,
         sharing_mode=audience['sharing_mode'],shared_supplier_name=audience['shared_supplier_name'],
         can_change_audience=bool(not supplier and audience_editable(asset) and view_factory in (None,asset.factory_id)
-            and original_manage),
+            and original_manage and can_change_audience(db, user, asset)),
         view_factory_id=view_factory or asset.factory_id,shared_factory_ids=factories(db,asset),
         can_classify=bool(statuses),allowed_statuses=statuses,can_associate=can_manage and not blocker,can_share=can_share,
         required_shared_factory_ids=[asset.factory_id] if collaboration.internal(asset) else [],
@@ -227,25 +249,29 @@ def listing(db,user,factory,department=None,*,history=False):
         or_(CartonMarkAsset.factory_id==factory,CartonMarkAsset.owner_department=='supplier',CartonMarkAsset.id.in_(collaboration.shared_asset_ids(db))))
     if supplier:query=query.where(CartonMarkAsset.factory_id==factory)
     if history:query=query.where(CartonMarkAsset.owner_department.is_(None))
-    result=[]
-    # Local to this listing; never retain schedule rows across requests/writes.
-    schedule_rows_by_factory={}
-    supplier_candidates=None
-    for asset in db.scalars(query.order_by(CartonMarkAsset.created_at.desc(),CartonMarkAsset.id)):
-        if not asset.owner_department and department != 'sales-business':
-            from app.services.carton_asset_context import legacy_origin_access
-            try:
-                legacy_origin_access(db, user, asset, supplier)
-            except HTTPException:
-                continue
-        if access.visible(db,user,asset,library=True,supplier=supplier,view_factory=factory):
-            # The viewer, supplier and factory are fixed for this list. Build the
-            # authorized order choices once, then retain each source's own links.
-            # Details, mutations and the next listing always query afresh.
-            if supplier is not None and supplier_candidates is None:
-                supplier_candidates=targets.candidates(db,user,factory,supplier=supplier)
-            result.append(output(db,user,asset,supplier=supplier,view_factory=factory,
-                schedule_rows_by_factory=schedule_rows_by_factory,supplier_candidates=supplier_candidates))
+    from sqlalchemy.orm import selectinload
+    from app.services.carton_asset_read_inputs import listing_inputs
+    rows = list(db.scalars(query.options(selectinload(CartonMarkAsset.order_bindings))
+        .order_by(CartonMarkAsset.created_at.desc(), CartonMarkAsset.id)))
+    from app.services.carton_supplier_read_inputs import batches
+    from sqlalchemy.orm.attributes import set_committed_value
+    with listing_inputs(db, rows, factory) as scope:
+        visible = []
+        for asset in rows:
+            if not asset.owner_department and department != 'sales-business':
+                from app.services.carton_asset_context import legacy_origin_access
+                try:
+                    legacy_origin_access(db, user, asset, supplier)
+                except HTTPException:
+                    continue
+            if access.visible(db, user, asset, library=True, supplier=supplier, view_factory=factory):
+                visible.append(asset)
+        for ids in batches([asset.id for asset in visible if asset.kind == 'text']):
+            for asset, content in db.execute(select(CartonMarkAsset, CartonMarkAsset.content).where(CartonMarkAsset.id.in_(ids))):
+                set_committed_value(asset, "content", content)
+        choices = targets.candidates(db, user, factory, supplier=supplier) if supplier is not None and visible else None
+        result = [output(db, user, asset, supplier=supplier, view_factory=factory,
+            schedule_rows_by_factory=scope["schedule_rows"], supplier_candidates=choices) for asset in visible]
     return dict(items=result,total=len(result))
 
 

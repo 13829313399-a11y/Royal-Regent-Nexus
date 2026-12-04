@@ -18,8 +18,12 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import settings
+from app.core.planning_migration_history import (
+    CARTON_REVISIONS, MERGED_REVISION, PLANNING_REVISIONS, is_split_planning_history,
+)
 from app.db import Base, validate_injection_retirement_history
 from app.models import (
+    injection_planning,  # noqa: F401
     indonesia_materials,  # noqa: F401
     collaboration,  # noqa: F401
     cutting_ops,  # noqa: F401
@@ -144,8 +148,8 @@ def run_migrations_online() -> None:
             '20261113_0195', '20261113_0196', '20261114_0197', '20261114_0198', '20261114_0199',
             '20261114_0200', '20261114_0201', '20261123_shipping_merge', '20261124_0202', '20261124_0203',
         }
-        carton_upgrade_revisions = {'20261129_0204', '20261130_0205', '20261130_0206'}
-        later_successors = shipping_successors | carton_upgrade_revisions | {'20261022_0175', '20261023_0176', '20261026_0177', '20261026_0178', '20261026_0179', '20261026_0180', '20261026_0181', '20261026_0182', '20261026_0183', '20261026_0184', '20261028_0185', '20261030_0186', '20261030_0187', '20261102_0188', '20261102_0189', '20261104_0190', '20261104_0191', '20261104_0192', '20261107_0193', '20261110_0194', '20261116_0195', '20261119_0195', '20261119_0196', '20261119_0197', '20261116_inj_retire', '20261121_inj_merge'}
+        shipping_descendants = shipping_successors | CARTON_REVISIONS | PLANNING_REVISIONS | {MERGED_REVISION}
+        later_successors = shipping_descendants | {'20261022_0175', '20261023_0176', '20261026_0177', '20261026_0178', '20261026_0179', '20261026_0180', '20261026_0181', '20261026_0182', '20261026_0183', '20261026_0184', '20261028_0185', '20261030_0186', '20261030_0187', '20261102_0188', '20261102_0189', '20261104_0190', '20261104_0191', '20261104_0192', '20261107_0193', '20261110_0194', '20261116_0195', '20261119_0195', '20261119_0196', '20261119_0197', '20261116_inj_retire', '20261121_inj_merge'}
         collision_versions = {'20261015_0163', '20261016_0164', '20261016_0165', '20261016_0166',
                               '20261017_0167', '20261019_0167', '20261020_0168',
                               '20261019_0168', '20261019_0169', '20261019_0170', '20261020_0171',
@@ -155,12 +159,13 @@ def run_migrations_online() -> None:
             'jp_intake_counters', 'jp_intake_exports', 'jp_intake_export_identities')):
             preflight = runpy.run_path(str(Path(__file__).parent / 'versions/20261017_0167_reconcile_cutting_jp_collision.py'))['preflight']
             # Extend successor recognition without rewriting the applied migration.
-            if revisions in [{head} for head in later_successors] + [{'20261116_0195', '20261119_0196'}, {'20261116_inj_retire', '20261119_0196'}, {'20261116_inj_retire', '20261119_0197'}, {'20261023_0176', '20261026_0177'}, {'20261023_0176', '20261026_0179'}, {'20261026_0178', '20261026_0179'}, {'20261023_0176', '20261026_0181'}, {'20261026_0178', '20261026_0181'}, {'20261026_0180', '20261026_0181'}, {'20261023_0176', '20261026_0183'}, {'20261026_0178', '20261026_0183'}, {'20261026_0180', '20261026_0183'}, {'20261026_0182', '20261026_0183'}]:
+            # Explicit upgrades may stop with one revision from each independent branch.
+            if is_split_planning_history(revisions) or revisions in [{head} for head in later_successors] + [{'20261116_0195', '20261119_0196'}, {'20261116_inj_retire', '20261119_0196'}, {'20261116_inj_retire', '20261119_0197'}, {'20261023_0176', '20261026_0177'}, {'20261023_0176', '20261026_0179'}, {'20261026_0178', '20261026_0179'}, {'20261023_0176', '20261026_0181'}, {'20261026_0178', '20261026_0181'}, {'20261026_0180', '20261026_0181'}, {'20261023_0176', '20261026_0183'}, {'20261026_0178', '20261026_0183'}, {'20261026_0180', '20261026_0183'}, {'20261026_0182', '20261026_0183'}]:
                 preflight.__globals__['VALID_VERSIONS'].append(revisions)
-            if connection.dialect.name == 'sqlite' and revisions & (shipping_successors | carton_upgrade_revisions | {'20261026_0184', '20261028_0185', '20261030_0186', '20261030_0187', '20261102_0188', '20261102_0189', '20261104_0190', '20261104_0191', '20261104_0192', '20261107_0193', '20261110_0194', '20261116_0195', '20261119_0195', '20261119_0196', '20261119_0197', '20261116_inj_retire', '20261121_inj_merge'}):
+            if connection.dialect.name == 'sqlite' and revisions & (shipping_descendants | {'20261026_0184', '20261028_0185', '20261030_0186', '20261030_0187', '20261102_0188', '20261102_0189', '20261104_0190', '20261104_0191', '20261104_0192', '20261107_0193', '20261110_0194', '20261116_0195', '20261119_0195', '20261119_0196', '20261119_0197', '20261116_inj_retire', '20261121_inj_merge'}):
                 header = runpy.run_path(str(Path(__file__).parent / 'versions/20261028_0185_cutting_period_headers.py'))
                 present = header['index_state'](connection)
-                if revisions & (shipping_successors | carton_upgrade_revisions | {'20261028_0185', '20261030_0186', '20261030_0187', '20261102_0188', '20261102_0189', '20261104_0190', '20261104_0191', '20261104_0192', '20261107_0193', '20261110_0194', '20261116_0195', '20261119_0195', '20261119_0196', '20261119_0197', '20261116_inj_retire', '20261121_inj_merge'}) and not present:
+                if revisions & (shipping_descendants | {'20261028_0185', '20261030_0186', '20261030_0187', '20261102_0188', '20261102_0189', '20261104_0190', '20261104_0191', '20261104_0192', '20261107_0193', '20261110_0194', '20261116_0195', '20261119_0195', '20261119_0196', '20261119_0197', '20261116_inj_retire', '20261121_inj_merge'}) and not present:
                     raise RuntimeError('0185 cutting header index is missing; preserve database before repair')
                 if present:
                     original_expected = preflight.__globals__['_sqlite_expected']

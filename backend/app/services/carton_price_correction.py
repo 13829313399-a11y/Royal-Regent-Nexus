@@ -463,6 +463,8 @@ def impact(db, current, price, *, new_proposal=False):
     from app.services import carton_return_dates
     return_days = carton_return_dates.dates(db, receipt.factory_id)
     return_evidence = []
+    # A first payable confirmation at the existing carrying price leaves cost intact.
+    first_payable_at_cost = current["payable"] is None and current["cost"] == price
     from app.services import carton_return_collaboration as returns
     for row in changed:
         if carton_return_dates.is_return(row):
@@ -479,7 +481,11 @@ def impact(db, current, price, *, new_proposal=False):
                 blockers.append(_block("RETURN_DATE", f"退货 {row.document_no} 缺实际退货日期，请补证重核", "RETURN", row.id))
             else:
                 periods.add(day[:7])
-                if day[:7] != period:
+                unchanged_return_cost = (
+                    first_payable_at_cost and row.id not in before.unpriced_movements
+                    and row.id not in after.unpriced_movements and before.amounts[row.id] == after.amounts[row.id]
+                )
+                if day[:7] != period and not unchanged_return_cost:
                     blockers.append(_block("CROSS_MONTH_RETURN", f"退货 {row.document_no} 跨月，请财务人工核对贷项与退款凭证", "RETURN", row.id, day[:7]))
     bills, allocations = settlement.period_evidence(db, receipt.factory_id, receipt.supplier_id, periods, line.currency)
     from app.services import carton_monthly_settlement as monthly

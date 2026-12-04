@@ -12,6 +12,7 @@ export interface UploadSelection {
 export interface QueuedUpload extends UploadSelection {
   id: string
   file: File
+  contractChoices?: string[]
   state: 'pending' | 'saving' | 'saved' | 'failed' | 'unknown'
   error: string
   asset?: QuickAsset

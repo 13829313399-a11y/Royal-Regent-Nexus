@@ -28,15 +28,21 @@ def _grid(c, top, rows, heights, widths=WIDTHS):
 
 def sample_pdf(*, bad_total=False, duplicate_line=False, tail=False, prefix=False, bare_po=False, spec_tail=False,
                title='ZURU PURCHASE ORDER', same_previous_barcode=False, wrong_spec_tail=False,
-               extra_after_total=False, revision=0, qty=100, omit=(), first_values=None, customer='Synthetic Retail'):
+               extra_after_total=False, revision=0, qty=100, omit=(), first_values=None, customer='Synthetic Retail',
+               currency='USD', total_currency=None, po_label='ZURU Inc PO#', contact=None, contact_label='From:'):
     output = BytesIO()
     c = canvas.Canvas(output, pagesize=(1000, 700), invariant=1)
     c.setFont('Helvetica', 7)
     c.drawString(10, 680, title)
-    metadata = [['Date:', '2026-10-01'], ['ZURU Inc PO#', '4500999111'],
+    metadata = [['Date:', '2026-10-01'], [po_label, '4500999111'],
                 ['Customer Name:', customer], ['Shipment Date:', '2026-12-01'],
                 ['Destination Country:', 'USA']]
-    _grid(c, 660, metadata, [16]*5, [110, 400])
+    if contact is not None:
+        metadata.append([contact_label, contact])
+        c.drawString(540, 570, 'USA,USA,USA')
+    _grid(c, 660, metadata, [16]*len(metadata), [110, 400])
+    lower = list(LOWER)
+    lower[7], lower[9] = currency, total_currency or currency
     line1 = ['10', '9560', '9560-S.001', 'Toy first', '4', '0012345678901', '2026-12-01', '2.5000', str(qty), str(qty*2.5), str(qty//4), '000001', 'Shipping']
     if first_values:
         for index, value in first_values.items():
@@ -56,7 +62,7 @@ def sample_pdf(*, bad_total=False, duplicate_line=False, tail=False, prefix=Fals
             if same_previous_barcode:
                 fragment[5], fragment[11] = line1[5], line1[11]
             line2[5], line2[11] = '', ''
-            grid(c, 540, [UPPER, LOWER, line1, fragment], [20, 20, 65, 20])
+            grid(c, 540, [UPPER, lower, line1, fragment], [20, 20, 65, 20])
             next_rows = [line2, total]
         else:
             fragment[11] = 'WRONGPO' if bare_po else ''
@@ -64,12 +70,12 @@ def sample_pdf(*, bad_total=False, duplicate_line=False, tail=False, prefix=Fals
             if spec_tail:
                 line1[2], fragment[2] = '9560-S.00', '77903-S001' if wrong_spec_tail else '1-MB'
                 line1[3] = 'S.001-MB-Toy first'
-            grid(c, 540, [UPPER, LOWER, line1], [20, 20, 65])
+            grid(c, 540, [UPPER, lower, line1], [20, 20, 65])
             next_rows = [fragment, line2, total]
         c.showPage(); c.setFont('Helvetica', 7)
         y = grid(c, 680, next_rows, [40]*len(next_rows))
     else:
-        rows = [UPPER, LOWER, line1, line2, total]
+        rows = [UPPER, lower, line1, line2, total]
         if extra_after_total: rows.append(line1)
         y = grid(c, 540, rows, [20, 20] + [65]*(len(rows)-2))
     c.drawString(10, y-20, 'Order Modifiable Records')

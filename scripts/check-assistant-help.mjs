@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const directory = path.join(root, 'shared/assistant-help/modules')
-const sources = ['src/router/index.ts', 'src/features/uv-operations/routes.ts', 'src/features/spray-production/routes.ts'].map(file => readFileSync(path.join(root,file),'utf8')).join('\n')
+const sources = ['src/router/index.ts', 'src/features/warehouse-operations/navigation.ts', 'src/features/uv-operations/routes.ts', 'src/features/spray-production/routes.ts'].map(file => readFileSync(path.join(root,file),'utf8')).join('\n')
 const ids = new Set(), issues = [], partial = []
 for (const file of readdirSync(directory).filter(f => f.endsWith('.json'))) {
   for (const article of JSON.parse(readFileSync(path.join(directory,file),'utf8'))) {

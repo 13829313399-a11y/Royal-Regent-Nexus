@@ -103,14 +103,14 @@ def ensure_date_months_open(db, movement, supplier, *days):
     from app.services.carton_supplier_settlement import ensure_open
     currency = core.normalize_currency(movement.currency)
     for period in sorted({day[:7] for day in days}):
-        ensure_open(db, movement.factory_id, supplier, period, currency)
-        current = monthly.workflow_state(db, movement.factory_id, monthly.entity_id(supplier, period, currency))
-        if current["status"] in {"CONFIRMED", "LOCKED"}:
-            raise HTTPException(409, f"{period} 供应商月账已确认或已锁账，请先核实该月对账记录再更正日期")
         if db.scalar(select(CartonClosing.id).where(CartonClosing.factory_id == movement.factory_id,
                 CartonClosing.customer_code == movement.customer_code, CartonClosing.period == period,
                 CartonClosing.status == "LOCKED")):
-            raise HTTPException(409, f"{period} 该客户的库存成本月结已锁账，请先由主管解锁再更正日期")
+            raise HTTPException(409, f"{period} 该客户的库存成本月结已锁账，请主管填写原因并解锁该月份后再办理退货")
+        ensure_open(db, movement.factory_id, supplier, period, currency)
+        current = monthly.workflow_state(db, movement.factory_id, monthly.entity_id(supplier, period, currency))
+        if current["status"] in {"CONFIRMED", "LOCKED"}:
+            raise HTTPException(409, f"{period} 供应商月账已确认或已锁账，请先核实该月对账记录再办理退货")
 
 
 def correct(db, movement_id, payload, user):

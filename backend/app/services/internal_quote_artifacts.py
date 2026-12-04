@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, defer
 
 from app.models.internal_quote import (
     InternalQuote,
+    InternalQuoteAlternative,
     InternalQuoteArtifactHandoff,
     InternalQuoteAttachment,
     InternalQuoteExportFile,
@@ -32,6 +33,7 @@ from app.schemas.internal_quote import (
     InternalQuoteExportFileOut,
     InternalQuoteImportConfirmOut,
     InternalQuoteImportConfirmRequest,
+    InternalQuotePaintingSourcePreview,
     InternalQuoteImportPreviewOut,
 )
 from app.services.auth import AuthContext, has_permission_in_scope, now_text
@@ -63,6 +65,7 @@ from app.services.internal_quote import (
     ensure_quote_read,
     ensure_section_permission,
 )
+from app.services.internal_quote_document import document_versions
 from app.services.internal_quote_calculator import CalculationInputError, canonical_json, content_hash
 from app.services.internal_quote_excel import (
     ENGINEERING_WORKBOOK_TEMPLATE_VERSION,
@@ -79,7 +82,7 @@ from app.services.internal_quote_components import (
 )
 
 
-from app.services.internal_quote_import import IMPORT_TYPE_DEPARTMENTS, parse_internal_quote_workbook
+from app.services.internal_quote_import import IMPORT_TYPE_DEPARTMENTS, PaintingStyleInputError, parse_internal_quote_workbook
 from app.services.internal_quote_prefill import reuse_huadeng_import_identities
 
 
@@ -203,6 +206,67 @@ def _validate_attachment(file_name: str, content: bytes) -> tuple[str, str]:
     return extension, ATTACHMENT_CONTENT_TYPES[extension]
 
 
+def _painting_source_query(db: Session, quote: InternalQuote):
+    batch, source = InternalQuoteImportBatch, InternalQuote
+    scope = source.id.in_([member.id for member in document_versions(db, quote)])
+    archived_versions = select(InternalQuoteAlternative.quote_id).where(InternalQuoteAlternative.archived.is_(True))
+    return select(batch).join(source, source.id == batch.quote_id).where(
+        scope, source.factory_id == quote.factory_id, source.workshop_code == quote.workshop_code,
+        source.status != "archived", ~source.id.in_(archived_versions), batch.factory_id == quote.factory_id, batch.import_type == "painting",
+        batch.preview_schema_version == "painting-series-v1",
+    )
+
+
+def list_painting_sources(db: Session, quote_id: str, user: AuthContext):
+    quote = _get_quote(db, quote_id)
+    ensure_section_permission(db, user, quote.factory_id, "painting", "edit")
+    _ensure_active(quote)
+    _ensure_section_participates(_get_section(db, quote.id, "painting"))
+    batch = InternalQuoteImportBatch
+    # Do not load file bytes or stored previews just to populate the file picker.
+    query = _painting_source_query(db, quote).where(batch.status == "confirmed").with_only_columns(
+        batch.id, batch.source_file_name, batch.source_sha256, InternalQuote.product_name,
+    ).order_by(batch.confirmed_at.desc(), batch.id.desc())
+    sources = {}
+    for row in db.execute(query):
+        sources.setdefault(row.source_sha256, {"batch_id": row.id, "file_name": row.source_file_name,
+                                              "product_name": row.product_name})
+    return list(sources.values())
+
+
+@quote_write
+def preview_painting_source(db: Session, quote_id: str, source_id: str, payload: InternalQuotePaintingSourcePreview,
+                            user: AuthContext, request: Request):
+    quote = _get_quote(db, quote_id)
+    ensure_section_permission(db, user, quote.factory_id, "painting", "edit")
+    _ensure_section_participates(_get_section(db, quote.id, "painting"))
+    batch = db.scalar(_painting_source_query(db, quote).where(InternalQuoteImportBatch.id == source_id))
+    if batch is None:
+        raise HTTPException(404, "未找到本系列的喷油报价单")
+    replace_id = None
+    if batch.status == "confirmed":
+        content = db.scalar(select(InternalQuoteAttachment.content).where(
+            InternalQuoteAttachment.quote_id == batch.quote_id, InternalQuoteAttachment.department == "painting",
+            InternalQuoteAttachment.sha256 == batch.source_sha256,
+        ))
+    elif batch.status == "previewed" and batch.created_by == user.id and batch.quote_id == quote.id:
+        stored = _json_object(batch.preview_json)
+        content = base64.b64decode(stored["source_workbook_base64"], validate=True)
+        replace_id = stored.get("replace_attachment_id")
+        _check_revision(batch.target_revision, payload.revision)
+        # The new batch receives the workbook and a fresh id. Retire the previous
+        # choice in the same transaction, so a stale browser cannot confirm it.
+        batch.status = "superseded"
+        batch.preview_json = canonical_json({"sheet_name": stored.get("sheet_name", "")})
+    else:
+        raise HTTPException(404, "未找到可用的喷油报价单")
+    if not content or digest(content) != batch.source_sha256:
+        raise HTTPException(409, "报价单原件已变更，请重新选择来源")
+    return create_import_preview(db, quote_id, "painting", batch.source_file_name, content, user, request,
+                                 draft_payload=payload.draft_payload, draft_revision=payload.revision,
+                                 painting_style_row=payload.style_row, replace_attachment_id=replace_id)
+
+
 def _preview_payload(batch: InternalQuoteImportBatch) -> dict[str, Any]:
     preview = _json_object(batch.preview_json)
     return {
@@ -218,6 +282,8 @@ def _preview_payload(batch: InternalQuoteImportBatch) -> dict[str, Any]:
         "sheet_name": str(preview.get("sheet_name", "")),
         "header_row": int(preview.get("header_row", 0) or 0),
         "row_count": int(preview.get("row_count", 0) or 0),
+        "painting_options": preview.get("painting_options", []),
+        "painting_style_row": preview.get("painting_style_row"),
         "payload_fragment": preview.get("payload_fragment", {}),
         "embedded_images": preview.get("embedded_images", []),
         "diff_summary": preview.get("diff_summary", {}),
@@ -251,6 +317,7 @@ def create_import_preview(
     draft_payload: dict[str, Any] | None = None,
     draft_revision: int | None = None,
     replace_attachment_id: str | None = None,
+    painting_style_row: int | None = None,
 ) -> InternalQuoteImportPreviewOut:
     if import_type not in IMPORT_TYPE_DEPARTMENTS:
         raise HTTPException(status_code=404, detail="不支持的内部报价导入类型")
@@ -263,9 +330,9 @@ def create_import_preview(
     if section.status not in MUTABLE_SECTION_STATUSES:
         raise HTTPException(409, "目标分段当前不可编辑，请先返回修改")
     replacement = _replacement_source(db, quote.id, target_department, import_type, replace_attachment_id) if replace_attachment_id else None
-    if draft_payload is not None:
-        if draft_revision is None:
-            raise HTTPException(400, "导入预览缺少表单版本号")
+    if draft_payload is not None and draft_revision is None:
+        raise HTTPException(400, "导入预览缺少表单版本号")
+    if draft_revision is not None:
         _check_revision(section.revision, draft_revision)
     clean_name = safe_file_name(file_name)
     _validate_import_file(clean_name, content, import_type=import_type)
@@ -281,7 +348,10 @@ def create_import_preview(
             fallback_qty=Decimal(str(max(quote.qty, 1))),
             fallback_product_name=quote.product_name,
             factory_id=quote.factory_id,
+            painting_style_row=painting_style_row,
         )
+    except PaintingStyleInputError as error:
+        raise HTTPException(422, str(error)) from error
     except (ValueError, ArithmeticError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -347,6 +417,18 @@ def create_import_preview(
             for image in parsed.embedded_images
         ],
     }
+    if parsed.painting_options:
+        preview["painting_options"] = parsed.painting_options
+        preview["painting_style_row"] = parsed.painting_style_row
+        if parsed.painting_style_row:
+            option = next(o for o in parsed.painting_options if o["row"] == parsed.painting_style_row)
+            label = " · ".join(v for v in (option["code"], option["name"]) if v)
+            for row in parsed.payload_fragment["rows"]:
+                row["source_painting_style"] = label
+            preview["diff_summary"]["painting_total_hkd"] = format(sum(
+                Decimal(op["quantity"]) * Decimal(op["unit_price_hkd"])
+                for row in parsed.payload_fragment["rows"] for op in row["operations"].values()
+            ), ".4f")
     if draft_payload is not None:
         # Bind the user's unsaved form to this preview. Confirmation replaces
         # only the template-owned region, atomically retaining other inputs.
@@ -379,7 +461,7 @@ def create_import_preview(
         source_sha256=digest(content),
         source_size_bytes=len(content),
         status="previewed",
-        preview_schema_version="p3-v3",
+        preview_schema_version="painting-series-v1" if parsed.painting_options else "p3-v3",
         preview_json=canonical_json(preview),
         target_revision=section.revision,
         confirm_mode="",
@@ -932,6 +1014,8 @@ def confirm_import_batch(
     if section.status not in MUTABLE_SECTION_STATUSES:
         raise HTTPException(status_code=409, detail="目标分段当前状态不可导入，请先重新打开")
     preview = _json_object(batch.preview_json)
+    if preview.get("painting_options") and not preview.get("painting_style_row"):
+        raise HTTPException(400, "请先选择当前产品采用的喷油款式")
     merge_base = preview.get("draft_payload", _json_object(section.payload_json))
     if not isinstance(merge_base, dict):
         raise HTTPException(400, "导入预览的表单数据无效，请重新选择文件")
@@ -987,6 +1071,8 @@ def confirm_import_batch(
                 for fee in merged_payload.get("production_mold_costs", []):
                     if fee.get(IMPORT_BATCH_FIELD) == batch.id and "mold_import_default_rmb" in fee:
                         fee["cost_rmb"] = fee["mold_import_default_rmb"] = _imported_mold_total(merged_payload["molds"])
+    if preview.get("painting_style_row"):
+        merged_payload["quote_mode"] = "detail"
     if replacement:
         effective_mode = "replace_source"
     if batch.import_type == "assembly":

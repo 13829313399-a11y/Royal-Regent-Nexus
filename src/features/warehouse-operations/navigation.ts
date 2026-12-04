@@ -1,5 +1,14 @@
 export const WAREHOUSE_FACTORY = 'huakang-c'
 export const WAREHOUSE_HOME = '/modules/pmc-warehouse'
+export const fabricWarehouseRouteNames: Record<string, string> = {
+  overview: 'fabric-warehouse-overview',
+  receipts: 'fabric-warehouse-receipts',
+  inventory: 'fabric-warehouse-inventory',
+  exceptions: 'fabric-warehouse-exceptions',
+  closing: 'fabric-warehouse-closing',
+  master: 'fabric-warehouse-master',
+  activity: 'fabric-warehouse-activity',
+}
 export const FABRIC_RECORD_KIND_BY_VIEW: Record<string, string> = { issues: 'ISSUE', transfers: 'TRANSFER', returns: 'RETURN' }
 export const isWarehouseFactory = (value: unknown) => value === WAREHOUSE_FACTORY
 
@@ -40,7 +49,8 @@ function sharedSections(semi: boolean): WarehouseSection[] {
     section('closing', '月结对账', semi ? '由实际收发记录汇总，差异处理后再确认月结。' : '手动与扫码统一汇总数量，按供应商收料、领用方发料分别核对。', [
       view('monthly', semi ? '收发存月报' : '收发数量汇总', semi ? '仓内收发存按加工状态和单位分别核对，缺价不按零价计算。' : '实际收发按业务月份汇总；手动和扫码分别留痕，物料与单位分开核对。', semi ? '月份｜产品 / 款式｜加工状态｜仓库｜单位｜期初｜入库｜出库｜调整｜期末｜期末金额｜核对状态' : '月份｜往来方｜物料｜单位｜手动实收｜扫码实收｜手动发料｜扫码发料｜冲销｜车间退料', '导出月报'),
       view('reconciliation', semi ? '加工交接对账' : '供应商收料对账', semi ? '按加工任务及工序核对发出、回货和退回；加工费单独关联，欠回和损耗口径待确认。' : '手动入库（含采购实收）与扫码实收合并，按供应商及送货单核对数量和参考单价。', semi ? '月份｜加工任务｜生产单号｜加工方｜产品 / 款式｜发出状态｜回收状态｜发出数量｜发出单位｜回收数量｜回收单位｜退回数量及单位｜数量核对｜加工费依据' : '月份｜供应商｜送货单号｜库存凭证｜物料｜手动实收｜扫码实收｜冲销｜单位｜参考单价', '导出对账单'),
-      ...(!semi ? [view('recipients', '领用方发料对账', '手动与扫码出库合并，按领用方核对实发、冲销及车间退料；裁床接口领料待接入。', '月份｜领用方｜物料｜单位｜手动实发｜扫码实发｜冲销｜车间退料｜净发料', '导出对账单')] : []),
+      ...(!semi ? [view('recipients', '领用方发料对账', '手动与扫码出库合并，按领用方核对实发、冲销及车间退料；已纳入裁床领料实发。', '月份｜领用方｜物料｜单位｜手动实发｜扫码实发｜冲销｜车间退料｜净发料', '导出对账单')] : []),
+      ...(!semi ? [view('customer-inventory', '客户库存汇总', '按客户、币种和入库单价核对布料库存，可展开物料和仓位。', '客户｜币种｜结余数量｜已核价库存金额｜待核价｜待换算', '导出 Excel')] : []),
       view('records', '月结记录', '确认结存与未解决差异，已确认月份的更正需保留依据。', '月份｜仓库｜数量核对｜金额核对｜未解决差异｜确认人｜确认时间｜状态', '确认月结'),
     ]),
     section('master', '基础资料', '统一识别物料、往来单位与仓位，历史单据保留当时资料。', [
@@ -61,7 +71,7 @@ export const WAREHOUSES: WarehouseWorkspace[] = [
     id: 'fabric-warehouse', title: '布料仓', summary: '布料与辅料的收货、领用、批次库存和月结。',
     sections: [
       section('overview', '工作看板', '集中查看待收、待发、缺料和待处理事项。', [
-        view('pending', '仓库待办', '采购到货、领料需求与异常处理将在这里集中展示。', '事项｜来源单据｜往来单位｜要求日期｜办理状态'),
+        view('pending', '仓库待办', '查看待追采购明细、待入库送货单和待发领料申请，进入对应业务办理。', '事项｜来源单据｜往来单位｜要求日期｜办理状态'),
       ]),
       section('receipts', '收料入库', '接收采购提供的订单资料、核对待收物料，再登记实际入库。', [
         view('import-review', '订单导入', '导入采购跟踪表，核对后保存采购来源；已回料只作历史参考，实际入库另行登记。', '导入批次｜文件名｜工作表 / 行号｜采购订单｜来源明细｜物料｜数量｜单位｜重复检查｜校验问题｜核对状态', '导入采购订单'),
@@ -71,12 +81,12 @@ export const WAREHOUSES: WarehouseWorkspace[] = [
       ]),
       section('inventory', '库存管理', '按物料、批次及仓位查库存，按实际数量发料。', [
         view('stock', '库存台账', '查看已入库物料的当前结余，直接选择批次出库或调仓。', '物料编码｜名称规格｜单位｜仓位｜批次 / 缸号｜关联订单｜账面数量｜可用数量｜质量状态'),
-        view('subcontract', '委外加工', '按委外单办理原料实发、加工回仓和凭单领用。', '委外单｜加工厂｜工艺｜交期｜产物｜回仓进度'),
-        view('opening', '期初库存', '下载模板、预览核对后建立尚未登记的历史实物结余。', '截止日｜来源清单｜物料｜仓位｜缸号｜卷号｜原单位数量'),
-        view('stocktake', '库存盘点', '按仓位和批次清点，记录实盘与差异，确认后按差额调整。', '盘点单｜批次｜账面数量｜实盘数量｜差异｜原因｜状态'),
-        view('order-summary', '订单收发汇总', '按订单、物料和原单位核对入库、出库、调整与记录结余，保留冲销证据。', '采购单｜放产单｜供应商｜物料｜单位｜记录期初｜净入库｜净出库｜调整｜记录结余'),
-        view('movements', '收发记录', '按业务类型查看收发流水；出库冲销或办理退料，从原出库单发起。', '业务日期｜记账时间｜业务类型｜来源单据｜原记录 / 更正关联｜物料｜批次 / 缸号｜来源仓位｜目标仓位 / 去向｜数量｜单位｜经办人'),
         view('pending-issues', '领料申请', '查看已登记的领料需求与发料进度，按申请核对并办理实际出库。', '申请单号｜放产单号｜领料方｜物料｜申请量｜已发量｜待发量｜单位｜用途'),
+        view('subcontract', '委外加工', '按委外单办理原料实发、加工回仓和凭单领用。', '委外单｜加工厂｜工艺｜交期｜产物｜回仓进度'),
+        view('movements', '收发记录', '从入库行退给供应商，从出库行办理车间退料或冲销。', '业务日期｜记账时间｜业务类型｜来源单据｜原记录 / 更正关联｜物料｜批次 / 缸号｜来源仓位｜目标仓位 / 去向｜数量｜单位｜经办人'),
+        view('order-summary', '订单收发汇总', '按订单、物料和原单位核对入库、出库、调整与记录结余，保留冲销证据。', '采购单｜放产单｜供应商｜物料｜单位｜记录期初｜净入库｜净出库｜调整｜记录结余'),
+        view('stocktake', '库存盘点', '按仓位和批次清点，记录实盘与差异，确认后按差额调整。', '盘点单｜批次｜账面数量｜实盘数量｜差异｜原因｜状态'),
+        view('opening', '期初库存', '下载模板、预览核对后建立尚未登记的历史实物结余。', '截止日｜来源清单｜物料｜仓位｜缸号｜卷号｜原单位数量'),
       ]),
       ...sharedSections(false),
     ],

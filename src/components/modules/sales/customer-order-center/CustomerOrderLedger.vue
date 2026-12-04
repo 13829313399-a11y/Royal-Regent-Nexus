@@ -82,6 +82,7 @@ const BUSINESS_FIELD_LABELS: Record<string, string> = {
   product_no: '产品编号', parent_product_no: '母货号', product_name_zh: '中文名称', product_name_en: '英文名称',
   quantity: '订单数量', requested_ship_date: '客户要求交期', ship_date: '客户要求交期',
   units_per_carton: '装箱数', carton_count: '箱数', packaging: '包装', standard: '规格',
+  unit_price_cny: '单价（CNY）', amount_cny: '金额（CNY）',
   unit_price_hkd: '单价（HKD）', amount_hkd: '金额（HKD）', unit_price_usd: '单价（USD）', amount_usd: '金额（USD）',
   line_q: '行要求', customer_q: '客户要求', note: '备注', remark: '备注', manual: '人工说明',
   label: '标签要求', customer_label: '客户标签', carton_mark: '箱唛', fabric_label: '布标', date_code: '日期码', barcode: '条码',

@@ -65,40 +65,48 @@ def eligible(db, row):
             SpecialVersion.request_id == row.id, SpecialVersion.action == "DELETED").limit(1))
 
 
-def undo_blockers(db, row, data):
+def undo_blockers(db, row, data, *, inputs=None):
     if not data:
         return ["原补单的不可变库存来源记录缺失，请核实"]
     result = []
     if row.status == "CANCELLED": result.append("补单已撤销")
-    if db.scalar(select(SpecialShipment.id).where(SpecialShipment.request_id == row.id).limit(1)):
+    has_shipment = row.id in inputs["shipped"] if inputs is not None else db.scalar(select(SpecialShipment.id)
+        .where(SpecialShipment.request_id == row.id).limit(1))
+    if has_shipment:
         result.append("补单已有送货历史，须沿原送货及收料流程核实，不可撤销原出库")
-    if any(db.scalar(select(CartonInventoryMovement.id).where(
-            CartonInventoryMovement.reversal_of_movement_id == part["debit_movement_id"])) for part in data["allocations"]):
+    debit_ids = [part["debit_movement_id"] for part in data["allocations"]]
+    reversed_debit = any(identifier in inputs["reversed"] for identifier in debit_ids) if inputs is not None else any(
+        db.scalar(select(CartonInventoryMovement.id).where(CartonInventoryMovement.reversal_of_movement_id == identifier))
+        for identifier in debit_ids)
+    if reversed_debit:
         result.append("原补单出库已存在冲销记录")
     from app.services.carton_supplier_evidence_guard import ensure_evidence_open
+    observed_at = inputs["observed_at"] if inputs is not None else special.core.now_text()
     try:
-        ensure_evidence_open(db, row.factory_id, row.supplier_id, row.created_at[:10], special.core.now_text()[:10])
+        ensure_evidence_open(db, row.factory_id, row.supplier_id, row.created_at[:10], observed_at[:10],
+            blocked_periods=inputs["blocked_periods"][row.supplier_id] if inputs is not None else None)
     except HTTPException as error:
         result.append(str(error.detail))
     from app.services.carton_ledger_time import ledger_time
-    for part in data["allocations"]:
-        movement = db.get(CartonInventoryMovement, part["debit_movement_id"])
+    for identifier in debit_ids:
+        movement = inputs["movements"].get(identifier) if inputs is not None else db.get(CartonInventoryMovement, identifier)
         if not movement:
             result.append("补单原出库记录缺失")
             continue
-        period = min(ledger_time(at).strftime("%Y-%m") for at in (movement.occurred_at, special.core.now_text()))
-        if db.scalar(select(CartonClosing.id).where(CartonClosing.factory_id == row.factory_id,
-                CartonClosing.customer_code == movement.customer_code, CartonClosing.period >= period,
-                CartonClosing.status == "LOCKED").limit(1)):
+        period = min(ledger_time(at).strftime("%Y-%m") for at in (movement.occurred_at, observed_at))
+        locked = inputs["latest_closing"].get(movement.customer_code, "") >= period if inputs is not None else db.scalar(
+            select(CartonClosing.id).where(CartonClosing.factory_id == row.factory_id, CartonClosing.customer_code == movement.customer_code,
+                CartonClosing.period >= period, CartonClosing.status == "LOCKED").limit(1))
+        if locked:
             result.append("原补单出库或当前库存月份已锁账，请先由主管解锁重核")
     return result
 
 
-def replacement_out(db, row, *, user=None, external=False):
-    data = replacement(db, row)
+def replacement_out(db, row, *, user=None, external=False, inputs=None):
+    data = inputs["actions"].get(row.id) if inputs is not None else replacement(db, row)
     if not data:
         return None
-    blockers = [*undo_blockers(db, row, data), "历史单据只可追溯"]
+    blockers = [*undo_blockers(db, row, data, inputs=inputs), "历史单据只可追溯"]
     return {"parent_request_id": data["parent_request_id"], "parent_request_no": data["parent_request_no"],
         "responsibility": data["responsibility"], "can_undo": False, "blockers": blockers}
 

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / 'backend'
 TOOL = Path(__file__).resolve().parent
 SEEDS = [f'app.services.customer_order_{name}' for name in ('unified', 'buzzbee', 'dickie', 'caixing', 'manual')]
-SEEDS += ['app.services.huaxing_order_legacy.order_ocr_worker','app.services.customer_order_casdon',
+SEEDS += ['app.services.customer_order_generation', 'app.services.huaxing_order_legacy.order_ocr_worker','app.services.customer_order_casdon',
           'app.services.customer_order_360_workbook','app.services.order_workbook_bounds']
 HELPERS = {'_get_mapped_customer_spec', '_create_mapped_customer_preview', '_export_mapped_customer_schedule',
  '_create_special_batch_preview', '_export_special_batch_schedule', '_validate_upload', '_is_macos_metadata_upload',
@@ -25,7 +25,7 @@ CONSTANTS = {'MAX_SKIPPED_ISSUE_KEYS','MAX_CONFIRMATION_REASON_LENGTH','MIN_CONF
 IMPORT_MODULES = {'hashlib','hmac','json','fastapi','app.services.customer_order_buzzbee',
  'app.services.customer_order_dickie','app.services.customer_order_caixing','app.services.customer_order_huaxing',
  'app.services.customer_order_huadeng','app.services.customer_order_huakang_a','app.services.customer_order_huakang_c',
- 'app.services.customer_order_manual','app.services.customer_order_unified'}
+ 'app.services.customer_order_manual','app.services.customer_order_unified','app.services.customer_order_generation'}
 
 
 def module_file(module):

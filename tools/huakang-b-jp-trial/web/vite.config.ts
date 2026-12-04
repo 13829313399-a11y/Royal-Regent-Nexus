@@ -16,6 +16,8 @@ const reused = [
   'src/components/modules/sales/customer-order-center/HuakangBJPIntake.vue',
   'src/api/huakangBJP.ts',
   'src/components/common/PageHeader.vue',
+  'src/features/route-motion/spatialAnchors.ts',
+  'src/features/route-motion/spatialGeometry.ts',
   'src/components/common/SectionPanel.vue',
   'src/components/common/StatusPill.vue',
   'src/components/ui/button/Button.vue',

@@ -80,6 +80,7 @@ backend/models/image-translation/
 !/docs/business/internal-quote-l6-release-readiness.md
 !/docs/business/纸箱模块业务逻辑说明书.md
 !/docs/business/纸箱模块使用教程.md
+!/docs/business/布料仓使用教程.md
 !/docs/business/纸箱模块-基础资料建设方案.md
 !/docs/business/纸箱月结与供应商对账方案.md
 !/docs/business/纸箱全流程核查报告.md
@@ -196,6 +197,7 @@ outputs/opening-inventory-template-20260909/
 
 # Private task workspaces; version the lifecycle skill, not individual tasks.
 /.task-work/
+/backend/private/injection-planning/
 !/.agents/skills/task-closeout/SKILL.md
 
 # 外部项目只读参考副本（如东莞船务代码）：仅供借鉴，不进 Git、不进镜像、不参与构建。

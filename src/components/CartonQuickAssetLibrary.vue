@@ -8,7 +8,7 @@ import CartonQuickUploadDialog from './CartonQuickUploadDialog.vue'
 import CartonMarkAssetLibrary from './CartonMarkAssetLibrary.vue'
 import { cartonQuickAssetsApi, type AssetDepartment, type QuickAsset, type QuickAssetAudience, type QuickAssetStatus, type QuickTarget, type QuickTargetRef, type QuickTargetScope } from '@/api/cartonQuickAssets'
 import { useAuthStore } from '@/stores/auth'
-import { canQuickAsset, departmentLabel, internalDepartments, matchesTargetSearch, quickStatusLabel, responseStatus, targetLabel, targetOrderTime, targetPurchaseReferences, targetRef, uploadDepartments, viewerKey, warehouseBindingDepartment, warehouseTargetLabel, type QuickAudience } from '@/features/carton-procurement/quickAssets'
+import { boundTargetLabel, canQuickAsset, departmentLabel, internalDepartments, matchesTargetSearch, quickStatusLabel, responseStatus, targetLabel, targetOrderTime, targetPurchaseReferences, targetRef, uploadDepartments, viewerKey, warehouseBindingDepartment, warehouseTargetLabel, type QuickAudience } from '@/features/carton-procurement/quickAssets'
 import { getApiErrorMessage, http } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { factoryContexts } from '@/data/enterpriseMock'
@@ -119,7 +119,7 @@ function associationHint(asset: QuickAsset) {
   if (asset.legacy_source && asset.association_blocker?.includes('资料详情')) return '旧资料沿用原匹配方式，由原上传人或有权限的管理员维护关联。'
   return asset.association_blocker
 }
-const detailAssociationLabels = computed(() => Object.fromEntries(entries.value.filter(asset => detailsIds.value.includes(asset.id)).map(asset => [asset.id, asset.targets.map(targetLabel)])))
+const detailAssociationLabels = computed(() => Object.fromEntries(entries.value.filter(asset => detailsIds.value.includes(asset.id)).map(asset => [asset.id, asset.targets.map(boundTargetLabel)])))
 function groupPhotos(event: MouseEvent) {
   const chosen = entries.value.filter(x => photoSelection.value.includes(x.id))
   const ids = new Set(chosen.map(x => x.id))
@@ -187,7 +187,7 @@ const matchingEntries = computed(() => entries.value.filter(x => {
     && (!customer.value || x.targets.some(t => (t.customer_name || t.customer_code) === customer.value))
     && (binding.value === 'ALL' || (binding.value === 'BOUND' ? x.targets.length > 0 : x.targets.length === 0))
     && (orderKind.value === 'ALL' || x.targets.some(t => t.kind === orderKind.value))
-    && (!query || [x.file_name, x.contract_number, ...x.targets.flatMap(t => [targetLabel(t), t.customer_po])].join(' ').toLowerCase().includes(query))
+    && (!query || [x.file_name, x.contract_number, ...x.targets.flatMap(t => [boundTargetLabel(t), t.customer_po])].join(' ').toLowerCase().includes(query))
 }))
 const documentState = (asset: QuickAsset) => asset.workflow.status
 const showStatusButtons = computed(() => (props.audience === 'warehouse' && !props.assetIds)
@@ -214,6 +214,12 @@ watch([filter, keyword, mine, format, customer, binding, orderKind, sort, () => 
 watch(pageCount, count => { page.value = Math.min(page.value, count) })
 const editor = shallowRef<{ asset: QuickAsset; mode: 'associate' | 'share'; scope: QuickTargetScope } | null>(null)
 const candidates = ref<QuickTarget[]>([]), selected = ref<string[]>([]), sharedFactories = ref<string[]>([]), candidateLoading = ref(false), candidateError = ref('')
+const unavailableChoices = ref(new Set<string>())
+const protectedCount = computed(() => candidates.value.filter(row => row.association_locked).length)
+const hasUnavailableChoice = computed(() => selected.value.some(fingerprint => unavailableChoices.value.has(fingerprint)))
+const associationEdits = new Map<string, { row: QuickTarget; checked: boolean }>()
+let serverChoices = new Set<string>()
+let associationConflict = false
 const orderSearch = ref('')
 const warehouseScope = computed(() => editor.value?.scope === 'WAREHOUSE')
 const associationLabel = computed(() => props.audience === 'sales' ? '关联排期订单' : '关联订单')
@@ -253,6 +259,7 @@ async function load() {
 }
 function cancelRequests() {
   actionGeneration++; editorGeneration++; downloadGeneration++
+  associationEdits.clear()
   actionController.abort(); editorController.abort(); downloadController.abort()
 }
 watch(context, () => {
@@ -285,11 +292,16 @@ async function execute(command?: Command) {
       details.value = updatedAudience
       savedAudienceRevision.value = updatedAudience.revision
     }
-    pending.value = null; editor.value = null; notice.value = '资料已更新'; saved()
+    pending.value = null; editor.value = null; associationEdits.clear(); notice.value = '资料已更新'; saved()
   } catch (cause) {
     if (context.value !== original || token !== actionGeneration) return
     const code = responseStatus(cause)
-    if (retryingUnknown || code === undefined || code >= 500) { pending.value = request; actionError.value = '保存结果尚未核实，请沿用原请求重试。' }
+    if (code === 409 && request.kind === 'associate' && editor.value?.mode === 'associate') {
+      pending.value = null
+      associationConflict = true
+      actionError.value = '关联已变更，已保留你的勾选。请核对最新订单后再次保存。'
+      await readAssociationCandidates()
+    } else if (retryingUnknown || code === undefined || code >= 500) { pending.value = request; actionError.value = '保存结果尚未核实，请沿用原请求重试。' }
     else { pending.value = null; actionError.value = code === 409 ? '资料已更新，请刷新后重新核对。' : getApiErrorMessage(cause); if (code === 409) { editor.value = null; void load() } }
   } finally { if (context.value === original && token === actionGeneration) busy.value = false }
 }
@@ -299,26 +311,63 @@ async function edit(asset: QuickAsset, mode: 'associate' | 'share', event: Mouse
   const warehouse = props.audience === 'warehouse' && asset.factory_id === factory
     ? warehouseBindingDepartment(auth, factory) : undefined
   const scope = warehouse ? 'WAREHOUSE' : props.audience === 'sales' ? 'PENDING_SCHEDULE' : 'ORDERS'
-  editor.value = { asset, mode, scope }; selected.value = []; orderSearch.value = ''; sharedFactories.value = [...(asset.shared_factory_ids || [])]; candidateError.value = ''; candidates.value = []
+  editor.value = { asset, mode, scope }; selected.value = []; orderSearch.value = ''; sharedFactories.value = [...(asset.shared_factory_ids || [])]; candidateError.value = ''; candidates.value = []; actionError.value = ''
+  associationConflict = false
+  associationEdits.clear()
+  unavailableChoices.value = new Set()
+  candidateLoading.value = false
   if (mode === 'share') return
+  await readAssociationCandidates()
+}
+function targetKey(target: Pick<QuickTarget, 'kind' | 'id' | 'sheet' | 'row'>) {
+  return JSON.stringify([target.kind, target.id, target.sheet, target.row])
+}
+function rememberChoice(row: QuickTarget, event: Event) {
+  const checked = (event.target as HTMLInputElement).checked, key = targetKey(row)
+  if (checked === serverChoices.has(row.fingerprint)) associationEdits.delete(key)
+  else associationEdits.set(key, { row, checked })
+}
+function savedChoices(asset: QuickAsset, rows: QuickTarget[], scope: QuickTargetScope) {
+  const bound = new Set(asset.targets.map(targetKey))
+  return new Set(rows.filter(row => !row.association_locked && (scope === 'WAREHOUSE' ? row.association_selected : bound.has(targetKey(row)))).map(row => row.fingerprint))
+}
+async function readAssociationCandidates() {
+  const current = editor.value
+  if (!current || current.mode !== 'associate') return
+  const { scope } = current, factory = assetFactory(current.asset)
   const token = ++editorGeneration, original = context.value
-  editorController.abort(); editorController = new AbortController(); candidateLoading.value = true
+  editorController.abort(); editorController = new AbortController(); candidateLoading.value = true; candidateError.value = ''
   try {
+    let asset = current.asset
+    if (associationConflict) {
+      await load()
+      if (token !== editorGeneration || original !== context.value) return
+      const latest = entries.value.find(row => row.id === asset.id && assetFactory(row) === factory)
+      if (!latest?.can_associate) throw new Error(error.value || '无法读取可维护的最新资料，请核对当前厂区及权限。')
+      asset = latest
+    }
+    const warehouse = scope === 'WAREHOUSE' ? warehouseBindingDepartment(auth, factory) : undefined
     const owner: AssetDepartment = warehouse || (props.audience === 'supplier' ? 'supplier' : readableDepartments(factory).find(d => canQuickAsset(auth, factory, d, 'manage')) || readableDepartments(factory)[0]!)
     const rows = await cartonQuickAssetsApi.candidates(factory, owner, '', editorController.signal, scope, asset.id)
     if (token !== editorGeneration || original !== context.value) return
-    candidates.value = rows.filter(x => scope !== 'ORDERS' || x.kind !== 'SCHEDULE')
-    selected.value = candidates.value.filter(x => !x.association_locked && (scope === 'WAREHOUSE'
-      ? x.association_selected
-      : asset.targets.some(y => y.kind === x.kind && y.id === x.id && y.sheet === x.sheet && y.row === x.row))).map(x => x.fingerprint)
+    const available = rows.filter(row => scope !== 'ORDERS' || row.kind !== 'SCHEDULE')
+    const saved = savedChoices(asset, available, scope)
+    serverChoices = saved
+    const checked = available.filter(row => !row.association_locked && (associationEdits.get(targetKey(row))?.checked ?? saved.has(row.fingerprint)))
+    const keys = new Set(available.map(targetKey))
+    const missing = [...associationEdits].filter(([key, change]) => change.checked && !keys.has(key)).map(([, change]) => change.row)
+    unavailableChoices.value = new Set(missing.map(row => row.fingerprint))
+    candidates.value = [...available, ...missing]
+    selected.value = [...checked, ...missing].map(row => row.fingerprint)
+    editor.value = { ...current, asset }
   } catch (cause) { if (token === editorGeneration && original === context.value) candidateError.value = getApiErrorMessage(cause) }
   finally { if (token === editorGeneration) candidateLoading.value = false }
 }
-function closeEditor(open: boolean) { if (!open && !busy.value && !pending.value) { editor.value = null; editorGeneration++; editorController.abort() } }
+function closeEditor(open: boolean) { if (!open && !busy.value && !pending.value) { editor.value = null; associationEdits.clear(); editorGeneration++; editorController.abort() } }
 function saveEditor() {
   const current = editor.value
-  if (!current || candidateLoading.value || candidateError.value) return
-  if (current.mode === 'associate' && current.scope !== 'WAREHOUSE' && current.asset.targets.some(t => !(current.scope === 'ORDERS' && t.kind === 'SCHEDULE') && !candidates.value.some(c => c.kind === t.kind && c.id === t.id && c.sheet === t.sheet && c.row === t.row))) {
+  if (!current || candidateLoading.value || candidateError.value || hasUnavailableChoice.value) return
+  if (current.mode === 'associate' && current.scope !== 'WAREHOUSE' && current.asset.targets.some(t => !(current.scope === 'ORDERS' && t.kind === 'SCHEDULE') && !candidates.value.some(c => !unavailableChoices.value.has(c.fingerprint) && targetKey(c) === targetKey(t)))) {
     actionError.value = '原关联中有当前不可维护的订单，请刷新并核实；本次未保存，原关联保留。'; return
   }
   const base = commandBase(current.asset)
@@ -448,7 +497,7 @@ onBeforeUnmount(() => { generation++; controller.abort(); cancelRequests() })
               <p class="min-w-0 break-all text-sm font-semibold">{{ asset.file_name }}</p>
               <p v-if="allSupplierFactories" class="asset-meta">订单厂区：{{ factoryName(asset.factory_id) }}</p>
               <p class="asset-meta">{{ (asset.owner_department && departmentLabel[asset.owner_department]) || '历史资料' }} · {{ asset.created_by_name || '原上传人' }}<template v-if="asset.workflow.updated_by_name"> · {{ asset.workflow.updated_by_name }} 更新状态</template></p>
-              <p class="asset-meta">{{ asset.contract_number ? `合同 ${asset.contract_number} · ` : '' }}{{ asset.targets.length ? asset.targets.map(targetLabel).join('；') : '未关联订单' }}</p>
+              <p class="asset-meta">{{ asset.contract_number ? `合同 ${asset.contract_number} · ` : '' }}{{ asset.targets.length ? asset.targets.map(boundTargetLabel).join('；') : '未关联订单' }}</p>
               <p v-if="asset.owner_department !== 'supplier'" class="asset-meta">可见范围：{{ audienceLabel(asset) }}</p>
               <p v-if="audience === 'supplier'" class="asset-meta">共享：{{ asset.shared_factory_ids?.length ? asset.shared_factory_ids.map(factoryName).join('、') : '无，仅供应商可见' }}</p>
               <label v-if="!readOnly && !protectedOriginal(asset) && audience !== 'supplier' && asset.kind === 'image' && asset.can_manage_original && asset.workflow.status !== 'HISTORY' && !asset.workflow.superseded_by_asset_id" class="mt-2 flex items-center gap-2 text-xs text-muted-foreground"><input v-model="photoSelection" type="checkbox" :value="asset.id" :aria-label="`选择分组照片 ${asset.file_name}`">选择照片{{ asset.photo_group_id ? '（包含整组）' : '' }}</label>
@@ -489,7 +538,7 @@ onBeforeUnmount(() => { generation++; controller.abort(); cancelRequests() })
       <DialogPortal><DialogOverlay class="fixed inset-0 z-50 bg-slate-950/45" />
         <DialogContent class="fixed left-1/2 top-1/2 z-50 flex max-h-[90dvh] w-[calc(100%_-_1.5rem)] max-w-6xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-card p-4 shadow-xl sm:p-5" @close-auto-focus="restoreDialogFocus" @interact-outside="$event.preventDefault()" @escape-key-down="(detailBusy || busy || pending) && $event.preventDefault()">
           <div class="flex items-center justify-between gap-3"><DialogTitle class="text-lg font-bold">{{ detailMode === 'details' ? '资料详情' : detailMode === 'photos' ? '维护照片组' : '关联订单' }}</DialogTitle><Button type="button" variant="outline" :disabled="detailBusy || busy || !!pending" @click="closeDetails">返回资料库</Button></div>
-          <DialogDescription class="mt-1 text-xs leading-5 text-muted-foreground">{{ details && protectedOriginal(details) ? '历史原件与版本仅供查阅，修订时请从资料库上传独立新版。' : detailMode === 'details' ? '查看原件、订单关联和版本记录，在这里调整共享范围或上传修改稿。状态和订单关联在资料库列表管理。' : detailMode === 'photos' ? '整组照片一起维护，保存前请核对原有订单关联。' : '保留旧资料的原匹配方式及未移除的订单关联。这里只显示已建采购单、样板和杂单。' }}</DialogDescription>
+          <DialogDescription class="mt-1 text-xs leading-5 text-muted-foreground">{{ details && protectedOriginal(details) ? '历史原件与版本仅供查阅，修订时请从资料库上传独立新版。' : detailMode === 'details' ? '查看原件、订单关联、版本记录及共享范围。' : detailMode === 'photos' ? '整组照片一起维护，保存前请核对原有订单关联。' : '保留旧资料的原匹配方式及未移除的订单关联。这里只显示已建采购单、样板和杂单。' }}</DialogDescription>
           <div class="mt-4 min-h-0 overflow-y-auto overscroll-contain">
             <div class="grid min-w-0 gap-4" :class="detailMode === 'details' ? 'lg:grid-cols-[minmax(0,1fr)_17rem]' : ''">
             <fieldset :disabled="busy || !!pending || loading" class="min-w-0">
@@ -533,21 +582,22 @@ onBeforeUnmount(() => { generation++; controller.abort(); cancelRequests() })
       <p v-if="editor?.mode === 'associate' && audience === 'supplier' && requiredSharedFactories.length" class="mt-2 text-xs text-muted-foreground">业务原有的排期关联保留；这里调整本供应商已收到的同客户订单。</p>
       <p v-if="editor?.mode === 'associate'" class="mt-2 text-xs text-muted-foreground">{{ warehouseScope ? '可选择待建单排期或已建采购单。从同一条排期建单后，订单里可查看这份资料。' : audience === 'supplier' ? '可关联当前厂区已向本供应商开放的采购单、样板或杂单。关联不会提交采购。' : audience === 'sales' ? '新增关联选择未下单排期；已关联的排期下单后继续保留。仓库能在排期中查看资料。' : '这里只选择已建采购单、样板或杂单。已有业务排期关联由业务端维护，本次保存会保留。' }}</p>
       <div class="my-4 min-h-0 flex-1 overflow-y-auto overscroll-contain" data-testid="asset-association-scroll">
-        <fieldset :disabled="busy || !!pending" class="min-w-0 space-y-3 disabled:opacity-60">
+        <fieldset :disabled="busy || candidateLoading || !!pending" class="min-w-0 space-y-3 disabled:opacity-60">
           <template v-if="editor?.mode === 'share'"><label v-for="option in shareOptions" :key="option.id" class="flex items-center gap-2 text-sm"><input v-model="sharedFactories" type="checkbox" :value="option.id" :disabled="requiredSharedFactories.includes(option.id)">{{ option.shortName }}<span v-if="requiredSharedFactories.includes(option.id)" class="text-xs text-muted-foreground">来源厂区，保留可见</span></label></template>
           <template v-else>
             <p v-if="candidateLoading" role="status">正在读取可关联订单…</p>
-            <p v-else-if="candidateError" role="alert">{{ candidateError }}</p>
+            <p v-else-if="candidateError" role="alert">{{ candidateError }} <Button type="button" variant="outline" @click="readAssociationCandidates()">重新读取</Button></p>
             <input v-model="orderSearch" aria-label="搜索关联订单" :placeholder="warehouseScope ? '搜索客户、合同、货号、PO / SO 或单号' : '搜索客户、合同 / PO、货号'" class="h-10 w-full rounded-lg border border-input bg-card px-3 text-sm">
-            <p class="text-xs text-muted-foreground">已选择 {{ selected.length }} 条</p>
+            <p class="text-xs text-muted-foreground">已选择 {{ selected.length + protectedCount }} 条<span v-if="protectedCount">，含 {{ protectedCount }} 条受保护关联</span></p>
             <label v-for="target in visibleCandidates" :key="target.fingerprint" class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3 text-sm has-[:checked]:border-primary has-[:checked]:bg-primary/5">
               <input v-if="target.association_locked" type="checkbox" checked disabled class="mt-1 shrink-0">
-              <input v-else v-model="selected" type="checkbox" :value="target.fingerprint" class="mt-1 shrink-0">
+              <input v-else v-model="selected" type="checkbox" :value="target.fingerprint" :disabled="unavailableChoices.has(target.fingerprint) && !selected.includes(target.fingerprint)" class="mt-1 shrink-0" @change="rememberChoice(target, $event)">
               <span class="min-w-0">
                 <span class="block break-words font-medium">{{ warehouseScope ? warehouseTargetLabel(target) : targetLabel(target) }}</span>
-                <span v-if="targetPurchaseReferences(target, warehouseScope)" class="mt-1 block break-words text-xs text-muted-foreground">{{ targetPurchaseReferences(target, warehouseScope) }}</span>
+                <span v-if="targetPurchaseReferences(target)" class="mt-1 block break-words text-xs text-muted-foreground">{{ targetPurchaseReferences(target) }}</span>
                 <span v-if="targetOrderTime(target)" class="mt-1 block text-xs tabular-nums text-muted-foreground">{{ targetOrderTime(target) }}</span>
-                <span v-if="target.association_locked" class="mt-1 block text-xs text-muted-foreground">原有关联保留</span>
+                <span v-if="unavailableChoices.has(target.fingerprint)" class="mt-1 block text-xs text-destructive">此订单已不在候选中，请取消勾选后重新选择。</span>
+                <span v-else-if="target.association_locked" class="mt-1 block text-xs text-muted-foreground">原有关联保留</span>
                 <span v-else-if="!warehouseScope && target.kind === 'SCHEDULE'" class="mt-1 block text-xs text-muted-foreground">{{ target.ordered ? '已下单，保留关联' : '未下单' }}</span>
               </span>
             </label>
@@ -555,7 +605,7 @@ onBeforeUnmount(() => { generation++; controller.abort(); cancelRequests() })
           </template>
         </fieldset>
       </div>
-      <p v-if="actionError" role="alert" class="mb-3 text-sm text-destructive">{{ actionError }}</p><footer class="flex shrink-0 justify-end gap-2 border-t border-border pt-4"><Button type="button" variant="outline" :disabled="busy || !!pending" @click="closeEditor(false)">取消</Button><Button type="button" :disabled="busy || candidateLoading || !!candidateError" @click="pending ? execute() : saveEditor()">{{ busy ? '保存中…' : pending ? '原样重试' : '保存' }}</Button></footer>
+      <p v-if="actionError" role="alert" class="mb-3 text-sm text-destructive">{{ actionError }}</p><footer class="flex shrink-0 justify-end gap-2 border-t border-border pt-4"><Button type="button" variant="outline" :disabled="busy || !!pending" @click="closeEditor(false)">取消</Button><Button type="button" :disabled="busy || candidateLoading || !!candidateError || hasUnavailableChoice" @click="pending ? execute() : saveEditor()">{{ busy ? '保存中…' : pending ? '原样重试' : '保存' }}</Button></footer>
     </DialogContent></DialogPortal></DialogRoot>
   </section>
 </template>

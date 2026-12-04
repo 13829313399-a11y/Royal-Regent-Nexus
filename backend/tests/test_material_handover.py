@@ -138,7 +138,13 @@ def test_partial_receipts_replay_overflow_and_immutable_evidence(client):
     assert second.json()['processing_status'] == 'COMPLETE'
     assert sum(float(s['quantity']) for s in workspace(client)['stock']) == 40
     public = client.get(BASE + '/external/documents/' + doc['id'], headers=headers).json()
-    assert 'actor_name' not in public['movements'][0] and 'batch_id' not in public['movements'][0]
+    internal = client.get(BASE + '/documents/' + doc['id'], params={'factory_id': FACTORY}).json()
+    assert len(public['movements']) == len(internal['movements']) == 2
+    assert all(m['operation_id'].startswith('FB-') for m in internal['movements'])
+    assert public['movements'] == [
+        {k: m[k] for k in ('business_date', 'line_id', 'kind', 'quantity', 'reversed')}
+        for m in internal['movements']
+    ]
     assert client.put(BASE + '/external/documents/' + doc['id'], headers=headers,
         json=dict(request_id=str(uuid4()), expected_revision=public['revision'], data=public['data'])).status_code == 409
     database = importlib.import_module('app.db')

@@ -1,7 +1,9 @@
-import { computed, toValue, type MaybeRefOrGetter } from 'vue'
+import { computed, hasInjectionContext, toValue, type MaybeRefOrGetter } from 'vue'
+import { useRoute } from 'vue-router'
 import { departmentModuleRegistry, getFactoryScopedModule, getFactoryScopedRoute, type ModuleDepartmentId } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
+import { isPlanningFactory } from '@/features/injection-planning/navigation'
 import { SPRAY_BASE, isSprayFactory, sprayEnabled } from '@/features/spray-production/contracts'
 import { isCuttingFactory } from '@/features/cutting-operations/navigation'
 import { WAREHOUSES, isWarehouseFactory } from '@/features/warehouse-operations/navigation'
@@ -9,11 +11,15 @@ import { WAREHOUSES, isWarehouseFactory } from '@/features/warehouse-operations/
 /** Final visible catalog shared by the module center and personal shortcuts. */
 export function useVisibleModules(department: MaybeRefOrGetter<ModuleDepartmentId>) {
   const appStore = useAppStore(), authStore = useAuthStore()
+  const route = hasInjectionContext() ? useRoute() : null
 return computed(() => {
   const factory = appStore.activeProductionFactory
+  const requestedFactory = route?.query.factory
 
   return departmentModuleRegistry[toValue(department)].modules
     .filter((module) => {
+      if (module.id === 'injection-scheduling'
+        && (!isPlanningFactory(requestedFactory) || requestedFactory !== appStore.activeFactoryId)) return false
       // 新 UV 工作区仅属于华康 A，不采用集团厂区兜底。
       if (module.id === 'uv-printing' && appStore.activeFactoryId !== 'huakang-a') return false
       if (module.id === 'spray-production' && !isSprayFactory(appStore.activeFactoryId)) return false

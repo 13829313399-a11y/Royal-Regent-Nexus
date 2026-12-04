@@ -17,7 +17,18 @@ INPUT_TEMPLATE = 'HUAXING_ZURU_PO_V2'
 UNSUPPORTED = r'CANCEL(?:LED|ED|LATION)?|DO\s+NOT\s+SHIP|\bMPO\b|\bRFQ\b|取消|撤销'
 SPECIAL_PACK = r'\bMIX(?:ED)?\b|\bPALLET\b|\bDISPLAY\b|\bPDQ\b|混装|卡板|展示架'
 CRITICAL = {'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS', 'DELIVERYDATE', 'OUTER',
-            'INNER', 'PRICEUSD', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO'}
+            'INNER', 'PRICEUSD', 'TOTALUSD', 'PRICECNY', 'TOTALCNY', 'TOTALCTNS', 'CUSTOMERPO'}
+
+
+def _advisory():
+    from .customer_order_generation import advisory_generation
+    return advisory_generation()
+
+
+def _finding(warnings, message):
+    if not _advisory():
+        raise ValueError(message)
+    warnings.append(message + '；已识别原值保留待核对。')
 
 
 def _date(value, epoch):
@@ -123,9 +134,9 @@ def _details(rows, start, columns):
                 pending = (n, values)
             else:
                 raise ValueError(f'第{n}行存在多个无行号片段，不能猜测第三方PO归属')
-    if pending or total is None:
+    if pending or (total is None and not _advisory()):
         raise ValueError('PO 缺少总计或跨页片段没有明确归属')
-    return result, total
+    return result, total or {}
 
 
 def parse_po(name, content):
@@ -168,7 +179,7 @@ def parse_po(name, content):
                 raise ValueError('PO 基本信息有冲突，不能任取一处')
             return matches[0] if matches else ''
 
-        po = key(labelled({'ZURUINCPO#', 'PONUMBER', 'PO#'}))
+        po = key(labelled({'ZURUINCPO#', 'ZURUPO#', 'PONUMBER', 'PO#'}))
         if not re.fullmatch(r'\d{8,14}', po):
             raise ValueError('未识别真实 PO 号，不能用文件名代替')
         po_date = _date(labelled({'DATE', 'PODATE'}), book.epoch)
@@ -185,6 +196,11 @@ def parse_po(name, content):
         start, columns = headers[0]
         if not {'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS'} <= columns.keys():
             raise ValueError('PO 明细缺少已确认字段，不能猜测列位置')
+        currencies = {c for c in ('USD', 'CNY') if {'PRICE' + c, 'TOTAL' + c} & columns.keys()}
+        if len(currencies) > 1:
+            raise ValueError('PO 单价与金额包含多种币种，不能混用或自动换汇')
+        currency = next(iter(currencies), 'USD')
+        price_field, amount_field = 'PRICE' + currency, 'TOTAL' + currency
         raw_lines, total = _details(rows, start, columns)
         lines, seen = [], set()
         special_title = any(re.search(SPECIAL_PACK, text(v), re.I) for n, cells, _ in rows if n <= 4 for v in cells.values())
@@ -202,10 +218,10 @@ def parse_po(name, content):
             outer = numeric(get('OUTER'), '外箱装箱数', integer=True, positive=True, optional=True)
             special_pack = bool(special_title or re.search(SPECIAL_PACK, text(get('NAME')), re.I))
             boxes = numeric(get('TOTALCTNS'), '箱数', integer=not special_pack, optional=True)
-            warnings = []
+            warnings = list(getattr(book, 'source_warnings', []))
             if special_pack:
                 warnings.append('混装／卡板／展示架：按原单 PCS 数量及完整货号录入，保留原箱数、单价和金额，不拆分子件或换算包装单位；请核对口径')
-            for field, label in [('PRICEUSD', '美元单价'), ('TOTALUSD', '美元金额')]:
+            for field, label in [(price_field, currency + '单价'), (amount_field, currency + '金额')]:
                 if not text(get(field)):
                     warnings.append(f'{label}未提供，留空；可先录入后补填')
             if outer is None and boxes and qty % boxes == 0 and not special_pack:
@@ -213,22 +229,22 @@ def parse_po(name, content):
                 warnings.append('转换表未提供明确 Outer，装箱数由数量÷总箱数核对得出，请复核')
             if outer is not None and boxes is not None and qty != outer * boxes:
                 if not special_pack:
-                    raise ValueError(f'Line {line} 数量与外箱装箱数×箱数不符，须核对混装口径')
+                    _finding(warnings, f'Line {line} 数量与外箱装箱数×箱数不符，须核对混装口径')
                 warnings.append('原单数量与装箱数×箱数不一致，分别保留原值，不自动重算箱数')
-            price = numeric(get('PRICEUSD'), 'USD单价', optional=True)
-            amount = numeric(get('TOTALUSD'), 'USD金额', optional=True)
+            price = numeric(get(price_field), currency + '单价', optional=True)
+            amount = numeric(get(amount_field), currency + '金额', optional=True)
             if price is not None and amount is not None:
                 delta = abs(Decimal(str(price)) * qty - Decimal(str(amount)))
                 if delta > Decimal('.011'):
-                    printed = key(get('PRICEUSD')).replace(',', '')
+                    printed = key(get(price_field)).replace(',', '')
                     digits = len(printed.partition('.')[2])
                     tolerance = Decimal(qty) * Decimal(10) ** -digits / 2 + Decimal('.005')
                     if not 4 <= digits <= 6 or delta > tolerance:
                         if not special_pack:
-                            raise ValueError(f'Line {line} 数量×单价与金额不符')
-                        warnings.append('混装／展示架原金额与 PCS数量×单价不一致，保留原USD单价和原金额；不自动换算')
+                            _finding(warnings, f'Line {line} 数量×单价与金额不符')
+                        warnings.append(f'原金额与 PCS数量×单价不一致，保留原{currency}单价和原金额；不自动换算')
                     else:
-                        warnings.append('原单显示单价有舍入差，保留原USD单价和原金额，请复核；不自动换算HKD')
+                        warnings.append(f'原单显示单价有舍入差，保留原{currency}单价和原金额，请复核；不自动换算HKD')
             barcode_columns = [c for c, v in next(c for n, c, _ in rows if n == start).items() if key(v) == 'INDIVIDUALBARCODE']
             barcode = key(cells.get(barcode_columns[0])) if len(barcode_columns) == 1 else ''
             if len(barcode_columns) > 1:
@@ -238,17 +254,31 @@ def parse_po(name, content):
                 name=text(get('NAME')), delivery=_date(get('DELIVERYDATE') or shipment, book.epoch) if text(get('DELIVERYDATE') or shipment) else '',
                 price=price, amount=amount, customer_po=' '.join(text(get('CUSTOMERPO')).split()), barcode=barcode,
                 warnings=warnings, source_rows=source_rows, special_pack=special_pack))
-        total_qty = numeric(total.get(columns['QTYPCS']), 'PO总数量', integer=True, positive=True)
-        if not lines or sum(r['qty'] for r in lines) != total_qty:
-            raise ValueError('明细数量与 PO 总计不一致，不能输出部分订单')
-        for field, source, label in [('amount', 'TOTALUSD', '金额'), ('boxes', 'TOTALCTNS', '箱数')]:
-            declared = numeric(total.get(columns.get(source)), f'PO总{label}', optional=True)
+        document_warnings = []
+        try:
+            total_qty = numeric(total.get(columns['QTYPCS']), 'PO总数量', integer=True, positive=True)
+        except ValueError as exc:
+            _finding(document_warnings, 'PO 总数量无法核对：' + str(exc))
+            total_qty = None
+        if not lines:
+            raise ValueError('PO 未识别到产品明细')
+        if total_qty is not None and sum(r['qty'] for r in lines) != total_qty:
+            _finding(document_warnings, '明细数量与 PO 总计不一致，可能存在未识别明细')
+        for field, source, label in [('amount', amount_field, '金额'), ('boxes', 'TOTALCTNS', '箱数')]:
+            try:
+                declared = numeric(total.get(columns.get(source)), f'PO总{label}', optional=True)
+            except ValueError as exc:
+                _finding(document_warnings, str(exc))
+                declared = None
             if declared is not None and (any(r[field] is None for r in lines) or
                 abs(sum(Decimal(str(r[field])) for r in lines) - Decimal(str(declared))) > Decimal('.011')):
-                raise ValueError(f'明细{label}与总计不一致')
-        return dict(po=po, po_date=po_date, customer=labelled({'CUSTOMERNAME'}),
+                _finding(document_warnings, f'明细{label}与总计不一致')
+        for line in lines:
+            line['warnings'].extend(document_warnings)
+        return dict(po=po, po_date=po_date, currency=currency, customer=labelled({'CUSTOMERNAME'}),
             country=labelled({'DESTINATIONCOUNTRY'}), lines=lines, sheet=sheet,
             source_notes=getattr(book, 'source_notes', ''), merchandiser=getattr(book, 'merchandiser', ''),
+            legacy_merchandiser=getattr(book, 'legacy_merchandiser', None),
             source_digest=sha256(content).hexdigest(),
             content_identity=getattr(book, 'content_identity', sha256(content).hexdigest()),
             revision_history=getattr(book, 'revision_history', None),
@@ -298,11 +328,15 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
     rows = []
     for filename, parsed in selected:
         for line in parsed['lines']:
+            currency = parsed.get('currency', 'USD')
             locations = parsed.get('page_rows', {})
             location = ' / '.join(locations.get(n, f'第{n}行') for n in line['source_rows'])
             source = f"{filename} · {parsed['sheet']} · {location} · Line {line['line']}"
             row = dict(id=f'{factory_id}-zuru-{len(rows) + 1}', row_role='detail',
                 _zuru_customer=True, received_date=received_date, order_type='正单',
+                _zuru_source_sha256=parsed['source_digest'],
+                _zuru_legacy_merchandiser=parsed.get('legacy_merchandiser'),
+                _zuru_source_merchandiser=parsed.get('merchandiser', ''),
                 source_order_date=parsed['po_date'], inner_pack=line.get('inner'),
                 source_notes=parsed.get('source_notes', ''), merchandiser=parsed.get('merchandiser', ''),
                 production_no='', contract_no=parsed['po'], reference_no=f"{parsed['po']}-{line['line']}",
@@ -310,30 +344,37 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
                 product_no=line['spec'], product_name_en=line['name'], product_name_zh='',
                 quantity=str(line['qty']), units_per_carton=str(line['outer']) if line['outer'] else '',
                 carton_count=str(line['boxes']) if line['boxes'] is not None else '', standard='', packaging='',
-                _zuru_special_pack=line.get('special_pack', False),
+                _zuru_special_pack=line.get('special_pack', False), _zuru_currency=currency,
                 _zuru_source_boxes=str(line['boxes']) if line['boxes'] is not None else '',
                 _zuru_source_outer=str(line['outer']) if line['outer'] is not None else '',
                 requested_ship_date=line['delivery'], line_q='', customer_q='',
-                unit_price_usd=str(line['price']) if line['price'] is not None else '',
-                amount_usd=str(line['amount']) if line['amount'] is not None else '',
+                unit_price_usd=str(line['price']) if currency == 'USD' and line['price'] is not None else '',
+                amount_usd=str(line['amount']) if currency == 'USD' and line['amount'] is not None else '',
                 _zuru_source_quantity=str(line['qty']), _zuru_source_price=str(line['price']) if line['price'] is not None else '',
                 unit_price_hkd='', amount_hkd='', barcode=line['barcode'],
                 input_template=input_template, source_po_file_name=filename,
-                lineage={'source': source, 'contract_no': f'{source} · ZURU Inc PO#',
+                lineage={'source': source, 'contract_no': f'{source} · ZURU PO#',
                     'reference_no': f'{source} · PO# + 原单Line；不自行续号',
                     'product_no': f'{source} · 完整SKU-SPEC；基础SKU {line["sku"]}仅作来源',
                     'po_no': f'{source} · 本行Customer PO；不继承上一行',
                     'po_date': f"{source} · 原单日期 {parsed['po_date']}",
-                    'unit_price_usd': f'{source} · Price USD（不换算HKD）',
-                    'amount_usd': f'{source} · Total USD原金额'}, issues=[])
+                    'unit_price_' + currency.lower(): f'{source} · Price {currency}（不自动换汇）',
+                    'amount_' + currency.lower(): f'{source} · Total {currency}原金额'}, issues=[])
+            if currency == 'CNY':
+                row['unit_price_cny'] = str(line['price']) if line['price'] is not None else ''
+                row['amount_cny'] = str(line['amount']) if line['amount'] is not None else ''
+                row['issues'].append(dict(severity='warning', code='zuru_cny_source', field='row',
+                    message=f"原单人民币（CNY）单价：{row['unit_price_cny'] or '未提供'}；金额：{row['amount_cny'] or '未提供'}。单独保留在人民币价格明细，美元及港币列不换算。",
+                    can_skip=False, skip_key='', skip_label=''))
             for i, message in enumerate(line['warnings']):
-                row['issues'].append(dict(severity='warning', code=f'zuru_source_review_{i}',
+                code = 'source_partial_recognition' if '该页' in message else f'zuru_source_review_{i}'
+                row['issues'].append(dict(severity='warning', code=code,
                     field='row', message=message, can_skip=False, skip_key='', skip_label=''))
             if factory_id == 'huaxing':
                 row['_huaxing_customer'] = 'zuru'
             rows.append(row)
     return rows, version_notes + ['ZURU 以 PO号＋原单Line、完整SKU-SPEC分别保留订单与产品身份；仅导入正单，不导入MA/库存。',
-                  '原周排期仅作映射参考；本次上传目标为统一ITEM表、接单表、正单评审表。USD与HKD分开，不自动换汇。'], input_template
+                  '原周排期仅作映射参考；本次上传目标为统一ITEM表、接单表、正单评审表。USD、CNY与HKD分开，不自动换汇。'], input_template
 
 
 def refresh_edited_history(preview, original, history, overrides=()):
@@ -378,14 +419,53 @@ def finish_row(row):
     from .customer_order_unified import _number, _number_text
     if row.get('_zuru_special_pack'):
         refresh_cartons(row)
-    qty, price = _number(row.get('quantity')), _number(row.get('unit_price_usd'))
+    currency = row.get('_zuru_currency', 'USD')
+    price_field, amount_field = 'unit_price_' + currency.lower(), 'amount_' + currency.lower()
+    qty, price = _number(row.get('quantity')), _number(row.get(price_field))
     if qty != _number(row.get('_zuru_source_quantity')) or price != _number(row.get('_zuru_source_price')):
-        if row.get('_zuru_special_pack'):
-            row['amount_usd'] = ''
-            row.setdefault('lineage', {})['amount_usd'] = '混装包装口径未确认，数量或单价更正后金额留空，请核对原单'
+        if row.get('_zuru_special_pack') or currency == 'CNY':
+            row[amount_field] = ''
+            row.setdefault('lineage', {})[amount_field] = '数量或单价更正后原金额留空，请核对原单口径及舍入差'
         else:
-            row['amount_usd'] = _number_text(qty * price, 2) if qty is not None and price is not None else ''
-            row.setdefault('lineage', {})['amount_usd'] = '人工更正后的数量×USD单价；原单金额保留在原始PO'
+            row[amount_field] = _number_text(qty * price, 2) if qty is not None and price is not None else ''
+            row.setdefault('lineage', {})[amount_field] = '人工更正后的数量×USD单价；原单金额保留在原始PO'
+    refresh_cny_notice(row)
+
+
+def refresh_cny_notice(row):
+    for issue in row.get('issues', []):
+        if issue['code'] == 'zuru_cny_source':
+            issue['message'] = f"原单人民币（CNY）单价：{row.get('unit_price_cny') or '未提供'}；金额：{row.get('amount_cny') or '待核对'}。单独保留在人民币价格明细，美元及港币列不换算。"
+
+
+def write_cny_prices(workbook, rows):
+    """Keep the fixed USD copy layout; CNY evidence lives in a labelled sheet."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from .customer_order_unified import _number, _excel_value
+    rows = [r for r in rows if r.get('_zuru_currency') == 'CNY']
+    if not rows:
+        return
+    # Never overwrite a user-maintained sheet with the same name.
+    ws = workbook.create_sheet('ZURU人民币价格明细')
+    fields = [('contract_no', 'PO号'), ('reference_no', 'PO号-原单Line'), ('product_no', '完整货号'),
+              ('quantity', '数量PCS'), ('unit_price_cny', '单价CNY'), ('amount_cny', '金额CNY'),
+              ('source_po_file_name', '来源文件')]
+    ws.append([label for _, label in fields])
+    for c in ws[1]:
+        c.font = Font(bold=True, color='FFFFFF'); c.fill = PatternFill('solid', fgColor='0B5360')
+    for number, row in enumerate(rows, 2):
+        for col, (field, _) in enumerate(fields, 1):
+            cell = ws.cell(number, col)
+            if field in {'quantity', 'unit_price_cny', 'amount_cny'}:
+                cell.value = _excel_value(_number(row.get(field)))
+                cell.number_format = '0.0000##' if field == 'unit_price_cny' else '0.00' if field == 'amount_cny' else '0'
+            else:
+                cell.value = row.get(field) or None
+                if cell.value is not None: cell.data_type = 's'
+            cell.alignment = Alignment(wrap_text=True, vertical='center')
+    for col in range(1, 8): ws.column_dimensions[get_column_letter(col)].width = 28
+    ws.freeze_panes = 'A2'
+    ws.auto_filter.ref = f'A1:G{len(rows)+1}'
 
 
 def write_summary(sheet, number, row):

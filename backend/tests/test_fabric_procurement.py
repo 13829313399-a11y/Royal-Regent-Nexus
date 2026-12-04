@@ -51,6 +51,113 @@ def stored(client, status="ALL", **kwargs):
     return response.json()
 
 
+def test_opening_stock_does_not_receive_an_outstanding_purchase(monkeypatch):
+    from decimal import Decimal
+    from test_fabric_inventory_setup import apply as post_opening, book as opening_book, line, preview as preview_opening
+    from test_warehouse_operations import workspace
+    from warehouse_location_fixtures import make_client as location_client
+
+    with location_client(monkeypatch) as client:
+        login_as(client, "admin")
+        purchase = book([row(订单日期="2026/06/01", 物料编码="00012", 物料名称="白色布", 供应商="旧供应商",
+                             订单数量=25, 入库数量=0, 交货明细="")])
+        assert commit(client, purchase, upload(client, purchase).json()).status_code == 200
+        before, = stored(client, view="OUTSTANDING")["items"]
+        assert Decimal(before["warehouse_outstanding_quantity"]) == 25
+        assert not workspace(client)["stock"]
+
+        opening = opening_book([line(期初数量="24"), line(来源行号="002", 卷号="0002", 期初数量="10")])
+        result = post_opening(client, opening, preview_opening(client, opening).json())
+        assert result.status_code == 200, result.text
+        assert result.json()["posted_count"] == 2
+        assert sum(Decimal(batch["quantity"]) for batch in workspace(client)["stock"]) == 34
+        after, = stored(client, view="OUTSTANDING")["items"]
+        for key in ("id", "warehouse_outstanding_quantity", "warehouse_received_quantity", "receipt_count"):
+            assert after[key] == before[key]
+        month = client.get("/api/warehouse-operations/fabric/monthly", params={"factory_id": "huakang-c", "month": "2026-07"})
+        assert month.status_code == 200, month.text
+        assert month.json()["summary"] == month.json()["details"] == []
+
+
+@pytest.mark.parametrize("sheet_name", ["未回物料", "补数未回物料"])
+def test_customer_and_reference_price_aliases_preserve_source_facts(sheet_name):
+    from app.services.fabric_procurement_parser import parse_workbook
+
+    def parsed(customer_header, price_header, duplicate=None):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = sheet_name
+        original = row(采购明细ID="0007", 单价=8.800000000000001)
+        sheet.append([price_header if field == "单价" else field for field in FIELDS] + [customer_header] + ([duplicate] if duplicate else []))
+        sheet.append([original[field] for field in FIELDS] + ["001号客户"] + (["冲突值"] if duplicate else []))
+        stream = BytesIO()
+        workbook.save(stream)
+        return parse_workbook("alias.xlsx", stream.getvalue())["rows"][0]
+
+    legacy = parsed("客户名称", "单价")
+    aliases = parsed("客户名", "参考单价")
+    assert aliases["facts"] == legacy["facts"]
+    assert aliases["identity_key"] == legacy["identity_key"]
+    assert aliases["facts"]["customer_name"] == "001号客户"
+    assert aliases["facts"]["unit_price"] == "8.8"
+    assert aliases["facts"]["material_code"] == "000123"
+
+    from fastapi import HTTPException
+    for repeated in ("客户名称", "单价"):
+        with pytest.raises(HTTPException) as error:
+            parsed("客户名", "参考单价", repeated)
+        assert error.value.status_code == 422
+        assert "重复业务表头" in error.value.detail
+
+
+def test_duplicate_price_tails_require_an_unambiguous_historical_match():
+    from types import SimpleNamespace
+    from app.services.fabric_procurement import unchanged_matches
+
+    original = ["8.800000000000001", "8.799999999999999"]
+    lines = [SimpleNamespace(id=i, payload_json=json.dumps({"unit_price": p})) for i, p in enumerate(original)]
+    rows = [{"row_key": i, "facts": {"unit_price": "8.8"}, "raw": {"legacy_unit_price": p}}
+            for i, p in enumerate(reversed(original))]
+    assert [unchanged_matches(lines, rows)[i].id for i in range(2)] == [1, 0]
+    for item in rows:
+        item["raw"] = {}
+    assert unchanged_matches(lines, rows) == {}
+
+
+def test_excel_price_tail_and_legacy_duplicate_reimport(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login_as(client, "admin")
+        rows = [row(单价=8.8, 订单数量=20), row(单价="8.8000001", 订单数量=21),
+                row(采购明细ID="ID-3", 生产单号="P003", 单价=None)]
+        original = book(rows)
+        preview = upload(client, original).json()
+        assert [item["facts"]["unit_price"] for item in preview["items"]] == ["8.8", "8.8000001", None]
+        assert commit(client, original, preview).status_code == 200
+        source = next(item for item in stored(client)["items"] if item["facts"]["ordered_quantity"] == "20")
+        # Simulate the facts written by the previous parser. Re-import must
+        # preserve the line ID even if this anonymous group moves in the sheet.
+        model = importlib.import_module("app.models.fabric_procurement").FabricProcurementLine
+        with importlib.import_module("app.db").SessionLocal() as db:
+            line = db.get(model, source["id"])
+            facts = json.loads(line.payload_json)
+            facts["unit_price"] = "8.800000000000001"
+            line.payload_json = json.dumps(facts)
+            db.commit()
+        repeated = upload(client, book(list(reversed(rows)), reverse=True)).json()
+        assert repeated["counts"]["unchanged"] == 3
+        matched = next(item for item in repeated["items"] if item["facts"]["ordered_quantity"] == "20")
+        assert matched["existing_id"] == source["id"]
+        historical = next(item for item in stored(client)["items"] if item["id"] == source["id"])
+        assert historical["facts"]["unit_price"] == "8.8"
+        revised = [*rows[:2], {**rows[2], "单价": 4.75}]
+        changed = upload(client, book(revised)).json()
+        assert changed["counts"]["updated"] == 1 and changed["counts"]["unchanged"] == 2
+        updated, = [item for item in changed["items"] if item["action"] == "UPDATE"]
+        assert updated["changes"] == ["unit_price"] and updated["facts"]["unit_price"] == "4.75"
+        rows[0]["单价"] = 8.81
+        assert upload(client, book(rows)).json()["counts"]["blocked"] == 2
+
+
 def test_import_preview_history_partial_receipts_and_retry_preserve_evidence_without_stock(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "admin")

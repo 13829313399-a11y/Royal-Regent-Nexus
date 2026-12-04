@@ -18,7 +18,7 @@ from app.schemas.material_handover import HandoverData
 from app.schemas.warehouse_operations import WarehouseDocumentRequest
 from app.services.auth import can
 from app.services import warehouse_operations as inventory
-from app.services.fabric_receiving import quantity, receipt_line_quantities, validate_delivery_quantity, validate_receipt_roll
+from app.services.fabric_receiving import quantity, receipt_customer, receipt_line_quantities, validate_delivery_quantity, validate_receipt_roll
 from app.services.fabric_procurement_parser import dump, digest
 
 FACTORY = 'huakang-c'
@@ -491,6 +491,8 @@ def actual_roll_no(selection, line):
 
 def collect_receipt_observations(data, payload, source_lines):
     if data.kind != 'DELIVERY':
+        if any(part.customer_name is not None for part in payload.lines):
+            raise HTTPException(422, '客户名称只在送货入库时登记')
         if payload.delivery_quantities or any(part.receipt_counts for part in payload.lines):
             raise HTTPException(422, '领料出库不能填写收料差异')
         return {}, {}
@@ -574,6 +576,8 @@ def post(db, actor, identifier, payload):
                 or selection.expected_receipt_count is not None or selection.difference_reason
                 or selection.procurement_pending_reason):
             raise HTTPException(422, '零入库差异不填写采购待收关联')
+        elif data.kind == 'DELIVERY':
+            receipt_customer('', selection.customer_name)
         selected_totals[line.id] = selected_totals.get(line.id, inventory.decimal('0')) + amount
         received = received_amounts.get(line.id, inventory.decimal('0'))
         if received >= inventory.decimal(line.quantity) or received + selected_totals[line.id] > inventory.decimal(line.quantity):
@@ -588,6 +592,10 @@ def post(db, actor, identifier, payload):
     result_movements = []
     for (index, selection), purchase_link in zip(stock_selections, purchase_links, strict=True):
         line = source_lines[selection.line_id]
+        customer = receipt_customer(
+            purchase_link.get('procurement_receipt', {}).get('source_facts', {}).get('customer_name'),
+            selection.customer_name,
+        ) if data.kind == 'DELIVERY' else ''
         if data.kind == 'ISSUE':
             stock, _ = inventory.projection(db, 'fabric')
             batch = inventory.batch_for(stock, selection.batch_id)
@@ -602,7 +610,7 @@ def post(db, actor, identifier, payload):
             item_code=line.item_code, item_name=line.item_name, unit=line.unit, material_category=line.material_category,
             quantity=selection.quantity, lot=selection.lot or line.lot, roll_no=actual_roll_no(selection, line),
             location_id=selection.location_id, batch_id=selection.batch_id, counterparty=data.counterparty,
-            production_no=line.production_no or data.production_no, reason=data.note)
+            production_no=line.production_no or data.production_no, reason=data.note, customer_name=customer or '')
         movement = inventory.post(db, actor, 'fabric', body, _state=state, _commit=False,
             _metadata={'handover_document_id': identifier, 'handover_line_id': line.id, 'handover_code_version': row.code_version,
                 'handover_line_snapshot': line.model_dump(mode='json'),
@@ -612,6 +620,8 @@ def post(db, actor, identifier, payload):
         result_movements.append(movement)
         if index in receipt_parts:
             receipt_parts[index].update(operation_id=movement['id'], location=movement['data'].get('location', ''))
+            if customer:
+                receipt_parts[index]['customer_name'] = customer
     row.revision += 1; row.updated_at = business_now().isoformat(); db.flush()
     result = output(db, row, with_receipt_observations=True, with_receipt_review=receipts.can_review(actor),
                     manual_links=manual_links)

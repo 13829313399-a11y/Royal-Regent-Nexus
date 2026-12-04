@@ -1618,6 +1618,12 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
     async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string) {
       return this.performFileOperation(() => internalQuoteApi.previewImport(quoteId, importType, file, draft, replaceAttachmentId))
     },
+    paintingSources(quoteId: string) {
+      return this.performFileOperation(() => internalQuoteApi.paintingSources(quoteId))
+    },
+    previewPaintingSource(quoteId: string, sourceId: string, draft: { revision: number; payload: Record<string, unknown> }, styleRow?: number) {
+      return this.performFileOperation(() => internalQuoteApi.previewPaintingSource(quoteId, sourceId, draft.revision, draft.payload, styleRow))
+    },
     async downloadImportTemplate(
       quoteId: string,
       importType: ApiInternalQuoteImportPreview['import_type'],

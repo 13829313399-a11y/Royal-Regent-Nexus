@@ -132,6 +132,12 @@ async def application_lifespan(app: FastAPI):
     import asyncio
 
     init_db()
+    from app.services.injection_planning.authz import operating_factories
+    intake_enabled = bool(operating_factories())
+    if intake_enabled:
+        from app.db import engine
+        from app.services.injection_planning.worker import validate_installed as validate_intake
+        validate_intake(engine)
     if settings.qc_dossier_enabled:
         from app.db import engine
         from app.services.qc_dossier_worker import validate_installed
@@ -159,9 +165,17 @@ async def application_lifespan(app: FastAPI):
     shipping_mail_task = asyncio.create_task(shipping_mail_worker.worker()) if settings.shipping_mail_imap_enabled else None
     from app.services import shipping_schedule_import as shipping_schedule_bridge
     shipping_schedule_task = asyncio.create_task(shipping_schedule_bridge.worker()) if settings.shipping_schedule_import_enabled else None
+    from app.services.injection_planning.worker import worker as intake_worker
+    intake_task = asyncio.create_task(intake_worker()) if intake_enabled else None
     try:
         yield
     finally:
+        if intake_task:
+            intake_task.cancel()
+            try:
+                await intake_task
+            except asyncio.CancelledError:
+                pass
         photo_task.cancel()
         try:await photo_task
         except asyncio.CancelledError:pass
@@ -373,6 +387,8 @@ app.include_router(position_reviews_router)
 from app.api.iam_workspace import router as iam_workspace_router
 app.include_router(iam_workspace_router)
 app.include_router(molding_sample_router)
+from app.api.injection_planning import router as injection_planning_router
+app.include_router(injection_planning_router)
 app.include_router(pricing_router)
 app.include_router(mainland_invoice_router)
 app.include_router(raw_material_router)

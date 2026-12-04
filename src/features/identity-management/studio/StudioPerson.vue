@@ -245,7 +245,7 @@ function legacySaved() {
     :description="
       person
         ? [
-            person.username && '@' + person.username,
+            person.username,
             person.primary_assignment?.org_name ||
               orgName(person.primary_org_unit_id || person.primary_factory_id),
             departmentName(person.primary_department),

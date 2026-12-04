@@ -233,7 +233,11 @@ ENGINEERING_BOM_PERMISSION_CODES = tuple('engineering_bom:' + action for action 
     'read', 'material_write', 'material_approve', 'bom_write', 'bom_approve', 'import',
 ))
 
+from app.services.injection_planning.catalog import CODES as INJECTION_PLANNING_PERMISSION_CODES
+
+
 BUSINESS_PERMISSION_CODES = (
+    *INJECTION_PLANNING_PERMISSION_CODES,
     *INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
     *ENGINEERING_BOM_PERMISSION_CODES,
     *MATERIAL_PLAN_PERMISSION_CODES,
