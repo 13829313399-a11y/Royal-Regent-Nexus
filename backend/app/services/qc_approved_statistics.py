@@ -87,6 +87,14 @@ def _valid(row, factory):
     except HTTPException as exc:
         raise ValueError('invalid frozen date') from exc
     expected.update(id=identity, factory=factory, firstSeenAt=payload.get('firstSeenAt'))
+    # Before Excel had a separate method, the projection copied the frozen agency
+    # into both type fields. Accept precisely that representation on read.
+    if row['entry_source_key'].startswith('desk:excel:'):
+        if row['inspection_type'] != payload.get('inspectionType'):
+            raise ValueError('projection type mismatch')
+        legacy_type = item.get('agency') or '待确认'
+        if 'inspectionMethod' not in item and row['inspection_type'] == legacy_type:
+            expected['inspectionType'] = legacy_type
     if expected != payload or any(row[column] != expected.get(field, '') for column, field in (
             ('inspection_date', 'inspectionDate'), ('result', 'result'), ('customer', 'customer'))):
         raise ValueError('projection mismatch')

@@ -97,6 +97,24 @@ def text(value, limit=4000):
     return value.strip()
 
 
+def template_inspection_method(agency):
+    """Interpret the template's institution column without replacing its text."""
+    if not isinstance(agency, str):
+        return ''
+    name = agency.strip()
+    if name == '行验':
+        return 'internal'
+    if name == '客验':
+        return 'external'
+    token = re.sub(r'[\s./_-]+', '', name.casefold())
+    if token in {'na', 'notapplicable', 'none', 'unknown', 'tbd', 'tbc',
+                 'tobeconfirmed', 'tobedetermined', 'pending', 'internal'}:
+        return ''
+    if re.search(r'[A-Za-z]', name) and re.fullmatch(r"[A-Za-z0-9 .,&'’()/+-]+", name):
+        return 'external'
+    return ''
+
+
 def number(value, *, positive=False, optional=True):
     if value in ('', None) and optional:
         return None

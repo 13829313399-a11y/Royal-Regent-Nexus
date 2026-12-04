@@ -38,6 +38,8 @@ def clean_fields(raw, manual=False):
             value = str(int(value)) if value == int(value) else str(value)
         limit = 20000 if key in {'remark', 'inspectionProblem'} else 255 if key == 'inspector' else 300
         fields[key] = wf.text(value, limit)
+        if key == 'agency' and not manual and wf.template_inspection_method(value) == 'external':
+            fields[key] = value
         if any(ord(c) < 32 and c not in '\n\r\t' for c in fields[key]):
             raise HTTPException(422, '文字包含无效字符')
     if not fields.get('customer') or not fields.get('productNo'):
@@ -286,6 +288,7 @@ def workbook(factory, actor, content, confirmed_digest=None):
     if confirmed_digest is None:
         return {'digest': digest + '.' + uuid4().hex, 'sheet': name, 'count': len(rows), 'existing': 0,
                 'rows': [{'line': row['line'], **row['fields'], 'result': workbench_result(row['fields'].get('result', '')),
+                          'inspectionMethod': wf.template_inspection_method(row['fields'].get('agency')),
                           'photos': len(row['photos']),
                           'duplicate': False} for row in rows]}
     checksum, _, request_id = confirmed_digest.partition('.')

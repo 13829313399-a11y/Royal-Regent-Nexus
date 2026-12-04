@@ -740,7 +740,7 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
         cancelled={r['id'] for r in source_rows if r.get('sourceStatus')=='cancelled'}
         all_items=result['items']
         task_methods={task['id']:task['method'] for task in tasks if task.get('methodConfirmed') is not False}
-        for item in all_items:item['inspectionMethod']=task_methods.get(item.get('workflowId'),'')
+        for item in all_items:item['inspectionMethod']=task_methods.get(item.get('workflowId'),item.get('inspectionMethod',''))
         for item in all_items:item['sourceCancelled']=item.get('sourceId') in cancelled or (item.get('sourceRecord') or {}).get('sourceStatus')=='cancelled'
         if view=='review':
             result['items']=[r for r in all_items if r.get('reviewState') in {'pending','approved'} or r.get('legacyCompleted')]
