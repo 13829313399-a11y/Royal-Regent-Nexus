@@ -30,14 +30,14 @@
   const entryPath=id=>(model.view==='review'?'review/':'')+'entries/'+id;
   const canEdit=row=>editable()&&(model.view==='review'?row.reviewState==='pending':row.reviewState==='returned_to_inspection'||!row.submittedAt&&!row.legacyCompleted);
   const audit=()=>root.QcInspectionAudit;
-  const reviewColumns=[['firstResponsible','第一责任人'],['secondResponsible','第二责任人'],['inspectionFactory','验货工厂'],['reportStatus','报告状态'],['otherRemark','其他备注'],['inspectionExecution.defects','不良明细'],['inspectionExecution.measurements','测量明细'],['submittedAt','提交时间（北京时间）'],['confirmedAt','确认时间（北京时间）'],['reviewState','审核状态'],['lastChangedAt','最后修改（北京时间）'],['lastLocation','操作位置'],['lastActor.name','操作人员'],['inspectionExecution.institution','第三方机构']];
+  const reviewColumns=[['firstResponsible','第一责任人'],['secondResponsible','第二责任人'],['reportStatus','报告状态'],['otherRemark','其他备注'],['inspectionExecution.defects','不良明细'],['inspectionExecution.measurements','测量明细'],['submittedAt','提交时间（北京时间）'],['confirmedAt','确认时间（北京时间）'],['reviewState','审核状态'],['lastChangedAt','最后修改（北京时间）'],['lastLocation','操作位置'],['lastActor.name','操作人员'],['inspectionExecution.institution','第三方机构']];
   let options={inspectors:[],institutions:[]};
   function reviewGroup(row){
     if(row.inspectionMethod==='internal')return '行验';
     if(row.inspectionMethod==='external')return '客验';
     return row.agency==='行验'||row.agency==='客验'?row.agency:'';
   }
-  const reviewFields={responsible:'责任人',firstResponsible:'第一责任人',secondResponsible:'第二责任人',otherRemark:'其他备注',inspectionFactory:'验货工厂',reportStatus:'报告状态',contractNo:'合同号'};
+  const reviewFields={responsible:'责任人',firstResponsible:'第一责任人',secondResponsible:'第二责任人',otherRemark:'其他备注',reportStatus:'报告状态',contractNo:'合同号'};
   const executionFields={inspectorId:['检验人员标识','text'],institutionId:['机构标识','text'],analysisReason:['分析原因','multiline'],actualQuantity:['实际数量','number'],inspector:['检验人员','text'],sampleQuantity:['抽查数量','number'],institution:['第三方机构','text'],reportNo:['报告编号','text'],reportMissingReason:['报告暂缺说明','multiline'],resultExplanation:['结论说明','multiline'],defects:['不良明细','details'],measurements:['测量明细','details']};
   const executionKey=column=>Object.hasOwn(executionFields,column)?column:column.startsWith('inspectionExecution.')&&Object.hasOwn(executionFields,column.slice(20))?column.slice(20):null;
   const textFields=['remark','improvement','inspectionProblem'];
@@ -356,7 +356,7 @@
         (canEdit(row)?'<button type="button" data-remove-photo="'+esc(photo.id)+'" aria-label="删除 '+esc(photo.name)+'">×</button>':'')+'</span>';
     }).join('');
   }
-  const fillableFields=new Set(['inspector','firstResponsible','secondResponsible','inspectionFactory','institution','remark','otherRemark','inspectionProblem','analysisReason','improvement']);
+  const fillableFields=new Set(['inspector','firstResponsible','secondResponsible','institution','remark','otherRemark','inspectionProblem','analysisReason','improvement']);
   const fieldHistory={undo:[],redo:[]};
   let typingStep=null;
   // Arrays in detail editors are replaced on save. Copy them for durable undo snapshots.

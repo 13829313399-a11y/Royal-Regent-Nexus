@@ -5,7 +5,7 @@
   const summaryFields=[['date','计划日期'],['customer','客户'],['poNo','PO#'],['productNo','货号 / 品名'],
     ['result','验货结果'],['inspectionProblem','验货问题'],['reportStatus','报告状态'],['remark','备注']];
   const scalarLimits={result:8,remark:20000,inspectionProblem:20000,improvement:20000,firstResponsible:200,
-    secondResponsible:200,inspectionFactory:200,reportStatus:200,otherRemark:20000};
+    secondResponsible:200,reportStatus:200,otherRemark:20000};
   const extensionLimits={analysisReason:4000,institution:255,inspector:255,sampleQuantity:255};
   const manualColumns=new Set(['date','customer','poNo','country','productNo','productName','quantity',
     'unitsPerCarton','cartonCount','production','agency','customerPo']);
@@ -56,7 +56,7 @@
   const widths={date:112,customer:92,poNo:124,country:90,productNo:104,productName:154,quantity:66,unitsPerCarton:68,
     cartonCount:66,production:88,agency:76,customerPo:118,result:100,'inspectionExecution.sampleQuantity':90,
     remark:156,photos:117,inspector:104,inspectionProblem:170,'inspectionExecution.analysisReason':156,improvement:156,
-    firstResponsible:100,secondResponsible:100,inspectionFactory:104,reportStatus:84,otherRemark:156,
+    firstResponsible:100,secondResponsible:100,reportStatus:84,otherRemark:156,
     'inspectionExecution.defects':112,'inspectionExecution.measurements':112,submittedAt:163,confirmedAt:163,
     reviewState:88,lastChangedAt:163,lastLocation:138,'lastActor.name':104,'inspectionExecution.institution':136};
   const border=['top','bottom','left','right'].map(side=>'border-'+side+': 1px solid #d4d4d4').join('; ');

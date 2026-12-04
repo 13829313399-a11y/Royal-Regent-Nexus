@@ -127,6 +127,24 @@ test('dossier restores requested QC report fields while preserving photos and co
  }finally{p.dom.window.close();}
 });
 
+test('inspection factory appears only in more inspection details and only with a saved value',async()=>{
+ const p=page();try{
+  p.w.HTMLDialogElement.prototype.close=function(){this.dispatchEvent(new p.w.Event('close'));};
+  await p.w.QcInspectionSummary.load();
+  for(const inspectionFactory of ['历史工厂',undefined,null,'','  ']){
+   p.w.fetch=async()=>({ok:true,json:async()=>({id:'one',inspectionFactory})});
+   p.d.querySelector('[data-summary-id]').click();await tick();
+   const fields=[...p.d.querySelectorAll('#qsum-panel-qc dt')].filter(el=>el.textContent==='验货工厂');
+   if(inspectionFactory==='历史工厂'){
+    assert.equal(fields.length,1);
+    assert.equal(fields[0].closest('details').querySelector('summary').textContent,'更多验货资料');
+    assert.equal(fields[0].nextElementSibling.textContent,inspectionFactory);
+   }else assert.equal(fields.length,0);
+   p.d.querySelector('[data-close]').click();
+  }
+ }finally{p.dom.window.close();}
+});
+
 test('photo empty state, stable URLs, errors and closable enlargement',async()=>{
  const p=page();try{
   p.w.HTMLDialogElement.prototype.close=function(){this.dispatchEvent(new p.w.Event('close'));};

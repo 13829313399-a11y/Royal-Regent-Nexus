@@ -85,7 +85,7 @@
       {
         "path": "services/qc-department/qc-inspection-sheet.js",
         "symbol": "function pump",
-        "sha256": "f97d7f7b9d316d9e3ab88218556a669322c440298b87e16c4b2fdd0e93ca13b0"
+        "sha256": "51a2adbe28873068b8b3ea1c38c39580cceabd51e423594a081a9b5b4411536f"
       },
       {
         "path": "backend/app/services/qc_cumulative.py",
@@ -110,7 +110,7 @@
       {
         "path": "services/qc-department/qc-inspection-summary.js",
         "symbol": "async function load",
-        "sha256": "2670aeaa7a8dc93299159131236889767fd92296f0b78f96637fd9eed488a72a"
+        "sha256": "472bc9ac7c6000e72cbb1a325b72765e4f921270b0e005f4edaf1b6bf4082f98"
       },
       {
         "path": "backend/app/services/qc_weekly_templates.py",
@@ -195,7 +195,7 @@
       {
         "path": "services/qc-department/qc-review-workbook.js",
         "symbol": "QcPendingReviewWorkbook",
-        "sha256": "dd9640bfedef422ae42d457442823924e7b4f5ab015b69f47da5274f65b220a0"
+        "sha256": "0405de87d11007c59251178dfc0d59b94efa34450b6c98f998fe63000be5e7f3"
       },
       {
         "path": "services/qc-department/qc-inspection-audit.js",
