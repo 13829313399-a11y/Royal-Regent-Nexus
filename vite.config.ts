@@ -33,6 +33,13 @@ export default defineConfig(({ mode }) => {
       },
     }],
     server: {
+      fs: {
+        // Keep Vite's default private-file exclusions alongside the factory registers.
+        deny: [
+          '.env', '.env.*', '*.{crt,pem,key,p12,pfx,cer,der}', '.npmrc', '.yarnrc.yml', '**/.git/**',
+          '**/shipping_code_mappings/**', '**/code-mappings-*.json',
+        ],
+      },
       // Runtime and test artifacts are not frontend sources. Ignore locked
       // temporary files and previews that could crash or reload the dev server.
       watch: {

@@ -125,7 +125,7 @@
       {
         "path": "backend/app/services/qc_weekly_excel.py",
         "symbol": "def render",
-        "sha256": "9ce86b071abeeaa27ce26a6aafaee36db6c94efcabb0f6d8c7f1a1b7645ff0fc"
+        "sha256": "30910097dc20c680ba0b03949b755be4c5e13cb1c94b13fc0365676ae5a51106"
       },
       {
         "path": "backend/app/services/qc_monthly_templates.py",

@@ -5,7 +5,6 @@ import re
 import xlrd
 import xlwt
 from datetime import date, datetime
-from xlutils.copy import copy
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,11 +19,15 @@ from app.models.shipping_mail import ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext
 from app.services.shipping_mail_service import authorize, task_fields
 from app.services.shipping_loading import _style_from_template
+from app.services.xls_formula import XlsFormula, write_xls_value
+from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots
+from app.services.shipping_sheet_numbers import cbm_formula, normalize_shipment_volume, shipping_number, xls_cbm
 
 TO_NAMES = ('苏迪', '罗梓良')
 FROM_NAME = '农建壮'
 HEADERS = ['序号', '洋行', '合约', '工厂备案货号', '出货申报货号', '数量', '箱数', '板数', '毛重', '净重',
-           'CBM', '出口国家', '每箱毛重', '每箱净重', '每箱体积', '品牌', 'SO', 'PO', '船期', '备注']
+           'CBM', '出口国家', '每箱毛重', '每箱净重', '每箱体积 (ft³)', '品牌', 'SO', 'PO', '船期', '备注']
+BULK_TEMPLATE = Path(__file__).resolve().parent.parent / 'templates' / 'truck_w15.xls'
 
 
 def format_table_name(transport: str, origin_port: str) -> str:
@@ -54,31 +57,34 @@ def _round(value: float | None) -> float | None:
 
 
 def _line(item: dict, contract: str, so_number: str) -> dict:
-    cartons = _number(item.get('cartons'))
-    quantity = _number(item.get('quantity'))
-    coefficient = quantity / cartons if quantity and cartons else None
-    gross_per = _number(item.get('gross_weight')) / cartons if item.get('gross_weight') and cartons else None
-    net_per = _number(item.get('net_weight')) / cartons if item.get('net_weight') and cartons else None
+    cartons = shipping_number(item.get('cartons'))
+    quantity = shipping_number(item.get('quantity'))
+    coefficient = quantity / cartons if quantity and cartons else shipping_number(item.get('coefficient'))
+    if cartons is None and quantity is not None and coefficient is not None and coefficient > 0:
+        cartons = quantity / coefficient
+    gross_weight = shipping_number(item.get('gross_weight'))
+    net_weight = shipping_number(item.get('net_weight'))
+    gross_per = gross_weight / cartons if gross_weight is not None and cartons else None
+    net_per = net_weight / cartons if net_weight is not None and cartons else None
     cbm = _number(item.get('cbm'))
-    cbm_per = cbm / cartons if cbm and cartons else None
-    return {
+    return normalize_shipment_volume({
         'id': uuid4().hex, 'tradingHouse': 'ZURU', 'contract': str(item.get('contract_no') or contract),
         'filingCode': str(item.get('product_code') or ''), 'declareCode': str(item.get('product_code') or ''),
         'name': str(item.get('product_name') or ''),
         'coefficient': _round(coefficient),
-        'quantity': _round(cartons * coefficient) if cartons and coefficient else _round(quantity),
-        'cartons': _round(cartons), 'boards': '',
-        'grossWeight': _round(gross_per * cartons) if gross_per and cartons else _round(item.get('gross_weight')),
-        'netWeight': _round(net_per * cartons) if net_per and cartons else _round(item.get('net_weight')),
-        'cbm': _round(cbm), 'country': '', 'grossPerCarton': _round(gross_per),
-        'netPerCarton': _round(net_per), 'cbmPerCarton': _round(cbm_per), 'brand': str(item.get('brand') or ''),
+        'quantity': _round(quantity),
+        'cartons': cartons, 'boards': '',
+        'grossWeight': gross_weight, 'netWeight': net_weight,
+        'cbm': cbm, 'cartonVolume': shipping_number(item.get('cartonVolume')), 'country': '', 'grossPerCarton': _round(gross_per),
+        'netPerCarton': _round(net_per), 'cbmPerCarton': shipping_number(item.get('cbmPerCarton')), 'brand': str(item.get('brand') or ''),
         'so': so_number, 'po': _po_text(item.get('customer_po')), 'shippingNote': str(item.get('shipping_note') or ''), 'remark': str(item.get('remark') or ''),
-    }
+    })
 
 
 def compute_totals(lines: list[dict]) -> dict:
     def total(key: str) -> float:
-        return round(sum(_number(line.get(key)) or 0 for line in lines), 3)
+        value = sum(_number(line.get(key)) or 0 for line in lines)
+        return value if key == 'cbm' else round(value, 3)
     return {key: total(key) for key in ('quantity', 'cartons', 'grossWeight', 'netWeight', 'cbm')}
 
 
@@ -133,7 +139,7 @@ def draft_bulk(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
         'tradingHouse': str(first_item.get('trading_house') or fields.get('trading_house') or fields.get('tradingHouse') or task.customer or ''),
         'shipper': str(fields.get('shipper') or '华兴玩具制品（河源）有限公司'),
         'plate': str(first_item.get('plate') or fields.get('plate') or ''),
-        'consignee': str(fields.get('consignee') or ''),
+        'consignee': str(fields.get('consignee') or '华登玩具制品有限公司'),
         'country': country,
         'arrivalCutoff': task.cutoff_date or str(fields.get('cutoff_date') or ''),
         'consolidator': '',
@@ -161,16 +167,39 @@ def _as_date(value):
         return value or ''
 
 
+def _dispatch_heading(header: dict) -> str:
+    table_name = str(header.get('tableName') or '').strip()
+    warehouse_no = str(header.get('warehouseNo') or '').strip()
+    truck_type = str(header.get('truckType') or '3T')
+    if warehouse_no:
+        port = str(header.get('originPort') or '')
+        port_short = '蛇' if '蛇' in port else ('盐' if '盐' in port else '')
+        tonnage = ''.join(char for char in truck_type if char.isdigit() or char == '.') or '3'
+        count = str(header.get('truckCount') or '1').strip() or '1'
+        details = f'入{port_short}港{warehouse_no}号仓 {count}只{tonnage}吨车如下：各'
+    elif table_name.startswith('入') and '号仓' in table_name:
+        return table_name
+    else:
+        details = f'{truck_type}车如下:各'
+        if not table_name:
+            return f"{header.get('transport') or ''}{details}"
+
+    if not table_name or details in table_name:
+        return table_name or details
+    return f'{table_name}  {details}'
+
+
 def _render_template(payload: dict) -> bytes:
-    template = Path(__file__).resolve().parent.parent / 'templates' / 'truck_w15.xls'
     header = payload.get('header') or {}
     lines = payload.get('lines') or []
     totals = compute_totals(lines)
-    book_in = xlrd.open_workbook(str(template), formatting_info=True)
+    book_in = xlrd.open_workbook(str(BULK_TEMPLATE), formatting_info=True)
     for fmt in book_in.format_map.values():
         if fmt.format_str is None:
             fmt.format_str = 'General'
-    book = copy(book_in)
+    slots = detail_slots(lines)
+    extra = max(0, len(slots) - 5)
+    book = copy_xls_with_space(book_in, 11, extra)
     sheet = book.get_sheet(0)
     sheet.name = (header.get('tableName') or format_table_name(header.get('transport') or '', header.get('originPort') or '') or '盐田散货')[:31]
     book._Workbook__worksheets = [sheet]
@@ -182,6 +211,8 @@ def _render_template(payload: dict) -> bytes:
     sheet.fit_width_to_pages = 1
     sheet.fit_height_to_pages = 1
     sheet.print_grid = False
+    sheet.col(19).hidden = True
+    sheet.write(5, 19, '每箱体积 (ft³)')
     source = book_in.sheet_by_index(0)
     cache: dict[int, xlwt.XFStyle] = {}
 
@@ -191,16 +222,20 @@ def _render_template(payload: dict) -> bytes:
             cache[index] = _style_from_template(book_in, index)
         return cache[index]
 
-    def write(row: int, col: int, value, style_row: int | None = None, style_col: int | None = None, style=None):
+    def write(row: int, col: int, value, style_row: int | None = None, style_col: int | None = None, style=None, *, detail=False):
+        style_row = row if style_row is None else style_row
+        if not detail and row >= 11:
+            row += extra
         row_obj = sheet.row(row)
         cells = getattr(row_obj, '_Row__cells', {})
         if col in cells:
             del cells[col]
-        sheet.write(row, col, value if value is not None else '', style or style_at(style_row if style_row is not None else row, style_col if style_col is not None else col))
+        cell_style = style or style_at(style_row, style_col if style_col is not None else col)
+        write_xls_value(book, sheet, row, col, value, cell_style)
 
     to_names = header.get('toNames') or list(TO_NAMES)
     write(0, 0, '发货商：华兴玩具制品（河源）有限公司')
-    write(1, 0, '收货商：华登玩具制品有限公司')
+    write(1, 0, f"收货商：{header.get('consignee') or '华登玩具制品有限公司'}")
     write(2, 0, 'TO:')
     write(2, 1, to_names[0] if to_names else '')
     render_port = str(header.get('originPort') or '盐田')
@@ -210,17 +245,13 @@ def _render_template(payload: dict) -> bytes:
     write(2, 13, display_name)
     write(3, 0, 'CC:')
     write(3, 1, str(header.get('cc') or 'PAT'))
-    warehouse_no = str(header.get('warehouseNo') or '').strip()
-    table_name = str(header.get('tableName') or '').strip()
-    port_short = '蛇' if '蛇' in str(header.get('originPort') or '') else ('盐' if '盐' in str(header.get('originPort') or '') else '')
-    tonnage = ''.join(ch for ch in str(header.get('truckType') or '3T') if ch.isdigit() or ch == '.') or '3'
-    count = str(header.get('truckCount') or '1').strip() or '1'
-    if warehouse_no:
-        write(3, 4, f'入{port_short}港{warehouse_no}号仓 {count}只{tonnage}吨车如下：各')
-    elif table_name.startswith('入') and '号仓' in table_name:
-        write(3, 4, table_name)
-    else:
-        write(3, 4, f"{header.get('transport') or ''}{header.get('truckType') or '3T'}车如下:各")
+    heading_style = _style_from_template(book_in, source.cell_xf_index(3, 4))
+    heading_style.alignment.wrap = xlwt.Alignment.WRAP_AT_RIGHT
+    if str(header.get('tableName') or '').strip():
+        title_row = sheet.row(3)
+        title_row.height = max(title_row.height, 960)
+        title_row.height_mismatch = True
+    write(3, 4, _dispatch_heading(header), style=heading_style)
     write(3, 13, f"成交方式:{header.get('tradeTerm') or 'FOB'}")
     write(4, 0, '收件日期：')
     try:
@@ -229,28 +260,27 @@ def _render_template(payload: dict) -> bytes:
     except ValueError:
         write(4, 2, header.get('sheetDate') or '')
 
-    for index in range(13):
+    for index in range(13 + extra):
         row = 6 + index
-        if index >= len(lines):
+        # Repeat an ordinary cargo row when the original detail area grows.
+        style_row = row if index < 5 else max(10, row - extra)
+        if 5 <= index < 5 + extra:
+            sheet.row(row).height = sheet.row(10).height
+            sheet.row(row).height_mismatch = True
+        if index >= len(slots) or slots[index] is None:
             for col in range(18):
-                write(row, col, '')
+                write(row, col, '', style_row=style_row, detail=True)
             continue
-        line = lines[index]
-        values = [index + 1, line.get('tradingHouse') or 'Buzzbee', line.get('contract') or '',
+        number, line = slots[index]
+        values = [number, line.get('tradingHouse') or 'Buzzbee', line.get('contract') or '',
                   line.get('filingCode') or '', line.get('declareCode') or '', line.get('productName') or line.get('name') or '',
-                  line.get('category') or '塑胶', line.get('quantity'), line.get('cartons'), None, None,
-                  line.get('cbm'), line.get('so') or '', line.get('po') or '', line.get('totalCartons') or '',
+                  line.get('category') or '塑胶', line.get('quantity'), line.get('cartons'),
+                  line.get('grossWeight'), line.get('netWeight'),
+                  xls_cbm(line, row, 'I'), line.get('so') or '', line.get('po') or '', line.get('totalCartons') or '',
                   line.get('grossPerCarton'), line.get('netPerCarton'), line.get('remark') or '']
         for col, value in enumerate(values):
-            write(row, col, value)
-        if line.get('grossPerCarton') not in (None, ''):
-            write(row, 9, round(float(line.get('grossPerCarton')) * float(line.get('cartons') or 0), 3))
-        else:
-            write(row, 9, line.get('grossWeight'))
-        if line.get('netPerCarton') not in (None, ''):
-            write(row, 10, round(float(line.get('netPerCarton')) * float(line.get('cartons') or 0), 3))
-        else:
-            write(row, 10, line.get('netWeight'))
+            write(row, col, value, style_row=style_row, detail=True)
+        sheet.write(row, 19, line.get('cartonVolume'))
 
     write(11, 13, f"国家：{next((str(line.get('country') or '') for line in lines if line.get('country')), '')}")
     write(12, 13, str(header.get('consolidator') or ''))
@@ -262,7 +292,8 @@ def _render_template(payload: dict) -> bytes:
         write(19, col, '')
     write(19, 7, '合计')
     for col, key in ((8, 'cartons'), (9, 'grossWeight'), (10, 'netWeight'), (11, 'cbm')):
-        write(19, col, totals.get(key) or 0, style_row=19, style_col=col)
+        value = XlsFormula(f'SUM(L7:L{19 + extra})', totals[key], '0.00') if key == 'cbm' else totals[key]
+        write(19, col, value, style_row=19, style_col=col)
     write(20, 0, f"截数期{_format_date(header.get('cutoff') or '')}")
     write(21, 0, f"制表人:{header.get('fromName') or FROM_NAME}")
     try:
@@ -277,10 +308,13 @@ def _render_template(payload: dict) -> bytes:
 
 
 def render_bulk_xlsx(payload: dict) -> bytes:
-    template = Path(__file__).resolve().parent.parent / 'templates' / 'truck_w15.xls'
-    if template.is_file():
+    payload = {**payload, 'lines': [normalize_shipment_volume(line) for line in payload.get('lines') or []]}
+    if BULK_TEMPLATE.is_file():
         return _render_template(payload)
     return _render_generated(payload)
+
+
+def _render_generated(payload: dict) -> bytes:
     header = payload.get('header') or {}
     lines = payload.get('lines') or []
     totals = compute_totals(lines)
@@ -302,12 +336,14 @@ def render_bulk_xlsx(payload: dict) -> bytes:
         target.alignment = Alignment(vertical='center', wrap_text=True)
 
     put('B1', 'TO:', bold=True, bordered=False)
-    put('C1', (header.get('toNames') or TO_NAMES)[0], bordered=False)
-    put('C2', (header.get('toNames') or TO_NAMES)[1], bordered=False)
+    for index, name in enumerate((header.get('toNames') or TO_NAMES)[:2], start=1):
+        put(f'C{index}', name, bordered=False)
     put('L3', f"车头注明   W {header.get('vehicle') or '218'} 车", bordered=False)
     sheet['A4'] = header.get('sheetDate') or ''
     sheet['A4'].number_format = 'yyyy/m/d'
-    put('E4', f"{header.get('transport') or ''}{header.get('truckType') or '3T'}车出货如下", bordered=False)
+    sheet.merge_cells('E4:O4')
+    put('E4', _dispatch_heading(header), bordered=False)
+    sheet.row_dimensions[4].height = 32
     put('P4', f"成交方式：{header.get('tradeTerm') or 'FOB'}", bordered=False)
     for index, text in enumerate(HEADERS, start=1):
         put(f'{get_column_letter(index)}5', text, bold=True)
@@ -317,15 +353,20 @@ def render_bulk_xlsx(payload: dict) -> bytes:
         values = [seq, line.get('tradingHouse'), line.get('contract'), line.get('filingCode'),
                   line.get('declareCode'), line.get('quantity'), line.get('cartons'), line.get('boards'),
                   line.get('grossWeight'), line.get('netWeight'), line.get('cbm'), line.get('country'),
-                  line.get('grossPerCarton'), line.get('netPerCarton'), line.get('cbmPerCarton'),
+                  line.get('grossPerCarton'), line.get('netPerCarton'), line.get('cartonVolume'),
                   line.get('brand'), line.get('so'), line.get('po'), line.get('shippingNote'), line.get('remark')]
         for index, value in enumerate(values, start=1):
             put(f'{get_column_letter(index)}{row}', value if value is not None else '')
-        row += 1
+        if line.get('cartonVolume') is not None or line.get('cbm') is None:
+            put(f'K{row}', '=' + cbm_formula(f'G{row}', f'O{row}'))
+        sheet[f'K{row}'].number_format = '0.00'
+        row += 2 if line.get('blankAfter') is True else 1
 
     put(f'A{row}', '合计', bold=True)
     for column, key in (('F', 'quantity'), ('G', 'cartons'), ('I', 'grossWeight'), ('J', 'netWeight'), ('K', 'cbm')):
-        put(f'{column}{row}', totals[key], bold=True)
+        value = f'=SUM(K6:K{row - 1})' if key == 'cbm' and row > 6 else totals[key]
+        put(f'{column}{row}', value, bold=True)
+    sheet[f'K{row}'].number_format = '0.00'
     row += 2
     put(f'L{row}', 'FROM:', bordered=False)
     put(f'N{row}', header.get('fromName') or FROM_NAME, bordered=False)

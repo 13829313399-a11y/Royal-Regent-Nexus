@@ -401,27 +401,41 @@ def confirm_batch(db, user: AuthContext, batch_id: str, factory_id: str, item_id
     return {'batch': _batch_dict(batch), 'tasks': [_task_dict(task) for task in tasks]}
 
 
-def schedule_rows(db, user: AuthContext, factory_id: str) -> dict:
+def schedule_rows(
+    db, user: AuthContext, factory_id: str, *, contract_no: str | None = None, product_code: str | None = None,
+) -> dict:
     """工厂排期单按 合同号 × 备案货号 拆行，供页面直接展示两个编号。"""
     authorize(user, factory_id, 'read')
+    pair = None
+    if contract_no is not None or product_code is not None:
+        pair = ((contract_no or '').strip().lower(), (product_code or '').strip().lower())
+        if not all(pair):
+            raise HTTPException(422, '请填写合同号和备案货号')
     tasks = db.scalars(
         select(ShippingTask)
         .where(ShippingTask.factory_id == factory_id, ShippingTask.source == 'schedule')
         .order_by(ShippingTask.planned_ship_date.desc(), ShippingTask.created_at.desc())
     ).all()
-    return {'rows': expand_schedule_rows(tasks), 'tasks': len(tasks)}
+    rows = expand_schedule_rows(tasks, pair)
+    task_count = len({row['task_id'] for row in rows}) if pair else len(tasks)
+    return {'rows': rows, 'tasks': task_count}
 
 
-def expand_schedule_rows(tasks) -> list[dict]:
+def expand_schedule_rows(tasks, pair: tuple[str, str] | None = None) -> list[dict]:
     """One row per item so a 备案货号 with several 合同号 appears as several rows."""
     rows: list[dict] = []
     for task in tasks:
-        items = _loads(task.items_json) or []
-        exportable = [item for item in items if isinstance(item, dict)]
-        if not exportable:
+        items = _loads(task.items_json)
+        exportable = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+        if not exportable and pair is None:
             rows.append(_schedule_row(task, {}))
             continue
         for item in exportable:
+            if pair is not None:
+                contract = str(item.get('contract_no') or '').strip().lower()
+                code = str(item.get('product_code') or '').strip().lower()
+                if (contract, code) != pair:
+                    continue
             rows.append(_schedule_row(task, item))
     return rows
 
@@ -440,10 +454,16 @@ def _schedule_row(task: ShippingTask, item: dict) -> dict:
         'status': task.status,
         'contract_no': str(item.get('contract_no') or ''),
         'product_code': str(item.get('product_code') or ''),
+        'declare_code': str(item.get('declare_code') or item.get('declareCode') or item.get('product_code') or ''),
         'product_name': str(item.get('product_name') or ''),
         'customer_po': str(item.get('customer_po') or ''),
+        'trading_house': str(item.get('trading_house') or item.get('trading_company') or task.customer or ''),
+        'country': str(item.get('country') or item.get('destination_country') or task.destination_country or ''),
+        'brand': str(item.get('brand') or item.get('brand_name') or item.get('brandName') or ''),
         'quantity': item.get('quantity'),
         'cartons': item.get('cartons'),
+        'gross_weight': item.get('gross_weight'),
+        'net_weight': item.get('net_weight'),
         'cbm': item.get('cbm'),
         'order_date': str(item.get('order_date') or ''),
         'inspection_date': str(item.get('inspection_date') or ''),
@@ -451,6 +471,7 @@ def _schedule_row(task: ShippingTask, item: dict) -> dict:
         'sales_order_no': str(item.get('sales_order_no') or task.so_number or ''),
         'packing': item.get('coefficient'),
         'standard': str(item.get('standard') or item.get('country') or task.destination_country or ''),
+        'shipping_note': str(item.get('shipping_note') or item.get('shippingNote') or ''),
         'remark': str(item.get('remark') or ''),
     }
 
