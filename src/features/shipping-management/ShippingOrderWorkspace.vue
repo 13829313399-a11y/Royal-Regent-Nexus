@@ -139,6 +139,8 @@ function scheduleStatusLabel(status: string) {
   return scheduleStatusLabels[status] ?? status
 }
 
+const selectedYear = ref('all')
+const scheduleYears = computed(() => [...new Set(orderSource.value.map((order) => String(order.requestedShipDate || '').slice(0, 4)).filter(Boolean))].sort().reverse())
 const ports = computed(() => [...new Set(orderSource.value.map((order) => order.port))])
 const containerTypes = computed(() => [...new Set(orderSource.value.map((order) => order.containerType))])
 const statuses = computed(() => Object.keys(shippingOrderStatusMeta) as ShippingOrderStatus[])
@@ -156,6 +158,7 @@ const filteredOrders = computed(() => {
         )
         if (!matched) return false
       }
+      if (selectedYear.value !== 'all' && String(order.requestedShipDate || '').slice(0, 4) !== selectedYear.value) return false
       if (filters.port && order.port !== filters.port) return false
       if (filters.containerType && order.containerType !== filters.containerType) return false
       if (filters.status && order.status !== filters.status) return false
@@ -379,6 +382,10 @@ function statusTone(order: ShippingOrder) {
               class="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-[13px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15"
             >
           </label>
+          <select v-model="selectedYear" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-700">
+            <option value="all">全部年份</option>
+            <option v-for="year in scheduleYears" :key="year" :value="year">{{ year }}年</option>
+          </select>
           <select v-model="filters.port" aria-label="筛选港口" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-800 outline-none transition focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15">
             <option value="">全部港口</option>
             <option v-for="port in ports" :key="port" :value="port">{{ port }}</option>

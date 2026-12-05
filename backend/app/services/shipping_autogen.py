@@ -2,16 +2,18 @@
 import json
 from datetime import datetime
 from pathlib import Path
+from unicodedata import normalize
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import literal, select
 
-from app.models.shipping_mail import ShippingGeneratedDoc, ShippingMailItem, ShippingTask
+from app.models.shipping_mail import ShippingGeneratedDoc, ShippingLoadingSheet, ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext
 from app.services.shipping_mail_service import task_fields
 from app.services import shipping_bulk_truck, shipping_loading, shipping_supplement, shipping_truck, shipping_zuru
 from app.services import shipping_exports
+from app.services.shipping_w217 import MODULE as W217_MODULE
 
 
 def _enrich_payload(db, row: ShippingGeneratedDoc, payload: dict) -> dict:
@@ -19,6 +21,8 @@ def _enrich_payload(db, row: ShippingGeneratedDoc, payload: dict) -> dict:
     header = dict(payload.get('header') or {})
     task = db.get(ShippingTask, row.task_id) if row.task_id else None
     if task is not None:
+        if row.module in ('so_dk', 'so_zuru') and task.factory_id == row.factory_id and not header.get('plannedShipDate'):
+            header['plannedShipDate'] = task.planned_ship_date
         try:
             fields = task_fields(db, task)
         except Exception:  # noqa: BLE001 - enrichment is best effort
@@ -208,10 +212,57 @@ def _email_name(db, task_id: str) -> str:
     return str(item.subject or item.filename or '').strip()
 
 
+def list_saved_brands(db, user: AuthContext, factory_id: str) -> list[str]:
+    from app.services.shipping_mail_service import authorize
+
+    authorize(user, factory_id, 'read')
+    if factory_id != 'huaxing':
+        return []
+
+    loading_headers = select(
+        ShippingLoadingSheet.header_json, ShippingLoadingSheet.created_at, ShippingLoadingSheet.id,
+        literal(False).label('is_truck'),
+    ).where(ShippingLoadingSheet.factory_id == factory_id)
+    generated_headers = select(
+        ShippingGeneratedDoc.header_json, ShippingGeneratedDoc.created_at, ShippingGeneratedDoc.id,
+        literal(True).label('is_truck'),
+    ).where(ShippingGeneratedDoc.factory_id == factory_id, ShippingGeneratedDoc.module.in_(('truck_export', W217_MODULE)))
+    saved = loading_headers.union_all(generated_headers).subquery()
+    query = select(saved.c.header_json, saved.c.is_truck).order_by(saved.c.created_at.desc(), saved.c.id.desc())
+
+    brands: dict[str, str] = {}
+    for raw_header, is_truck in db.execute(query).yield_per(200):
+        try:
+            header = json.loads(raw_header)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(header, dict):
+            continue
+        fields = ('brandName', 'brandNote', 'brand') if is_truck else ('brandNote', 'brandName', 'brand')
+        for field in fields:
+            value = header.get(field)
+            if isinstance(value, str) and (name := ' '.join(value.split())):
+                key = ' '.join(normalize('NFKC', name).split()).casefold()
+                brands.setdefault(key, name)
+                break
+    return list(brands.values())
+
+
+def _generated_docs(factory_id: str):
+    return select(ShippingGeneratedDoc).where(
+        ShippingGeneratedDoc.factory_id == factory_id,
+        ShippingGeneratedDoc.module != W217_MODULE,
+    )
+
+
+def _generated_doc(db, factory_id: str, doc_id: str):
+    return db.scalar(_generated_docs(factory_id).where(ShippingGeneratedDoc.id == doc_id))
+
+
 def list_docs(db, user: AuthContext, factory_id: str, module_prefix: str = '') -> list[dict]:
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'read')
-    query = select(ShippingGeneratedDoc).where(ShippingGeneratedDoc.factory_id == factory_id)
+    query = _generated_docs(factory_id)
     if module_prefix == 'so':
         query = query.where(ShippingGeneratedDoc.module.in_(('so_dk', 'so_zuru')))
     elif module_prefix == 'truck':
@@ -219,6 +270,8 @@ def list_docs(db, user: AuthContext, factory_id: str, module_prefix: str = '') -
     elif module_prefix:
         query = query.where(ShippingGeneratedDoc.module == module_prefix)
     rows = db.scalars(query.order_by(ShippingGeneratedDoc.created_at.desc()).limit(100)).all()
+    if not rows:
+        return []
     index = shipping_loading.build_filing_code_index(db, factory_id)
     result = []
     for row in rows:
@@ -249,8 +302,8 @@ def list_docs(db, user: AuthContext, factory_id: str, module_prefix: str = '') -
 def get_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'read')
-    row = db.get(ShippingGeneratedDoc, doc_id)
-    if row is None or row.factory_id != factory_id:
+    row = _generated_doc(db, factory_id, doc_id)
+    if row is None:
         raise HTTPException(404, '生成文件不存在')
     payload = _enrich_payload(db, row, {
         'header': json.loads(row.header_json or '{}'),
@@ -272,8 +325,8 @@ def get_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
 def update_doc(db, user: AuthContext, factory_id: str, doc_id: str, header: dict, lines: list[dict]) -> dict:
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'write')
-    row = db.get(ShippingGeneratedDoc, doc_id)
-    if row is None or row.factory_id != factory_id:
+    row = _generated_doc(db, factory_id, doc_id)
+    if row is None:
         raise HTTPException(404, '生成文件不存在')
     row.header_json = json.dumps(header or {}, ensure_ascii=False)
     row.lines_json = json.dumps(lines or [], ensure_ascii=False)
@@ -290,9 +343,7 @@ def download_with_path(
 ) -> tuple[str, bytes, str]:
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'read')
-    doc = db.scalar(select(ShippingGeneratedDoc).where(
-        ShippingGeneratedDoc.id == doc_id, ShippingGeneratedDoc.factory_id == factory_id,
-    ))
+    doc = _generated_doc(db, factory_id, doc_id)
     if doc is None:
         from fastapi import HTTPException
         raise HTTPException(404, '文件不存在')
@@ -329,26 +380,44 @@ def download(db, user: AuthContext, factory_id: str, doc_id: str, *, archive: bo
     return filename, content
 
 
+def _truck_heading(sheets: list[dict]) -> str:
+    cells = sheets[0].get('cells', []) if sheets else []
+    if len(cells) > 3 and len(cells[3]) > 4:
+        return str(cells[3][4].get('v') or '')
+    return ''
+
+
+def _archive_has_truck_heading(target: Path, heading: str) -> bool:
+    from app.services.file_open import workbook_preview
+
+    try:
+        sheets = workbook_preview(target.name, target.read_bytes(), max_rows=4, max_cols=5)
+        return _truck_heading(sheets) == heading
+    except Exception:  # noqa: BLE001 - an unreadable archive should not block opening the generated copy
+        return False
+
+
 def open_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
     from app.services import file_open, shipping_exports
     filename, content, _ = download_with_path(db, user, factory_id, doc_id, archive=False)
-    folder = shipping_exports.EXPORT_ROOT / shipping_exports.FOLDERS.get(
-        db.scalar(select(ShippingGeneratedDoc).where(ShippingGeneratedDoc.id == doc_id)).module,
-        '',
-    )
+    doc = _generated_doc(db, factory_id, doc_id)
+    module = doc.module
+    sheets = file_open.workbook_preview(filename, content)
+    folder = shipping_exports.EXPORT_ROOT / shipping_exports.FOLDERS.get(module, '')
     target = shipping_exports.build_so_target(folder, filename)
     if not target.exists():
         safe = shipping_exports._safe_name(filename)
         target = next((item for item in folder.glob(f'*年*月/{safe}') if item.exists()), target)
     if target.exists():
-        path = file_open.open_path(str(target))
+        heading = _truck_heading(sheets) if module in {'truck_bulk', 'truck_export'} else ''
+        if heading and not _archive_has_truck_heading(target, heading):
+            path = file_open.open_bytes(filename, content)
+        else:
+            path = file_open.open_path(str(target))
     else:
-        saved = shipping_exports.save_import_file(
-            db.scalar(select(ShippingGeneratedDoc).where(ShippingGeneratedDoc.id == doc_id)).module,
-            filename, content,
-        )
+        saved = shipping_exports.save_import_file(module, filename, content)
         path = file_open.open_path(saved) if saved and Path(saved).exists() else file_open.open_bytes(filename, content)
-    return {'opened': True, 'path': path, 'filename': filename, 'sheets': file_open.workbook_preview(filename, content)}
+    return {'opened': True, 'path': path, 'filename': filename, 'sheets': sheets}
 
 
 def preview_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
@@ -361,9 +430,7 @@ def update_doc_header(db, user: AuthContext, factory_id: str, doc_id: str, paylo
     from fastapi import HTTPException
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'write')
-    doc = db.scalar(select(ShippingGeneratedDoc).where(
-        ShippingGeneratedDoc.id == doc_id, ShippingGeneratedDoc.factory_id == factory_id,
-    ))
+    doc = _generated_doc(db, factory_id, doc_id)
     if doc is None:
         raise HTTPException(404, '文件不存在')
     header = json.loads(doc.header_json or '{}')
@@ -394,9 +461,7 @@ def update_doc_header(db, user: AuthContext, factory_id: str, doc_id: str, paylo
 def delete_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'write')
-    doc = db.scalar(select(ShippingGeneratedDoc).where(
-        ShippingGeneratedDoc.id == doc_id, ShippingGeneratedDoc.factory_id == factory_id,
-    ))
+    doc = _generated_doc(db, factory_id, doc_id)
     if doc is None:
         from fastapi import HTTPException
         raise HTTPException(404, '文件不存在')
