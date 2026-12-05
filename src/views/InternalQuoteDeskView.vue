@@ -13,6 +13,7 @@ import { clearQuoteNavigationGuards, registerQuoteNavigationGuard } from '@/feat
 import { quoteDepartments } from '@/features/internal-quote/assistantContext'
 import QuoteRecordReadOnly from '@/features/internal-quote/QuoteRecordReadOnly.vue'
 import ModuleFeedbackHub from '@/features/module-feedback/ModuleFeedbackHub.vue'
+import InternalQuoteTemplateDownloads from '@/components/InternalQuoteTemplateDownloads.vue'
 
 const appStore = useAppStore()
 const route = useRoute()
@@ -145,6 +146,8 @@ watch(() => route.fullPath, async () => {
         <div class="quote-guide-actions">
           <button type="button" @click="reportProblem"><MessageSquarePlus aria-hidden="true" />反馈问题</button>
           <button type="button" :aria-pressed="showFeedback" @click="showFeedback = !showFeedback"><MessagesSquare aria-hidden="true" />{{ showFeedback ? '返回报价' : '反馈与答复' }}<b v-if="feedbackUnread">{{ feedbackUnread > 99 ? '99+' : feedbackUnread }}</b></button>
+          <InternalQuoteTemplateDownloads v-if="allowed && !resetting" :key="`${actorKey}:${factory}`" :factory-id="factory"
+            :factory-name="factoryContexts.find(item => item.id === factory)?.shortName ?? factory" />
           <button ref="usageGuideTrigger" type="button" aria-label="打开内部报价使用教程" @click="openUsageGuide"><BookOpen aria-hidden="true" />使用教程</button>
         </div>
       </div>

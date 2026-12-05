@@ -1,11 +1,13 @@
 import hashlib
 import importlib
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -554,3 +556,113 @@ def test_review_write_gate_and_retry_cannot_reopen_a_newer_window(monkeypatch):
         response = browser.post(f"/api/system/password-reset-requests/{rid}/reissue", json=body)
         assert response.status_code == 200, response.text
         assert response.json()["request"]["issue_count"] == 2
+
+
+@pytest.mark.parametrize("typed_username", [None, "CREW-B"])
+def test_manual_account_selection_preserves_submission_and_only_returns_username_on_completion(monkeypatch, typed_username):
+    with make_client(monkeypatch) as employee:
+        alice = create_user("crew-a", factory_id="huaxing")
+        bob = create_user("crew-b", factory_id="huadeng")
+        dbm, models = importlib.import_module("app.db"), importlib.import_module("app.models.auth")
+        with dbm.SessionLocal() as db:
+            for uid in (alice, bob):
+                db.get(models.AuthUser, uid).display_name = "同名员工"
+            db.commit()
+        form = {"display_name": "同名员工", "contact": "员工留的联系方式"}
+        if typed_username is not None:
+            form["username"] = typed_username
+        sent = employee.post("/api/auth/password-reset-requests", json=form)
+        assert sent.status_code == 200
+        assert set(sent.json()) == {"status", "message", "request_id"}
+        rid = sent.json()["request_id"]
+        url = f"/api/system/password-reset-requests/{rid}"
+        with TestClient(importlib.import_module("app.main").app) as admin:
+            assert login(admin, "admin", ADMIN_TEST_PASSWORD).status_code == 200
+            for detail_url in (url, f"/api/iam/workspace/password-resets/{rid}"):
+                detail = admin.get(detail_url).json()
+                assert detail["can_select_target"] and "approve" in detail["available_actions"]
+                assert detail["username"] == (typed_username or "") and detail["matched_user"] is None
+            options = admin.get(url + "/candidates", params={"q": "同名员工"})
+            assert options.status_code == 200
+            assert {(r["id"], r["factory_id"]) for r in options.json()} == {(alice, "huaxing"), (bob, "huadeng")}
+            assert admin.get(url + "/candidates", params={"q": "%"}).json() == []
+            body = {"identity_verified": True, "review_comment": "当面核对申请编号", "target_user_id": bob, "expected_issue_count": 0}
+            result = admin.post(url + "/approve", json=body)
+            assert result.status_code == 200, result.text
+            row = result.json()["request"]
+            assert row["username"] == (typed_username or "") and row["matched_user"]["id"] == bob
+            assert row["match_checks"]["username"] is False and not row["can_select_target"]
+            notification = next(n for n in admin.get("/api/system/notifications").json()
+                                if n["payload"].get("password_reset_request_id") == rid)
+            assert notification["status"] == "handled"
+            assert notification["payload"] == {"password_reset_request_id": rid, "matched_user_id": bob}
+            assert admin.post(url + "/approve", json={**body, "target_user_id": alice}).status_code == 409
+            assert admin.get(url + "/candidates", params={"q": "同名员工"}).status_code == 409
+            password = {"new_password": NEW_PASSWORD, "confirm_password": NEW_PASSWORD}
+            assert admin.post("/api/auth/password-reset-claim/complete", json=password).status_code == 400
+            assert "username" not in employee.get("/api/auth/password-reset-claim").json()
+            result = employee.post("/api/auth/password-reset-claim/complete", json=password)
+            assert result.status_code == 200 and result.json()["username"] == "crew-b"
+            assert login(employee, "crew-b", NEW_PASSWORD).status_code == 200
+            with dbm.SessionLocal() as db:
+                audit = db.scalar(select(models.AuthAuditLog).where(models.AuthAuditLog.action == "password_reset_target_selected"))
+                detail = json.loads(audit.detail)
+                assert (detail["original_user_id"], detail["target_user_id"], detail["submitted_username"]) == (None, bob, typed_username or "")
+                assert detail["reviewer_user_id"] == "user-admin" and detail["review_comment"] == body["review_comment"]
+
+
+def test_account_correction_is_explicit_superadmin_only_and_locked_on_reissue(monkeypatch):
+    with make_client(monkeypatch) as employee:
+        old = create_user("wrong-account")
+        target = create_user("right-account", factory_id="huadeng")
+        create_user("local-reviewer", role_id="factory_permission_admin")
+        create_user("target-reviewer", factory_id="huadeng", role_id="factory_permission_admin")
+        rid = submit_reset(employee, "wrong-account").json()["request_id"]
+        url = f"/api/system/password-reset-requests/{rid}"
+        body = {"identity_verified": True, "review_comment": "与登记资料核对", "target_user_id": target}
+        app = importlib.import_module("app.main").app
+        dbm, models = importlib.import_module("app.db"), importlib.import_module("app.models.auth")
+        with TestClient(app) as manager, TestClient(app) as admin:
+            assert login(manager, "local-reviewer", EMPLOYEE_PASSWORD).status_code == 200
+            assert manager.get(url).json()["can_select_target"] is False
+            notification = next(n for n in manager.get("/api/system/notifications").json()
+                                if n["payload"].get("password_reset_request_id") == rid)
+            assert notification["payload"]["matched_user_id"] == old
+            assert manager.get(url + "/candidates", params={"q": "right"}).status_code == 403
+            assert manager.post(url + "/approve", json={**body, "confirm_target_change": True}).status_code == 403
+            assert login(admin, "admin", ADMIN_TEST_PASSWORD).status_code == 200
+            assert admin.post(url + "/approve", json=body).status_code == 400
+            body["confirm_target_change"] = True
+            config = importlib.import_module("app.core.config").settings
+            monkeypatch.setattr(config, "authz_writes_enabled", False)
+            assert not admin.get(url).json()["available_actions"]
+            assert admin.get(url + "/candidates", params={"q": "right"}).status_code == 403
+            assert admin.post(url + "/approve", json=body).status_code == 403
+            monkeypatch.setattr(config, "authz_writes_enabled", True)
+            with dbm.SessionLocal() as db:
+                assert db.get(models.AuthPasswordResetRequest, rid).user_id == old
+                db.get(models.AuthUser, target).status = "suspended"
+                db.commit()
+            assert admin.get(url + "/candidates", params={"q": "right"}).json() == []
+            assert admin.post(url + "/approve", json=body).status_code == 409
+            with dbm.SessionLocal() as db:
+                db.get(models.AuthUser, target).status = "active"
+                db.commit()
+            result = admin.post(url + "/approve", json=body)
+            assert result.status_code == 200
+            assert result.json()["request"]["username"] == "wrong-account"
+            assert result.json()["request"]["matched_user"]["username"] == "right-account"
+            notification = next(n for n in admin.get("/api/system/notifications").json()
+                                if n["payload"].get("password_reset_request_id") == rid)
+            assert notification["status"] == "handled"
+            assert notification["payload"] == {"password_reset_request_id": rid, "matched_user_id": target}
+            for reviewer in ("local-reviewer", "target-reviewer"):
+                assert login(manager, reviewer, EMPLOYEE_PASSWORD).status_code == 200
+                assert manager.get(url).status_code == 403
+                assert all(n["id"] != notification["id"] for n in manager.get("/api/system/notifications").json())
+            with dbm.SessionLocal() as db:
+                db.get(models.AuthPasswordResetRequest, rid).expires_at = "2000-01-01 00:00:00"
+                db.commit()
+            assert admin.post(url + "/reissue", json={**body, "target_user_id": old}).status_code == 409
+            result = admin.post(url + "/reissue", json={"identity_verified": True, "review_comment": "核对原申请后重开"})
+            assert result.status_code == 200 and result.json()["request"]["user_id"] == target

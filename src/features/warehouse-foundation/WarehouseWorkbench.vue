@@ -9,6 +9,7 @@ const props = defineProps<{
   title: string
   description: string
   factoryLabel: string
+  guideHelpId?: string
   home: RouteLocationRaw
   activePath: string
   sections: { title: string; path: string; to: RouteLocationRaw; icon: Component }[]
@@ -40,7 +41,7 @@ onBeforeUnmount(() => window.removeEventListener('resize', revealActiveSection))
         <slot name="search" />
         <div class="warehouse-header-tools">
           <span class="warehouse-factory"><Building2 :size="15" />{{ factoryLabel }}</span>
-          <button class="warehouse-guide-trigger" type="button" aria-label="打开仓库使用说明" title="使用说明" @click="$emit('guide')"><BookOpen :size="16" /><span>使用说明</span></button>
+          <button class="warehouse-guide-trigger" :data-yl-help="guideHelpId" type="button" aria-label="打开仓库使用说明" title="使用说明" @click="$emit('guide')"><BookOpen :size="16" /><span>使用说明</span></button>
           <AccountMenu compact />
         </div>
       </div>

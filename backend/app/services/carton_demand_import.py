@@ -129,7 +129,7 @@ def confirm(db, user, payload, original, filename, *, refresh_actor):
     authorize(db, user, payload.factory_id)
     digest, saved = special.replay(db, user, payload, "DEMAND_IMPORT")
     if saved:
-        for row in saved["orders"]: special.access(db, user, payload.factory_id, row["id"])
+        for row in saved["orders"]: core.authorize_import_result(db, user, payload.factory_id, row["id"])
         return saved
     source_groups = {}
     for row in original["rows"]:
@@ -153,10 +153,10 @@ def confirm(db, user, payload, original, filename, *, refresh_actor):
             key = "DI-" + hashlib.sha256(f"{payload.request_id}:{group}".encode()).hexdigest()
             body = Create(factory_id=payload.factory_id, request_id=key, kind=item["kind"],
                 required_date=item["required_date"], purpose="\n".join(item["notes"]), lines=item["lines"])
-            created = special.create(db, user, body, commit=False)
-            orders.append({"group": group, "id": created["id"], "number": created["request_no"], "kind": created["kind"], "source_rows": item["source_rows"]})
+            created = core.create_imported_demand(db, user, body)
+            orders.append({"group": group, "id": created.id, "number": created.order_no, "kind": created.order_kind, "source_rows": item["source_rows"]})
             for n in item["source_rows"]:
-                event = core._audit(db, user, payload.factory_id, "DEMAND_IMPORTED", "carton_special_request", created["id"],
+                event = core._audit(db, user, payload.factory_id, "DEMAND_IMPORTED", "carton_order", created.id,
                     {"batch_id": payload.request_id, "filename": filename, "sha256": payload.fingerprint,
                      "sheet": "新建需求", "source_row": n,
                      "original": next(row for row in original["rows"] if row["source_row"] == n),

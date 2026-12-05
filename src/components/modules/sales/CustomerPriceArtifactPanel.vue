@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isEduCustomer } from '@/lib/customerPriceConverters/edu'
 import { isYinhuiCustomer } from '@/lib/customerPriceConverters/yinhui'
 import {
   CheckCircle2,
@@ -106,7 +107,7 @@ function normalizeCustomerName(value: string) {
 
 function matchConfiguredCustomer(artifact: CustomerPriceInternalQuoteArtifact) {
   const target = normalizeCustomerName(artifact.customer)
-  return props.customers.find((customer) => normalizeCustomerName(customer.name) === target || (customer.id === 'yinhui' && isYinhuiCustomer(artifact.customer)) || (customer.id === 'dicky' && ['dickie', 'dicky'].includes(target)))
+  return props.customers.find((customer) => normalizeCustomerName(customer.name) === target || (customer.id === 'edu' && isEduCustomer(artifact.customer)) || (customer.id === 'yinhui' && isYinhuiCustomer(artifact.customer)) || (customer.id === 'dicky' && ['dickie', 'dicky'].includes(target)))
 }
 
 async function loadArtifacts() {
@@ -123,10 +124,11 @@ async function loadArtifacts() {
   loading.value = true
   errorMessage.value = ''
   try {
+    const eduFilter = requestedFactoryId === 'huaxing' && customerFilter.value === 'EDU'
     const nextArtifacts = await customerPriceArtifactApi.list({
       factoryId: requestedFactoryId,
       status: statusFilter.value,
-      customer: customerFilter.value,
+      customer: eduFilter ? '' : customerFilter.value,
       keyword: keyword.value.trim(),
     })
 
@@ -135,7 +137,7 @@ async function loadArtifacts() {
       || !isCurrentFactory(requestedFactoryId, requestedFactoryGeneration)
     ) return
 
-    artifacts.value = nextArtifacts.filter((artifact) => artifact.factory_id === requestedFactoryId)
+    artifacts.value = nextArtifacts.filter((artifact) => artifact.factory_id === requestedFactoryId && (!eduFilter || isEduCustomer(artifact.customer)))
   } catch (error) {
     if (
       requestId !== artifactRequestSequence

@@ -61,52 +61,62 @@ def authorize(db, user, factory, identifier):
 
 def eligible(db, row):
     return row.kind in {"SAMPLE", "WORKSHOP_MISC"} and row.origin in {"INTERNAL", ORIGIN} \
-        and row.status in {"PARTIALLY_RECEIVED", "COMPLETED"} and not db.scalar(select(SpecialVersion.id).where(
+        and row.status in {"PARTIALLY_RECEIVED", "COMPLETED"} and special.can_continue(db, row, return_stock=True) and not db.scalar(select(SpecialVersion.id).where(
             SpecialVersion.request_id == row.id, SpecialVersion.action == "DELETED").limit(1))
 
 
-def undo_blockers(db, row, data):
+def undo_blockers(db, row, data, *, inputs=None):
     if not data:
         return ["原补单的不可变库存来源记录缺失，请核实"]
     result = []
     if row.status == "CANCELLED": result.append("补单已撤销")
-    if db.scalar(select(SpecialShipment.id).where(SpecialShipment.request_id == row.id).limit(1)):
+    has_shipment = row.id in inputs["shipped"] if inputs is not None else db.scalar(select(SpecialShipment.id)
+        .where(SpecialShipment.request_id == row.id).limit(1))
+    if has_shipment:
         result.append("补单已有送货历史，须沿原送货及收料流程核实，不可撤销原出库")
-    if any(db.scalar(select(CartonInventoryMovement.id).where(
-            CartonInventoryMovement.reversal_of_movement_id == part["debit_movement_id"])) for part in data["allocations"]):
+    debit_ids = [part["debit_movement_id"] for part in data["allocations"]]
+    reversed_debit = any(identifier in inputs["reversed"] for identifier in debit_ids) if inputs is not None else any(
+        db.scalar(select(CartonInventoryMovement.id).where(CartonInventoryMovement.reversal_of_movement_id == identifier))
+        for identifier in debit_ids)
+    if reversed_debit:
         result.append("原补单出库已存在冲销记录")
     from app.services.carton_supplier_evidence_guard import ensure_evidence_open
+    observed_at = inputs["observed_at"] if inputs is not None else special.core.now_text()
     try:
-        ensure_evidence_open(db, row.factory_id, row.supplier_id, row.created_at[:10], special.core.now_text()[:10])
+        ensure_evidence_open(db, row.factory_id, row.supplier_id, row.created_at[:10], observed_at[:10],
+            blocked_periods=inputs["blocked_periods"][row.supplier_id] if inputs is not None else None)
     except HTTPException as error:
         result.append(str(error.detail))
     from app.services.carton_ledger_time import ledger_time
-    for part in data["allocations"]:
-        movement = db.get(CartonInventoryMovement, part["debit_movement_id"])
+    for identifier in debit_ids:
+        movement = inputs["movements"].get(identifier) if inputs is not None else db.get(CartonInventoryMovement, identifier)
         if not movement:
             result.append("补单原出库记录缺失")
             continue
-        period = min(ledger_time(at).strftime("%Y-%m") for at in (movement.occurred_at, special.core.now_text()))
-        if db.scalar(select(CartonClosing.id).where(CartonClosing.factory_id == row.factory_id,
-                CartonClosing.customer_code == movement.customer_code, CartonClosing.period >= period,
-                CartonClosing.status == "LOCKED").limit(1)):
+        period = min(ledger_time(at).strftime("%Y-%m") for at in (movement.occurred_at, observed_at))
+        locked = inputs["latest_closing"].get(movement.customer_code, "") >= period if inputs is not None else db.scalar(
+            select(CartonClosing.id).where(CartonClosing.factory_id == row.factory_id, CartonClosing.customer_code == movement.customer_code,
+                CartonClosing.period >= period, CartonClosing.status == "LOCKED").limit(1))
+        if locked:
             result.append("原补单出库或当前库存月份已锁账，请先由主管解锁重核")
     return result
 
 
-def replacement_out(db, row, *, user=None, external=False):
-    data = replacement(db, row)
+def replacement_out(db, row, *, user=None, external=False, inputs=None):
+    data = inputs["actions"].get(row.id) if inputs is not None else replacement(db, row)
     if not data:
         return None
-    blockers = undo_blockers(db, row, data)
+    blockers = [*undo_blockers(db, row, data, inputs=inputs), "历史单据只可追溯"]
     return {"parent_request_id": data["parent_request_id"], "parent_request_no": data["parent_request_no"],
-        "responsibility": data["responsibility"], "can_undo": not external and user is not None and not blockers
-        and all(special.allowed(user, row.factory_id, key) for key in ("order_write", "inventory_write")), "blockers": blockers}
+        "responsibility": data["responsibility"], "can_undo": False, "blockers": blockers}
 
 
 def preview(db, user, factory, identifier):
     row = authorize(db, user, factory, identifier)
     result = _preview(db, row)
+    result["can_replenish"] = False
+    if not special.can_continue(db, row, return_stock=True):
+        result["blockers"].append("此历史单据已完结或取消，只可追溯")
     result["replacement"] = replacement_out(db, row, user=user)
     return result
 
@@ -216,6 +226,9 @@ def submit(db, user, identifier, payload, *, refresh_actor):
         row = authorize(db, user, payload.factory_id, identifier)
         digest, saved = special.replay(db, user, payload, "STOCK_ACTION", identifier)
         if saved: return saved
+        if payload.action != "RETURN":
+            raise HTTPException(409, "旧在办单只可按原收料退货；新增需求请从当前订单台账办理")
+        special.require_continuation(db, row, return_stock=True)
         special.require_revision(row, payload)
         view = _preview(db, row)
         if view["source_fingerprint"] != payload.source_fingerprint:
@@ -234,16 +247,6 @@ def submit(db, user, identifier, payload, *, refresh_actor):
             if receipt_totals[item.receipt_line_id] > receipt_line.effective_quantity:
                 raise HTTPException(409, "本次退补数量超过原收料有效数量")
             chosen.append((item, option))
-        child = None
-        if payload.action == "REPLENISH":
-            child = SpecialRequest(id=special.uid("CSR-"), factory_id=row.factory_id, supplier_id=row.supplier_id,
-                request_no="SP-B-" + special.uid("")[:16].upper(), kind=row.kind, title=row.title,
-                requester_name=row.requester_name, workshop_id=row.workshop_id, customer_code=row.customer_code,
-                customer_name=row.customer_name, purpose=f"原单 {row.request_no} 补单：{payload.reason}",
-                required_date=payload.required_date.isoformat(), status="SENT", revision=1, current_version_id="", quote_version_id="",
-                pricing_kind="FREE" if payload.responsibility == "SUPPLIER" else "PENDING_QUOTE", promised_date="",
-                created_by=user.id, created_at=special.core.now_text(), updated_at=special.core.now_text(), origin=ORIGIN)
-            db.add(child); db.flush()
         from app.services import carton_supplier_settlement as settlement
         from app.services.carton_supplier_evidence_guard import ensure_evidence_open
         timestamp = special.core.now_text()
@@ -252,27 +255,18 @@ def submit(db, user, identifier, payload, *, refresh_actor):
         for index, (item, option) in enumerate(chosen, 1):
             original = db.get(CartonInventoryMovement, item.movement_id)
             special.core._ensure_period_open(db, row.factory_id, original.customer_code, timestamp)
-            source = db.scalar(select(SpecialShipmentLine).join(SpecialReceiptLink,
-                SpecialReceiptLink.shipment_line_id == SpecialShipmentLine.id).where(SpecialReceiptLink.receipt_line_id == item.receipt_line_id))
-            frozen = json.loads(source.snapshot_json)
-            child_line = None
-            if child:
-                child_line = SpecialLine(id=special.uid("CSL-"), factory_id=row.factory_id, request_id=child.id, line_no=index,
-                    **{key: frozen[key] for key in IDENTITY}, quantity=item.quantity, unit_price=D(0), mark_mode="PENDING")
-                db.add(child_line); db.flush()
             movement = CartonInventoryMovement(**{key: getattr(original, key) for key in (
                 "factory_id", "order_line_id", "customer_code", "customer_name", "contract_no", "item_no", "packaging_type", "paper_quality", "specification", "unit", "currency")},
                 id=special.uid("CIM-"), movement_type="OUTBOUND", quantity=-item.quantity, unit_price=D(0), location=option["location_label"],
-                document_no=child.request_no if child else "RET-" + row.request_no,
-                source_type="SPECIAL_REPLENISHMENT" if child else "SPECIAL_RETURN", source_id=child.id if child else row.id,
-                source_line_id=child_line.id if child_line else item.receipt_line_id, reversal_of_movement_id=None,
-                reason=payload.reason, issue_kind="OTHER" if child else "RETURN", workshop_id="", workshop_name="",
+                document_no="RET-" + row.request_no,
+                source_type="SPECIAL_RETURN", source_id=row.id,
+                source_line_id=item.receipt_line_id, reversal_of_movement_id=None,
+                reason=payload.reason, issue_kind="RETURN", workshop_id="", workshop_name="",
                 actor_user_id=user.id, actor_name=user.display_name, occurred_at=timestamp)
-            if not child:
-                movement.source_line_id = movement.id  # Every partial/bin allocation is a distinct immutable debit.
+            movement.source_line_id = movement.id  # Every partial/bin allocation is a distinct immutable debit.
             movement.unit_price = special.core._issue_cost_price(db, movement)
             part = {**item.model_dump(mode="json"), "debit_movement_id": movement.id,
-                "supplier_id": row.supplier_id, "child_line_id": child_line.id if child_line else None}
+                "supplier_id": row.supplier_id, "child_line_id": None}
             # Exact supplier evidence exists before the generic return collaboration resolver.
             special.core._audit(db, user, row.factory_id, "SPECIAL_STOCK_SOURCE_LINKED", "carton_inventory_movement", movement.id, part)
             db.flush()
@@ -280,22 +274,18 @@ def submit(db, user, identifier, payload, *, refresh_actor):
             positions.post(db, movement, location_id=item.location_id)
             special.core._audit(db, user, row.factory_id, "INVENTORY_MOVEMENT_CREATED", "carton_inventory_movement", movement.id,
                 {"quantity": str(movement.quantity), "movement_type": "OUTBOUND"})
-            if not child:
-                from app.services import carton_return_dates
-                day = carton_return_dates.require_date(payload.return_date.isoformat())
-                carton_return_dates.record(db, user, movement, day, reason=payload.reason)
-                from app.services.carton_return_collaboration import open_return
-                open_return(db, user, movement)
+            from app.services import carton_return_dates
+            day = carton_return_dates.require_date(payload.return_date.isoformat())
+            carton_return_dates.record(db, user, movement, day, reason=payload.reason)
+            from app.services.carton_return_collaboration import open_return
+            open_return(db, user, movement)
             db.flush()
             allocations.append(part); movement_ids.append(movement.id)
-        if child:
-            special.version(db, user, child, "SEND", execution=True, reason=payload.reason)
-            special.notify(db, child, "SENT", audience="SUPPLIER")
-        special.version(db, user, row, "STOCK_REPLENISHED" if child else "STOCK_RETURNED", reason=payload.reason)
+        # The stock movement and request audit retain the original receipt without editing the order.
         response = {"action": payload.action, "movement_ids": movement_ids, "source_request": summary(row),
-            "replenishment_request": summary(child) if child else None}
+            "replenishment_request": None}
         return _save(db, user, payload, row, digest, response, parent_request_id=row.id, parent_request_no=row.request_no,
-            child_request_id=child.id if child else None, responsibility=payload.responsibility,
+            child_request_id=None, responsibility=None,
             action=payload.action, allocations=allocations)
     except Exception:
         db.rollback()
@@ -307,7 +297,7 @@ def undo(db, user, identifier, payload, *, refresh_actor):
         special.locked_actor(db, user, payload.factory_id)
         user = refresh_actor()
         row = authorize(db, user, payload.factory_id, identifier)
-        digest, saved = special.replay(db, user, payload, "STOCK_UNDO", identifier)
+        digest, saved = special.archived_replay(db, user, payload, "STOCK_UNDO", identifier)
         if saved: return saved
         special.require_revision(row, payload)
         data = replacement(db, row)

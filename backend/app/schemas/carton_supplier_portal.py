@@ -162,7 +162,7 @@ class RushAcknowledge(Payload):
 class ShipmentStatusChange(Payload):
     request_id: str = Field(min_length=8, max_length=128)
     expected_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
 
 class DeliveryRowSelection(BaseModel):
@@ -180,8 +180,6 @@ class DeliveryRowSelection(BaseModel):
     def typed_source(self):
         if (self.source_kind == 'SPECIAL') != bool(self.special_request_id):
             raise ValueError('样板或杂单须保留原需求身份，正单不能携带特殊需求身份')
-        if self.free_confirmed and self.source_kind != 'SPECIAL':
-            raise ValueError('此确认仅用于原表中的样板或杂单免费纸品')
         return self
 
 
@@ -190,13 +188,13 @@ class ShipmentReceiptLink(Payload):
     expected_revision: int = Field(ge=1)
     receipt_id: str = Field(min_length=1, max_length=96)
     expected_receipt_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
 
 class SampleReceiptLink(Payload):
     order_line_id: str = Field(min_length=1, max_length=96)
     expected_order_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
 
 class ShipmentLineLink(Payload):
@@ -204,7 +202,7 @@ class ShipmentLineLink(Payload):
     customer_code: str = Field(min_length=1, max_length=64)
     expected_revision: int = Field(ge=1)
     expected_order_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
 
 class SupplierMarkAssetOrderOut(BaseModel):

@@ -34,14 +34,26 @@ def date_check(value):
         raise HTTPException(422, "实际验收日期不能晚于今天")
 
 
-def ensure_open(db, factory, supplier, period):
-    if db.scalar(select(CartonSupplierSettlement.id).where(
-        CartonSupplierSettlement.factory_id == factory,
-        CartonSupplierSettlement.supplier_id == supplier,
-        CartonSupplierSettlement.period == period,
-        CartonSupplierSettlement.status == "CONFIRMED",
-    )):
-        raise HTTPException(409, "该供应商月份已确认对账，请先说明原因并重新核对，再更正来源单据")
+def period_evidence(db, factory, supplier, periods, currency=None):
+    from app.services import carton_supplier_payables as payables
+    query = select(CartonSupplierSettlement).where(CartonSupplierSettlement.factory_id == factory,
+        CartonSupplierSettlement.supplier_id == supplier, CartonSupplierSettlement.period.in_(periods))
+    if currency:
+        query = query.where(CartonSupplierSettlement.currency == core.normalize_currency(currency))
+    bills = list(db.scalars(query.order_by(CartonSupplierSettlement.id)))
+    allocations = []
+    for unit in sorted({bill.currency for bill in bills}):
+        keys = {"SETTLEMENT:"+bill.id for bill in bills if bill.currency == unit}
+        account = payables.fold(payables.events(db, factory, supplier, unit))
+        allocations.extend(row for row in payables.active_allocations(account)
+                           if row["source_id"] in keys or row["target_id"] in keys)
+    return bills, allocations
+
+
+def ensure_open(db, factory, supplier, period, currency=None):
+    bills, allocations = period_evidence(db, factory, supplier, {period}, currency)
+    if any(bill.status == "CONFIRMED" for bill in bills) or allocations:
+        raise HTTPException(409, f"{period} 供应商月份已确认或存在有效核销，请先解除分配并说明原因重开")
 
 
 def receipt_guard(db, receipt):
@@ -49,7 +61,10 @@ def receipt_guard(db, receipt):
         return
     day = receipt.acceptance_date or (_posting_date(receipt.confirmed_at) if receipt.confirmed_at else "")
     if day:
-        ensure_open(db, receipt.factory_id, receipt.supplier_id, day[:7])
+        units = set(db.scalars(select(CartonReceiptLine.currency).where(
+            CartonReceiptLine.factory_id == receipt.factory_id, CartonReceiptLine.receipt_id == receipt.id)))
+        for currency in units or {None}:
+            ensure_open(db, receipt.factory_id, receipt.supplier_id, day[:7], currency)
 
 
 def movement_guard(db, movement, *, return_date=None):
@@ -59,10 +74,14 @@ def movement_guard(db, movement, *, return_date=None):
             receipt_guard(db, receipt)
     elif movement.source_type == "ORDER_RETURN" or (movement.movement_type == "OUTBOUND" and movement.issue_kind == "RETURN"):
         supplier = return_supplier(db, movement)
-        from app.services.carton_return_dates import dates
-        period = (return_date or dates(db, movement.factory_id).get(movement.id) or _posting_date(movement.occurred_at))[:7]
+        from app.services.carton_return_dates import dates, ensure_date_months_open
+        actual_day = return_date or dates(db, movement.factory_id).get(movement.id)
+        if actual_day and supplier:
+            ensure_date_months_open(db, movement, supplier, actual_day)
+            return
+        period = (actual_day or _posting_date(movement.occurred_at))[:7]
         if supplier:
-            ensure_open(db, movement.factory_id, supplier, period)
+            ensure_open(db, movement.factory_id, supplier, period, movement.currency)
         elif db.scalar(select(CartonSupplierSettlement.id).where(
             CartonSupplierSettlement.factory_id == movement.factory_id,
             CartonSupplierSettlement.period == period,
@@ -101,7 +120,7 @@ def return_supplier(db, movement):
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
-def sources(db, factory, supplier, period, currency):
+def sources(db, factory, supplier, period, currency, *, monthly_undated=False):
     from app.services import carton_return_dates
     return_evidence = carton_return_dates.evidence(db, factory)
     return_dates = {key: value["return_date"] for key, value in return_evidence.items()}
@@ -126,7 +145,14 @@ def sources(db, factory, supplier, period, currency):
     for receipt in receipts:
         if receipt.status != "POSTED":
             continue  # Whole-receipt reversal corrects the original, it is not a supplier return.
+        if monthly_undated and not receipt.acceptance_date:
+            # Locate the missing-date task without recognizing the receipt as accepted in this month.
+            recorded_at = receipt.confirmed_at or receipt.created_at
+            if _posting_date(recorded_at)[:7] != period:
+                continue
         if not receipt.acceptance_date and any(line.receipt_id == receipt.id and line.effective_quantity > 0
+                and (not monthly_undated or (core.normalize_currency(line.currency) == currency
+                    and (line.id not in incoming or incoming[line.id].id not in reversed_ids)))
                 and replacements.get(line.id, {}).get("responsibility") != "SUPPLIER" for line in lines):
             undated.append({"receipt_id": receipt.id, "revision": receipt.revision,
                             "document_no": receipt.delivery_note_no, "confirmed_at": receipt.confirmed_at,
@@ -135,6 +161,8 @@ def sources(db, factory, supplier, period, currency):
         if replacements.get(line.id, {}).get("responsibility") == "SUPPLIER":
             continue  # Free replacement restores inventory cost but creates no supplier payable.
         receipt = receipt_by_id[line.receipt_id]
+        if monthly_undated and (not receipt.acceptance_date or (line.id in incoming and incoming[line.id].id in reversed_ids)):
+            continue
         day = receipt.acceptance_date or (_posting_date(receipt.confirmed_at) if receipt.confirmed_at else "")
         if receipt.status != "POSTED" or day[:7] != period or core.normalize_currency(line.currency) != currency or line.effective_quantity <= 0:
             continue
@@ -142,6 +170,7 @@ def sources(db, factory, supplier, period, currency):
         row_issues = []
         if line.order_line_id in legacy_replacements:
             row_issues.append("该纸品有未关联补单的历史收料，请先核对责任及计费来源")
+        order = None
         if line.order_line_id:
             order_line = db.get(CartonOrderLine, line.order_line_id)
             order = db.get(CartonOrder, order_line.order_id) if order_line and order_line.factory_id == factory else None
@@ -165,6 +194,8 @@ def sources(db, factory, supplier, period, currency):
             "quantity": str(line.effective_quantity), "unit_price": str(price) if price is not None else None,
             "amount": str(money(line.effective_quantity * price)) if price is not None else None,
             "currency": currency, "issues": row_issues})
+        if order and order.order_kind != "REGULAR" and order.supplier_id == supplier:
+            result[-1].update(order_kind=order.order_kind, order_no=order.order_no, order_id=order.id)
     for movement in movements:
         if not (movement.source_type == "ORDER_RETURN" or (movement.movement_type == "OUTBOUND" and movement.issue_kind == "RETURN")) or movement.id in reversed_ids:
             continue
@@ -203,6 +234,17 @@ def sources(db, factory, supplier, period, currency):
             row.update(document_no=vendor["document_no"], supplier_delivery=vendor, special_request_kind=vendor["request_kind"],
                 special_request_no=vendor["request_no"], special_request_id=vendor["request_id"],
                 delivery_id=group_ids.get(vendor["shipment_id"], "SPECIAL:" + vendor["shipment_id"]))
+    native_sources = {row["source_key"].removeprefix("RECEIPT:"): row for row in result if row.get("order_id")}
+    if native_sources:
+        from app.models.carton_price_review import CartonPriceReview
+        from app.models.carton_supplier_portal import SupplierShipment
+        originals = select(CartonPriceReview.receipt_line_id, SupplierShipment).join(
+            SupplierShipment, SupplierShipment.id == CartonPriceReview.shipment_id).where(
+            CartonPriceReview.receipt_line_id.in_(native_sources), CartonPriceReview.factory_id == factory,
+            CartonPriceReview.supplier_id == supplier, SupplierShipment.factory_id == factory,
+            SupplierShipment.supplier_id == supplier)
+        for line_id, shipment in db.execute(originals):
+            native_sources[line_id].update(document_no=shipment.delivery_note_no, delivery_id="FORMAL:" + shipment.id)
     from app.services.carton_price_review import apply_sources
     apply_sources(db, factory, supplier, result)
     result.sort(key=lambda row: (row["acceptance_date"] or "", row["document_no"], row["source_key"]))
@@ -539,15 +581,12 @@ def set_return_date(db, movement_id, payload, user):
         or db.scalar(select(CartonInventoryMovement.id).where(CartonInventoryMovement.factory_id == factory,
             CartonInventoryMovement.reversal_of_movement_id == movement.id))):
         raise HTTPException(409, "退货日期依据或状态已变化；已有实际日期不能在此覆盖，请刷新核对")
-    if len(payload.reason.strip()) < 4:
-        raise HTTPException(422, "请填写实际退货日期核实依据，至少四字")
     day = carton_return_dates.require_date(payload.return_date)
     supplier = return_supplier(db, movement)
     if not supplier:
         raise HTTPException(409, "无法确定退货供应商，请先核实原收料来源")
-    ensure_open(db, factory, supplier, posting_date[:7])
-    ensure_open(db, factory, supplier, day[:7])
-    carton_return_dates.record(db, user, movement, day, reason=payload.reason.strip(), verified=True)
+    carton_return_dates.ensure_date_months_open(db, movement, supplier, posting_date, day)
+    carton_return_dates.record(db, user, movement, day, reason=payload.reason if payload.reason.strip() else "", verified=True)
     db.commit()
     return {"movement_id": movement.id, "return_date": day, "posting_date": posting_date, "date_basis": "RETURN_ACTUAL"}
 
@@ -560,8 +599,6 @@ def set_acceptance_date(db, receipt_id, payload, user):
         raise HTTPException(404, "收料单不存在")
     if receipt.revision != payload.expected_revision or receipt.status == "REVERSED":
         raise HTTPException(409, "收料单状态或版本已变化")
-    if len(payload.reason.strip()) < 4:
-        raise HTTPException(422, "请填写验收日期核实依据，至少四字")
     date_check(payload.acceptance_date)
     receipt_guard(db, receipt)
     ensure_open(db, factory, receipt.supplier_id, payload.acceptance_date[:7])

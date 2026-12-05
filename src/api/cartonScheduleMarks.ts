@@ -1,6 +1,7 @@
 import { http } from '@/lib/http'
 
 export interface ScheduleMarkRow {
+  source_fingerprint?: string
   materials_folder_id?: string
   materials_status?: string
   source_sheet: string
@@ -13,6 +14,7 @@ export interface ScheduleMarkRow {
   pending_count?: number
   draft_count?: number
 }
+export type ScheduleMarkCoordinate = Pick<ScheduleMarkRow, "source_sheet" | "source_row">
 export interface ScheduleMarksWorkspace {
   factory_id: string
   batch_id: string
@@ -21,9 +23,9 @@ export interface ScheduleMarksWorkspace {
   assets: { id: string; file_name: string; usage_status: string }[]
 }
 export const cartonScheduleMarksApi = {
-  async get(factoryId: string, batchId: string, signal?: AbortSignal) {
-    return (await http.get<ScheduleMarksWorkspace>('/carton-mark/assets/schedule', {
-      params: { factory_id: factoryId, batch_id: batchId }, signal,
-    })).data
+  async get(factoryId: string, batchId: string, signal?: AbortSignal, coordinates?: ScheduleMarkCoordinate[]) {
+    const config = { params: { factory_id: factoryId, batch_id: batchId }, signal }
+    if (coordinates) return (await http.post<ScheduleMarksWorkspace>('/carton-mark/assets/schedule/read', { coordinates }, config)).data
+    return (await http.get<ScheduleMarksWorkspace>('/carton-mark/assets/schedule', config)).data
   },
 }

@@ -119,33 +119,35 @@ def test_formal_partial_reopen_keeps_gross_closure_and_physical_correction_separ
 
 
 def test_zero_arrival_mixed_note_reopens_only_selected_papers_and_replays_without_stock(monkeypatch):
-    from test_carton_special_requests import setup, created
+    from test_carton_special_requests import setup
     from test_carton_supplier_portal import supplier_login, accept_all
-    from test_carton_unified_deliveries import EXTERNAL, dispatch_body, receive_body
+    from test_carton_unified_deliveries import EXTERNAL, issued_sample, native_dispatch, native_acceptance
     with make_client(monkeypatch) as client:
-        place = setup(client); request = created(client)
-        supplier_login(client); order = accept_all(client)
-        group = ok(client.post(EXTERNAL, json=dispatch_body(request, order)), 201)
+        place = setup(client)
+        supplier_login(client)
+        order = accept_all(client)
+        sample = issued_sample(client)
+        group = ok(client.post(EXTERNAL, json=native_dispatch(order, sample)), 201)
         login_as(client, 'admin')
-        body = receive_body(group, place, '0')
+        body = native_acceptance(group, place, '0')
         body['formal']['remaining_action'] = 'CLOSE'
         for line in body['formal']['lines']:
             line.update(received_quantity='0', location_allocations=[], difference_reason='本纸品未到，原单短送关闭')
-        body['special'][0].update(remaining_action='CLOSE', close_reason='本纸品原单全部未到')
-        body['special'][0]['lines'][0]['location_allocations'] = []
         ended = ok(client.post(BASE + '/' + group['id'] + '/receive', json=body))
         assert not ended['receipts']
         before = stored_evidence()
         selected = reopen_body(ended)
-        selected['formal']['lines'] = selected['formal']['lines'][:1]
-        selected['special'][0]['lines'][0]['quantity'] = '3'
+        regular_paper = next(line for line in ended['lines'] if line['business_kind'] == 'REGULAR')
+        sample_paper = next(line for line in ended['lines'] if line['business_kind'] == 'SAMPLE')
+        selected['formal']['lines'] = [dict(shipment_line_id=regular_paper['id'], quantity='1'),
+                                       dict(shipment_line_id=sample_paper['id'], quantity='3')]
         opened = ok(reopen(client, ended, selected))
         assert ok(reopen(client, ended, selected)) == opened
         after = stored_evidence()
         assert before['movements'] == after['movements'] and before['receipts'] == after['receipts'] == []
         assert all(after['audits'][key] == value for key, value in before['audits'].items())
-        formal = [line for line in opened['lines'] if line['source_kind'] == 'FORMAL']
-        special = [line for line in opened['lines'] if line['source_kind'] == 'SPECIAL'][0]
+        formal = [line for line in opened['lines'] if line['business_kind'] == 'REGULAR']
+        special = [line for line in opened['lines'] if line['business_kind'] == 'SAMPLE'][0]
         assert [(D(line['closed_quantity']), D(line['remaining_quantity'])) for line in formal] == [(1, 1), (2, 0)]
         assert D(special['closed_quantity']) == 7 and D(special['remaining_quantity']) == 3 and D(special['received_quantity']) == 0
         read_before = stored_evidence(); detail(client, opened['id']); detail(client, opened['id'])
@@ -157,9 +159,7 @@ def test_zero_arrival_mixed_note_reopens_only_selected_papers_and_replays_withou
         login_as(client, 'admin')
         wrong = dict(reopen_body(opened), factory_id='huakang-a')
         assert reopen(client, opened, wrong).status_code in {403, 404}
-        body = receive_body(opened, place, '3')
-        body['formal']['lines'][0].update(received_quantity='1', location_allocations=[dict(location_id=place['id'], quantity='1')])
-        body['formal']['lines'][1].update(received_quantity='0', location_allocations=[])
+        body = native_acceptance(opened, place, '3')
         done = ok(client.post(BASE + '/' + group['id'] + '/receive', json=body))
         assert D(next(line for line in done['lines'] if line['id'] == special['id'])['received_quantity']) == 3
         assert all(D(line['remaining_quantity']) == 0 for line in done['lines'])
@@ -273,32 +273,29 @@ def test_reopen_b_requires_its_own_agreement_and_exact_remaining_quota(monkeypat
 
 def test_special_reopen_checks_both_original_delivery_and_closure_months(monkeypatch):
     from datetime import datetime
-    from test_carton_special_requests import setup, created, SUP, BASE as SPECIAL
-    from test_carton_supplier_portal import supplier_login
-    from app.services import carton_procurement as core
+    from test_carton_special_requests import setup
+    from test_carton_unified_deliveries import EXTERNAL, issued_sample, native_dispatch, native_acceptance
     with make_client(monkeypatch) as client:
-        setup(client); row = created(client)
+        from app.services import carton_procurement as core
+        place = setup(client)
+        order = issued_sample(client)
         monkeypatch.setattr(core, 'business_now', lambda: datetime(2026, 11, 5, 12))
-        supplier_login(client)
-        shipped = ok(client.post(SUP + '/' + row['id'] + '/ship', json=command(row,
-            version_id=row['current_version_id'], delivery_note_no='CROSS-CLOSE-' + uuid4().hex[:8], delivery_date='2026-09-30',
-            lines=[dict(line_id=row['lines'][0]['id'], quantity='10', unit_price='2')])))
+        sent = ok(client.post(EXTERNAL, json=native_dispatch(order)), 201)
         login_as(client, 'admin')
-        shipment = shipped['shipments'][0]
-        ended = ok(client.post(SPECIAL + '/' + row['id'] + '/shipments/' + shipment['id'] + '/receive', json=command(shipped,
-            acceptance_date='2026-10-01', remaining_action='CLOSE', close_reason='原送货未到本单先关闭',
-            lines=[dict(shipment_line_id=shipment['lines'][0]['id'], received_quantity='0')])))
+        body = native_acceptance(sent, place, '0')
+        body['acceptance_date'] = '2026-11-01'
+        body['formal']['remaining_action'] = 'CLOSE'
+        group = ok(client.post(BASE + '/' + sent['id'] + '/receive', json=body))
         from app.db import SessionLocal
         from app.models.carton_supplier_settlement import CartonSupplierSettlement
         from app.services.carton_supplier_portal import fixed_supplier
         with SessionLocal() as db:
-            for period in ['2026-09', '2026-10']:
+            for period in ['2026-10', '2026-11']:
                 db.add(CartonSupplierSettlement(id='TEST-' + period, factory_id='huaxing', supplier_id=fixed_supplier(db, 'huaxing').id,
                     period=period, currency='CNY', status='CONFIRMED', source_fingerprint='fixture',
                     created_at='2026-11-05', updated_at='2026-11-05', created_by='user-admin'))
             db.commit()
-        group = detail(client, 'SPECIAL:' + shipment['id'])
-        for period in ['2026-09', '2026-10']:
+        for period in ['2026-10', '2026-11']:
             before = stored_evidence()
             response = reopen(client, group)
             assert response.status_code == 409 and period in response.text, response.text

@@ -2001,23 +2001,25 @@ def _rr2_cost_summary(
     mold_share_usd = cost_context.get("mold_amortization_usd", Decimal("0"))
     shipping_rows: list[dict[str, str]] = []
     if freight_enabled:
-        option_rows: list[tuple[str, Decimal, Decimal, Decimal]] = [
-            ("出厂价", Decimal("0"), Decimal("0"), Decimal("0"))
+        option_rows: list[tuple[str, str, Decimal, Decimal, Decimal]] = [
+            ("出厂价", "", Decimal("0"), Decimal("0"), Decimal("0"))
         ]
         option_rows.extend(
             (
                 str(row.get("item") or row.get("label") or "出货场景"),
+                str(row.get("route_key") or row.get("key") or ""),
                 *transport_parts(row),
                 _summary_decimal(row.get("total_cartons")),
             )
             for row in freight_options
         )
-        for name, row_freight, row_lift, total_cartons in option_rows:
+        for name, route_key, row_freight, row_lift, total_cartons in option_rows:
             with_freight = shipping_floor + row_freight + row_lift
             row_pricing_groups, after_markup, after_settlement = priced_groups(row_freight + row_lift)
             total_usd = after_settlement / fx_hkd_usd
             shipping_rows.append({
                 "name": name,
+                "route_key": route_key,
                 "total_cartons": decimal_text(total_cartons),
                 "shipping_floor_hkd": decimal_text(shipping_floor),
                 "freight_hkd": decimal_text(row_freight),
@@ -2583,8 +2585,7 @@ def create_quote(
     ]
     baseline_quote_id = quote_ids[0]
     batch_size = len(products)
-    participating_sections = set(payload.participating_sections)
-    notified_sections = set(participating_sections)
+    notification_sections: dict[str, set[str]] = defaultdict(set)
     batch_snapshot = build_reference_snapshot(
         db,
         factory_id=payload.factory_id,
@@ -2650,17 +2651,21 @@ def create_quote(
                 source_type="batch_create" if batch_size > 1 else "create",
                 snapshot=product_snapshot,
             )
-            product = products[quote.batch_position - 1]
             section_payloads, source_evidence, source_sections = seed_history_product(
                 db, quote, product, history_sources,
                 _initial_section_payloads(payload, quote.batch_position - 1), product_snapshot, user,
             )
-            notified_sections.update(source_sections)
+            if product.participating_sections is not None:
+                participating_sections = set(product.participating_sections)
+                notification_sections[quote.id].update(participating_sections)
+            else:
+                participating_sections = set(payload.participating_sections) | source_sections
+                notification_sections[baseline_quote_id].update(participating_sections)
             _create_sections(
                 db,
                 quote,
                 user,
-                participating_sections | source_sections,
+                participating_sections,
                 section_payloads,
             )
             if source_evidence:
@@ -2700,23 +2705,21 @@ def create_quote(
                 new_revision=1,
                 request=request,
             )
-        root_quote = quotes[0]
-        for section_code, section_name, departments in SECTION_DEFINITIONS:
-            if section_code not in notified_sections:
-                continue
-            _add_notification(
-                db,
-                root_quote,
-                title=f"新内部报价待{section_name}协作",
-                message=(
-                    f"{root_quote.batch_quote_no} / {root_quote.product_name} 等 {batch_size} 款已建单，"
-                    f"请进入{section_name}处理"
-                ),
-                event="quote_created",
-                target_permission=f"internal_quote:{section_code}_edit",
-                target_department=departments[0],
-                department=section_code,
-            )
+        for quote, product in zip(quotes, products, strict=True):
+            product_label = quote.product_name
+            if product.participating_sections is None and batch_size > 1:
+                product_label += f" 等 {batch_size} 款"
+            for section_code, section_name, departments in SECTION_DEFINITIONS:
+                if section_code in notification_sections.get(quote.id, ()):
+                    _add_notification(
+                        db, quote,
+                        title=f"新内部报价待{section_name}协作",
+                        message=f"{quote.quote_no} / {product_label}已建单，请进入{section_name}处理",
+                        event="quote_created",
+                        target_permission=f"internal_quote:{section_code}_edit",
+                        target_department=departments[0],
+                        department=section_code,
+                    )
         db.commit()
     except IntegrityError:
         db.rollback()

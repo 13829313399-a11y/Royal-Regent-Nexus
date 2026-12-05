@@ -134,6 +134,19 @@ def save_batch(db, user, factory, parsed, original_orders, order_id="", issue_id
     return outcomes
 
 
+def upload_outcomes(db, user, factory, outcomes):
+    identifiers = [row["asset_id"] for row in outcomes if row.get("asset_id")]
+    visible = {row["id"]: row for row in portal.supplier_mark_assets(db, user, factory, asset_ids=identifiers)} if identifiers else {}
+    results = []
+    for outcome in outcomes:
+        value = dict(outcome)
+        asset_id = value.pop("asset_id", "")
+        if asset_id and asset_id not in visible:
+            raise HTTPException(404, "原上传资料已不可访问，请核实原记录")
+        results.append(dict(value, asset=visible.get(asset_id)))
+    return results
+
+
 def save_shared_batch(db, user, factory, supplier, parsed, selected, *, targets=None, request_id=''):
     from app.services import carton_mark_sharing as sharing, carton_mark_asset_workflow as lifecycle
     from app.schemas.carton_mark import CartonMarkAssetUploadOptions
@@ -142,25 +155,19 @@ def save_shared_batch(db, user, factory, supplier, parsed, selected, *, targets=
     if selected:
         from app.models.carton_procurement import CartonOrder
         row = db.get(CartonOrder, selected['id'])
-        targets = [CartonMarkAssociationTarget(order_kind='REGULAR', order_id=row.id,
+        from app.services.carton_mark_assets import target_kind
+        targets = [CartonMarkAssociationTarget(order_kind=target_kind(row), order_id=row.id,
             expected_revision=row.revision, issue_id=selected['issue_id'])]
     targets = targets or []
     batch_data = {'files': [{'name': x['file_name'], 'sha256': hashlib.sha256(x.get('content', b'')).hexdigest(),
         'error': x.get('error', '')} for x in parsed], 'targets': [x.model_dump(mode='json') for x in targets]}
     rid, saved = associations.request_event(db, user, factory, request_id, 'SUPPLIER_UPLOAD', batch_data)
     if saved and 'result' in saved:
-        visible = {x['id']: x for x in portal.supplier_mark_assets(db, user, factory)}
-        results = []
-        for value in saved['result']['outcomes']:
-            value = dict(value)
-            asset_id = value.pop('asset_id', '')
-            if asset_id and asset_id not in visible: raise HTTPException(404, '原上传资料已不可访问，请核实原记录')
-            value['asset'] = visible.get(asset_id)
-            results.append(value)
-        return results
+        db.rollback()
+        return upload_outcomes(db, user, factory, saved['result']['outcomes'])
     outcomes = []
     for item in parsed:
-        outcome = dict(file_name=item['file_name'], status='failed', message=item.get('error', ''), asset=None)
+        outcome = dict(file_name=item['file_name'], status='failed', message=item.get('error', ''), asset_id='')
         if 'error' in item:
             outcomes.append(outcome); continue
         recognition, content = item['recognition'], item['content']
@@ -195,8 +202,7 @@ def save_shared_batch(db, user, factory, supplier, parsed, selected, *, targets=
                     supplier_context=dict(supplier_id=supplier.id, source='supplier_shared_upload')))
                 associations.apply(db, user, asset, targets, external=True)
             db.flush()
-            output = next(x for x in portal.supplier_mark_assets(db, user, factory) if x['id'] == asset.id)
-            outcome.update(status='created', message='已共享并关联订单' if targets else '已共享，可稍后关联订单', asset=output)
+            outcome.update(status='created', message='已共享并关联订单' if targets else '已共享，可稍后关联订单', asset_id=asset.id)
         except HTTPException as exc:
             outcome.update(message=str(exc.detail))
         outcomes.append(outcome)
@@ -204,8 +210,8 @@ def save_shared_batch(db, user, factory, supplier, parsed, selected, *, targets=
         # Batch idempotency includes failed outcomes; explicit new request retries
         # a corrected batch, while an uncertain original request never copies files.
         from types import SimpleNamespace
-        anchor = next((x['asset']['id'] for x in outcomes if x.get('asset')), 'upload-' + request_id)
+        anchor = next((x["asset_id"] for x in outcomes if x["asset_id"]), "upload-" + request_id)
         associations.record_request(db, user, SimpleNamespace(id=anchor, factory_id=factory), rid, saved,
-            {'outcomes': [{k: v for k, v in x.items() if k != 'asset'} | {'asset_id': x['asset']['id'] if x.get('asset') else ''} for x in outcomes]})
+                                    {"outcomes": outcomes})
     db.commit()
-    return outcomes
+    return upload_outcomes(db, user, factory, outcomes)

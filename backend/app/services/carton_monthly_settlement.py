@@ -1,9 +1,10 @@
-"""Read-only monthly reconciliation for both portals and legacy audit projection."""
+"""Live monthly reconciliation and immutable, versioned bilateral acknowledgements."""
 from collections import defaultdict
+import hashlib
 import json
 from decimal import Decimal
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy import select
 
 from app import db as database
@@ -54,8 +55,24 @@ def derive_state(events) -> dict:
     state = {"status": "OPEN", "fingerprint": "", "totals": {}, "submitted_at": None, "submitted_by": None,
              "confirmed_at": None, "confirmed_by": None, "disputed_reason": "",
              "locked_at": None, "locked_by": None, "unlocked_reason": ""}
+    state.update(version=0, current_submission=None, latest_confirmed=None, confirmed_versions={})
     for event in events:
         kind, detail = event["type"], event["detail"]
+        version = detail.get("version")
+        if version and kind == SUBMIT_EVENT:
+            state["version"] = version
+            state["current_submission"] = dict(detail["snapshot"], version=version,
+                submitted_by=event["actor"], status="SUBMITTED", disputed_reason="")
+        elif version and kind in (CONFIRM_EVENT, DISPUTE_EVENT):
+            pending = state["current_submission"]
+            if not pending or pending["version"] != version:
+                raise ValueError("月度对账审计版次不连续")
+            if kind == CONFIRM_EVENT:
+                signed = dict(pending, status="CONFIRMED", confirmed_at=event["at"], confirmed_by=event["actor"])
+                state["confirmed_versions"][version] = state["latest_confirmed"] = signed
+                state["current_submission"] = None
+            else:
+                state["current_submission"] = dict(pending, status="DISPUTED", disputed_reason=detail["reason"])
         if kind == SUBMIT_EVENT:
             state.update(status="SUBMITTED", fingerprint=detail.get("fingerprint") or "",
                          totals=detail.get("totals") or {}, submitted_at=event["at"],
@@ -74,6 +91,14 @@ def derive_state(events) -> dict:
                          confirmed_at=None, confirmed_by=None, disputed_reason="",
                          locked_at=None, locked_by=None, unlocked_reason=detail.get("reason") or "")
     return state
+
+
+def latest_confirmation_basis(db, factory, identifier):
+    event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
+        CartonAuditEvent.entity_type == ENTITY, CartonAuditEvent.entity_id == identifier,
+        CartonAuditEvent.event_type == CONFIRM_EVENT, CartonAuditEvent.id.startswith("CAE-MON-"))
+        .order_by(CartonAuditEvent.sequence.desc()).limit(1))
+    return _detail(event) if event else None
 
 
 def workflow_state(db, factory: str, identifier: str) -> dict:
@@ -257,7 +282,7 @@ def workspace(db, factory: str, period: str, currency: str) -> dict:
     return _build_workspace(db, factory, period, currency)
 
 
-def read_workspace(factory: str, period: str, currency: str) -> dict:
+def read_workspace(factory: str, period: str, currency: str, *, confirmed=False, version=None) -> dict:
     """Read reconciliation in one transaction-scoped snapshot."""
     factory = core.require_carton_factory(factory)
     with database.SessionLocal() as snapshot:
@@ -268,28 +293,48 @@ def read_workspace(factory: str, period: str, currency: str) -> dict:
             connection.exec_driver_sql("BEGIN")
         else:
             raise RuntimeError("Monthly reconciliation snapshots require PostgreSQL or SQLite")
+        if confirmed:
+            supplier = portal.fixed_supplier(snapshot, factory)
+            state = workflow_state(snapshot, factory, entity_id(supplier.id, period, core.normalize_currency(currency)))
+            signed = state["latest_confirmed"] if version is None else state["confirmed_versions"].get(version)
+            if not signed:
+                raise HTTPException(404, "未找到本月指定的已确认原版")
+            return signed
         return _build_workspace(snapshot, factory, period, currency)
 
 
+def snapshot_fingerprint(factory, identifier, settlement_fingerprint, rows, customers):
+    # Customer assignments and original quotes are visible on the ledger; technical download routes are not its basis.
+    extra = [(row["source_key"], row.get("customer_key"), row.get("supplier_original_price")) for row in rows]
+    return hashlib.sha256(legacy.dump([factory, identifier, settlement_fingerprint, extra, customers]).encode()).hexdigest()
+
+
 def _build_workspace(db, factory: str, period: str, currency: str) -> dict:
+    as_of = core.business_now().isoformat(timespec="minutes")
     supplier = portal.fixed_supplier(db, factory)
     try:
         core._period_bounds(period)
     except (ValueError, OverflowError):
         raise HTTPException(422, "账期月份无效")
     currency = core.normalize_currency(currency)
-    rows, fingerprint, issues, undated = legacy.sources(db, factory, supplier.id, period, currency)
+    rows, fingerprint, issues, undated = legacy.sources(db, factory, supplier.id, period, currency, monthly_undated=True)
     totals = _totals(rows)
     customers = _reconciliation_details(db, factory, supplier.id, rows)
+    legacy_fingerprint = fingerprint
+    identifier = entity_id(supplier.id, period, currency)
+    fingerprint = snapshot_fingerprint(factory, identifier, legacy_fingerprint, rows, customers)
     receipt_groups = defaultdict(list)
     for row in rows:
         if row["kind"] == "RECEIPT":
             receipt_groups[row.get("packaging_type") or "纸品类型待补"].append(row)
     packaging = [{"name": name, "amount": None if (amount := _sum(group)) is None else str(amount)}
                  for name, group in receipt_groups.items()]
-    identifier = entity_id(supplier.id, period, currency)
     state = workflow_state(db, factory, identifier)
-    stale = is_stale(state, fingerprint)
+    signed, pending = state["latest_confirmed"], state["current_submission"]
+    active = pending or signed
+    stale = active["source_fingerprint"] != fingerprint if active else is_stale(state, legacy_fingerprint)
+    changed = bool(signed and signed["source_fingerprint"] != fingerprint)
+    diff = money(Decimal(totals["net"]) - Decimal(signed["totals"]["net"])) if signed and totals["net"] is not None else None
     status = "STALE" if stale and state["status"] in REVIEWED else state["status"]
     blockers = blocking_issues(rows, issues, undated)
     if totals["net"] is None:
@@ -297,7 +342,11 @@ def _build_workspace(db, factory: str, period: str, currency: str) -> dict:
     return {
         "factory_id": factory, "supplier_id": supplier.id, "supplier_name": supplier.supplier_name,
         "period": period, "currency": currency, "source_fingerprint": fingerprint,
-        "read_only": True,
+        "read_only": True, "as_of": as_of,
+        "version": state["version"], "latest_confirmed": version_summary(signed),
+        "current_submission": version_summary(pending), "confirmed_versions": list(state["confirmed_versions"]),
+        "confirmed_totals": signed["totals"] if signed else None, "snapshot_net_diff": str(diff) if diff is not None else None,
+        "detail_changed": changed,
         "status": status,
         "stale": stale,
         "submitted_at": state["submitted_at"], "submitted_by": state["submitted_by"],
@@ -311,130 +360,117 @@ def _build_workspace(db, factory: str, period: str, currency: str) -> dict:
         "customers": customers,
         "packaging": packaging,
         "global_issues": blocking_issues([], issues, undated),
+        "supplier_global_issues": blocking_issues([], [], undated) + (["有凭证的日期或归属待核实，请与仓库核对。"] if issues else []),
         "blockers": blockers,
         "lines": rows,
     }
 
 
-def _permissions(db, user, factory: str) -> None:
+def require_monthly_read(db, user, factory: str) -> None:
     core.require_carton_factory(factory)
     from app.api.carton_procurement import _ensure_permission
+    from app.services.carton_special_requests import allowed
+    _ensure_permission(db, user, "carton_procurement:read", factory)
+    # The legacy role check can grant read despite an explicit factory IAM denial.
+    if not allowed(user, factory, "read"):
+        raise HTTPException(403, "当前账号没有本厂纸箱读取权限")
+
+
+def _permissions(db, user, factory: str) -> None:
+    from app.api.carton_procurement import _ensure_permission
+    require_monthly_read(db, user, factory)
     _ensure_permission(db, user, "carton_procurement:closing_manage", factory)
     _ensure_permission(db, user, "carton_procurement:order_adjust", factory)
 
 
-def submit(db, user, payload) -> dict:
+def version_summary(snapshot):
+    if snapshot is None:
+        return None
+    return {key: snapshot[key] for key in ("version", "as_of", "status", "source_fingerprint", "totals",
+            "submitted_by", "confirmed_by", "confirmed_at", "disputed_reason") if key in snapshot}
+
+
+def can_submit(user, factory):
+    from app.services.auth import has_permission_in_scope
+    # Role hints on a successful read must not record a denied write in the audit log.
+    return all(any(has_permission_in_scope(user, permission, factory, department)
+                   for department in core.CARTON_DEPARTMENTS)
+               for permission in ("carton_procurement:closing_manage", "carton_procurement:order_adjust"))
+
+
+def public_workspace(data, *, external, authorized):
+    pending = data["current_submission"]
+    matches = bool(pending and pending["status"] == "SUBMITTED"
+                   and pending["source_fingerprint"] == data["source_fingerprint"])
+    actions = dict(read_only=not authorized, can_export=True,
+        can_submit=not external and authorized and not data["blockers"] and data["status"] != "LOCKED"
+                   and not matches and not (not pending and data["latest_confirmed"] and not data["detail_changed"]),
+        can_confirm=external and authorized and matches, can_dispute=external and authorized and matches)
+    if not external:
+        return dict(data, **actions)
+    keys = ("factory_id", "supplier_name", "period", "currency", "as_of", "version", "status", "stale",
+            "source_fingerprint", "latest_confirmed", "current_submission", "confirmed_versions",
+            "detail_changed", "confirmed_totals", "snapshot_net_diff", "submitted_at", "supplier_confirmed_at",
+            "disputed_reason", "locked_at", "totals", "customers", "packaging")
+    return {key: data[key] for key in keys} | actions | dict(
+        global_issues=data["supplier_global_issues"],
+        lines=[supplier_line(row) for row in data["lines"]])
+
+
+def whole_month_request(request: Request):
+    if request.query_params:
+        raise HTTPException(422, "确认对象为全厂整月，请清空筛选")
+
+
+def snapshot_action(db, user, payload, kind):
+    from app.services.carton_special_requests import locked_actor
     factory = core.require_carton_factory(payload.factory_id)
-    _permissions(db, user, factory)
-    supplier = core.get_active_supplier(db, factory, None)
+    user = locked_actor(db, user, factory)
+    if kind == SUBMIT_EVENT:
+        _permissions(db, user, factory)
+        supplier = portal.fixed_supplier(db, factory)
+    else:
+        supplier = portal.supplier_access(db, user, factory, "carton_supplier:approve", require_sources=False)
     currency = core.normalize_currency(payload.currency)
     identifier = entity_id(supplier.id, payload.period, currency)
-    current = workspace(db, factory, payload.period, currency)
-    status = current["status"]
-    if status == "LOCKED":
-        raise HTTPException(409, "本月已锁定；如需重新核对请先解锁")
-    if status == "CONFIRMED":
-        raise HTTPException(409, "供应商已确认，可直接完成月结；如需重新核对请先解锁")
-    if status == "SUBMITTED" and not current["stale"]:
-        return current
-    if current["blockers"]:
-        raise HTTPException(422, "本月还有待处理事项，不能提交核对：" + "；".join(current["blockers"][:6]))
-    core._audit(db, user, factory, SUBMIT_EVENT, ENTITY, identifier, {
-        "totals": current["totals"], "fingerprint": current["source_fingerprint"],
-        "period": payload.period, "currency": currency,
-    })
+    event_id = "CAE-MON-" + hashlib.sha256(legacy.dump([factory, user.id, payload.request_id]).encode()).hexdigest()
+    command = dict(action=kind, **payload.model_dump())
+    previous = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.id == event_id))
+    if previous:
+        detail = _detail(previous)
+        if detail.get("command") != command:
+            raise HTTPException(409, "提交标识已用于其他月度对账内容")
+        return detail["result"]
+    data = _build_workspace(db, factory, payload.period, currency)
+    pending = data["current_submission"]
+    version = data["version"]
+    if version != payload.expected_version or data["source_fingerprint"] != payload.source_fingerprint:
+        raise HTTPException(409, "版次或全月来源已变化，请刷新核对")
+    if data["status"] == "LOCKED":
+        raise HTTPException(409, "历史锁定记录须沿原流程办理")
+    reason = payload.reason.strip()
+    detail = dict(command=command, fingerprint=data["source_fingerprint"], totals=data["totals"])
+    if kind == SUBMIT_EVENT:
+        if data["blockers"]:
+            raise HTTPException(422, "本月还有待处理事项：" + "；".join(data["blockers"][:6]))
+        if pending and pending["status"] == "SUBMITTED" and pending["source_fingerprint"] == payload.source_fingerprint:
+            raise HTTPException(409, "此版已经提交，请等待东康核对")
+        if data["latest_confirmed"] and not pending and not data["detail_changed"]:
+            raise HTTPException(409, "当前全月依据已经确认")
+        version += 1
+        detail["snapshot"] = {key: data[key] for key in ("factory_id", "supplier_id", "supplier_name", "period",
+            "currency", "as_of", "source_fingerprint", "totals", "customers", "packaging", "lines")}
+        detail["snapshot"]["supplier_lines"] = [supplier_line(row) for row in data["lines"]]
+    else:
+        if not pending or pending["status"] != "SUBMITTED" or pending["source_fingerprint"] != payload.source_fingerprint:
+            raise HTTPException(409, "待核对版或其来源已变化，请仓库重新提交")
+        if kind == DISPUTE_EVENT:
+            if len(reason) < 4:
+                raise HTTPException(422, "请填写至少四字的异议原因")
+            detail["reason"] = reason
+    result = dict(version=version, status={SUBMIT_EVENT: "SUBMITTED", CONFIRM_EVENT: "CONFIRMED",
+                  DISPUTE_EVENT: "DISPUTED"}[kind], source_fingerprint=data["source_fingerprint"])
+    event = core._audit(db, user, factory, kind, ENTITY, identifier, dict(detail, version=version, result=result))
+    event.id = event_id
     db.commit()
-    return workspace(db, factory, payload.period, currency)
-
-
-def lock(db, user, payload) -> dict:
-    factory = core.require_carton_factory(payload.factory_id)
-    _permissions(db, user, factory)
-    supplier = core.get_active_supplier(db, factory, None)
-    currency = core.normalize_currency(payload.currency)
-    identifier = entity_id(supplier.id, payload.period, currency)
-    current = workspace(db, factory, payload.period, currency)
-    status = current["status"]
-    if status == "LOCKED":
-        raise HTTPException(409, "本月已锁定；如需修改请先解锁")
-    if status == "STALE":
-        raise HTTPException(409, "本月来源已变化，请重新提交供应商核对")
-    if status == "DISPUTED":
-        raise HTTPException(409, "供应商已提出异议：" + (current["disputed_reason"] or "请先处理") + "；处理后再提交核对")
-    if status == "SUBMITTED":
-        raise HTTPException(409, "供应商尚未确认本月金额，不能锁定")
-    if status != "CONFIRMED":
-        raise HTTPException(409, "请先提交供应商核对，由供应商确认后再锁定")
-    core._audit(db, user, factory, LOCK_EVENT, ENTITY, identifier, {
-        "totals": current["totals"], "fingerprint": current["source_fingerprint"],
-        "period": payload.period, "currency": currency,
-    })
-    db.commit()
-    return workspace(db, factory, payload.period, currency)
-
-
-def unlock(db, user, payload) -> dict:
-    factory = core.require_carton_factory(payload.factory_id)
-    _permissions(db, user, factory)
-    supplier = core.get_active_supplier(db, factory, None)
-    currency = core.normalize_currency(payload.currency)
-    identifier = entity_id(supplier.id, payload.period, currency)
-    current = workspace(db, factory, payload.period, currency)
-    if current["status"] != "LOCKED":
-        raise HTTPException(409, "本月尚未锁定，无需解锁")
-    reason = (payload.reason or "").strip()
-    if len(reason) < 4:
-        raise HTTPException(422, "请填写至少四个字的解锁原因")
-    core._audit(db, user, factory, UNLOCK_EVENT, ENTITY, identifier,
-                {"reason": reason, "fingerprint": current["source_fingerprint"]})
-    db.commit()
-    return workspace(db, factory, payload.period, currency)
-
-
-def _supplier_permission(user, factory: str, write: bool = False) -> None:
-    from app.services import carton_supplier_portal as portal
-    permission = "carton_supplier:approve" if write else "carton_supplier:read"
-    if not portal.supplier_permission(user, permission, factory):
-        raise HTTPException(403, "没有本厂供应商月结" + ("确认" if write else "查看") + "权限")
-
-
-def supplier_confirm(db, user, payload) -> dict:
-    factory = core.require_carton_factory(payload.factory_id)
-    _supplier_permission(user, factory, write=True)
-    supplier = core.get_active_supplier(db, factory, None)
-    currency = core.normalize_currency(payload.currency)
-    identifier = entity_id(supplier.id, payload.period, currency)
-    current = workspace(db, factory, payload.period, currency)
-    if current["status"] == "CONFIRMED" and not current["stale"]:
-        return current
-    if current["status"] == "LOCKED":
-        raise HTTPException(409, "本月已被本厂锁定，不能再修改确认")
-    if current["status"] == "STALE":
-        raise HTTPException(409, "本月金额已变化，请等本厂重新提交后再确认")
-    if current["status"] != "SUBMITTED":
-        raise HTTPException(409, "本厂尚未提交本月核对，暂不能确认")
-    core._audit(db, user, factory, CONFIRM_EVENT, ENTITY, identifier, {
-        "fingerprint": current["source_fingerprint"], "totals": current["totals"],
-    })
-    db.commit()
-    return workspace(db, factory, payload.period, currency)
-
-
-def supplier_dispute(db, user, payload) -> dict:
-    factory = core.require_carton_factory(payload.factory_id)
-    _supplier_permission(user, factory, write=True)
-    supplier = core.get_active_supplier(db, factory, None)
-    currency = core.normalize_currency(payload.currency)
-    identifier = entity_id(supplier.id, payload.period, currency)
-    current = workspace(db, factory, payload.period, currency)
-    if current["status"] == "LOCKED":
-        raise HTTPException(409, "本月已被本厂锁定，不能再提出异议")
-    if current["status"] not in {"SUBMITTED", "CONFIRMED"}:
-        raise HTTPException(409, "本厂尚未提交本月核对，暂不能提出异议")
-    reason = (payload.reason or "").strip()
-    if len(reason) < 4:
-        raise HTTPException(422, "请填写至少四个字的异议原因")
-    core._audit(db, user, factory, DISPUTE_EVENT, ENTITY, identifier,
-                {"reason": reason, "fingerprint": current["source_fingerprint"]})
-    db.commit()
-    return workspace(db, factory, payload.period, currency)
+    return result

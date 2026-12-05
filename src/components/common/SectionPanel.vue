@@ -7,10 +7,11 @@ defineProps<{
 }>()
 
 const heading = ref<HTMLHeadingElement>()
-function focusTitle() {
+function focusTitle(options?: FocusOptions) {
   if (!heading.value) return
   heading.value.tabIndex = -1
-  heading.value.focus()
+  heading.value.focus(options)
+  return heading.value
 }
 defineExpose({ focusTitle })
 </script>

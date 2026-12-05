@@ -1,20 +1,23 @@
 """File-backed QC originals and previews. Photo IDs and approval snapshots stay stable."""
+from collections import OrderedDict
 from contextvars import ContextVar
-from functools import wraps
-from threading import BoundedSemaphore
+from functools import lru_cache, wraps
+from threading import BoundedSemaphore, Lock
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import asyncio
 import json
 import logging
+import math
 import os
+import re
 import sqlite3
 import time
 import warnings
 from uuid import uuid4
 from fastapi import HTTPException
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 from app.core.config import settings
 
 # Also register in fresh export/read workers which have not processed an upload.
@@ -47,6 +50,226 @@ MIMES = {
 }
 DISPLAY_AS_PNG = {'MPO', 'HEIF', 'HEIC', 'AVIF', 'TIFF', 'BMP'}
 DISPLAY_MIME_FALLBACK = {'image/heif', 'image/heic', 'image/avif', 'image/tiff', 'image/bmp'}
+ANNOTATION_COORDS = ('x1', 'y1', 'x2', 'y2')
+TEXT_MARK_KEYS = {'type', 'text', 'x', 'y', 'size', 'rotation', 'color', 'background'}
+# Keep the accepted characters in the shared CJK fonts used for report images.
+TEXT_MARK_BODY = re.compile(r'[\n\x20-\x7e\u00c0-\u00ff\u3000\u4e00-\u9fa5\uff01-\uff5e'
+                            r'，。！？、；：‘’“”（）【】《》〈〉—–…·±×÷°℃℉≤≥≠φΦμµØø㎜①②③ΔΩ※％￥]+')
+TEXT_MARK_COLORS = {
+    'white': ('#ffffff', '#18202a'), 'black': ('#161b1b', '#ffffff'),
+    'red': ('#ff6a62', '#291412'), 'yellow': ('#ffd65d', '#281f11'),
+    'green': ('#70e796', '#182a1d'), 'blue': ('#6ecbff', '#142534'),
+}
+RENDER_CACHE_LIMIT = 64
+RENDER_CACHE_BYTES = 16 * 1024 * 1024
+_render_cache = OrderedDict()
+_render_cache_bytes = 0
+_render_cache_lock = Lock()
+
+
+def normalize_annotation(mark, *, strict=False):
+    if not isinstance(mark, dict):
+        return None
+    kind = mark.get('type')
+    if kind == 'text':
+        if set(mark) != TEXT_MARK_KEYS or not isinstance(mark['text'], str):
+            return None
+        body = mark['text'].strip()
+        if len(body) > 100 or body.count('\n') > 5 or not TEXT_MARK_BODY.fullmatch(body):
+            return None
+        if (type(mark['color']) is not str or mark['color'] not in TEXT_MARK_COLORS
+                or type(mark['background']) is not bool):
+            return None
+        bounds = {'x': (0, 1), 'y': (0, 1), 'size': (.025, .14), 'rotation': (-180, 180)}
+        if not all(type(mark[key]) in (int, float) and low <= mark[key] <= high
+                   for key, (low, high) in bounds.items()):
+            return None
+        return {**mark, 'text': body, **{key: round(float(mark[key]), 6) for key in bounds}}
+    if kind not in ('arrow', 'circle') or (strict and set(mark) != {'type', *ANNOTATION_COORDS}):
+        return None
+    coords = [mark.get(key) for key in ANNOTATION_COORDS]
+    if not all(type(value) in (int, float) and 0 <= value <= 1 for value in coords):
+        return None
+    x1, y1, x2, y2 = (round(float(value), 6) for value in coords) if strict else coords
+    if (x1, y1) == (x2, y2) or (kind == 'circle' and (x1 == x2 or y1 == y2)):
+        return None
+    return dict(type=kind, **dict(zip(ANNOTATION_COORDS, map(float, (x1, y1, x2, y2)))))
+
+
+def valid_annotations(annotations):
+    if not isinstance(annotations, list):
+        return []
+    return [normalized for mark in annotations[:40]
+            if (normalized := normalize_annotation(mark)) is not None]
+
+
+def decode_annotations(value):
+    try:
+        return valid_annotations(json.loads(value)) if value else []
+    except (ValueError, TypeError, RecursionError):
+        return []
+
+
+def has_annotation_table(conn):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='photo_annotations'"
+    ).fetchone() is not None
+
+
+def entry_photos_sql(conn):
+    if has_annotation_table(conn):
+        return """SELECT p.*, m.annotations FROM photos p
+            LEFT JOIN photo_annotations m ON m.photo_id=p.id
+            WHERE p.entry_id=? AND p.removed=0 ORDER BY p.created_at,p.id"""
+    return """SELECT *, NULL AS annotations FROM photos
+        WHERE entry_id=? AND removed=0 ORDER BY created_at,id"""
+
+
+def render_annotated(content, annotations, *, mime, quality):
+    """Render a derivative only; the caller has already checked access and revision."""
+    marks = valid_annotations(annotations)
+    if not marks:
+        return content, mime
+    key = (sha256(content).digest(), json.dumps(marks, sort_keys=True, separators=(',', ':')), quality)
+    with _render_cache_lock:
+        if key in _render_cache:
+            _render_cache.move_to_end(key)
+            return _render_cache[key]
+    return _render_cached(key, content, marks, quality)
+
+
+@bounded
+def _render_cached(key, content, marks, quality):
+    global _render_cache_bytes
+    # A different request may have populated the entry while we waited for a slot.
+    with _render_cache_lock:
+        if key in _render_cache:
+            _render_cache.move_to_end(key)
+            return _render_cache[key]
+    try:
+        with Image.open(BytesIO(content)) as original:
+            if original.width * original.height > 40_000_000:
+                raise HTTPException(422, '单张照片最多 4000 万像素，请缩小尺寸后重试')
+            source_format = original.format
+            ImageOps.exif_transpose(original, in_place=True)
+            base = original.convert('RGBA')
+        with base, _annotation_overlay(base.size, marks) as overlay:
+            with Image.alpha_composite(base, overlay) as composed:
+                image = composed.convert('RGB')
+        with image:
+            result = _encode_annotated(image, source_format, quality)
+    except (OSError, ValueError, EOFError, Image.DecompressionBombError):
+        raise HTTPException(422, '无法读取照片以合成标注') from None
+    size = len(result[0])
+    if size <= RENDER_CACHE_BYTES:
+        with _render_cache_lock:
+            previous = _render_cache.pop(key, None)
+            if previous is not None:
+                _render_cache_bytes -= len(previous[0])
+            _render_cache[key] = result
+            _render_cache_bytes += size
+            while len(_render_cache) > RENDER_CACHE_LIMIT or _render_cache_bytes > RENDER_CACHE_BYTES:
+                _, (evicted, _) = _render_cache.popitem(last=False)
+                _render_cache_bytes -= len(evicted)
+    return result
+
+
+def _annotation_overlay(size, marks):
+    width, height = size
+    scale = 2 if max(size) <= 2400 else 1
+    stroke = max(2.0, min(size) * .006) * scale
+    overlay = Image.new('RGBA', (width * scale, height * scale))
+    draw = ImageDraw.Draw(overlay)
+    # Match qc-photo-shapes.js: normalization, centered strokes and round arrow ends.
+    for thickness, color in ((stroke + max(2 * scale, stroke * .35), (40, 7, 6, 180)),
+                             (stroke, (248, 59, 56, 255))):
+        line_width = max(1, round(thickness))
+        half = line_width / 2
+        for mark in marks:
+            if mark['type'] == 'text':
+                continue
+            x1, x2 = (mark[key] * width * scale for key in ('x1', 'x2'))
+            y1, y2 = (mark[key] * height * scale for key in ('y1', 'y2'))
+            if mark['type'] == 'circle':
+                draw.ellipse((min(x1, x2) - half, min(y1, y2) - half,
+                              max(x1, x2) + half, max(y1, y2) + half),
+                             outline=color, width=line_width)
+                continue
+            angle = math.atan2(y2 - y1, x2 - x1)
+            head = min(stroke * 5.5, math.hypot(x2 - x1, y2 - y1) * .5)
+            start, tip = (x1, y1), (x2, y2)
+            wings = [(x2 - head * math.cos(angle + offset), y2 - head * math.sin(angle + offset))
+                     for offset in (.65, -.65)]
+            for endpoint in (start, *wings):
+                draw.line((endpoint, tip), fill=color, width=line_width)
+            for x, y in (start, tip, *wings):
+                draw.ellipse((x - half, y - half, x + half, y + half), fill=color)
+    for mark in marks:
+        if mark['type'] == 'text':
+            _draw_text_mark(overlay, mark)
+    return overlay.resize(size, Image.Resampling.LANCZOS) if scale > 1 else overlay
+
+
+@lru_cache(maxsize=1)
+def _text_mark_font_path():
+    windows = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts'
+    for path, index in (
+        (Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc'), 2),
+        (Path('/System/Library/Fonts/STHeiti Medium.ttc'), 1),
+        (windows / 'msyhbd.ttc', 0),
+    ):
+        if path.is_file():
+            return str(path), index
+    raise HTTPException(503, '验货照片文字标注所需的中文字体未就绪')
+
+
+def _draw_text_mark(overlay, mark):
+    # Keep this layout in sync with textLayout() in qc-photo-shapes.js.
+    width, height = overlay.size
+    lines = [line[index:index + 16] for line in mark['text'].split('\n')
+             for index in range(0, max(1, len(line)), 16)]
+    box_width = max(map(len, lines)) + .7
+    box_height = len(lines) * 1.24 + .32
+    radians = math.radians(mark['rotation'])
+    cos, sin = abs(math.cos(radians)), abs(math.sin(radians))
+    extent_x, extent_y = cos * box_width + sin * box_height, sin * box_width + cos * box_height
+    size = min(mark['size'] * min(width, height), width * .96 / extent_x, height * .96 / extent_y)
+    padding_x, padding_y = size * extent_x / 2, size * extent_y / 2
+    x = min(width - padding_x, max(padding_x, width * mark['x']))
+    y = min(height - padding_y, max(padding_y, height * mark['y']))
+    path, index = _text_mark_font_path()
+    font = ImageFont.truetype(path, max(1, round(size)), index=index)
+    color, contrast = TEXT_MARK_COLORS[mark['color']]
+    tile_width, tile_height = max(1, math.ceil(box_width * size)), max(1, math.ceil(box_height * size))
+    with Image.new('RGBA', (tile_width, tile_height)) as tile:
+        draw = ImageDraw.Draw(tile)
+        if mark['background']:
+            draw.rounded_rectangle((0, 0, tile_width - 1, tile_height - 1), radius=size * .22, fill=color)
+        for row, line in enumerate(lines):
+            line_y = tile_height / 2 + (row - (len(lines) - 1) / 2) * size * 1.24
+            draw.text((tile_width / 2, line_y), line, font=font, anchor='mm',
+                      fill=contrast if mark['background'] else color,
+                      stroke_width=0 if mark['background'] else max(1, round(size * .055)),
+                      stroke_fill=contrast)
+        with tile.rotate(-mark['rotation'], Image.Resampling.BICUBIC, expand=True) as rotated:
+            overlay.alpha_composite(rotated, (round(x - rotated.width / 2), round(y - rotated.height / 2)))
+
+
+def _encode_annotated(image, source_format, quality):
+    if quality == 'original' and source_format in DISPLAY_AS_PNG | {'PNG'}:
+        output = BytesIO()
+        image.save(output, 'PNG', optimize=True)
+        if output.tell() <= 32 * 1024 * 1024:
+            return output.getvalue(), 'image/png'
+    qualities = (settings.qc_photo_preview_quality,) if quality == 'preview' else (92,)
+    if quality == 'preview' and settings.qc_photo_preview_quality >= 70:
+        qualities = range(settings.qc_photo_preview_quality, 69, -5)
+    for jpeg_quality in qualities:
+        output = BytesIO()
+        image.save(output, 'JPEG', quality=jpeg_quality, subsampling=0, optimize=True, exif=b'')
+        if quality != 'preview' or output.tell() <= settings.qc_photo_preview_target_bytes:
+            break
+    return output.getvalue(), 'image/jpeg'
 
 
 def root():

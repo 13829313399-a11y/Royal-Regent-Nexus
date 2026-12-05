@@ -264,7 +264,7 @@ async def casdon_export(factory_id: str, schedule_file: UploadFile = File(...),
 
 
 @router.get("/lines")
-def list_lines(factory_id: str, customer_code: str = "", view: Literal["all", "unshipped", "shipped", "cancelled"] = "all",
+def list_lines(factory_id: str, customer_code: str = "", view: Literal["all", "unshipped", "shipped", "cancelled", "needs_info"] = "all",
                q: str = Query("", max_length=255), page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200),
                db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
@@ -349,6 +349,7 @@ async def import_orders(customer_code: str, request: Request, factory_id: str = 
     result = transaction(db, lambda: ledger.import_preview(db, preview=resolved,
         files=[(name, content, source_kind) for name, content in files] + [(schedule_name, schedule_content, "schedule")],
         source_kind=source_kind, actor=ledger.actor_name(current_user), reason=reconciliation_reason.strip() if reconcile_line else reason,
+        sync_buzzbee=(factory_id, customer_code, source_kind) == ("huaxing", "buzzbee", "formal"),
         reconcile_line=reconcile_line, expected_revision=expected_revision,
         authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id),
         controls={"preview_fingerprint": preview_fingerprint, "confirmed_issue_keys": sorted(actual_keys), "manual_overrides": overrides, "reason": reason}))

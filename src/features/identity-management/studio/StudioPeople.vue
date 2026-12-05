@@ -191,7 +191,7 @@ function readPerson(p: Person) {
                   >
                   <span
                     ><strong>{{ p.display_name }}</strong
-                    ><small>@{{ p.username }}</small></span
+                    ><small>{{ p.username }}</small></span
                   >
                 </button>
               </td>

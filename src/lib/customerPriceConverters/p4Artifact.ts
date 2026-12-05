@@ -204,6 +204,7 @@ function visibleProductName(rows: XlsxCellValue[][]) {
 export function parseP4InternalQuoteArtifact(
   buffer: ArrayBuffer,
   handoffMetadata: P4ArtifactMetadata = {},
+  acceptEditableIssue = false,
 ): P4InternalQuoteArtifact {
   let workbook: ReturnType<typeof parseXlsxWorkbook>
   try {
@@ -225,11 +226,15 @@ export function parseP4InternalQuoteArtifact(
   if (!isDirectIssue && text(approval.rows[3]?.[1]) !== 'P4 最终业务放行') {
     throw new P4ArtifactValidationError('当前工作簿不是 P4 最终业务放行文件')
   }
-  const expectedBoundary = isDirectIssue ? '报价版本已冻结，可交接客价转换台' : '最终业务放行完成，可交接客价转换台'
+  const approvalManifest = readApprovalManifest(approval.rows)
+  const editableIssue = acceptEditableIssue && isDirectIssue
+    && approvalManifest.get('release_stage') === 'p4_direct_issued'
+    && approvalManifest.get('source_frozen')?.toLowerCase() === 'false'
+  const expectedBoundary = editableIssue ? '输出文件保留，报价仍可修改；需锁定请在报价首页手动冻结'
+    : isDirectIssue ? '报价版本已冻结，可交接客价转换台' : '最终业务放行完成，可交接客价转换台'
   if (text(approval.rows[4]?.[1]) !== expectedBoundary) {
     throw new P4ArtifactValidationError('P4 放行边界标记缺失或已被修改')
   }
-  const approvalManifest = readApprovalManifest(approval.rows)
   const formulaVersion = approvalManifest.get('formula_version') || text(approval.rows[1]?.[3])
   const referenceSnapshotId = approvalManifest.get('reference_snapshot_id') || text(approval.rows[2]?.[1])
   if (!formulaVersion) {
@@ -312,13 +317,14 @@ export function parseP4InternalQuoteArtifact(
     ))) {
       throw new P4ArtifactValidationError(`${metadata.name || code} 的结构化分片元数据不一致`)
     }
-    if (metadata.isRequired && !(isDirectIssue ? ['sealed', 'not_applicable'] : ['approved', 'not_applicable']).includes(metadata.status)) {
+    const states = editableIssue ? ['draft', 'rejected'] : isDirectIssue ? ['sealed', 'not_applicable'] : ['approved', 'not_applicable']
+    if (metadata.isRequired && !states.includes(metadata.status)) {
       throw new P4ArtifactValidationError(`${metadata.name || code} 尚未最终通过`)
     }
     if (metadata.isRequired && metadata.dependencyStatus !== 'current') {
       throw new P4ArtifactValidationError(`${metadata.name || code} 依赖状态不是 current`)
     }
-    if (metadata.isRequired && ['approved', 'sealed'].includes(metadata.status) && metadata.calculationStatus !== 'valid') {
+    if (metadata.isRequired && metadata.status !== 'not_applicable' && metadata.calculationStatus !== 'valid') {
       throw new P4ArtifactValidationError(`${metadata.name || code} 计算状态不是 valid`)
     }
     if (metadata.isRequired && metadata.status === 'not_applicable' && metadata.calculationStatus !== 'not_applicable') {
@@ -326,7 +332,10 @@ export function parseP4InternalQuoteArtifact(
     }
     const payload = reconstructJson(chunkRows, 'payload', code)
     const calculation = reconstructJson(chunkRows, 'calculation', code)
-    if (metadata.isRequired && ['approved', 'sealed'].includes(metadata.status)) {
+    if (editableIssue && metadata.isRequired && (!metadata.calculationHash || !Object.keys(payload).length)) {
+      throw new P4ArtifactValidationError(`${metadata.name || code} 缺少本次直接输出的分段资料或计算记录`)
+    }
+    if (metadata.isRequired && metadata.status !== 'not_applicable') {
       if (text(calculation.calculation_hash as XlsxCellValue) !== metadata.calculationHash) {
         throw new P4ArtifactValidationError(`${metadata.name || code} 计算 hash 与结构化清单不一致`)
       }
@@ -354,7 +363,8 @@ export function parseP4InternalQuoteArtifact(
   return {
     templateVersion,
     structuredDataSchemaVersion,
-    quoteDate: text(handoffMetadata.quoteDate) || text(customerMapping?.quote_date as XlsxCellValue),
+    quoteDate: (acceptEditableIssue && text(customerMapping?.quote_date as XlsxCellValue))
+      || text(handoffMetadata.quoteDate) || text(customerMapping?.quote_date as XlsxCellValue),
     quoteNo: text(handoffMetadata.quoteNo) || text(customerMapping?.quote_no as XlsxCellValue) || (isLegacySummaryLayout ? text(summary.rows[1]?.[1]) : ''),
     versionLabel: text(handoffMetadata.versionLabel) || text(customerMapping?.version_label as XlsxCellValue) || (isLegacySummaryLayout ? text(summary.rows[1]?.[3]) : ''),
     customer: text(handoffMetadata.customer) || text(customerMapping?.customer as XlsxCellValue) || (isLegacySummaryLayout ? text(summary.rows[1]?.[5]) : ''),

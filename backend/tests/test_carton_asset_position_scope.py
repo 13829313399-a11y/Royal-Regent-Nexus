@@ -124,10 +124,11 @@ def test_fixed_sales_http_old_and_quick_routes_and_authorized_warehouse_admin(mo
         assert client.get(BASE, params={**F, 'owner_department': 'pmc-warehouse'}).status_code == 403
         assert {x['id'] for x in ok(client.get(BASE, params=F))['items']} == {business['id'], warehouse['id'], *(x['id'] for x in photos)}
         assert {x['id'] for x in ok(client.get('/api/carton-mark/assets', params=F))} == {business['id'], warehouse['id'], *(x['id'] for x in photos)}
-        old_upload = ok(client.post('/api/carton-mark/assets/batch', data={**F, 'options_json': json.dumps([
+        old_upload = client.post('/api/carton-mark/assets/batch', data={**F, 'options_json': json.dumps([
             dict(owner_department='pmc-warehouse', status='PENDING')])},
-            files=[('files', ('legacy.png', photo_bytes(), 'image/png'))]))[0]
-        assert old_upload['status'] == 'failed' and old_upload['asset'] is None
+            files=[('files', ('legacy.png', photo_bytes(), 'image/png'))])
+        assert old_upload.status_code == 403
+        assert '归属部门' in old_upload.json()['detail']
         assert client.post('/api/carton-mark/assets/photo-groups', params=F,
             json=dict(assets=[dict(id=x['id'], revision=x['revision']) for x in photos])).status_code == 403
         for asset in [evidence]:

@@ -68,15 +68,19 @@ const standardNavigationItems = [
   { id: 'feedback' as const, label: '反馈与答复', icon: MessagesSquare },
 ]
 const huakangBSections = new Set<CustomerOrderCenterSection>(['jp-intake', 'ledger', 'customer-schedule', 'materials', 'feedback'])
+const integratedLedger = computed(() => activeFactory.value.id === 'huaxing')
+const ledgerView = ref<'all' | 'needs_info'>('all')
 const navigationItems = computed(() => activeFactory.value.id === 'huakang-b'
   ? [{ id: 'jp-intake' as const, label: 'JP问单录入', icon: FileInput }, ...standardNavigationItems.filter(item => huakangBSections.has(item.id))]
-  : standardNavigationItems)
+  : standardNavigationItems.filter(item => !integratedLedger.value || (item.id !== 'schedule' && item.id !== 'exceptions')))
 function normalizeSection(section: CustomerOrderCenterSection): CustomerOrderCenterSection {
   if (activeFactory.value.id === 'huakang-b' && !huakangBSections.has(section)) return 'jp-intake'
   if (activeFactory.value.id !== 'huakang-b' && section === 'jp-intake') return 'ledger'
   return section
 }
 watch(() => activeFactory.value.id, factory => {
+  ledgerView.value = 'all'
+  if (factory === 'huaxing' && (activeSection.value === 'schedule' || activeSection.value === 'exceptions')) activeSection.value = 'ledger'
   if (factory === 'huakang-b') activeSection.value = focusedOrderId.value ? 'ledger' : 'jp-intake'
   else if (activeSection.value === 'jp-intake') activeSection.value = 'ledger'
 }, { immediate: true })
@@ -89,6 +93,13 @@ watch(() => route.query.section, section => {
 }, { immediate: true })
 watch(() => activeFactory.value.id, () => { materialsSearch.value = '' })
 
+watch(() => [route.query.factory, route.query.section, activeFactory.value.id], () => {
+  if (integratedLedger.value && route.query.factory === 'huaxing' && !focusedOrderId.value
+    && (route.query.section === 'schedule' || route.query.section === 'exceptions')) {
+    navigate(route.query.section)
+  }
+}, { immediate: true })
+
 function reportProblem(context?: FeedbackContext) {
   feedbackHub.value?.openComposer(context ?? {
     ...orderWorkspace.value?.feedbackContext(),
@@ -98,6 +109,10 @@ function reportProblem(context?: FeedbackContext) {
 }
 
 function navigate(section: CustomerOrderCenterSection) {
+  if (integratedLedger.value) {
+    ledgerView.value = section === 'exceptions' ? 'needs_info' : 'all'
+    if (section === 'schedule' || section === 'exceptions') section = 'ledger'
+  }
   section = normalizeSection(section)
   if (section !== 'ledger') clearFocusedOrder()
   activeSection.value = section
@@ -223,6 +238,8 @@ function navigate(section: CustomerOrderCenterSection) {
         :active-section="activeSection"
         :factory-id="activeFactory.id"
         :factory-name="activeFactory.shortName"
+        :integrated-ledger="integratedLedger"
+        :initial-ledger-view="ledgerView"
         :focus-line-id="focusedOrderId"
         :initial-customer-code="initialCustomerCode"
         @close-order="clearFocusedOrder"

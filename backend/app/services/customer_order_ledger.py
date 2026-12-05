@@ -54,8 +54,11 @@ def digest(value) -> str:
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _edu_identity_key(row: dict, product: str) -> str | None:
+def _edu_identity_key(row: dict, product: str, *, legacy_po: bool = False) -> str | None:
+    from app.services.huaxing_order_legacy.edu_schedule import normalize_edu_po
     contract, po = (str(row.get(key) or "").strip().casefold() for key in ("contract_no", "po_no"))
+    if not legacy_po:
+        po = normalize_edu_po(po).casefold()
     return digest(["edu-po", contract, po, product]) if contract or po else None
 
 
@@ -87,13 +90,14 @@ def resolve_existing_line(db: Session, factory: str, customer: str, row: dict,
         raise HTTPException(409, "EDU 订单身份归属异常，请先核对当前厂区台账")
 
     product = normalize_edu_item(row.get("product_no")).casefold()
-    # Only the evidenced short EDU layout can have a legacy four-digit identity.
-    if normalize_edu_item(product + "0000").casefold() != product:
-        return direct
+    # Every full SKU can own an old annotated-PO identity. Only the evidenced
+    # short layout may also match legacy four-digit product representations.
+    has_legacy_tail = normalize_edu_item(product + "0000").casefold() == product
     stored_product = func.lower(func.trim(Line.product_no))
+    product_scope = or_(stored_product == product, stored_product.like(product + "____")) if has_legacy_tail else stored_product == product
     scoped = {line.id: line for line in db.scalars(select(Line).where(
         Line.factory_id == factory, Line.customer_code == customer,
-        or_(stored_product == product, stored_product.like(product + "____"))))
+        product_scope))
         if normalize_edu_item(line.product_no).casefold() == product}
     candidates = {}
     if scoped:
@@ -111,7 +115,8 @@ def resolve_existing_line(db: Session, factory: str, customer: str, row: dict,
             # resolves previous contract/PO aliases retained by explicit reconciliation.
             complete = full_edu_item(old_product, data.get('source_product_no')).casefold()
             exact = _edu_identity_key(data, complete)
-            proven = raw in owned[line_id] or normalized in owned[line_id] or exact in owned[line_id]
+            legacy = {_edu_identity_key(data, p, legacy_po=True) for p in (old_product, normalize_edu_item(old_product).casefold(), complete)}
+            proven = bool(({raw, normalized, exact} | legacy) & owned[line_id])
             if proven and complete != product:
                 complete_identities[line_id].add(complete)
             if exact == identity and proven:
@@ -138,6 +143,9 @@ def resolve_existing_line(db: Session, factory: str, customer: str, row: dict,
 
 
 def _same_edu_import_representation(key: str, data: dict, line: Line) -> bool:
+    if key == 'po_no':
+        from app.services.huaxing_order_legacy.edu_schedule import normalize_edu_po
+        return normalize_edu_po(data.get(key)).casefold() == normalize_edu_po(line.data.get(key)).casefold()
     if key == "edu_reservation_row":
         return True  # An uploaded workbook coordinate is not a persisted order fact.
     if key in {"source_order_date", "source_ship_date"} and not line.data.get(key):
@@ -385,10 +393,45 @@ def _apply_jakks_cancellation(db, row, factory, customer, actor, sources, peers,
     return line, ''
 
 
+def _same_zuru_contact_representation(db, key, row, line, sources):
+    """Same original PDF, corrected physical cell; do not duplicate or amend an old order."""
+    if (key != 'merchandiser' or line.customer_code != 'zuru'
+            or not isinstance(row.get('_zuru_legacy_merchandiser'), str)
+            or row.get('merchandiser') != row.get('_zuru_source_merchandiser')
+            or row['_zuru_legacy_merchandiser'] != line.data.get('merchandiser')):
+        return False
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    return any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_zuru_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources)
+
+
+def _seasons_parser_replay_fields(db, row, line, sources):
+    """Prove an old display extraction from the same linked original, not a revision."""
+    if line.factory_id not in {'huaxing', 'huakang-d'} or line.customer_code != 'seasons':
+        return set()
+    legacy, current = row.get('_seasons_legacy_fields'), row.get('_seasons_source_fields')
+    if not isinstance(legacy, dict) or not isinstance(current, dict):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_seasons_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources):
+        return set()
+    return {key for key in ('product_name_en', 'product_name_zh', 'packaging', 'standard', 'reference_no', 'po_no', 'production_no')
+            if key in legacy and key in current and row.get(key) == current[key]
+            and line.data.get(key) == legacy[key]}
+
+
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
-                   actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None, authorize_dispatch=None) -> dict:
+                   actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
+                   authorize_dispatch=None, sync_buzzbee=False) -> dict:
     factory = preview["factory_id"]
     customer = preview["customer_code"]
+    scheduled = []
+    if sync_buzzbee:
+        from .buzzbee_schedule import reserve
+        reserve(db)
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
     if reconcile_line:
         if any(row.get('document_kind') == 'cancellation' for row in details):
@@ -413,6 +456,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         sources.append(source)
     created = 0
     cancellation_warnings = []
+    parser_replay_warnings = []
     cancellation_rows = [r for r in details if factory == "huadeng" and customer == "jakks" and r.get("document_kind") == "cancellation"]
     lines = []
     seen = set()
@@ -468,6 +512,17 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
             alias = db.get(Identity, (factory, customer, identity))
             line = db.get(Line, alias.line_id) if alias else None
+        if line is None and not reconcile_line and factory in {'huaxing', 'huakang-d'} and customer == 'seasons':
+            legacy_fields = row.get('_seasons_legacy_fields') or {}
+            if legacy_fields.get('reference_no') and legacy_fields['reference_no'] != row.get('reference_no'):
+                legacy_row = {**row, **legacy_fields}
+                previous = resolve_existing_line(db, factory, customer, legacy_row)
+                if previous:
+                    proven = _seasons_parser_replay_fields(db, row, previous, sources)
+                    if previous.quantity == qty and all(key in IMPORT_METADATA_FIELDS or key in proven
+                            or value == previous.data.get(key) for key, value in data.items()):
+                        line = previous
+        replay_fields = _seasons_parser_replay_fields(db, row, line, sources) if line and not reconcile_line else set()
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
         if transition == 'upgrade':
             lock_line(db, line, line.revision)
@@ -501,6 +556,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 and not (customer == 'edu' and _same_edu_import_representation(key, data, line))
                 and not _same_360_shipping_item_representation(key, data, line)
                 and not _same_jakks_source_metadata(key, data, line)
+                and not _same_zuru_contact_representation(db, key, row, line, sources)
+                and key not in replay_fields
                 and data.get(key) != line.data.get(key)]
             if line.quantity != qty or changed_fields:
                 # An advisory must not become an unrequested amendment. Keep a
@@ -512,6 +569,10 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 alias = db.get(Identity, (factory, customer, identity))
                 line = db.get(Line, alias.line_id) if alias else db.scalar(select(Line).where(
                     Line.factory_id == factory, Line.customer_code == customer, Line.identity_key == identity))
+            elif any(data.get(key) != line.data.get(key) for key in replay_fields):
+                parser_replay_warnings.append(
+                    f"{reference} / {product}：同一原件已保存，本次识别修正未重复新增数量；"
+                    '下载排期使用本次识别值，已存台账及历史版本保留，需更正旧记录时请在台账核对修改。')
         if reconcile_line:
             incoming_product = full_edu_item(product, row.get('source_product_no')) if customer == "edu" else product
             existing_product = full_edu_item(reconcile_line.product_no, reconcile_line.data.get('source_product_no')) if customer == "edu" else reconcile_line.product_no
@@ -548,6 +609,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             db.flush()
             record_version(db, line, reason or "保存原始 PO 明细（业务提醒保留）", actor)
             created += 1
+        if sync_buzzbee:
+            scheduled.append((line, row))
         if alias is None:
             db.add(Identity(factory_id=factory, customer_code=customer, identity_key=identity, line_id=line.id))
         for source in sources:
@@ -560,10 +623,18 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     if not lines and not cancellation_warnings:
         raise HTTPException(400, "当前批次没有可保存的订单明细")
     db.flush()
-    return {"items": [line_out(db, line) for line in lines], "created_count": created,
+    schedule_result = {}
+    if sync_buzzbee:
+        from .buzzbee_schedule_po import sync_confirmed
+        report = sync_confirmed(db, scheduled, actor)
+        schedule_result["schedule_sync"] = report
+        schedule_warnings = report["warnings"]
+    else:
+        schedule_warnings = []
+    return {**schedule_result, "items": [line_out(db, line) for line in lines], "created_count": created,
             "existing_count": len(lines) - created, "reconciled_count": 1 if reconcile_line else 0,
             "advisory_count": sum(bool(line.data.get("intake_notice")) for line in lines),
-            "warnings": cancellation_warnings, "unapplied_count": len(cancellation_warnings)}
+            "warnings": cancellation_warnings + schedule_warnings + parser_replay_warnings, "unapplied_count": len(cancellation_warnings)}
 
 
 def amend(db: Session, line: Line, body, actor: str, *, authorize_dispatch=None) -> None:
@@ -590,9 +661,12 @@ def amend(db: Session, line: Line, body, actor: str, *, authorize_dispatch=None)
     previous_version = line.version
     notices = []
     if qty != line.quantity:
-        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount", "total_amount", "total_cartons"):
+        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount_cny", "amount", "total_amount", "total_cartons"):
             if key in data:
                 data[key] = ""
+        if line.customer_code == "zuru" and "amount_cny" in data:
+            from .customer_order_zuru import refresh_cny_notice
+            refresh_cny_notice(data)
         if line.factory_id == "huaxing" and line.customer_code == "shushupapa":
             price = data.get("unit_price_usd")
             price_text = "" if price is None else str(price).strip()

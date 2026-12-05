@@ -29,7 +29,19 @@ const factories = computed(() => [...new Set(props.factories?.map(row => row.fac
 const context = computed(() => JSON.stringify([factories.value, props.viewerKey, props.internal, props.sourceId]))
 const scoped = computed(() => tasks.value.filter(row => !props.sourceId || row.source_id === props.sourceId))
 // Category selection only filters presentation; the scope, drafts and polling stay mounted.
-const selected = computed(() => scoped.value.filter(row => !props.sourceKinds || props.sourceKinds.includes(row.source_kind)))
+function taskCategory(row: SupplierChangeTask): SupplierChangeTask['source_kind'] {
+  if (row.source_kind === 'REGULAR' && (row.order_kind === 'SAMPLE' || row.order_kind === 'WORKSHOP_MISC')) return 'SPECIAL'
+  return row.source_kind
+}
+function taskLabel(row: SupplierChangeTask) {
+  if (row.source_kind === 'PRINT') return row.print_split?.print_changed === false ? '拆单 · 沿用原印刷' : '拆单 · 印刷不同'
+  if (row.source_kind === 'REPLENISHMENT') return row.responsibility === 'SUPPLIER' ? '补单 · 供应商责任' : '补单 · 我方责任'
+  if (row.order_kind === 'SAMPLE') return '样板单'
+  if (row.order_kind === 'WORKSHOP_MISC') return '车间杂单'
+  if (row.order_kind === 'SUPPLIER_GIFT') return '历史赠品'
+  return row.source_kind === 'SPECIAL' ? '样板 / 杂单' : '正式订单'
+}
+const selected = computed(() => scoped.value.filter(row => !props.sourceKinds || props.sourceKinds.includes(taskCategory(row))))
 const pending = computed(() => selected.value.filter(row => row.pending))
 const buckets = computed(() => ({
   pending: pending.value,
@@ -53,8 +65,8 @@ const pendingLabel = computed(() => loading.value ? '读取中…' : readError.v
   : props.taskFilter ? `${filtered.value.length} 项符合所选分类` : `${pending.value.length} 项待确认`)
 watch(() => ({ loading: loading.value, error: readError.value, counts: {
   PRINT: scoped.value.filter(row => row.pending && row.source_kind === 'PRINT').length,
-  REGULAR: scoped.value.filter(row => row.pending && row.source_kind === 'REGULAR').length,
-  SPECIAL: scoped.value.filter(row => row.pending && row.source_kind === 'SPECIAL').length,
+  REGULAR: scoped.value.filter(row => row.pending && taskCategory(row) === 'REGULAR').length,
+  SPECIAL: scoped.value.filter(row => row.pending && taskCategory(row) === 'SPECIAL').length,
   REPLENISHMENT: scoped.value.filter(row => row.pending && row.source_kind === 'REPLENISHMENT').length,
 }, stats: {
   pending: buckets.value.pending.length,
@@ -176,7 +188,7 @@ onBeforeUnmount(() => { generation++; controller.abort(); readController.abort()
     <p v-else-if="!loading && !visible.length && !error" class="mt-3 text-xs text-slate-600">{{ props.taskFilter ? '当前分类暂无通知。' : showClosed ? '暂无可查看的版本回执。' : '当前没有待明确确认的版本。' }}</p>
     <div class="mt-3 divide-y" :class="embedded ? 'divide-slate-200' : 'divide-amber-200'">
       <details v-for="row in visible" :key="key(row)" class="py-3">
-        <summary class="cursor-pointer break-words text-xs leading-6 [overflow-wrap:anywhere]"><b>{{ factoryName(row.factory_id) }} · {{ row.document_no }}</b><span class="ml-2">{{ row.source_kind === 'PRINT' ? (row.print_split?.print_changed === false ? '拆单 · 沿用原印刷' : '拆单 · 印刷不同') : row.source_kind === 'SPECIAL' ? '样板 / 杂单' : row.source_kind === 'REPLENISHMENT' ? `补单 · ${row.responsibility === 'SUPPLIER' ? '供应商责任' : '我方责任'}` : '正式订单' }}</span><span class="ml-2 font-semibold" :class="row.is_cancellation || row.status === 'DISPUTED' ? 'text-red-800' : 'text-amber-900'">{{ row.is_cancellation && row.pending ? '待确认收到停止通知' : labels[row.status] || row.status }}</span><span class="ml-2 text-slate-500">{{ row.read ? '已读，回执单独记录' : '未记录查看' }}<template v-if="row.overdue"> · 已隔 {{ row.age_days }} 天</template></span></summary>
+        <summary class="cursor-pointer break-words text-xs leading-6 [overflow-wrap:anywhere]"><b>{{ factoryName(row.factory_id) }} · {{ row.document_no }}</b><span class="ml-2">{{ taskLabel(row) }}</span><span class="ml-2 font-semibold" :class="row.is_cancellation || row.status === 'DISPUTED' ? 'text-red-800' : 'text-amber-900'">{{ row.is_cancellation && row.pending ? '待确认收到停止通知' : labels[row.status] || row.status }}</span><span class="ml-2 text-slate-500">{{ row.read ? '已读，回执单独记录' : '未记录查看' }}<template v-if="row.overdue"> · 已隔 {{ row.age_days }} 天</template></span></summary>
         <div class="mt-3 min-w-0 space-y-4 text-xs [overflow-wrap:anywhere]">
           <section class="rounded-lg border border-slate-200 bg-slate-50 p-3" aria-label="当前发布版本">
             <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">

@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+from unicodedata import normalize as unicode_normalize
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -19,6 +20,7 @@ from app.models.carton_procurement import CartonAuditEvent, CartonCustomer, Cart
 from app.models.carton_positions import CartonLocation, CartonPositionEntry
 from app.services import carton_positions as positions
 from app.services.carton_history_wide import date_value, number
+from app.services.carton_material_identity import carton_dimension_tokens, dimension_unit
 from app.services.carton_procurement_imports import _cell, _header_mapping, _sheet_rows, _text
 from app.services.carton_procurement import MAX_IMPORT_BYTES, _audit, _ensure_period_open, _lock_receipt_factory, get_active_customer_by_name, require_carton_factory
 from app.schemas.carton_procurement import CartonHistoryInventoryImportOut
@@ -98,9 +100,19 @@ def inbound_time(value, datemode, source):
         fail(source, "入库时间必须是带四位年份的完整日期或时间，例如 2026-09-02 或 2026-09-02 09:30；请在文件中补齐")
 
 
+def _specification_unit(spec):
+    unit = dimension_unit(unicode_normalize("NFKC", spec))
+    return "in" if unit == "inch" else unit
+
+
 def dimensions(spec):
-    clean=re.sub(r"(?:cm|in|厘米|英寸)\s*$","",str(spec),flags=re.I).strip()
-    parts=re.split(r"\s*[×xX*]\s*",clean)
+    parsed = carton_dimension_tokens(spec)
+    if parsed is not None:
+        parts, _ = parsed
+    else:
+        # Preserve the previously accepted numeric formats in old opening files.
+        clean = re.sub(r"(?:cm|in|厘米|英寸)\s*$", "", spec, flags=re.I).strip()
+        parts = re.split(r"\s*[×xX*]\s*", clean)
     if len(parts) not in (2,3): return None
     try:
         values=tuple(Decimal(p) for p in parts)
@@ -176,8 +188,7 @@ def parse_rows(filename,content,options):
                 if any(v is None for v in vals): fail(source,"长、宽、高均须填写，平卡高度可填0")
                 dimension_values=tuple(vals)
             if explicit_spec:
-                unit_match=re.search(r"(cm|in|mm|厘米|英寸|毫米)\s*$",explicit_spec,re.I)
-                spec_unit={"厘米":"cm","英寸":"in"}.get(unit_match.group(1).lower(),unit_match.group(1).lower()) if unit_match else options.dimension_unit
+                spec_unit = _specification_unit(explicit_spec) or options.dimension_unit
                 if spec_unit!=options.dimension_unit: fail(source,"规格中的尺寸单位与批次设置不一致")
                 spec_values=dimensions(explicit_spec)
                 if spec_values is None: fail(source,"规格须为长×宽×高，单位在导入设置中选择")
@@ -238,7 +249,7 @@ def _preview(db,factory,filename,content,options):
     lines=list(db.scalars(select(CartonOrderLine).where(CartonOrderLine.factory_id==factory)))
     closings=list(db.scalars(select(CartonClosing).where(CartonClosing.factory_id==factory)))
     parts=list(db.scalars(select(CartonPositionEntry).where(CartonPositionEntry.factory_id==factory)))
-    evidence={"version":7,"factory":factory,"file":hashlib.sha256(content).hexdigest(),"options":options.model_dump(),
+    evidence={"version":8,"factory":factory,"file":hashlib.sha256(content).hexdigest(),"options":options.model_dump(),
         "retired_openings":sorted(retired),
         "customers":sorted((r.id,r.revision,r.customer_name,r.status) for r in customers),
         "locations":sorted((r.id,r.revision,r.warehouse,r.bin_code,r.status) for r in locations),
@@ -259,6 +270,7 @@ def _preview(db,factory,filename,content,options):
     for p in parts:
         if p.movement_id: parts_by_movement[p.movement_id].append(p)
     existing={}
+    conflicting_linked_openings = set()
     for movement in movements:
         if movement.source_type!="HISTORY_INVENTORY" or movement.id in retired: continue
         allocations=parts_by_movement[movement.id]
@@ -266,8 +278,12 @@ def _preview(db,factory,filename,content,options):
         saved={key:getattr(movement,key) for key in ("customer_code","contract_no","item_no","packaging_type","paper_quality","specification","unit")}
         saved["location_id"]=allocations[0].location_id
         linked=line_by_id.get(movement.order_line_id)
-        if linked and linked.dimension_unit in {"cm","in"} and dimensions(linked.specification):
-            saved["specification"]=" × ".join(format(v.normalize(),"f") for v in dimensions(linked.specification))+" "+linked.dimension_unit
+        if linked and linked.dimension_unit in {"cm", "in"}:
+            unit = linked.dimension_unit
+            if any(_specification_unit(spec) not in ("", unit) for spec in (linked.specification, movement.specification)):
+                conflicting_linked_openings.add(movement.id)
+            elif linked_dimensions := dimensions(linked.specification):
+                saved["specification"] = " × ".join(format(v.normalize(), "f") for v in linked_dimensions) + " " + unit
         existing.setdefault(semantic(saved),[]).append(movement)
     groups=defaultdict(list);prepared=[];totals={}
     for row in rows:
@@ -297,14 +313,18 @@ def _preview(db,factory,filename,content,options):
             matches=[line for line in lines if line.customer_code==row["customer_code"] and normalize(line.item_no)==normalize(row["item_no"])
                 and row["contract_no"] and normalize(line.contract_no)==normalize(row["contract_no"])
                 and line.packaging_type==row["packaging_type"] and line.paper_quality==row["paper_quality"] and line.unit==row["unit"]
-                and line.dimension_unit==options.dimension_unit and dimensions(line.specification)==row["dimensions"]]
+                and line.dimension_unit==options.dimension_unit
+                and _specification_unit(line.specification) in ("", options.dimension_unit)
+                and dimensions(line.specification)==row["dimensions"]]
             key=semantic(row)
-            uncertain_openings=[movement for movement in movements if movement.source_type=="HISTORY_INVENTORY" and movement.id not in retired and not movement.order_line_id
+            uncertain_openings=[movement for movement in movements if movement.source_type=="HISTORY_INVENTORY" and movement.id not in retired
+                and (movement.id in conflicting_linked_openings
+                     or (not movement.order_line_id and not _specification_unit(movement.specification)))
                 and all(normalize(getattr(movement,field))==normalize(row[field]) for field in ("customer_code","contract_no","item_no","packaging_type","paper_quality","unit"))
-                and dimensions(movement.specification)==row["dimensions"] and not re.search(r"(?:cm|in|厘米|英寸)\s*$",movement.specification,re.I)
+                and dimensions(movement.specification)==row["dimensions"]
                 and any(part.location_id==loc.id for part in parts_by_movement[movement.id])]
             if uncertain_openings:
-                fail(row["source"],"已有同纸品同数字规格的期初记录未明确尺寸单位，请先核实旧记录，不能猜测合并或再次入账")
+                fail(row["source"],"已有同纸品同数字规格的期初记录未明确尺寸单位或存在单位冲突，请先核实旧记录，不能猜测合并或再次入账")
             if len(matches)==1:
                 row.update(order_line_id=matches[0].id,posting_specification=matches[0].specification)
                 row["warnings"].append("按相同尺寸单位唯一关联正式纸品；仅恢复期初库存，不增加到货进度")

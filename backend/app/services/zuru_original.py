@@ -14,6 +14,7 @@ from openpyxl.utils.datetime import from_excel, CALENDAR_MAC_1904, CALENDAR_WIND
 
 NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 REL = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+MAX_DATA_CELLS = 1000000
 
 
 def xml_bytes(archive, path):
@@ -84,9 +85,6 @@ class SourceBook:
                 number = int(node.get('r', '0'))
                 values, formulas = {}, set()
                 for cell in node.findall(f'{NS}c'):
-                    count += 1
-                    if count > 1000000:
-                        raise ValueError(f'{self.name}/{sheet} 实际单元格过多，请拆分排期')
                     address = cell.get('r', '')
                     match = re.fullmatch(r'([A-Z]{1,3})([1-9][0-9]*)', address)
                     if not match or int(match[2]) != number:
@@ -106,6 +104,13 @@ class SourceBook:
                             raise ValueError('Excel 文本索引不正确') from exc
                     elif cell.get('t') == 'inlineStr':
                         value = ''.join(t.text or '' for t in cell.iter(f'{NS}t'))
+                    # Excel/WPS often persist millions of empty styled cells.
+                    # The archive byte ceiling still bounds scanning; only data
+                    # and formulas consume the meaningful-cell budget.
+                    if value not in (None, '') or column in formulas:
+                        count += 1
+                        if count > MAX_DATA_CELLS:
+                            raise ValueError(f'{self.name}/{sheet} 有效数据单元格过多，请拆分排期')
                     if value not in (None, ''):
                         if len(value) > 50000:
                             raise ValueError('单元格文本超出限制')

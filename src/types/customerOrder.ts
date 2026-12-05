@@ -10,6 +10,7 @@ export interface CustomerOrderIssue {
   can_edit?: boolean
   edit_field?: string
   edit_label?: string
+  edit_value?: string
   edit_input_type?: 'text' | 'number' | 'date' | string
 }
 
@@ -65,6 +66,8 @@ export interface CustomerOrderPreviewRow {
   amount_hkd: string
   unit_price_usd?: string
   amount_usd?: string
+  unit_price_cny?: string
+  amount_cny?: string
   packaging: string
   line_q: string
   customer_q: string
@@ -85,6 +88,11 @@ export interface WarehouseScheduleSyncResult {
 }
 
 export interface CustomerOrderImportPreview {
+  generation_notice?: {
+    mode: 'standard' | 'pending'
+    unrecognized_file_count: number
+    message: string
+  } | null
   ai_recognition?: {
     state: 'complete' | 'partial' | 'unavailable'
     files: number

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="470" viewBox="0 0 1080 470" role="img" aria-labelledby="title desc">
-  <title id="title">旧订单要不要导入</title><desc id="desc">先对照原账，分清总量、已收、已用、现存和未到货数量。；现存余货走“期初库存”；部分已收的旧单，先请负责人核实再导入。；核实历史模板的每项纸品需求和预览待收量，只衔接未到部分。</desc>
+  <title id="title">旧订单要不要导入</title><desc id="desc">先对照原账，分清总量、已收、已用、现存和未到货数量。；现存余货走“期初库存”；部分已收的旧单，先请负责人核实再导入。；核实历史模板的每项纸品需求和预览待收量，只衔接未到部分。；系统里已有的旧在办样板或杂单，从原单续办。收料时打开原送货单，只填写本批实到；退货从原需求的“按原收料退货”办理。</desc>
   <rect width="1080" height="470" rx="20" fill="#f1f5f9"/>
   <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
     <text x="28" y="43" font-size="27" font-weight="700" fill="#0f172a">旧订单要不要导入</text>
@@ -19,5 +19,10 @@
       <text x="760" y="141" text-anchor="middle" fill="white" font-size="21" font-weight="700">3</text>
       <text x="790" y="141" fill="#0f766e" font-size="19" font-weight="700">最后处理 / 检查</text>
       <text x="746" y="185" font-size="20" fill="#334155"><tspan x="746" dy="0">核实历史模板的每项纸品需求和</tspan><tspan x="746" dy="32">预览待收量，只衔接未到部分。</tspan></text>
+      <rect x="1072" y="100" width="328" height="266" rx="16" fill="white" stroke="#cbd5e1"/>
+      <circle cx="1108" cy="134" r="18" fill="#0f766e"/>
+      <text x="1108" y="141" text-anchor="middle" fill="white" font-size="21" font-weight="700">4</text>
+      <text x="1138" y="141" fill="#0f766e" font-size="19" font-weight="700">undefined</text>
+      <text x="1094" y="185" font-size="20" fill="#334155"><tspan x="1094" dy="0">系统里已有的旧在办样板或杂单，</tspan><tspan x="1094" dy="32">从原单续办。收料时打开原送货</tspan><tspan x="1094" dy="32">单，只填写本批实到；退货从原</tspan><tspan x="1094" dy="32">需求的“按原收料退货”办理。</tspan></text>
       <rect x="28" y="382" width="1024" height="70" rx="12" fill="#ccfbf1"/><text x="48" y="408" font-size="20" fill="#115e59"><tspan x="48" dy="0">已在仓的货和未到货需求分开衔接，不重复计算。</tspan></text>
   </g></svg>

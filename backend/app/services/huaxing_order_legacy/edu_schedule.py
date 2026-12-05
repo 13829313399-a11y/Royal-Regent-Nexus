@@ -54,6 +54,27 @@ def normalize_text(value: Any) -> str | None:
     return value or None
 
 
+def normalize_edu_po(value) -> str:
+    """Extract one explicitly labelled PO, keeping ambiguous source text intact."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(int(value)) if math.isfinite(value) and value == int(value) else str(value)
+    text = normalize_text(value) or ''
+    label = r'PO(?:\s*[#＃:：]\s*|\s+|(?=\d))'
+    matches = re.findall(r'(?<![A-Za-z0-9])' + label + r'([A-Za-z0-9][A-Za-z0-9._/-]*)', text, re.I)
+    if len(matches) == 1:
+        # Only evidenced wrappers are discarded, not arbitrary business IDs.
+        match = re.fullmatch(r'(?:从|扣数)?\s*' + label + r'([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\s*扣.*)?', text, re.I)
+        if match:
+            return match[1]
+    return text
+
+
+def edu_stock_product(value) -> str:
+    """The confirmed MK050-C301 reservation family; other variants stay exact."""
+    text = full_edu_item(value).upper()
+    return 'F12-MK050-C301' if re.fullmatch(r'F12-MK050-C301\d{4}', text) else text
+
+
 def normalize_edu_item(value: Any) -> str:
     """Remove EDU's four-digit tail only from the evidenced F11/F12 layout."""
     text = normalize_text(value) or ""
@@ -142,6 +163,8 @@ def infer_customer_type(row: dict[str, Any], filename: str = "") -> str:
 def add_derived_fields(row: dict[str, Any], today: date | None = None) -> dict[str, Any]:
     is_edu = row.get("customer_type") == "EDU"
     if is_edu:
+        if isinstance(row.get('so_no'), (int, float)) and not isinstance(row.get('so_no'), bool):
+            row['so_no'] = normalize_edu_po(row['so_no'])
         if normalize_text(row.get("item_no")):
             row.setdefault("source_item_no", str(row["item_no"]))
         row["item_no"] = full_edu_item(row.get("item_no"), row.get("source_item_no"))

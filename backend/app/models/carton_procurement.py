@@ -70,6 +70,7 @@ class CartonOrder(Base):
         UniqueConstraint("factory_id", "order_no", name="uq_carton_order_factory_no"),
         UniqueConstraint("id", "factory_id", name="uq_carton_order_id_factory"),
         CheckConstraint("(quantity_basis = 'CALCULATED' AND product_order_quantity IS NOT NULL AND product_order_quantity > 0) OR (quantity_basis = 'EXPLICIT' AND (product_order_quantity IS NULL OR product_order_quantity > 0))", name="ck_carton_order_product_quantity"),
+        CheckConstraint("order_kind = 'REGULAR' OR (order_kind IN ('SAMPLE','WORKSHOP_MISC') AND quantity_basis = 'EXPLICIT')", name="ck_carton_order_kind"),
         CheckConstraint("revision >= 1", name="ck_carton_order_revision"),
         CheckConstraint(
             "status IN ('DRAFT', 'PENDING_SUPPLIER', 'CONFIRMED', "
@@ -83,6 +84,9 @@ class CartonOrder(Base):
     id: Mapped[str] = mapped_column(String(96), primary_key=True)
     factory_id: Mapped[str] = mapped_column(String(64), index=True)
     order_no: Mapped[str] = mapped_column(String(64), index=True)
+    order_kind: Mapped[str] = mapped_column(String(16), server_default="REGULAR")
+    requester_name: Mapped[str] = mapped_column(String(128), server_default="")
+    workshop_id: Mapped[str] = mapped_column(String(96), server_default="")
     customer_code: Mapped[str] = mapped_column(String(64), index=True)
     customer_name: Mapped[str] = mapped_column(String(255), index=True)
     supplier_id: Mapped[str] = mapped_column(String(96), index=True)

@@ -51,7 +51,7 @@ def template():
     return wb
 
 
-def reserve(wb, r, *, product=PRODUCT + '0000', quantity='=3000-300', reference='EDUHX00010', po='RESERVE-PO'):
+def reserve(wb, r, *, product=PRODUCT + '0003', quantity='=3000-300', reference='EDUHX00010', po='RESERVE-PO'):
     sheet = wb['ITEM表']
     for col, value in {4:'PO订单', 5:reference, 6:po, 8:product, 11:quantity, 12:'1/16'}.items():
         sheet.cell(r, col, value)
@@ -165,7 +165,7 @@ def test_green_row_is_detected_without_po_label_but_pale_formula_color_is_not_st
     wb = template()
     reserve(wb, 6)
     wb['ITEM表']['D6'] = None
-    assert exporter.reservation_candidates(wb, PRODUCT + '0008')[0]['row'] == 6
+    assert exporter.reservation_candidates(wb, PRODUCT + '0003')[0]['row'] == 6
     sheet = wb['接单表']
     sheet['J4'] = '=ITEM表!K4'
     sheet['J4'].fill = PatternFill('solid', fgColor='FFEFF8EE')
@@ -177,7 +177,7 @@ def test_linked_summary_stock_is_not_double_deducted_literal_summary_budget_is_u
     reserve(wb, 6, quantity=0)
     for name in exporter.SHEETS[1:]:
         sheet = wb[name]
-        sheet['D7'], sheet['G7'] = 'EDUHX00010', PRODUCT + '0000'
+        sheet['D7'], sheet['G7'] = 'EDUHX00010', PRODUCT + '0003'
         sheet['J7'] = '=IF(LEN(\'ITEM表\'!K6)=0,"",\'ITEM表\'!K6)' if name == '接单表' else 0
         for cell in sheet[7]: cell.fill = copy(GREEN)
     exporter.export_rows(wb, [order(edu_reservation_row='6')])
@@ -225,13 +225,13 @@ def test_insertion_shifts_formulas_local_global_names_validation_cf_and_print_ra
     assert item.freeze_panes=='A8' and '$AE$31' in str(item.print_area)
 
 
-def test_batch_duplicates_only_create_one_po_row_and_one_deduction():
+def test_batch_duplicates_reuse_existing_budget_and_only_deduct_once():
     wb=template(); reserve(wb,6)
     first=order(edu_reservation_row='6')
     report=exporter.export_rows(wb,[first,dict(first,id='same',reference_no='EDUHX00999')])
     assert report['written']==1 and report['skipped_existing']==1
     assert wb['ITEM表']['K7'].value=='=3000-300-300'
-    assert wb['PO订单'].max_row==2
+    assert 'PO订单' not in wb.sheetnames
 
 
 def test_existing_drawings_move_once_with_two_cell_size_preserved():

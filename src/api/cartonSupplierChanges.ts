@@ -14,6 +14,7 @@ export interface SupplierChangeTask {
   print_split?: PrintPlan
   publication_history?: { source_id: string; document_no: string; created_at: string; action: string; status: string; read: boolean; responded_by: string; responded_at: string; reason: string; planned_date: string; superseded: boolean; response_history?: { status: string; reason: string; promised_date: string; actor_name: string; created_at: string }[]; lines: Pick<SupplierChangeLine, 'id' | 'packaging_type' | 'paper_quality' | 'specification' | 'unit' | 'quantity'>[] }[]
   source_kind: 'REGULAR' | 'REPLENISHMENT' | 'SPECIAL' | 'PRINT'; source_id: string; factory_id: string
+  order_kind?: 'REGULAR' | 'SAMPLE' | 'WORKSHOP_MISC' | 'SUPPLIER_GIFT'
   order_id: string; order_no: string; document_no: string; expected_revision: number; status: string
   publication_version?: number; customer_name?: string; contract_no?: string; customer_po?: string; item_nos?: string[]
   is_cancellation: boolean; read: boolean; read_at: string; reason: string; responded_by: string; responded_at: string

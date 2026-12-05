@@ -13,10 +13,28 @@ export interface ScheduleOrderReminder {
   detail: string
 }
 
+export function compactScheduleResult(result: string, reminder: ScheduleOrderReminder | null) {
+  if (!reminder?.deadline) return result
+  const [, month, day] = reminder.deadline.split('-')
+  let status = result
+  if (result === reminder.label && reminder.days !== null) {
+    if (reminder.state === 'DUE_SOON') status = `剩 ${reminder.days} 天`
+    else if (reminder.state === 'OVERDUE') status = `超时 ${-reminder.days} 天`
+    else if (reminder.state === 'DUE_TODAY') status = '今天下单'
+    else if (reminder.state === 'WAIT') status = '待下单'
+  }
+  return `${status} · 最迟 ${Number(month)} 月 ${Number(day)} 日`
+}
+
 export function completeScheduleDate(value?: string) {
-  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return ''
+  if (!value || value.startsWith('0000-') || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return ''
   const date = new Date(`${value}T00:00:00Z`)
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? value : ''
+}
+
+export function scheduleDates(value?: string) {
+  const tokens = (value || '').match(/(?<![0-9])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9])/g) || []
+  return [...new Set(tokens.filter(token => !!completeScheduleDate(token)))].sort()
 }
 
 function offsetDate(value: string, days: number) {
@@ -34,28 +52,29 @@ export function scheduleOrderReminder(source: CartonImportPreviewRow, options: {
   orderCount: number
   identityReview?: boolean
 }): ScheduleOrderReminder | null {
-  if (source.schedule_section && source.schedule_section !== 'PENDING') return null
-  if (source.template === 'unified-item' && !['正单', '加单', '改单', '正式PO'].includes(source.order_type?.trim() ?? '')) return null
   const result = (state: ScheduleOrderReminder['state'], label: string, tone: CartonTone, detail: string): ScheduleOrderReminder =>
     ({ state, label, tone, detail, attention: state !== 'WAIT' && state !== 'ORDERED', deadline: '', arrivalDate: '', days: null })
+  const changes = (options.markChanges || []).filter(change => change !== '原下单依据待核实')
+  if (changes.length) return result('CHANGE_REVIEW', changes.includes('退单') ? '退单待核对' : '排期有新变动待核',
+    'amber', changes.join('、') + '在下单后有变化，请按最新排期核对。')
+  if (options.marked || options.orderCount === 1 && ['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED', 'COMPLETED'].includes(options.orderStatus ?? '')) {
+    return result('ORDERED', options.marked ? '人工已下单' : options.orderStatus === 'COMPLETED' ? '已完单' : '已下单', 'green', '下单时已确认的差异留在历史，业务新变动另行核对。')
+  }
+  if (source.schedule_section && source.schedule_section !== 'PENDING') return null
+  if (source.template === 'unified-item' && !['正单', '加单', '改单', '正式PO'].includes(source.order_type?.trim() ?? '')) return null
   if (options.orderCount > 1 || options.identityReview || source.match_status === 'AMBIGUOUS')
     return result('REVIEW', '待人工确认', 'amber', '订单身份或关联不唯一，请核实后判断是否已下单。')
   if (!source.item_no?.trim() || !(source.contract_no || source.reference)?.trim() || Number(source.quantity ?? 0) <= 0) {
     return result('REVIEW', '待人工确认', 'amber', '合同、货号或数量不完整，请核实后计算下单时限。')
   }
-  if (options.markChanges?.length) return result('CHANGE_REVIEW', '已下单需求待复核', 'amber',
-    `${options.markChanges.join('、')}与人工确认的下单依据不一致，请核对原采购及供应商后填写理由重新确认；不会自动修改订单或库存。`)
   if (source.schedule_identity_duplicate) return result('REVIEW', '待人工确认', 'amber',
     '合同、货号和 SO#/Reference 相同，请核实是否重复或分批；仍可标记已下单或按此下单。')
   if (source.schedule_change === 'REVIEW_REQUIRED')
     return result('REVIEW', '待人工确认', 'amber', '订单身份或关联不唯一，请核实后判断是否已下单。')
-  if (options.marked || ['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED', 'COMPLETED'].includes(options.orderStatus ?? '')) {
-    return result('ORDERED', options.marked ? '人工已下单' : options.orderStatus === 'COMPLETED' ? '已完单' : '已下单', 'green', '已下单，停止下单时限提醒；排期退单和数量变化继续核对。')
-  }
-  const dateValues = [source.inspection_window, source.customer_due_date].filter(Boolean)
-  const dates = dateValues.map(completeScheduleDate).filter(Boolean).sort()
-  if (source.date_review_required || dateValues.some(value => !completeScheduleDate(value)) || !dates.length || !completeScheduleDate(options.today)) {
-    return result('DATE_REVIEW', '交期待确认', 'amber', '缺少完整交期或日期原文需要确认，暂不判定漏单。')
+  const dates = [...scheduleDates(source.inspection_window), ...scheduleDates(source.customer_due_date),
+    ...scheduleDates(source.source_inspection_window), ...scheduleDates(source.source_customer_due_date)].sort()
+  if (!dates.length || !completeScheduleDate(options.today)) {
+    return result('DATE_REVIEW', '交期待确认', 'amber', '验货期和走货期均缺少完整有效日期。')
   }
   if (options.productionDays === null || !Number.isInteger(options.productionDays) || options.productionDays < 0
     || !Number.isInteger(options.leadDays) || options.leadDays < 0) {

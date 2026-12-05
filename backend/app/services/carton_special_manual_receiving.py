@@ -28,7 +28,7 @@ def receive(db, user, identifier, payload: schema.ManualReceive):
             raise HTTPException(403, "手动收料须同时具备本厂收料及库存权限")
         if special.portal.fixed_supplier(db, row.factory_id).id != row.supplier_id:
             raise HTTPException(409, "订单供应商与当前厂区供应商不一致，请先核实")
-        digest, saved = special.replay(db, user, payload, "MANUAL_RECEIVE", identifier)
+        digest, saved = special.archived_replay(db, user, payload, "MANUAL_RECEIVE", identifier)
         if saved:
             return saved
         from app.schemas.carton_unified_deliveries import WarehouseReceive, WarehouseSpecial

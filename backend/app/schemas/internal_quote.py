@@ -83,6 +83,7 @@ class InternalQuoteProductCreateRequest(BaseModel):
     product_name: str = Field(min_length=1, max_length=255)
     qty: int = Field(gt=0)
     region_code: InternalQuoteRegionCode = ""
+    participating_sections: list[InternalQuoteSectionCode] | None = None
     pricing_components: list[str] | None = Field(default=None, max_length=50)
     history_source: InternalQuoteHistoryReference | None = None
     history_reference_mode: Literal["source", "current"] = "source"
@@ -92,6 +93,13 @@ class InternalQuoteProductCreateRequest(BaseModel):
     @classmethod
     def strip_product_name(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("participating_sections")
+    @classmethod
+    def validate_product_sections(
+        cls, values: list[InternalQuoteSectionCode] | None
+    ) -> list[InternalQuoteSectionCode] | None:
+        return _validate_participating_sections(values) if values is not None else None
 
 
 class InternalQuoteCreateRequest(BaseModel):
@@ -165,6 +173,13 @@ class InternalQuoteCreateRequest(BaseModel):
             raise ValueError("单款报价只能包含 1 款产品")
         if self.quote_type == "multi_region" and len(products) < 2:
             raise ValueError("多地区报价至少需要大陆价和印尼价两款")
+        if any(product.participating_sections is not None for product in products):
+            if self.quote_type != "series":
+                raise ValueError("仅同系列多款报价支持按款选择参与部门")
+            baseline_sections = products[0].participating_sections or self.participating_sections
+            for product in products:
+                if product.participating_sections is None:
+                    product.participating_sections = list(baseline_sections)
         normalized_factory = "".join(character for character in self.factory_id.lower() if character.isalnum())
         normalized_customer = "".join(character for character in self.customer.lower() if character.isalnum())
         is_justplay = normalized_factory == "huakangb" and normalized_customer == "justplay"
@@ -989,7 +1004,15 @@ class InternalQuoteEngineeringExportRequest(BaseModel):
     electronic_selection: list[str] | None = Field(default=None, max_length=2000)
 
 
+class InternalQuotePaintingSourcePreview(BaseModel):
+    style_row: int | None = Field(default=None, ge=1)
+    revision: int = Field(ge=1)
+    draft_payload: dict[str, Any] | None = None
+
+
 class InternalQuoteImportPreviewOut(BaseModel):
+    painting_options: list[dict[str, Any]] = Field(default_factory=list)
+    painting_style_row: int | None = None
     embedded_images: list[dict[str, Any]] = Field(default_factory=list)
     assignment_rows: list[dict[str, Any]] = Field(default_factory=list)
     assignment_components: list[dict[str, Any]] = Field(default_factory=list)

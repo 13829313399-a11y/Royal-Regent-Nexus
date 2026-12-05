@@ -1,10 +1,17 @@
-import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
-import type { Output, SubOrder, SubWorkspace } from '@/api/fabricSubcontract'
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter, type LocationQueryRaw } from 'vue-router'
+import { ref } from 'vue'
+import { subcontractApi, type OrderEvent, type Output, type SubOrder, type SubWorkspace } from '@/api/fabricSubcontract'
+import { warehouseOperationsApi, type WarehouseBatch } from '@/api/warehouseOperations'
 import FabricSubcontractOrderForm from '../FabricSubcontractOrderForm.vue'
 import FabricSubcontractActionForm from '../FabricSubcontractActionForm.vue'
 import FabricSubcontractProgress from '../FabricSubcontractProgress.vue'
+import FabricSubcontractWorkspace from '../FabricSubcontractWorkspace.vue'
 import { sendableSubcontractInputs } from '../operations'
+import { inventorySearchKey } from '../inventorySearch'
+vi.mock('@/stores/auth', () => ({useAuthStore: () => ({currentUser:{id:'operator'}, authorizationVersion:1})}))
+afterEach(() => { vi.restoreAllMocks() })
 
 const data: SubWorkspace = {
   revision: 2, can_correct: true, can_operate: true, can_manage: true, locations: [], orders: [], stock: [],
@@ -12,38 +19,300 @@ const data: SubWorkspace = {
   processors: [{ id:'factory', code:'F1', name:'加工厂一', active:true, processes:['捆条','电绣'], phone:'', contact:'' }],
 }
 
+describe('subcontract ledger completed-order visibility', () => {
+  const complete: Output = {...data.materials[0]!, planned:'12', delivered:'12', received:'12', available:'12',
+    outstanding:'0.000000', uncounted:'0.0', undelivered:'0'}
+  const send = {id:'S1', kind:'SEND', target_id:'raw', business_date:'2026-11-01', recorded_at:'',
+    item_name:'原料', unit:'米', quantity:'3', actor:'仓管', voucher:'S-1', voided:false, stock_id:'FB-1'} as const
+  const closure = {...send, id:'C1', kind:'CLOSE', target_id:'WW-closed', business_date:'2026-11-03', reason:'双方确认少回'} as const
+  const closed: SubOrder = {id:'WW-closed', process:'捆条', processor:data.processors[0]!, business_date:'2026-11-01',
+    due_date:'2026-11-07', source_no:'混合样本 归档专属', inputs:[], outputs:[{...complete, outstanding:'1', uncounted:'0'}],
+    batches:[], other_movements:[], events:[send, closure], closure}
+  const received: SubOrder = {...closed, id:'WW-received', source_no:'归档专属', outputs:[complete], closure:undefined, events:[]}
+  const partiallyReceived: SubOrder = {...received, id:'WW-partial', source_no:'混合样本',
+    outputs:[complete, {...complete, id:'line-2', received:'2', outstanding:'10', uncounted:'0'}]}
+  const pendingCount: SubOrder = {...received, id:'WW-count', source_no:'待点收', outputs:[{...complete, uncounted:'0.000001'}]}
+  const awaiting: SubOrder = {...partiallyReceived, id:'WW-awaiting', source_no:'刚开单', outputs:[]}
+  const mixed = [partiallyReceived, closed, received, pendingCount, awaiting]
+
+  async function open(orders = mixed, options: {mode?: 'orders' | 'processors'; query?: LocationQueryRaw; readonly?: boolean} = {}) {
+    const response = {...data, orders, can_operate:!options.readonly, can_correct:!options.readonly}
+    const workspace = vi.spyOn(subcontractApi, 'workspace').mockResolvedValue(response)
+    const processors = vi.spyOn(subcontractApi, 'processors').mockResolvedValue(response)
+    const router = createRouter({history:createMemoryHistory(), routes:[{path:'/inventory', component:{template:'<div />'}}]})
+    await router.push({path:'/inventory', query:options.query})
+    const search = ref('')
+    const wrapper = mount(FabricSubcontractWorkspace, {props:{mode:options.mode ?? 'orders'}, global:{plugins:[router],
+      provide:{[inventorySearchKey]:{search, submitted:ref(0), active:ref(true)}}}})
+    await flushPromises()
+    const ids = () => wrapper.findAll('[data-order-id]').map(row => row.attributes('data-order-id'))
+    const toggle = () => wrapper.get('button.sub-finished-toggle')
+    const button = (name: string) => wrapper.findAll('button').find(item => item.text() === name)!
+    return {wrapper, workspace, processors, router, search, ids, toggle, button}
+  }
+
+  it('hides completed orders by default without hiding pending counts, partial receipts or empty plans', async () => {
+    const list = await open(mixed, {readonly:true})
+    expect(list.ids()).toEqual(['WW-partial', 'WW-count', 'WW-awaiting'])
+    expect(list.toggle().text()).toBe('显示已收齐 / 已结单（2）')
+    expect(list.toggle().attributes('aria-expanded')).toBe('false')
+    expect(list.wrapper.text()).not.toContain('新建委外单')
+    await list.toggle().trigger('click')
+    expect(list.toggle().attributes('aria-expanded')).toBe('true')
+    expect(list.ids()).toEqual(mixed.map(order => order.id))
+    await list.toggle().trigger('click')
+    expect(list.ids()).toEqual(['WW-partial', 'WW-count', 'WW-awaiting'])
+    expect(list.workspace).toHaveBeenCalledOnce()
+    list.wrapper.unmount()
+  })
+
+  it('offers one-click recovery when all orders are completed', async () => {
+    const list = await open([closed, received])
+    expect(list.ids()).toEqual([])
+    expect(list.wrapper.get('.sub-empty').text()).toContain('当前无进行中委外单。另有 2 张已收齐 / 已结单委外单已隐藏。')
+    await list.button('展开查看').trigger('click')
+    expect(list.ids()).toEqual(['WW-closed','WW-received'])
+    expect(list.wrapper.find('.sub-empty').exists()).toBe(false)
+    expect(list.workspace).toHaveBeenCalledOnce()
+    list.wrapper.unmount()
+  })
+
+  it.each([
+    ['归档专属', [], ['WW-closed','WW-received'], 2],
+    ['混合样本', ['WW-partial'], ['WW-partial','WW-closed'], 1],
+  ] as const)('makes hidden search matches for %s explicit without changing the search', async (term, before, after, count) => {
+    const list = await open()
+    list.search.value = term
+    await flushPromises()
+    expect(list.ids()).toEqual(before)
+    expect(list.toggle().text()).toContain(`（${count}）`)
+    expect(list.wrapper.get('.sub-hidden-notice').text()).toContain(`另有 ${count} 张匹配的已收齐 / 已结单委外单已隐藏。`)
+    await list.button('展开查看').trigger('click')
+    expect(list.ids()).toEqual(after)
+    expect(list.search.value).toBe(term)
+    expect(list.workspace).toHaveBeenCalledOnce()
+    list.wrapper.unmount()
+  })
+
+  it.each([{subcontract_id:'WW-closed'}, {raw_return_from:'FB-1'}])('opens a hidden order through %j and returns to the folded ledger', async query => {
+    const list = await open(mixed, {query, readonly:true})
+    expect(list.wrapper.get('.sub-head').text()).toContain('已结单')
+    expect(list.wrapper.get('.sub-head').text()).toContain('WW-closed')
+    expect(list.wrapper.find('.sub-finished-toggle').exists()).toBe(false)
+    await list.button('返回台账').trigger('click')
+    await flushPromises()
+    expect(list.router.currentRoute.value.query).toEqual({})
+    expect(list.toggle().attributes('aria-expanded')).toBe('false')
+    expect(list.ids()).not.toContain('WW-closed')
+    list.wrapper.unmount()
+  })
+
+  it('updates completed counts after manual close and keeps the current list preference on return', async () => {
+    const list = await open()
+    await list.toggle().trigger('click')
+    await list.button('查看委外单').trigger('click')
+    await list.button('手动结单').trigger('click')
+    const form = list.wrapper.getComponent(FabricSubcontractActionForm)
+    await form.get('input[maxlength="255"]').setValue('确认少回')
+    list.workspace.mockResolvedValueOnce({...data, orders:[{...partiallyReceived, closure}, ...mixed.slice(1)]})
+    vi.spyOn(subcontractApi, 'save').mockResolvedValue({order_id:'WW-partial'})
+    await form.get('form').trigger('submit')
+    await flushPromises()
+    await list.button('返回台账').trigger('click')
+    await flushPromises()
+    expect(list.toggle().text()).toBe('收起已收齐 / 已结单（3）')
+    await list.toggle().trigger('click')
+    expect(list.ids()).toEqual(['WW-count','WW-awaiting'])
+    list.wrapper.unmount()
+  })
+
+  it('leaves the processor catalog unchanged', async () => {
+    const list = await open([closed], {mode:'processors'})
+    expect(list.wrapper.text()).toContain('加工厂一')
+    expect(list.wrapper.find('.sub-finished-toggle').exists()).toBe(false)
+    expect(list.workspace).not.toHaveBeenCalled()
+    expect(list.processors).toHaveBeenCalledOnce()
+    list.wrapper.unmount()
+  })
+
+  it('groups mixed-unit products under one order header and keeps empty orders reachable', async () => {
+    const multi: SubOrder = {...partiallyReceived, customer_name:'样本客户',
+      outputs:[{...complete, reworked:'2'}, {...complete, id:'second', item_name:'蓝色贴合布', unit:'码',
+        planned:'8', received:'3', available:'1', outstanding:'5', undelivered:'5'}]}
+    const list = await open([multi, awaiting])
+    const group = list.wrapper.get('[data-order-id="WW-partial"]')
+    expect(group.get('.sub-order-group-head').text()).toContain('客户 样本客户')
+    expect(group.findAll('button').map(button => button.text())).toEqual(['查看委外单'])
+    const axes = group.findAllComponents(FabricSubcontractProgress)
+    expect(axes).toHaveLength(2)
+    expect(axes[0]!.text()).toContain('仓内可领 12 米')
+    expect(axes[0]!.get('.axis-branch').text()).toBe('退厂返工 2 米')
+    expect(axes[1]!.text()).toContain('仓内可领 1 码')
+    expect(axes[1]!.find('.axis-branch').exists()).toBe(false)
+    const empty = list.wrapper.get('[data-order-id="WW-awaiting"]')
+    expect(empty.text()).toContain('捆条 · 加工厂一')
+    expect(empty.text()).toContain('WW-awaiting')
+    expect(empty.get('button').text()).toBe('查看委外单')
+    await empty.get('button').trigger('click')
+    expect(list.wrapper.get('.sub-head').text()).toContain('WW-awaiting')
+  })
+
+  it('shows the shared axis and history in readonly detail without writing controls', async () => {
+    const readOrder = {...pendingCount, events:[send]}
+    const list = await open([readOrder], {readonly:true})
+    const card = list.wrapper.get('[data-order-id="WW-count"]')
+    expect(card.get('.sub-order-group-head').text()).toContain('交期 2026-11-07')
+    expect(card.find('.axis-actions').exists()).toBe(false)
+    expect(card.get('.sub-order-group-head button').text()).toBe('查看委外单')
+    await card.get('button').trigger('click')
+    expect(list.wrapper.get('.sub-products').findAllComponents(FabricSubcontractProgress)).toHaveLength(1)
+    expect(list.wrapper.text()).toContain('单内流水')
+    expect(list.wrapper.find('[aria-label="单内操作"]').exists()).toBe(false)
+    expect(list.wrapper.findAll('button').map(button => button.text())).toEqual(['返回台账'])
+  })
+
+  it.each([
+    [2, '1', 'waiting', '有暂停 / 不合格库存'],
+    [2, '0', 'complete', '仓内可领 0 米'],
+    [3, '0', 'waiting', '批次状态待核对'],
+  ])('checks retained restricted stock after rework with ledger revision %i and balance %s', async (revision, quantity, state, hint) => {
+    const order = {...closed, outputs:[{...complete, available:'0', reworked:'2'}],
+      events:[{...send, kind:'RECEIVE' as const, output_id:complete.id}]}
+    const stock = [{...data.materials[0], id:'bin-child', original_batch_id:'FB-1', quantity, quality_status:'HOLD'} as WarehouseBatch]
+    const ledger = vi.spyOn(warehouseOperationsApi, 'workspace').mockResolvedValue({
+      revision, stock, documents:[], permissions:{read:true, operate:false, correct:false, quality:false},
+    })
+    const list = await open([order], {query:{subcontract_id:order.id}, readonly:true})
+    expect(ledger).toHaveBeenCalledExactlyOnceWith('fabric')
+    const last = list.wrapper.findAll('.sub-products .axis-steps li')[2]!
+    expect(last.attributes('data-state')).toBe(state)
+    expect(last.text()).toContain(hint)
+    await list.button('返回台账').trigger('click')
+    await list.toggle().trigger('click')
+    expect(ledger).toHaveBeenCalledOnce()
+  })
+})
+
 describe('subcontract ledger progress', () => {
   const output: Output = { ...data.materials[0]!, planned:'120', delivered:'100', received:'90', available:'40',
     outstanding:'30', uncounted:'10', undelivered:'20' }
   const order: SubOrder = { id:'order', process:'捆条', processor:data.processors[0]!, business_date:'2026-01-01',
     due_date:'2026-11-28', source_no:'', inputs:[], outputs:[output], events:[], batches:[], other_movements:[] }
-  it('shows 75% counted for a delivery of 100 with 90 actually received, including split quantities', () => {
+  const event = {id:'E1', kind:'ISSUE', target_id:'batch', output_id:output.id, business_date:'2026-11-30',
+    recorded_at:'', item_name:output.item_name, unit:'米', quantity:'0.1', actor:'仓管', voucher:'001', voided:false} satisfies OrderEvent
+  const movement = {id:'M1', kind:'ISSUE', unit:'米', item_name:output.item_name, quantity:'0.2', reversed:false,
+    business_date:'2026-11-30', actor:'仓管', voucher:'002', recipient:'裁床', destination:'领料'} satisfies SubOrder['other_movements'][number]
+  const full: Output = {...output, received:'120', delivered:'120', outstanding:'0', uncounted:'0', undelivered:'0', available:'0'}
+  const raw = {...data.materials[0]!, id:'raw', lot:'L', roll_no:'R', location_id:'bin', location:'A', sent:'0', planned:'12'}
+
+  it('uses three nodes and shows actual receipts, pending counts and factory shortfall separately', () => {
     const row = mount(FabricSubcontractProgress, { props:{order, output} })
-    expect(row.text()).toContain('到货待点收')
-    expect(row.text()).toContain('已收 75%')
-    expect(row.get('[role=progressbar]').attributes()).toMatchObject({
-      'aria-valuenow':'75', 'aria-valuetext':'已收 90 米，应回 120 米，待点收 10 米，厂欠 20 米',
-    })
+    expect(row.findAll('.axis-steps h3').map(step => step.element.firstChild?.textContent)).toEqual(['下单应回', '回仓实收', '仓内领出'])
+    expect(row.findAll('.axis-steps li').map(step => step.attributes('data-state'))).toEqual(['complete', 'current', 'current'])
+    expect(row.findAll('.axis-values strong').map(value => value.text())).toEqual(['120 米', '90 米', '0 米'])
+    expect(row.get('.sub-pending-count').text()).toBe('待点收 10 米')
+    expect(row.text()).toContain('待点收 10 米 · 厂欠 20 米')
+    expect(row.text()).toContain('仓内可领 40 米')
   })
-  it('tracks each product in its own unit, and updates when a receipt is corrected', async () => {
-    const other: Output = { ...output, id:'second', item_code:'B2', unit:'件', planned:'5', delivered:'5',
-      received:'5', available:'0', outstanding:'0', uncounted:'0', undelivered:'0' }
-    const row = mount(FabricSubcontractProgress, {props:{ order:{...order, outputs:[output, other]}, output:other }})
-    expect(row.get('[role=progressbar]').attributes('aria-valuenow')).toBe('100')
-    expect(row.text()).toContain('已收 5 件')
-    expect(row.text()).not.toContain('领用')
+  it('closes after counting with a reason and keeps actual receipts separate from the closure shortfall', async () => {
+    const wrapper = mount(FabricSubcontractActionForm, { props:{data, order, stage:'CLOSE', locked:false} })
+    await wrapper.get('input[maxlength="255"]').setValue('双方确认余数损耗')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.text()).toContain('待点收')
+    expect(wrapper.emitted('save')).toBeUndefined()
+    const counted = {...output, received:'100', available:'100', outstanding:'20', uncounted:'0'}
+    await wrapper.setProps({order:{...order, outputs:[counted]}})
+    expect(wrapper.text()).toContain('余下 20 米')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.emitted('save')?.[0]).toEqual(['/orders/order/actions', expect.objectContaining({
+      kind:'CLOSE', target_id:'order', reason:'双方确认余数损耗', quantity:null,
+    })])
+    const closed = {...counted, outstanding:'0', undelivered:'0', closed_shortfall:'20'}
+    const closure = {id:'C1', kind:'CLOSE', target_id:order.id, business_date:'2026-01-05', recorded_at:'',
+      item_name:'', unit:'', quantity:'', actor:'仓管', voucher:order.id, voided:false} as const
+    const progress = mount(FabricSubcontractProgress, {props:{order:{...order, closure, outputs:[closed]}, output:closed}})
+    expect(progress.findAll('.axis-values strong')[1]!.text()).toBe('100 米')
+    expect(progress.text()).toContain('已结单 · 结单少回 20 米')
+    expect(progress.text()).not.toContain('厂欠')
+    await progress.setProps({output:full})
+    expect(progress.text()).toContain('已结单 · 已收齐')
+  })
+  it('updates an individual product when a receipt is corrected and keeps its unit', async () => {
+    const other: Output = {...full, id:'second', item_code:'B2', unit:'件', planned:'5', delivered:'5', received:'5'}
+    const row = mount(FabricSubcontractProgress, {props:{order:{...order, outputs:[output, other]}, output:other}})
+    expect(row.findAll('.axis-steps li')[2]!.attributes('data-state')).toBe('complete')
+    expect(row.findAll('.axis-values strong')[1]!.text()).toBe('5 件')
     await row.setProps({output:{...other, received:'0', uncounted:'5', outstanding:'5'}})
-    expect(row.text()).toContain('到货待点收')
-    expect(row.get('[role=progressbar]').attributes('aria-valuenow')).toBe('0')
+    expect(row.get('.sub-pending-count').text()).toBe('待点收 5 件')
+    expect(row.findAll('.axis-steps li').map(step => step.attributes('data-state'))).toEqual(['complete', 'current', 'waiting'])
   })
-  it('distinguishes an order awaiting raw dispatch from a shipped order at zero return progress', async () => {
+  it('distinguishes raw selection, dispatch and factory signoff before receipt', async () => {
     const pending: Output = {...output, delivered:'0', received:'0', available:'0', outstanding:'120', uncounted:'0', undelivered:'120'}
-    const batch = {...data.materials[0]!, lot:'L', roll_no:'R', location_id:'bin', location:'A', sent:'0', planned:'12'}
-    const row = mount(FabricSubcontractProgress, {props:{output:pending, order:{...order, outputs:[pending], inputs:[batch]}}})
+    const base = {...order, outputs:[pending]}
+    const row = mount(FabricSubcontractProgress, {props:{output:pending, order:base}})
+    expect(row.text()).toContain('待选原料')
+    await row.setProps({order:{...base, inputs:[raw]}})
     expect(row.text()).toContain('已选料，待发出')
-    await row.setProps({order:{...order, outputs:[pending], inputs:[{...batch,sent:'12'}]}})
-    expect(row.text()).toContain('已发料，待厂送回')
-    expect(row.get('[role=progressbar]').attributes('aria-valuenow')).toBe('0')
+    expect(row.findAll('.axis-steps li').map(step => step.attributes('data-state'))).toEqual(['current', 'waiting', 'waiting'])
+    await row.setProps({order:{...base, inputs:[{...raw, sent:'12', net_sent:'11'}]}})
+    expect(row.text()).toContain('原料部分发出')
+    await row.setProps({order:{...base, inputs:[{...raw, sent:'12'}]}})
+    expect(row.text()).toContain('原料已发齐')
+    expect(row.findAll('.axis-steps li').map(step => step.attributes('data-state'))).toEqual(['complete', 'current', 'waiting'])
+    await row.setProps({order:{...base, inputs:[{...raw, sent:'12'}], events:[{...event, kind:'SEND', remaining:'0'}]}})
+    expect(row.text()).toContain('原料已发齐 · 厂已签收')
+    await row.setProps({order:{...base, inputs:[raw], outputs:[pending, {...output, id:'second'}]}})
+    expect(row.findAll('.axis-steps li')[0]!.attributes('data-state')).toBe('complete')
+  })
+
+  it('adds raw returns exactly within each original unit', () => {
+    const inputs = [{...raw, returned:'0.1'}, {...raw, id:'raw-2', returned:'0.2'},
+      {...raw, id:'raw-3', unit:'公斤', returned:'1'}, {...raw, id:'raw-4', unit:'码', returned:'0'}]
+    const row = mount(FabricSubcontractProgress, {props:{order:{...order, inputs}, output}})
+    expect(row.text()).toContain('原料已退 0.3 米、1 公斤')
+  })
+
+  it('adds effective order and stock issues exactly and keeps returns, rework and available stock separate', () => {
+    const events: OrderEvent[] = [event, {...event, voided:true, quantity:'999'}, {...event, output_id:'other', quantity:'9'},
+      {...event, kind:'REWORK', quantity:'8'}]
+    const other_movements: SubOrder['other_movements'] = [
+      {...movement, item_name:'单产物的历史名称'}, {...movement, reversed:true, quantity:'10'},
+      {...movement, kind:'RETURN', quantity:'0.05'}, {...movement, kind:'RETURN', reversed:true, quantity:'3'},
+      {...movement, kind:'TRANSFER', quantity:'4'}, {...movement, kind:'CORRECTION', quantity:'5'},
+    ]
+    const product = {...full, available:'130', reworked:'1'}
+    const row = mount(FabricSubcontractProgress, {props:{order:{...order, outputs:[product], events, other_movements}, output:product}})
+    expect(row.findAll('.axis-values strong')[2]!.text()).toBe('0.3 米')
+    expect(row.text()).toContain('仓内可领 130 米')
+    expect(row.text()).toContain('车间已退 0.05 米')
+    expect(row.findAll('.axis-steps li')[2]!.attributes('data-state')).toBe('current')
+  })
+
+  it('attributes stock issues by product and unit without dividing ambiguous movements', async () => {
+    const other = {...output, id:'second', unit:'码'}
+    const other_movements = [movement, {...movement, unit:'码', quantity:'80'}, {...movement, item_name:'无关产物', quantity:'55'}]
+    const row = mount(FabricSubcontractProgress, {props:{order:{...order, outputs:[output, other], events:[event], other_movements}, output}})
+    expect(row.findAll('.axis-values strong')[2]!.text()).toBe('0.3 米')
+    expect(row.text()).not.toContain('见流水')
+    await row.setProps({order:{...order, outputs:[output, other, {...output, id:'same'}], events:[event], other_movements}})
+    expect(row.findAll('.axis-values strong')[2]!.text()).toBe('0.1 米')
+    expect(row.text()).toContain('含裁床/台账领用，见流水')
+  })
+
+  it.each(['HOLD', 'REJECTED'])('does not mark the last node complete while %s stock remains', quality_status => {
+    const rework_batches = [{...raw, output_id:output.id, available:'1', rework_limit:'1', quality_status}]
+    const row = mount(FabricSubcontractProgress, {props:{order:{...order, outputs:[full], rework_batches}, output:full}})
+    expect(row.text()).toContain('有暂停 / 不合格库存')
+    expect(row.findAll('.axis-steps li').map(step => step.attributes('data-state'))).toEqual(['complete', 'complete', 'waiting'])
+  })
+
+  it('fully removes the purple branch when no effective rework remains', async () => {
+    const row = mount(FabricSubcontractProgress, {props:{order, output}})
+    expect(row.find('.axis-branch').exists()).toBe(false)
+    await row.setProps({output:{...output, reworked:'30'}})
+    expect(row.get('.axis-branch').text()).toBe('退厂返工 30 米')
+    await row.setProps({output:{...output, reworked:'0.000000'}})
+    expect(row.find('.axis-branch').exists()).toBe(false)
   })
 })
 
@@ -124,5 +393,147 @@ describe('subcontract delivery and counting', () => {
     const body = wrapper.emitted('save')?.[0]?.[1]
     expect(body).toMatchObject({kind:'DELIVER', quantity:'600', voucher:'SH-1', location_id:''})
     expect(body).not.toHaveProperty('received_quantity')
+  })
+})
+
+describe('subcontract additional input, raw returns and finished rework', () => {
+  const input = {...data.materials[0]!, id:'raw', planned:'10', sent:'10', returned:'2', net_sent:'8',
+    location:'原料 A', location_id:'raw-bin', lot:'L-1', roll_no:'R-1'}
+  const output = {...data.materials[0]!, planned:'10', delivered:'6', received:'6', outstanding:'4',
+    undelivered:'4', uncounted:'0', available:'0', reworked:'3'}
+  const send = {id:'WJ-send', kind:'SEND' as const, stock_id:'FB-issue', target_id:'raw', business_date:'2026-01-02',
+    recorded_at:'', quantity:'10', unit:'米', item_name:input.item_name, actor:'仓管', voided:false, voucher:'发-1',
+    batch:input, remaining:'1', returnable:'8'}
+  const held = {...input, id:'FB-transferred', output_id:output.id, quality_status:'HOLD', available:'5.0', rework_limit:'5', location:'调入 B'}
+  const order: SubOrder = {id:'WW-1', process:'捆条', processor:data.processors[0]!, business_date:'2026-01-01',
+    due_date:'2026-02-01', source_no:'', inputs:[input], outputs:[output], batches:[], rework_batches:[held],
+    events:[send], other_movements:[]}
+  const workspace: SubWorkspace = {...data, orders:[order], stock:[{...input, available:'6'}, {...input, id:'another', available:'1'}],
+    locations:[{id:'valid', label:'辅料 A', status:'ACTIVE', category:'ACCESSORY'},
+      {id:'disabled', label:'停用仓位', status:'DISABLED', category:'ACCESSORY'},
+      {id:'fabric', label:'布料仓位', status:'ACTIVE', category:'FABRIC'}]}
+  async function openWorkspace(work = workspace, from = '') {
+    vi.spyOn(subcontractApi, 'workspace').mockResolvedValue(work)
+    const router = createRouter({history:createMemoryHistory(), routes:[{path:'/inventory', component:{template:'<div />'}}]})
+    await router.push({path:'/inventory', query:{subcontract_id:'WW-1', raw_return_from:from || undefined}})
+    const wrapper = mount(FabricSubcontractWorkspace, {props:{mode:'orders'}, global:{plugins:[router]}})
+    await flushPromises()
+    return wrapper
+  }
+  it('offers available secondary actions in business order and shows gross and net quantities independently', async () => {
+    const wrapper = await openWorkspace()
+    const bar = wrapper.get('[aria-label=单内操作]')
+    expect(bar.findAll('button').map(button => button.text())).toEqual(['发给加工厂','加工厂送回','手动结单','其他操作'])
+    await bar.findAll('button').at(-1)!.trigger('click')
+    expect(bar.get('.sub-extra-actions').findAll('button').map(button => button.text())).toEqual(
+      ['选入原料','追加投入','原料退回','退厂返工','加工厂签收','补录来源'])
+    expect(wrapper.text()).toContain('已发 10 米，已退 2 米，净发 8 米')
+    expect(wrapper.text()).toContain('当前可发 2 米')
+    expect(wrapper.get('.axis-branch').text()).toBe('退厂返工 3 米')
+    expect(wrapper.text()).not.toContain('部门领用')
+    wrapper.unmount()
+  })
+  it('opens a routed raw return on the matching SEND and uses the returnable quantity rather than the unsigned one', async () => {
+    const other = {...send, id:'WJ-other', stock_id:'FB-other', voucher:'发-2', remaining:'2', returnable:'3'}
+    const wrapper = await openWorkspace({...workspace, orders:[{...order, events:[send, other]}]}, 'FB-other')
+    const form = wrapper.getComponent(FabricSubcontractActionForm)
+    expect(form.get('h3').text()).toBe('原料退回')
+    expect(form.get('select').element.value).toBe('WJ-other')
+    expect(form.text()).toContain('本次最多 3 米')
+    expect(form.get('input[type=date]').attributes('min')).toBe(other.business_date)
+    expect(form.findAll('datalist option').map(option => option.attributes('value'))).toEqual(['辅料 A'])
+    await form.get('input[inputmode=decimal]').setValue('3.01')
+    expect(form.text()).toContain('超过该笔实发的可退量')
+    await form.get('input[inputmode=decimal]').setValue('3')
+    await form.get('input[maxlength="128"]').setValue('RT-2')
+    await form.get('[aria-label=回仓仓位]').setValue('辅料 A')
+    expect(form.get('button[type=submit]').attributes()).not.toHaveProperty('disabled')
+    const sign = mount(FabricSubcontractActionForm, {props:{data:workspace, order, stage:'SIGN', locked:false}})
+    expect(sign.text()).toContain('本次最多 1 米')
+    wrapper.unmount()
+  })
+  it('keeps a closed order and read-only accounts out of the three write paths, including direct links', async () => {
+    const pendingKey = 'fabric-subcontract:huakang-c:operator:orders'
+    sessionStorage.setItem(pendingKey, JSON.stringify({path:'/orders/WW-1/actions',body:{kind:'RAW_RETURN'}}))
+    try {
+      const readonly = await openWorkspace({...workspace, can_operate:false, can_correct:false}, send.stock_id)
+      expect(readonly.find('form').exists()).toBe(false)
+      expect(readonly.find('[aria-label=单内操作]').exists()).toBe(false)
+      expect(readonly.findAll('button').map(button => button.text())).toEqual(['返回台账'])
+      readonly.unmount()
+    } finally { sessionStorage.removeItem(pendingKey) }
+    const closed = await openWorkspace({...workspace, orders:[{...order, closure:{...send, kind:'CLOSE'}}]}, send.stock_id)
+    expect(closed.find('form').exists()).toBe(false)
+    expect(closed.get('[role=alert]').text()).toContain('当前不能退回')
+    closed.unmount()
+  })
+  it('records positive additional plan against a selected input with an optional reason', async () => {
+    const form = mount(FabricSubcontractActionForm, {props:{data:workspace, order, stage:'ADD_INPUT', locked:false}})
+    expect(form.findAll('select option').map(option => option.attributes('value'))).toEqual(['','raw'])
+    await form.get('input[inputmode=decimal]').setValue('0')
+    await form.get('form').trigger('submit')
+    expect(form.emitted('save')).toBeUndefined()
+    await form.get('input[inputmode=decimal]').setValue('0.000001')
+    await form.get('form').trigger('submit')
+    expect(form.emitted('save')?.[0]?.[1]).toMatchObject({kind:'ADD_INPUT', target_id:'raw', quantity:'0.000001', reason:'', voucher:''})
+  })
+  it('accepts a held transferred batch only for rework and requires a voucher, reason and quantity within stock', async () => {
+    const form = mount(FabricSubcontractActionForm, {props:{data:workspace, order, stage:'REWORK', locked:false}})
+    expect(form.text()).toContain('调入 B')
+    expect(form.text()).toContain('暂停出库')
+    expect(form.get('small').text()).toBe('本次最多 5 米')
+    await form.get('input[maxlength="128"]').setValue('RW-1')
+    await form.get('input[inputmode=decimal]').setValue('5')
+    await form.get('form').trigger('submit')
+    expect(form.emitted('save')).toBeUndefined()
+    await form.get('input[maxlength="255"]').setValue('色差退修')
+    await form.get('input[inputmode=decimal]').setValue('5.000001')
+    expect(form.get('button[type=submit]').attributes()).toHaveProperty('disabled')
+    await form.get('input[inputmode=decimal]').setValue('5')
+    await form.get('form').trigger('submit')
+    expect(form.emitted('save')?.[0]?.[1]).toMatchObject({kind:'REWORK', target_id:held.id, quantity:'5', voucher:'RW-1', reason:'色差退修'})
+  })
+  it('validates the shared receipt allowance and keeps physical stock available for department issue after it is exhausted', async () => {
+    const original = {...held, id:'FB-receipt', unit:'码', quality_status:'QUALIFIED', available:'15', rework_limit:'12'}
+    const split = {...original, id:'FB-split', available:'6', rework_limit:'4'}
+    const counted = {...order, batches:[original, split], rework_batches:[original, split]}
+    const form = mount(FabricSubcontractActionForm, {props:{data:workspace, order:counted, stage:'REWORK', locked:false}})
+    expect(form.get('small').text()).toBe('现存 15 码 · 最多可退厂 12 码')
+    await form.get('input[maxlength="128"]').setValue('RW-2')
+    await form.get('input[maxlength="255"]').setValue('返修')
+    await form.get('input[inputmode=decimal]').setValue('15')
+    expect(form.get('[role=alert]').text()).toContain('盘盈不计入可退厂上限')
+    expect(form.get('button[type=submit]').attributes()).toHaveProperty('disabled')
+    await form.get('form').trigger('submit')
+    expect(form.emitted('save')).toBeUndefined()
+    await form.get('select').setValue(split.id)
+    expect(form.get('small').text()).toBe('现存 6 码 · 最多可退厂 4 码')
+    await form.get('select').setValue(original.id)
+    await form.get('input[inputmode=decimal]').setValue('12')
+    await form.get('form').trigger('submit')
+    expect(form.emitted('save')?.[0]?.[1]).toMatchObject({kind:'REWORK', target_id:original.id, quantity:'12'})
+
+    const issuedOnly = {...original, available:'3', rework_limit:'0'}
+    const exhausted = {...counted, batches:[issuedOnly], rework_batches:[]}
+    await form.setProps({order:exhausted})
+    expect(form.findAll('select option').map(option => option.element.value)).toEqual([''])
+    expect(form.get('button[type=submit]').attributes()).toHaveProperty('disabled')
+    const issue = mount(FabricSubcontractActionForm, {props:{data:workspace, order:exhausted, stage:'ISSUE', locked:false}})
+    expect(issue.get('select').element.value).toBe(original.id)
+    expect(issue.get('small').text()).toBe('本次最多 3 码')
+    await form.setProps({order:counted})
+    await form.get('select').setValue(original.id)
+    expect(form.get('small').text()).toBe('现存 15 码 · 最多可退厂 12 码')
+  })
+  it.each(['ADD_INPUT','RAW_RETURN','REWORK'] as const)('corrects the entire %s and never sends a partial quantity', async kind => {
+    const original = {...send, id:'target', kind, quantity:'3', legacy:kind === 'RAW_RETURN'}
+    const form = mount(FabricSubcontractActionForm, {props:{data:workspace, order:{...order, events:[send,original]},
+      stage:'VOID', original:original.id, locked:false}})
+    expect(form.find('input[inputmode=decimal]').exists()).toBe(false)
+    expect(form.text()).toContain('整笔更正')
+    await form.get('input[maxlength="128"]').setValue('冲-1')
+    await form.get('input[maxlength="255"]').setValue('录错数量')
+    await form.get('form').trigger('submit')
+    expect(form.emitted('save')?.[0]?.[1]).toMatchObject({kind:'VOID', target_id:original.id, quantity:null})
   })
 })

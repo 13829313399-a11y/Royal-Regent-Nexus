@@ -1,8 +1,9 @@
 """Structured, factory-bound source references for existing receipt evidence."""
 import json
+from fastapi import HTTPException
 from sqlalchemy import select
 from app.models.carton_special_requests import SpecialRequest, SpecialShipment, SpecialShipmentLine, SpecialReceiptLink, UnifiedDelivery
-from app.models.carton_procurement import CartonReceiptLine, CartonAuditEvent
+from app.models.carton_procurement import CartonReceiptLine, CartonAuditEvent, CartonOrderLine, CartonOrder
 from app.models.carton_price_review import CartonPriceReview
 from app.models.carton_supplier_portal import SupplierShipment
 
@@ -30,6 +31,15 @@ def delivery_children(db, group, extensions=None):
     return children
 
 
+def ensure_native_shipment_writable(db, shipment, *, delivery_group_id=None):
+    group = db.scalar(select(UnifiedDelivery).where(
+        UnifiedDelivery.factory_id == shipment.factory_id,
+        UnifiedDelivery.supplier_id == shipment.supplier_id,
+        UnifiedDelivery.delivery_note_no == shipment.delivery_note_no))
+    if group and delivery_children(db, group).get('formal_id') == shipment.id and group.id != delivery_group_id:
+        raise HTTPException(409, "此收料属于原混装送货单，请从原单办理")
+
+
 def delivery_ids(db, factory):
     result = {}
     groups = list(db.scalars(select(UnifiedDelivery).where(UnifiedDelivery.factory_id == factory)))
@@ -40,6 +50,30 @@ def delivery_ids(db, factory):
             if identifier:
                 result[identifier] = group.id
     return result
+
+
+def extra_classifications(db, factory, shipment_ids):
+    classifications = {}
+    for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
+            CartonAuditEvent.event_type == 'SUPPLIER_SHIPMENT_RECEIVED',
+            CartonAuditEvent.entity_id.in_(shipment_ids))):
+        detail = json.loads(event.detail_json)
+        for line in detail.get('acceptance', {}).get('lines', []):
+            kind = {'SAMPLE': 'SAMPLE', 'MISC': 'WORKSHOP_MISC', 'GIFT': 'SUPPLIER_GIFT'}.get(line.get('no_order_decision'))
+            if kind:
+                classifications[(detail.get('receipt_id'), line.get('shipment_line_id'))] = kind
+    return classifications
+
+
+def classified_gift(db, paper, shipment_id=None, shipment_line_id=None):
+    if not paper or paper.order_line_id or paper.source_type != "AD_HOC":
+        return False
+    if paper.customer_code == "__SUPPLIER_GIFT__":
+        return True
+    if not shipment_id or not shipment_line_id:
+        return False
+    classifications = extra_classifications(db, paper.factory_id, [shipment_id])
+    return classifications.get((paper.receipt_id, shipment_line_id)) == "SUPPLIER_GIFT"
 
 
 def line_sources(db, factory, line_ids):
@@ -62,15 +96,7 @@ def line_sources(db, factory, line_ids):
             delivery_id=groups.get(shipment.id, 'SPECIAL:' + shipment.id))
     reviews = list(db.scalars(select(CartonPriceReview).where(CartonPriceReview.factory_id == factory,
         CartonPriceReview.receipt_line_id.in_(line_ids), CartonPriceReview.source_kind == 'REGULAR')))
-    classifications = {}
-    for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
-            CartonAuditEvent.event_type == 'SUPPLIER_SHIPMENT_RECEIVED',
-            CartonAuditEvent.entity_id.in_({review.shipment_id for review in reviews}))):
-        detail = json.loads(event.detail_json)
-        for line in detail.get('acceptance', {}).get('lines', []):
-            kind = {'SAMPLE': 'SAMPLE', 'MISC': 'WORKSHOP_MISC', 'GIFT': 'SUPPLIER_GIFT'}.get(line.get('no_order_decision'))
-            if kind:
-                classifications[(detail.get('receipt_id'), line.get('shipment_line_id'))] = kind
+    classifications = extra_classifications(db, factory, {review.shipment_id for review in reviews})
     papers = {paper.id: paper for paper in db.scalars(select(CartonReceiptLine).where(
         CartonReceiptLine.factory_id == factory, CartonReceiptLine.id.in_(line_ids)))}
     for review in reviews:
@@ -110,12 +136,19 @@ def receipt_sources(db, receipt, papers=None):
                     identifiers = [delivery_ids(db, receipt.factory_id).get(shipment.id, 'FORMAL:' + shipment.id)]
                     break
     kinds = {source['kind'] for source in sources.values() if source.get('kind')}
-    if any(paper.order_line_id for paper in papers):
-        kinds.add('PURCHASE')
+    linked_ids = {paper.order_line_id for paper in papers if paper.order_line_id}
+    if linked_ids:
+        kinds.update('PURCHASE' if kind == 'REGULAR' else kind for kind in db.scalars(select(CartonOrder.order_kind)
+            .join(CartonOrderLine, CartonOrderLine.order_id == CartonOrder.id)
+            .where(CartonOrder.factory_id == receipt.factory_id, CartonOrderLine.id.in_(linked_ids)).distinct()))
     if any(not paper.order_line_id and not sources.get(paper.id, {}).get('kind') for paper in papers):
         kinds.add('LEGACY')
     delivery_id = identifiers[0] if len(identifiers) == 1 else None
     group = db.get(UnifiedDelivery, delivery_id) if delivery_id and not delivery_id.startswith(('FORMAL:', 'SPECIAL:')) else None
+    original = group
+    if delivery_id and delivery_id.startswith('FORMAL:'):
+        original = db.get(SupplierShipment, delivery_id[7:])
     return dict(source_requests=list(requests.values()), delivery_id=delivery_id,
-        original_delivery_note_no=group.delivery_note_no if group and group.factory_id == receipt.factory_id else None,
+        original_delivery_note_no=original.delivery_note_no if original and original.factory_id == receipt.factory_id
+        and original.supplier_id == receipt.supplier_id else None,
         business_kinds=sorted(kinds))

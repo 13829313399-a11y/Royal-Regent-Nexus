@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import EduQuoteReview from './EduQuoteReview.vue'
+import { convertEduQuote, eduIssue, isEduCustomer, type EduQuote } from '@/lib/customerPriceConverters/edu'
+import { createEduWorkbook } from '@/lib/customerPriceConverters/eduWorkbook'
 import CustomerPricingSettingsPanel from './CustomerPricingSettingsPanel.vue'
 import { customerPricingSettingsApi } from '@/api/customerPricingSettings'
 import { stampPricingReference } from '@/lib/customerPriceConverters/pricingSettings'
@@ -110,6 +113,7 @@ interface ImportedWorkbookSheet {
 }
 
 interface ExportedQuoteVersion {
+  eduPrices?: number[]
   pricingSnapshotId?: string
   id: string
   fileName: string
@@ -158,6 +162,7 @@ const customerOptions: CustomerOption[] = [
     factoryId: 'huaxing',
     department: 'sales-business',
   },
+  { id: 'edu', name: 'EDU', factoryId: 'huaxing', department: 'sales-business' },
   { id: 'three-sixty-huaxing', name: '360（华兴临时）', factoryId: 'huaxing', department: 'sales-business' },
   {
     id: 'three-sixty',
@@ -196,6 +201,7 @@ const exportedQuoteVersions = ref<ExportedQuoteVersion[]>([])
 const buzzBeeConversionResult = ref<BuzzBeeConversionResult | null>(null)
 const disneyConversionResult = ref<DisneyConversionResult | null>(null)
 const dickyConversionResult = ref<DickyConversionResult | null>(null)
+const eduQuote = ref<EduQuote | null>(null)
 const dickieBatch = ref<DickyConversionResult[]>([])
 let previewedDickieBatch: DickyConversionResult | null = null
 function invalidateDickieBatchPreview() {
@@ -414,6 +420,7 @@ function resetFactoryTransientState() {
   yinhuiConfirmed.value = false
   isImportDragActive.value = false
   importDragDepth = 0
+  eduQuote.value = null
   preparedP4Conversions.clear()
 }
 
@@ -506,7 +513,7 @@ const visibleConversionRows = computed(() => {
 })
 
 const existingSelectedSourceFileName = computed(() => {
-  if (selectedCustomer.value.id === 'buzzbee' || selectedCustomer.value.id === 'disney' || selectedCustomer.value.id === 'dicky' || selectedCustomer.value.id === 'caixing' || selectedCustomer.value.id === 'three-sixty' || selectedCustomer.value.id === 'yinhui') {
+  if (['edu', 'buzzbee', 'disney', 'dicky', 'caixing', 'three-sixty', 'yinhui'].includes(selectedCustomer.value.id)) {
     return ''
   }
 
@@ -640,6 +647,9 @@ const canExportCustomerQuote = computed(() => {
     return false
   }
 
+  if (selectedCustomer.value.id === 'edu') {
+    return !isImportingInternalQuote.value && selectedImportMatchesCurrentChoice.value && !!eduQuote.value?.confirmed && !eduIssue(eduQuote.value)
+  }
   if (selectedCustomer.value.id === 'buzzbee') {
     return hasActiveBuzzBeeConversion.value
   }
@@ -801,6 +811,7 @@ function readFileAsArrayBuffer(file: File) {
 }
 
 function configuredCustomerId(customerName: string): P4ConfiguredCustomerId | null {
+  if (activeFactoryId.value === 'huaxing' && isEduCustomer(customerName)) return 'edu'
   if (activeFactoryId.value === 'huaxing' && isYinhuiCustomer(customerName)) return 'yinhui'
   const normalized = customerName.trim().toLowerCase().replace(/[\s_-]+/g, '')
   if (activeFactoryId.value === 'huaxing' && ['dickie', 'dicky'].includes(normalized)) return 'dicky'
@@ -844,6 +855,7 @@ async function prepareP4Artifact(handoff: CustomerPriceInternalQuoteArtifact, bl
     handoff.file_name,
     customerId,
     {
+      ...(customerId === 'edu' ? { quoteDate: handoff.created_at.slice(0,10) } : {}),
       quoteNo: handoff.quote_no,
       versionLabel: handoff.version_label,
       customer: handoff.customer,
@@ -869,7 +881,11 @@ function commitP4Artifact(handoffId: string) {
   if (!isCurrentFactoryTask(prepared.factoryId, prepared.factoryGeneration)) return
   const { handoff, conversion } = prepared
 
-  if (conversion.customerId === 'buzzbee') {
+  if (conversion.customerId === 'edu') {
+    eduQuote.value = conversion.result
+    importedWorkbookSheets.value = []
+    importedFileSize.value = formatFileSize(handoff.size_bytes) + ' · EDU BOM / 总表'
+  } else if (conversion.customerId === 'buzzbee') {
     const result = conversion.result
     const detailCount = result.sheets.reduce((sum, sheet) => sum + sheet.details.length, 0)
     buzzBeeConversionResult.value = result
@@ -1081,7 +1097,14 @@ async function importInternalQuoteFile(file: File | undefined) {
   try {
     const pricing = await customerPricingSettingsApi.snapshot(requestedFactoryId, customer.id)
     if (!isCurrentImportRequest()) return
-    if (customer.id === 'buzzbee') {
+    if (customer.id === 'edu') {
+      if (!file.name.toLowerCase().endsWith('.xlsx')) throw new Error('EDU 需要 .xlsx 内部报价')
+      const buffer = await readFileAsArrayBuffer(file)
+      if (!isCurrentImportRequest()) return
+      eduQuote.value = convertEduQuote(buffer, file.name, pricing)
+      importedWorkbookSheets.value = []
+      importedFileSize.value = formatFileSize(file.size) + ' · EDU BOM / 总表'
+    } else if (customer.id === 'buzzbee') {
       if (!file.name.toLowerCase().endsWith('.xlsx')) {
         throw new Error('BuzzBee 当前先支持 .xlsx 内部报价，旧 .xls 请先另存为 .xlsx')
       }
@@ -1357,7 +1380,7 @@ async function exportCustomerQuoteExcel() {
   isExportingCustomerQuote.value = true
 
   try {
-    const conversionResult = ({ buzzbee: buzzBeeConversionResult.value, disney: disneyConversionResult.value, dicky: dickyConversionResult.value, caixing: caixingConversionResult.value, 'three-sixty': threeSixtyConversionResult.value, 'three-sixty-huaxing': huaxing360Result.value, yinhui: yinhuiConversionResult.value } as const)[exportCustomerId as 'buzzbee' | 'disney' | 'dicky' | 'caixing' | 'three-sixty' | 'three-sixty-huaxing' | 'yinhui']
+    const conversionResult = ({ edu: eduQuote.value, buzzbee: buzzBeeConversionResult.value, disney: disneyConversionResult.value, dicky: dickyConversionResult.value, caixing: caixingConversionResult.value, 'three-sixty': threeSixtyConversionResult.value, 'three-sixty-huaxing': huaxing360Result.value, yinhui: yinhuiConversionResult.value } as const)[exportCustomerId as 'edu' | 'buzzbee' | 'disney' | 'dicky' | 'caixing' | 'three-sixty' | 'three-sixty-huaxing' | 'yinhui']
     const pricing = conversionResult?.pricing
     if (!pricing?.snapshot_id) throw new Error('请重新接收或导入报价，以记录本次使用的客户参数版本')
     const detailRows = activeWorkbookDetailRows.value
@@ -1365,7 +1388,14 @@ async function exportCustomerQuoteExcel() {
     const versionNumber = activeExportedVersions.value.length + 1
     let fileName = `${selectedCustomer.value.name}-报客价-V${versionNumber}-${date}.xls`
 
-    if (selectedCustomer.value.id === 'buzzbee' && buzzBeeConversionResult.value) {
+    if (selectedCustomer.value.id === 'edu' && eduQuote.value) {
+      const quote = eduQuote.value
+      const template = await fetchTemplateBuffer('/templates/edu-' + (quote.supplied ? 'supplied' : 'standard') + '-quote.bin', 'EDU 报客')
+      if (!isCurrentExportRequest() || quote !== eduQuote.value || !canExportCustomerQuote.value) return
+      const workbook = createEduWorkbook(quote, template)
+      fileName = sourceVersionFileName(('EDU-' + quote.fields.item + '-' + quote.date).replace(/[<>:"/\\|?*]/g, '_') + '.xlsx')
+      downloadGeneratedFile(stampPricingReference(workbook, pricing), fileName, XLSX_MIME_TYPE)
+    } else if (selectedCustomer.value.id === 'buzzbee' && buzzBeeConversionResult.value) {
       const template = await fetchTemplateBuffer(buzzBeeTemplateUrl(buzzBeeConversionResult.value.sheets[0]?.quoteData.templateProfile), 'BuzzBee 原版报客')
       if (!isCurrentExportRequest()) return
       const workbook = createBuzzBeeTemplateWorkbook(buzzBeeConversionResult.value, template)
@@ -1485,6 +1515,7 @@ async function exportCustomerQuoteExcel() {
       : Number(visibleConversionRows.value.reduce((sum, row) => sum + row.customerPriceHkd, 0).toFixed(2))
     const previousVersion = activeExportedVersions.value[0]
     const exportedVersion: ExportedQuoteVersion = {
+      ...(exportCustomerId === 'edu' && eduQuote.value ? { eduPrices: [...eduQuote.value.prices] } : {}),
       pricingSnapshotId: pricing.snapshot_id,
       id: `EXP-${selectedCustomer.value.id}-${Date.now()}`,
       fileName,
@@ -1492,8 +1523,8 @@ async function exportCustomerQuoteExcel() {
       customerName: selectedCustomer.value.name,
       productType: selectedCustomer.value.id === 'caixing' ? selectedCaixingProductType.value : undefined,
       createdAt: '刚刚',
-      sheetCount: activeWorkbookSheets.value.length,
-      detailCount: detailRows.length || visibleConversionRows.value.length,
+      sheetCount: exportCustomerId === 'edu' ? 2 : activeWorkbookSheets.value.length,
+      detailCount: exportCustomerId === 'edu' ? eduQuote.value!.prices.length : detailRows.length || visibleConversionRows.value.length,
       totalCustomerHkd,
       deltaFromPreviousHkd: previousVersion
         ? Number((totalCustomerHkd - previousVersion.totalCustomerHkd).toFixed(2))
@@ -1675,13 +1706,13 @@ async function exportCustomerQuoteExcel() {
                   ? 'bg-white text-teal-700 ring-teal-200'
                   : 'bg-white text-slate-500 ring-slate-200'"
           >
-            {{ !canImportSelectedCustomer ? '权限限制：不可导入或替换' : isImportingInternalQuote ? '请稍候，正在识别并转换数据' : hasSelectedCustomerImport ? ((selectedCustomer.id === 'yinhui' && !yinhuiConfirmed) || (selectedCustomer.id === 'three-sixty-huaxing' && !huaxing360Result?.review.confirmed) ? '已导入，待下方核对' : '已就绪，可输出报客价') : isImportDragActive ? '松开鼠标导入 Excel' : selectedCustomer?.id === 'yinhui' ? '支持 .xlsx 原内部报价 / P4 · 银辉独立映射' : selectedCustomer?.id === 'three-sixty-huaxing' ? '支持 .xlsx 旧版内部成本明细 · 华兴360临时路线' : selectedCustomer?.id === 'three-sixty' ? '支持 .xlsx P4 / 原内部多 Sheet（无需 Breakdown）' : '支持 .xls / .xlsx' }}
+            {{ !canImportSelectedCustomer ? '权限限制：不可导入或替换' : isImportingInternalQuote ? '请稍候，正在识别并转换数据' : hasSelectedCustomerImport ? ((selectedCustomer.id === 'edu' && !eduQuote?.confirmed) || (selectedCustomer.id === 'yinhui' && !yinhuiConfirmed) || (selectedCustomer.id === 'three-sixty-huaxing' && !huaxing360Result?.review.confirmed) ? '已导入，待下方核对' : '已就绪，可输出报客价') : isImportDragActive ? '松开鼠标导入 Excel' : selectedCustomer?.id === 'edu' ? '支持 .xlsx 线上受控报价及有明细旧表' : selectedCustomer?.id === 'yinhui' ? '支持 .xlsx 原内部报价 / P4 · 银辉独立映射' : selectedCustomer?.id === 'three-sixty-huaxing' ? '支持 .xlsx 旧版内部成本明细 · 华兴360临时路线' : selectedCustomer?.id === 'three-sixty' ? '支持 .xlsx P4 / 原内部多 Sheet（无需 Breakdown）' : '支持 .xls / .xlsx' }}
           </span>
             <input
               data-testid="quote-import-input"
               class="sr-only"
               type="file"
-              :accept="selectedCustomer.id === 'yinhui' ? '.xlsx,.json' : '.xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'"
+              :accept="selectedCustomer.id === 'edu' ? '.xlsx' : selectedCustomer.id === 'yinhui' ? '.xlsx,.json' : '.xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'"
               :disabled="!canImportSelectedCustomer || isImportingInternalQuote"
               @change="handleInternalQuoteImport"
             >
@@ -1726,6 +1757,13 @@ async function exportCustomerQuoteExcel() {
       </div>
     </SectionPanel>
 
+    <EduQuoteReview v-if="selectedCustomer.id === 'edu' && selectedImportMatchesCurrentChoice && eduQuote"
+      :quote="eduQuote" :disabled="isImportingInternalQuote || isExportingCustomerQuote || !canImportSelectedCustomer" />
+    <SectionPanel v-if="selectedCustomer.id === 'edu' && activeExportedVersions.length" title="EDU 输出记录" subtitle="本次打开转换台后已生成的客户文件。">
+      <ul class="space-y-2 text-sm"><li v-for="version in activeExportedVersions" :key="version.id" class="flex flex-wrap gap-x-4">
+        <span>{{ version.fileName }}</span><span v-for="(price,i) in version.eduPrices" :key="i">{{ ['3K','5K','10K'][i] }} · HK$ {{ price.toFixed(2) }}</span>
+      </li></ul>
+    </SectionPanel>
     <HuaxingThreeSixtyReview
       v-if="selectedCustomer.id === 'three-sixty-huaxing' && selectedImportMatchesCurrentChoice && huaxing360Result"
       :result="huaxing360Result" :disabled="isImportingInternalQuote || isExportingCustomerQuote || !canImportSelectedCustomer"
@@ -1733,6 +1771,7 @@ async function exportCustomerQuoteExcel() {
     />
 
     <SectionPanel
+      v-if="selectedCustomer.id !== 'edu'"
       :title="hasActiveDickyConversion && dickyConversionResult?.v2Data ? 'Dickie 报价方案' : '明细对比区'"
       :subtitle="hasActiveDickyConversion && dickyConversionResult?.v2Data ? '按产品、MOQ 及运输方式核对报客单价（HKD）' : '下方整块区域用于承接 Sheet、报客价版本、明细价格差异和利润带对比'"
     >

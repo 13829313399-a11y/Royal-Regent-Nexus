@@ -92,15 +92,24 @@ def summary(batch):
     except (TypeError, json.JSONDecodeError): return {}
 
 
-def batches(db, factory):
+def ordered_batch_query(factory):
     query = select(CartonImportBatch, CartonAuditEvent.sequence).outerjoin(CartonAuditEvent,
         (CartonAuditEvent.factory_id == CartonImportBatch.factory_id)
         & (CartonAuditEvent.entity_id == CartonImportBatch.id)
         & (CartonAuditEvent.entity_type == "carton_import_batch")
         & (CartonAuditEvent.event_type == "IMPORT_BATCH_CREATED")).where(
         CartonImportBatch.factory_id == factory, CartonImportBatch.import_type == "WEEKLY_SCHEDULE")
-    return [dict(batch=batch, sequence=sequence or 0, summary=summary(batch))
-        for batch, sequence in db.execute(query.order_by(CartonAuditEvent.sequence.desc(), CartonImportBatch.created_at.desc(), CartonImportBatch.id.desc()))]
+    return query.order_by(CartonAuditEvent.sequence.desc().nulls_last(), CartonImportBatch.created_at.desc(), CartonImportBatch.id.desc())
+
+
+def batches(db, factory):
+    from app.services.carton_schedule_read import current_read
+
+    scope = current_read(db, factory)
+    entries = scope.ordered_entries if scope is not None else db.execute(ordered_batch_query(factory))
+    read_summary = scope.coverage_summary if scope is not None else summary
+    return [dict(batch=batch, sequence=sequence or 0, summary=read_summary(batch))
+            for batch, sequence in entries]
 
 
 def customer_of(data):
@@ -349,7 +358,9 @@ def guard_source(db, factory, source, *, batch_id):
 
 def decorate(db, result):
     if result.import_type != "WEEKLY_SCHEDULE" or not result.detail_loaded: return result
-    reviews = source_reviews(db, result.factory_id)
+    from app.services.carton_schedule_read import current_read
+    scope = current_read(db, result.factory_id)
+    reviews = scope.reviews if scope else source_reviews(db, result.factory_id)
     for source in result.parse_summary.get("rows", []):
         row = reviews.get(identity(source)) if isinstance(source, dict) else None
         if row:

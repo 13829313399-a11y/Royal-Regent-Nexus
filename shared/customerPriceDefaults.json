@@ -1,4 +1,18 @@
 {
+  "edu": {
+    "name": "EDU",
+    "factoryId": "huaxing",
+    "materials": [],
+    "rates": {
+      "scrap_rate": { "label": "BOM 损耗率", "value": 0.02, "kind": "rate" },
+      "markup_rate": { "label": "BOM 加价率", "value": 0.2, "kind": "rate" }
+    },
+    "texts": {
+      "attention": { "label": "收件人", "value": "Hillman" },
+      "prepared_by": { "label": "发件人", "value": "On" },
+      "payment_terms": { "label": "付款条款", "value": "找数方式：先付订金20%，剩余80%走货后14天内找清" }
+    }
+  },
   "buzzbee": {
     "name": "BuzzBee",
     "factoryId": "huaxing",

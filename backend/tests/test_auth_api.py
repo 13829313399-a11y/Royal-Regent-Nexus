@@ -1904,14 +1904,14 @@ def test_password_reset_request_creates_admin_system_notification(monkeypatch):
         assert "contact" not in password_reset_notification["payload"]
 
 
-def test_password_reset_request_requires_account_and_contact(monkeypatch):
+def test_password_reset_request_accepts_blank_account_and_requires_contact(monkeypatch):
     with make_client(monkeypatch) as client:
         missing_username_response = client.post(
             "/api/auth/password-reset-requests",
             json={"username": "", "display_name": "张三", "contact": "13800000000", "note": ""},
         )
-        assert missing_username_response.status_code == 400
-        assert missing_username_response.json()["detail"] == "请输入需要重置密码的账号"
+        assert missing_username_response.status_code == 200
+        assert missing_username_response.json()["status"] == "submitted"
 
         missing_contact_response = client.post(
             "/api/auth/password-reset-requests",

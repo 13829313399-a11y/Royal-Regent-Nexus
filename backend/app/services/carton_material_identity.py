@@ -1,6 +1,40 @@
 """Shared material identity checks for vendor evidence and formal carton papers."""
 import re
 from decimal import Decimal, InvalidOperation
+from unicodedata import normalize
+
+
+BOX_SPECIFICATION_ERROR = "请按 长*宽*高 填写三组正数，例如 25*20*15"
+# Known three-dimensional box names. Other papers may use two dimensions
+# or a manufacturing expression, such as the score positions of a 压线卡.
+_BOX_TYPES = {"普通箱", "普通型", "半翼箱", "外箱", "内箱", "纸箱", "纸板箱"}
+_DIMENSION_SEPARATOR = re.compile(r"\s*[*×xX]\s*|\s+")
+_DIMENSION_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_DIMENSION_SUFFIX = re.compile(r"\s*(cm|厘米|inch|in|英寸|mm|毫米|inches)\s*$", re.I)
+
+
+def carton_dimension_tokens(specification: str) -> tuple[list[str], str] | None:
+    """Parse the full dimension string, keeping any explicit unit suffix."""
+    value = normalize("NFKC", specification).strip()
+    suffix = _DIMENSION_SUFFIX.search(value)
+    numbers = _DIMENSION_SEPARATOR.split(value[:suffix.start()].rstrip() if suffix else value)
+    if len(numbers) not in (2, 3) or not all(_DIMENSION_NUMBER.fullmatch(number) for number in numbers):
+        return None
+    return numbers, suffix.group(1) if suffix else ""
+
+
+def normalize_order_specification(
+    specification: str, packaging_type: str, *, require_box_height: bool = True, allow_empty: bool = False
+) -> str:
+    value = specification.strip()
+    dimensions = carton_dimension_tokens(value)
+    if dimensions is not None and len(dimensions[0]) == 3 and all(Decimal(part) > 0 for part in dimensions[0]):
+        numbers, suffix = dimensions
+        return "*".join(numbers) + (f" {suffix}" if suffix else "")
+    box_type = re.sub(r"\s+", "", normalize("NFKC", packaging_type))
+    if require_box_height and box_type in _BOX_TYPES and (value or not allow_empty):
+        raise ValueError(BOX_SPECIFICATION_ERROR)
+    return value
 
 
 def text_identity(value):

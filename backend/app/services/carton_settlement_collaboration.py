@@ -29,9 +29,10 @@ def vendor_values(raw_price, quantity, currency):
 
 
 def build(db, factory, supplier, period, currency, rows, base_fingerprint):
-    from app.services.carton_supplier_portal import _shipment_sources
+    from app.services.carton_supplier_portal import shipment_sources
     from app.services.carton_supplier_settlement import dump, _posting_date
     from app.services import carton_shipment_receiving as receiving
+    from app.services.carton_price_review import apply_vendor, vendor_price_inputs
 
     # Original-note evidence also belongs to its delivery month, independently
     # of payable accrual. New/backfilled notes must pass the evidence-period
@@ -45,11 +46,15 @@ def build(db, factory, supplier, period, currency, rows, base_fingerprint):
     receipt_lines = {line.id: line for line in db.scalars(select(CartonReceiptLine).where(
         CartonReceiptLine.factory_id == factory, CartonReceiptLine.receipt_id.in_(receipt_ids)))} if receipt_ids else {}
     by_receipt, evidence, unsettled = {}, [], []
+    shipment_ids = [row.id for row in shipments]
+    papers_by_shipment = shipment_sources(db, shipment_ids)
+    histories = receiving.read_batch_inputs(db, factory, shipment_ids)
     for shipment in shipments:
-        formal, unmatched = _shipment_sources(db, shipment)
+        formal, unmatched = papers_by_shipment[shipment.id]
         papers = formal + unmatched
-        history = receiving.batches(db, shipment, period=period)
-        all_history = receiving.batches(db, shipment)
+        batch_inputs = histories[shipment.id]
+        history = receiving.batches(db, shipment, period=period, inputs=batch_inputs)
+        all_history = receiving.batches(db, shipment, inputs=batch_inputs)
         # New correction batches carry only the identity of earlier unreceived
         # closures. Their vendor quantities stay with that original closure's
         # month, while the corrected physical receipt belongs to its own month.
@@ -135,7 +140,6 @@ def build(db, factory, supplier, period, currency, rows, base_fingerprint):
             if receipt else accepted.get("acceptance_date"))
         if not (shipment.delivery_date[:7] == period or (acceptance_date or "")[:7] == period):
             continue
-        formal, unmatched = _shipment_sources(db, shipment)
         vendor_lines = []
         for line in [*formal, *unmatched]:
             snapshot = json.loads(line.snapshot_json)
@@ -158,6 +162,7 @@ def build(db, factory, supplier, period, currency, rows, base_fingerprint):
     special_by_line, special_evidence = settlement_evidence(db, factory, supplier, period)
     evidence.extend(special_evidence)
     enriched, suggested, matched = [], [], set()
+    price_inputs = vendor_price_inputs(db, factory) if receipt_lines else None
     for source in rows:
         row = dict(source)
         vendor = None
@@ -196,8 +201,8 @@ def build(db, factory, supplier, period, currency, rows, base_fingerprint):
             vendor = special_by_line[receipt_line.id]
             matched.add((vendor["shipment_id"], receipt_line.receipt_id + ":" + vendor["line_id"], vendor["line_id"]))
         if receipt_line:
-            from app.services.carton_price_review import apply_vendor
-            vendor = apply_vendor(db, factory, supplier, receipt_line.id, vendor, receipt_line.effective_quantity)
+            vendor = apply_vendor(db, factory, supplier, receipt_line.id, vendor, receipt_line.effective_quantity,
+                                 inputs=price_inputs)
         row["supplier_delivery"] = vendor
         enriched.append(row)
         suggested.append({"id": "AUTO-" + row["source_key"], "source_key": row["source_key"], "document_no": row["document_no"],

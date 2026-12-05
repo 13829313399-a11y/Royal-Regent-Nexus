@@ -185,7 +185,9 @@ def imports(factory_id: str, offset: int = Query(0, ge=0), limit: int = Query(20
     service.ensure_schema(db)
     batches = tracking.batches(db)
     latest = next((batch.id for batch in batches if not json.loads(batch.result_json).get("withdrawal")), None)
-    return {"items": [{**json.loads(batch.result_json), "can_withdraw": batch.id == latest and can(actor, "fabric_warehouse:import", factory_id, "pmc-warehouse")} for batch in batches[offset:offset + limit]], "offset": offset, "limit": limit}
+    can_import = can(actor, "fabric_warehouse:import", factory_id, "pmc-warehouse")
+    return {"items": [{**json.loads(batch.result_json), "can_withdraw": batch.id == latest and can_import}
+                      for batch in batches[offset:offset + limit]], "offset": offset, "limit": limit, "can_import": can_import}
 
 
 @router.get("/imports/{batch_id}/withdraw-preview")

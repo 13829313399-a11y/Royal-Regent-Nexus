@@ -1,5 +1,5 @@
 import type { RouteLocationGeneric, RouteLocationNormalized, RouteRecordRaw } from 'vue-router'
-import { WAREHOUSES, WAREHOUSE_HOME, isWarehouseFactory, warehousePath } from './navigation'
+import { fabricWarehouseRouteNames, WAREHOUSES, WAREHOUSE_HOME, isWarehouseFactory, warehousePath } from './navigation'
 
 export function guardWarehouseFactory(to: RouteLocationNormalized) {
   return isWarehouseFactory(to.query.factory) ? true : {
@@ -31,6 +31,7 @@ export const warehouseOperationsRoutes: RouteRecordRaw[] = WAREHOUSES.map(wareho
     }] : []),
     ...warehouse.sections.map(section => ({
       path: section.path,
+      name: warehouse.id === 'fabric-warehouse' ? fabricWarehouseRouteNames[section.path] : undefined,
       component: () => import('./WarehousePage.vue'),
       props: { warehouse, section },
       meta: { requiresAuth: true, fullPage: true, title: `${warehouse.title} · ${section.title}` },

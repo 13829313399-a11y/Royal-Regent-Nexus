@@ -18,7 +18,7 @@ from app import db as database
 from app.core.time import parse_business_timestamp
 from app.models.carton_customer_assignment import CartonCustomerAssignment
 from app.models.carton_procurement import CartonCustomer
-from app.schemas.carton_unified_orders import Selection
+from app.schemas.carton_unified_orders import OrderRef, Selection
 from app.services import carton_procurement as core, carton_special_requests as special
 from app.services import carton_order_queries as orders, carton_unified_order_actions as selections
 from app.services.carton_inventory_report import inventory_report
@@ -176,6 +176,8 @@ def visible(db, user, source):
                 row = core.get_order_by_no(db, factory, ident)
                 if filters.get('responsibility_scope') != 'ALL':
                     core.ensure_customer_operation(db, user, factory, row.customer_code)
+            elif selections.main_reference(db, user, factory, OrderRef(kind=kind, id=ident)):
+                continue
             else:
                 row = special.access(db, user, factory, ident)
                 if row.kind != kind or db.scalar(select(SpecialVersion.id).where(
@@ -210,22 +212,22 @@ def clipped(value, key, truncated):
 
 
 def order_out(entry):
-    regular = entry['kind'] == 'PURCHASE'
-    raw = entry['order'].model_dump(mode='json') if regular else entry['special']
-    ident = entry['kind'] + ':' + (raw['order_no'] if regular else raw['id'])
+    main_order = 'order' in entry
+    raw = entry['order'].model_dump(mode='json') if main_order else entry['special']
+    ident = entry['kind'] + ':' + (raw['order_no'] if main_order else raw['id'])
     truncated = []
     row = {k: clipped(raw[k], k, truncated) for k in ('factory_id', 'customer_code', 'customer_name', 'status', 'revision')}
     row.update(id=ident, resource_ref='carton-procurement:order:'+ident, kind=entry['kind'],
-        number=raw['order_no'] if regular else raw['request_no'],
-        order_date=raw['order_date'] if regular else raw['created_at'][:10],
-        due_date=raw['due_date'] if regular else raw['required_date'], updated_at=timestamp(raw['updated_at']))
-    if regular:
+        number=raw['order_no'] if main_order else raw['request_no'],
+        order_date=raw['order_date'] if main_order else raw['created_at'][:10],
+        due_date=raw['due_date'] if main_order else raw['required_date'], updated_at=timestamp(raw['updated_at']))
+    if main_order:
         row.update({k: clipped(raw[k], k, truncated) for k in ('contract_no', 'item_no', 'product_name', 'quantity_basis', 'product_order_quantity')})
         row['supplier_acceptance'] = {k: raw['supplier_acceptance'][k] for k in ('status', 'label', 'accepted_at')}
     lines = []
     for paper in raw['lines']:
         item = {k: clipped(paper[k], 'lines.'+k, truncated) for k in ('id', 'line_no', 'packaging_type', 'paper_quality', 'specification', 'dimension_unit', 'unit')}
-        item.update(required_quantity=decimal(paper['required_quantity'] if regular else paper['quantity']),
+        item.update(required_quantity=decimal(paper['required_quantity'] if main_order else paper['quantity']),
                     received_quantity=decimal(paper['received_quantity']), remaining_quantity=decimal(paper['remaining_quantity']))
         lines.append(item)
     row.update(lines=lines, line_count=len(lines), lines_truncated=False, truncated_fields=sorted(set(truncated)))

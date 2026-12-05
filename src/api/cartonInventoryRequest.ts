@@ -1,5 +1,6 @@
 import { http } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
+import { isAxiosError } from 'axios'
 
 const storagePrefix = 'carton-inventory-pending:v1:'
 const pendingIds = new Map<string, string>()
@@ -14,6 +15,12 @@ function canonical(value: unknown): unknown {
   return value
 }
 
+export function inventorySubmissionError(error: unknown): unknown {
+  if (isAxiosError(error) && (!error.response || error.response.status >= 500)) {
+    return new Error('本次保存结果待核对。请先按原单号查看台账，或保留原内容原样重试，系统会核对并避免重复记账。', { cause: error })
+  }
+  return error
+}
 // Only unresolved inventory submissions are retained in this tab's session storage.
 // A retry, including after refresh, must reuse the ID; a successful new form gets a new ID.
 export function postCartonInventoryRequest<T>(url: string, payload: object): Promise<T> {
@@ -33,6 +40,7 @@ export function postCartonInventoryRequest<T>(url: string, payload: object): Pro
       try { sessionStorage.removeItem(key) } catch { /* Storage may be disabled. */ }
       return data
     })
+    .catch((error: unknown) => { throw inventorySubmissionError(error) })
     .finally(() => { inFlight.delete(key) })
   inFlight.set(key, request)
   return request

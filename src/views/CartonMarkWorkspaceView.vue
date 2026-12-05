@@ -4,7 +4,6 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import AccountMenu from '@/components/layout/AccountMenu.vue'
 import CartonMarkCheckPanel from '@/components/modules/qa/CartonMarkCheckPanel.vue'
-import CartonMarkAssetLibrary from '@/components/CartonMarkAssetLibrary.vue'
 import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
 import CartonMarkManualReview, { type ManualReviewAsset } from '@/components/CartonMarkManualReview.vue'
 import type { CartonMarkAsset } from '@/api/cartonMark'
@@ -100,7 +99,7 @@ watch(currentDepartmentId, (departmentId) => {
       <p v-if="isWarehouseWorkspace" class="mb-4 rounded-lg border border-teal-100 bg-teal-50 px-4 py-3 text-sm text-teal-800">资料仓库选取原文件 → Excel / PDF 内容核对，或单 PDF / 图片人工审核 → 确认可用版本 → QC 现场拍照核验</p>
       <CartonQuickAssetLibrary v-if="isWarehouseWorkspace" v-show="workspaceTab === 'library'" :factory-id="activeFactory.id" audience="warehouse" />
       <div v-if="isWarehouseWorkspace && workspaceTab !== 'library'" class="mb-4 flex flex-wrap items-center gap-3"><button type="button" class="rounded-lg border border-teal-200 bg-white px-4 py-2 font-semibold text-teal-700" @click="workspaceTab = workspaceTab === 'sources' ? 'library' : 'sources'">{{ workspaceTab === 'sources' ? '返回资料库' : '选择核对 / 审核原件' }}</button><span class="text-xs text-slate-500">上传、共享与订单关联统一在资料库办理。</span></div>
-      <CartonMarkAssetLibrary v-if="isWarehouseWorkspace && workspaceTab === 'sources'" title="选择核对 / 审核原件" :factory-id="activeFactory.id" read-only source-picker check-enabled @use="useAsset" @use-sources="useSources" @manual-review="chooseReview" />
+      <CartonQuickAssetLibrary v-if="isWarehouseWorkspace && workspaceTab === 'sources'" audience="warehouse" carton-filters :factory-id="activeFactory.id" read-only source-picker @use="useAsset" @use-sources="useSources" @manual-review="chooseReview" />
       <CartonMarkManualReview v-if="isWarehouseWorkspace" v-show="workspaceTab === 'review'" :sources="reviewSources" @choose="workspaceTab = 'sources'" @saved="reviewSaved" />
       <CartonMarkCheckPanel ref="checkPanel" v-show="!isWarehouseWorkspace || workspaceTab === 'check'" :workspace-mode="workspaceMode" />
     </section>

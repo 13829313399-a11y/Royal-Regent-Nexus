@@ -30,11 +30,11 @@ def locked(db,user,factory,extra_factories=()):
     return locked_actor(db,user,require_carton_factory(factory))
 
 
-def prepare(body,name=None,content=None):
+def prepare(body,name=None,content=None,known_contracts=()):
     if content is not None:
         if body.text:raise HTTPException(422,'文件和纯文字请选择一种保存')
         if not content or len(content)>20*1024*1024:raise HTTPException(422,'文件须为1字节至20MB')
-        result=assets.recognize_asset(name or '',content,[])
+        result=assets.recognize_asset(name or '',content,known_contracts)
         return result,content
     if not body.text.strip():raise HTTPException(422,'请上传文件或填写文字')
     content=body.text.encode('utf-8')
@@ -54,6 +54,18 @@ def supplier_for(db,user,factory,department,*,write=False):
     if department!='supplier':return None
     from app.services.carton_supplier_portal import supplier_access
     return supplier_access(db,user,factory,'carton_supplier:edit' if write else 'carton_supplier:read')
+
+
+def upload_contracts(db, user, factory, department, scope):
+    from app.services.carton_asset_read_inputs import listing_inputs
+    supplier = supplier_for(db, user, factory, department)
+    if scope == 'WAREHOUSE':
+        access.require_warehouse_targets(user, factory, department=department, supplier=supplier)
+    with listing_inputs(db, [], factory):
+        rows = targets.candidates(db, user, factory, supplier=supplier, scope=scope)
+        contracts = {row['contract_no'] for row in rows if row.get('contract_no')}
+    db.rollback()
+    return contracts
 
 
 def receiver(db,asset,rows):
@@ -89,7 +101,10 @@ def save(db,user,factory,body,prepared,refresh_actor=None):
         recognition,content=prepared
         sha=hashlib.sha256(content).hexdigest()
         # Omitted audience keeps the pre-upgrade request digest for uncertain retries.
-        body_data=body.model_dump(exclude={'sharing_mode'} if body.sharing_mode is None else set())
+        if body.order_context:
+            from app.services.carton_asset_context import check_upload
+            check_upload(db, user, factory, body, supplier)
+        body_data=body.model_dump(exclude={field for field in ('sharing_mode', 'order_context') if getattr(body, field) is None})
         rid,saved=requests.request_event(db,user,factory,body.request_id,'QUICK_UPLOAD',dict(body=body_data,sha256=sha,name=recognition['file_name']))
         if saved and 'result' in saved:
             asset=assets.active_asset(db,factory,saved['result']['asset_id'])
@@ -152,13 +167,23 @@ def save(db,user,factory,body,prepared,refresh_actor=None):
         sharing.record(db,user,asset,mode,recipient if mode=='SUPPLIER' else '')
         assets.audit(db,user,asset,'CARTON_MARK_ASSET_CREATED',dict(sha256=sha,owner_department=department,owner_supplier_id=supplier_id,purpose=body.purpose))
         requests.record_request(db,user,asset,rid,saved,dict(asset_id=asset.id))
-        result=output(db,user,asset,supplier=supplier)
-        db.commit();return result
+        db.commit()
+        return output(db,user,asset,supplier=supplier)
     except BaseException:db.rollback();raise
 
 
 def audience_editable(asset):
     return collaboration.internal(asset) or (asset.owner_department is None and asset.asset_purpose == 'MATERIAL')
+
+
+def can_change_audience(db, user, asset):
+    try:
+        sharing.ensure_audience_scope(db, user, asset)
+    except HTTPException as exc:
+        if exc.status_code in (403, 409):
+            return False
+        raise
+    return True
 
 
 def output(db,user,asset,*,supplier=None,view_factory=None,schedule_rows_by_factory=None,supplier_candidates=None):
@@ -176,11 +201,11 @@ def output(db,user,asset,*,supplier=None,view_factory=None,schedule_rows_by_fact
     visible_targets=targets.valid(db,asset,view_factory,schedule_rows_by_factory=schedule_rows_by_factory)
     if view_factory in (None,asset.factory_id):visible_targets=collaboration.display_targets(db,asset,visible_targets)
     if supplier:
+        archived = [r for r in visible_targets if r['kind'] in {'SAMPLE', 'MISC'} and not assets.purchase_target(r) and r.get('supplier_id') == supplier.id]
         purchase_ids=targets.purchase_order_ids(db,asset)
-        special_ids={(x['kind'],x['id']) for x in visible_targets if x.get('supplier_id')==supplier.id}
         candidates=targets.candidates(db,user,asset.factory_id,supplier=supplier) if supplier_candidates is None else supplier_candidates
         visible_targets=[x for x in candidates
-            if x['kind']=='REGULAR' and x['id'] in purchase_ids or (x['kind'],x['id']) in special_ids]
+            if assets.purchase_target(x) and x['id'] in purchase_ids] + archived
     blocker=association_blocker(db,asset,supplier)
     original_manage=access.visible(db,user,asset,write=True,supplier=supplier,view_factory=view_factory)
     return dict(id=asset.id,factory_id=asset.factory_id,owner_department=asset.owner_department,
@@ -188,7 +213,7 @@ def output(db,user,asset,*,supplier=None,view_factory=None,schedule_rows_by_fact
         can_manage_original=original_manage,photo_group_id=asset.photo_group_id,
         sharing_mode=audience['sharing_mode'],shared_supplier_name=audience['shared_supplier_name'],
         can_change_audience=bool(not supplier and audience_editable(asset) and view_factory in (None,asset.factory_id)
-            and original_manage),
+            and original_manage and can_change_audience(db, user, asset)),
         view_factory_id=view_factory or asset.factory_id,shared_factory_ids=factories(db,asset),
         can_classify=bool(statuses),allowed_statuses=statuses,can_associate=can_manage and not blocker,can_share=can_share,
         required_shared_factory_ids=[asset.factory_id] if collaboration.internal(asset) else [],
@@ -224,19 +249,29 @@ def listing(db,user,factory,department=None,*,history=False):
         or_(CartonMarkAsset.factory_id==factory,CartonMarkAsset.owner_department=='supplier',CartonMarkAsset.id.in_(collaboration.shared_asset_ids(db))))
     if supplier:query=query.where(CartonMarkAsset.factory_id==factory)
     if history:query=query.where(CartonMarkAsset.owner_department.is_(None))
-    result=[]
-    # Local to this listing; never retain schedule rows across requests/writes.
-    schedule_rows_by_factory={}
-    supplier_candidates=None
-    for asset in db.scalars(query.order_by(CartonMarkAsset.created_at.desc(),CartonMarkAsset.id)):
-        if access.visible(db,user,asset,library=True,supplier=supplier,view_factory=factory):
-            # The viewer, supplier and factory are fixed for this list. Build the
-            # authorized order choices once, then retain each source's own links.
-            # Details, mutations and the next listing always query afresh.
-            if supplier is not None and supplier_candidates is None:
-                supplier_candidates=targets.candidates(db,user,factory,supplier=supplier)
-            result.append(output(db,user,asset,supplier=supplier,view_factory=factory,
-                schedule_rows_by_factory=schedule_rows_by_factory,supplier_candidates=supplier_candidates))
+    from sqlalchemy.orm import selectinload
+    from app.services.carton_asset_read_inputs import listing_inputs
+    rows = list(db.scalars(query.options(selectinload(CartonMarkAsset.order_bindings))
+        .order_by(CartonMarkAsset.created_at.desc(), CartonMarkAsset.id)))
+    from app.services.carton_supplier_read_inputs import batches
+    from sqlalchemy.orm.attributes import set_committed_value
+    with listing_inputs(db, rows, factory) as scope:
+        visible = []
+        for asset in rows:
+            if not asset.owner_department and department != 'sales-business':
+                from app.services.carton_asset_context import legacy_origin_access
+                try:
+                    legacy_origin_access(db, user, asset, supplier)
+                except HTTPException:
+                    continue
+            if access.visible(db, user, asset, library=True, supplier=supplier, view_factory=factory):
+                visible.append(asset)
+        for ids in batches([asset.id for asset in visible if asset.kind == 'text']):
+            for asset, content in db.execute(select(CartonMarkAsset, CartonMarkAsset.content).where(CartonMarkAsset.id.in_(ids))):
+                set_committed_value(asset, "content", content)
+        choices = targets.candidates(db, user, factory, supplier=supplier) if supplier is not None and visible else None
+        result = [output(db, user, asset, supplier=supplier, view_factory=factory,
+            schedule_rows_by_factory=scope["schedule_rows"], supplier_candidates=choices) for asset in visible]
     return dict(items=result,total=len(result))
 
 

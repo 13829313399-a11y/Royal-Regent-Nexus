@@ -5,6 +5,8 @@ import { cartonOrderDivisionsApi as api, type DivisionCommand, type DivisionCont
 import { allocateSplitTargets, conversionPending, splitQuantityEditable, splitRemaining, type SplitDraftTarget } from '@/features/carton-procurement/splitAllocation'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { getApiErrorMessage } from '@/lib/http'
+import CartonReasonQuickPicks from './CartonReasonQuickPicks.vue'
+import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
 const props = defineProps<{ order: CartonOrderResponse; context: DivisionContext; canCreate: boolean }>()
 const emit = defineEmits<{ completed: [OrderDivision]; busy: [boolean] }>()
 type Draft = SplitDraftTarget & { due_date: string }
@@ -43,8 +45,7 @@ async function submit() {
   error.value = ''
   if (!pending.value) {
     if (allocation.value.errors.length) { error.value = allocation.value.errors[0]!; return }
-    if (reason.value.trim().length < 4) { error.value = '请填写至少四个字的拆单原因。'; return }
-    pending.value = { request_id: createRandomUuid(), expected_revision: props.context.revision, reason: reason.value,
+    pending.value = { request_id: createRandomUuid(), expected_revision: props.context.revision, reason: reason.value.trim(),
       legacy_splits: Object.fromEntries(legacy.value.map(plan => [plan.id, plan.revision])),
       targets: allocation.value.targets.map((target, index) => ({ contract_no: target.contract_no, customer_po: target.customer_po,
         product_quantity: target.product_quantity, due_date: targets.value[index]!.due_date,
@@ -87,7 +88,11 @@ async function submit() {
         </div>
         <button v-if="!legacy.length" type="button" :disabled="targets.length >= 20" class="text-sm font-semibold text-teal-700 disabled:opacity-40" @click="add">＋增加子单</button>
         <div class="overflow-x-auto rounded-lg border border-input" aria-label="拆分数量核对"><table class="w-full text-right text-xs tabular-nums"><thead class="bg-slate-50"><tr><th class="whitespace-nowrap p-2 text-left">纸品</th><th class="whitespace-nowrap p-2">拆前</th><th class="whitespace-nowrap p-2">原单保留</th><th v-for="(_, index) in targets" :key="index" class="whitespace-nowrap p-2">子单 {{ index+1 }}</th></tr></thead><tbody><tr v-for="line in preview" :key="line.order_line_id" class="border-t border-slate-100"><th class="p-2 text-left font-normal">{{ line.packaging_type }}（{{ line.unit }}）</th><td class="p-2">{{ line.required_quantity }}</td><td class="p-2 font-semibold">{{ line.remaining }}</td><td v-for="(value,index) in line.quantities" :key="index" class="p-2">{{ value }}</td></tr></tbody></table></div>
-        <label class="block text-sm">拆单原因 *<input v-model="reason" required minlength="4" maxlength="500" aria-label="拆单原因" class="mt-1 h-9 w-full rounded-lg border border-input px-3"></label>
+        <div class="space-y-1.5">
+          <label class="block text-sm">拆单原因（选填）</label>
+          <CartonReasonQuickPicks v-model="reason" :options="CARTON_REASON_PRESETS.orderSplit" :disabled="busy || !!pending" />
+          <input v-model="reason" maxlength="500" aria-label="拆单原因" placeholder="可点选上方常见理由，或自行补充（选填）" class="h-9 w-full rounded-lg border border-input px-3 text-sm">
+        </div>
       </fieldset>
       <p v-if="error" role="alert" class="text-sm text-red-700">{{ error }}</p>
       <p v-if="pending" role="status" class="text-xs text-amber-800">提交结果未确认，已保留原内容。请重试同一请求，避免重复拆单。</p>

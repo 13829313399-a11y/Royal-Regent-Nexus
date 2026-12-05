@@ -31,7 +31,7 @@ class BatchAction(Selection, Command):
 
     @model_validator(mode="after")
     def reason_required(self):
-        if self.action != "CONFIRM" and len(self.reason) < 4: raise ValueError("请填写至少四字的操作原因")
+        if self.action == "DELETE" and len(self.reason) < 4: raise ValueError("请填写至少四字的删除原因")
         return self
 
 
@@ -44,7 +44,7 @@ class AppendLine(BaseModel):
 class AppendItem(OrderRef):
     kind: Literal["PURCHASE", "SAMPLE", "WORKSHOP_MISC"]
     expected_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
     due_date: date | None = None
     lines: list[AppendLine] = Field(default_factory=list, max_length=50)
     new_lines: list[Line] = Field(default_factory=list, max_length=50)
@@ -69,3 +69,9 @@ class BatchAppend(Command):
         if len(keys) != len(set(keys)):
             raise ValueError("不能重复选择同一订单")
         return self
+
+
+class ScheduleLabelSelection(BaseModel):
+    factory_id: str = Field(min_length=1, max_length=64)
+    responsibility_scope: Literal["OWN", "ALL"] = "OWN"
+    order_ids: list[str] = Field(min_length=1, max_length=200)

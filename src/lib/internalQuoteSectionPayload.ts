@@ -287,6 +287,7 @@ export type PaintingOperationCode = 'clamp' | 'pad_print' | 'uv' | 'spray' | 'ed
 export interface PaintingOperationValue { quantity: number; unit_price_hkd: number }
 export type PaintingOperations = Record<PaintingOperationCode, PaintingOperationValue>
 export interface PaintingRow extends QuotePricingMetadata {
+  source_painting_style?: string
   row_id?: string
   image_attachment_ids?: string[]
   cost_allocation?: 'direct' | 'split'
@@ -1816,6 +1817,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
     rows: rows(source.rows).map((row) => ({
       ...importBatchMetadata(row),
       ...pricingMetadata(row),
+      ...(row.source_painting_style ? { source_painting_style: textValue(row.source_painting_style) } : {}),
       image_reference: textValue(row.image_reference ?? row.image),
       ...(row.row_id ? { row_id: textValue(row.row_id) } : {}),
       image_attachment_ids: Array.isArray(row.image_attachment_ids) ? row.image_attachment_ids.map(textValue).filter(Boolean) : [],

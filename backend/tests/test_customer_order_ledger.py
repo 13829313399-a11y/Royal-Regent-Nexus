@@ -518,11 +518,10 @@ def test_api_inbox_receipt_and_server_latest_version(client, db):
 
 def test_real_existing_parser_is_reused_and_original_files_unchanged(client, db):
     from test_customer_order_disney_factory import arguments, disney_po
-    from app.services.customer_order_unified import create_unified_customer_preview
     args = arguments("huaxing", disney_po())
     original = deepcopy(args)
-    parsed = create_unified_customer_preview(**args)
     mapping = api.mapping
+    parsed = mapping._create_mapped_customer_preview(**args)
     mapping._finalize_preview(parsed, received_date=args["received_date"], current_user=user(["read", "write"]), factory_id="huaxing")
     keys = [i["skip_key"] for r in parsed["rows"] for i in r["issues"] if i.get("can_skip")]
     import json
@@ -546,12 +545,12 @@ def test_real_existing_parser_is_reused_and_original_files_unchanged(client, db)
 
 def test_api_reconciles_changed_po_against_schedule_containing_old_quantity(client, db):
     from test_customer_order_disney_factory import arguments, disney_po
-    from app.services.customer_order_unified import create_unified_customer_preview, export_unified_customer_schedule
+    from app.services.customer_order_unified import export_unified_customer_schedule
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import DecodedStreamObject, NameObject
     import json
     args = arguments("huaxing", disney_po())
-    raw = create_unified_customer_preview(**args)
+    raw = api.mapping._create_mapped_customer_preview(**args)
     api.mapping._finalize_preview(raw, received_date=args["received_date"], current_user=user(["read", "write"]), factory_id="huaxing")
     keys = {i["skip_key"] for row in raw["rows"] for i in row["issues"] if i.get("can_skip")}
     current_schedule, _, resolved = export_unified_customer_schedule(**args, skipped_issue_keys=keys)
@@ -569,7 +568,7 @@ def test_api_reconciles_changed_po_against_schedule_containing_old_quantity(clie
     output = BytesIO()
     writer.write(output)
     changed_args = {**args, "po_files": [("formal.pdf", output.getvalue())], "schedule_content": current_schedule}
-    changed = create_unified_customer_preview(**changed_args)
+    changed = api.mapping._create_mapped_customer_preview(**changed_args)
     api.mapping._finalize_preview(changed, received_date=args["received_date"], current_user=user(["read", "write"]), factory_id="huaxing")
     conflict = next(i for row in changed["rows"] for i in row["issues"] if i["code"] == "existing_quantity_conflict")
     assert conflict["severity"] == "warning"
@@ -589,3 +588,29 @@ def test_api_reconciles_changed_po_against_schedule_containing_old_quantity(clie
     assert result["items"][0]["id"] == line.id
     assert result["items"][0]["quantity"] == "3000"
     assert result["items"][0]["version"] == 2
+
+
+def test_needs_info_filters_active_missing_dispatch_fields_before_pagination(db):
+    from app.services import customer_order_queries as queries
+
+    complete = ingest(db, preview(reference="complete"))
+    complete.data = {**complete.data, "intake_notice": "已确认"}
+    undated = ingest(db, preview(reference="undated"))
+    undated.data = {**undated.data, "requested_ship_date": None, "ship_date": "2026-10-01"}
+    unknown_qty = ingest(db, preview(reference="unknown-qty"))
+    unknown_qty.quantity = None
+    cancelled = ingest(db, preview(reference="cancelled"))
+    cancelled.quantity = None
+    cancelled.status = "cancelled"
+    other = ingest(db, preview(factory="huakang-a", reference="other"))
+    other.quantity = None
+    db.commit()
+
+    query = queries.statement("huaxing", view="needs_info")
+    total, first = queries.page(db, query, page_size=1)
+    _, second = queries.page(db, query, page_number=2, page_size=1)
+    assert total == 2
+    assert {first[0].id, second[0].id} == {undated.id, unknown_qty.id}
+    undated.data = {**undated.data, "requested_ship_date": "2026-10-01"}
+    db.commit()
+    assert queries.page(db, query)[0] == 1

@@ -22,9 +22,14 @@ def test_mixed_upload_auto_binds_own_issue_retains_success_and_never_approves_qc
         contract = order["contract_no"]
         files = [(contract + ".xlsx", _workbook_bytes()), (contract + ".pdf", _pdf_bytes()),
             (contract + "_正唛.png", photo_bytes()), ("invalid.pdf", b"not PDF"), ("photo.png", photo_bytes() + b"\n")]
-        response = upload(client, files, customer_name="FORGED", contract_number="FOREIGN", supplier_id="FOREIGN")
-        assert response.status_code == 201, response.text
-        results = response.json()
+        stale = upload(client, files)
+        assert stale.status_code == 409 and "刷新" in stale.text
+        assert client.get(BASE + "/assets", params=SCOPE).json() == []
+        results = []
+        for file in files:
+            response = upload(client, [file], customer_name="FORGED", contract_number="FOREIGN", supplier_id="FOREIGN")
+            assert response.status_code == 201, response.text
+            results.extend(response.json())
         assert [row["status"] for row in results] == ["created", "created", "created", "failed", "failed"]
         assets = client.get(BASE + "/assets", params=SCOPE).json()
         assert len(assets) == 3 and {row["kind"] for row in assets} == {"excel", "pdf", "image"}
@@ -43,8 +48,7 @@ def test_mixed_upload_auto_binds_own_issue_retains_success_and_never_approves_qc
             assert all(row.bound_order_id == order["id"] for row in db.scalars(select(CartonMarkAsset)))
             events = list(db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.event_type == "CARTON_MARK_ASSET_CREATED")))
             assert len(events) == 3 and all(json.loads(event.detail_json)["supplier_context"]["order_id"] == order["id"] for event in events)
-        repeated = upload(client, files[:3])
-        assert [row["status"] for row in repeated.json()] == ["duplicate"] * 3
+        assert [upload(client, [file]).json()[0]["status"] for file in files[:3]] == ["duplicate"] * 3
         login_as(client, "admin")
         assert len(client.get("/api/carton-mark/assets", params=SCOPE).json()) == 3
 
@@ -110,7 +114,7 @@ def test_permissions_limits_and_changes_during_recognition_cannot_write(monkeypa
         assert upload(client, files).status_code == 403
         assert client.get(BASE + "/upload-orders", params=SCOPE).status_code == 403
         restore_supplier_permission("carton_supplier:edit")
-        assert upload(client, files * 51).status_code == 413
+        assert upload(client, files * 51).status_code == 409
         assert upload(client, [("large.pdf", b"x" * (20 * 1024 * 1024 + 1))]).status_code == 413
         original = service.recognize_batch
         def revoked(*args):
@@ -137,9 +141,12 @@ def test_uploaded_excel_pdf_pair_reuses_bytes_revalidates_both_and_retains_prove
     with make_client(monkeypatch) as client:
         order = setup_portal(client)
         contract = order["contract_no"]
-        response = upload(client, [(contract + ".xlsx", _workbook_bytes()), (contract + ".pdf", _pdf_bytes())])
-        assert response.status_code == 201, response.text
-        excel, pdf = [row["asset"] for row in response.json()]
+        excel_response = upload(client, [(contract + ".xlsx", _workbook_bytes())])
+        assert excel_response.status_code == 201, excel_response.text
+        excel = excel_response.json()[0]["asset"]
+        pdf_response = upload(client, [(contract + ".pdf", _pdf_bytes())])
+        assert pdf_response.status_code == 201, pdf_response.text
+        pdf = pdf_response.json()[0]["asset"]
         data = dict(**SCOPE, order_id=order["id"], issue_id=excel["orders"][0]["issue_id"],
             excel_asset_id=excel["id"], expected_revision=excel["revision"], pdf_asset_id=pdf["id"], expected_pdf_revision=pdf["revision"])
         from app.api import carton_supplier_portal as api

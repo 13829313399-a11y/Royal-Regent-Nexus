@@ -616,6 +616,30 @@ test('read-only permissions and stale loads never permit batch submission',async
 });
 
 function pasteEvent(p,target,files=[],items=null){const event=new p.w.Event('paste',{bubbles:true,cancelable:true});Object.defineProperty(event,'clipboardData',{value:{files,items:items||files.map(file=>({kind:'file',type:file.type,getAsFile:()=>file}))}});target.dispatchEvent(event);return event;}
+test('horizontal pan restores the photo paste destination independently of checked rows',async t=>{
+  const p=await page();t.after(()=>p.dom.window.close());
+  const {w,d}=p,sheet=w.QcInspectionSheet,host=d.getElementById('recordsTableWrap');
+  d.getElementById('page-records').classList.add('active');
+  await ready(p,['a','b','c']);selectRecord(p,'a');
+  d.querySelector('[data-remark=b]').focus();
+  assert.equal(sheet.model.selectedId,'b');
+  w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-mouse-pan.js'),'utf8'));
+  host.style.overflowX='auto';
+  host.getBoundingClientRect=()=>({left:0,top:60,bottom:600});
+  for(const [name,value] of Object.entries({clientWidth:300,scrollWidth:800,clientHeight:540}))
+    Object.defineProperty(host,name,{value});
+  const cell=host.querySelector('[data-entry=c] td[data-column=productNo]');
+  for(const [type,x] of [['pointerdown',160],['pointermove',110],['pointerup',110]]){
+    const event=new w.MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:245,button:0,buttons:type==='pointerup'?0:1});
+    Object.assign(event,{pointerType:'mouse',pointerId:1});cell.dispatchEvent(event);
+  }
+  assert.equal(host.scrollLeft,50);
+  assert.deepEqual([...sheet.model.recordChecked],['a']);
+  pasteEvent(p,host,[new w.File(['fixture'],'paste.png',{type:'image/png'})]);
+  await sheet.flush();
+  assert.deepEqual(p.calls.filter(c=>c.url?.endsWith('/photos')).map(c=>c.url),['api/inspection-sheet/entries/b/photos']);
+  assert.deepEqual(p.rows.map(r=>r.photos.length),[0,1,0]);
+});
 test('native image paste follows the highlighted row, keeps burst order and survives reload',async()=>{
  const p=await page();try{
   p.d.getElementById('page-records').classList.add('active');const image=name=>new p.w.File([name],name,{type:'image/png'});

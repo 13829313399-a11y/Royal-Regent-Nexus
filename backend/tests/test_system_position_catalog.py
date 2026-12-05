@@ -130,6 +130,13 @@ def test_fixed_system_position_definition_contract():
             *permission_codes.THREE_D_PRINTING_PERMISSION_CODES,
             *permission_codes.QC_INSPECTION_PERMISSION_CODES,
             *permission_codes.SPRAY_OPS_PERMISSION_CODES,
+            "shipping:read", "shipping:import", "shipping:confirm", "shipping:write",
+            *("injection_planning:" + action for action in (
+                "read", "master_write", "settings_write", "import_preview", "import_confirm",
+                "template_approve", "source_download", "opening_correct", "cost_read", "cost_write",
+                "plan_read", "plan_write", "plan_publish", "material_ready", "execution_write", "quality_confirm",
+                "report_write", "report_correct", "board_read", "history_read", "export",
+            )),
             *permission_codes.CUTTING_OPS_PERMISSION_CODES,
             *permission_codes.ENGINEERING_BOM_PERMISSION_CODES,
             *permission_codes.MATERIAL_PLAN_PERMISSION_CODES,
@@ -150,6 +157,8 @@ def test_fixed_system_position_definition_contract():
         for code in general_manager.permission_codes
     )
     assert not any(code.startswith("system:") for code in general_manager.permission_codes)
+    assert not any(code.startswith(("shipping:", "injection_planning:"))
+                   for position in definitions for code in position.permission_codes)
 
     three_d_operator = positions.get_system_position("position_3d_operator")
     three_d_supervisor = positions.get_system_position("position_3d_supervisor")

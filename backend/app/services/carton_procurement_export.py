@@ -142,6 +142,10 @@ def build_purchase_order_issue_workbook(issue: CartonPurchaseOrderIssue) -> byte
     }
     if special_kind:
         information.update(A6="备注", B6=order.get("note", ""), E6="", F6="", I6="", J6="", I7="", J7="")
+        if order.get("id"):
+            information.update(E6="客户", F6=order.get("customer_name") or "未填写",
+                               I6="合同号", J6=order.get("contract_no") or "未填写",
+                               J5=order.get("item_no") or "未填写")
     for cell_ref, value in information.items():
         if special_kind and isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
             value = "'" + value
@@ -433,8 +437,11 @@ def build_purchase_order_workbook(
         (6, (("A6", "客户"), ("B6", order.customer_name), ("D6", "合同号"), ("E6", order.contract_no + (f" / 客户 PO {order.customer_po}" if order.customer_po else "")), ("G6", "货号"), ("H6", order.item_no))),
         (7, (("A7", "产品名称"), ("B7", order.product_name or "—"), ("D7", "产品订单数量"), ("E7", _known_number(order.product_order_quantity)), ("G7", "流程状态"), ("H7", "已下单"))),
     ]
+    typed_demand = getattr(order, "order_kind", "REGULAR") in {"SAMPLE", "WORKSHOP_MISC"}
     for _, values in information_rows:
         for cell_ref, value in values:
+            if typed_demand and cell_ref in {"B6", "E6", "H6", "B7"} and value in {"", "—"}:
+                value = "未填写"
             sheet[cell_ref] = value
 
     for merged_range in ("B4:C4", "G4:H4", "B5:C5", "E5:H5", "B6:C6", "E6:F6", "B7:C7", "E7:F7"):

@@ -966,6 +966,34 @@ def update_user_status(
     return user_to_out(db, user)
 
 
+def password_reset_state(row, user, now, actor):
+    from app.services.identity_resolver import instant
+    raw = row.status
+    expires = instant(parse_time(row.expires_at))
+    if not row.claim_token_hash and raw in {"pending", "approved", "expired"}:
+        return "legacy_invalid", "closed", [], ["旧申请已失效，请本人重新申请"]
+    if raw == "approved" and (not expires or expires <= now):
+        raw = "expired"
+    if raw == "approved":
+        return raw, "waiting_employee", [], []
+    enabled = settings.authz_mode == "enforce" and settings.authz_writes_enabled
+    if raw == "pending":
+        can_approve = (user and user.status == "active") or can_select_password_reset_target(actor, row)
+        actions = (["approve", "reject"] if can_approve else ["reject"]) if enabled else []
+        return raw, "actionable" if actions else "blocked", actions, ([] if actions else ["当前仅可查看"])
+    if raw == "expired" and row.claim_token_hash and expires and expires <= now and user and user.status == "active":
+        return raw, "actionable" if enabled else "blocked", ["reissue"] if enabled else [], [] if enabled else ["当前仅可查看"]
+    return raw, "closed", [], []
+
+
+def can_select_password_reset_target(actor: AuthContext, row: AuthPasswordResetRequest) -> bool:
+    return (
+        settings.authz_mode == "enforce" and settings.authz_writes_enabled
+        and row.status == "pending" and row.issue_count == 0
+        and not row.approved_at and bool(row.claim_token_hash) and is_superadmin(actor)
+    )
+
+
 def password_reset_request_for_update_statement(request_id: str):
     return (
         select(AuthPasswordResetRequest)
@@ -1056,7 +1084,7 @@ def list_password_reset_requests(
     elif normalized_status:
         statement = statement.where(AuthPasswordResetRequest.status == normalized_status)
     return [
-        password_reset_request_to_out(db, item)
+        password_reset_request_to_out(db, item, current_user)
         for item in db.scalars(statement).all()
         if can_access_password_reset_request(db, current_user, item)
     ]
@@ -1072,7 +1100,32 @@ def get_password_reset_request(
     if reset_request is None:
         raise HTTPException(status_code=404, detail="密码重置申请不存在")
     ensure_password_reset_request_access(db, current_user, reset_request)
-    return password_reset_request_to_out(db, reset_request)
+    return password_reset_request_to_out(db, reset_request, current_user)
+
+
+def search_password_reset_candidates(db: Session, actor: AuthContext, request_id: str, query: str):
+    if not is_superadmin(actor) or settings.authz_mode != "enforce" or not settings.authz_writes_enabled:
+        raise HTTPException(status_code=403, detail="当前无权为该申请选择账号")
+    row = db.get(AuthPasswordResetRequest, request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="密码重置申请不存在")
+    ensure_password_reset_request_access(db, actor, row)
+    if not can_select_password_reset_target(actor, row):
+        raise HTTPException(status_code=409, detail="仅可在首次批准前选择账号")
+    term = query.strip()
+    if not term:
+        return []
+    statement = select(AuthUser).where(
+        AuthUser.status == "active",
+        or_(AuthUser.display_name.icontains(term, autoescape=True), AuthUser.username.icontains(term, autoescape=True)),
+    ).order_by((AuthUser.username == term).desc(), AuthUser.display_name, AuthUser.username, AuthUser.id)
+    candidates = []
+    for user in db.scalars(statement):
+        if can_manage_target_user(db, actor, user.id):
+            candidates.append(password_reset_matched_user(db, user))
+            if len(candidates) == 30:
+                break
+    return candidates
 
 
 def load_password_reset_request_for_update(
@@ -1131,10 +1184,20 @@ def open_password_reset_claim_window(
     review_comment = payload.review_comment.strip()
     if not review_comment:
         raise HTTPException(status_code=400, detail="请填写身份核验或重新开放说明")
-    if not reset_request.user_id:
+    original_user_id = reset_request.user_id
+    target_user_id = original_user_id
+    if payload.target_user_id is not None:
+        if not is_superadmin(current_user):
+            raise HTTPException(status_code=403, detail="仅超级管理员可以选择找回账号")
+        if action != "approve" or not can_select_password_reset_target(current_user, reset_request):
+            raise HTTPException(status_code=409, detail="仅可在首次批准前选择账号")
+        target_user_id = payload.target_user_id
+        if original_user_id and target_user_id != original_user_id and not payload.confirm_target_change:
+            raise HTTPException(status_code=400, detail="请明确确认更正原匹配账号")
+    if not target_user_id:
         raise HTTPException(status_code=409, detail="未匹配系统账号的申请不能批准")
 
-    user = db.get(AuthUser, reset_request.user_id)
+    user = db.get(AuthUser, target_user_id)
     if user is None:
         raise HTTPException(status_code=409, detail="申请关联账号已不存在")
     ensure_manage_target_user(db, current_user, user.id)
@@ -1163,6 +1226,7 @@ def open_password_reset_claim_window(
             ),
         )
 
+    reset_request.user_id = user.id
     reset_request.status = "approved"
     reset_request.reviewer_user_id = current_user.id
     reset_request.review_comment = review_comment
@@ -1174,6 +1238,16 @@ def open_password_reset_claim_window(
     reset_request.issue_count += 1
     reset_request.updated_at = now
     mark_password_reset_notification_handled(db, reset_request, now)
+    if payload.target_user_id is not None and user.id != original_user_id:
+        # The submitted username and original request scope stay intact even on correction.
+        add_auth_audit(
+            db, "password_reset_target_selected", username=user.username, user_id=user.id,
+            detail=json.dumps({
+                "request_id": reset_request.id, "reviewer_user_id": current_user.id,
+                "submitted_username": reset_request.username, "original_user_id": original_user_id,
+                "target_user_id": user.id, "review_comment": review_comment,
+            }, ensure_ascii=False), request=request,
+        )
     add_auth_audit(
         db,
         "password_reset_approved" if action == "approve" else "password_reset_reopened",
@@ -1187,7 +1261,7 @@ def open_password_reset_claim_window(
     )
     db.commit()
     return PasswordResetApproveOut(
-        request=password_reset_request_to_out(db, reset_request),
+        request=password_reset_request_to_out(db, reset_request, current_user),
         expires_at=reset_request.expires_at,
         message=(
             "已批准。申请人可在提交申请的原浏览器中设置新密码。"
@@ -1236,6 +1310,8 @@ def reject_password_reset_request(
     reset_request = load_password_reset_request_for_update(db, current_user, request_id)
     if payload.expected_issue_count is not None and payload.expected_issue_count != reset_request.issue_count:
         raise HTTPException(status_code=409, detail="找回窗口已变化，请核查原申请的最新结果")
+    if payload.target_user_id is not None:
+        raise HTTPException(status_code=400, detail="驳回时不能选择找回账号")
     if reset_request.status != "pending":
         raise HTTPException(status_code=409, detail="仅待审核申请可以驳回")
     review_comment = payload.review_comment.strip()
@@ -1270,7 +1346,7 @@ def reject_password_reset_request(
         request=request,
     )
     db.commit()
-    return password_reset_request_to_out(db, reset_request)
+    return password_reset_request_to_out(db, reset_request, current_user)
 
 
 def list_system_notifications(
@@ -1758,43 +1834,39 @@ def user_to_out(db: Session, user: AuthUser) -> UserOut:
     )
 
 
+def password_reset_matched_user(db: Session, user: AuthUser) -> PasswordResetMatchedUserOut:
+    from app.services.identity_resolver import resolve_identity_at
+    identity = resolve_identity_at(db, user.id)
+    profile = db.get(EmployeeProfile, user.id)
+    return PasswordResetMatchedUserOut(
+        id=user.id, username=user.username, display_name=user.display_name, status=user.status,
+        factory_id=identity["primary_factory_id"], department=identity["primary_department"],
+        position=identity["position"], phone=profile.phone if profile else "", email=profile.email if profile else "",
+    )
+
+
 def password_reset_request_to_out(
     db: Session,
     reset_request: AuthPasswordResetRequest,
+    current_user: AuthContext,
 ) -> PasswordResetRequestOut:
+    from app.services.identity_resolver import utc_now
     user = db.get(AuthUser, reset_request.user_id) if reset_request.user_id else None
-    profile = db.get(EmployeeProfile, user.id) if user else None
-    from app.services.identity_resolver import resolve_identity_at
-    identity = resolve_identity_at(db, user.id) if user else {}
-    matched_user = None
-    if user is not None:
-        matched_user = PasswordResetMatchedUserOut(
-            id=user.id,
-            username=user.username,
-            display_name=user.display_name,
-            status=user.status,
-            factory_id=identity["primary_factory_id"],
-            department=identity["primary_department"],
-            position=identity["position"],
-            phone=profile.phone if profile else "",
-            email=profile.email if profile else "",
-        )
+    matched_user = password_reset_matched_user(db, user) if user else None
     normalized_contact = reset_request.contact.strip().casefold()
     match_checks = {
-        "username": bool(user) and user.username.strip().casefold() == reset_request.username.strip().casefold(),
+        "username": bool(user) and user.username == reset_request.username,
         "display_name": bool(user)
         and bool(reset_request.display_name.strip())
         and user.display_name.strip().casefold() == reset_request.display_name.strip().casefold(),
-        "contact": bool(profile)
+        "contact": bool(matched_user)
         and normalized_contact
-        in {profile.phone.strip().casefold(), profile.email.strip().casefold()} - {""},
-        "scope": bool(identity)
-        and identity["primary_factory_id"] == reset_request.factory_id
-        and identity["primary_department"] == reset_request.department,
+        in {matched_user.phone.strip().casefold(), matched_user.email.strip().casefold()} - {""},
+        "scope": bool(matched_user)
+        and matched_user.factory_id == reset_request.factory_id
+        and matched_user.department == reset_request.department,
     }
-    output_status = reset_request.status
-    if reset_request.claim_token_hash is None and output_status in {"pending", "approved", "expired"}:
-        output_status = "legacy_invalid"
+    output_status, _, actions, _ = password_reset_state(reset_request, user, utc_now(), current_user)
     return PasswordResetRequestOut(
         id=reset_request.id,
         user_id=reset_request.user_id,
@@ -1805,7 +1877,9 @@ def password_reset_request_to_out(
         factory_id=reset_request.factory_id,
         department=reset_request.department,
         status=output_status,
-        can_reopen=password_reset_can_reopen(reset_request) and bool(user and user.status == "active"),
+        can_reopen="reissue" in actions,
+        can_select_target=can_select_password_reset_target(current_user, reset_request),
+        available_actions=actions,
         reviewer_user_id=reset_request.reviewer_user_id,
         review_comment=reset_request.review_comment,
         notification_id=reset_request.notification_id,

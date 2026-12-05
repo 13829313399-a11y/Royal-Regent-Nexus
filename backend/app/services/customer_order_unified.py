@@ -410,6 +410,8 @@ def _enrich_row(
         "unit_price_hkd": "unit_price_hkd",
     }
     for target, source in inherited.items():
+        if row.get('_zuru_special_pack') and target == 'units_per_carton':
+            continue  # Historical packaging cannot establish this mixed order's unit basis.
         if row.get('_huakang_customer') == '360' and target in {'standard', 'packaging'}:
             continue
         if (row.get('_regional_customer') == 'ubtech' or row.get('_zuru_customer') or row.get('_jakks_supplementary') or row.get('price_basis') == 'incomplete' or row.get('_huaxing_customer') == 'shushupapa') and target == 'unit_price_hkd':
@@ -1409,6 +1411,17 @@ def create_unified_customer_preview(
                 for row in detail_rows:
                     describe_history(row, history, book)
         finally: book.close()
+    if factory_id in {'huaxing', 'huakang-d'} and customer_code == 'seasons':
+        from .customer_order_seasons_layout import annotate, old_filename_conflict
+        book = _load_workbook(schedule_content)
+        try:
+            if factory_id == 'huaxing':
+                annotate(book, detail_rows)
+            else:
+                for row in detail_rows:
+                    old_filename_conflict(book, row)
+        finally:
+            book.close()
     for row in rows:
         mark_pending_information(row)
         _refresh_status(row)
@@ -1417,7 +1430,9 @@ def create_unified_customer_preview(
                            for issue in row.get('issues', []))
     _mark_batch_duplicates(detail_rows)
     if customer_code == 'zuru':
+        from .customer_order_zuru import finish_row
         for row in detail_rows:
+            finish_row(row)
             for issue in row['issues']:
                 if issue.get('code') in huaxing.DUPLICATE_CODES:
                     issue.update(severity='warning', can_skip=False, skip_key='', skip_label='')
@@ -1468,11 +1483,11 @@ def create_unified_customer_preview(
             warnings[0] = '银辉三表按实际表头写入，兼容接单表没有订单类型、ITEM增加放版及抽版日期的排期；两项手填日期保留。'
             warnings[1] = '新单在各表首个合计、取消或已走货边界前追加；数量、价格和日期关联实际列，源排期不会被覆盖。'
         if customer_code == 'edu':
-            warnings[0] = 'EDU ITEM按基础货号归组到绿色备料行上方；接单表和正单评审表按导入顺序连续追加到活动区末尾，新单统一蓝字，货号完整显示。'
+            warnings[0] = 'EDU ITEM新单插在对应绿色备料行上方；接单表和正单评审表按导入顺序连续追加到活动区末尾，新单统一蓝字，货号完整显示。'
             warnings[2] = 'EDU 按客户完整合同/PO＋完整货号查重；同货号可手填相同生产单号，不合并不同订单，源排期不会被覆盖。'
             warnings.extend([
-                'EDU默认续编EDUHX，可手动更正；重复单保留原编号，不再次写入或扣备料。货期遇周末提前到周五，验货期提前一周，空白日期保持空白。',
-                '绿色行是备料：优先匹配扣数PO，否则扣同货号最后一条绿色行；余额可为负数。浅绿色为公式，浅黄色为人工填写区。',
+                '已有同PO备料时沿用原EDUHX编号并续编子号，未匹配时续编新编号；重复单不再次写入或扣料。货期遇周末提前到周五，验货期提前一周，空白日期保持空白。',
+                '绿色行是备料：按纯PO号和货号匹配有余额的原备料；匹配不唯一或余额无法读取时提示核对，不扣最后一行。MK050-C301允许同PO下按该系列归组，其他颜色尾码保持独立。',
             ])
     if cancel_only:
         warnings[:3] = [
@@ -1481,7 +1496,7 @@ def create_unified_customer_preview(
             '下载的是更新后的排期副本，上传的原文件保持不变。',
         ]
     preview = {
-        "preview_schema_version": PREVIEW_SCHEMA_VERSION + ('-huadeng-source-price-v1' if factory_id == 'huadeng' else '') + ('-casdon-original-sku-v1' if (factory_id, customer_code) == ('huadeng', 'casdon') else '') + ('-yinhui-layout-v1' if factory_id == 'huaxing' and customer_code == 'yinhui' else '-edu-full-item-v2' if factory_id == 'huaxing' and customer_code == 'edu' else '-caixing-mix-price-v1' if factory_id == 'huaxing' and customer_code == 'caixing' else '-jakks-cancel-original-v3' if factory_id == 'huadeng' and customer_code == 'jakks' else ''),
+        "preview_schema_version": PREVIEW_SCHEMA_VERSION + ('-huadeng-source-price-v1' if factory_id == 'huadeng' else '') + ('-goliath-compact-table-v1' if (factory_id, customer_code) == ('huadeng', 'goliath') else '') + ('-casdon-original-sku-v1' if (factory_id, customer_code) == ('huadeng', 'casdon') else '') + ('-yinhui-layout-v1' if factory_id == 'huaxing' and customer_code == 'yinhui' else '-edu-existing-po-reservation-v4' if factory_id == 'huaxing' and customer_code == 'edu' else '-caixing-mix-price-v1' if factory_id == 'huaxing' and customer_code == 'caixing' else '-jakks-cancel-original-v3' if factory_id == 'huadeng' and customer_code == 'jakks' else ''),
         "customer_code": customer_code,
         "factory_id": factory_id,
         "po_file_name": file_names[0] if len(file_names) == 1 else f"{len(file_names)}个文件",
@@ -1641,7 +1656,9 @@ def _write_item_row(worksheet, row_number: int, row: dict[str, Any]) -> None:
             worksheet.cell(row_number, column).data_type = 's'
     quantity_cell = worksheet.cell(row_number, 11)
     units_cell = worksheet.cell(row_number, 12)
-    if quantity_cell.value is not None and units_cell.value not in (None, 0):
+    if row.get('_zuru_special_pack'):
+        worksheet.cell(row_number, 13).value = _excel_value(_number(row.get('carton_count')))
+    elif quantity_cell.value is not None and units_cell.value not in (None, 0):
         worksheet.cell(row_number, 13).value = (
             f"=CEILING(K{row_number}/L{row_number},1)" if row.get("_huakang_customer") or row.get("_zuru_customer") or row.get('_regional_customer') == 'ubtech'
             else f"=K{row_number}/L{row_number}"
@@ -1863,6 +1880,14 @@ def export_unified_customer_schedule(
                 huaxing.read_history(workbook, customer_code), huaxing.item_sheets(workbook, customer_code), manual_overrides or [])
         finally:
             workbook.close()
+    if (factory_id, customer_code) == ('huaxing', 'buzzbee') and manual_overrides:
+        from .customer_order_manual import coerce_manual_value
+        for row in preview['rows']:
+            for control in manual_overrides:
+                if control['row_id'] == row['id'] and control['field'] == 'buzzbee_item_lane' and any(
+                    issue.get('edit_field') == 'buzzbee_item_lane' and issue.get('skip_key') == control['issue_key']
+                    for issue in row.get('issues', [])):
+                    row['item_sheet_name'] = coerce_manual_value('buzzbee_item_lane', control['value'])
     if customer_code == 'zuru' and manual_overrides:
         from .customer_order_zuru import refresh_edited_history
         refresh_edited_history(preview, original_zuru,
@@ -1899,6 +1924,9 @@ def export_unified_customer_schedule(
         if huaxing.enabled(factory_id, customer_code):
             huaxing.export_rows(workbook, rows)
         elif huakang_unified.enabled(factory_id, customer_code) or regional.enabled(factory_id, customer_code):
+            if (factory_id, customer_code) == ('huakang-d', 'seasons'):
+                from .customer_order_seasons_layout import hold_old_filename_rows
+                rows = hold_old_filename_rows(workbook, rows)
             if factory_id == 'huakang-a' and customer_code == '360':
                 from app.services.customer_order_360_shipping_item import backfill_shipping_items, ShippingItemError
                 try:
@@ -1947,6 +1975,8 @@ def export_unified_customer_schedule(
                 for name in (ORDER_SHEET, REVIEW_SHEET):
                     summary_row = recovered_rows[index][name] if recovered_rows[index] else slots_by_sheet[name][summary_index]
                     _write_summary_row(workbook[name], summary_row, row, item_row=row_number, item_sheet=workbook[ITEM_SHEET])
+                    if factory_id == 'huakang-d' and customer_code != 'ubtech':
+                        regional.write_summary_prices(workbook[name], summary_row, row)
                     if version_columns:
                         huakang_unified.write_360_version(workbook[name], summary_row, version_columns[name], row)
                     if factory_id == 'huakang-a' and customer_code == 'green-toys':
@@ -2005,6 +2035,9 @@ def export_unified_customer_schedule(
         workbook.calculation.calcMode = "auto"
         workbook.calculation.fullCalcOnLoad = True
         workbook.calculation.forceFullCalc = True
+        if customer_code == 'zuru':
+            from .customer_order_zuru import write_cny_prices
+            write_cny_prices(workbook, preview['rows'])
         output = BytesIO()
         workbook.save(output)
     finally:

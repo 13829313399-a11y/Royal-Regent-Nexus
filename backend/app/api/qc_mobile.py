@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import time
 from contextlib import contextmanager
+from errno import EADDRINUSE
 from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -32,7 +33,7 @@ COOKIE = "qc_mobile_session"
 TTL = 8 * 60 * 60
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 HEADERS = {**NO_CACHE, "Referrer-Policy": "no-referrer"}
-SHARED_ASSETS = frozenset({"qc-photo-shapes.js", "qc-glass-guide.js", "qc-glass-guide.css"})
+SHARED_ASSETS = frozenset({"qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css"})
 MOBILE_ASSETS = frozenset({"index.html", "app.js", "app.css", "icon.svg", "remote.js"}) | SHARED_ASSETS
 MOBILE_READY = {"service": "qc-mobile", "ready": True}
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -44,6 +45,12 @@ def production():
 
 def configured_origin():
     origin = settings.qc_mobile_public_origin.strip().rstrip("/")
+    if not origin and not production() and settings.qc_mobile_lan_interface:
+        if settings._qc_mobile_lan_bind_errno == EADDRINUSE:
+            raise HTTPException(503, "手机入口端口被占用，请释放端口后重新扫码")
+        if settings._qc_mobile_lan_bind_errno is not None:
+            raise HTTPException(503, "手机入口无法启动，请检查监听端口")
+        raise HTTPException(503, "手机入口正在等待 Wi-Fi，请在电脑连上 Wi-Fi 后重新生成二维码")
     try:
         parsed = urlsplit(origin)
         port = parsed.port
@@ -141,6 +148,10 @@ async def body(request, limit=4096):
         raise HTTPException(400, "无效 JSON") from None
 
 
+async def pairing_body(request: Request):
+    return await body(request)
+
+
 def validate(grant, db, request):
     parent = db.get(AuthSession, grant["parent_session"])
     user = authenticated_session_user(db, parent, method=request.method, path=request.url.path)
@@ -181,6 +192,8 @@ async def check_lan_entry(parsed, port):
         with socket.socket(family) as probe:
             probe.bind((host, 0))
     except OSError as exc:
+        if settings.qc_department_managed and settings.qc_mobile_lan_interface:
+            raise HTTPException(503, "电脑正在切换 Wi-Fi，请稍后重新生成二维码") from exc
         raise HTTPException(503, "移动验货地址已不在这台电脑上，请更新 Wi-Fi 地址后重启") from exc
     authority = f"[{address}]" if address.version == 6 else str(address)
     try:
@@ -194,6 +207,27 @@ async def check_lan_entry(parsed, port):
     raise HTTPException(503, "手机专用服务未就绪，请确认移动验货服务已启动")
 
 
+async def pairing_origin(factory):
+    if production():
+        origin, _ = configured_origin()
+        await production_dependencies_ready(factory)
+        return origin
+
+    following_wifi = settings.qc_department_managed and settings.qc_mobile_lan_interface
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            origin, parsed = configured_origin()
+            await check_lan_entry(parsed, parsed.port)
+            if following_wifi and origin != settings.qc_mobile_public_origin:
+                raise HTTPException(503, "电脑正在切换 Wi-Fi，请稍后重新生成二维码")
+            return origin
+        except HTTPException:
+            if not following_wifi or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(0.25)
+
+
 @router.post("/pairings")
 async def create_pairing(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user)):
     data = await body(request)
@@ -202,11 +236,7 @@ async def create_pairing(request: Request, db: Session = Depends(get_db), user=D
     factory = data["factory"]
     _ensure_permission(db, user, "qc_inspection:read", factory)
     _ensure_permission(db, user, "qc_inspection:result_write", factory)
-    origin, parsed = configured_origin()
-    if production():
-        await production_dependencies_ready(factory)
-    else:
-        await check_lan_entry(parsed, parsed.port)
+    origin = await pairing_origin(factory)
     import qrcode
     token, pairing_id = secrets.token_urlsafe(32), secrets.token_hex(16)
     expires = time.time() + 300
@@ -232,8 +262,7 @@ async def production_health(request: Request):
 
 
 @router.post("/exchange")
-async def exchange(request: Request, db: Session = Depends(get_db)):
-    data = await body(request)
+def exchange(request: Request, db: Session = Depends(get_db), data=Depends(pairing_body)):
     if set(data) != {"ticket"} or not isinstance(data["ticket"], str) or not TOKEN.fullmatch(data["ticket"]):
         raise HTTPException(422, "二维码无效，请重新生成")
     token = secrets.token_urlsafe(32)
@@ -256,8 +285,7 @@ def context(auth=Depends(phone)):
 
 
 @router.post("/logout")
-async def logout(request: Request, auth=Depends(phone)):
-    await body(request)
+def logout(auth=Depends(phone), _body=Depends(pairing_body)):
     with store() as conn:
         conn.execute("DELETE FROM grants WHERE id=?", (auth[0]["id"],))
     response = JSONResponse({"ok": True}, headers=HEADERS)

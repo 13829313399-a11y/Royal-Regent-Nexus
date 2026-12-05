@@ -5,15 +5,15 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import Workspace from '../FabricProcurementWorkspace.vue'
 import { purchaseSearchKey } from '../purchaseSearch'
-import type { PurchaseDetail, PurchasePreview } from '@/api/fabricProcurement'
+import type { PurchaseDetail, PurchaseFacts, PurchasePreview } from '@/api/fabricProcurement'
 
 const api = vi.hoisted(() => ({ preview: vi.fn(), apply: vi.fn(), groups: vi.fn(), lines: vi.fn(), detail: vi.fn(), imports: vi.fn(), withdrawalPreview: vi.fn(), withdraw: vi.fn(), reviewChanges: vi.fn() }))
 vi.mock('@/api/fabricProcurement', () => ({ fabricProcurementApi: api }))
 const session = reactive({ currentUser: { id: 'keeper' }, authorizationVersion: 0 })
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => session }))
 let wrapper: VueWrapper | undefined
-afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.restoreAllMocks() })
-beforeEach(() => { pendingFabricImports.clear(); pendingFabricMasterSaves.clear(); session.currentUser = { id: 'keeper' }; session.authorizationVersion = 0; vi.clearAllMocks(); api.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [] }); api.imports.mockResolvedValue([]); api.lines.mockResolvedValue({ total: 0, items: [] }) })
+afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals() })
+beforeEach(() => { pendingFabricImports.clear(); pendingFabricMasterSaves.clear(); session.currentUser = { id: 'keeper' }; session.authorizationVersion = 0; vi.clearAllMocks(); api.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [] }); api.imports.mockResolvedValue({ items: [], can_import: true }); api.lines.mockResolvedValue({ total: 0, items: [] }) })
 const counts = { total: 2, new: 1, updated: 0, unchanged: 0, blocked: 1, warnings: 0, pending: 1, returned: 1 }
 const preview = { preview_token: 'a'.repeat(64), revision: 0, counts, sheets: ['未回物料', '已回料'], ignored_sheets: [], filtered_total: 2, offset: 0, limit: 100, items: [] } as PurchasePreview
 async function open(mode: 'import' | 'pending' | 'orders' | 'returned' = 'import') {
@@ -32,9 +32,17 @@ async function file() {
 function button(text: string) { return wrapper!.findAll('button').find(b => b.text() === text)! }
 function dialogButton(text: string) { return [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text)! }
 
+const purchaseFacts: PurchaseFacts = {
+  status: 'PENDING', source_line_id: 'source-1', order_no: 'PO-11', supplier: '供货方',
+  production_no: '', plan_no: '', material_code: '', old_material_code: '', material_name: '布料', unit: '米',
+  contract_no: '', ordered_quantity: '3', reported_received_quantity: '0', unit_price: null,
+  order_date: null, order_date_raw: '', delivery_detail: '', delivery_note_no: '', delivery_note_date: null,
+  delivery_note_date_raw: '', reported_receipt_date: null, reported_receipt_date_raw: '',
+  supplier_reply: '', supplier_reply_date: null, second_reply: '', second_reply_date: null, note: '', warehouse_note: '',
+}
 const linkedDetail = {
   id: 'source-1', revision: 1, active: true, evidence: [], warehouse_outstanding_quantity: '3',
-  facts: { order_no: 'PO-11', supplier: '供货方', material_name: '布料', unit: '米' },
+  facts: purchaseFacts,
 } as PurchaseDetail
 async function openLinkedPurchase() {
   const router = createRouter({ history: createMemoryHistory(), routes: [{
@@ -53,6 +61,56 @@ async function openLinkedPurchase() {
 }
 
 describe('real fabric procurement workspace', () => {
+  it.each([404, 403, 503])('identifies and copies the original detail on read failure %s, then clears the target on successful retry', async status => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    api.detail.mockRejectedValueOnce({ isAxiosError: true, response: { status } })
+    const router = await openLinkedPurchase()
+    expect(wrapper!.get('[aria-label="原采购明细读取目标"]').text()).toContain('source-1')
+    await button('复制完整编号').trigger('click'); await flushPromises()
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('source-1')
+    expect(api.detail).toHaveBeenCalledTimes(1)
+    if (status === 404) {
+      await button('返回采购列表').trigger('click'); await flushPromises()
+      expect(router.currentRoute.value.query.purchase_id).toBeUndefined()
+    } else {
+      api.detail.mockResolvedValueOnce(linkedDetail)
+      await button('重试原采购明细').trigger('click'); await flushPromises()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain('PO-11')
+    }
+    expect(wrapper!.find('[aria-label="原采购明细读取目标"]').exists()).toBe(false)
+  })
+
+  it('does not attach old copy feedback to another original detail or account', async () => {
+    let finish!: () => void
+    const writeText = vi.fn(() => new Promise<void>(ok => { finish = ok }))
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    api.detail.mockRejectedValue({ isAxiosError: true, response: { status: 403 } })
+    const router = await openLinkedPurchase()
+    await button('复制完整编号').trigger('click')
+    await router.push('/receipts?factory=huakang-c&view=pending&purchase_id=source-2'); await flushPromises()
+    finish(); await flushPromises()
+    const target = () => wrapper!.get('[aria-label="原采购明细读取目标"]')
+    expect(target().text()).toContain('source-2')
+    expect(target().text()).not.toContain('已复制')
+    await button('复制完整编号').trigger('click')
+    session.currentUser = { id: 'next-keeper' }; await flushPromises()
+    finish(); await flushPromises()
+    expect(target().text()).not.toContain('已复制')
+    expect(writeText.mock.calls).toEqual([['source-1'], ['source-2']])
+  })
+
+  it('only offers import history when the scoped import grant is missing', async () => {
+    api.imports.mockResolvedValue({ items: [], can_import: false })
+    const view = await open()
+    expect(view.text()).toContain('最近导入记录')
+    expect(view.text()).toContain('当前账号可查看采购导入历史')
+    expect(view.find('.fabric-import-controls').exists()).toBe(false)
+    expect(view.find('input[type="file"]').exists()).toBe(false)
+    expect(view.text()).not.toContain('读取并核对')
+    expect(api.preview).not.toHaveBeenCalled()
+  })
+
   it.each([
     [{ isAxiosError: true, code: 'ERR_NETWORK' }, '读取失败'],
     [{ isAxiosError: true, code: 'ECONNABORTED' }, '读取失败'],
@@ -328,7 +386,7 @@ describe('real fabric procurement workspace', () => {
     await router.push('/import'); await flushPromises()
     api.imports.mockClear()
     const saved = { id: 'B1', source_name: '已保存采购.xlsx', occurred_at: '2026-10-05T10:00:00+08:00', actor_name: '仓管', counts, scope: 'ALL', stock_posted: false }
-    api.imports.mockResolvedValueOnce([saved])
+    api.imports.mockResolvedValueOnce({ items: [saved], can_import: true })
     finish(saved); await flushPromises()
     expect(api.imports).toHaveBeenCalledOnce()
     expect(wrapper!.text()).toContain('已保存采购.xlsx')
@@ -464,7 +522,7 @@ describe('real fabric procurement workspace', () => {
   })
   it('previews withdrawal impact and requires reason plus confirmation before rolling back', async () => {
     const batch = { id: 'B1', source_name: '采购.xlsx', occurred_at: '2026-10-05T10:00:00+08:00', actor_name: '仓管', counts, scope: 'TRACKING', can_withdraw: true }
-    api.imports.mockResolvedValue([batch]); api.withdrawalPreview.mockResolvedValue({ id: 'B1', source_name: '采购.xlsx', remove_count: 913, restore_count: 2, preview_token: 'w'.repeat(64) })
+    api.imports.mockResolvedValue({ items: [batch], can_import: true }); api.withdrawalPreview.mockResolvedValue({ id: 'B1', source_name: '采购.xlsx', remove_count: 913, restore_count: 2, preview_token: 'w'.repeat(64) })
     await open(); await button('撤销导入').trigger('click'); await flushPromises()
     expect(document.body.textContent).toContain('移出新增来源 913 条；恢复原有来源 2 条')
     expect(api.withdraw).not.toHaveBeenCalled()
@@ -474,7 +532,7 @@ describe('real fabric procurement workspace', () => {
     expect(dialogButton('确认撤销导入').disabled).toBe(true)
     const checkbox = document.querySelector<HTMLInputElement>('input[type=checkbox]')!
     checkbox.checked = true; checkbox.dispatchEvent(new Event('change', { bubbles: true })); await flushPromises()
-    api.withdraw.mockResolvedValue({}); api.imports.mockResolvedValue([{ ...batch, can_withdraw: false, withdrawal: { actor_name: '仓管', occurred_at: batch.occurred_at, reason: '导错文件' } }])
+    api.withdraw.mockResolvedValue({}); api.imports.mockResolvedValue({ items: [{ ...batch, can_withdraw: false, withdrawal: { actor_name: '仓管', occurred_at: batch.occurred_at, reason: '导错文件' } }], can_import: true })
     dialogButton('确认撤销导入').click(); await flushPromises()
     expect(api.withdraw).toHaveBeenCalledWith('B1', 'w'.repeat(64), '导错文件')
     expect(wrapper!.text()).toContain('已撤销本次导入')
@@ -483,8 +541,8 @@ describe('real fabric procurement workspace', () => {
   })
   it('can reach older import batches after the latest twenty are withdrawn', async () => {
     const batch = { source_name: '采购.xlsx', occurred_at: '2026-10-05T10:00:00+08:00', actor_name: '仓管', counts, scope: 'TRACKING', withdrawal: { actor_name: '仓管', occurred_at: '2026-10-05T10:00:00+08:00', reason: '导错文件' } }
-    api.imports.mockResolvedValue(Array.from({ length: 20 }, (_, index) => ({ ...batch, id: String(index) })))
-    await open(); api.imports.mockResolvedValue([{ ...batch, id: 'old', withdrawal: undefined, can_withdraw: true }])
+    api.imports.mockResolvedValue({ items: Array.from({ length: 20 }, (_, index) => ({ ...batch, id: String(index) })), can_import: true })
+    await open(); api.imports.mockResolvedValue({ items: [{ ...batch, id: 'old', withdrawal: undefined, can_withdraw: true }], can_import: true })
     await button('较早记录').trigger('click'); await flushPromises()
     expect(api.imports).toHaveBeenLastCalledWith(20)
     expect(button('撤销导入').exists()).toBe(true)
@@ -507,7 +565,7 @@ describe('real fabric procurement workspace', () => {
     const detail = {
       id: 'L1', revision: 2, active: true, can_review: true, evidence: [],
       starting_chase_quantity: '37', warehouse_received_quantity: '10', warehouse_outstanding_quantity: '27',
-      promise_text: '下周交货', facts: { order_no: 'CGDD1', supplier: '供货方', material_code: '000123', material_name: '白色布', unit: '码' },
+      promise_text: '下周交货', facts: { ...purchaseFacts, order_no: 'CGDD1', supplier: '供货方', material_code: '000123', material_name: '白色布', unit: '码' },
     } as PurchaseDetail
     api.lines.mockResolvedValue({ total: 1, items: [detail] })
     api.detail.mockResolvedValue(detail)
@@ -536,7 +594,7 @@ describe('real fabric procurement workspace', () => {
       id: 'L1', revision: 2, active: true, evidence: [], warehouse_received_quantity: '10',
       warehouse_outstanding_quantity: null, receipt_quantity_review_required: true,
       receipt_identity_review_required: scenario.receipt_identity_review_required, can_review: scenario.can_review,
-      facts: { order_no: 'CGDD1', supplier: '供货方', material_name: '白色布', unit: '码' },
+      facts: { ...purchaseFacts, order_no: 'CGDD1', supplier: '供货方', material_name: '白色布', unit: '码' },
     } as PurchaseDetail
     api.lines.mockResolvedValue({ total: 1, items: [detail] })
     api.detail.mockResolvedValue(detail)

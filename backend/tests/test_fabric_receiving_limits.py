@@ -246,8 +246,8 @@ def test_legacy_committed_request_replays_without_new_limit_or_current_zone(ware
         legacy['items'][0].pop('delivery_quantity')
         request = single(legacy)
         old_body = request.model_dump(mode='json')
-        for key in ('delivery_quantity', 'unit_price', 'price_unit', 'currency'):
-            old_body.pop(key)
+        for key in ('delivery_quantity', 'unit_price', 'price_unit', 'currency', 'customer_name'):
+            old_body.pop(key, None)
         for part in old_body['batches']:
             for field in ('counted_quantity', 'damaged_quantity', 'rejected_quantity', 'other_unusable_quantity'):
                 part.pop(field)

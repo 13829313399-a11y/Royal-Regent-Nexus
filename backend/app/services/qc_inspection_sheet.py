@@ -1,7 +1,7 @@
 """Inline inspection journal; additive storage, no writes to Sales or reviewed history."""
 import base64
 import binascii
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date
 from hashlib import sha256
 from io import BytesIO
@@ -16,9 +16,12 @@ from fastapi import HTTPException
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from app.core.config import settings
+from app.core.time import business_date_from_timestamp, business_today
 from app.services import qc_workflow as wf
 from app.services import qc_photo_assets as photo_assets
-from app.services.qc_inspection_results import RESULTS, EDITABLE_RESULTS, ALLOWED_INSPECTION_RESULTS
+from app.services.qc_inspection_results import (
+    RESULTS, EDITABLE_RESULTS, ALLOWED_INSPECTION_RESULTS, is_historical_rejection, workbench_result,
+)
 
 # Shared Excel MIME for summary/report downloads.
 MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -174,14 +177,6 @@ def legacy_fields(factory, record, examples):
     return base
 
 
-def legacy_token(value):
-    return value if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{32}', value) else None
-
-
-def later_legacy_generation(starts, legacy_id, stamp):
-    return bool(stamp and starts.get(str(legacy_id), '') > stamp)
-
-
 def candidates(factory, records, tasks, sources, examples=(), references=(), legacy_versions=None,
                legacy_generations=None, generation_starts=None):
     """Use explicit source IDs. Distinct batches and duplicate SKUs remain independent."""
@@ -189,9 +184,17 @@ def candidates(factory, records, tasks, sources, examples=(), references=(), leg
     source_map = {r['id']:r for r in sources}
     versions = legacy_versions or {}
     generations = legacy_generations or {}
-    starts = generation_starts or {}
-    linked = {t['legacyId'] for t in tasks if t.get('legacyId') is not None
-              and not later_legacy_generation(starts, t['legacyId'], t.get('createdAt'))}
+    by_id = {record['id']: record for record in records}
+    matching_tasks = set()
+    linked = set()
+    for task in tasks:
+        legacy_id = task.get('legacyId')
+        if legacy_id in by_id and wf.legacy_task_matches_generation(
+                task, task.get('createdAt'), legacy_id, generations.get(str(legacy_id)), generation_starts,
+                record=by_id[legacy_id]):
+            matching_tasks.add(task['id'])
+            linked.add(legacy_id)
+    detached = []
     result = []
     for record in records:
         if record['id'] in linked:
@@ -199,9 +202,9 @@ def candidates(factory, records, tasks, sources, examples=(), references=(), leg
         base = legacy_fields(factory, record, example_map)
         base['legacyId'] = record['id']
         base['legacyReviewState']=scalar(record.get('status')).strip() or 'approved'
-        if version := legacy_token(versions.get(str(record['id']))):
+        if version := wf.legacy_token(versions.get(str(record['id']))):
             base['_legacyVersion'] = version
-        if generation := legacy_token(generations.get(str(record['id']))):
+        if generation := wf.legacy_token(generations.get(str(record['id']))):
             base['_legacyGeneration'] = generation
         base['legacySubmittedAt']=record.get('submittedAt','')
         base['legacyConfirmedAt']=record.get('reviewAt','')
@@ -211,15 +214,14 @@ def candidates(factory, records, tasks, sources, examples=(), references=(), leg
     for task in tasks:
         source = source_map.get(task['sourceId'], task['source'])
         base = base_fields(source)
-        if task.get('legacyId') is not None:
-            legacy_id, original = task['legacyId'], task.get('legacyOriginal') or {}
+        legacy_id = task.get('legacyId')
+        matched = task['id'] in matching_tasks
+        if legacy_id is not None:
+            original = task.get('legacyOriginal') or {}
             base = legacy_fields(factory, original, example_map)
             base['legacyId'] = legacy_id
-            # A historical workflow snapshot alone cannot identify identical same-ID replacements.
-            if legacy_id not in linked:
-                base['_legacyGeneration'] = ''
-            elif generation := legacy_token(generations.get(str(legacy_id))):
-                base['_legacyGeneration'] = generation
+            generation = generations.get(str(legacy_id)) if matched else task.get('legacyGeneration')
+            base['_legacyGeneration'] = wf.legacy_token(generation) or ''
         else:
             base['quantity'] = task.get('plannedQuantity') if task.get('plannedQuantity') is not None else base['quantity']
             if not base['dateFrom']:
@@ -234,17 +236,19 @@ def candidates(factory, records, tasks, sources, examples=(), references=(), leg
         base['actualQuantity']=execution.get('actualQuantity')
         base['inspector']=execution.get('inspector','')
         base['actualDate']=wf.source_date(execution.get('actualDate'))
-        base['referenceData']=bool(task.get('reference') or task.get('legacyId') in references)
+        base['referenceData']=bool(task.get('reference') or (matched and legacy_id in references))
         remark = execution.get('remark','')
         if task.get('legacyId') is not None:
             if base.get('testData') and remark == (task.get('legacyOriginal') or {}).get('remark'):
                 remark = base['sourceNote']
             remark = remark or base['sourceNote']
         base['testData'] = bool(base.get('testData') or task.get('testEntry'))
-        key = 'legacy:'+str(task['legacyId']) if task.get('legacyId') is not None else 'workflow:'+task['id']
-        result.append((key,base,execution.get('result',''),remark,task['attachments']))
+        key = f'legacy:{legacy_id}' if matched else 'workflow:'+task['id']
+        rows = detached if legacy_id is not None and not matched else result
+        rows.append((key,base,execution.get('result',''),remark,task['attachments']))
     # Sales schedules enter this journal only through an explicitly created task.
-    return result
+    # Move detached task mirrors before creating a replacement at the numeric key.
+    return detached + result
 
 
 def get(conn, factory, entry_id, *, include_deleted=False):
@@ -369,6 +373,8 @@ def unpack(conn, row, include_photos=True):
     base=json.loads(row['base'])
     base.pop('_legacyVersion', None)
     base.pop('_legacyGeneration', None)
+    if row['source_key'].startswith('desk:excel:') and not base.get('inspectionMethod'):
+        base['inspectionMethod'] = wf.template_inspection_method(base.get('agency'))
     base.update(improvement=extension['improvement'] if extension else '',submittedAt=extension['submitted_at'] if extension else '')
     base.update(flowVersion=extension['flow_version'] if extension else 0,
         reviewState=extension['review_state'] if extension else '',
@@ -401,9 +407,17 @@ def unpack(conn, row, include_photos=True):
         if not extension or extension[REVIEW_FIELDS[key][0]] is None:
             base[key]=scalar((base.get('sourceRecord') or {}).get(key))
     raw=base.get('sourceResult','')
-    cumulative_result=raw if raw in {'REJ','COND','HOLD'} and not base.get('resultOverride') else row['result']
+    source_rejection = is_historical_rejection(raw)
+    historical = raw in ('COND','HOLD') or source_rejection
+    cumulative_result=raw if historical and not base.get('resultOverride') else row['result']
+    result = row['result']
+    if is_workbench_item(base) or base['reviewState'] == 'pending':
+        # Older mirrors stored mixed-case REJ as blank. A later QC decision always wins.
+        if result == '' and source_rejection and not base.get('resultOverride'):
+            result = raw
+        result = workbench_result(result)
     return {**base, 'id':row['id'], 'sourceKey':row['source_key'], 'cumulativeResult':cumulative_result,
-            'result':row['result'], 'completion':'已完成' if row['result']=='PASS' else '未完成',
+            'result':result, 'completion':'已完成' if result=='PASS' else '未完成',
             'remark':row['remark'], 'revision':row['revision'],
             'updatedAt':row['updated_at'], 'photos':photos}
 
@@ -423,17 +437,50 @@ def legacy_isolation(conn, factory, generations, generation_starts):
     for item in pending:
         legacy_id = str(item['legacy_id'])
         # A row inserted after Node began tracking generations is not an untracked original.
-        generation = '' if generation_starts.get(legacy_id) else legacy_token(generations.get(legacy_id)) or ''
+        generation = '' if generation_starts.get(legacy_id) else wf.legacy_token(generations.get(legacy_id)) or ''
         conn.execute('UPDATE legacy_delete_queue SET generation=? WHERE entry_id=?', (generation, item['entry_id']))
     return {(r['legacy_id'], r['generation']) for r in conn.execute(
         'SELECT legacy_id,generation FROM legacy_delete_queue WHERE factory=? AND generation IS NOT NULL', (factory,),
     )}
 
 
+def has_deleted_legacy_records(factory):
+    path = database_path()
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=20)) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_delete_queue'").fetchone():
+            if conn.execute('SELECT 1 FROM legacy_delete_queue WHERE factory=? LIMIT 1', (factory,)).fetchone():
+                return True
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(entry_details)')}
+        return 'deleted_at' in columns and conn.execute("""
+            SELECT 1 FROM entries e JOIN entry_details d ON d.entry_id=e.id
+            WHERE e.factory=? AND d.deleted_at<>'' AND json_type(e.base,'$.legacyId')='integer' LIMIT 1
+        """, (factory,)).fetchone() is not None
+
+
+def isolated_legacy_ids(factory, records, generations, generation_starts):
+    if not records or not has_deleted_legacy_records(factory):
+        return set()
+    generations = generations or {}
+    starts = generation_starts or {}
+    with store(True) as conn:
+        isolated = legacy_isolation(conn, factory, generations, starts)
+    hidden = set()
+    for record in records:
+        legacy_id = record.get('id')
+        if type(legacy_id) is not int:
+            continue
+        generation = wf.legacy_token(generations.get(str(legacy_id)))
+        if (generation or not starts.get(str(legacy_id))) and (legacy_id, generation or '') in isolated:
+            hidden.add(legacy_id)
+    return hidden
+
+
 def link_legacy_record(factory, body, actor, record, reference, generations, generation_starts):
     legacy_id = str(record['id'])
     starts = generation_starts or {}
-    generation = legacy_token((generations or {}).get(legacy_id))
+    generation = wf.legacy_token((generations or {}).get(legacy_id))
     # Link and bind the existing mirror in the same attached transaction as sheet deletion uses.
     with store(True, archive_workflow=True) as conn:
         if generation:
@@ -451,7 +498,7 @@ def link_legacy_record(factory, body, actor, record, reference, generations, gen
             (factory, record['id'])):
             base = json.loads(row['base'])
             known_generation = base.get('_legacyGeneration')
-            matches_generation = (known_generation == generation if known_generation is not None
+            matches_generation = ((known_generation or None) == generation if known_generation is not None
                                   else not starts.get(legacy_id))
             if not matches_generation or base.get('workflowId'):
                 continue
@@ -460,7 +507,17 @@ def link_legacy_record(factory, body, actor, record, reference, generations, gen
             mirrors.append((row['id'], base))
         if len(mirrors) > 1:
             raise HTTPException(409, '该记录有多个验货表关联，请刷新核对')
-        task = wf.create_entry(factory, body, actor, record, reference, connection=conn)
+        task = wf.create_entry(factory, body, actor, record, reference, connection=conn,
+                               legacy_generation=generation, generation_starts=starts)
+        bound = conn.execute("""SELECT e.base FROM entries e LEFT JOIN entry_details d ON d.entry_id=e.id
+            WHERE e.factory=? AND coalesce(d.deleted_at,'')='' AND json_extract(e.base,'$.workflowId')=?""",
+            (factory, task['id'])).fetchall()
+        for row in bound:
+            base = json.loads(row['base'])
+            bound_generation = base.get('_legacyGeneration')
+            if (mirrors or len(bound) > 1 or base.get('legacyId') != record['id']
+                    or (bound_generation is not None and (bound_generation or None) != generation)):
+                raise HTTPException(409, '该修订任务已关联另一条历史原件，请刷新核对')
         for entry_id, base in mirrors:
             base['workflowId'] = task['id']
             if generation:
@@ -469,44 +526,92 @@ def link_legacy_record(factory, body, actor, record, reference, generations, gen
         return task
 
 
+def detach_conflicting_legacy_mirrors(conn, factory, rows, generations):
+    """Repair only links disproved by the authoritative snapshot; retain all inspection evidence."""
+    for key, base, _, _, _ in rows:
+        legacy_id = base.get('legacyId')
+        current = wf.legacy_token((generations or {}).get(str(legacy_id)))
+        if not key.startswith('workflow:') or not current or current == base.get('_legacyGeneration'):
+            continue
+        wrong_mirrors = conn.execute("""SELECT e.id,e.source_key FROM entries e
+            JOIN entry_details d ON d.entry_id=e.id AND d.deleted_at=''
+            WHERE e.factory=? AND json_extract(e.base,'$.workflowId')=?
+              AND json_extract(e.base,'$.legacyId')=? AND json_extract(e.base,'$._legacyGeneration')=?""",
+            (factory, base['workflowId'], legacy_id, current)).fetchall()
+        for mirror in wrong_mirrors:
+            # A previous sync may have moved this mirror to the wrong task's key.
+            target = mirror['source_key'] if mirror['source_key'] != key else f'legacy:{legacy_id}:{current}'
+            if target != mirror['source_key'] and conn.execute(
+                    'SELECT 1 FROM entries WHERE factory=? AND source_key=?', (factory, target)).fetchone():
+                continue
+            conn.execute("""UPDATE entries SET source_key=?,base=json_remove(base,'$.workflowId'),revision=revision+1
+                WHERE id=?""", (target, mirror['id']))
+
+
 def sync(factory, rows, copy_photos=True, legacy_generations=None, generation_starts=None):
     ids = [];photo_warnings=set()
     starts = generation_starts or {}
     with store(True) as conn:
         deleted_ids={r[0] for r in conn.execute("SELECT e.id FROM entries e JOIN entry_details d ON d.entry_id=e.id WHERE e.factory=? AND d.deleted_at<>''",(factory,))}
         isolated = legacy_isolation(conn, factory, legacy_generations, starts) if legacy_generations is not None and deleted_ids else set()
+        detach_conflicting_legacy_mirrors(conn, factory, rows, legacy_generations)
         source_counts={}
         for _,base,_,_,_ in rows:
             if base.get('sourceId'):source_counts[base['sourceId']]=source_counts.get(base['sourceId'],0)+1
         for key,base,result,remark,attachments in rows:
-            generation = base.get('_legacyGeneration')
+            generation = base.get('_legacyGeneration') or ''
             numeric_legacy_key = key.startswith('legacy:') and type(base.get('legacyId')) is int
             if numeric_legacy_key and (base['legacyId'], generation) in isolated:
                 continue
             previous = conn.execute('SELECT * FROM entries WHERE factory=? AND source_key=?',(factory,key)).fetchone()
             old_base = json.loads(previous['base']) if previous else {}
-            if numeric_legacy_key and previous and generation:
-                previous_generation = old_base.get('_legacyGeneration')
-                if previous_generation is None and starts.get(str(base['legacyId'])):
-                    previous_generation = old_base['_legacyGeneration'] = ''
-                    if previous['id'] not in deleted_ids:
-                        conn.execute('UPDATE entries SET base=? WHERE id=?', (wf.dump(old_base), previous['id']))
-                if previous['id'] in deleted_ids or (previous_generation is not None and previous_generation != generation):
+            current = wf.legacy_token((legacy_generations or {}).get(str(base.get('legacyId'))))
+            if (previous and not numeric_legacy_key and current and current != generation
+                    and old_base.get('_legacyGeneration') == current):
+                # A conflicting historic mirror with an occupied recovery key cannot be merged safely.
+                ids.append(previous['id'])
+                continue
+            if numeric_legacy_key and generation:
+                if previous:
+                    previous_generation = old_base.get('_legacyGeneration')
+                    if previous_generation is None and starts.get(str(base['legacyId'])):
+                        previous_generation = old_base['_legacyGeneration'] = ''
+                        if previous['id'] not in deleted_ids:
+                            conn.execute('UPDATE entries SET base=? WHERE id=?', (wf.dump(old_base), previous['id']))
+                    split = previous['id'] in deleted_ids or (previous_generation is not None and previous_generation != generation)
+                else:
+                    # A detached workflow may have moved the numeric key while retaining its old entry ID.
+                    numeric_id = sha256((factory+'\0'+key).encode()).hexdigest()[:32]
+                    occupant = conn.execute('SELECT * FROM entries WHERE factory=? AND id=?', (factory, numeric_id)).fetchone()
+                    occupant_base = json.loads(occupant['base']) if occupant else {}
+                    split = occupant is not None and occupant_base.get('_legacyGeneration') != generation
+                    if occupant and not split:
+                        previous, old_base = occupant, occupant_base
+                if split:
                     key += ':' + generation
                     previous = conn.execute('SELECT * FROM entries WHERE factory=? AND source_key=?',(factory,key)).fetchone()
                     old_base = json.loads(previous['base']) if previous else {}
-            if (numeric_legacy_key and generation == '' and base.get('workflowId')
-                    and old_base.get('workflowId') != base['workflowId']
-                    and old_base.get('_legacyGeneration')):
-                # A late-mirrored workflow cannot claim a Node replacement that already owns the numeric key.
+            if (numeric_legacy_key and previous and base.get('workflowId') and old_base.get('workflowId')
+                    and old_base['workflowId'] != base['workflowId']):
+                # A workflow can only adopt its own mirror or an unbound original.
                 key = 'workflow:' + base['workflowId']
                 previous = conn.execute('SELECT * FROM entries WHERE factory=? AND source_key=?', (factory, key)).fetchone()
                 old_base = json.loads(previous['base']) if previous else {}
             entry_id = sha256((factory+'\0'+key).encode()).hexdigest()[:32]
+            if not previous and numeric_legacy_key:
+                # A stale read can find the right generation's ID under its temporary workflow key.
+                previous = conn.execute('SELECT * FROM entries WHERE factory=? AND id=?', (factory, entry_id)).fetchone()
+                if previous:
+                    old_base = json.loads(previous['base'])
+                    owner, task = old_base.get('workflowId'), base.get('workflowId')
+                    if (old_base.get('_legacyGeneration') or '') != generation or (owner and task and owner != task):
+                        continue
             # A scheduled source becoming its first workflow keeps the same business identity.
             # Subsequent batches remain independent; never join on customer/PO/SKU.
             if not previous and base.get('workflowId'):
                 linked=list(conn.execute("SELECT * FROM entries WHERE factory=? AND json_extract(base,'$.workflowId')=?",(factory,base['workflowId'])))
+                if not numeric_legacy_key and current and current != generation:
+                    linked = [item for item in linked if json.loads(item['base']).get('_legacyGeneration') != current]
                 source=conn.execute('SELECT * FROM entries WHERE factory=? AND source_key=?',(factory,'source:'+str(base.get('sourceId','')))).fetchone()
                 if not linked and source and source['id'] not in deleted_ids:
                     if source_counts.get(base.get('sourceId'))==1:linked=[source]
@@ -524,7 +629,8 @@ def sync(factory, rows, copy_photos=True, legacy_generations=None, generation_st
             if numeric_legacy_key and old_base.get('workflowId') and not base.get('workflowId'):
                 # A list may have read its sources before link_legacy_record committed this binding.
                 continue
-            if previous and conn.execute("SELECT 1 FROM entry_details WHERE entry_id=? AND submitted_at<>''",(entry_id,)).fetchone():
+            if previous and conn.execute("""SELECT 1 FROM entry_details WHERE entry_id=?
+                    AND (submitted_at<>'' OR review_state IN ('pending','approved'))""",(entry_id,)).fetchone():
                 # Generation identifies what to hide; it never authorizes Node removal.
                 if '_legacyGeneration' not in old_base and '_legacyGeneration' in base:
                     old_base['_legacyGeneration'] = base['_legacyGeneration']
@@ -553,7 +659,8 @@ def sync(factory, rows, copy_photos=True, legacy_generations=None, generation_st
                 if previous['base'] != wf.dump(base) and not stale:
                     conn.execute('UPDATE entries SET base=?,revision=revision+1 WHERE id=?',(wf.dump(base),entry_id))
             else:
-                normalized = result if result in RESULTS else ''
+                initial = result if base.get('legacyReviewState') == 'approved' else workbench_result(result)
+                normalized = initial if initial in RESULTS else ''
                 conn.execute('INSERT INTO entries VALUES(?,?,?,?,?,?,0,0,?)',
                     (entry_id,factory,key,wf.dump(base),normalized,remark or '',wf.now()))
                 conn.execute('INSERT INTO entry_details(entry_id,flow_version) VALUES(?,?)',(entry_id,0 if base.get('legacyReviewState') in {'pending','approved','returned'} else 2))
@@ -643,7 +750,7 @@ def changed(conn, row, action, actor, *, before=None, location='验货台', requ
 
 
 def save(factory, entry_id, body, actor, review=False):
-    allowed={'revision','result','remark','improvement','inspectionProblem','inspectionExecution'} | (set(REVIEW_FIELDS) | {'requestKey'} if review else set())
+    allowed={'revision','result','remark','improvement','inspectionProblem','inspectionExecution'} | (set(REVIEW_FIELDS) | {'requestKey','manualOrder'} if review else set())
     if not {'revision','result','remark'} <= set(body) or set(body)-allowed or body['result'] not in EDITABLE_RESULTS:
         raise HTTPException(422,'验货结果只接受空草稿、PASS、FAIL、PENDING、LG')
     request_key,fingerprint=workbook_save_key(body)
@@ -663,6 +770,15 @@ def save(factory, entry_id, body, actor, review=False):
         if receipt:return receipt
         revision(row,body)
         before=unpack(conn,row)
+        order_changes = {}
+        if 'manualOrder' in body:
+            from app.services.qc_inspection_intake import manual_order_changes
+            order_changes = manual_order_changes(before, body['manualOrder'])
+        if review and row['source_key'].startswith('desk:manual:') and order_changes.get('agency', before.get('agency')) == '行验':
+            if execution_patch.get('institution') or execution_patch.get('institutionId'):
+                raise HTTPException(422, '行验不适用第三方机构')
+            if 'agency' in order_changes:
+                execution_patch.update(institution='', institutionId='')
         from app.services import qc_options
         for id_key, name_key, group in [('inspectorId','inspector','inspectors'),('institutionId','institution','institutions')]:
             old=before.get('inspectionExecution') or {}
@@ -675,7 +791,8 @@ def save(factory, entry_id, body, actor, review=False):
             elif name_key in execution_patch and execution_patch[name_key] != old.get(name_key):
                 # Legacy text-only clients must not retain another person's stable ID.
                 execution_patch[id_key]=''
-        if all(body.get(k,before.get(k,''))==before.get(k,'') for k in ('result','remark','improvement','inspectionProblem',*REVIEW_FIELDS)) and all((before.get('inspectionExecution') or {}).get(k)==v for k,v in execution_patch.items()):return before
+        result_changed = body['result'] != before['result']
+        if not result_changed and body['result']==row['result'] and not order_changes and all(body.get(k,before.get(k,''))==before.get(k,'') for k in ('remark','improvement','inspectionProblem',*REVIEW_FIELDS)) and all((before.get('inspectionExecution') or {}).get(k)==v for k,v in execution_patch.items()):return before
         conn.execute("INSERT INTO entry_details(entry_id,improvement,inspection_problem) VALUES(?,?,?) ON CONFLICT(entry_id) DO UPDATE SET improvement=excluded.improvement,inspection_problem=excluded.inspection_problem",
             (entry_id,body.get('improvement',before['improvement']),body.get('inspectionProblem',before.get('inspectionProblem'))))
         for key, (column, _) in REVIEW_FIELDS.items():
@@ -684,12 +801,17 @@ def save(factory, entry_id, body, actor, review=False):
             saved=conn.execute('SELECT review_execution FROM entry_details WHERE entry_id=?',(entry_id,)).fetchone()[0]
             merged={**json.loads(saved or '{}'),**execution_patch}
             conn.execute('UPDATE entry_details SET review_execution=? WHERE entry_id=?',(wf.dump(merged),entry_id))
-        if body['result']!=row['result']:
-            base=json.loads(row['base']);base['resultOverride']=True
+        if order_changes or result_changed:
+            base = {**json.loads(row['base']), **order_changes}
+            if result_changed:
+                base['resultOverride']=True
             conn.execute('UPDATE entries SET base=? WHERE id=?',(wf.dump(base),entry_id))
         conn.execute('UPDATE entries SET result=?,remark=? WHERE id=?',(body['result'],body['remark'],entry_id))
+        if not result_changed:
+            before['result'] = row['result']  # Record a storage-only normalization in the audit.
         return changed(conn,row,'save',actor,before=before,location='审核中心 · 待审核' if review else '验货台',
-            request_key=request_key,request_fingerprint=fingerprint)
+            request_key=request_key,request_fingerprint=fingerprint,
+            extra={key: {'before': before.get(key), 'after': value} for key, value in order_changes.items()})
 
 
 def normalize_photo(content):
@@ -792,17 +914,11 @@ def save_photo_annotations(factory, entry_id, body, actor, review=False):
             or type(body['annotationVersion']) is not int or body['annotationVersion'] < 0
             or not isinstance(body['annotations'], list) or len(body['annotations']) > 40):
         raise HTTPException(422,'照片标记格式不正确，每张最多 40 笔')
-    coordinates = ('x1','y1','x2','y2')
     shapes = []
     for shape in body['annotations']:
-        if (not isinstance(shape, dict) or set(shape) != {'type',*coordinates}
-                or shape['type'] not in ('arrow','circle')
-                or any(type(shape[k]) not in (float,int) or not 0 <= shape[k] <= 1 for k in coordinates)):
-            raise HTTPException(422,'照片标记的形状或坐标不正确')
-        mark = {'type':shape['type'], **{k:round(shape[k], 6) for k in coordinates}}
-        same_x, same_y = mark['x1']==mark['x2'], mark['y1']==mark['y2']
-        if (same_x and same_y) or (mark['type']=='circle' and (same_x or same_y)):
-            raise HTTPException(422,'照片标记需要可见的大小')
+        mark = photo_assets.normalize_annotation(shape, strict=True)
+        if mark is None:
+            raise HTTPException(422,'照片标记的文字、形状或坐标不正确')
         shapes.append(mark)
     with store(True) as conn:
         row=get(conn,factory,entry_id)
@@ -861,18 +977,30 @@ def migrate_pending(conn):
     finally:conn.execute('PRAGMA foreign_keys=ON')
 
 
+def is_workbench_item(item):
+    return item.get('reviewState') == 'returned_to_inspection' or (
+        item.get('reviewState') not in {'pending', 'approved', 'deleted'}
+        and not item.get('submittedAt') and not item.get('legacyCompleted')
+    )
+
+
 def ensure_editable(conn, row, review=False):
     item=unpack(conn,row,False)
     if review:
         if item['reviewState']!='pending':raise HTTPException(409,'只有待审核记录可编辑，请刷新核对状态')
-    elif item['reviewState']!='returned_to_inspection' and (item['submittedAt'] or item['legacyCompleted']):
+    elif not is_workbench_item(item):
         raise HTTPException(409,'记录已提交审核或已完成，请在审核中心核对状态')
 
 
 def workbench_items(items):
     """Submission state, independent of cumulative workbook merge/undo state."""
-    return [r for r in items if r.get('reviewState')=='returned_to_inspection' or (not r.get('submittedAt') and not r.get('legacyCompleted')
-            and r.get('reviewState') not in {'pending', 'approved', 'deleted'})]
+    return [item for item in items if is_workbench_item(item)]
+
+
+def freeze_result(conn, row, item):
+    # A direct submit or confirmation must freeze the displayed value even without a prior save.
+    if row['result'] != item['result']:
+        conn.execute('UPDATE entries SET result=? WHERE id=?', (item['result'], row['id']))
 
 
 def submit(factory, entry_id, body, actor):
@@ -881,13 +1009,15 @@ def submit(factory, entry_id, body, actor):
         row=get(conn,factory,entry_id);before=unpack(conn,row)
         if before['submittedAt'] and before['reviewState']!='returned_to_inspection':return before
         if before['legacyCompleted']:raise HTTPException(409,'历史已完成记录保持原状态，不能重复提交')
+        if not is_workbench_item(before):raise HTTPException(409,'记录已进入审核中心，不能重复提交')
         revision(row,body)
         if before['result'] not in ALLOWED_INSPECTION_RESULTS:raise HTTPException(422,'请先选择 PASS、FAIL、PENDING 或 LG 并保存')
         previous=conn.execute('SELECT submitted_snapshot FROM entry_details WHERE entry_id=?',(entry_id,)).fetchone()
         previous_snapshot=json.loads(previous[0]) if previous and previous[0] and before['reviewState']=='returned_to_inspection' else None
         stamp=wf.now()
+        freeze_result(conn, row, before)
         conn.execute("INSERT INTO entry_details(entry_id,submitted_at,flow_version,review_state) VALUES(?,?,2,'pending') ON CONFLICT(entry_id) DO UPDATE SET submitted_at=excluded.submitted_at,flow_version=2,review_state='pending'",(entry_id,stamp))
-        item=changed(conn,row,'submit',actor,before=before,extra={'resubmission':before['reviewState']=='returned_to_inspection',**({'previousSubmissionSnapshot':previous_snapshot} if previous_snapshot else {})})
+        item=changed(conn,row,'submit',actor,before={**before, 'result':row['result']},extra={'resubmission':before['reviewState']=='returned_to_inspection',**({'previousSubmissionSnapshot':previous_snapshot} if previous_snapshot else {})})
         item['submittedBy']=actor['name']
         conn.execute("UPDATE changes SET snapshot=? WHERE entry_id=? AND revision=? AND action='submit'",(wf.dump(item),entry_id,item['revision']))
         conn.execute('UPDATE entry_details SET submitted_snapshot=? WHERE entry_id=?',(wf.dump(item),entry_id))
@@ -902,7 +1032,23 @@ def audit(factory, entry_id):
             'changes':json.loads(r['diff'])} for r in conn.execute('SELECT * FROM changes WHERE entry_id=? ORDER BY id DESC',(entry_id,))]}
 
 
-def review_batch(factory, action, body, actor):
+def can_revoke_approved(item, *, allow_any_date: bool, today: str | None = None) -> bool:
+    if item.get('legacyCompleted'):
+        return allow_any_date
+    if item.get('reviewState') != 'approved':
+        return False
+    if allow_any_date:
+        return True
+    today = today or business_today()
+    if business_date_from_timestamp(item.get('confirmedAt')) == today:
+        return True
+    if 'inspectionDateSource' in item:
+        return item.get('inspectionDate') == today
+    inspection_day = wf.source_date(item.get('actualDate')) or wf.source_date(item.get('dateFrom'))
+    return inspection_day == today
+
+
+def review_batch(factory, action, body, actor, *, allow_any_date_revoke=True, today=None):
     if action not in {'confirm','revoke'} or set(body)-{'entries','requestKey','reason'} or not isinstance(body.get('entries'),list) or not 1<=len(body['entries'])<=500 or not re.fullmatch(r'[a-f0-9-]{16,64}',str(body.get('requestKey',''))):
         raise HTTPException(422,'审核范围或请求编号不正确')
     entries=body['entries'];reason=body.get('reason','')
@@ -911,6 +1057,8 @@ def review_batch(factory, action, body, actor):
     from app.services import qc_inspection_summary as summary
     results=[]
     with store(True,review=True) as conn:
+        # A request may wait for this write lock across Beijing midnight.
+        today_cn = today or business_today()
         for wanted in entries:
             conn.execute('SAVEPOINT review_item')
             try:
@@ -925,17 +1073,36 @@ def review_batch(factory, action, body, actor):
                     expected='pending' if action=='confirm' else 'approved'
                     legacy_revoke=action=='revoke' and before['legacyCompleted']
                     if before['reviewState']!=expected and not legacy_revoke:raise HTTPException(409,'记录状态已变化，请刷新后重试')
+                    if action == 'revoke' and not can_revoke_approved(before, allow_any_date=allow_any_date_revoke, today=today_cn):
+                        message = ('历史已完成记录仅限本厂 QC 主管反审核' if legacy_revoke else
+                                   '已过当天反审核期限（仅限验货日期或审核确认当天），请联系本厂 QC 主管处理')
+                        raise HTTPException(403, message)
                     conn.execute('INSERT OR IGNORE INTO entry_details(entry_id) VALUES(?)',(row['id'],))
+                    extra = {'reason':reason, 'expectedRevision':wanted['revision']}
                     if action=='confirm':
                         if before['result'] not in ALLOWED_INSPECTION_RESULTS:raise HTTPException(422,'请选择 PASS、FAIL、PENDING 或 LG 后重新审核')
+                        freeze_result(conn, row, before)
+                        previous = conn.execute('SELECT approved_snapshot FROM entry_details WHERE entry_id=?', (row['id'],)).fetchone()[0]
+                        if previous:
+                            snapshot = json.loads(previous)
+                            raw = snapshot.get('result') or snapshot.get('sourceResult')
+                            if is_historical_rejection(raw):
+                                # Legacy confirmations may have no separate confirm event.
+                                extra['previousApprovalSnapshot'] = snapshot
                         conn.execute("UPDATE entry_details SET flow_version=2,review_state='approved',confirmed_at=?,confirmed_by=? WHERE entry_id=?",(wf.now(),actor['name'],row['id']))
                     else:
                         # An explicit revoke adopts the new review flow; never invent a historical confirmation time.
+                        if legacy_revoke:extra['legacyCompleted']=True
                         conn.execute("UPDATE entry_details SET flow_version=2,review_state='pending',approved_snapshot=CASE WHEN approved_snapshot='' THEN ? ELSE approved_snapshot END WHERE entry_id=?",(wf.dump(before),row['id']))
-                    item=changed(conn,row,action,actor,before=before,
-                        location='审核中心 · 待审核' if action=='confirm' else '审核中心 · 已审核',request_key=body['requestKey'],extra={'reason':reason,'expectedRevision':wanted['revision'],**({'legacyCompleted':True} if legacy_revoke else {})})
+                    item=changed(conn,row,action,actor,before={**before, 'result':row['result']},
+                        location='审核中心 · 待审核' if action=='confirm' else '审核中心 · 已审核',request_key=body['requestKey'],extra=extra)
                     if action=='confirm':
                         # Decide once in this confirmation transaction. Never fill the QC input.
+                        # Old mirrors can have null order labels; summary indexes use empty text.
+                        if item.get('legacyId') is not None:
+                            for field in ('customer', 'poNo', 'productNo'):
+                                if item.get(field) is None:
+                                    item[field] = ''
                         item.update(summary.resolve_inspection_date(item))
                         conn.execute("UPDATE changes SET snapshot=? WHERE entry_id=? AND revision=? AND action='confirm'",(wf.dump(item),row['id'],item['revision']))
                         conn.execute('UPDATE entry_details SET approved_snapshot=? WHERE entry_id=?',(wf.dump(item),row['id']))
@@ -990,8 +1157,8 @@ def record_legacy_delete(conn, row, snapshot, actor_id, *, verified):
     if type(legacy_id) is not int:
         return None
     base = json.loads(row['base'])
-    version = legacy_token(base.get('_legacyVersion')) if verified else None
-    generation = '' if base.get('_legacyGeneration') == '' else legacy_token(base.get('_legacyGeneration'))
+    version = wf.legacy_token(base.get('_legacyVersion')) if verified else None
+    generation = '' if base.get('_legacyGeneration') == '' else wf.legacy_token(base.get('_legacyGeneration'))
     conn.execute("""
         INSERT OR IGNORE INTO legacy_delete_queue(entry_id,factory,legacy_id,version,actor,generation,status)
         VALUES (?,?,?,?,?,?,?)
@@ -1000,7 +1167,45 @@ def record_legacy_delete(conn, row, snapshot, actor_id, *, verified):
     return conn.execute('SELECT status FROM legacy_delete_queue WHERE entry_id=?', (row['id'],)).fetchone()[0]
 
 
-def delete_batch(factory, scope, body, actor):
+def legacy_archive_needs_snapshot(factory, body):
+    entries = body.get('entries')
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 500 or not database_path().is_file():
+        return False
+    ids = [item['id'] for item in entries if isinstance(item, dict) and isinstance(item.get('id'), str)]
+    if not ids:
+        return False
+    placeholders = ','.join('?' for _ in ids)
+    with store(archive_workflow=True) as conn:
+        return conn.execute(f"""SELECT 1 FROM entries e
+            JOIN entry_details d ON d.entry_id=e.id AND d.deleted_at=''
+            JOIN qflow.tasks t ON t.factory=e.factory AND t.id=json_extract(e.base,'$.workflowId')
+            WHERE e.factory=? AND e.id IN ({placeholders})
+              AND length(json_extract(e.base,'$._legacyGeneration'))=32
+              AND json_extract(t.payload,'$.legacyGeneration') IS NULL LIMIT 1""", (factory, *ids)).fetchone() is not None
+
+
+def check_legacy_task_archive(conn, factory, row, before, task, snapshot):
+    base = json.loads(row['base'])
+    payload = json.loads(task['payload'])
+    generation, task_generation = base.get('_legacyGeneration'), payload.get('legacyGeneration')
+    original = {'client': base.get('customer'), 'orderNo': base.get('poNo'), 'productNo': base.get('productNo')}
+    wrong_generation = generation is not None and task_generation is not None and generation != task_generation
+    wrong_original = not (generation and task_generation) and not wf.legacy_original_matches(payload, original)
+    duplicate = conn.execute("""SELECT 1 FROM entries e LEFT JOIN entry_details d ON d.entry_id=e.id
+        WHERE e.factory=? AND e.id<>? AND coalesce(d.deleted_at,'')='' AND json_extract(e.base,'$.workflowId')=?
+        LIMIT 1""", (factory, row['id'], before['workflowId'])).fetchone()
+    if payload.get('legacyId') != before['legacyId'] or wrong_generation or wrong_original or duplicate:
+        raise HTTPException(409, '历史原件与修订任务关联有冲突，核对后才能删除')
+    if wf.legacy_token(generation) and task_generation is None:
+        legacy_id = before['legacyId']
+        current = (snapshot.get('recordGenerations') or {}).get(str(legacy_id))
+        record = next((record for record in snapshot.get('records', []) if record['id'] == legacy_id), None)
+        if current != generation or record is None or not wf.legacy_task_matches_generation(
+                payload, task['created_at'], legacy_id, current, snapshot.get('recordGenerationStarts'), record=record):
+            raise HTTPException(409, '无法核对历史原件与修订任务的代际，核对后才能删除')
+
+
+def delete_batch(factory, scope, body, actor, *, legacy_snapshot=None):
     """Soft-delete inspection entries and withdraw their projections with an audit trail."""
     locations = {'workbench': '验货台', 'pending': '审核中心 · 待审核', 'approved': '审核中心 · 已审核'}
     if (scope not in locations or set(body) - {'entries', 'requestKey', 'reason'}
@@ -1053,13 +1258,28 @@ def delete_batch(factory, scope, body, actor):
                 before = unpack(conn, row)
                 revision(row, wanted)
                 was_approved = before['reviewState'] == 'approved' or before['legacyCompleted']
+                task_id = before.get('workflowId')
+                legacy_task = task_id and type(before.get('legacyId')) is int
+                task = None
+                if task_id and (scope in {'workbench', 'pending'} or legacy_task):
+                    task = conn.execute('SELECT state,payload,created_at FROM qflow.tasks WHERE factory=? AND id=?',
+                                        (factory, task_id)).fetchone()
                 if scope == 'workbench':
                     if not workbench_items([before]):
                         raise HTTPException(409, '该记录已进入审核中心，请在审核中心处理')
-                elif scope == 'pending' and (before['reviewState'] != 'pending' or was_approved):
-                    raise HTTPException(409, '记录状态已变化，不再属于待审核队列，请刷新后重试')
+                    # The sheet revision does not cover independent workflow approvals.
+                    if task_id and (task is None or task['state'] not in wf.EDITABLE):
+                        raise HTTPException(409, '关联任务已不在验货台可编辑队列，请刷新后核对')
+                elif scope == 'pending':
+                    if before['reviewState'] != 'pending' or was_approved:
+                        raise HTTPException(409, '记录状态已变化，不再属于待审核队列，请刷新后重试')
+                    # The sheet revision does not cover independent workflow approvals.
+                    if task_id and (task is None or task['state'] not in (wf.EDITABLE | {'pending'})):
+                        raise HTTPException(409, '关联任务已审核或已不在待审核队列，请先反审核退回后再删除')
                 elif scope == 'approved' and not was_approved:
                     raise HTTPException(409, '记录状态已变化，不再属于已审核列表，请刷新后重试')
+                if legacy_task and task is not None:
+                    check_legacy_task_archive(conn, factory, row, before, task, legacy_snapshot or {})
                 legacy_archive = record_legacy_delete(conn, row, before, actor['id'], verified=True)
                 stamp = wf.now()
                 wf.archive_deleted_task(conn, factory, before.get('workflowId'), actor, reason)
@@ -1139,17 +1359,29 @@ def legacy_delete_statuses(factory, entry_ids):
         ).fetchall())
 
 
-def submitted_legacy_ids(factory):
+def submitted_legacy_ids(factory, *, generations=None, generation_starts=None):
     """Direct legacy clears must not bypass a submission owned by the sheet."""
     if not database_path().is_file():
         return []
     with store() as conn:
-        return [row[0] for row in conn.execute(
-            """SELECT DISTINCT json_extract(e.base,'$.legacyId')
+        ids = set()
+        for row in conn.execute(
+            """SELECT json_extract(e.base,'$.legacyId') AS legacy_id,
+                      json_extract(e.base,'$._legacyGeneration') AS generation,
+                      coalesce(nullif(d.submitted_at,''),e.updated_at) AS observed_at
                FROM entries e JOIN entry_details d ON d.entry_id=e.id
                WHERE e.factory=? AND json_type(e.base,'$.legacyId')='integer'
-                 AND (d.submitted_at<>'' OR d.review_state IN ('pending','approved'))""", (factory,),
-        )]
+                 AND (d.submitted_at<>'' OR d.review_state IN ('pending','approved'))""", (factory,)):
+            key = str(row['legacy_id'])
+            current = wf.legacy_token((generations or {}).get(key))
+            if current:
+                saved = row['generation']
+                if saved is not None and saved != current:
+                    continue
+                if saved is None and (generation_starts or {}).get(key, '') > row['observed_at']:
+                    continue
+            ids.add(row['legacy_id'])
+        return sorted(ids)
 
 
 def referenced_defect_names(factory):

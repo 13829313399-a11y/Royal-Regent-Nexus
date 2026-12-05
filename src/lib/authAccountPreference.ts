@@ -1,3 +1,5 @@
+import { onBeforeRouteLeave, type RouteMeta } from 'vue-router'
+
 const key = 'rr:last-login-account'
 export interface LastLoginAccount { username: string; displayName: string; savedAt: string }
 export function readRecentAccount(): LastLoginAccount | null {
@@ -15,7 +17,16 @@ export function saveRecentAccount(user: { username: string; display_name?: strin
 export function removeRecentAccount() {
   try { window.localStorage.removeItem(key) } catch { /* Restricted browsers can still sign in. */ }
 }
-// One handoff in memory, never a URL or persistent profile store.
-let registrationUsername = ''
-export function handoffRegistrationUsername(value: string) { registrationUsername = value }
-export function takeRegistrationUsername() { const value = registrationUsername; registrationUsername = ''; return value }
+// Route metadata is unique to a navigation. A cancelled navigation cannot prefill a later visit.
+const loginUsernames = new WeakMap<RouteMeta, string>()
+export function useLoginUsernameOnReturn(getUsername: () => string) {
+  onBeforeRouteLeave(to => {
+    const username = getUsername()
+    if (to.name === 'login' && username) loginUsernames.set(to.meta, username)
+  })
+}
+export function takeLoginUsername(meta: RouteMeta) {
+  const username = loginUsernames.get(meta) ?? ''
+  loginUsernames.delete(meta)
+  return username
+}

@@ -97,9 +97,25 @@ def record(db, user, movement, day, *, reason="", verified=False):
     db.flush()
 
 
+def ensure_date_months_open(db, movement, supplier, *days):
+    from app.models.carton_procurement import CartonClosing
+    from app.services import carton_monthly_settlement as monthly, carton_procurement as core
+    from app.services.carton_supplier_settlement import ensure_open
+    currency = core.normalize_currency(movement.currency)
+    for period in sorted({day[:7] for day in days}):
+        if db.scalar(select(CartonClosing.id).where(CartonClosing.factory_id == movement.factory_id,
+                CartonClosing.customer_code == movement.customer_code, CartonClosing.period == period,
+                CartonClosing.status == "LOCKED")):
+            raise HTTPException(409, f"{period} 该客户的库存成本月结已锁账，请主管填写原因并解锁该月份后再办理退货")
+        ensure_open(db, movement.factory_id, supplier, period, currency)
+        current = monthly.workflow_state(db, movement.factory_id, monthly.entity_id(supplier, period, currency))
+        if current["status"] in {"CONFIRMED", "LOCKED"}:
+            raise HTTPException(409, f"{period} 供应商月账已确认或已锁账，请先核实该月对账记录再办理退货")
+
+
 def correct(db, movement_id, payload, user):
     from app.services import carton_procurement as core, carton_special_requests as special
-    from app.services.carton_supplier_settlement import return_supplier, ensure_open
+    from app.services.carton_supplier_settlement import return_supplier
     factory = core.require_carton_factory(payload.factory_id)
     user = special.locked_actor(db, user, factory)
     if not all(special.allowed(user, factory, permission) for permission in ("closing_manage", "order_adjust")):
@@ -119,20 +135,17 @@ def correct(db, movement_id, payload, user):
         or db.scalar(select(CartonInventoryMovement.id).where(CartonInventoryMovement.factory_id == factory,
             CartonInventoryMovement.reversal_of_movement_id == movement.id))):
         raise HTTPException(409, "退货日期版本或来源状态已变化，请刷新后重新核对")
-    if len(payload.reason.strip()) < 4:
-        raise HTTPException(422, "请填写退货日期更正依据，至少四字")
     day = require_date(payload.return_date)
     if day == current["return_date"]:
         raise HTTPException(422, "更正日期与当前实际退货日期相同，无需重复更正")
     supplier = return_supplier(db, movement)
     if not supplier:
         raise HTTPException(409, "无法确定退货供应商，请先核实原收料来源")
-    for period in sorted({day[:7], current["return_date"][:7]}):
-        ensure_open(db, factory, supplier, period)
+    ensure_date_months_open(db, movement, supplier, current["return_date"], day)
     event = core._audit(db, user, factory, CORRECTION_EVENT, "carton_inventory_movement", movement.id,
         {"before_date": current["return_date"], "before_revision": current["revision"],
          "before_fingerprint": current["fingerprint"], "previous_event_id": current["event_id"],
-         "return_date": day, "revision": current["revision"] + 1, "reason": payload.reason.strip(),
+         "return_date": day, "revision": current["revision"] + 1, "reason": payload.reason if payload.reason.strip() else "",
          "request_id": payload.request_id, "fingerprint": digest})
     event.id = special.replay_id(user, payload)
     db.flush()

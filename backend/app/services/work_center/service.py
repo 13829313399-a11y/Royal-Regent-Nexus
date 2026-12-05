@@ -8,14 +8,14 @@ import math
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import Float, and_, case, exists, false, func, literal, or_, select, union_all
+from sqlalchemy import Float, and_, case, exists, false, func, literal, or_, select, true, union_all
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
 from app.core.time import parse_business_timestamp, BUSINESS_TIME_ZONE
 from app.models.auth import EmployeeProfile
 from app.models.work_center import WorkCenterEntry as Entry, WorkCenterEvent, WorkCenterUserState as State, WorkCenterPreferences
-from app.services.work_center.registry import COVERAGE, current_query, scoped
+from app.services.work_center.registry import AccountVisibility, COVERAGE, current_query, scoped
 from app.models.carton_procurement import CartonSupplier
 from app.models.carton_supplier_portal import SupplierShipment, SupplierShipmentLine, SupplierShipmentUnmatchedLine
 from app.models.molding_sample import MoldingSampleOrder
@@ -76,24 +76,20 @@ def context(db, user):
     return epoch, fingerprint
 
 
-def history_visibility(db, user, e):
+def history_visibility(user, e, account_visibility):
     from app.models.molding_sample import MoldingSampleOrder as M
     from app.models.internal_quote import InternalQuote as Q
     from app.models.carton_supplier_portal import SupplierShipment as S
     from app.models.auth import AuthRegistrationRequest as R, AuthPasswordResetRequest as P
     from app.services.internal_quote import ALL_QUOTE_DEPARTMENTS
-    from app.services.system import is_superadmin
-    from app.services.auth import ALLOWED_FACTORY_IDS, ALLOWED_DEPARTMENTS, can
     mold = exists(select(M.id).where(M.id == e.entity_id, or_(
         scoped(user, M.factory_id, "molding_sample:read", ("engineering", "management"), duty=False),
         and_(M.status.in_(("待生产", "生产中", "已完成")), scoped(user, M.production_factory_id, "molding_sample:production_read", ("production", "molding"), duty=False)))))
     quote = exists(select(Q.id).where(Q.id == e.entity_id, scoped(user, Q.factory_id, "internal_quote:read", ALL_QUOTE_DEPARTMENTS, duty=False)))
     shipment = exists(select(S.id).where(S.id == e.entity_id, and_(*(scoped(user, S.factory_id, p, ("pmc-warehouse", "carton"), duty=False)
         for p in ("carton_procurement:read", "carton_procurement:receipt_write", "carton_procurement:inventory_write")))))
-    from app.services.position_workbench_read import visible_registration_ids
-    registration = exists(select(R.id).where(R.id == e.entity_id, R.id.in_(visible_registration_ids(db, user))))
-    from app.services.work_center.registry import reset_visibility
-    reset = exists(select(P.id).where(P.id == e.entity_id, reset_visibility(db, user, history=True)))
+    registration = exists(select(R.id).where(R.id == e.entity_id, R.id.in_(account_visibility.registration_ids)))
+    reset = exists(select(P.id).where(P.id == e.entity_id, P.id.in_(account_visibility.reset_ids)))
     return or_(and_(e.module == "molding", mold), and_(e.module == "internal_quote", quote),
                and_(e.module == "carton_supplier", shipment), and_(e.module == "account_requests", or_(registration, reset)))
 
@@ -101,16 +97,19 @@ def history_visibility(db, user, e):
 def authorized_rows(db, user):
     # Reuse one materialized source set for history anti-join and counts. A
     # correlated union per historical entry becomes quadratic at backlog scale.
-    current = select(current_query(db, user)).cte("source_work")
+    account_visibility = AccountVisibility(db, user)
+    current = select(current_query(db, user, account_visibility=account_visibility)).cte("source_work")
     # History has a normalized evidence payload, but current authorization is
     # always obtained from the source entity, never historical recipients.
     e = Entry.__table__.c
-    history = select(*(e.evidence[name].as_string().label(name) if name not in ("id", "module", "entity_id", "kind", "lifecycle", "content_version", "can_act", "verified") else
+    degraded = bool(db.info.get("work_center_unavailable"))
+    history = None if degraded else select(*(e.evidence[name].as_string().label(name) if name not in ("id", "module", "entity_id", "kind", "lifecycle", "content_version", "can_act", "verified") else
                        (literal(name == "verified").label(name) if name in ("can_act", "verified") else e[name].label(name))
                        for name in current.c.keys())).select_from(Entry.__table__.outerjoin(current, current.c.id == e.id)).where(
                            e.kind == "task", e.lifecycle.in_(("resolved", "cancelled", "superseded")),
-                           history_visibility(db, user, e), current.c.id.is_(None))
-    all_rows = (select(current) if db.info.get("work_center_unavailable") else union_all(select(current), history)).subquery("visible_work")
+                           history_visibility(user, e, account_visibility), current.c.id.is_(None))
+    all_rows = (select(current) if degraded
+                else union_all(select(current), history)).subquery("visible_work")
     epoch, viewer_key = context(db, user)
     joined = select(all_rows, func.coalesce(Entry.content_version, all_rows.c.content_version).label("version"),
                     func.coalesce(Entry.attention_version, 0).label("attention"), Entry.resolution_reason,
@@ -164,7 +163,10 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
     if due not in {"all", "none", "today", "overdue"}:
         raise HTTPException(422, "期限筛选无效")
     clock = now()
-    rows, viewer_key = authorized_rows(db, user)
+    authorized, viewer_key = authorized_rows(db, user)
+    # Both engines support a statement-scoped materialization fence. All
+    # branches below consume the same authorized rows in the same snapshot.
+    rows = select(authorized).cte("snapshot_authorized").prefix_with("MATERIALIZED")
     c, f = rows.c, flags(rows, user, clock)
     not_overdue = or_(c.due_epoch.is_(None), c.due_epoch >= clock.timestamp())
     f.update(overdue_active_total=and_(f["focus_total"], f["overdue_total"]),
@@ -172,15 +174,6 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
              team_focus_total=and_(f["focus_total"], not_overdue, f["team_queue_total"]))
     summary_query = select(*(func.coalesce(func.sum(case((condition, 1), else_=0)), 0).label(name) for name, condition in f.items()),
         func.coalesce(func.sum(case((c.verified.is_(False), 1), else_=0)), 0).label("verification_required_total")).select_from(rows)
-    summary = dict(db.execute(summary_query).mappings().one())
-    # Historical orphan notices and currently inconsistent tasks have different
-    # user impact. Keep both visible without implying a source outage.
-    issues = []
-    if summary["verification_required_total"]:
-        issue_rows = db.execute(select(c.module, c.kind, func.count().label("count"))
-                                .where(c.verified.is_(False)).group_by(c.module, c.kind)).mappings()
-        issues = [{"module": item["module"], "reason": "source_missing" if item["kind"] == "diagnostic" else "source_inconsistent",
-                   "count": item["count"]} for item in issue_rows]
     conditions = {"todo": f["actionable_total"], "assigned": f["assigned_total"], "team": f["team_queue_total"],
                   "waiting": f["waiting_total"], "info": and_(c.kind == "info", c.archived_at.is_(None)),
                   "history": or_(c.lifecycle.in_(("resolved", "cancelled", "superseded")), c.archived_at.is_not(None)),
@@ -206,15 +199,10 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
     module_filter = c.module == module if module else literal(True)
     factory_counts = {factory: and_(factory_matches(factory), module_filter) for factory in sorted(ALLOWED_FACTORY_IDS)}
     module_counts = {key: and_(c.module == key, factory_filter) for key in MODULE_LABELS}
-    counts = db.execute(query.with_only_columns(
+    facet_query = query.with_only_columns(
         func.count(case((and_(factory_filter, module_filter), 1))).label("total"),
         *(func.count(case((condition, 1))).label(key) for key, condition in (factory_counts | module_counts).items()),
-        maintain_column_froms=True)).mappings().one()
-    facets = {"factories": [{"id": key, "label": FACTORY_LABELS.get(key, key), "count": counts[key]}
-                            for key in factory_counts if counts[key]],
-              "modules": [{"id": key, "label": MODULE_LABELS[key], "count": counts[key]}
-                          for key in module_counts if counts[key]]}
-    total = counts["total"]
+        maintain_column_froms=True)
     query = query.where(factory_filter, module_filter)
     # Stable keyset; neither creation IDs nor browser clocks are event cursors.
     ordering = [case((f["snoozed_total"], 1), else_=0), case((c.due_epoch < clock.timestamp(), 0), (and_(c.due_epoch >= today, c.due_epoch < today + 86400), 1), else_=2),
@@ -223,14 +211,43 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
     if cursor:
         values = decode_cursor(cursor, fingerprint)
         query = query.where(or_(*(and_(*(ordering[j] == values[j] for j in range(i)), ordering[i] > values[i]) for i in range(len(ordering)))))
-    page = db.execute(query.add_columns(*(value.label(f"sort_{i}") for i, value in enumerate(ordering))).order_by(*ordering).limit(limit + 1)).mappings().all()
-    next_cursor = encode_cursor(fingerprint, [page[limit-1][f"sort_{i}"] for i in range(5)]) if len(page) > limit else None
-    selected = None
-    selected_row = None
+    sort_names = tuple(f"sort_{index}" for index in range(len(ordering)))
+    page_query = query.add_columns(*(value.label(name) for name, value in zip(sort_names, ordering)
+                                     )).order_by(*ordering).limit(limit + 1).subquery("snapshot_page")
+    summary_source = summary_query.subquery("snapshot_summary")
+    facet_source = facet_query.subquery("snapshot_facets")
+    payload_columns = (*c.keys(), *sort_names, "issue_count")
+
+    def packet(label, values, source):
+        return select(literal(label).label("packet"),
+                      *(values.get(name, literal(None)).label(name) for name in payload_columns)).select_from(source)
+
+    packets = [
+        packet("page", page_query.c, page_query),
+        packet("issue", {"module": c.module, "kind": c.kind, "issue_count": func.count()}, rows)
+        .where(c.verified.is_(False)).group_by(c.module, c.kind),
+    ]
     if selected_id:
-        selected_row = db.execute(select(rows).where(c.id == selected_id, c.kind.in_(("task", "info")))).mappings().first()
-        if not selected_row:
-            selected = {"id": selected_id, "state": "unavailable"}
+        selected_source = select(rows).where(c.id == selected_id, c.kind.in_(("task", "info"))).limit(1).subquery("snapshot_selected")
+        packets.append(packet("selected", selected_source.c, selected_source))
+    payload = union_all(*packets).subquery("snapshot_payload")
+    statement = select(summary_source, facet_source, payload).select_from(
+        summary_source.join(facet_source, true()).outerjoin(payload, true())
+    ).order_by(payload.c.packet, *(payload.c[name] for name in sort_names))
+    result = db.execute(statement).mappings().all()
+    totals = result[0]
+    summary = {name: totals[name] for name in summary_source.c.keys()}
+    issues = [{"module": row["module"], "reason": "source_missing" if row["kind"] == "diagnostic" else "source_inconsistent",
+               "count": row["issue_count"]} for row in result if row["packet"] == "issue"]
+    facets = {"factories": [{"id": key, "label": FACTORY_LABELS.get(key, key), "count": totals[key]}
+                            for key in factory_counts if totals[key]],
+              "modules": [{"id": key, "label": MODULE_LABELS[key], "count": totals[key]}
+                          for key in module_counts if totals[key]]}
+    total = totals["total"]
+    page = [row for row in result if row["packet"] == "page"]
+    next_cursor = encode_cursor(fingerprint, [page[limit-1][name] for name in sort_names]) if len(page) > limit else None
+    selected_row = next((row for row in result if row["packet"] == "selected"), None)
+    selected = {"id": selected_id, "state": "unavailable"} if selected_id else None
     presented = present_entries(db, [*page[:limit], *([selected_row] if selected_row else [])], user, clock)
     if selected_row:
         selected = presented[-1]

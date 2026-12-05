@@ -77,47 +77,39 @@ def test_multiple_recipients_require_choice_and_legacy_assets_stay_hidden(monkey
 
 
 def test_special_library_binding_is_file_evidence_without_procurement_or_approval_change(monkeypatch):
+    from test_carton_unified_deliveries import issued_sample
+    from test_carton_mark_association_api import target
     with make_client(monkeypatch) as client:
         setup_portal(client)
-        login_as(client, 'admin')
-        body = create_body(); body['lines'][0]['mark_mode'] = 'PENDING'
-        row = ok(client.post(SPECIAL, json=body), 201)
-        row = ok(client.post(SPECIAL + f"/{row['id']}/send", json=command(row)))
-        asset = upload(client)['asset']
+        row = issued_sample(client, accepted=False)
+        login_as(client, "admin")
+        asset = upload(client)["asset"]
         supplier_login(client)
-        options = ok(client.get(SPECIAL_SUP + '/mark-options', params={**SCOPE, 'request_id': row['id']}))
-        assert any(x['id'] == asset['id'] for x in options)
-        draft = ok(client.post(SPECIAL_SUP + f"/{row['id']}/lines/{row['lines'][0]['id']}/mark",
-            json=command(row, mark_mode='EXISTING', asset_id=asset['id'], asset_revision=asset['revision'])))
-        assert not draft['lines'][0]['mark_ready'] and draft['attachments'][-1]['role'] == 'DRAFT'
-        login_as(client, 'admin')
-        confirmed = ok(client.post(SPECIAL + f"/{row['id']}/lines/{row['lines'][0]['id']}/mark",
-            json=command(draft, mark_mode='UPLOAD', attachment_id=draft['attachments'][-1]['id'])))
-        assert not confirmed['lines'][0]['mark_ready']
-        assert confirmed['current_version_id'] == row['current_version_id']
-        assert confirmed['revision'] == row['revision']
-        source = next(x for x in ok(client.get(BASE, params=SCOPE)) if x['id'] == asset['id'])
-        assert source['workflow']['status'] == 'PENDING'
-        assert all(not x['confirmed'] for x in source['special_orders'])
-        uploaded = ok(client.post(SPECIAL + f"/{row['id']}/attachments", data={**command(confirmed),
-            'role': 'DRAFT', 'line_id': row['lines'][0]['id']}, files={'file': ('other.png', photo_bytes(), 'image/png')}), 201)
-        library = ok(client.get(BASE, params=SCOPE))
-        assert len(library) == 2 and any(x['special_orders'] for x in library)
-        assert ok(client.get(BASE + '/binding-targets', params=SCOPE))
-        supplier_login(client)
-        assert len(ok(client.get(SUP + '/assets', params=SCOPE))) == 2
-        assert ok(client.get(SUP + '/binding-targets', params=SCOPE))
+        options = ok(client.get(SUP + "/binding-targets", params=SCOPE))
+        selected = next(x for x in options if x["order_id"] == row["id"])
+        saved = ok(client.put(SUP + f"/assets/{asset['id']}/associations", params=SCOPE, json={
+            "request_id": "binding-as-evidence-only", "revision": asset["revision"], "targets": [target(selected)]}))
+        assert saved["workflow"]["status"] == "PENDING"
+        assert [(a["order_kind"], a["order_id"]) for a in saved["associations"]] == [("SAMPLE", row["id"])]
+        workspace = ok(client.get("/api/carton-supplier/workspace", params=SCOPE))
+        current = next(x for x in workspace["orders"] if x["id"] == row["id"])
+        assert current["issue_id"] == row["issue_id"] and not current["lines"][0]["accepted"]
+        login_as(client, "admin")
+        source = next(x for x in ok(client.get(BASE, params=SCOPE)) if x["id"] == saved["id"])
+        assert source["workflow"]["status"] == "PENDING" and source["associations"][0]["order_id"] == row["id"]
 
 
 def test_special_source_cannot_change_supplier_or_cross_customer_binding(monkeypatch):
+    from test_carton_unified_deliveries import issued_sample
+    from test_carton_mark_association_api import target
     with make_client(monkeypatch) as client:
         order = setup_portal(client)
-        login_as(client, 'admin')
-        row = ok(client.post(SPECIAL, json=create_body()), 201)
-        row = ok(client.post(SPECIAL + f"/{row['id']}/send", json=command(row)))
-        ok(client.post(SPECIAL + f"/{row['id']}/attachments", data={**command(row),
-            'role': 'DRAFT', 'line_id': row['lines'][0]['id']}, files={'file': ('mark.png', photo_bytes(), 'image/png')}), 201)
-        asset = ok(client.get(BASE, params=SCOPE))[0]
+        row = issued_sample(client)
+        login_as(client, "admin")
+        selected = next(x for x in ok(client.get(BASE + "/binding-targets", params=SCOPE)) if x["order_id"] == row["id"])
+        option = {"status":"PENDING","sharing_mode":"SUPPLIER","targets":[target(selected)],"request_id":"typed-mark-scope"}
+        asset = ok(client.post(BASE + "/batch", data={**SCOPE, "options_json":json.dumps([option])},
+            files=[("files", ("mark.png", photo_bytes(), "image/png"))]))[0]["asset"]
         from app.db import SessionLocal
         from app.models.carton_procurement import CartonSupplier
         with SessionLocal() as db:
@@ -183,7 +175,7 @@ def test_restricted_customer_cannot_use_legacy_routes_for_shared_original(monkey
         result = client.post(BASE + '/batch', data={**SCOPE, 'options_json': json.dumps([
             {'previous_asset_id': asset['id'], 'previous_revision': asset['revision']}])},
             files=[('files', ('new.png', photo_bytes(), 'image/png'))])
-        assert result.status_code == 200 and result.json()[0]['status'] == 'failed'
+        assert result.status_code == 403, result.text
 
 
 def test_explicit_shared_file_enables_authorized_service_factory_without_orders(monkeypatch):

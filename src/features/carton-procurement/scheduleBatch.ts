@@ -7,10 +7,12 @@ import { paperDemands } from './paperQuantity'
 export type BatchPaper = ScheduleBatchBody['lines'][number]
 export interface ScheduleBatchPreview { source: CartonImportPreviewRow; batchId: string }
 export interface ScheduleBatchAttempt { body: ScheduleBatchBody; preview: ScheduleBatchPreview[]; uncertain: boolean }
+export const SCHEDULE_BATCH_LIMIT = 100
 export type BatchOverrides = Record<string, ScheduleBatchLineOverride[]>
 export interface ScheduleBatchDraft {
   preview: ScheduleBatchPreview[]; papers: BatchPaper[]; planned: string; configId: string; configRevision: number
-  note: string; rush: boolean; rushReason: string; overrides: BatchOverrides; attempt?: ScheduleBatchAttempt
+  note: string; rush: boolean; rushReason: string; overrides: BatchOverrides;
+  plannedDates?: Record<string, string>; leadDays?: Record<string, number>; attempt?: ScheduleBatchAttempt
 }
 export const pendingScheduleBatches = shallowReactive(new Map<string, ScheduleBatchAttempt>())
 export const scheduleBatchDraftVersion = ref(0)
@@ -28,6 +30,8 @@ export function readScheduleBatchDraft(storage: Pick<Storage, 'getItem'>, identi
     const draft = value.draft
     if (!validPreview(draft.preview) || !validPapers(draft.papers) || !['planned', 'configId', 'note', 'rushReason'].every(key => typeof draft[key] === 'string') || typeof draft.rush !== 'boolean' || !Number.isInteger(draft.configRevision) || !record(draft.overrides)) return null
     if (!Object.values(draft.overrides).every(lines => Array.isArray(lines) && lines.length <= 50 && lines.every(line => record(line) && Number.isInteger(line.line_no) && Number(line.line_no) > 0 && ['manual_quantity', 'net_weight_kg', 'gross_weight_kg'].every(key => line[key] === undefined || line[key] === null || typeof line[key] === 'number' && Number.isFinite(line[key]))))) return null
+    if (draft.plannedDates !== undefined && (!record(draft.plannedDates) || !Object.values(draft.plannedDates).every(date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)))) return null
+    if (draft.leadDays !== undefined && (!record(draft.leadDays) || !Object.values(draft.leadDays).every(days => Number.isInteger(days) && Number(days) >= 0))) return null
     if (draft.attempt !== undefined) {
       const attempt = draft.attempt
       if (!record(attempt) || !record(attempt.body) || attempt.body.factory_id !== factoryId || typeof attempt.body.request_id !== 'string' || !validPapers(attempt.body.lines) || !validPreview(attempt.preview) || !Array.isArray(attempt.body.sources) || attempt.body.sources.length !== (attempt.preview as unknown[]).length || typeof attempt.body.planned_due_date !== 'string') return null
@@ -55,8 +59,11 @@ export function schedulePacking(row: CartonImportPreviewRow): Record<string, num
   if (!(outer > 0) || inner < 0 || inner > outer) return null
   return inner > 0 ? { 内箱: inner, 外箱: outer } : { 外箱: outer }
 }
+export function scheduleBatchGroupKey(row: CartonImportPreviewRow) {
+  return row.customer_code && identifier(row.item_no) ? JSON.stringify([row.customer_code, identifier(row.item_no)]) : ''
+}
 export function sameScheduleItem(left: CartonImportPreviewRow, right: CartonImportPreviewRow) {
-  return !!left.customer_code && left.customer_code === right.customer_code && !!identifier(left.item_no) && identifier(left.item_no) === identifier(right.item_no)
+  return !!scheduleBatchGroupKey(left) && scheduleBatchGroupKey(left) === scheduleBatchGroupKey(right)
 }
 export function batchSourceError(row: CartonImportPreviewRow) {
   if (!row.customer_code || !row.item_no || !row.contract_no || !row.source_sheet || !row.source_row) return '缺少客户、合同或来源资料'

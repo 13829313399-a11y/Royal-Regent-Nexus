@@ -16,7 +16,8 @@ ENTITY = "carton_return_collaboration"
 EVENT = "RETURN_COLLABORATION_ACTION"
 OPEN = "RETURN_COLLABORATION_OPENED"
 ZERO = Decimal(0)
-SUPPLIER_ACTIONS = {"RECEIVE", "DISPUTE", "PROPOSE_CREDIT", "DECLARE_REFUND", "RECONFIRM_DATE", "VOID"}
+COMBINED = "RECEIVE_AND_PROPOSE_CREDIT"
+SUPPLIER_ACTIONS = {COMBINED, "RECEIVE", "DISPUTE", "PROPOSE_CREDIT", "DECLARE_REFUND", "RECONFIRM_DATE", "VOID"}
 INTERNAL_ACTIONS = {"ENROLL", "CONFIRM_CREDIT", "CONFIRM_REFUND", "CONFIRM_DATE", "VOID"}
 
 
@@ -88,45 +89,6 @@ def quantities(state):
         if row["decision"] == kind and row["status"] == "ACTIVE"), ZERO) for kind in ("RECEIVE", "DISPUTE")}
 
 
-def date_review(state, current):
-    active = [row for row in state["receipts"] if row["status"] == "ACTIVE"]
-    supplier_ok = not any(row["date_fingerprint"] != current["fingerprint"] for row in active) or bool(
-        state["supplier_date"] and state["supplier_date"]["fingerprint"] == current["fingerprint"])
-    credit = approved_credit(state)
-    internal_ok = not credit or credit["confirmed_date_fingerprint"] == current["fingerprint"] or bool(
-        state["internal_date"] and state["internal_date"]["fingerprint"] == current["fingerprint"]
-        and state["internal_date"].get("credit_event_id") == credit["confirmation_id"])
-    return supplier_ok, internal_ok
-
-
-def _date_pending_periods(state, current, history):
-    """Keep every unresolved date month visible until both parties recheck it."""
-    anchors = []
-    if state["supplier_date"]:
-        anchors.append(state["supplier_date"]["fingerprint"])
-    else:
-        anchors.extend(row["date_fingerprint"] for row in state["receipts"] if row["status"] == "ACTIVE")
-    credit = approved_credit(state)
-    if credit:
-        confirmed = state["internal_date"]
-        anchors.append(confirmed["fingerprint"] if confirmed and confirmed.get("credit_event_id") == credit["confirmation_id"]
-            else credit["confirmed_date_fingerprint"])
-    fingerprints = [history[index + 1].get("before_fingerprint") if index + 1 < len(history)
-        else current["fingerprint"] for index in range(len(history))]
-    unresolved = [value for value in anchors if value != current["fingerprint"]]
-    # A legacy posting-date acknowledgement predates the first actual-date
-    # record. Unknown anchors retain the complete chain rather than lose a month.
-    start = min((fingerprints.index(value) if value in fingerprints else 0 for value in unresolved), default=len(history))
-    affected = {(current["return_date"] or current["posting_date"])[:7]}
-    unknown = any(value not in fingerprints for value in unresolved)
-    for index, row in enumerate(history[start:], start):
-        for field in (("before_date", "return_date") if index > start or unknown else ("return_date",)):
-            if row.get(field): affected.add(row[field][:7])
-    if unresolved and unknown:
-        affected.add(current["posting_date"][:7])
-    return affected
-
-
 def _source(db, factory, identifier):
     movement = db.get(CartonInventoryMovement, identifier)
     if not movement or movement.factory_id != factory or not dates.is_return(movement) or movement.quantity >= 0:
@@ -178,9 +140,10 @@ def _document(value):
     return value
 
 
-def _reason(value):
-    if len(value.strip()) < 4: raise HTTPException(422, "请填写至少四字核对或更正依据")
-    return value.strip()
+def _reason(value, *, required=False):
+    text = value.strip()
+    if required and len(text) < 4: raise HTTPException(422, "请填写至少四字核对或更正依据")
+    return text
 
 
 def _statement_values(**values):
@@ -199,6 +162,34 @@ def _period_open(db, movement, supplier, day=None):
     ensure_open(db, movement.factory_id, supplier, period)
 
 
+def _untouched_return(counts, active_credits):
+    return not (counts["RECEIVE"] or counts["DISPUTE"] or active_credits)
+
+
+def _return_period_open(db, movement, supplier, day):
+    try:
+        _period_open(db, movement, supplier, day)
+    except HTTPException as exc:
+        if exc.status_code != 409:
+            raise
+        return False
+    return True
+
+
+def _credit_values(payload, quantity, totals):
+    if payload.unit_price is None: raise HTTPException(422, "请填写独立贷项单价，不能使用库存成本代替")
+    from app.services.carton_supplier_settlement import money
+    try:
+        amount = money(quantity * payload.unit_price)
+    except DecimalException as exc:
+        raise HTTPException(422, "贷项总金额超过月结凭证允许的位数或精度，请核实真实凭证") from exc
+    _statement_values(quantity=quantity, unit_price=payload.unit_price, amount=amount)
+    if totals["CASH"] + totals["OFFSET"] > amount:
+        raise HTTPException(409, "已确认现金或抵扣分配超过新贷项；不能覆盖已有资金事实，请核实原凭证")
+    return dict(unit_price=str(payload.unit_price), amount=str(amount), document_no=_document(payload.document_no),
+        credit_date=_date(payload.credit_date, "贷项凭证日期"), reason=_reason(payload.reason))
+
+
 def open_return(db, user, movement):
     """Called only for newly posted real returns, in the same stock transaction."""
     from app.services.carton_supplier_settlement import return_supplier
@@ -210,7 +201,67 @@ def open_return(db, user, movement):
     db.flush()
 
 
-def detail(db, user, factory, identifier, *, external=False):
+def _source_unit_price(db, movement, supplier):
+    """Suggest a commercial price only when the source paper's posted receipts agree."""
+    from app.models.carton_price_review import CartonPriceReview
+    from app.models.carton_procurement import CartonReceipt, CartonReceiptLine
+    from app.services.carton_receipt_pricing import declarations
+    from app.services.carton_replenishment_receipts import receipt_links
+
+    identity = [CartonInventoryMovement.order_line_id == movement.order_line_id,
+                CartonInventoryMovement.unit == movement.unit]
+    if not movement.order_line_id:
+        identity.extend(getattr(CartonInventoryMovement, key) == getattr(movement, key)
+                        for key in ("customer_code", "contract_no", "item_no", "packaging_type", "paper_quality", "specification"))
+    incoming = db.scalars(select(CartonInventoryMovement).where(
+        CartonInventoryMovement.factory_id == movement.factory_id, *identity,
+        CartonInventoryMovement.occurred_at <= movement.occurred_at, CartonInventoryMovement.quantity > 0,
+        CartonInventoryMovement.movement_type != "REVERSAL",
+        ~CartonInventoryMovement.id.in_(select(CartonInventoryMovement.reversal_of_movement_id).where(
+            CartonInventoryMovement.factory_id == movement.factory_id,
+            CartonInventoryMovement.reversal_of_movement_id.is_not(None))))).all()
+    if not incoming or any(row.source_type != "RECEIPT" for row in incoming):
+        return None
+    source_lines = {row.source_line_id: row for row in incoming}
+    papers = db.execute(select(CartonReceiptLine, CartonReceipt, CartonPriceReview)
+        .join(CartonReceipt, CartonReceipt.id == CartonReceiptLine.receipt_id)
+        .outerjoin(CartonPriceReview, and_(CartonPriceReview.factory_id == movement.factory_id,
+            CartonPriceReview.receipt_line_id == CartonReceiptLine.id))
+        .where(CartonReceiptLine.factory_id == movement.factory_id, CartonReceipt.factory_id == movement.factory_id,
+               CartonReceiptLine.id.in_(source_lines), CartonReceipt.supplier_id == supplier,
+               CartonReceipt.status == "POSTED", CartonReceiptLine.effective_quantity > 0)).all()
+    if len(papers) != len(incoming):
+        return None
+    currency = core.normalize_currency(movement.currency)
+    replacements = receipt_links(db, movement.factory_id)
+    prices = set()
+    for line, receipt, review in papers:
+        source = source_lines[line.id]
+        if source.source_id != receipt.id or core.normalize_currency(line.currency) != currency:
+            return None
+        if review and review.supplier_id != supplier:
+            return None
+        if replacements.get(line.id, {}).get("responsibility") == "SUPPLIER":
+            price = ZERO
+        else:
+            original = review.original_unit_price if review else None
+            originals = {value for value in (line.unit_price, original) if value is not None and value > 0}
+            free = line.unit_price == 0 and declarations(db, movement.factory_id, receipt.id).get(line.id) == "FREE"
+            if review and original == 0 and not free:
+                created = db.scalar(select(CartonAuditEvent.detail_json).where(
+                    CartonAuditEvent.factory_id == movement.factory_id, CartonAuditEvent.entity_id == review.id,
+                    CartonAuditEvent.event_type == "PRICE_REVIEW_CREATED"))
+                free = bool(created and json.loads(created).get("original_free_confirmed"))
+            if free:
+                originals.add(ZERO)
+            if len(originals) != 1:
+                return None
+            price = originals.pop()
+        prices.add(price)
+    return format(prices.pop().normalize(), "f") if len(prices) == 1 else None
+
+
+def detail(db, user, factory, identifier, *, external=False, include_source_price=True):
     movement, supplier, active = _source(db, factory, identifier)
     authorize(db, user, factory, movement, supplier, external=external)
     state = ledger(events(db, factory, identifier)); current = dates.state(db, movement)
@@ -219,8 +270,6 @@ def detail(db, user, factory, identifier, *, external=False):
     credit = approved_credit(state)
     proposed = next((row for row in reversed(state["credits"]) if row["status"] == "PROPOSED"), None)
     shown_credit = proposed or credit
-    supplier_ok, internal_ok = date_review(state, current)
-    required = not (supplier_ok and internal_ok)
     quantity = -movement.quantity
     supplier_row = db.get(CartonSupplier, supplier) if supplier else None
     supported = bool(supplier_row and supplier_row.supplier_code == "HEYUAN-DONGKANG")
@@ -237,19 +286,20 @@ def detail(db, user, factory, identifier, *, external=False):
             if state["enabled"] and supplier_permission(user, "carton_supplier:approve", factory):
                 if not credit and counts["RECEIVE"] + counts["DISPUTE"] < quantity:
                     actions += ["RECEIVE", "DISPUTE"]
-                if fully_received and supplier_ok: actions.append("PROPOSE_CREDIT")
-                if credit and supplier_ok and internal_ok and not proposed and refund_allocated < Decimal(credit["amount"]):
+                    if (_untouched_return(counts, active_credits)
+                            and _return_period_open(db, movement, supplier, current["return_date"])):
+                        actions.append(COMBINED)
+                if fully_received: actions.append("PROPOSE_CREDIT")
+                if credit and not proposed and refund_allocated < Decimal(credit["amount"]):
                     actions.append("DECLARE_REFUND")
-                if not supplier_ok: actions.append("RECONFIRM_DATE")
         elif _financial(user, factory):
             if not state["enabled"]: actions = ["ENROLL"]
             else:
-                if proposed and fully_received and supplier_ok and proposed["date_fingerprint"] == current["fingerprint"] and not pending_refunds:
+                if proposed and fully_received and not pending_refunds:
                     actions.append("CONFIRM_CREDIT")
-                if credit and supplier_ok and internal_ok and any(row["status"] == "PROPOSED"
+                if credit and any(row["status"] == "PROPOSED"
                         and row["credit_event_id"] == credit["confirmation_id"] for row in state["refunds"]):
                     actions.append("CONFIRM_REFUND")
-                if supplier_ok and not internal_ok and credit: actions.append("CONFIRM_DATE")
         can_void = state["enabled"] and (supplier_permission(user, "carton_supplier:approve", factory) if external else _financial(user, factory))
         if can_void:
             for category in ("receipts", "credits", "refunds"):
@@ -267,21 +317,24 @@ def detail(db, user, factory, identifier, *, external=False):
         elif supplier:
             actions.append("VERIFY_DATE")
     pending = bool(state["enabled"] and active and (counts["RECEIVE"] != quantity or counts["DISPUTE"] or not credit
-        or proposed or required or any(row["status"] == "PROPOSED" for row in state["refunds"])))
-    status = "LEGACY" if not state["enabled"] else "SOURCE_REVERSED" if not active else "RECONFIRM_REQUIRED" if required else (
+        or proposed or any(row["status"] == "PROPOSED" for row in state["refunds"])))
+    status = "LEGACY" if not state["enabled"] else "SOURCE_REVERSED" if not active else (
         "DISPUTED" if counts["DISPUTE"] else "RECEIVED" if counts["RECEIVE"] == quantity else "PARTIAL" if counts["RECEIVE"] else "PENDING")
     result = {key: getattr(movement, key) for key in ("document_no", "customer_name", "contract_no", "item_no", "packaging_type", "paper_quality", "specification", "unit")}
     result.update(movement_id=movement.id, factory_id=factory, quantity=str(quantity), currency=core.normalize_currency(movement.currency),
         return_date=current["return_date"] or current["posting_date"], posting_date=current["posting_date"], date_evidence=current,
         revision=state["revision"], source_fingerprint=source_fingerprint(movement, supplier, active, current),
         enabled=state["enabled"], legacy=not state["enabled"], source_active=active, pending=pending, receipt_status=status,
+        source_unit_price=_source_unit_price(db, movement, supplier) if include_source_price and active and supported else None,
         received_quantity=str(counts["RECEIVE"]), disputed_quantity=str(counts["DISPUTE"]),
         remaining_quantity=str(max(ZERO, quantity - counts["RECEIVE"] - counts["DISPUTE"])),
-        credit_status="RECONFIRM_REQUIRED" if required and credit else shown_credit["status"] if shown_credit else "NOT_PROPOSED",
+        credit_status=shown_credit["status"] if shown_credit else "NOT_PROPOSED",
         credit=shown_credit, cash_confirmed_amount=str(totals["CASH"]), offset_confirmed_amount=str(totals["OFFSET"]),
         deduction_amount=str(Decimal(credit["amount"]) - totals["CASH"]) if credit else None,
         receipts=state["receipts"], credits=state["credits"], refunds=state["refunds"], history=state["history"],
-        date_reconfirmation_required=required, supplier_date_confirmed=supplier_ok, internal_date_confirmed=internal_ok,
+        date_reconfirmation_required=False,
+        supplier_date_confirmed=bool(state["supplier_date"] and state["supplier_date"]["fingerprint"] == current["fingerprint"]),
+        internal_date_confirmed=bool(state["internal_date"] and state["internal_date"]["fingerprint"] == current["fingerprint"]),
         allowed_actions=sorted(actions), voidable_event_ids=voidable,
         void_confirmation_required_event_ids=[row["id"] for row in state["refunds"]
             if row["id"] in voidable and row["status"] == "CONFIRMED"], date_history=dates.history(db, movement))
@@ -297,7 +350,7 @@ def workspace(db, user, factory, *, external=False, status=None, keyword="", lim
         .order_by(CartonInventoryMovement.occurred_at.desc(), CartonInventoryMovement.id)))
     result = []
     for row in rows:
-        try: item = detail(db, user, factory, row.id, external=external)
+        try: item = detail(db, user, factory, row.id, external=external, include_source_price=False)
         except HTTPException as exc:
             if exc.status_code not in (403, 404): raise
             continue
@@ -335,45 +388,46 @@ def act(db, user, identifier, payload, *, external=False):
     if not current["return_date"]: raise HTTPException(409, "请先核实实际退货日期，再启用供应商回执")
     if not state["enabled"] and payload.action != "ENROLL": raise HTTPException(409, "历史退货尚未启用协同，请由内部明确接入；不会自动追溯新增待办")
     counts = quantities(state); credit = approved_credit(state); totals = amounts(state)
-    supplier_ok, internal_ok = date_review(state, current)
     quantity = -movement.quantity
     data = {"reason": payload.reason.strip(), "date_fingerprint": current["fingerprint"], "supplier_id": supplier}
     name = payload.action
+    receipt_data = None
     target = next((row for category in ("receipts", "credits", "refunds") for row in state[category] if row["id"] == payload.target_event_id), None)
-    if name in {"ENROLL", "RECEIVE", "DISPUTE", "PROPOSE_CREDIT", "CONFIRM_CREDIT", "RECONFIRM_DATE", "CONFIRM_DATE"}:
+    if name in {COMBINED, "ENROLL", "RECEIVE", "DISPUTE", "PROPOSE_CREDIT", "CONFIRM_CREDIT", "RECONFIRM_DATE", "CONFIRM_DATE"}:
         _period_open(db, movement, supplier)
     if name == "ENROLL":
         if state["enabled"]: raise HTTPException(409, "该退货已启用协同，无需重复启用")
         data["reason"] = _reason(payload.reason)
-    elif name in {"RECEIVE", "DISPUTE"}:
+    elif name in {COMBINED, "RECEIVE", "DISPUTE"}:
         if payload.quantity is None or payload.quantity > quantity - counts["RECEIVE"] - counts["DISPUTE"]:
             raise HTTPException(422, "回执数量超过尚未签收或提出异议的真实退货余量")
         if credit: raise HTTPException(409, "已有已确认贷项，修改签收须先处理对应贷项证据")
-        if name == "DISPUTE": data["reason"] = _reason(payload.reason)
+        if name == "DISPUTE": data["reason"] = _reason(payload.reason, required=True)
         data.update(quantity=str(payload.quantity), receipt_date=_date(payload.receipt_date, "供应商回执日期"), document_no=_document(payload.document_no))
+        if name == COMBINED:
+            active_credits = any(row["status"] in {"PROPOSED", "CONFIRMED"} for row in state["credits"])
+            if not _untouched_return(counts, active_credits):
+                raise HTTPException(409, "签收、异议、贷项或日期已有变动，请刷新后逐项办理")
+            if payload.quantity != quantity:
+                raise HTTPException(422, "合并办理须全额签收；部分到货请单独登记签收或异议")
+            receipt_data = data
+            data = {"supplier_id": supplier, "date_fingerprint": current["fingerprint"],
+                    **_credit_values(payload, quantity, totals)}
+            for period in {receipt_data["receipt_date"][:7], data["credit_date"][:7]} - {current["return_date"][:7]}:
+                _period_open(db, movement, supplier, period)
     elif name == "PROPOSE_CREDIT":
-        if counts["RECEIVE"] != quantity or counts["DISPUTE"] or not supplier_ok:
-            raise HTTPException(409, "尚有未签收、异议或日期版本待确认，不能核定整笔退货贷项")
-        if payload.unit_price is None: raise HTTPException(422, "请填写独立贷项单价，不能使用库存成本代替")
-        from app.services.carton_supplier_settlement import money
-        try:
-            amount = money(quantity * payload.unit_price)
-        except DecimalException as exc:
-            raise HTTPException(422, "贷项总金额超过月结凭证允许的位数或精度，请核实真实凭证") from exc
-        _statement_values(quantity=quantity, unit_price=payload.unit_price, amount=amount)
-        if totals["CASH"] + totals["OFFSET"] > amount:
-            raise HTTPException(409, "已确认现金或抵扣分配超过新贷项；不能覆盖已有资金事实，请核实原凭证")
-        data.update(unit_price=str(payload.unit_price), amount=str(amount), document_no=_document(payload.document_no),
-            credit_date=_date(payload.credit_date, "贷项凭证日期"), reason=_reason(payload.reason))
+        if counts["RECEIVE"] != quantity or counts["DISPUTE"]:
+            raise HTTPException(409, "尚有未签收或异议数量，不能核定整笔退货贷项")
+        data.update(_credit_values(payload, quantity, totals))
     elif name == "CONFIRM_CREDIT":
         if not target or target not in state["credits"] or target["status"] != "PROPOSED": raise HTTPException(409, "贷项提议已变化")
-        if counts["RECEIVE"] != quantity or counts["DISPUTE"] or not supplier_ok or target["date_fingerprint"] != current["fingerprint"]:
-            raise HTTPException(409, "贷项所依据的签收或日期版本已变化，请供应商重新提议贷项")
+        if counts["RECEIVE"] != quantity or counts["DISPUTE"]:
+            raise HTTPException(409, "贷项所依据的签收数量已变化，请核对签收凭证")
         if any(row["status"] == "PROPOSED" for row in state["refunds"]): raise HTTPException(409, "仍有退款声明待核对，请先处理再更正贷项")
         if totals["CASH"] + totals["OFFSET"] > Decimal(target["amount"]): raise HTTPException(409, "新贷项不足以覆盖已有现金及抵扣分配")
         data.update(target_event_id=target["id"], reason=_reason(payload.reason))
     elif name == "DECLARE_REFUND":
-        if not credit or not supplier_ok or not internal_ok: raise HTTPException(409, "须先确认当前日期版本的退货贷项，再登记退款或抵扣回执")
+        if not credit: raise HTTPException(409, "须先确认退货贷项，再登记退款或抵扣回执")
         if any(row["status"] == "PROPOSED" for row in state["credits"]): raise HTTPException(409, "贷项更正尚未完成")
         allocated = sum((Decimal(row["amount"]) for row in state["refunds"] if row["status"] in {"PROPOSED", "CONFIRMED"}), ZERO)
         if payload.amount is None or not payload.kind or payload.amount > Decimal(credit["amount"]) - allocated:
@@ -392,7 +446,7 @@ def act(db, user, identifier, payload, *, external=False):
             credit_event_id=credit["confirmation_id"], currency=core.normalize_currency(movement.currency))
     elif name == "CONFIRM_REFUND":
         if not target or target not in state["refunds"] or target["status"] != "PROPOSED": raise HTTPException(409, "退款回执已变化")
-        if not credit or target["credit_event_id"] != credit["confirmation_id"] or not supplier_ok or not internal_ok:
+        if not credit or target["credit_event_id"] != credit["confirmation_id"]:
             raise HTTPException(409, "退款所依据的贷项或日期版本已变化，请先完成重核")
         reference = _document(payload.confirmation_reference)
         if target["kind"] == "CASH":
@@ -415,15 +469,19 @@ def act(db, user, identifier, payload, *, external=False):
             if target["kind"] == "CASH": _period_open(db, movement, supplier, target["refund_date"])
             if target["status"] == "CONFIRMED": data["confirmation_reference"] = _document(payload.confirmation_reference)
         else: _period_open(db, movement, supplier)
-        data.update(target_event_id=target["id"], reason=_reason(payload.reason))
-    elif name == "RECONFIRM_DATE":
-        if supplier_ok: raise HTTPException(409, "当前退货日期版本无需重复签收确认")
-        data["reason"] = _reason(payload.reason)
-    elif name == "CONFIRM_DATE":
-        if not supplier_ok or internal_ok or not credit: raise HTTPException(409, "请先由供应商重确认新日期版本，再核对已有贷项")
-        data.update(credit_event_id=credit["confirmation_id"], reason=_reason(payload.reason))
+        data.update(target_event_id=target["id"], reason=_reason(payload.reason, required=True))
+    elif name in {"RECONFIRM_DATE", "CONFIRM_DATE"}:
+        raise HTTPException(409, "主管核实的实际退货日期已直接生效，无需重复确认")
+    revision = state["revision"] + 1
+    if receipt_data is not None:
+        core._audit(db, user, payload.factory_id, EVENT, ENTITY, identifier,
+            {"action": "RECEIVE", "revision": revision, "request_id": payload.request_id,
+             "fingerprint": fingerprint, "data": receipt_data})
+        db.flush()
+        revision += 1
+        name = "PROPOSE_CREDIT"
     event = core._audit(db, user, payload.factory_id, EVENT, ENTITY, identifier,
-        {"action": name, "revision": state["revision"] + 1, "request_id": payload.request_id,
+        {"action": name, "revision": revision, "request_id": payload.request_id,
          "fingerprint": fingerprint, "data": data})
     event.id = request_id
     db.flush()
@@ -455,7 +513,6 @@ def financial_sources(db, factory, supplier, period, currency, rows, issues):
         if core.normalize_currency(movement.currency) != currency: continue
         current = dates.state(db, movement)
         counts, credit = quantities(state), approved_credit(state)
-        supplier_ok, internal_ok = date_review(state, current)
         proposed = next((row for row in reversed(state["credits"]) if row["status"] == "PROPOSED"), None)
         row = by_key.get("RETURN:" + identifier)
         if row:
@@ -474,11 +531,6 @@ def financial_sources(db, factory, supplier, period, currency, rows, issues):
             if counts["RECEIVE"] != -movement.quantity or counts["DISPUTE"]:
                 row["issues"].append("退货尚有未签收或异议数量，不能核定整笔贷项")
             if not credit or proposed: row["issues"].append("退货独立贷项尚未由内部核定或有待核对更正")
-            if not supplier_ok or not internal_ok: row["issues"].append("退货日期新版本待供应商和内部重新确认，原签收及资金事实保留")
-        if active and (not supplier_ok or not internal_ok):
-            history = dates.history(db, movement)
-            if period in _date_pending_periods(state, current, history):
-                issues.append(f"退货 {movement.document_no} 日期版本待双方重新确认；不能沿用旧日期审批")
         for refund in state["refunds"]:
             if refund["kind"] != "CASH" or refund["status"] != "CONFIRMED" or refund["refund_date"][:7] != period: continue
             warning = [] if active and actual_supplier == supplier else ["原退货已冲销或归属异常；真实现金回款仍保留，须凭证重核"]

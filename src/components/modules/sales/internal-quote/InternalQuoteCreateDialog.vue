@@ -112,9 +112,24 @@ const form = reactive<QuoteCreateForm>({
   quoteType: 'single',
   products: [{ productName: '', quantity: 10000, regionCode: '', imageFile: null, documentFiles: [] }],
 })
-const selectedDepartmentDefinitions = computed(() => internalQuoteSectionDefinitions.filter((item) => (
-  normalizeParticipation(form.participatingSections).includes(item.code)
-)))
+const perProductParticipation = computed(() => props.mode === 'create' && form.quoteType === 'series')
+const departmentProductIndex = ref(0)
+function sectionsForProduct(index: number) {
+  return (perProductParticipation.value && form.products[index]?.participatingSections) || form.participatingSections
+}
+const editingSections = computed({
+  get: () => sectionsForProduct(departmentProductIndex.value),
+  set: (sections: InternalQuoteSectionCode[]) => {
+    if (perProductParticipation.value && departmentProductIndex.value > 0) {
+      form.products[departmentProductIndex.value]!.participatingSections = normalizeParticipation(sections)
+    } else {
+      form.participatingSections = normalizeParticipation(sections)
+    }
+  },
+})
+function documentDepartments(index: number) {
+  return internalQuoteSectionDefinitions.filter(section => sectionsForProduct(index).includes(section.code))
+}
 
 const title = computed(() => props.mode === 'clone' ? '复制内部报价' : '新建内部报价')
 const customerOptions = computed(() => Array.from(new Set([
@@ -150,6 +165,7 @@ watch(() => [props.open, props.mode, props.sourceQuote?.id, props.businessOwners
   closeDocumentPreview()
   historyTarget.value = null
   if (!open) return
+  departmentProductIndex.value = 0
   errorMessage.value = ''
   if (props.mode === 'clone' && props.sourceQuote) {
     const selectedOwner = props.businessOwners.find((item) => item.id === props.sourceQuote?.businessOwnerId)
@@ -251,13 +267,16 @@ function submit() {
       product.pricingComponents = componentNames
     }
   }
-  const participating = new Set(normalizeParticipation(form.participatingSections))
-  if (form.products.some((product) => (product.documentFiles ?? []).some((document) => !participating.has(document.department)))) {
-    errorMessage.value = '产品资料必须分配给本次参与报价的部门。'
-    return
+  for (const [index, product] of form.products.entries()) {
+    const invalid = product.documentFiles?.find(doc => !sectionsForProduct(index).includes(doc.department))
+    if (invalid) {
+      errorMessage.value = `请为第 ${index + 1} 款的「${invalid.file.name}」重新选择参与部门。`
+      return
+    }
   }
-  const normalizedProducts = form.products.map((product) => ({
+  const normalizedProducts = form.products.map((product, index) => ({
     ...product,
+    participatingSections: perProductParticipation.value ? normalizeParticipation(sectionsForProduct(index)) : undefined,
     productName: product.productName.trim(),
     quantity: Number(product.quantity),
     imageFile: isJustPlay.value ? null : product.imageFile,
@@ -282,6 +301,7 @@ function selectBusinessOwner() {
 }
 
 function changeQuoteType() {
+  departmentProductIndex.value = 0
   const first = form.products[0] ?? { productName: '', quantity: 10000, regionCode: '' as const, imageFile: null, documentFiles: [] }
   if (form.quoteType === 'single') {
     form.products = [{ ...first, regionCode: '' }]
@@ -308,7 +328,13 @@ function addProduct() {
 
 function removeProduct(index: number) {
   if (form.products.length <= 1 || form.quoteType !== 'series' || form.products[index]?.cloneSourceQuoteId) return
+  if (perProductParticipation.value && index === 0) {
+    form.participatingSections = [...sectionsForProduct(1)]
+    form.products[1]!.participatingSections = undefined
+  }
   form.products.splice(index, 1)
+  if (departmentProductIndex.value > index) departmentProductIndex.value--
+  else if (departmentProductIndex.value === index) departmentProductIndex.value = Math.min(index, form.products.length - 1)
 }
 
 function addPricingComponent(productIndex: number) {
@@ -348,12 +374,14 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
   const target = historyTarget.value
   if (!target) return
   errorMessage.value = ''
+  let firstAffectedIndex = target.productIndex ?? 0
   if (target.kind === 'product') {
     const emptyFirst = form.products.length === 1 && !form.products[0]?.productName.trim()
       && !form.products[0]?.historySource && !form.products[0]?.componentSources?.some(Boolean)
       && !form.products[0]?.imageFile && !form.products[0]?.documentFiles?.length
       && !form.products[0]?.componentImageFiles?.some(Boolean)
     const newCount = target.productIndex !== undefined ? form.products.length : form.products.length - Number(emptyFirst) + items.length
+    firstAffectedIndex = target.productIndex ?? (emptyFirst ? 0 : form.products.length)
     if (newCount > 20) { errorMessage.value = '一批报价最多 20 款，请减少选择。'; historyTarget.value = null; return }
     if (items.some(({ product }) => isJustPlay.value && !product.components.length)) {
       errorMessage.value = '所选历史 JustPlay 产品尚未建立分项，请先完善原产品分项。'; historyTarget.value = null; return
@@ -364,7 +392,10 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
       pricingComponents: isJustPlay.value ? product.components.map(c => c.name) : undefined,
       componentSources: isJustPlay.value ? product.components.map(c => historySelection(product, c.id)) : undefined,
     }))
-    if (target.productIndex !== undefined) form.products.splice(target.productIndex, 1, added[0]!)
+    if (target.productIndex !== undefined) {
+      added[0]!.participatingSections = form.products[target.productIndex]!.participatingSections
+      form.products.splice(target.productIndex, 1, added[0]!)
+    }
     else { if (emptyFirst) form.products.splice(0, 1); form.products.push(...added) }
     if (form.quoteType === 'single' && form.products.length > 1) form.quoteType = 'series'
   } else {
@@ -387,10 +418,13 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
       product.componentImageFiles[index] = null
     }
   }
-  form.participatingSections = normalizeParticipation([...form.participatingSections, ...items.flatMap(item => (
-    item.componentId ? item.product.component_sections?.[item.componentId] ?? item.product.participating_sections
-      : item.product.participating_sections
-  ))])
+  if (!perProductParticipation.value || firstAffectedIndex === 0) {
+    const baselineItems = perProductParticipation.value && target.kind === 'product' ? items.slice(0, 1) : items
+    form.participatingSections = normalizeParticipation([...form.participatingSections, ...baselineItems.flatMap(item => (
+      item.componentId ? item.product.component_sections?.[item.componentId] ?? item.product.participating_sections
+        : item.product.participating_sections
+    ))])
+  }
   historyTarget.value = null
 }
 
@@ -420,7 +454,7 @@ function selectProductDocuments(index: number, event: Event) {
   const existing = product.documentFiles ?? (product.documentFiles = [])
   for (const file of Array.from(input.files ?? [])) {
     if (existing.some((item) => item.file.name === file.name && item.file.size === file.size)) continue
-    existing.push({ file, department: 'engineering' })
+    existing.push({ file, department: sectionsForProduct(index).includes('engineering') ? 'engineering' : 'sales' })
   }
   input.value = ''
 }
@@ -573,7 +607,8 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                       <div v-for="(document, documentIndex) in product.documentFiles" :key="`${document.file.name}-${document.file.size}`">
                         <button type="button" class="quote-document-name" :title="`预览 ${document.file.name}`" @click="openDocumentPreview(document.file)"><Eye />{{ document.file.name }}</button>
                         <select v-model="document.department" :aria-label="`${document.file.name} 分配部门`">
-                          <option v-for="section in selectedDepartmentDefinitions" :key="section.code" :value="section.code">{{ section.label }}</option>
+                          <option v-if="!sectionsForProduct(index).includes(document.department)" :value="document.department" disabled>原部门已取消，请重新选择</option>
+                          <option v-for="section in documentDepartments(index)" :key="section.code" :value="section.code">{{ section.label }}</option>
                         </select>
                         <button type="button" class="quote-document-remove" :aria-label="`移除 ${document.file.name}`" @click="removeProductDocument(index, documentIndex)"><Trash2 /></button>
                       </div>
@@ -630,6 +665,16 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                 <strong>参与部门</strong>
                 <span>业务部、装配部固定参与</span>
               </div>
+              <div v-if="perProductParticipation" class="quote-department-product">
+                <label>选择产品
+                  <select v-model.number="departmentProductIndex">
+                    <option v-for="(product, index) in form.products" :key="index" :value="index">第 {{ index + 1 }} 款{{ product.productName ? ' · ' + product.productName : '' }}</option>
+                  </select>
+                </label>
+                <span v-if="departmentProductIndex === 0">其余款默认跟随本款</span>
+                <span v-else-if="form.products[departmentProductIndex]?.participatingSections">本款已单独设置</span>
+                <span v-else>跟随第 1 款，勾选后单独设置</span>
+              </div>
               <div class="quote-segment-pills mandatory">
                 <span v-for="segment in mandatorySectionDefinitions" :key="segment.code">
                   <CheckCircle2 aria-hidden="true" />{{ segment.label }} · 固定
@@ -639,17 +684,18 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                 <label
                   v-for="segment in optionalSectionDefinitions"
                   :key="segment.code"
-                  :class="{ active: form.participatingSections.includes(segment.code) }"
+                  :class="{ active: editingSections.includes(segment.code) }"
                 >
-                  <input v-model="form.participatingSections" type="checkbox" :value="segment.code">
+                  <input v-model="editingSections" type="checkbox" :value="segment.code">
                   <CheckCircle2 aria-hidden="true" />
                   <span>
                     <strong>{{ segment.label }}</strong>
-                    <small>{{ form.participatingSections.includes(segment.code) ? '已选择参与' : '本次不参与' }}</small>
+                    <small>{{ editingSections.includes(segment.code) ? '已选择参与' : '本次不参与' }}</small>
                   </span>
                 </label>
               </div>
               <p class="quote-participation-note">未选择的部门不会收到填写任务，也不计入协作进度和最终放行；创建后仍可在协作页添加回来。</p>
+              <p v-if="perProductParticipation && form.products.some(p => p.historySource || p.componentSources?.some(Boolean))" class="quote-participation-note">引用历史资料的款只带入本款参与部门的报价明细。</p>
               <p class="quote-participation-note">工程部默认参与，可按产品需要取消；例如搪胶产品不需要工程报价时，取消后无需工程资料即可输出。</p>
               <p><Snowflake aria-hidden="true" />创建后冻结汇率、材料价与机型价参考快照；同步新参考表会产生新 revision。</p>
             </section>
@@ -681,6 +727,10 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
 </template>
 
 <style scoped>
+.quote-department-product{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;font-size:12px;color:#475569}
+.quote-department-product label{display:flex;align-items:center;gap:8px;max-width:100%;font-weight:600}
+.quote-department-product select{min-width:0;max-width:min(38ch,60vw);border:1px solid #cbd5e1;border-radius:8px;background:white;padding:7px;color:#0f172a}
+.quote-optional-segments label:focus-within{outline:2px solid #0f766e;outline-offset:2px}
 .quote-history-source{grid-column:2/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#475569}.quote-history-source button{border:1px solid #99f6e4;border-radius:7px;background:#f0fdfa;padding:7px;color:#0f766e}.quote-component-source{width:100%;font-size:11px;color:#64748b;overflow-wrap:anywhere}.quote-history-notice{background:#fffbeb;border:1px solid #fde68a;padding:10px!important;color:#92400e!important;border-radius:8px}
 .quote-dialog-backdrop{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:24px;background:rgb(15 23 42/.5);backdrop-filter:blur(5px)}
 .quote-dialog{width:min(980px,100%);max-height:min(920px,calc(100vh - 48px));overflow:auto;border:1px solid #d8e2e7;border-radius:18px;background:#fff;box-shadow:0 30px 80px rgb(15 23 42/.24)}

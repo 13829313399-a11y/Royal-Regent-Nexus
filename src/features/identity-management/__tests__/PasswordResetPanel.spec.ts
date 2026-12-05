@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import PasswordResetPanel from '../workspace/PasswordResetPanel.vue'
-const api = vi.hoisted(() => ({ passwordReset: vi.fn(), approvePasswordResetRequest: vi.fn(), rejectPasswordResetRequest: vi.fn(), reissuePasswordResetRequest: vi.fn(), auth: { currentUser: { id: 'admin', identity: { employment_epoch: 1 } }, authorizationVersion: 1 } }))
+const api = vi.hoisted(() => ({ passwordReset: vi.fn(), searchPasswordResetCandidates: vi.fn(), approvePasswordResetRequest: vi.fn(), rejectPasswordResetRequest: vi.fn(), reissuePasswordResetRequest: vi.fn(), auth: { currentUser: { id: 'admin', identity: { employment_epoch: 1 } }, authorizationVersion: 1 } }))
 vi.mock('@/api/iamWorkspace', () => ({ iamWorkspaceApi: api }))
 vi.mock('@/api/system', () => ({ systemApi: api }))
 vi.mock('@/stores/auth', async () => { const { reactive } = await import('vue'); const auth = reactive(api.auth); return { useAuthStore: () => ({ get currentUser() { return auth.currentUser }, get authorizationVersion() { return auth.authorizationVersion }, can: () => true }) } })
@@ -48,6 +48,34 @@ it('has no review buttons when server write capabilities are disabled', async ()
   expect(wrapper.find('textarea').exists()).toBe(false)
   expect(wrapper.text()).not.toContain('核验并开放找回窗口')
   expect(api.approvePasswordResetRequest).not.toHaveBeenCalled()
+})
+
+it('requires explicit correction, identity verification and notes when switching a previously matched person', async () => {
+  const wrong = { ...request.matched_user, id: 'wrong', factory_id: 'huaxing', department: 'engineering' }
+  const actual = { ...wrong, id: 'right', username: 'correct', factory_id: 'huadeng' }
+  api.passwordReset.mockResolvedValue({ ...request, can_select_target: true, matched_user: wrong })
+  api.searchPasswordResetCandidates.mockResolvedValue([actual])
+  api.approvePasswordResetRequest.mockResolvedValue({ request: { ...request, matched_user: actual, status: 'approved', issue_count: 1 } })
+  const { wrapper } = await setup()
+  await button(wrapper, '更正匹配账号').trigger('click')
+  const approve = () => button(wrapper, '关联此账号并批准')
+  expect(approve().attributes('disabled')).toBeDefined()
+  await wrapper.get('input[type=search]').setValue('correct')
+  await button(wrapper, '查找人员').trigger('click'); await flushPromises()
+  expect(api.searchPasswordResetCandidates).toHaveBeenCalledWith('reset', 'correct')
+  await wrapper.get('input[type=radio]').setValue()
+  expect(wrapper.text()).toContain('原匹配账号：找回测试人 · qa')
+  await wrapper.get('input[type=checkbox]:not(.reset-target input)').setValue(true)
+  await wrapper.get('textarea').setValue('已当面比对本人和申请编号')
+  expect(approve().attributes('disabled')).toBeDefined()
+  await wrapper.get('.reset-target input[type=checkbox]').setValue(true)
+  await approve().trigger('click'); await flushPromises()
+  expect(api.approvePasswordResetRequest).toHaveBeenCalledWith('reset', {
+    review_comment: '已当面比对本人和申请编号', identity_verified: true, expected_issue_count: 0,
+    target_user_id: 'right', confirm_target_change: true,
+  })
+  expect(wrapper.text()).toContain('关联账号correct')
+  expect(wrapper.find('input[type=search]').exists()).toBe(false)
 })
 
 it('retries the original verified intent and issue counter after a lost request', async () => {

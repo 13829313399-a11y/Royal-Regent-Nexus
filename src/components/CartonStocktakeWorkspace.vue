@@ -9,7 +9,7 @@ import { cartonStocktakeApi, type StocktakeDetail, type StocktakeHeader, type St
 import { useAuthStore } from '@/stores/auth'
 import { getApiErrorMessage } from '@/lib/http'
 
-const props = defineProps<{ factoryId: string; initialPositionKeys?: string[]; initialDocumentId?: string; search?: string }>()
+const props = defineProps<{ factoryId: string; readOnly?: boolean; initialPositionKeys?: string[]; initialDocumentId?: string; search?: string }>()
 const emit = defineEmits<{ close: []; posted: []; 'update:search': [value: string] }>()
 const auth = useAuthStore()
 const balances = ref<CartonInventoryBalanceResponse[]>([])
@@ -31,6 +31,8 @@ const navigationBlockMessage = computed(() => pendingWrite.value
     : dirty.value ? '库存盘点单有未保存的实盘数量或差异原因，请先“保存草稿”，或点“返回库存台账”确认放弃填写。' : '')
 const navigationBlocked = computed(() => Boolean(navigationBlockMessage.value))
 defineExpose({ navigationBlocked, navigationBlockMessage })
+import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
+const stocktakeDiffPresets = CARTON_REASON_PRESETS.stocktakeDiff
 const counts = ref<Record<string, { actual: string; reason: string }>>({})
 const reviewReason = ref(''), offset = ref(0)
 const cancelReason = ref('取消本次盘点')
@@ -50,13 +52,12 @@ async function savePolicy() {
 let active = true
 const statusNames = { DRAFT: '待盘点', SUBMITTED: '待确认入账', POSTED: '已入账', CANCELLED: '已取消' }
 const actionNames: Record<string, string> = { STOCKTAKE_CREATED: '生成盘点单', STOCKTAKE_SAVE: '保存草稿', STOCKTAKE_CONFIRM: '确认提交并入账', STOCKTAKE_SUBMIT: '提交主管确认', STOCKTAKE_APPROVE: '复核入账', STOCKTAKE_RETURN: '退回重盘', STOCKTAKE_CANCEL: '取消盘点' }
-const canWrite = computed(() => ['carton', 'pmc-warehouse'].some(dept => auth.can('carton_procurement:inventory_write', props.factoryId, dept)))
+const canWrite = computed(() => !props.readOnly && ['carton', 'pmc-warehouse'].some(dept => auth.can('carton_procurement:inventory_write', props.factoryId, dept)))
 const supervisor = computed(() => canWrite.value && ['carton', 'pmc-warehouse'].some(dept => auth.can('carton_procurement:order_adjust', props.factoryId, dept)))
 const own = computed(() => doc.value?.created_by === auth.currentUser?.id)
-const participant = computed(() => own.value || doc.value?.submitted_by === auth.currentUser?.id)
 const requiresSupervisor = computed(() => !!doc.value?.review_assessment?.requires_supervisor)
 const editable = computed(() => doc.value?.status === 'DRAFT' && own.value && canWrite.value && !doc.value?.reconciliation_error)
-const canApprove = computed(() => canWrite.value && !doc.value?.reconciliation_error && (!requiresSupervisor.value || (supervisor.value && !participant.value)))
+const canApprove = computed(() => canWrite.value && !doc.value?.reconciliation_error && (!requiresSupervisor.value || supervisor.value))
 const customers = computed(() => [...new Map(balances.value.map(row => [row.customer_code, row.customer_name])).entries()])
 const locations = computed(() => [...new Set(balances.value.map(row => row.latest_location))].sort())
 const filtered = computed(() => balances.value.filter(row => (!paper.value || row.packaging_type === paper.value) && (!unit.value || row.unit === unit.value) && (!customer.value || row.customer_code === customer.value) && (!location.value || (row.latest_location || '__empty') === location.value) && [row.customer_name, row.contract_no, row.item_no, row.packaging_type, row.paper_quality, row.specification].join(' ').toLowerCase().includes(inventoryQuery.value.trim().toLowerCase())))
@@ -196,31 +197,38 @@ onBeforeUnmount(() => { active = false; window.removeEventListener('beforeunload
       </details>
     </div>
     <template v-if="!doc && !openingSelection">
-      <CartonFilterBar label="盘点库存筛选" >
-<label>客户 <select v-model="customer" aria-label="盘点客户"><option value="">全部客户</option><option v-for="[code, name] in customers" :key="code" :value="code">{{ name }}</option></select></label>
-<label>仓位 <select v-model="location" aria-label="盘点仓位"><option value="">全部仓位</option><option v-for="place in locations" :key="place" :value="place || '__empty'">{{ place || '未设置仓位' }}</option></select></label>
-<label>纸品 <select v-model="paper" aria-label="盘点纸品类型"><option value="">全部纸品</option><option v-for="name in papers" :key="name">{{ name }}</option></select></label>
-<label>单位 <select v-model="unit" aria-label="盘点库存单位"><option value="">全部单位</option><option v-for="name in units" :key="name">{{ name }}</option></select></label>
-<label v-if="props.search === undefined">关键字<input v-if="props.search === undefined" v-model="inventoryQuery" aria-label="盘点库存搜索" placeholder="合同 / 货号 / 纸品" class="h-9 rounded border px-3"></label>
-
-<template #actions><button type="button" class="secondary" @click="customer = ''; location = ''; inventoryQuery = ''; paper = ''; unit = ''">清空筛选</button>
-<button class="primary" :disabled="busy || !serviceReady || !canWrite || !chosen.length || chosen.length > 500" @click="create">生成盘点单</button></template>
-<template #footer><span class="ml-auto text-xs text-slate-500">已选 {{ chosen.length }} 条 / 最多 500 条</span></template>
-</CartonFilterBar>
+      <CartonFilterBar label="盘点库存筛选" :active-more="[unit]">
+        <label>客户 <select v-model="customer" aria-label="盘点客户"><option value="">全部客户</option><option v-for="[code, name] in customers" :key="code" :value="code">{{ name }}</option></select></label>
+        <label>仓位 <select v-model="location" aria-label="盘点仓位"><option value="">全部仓位</option><option v-for="place in locations" :key="place" :value="place || '__empty'">{{ place || '未设置仓位' }}</option></select></label>
+        <label>纸品 <select v-model="paper" aria-label="盘点纸品类型"><option value="">全部纸品</option><option v-for="name in papers" :key="name">{{ name }}</option></select></label>
+        <label v-if="props.search === undefined">关键字<input v-if="props.search === undefined" v-model="inventoryQuery" aria-label="盘点库存搜索" placeholder="合同 / 货号 / 纸品" class="h-9 rounded border px-3"></label>
+        <template #more>
+          <label>单位 <select v-model="unit" aria-label="盘点库存单位"><option value="">全部单位</option><option v-for="name in units" :key="name">{{ name }}</option></select></label>
+        </template>
+        <template #actions>
+          <button type="button" @click="customer = ''; location = ''; inventoryQuery = ''; paper = ''; unit = ''">清空筛选</button>
+        </template>
+        <template #toolbar>
+          <button class="carton-button-primary" :disabled="busy || !serviceReady || !canWrite || !chosen.length || chosen.length > 500" @click="create">生成盘点单</button>
+        </template>
+        <template #footer><span class="ml-auto text-xs text-slate-500">已选 {{ chosen.length }} 条 / 最多 500 条</span></template>
+      </CartonFilterBar>
       <CartonSelectionSummary :rows="balances.filter(row => chosen.includes(row.position_key || row.latest_movement_id)).map(row => ({ id: row.position_key || row.latest_movement_id, label: `${row.customer_name} · ${row.contract_no} · ${row.item_no} · ${row.latest_location}` }))" :visible-ids="filtered.map(row => row.position_key || row.latest_movement_id)" @clear="chosen = []" @remove="chosen = chosen.filter(id => id !== $event)" />
       <div class="max-h-80 overflow-auto rounded-lg border border-slate-200 carton-table-wrap"><table class="min-w-[900px] carton-table-fit"><colgroup><col style="width:44px"><col style="width:8%"><col style="width:22%"><col style="width:18%"><col><col style="width:13%"><col style="width:110px"></colgroup><thead><tr><th><input type="checkbox" aria-label="全选盘点筛选结果" :checked="selectedVisible" :indeterminate="!selectedVisible && filtered.some(row => chosen.includes(row.position_key || row.latest_movement_id))" @change="selectVisible(($event.target as HTMLInputElement).checked)"></th><th>客户</th><th>合同号</th><th>货号</th><th>纸品 / 纸质 / 规格</th><th>仓位</th><th class="text-right">账面数量</th></tr></thead><tbody>
         <tr v-for="row in filtered" :key="(row.position_key || row.latest_movement_id)"><td data-label="选择"><input v-model="chosen" type="checkbox" :value="(row.position_key || row.latest_movement_id)" :aria-label="`盘点 ${row.contract_no} ${row.item_no} ${row.packaging_type}`"></td><td data-label="客户">{{ row.customer_name }}</td><td data-label="合同号">{{ row.contract_no }}</td><td data-label="货号">{{ row.item_no }}</td><td data-label="纸品 / 纸质 / 规格">{{ row.packaging_type }} · {{ row.paper_quality }} · {{ row.specification }}</td><td data-label="仓位">{{ row.latest_location || '未设置' }}</td><td data-label="账面数量" class="text-right font-semibold">{{ Number(row.balance).toLocaleString() }} {{ row.unit }}</td></tr>
         <tr v-if="!filtered.length"><td colspan="7" class="text-center text-slate-400">没有符合条件的库存</td></tr>
       </tbody></table></div>
-      <div class="border-t pt-4"><div class="mb-2 flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-3"><h3 class="font-bold">盘点记录</h3><button type="button" class="secondary" :disabled="busy" @click="documentStatus = 'SUBMITTED'; offset = 0; load()">待确认入账</button></div></div><CartonFilterBar label="盘点记录筛选"><label class="block text-xs">状态 <select v-model="documentStatus" :disabled="busy" aria-label="盘点记录状态" @change="offset = 0; load()"><option value="">全部状态</option><option v-for="(label, value) in statusNames" :key="value" :value="value">{{ label }}</option></select></label>
-<label>盘点创建日期从<input v-model="documentFrom" :disabled="busy" aria-label="盘点创建起始日期" type="date" class="ml-2" @change="offset = 0; load()"></label>
-<label>至<input v-model="documentTo" :disabled="busy" aria-label="盘点创建结束日期" type="date" class="ml-2" @change="offset = 0; load()"></label>
-<label >排序<select v-model="documentSort" :disabled="busy" aria-label="盘点记录排序" @change="offset = 0; load()"><option value="DESC">最近创建优先</option><option value="ASC">最早创建优先</option></select></label>
-
-<template #actions><button type="button" :disabled="busy" class="secondary" @click="documentStatus = ''; documentFrom = ''; documentTo = ''; offset = 0; load()">清除记录筛选</button>
-<button type="button" :disabled="busy" class="secondary" @click="documentSort = 'DESC'; offset = 0; load()">恢复默认排序</button></template>
-
-</CartonFilterBar><p class="my-2 text-xs text-slate-500">同一库存同时只能有一张进行中的盘点单，可打开草稿继续填写。</p>
+      <div class="border-t pt-4"><div class="mb-2 flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-3"><h3 class="font-bold">盘点记录</h3><button type="button" class="secondary" :disabled="busy" @click="documentStatus = 'SUBMITTED'; offset = 0; load()">待确认入账</button></div></div><CartonFilterBar label="盘点记录筛选" :active-more="[documentSort !== 'DESC']">
+        <label class="block text-xs">状态 <select v-model="documentStatus" :disabled="busy" aria-label="盘点记录状态" @change="offset = 0; load()"><option value="">全部状态</option><option v-for="(label, value) in statusNames" :key="value" :value="value">{{ label }}</option></select></label>
+        <label>盘点创建日期从<input v-model="documentFrom" :disabled="busy" aria-label="盘点创建起始日期" type="date" class="ml-2" @change="offset = 0; load()"></label>
+        <label>至<input v-model="documentTo" :disabled="busy" aria-label="盘点创建结束日期" type="date" class="ml-2" @change="offset = 0; load()"></label>
+        <template #more>
+          <label >排序<select v-model="documentSort" :disabled="busy" aria-label="盘点记录排序" @change="offset = 0; load()"><option value="DESC">最近创建优先</option><option value="ASC">最早创建优先</option></select></label>
+        </template>
+        <template #actions>
+          <button type="button" :disabled="busy" @click="documentSort = 'DESC'; documentStatus = ''; documentFrom = ''; documentTo = ''; offset = 0; load()">清空筛选</button>
+        </template>
+      </CartonFilterBar><p class="my-2 text-xs text-slate-500">同一库存同时只能有一张进行中的盘点单，可打开草稿继续填写。</p>
         <div class="overflow-auto rounded-lg border border-slate-200 carton-table-wrap"><table class="stocktake-records min-w-[850px] carton-table-fit"><colgroup><col><col style="width:180px"><col style="width:100px"><col style="width:180px"><col style="width:120px"></colgroup><thead><tr><th>盘点单号</th><th>创建人 / 时间</th><th>状态</th><th>确认人 / 时间</th><th class="text-right">操作</th></tr></thead><tbody><tr v-for="item in documents" :key="item.id"><td data-label="盘点单号" class="font-mono text-xs">{{ item.id }}</td><td data-label="创建人 / 时间">{{ item.created_by_name }}<small>{{ item.created_at.replace('T', ' ').slice(0, 19) }}</small></td><td data-label="状态">{{ statusNames[item.status] }}</td><td data-label="确认人 / 时间">{{ item.reviewed_by_name || '—' }}<small>{{ item.reviewed_at.replace('T', ' ').slice(0, 19) }}</small></td><td data-label="操作" class="text-right"><button class="secondary whitespace-nowrap" :disabled="busy" @click="open(item.id)">{{ item.status === 'SUBMITTED' ? '查看 / 确认' : '查看 / 处理' }}</button></td></tr><tr v-if="!documents.length"><td colspan="5" class="text-center text-slate-400">暂无盘点记录</td></tr></tbody></table></div>
         <div class="mt-3 flex justify-end gap-2"><button class="secondary" :disabled="busy || offset === 0" @click="page(-1)">上一页</button><button class="secondary" :disabled="busy || documents.length < 100" @click="page(1)">下一页</button></div>
       </div>
@@ -230,27 +238,27 @@ onBeforeUnmount(() => { active = false; window.removeEventListener('beforeunload
       <div v-if="doc.status === 'DRAFT'" class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900">账面截止：{{ doc.cutoff_at.replace('T', ' ').slice(0, 19) }}。请以此时点核对实物；期间有收发货或调仓，先刷新并重新核对。空白表示未盘，实际没有库存请填 0。<button class="ml-2 underline" :disabled="busy" @click="refresh">刷新账面</button></div>
       <p v-if="doc.reconciliation_error" role="alert" class="rounded-lg bg-red-50 p-3 text-sm text-red-700">{{ doc.reconciliation_error }}</p>
       <p v-if="doc.pending_review_count" role="status" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">本单有 {{ doc.pending_review_count }} 条差异待抽查 / 复核，请到“异常处理”填写主管处理结论。</p>
-      <p v-if="doc.review_assessment?.requires_supervisor && ['DRAFT', 'SUBMITTED'].includes(doc.status)" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">已保存结果需要主管确认：{{ doc.review_assessment.triggers.join('；') }}。{{ dirty ? '当前有未保存填写，最终以入账时校验为准。' : '由另一位具备主管调整权限的人员复核入账。' }}</p>
+      <p v-if="doc.review_assessment?.requires_supervisor && ['DRAFT', 'SUBMITTED'].includes(doc.status)" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">已保存结果需要主管确认：{{ doc.review_assessment.triggers.join('；') }}。{{ dirty ? '当前有未保存填写，最终以入账时校验为准。' : '具备本厂主管调整权限的人员可确认入账，包括本单创建人或提交人。' }}</p>
       <p v-if="doc.status === 'DRAFT' && doc.basis_changed" role="alert" class="rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-800">上次填写后有收发货或仓位变化，原实盘数字仅供参考。请对照上次账面重新核对，不能直接沿用旧数字提交。</p>
       <p v-if="doc.status !== 'DRAFT'" class="text-sm text-slate-600">按已确认的盘点差额入账；旧待确认单保留提交后的正常收发货。盘盈按当前平均库存成本计价；无可用成本时标记缺价，核价后才能关账。</p>
       <div class="overflow-auto carton-table-wrap"><table class="min-w-[1080px] carton-table-fit"><thead><tr><th>客户 / 合同</th><th>货号 / 纸品</th><th>纸质 / 规格</th><th>仓位</th><th>建单账面</th><th>{{ doc.status === 'DRAFT' ? '当前账面' : '盘点账面' }}</th><th>实盘数量</th><th>差异</th><th>差异原因</th></tr></thead><tbody>
         <tr v-for="line in doc.lines" :key="line.id"><td data-label="客户 / 合同">{{ line.customer_name }}<small>{{ line.contract_no }}</small></td><td data-label="货号 / 纸品">{{ line.item_no }}<small>{{ line.packaging_type }}</small></td><td data-label="纸质 / 规格">{{ line.paper_quality }}<small>{{ line.specification }}</small></td><td data-label="仓位">{{ line.latest_location || '未设置' }}<small v-if="line.location_changed" class="text-red-600">仓位已变化</small></td><td data-label="建单账面">{{ Number(line.initial_quantity) }} {{ line.unit }}<small v-if="doc.status === 'DRAFT' && doc.basis_changed">上次账面 {{ Number(line.count_book_quantity) }}</small></td><td data-label="盘点账面">{{ doc.status === 'DRAFT' && line.current_quantity === null ? '—' : Number(doc.status === 'DRAFT' ? line.current_quantity : line.count_book_quantity) }} {{ line.unit }}</td>
           <td data-label="实盘数量"><input v-if="editable && counts[line.id]" v-model="counts[line.id]!.actual" :disabled="busy" inputmode="decimal" class="w-28" :aria-label="`实盘数量 ${line.id}`" placeholder="未盘点" @input="changed"><span v-else>{{ line.actual_quantity === null ? '未盘点' : Number(line.actual_quantity) }}</span></td>
-          <td data-label="差异" class="font-semibold text-teal-700">{{ doc.status === 'DRAFT' ? difference(line.id, line.current_quantity) : Number(line.difference) }}<small v-if="doc.status === 'SUBMITTED' && line.current_quantity !== null">当前 {{ Number(line.current_quantity) }} {{ line.unit }}<br>确认后 {{ Number((Number(line.current_quantity) + Number(line.difference)).toFixed(4)) }} {{ line.unit }}</small></td><td data-label="差异原因"><input v-if="editable && counts[line.id]" v-model="counts[line.id]!.reason" :disabled="busy" class="w-44" :aria-label="`差异原因 ${line.id}`" placeholder="有差异必填" maxlength="1000" @input="changed"><span v-else>{{ line.reason || '—' }}</span></td>
+          <td data-label="差异" class="font-semibold text-teal-700">{{ doc.status === 'DRAFT' ? difference(line.id, line.current_quantity) : Number(line.difference) }}<small v-if="doc.status === 'SUBMITTED' && line.current_quantity !== null">当前 {{ Number(line.current_quantity) }} {{ line.unit }}<br>确认后 {{ Number((Number(line.current_quantity) + Number(line.difference)).toFixed(4)) }} {{ line.unit }}</small></td><td data-label="差异原因"><div v-if="editable && counts[line.id]" class="space-y-1"><input v-model="counts[line.id]!.reason" :disabled="busy" class="w-44" :aria-label="`差异原因 ${line.id}`" placeholder="选填，可点下方快捷理由" maxlength="1000" @input="changed"><div class="flex flex-wrap gap-1"><button v-for="opt in stocktakeDiffPresets" :key="opt" type="button" :disabled="busy" class="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-600 hover:border-teal-300 hover:text-teal-700" @click="counts[line.id]!.reason = counts[line.id]!.reason.trim() === opt ? '' : opt; changed()">{{ opt }}</button></div></div><span v-else>{{ line.reason || '—' }}</span></td>
         </tr>
       </tbody></table></div>
       <footer class="space-y-3 rounded-lg bg-slate-50 p-4">
         <label v-if="editable" class="flex items-start gap-2 text-sm"><input v-model="acknowledged" :disabled="busy" type="checkbox" class="mt-1">我已逐项核对实盘数量与上方账面截止时点一致，并核对期间收发货。</label>
-        <div class="flex flex-wrap items-center gap-2"><template v-if="editable"><button class="secondary" :disabled="busy" @click="act('SAVE')">保存草稿</button><button class="secondary" :disabled="busy || !acknowledged" @click="act('SUBMIT')">提交主管确认</button><button v-if="!requiresSupervisor || dirty" class="primary" :disabled="busy || !acknowledged" @click="act('CONFIRM')">确认提交并入账</button></template>
+        <div class="flex flex-wrap items-center gap-2"><template v-if="editable"><button class="secondary" :disabled="busy" @click="act('SAVE')">保存草稿</button><button class="secondary" :disabled="busy || !acknowledged" @click="act('SUBMIT')">提交主管确认</button><button v-if="supervisor || !requiresSupervisor || dirty" class="primary" :disabled="busy || !acknowledged" @click="act('CONFIRM')">确认提交并入账</button></template>
           <template v-if="doc.status === 'SUBMITTED' && canApprove"><button class="primary" :disabled="busy" @click="act('CONFIRM')">确认差额入账</button></template>
-          <p v-if="doc.status === 'SUBMITTED' && !canApprove" class="text-sm text-slate-500">{{ !canWrite ? '当前账号没有库存操作权限，请主管或仓管员登录处理。' : requiresSupervisor && (!supervisor || participant) ? '本单差异需由另一位具备主管调整权限的人员确认入账。' : '请先处理上方库存核对错误，再确认入账。' }}</p>
+          <p v-if="doc.status === 'SUBMITTED' && !canApprove" class="text-sm text-slate-500">{{ !canWrite ? '当前账号没有库存操作权限，请主管或仓管员登录处理。' : requiresSupervisor && !supervisor ? '请本厂具备主管调整权限的人员确认差额入账。' : '请先处理上方库存核对错误，再确认入账。' }}</p>
           <template v-if="['DRAFT', 'SUBMITTED'].includes(doc.status) && canWrite && (own || supervisor)">
             <template v-if="doc.status === 'SUBMITTED' && supervisor"><input v-model="reviewReason" :disabled="busy" aria-label="盘点退回原因" placeholder="请说明哪些项目需要重盘" class="w-64" maxlength="1000"><button class="secondary" :disabled="busy || !reviewReason.trim()" @click="act('RETURN')">退回重盘</button></template>
             <label class="ml-auto text-xs">取消原因（可修改）<input v-model="cancelReason" :disabled="busy" aria-label="盘点取消原因" class="ml-2 w-48" maxlength="1000"></label><button class="secondary" :disabled="busy || !cancelReason.trim()" @click="act('CANCEL')">取消盘点</button>
           </template>
         </div>
       </footer>
-      <details class="text-xs text-slate-500"><summary class="cursor-pointer">操作记录（{{ doc.events.length }}）</summary><p v-for="(event, index) in doc.events" :key="index" class="mt-2">{{ event.at.replace('T', ' ').slice(0, 19) }} · {{ event.actor }} · {{ actionNames[event.action] || event.action }} {{ event.detail.reason }}</p></details>
+      <details class="text-xs text-slate-500"><summary class="cursor-pointer">操作记录（{{ doc.events.length }}）</summary><p v-for="(event, index) in doc.events" :key="index" class="mt-2">{{ event.at.replace('T', ' ').slice(0, 19) }} · {{ event.actor }} · {{ actionNames[event.action] || event.action }}<span v-if="event.detail.review_assessment?.requires_supervisor && event.detail.review_assessment.same_actor_confirmation && event.detail.review_assessment.supervisor_authorized"> · 主管本人复核</span> {{ event.detail.reason }}</p></details>
     </template>
   </section>
 </template>

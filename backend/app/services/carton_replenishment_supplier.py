@@ -22,6 +22,9 @@ def validate_issue(db, order, issue_id, *, allow_dispute=False):
     issue = db.get(CartonPurchaseOrderIssue, issue_id)
     if not issue or issue.factory_id != order.factory_id or issue.order_id != order.id or not json.loads(issue.snapshot_json).get("replenishment"):
         raise HTTPException(409, "补单版本不属于当前订单，请刷新核对")
+    from app.services.carton_replenishment import cancelled_issue_ids
+    if db.scalar(cancelled_issue_ids(order.factory_id).where(CartonAuditEvent.entity_id == issue_id)):
+        raise HTTPException(409, "该补单已撤销并停供")
     if order.deleted_at or order.status not in {"PENDING_SUPPLIER", "PARTIALLY_RECEIVED"}:
         raise HTTPException(409, "原订单已结束或删除，不能执行补单")
     from app.services.carton_supplier_changes import response_state
@@ -31,17 +34,16 @@ def validate_issue(db, order, issue_id, *, allow_dispute=False):
 
 
 def reservations(db, factory, line_ids):
-    from app.services import carton_supplier_portal as portal, carton_shipment_receiving as receiving
-    result, projections = {}, {}
-    for paper, shipment in db.execute(select(SupplierShipmentLine, SupplierShipment).join(SupplierShipment,
+    from app.services import carton_supplier_portal as portal
+    from app.services.carton_supplier_projection import shipment_progress
+    rows = [(paper, shipment) for paper, shipment in db.execute(select(SupplierShipmentLine, SupplierShipment).join(SupplierShipment,
         SupplierShipment.id == SupplierShipmentLine.shipment_id).where(SupplierShipment.factory_id == factory,
-        SupplierShipmentLine.order_line_id.in_(line_ids))):
-        if portal.receipt_link.link_only(shipment): continue
-        if shipment.id not in projections:
-            formal, unmatched = portal._shipment_sources(db, shipment)
-            projections[shipment.id] = receiving.progress(db, shipment, formal + unmatched)[2]
+        SupplierShipmentLine.order_line_id.in_(line_ids))) if not portal.receipt_link.link_only(shipment)]
+    projected = shipment_progress(db, [shipment for _, shipment in rows])
+    result = {}
+    for paper, shipment in rows:
         key = (paper.issue_id, paper.order_line_id)
-        result[key] = result.get(key, Decimal(0)) + projections[shipment.id][paper.id]["reserved_quantity"]
+        result[key] = result.get(key, Decimal(0)) + projected[shipment.id]["progress"][2][paper.id]["reserved_quantity"]
     return result
 
 
@@ -66,6 +68,8 @@ def sources(db, order, *, projection=None):
                 key = (links[paper.id]["replenishment_issue_id"], paper.order_line_id)
                 posted[key] = posted.get(key, Decimal(0)) + paper.effective_quantity
     result = []
+    from app.services.carton_replenishment import cancelled_issue_ids
+    cancelled = projection["cancelled_replacements"] if projection is not None else set(db.scalars(cancelled_issue_ids(order.factory_id)))
     issues = projection["issues"] if projection is not None else list(core._purchase_order_issues(db, order.id))
     states = projection["replacement_states"] if projection is not None else response_states(db, order.factory_id, "REPLENISHMENT", [issue.id for issue in issues
         if core._purchase_order_snapshot(issue).get("replenishment")])
@@ -78,7 +82,7 @@ def sources(db, order, *, projection=None):
         for line in snapshot.get("lines", []):
             required = Decimal(str(line.get("required_quantity_delta", "0")))
             if required <= 0: continue
-            promise = commitment(db, order.factory_id, issue.id, line["id"])
+            promise = projection["replacement_promises"].get((issue.id, line["id"]), {}) if projection is not None else commitment(db, order.factory_id, issue.id, line["id"])
             quota = next((Decimal(item["remaining_quantity"]) for item in options.get(line["id"], []) if item["replenishment_issue_id"] == issue.id), Decimal(0))
             shipping = reserved.get((issue.id, line["id"]), Decimal(0))
             papers.append({**{key: line.get(key, "") for key in ("id", "line_no", "packaging_type", "paper_quality", "specification", "dimension_unit", "unit", "process_note")},
@@ -87,7 +91,7 @@ def sources(db, order, *, projection=None):
                 "received_quantity": str(posted.get((issue.id, line["id"]), Decimal(0))), "in_transit_quantity": str(shipping),
                 "accepted": bool(promise) and not disputed, "commitment_revision": promise.get("revision", 0), "promised_date": promise.get("promised_date", ""),
                 "shipping_blocked_reason": "印刷拆单待回应，原单暂停执行" if print_hold else "供应商有异议，请在变更待办重新确认" if disputed else "", "responsibility": replacement["responsibility"]})
-        result.append({"issue_id": issue.id, "document_no": issue.document_no, "responsibility": replacement["responsibility"],
+        result.append({"cancelled": issue.id in cancelled, "issue_id": issue.id, "document_no": issue.document_no, "responsibility": replacement["responsibility"],
             "planned_date": snapshot.get("after_due_date", ""), "lines": papers})
     return result
 

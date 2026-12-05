@@ -1,0 +1,38 @@
+# Optional overlay for a separately authorized environment, after migration 0210.
+services:
+  api:
+    environment:
+      INJECTION_OPTIMIZER_DISPATCH: worker
+      INJECTION_PLANNING_PRIVATE_DIR: /app/backend/private/injection-planning
+    volumes:
+      - injection-planning-sources:/app/backend/private/injection-planning
+  injection-solver:
+    image: royal-regent-nexus-api:local
+    env_file:
+      - .env.production
+    environment:
+      INJECTION_OPTIMIZER_DISPATCH: worker
+      INJECTION_OPTIMIZER_MEMORY_MIB: "${INJECTION_SOLVER_PROCESS_MIB:-768}"
+      INJECTION_OPTIMIZER_LEASE_SECONDS: "${INJECTION_OPTIMIZER_LEASE_SECONDS:-30}"
+    command: ["python", "-m", "app.services.injection_planning.solver_worker"]
+    depends_on:
+      api:
+        condition: service_started
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.services.injection_planning.solver_worker", "--healthcheck"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+    mem_limit: "${INJECTION_SOLVER_MEMORY_LIMIT:-1024m}"
+    cpus: "${INJECTION_SOLVER_CPUS:-1.0}"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  injection-planning-sources:

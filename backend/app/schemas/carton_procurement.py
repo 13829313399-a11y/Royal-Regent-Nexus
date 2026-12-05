@@ -162,6 +162,7 @@ class CartonCustomerListOut(BaseModel):
 
 
 class CartonOrderLineCreate(CartonPackingWeights):
+    item_no: str | None = Field(default=None, max_length=128)
     quantity_rule: PaperQuantityRule | None = None
     packaging_type: str = Field(min_length=1, max_length=64)
     paper_quality: str = Field(default="", max_length=128)
@@ -208,9 +209,20 @@ class CartonScheduleOrderSource(BaseModel):
 
 
 class CartonOrderCreate(CartonPackingWeights):
+    order_kind: Literal["REGULAR", "SAMPLE", "WORKSHOP_MISC"] = "REGULAR"
+    requester_name: str = Field(default="", max_length=128)
+    workshop_id: str = Field(default="", max_length=96)
     request_id: str | None = Field(default=None, min_length=16, max_length=96, pattern=r"^[A-Za-z0-9_-]+$")
     schedule_source: CartonScheduleOrderSource | None = None
     customer_po: str = Field(default="", max_length=128)
+
+    @model_validator(mode="before")
+    @classmethod
+    def authenticated_creator(cls, value):
+        if isinstance(value, dict) and value.get("order_kind") in {"SAMPLE", "WORKSHOP_MISC"}:
+            if any(key in value for key in ("created_by", "created_by_name")):
+                raise ValueError("创建人由登录账号记录，不能代填")
+        return value
 
     @field_validator("customer_po")
     @classmethod
@@ -220,11 +232,11 @@ class CartonOrderCreate(CartonPackingWeights):
     master_config_id: str = Field(default="", max_length=96)
     master_config_revision: int = Field(default=0, ge=0)
     factory_id: str = Field(min_length=1, max_length=64)
-    customer_code: str = Field(min_length=1, max_length=64)
-    customer_name: str = Field(min_length=1, max_length=255)
+    customer_code: str = Field(default="", max_length=64)
+    customer_name: str = Field(default="", max_length=255)
     supplier_id: str | None = Field(default=None, max_length=96)
-    contract_no: str = Field(min_length=1, max_length=128)
-    item_no: str = Field(min_length=1, max_length=128)
+    contract_no: str = Field(default="", max_length=128)
+    item_no: str = Field(default="", max_length=128)
     product_name: str = Field(default="", max_length=255)
     quantity_basis: Literal["CALCULATED", "EXPLICIT"] = "CALCULATED"
     product_order_quantity: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=6)
@@ -254,12 +266,12 @@ class CartonOrderCreate(CartonPackingWeights):
     @field_validator("contract_no")
     @classmethod
     def validate_contract_no(cls, value: str) -> str:
-        return _validate_business_identifier(value, label="合同号")
+        return _validate_business_identifier(value, label="合同号") if value else ""
 
     @field_validator("item_no")
     @classmethod
     def validate_item_no(cls, value: str) -> str:
-        return _validate_business_identifier(value, label="货号")
+        return _validate_business_identifier(value, label="货号") if value else ""
 
     @field_validator("order_date", "due_date")
     @classmethod
@@ -273,6 +285,13 @@ class CartonOrderCreate(CartonPackingWeights):
 
     @model_validator(mode="after")
     def validate_due_date(self):
+        if self.order_kind == "REGULAR" and not all((self.customer_code, self.customer_name, self.contract_no, self.item_no)):
+            raise ValueError("正单必须填写客户、合同号和货号")
+        if self.order_kind != "REGULAR":
+            if self.quantity_basis != "EXPLICIT":
+                raise ValueError("样板及杂单须逐行直接填写纸品数量")
+            if self.customer_name and not self.customer_code:
+                raise ValueError("填写客户名称时须选择对应的客户编号")
         if self.customer_due_date is not None and self.quantity_basis == "CALCULATED" and self.plan_date_manual is False:
             self.due_date = derive_carton_plan_due_date(
                 self.order_date,
@@ -284,6 +303,9 @@ class CartonOrderCreate(CartonPackingWeights):
 
 
 class CartonOrderUpdate(CartonPackingWeights):
+    order_kind: Literal["REGULAR", "SAMPLE", "WORKSHOP_MISC"] = "REGULAR"
+    requester_name: str = Field(default="", max_length=128)
+    workshop_id: str = Field(default="", max_length=96)
     customer_po: str = Field(default="", max_length=128)
 
     @field_validator("customer_po")
@@ -295,12 +317,12 @@ class CartonOrderUpdate(CartonPackingWeights):
     master_config_revision: int = Field(default=0, ge=0)
     factory_id: str = Field(min_length=1, max_length=64)
     expected_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=500)
-    customer_code: str = Field(min_length=1, max_length=64)
-    customer_name: str = Field(min_length=1, max_length=255)
+    reason: str = Field(default="", max_length=500)
+    customer_code: str = Field(default="", max_length=64)
+    customer_name: str = Field(default="", max_length=255)
     supplier_id: str | None = Field(default=None, max_length=96)
-    contract_no: str = Field(min_length=1, max_length=128)
-    item_no: str = Field(min_length=1, max_length=128)
+    contract_no: str = Field(default="", max_length=128)
+    item_no: str = Field(default="", max_length=128)
     product_name: str = Field(default="", max_length=255)
     quantity_basis: Literal["CALCULATED", "EXPLICIT"] = "CALCULATED"
     product_order_quantity: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=6)
@@ -328,12 +350,12 @@ class CartonOrderUpdate(CartonPackingWeights):
     @field_validator("contract_no")
     @classmethod
     def validate_contract_no(cls, value: str) -> str:
-        return _validate_business_identifier(value, label="合同号")
+        return _validate_business_identifier(value, label="合同号") if value else ""
 
     @field_validator("item_no")
     @classmethod
     def validate_item_no(cls, value: str) -> str:
-        return _validate_business_identifier(value, label="货号")
+        return _validate_business_identifier(value, label="货号") if value else ""
 
     @field_validator("order_date", "due_date")
     @classmethod
@@ -347,6 +369,13 @@ class CartonOrderUpdate(CartonPackingWeights):
 
     @model_validator(mode="after")
     def validate_due_date(self):
+        if self.order_kind == "REGULAR" and not all((self.customer_code, self.customer_name, self.contract_no, self.item_no)):
+            raise ValueError("正单必须填写客户、合同号和货号")
+        if self.order_kind != "REGULAR":
+            if self.quantity_basis != "EXPLICIT":
+                raise ValueError("样板及杂单须逐行直接填写纸品数量")
+            if bool(self.customer_code) != bool(self.customer_name):
+                raise ValueError("请选择有效客户或同时留空客户资料")
         if self.customer_due_date is not None and self.quantity_basis == "CALCULATED" and self.plan_date_manual is False:
             self.due_date = derive_carton_plan_due_date(
                 self.order_date,
@@ -360,12 +389,28 @@ class CartonOrderUpdate(CartonPackingWeights):
 class CartonOrderCancelRequest(BaseModel):
     factory_id: str = Field(min_length=1, max_length=64)
     expected_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
 
     @field_validator("factory_id", "reason")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return _strip(value)
+
+
+class CartonOrderSupplement(CartonOrderCancelRequest):
+    customer_code: str = Field(default="", max_length=64)
+    contract_no: str = Field(default="", max_length=128)
+    item_no: str = Field(default="", max_length=128)
+
+    @model_validator(mode="after")
+    def has_supplement(self):
+        if not any(value.strip() for value in (self.customer_code, self.contract_no, self.item_no)):
+            raise ValueError("请选择至少一项待补资料")
+        return self
+
+
+class CartonReplenishmentUndo(CartonOrderCancelRequest):
+    request_id: str = Field(min_length=8, max_length=96)
 
 
 class CartonOrderReturnRequest(CartonOrderCancelRequest):
@@ -396,8 +441,6 @@ class CartonOrderStockReturnRequest(CartonOrderReturnRequest):
 
     @model_validator(mode="after")
     def validate_return_lines(self):
-        if len(self.reason) < 4:
-            raise ValueError("退货原因至少填写四字")
         if len({(line.order_line_id, line.location_id) for line in self.lines}) != len(self.lines):
             raise ValueError("同一纸品仓位只能退货一次")
         return self
@@ -418,7 +461,7 @@ class CartonOrderDatesRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     factory_id: str = Field(min_length=1, max_length=64)
     expected_revision: int = Field(ge=1)
-    reason: str = Field(min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
     customer_due_date: str | None = None
     due_date: str | None = None
     plan_date_manual: bool | None = None
@@ -453,7 +496,7 @@ class CartonOrderAppendRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     additional_quantity: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=6)
     line_quantities: list[CartonOrderLineTarget] = Field(default_factory=list, max_length=50)
-    reason: str = Field(default="客人追加订单", min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
     customer_due_date: str | None = None
     due_date: str | None = None
 
@@ -465,7 +508,7 @@ class CartonOrderAppendRequest(BaseModel):
     @field_validator("reason", mode="before")
     @classmethod
     def default_reason(cls, value: object) -> str:
-        return _strip(value) if isinstance(value, str) and value.strip() else "客人追加订单"
+        return _strip(value) if isinstance(value, str) else ""
 
     @field_validator("customer_due_date", "due_date")
     @classmethod
@@ -479,7 +522,7 @@ class CartonOrderReduceRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     reduction_quantity: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=6)
     line_quantities: list[CartonOrderLineTarget] = Field(default_factory=list, max_length=50)
-    reason: str = Field(default="客人退单", min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
 
     @field_validator("factory_id")
     @classmethod
@@ -489,7 +532,7 @@ class CartonOrderReduceRequest(BaseModel):
     @field_validator("reason", mode="before")
     @classmethod
     def default_reason(cls, value: object) -> str:
-        return _strip(value) if isinstance(value, str) and value.strip() else "客人退单"
+        return _strip(value) if isinstance(value, str) else ""
 
 
 class CartonOrderActionItem(BaseModel):
@@ -521,7 +564,7 @@ class CartonOrderBulkSubmitRequest(BaseModel):
 
 class CartonOrderBulkCancelRequest(BaseModel):
     factory_id: str = Field(min_length=1, max_length=64)
-    reason: str = Field(min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
     items: list[CartonOrderActionItem] = Field(min_length=1, max_length=100)
 
     @field_validator("factory_id", "reason")
@@ -538,6 +581,8 @@ class CartonOrderBulkCancelRequest(BaseModel):
 
 
 class CartonOrderBulkDeleteRequest(CartonOrderBulkCancelRequest):
+    reason: str = Field(min_length=4, max_length=500)
+
     @field_validator("reason")
     @classmethod
     def validate_delete_reason(cls, value: str) -> str:
@@ -577,6 +622,7 @@ class CartonOrderSelectionRequest(BaseModel):
 
 
 class CartonOrderLineOut(CartonPackingWeights):
+    item_no: str = ""
     material_correction_id: str = ""
     replenishment_review_required: bool = False
     replenishment_options: list[dict] = Field(default_factory=list)
@@ -677,6 +723,10 @@ class CartonScheduleSplitSourceOut(BaseModel):
 
 
 class CartonOrderOut(BaseModel):
+    order_kind: Literal["REGULAR", "SAMPLE", "WORKSHOP_MISC"] = "REGULAR"
+    requester_name: str = Field(default="", max_length=128)
+    workshop_id: str = Field(default="", max_length=96)
+    undoable_replenishments: list[dict[str, str]] = Field(default_factory=list)
     order_split: dict | None = None
     print_split: dict | None = None
     material_corrections: list[dict] = Field(default_factory=list)
@@ -826,6 +876,7 @@ class CartonLocationAllocation(BaseModel):
 
 
 class CartonReceiptLineCreate(BaseModel):
+    supplier_extra_line_id: str = Field(default="", max_length=96)
     special_source_line_id: str = Field(default="", max_length=96)
     unordered_receipt: bool = False
     dimension_unit: Literal["cm", "in"] = "cm"
@@ -899,7 +950,7 @@ class CartonReceiptLineCreate(BaseModel):
             label
             for label, value in (
                 ("客户", self.customer_code or self.unordered_receipt or self.special_source_line_id),
-                ("货号", self.item_no or self.unordered_receipt or self.special_source_line_id),
+                ("货号", self.item_no or self.unordered_receipt or self.special_source_line_id or self.supplier_extra_line_id),
                 ("纸品类型", self.packaging_type),
                 ("纸质", self.paper_quality),
                 ("规格", self.specification),
@@ -1238,7 +1289,22 @@ class CartonHistoryInventoryImportOut(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class CartonPricingIssueOut(BaseModel):
+    movement_id: str
+    source_type: str = ""
+    receipt_line_id: str | None = None
+    document_no: str
+    item_no: str
+    packaging_type: str
+    occurred_at: str
+    unit: str
+    currency: str
+    message: str
+    can_price: bool = False
+
+
 class CartonInventoryBalanceOut(BaseModel):
+    pricing_sources: list[CartonPricingIssueOut] = Field(default_factory=list)
     source_requests: list[dict[str, str]] = Field(default_factory=list)
     business_kinds: list[Literal["PURCHASE", "SAMPLE", "WORKSHOP_MISC", "SUPPLIER_GIFT", "LEGACY"]] = Field(default_factory=list)
     inbound_quantity: Decimal | None = None
@@ -1313,33 +1379,18 @@ class CartonInventoryPriceConfirmRequest(BaseModel):
     factory_id: str = Field(min_length=1, max_length=64)
     unit_price: Decimal = Field(ge=0, max_digits=18, decimal_places=6)
     zero_price_confirmed: bool = False
-    reason: str = Field(min_length=4, max_length=500)
+    reason: str = Field(default="", max_length=500)
 
     @field_validator("reason")
     @classmethod
     def clean_reason(cls, value: str) -> str:
-        value = value.strip()
-        if len(value) < 4:
-            raise ValueError("请填写至少 4 个字的核价依据")
-        return value
+        return value.strip()
 
     @model_validator(mode="after")
     def require_zero_confirmation(self):
         if self.unit_price == 0 and not self.zero_price_confirmed:
             raise ValueError("零单价必须明确确认属于免费物料")
         return self
-
-
-class CartonPricingIssueOut(BaseModel):
-    movement_id: str
-    document_no: str
-    item_no: str
-    packaging_type: str
-    occurred_at: str
-    unit: str
-    currency: str
-    message: str
-    can_price: bool = False
 
 
 class CartonClosingUnitQuantities(BaseModel):
@@ -1409,12 +1460,15 @@ class CartonImportBatchListOut(BaseModel):
     items: list[CartonImportBatchOut]
 
 
-class CartonScheduleOrderMarkRequest(BaseModel):
-    reason: str = Field(default="", max_length=500)
+class CartonScheduleChangeReviewRequest(BaseModel):
     factory_id: str = Field(min_length=1, max_length=64)
     batch_id: str = Field(min_length=1, max_length=96)
     source_sheet: str = Field(min_length=1, max_length=128)
     source_row: int = Field(ge=1)
+
+
+class CartonScheduleOrderMarkRequest(CartonScheduleChangeReviewRequest):
+    reason: str = Field(default="", max_length=500)
     marked: bool
 
 

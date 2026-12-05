@@ -29,6 +29,18 @@ describe('receipt history summaries', () => {
     expect(api.receiptHistory).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ offset: 25 }))
     wrapper.unmount()
   })
+  it('refreshes history from the same action group as the other filters', async () => {
+    const wrapper = view(); await flushPromises()
+    const filters = wrapper.get('[aria-label="收料历史筛选"]')
+    const [more, clear, refresh] = ['更多筛选', '清空筛选', '刷新历史'].map(label =>
+      filters.findAll('button').find(button => button.text().includes(label))!)
+    expect(refresh!.element.parentElement).toBe(more!.element.parentElement)
+    expect(refresh!.element.parentElement).toBe(clear!.element.parentElement)
+    await refresh!.trigger('click'); await flushPromises()
+    expect(api.receiptHistory).toHaveBeenCalledTimes(2)
+    expect(api.receiptDetail).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('keeps the summary visible if one detail fails and allows retry', async () => {
     const wrapper = view(); await flushPromises()
     api.receiptDetail.mockRejectedValueOnce(new Error('读取超时')).mockResolvedValueOnce({ id: 'R1', lines: [] })

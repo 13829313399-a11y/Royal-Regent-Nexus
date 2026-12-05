@@ -66,7 +66,7 @@ def test_canonical_chain_preserves_prior_tables_and_repeats_at_head(tmp_path):
     before = snapshot(path)
     with sqlite3.connect(path) as connection:
         original_columns = connection.execute('PRAGMA table_info(carton_orders)').fetchall()
-    migrate(path, 'head')
+    migrate(path, '20261022_0175')
     after = snapshot(path)
     assert after.keys() == before.keys()
     for name, value in before.items():
@@ -79,5 +79,5 @@ def test_canonical_chain_preserves_prior_tables_and_repeats_at_head(tmp_path):
         assert connection.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert connection.execute('PRAGMA foreign_key_check').fetchall() == []
     assert version_snapshot(path) == [('20261022_0175',)]
-    migrate(path, 'head')
+    migrate(path, '20261022_0175')
     assert snapshot(path) == after

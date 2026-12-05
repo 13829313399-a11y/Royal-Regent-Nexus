@@ -18,7 +18,9 @@ export interface StocktakeDetail extends StocktakeHeader {
   pending_review_count?: number
   reconciliation_error?: string
   ledger_token: string; cutoff_at: string; basis_changed: boolean; lines: StocktakeLine[]
-  events: { action: string; actor: string; at: string; detail: { reason?: string } }[]
+  events: { action: string; actor: string; at: string; detail: { reason?: string; review_assessment?: {
+    requires_supervisor: boolean; same_actor_confirmation: boolean; supervisor_authorized: boolean
+  } } }[]
 }
 export type StocktakeAction = 'SAVE' | 'SUBMIT' | 'APPROVE' | 'CONFIRM' | 'RETURN' | 'CANCEL'
 export interface StocktakePolicy { factory_id: string; revision: number; amount_threshold: string; ratio_threshold: string }

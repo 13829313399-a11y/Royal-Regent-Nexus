@@ -90,6 +90,13 @@ def test_subcontract_stock_receipts_and_audited_corrections(monkeypatch):
                                         location_id='fabric-辅料位', source_no='退单-1'))
         assert current()['outputs'][0]['available'] == '194'
         assert returned['id'] in {b['id'] for b in current()['batches']}
+        from test_fabric_order_summary import report
+        for term in (order['id'].lower(), factory['name'], '委外回仓', current()['source_no']):
+            result = report(client, search=term)
+            rows = [r for r in result['rows'] if r['subcontract_order_id'] == order['id']]
+            assert rows and all(not r['linked'] and r['subcontract_source_no'] == current()['source_no'] for r in rows)
+            assert any(r['label'] == '委外回仓' and r['id'] == received['stock_id'] for r in result['details'])
+        assert not report(client, search='stock_change')['rows']
         month = client.get('/api/warehouse-operations/fabric/monthly', params={'factory_id':FACTORY,'month':'2026-07'}).json()
         assert {'processor-in:'+factory['id'], 'processor-out:'+factory['id']} <= {p['key'] for p in month['parties']}
         history = client.get('/api/fabric-warehouse/procurement/receipts',
@@ -198,6 +205,10 @@ def test_combined_receipt_is_atomic_idempotent_and_individually_correctable(monk
                 business_date=DAY, reason='测试更正'), status)
 
         correct(delivery['id'], 409)
+        def close_command(**changes):
+            return command(**{**dict(kind='CLOSE', target_id=order['id'], business_date=DAY, reason='双方确认尾数损耗'), **changes})
+
+        submit(path, close_command(), 409)  # Five delivered units still await counting.
         top_up = command(kind='RECEIVE', target_id=delivery['id'], quantity='5',
             location_id='fabric-辅料位', voucher='补点收', business_date=DAY)
         extra = submit(path, top_up)
@@ -221,3 +232,161 @@ def test_combined_receipt_is_atomic_idempotent_and_individually_correctable(monk
         assert final['outputs'][0]['undelivered'] == '100'
         assert {(e['kind'], e['voided']) for e in final['events']} == {
             ('RECEIVE', True), ('DELIVER', True), ('VOID', False)}
+
+        batch = submit(path, {**receipt, **command(), 'received_quantity': '60', 'voucher': '更正后送货'})
+        submit(path, close_command(reason=''), 422)
+        submit(path, close_command(target_id=item_id), 422)
+        close = close_command()
+        closed = submit(path, close)
+        assert submit(path, close) == closed
+        closed_order = view()['orders'][0]
+        closure = closed_order['closure']
+        assert closure['actor'] and closure['business_date'] == DAY and closure['reason'] == close['reason']
+        assert closure['shortfalls'] == [dict(output_id=item_id, item_name='捆条', unit='米', quantity='40')]
+        assert [closed_order['outputs'][0][k] for k in ('received','available','outstanding','undelivered','closed_shortfall')] == ['60','60','0','0','40']
+        submit(path, close_command(), 409)
+        submit(path, {**receipt, **command()}, 409)
+        correct(next(e['id'] for e in closed_order['events'] if e.get('stock_id') == batch['stock_id']), 409)
+        issue = submit(path, command(kind='ISSUE', target_id=batch['stock_id'], quantity='2', business_date=DAY,
+                                    voucher='领用', recipient='裁床', destination='裁床一组'))
+        issued_order = view()['orders'][0]
+        assert issued_order['outputs'][0]['available'] == '58' and issued_order['closure']
+        correct(next(e['id'] for e in issued_order['events'] if e.get('stock_id') == issue['stock_id']))
+        correct(closure['id'])
+        assert view()['orders'][0]['outputs'][0]['undelivered'] == '40'
+
+
+def test_exception_vouchers_share_stock_limits_and_reverse_in_full(monkeypatch):
+    import importlib
+    import json
+    from decimal import Decimal
+
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+
+        def view():
+            response = client.get(ROOT, params={'factory_id': FACTORY})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def save(path, fields, status=200):
+            body = dict(factory_id=FACTORY, expected_revision=view()['revision'], request_id=str(uuid4()), **fields)
+            response = client.post(ROOT + path, json=body)
+            assert response.status_code == status, response.text
+            if status == 200:
+                retry = client.post(ROOT + path, json=body)
+                assert retry.status_code == 200 and retry.json() == response.json()
+            return response.json()
+
+        raw = post(client, payload(client, 'RECEIPT', quantity='30'))['id']
+        product = client.post('/api/fabric-warehouse/master', json=master(
+            code='RW', name='返工卷', data={'category': 'FABRIC', 'unit': '码'})).json()['id']
+        processor = save('/processors', dict(code='JG', name='加工厂甲', processes=['贴合']))
+        order = save('/orders', dict(process='贴合', processor_id=processor['id'], business_date=DAY, due_date=DAY,
+                    inputs=[{'id': raw, 'quantity': '10'}], outputs=[{'id': product, 'quantity': '10'}]))
+        path = '/orders/' + order['id'] + '/actions'
+
+        def act(kind, target, qty=None, status=200, date=DAY, **fields):
+            body = dict(kind=kind, target_id=target, quantity=qty, business_date=date,
+                        voucher='' if kind == 'ADD_INPUT' else uuid4().hex, **fields)
+            return save(path, body, status)
+
+        def current():
+            return view()['orders'][0]
+
+        def last_id():
+            return current()['events'][-1]['id']
+
+        issue = act('SEND', raw, '10')
+        sent = last_id()
+        act('SIGN', sent, '6')
+        act('ADD_INPUT', raw, '2')
+        first = last_id()
+        act('ADD_INPUT', raw, '3', reason='现场加料')
+        extra = last_id()
+        act('VOID', first, '1', 422, reason='不能部分撤')
+        act('VOID', first, reason='整笔撤销')
+        assert current()['inputs'][0]['planned'] == '13'
+        act('SEND', raw, '3')
+        extra_send = last_id()
+        act('VOID', extra, status=409, reason='追加已用')
+        post(client, payload(client, 'RETURN', original_id=issue['stock_id'], location_id='fabric-A01', quantity='1'), status=422)
+        act('RAW_RETURN', sent, '11', 409, location_id='fabric-A01')
+        act('RAW_RETURN', sent, '2', 422, location_id='fabric-辅料位')
+        back = act('RAW_RETURN', sent, '2', location_id='fabric-A01')
+        returned = last_id()
+        state = current()
+        line, = state['inputs']
+        assert (line['sent'], line['returned'], line['net_sent']) == ('13', '2', '11')
+        signed = next(e for e in state['events'] if e['id'] == sent)
+        assert (signed['remaining'], signed['returnable']) == ('2', '8')
+        assert next(b for b in workspace(client)['stock'] if b['id'] == back['stock_id'])['quantity'] == '2'
+        act('SIGN', sent, '3', 409)
+        act('SIGN', sent, '2')
+        act('VOID', returned, reason='整笔退料录错')
+        assert current()['inputs'][0]['net_sent'] == '13'
+        act('RAW_RETURN', sent, '2', location_id='fabric-A01')
+        returned = last_id()
+        act('SEND', raw, '2')
+        act('VOID', returned, status=409, reason='额度已再发')
+
+        # A pre-upgrade ordinary RETURN has only the stock voucher and original issue.
+        from app.db import SessionLocal
+        from app.models.warehouse_operations import WarehouseOperation
+        from app.services import warehouse_operations as wh
+        schema = importlib.import_module('app.schemas.warehouse_operations')
+        old = schema.WarehouseDocumentRequest(**payload(client, 'RETURN', original_id=issue['stock_id'],
+            quantity='1', business_date=DAY, location_id='fabric-A01', source_no='旧退料'))
+        legacy_body = wh.request_body(old)
+        legacy_body.update(location='布料一仓／A01')
+        revision = view()['revision']
+        with SessionLocal() as db:
+            db.add(WarehouseOperation(id='FB-legacy-return', factory_id=FACTORY, warehouse='fabric',
+                sequence=revision + 1, request_id=str(old.request_id), request_hash=wh.digest(['fabric','user-admin',legacy_body]),
+                kind='RETURN', business_date=DAY, payload_json=json.dumps(legacy_body),
+                actor_id='user-admin', actor_name='旧仓管', occurred_at=DAY))
+            db.commit()
+        legacy = [e for e in current()['events'] if e.get('legacy')]
+        assert len(legacy) == 1 and legacy[0]['target_id'] == sent
+        assert current()['inputs'][0]['returned'] == '3'
+        act('VOID', legacy[0]['id'], reason='历史退料核实')
+        assert current()['inputs'][0]['returned'] == '2'
+
+        act('RAW_RETURN', extra_send, '2', date='2026-07-19', location_id='fabric-A01')
+        act('VOID', last_id(), date='2026-07-21', reason='核实原料仍在加工厂')
+        act('SIGN', extra_send, '3', 409, date='2026-07-20')
+        act('SIGN', extra_send, '3', date='2026-07-21')
+
+        received = act('DELIVER_AND_RECEIVE', product, '10', received_quantity='10',
+                       location_id='fabric-A01', lot='Q', roll_no='R')
+        batch = received['stock_id']
+        act('ISSUE', batch, '2', recipient='车间', destination='已用')
+        moved = post(client, payload(client, 'TRANSFER', batch_id=batch, quantity='3',
+                                     business_date=DAY, location_id='fabric-A02'))['id']
+        act('REWORK', moved, '1', 422)
+        act('REWORK', moved, '1', reason='退修录错')
+        act('VOID', last_id(), reason='整笔退修撤回')
+        assert next(b for b in current()['rework_batches'] if b['id'] == moved)['available'] == '3'
+        act('REWORK', moved, '3', date='2026-08-01', reason='重做贴合')
+        rework = last_id()
+        item, = current()['outputs']
+        assert [item[k] for k in ('received','delivered','available','reworked','undelivered','uncounted')] == ['7','7','5','3','3','0']
+        act('DELIVER', product, '3', 409)  # July could not use the August rework allowance.
+        repaired = act('DELIVER_AND_RECEIVE', product, '3', date='2026-08-02', received_quantity='3',
+                       location_id='fabric-A01', lot='Q2', roll_no='R2')
+        act('VOID', rework, status=409, date='2026-08-02', reason='已重送')
+        act('ISSUE', repaired['stock_id'], '1', date='2026-08-02', recipient='车间', destination='返修后再用')
+        assert Decimal(current()['outputs'][0]['available']) == 7
+        act('CLOSE', order['id'], date='2026-08-02')
+        for kind, target in [('ADD_INPUT',raw), ('RAW_RETURN',sent), ('REWORK',batch)]:
+            act(kind, target, '1', 409, date='2026-08-02')
+        close_id = last_id()
+        router = importlib.import_module('app.api.warehouse_operations')
+        allowed = {'fabric_operations:read'}
+        monkeypatch.setattr(router, 'can', lambda actor, permission, *args: permission in allowed)
+        assert not view()['can_operate'] and not view()['can_correct']
+        act('VOID', close_id, status=403, date='2026-08-02', reason='只读')
+        act('ADD_INPUT', raw, '1', 403)
+        allowed.add('fabric_operations:operate')
+        assert view()['can_operate'] and not view()['can_correct']
+        act('VOID', close_id, status=403, date='2026-08-02', reason='仓管')

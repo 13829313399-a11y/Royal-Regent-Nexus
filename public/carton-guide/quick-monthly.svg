@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="470" viewBox="0 0 1080 470" role="img" aria-labelledby="title desc">
-  <title id="title">月底看金额，先处理差异</title><desc id="desc">进入“月结对账 → 本月对账”，选对厂区、月份和币种。；看已验收送货、退货、退款和本月应结；有差异就打开原单核对。；处理后刷新。付款看“应付与付款”，库存结余看“库存月结记录”。</desc>
+  <title id="title">月底看金额，先处理差异</title><desc id="desc">进入“月结对账 → 本月对账”，选对厂区、月份和币种。；看已验收送货、退货、退款和本月应结；有差异就打开原单核对。；处理后刷新。退货金额在“退货核对”确认，库存结余看“仓库内部 · 库存成本月结”。</desc>
   <rect width="1080" height="470" rx="20" fill="#f1f5f9"/>
   <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">
     <text x="28" y="43" font-size="27" font-weight="700" fill="#0f172a">月底看金额，先处理差异</text>

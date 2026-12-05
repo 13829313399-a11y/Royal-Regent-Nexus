@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ChevronDown, FileText, Plus, RefreshCw } from '@lucide/vue'
 import WarehouseLocationPicker from '../warehouse-operations/WarehouseLocationPicker.vue'
+import { fabricCustomerLabel } from '../warehouse-operations/fabricDisplay'
 import HandoverPurchaseDetails from './HandoverPurchaseDetails.vue'
 import HandoverOriginalPrint from './HandoverOriginalPrint.vue'
 import HandoverSummaryPrint from './HandoverSummaryPrint.vue'
@@ -32,6 +33,8 @@ const filters = ref(emptyFilters()), appliedFilters = ref(emptyFilters()), total
 const hasFilters = computed(() => Object.entries(appliedFilters.value).some(([key, value]) => value !== emptyFilters()[key as keyof HandoverListFilters]))
 const pendingDeliveriesOnly = computed(() => !props.external && route.query.deliveries === 'pending')
 const selected = ref<HandoverDocument | null>(null), draft = ref<HandoverData | null>(null)
+const movementLines = computed(() => new Map(selected.value?.data.lines.map((line, index) =>
+  [line.id, { label: `第 ${index + 1} 行 ${line.item_name}`, unit: line.unit }])))
 const documentPanel = ref<HTMLElement | null>(null)
 const supplierDetailsOpen = ref(false)
 const manualCategories = new Set<string>()
@@ -1114,7 +1117,7 @@ onBeforeUnmount(() => {
                       <label>对应采购待收明细
                         <select v-model="posting[line.id]!.purchase_source_id" :aria-label="`${line.id}采购待收明细`">
                           <option value="">请选择对应采购单</option>
-                          <option v-for="source in purchaseSources.lines[line.id]" :key="source.id" :value="source.id" :disabled="!source.can_receive">{{ source.order_no }} · {{ source.production_no || source.plan_no || '生产单未注明' }}{{ source.ordered_quantity ? ` · 下单 ${source.ordered_quantity} ${source.unit}` : '' }}{{ source.ordered_quantity_matches ? '（下单量相符）' : '' }} · 尚欠 {{ source.remaining ?? '待核对' }} {{ source.unit }} · {{ source.id.slice(-8) }}{{ source.can_receive ? '' : '（须核对或授权）' }}</option>
+                          <option v-for="source in purchaseSources.lines[line.id]" :key="source.id" :value="source.id" :disabled="!source.can_receive">{{ source.order_no }} · {{ source.production_no || source.plan_no || '生产单未注明' }}{{ source.ordered_quantity ? ` · 下单 ${source.ordered_quantity} ${source.unit}` : '' }}{{ source.ordered_quantity_matches ? '（下单量相符）' : '' }} · 客户 {{ fabricCustomerLabel(source.customer_name) }} · 尚欠 {{ source.remaining ?? '待核对' }} {{ source.unit }} · {{ source.id.slice(-8) }}{{ source.can_receive ? '' : '（须核对或授权）' }}</option>
                         </select>
                       </label>
                       <p v-if="Number(selected.progress[line.id]?.remaining) > 0" class="purchase-match-message" role="status">{{ purchaseMatchMessage(line) }}</p>
@@ -1130,6 +1133,7 @@ onBeforeUnmount(() => {
                         <input v-model="posting[line.id]!.procurementPendingReason" :aria-label="`${line.id}采购待核对原因`" maxlength="1000" placeholder="例如原件合同号与候选采购单不符" />
                       </label>
                     </div>
+                    <p class="receipt-source-note">客户名称 · {{ fabricCustomerLabel(purchaseChoice(line)?.customer_name) }}<template v-if="!purchaseChoice(line)">（补关联采购后自动同步）</template></p>
                     <label v-if="purchaseOverage(line)">超收说明<input v-model="posting[line.id]!.difference_reason" :aria-label="`${line.id}超收说明`" maxlength="1000" /></label>
                   </template>
                   <template v-else>
@@ -1191,13 +1195,18 @@ onBeforeUnmount(() => {
             </details>
             <details v-if="selected.movements.length || selected.revoked_receipt_links?.length" class="history">
               <summary>本单实际收发记录 · {{ selected.movements.length }} 笔<span v-if="selected.revoked_receipt_links?.length"> · 撤回关联 {{ selected.revoked_receipt_links.length }} 笔</span></summary>
-              <div v-for="movement in selected.movements" :key="movement.operation_id" class="receipt-history-entry">
-                <p>
+              <div v-for="(movement, index) in selected.movements" :key="movement.operation_id ?? index" class="receipt-history-entry">
+                <p v-if="external" class="external-movement">
+                  <span>{{ movement.business_date }}</span><span>{{ movementLines.get(movement.line_id)?.label ?? movement.line_id }}</span>
+                  <span>{{ receiptDisplayQuantity(movement.quantity) }} {{ movementLines.get(movement.line_id)?.unit }}</span>
+                  <span>{{ movement.reversed ? '已冲销' : selected.data.kind === 'DELIVERY' ? '已入库' : '已出库' }}</span>
+                </p>
+                <p v-else>
                   {{ movement.business_date }} · {{ movement.line_id }} · {{ receiptDisplayQuantity(movement.quantity) }}
                   · {{ movement.reversed ? '已冲销' : '已入库存流水' }}
                   <template v-if="movement.manual_reference !== undefined"> · 关联旧入库 {{ movement.manual_reference }}</template>
                   <template v-else> · {{ movement.operation_id }}</template>
-                  <button v-if="movement.manual_reference !== undefined && !external && workspace?.can_operate" type="button"
+                  <button v-if="movement.manual_reference !== undefined && movement.operation_id && workspace?.can_operate" type="button"
                     :disabled="locked" @click="receiptToUnlink = movement.operation_id; unlinkReason = ''">撤回关联</button>
                 </p>
                 <form v-if="receiptToUnlink === movement.operation_id && unlinkImpact" class="receipt-unlink-form" @submit.prevent="confirmReceiptUnlink">
@@ -1607,6 +1616,7 @@ onBeforeUnmount(() => {
 .prior-receipt-confirm p { margin: 0 0 8px; }
 .prior-receipt-confirm button + button { margin-left: 8px; }
 .receipt-history-entry { margin: 10px 0; overflow-wrap: anywhere; }
+.external-movement { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
 .receipt-history-entry > p > button { margin-left: 8px; }
 .receipt-unlink-form, .rejection-followup-form {
   display: grid;

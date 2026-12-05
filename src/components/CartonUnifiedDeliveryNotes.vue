@@ -6,6 +6,8 @@ import { cartonUnifiedDeliveriesApi as api, unifiedDeliveryLineKind, type Unifie
 import { cartonSpecialRequestsApi } from '@/api/cartonSpecialRequests'
 import CartonReceiptAllocations from '@/components/CartonReceiptAllocations.vue'
 import CartonSourceLinks from '@/components/CartonSourceLinks.vue'
+import CartonReasonQuickPicks from '@/components/CartonReasonQuickPicks.vue'
+import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
 import CartonSplitReceiptReview from '@/components/CartonSplitReceiptReview.vue'
 import CartonMobileReceiptTotals from '@/features/carton-procurement/CartonMobileReceiptTotals.vue'
 import { cartonSupplierPortalApi, type PortalOrder, type PortalShipment, type ShipmentReceiptOption } from '@/api/cartonSupplierPortal'
@@ -25,8 +27,11 @@ interface Row { source: UnifiedDeliveryLine; received: string; damaged: string; 
 const editing = ref(false), busy = ref(false), error = ref(''), message = ref(''), rows = ref<Row[]>([])
 const receiptForm = ref<HTMLFormElement | null>(null)
 const focusedPaperIds = shallowRef<string[] | null>(null)
-const editableRows = computed(() => focusedPaperIds.value
-  ? rows.value.filter(row => focusedPaperIds.value?.includes(row.source.id)) : rows.value)
+function allowedReceiptLine(line: UnifiedDeliveryLine) {
+  return line.source_kind !== 'SPECIAL' || props.group.special.find(item => item.id === line.special_request_id)?.permissions.can_receive !== false
+}
+const editableRows = computed(() => rows.value.filter(row => allowedReceiptLine(row.source)
+  && (!focusedPaperIds.value || focusedPaperIds.value.includes(row.source.id))))
 const focusedPaperAvailable = computed(() => !focusedPaperIds.value || editableRows.value.some(row =>
   Number(row.source.receivable_quantity ?? row.source.remaining_quantity ?? 0) > 0))
 const usesFormalReceipt = computed(() => Boolean(props.group.formal && (!focusedPaperIds.value || editableRows.value.some(row =>
@@ -58,7 +63,7 @@ let generation = 0, controller = new AbortController()
 const attempts = new Map<string, string>()
 const receiptAuthority = computed(() => !props.supplier && props.canReceive && props.group.can_operate)
 const canReceive = computed(() => !props.readBlocked && receiptAuthority.value)
-const pending = computed(() => props.group.lines.some(line => Number(line.receivable_quantity ?? line.remaining_quantity ?? 0) > 0))
+const pending = computed(() => props.group.lines.some(line => allowedReceiptLine(line) && Number(line.receivable_quantity ?? line.remaining_quantity ?? 0) > 0))
 const businessLabel = (line: UnifiedDeliveryLine) => ({ REGULAR: '正单', SAMPLE: '样板', MISC: '杂单', UNKNOWN: line.origin === 'SUPPLIER_EXTRA' ? '额外送货 · 待核对用途' : '历史或无单' })[unifiedDeliveryLineKind(props.group, line)]
 const originalPrice = (line: UnifiedDeliveryLine) => originalSupplierReceiptPrice(line)
 const valid = (value: string, digits = 4) => new RegExp(`^\\d{1,14}(\\.\\d{1,${digits}})?$`).test(value)
@@ -94,11 +99,6 @@ const receiptProblem = computed(() => {
   if (entries.some(entry => entry.closing && !entry.entered)) return '请填写结案纸品的本批实到数量。未到填写 0。'
   if (!entries.some(entry => entry.entered)) return '请填写本批实到数量。未到填写 0。'
   if (entries.some(entry => !entry.quantityValid)) return '请核对本批实到和差异数量。实到不能超过原单待收，差异合计不能超过实到。'
-  if (closingShortfall.value && closeReason.value.trim().length < 4) return '短送结案须填写至少四字原因。'
-  if (entries.some(entry => entry.row.source.source_kind === 'FORMAL' && entry.actual !== entry.inbound
-    && entry.row.difference.trim().length < 4 && !(entry.closing && entry.remaining > 0n))) {
-    return '有破损、拒收或其他不可用数量时，请填写至少四字差异说明。'
-  }
   if (entries.some(entry => entry.missingLocation)) return '请选择有效入库纸品的仓位。'
   return ''
 })
@@ -209,12 +209,15 @@ async function submit() {
   if (usesFormalReceipt.value && (props.group.formal?.requires_receipt_link || candidates.value.length && !newDeliveryConfirmed.value)) { error.value = '请关联原收料，或核对本次确为新一批到货。'; return }
   if (receiptProblem.value) return
   if (!date.value) { error.value = '请填写实际验收日期。'; return }
+  const reason = correctionReason.value.trim()
+  if (correctsFormalReceipt.value && Array.from(reason).length < 4) {
+    error.value = '请填写至少四字更正原因'; return
+  }
   const hasArrival = receiptEntries.value.some(entry => entry.actual > 0n)
   const chosen = receiptEntries.value
     .filter(entry => entry.closing || (entry.entered && (!hasArrival || entry.actual > 0n)))
     .map(entry => entry.row)
   if (chosen.some(row => effective(row) > 0n && (!row.allocations.length || row.allocations.some(part => !valid(String(part.quantity)) || scaled(String(part.quantity)) <= 0n || !props.locations.some(location => location.id === part.location_id && location.status !== 'INACTIVE')) || new Set(row.allocations.map(part => part.location_id)).size !== row.allocations.length || row.allocations.reduce((sum, part) => sum + scaled(String(part.quantity)), 0n) !== effective(row)))) { error.value = '请核对本厂仓位及分仓数量，合计须等于有效入库，仓位不能重复。'; return }
-  if (correctsFormalReceipt.value && correctionReason.value.trim().length < 4) { error.value = '冲销后重新验收须填写至少四字更正原因。'; return }
   const common = (row: Row) => ({ shipment_line_id: row.source.id, received_quantity: row.received || '0', damaged_quantity: row.damaged, rejected_quantity: row.rejected, unusable_quantity: row.unusable,
     location_allocations: effective(row) > 0n ? row.allocations : [],
     ...(row.close ? { close_remaining: true } : {}), price_action: row.action, price_reason: row.reason.trim(), unit_price: row.action === 'PENDING' ? originalPrice(row.source) ?? '0' : row.price,
@@ -241,7 +244,7 @@ async function submit() {
     error.value = '差异说明与短送结案原因合计不能超过 1000 字。'; return
   }
   const payload = { factory_id: props.group.factory_id, expected_revision: props.group.revision, acceptance_date: date.value, special,
-    ...(formalLines.length && props.group.formal ? { formal: { expected_revision: props.group.formal.revision, remaining_action: remainingAction.value, split_confirmation: splitConfirmation.value, new_delivery_confirmation: newDeliveryConfirmed.value, correction_reason: correctionReason.value.trim(),
+    ...(formalLines.length && props.group.formal ? { formal: { expected_revision: props.group.formal.revision, remaining_action: remainingAction.value, split_confirmation: splitConfirmation.value, new_delivery_confirmation: newDeliveryConfirmed.value, correction_reason: reason,
        lines: formalLines } } : {}) }
   const signature = JSON.stringify(payload)
   try { if (!attempts.has(signature)) attempts.set(signature, createRandomUuid()) }
@@ -289,7 +292,9 @@ async function download(line: UnifiedDeliveryLine) {
       </div>
       <div class="grid gap-3 sm:grid-cols-2">
         <label>实际验收日期<input v-model="date" type="date" aria-label="统一验收日期" :disabled="busy" required></label>
-        <label v-if="correctsFormalReceipt">更正原因<input v-model="correctionReason" :disabled="busy" required></label>
+        <label v-if="correctsFormalReceipt">更正原因（必填）
+          <input v-model="correctionReason" aria-label="送货单验收更正原因" aria-required="true" :disabled="busy" maxlength="1000" placeholder="请填写至少四字更正原因">
+        </label>
       </div>
       <section v-for="request in group.special.filter(item => item.origin === 'SUPPLIER_EXTRA' && (!focusedPaperIds || editableRows.some(row => row.source.special_request_id === item.id)))" :key="request.id" class="grid gap-3 rounded-lg bg-amber-50 p-3 sm:grid-cols-3"><label>额外纸品用途<select v-model="extra[request.id]!.kind" :aria-label="`${request.id}额外用途`" :disabled="busy"><option value="">选择入库类型</option><option value="SAMPLE">样板</option><option value="WORKSHOP_MISC">杂单</option></select></label></section>
       <fieldset v-for="{ row, inbound, quantityValid, missingLocation } in receiptEntries" :key="row.source.id" :disabled="busy" class="min-w-0 space-y-3 rounded-lg border p-3">
@@ -309,7 +314,7 @@ async function download(line: UnifiedDeliveryLine) {
           <summary v-if="mobile" class="flex cursor-pointer items-center text-xs font-semibold text-teal-800">查看供应商单价</summary>
           <label>供应商单价 {{ row.source.currency || 'CNY' }}
             <input :value="row.price" :aria-label="row.source.id + '供应商单价'" readonly placeholder="未填写（待核价）">
-            <span class="mt-1 block text-xs text-slate-500">{{ row.action === 'PENDING' ? originalPrice(row.source) == null ? '原单未填写单价，可先入库，等待供应商补价' : '原单单价为0，未确认免费，等待供应商核实' : row.action === 'FREE' ? '供应商已明确确认免费' : '按供应商送货原价入库' }}</span>
+            <span class="mt-1 block text-xs text-slate-500">{{ row.action === 'PENDING' ? originalPrice(row.source) == null ? '原单未填写单价，可先入库，之后由仓库核价' : '原单单价为0，尚未确认免费，请转仓库核价' : row.action === 'FREE' ? '供应商已明确确认免费' : '按供应商送货原价入库' }}</span>
           </label>
           </component>
         </div>
@@ -321,9 +326,10 @@ async function download(line: UnifiedDeliveryLine) {
             <label>破损<input v-model.trim="row.damaged" :aria-label="row.source.id + '破损'" inputmode="decimal"></label>
             <label>拒收<input v-model.trim="row.rejected" :aria-label="row.source.id + '拒收'" inputmode="decimal"></label>
             <label>其他不可用<input v-model.trim="row.unusable" :aria-label="row.source.id + '不可用'" inputmode="decimal"></label>
-            <label v-if="row.source.source_kind === 'FORMAL'" class="sm:col-span-3">收货差异说明
-              <input v-model="row.difference" :aria-required="effective(row) !== scaled(row.received)" :aria-label="row.source.id + '差异说明'" maxlength="1000" placeholder="破损、拒收等情况请说明">
-            </label>
+            <div v-if="row.source.source_kind === 'FORMAL'" class="space-y-1 sm:col-span-3">
+              <label>收货差异说明（选填）<input v-model="row.difference" :aria-label="row.source.id + '差异说明'" maxlength="1000" placeholder="可点选下方常见理由或自行补充（选填）"></label>
+              <CartonReasonQuickPicks v-model="row.difference" :options="CARTON_REASON_PRESETS.receivingDiff" :disabled="busy" />
+            </div>
           </div>
         </details>
         <div v-show="quantityValid && inbound > 0n" class="space-y-1">
@@ -350,9 +356,10 @@ async function download(line: UnifiedDeliveryLine) {
           </label>
         </div>
       </details>
-      <label v-if="closingShortfall">短送结案原因（必填）
-        <input v-model="closeReason" aria-label="统一短送结束原因" :disabled="busy" minlength="4" maxlength="1000" required placeholder="填写至少四字原因">
-      </label>
+      <div v-if="closingShortfall" class="space-y-1">
+        <label>短送结案原因（选填）<input v-model="closeReason" aria-label="统一短送结束原因" :disabled="busy" maxlength="1000" placeholder="可点选下方常见理由或自行填写（选填）"></label>
+        <CartonReasonQuickPicks v-model="closeReason" :options="CARTON_REASON_PRESETS.receivingDiff" :disabled="busy" />
+      </div>
       <CartonSplitReceiptReview v-if="hasSplits" :factory="group.factory_id" :lines="splitLines" @update:confirmation="splitConfirmation = $event" />
       <p v-if="candidateLoading" class="text-xs">正在检查原收料记录…</p><p v-if="candidateError" role="alert" class="text-xs text-red-700">{{ candidateError }}<button type="button" class="ml-2 underline" @click="checkCandidates">重试</button></p><div v-if="usesFormalReceipt && group.formal && (candidates.length || group.formal.requires_receipt_link)" class="rounded-lg bg-amber-50 p-3 text-xs"><p>原收料可能已入库，后补凭证须关联原记录，避免重复记账。</p><Button type="button" variant="outline" size="sm" :disabled="busy" @click="emit('link-receipt', group.formal)">关联原收料</Button><label v-if="!group.formal.requires_receipt_link" class="mt-2 flex items-center gap-2"><input v-model="newDeliveryConfirmed" type="checkbox" class="!m-0 !min-h-0 !w-4">已核对，这是新一批实际到货</label></div>
       </div>

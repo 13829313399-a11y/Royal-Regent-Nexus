@@ -4,6 +4,7 @@ All permission predicates are applied before union, counts and pagination. There
 no per-notification permission loop and no writes in these queries.
 """
 from dataclasses import replace
+from functools import cached_property
 
 from sqlalchemy import String, and_, case, cast, exists, false, func, literal, or_, select, true, union_all
 from sqlalchemy.orm import aliased
@@ -197,10 +198,32 @@ def shipment_queries(user):
                      can_act=act, visible=act).where(or_(s.status == "SENT", and_(s.status == "RECEIVED", reversed_receipt)))
 
 
-def account_queries(db, user):
-    from app.services.position_workbench_read import visible_registration_ids
+class AccountVisibility:
+    """Reuse canonical account scope reads only inside one service call."""
+
+    def __init__(self, db, user):
+        self.db, self.user = db, user
+
+    @cached_property
+    def registration_ids(self):
+        from app.services.position_workbench_read import visible_registration_ids
+
+        return visible_registration_ids(self.db, self.user)
+
+    @cached_property
+    def reset_ids(self):
+        from app.services.system import can_access_password_reset_request, target_users_scopes
+
+        p = AuthPasswordResetRequest
+        scopes = target_users_scopes(self.db, select(p.user_id))
+        return [row.id for row in self.db.scalars(select(p))
+                if can_access_password_reset_request(self.db, self.user, row, target_scopes=scopes.get(row.user_id, set()))]
+
+
+def account_queries(db, user, visibility=None):
+    visibility = visibility or AccountVisibility(db, user)
     r = AuthRegistrationRequest
-    scope = true() if user is None else r.id.in_(visible_registration_ids(db, user))
+    scope = true() if user is None else r.id.in_(visibility.registration_ids)
     yield projection(module="account_requests", entity_id=r.id, stage="registration", factory=r.factory_id,
                      department=r.department, title="审核注册申请", reference=applicant_reference(r),
                      summary=literal("申请岗位：") + func.coalesce(func.nullif(func.trim(r.position), ""), "未填写") + "；请核对申请组织与任职资料。",
@@ -208,7 +231,7 @@ def account_queries(db, user):
     p = AuthPasswordResetRequest
     # IAM target scope includes scheduled/additional assignments. Reuse the
     # authoritative domain check; do not approximate it with a profile join.
-    reset_scope = reset_visibility(db, user)
+    reset_scope = true() if user is None else p.id.in_(visibility.reset_ids)
     yield projection(module="account_requests", entity_id=p.id, stage="password_reset", factory=p.factory_id,
                      department=p.department, title="核验密码重置申请", reference=applicant_reference(p),
                      summary=func.coalesce(func.nullif(func.trim(p.note), ""), "申请人未填写说明；请先核实本人身份，再审批密码重置。"), opened=p.submitted_at,
@@ -224,23 +247,7 @@ def account_queries(db, user):
 
 def applicant_reference(request):
     name, username = func.trim(request.display_name), func.trim(request.username)
-    return case((and_(name != "", name != username), name + "（" + username + "）"), else_=username)
-
-
-def reset_visibility(db, user, *, history=False):
-    from app.services.system import can_access_password_reset_request, target_users_scopes
-    if user is None: return true()
-    p = AuthPasswordResetRequest
-    targets = select(p.user_id)
-    if not history: targets = targets.where(p.status.in_(("pending", "approved")))
-    scopes = target_users_scopes(db, targets)
-    query = select(p)
-    if not history: query = query.where(p.status.in_(("pending", "approved")))
-    allowed = []
-    for row in db.scalars(query):
-        if can_access_password_reset_request(db, user, row, target_scopes=scopes.get(row.user_id, set())):
-            allowed.append(row.id)
-    return p.id.in_(allowed)
+    return case((username == "", name), (and_(name != "", name != username), name + "（" + username + "）"), else_=username)
 
 
 def identity_queries(db, user):
@@ -254,9 +261,18 @@ def identity_queries(db, user):
     r = AuthAccessRequest
     visible, actionable = true(), true()
     if user is not None:
+        if "system:user_manage" not in user.permissions:
+            return
+        related = db.execute(select(r.id, r.target_user_id).select_from(n).join(
+            r, r.id == PayloadValue(n.payload_json, literal("change_id")),
+        ).where(n.target_user_id == user.id, n.type == "identity_change_submitted",
+                r.request_type.like("identity:%")).distinct()).all()
+        if not related:
+            return
         from app.services.iam_workspace import Projection
         from app.services.identity_resolver import utc_now
-        changes = Projection(db, user, utc_now()).changes() if "system:user_manage" in user.permissions else []
+        changes = Projection(db, user, utc_now(), user_ids={uid for _, uid in related}).changes(
+            change_ids=[identifier for identifier, _ in related])
         visible = and_(n.target_user_id == user.id, r.id.in_([c["source_id"] for c in changes]))
         actionable = r.id.in_([c["source_id"] for c in changes if c["state"] == "actionable"])
     pending = r.lifecycle_state == "pending_approval"
@@ -321,17 +337,18 @@ def result_queries(user):
             m.event_type.in_(("生产开始", "生产完成回传", "生产完成撤回", "生产开始撤回", "生产派厂变更")))
 
 
-def current_query(db, user):
+def current_query(db, user, *, account_visibility=None):
     disabled = db.info.get("work_center_unavailable", set()) if user is not None else set()
-    queries = [q for name, build in providers(db, user) if name not in disabled for q in build()]
+    queries = [q for name, build in providers(db, user, account_visibility=account_visibility)
+               if name not in disabled for q in build()]
     if not queries:
         queries = [projection(module="", entity_id="", stage="", title="", reference="", visible=False)]
     return union_all(*queries).subquery("current_work")
 
 
-def providers(db, user):
+def providers(db, user, *, account_visibility=None):
     return (("molding", lambda: molding_queries(user)), ("internal_quote", lambda: quote_queries(user)),
-        ("carton_supplier", lambda: shipment_queries(user)), ("account_requests", lambda: account_queries(db, user)),
+        ("carton_supplier", lambda: shipment_queries(user)), ("account_requests", lambda: account_queries(db, user, account_visibility)),
         ("identity", lambda: identity_queries(db, user)), ("business_results", lambda: result_queries(user)),
         ("position_reviews", lambda: position_queries(db, user)),
         ("legacy_history", lambda: legacy_history_queries(user)), ("integrity", lambda: diagnostic_queries(user)))

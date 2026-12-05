@@ -34,10 +34,11 @@ export interface IssuePhotoDraft {
   requested: Record<string, string>
 }
 
-export async function readIssuePhoto(factory: string, file: File, signal: AbortSignal) {
+export async function readIssuePhoto(factory: string, file: File, signal: AbortSignal, allowServerVision = false) {
   const form = new FormData()
   form.append('factory_id', factory)
   form.append('file', file)
+  if (allowServerVision) form.append('allow_server_vision', 'true')
   const { data } = await http.post<IssuePhotoResult>('/carton-procurement/inventory/issue-photo', form, {
     headers: { 'Content-Type': 'multipart/form-data' }, signal, timeout: 55_000,
   })

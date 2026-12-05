@@ -148,12 +148,12 @@ def test_legacy_shared_mark_history_across_so_is_not_reassigned_to_either_so():
     }
     events = [SimpleNamespace(entity_id=old_key, detail_json=json.dumps({
         'batch_id': batch_id, 'source_sheet': 'ITEM', 'source_row': 4, 'marked': marked}),
-        actor_name='tester', created_at=str(index))
-        for index, (batch_id, marked) in enumerate([('batch-A', True), ('batch-B', False)])]
+        actor_name='tester', created_at=str(index), sequence=index)
+        for index, (batch_id, marked) in enumerate([('batch-A', True), ('batch-B', False)], start=1)]
     db = SimpleNamespace(get=lambda model, batch_id: batches[batch_id],
                          scalars=lambda query: SimpleNamespace(all=lambda: events))
     marks = schedule_order_marks(db, 'huaxing')
-    assert marks[old_key]['marked'] is False
+    assert marks[old_key]['marked'] is False and marks[old_key]['decision_sequence'] == 2
     assert identity(first) not in marks and identity(second) not in marks
 
 
@@ -236,7 +236,7 @@ def order(**updates):
     return fields | updates
 
 
-def match_with_orders(rows, *orders):
+def match_with_orders(rows, *orders, linked_orders=None):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
     from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch, CartonOrder, CartonOrderLine
@@ -253,7 +253,7 @@ def match_with_orders(rows, *orders):
                     item_no=values['item_no'], packaging_type='外箱', paper_quality='A33', specification='30*20*15',
                     usage_quantity=6, required_quantity=60, unit='个'))
             db.flush()
-            _match_rows(db, 'huaxing', 'WEEKLY_SCHEDULE', rows)
+            _match_rows(db, 'huaxing', 'WEEKLY_SCHEDULE', rows, linked_orders)
     finally:
         engine.dispose()
 
@@ -369,7 +369,11 @@ def test_uncertain_item_dates_preserve_evidence_without_guessing(raw, column, fi
     match_with_orders([row], order())
     assert row['order_id'] == 'o1'
     assert row['procurement_state'] == 'ORDERED'
-    assert row['match_status'] == 'REVIEW_REQUIRED'
+    # The weekly schedule still has a complete counterpart date and a placed
+    # purchase. The dedicated inspection import below retains its own warning.
+    assert row['match_status'] == 'MATCHED'
+    other_date = 'customer_due_date' if field == 'inspection_window' else 'inspection_window'
+    assert row[other_date] == ('2026-09-17' if column == 9 else '2026-09-10')
     _apply_inspection_reminders([row], advance_days=3, reference_date=date(2026, 9, 21))
     assert row['reminder_status'] == 'REVIEW_REQUIRED'
     assert not row.get('required_delivery_date')

@@ -4,6 +4,8 @@ import axios from 'axios'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
 import { Button } from '@/components/ui/button'
 import CartonOrderPaperEditor from './CartonOrderPaperEditor.vue'
+import CartonReasonQuickPicks from './CartonReasonQuickPicks.vue'
+import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
 import { cartonSpecialRequestsApi, type UnifiedOrderRef } from '@/api/cartonSpecialRequests'
 import { cartonBatchOrdersApi, type AppendBody, type BatchResult } from '@/api/cartonBatchOrders'
 import { appendDraft, appendItems, sumQuantity, pendingCartonBatches, type AppendDraft } from '@/features/carton-procurement/batchOrders'
@@ -76,7 +78,11 @@ async function submit() {
           <p v-if="error" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{{ error }}</p>
           <p v-if="frozen" role="status" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">上次提交结果待确认，已保留原追加内容。请使用“核对原提交结果”，不会再次追加；原提交未确认前不能修改内容。</p>
           <fieldset :disabled="busy || frozen || loading" class="space-y-4">
-            <label class="block text-xs font-semibold">统一追加原因（可逐单覆盖）<textarea v-model="reason" aria-label="批量追加原因" minlength="4" maxlength="500" rows="2" class="mt-2 w-full rounded-lg border p-3" placeholder="例如：客户增加需求" /></label>
+            <div class="space-y-1.5">
+              <label class="block text-xs font-semibold">统一追加原因（选填，可逐单覆盖）</label>
+              <CartonReasonQuickPicks v-model="reason" :options="CARTON_REASON_PRESETS.orderAppend" :disabled="busy || frozen || loading" />
+              <textarea v-model="reason" aria-label="批量追加原因" maxlength="500" rows="2" class="w-full rounded-lg border p-3 text-xs" placeholder="可点选上方常见理由，或自行填写（选填）" />
+            </div>
             <article v-for="row in drafts.filter(item => !item.removed)" :key="row.key" class="min-w-0 rounded-xl border">
               <div class="flex flex-wrap items-start justify-between gap-2 border-b bg-slate-50 p-3"><div class="min-w-0 break-words text-sm"><b>{{ row.contract || row.number }}</b><p v-if="row.contract" class="mt-1 text-xs text-slate-500">{{ row.number }} · {{ row.item }}</p></div><Button type="button" variant="ghost" size="sm" @click="row.removed = true">移出本次</Button></div>
               <div class="space-y-3 p-3">

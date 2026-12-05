@@ -14,7 +14,8 @@ from app.services import carton_supplier_portal as service
 from app.services import carton_supplier_delivery_import as delivery_import
 from app.services import carton_supplier_receipt_link as receipt_link
 from app.services import carton_supplier_settlement as settlement
-from app.schemas.carton_supplier_settlement import SupplierSettlementReview, MonthlySettlementAction
+from app.services import carton_monthly_settlement as monthly
+from app.schemas.carton_supplier_settlement import SupplierSettlementReview, MonthlySnapshotAction
 from app.schemas.carton_supplier_portal import SupplierMarkAssetOut, SupplierMarkCheckOut, SupplierMarkUploadOrderOut, SupplierMarkAssetUploadOut
 from app.services import carton_supplier_mark_check as mark_check
 from app.services import carton_supplier_mark_upload as mark_upload
@@ -58,42 +59,35 @@ def settlement_workspace(factory_id: str, period: str = Query(pattern=r"^\d{4}-(
     return settlement.supplier_workspace(db, user, factory_id, period, currency)
 
 
+@router.get("/monthly-settlements/export.xlsx")
+def monthly_export(factory_id: str, period: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"), currency: str = "CNY",
+                   scope: Literal["LIVE", "CONFIRMED", "FILTERED"] = "LIVE", version: int | None = Query(None, ge=1),
+                   customer_key: str = "", search: str = "", db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_monthly_export import export
+    service.supplier_access(db, user, factory_id, require_sources=False)
+    db.close()
+    return export(factory_id, period, currency, scope, version, customer_key, search, external=True)
+
+
 @router.get("/monthly-settlements/workspace")
 def monthly_settlement_workspace(factory_id: str, period: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
                                  currency: str = "CNY", db: Session = Depends(get_db),
                                  user: AuthContext = Depends(get_current_user)):
     """Read the shared month with supplier-safe source references and issue text."""
-    from app.services import carton_monthly_settlement as monthly
-    if not service.supplier_permission(user, "carton_supplier:read", factory_id):
-        raise HTTPException(403, "没有本厂供应商月结查看权限")
-    # Release the authorization connection before opening the reconciliation snapshot.
+    service.supplier_access(db, user, factory_id, require_sources=False)
+    authorized = service.supplier_permission(user, "carton_supplier:approve", factory_id)
     db.close()
-    data = monthly.read_workspace(factory_id, period, currency)
-    return {
-        "factory_id": data["factory_id"], "supplier_name": data["supplier_name"],
-        "period": data["period"], "currency": data["currency"], "read_only": True,
-        "status": data["status"], "stale": data["stale"],
-        "submitted_at": data["submitted_at"], "supplier_confirmed_at": data["supplier_confirmed_at"],
-        "disputed_reason": data["disputed_reason"], "locked_at": data["locked_at"],
-        "can_confirm": False,
-        "can_dispute": False,
-        "totals": data["totals"],
-        "customers": data["customers"],
-        "global_issues": ["有凭证的日期或归属待核实，请与仓库核对。"] if data["global_issues"] else [],
-        "lines": [monthly.supplier_line(line) for line in data["lines"]],
-    }
+    return monthly.public_workspace(monthly.read_workspace(factory_id, period, currency), external=True, authorized=authorized)
 
 
-@router.post("/monthly-settlements/confirm")
-def monthly_settlement_confirm(payload: MonthlySettlementAction, db: Session = Depends(get_db),
-                               user: AuthContext = Depends(get_current_user)):
-    raise HTTPException(410, "新月结确认已停用；本月对账仅供核对，请按原月结流程办理")
+@router.post("/monthly-settlements/confirm", dependencies=[Depends(monthly.whole_month_request)])
+def monthly_settlement_confirm(payload: MonthlySnapshotAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return monthly.snapshot_action(db, user, payload, monthly.CONFIRM_EVENT)
 
 
-@router.post("/monthly-settlements/dispute")
-def monthly_settlement_dispute(payload: MonthlySettlementAction, db: Session = Depends(get_db),
-                               user: AuthContext = Depends(get_current_user)):
-    raise HTTPException(410, "新月结异议已停用；本月对账仅供核对，请按原月结流程办理")
+@router.post("/monthly-settlements/dispute", dependencies=[Depends(monthly.whole_month_request)])
+def monthly_settlement_dispute(payload: MonthlySnapshotAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return monthly.snapshot_action(db, user, payload, monthly.DISPUTE_EVENT)
 
 
 @router.post("/settlements/{identifier}/review")
@@ -200,6 +194,8 @@ async def upload_carton_mark_assets(request: Request, factory_id: str = Form(...
         request_id: str = Form('', max_length=96, pattern=r'^[A-Za-z0-9_-]*$'), targets_json: str = Form(''),
         files: list[UploadFile] = File(...), db: Session = Depends(get_db),
         user: AuthContext = Depends(get_current_user)):
+    if len(files) != 1:
+        raise HTTPException(409, "请刷新页面后上传，系统会逐件保存并显示每件结果")
     orders = mark_upload.upload_orders(db, user, factory_id)
     from pydantic import TypeAdapter, ValidationError
     try:
@@ -208,8 +204,6 @@ async def upload_carton_mark_assets(request: Request, factory_id: str = Form(...
     except (ValueError, ValidationError) as exc:
         raise HTTPException(422, '关联目标参数不正确') from exc
     if targets is not None and (order_id or issue_id): raise HTTPException(422, '请仅选择一种关联参数')
-    if not 1 <= len(files) <= 50:
-        raise HTTPException(413, "每批须为 1–50 个箱唛文件")
     if bool(order_id) != bool(issue_id):
         raise HTTPException(422, "请选择当前版本的采购订单")
     if order_id and not any(order["id"] == order_id and order["issue_id"] == issue_id for order in orders):
@@ -225,10 +219,33 @@ async def upload_carton_mark_assets(request: Request, factory_id: str = Form(...
         contents.append((file.filename or "", content))
     db.rollback()
     parsed = await run_in_threadpool(mark_upload.recognize_batch, contents, orders)
+    return await run_in_threadpool(_save_supplier_mark_upload, db, request, factory_id, parsed, orders,
+                                   order_id, issue_id, shared_unbound, targets, request_id)
+
+
+def _save_supplier_mark_upload(db, request, factory, parsed, orders, order_id, issue_id, shared_unbound, targets, request_id):
+    from sqlalchemy.exc import OperationalError
+    from app.api.carton_mark import _upload_database_error
     from app.services.carton_special_requests import locked_actor
-    user = locked_actor(db, get_current_user(request, db), factory_id)
-    return mark_upload.save_batch(db, user, factory_id, parsed, orders, order_id, issue_id,
-        shared_unbound=shared_unbound, targets=targets, request_id=request_id)
+
+    try:
+        user = locked_actor(db, get_current_user(request, db), factory)
+        return mark_upload.save_batch(db, user, factory, parsed, orders, order_id, issue_id,
+                                      shared_unbound=shared_unbound, targets=targets, request_id=request_id)
+    except OperationalError as exc:
+        _upload_database_error(db, exc)
+
+
+@router.get("/carton-mark/assets/uploads/{request_id}", response_model=list[SupplierMarkAssetUploadOut])
+def supplier_mark_upload_result(request_id: str, factory_id: str, db: Session = Depends(get_db),
+                                user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_mark_associations import upload_receipt
+
+    service.supplier_access(db, user, factory_id)
+    result = upload_receipt(db, user, factory_id, "SUPPLIER_UPLOAD", request_id)
+    if not result:
+        raise HTTPException(404, "暂未查到本件保存结果")
+    return mark_upload.upload_outcomes(db, user, factory_id, result["outcomes"])
 
 
 @router.get("/carton-mark/templates", response_model=list[SupplierMarkTemplateOut])
@@ -541,17 +558,17 @@ def ship(payload: ShipmentCreate, db: Session = Depends(get_db), user: AuthConte
 
 
 @router.post("/shipments/import-preview")
-async def preview_shipment_import(file: UploadFile = File(...), row_selections: str = Form("[]"), db: Session = Depends(get_db),
+def preview_shipment_import(file: UploadFile = File(...), row_selections: str = Form("[]"), db: Session = Depends(get_db),
                                   user: AuthContext = Depends(get_current_user)):
     try:
         choices = json.loads(row_selections)
     except (ValueError, TypeError):
         raise HTTPException(422, "送货明细订单选择格式无效") from None
-    return delivery_import.preview(db, user, file.filename or "", await file.read(service.MAX_FILE + 1), choices)
+    return delivery_import.preview(db, user, file.filename or "", file.file.read(service.MAX_FILE + 1), choices)
 
 
 @router.post("/shipments/import-confirm")
-async def confirm_shipment_import(request: Request, file: UploadFile = File(...), sha256: str = Form(...),
+def confirm_shipment_import(request: Request, file: UploadFile = File(...), sha256: str = Form(...),
                                   selections: str = Form(...), row_selections: str = Form("[]"), db: Session = Depends(get_db),
                                   user: AuthContext = Depends(get_current_user)):
     try:
@@ -565,7 +582,7 @@ async def confirm_shipment_import(request: Request, file: UploadFile = File(...)
             raise ValueError()
     except (ValueError, TypeError, KeyError):
         raise HTTPException(422, "所选送货单格式无效") from None
-    return delivery_import.confirm(db, user, file.filename or "", await file.read(service.MAX_FILE + 1), sha256, keys, choices,
+    return delivery_import.confirm(db, user, file.filename or "", file.file.read(service.MAX_FILE + 1), sha256, keys, choices,
         refresh_actor=lambda: get_current_user(request, db))
 
 @router.get("/attachments/{attachment_id}")
@@ -623,8 +640,7 @@ def link_shipment_line(shipment_id: str, line_id: str, payload: ShipmentLineLink
 async def upload(order_id: str, factory_id: str = Form(...), file: UploadFile = File(...),
                  db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
     service.internal_permission(user, factory_id, "carton_procurement:order_write")
-    content = await file.read(service.MAX_FILE + 1)
-    return service.upload_attachment(db, user, factory_id, order_id, file.filename or "", content)
+    raise HTTPException(409, "历史订单附件仅供查阅，请从本单箱唛资料上传新版")
 
 @router.get("/internal/attachments/{attachment_id}")
 def internal_download(attachment_id: str, factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
