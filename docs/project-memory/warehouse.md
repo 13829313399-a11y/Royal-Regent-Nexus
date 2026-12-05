@@ -78,6 +78,10 @@
 
 手动同步按所选厂区授权。「立即同步」旁显示处理中和完成回执，完成回执包括拉取、导入和生成的 SO 排期。连接中断时按本次请求编号查同步历史。重复提交同一编号返回已有结果，单个 API 进程内同一厂区同时只执行一轮同步。定时收件由现有开关控制。[同步接口](../../backend/app/api/shipping_mail.py) · [同步服务](../../backend/app/services/shipping_mail_account_service.py) · [页面回归](../../src/features/shipping-management/__tests__/shippingMailSyncFeedback.spec.ts)
 
+## 船务表格桌面存档
+
+新生成的 SO 出货单、W217 车单、车的出货单、补料单、卡板对账表及货号映射 CSV，在运行船务服务的电脑上保存一份。路径为 `桌面/船务表格/YYYY年/MM月/表格类型/`，按生成时间归档，货号映射在类型目录下再分厂区。同名同内容复用已有副本，不同内容加序号保留。Windows 使用系统登记的桌面位置，可用 `SHIPPING_DESKTOP_DIR` 指定其他桌面目录。[归档服务](../../backend/app/services/shipping_exports.py)
+
 <a id="shipping-sheet-integers"></a>
 ## 船务出货单取整
 

@@ -46,6 +46,8 @@ def test_export_same_period_has_separate_factory_files(client, monkeypatch, tmp_
     from app.services import shipping_exports
 
     monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path)
+    desktop = tmp_path / 'desktop'
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(desktop))
     paths = {}
     for factory_id in ('huaxing', 'huadeng'):
         response = client.post('/api/shipping/code-mappings/export', json={
@@ -55,4 +57,6 @@ def test_export_same_period_has_separate_factory_files(client, monkeypatch, tmp_
         paths[factory_id] = Path(response.json()['path'])
     for factory_id, path in paths.items():
         assert path.parent.name == factory_id
+        archived, = desktop.glob(f'船务表格/*/*/货号映射/{factory_id}/{path.name}')
+        assert archived.read_bytes() == path.read_bytes()
         assert factory_id in path.read_text(encoding='utf-8-sig')

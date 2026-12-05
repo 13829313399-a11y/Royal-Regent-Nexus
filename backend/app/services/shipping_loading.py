@@ -1029,7 +1029,7 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
     db.add(sheet)
     db.commit()
     try:
-        shipping_exports.save_import_file(module, filename, content)
+        shipping_exports.save_generated_file(module, filename, content)
     except Exception:  # noqa: BLE001 - drop-folder copy is best effort
         pass
     return filename, content

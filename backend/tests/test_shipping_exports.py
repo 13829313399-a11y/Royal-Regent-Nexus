@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -56,7 +57,9 @@ def shipping_export_client(tmp_path, monkeypatch):
         engine.dispose()
 
 
-def test_saving_either_sheet_adds_huaxing_brands_to_the_shared_list(shipping_export_client):
+def test_saving_either_sheet_adds_huaxing_brands_to_the_shared_list(shipping_export_client, tmp_path, monkeypatch):
+    desktop = tmp_path / 'Desktop'
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(desktop))
     client, user = shipping_export_client
     root = '/api/shipping/loading-sheets'
     params = {'factory_id': 'huaxing'}
@@ -72,6 +75,7 @@ def test_saving_either_sheet_adds_huaxing_brands_to_the_shared_list(shipping_exp
         **params, 'header': {'brandName': 'Moonbeam Toys', 'brandNote': '旧车单品牌'},
     })
     assert truck.status_code == 200
+    assert {path.read_bytes() for path in desktop.rglob('*.xls')} == {so.content, truck.content}
     assert set(client.get(f'{root}/brands', params=params).json()['brands']) == {'星月客户', 'Moonbeam Toys'}
 
     repeated = client.post(f'{root}/export', json={
@@ -100,6 +104,25 @@ def test_failed_so_export_does_not_add_a_brand(shipping_export_client, monkeypat
     assert response.status_code == 500
     brands = client.get('/api/shipping/loading-sheets/brands', params={'factory_id': 'huaxing'})
     assert brands.json() == {'brands': []}
+
+
+def test_desktop_archives_by_generation_month_and_preserves_same_named_versions(tmp_path, monkeypatch):
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(tmp_path))
+    december = datetime(2026, 12, 31, 23, 59)
+    january = datetime(2027, 1, 1)
+    name = '26年W217车.xlsx'
+    def save(content):
+        return shipping_exports.save_desktop_copy('so_w217', name, content, december)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first, second, duplicate, other = pool.map(save, [b'first', b'second', b'first', b'other'])
+    assert duplicate == first
+    assert [path.read_bytes() for path in (first, second, other)] == [b'first', b'second', b'other']
+    folder = tmp_path / '船务表格' / '2026年' / '12月' / 'W217 车单'
+    assert set(folder.iterdir()) == {first, second, other}
+    next_month = shipping_exports.save_desktop_copy('so_w217', name, b'first', january)
+    assert next_month == tmp_path / '船务表格' / '2027年' / '01月' / 'W217 车单' / name
+    assert next_month.read_bytes() == b'first'
 
 
 def test_so_exports_archive_into_monthly_and_daily_folders_with_filing_code(tmp_path, monkeypatch):

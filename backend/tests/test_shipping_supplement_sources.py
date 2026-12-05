@@ -34,7 +34,7 @@ def test_select_exact_saved_truck_and_export_shipment_advice(monkeypatch, tmp_pa
     app.include_router(router)
     app.dependency_overrides[get_db] = session
     app.dependency_overrides[get_current_user] = lambda: user
-    monkeypatch.setattr(shipping_exports, 'save_import_file', lambda module, name, content: str(tmp_path / name))
+    monkeypatch.setattr(shipping_exports, 'save_import_file', lambda module, name, content, now=None: str(tmp_path / name))
     params = {'factory_id': 'huaxing'}
     root = '/api/shipping/loading-sheets'
     sources = f'{root}/supplement/truck-sources'

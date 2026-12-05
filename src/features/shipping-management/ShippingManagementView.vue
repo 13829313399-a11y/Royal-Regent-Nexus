@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
   ArrowLeft,
+  BookOpen,
   Building2,
   CalendarClock,
   ClipboardCheck,
@@ -31,6 +32,12 @@ import ShippingPalletStatsPanel from './ShippingPalletStatsPanel.vue'
 import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from './contracts'
 
 type ShippingPage = 'email' | 'orders' | 'so' | 'truck' | 'supplement' | 'customs' | 'codes' | 'master' | 'daily' | 'bills' | 'pallets'
+
+const shippingGuideUrl = import.meta.glob<string>('./assets/shipping-guide.ppt', {
+  eager: true,
+  import: 'default',
+  query: '?url',
+})['./assets/shipping-guide.ppt']
 
 const route = useRoute()
 const router = useRouter()
@@ -161,6 +168,16 @@ onBeforeUnmount(() => clearTimeout(feedbackTimer))
         </div>
 
         <div class="ml-auto flex flex-wrap items-center gap-2">
+          <a
+            v-if="profile && shippingGuideUrl"
+            :href="shippingGuideUrl"
+            download="船务指南.ppt"
+            title="下载船务指南（PPT）"
+            class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-semibold text-slate-700 hover:border-teal-300 hover:text-teal-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600"
+          >
+            <BookOpen class="size-4" aria-hidden="true" />
+            船务指南
+          </a>
           <label
             v-if="profile"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-medium text-slate-600"

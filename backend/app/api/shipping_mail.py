@@ -333,8 +333,8 @@ def supplement_export(db: Db, user: User, body: LoadingExportRequest):
         db, body.factory_id, body.taskId, body.header, body.lines, '.xlsx',
         f"{body.header.get('to') or 'PLAYMATE'}补料单.xlsx",
     )
-    saved_path = shipping_exports.save_import_file('supplement', name, content)
     shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'supplement', name, body.header, body.lines)
+    saved_path = shipping_exports.save_generated_file('supplement', name, content)
     return _export_response(
         name, content, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', saved_path,
     )
@@ -354,8 +354,8 @@ def bulk_truck_export(db: Db, user: User, body: LoadingExportRequest):
         f"{body.header.get('tableName') or '2026年盐田散货'}.xls",
     )
     content = shipping_bulk_truck.render_bulk_xlsx({**body.model_dump(), 'lines': lines})
-    saved_path = shipping_exports.save_import_file('truck_bulk', name, content)
     shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'truck_export', name, body.header, lines)
+    saved_path = shipping_exports.save_generated_file('truck_bulk', name, content)
     return _export_response(name, content, 'application/vnd.ms-excel', saved_path)
 
 
@@ -372,8 +372,8 @@ def truck_export(db: Db, user: User, body: LoadingExportRequest):
         f"{body.header.get('tableName') or '客上车'}.xls",
     )
     content = shipping_truck.render_truck_xls(body.model_dump())
-    saved_path = shipping_exports.save_import_file('truck_buzzbee', name, content)
     shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'truck_export', name, body.header, body.lines)
+    saved_path = shipping_exports.save_generated_file('truck_buzzbee', name, content)
     return _export_response(name, content, 'application/vnd.ms-excel', saved_path)
 
 
@@ -390,8 +390,8 @@ def zuru_export(db: Db, user: User, body: ZuruExportRequest):
         shipping_loading.sheet_xlsx_filename(body.header),
     )
     content = shipping_zuru.render_zuru_xlsx(body.model_dump())
-    saved_path = shipping_exports.save_import_file('so_zuru', filename, content)
     shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'so_zuru', filename, body.header, body.lines)
+    saved_path = shipping_exports.save_generated_file('so_zuru', filename, content)
     return _export_response(
         filename, content, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', saved_path,
     )
@@ -718,6 +718,7 @@ def pallet_stats_export(
         unit_price=unit_price,
         q=q,
     )
+    shipping_exports.save_desktop_copy('pallets', filename, content)
     return _export_response(
         filename,
         content,

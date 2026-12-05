@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 
 from app.models.shipping_mail import ShippingGeneratedDoc
-from app.services import file_open
+from app.services import file_open, shipping_exports
 from app.services.shipping_mail_service import authorize
 from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, cbm_formula, normalize_shipment_line, shipping_number
 from app.services.sparse_worksheet import insert_rows
@@ -426,11 +426,13 @@ def save_export(db, user, factory_id: str, draft: W217Draft) -> bytes:
     authorize_factory(user, factory_id, 'import')
     content = render_workbook(draft)
     record_id = f'w217-{uuid4().hex}'
+    generated_at = datetime.now()
     db.add(ShippingGeneratedDoc(
         id=record_id, factory_id=factory_id, task_id=record_id, module=MODULE, filename=FILENAME,
         header_json=json.dumps({**draft.header.model_dump(mode='json'), 'trackViews': True, 'cbmDivisor': CUBIC_FEET_PER_CBM}, ensure_ascii=False),
         lines_json=json.dumps(draft.model_dump(mode='json')['lines'], ensure_ascii=False),
-        created_at=datetime.now().isoformat(timespec='microseconds'), created_by=user.id,
+        created_at=generated_at.isoformat(timespec='microseconds'), created_by=user.id,
     ))
     db.commit()
+    shipping_exports.save_desktop_copy(MODULE, FILENAME, content, generated_at)
     return content

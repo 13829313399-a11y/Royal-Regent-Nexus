@@ -160,6 +160,7 @@ def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
     if task is None:
         return []
     created = []
+    workbooks = []
     for module in _modules(task):
         if modules and module not in modules:
             continue
@@ -194,11 +195,13 @@ def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
             )
             db.add(doc)
         try:
-            shipping_exports.save_import_file(module, doc.filename, _render_content(module, draft))
+            workbooks.append((module, doc.filename, _render_content(module, draft)))
         except Exception:  # noqa: BLE001 - export copy must not block generation
             pass
         created.append({'module': module, 'filename': doc.filename, 'id': doc.id})
     db.commit()
+    for module, filename, content in workbooks:
+        shipping_exports.save_generated_file(module, filename, content)
     return created
 
 

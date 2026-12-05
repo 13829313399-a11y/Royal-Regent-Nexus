@@ -118,7 +118,8 @@ def test_w217_expands_detail_area_and_preserves_shifted_footer_and_formulas():
     assert shipping_w217.parse_workbook(exported) == draft
 
 
-def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch):
+def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_path):
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(tmp_path))
     engine = create_engine('sqlite://', poolclass=StaticPool, connect_args={'check_same_thread': False})
     for model in (ShippingGeneratedDoc, ShippingLoadingSheet, ShippingTask, OrderLedgerLine):
         model.__table__.create(engine)
@@ -167,6 +168,8 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch):
             exported = client.post(f'{root}/export', json={**draft, **params})
             assert exported.status_code == 200
             assert exported.content.startswith(b'PK')
+            archived, = tmp_path.rglob(shipping_w217.FILENAME)
+            assert archived.read_bytes() == exported.content
             assert client.get(f'{root}/draft', params=params).json() == draft
             assert client.get('/api/shipping/loading-sheets/brands', params=params).json() == {'brands': ['测试客户']}
             book = load_workbook(BytesIO(exported.content))
