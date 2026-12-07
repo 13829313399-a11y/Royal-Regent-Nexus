@@ -56,7 +56,8 @@ def list_truck_sources(db, user, factory_id):
         if kind:
             lines = json.loads(record.lines_json)
             records.append({
-                'id': _selection_id(record, kind), 'kind': kind, 'filename': record.filename, 'createdAt': record.created_at,
+                'id': _selection_id(record, kind), 'kind': kind, 'createdAt': record.created_at,
+                'filename': shipping_w217.saved_filename(record, header) if kind == 'w217' else record.filename,
                 'vehicle': header.get('truckHead') or header.get('vehicle') or '',
                 'contractNos': _values(lines, 'contract'), 'filingCodes': _values(lines, 'filingCode', 'declareCode'),
                 'soNos': _values(lines, 'so'),

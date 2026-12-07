@@ -6,6 +6,7 @@ import type { LoadingDraft } from '@/api/shippingMail'
 
 const exportLoadingSheetMock = vi.hoisted(() => vi.fn())
 const listLoadingSheetsMock = vi.hoisted(() => vi.fn())
+const getNextCabinetNumberMock = vi.hoisted(() => vi.fn())
 const listShippingSheetBrandsMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../shipmentWeightMappings', () => ({
@@ -21,6 +22,7 @@ vi.mock('@/api/shippingMail', () => ({
   deleteLoadingSheet: vi.fn(),
   downloadLoadingSheet: vi.fn(),
   draftLoadingSheet: vi.fn(),
+  getNextCabinetNumber: getNextCabinetNumberMock,
   exportLoadingSheet: exportLoadingSheetMock,
   getLoadingSheet: vi.fn(),
   listLoadingSheets: listLoadingSheetsMock,
@@ -95,11 +97,37 @@ describe('ShippingLoadingSheetPanel', () => {
     listLoadingSheetsMock.mockReset()
     listLoadingSheetsMock.mockResolvedValue([])
     listShippingSheetBrandsMock.mockReset().mockResolvedValue([])
-    exportLoadingSheetMock.mockResolvedValue(new Blob(['xls-bytes']))
+    exportLoadingSheetMock.mockResolvedValue({ blob: new Blob(['xls-bytes']), number: 'W1' })
+    getNextCabinetNumberMock.mockReset().mockResolvedValue('W1')
     vi.stubGlobal('URL', {
       createObjectURL: vi.fn().mockReturnValue('blob:mock-xls'),
       revokeObjectURL: vi.fn(),
     })
+  })
+
+  it('shows the daily preview, reports the issued number and refreshes at Shanghai midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2026-12-31T15:59:59Z'))
+    getNextCabinetNumberMock.mockResolvedValueOnce('W7').mockResolvedValueOnce('W9').mockResolvedValue('W1')
+    exportLoadingSheetMock.mockResolvedValue({ blob: new Blob(['xls']), number: 'W8' })
+    const wrapper = mount(ShippingLoadingSheetPanel, {
+      props: { factoryId: 'huaxing', initialDraft: structuredClone(SAMPLE_DRAFT) },
+    })
+    try {
+      await flushPromises()
+      const field = wrapper.get('input[placeholder="生成时自动编号"]')
+      expect(field.attributes('readonly')).toBeDefined()
+      expect((field.element as HTMLInputElement).value).toBe('W7')
+      await wrapper.findAll('button').find(button => button.text().includes('导出柜货单'))!.trigger('click')
+      await flushPromises()
+      expect(wrapper.emitted('notify')).toContainEqual(['柜单 W8 已生成并下载。'])
+      expect((field.element as HTMLInputElement).value).toBe('W9')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect((field.element as HTMLInputElement).value).toBe('W1')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('keeps the recognized brand editable and exports a brand picked from the Huaxing list', async () => {

@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 EXPORT_ROOT = Path(r'D:\导入文件')
 FOLDERS = {
     'so_dk': 'SO 出货表',
+    'so_dk_mail': 'SO 出货表/邮件资料',
     'so_zuru': 'SO 出货表',
     'truck_buzzbee': '车的排出货表',
     'truck_bulk': '车的排出货表',
@@ -17,7 +18,7 @@ FOLDERS = {
     'supplement': '补料单',
     'customs': '通关一体化资料',
 }
-MONTHLY_SORTED_MODULES = {'so_dk', 'so_zuru', 'truck_buzzbee', 'truck_bulk', 'truck_export', 'supplement'}
+MONTHLY_SORTED_MODULES = {'so_dk', 'so_dk_mail', 'so_zuru', 'truck_buzzbee', 'truck_bulk', 'truck_export', 'supplement'}
 DESKTOP_FOLDERS = {**FOLDERS, 'so_w217': 'W217 车单', 'pallets': '卡板对账', 'codes': '货号映射'}
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,13 @@ def build_so_target(folder: Path, filename: str, now: datetime | None = None) ->
     current = now or datetime.now()
     month_dir = folder / f'{current.year}年{current.month:02d}月'
     return month_dir / _safe_name(filename)
+
+
+def archive_matches(target: Path, content: bytes) -> bool:
+    try:
+        return target.stat().st_size == len(content) and target.read_bytes() == content
+    except OSError:
+        return False
 
 
 def save_import_file(module: str, filename: str, content: bytes, now: datetime | None = None) -> str:

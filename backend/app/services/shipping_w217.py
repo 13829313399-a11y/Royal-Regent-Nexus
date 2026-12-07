@@ -19,6 +19,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 
+from app.core.time import business_now
 from app.models.shipping_mail import ShippingGeneratedDoc
 from app.services import file_open, shipping_exports
 from app.services.shipping_mail_service import authorize
@@ -27,7 +28,7 @@ from app.services.sparse_worksheet import insert_rows
 
 
 SHEET_NAME = '26年W217车'
-FILENAME = f'{SHEET_NAME}.xlsx'
+LEGACY_FILENAME = f'{SHEET_NAME}.xlsx'
 MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 MODULE = 'so_w217'
 TEMPLATE = Path(__file__).resolve().parent.parent / 'templates' / 'yan_tian_bulk_truck.xlsx'
@@ -134,6 +135,27 @@ def _line_values(lines: list[dict], field: str) -> list[str]:
     return list(dict.fromkeys(value for value in values if value))
 
 
+def _truck_filename(truck_head: str, year: int) -> str:
+    head = re.sub(r'\s+', '', truck_head).rstrip('车')
+    if not head:
+        return ''
+    head = re.sub(r'^w', 'W', head)
+    return shipping_exports._safe_name(f'{year % 100:02d}年{head}车.xlsx')
+
+
+def saved_filename(doc: ShippingGeneratedDoc, header: dict) -> str:
+    if doc.filename != LEGACY_FILENAME:
+        return doc.filename
+    # Older records all stored the template name, even for other truck numbers.
+    for stamp in (header.get('preparedDate'), doc.created_at):
+        try:
+            year = date.fromisoformat(str(stamp)[:10]).year
+        except ValueError:
+            continue
+        return _truck_filename(header.get('truckHead') or '', year) or doc.filename
+    return doc.filename
+
+
 def list_exports(db, user, factory_id: str) -> list[dict]:
     authorize_factory(user, factory_id)
     records = []
@@ -141,7 +163,7 @@ def list_exports(db, user, factory_id: str) -> list[dict]:
         header = json.loads(doc.header_json)
         lines = json.loads(doc.lines_json)
         records.append({
-            'id': doc.id, 'filename': doc.filename, 'createdAt': doc.created_at,
+            'id': doc.id, 'filename': saved_filename(doc, header), 'createdAt': doc.created_at,
             'trackViews': header.get('trackViews') is True,
             'truckHead': header.get('truckHead', ''), 'title': header.get('title', ''),
             'sheetDate': header.get('sheetDate'), 'lineCount': len(lines),
@@ -158,7 +180,8 @@ def saved_cbm_divisor(header: dict) -> float:
 
 def download_export(db, user, factory_id: str, export_id: str) -> tuple[str, bytes]:
     doc = _find_export(db, user, factory_id, export_id)
-    return doc.filename, render_workbook(_saved_draft(doc), divisor=saved_cbm_divisor(json.loads(doc.header_json)))
+    header = json.loads(doc.header_json)
+    return saved_filename(doc, header), render_workbook(_saved_draft(doc), divisor=saved_cbm_divisor(header))
 
 
 def open_export(db, user, factory_id: str, export_id: str) -> dict:
@@ -422,17 +445,21 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
         workbook.close()
 
 
-def save_export(db, user, factory_id: str, draft: W217Draft) -> bytes:
+def save_export(db, user, factory_id: str, draft: W217Draft) -> tuple[str, bytes]:
     authorize_factory(user, factory_id, 'import')
+    generated_at = business_now()
+    year = (draft.header.preparedDate or generated_at.date()).year
+    filename = _truck_filename(draft.header.truckHead, year)
+    if not filename:
+        raise HTTPException(422, '请填写车头注明后再生成 W 车出货单')
     content = render_workbook(draft)
     record_id = f'w217-{uuid4().hex}'
-    generated_at = datetime.now()
     db.add(ShippingGeneratedDoc(
-        id=record_id, factory_id=factory_id, task_id=record_id, module=MODULE, filename=FILENAME,
+        id=record_id, factory_id=factory_id, task_id=record_id, module=MODULE, filename=filename,
         header_json=json.dumps({**draft.header.model_dump(mode='json'), 'trackViews': True, 'cbmDivisor': CUBIC_FEET_PER_CBM}, ensure_ascii=False),
         lines_json=json.dumps(draft.model_dump(mode='json')['lines'], ensure_ascii=False),
-        created_at=generated_at.isoformat(timespec='microseconds'), created_by=user.id,
+        created_at=generated_at.replace(tzinfo=None).isoformat(timespec='microseconds'), created_by=user.id,
     ))
     db.commit()
-    shipping_exports.save_desktop_copy(MODULE, FILENAME, content, generated_at)
-    return content
+    shipping_exports.save_desktop_copy(MODULE, filename, content, generated_at)
+    return filename, content

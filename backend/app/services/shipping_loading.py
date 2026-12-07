@@ -10,10 +10,11 @@ from uuid import uuid4
 import xlrd
 import xlwt
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import select
 
+from app.core.time import business_now
 from app.models.shipping_mail import (
-    ShippingGeneratedDoc,
+    ShippingDkDailyNumber,
     ShippingLoadingSheet,
     ShippingMailItem,
     ShippingTask,
@@ -22,6 +23,7 @@ from app.models.customer_order_ledger import OrderLedgerLine
 from app.services.auth import AuthContext
 from app.services import file_open, shipping_exports
 from app.services.shipping_mail_service import authorize, task_fields
+from app.services.transaction_lock import lock_transaction
 from app.services.xls_formula import XlsFormula, write_xls_value
 from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots
 from app.services.shipping_sheet_numbers import normalize_shipment_line, normalize_shipment_volume, shipping_number, xls_cbm
@@ -31,48 +33,32 @@ PREPARERS = ('农建壮', '小美')
 DEPARTMENT = 'W'
 
 
-def _now() -> str:
-    return datetime.now().isoformat(timespec='seconds')
-
-
 def _new_id() -> str:
     return f'load-{uuid4().hex}'
 
 
 def _today() -> date:
-    return date.today()
+    return business_now().date()
 
 
-def next_number(db, factory_id: str, sheet_date: str | None = None) -> str:
-    day = sheet_date or _today().isoformat()
-    sheet_count = db.scalar(
-        select(func.count()).select_from(ShippingLoadingSheet).where(
-            ShippingLoadingSheet.factory_id == factory_id,
-            ShippingLoadingSheet.sheet_date == day,
-        )
-    ) or 0
-    doc_count = db.scalar(
-        select(func.count()).select_from(ShippingGeneratedDoc).where(
-            ShippingGeneratedDoc.factory_id == factory_id,
-            ShippingGeneratedDoc.module == 'so_dk',
-            ShippingGeneratedDoc.created_at.like(f'{day}%'),
-        )
-    ) or 0
-    return f'W{int(doc_count or sheet_count) + 1}'
+def _daily_counter(db, factory_id: str, day: str) -> ShippingDkDailyNumber:
+    counter = db.get(ShippingDkDailyNumber, (factory_id, day))
+    if counter is not None:
+        return counter
+    # On rollout, continue after the highest DK number already exported that day.
+    last = 0
+    for number, header in db.execute(select(ShippingLoadingSheet.number, ShippingLoadingSheet.header_json).where(
+        ShippingLoadingSheet.factory_id == factory_id, ShippingLoadingSheet.sheet_date == day,
+    )):
+        match = re.fullmatch(r'W\s*([0-9]+)', number.strip(), re.IGNORECASE)
+        if match and _sheet_variant(json.loads(header)) == 'dk':
+            last = max(last, int(match[1]))
+    return ShippingDkDailyNumber(factory_id=factory_id, business_day=day, last_number=last)
 
 
-def _existing_doc_number(db, factory_id: str, task_id: str) -> str:
-    row = db.scalar(select(ShippingGeneratedDoc).where(
-        ShippingGeneratedDoc.factory_id == factory_id,
-        ShippingGeneratedDoc.task_id == task_id,
-        ShippingGeneratedDoc.module == 'so_dk',
-    ).order_by(ShippingGeneratedDoc.created_at.desc()))
-    if row is None:
-        return ''
-    try:
-        return str((json.loads(row.header_json or '{}') or {}).get('number') or '')
-    except (TypeError, ValueError):
-        return ''
+def next_number(db, factory_id: str) -> str:
+    counter = _daily_counter(db, factory_id, _today().isoformat())
+    return f'W{counter.last_number + 1}'
 
 
 def _port_label(from_port: str) -> str:
@@ -302,7 +288,7 @@ def _header(task: ShippingTask, fields: dict, number: str) -> dict:
     }
 
 
-def draft(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
+def draft(db, user: AuthContext, factory_id: str, task_id: str, *, mail_source: bool = False) -> dict:
     authorize(user, factory_id, 'read')
     task = db.scalar(select(ShippingTask).where(ShippingTask.id == task_id, ShippingTask.factory_id == factory_id))
     if task is None:
@@ -325,7 +311,7 @@ def draft(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
             'cbm': _number(item.get('cbm')),
         }
         lines.append(line)
-    number = _existing_doc_number(db, factory_id, task.id) or next_number(db, factory_id)
+    number = '' if mail_source else next_number(db, factory_id)
     return {
         'number': number,
         'header': _header(task, fields, number),
@@ -990,7 +976,7 @@ def _sheet_filename(
     return f'{base}.xls'
 
 
-def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple[str, bytes]:
+def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple[str, bytes, str]:
     authorize(user, factory_id, 'import')
     header = payload.get('header') or {}
     lines = payload.get('lines') or []
@@ -1006,17 +992,26 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
     variant = 'hq' if str(payload.get('variant') or 'dk').lower() == 'hq' else 'dk'
     if variant == 'dk':
         lines = [_normalize_export_line(line) for line in lines]
+        lock_transaction(db, 'shipping-dk-number', factory_id)
+    issued_at = business_now()
+    day = issued_at.date().isoformat()
     header['_variant'] = variant
-    number = str(header.get('number') or '').strip() or next_number(db, factory_id)
+    if variant == 'dk':
+        counter = _daily_counter(db, factory_id, day)
+        counter.last_number += 1
+        db.add(counter)
+        number = f'W{counter.last_number}'
+    else:
+        number = str(header.get('number') or '').strip() or next_number(db, factory_id)
     header['number'] = number
     totals = compute_totals(lines)
     sheet = ShippingLoadingSheet(
         id=_new_id(), factory_id=factory_id, number=number,
-        sheet_date=_today().isoformat(), task_id=str(payload.get('taskId') or ''),
+        sheet_date=day, task_id=task_id,
         header_json=json.dumps(header, ensure_ascii=False),
         lines_json=json.dumps(lines, ensure_ascii=False),
         totals_json=json.dumps(totals, ensure_ascii=False),
-        created_by=user.id, created_at=_now(),
+        created_by=user.id, created_at=issued_at.replace(tzinfo=None).isoformat(timespec='microseconds'),
     )
     filename = _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=task_id)
     if variant == 'hq':
@@ -1032,7 +1027,7 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
         shipping_exports.save_generated_file(module, filename, content)
     except Exception:  # noqa: BLE001 - drop-folder copy is best effort
         pass
-    return filename, content
+    return filename, content, number
 
 
 def list_sheets(db, user: AuthContext, factory_id: str, limit: int = 50, variant: str | None = None) -> list[dict]:
@@ -1119,13 +1114,13 @@ def open_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
         safe = shipping_exports._safe_name(filename)
         target = next((item for item in export_root.glob(f'*年*月/{safe}') if item.exists()), target)
     if target.exists():
-        path = file_open.open_path(str(target))
-    else:
-        path = shipping_exports.save_import_file(module, filename, content) or file_open.open_bytes(filename, content)
-        if path and not Path(path).exists():
+        if variant == 'dk' and not shipping_exports.archive_matches(target, content):
             path = file_open.open_bytes(filename, content)
         else:
-            file_open.open_path(path)
+            path = file_open.open_path(str(target))
+    else:
+        saved = shipping_exports.save_import_file(module, filename, content)
+        path = file_open.open_path(saved) if saved and Path(saved).exists() else file_open.open_bytes(filename, content)
     return {'opened': True, 'path': path, 'filename': filename, 'sheets': file_open.workbook_preview(filename, content)}
 
 
@@ -1160,12 +1155,16 @@ def update_sheet_header(db, user: AuthContext, factory_id: str, sheet_id: str, p
 
 def delete_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
     authorize(user, factory_id, 'write')
+    lock_transaction(db, 'shipping-dk-number', factory_id)
     row = db.get(ShippingLoadingSheet, sheet_id)
     if row is None or row.factory_id != factory_id:
         raise HTTPException(404, '柜货单不存在')
     header = json.loads(row.header_json or '{}')
     lines = json.loads(row.lines_json or '[]')
     filenames = {_sheet_filename(header, lines), sheet_filename(header)}
+    if row.sheet_date == _today().isoformat() and _sheet_variant(header) == 'dk':
+        # Remember legacy numbers even if the first action after rollout is deletion.
+        db.add(_daily_counter(db, factory_id, row.sheet_date))
     db.delete(row)
     db.commit()
     so_dir = shipping_exports.EXPORT_ROOT / 'SO 出货表'

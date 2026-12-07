@@ -1,5 +1,16 @@
 import { http } from '../lib/http.js'
 
+export function shippingGuideDownloadUrl(factoryId: string) {
+  return http.getUri({ url: '/shipping/guide', params: { factory_id: factoryId } })
+}
+
+export async function openShippingGuide(factoryId: string) {
+  const { data } = await http.post<{ filename: string }>('/shipping/guide/open', null, {
+    params: { factory_id: factoryId },
+  })
+  return data
+}
+
 export interface ShippingMailLine {
   product_code?: string
   product_name?: string
@@ -431,15 +442,22 @@ export async function draftLoadingSheet(factoryId: string, taskId: string): Prom
   return data
 }
 
-export async function exportLoadingSheet(factoryId: string, draft: LoadingDraft, variant: 'dk' | 'hq' = 'dk'): Promise<Blob> {
-  const { data } = await http.post('/shipping/loading-sheets/export', {
+export async function getNextCabinetNumber(factoryId: string): Promise<string> {
+  const { data } = await http.get<{ number: string }>('/shipping/loading-sheets/next-number', {
+    params: { factory_id: factoryId },
+  })
+  return data.number
+}
+
+export async function exportLoadingSheet(factoryId: string, draft: LoadingDraft, variant: 'dk' | 'hq' = 'dk') {
+  const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/export', {
     factory_id: factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
     variant,
   }, { responseType: 'blob', timeout: 120_000 })
-  return data as Blob
+  return { blob: data, number: String(headers['x-cabinet-number'] || '') }
 }
 
 export interface ZuruLine {
@@ -742,12 +760,14 @@ export async function getW217Draft(factoryId: string): Promise<W217Draft> {
   return data
 }
 
-export async function exportW217Draft(factoryId: string, draft: W217Draft): Promise<Blob> {
-  const { data } = await http.post<Blob>('/shipping/loading-sheets/w217/export', {
+export async function exportW217Draft(factoryId: string, draft: W217Draft) {
+  const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/w217/export', {
     factory_id: factoryId,
     ...draft,
   }, { responseType: 'blob' })
-  return data
+  const encoded = String(headers['content-disposition'] ?? '').match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  if (!encoded) throw new Error('未收到 W 车文件名，请从导出记录下载')
+  return { blob: data, filename: decodeURIComponent(encoded) }
 }
 
 export interface W217ExportRecord {
@@ -1067,7 +1087,7 @@ export async function downloadGeneratedDoc(factoryId: string, docId: string) {
 
 export async function previewGeneratedDoc(factoryId: string, docId: string) {
   const { data } = await http.post<{ opened: boolean; path: string; filename?: string; sheets?: WorkbookPreviewSheet[] }>(
-    `/shipping/generated-docs/${docId}/preview`, null, { params: { factory_id: factoryId } },
+    `/shipping/generated-docs/${docId}/preview`, null, { params: { factory_id: factoryId }, timeout: 120_000 },
   )
   return data
 }

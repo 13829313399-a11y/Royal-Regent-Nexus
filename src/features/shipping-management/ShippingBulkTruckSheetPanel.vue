@@ -429,6 +429,13 @@ function updateHeaderBrand(brand: string) {
   }
 }
 
+function toDateTimeLocal(value: unknown) {
+  const text = String(value || '').trim()
+  if (!text) return ''
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return `${text}T00:00`
+  return text.slice(0, 16)
+}
+
 function syncTableName() {
   if (!draft.value) return
   const header = draft.value.header
@@ -593,7 +600,7 @@ watch(() => props.initialTaskId, (taskId) => {
             <input v-model="draft.header.vehicle" type="text" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">到货截止日期
-            <input v-model="draft.header.arrivalCutoff" type="text" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            <input type="datetime-local" :value="toDateTimeLocal(draft.header.arrivalCutoff)" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="draft.header.arrivalCutoff = ($event.target as HTMLInputElement).value">
           </label>
           <label class="text-[11px] text-slate-500">发车日期
             <input v-model="draft.header.sheetDate" type="date" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
@@ -619,7 +626,7 @@ watch(() => props.initialTaskId, (taskId) => {
             </select>
           </label>
           <label class="text-[11px] text-slate-500">截单日期
-            <input v-model="draft.header.cutoff" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            <input type="datetime-local" :value="toDateTimeLocal(draft.header.cutoff)" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="draft.header.cutoff = ($event.target as HTMLInputElement).value">
           </label>
           <label class="text-[11px] text-slate-500">车牌
             <input v-model="draft.header.plate" type="text" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">

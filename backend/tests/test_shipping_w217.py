@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from io import BytesIO
+from urllib.parse import unquote
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -130,7 +131,7 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
         ))
         db.add(ShippingGeneratedDoc(
             id='other-factory', factory_id='huadeng', task_id='other-factory', module=shipping_w217.MODULE,
-            filename=shipping_w217.FILENAME, header_json='{"brand":"其他厂区客户"}', lines_json='[]',
+            filename='26年W217车.xlsx', header_json='{"brand":"其他厂区客户"}', lines_json='[]',
             created_at='2026-10-31T12:00:00', created_by='test-user',
         ))
         db.commit()
@@ -161,6 +162,8 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             assert draft['header']['truckHead'] == 'W 217 车'
             assert client.get(f'{root}/draft', params=params).json()['lines'] == []
             draft['header'].update(brand='测试客户', transportCompany='测试运输', tradeTerm='EXW', preparer='谢小美')
+            draft['header'].update(truckHead='W 3330 车', preparedDate='2027-01-02', sheetDate='2026-12-31')
+            filename = '27年W3330车.xlsx'
             draft['lines'] = draft['lines'][1:] + [
                 {**draft['lines'][0], 'contract': 'ADD006'},
                 {**draft['lines'][0], 'contract': 'ADD007'},
@@ -168,7 +171,8 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             exported = client.post(f'{root}/export', json={**draft, **params})
             assert exported.status_code == 200
             assert exported.content.startswith(b'PK')
-            archived, = tmp_path.rglob(shipping_w217.FILENAME)
+            assert unquote(exported.headers['content-disposition']).endswith(filename)
+            archived, = tmp_path.rglob(filename)
             assert archived.read_bytes() == exported.content
             assert client.get(f'{root}/draft', params=params).json() == draft
             assert client.get('/api/shipping/loading-sheets/brands', params=params).json() == {'brands': ['测试客户']}
@@ -194,44 +198,50 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             assert client.get(history, params={'factory_id': 'huadeng'}).status_code == 404
             assert client.get(f'{history}/other-factory/download', params=params).status_code == 404
             assert client.get(f'{history}/cabinet/download', params=params).status_code == 404
+            missing_head = {**draft, 'header': {**draft['header'], 'truckHead': '  车 '}}
+            assert client.post(f'{root}/export', json={**missing_head, **params}).status_code == 422
             first = client.get(history, params=params).json()['records']
             assert len(first) == 1
             assert first[0]['id'] == w217_id
             assert first[0]['trackViews'] is True
-            assert first[0]['truckHead'] == 'W 217 车'
+            assert first[0]['truckHead'] == draft['header']['truckHead']
+            assert first[0]['filename'] == filename
             assert first[0]['contractNos'] == ['ADD006', 'ADD007']
             assert len(first[0]['filingCodes']) == 1
             assert first[0]['soNos']
 
             with Session(engine) as db:
                 legacy = db.get(ShippingGeneratedDoc, w217_id)
+                legacy.filename = '26年W217车.xlsx'
                 header = json.loads(legacy.header_json)
                 del header['cbmDivisor']
                 del header['trackViews']
                 legacy.header_json = json.dumps(header)
                 db.commit()
 
-            newer = {**draft, 'header': {**draft['header'], 'title': '第二次导出', 'titleEdited': True}}
+            newer = {**draft, 'header': {**draft['header'], 'title': '第二次导出', 'titleEdited': True, 'truckHead': ' w 007 '}}
             assert client.post(f'{root}/export', json={**newer, **params}).status_code == 200
             records = client.get(history, params=params).json()['records']
             assert [record['title'] for record in records] == ['第二次导出', draft['header']['title']]
             assert [record['trackViews'] for record in records] == [True, False]
+            assert [record['filename'] for record in records] == ['27年W007车.xlsx', filename]
             new_id = records[0]['id']
             download = client.get(f'{history}/{w217_id}/download', params=params)
             assert download.status_code == 200
+            assert unquote(download.headers['content-disposition']).endswith(filename)
             assert load_workbook(BytesIO(download.content)).active['K6'].value.endswith('O6/35.4))')
             assert download.headers['content-type'] == shipping_w217.MEDIA_TYPE
             assert shipping_w217.parse_workbook(download.content).model_dump(mode='json') == draft
 
             def open_file(filename, content, *, require_launch):
                 assert require_launch is True
-                assert filename == shipping_w217.FILENAME
+                assert filename == '27年W007车.xlsx'
                 assert shipping_w217.parse_workbook(content).header.title == '第二次导出'
                 return 'opened-copy.xlsx'
 
             monkeypatch.setattr(shipping_w217.file_open, 'open_bytes', open_file)
             opened = client.post(f'{history}/{new_id}/open', params=params)
-            assert opened.json() == {'filename': shipping_w217.FILENAME, 'path': 'opened-copy.xlsx'}
+            assert opened.json() == {'filename': '27年W007车.xlsx', 'path': 'opened-copy.xlsx'}
 
             def launch_failed(*args, **kwargs):
                 raise OSError('no application associated')

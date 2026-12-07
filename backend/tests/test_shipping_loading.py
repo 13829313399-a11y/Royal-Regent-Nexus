@@ -37,7 +37,7 @@ def test_draft_carries_source_metadata_for_each_cargo_line(monkeypatch):
     db = SimpleNamespace(scalar=lambda _query: task)
     monkeypatch.setattr(shipping_loading, 'authorize', lambda _user, _factory, _action: None)
     monkeypatch.setattr(shipping_loading, 'task_fields', lambda _db, _task: {'contract_no': 'header-contract'})
-    monkeypatch.setattr(shipping_loading, '_existing_doc_number', lambda *_args: 'W11')
+    monkeypatch.setattr(shipping_loading, 'next_number', lambda *_args: 'W11')
     monkeypatch.setattr(shipping_loading, '_header', lambda *_args: {})
 
     result = shipping_loading.draft(db, None, 'huaxing', task.id)

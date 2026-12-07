@@ -4,6 +4,7 @@ import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as shippingMailApi from '@/api/shippingMail'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import ShippingEmailImportPanel from '../ShippingEmailImportPanel.vue'
 import ShippingManagementView from '../ShippingManagementView.vue'
 
@@ -71,6 +72,24 @@ describe('shipping order management workspace', () => {
   beforeEach(() => {
     routeState.query = {}
     replaceMock.mockReset()
+  })
+
+  it('downloads the guide for readers and opens the editable original once for local writers', async () => {
+    const { wrapper } = mountView('huaxing')
+    expect(wrapper.get('a[title="下载最新版船务指南"]').attributes('href')).toContain('/shipping/guide?factory_id=huaxing')
+    useAuthStore().$patch({ permissions: ['shipping:read', 'shipping:write'], factoryScopes: ['huaxing'] })
+    await nextTick()
+    const result = deferred<{ filename: string }>()
+    const open = vi.spyOn(shippingMailApi, 'openShippingGuide').mockReturnValueOnce(result.promise)
+    const button = wrapper.get('button[title*="打开船务指南"]')
+    await button.trigger('click')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(open).toHaveBeenCalledExactlyOnceWith('huaxing')
+    result.resolve({ filename: '船务指南.ppt' })
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain('Ctrl+S')
+    expect(button.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('opens the email import page by default with upload, mailbox and record blocks', async () => {
@@ -162,7 +181,7 @@ describe('shipping order management workspace', () => {
       expect(replaceMock).toHaveBeenLastCalledWith({ query: { tab: 'so', sheet: 'w217' } })
       expect(getDoc).toHaveBeenCalledExactlyOnceWith('huaxing', 'selected-doc')
       expect(wrapper.findAll('button').find(button => button.text() === 'W车')?.attributes('aria-pressed')).toBe('true')
-      expect(wrapper.get('form[aria-label="26年W217车出货表"]').findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.get('form[aria-label="W 车出货表"]').findAll('tbody tr')).toHaveLength(1)
       expect(wrapper.text()).toContain('导入 W217 明细')
     } finally {
       wrapper.unmount()
@@ -319,7 +338,7 @@ describe('shipping order management workspace', () => {
       expect(wrapper.text()).toContain(column)
     }
 
-    await wrapper.get('input[aria-label="搜索合同号或货号"]').setValue('10201')
+    await wrapper.get('input[aria-label="搜索合同号或备案货号"]').setValue('10201')
     await wrapper.findAll('button').find((button) => button.text().trim() === '搜索')!.trigger('click')
     expect(rows(wrapper)).toHaveLength(1)
     expect(rows(wrapper)[0]!.text()).toContain('10201')
