@@ -1,3 +1,4 @@
+import { readCaixingMaterialChoice } from './caixingToolPlan'
 import { selectedPaperFactor, type PaperSelection } from './internalQuotePaper'
 import type { InternalQuoteSectionCode } from '@/types/internalQuoteDesk'
 import { normalizeDickieMapping, normalizeDickieMold, type DickieMapping, type DickieMoldSupplement } from './dickieQuote'
@@ -108,6 +109,7 @@ export interface EngineeringMoldRow extends QuotePricingMetadata {
   caixing_tool_plan_ref: string
   caixing_mold_cost_hkd: number
   caixing_customer_mold_cost_hkd: number
+  caixing_mold_price_mode?: 'auto' | 'manual'
 }
 export interface EngineeringProductionMoldCostRow { item: string; cost_rmb: number; import_batch_id?: string; mold_import_default_rmb?: string }
 export interface SalesDimensions { length: number; width: number; height: number }
@@ -1693,6 +1695,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
       machine_code: textValue(row.machine_code), target_output: numberValue(row.target_output), parts: engineeringMoldParts(row), source_row: numberValue(row.source_row),
       disney_mold_no: textValue(row.disney_mold_no), disney_parts: textValue(row.disney_parts), disney_material: textValue(row.disney_material), disney_cavities: numberValue(row.disney_cavities), disney_parts_per_shot: numberValue(row.disney_parts_per_shot), disney_tool_cost_usd: numberValue(row.disney_tool_cost_usd),
       dickie_project_name_en: textValue(row.dickie_project_name_en), dickie_mold_no: textValue(row.dickie_mold_no), dickie_parts_en: textValue(row.dickie_parts_en), dickie_resin: textValue(row.dickie_resin), dickie_mold_size: textValue(row.dickie_mold_size), dickie_mold_material: textValue(row.dickie_mold_material), dickie_cavities: numberValue(row.dickie_cavities), dickie_parts_per_shot: numberValue(row.dickie_parts_per_shot), dickie_mold_cost_hkd: numberValue(row.dickie_mold_cost_hkd), dickie_remark_en: textValue(row.dickie_remark_en),
+      ...(row.caixing_mold_price_mode === 'auto' || row.caixing_mold_price_mode === 'manual' ? { caixing_mold_price_mode: row.caixing_mold_price_mode } : {}),
       caixing_tool_plan_ref: textValue(row.caixing_tool_plan_ref), caixing_mold_cost_hkd: numberValue(row.caixing_mold_cost_hkd), caixing_customer_mold_cost_hkd: numberValue(row.caixing_customer_mold_cost_hkd),
     }))
     const hasProductionMoldCosts = Array.isArray(source.production_mold_costs)
@@ -1767,6 +1770,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
         ...(row.line_id ? { line_id: textValue(row.line_id) } : {}),
         ...(Array.isArray(row.material_choice_for) && (row.material_choice_for.length === 0 || row.material_choice_for.length === 2)
           && row.material_choice_for.every((value) => typeof value === 'string') ? { material_choice_for: [...row.material_choice_for] } : {}),
+        ...readCaixingMaterialChoice(row),
         ...(row.engineering_mold_id ? { engineering_mold_id: textValue(row.engineering_mold_id) } : {}),
         ...(Array.isArray(row.engineering_parts) ? { engineering_parts: engineeringMoldParts({ parts: row.engineering_parts }) } : {}),
         ...(row.cost_scope === 'huadeng_part' ? {
@@ -1794,6 +1798,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
         disney_mold_no: textValue(row.disney_mold_no), disney_resin_cost_usd_kg: numberValue(row.disney_resin_cost_usd_kg), disney_cycle_time_seconds: numberValue(row.disney_cycle_time_seconds), disney_labor_rate_usd_hr: numberValue(row.disney_labor_rate_usd_hr),
       })),
       blow_lines: rows(source.blow_lines).map((row) => ({
+        ...readCaixingMaterialChoice(row),
         ...importBatchMetadata(row),
         ...pricingMetadata(row, false),
         item: textValue(row.item ?? row.name), daily_capacity: textValue(row.daily_capacity ?? row.capacity), material: textValue(row.material), grade: textValue(row.grade),

@@ -269,7 +269,7 @@ SECTION_INPUT_CONTRACTS: dict[str, dict[str, Any]] = {
     },
     "engineering": {
         "materials": [{"item": "text", "category": "hardware|auxiliary|packaging; hardware is fixed", "specification": "text", "auxiliary_category": "五金(fixed for hardware)|吸塑|胶袋|彩盒/内卡|电池|利宝|电镀|其他外购", "quantity": "decimal>=0", "unit_price_rmb": "decimal>=0; original hardware source, original auxiliary RMB source or derived", "unit_price_hkd": "decimal>=0; original auxiliary HKD source or derived", "unit_price_source_currency": "RMB|HKD for auxiliary; omitted legacy rows prefer RMB unless only HKD exists", "loss_rate": "decimal>0; multiplier, default 1", "tax_rate_percent": "hardware fixed 13; others decimal>=0; record only", "remark": "text", "resin_processing_formula": {"scope": "optional; Huaxing BuzzBee auxiliary 其他外购 only", "material": "snapshot resin", "grade": "snapshot grade", "weight_g": "decimal>0 per piece", "labor_rmb": "decimal>=0 per piece", "price_hkd_lb": "derived from quote snapshot"}, "legacy_fields": "purpose/unit/material/surface_treatment/supplier/contact remain readable but are not editable or imported", "disney_description": "text", "disney_section": "product|package", "disney_unit_price_usd": "decimal>=0", "disney_included": "decimal>=0"}],
-        "molds": [{"item": "text", "mold_no": "text", "chinese_name": "text", "mold_base_type": "text", "mold_base_material": "text", "structure": "text", "process": "text", "material": "text", "material_type": "text", "color": "text", "cavity": "text", "quantity": "sets; record only", "net_weight_g": "decimal>=0", "cycle_time_seconds": "decimal>=0", "mold_size": "text", "mold_specification": "text", "image_reference": "section attachment name/reference", "cost_rmb": "whole-mold quote RMB", "remark": "text", "disney_mold_no": "text", "disney_parts": "text", "disney_material": "text", "disney_cavities": "decimal>0", "disney_parts_per_shot": "decimal>0", "disney_tool_cost_usd": "decimal>=0", "dickie_project_name_en": "English text", "dickie_mold_no": "text", "dickie_parts_en": "English text", "dickie_resin": "text", "dickie_mold_size": "text", "dickie_mold_material": "text", "dickie_cavities": "decimal>0", "dickie_parts_per_shot": "decimal>0", "dickie_mold_cost_hkd": "decimal>0", "dickie_remark_en": "English text", "caixing_tool_plan_ref": "text", "caixing_mold_cost_hkd": "decimal>=0", "caixing_customer_mold_cost_hkd": "decimal>0"}],
+        "molds": [{"item": "text", "mold_no": "text", "chinese_name": "text", "mold_base_type": "text", "mold_base_material": "text", "structure": "text", "process": "text", "material": "text", "material_type": "text", "color": "text", "cavity": "text", "quantity": "sets; record only", "net_weight_g": "decimal>=0", "cycle_time_seconds": "decimal>=0", "mold_size": "text", "mold_specification": "text", "image_reference": "section attachment name/reference", "cost_rmb": "whole-mold quote RMB", "remark": "text", "disney_mold_no": "text", "disney_parts": "text", "disney_material": "text", "disney_cavities": "decimal>0", "disney_parts_per_shot": "decimal>0", "disney_tool_cost_usd": "decimal>=0", "dickie_project_name_en": "English text", "dickie_mold_no": "text", "dickie_parts_en": "English text", "dickie_resin": "text", "dickie_mold_size": "text", "dickie_mold_material": "text", "dickie_cavities": "decimal>0", "dickie_parts_per_shot": "decimal>0", "dickie_mold_cost_hkd": "decimal>0", "dickie_remark_en": "English text", "caixing_tool_plan_ref": "text", "caixing_mold_cost_hkd": "decimal>=0", "caixing_customer_mold_cost_hkd": "decimal>=0", "caixing_mold_price_mode": "auto|manual"}],
         "mold_allocation_enabled": "boolean; default true; false preserves inputs but excludes all production mold/prototype/testing allocation",
         "production_mold_costs": [{"item": "text", "cost_rmb": "decimal>=0"}],
         "mold_fx_rmb_usd": "decimal>0; default frozen RMB/USD rate",
@@ -643,6 +643,36 @@ def _buzzbee_purchase_price(row, snapshot, context, fx):
     }
 
 
+def caixing_mold_price_mode(row, index):
+    label = f"模具第 {index + 1} 行报客模价"
+    mode = row.get("caixing_mold_price_mode")
+    amount = row.get("caixing_customer_mold_cost_hkd")
+    price = decimal_value(amount, label)
+    if mode is None:
+        return "manual" if price > ZERO else "auto"
+    if mode not in ("auto", "manual") or (mode == "manual" and amount in (None, "")):
+        raise CalculationInputError(f"{label}需填写有效金额或恢复默认")
+    return mode
+
+
+def _engineering_mold_prices(row, index, fx):
+    rmb = decimal_value(row.get("cost_rmb"), f"模具第 {index + 1} 行价格")
+    return rmb, rmb / fx
+
+
+def adopt_caixing_mold_prices(payload, snapshot):
+    fx = positive_value(snapshot.get("fx", {}).get("rmb_hkd"), "RMB/HKD 汇率")
+    for index, row in enumerate(payload.get("molds", []) or []):
+        if not isinstance(row, dict):
+            raise CalculationInputError(f"模具第 {index + 1} 行格式无效")
+        mode = caixing_mold_price_mode(row, index)
+        if mode == "auto":
+            _, price = _engineering_mold_prices(row, index, fx)
+        else:
+            price = decimal_value(row["caixing_customer_mold_cost_hkd"], "报客模价")
+        row.update(caixing_mold_price_mode=mode, caixing_customer_mold_cost_hkd=decimal_text(price))
+
+
 def adopt_engineering_formula_prices(payload, snapshot, context):
     """Keep saved unit-price fields in step with the quote's adopted references."""
     for row in payload.get("materials", []) or []:
@@ -745,8 +775,7 @@ def _engineering(payload: dict[str, Any], snapshot: dict[str, Any], result: dict
             if row.get("molding_profile") == "huadeng_parts_v1":
                 decimal_value(str(part.get("target_output") or "").strip(), f"模具第 {index + 1} 行第 {part_index + 1} 子件产能")
         quantity = decimal_value(row.get("quantity"), f"模具第 {index + 1} 行套数", "1")
-        cost_rmb = decimal_value(row.get("cost_rmb"), f"模具第 {index + 1} 行价格")
-        cost_hkd = cost_rmb / fx
+        cost_rmb, cost_hkd = _engineering_mold_prices(row, index, fx)
         mold_quote_total_rmb += cost_rmb
         result["line_breakdown"].append({
             "kind": "mold_quote",

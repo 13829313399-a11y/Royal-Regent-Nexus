@@ -34,7 +34,7 @@ import {
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { customerOrderApi } from '@/api/customerOrder'
-import { buzzbeeSchedule, importSummary } from '@/api/buzzbeeSchedule'
+import { buzzbeeSchedule, customerWorkbook, importSummary } from '@/api/buzzbeeSchedule'
 import type { MappedCustomerCode } from '@/api/customerOrder'
 import { customerOrderLedgerApi } from '@/api/customerOrderLedger'
 import type { CustomerOrderLedgerLine } from '@/api/customerOrderLedger'
@@ -848,12 +848,14 @@ const quantityReconciliationId = computed(() => quantityReconciliationRowId(
 // A receipt belongs to the exact reviewed inputs, including edits made during a request.
 const ledgerOutcome = ref<'saved' | 'partial' | 'previous' | null>(null)
 const confirmedOnlineSchedule = ref(false)
+const pendingScheduleRows = ref(0)
 let ledgerDraftRevision = 0
 let exportDraftRevision = 0
 function invalidateLedgerReceipt() {
   ledgerDraftRevision += 1
   ledgerOutcome.value = null
   confirmedOnlineSchedule.value = false
+  pendingScheduleRows.value = 0
 }
 watch([previewBatch, resolvedIssueKeys, manualOverrides, confirmationReason], () => {
   if (!props.integratedLedger) return
@@ -1246,6 +1248,7 @@ function getCustomerScheduleLabel(row: OrderRow) {
 }
 
 function clearPreviewState() {
+  scheduleItemChoices.value = {}
   warehouseSyncSequence += 1
   warehouseSyncController?.abort()
   warehouseSync.value = { state: 'idle', message: '' }
@@ -1314,19 +1317,39 @@ function isMacMetadataFile(file: File) {
 
 const onlineSyncStatus = ref('')
 const onlineSyncBusy = ref(false)
+const scheduleLanes = ref<string[]>([])
+const scheduleItemChoices = ref<Record<string,string>>({})
+function clearLedgerOutcomeForLane() {
+  invalidateLedgerReceipt()
+  exportDraftRevision++
+  scheduleGenerated.value = false
+  generatedScheduleBlob.value = null
+}
+const rowsNeedingLane = computed(() => scheduleLanes.value.length > 1 && sourceKind.value === 'formal'
+  ? (previewBatch.value?.rows ?? []).filter(r => r.row_role !== 'parent' && !scheduleLanes.value.includes(r.item_sheet_name)) : [])
+
 let syncSequence = 0
-const isOnlineBuzzBee = computed(() => !props.localOnly && props.factoryId === 'huaxing' && selectedCustomerCode.value === 'buzzbee')
-watch(isOnlineBuzzBee, () => { syncSequence++; onlineSyncStatus.value = ''; onlineSyncBusy.value = false })
-async function syncBuzzBeeFile(file: File) {
+const onlineWorkbookEnabled = computed(() => !props.localOnly && !!selectedCustomerCode.value)
+watch([() => props.factoryId, selectedCustomerCode], () => { syncSequence++; scheduleLanes.value = []; onlineSyncStatus.value = ''; onlineSyncBusy.value = false })
+function workbookFor(factory: string, customer: string) {
+  return factory === 'huaxing' && customer === 'buzzbee' ? buzzbeeSchedule : customerWorkbook(factory, customer)
+}
+async function syncUploadedSchedule(file: File) {
   const seq = ++syncSequence
   onlineSyncBusy.value = true
-  onlineSyncStatus.value = '正在同步至 BuzzBee 各客排期…'
+  const workbook = workbookFor(props.factoryId, selectedCustomerCode.value)
+  onlineSyncStatus.value = '正在同步至当前客户的各客排期…'
   try {
-    const settings = await buzzbeeSchedule.revisionSettings()
+    const settings = await workbook.revisionSettings()
     if (seq !== syncSequence) return
+    scheduleLanes.value = settings.item_sheets ?? []
     if (!settings.import_enabled) { onlineSyncStatus.value = '过渡期导入已关闭，当前文件仅用于 PO 处理。'; return }
-    const report = await buzzbeeSchedule.importFile(file, settings.import_token)
-    if (seq === syncSequence) onlineSyncStatus.value = importSummary(report)
+    const report = await workbook.importFile(file, settings.import_token, settings.revision)
+    if (seq === syncSequence) {
+      onlineSyncStatus.value = importSummary(report)
+      const current = await workbook.revisionSettings()
+      if (seq === syncSequence) scheduleLanes.value = current.item_sheets ?? []
+    }
   } catch (error) {
     if (seq === syncSequence) onlineSyncStatus.value = `线上排期同步失败：${getApiErrorMessage(error)}`
   } finally { if (seq === syncSequence) onlineSyncBusy.value = false }
@@ -1334,7 +1357,7 @@ async function syncBuzzBeeFile(file: File) {
 
 function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
   if (fileOperationBusy.value || files.length === 0) return
-  if (kind === 'schedule' && isOnlineBuzzBee.value && onlineSyncBusy.value) return
+  if (kind === 'schedule' && onlineWorkbookEnabled.value && onlineSyncBusy.value) return
   if (!selectedCustomer.value) {
     notify('请先选择当前厂区的客户，再导入文件。')
     return
@@ -1374,7 +1397,8 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
   else {
     const file = selectedFiles[0]!
     scheduleFile.value = file
-    if (isOnlineBuzzBee.value) void syncBuzzBeeFile(file)
+    if (onlineWorkbookEnabled.value && selectedFiles.length === 1) void syncUploadedSchedule(file)
+    else if (isZuru.value) onlineSyncStatus.value = '多份周排期作为本批 PO 的参照文件。'
     additionalSchedules.value = selectedFiles.slice(1)
     selectedScheduleFile.value = selectedFiles.map(file => file.name).join('；')
   }
@@ -1638,15 +1662,15 @@ async function confirmAndGenerateSchedule() {
   exportFailureMessage.value = ''
   try {
     const customerCode = requestedPreview.customer_code as CustomerOrderCustomerCode
-    if (customerCode === 'buzzbee' && requestedFactoryId === 'huaxing' && confirmedOnlineSchedule.value) {
-      const blob = await buzzbeeSchedule.exportBlob()
+    if (confirmedOnlineSchedule.value) {
+      const blob = await workbookFor(requestedFactoryId, customerCode).exportBlob()
       if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision || !confirmedOnlineSchedule.value) return
       generatedScheduleBlob.value = blob
       generatedScheduleFileName.value = requestedScheduleFile.name.replace(/\.xlsx$/i, '') + '_线上排期.xlsx'
       generatedPasswordRequired.value = false
       scheduleGenerated.value = true
       downloadGeneratedSchedule()
-      notify('已下载各客排期的当前版本。')
+      notify(pendingScheduleRows.value ? `已下载当前在线排期，本批有 ${pendingScheduleRows.value} 项仍待核对，请查看保存提醒。` : '已下载各客排期的当前版本。')
       return
     }
     const result = customerCode === 'dickie'
@@ -1796,6 +1820,7 @@ function selectReconciliationLine() {
 }
 
 async function confirmAndSaveOrder() {
+  if (onlineSyncBusy.value) { notify('请等待排期上传完成再确认订单。'); return }
   if (fileOperationBusy.value) return
   if (!previewBatch.value || poFiles.value.length === 0 || !scheduleFile.value) {
     notify('请先从“PO 与客户排期导入”完成真实解析。')
@@ -1826,6 +1851,9 @@ async function confirmAndSaveOrder() {
   payload.append('preview_fingerprint', requestedPreview.preview_fingerprint)
   payload.append('confirmation_reason', confirmationReason.value.trim())
   payload.append('source_kind', sourceKind.value)
+  const choices = Object.fromEntries(rowsNeedingLane.value.filter(r => scheduleItemChoices.value[r.id])
+    .map(r => [r.id,scheduleItemChoices.value[r.id]]))
+  if (Object.keys(choices).length) payload.append('schedule_item_choices', JSON.stringify(choices))
   if (reconciliation.value.enabled) {
     payload.append('reconcile_line_id', reconciliation.value.lineId)
     payload.append('expected_revision', String(reconciliation.value.expectedRevision))
@@ -1844,7 +1872,8 @@ async function confirmAndSaveOrder() {
     }
     ledgerOutcome.value = result.unapplied_count ? 'partial' : 'saved'
     const sync = result.schedule_sync
-    confirmedOnlineSchedule.value = Boolean(sync?.initialized)
+    confirmedOnlineSchedule.value = Boolean(sync?.initialized && !sync.native_output_required)
+    pendingScheduleRows.value = sync?.pending ?? 0
     warehouseUpload = null
     showWarehouseSync(result.warehouse_sync, 'GENERATED')
     if (result.warnings?.length) {
@@ -2177,12 +2206,12 @@ onBeforeUnmount(() => {
                 <div class="upload-card__icon upload-card__icon--green"><Layers3 aria-hidden="true" /></div>
                 <h3>{{ isZuru ? "导入原有ZURU排期（可多选）" : "导入客户现有排期" }}</h3>
                 <p>{{ selectedCustomer ? `目标：${selectedCustomer.templateDescription}；${isZuru ? '最多10份原周排期作参照，原文件不会被修改。' : selectedCustomer.code === 'edu' ? '按货号归组到绿色备料行上方，并同步三张排期与PO订单。' : '仅在“取消单”上方追加，写入可取得的映射字段。'}` : '请先选择客户，再导入河源业务统一排期。' }}</p>
-                <p v-if="isOnlineBuzzBee">选择排期文件后会同步到华兴 BuzzBee「各客排期」。</p>
-                <p v-if="isOnlineBuzzBee && onlineSyncStatus" role="status">{{ onlineSyncStatus }}</p>
+                <p v-if="onlineWorkbookEnabled">选择排期后会按上传文件更新当前客户的「各客排期」。</p>
+                <p v-if="onlineWorkbookEnabled && onlineSyncStatus" role="status">{{ onlineSyncStatus }}</p>
                 <strong>{{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</strong>
                 <div v-if="scheduleFile"><button v-for="(file, index) in [scheduleFile, ...additionalSchedules]" :key="index" type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除排期 ${file.name}`" @click="removeImportFile('schedule', index)">移除 {{ file.name }}</button></div>
                 <small>{{ isZuru ? '生成新单汇总和原格式复制页；资料缺失可留空，后续在Excel补填。' : localOnly ? '生成新的排期副本；保存的订单保留在本机台账。' : '解析后自动同步到纸箱仓库；保存订单或生成新排期后自动更新。' }}</small>
-                <button type="button" class="button button--secondary" :disabled="!selectedCustomer || fileOperationBusy || (isOnlineBuzzBee && onlineSyncBusy)" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
+                <button type="button" class="button button--secondary" :disabled="!selectedCustomer || fileOperationBusy || (onlineWorkbookEnabled && onlineSyncBusy)" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
                 <input ref="scheduleInput" class="visually-hidden" type="file" :multiple="isZuru" :accept="selectedCustomer?.scheduleAccept || '.xlsx'" @change="handleSelectedFile('schedule', $event)">
               </article>
             </div>
@@ -2406,6 +2435,14 @@ onBeforeUnmount(() => {
           </div>
         </article>
 
+        <article v-if="rowsNeedingLane.length" class="panel-card">
+          <header class="panel-card__head"><div><h3>在线排期的 ITEM 分类</h3><p>暂未确定的明细可先登记主表，补选后再次确认即可补齐 ITEM。</p></div></header>
+          <label v-for="row in rowsNeedingLane" :key="row.id" class="mapping-card">{{ row.po_no || row.contract_no }} · {{ row.product_no }}
+            <select :value="scheduleItemChoices[row.id] || ''" :disabled="fileOperationBusy" @change="scheduleItemChoices[row.id] = ($event.target as HTMLSelectElement).value; clearLedgerOutcomeForLane()">
+              <option value="">待定 ITEM 分类</option><option v-for="name in scheduleLanes" :key="name" :value="name">{{ name }}</option>
+            </select>
+          </label>
+        </article>
         <article v-if="previewBatch && ['dickie', 'seasons', 'barter', 'maxx', 'shushupapa'].includes(previewBatch.customer_code)" class="panel-card" data-testid="customer-order-extra-fields">
           <header class="panel-card__head"><div><h3>客户补充信息</h3><p>日期码可在“更正日期/补录字段”中补填。单价以原单各 PO 明细为准。</p></div></header>
           <div v-for="row in previewBatch.rows" :key="row.id" class="mapping-card">

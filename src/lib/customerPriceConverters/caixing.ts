@@ -1,3 +1,4 @@
+import { caixingPlanRows, type CaixingTemplate } from '../caixingToolPlan'
 import { pricingRate, assertPricingCustomer, type CustomerPricingSettings } from './pricingSettings'
 import {
   XLSX_STYLE,
@@ -12,7 +13,7 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import type { P4InternalQuoteArtifact, P4SectionCode } from './p4Artifact'
 import { extractYinhuiProductImage, type YinhuiProductImage } from './yinhuiTemplate'
 
-export type CaixingProductType = 'plastic' | 'plush'
+export type CaixingProductType = CaixingTemplate
 
 type DetailCompareStatus = '上调' | '下调' | '持平'
 
@@ -44,7 +45,10 @@ interface CaixingInjectionRow {
   material: string
   displayMaterial: string
   weightG: number
-  machineTons: number
+  machineTons: number | string
+  templateMaterialName?: string
+  piecesPerProduct?: number
+  quotedBlowCost?: boolean
   setsPerShot: number
   partsPerShot: number
   targetYield: number
@@ -55,6 +59,7 @@ interface CaixingInjectionRow {
   cycleSeconds: number
   moldCostHkd: number
   customerMoldCostHkd: number
+  savedToolingCostHkd?: number
   processType?: 'IN' | 'BL' | 'CP' | 'DC' | 'RC'
   toolNo?: string
   skuNo?: string
@@ -217,9 +222,9 @@ function toText(value: XlsxCellValue) {
   return String(value ?? '').trim()
 }
 
-function toNumber(value: XlsxCellValue) {
+function optionalNumber(value: XlsxCellValue) {
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : 0
+    return Number.isFinite(value) ? value : undefined
   }
 
   const normalized = String(value ?? '')
@@ -227,12 +232,13 @@ function toNumber(value: XlsxCellValue) {
     .replace(/%$/, '')
     .trim()
 
-  if (!normalized) {
-    return 0
-  }
-
+  if (!normalized) return undefined
   const parsed = Number(normalized)
-  return Number.isFinite(parsed) ? parsed : 0
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function toNumber(value: XlsxCellValue) {
+  return optionalNumber(value) ?? 0
 }
 
 function round(value: number, precision = 4) {
@@ -468,6 +474,7 @@ function parseInjectionRows(rows: XlsxCellValue[][], headerRow: number) {
       cycleSeconds: toNumber(row[13]),
       moldCostHkd: toNumber(row[14]),
       customerMoldCostHkd: toNumber(row[15]),
+      savedToolingCostHkd: optionalNumber(row[15]),
     })
   }
 
@@ -608,6 +615,10 @@ function getMoldingProcessRows(costRows: CaixingCostRow[]): CaixingMoldingProces
 
 function templateMoldingProcessRows(data: CaixingQuoteData) {
   return data.injectionRows.some((row) => row.processType) ? [] : getMoldingProcessRows(data.costRows)
+}
+
+function toolingPriceCell(item: CaixingInjectionRow) {
+  return item.savedToolingCostHkd ?? (item.customerMoldCostHkd || item.moldCostHkd || null)
 }
 
 function templateToolPlanRowCount(data: CaixingQuoteData) {
@@ -1584,7 +1595,7 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
     if (p4 && row.materialCode && row.material) {
       const code = row.materialCode
       if (code < 1 || code > 14) throw new Error(`彩星 Tool Plan ${row.lineNo} 的材料编号不在模板范围内`)
-      const name = normalizeMaterialName(row.material)
+      const name = row.templateMaterialName ?? normalizeMaterialName(row.material)
       const previousName = materialNames.get(code)
       if (previousName && previousName !== name) {
         throw new Error(`彩星材料编号 ${code} 对应了不同料型，请核对 Tool Plan 的料型与引用料价`)
@@ -1592,7 +1603,7 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
       materialNames.set(code, name)
     }
     const materialPrice = row.materialUnitPriceHkdKg ?? (p4 && row.materialCostHkd > 0 && row.weightG > 0
-      ? row.materialCostHkd / (row.weightG / 1000 * (1 + scrap)) : undefined)
+      ? row.materialCostHkd / ((row.piecesPerProduct ?? 1) * row.weightG / 1000 * (1 + scrap)) : undefined)
     if (materialPrice !== undefined) {
       const code = row.materialCode ?? 0
       if (code < 1 || code > 14) throw new Error(`彩星 Tool Plan ${row.lineNo} 的材料编号不在模板范围内`)
@@ -1602,8 +1613,9 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
       }
       if (previous === undefined || row.materialUnitPriceHkdKg !== undefined) materialPrices.set(code, materialPrice)
     }
+    if (row.quotedBlowCost) return
     const machinePrice = row.machineHourlyHkd ?? (p4 && row.moldingCostHkd > 0 && row.cycleSeconds > 0
-      ? row.moldingCostHkd * 3600 * row.setsPerShot / row.cycleSeconds : undefined)
+      ? row.moldingCostHkd * 3600 * row.setsPerShot / (row.cycleSeconds * (row.piecesPerProduct ?? 1)) : undefined)
     if (machinePrice !== undefined) {
       const size = row.processType && row.processType !== 'IN' ? row.processType : String(row.machineTons)
       if (!machineRows.includes(size)) throw new Error(`彩星 Tool Plan ${row.lineNo} 的啤机规格 ${size} 不在客户模板范围内`)
@@ -1617,12 +1629,13 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
   if (p4) data.injectionRows.forEach((row) => {
     const code = row.materialCode ?? 0
     const materialPrice = materialPrices.get(code)
-    if (materialPrice !== undefined && roundMoney(row.weightG / 1000 * (1 + scrap) * round(materialPrice, 6)) !== roundMoney(row.materialCostHkd)) {
+    if (materialPrice !== undefined && roundMoney((row.piecesPerProduct ?? 1) * row.weightG / 1000 * (1 + scrap) * round(materialPrice, 6)) !== roundMoney(row.materialCostHkd)) {
       throw new Error(`彩星 Tool Plan ${row.lineNo} 的料金额与材料编号 ${code} 共用单价重算不一致，请核对料价`)
     }
     const size = row.processType && row.processType !== 'IN' ? row.processType : String(row.machineTons)
+    if (row.quotedBlowCost) return
     const machinePrice = machinePrices.get(size)
-    if (machinePrice !== undefined && roundMoney(row.cycleSeconds / 3600 * round(machinePrice, 6) / row.setsPerShot) !== roundMoney(row.moldingCostHkd)) {
+    if (machinePrice !== undefined && roundMoney((row.piecesPerProduct ?? 1) * row.cycleSeconds / 3600 * round(machinePrice, 6) / row.setsPerShot) !== roundMoney(row.moldingCostHkd)) {
       throw new Error(`彩星 Tool Plan ${row.lineNo} 的啤工与机型 ${size} 共用小时价重算不一致，请核对啤机日价`)
     }
   })
@@ -1632,17 +1645,19 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
     patch(summarySheet, `E${row}`, scrap)
     patch(summarySheet, `F${row}`, round(value, 6))
   })
-  if (p4) machineRows.forEach((size, index) => patch(summarySheet, `G${firstMaterialRow + index}`, /^\d+$/.test(size) ? Number(size) : size))
+  if (p4) machineRows.forEach((size, index) => patch(summarySheet, `G${firstMaterialRow + index}`, /^\d+(?:\.\d+)?$/.test(size) ? Number(size) : size))
   machinePrices.forEach((value, size) => patch(summarySheet, `H${firstMaterialRow + machineRows.indexOf(size)}`, round(value, 6)))
 }
 
-function caixingToolMaterialFormula(row: number, firstRateRow: number) {
+function caixingToolMaterialFormula(row: number, firstRateRow: number, quantity = 1) {
+  const use = quantity === 1 ? '' : `*${quantity}`
   const range = `Summary!$C$${firstRateRow}:$F$${firstRateRow + 13}`
-  return `IF(D${row}=0,IF(G${row}=$E$4,IF(OR(J${row}=0,K${row}=0),"",(J${row}/1000)*(1+VLOOKUP(K${row},${range},3))*VLOOKUP(K${row},${range},4)),""),"Dup Tool")`
+  return `IF(D${row}=0,IF(G${row}=$E$4,IF(OR(J${row}=0,K${row}=0),"",(J${row}/1000)*(1+VLOOKUP(K${row},${range},3))*VLOOKUP(K${row},${range},4)${use}),""),"Dup Tool")`
 }
 
-function caixingToolProcessFormula(row: number, firstRateRow: number) {
-  return `IF(D${row}=0,IF(A${row}=0,"",IF(OR(B${row}="IN",B${row}="BL",B${row}="CP",B${row}="DC",B${row}="RC"),((P${row}/3600)*(IF(B${row}="IN",VLOOKUP(O${row},Summary!$G$${firstRateRow}:$H$${firstRateRow + 9},2,FALSE)/I${row},VLOOKUP(B${row},Summary!$G$${firstRateRow + 10}:$H$${firstRateRow + 13},2,FALSE)/I${row}))),"Typ ??")),"Dup.Tool")`
+function caixingToolProcessFormula(row: number, firstRateRow: number, quantity = 1) {
+  const use = quantity === 1 ? '' : `*${quantity}`
+  return `IF(D${row}=0,IF(A${row}=0,"",IF(OR(B${row}="IN",B${row}="BL",B${row}="CP",B${row}="DC",B${row}="RC"),((P${row}/3600)${use}*(IF(B${row}="IN",VLOOKUP(O${row},Summary!$G$${firstRateRow}:$H$${firstRateRow + 9},2,FALSE)/I${row},VLOOKUP(B${row},Summary!$G$${firstRateRow + 10}:$H$${firstRateRow + 13},2,FALSE)/I${row}))),"Typ ??")),"Dup.Tool")`
 }
 
 function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerPricingSettings) {
@@ -1802,7 +1817,7 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
     patch(toolSheet, `A${rowNumber}`, lineNo)
     patch(toolSheet, `B${rowNumber}`, item.processType ?? 'IN')
     patch(toolSheet, `C${rowNumber}`, item.toolNo || null)
-    patch(toolSheet, `E${rowNumber}`, item.customerMoldCostHkd || item.moldCostHkd || null, 508)
+    patch(toolSheet, `E${rowNumber}`, toolingPriceCell(item), 508)
     patch(toolSheet, `F${rowNumber}`, item.name)
     patch(toolSheet, `G${rowNumber}`, item.skuNo || metadata.itemNo)
     patch(toolSheet, `H${rowNumber}`, item.cavities || item.partsPerShot || 1)
@@ -1811,11 +1826,11 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
     patch(toolSheet, `K${rowNumber}`, item.materialCode || (item.material ? getTemplateMaterialCode(item.material) : null))
     patch(toolSheet, `L${rowNumber}`, item.displayMaterial || null)
     patch(toolSheet, `M${rowNumber}`, item.color || null)
-    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 40))
+    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 40, item.piecesPerProduct))
     else patch(toolSheet, `N${rowNumber}`, item.materialCostHkd)
     patch(toolSheet, `O${rowNumber}`, item.processType && item.processType !== 'IN' ? item.processType : item.machineTons || null)
     patch(toolSheet, `P${rowNumber}`, item.cycleSeconds || null)
-    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 40))
+    if (metadata.sourceSheetName === 'P4 v2' && !item.quotedBlowCost) formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 40, item.piecesPerProduct))
     else patch(toolSheet, `Q${rowNumber}`, item.moldingCostHkd)
   })
 
@@ -2074,7 +2089,7 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
     patch(toolSheet, `A${rowNumber}`, lineNo)
     patch(toolSheet, `B${rowNumber}`, item.processType ?? 'IN')
     patch(toolSheet, `C${rowNumber}`, item.toolNo || null)
-    patch(toolSheet, `E${rowNumber}`, item.customerMoldCostHkd || item.moldCostHkd || null, 533)
+    patch(toolSheet, `E${rowNumber}`, toolingPriceCell(item), 533)
     patch(toolSheet, `F${rowNumber}`, item.name)
     patch(toolSheet, `G${rowNumber}`, item.skuNo || metadata.itemNo)
     patch(toolSheet, `H${rowNumber}`, item.cavities || item.partsPerShot || 1)
@@ -2083,11 +2098,11 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
     patch(toolSheet, `K${rowNumber}`, item.materialCode || (item.material ? getTemplateMaterialCode(item.material, 'plush') : null))
     patch(toolSheet, `L${rowNumber}`, item.displayMaterial || null)
     patch(toolSheet, `M${rowNumber}`, item.color || null)
-    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 44))
+    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 44, item.piecesPerProduct))
     else patch(toolSheet, `N${rowNumber}`, item.materialCostHkd)
     patch(toolSheet, `O${rowNumber}`, item.processType && item.processType !== 'IN' ? item.processType : item.machineTons || null)
     patch(toolSheet, `P${rowNumber}`, item.cycleSeconds || null)
-    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 44))
+    if (metadata.sourceSheetName === 'P4 v2' && !item.quotedBlowCost) formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 44, item.piecesPerProduct))
     else patch(toolSheet, `Q${rowNumber}`, item.moldingCostHkd)
   })
 
@@ -2331,7 +2346,7 @@ function buildToolPlanSheet(data: CaixingQuoteData): XlsxOutputSheet {
   setCell(rows, 3, 3, 'Description')
   setCell(rows, 3, 4, data.metadata.itemName)
 
-  ;['Ref No.', 'Part Description', 'Material', 'Shot Weight (g)', 'Parts / Toy', 'M/C Size', 'Cycle (sec)', 'Material Cost', 'Molding Cost', 'Tool Cost'].forEach((label, index) => {
+  ;['Ref No.', 'Part Description', 'Material', 'Shot Weight (g)', 'Tool Cost', 'M/C Size', 'Cycle (sec)', 'Material Cost', 'Molding Cost', 'Parts / Toy'].forEach((label, index) => {
     setCell(rows, 5, index, label, XLSX_STYLE.boldBorder)
   })
 
@@ -2341,12 +2356,12 @@ function buildToolPlanSheet(data: CaixingQuoteData): XlsxOutputSheet {
     setCell(rows, rowNumber, 1, item.name)
     setCell(rows, rowNumber, 2, item.displayMaterial)
     setNumber(rows, rowNumber, 3, item.weightG)
-    setNumber(rows, rowNumber, 4, item.partsPerShot, XLSX_STYLE.number0)
-    setNumber(rows, rowNumber, 5, item.machineTons, XLSX_STYLE.number0)
+    setCell(rows, rowNumber, 4, toolingPriceCell(item), XLSX_STYLE.number3)
+    setCell(rows, rowNumber, 5, item.machineTons)
     setNumber(rows, rowNumber, 6, item.cycleSeconds)
     setNumber(rows, rowNumber, 7, item.materialCostHkd)
     setNumber(rows, rowNumber, 8, item.moldingCostHkd)
-    setNumber(rows, rowNumber, 9, item.customerMoldCostHkd || item.moldCostHkd)
+    setNumber(rows, rowNumber, 9, item.partsPerShot, XLSX_STYLE.number0)
   })
 
   const totalRow = 6 + data.injectionRows.length + 1
@@ -2707,6 +2722,109 @@ function p4ToolSourcePrice(row: Record<string, unknown>, processType: string, ar
   return [byName, byTool, byWeight].find((group) => group.length === 1)?.[0]
 }
 
+function hasSavedToolingPrice(mold: Record<string, unknown>) {
+  return mold.caixing_mold_price_mode === 'auto' || mold.caixing_mold_price_mode === 'manual'
+}
+
+function savedToolingPricesByRef(molds: Record<string, unknown>[], rows: Record<string, unknown>[], automatic: boolean) {
+  const amounts = new Map<string, number | null>()
+  const key = (value: unknown) => p4Text(value).normalize('NFKC').toUpperCase().replace(/\s+/g, '')
+  const explicitRefs = new Set(automatic ? [] : molds.map(mold => p4Text(mold.caixing_tool_plan_ref)).filter(Boolean))
+  const moldIds = new Set(molds.map(mold => p4Text(mold.mold_id)).filter(Boolean))
+  const moldsByNumber = new Map<string, Record<string, unknown>[]>()
+  for (const mold of molds) {
+    const number = key(mold.mold_no)
+    if (number) moldsByNumber.set(number, [...(moldsByNumber.get(number) ?? []), mold])
+  }
+  for (const mold of molds.filter(hasSavedToolingPrice)) {
+    const amount = Number(mold.caixing_customer_mold_cost_hkd)
+    const number = key(mold.mold_no)
+    const name = key(mold.item || mold.chinese_name)
+    const label = number || name
+    if (!p4Text(mold.caixing_customer_mold_cost_hkd) || !Number.isFinite(amount) || amount < 0) {
+      throw new Error(`工程模具 ${label} 的报客模价无效，请重新保存工程资料`)
+    }
+    const id = p4Text(mold.mold_id)
+    const explicitRef = automatic ? '' : p4Text(mold.caixing_tool_plan_ref)
+    const matching = rows.filter(row => {
+      const ref = p4Text(row.ref_no)
+      if (explicitRefs.has(ref)) return explicitRef === ref
+      const rowId = p4Text(row.engineering_mold_id)
+      if (rowId && (id || moldIds.has(rowId))) return id === rowId
+      const toolNo = key(row.tool_no)
+      if (toolNo && (number || moldsByNumber.has(toolNo))) {
+        if (number !== toolNo) return false
+        const sameNumber = moldsByNumber.get(toolNo)!
+        if (sameNumber.length === 1) return true
+        return !!name && name === key(row.description)
+      }
+      return !!name && name === key(row.description)
+    })
+    if (!matching.length) {
+      if (amount > 0 || explicitRef) throw new Error(`彩星工程报客模价未匹配 Tool Plan 模具：${label || explicitRef}`)
+      continue
+    }
+    const byId = matching.find(row => id && p4Text(row.engineering_mold_id) === id)
+    const byRef = matching.find(row => explicitRef && p4Text(row.ref_no) === explicitRef)
+    if (explicitRef && !byRef) throw new Error(`工程模具 ${label} 未匹配 Tool Plan Ref ${explicitRef}`)
+    const byNumber = matching.find(row => number && key(row.tool_no) === number)
+    if (!byId && !byRef && !byNumber && matching.length > 1) {
+      throw new Error(`彩星 Tool Plan 有多行同名模具，请核对模号：${label}`)
+    }
+    const charged = byRef ?? byId ?? byNumber ?? matching[0]
+    for (const row of matching) {
+      const ref = p4Text(row.ref_no)
+      if (amounts.has(ref)) throw new Error(`彩星 Tool Plan 第 ${ref} 行匹配多套工程模具，请核对模号`)
+      amounts.set(ref, row === charged ? amount : null)
+    }
+  }
+  return amounts
+}
+
+function automaticToolRows(artifact: P4InternalQuoteArtifact, productType: CaixingProductType, itemNo: string) {
+  const approved = p4SectionCalculationRows(artifact, 'molding').filter(row => row.kind === 'injection' || row.kind === 'blow')
+  const plan = caixingPlanRows(artifact.sections.molding.payload, productType, itemNo, approved.map(row => p4Number(row.material_price_hkd_lb)))
+  if (plan.length !== approved.length) throw new Error('彩星 Tool Plan 与已审批啤机明细行数不一致，请重新核算啤机报价')
+  const moldRefs = new Map<Record<string, unknown>, string>()
+  const pricedMolds = p4Rows(artifact.sections.engineering.payload.molds)
+    .filter(mold => !hasSavedToolingPrice(mold) && (p4Text(mold.caixing_tool_plan_ref) || p4Number(mold.caixing_customer_mold_cost_hkd) > 0))
+  const rows = plan.map(({ fields, source }, index) => {
+    const cost = approved[index]!
+    const ref = fields.ref_no
+    const injection = fields.process_type === 'IN'
+    const changedField = injection && (['sets', 'target_output', 'net_weight_g'].some(key =>
+      cost[key] != null && p4Number(cost[key]) !== p4Number(source[key]))
+      || ['cavity', 'machine_code'].some(key => cost[key] != null && p4Text(cost[key]) !== p4Text(source[key])))
+    if (changedField || cost.kind !== (injection ? 'injection' : 'blow') || p4Text(cost.item) !== fields.description
+      || p4Text(cost.material) !== p4Text(source.material) || p4Text(cost.grade) !== p4Text(source.grade ?? source.material_grade)
+      || (cost.quantity != null && p4Number(cost.quantity) !== p4Number(source.quantity ?? 1))
+      || (!injection && (cost.labor_hkd == null || cost.burr_hkd == null || p4Number(cost.daily_capacity) !== p4Number(source.daily_capacity ?? source.capacity)
+        || p4Number(cost.labor_hkd) !== p4Number(source.labor_hkd ?? source.blow_labor)
+        || p4Number(cost.burr_hkd) !== p4Number(source.burr_hkd ?? source.flash)))
+      || (injection && (p4Text(cost.line_id) !== p4Text(source.line_id) || p4Text(cost.mold_no) !== fields.tool_no))) {
+      throw new Error(`彩星 Tool Plan 第 ${ref} 行与已审批啤机明细不一致，请重新核算`)
+    }
+    if (!fields.material_code) throw new Error(`请在啤机部为 Tool Plan 第 ${ref} 行「${source.material}」选择${productType === 'plush' ? '毛绒' : '塑胶'}客表材料编号`)
+    if (!fields.cycle_time_seconds) throw new Error(`请补齐啤机第 ${ref} 行的 22 小时成品件数及每啤出数`)
+    const mold = injection && pricedMolds.find(candidate => source.engineering_mold_id
+      ? p4Text(candidate.mold_id) === p4Text(source.engineering_mold_id)
+      : fields.tool_no && p4Text(candidate.mold_no) === fields.tool_no)
+    // A mold can be used by several molding lines. Quote its tooling only once.
+    const chargeMold = mold && !moldRefs.has(mold) ? mold : undefined
+    if (chargeMold) moldRefs.set(chargeMold, ref)
+    return { ...fields, engineering_mold_id: source.engineering_mold_id, pieces_per_product: p4Positive(source.quantity ?? 1, `啤机第 ${ref} 行成品用量须大于 0`),
+      material_price_hkd_lb: p4Positive(cost.material_price_hkd_lb, `啤机第 ${ref} 行缺少已核材料磅价`),
+      machine_daily_hkd: injection ? p4Positive(cost.machine_shift_price_hkd, `啤机第 ${ref} 行缺少已核机价`) : null,
+      process_cost_hkd: injection ? null : p4NonNegative(cost.labor_hkd, `吹气第 ${ref} 行缺少已核吹工`) + p4NonNegative(cost.burr_hkd, `吹气第 ${ref} 行缺少已核披锋`),
+      tooling_cost_hkd: chargeMold ? p4Positive(chargeMold.caixing_customer_mold_cost_hkd, `工程模具 ${fields.tool_no} 缺少客户模价`) : 0,
+    }
+  })
+  for (const mold of pricedMolds) {
+    if (!moldRefs.has(mold)) throw new Error(`彩星工程客户模价未匹配啤机模具：${p4Text(mold.mold_no || mold.item)}`)
+  }
+  return { rows, moldRefs }
+}
+
 export function convertCaixingP4InternalQuote(
   artifact: P4InternalQuoteArtifact,
   sourceFileName: string,
@@ -2731,7 +2849,10 @@ export function convertCaixingP4InternalQuote(
   }
   const carton = p4PrimaryCarton(artifact)
 
-  const rawToolRows = p4Rows(artifact.sections.molding.payload.caixing_tool_plan_rows)
+  const manualRows = p4Rows(artifact.sections.molding.payload.caixing_tool_plan_rows)
+  const automatic = !manualRows.length && /huaxing|华兴|華興/i.test(artifact.factoryAndWorkshop)
+  const generated = automatic ? automaticToolRows(artifact, productType, itemNo) : undefined
+  const rawToolRows: Record<string, unknown>[] = generated?.rows ?? manualRows
   if (rawToolRows.length === 0 || rawToolRows.length > (productType === 'plastic' ? 100 : 51)) {
     throw new Error(`彩星直转被阻断：${productType === 'plastic' ? '塑胶 Tool Plan 须在 1–100 行' : '车衣 Tool Plan 须在 1–51 行'}`)
   }
@@ -2741,12 +2862,16 @@ export function convertCaixingP4InternalQuote(
   const hasApprovedMoldingPrices = p4SectionCalculationRows(artifact, 'molding').some((row) =>
     ['injection', 'blow'].includes(p4Text(row.kind)) && p4Number(row.material_price_hkd_lb) > 0)
   const moldByRef = new Map<string, Record<string, unknown>>()
-  p4Rows(artifact.sections.engineering.payload.molds).forEach((row, index) => {
-    const ref = p4Text(row.caixing_tool_plan_ref)
+  const engineeringMolds = p4Rows(artifact.sections.engineering.payload.molds)
+  const savedPrices = savedToolingPricesByRef(engineeringMolds, rawToolRows, automatic)
+  const moldRows = generated ? [...generated.moldRefs.keys()] : engineeringMolds.filter(mold => !hasSavedToolingPrice(mold))
+  moldRows.forEach((row, index) => {
+    const ref = generated?.moldRefs.get(row) ?? p4Text(row.caixing_tool_plan_ref)
     if (!ref) return
     if (moldByRef.has(ref)) throw new Error(`彩星直转被阻断：工程模具 Tool Plan Ref ${ref} 重复`)
     p4NonNegative(row.caixing_mold_cost_hkd, `工程模具第 ${index + 1} 行内部模价不得小于 0`)
     p4Positive(row.caixing_customer_mold_cost_hkd, `工程模具第 ${index + 1} 行客户模价必须大于 0`)
+    if (savedPrices.has(ref)) throw new Error(`彩星 Tool Plan 第 ${ref} 行匹配多套工程模具，请核对模号`)
     moldByRef.set(ref, row)
   })
 
@@ -2756,9 +2881,10 @@ export function convertCaixingP4InternalQuote(
     refs.add(ref)
     const processType = p4RequiredText(row.process_type, `Tool Plan ${ref} 缺少 Type`)
     if (!processTypes.has(processType)) throw new Error(`彩星直转被阻断：Tool Plan ${ref} Type 必须是 IN/BL/CP/DC/RC`)
-    const customerMoldCostHkd = p4NonNegative(row.tooling_cost_hkd, `Tool Plan ${ref} Tooling Cost 不得小于 0`)
+    const savedPrice = savedPrices.get(ref)
+    const customerMoldCostHkd = savedPrice === undefined ? p4NonNegative(row.tooling_cost_hkd, `Tool Plan ${ref} Tooling Cost 不得小于 0`) : savedPrice ?? 0
     const mold = moldByRef.get(ref)
-    if (customerMoldCostHkd > 0) {
+    if (savedPrice === undefined && customerMoldCostHkd > 0) {
       if (!mold) throw new Error(`彩星直转被阻断：Tool Plan ${ref} 的客户模价未匹配工程模具`)
       const mapped = p4Positive(mold.caixing_customer_mold_cost_hkd, `工程模具 ${ref} 缺少客户模价`)
       if (Math.abs(mapped - customerMoldCostHkd) > 0.01) {
@@ -2768,7 +2894,9 @@ export function convertCaixingP4InternalQuote(
       throw new Error(`彩星直转被阻断：工程模具 ${ref} 已填写客户模价，但 Tool Plan 对应行为空`)
     }
     const machineSize = p4RequiredText(row.machine_size, `Tool Plan ${ref} 缺少 M/C Size`)
-    if (processType === 'IN' && p4Number(machineSize) <= 0) {
+    const approvedMachineLabel = Boolean(generated && processType === 'IN' && !/^\d+(?:\.\d+)?$/.test(machineSize))
+    if (approvedMachineLabel && processTypes.has(machineSize)) throw new Error(`彩星 Tool Plan ${ref} 机型与客表工艺编号重复`)
+    if (processType === 'IN' && !approvedMachineLabel && p4Number(machineSize) <= 0) {
       throw new Error(`彩星直转被阻断：Tool Plan ${ref} 注塑 M/C Size 必须是大于 0 的吨位`)
     }
     const weightG = p4Positive(row.net_weight_g, `Tool Plan ${ref} Net Wt. 必须大于 0`)
@@ -2780,7 +2908,7 @@ export function convertCaixingP4InternalQuote(
     if (skuNo !== itemNo) throw new Error(`彩星直转被阻断：Tool Plan ${ref} 的 SKU No. 与本单 Item No. 不一致`)
     const up = p4Positive(row.up, `Tool Plan ${ref} Up 必须大于 0`)
     const cycleSeconds = p4Positive(row.cycle_time_seconds, `Tool Plan ${ref} Cycle Time 必须大于 0`)
-    const matchedSource = p4ToolSourcePrice(row, processType, artifact)
+    const matchedSource = generated ? undefined : p4ToolSourcePrice(row, processType, artifact)
     if (!matchedSource && hasApprovedMoldingPrices && row.material_price_hkd_lb == null && row.machine_daily_hkd == null) {
       reviewWarnings.push(`Tool Plan ${ref} 未唯一匹配内部啤机明细，沿用本单已填客户料金额及啤工，请核对。`)
     }
@@ -2794,7 +2922,9 @@ export function convertCaixingP4InternalQuote(
       || caixingOptionalRate(pricing, 'tool_material_scrap_rate', 0.02) !== 0.02)) {
       throw new Error(`彩星直转被阻断：Tool Plan ${ref} 缺少内部材料磅价，无法应用已调整的料价或料重损耗参数`)
     }
-    if (!hasRawMachinePrice && (caixingOptionalRate(pricing, 'machine_hours_per_day', 24) !== 24
+    const quotedBlowCost = Boolean(generated && processType === 'BL')
+    const piecesPerProduct = generated ? Number(row.pieces_per_product) : 1
+    if (!hasRawMachinePrice && !quotedBlowCost && (caixingOptionalRate(pricing, 'machine_hours_per_day', 24) !== 24
       || caixingOptionalRate(pricing, 'machine_utilization_factor', 0.98) !== 0.98)) {
       throw new Error(`彩星直转被阻断：Tool Plan ${ref} 缺少内部啤机日价，无法应用已调整的啤机工时参数`)
     }
@@ -2812,21 +2942,25 @@ export function convertCaixingP4InternalQuote(
       material: p4RequiredText(row.material, `Tool Plan ${ref} 缺少 Material`),
       displayMaterial: p4RequiredText(row.material, `Tool Plan ${ref} 缺少 Material`),
       weightG,
-      machineTons: processType === 'IN' ? p4Positive(machineSize, `Tool Plan ${ref} M/C Size 必须大于 0`) : 0,
+      machineTons: processType !== 'IN' ? 0 : approvedMachineLabel ? machineSize : p4Number(machineSize),
+      ...(generated ? { templateMaterialName: p4Text(row.material), piecesPerProduct, quotedBlowCost } : {}),
       setsPerShot: up,
       partsPerShot: p4Positive(row.cavities, `Tool Plan ${ref} Cav. 必须大于 0`),
       targetYield: 0,
-      moldingCostHkd: machineHourlyHkd === undefined
+      moldingCostHkd: quotedBlowCost
+        ? roundMoney(p4NonNegative(row.process_cost_hkd, `Tool Plan ${ref} 吹工及披锋须为非负数`) * piecesPerProduct)
+        : machineHourlyHkd === undefined
         ? p4Positive(row.process_cost_hkd, `Tool Plan ${ref} Process Cost 必须大于 0`)
-        : roundMoney(cycleSeconds / 3600 * machineHourlyHkd / up),
+        : roundMoney(piecesPerProduct * cycleSeconds / 3600 * machineHourlyHkd / up),
       materialCostHkd: materialUnitPriceHkdKg === undefined
         ? p4Positive(row.material_cost_hkd, `Tool Plan ${ref} Material Cost 必须大于 0`)
-        : roundMoney(weightG / 1000 * materialUnitPriceHkdKg * (1 + caixingOptionalRate(pricing, 'tool_material_scrap_rate', 0.02))),
+        : roundMoney(piecesPerProduct * weightG / 1000 * materialUnitPriceHkdKg * (1 + caixingOptionalRate(pricing, 'tool_material_scrap_rate', 0.02))),
       materialUnitPriceHkdKg,
       machineHourlyHkd,
       cycleSeconds,
       moldCostHkd: mold ? p4NonNegative(mold.caixing_mold_cost_hkd, `工程模具 ${ref} 内部模价不得小于 0`) : 0,
       customerMoldCostHkd,
+      savedToolingCostHkd: savedPrice ?? undefined,
       processType: processType as CaixingInjectionRow['processType'],
       toolNo: p4Text(row.tool_no),
       skuNo,

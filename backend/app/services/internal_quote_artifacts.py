@@ -44,6 +44,7 @@ from app.services.internal_quote import (
     _add_audit,
     _add_revision,
     _calculate_and_apply,
+    _caixing_customer,
     _apply_uncalculated_state,
     _check_revision,
     _cost_context,
@@ -1036,6 +1037,7 @@ def confirm_import_batch(
     replacement = None
     removed_images = set()
     electronic_target = payload.electronic_quote_target
+    previous_molds = merge_base.get("molds", []) or []
     if preview.get("replace_attachment_id"):
         replacement = _replacement_source(db, quote.id, section.department, batch.import_type, preview["replace_attachment_id"])
         _, old_batches, candidates = replacement
@@ -1053,6 +1055,15 @@ def confirm_import_batch(
             merge_base, removed_images = _clear_import_generated_payload(merge_base, old_batches, all_batches=candidates)
         for old in old_batches:
             removed_images.update(_json_object(old.preview_json).get("embedded_image_attachment_ids", []))
+    if batch.import_type == "mold" and quote.factory_id == "huaxing" and _caixing_customer(quote):
+        from app.services.internal_quote_caixing_plan import retain_caixing_import_prices
+        if replacement:
+            replaced_ids = {old.id for old in replacement[1]}
+            previous_molds = [row for row in previous_molds if isinstance(row, dict) and row.get(IMPORT_BATCH_FIELD) in replaced_ids]
+        try:
+            retain_caixing_import_prices(fragment.get("molds", []), previous_molds)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
     if payload.electronic_quote_target is not None and batch.import_type != "electronic":
         raise HTTPException(status_code=400, detail="只有电子报价支持选择独立报价")
     if batch.import_type == "electronic":

@@ -425,13 +425,13 @@ def _seasons_parser_replay_fields(db, row, line, sources):
 
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
                    actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
-                   authorize_dispatch=None, sync_buzzbee=False) -> dict:
+                   authorize_dispatch=None, sync_buzzbee=False, native_schedule=None) -> dict:
     factory = preview["factory_id"]
     customer = preview["customer_code"]
     scheduled = []
     if sync_buzzbee:
-        from .buzzbee_schedule import reserve
-        reserve(db)
+        from .buzzbee_schedule import reserve, book_scope
+        reserve(db, book_scope(factory, customer))
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
     if reconcile_line:
         if any(row.get('document_kind') == 'cancellation' for row in details):
@@ -610,7 +610,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             record_version(db, line, reason or "保存原始 PO 明细（业务提醒保留）", actor)
             created += 1
         if sync_buzzbee:
-            scheduled.append((line, row))
+            choice = controls.get("schedule_item_choices", {}).get(row.get("id"))
+            scheduled.append((line, {**row, "schedule_item_choice": choice} if choice else row))
         if alias is None:
             db.add(Identity(factory_id=factory, customer_code=customer, identity_key=identity, line_id=line.id))
         for source in sources:
@@ -626,7 +627,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     schedule_result = {}
     if sync_buzzbee:
         from .buzzbee_schedule_po import sync_confirmed
-        report = sync_confirmed(db, scheduled, actor)
+        report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule)
         schedule_result["schedule_sync"] = report
         schedule_warnings = report["warnings"]
     else:

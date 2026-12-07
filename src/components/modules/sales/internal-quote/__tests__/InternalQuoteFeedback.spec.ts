@@ -31,6 +31,29 @@ function setup(code: InternalQuoteSectionCode, payload: Record<string, unknown>,
 
 afterEach(() => { vi.restoreAllMocks(); document.body.innerHTML = '' })
 
+it('fills blank Caixing headers on an editable legacy draft and preserves user edits on refresh', async () => {
+  const { wrapper, section } = setup('sales', { customer_quote_fields: { caixing: { item_name: '已改品名' } } })
+  try {
+    vi.setSystemTime(new Date('2026-12-06T17:30:00Z'))
+    const quote = { ...wrapper.props('quote'), id: 'caixing-legacy', factoryId: 'huaxing', customer: '彩星',
+      batchQuoteNo: '000721', quoteNo: '000721-P02', productName: '原品名' }
+    await wrapper.setProps({ quote })
+    const field = (label: string) => wrapper.get<HTMLInputElement>(`input[aria-label="彩星 ${label}"]`)
+    expect(field('Item Number').element.value).toBe('000721')
+    expect(field('Item Description').element.value).toBe('已改品名')
+    expect(field('Quote Date').element.value).toBe('2026-12-07')
+    await field('Item Number').setValue('00123B')
+    await field('Quote Date').setValue('2026-12-01')
+    await wrapper.setProps({ section: { ...section, payload: structuredClone(section.payload) } })
+    expect(wrapper.vm.getWholeQuoteDraft().payload.customer_quote_fields).toMatchObject({ caixing: {
+      item_number: '00123B', item_name: '已改品名', quote_date: '2026-12-01',
+    } })
+  } finally {
+    vi.useRealTimers()
+    wrapper.unmount()
+  }
+})
+
 const moldPreview = {
   batch_id: 'mold-preview', target_revision: 5, import_type: 'mold', source_file_name: '模具报价.xlsx',
   sheet_name: '01', header_row: 11, row_count: 1, warnings: [],

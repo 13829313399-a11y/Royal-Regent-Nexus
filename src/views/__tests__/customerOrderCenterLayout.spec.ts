@@ -37,7 +37,7 @@ const customerOrderLedgerApiMock = vi.hoisted(() => ({
 
 const workbookApi = vi.hoisted(() => ({ revisionSettings: vi.fn(), importFile: vi.fn(), exportBlob: vi.fn() }))
 vi.mock('@/api/buzzbeeSchedule', async original => ({
-  ...await original<typeof import('@/api/buzzbeeSchedule')>(), buzzbeeSchedule: workbookApi,
+  ...await original<typeof import('@/api/buzzbeeSchedule')>(), buzzbeeSchedule: workbookApi, customerWorkbook: () => workbookApi,
 }))
 vi.mock('@/api/customerOrder', () => ({
   customerOrderApi: customerOrderApiMock,
@@ -62,11 +62,12 @@ describe('customer order center static frontend', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     resetLedgerApi()
+    workbookApi.revisionSettings.mockResolvedValue({import_enabled:false, revision:0, import_token:'new'})
     customerOrderApiMock.synchronizeWarehouseSchedule.mockResolvedValue({ batch_id: 'warehouse-retry', duplicate: false, message: '排期已自动同步到纸箱仓库' })
   })
 
   it.each([true, false])('syncs the chosen BuzzBee workbook without a PO when transition import is %s', async enabled => {
-    workbookApi.revisionSettings.mockResolvedValue({import_enabled:enabled,import_token:'initial'})
+    workbookApi.revisionSettings.mockResolvedValue({import_enabled:enabled,import_token:'initial',revision:7})
     workbookApi.importFile.mockResolvedValue({initialized:false,updated:2,unmatched:1,ambiguous:0,unkeyed:0,conflicts:0})
     const wrapper = mount(CustomerOrderCenterWorkspace, { props:{ activeSection:'import',factoryId:'huaxing',factoryName:'华兴' } })
     onTestFinished(() => wrapper.unmount())
@@ -77,7 +78,7 @@ describe('customer order center static frontend', () => {
     await input.trigger('change')
     await flushPromises()
     if (enabled) {
-      expect(workbookApi.importFile).toHaveBeenCalledWith(file,'initial')
+      expect(workbookApi.importFile).toHaveBeenCalledWith(file,'initial',7)
       expect(wrapper.text()).toContain('已更新 2 个单元格')
     } else {
       expect(workbookApi.importFile).not.toHaveBeenCalled()

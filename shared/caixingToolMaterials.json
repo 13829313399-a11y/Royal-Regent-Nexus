@@ -1,0 +1,44 @@
+{
+  "plastic": [
+    "ABS",
+    "PVC",
+    "HIPS",
+    "PE",
+    "PP",
+    "PC",
+    "POM",
+    "Nylon",
+    "C-ABS",
+    "LDPE",
+    "LDPE",
+    "Rubber",
+    "Zinc",
+    "PVC"
+  ],
+  "plush": [
+    "ABS",
+    "PVC",
+    "C-ABS",
+    "TPR",
+    "PP",
+    "C-PP",
+    "POM",
+    "PE",
+    "",
+    "",
+    "Blow",
+    "Rubber",
+    "Zinc",
+    "PVC"
+  ],
+  "aliases": {
+    "1#PP": "PP",
+    "透明ABS": "C-ABS",
+    "透明PP": "C-PP",
+    "PP透明": "C-PP",
+    "PC料": "PC",
+    "尼龙": "NYLON",
+    "橡胶": "RUBBER",
+    "锌": "ZINC"
+  }
+}

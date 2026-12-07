@@ -21,7 +21,7 @@ def _label(cell):
     return re.sub(r"[\s:：]+", "", cell.value)
 
 
-def _local_detail_sum(cell):
+def _local_detail_sum(cell, first_detail=4):
     """Prove a subtotal of this column's active detail rows, not a lookup."""
     if cell.data_type != "f" or not isinstance(cell.value, str):
         return None
@@ -31,21 +31,22 @@ def _local_detail_sum(cell):
     column = get_column_letter(cell.column)
     if any(match.group(part).replace("$", "").upper() != column for part in ("start", "end")):
         return None
-    return match if int(match.group("first")) <= 4 <= int(match.group("last")) < cell.row else None
+    return match if int(match.group("first")) <= first_detail <= int(match.group("last")) < cell.row else None
 
 
-def boundary(sheet):
+def boundary(sheet, first_detail=4, identity_columns=None):
     """Return the first structural footer, excluding order types and remarks."""
     item_sheet = re.match(r"^(?:ITEM|ITEAM)", sheet.title, re.I)
-    identity_columns = (4, 5, 6, 8) if item_sheet else (3, 4, 5, 7)
+    if identity_columns is None:
+        identity_columns = (4, 5, 6, 8) if item_sheet else (3, 4, 5, 7)
     candidates = {}
     for (number, column), cell in list(sheet._cells.items()):
-        if number < 4:
+        if number < first_detail:
             continue
         label = _label(cell)
         if column <= 10 and label in _TOTALS:
             candidates[number] = True
-        elif label in _TOTALS | _AMOUNT_TOTALS and any(_local_detail_sum(c) for c in sheet[number]):
+        elif label in _TOTALS | _AMOUNT_TOTALS and any(_local_detail_sum(c, first_detail) for c in sheet[number]):
             # BuzzBee places its amount subtotal label in P, beyond the order
             # keys. A label alone could be an ordinary user-owned remark.
             candidates[number] = True
