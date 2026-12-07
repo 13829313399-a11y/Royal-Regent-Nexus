@@ -54,7 +54,6 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
     const wrapper = mount(ShippingBulkTruckSheetPanel, {
       props: {
         factoryId: 'huaxing',
-        initialTaskId: 'task-1',
         initialHeader: {
           transportCompany: '成隆达',
           originPort: '盐田',
@@ -69,6 +68,13 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
     })
 
     await flushPromises()
+    expect(wrapper.find('select[aria-label="选择工厂排期"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('从上方「邮件信息资料」导入')
+    await wrapper.setProps({ initialTaskId: 'task-1' })
+    await flushPromises()
+    expect(draftBulkTruckSheetMock).toHaveBeenCalledExactlyOnceWith('huaxing', 'task-1')
+    expect(listShippingTasksMock).not.toHaveBeenCalled()
+    expect(wrapper.find('select[aria-label="选择工厂排期"]').exists()).toBe(false)
 
     const findInputByLabel = (labelText: string) => {
       const label = wrapper.findAll('label').find((item) => item.text().trim().startsWith(labelText))
@@ -90,6 +96,15 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
 
     await portSelect.setValue('')
     expect((tableNameInput.element as HTMLInputElement).value).toBe('建联派运输')
+
+    await tableNameInput.setValue('建联派运输')
+    await transportInput.setValue('我的公司')
+    await portSelect.setValue('蛇口')
+    expect((tableNameInput.element as HTMLInputElement).value).toBe('建联派运输')
+
+    await tableNameInput.setValue('')
+    await portSelect.setValue('盐田')
+    expect((tableNameInput.element as HTMLInputElement).value).toBe('我的公司运输，出盐田')
 
     wrapper.unmount()
   })

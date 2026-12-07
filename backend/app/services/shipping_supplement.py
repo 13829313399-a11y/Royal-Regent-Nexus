@@ -1,6 +1,7 @@
 """补料单 / Shipping Advice sheets."""
 import io
 import json
+from copy import copy
 from datetime import date
 from pathlib import Path
 from uuid import uuid4
@@ -13,6 +14,8 @@ from sqlalchemy import select
 
 from app.models.shipping_mail import ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext
+from app.services.customer_order_top_area import insert_rows
+from app.services.shipping_sheet_layout import detail_slots
 from app.services.shipping_mail_service import authorize, task_fields
 
 HEADERS = ['No.', 'Mix#', 'Container#', 'Seal#', 'Size', 'Item#', 'Description', 'Sales Conf.#',
@@ -112,6 +115,16 @@ def compute_totals(lines: list[dict]) -> dict:
     return totals
 
 
+def _item_summary(lines):
+    summary = {}
+    for line in lines:
+        key = (line.get('itemNo') or '', line.get('salesConf') or '')
+        entry = summary.setdefault(key, {'pcs': 0, 'ctns': 0})
+        entry['pcs'] += _num(line.get('qty')) or 0
+        entry['ctns'] += _num(line.get('ctns')) or 0
+    return summary
+
+
 def draft_supplement(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
     authorize(user, factory_id, 'read')
     task = db.scalar(select(ShippingTask).where(ShippingTask.id == task_id, ShippingTask.factory_id == factory_id))
@@ -172,14 +185,28 @@ def _render_template(payload: dict) -> bytes:
     for merged in list(sheet.merged_cells.ranges):
         if 24 <= merged.min_row and merged.max_row <= 29:
             sheet.unmerge_cells(str(merged))
-    for row in range(24, 30):
+    slots = detail_slots(lines)
+    extra = max(0, len(slots) - 6)
+    total_row = 30 + extra
+    if extra:
+        insert_rows(book, sheet, 30, extra)
+        for row in range(30, total_row):
+            for col in range(1, 21):
+                sheet.cell(row, col)._style = copy(sheet.cell(29, col)._style)
+    for row in range(24, total_row):
         for column in range(1, 21):
             sheet.cell(row=row, column=column).value = None
 
-    count = 0
-    for index, line in enumerate(lines[:6]):
+    numeric_columns = ('K', 'L', 'M', 'P', 'Q', 'S', 'T')
+    number_formats = {col: sheet[f'{col}24'].number_format for col in numeric_columns}
+
+    for index, slot in enumerate(slots):
+        if slot is None:
+            continue
+        _, line = slot
         row = 24 + index
-        count += 1
+        for column, fmt in number_formats.items():
+            sheet[f'{column}{row}'].number_format = fmt
         values = {
             'B': line.get('mixNo'), 'C': line.get('containerNo'), 'E': line.get('sealNo'),
             'F': line.get('size'), 'G': line.get('itemNo'), 'H': _english_description(line.get('description'), line.get('itemNo')),
@@ -191,33 +218,44 @@ def _render_template(payload: dict) -> bytes:
         for column, value in values.items():
             if value is not None:
                 sheet[f'{column}{row}'] = value
-    if count > 1:
-        for column in ('C', 'E', 'F', 'N', 'S', 'T'):
-            sheet.merge_cells(f'{column}24:{column}{23 + count}')
+    group_start = 24
+    for index, slot in enumerate([*slots, None], start=24):
+        if slot is None:
+            if index - group_start > 1:
+                for column in ('C', 'E', 'F', 'N', 'S', 'T'):
+                    first_value = sheet[f'{column}{group_start}'].value
+                    # A merged cell keeps only its first value. Preserve separate bookings and weights.
+                    allowed = (None, '') if column in ('S', 'T') else (None, '', first_value)
+                    if all(sheet[f'{column}{r}'].value in allowed for r in range(group_start + 1, index)):
+                        sheet.merge_cells(f'{column}{group_start}:{column}{index - 1}')
+            group_start = index + 1
 
     for column, value in (('K', totals['ctns']), ('L', totals['pallet']), ('M', totals['qty']),
                           ('P', totals['cbm']), ('Q', totals['gw']), ('S', totals['tare']),
                           ('T', totals['vgm'])):
-        sheet[f'{column}30'] = value
+        sheet[f'{column}{total_row}'] = value
+        sheet[f'{column}{total_row}'].number_format = number_formats[column]
 
-    for row in range(36, 40):
+    summary_start = 36 + extra
+    for row in range(summary_start, summary_start + 4):
         for column in range(1, 7):
             sheet.cell(row=row, column=column).value = None
-    summary: dict[str, dict] = {}
-    for line in lines:
-        key = str(line.get('itemNo') or '')
-        entry = summary.setdefault(key, {'pcs': 0, 'ctns': 0, 'salesConf': line.get('salesConf') or ''})
-        entry['pcs'] += _num(line.get('qty')) or 0
-        entry['ctns'] += _num(line.get('ctns')) or 0
-    row = 36
-    for item_no, entry in summary.items():
+    summary = _item_summary(lines)
+    summary_extra = max(0, len(summary) - 4)
+    summary_total = 40 + extra + summary_extra
+    if summary_extra:
+        insert_rows(book, sheet, 40 + extra, summary_extra)
+    row = summary_start
+    for (item_no, contract), entry in summary.items():
         sheet[f'A{row}'] = item_no
         sheet[f'C{row}'] = entry['pcs']
         sheet[f'E{row}'] = round(entry['ctns'], 3)
-        sheet[f'F{row}'] = entry['salesConf']
+        sheet[f'F{row}'] = contract
         row += 1
-    sheet['C40'] = round(sum(entry['pcs'] for entry in summary.values()), 3)
-    sheet['E40'] = round(sum(entry['ctns'] for entry in summary.values()), 3)
+    sheet[f'C{summary_total}'] = round(sum(entry['pcs'] for entry in summary.values()), 3)
+    sheet[f'E{summary_total}'] = round(sum(entry['ctns'] for entry in summary.values()), 3)
+    if extra or summary_extra or len(slots) != len(lines):
+        sheet.print_area = f'A3:T{summary_total}'
 
     stream = io.BytesIO()
     book.save(stream)
@@ -229,6 +267,9 @@ def render_supplement_xlsx(payload: dict) -> bytes:
     if template.is_file():
         return _render_template(payload)
     return _render_generated(payload)
+
+
+def _render_generated(payload: dict) -> bytes:
     header = payload.get('header') or {}
     lines = payload.get('lines') or []
     totals = compute_totals(lines)
@@ -292,7 +333,7 @@ def render_supplement_xlsx(payload: dict) -> bytes:
                   line.get('tare'), line.get('vgm')]
         for index, value in enumerate(values, start=1):
             put(f'{get_column_letter(index)}{row}', value if value is not None else '', bordered=True)
-        row += 1
+        row += 2 if line.get('blankAfter') is True else 1
 
     for column, key in (('J', 'ctns'), ('K', 'pallet'), ('L', 'qty'), ('O', 'cbm'), ('P', 'gw'),
                         ('R', 'tare'), ('S', 'vgm')):
@@ -301,18 +342,13 @@ def render_supplement_xlsx(payload: dict) -> bytes:
     summary_row = row + 4
     for index, text in enumerate(['Item#', 'Mix NO', 'Pcs', 'Ctns', 'Sales Conf#'], start=1):
         put(f'{get_column_letter(index)}{summary_row}', text, bold=True, bordered=True)
-    summary: dict[str, dict] = {}
-    for line in lines:
-        key = line.get('itemNo') or ''
-        entry = summary.setdefault(key, {'pcs': 0, 'ctns': 0, 'salesConf': line.get('salesConf') or ''})
-        entry['pcs'] += _num(line.get('qty')) or 0
-        entry['ctns'] += _num(line.get('ctns')) or 0
+    summary = _item_summary(lines)
     summary_row += 1
-    for item_no, entry in summary.items():
+    for (item_no, contract), entry in summary.items():
         put(f'A{summary_row}', item_no, bordered=True)
         put(f'C{summary_row}', entry['pcs'], bordered=True)
         put(f'D{summary_row}', round(entry['ctns'], 3), bordered=True)
-        put(f'E{summary_row}', entry['salesConf'], bordered=True)
+        put(f'E{summary_row}', contract, bordered=True)
         summary_row += 1
 
     stream = io.BytesIO()

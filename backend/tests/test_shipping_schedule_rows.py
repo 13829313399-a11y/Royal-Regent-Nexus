@@ -1,7 +1,14 @@
 import json
 from types import SimpleNamespace
 
-from app.services.shipping_mail_service import expand_schedule_rows
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app.models.shipping_mail import ShippingTask
+from app.services.auth import AuthContext, AuthGrantContext
+from app.services.shipping_mail_service import expand_schedule_rows, schedule_rows
 
 
 def task(items: list[dict] | None, **overrides):
@@ -56,3 +63,51 @@ def test_rows_preserve_task_fields_for_the_table():
     assert row['container_type'] == '1*40HQ'
     assert row['status'] == 'review'
     assert row['cbm'] == 1.5
+
+
+def test_exact_pair_only_reads_matching_factory_schedule_rows():
+    engine = create_engine('sqlite://')
+    ShippingTask.__table__.create(engine)
+    permissions = frozenset({'shipping:read'})
+    user = AuthContext(
+        id='tester', username='test', display_name='测试员', roles=('船务',), role_codes=('shipping',),
+        permissions=permissions, factory_scopes=('huaxing',), department_scopes=('*',),
+        grants=(AuthGrantContext('shipping', '船务', 'huaxing', '*', permissions),),
+    )
+    cargo = {
+        'contract_no': '00012', 'product_code': 'A 001', 'declare_code': 'DECL-001', 'customer_po': '0007',
+        'gross_weight': 120, 'net_weight': 98, 'coefficient': 16, 'country': '德国', 'brand': '排期品牌',
+        'quantity': 192, 'cartons': 12, 'cbm': 1.2,
+    }
+
+    def schedule_task(task_id, items, factory_id='huaxing', source='schedule', **fields):
+        return ShippingTask(
+            **vars(task(items, id=task_id, **fields)), factory_id=factory_id, source=source,
+            source_group_key=task_id, shipment_mode='container', warnings_json='[]',
+            created_at='2026-11-01', updated_at='2026-11-01',
+        )
+
+    with Session(engine) as db:
+        db.add_all([
+            schedule_task('schedule-first', [cargo, {**cargo, 'product_code': 'A 0010'}, {**cargo, 'contract_no': '00013'}]),
+            schedule_task('schedule-second', [{**cargo, 'quantity': 384}], planned_ship_date='2026-11-21'),
+            schedule_task('manual', [cargo], source='manual'),
+            schedule_task('other-factory', [cargo], factory_id='huadeng'),
+        ])
+        db.commit()
+
+        result = schedule_rows(db, user, 'huaxing', contract_no=' 00012 ', product_code=' a 001 ')
+        assert result['tasks'] == 2
+        assert [(row['task_id'], row['quantity']) for row in result['rows']] == [
+            ('schedule-second', 384), ('schedule-first', 192),
+        ]
+        expected_fields = ('contract_no', 'product_code', 'declare_code', 'customer_po', 'country', 'brand', 'gross_weight', 'net_weight')
+        assert {field: result['rows'][1][field] for field in expected_fields} == {field: cargo[field] for field in expected_fields}
+        assert len(schedule_rows(db, user, 'huaxing')['rows']) == 4
+        assert schedule_rows(db, user, 'huaxing', contract_no='12', product_code='A 001')['rows'] == []
+        with pytest.raises(HTTPException) as missing_code:
+            schedule_rows(db, user, 'huaxing', contract_no='00012')
+        assert missing_code.value.status_code == 422
+        with pytest.raises(HTTPException) as other_factory:
+            schedule_rows(db, user, 'huadeng', contract_no='00012', product_code='A 001')
+        assert other_factory.value.status_code == 403

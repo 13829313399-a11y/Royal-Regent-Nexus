@@ -1,14 +1,17 @@
 <script setup lang="ts">
+import ShippingSpacerButton from './ShippingSpacerButton.vue'
 import { newId } from './ids'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Download, Plus, Trash2 } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
+import { formatBusinessDate } from '@/lib/dateTime'
 import {
   deleteLoadingSheet,
   downloadLoadingSheet,
   draftLoadingSheet,
   exportLoadingSheet,
   getLoadingSheet,
+  getNextCabinetNumber,
   listLoadingSheets,
   lookupScheduleLines,
   openLoadingSheet,
@@ -21,12 +24,25 @@ import {
   type LoadingSheetRecord,
   type WorkbookPreviewSheet,
 } from '@/api/shippingMail'
-import { listShippingTasks, type ShippingScheduleTask } from '@/api/shippingTasks'
+import type { ShippingScheduleTask } from '@/api/shippingTasks'
 import { filingCodeFilename } from './contracts'
 import { productNameForCode } from './productName'
+import { cartonsFromPacking, initializeShipmentVolume, updateShipmentVolume, normalizeShipmentLine, recalculateShipmentWeights, roundShippingNumber, shippingNumber } from './shipmentNumbers'
+import { factoryScheduleLineSource, findLoadingProducts, listLoadingSchedules, loadingScheduleLabel as scheduleOptionLabel, matchesLoadingSchedule } from './shippingLoadingSources'
+import ShippingBrandField from './ShippingBrandField.vue'
+import ShippingWeightOptions from './ShippingWeightOptions.vue'
+import { useShipmentWeightMapping, setShipmentWeights } from './useShipmentWeightMapping'
+import ShippingScheduleRowFeedback from './ShippingScheduleRowFeedback.vue'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
+import { scheduleRowLookupHint, useFactoryScheduleRowLookup } from './useFactoryScheduleRowLookup'
 
-const props = defineProps<{ factoryId: string; initialDraft?: LoadingDraft | null; searchQuery?: string; variant?: 'dk' | 'hq' }>()
+const props = defineProps<{
+  factoryId: string
+  initialDraft?: LoadingDraft | null
+  searchQuery?: string
+  variant?: 'dk' | 'hq'
+  exportInToolbar?: boolean
+}>()
 const emit = defineEmits<{ notify: [message: string]; back: [] }>()
 
 const tasks = ref<ShippingScheduleTask[]>([])
@@ -40,10 +56,13 @@ function saveLastTask(id: string) {
 const search = ref('')
 const searching = ref(false)
 const draft = ref<LoadingDraft | null>(null)
+const starterLines = ref([emptyCabinetLine()])
+const sheetLines = computed(() => draft.value?.lines ?? starterLines.value)
 const tableNameEdited = ref(false)
 const loadedTaskId = ref('')
 const loading = ref(false)
 const exporting = ref(false)
+const canExport = computed(() => !!draft.value && !exporting.value && !rowLookup.pending.value && !weightMapping.pending.value)
 const recognizing = ref(false)
 const message = ref('')
 const sheets = ref<LoadingSheetRecord[]>([])
@@ -128,25 +147,73 @@ const previewState = ref<{ sheet: LoadingSheetRecord; filename: string; path: st
 
 const preparers = ['农建壮', '小美']
 const isHq = computed(() => props.variant === 'hq')
+const cabinetNumber = ref('')
+let previewRequest = 0
 
-function scheduleOptionLabel(task: ShippingScheduleTask) {
-  const codes = [...new Set((task.items ?? []).map((item) => String(item.product_code || '').trim()).filter(Boolean))]
-  const name = codes.length ? codes.join(' / ') : (task.so_number || task.id)
-  return `${name} · ${task.planned_ship_date || '待定'} · ${task.port || '待定'}`
+async function refreshCabinetNumber() {
+  const request = ++previewRequest
+  try {
+    const number = await getNextCabinetNumber(props.factoryId)
+    if (request === previewRequest) cabinetNumber.value = number
+  } catch {
+    if (request === previewRequest) cabinetNumber.value = ''
+  }
 }
 
-const filteredTasks = computed(() => {
-  const keyword = (props.searchQuery?.trim() || search.value).trim().toLowerCase()
-  if (!keyword) return tasks.value
-  return tasks.value.filter((task) => {
-    const values = [task.so_number, task.customer, task.port, task.planned_ship_date,
-      ...(task.items ?? []).flatMap((item) => [item.contract_no, item.product_code, item.customer_po])]
-    return values.some((value) => String(value || '').toLowerCase().includes(keyword))
+watch([() => Boolean(draft.value), () => props.factoryId, isHq], ([hasDraft, , hq], _, onCleanup) => {
+  if (!hasDraft || hq) return
+  let timer: ReturnType<typeof setTimeout>
+  function refresh() {
+    clearTimeout(timer)
+    void refreshCabinetNumber()
+    const now = new Date()
+    const day = formatBusinessDate(now.toISOString())
+    const midnight = Date.parse(day + 'T00:00:00+08:00') + 86_400_000
+    timer = setTimeout(() => { cabinetNumber.value = ''; refresh() }, midnight - now.getTime())
+  }
+  refresh()
+  window.addEventListener('focus', refresh)
+  onCleanup(() => {
+    ++previewRequest
+    cabinetNumber.value = ''
+    clearTimeout(timer)
+    window.removeEventListener('focus', refresh)
   })
+}, { immediate: true })
+
+const showSchedulePicker = computed(() => props.factoryId !== 'huaxing')
+const weightMapping = useShipmentWeightMapping(() => isHq.value ? '' : props.factoryId, () => sheetLines.value)
+const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
+  includeWeightsInSnapshot: () => isHq.value,
+  factoryId: () => props.factoryId,
+  lines: () => sheetLines.value,
+  async apply(line, row, canApply) {
+    const source = factoryScheduleLineSource(row)
+    if (!draft.value) {
+      const scheduled = await draftLoadingSheet(props.factoryId, row.task_id)
+      if (!canApply()) return
+      draft.value = {
+        ...scheduled,
+        header: {
+          ...scheduled.header, contractNo: source.contract_no, filingCode: source.product_code,
+          poNo: row.customer_po, cartonMark: row.customer_po,
+        },
+        lines: starterLines.value,
+      }
+      starterLines.value = [emptyCabinetLine()]
+      loadedTaskId.value = scheduled.taskId
+      ensureTableName()
+    }
+    const weights = { grossPerCarton: line.grossPerCarton, netPerCarton: line.netPerCarton }
+    Object.assign(line, lineFromSchedule(source), { id: line.id, filingCode: isHq.value ? source.product_code : line.filingCode, declareCode: source.declareCode, pallet: line.pallet })
+    if (!isHq.value) setShipmentWeights(line, weights)
+  },
 })
 
+const filteredTasks = computed(() => tasks.value.filter(task => matchesLoadingSchedule(task, props.searchQuery?.trim() || search.value)))
+
 const totals = computed(() => {
-  const sum = (key: keyof LoadingLine) => (draft.value?.lines ?? [])
+  const sum = (key: keyof LoadingLine) => sheetLines.value
     .reduce((total, line) => total + (Number(line[key]) || 0), 0)
   return {
     quantity: sum('quantity'),
@@ -173,22 +240,15 @@ async function runSearch() {
   searching.value = true
   message.value = ''
   try {
-    const items = await searchScheduleProducts(props.factoryId, query)
-    const tokens = query.split(/[\s/,，]+/).map((token) => token.trim().toLowerCase()).filter(Boolean)
-    const matched = items.filter((item) => {
-      const code = String(item.product_code || '').trim().toLowerCase()
-      const contract = String(item.contract_no || '').trim().toLowerCase()
-      if (tokens.length >= 2) {
-        return tokens.includes(code) && tokens.includes(contract)
-      }
-      return code === tokens[0] || contract === tokens[0]
-    })
+    const matched = await findLoadingProducts(props.factoryId, query)
     if (!matched.length) {
       message.value = `合同号与备案货号未同时匹配：${query}`
       return
     }
     if (!draft.value) {
-      message.value = `已匹对 ${query}，请先选择工厂排期或导入柜货单`
+      message.value = showSchedulePicker.value
+        ? `已匹对 ${query}，请先选择工厂排期或导入柜货单`
+        : '请先从邮件信息资料导入柜货单，再搜索添加明细。'
       return
     }
     const existing = new Set(draft.value.lines.map((line) => `${line.contract}|${line.filingCode}`))
@@ -230,47 +290,43 @@ async function runSearch() {
 }
 
 async function loadTasks() {
+  if (!showSchedulePicker.value) return
   try {
-    const all = await listShippingTasks(props.factoryId)
-    const today = new Date().toISOString().slice(0, 10)
-    const valid = all
-      .filter((task) => task.source === 'schedule')
-      .filter((task) => (task.items?.length ?? 0) > 0)
-      .filter((task) => Boolean(task.planned_ship_date) && task.planned_ship_date >= today)
-      .sort((a, b) => String(b.planned_ship_date).localeCompare(String(a.planned_ship_date)))
-    const bySo = new Map<string, ShippingScheduleTask>()
-    for (const task of valid) {
-      if (!bySo.has(task.so_number)) bySo.set(task.so_number, task)
-    }
-    tasks.value = [...bySo.values()].sort((a, b) => String(b.planned_ship_date).localeCompare(String(a.planned_ship_date)))
+    tasks.value = await listLoadingSchedules(props.factoryId)
   } catch (error) {
     message.value = `无法读取工厂排期：${getApiErrorMessage(error)}`
   }
 }
 
 function lineFromSchedule(item: Record<string, unknown>): LoadingLine {
-  const quantity = Number(item.quantity) || null
-  const cartons = Number(item.cartons) || null
-  return {
+  const quantity = shippingNumber(item.quantity)
+  const coefficient = shippingNumber(item.coefficient)
+  const cartons = shippingNumber(item.cartons) ?? cartonsFromPacking(quantity, coefficient)
+  const grossWeight = shippingNumber(item.gross_weight)
+  const netWeight = shippingNumber(item.net_weight)
+  const line: LoadingLine = {
     id: newId(),
     tradingCompany: 'DK',
     contract: String(item.contract_no || ''),
     filingCode: String(item.product_code || ''),
     declareCode: String(item.product_code || ''),
-    coefficient: Number(item.coefficient) || (quantity && cartons ? quantity / cartons : null),
+    coefficient: coefficient || (quantity && cartons ? quantity / cartons : null),
     quantity,
     cartons,
-    grossWeight: Number(item.gross_weight) || null,
-    netWeight: Number(item.net_weight) || null,
-    cbm: Number(item.cbm) || null,
+    grossWeight,
+    netWeight,
+    cbm: shippingNumber(item.cbm),
+    cartonVolume: shippingNumber(item.cartonVolume),
     category: '塑胶',
-    grossPerCarton: cartons && Number(item.gross_weight) ? Number(item.gross_weight) / cartons : null,
-    netPerCarton: cartons && Number(item.net_weight) ? Number(item.net_weight) / cartons : null,
+    grossPerCarton: cartons && grossWeight !== null ? grossWeight / cartons : null,
+    netPerCarton: cartons && netWeight !== null ? netWeight / cartons : null,
     description: String(item.product_name || ''),
     department: 'W',
     pallet: null,
     cartonMark: String(item.customer_po || ''),
   }
+  normalizeLine(line)
+  return line
 }
 
 async function recognizeContract() {
@@ -346,6 +402,7 @@ async function loadDraft() {
     if (!tableNameEdited.value) {
       scheduled.header.tableName = recognizedTableName || scheduled.header.tableName
     }
+    scheduled.lines.forEach(normalizeLine)
     draft.value = scheduled
     loadedTaskId.value = selectedTaskId.value
     ensureTableName()
@@ -359,14 +416,18 @@ async function loadDraft() {
   }
 }
 
-function addLine() {
-  if (!draft.value) return
-  draft.value.lines.push({
-    id: newId(), tradingCompany: 'DK',
-    contract: draft.value.header.contractNo?.trim() || draft.value.lines[0]?.contract || '',
+function emptyCabinetLine(contract = ''): LoadingLine {
+  return {
+    id: newId(), tradingCompany: 'DK', contract,
     filingCode: '', declareCode: '', coefficient: null, quantity: null, cartons: null, grossWeight: null, netWeight: null,
     cbm: null, category: '塑胶', grossPerCarton: null, netPerCarton: null, description: '', department: 'W', pallet: null,
-  })
+  }
+}
+
+function addLine() {
+  if (!draft.value) return
+  const contract = draft.value.header.contractNo?.trim() || draft.value.lines[0]?.contract || ''
+  draft.value.lines.push(emptyCabinetLine(contract))
 }
 
 function ensureTableName() {
@@ -386,6 +447,13 @@ function formatTableName(transportRaw: unknown, originPortRaw: unknown) {
 function syncTableName() {
   if (!draft.value) return
   draft.value.header.tableName = formatTableName(draft.value.header.transportCompany, draft.value.header.originPort)
+}
+
+function toDateTimeLocal(value: unknown) {
+  const text = String(value || '').trim()
+  if (!text) return ''
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return `${text}T00:00`
+  return text.slice(0, 16)
 }
 
 function syncLineContracts() {
@@ -411,31 +479,23 @@ function removeLine(index: number) {
   draft.value?.lines.splice(index, 1)
 }
 
-function recalcLine(line: LoadingLine) {
-  const quantity = Number(line.quantity)
-  const coefficient = Number(line.coefficient)
-  if (!Number.isFinite(quantity) || !Number.isFinite(coefficient) || coefficient <= 0) return
-  line.cartons = Math.round((quantity / coefficient) * 1000) / 1000
-  if (line.grossPerCarton != null) line.grossWeight = Math.round(line.cartons * line.grossPerCarton * 1000) / 1000
-  if (line.netPerCarton != null) line.netWeight = Math.round(line.cartons * line.netPerCarton * 1000) / 1000
+function normalizeLine(line: LoadingLine) {
+  line.cartons = shippingNumber(line.cartons) ?? cartonsFromPacking(line.quantity, line.coefficient)
+  normalizeShipmentLine(line)
+  if (!isHq.value) initializeShipmentVolume(line)
 }
 
-function recalcWeights(line: LoadingLine) {
-  const cartons = Number(line.cartons)
-  if (!Number.isFinite(cartons)) return
-  if (line.grossPerCarton != null) {
-    line.grossWeight = Math.round(cartons * Number(line.grossPerCarton) * 1000) / 1000
-  }
-  if (line.netPerCarton != null) {
-    line.netWeight = Math.round(cartons * Number(line.netPerCarton) * 1000) / 1000
-  }
+function recalcLine(line: LoadingLine) {
+  line.cartons = roundShippingNumber(cartonsFromPacking(line.quantity, line.coefficient))
+  recalculateShipmentWeights(line)
+  if (!isHq.value) initializeShipmentVolume(line)
 }
 
 async function download() {
-  if (!draft.value) return
+  if (!draft.value || !canExport.value) return
   exporting.value = true
   try {
-    const blob = await exportLoadingSheet(props.factoryId, {
+    const { blob, number } = await exportLoadingSheet(props.factoryId, {
       ...draft.value,
       lines: draft.value.lines,
     }, props.variant === 'hq' ? 'hq' : 'dk')
@@ -454,7 +514,11 @@ async function download() {
     )
     link.click()
     URL.revokeObjectURL(url)
-    emit('notify', `${isHq.value ? 'HQ柜出货' : '柜单'} ${draft.value.number} 已生成并下载。`)
+    emit('notify', `${isHq.value ? 'HQ柜出货' : '柜单'} ${number || (isHq.value ? draft.value.header.number : '')} 已生成并下载。`)
+    if (!isHq.value) {
+      cabinetNumber.value = ''
+      await refreshCabinetNumber()
+    }
     await loadTasks()
     await loadSheets()
   } catch (error) {
@@ -463,6 +527,8 @@ async function download() {
     exporting.value = false
   }
 }
+
+defineExpose({ canExport, exporting, requestExport: download })
 
 async function loadSheets() {  sheetLoading.value = true
   try {
@@ -690,7 +756,7 @@ function blankCabinetHeader(scheduled: LoadingHeader): LoadingHeader {
 }
 
 function lineCode(line: LoadingLine) {
-  return (line.filingCode || line.declareCode || '').trim().toUpperCase()
+  return isHq.value ? (line.filingCode || line.declareCode || '').trim().toUpperCase() : line.filingCode.trim()
 }
 
 function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], contract: string): LoadingLine[] {
@@ -708,12 +774,14 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
       merged.push({ ...line, id: newId(), contract: contract || line.contract })
       continue
     }
+    const groupStart = merged.length
     for (const match of matches) {
       const key = `${match.contract}|${lineCode(match)}`
       if (emitted.has(key)) continue
       emitted.add(key)
       merged.push({ ...match, id: newId(), contract: match.contract || contract })
     }
+    if (line.blankAfter && merged.length > groupStart) merged[merged.length - 1]!.blankAfter = true
   }
   if (!merged.length) {
     for (const line of scheduled) {
@@ -751,6 +819,7 @@ async function fillMissingDescriptions() {
 watch(() => props.initialDraft, async (value) => {
   if (!value) return
   draft.value = JSON.parse(JSON.stringify(value)) as LoadingDraft
+  draft.value.lines.forEach(normalizeLine)
   ensureTableName()
   if (!draft.value.header.shippingClerk) draft.value.header.shippingClerk = draft.value.header.preparer || '农建壮'
   if (!draft.value.header.tradeTerm) draft.value.header.tradeTerm = 'FOB'
@@ -785,6 +854,7 @@ watch(() => props.initialDraft, async (value) => {
       }
       const contract = (draft.value.header.contractNo || '').trim()
       draft.value.lines = mergeScheduleLines(draft.value.lines, scheduled.lines, contract)
+      draft.value.lines.forEach(normalizeLine)
       if (contract && !multiContract) {
         for (const line of draft.value.lines) line.contract = contract
       }
@@ -827,7 +897,8 @@ watch(() => props.initialDraft, async (value) => {
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-[16px] font-bold text-emerald-950">柜货单</h2>
-          <p class="mt-0.5 text-[11px] text-slate-500">{{ isHq ? '按 ZURU 盐田柜货模板生成；数量 = 箱数 × 装箱数，毛重/净重 = 每箱重量 × 箱数。' : '选择工厂排期生成柜货单；单号按当天顺序从 W1 起递增。' }}</p>
+          <p v-if="isHq" class="mt-0.5 text-[11px] text-slate-500">按 ZURU 盐田柜货模板生成；数量 = 箱数 × 装箱数，毛重/净重 = 每箱重量 × 箱数。</p>
+          <p v-else class="mt-0.5 text-[11px] text-slate-500">{{ showSchedulePicker ? '选择工厂排期生成柜货单；' : '' }}单号按当天顺序从 W1 起递增。</p>
           <p v-if="allContracts.length" class="mt-0.5 text-[11px] font-medium text-emerald-700">合同号：{{ allContracts.join(' / ') }}</p>
         </div>
         <div v-if="!draft" class="flex flex-wrap items-center gap-2">
@@ -840,7 +911,10 @@ watch(() => props.initialDraft, async (value) => {
             @keyup.enter="runSearch"
           >
           <button type="button" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="searching" @click="runSearch">{{ searching ? '同步中…' : '搜索' }}</button>
-          <select v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 max-w-[320px] rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft">
+          <button v-if="exportInToolbar" type="button" disabled class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60">
+            <Download class="size-3.5" aria-hidden="true" />导出DK柜货单
+          </button>
+          <select v-if="showSchedulePicker" v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 max-w-[320px] rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft">
             <option value="">选择工厂排期</option>
             <option v-for="task in filteredTasks" :key="task.id" :value="task.id">
               {{ scheduleOptionLabel(task) }}
@@ -850,13 +924,15 @@ watch(() => props.initialDraft, async (value) => {
       </div>
       <p v-if="message" class="mt-2 text-[11px]" :class="message.startsWith('提示：') ? 'text-amber-700' : 'text-rose-600'">{{ message }}</p>
       <p v-if="loading" class="mt-2 text-[11px] text-slate-500">正在按排期生成…</p>
+      <p v-else-if="!draft && !showSchedulePicker && !message" class="mt-2 text-[11px] text-slate-500">可从上方「邮件信息资料」导入柜货单，或按下方明细行填写。</p>
     </div>
 
     <template v-if="draft">
-      <div class="rounded-xl border border-emerald-100/80 bg-white p-4">
+      <div class="rounded-xl border border-emerald-100/80 bg-white p-4" :class="{ 'mb-1!': exportInToolbar }">
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label class="text-[11px] text-slate-500">柜
-            <input v-model="draft.header.number" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold">
+            <input v-if="!isHq" :value="cabinetNumber" readonly placeholder="生成时自动编号" title="按北京时间每天从 W1 起，生成柜货单时确定编号" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-slate-50 px-2 text-[12px] font-semibold">
+            <input v-else v-model="draft.header.number" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold">
           </label>
           <label class="text-[11px] text-slate-500">发货商
             <input v-model="draft.header.shipper" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
@@ -865,7 +941,7 @@ watch(() => props.initialDraft, async (value) => {
             <input v-model="draft.header.consignee" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">到货截止日期
-            <input v-model="draft.header.cutoff" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            <input type="datetime-local" :value="toDateTimeLocal(draft.header.cutoff)" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="draft.header.cutoff = ($event.target as HTMLInputElement).value">
           </label>
           <label class="text-[11px] text-slate-500">合同号
             <span class="mt-1 flex gap-1">
@@ -926,15 +1002,13 @@ watch(() => props.initialDraft, async (value) => {
           <label class="text-[11px] text-slate-500">备案货号
             <input v-model="draft.header.filingCode" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
-          <label class="text-[11px] text-slate-500">车头注明 W 柜
+          <label v-if="factoryId !== 'huaxing' || isHq" class="text-[11px] text-slate-500">车头注明 W 柜
             <input v-model="draft.header.truckHead" placeholder="如 W187" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">洋行
             <input v-model="draft.header.tradingCompany" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
-          <label class="text-[11px] text-slate-500">品牌
-            <input v-model="draft.header.brandNote" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
+          <ShippingBrandField v-model="draft.header.brandNote" :factory-id="factoryId" />
           <label class="text-[11px] text-slate-500">PO（箱唛）
             <input v-model="draft.header.poNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
@@ -944,79 +1018,108 @@ watch(() => props.initialDraft, async (value) => {
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center justify-end gap-2 px-1">
-        <input
-          v-model="search"
-          type="search"
-          aria-label="搜索合同号或备案货号"
-          placeholder="合同号 + 备案货号"
-          class="h-9 w-[190px] rounded-lg border border-emerald-200 bg-white px-2.5 text-[12px] text-slate-800 outline-none placeholder:text-slate-400 focus:border-emerald-500"
-          @keyup.enter="runSearch"
-        >
-        <button type="button" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="searching" @click="runSearch">{{ searching ? '同步中…' : '搜索' }}</button>
-        <select v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 max-w-[320px] rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft">
-          <option value="">选择工厂排期</option>
-          <option v-for="task in filteredTasks" :key="task.id" :value="task.id">
-            {{ scheduleOptionLabel(task) }}
-          </option>
-        </select>
-        <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800 transition hover:bg-emerald-50" @click="emit('back')">← 返回工厂排期</button>
-        <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white transition hover:bg-emerald-800 disabled:opacity-60" :disabled="!draft || exporting" @click="download">
-          <Download class="size-3.5" />{{ exporting ? '生成中…' : '导出柜货单' }}
-        </button>
+      <div class="grid items-center px-1" :class="exportInToolbar
+        ? 'mb-1! gap-x-3 gap-y-1 md:grid-cols-[minmax(0,1fr)_auto]'
+        : 'gap-y-4'">
+        <div class="flex min-w-0 flex-wrap items-center justify-end gap-2" :class="{ 'order-last': exportInToolbar }">
+          <input
+            v-model="search"
+            type="search"
+            aria-label="搜索合同号或备案货号"
+            placeholder="合同号 + 备案货号"
+            class="h-9 w-[190px] rounded-lg border border-emerald-200 bg-white px-2.5 text-[12px] text-slate-800 outline-none placeholder:text-slate-400 focus:border-emerald-500"
+            @keyup.enter="runSearch"
+          >
+          <button type="button" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="searching" @click="runSearch">{{ searching ? '同步中…' : '搜索' }}</button>
+          <select v-if="showSchedulePicker" v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 max-w-[320px] rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft">
+            <option value="">选择工厂排期</option>
+            <option v-for="task in filteredTasks" :key="task.id" :value="task.id">
+              {{ scheduleOptionLabel(task) }}
+            </option>
+          </select>
+          <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white transition hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-emerald-500 disabled:opacity-60" :disabled="!canExport" @click="download">
+            <Download class="size-3.5" aria-hidden="true" />{{ exporting ? '生成中…' : (exportInToolbar ? '导出DK柜货单' : '导出柜货单') }}
+          </button>
+          <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800 transition hover:bg-emerald-50" @click="emit('back')">← 返回工厂排期</button>
+        </div>
+
+        <div :class="exportInToolbar ? 'flex min-w-0 flex-wrap items-center gap-x-3' : 'contents'">
+          <p v-if="allContracts.length" class="min-w-0 break-words text-[11px] font-medium text-emerald-800">合同号：{{ allContracts.join(' / ') }}</p>
+          <p class="text-[11px] text-slate-500">{{ scheduleRowLookupHint }}</p>
+        </div>
       </div>
+    </template>
 
-      <p v-if="allContracts.length" class="px-1 text-[11px] font-medium text-emerald-800">合同号：{{ allContracts.join(' / ') }}</p>
-
+    <template v-if="draft || (!showSchedulePicker && !loading)">
+      <p v-if="!draft" class="px-1 text-[11px] text-slate-500">{{ scheduleRowLookupHint }}</p>
       <div class="overflow-x-auto rounded-xl border border-emerald-100/80 bg-white">
+        <p v-if="weightMapping.incomplete.value" class="px-2 py-1 text-[11px] text-amber-800">部分货号映射未能读取。<button type="button" class="underline" :disabled="weightMapping.pending.value" @click="weightMapping.retry">重新读取</button></p>
         <table class="w-full min-w-[1260px] text-left text-[11px]">
           <thead class="bg-emerald-50 text-emerald-900/70">
             <tr>
+              <th scope="col" class="w-[72px] px-2 py-2 text-left">分隔</th>
               <th class="px-2 py-2">洋行</th><th class="px-2 py-2">合同号</th><th class="px-2 py-2">备案货号</th>
               <th class="px-2 py-2">走货申报货号</th><th class="px-2 py-2">出箱数</th><th class="px-2 py-2">数量</th><th class="px-2 py-2">件数</th>
               <th class="px-2 py-2">毛重</th><th class="px-2 py-2">净重</th><th class="px-2 py-2">体积CBM</th>
+              <th v-if="!isHq" class="px-2 py-2 whitespace-nowrap">每箱体积 (ft³)</th>
               <th class="px-2 py-2">玩具类别</th><th class="px-2 py-2">KG/箱（毛重）</th><th class="px-2 py-2">KG/箱（净重）</th>
               <th class="px-2 py-2">产品名称</th><th class="px-2 py-2">箱唛</th><th class="px-2 py-2">部门</th><th class="px-2 py-2" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格">卡板数量</th><th class="px-2 py-2"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
-            <tr v-for="(line, index) in draft.lines" :key="line.id">
-              <td class="px-2 py-1"><input v-model="line.tradingCompany" class="h-7 w-14 rounded border border-emerald-100 px-1"></td>
-              <td class="px-2 py-1"><input v-model="line.contract" class="h-7 w-40 rounded border border-emerald-100 px-1"></td>
-              <td class="px-2 py-1"><input v-model="line.filingCode" class="h-7 w-28 rounded border border-emerald-100 px-1" @input="line.declareCode = line.filingCode"></td>
-              <td class="px-2 py-1"><input v-model="line.declareCode" class="h-7 w-28 rounded border border-emerald-100 px-1" @input="line.filingCode = line.declareCode"></td>
-              <td class="px-2 py-1"><input v-model.number="line.coefficient" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
-              <td class="px-2 py-1"><input v-model.number="line.quantity" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
-              <td class="px-2 py-1"><input v-model.number="line.cartons" type="number" class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="件数 = 数量 ÷ 出箱数"></td>
-              <td class="px-2 py-1"><input v-model.number="line.grossWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="毛重 = KG/箱毛重 × 件数"></td>
-              <td class="px-2 py-1"><input v-model.number="line.netWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="净重 = KG/箱净重 × 件数"></td>
-              <td class="px-2 py-1"><input v-model.number="line.cbm" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right"></td>
-              <td class="px-2 py-1"><input v-model="line.category" class="h-7 w-16 rounded border border-emerald-100 px-1"></td>
-              <td class="px-2 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="recalcWeights(line)"></td>
-              <td class="px-2 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="recalcWeights(line)"></td>
-              <td class="px-2 py-1"><input v-model="line.description" class="h-7 w-40 rounded border border-emerald-100 px-1"></td>
-              <td class="px-2 py-1"><input v-model="line.cartonMark" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
-              <td class="px-2 py-1"><input v-model="line.department" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
-              <td class="px-2 py-1"><input v-model.number="line.pallet" type="number" min="0" step="0.5" placeholder="0" aria-label="卡板数量" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right tabular-nums"></td>
-              <td class="px-2 py-1 text-center">
-                <button type="button" class="text-rose-500 hover:text-rose-700" aria-label="删除明细" @click="removeLine(index)"><Trash2 class="size-3.5" /></button>
-              </td>
-            </tr>
+            <template v-for="(line, index) in sheetLines" :key="line.id">
+              <tr data-shipping-detail class="align-top">
+                <td class="px-1 py-1 text-center"><ShippingSpacerButton :row-number="index + 1" :active="line.blankAfter" @toggle="line.blankAfter = !line.blankAfter" /></td>
+                <td class="px-2 py-1"><input v-model="line.tradingCompany" class="h-7 w-14 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1">
+                  <input v-model="line.contract" :aria-label="`第${index + 1}行合同号`" class="h-7 w-40 rounded border border-emerald-100 px-1"
+                    @input="rowLookup.clear(line)" @change="rowLookup.match(line)" @keydown.enter="rowLookup.enter($event, line)">
+                </td>
+                <td class="px-2 py-1">
+                  <input v-model="line.filingCode" :aria-label="`第${index + 1}行备案货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"
+                    @input="rowLookup.clear(line)" @change="rowLookup.match(line)" @keydown.enter="rowLookup.enter($event, line)">
+                  <ShippingScheduleRowFeedback :feedback="rowLookup.feedback(line)" :row-number="index + 1" @choose="rowLookup.choose(line, $event)" />
+                  <ShippingWeightOptions v-if="!isHq" :key="line.filingCode" :options="weightMapping.options(line)" :unmatched="weightMapping.unmatched(line)" :row-number="index + 1" @choose="weightMapping.choose(line, $event)" />
+                </td>
+                <td class="px-2 py-1"><input v-model="line.declareCode" :aria-label="`第${index + 1}行走货申报货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1"><input v-model.number="line.coefficient" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
+                <td class="px-2 py-1"><input v-model.number="line.quantity" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
+                <td class="px-2 py-1"><input v-model.number="line.cartons" type="number" class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="数量 ÷ 出箱数，四舍五入取整"></td>
+                <td class="px-2 py-1"><input v-model.number="line.grossWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="KG/箱毛重 × 件数，四舍五入取整"></td>
+                <td class="px-2 py-1"><input v-model.number="line.netWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="KG/箱净重 × 件数，四舍五入取整"></td>
+                <td class="px-2 py-1">
+                  <input v-if="isHq" v-model.number="line.cbm" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right">
+                  <output v-else :aria-label="`第${index + 1}行CBM`" class="block py-1 text-right tabular-nums">{{ line.cbm?.toFixed(2) }}</output>
+                </td>
+                <td v-if="!isHq" class="px-2 py-1"><input :value="line.cartonVolume == null ? null : Number(line.cartonVolume.toPrecision(12))" type="number" min="0" step="any" :aria-label="`第${index + 1}行每箱体积`" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="updateShipmentVolume(line, ($event.target as HTMLInputElement).value)"></td>
+                <td class="px-2 py-1"><input v-model="line.category" class="h-7 w-16 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
+                <td class="px-2 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
+                <td class="px-2 py-1"><input v-model="line.description" class="h-7 w-40 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1"><input v-model="line.cartonMark" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1"><input v-model="line.department" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1"><input v-model.number="line.pallet" type="number" min="0" step="0.5" placeholder="0" aria-label="卡板数量" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right tabular-nums"></td>
+                <td class="px-2 py-1 text-center">
+                  <button v-if="draft" type="button" class="text-rose-500 hover:text-rose-700" aria-label="删除明细" @click="removeLine(index)"><Trash2 class="size-3.5" /></button>
+                </td>
+              </tr>
+              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td :colspan="isHq ? 19 : 20" class="h-6 bg-white"></td></tr>
+            </template>
             <tr class="bg-emerald-50/60 font-semibold text-emerald-950">
-              <td class="px-2 py-2" colspan="4">合计</td>
+              <td class="px-2 py-2" colspan="5">合计</td>
               <td class="px-2 py-2"></td>
               <td class="px-2 py-2 text-right">{{ totals.quantity }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cartons }}</td>
-              <td class="px-2 py-2 text-right">{{ totals.grossWeight.toFixed(2) }}</td>
-              <td class="px-2 py-2 text-right">{{ totals.netWeight.toFixed(2) }}</td>
+              <td class="px-2 py-2 text-right">{{ totals.grossWeight }}</td>
+              <td class="px-2 py-2 text-right">{{ totals.netWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cbm.toFixed(2) }}</td>
-              <td colspan="6"></td>
+              <td :colspan="isHq ? 6 : 7"></td>
               <td class="px-2 py-2 text-right tabular-nums">{{ totals.pallet }}</td>
               <td></td>
             </tr>
           </tbody>
         </table>
-        <div class="flex flex-wrap items-center gap-2 p-3">
+        <div v-if="draft" class="flex flex-wrap items-center gap-2 p-3">
           <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="addLine">
             <Plus class="size-3.5" />添加明细
           </button>
