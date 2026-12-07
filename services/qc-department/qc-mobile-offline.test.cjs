@@ -21,7 +21,10 @@ async function page(store,api,online=true,visualViewport=false,iphone=false){
  w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};w.HTMLDialogElement.prototype.close=function(){this.open=false;};
  w.URL.createObjectURL=()=> 'blob:photo';w.URL.revokeObjectURL=()=>{};
  if(store.context)w.localStorage.setItem('qc-mobile-main-v1-context',store.context);
- w.indexedDB={open(){const request={};queueMicrotask(()=>{request.result={transaction(name,mode){
+ w.indexedDB={open(name,version){
+  assert.equal(name,'qc-mobile-main-v1-huaxing-qc');
+  assert(version===undefined||version===1,'old clerk tabs must not be blocked by a database upgrade');
+  const request={};queueMicrotask(()=>{request.result={transaction(name,mode){
   // Async completion and atomic abort are important: returning must wait for commit.
   const staged=new Map(),tx={objectStore:()=>({getAll(){const r={result:[...store.rows.values()].map(copy)};queueMicrotask(()=>r.onsuccess());return r;},get(id){const r={result:copy(store.rows.get(id))};queueMicrotask(()=>r.onsuccess());return r;},put(row){staged.set(row.id,copy(row));}})};
   if(mode==='readwrite')setTimeout(()=>{if(store.fail){tx.error=Error('QuotaExceededError');tx.onabort?.();}else{for(const [k,v]of staged)store.rows.set(k,v);tx.oncomplete?.();}},10);return tx;
@@ -45,7 +48,7 @@ async function page(store,api,online=true,visualViewport=false,iphone=false){
   }else result=action==='entries'?{items:[api.row]}:api.row;
   return {ok:true,json:async()=>copy(result)};
  };
- w.eval(fs.readFileSync(folder+'remote.js','utf8'));w.eval(fs.readFileSync(folder+'app.js','utf8'));await wait(100);
+ w.eval(fs.readFileSync(folder+'remote.js','utf8'));for(const file of ['../qc-layer-back.js','../photo-swipe.js','photo-gallery.js','inspector.js','app.js'])w.eval(fs.readFileSync(folder+file,'utf8')+(file==='inspector.js'?'\nwindow.Inspector=Inspector;':''));await wait(100);
  store.context=w.localStorage.getItem('qc-mobile-main-v1-context');
  return {w,d,$,q,errors,close:()=>dom.window.close(),setOnline(value){online=value;w.dispatchEvent(new w.Event(value?'online':'offline'));},async open(){q('[data-task]').click();await wait();},edit(field,text){const note=q('[data-note="'+field+'"]');note.focus();note.value=text;note.dispatchEvent(new w.Event('input',{bubbles:true}));},async finish(){ d.activeElement.blur();$('save-return').click();await wait(70); }};
 }

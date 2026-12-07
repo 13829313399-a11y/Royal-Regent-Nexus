@@ -12,7 +12,11 @@
 <link rel="stylesheet" href="qc-photo-text.css">
 <script defer src="qc-photo-shapes.js?v=4"></script>
 <script defer src="remote.js?v=18"></script>
-<script defer src="app.js?v=26"></script>
+<script defer src="photo-gallery.js"></script>
+<script defer src="inspector.js"></script>
+<script defer src="photo-swipe.js"></script>
+<script defer src="qc-layer-back.js"></script>
+<script defer src="app.js?v=27"></script>
 </head>
 <body>
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -129,6 +133,8 @@
     <div><img src="icon.svg" alt=""><h2>选择一笔验货任务</h2><p>从左侧按日期、客户或货号找到任务。</p></div>
   </section>
 
+  <input hidden type="file" accept="image/*" capture="environment" id="inspector-camera">
+  <input hidden type="file" accept="image/*" multiple id="inspector-album">
   <dialog id="sheet" aria-labelledby="sheet-title">
     <div class="sheet-head"><h2 id="sheet-title"></h2><button id="sheet-close" type="button" class="icon-button" aria-label="关闭"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
     <div id="sheet-content"></div>

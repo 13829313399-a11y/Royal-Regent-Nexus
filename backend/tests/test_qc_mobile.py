@@ -3,6 +3,7 @@ import base64
 import importlib
 import io
 import json
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -220,7 +221,8 @@ def test_pairing_uses_new_wifi_if_address_changes_during_readiness(monkeypatch, 
         assert client.post("/api/qc-mobile/exchange", json=ticket).status_code == 401
 
 
-def test_mobile_save_does_not_block_desktop_health(monkeypatch, tmp_path):
+@pytest.mark.parametrize("operation", ["save", "detail"])
+def test_mobile_entry_does_not_block_desktop_health(monkeypatch, tmp_path, operation):
     import test_molding_sample_api
 
     monkeypatch.setenv("QC_DOSSIER_EMERGENCY_DISABLED", "true")
@@ -236,29 +238,33 @@ def test_mobile_save_does_not_block_desktop_health(monkeypatch, tmp_path):
         task = {"id": "task-a", "sourceId": "a", "source": order, "batch": "首验",
                 "execution": {}, "attachments": []}
         row = service.sync("huaxing", service.candidates("huaxing", [], [task], [order]))["items"][0]
-        entered, release = Event(), Event()
-        save = service.save
+        entered = Event()
+        open_store = service.store
 
-        def wait_for_write_lock(*args, **kwargs):
+        def observed_store(*args, **kwargs):
             entered.set()
-            assert release.wait(10)
-            return save(*args, **kwargs)
+            return open_store(*args, **kwargs)
 
-        monkeypatch.setattr(service, "save", wait_for_write_lock)
-        endpoint = f"/api/qc-mobile/sheet/entries/{row['id']}/save"
-        with ThreadPoolExecutor(max_workers=2) as requests:
-            saving = requests.submit(client.post, endpoint, json={
-                "revision": row["revision"], "result": "PASS", "remark": "",
-            })
+        monkeypatch.setattr(service, "store", observed_store)
+        endpoint = f"/api/qc-mobile/sheet/entries/{row['id']}"
+        with ThreadPoolExecutor(max_workers=2) as requests, sqlite3.connect(service.database_path()) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            if operation == "detail":
+                request = requests.submit(client.get, endpoint)
+            else:
+                request = requests.submit(client.post, endpoint + "/save", json={
+                    "revision": row["revision"], "result": "PASS", "remark": "",
+                })
             try:
                 assert entered.wait(5)
                 assert requests.submit(client.get, "/health").result(timeout=3).status_code == 200
-                assert not saving.done()
+                assert not request.done()
             finally:
-                release.set()
-            saved = saving.result(timeout=5)
-        assert saved.status_code == 200, saved.text
-        assert saved.json()["result"] == "PASS"
+                writer.rollback()
+            response = request.result(timeout=5)
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == row["id"]
+        assert response.json()["result"] == ("PASS" if operation == "save" else row["result"])
 
 
 @pytest.mark.parametrize(('entry_host', 'app_env', 'mobile_tls'), [
