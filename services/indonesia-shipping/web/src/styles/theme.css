@@ -1,0 +1,155 @@
+@import 'tailwindcss' source(none);
+@source "../";
+@source "../../index.html";
+@import './primitives.css';
+@import './directories.css';
+@import './orders.css';
+@import './workbench.css';
+:root {
+  --sea-deep: #05161c;
+  --sea-mid: #09262e;
+  --sea-rail: #0d383f;
+  --sea-canvas: #f2f7f8;
+  --sea-paper: #fff;
+  --sea-line: #d7e4e7;
+  --sea-ink: #0d1b22;
+  --sea-muted: #4f6669;
+  --sea-brand: #006559;
+  --sea-bright: #0d9488;
+  --sea-amber: #d97706;
+  --sea-gold: #f59e0b;
+  --sea-red: #b42324;
+  --sea-blue: #036998;
+  --sea-green: #06764c;
+  --sea-shadow: 0 12px 32px #163d3910;
+  --sea-spring: cubic-bezier(0.22, 0.83, 0.22, 1.06);
+  --sea-focus: #068477;
+  font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
+  color: var(--sea-ink);
+  background: var(--sea-canvas);
+  color-scheme: light;
+}
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: #8caeaa transparent;
+}
+body {
+  margin: 0;
+  min-width: 0;
+}
+#root {
+  min-height: 100dvh;
+}
+button,
+a,
+input,
+select {
+  font: inherit;
+}
+button,
+a {
+  touch-action: manipulation;
+}
+button:enabled,
+a[href] {
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 2px solid var(--sea-focus);
+  outline-offset: 3px;
+}
+.tabular-nums,
+code {
+  font-variant-numeric: tabular-nums;
+}
+.kicker,
+.plate-tag,
+.rail-brand small,
+code {
+  font-family: ui-monospace, Consolas, monospace;
+}
+.kicker {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.16em;
+  color: #44736b;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .indo-overlay {
+    background: #244247;
+    backdrop-filter: none;
+  }
+  .indo-dialog,
+  .indo-notice {
+    background: #fff;
+    backdrop-filter: none;
+  }
+  .standalone-bar,
+  .sea-rail {
+    background: var(--sea-mid);
+  }
+}
+@media print {
+  @page {
+    margin: 10mm;
+  }
+  html,
+  body,
+  #root,
+  .workbench,
+  .work-body,
+  .work-scroll {
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+  *,
+  *::before,
+  *::after {
+    background: white !important;
+    color: #101010 !important;
+    border-color: #888 !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+    filter: none !important;
+    backdrop-filter: none !important;
+    animation: none !important;
+    transition: none !important;
+  }
+  .sea-rail,
+  .standalone-bar,
+  .notice-host,
+  .indo-overlay,
+  .indo-dialog,
+  .page-actions,
+  .chapter-line,
+  .breadcrumbs,
+  .no-print {
+    display: none !important;
+  }
+  .table-scroll {
+    overflow: visible !important;
+    max-height: none !important;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tr {
+    break-inside: avoid;
+  }
+  th {
+    position: static !important;
+  }
+}
