@@ -15,6 +15,10 @@ import { scheduleWorkbenchQuery } from './location'
 const stopTrackingWrites = trackCuttingWrites()
 
 const route = useRoute()
+const planningPath=`${CUTTING_BASE}/planning`
+const planningKeyword=ref<string>()
+watch(()=>route.fullPath,()=>{planningKeyword.value=undefined},{flush:'sync'})
+const planningListeners={'planning-query-applied':(keyword:string)=>{planningKeyword.value=keyword}}
 const main=ref<HTMLElement>()
 watch(()=>route.path,()=>main.value?.scrollTo?.({top:0,left:0}),{flush:'post'})
 const logoUrl = '/brand/huadeng_group_dynamic_logo_topbar.svg'
@@ -75,6 +79,7 @@ async function revalidate(event?: Event) {
   }
 }
 function sessionBoundary() {
+  planningKeyword.value=undefined
   denied.value = true; authorizationEpoch.value++; accessFingerprint = undefined
   void revalidate()
 }
@@ -116,7 +121,7 @@ onBeforeUnmount(() => {
     <nav class="cutting-rail" aria-label="裁床工作区导航">
       <RouterLink v-for="workspace in CUTTING_MAIN_WORKSPACES" :key="workspace.path"
         :to="{ path: `${CUTTING_BASE}/${workspace.path}`, query: { factory: CUTTING_FACTORY,
-          ...(workspace.path==='dashboard'&&route.path===`${CUTTING_BASE}/planning`?scheduleWorkbenchQuery(route.query):undefined) } }"
+          ...(workspace.path==='dashboard'&&route.path===planningPath?scheduleWorkbenchQuery(route.query,planningKeyword):undefined) } }"
         :aria-label="workspace.title" :aria-current="cuttingMainWorkspace(route.path) === workspace.path ? 'page' : undefined">
         <component :is="icons[workspace.icon]" :size="21" aria-hidden="true" />
         <span class="cutting-rail-label">{{ workspace.short }}</span>
@@ -133,7 +138,8 @@ onBeforeUnmount(() => {
         </SectionPanel>
       </div>
       <div v-show="!verifying && !authorizationError">
-        <RouterView v-if="!denied" v-slot="{ Component }"><component :is="Component" :key="`${route.path}:${authorizationEpoch}`" /></RouterView>
+        <RouterView v-if="!denied" v-slot="{ Component }"><component :is="Component" :key="`${route.path}:${authorizationEpoch}`"
+          v-on="route.path===planningPath?planningListeners:{}" /></RouterView>
       </div>
     </main>
   </div>
