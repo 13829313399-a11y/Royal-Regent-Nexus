@@ -3,6 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Dashboard from '../CuttingDashboardPage.vue'
+import Orders from '../CuttingOrdersPage.vue'
 import Closing from '../CuttingClosingPage.vue'
 import Summary from '../CuttingProductionSummary.vue'
 import { reportingApi, type ProductionView } from '../reportingApi'
@@ -43,6 +44,115 @@ beforeEach(()=>{
   vi.mocked(workspaceApi.planning).mockResolvedValue(planning)
 })
 afterEach(()=>{wrapper?.unmount();vi.restoreAllMocks()})
+
+it('opens every workbench total with its matching ledger scope and the last applied search',async()=>{
+  const base='/modules/production/cutting'
+  const router=createRouter({history:createMemoryHistory(),routes:[
+    {path:`${base}/dashboard`,component:Dashboard},
+    {path:`${base}/planning`,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
+  ]})
+  await router.push(`${base}/dashboard?factory=huakang-c&day=2026-11-19`);await router.isReady()
+  wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs:{...stubs,CuttingPlanningMetrics:true}}});await flushPromises()
+  const keyword=wrapper.get('input[name="workbench_order_q"]')
+  await keyword.setValue('ORDER-1')
+  await wrapper.get('form').trigger('submit');await flushPromises()
+  expect(router.currentRoute.value.query).toMatchObject({schedule_q:'ORDER-1',day:'2026-11-19'})
+  await keyword.setValue('尚未查询')
+  const links=wrapper.get('nav[aria-label="订单排期汇总"]').findAll('a')
+  expect(links).toHaveLength(4)
+  for (const [index,bucket] of ['all','scheduled','unscheduled','partial'].entries()) {
+    const url=new URL(links[index]!.attributes('href')!,'https://test.invalid')
+    expect(url.pathname).toBe(`${base}/planning`)
+    expect(Object.fromEntries(url.searchParams)).toEqual({factory:'huakang-c',day:'2026-11-19',schedule_bucket:bucket,schedule_q:'ORDER-1'})
+  }
+  links[3]!.element.focus()
+  links[3]!.element.dispatchEvent(new MouseEvent('click',{detail:0,bubbles:true,cancelable:true}));await flushPromises()
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'ORDER-1','','',false,'partial')
+  expect(document.activeElement?.textContent).toBe('部分排期订单明细')
+  router.back();await flushPromises()
+  expect(wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]').element.value).toBe('ORDER-1')
+  expect(router.currentRoute.value.query.day).toBe('2026-11-19')
+  expect(workspaceApi.planning).toHaveBeenLastCalledWith({page:1,q:'ORDER-1'})
+  expect(document.activeElement).toBe(wrapper.get('a[data-schedule-bucket="partial"]').element)
+  router.forward();await flushPromises()
+  expect(document.activeElement?.textContent).not.toBe('部分排期订单明细')
+  await wrapper.get('input[name="order_q"]').setValue('ORDER-2')
+  await wrapper.get('select[name="plan_status"]').setValue('published')
+  await wrapper.get('.order-filters').trigger('submit');await flushPromises()
+  await wrapper.get('input[name="order_q"]').setValue('尚未查询')
+  const clear=wrapper.findAll('a').find(a=>a.text()==='清除排期范围')!
+  clear.element.focus()
+  await clear.trigger('click');await flushPromises()
+  expect(router.currentRoute.value.query.schedule_bucket).toBeUndefined()
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'ORDER-2','','published')
+  expect(wrapper.text()).toContain('订单总台账')
+  expect(document.activeElement?.textContent).toBe('订单总台账')
+  await wrapper.get('input[name="order_q"]').setValue('ORDER-3')
+  await wrapper.get('.order-filters').trigger('submit');await flushPromises()
+  await wrapper.get('input[name="order_q"]').setValue('尚未查询')
+  const workbench=wrapper.findAll('a').find(a=>a.text()==='当日任务')!
+  expect(Object.fromEntries(new URL(workbench.attributes('href')!,'https://test.invalid').searchParams)).toEqual({
+    factory:'huakang-c',day:'2026-11-19',schedule_q:'ORDER-3',
+  })
+  button('清除全部筛选').element.focus()
+  await button('清除全部筛选').trigger('click');await flushPromises()
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'','','')
+  expect(document.activeElement?.textContent).toBe('订单总台账')
+})
+
+it('reveals the focused card again when the narrow workbench tasks finish loading',async()=>{
+  vi.stubGlobal('matchMedia',()=>({matches:true,addEventListener:vi.fn(),removeEventListener:vi.fn()}))
+  const board=defineComponent({emits:['loaded-query'],template:'<div />'})
+  const base='/modules/production/cutting'
+  const router=createRouter({history:createMemoryHistory(),routes:[
+    {path:`${base}/dashboard`,component:Dashboard},
+    {path:`${base}/planning`,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
+  ]})
+  try{
+    await router.push(`${base}/dashboard?factory=huakang-c&day=2026-11-19`)
+    wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs:{...stubs,CuttingTaskBoard:board}}})
+    await flushPromises()
+    await wrapper.get('a[data-schedule-bucket="scheduled"]').trigger('click');await flushPromises()
+    router.back();await flushPromises()
+    const card=wrapper.get<HTMLAnchorElement>('a[data-schedule-bucket="scheduled"]').element
+    expect(document.activeElement).toBe(card)
+    await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))
+    const scroll=vi.fn()
+    card.scrollIntoView=scroll
+    vi.spyOn(card,'getBoundingClientRect').mockReturnValue(new DOMRect(0,innerHeight+10,100,50))
+    wrapper.getComponent(board).vm.$emit('loaded-query',{day:'2026-11-19',q:'',execution:'',scope:'daily'})
+    await flushPromises()
+    await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))
+    expect(scroll).toHaveBeenCalledOnce()
+  }finally{vi.unstubAllGlobals()}
+})
+
+it.each(['mouse','moves focus'])('leaves the ledger title unfocused when navigation starts with %s',async mode=>{
+  const base='/modules/production/cutting'
+  const router=createRouter({history:createMemoryHistory(),routes:[
+    {path:`${base}/dashboard`,component:Dashboard},
+    {path:`${base}/planning`,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
+  ]})
+  const request=deferred<Awaited<ReturnType<typeof ordersApi.list>>>()
+  vi.mocked(ordersApi.list).mockReturnValueOnce(request.promise)
+  await router.push(`${base}/dashboard?factory=huakang-c`)
+  wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs:{...stubs,CuttingPlanningMetrics:true}}});await flushPromises()
+  const link=wrapper.get<HTMLAnchorElement>('a[href*="schedule_bucket=all"]')
+  link.element.focus()
+  link.element.dispatchEvent(new MouseEvent('click',{detail:mode==='mouse'?1:0,bubbles:true,cancelable:true}));await flushPromises()
+  const control=wrapper.get<HTMLAnchorElement>('a[aria-current="page"]')
+  if(mode==='moves focus')control.element.focus()
+  request.resolve({...planning});await flushPromises()
+  expect(document.activeElement===wrapper.get('.order-ledger h2').element).toBe(false)
+  if(mode==='moves focus')expect(document.activeElement).toBe(control.element)
+  const backRead=deferred<PlanningView>()
+  vi.mocked(workspaceApi.planning).mockReturnValueOnce(backRead.promise)
+  router.back();await flushPromises()
+  const search=wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]')
+  if(mode==='moves focus')search.element.focus()
+  backRead.resolve(planning);await flushPromises()
+  expect(document.activeElement).toBe(mode==='moves focus'?search.element:wrapper.get('a[data-schedule-bucket="all"]').element)
+})
 
 describe('cost details in the monthly workspace',()=>{
   it('blocks changing cost subview while an order-card read is pending',async()=>{

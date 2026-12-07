@@ -19,7 +19,7 @@ import { shippingOrderStatusMeta } from './contracts'
 const props = defineProps<{ profile: ShippingFactoryProfile }>()
 const emit = defineEmits<{ notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
 
-const PAGE_SIZE = 200
+const PAGE_SIZE = 100
 
 const actionCards = [
   { id: 'so-export', title: 'SO排出货单', hint: '按 SO 汇总出货明细', icon: FileSpreadsheet },
@@ -139,6 +139,8 @@ function scheduleStatusLabel(status: string) {
   return scheduleStatusLabels[status] ?? status
 }
 
+const selectedYear = ref('all')
+const scheduleYears = computed(() => [...new Set(orderSource.value.map((order) => String(order.requestedShipDate || '').slice(0, 4)).filter(Boolean))].sort().reverse())
 const ports = computed(() => [...new Set(orderSource.value.map((order) => order.port))])
 const containerTypes = computed(() => [...new Set(orderSource.value.map((order) => order.containerType))])
 const statuses = computed(() => Object.keys(shippingOrderStatusMeta) as ShippingOrderStatus[])
@@ -156,6 +158,7 @@ const filteredOrders = computed(() => {
         )
         if (!matched) return false
       }
+      if (selectedYear.value !== 'all' && String(order.requestedShipDate || '').slice(0, 4) !== selectedYear.value) return false
       if (filters.port && order.port !== filters.port) return false
       if (filters.containerType && order.containerType !== filters.containerType) return false
       if (filters.status && order.status !== filters.status) return false
@@ -379,6 +382,10 @@ function statusTone(order: ShippingOrder) {
               class="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-[13px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15"
             >
           </label>
+          <select v-model="selectedYear" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-700">
+            <option value="all">全部年份</option>
+            <option v-for="year in scheduleYears" :key="year" :value="year">{{ year }}年</option>
+          </select>
           <select v-model="filters.port" aria-label="筛选港口" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-800 outline-none transition focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15">
             <option value="">全部港口</option>
             <option v-for="port in ports" :key="port" :value="port">{{ port }}</option>
@@ -400,26 +407,26 @@ function statusTone(order: ShippingOrder) {
       </div>
 
       <div class="overflow-x-auto">
-        <table class="w-full min-w-[1500px] border-collapse text-left text-[12px]">
-          <thead class="bg-slate-50 text-[11px] font-semibold text-slate-500">
+        <table class="w-full min-w-[1500px] border-collapse text-left text-[12px] leading-4">
+          <thead class="whitespace-nowrap bg-slate-50 text-[11px] font-semibold text-slate-500">
             <tr>
-              <th scope="col" class="px-3 py-2">客出单日期</th>
-              <th scope="col" class="px-3 py-2">ID</th>
-              <th scope="col" class="px-3 py-2">合同号</th>
-              <th scope="col" class="px-3 py-2">箱唛 / PO</th>
-              <th scope="col" class="px-3 py-2">备案号</th>
-              <th scope="col" class="px-3 py-2">销售订单号</th>
-              <th scope="col" class="px-3 py-2">验货日期</th>
-              <th scope="col" class="px-3 py-2">客要求走货期</th>
-              <th scope="col" class="px-3 py-2">国家标准</th>
-              <th scope="col" class="px-3 py-2">客户</th>
-              <th scope="col" class="px-3 py-2">产品中文名称</th>
-              <th scope="col" class="px-3 py-2 text-right">数量</th>
-              <th scope="col" class="px-3 py-2 text-right">装箱</th>
-              <th scope="col" class="px-3 py-2 text-right">CBM</th>
-              <th scope="col" class="px-3 py-2">备注</th>
-              <th scope="col" class="px-3 py-2 text-right">状态</th>
-              <th scope="col" class="sticky right-0 z-20 w-[160px] border-l border-slate-100 bg-slate-50 px-3 py-2 text-right shadow-[-8px_0_12px_-12px_rgba(15,23,42,0.35)]">操作</th>
+              <th scope="col" class="px-2 py-1.5">客出单日期</th>
+              <th scope="col" class="px-2 py-1.5">ID</th>
+              <th scope="col" class="px-2 py-1.5">合同号</th>
+              <th scope="col" class="px-2 py-1.5">备案号</th>
+              <th scope="col" class="px-2 py-1.5">销售订单号</th>
+              <th scope="col" class="px-2 py-1.5">客户</th>
+              <th scope="col" class="px-2 py-1.5">箱唛 / PO</th>
+              <th scope="col" class="px-2 py-1.5">产品中文名称</th>
+              <th scope="col" class="px-2 py-1.5 text-right">数量</th>
+              <th scope="col" class="px-2 py-1.5 text-right">装箱</th>
+              <th scope="col" class="px-2 py-1.5">客要求走货期</th>
+              <th scope="col" class="px-2 py-1.5">国家标准</th>
+              <th scope="col" class="px-2 py-1.5">验货日期</th>
+              <th scope="col" class="px-2 py-1.5 text-right">CBM</th>
+              <th scope="col" class="px-2 py-1.5">备注</th>
+              <th scope="col" class="px-2 py-1.5 text-right">状态</th>
+              <th scope="col" class="sticky right-0 z-20 w-[160px] border-l border-slate-100 bg-slate-50 px-2 py-1.5 text-right shadow-[-8px_0_12px_-12px_rgba(15,23,42,0.35)]">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
@@ -428,28 +435,28 @@ function statusTone(order: ShippingOrder) {
               :key="order.id"
               class="bg-white hover:bg-slate-50/60"
             >
-              <td class="px-3 py-2 tabular-nums text-slate-600">{{ order.orderDate ? fullDate(order.orderDate) : '—' }}</td>
-              <td class="px-3 py-2 font-semibold tabular-nums text-slate-800">{{ order.id }}</td>
-              <td class="px-3 py-2">
+              <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.orderDate ? fullDate(order.orderDate) : '—' }}</td>
+              <td class="px-2 py-1 font-semibold tabular-nums text-slate-800">{{ order.id }}</td>
+              <td class="px-2 py-1">
                 <button type="button" class="font-semibold tabular-nums text-teal-700 underline-offset-2 hover:underline" :aria-label="`查看 SO ${order.so}`" @click="openDetail(order)">
                   {{ displayContract(order.contractNo) || order.so }}
                 </button>
               </td>
-              <td class="px-3 py-2 tabular-nums text-slate-600">{{ order.poNo || '—' }}</td>
-              <td class="px-3 py-2 tabular-nums text-slate-600">{{ order.products.map((product) => product.code).join(' / ') || '—' }}</td>
-              <td class="px-3 py-2 tabular-nums text-slate-700">{{ order.salesOrderNo || order.so || '—' }}</td>
-              <td class="px-3 py-2 tabular-nums text-slate-700">{{ order.inspectionDate ? fullDate(order.inspectionDate) : '—' }}</td>
-              <td class="px-3 py-2 tabular-nums text-slate-700">{{ order.requestedShipDate ? fullDate(order.requestedShipDate) : '—' }}</td>
-              <td class="px-3 py-2 text-slate-700">{{ order.standard || order.destination || '—' }}</td>
-              <td class="px-3 py-2 text-slate-700">{{ order.customer || '—' }}</td>
-              <td class="max-w-[160px] truncate px-3 py-2 text-slate-700" :title="order.products[0]?.name">{{ order.products[0]?.name || '—' }}</td>
-              <td class="px-3 py-2 text-right tabular-nums text-slate-700">{{ order.quantity ?? '—' }}</td>
-              <td class="px-3 py-2 text-right tabular-nums text-slate-700">{{ order.packing ?? '—' }}</td>
-              <td class="px-3 py-2 text-right tabular-nums text-slate-800">{{ order.cbm.toFixed(2) }}</td>
-              <td class="max-w-[190px] truncate px-3 py-2 text-slate-500" :title="order.remark">{{ order.remark || '—' }}</td>
-              <td class="whitespace-nowrap px-3 py-2"><StatusPill :label="order.status" :tone="statusTone(order)" compact /></td>
+              <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.products.map((product) => product.code).join(' / ') || '—' }}</td>
+              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.salesOrderNo || order.so || '—' }}</td>
+              <td class="px-2 py-1 text-slate-700">{{ order.customer || '—' }}</td>
+              <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.poNo || '—' }}</td>
+              <td class="max-w-[160px] truncate px-2 py-1 text-slate-700" :title="order.products[0]?.name">{{ order.products[0]?.name || '—' }}</td>
+              <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.quantity ?? '—' }}</td>
+              <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.packing ?? '—' }}</td>
+              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.requestedShipDate ? fullDate(order.requestedShipDate) : '—' }}</td>
+              <td class="min-w-20 max-w-32 truncate px-2 py-1 text-slate-700" :title="order.standard || order.destination">{{ order.standard || order.destination || '—' }}</td>
+              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.inspectionDate ? fullDate(order.inspectionDate) : '—' }}</td>
+              <td class="px-2 py-1 text-right tabular-nums text-slate-800">{{ order.cbm.toFixed(2) }}</td>
+              <td class="max-w-[190px] truncate px-2 py-1 text-slate-500" :title="order.remark">{{ order.remark || '—' }}</td>
+              <td class="whitespace-nowrap px-2 py-1"><StatusPill :label="order.status" :tone="statusTone(order)" compact /></td>
               <td
-                class="sticky right-0 z-10 border-l border-slate-100 bg-white px-3 py-2 shadow-[-8px_0_12px_-12px_rgba(15,23,42,0.35)]"
+                class="sticky right-0 z-10 border-l border-slate-100 bg-white px-2 py-1 shadow-[-8px_0_12px_-12px_rgba(15,23,42,0.35)]"
               >
                 <div class="flex items-center justify-end gap-1">
                   <button type="button" class="h-7 whitespace-nowrap rounded-md border border-slate-200 bg-white px-1.5 text-[11px] font-semibold text-slate-600 hover:border-teal-200 hover:text-teal-800" @click="openDetail(order)">查看</button>

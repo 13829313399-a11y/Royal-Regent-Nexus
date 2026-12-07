@@ -19,7 +19,8 @@ def test_unique_revisions_and_jp_follows_both_cutting_and_carton_branches():
     config = Config(str(backend / 'alembic.ini'))
     config.set_main_option('script_location', str(backend / 'alembic'))
     graph = ScriptDirectory.from_config(config)
-    assert graph.get_heads() == ['20261202_planning_merge']
+    assert graph.get_heads() == ['20261207_schedule_merge']
+    assert set(graph.get_revision('20261207_schedule_merge').down_revision) == {'20261202_planning_merge', '20261206_0204', '20261206_0207'}
     assert set(graph.get_revision('20261202_planning_merge').down_revision) == {'20261130_0206', '20261125_0210'}
     assert graph.get_revision('20261130_0206').down_revision == '20261130_0205'
     assert graph.get_revision('20261130_0205').down_revision == '20261129_0204'

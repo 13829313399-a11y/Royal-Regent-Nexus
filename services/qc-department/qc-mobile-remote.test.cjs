@@ -116,3 +116,34 @@ test('proxy outages and authorization errors retain their status instead of open
   assert.equal(w.QcMobileRemote.offline,true);
  }finally{dom.window.close();}
 });
+
+test('interrupted role handoff cannot reopen the previous offline identity',async()=>{
+ const dom=new JSDOM('',{runScripts:'outside-only',url:'https://example.test/api/qc-mobile/app/#pair='+'a'.repeat(43)}),w=dom.window;
+ const key='qc-mobile-main-v1-context', clerk={factory:'huaxing',actor:{id:'qc'},mode:'clerk',scope:'c'};
+ const inspector={factory:'huadeng',actor:{id:'other'},mode:'inspector',scope:'i'};
+ let current=inspector, unavailable='entries';
+ try{
+  w.localStorage.setItem(key,JSON.stringify({context:clerk,options:{}}));
+  const ticketHash=w.location.hash;
+  w.location.hash='';
+  let release,started;
+  const oldListStarted=new Promise(resolve=>{started=resolve;});
+  w.fetch=async url=>{
+   if(url.endsWith('/entries')){started();await new Promise(resolve=>{release=resolve;});}
+   return {ok:true,json:async()=>url.endsWith('/context')?clerk:{items:[]}};
+  };
+  w.eval(code);const late=w.QcMobileRemote.prepare();
+  await oldListStarted;w.location.hash=ticketHash;
+  w.fetch=async url=>{
+   const action=url.split('/').at(-1);
+   if(action===unavailable)throw new w.TypeError('offline');
+   return {ok:true,json:async()=>action==='context'?current:action==='exchange'?{scope:current.scope}:action==='entries'?{items:[]}:{}};
+  };
+  w.eval(code);await assert.rejects(w.QcMobileRemote.prepare());assert.equal(w.localStorage.getItem(key),null);
+  release();await assert.rejects(late,/扫码会话已切换/);
+  w.eval(code);unavailable='context';await assert.rejects(w.QcMobileRemote.prepare());
+  unavailable='';await w.QcMobileRemote.prepare();assert.equal(w.QcMobileRemote.cacheKey,'qc-mobile-inspector-v1-huadeng-other');
+  current=clerk;w.location.hash='pair='+'b'.repeat(43);await w.QcMobileRemote.prepare();
+  assert.equal(w.QcMobileRemote.cacheKey,'qc-mobile-main-v1-huaxing-qc');
+ }finally{dom.window.close();}
+});

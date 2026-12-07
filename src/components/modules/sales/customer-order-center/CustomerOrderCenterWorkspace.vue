@@ -1334,15 +1334,16 @@ watch([() => props.factoryId, selectedCustomerCode], () => { syncSequence++; sch
 function workbookFor(factory: string, customer: string) {
   return factory === 'huaxing' && customer === 'buzzbee' ? buzzbeeSchedule : customerWorkbook(factory, customer)
 }
-async function syncUploadedSchedule(file: File) {
+async function syncUploadedSchedule(file?: File) {
   const seq = ++syncSequence
   onlineSyncBusy.value = true
   const workbook = workbookFor(props.factoryId, selectedCustomerCode.value)
-  onlineSyncStatus.value = '正在同步至当前客户的各客排期…'
+  onlineSyncStatus.value = file ? '正在同步至当前客户的各客排期…' : '正在读取当前客户的 ITEM 分类…'
   try {
     const settings = await workbook.revisionSettings()
     if (seq !== syncSequence) return
     scheduleLanes.value = settings.item_sheets ?? []
+    if (!file) { onlineSyncStatus.value = '多份周排期作为本批 PO 的参照文件。'; return }
     if (!settings.import_enabled) { onlineSyncStatus.value = '过渡期导入已关闭，当前文件仅用于 PO 处理。'; return }
     const report = await workbook.importFile(file, settings.import_token, settings.revision)
     if (seq === syncSequence) {
@@ -1397,7 +1398,7 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
   else {
     const file = selectedFiles[0]!
     scheduleFile.value = file
-    if (onlineWorkbookEnabled.value && selectedFiles.length === 1) void syncUploadedSchedule(file)
+    if (onlineWorkbookEnabled.value) void syncUploadedSchedule(selectedFiles.length === 1 ? file : undefined)
     else if (isZuru.value) onlineSyncStatus.value = '多份周排期作为本批 PO 的参照文件。'
     additionalSchedules.value = selectedFiles.slice(1)
     selectedScheduleFile.value = selectedFiles.map(file => file.name).join('；')

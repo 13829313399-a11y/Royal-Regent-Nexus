@@ -127,7 +127,7 @@ onBeforeUnmount(()=>{window.removeEventListener('auth-session-boundary-changed',
       </template>
       <header v-if="result?.material" class="cutting-order-stock-header">
         <div><h3>{{result.material.name}}</h3><p class="cutting-muted">{{materialDescription}} · 截至 {{result.day}}</p></div>
-        <p class="cutting-stock-total"><span class="sr-only">当前筛选合计余料</span>{{displayQuantity(result.total_quantity)}} <small>{{result.material.unit}}</small></p>
+        <div class="cutting-order-stock-subtotal"><p class="cutting-muted">当前筛选合计</p><p class="cutting-stock-total">{{displayQuantity(result.total_quantity)}} <small>{{result.material.unit}}</small></p></div>
       </header>
       <p class="cutting-muted">余料比例＝账面余料 ÷ 已签收量</p>
       <details class="cutting-stock-basis">

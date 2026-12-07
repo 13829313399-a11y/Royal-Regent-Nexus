@@ -99,4 +99,17 @@ describe('inventory read recovery',()=>{
     expect(wrapper.get('.cutting-order-stock-header').text()).toContain('蓝布')
     expect(wrapper.text()).not.toContain('另一物料')
   })
+
+  it('keeps the successful positive-balance filter from the server and the selected URL',async()=>{
+    const api=vi.spyOn(workspaceApi,'stockInventory').mockResolvedValue(stock)
+    const router=await mountStock('stock')
+    const filter=wrapper.findAll('button').find(button=>button.text()==='有余料')!
+    await filter.trigger('click');await flushPromises()
+    expect(api).toHaveBeenLastCalledWith({q:'',page:1,positive_only:true})
+    expect(router.currentRoute.value.query.stock_positive).toBe('1')
+    expect(filter.attributes('aria-pressed')).toBe('true')
+    await filter.trigger('click');await flushPromises()
+    expect(api).toHaveBeenLastCalledWith({q:'',page:1})
+    expect(router.currentRoute.value.query.stock_positive).toBeUndefined()
+  })
 })

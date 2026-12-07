@@ -236,43 +236,47 @@ async def run_schedule_job(operation, *, db, runner=None, **kwargs):
     from app.models.buzzbee_schedule import BuzzBeeScheduleBook
     from app.services import buzzbee_schedule as schedule, buzzbee_schedule_excel as excel
 
-    execute = runner or run_order_job
-    result = await execute(operation, db=db, **kwargs)
-    preview = result[-1] if isinstance(result, (tuple, list)) else result
-    if not isinstance(preview, dict) or not preview.get("_generation_fallback"):
-        return result
-    warnings = preview.get("warnings", [])
-    if not any(reason in warning for warning in warnings for reason in ("行公共字段不匹配", "缺少工作表")):
-        return result
     book_id = schedule.book_scope(kwargs["factory_id"], kwargs["customer_code"])
-    digest = sha256(kwargs["schedule_content"]).hexdigest()
-    token = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
-    if db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id)) != token:
-        return result
-    return await execute(operation, db=db, uploaded_layout=True, **kwargs)
+    saved = db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id))
+    if saved:
+        digest = sha256(kwargs["schedule_content"]).hexdigest()
+        expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
+        if saved == expected:
+            kwargs["registered_layout"] = True
+    return await (runner or run_order_job)(operation, db=db, **kwargs)
 
 
-def _create_mapped_customer_preview(*, customer_code: str, uploaded_layout=False, **kwargs):
-    def preview(**values):
-        if uploaded_layout:
-            from app.services.customer_schedule_adapter import process
-            return process(dict(customer_code=customer_code, **values), False)
-        return create_unified_customer_preview(customer_code=customer_code, **values)
+def _with_registered_layout(native, customer_code, registered_layout, *, exporting=False):
+    if not registered_layout:
+        return native
 
-    return preview_readable(preview, customer_code=customer_code, **kwargs)
+    def process(**values):
+        try:
+            return native(**values)
+        except ValueError as error:
+            if not any(reason in str(error) for reason in ("行公共字段不匹配", "缺少工作表")):
+                raise
+        from app.services.customer_schedule_adapter import process as process_registered
+        return process_registered(dict(customer_code=customer_code, **values), exporting)
+
+    return process
 
 
-def _export_mapped_customer_schedule(*, customer_code: str, uploaded_layout=False, **kwargs):
-    if uploaded_layout:
-        from app.services.customer_schedule_adapter import process
-        return export_readable(
-            lambda **values: process(dict(customer_code=customer_code, **values), False),
-            lambda **values: process(dict(customer_code=customer_code, **values), True),
-            customer_code=customer_code, **kwargs)
-    return export_readable(
+def _create_mapped_customer_preview(*, customer_code: str, registered_layout=False, **kwargs):
+    native = _with_registered_layout(
         lambda **values: create_unified_customer_preview(customer_code=customer_code, **values),
+        customer_code, registered_layout)
+    return preview_readable(native, customer_code=customer_code, **kwargs)
+
+
+def _export_mapped_customer_schedule(*, customer_code: str, registered_layout=False, **kwargs):
+    preview = _with_registered_layout(
+        lambda **values: create_unified_customer_preview(customer_code=customer_code, **values),
+        customer_code, registered_layout)
+    export = _with_registered_layout(
         lambda **values: export_unified_customer_schedule(customer_code=customer_code, **values),
-        customer_code=customer_code, **kwargs)
+        customer_code, registered_layout, exporting=True)
+    return export_readable(preview, export, customer_code=customer_code, **kwargs)
 
 
 def _create_unified_single_preview(
@@ -289,24 +293,21 @@ def _export_unified_single_schedule(
         po_files=[(po_file_name, po_content)], **kwargs)
 
 
-def _create_special_batch_preview(*, customer_code: str, uploaded_layout=False, **kwargs):
-    if uploaded_layout:
-        return _create_mapped_customer_preview(customer_code=customer_code, uploaded_layout=True, **kwargs)
+def _create_special_batch_preview(*, customer_code: str, registered_layout=False, **kwargs):
     if is_unified_schedule(kwargs["schedule_content"]):
-        return _create_mapped_customer_preview(customer_code=customer_code, **kwargs)
+        return _create_mapped_customer_preview(customer_code=customer_code, registered_layout=registered_layout, **kwargs)
     legacy = {
         "buzzbee": create_buzzbee_batch_preview,
         "dickie": create_dickie_batch_preview,
         "caixing": create_caixing_batch_preview,
     }
-    return preview_readable(legacy[customer_code], customer_code=customer_code, **kwargs)
+    preview = _with_registered_layout(legacy[customer_code], customer_code, registered_layout)
+    return preview_readable(preview, customer_code=customer_code, **kwargs)
 
 
-def _export_special_batch_schedule(*, customer_code: str, uploaded_layout=False, **kwargs):
-    if uploaded_layout:
-        return _export_mapped_customer_schedule(customer_code=customer_code, uploaded_layout=True, **kwargs)
+def _export_special_batch_schedule(*, customer_code: str, registered_layout=False, **kwargs):
     if is_unified_schedule(kwargs["schedule_content"]):
-        return _export_mapped_customer_schedule(customer_code=customer_code, **kwargs)
+        return _export_mapped_customer_schedule(customer_code=customer_code, registered_layout=registered_layout, **kwargs)
     # The scoped quantity reconciliation contract belongs to the unified writer.
     kwargs.pop("reconciliation_target", None)
     legacy = {
@@ -316,7 +317,9 @@ def _export_special_batch_schedule(*, customer_code: str, uploaded_layout=False,
     }
     previews = {'buzzbee': create_buzzbee_batch_preview, 'dickie': create_dickie_batch_preview,
                 'caixing': create_caixing_batch_preview}
-    return export_readable(previews[customer_code], legacy[customer_code], customer_code=customer_code, **kwargs)
+    preview = _with_registered_layout(previews[customer_code], customer_code, registered_layout)
+    export = _with_registered_layout(legacy[customer_code], customer_code, registered_layout, exporting=True)
+    return export_readable(preview, export, customer_code=customer_code, **kwargs)
 
 
 def _validate_upload(
@@ -729,7 +732,7 @@ async def preview_buzzbee_customer_order(
     if not po_content or not schedule_content:
         raise HTTPException(status_code=400, detail="PO 和客户排期文件都不能为空")
     try:
-        preview = await run_order_job(
+        preview = await run_schedule_job(
             _create_unified_single_preview,
             db=db,
             customer_code="buzzbee",
@@ -847,7 +850,7 @@ async def export_buzzbee_customer_schedule(
     if not po_content or not schedule_content:
         raise HTTPException(status_code=400, detail="PO 和客户排期文件都不能为空")
     try:
-        output, file_name, preview = await run_order_job(
+        output, file_name, preview = await run_schedule_job(
             _export_unified_single_schedule,
             db=db,
             customer_code="buzzbee",

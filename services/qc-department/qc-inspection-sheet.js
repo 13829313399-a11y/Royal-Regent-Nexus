@@ -178,6 +178,19 @@
           try{
             const saved=await api(entryPath(id)+'/'+job.action,{revision:current.revision,...job.body});
             accept(id,saved);d.queue.shift();
+            if(job.action==='remove-photo'&&saved.inspectionProblem!==current.inspectionProblem){
+              const input=root.document.querySelector('[data-entry="'+id+'"] [data-problem]');
+              const old=current.inspectionProblem||'';
+              const normalized=value=>value.replace(/\r\n?/g,'\n');
+              for(const key of ['undo','redo']){
+                fieldHistory[key]=fieldHistory[key].filter(step=>step.key!=='inspectionProblem'||!step.changes.some(change=>change.id===id));
+              }
+              if(normalized(d.inspectionProblem)!==normalized(old)||(input&&input.value!==normalized(old))){
+                throw Object.assign(Error('照片已删除；验货问题同时有本机输入，请核对后保存。'),{status:409});
+              }
+              d.inspectionProblem=saved.inspectionProblem||'';
+              syncControl(input,{value:d.inspectionProblem});
+            }
             if(job.preview&&(job.camera||current.photos.length===0)&&saved.uploadedPhotoId)photoToOpen=saved.uploadedPhotoId;
           }catch(error){
             const latest=byId(id);
@@ -592,7 +605,7 @@
         return cell((model.view==='review'?'':mobileKey)+'<div class="qis-result-editor">'+reviewValue(row,'验货结果',d.result,select)+'<div class="qis-save-feedback" hidden><span data-save-status="'+row.id+'" role="status"></span><button data-retry="'+row.id+'" hidden>重试</button></div></div>');
       }
       if(key==='remark')return cell((model.view==='review'?'':mobileKey)+reviewValue(row,'备注',d.remark,'<textarea data-remark="'+row.id+'" rows="2" maxlength="20000" aria-label="'+esc(row.poNo+' '+row.productNo)+' 备注" '+disabled+'>'+esc(d.remark)+'</textarea>'));
-      if(key==='inspectionProblem')return cell(reviewValue(row,'验货问题',d.inspectionProblem,'<textarea data-problem="'+row.id+'" rows="2" maxlength="20000" aria-label="验货问题" '+disabled+'>'+esc(d.inspectionProblem)+'</textarea>'));
+      if(key==='inspectionProblem')return cell(reviewValue(row,'验货问题',d.inspectionProblem,'<textarea data-problem="'+row.id+'" rows="2" maxlength="20000" aria-label="验货问题" '+disabled+'>\n'+esc(d.inspectionProblem)+'</textarea>'));
       if(key==='improvement')return cell(model.view==='review'&&!canEdit(row)?reviewValue(row,'改善措施',d.improvement,''):'<textarea data-improvement="'+row.id+'" rows="2" maxlength="20000" aria-label="改善措施" '+disabled+'>'+esc(d.improvement)+'</textarea>');
       if(['submittedAt','confirmedAt','lastChangedAt'].includes(key))return cell(esc(audit().time(row[key])));
       if(key==='photos'){

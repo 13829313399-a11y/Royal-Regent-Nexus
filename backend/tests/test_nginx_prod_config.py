@@ -62,3 +62,17 @@ def test_pdf_rename_has_scoped_long_timeout_and_batch_upload_budget():
     assert "proxy_send_timeout 900s;" in block
     assert "proxy_read_timeout 900s;" in block
     assert "proxy_read_timeout 30s;" in config[generic:]
+
+
+def test_shipping_mail_sync_has_a_scoped_timeout_matching_the_client():
+    config = (REPOSITORY_ROOT / 'nginx.prod.conf').read_text(encoding='utf-8')
+    client = (REPOSITORY_ROOT / 'src/api/shippingMail.ts').read_text(encoding='utf-8')
+    start = config.index('location = /api/shipping/mail/account/sync {')
+    block = config[start:config.index('\n  }', start)]
+    timeout = re.search(r'proxy_read_timeout (\d+)s;', block)
+    assert timeout is not None and int(timeout[1]) > 8 * 60
+    sync_client = client[client.index('function syncShippingMailAccount'):client.index('function listShippingMailRuns')]
+    client_timeout = re.search(r'timeout: ([\d_]+)', sync_client)
+    assert client_timeout is not None and int(client_timeout[1]) == int(timeout[1]) * 1000
+    assert 'proxy_pass $api_upstream$request_uri;' in block
+    assert 'proxy_read_timeout 30s;' in config[config.index('location /api/'):]

@@ -28,7 +28,7 @@ test('live phone starts from server, switches fields with focus, saves locally a
   else result=url.endsWith('/entries')?{items:row.submittedAt?[]:[row]}:row;
   return {ok:true,json:async()=>JSON.parse(JSON.stringify(result))};};
  try{
-  w.eval(fs.readFileSync(__dirname+'/qc-photo-shapes.js','utf8'));w.eval(fs.readFileSync(folder+'remote.js','utf8'));w.eval(fs.readFileSync(folder+'app.js','utf8'));await wait(100);
+  w.eval(fs.readFileSync(__dirname+'/qc-photo-shapes.js','utf8'));w.eval(fs.readFileSync(folder+'remote.js','utf8'));for(const file of ['../qc-layer-back.js','../photo-swipe.js','photo-gallery.js','inspector.js','app.js'])w.eval(fs.readFileSync(folder+file,'utf8')+(file==='inspector.js'?'\nwindow.Inspector=Inspector;':''));await wait(100);
   assert.equal(d.querySelectorAll('#task-list .task').length,1);q('[data-task]').click();await wait();
   q('[data-result=PASS]').click();await wait();assert.equal(row.result,'PASS');
   const group=$('record-group');
@@ -215,19 +215,17 @@ test('live phone starts from server, switches fields with focus, saves locally a
 });
 test('desktop entry is immediately left of unified submit and cannot mutate records',async()=>{
  const dom=new JSDOM('<div id="page-records"><div class="qis-submit-actions"><button id="qis-record-batch">提交审核</button></div></div>',{runScripts:'outside-only'}),w=dom.window,d=w.document;
- w.__QC_NEXUS={factory:'huaxing',workflow:{edit:true}};w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'));};let expired=false;w.fetch=async()=>({ok:true,json:async()=>({qr:'data:image/png;base64,AA==',actor:'验货员',factory:'huaxing',expiresAt:Date.now()/1000+(expired?-1:300)})});
+ w.__QC_NEXUS={factory:'huaxing',workflow:{edit:true}};w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'));};let fail=false;const calls=[];
+ w.fetch=async(url,options)=>{calls.push([url,options?.body]);if(fail)return {ok:false,json:async()=>{throw Error('proxy');}};return {ok:true,json:async()=>({id:'ticket',url:'https://example.test/api/qc-mobile/app/#pair=test',qr:'data:image/png;base64,AA==',expiresAt:Date.now()/1000+300,maxClaims:1,claimCount:0})};};
  try{
+  w.eval(fs.readFileSync(__dirname+'/qc-layer-back.js','utf8'));
   w.eval(fs.readFileSync(__dirname+'/qc-mobile-entry.js','utf8'));const entry=d.getElementById('qc-mobile-entry');assert.equal(d.getElementById('qis-record-batch').previousElementSibling,entry);entry.click();await wait();
-  let dialog=d.querySelector('dialog');assert(dialog.open);assert.equal(dialog.querySelector('img').hidden,false);assert.equal(dialog.querySelector('header,footer,[data-close]'),null);assert.equal(dialog.querySelector('.qc-mobile-pair-state').hidden,true);
-  dialog.getBoundingClientRect=()=>({left:100,top:100,right:388,bottom:388});
-  const pointer=(type,x,y)=>dialog.dispatchEvent(new w.MouseEvent(type,{bubbles:true,clientX:x,clientY:y}));
-  pointer('pointerdown',200,200);pointer('click',200,200);assert(dialog.isConnected,'QR click must keep it open');
-  pointer('pointerdown',20,20);pointer('click',20,20);assert.equal(d.querySelector('dialog'),null);assert.equal(d.activeElement,entry);
-  expired=true;entry.click();await wait();dialog=d.querySelector('dialog');assert.equal(dialog.querySelector('img').hidden,true);assert.equal(dialog.querySelector('[data-refresh]').hidden,false);assert.match(dialog.textContent,/已过期/);
-   expired=false;
-   const healthyFetch=w.fetch;
-   w.fetch=async()=>({ok:false,status:503,json:async()=>{throw new w.SyntaxError('<html>');}});
-   dialog.querySelector('[data-refresh]').click();await wait();assert.equal(dialog.querySelector('img').hidden,true);assert.match(dialog.textContent,/移动验货服务暂时不可用/);
-   w.fetch=healthyFetch;dialog.querySelector('[data-refresh]').click();await wait();assert.equal(dialog.querySelector('img').hidden,false);assert.equal(dialog.querySelector('.qc-mobile-pair-state').hidden,true);
+  const dialog=d.querySelector('dialog');assert(dialog.open);assert.equal(dialog.querySelector('img').hidden,false);
+  assert.equal(JSON.parse(calls[0][1]).mode,'inspector');
+  dialog.querySelector('input[value=clerk]').click();await wait();assert.equal(JSON.parse(calls.at(-1)[1]).mode,'clerk');
+  fail=true;dialog.querySelector('[data-new]').click();await wait();assert.equal(dialog.querySelector('img').hidden,true);assert.match(dialog.textContent,/移动验货服务暂时不可用/);
+  fail=false;dialog.querySelector('[data-new]').click();await wait();assert.equal(dialog.querySelector('img').hidden,false);
+  dialog.querySelector('[data-close]').click();assert.equal(d.querySelector('dialog'),null);assert.equal(d.activeElement,entry);
+  assert(calls.every(([url])=>url.startsWith('/api/qc-mobile/pairings')));
  }finally{dom.window.close();}
 });

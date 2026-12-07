@@ -65,7 +65,7 @@
       {
         "path": "backend/app/api/cutting_operations.py",
         "symbol": "def order_command",
-        "sha256": "bcce67fc09661df5bddc7f10967883f600f64ed6fae44bf765bc2bcc676209bb"
+        "sha256": "8d1ed177d5e1e71ef5e90367112db577c5fc5fa02f7635b7d7f02acf2c0808a9"
       },
       {
         "path": "backend/app/services/cutting_planning.py",
@@ -285,7 +285,7 @@
       {
         "path": "src/components/modules/sales/customer-order-center/CustomerOrderCenterWorkspace.vue",
         "symbol": "async function confirmAndGenerateSchedule",
-        "sha256": "6bb6fc214ad5e9e97d3c1bd9ac3df4553e7a6aac78366a8c586ba68a45a60a0a"
+        "sha256": "c1f9b6d6f4b2bdfb865b379459407d805a6f96d9ed6af971a66bf5b4ac06139b"
       },
       {
         "path": "src/api/customerOrder.ts",

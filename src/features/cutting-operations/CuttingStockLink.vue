@@ -13,7 +13,7 @@ function follow(event:MouseEvent){
   emit('follow')
   navigateStockLocation(router,current=>{
     const {path,query,hash}=router.resolve(props.to)
-    return {path,hash,query:{...query,stock_q:current.stock_q,stock_page:current.stock_page}}
+    return {path,hash,query:{...query,stock_q:current.stock_q,stock_page:current.stock_page,stock_positive:current.stock_positive}}
   })
 }
 </script>

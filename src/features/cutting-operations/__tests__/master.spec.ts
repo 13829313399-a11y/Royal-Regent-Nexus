@@ -26,7 +26,7 @@ async function input(label: string, value: string) {
 }
 async function materialForm() {
   await button('物料与单位').trigger('click'); await flushPromises()
-  await button('新增资料').trigger('click')
+  await button('新增物料').trigger('click')
   await input('资料编码', '001'); await input('物料名称', '测试布'); await input('基本单位', '米')
   await input('权威物料编码／资料来源', '工程-M1'); await input('登记／修订原因', '核对资料')
 }
@@ -38,7 +38,7 @@ describe('cutting master data', () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:'/master',component:CuttingMasterPage}]})
     await router.push('/master?master_id=material-1&master_version=1');await router.isReady()
     wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises()
-    await button('新增资料').trigger('click');await input('资料编码','DRAFT-KEEP')
+    await button('新增 BOM 草稿').trigger('click');await input('资料编码','DRAFT-KEEP')
     resolve({data:[record],total:1,page:1,page_size:50});await flushPromises()
     expect(wrapper.find('form.cutting-master-form').exists()).toBe(true)
     expect(wrapper.get('form.cutting-master-form').findAll('input').some(i=>(i.element as HTMLInputElement).value==='DRAFT-KEEP')).toBe(true)
@@ -110,7 +110,7 @@ describe('cutting master data', () => {
     vi.mocked(cuttingApi.access).mockResolvedValue({ enabled: false, schema_ready: false, permissions: ['master_write'] })
     await open()
     expect(wrapper.text()).toContain('基础资料尚未启用')
-    expect(wrapper.text()).not.toContain('新增资料')
+    expect(wrapper.text()).not.toContain('新增 BOM 草稿')
     expect(cuttingApi.list).not.toHaveBeenCalled()
   })
   it('denied access clears tables and write controls', async () => {
@@ -118,7 +118,7 @@ describe('cutting master data', () => {
     await open()
     expect(wrapper.get('[role="alert"]').text()).toContain('没有权限')
     expect(wrapper.find('table').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('新增资料')
+    expect(wrapper.text()).not.toContain('新增 BOM 草稿')
   })
   it('read only user can inspect but cannot write or publish', async () => {
     vi.mocked(cuttingApi.access).mockResolvedValue({ enabled: true, schema_ready: true, permissions: ['read'] })
@@ -126,7 +126,7 @@ describe('cutting master data', () => {
     await open()
     expect(wrapper.text()).toContain('当前为只读')
     expect(wrapper.text()).toContain('版本记录')
-    expect(wrapper.text()).not.toContain('新增资料')
+    expect(wrapper.text()).not.toContain('新增 BOM 草稿')
     expect(wrapper.text()).not.toContain('修订草稿')
   })
   it('saves actual server data with explicit factory and source', async () => {
@@ -159,7 +159,7 @@ describe('cutting master data', () => {
   })
   it('BOM required-material setting remains independently editable', async () => {
     vi.mocked(cuttingApi.list).mockImplementation(async kind => ({ data: kind === 'material' ? [record] : [], total: kind === 'material' ? 1 : 0, page: 1, page_size: 50 }))
-    await open(); await button('新增资料').trigger('click')
+    await open(); await button('新增 BOM 草稿').trigger('click')
     await button('添加部件').trigger('click')
     await input('部件编码', 'P01'); await input('部件名称', '前片')
     await button('查询物料').trigger('click'); await flushPromises()

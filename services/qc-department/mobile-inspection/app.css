@@ -540,3 +540,113 @@ html.qc-native-entry #app #entry:not(.entry-readonly) .dock[hidden]{
   border-radius:999px;
   box-shadow:inset 0 0 0 1px #25302b08;
 }
+.mode-inspector .capture-card{display:grid;grid-template-columns:minmax(0,1fr) 62px;align-items:center;gap:2px}
+.capture-card>[data-gallery]{display:flex;align-items:center;justify-content:center;gap:4px;min-height:44px;color:var(--accent);background:transparent;border:0;border-radius:12px;font-variant-numeric:tabular-nums}
+.capture-card>[data-gallery] svg{width:18px;height:18px}
+#app:not(.web-layout) #tasks .capture-card{position:relative;display:block}
+#app:not(.web-layout) #tasks .capture-card .mobile-task{padding-right:52px}
+#app:not(.web-layout) #tasks .capture-card .mobile-task-aside{display:none}
+#app:not(.web-layout) #tasks .capture-card>[data-gallery]{position:absolute;right:4px;top:50%;transform:translateY(-50%);min-width:44px}
+#app:not(.web-layout) #tasks :is(.mobile-task+.capture-card,.capture-card+.capture-card,.capture-card+.mobile-task)::after{content:"";position:absolute;left:25px;right:9px;top:0;height:1px;background:#e9ecf2;pointer-events:none}
+#app dialog.inspector-edit-sheet[open]{flex-direction:column;padding:0}
+#app dialog.inspector-view-sheet[open]{flex-direction:column;padding:0}
+.inspector-top-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:max(8px,env(safe-area-inset-top)) 12px 0;color:var(--ink);font-size:12px}
+.inspector-top-bar span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.inspector-top-bar button,.viewer-step{flex:none;border:0;border-radius:50%;background:var(--panel);color:var(--ink);width:34px;height:34px;font-size:22px;line-height:1}
+.inspector-edit-sheet .photo-markup-tools{flex-wrap:nowrap}
+.inspector-top-bar :is(span:not(:empty),button){background:var(--panel);border-radius:12px;padding:5px 8px}
+.inspector-edit-dock{padding:6px 12px max(12px,env(safe-area-inset-bottom))}
+.inspector-edit-dock .results{background:transparent;padding:0;margin:0 0 6px}
+.inspector-edit-dock .results button{background:var(--panel)}
+#app .inspector-edit-dock [data-judgment=PASS][aria-pressed=true]{color:var(--green);background:var(--mint)}
+#app .inspector-edit-dock [data-judgment=FAIL][aria-pressed=true]{color:var(--red);background:var(--rose)}
+.capture-actions{display:grid;gap:6px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.photo-markup-stage{touch-action:pan-y pinch-zoom}
+.inspector-view-sheet .photo-markup-stage{position:relative;touch-action:auto}
+.gallery-track{position:absolute;inset:0;display:flex;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;scrollbar-width:none;overscroll-behavior-x:contain}
+.gallery-track::-webkit-scrollbar{display:none}
+.gallery-slide{flex:none;width:100%;height:100%;display:grid;place-items:center;container-type:size;scroll-snap-align:center;scroll-snap-stop:always}
+.gallery-slide .photo-markup-image{width:min(var(--natural-width,100%),calc(100cqw - 32px),calc((100cqh - 32px)*var(--ratio,1)))}
+.gallery-slide .photo-preview{height:auto}
+.viewer-step{position:absolute;top:50%;transform:translateY(-50%);width:40px;height:40px}
+.viewer-step:disabled{visibility:hidden}
+.viewer-step[data-step="-1"]{left:8px}
+.viewer-step[data-step="1"]{right:8px}
+.viewer-footer{text-align:center;padding:6px 12px max(12px,env(safe-area-inset-bottom))}
+.viewer-footer button{min-height:40px;padding:0 18px;border-radius:999px;background:var(--rose);color:var(--red);border:1px solid #e7c7cf}
+#app dialog.inspector-confirm{position:fixed;inset:0;margin:auto;width:min(290px,90vw);height:fit-content;border:0;border-radius:16px;background:#25282e;color:white;padding:20px}
+.inspector-confirm form>div{display:flex;gap:10px;margin-top:16px}
+.inspector-confirm button{flex:1;min-height:40px;border:0;border-radius:9px;color:white;background:#ffffff26}
+.inspector-confirm [value=remove]{background:#ac3645}
+
+/* Scan-in inspector workspace: the card opens the camera; the adjacent photo
+   count opens the gallery. Clerk cards and the shared markup editor stay as-is. */
+.inspector-list-heading{display:none}
+#app.mode-inspector:not(.web-layout) .inspector-list-heading{
+  display:flex;grid-column:1/-1;align-items:baseline;justify-content:space-between;gap:12px
+}
+.inspector-list-heading strong{font-size:21px;letter-spacing:-.03em}
+.inspector-list-heading small{color:var(--muted);font-size:12px}
+#app.mode-inspector:not(.web-layout) #tasks .rows{
+  display:grid;gap:8px;overflow:visible;border:0;border-radius:0;background:none;box-shadow:none
+}
+#app.mode-inspector:not(.web-layout) #tasks .rows> :is(.mobile-task,.capture-card){
+  border:1px solid var(--line);border-radius:14px;background:var(--panel);overflow:hidden
+}
+#app.mode-inspector:not(.web-layout) #tasks .mobile-task{padding-block:12px}
+#app.mode-inspector:not(.web-layout) #tasks .mobile-task-copy{gap:5px}
+#app.mode-inspector:not(.web-layout) #tasks .rows>:after{display:none}
+#app.mode-inspector:not(.web-layout) #tasks .capture-card{
+  display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0
+}
+#app.mode-inspector:not(.web-layout) #tasks .capture-card .mobile-task{padding-right:6px}
+#app.mode-inspector:not(.web-layout) #tasks .capture-card>[data-gallery]{
+  position:static;transform:none;min-width:50px;margin:0 6px;color:var(--accent);background:var(--soft)
+}
+
+#app.mode-inspector:has(#sheet.photo-markup-sheet[open]) #tasks{visibility:hidden}
+/* Match the two inspector references independently of what is behind the sheet. */
+#app.mode-inspector #sheet:is(.inspector-edit-sheet,.inspector-view-sheet)[open]{
+  background:linear-gradient(145deg,#b4babe,#b5bab8 72%,#b9b8be)
+}
+.mode-inspector .inspector-top-bar{
+  flex:none;justify-content:start;padding:max(8px,env(safe-area-inset-top)) 14px 8px;
+  background:var(--panel);border-bottom:1px solid var(--line)
+}
+.mode-inspector .inspector-top-bar>div{flex:1;min-width:0;overflow-wrap:anywhere;max-height:18dvh;overflow:auto}
+.mode-inspector .inspector-top-bar strong,.mode-inspector .inspector-top-bar small{display:block}
+.mode-inspector .inspector-top-bar strong{font-size:16px}
+.mode-inspector .inspector-top-bar small{font-size:12px;color:var(--muted)}
+.mode-inspector .inspector-top-bar span:not(:empty){font-variant-numeric:tabular-nums;color:var(--muted)}
+.mode-inspector .inspector-top-bar button,.mode-inspector .viewer-step{
+  width:44px;height:44px;background:var(--bg);border:1px solid var(--line);border-radius:12px
+}
+.mode-inspector .inspector-edit-sheet .photo-markup-tools{
+  width:min(100%,540px);max-width:100%;margin:0;justify-content:center;gap:2px;
+  padding:3px 4px;border:0;border-radius:14px 14px 0 0;box-shadow:none;background:var(--panel)
+}
+.mode-inspector .inspector-edit-sheet .photo-markup-tools button{padding-inline:5px;flex-shrink:0}
+.mode-inspector .inspector-edit-dock,.mode-inspector .viewer-footer{
+  flex:none;width:min(100%,540px);margin-inline:auto;background:var(--panel);
+  padding:6px 12px max(10px,env(safe-area-inset-bottom));border-top:1px solid var(--line)
+}
+.inspector-result-line{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.inspector-result-line small{flex:none;font-size:12px;color:var(--muted)}
+#app.mode-inspector .inspector-result-line .results{flex:1;min-width:0;margin:0;gap:2px}
+.mode-inspector .capture-actions{grid-template-columns:1fr 1.6fr 1fr}
+#app.mode-inspector .capture-actions button{min-height:44px}
+#app.mode-inspector .capture-actions [data-next]{background:var(--accent);color:white;border-color:var(--accent)}
+#app.mode-inspector .capture-actions [data-pick]{background:transparent;box-shadow:none}
+.mode-inspector .viewer-footer{display:flex;align-items:center;gap:8px}
+.mode-inspector .viewer-footer .viewer-step{
+  position:static;transform:none;padding:0;background:var(--bg);color:var(--ink);border-color:var(--line)
+}
+.mode-inspector .viewer-footer [data-remove]{margin-left:auto;min-height:44px;background:none;border:0}
+.mode-inspector .viewer-footer .viewer-step{font-weight:650}
+#app.mode-inspector #sheet.inspector-edit-sheet .results button[aria-pressed=true]{
+  background:var(--soft);color:var(--accent-deep);border-color:var(--line-strong)
+}
+@media(max-width:360px){
+  .mode-inspector .inspector-edit-sheet .photo-markup-tools{gap:0}
+  .mode-inspector .inspector-edit-sheet .photo-markup-tools button{padding-inline:3px}
+}

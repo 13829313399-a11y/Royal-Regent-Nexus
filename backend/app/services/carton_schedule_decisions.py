@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import date
 from functools import cached_property
 from decimal import Decimal, InvalidOperation
+import hashlib
 import json
 import re
 
@@ -11,6 +12,7 @@ from sqlalchemy import select
 from app.models.carton_procurement import CartonAuditEvent, CartonOrder
 from app.services.carton_schedule_tracking import demand_snapshot, identity, normalized
 from app.services.carton_schedule_quantity_matching import BASIS as QUANTITY_BASIS
+from app.services.carton_schedule_inspection import InspectionContext
 
 PLACED = {"PENDING_SUPPLIER", "PARTIALLY_RECEIVED", "COMPLETED"}
 DATE_TOKEN = re.compile(r"(?<![0-9])([0-9]{4}-[0-9]{2}-[0-9]{2})(?![0-9])")
@@ -49,6 +51,16 @@ def changes(before, after, *, manual=False):
         if new_dates and valid_dates(before.get(key)) != new_dates:
             result.append(label)
     return result
+
+
+def field_change(label, before, after):
+    field = {"数量": "quantity", "验货日期": "inspection_window", "装箱": "carton_rule",
+             "客户交期": "customer_due_date", "退单": "section"}[label]
+    old, new = before.get(field), after.get(field)
+    if field == "section":
+        sections = {"PENDING": "待下单", "SHIPPED": "已送货", "CANCELLED": "退单"}
+        old, new = sections.get(old, old), sections.get(new, new)
+    return dict(field=label, before=old or None, after=new or None)
 
 
 def snapshot(row, batch, sequence):
@@ -198,6 +210,31 @@ class Decisions:
         return snapshot(row, batch, seq)
 
     @cached_property
+    def ambiguous_sources(self):
+        keys = set(self.read.po_matches["ambiguous"])
+        for proofs in self.read.quantity_matches.values():
+            keys.update(proof["schedule_identity"] for proof in proofs if proof.get("ambiguous"))
+        return keys
+
+    def bulk_source_allowed(self, key):
+        from app.services.carton_schedule_coverage import source_allowed
+        from app.services.carton_order_split import schedule_matches
+        row = self.rows[key]
+        if key in self.ambiguous_sources or row.get("schedule_identity_duplicate") or row.get("legacy_match_stale"):
+            return False
+        if row.get("schedule_change") == "REVIEW_REQUIRED":
+            return False
+        if (row.get("match_status") == "AMBIGUOUS" and row.get("match_basis") != QUANTITY_BASIS
+                and not self.matches.get(key)):
+            return False
+        if schedule_matches(self.read.db, self.read.factory, row, self.read.plans):
+            # A split represents a separate purchasing workflow. It cannot stand
+            # in for a single original order in the warehouse bulk decision.
+            return False
+        coverage = self.read.reviews.get(identity(row))
+        return not coverage or source_allowed(coverage, row, self.history[key][0][0].id)
+
+    @cached_property
     def matches(self):
         if not self.rows:
             return {}
@@ -303,9 +340,7 @@ class Decisions:
                     and all(r.get("order_id") != order_id and purchase_identity(r, source=True) != purchase
                             for _, _, r in history[1:]))
 
-    def for_row(self, key, order_id="", mark=None):
-        if key not in self.history:
-            return None
+    def placement_basis(self, key, order_id):
         current = self.latest(key)
         anchor = self.anchors.get((key, order_id))
         confirmed = bool(anchor)
@@ -333,6 +368,49 @@ class Decisions:
                 if later:
                     b, s, r = later
                     anchor = snapshot(r, b, s)
+        return anchor, confirmed, placed_at
+
+    @cached_property
+    def placed_orders(self):
+        ids = {values[0] for values in self.matches.values() if len(values) == 1}
+        if not ids:
+            return {}
+        return {order.id: order for order in self.read.db.scalars(select(CartonOrder).where(
+            CartonOrder.factory_id == self.read.factory, CartonOrder.status.in_(PLACED),
+            CartonOrder.deleted_at.is_(None), CartonOrder.id.in_(ids)))}
+
+    @cached_property
+    def inspection_context(self):
+        return InspectionContext(self.read.db, self.read.factory, self.placed_orders)
+
+    def transitions(self, key, order_id, anchor, *, latest_first=False):
+        """Compare consecutive valid source versions following a proven order association."""
+        if not anchor or not anchor.get("sequence"):
+            return
+        newer = []
+        for batch, sequence, row in self.history[key]:
+            if not sequence or sequence <= anchor["sequence"]:
+                break
+            newer.append((batch, sequence, row))
+        prior = anchor
+        pairs = []
+        for batch, sequence, row in reversed(newer):
+            current = snapshot(row, batch, sequence)
+            if row.get("legacy_match_stale") or row.get("schedule_identity_duplicate") or (
+                    row.get("order_id") and row["order_id"] != order_id):
+                prior = None
+                continue
+            if prior:
+                pairs.append((prior, current))
+            prior = current
+        yield from reversed(pairs) if latest_first else pairs
+
+    def for_row(self, key, order_id="", mark=None):
+        if key not in self.history:
+            return None
+        current = self.latest(key)
+        history = self.history[key]
+        anchor, confirmed, placed_at = self.placement_basis(key, order_id)
         manual = bool(mark and mark.get("marked"))
         if manual:
             frozen = mark.get("effective_snapshot", mark.get("demand_snapshot"))
@@ -345,24 +423,97 @@ class Decisions:
         if reviewed and (not anchor or (reviewed.get("sequence") or 0) >= (anchor.get("sequence") or 0)):
             anchor = reviewed
             confirmed = True
-        delta = changes(anchor, current, manual=manual) if anchor else []
+        # A manual-only mark has no supplier plan. If an actual Huakang A
+        # purchase is also linked, its open lines and plan are independently known.
+        inspection_order = self.read.factory == "huakang-a" and bool(order_id)
+        manual_comparison = manual and not inspection_order
+        delta = changes(anchor, current, manual=manual_comparison) if anchor else []
         if not anchor and placed_at and order_id not in self.recorded_placement and current.get("sequence") and current["sequence"] > placed_at and (
                 current["section"] == "CANCELLED" and self.rows[key].get("schedule_change") in ("CANCELLED", "CANCELLED_AFTER_ORDER")
                 and self.linked_at(key, order_id, self.rows[key], current["sequence"], current["batch_id"])):
             delta = ["退单"]
-        # Identical reimports do not create another unresolved exception. Its source version
-        # may still be reviewed until a different substantive version replaces it.
+        inspection = None
+        silent_inspection = False
+        if inspection_order and anchor and current["section"] not in {"SHIPPED", "CANCELLED"}:
+            # Compare the latest actual edit, even if it follows an unreviewed extension.
+            # An identical reimport never moves the date of this transition.
+            latest_edit = next(((before, after) for before, after in self.transitions(key, order_id, anchor, latest_first=True)
+                                if "验货日期" in changes(before, after)), None)
+            if latest_edit and valid_dates(current["inspection_window"]):
+                before, after = latest_edit
+                order = self.placed_orders.get(order_id)
+                if order:
+                    inspection = self.inspection_context.review(order, before, current, self.rows[key])
+                    silent_inspection = inspection is None
+                    delta = [change for change in delta if change != "验货日期"]
+                    if inspection:
+                        delta.append("验货日期")
+        # Anchor the alert to the last edit of an actionable field. A quiet
+        # inspection extension must not move an outstanding quantity change.
         origin = current["batch_id"]
         if delta:
             for b, seq, previous in history[1:]:
                 older = snapshot(previous, b, seq)
-                if changes(older, current, manual=manual) or older["section"] != current["section"]:
+                older_changes = changes(older, current, manual=manual_comparison)
+                if ((set(older_changes).intersection(delta) if silent_inspection else older_changes)
+                        or older["section"] != current["section"]):
                     break
                 if anchor and seq and seq <= (anchor.get("sequence") or 0):
                     break
                 origin = b.id
-        return dict(batch_id=current["batch_id"], change_batch_id=origin, changes=delta, confirmed=confirmed,
-                    previous_quantity=(anchor or {}).get("quantity"))
+            if inspection and delta == ["验货日期"]:
+                origin = after["batch_id"]
+        result = dict(batch_id=current["batch_id"], change_batch_id=origin, changes=delta, confirmed=confirmed,
+                      previous_quantity=(anchor or {}).get("quantity"))
+        if silent_inspection and not delta:
+            result["inspection_history_only"] = True
+        if inspection:
+            result["inspection_review"] = inspection
+        if delta and self.read.factory == "huakang-a" and self.bulk_source_allowed(key):
+            result["review_fields"] = [field_change(label, before if label == "验货日期" and inspection else anchor or {},
+                                                     current) for label in delta]
+            if manual and not order_id and current["section"] != "CANCELLED":
+                # A fresh external purchase acknowledgement records its own
+                # basis and reason in the existing manual-mark workflow.
+                return result
+            order = self.placed_orders.get(order_id)
+            evidence = [self.read.factory, key, current, (anchor or {}).get("sequence"),
+                        (mark or {}).get("decision_sequence"), order_id, order.revision if order else None,
+                        order.status if order else None, result["review_fields"], (inspection or {}).get("fingerprint")]
+            encoded = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            result["review_fingerprint"] = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        return result
+
+
+def order_history(db, order):
+    """Show attributable import differences, regardless of warehouse acknowledgement."""
+    from app.services.carton_schedule_read import schedule_read
+    if order.factory_id != "huakang-a" or order.order_kind != "REGULAR":
+        return []
+    scope = (normalized(order.customer_code), normalized(order.contract_no), normalized(order.item_no))
+    entries = []
+    with schedule_read(db, order.factory_id, order_scopes={scope}) as read:
+        decisions = read.decisions
+        for key, matches in decisions.matches.items():
+            if matches != [order.id] or key not in decisions.history:
+                continue
+            anchor, _, _ = decisions.placement_basis(key, order.id)
+            for before, after in decisions.transitions(key, order.id, anchor):
+                details = []
+                labels = changes(before, after)
+                # Record explicit blanks and TBD in the history even though an unknown
+                # date cannot establish a valid new warehouse deadline.
+                for label, name in (("验货日期", "inspection_window"), ("客户交期", "customer_due_date")):
+                    if (label not in labels and (not valid_dates(after.get(name)) or not valid_dates(before.get(name)))
+                            and before.get(name) != after.get(name)):
+                        labels.append(label)
+                for label in labels:
+                    details.append(field_change(label, before, after))
+                if details:
+                    entries.append((after["sequence"], dict(batch_id=after["batch_id"], imported_at=after["batch_time"],
+                                    source_sheet=after["source_sheet"], source_row=after["source_row"], changes=details)))
+    entries.sort(key=lambda entry: entry[0], reverse=True)
+    return [item for _, item in entries]
 
 
 def submission_snapshots(db, factory, order_ids):
@@ -382,9 +533,7 @@ def decision_map(read, marks):
     decisions = read.decisions
     if not decisions.rows:
         return {}
-    ids = {values[0] for values in decisions.matches.values() if len(values) == 1}
-    placed = set(read.db.scalars(select(CartonOrder.id).where(
-        CartonOrder.factory_id == read.factory, CartonOrder.status.in_(PLACED), CartonOrder.id.in_(ids)))) if ids else set()
+    placed = decisions.placed_orders
     result = {}
     for key in decisions.rows:
         candidates = decisions.matches.get(key, [])
@@ -395,7 +544,19 @@ def decision_map(read, marks):
     return result
 
 
-def record_review(db, user, factory, batch_id, sheet, number, *, strict=True):
+def _write_review(db, user, decisions, key, state, inspection_action):
+    from app.services import carton_procurement as core
+    from app.services.carton_schedule_inspection import apply_inspection_action
+    factory = decisions.read.factory
+    if inspection_action:
+        apply_inspection_action(db, user, factory, inspection_action, state)
+    if state["changes"]:
+        core._audit(db, user, factory, "SCHEDULE_CHANGE_REVIEWED", "schedule_demand", key,
+                    {"order_id": state["order_id"], "schedule_snapshot": decisions.latest(key)})
+
+
+def record_review(db, user, factory, batch_id, sheet, number, *, strict=True, inspection_action=None,
+                  from_date_exception=False):
     from fastapi import HTTPException
     from app.services import carton_procurement as core
     from app.services.carton_schedule_read import schedule_read
@@ -410,13 +571,97 @@ def record_review(db, user, factory, batch_id, sheet, number, *, strict=True):
             if key in decisions.rows:
                 state = decision_map(read, core.schedule_order_marks(db, factory)).get(key)
                 if state and (state["batch_id"] == batch_id or (not strict and state["change_batch_id"] == batch_id)):
-                    core.ensure_customer_operation(db, user, factory, row.get("schedule_customer_code"))
-                    if state["changes"]:
-                        core._audit(db, user, factory, "SCHEDULE_CHANGE_REVIEWED", "schedule_demand", key,
-                                    {"order_id": state["order_id"], "schedule_snapshot": decisions.latest(key)})
+                    customer = row.get("schedule_customer_code")
+                    if factory == "huakang-a" and not customer:
+                        order = decisions.placed_orders.get(state["order_id"])
+                        customer = order.customer_code if order else core.schedule_source_customer(db, factory, row)
+                        if not customer:
+                            if strict:
+                                raise HTTPException(409, "排期来源缺少可核实的客户，请先核实原表")
+                            return
+                    core.ensure_customer_operation(db, user, factory, customer)
+                    if factory == "huakang-a" and state["changes"] and not state["order_id"] and "退单" not in state["changes"]:
+                        if strict:
+                            raise HTTPException(409, "请通过“待复核·重新确认”核实并更新人工下单依据")
+                        return
+                    if state.get("inspection_review") and not inspection_action:
+                        if strict or from_date_exception:
+                            raise HTTPException(409, "请到排期点“确认已核对”，核对计划交期和急单选择")
+                        # An independently managed exception can close, but does not
+                        # acknowledge the inspection date on the warehouse's behalf.
+                        return
+                    _write_review(db, user, decisions, key, state, inspection_action)
                     return
         if strict:
             raise HTTPException(409, "排期版本或关联订单已变化，请刷新后重新核对")
+
+
+def record_bulk_reviews(db, user, factory, items):
+    from fastapi import HTTPException
+    from app.services import carton_procurement as core
+    from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_inspection import validate_inspection_action
+
+    if factory != "huakang-a":
+        raise HTTPException(422, "当前厂区暂不支持批量核对排期变更")
+    requested = {(item.batch_id, item.source_sheet, item.source_row) for item in items}
+    if not 1 <= len(items) <= 100 or len(requested) != len(items):
+        raise HTTPException(422, "请选择 1 至 100 条不同的排期来源")
+    core._lock_receipt_factory(db, factory)
+    with schedule_read(db, factory) as read:
+        states = decision_map(read, core.schedule_order_marks(db, factory))
+        sources = defaultdict(list)
+        selected_batches = {item.batch_id for item in items}
+        for batch_id, rows in read.matching_rows:
+            if batch_id not in selected_batches:
+                continue
+            for row in rows:
+                if isinstance(row, dict):
+                    source = (batch_id, row.get("source_sheet"), row.get("source_row"))
+                    if source in requested:
+                        sources[source].append(row)
+        pending = []
+        seen_keys = set()
+        orders = defaultdict(list)
+        for item in items:
+            source = (item.batch_id, item.source_sheet, item.source_row)
+            if len(sources[source]) != 1:
+                raise HTTPException(409, "排期来源不存在、已撤销或不唯一，请刷新")
+            row = sources[source][0]
+            key = row.get("schedule_identity")
+            state = states.get(key)
+            if (not state or key in seen_keys or state["batch_id"] != item.batch_id
+                    or state.get("review_fingerprint") != item.expected_fingerprint):
+                raise HTTPException(409, "排期、关联订单或核对依据已变化，请刷新后重新选择")
+            order = read.decisions.placed_orders.get(state["order_id"])
+            customer = core.schedule_source_customer(db, factory, row) or (order.customer_code if order else None)
+            if not customer:
+                raise HTTPException(409, "排期来源缺少可核实的客户，请先核实原表")
+            if order and normalized(order.customer_code) != normalized(customer):
+                raise HTTPException(409, "排期客户与原订单客户不一致，请先核对")
+            core.ensure_customer_operation(db, user, factory, customer)
+            seen_keys.add(key)
+            action = item.inspection_action
+            if state.get("inspection_review") and not action:
+                raise HTTPException(409, "请逐单核对计划交期和急单选择")
+            edits_order = False
+            if action:
+                review = validate_inspection_action(action, state)
+                edits_order = bool(action.planned_arrival and action.planned_arrival != review["planned_arrival"]
+                                   or action.mark_rush and not review["rush"])
+            if order:
+                orders[order.id].append(edits_order)
+            pending.append((key, state, action))
+        if any(len(edits) > 1 and any(edits) for edits in orders.values()):
+            raise HTTPException(409, "多条排期涉及同一采购单的修改，请逐单核对")
+        try:
+            for key, state, action in pending:
+                _write_review(db, user, read.decisions, key, state, action)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    return {"reviewed_count": len(pending)}
 
 
 def import_decisions(db, batch, rows, user):
@@ -431,7 +676,8 @@ def import_decisions(db, batch, rows, user):
             if not state or state["batch_id"] != batch.id or not state["order_id"] or state["changes"]:
                 continue
             # The first uniquely matched source for an already placed order establishes its baseline.
-            if (key, state["order_id"]) not in decisions.anchors and decisions.first_association(key, state["order_id"]):
+            if (not state.get("inspection_history_only") and (key, state["order_id"]) not in decisions.anchors
+                    and decisions.first_association(key, state["order_id"])):
                 core._audit(db, user, batch.factory_id, "SCHEDULE_ORDER_ANCHORED", "carton_order", state["order_id"],
                             {"schedule_snapshot": decisions.latest(key)})
         return results

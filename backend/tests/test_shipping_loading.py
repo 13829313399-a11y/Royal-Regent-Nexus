@@ -1,5 +1,11 @@
-from app.services.shipping_loading import _hq_payload, _line_from_item, compute_totals, render_xls
+import json
+from types import SimpleNamespace
+
+import pytest
 import xlrd
+
+from app.services import shipping_loading
+from app.services.shipping_loading import _hq_payload, _line_from_item, compute_totals, render_xls
 
 
 def test_line_math_and_totals():
@@ -22,6 +28,30 @@ def test_line_math_and_totals():
     assert totals == {'quantity': 2675, 'cartons': 125, 'grossWeight': 701, 'netWeight': 538, 'cbm': 3.55}
 
 
+def test_draft_carries_source_metadata_for_each_cargo_line(monkeypatch):
+    task = SimpleNamespace(id='schedule-1', customer='排期洋行', items_json=json.dumps([
+        {'product_code': 'A001', 'contract_no': '00012', 'country': '德国', 'brand': '品牌一',
+         'quantity': 21, 'cartons': 2, 'gross_weight': 7, 'cbm': 0.5, 'customer_po': '00007'},
+        {'product_code': 'A002', 'contract_no': '00013', 'country': '法国', 'brand': '品牌二'},
+    ]))
+    db = SimpleNamespace(scalar=lambda _query: task)
+    monkeypatch.setattr(shipping_loading, 'authorize', lambda _user, _factory, _action: None)
+    monkeypatch.setattr(shipping_loading, 'task_fields', lambda _db, _task: {'contract_no': 'header-contract'})
+    monkeypatch.setattr(shipping_loading, 'next_number', lambda *_args: 'W11')
+    monkeypatch.setattr(shipping_loading, '_header', lambda *_args: {})
+
+    result = shipping_loading.draft(db, None, 'huaxing', task.id)
+    first, second = result['lines']
+    assert first['contract'] == 'header-contract'
+    assert first['cartonMark'] == '00007'
+    assert (first['quantity'], first['cartons'], first['grossWeight'], first['cbm']) == (21, 2, 7, 0.5)
+    assert first['source'] == {
+        'contract': '00012', 'tradingHouse': '排期洋行', 'country': '德国', 'brand': '品牌一',
+        'so': '', 'shippingNote': '', 'remark': '', 'grossWeight': 7, 'netWeight': None, 'cbm': 0.5,
+    }
+    assert (second['source']['contract'], second['source']['country'], second['source']['brand']) == ('00013', '法国', '品牌二')
+
+
 def test_workbook_is_a_non_empty_xls():
     header = {
         'shipper': '华兴玩具制品（河源）有限公司', 'consignee': '测试收货商', 'soNo': 'GGZ2947883',
@@ -35,6 +65,26 @@ def test_workbook_is_a_non_empty_xls():
     content = render_xls({'header': header, 'lines': lines})
     assert content[:4] == b'\xd0\xcf\x11\xe0'
     assert len(content) > 4000
+
+
+@pytest.mark.parametrize('use_template', [True, False])
+def test_loading_workbook_exports_whole_cartons_and_weights(use_template, monkeypatch, tmp_path):
+    if not use_template:
+        monkeypatch.setattr(shipping_loading, 'DK_TEMPLATE', tmp_path / 'missing.xls')
+    lines = [
+        {'quantity': 1200, 'coefficient': 26, 'cartons': 46.154, 'grossWeight': 3046.2,
+         'netWeight': 2965.4, 'grossPerCarton': 66, 'netPerCarton': 64.25, 'cbm': 2.345},
+        {'quantity': 5, 'coefficient': 2, 'grossWeight': 1.5, 'netWeight': 0.49, 'cbm': 0.125},
+        {},
+    ]
+    content = render_xls({'header': {}, 'lines': lines})
+    sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
+    quantity_col = 5 if use_template else 4
+    assert sheet.row_values(7, quantity_col, quantity_col + 5) == [1200, 46, 3036, 2956, 2.345]
+    assert sheet.row_values(8, quantity_col, quantity_col + 5) == [5, 3, 2, 0, 0.125]
+    assert sheet.row_values(9, quantity_col + 1, quantity_col + 4) == ['', '', '']
+    total_row = 19 if use_template else 20
+    assert sheet.row_values(total_row, quantity_col + 1, quantity_col + 4) == [49, 3038, 2956]
 
 
 def test_pallet_count_is_not_written_into_exported_xls_or_hq():

@@ -99,6 +99,13 @@ class ShippingMailSyncRun(Base):
     finished_at: Mapped[str] = mapped_column(String(40), default='')
 
 
+class ShippingDkDailyNumber(Base):
+    __tablename__ = 'shipping_dk_daily_numbers'
+    factory_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    business_day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    last_number: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class ShippingLoadingSheet(Base):
     """Generated DK container loading sheet (W-series) with daily sequence."""
     __tablename__ = 'shipping_loading_sheets'

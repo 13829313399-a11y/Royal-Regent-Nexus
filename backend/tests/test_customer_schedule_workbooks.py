@@ -111,6 +111,26 @@ def test_registered_reordered_file_through_normal_po_preview_and_save(accounts, 
     assert receipt["schedule_sync"]["added"] == 0
 
 
+@pytest.mark.parametrize("manual", [False, True])
+def test_registered_layout_validates_confirmations_against_the_adapted_preview(manual):
+    from app.api import customer_order as routes
+    from test_green_toys_po_integrity import html_po
+
+    params = dict(customer_code="green-toys", factory_id="huakang-a", received_date="2026-11-12",
+                  registered_layout=True, schedule_file_name="客户排期.xlsx", schedule_content=file_bytes(),
+                  po_files=[("Purchase Order_7848.html", html_po().replace(b"11/10/2026", b""))])
+    preview = routes._create_mapped_customer_preview(**params)
+    row = preview["rows"][0]
+    issue = next(issue for issue in row["issues"] if issue["field"] == "requested_ship_date")
+    key = issue["skip_key"]
+    overrides = [{"row_id": row["id"], "issue_key": key, "field": "requested_ship_date", "value": "2026-11-16"}] if manual else []
+    content, _, result = routes._export_mapped_customer_schedule(**params, skipped_issue_keys={key}, manual_overrides=overrides)
+    assert len(result["rows"]) == 8
+    assert load_workbook(BytesIO(content))["客户说明"]["A1"].value == "原件"
+    if manual:
+        assert result["rows"][0]["requested_ship_date"] == "2026-11-16"
+
+
 def test_schema_change_rejects_old_empty_cell_and_preserves_custom_number_type(accounts):
     client = accounts("schedule_columns")
     def sample(labels):
