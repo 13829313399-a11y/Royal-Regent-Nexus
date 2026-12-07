@@ -1,0 +1,109 @@
+/* Keep the file workspace visible on short screens. Only the mark moves. */
+.app-shell[data-home-experience='aurora-v5'] .dt-workbench {
+  & .av-tools-heading {
+    position: relative;
+    border: 1px solid #d7e4eb;
+    border-radius: 20px;
+    padding: 17px 19px;
+    background:
+      radial-gradient(ellipse 280px 180px at 2% 40%, #d6edfa, transparent),
+      linear-gradient(110deg, #f4faff, #fff 60%);
+    box-shadow:
+      0 6px 21px -14px #162f4950,
+      inset 0 1px white;
+    margin-bottom: 14px;
+  }
+  & .tools-hero {
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    align-items: stretch;
+    display: flex;
+    flex-flow: row wrap;
+    gap: 12px 20px;
+    justify-content: space-between;
+  }
+  & .tools-hero > div:first-child {
+    padding-left: 82px;
+    align-self: center;
+    min-height: 62px;
+    display: grid;
+    align-content: center;
+  }
+  & .tools-hero > div:last-child {
+    flex: 0 1 auto;
+    max-width: 100%;
+    align-self: center;
+    gap: 7px;
+  }
+  & .tools-hero h1 {
+    font-size: clamp(23px, 2.35cqi, 32px);
+    letter-spacing: -0.035em;
+    font-weight: 700;
+    color: #102a40;
+    line-height: 1.24;
+  }
+  & .dt-document-bar span {
+    overflow-wrap: anywhere;
+  }
+  & .tools-hero p {
+    text-wrap: pretty;
+    color: #465e72;
+    line-height: 1.55;
+    margin-top: 4px;
+    font-size: 13px;
+  }
+  & .tools-hero [data-slot='button'] {
+    border-radius: 11px;
+    min-height: 36px;
+  }
+  & .av-tool-mark {
+    position: absolute;
+    left: 7px;
+    top: 6px;
+    width: 86px;
+    height: 86px;
+    filter: drop-shadow(0 7px 5px #223c5833);
+  }
+  & .dt-desk {
+    border-radius: 18px;
+    border-color: #d5e2e9;
+    box-shadow: 0 8px 24px -18px #1335534a;
+  }
+  & .dt-tools button {
+    padding-block: 9px;
+  }
+  & .dt-tools .dt-image-translation-link {
+    gap: 6px;
+    padding-inline: 7px;
+  }
+  & .dt-tools .dt-image-translation-link svg {
+    flex: none;
+  }
+  @container (max-width:600px) {
+    & .av-tools-heading {
+      padding: 14px;
+    }
+    & .tools-hero > div:first-child {
+      padding-left: 58px;
+    }
+    & .av-tool-mark {
+      width: 62px;
+      height: 62px;
+      left: 6px;
+      top: 12px;
+    }
+    & .tools-hero > div:last-child {
+      gap: 6px;
+    }
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell[data-home-experience='aurora-v5']:not([data-home-motion='off']) .av-tool-mark {
+    transition: transform 0.45s cubic-bezier(0.15, 0.87, 0.26, 1.13);
+    &:hover {
+      transform: perspective(440px) translateZ(62px) rotateY(-14deg) translateY(-2px);
+    }
+  }
+}

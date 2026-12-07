@@ -1,0 +1,545 @@
+/* The object is the same size-independent model at rest and in flight.
+   1em in the scene = one percent of the square. Keep hinged ancestors unflattened. */
+.mo {
+  display: block;
+  position: absolute;
+  inset: 0;
+  container-type: inline-size;
+  pointer-events: none;
+  --dye: #175dbb;
+  --deep: #042660;
+  --lit: #509df7;
+  --foil: #e7aa39;
+  --metal: linear-gradient(118deg, #98560b, #ffe893 24%, #d08721 37%, #fff6b3 56%, #e6a237 76%, #884916);
+}
+.mo-space {
+  font-size: 1cqi;
+  position: absolute;
+  inset: 0;
+  perspective: 370em;
+  perspective-origin: 50% 42%;
+  transform-style: preserve-3d;
+}
+.mo-space i,
+.mo-space b {
+  display: block;
+  position: absolute;
+  font-style: normal;
+}
+.mo-still {
+  width: 92%;
+  height: 92%;
+  margin: 4%;
+  filter: drop-shadow(0 6em 5em #16345030);
+}
+.mo-book {
+  position: absolute;
+  left: 21%;
+  top: 14%;
+  width: 57%;
+  height: 71%;
+  transform-origin: 50% 50%;
+  transform-style: preserve-3d;
+  transform: scale(calc(1.06 - var(--spread, 0) * 0.06)) translateX(calc(var(--spread, 0) * 47%))
+    rotateZ(calc(-12deg + var(--spread, 0) * 8deg)) rotateX(calc(20deg - var(--spread, 0) * 1deg))
+    rotateY(calc(-25deg + var(--spread, 0) * 24deg));
+}
+.mo-boards,
+.mo-out,
+.mo-lining {
+  inset: 0;
+  border-radius: 3.2em 6em 6em 3.2em;
+  background: linear-gradient(125deg, var(--lit), var(--dye) 44%, var(--deep));
+  box-shadow:
+    inset 0 1em 1em #ffffffa6,
+    inset 1em 0 0.7em #fff5,
+    inset -0.6em -1em 1em #00163666,
+    0 1em var(--deep);
+}
+.mo-boards {
+  box-shadow:
+    0 1em var(--deep),
+    0 6em 6em -1.5em #0f264b43,
+    inset 0 0.7em 1em #fff9;
+}
+.mo-ribbon {
+  bottom: -5em;
+  right: 9em;
+  width: 7.6em;
+  height: 19em;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 77%, 0 100%);
+  background: var(--metal);
+  transform: translateZ(0.5em);
+}
+.mo-paper,
+.mo-turn,
+.mo-lining:before,
+.mo-page-front,
+.mo-page-back {
+  border-radius: 1.8em 4em 4em 1.8em;
+}
+.mo-paper,
+.mo-turn {
+  inset: 1.7em 1.8em 1.8em 2em;
+}
+.mo-paper,
+.mo-page-front,
+.mo-lining:before {
+  background: linear-gradient(90deg, #a5a6ac, #e8e6dc 5%, #fffdf5 18%, white 78%, #f3f1e7);
+}
+.mo-paper {
+  transform: translateZ(2em);
+  box-shadow:
+    0.25em 0.5em #e1e2dc,
+    0.6em 1em #b1b5bb,
+    0.7em 1.35em #fff,
+    0.8em 1.7em #b5b6b6,
+    1em 2.1em #f6f3e9,
+    1em 2.45em #968c79;
+}
+.mo-cover,
+.mo-turn {
+  transform-style: preserve-3d;
+  transform-origin: 0 50%;
+}
+.mo-cover {
+  inset: 0;
+  transform: translateZ(6em) rotateY(calc(-164deg * var(--hinge, 0)));
+}
+.mo-out,
+.mo-lining,
+.mo-page-front,
+.mo-page-back {
+  backface-visibility: hidden;
+}
+.mo-out {
+  transform: translateZ(1em);
+  background:
+    linear-gradient(
+      90deg,
+      #02163b54,
+      #ffffff45 4%,
+      #ffffff08 9%,
+      #00153670 12%,
+      #ffffff29 14%,
+      transparent 16%
+    ),
+    linear-gradient(115deg, transparent 18%, #ffffff29 30%, transparent 46%),
+    repeating-linear-gradient(42deg, #ffffff09 0 0.22em, transparent 0.22em 0.52em),
+    linear-gradient(135deg, var(--lit), var(--dye) 48%, var(--deep));
+  box-shadow:
+    inset 0 0.9em 0.9em #ffffffa6,
+    inset 1em 0 0.7em #fff5,
+    inset -0.8em -0.9em 1em #00163655,
+    0 0.8em var(--dye),
+    0 1.8em var(--deep),
+    0 2.4em 1em #09214955;
+}
+.mo-stitch {
+  inset: 3em 3em 3em 9em;
+  border: 0.45em dashed #fff8;
+  border-radius: 1.3em 3.6em 3.6em 1.3em;
+}
+.mo-bands {
+  left: 0.25em;
+  top: 9em;
+  width: 6.1em;
+  height: 2.3em;
+  background: var(--metal);
+  box-shadow:
+    0 2.9em 0.1em -0.6em #ffdb85,
+    0 47em #e9b750,
+    0 49.9em 0.1em -0.6em #ffdc8b;
+}
+.mo-emblem {
+  left: 17em;
+  top: 13em;
+  width: 29em;
+  height: 29em;
+  color: #fff;
+  filter: drop-shadow(0 0.7em 0 #16345e88) drop-shadow(0 1.5em 1.6em #00143755);
+}
+.mo-emblem svg,
+.mo-print {
+  width: 100%;
+  height: 100%;
+}
+.mo-title-lines {
+  height: 1.8em;
+  left: 21em;
+  right: 15em;
+  top: 50em;
+  background: var(--metal);
+  box-shadow: 0 4em 0 -0.45em #ffeeaaab;
+  border-radius: 2em;
+}
+.mo-lining {
+  transform: rotateY(180deg);
+  border-radius: 6em 3em 3em 6em;
+}
+.mo-lining:before {
+  content: '';
+  position: absolute;
+  inset: 2em;
+  transform: scaleX(-1);
+}
+.mo-lining svg {
+  position: absolute;
+  inset: 2%;
+  width: 96%;
+  height: 96%;
+}
+.mo-turn-1 {
+  transform: translateZ(4.4em) rotateY(calc(-159deg * var(--leaf1, 0)));
+}
+.mo-turn-2 {
+  transform: translateZ(3.3em) rotateY(calc(-151deg * var(--leaf2, 0)));
+}
+.mo-page-front,
+.mo-page-back {
+  inset: 0;
+  box-shadow:
+    0 0.65em 0.2em #c4c4ba,
+    0 1.3em 2em #12243624,
+    inset 0 0 0.6em #baac9570;
+}
+.mo-page-front {
+  transform: translateZ(0.08em);
+}
+.mo-page-back {
+  transform: rotateY(180deg);
+  border-radius: 4em 1.8em 1.8em 4em;
+  background: linear-gradient(90deg, #f8f6ec, white 24%, #fffdf6 77%, #dddad0 94%, #9c9c99);
+}
+.mo-box {
+  position: absolute;
+  left: 23em;
+  top: 29em;
+  width: 54em;
+  height: 48em;
+  transform-style: preserve-3d;
+  transform: translateY(calc(14em * var(--spread, 0))) rotateX(-21deg)
+    rotateY(calc(-34deg + 10deg * var(--spread, 0)));
+}
+.mo-wall {
+  inset: 0;
+  transform-style: preserve-3d;
+  transform: rotateY(calc(var(--side) * 90deg)) translateZ(27em);
+  background: linear-gradient(125deg, #ffcf77, #dd892e);
+  box-shadow:
+    inset 0 0 0 0.7em #8d491d77,
+    inset 0 1.6em 1.8em #fff6;
+}
+.mo-right,
+.mo-left {
+  background: linear-gradient(112deg, #ad5e1f, #ce8434);
+  --lid: var(--leaf1, 0);
+}
+.mo-flap {
+  bottom: 100%;
+  width: 100%;
+  height: 27em;
+  background:
+    linear-gradient(90deg, transparent 40%, #fbdd96 40% 60%, transparent 60%),
+    linear-gradient(#efac56, #ffcf7c);
+  box-shadow:
+    inset 0 0 0 0.65em #97521d88,
+    inset 0 1em 1em #fffb;
+  transform-origin: 50% 100%;
+  transform: rotateX(calc(90deg - 133deg * var(--lid, var(--hinge, 0))));
+}
+.mo-right .mo-flap,
+.mo-left .mo-flap {
+  bottom: 99%;
+  background: linear-gradient(#c87a30, #ecaf56);
+}
+.mo-label {
+  left: 8em;
+  top: 10em;
+  width: 33em;
+  height: 25em;
+  background: #fff8e5;
+  border-radius: 2em;
+  box-shadow: 0 0.6em 1em #7343184a;
+}
+.mo-label:before,
+.mo-label:after {
+  content: '';
+  position: absolute;
+  inset: 8em 4em 4em;
+  background: repeating-linear-gradient(
+    90deg,
+    #172e42 0 1em,
+    transparent 1em 2em,
+    #172e42 2em 4em,
+    transparent 4em 5em
+  );
+}
+.mo-label:after {
+  inset: 4em 12em auto 4em;
+  background: #172e42;
+  height: 1.8em;
+}
+.mo-up {
+  inset: 16% 0 auto;
+  text-align: center;
+  color: #733810;
+  font: bold 17em/1 sans-serif;
+}
+.mo-flap::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 0.9em;
+  background: repeating-linear-gradient(90deg, #855126 0 0.65em, #ffd18a 0.65em 1.25em);
+}
+.mo-wall.mo-front::after {
+  content: '';
+  position: absolute;
+  right: 7%;
+  bottom: 7%;
+  width: 20%;
+  height: 8%;
+  background: repeating-linear-gradient(90deg, #985422 0 1.4em, transparent 1.4em 2em);
+}
+.mo-slip {
+  width: 35em;
+  height: 45em;
+  top: 0;
+  left: 9em;
+  background: #fffef8;
+  border-radius: 2em;
+  box-shadow: 0 1em 3em #40290442;
+  transform: translateY(calc((1 - var(--leaf2, 0)) * 5em - 48em * var(--leaf2, 0))) rotateY(10deg);
+  opacity: var(--leaf2, 0);
+}
+.mo-machine {
+  position: absolute;
+  inset: 14% 19% 12%;
+  transform-style: preserve-3d;
+  transform: rotateX(-10deg) rotateY(calc(19deg - 12deg * var(--spread, 0))) rotateZ(3deg);
+  background: radial-gradient(ellipse at 50% 100%, #22877e, #123246 62%, #091c2c);
+  border: 5em solid #263f51;
+  border-radius: 6em;
+  box-shadow:
+    inset 0 0 0 1em #90afbb,
+    -1em 0.35em #718b95,
+    -5em 1.7em #142e42,
+    -6em 3em 3em #0f273b4d;
+}
+.mo-bed {
+  bottom: 8%;
+  left: 9%;
+  width: 82%;
+  height: 6%;
+  background: linear-gradient(#fff, #8da4a9);
+  box-shadow: 0 -1em #53ffe7;
+}
+.mo-part {
+  bottom: 14%;
+  left: 28%;
+  width: 44%;
+  height: 42%;
+  transform-origin: 50% 100%;
+  transform: scaleY(calc(0.45 + 0.55 * var(--leaf2, 0)));
+  background:
+    linear-gradient(90deg, #004d57, #25daba 24%, #94ffe4 36%, #12bca6 49%, #006960 84%, #56e8cd),
+    repeating-linear-gradient(#fff 0 0.65em, #599d92 0.65em 0.9em);
+  background-blend-mode: multiply;
+  clip-path: polygon(8% 100%, 0 72%, 24% 23%, 12% 0, 88% 0, 76% 23%, 100% 72%, 92% 100%);
+}
+
+.mo-feed {
+  left: 38%;
+  top: -22%;
+  width: 73%;
+  height: 52%;
+  border: 2em solid #f7aa36;
+  border-bottom: none;
+  border-radius: 50%;
+  transform: translateZ(-1em);
+}
+.mo-spool {
+  right: -27%;
+  top: -15%;
+  width: 36%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background:
+    radial-gradient(
+      circle,
+      #242f45 13%,
+      #d0dce1 14% 20%,
+      transparent 21% 54%,
+      #203544 55% 63%,
+      #a2b5be 64% 68%,
+      #203544 69%
+    ),
+    repeating-radial-gradient(#f48726 0 1em, #ffcd69 1em 1.45em);
+  box-shadow:
+    1em 0.5em #1d3246,
+    2.7em 1em #13283b;
+}
+.mo-rails {
+  inset: 5% 6%;
+  background: linear-gradient(
+    90deg,
+    #1d3141,
+    #e9f9ff 3%,
+    #638194 6%,
+    transparent 7% 93%,
+    #344d62 94%,
+    #c1d9e6 97%,
+    #102338
+  );
+  border-top: 1em solid #76ebec;
+}
+.mo-head {
+  top: 4%;
+  width: 96%;
+  left: 2%;
+  height: 5%;
+  background: linear-gradient(#f9ffff, #61808a, #193248);
+  box-shadow: 0 2em 0.6em #0621369c;
+  transform: translateY(calc((1 - var(--leaf2, 0)) * 15em));
+}
+.mo-head b {
+  top: -0.8em;
+  left: 32%;
+  width: 36%;
+  height: 15.5em;
+  border-radius: 2em;
+  background:
+    radial-gradient(
+      circle,
+      #b7cdd4 0 8%,
+      transparent 9% 31%,
+      #152c3a 32% 38%,
+      #ffd766 39% 41%,
+      transparent 42%
+    ),
+    radial-gradient(circle, transparent 32%, #f59c2f 33%, #e26115 74%);
+  box-shadow:
+    inset 0 1em 1em #ffdf86,
+    0 1em #90420b,
+    0 2em 2em #07132a77;
+  transform: translateX(calc(27% * var(--sweep, 0) + 54% * var(--park, 0)));
+}
+.mo-head b::before {
+  content: '';
+  position: absolute;
+  inset: 16% 21%;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, #aabbbf 0 13%, transparent 14%),
+    repeating-conic-gradient(#132838 0deg 28deg, #4d6878 29deg 45deg);
+  transform: rotate(calc(360deg * var(--leaf2, 0)));
+}
+.mo-head b::after {
+  content: '';
+  position: absolute;
+  left: 32%;
+  top: 105%;
+  width: 36%;
+  height: 4.8em;
+  background: var(--metal);
+  clip-path: polygon(0 0, 100% 0, 60% 100%, 40% 100%);
+}
+.mo-door {
+  inset: 0;
+  transform-origin: 0 50%;
+  transform: translateZ(4em) rotateY(calc(-114deg * var(--hinge, 0)));
+  background: linear-gradient(130deg, #8afdeb16 30%, #fff4 32%, #b0fff522 56%, #69cbfc08 57%);
+  border: 1.7em solid #85c0c7;
+  border-radius: 2em;
+}
+.mo-door:after {
+  content: '';
+  position: absolute;
+  right: 3%;
+  top: 40%;
+  width: 5%;
+  height: 20%;
+  background: linear-gradient(90deg, #375e72, #dbf8ff, #2d4a5c);
+  border-radius: 2em;
+}
+
+/* Cut page edges and the joint are visible as the cover passes edge-on. */
+.mo-paper::before,
+.mo-paper::after,
+.mo-boards::after,
+.mo-out::before,
+.mo-out::after,
+.mo-page-back::after,
+.mo-page-front::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+}
+.mo-paper {
+  transform-style: preserve-3d;
+}
+.mo-paper::before {
+  right: 0;
+  top: 4%;
+  width: 4.2em;
+  height: 92%;
+  transform-origin: right;
+  transform: rotateY(90deg);
+  background: repeating-linear-gradient(90deg, #fff9eb 0 0.6em, #c4baa5 0.6em 0.85em);
+}
+.mo-paper::after {
+  bottom: 0;
+  left: 3%;
+  height: 4.2em;
+  width: 91%;
+  transform-origin: bottom;
+  transform: rotateX(-90deg);
+  background: repeating-linear-gradient(#fffaf0 0 0.58em, #b7afa1 0.58em 0.82em);
+}
+.mo-boards::after {
+  left: -1.7em;
+  top: 0;
+  width: 5.4em;
+  height: 100%;
+  border-radius: 2em;
+  background: linear-gradient(90deg, var(--deep), var(--dye), var(--deep));
+  box-shadow: 0 0.8em 1.3em #16335550;
+}
+.mo-out::before {
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(116deg, transparent 33%, #fff1 41%, #fff5 48%, #fff1 53%, transparent 62%)
+    no-repeat;
+  background-size: 300% 100%;
+  background-position: calc(100% - var(--glint, 0) * 100%) 50%;
+}
+.mo-out::after {
+  inset: 1.4em;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0.35em 0.3em #fff6,
+    inset 0 -0.45em 0.4em #00162a30;
+}
+.mo-page-back::after,
+.mo-page-front::after {
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #2838520c, transparent 9%, transparent 68%, #fff4 82%, #14243c22 98%);
+  box-shadow:
+    inset 0 0.4em 0.5em #fff,
+    inset 0 -0.35em 0.4em #bcb29580;
+}
+.mo-page-front::after {
+  transform: scaleX(-1);
+}
+
+.mo-craft {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 5em 3em #182d4933);
+  transform: rotateX(8deg) rotateY(-13deg) rotateZ(-4deg);
+}

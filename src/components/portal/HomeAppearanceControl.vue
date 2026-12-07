@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { SlidersHorizontal } from '@lucide/vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
+import { useAuroraNavigation } from '@/components/aurora/scope'
 import { useHomeAppearance } from '@/composables/useHomeAppearance'
 const { motion, density, reduced, effectiveMotion } = useHomeAppearance()
+const aurora = useAuroraNavigation()
 </script>
 <template>
   <PopoverRoot>
     <PopoverTrigger class="home-appearance-trigger" aria-label="首页外观设置"><SlidersHorizontal :size="16" aria-hidden="true" />外观</PopoverTrigger>
-    <PopoverPortal><div class="rrn-home rrn-home--overlay" data-home-experience="prism-v4" :data-home-density="density" :data-home-motion="effectiveMotion">
+    <PopoverPortal><div class="rrn-home rrn-home--overlay" :data-home-experience="aurora ? 'aurora-v5' : 'prism-v4'" :data-home-density="density" :data-home-motion="effectiveMotion">
     <PopoverContent class="home-appearance-panel" align="end" :side-offset="8" aria-label="首页外观设置">
       <h2>首页外观</h2>
       <fieldset><legend>显示密度</legend><div class="home-segmented">

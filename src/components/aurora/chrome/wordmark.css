@@ -1,0 +1,78 @@
+/* Shared brand lockup. Keep factory names as live text and the source SVG's own timeline. */
+html body :is(.rr-wordmark, .rr-auth .ng-brand-word, .uv-brand strong, #auth-boot > strong) {
+  font-family: 'Segoe UI Variable Display', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  font-weight: 680;
+  font-kerning: normal;
+  letter-spacing: -0.035em;
+  text-rendering: optimizeLegibility;
+}
+html body .app-shell .topbar-surface .rr-brand-link {
+  gap: 8px;
+}
+html body .app-shell .topbar-surface a.rr-brand-link > span:last-child span.rr-wordmark:first-child {
+  font-size: clamp(16px, 1.3vw, 19px);
+  line-height: 1.27;
+  color: #10242d;
+  letter-spacing: -0.025em;
+}
+html body .rr-wordmark b {
+  color: #00745c;
+  font-weight: inherit;
+}
+html body .app-shell .topbar-surface .rr-brand-link .rr-brand-caption,
+html body :is(.cutting-brand, .spray-brand) small {
+  font-family: 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-weight: 500;
+  letter-spacing: 0.055em;
+  color: #506670;
+}
+html body .app-shell .topbar-surface .rr-brand-link .rr-brand-caption {
+  margin-top: 2px;
+}
+html body :is(.rr-brand-link, .ng-logo, .cutting-brand, .spray-brand) > img,
+html body .rr-brand-link > span > img,
+html body .uv-brand-logo > svg {
+  filter: drop-shadow(0 1.6px 1px #002e251f);
+}
+html body #auth-boot > img {
+  border-radius: 15px;
+  background: #f6fffc;
+  box-shadow:
+    inset 0 1px #fff,
+    0 6px 20px #001f2736;
+}
+html body :is(.cutting-brand, .spray-brand) > span > strong {
+  letter-spacing: 0.028em;
+  font-weight: 660;
+}
+html body .app-shell[data-home-experience='aurora-v5'] .topbar-surface a.rr-brand-link {
+  order: -2;
+  min-width: 0;
+  flex: none;
+  margin-right: 6px;
+}
+@media (max-width: 790px) {
+  html body .app-shell[data-home-experience='aurora-v5'] .topbar-surface a.rr-brand-link {
+    margin: 0;
+  }
+  html body .app-shell[data-home-experience='aurora-v5'] .topbar-surface a.rr-brand-link > span:last-child {
+    display: none;
+  }
+  html body .app-shell[data-home-experience='aurora-v5'] .topbar-surface a.rr-brand-link > span:first-child {
+    width: 37px;
+    height: 37px;
+  }
+}
+@media (min-width: 791px) {
+  html body .app-shell[data-home-experience='aurora-v5'] .topbar-surface a.rr-brand-link > span:first-child {
+    width: 58px;
+    height: 51px;
+  }
+}
+@media (forced-colors: active) {
+  html body .rr-wordmark b {
+    color: LinkText;
+  }
+}

@@ -97,7 +97,7 @@ describe('enterprise UI shell contract', () => {
     expect(styleSource).toContain('overflow-x: clip')
     expect(appShellSource).toContain('class="app-shell-content flex min-w-0"')
     // Compact/expanded widths are visual defaults; names and active state must survive either mode.
-    expect(sidebarSource).toContain(':aria-label="item.label"')
+    expect(sidebarSource).toContain(':aria-label="label(item)"')
     expect(sidebarSource).toContain(':aria-current="isActive(item, group.label) ? \'page\' : undefined"')
     expect(sidebarSource).toContain('@keydown.esc="emit(\'close\')"')
     expect(topBarSource).toContain('<NotificationCenter />')
@@ -125,10 +125,11 @@ describe('enterprise UI shell contract', () => {
   it('adapts dashboard columns to the available content width', () => {
     expect(dashboardSource).toContain('container: dashboard-page / inline-size')
     // Keep content-width adaptation without locking the exact breakpoint values or column counts.
-    const queries = [...dashboardSource.matchAll(/@container dashboard-page\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/g)]
+    const layout = readFileSync('src/components/aurora/workspace.css', 'utf8')
+    const queries = [...layout.matchAll(/@container dashboard-page\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/g)]
     expect(queries.length).toBeGreaterThan(0)
-    expect(queries.some((query) => query[1]?.includes('.dashboard-metrics'))).toBe(true)
-    expect(queries.some((query) => query[1]?.includes('.dashboard-primary-grid'))).toBe(true)
+    expect(queries.some((query) => query[1]?.includes('.av-metrics'))).toBe(true)
+    expect(queries.some((query) => query[1]?.includes('.av-work'))).toBe(true)
   })
 
   it.each(['default', 'outline', 'secondary', 'soft', 'ghost', 'destructive', 'link'] as const)(

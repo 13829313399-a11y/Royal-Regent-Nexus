@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ArrowUpRight, ChevronRight, Eye, Pin } from '@lucide/vue'
+import ModuleObject from '@/components/aurora/preview/ModuleObject.vue'
+import { ArrowRight, ArrowUpRight, ChevronRight, Eye, Pin } from '@lucide/vue'
 import { computed } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import type { EnterpriseModule } from '@/data/enterpriseMock'
@@ -7,28 +8,44 @@ import StatusPill from '@/components/common/StatusPill.vue'
 import HomeSearchText from '@/components/portal/HomeSearchText.vue'
 import { acceptsEntryActivation, useModuleEntryMotion } from '@/features/route-motion/useModuleEntryMotion'
 
-const props = withDefaults(defineProps<{
-  module: EnterpriseModule
-  active?: boolean
-  /** 门户首屏级联入场的次序，仅用于动画先后。 */
-  index?: number
-  previewable?: boolean
-  pinned?: boolean
-  searchQuery?: string
-}>(), {
-  active: false,
-  index: 0,
-  previewable: false,
-  pinned: false,
-  searchQuery: '',
-})
-const emit = defineEmits<{ preview: [event: MouseEvent]; peek: []; cancelPeek: []; focusPreview: [] }>()
+const props = withDefaults(
+  defineProps<{
+    module: EnterpriseModule
+    directNote?: string
+    modelKind?: string
+    presenting?: boolean
+    described?: boolean
+    active?: boolean
+    /** 门户首屏级联入场的次序，仅用于动画先后。 */
+    index?: number
+    previewable?: boolean
+    pinned?: boolean
+    searchQuery?: string
+  }>(),
+  {
+    active: false,
+    index: 0,
+    previewable: false,
+    pinned: false,
+    searchQuery: '',
+  },
+)
+const emit = defineEmits<{
+  describe: []
+  preview: [event: MouseEvent]
+  peek: []
+  cancelPeek: []
+  focusPreview: []
+}>()
 
 const router = useRouter()
 const recordEntry = useModuleEntryMotion()
 const isExternalLink = (href: string) => /^https?:\/\//i.test(href)
 
-/** 卡片自身是否是一个导航目标。没有目标的展示卡不呈现手型、焦点或键盘激活。 */
+const destination = computed(() => props.module.route || props.module.href || '')
+const secondary = computed(() =>
+  props.module.href && props.module.href !== destination.value ? props.module.href : '',
+)
 const isNavigable = computed(() => Boolean(props.module.route))
 
 function openModule(module: EnterpriseModule, event: MouseEvent | KeyboardEvent) {
@@ -59,6 +76,78 @@ function handleKeydown(event: KeyboardEvent, module: EnterpriseModule) {
 
 <template>
   <article
+    v-if="directNote !== undefined"
+    class="portal-module-card st-row"
+    :data-featured="active"
+    :data-presenting="presenting"
+    :data-route-entry-id="module.id"
+    :data-rr-motion-source="destination ? 'surface' : undefined"
+  >
+    <component
+      :is="!destination ? 'div' : isExternalLink(destination) ? 'a' : RouterLink"
+      class="st-row-main"
+      :aria-describedby="described ? 'mp-' + module.id : undefined"
+      v-bind="
+        !destination
+          ? {
+              role: 'button',
+              tabindex: 0,
+              'aria-expanded': !!described,
+              onClick: () => emit('describe'),
+              onKeydown: (e: KeyboardEvent) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  emit('describe')
+                }
+              },
+            }
+          : isExternalLink(destination)
+            ? { href: destination, target: '_blank', rel: 'noopener noreferrer' }
+            : { to: destination }
+      "
+      :aria-label="
+        destination
+          ? '打开' + module.title + '，' + module.status + '，' + directNote
+          : '查看' + module.title + '说明，' + module.status + '，无可用入口'
+      "
+      @click.capture="destination && !isExternalLink(destination) && recordEntry($event, module, destination)"
+    >
+      <span class="st-row-symbol" data-route-entry-icon aria-hidden="true">
+        <component :is="module.icon" class="mp-mark" />
+        <ModuleObject :kind="modelKind || module.id" />
+      </span>
+      <span class="st-row-status"
+        ><StatusPill
+          :label="destination ? module.status : module.status + ' · 仅说明'"
+          :tone="destination || module.statusTone !== 'teal' ? module.statusTone : 'slate'"
+          compact
+      /></span>
+      <div class="st-row-label">
+        <h3>{{ module.title }}</h3>
+        <p v-if="directNote">{{ directNote }}</p>
+      </div>
+      <ArrowRight v-if="destination" class="st-row-arrow" :size="22" aria-hidden="true" />
+    </component>
+    <template v-if="secondary">
+      <a
+        v-if="isExternalLink(secondary)"
+        class="st-secondary"
+        :href="secondary"
+        target="_blank"
+        rel="noopener noreferrer"
+        >打开系统 <ArrowUpRight :size="14"
+      /></a>
+      <RouterLink
+        v-else
+        class="st-secondary"
+        :to="secondary"
+        @click.capture="recordEntry($event, module, secondary)"
+        >打开系统 <ArrowUpRight :size="14"
+      /></RouterLink>
+    </template>
+  </article>
+  <article
+    v-else
     class="portal-module-card interactive-surface group relative overflow-hidden rounded-xl border p-5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-500"
     :data-featured="active ? 'true' : 'false'"
     :data-pinned="pinned ? 'true' : undefined"
@@ -95,11 +184,15 @@ function handleKeydown(event: KeyboardEvent, module: EnterpriseModule) {
         <component :is="module.icon" class="size-5" aria-hidden="true" />
       </span>
       <div class="min-w-0">
-        <h3 class="portal-module-card__title font-semibold text-slate-950"><HomeSearchText :text="module.title" :query="searchQuery" /></h3>
+        <h3 class="portal-module-card__title font-semibold text-slate-950">
+          <HomeSearchText :text="module.title" :query="searchQuery" />
+        </h3>
         <p class="portal-module-card__owner mt-1 text-xs text-slate-500">{{ module.owner }}</p>
       </div>
     </div>
-    <p class="portal-module-card__summary text-sm leading-6 text-slate-700"><HomeSearchText :text="module.summary" :query="searchQuery" /></p>
+    <p class="portal-module-card__summary text-sm leading-6 text-slate-700">
+      <HomeSearchText :text="module.summary" :query="searchQuery" />
+    </p>
     <div
       v-if="module.statusMetrics.length"
       class="portal-module-card__metrics mt-4 grid gap-3 sm:grid-cols-3"
@@ -110,13 +203,15 @@ function handleKeydown(event: KeyboardEvent, module: EnterpriseModule) {
         class="portal-module-card__metric rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)]"
         :data-tone="metric.tone"
       >
-        <p class="portal-module-card__metric-label text-[11px] uppercase tracking-wide text-slate-500">{{ metric.label }}</p>
+        <p class="portal-module-card__metric-label text-[11px] uppercase tracking-wide text-slate-500">
+          {{ metric.label }}
+        </p>
         <p class="portal-module-card__metric-value mt-1 text-sm font-semibold">{{ metric.value }}</p>
       </div>
     </div>
     <div v-if="module.children.length" class="portal-module-card__children mt-4 flex flex-wrap gap-2">
       <span
-        v-for="child in (previewable ? module.children : module.children.slice(0, 3))"
+        v-for="child in previewable ? module.children : module.children.slice(0, 3)"
         :key="`${module.id}-${child.label}`"
         class="portal-module-card__child rounded-full bg-slate-100/90 px-3 py-1 text-xs font-medium text-slate-600 ring-1 ring-inset ring-slate-200/70"
       >
@@ -162,7 +257,14 @@ function handleKeydown(event: KeyboardEvent, module: EnterpriseModule) {
         打开系统
         <ArrowUpRight class="portal-action__arrow size-4" aria-hidden="true" />
       </a>
-      <button v-if="previewable && (module.route || module.href)" type="button" class="home-preview-button" :aria-label="`预览${module.title}`" :aria-pressed="pinned" @click.stop="emit('preview', $event)">
+      <button
+        v-if="previewable && (module.route || module.href)"
+        type="button"
+        class="home-preview-button"
+        :aria-label="`预览${module.title}`"
+        :aria-pressed="pinned"
+        @click.stop="emit('preview', $event)"
+      >
         <component :is="pinned ? Pin : Eye" :size="16" aria-hidden="true" />{{ pinned ? '已固定' : '预览' }}
       </button>
     </div>

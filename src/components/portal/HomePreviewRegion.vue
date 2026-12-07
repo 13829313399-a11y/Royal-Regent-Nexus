@@ -6,6 +6,7 @@ import type { EnterpriseModule } from '@/data/enterpriseMock'
 import type { HomeIdentity } from './homePrismPresentation'
 import { homePaletteStyle } from './homePrismPresentation'
 import HomeModulePreview from './HomeModulePreview.vue'
+import { useAuroraNavigation } from '@/components/aurora/scope'
 import { useHomeAppearance } from '@/composables/useHomeAppearance'
 const props = defineProps<{ module: EnterpriseModule | null; pinned: boolean; searching: boolean; narrow: boolean; identity: HomeIdentity; opener: HTMLElement | null }>()
 const open = defineModel<boolean>('open', { default: false })
@@ -29,6 +30,7 @@ function restoreFocus(event: Event) {
     else document.querySelector<HTMLInputElement>('#home-module-search')?.focus()
   })
 }
+const aurora = useAuroraNavigation()
 </script>
 <template>
   <HomeModulePreview v-if="!narrow" :module="module" :pinned="pinned" :searching="searching" @unpin="$emit('unpin')" />
@@ -38,7 +40,7 @@ function restoreFocus(event: Event) {
   </div>
   <DialogRoot v-if="narrow" v-model:open="open">
     <DialogPortal>
-      <div class="rrn-home rrn-home--overlay" data-home-experience="prism-v4" :data-home-motion="effectiveMotion" :data-home-density="density" :style="homePaletteStyle(identity)">
+      <div class="rrn-home rrn-home--overlay" :data-home-experience="aurora ? 'aurora-v5' : 'prism-v4'" :data-home-motion="effectiveMotion" :data-home-density="density" :style="homePaletteStyle(identity)">
         <DialogOverlay class="home-dialog-overlay" />
         <DialogContent class="home-dialog" @close-auto-focus="restoreFocus">
           <header class="home-dialog-header"><div><DialogTitle>模块介绍</DialogTitle><DialogDescription>目录信息与当前厂区入口</DialogDescription></div><DialogClose class="home-dialog-close" aria-label="关闭模块预览"><X :size="20" /></DialogClose></header>
