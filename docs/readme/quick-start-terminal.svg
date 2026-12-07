@@ -1,0 +1,56 @@
+<svg id="still" xmlns="http://www.w3.org/2000/svg" width="1280" height="288" viewBox="0 0 1280 288" role="img" aria-labelledby="title desc">
+  <title id="title">Windows PowerShell · 本地启动示例</title>
+  <desc id="desc">依次运行 npm run dev:local 和 npm run dev:status。示例展示主站、API 和文档 worker 就绪时的状态，实际结果以终端输出为准。</desc>
+  <style>
+    text{font:23px 'SFMono-Regular',Consolas,'Liberation Mono',monospace,'Microsoft YaHei',sans-serif;fill:#e7f6f6}
+    .ui{font:600 19px 'Segoe UI',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif}
+    .prompt,.ok{fill:#5ae6c1;font-weight:bold}
+    .addr{fill:#a5c9ce}
+    .line{animation-duration:12s;animation-timing-function:linear;animation-iteration-count:infinite}
+    .s1{animation-name:s1}@keyframes s1{0%,12%,28%,100%{opacity:1}16%,25%{opacity:0}}
+    .s2{animation-name:s2}@keyframes s2{0%,12%,38%,100%{opacity:1}16%,35%{opacity:0}}
+    .s3{animation-name:s3}@keyframes s3{0%,12%,48%,100%{opacity:1}16%,45%{opacity:0}}
+    .s4{animation-name:s4}@keyframes s4{0%,12%,61%,100%{opacity:1}16%,58%{opacity:0}}
+    .s5{animation-name:s5}@keyframes s5{0%,12%,70%,100%{opacity:1}16%,67%{opacity:0}}
+    .cursor{animation:blink 1.6s steps(1) infinite}
+    @keyframes blink{65%{opacity:0}}
+    svg:target *{animation:none!important}svg:target .motion{display:none}
+    @media (prefers-reduced-motion:reduce){*{animation:none!important}.motion{display:none}}
+  </style>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35"><stop stop-color="#06161c"/><stop offset="1" stop-color="#0b2d34"/></linearGradient>
+    <radialGradient id="aura"><stop stop-color="#5ae6c1" stop-opacity=".34"/><stop offset=".5" stop-color="#2fd6af" stop-opacity=".11"/><stop offset="1" stop-color="#2fd6af" stop-opacity="0"/></radialGradient>
+    <clipPath id="panel"><rect x="1" y="1" width="1278" height="286" rx="18"/></clipPath>
+    <linearGradient id="glass" x2=".3" y2="1"><stop stop-color="#9ef5dc" stop-opacity=".14"/><stop offset="1" stop-color="#9ef5dc" stop-opacity=".018"/></linearGradient>
+    <path id="shell" d="M-48-52 13 0-48 52M12 49H61" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="ok"><path d="m0 0 5 5L16-7" stroke="#5ae6c1" stroke-width="3.1" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+  </defs>
+  <g clip-path="url(#panel)">
+    <rect width="1280" height="288" fill="url(#bg)"/>
+    <ellipse cx="1046" cy="169" rx="270" ry="217" fill="url(#aura)" opacity=".52"/>
+    <g transform="translate(1052 170) skewX(-13)" stroke="#8af5d4">
+      <rect x="-59" y="-80" width="211" height="146" rx="17" fill="url(#glass)" opacity=".14"/>
+      <rect x="-81" y="-73" width="211" height="146" rx="17" fill="url(#glass)" opacity=".31"/>
+      <rect x="-103" y="-66" width="211" height="146" rx="17" fill="#123d43"/>
+      <rect x="-103" y="-66" width="211" height="146" rx="17" fill="url(#glass)"/>
+      <use href="#shell" transform="translate(0 7) scale(.77)" stroke-width="15" opacity=".88"/>
+    </g>
+    <rect width="1280" height="50" fill="url(#glass)"/>
+    <path d="M0 50H1280" stroke="#3a666a"/>
+    <rect x="32" y="12" width="33" height="26" rx="5" fill="#5ae6c1"/>
+    <use href="#shell" transform="translate(48 25) scale(.135)" stroke="#09262b" stroke-width="19"/>
+    <text class="ui" x="80" y="32">Windows PowerShell</text>
+    <text x="293" y="32" style="font-size:17px;fill:#9bbdbf">/  Royal-Regent-Nexus</text>
+    <text class="ui" x="1102" y="32" text-anchor="end" style="fill:#b1dad3">本地启动示例</text>
+    <path d="M1143 25h14m34-6h12v12h-12zM1237 19l12 12m0-12-12 12" fill="none" stroke="#adcdce" stroke-width="1.5"/>
+    <text x="34" y="87"><tspan class="prompt">PS&gt;</tspan> npm run dev:local</text>
+    <g class="line s1"><use href="#ok" x="49" y="116"/><text x="83" y="124">Vue 主站<tspan class="addr" x="411">127.0.0.1:5173</tspan></text></g>
+    <g class="line s2"><use href="#ok" x="49" y="148"/><text x="83" y="156">FastAPI<tspan class="addr" x="411">127.0.0.1:8000/health</tspan></text></g>
+    <g class="line s3"><use href="#ok" x="49" y="180"/><text x="83" y="188">document-tools-worker<tspan class="ok" x="411">READY</tspan></text></g>
+    <text class="line s4" x="34" y="227"><tspan class="prompt">PS&gt;</tspan> npm run dev:status</text>
+    <g class="line s5">
+      <text x="48" y="260" style="font-size:21px" xml:space="preserve">API: <tspan class="ok">True</tspan>    Frontend: <tspan class="ok">True</tspan>    Document worker: <tspan class="ok">True</tspan> <tspan class="cursor" fill="#9ef5dc">▌</tspan></text>
+    </g>
+  </g>
+  <rect x="1" y="1" width="1278" height="286" rx="18" fill="none" stroke="#316966" stroke-width="2"/>
+</svg>

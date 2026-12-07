@@ -1,0 +1,16 @@
+<svg id="still" xmlns="http://www.w3.org/2000/svg" width="1280" height="18" viewBox="0 0 1280 18" role="img" aria-labelledby="title desc">
+  <title id="title">章节分隔</title>
+  <desc id="desc">青绿色细线上的光点缓慢往返。</desc>
+  <style>
+    .beam{animation:travel 6s ease-in-out infinite alternate}
+    @keyframes travel{from{transform:translateX(-512px)}to{transform:translateX(512px)}}
+    svg:target *{animation:none!important}svg:target .motion{display:none}
+    @media (prefers-reduced-motion:reduce){*{animation:none!important}.motion{display:none}}
+  </style>
+  <defs>
+    <linearGradient id="line" gradientUnits="userSpaceOnUse" x2="1280"><stop stop-color="#178f7b" stop-opacity="0"/><stop offset=".17" stop-color="#248a80"/><stop offset=".45" stop-color="#16b697"/><stop offset=".5" stop-color="#44d3ac"/><stop offset=".55" stop-color="#16b697"/><stop offset=".83" stop-color="#248a80"/><stop offset="1" stop-color="#178f7b" stop-opacity="0"/></linearGradient>
+    <radialGradient id="light"><stop stop-color="#5ae6c1" stop-opacity=".85"/><stop offset="1" stop-color="#17b795" stop-opacity="0"/></radialGradient>
+  </defs>
+  <path d="M0 9.5H1280" stroke="url(#line)" vector-effect="non-scaling-stroke" shape-rendering="crispEdges"/>
+  <g class="beam"><ellipse cx="640" cy="9.5" rx="62" ry="8" fill="url(#light)"/><circle cx="640" cy="9.5" r="3.8" fill="#9ef5dc" stroke="#16836d" stroke-width="1.4"/></g>
+</svg>
