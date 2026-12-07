@@ -2,6 +2,7 @@ from __future__ import annotations
 from app.services import carton_master as master_data
 from app.services.carton_purchase_batches import new_purchase_batch, purchase_batch_out
 from app.services.carton_replenishment import fulfilled_by_line, replenished_by_line, protected_by_line
+from app.services.carton_schedule_inspection import PLACED_DATE_EXCEPTION_TITLE
 
 import hashlib
 import json
@@ -1541,7 +1542,7 @@ def _order_line_signature(line: CartonOrderLine | object) -> tuple[str, ...]:
 
 
 def set_order_rush(
-    db: Session, order_no: str, payload: CartonOrderRushRequest, user: AuthContext,
+    db: Session, order_no: str, payload: CartonOrderRushRequest, user: AuthContext, *, commit: bool = True,
 ) -> CartonOrder:
     factory_id = require_carton_factory(payload.factory_id)
 
@@ -1575,7 +1576,7 @@ def set_order_rush(
     _audit(db, user, factory_id, "ORDER_RUSH_MARKED" if payload.rush else "ORDER_RUSH_CLEARED",
            "carton_order", order.id, {"order_no": order.order_no, "before": before,
            "rush": order.rush, "rush_reason": order.rush_reason, "rush_at": order.rush_at})
-    db.commit()
+    db.commit() if commit else db.flush()
     db.refresh(order)
     return order
 
@@ -4859,7 +4860,7 @@ def _create_import_exceptions(
                     elif "数量" in decision["changes"]:
                         category, severity, title = "QUANTITY_MISMATCH", "MEDIUM", "下单后业务排期改量"
                     else:
-                        category, severity, title = "SCHEDULE_DATE_MISMATCH", "MEDIUM", "下单后业务排期交期或装箱变更"
+                        category, severity, title = "SCHEDULE_DATE_MISMATCH", "MEDIUM", PLACED_DATE_EXCEPTION_TITLE
                 elif change == "CANCELLED_AFTER_ORDER":
                     category, severity, title = "SCHEDULE_CANCELLED_AFTER_ORDER", "HIGH", "已下单业务订单转入取消单区"
                 elif change == "CANCELLED":
@@ -5495,14 +5496,26 @@ def set_schedule_order_mark(
     return result["items"][0]
 
 
+def schedule_source_customer(db, factory, row):
+    code = str(row.get("schedule_customer_code") or "")
+    if code:
+        return code
+    name = " ".join(str(row.get("source_customer_name") or row.get("customer_name") or "").split()).casefold()
+    matches = [customer for customer in list_customers(db, factory)
+               if " ".join(customer.customer_name.split()).casefold() == name]
+    return matches[0].customer_code if len(matches) == 1 else ""
+
+
 def set_schedule_order_marks(
     db: Session, factory_id: str, batch_id: str, sources: list[tuple[str, int]],
-    marked: bool, user: AuthContext, *, reason: str = "",
+    marked: bool, user: AuthContext, *, reason: str = "", bulk_registration: bool = False,
 ) -> dict[str, object]:
     """Validate the entire selection before recording one atomic manual decision."""
     factory_id = require_carton_factory(factory_id)
     if not sources or len(sources) > 100 or len(set(sources)) != len(sources):
         raise HTTPException(422, "每次请选择 1 至 100 条不同的业务排期记录")
+    if factory_id == "huakang-a" and not marked and len(sources) > 1:
+        raise HTTPException(422, "请逐条撤销人工已下单标记")
     _lock_receipt_factory(db, factory_id)
     batch = db.get(CartonImportBatch, batch_id)
     if batch is None or batch.factory_id != factory_id or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
@@ -5510,6 +5523,7 @@ def set_schedule_order_marks(
     summary = import_batch_out(batch).parse_summary
     rows = [row for row in summary.get("rows", []) if isinstance(row, dict)]
     marks = schedule_order_marks(db, factory_id)
+    huakang_positive = factory_id == "huakang-a" and marked
     latest_by_customer = _previous_schedule_by_customer(db, factory_id, {customer_key(row) for row in rows}) if marked else {}
     selected: list[tuple[str, dict[str, object], str]] = []
     for source_sheet, source_row in sources:
@@ -5524,12 +5538,9 @@ def set_schedule_order_marks(
             raise HTTPException(409, "本批次业务订单身份不唯一，请先人工核对，所选记录均未修改")
         if not isinstance(row.get("quantity"), (int, float)) or row["quantity"] <= 0:
             raise HTTPException(422, "来源排期数量无效，所选记录均未修改")
-        code = str(row.get("schedule_customer_code") or "")
-        if not code:
-            name = " ".join(str(row.get("source_customer_name") or row.get("customer_name") or "").split()).casefold()
-            customers = [item for item in list_customers(db, factory_id)
-                         if " ".join(item.customer_name.split()).casefold() == name]
-            code = customers[0].customer_code if len(customers) == 1 else ""
+        code = schedule_source_customer(db, factory_id, row)
+        if huakang_positive and not code:
+            raise HTTPException(409, "排期来源缺少可核实的客户，请先核实原表")
         ensure_customer_operation(db, user, factory_id, code)
         if marked:
             from app.services.carton_schedule_coverage import guard_source
@@ -5540,9 +5551,24 @@ def set_schedule_order_marks(
                     or not row.get("schedule_identity_duplicate") and (len(latest) != 1 or demand_snapshot(latest[0]) != demand_snapshot(row))):
                 raise HTTPException(409, "最新排期的状态或需求已变化，请在最新排期中核对后标记")
         selected.append((key, row, code))
-    conflict = _schedule_mark_order_conflict(db, factory_id, selected)
-    if conflict is not None:
-        raise HTTPException(409, f"排期 {conflict.get('contract_no')} {conflict.get('item_no')} 已关联正式订单，请查看原订单。本次标记未保存。")
+    if huakang_positive:
+        from app.services.carton_schedule_read import schedule_read
+        with schedule_read(db, factory_id) as read:
+            decisions = read.decisions
+            for key, row, code in selected:
+                mark = mark_for_row(row, marks)
+                if mark.get("review_required") or bulk_registration and mark.get("marked"):
+                    raise HTTPException(409, "排期已有下单标记或下单依据待核实，请重新选择")
+                if key not in decisions.rows or decisions.latest(key)["batch_id"] != batch_id:
+                    raise HTTPException(409, "排期批次已更新，请刷新后重新选择")
+                if not decisions.bulk_source_allowed(key):
+                    raise HTTPException(409, "来源或候选订单待核实，请先核对原单，再办理下单标记")
+                if read.links.get(key) or decisions.matches.get(key) or _legacy_schedule_orders(db, factory_id, row, code):
+                    raise HTTPException(409, "已有正式采购单或候选订单，请先核实原单")
+    else:
+        conflict = _schedule_mark_order_conflict(db, factory_id, selected)
+        if conflict is not None:
+            raise HTTPException(409, f"排期 {conflict.get('contract_no')} {conflict.get('item_no')} 已关联正式订单，请查看原订单。本次标记未保存。")
     operation_id = f"SM-{uuid4().hex}"
     changed_count = 0
     for key, row, _ in selected:
@@ -5893,6 +5919,11 @@ def list_exceptions(
     offset: int = 0,
 ) -> tuple[int, list[CartonException]]:
     query = select(CartonException).where(CartonException.factory_id == factory_id, _visible_exception())
+    if factory_id == "huakang-a" and status_filter in {"", "OPEN", "IN_PROGRESS"}:
+        from app.services.carton_schedule_inspection import quiet_exception_ids
+        quiet = quiet_exception_ids(db, factory_id)
+        if quiet:
+            query = query.where(CartonException.id.not_in(quiet))
     if status_filter:
         query = query.where(CartonException.status == status_filter)
     if search:
@@ -5928,6 +5959,11 @@ def update_exception(
     exception = db.get(CartonException, exception_id)
     if exception is None or exception.factory_id != factory_id:
         raise HTTPException(status_code=404, detail="异常记录不存在")
+    if (factory_id == "huakang-a" and exception.source_type == "WEEKLY_SCHEDULE"
+            and exception.category == "SCHEDULE_DATE_MISMATCH"):
+        from app.services.carton_schedule_inspection import quiet_exception_ids
+        if quiet_exception_ids(db, factory_id, exception):
+            raise HTTPException(409, "此排期差异已归入历史，请刷新后查看")
     if exception.category == "STOCKTAKE_REVIEW":
         from app.services.carton_stocktake_policy import require
         require(user, "carton_procurement:order_adjust", factory_id)
@@ -5961,7 +5997,9 @@ def update_exception(
             source = SourceIndex(import_batch_out(batch).parse_summary.get("rows", [])).find(
                 CartonExceptionOut.model_validate(exception).model_dump())
             if source:
-                record_review(db, user, factory_id, batch.id, source.get("source_sheet"), source.get("source_row"), strict=False)
+                derived_date = exception.category == "SCHEDULE_DATE_MISMATCH" and exception.title == PLACED_DATE_EXCEPTION_TITLE
+                record_review(db, user, factory_id, batch.id, source.get("source_sheet"), source.get("source_row"),
+                              strict=False, from_date_exception=derived_date)
         exception.resolved_by = user.id
         exception.resolved_by_name = user.display_name
         exception.resolved_at = timestamp
@@ -6595,6 +6633,9 @@ def dashboard(db: Session, factory_id: str) -> CartonDashboardOut:
             _visible_exception(),
         )
     ) or 0
+    if open_exception_count and factory_id == "huakang-a":
+        from app.services.carton_schedule_inspection import quiet_exception_ids
+        open_exception_count -= len(quiet_exception_ids(db, factory_id))
     return CartonDashboardOut(
         factory_id=factory_id,
         open_order_count=int(open_order_count),
