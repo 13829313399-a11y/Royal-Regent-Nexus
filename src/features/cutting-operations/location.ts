@@ -36,8 +36,15 @@ function inventoryKeyword(value: unknown) {
 export function readScheduleBucket(query?: LocationQuery) {
   const bucket=query?.schedule_bucket
   if(query?.factory===CUTTING_FACTORY&&typeof bucket==='string'&&Object.hasOwn(scheduleBuckets,bucket)){
-    return {bucket:bucket as ScheduleBucket,q:inventoryKeyword(query.schedule_q)}
+    return {bucket:bucket as ScheduleBucket,q:readScheduleKeyword(query)}
   }
+}
+export function readScheduleKeyword(query?: LocationQuery) {
+  return query?.factory===CUTTING_FACTORY ? inventoryKeyword(query.schedule_q) : ''
+}
+export function scheduleWorkbenchQuery(query:LocationQuery) {
+  const scope=readScheduleBucket(query)
+  if(scope)return {day:cuttingQueryDay(query.day),schedule_q:scope.q||undefined}
 }
 export function readStockFilters(query?: LocationQuery): StockFilters {
   if (query?.factory !== CUTTING_FACTORY) return { q: '', page: 1 }

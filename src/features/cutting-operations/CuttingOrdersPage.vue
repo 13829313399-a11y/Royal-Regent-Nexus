@@ -34,6 +34,7 @@ import CuttingPurchaseReplyEvidence from './CuttingPurchaseReplyEvidence.vue'
 import CuttingPurchaseSourcePicker from './CuttingPurchaseSourcePicker.vue'
 import CuttingPurchaseProgress from './CuttingPurchaseProgress.vue'
 import CuttingPurchaseSourceReference from './CuttingPurchaseSourceReference.vue'
+import { takeScheduleHeadingFocus, type trackReadFocus } from './readFocus'
 
 const props=defineProps<{ workspace: CuttingWorkspace }>()
 const route=inject(routeLocationKey,undefined)
@@ -92,6 +93,8 @@ const scheduleScope=computed(()=>props.workspace.path==='planning'?readScheduleB
 const scheduleBucket=computed(()=>scheduleScope.value?.bucket)
 const scopeTitle=computed(()=>scheduleBucket.value?(`${scheduleBuckets[scheduleBucket.value]}${scheduleBucket.value==='all'?'':'订单'}明细`):'')
 const ledgerTitle=computed(()=>props.workspace.path==='materials'?(materialsView.value==='eta'?'采购交期':'选择领用订单'):scopeTitle.value||'订单总台账')
+const ledgerPanel=ref<InstanceType<typeof SectionPanel>>()
+let ledgerFocus:ReturnType<typeof trackReadFocus>
 const withoutScheduleScope=computed(()=>({path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:cuttingQueryDay(route?.query.day)}}))
 watch([scheduleBucket,()=>scheduleScope.value?.q],([bucket,keyword],[previous])=>{
   if(!bucket&&!previous)return
@@ -178,11 +181,14 @@ const location = useCuttingLocation(discard, () => { void load(1, true, true) },
   props.workspace.path==='materials'?()=>JSON.stringify(route?readCuttingLocation(route.query):undefined):undefined)
 function beforeUnload(e: BeforeUnloadEvent) { if (dirty.value || pending.value || saving.value) { e.preventDefault(); e.returnValue = '' } }
 onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load(1, false, true) })
-onBeforeUnmount(() => { alive = false; generation++; searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
+onBeforeUnmount(() => { alive = false; generation++; ledgerFocus?.cancel(); searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
 watch(bomQuery, () => { searchGeneration++; bomRows.value = []; versions.value = []; versionId.value = '' }, { flush: 'sync' })
 
 async function load(nextPage = page.value, navigation = false, followLocation = false, apply = false) {
   if (!navigation && !discard()) return
+  ledgerFocus?.cancel()
+  const focus=ledgerFocus=followLocation&&scheduleBucket.value&&router&&route?takeScheduleHeadingFocus(router,route.fullPath):undefined
+  let loadedScope=false
   if(apply){appliedQuery.value=query.value;appliedStatus.value=statusFilter.value;appliedPlanStatus.value=planStatusFilter.value;nextPage=1}
   const request = ++generation
   manualLocation.value=undefined
@@ -208,8 +214,15 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
       : await ordersApi.list(...filters)
     if (!alive || request !== generation) return
     rows.value = result.data; total.value = result.total; page.value = nextPage
+    loadedScope=Boolean(scheduleBucket.value)
   } catch (e) { if (alive && request === generation) { error.value = errorMessage(e); readFailureStatus.value=(e as {response?:{status?:number}}).response?.status; access.value = null } }
-  finally { if (alive && request === generation) loading.value = false }
+  finally {
+    if (alive && request === generation) loading.value = false
+    if(focus){
+      if(loadedScope)await nextTick()
+      if(focus.finish()&&loadedScope&&alive&&request===generation)ledgerPanel.value?.focusTitle()
+    }
+  }
 }
 function openStockIssue(lineId:string,issueId:string,material:string,filters:ReturnType<typeof readOrderStockFilters>){
   if(!router){void openMaterial(lineId,issueId);return}
@@ -484,7 +497,7 @@ function status(row: CuttingOrder) {
         </dl>
       </SectionPanel>
       <CuttingScheduleImport v-if="workspace.path==='planning'&&!scheduleBucket&&can('order_receive')" ref="scheduleImporter" @imported="load(1,false,false)" />
-      <SectionPanel class="order-ledger min-w-0" :title="ledgerTitle">
+      <SectionPanel ref="ledgerPanel" class="order-ledger min-w-0" :title="ledgerTitle">
         <div class="order-ledger-grid">
           <div class="cutting-table-scroll" role="region" :aria-label="`${scopeTitle||'订单总台账'}，可横向滚动`" tabindex="0">
             <table class="order-ledger-table" :aria-busy="loading">

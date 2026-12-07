@@ -38,7 +38,7 @@ P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang
 
 [huakang-c-cutting-module-plan.md](../business/huakang-c-cutting-module-plan.md) · [cutting_operations.py](../../backend/app/api/cutting_operations.py) · [test_cutting_materials.py](../../backend/tests/test_cutting_materials.py)
 
-生产工作台的总订单、已排期、未排期、部分排期可跳至相应明细。台账使用工作台上次成功查询的订单关键词，并与汇总共用现行有效下发、有效发布日计划及分页口径。部分排期属于已排期，未发布或计划失效的订单归入未排期。
+生产工作台的总订单、已排期、未排期、部分排期可跳至相应明细。工作台链接记录已查询的订单关键词和任务业务日，浏览器返回或从明细返回时恢复这两项。台账与汇总共用现行有效下发、有效发布日计划及分页口径。部分排期属于已排期，未发布或计划失效的订单归入未排期。键盘进入统计明细后聚焦该明细标题，读取时主动移焦则保留当前位置。窄屏独立操作日志在「更多筛选」收起业务期间及单据、操作人和原因条件，当前结果摘要继续显示已应用条件。
 
 旧版字段和例外可追溯至[裁床主档、报工与结算](../archive/memory/cutting.md)、[裁床 P5 切换、岗位与性能记录](../archive/memory/cutting-p5.md)。
 

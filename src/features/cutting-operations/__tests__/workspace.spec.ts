@@ -192,6 +192,25 @@ describe('cutting read-only workspaces',()=>{
       expect(wrapper.findAll('label').some(label=>label.attributes('for')===control.element.id)).toBe(true)
     }
   })
+  it('keeps the applied advanced conditions visible with narrow activity filters collapsed',async()=>{
+    vi.stubGlobal('matchMedia',()=>({matches:true,addEventListener:vi.fn(),removeEventListener:vi.fn()}))
+    try{
+      vi.mocked(workspaceApi.activity).mockResolvedValue({...empty,token:'basis'})
+      wrapper=mount(Activity,{global:{plugins:[router]}});await flushPromises()
+      const form=wrapper.get('form')
+      const toggle=button('更多筛选')
+      expect(toggle.attributes('aria-expanded')).toBe('false')
+      await toggle.trigger('click')
+      expect(toggle.attributes('aria-expanded')).toBe('true')
+      await form.get('input[name="month"]').setValue('2026-11')
+      await form.get('input[name="q"]').setValue('原料签收')
+      await form.trigger('submit');await flushPromises()
+      await toggle.trigger('click')
+      expect(toggle.attributes('aria-expanded')).toBe('false')
+      expect(wrapper.get('p.activity-summary').text()).toContain('业务期间 2026-11 · 单据／操作人／原因 原料签收')
+      expect(workspaceApi.activity).toHaveBeenLastCalledWith(expect.objectContaining({month:'2026-11',q:'原料签收'}))
+    }finally{vi.unstubAllGlobals()}
+  })
   it.each([false,true])('discards an in-flight task retry after the linked day changes (reporting=%s)',async reporting=>{
     let resolve!:(value:TaskView)=>void
     vi.mocked(workspaceApi.tasks).mockResolvedValueOnce(task).mockRejectedValueOnce(new Error('offline'))
