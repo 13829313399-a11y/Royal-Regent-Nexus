@@ -5,6 +5,8 @@ import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 export type FocusKind = 'task' | 'issue' | 'report' | 'usage' | 'warehouse' | 'cost_event'
 export type ReportingView = 'tasks' | 'records' | 'parts' | 'external' | 'handover'
 export type CostSubview = 'orders'|'issues'|'allocation'|'pending'|'history'
+export const scheduleBuckets = { all:'总订单', scheduled:'已排期', unscheduled:'未排期', partial:'部分排期' } as const
+export type ScheduleBucket = keyof typeof scheduleBuckets
 export interface CuttingLocation { lineId: string; month?: string; day?: string; taskDay?: string; kind?: FocusKind; id?: string; costView?: CostSubview; reportingView?: ReportingView }
 const kinds: FocusKind[] = ['task', 'issue', 'report', 'usage', 'warehouse', 'cost_event']
 const scalar = (value: unknown) => typeof value === 'string' && value.length <= 200 && !/[\x00-\x1f]/.test(value) ? value : ''
@@ -21,8 +23,8 @@ export function readInventoryOrderView(query?: LocationQuery) {
 export function cuttingInventoryDestination(view?: 'orders', day?: string, material?: string) {
   return { path: `${CUTTING_BASE}/materials`, query: { factory: CUTTING_FACTORY, view, day, material } }
 }
-export type StockFilters = { q: string; page: number }
-export type OrderStockFilters = StockFilters & { day: string; execution: string }
+export type StockFilters = { q: string; page: number; positive_only?: true }
+export type OrderStockFilters = { q: string; page: number; day: string; execution: string }
 function inventoryPage(value: unknown) {
   const page = Number(scalar(value))
   return Number.isInteger(page) && page > 0 && page <= 2147483647 ? page : 1
@@ -31,9 +33,16 @@ function inventoryKeyword(value: unknown) {
   const keyword = scalar(value)
   return keyword.length <= 80 ? keyword : ''
 }
+export function readScheduleBucket(query?: LocationQuery) {
+  const bucket=query?.schedule_bucket
+  if(query?.factory===CUTTING_FACTORY&&typeof bucket==='string'&&Object.hasOwn(scheduleBuckets,bucket)){
+    return {bucket:bucket as ScheduleBucket,q:inventoryKeyword(query.schedule_q)}
+  }
+}
 export function readStockFilters(query?: LocationQuery): StockFilters {
   if (query?.factory !== CUTTING_FACTORY) return { q: '', page: 1 }
-  return { q: inventoryKeyword(query.stock_q), page: inventoryPage(query.stock_page) }
+  return { q: inventoryKeyword(query.stock_q), page: inventoryPage(query.stock_page),
+    ...(query.stock_positive==='1'?{positive_only:true as const}:{}) }
 }
 export function readOrderStockFilters(query: LocationQuery | undefined, day: string): OrderStockFilters {
   const execution = query?.order_execution
@@ -43,6 +52,7 @@ export function readOrderStockFilters(query: LocationQuery | undefined, day: str
 export function stockInventoryLocation(home: StockFilters, material?: string, orders?: OrderStockFilters) {
   const to = cuttingInventoryDestination(orders ? 'orders' : undefined, orders?.day, material)
   return { ...to, query: { ...to.query, stock_q: home.q || undefined, stock_page: home.page > 1 ? String(home.page) : undefined,
+    stock_positive: home.positive_only ? '1' : undefined,
     order_q: orders?.q || undefined, order_execution: orders?.execution || undefined,
     order_page: orders && orders.page > 1 ? String(orders.page) : undefined } }
 }
@@ -78,7 +88,7 @@ export function reportingTaskFilters(query: LocationQuery, defaultDay: string): 
     day: cuttingQueryDay(query.task_query_day) ?? cuttingQueryDay(query.task_day) ?? cuttingQueryDay(query.day) ?? defaultDay,
     q: keyword.length <= 80 ? keyword : '',
     execution: execution === 'internal' || execution === 'outsourced' ? execution : '',
-    scope: scope === 'reported' || scope === 'unreported' || scope === 'history' || scope === 'abnormal' ? scope : 'daily',
+    scope: scope === 'reported' || scope === 'unreported' || scope === 'acceptance' || scope === 'history' || scope === 'abnormal' ? scope : 'daily',
   }
 }
 export function sameTaskFilters(left: TaskFilters, right: TaskFilters) {

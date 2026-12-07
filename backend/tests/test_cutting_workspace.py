@@ -40,6 +40,32 @@ def test_planning_counts_current_publication_not_new_draft(planned):
         assert summary['stats']['total'] == summary['stats']['scheduled']+summary['stats']['unscheduled']
 
 
+def test_order_ledger_drills_into_the_same_effective_plan_totals(planned):
+    p, _ = planned
+    ref = resource(p)
+
+    def ledger(bucket, **filters):
+        response = p.get(BASE+'/orders', params={'factory_id':'huakang-c', 'schedule_bucket':bucket, **filters})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def assert_buckets():
+        stats = get(p, 'planning')['stats']
+        for bucket, metric in (('all', 'total'), ('scheduled', 'scheduled'), ('unscheduled', 'unscheduled'), ('partial', 'partial')):
+            result = ledger(bucket)
+            assert result['total'] == len(result['data']) == stats[metric]
+        return stats
+
+    assert save(p, [task(ref, days=[dict(day='2026-10-15', sets=30)])]).status_code == 200
+    assert assert_buckets()['unscheduled'] == 1
+    assert publish(p).status_code == 200
+    assert assert_buckets()['partial'] == 1
+    assert save(p, [task(ref, days=[])], reason='调整已发布排期').status_code == 200
+    assert assert_buckets()['partial'] == 1
+    assert ledger('partial', page=2)['data'] == []
+    assert ledger('partial', q='no-such-order')['total'] == 0
+
+
 def test_grouped_status_filters_match_ledger_and_metrics(flow):
     def check(group, state):
         for status in (group, state):
@@ -142,6 +168,12 @@ def test_stock_projects_both_locations_separately_before_pagination():
     assert len({row['key'] for row in result['data']}) == 3
     assert stock_inventory(identities, snapshot, '2026-10-10', 'fab-01', 2)['data'] == []
     assert stock_inventory(identities, snapshot, '2026-10-09', '', 1)['total'] == 0
+    entries['return-four'] = dict(kind='RETURN', id='return-four', business_date='2026-10-10', sequence=3,
+                                  data=dict(original_id='issue-four', quantity='4'))
+    positive = stock_inventory(identities, snapshot, '2026-10-10', 'fab-01', 1, positive_only=True)
+    assert positive['total'] == 2
+    assert {(row['unit'], row['spec']) for row in positive['data']} == {('米', 'A'), ('公斤', 'A')}
+    del entries['return-four']
 
     for index in range(21):
         line = f'pending-{index:02}'
@@ -294,6 +326,9 @@ def test_board_zero_report_draft_external_claim_and_outstanding(production):
     abnormal=get(p,'tasks',day=day,scope='abnormal')
     external=next(r for r in abnormal['data'] if r['task_id']=='external')
     assert '外发收回待验收' in external['reasons']
+    acceptance = get(p, 'tasks', day=day, scope='acceptance')
+    assert acceptance['stats']['waiting_acceptance'] == acceptance['total'] == 1
+    assert acceptance['data'][0]['task_id'] == external['task_id']
     assert len({(r['line_id'],r['task_id']) for r in abnormal['data']})==abnormal['total']
     assert get(p,'tasks',day=day,page=2)['stats']==get(p,'tasks',day=day)['stats']
 
