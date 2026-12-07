@@ -225,7 +225,8 @@
     }
     function controls(){
       if(!editable)return;
-      const interactive=ready&&!afterSave;
+      toolbar.hidden=Boolean(photo?.annotationLocked);
+      const interactive=ready&&!afterSave&&!photo?.annotationLocked;
       viewport.classList.toggle('is-marking',mode!=='browse'&&interactive);
       for(const button of toolbar.querySelectorAll('[data-mark-tool]')){
         button.setAttribute('aria-pressed',String(mode===button.dataset.markTool));
@@ -248,6 +249,7 @@
     }
     return {
       layer,
+      get browsing(){return mode==='browse'&&!text?.active&&!text?.composing;},
       get pending(){return saving||Boolean(drawing)||text?.active||text?.composing||Boolean(pendingWrite)||isDirty();},
       get drawing(){return Boolean(drawing)||text?.active;},
       leave(action){
@@ -273,7 +275,7 @@
       fail(){ready=false;layer.style.visibility='hidden';cancel();controls();},
       cancel,
       start(event){
-        if(afterSave)return false;
+        if(afterSave||photo?.annotationLocked)return false;
         if(text?.start(event))return true;
         if(!ready||!editable||mode==='browse'||event.target!==img||event.button!==0)return false;
         if(!drawing&&marks.length<40){
@@ -472,6 +474,10 @@
       if(next<0||next>=photos.length)return;
       leavePhoto(()=>{index=next;show();});
     }
+    if(photos.length>1)root.bindPhotoSwipe?.(viewport,change=>{
+      const next=(index+change+photos.length)%photos.length;
+      stepPhoto(next-index);
+    },()=>scale===1&&(!markup||markup.browsing)&&!nativeGesture);
     if(overlay){
       el.addEventListener('click',event=>{
         if(event.target===el||(pressedOnBackground&&event.target!==img&&viewport.contains(event.target)))closePhoto();
@@ -683,7 +689,7 @@
     const productLeft = ['PO#','客户','产品名称','货号'];
     const productRight = ['客PO#','合同号','数量'];
     const inspectionLeft = ['实际验货日期','最终采用日期','最终日期来源'];
-    const inspectionRight = ['检验人员','验货工厂'];
+    const inspectionRight = ['检验人员'];
     const noteLabels = ['验货问题','分析原因','改善措施','QC备注'];
     const present = (fields, labels) => labels.filter(label => hasBusinessValue(fields.get(label)));
     const displayFields = (fields, labels) => labels.map(label => [label,display(fields.get(label))]);

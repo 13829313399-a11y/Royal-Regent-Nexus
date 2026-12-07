@@ -70,7 +70,7 @@
       {
         "path": "backend/app/services/iam_workspace.py",
         "symbol": "def tasks",
-        "sha256": "b40737f4fc853bada8a2a544c9e58dc1695752c32b58c0020d7754fd2f5f567d"
+        "sha256": "3d3350cd6ae2aee16bda13e95704bbdf647e1ecf2e600c97b6b4b130f8734ff1"
       },
       {
         "path": "src/features/identity-management/PositionWorkbench.vue",

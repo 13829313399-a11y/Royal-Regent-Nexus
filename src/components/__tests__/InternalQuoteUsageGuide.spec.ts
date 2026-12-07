@@ -1,9 +1,13 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { internalQuoteRecentChanges } from '@/features/internal-quote/usageGuide'
 import Guide from '../InternalQuoteUsageGuide.vue'
 
-function mountGuide() {
+const recentChangesRegion = '[aria-labelledby="internal-quote-recent-title"]'
+
+function mountGuide(attachTo?: HTMLElement) {
   return mount(Guide, {
+    attachTo,
     props: { factoryName: '华兴' },
     global: { stubs: {
       DialogPortal: { template: '<slot />' }, DialogOverlay: true,
@@ -15,6 +19,36 @@ function mountGuide() {
 afterEach(() => vi.restoreAllMocks())
 
 describe('internal quote usage guide', () => {
+  it('shows the five most recent changes in date order with a matching chapter for each', () => {
+    const wrapper = mountGuide()
+    const links = wrapper.get(recentChangesRegion).findAll('button')
+    expect(links).toHaveLength(5)
+    const dates = links.map(link => link.get('time').attributes('datetime')!)
+    expect(dates).toEqual([...dates].sort().reverse())
+    for (const link of links) {
+      expect(link.get('time').text()).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+      const chapter = wrapper.get('#' + link.attributes('aria-controls'))
+      expect(chapter.get('ol').findAll('li').length).toBeGreaterThan(0)
+    }
+    wrapper.unmount()
+  })
+
+  it('keeps the matching chapter reachable when searching for a change and moves focus there', async () => {
+    const wrapper = mountGuide(document.body)
+    const change = internalQuoteRecentChanges[0]!
+    await wrapper.get('input[type="search"]').setValue(change.text)
+    const links = wrapper.get(recentChangesRegion).findAll('button')
+    expect(links).toHaveLength(1)
+    const link = links[0]!
+    expect(link.text()).toContain(change.text)
+    const chapter = wrapper.get('#internal-quote-guide-' + change.sectionId)
+    await link.trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(chapter.element)
+    expect(wrapper.get('nav [aria-current="location"]').text()).toContain(chapter.get('h2').text())
+    wrapper.unmount()
+  })
+
   it('finds the relevant workflow without hiding the historical workflow distinction', async () => {
     const wrapper = mountGuide()
     expect(wrapper.text()).toContain('新报价直接输出')
@@ -35,6 +69,7 @@ describe('internal quote usage guide', () => {
     await wrapper.findAll('button').find(button => button.text() === '打印 / 保存 PDF')!.trigger('click')
     await flushPromises()
     expect(wrapper.findAll('.internal-quote-guide-chapter')).toHaveLength(11)
+    expect(wrapper.get(recentChangesRegion).findAll('time')).toHaveLength(5)
     expect(wrapper.get<HTMLInputElement>('input[type="search"]').element.value).toBe('')
     expect(print).toHaveBeenCalledOnce()
     wrapper.unmount()

@@ -82,11 +82,12 @@ def scheduling(db, q='', status='', bucket='', page=1, plan_status=''):
         published = data.get('planning', {}).get('published') or {}
         quantity = sum(d['sets'] for t in published.get('tasks', []) for d in t['days'])
         scheduled = bool(quantity and not summary['published_stale'])
+        partial = scheduled and quantity < (data.get('target_sets') or 0)
         stats['total'] += 1
         stats['scheduled' if scheduled else 'unscheduled'] += 1
-        stats['partial'] += int(scheduled and quantity < (data.get('target_sets') or 0))
+        stats['partial'] += int(partial)
         stats['review'] += int(summary['published_stale'])
-        if bucket and bucket != ('scheduled' if scheduled else 'unscheduled'):
+        if bucket and not {'all': True, 'scheduled': scheduled, 'unscheduled': not scheduled, 'partial': partial}.get(bucket):
             continue
         if (page-1)*50 <= len(rows) < page*50:
             current = None if revision is None else dict(version=revision.version, data=data,
@@ -176,9 +177,11 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
         unreported=sum(not r['reported'] for r in daily), planned=sum(r['planned'] for r in daily),
         completed=sum(r['day_completed'] for r in all_rows), handed=sum(r['day_handed'] for r in all_rows),
         abnormal=sum(bool(r['reasons']) for r in all_rows), order_changes=order_changes,
+        waiting_acceptance=sum('外发收回待验收' in r['reasons'] for r in all_rows),
         unplanned_facts=sum(r['has_fact'] and not r['planned'] for r in all_rows))
     rows = [r for r in all_rows if
         (scope == 'daily' and r['planned']) or
+        (scope == 'acceptance' and '外发收回待验收' in r['reasons']) or
         (scope == 'abnormal' and r['reasons']) or
         (scope == 'unreported' and r['planned'] and not r['reported']) or
         (scope == 'reported' and r['planned'] and r['reported']) or
@@ -255,15 +258,16 @@ def capture_materials(db, q='', *, costs=False):
         production = (ready, docs, {key: SimpleNamespace(data=row.data) for key, row in versions.items()})
     db.rollback()
     entries = {}
+    sources = usage.wh.SourceIndex()
     for document in documents:
-        usage.wh.apply_entry(stock, entries, document, 'fabric')
+        usage.wh.apply_entry(stock, entries, document, 'fabric', sources)
     snapshot = material_index(entries, history)
     if production is not None:
         snapshot['production'] = production
     return identities, snapshot
 
 
-def inventory(db, q='', execution='', page=1, view='issues', *, day=None, material=None, line_id=None):
+def inventory(db, q='', execution='', page=1, view='issues', *, day=None, material=None, line_id=None, positive_only=False):
     if line_id is not None:
         c.require(view == 'orders' and material is not None, '请指定订单明细对应的物料', 422)
     if view == 'order-balances':
@@ -274,7 +278,7 @@ def inventory(db, q='', execution='', page=1, view='issues', *, day=None, materi
         c.require(day <= today, '业务日期不能晚于今天', 422)
         if view == 'stock':
             identities, snapshot = capture_materials(db)
-            return stock_inventory(identities, snapshot, day.isoformat(), q, page)
+            return stock_inventory(identities, snapshot, day.isoformat(), q, page, positive_only=positive_only)
         if view == 'order-balances' or line_id is not None:
             identities, snapshot = capture_materials(db)
             matches, selected = material_order_requests(identities, snapshot, day.isoformat(), material, q, execution, line_id)
@@ -349,7 +353,7 @@ def stock_material(request):
     return dict(key=key, code=data['item_code'], name=data['item_name'], spec=spec, color=color, unit=data['unit'])
 
 
-def stock_inventory(identities, snapshot, day, q, page):
+def stock_inventory(identities, snapshot, day, q, page, *, positive_only=False):
     entries, *_ = snapshot['projection']
     requests = dated_material_requests(identities, entries, day)
     issues, positions = dated_material_positions(identities, snapshot, requests, day)
@@ -373,7 +377,8 @@ def stock_inventory(identities, snapshot, day, q, page):
         rows = [dict(**group['material'], internal_quantity=usage.wh.text(group['internal']),
                      outsourced_quantity=usage.wh.text(group['outsourced']),
                      total_quantity=usage.wh.text(group['internal'] + group['outsourced']))
-                for key, group in grouped.items() if key in matching]
+                for key, group in grouped.items()
+                if key in matching and (not positive_only or group['internal'] + group['outsourced'] > 0)]
     rows.sort(key=lambda row: (row['code'], row['spec'], row['color'], row['unit'], row['key']))
     return paged(rows, page, day=day)
 

@@ -1,13 +1,18 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ShippingCodeMappingPanel from '../ShippingCodeMappingPanel.vue'
 
+const fetchMappingYearMock = vi.hoisted(() => vi.fn())
 const listGeneratedDocsMock = vi.hoisted(() => vi.fn())
 const getGeneratedDocMock = vi.hoisted(() => vi.fn())
+const previewGeneratedDocMock = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/shippingMail', () => ({
+  fetchMappingYear: fetchMappingYearMock,
+  listLoadingSheets: vi.fn().mockResolvedValue([]),
   listGeneratedDocs: listGeneratedDocsMock,
   getGeneratedDoc: getGeneratedDocMock,
+  previewGeneratedDoc: previewGeneratedDocMock,
 }))
 
 const SAMPLE_ROWS = [
@@ -43,18 +48,54 @@ describe('ShippingCodeMappingPanel columns', () => {
   beforeEach(() => {
     listGeneratedDocsMock.mockReset()
     getGeneratedDocMock.mockReset()
+    previewGeneratedDocMock.mockReset()
     listGeneratedDocsMock.mockResolvedValue([])
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => SAMPLE_ROWS,
-      }),
-    )
+    fetchMappingYearMock.mockReset().mockResolvedValue(SAMPLE_ROWS)
   })
 
-  afterEach(() => {
-    vi.unstubAllGlobals()
+  it('shows the selected registration as a table without guessing a source workbook', async () => {
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' }, global: { stubs: { teleport: true } } })
+    try {
+      await flushPromises()
+      const headers = wrapper.findAll('thead th').map(th => th.text())
+      expect(headers.slice(headers.indexOf('港口'), headers.indexOf('状态') + 1)).toEqual(['港口', '表格', '状态'])
+      await wrapper.get('button[aria-label="查看 1019461 的表格"]').trigger('click')
+      const dialog = wrapper.get('[role="dialog"]')
+      expect(dialog.get('table').text()).toContain('RL-447283-116-1')
+      expect(dialog.text()).toContain('1.700')
+      expect(dialog.text()).toContain('GESU6635235')
+      expect(previewGeneratedDocMock).not.toHaveBeenCalled()
+      await dialog.get('button[aria-label="关闭表格预览"]').trigger('click')
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('previews the source document from the selected factory and falls back to the same row on failure', async () => {
+    listGeneratedDocsMock.mockImplementation(async (_factory, module) => module === 'so'
+      ? [{ id: 'so-record', module: 'so_dk', created_at: '2026-12-06', filename: '出货单.xls' }]
+      : [])
+    getGeneratedDocMock.mockResolvedValue({ header: { contractNo: 'A-123' }, lines: [{ filingCode: '0012', name: '测试货物' }] })
+    previewGeneratedDocMock.mockResolvedValueOnce({ filename: '出货单.xls', sheets: [{ name: 'SO', rows: [['来源单元格']] }] })
+    previewGeneratedDocMock.mockRejectedValueOnce(new Error('读取失败'))
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' }, global: { stubs: { teleport: true } } })
+    try {
+      await flushPromises()
+      const view = wrapper.get('button[aria-label="查看 0012 的表格"]')
+      await view.trigger('click')
+      await flushPromises()
+      expect(previewGeneratedDocMock).toHaveBeenCalledWith('huadeng', 'so-record')
+      expect(wrapper.get('[role="dialog"] table').text()).toContain('来源单元格')
+      await wrapper.get('[role="dialog"] button').trigger('keydown', { key: 'Escape' })
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      await view.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[role="dialog"] [role="status"]').text()).toContain('无法读取来源表格')
+      expect(wrapper.get('[role="dialog"] table').text()).toContain('A-123')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('removes 备注（柜单） and shows 运输公司, 车牌号, 车次, 柜型, 柜号, 封条号 after 客户', async () => {
@@ -87,8 +128,29 @@ describe('ShippingCodeMappingPanel columns', () => {
     expect(rowText).toContain('GESU6635235')
     expect(rowText).toContain('M8021996')
 
-    await wrapper.get('input[aria-label="搜索合同号或货号"]').setValue('GESU6635235')
+    await wrapper.get('input[aria-label="搜索合同号或备案货号"]').setValue('GESU6635235')
     await wrapper.findAll('button').find((b) => b.text().trim() === '搜索')!.trigger('click')
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('keeps the new record editable when browser storage is full', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => null,
+      setItem: () => { throw new DOMException('storage full', 'QuotaExceededError') },
+    })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '新增')!.trigger('click')
+      await wrapper.get('[aria-label="新增货号映射"] input').setValue('UNSAVED')
+      await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      expect(wrapper.get('[aria-label="新增货号映射"] input').element).toHaveProperty('value', 'UNSAVED')
+      expect(wrapper.get('tbody').text()).not.toContain('UNSAVED')
+      expect(wrapper.emitted('notify')?.at(-1)?.[0]).toContain('华兴的货号映射保存失败')
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 })

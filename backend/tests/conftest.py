@@ -12,6 +12,16 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 
+@pytest.fixture(scope="session", autouse=True)
+def shipping_export_folders(tmp_path_factory):
+    from app.services import shipping_exports
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(shipping_exports, "EXPORT_ROOT", tmp_path_factory.mktemp("shipping-exports"))
+        patch.setenv("SHIPPING_DESKTOP_DIR", str(tmp_path_factory.mktemp("shipping-desktop")))
+        yield
+
+
 @pytest.fixture(autouse=True)
 def preserve_application_module_identity():
     """Contain environment-driven app reloads within the test that requests them.

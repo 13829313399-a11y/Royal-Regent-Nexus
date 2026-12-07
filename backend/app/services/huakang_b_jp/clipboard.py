@@ -9,7 +9,7 @@ import re
 
 import openpyxl
 
-from .intake import COLUMNS, MAX_FILE, MAX_ROWS, archive
+from .intake import COLUMNS, MAX_FILE, MAX_ROWS, NUMBER_FORMATS, archive
 
 COLUMN_COUNT = 44
 
@@ -26,7 +26,7 @@ def _export_workbook(content):
             workbook.close()
 
 
-def _cell_text(cell, protect_formula=True):
+def _cell_text(cell, protect_formula=True, group_number=False, clear_pending=False):
     if cell.data_type in {'f', 'e'}:
         raise ValueError('已生成问单含公式或错误单元格，不能直接复制，请联系提供者核对。')
     value = cell.value
@@ -47,9 +47,13 @@ def _cell_text(cell, protect_formula=True):
             raise ValueError('已生成问单含无效数字，不能复制。') from exc
         if not number.is_finite():
             raise ValueError('已生成问单含无效数字，不能复制。')
-        return format(number, 'f')
+        return format(number, ',f' if group_number else 'f')
     if not isinstance(value, str):
         raise ValueError('已生成问单含不支持的单元格类型，不能复制。')
+    # Older exports contain this generated placeholder. Omit it only from the
+    # paste payload, leaving the saved workbook and its review status untouched.
+    if clear_pending and value == '待核对':
+        return ''
     # Numeric identifiers stay literal: Kintable otherwise stores the protective
     # apostrophe as business data. HTML clipboard cells carry text formatting.
     # Plain-text fallback still escapes formula-looking email content.
@@ -87,19 +91,24 @@ def export_clipboard(content: bytes) -> dict:
                     raise ValueError('已生成问单超出44列或250行复制范围。')
                 if (declared_rows is not None and index + 1 > declared_rows) or (declared_columns is not None and len(row) > declared_columns):
                     raise ValueError('已生成问单的工作表范围与实际单元格不一致，不能复制。')
-                values = [_cell_text(cell) for cell in row]
+                values = [_cell_text(cell, group_number=column in NUMBER_FORMATS, clear_pending=column == 39)
+                          for column, cell in enumerate(row, start=1)]
                 values.extend([''] * (COLUMN_COUNT - len(values)))
                 if not any(values):
                     raise ValueError('已生成问单含空白明细行，不能复制。')
                 writer.writerow(values)
                 html_cells = []
-                for cell in row:
-                    value = _cell_text(cell, protect_formula=False)
+                for column, cell in enumerate(row, start=1):
+                    value = _cell_text(cell, protect_formula=False, group_number=column in NUMBER_FORMATS,
+                                       clear_pending=column == 39)
                     # Formula-like text stays inert even in consumers that ignore
                     # Office text-format metadata; ordinary identifiers need no prefix.
                     if isinstance(cell.value, str) and cell.value.lstrip().startswith(('=', '+', '-', '@')):
                         value = "'" + value
                     style = ' style="mso-number-format:\\@;white-space:pre-wrap" x:str' if isinstance(cell.value, str) else ''
+                    if column in NUMBER_FORMATS and isinstance(cell.value, (int, float, Decimal)) and not isinstance(cell.value, bool):
+                        style = (' style="mso-number-format:&quot;' + NUMBER_FORMATS[column] + '&quot;"'
+                                 ' x:num="' + _cell_text(cell) + '"')
                     html_cells.append('<td' + style + '>' + escape(value).replace('\n', '<br>') + '</td>')
                 html_cells.extend(['<td></td>'] * (COLUMN_COUNT - len(row)))
                 html_rows.append('<tr>' + ''.join(html_cells) + '</tr>')

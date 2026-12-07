@@ -8,7 +8,9 @@ from test_shipping_mail_api import booking_email
 from test_identity_changes import client  # noqa: F401 - shared authenticated TestClient fixture
 
 
-def test_mail_account_configuration_test_and_sync(client, monkeypatch):  # noqa: F811
+def test_mail_account_can_sync_manually_with_auto_sync_disabled(client, monkeypatch):  # noqa: F811
+    from app.db import SessionLocal
+    from app.models.shipping_mail import ShippingMailSyncRun
     from app.services import shipping_mail_account_service as accounts
 
     monkeypatch.setattr(accounts, 'encrypt_password', lambda password: f'enc:{password}')
@@ -24,6 +26,7 @@ def test_mail_account_configuration_test_and_sync(client, monkeypatch):  # noqa:
     account = saved.json()['account']
     assert account['configured'] is True
     assert account['has_password'] is True
+    assert account['enabled'] is False
     assert 'password' not in account
 
     fetched = client.get('/api/shipping/mail/account', params={'factory_id': 'huaxing'})
@@ -34,18 +37,36 @@ def test_mail_account_configuration_test_and_sync(client, monkeypatch):  # noqa:
     assert tested.status_code == 200, tested.text
     assert tested.json()['ok'] is True
 
-    monkeypatch.setattr(accounts, 'fetch_recent', lambda *args, **kwargs: [
-        ('10', 'mail-10.eml', booking_email()),
-    ])
-    synced = client.post('/api/shipping/mail/account/sync', json={'factory_id': 'huaxing'})
+    def fetch_recent(*args, **kwargs):
+        with SessionLocal() as overlapping_db, pytest.raises(HTTPException) as overlapping:
+            accounts.sync_account(overlapping_db, 'huaxing')
+        assert overlapping.value.status_code == 409
+        assert '正在同步' in overlapping.value.detail
+        active = client.get('/api/shipping/mail/account/runs', params={'factory_id': 'huaxing'}).json()['runs']
+        assert [run['status'] for run in active] == ['running']
+        return [('10', 'mail-10.eml', booking_email())]
+
+    monkeypatch.setattr(accounts, 'fetch_recent', fetch_recent)
+    with SessionLocal() as db, pytest.raises(HTTPException) as disabled:
+        accounts.sync_account(db, 'huaxing', trigger='weekly')
+    assert disabled.value.status_code == 409
+
+    request_id = '0123456789abcdef0123456789abcdef'
+    payload = {'factory_id': 'huaxing', 'request_id': request_id}
+    synced = client.post('/api/shipping/mail/account/sync', json=payload)
     assert synced.status_code == 200, synced.text
     run = synced.json()['run']
+    assert run['id'] == f'mailrun-huaxing-{request_id}'
     assert run['status'] == 'ok'
     assert run['fetched'] == 1
     assert run['imported'] == 1
     assert run['confirmed'] == 1
     assert run['trigger'] == 'manual'
     assert client.get('/api/shipping/mail/account', params={'factory_id': 'huaxing'}).json()['account']['enabled'] is False
+
+    repeated = client.post('/api/shipping/mail/account/sync', json=payload)
+    assert repeated.status_code == 200
+    assert repeated.json()['run'] == run
 
     tasks = client.get('/api/shipping/tasks', params={'factory_id': 'huaxing'})
     assert tasks.status_code == 200
@@ -57,6 +78,15 @@ def test_mail_account_configuration_test_and_sync(client, monkeypatch):  # noqa:
     runs = client.get('/api/shipping/mail/account/runs', params={'factory_id': 'huaxing'})
     assert runs.status_code == 200
     assert runs.json()['runs'][0]['imported'] == 1
+    assert len(runs.json()['runs']) == 1
+
+    with SessionLocal() as db:
+        db.add(ShippingMailSyncRun(id='interrupted', factory_id='huaxing', trigger='manual', status='running', started_at='2020-01-01T00:00:00'))
+        db.commit()
+    runs = client.get('/api/shipping/mail/account/runs', params={'factory_id': 'huaxing'}).json()['runs']
+    interrupted = next(run for run in runs if run['id'] == 'interrupted')
+    assert interrupted['status'] == 'error'
+    assert '同步已中断' in interrupted['message']
 
 
 @pytest.mark.parametrize(('trigger', 'enabled', 'credential', 'detail'), [
@@ -88,6 +118,40 @@ def test_mail_account_rejects_unsupported_factory_and_missing_password(client): 
     assert missing.status_code == 422
 
 
+def test_reconnecting_clears_previous_mailbox_error_without_recording_a_sync(client, monkeypatch):  # noqa: F811
+    from app.services import shipping_mail_account_service as accounts
+
+    monkeypatch.setattr(accounts, 'encrypt_password', lambda password: f'enc:{password}')
+    monkeypatch.setattr(accounts, 'decrypt_password', lambda value: value.removeprefix('enc:'))
+
+    def reject_login(*args):
+        raise accounts.ImapError('邮箱登录失败')
+
+    mailbox = {
+        'factory_id': 'huaxing', 'host': 'imap.example.com',
+        'username': 'shipping@example.com', 'password': 'secret',
+    }
+    factory = {'factory_id': 'huaxing'}
+    monkeypatch.setattr(accounts, 'test_connection', reject_login)
+    assert client.put('/api/shipping/mail/account', json=mailbox).status_code == 200
+    assert client.post('/api/shipping/mail/account/test', json=factory).status_code == 400
+    failed = client.get('/api/shipping/mail/account', params=factory).json()['account']
+    assert failed['last_status'] == 'error'
+    assert failed['last_error'] == '邮箱登录失败'
+    sync_without_code = client.post('/api/shipping/mail/account/sync', json=factory)
+    assert sync_without_code.status_code == 409
+    assert sync_without_code.json()['detail'] == '请先保存并连接该厂区邮箱'
+
+    monkeypatch.setattr(accounts, 'test_connection', lambda *args: None)
+    assert client.put('/api/shipping/mail/account', json=mailbox).status_code == 200
+    assert client.post('/api/shipping/mail/account/test', json=factory).status_code == 200
+    connected = client.get('/api/shipping/mail/account', params=factory).json()['account']
+    assert connected['last_status'] == 'connected'
+    assert connected['last_error'] == ''
+    assert connected['last_sync_at'] == ''
+    assert connected['has_password'] is True
+
+
 def test_hourly_sync_gate_runs_once_per_hour_and_stops_after_midnight(monkeypatch):
     from app.core.config import settings
     from app.services.shipping_mail_account_service import due_for_sync
@@ -108,6 +172,31 @@ def test_hourly_sync_gate_runs_once_per_hour_and_stops_after_midnight(monkeypatc
     monkeypatch.setattr(settings, 'shipping_mail_imap_hour', 8)
     monkeypatch.setattr(settings, 'shipping_mail_imap_end_hour', 23)
     assert due_for_sync(SimpleNamespace(enabled=True, last_sync_at=''), midnight) is False
+
+
+def test_netease_sends_id_before_login(monkeypatch):
+    from app.services.shipping_mail import imap
+
+    monkeypatch.setitem(imap.imaplib.Commands, 'ID', ('AUTH',))
+    commands = []
+
+    class MailClient:
+        state = 'NONAUTH'
+
+        def _simple_command(self, command, _arguments):
+            if self.state not in imap.imaplib.Commands[command]:
+                raise imap.imaplib.IMAP4.error('Command is invalid in the current state')
+            commands.append(command)
+
+        def _untagged_response(self, *_args):
+            pass
+
+        def login(self, _username, _password):
+            commands.append('LOGIN')
+            self.state = 'AUTH'
+
+    imap._login(MailClient(), 'imap.163.com', 'test@163.com', 'test-code')
+    assert commands == ['ID', 'LOGIN', 'ID']
 
 
 def test_default_auto_collection_covers_all_five_factories():

@@ -5,7 +5,7 @@ import { FileUp, X } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { useAuthStore } from '@/stores/auth'
 import { cartonQuickAssetsApi, type AssetDepartment, type QuickAsset, type QuickAssetStatus, type QuickTarget, type QuickUploadBody, type CartonDocumentContext } from '@/api/cartonQuickAssets'
-import { canBindWarehouseSchedule, canQuickAsset, departmentLabel, matchesTargetSearch, quickStatusLabel, responseStatus, suggestedContract, targetLabel, targetOrderTime, targetPurchaseReferences, targetRef, uploadDepartments, viewerKey, warehouseTargetLabel, type QuickAudience } from '@/features/carton-procurement/quickAssets'
+import { canBindWarehouseSchedule, canQuickAsset, departmentLabel, filenameContractMatches, matchesTargetSearch, mayNameMultipleContracts, quickStatusLabel, responseStatus, suggestedContract, targetLabel, targetOrderTime, targetPurchaseReferences, targetRef, uploadDepartments, viewerKey, warehouseTargetLabel, type QuickAudience } from '@/features/carton-procurement/quickAssets'
 import { getApiErrorMessage } from '@/lib/http'
 import { factoryContexts } from '@/data/enterpriseMock'
 import { createRandomUuid } from '@/lib/randomUuid'
@@ -45,8 +45,17 @@ const warehouseScope = computed(() => !props.orderContext && props.audience === 
 const targetScope = computed(() => warehouseScope.value ? 'WAREHOUSE' as const : props.audience === 'sales' ? 'PENDING_SCHEDULE' as const : 'ORDERS' as const)
 const visibleTargets = computed(() => candidates.value.filter(target => matchesTargetSearch(target, orderSearch.value)))
 const contractMatches = computed(() => contract.value ? candidates.value.filter(x => x.contract_no.trim().toUpperCase() === contract.value.trim().toUpperCase()) : [])
+const knownContracts = computed(() => [...new Set(candidates.value.map(target => target.contract_no).filter(Boolean))])
 const shareOptions = computed(() => factoryContexts.filter(x => (props.supplierFactories || [props.factoryId]).includes(x.id)))
 const validContent = computed(() => !!text.value.trim() && text.value.length <= 20000)
+function fileSelectionReady(row: QueuedUpload) {
+  if (row.state === 'saved' || row.request) return true
+  if (row.needsReview || row.chosenTargets.length > 100) return false
+  if (row.associationTouched && !row.chosenTargets.length) return true
+  if (!loaded.value && !row.associationTouched && mayNameMultipleContracts(row.file.name)) return false
+  if ((row.contractChoices?.length ?? 0) > 1 && !row.contract && !row.associationTouched) return false
+  return (!row.contract && !row.chosenTargets.length) || (loaded.value && !loading.value && !candidateError.value)
+}
 const canSave = computed(() => {
   if (!canWrite.value || busy.value) return false
   if (props.orderContext) {
@@ -54,9 +63,7 @@ const canSave = computed(() => {
     const rows = mode.value === 'text' ? [textSelection] : queue.value.filter(row => row.state !== 'saved')
     if (!key || !loaded.value || candidateError.value || !rows.every(row => row.chosenTargets.includes(key))) return false
   }
-  if (mode.value === 'file') return pendingCount.value > 0 && queue.value.every(row => row.state === 'saved' || row.request
-    || !row.needsReview && row.chosenTargets.length <= 100 && (row.associationTouched && !row.chosenTargets.length || !row.contract && !row.chosenTargets.length
-      || loaded.value && !loading.value && !candidateError.value))
+  if (mode.value === 'file') return pendingCount.value > 0 && queue.value.every(fileSelectionReady)
   return chosenTargets.value.length <= 100 && Boolean(frozen.value || !textSelection.needsReview && validContent.value && (
     associationTouched.value && !chosenTargets.value.length || !contract.value && !chosenTargets.value.length || loaded.value && !loading.value && !candidateError.value))
 })
@@ -115,9 +122,26 @@ function suggestSingleTarget() {
       if (anchor) { row.chosenTargets = [anchor.fingerprint]; row.associationTouched = true; row.orderSearch = '' }
       continue
     }
+    if ('file' in row) updateFilenameSuggestion(row as QueuedUpload)
     const matches = row.contract ? candidates.value.filter(target => target.contract_no.trim().toUpperCase() === row.contract.trim().toUpperCase()) : []
     row.chosenTargets = matches.length === 1 && matches[0]!.schedule_state !== 'REVIEW' ? [matches[0]!.fingerprint] : []
   }
+}
+function updateFilenameSuggestion(row: QueuedUpload) {
+  const choices = filenameContractMatches(row.file.name, knownContracts.value)
+  const previous = row.contract
+  row.contractChoices = choices
+  row.contract = choices.length === 1 ? choices[0]! : choices.length ? (choices.includes(previous) ? previous : '') : suggestedContract(row.file.name, true)
+  if (row.orderSearch === previous) row.orderSearch = row.contract
+}
+function chooseFileContract(event: Event) {
+  const row = activeFile.value
+  if (!row) return
+  row.contract = (event.target as HTMLSelectElement).value
+  row.orderSearch = row.contract
+  row.chosenTargets = []
+  row.associationTouched = false
+  suggestSingleTarget()
 }
 watch([contract, candidates, loaded, loading], suggestSingleTarget)
 function clearLinks() { selection.value.needsReview = false; associationTouched.value = true; chosenTargets.value = []; orderSearch.value = '' }
@@ -285,6 +309,12 @@ onBeforeUnmount(() => { generation++; searchGeneration++; clearTimeout(timer); s
               <p class="text-xs text-muted-foreground">{{ warehouseScope ? '未建单可以先勾选排期。从同一条排期建单后，订单里可查看这份资料。' : audience === 'sales' ? '勾选后，仓库能在对应排期看到资料，下单时会沿用关联。' : '这里只显示可关联的已建采购单、样板和杂单。勾选关联不会提交采购。' }}</p>
               <input v-model="orderSearch" aria-label="搜索关联订单" :placeholder="warehouseScope ? '搜索客户、合同、货号、PO / SO 或单号' : '搜索客户、合同 / PO、货号'" class="h-10 w-full min-w-0 rounded-lg border border-input bg-card px-3 text-sm">
               <p v-if="orderContext" class="text-sm font-semibold text-primary">将关联本单。其他适用订单可在下方勾选。</p>
+              <label v-if="!orderContext && mode === 'file' && activeFile?.contractChoices && activeFile.contractChoices.length > 1" class="block space-y-1 text-sm">
+                <span>文件名匹配多个候选合同，请选择本件适用的合同或勾选订单。</span>
+                <select aria-label="候选合同" :value="contract" class="block max-w-full rounded-lg border border-input bg-card p-2" @change="chooseFileContract">
+                  <option value="">请选择合同</option><option v-for="choice in activeFile.contractChoices" :key="choice" :value="choice">{{ choice }}</option>
+                </select>
+              </label>
               <p v-if="!orderContext && contract && loaded && !associationTouched" class="text-xs text-muted-foreground">识别到合同 {{ contract }}；{{ contractMatches.length > 1 ? `找到 ${contractMatches.length} 条订单，请按货号、PO 勾选适用订单，不会自动全选。` : chosenTargets.length ? '仅找到一条匹配订单，已推荐勾选，请核对后保存。' : '请核对并勾选对应订单，也可暂不关联。' }}</p>
               <p v-if="loading" role="status" class="text-sm text-muted-foreground">正在读取可关联订单…</p>
               <div v-else-if="candidateError" role="alert" class="space-y-2 rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm" data-testid="association-load-error">
@@ -303,10 +333,15 @@ onBeforeUnmount(() => { generation++; searchGeneration++; clearTimeout(timer); s
                   <input v-model="chosenTargets" :disabled="!!orderContext && target.fingerprint === orderContext.fingerprint" type="checkbox" :value="target.fingerprint" class="mt-1 shrink-0" @change="confirmSelection">
                   <span v-if="warehouseScope" class="min-w-0">
                     <span class="block break-words font-semibold">{{ warehouseTargetLabel(target) }}</span>
-                    <span v-if="targetPurchaseReferences(target, true)" class="mt-1 block break-words text-xs text-muted-foreground">{{ targetPurchaseReferences(target, true) }}</span>
+                    <span v-if="targetPurchaseReferences(target)" class="mt-1 block break-words text-xs text-muted-foreground">{{ targetPurchaseReferences(target) }}</span>
                     <span v-if="targetOrderTime(target)" class="mt-1 block text-xs tabular-nums text-muted-foreground">{{ targetOrderTime(target) }}</span>
                   </span>
-                  <span v-else class="min-w-0"><span class="block break-words font-semibold">{{ ['SAMPLE', 'MISC'].includes(target.kind) ? targetLabel(target) : `${target.contract_no || '未填合同'} · ${target.item_no || '未填货号'}` }}</span><span class="mt-1 block break-words text-xs text-muted-foreground">{{ ['SAMPLE', 'MISC'].includes(target.kind) ? (target.customer_name || '客户未填写') : `${target.customer_name} · PO ${target.customer_po || '未填写'} · ${target.kind === 'SCHEDULE' ? '未下单排期' : targetLabel(target)}` }}</span><span v-if="targetOrderTime(target)" class="mt-1 block text-xs tabular-nums text-muted-foreground">{{ targetOrderTime(target) }}</span><span v-if="target.kind === 'SCHEDULE'" class="block text-xs text-muted-foreground">{{ target.sheet }} 第{{ target.row }}行</span></span>
+                  <span v-else class="min-w-0">
+                    <span class="block break-words font-semibold">{{ ['SAMPLE', 'MISC'].includes(target.kind) ? targetLabel(target) : `${target.contract_no || '未填合同'} · ${target.item_no || '未填货号'}` }}</span>
+                    <span class="mt-1 block break-words text-xs text-muted-foreground">{{ target.customer_name || '客户未填写' }}<template v-if="targetPurchaseReferences(target)"> · {{ targetPurchaseReferences(target) }}</template><template v-if="target.kind === 'SCHEDULE'"> · 未下单排期</template><template v-else-if="target.kind === 'REGULAR'"> · {{ targetLabel(target) }}</template></span>
+                    <span v-if="targetOrderTime(target)" class="mt-1 block text-xs tabular-nums text-muted-foreground">{{ targetOrderTime(target) }}</span>
+                    <span v-if="target.kind === 'SCHEDULE'" class="block text-xs text-muted-foreground">{{ target.sheet }} 第{{ target.row }}行</span>
+                  </span>
                 </label>
                 <p v-if="loaded && !visibleTargets.length" class="py-3 text-sm text-muted-foreground">{{ orderSearch ? '没有匹配结果，请换个关键词；也可以暂不关联。' : audience === 'sales' ? '暂无未下单排期。可先保存资料，再补充关联。' : '暂无可关联订单，可先保存资料。' }}</p>
               </div>

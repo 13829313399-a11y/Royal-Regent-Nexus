@@ -1,4 +1,4 @@
-import type { AssetDepartment, QuickTarget, QuickTargetRef } from '@/api/cartonQuickAssets'
+import type { AssetDepartment, QuickAsset, QuickTarget, QuickTargetRef } from '@/api/cartonQuickAssets'
 import { grantAllowsPermission, type useAuthStore } from '@/stores/auth'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import { formatBusinessDateTime } from '@/lib/dateTime'
@@ -62,11 +62,14 @@ export function warehouseTargetLabel(target: QuickTarget) {
   return [states[target.schedule_state || 'PENDING'], target.contract_no, target.customer_name, target.item_no,
     `${target.sheet} 第${target.row}行`].filter(Boolean).join(' · ')
 }
-export function targetPurchaseReferences(target: QuickTarget, warehouse: boolean) {
-  if (warehouse && target.kind === 'SCHEDULE') {
+export function targetPurchaseReferences(target: Pick<QuickTarget, 'kind' | 'customer_po' | 'schedule_po' | 'schedule_so'>) {
+  if (target.kind === 'SCHEDULE') {
     return [target.schedule_po && `PO ${target.schedule_po}`, target.schedule_so && `SO ${target.schedule_so}`].filter(Boolean).join(' · ')
   }
   return target.customer_po ? `PO ${target.customer_po}` : ''
+}
+export function boundTargetLabel(target: QuickAsset['targets'][number]) {
+  return [targetLabel(target), target.kind === 'SCHEDULE' && targetPurchaseReferences(target)].filter(Boolean).join(' · ')
 }
 export function matchesTargetSearch(target: QuickTarget, query: string) {
   return [target.customer_name, target.contract_no, target.customer_po, target.schedule_po, target.schedule_so,
@@ -75,16 +78,39 @@ export function matchesTargetSearch(target: QuickTarget, query: string) {
 export function targetOrderTime(target: Pick<QuickTarget, 'kind' | 'ordered_at'>) {
   return ['SAMPLE', 'MISC'].includes(target.kind) ? `下单时间：${formatBusinessDateTime(target.ordered_at, { fallback: '未记录' })}` : ''
 }
+function filenameStem(value: string) {
+  return value.normalize('NFKC').replace(/\.[^.]+$/, '').trim()
+    .replace(/[ _-]*(?:shipping[ _-]*marks?|carton[ _-]*marks?|箱唛|初稿|待确认|已确认|打印版|正唛|侧唛|照片|图片|front|side)(?:[ _-]*\(?\d+\)?)?$/i, '')
+}
 export function suggestedContract(value: string, filename = false) {
   const text = value.normalize('NFKC')
   const explicit = [...text.matchAll(/(?:合同(?:编号|号)?|CONTRACT\s*(?:NO\.?|NUMBER|#)?)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9./_-]{3,127})/gi)].map(x => x[1]!)
   if (filename) {
-    const stem = text.replace(/\.[^.]+$/, '').replace(/(?:[_\s-]*(?:箱唛|初稿|待确认|已确认|正唛|侧唛|照片|图片|shipping[ _-]*mark|front|side)(?:[_\s-]*\d+)?)$/i, '')
+    const stem = filenameStem(text)
     const token = stem.match(/^(?:\d{6,20}|[A-Za-z]{1,12}[-/][A-Za-z0-9][A-Za-z0-9./_-]{2,80})$/)?.[0]
     if (token) explicit.push(token)
   }
   const unique = [...new Map(explicit.map(x => [x.toUpperCase(), x])).values()]
   return unique.length === 1 ? unique[0]! : ''
+}
+export function mayNameMultipleContracts(filename: string) {
+  return (filenameStem(filename).match(/[A-Z0-9./-]{5,}/gi)?.length ?? 0) > 1
+}
+export function filenameContractMatches(filename: string, knownContracts: string[]) {
+  const original = filename.normalize('NFKC').replace(/\.[^.]+$/, '').trim().toUpperCase()
+  const stem = filenameStem(filename).toUpperCase()
+  const found = new Map<string, string>()
+  for (const contract of knownContracts) {
+    const token = contract.normalize('NFKC').trim().toUpperCase()
+    if (token.length >= 5 && token === original) {
+      found.set(token, contract)
+      continue
+    }
+    if (token.length < 5 || !stem.includes(token) || found.has(token)) continue
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`(?:^|[^A-Z0-9./-])${escaped}(?=$|[^A-Z0-9./-])`).test(stem)) found.set(token, contract)
+  }
+  return [...found.values()].sort()
 }
 export function responseStatus(cause: unknown): number | undefined {
   return (cause as { response?: { status?: number } } | null)?.response?.status

@@ -173,12 +173,21 @@ def report_date(item, final):
     return planned, 'schedule' if planned else ''
 
 
+def sheet_inspection_type(item):
+    agency = item.get('agency') or '待确认'
+    if (item.get('sourceKey') or '').startswith('desk:excel:'):
+        # Historical snapshots contain the institution but may predate the derived method.
+        method = item.get('inspectionMethod') or workflow.template_inspection_method(agency)
+        return workflow.METHODS.get(method, '待确认')
+    return agency
+
+
 def review_item(item):
     # Absence of the marker means a historical confirmation: retain its old semantics.
     # In particular, recovery must not call the resolver or backfill historical blanks.
     final_date = confirmed_date(item)
     return {**item,'entryId':item['id'],'inspectionDate':final_date,
-        'stockNo':'','inspectionType':item.get('agency') or '待确认','status':'approved',
+        'stockNo':'','inspectionType':sheet_inspection_type(item),'status':'approved',
         'sourceKind':'review','sourceLabel':'审核中心确认','verificationIssues':[],'archivedAt':''}
 
 

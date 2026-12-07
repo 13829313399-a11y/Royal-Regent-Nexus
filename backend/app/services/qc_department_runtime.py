@@ -74,7 +74,9 @@ async def managed_qc_department(settings):
                     await asyncio.sleep(0.1)
                 else:
                     raise RuntimeError('QC service did not become ready; inspect its service.log')
-            yield process
+            from app.services.qc_mobile_wifi import managed_mobile_wifi
+            async with managed_mobile_wifi(settings):
+                yield process
         finally:
             if process is not None:
                 if process.stdin:

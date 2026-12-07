@@ -89,4 +89,70 @@ const count = computed(() => props.countLabel || (props.rows && `${props.rows.le
   .wide .warehouse-todo-context { grid-column: auto; }
   .wide .warehouse-todo-quantity { max-width: none; }
 }
+
+:global(.fabric-dashboard) {
+  .warehouse-todo {
+    min-width: 0;
+    padding-bottom: 6px;
+    border: 1px solid color-mix(in srgb, var(--border) 42%, transparent);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--muted) 52%, var(--card));
+  }
+  .warehouse-todo.wide { grid-column: 1 / -1; }
+  .warehouse-todo header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 13px 16px 6px;
+  }
+  .warehouse-todo-heading, .warehouse-todo h3, .warehouse-todo header a, .warehouse-todo-action { display: flex; align-items: center; gap: 6px; }
+  .warehouse-todo-heading { gap: 8px; }
+  .warehouse-todo h3 { font-size: 15px; font-weight: 600; }
+  .warehouse-todo h3 svg, .warehouse-todo header a, .warehouse-todo-action { color: var(--primary); }
+  .warehouse-todo header a { font-size: 12px; font-weight: 600; min-height: 28px; white-space: nowrap; text-decoration: none; }
+  .warehouse-todo header a:hover { text-decoration: underline; }
+  .warehouse-todo-count { padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 500; white-space: nowrap; color: var(--primary); background: var(--accent); font-variant-numeric: tabular-nums; }
+  .warehouse-todo-count.attention { color: #92400e; background: #fef3c7; }
+  .warehouse-todo-empty { padding: 14px 16px 16px; font-size: 13px; color: var(--muted-foreground); }
+  .warehouse-todo-error { color: var(--destructive); }
+  .warehouse-todo-before { padding: 4px 16px 6px; }
+  .warehouse-todo-list { list-style: none; margin: 0; padding: 0; }
+  .warehouse-todo-list > li { margin-inline: 16px; }
+  .warehouse-todo-list > li + li { border-top: 1px solid color-mix(in srgb, var(--border) 42%, transparent); }
+  .warehouse-todo-row {
+    display: grid;
+    align-items: center;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 12px;
+    margin-inline: -8px;
+    padding: 11px 8px;
+    border-radius: 8px;
+    text-decoration: none;
+    color: inherit;
+    overflow-wrap: anywhere;
+    transition: background-color 140ms ease;
+  }
+  .warehouse-todo-row:hover { background: color-mix(in srgb, var(--card) 82%, var(--accent)); }
+  .warehouse-todo a:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: 6px; }
+  .warehouse-todo-row strong, .warehouse-todo-row small { display: block; }
+  .warehouse-todo-row strong { font-size: 14px; font-weight: 600; color: var(--foreground); }
+  .warehouse-todo-row small { margin-top: 3px; font-size: 12px; color: var(--muted-foreground); }
+  .warehouse-todo-row .overdue { color: #b45309; }
+  .warehouse-todo-quantity { text-align: right; font-variant-numeric: tabular-nums; }
+  .warehouse-todo-action { font-size: 12px; font-weight: 600; white-space: nowrap; grid-column: 2; justify-self: end; }
+  .warehouse-todo-action.primary { padding: 5px 10px; border-radius: 7px; background: var(--primary); color: var(--primary-foreground); }
+  .wide .warehouse-todo-context { grid-column: 1; }
+  @media (min-width: 1024px) {
+    .warehouse-todo header, .warehouse-todo-before, .warehouse-todo-empty { padding-inline: 18px; }
+    .warehouse-todo-list > li { margin-inline: 18px; }
+    .warehouse-todo-row { grid-template-columns: minmax(0, 1fr) minmax(84px, max-content) auto; gap: 12px 16px; margin-inline: -10px; padding-inline: 10px; }
+    .warehouse-todo-quantity { max-width: 150px; }
+    .warehouse-todo-action { grid-column: auto; }
+    .wide .warehouse-todo-row { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, .5fr) auto; }
+    .wide .warehouse-todo-context { grid-column: auto; }
+    .wide .warehouse-todo-quantity { max-width: none; }
+  }
+}
 </style>

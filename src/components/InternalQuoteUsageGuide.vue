@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { BookOpen, Check, ExternalLink, Printer, Search, X } from '@lucide/vue'
+import { BookOpen, Check, ChevronRight, ExternalLink, Printer, Search, X } from '@lucide/vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
-import { internalQuoteDailyChecklist, internalQuoteGuideSections } from '@/features/internal-quote/usageGuide'
+import { internalQuoteDailyChecklist, internalQuoteGuideSections, internalQuoteRecentChanges } from '@/features/internal-quote/usageGuide'
 
 defineProps<{ factoryName: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -13,18 +13,23 @@ const checkedItems = ref<number[]>([])
 const printFeedback = ref('')
 const failedImages = ref<string[]>([])
 const groups = ['开始之前', '日常报价', '变更与排错'] as const
-const visibleSections = computed(() => {
-  const keyword = query.value.trim().toLocaleLowerCase()
-  return internalQuoteGuideSections.filter(section => !keyword || [
+const keyword = computed(() => query.value.trim().toLocaleLowerCase())
+const visibleChanges = computed(() => internalQuoteRecentChanges.filter(change =>
+  `近期改动 ${change.date} ${change.text}`.toLocaleLowerCase().includes(keyword.value),
+))
+const visibleSections = computed(() => internalQuoteGuideSections.filter(section =>
+  visibleChanges.value.some(change => change.sectionId === section.id) || [
     section.number, section.title, section.summary, section.entry, section.result,
     ...section.steps, ...section.reminders, ...(section.table?.rows.flat() ?? []),
-  ].join(' ').toLocaleLowerCase().includes(keyword))
-})
+  ].join(' ').toLocaleLowerCase().includes(keyword.value),
+))
 
 async function scrollToChapter(id: string) {
   selectedChapter.value = id
   await nextTick()
-  reader.value?.querySelector<HTMLElement>(`#internal-quote-guide-${id}`)?.scrollIntoView?.({ block: 'start', behavior: 'auto' })
+  const chapter = reader.value?.querySelector<HTMLElement>(`#internal-quote-guide-${id}`)
+  chapter?.focus({ preventScroll: true })
+  chapter?.scrollIntoView?.({ block: 'start', behavior: 'auto' })
 }
 
 async function printGuide() {
@@ -88,23 +93,37 @@ function imageFailed(id: string) {
           </aside>
 
           <main ref="reader" aria-label="内部报价教程正文" class="internal-quote-guide-reader min-h-0 min-w-0 flex-1 space-y-6 overflow-y-auto bg-slate-50 p-4 sm:p-6">
+            <section v-if="visibleChanges.length" aria-labelledby="internal-quote-recent-title" class="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+              <h2 id="internal-quote-recent-title" class="text-base font-bold text-slate-950">近期改动</h2>
+              <ul class="mt-2 divide-y divide-slate-100">
+                <li v-for="change in visibleChanges" :key="change.text">
+                  <button type="button" class="flex w-full items-center gap-2 rounded px-1 py-2 text-left text-sm leading-6 text-slate-700 hover:bg-teal-50 hover:text-teal-900 focus-visible:outline-2 focus-visible:outline-teal-700" :aria-controls="`internal-quote-guide-${change.sectionId}`" @click="scrollToChapter(change.sectionId)">
+                    <span class="flex flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-3">
+                      <time :datetime="change.date" class="shrink-0 text-xs tabular-nums text-slate-500">{{ change.date }}</time>
+                      <span>{{ change.text }}</span>
+                    </span>
+                    <ChevronRight aria-hidden="true" class="internal-quote-guide-tools size-4 shrink-0 text-teal-700" />
+                  </button>
+                </li>
+              </ul>
+            </section>
             <section v-if="!query.trim()" class="rounded-xl border border-teal-200 bg-white p-4 sm:p-5">
               <p class="text-[11px] font-bold text-teal-700">先看完整顺序</p>
               <h2 class="mt-1 text-base font-bold text-slate-950">先保存核对，再输出保留版本</h2>
               <p class="mt-2 text-sm leading-6 text-slate-600">新报价：确认厂区与客户 → 建单并分配资料 → 各部门填写保存 → 核对汇总 → 直接输出并保留此版 → 按需要交接客价。历史报价仍按原审核流程处理。</p>
-              <figure class="mt-4"><img :src="'/internal-quote-guide/workflow.svg'" alt="内部报价顺序：建单与资料分配、各部门填写保存、汇总核对、直接输出并保留版本，按需要交接客价；修改已输出版本先复制" width="1080" height="480" class="h-auto w-full rounded-lg border border-slate-100" @error="imageFailed('workflow')"><figcaption class="mt-2 text-[11px] leading-5 text-slate-500">配图为操作示意，不包含实际客户或成本数据。历史报价有审核按钮时，按第 10 步说明办理。</figcaption></figure>
+              <figure class="mt-4"><img :src="'/internal-quote-guide/workflow.svg'" alt="从建单、部门核价到输出和客价交接的流程。已输出的报价可在未冻结时继续修改。" width="1080" height="480" class="h-auto w-full rounded-lg border border-slate-100" @error="imageFailed('workflow')"><figcaption class="mt-2 text-[11px] leading-5 text-slate-500">配图为操作示意，不包含实际客户或成本数据。历史报价有审核按钮时，按第 10 步说明办理。</figcaption></figure>
               <div class="mt-4 grid gap-2 text-xs leading-6 sm:grid-cols-3">
                 <p class="rounded-lg bg-teal-50 px-3 py-2"><b class="text-teal-900">部门协作</b><br>分配原始资料，各部门核价后保存。</p>
                 <p class="rounded-lg bg-sky-50 px-3 py-2"><b class="text-sky-900">业务输出</b><br>完整性核对后输出，保留当前版本。</p>
-                <p class="rounded-lg bg-amber-50 px-3 py-2"><b class="text-amber-900">后续修改</b><br>复制新方案或新版本，旧文件保留。</p>
+                <p class="rounded-lg bg-amber-50 px-3 py-2"><b class="text-amber-900">后续修改</b><br>未冻结时可修改同一版，需要另存方案时再复制。</p>
               </div>
             </section>
 
             <p v-if="!visibleSections.length" role="status" class="rounded-xl border bg-white p-6 text-sm text-slate-600">没有找到相关步骤。可换用“保存”“导入”“版本”“超时”等词，或清空查找内容。</p>
 
-            <section v-for="section in visibleSections" :id="`internal-quote-guide-${section.id}`" :key="section.id" class="internal-quote-guide-chapter scroll-mt-4 overflow-hidden rounded-xl border border-slate-200 bg-white">
+            <section v-for="section in visibleSections" :id="`internal-quote-guide-${section.id}`" :key="section.id" :aria-labelledby="`internal-quote-guide-title-${section.id}`" tabindex="-1" class="internal-quote-guide-chapter scroll-mt-4 overflow-hidden rounded-xl border border-slate-200 bg-white">
               <header class="border-b border-slate-100 bg-gradient-to-r from-teal-50 to-white px-4 py-4 sm:px-5">
-                <div class="flex items-center gap-3"><span class="inline-flex size-9 shrink-0 items-center justify-center rounded-lg bg-teal-700 font-mono text-sm font-bold text-white">{{ section.number }}</span><div><p class="text-[10px] font-semibold text-teal-700">{{ section.group }}</p><h2 class="mt-0.5 text-base font-bold text-slate-950">{{ section.title }}</h2></div></div>
+                <div class="flex items-center gap-3"><span class="inline-flex size-9 shrink-0 items-center justify-center rounded-lg bg-teal-700 font-mono text-sm font-bold text-white">{{ section.number }}</span><div><p class="text-[10px] font-semibold text-teal-700">{{ section.group }}</p><h2 :id="`internal-quote-guide-title-${section.id}`" class="mt-0.5 text-base font-bold text-slate-950">{{ section.title }}</h2></div></div>
                 <p class="mt-3 text-sm leading-6 text-slate-600">{{ section.summary }}</p>
                 <p class="mt-2 text-xs font-semibold leading-5 text-teal-800">位置：{{ section.entry }}</p>
               </header>

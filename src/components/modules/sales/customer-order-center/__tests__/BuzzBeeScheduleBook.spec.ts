@@ -16,6 +16,28 @@ function page(sheet: string) {
 beforeEach(()=>{vi.resetAllMocks(); api.read.mockImplementation(async(s:string)=>page(s)); api.save.mockResolvedValue({updated:3,preserved:0})})
 afterEach(()=>{for(const w of wrappers.splice(0)) w.unmount()})
 describe('BuzzBee 在线排期',()=>{
+  it('jumps, selects, copies and pastes across the former page boundary', async () => {
+    api.read.mockImplementation(async (key: string) => {
+      const book = page(key)
+      book.rows = Array.from({length: 933}, (_, i) => ({...book.rows[0]!, id:'r'+i, position:i+4}))
+      return {...book, total:933}
+    })
+    const w = open(); await flushPromises()
+    expect(w.findAll('tbody th').length).toBeLessThan(100)
+    const box = w.get('input[aria-label="单元格地址"]')
+    await box.setValue('B53'); await box.trigger('keydown.enter'); await flushPromises()
+    const first = w.get('button[data-row="r49"][data-key="quantity"]')
+    await first.trigger('keydown',{key:'ArrowDown',shiftKey:true}); await flushPromises()
+    const copy = vi.fn()
+    await w.get('.bb-scroll').trigger('copy',{clipboardData:{setData:copy}})
+    expect(copy).toHaveBeenCalledWith('text/plain','12\n12')
+    await first.trigger('paste',{clipboardData:{getData:()=> '13\n14'}})
+    await w.get('.bb-actions button').trigger('click'); await flushPromises()
+    expect(api.save.mock.calls.at(-1)![0].map((c:{row_id:string}) => c.row_id)).toEqual(['r49','r50'])
+    await box.setValue('B936'); await box.trigger('keydown.enter'); await flushPromises()
+    expect(w.find('button[data-row="r932"]').exists()).toBe(true)
+    expect(w.find('[aria-label="下一页工作表"]').exists()).toBe(false)
+  })
   it('opens all six real sheets and retains the independent Excel output action', async()=>{
     const w=open(); await flushPromises()
     for(const [key,label] of Object.entries(names)){

@@ -101,4 +101,10 @@ def test_amended_source_can_create_and_mark_and_changed_placed_demand_remains_vi
         revised = upload(client, 'manual-changed.xlsx', [values])
         alerts = dashboard(client)['items']
         assert any(item['reminder'] and item['reminder']['state'] == 'CHANGE_REVIEW' for item in alerts)
-        assert client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(revised)).status_code == 422
+        confirmed = client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(revised))
+        assert confirmed.status_code == 200, confirmed.text
+        assert not any(item.get('contractNo') == 'AMENDED-MARK' and item.get('reminder', {}).get('state') == 'CHANGE_REVIEW'
+                       for item in dashboard(client)['items'])
+        orders = client.get('/api/carton-procurement/orders', params={'factory_id': 'huaxing'}).json()['items']
+        assert len(orders) == 1 and orders[0]['revision'] == placed['revision']
+        assert client.get('/api/carton-procurement/inventory/balances', params={'factory_id': 'huaxing'}).json() == []

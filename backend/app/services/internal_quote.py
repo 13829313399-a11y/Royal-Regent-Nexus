@@ -14,6 +14,7 @@ from sqlalchemy import and_, delete, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 
+from app.core.time import business_today
 from app.services.transaction_lock import lock_transaction
 from app.services.internal_quote_metrics import first_output_metrics
 from app.services.internal_quote_document import document_archive, document_versions, lock_documents, ensure_not_archived
@@ -83,6 +84,7 @@ from app.services.internal_quote_calculator import (
     FORMULA_VERSION,
     CalculationInputError,
     adopt_engineering_formula_prices,
+    adopt_caixing_mold_prices,
     build_reference_snapshot,
     calculate_section,
     canonical_json,
@@ -947,6 +949,10 @@ def _normalize_mutable_section_payload(db, quote, department, payload):
                         decimal_value(part.get(field), f"模具第 {index + 1} 行第 {part_index + 1} 子件{label}")
                     if mold.get("molding_profile") == "huadeng_parts_v1":
                         decimal_value(str(part.get("target_output") or "").strip(), f"模具第 {index + 1} 行第 {part_index + 1} 子件产能")
+            if payload.get("molds") and quote.factory_id == "huaxing" and _caixing_customer(quote):
+                reference = _find_reference_set(db, quote)
+                if reference:
+                    adopt_caixing_mold_prices(payload, _json_object(reference.snapshot_json))
         except CalculationInputError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         existing = _get_section(db, quote.id, "engineering")
@@ -1144,6 +1150,28 @@ def quote_readiness(db, quote, sections):
     return dict(ready_sections=ready, required_sections=required_count, state=state, blockers=blockers)
 
 
+def _caixing_customer(quote):
+    return "".join(c for c in str(getattr(quote, "customer", "")).lower() if c.isalnum()) in {"caixing", "彩星"}
+
+
+def _caixing_sales_header(sales):
+    fields = sales.get("customer_quote_fields")
+    if not isinstance(fields, dict):
+        fields = sales["customer_quote_fields"] = {}
+    header = fields.get("caixing")
+    if not isinstance(header, dict):
+        header = fields["caixing"] = {}
+    return header
+
+
+def _caixing_header_defaults(quote, item_number=None):
+    return {
+        "item_number": item_number or quote.batch_quote_no or quote.quote_no,
+        "item_name": quote.product_name,
+        "quote_date": business_today(),
+    }
+
+
 def ensure_current_molding_pricing(db: Session, quote: InternalQuote, sections: list[InternalQuoteSection]) -> None:
     """Revalidate mutable release inputs without rewriting historical evidence."""
     if quote.module_version == "v4" and quote.final_release_status == "issued":
@@ -1168,6 +1196,14 @@ def ensure_current_molding_pricing(db: Session, quote: InternalQuote, sections: 
         raise HTTPException(409, {"message": "啤机部输入存在阻断警告，请修正后保存再提交或输出", "section_code": "molding", "validation_errors": [{"field": "", "message": str(error)}]}) from error
     if current.get("status") != "valid":
         raise HTTPException(409, {"message": "啤机部输入存在阻断警告，请补全并保存后再提交或输出", "section_code": "molding", "validation_errors": current.get("validation_errors", []), "warnings": current.get("warnings", [])})
+    if quote.factory_id == "huaxing" and _caixing_customer(quote):
+        from app.services.internal_quote_caixing_plan import caixing_plan_issue
+        sales = by_code.get("sales")
+        fields = _json_object(sales.payload_json).get("customer_quote_fields", {}) if sales else {}
+        template = (fields.get("caixing") or {}).get("product_type")
+        issue = caixing_plan_issue(template, payload, current.get("line_breakdown", []))
+        if issue:
+            raise HTTPException(409, {"message": issue, "section_code": "molding"})
     stored_totals = _json_object(molding.calculation_json).get("totals", {})
     current_totals = current.get("totals", {})
     if not isinstance(stored_totals, dict) or any(
@@ -2246,6 +2282,12 @@ def _apply_uncalculated_state(
     section.dependency_status = "current"
 
 
+def _adopt_engineering_prices(quote, payload, snapshot):
+    if quote.factory_id == "huaxing" and _caixing_customer(quote):
+        adopt_caixing_mold_prices(payload, snapshot)
+    adopt_engineering_formula_prices(payload, snapshot, {"factory_id": quote.factory_id, "customer": quote.customer})
+
+
 def _calculate_and_apply(
     db: Session,
     quote: InternalQuote,
@@ -2258,7 +2300,7 @@ def _calculate_and_apply(
     dependencies = _calculation_dependencies(db, quote, section.department)
     section_payload = _json_object(section.payload_json)
     if section.department == "engineering":
-        adopt_engineering_formula_prices(section_payload, snapshot, {"factory_id": quote.factory_id, "customer": quote.customer})
+        _adopt_engineering_prices(quote, section_payload, snapshot)
         section.payload_json = canonical_json(section_payload)
     if section.department in {"assembly", "sales"}:
         from app.services.internal_quote_amount_adjustments import mark_stale_adjustments
@@ -2489,8 +2531,22 @@ def _create_sections(
     user: AuthContext,
     participating_sections: set[str],
     payloads: dict[str, str] | None = None,
+    *,
+    same_product: InternalQuote | None = None,
 ) -> None:
     timestamp = now_text()
+    payloads = dict(payloads or {})
+    if quote.factory_id == "huaxing" and _caixing_customer(quote):
+        sales = _json_object(payloads.get("sales", "{}"))
+        header = _caixing_sales_header(sales)
+        header.setdefault("product_type", "plastic")
+        defaults = _caixing_header_defaults(quote, same_product.batch_quote_no if same_product else None)
+        # A new document has a new customer-facing identity. A packaging version
+        # of the same product keeps the sales team's chosen header when copied.
+        for key, value in defaults.items():
+            if same_product is None or not header.get(key):
+                header[key] = value
+        payloads["sales"] = canonical_json(sales)
     for code, name, _ in SECTION_DEFINITIONS:
         is_required = code in participating_sections
         section = InternalQuoteSection(
@@ -2499,7 +2555,7 @@ def _create_sections(
             department=code,
             department_name=name,
             status="draft",
-            payload_json=(payloads or {}).get(code, "{}") if is_required else "{}",
+            payload_json=payloads.get(code, "{}") if is_required else "{}",
             calculation_json="{}",
             calculation_status="pending",
             calculation_hash="",
@@ -4287,7 +4343,7 @@ def preview_quote_costs(
             factory_price_hkd -= current_context["packaging_material_hkd"]
         try:
             if section_code == "engineering":
-                adopt_engineering_formula_prices(section_payload, snapshot, {"factory_id": quote.factory_id, "customer": quote.customer})
+                _adopt_engineering_prices(quote, section_payload, snapshot)
             calculation = calculate_section(
                 section_code,
                 section_payload,
@@ -4464,6 +4520,12 @@ def _save_section_in_transaction(
         # confirmed zero engineering cost from a section that was never saved.
         next_payload = {"mold_allocation_enabled": False}
     next_payload = _normalize_mutable_section_payload(db, quote, section.department, next_payload)
+    if section.department == "sales" and quote.factory_id == "huaxing" and _caixing_customer(quote):
+        incoming = _caixing_sales_header(next_payload)
+        saved = _caixing_sales_header(_json_object(section.payload_json))
+        # Clients saving only packaging or pricing may omit the customer header.
+        for key, value in {"product_type": "plastic", **_caixing_header_defaults(quote), **saved}.items():
+            incoming.setdefault(key, value)
     if section.department == "molding":
         engineering = _get_section(db, quote.id, "engineering")
         if engineering.is_required:

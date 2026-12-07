@@ -215,6 +215,7 @@ def test_mapped_import_template_download_requires_quote_access_and_returns_xlsx(
                 / "app"
                 / "data"
                 / "internal_quote_import_templates"
+                / "blank"
                 / file_name
             ).read_bytes()
             assert fixed_response.headers["content-disposition"] == (

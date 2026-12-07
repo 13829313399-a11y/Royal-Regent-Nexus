@@ -12,7 +12,7 @@ import { cuttingApi } from '../api'
 import { ordersApi, type CuttingOrder } from '../ordersApi'
 import { reportingApi, type ProductionView } from '../reportingApi'
 import { CUTTING_WORKSPACES } from '../navigation'
-import { readCuttingLocation, cuttingDestination, readInventoryOrderView } from '../location'
+import { readCuttingLocation, cuttingDestination, navigateStockLocation, readInventoryOrderView, replaceStockLocation, stockInventoryLocation } from '../location'
 import { workspaceApi } from '../workspaceApi'
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),cuttingApi:{access:vi.fn()}}))
 vi.mock('../ordersApi',()=>({ordersApi:{list:vi.fn(),read:vi.fn()}}))
@@ -177,6 +177,18 @@ describe('stock material to order detail',()=>{
   const path='/modules/production/cutting/materials'
   const day='2026-10-18'
 
+  it('keeps the explicit issue navigation when a stock read finishes during it',async()=>{
+    const router=createRouter({history:createMemoryHistory(),routes:[{path,component:defineComponent({template:'<div />'})}]})
+    const filters={day,q:'PO-1',execution:'internal',page:2}
+    const list=stockInventoryLocation({q:'FAB',page:1},key,filters)
+    await router.push(list)
+    navigateStockLocation(router,()=>({...list,query:{...list.query,line_id:'one',focus_kind:'issue',focus_id:'receipt-1'}}))
+    replaceStockLocation(router,()=>stockInventoryLocation({q:'LATER',page:2},key,filters))
+    await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({material:key,stock_q:'FAB',order_q:'PO-1',order_page:'2',
+      line_id:'one',focus_kind:'issue',focus_id:'receipt-1'})
+  })
+
   it('opens paged order balances, reads evidence on demand, and returns to the applied stock search',async()=>{
     const stock=vi.spyOn(workspaceApi,'stockInventory').mockResolvedValue({day,page:1,page_size:50,total:1,
       data:[{...model,internal_quantity:'6',outsourced_quantity:'2',total_quantity:'8'}]})
@@ -192,6 +204,9 @@ describe('stock material to order detail',()=>{
       await router.push({path,query:{factory:'huakang-c'}});await router.isReady()
       wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router]}});await flushPromises()
       expect(stock).toHaveBeenLastCalledWith({q:'',page:1})
+      expect(balances).toHaveBeenLastCalledWith({day,material:key,q:'',execution:'',page:1})
+      expect(router.currentRoute.value.query.material).toBeUndefined()
+      expect(wrapper.get('.cutting-order-stock-record').isVisible()).toBe(true)
       expect(detail).not.toHaveBeenCalled()
       await wrapper.get('input[name=stock_material_q]').setValue('FAB')
       wrapper.get<HTMLInputElement>('input[name=stock_material_q]').element.form?.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))
@@ -199,11 +214,13 @@ describe('stock material to order detail',()=>{
       const link=wrapper.findAll('a').find(link=>link.text().startsWith('查看订单明细'))!
       link.element.focus()
       await link.trigger('click');await flushPromises()
-      expect(router.currentRoute.value.query).toEqual({factory:'huakang-c',view:'orders',day,material:key})
+      expect(router.currentRoute.value.query).toEqual({factory:'huakang-c',view:'orders',day,material:key,stock_q:'FAB'})
+      expect(link.attributes('aria-current')).toBe('true')
+      expect(wrapper.get('.cutting-stock-card').isVisible()).toBe(true)
       expect(balances).toHaveBeenLastCalledWith({day,material:key,q:'',execution:'',page:1})
       expect(detail).not.toHaveBeenCalled()
       expect(wrapper.get('.cutting-order-stock-header').text()).toContain('FAB-001 · A · 蓝')
-      expect(document.activeElement?.textContent).toBe('订单库存明细')
+      expect(document.activeElement?.textContent).toBe('订单余料')
       const rows=wrapper.findAll('.cutting-order-stock-record')
       expect(rows).toHaveLength(2)
       expect(rows[0].get('progress').attributes('value')).toBe('72.5')
@@ -213,13 +230,79 @@ describe('stock material to order detail',()=>{
       expect(detail).toHaveBeenLastCalledWith({view:'orders',line_id:'one',day,material:key,q:'',execution:'',page:1})
       await wrapper.findAll('button').find(button=>button.text()==='下一页')!.trigger('click');await flushPromises()
       expect(balances).toHaveBeenLastCalledWith({day,material:key,q:'',execution:'',page:2})
+      expect(router.currentRoute.value.query).toMatchObject({order_page:'2',stock_q:'FAB'})
       expect(wrapper.get('.cutting-order-stock-record').text()).toContain('未签收')
       expect(wrapper.find('progress').exists()).toBe(false)
+      await wrapper.get('input[name=stock_material_q]').setValue('NEW')
+      await wrapper.get('form[aria-label="查询物料库存"]').trigger('submit');await flushPromises()
+      expect(router.currentRoute.value.query).toMatchObject({material:key,day,order_page:'2',stock_q:'NEW'})
+      expect(wrapper.get('.cutting-order-stock-record').text()).toContain('PO-3')
       await wrapper.findAll('a').find(link=>link.text().includes('返回库存台账'))!.trigger('click');await flushPromises()
-      expect(router.currentRoute.value.query).toEqual({factory:'huakang-c'})
-      expect(stock).toHaveBeenLastCalledWith({q:'FAB',page:1})
-      expect(wrapper.get<HTMLInputElement>('input[name=stock_material_q]').element.value).toBe('FAB')
+      expect(router.currentRoute.value.query).toEqual({factory:'huakang-c',stock_q:'NEW'})
+      expect(stock).toHaveBeenLastCalledWith({q:'NEW',page:1})
+      expect(document.activeElement).toBe(wrapper.get<HTMLInputElement>('input[name=stock_material_q]').element)
+
+      await router.push({path,query:{factory:'huakang-c',view:'orders',material:key,stock_q:'NEW'}})
+      await flushPromises()
+      expect(router.currentRoute.value.query).toMatchObject({material:key,stock_q:'NEW'})
+      const latestStock=await stock({q:'NEW',page:1})
+      const latestBalances=await balances({material:key,q:'',page:1})
+      let finishStock!: (value:typeof latestStock)=>void
+      let finishBalances!: (value:typeof latestBalances)=>void
+      stock.mockImplementationOnce(()=>new Promise(resolve=>{finishStock=resolve}))
+      balances.mockImplementationOnce(()=>new Promise(resolve=>{finishBalances=resolve}))
+      await wrapper.get('input[name=stock_material_q]').setValue('BOTH')
+      await wrapper.get('input[name=stock_order_q]').setValue('PO-1')
+      await wrapper.get('form[aria-label="查询物料库存"]').trigger('submit')
+      await wrapper.get('form[aria-label="查询订单余料"]').trigger('submit')
+      finishStock(latestStock)
+      finishBalances(latestBalances)
+      await flushPromises()
+      expect(router.currentRoute.value.query).toMatchObject({material:key,stock_q:'BOTH',order_q:'PO-1'})
+
+      await router.push({path,query:{factory:'huakang-c',view:'orders',material:key,day,stock_q:'BOTH'}})
+      await flushPromises()
+      balances.mockImplementationOnce(()=>new Promise(resolve=>{finishBalances=resolve}))
+      await wrapper.get('input[name=stock_order_q]').setValue('ABANDONED')
+      await wrapper.get('form[aria-label="查询订单余料"]').trigger('submit')
+      await wrapper.findAll('a').find(link=>link.text().includes('返回库存台账'))!.trigger('click')
+      await flushPromises()
+      finishBalances(latestBalances)
+      await flushPromises()
+      expect(router.currentRoute.value.query).toEqual({factory:'huakang-c',stock_q:'BOTH'})
+      expect(wrapper.get<HTMLInputElement>('input[name=stock_order_q]').element.value).toBe('')
+
+      const tab=(label:string)=>wrapper.findAll('nav[aria-label="物料库存工作视图"] button').find(button=>button.text()===label)!
+      await tab('订单领用汇总').trigger('click');await flushPromises()
+      const ledgerInput=wrapper.findAll<HTMLInputElement>('input').find(input=>input.isVisible()&&input.attributes('name')==='order_q')!
+      await ledgerInput.setValue('保留草稿')
+      await tab('收发记录').trigger('click');await flushPromises()
+      await tab('订单领用汇总').trigger('click');await flushPromises()
+      expect(tab('订单领用汇总').attributes('aria-pressed')).toBe('true')
+      expect(ledgerInput.isVisible()).toBe(true)
+      expect(ledgerInput.element.value).toBe('保留草稿')
     } finally {stock.mockRestore();balances.mockRestore();detail.mockRestore()}
+  })
+
+  it('restores applied stock filters on a fresh issue URL and returns to its original list',async()=>{
+    const stock=vi.spyOn(workspaceApi,'stockInventory').mockResolvedValue({day,page:1,page_size:50,total:0,data:[]})
+    const balances=vi.spyOn(workspaceApi,'orderStockBalances').mockResolvedValue({day,material:model,data:[{
+      line_id:order.line_id,order_no:'TARGET-ORDER',item_no:'PRODUCT',customer:'客户',locations:[],remaining_quantity:'2',received_quantity:'4',remaining_percent:'50',
+    }],total:21,page:2,page_size:20,internal_quantity:'0',outsourced_quantity:'2',total_quantity:'2'})
+    const router=createRouter({history:createMemoryHistory(),routes:[{path,component:CuttingOrdersPage,
+      props:{workspace:CUTTING_WORKSPACES.find(workspace=>workspace.path==='materials')}}]})
+    const filters={factory:'huakang-c',view:'orders',day,material:key,stock_q:'FAB',order_q:'TARGET',order_execution:'outsourced',order_page:'2'}
+    try {
+      await router.push({path,query:{...filters,line_id:order.line_id,focus_kind:'issue',focus_id:'original-issue'}});await router.isReady()
+      wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router]}});await flushPromises()
+      expect(ordersApi.read).toHaveBeenCalledWith(order.line_id)
+      expect(balances).not.toHaveBeenCalled()
+      await wrapper.get('a.cutting-stock-return').trigger('click');await flushPromises()
+      expect(router.currentRoute.value.query).toEqual(filters)
+      expect(balances).toHaveBeenLastCalledWith({q:'TARGET',execution:'outsourced',day,page:2,material:key})
+      expect(wrapper.get<HTMLInputElement>('input[name=stock_order_q]').element.value).toBe('TARGET')
+      expect(wrapper.get<HTMLSelectElement>('select[name=stock_execution]').element.value).toBe('outsourced')
+    } finally {stock.mockRestore();balances.mockRestore()}
   })
 
   it('rejects duplicate, foreign and malformed material links',()=>{

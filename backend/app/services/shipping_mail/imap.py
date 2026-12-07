@@ -53,7 +53,7 @@ def _connect(host: str, port: int, use_ssl: bool):
 
 def _identify(conn) -> None:
     """Send the IMAP ID command required by NetEase (163/126) mailboxes."""
-    imaplib.Commands['ID'] = ('AUTH',)
+    imaplib.Commands['ID'] = ('NONAUTH', 'AUTH')
     try:
         conn._simple_command(
             'ID',

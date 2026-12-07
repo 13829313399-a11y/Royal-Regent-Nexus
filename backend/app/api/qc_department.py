@@ -44,14 +44,14 @@ STATIC_FILES = {
     *EMPTY_ART_FILES,
     "qc-select.js", "qc-select.css",
     "qc-empty-state.js", "qc-empty-state.css", "qc-empty-motion.js",
-    "qc-mobile-entry.js", "qc-mobile-entry.css", "qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css",
+    "photo-swipe.js", "qc-mobile-entry.js", "qc-mobile-entry.css", "qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css",
     "qc-export-columns.js", "qc-report-workbook.js", "qc-report-workbook.css", "qc-review-workbook.js",
     "qc-daily-report.js", "qc-daily-report.css",
     "qc-weekly-templates.js", "qc-weekly-templates.css",
     "qc-monthly-templates.js", "qc-monthly-templates.css", "qc-issue-reports.js", "qc-issue-reports.css",
     "qc-approved-statistics.js", "qc-approved-statistics.css",
     "qc-inspection-print.js", "qc-inspection-print.css",
-    "index.html", "app.js", "style.css", "mobile.js", "mobile.css",
+    "index.html", "app.js", "style.css", "mobile.js", "mobile.css", "qc-mouse-pan.js",
     "qc-backend.js", "report_export.js", "ai-ocr.js", "nexus-integration.js", "qc-schedule.js", "qc-workflow.js", "qc-workflow.css", "qc-photo-paste.js", "qc-inspection-audit.js", "qc-inspection-sheet.js", "qc-inspection-sheet.css", "qc-inspection-summary.js", "qc-inspection-summary.css",
 }
 WRITE_PERMISSIONS = {
@@ -740,7 +740,7 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
         cancelled={r['id'] for r in source_rows if r.get('sourceStatus')=='cancelled'}
         all_items=result['items']
         task_methods={task['id']:task['method'] for task in tasks if task.get('methodConfirmed') is not False}
-        for item in all_items:item['inspectionMethod']=task_methods.get(item.get('workflowId'),'')
+        for item in all_items:item['inspectionMethod']=task_methods.get(item.get('workflowId'),item.get('inspectionMethod',''))
         for item in all_items:item['sourceCancelled']=item.get('sourceId') in cancelled or (item.get('sourceRecord') or {}).get('sourceStatus')=='cancelled'
         if view=='review':
             result['items']=[r for r in all_items if r.get('reviewState') in {'pending','approved'} or r.get('legacyCompleted')]
@@ -866,8 +866,10 @@ async def inspection_sheet_request(path, request, db, user, factory_id, *, deskt
         method={'save':service.save,'photos':service.add_photo,'remove-photo':service.remove_photo,'submit':service.submit}[parts[2]]
         if parts[2]=='photos':
             result=await run_in_threadpool(method,factory_id,parts[1],body,actor,include_upload_id=True)
-        else:
+        elif desktop_workbench:
             result=method(factory_id,parts[1],body,actor)
+        else:
+            result=await run_in_threadpool(method,factory_id,parts[1],body,actor)
     else:raise HTTPException(404,'接口不存在')
     return JSONResponse(result,headers=NO_CACHE)
 

@@ -224,7 +224,9 @@ describe('cutting workspace entry', () => {
       expect(router.currentRoute.value.query.factory).toBe('huakang-c')
     }
     const returnLink = wrapper!.get('header a.cutting-back')
-    expect(returnLink.text()).toBe('返回生产部')
+    expect(returnLink.text()).toBe('')
+    expect(returnLink.attributes('aria-label')).toBe('返回生产部')
+    expect(returnLink.attributes('title')).toBe('返回生产部')
     expect(wrapper!.get('header').text()).not.toContain('使用说明')
     await returnLink.trigger('click')
     await flushPromises()

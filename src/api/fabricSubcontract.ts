@@ -3,8 +3,9 @@ import { http } from '@/lib/http'
 export const processes = ['捆条', '贴合', '电绣', '丝印'] as const
 export type Process = typeof processes[number]
 export const stageLabels = {
-  SELECT: '选入原料', SEND: '原料实发', SIGN: '加工厂签收', DELIVER: '加工厂送达',
-  RECEIVE: '回仓点收', ISSUE: '领用发料', VOID: '更正凭证', SOURCE: '补录来源',
+  SELECT: '选入原料', ADD_INPUT: '追加投入', SEND: '原料实发', RAW_RETURN: '原料退回', REWORK: '退厂返工',
+  SIGN: '加工厂签收', DELIVER: '加工厂送达',
+  RECEIVE: '回仓点收', ISSUE: '领用发料', VOID: '更正凭证', SOURCE: '补录来源', CLOSE: '手动结单',
 } as const
 export type Stage = keyof typeof stageLabels
 export const actionLabels = {
@@ -17,19 +18,28 @@ export interface Material {
   id: string; item_code: string; item_name: string; unit: string; material_category: string
 }
 export interface Batch extends Material {
-  lot: string; roll_no: string; location: string; location_id: string; available?: string; output_id?: string
+  lot: string; roll_no: string; location: string; location_id: string; available?: string; output_id?: string; quality_status?: string
+}
+export interface ReworkBatch extends Batch {
+  available: string; rework_limit: string
 }
 export interface Output extends Material {
   planned: string; delivered: string; received: string; outstanding: string; undelivered: string; uncounted: string; available: string
+  closed_shortfall?: string; reworked?: string
 }
 export interface OrderEvent {
   id: string; kind: Stage; target_id: string; business_date: string; recorded_at: string; quantity: string; unit: string;
   item_name: string; voucher: string; actor: string; voided: boolean; reason?: string; stock_id?: string;
-  recipient?: string; destination?: string; remaining?: string; lot?: string; roll_no?: string; location?: string; batch?: Batch; output_id?: string
+  shortfalls?: { output_id: string; item_name: string; quantity: string; unit: string }[]
+  recipient?: string; destination?: string; remaining?: string; returnable?: string; legacy?: boolean
+  lot?: string; roll_no?: string; location?: string; batch?: Batch; output_id?: string
 }
 export interface SubOrder {
+  customer_name?: string
   id: string; process: Process; processor: Processor; business_date: string; due_date: string; source_no: string; previous_order_id?: string | null;
-  inputs: (Batch & { planned: string; sent: string })[]; outputs: Output[]; batches: Batch[]; events: OrderEvent[]
+  inputs: (Batch & { planned: string; sent: string; returned?: string; net_sent?: string })[]
+  outputs: Output[]; batches: Batch[]; rework_batches?: ReworkBatch[]; events: OrderEvent[]
+  closure?: OrderEvent | null
   other_movements: { id: string; kind: 'ISSUE'|'TRANSFER'|'RETURN'|'CORRECTION'; business_date: string; actor: string;
     voucher: string; recipient: string; destination: string; item_name: string; quantity: string; unit: string; reversed: boolean }[]
 }

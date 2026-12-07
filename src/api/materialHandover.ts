@@ -24,7 +24,7 @@ export interface HandoverDocument {
   code_version: number; code: string; data: HandoverData; warnings: string[]; evidence: Record<string, unknown>
   engine: string; raw_text: string; file_name: string; source_sha256: string; confirmed_at: string; created_at: string
   progress: Record<string, { processed: string; remaining: string }>; processing_status: 'PENDING' | 'PARTIAL' | 'COMPLETE'
-  movements: { operation_id: string; line_id: string; quantity: string; business_date: string; reversed: boolean; manual_reference?: string }[]
+  movements: { operation_id?: string; line_id: string; quantity: string; business_date: string; reversed: boolean; manual_reference?: string }[]
   receipt_observations?: HandoverReceiptObservation[]
   receipt_rejection?: HandoverRejectionSummary
   prior_receipts?: Record<string, { items: HandoverPriorReceipt[]; review_token: string }>
@@ -110,6 +110,7 @@ export interface PendingDeliveries { total: number; items: PendingDelivery[]; li
 export interface HandoverIssuer { id: string; name: string; kind: 'SUPPLIER' | 'REQUESTOR'; active: number; revision: number; expires_at: string; created_at: string; token?: string; supplier_id?: string; supplier_code?: string; replayed?: boolean }
 export interface HandoverWorkspace { factory_id: string; inventory: WarehouseOperationsWorkspace; can_operate: boolean; can_manage: boolean; can_read_purchase?: boolean; materials: { id: string; code: string; name: string }[]; suppliers?: MasterRecord[] }
 export interface HandoverPurchaseSource {
+  customer_name?: string
   id: string; revision: number; receipt_count: number; remaining: string | null; received: string
   order_no: string; production_no: string; plan_no: string; contract_no: string; supplier: string
   item_code: string; item_name: string; unit: string; can_receive: boolean; suggested: boolean
@@ -165,6 +166,7 @@ export interface HandoverPosting {
     difference_reason?: string
     procurement_pending_reason?: string
     receipt_counts?: ReceiptCounts
+    customer_name?: string
   }[]
 }
 export interface HandoverSave { request_id: string; expected_revision: number; data: HandoverData }

@@ -269,6 +269,9 @@ def user(permissions, department="sales-business", factory="huaxing"):
 
 @pytest.fixture
 def client(db, monkeypatch):
+    # Formal confirmations also look up the customer workbook inside this transaction.
+    from app.models.buzzbee_schedule import BuzzBeeScheduleBook
+    BuzzBeeScheduleBook.__table__.create(db.get_bind(), checkfirst=True)
     from app.services import business_authz
     monkeypatch.setattr(business_authz.settings, "authz_mode", "enforce")
     # Auth audit's unrelated tables need not be present in this isolated domain database.

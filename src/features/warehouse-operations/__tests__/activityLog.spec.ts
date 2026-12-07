@@ -32,6 +32,17 @@ beforeEach(() => { vi.clearAllMocks(); search.value = ''; auth = reactive({ curr
 afterEach(() => { wrapper?.unmount(); document.body.innerHTML = '' })
 
 describe('activity time and evidence', () => {
+  it('describes subcontract rework as an outward movement and resolves historical raw returns by their send', () => {
+    const send = row('fb-send')
+    send.data.subcontract_order_id = 'WW-1'
+    send.data.subcontract_stage = 'SEND'
+    const raw = row('old-return', {kind:'RETURN'})
+    raw.data.original_id = send.id
+    const rework = row('rework', {kind:'SUB_REWORK'})
+    rework.data.counterparty = '双禾'
+    expect(activitySummary(rework)).toBe('委外退厂返工 2 码 · 双禾')
+    expect(filterActivity([send,raw,rework], {...defaults, search:'委外原料退回'}).map(r => r.id)).toEqual([raw.id])
+  })
   it('sorts by actual operation time, normalizes Beijing dates and keeps unknown times last', () => {
     expect(operationTime('2026-10-12T17:00:00Z')).toBe('2026-10-13 01:00:00')
     expect(operationTime('2026-10-13T09:00:00')).toBe('2026-10-13 09:00:00')
@@ -72,7 +83,7 @@ describe('read-only fabric activity page', () => {
     expect(view.get('.activity-footer').text()).toContain('显示 1–1')
     search.value = '不存在'; await flushPromises()
     expect(view.text()).toContain('没有符合条件的记录')
-    await view.findAll('button').find(b => b.text() === '重置筛选')!.trigger('click')
+    await view.findAll('button').find(b => b.text() === '清空筛选')!.trigger('click')
     expect(search.value).toBe(''); expect(view.findAll('tbody tr')).toHaveLength(50)
     view.getComponent(DateRangeFilter).vm.$emit('update:modelValue', { start: parseDate('2026-10-13'), end: parseDate('2026-10-13') }); await flushPromises()
     expect(view.findAll('tbody tr')).toHaveLength(50)

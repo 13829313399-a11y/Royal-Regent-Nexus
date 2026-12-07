@@ -4,18 +4,25 @@ import SectionPanel from '@/components/common/SectionPanel.vue'
 import PageHeader from '@/components/common/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 import { computed, inject, nextTick, onMounted, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate, routeLocationKey } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, routeLocationKey, RouterLink } from 'vue-router'
+import { getActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
 import { cuttingApi, errorMessage, type Access, type Kind, type MasterRecord, type MaterialData, type ResourceData, type BomData, type SaveCommand, type StateCommand } from './api'
 import CuttingCalendarEditor from './CuttingCalendarEditor.vue'
 import CuttingBomImport from './CuttingBomImport.vue'
 import { CUTTING_FACTORY } from './navigation'
-import CuttingVisualCard from './CuttingVisualCard.vue'
 import { workspaceApi } from './workspaceApi'
 const masterStats=ref<{bom:number;draft:number;material:number;resource:number}>()
 const statsError=ref('')
 const calendarView=ref(false)
 const queryId=`cutting-master-query-${useId()}`
 const route=inject(routeLocationKey,undefined)
+const pinia=getActivePinia()
+const auth=pinia?useAuthStore(pinia):undefined
+const canReadEngineering=computed(()=>auth?.canAny(['engineering_bom:read'],CUTTING_FACTORY,'engineering')===true)
+function engineeringLink(source:NonNullable<BomData['engineering_source']>){
+  return {path:'/modules/engineering/bom',query:{factory:CUTTING_FACTORY,source_bom:source.bom_id,source_version:String(source.version)}}
+}
 async function loadStats(){
   const ticket=generation
   try{const value=await workspaceApi.masters();if(alive&&ticket===generation){masterStats.value=value;statsError.value=''}}
@@ -49,6 +56,7 @@ const access = ref<Access | null>(null)
 const loading = ref(true), saving = ref(false), editor = ref(false)
 const error = ref(''), notice = ref(''), query = ref(''), code = ref(''), reason = ref('')
 const kind = ref<Kind>('bom'), records = ref<MasterRecord[]>([]), editing = ref<MasterRecord | null>(null)
+const createLabel=computed(()=>calendarView.value?'新增执行方及日历':{bom:'新增 BOM 草稿',material:'新增物料',resource:'新增执行方'}[kind.value])
 const page = ref(1), total = ref(0)
 const appliedQuery=ref('')
 const material = reactive<MaterialData>({ name: '', category: 'fabric', unit: '', specification: '', color: '', source_reference: '' })
@@ -246,34 +254,40 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
 <template>
   <section class="cutting-page cutting-review-page cutting-master">
     <PageHeader title="基础资料" description="登记物料、执行方及工程生产 BOM；修订保留原版本。"></PageHeader>
-    <p class="cutting-notice">BOM 由工程核对并发布；物料与执行方分别维护版本，工作日历沿用执行方资料。历史订单保留原 BOM，不自动改用新版本。</p>
     <p v-if="error" role="alert" class="cutting-error">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
     <Button variant="outline" v-if="pending" type="button" :disabled="saving" @click="executePending">重试原操作</Button>
     <a v-if="pending && needsLogin" href="/login" target="_blank" rel="noopener noreferrer">在新标签页重新登录</a>
     <nav class="cutting-section-nav cutting-subnav" aria-label="基础资料分类"><Button variant="outline" v-for="(label, key) in labels" :key="key" :disabled="saving || !!pending" :aria-pressed="kind === key&&!calendarView" @click="switchKind(key)">{{ label }}</Button><Button variant="outline" :disabled="saving||!!pending" :aria-pressed="calendarView" @click="showCalendar">工作日历</Button></nav>
+    <dl v-if="available" class="cutting-master-counts" aria-label="基础资料汇总">
+      <div><dt>产品 BOM</dt><dd>{{masterStats?.bom??'—'}} 项</dd></div>
+      <div><dt>待发布草稿</dt><dd>{{masterStats?.draft??'—'}} 项</dd></div>
+      <div><dt>有效物料</dt><dd>{{masterStats?.material??'—'}} 项</dd></div>
+      <div><dt>有效执行方</dt><dd>{{masterStats?.resource??'—'}} 个</dd></div>
+    </dl>
     <div v-if="available&&!loading" class="cutting-review-filters">
-      <div class="cutting-master-toolbar"><form @submit.prevent="load(true)"><label :for="queryId">编码／名称／货号 <input :id="queryId" v-model="query" name="q" maxlength="80" /></label><Button :disabled="saving || !!pending">查询</Button></form><Button v-if="canEdit" :disabled="saving || !!pending" type="button" variant="outline" @click="openEditor()">新增资料</Button><span v-else>当前为只读</span></div>
-    </div>
-    <div v-if="available" class="cutting-visual-grid">
-      <CuttingVisualCard title="产品与配套 BOM" :value="masterStats?.bom??'—'" unit="项" :status="`待发布草稿 ${masterStats?.draft??'—'} 项`" :unavailable="saving||!!pending" @detail="switchKind('bom')"><p class="cutting-muted">工程核对与发布，保留来源及执行版本；旧订单不自动切换新版本。</p></CuttingVisualCard>
-      <CuttingVisualCard title="物料与单位" :value="masterStats?.material??'—'" unit="项有效物料" :unavailable="saving||!!pending" @detail="switchKind('material')"><p class="cutting-muted">物料编码、规格与基本单位。领料申请单位沿用选用的 BOM 行。</p></CuttingVisualCard>
-      <CuttingVisualCard title="本厂与外发资源" :value="masterStats?.resource??'—'" unit="个有效执行方" :unavailable="saving||!!pending" @detail="switchKind('resource')"><p class="cutting-muted">本厂裁剪与外发裁剪分开维护，保留执行方版本。</p></CuttingVisualCard>
-      <CuttingVisualCard title="工作日历" value="按执行方" unit="维护" :unavailable="saving||!!pending" @detail="showCalendar"><p class="cutting-muted">核对工作周、例外日期及准备周期；已发布计划保留原依据。</p></CuttingVisualCard>
+      <div class="cutting-master-search"><form class="order-toolbar cutting-compact-query" @submit.prevent="load(true)"><label :for="queryId">编码／名称／货号 <input :id="queryId" v-model="query" name="q" maxlength="80" /></label><Button :disabled="saving || !!pending">查询</Button></form><Button v-if="canEdit" :disabled="saving || !!pending" type="button" variant="outline" @click="openEditor()">{{createLabel}}</Button><span v-else class="cutting-muted">当前为只读</span></div>
     </div>
     <p v-if="statsError" role="alert">统计暂不可用：{{statsError}}</p>
     <CuttingBomImport v-if="available && kind === 'bom' && canEdit && !editor && !transition && !pending"
       ref="bomImport" @imported="showImportedBom" />
     <SectionPanel class="cutting-content-panel" :title="calendarView?'工作日历':labels[kind]">
+      <details v-if="available&&kind==='bom'&&!calendarView" class="cutting-comparison"><summary>BOM 发布与版本</summary><p class="cutting-muted">BOM 由工程核对并发布。历史订单保留原执行版本。</p></details>
       <p v-if="calendarView" class="cutting-notice">未配置日历时按周一至周六工作、周日休息。休息、调休或加班需登记例外及依据；日历修订会提示关联计划复核，不自动改写已发布日期。</p><p v-if="loading" role="status" class="cutting-master-message">正在读取基础资料…</p>
       <div v-else-if="!available" class="cutting-master-message"><p>{{ access ? '基础资料尚未启用，请由管理员完成迁移与启用。' : '基础资料暂不可读取，请检查账号权限或服务状态。' }}</p><Button variant="outline" type="button" @click="load()">重新检查</Button></div>
       <template v-else>
-        <div class="cutting-table-scroll" tabindex="0" role="region" aria-label="业务明细，可横向滚动"><table><thead><tr><th>编码</th><th>名称</th><th>{{calendarView?'工作周／例外':kind==='bom'?'货号／款式／配套':kind==='material'?'规格／颜色／单位':'执行方式／准备周期'}}</th><th>版本</th><th>状态</th><th>资料来源</th><th>操作</th></tr></thead><tbody>
-          <tr v-for="row in records" :key="row.id"><td>{{ row.code }}</td><td>{{ row.data.name }}<p v-if="(row.data as BomData).engineering_source" class="cutting-muted">工程来源 V{{ (row.data as BomData).engineering_source?.version }}</p></td><td>
+        <div class="cutting-table-scroll" tabindex="0" role="region" aria-label="业务明细，可横向滚动"><table><thead><tr><th>编码</th><th>名称</th><th>{{calendarView?'工作周／例外':kind==='bom'?'货号／款式／配套':kind==='material'?'规格／颜色／单位':'执行方式／准备周期'}}</th><th>{{kind==='bom'?'裁床执行版本':'版本'}}</th><th>{{kind==='bom'?'发布状态':'状态'}}</th><th>资料来源</th><th>操作</th></tr></thead><tbody>
+          <tr v-for="row in records" :key="row.id"><td>{{ row.code }}</td><td>{{ row.data.name }}</td><td>
             <template v-if="calendarView&&'execution' in row.data">{{row.data.calendar?row.data.calendar.weekdays.map(d=>'周'+['一','二','三','四','五','六','日'][d-1]).join('、'):'默认周一至周六'}}<br />{{row.data.calendar?.exceptions.length??0}} 个例外日期 · 准备 {{row.data.preparation_workdays??3}} 个工作日</template>
             <template v-else-if="'parts' in row.data">{{row.data.item_no}}<br />{{row.data.style}} / {{row.data.color}}<br />{{row.data.parts.length}} 种裁片 · {{row.data.requirements.filter(r=>r.required_for_cutting).length}} 项裁剪必需料</template>
             <template v-else-if="'unit' in row.data">{{row.data.specification}} / {{row.data.color}}<br />{{row.data.unit}}</template>
             <template v-else-if="'execution' in row.data">{{row.data.execution==='internal'?'本厂裁剪':'外发裁剪'}}<br />准备 {{row.data.preparation_workdays??3}} 个工作日</template>
-          </td><td>V{{ row.version }}</td><td><StatusPill :label="statuses[row.status]" class="whitespace-nowrap" compact /></td><td>{{ row.data.source_reference }}</td><td><div class="cutting-master-actions">
+          </td><td>V{{ row.version }}</td><td><StatusPill :label="statuses[row.status]" class="whitespace-nowrap" compact /></td><td>
+            <template v-if="'engineering_source' in row.data&&row.data.engineering_source">
+              <p>工程来源 V{{row.data.engineering_source.version}}</p>
+              <RouterLink v-if="canReadEngineering" class="cutting-detail-link" :to="engineeringLink(row.data.engineering_source)">查看工程原版</RouterLink>
+            </template>
+            <p class="cutting-muted">{{row.data.source_reference}}</p>
+          </td><td><div class="cutting-master-actions">
             <Button variant="outline" :disabled="saving || !!pending" @click="showHistory(row)">版本记录</Button><Button variant="outline" v-if="canEdit && row.status !== 'inactive' && !(row.data as BomData).engineering_source" :disabled="saving || !!pending" @click="openEditor(row)">{{ calendarView?'设置日历':row.kind === 'bom' ? '修订草稿' : '修订' }}</Button>
             <Button variant="outline" v-if="row.kind === 'bom' ? row.status === 'draft' && can('bom_publish') : can('master_write')" :disabled="saving || !!pending" @click="openTransition(row)">{{ row.kind === 'bom' ? '发布' : row.status === 'active' ? '停用' : '启用' }}</Button>
           </div></td></tr>
@@ -310,6 +324,7 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
       <div v-if="(revision.data as BomData).engineering_source" class="cutting-notice">
         <p>工程来源 V{{ (revision.data as BomData).engineering_source?.version }} · 审核人 {{ (revision.data as BomData).engineering_source?.actor_id }} · {{ businessTime((revision.data as BomData).engineering_source!.occurred_at) }}</p>
         <p class="break-all">工程审核记录 {{ (revision.data as BomData).engineering_source?.event_id }} · 新执行版本由工程部生成。</p>
+        <RouterLink v-if="canReadEngineering" class="cutting-detail-link" :to="engineeringLink((revision.data as BomData).engineering_source!)">查看工程原版</RouterLink>
         <details>
           <summary>原工程行对应关系</summary>
           <ul>

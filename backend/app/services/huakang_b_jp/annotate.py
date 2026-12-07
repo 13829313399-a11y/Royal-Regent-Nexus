@@ -26,7 +26,7 @@ def annotate(result, schedule_ref, price_table):
             # 排期表里有这个货号的资料，直接带出；装箱数以本单长货号为准（不同包装版本装箱数不同）
             o['item_t'] = detail.get('货号') or baby
             o['sub_item_t'] = detail.get('子货号') or ''
-            o['product_t'] = str(o.get('description') or '').strip() or detail.get('产品名称') or ''
+            o['product_t'] = str(detail.get('产品名称') or '').strip() or str(o.get('description') or '').strip()
             carton_raw = case_pack or detail.get('装箱数') or ''
         else:
             # 新货号：按排期表「货号 名称」「货号 后缀」的格式用邮件内容拼

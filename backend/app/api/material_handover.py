@@ -31,7 +31,7 @@ def public_result(result):
     data = result['data']
     lines = [{**line, 'purchase_detail_id': ''} for line in data['lines']]
     return {**{k: v for k, v in result.items() if k not in {'receipt_observations', 'receipt_rejection', 'prior_receipts', 'revoked_receipt_links'}}, 'data': {**data, 'lines': lines},
-        'movements': [{k: v for k, v in movement.items() if k not in {'actor_name', 'batch_id', 'manual_reference'}}
+        'movements': [{k: movement[k] for k in ('business_date', 'line_id', 'kind', 'quantity', 'reversed')}
         for movement in result.get('movements', [])]}
 
 

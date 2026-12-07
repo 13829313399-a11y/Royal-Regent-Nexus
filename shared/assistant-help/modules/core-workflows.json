@@ -48,7 +48,7 @@
       {
         "path": "backend/app/services/work_center/service.py",
         "symbol": "actionable",
-        "sha256": "97f4216074fed28affdbdf213eeef306ad138490b8e1ea91880fe4ca738c6886"
+        "sha256": "b829dd773dc874f736a79fb7f191fc53431fbb37861b51dfe80e018fcc73a802"
       }
     ],
     "knowledge_version": "2026.10.26-core-workflows-v1",
@@ -174,12 +174,12 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def amend",
-        "sha256": "69c871c3c4d487df0e92fbb051a48d5b76e42538cf14da9b634d1d011aa62178"
+        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def _apply_jakks_cancellation",
-        "sha256": "69c871c3c4d487df0e92fbb051a48d5b76e42538cf14da9b634d1d011aa62178"
+        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
       }
     ],
     "knowledge_version": "2026.12.02-order-source-review",
@@ -230,7 +230,7 @@
       {
         "path": "src/views/CartonProcurementView.vue",
         "symbol": "inventoryMoneySummary",
-        "sha256": "08d07b5e9c0bdcb5866308a2a20566f658ead15fb90d71aeb28518b5fd8c2da2"
+        "sha256": "c13cdbed8e807a59bc1d9b713dee6c479a9ecb38bf21028db8bdd64e65c24681"
       },
       {
         "path": "backend/app/services/carton_inventory_report.py",

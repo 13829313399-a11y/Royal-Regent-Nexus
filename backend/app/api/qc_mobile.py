@@ -1,4 +1,4 @@
-"""Scoped phone entry: a one-use QR grants inspection access, never a Nexus session."""
+"""Role-scoped phone grants backed by the issuing Nexus session."""
 import asyncio
 import base64
 import hashlib
@@ -10,12 +10,14 @@ import socket
 import sqlite3
 import time
 from contextlib import contextmanager
+from errno import EADDRINUSE
 from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
@@ -32,8 +34,8 @@ COOKIE = "qc_mobile_session"
 TTL = 8 * 60 * 60
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 HEADERS = {**NO_CACHE, "Referrer-Policy": "no-referrer"}
-SHARED_ASSETS = frozenset({"qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css"})
-MOBILE_ASSETS = frozenset({"index.html", "app.js", "app.css", "icon.svg", "remote.js"}) | SHARED_ASSETS
+SHARED_ASSETS = frozenset({"qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css", "qc-layer-back.js", "photo-swipe.js"})
+MOBILE_ASSETS = frozenset({"index.html", "app.js", "app.css", "icon.svg", "remote.js", "photo-gallery.js", "inspector.js"}) | SHARED_ASSETS
 MOBILE_READY = {"service": "qc-mobile", "ready": True}
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
@@ -44,6 +46,12 @@ def production():
 
 def configured_origin():
     origin = settings.qc_mobile_public_origin.strip().rstrip("/")
+    if not origin and not production() and settings.qc_mobile_lan_interface:
+        if settings._qc_mobile_lan_bind_errno == EADDRINUSE:
+            raise HTTPException(503, "手机入口端口被占用，请释放端口后重新扫码")
+        if settings._qc_mobile_lan_bind_errno is not None:
+            raise HTTPException(503, "手机入口无法启动，请检查监听端口")
+        raise HTTPException(503, "手机入口正在等待 Wi-Fi，请在电脑连上 Wi-Fi 后重新生成二维码")
     try:
         parsed = urlsplit(origin)
         port = parsed.port
@@ -111,7 +119,14 @@ def store():
     with sqlite3.connect(path, timeout=10) as conn:
         path.chmod(0o600)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, ticket_hash TEXT UNIQUE, session_hash TEXT UNIQUE, parent_session TEXT NOT NULL, actor TEXT NOT NULL, auth_version INTEGER NOT NULL, factory TEXT NOT NULL, ticket_expires REAL NOT NULL, session_expires REAL NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pairing_roles (
+            grant_id TEXT PRIMARY KEY REFERENCES grants(id) ON DELETE CASCADE,
+            mode TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS inspector_devices (
+            session_hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES grants(id) ON DELETE CASCADE,
+            expires REAL NOT NULL)""")
         conn.execute("DELETE FROM grants WHERE ticket_expires < ? AND session_expires < ?", (time.time(), time.time()))
         conn.commit()
         yield conn
@@ -141,6 +156,10 @@ async def body(request, limit=4096):
         raise HTTPException(400, "无效 JSON") from None
 
 
+async def pairing_body(request: Request):
+    return await body(request)
+
+
 def validate(grant, db, request):
     parent = db.get(AuthSession, grant["parent_session"])
     user = authenticated_session_user(db, parent, method=request.method, path=request.url.path)
@@ -157,6 +176,14 @@ def phone(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(401, "请从验货台重新扫码")
     with store() as conn:
         grant = conn.execute("SELECT * FROM grants WHERE session_hash=? AND session_expires>?", (digest(token), time.time())).fetchone()
+        if grant:
+            grant = {**dict(grant), "mode": "clerk"}
+        else:
+            device = conn.execute("""SELECT g.*, d.expires AS device_expires FROM inspector_devices d
+                JOIN grants g ON g.id=d.grant_id WHERE d.session_hash=? AND d.expires>?""",
+                (digest(token), time.time())).fetchone()
+            if device:
+                grant = {**dict(device), "mode": "inspector", "session_expires": device["device_expires"]}
     if not grant:
         raise HTTPException(401, "移动验货已过期，请重新扫码")
     return dict(grant), validate(grant, db, request)
@@ -181,6 +208,8 @@ async def check_lan_entry(parsed, port):
         with socket.socket(family) as probe:
             probe.bind((host, 0))
     except OSError as exc:
+        if settings.qc_department_managed and settings.qc_mobile_lan_interface:
+            raise HTTPException(503, "电脑正在切换 Wi-Fi，请稍后重新生成二维码") from exc
         raise HTTPException(503, "移动验货地址已不在这台电脑上，请更新 Wi-Fi 地址后重启") from exc
     authority = f"[{address}]" if address.version == 6 else str(address)
     try:
@@ -194,29 +223,74 @@ async def check_lan_entry(parsed, port):
     raise HTTPException(503, "手机专用服务未就绪，请确认移动验货服务已启动")
 
 
+async def pairing_origin(factory):
+    if production():
+        origin, _ = configured_origin()
+        await production_dependencies_ready(factory)
+        return origin
+
+    following_wifi = settings.qc_department_managed and settings.qc_mobile_lan_interface
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            origin, parsed = configured_origin()
+            await check_lan_entry(parsed, parsed.port)
+            if following_wifi and origin != settings.qc_mobile_public_origin:
+                raise HTTPException(503, "电脑正在切换 Wi-Fi，请稍后重新生成二维码")
+            return origin
+        except HTTPException:
+            if not following_wifi or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(0.25)
+
+
 @router.post("/pairings")
 async def create_pairing(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user)):
     data = await body(request)
-    if set(data) != {"factory"} or data["factory"] not in COMPANIES:
+    mode = data.get("mode", "clerk")
+    if set(data) - {"factory","mode"} or not isinstance(data.get("factory"),str) or data["factory"] not in COMPANIES or mode not in ("inspector","clerk"):
         raise HTTPException(422, "请选择有效厂区")
     factory = data["factory"]
     _ensure_permission(db, user, "qc_inspection:read", factory)
     _ensure_permission(db, user, "qc_inspection:result_write", factory)
-    origin, parsed = configured_origin()
-    if production():
-        await production_dependencies_ready(factory)
-    else:
-        await check_lan_entry(parsed, parsed.port)
+    origin = await pairing_origin(factory)
     import qrcode
     token, pairing_id = secrets.token_urlsafe(32), secrets.token_hex(16)
-    expires = time.time() + 300
+    expires = time.time() + (3600 if mode == "inspector" else 300)
     with store() as conn:
-        conn.execute("DELETE FROM grants WHERE parent_session=? AND factory=? AND claimed=0", (request.state.auth_session_id, factory))
+        conn.execute("BEGIN IMMEDIATE")
+        # Retiring a QR must not terminate previously claimed devices.
+        conn.execute("""UPDATE pairing_roles SET revoked=1 WHERE mode=? AND grant_id IN
+            (SELECT id FROM grants WHERE parent_session=? AND factory=?)""",
+            (mode, request.state.auth_session_id, factory))
+        if mode == "clerk":
+            conn.execute("""DELETE FROM grants WHERE parent_session=? AND factory=? AND claimed=0
+                AND NOT EXISTS (SELECT 1 FROM pairing_roles WHERE grant_id=grants.id)""",
+                (request.state.auth_session_id, factory))
         conn.execute("INSERT INTO grants(id,ticket_hash,parent_session,actor,auth_version,factory,ticket_expires) VALUES(?,?,?,?,?,?,?)", (pairing_id, digest(token), request.state.auth_session_id, user.id, user.authorization_version, factory, expires))
+        conn.execute("INSERT INTO pairing_roles(grant_id,mode) VALUES(?,?)",(pairing_id,mode))
     url = origin + "/api/qc-mobile/app/#pair=" + token
     output = io.BytesIO()
     qrcode.make(url).save(output, format="PNG")
-    return JSONResponse({"id": pairing_id, "url": url, "qr": "data:image/png;base64," + base64.b64encode(output.getvalue()).decode(), "expiresAt": expires, "factory": factory, "actor": user.display_name or user.username}, headers=HEADERS)
+    return JSONResponse({"id": pairing_id, "url": url, "qr": "data:image/png;base64," + base64.b64encode(output.getvalue()).decode(), "expiresAt": expires, "factory": factory, "actor": user.display_name or user.username, "mode": mode, "maxClaims": 10 if mode=="inspector" else 1, "claimCount": 0, "revoked": False}, headers=HEADERS)
+
+
+@router.get("/pairings/{identifier}/status")
+@router.post("/pairings/{identifier}/revoke")
+async def manage_pairing(identifier: str, request: Request, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    if request.method == "POST":
+        await body(request)
+    with store() as conn:
+        row = conn.execute("""SELECT g.*,r.mode,r.revoked FROM grants g JOIN pairing_roles r ON r.grant_id=g.id
+            WHERE g.id=? AND g.parent_session=? AND g.actor=?""",
+            (identifier,request.state.auth_session_id,user.id)).fetchone()
+        if not row:
+            raise HTTPException(404,"未找到此二维码，请换码")
+        _ensure_permission(db,user,"qc_inspection:result_write",row["factory"])
+        revoked = bool(row["revoked"]) or request.method=="POST"
+        if request.method=="POST":
+            conn.execute("UPDATE pairing_roles SET revoked=1 WHERE grant_id=?", (identifier,))
+        return JSONResponse({"claimCount":row["claimed"], "revoked":revoked}, headers=HEADERS)
 
 
 @router.get("/health")
@@ -232,19 +306,26 @@ async def production_health(request: Request):
 
 
 @router.post("/exchange")
-async def exchange(request: Request, db: Session = Depends(get_db)):
-    data = await body(request)
+def exchange(request: Request, db: Session = Depends(get_db), data=Depends(pairing_body)):
     if set(data) != {"ticket"} or not isinstance(data["ticket"], str) or not TOKEN.fullmatch(data["ticket"]):
         raise HTTPException(422, "二维码无效，请重新生成")
     token = secrets.token_urlsafe(32)
     with store() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        grant = conn.execute("SELECT * FROM grants WHERE ticket_hash=? AND claimed=0 AND ticket_expires>?", (digest(data["ticket"]), time.time())).fetchone()
+        grant = conn.execute("""SELECT g.*,COALESCE(r.mode,'clerk') AS mode FROM grants g
+            LEFT JOIN pairing_roles r ON r.grant_id=g.id WHERE ticket_hash=? AND ticket_expires>?
+            AND COALESCE(r.revoked,0)=0 AND claimed < CASE WHEN r.mode='inspector' THEN 10 ELSE 1 END""",
+            (digest(data["ticket"]), time.time())).fetchone()
         if not grant:
             raise HTTPException(401, "二维码已使用或过期，请在电脑重新生成")
         validate(grant, db, request)
-        conn.execute("UPDATE grants SET claimed=1,session_hash=?,session_expires=? WHERE id=?", (digest(token), time.time()+TTL, grant["id"]))
-    response = JSONResponse({"ok": True}, headers=HEADERS)
+        expires = time.time()+TTL
+        if grant["mode"]=="inspector":
+            conn.execute("INSERT INTO inspector_devices VALUES(?,?,?)",(digest(token),grant["id"],expires))
+            conn.execute("UPDATE grants SET claimed=claimed+1,session_expires=? WHERE id=?",(expires,grant["id"]))
+        else:
+            conn.execute("UPDATE grants SET claimed=1,session_hash=?,session_expires=? WHERE id=?", (digest(token), expires, grant["id"]))
+    response = JSONResponse({"ok": True, "scope": grant["id"]}, headers=HEADERS)
     response.set_cookie(COOKIE, token, max_age=TTL, path="/api/qc-mobile", httponly=True, samesite="strict", secure=production() or settings.effective_session_cookie_secure)
     return response
 
@@ -252,31 +333,54 @@ async def exchange(request: Request, db: Session = Depends(get_db)):
 @router.get("/context")
 def context(auth=Depends(phone)):
     grant, user = auth
-    return JSONResponse({"factory": grant["factory"], "actor": {"id": user.id, "name": user.display_name or user.username}, "scope": grant["id"], "expiresAt": grant["session_expires"]}, headers=HEADERS)
+    return JSONResponse({"factory": grant["factory"], "actor": {"id": user.id, "name": user.display_name or user.username}, "mode": grant["mode"], "scope": grant["id"], "expiresAt": grant["session_expires"]}, headers=HEADERS)
 
 
 @router.post("/logout")
-async def logout(request: Request, auth=Depends(phone)):
-    await body(request)
+def logout(request: Request, auth=Depends(phone), _body=Depends(pairing_body)):
     with store() as conn:
-        conn.execute("DELETE FROM grants WHERE id=?", (auth[0]["id"],))
+        if auth[0]["mode"]=="inspector":
+            conn.execute("DELETE FROM inspector_devices WHERE session_hash=?",(digest(request.cookies[COOKIE]),))
+        else:
+            conn.execute("DELETE FROM grants WHERE id=?", (auth[0]["id"],))
     response = JSONResponse({"ok": True}, headers=HEADERS)
     response.delete_cookie(COOKIE, path="/api/qc-mobile")
     return response
 
 
+def entry_detail(factory, entry_id):
+    with qc_inspection_sheet.store() as conn:
+        row = qc_inspection_sheet.get(conn, factory, entry_id)
+        item = qc_inspection_sheet.unpack(conn, row)
+    return JSONResponse(item, headers=HEADERS)
+
+
 @router.api_route("/sheet/{path:path}", methods=["GET", "POST"])
 async def sheet(path: str, request: Request, db: Session = Depends(get_db), auth=Depends(phone)):
     grant, user = auth
+    expected_scope = request.headers.get("x-qc-mobile-scope")
+    if expected_scope is not None and expected_scope != grant["id"]:
+        raise HTTPException(409, "手机扫码会话已切换，请刷新后核对当前账号和厂区")
+    if request.method=="POST" and grant["mode"]=="inspector":
+        match = re.fullmatch(r"entries/([^/]+)/(inspector-capture|inspector-remove-photo|inspector-result)",path)
+        if not match:
+            raise HTTPException(403,"验货人员不能操作文员表单")
+        entry_id, action = match.groups()
+        operations = {"inspector-capture":qc_inspection_sheet.add_photo,
+                      "inspector-remove-photo":qc_inspection_sheet.inspector_remove_photo,
+                      "inspector-result":qc_inspection_sheet.inspector_result}
+        capture = action=="inspector-capture"
+        data = await body(request, 15*1024*1024 if capture else 4096)
+        result = await run_in_threadpool(operations[action],grant["factory"],entry_id,data,
+            {"id":user.id,"name":user.display_name or user.username},**({"capture":True} if capture else {}))
+        return JSONResponse(result,headers=HEADERS)
     permitted = (request.method == "GET" and (path in {"entries", "options"} or re.fullmatch(r"entries/[^/]+(?:/photos/[^/]+|/photo-info)?", path))) or (request.method == "POST" and re.fullmatch(r"entries/[^/]+/(save|photos|remove-photo|submit|photo-annotations)", path))
     if not permitted:
         raise HTTPException(404, "移动验货未开放此操作")
     if request.method == "POST":
         await body(request, 15*1024*1024 if path.endswith("/photos") else 1024*1024)
     if request.method == "GET" and re.fullmatch(r"entries/[^/]+", path):
-        with qc_inspection_sheet.store() as conn:
-            item = qc_inspection_sheet.unpack(conn, qc_inspection_sheet.get(conn, grant["factory"], path.split('/')[1]))
-        return JSONResponse(item, headers=HEADERS)
+        return await run_in_threadpool(entry_detail, grant["factory"], path.split('/')[1])
     response = await inspection_sheet_request(path, request, db, user, grant["factory"])
     if request.method == "POST" and path.endswith("/photos"):
         response.headers.update(HEADERS)

@@ -11,13 +11,14 @@ from app.models.warehouse_operations import WarehouseOperation
 from app.services import fabric_receiving as receiving
 from app.services import warehouse_operations as operations
 from app.services.fabric_receipt_corrections import reversal_rows
+from app.services.fabric_receipt_metadata import ReceiptMetadata, events
 from app.services.fabric_receipt_pricing import purchase_price_reference
 
 
 def operation_batch(entry):
     body = entry['data']
     return dict(id=entry['id'], quantity=body['quantity'], location=body.get('location', ''),
-                dye_lot=body.get('lot', ''), roll_no=body.get('roll_no', ''), quality_status='PENDING_INSPECTION')
+                dye_lot=body.get('lot', ''), roll_no=body.get('roll_no', ''), customer_name=body.get('customer_name', ''), quality_status='PENDING_INSPECTION')
 
 
 def correction_record(entry):
@@ -46,7 +47,7 @@ def operation_record(entry, reversal):
         source_revision=purchase.get('source_revision', 0), source_version=body.get('source_version', ''),
         facts=facts, quantity=body['quantity'], unit=body['unit'], prior_received_quantity=None,
         receipt_date=entry['business_date'], accounting_month=entry['business_date'][:7],
-        delivery_reference=body.get('source_no', ''), material_category=body.get('material_category', ''),
+        delivery_reference=body.get('source_no', ''), customer_name=body.get('customer_name', ''), material_category=body.get('material_category', ''),
         difference_reason=purchase.get('difference_reason', ''), note=body.get('reason', ''),
         actor_name=entry['actor_name'], occurred_at=entry['occurred_at'], stock_posted=True,
         unit_price=line.get('unit_price', ''), price_unit=line.get('price_unit', ''),
@@ -60,7 +61,7 @@ def handover_post_key(entry):
     return body.get('handover_document_id'), body.get('handover_request_id'), body.get('handover_line_id')
 
 
-def line_observation(detail, request_id, line_id, unit, batch_ids):
+def line_observation(detail, request_id, line_id, unit, batch_ids, metadata):
     evidence = detail.get('receipt_observation') or {}
     if evidence.get('request_id') != request_id:
         return None
@@ -71,9 +72,9 @@ def line_observation(detail, request_id, line_id, unit, batch_ids):
         return None
 
     counts = ('counted_quantity', 'damaged_quantity', 'rejected_quantity', 'other_unusable_quantity')
-    parts = [{**{field: part[field] for field in (*counts, 'accepted_quantity')},
+    parts = [metadata.batch({**{field: part[field] for field in (*counts, 'accepted_quantity')},
               'location': part.get('location', ''), 'dye_lot': part.get('lot', ''),
-              'roll_no': part.get('roll_no', '')} for part in line['parts']]
+              'roll_no': part.get('roll_no', '')}, part.get('operation_id')) for part in line['parts']]
     # Some bins can be posted by entering net quantity alone. Missing physical counts
     # in those bins do not establish zero discrepancies or a complete receipt total.
     complete = len(parts) == sum(part['line_id'] == line_id for part in detail['selections']['lines'])
@@ -102,10 +103,10 @@ def handover_receipt_detail(db, receipt_id):
     entries = [anchor]
     posting = None
     if request_id and line_id and inspect(db.get_bind()).has_table(HandoverEvent.__tablename__):
-        events = db.scalars(select(HandoverEvent.detail_json).where(
+        postings = db.scalars(select(HandoverEvent.detail_json).where(
             HandoverEvent.factory_id == receiving.source.FACTORY, HandoverEvent.document_id == document_id,
             HandoverEvent.request_id == request_id, HandoverEvent.kind == 'POST'))
-        for raw in events:
+        for raw in postings:
             detail = json.loads(raw)
             operation_ids = detail.get('operation_ids') or []
             if receipt_id not in operation_ids:
@@ -116,6 +117,10 @@ def handover_receipt_detail(db, receipt_id):
                        if handover_post_key(entry) == key and entry['data']['unit'] == unit]
             break
 
+    from app.services.material_handover_procurement import apply_purchase_attribution, purchase_attributions
+    links = purchase_attributions(db)
+    for entry in entries:
+        apply_purchase_attribution(entry, links)
     batch_ids = {entry['id'] for entry in entries}
     reversals = {}
     for correction in db.scalars(ledger.where(WarehouseOperation.kind == 'CORRECTION',
@@ -124,17 +129,19 @@ def handover_receipt_detail(db, receipt_id):
         original_id = entry['data'].get('original_id')
         if original_id in batch_ids:
             reversals[original_id] = correction_record(entry)
-    batches = [{**operation_batch(entry), 'reversal': reversals.get(entry['id'])} for entry in entries]
+    metadata = ReceiptMetadata(events(db))
+    batches = [metadata.batch({**operation_batch(entry), 'reversal': reversals.get(entry['id'])}) for entry in entries]
     original_quantity = sum(Decimal(batch['quantity']) for batch in batches)
     effective_quantity = sum((Decimal(batch['quantity']) for batch in batches if not batch['reversal']), Decimal(0))
     return dict(batches=batches, original_quantity=receiving.decimal_text(original_quantity),
                 effective_quantity=receiving.decimal_text(effective_quantity), has_posting=posting is not None,
-                observation=line_observation(posting, request_id, line_id, unit, batch_ids) if posting else None)
+                observation=line_observation(posting, request_id, line_id, unit, batch_ids, metadata) if posting else None)
 
 
 def list_receipts(db, search='', offset=0, limit=50, *, include_operations=False, channel='',
                   supplier='', category='', receipt_from='', receipt_to='', state='', sort='RECEIPT_DESC', purchase_status=''):
     receiving.ensure_schema(db)
+    metadata = ReceiptMetadata(events(db))
     reversals = reversal_rows(db)
     originals = {}
     rows = []
@@ -153,6 +160,7 @@ def list_receipts(db, search='', offset=0, limit=50, *, include_operations=False
         rows.extend(operation_record(row, corrections.get(row['id'])) for row in entries.values()
                     if row['kind'] == 'RECEIPT' and not row['data'].get('manual_receipt_id'))
         rows.extend(history_record(row, entries, corrections) for row in entries.values() if row['kind'] == operations.MANUAL_RECEIPT_KIND)
+    rows = [metadata.receipt(row) for row in rows]
     suppliers = sorted({row['facts'].get('supplier') for row in rows if row['facts'].get('supplier')}, key=str.casefold)
     needle = search.strip().casefold()
     def matches(row):
@@ -165,7 +173,9 @@ def list_receipts(db, search='', offset=0, limit=50, *, include_operations=False
             and (not state or row['reversed'] == (state == 'REVERSED'))
             and (not purchase_status or row.get('purchase_status') == purchase_status)
             and (not needle or needle in json.dumps([row['facts'], row['id'], row.get('delivery_reference', ''),
-                row.get('source_line_id', ''), row.get('handover_document_id', ''), row['actor_name']], ensure_ascii=False).casefold()))
+                row.get('source_line_id', ''), row.get('handover_document_id', ''), row['actor_name'],
+                row.get('note', ''), row.get('customer_name', ''), [change['after'] for event in row.get('metadata_history', [])
+                                     for change in event['changes'] if 'batch_id' in change]], ensure_ascii=False).casefold()))
     rows = [row for row in rows if matches(row)]
     rows.sort(key=lambda row: row['history_key'])
     rows.sort(key=lambda row: row['occurred_at'], reverse=True)
@@ -176,7 +186,7 @@ def list_receipts(db, search='', offset=0, limit=50, *, include_operations=False
     items = []
     for row in rows[offset:offset + limit]:
         if row['receipt_origin'] == 'PROCUREMENT':
-            row = {**receiving.receipt_data(db, originals[row['id']], reversals=reversals),
+            row = {**metadata.receipt(receiving.receipt_data(db, originals[row['id']], reversals=reversals)),
                    'history_key': row['history_key'], 'receipt_origin': 'PROCUREMENT'}
         items.append(row)
     return dict(total=len(rows), offset=offset, limit=limit, items=items,

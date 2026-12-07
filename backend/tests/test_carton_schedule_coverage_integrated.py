@@ -1,5 +1,6 @@
 """Independent coverage oracles through real XLSX/API transactions, synthetic DBs only."""
 from datetime import datetime
+import json
 from io import BytesIO
 from uuid import uuid4
 
@@ -177,15 +178,26 @@ def test_full_partial_reappearance_and_withdrawal_keep_demand_stock_and_manual_e
         returned = upload(client, 'full-returned.xlsx', returned_values, declared=scope('FULL', '2026-10-13'))
         assert detail(client, cases[0]['id'])['status'] == 'RETURNED'
         assert workspace(client, 'PENDING')['missing']['total'] == 0
-        mark(client, returned, 'MARKED2', reason='', expected=422)
-        assert business_snapshot() == after_create
+        confirmed = mark(client, returned, 'MARKED2', reason='')
+        assert confirmed['marked'] and confirmed['demand_snapshot']['quantity'] == '720'
+        after_mark = business_snapshot()
+        assert {k: v for k, v in after_mark.items() if k != 'marks'} == {
+            k: v for k, v in after_create.items() if k != 'marks'}
+        assert after_mark['marks'][:-1] == after_create['marks']
+        decision = json.loads(after_mark['marks'][-1])
+        assert decision['batch_id'] == returned['id'] and decision['reason'] == ''
+        assert decision['demand_snapshot']['quantity'] == '720'
         undo(client, returned)
+        mark_key = next(r['schedule_identity'] for r in returned['parse_summary']['rows'] if r['contract_no'] == 'MARKED2')
+        state = client.get(BASE + '/schedule-order-marks', params={'factory_id': 'huaxing'}).json()[mark_key]
+        assert state['marked'] and state['demand_snapshot']['quantity'] == '720'
+        assert state['decision']['changes'] == [] and state['decision']['previous_quantity'] == '360'
         assert missing(client, 'ORDERED1')['status'] == 'PENDING'
         assert missing(client, 'MARKED2')['status'] == 'NO_LONGER_REQUIRED'
-        assert business_snapshot() == after_create
+        assert business_snapshot() == after_mark
         undo(client, full)
         assert workspace(client, 'PENDING')['missing']['total'] == 0
-        assert business_snapshot() == after_create
+        assert business_snapshot() == after_mark
 
         again = upload(client, 'full-missing.xlsx', content=full_content, declared=scope('FULL', '2026-10-12'))
         assert again['id'] != full['id'] and not again['duplicate']
@@ -193,7 +205,7 @@ def test_full_partial_reappearance_and_withdrawal_keep_demand_stock_and_manual_e
         fresh = workspace(client, 'PENDING')['missing']['items']
         assert {item['contract_no'] for item in fresh} == {'ORDERED1', 'MARKED2', 'NEW3'}
         assert {item['id'] for item in fresh}.isdisjoint({item['id'] for item in cases})
-        assert business_snapshot() == after_create
+        assert business_snapshot() == after_mark
 
 
 def test_scope_chronology_legacy_replay_unknown_dates_and_full_parse_gaps(monkeypatch):

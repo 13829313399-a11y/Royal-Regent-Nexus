@@ -6,20 +6,23 @@ failures are explicit and make counts unknown instead of reporting a false zero.
 """
 import json
 import logging
+from collections import defaultdict
+from functools import cache
 from sqlalchemy import JSON, cast, select, func, literal, union_all, or_, type_coerce
 from sqlalchemy.orm import load_only
 from fastapi import HTTPException
 from app.core.config import settings
 from app.core.time import parse_business_timestamp, serialize_process_local_timestamp
 from app.models.auth import AuthUser, EmployeeProfile, AuthRegistrationRequest, AuthPasswordResetRequest, AuthAccessRequest, AuthUserPermissionOverride, AuthUserRole, AuthRoleBindingMetadata
-from app.models.identity import IamOrgUnit, EmployeeAssignment, IamRoleVersion, IamMutationReceipt
+from app.models.auth import AuthPermission, AuthPermissionMetadata, AuthRole, AuthRoleMetadata, AuthRolePermission
+from app.models.identity import IamDelegation, IamOrgUnit, EmployeeAssignment, IamRoleVersion, IamMutationReceipt
 from app.models.position_review import PositionReview
 from app.services.auth import can
 from app.services.identity_policy import fail, is_group_manager, additional_source_scopes, ensure_change_authority
 from app.services.identity_resolver import identity_columns, instant, stamp, utc_now
 from app.services.identity_catalog import FACTORIES
 from app.services.iam_management_scopes import complete_scopes
-from app.services.identity_sources import role_definition
+from app.services.identity_sources import role_definition, role_definition_from_rows
 from app.services import position_workbench_read as positions, position_reviews, system
 
 log = logging.getLogger(__name__)
@@ -40,6 +43,106 @@ def password_detail(db, actor, request_id):
     if not system.can_access_password_reset_request(db, actor, row):
         fail("OUTSIDE_MANAGEABLE_SCOPE", "申请超出管理范围", 403)
     return system.password_reset_request_to_out(db, row, actor).model_dump()
+
+
+def chunks(values, size=350):
+    ordered = sorted({value for value in values if value is not None})
+    yield from (ordered[start:start + size] for start in range(0, len(ordered), size))
+
+
+def indexed(db, model, column, keys):
+    return {getattr(row, column.key): row for group in chunks(keys)
+            for row in db.scalars(select(model).where(column.in_(group)))}
+
+
+class ChangeInputs:
+    # Related source records are loaded for this read before evaluating actions.
+
+    def __init__(self, db, candidates):
+        self.db = db
+        source_ids = (payload.get("source_assignment_id") for _, payload in candidates)
+        self.assignments = indexed(db, EmployeeAssignment, EmployeeAssignment.id,
+                                   (identifier for identifier in source_ids if isinstance(identifier, str)))
+        eligible = []
+        review_targets = []
+        binding_ids, override_ids, upgrade_ids, role_users = set(), set(), set(), set()
+
+        def identifiers(values):
+            return (value for value in values if isinstance(value, str)) if isinstance(values, list) else ()
+
+        for row, payload in candidates:
+            source_id = payload.get("source_assignment_id")
+            assignment = self.lookup(EmployeeAssignment, self.assignments, source_id) if source_id else None
+            if source_id and (not assignment or assignment.user_id != row.target_user_id):
+                continue
+            link = payload.get("position_review") if source_id and row.request_type == "identity:adjust_packages" else None
+            if isinstance(link, dict) and isinstance(link.get("item_key"), str):
+                review_targets.append((link["item_key"].partition(":")[2], row.target_user_id))
+            eligible.append((row, payload, source_id))
+        loaded = indexed(db, PositionReview, PositionReview.id, (identifier for identifier, _ in review_targets))
+        self.reviews = {identifier: loaded[identifier] for identifier, uid in review_targets
+                        if identifier in loaded and loaded[identifier].user_id == uid}
+        for row, payload, source_id in eligible:
+            if row.request_type == "identity:upgrade_packages" and isinstance(source_id, str):
+                upgrade_ids.add(source_id)
+            if row.request_type == "identity:adjust_packages" and source_id:
+                delta = payload.get("package_delta")
+                # Keep malformed legacy fields out of prefetch. The canonical
+                # evaluation still handles them at the original point, after
+                # checking the requested source, linked review and history.
+                if isinstance(delta, dict):
+                    binding_ids.update(identifiers(delta.get("remove_binding_ids")))
+                    binding_ids.update(identifiers(delta.get("upgrade_binding_ids")))
+            if row.request_type == "identity:confirm_identity" or payload.get("binding_dispositions"):
+                role_users.add(row.target_user_id)
+            values = payload.get("exception_decisions")
+            if isinstance(values, list):
+                override_ids.update(value.get("override_id") for value in values
+                                    if isinstance(value, dict) and isinstance(value.get("override_id"), str))
+        self.overrides = indexed(db, AuthUserPermissionOverride, AuthUserPermissionOverride.id, override_ids)
+        self.upgrades = defaultdict(list)
+        for group in chunks(upgrade_ids):
+            for meta in db.scalars(select(AuthRoleBindingMetadata).where(
+                    AuthRoleBindingMetadata.assignment_id.in_(group), AuthRoleBindingMetadata.state == "active")):
+                self.upgrades[meta.assignment_id].append(meta)
+                binding_ids.add(meta.user_role_id)
+        self.bindings = indexed(db, AuthUserRole, AuthUserRole.id, binding_ids)
+        self.by_user = defaultdict(list)
+        for group in chunks(role_users):
+            for binding in db.scalars(select(AuthUserRole).where(AuthUserRole.user_id.in_(group))):
+                self.bindings[binding.id] = binding
+                self.by_user[binding.user_id].append(binding)
+        self.metadata = indexed(db, AuthRoleBindingMetadata, AuthRoleBindingMetadata.user_role_id, binding_ids | self.bindings.keys())
+        self.versions = indexed(db, IamRoleVersion, IamRoleVersion.id, (m.role_version_id for m in self.metadata.values()))
+        roles = indexed(db, AuthRole, AuthRole.id, (binding.role_id for binding in self.bindings.values()))
+        role_meta = indexed(db, AuthRoleMetadata, AuthRoleMetadata.role_id, roles)
+        permissions = defaultdict(list)
+        for group in chunks(roles):
+            for role_id, permission, meta in db.execute(select(AuthRolePermission.role_id, AuthPermission, AuthPermissionMetadata)
+                    .join(AuthPermission, AuthRolePermission.permission_id == AuthPermission.id)
+                    .outerjoin(AuthPermissionMetadata, AuthPermissionMetadata.permission_id == AuthPermission.id)
+                    .where(AuthRolePermission.role_id.in_(group)).order_by(AuthPermission.code)):
+                permissions[role_id].append((permission, meta))
+        self.definitions = {role_id: role_definition_from_rows(role, role_meta.get(role_id), permissions[role_id])
+                            for role_id, role in roles.items()}
+
+    def lookup(self, model, records, identifier):
+        # Legacy stored scalar or composite-shaped IDs still use the same
+        # SQLAlchemy lookup, including the database's own coercion rules.
+        if identifier is None or isinstance(identifier, str):
+            return records.get(identifier)
+        return self.db.get(model, identifier)
+
+    def upgrade_bindings(self, source_id):
+        if isinstance(source_id, str):
+            return self.upgrades[source_id]
+        return self.db.scalars(select(AuthRoleBindingMetadata).where(
+            AuthRoleBindingMetadata.assignment_id == source_id, AuthRoleBindingMetadata.state == "active"))
+
+    def definition(self, role_id):
+        if role_id not in self.definitions:
+            fail("UNKNOWN_ROLE", "权限包不存在，请刷新后选择", 422)
+        return self.definitions[role_id]
 
 
 class Projection:
@@ -155,27 +258,44 @@ class Projection:
                 blocked, local_stamp(row.submitted_at or row.created_at), f"{row.status}:{row.issue_count}:{row.updated_at}"))
         return output
 
-    def changes(self):
+    def changes(self, *, change_ids=None):
         output = []
         orgs = {o.id: o.legacy_factory_id or o.id for o in self.db.scalars(select(IamOrgUnit))}
         query = select(AuthAccessRequest).where(AuthAccessRequest.request_type.like("identity:%"))
         if self.open_only:
             query = query.where(AuthAccessRequest.lifecycle_state.in_(("draft", "pending_approval", "scheduled")))
-        for row in self.db.scalars(self.for_users(query, AuthAccessRequest.target_user_id)):
-            if not is_group_manager(self.actor) and row.requester_user_id != self.actor.id: continue
-            if not self.allowed(row.target_user_id, ("system:user_manage",)): continue
-            payload = json.loads(row.payload_json)
+        query = self.for_users(query, AuthAccessRequest.target_user_id)
+        if not is_group_manager(self.actor):
+            query = query.where(AuthAccessRequest.requester_user_id == self.actor.id)
+        records = self.db.scalars(query) if change_ids is None else (
+            row for group in chunks(change_ids) for row in self.db.scalars(query.where(AuthAccessRequest.id.in_(group))))
+        candidates = [(row, json.loads(row.payload_json)) for row in records
+                      if self.allowed(row.target_user_id, ("system:user_manage",))]
+        if not candidates:
+            return output
+        inputs = ChangeInputs(self.db, candidates)
+        position_read = positions.PositionScopeInputs(self.db, self.actor, {r.user_id for r in inputs.reviews.values()}, self.now) if inputs.reviews else None
+
+        @cache
+        def delegations():
+            return list(self.db.scalars(select(IamDelegation).where(
+                IamDelegation.user_id == self.actor.id, IamDelegation.status == "active")))
+
+        for row, payload in candidates:
             spec = payload.get("new_assignment") or {}
             required = set()
             authority_scopes = {(o, orgs.get(o, o), d) for o, d in self.scopes.get(row.target_user_id, set())}
             roles = []
             invalid_reference = False
-            def include_binding(binding, meta, upgrade=False):
+            def include_binding(binding, meta, upgrade=False, *, legacy_lookup=False):
                 if not binding or binding.user_id != row.target_user_id:
                     return False
                 required.add((binding.factory_id or "*", binding.department or "*"))
-                definition = role_definition(self.db, binding.role_id)
-                fixed = self.db.get(IamRoleVersion, meta.role_version_id) if meta and meta.role_version_id else None
+                definition = role_definition(self.db, binding.role_id) if legacy_lookup else inputs.definition(binding.role_id)
+                fixed = None
+                if meta and meta.role_version_id:
+                    fixed = (self.db.get(IamRoleVersion, meta.role_version_id) if legacy_lookup
+                             else inputs.versions.get(meta.role_version_id))
                 definitions = [json.loads(fixed.definition_json) if fixed else definition]
                 if upgrade: definitions.append(definition)
                 for value in definitions:
@@ -193,7 +313,7 @@ class Projection:
                 return True
             source_id = payload.get("source_assignment_id")
             if source_id:
-                assignment = self.db.get(EmployeeAssignment, source_id)
+                assignment = inputs.lookup(EmployeeAssignment, inputs.assignments, source_id)
                 if not assignment or assignment.user_id != row.target_user_id: continue
                 required.add((orgs.get(assignment.org_unit_id, assignment.org_unit_id), assignment.department_code))
                 authority_scopes.add((assignment.org_unit_id, orgs.get(assignment.org_unit_id, assignment.org_unit_id), assignment.department_code))
@@ -203,10 +323,10 @@ class Projection:
                             "role_bindings": delta.get("add_packages", [])}
                     link = payload.get("position_review")
                     if link:
-                        review = self.db.get(PositionReview, link["item_key"].split(":", 1)[1])
+                        review = inputs.reviews.get(link["item_key"].split(":", 1)[1])
                         if not review or review.user_id != row.target_user_id: continue
                         try:
-                            positions.ensure_item_scope(self.db, self.actor, review)
+                            positions.ensure_item_scope(self.db, self.actor, review, read=position_read)
                         except HTTPException:
                             continue
                         official = link["confirmed_profile"]
@@ -218,27 +338,31 @@ class Projection:
                         authority_scopes.add((organization, factory, department))
                     touched = delta.get("remove_binding_ids", []) + delta.get("upgrade_binding_ids", [])
                     for binding_id in ([] if recorded_scopes and row.lifecycle_state == "applied" else touched):
-                        meta = self.db.get(AuthRoleBindingMetadata, binding_id)
+                        meta = inputs.lookup(AuthRoleBindingMetadata, inputs.metadata, binding_id)
                         if not meta or meta.assignment_id != assignment.id or not include_binding(
-                                self.db.get(AuthUserRole, binding_id), meta, True):
+                                inputs.lookup(AuthUserRole, inputs.bindings, binding_id), meta, True,
+                                legacy_lookup=not isinstance(binding_id, str)):
                             invalid_reference = True
                 if row.request_type == "identity:upgrade_packages":
                     effective = instant(row.effective_at) if row.effective_at else self.now
-                    for meta in self.db.scalars(select(AuthRoleBindingMetadata).where(
-                            AuthRoleBindingMetadata.assignment_id == source_id, AuthRoleBindingMetadata.state == "active")):
+                    for meta in inputs.upgrade_bindings(source_id):
                         if meta.valid_until and instant(meta.valid_until) <= effective: continue
-                        if not include_binding(self.db.get(AuthUserRole, meta.user_role_id), meta, True): invalid_reference = True
+                        legacy_lookup = not isinstance(source_id, str)
+                        binding = (self.db.get(AuthUserRole, meta.user_role_id) if legacy_lookup
+                                   else inputs.bindings.get(meta.user_role_id))
+                        if not include_binding(binding, meta, True, legacy_lookup=legacy_lookup):
+                            invalid_reference = True
             decisions = {v["binding_id"] for v in payload.get("binding_dispositions", [])}
             if row.request_type == "identity:confirm_identity" or decisions:
                 found = set()
-                for binding, meta in self.db.execute(select(AuthUserRole, AuthRoleBindingMetadata).outerjoin(
-                    AuthRoleBindingMetadata, AuthRoleBindingMetadata.user_role_id == AuthUserRole.id).where(AuthUserRole.user_id == row.target_user_id)):
+                for binding in inputs.by_user[row.target_user_id]:
+                    meta = inputs.metadata.get(binding.id)
                     if binding.id in decisions or row.request_type == "identity:confirm_identity" and (not meta or meta.state == "active"):
                         include_binding(binding, meta); found.add(binding.id)
                 if decisions - found: invalid_reference = True
             if invalid_reference: continue
             for decision in payload.get("exception_decisions", []):
-                override = self.db.get(AuthUserPermissionOverride, decision.get("override_id"))
+                override = inputs.lookup(AuthUserPermissionOverride, inputs.overrides, decision.get("override_id"))
                 if override and override.user_id == row.target_user_id:
                     required.add((override.factory_id, override.department))
                     authority_scopes.add((override.factory_id, override.factory_id, override.department))
@@ -263,7 +387,7 @@ class Projection:
             if row.request_type == "identity:adjust_packages" or row.id.startswith("studio-confirm-"):
                 writes = writes and settings.iam_access_studio_writes_enabled and self.actor.id not in {row.requester_user_id, row.target_user_id}
             authority = True
-            try: ensure_change_authority(self.db, self.actor, row.target_user_id, authority_scopes, roles)
+            try: ensure_change_authority(self.db, self.actor, row.target_user_id, authority_scopes, roles, load_delegations=delegations)
             except HTTPException: authority = False
             # A user's draft can still be previewed and submitted for approval.
             editable = writes and (raw == "draft" and row.requester_user_id == self.actor.id or authority)

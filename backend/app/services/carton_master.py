@@ -273,6 +273,12 @@ def sync_history(db, factory):
     return added
 
 
+def schedule_rule_records(db, factory):
+    rows = db.scalars(select(Record).where(Record.factory_id == factory, Record.kind == "RULE")
+                      .order_by(Record.preferred.desc(), Record.updated_at.desc()))
+    return [record_out(row) for row in rows]
+
+
 def workspace(db, factory, user):
     from app.services.carton_procurement import _lock_receipt_factory
     from app.services.carton_positions import locations

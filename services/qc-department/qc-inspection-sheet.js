@@ -30,14 +30,14 @@
   const entryPath=id=>(model.view==='review'?'review/':'')+'entries/'+id;
   const canEdit=row=>editable()&&(model.view==='review'?row.reviewState==='pending':row.reviewState==='returned_to_inspection'||!row.submittedAt&&!row.legacyCompleted);
   const audit=()=>root.QcInspectionAudit;
-  const reviewColumns=[['firstResponsible','第一责任人'],['secondResponsible','第二责任人'],['inspectionFactory','验货工厂'],['reportStatus','报告状态'],['otherRemark','其他备注'],['inspectionExecution.defects','不良明细'],['inspectionExecution.measurements','测量明细'],['submittedAt','提交时间（北京时间）'],['confirmedAt','确认时间（北京时间）'],['reviewState','审核状态'],['lastChangedAt','最后修改（北京时间）'],['lastLocation','操作位置'],['lastActor.name','操作人员'],['inspectionExecution.institution','第三方机构']];
+  const reviewColumns=[['firstResponsible','第一责任人'],['secondResponsible','第二责任人'],['reportStatus','报告状态'],['otherRemark','其他备注'],['inspectionExecution.defects','不良明细'],['inspectionExecution.measurements','测量明细'],['submittedAt','提交时间（北京时间）'],['confirmedAt','确认时间（北京时间）'],['reviewState','审核状态'],['lastChangedAt','最后修改（北京时间）'],['lastLocation','操作位置'],['lastActor.name','操作人员'],['inspectionExecution.institution','第三方机构']];
   let options={inspectors:[],institutions:[]};
   function reviewGroup(row){
     if(row.inspectionMethod==='internal')return '行验';
     if(row.inspectionMethod==='external')return '客验';
     return row.agency==='行验'||row.agency==='客验'?row.agency:'';
   }
-  const reviewFields={responsible:'责任人',firstResponsible:'第一责任人',secondResponsible:'第二责任人',otherRemark:'其他备注',inspectionFactory:'验货工厂',reportStatus:'报告状态',contractNo:'合同号'};
+  const reviewFields={responsible:'责任人',firstResponsible:'第一责任人',secondResponsible:'第二责任人',otherRemark:'其他备注',reportStatus:'报告状态',contractNo:'合同号'};
   const executionFields={inspectorId:['检验人员标识','text'],institutionId:['机构标识','text'],analysisReason:['分析原因','multiline'],actualQuantity:['实际数量','number'],inspector:['检验人员','text'],sampleQuantity:['抽查数量','number'],institution:['第三方机构','text'],reportNo:['报告编号','text'],reportMissingReason:['报告暂缺说明','multiline'],resultExplanation:['结论说明','multiline'],defects:['不良明细','details'],measurements:['测量明细','details']};
   const executionKey=column=>Object.hasOwn(executionFields,column)?column:column.startsWith('inspectionExecution.')&&Object.hasOwn(executionFields,column.slice(20))?column.slice(20):null;
   const textFields=['remark','improvement','inspectionProblem'];
@@ -178,6 +178,19 @@
           try{
             const saved=await api(entryPath(id)+'/'+job.action,{revision:current.revision,...job.body});
             accept(id,saved);d.queue.shift();
+            if(job.action==='remove-photo'&&saved.inspectionProblem!==current.inspectionProblem){
+              const input=root.document.querySelector('[data-entry="'+id+'"] [data-problem]');
+              const old=current.inspectionProblem||'';
+              const normalized=value=>value.replace(/\r\n?/g,'\n');
+              for(const key of ['undo','redo']){
+                fieldHistory[key]=fieldHistory[key].filter(step=>step.key!=='inspectionProblem'||!step.changes.some(change=>change.id===id));
+              }
+              if(normalized(d.inspectionProblem)!==normalized(old)||(input&&input.value!==normalized(old))){
+                throw Object.assign(Error('照片已删除；验货问题同时有本机输入，请核对后保存。'),{status:409});
+              }
+              d.inspectionProblem=saved.inspectionProblem||'';
+              syncControl(input,{value:d.inspectionProblem});
+            }
             if(job.preview&&(job.camera||current.photos.length===0)&&saved.uploadedPhotoId)photoToOpen=saved.uploadedPhotoId;
           }catch(error){
             const latest=byId(id);
@@ -356,7 +369,7 @@
         (canEdit(row)?'<button type="button" data-remove-photo="'+esc(photo.id)+'" aria-label="删除 '+esc(photo.name)+'">×</button>':'')+'</span>';
     }).join('');
   }
-  const fillableFields=new Set(['inspector','firstResponsible','secondResponsible','inspectionFactory','institution','remark','otherRemark','inspectionProblem','analysisReason','improvement']);
+  const fillableFields=new Set(['inspector','firstResponsible','secondResponsible','institution','remark','otherRemark','inspectionProblem','analysisReason','improvement']);
   const fieldHistory={undo:[],redo:[]};
   let typingStep=null;
   // Arrays in detail editors are replaced on save. Copy them for durable undo snapshots.
@@ -592,7 +605,7 @@
         return cell((model.view==='review'?'':mobileKey)+'<div class="qis-result-editor">'+reviewValue(row,'验货结果',d.result,select)+'<div class="qis-save-feedback" hidden><span data-save-status="'+row.id+'" role="status"></span><button data-retry="'+row.id+'" hidden>重试</button></div></div>');
       }
       if(key==='remark')return cell((model.view==='review'?'':mobileKey)+reviewValue(row,'备注',d.remark,'<textarea data-remark="'+row.id+'" rows="2" maxlength="20000" aria-label="'+esc(row.poNo+' '+row.productNo)+' 备注" '+disabled+'>'+esc(d.remark)+'</textarea>'));
-      if(key==='inspectionProblem')return cell(reviewValue(row,'验货问题',d.inspectionProblem,'<textarea data-problem="'+row.id+'" rows="2" maxlength="20000" aria-label="验货问题" '+disabled+'>'+esc(d.inspectionProblem)+'</textarea>'));
+      if(key==='inspectionProblem')return cell(reviewValue(row,'验货问题',d.inspectionProblem,'<textarea data-problem="'+row.id+'" rows="2" maxlength="20000" aria-label="验货问题" '+disabled+'>\n'+esc(d.inspectionProblem)+'</textarea>'));
       if(key==='improvement')return cell(model.view==='review'&&!canEdit(row)?reviewValue(row,'改善措施',d.improvement,''):'<textarea data-improvement="'+row.id+'" rows="2" maxlength="20000" aria-label="改善措施" '+disabled+'>'+esc(d.improvement)+'</textarea>');
       if(['submittedAt','confirmedAt','lastChangedAt'].includes(key))return cell(esc(audit().time(row[key])));
       if(key==='photos'){
@@ -985,8 +998,12 @@
       if(changes.length){typingStep=null;rememberFields(drag.fill.key,changes);}
       return;
     }
-    if(cancel)model[selectionKey()]=drag.before;
-    model.selectedId=model[selectionKey()].size===1?[...model[selectionKey()]][0]:'';
+    if(cancel){
+      model[selectionKey()]=drag.before;
+      model[anchorKey()]=drag.beforeAnchor;
+      model[cursorKey()]=drag.beforeCursor;
+    }
+    model.selectedId=cancel?drag.beforeSelectedId:model[selectionKey()].size===1?[...model[selectionKey()]][0]:'';
     suppressRowClick=true;setTimeout(()=>{suppressRowClick=false;},0);
     updateRowSelection();
   }
@@ -1055,6 +1072,9 @@
   root.addEventListener('pagehide',()=>finishRowDrag(true));
   function bindRowSelection(host){
     if(host._qisDragBound)return;host._qisDragBound=true;
+    host.addEventListener('qc-pan-start',()=>{
+      if(rowDrag?.host===host&&!rowDrag.fill)finishRowDrag(true);
+    });
     const interactive=target=>target.closest('input,select,textarea,button,a,label,[data-column=deleteSelect],[contenteditable=true],[role=button]');
     const allowed=()=>host.id===(model.view==='records'?'recordsTableWrap':'reviewTableWrap')&&(canDeleteInView()||editable()&&(model.view==='records'||model.reviewTab==='pending'))&&!model.loading&&!model.error&&!model.submitBusy&&!model.reviewBusy&&!model.deleteBusy&&!root.document.querySelector('dialog[open]');
     host.addEventListener('pointerdown',event=>{
@@ -1065,6 +1085,7 @@
       const nodes=[...host.querySelectorAll('[data-entry]')].filter(n=>items.has(n.dataset.entry));
       const rows=nodes.map(n=>items.get(n.dataset.entry)),start=nodes.indexOf(node);if(start<0)return;
       const byEntry=new Map(nodes.map(n=>[n.dataset.entry,n]));
+      const beforeAnchor=model[anchorKey()],beforeCursor=model[cursorKey()],beforeSelectedId=model.selectedId;
       let fill=null;
       if(handle){
         const key=handle.dataset.fillName,snapshot=fieldValue(rows[start],key);
@@ -1074,7 +1095,7 @@
         model[anchorKey()]=node.dataset.entry;model[cursorKey()]=node.dataset.entry;
       }
       event.preventDefault();host.focus({preventScroll:true});
-      rowDrag={host,pointer:event.pointerId,start,rows,fill,targets:new Set(),nodes,byId:byEntry,originY:event.clientY,y:event.clientY,before:new Set(model[selectionKey()])};
+      rowDrag={host,pointer:event.pointerId,start,rows,fill,targets:new Set(),nodes,byId:byEntry,originY:event.clientY,y:event.clientY,before:new Set(model[selectionKey()]),beforeAnchor,beforeCursor,beforeSelectedId};
       try{host.setPointerCapture?.(event.pointerId);}catch{/* Window handlers still track the release. */}
       host.classList.add('qis-drag-selecting');updateRowDrag(start);queueRowDragScroll();
     });
@@ -1090,15 +1111,21 @@
       if(event.key==='Escape'&&rowDrag?.fill){event.preventDefault();finishRowDrag(true);return;}
       if(event.key==='Escape'){event.preventDefault();finishRowDrag(true);model[selectionKey()].clear();model.selectedId='';updateRowSelection();return;}
       if(!['ArrowUp','ArrowDown',' '].includes(event.key))return;
-      event.preventDefault();const rows=visibleSelectionRows(host);if(!rows.length)return;
+      event.preventDefault();
+      const apply=()=>moveRowCursor(event.key,event.shiftKey);
+      if(!root.QcMousePan?.deferSpace(event,apply))apply();
+    });
+    function moveRowCursor(key,shift){
+      if(!allowed())return;
+      const rows=visibleSelectionRows(host);if(!rows.length)return;
       let current=rows.findIndex(r=>r.id===model[cursorKey()]);
-      current=event.key===' '?Math.max(0,current):current<0?(event.key==='ArrowDown'?0:rows.length-1):Math.max(0,Math.min(rows.length-1,current+(event.key==='ArrowDown'?1:-1)));
+      current=key===' '?Math.max(0,current):current<0?(key==='ArrowDown'?0:rows.length-1):Math.max(0,Math.min(rows.length-1,current+(key==='ArrowDown'?1:-1)));
       model[cursorKey()]=rows[current].id;
-      const anchor=event.shiftKey?rows.findIndex(r=>r.id===model[anchorKey()]):-1;
+      const anchor=shift?rows.findIndex(r=>r.id===model[anchorKey()]):-1;
       if(anchor<0)model[anchorKey()]=rows[current].id;
       chooseRowRange(rows,anchor<0?current:anchor,current);
       host.querySelector('[data-entry="'+rows[current].id+'"]')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
-    });
+    }
   }
   function deleteSelectedEntries(scope){
     const allowed=scope==='workbench'?canDeleteWorkbench():scope==='pending'?canDeletePending():canDeleteApproved();

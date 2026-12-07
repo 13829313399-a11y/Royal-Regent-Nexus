@@ -139,11 +139,16 @@ def test_both_audience_routes_recheck_the_owners_current_customer_responsibility
             revision=asset['revision'],request_id=uuid4().hex,
             targets=[{key:target[key] for key in ('kind','id','sheet','row','fingerprint')}])) )
         login_as(client,'engineer_peer')
+        visible = ok(client.get(BASE+'/'+asset['id'],params=F))
+        assert visible['can_manage_original'] and not visible['can_change_audience']
+        listed = ok(client.get(BASE,params=F))['items']
+        assert not next(row for row in listed if row['id']==asset['id'])['can_change_audience']
         assert scope(client,asset,'SUPPLIER').status_code==403
         assert client.put('/api/carton-mark/assets/'+asset['id']+'/sharing',params=F,
             json=dict(revision=asset['revision'],sharing_mode='SUPPLIER')).status_code==403
         login_as(client,'admin')
         current=ok(client.get(BASE+'/'+asset['id'],params=F))
+        assert current['can_change_audience']
         assert current['sharing_mode']=='INTERNAL' and current['revision']==asset['revision']
 
 

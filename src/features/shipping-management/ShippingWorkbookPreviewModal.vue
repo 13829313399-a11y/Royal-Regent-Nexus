@@ -8,6 +8,7 @@ const props = defineProps<{
   path?: string
   sheets: WorkbookPreviewSheet[]
   canDownload?: boolean
+  statusMessage?: string
 }>()
 
 const emit = defineEmits<{
@@ -121,6 +122,7 @@ function cellStyle(cell: WorkbookPreviewCell, row: WorkbookPreviewCell[], index:
       </div>
 
       <div class="min-h-[240px] flex-1 overflow-auto bg-slate-100/80 p-4">
+        <p v-if="statusMessage" role="status" class="mb-2 text-[12px] text-slate-600">{{ statusMessage }}</p>
         <div v-if="currentSheet && currentSheet.cells?.length" class="inline-block min-w-full rounded bg-white p-2 shadow-sm">
           <table class="border-collapse bg-white" style="table-layout: fixed;">
             <colgroup>
@@ -161,7 +163,7 @@ function cellStyle(cell: WorkbookPreviewCell, row: WorkbookPreviewCell[], index:
             </tr>
           </tbody>
         </table>
-        <p v-else class="py-8 text-center text-[12px] text-slate-400">当前表格没有可预览的内容。</p>
+        <p v-else-if="!statusMessage" class="py-8 text-center text-[12px] text-slate-400">当前表格没有可预览的内容。</p>
       </div>
     </section>
   </div>

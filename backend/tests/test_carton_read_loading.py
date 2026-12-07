@@ -96,3 +96,42 @@ def test_import_history_filters_by_types_status_and_business_date(monkeypatch):
         assert client.get(BASE + '/imports', params={**base, 'status': 'UNKNOWN'}).status_code == 422
         assert client.get(BASE + '/imports', params={**base, 'date_from': '2026-9-1'}).status_code == 422
         assert client.get(BASE + '/imports', params={**base, 'date_from': '2026-09-05', 'date_to': '2026-09-01'}).status_code == 422
+
+
+def test_schedule_evidence_uses_existing_read_permissions_and_output(monkeypatch):
+    with make_client(monkeypatch) as client:
+        assert client.get(BASE + '/schedule-evidence', params={'factory_id': 'huaxing'}).status_code == 401
+        login_as(client, 'admin')
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonImportBatch
+
+        def add_batch(db, factory, code):
+            db.add(CartonImportBatch(id=code, factory_id=factory, import_type='WEEKLY_SCHEDULE',
+                original_filename=f'{code}.xlsx', source_sha256=code.rjust(64, '0'), import_profile='',
+                status='REQUIRES_REVIEW', imported_by='admin', imported_by_name='管理员',
+                created_at='2026-11-10T08:00:00+08:00',
+                parse_summary_json=json.dumps({'rows': [{
+                    'schedule_customer_code': code, 'customer_name': code, 'contract_no': code,
+                    'item_no': 'ITEM', 'source_reference': 'SO', 'source_sheet': 'ITEM', 'source_row': 2,
+                }]})))
+
+        with SessionLocal() as db:
+            add_batch(db, 'huaxing', 'SCOPE-HX')
+            add_batch(db, 'huakang-a', 'SCOPE-HKA')
+            db.commit()
+        params = {'factory_id': 'huaxing'}
+        old_orders = client.get(BASE + '/schedule-orders', params=params).json()['items']
+        old_marks = client.get(BASE + '/schedule-order-marks', params=params).json()
+        combined = client.get(BASE + '/schedule-evidence', params=params)
+        assert combined.status_code == 200
+        assert combined.json() == {'orders': old_orders, 'marks': old_marks}
+        batch = client.get(BASE + '/imports/SCOPE-HX', params=params).json()
+        included = client.get(BASE + '/schedule-evidence', params={**params, 'batch_id': 'SCOPE-HX'})
+        assert included.json() == {'orders': old_orders, 'marks': old_marks, 'batch': batch}
+        assert client.get(BASE + '/schedule-evidence', params={**params, 'batch_id': 'SCOPE-HKA'}).status_code == 404
+        assert old_marks and client.get(BASE + '/schedule-evidence', params={'factory_id': 'huakang-a'}).json()['marks'] != old_marks
+
+        with SessionLocal() as db:
+            db.get(CartonImportBatch, 'SCOPE-HX').status = 'REJECTED'
+            db.commit()
+        assert client.get(BASE + '/schedule-evidence', params=params).json()['marks'] == {}

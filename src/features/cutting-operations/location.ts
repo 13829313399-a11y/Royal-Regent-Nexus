@@ -1,10 +1,12 @@
 import { computed, inject, watch } from 'vue'
-import { onBeforeRouteUpdate, routeLocationKey, type LocationQuery } from 'vue-router'
+import { onBeforeRouteUpdate, routeLocationKey, type LocationQuery, type RouteLocationRaw, type Router } from 'vue-router'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 
 export type FocusKind = 'task' | 'issue' | 'report' | 'usage' | 'warehouse' | 'cost_event'
 export type ReportingView = 'tasks' | 'records' | 'parts' | 'external' | 'handover'
 export type CostSubview = 'orders'|'issues'|'allocation'|'pending'|'history'
+export const scheduleBuckets = { all:'总订单', scheduled:'已排期', unscheduled:'未排期', partial:'部分排期' } as const
+export type ScheduleBucket = keyof typeof scheduleBuckets
 export interface CuttingLocation { lineId: string; month?: string; day?: string; taskDay?: string; kind?: FocusKind; id?: string; costView?: CostSubview; reportingView?: ReportingView }
 const kinds: FocusKind[] = ['task', 'issue', 'report', 'usage', 'warehouse', 'cost_event']
 const scalar = (value: unknown) => typeof value === 'string' && value.length <= 200 && !/[\x00-\x1f]/.test(value) ? value : ''
@@ -21,6 +23,71 @@ export function readInventoryOrderView(query?: LocationQuery) {
 export function cuttingInventoryDestination(view?: 'orders', day?: string, material?: string) {
   return { path: `${CUTTING_BASE}/materials`, query: { factory: CUTTING_FACTORY, view, day, material } }
 }
+export type StockFilters = { q: string; page: number; positive_only?: true }
+export type OrderStockFilters = { q: string; page: number; day: string; execution: string }
+function inventoryPage(value: unknown) {
+  const page = Number(scalar(value))
+  return Number.isInteger(page) && page > 0 && page <= 2147483647 ? page : 1
+}
+function inventoryKeyword(value: unknown) {
+  const keyword = scalar(value)
+  return keyword.length <= 80 ? keyword : ''
+}
+export function readScheduleBucket(query?: LocationQuery) {
+  const bucket=query?.schedule_bucket
+  if(query?.factory===CUTTING_FACTORY&&typeof bucket==='string'&&Object.hasOwn(scheduleBuckets,bucket)){
+    return {bucket:bucket as ScheduleBucket,q:readScheduleKeyword(query)}
+  }
+}
+export function readScheduleKeyword(query?: LocationQuery) {
+  return query?.factory===CUTTING_FACTORY ? inventoryKeyword(query.schedule_q) : ''
+}
+export function scheduleWorkbenchQuery(query:LocationQuery,appliedKeyword=readScheduleKeyword(query)) {
+  if(query.factory!==CUTTING_FACTORY)return
+  const day=cuttingQueryDay(query.task_day)??cuttingQueryDay(query.day)
+  const keyword=inventoryKeyword(appliedKeyword)
+  return {...(day?{day}:{}),...(keyword?{schedule_q:keyword}:{})}
+}
+export function readStockFilters(query?: LocationQuery): StockFilters {
+  if (query?.factory !== CUTTING_FACTORY) return { q: '', page: 1 }
+  return { q: inventoryKeyword(query.stock_q), page: inventoryPage(query.stock_page),
+    ...(query.stock_positive==='1'?{positive_only:true as const}:{}) }
+}
+export function readOrderStockFilters(query: LocationQuery | undefined, day: string): OrderStockFilters {
+  const execution = query?.order_execution
+  return { q: inventoryKeyword(query?.order_q), page: inventoryPage(query?.order_page), day,
+    execution: execution === 'internal' || execution === 'outsourced' ? execution : '' }
+}
+export function stockInventoryLocation(home: StockFilters, material?: string, orders?: OrderStockFilters) {
+  const to = cuttingInventoryDestination(orders ? 'orders' : undefined, orders?.day, material)
+  return { ...to, query: { ...to.query, stock_q: home.q || undefined, stock_page: home.page > 1 ? String(home.page) : undefined,
+    stock_positive: home.positive_only ? '1' : undefined,
+    order_q: orders?.q || undefined, order_execution: orders?.execution || undefined,
+    order_page: orders && orders.page > 1 ? String(orders.page) : undefined } }
+}
+const stockLocationUpdates=new WeakMap<Router,Promise<void>>()
+function queueStockLocation(router:Router|undefined,update:(query:LocationQuery)=>RouteLocationRaw|undefined,mode:'push'|'replace'){
+  if(!router)return
+  // Serialize explicit navigation and both panes' URL updates so a read cannot cancel an in-flight click.
+  const apply=async()=>{
+    const current=router.currentRoute.value
+    if(current.path!==`${CUTTING_BASE}/materials`||current.query.factory!==CUTTING_FACTORY)return
+    if(mode==='replace'&&current.query.line_id)return
+    const to=update(current.query)
+    if(to&&router.resolve(to).fullPath!==current.fullPath)await router[mode](to)
+  }
+  const queue=stockLocationUpdates.get(router)??Promise.resolve()
+  const pending=queue.then(apply,apply)
+  stockLocationUpdates.set(router,pending)
+  const release=()=>{if(stockLocationUpdates.get(router)===pending)stockLocationUpdates.delete(router)}
+  void pending.then(release,release)
+}
+export function replaceStockLocation(router:Router|undefined,update:(query:LocationQuery)=>RouteLocationRaw|undefined){
+  queueStockLocation(router,update,'replace')
+}
+export function navigateStockLocation(router:Router|undefined,target:(query:LocationQuery)=>RouteLocationRaw|undefined){
+  queueStockLocation(router,target,'push')
+}
 export interface TaskFilters { day: string; q: string; execution: string; scope: string }
 export function reportingTaskFilters(query: LocationQuery, defaultDay: string): TaskFilters {
   const keyword = scalar(query.task_q)
@@ -30,7 +97,7 @@ export function reportingTaskFilters(query: LocationQuery, defaultDay: string): 
     day: cuttingQueryDay(query.task_query_day) ?? cuttingQueryDay(query.task_day) ?? cuttingQueryDay(query.day) ?? defaultDay,
     q: keyword.length <= 80 ? keyword : '',
     execution: execution === 'internal' || execution === 'outsourced' ? execution : '',
-    scope: scope === 'reported' || scope === 'unreported' || scope === 'history' || scope === 'abnormal' ? scope : 'daily',
+    scope: scope === 'reported' || scope === 'unreported' || scope === 'acceptance' || scope === 'history' || scope === 'abnormal' ? scope : 'daily',
   }
 }
 export function sameTaskFilters(left: TaskFilters, right: TaskFilters) {
@@ -52,13 +119,13 @@ export function cuttingDestination(lineId: string, month: string, workspace: str
   return { path: `${CUTTING_BASE}/${path}`, query: { factory: CUTTING_FACTORY, line_id: lineId, month,
     ...(kind && id ? { focus_kind: kind, focus_id: id } : {}) } }
 }
-export function useCuttingLocation(discard: () => boolean, reload: () => void, presentationOnly?: (path: string) => boolean) {
+export function useCuttingLocation(discard: () => boolean, reload: () => void, presentationOnly?: (path: string) => boolean, reloadKey?: () => unknown) {
   const route = inject(routeLocationKey, undefined)
   const location = computed(() => route ? readCuttingLocation(route.query) : undefined)
   if (route) {
     const path = route.path
     onBeforeRouteUpdate((to, from) => to.fullPath === from.fullPath || presentationOnly?.(to.fullPath) || discard())
-    watch(() => route.fullPath, () => { if (route.path === path) reload() })
+    watch(reloadKey ?? (() => route.fullPath), () => { if (route.path === path) reload() })
   }
   return location
 }

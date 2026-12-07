@@ -11,9 +11,14 @@ import { guardCuttingFactory } from './routes'
 import { cuttingApi, type Access } from './api'
 import './workspace.css'
 import { trackCuttingWrites } from './workspaceRefresh'
+import { scheduleWorkbenchQuery } from './location'
 const stopTrackingWrites = trackCuttingWrites()
 
 const route = useRoute()
+const planningPath=`${CUTTING_BASE}/planning`
+const planningKeyword=ref<string>()
+watch(()=>route.fullPath,()=>{planningKeyword.value=undefined},{flush:'sync'})
+const planningListeners={'planning-query-applied':(keyword:string)=>{planningKeyword.value=keyword}}
 const main=ref<HTMLElement>()
 watch(()=>route.path,()=>main.value?.scrollTo?.({top:0,left:0}),{flush:'post'})
 const logoUrl = '/brand/huadeng_group_dynamic_logo_topbar.svg'
@@ -22,6 +27,7 @@ const samplePermissions = ref<string[]>([])
 const validFactory = computed(() => isCuttingFactory(route.query.factory))
 const icons = { LayoutDashboard, History, CalendarRange, ClipboardCheck, Boxes, CalendarCheck2, Settings2, Calculator }
 const productionRoute = { path: '/modules/production', query: { factory: CUTTING_FACTORY } }
+const compactLabels:Record<string,string> = { dashboard:'工作台', materials:'库存', closing:'月结', master:'资料', activity:'日志' }
 // Parent beforeEnter does not run for query-only or sibling navigation.
 onBeforeRouteUpdate(guardCuttingFactory)
 const authorizationEpoch = ref(0), verifying = ref(true), denied = ref(false), authorizationError = ref('')
@@ -73,6 +79,7 @@ async function revalidate(event?: Event) {
   }
 }
 function sessionBoundary() {
+  planningKeyword.value=undefined
   denied.value = true; authorizationEpoch.value++; accessFingerprint = undefined
   void revalidate()
 }
@@ -93,28 +100,32 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="validFactory" class="cutting-shell">
+  <div v-if="validFactory" class="cutting-shell" :class="{'cutting-shell-stock':cuttingMainWorkspace(route.path)==='materials'}">
     <a class="cutting-skip" href="#cutting-main">跳到工作区内容</a>
     <header class="cutting-header">
       <CuttingAcceptanceNotice :show-samples="samplesAllowed" :permissions="samplePermissions" />
-      <div class="cutting-header-return">
-        <Button as-child class="cutting-back min-h-11">
-          <RouterLink :to="productionRoute"><ArrowLeft :size="18" aria-hidden="true" />返回生产部</RouterLink>
+      <div class="cutting-header-identity">
+        <Button as-child variant="outline" size="icon-lg" class="cutting-back">
+          <RouterLink :to="productionRoute" aria-label="返回生产部" title="返回生产部">
+            <ArrowLeft class="size-5" aria-hidden="true" />
+          </RouterLink>
         </Button>
-      </div>
-      <div class="cutting-brand">
-        <img :src="logoUrl" alt="华登集团" />
-        <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
+        <div class="cutting-brand">
+          <img :src="logoUrl" alt="华登集团" />
+          <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
+        </div>
       </div>
       <span class="cutting-factory"><Building2 :size="17" aria-hidden="true" />华康 C</span>
       <AccountMenu compact />
     </header>
     <nav class="cutting-rail" aria-label="裁床工作区导航">
       <RouterLink v-for="workspace in CUTTING_MAIN_WORKSPACES" :key="workspace.path"
-        :to="{ path: `${CUTTING_BASE}/${workspace.path}`, query: { factory: CUTTING_FACTORY } }"
+        :to="{ path: `${CUTTING_BASE}/${workspace.path}`, query: { factory: CUTTING_FACTORY,
+          ...(workspace.path==='dashboard'&&route.path===planningPath?scheduleWorkbenchQuery(route.query,planningKeyword):undefined) } }"
         :aria-label="workspace.title" :aria-current="cuttingMainWorkspace(route.path) === workspace.path ? 'page' : undefined">
         <component :is="icons[workspace.icon]" :size="21" aria-hidden="true" />
-        <span>{{ workspace.path === 'planning' ? '生产排期' : workspace.short }}</span>
+        <span class="cutting-rail-label">{{ workspace.short }}</span>
+        <span class="cutting-rail-compact" aria-hidden="true">{{ compactLabels[workspace.path] }}</span>
       </RouterLink>
     </nav>
     <main ref="main" id="cutting-main" data-rr-motion-focus class="cutting-main" tabindex="-1">
@@ -127,7 +138,8 @@ onBeforeUnmount(() => {
         </SectionPanel>
       </div>
       <div v-show="!verifying && !authorizationError">
-        <RouterView v-if="!denied" v-slot="{ Component }"><component :is="Component" :key="`${route.path}:${authorizationEpoch}`" /></RouterView>
+        <RouterView v-if="!denied" v-slot="{ Component }"><component :is="Component" :key="`${route.path}:${authorizationEpoch}`"
+          v-on="route.path===planningPath?planningListeners:{}" /></RouterView>
       </div>
     </main>
   </div>
