@@ -3,6 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Dashboard from '../CuttingDashboardPage.vue'
+import Orders from '../CuttingOrdersPage.vue'
 import Closing from '../CuttingClosingPage.vue'
 import Summary from '../CuttingProductionSummary.vue'
 import { reportingApi, type ProductionView } from '../reportingApi'
@@ -43,6 +44,34 @@ beforeEach(()=>{
   vi.mocked(workspaceApi.planning).mockResolvedValue(planning)
 })
 afterEach(()=>{wrapper?.unmount();vi.restoreAllMocks()})
+
+it('opens every workbench total with its matching ledger scope and the last applied search',async()=>{
+  const base='/modules/production/cutting'
+  const router=createRouter({history:createMemoryHistory(),routes:[
+    {path:`${base}/dashboard`,component:Dashboard},
+    {path:`${base}/planning`,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
+  ]})
+  await router.push(`${base}/dashboard?factory=huakang-c&day=2026-11-19`);await router.isReady()
+  wrapper=mount(RouterView,{global:{plugins:[router],stubs:{...stubs,CuttingPlanningMetrics:true}}});await flushPromises()
+  const keyword=wrapper.get('input[name="workbench_order_q"]')
+  await keyword.setValue('ORDER-1')
+  await wrapper.get('form').trigger('submit');await flushPromises()
+  await keyword.setValue('尚未查询')
+  const links=wrapper.get('nav[aria-label="订单排期汇总"]').findAll('a')
+  expect(links).toHaveLength(4)
+  for (const [index,bucket] of ['all','scheduled','unscheduled','partial'].entries()) {
+    const url=new URL(links[index]!.attributes('href')!,'https://test.invalid')
+    expect(url.pathname).toBe(`${base}/planning`)
+    expect(Object.fromEntries(url.searchParams)).toEqual({factory:'huakang-c',day:'2026-11-19',schedule_bucket:bucket,schedule_q:'ORDER-1'})
+  }
+  await links[3]!.trigger('click');await flushPromises()
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'ORDER-1','','',false,'partial')
+  expect(wrapper.text()).toContain('部分排期订单明细')
+  const clear=wrapper.findAll('a').find(a=>a.text()==='清除统计筛选')!
+  await clear.trigger('click');await flushPromises()
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'','','')
+  expect(wrapper.text()).toContain('订单总台账')
+})
 
 describe('cost details in the monthly workspace',()=>{
   it('blocks changing cost subview while an order-card read is pending',async()=>{

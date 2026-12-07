@@ -162,7 +162,7 @@ def workspace_planning(db: Db, user: User, factory_id: str = '', q: str = Query(
 @router.get('/workspace/tasks')
 def workspace_tasks(db: Db, user: User, day: ps.BusinessDate, factory_id: str = '', q: str = Query('', max_length=80),
                     execution: Literal['', 'internal', 'outsourced'] = '',
-                    scope: Literal['daily', 'reported', 'unreported', 'abnormal', 'history'] = 'daily', page: int = Query(1, ge=1)):
+                    scope: Literal['daily', 'reported', 'unreported', 'acceptance', 'abnormal', 'history'] = 'daily', page: int = Query(1, ge=1)):
     c.authorize(user, factory_id)
     orders_ready(db)
     result = workspace.task_board(db, day, q, execution, scope, page)
@@ -175,10 +175,12 @@ def workspace_inventory(db: Db, user: User, factory_id: str = '', q: str = Query
                         execution: Literal['', 'internal', 'outsourced'] = '', page: int = Query(1, ge=1),
                         view: Literal['issues', 'orders', 'stock', 'order-balances'] = 'issues', day: ps.BusinessDate | None = None,
                         material: str | None = Query(None, pattern=r'^[0-9a-f]{64}$'),
-                        line_id: str | None = Query(None, min_length=1, max_length=200)):
+                        line_id: str | None = Query(None, min_length=1, max_length=200),
+                        positive_only: bool = False):
     c.authorize(user, factory_id)
     orders_ready(db)
-    result = workspace.inventory(db, q, execution, page, view, day=day, material=material, line_id=line_id)
+    result = workspace.inventory(db, q, execution, page, view, day=day, material=material, line_id=line_id,
+                                 positive_only=positive_only)
     db.rollback()
     return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
@@ -488,10 +490,13 @@ def schedule_import_recover(body:schedule_import.Recover,db:Db,user:User):
 @router.get('/orders')
 def order_list(db: Db, user: User, factory_id: str = '', page: int = Query(1, ge=1), q: str = Query('', max_length=80),
                status: s.WorkflowStatusFilter | None = None, plan_status: Annotated[str | None, Query(pattern='^(unplanned|partial|published|pending_actual|review)$')] = None,
-               changes_only: bool = False):
+               changes_only: bool = False, schedule_bucket: Literal['all', 'scheduled', 'unscheduled', 'partial'] | None = None):
     c.authorize(user, factory_id)
     orders_ready(db)
-    result = orders.list_orders(db, page, q, status, plan_status, changes_only=changes_only)
+    if schedule_bucket and not changes_only:
+        result = workspace.scheduling(db, q, status, schedule_bucket, page, plan_status)
+    else:
+        result = orders.list_orders(db, page, q, status, plan_status, changes_only=changes_only)
     orders.include_note_comparisons(db, ((row['line_id'], row['current']) for row in result['data']))
     include_order_purchase_numbers(db, result['data'])
     return result

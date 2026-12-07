@@ -2,6 +2,7 @@ import type { Planning, PlanTaskInput } from './planning'
 import { http } from '@/lib/http'
 import { CUTTING_FACTORY } from './navigation'
 import type { Command, MasterRecord, Requirement } from './api'
+import type { ScheduleBucket } from './location'
 
 export interface DemandInput { row: number; quantity: string; purchase_mode: 'purchase' | 'no_purchase'; no_purchase_reason: string }
 export interface Demand extends Requirement { row: number; quantity: string; purchase_mode?: 'purchase' | 'no_purchase'; no_purchase_reason?: string; theoretical_quantity: string; replied_quantity: string; awaiting_reply_quantity: string; material: { code: string; name: string } }
@@ -45,7 +46,10 @@ const base = '/cutting-operations/orders'
 const params = { factory_id: CUTTING_FACTORY }
 export const ordersApi = {
   async read(id: string): Promise<CuttingOrder> { return (await http.get(`${base}/${encodeURIComponent(id)}`, { params })).data },
-  async list(page = 1, q = '', status = '', planStatus = '', changesOnly = false): Promise<Page<CuttingOrder>> { return (await http.get(base, { params: { ...params, page, q, ...(status ? { status } : {}), ...(planStatus ? { plan_status: planStatus } : {}), ...(changesOnly ? { changes_only: true } : {}) } })).data },
+  async list(page = 1, q = '', status = '', planStatus = '', changesOnly = false, scheduleBucket?: ScheduleBucket): Promise<Page<CuttingOrder>> {
+    return (await http.get(base, { params: { ...params, page, q, status:status||undefined, plan_status:planStatus||undefined,
+      changes_only:changesOnly||undefined, schedule_bucket:scheduleBucket } })).data
+  },
   async history(id: string, page = 1): Promise<Page<OrderRevision>> { return (await http.get(`${base}/${encodeURIComponent(id)}/versions`, { params: { ...params, page } })).data },
   async purchaseCandidates(id: string, row: number, reference: string, supplier: string): Promise<{ items: PurchaseCandidate[] }> {
     return (await http.get(`${base}/${encodeURIComponent(id)}/purchase-candidates`, { params: { ...params, row, reference, supplier } })).data

@@ -65,7 +65,7 @@
       {
         "path": "backend/app/api/cutting_operations.py",
         "symbol": "def order_command",
-        "sha256": "bcce67fc09661df5bddc7f10967883f600f64ed6fae44bf765bc2bcc676209bb"
+        "sha256": "8d1ed177d5e1e71ef5e90367112db577c5fc5fa02f7635b7d7f02acf2c0808a9"
       },
       {
         "path": "backend/app/services/cutting_planning.py",

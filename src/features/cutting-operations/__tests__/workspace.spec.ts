@@ -24,6 +24,20 @@ const button=(name:string)=>wrapper.findAll('button').find(b=>b.text()===name)!
 beforeEach(()=>{vi.resetAllMocks()})
 afterEach(()=>{wrapper?.unmount();vi.useRealTimers()})
 describe('cutting read-only workspaces',()=>{
+  it('offers acceptance handling and sends stale historical tasks to review instead of quick filling',async()=>{
+    const base=task.data[0]!
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,stats:{...task.stats,waiting_acceptance:1},data:[
+      base,{...base,task_id:'stale',historical:true,reasons:['计划依据已变更']},
+      {...base,task_id:'history',historical:true,reasons:[]},
+    ]})
+    wrapper=mount(TaskBoard,{props:{reporting:true,cards:true,actionable:true},global:{plugins:[router]}});await flushPromises()
+    await button('待验收 1').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'acceptance',page:1}))
+    const link=(label:string)=>wrapper.findAll('a').find(a=>a.text()===label)!.attributes('href')
+    expect(link('处理外发验收')).toContain('reporting_view=external')
+    expect(link('复核计划')).toContain('/planning?')
+    expect(link('查看任务记录')).not.toContain('quick_report')
+  })
   it('gives embedded inventory filters unique IDs, names and explicit labels',async()=>{
     vi.mocked(workspaceApi.inventory).mockResolvedValue({...empty,units:{}})
     vi.mocked(workspaceApi.stockInventory).mockResolvedValue({...empty,day:'2026-10-20'})
@@ -227,7 +241,7 @@ describe('cutting read-only workspaces',()=>{
     wrapper=mount(Activity,{global:{plugins:[router]}});await flushPromises()
     expect(wrapper.get('time').attributes('datetime')).toBe('2026-10-24T03:00:00.000Z')
     expect(wrapper.get('time').text()).toContain('11:00:00')
-    expect(wrapper.text()).toContain('页面读取时间，非业务日期')
+    expect(wrapper.get('time').attributes('title')).toContain('页面读取时间，非业务日期')
     vi.setSystemTime(new Date('2026-10-24T04:00:00Z'))
     vi.mocked(workspaceApi.activity).mockRejectedValueOnce(new Error('offline'))
     await button('下一页').trigger('click');await flushPromises()
@@ -240,7 +254,8 @@ describe('cutting read-only workspaces',()=>{
     expect(wrapper.get('time').attributes('datetime')).toBe('2026-10-24T05:00:00.000Z')
     vi.mocked(workspaceApi.activity).mockRejectedValueOnce(new Error('refresh offline'))
     await button('刷新当前结果').trigger('click');await flushPromises()
-    expect(wrapper.find('time').exists()).toBe(false)
+    expect(wrapper.get('time').attributes('datetime')).toBe('2026-10-24T05:00:00.000Z')
+    expect(wrapper.text()).toContain('以下仍为上次成功读取的第 2 页结果')
   })
   it('summarizes only applied filters and the displayed result time in the embedded activity log',async()=>{
     vi.useFakeTimers({toFake:['Date']});vi.setSystemTime(new Date('2026-10-24T03:00:00Z'))
@@ -327,7 +342,7 @@ describe('cutting read-only workspaces',()=>{
     await button('按原条件重试（第 1 页）').trigger('click');await flushPromises()
     expect(workspaceApi.activity).toHaveBeenLastCalledWith(expect.objectContaining({page:1,order_q:'',expected_token:undefined}))
     expect(wrapper.find('time').exists()).toBe(true)
-    expect(wrapper.text()).toContain('筛选有未查询的修改')
+    expect(wrapper.text()).toContain('有未应用的筛选')
   })
   it.each([[false,1],[true,1],[false,0],[true,0]] as const)('recovers an out-of-range task page without applying drafts (reporting=%s, remaining=%s)',async(reporting,remaining)=>{
     let total=51
@@ -413,6 +428,7 @@ describe('cutting read-only workspaces',()=>{
     wrapper=mount(Activity,{global:{plugins:[router]}});await flushPromises()
     await wrapper.get('select').setValue('production');await wrapper.findAll('input[maxlength]')[0]!.setValue('APPLIED')
     await wrapper.get('input[type=month]').setValue('2026-09');await wrapper.get('form').trigger('submit');await flushPromises()
+    await button('查看明细').trigger('click')
     await wrapper.get('select').setValue('warehouse');await wrapper.findAll('input[maxlength]')[0]!.setValue('DRAFT')
     await wrapper.get('input[type=month]').setValue('2026-10')
     vi.mocked(workspaceApi.activity).mockRejectedValueOnce(new Error('offline'))
@@ -428,7 +444,7 @@ describe('cutting read-only workspaces',()=>{
     resolve({...empty,page:2,total:51,token:'original-token'});await flushPromises()
     expect(wrapper.text()).not.toContain('以下仍为上次成功读取')
     expect(wrapper.text()).not.toContain('正在按原条件重试')
-    expect(wrapper.text()).toContain('筛选有未查询的修改')
+    expect(wrapper.text()).toContain('有未应用的筛选')
     expect((wrapper.get('input[type=month]').element as HTMLInputElement).value).toBe('2026-10')
   })
   it('restarts expired activity pagination at page one without replaying the stale token or drafts',async()=>{
@@ -534,17 +550,17 @@ describe('cutting read-only workspaces',()=>{
     await wrapper.findAll('input[maxlength]')[0]!.setValue('ORDER-DRAFT')
     await wrapper.findAll('input[maxlength]')[1]!.setValue('ACTOR-DRAFT')
     await wrapper.get('input[type=month]').setValue('2026-10')
-    expect(wrapper.text()).toContain('当前查询条件：业务来源 内部月结；订单号／货号 ORDER-APPLIED；业务期间 2026-09；单据／操作人／原因 ACTOR-APPLIED')
-    expect(wrapper.text()).toContain('筛选有未查询的修改')
+    expect(wrapper.text()).toContain('当前结果：内部月结 · 订单号／货号 ORDER-APPLIED · 业务期间 2026-09 · 单据／操作人／原因 ACTOR-APPLIED')
+    expect(wrapper.text()).toContain('有未应用的筛选')
     await button('下一页').trigger('click');await flushPromises()
     expect(workspaceApi.activity).toHaveBeenLastCalledWith(expect.objectContaining({source:'period',order_q:'ORDER-APPLIED',q:'ACTOR-APPLIED',month:'2026-09',page:2,expected_token:'log-basis'}))
     await button('刷新当前结果').trigger('click');await flushPromises()
     expect(workspaceApi.activity).toHaveBeenLastCalledWith(expect.objectContaining({source:'period',order_q:'ORDER-APPLIED',q:'ACTOR-APPLIED',month:'2026-09',page:1,expected_token:undefined}))
     expect((wrapper.get('input[type=month]').element as HTMLInputElement).value).toBe('2026-10')
-    expect(wrapper.text()).toContain('筛选有未查询的修改')
+    expect(wrapper.text()).toContain('有未应用的筛选')
     await button('清除筛选').trigger('click');await flushPromises()
     expect(workspaceApi.activity).toHaveBeenLastCalledWith(expect.objectContaining({source:'production',order_q:'',q:'',month:undefined,page:1}))
-    expect(wrapper.text()).not.toContain('筛选有未查询的修改')
+    expect(wrapper.text()).not.toContain('有未应用的筛选')
   })
   it.each(['inventory','costs'] as const)('retries the original %s page without applying edited filters',async kind=>{
     const api=workspaceApi[kind]
@@ -828,13 +844,14 @@ describe('cutting read-only workspaces',()=>{
     expect(wrapper.get('a').attributes('href')).toContain('focus_kind=cost_event')
     expect(wrapper.get('a').attributes('href')).toContain('cost_view=history')
     expect(wrapper.text()).not.toContain('QUOTE-001')
-    await wrapper.findAll('button').find(b=>b.text().startsWith('查看明细'))!.trigger('click')
+    await wrapper.findAll('button').filter(b=>b.text()==='查看明细')[1]!.trigger('click')
     expect(wrapper.text()).toContain('QUOTE-001')
     expect(wrapper.findAll('a')).toHaveLength(1)
   })
   it('clears protected log rows after losing permission',async()=>{
     vi.mocked(workspaceApi.activity).mockResolvedValueOnce({...empty,total:1,data:[{source:'period',id:'freeze',document_id:'2026-10',version:1,occurred_at:'2026-10-10T00:00:00Z',action:'lock',actor:'会计',reason:'机密依据',line_id:'',business_day:null,related_id:null,month:'2026-10'}]}).mockRejectedValueOnce({response:{status:403}})
     wrapper=mount(Activity,{global:{plugins:[router]}});await flushPromises()
+    await button('查看明细').trigger('click')
     expect(wrapper.text()).toContain('机密依据')
     await wrapper.get('form').trigger('submit');await flushPromises()
     expect(wrapper.text()).not.toContain('机密依据')

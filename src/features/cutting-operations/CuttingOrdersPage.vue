@@ -8,7 +8,7 @@ import StatusPill from '@/components/common/StatusPill.vue'
 import { Button } from '@/components/ui/button'
 import { cuttingApi, errorMessage, type Access, type BomData, type MasterRecord, type Command } from './api'
 import { ordersApi, type CuttingOrder, type OrderAction, type OrderCommand, type OrderRevision, type EtaBatch, type DemandInput } from './ordersApi'
-import { CUTTING_FACTORY, type CuttingWorkspace } from './navigation'
+import { CUTTING_BASE, CUTTING_FACTORY, type CuttingWorkspace } from './navigation'
 import CuttingPlanEditor from './CuttingPlanEditor.vue'
 import CuttingPlanSummary from './CuttingPlanSummary.vue'
 import CuttingPlanDiff from './CuttingPlanDiff.vue'
@@ -17,7 +17,7 @@ import CuttingMaterialUsage from './CuttingMaterialUsage.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import { taskInput, type PlanTaskInput } from './planning'
 import { orderHistoryTime, orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
-import { cuttingDestination, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readStockFilters, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
+import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readStockFilters, scheduleBuckets, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
 import { businessDay } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingPlanningMetrics from './CuttingPlanningMetrics.vue'
@@ -88,6 +88,18 @@ const readFailureStatus=ref<number>()
 const statusFilter = ref('')
 const planStatusFilter = ref('')
 const planStatusLabels: Record<string,string> = { unplanned:'未排',partial:'部分排期',published:'已发布',pending_actual:'待实际核定',review:'待复核' }
+const scheduleScope=computed(()=>props.workspace.path==='planning'?readScheduleBucket(route?.query):undefined)
+const scheduleBucket=computed(()=>scheduleScope.value?.bucket)
+const scopeTitle=computed(()=>scheduleBucket.value?(`${scheduleBuckets[scheduleBucket.value]}${scheduleBucket.value==='all'?'':'订单'}明细`):'')
+const ledgerTitle=computed(()=>props.workspace.path==='materials'?(materialsView.value==='eta'?'采购交期':'选择领用订单'):scopeTitle.value||'订单总台账')
+const withoutScheduleScope=computed(()=>({path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:cuttingQueryDay(route?.query.day)}}))
+watch([scheduleBucket,()=>scheduleScope.value?.q],([bucket,keyword],[previous])=>{
+  if(!bucket&&!previous)return
+  query.value=appliedQuery.value=keyword??''
+  statusFilter.value=appliedStatus.value=''
+  planStatusFilter.value=appliedPlanStatus.value=''
+  page.value=1
+},{immediate:true,flush:'sync'})
 const rows = ref<CuttingOrder[]>([]), selected = ref<CuttingOrder | null>(null)
 const action = ref<OrderAction | null>(null), reason = ref(''), targetSets = ref(1), quantityBasis = ref('')
 const bomMatchBasis = ref('')
@@ -190,7 +202,10 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
       if(props.workspace.path==='materials')materialsView.value=target.kind==='usage'||target.kind==='issue'?'usage':'requests'
       return
     }
-    const result = await ordersApi.list(nextPage, appliedQuery.value, appliedStatus.value, appliedPlanStatus.value)
+    const filters = [nextPage, appliedQuery.value, appliedStatus.value, appliedPlanStatus.value] as const
+    const result = scheduleBucket.value
+      ? await ordersApi.list(...filters, false, scheduleBucket.value)
+      : await ordersApi.list(...filters)
     if (!alive || request !== generation) return
     rows.value = result.data; total.value = result.total; page.value = nextPage
   } catch (e) { if (alive && request === generation) { error.value = errorMessage(e); readFailureStatus.value=(e as {response?:{status?:number}}).response?.status; access.value = null } }
@@ -425,6 +440,10 @@ function status(row: CuttingOrder) {
       </template>
       <CuttingActivityPage v-if="workspace.path==='materials'&&materialsView==='movements'" embedded initial-source="warehouse" />
       <div v-show="workspace.path!=='materials'||!['inventory','orders','movements'].includes(materialsView)" class="cutting-overview">
+      <div v-if="scheduleBucket" class="cutting-schedule-scope">
+        <p>统计范围 <strong>{{scheduleBuckets[scheduleBucket]}}</strong></p>
+        <RouterLink class="cutting-detail-link" :to="withoutScheduleScope">清除统计筛选</RouterLink>
+      </div>
       <div class="cutting-review-filters">
         <form class="order-toolbar order-filters" @submit.prevent="load(1,false,false,true)">
           <label class="order-filter-field" :for="`${filterId}-query`">
@@ -450,7 +469,7 @@ function status(row: CuttingOrder) {
           </Button>
         </form>
       </div>
-      <CuttingPlanningMetrics v-if="workspace.path==='planning'" :query="appliedQuery" :status="appliedStatus" :plan-status="appliedPlanStatus" :refresh="summaryRefresh" />
+      <CuttingPlanningMetrics v-if="workspace.path==='planning'&&!scheduleBucket" :query="appliedQuery" :status="appliedStatus" :plan-status="appliedPlanStatus" :refresh="summaryRefresh" />
       <SectionPanel v-if="workspace.path==='planning' && selected" title="当前订单排期摘要" :subtitle="`${selected.snapshot.reference_no} · ${selected.snapshot.product_no}`" class="cutting-content-panel">
         <dl class="cutting-review-grid cutting-review-facts">
           <div><dt>关联 BOM</dt><dd>{{ data?.bom ? `${data.bom.code} V${data.bom.version}` : '待关联' }}</dd>
@@ -464,12 +483,12 @@ function status(row: CuttingOrder) {
           <div><dt>计划完成</dt><dd>{{ singlePublishedTask?.completion_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '未排完') }}</dd></div>
         </dl>
       </SectionPanel>
-      <CuttingScheduleImport v-if="workspace.path==='planning'&&can('order_receive')" ref="scheduleImporter" @imported="load(1,false,false)" />
-      <SectionPanel class="order-ledger min-w-0" :title="workspace.path === 'materials' ? materialsView==='eta'?'采购交期':'选择领用订单' : '订单总台账'">
+      <CuttingScheduleImport v-if="workspace.path==='planning'&&!scheduleBucket&&can('order_receive')" ref="scheduleImporter" @imported="load(1,false,false)" />
+      <SectionPanel class="order-ledger min-w-0" :title="ledgerTitle">
         <div class="order-ledger-grid">
-          <div class="cutting-table-scroll" role="region" aria-label="订单总台账，可横向滚动" tabindex="0">
+          <div class="cutting-table-scroll" role="region" :aria-label="`${scopeTitle||'订单总台账'}，可横向滚动`" tabindex="0">
             <table class="order-ledger-table" :aria-busy="loading">
-              <caption class="sr-only">{{ workspace.path === 'materials' ? '采购交期' : '订单总台账' }}</caption>
+              <caption class="sr-only">{{ workspace.path === 'materials' ? '采购交期' : ledgerTitle }}</caption>
               <thead><tr><th scope="col">客户</th><th scope="col">订单号</th><th scope="col">货号</th><th scope="col">货名</th><th scope="col">款式分类</th><th scope="col" class="order-number">订单数量</th><th scope="col">办理状态</th><th scope="col" class="order-actions">操作</th></tr></thead>
               <tbody>
                 <tr v-for="row in rows" :key="row.line_id">
@@ -485,7 +504,7 @@ function status(row: CuttingOrder) {
           <div v-if="!rows.length" class="order-ledger-empty" role="status">
             <ClipboardList :size="28" aria-hidden="true" />
             <p class="order-empty-title">{{ loading ? '正在读取订单…' : '暂无订单记录' }}</p>
-            <p>{{ loading ? '请稍候，正在获取订单台账。' : appliedQuery||appliedStatus||appliedPlanStatus ? '当前筛选无匹配订单，请清除筛选后查看。' : '暂无已下发订单，请由华康C业务在订单中心选择裁床部下发。' }}</p>
+            <p>{{ loading ? '请稍候，正在获取订单台账。' : scheduleBucket||appliedQuery||appliedStatus||appliedPlanStatus ? '当前筛选无匹配订单。' : '暂无已下发订单，请由华康C业务在订单中心选择裁床部下发。' }}</p>
             <Button v-if="!loading&&(appliedQuery||appliedStatus||appliedPlanStatus)" type="button" variant="outline" @click="query='';statusFilter='';planStatusFilter='';load(1,false,false,true)">清除筛选</Button>
           </div>
         </div>
