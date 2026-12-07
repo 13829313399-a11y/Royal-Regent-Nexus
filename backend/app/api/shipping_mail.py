@@ -1,13 +1,16 @@
 """Shipping management endpoints: mail preview/import, manual entry and task state."""
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
+from app.core.config import settings
 from app.db import get_db
+from app.services import file_open
 from app.services import shipping_mail_service as service
 from app.services import shipping_mail_account_service as accounts
 from app.services import shipping_loading
@@ -105,6 +108,35 @@ class ZuruExportRequest(BaseModel):
     lines: list[dict] = Field(default_factory=list)
 
 
+def _shipping_guide():
+    path = settings.shipping_guide_path or shipping_exports.desktop_directory() / '船务指南.ppt'
+    if path.suffix.lower() not in {'.ppt', '.pptx'} or not path.is_file():
+        raise HTTPException(404, '找不到船务指南，请检查桌面文件或 SHIPPING_GUIDE_PATH 配置。')
+    return path
+
+
+@router.get('/guide')
+def download_shipping_guide(user: User, factory_id: str):
+    service.authorize(user, factory_id, 'read')
+    path = _shipping_guide()
+    return FileResponse(path, filename=path.name, headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/guide/open')
+def open_shipping_guide(request: Request, user: User, factory_id: str):
+    service.authorize(user, factory_id, 'write')
+    local_hosts = {'localhost', '127.0.0.1', '::1'}
+    if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
+            or urlsplit(request.headers.get('origin', str(request.base_url))).hostname not in local_hosts):
+        raise HTTPException(400, '请在运行船务服务的电脑上打开指南进行编辑。')
+    path = _shipping_guide()
+    try:
+        file_open.open_path(str(path), require_launch=True)
+    except OSError as exc:
+        raise HTTPException(503, '无法打开船务指南，请检查本机的 WPS 或 PowerPoint 文件关联。') from exc
+    return {'filename': path.name}
+
+
 @router.post('/mail/preview')
 def preview_mail(
     db: Db, user: User,
@@ -197,6 +229,12 @@ def loading_sheet_brands(db: Db, user: User, factory_id: str = Query(...)):
     return {'brands': shipping_autogen.list_saved_brands(db, user, factory_id)}
 
 
+@router.get('/loading-sheets/next-number')
+def loading_next_number(db: Db, user: User, factory_id: str = Query(...)):
+    service.authorize(user, factory_id, 'read')
+    return {'number': shipping_loading.next_number(db, factory_id)}
+
+
 def _export_response(filename: str, content: bytes, media_type: str, saved_path: str = '') -> Response:
     headers = {'Content-Disposition': f"attachment; filename*=UTF-8''{quote(filename)}"}
     if saved_path:
@@ -206,13 +244,16 @@ def _export_response(filename: str, content: bytes, media_type: str, saved_path:
 
 @router.post('/loading-sheets/export')
 def loading_export(db: Db, user: User, body: LoadingExportRequest):
-    filename, content = shipping_loading.export_sheet(db, user, body.factory_id, body.model_dump())
+    filename, content, number = shipping_loading.export_sheet(db, user, body.factory_id, body.model_dump())
     media = (
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         if filename.lower().endswith('.xlsx')
         else 'application/vnd.ms-excel'
     )
-    return _export_response(filename, content, media)
+    response = _export_response(filename, content, media)
+    if body.variant.lower() == 'dk':
+        response.headers['X-Cabinet-Number'] = number
+    return response
 
 
 @router.get('/loading-sheets/w217/draft')
@@ -228,8 +269,8 @@ def w217_import(user: User, factory_id: Annotated[str, Form()], file: Annotated[
 
 @router.post('/loading-sheets/w217/export')
 def w217_export(db: Db, user: User, body: W217ExportRequest):
-    content = shipping_w217.save_export(db, user, body.factory_id, body)
-    return _export_response(shipping_w217.FILENAME, content, shipping_w217.MEDIA_TYPE)
+    filename, content = shipping_w217.save_export(db, user, body.factory_id, body)
+    return _export_response(filename, content, shipping_w217.MEDIA_TYPE)
 
 
 class W217ExportSelection(BaseModel):

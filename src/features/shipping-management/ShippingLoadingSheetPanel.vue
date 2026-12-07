@@ -4,12 +4,14 @@ import { newId } from './ids'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Download, Plus, Trash2 } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
+import { formatBusinessDate } from '@/lib/dateTime'
 import {
   deleteLoadingSheet,
   downloadLoadingSheet,
   draftLoadingSheet,
   exportLoadingSheet,
   getLoadingSheet,
+  getNextCabinetNumber,
   listLoadingSheets,
   lookupScheduleLines,
   openLoadingSheet,
@@ -145,6 +147,40 @@ const previewState = ref<{ sheet: LoadingSheetRecord; filename: string; path: st
 
 const preparers = ['农建壮', '小美']
 const isHq = computed(() => props.variant === 'hq')
+const cabinetNumber = ref('')
+let previewRequest = 0
+
+async function refreshCabinetNumber() {
+  const request = ++previewRequest
+  try {
+    const number = await getNextCabinetNumber(props.factoryId)
+    if (request === previewRequest) cabinetNumber.value = number
+  } catch {
+    if (request === previewRequest) cabinetNumber.value = ''
+  }
+}
+
+watch([() => Boolean(draft.value), () => props.factoryId, isHq], ([hasDraft, , hq], _, onCleanup) => {
+  if (!hasDraft || hq) return
+  let timer: ReturnType<typeof setTimeout>
+  function refresh() {
+    clearTimeout(timer)
+    void refreshCabinetNumber()
+    const now = new Date()
+    const day = formatBusinessDate(now.toISOString())
+    const midnight = Date.parse(day + 'T00:00:00+08:00') + 86_400_000
+    timer = setTimeout(() => { cabinetNumber.value = ''; refresh() }, midnight - now.getTime())
+  }
+  refresh()
+  window.addEventListener('focus', refresh)
+  onCleanup(() => {
+    ++previewRequest
+    cabinetNumber.value = ''
+    clearTimeout(timer)
+    window.removeEventListener('focus', refresh)
+  })
+}, { immediate: true })
+
 const showSchedulePicker = computed(() => props.factoryId !== 'huaxing')
 const weightMapping = useShipmentWeightMapping(() => isHq.value ? '' : props.factoryId, () => sheetLines.value)
 const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
@@ -413,6 +449,13 @@ function syncTableName() {
   draft.value.header.tableName = formatTableName(draft.value.header.transportCompany, draft.value.header.originPort)
 }
 
+function toDateTimeLocal(value: unknown) {
+  const text = String(value || '').trim()
+  if (!text) return ''
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return `${text}T00:00`
+  return text.slice(0, 16)
+}
+
 function syncLineContracts() {
   const contract = draft.value?.header.contractNo?.trim()
   if (!contract || !draft.value) return
@@ -452,7 +495,7 @@ async function download() {
   if (!draft.value || !canExport.value) return
   exporting.value = true
   try {
-    const blob = await exportLoadingSheet(props.factoryId, {
+    const { blob, number } = await exportLoadingSheet(props.factoryId, {
       ...draft.value,
       lines: draft.value.lines,
     }, props.variant === 'hq' ? 'hq' : 'dk')
@@ -471,7 +514,11 @@ async function download() {
     )
     link.click()
     URL.revokeObjectURL(url)
-    emit('notify', `${isHq.value ? 'HQ柜出货' : '柜单'} ${draft.value.number} 已生成并下载。`)
+    emit('notify', `${isHq.value ? 'HQ柜出货' : '柜单'} ${number || (isHq.value ? draft.value.header.number : '')} 已生成并下载。`)
+    if (!isHq.value) {
+      cabinetNumber.value = ''
+      await refreshCabinetNumber()
+    }
     await loadTasks()
     await loadSheets()
   } catch (error) {
@@ -884,7 +931,8 @@ watch(() => props.initialDraft, async (value) => {
       <div class="rounded-xl border border-emerald-100/80 bg-white p-4" :class="{ 'mb-1!': exportInToolbar }">
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label class="text-[11px] text-slate-500">柜
-            <input v-model="draft.header.number" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold">
+            <input v-if="!isHq" :value="cabinetNumber" readonly placeholder="生成时自动编号" title="按北京时间每天从 W1 起，生成柜货单时确定编号" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-slate-50 px-2 text-[12px] font-semibold">
+            <input v-else v-model="draft.header.number" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold">
           </label>
           <label class="text-[11px] text-slate-500">发货商
             <input v-model="draft.header.shipper" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
@@ -893,7 +941,7 @@ watch(() => props.initialDraft, async (value) => {
             <input v-model="draft.header.consignee" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">到货截止日期
-            <input v-model="draft.header.cutoff" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            <input type="datetime-local" :value="toDateTimeLocal(draft.header.cutoff)" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="draft.header.cutoff = ($event.target as HTMLInputElement).value">
           </label>
           <label class="text-[11px] text-slate-500">合同号
             <span class="mt-1 flex gap-1">

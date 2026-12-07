@@ -4,6 +4,7 @@ import { Download, Info, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } fr
 import { exportCodeMappingRows, fetchMappingYear, importCodeMappingFile } from '@/api/shippingMail'
 
 import { isShippingFactory, shippingFactoryProfiles } from './contracts'
+import ShippingMappingPreview from './ShippingMappingPreview.vue'
 import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
 
 const props = defineProps<{ factoryId: string }>()
@@ -17,6 +18,7 @@ const activeCustomer = ref<string>('全部')
 const page = ref(1)
 const pageSize = 50
 const selectedKeys = ref<string[]>([])
+const viewedRow = ref<CodeRow | null>(null)
 const deletedKeys = ref<Set<string>>(new Set(loadDeletedKeys(props.factoryId)))
 const fileInput = ref<HTMLInputElement | null>(null)
 const importingFile = ref(false)
@@ -323,8 +325,8 @@ function reset() {
             <input
               v-model="keyword"
               type="search"
-              aria-label="搜索合同号或货号"
-              placeholder="搜索货号 / 柜号 / 车牌"
+              aria-label="搜索合同号或备案货号"
+              placeholder="搜索备案货号 / 柜号 / 车牌"
               class="h-8 w-[220px] rounded-lg border border-emerald-100 bg-white pl-8 pr-2.5 text-[12px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-emerald-500 focus:ring-3 focus:ring-emerald-500/15"
               @keydown.enter="applySearch"
             >
@@ -410,7 +412,7 @@ function reset() {
 
     <p class="flex items-start gap-2 rounded-lg border border-emerald-100 bg-emerald-50/70 px-3 py-2 text-[11px] leading-5 text-emerald-900/80">
       <Info class="mt-0.5 size-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
-      多规格匹配规则：货号相同、货名相同、每箱个数不同 → 视为独立记录，分行展示，导出时各自对应正确重量。
+      多规格匹配规则：备案货号相同、货名相同、每箱个数不同 → 视为独立记录，分行展示，导出时各自对应正确重量。
     </p>
 
     <div class="overflow-hidden rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/40">
@@ -423,7 +425,7 @@ function reset() {
               </th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">日期</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">合同号</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">货号</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2">备案货号</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">柜型/T车</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">数量</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">箱数</th>
@@ -442,6 +444,7 @@ function reset() {
               <th scope="col" class="whitespace-nowrap px-2 py-2">柜号</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">封条号</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">港口</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">表格</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">状态</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">操作</th>
             </tr>
@@ -474,6 +477,15 @@ function reset() {
               <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{ row.containerNo || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{ row.sealNo || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.port || '-' }}</td>
+              <td class="whitespace-nowrap px-2 py-1 text-center">
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  :aria-label="`查看 ${row.code} 的表格`"
+                  class="rounded px-1.5 py-1 font-semibold text-emerald-700 hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600"
+                  @click="viewedRow = row"
+                >查看</button>
+              </td>
               <td class="whitespace-nowrap px-2 py-2">
                 <span class="inline-flex items-center gap-1.5 text-[11px] text-slate-600">
                   <span class="size-1.5 rounded-full" :class="statusDot[row.tone]" aria-hidden="true" />
@@ -501,6 +513,10 @@ function reset() {
         {{ loadError || (loading ? `正在读取${factoryName}的货号映射…` : rows.length ? '没有匹配的货号映射' : `${factoryName}暂无货号映射`) }}
       </p>
     </div>
+    <ShippingMappingPreview
+      v-if="viewedRow" :row="viewedRow" :factory-id="factoryId"
+      @close="viewedRow = null"
+    />
     <div v-if="exportPreview" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="exportPreview = null">
       <div class="max-h-[90vh] w-full max-w-5xl overflow-hidden rounded-xl bg-white shadow-xl" role="dialog" aria-label="导出表格预览">
         <div class="flex items-center justify-between border-b border-slate-100 px-4 py-3">
@@ -514,7 +530,7 @@ function reset() {
           <table class="w-full min-w-[900px] text-left text-[11px]">
             <thead class="sticky top-0 bg-emerald-50 text-emerald-900/70">
               <tr>
-                <th v-for="label in ['日期','合同号','货号','货名','每箱个数','类别','毛重','净重','体积','客户','港口','来源','状态']" :key="label" class="px-2 py-1.5 font-medium">{{ label }}</th>
+                <th v-for="label in ['日期','合同号','备案货号','货名','每箱个数','类别','毛重','净重','体积','客户','港口','来源','状态']" :key="label" class="px-2 py-1.5 font-medium">{{ label }}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
@@ -582,7 +598,7 @@ function reset() {
           <button type="button" class="text-slate-400 hover:text-slate-600" @click="showAdd = false">关闭</button>
         </div>
         <div class="mt-3 grid gap-2 sm:grid-cols-2">
-          <label class="text-[11px] text-slate-500">货号 *<input v-model="addForm.code" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">备案货号 *<input v-model="addForm.code" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">货名<input v-model="addForm.name" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">客户<input v-model="addForm.customer" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱个数<input v-model="addForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>

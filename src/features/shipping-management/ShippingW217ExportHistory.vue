@@ -194,10 +194,10 @@ function saveException() {
 </script>
 
 <template>
-  <section class="rounded-xl border border-emerald-100/80 bg-white p-3" aria-label="已导出 W217 车出货单">
+  <section class="rounded-xl border border-emerald-100/80 bg-white p-3" aria-label="已导出 W 车出货单">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
-        <h3 class="text-[13px] font-bold text-emerald-950">已导出 W217 车出货单</h3>
+        <h3 class="text-[13px] font-bold text-emerald-950">已导出 W 车出货单</h3>
         <span class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">{{ filtered.length }}/{{ records.length }}</span>
       </div>
       <div class="flex flex-wrap items-center gap-2">

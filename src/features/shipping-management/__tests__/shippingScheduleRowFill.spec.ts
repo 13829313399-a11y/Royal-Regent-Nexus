@@ -22,6 +22,7 @@ vi.mock('@/api/shippingMail', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/shippingMail')>(),
   listScheduleRows: listScheduleRowsMock,
   draftLoadingSheet: draftLoadingSheetMock,
+  getNextCabinetNumber: vi.fn().mockResolvedValue('W1'),
   draftBulkTruckSheet: draftBulkTruckSheetMock,
   listLoadingSheets: vi.fn().mockResolvedValue([]),
   getW217Draft: vi.fn().mockResolvedValue({ header: { title: '', brand: '', transportCompany: '' }, lines: [] }),

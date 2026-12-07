@@ -944,7 +944,7 @@ watch(
             <label v-for="field in displayFields" :key="field.key" class="block">
               <span class="mb-0.5 flex items-center gap-1 text-[9px] font-medium text-slate-400">
                 {{ field.label }}
-                <span class="rounded bg-slate-100 px-1 py-0.5 text-[8px] text-slate-500">{{ w217Target && field.key === 'poNo' ? '邮件识别/手动' : field.hint }}</span>
+                <span class="rounded bg-slate-100 px-1 py-0.5 text-[8px] text-slate-500">{{ detail?.module === 'so_dk' && field.key === 'number' ? '生成时编号' : w217Target && field.key === 'poNo' ? '邮件识别/手动' : field.hint }}</span>
               </span>
               <select
                 v-if="field.type === 'select'"
@@ -957,7 +957,8 @@ watch(
                 v-else
                 v-model="form[field.key]"
                 :type="field.type === 'date' ? 'date' : 'text'"
-                :placeholder="field.hint === '手动' ? '装柜后补录' : ''"
+                :readonly="detail?.module === 'so_dk' && field.key === 'number'"
+                :placeholder="detail?.module === 'so_dk' && field.key === 'number' ? '待制单' : field.hint === '手动' ? '装柜后补录' : ''"
                 class="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2 text-[11px] text-slate-800 outline-none placeholder:text-slate-300 focus:border-emerald-400"
                 @input="onFieldInput(field.key, $event)"
                 @change="onFieldChange(field.key)"

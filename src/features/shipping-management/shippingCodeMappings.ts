@@ -2,6 +2,7 @@ import { shippingNumber } from './shipmentNumbers'
 import { getGeneratedDoc, getLoadingSheet, listGeneratedDocs, listLoadingSheets, type GeneratedDoc } from '@/api/shippingMail'
 
 export interface CodeRow {
+  sourceDocId?: string
   code: string
   name: string
   perCarton: string
@@ -129,6 +130,7 @@ export async function loadGeneratedMappingRows(factoryId: string) {
       const containerNo = String(header.containerNo || row.containerNo || '').trim()
       const sealNo = String(header.sealNo || row.sealNo || '').trim()
       next.push({
+        sourceDocId: doc.id,
         code,
         name: String(row.description || row.name || ''),
         date: headerDate || doc.created_at.slice(0, 10),

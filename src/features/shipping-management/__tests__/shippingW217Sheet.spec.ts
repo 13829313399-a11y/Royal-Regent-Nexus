@@ -31,6 +31,7 @@ vi.mock('../shipmentWeightMappings', () => ({
 vi.mock('@/api/shippingMail', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/shippingMail')>(),
   exportLoadingSheet: exportLoadingSheetMock,
+  getNextCabinetNumber: vi.fn().mockResolvedValue('W1'),
   getW217Draft: getW217DraftMock,
   exportW217Draft: exportW217DraftMock,
   listW217Exports: listW217ExportsMock,
@@ -76,8 +77,8 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     ],
   }
   getW217DraftMock.mockResolvedValue(data)
-  exportW217DraftMock.mockResolvedValue(new Blob(['xlsx']))
-  exportLoadingSheetMock.mockResolvedValue(new Blob(['xls']))
+  exportW217DraftMock.mockResolvedValue({ blob: new Blob(['xlsx']), filename: '26年W3330车.xlsx' })
+  exportLoadingSheetMock.mockResolvedValue({ blob: new Blob(['xls']), number: 'W1' })
   const record = {
     id: 'saved-w217', trackViews: true, filename: '26年W217车.xlsx', createdAt: '2026-12-03T17:49:00.002000',
     truckHead: 'W 217 车', title: '3T车出货如下', sheetDate: null, lineCount: 7,
@@ -130,7 +131,7 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     expect(openW217.attributes('aria-pressed')).toBe('true')
     expect(cabinetSearch.isVisible()).toBe(false)
 
-    const w217Form = wrapper.get('form[aria-label="26年W217车出货表"]')
+    const w217Form = wrapper.get('form[aria-label="W 车出货表"]')
     const headerInput = (name: string) => {
       const id = w217Form.findAll('label').find(label => label.text() === name)!.attributes('for')
       return w217Form.get<HTMLInputElement>(`input[id="${id}"]`)
@@ -149,7 +150,7 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     expect(headerInput('出货日期').element.value).toBe('2026-10-31')
     if (entry === 'search row') await headerInput('制表日期').setValue('2026-12-02')
     const nameInput = headerInput('表格名称')
-    expect(companyInput.element.value).toBe('建联派')
+    expect(companyInput.element.value).toBe('建联')
     expect(companyInput.element.compareDocumentPosition(nameInput.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(nameInput.element.readOnly).toBe(false)
     expect(nameInput.element.value).toBe('建联派3T车出货如下')
@@ -163,7 +164,7 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     await companyInput.setValue('')
     expect(nameInput.element.value).toBe('')
     await companyInput.setValue(' 示例运输公司 ')
-    expect(nameInput.element.value).toBe('示例运输公司3T车出货如下')
+    expect(nameInput.element.value).toBe('示例运输公司派3T车出货如下')
     await nameInput.setValue('自定义出货安排')
     await companyInput.setValue('另一运输公司')
     expect(nameInput.element.value).toBe('自定义出货安排')
@@ -171,10 +172,10 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     if (entry === 'toolbar') {
       await nameInput.setValue('')
       await nameInput.trigger('blur')
-      expect(nameInput.element.value).toBe('示例运输公司3T车出货如下')
+      expect(nameInput.element.value).toBe('示例运输公司派3T车出货如下')
     }
     expect(exportW217DraftMock).not.toHaveBeenCalled()
-    const history = wrapper.get('section[aria-label="已导出 W217 车出货单"]')
+    const history = wrapper.get('section[aria-label="已导出 W 车出货单"]')
     expect(w217Form.element.compareDocumentPosition(history.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(history.element.compareDocumentPosition(toolbar.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(history.findAll('tbody tr')).toHaveLength(1)
@@ -192,6 +193,8 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     })
     await flushPromises()
     expect(w217Form.get<HTMLInputElement>('[aria-label="第1行工厂备案货号"]').element.value).toBe('A001')
+    expect(nameInput.element.value).toBe('示例运输公司派3T车出货如下')
+    if (entry === 'search row') await nameInput.setValue('本单手填名称')
     const headings = w217Form.findAll('thead th').map(heading => heading.text())
     expect(headings).toContain('每箱件数')
     const boardsColumn = headings.indexOf('板数')
@@ -268,16 +271,18 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     expect(w217Form.find('tr[aria-label="空白分隔行"]').exists()).toBe(false)
     await spacer.trigger('click')
     await w217Form.get('button[aria-label="第 8 行下方的空白行"]').trigger('click')
-    const wExport = entry === 'toolbar' ? toolbarButton('生成 26年W217车')
+    await headerInput('车头注明').setValue('W 3330 车')
+    const wExport = entry === 'toolbar' ? toolbarButton('生成 W 车出货单')
       : w217Form.get('[aria-label="W217 明细来源"]').findAll('button').find(button => button.text() === '导出W车')!
     await wExport.trigger('click')
     await flushPromises()
+    expect(w217Form.get('[role="status"]').text()).toContain('26年W3330车.xlsx 已保存并下载')
     expect(exportW217DraftMock).toHaveBeenCalledWith('huaxing', expect.objectContaining({
       header: expect.objectContaining({
-        tradeTerm: 'EXW', preparer: '谢小美', brand: '已保存客户',
+        tradeTerm: 'EXW', preparer: '谢小美', brand: '已保存客户', truckHead: 'W 3330 车',
         preparedDate: entry === 'search row' ? '2026-12-02' : '2026-12-04', sheetDate: '2026-10-31',
         transportCompany: '示例运输公司', titleEdited: entry === 'search row',
-        title: entry === 'search row' ? '自定义出货安排' : '示例运输公司3T车出货如下',
+        title: entry === 'search row' ? '本单手填名称' : '示例运输公司派3T车出货如下',
       }),
       lines: expect.arrayContaining([expect.objectContaining({ cartons: 48, boards: 2.5, contract: '000172', blankAfter: true })]),
     }))
@@ -354,7 +359,7 @@ it('fills W217 from product search and validated mail without a schedule picker'
     const toggle = wrapper.findAll('button').find(button => button.text() === 'W车')!
     await toggle.trigger('click')
     await flushPromises()
-    const w217 = wrapper.get('form[aria-label="26年W217车出货表"]')
+    const w217 = wrapper.get('form[aria-label="W 车出货表"]')
     const input = (label: string) => w217.get<HTMLInputElement>(`input[aria-label="${label}"]`)
     const button = (label: string) => w217.findAll('button').find(candidate => candidate.text() === label)!
     expect(w217.find('select[aria-label="选择 W217 工厂排期"]').exists()).toBe(false)
@@ -389,7 +394,7 @@ it('fills W217 from product search and validated mail without a schedule picker'
     await w217.get('input[aria-label="搜索 W217 合同号或备案货号"]').setValue('LOOSE-1')
     await button('搜索并添加').trigger('click')
     await flushPromises()
-    const exportButton = wrapper.findAll('button').find(candidate => candidate.text() === '生成 26年W217车')!
+    const exportButton = wrapper.findAll('button').find(candidate => candidate.text() === '生成 W 车出货单')!
     expect(exportButton.attributes('disabled')).toBeDefined()
     expect(button('导出W车').attributes('disabled')).toBeDefined()
     expect(w217.text()).toContain('第 3 行缺少实箱数')
@@ -464,13 +469,13 @@ it('fills W217 from product search and validated mail without a schedule picker'
     expect(headerInput('品牌').element.value).toBe('CENTURY (CDS)')
     expect(headerInput('运输公司').element.value).toBe('成隆达')
     expect(headerInput('出货日期').element.value).toBe('2026-07-15')
-    expect(headerInput('表格名称').element.value).toBe('成隆达3T车出货如下')
+    expect(headerInput('表格名称').element.value).toBe('成隆达派3T车出货如下')
     expect(headerInput('成交方式').element.value).toBe('EXW')
     await headerInput('收件人').setValue('改后的收件人')
     await button('撤销带入').trigger('click')
     expect(headerInput('收件人').element.value).toBe('改后的收件人')
     expect(headerInput('出货日期').element.value).toBe('')
-    expect(headerInput('表格名称').element.value).toBe('已保存运输公司3T车出货如下')
+    expect(headerInput('表格名称').element.value).toBe('已保存运输公司派3T车出货如下')
     expect(input('第1行工厂备案货号').element.value).toBe('CURRENT-001')
   } finally {
     wrapper.unmount()
@@ -489,6 +494,25 @@ it('restores a manual title that resembles an automatic one without inferring a 
     expect(title.element.value).toBe('客户指定3T车出货如下')
     await carrier.setValue('改用另一承运商')
     expect(title.element.value).toBe('客户指定3T车出货如下')
+    const importMail = async (company: string) => {
+      await wrapper.vm.importMailDetails({
+        taskId: '', filename: 'mail.xlsx', header: { transportCompany: company }, lines: [{ filingCode: 'A001' }],
+      })
+      await flushPromises()
+    }
+    const undo = () => wrapper.findAll('button').find(button => button.text() === '撤销带入')!.trigger('click')
+    await importMail('建联')
+    expect(title.element.value).toBe('建联派3T车出货如下')
+    await undo()
+    expect(title.element.value).toBe('客户指定3T车出货如下')
+    await importMail('建联')
+    await title.setValue('第一单手填名称')
+    await importMail('成隆达')
+    expect(carrier.element.value).toBe('成隆达')
+    expect(title.element.value).toBe('成隆达派3T车出货如下')
+    await title.setValue('新单备注标题')
+    await undo()
+    expect(title.element.value).toBe('新单备注标题')
   } finally {
     wrapper.unmount()
   }

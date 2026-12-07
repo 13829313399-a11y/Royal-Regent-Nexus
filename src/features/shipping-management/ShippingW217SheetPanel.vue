@@ -36,13 +36,12 @@ const detailRows = ref<HTMLTableSectionElement>()
 const addDetailButton = ref<HTMLButtonElement>()
 const headerId = useId()
 const headerInputClass = 'h-9 min-w-0 rounded-lg border border-emerald-100 bg-white px-2 text-[12px] text-emerald-950 focus-visible:outline-2 focus-visible:outline-emerald-500'
-const titleSuffix = '3T车出货如下'
 const manualTitle = ref<string | null>(null)
 const tableName = computed({
   get() {
     if (manualTitle.value !== null) return manualTitle.value
     const company = draft.value?.header.transportCompany?.trim()
-    return company ? `${company}${titleSuffix}` : ''
+    return company ? `${company}派3T车出货如下` : ''
   },
   set(value: string) { manualTitle.value = value },
 })
@@ -171,7 +170,13 @@ function importHeader(header: W217Header, source: W217MailSource['header']) {
     })
   }
   for (const key of Object.keys(fields) as (keyof typeof fields)[]) setField(key, fields[key])
-  return () => undo.forEach(restore => restore())
+  const previousTitle = manualTitle.value
+  const importedCompany = header.transportCompany
+  manualTitle.value = null
+  return () => {
+    if (manualTitle.value === null && header.transportCompany === importedCompany) manualTitle.value = previousTitle
+    undo.forEach(restore => restore())
+  }
 }
 
 function applySource(lines: W217SourceRow[], mailHeader?: W217MailSource['header']) {
@@ -294,16 +299,17 @@ onMounted(async () => {
   try {
     const { header } = await getW217Draft(props.factoryId)
     const savedTitle = header.title.trim()
-    const generatedFormat = savedTitle.endsWith(titleSuffix)
-    const wasEdited = header.titleEdited ?? (!!savedTitle && !generatedFormat)
+    // Earlier exports used the same ending without “派”.
+    const generatedTitle = /^(.*?)派?3T车出货如下$/.exec(savedTitle)
+    const wasEdited = header.titleEdited ?? (!!savedTitle && !generatedTitle)
     manualTitle.value = wasEdited && savedTitle ? header.title : null
-    const previousCompany = !wasEdited && generatedFormat ? savedTitle.slice(0, -titleSuffix.length).trim() : ''
+    const previousCompany = !wasEdited ? generatedTitle?.[1]?.trim() : ''
     draft.value = {
       header: {
         ...header,
         preparedDate: formatBusinessDate(new Date().toISOString()),
         brand: header.brand ?? '',
-        transportCompany: header.transportCompany?.trim() || previousCompany,
+        transportCompany: header.transportCompany?.trim() || previousCompany || '',
       },
       lines: [emptyLine()],
     }
@@ -321,7 +327,11 @@ async function save() {
   try {
     const { header, lines } = draft.value
     finishTitleEdit()
-    const blob = await exportW217Draft(props.factoryId, {
+    if (!header.truckHead.replace(/\s+/g, '').replace(/车+$/, '')) {
+      error.value = '请填写车头注明后再生成 W 车出货单'
+      return
+    }
+    const { blob, filename } = await exportW217Draft(props.factoryId, {
       header: {
         ...header,
         transportCompany: header.transportCompany?.trim() ?? '',
@@ -337,10 +347,10 @@ async function save() {
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = '26年W217车.xlsx'
+    link.download = filename
     link.click()
     URL.revokeObjectURL(url)
-    message.value = '26年W217车已保存并下载'
+    message.value = `${filename} 已保存并下载`
     emit('notify', message.value)
   } catch (failure) {
     error.value = getApiErrorMessage(failure)
@@ -357,9 +367,9 @@ defineExpose({ canExport, exporting: saving, requestExport, importMailDetails })
 </script>
 
 <template>
-  <form ref="w217Form" class="overflow-hidden rounded-xl border border-emerald-100 bg-white" aria-label="26年W217车出货表" @submit.prevent="save">
+  <form ref="w217Form" class="overflow-hidden rounded-xl border border-emerald-100 bg-white" aria-label="W 车出货表" @submit.prevent="save">
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-100 bg-emerald-50/60 px-4 py-3">
-      <h2 class="text-sm font-bold text-emerald-950">26年W217车</h2>
+      <h2 class="text-sm font-bold text-emerald-950">W 车出货单</h2>
       <div class="flex flex-wrap items-center gap-2">
         <button type="button" class="h-9 rounded-lg px-2 text-[12px] font-semibold text-emerald-800 hover:underline" @click="emit('back')">返回工厂排期单</button>
         <button v-if="!exportInToolbar" type="submit" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-60" :disabled="!canExport">

@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,12 +10,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
+import xlrd
 
 from app.api.shipping_mail import router
 from app.db import get_db
 from app.models.customer_order_ledger import OrderLedgerLine
-from app.models.shipping_mail import ShippingGeneratedDoc, ShippingLoadingSheet, ShippingTask
+from app.models.shipping_mail import ShippingDkDailyNumber, ShippingGeneratedDoc, ShippingLoadingSheet, ShippingTask
 from app.services import file_open, shipping_autogen, shipping_bulk_truck, shipping_exports, shipping_loading
 from app.services.auth import AuthContext, AuthGrantContext, get_current_user
 
@@ -21,15 +23,15 @@ from app.services.auth import AuthContext, AuthGrantContext, get_current_user
 @pytest.fixture
 def shipping_export_client(tmp_path, monkeypatch):
     monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path)
-    engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
-    for model in (ShippingLoadingSheet, ShippingGeneratedDoc, ShippingTask, OrderLedgerLine):
+    engine = create_engine('sqlite:///' + (tmp_path / 'exports.db').as_posix())
+    for model in (ShippingDkDailyNumber, ShippingLoadingSheet, ShippingGeneratedDoc, ShippingTask, OrderLedgerLine):
         model.__table__.create(engine)
 
     def session():
         with Session(engine) as db:
             yield db
 
-    permissions = frozenset({'shipping:read', 'shipping:import'})
+    permissions = frozenset({'shipping:read', 'shipping:import', 'shipping:write'})
 
     def user(*factories):
         return AuthContext(
@@ -104,6 +106,97 @@ def test_failed_so_export_does_not_add_a_brand(shipping_export_client, monkeypat
     assert response.status_code == 500
     brands = client.get('/api/shipping/loading-sheets/brands', params={'factory_id': 'huaxing'})
     assert brands.json() == {'brands': []}
+    assert client.get('/api/shipping/loading-sheets/next-number', params={'factory_id': 'huaxing'}).json() == {'number': 'W1'}
+
+
+def test_daily_dk_numbers_are_issued_at_export(shipping_export_client, monkeypatch, tmp_path):
+    client, user = shipping_export_client
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(tmp_path / 'Desktop'))
+    now = datetime.fromisoformat('2026-12-31T23:59:59+08:00')
+    monkeypatch.setattr(shipping_loading, 'business_now', lambda: now)
+    root = '/api/shipping/loading-sheets'
+    params = {'factory_id': 'huaxing'}
+    body = {**params, 'header': {'number': 'W99', 'sheetDate': '2026-04-01'}}
+    for _ in range(2):
+        assert client.get(root + '/next-number', params=params).json() == {'number': 'W1'}
+
+    def export(_):
+        response = client.post(root + '/export', json=body)
+        assert response.status_code == 200
+        number = response.headers['x-cabinet-number']
+        sheet = xlrd.open_workbook(file_contents=response.content).sheet_by_index(0)
+        assert number in sheet.row_values(4)
+        return number
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert set(pool.map(export, range(3))) == {'W1', 'W2', 'W3'}
+    history = client.get(root, params=params).json()['sheets']
+    assert {row['number'] for row in history} == {'W1', 'W2', 'W3'}
+    saved = next(row for row in history if row['number'] == 'W3')
+    assert client.get(f"{root}/{saved['id']}/download", params=params).status_code == 200
+    assert client.delete(f"{root}/{saved['id']}", params=params).status_code == 200
+    assert export(None) == 'W4'
+    assert client.get(root + '/next-number', params={'factory_id': 'huadeng'}).json() == {'number': 'W1'}
+
+    now = datetime.fromisoformat('2027-01-01T00:00:00+08:00')
+    assert export(None) == 'W1'
+    assert client.get(root + '/next-number', params=params).json() == {'number': 'W2'}
+    client.app.dependency_overrides[get_current_user] = lambda: user('huadeng')
+    assert client.get(root + '/next-number', params=params).status_code == 403
+
+
+def test_first_dk_export_continues_after_highest_legacy_dk_only(shipping_export_client):
+    client, _ = shipping_export_client
+    with contextmanager(client.app.dependency_overrides[get_db])() as db:
+        for number, variant in [('W12', 'dk'), ('W2', 'dk'), ('W98', 'hq'), ('其他', 'dk')]:
+            db.add(ShippingLoadingSheet(id=number, factory_id='huaxing', number=number,
+                sheet_date=shipping_loading._today().isoformat(), header_json='{"_variant":"' + variant + '"}',
+                lines_json='[]', totals_json='{}', created_by='test', created_at='2026-12-01'))
+        db.commit()
+    root = '/api/shipping/loading-sheets'
+    params = {'factory_id': 'huaxing'}
+    assert client.get(root + '/next-number', params=params).json() == {'number': 'W13'}
+    assert client.delete(root + '/W12', params=params).status_code == 200
+    assert client.get(root + '/next-number', params=params).json() == {'number': 'W13'}
+
+
+def test_opening_same_named_dk_history_uses_the_selected_number(shipping_export_client, monkeypatch, tmp_path):
+    client, _ = shipping_export_client
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(tmp_path / 'Desktop'))
+    params = {'factory_id': 'huaxing'}
+    root = '/api/shipping/loading-sheets'
+    for _ in range(2):
+        assert client.post(root + '/export', json={**params, 'header': {}}).status_code == 200
+    history = client.get(root, params=params).json()['sheets']
+    first = next(row for row in history if row['number'] == 'W1')
+    opened = Mock(return_value='isolated copy')
+    monkeypatch.setattr(file_open, 'open_bytes', opened)
+    monkeypatch.setattr(file_open, 'open_path', Mock(side_effect=AssertionError('opened another cabinet')))
+    assert client.post(f"{root}/{first['id']}/open", params=params).status_code == 200
+    assert 'W1' in xlrd.open_workbook(file_contents=opened.call_args.args[1]).sheet_by_index(0).row_values(4)
+
+
+def test_dk_mail_sources_wait_for_export_and_keep_legacy_numbers(shipping_export_client, monkeypatch, tmp_path):
+    client, user = shipping_export_client
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(tmp_path / 'Desktop'))
+    with contextmanager(client.app.dependency_overrides[get_db])() as db:
+        db.add(ShippingTask(id='mail-dk', factory_id='huaxing', source_group_key='', source='mail',
+            so_number='SO1', customer='', container_type='', port='', destination_country='', shipment_mode='',
+            status='created', planned_ship_date='', si_deadline='', cutoff_date='', items_json='[]',
+            warnings_json='[]', created_at='', updated_at=''))
+        db.commit()
+        args = db, user('huaxing'), 'huaxing', 'mail-dk', {'so_dk'}
+        first, = shipping_autogen.generate_for_task(*args)
+        source = db.get(ShippingGeneratedDoc, first['id'])
+        assert json.loads(source.header_json)['number'] == ''
+        folder = tmp_path / 'SO 出货表' / '邮件资料'
+        pending, = folder.rglob('*.xls')
+        assert '待制单' in xlrd.open_workbook(str(pending)).sheet_by_index(0).row_values(4)
+        source.header_json = json.dumps({'number': 'W12'})
+        db.commit()
+        shipping_autogen.generate_for_task(*args, replace=True)
+        assert json.loads(source.header_json)['number'] == 'W12'
+        assert shipping_loading.next_number(db, 'huaxing') == 'W1'
 
 
 def test_desktop_archives_by_generation_month_and_preserves_same_named_versions(tmp_path, monkeypatch):

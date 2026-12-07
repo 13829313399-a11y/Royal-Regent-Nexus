@@ -67,7 +67,7 @@ def _modules(task: ShippingTask) -> list[str]:
 
 def _draft(db, user: AuthContext, factory_id: str, task_id: str, module: str) -> dict:
     if module == 'so_dk':
-        return shipping_loading.draft(db, user, factory_id, task_id)
+        return shipping_loading.draft(db, user, factory_id, task_id, mail_source=True)
     if module == 'so_zuru':
         return shipping_zuru.draft_zuru(db, user, factory_id, task_id)
     if module == 'truck_buzzbee':
@@ -117,6 +117,9 @@ def _resolved_doc_filename(
 
 def _render_content(module: str, draft: dict) -> bytes:
     if module == 'so_dk':
+        header = draft.get('header') or {}
+        if not header.get('number'):
+            draft = {**draft, 'header': {**header, 'number': '待制单'}}
         return shipping_loading.render_xls(draft)
     if module == 'so_zuru':
         return shipping_zuru.render_zuru_xlsx(draft)
@@ -127,6 +130,10 @@ def _render_content(module: str, draft: dict) -> bytes:
     if module == 'supplement':
         return shipping_supplement.render_supplement_xlsx(draft)
     return b''
+
+
+def _archive_module(module: str, header: dict) -> str:
+    return 'so_dk_mail' if module == 'so_dk' and not header.get('number') else module
 
 
 def record_export(db, user: AuthContext, factory_id: str, task_id: str, module: str,
@@ -174,6 +181,9 @@ def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
         except Exception:  # noqa: BLE001 - one template must not block the others
             continue
         header = draft.get('header') or {}
+        if existing is not None and module == 'so_dk':
+            header['number'] = json.loads(existing.header_json or '{}').get('number', '')
+            draft['header'] = header
         lines = draft.get('lines') or []
         filename = _resolved_doc_filename(
             module, _filename(module, task.so_number, header), header, lines,
@@ -195,7 +205,7 @@ def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
             )
             db.add(doc)
         try:
-            workbooks.append((module, doc.filename, _render_content(module, draft)))
+            workbooks.append((_archive_module(module, header), doc.filename, _render_content(module, draft)))
         except Exception:  # noqa: BLE001 - export copy must not block generation
             pass
         created.append({'module': module, 'filename': doc.filename, 'id': doc.id})
@@ -331,6 +341,8 @@ def update_doc(db, user: AuthContext, factory_id: str, doc_id: str, header: dict
     row = _generated_doc(db, factory_id, doc_id)
     if row is None:
         raise HTTPException(404, '生成文件不存在')
+    if row.module == 'so_dk':
+        header = {**(header or {}), 'number': json.loads(row.header_json or '{}').get('number', '')}
     row.header_json = json.dumps(header or {}, ensure_ascii=False)
     row.lines_json = json.dumps(lines or [], ensure_ascii=False)
     row.filename = _resolved_doc_filename(
@@ -356,7 +368,7 @@ def download_with_path(
     }
     payload = _enrich_payload(db, doc, payload)
     if doc.module == 'so_dk':
-        content = shipping_loading.render_xls(payload)
+        content = _render_content(doc.module, payload)
     elif doc.module == 'so_zuru':
         content = shipping_zuru.render_zuru_xlsx(payload)
     elif doc.module == 'truck_buzzbee':
@@ -372,7 +384,7 @@ def download_with_path(
     saved_path = ''
     if archive:
         try:
-            saved_path = shipping_exports.save_import_file(doc.module, filename, content)
+            saved_path = shipping_exports.save_import_file(_archive_module(doc.module, payload['header']), filename, content)
         except Exception:  # noqa: BLE001 - the drop-folder copy is best effort
             saved_path = ''
     return filename, content, saved_path
@@ -406,19 +418,20 @@ def open_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
     doc = _generated_doc(db, factory_id, doc_id)
     module = doc.module
     sheets = file_open.workbook_preview(filename, content)
-    folder = shipping_exports.EXPORT_ROOT / shipping_exports.FOLDERS.get(module, '')
+    archive_module = _archive_module(module, json.loads(doc.header_json or '{}')) if module == 'so_dk' else module
+    folder = shipping_exports.EXPORT_ROOT / shipping_exports.FOLDERS.get(archive_module, '')
     target = shipping_exports.build_so_target(folder, filename)
     if not target.exists():
         safe = shipping_exports._safe_name(filename)
         target = next((item for item in folder.glob(f'*年*月/{safe}') if item.exists()), target)
     if target.exists():
         heading = _truck_heading(sheets) if module in {'truck_bulk', 'truck_export'} else ''
-        if heading and not _archive_has_truck_heading(target, heading):
+        if (module == 'so_dk' and not shipping_exports.archive_matches(target, content)) or (heading and not _archive_has_truck_heading(target, heading)):
             path = file_open.open_bytes(filename, content)
         else:
             path = file_open.open_path(str(target))
     else:
-        saved = shipping_exports.save_import_file(module, filename, content)
+        saved = shipping_exports.save_import_file(archive_module, filename, content)
         path = file_open.open_path(saved) if saved and Path(saved).exists() else file_open.open_bytes(filename, content)
     return {'opened': True, 'path': path, 'filename': filename, 'sheets': sheets}
 

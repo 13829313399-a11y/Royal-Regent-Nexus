@@ -18,6 +18,9 @@ import {
 import AccountMenu from '@/components/layout/AccountMenu.vue'
 import { getFactoryScopedRoute } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
+import { openShippingGuide, shippingGuideDownloadUrl } from '@/api/shippingMail'
+import { getApiErrorMessage } from '@/lib/http'
+import { useAuthStore } from '@/stores/auth'
 import ShippingOrderWorkspace from './ShippingOrderWorkspace.vue'
 import ShippingEmailImportPanel from './ShippingEmailImportPanel.vue'
 import ShippingCodeMappingPanel from './ShippingCodeMappingPanel.vue'
@@ -33,15 +36,10 @@ import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from
 
 type ShippingPage = 'email' | 'orders' | 'so' | 'truck' | 'supplement' | 'customs' | 'codes' | 'master' | 'daily' | 'bills' | 'pallets'
 
-const shippingGuideUrl = import.meta.glob<string>('./assets/shipping-guide.ppt', {
-  eager: true,
-  import: 'default',
-  query: '?url',
-})['./assets/shipping-guide.ppt']
-
 const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
+const auth = useAuthStore()
 
 const menu = [
   { id: 'email', label: '邮件导入', icon: Mail, page: 'email' },
@@ -54,6 +52,9 @@ const menu = [
 ] as const
 
 const factoryId = computed(() => appStore.activeProductionFactory.id)
+const localGuide = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)
+const canEditGuide = computed(() => localGuide && auth.can('shipping:write', factoryId.value))
+const openingGuide = ref(false)
 const requestedFactoryId = computed(() => appStore.activeFactory.id)
 const profile = computed(() => (isShippingFactory(requestedFactoryId.value) ? shippingFactoryProfiles[requestedFactoryId.value] : null))
 const departmentRoute = computed(() => getFactoryScopedRoute('/modules/pmc-warehouse', factoryId.value))
@@ -120,6 +121,19 @@ function notify(message: string) {
   feedbackTimer = setTimeout(() => { feedback.value = '' }, 5000)
 }
 
+async function editGuide() {
+  if (!canEditGuide.value || openingGuide.value) return
+  openingGuide.value = true
+  try {
+    const { filename } = await openShippingGuide(factoryId.value)
+    notify(`已请求打开《${filename}》，编辑后按 Ctrl+S 保存原文件。`)
+  } catch (error) {
+    notify(getApiErrorMessage(error))
+  } finally {
+    openingGuide.value = false
+  }
+}
+
 watch(factoryId, () => { feedback.value = '' })
 
 /** 船务工作区自带的厂区切换：与全局厂区选择共用 app store，不跨厂合并数据。 */
@@ -168,16 +182,19 @@ onBeforeUnmount(() => clearTimeout(feedbackTimer))
         </div>
 
         <div class="ml-auto flex flex-wrap items-center gap-2">
-          <a
-            v-if="profile && shippingGuideUrl"
-            :href="shippingGuideUrl"
-            download="船务指南.ppt"
-            title="下载船务指南（PPT）"
+          <component
+            :is="canEditGuide ? 'button' : 'a'"
+            v-if="profile"
+            :type="canEditGuide ? 'button' : undefined"
+            :href="canEditGuide ? undefined : shippingGuideDownloadUrl(factoryId)"
+            :disabled="canEditGuide && openingGuide"
+            :title="canEditGuide ? '打开船务指南，编辑后按 Ctrl+S 保存' : '下载最新版船务指南'"
+            @click="editGuide"
             class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-semibold text-slate-700 hover:border-teal-300 hover:text-teal-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600"
           >
             <BookOpen class="size-4" aria-hidden="true" />
-            船务指南
-          </a>
+            {{ openingGuide ? '正在打开…' : '船务指南' }}
+          </component>
           <label
             v-if="profile"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-medium text-slate-600"

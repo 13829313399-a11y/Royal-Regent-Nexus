@@ -26,7 +26,7 @@ const w217Panel = ref<InstanceType<typeof ShippingW217SheetPanel>>()
 const w217History = ref<InstanceType<typeof ShippingW217ExportHistory>>()
 const showSheetToolbar = computed(() => props.factoryId === 'huaxing')
 const exportPanel = computed(() => activeSheet.value === 'w217' ? w217Panel.value : cabinetPanel.value)
-const exportLabel = computed(() => activeSheet.value === 'w217' ? '生成 26年W217车' : '生成 DK 柜货单')
+const exportLabel = computed(() => activeSheet.value === 'w217' ? '生成 W 车出货单' : '生成 DK 柜货单')
 
 async function selectSheet(sheet: typeof activeSheet.value) {
   if (activeSheet.value === sheet) return

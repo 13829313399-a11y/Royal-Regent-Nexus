@@ -59,3 +59,4 @@ export function factoryScheduleLineSource(row: ShippingScheduleRow) {
     shippingNote: row.shipping_note,
   }
 }
+

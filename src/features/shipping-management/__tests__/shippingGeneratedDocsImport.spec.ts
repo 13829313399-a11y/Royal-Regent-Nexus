@@ -42,6 +42,7 @@ vi.mock('@/api/shippingMail', () => ({
   draftBulkTruckSheet: draftBulkTruckSheetMock,
   exportBulkTruckSheet: exportBulkTruckSheetMock,
   exportLoadingSheet: vi.fn(),
+  getNextCabinetNumber: vi.fn().mockResolvedValue('W1'),
   getLoadingSheet: vi.fn(),
   listLoadingSheets: listLoadingSheetsMock,
   listSupplementTruckSources: listTruckSources,

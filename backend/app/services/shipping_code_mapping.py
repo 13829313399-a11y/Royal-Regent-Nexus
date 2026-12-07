@@ -139,7 +139,7 @@ def export_rows(factory_id: str, rows: list[dict], label: str = '') -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     filename = f"货号映射_{label or datetime.now().strftime('%Y-%m-%d')}.csv"
     target = folder / filename
-    headers = ['日期', '合同号', '货号', '货名', '每箱个数', '类别', '毛重', '净重', '体积', '客户', '港口', '来源', '状态']
+    headers = ['日期', '合同号', '备案货号', '货名', '每箱个数', '类别', '毛重', '净重', '体积', '客户', '港口', '来源', '状态']
     keys = ['date', 'contractNo', 'code', 'name', 'perCarton', 'category', 'gross', 'net', 'volume', 'customer', 'port', 'source', 'status']
     output = io.StringIO(newline='')
     writer = csv.writer(output)
