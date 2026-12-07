@@ -582,8 +582,56 @@ export interface CartonScheduleDemandSnapshot {
   inspection_window: string
   customer_due_date: string
 }
+export interface CartonInspectionReview {
+  fingerprint: string
+  direction: 'EARLIER' | 'FILLED'
+  previous_inspection: string | null
+  inspection: string
+  required_arrival: string
+  planned_arrival: string | null
+  late_days: number | null
+  remaining_lines: Array<{ packaging_type: string; unit: string; remaining_quantity: string }>
+  order_no: string
+  order_revision: number
+  rush: boolean
+}
+
+export interface CartonInspectionAction {
+  expected_fingerprint: string
+  order_no: string
+  expected_revision: number
+  planned_arrival?: string
+  mark_rush?: boolean
+}
+
+export interface CartonScheduleChangeEntry {
+  batch_id: string
+  imported_at: string
+  source_sheet?: string
+  source_row?: number
+  changes: Array<{ field: string; before: string | null; after: string | null }>
+}
+
+export interface CartonScheduleDecision {
+  batch_id: string
+  order_id: string
+  changes: string[]
+  confirmed: boolean
+  review_fields?: CartonScheduleChangeEntry['changes']
+  review_fingerprint?: string
+  inspection_review?: CartonInspectionReview | null
+}
+
+export interface CartonScheduleReviewItem {
+  batch_id: string
+  source_sheet: string
+  source_row: number
+  expected_fingerprint: string
+  inspection_action?: CartonInspectionAction
+}
+
 export interface CartonScheduleOrderMark {
-  decision?: { batch_id: string; order_id: string; changes: string[]; confirmed: boolean }
+  decision?: CartonScheduleDecision
   marked: boolean
   actor: string
   updated_at: string
@@ -808,8 +856,16 @@ export const cartonProcurementApi = {
       { factory_id: factoryId, key })
     return response.data
   },
-  async reviewScheduleChange(factory_id: string, batch_id: string, source_sheet: string, source_row: number) {
-    await http.post('/carton-procurement/schedule-change-review', { factory_id, batch_id, source_sheet, source_row })
+  async reviewScheduleChange(factory_id: string, batch_id: string, source_sheet: string, source_row: number, inspection_action?: CartonInspectionAction) {
+    await http.post('/carton-procurement/schedule-change-review', { factory_id, batch_id, source_sheet, source_row, inspection_action })
+  },
+  async reviewScheduleChanges(factory_id: string, rows: CartonScheduleReviewItem[]) {
+    return (await http.post<{ reviewed_count: number }>('/carton-procurement/schedule-change-review/bulk', { factory_id, rows })).data
+  },
+  async orderScheduleChanges(factoryId: string, orderNo: string, signal?: AbortSignal) {
+    const response = await http.get<{ items: CartonScheduleChangeEntry[] }>(
+      `/carton-procurement/orders/${encodeURIComponent(orderNo)}/schedule-changes`, { params: { factory_id: factoryId }, signal })
+    return response.data.items
   },
   async scheduleEvidence(factoryId: string, batchId?: string) {
     return (await http.get<{ orders: CartonScheduleOrder[]; marks: Record<string, CartonScheduleOrderMark>; batch?: CartonImportBatchResponse }>(

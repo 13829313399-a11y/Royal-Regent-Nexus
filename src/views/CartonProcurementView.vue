@@ -18,6 +18,8 @@ import '@/features/carton-procurement/layout.css'
 import CartonMobileIssue from '@/features/carton-procurement/CartonMobileIssue.vue'
 import type { IssuePhotoDraft } from '@/features/carton-procurement/issuePhoto'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
+import CartonOrderScheduleHistory from '@/components/CartonOrderScheduleHistory.vue'
+import CartonInspectionReviewDialog, { type CartonReviewDialogRow } from '@/components/CartonInspectionReviewDialog.vue'
 import { Button } from '@/components/ui/button'
 import CartonOrderPaperEditor from '@/components/CartonOrderPaperEditor.vue'
 import CartonScheduleBatchDialog from '@/components/CartonScheduleBatchDialog.vue'
@@ -294,6 +296,14 @@ const scheduleWorkViewOptions: { id: ScheduleWorkView; label: string }[] = [
   { id: 'ORDERED', label: '已下单 / 历史' }, { id: 'ALL', label: '全部排期' },
 ]
 const scheduleMarkRecords = ref<Record<string, CartonScheduleOrderMark>>({})
+const inspectionReview = ref<{ batchId: string; rows: Array<CartonReviewDialogRow & { customer: string }> } | null>(null)
+const inspectionDialogRows = computed(() => inspectionReview.value?.rows.map(row => {
+  const canRush = canIssuePurchaseOrders.value && responsibleForCustomer(row.customer)
+  return { ...row, canRush, canAdjust: canRush && canAdjustSubmittedOrders.value }
+}) ?? [])
+const candidateScheduleRow = ref<WeeklyCheckRow | null>(null)
+const candidateOrderLoading = ref('')
+let inspectionReviewTrigger: HTMLElement | null = null
 const scheduleMarkReview = ref<{ rows: WeeklyCheckRow[]; batchId: string; single: boolean } | null>(null)
 const scheduleMarkReason = ref('')
 const scheduleMarkBusy = ref('')
@@ -2182,6 +2192,7 @@ const visibleWeeklyChecks = computed(() => filteredWeeklyChecks.value.filter(row
   return !a ? (!b ? 0 : 1) : !b ? -1 : a.localeCompare(b) * (scheduleSort.value === 'DATE_DESC' ? -1 : 1)
 }))
 const selectedScheduleRows = computed(() => localWeeklyChecks.filter(row => selectedScheduleRowIds.value.includes(row.id)))
+const huakangSchedule = computed(() => selectedFactoryId.value === 'huakang-a')
 type ScheduleItemGroup = { key: string; item: string; customer: string; code: string; rows: WeeklyCheckRow[]; blocked: Map<string, number> }
 const batchCandidates = computed(() => {
   const groups = new Map<string, ScheduleItemGroup>()
@@ -2211,13 +2222,16 @@ const matchingScheduleItemGroups = computed(() => [...batchCandidates.value.grou
   group.rows.length && matchesScheduleBatchSearch(scheduleItemSearch.value, group.item, group.customer, group.code)))
 const visibleScheduleIds = computed(() => new Set(visibleWeeklyChecks.value.map(row => row.id)))
 const selectedBatchRows = computed(() => selectedScheduleRows.value.filter(row => batchCandidates.value.byRow.has(row.id)))
-const selectedMarkRows = computed(() => selectedScheduleRows.value.filter(row => canMarkScheduleRow(row)))
+const selectedMarkRows = computed(() => selectedScheduleRows.value.filter(canBulkMarkScheduleRow))
+const selectedReviewRows = computed(() => huakangSchedule.value ? selectedScheduleRows.value.filter(canReviewScheduleRow) : [])
+const batchSelectionRows = computed(() => huakangSchedule.value ? selectedBatchRows.value : selectedScheduleRows.value)
 const selectedBatchGroup = computed(() => {
-  const group = batchCandidates.value.byRow.get(selectedScheduleRows.value[0]?.id || '')
-  return group && selectedScheduleRows.value.every(row => batchCandidates.value.byRow.get(row.id) === group) ? group : undefined
+  const rows = batchSelectionRows.value
+  const group = batchCandidates.value.byRow.get(rows[0]?.id || '')
+  return group && rows.every(row => batchCandidates.value.byRow.get(row.id) === group) ? group : undefined
 })
-const invalidScheduleBatchSelection = computed(() => selectedScheduleRows.value.length > 0
-  && (!selectedBatchGroup.value || selectedScheduleRows.value.length > SCHEDULE_BATCH_LIMIT))
+const invalidScheduleBatchSelection = computed(() => batchSelectionRows.value.length > 0
+  && (!selectedBatchGroup.value || batchSelectionRows.value.length > SCHEDULE_BATCH_LIMIT))
 const scheduleBatchBusy = computed(() => !apiConnected.value || backendLoading.value || Boolean(scheduleMarkBusy.value)
   || importDetailLoading.value || scheduleEvidenceLoading.value)
 const scheduleBatchStartDisabled = computed(() => !canIssuePurchaseOrders.value || scheduleBatchBusy.value || scheduleNeedsVerification.value
@@ -2232,7 +2246,7 @@ const remainingGroupRows = computed(() => {
 const batchSelectionHint = computed(() => {
   const reasons = new Map<string, { reference: string; count: number }>()
   const groups = new Set<string>()
-  for (const row of selectedScheduleRows.value) {
+  for (const row of batchSelectionRows.value) {
     const group = batchCandidates.value.byRow.get(row.id)
     if (group) groups.add(group.key)
     else {
@@ -2258,7 +2272,7 @@ const schedulePickerRows = computed<ScheduleBatchPickerRow[]>(() => (schedulePic
     inspection: row.inspectionWindow, shipping: source?.customer_due_date || '', insideFilters: visibleScheduleIds.value.has(row.id),
   }
 }))
-const schedulePickerReplacesSelection = computed(() => selectedScheduleRows.value.some(row =>
+const schedulePickerReplacesSelection = computed(() => !huakangSchedule.value && selectedScheduleRows.value.some(row =>
   !schedulePickerGroup.value || batchCandidates.value.byRow.get(row.id) !== schedulePickerGroup.value))
 
 function showScheduleGroups(event?: Event) {
@@ -2285,7 +2299,7 @@ function refreshBatchSelection(groupKey: string, ids: string[]): ScheduleBatchPr
   return rows.map(row => ({ batchId: selectedWeeklyBatchId.value, source: scheduleBatchSource(row)! }))
 }
 function editPickedScheduleBatch(ids: string[], preview: ScheduleBatchPreview[], rawDraft: string | null) {
-  selectedScheduleRowIds.value = ids
+  selectedScheduleRowIds.value = huakangSchedule.value ? [...new Set([...selectedScheduleRowIds.value, ...ids])] : ids
   scheduleBatchSelection.value = preview
   expectedScheduleDraft.value = rawDraft
   scheduleBatchOpen.value = true
@@ -2352,7 +2366,8 @@ function openRowBatch(row: WeeklyCheckRow, event: Event) {
 }
 function includeRemainingRows() {
   if (!selectedBatchGroup.value) return
-  selectedScheduleRowIds.value = [...selectedScheduleRowIds.value, ...remainingGroupRows.value.map(row => row.id)].slice(0, SCHEDULE_BATCH_LIMIT)
+  const remaining = remainingGroupRows.value.slice(0, Math.max(0, SCHEDULE_BATCH_LIMIT - batchSelectionRows.value.length))
+  selectedScheduleRowIds.value = [...selectedScheduleRowIds.value, ...remaining.map(row => row.id)]
 }
 function removeScheduleBatchSource(entry: ScheduleBatchPreview) {
   if (entry.batchId !== selectedWeeklyBatchId.value) return
@@ -4680,9 +4695,35 @@ function scheduleMarkReviewDetail(row: WeeklyCheckRow) {
     .map(key => `${key === 'quantity' ? '产品数量' : fields[key]}：${frozen[key] || '未填'} → ${current[key] || '未填'}`).join('；')
 }
 
-async function reviewPlacedChange(row: WeeklyCheckRow) {
+function canReviewScheduleRow(row: WeeklyCheckRow) {
+  const source = scheduleSourceRow(row)
+  const decision = scheduleMarkRecords.value[row.scheduleIdentity || '']?.decision
+  return Boolean(source && row.scheduleIdentity && row.sourceSheet && row.sourceRow && decision?.changes.length
+    && decision.review_fields?.length && decision.review_fingerprint && decision.batch_id === selectedWeeklyBatchId.value
+    && (decision.order_id || row.scheduleSection === 'CANCELLED') && !scheduleMatchUncertain(source)
+    && canUndoScheduleImport.value && responsibleForCustomer(source.schedule_customer_code || source.customer_code || '') && source.can_operate_source !== false
+    && apiConnected.value && !importDetailLoading.value && !importDetailError.value
+    && !scheduleEvidenceLoading.value && !scheduleEvidenceError.value && !pageReadErrors.value['排期关联订单与处理标记'])
+}
+function openInspectionReviews(rows: WeeklyCheckRow[], event: Event) {
+  if (inspectionReview.value || scheduleMarkBusy.value || !rows.length || rows.length > SCHEDULE_BATCH_LIMIT || !rows.every(canReviewScheduleRow)) return
+  inspectionReviewTrigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  inspectionReview.value = { batchId: selectedWeeklyBatchId.value, rows: rows.map(row => {
+    const source = scheduleSourceRow(row)!
+    const identity = row.scheduleIdentity!
+    const decision = scheduleMarkRecords.value[identity]!.decision!
+    return { id: row.id, identity, sourceSheet: row.sourceSheet!, sourceRow: row.sourceRow!, reference: row.reference,
+      itemNo: row.itemNo, orderNo: decision.inspection_review?.order_no || scheduleOrdersById.value.get(decision.order_id)?.order_no || '',
+      decision, customer: source.schedule_customer_code || source.customer_code || '', canRush: false, canAdjust: false }
+  }) }
+}
+async function reviewPlacedChange(row: WeeklyCheckRow, event: Event) {
   const factory = selectedFactoryId.value, batch = selectedWeeklyBatchId.value
-  if (scheduleMarkBusy.value || !row.sourceSheet || !row.sourceRow) return
+  if (!canUndoScheduleImport.value || !apiConnected.value || scheduleMarkBusy.value || !row.sourceSheet || !row.sourceRow) return
+  if (huakangSchedule.value) {
+    openInspectionReviews([row], event)
+    return
+  }
   scheduleMarkBusy.value = row.id
   try {
     await cartonProcurementApi.reviewScheduleChange(factory, batch, row.sourceSheet, row.sourceRow)
@@ -4690,6 +4731,23 @@ async function reviewPlacedChange(row: WeeklyCheckRow) {
   } catch (error) {
     actionMessage.value = getApiErrorMessage(error)
   } finally { scheduleMarkBusy.value = '' }
+}
+
+async function closeInspectionReview(message?: string, completedIds: string[] = []) {
+  const trigger = inspectionReviewTrigger
+  const factory = selectedFactoryId.value
+  const viewer = specialViewerKey.value
+  const completed = new Set(completedIds.filter(id => inspectionReview.value?.rows.some(row => row.id === id)))
+  selectedScheduleRowIds.value = selectedScheduleRowIds.value.filter(id => !completed.has(id))
+  inspectionReviewTrigger = null
+  inspectionReview.value = null
+  if (message) {
+    await refreshAfterSavedAction(message, factory)
+  }
+  await nextTick()
+  if (factory !== selectedFactoryId.value || viewer !== specialViewerKey.value || activeTab.value !== 'weekly-check') return
+  if (trigger?.isConnected) trigger.focus()
+  else document.querySelector<HTMLButtonElement>('button[aria-label="当前需处理"]')?.focus()
 }
 
 function scheduleFilterDate(row: WeeklyCheckRow) {
@@ -4762,6 +4820,8 @@ function scheduleSourceForMark(row: WeeklyCheckRow, batchId: string) {
 function scheduleHasFormalOrder(source?: CartonImportPreviewRow) {
   if (!source) return false
   const state = scheduleMarkRecords.value[source.schedule_identity || '']
+  if (selectedFactoryId.value === 'huakang-a' && state?.decision?.order_id
+      && (!source.schedule_batch_id || source.schedule_batch_id === state.decision.batch_id)) return true
   if (state?.matching_order_ids?.some(id => state.explicit_order_ids?.includes(id))) return true
   const splits = scheduleSplitsForSource(source)
   if (splits.length) {
@@ -4778,6 +4838,8 @@ function canMarkScheduleRow(row: WeeklyCheckRow, batchId = selectedWeeklyBatchId
   const source = scheduleSourceForMark(row, batchId)
   return apiConnected.value && !importDetailError.value && !importDetailLoading.value && canUndoScheduleImport.value
     && Boolean(source) && !scheduleHasFormalOrder(source)
+    && (!huakangSchedule.value || source && responsibleForCustomer(source.schedule_customer_code || source.customer_code || '')
+      && (!marked || !scheduleMatchUncertain(source)))
     && (!marked || source?.can_operate_source !== false && !scheduleEvidenceLoading.value && !scheduleEvidenceError.value
       && !pageReadErrors.value['排期关联订单与处理标记'])
     && (activeWeeklyBatch.value?.id === batchId && activeWeeklyBatch.value?.status !== 'REJECTED'
@@ -4786,6 +4848,13 @@ function canMarkScheduleRow(row: WeeklyCheckRow, batchId = selectedWeeklyBatchId
     && ['正单', '正式PO', '加单', '改单'].includes(row.orderType || '')
     && !row.quantityMissing && row.quantity > 0
     && (row.scheduleChange !== 'REVIEW_REQUIRED' || row.identityDuplicate)
+}
+function canBulkMarkScheduleRow(row: WeeklyCheckRow) {
+  if (!canMarkScheduleRow(row)) return false
+  if (!huakangSchedule.value) return true
+  const source = scheduleSourceRow(row)!
+  return !scheduleIsMarked(row) && !scheduleMarkNeedsReview(row) && !scheduleSplitsForSource(source).length
+    && (!latestCustomerWeeklyBatchId.value || latestCustomerWeeklyBatchId.value === selectedWeeklyBatchId.value)
 }
 
 function toggleScheduleSelection(row: WeeklyCheckRow) {
@@ -4796,6 +4865,13 @@ function toggleScheduleSelection(row: WeeklyCheckRow) {
   }
   if (!canSelectScheduleRow(row)) return
   selectedScheduleRowIds.value = [...selectedScheduleRowIds.value, row.id]
+}
+function toggleScheduleRowClick(row: WeeklyCheckRow, event: MouseEvent) {
+  if (!huakangSchedule.value || event.defaultPrevented || event.button !== 0 || !(event.target instanceof Element)) return
+  const control = event.target.closest('button, a, input, select, textarea, label, details, [role="button"], [contenteditable], [tabindex]')
+  if (control && event.currentTarget instanceof Element && event.currentTarget.contains(control)) return
+  if (window.getSelection()?.isCollapsed === false) return
+  toggleScheduleSelection(row)
 }
 
 function scheduleBatchSource(row: WeeklyCheckRow) {
@@ -4810,12 +4886,15 @@ function scheduleBatchBlockedReason(row: WeeklyCheckRow) {
   if (source.can_operate_source === false) return '来源资料需要先核对'
   if (pageReadErrors.value['排期关联订单与处理标记']) return '关联订单或处理标记读取失败，请先重试'
   if (scheduleMarkRecords.value[source.schedule_identity || '']?.ambiguous_order_ids?.length) return 'SO 或 PO 匹配多个订单，请先核对'
+  if (huakangSchedule.value && (scheduleMatchUncertain(source) || scheduleHasFormalOrder(source))) return '请先核对关联订单'
   if (scheduleOrdersForSource(source).length || scheduleSplitsForSource(source).length) return '已有关联订单或拆分记录，请从原订单办理'
   if (scheduleIsMarked(row) || scheduleMarkNeedsReview(row)) return '人工已下单标记需核对'
   return batchSourceError(source) || (scheduleOrderActionDisabled(row) ? '下单权限或来源匹配待核对' : '')
 }
 function canSelectScheduleRow(row: WeeklyCheckRow) {
-  return canMarkScheduleRow(row) || batchCandidates.value.byRow.has(row.id)
+  if (huakangSchedule.value && canReviewScheduleRow(row)) return true
+  if (huakangSchedule.value && scheduleIsMarked(row)) return false
+  return canBulkMarkScheduleRow(row) || batchCandidates.value.byRow.has(row.id)
 }
 function openScheduleBatch(event?: Event) {
   if (!canIssuePurchaseOrders.value || scheduleBatchDisabled.value) return
@@ -4825,18 +4904,25 @@ function openScheduleBatch(event?: Event) {
   } else if (!selectedScheduleRows.value.length) {
     showScheduleGroups(event)
   } else if (selectedBatchGroup.value) {
-    startPickedScheduleBatch(selectedBatchGroup.value.key, selectedScheduleRows.value.map(row => row.id))
+    startPickedScheduleBatch(selectedBatchGroup.value.key, batchSelectionRows.value.map(row => row.id))
   }
 }
 function resumeScheduleBatch(event?: Event, rawDraft?: string | null) {
   if (!canIssuePurchaseOrders.value || scheduleBatchBusy.value || (!savedScheduleDraft.value && !scheduleNeedsVerification.value)) return
   if (event?.currentTarget instanceof HTMLElement) scheduleBatchOpener = event.currentTarget
-  scheduleBatchSelection.value = []
+  const draft = savedScheduleDraft.value
+  const pending = pendingScheduleBatches.get(`schedule:${batchIdentityKey.value}:${selectedFactoryId.value}`)
+  scheduleBatchSelection.value = huakangSchedule.value ? draft?.attempt?.preview ?? pending?.preview ?? draft?.preview ?? [] : []
   expectedScheduleDraft.value = rawDraft
   scheduleBatchOpen.value = true
 }
 async function scheduleBatchSaved(orders: ScheduleBatchResult[]) {
-  selectedScheduleRowIds.value = []
+  if (huakangSchedule.value) {
+    const completed = new Set(scheduleBatchSelection.value.map(scheduleSourceKey))
+    const ids = new Set(localWeeklyChecks.filter(row => completed.has(
+      JSON.stringify([selectedWeeklyBatchId.value, row.sourceSheet, row.sourceRow]))).map(row => row.id))
+    selectedScheduleRowIds.value = selectedScheduleRowIds.value.filter(id => !ids.has(id))
+  } else selectedScheduleRowIds.value = []
   for (const order of orders) replaceOrderState(order, { refreshSchedule: false })
   const warnings = orders.filter(order => order.planned_due_warning).length
   actionMessage.value = `已分别创建 ${orders.length} 张待发送订单。${warnings ? `其中 ${warnings} 张需重点核对计划交期。` : ''}请核对后从订单台账发送供应商。`
@@ -4889,19 +4975,28 @@ async function markScheduleRows(rows: WeeklyCheckRow[], batchId = selectedWeekly
     for (const item of result.items) marks[item.identity] = applySavedScheduleMark(marks[item.identity], item)
     scheduleMarkRecords.value = marks
     scheduleMarkReview.value = null; scheduleMarkReason.value = ''
-    if (batchId === selectedWeeklyBatchId.value) selectedScheduleRowIds.value = []
+    if (batchId === selectedWeeklyBatchId.value) {
+      const saved = new Set(result.items.map(item => item.identity))
+      selectedScheduleRowIds.value = huakangSchedule.value
+        ? selectedScheduleRows.value.filter(row => !saved.has(row.scheduleIdentity || '')).map(row => row.id) : []
+    }
     actionMessage.value = marked ? `已按本次核对的数量、装箱和日期标记 ${result.items.length} 条排期为“已下单”；后续需求变化或退单仍会提醒核实。`
       : `已移除 ${result.items.length} 条排期的人工已下单标记，请继续核对并安排需求。`
     if (usesDashboardWorkspace.value) await loadBackendData(factoryId, { dashboardOnly: true, forceDashboard: true })
   } catch (error) {
-    if (factoryId === selectedFactoryId.value && generation === scheduleMarkGeneration) reportActionFailure(`已下单标记未保存：${getApiErrorMessage(error)}`)
+    if (factoryId === selectedFactoryId.value && generation === scheduleMarkGeneration) {
+      if (huakangSchedule.value) {
+        reportActionFailure(`未能确认下单标记结果：${getApiErrorMessage(error)}。请核对刷新后的状态。`)
+        await refreshScheduleEvidence({ includeMarks: true })
+      } else reportActionFailure(`已下单标记未保存：${getApiErrorMessage(error)}`)
+    }
   } finally {
     if (generation === scheduleMarkGeneration) scheduleMarkBusy.value = ''
   }
 }
 
 async function toggleScheduleMark(row: WeeklyCheckRow, reason?: string, reviewed = false) {
-  const needsReview = scheduleMarkNeedsReview(row)
+  const needsReview = manualScheduleReview(row)
   const marked = needsReview || !scheduleIsMarked(row)
   if (!canMarkScheduleRow(row, selectedWeeklyBatchId.value, marked) || scheduleMarkBusy.value) return
   if (needsReview && !reviewed && !reason) { scheduleMarkReason.value = ''; scheduleMarkReview.value = { rows: [row], batchId: selectedWeeklyBatchId.value, single: true }; return }
@@ -4913,11 +5008,16 @@ async function toggleScheduleMark(row: WeeklyCheckRow, reason?: string, reviewed
       : await cartonProcurementApi.setScheduleOrderMark(factoryId, selectedWeeklyBatchId.value, row.sourceSheet!, row.sourceRow!, marked)
     if (factoryId !== selectedFactoryId.value || generation !== scheduleMarkGeneration) return
     scheduleMarkRecords.value = { ...scheduleMarkRecords.value, [response.identity]: applySavedScheduleMark(scheduleMarkRecords.value[response.identity], response) }
+    if (huakangSchedule.value) selectedScheduleRowIds.value = selectedScheduleRowIds.value.filter(id => id !== row.id)
     scheduleMarkReview.value = null; scheduleMarkReason.value = ''
     actionMessage.value = `${row.customer} · ${row.reference} · ${row.itemNo} 已${response.marked ? '标记' : '取消标记'}“已下单”。后续排期会沿用此记录。`
   } catch (error) {
     if (factoryId === selectedFactoryId.value && generation === scheduleMarkGeneration) reportActionFailure(`已下单标记未保存：${getApiErrorMessage(error)}`)
   } finally { if (generation === scheduleMarkGeneration) scheduleMarkBusy.value = '' }
+}
+function manualScheduleReview(row: WeeklyCheckRow) {
+  const source = scheduleSourceRow(row)
+  return scheduleMarkNeedsReview(row) && (!huakangSchedule.value || !source || !scheduleMatchUncertain(source))
 }
 
 async function confirmScheduleMarkReview(marked = true) {
@@ -7329,6 +7429,45 @@ function scheduleQuantityReview(source: CartonImportPreviewRow) {
   return scheduleQuantityCandidates(source, scheduleQuantityIndex.value.get(source.schedule_identity || '') ?? [], selectedFactoryId.value, true)
 }
 
+function scheduleMatchUncertain(source: CartonImportPreviewRow) {
+  const mark = scheduleMarkRecords.value[source.schedule_identity || '']
+  if (mark?.ambiguous_order_ids?.length || source.schedule_identity_duplicate || source.legacy_match_stale) return true
+  const matches = scheduleOrdersForSource(source)
+  if (matches.length > 1 || scheduleSplitsForSource(source).length > 1) return true
+  if (matches.length || mark?.decision?.order_id && mark.decision.batch_id === selectedWeeklyBatchId.value) return false
+  return source.match_status === 'AMBIGUOUS' || scheduleQuantityReview(source).length > 0
+}
+
+const candidateScheduleOrders = computed(() => {
+  const source = candidateScheduleRow.value && scheduleSourceRow(candidateScheduleRow.value)
+  if (!source || !canReadRegularCarton.value) return []
+  const orders = [...scheduleQuantityReview(source), ...scheduleOrdersForSource(source), ...scheduleDuplicateCandidates(source)]
+  return [...new Map(orders.filter(order => order.factory_id === selectedFactoryId.value && order.status !== 'CANCELLED'
+    && (!source.schedule_customer_code || order.customer_code === source.schedule_customer_code)).map(order => [order.id, order])).values()]
+})
+watch(candidateScheduleRow, () => { candidateOrderLoading.value = '' }, { flush: 'sync' })
+async function viewCandidateOrder(candidate: CartonScheduleOrder) {
+  if (candidateOrderLoading.value || !candidateScheduleOrders.value.some(order => order.id === candidate.id)) return
+  const factory = selectedFactoryId.value, generation = ++scheduleDetailGeneration
+  const current = () => generation === scheduleDetailGeneration && factory === selectedFactoryId.value
+    && candidateOrderLoading.value === candidate.id && candidateScheduleOrders.value.some(order => order.id === candidate.id)
+  candidateOrderLoading.value = candidate.id
+  try {
+    const [detail] = await cartonProcurementApi.selectedOrders(factory, [candidate.order_no])
+    if (!current()) return
+    if (!detail || detail.factory_id !== factory || detail.id !== candidate.id || detail.customer_code !== candidate.customer_code) {
+      throw new Error('候选订单已变化，请刷新排期后查看。')
+    }
+    replaceOrderState(detail, { refreshSchedule: false })
+    candidateScheduleRow.value = null
+    openOrderDetails(detail.order_no)
+  } catch (error) {
+    if (current()) reportActionFailure(`候选订单读取失败：${getApiErrorMessage(error)}`)
+  } finally {
+    if (generation === scheduleDetailGeneration) candidateOrderLoading.value = ''
+  }
+}
+
 function scheduleDuplicateCandidates(source: CartonImportPreviewRow) {
   if (!source.schedule_identity_duplicate) return []
   return scheduleMatchingOrders.value.filter(order => order.factory_id === selectedFactoryId.value
@@ -7423,6 +7562,7 @@ async function openScheduleSend(row: WeeklyCheckRow) {
 }
 function scheduleOrderActionLabel(row: WeeklyCheckRow) {
   const source = scheduleSourceRow(row)
+  if (huakangSchedule.value && source && scheduleMatchUncertain(source)) return '先核对候选订单'
   if (source && scheduleSplitsForSource(source).length && scheduleOrdersForSource(source).length === 1) return '查看拆单'
   if (source && scheduleOrdersForSource(source).length === 1) return '查看订单'
   if (source && scheduleQuantityReview(source).length) return '先核对候选订单'
@@ -7432,6 +7572,7 @@ function scheduleOrderActionLabel(row: WeeklyCheckRow) {
 
 function canUseScheduleSource(source: CartonImportPreviewRow) {
   return !scheduleEvidenceLoading.value && !scheduleEvidenceError.value
+    && (!huakangSchedule.value || !scheduleMatchUncertain(source) && !scheduleHasFormalOrder(source))
     && source.can_operate_source !== false && (!source.schedule_section || source.schedule_section === 'PENDING')
     && (source.template !== 'unified-item' || ['正单', '正式PO', '加单', '改单'].includes(source.order_type ?? ''))
     && (source.schedule_change !== 'REVIEW_REQUIRED' || source.schedule_identity_duplicate)
@@ -7444,6 +7585,7 @@ function canUseScheduleSource(source: CartonImportPreviewRow) {
 function scheduleOrderActionDisabled(row: WeeklyCheckRow) {
   const source = scheduleSourceRow(row)
   if (!apiConnected.value || !source || scheduleEvidenceLoading.value || scheduleEvidenceError.value) return true
+  if (huakangSchedule.value && scheduleMatchUncertain(source)) return !canReadRegularCarton.value || importDetailLoading.value || !!importDetailError.value
   const orders = scheduleOrdersForSource(source)
   if (orders.length === 1) return false
   if (scheduleQuantityReview(source).length) return true
@@ -7514,6 +7656,10 @@ async function openOrderFromSchedule(source: CartonImportPreviewRow, batchId: st
 function openScheduleOrder(row: WeeklyCheckRow) {
   const source = scheduleSourceRow(row)
   if (!source || scheduleOrderActionDisabled(row)) return
+  if (huakangSchedule.value && scheduleMatchUncertain(source)) {
+    candidateScheduleRow.value = row
+    return
+  }
   openOrderFromSchedule(source, selectedWeeklyBatchId.value)
 }
 
@@ -8920,9 +9066,19 @@ watch([activeTab, selectedFactoryId], () => {
   ledgerController?.abort()
   if (orderSearchTimer) { clearTimeout(orderSearchTimer); orderSearchTimer = undefined }
 }, { flush: 'sync' })
-watch([selectedFactoryId, selectedWeeklyBatchId, activeTab, specialViewerKey], () => {
+watch([selectedFactoryId, selectedWeeklyBatchId, activeTab, weeklyCheckMode, specialViewerKey, customerViewScope], () => {
+  candidateScheduleRow.value = null
+  inspectionReview.value = null; inspectionReviewTrigger = null
   scheduleMarkReview.value = null; scheduleMarkReason.value = ''; scheduleMarkGeneration++; scheduleMarkBusy.value = ''
 }, { flush: 'sync' })
+watch(() => {
+  if (!huakangSchedule.value || !selectedScheduleRowIds.value.length || inspectionReview.value
+    || backendLoading.value || scheduleMarkBusy.value || !apiConnected.value || scheduleEvidenceLoading.value || scheduleEvidenceError.value
+    || importDetailLoading.value || importDetailError.value || pageReadErrors.value['排期关联订单与处理标记']) return
+  return selectedScheduleRows.value.filter(canSelectScheduleRow).map(row => row.id)
+}, eligible => {
+  if (eligible && eligible.length !== selectedScheduleRowIds.value.length) selectedScheduleRowIds.value = eligible
+}, { flush: 'post' })
 watch([() => authStore.currentUser?.id, () => authStore.currentUser?.identity?.employment_epoch ?? 1, selectedFactoryId], () => {
   persistNewOrderDraft()
   orderFormContextGeneration++
@@ -9004,6 +9160,7 @@ const cartonNavigationMessage = computed(() => {
   if (showInventoryImport.value && openingInventoryWorkspace.value?.navigationBlocked)
     return openingInventoryWorkspace.value.navigationBlockMessage || '期初库存尚未处理完成，请先完成或关闭当前预览。'
   const editors: Array<[unknown, string]> = [
+    [inspectionReview.value, '排期变更核对'],
     [scheduleBatchOpen.value || schedulePickerOpen.value || scheduleBatchPicker.value || draftChoice.value, '同货号批量下单'],
     [showOrderModal.value, '纸箱订单编辑'], [showReceiptDialog.value, '收料登记'], [showCustomerModal.value, '客户资料编辑'],
     [showInventoryOperation.value, '库存出入库／调整'], [mobileIssuePhotoOpen.value, '领料单核对'], [showInventoryRelocation.value, '库存调仓'],
@@ -9714,28 +9871,34 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <p v-else-if="activeWeeklyBatch" class="mx-4 mt-3 text-[11px] text-slate-500">当前批次客户：{{ activeWeeklyBatch.parse_summary.schedule_customer?.customer_name }} · 排期版本 {{ activeWeeklyBatch.parse_summary.schedule_coverage?.as_of_date || '未声明' }} · 导入时间 {{ activeWeeklyBatch.created_at.replace('T', ' ').slice(0, 16) }}</p>
           <p v-if="activeWeeklyBatch && scheduleCustomer === '全部客户'" class="mx-4 mt-1 text-[11px] text-slate-500">默认展示本厂最近一次导入的单个客户批次。查看其他客户，请在上方选择具体客户或前往核对历史。</p>
           <p v-if="scheduleMarks.error.value" role="alert" class="mx-4 my-2 text-xs text-red-700">箱唛状态读取失败：{{ scheduleMarks.error.value }}；不影响下单，可刷新重试。</p>
-          <div class="flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3" aria-label="排期多选下单标记">
+          <div v-if="huakangSchedule && canIssuePurchaseOrders && (savedScheduleDraft || scheduleNeedsVerification)" class="px-4 py-2">
+            <button type="button" :disabled="scheduleBatchBusy" class="carton-workspace-button" @click="resumeScheduleBatch($event)">{{ scheduleNeedsVerification ? '核对原提交结果' : '继续上次草稿' }}</button>
+          </div>
+          <div v-if="!huakangSchedule || selectedScheduleRows.length" class="flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3" aria-label="排期多选下单标记">
             <div class="flex flex-wrap items-center gap-3 text-xs" aria-label="排期所选范围">
               <span>已选 <strong>{{ selectedScheduleRows.length }}</strong> 条<template v-if="hiddenScheduleSelectionCount">（{{ hiddenScheduleSelectionCount }} 条不在主表当前页）</template></span>
               <button type="button" :disabled="!selectedScheduleRows.length || !!scheduleMarkBusy" class="text-slate-500 disabled:opacity-40" @click="selectedScheduleRowIds = []">清空排期选择</button>
-              <button v-if="remainingGroupRows.length && selectedScheduleRows.length < SCHEDULE_BATCH_LIMIT && !scheduleNeedsVerification" type="button" class="font-semibold text-teal-800 underline" @click="includeRemainingRows">一键带上同货号其余 {{ remainingGroupRows.length }} 条{{ remainingGroupRows.length + selectedScheduleRows.length > SCHEDULE_BATCH_LIMIT ? `（本批带至 ${SCHEDULE_BATCH_LIMIT} 条）` : '' }}</button>
+              <button v-if="remainingGroupRows.length && batchSelectionRows.length < SCHEDULE_BATCH_LIMIT && !scheduleNeedsVerification" type="button" class="font-semibold text-teal-800 underline" @click="includeRemainingRows">一键带上同货号其余 {{ remainingGroupRows.length }} 条{{ remainingGroupRows.length + batchSelectionRows.length > SCHEDULE_BATCH_LIMIT ? `（本批带至 ${SCHEDULE_BATCH_LIMIT} 条）` : '' }}</button>
               <button v-if="canIssuePurchaseOrders && invalidScheduleBatchSelection && !scheduleNeedsVerification" type="button" :disabled="scheduleBatchStartDisabled" class="font-semibold text-teal-800 underline disabled:opacity-40" @click="showScheduleGroups">按货号重新选择</button>
             </div>
             <div class="ml-auto flex flex-wrap justify-end gap-2" aria-label="排期批量操作">
-              <button v-if="canUndoScheduleImport" type="button" aria-label="批量标记排期已下单" :disabled="!selectedMarkRows.length || selectedMarkRows.length !== selectedScheduleRows.length || selectedMarkRows.length > 100 || !!scheduleMarkBusy" class="h-9 rounded-lg border border-input px-3 text-xs disabled:opacity-40" @click="markScheduleRows(selectedMarkRows)">多选标记已下单（{{ selectedMarkRows.length }}）</button>
-              <button v-if="canIssuePurchaseOrders && savedScheduleDraft && !scheduleNeedsVerification" type="button" :disabled="scheduleBatchBusy" class="h-9 rounded-lg border border-input px-3 text-xs font-semibold text-teal-800 disabled:opacity-40" @click="resumeScheduleBatch($event)">继续上次草稿</button>
-              <button v-if="canIssuePurchaseOrders" ref="scheduleBatchButton" type="button" aria-label="批量创建排期订单" :disabled="scheduleBatchDisabled" class="h-9 rounded-lg bg-teal-700 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600" @click="openScheduleBatch($event)">{{ scheduleNeedsVerification ? '核对原提交结果' : `同货号批量下单（${selectedBatchRows.length}）` }}</button>
+              <button v-if="selectedReviewRows.length" type="button" aria-label="批量确认排期已核对" :disabled="selectedReviewRows.length > SCHEDULE_BATCH_LIMIT || scheduleBatchBusy || !!inspectionReview"
+                class="h-9 rounded-lg bg-teal-700 px-3 text-xs font-semibold text-white disabled:opacity-40" @click="openInspectionReviews(selectedReviewRows, $event)">确认已核对（{{ selectedReviewRows.length }}）</button>
+              <button v-if="canUndoScheduleImport && (!huakangSchedule || selectedMarkRows.length)" type="button" aria-label="批量标记排期已下单" :disabled="!selectedMarkRows.length || (!huakangSchedule && selectedMarkRows.length !== selectedScheduleRows.length) || selectedMarkRows.length > SCHEDULE_BATCH_LIMIT || !!scheduleMarkBusy" class="h-9 rounded-lg border border-input px-3 text-xs disabled:opacity-40" @click="markScheduleRows(selectedMarkRows)">{{ huakangSchedule ? '标记已下单' : '多选标记已下单' }}（{{ selectedMarkRows.length }}）</button>
+              <button v-if="!huakangSchedule && canIssuePurchaseOrders && savedScheduleDraft && !scheduleNeedsVerification" type="button" :disabled="scheduleBatchBusy" class="h-9 rounded-lg border border-input px-3 text-xs font-semibold text-teal-800 disabled:opacity-40" @click="resumeScheduleBatch($event)">继续上次草稿</button>
+              <button v-if="canIssuePurchaseOrders && (!huakangSchedule || selectedBatchGroup && !scheduleNeedsVerification)" ref="scheduleBatchButton" type="button" aria-label="批量创建排期订单" :disabled="scheduleBatchDisabled" class="h-9 rounded-lg bg-teal-700 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600" @click="openScheduleBatch($event)">{{ scheduleNeedsVerification ? '核对原提交结果' : `同货号批量下单（${selectedBatchRows.length}）` }}</button>
             </div>
-            <p v-if="selectedMarkRows.length < selectedScheduleRows.length && canUndoScheduleImport" class="basis-full text-xs text-amber-800">所选排期含不可标记的来源，请核对后再标记。</p>
-              <p v-if="selectedScheduleRows.length > SCHEDULE_BATCH_LIMIT" role="alert" class="basis-full text-xs text-amber-800">每批最多 {{ SCHEDULE_BATCH_LIMIT }} 条，请分批办理。</p>
+            <p v-if="!huakangSchedule && selectedMarkRows.length < selectedScheduleRows.length && canUndoScheduleImport" class="basis-full text-xs text-amber-800">所选排期含不可标记的来源，请核对后再标记。</p>
+              <p v-if="(huakangSchedule ? Math.max(selectedMarkRows.length, selectedReviewRows.length, selectedBatchRows.length) : selectedScheduleRows.length) > SCHEDULE_BATCH_LIMIT" role="alert" class="basis-full text-xs text-amber-800">每批最多 {{ SCHEDULE_BATCH_LIMIT }} 条，请分批办理。</p>
             <p v-if="batchSelectionHint && canIssuePurchaseOrders" role="status" class="basis-full text-xs text-amber-800">{{ batchSelectionHint }}</p>
           </div>
           <div class="overflow-x-auto carton-table-wrap">
-            <table aria-label="业务排期明细" class="weekly-schedule-table min-w-[1200px] w-full table-fixed text-left text-[12px] carton-table-fit">
+            <table aria-label="业务排期明细" class="weekly-schedule-table min-w-[1200px] w-full table-fixed text-left text-[12px] carton-table-fit"
+              :class="{ 'huakang-a-weekly-schedule': selectedFactoryId === 'huakang-a' }">
               <colgroup>
-                <col class="w-[2.8%]"><col class="w-[10%]"><col class="w-[9.5%]"><col class="w-[7.5%]">
+                <col class="schedule-select-col w-[2.8%]"><col class="schedule-customer-col w-[10%]"><col class="w-[9.5%]"><col class="w-[7.5%]">
                 <col class="w-[6.5%]"><col class="w-[4.5%]"><col class="w-[4.2%]"><col class="w-[8.5%]">
-                <col class="w-[10.5rem]"><col class="w-[8%]"><col class="w-[6%]"><col>
+                <col class="w-[10.5rem]"><col class="schedule-order-col w-[8%]"><col class="schedule-manual-col w-[6%]"><col class="schedule-actions-col">
               </colgroup>
               <thead class="bg-slate-50 text-[10px] font-bold text-slate-500">
                 <tr>
@@ -9754,7 +9917,9 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-100">
-                <tr v-for="row in pagedWeeklyChecks" :key="row.id" class="hover:bg-slate-50/80">
+                <tr v-for="row in pagedWeeklyChecks" :key="row.id" class="hover:bg-slate-50/80"
+                  :class="{ 'schedule-selected': huakangSchedule && selectedScheduleRowIds.includes(row.id), 'cursor-pointer': huakangSchedule && canSelectScheduleRow(row) }"
+                  @click="toggleScheduleRowClick(row, $event)">
                   <td data-label="选择" class="px-3 py-3"><input type="checkbox" :aria-label="`选择排期 ${row.reference} ${row.itemNo}`" :checked="selectedScheduleRowIds.includes(row.id)" :disabled="Boolean(scheduleMarkBusy) || (!selectedScheduleRowIds.includes(row.id) && !canSelectScheduleRow(row))" class="size-4 accent-teal-700 disabled:opacity-30" @change="toggleScheduleSelection(row)"></td>
                   <td data-label="客户 / 产品" class="px-4 py-3"><div class="font-semibold">{{ row.customer }}</div><div v-if="row.businessCustomer && row.businessCustomer !== row.customer" class="text-[10px] text-slate-500">业务客名：{{ row.businessCustomer }}</div><div class="mt-0.5 text-[10px] text-slate-500">{{ row.productName }}</div></td>
                   <td data-label="合同" class="px-4 py-3"><div class="break-words font-semibold">{{ row.reference || '合同待确认' }}</div>
@@ -9775,9 +9940,9 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   </td>
                   <td data-label="关联订单 下单状态" class="px-4 py-3 text-[11px]"><div class="font-mono">{{ scheduleLinkedOrderLabel(row) }}</div><div class="mt-1 font-semibold" :class="scheduleProcurementLabel(row) === '需要下单' ? 'text-amber-800' : 'text-teal-800'">{{ scheduleProcurementLabel(row) }}</div></td>
                   <td data-label="人工已下单" class="px-4 py-3">
-                    <button v-if="scheduleAssessment(row).reminder?.state === 'CHANGE_REVIEW' && (scheduleHasFormalOrder(scheduleSourceRow(row)) || row.scheduleSection === 'CANCELLED')" type="button" class="carton-workspace-button" :disabled="!canUndoScheduleImport || !!scheduleMarkBusy" @click="reviewPlacedChange(row)">确认已核对</button>
+                    <button v-if="scheduleAssessment(row).reminder?.state === 'CHANGE_REVIEW' && (scheduleHasFormalOrder(scheduleSourceRow(row)) || row.scheduleSection === 'CANCELLED')" type="button" class="carton-workspace-button" :disabled="!apiConnected || !canUndoScheduleImport || !!scheduleMarkBusy || (huakangSchedule && !canReviewScheduleRow(row))" @click="reviewPlacedChange(row, $event)">确认已核对</button>
                     <span v-else-if="scheduleHasFormalOrder(scheduleSourceRow(row))" class="text-[10px] text-slate-400">—</span>
-                    <button v-else-if="row.scheduleSection === 'PENDING' && row.scheduleIdentity && ['正单', '正式PO', '加单', '改单'].includes(row.orderType || '')" type="button" :disabled="!canMarkScheduleRow(row, selectedWeeklyBatchId, scheduleMarkNeedsReview(row) || !scheduleIsMarked(row)) || Boolean(scheduleMarkBusy)" :aria-label="`${scheduleMarkNeedsReview(row) ? '重新确认已下单' : scheduleIsMarked(row) ? '取消已下单标记' : '标记已下单'} ${row.reference} ${row.itemNo}`" class="whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[10px] font-bold disabled:opacity-40" :class="scheduleMarkNeedsReview(row) ? 'border-amber-300 bg-amber-50 text-amber-800' : scheduleIsMarked(row) ? 'border-teal-300 bg-teal-50 text-teal-800' : 'border-slate-200 bg-white text-slate-600'" @click="toggleScheduleMark(row)">{{ scheduleMarkNeedsReview(row) ? '待复核 · 重新确认' : scheduleIsMarked(row) ? '✓ 已下单' : '标记已下单' }}</button>
+                    <button v-else-if="row.scheduleSection === 'PENDING' && row.scheduleIdentity && ['正单', '正式PO', '加单', '改单'].includes(row.orderType || '')" type="button" :disabled="!canMarkScheduleRow(row, selectedWeeklyBatchId, manualScheduleReview(row) || !scheduleIsMarked(row)) || Boolean(scheduleMarkBusy)" :aria-label="`${manualScheduleReview(row) ? '重新确认已下单' : scheduleIsMarked(row) ? '取消已下单标记' : '标记已下单'} ${row.reference} ${row.itemNo}`" class="whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[10px] font-bold disabled:opacity-40" :class="manualScheduleReview(row) ? 'border-amber-300 bg-amber-50 text-amber-800' : scheduleIsMarked(row) ? 'border-teal-300 bg-teal-50 text-teal-800' : 'border-slate-200 bg-white text-slate-600'" @click="toggleScheduleMark(row)">{{ manualScheduleReview(row) ? '待复核 · 重新确认' : scheduleIsMarked(row) ? '✓ 已下单' : '标记已下单' }}</button>
                     <span v-else class="text-[10px] text-slate-400">{{ scheduleIsMarked(row) ? '✓ 已下单' : '—' }}</span>
                   </td>
                   <td data-label="下单 / 提示" class="px-4 py-3 text-[11px] text-slate-500"><div class="flex flex-nowrap items-center gap-1.5 lg:justify-end"><button v-if="batchCandidates.byRow.has(row.id)" type="button" :disabled="scheduleBatchStartDisabled" :aria-label="`同货号批下 ${row.reference}`" class="whitespace-nowrap rounded-md border border-teal-200 px-2 py-1 text-[10px] font-semibold text-teal-800 disabled:opacity-40" @click="openRowBatch(row, $event)">同货号批下（{{ batchCandidates.byRow.get(row.id)!.rows.length }}）<span v-if="batchCandidates.byRow.get(row.id)!.rows.length > 100"> · 本批 100 条</span></button><button v-if="!row.scheduleSection || row.scheduleSection === 'PENDING'" type="button" :aria-label="`${scheduleOrderActionLabel(row)} ${row.reference} ${row.itemNo}`" :data-schedule-action="`${row.reference} ${row.itemNo}`" :disabled="scheduleOrderActionDisabled(row)" class="whitespace-nowrap rounded-lg bg-teal-700 px-2.5 py-1.5 text-[10px] font-bold text-white disabled:bg-slate-200 disabled:text-slate-500" @click="openScheduleOrder(row)">{{ scheduleOrderActionLabel(row) }}</button><button v-if="scheduleSendOrder(row)" type="button" :aria-label="`发送排期订单 ${row.reference} 给供应商`" :disabled="!apiConnected || Boolean(scheduleSendBusy) || submittingSupplierOrder" class="whitespace-nowrap rounded-lg border border-teal-300 bg-teal-50 px-2.5 py-1.5 text-[10px] font-bold text-teal-800 disabled:opacity-40" @click="openScheduleSend(row)">{{ scheduleSendBusy === row.id ? '正在读取…' : '发给供应商' }}</button></div><div v-if="scheduleSourceRow(row)?.missing_review" class="mt-2 rounded bg-amber-50 p-2 text-amber-900">缺行核实：{{ scheduleMissingStatusLabel(scheduleSourceRow(row)!.missing_review!.status) }}<p v-if="scheduleSourceRow(row)?.missing_review?.reason">{{ scheduleSourceRow(row)!.missing_review!.reason }}</p><p class="mt-1 text-[10px]">缺行核实清单入口已关闭；如需从该来源下单，请先联系主管核对原批次。</p></div><div v-if="scheduleSourceRow(row)?.legacy_match_stale" class="mt-1 text-amber-700">此旧批次的下单匹配需按 SO 重新核对；重新导入原文件可刷新结果。</div><div v-if="row.identityDuplicate && scheduleSourceRow(row) && scheduleDuplicateCandidates(scheduleSourceRow(row)!).length" class="mt-1 text-amber-700">已有同 SO 候选订单：{{ scheduleDuplicateCandidates(scheduleSourceRow(row)!).map(order => order.order_no).join('、') }}；请核实后操作。</div><div v-if="scheduleSourceRow(row) && scheduleOtherPoCandidates(scheduleSourceRow(row)!).length" class="mt-1 text-amber-700">同合同货号已有其他 PO 或未填 PO 的订单：{{ scheduleOtherPoCandidates(scheduleSourceRow(row)!).map(order => order.order_no).join('、') }}；请确认不是同一需求。</div></td>
@@ -10319,6 +10484,26 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 
     <CartonOrderActionDialog v-if="deleteOrderTarget || deleteOrderTargets.length" :title="deleteOrderTarget ? '删除订单 ' + deleteOrderTarget.order_no : '批量删除 ' + deleteOrderTargets.length + ' 张订单'" description="主管或仓管可删除客户授权范围内的已取消订单，删除后从台账移除，原收料、库存、供应商及拆单历史保留。未取消订单须无收料、库存、供应商执行及拆单记录。全部校验通过后一次生效，操作日志保留原始明细。" :busy="deletingOrders" :disabled="!apiConnected || !canDeleteOrders" danger reason-label="删除原因" reason-aria="订单删除原因" v-model:reason="deleteOrderReason" submit-label="确认删除订单" @close="deleteOrderTarget = null; deleteOrderTargets = []" @submit="deleteOrder"><p v-if="deleteOrderTargets.length" class="text-xs text-slate-600">{{ deleteOrderTargets.map(order => order.order_no).join('、') }}</p></CartonOrderActionDialog>
 
+    <CartonInspectionReviewDialog v-if="inspectionReview && canUndoScheduleImport" :factory-id="selectedFactoryId" :batch-id="inspectionReview.batchId"
+      :rows="inspectionDialogRows"
+      @close="closeInspectionReview()" @done="closeInspectionReview" />
+    <DialogRoot :open="Boolean(candidateScheduleRow) && canReadRegularCarton" @update:open="open => { if (!open) candidateScheduleRow = null }">
+      <DialogOverlay class="fixed inset-0 z-[70] bg-slate-950/40" />
+      <DialogContent class="fixed left-1/2 top-1/2 z-[71] max-h-[85vh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-auto rounded-2xl bg-white p-5 shadow-xl">
+        <DialogTitle class="text-base font-bold text-slate-950">核对候选订单</DialogTitle>
+        <DialogDescription class="mt-1 text-sm text-slate-600">{{ candidateScheduleRow?.reference }} · {{ candidateScheduleRow?.itemNo }}。请核对客户 PO、产品数量与原排期。</DialogDescription>
+        <p v-if="candidateScheduleRow" class="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs">原排期 PO {{ candidateScheduleRow.poNumbers || '未填' }} · SO {{ candidateScheduleRow.sourceReference || '未填' }} · 数量 {{ formatNumber(candidateScheduleRow.quantity) }} · 装箱 {{ candidateScheduleRow.cartonRule || '未填' }}</p>
+        <ul v-if="candidateScheduleOrders.length" class="my-4 divide-y divide-slate-200 border-y border-slate-200">
+          <li v-for="order in candidateScheduleOrders" :key="order.id" class="py-3 text-xs">
+            <strong class="text-sm">{{ order.order_no }}</strong><p class="mt-1">客户 PO {{ order.customer_po || '未填' }} · 产品数量 {{ order.product_order_quantity ?? '未填' }}</p>
+            <p class="mt-1 text-slate-600">{{ order.contract_no }} · {{ order.item_no }} · 客户交期 {{ order.customer_due_date || '未填' }}</p>
+            <button type="button" class="mt-2 font-semibold text-teal-800 underline disabled:opacity-50" :disabled="!!candidateOrderLoading || !apiConnected" :aria-label="`查看候选订单 ${order.order_no} 明细`" @click="viewCandidateOrder(order)">{{ candidateOrderLoading === order.id ? '正在读取…' : '查看订单明细' }}</button>
+          </li>
+        </ul>
+        <p v-else class="my-4 text-sm text-slate-600">当前排期资料不足，暂时无法定位候选订单，请核实原始 PO 或 SO。</p>
+        <DialogClose as-child><button type="button" class="carton-workspace-button">关闭</button></DialogClose>
+      </DialogContent>
+    </DialogRoot>
     <DialogRoot :open="Boolean(scheduleMarkReview)" @update:open="open => { if (!open && !scheduleMarkBusy) scheduleMarkReview = null }">
       <DialogOverlay class="fixed inset-0 z-[70] bg-slate-950/40" />
       <DialogContent class="fixed left-1/2 top-1/2 z-[71] max-h-[90vh] w-[calc(100%-2rem)] max-w-xl -translate-x-1/2 -translate-y-1/2 overflow-auto rounded-2xl bg-white p-6 shadow-xl" @interact-outside.prevent @escape-key-down="event => { if (scheduleMarkBusy) event.preventDefault() }">
@@ -10636,6 +10821,8 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 
           <p v-if="orderDetailRecord && (orderDetailRecord.net_weight_kg != null || orderDetailRecord.gross_weight_kg != null)" class="px-5 py-2 text-xs text-slate-600">历史整单每箱净重：{{ orderDetailRecord.net_weight_kg ?? '未记录' }} kg · 毛重：{{ orderDetailRecord.gross_weight_kg ?? '未记录' }} kg</p>
 
+          <CartonOrderScheduleHistory v-if="orderDetailPinned && orderDetailRecord && (orderDetailRecord.order_kind ?? 'REGULAR') === 'REGULAR' && orderDetailRecord.factory_id === 'huakang-a' && selectedFactoryId === 'huakang-a' && apiConnected && canReadRegularCarton"
+            :key="specialViewerKey" :factory-id="selectedFactoryId" :order-no="orderDetailRecord.order_no" />
           <details v-if="orderDetailPinned && orderDetailRecord" class="rounded-xl border p-3 text-xs"><summary class="cursor-pointer font-semibold">本单箱唛资料</summary><CartonQuickAssetLibrary :factory-id="selectedFactoryId" audience="warehouse" :document-context="mainDocument(orderDetailRecord)" :read-only="!apiConnected" /></details>
 
           <section aria-label="订单供应商接单信息" class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[12px]">
@@ -11006,6 +11193,23 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 .weekly-schedule-table th:first-child,
 .weekly-schedule-table td:first-child {
   padding-inline: 0.5rem;
+}
+
+.huakang-a-weekly-schedule tr.schedule-selected > td { background-color: var(--color-teal-50, #f0fdfa); }
+.huakang-a-weekly-schedule tr.schedule-selected > td:first-child { box-shadow: inset 3px 0 0 var(--color-teal-700, #0f766e); }
+.huakang-a-weekly-schedule th:last-child { text-align: left; }
+.huakang-a-weekly-schedule td[data-label="下单 / 提示"] > div:first-child {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+/* Below the desktop table breakpoint, the shared layout shows labelled fields. */
+@container (min-width: 901px) {
+  .huakang-a-weekly-schedule { min-width: 75rem !important; }
+  .huakang-a-weekly-schedule .schedule-select-col { width: 2.25rem; }
+  .huakang-a-weekly-schedule .schedule-customer-col { width: auto; }
+  .huakang-a-weekly-schedule .schedule-order-col { width: 9.5rem; }
+  .huakang-a-weekly-schedule .schedule-manual-col { width: 6.5rem; }
+  .huakang-a-weekly-schedule .schedule-actions-col { width: 12rem; }
 }
 
 @media (min-width: 1280px) {
