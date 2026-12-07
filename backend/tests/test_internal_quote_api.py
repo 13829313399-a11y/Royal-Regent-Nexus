@@ -215,6 +215,7 @@ def test_mapped_import_template_download_requires_quote_access_and_returns_xlsx(
                 / "app"
                 / "data"
                 / "internal_quote_import_templates"
+                / "blank"
                 / file_name
             ).read_bytes()
             assert fixed_response.headers["content-disposition"] == (
@@ -487,10 +488,16 @@ def test_justplay_packaging_parameters_round_trip_and_preview_without_saving(mon
             "revision": revision,
             "payload": {**payload, "color_box_size_in": {"length": 23, "width": 50, "height": 14.5}},
         })
-        assert invalid.status_code == 400, invalid.text
-        assert "超出纸托板可装范围" in invalid.json()["detail"]
+        assert invalid.status_code == 200, invalid.text
+        assert invalid.json()["calculation_status"] == "blocked"
+        assert any("超出纸托板可装范围" in w["message"] and w["severity"] == "blocking"
+                   for w in invalid.json()["calculation"]["warnings"])
         after_invalid = client.get(f"/api/internal-quotes/{quote_id}").json()
-        assert next(item for item in after_invalid["sections"] if item["department"] == "sales")["revision"] == revision
+        draft = next(item for item in after_invalid["sections"] if item["department"] == "sales")
+        assert draft["revision"] == revision + 1
+        assert draft["payload"]["color_box_size_in"]["width"] == 50
+        assert draft["calculation_status"] == "blocked"
+        assert any(b["section_code"] == "sales" for b in after_invalid["readiness"]["blockers"])
 
 
 def test_justplay_pdq_dimensions_and_counts_persist_and_preview_without_mutating_saved_quote(monkeypatch):
@@ -516,15 +523,20 @@ def test_justplay_pdq_dimensions_and_counts_persist_and_preview_without_mutating
         preview = client.post(f"/api/internal-quotes/{quote_id}/sections/sales/preview", json={"revision": revision, "payload": pdq_payload})
         assert preview.status_code == 200, preview.text
         assert preview.json()["calculation"]["totals"]["carton_hkd"] == "0.0498"
-        invalid = client.put(f"/api/internal-quotes/{quote_id}/sections/sales", json={"revision": revision, "payload": {**pdq_payload, "pdq_size_in": {"length": 10}}})
-        assert invalid.status_code == 400, invalid.text
-        assert "PDQ" in invalid.json()["detail"]
         detail = client.get(f"/api/internal-quotes/{quote_id}").json()
         reloaded = next(item for item in detail["sections"] if item["department"] == "sales")
         assert reloaded["revision"] == revision
         assert reloaded["payload"]["justplay_carton"] == payload["justplay_carton"]
         assert reloaded["payload"]["pdq_size_in"] == payload["pdq_size_in"]
-        saved_pdq = client.put(f"/api/internal-quotes/{quote_id}/sections/sales", json={"revision": revision, "payload": pdq_payload})
+        invalid = client.put(f"/api/internal-quotes/{quote_id}/sections/sales", json={"revision": revision, "payload": {**pdq_payload, "pdq_size_in": {"length": 10}}})
+        assert invalid.status_code == 200, invalid.text
+        assert invalid.json()["revision"] == revision + 1
+        assert invalid.json()["calculation_status"] == "blocked"
+        assert any("PDQ" in w["message"] and w["severity"] == "blocking"
+                   for w in invalid.json()["calculation"]["warnings"])
+        blocked = client.get(f"/api/internal-quotes/{quote_id}").json()
+        assert any(b["section_code"] == "sales" for b in blocked["readiness"]["blockers"])
+        saved_pdq = client.put(f"/api/internal-quotes/{quote_id}/sections/sales", json={"revision": invalid.json()["revision"], "payload": pdq_payload})
         assert saved_pdq.status_code == 200, saved_pdq.text
         final = client.get(f"/api/internal-quotes/{quote_id}").json()
         final_sales = next(item for item in final["sections"] if item["department"] == "sales")
@@ -548,7 +560,7 @@ def test_section_live_preview_uses_authoritative_calculator_without_persisting(m
                     "item": "五金件",
                     "category": "hardware",
                     "quantity": "2",
-                    "unit_price_rmb": "8.5",
+                    "unit_price_rmb": "8.4",
                 }
             ],
             "molds": [],
@@ -1072,6 +1084,37 @@ def test_create_validates_mandatory_sections_and_can_select_optional_departments
             section["department"] for section in created.json()["sections"] if section["is_required"]
         }
         assert required == {"sales", "engineering", "electronic", "assembly"}
+
+
+def test_series_creates_each_products_sections_and_routes_its_tasks(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "iq_series_sections", "admin", "*", "*")
+        payload = create_payload(suffix="SERIES-DEPTS")
+        baseline = ["molding", "sales", "assembly"]
+        secondary = ["painting", "sales", "assembly"]
+        payload.update(quote_type="series", products=[
+            {"product_name": "A款", "qty": 100, "participating_sections": baseline},
+            {"product_name": "B款", "qty": 200, "participating_sections": ["painting", "sales"]},
+            {"product_name": "C款", "qty": 300},
+        ])
+        url = "/api/internal-quotes"
+        assert client.post(url, json=payload).status_code == 422
+        payload["products"][1]["participating_sections"] = secondary
+        created = client.post(url, json=payload)
+        assert created.status_code == 201, created.text
+        batch = client.get(f"{url}/{created.json()['id']}/batch-products").json()
+        notifications = client.get("/api/system/notifications").json()
+        for product, departments in zip(batch, [baseline, secondary, baseline], strict=True):
+            quote_id = product["quote_id"]
+            detail = client.get(f"{url}/{quote_id}").json()
+            assert {s["department"] for s in detail["sections"] if s["is_required"]} == set(departments)
+            tasks = [n["payload"] for n in notifications
+                     if n["payload"].get("event") == "quote_created" and n["payload"].get("quote_id") == quote_id]
+            assert {task["department"] for task in tasks} == set(departments)
+            for task in tasks:
+                assert task["route"].endswith(f"{quote_id}/collaboration?factory=huaxing&section={task['department']}")
+        rejected = client.put(f"{url}/{batch[1]['quote_id']}/sections/molding", json={"revision": 1, "payload": {}})
+        assert rejected.status_code == 409
 
 
 def test_business_or_engineering_can_add_optional_participation_later(monkeypatch):

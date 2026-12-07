@@ -96,6 +96,28 @@ def test_real_factory_preview_export_history_restart(factory,tmp_path):
             database.execute('DELETE FROM exports')
 
 
+def test_readable_unknown_po_downloads_pending_workbook_without_fake_ledger(tmp_path):
+    functions = fixtures('test_customer_order_goliath.py', {'po', '_pdf_document', 'template'})
+    content = functions['po'](brand='Unknown customer layout')
+    files = uploads([('unknown.pdf', content)], functions['template']())
+    fields = {'customer_code':'goliath', 'factory_id':'huadeng', 'received_date':'2026-12-03'}
+    with TestClient(create_app(tmp_path, factory_id='huadeng'),base_url=BASE) as client:
+        response = client.post('/api/orders/preview', data=fields, files=files, headers=HEADERS)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result['rows'] == [] and result['generation_notice']['mode'] == 'pending'
+        fields.update(confirmed='true',preview_fingerprint=result['preview_fingerprint'])
+        response = client.post('/api/orders/export',data=fields,files=files,headers=HEADERS)
+        assert response.status_code == 200,response.text
+        book = openpyxl.load_workbook(BytesIO(response.content))
+        assert {'生成说明','本次识别结果','待核对原文'} <= set(book.sheetnames)
+        assert book['本次识别结果'].max_row == 1
+        assert client.get('/api/orders/exports').json()['items'][0]['row_count'] == 0
+        broken = uploads([('broken.pdf', b'not a PDF')], functions['template']())
+        response = client.post('/api/orders/preview',data=fields,files=broken,headers=HEADERS)
+        assert response.status_code == 400 and 'broken.pdf' in response.text
+
+
 @pytest.mark.parametrize('tamper',['fingerprint','unknown-confirmation','unknown-manual-row','not-confirmed'])
 def test_invalid_controls_never_persist_export(tamper,tmp_path):
     with TestClient(create_app(tmp_path,factory_id='huaxing'),base_url=BASE) as client:

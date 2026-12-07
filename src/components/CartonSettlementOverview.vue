@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import CartonFilterBar from '@/components/CartonFilterBar.vue'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
 import CartonUnifiedDeliveryNotes from '@/components/CartonUnifiedDeliveryNotes.vue'
 import { cartonUnifiedDeliveriesApi, type UnifiedDelivery } from '@/api/cartonUnifiedDeliveries'
-import { supplierSettlementApi as api, type MonthlyReconciliation, type MonthlySettlementLine } from '@/api/cartonSupplierSettlement'
+import { supplierSettlementApi as api, type MonthlyAction, type MonthlyExportScope, type MonthlyReconciliation, type MonthlySettlementLine } from '@/api/cartonSupplierSettlement'
 import { factoryContexts } from '@/data/enterpriseMock'
 import { formatBusinessDate } from '@/lib/dateTime'
+import { createRandomUuid } from '@/lib/randomUuid'
 import { getApiErrorMessage } from '@/lib/http'
 import '@/features/carton-procurement/layout.css'
 
@@ -16,11 +17,14 @@ const props = withDefaults(defineProps<{
   supplier?: boolean
   search?: string
   viewerKey?: string
+  readOnly?: boolean
   refreshKey?: number
   moneyReference?: (value: string, currency: string) => string
 }>(), { supplier: false, search: '' })
 const emit = defineEmits<{
+  'update:search': [value: string]
   'open-receipt': [factory: string, receiptId: string, signal: AbortSignal]
+  'open-price': [lineId: string]
   'open-return': [factory: string, movementId: string, refundId?: string]
 }>()
 
@@ -39,6 +43,92 @@ const data = shallowRef<MonthlyReconciliation | null>(null)
 const busy = ref(false)
 const error = ref('')
 let generation = 0
+let actionContext = 0
+const view = ref<'summary' | 'detail'>('summary')
+const selectedVersion = ref<number>()
+const online = ref(navigator.onLine)
+const running = ref(false)
+const notice = ref('')
+const reason = ref('')
+const showDispute = ref(false)
+const filtered = computed(() => !!(customerKey.value || props.search.trim()))
+const blocked = computed(() => running.value || busy.value || !online.value || props.readOnly || filtered.value)
+let command: { signature: string; requestId: string } | undefined
+function connectivity() { online.value = navigator.onLine }
+onMounted(() => {
+  window.addEventListener('online', connectivity)
+  window.addEventListener('offline', connectivity)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('online', connectivity)
+  window.removeEventListener('offline', connectivity)
+})
+const minute = (value?: string) => value?.replace('T', ' ').slice(0, 16) || '—'
+async function act(action: MonthlyAction) {
+  const current = data.value
+  const allowed = action === 'submit' ? current?.can_submit : action === 'confirm' ? current?.can_confirm : current?.can_dispute
+  if (!allowed || blocked.value || !current?.source_fingerprint || current.version === undefined) return
+  const note = action === 'dispute' ? reason.value.trim() : ''
+  if (action === 'dispute' && note.length < 4) return
+  const body = { factory_id: factory.value, period: period.value, currency: currency.value,
+    expected_version: current.version, source_fingerprint: current.source_fingerprint, reason: note }
+  const token = generation
+  const context = actionContext
+  running.value = true
+  notice.value = ''
+  try {
+    const signature = JSON.stringify([action, body])
+    if (command?.signature !== signature) command = { signature, requestId: createRandomUuid() }
+    await api.monthlyAction(action, { ...body, request_id: command.requestId })
+    if (token !== generation) return
+    command = undefined
+    reason.value = ''; showDispute.value = false
+    notice.value = { submit: '已提交全月对账，等待东康核对。', confirm: '已确认本版全月对账。', dispute: '异议已送达仓库。' }[action]
+    await load()
+  } catch (cause) {
+    if (token !== generation) return
+    notice.value = getApiErrorMessage(cause)
+    if ((cause as {response?: {status: number}})?.response?.status === 409) await load()
+  } finally {
+    if (context === actionContext) running.value = false
+  }
+}
+async function exportExcel(scope: MonthlyExportScope) {
+  if (!data.value?.can_export || !online.value || running.value || busy.value) return
+  const token = generation
+  running.value = true
+  notice.value = ''
+  try {
+    const params = { factory_id: factory.value, period: period.value, currency: currency.value, scope,
+      ...(scope === 'CONFIRMED' ? { version: selectedVersion.value } : {}),
+      ...(scope === 'FILTERED' ? { customer_key: customerKey.value || undefined, search: props.search.trim() || undefined } : {}) }
+    const blob = await api.monthlyExport(props.supplier, params)
+    if (token !== generation) return
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    const label = scope === 'CONFIRMED' ? '已确认第' + selectedVersion.value + '版' : scope === 'FILTERED' ? '筛选明细' : '实时账本'
+    link.download = [factoryName(factory.value), period.value, currency.value, label].join('-') + '.xlsx'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (cause) {
+    if (token === generation) notice.value = getApiErrorMessage(cause)
+  } finally {
+    if (token === generation) running.value = false
+  }
+}
+
+function clearCustomerSearch() {
+  customerKey.value = ''
+  emit('update:search', '')
+}
+
+function clearOverviewFilters() {
+  clearCustomerSearch()
+  period.value = formatBusinessDate(new Date().toISOString()).slice(0, 7)
+  currency.value = 'CNY'
+  if (props.supplier) factory.value = factories.value[0]?.factory_id ?? ''
+}
 
 async function load() {
   const token = ++generation
@@ -59,6 +149,7 @@ async function load() {
     }
     if (!result.customers?.some(customer => customer.key === customerKey.value)) customerKey.value = ''
     data.value = result
+    if (!result.confirmed_versions?.includes(selectedVersion.value ?? -1)) selectedVersion.value = result.latest_confirmed?.version
   } catch (cause) {
     if (token === generation) error.value = getApiErrorMessage(cause)
   } finally {
@@ -115,14 +206,33 @@ function quantityByUnit(rows: MonthlySettlementLine[]) {
   return [...byUnit].filter(([, value]) => value !== 0).map(([unit, value]) => value.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) + (unit ? ' ' + unit : '')).join(' / ') || '0'
 }
 const receiptLines = computed(() => allLines.value.filter(row => row.kind === 'RECEIPT'))
-const byCustomer = computed(() => (data.value?.customers ?? []).filter(item => item.totals.receipt_lines > 0)
-  .map(item => ({ key: item.key, name: item.name, count: item.totals.receipt_lines,
-    quantity: quantityByUnit(receiptLines.value.filter(row => row.customer_key === item.key)), amount: item.totals.inbound }))
-  .sort((left, right) => Number(right.amount ?? 0) - Number(left.amount ?? 0)).slice(0, 8))
-const byPackaging = computed(() => (data.value?.packaging ?? []).map(item => {
-  const rows = receiptLines.value.filter(row => (row.packaging_type || '纸品类型待补') === item.name)
-  return { ...item, key: item.name, count: rows.length, quantity: quantityByUnit(rows) }
-}).sort((left, right) => Number(right.amount ?? 0) - Number(left.amount ?? 0)).slice(0, 8))
+function cents(value: string) {
+  const [whole, fraction = ''] = value.replace(/^[+-]/, '').split('.')
+  const amount = BigInt(whole || '0') * 100n + BigInt(fraction.padEnd(2, '0').slice(0, 2))
+  return value.startsWith('-') ? -amount : amount
+}
+function decimalAmount(value: bigint) {
+  const absolute = value < 0n ? -value : value
+  return (value < 0n ? '-' : '') + String(absolute / 100n) + '.' + String(absolute % 100n).padStart(2, '0')
+}
+function groupedLines(by: 'customer' | 'paper') {
+  const groups = new Map<string, MonthlySettlementLine[]>()
+  for (const row of lines.value) {
+    const key = by === 'customer' ? row.customer_key || row.customer_name || '' : row.packaging_type || '纸品类型待补'
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(row)
+  }
+  return [...groups].map(([key, rows]) => ({ key, name: by === 'customer' ? rows[0].customer_name || '未填写客户' : key,
+    count: rows.length, quantity: quantityByUnit(rows.filter(r => r.kind === 'RECEIPT')),
+    amount: rows.some(row => row.amount === null) ? null : decimalAmount(rows.reduce((net, row) =>
+      net + (row.kind === 'RETURN' ? -1n : 1n) * cents(row.amount!), 0n)) }))
+}
+const byCustomer = computed(() => groupedLines('customer'))
+const byPackaging = computed(() => groupedLines('paper'))
+const netCredit = computed(() => {
+  const totals = data.value?.totals
+  return totals && totals.returns !== null && totals.refunds !== null ? decimalAmount(cents(totals.returns) - cents(totals.refunds)) : null
+})
 
 const sourceRow = shallowRef<MonthlySettlementLine | null>(null)
 const delivery = shallowRef<UnifiedDelivery | null>(null)
@@ -174,6 +284,8 @@ function restoreSourceFocus(event: Event) {
 watch([factory, () => props.viewerKey, () => props.supplier], () => { customerKey.value = '' }, { flush: 'sync' })
 watch([factory, period, currency, () => props.viewerKey, () => props.supplier], () => {
   clearSource()
+  actionContext++; running.value = false; command = undefined; reason.value = ''; showDispute.value = false
+  selectedVersion.value = undefined; notice.value = ''
   void load()
 }, { immediate: true, flush: 'sync' })
 watch(customerKey, () => { if (!sourceRow.value) sourceController.abort() }, { flush: 'sync' })
@@ -189,8 +301,11 @@ onBeforeUnmount(() => { generation++; sourceController.abort() })
       <label>原账币种<select v-model="currency" :aria-label="supplier ? '供应商对账币种' : '本月对账币种'"><option value="CNY">人民币</option><option value="HKD">港币</option><option value="USD">美元</option></select></label>
       <label>客户<select ref="customerSelect" v-model="customerKey" aria-label="本月对账客户" :disabled="!data || busy"><option value="">全部客户</option><option v-for="item in data?.customers" :key="item.key" :value="item.key">{{ item.name }}</option></select></label>
       <template #actions>
-        <button type="button" :disabled="busy" class="rounded-lg border px-4 font-semibold disabled:opacity-40" @click="load">刷新</button>
-        <span class="pb-2 text-[10px] text-slate-500">只读对账</span>
+        <button type="button" :disabled="busy" @click="clearOverviewFilters">清空筛选</button>
+      </template>
+      <template #toolbar>
+        <button type="button" :disabled="busy || running" @click="load">刷新</button>
+        <button v-if="data?.can_export" type="button" :disabled="running || busy || !online" @click="exportExcel(filtered ? 'FILTERED' : 'LIVE')">{{ filtered ? '导出筛选明细 Excel' : '导出实时账本 Excel' }}</button>
       </template>
       <template #footer>
         <span class="text-slate-500">{{ data?.supplier_name || (busy ? '读取供应商中' : '暂无对账数据') }} · {{ factoryName(factory) }} · {{ data?.period || period }} · {{ currencyName(data?.currency || currency) }}</span>
@@ -198,11 +313,39 @@ onBeforeUnmount(() => { generation++; sourceController.abort() })
     </CartonFilterBar>
 
     <p v-if="error" role="alert" class="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700">{{ error }}</p>
-    <p v-if="supplier" class="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-600">按厂区、月份和原币核对送货、退货和应结金额。退货或退款在原凭证办理，付款回执在「应付与收款」办理。</p>
-    <p v-else class="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-600">仓库在这里核对送货、退货、应结金额与待处理事项。退货回执、实际付款及库存锁期在对应入口按原凭证办理。</p>
+    <p v-if="notice" role="status" class="rounded-lg border bg-white px-4 py-2 text-sm">{{ notice }}</p>
     <p v-if="busy" role="status" class="rounded-xl border bg-white p-6 text-center text-xs text-slate-500">正在汇总 {{ period }} · {{ currencyName(currency) }} 的收料与退货…</p>
 
     <template v-else-if="data">
+      <section aria-label="本月确认记录" class="space-y-3 rounded-xl border bg-white p-4">
+        <div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="text-sm font-bold">全月对账确认</h2><span class="text-xs text-slate-600">实时账本截至 {{ minute(data.as_of) }}</span></div>
+        <div class="grid gap-3 text-sm sm:grid-cols-2">
+          <div><h3 class="font-semibold">最近已确认版</h3>
+            <template v-if="data.latest_confirmed"><p>第 {{ data.latest_confirmed.version }} 版 · {{ format(data.latest_confirmed.totals.net) }} {{ currency }}</p><p class="text-xs text-slate-600">{{ minute(data.latest_confirmed.confirmed_at) }} · {{ data.latest_confirmed.confirmed_by }}</p>
+              <p v-if="data.detail_changed" class="font-semibold text-amber-800">原依据已变化（明细有变动） · 净额差 {{ data.snapshot_net_diff ?? '待核价' }}</p>
+            </template><p v-else class="text-slate-500">暂无已确认版</p>
+          </div>
+          <div><h3 class="font-semibold">当前待确认 / 异议版</h3>
+            <template v-if="data.current_submission"><p>第 {{ data.current_submission.version }} 版 · {{ data.current_submission.status === 'DISPUTED' ? '东康有异议' : '待东康确认' }} · 截至 {{ minute(data.current_submission.as_of) }}</p><p v-if="data.current_submission.disputed_reason">{{ data.current_submission.disputed_reason }}</p>
+              <p v-if="data.current_submission.source_fingerprint !== data.source_fingerprint" class="text-amber-800">提交后依据已变化，请仓库重新提交。</p>
+            </template><p v-else class="text-slate-500">暂无待核对版</p>
+          </div>
+        </div>
+        <div v-if="filtered" class="flex flex-wrap items-center gap-2 text-xs text-amber-800">
+          <p>确认对象为全厂整月，请先清空客户/搜索筛选。</p>
+          <button class="carton-workspace-button" type="button" @click="clearCustomerSearch">清空客户/搜索</button>
+        </div>
+        <p v-if="!online || readOnly" class="text-xs text-amber-800">当前只读，恢复连接后可办理确认。</p>
+        <p v-else-if="data.read_only" class="text-xs text-slate-600">{{ data.can_review_prices ? '当前账号可核对价格及查阅月账，无全月签认权限。' : '当前账号只读，可查阅全月对账记录。' }}</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <button v-if="!supplier && !data.read_only" class="carton-workspace-button carton-button-primary" type="button" :disabled="blocked || !data.can_submit" @click="act('submit')">提交全月对账</button>
+          <button v-if="supplier && data.can_confirm" class="carton-workspace-button carton-button-primary" type="button" :disabled="blocked" @click="act('confirm')">确认全月对账</button>
+          <button v-if="supplier && data.can_dispute" class="carton-workspace-button" type="button" :disabled="blocked" :aria-expanded="showDispute" @click="showDispute = !showDispute">提出异议</button>
+          <template v-if="data.can_export && data.confirmed_versions?.length"><label class="text-xs">确认版次 <select v-model="selectedVersion" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700"><option v-for="v in [...data.confirmed_versions].reverse()" :key="v" :value="v">第 {{ v }} 版</option></select></label>
+            <button class="carton-workspace-button" type="button" :disabled="!online || running" @click="exportExcel('CONFIRMED')">导出已确认原版 Excel</button></template>
+        </div>
+        <div v-if="showDispute && data.can_dispute" class="flex flex-wrap items-end gap-2"><label class="text-xs">异议原因（至少四字）<textarea v-model="reason" maxlength="2000" class="block rounded border p-2" /></label><button class="carton-workspace-button carton-button-primary" type="button" :disabled="blocked || reason.trim().length < 4" @click="act('dispute')">提交异议</button></div>
+      </section>
       <section aria-label="本厂东康总额" class="space-y-2">
         <h2 class="text-sm font-bold text-slate-800">本厂东康总额</h2>
         <div class="grid gap-3 sm:grid-cols-3">
@@ -210,20 +353,20 @@ onBeforeUnmount(() => { generation++; sourceController.abort() })
             <div class="text-[11px] text-slate-500">本月已验收送货</div>
             <div class="mt-2 break-words text-xl font-bold tabular-nums">{{ format(data.totals.inbound) }} <span class="text-xs font-medium text-slate-500">{{ currencyName(data.currency) }}</span></div>
             <p v-if="references?.inbound" class="mt-1 break-words text-xs tabular-nums text-teal-700">{{ references.inbound }}</p>
-            <div class="mt-1 text-[10px] text-slate-500">{{ data.totals.documents }} 张送货单 · {{ data.totals.receipt_lines }} 行</div>
+            <div class="mt-1 text-[10px] text-slate-500">{{ data.totals.documents }} 张送货单 · {{ data.totals.receipt_lines }} 行 · {{ quantityByUnit(receiptLines) }}</div>
           </article>
           <article class="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
             <div class="text-[11px] text-slate-500">退货贷项</div>
             <div class="mt-2 break-words text-xl font-bold tabular-nums text-rose-700">{{ format(data.totals.returns) }} <span class="text-xs font-medium text-slate-500">{{ currencyName(data.currency) }}</span></div>
             <p v-if="references?.returns" class="mt-1 break-words text-xs tabular-nums text-teal-700">{{ references.returns }}</p>
-            <div class="mt-1 text-[10px] text-slate-500">{{ data.totals.return_lines }} 笔{{ data.totals.refund_lines ? ' · 已核实退款 ' + format(data.totals.refunds) : '' }}</div>
+            <div class="mt-1 text-[10px] text-slate-500">已退现金 {{ format(data.totals.refunds) }} · 净抵货款 {{ format(netCredit) }}</div>
           </article>
           <article class="min-w-0 rounded-xl border border-teal-200 bg-teal-50/40 p-4 shadow-sm">
-            <div class="text-[11px] font-bold text-teal-800">本月应结</div>
+            <div class="text-[11px] font-bold text-teal-800">本月应结净额</div>
             <div class="mt-2 break-words text-2xl font-bold tabular-nums" :class="data.totals.net === null ? 'text-amber-800' : 'text-teal-900'">{{ format(data.totals.net) }} <span class="text-xs font-medium text-slate-500">{{ currencyName(data.currency) }}</span></div>
             <p v-if="references?.net" class="mt-1 break-words text-xs tabular-nums text-teal-700">{{ references.net }}</p>
             <p v-if="data.totals.pending_price_lines" class="mt-1 text-xs tabular-nums text-amber-800">
-              <span v-if="data.totals.verified_net !== null">已核实净额小计 {{ format(data.totals.verified_net) }} · </span>待核价 {{ data.totals.pending_price_lines }} 行
+              <span>已核实净额小计 {{ data.totals.verified_net == null ? '暂无已核实金额' : format(data.totals.verified_net) }} · </span>待核价 {{ data.totals.pending_price_lines }} 行
             </p>
             <div class="mt-1 text-[10px] text-teal-700">送货金额 − 退货贷项 ＋ 本月已核实现金退款</div>
           </article>
@@ -240,7 +383,7 @@ onBeforeUnmount(() => { generation++; sourceController.abort() })
           <span :class="customer.totals.net === null ? 'text-amber-800' : 'text-teal-800'">应结 <b>{{ format(customer.totals.net) }}</b></span>
         </div>
         <p v-if="customer.totals.pending_price_lines" class="tabular-nums text-amber-800">
-          <span v-if="customer.totals.verified_net !== null">已核实净额小计 {{ format(customer.totals.verified_net) }} · </span>待核价 {{ customer.totals.pending_price_lines }} 行
+          <span>已核实净额小计 {{ customer.totals.verified_net == null ? '暂无已核实金额' : format(customer.totals.verified_net) }} · </span>待核价 {{ customer.totals.pending_price_lines }} 行
         </p>
       </section>
 
@@ -252,15 +395,19 @@ onBeforeUnmount(() => { generation++; sourceController.abort() })
         <ul v-if="issueCount" class="divide-y divide-slate-100 text-xs">
           <li v-for="row in issueRows" :key="row.source_key" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
             <div class="min-w-0 break-words"><p class="font-semibold">{{ row.customer_name || '未填写客户' }} · {{ row.document_no || '无单号' }}<span v-if="row.item_no"> · {{ row.item_no }}</span></p><p class="mt-1 text-amber-800">{{ rowIssues(row).join(' · ') }}</p></div>
-            <button v-if="row.reference" type="button" class="rounded-lg border px-3 py-2 font-semibold text-teal-800" @click="openSource(row, $event)">{{ sourceAction(row) }}</button>
-            <span v-else class="text-slate-500">{{ supplier ? '请联系仓库核对原凭证' : '原凭证待定位' }}</span>
+            <div class="ml-auto flex shrink-0 items-center justify-end gap-1.5">
+              <button v-if="!supplier && data.can_review_prices && row.kind === 'RECEIPT' && row.amount === null && row.source_key.startsWith('RECEIPT:')" type="button" class="issue-action" :disabled="readOnly || !online" @click="emit('open-price', row.source_key.slice(8))">核价 / 改价</button>
+              <button v-if="row.reference" type="button" class="issue-action" @click="openSource(row, $event)">{{ sourceAction(row) }}</button>
+              <span v-else class="text-slate-500">{{ supplier ? '请联系仓库核对原凭证' : '原凭证待定位' }}</span>
+            </div>
           </li>
           <li v-for="issue in globalIssues" :key="issue" class="px-4 py-3 text-amber-800">全厂提示 · {{ issue }}</li>
         </ul>
         <p v-else class="px-4 py-6 text-center text-xs text-slate-500">当前范围没有待处理事项。</p>
       </article>
 
-      <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" :aria-label="supplier ? '供应商本月对账明细' : '本月对账明细'">
+      <div class="flex gap-2" aria-label="账本视图"><button type="button" class="monthly-action" :aria-pressed="view === 'summary'" @click="view = 'summary'">汇总表</button><button type="button" class="monthly-action" :aria-pressed="view === 'detail'" @click="view = 'detail'">逐笔明细</button></div>
+      <article v-show="view === 'detail'" class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" :aria-label="supplier ? '供应商本月对账明细' : '本月对账明细'">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
           <div><h2 class="font-bold text-slate-950">本月明细<span v-if="customer"> · {{ customer.name }}</span></h2><p class="mt-1 text-[11px] text-slate-500">金额按原币，退货贷项为扣减，现金退款为正项。原价参考按有效验收数量计算。</p></div>
           <span class="text-[11px] text-slate-500">{{ visibleCounts.receipt }} 行送货 · {{ visibleCounts.returns }} 笔退货 · {{ visibleCounts.refund }} 笔退款</span>
@@ -294,14 +441,16 @@ onBeforeUnmount(() => { generation++; sourceController.abort() })
         </table></div>
       </article>
 
-      <div v-if="!supplier && !customer && (byCustomer.length || byPackaging.length)" class="grid gap-4 xl:grid-cols-2">
+      <div v-if="view === 'summary'" class="grid gap-4 xl:grid-cols-2">
         <article v-for="group in [{ label: '按客户汇总', rows: byCustomer }, { label: '按纸品类型汇总', rows: byPackaging }]" :key="group.label" class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div class="border-b border-slate-100 px-4 py-3"><h2 class="font-bold text-slate-950">{{ group.label }} · 已验收送货</h2></div>
-          <table class="w-full text-left text-xs"><thead class="bg-slate-50 text-[10px] font-bold text-slate-500"><tr><th class="px-4 py-2">分类</th><th class="px-4 py-2">行数</th><th class="px-4 py-2">数量</th><th class="px-4 py-2 text-right">金额</th></tr></thead><tbody class="divide-y divide-slate-100">
+          <div class="border-b border-slate-100 px-4 py-3"><h2 class="font-bold text-slate-950">{{ group.label }}</h2></div>
+          <table class="w-full text-left text-xs"><thead class="bg-slate-50 text-[10px] font-bold text-slate-500"><tr><th class="px-4 py-2">分类</th><th class="px-4 py-2">行数</th><th class="px-4 py-2">验收数量</th><th class="px-4 py-2 text-right">应结净额</th></tr></thead><tbody class="divide-y divide-slate-100">
             <tr v-for="row in group.rows" :key="row.key"><td class="break-words px-4 py-2 font-semibold">{{ row.name }}</td><td class="px-4 py-2 tabular-nums">{{ row.count }}</td><td class="px-4 py-2 tabular-nums">{{ row.quantity }}</td><td class="px-4 py-2 text-right tabular-nums">{{ format(row.amount) }}</td></tr>
+            <tr v-if="!group.rows.length"><td colspan="4" class="px-4 py-4 text-slate-500">当前范围没有对账明细</td></tr>
           </tbody></table>
         </article>
       </div>
+      <p class="text-xs leading-relaxed text-slate-600">有效收料按实际验收日归月，已冲销收料排除。已确认退货贷项和现金退款按各自凭证归月。实时账本随凭据重算，已确认原版保留签认时的金额和逐行依据。</p>
     </template>
 
     <CartonOrderDetailDialog v-if="sourceRow?.reference" :title="sourceAction(sourceRow) + ' · ' + (sourceRow.document_no || '原凭证')" description="本月对账来源" close-label="关闭原凭证" @close="clearSource" @close-auto-focus="restoreSourceFocus">
@@ -311,3 +460,12 @@ onBeforeUnmount(() => { generation++; sourceController.abort() })
     </CartonOrderDetailDialog>
   </section>
 </template>
+
+<style scoped>
+.issue-action { display: inline-flex; align-items: center; justify-content: center; height: 2rem; padding-inline: .625rem; border: 1px solid var(--color-slate-200); border-radius: .375rem; background: white; font-size: .75rem; font-weight: 600; color: var(--color-teal-800); white-space: nowrap; }
+.issue-action:hover:enabled { border-color: var(--color-teal-300); background: var(--color-teal-50); }
+.issue-action:disabled { opacity: .4; }
+.monthly-action { min-height: 2.25rem; padding: .4rem .75rem; border: 1px solid var(--border, #cbd5e1); border-radius: .5rem; font-size: .8125rem; font-weight: 600; }
+.monthly-action[aria-pressed="true"] { background: #0f766e; border-color: #0f766e; color: white; }
+.monthly-action:disabled { opacity: .4; }
+</style>

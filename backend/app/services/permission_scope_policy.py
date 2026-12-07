@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from app.services.system_positions import SYSTEM_POSITION_DEFINITIONS
+from app.services.injection_planning.catalog import ACTIONS as PLANNING_ACTIONS
 
 
 @dataclass(frozen=True)
@@ -286,6 +287,10 @@ ROLE_SCOPE_POLICIES.update(
 
 
 def permission_scope_policy(permission_code: str) -> ScopePolicy:
+    if permission_code.startswith("injection_planning:"):
+        action = permission_code.partition(":")[2]
+        if action in PLANNING_ACTIONS:
+            return ScopePolicy(PLANNING_ACTIONS[action][1], guidance="仅明确授权的试点厂区和职责部门生效")
     if permission_code.startswith("indonesia_shipping:"):
         return ScopePolicy(("sales-business",), guidance="仅在明确厂区的业务部范围生效；每厂使用独立印尼走货数据库")
     if permission_code == "mainland_invoice:generate":

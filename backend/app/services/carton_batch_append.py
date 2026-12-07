@@ -1,11 +1,12 @@
 """Atomic, content-bound append commands over the existing order sources."""
 import hashlib
 from decimal import Decimal
+from sqlalchemy import select
 from uuid import uuid4
 
 from fastapi import HTTPException
 
-from app.models.carton_procurement import CartonOrderLine
+from app.models.carton_procurement import CartonOrder, CartonOrderLine
 from app.schemas import carton_procurement as regular_schema, carton_special_requests as special_schema
 from app.services import carton_procurement as core, carton_special_requests as special
 
@@ -14,13 +15,17 @@ def append(db, user, payload, *, refresh_actor=None):
     user = special.locked_actor(db, user, payload.factory_id)
     if refresh_actor is not None:
         user = refresh_actor()
-    if not special.allowed(user, payload.factory_id, "order_write"):
+    if not (special.allowed(user, payload.factory_id, "order_write") or special.allowed(user, payload.factory_id, "order_adjust")):
         raise HTTPException(403, "没有本厂订单操作权限")
     digest, saved = special.replay(db, user, payload, "UNIFIED_APPEND")
     if saved:
         for item in saved["processed"]:
-            if item["kind"] == "PURCHASE":
-                row = core.get_order_by_no(db, payload.factory_id, item["id"])
+            row = db.scalar(select(CartonOrder).where(CartonOrder.factory_id == payload.factory_id,
+                CartonOrder.order_no == item["id"], CartonOrder.deleted_at.is_(None)))
+            if row is not None:
+                expected_kind = "REGULAR" if item["kind"] == "PURCHASE" else item["kind"]
+                if expected_kind != row.order_kind:
+                    raise HTTPException(409, "历史追加记录来源不一致")
                 core.ensure_customer_operation(db, user, payload.factory_id, row.customer_code)
             else:
                 special.access(db, user, payload.factory_id, item["id"])
@@ -29,13 +34,16 @@ def append(db, user, payload, *, refresh_actor=None):
     try:
         for item in payload.items:
             try:
-                if item.kind == "PURCHASE":
-                    row = core.get_order_by_no(db, payload.factory_id, item.id)
+                from app.services.carton_unified_order_actions import main_reference
+                row = main_reference(db, user, payload.factory_id, item)
+                if row:
+                    if row.status in {"DRAFT", "CONFIRMED"} and not special.allowed(user, payload.factory_id, "order_write"):
+                        raise HTTPException(403, "发单前追加须有下单权限")
                     core.ensure_customer_operation(db, user, payload.factory_id, row.customer_code)
                     if row.deleted_at:
                         raise HTTPException(409, "订单已删除")
                     if row.status in {"PENDING_SUPPLIER", "PARTIALLY_RECEIVED", "COMPLETED"} and not (
-                        special.allowed(user, payload.factory_id, "order_adjust") or special.allowed(user, payload.factory_id, "inventory_write")
+                        special.allowed(user, payload.factory_id, "order_adjust") or (special.allowed(user, payload.factory_id, "order_write") and special.allowed(user, payload.factory_id, "inventory_write"))
                     ):
                         raise HTTPException(403, "没有已锁定订单调整权限")
                     if row.revision != item.expected_revision:
@@ -71,27 +79,10 @@ def append(db, user, payload, *, refresh_actor=None):
                         issue_to_supplier=True, **dates), user, commit=False)
                     number = row.order_no
                 else:
-                    row = special.access(db, user, payload.factory_id, item.id)
-                    if row.kind != item.kind or not special.flags(db, user, row, False)["can_append"]:
-                        raise HTTPException(409, "订单当前不可追加")
-                    papers = special.lines(db, row)
-                    amounts = {line.id: line.additional_quantity for line in item.lines}
-                    if set(amounts) - {line.id for line in papers}:
-                        raise HTTPException(422, "纸品身份不存在")
-                    inputs = [dict(id=line.id, item_no=line.item_no, packaging_type=line.packaging_type,
-                        paper_quality=line.paper_quality, specification=line.specification, dimension_unit=line.dimension_unit,
-                        quantity=line.quantity + amounts.get(line.id, Decimal(0)), unit=line.unit, mark_mode=line.mark_mode) for line in papers]
-                    inputs.extend(line.model_dump() for line in item.new_lines)
-                    key = "UA-" + hashlib.sha256(f"{payload.request_id}:{item.kind}:{item.id}".encode()).hexdigest()
-                    body = special_schema.Adjust(factory_id=payload.factory_id, request_id=key, expected_revision=item.expected_revision,
-                        kind=row.kind, title=row.title, requester_name=row.requester_name, customer_code=row.customer_code,
-                        workshop_id=row.workshop_id, purpose=row.purpose, required_date=item.due_date or row.required_date,
-                        reason=item.reason, lines=inputs)
-                    special.update(db, user, row.id, body, adjusting=True, commit=False)
-                    number = row.request_no
+                    raise HTTPException(409, "旧单已归档，只可查阅")
                 # Link the original order timeline back to this batch without altering its source identity.
                 core._audit(db, user, payload.factory_id, "ORDER_BATCH_APPEND_LINK",
-                    "carton_order" if item.kind == "PURCHASE" else "carton_special_request", row.id,
+                    "carton_order", row.id,
                     {"batch_id": payload.request_id, "reason": item.reason, "number": number})
                 processed.append({"kind": item.kind, "id": item.id, "number": number, "customer_code": row.customer_code,
                     "reason": item.reason, "lines": [line.model_dump(mode="json") for line in item.lines],

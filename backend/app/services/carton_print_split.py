@@ -174,7 +174,7 @@ def _validate(db, order, body, *, expected=True, allow_unissued=False):
     products = Decimal(0)
     seen = {norm(order.contract_no)}
     existing = {norm(c) for c in db.scalars(select(CartonOrder.contract_no).where(
-        CartonOrder.factory_id == order.factory_id, CartonOrder.customer_code == order.customer_code,
+        CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == order.factory_id, CartonOrder.customer_code == order.customer_code,
         CartonOrder.item_no == order.item_no, CartonOrder.deleted_at.is_(None)))}
     for target in body.targets:
         if norm(target.contract_no) in seen | existing:
@@ -245,7 +245,7 @@ def same_files(left, right):
 
 def create(db, number, body, user):
     user = authorize(db, user, body.factory_id)
-    order = core.get_order_by_no(db, body.factory_id, number)
+    order = core.get_regular_order_by_no(db, body.factory_id, number)
     ensure_customer_operation(db, user, body.factory_id, order.customer_code)
     key, digest, prior = _replay(db, user, body.factory_id, body.request_id, [number, body.model_dump(mode="json")])
     if prior:

@@ -1,14 +1,15 @@
-"""EDU-only grouped additions and explicit reservation consumption.
+"""EDU additions grouped by full SKU with per-reference reservation budgets.
 
-The caller allocates references and resolves the original ITEM reservation row.
-This module never chooses between multiple material reservations or renumbers
-historical orders. Original workbook cells move with Excel insertion semantics.
+The caller allocates references and validates the current reservation identity.
+Existing PO budgets are retained; missing budgets use the current order quantity.
+Historical orders keep their identities and cells move with Excel insertion semantics.
 """
 from __future__ import annotations
 
 from collections import defaultdict
 from copy import copy
 from datetime import date, datetime
+from decimal import Decimal
 import re
 import xml.etree.ElementTree as ET
 
@@ -19,7 +20,7 @@ from openpyxl.styles.colors import COLOR_INDEX
 from openpyxl.utils import get_column_letter, coordinate_to_tuple
 from openpyxl.workbook.properties import CalcProperties
 
-from .edu_schedule import normalize_edu_item, full_edu_item, cell_edu_item
+from .edu_schedule import normalize_edu_item, full_edu_item, cell_edu_item, edu_stock_product, normalize_edu_po
 
 
 SHEETS = ('ITEM表', '接单表', '正单评审表')
@@ -41,7 +42,7 @@ def _columns(sheet):
 
 
 def _product(value):
-    return normalize_edu_item(value).upper()
+    return full_edu_item(value).upper()
 
 
 def _rgb(cell):
@@ -81,9 +82,16 @@ def is_reservation_row(sheet, row):
                 all(_green(sheet.cell(row, col)) for col in (ref, product, quantity)))
 
 
+def _shipped_yellow(sheet, row):
+    # EDU marks the shipped section in solid yellow even without a heading.
+    ref, product, quantity, _, _ = _columns(sheet)
+    return all(_rgb(sheet.cell(row, c)).upper() in {'FFFF00', 'FFF200'}
+               for c in (ref, product, quantity))
+
+
 def _boundary(sheet):
     ref, product, _, _, _ = _columns(sheet)
-    markers = []
+    markers = [r for r in {r for (r, _) in sheet._cells if r >= 4} if _shipped_yellow(sheet, r)]
     for (r, c), cell in list(sheet._cells.items()):
         if r < 4 or cell.data_type == 'f' or not isinstance(cell.value, str):
             continue
@@ -97,18 +105,47 @@ def _boundary(sheet):
     return min(markers) if markers else max((r for (r, _), c in sheet._cells.items() if c.value is not None), default=3) + 1
 
 
-def reservation_candidates(workbook, product):
+def reservation_candidates(workbook, product, *, stock_family=False):
     """Return original row coordinates; the caller must choose unambiguously."""
     if 'ITEM表' not in workbook.sheetnames:
         return []
     sheet = workbook['ITEM表']
-    wanted = _product(product)
+    key = edu_stock_product if stock_family else _product
+    wanted = key(product)
     return [dict(row=r, product=_text(sheet.cell(r, 8).value),
-                 product_no=normalize_edu_item(sheet.cell(r, 8).value),
+                 product_no=full_edu_item(cell_edu_item(sheet.cell(r, 8))),
                  reference_no=_text(sheet.cell(r, 5).value),
                  po=_text(sheet.cell(r, 6).value), quantity=sheet.cell(r, 11).value)
             for r in range(4, _boundary(sheet))
-            if _product(sheet.cell(r, 8).value) == wanted and is_reservation_row(sheet, r)]
+            if key(cell_edu_item(sheet.cell(r, 8))) == wanted and is_reservation_row(sheet, r)]
+
+
+def eligible_reservations(workbook, row):
+    po = normalize_edu_po(row.get('po_no')).casefold()
+    return [candidate for candidate in reservation_candidates(workbook, row['product_no'], stock_family=True)
+            if _product(candidate['product_no']) == _product(row['product_no']) or
+            po and normalize_edu_po(candidate['po']).casefold() == po]
+
+
+def reservation_balance(value):
+    """Read literal balances and the simple additive budgets used by EDU."""
+    from app.services.customer_order_unified import _number
+    if isinstance(value, str) and value.startswith('='):
+        expression = re.sub(r'\s+', '', value[1:])
+        if len(expression) > 10000 or not re.fullmatch(r'[+-]?\d+(?:\.\d+)?(?:[+-]\d+(?:\.\d+)?)*', expression):
+            return None
+        return sum((Decimal(term) for term in re.findall(r'[+-]?\d+(?:\.\d+)?', expression)), Decimal(0))
+    return _number(value)
+
+
+def po_reservations(workbook, row):
+    """A positive same-PO budget wins; unknown balances require review."""
+    candidates = eligible_reservations(workbook, row)
+    po = normalize_edu_po(row.get('po_no')).casefold()
+    same_po = [c for c in candidates if po and normalize_edu_po(c['po']).casefold() == po]
+    exact = [c for c in same_po if _product(c['product_no']) == _product(row['product_no'])]
+    matches = exact or same_po
+    return [c for c in matches if reservation_balance(c['quantity']) is None or reservation_balance(c['quantity']) > 0]
 
 
 def _insert(workbook, target, start, amount):
@@ -185,7 +222,7 @@ def _insert(workbook, target, start, amount):
 def _slot(sheet, product):
     _, product_col, _, _, _ = _columns(sheet)
     boundary = _boundary(sheet)
-    matches = [r for r in range(4, boundary) if _product(sheet.cell(r, product_col).value) == product]
+    matches = [r for r in range(4, boundary) if _product(cell_edu_item(sheet.cell(r, product_col))) == product]
     green = [r for r in matches if is_reservation_row(sheet, r)]
     return min(green) if green else max(matches) + 1 if matches else _summary_start(sheet)
 
@@ -211,13 +248,14 @@ def _copy_row(sheet, source, destination):
 def _new_row_style(sheet, number):
     from app.services.customer_order_huaxing_unified import _mark_generated_row
     _mark_generated_row(sheet, number, blue=True)
-    _, product, _, _, _ = _columns(sheet)
-    cell = sheet.cell(number, product)
-    alignment = copy(cell.alignment)
-    alignment.wrapText = True
-    alignment.shrinkToFit = False
-    cell.alignment = alignment
-    cell.number_format = '@'
+    _, product, _, _, contract = _columns(sheet)
+    for column in (product, contract):
+        cell = sheet.cell(number, column)
+        alignment = copy(cell.alignment)
+        alignment.wrapText = True
+        alignment.shrinkToFit = False
+        cell.alignment = alignment
+        cell.number_format = '@'
     sheet.row_dimensions[number].height = max(sheet.row_dimensions[number].height or 0, 32)
 
 
@@ -312,14 +350,16 @@ def _prepare(workbook, rows):
             skipped += 1
             continue
         selected = _text(row.get('edu_reservation_row'))
-        candidates = reservation_candidates(workbook, row['product_no'])
+        candidates = eligible_reservations(workbook, row)
         selected_row = None
         if selected:
             if not selected.isdigit() or int(selected) not in {r['row'] for r in candidates}:
                 _fail('所选 EDU 备料行已失效或不属于当前货号，请重新预览并选择')
             selected_row = int(selected)
-        elif candidates and not row.get('_edu_skip_reservation'):
+        elif candidates and not row.get('_edu_skip_reservation') and not row.get('_edu_auto_reservation'):
             _fail('EDU 货号有备料行，请明确选择扣减行后导出')
+        row['_new_reservation'] = bool(row.get('_edu_auto_reservation') and not selected_row and not row.get('_edu_skip_reservation'))
+        row['_existing_reservation'] = bool(selected_row)
         row['_quantity'] = quantity
         row['_reservation_cell'] = item.cell(selected_row, 11) if selected_row else None
         row['_source_date'] = _order_date(row)
@@ -332,7 +372,7 @@ def _prepare(workbook, rows):
                 for r in range(4, _boundary(sheet)):
                     if (is_reservation_row(sheet, r) and
                             _text(sheet.cell(r, 4).value) == stock_reference and
-                            _product(sheet.cell(r, 7).value) == _product(row['product_no'])):
+                            _product(cell_edu_item(sheet.cell(r, 7))) == _product(cell_edu_item(item.cell(selected_row, 8)))):
                         cell = sheet.cell(r, 10)
                         if cell.data_type == 'f' and 'ITEM表!' in str(cell.value).replace("'", ''):
                             continue  # Already derives the ITEM reservation; never subtract twice.
@@ -345,14 +385,75 @@ def _prepare(workbook, rows):
     return pending, skipped
 
 
+def _po_sources(workbook, reference, product):
+    if 'PO订单' not in workbook.sheetnames:
+        return []
+    sheet = workbook['PO订单']
+    return [r for r in range(2, sheet.max_row + 1)
+            if _text(sheet.cell(r, 2).value).upper() == reference.upper()
+            and _product(cell_edu_item(sheet.cell(r, 3))) == _product(product)]
+
+
+def _new_reservations(workbook, rows):
+    """Materialize only the current reference/full-SKU budget; keep old stock."""
+    from app.services.customer_order_unified import _number, _excel_value
+    groups = defaultdict(list)
+    for row in rows:
+        if row.get('_new_reservation'):
+            groups[(row['reference_no'].upper(), _product(row['product_no']))].append(row)
+    plans = []
+    for (reference, product), group in groups.items():
+        sources = _po_sources(workbook, reference, product)
+        # Ambiguous/unreadable budgets cannot be guessed or silently replaced.
+        if len(sources) > 1:
+            continue
+        quantity = (_number(workbook['PO订单'].cell(sources[0], 5).value) if sources
+                    else sum(row['_quantity'] for row in group))
+        if quantity is None:
+            continue
+        plans.append((reference, product, group, quantity))
+    sheet = workbook['ITEM表']
+    for reference, product, group, quantity in plans:
+        start = _slot(sheet, product)
+        source = _template(sheet, product, start)
+        _insert(workbook, sheet, start, 1)
+        _copy_row(sheet, source.row, start)
+        # Keep formatting, but no formula or business value from an older order.
+        for cell in sheet[start]: cell.value = None
+        for c, value in {1:group[0]['_source_date'], 4:'PO订单', 5:group[0]['reference_no'],
+                         6:group[0]['reference_no'], 8:group[0]['product_no'],
+                         9:group[0].get('product_name_zh') or group[0].get('product_name_en'),
+                         11:_excel_value(quantity), 12:_excel_value(_number(group[0].get('units_per_carton')))}.items():
+            sheet.cell(start, c).value = value
+            if isinstance(value, str): sheet.cell(start, c).data_type = 's'
+        for cell in sheet[start]:
+            cell.fill = PatternFill('solid', fgColor='FFB5E6A2')
+        for col in (11, 12):
+            sheet.cell(start, col).number_format = 'General'
+        sheet.cell(start, 1).number_format = 'yyyy-mm-dd'
+        sheet.cell(start, 8).number_format = '@'
+        sheet.cell(start, 11).comment = Comment('本次备料来源：PO订单 / ' + reference + ' / ' + product, '备料关联')
+        for row in group:
+            row['_reservation_cell'] = sheet.cell(start, 11)
+
+
 def _append_po(workbook, rows):
     from app.services.customer_order_unified import _excel_value
+    rows = [row for row in rows if not row.get('_existing_reservation') and not row.get('_edu_skip_reservation')]
+    if not rows:
+        return
     if 'PO订单' not in workbook.sheetnames:
         sheet = workbook.create_sheet('PO订单')
         for column, label in enumerate(PO_HEADERS, 1):
             sheet.cell(1, column, label)
     else:
         sheet = workbook['PO订单']
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[(row['reference_no'].upper(), _product(row['product_no']))].append(row)
+    rows = [dict(group[0], _quantity=sum(row['_quantity'] for row in group))
+            for (reference, product), group in grouped.items() if not _po_sources(workbook, reference, product)]
+    if not rows: return
     start = max((r for (r, _), c in sheet._cells.items() if c.value is not None), default=1) + 1
     source = max((r for (r, c), cell in sheet._cells.items() if c == 2 and r >= 2 and cell.value), default=0)
     _insert(workbook, sheet, start, len(rows))
@@ -386,15 +487,20 @@ def export_rows(workbook, rows):
     rows, skipped = _prepare(workbook, rows)
     if not rows:
         return {'written': 0, 'skipped_existing': skipped, 'reservation_deductions': []}
+    _new_reservations(workbook, rows)
     grouped = defaultdict(list)
     for row in rows:
-        grouped[_product(row['product_no'])].append(row)
+        stock = row['_reservation_cell']
+        grouped[(stock.row if stock is not None else None, _product(row['product_no']))].append(row)
     # Keep cell objects as coordinate handles: subsequent insertions move them.
     for name in SHEETS:
         sheet = workbook[name]
         allocations = grouped.items() if name == 'ITEM表' else [(None, rows)]
-        for product, group in allocations:
-            start = _slot(sheet, product) if name == 'ITEM表' else _summary_start(sheet)
+        for group_key, group in allocations:
+            product = group_key[1] if group_key else None
+            stock = group[0]['_reservation_cell']
+            start = ((stock.row if stock is not None else _slot(sheet, product))
+                     if name == 'ITEM表' else _summary_start(sheet))
             template_cell = _template(sheet, product, start)
             from app.services.customer_order_dickie_layout import _include_appended_totals
             totals = _summary_totals(sheet) if name != 'ITEM表' else []
@@ -415,6 +521,11 @@ def export_rows(workbook, rows):
         item = workbook['ITEM表']
         unified._write_item_row(item, item_row, row)
         write_extras(item, item_row, row)
+        pack = row.get('_edu_display_pack')
+        if pack:
+            item.cell(item_row, 12).value = pack
+            item.cell(item_row, 12).number_format = '@'
+            item.cell(item_row, 13).value = f'=K{item_row}/{row["units_per_carton"]}'
         for (header_row, col), header in list(item._cells.items()):
             if header_row == 3 and _text(header.value) == '日期码':
                 item.cell(item_row, col).value = row.get('date_code') or None

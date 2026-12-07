@@ -22,14 +22,17 @@ def test_history_skips_purchase_and_completes_material_per_received_line(monkeyp
         body["lines"] = body["lines"][:1]
         rejected = client.post(BASE + "/receipts", json=body)
         assert rejected.status_code == 422 and "纸质" in rejected.text
-        body["lines"][0].update(paper_quality="A33", specification="30*20*15", unit_price=0)
+        body["lines"][0].update(paper_quality="A33", specification="30*20*15", unit_price=-1)
         rejected = client.post(BASE + "/receipts", json=body)
-        assert rejected.status_code == 422 and "单价" in rejected.text
+        assert rejected.status_code == 422 and "unit_price" in rejected.text
         assert _orders(client)[0]["lines"][0]["paper_quality"] == ""
-        body["lines"][0]["unit_price"] = 2
+        body["lines"][0]["unit_price"] = 0
         result = client.post(BASE + "/receipts", json=body)
         assert result.status_code == 201, result.text
         assert result.json()["status"] == "POSTED"
+        received_line = result.json()["lines"][0]
+        assert received_line["zero_price_kind"] == "PENDING"
+        assert received_line["pending_cost_movement_id"]
         updated = _orders(client)[0]
         assert updated["status"] == "PARTIALLY_RECEIVED"
         assert updated["lines"][0]["paper_quality"] == "A33"

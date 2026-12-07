@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ReceiptCounts(BaseModel):
@@ -25,11 +25,12 @@ class ReceiptPriceInput(BaseModel):
     unit_price: str = Field(default='', max_length=32)
     price_unit: str = Field(default='', max_length=32)
     currency: Literal['', 'CNY', 'HKD', 'USD', 'EUR'] = ''
+    customer_name: str | None = Field(default=None, max_length=255)
 
-    @field_validator('unit_price', 'price_unit')
+    @field_validator('unit_price', 'price_unit', 'customer_name')
     @classmethod
     def strip_price_fields(cls, value):
-        return value.strip()
+        return value.strip() if value is not None else None
 
 
 class ReceiptInput(ReceiptPriceInput):
@@ -70,6 +71,35 @@ class ReverseReceiptRequest(BaseModel):
     business_date: date
     reason: str = Field(min_length=1, max_length=1000)
     confirmed: bool = False
+
+
+class ReceiptBatchMetadata(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    batch_id: str = Field(min_length=1, max_length=64)
+    dye_lot: str = Field(max_length=128)
+    roll_no: str = Field(max_length=128)
+
+
+class ReceiptMetadataRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    factory_id: Literal['huakang-c']
+    request_id: UUID
+    expected_revision: int = Field(ge=0)
+    receipt_id: str | None = Field(default=None, min_length=1, max_length=64)
+    batch_id: str | None = Field(default=None, min_length=1, max_length=64)
+    delivery_reference: str | None = Field(default=None, max_length=128)
+    note: str | None = Field(default=None, max_length=2000)
+    customer_name: str | None = Field(default=None, max_length=255, exclude_if=lambda value: value is None)
+    batches: list[ReceiptBatchMetadata] = Field(default_factory=list, max_length=500)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode='after')
+    def validate_scope(self):
+        if bool(self.receipt_id) == bool(self.batch_id):
+            raise ValueError('请选择一笔入库单或一个批次')
+        if self.batch_id and (self.delivery_reference is not None or self.note is not None or len(self.batches) > 1):
+            raise ValueError('批次快捷更正只允许填写本批次的客户名称、缸号和卷号')
+        return self
 
 
 class ReceiveSourceItem(ReceiptPriceInput):

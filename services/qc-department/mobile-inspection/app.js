@@ -53,6 +53,11 @@ let liveRefreshInFlight = false;
 let localUpdate = 0;
 let photoFeedbackMarkup = '';
 const writeState = new Map();
+const syncLayerBack = bindLayerBack(
+  () => page === 'entry' && entryFrom === 'pending' ? 2 : Number(page !== 'tasks'),
+  () => page === 'entry' ? backFromEntry() : $('pending-back').click(),
+  dialog => dialog === sheet && Inspector.mode === 'edit' ? Inspector.finish() : cancelLayerDialog(dialog)
+);
 
 function state(row) {
   if (!writeState.has(row.id)) {
@@ -64,8 +69,11 @@ function state(row) {
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(remote.cacheKey, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore('tasks', { keyPath: 'id' });
+    const req = indexedDB.open(remote.cacheKey);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore('tasks',{keyPath:'id'});
+      if(remote.context.mode==='inspector')req.result.createObjectStore('inspector_queue',{keyPath:'id'});
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
     req.onblocked = () => reject(new Error('无法打开本机存储'));
@@ -122,6 +130,7 @@ async function persistDraft(row) {
 }
 
 function syncStatus(row) {
+  if(remote.context?.mode==='inspector')return Inspector.status(row);
   const edit = state(row);
   if (edit.localError) return {kind:'error', text:'手机保存失败'};
   if (edit.error || row._syncError) return {kind:'error', text:'同步失败'};
@@ -321,7 +330,10 @@ function renderList({ updateOptions = false } = {}) {
   $('list-filter').setAttribute('aria-label', '筛选：' + $('day').selectedOptions[0].textContent + '，' + $('customer').selectedOptions[0].textContent);
   updateListMarkup('task-list', [...groups].map(([day, group]) =>
     '<div class="section-label"><span>' + (day && multipleYears ? day : dateLabel(day)) + '</span>' + (!wideScreen?.matches ? '<span class="date-count">（' + group.length + '条）</span>' : '') + '</div>' +
-    '<div class="rows">' + group.map(row => wideScreen?.matches ? renderTask(row) : renderMobileTask(row)).join('') + '</div>').join('') ||
+    '<div class="rows">' + group.map(row => {
+      const card=wideScreen?.matches ? renderTask(row) : renderMobileTask(row);
+      return remote.context?.mode==='inspector' ? Inspector.card(row,card) : card;
+    }).join('') + '</div>').join('') ||
     '<p class="empty">' + (available.length ? '没有符合条件的验货任务。' : '没有待处理的验货任务。') + '</p>');
   const returned = visible.filter(row => row.returned);
   $('return-notice').innerHTML = returned.length && !seenReturned ?
@@ -331,6 +343,7 @@ function renderList({ updateOptions = false } = {}) {
   const pending = available.filter(r => syncStatus(r).kind !== 'ok');
   $('sync-summary').hidden = !pending.length;
   $('sync-summary').textContent = pending.length ? pending.length + ' 条未同步到系统 · 点击重试' : '';
+  if(remote.context?.mode==='inspector')Inspector.summary();
 }
 
 function renderPending() {
@@ -342,6 +355,7 @@ function renderPending() {
 function showPage(name) {
   page = name;
   renderLayout();
+  syncLayerBack();
 }
 
 const nativeEntry = () => iOS && !wideScreen?.matches && page === 'entry';
@@ -407,7 +421,7 @@ function renderPhotos(row) {
   $('photo-list').innerHTML = row.photos.map(photo =>
     '<div class="photo-row"><button class="photo-open" type="button" data-photo="' + photo.id + '">' +
       '<span class="thumb"><img src="' + escapeHtml(photoUrl(photo)) + '" alt=""></span>' +
-      '<span class="photo-text">' + escapeHtml(photo.name) + '<small>'+(row.submittedAt?'查看照片':'查看 · 可标注')+'</small></span></button>' +
+      '<span class="photo-text">' + escapeHtml(photo.name) + '<small>'+(photo.annotationLocked?'标注已定稿':row.submittedAt?'查看照片':'查看 · 可标注')+'</small></span></button>' +
       (row.submittedAt ? '' : '<button class="icon-button" type="button" data-remove-photo="' + photo.id +
         '" aria-label="移除 ' + escapeHtml(photo.name) + '">' + icon('close') + '</button>') + '</div>').join('');
   for (const img of $('photo-list').querySelectorAll('img')) {
@@ -644,7 +658,8 @@ async function backFromEntry() {
     if (wideScreen?.matches) desktopReceipt = row.po + ' · 已保存到手机';
     current = null;
     releasePhotoUrls();
-    showPage('tasks');
+    if (entryFrom === 'pending') renderPending();
+    showPage(entryFrom);
     renderList();
     taskScroll.scrollTop = listPosition;
     if (!row.submittedAt) void save(row);
@@ -798,11 +813,14 @@ function showMobileFilters() {
   content.querySelector('[data-filter-page]').focus({preventScroll:true});
 }
 
-function showPhoto(photo) {
-  const row=current,shapes=window.QcPhotoShapes;
-  const editable=!row.submittedAt&&shapes;
+let releaseMarkup;
+function showPhoto(photo, captureRow) {
+  releaseMarkup?.();
+  const row=captureRow||current,shapes=window.QcPhotoShapes;
+  const editable=!photo.annotationLocked&&!row.submittedAt&&(!captureRow||photo.draft)&&shapes;
   let marks=photo.annotations||[],tool='browse',drawing=null,loaded=false;
-  const redoStack=[];
+  const history=shapes?.history();
+  history?.reset(marks);
   showSheet(photo.name,(editable?`<div class="photo-markup-tools" role="group" aria-label="照片标记">${shapes.toolButtons}</div>`:'')+
     '<p class="photo-markup-status" role="status" hidden></p><div class="photo-markup-stage"><div class="photo-markup-image"><img class="photo-preview" alt="验货照片"><svg aria-hidden="true"></svg></div></div>');
   sheet.classList.add('photo-markup-sheet');
@@ -813,7 +831,9 @@ function showPhoto(photo) {
   const tools=content.querySelectorAll('[data-mark-tool]');
   const status=content.querySelector('[role=status]');
   const message=text=>{status.textContent=text;status.hidden=!text;};
-  const paint=()=>shapes?.paint(layer,image.naturalWidth,image.naturalHeight,drawing?[...marks,drawing.mark]:marks);
+  let text;
+  const paint=()=>shapes?.paint(layer,image.naturalWidth,image.naturalHeight,drawing?[...marks,drawing.mark]:marks,text?.paint);
+  const redraw=()=>{controls();paint();};
   function fitPhoto(){
     if(!loaded||!stage.clientWidth||!stage.clientHeight)return;
     const scale=Math.min(1,Math.max(1,stage.clientWidth-32)/image.naturalWidth,Math.max(1,stage.clientHeight-32)/image.naturalHeight);
@@ -822,7 +842,8 @@ function showPhoto(photo) {
   }
   const observer=window.ResizeObserver?new ResizeObserver(fitPhoto):null;
   observer?.observe(stage);
-  sheet.addEventListener('close',()=>observer?.disconnect(),{once:true});
+  let guide;
+  releaseMarkup=()=>{observer?.disconnect();guide?.destroy();};
   function controls(){
     if(!editable)return;
     frame.classList.toggle('is-marking',tool!=='browse'&&loaded);
@@ -830,29 +851,41 @@ function showPhoto(photo) {
       button.disabled=!loaded;
       button.setAttribute('aria-pressed',String(button.dataset.markTool===tool));
     }
-    undo.disabled=!loaded||!marks.length;
-    redo.disabled=!loaded||!redoStack.length;
+    text?.controls(loaded,tool==='browse');
+    undo.disabled=!loaded||!history.canUndo;
+    redo.disabled=!loaded||!history.canRedo;
   }
   image.onload=()=>{
     loaded=true;layer.setAttribute('viewBox',`0 0 ${image.naturalWidth} ${image.naturalHeight}`);
-    fitPhoto();paint();controls();
+    fitPhoto();redraw();
   };
   image.onerror=()=>{loaded=false;frame.hidden=true;message('无法加载照片，请联网后重试。');controls();};
   image.draggable=false;
   image.src=photoUrl(photo);
   controls();
+  if(!captureRow&&row.photos.length>1){
+    bindPhotoSwipe(stage,step=>{
+      const index=row.photos.findIndex(p=>p.id===photo.id);
+      if(index>=0)showPhoto(row.photos[(index+step+row.photos.length)%row.photos.length]);
+    },()=>tool==='browse'&&!text?.active&&!drawing);
+  }
   if(!editable)return;
   const actor=remote.context?.actor?.id;
-  let guide;
   function selectTool(next){
     tool=next;
     if(next!=='browse')guide?.fade();
-    controls();
+    redraw();
   }
-  guide=window.QcGlassGuide?.photo(content.querySelector('.photo-markup-tools'),{actor,mobile:true});
-  sheet.addEventListener('close',()=>guide?.destroy(),{once:true});
+  // The inspector capture editor has a result dock directly below the toolbar.
+  // Keep the markup tools, but don't mount the tutorial over those buttons.
+  if(!captureRow)guide=window.QcGlassGuide?.photo(content.querySelector('.photo-markup-tools'),{actor,mobile:true});
   for(const button of tools)button.onclick=()=>selectTool(button.dataset.markTool);
+  text=shapes.textEditor({parent:sheet,surface:frame,binHost:stage,image,layer,mobile:true,
+    button:content.querySelector('[data-mark-text]'),read:()=>marks,target:()=>photo.id,syncOption:Boolean(captureRow),
+    edit:next=>alter('edit',next),selectBrowse:()=>selectTool('browse'),redraw,message});
+  controls();
   function commitMarks(next){
+    if(captureRow){photo.annotations=marks=next;return true;}
     const target=remote.findPhoto(row,photo.id);
     if(!target||row.submittedAt){message('照片已移除或任务已提交，请核对当前记录。');return false;}
     if(!shapes.equal(target.annotations,marks)){
@@ -867,22 +900,22 @@ function showPhoto(photo) {
     });
     return true;
   }
-  undo.onclick=()=>{
-    if(drawing||!marks.length)return;
-    const last=marks.at(-1);
-    if(commitMarks(marks.slice(0,-1)))redoStack.push(last);
-    paint();controls();
-  };
-  redo.onclick=()=>{
-    if(drawing||!redoStack.length)return;
-    if(commitMarks([...marks,redoStack.at(-1)]))redoStack.pop();
-    paint();controls();
-  };
+  function alter(action,next){
+    if(drawing||text.active)return false;
+    let ok=false;
+    if(action==='edit')ok=history.edit(marks,next,commitMarks);
+    else{ok=history[action](marks,commitMarks);if(ok)text.reset();}
+    redraw();
+    return ok;
+  }
+  undo.onclick=()=>alter('undo');
+  redo.onclick=()=>alter('redo');
   const fraction=value=>Math.round(Math.max(0,Math.min(1,value))*1e6)/1e6;
   const point=(event,bounds)=>[
     fraction((event.clientX-bounds.left)/bounds.width),fraction((event.clientY-bounds.top)/bounds.height),
   ];
   frame.addEventListener('pointerdown',event=>{
+    if(text.start(event))return;
     if(!loaded||tool==='browse'||event.button!==0||drawing)return;
     if(marks.length>=40){message('每张照片最多 40 笔标记');return;}
     const bounds=image.getBoundingClientRect();
@@ -892,23 +925,30 @@ function showPhoto(photo) {
     drawing={id:event.pointerId,bounds,mark:{type:tool,x1:x,y1:y,x2:x,y2:y}};
     frame.setPointerCapture?.(event.pointerId);
   });
+  stage.addEventListener('pointerdown',event=>{
+    if(text.active&&!frame.contains(event.target))text.start(event);
+  });
   function move(event){
+    if(text.update(event))return;
     if(!drawing||drawing.id!==event.pointerId)return;
     const [x,y]=point(event,drawing.bounds);
     Object.assign(drawing.mark,{x2:x,y2:y});paint();
   }
   frame.addEventListener('pointermove',move);
   for(const name of ['pointerup','pointercancel','lostpointercapture'])frame.addEventListener(name,event=>{
+    if(text.finish(event,name==='pointerup'))return;
     if(!drawing||drawing.id!==event.pointerId)return;
     if(name==='pointerup'){
       move(event);
       const {mark,bounds}=drawing;
       const dx=(mark.x2-mark.x1)*bounds.width,dy=(mark.y2-mark.y1)*bounds.height;
       if(mark.type==='circle'?Math.abs(dx)>=4&&Math.abs(dy)>=4:Math.hypot(dx,dy)>=4){
-        if(commitMarks([...marks,mark])){
-          redoStack.length=0;
+        drawing=null;
+        history.edit(marks,[...marks,mark],next=>{
+          if(!commitMarks(next))return false;
           window.QcGlassGuide?.completePhoto(actor);
-        }
+          return true;
+        });
       }
     }
     drawing=null;paint();controls();
@@ -990,12 +1030,20 @@ $('pending-back').onclick = () => {
   taskScroll.scrollTop = listPosition;
 };
 $('info').onclick = showInfo;
-$('sheet-close').onclick = closeSheet;
-sheet.addEventListener('click',event=>{
-  if(photoIsOpen()&&
-      (event.target===sheet||event.target=== $('sheet-content')||event.target.matches('.photo-markup-stage')))closeSheet();
+function exitPhotoSheet(){
+  if(Inspector.mode==='edit')Inspector.finish();
+  else if(Inspector.mode==='view')Inspector.closeView();
+  else closeSheet();
+}
+$('sheet-close').onclick=exitPhotoSheet;
+sheet.addEventListener('cancel',e=>{
+  if(e.target===sheet&&Inspector.mode){e.preventDefault();exitPhotoSheet();}
 });
-sheet.addEventListener('close', () => {paintViewport(readViewport());dialogTrigger?.focus({ preventScroll: true });});
+sheet.addEventListener('click',event=>{
+  if(Inspector.mode==='edit'||!photoIsOpen())return;
+  if(event.target===sheet||event.target=== $('sheet-content')||event.target.matches('.photo-markup-stage,.gallery-slide,.inspector-top-bar,.viewer-footer'))exitPhotoSheet();
+});
+sheet.addEventListener('close', () => {releaseMarkup?.();releaseMarkup=null;paintViewport(readViewport());dialogTrigger?.focus({ preventScroll: true });});
 $('search').addEventListener('input', () => renderList());
 $('clear-search').onclick = () => {
   $('search').value = '';
@@ -1084,7 +1132,8 @@ app.addEventListener('click', event => {
   const { task, result, focus, openField, photo, removePhoto, return: returnId, action } = button.dataset;
   if ((task || returnId) && !busy) {
     const row = rows.find(item => item.id === (task || returnId));
-    if (row) void openTask(row);
+    if (row && remote.context.mode==='inspector') Inspector.start(row,Boolean(row.submittedAt));
+    else if (row) void openTask(row);
   }
   if (result && current && !current.submittedAt && !busy) {
     current.result = result;
@@ -1172,7 +1221,7 @@ window.addEventListener('resize', scheduleViewportUpdate);
 window.visualViewport?.addEventListener('resize', scheduleViewportUpdate);
 window.visualViewport?.addEventListener('scroll', scheduleViewportUpdate);
 window.addEventListener('beforeunload', event => {
-  if ([...writeState.values()].some(s=>s.localError || s.localSaved < s.version)) { event.preventDefault(); event.returnValue=''; }
+  if (Inspector.hasDraft || [...writeState.values()].some(s=>s.localError || s.localSaved < s.version)) { event.preventDefault(); event.returnValue=''; }
 });
 
 remote.onAck = async (sent, saved, photoMap) => {
@@ -1272,6 +1321,7 @@ app.addEventListener('click', async event => {
 });
 
 async function retryPending() {
+  if(remote.context?.mode==='inspector')return Inspector.sync();
   for (const row of rows) {
     if (row.submittedAt || remote.conflicts.has(row.id)) continue;
     if (state(row).localError && !await persistDraft(row)) continue;
@@ -1292,6 +1342,7 @@ async function start() {
       state(row).localSaved = state(row).version;
     }
     await localWriteRows(rows);
+    if(remote.context.mode==='inspector')await Inspector.init();
     document.querySelector('.sandbox-note').textContent='手机保存，联网同步；提交审核请到电脑验货台';
     document.querySelector('.web-test').textContent='当前账号 · '+remote.context.actor.name;
     $('snapshot-notice').textContent = remote.offline ? '暂未连接系统，显示手机记录。可继续填写并保存，联网后自动同步。' : '';
@@ -1301,6 +1352,9 @@ async function start() {
     window.addEventListener('online',()=>{ $('snapshot-notice').textContent='网络已恢复，正在核对同步状态…';void retryPending();void refreshLive(); });
     window.addEventListener('offline',()=>{ $('snapshot-notice').textContent='已离线，填写仍可保存到手机；联网后自动同步。';renderList();if(current)refreshEntryStatus(current); });
     window.addEventListener('focus',()=>{void retryPending();void refreshLive();});
+    window.addEventListener('pageshow',event=>{
+      if(event.persisted){renderList({updateOptions:true});void retryPending();void refreshLive();}
+    });
   } catch (error) {
     $('task-list').textContent='无法打开移动验货：'+error.message+'。已有手机记录不会被删除。';
     $('snapshot-notice').textContent='首次使用需从电脑扫码并联网；本机存储不可用时不能安全填写。';

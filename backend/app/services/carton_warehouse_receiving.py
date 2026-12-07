@@ -1,12 +1,13 @@
 """One warehouse note, typed sources, one atomic physical receipt command."""
+import json
 from decimal import Decimal
 from fastapi import HTTPException
 from sqlalchemy import select
 from app.models.carton_procurement import CartonAuditEvent, CartonOrderLine, CartonOrder, CartonPurchaseOrderIssue, CartonReceipt
 from app.models.carton_supplier_portal import SupplierShipment, SupplierShipmentLine
-from app.models.carton_special_requests import UnifiedDelivery, SpecialShipment, SpecialShipmentLine
-from app.schemas import carton_special_requests as ss, carton_supplier_portal as ps
-from app.services import carton_special_requests as special, carton_special_manual_receiving as manual
+from app.models.carton_special_requests import UnifiedDelivery, SpecialShipment
+from app.schemas import carton_supplier_portal as ps
+from app.services import carton_special_requests as special
 from app.services import carton_supplier_portal as portal
 from app.services.carton_source_links import MANUAL_PAPERS_ADDED, delivery_children
 from app.services.carton_unified_deliveries import child_key, authorize, descriptors, project
@@ -60,7 +61,7 @@ def link_legacy_receipt(db, user, payload, receipt, digest, papers):
             snapshot_json=special.pack(dict(order_no=order.order_no, contract_no=paper.contract_no,
                 customer_po=special.core._purchase_order_snapshot(issue).get('customer_po', order.customer_po),
                 customer_name=paper.customer_name, item_no=paper.item_no, child_no=f'{order.order_no}/{line.line_no:02d}',
-                source_origin='WAREHOUSE_MANUAL', supplier_price_confirmed=False, warehouse_unit_price=str(paper.unit_price),
+                business_kind='MISC' if order.order_kind == 'WORKSHOP_MISC' else order.order_kind, source_origin='WAREHOUSE_MANUAL', supplier_price_confirmed=False, warehouse_unit_price=str(paper.unit_price),
                 dimension_unit=next(row.get('dimension_unit', '') for row in special.core._purchase_order_snapshot(issue)['lines'] if row.get('id') == line.id),
                 **{key: str(getattr(paper, key)) for key in ('packaging_type', 'paper_quality', 'specification', 'unit', 'unit_price', 'currency')})))
         db.add(source)
@@ -102,27 +103,29 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
         digest, saved = special.replay(db, user, payload, 'WAREHOUSE_BATCH_RECEIVE')
         if saved:
             return saved
+        if specials:
+            raise HTTPException(409, '旧样板或杂单仅供追溯，请从主台账选择纸品')
         from app.services.carton_supplier_evidence_guard import ensure_evidence_open
         ensure_evidence_open(db, payload.factory_id, vendor, payload.delivery_date)
         from app.services.carton_supplier_manual_evidence import DOCUMENT_EVENT
         group = note_record(db, UnifiedDelivery, payload, vendor)
-        formal, previous_specials, old_receipt_ids = None, [], set()
+        formal, old_receipt_ids = None, set()
         legacy = None
-        if group:
-            if delivery_children(db, group).get('source_origin') != 'WAREHOUSE_MANUAL' or db.scalar(select(CartonAuditEvent.id).where(
-                    CartonAuditEvent.factory_id == payload.factory_id, CartonAuditEvent.entity_id == group.id,
-                    CartonAuditEvent.event_type == DOCUMENT_EVENT)):
-                raise HTTPException(409, '此送货单已有供应商原单，请在供应商送货记录核实并沿原单验收')
-            if group.delivery_date != payload.delivery_date.isoformat():
-                raise HTTPException(409, '此送货单号已登记，送货日期与原单不同，请先核对纸面送货单')
-            formal, previous_specials, _, _, _ = descriptors(db, user, payload.factory_id, group.id)
-            original = project(db, user, payload.factory_id, group.id)
-            if original['status'] != 'RECEIVED' or original['requires_correction']:
-                raise HTTPException(409, '此送货单仍有待收或待更正的纸品，请先处理原单')
-            old_receipt_ids = {value.get('id') or value.get('receipt_id') for value in original['receipts']}
+        if group or note_record(db, SpecialShipment, payload, vendor):
+            raise HTTPException(409, '已有历史原单仅供追溯，请核对原送货单')
+        formal = note_record(db, SupplierShipment, payload, vendor)
+        if formal:
+            previous, unmatched = portal._shipment_sources(db, formal)
+            delivery_id = 'FORMAL:' + formal.id
+            if (not previous or unmatched or any(json.loads(p.snapshot_json).get('source_origin') != 'WAREHOUSE_MANUAL' for p in previous)
+                    or db.scalar(select(CartonAuditEvent.id).where(CartonAuditEvent.factory_id == payload.factory_id,
+                        CartonAuditEvent.entity_id == delivery_id, CartonAuditEvent.event_type == DOCUMENT_EVENT))):
+                raise HTTPException(409, '供应商送货单号已登记，请沿原送货单验收')
+            if formal.delivery_date != payload.delivery_date.isoformat():
+                raise HTTPException(409, '此送货单号已登记，送货日期与原单不同')
+            old_receipt_ids.update(batch.get('receipt_id') or batch.get('id') for batch in project(db, user,
+                payload.factory_id, delivery_id)['receipts'])
         else:
-            if note_record(db, SupplierShipment, payload, vendor) or note_record(db, SpecialShipment, payload, vendor):
-                raise HTTPException(409, '此送货单已登记，请在供应商送货记录核实并沿原单验收')
             legacy = note_record(db, CartonReceipt, payload, vendor)
             if legacy and legacy.delivery_date != payload.delivery_date.isoformat():
                 raise HTTPException(409, '此送货单号已登记，送货日期与原单不同，请先核对纸面送货单')
@@ -130,20 +133,17 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
         legacy_papers = special.core._receipt_lines(db, legacy.id) if legacy else []
         previous_formal, _ = portal._shipment_sources(db, formal) if formal else ([], [])
         recorded_formal = {paper.order_line_id for paper in [*previous_formal, *legacy_papers]}
-        recorded_special = set(db.scalars(select(SpecialShipmentLine.request_line_id).where(
-            SpecialShipmentLine.shipment_id.in_([shipment.id for shipment in previous_specials])))) if previous_specials else set()
-        if (recorded_formal.intersection(line.id for _, line, _ in regular) or
-                recorded_special.intersection(line.line_id for item, _ in specials for line in item.lines)):
+        if recorded_formal.intersection(line.id for _, line, _ in regular):
             raise HTTPException(409, '所选纸品已在此送货单登记。请只勾选尚未登记的纸品；数量或仓位录错请在收料历史处理原记录')
         formal_sources, replacement_links = [], {}
         for item, line, order in regular:
             if payload.order_revisions.get(order.order_no) != order.revision:
-                raise HTTPException(409, '所选正单已变化，请刷新后核实')
+                raise HTTPException(409, '所选订单已变化，请刷新后核实')
             if order.status not in {'PENDING_SUPPLIER', 'PARTIALLY_RECEIVED'}:
-                raise HTTPException(409, '正单须已确认锁定且仍有待收数量')
+                raise HTTPException(409, '订单须已确认锁定且仍有待收数量')
             issue = portal.latest_issue(db, order)
             if not issue:
-                raise HTTPException(409, '正单缺少原采购版本，请先核实采购单')
+                raise HTTPException(409, '订单缺少原采购版本，请先核实采购单')
             from app.services.carton_replenishment_receipts import select_link
             effective = item.received_quantity - item.damaged_quantity - item.rejected_quantity - item.unusable_quantity
             link = select_link(db, payload.factory_id, line, effective, item.replenishment_issue_id)
@@ -165,32 +165,16 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
             if item.delivered_quantity > line.required_quantity - portal.fulfilled_by_line(db, [line.id]).get(line.id, 0) - portal._pending_received_by_line(db, [line.id]).get(line.id, 0):
                 raise HTTPException(409, '本次送货数量超过当前待收需求')
             formal_sources.append((item, line, order, issue))
-        for item, row in specials:
-            if item.expected_revision != row.revision or not special.flags(db, user, row, False)['can_manual_receive']:
-                raise HTTPException(409, '样板或杂单已变化，请核对锁单状态和版本')
-            shipment_ids, delivery_ids = manual.pending_deliveries(db, row, {line.line_id for line in item.lines})
-            if shipment_ids:
-                raise HTTPException(409, dict(code='EXISTING_DELIVERY_PENDING',
-                    message='所选样板或杂单纸品已有待收或冲销待更正送货，请沿原单验收',
-                    shipment_ids=shipment_ids, delivery_ids=delivery_ids))
-            papers = {line.id: line for line in special.lines(db, row)}
-            totals = special.state_counts(db, row)[3]
-            if len({line.line_id for line in item.lines}) != len(item.lines):
-                raise HTTPException(422, '本次收料纸品不能重复')
-            for line in item.lines:
-                if line.line_id not in papers or line.received_quantity > papers[line.line_id].quantity - totals.get(line.line_id, Decimal(0)):
-                    raise HTTPException(409, '样板或杂单纸品来源或剩余数量已变化')
         if legacy:
             formal = link_legacy_receipt(db, user, payload, legacy, digest, legacy_papers)
             previous_formal, _ = portal._shipment_sources(db, formal)
             old_receipt_ids.add(legacy.id)
-        new_formal = None
         formal_acceptance = []
         if formal_sources:
             if len(previous_formal) + len(formal_sources) > 200:
-                raise HTTPException(422, '同一送货单的正单纸品不能超过 200 行，请核对原送货明细')
+                raise HTTPException(422, '同一送货单的订单纸品不能超过 200 行，请核对原送货明细')
             if formal is None:
-                formal = new_formal = formal_shipment(db, user, payload, vendor, digest)
+                formal = formal_shipment(db, user, payload, vendor, digest)
             formal.status = 'SENT'
             formal_acceptance.extend(ps.ReceiveLine(shipment_line_id=paper.id, received_quantity=0, unit_price=0)
                 for paper in previous_formal)
@@ -199,8 +183,8 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
                 source = SupplierShipmentLine(id=f'{formal.id}-{index:03d}', factory_id=payload.factory_id,
                     shipment_id=formal.id, order_line_id=line.id, issue_id=issue.id, quantity=item.delivered_quantity,
                     snapshot_json=special.pack(dict(order_no=order.order_no, contract_no=order.contract_no,
-                        customer_po=order.customer_po, customer_name=order.customer_name, item_no=order.item_no,
-                        child_no=f'{order.order_no}/{line.line_no:02d}', source_origin='WAREHOUSE_MANUAL',
+                        customer_po=order.customer_po, customer_name=order.customer_name, item_no=special.core.paper_item_no(order, line),
+                        child_no=f'{order.order_no}/{line.line_no:02d}', business_kind='MISC' if order.order_kind == 'WORKSHOP_MISC' else order.order_kind, source_origin='WAREHOUSE_MANUAL',
                         supplier_price_confirmed=False, warehouse_unit_price=str(item.unit_price) if item.unit_price is not None else None,
                         **(dict(replenishment_issue_id=issue.id, replenishment_document_no=issue.document_no,
                             responsibility=replacement['responsibility']) if replacement else {}),
@@ -214,29 +198,7 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
                     difference_reason=item.feedback_note or '仓库按实际到货核实数量', paper_quality=item.paper_quality,
                     specification=item.specification, replenishment_issue_id=issue.id if replacement else None,
                     location_allocations=item.location_allocations))
-        children = []
-        new_special_ids = []
-        special_by_request = {shipment.request_id: shipment for shipment in previous_specials}
-        for item, row in specials:
-            command = ss.ManualReceive(factory_id=payload.factory_id, request_id=child_key(payload.request_id, row.id),
-                expected_revision=row.revision, delivery_note_no=payload.delivery_note_no,
-                delivery_date=payload.delivery_date, acceptance_date=payload.acceptance_date, lines=item.lines)
-            existing = special_by_request.get(row.id)
-            if existing and existing.version_id != row.current_version_id:
-                raise HTTPException(409, '该样板或杂单的采购版本已变化，请核对原送货单及本次到货来源')
-            shipment, acceptance = manual.build_shipment(db, user, row, command, shipment=existing)
-            if existing is None:
-                new_special_ids.append(shipment.id)
-            children.append((row.id, row.revision, shipment.id, acceptance))
-        if group is None:
-            group = UnifiedDelivery(id=special.uid('CUD-'), factory_id=payload.factory_id, supplier_id=vendor,
-                delivery_note_no=payload.delivery_note_no, delivery_date=payload.delivery_date.isoformat(),
-                children_json=special.pack(dict(formal_id=formal.id if formal else '', special_ids=new_special_ids, source_origin='WAREHOUSE_MANUAL')),
-                request_key=payload.request_id, fingerprint=digest, created_by=user.id, created_at=special.core.now_text())
-            db.add(group)
-        elif new_formal or new_special_ids:
-            special.core._audit(db, user, payload.factory_id, MANUAL_PAPERS_ADDED, 'carton_unified_delivery', group.id,
-                dict(formal_id=new_formal.id if new_formal else '', special_ids=new_special_ids))
+        delivery_id = 'FORMAL:' + formal.id
         db.flush()
         if formal_acceptance:
             portal.receive_shipment(db, user, formal.id, ps.ShipmentReceive(factory_id=payload.factory_id,
@@ -244,16 +206,11 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
                 acceptance_date=payload.acceptance_date, remaining_action='WAIT', new_delivery_confirmation=True,
                 split_confirmation=payload.split_confirmation, lines=formal_acceptance), commit=False)
             db.flush()
-        for identifier, revision, shipment_id, acceptance in children:
-            special.receive(db, user, identifier, shipment_id, ss.Receive(factory_id=payload.factory_id,
-                request_id=child_key(payload.request_id, shipment_id), expected_revision=revision,
-                acceptance_date=payload.acceptance_date, lines=acceptance), commit=False)
-            db.flush()
-        projected = project(db, user, payload.factory_id, group.id)
+        projected = project(db, user, payload.factory_id, delivery_id)
         ids = list(dict.fromkeys(value.get('id') or value.get('receipt_id') for value in projected['receipts']))
-        result = dict(delivery_id=group.id, receipts=[special.core.receipt_out(db, db.get(CartonReceipt, identifier)).model_dump(mode='json')
+        result = dict(delivery_id=delivery_id, receipts=[special.core.receipt_out(db, db.get(CartonReceipt, identifier)).model_dump(mode='json')
             for identifier in ids if identifier and identifier not in old_receipt_ids])
-        event = special.core._audit(db, user, payload.factory_id, 'WAREHOUSE_BATCH_RECEIVED', 'carton_unified_delivery', group.id,
+        event = special.core._audit(db, user, payload.factory_id, 'WAREHOUSE_BATCH_RECEIVED', 'carton_unified_delivery', delivery_id,
             dict(fingerprint=digest, response=result))
         event.id = special.replay_id(user, payload)
         if commit:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import math
 import re
 from collections import Counter, defaultdict
@@ -302,12 +303,12 @@ def _document_header(text: str, filename: str, is_qf: bool) -> dict[str, str]:
         po_no = _compact_document_code(r"\b((?:M|Z)\s*P\s*O(?:\s*\d){6,})", text)
     # 文件名常写成 “QF16098161 - 247 - 客户名”，其中 247 是跟单/地区标记，
     # 不是 QF 号后缀；只有正文 OQF No 明确带出的 “-01” 等后缀才保留。
-    oqf_no = _compact_document_code(r"\b(Q\s*F(?:\s*\d){6,})", filename)
-    if not oqf_no:
-        oqf_no = _compact_document_code(
-            r"O\s*Q\s*F\s*(?:No\.?|NO\.?)?\s*[:：]?\s*(Q\s*F(?:\s*\d){6,}(?:\s*-\s*\d+)?)",
-            text,
-        )
+    filename_qf = _compact_document_code(r"\b(Q\s*F(?:\s*\d){6,})", filename)
+    source_qfs = {re.sub(r"[^A-Z0-9-]", "", value.upper()) for value in re.findall(
+        r"O\s*Q\s*F\s*(?:No\.?)?\s*[:：]?\s*(Q\s*F(?:\s*\d){6,}(?:\s*-\s*\d+)?)", text, re.I)}
+    if is_qf and len(source_qfs) > 1:
+        raise ValueError('同一文件正文包含不同 OQF 单号，请分开核对原单')
+    oqf_no = (next(iter(source_qfs), '') or filename_qf) if len(source_qfs) <= 1 else ''
     customer = _match(r"Customer\s+Name\s*:\s*(.+?)(?:\s+Order\s+Date\s*:|\n)", text)
     customer = re.sub(r"^C\d+\s*", "", customer, flags=re.I).strip()
     customer = _filename_customer(filename) or customer
@@ -320,6 +321,7 @@ def _document_header(text: str, filename: str, is_qf: bool) -> dict[str, str]:
         "oqf_no": oqf_no,
         "customer": customer,
         "order_date": order_date,
+        "_legacy_oqf_no": filename_qf or oqf_no,
     }
 
 
@@ -339,22 +341,66 @@ _QF_LINE = re.compile(
 )
 
 
+def _product_block(block: str) -> str:
+    """Remove repeated form furniture, retaining a product continued next page."""
+    block = re.sub(
+        r"(?ims)^\s*(?:SEASONS\s+ORDER\s+QUICK\s+FORM|PURCHASE\s+ORDER)\s*\n"
+        r".*?^\s*Item\s+Code\b[^\n]*\n[ \t-]*\n",
+        "", block,
+    )
+    block = re.sub(r"(?im)^\s*To\s+be\s+Continued\s*\.{0,3}\s*$", "", block)
+    # ITEM NO closes the current product; following customer-wide appendices
+    # cannot supply this product's name, packaging, standard or date code.
+    end = re.search(r"(?im)^\s*ITEM\s+NO\s*\.?\s*[:：]", block)
+    return block[:end.start()] if end else block
+
+
+def _legacy_product_fields(block: str) -> dict[str, str]:
+    """Exact pre-fix display extraction, only for source-proven replay checks."""
+    name = ''
+    lines = [clean(line) for line in block.splitlines()]
+    ignored = ('PACKING', 'ITEM NO', 'OQF', 'CUSTOMER', 'TOTAL', 'SHIPDATE',
+               'OC #', 'CTN MEAS', 'CUBE', 'OUTER', 'INNER')
+    for line in lines[1:12]:
+        if not line or line.upper().startswith(ignored):
+            continue
+        candidate = re.split(r'\s+\d+\.', line, maxsplit=1)[0].strip()
+        if re.fullmatch(r"[A-Z0-9][A-Z0-9 '&/+,.()\"-]{4,}", candidate):
+            name = candidate
+            break
+    packaging = _match(r'(Packing\s*(?:/ Cube)?\s*:[^\n]+)', block)
+    if packaging and not re.search(r'(?:\d+\s*PCS|POLYBAG|CARTON|PDQ|DISPLAY|BOX|CARD|袋|箱|卡|彩贴)', packaging, re.I):
+        packaging = ''
+    packing = re.search(r'\bPacking\s*(?:/ Cube)?\s*[:：]', block, re.I)
+    end = block.find('\n', packing.start()) if packing else -1
+    old_clauses = re.findall(r'(?:正常)?(?:英文卡|客彩盒|客卡|客吊牌)', block[:end] if end >= 0 else block)
+    if old_clauses:
+        packaging = '、'.join(dict.fromkeys(v.removeprefix('正常') for v in old_clauses))
+    return dict(product_name_en=name, packaging=packaging, standard=_match(r'需符合([^\n]*?标准)', block))
+
+
 def _product_name_from_block(block: str) -> str:
+    block = _product_block(block)
     lines = [re.sub(r"\s+", " ", line).strip() for line in block.splitlines()]
     ignored = (
         "PACKING", "ITEM NO", "OQF", "CUSTOMER", "TOTAL", "SHIPDATE",
-        "OC #", "CTN MEAS", "CUBE", "OUTER", "INNER",
+        "OC #", "CTN MEAS", "CUBE", "OUTER", "INNER", "SEASONS ORDER",
+        "QUICK FORM", "PURCHASE ORDER", "EDIT BY", "SELLER", "ITEM CODE",
+        "HANG TAG", "HEADER CARD", "PRODUCT SIZE", "POG SIZE", "UPC", "HTS",
     )
     for line in lines[1:12]:
         if not line or line.upper().startswith(ignored):
             continue
-        candidate = re.split(r"\s+\d+\.", line, maxsplit=1)[0].strip()
-        if re.fullmatch(r"[A-Z0-9][A-Z0-9 '&/+,.()\"-]{4,}", candidate):
+        # Text extraction interleaves the left English title with the right
+        # Chinese clause. A dash clause need not have a numbered prefix.
+        candidate = re.split(r"\s+(?:\d+\.|[-－]\s*(?=[\u3400-\u9fff]))", line, maxsplit=1)[0].strip()
+        if re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9][A-Za-zÀ-ÖØ-öø-ÿ0-9 '&/+,.()\"–-]{4,}", candidate):
             return candidate
     return ""
 
 
 def _packing_from_block(block: str) -> tuple[str, str]:
+    block = _product_block(block)
     # The supplied QF prints "Outer: 288P" and "12/288装": 12 is
     # the inner pack, not the carton pack. Only use explicit outer evidence.
     integer = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
@@ -366,11 +412,12 @@ def _packing_from_block(block: str) -> tuple[str, str]:
     # Generic appendices say e.g. "0/1装的号码才需要贴". They describe
     # other products, not this line's pack. Product remarks precede Packing.
     packing = re.search(r"\bPacking\s*(?:/ Cube)?\s*[:：]", block, re.I)
-    remarks_end = block.find('\n', packing.start()) if packing else -1
-    remarks = block[:remarks_end] if remarks_end >= 0 else block
+    remarks = block[:packing.start()] if packing else block
     composite = rf"(?<![\d.,/／]){integer}\s*[/／]\s*({integer})\s*[装裝](?!\s*(?:的\s*)?[号號][码碼])"
     values = [value for pattern in patterns for value in re.findall(pattern, block, re.I)]
-    values.extend(re.findall(composite, remarks))
+    packing_end = block.find('\n', packing.start()) if packing else -1
+    pack_evidence = block[:packing_end] if packing_end >= 0 else block
+    values.extend(re.findall(composite, pack_evidence))
     candidates = {
         int(value.replace(',', ''))
         for value in values
@@ -386,7 +433,39 @@ def _packing_from_block(block: str) -> tuple[str, str]:
         re.I,
     ):
         packaging = ""
+    # Product-specific Chinese requirements take precedence over the generic
+    # Packing line (which describes carton quantities, not the printed card).
+    # Keep the complete explicit clause, including branded tags and combined
+    # bags/instructions. Carton Packing remains separate numeric evidence.
+    business_packaging = re.findall(r'(?:包[装裝]|包[装裝]要求)\s*[:：]\s*([^\n]+)', remarks)
+    if not business_packaging:
+        for line in remarks.splitlines():
+            found = re.search(
+                r'(?:^\s*|\s+\d+\s*[.、]\s*|^\d+\s*[.、]\s*)'
+                r'((?:正常)?(?:英文[卡咭]|客彩盒|客[卡咭]|客吊牌|小吊牌|胶袋|膠袋)[^\n]*)', line)
+            if found:
+                business_packaging.append(found.group(1))
+    if business_packaging:
+        # Converted workbooks may put several numbered clauses in one cell.
+        # A decimal price is not a clause boundary, but "3.0/2装" is.
+        clauses = [re.split(
+            r'\s+\d+\s*[.、](?=[^\d]|\d+\s*[/／])|\s*[-－](?=验货|化验|标准|標準)',
+            value, maxsplit=1)[0].strip().removeprefix('正常') for value in business_packaging]
+        packaging = '、'.join(dict.fromkeys(clauses))
     return pack_qty, packaging
+
+
+def _standard_from_block(block: str) -> str:
+    block = _product_block(block)
+    packing = re.search(r"\bPacking\s*(?:/ Cube)?\s*[:：]", block, re.I)
+    remarks = block[:packing.start()] if packing else block
+    values = []
+    for match in re.finditer(r'符合\s*([^\n，。;；]*?标[准準])', remarks):
+        prefix = remarks[max(0, match.start() - 8):match.start()]
+        if re.search(r'(?:无[需须]|無[需須]|不(?:需要|要求|必|需|须|須|用)?|未|毋[须須])\s*$', prefix):
+            continue
+        values.append(match.group(1))
+    return '、'.join(dict.fromkeys(v.strip() for v in values))
 
 
 def _date_code_from_block(block: str) -> str:
@@ -496,6 +575,8 @@ def _parse_document_lines(
     records: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str]] = set()
     for index, (parts, block) in enumerate(candidates):
+        legacy_fields = _legacy_product_fields(block)
+        block = _product_block(block)
         dedupe = (
             parts.get("item", "").upper(),
             parts.get("oc", "").upper(),
@@ -515,8 +596,8 @@ def _parse_document_lines(
             "oc_no": "" if is_qf else parts["oc"].upper(),
             "ship_date": excel_date(parts["ship"]),
             "quantity": number(parts["qty"]),
-            "unit_price": 0 if is_qf else number(parts["price"]),
-            "amount": 0 if is_qf else number(parts["amount"]),
+            "unit_price": None if is_qf else number(parts["price"]),
+            "amount": None if is_qf else number(parts["amount"]),
             "english_name": _product_name_from_block(block),
             "product_name": _product_name_from_block(block),
             "pack_qty": number(pack_qty) if pack_qty else "",
@@ -526,7 +607,16 @@ def _parse_document_lines(
             "standard": "",
             "notes": "",
             "schedule_family": "seasons",
+            "_legacy_product_fields": legacy_fields,
         }
+        # Formal PO notes cite the reservation per product, not per document.
+        qfs = {value.upper() for value in re.findall(r'(?<![A-Z0-9])QF\d{6,}(?:-\d+)?(?![A-Z0-9-])', block, re.I)}
+        if not is_qf and len(qfs) == 1:
+            record['oqf_no'] = next(iter(qfs)).upper()
+            record['_explicit_qf'] = True
+        standard = _standard_from_block(block)
+        if standard:
+            record['standard'] = standard
         if record["quantity"] and record["pack_qty"]:
             record["cartons"] = math.ceil(record["quantity"] / number(record["pack_qty"]))
         records.append(record)
@@ -683,6 +773,10 @@ def parse_order_documents(
     header = _document_header(text, filename, is_qf)
     records = _parse_document_lines(text, header, is_qf, filename, workbook_rows)
     warnings: list[str] = []
+    if header.get('_legacy_oqf_no') != header.get('oqf_no'):
+        warnings.append(f"文件名单号 {header['_legacy_oqf_no']} 与正文不同，按正文 OQF {header['oqf_no']} 读取。")
+    for record in records:
+        record['_source_sha256'] = hashlib.sha256(data).hexdigest()
     if schedule_records:
         records, inherited_warnings = _enrich_order_records(records, schedule_records)
         warnings.extend(inherited_warnings)
@@ -793,7 +887,7 @@ def reconcile_documents(documents: list[dict[str, Any]], existing: list[dict[str
             )
         ]
         candidate_qfs = {clean(candidate.get("oqf_no")).upper() for candidate in candidates}
-        if len(candidate_qfs) == 1:
+        if len(candidate_qfs) == 1 and not record.get('_explicit_qf'):
             record["oqf_no"] = next(iter(candidate_qfs))
 
     # 当前排期已经存在的同单同货号不再作为新单导出；若数量不同，

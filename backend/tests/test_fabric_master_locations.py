@@ -73,9 +73,12 @@ def test_categorized_positions_conflicts_and_legacy_request_signatures(setup):
     change = db.query(FabricMasterChange).filter_by(request_id=str(legacy.request_id)).one()
     assert change.request_hash == digest([actor.id, old_body])
     assert service.apply(db, actor, legacy) == result
-    # Uncategorized legacy entries remain usable for all raw-material categories.
+    # Legacy requests still replay. Their uncategorized bins remain traceable.
     general = next(row for row in catalog(db, 'fabric') if row['code'] == 'A01')
-    assert resolve(db, 'fabric', general['id'], material_category='THREAD')
+    assert resolve(db, 'fabric', general['id'], inbound=False)['id'] == general['id']
+    with pytest.raises(HTTPException, match='仓位尚未分类') as blocked:
+        resolve(db, 'fabric', general['id'], material_category='THREAD')
+    assert blocked.value.status_code == 422
 
 
 def rename_body(group, new_name='新布料仓'):
@@ -366,7 +369,7 @@ def test_location_api_auth_file_flow_and_receipt_snapshot(monkeypatch):
         assert file_plan.status_code == 200,file_plan.text
         file_body={'factory_id':'huakang-c','rows':file_plan.json()['rows'],'preview_token':file_plan.json()['preview_token'],'request_id':str(uuid4())}
         assert client.post(root+'/locations/apply',json=file_body).json()['new'] == 3
-        body={'factory_id':'huakang-c','rows':[{'warehouse':'布料仓','bins':'A01-A02'}]}
+        body={'factory_id':'huakang-c','rows':[{'warehouse':'布料仓','bins':'A01-A02','category':'FABRIC'}]}
         plan=client.post(root+'/locations/preview',json=body)
         assert plan.status_code == 200,plan.text
         submitted={**body,'request_id':str(uuid4()),'preview_token':plan.json()['preview_token']}
@@ -395,7 +398,7 @@ def test_location_api_auth_file_flow_and_receipt_snapshot(monkeypatch):
         delete_one={**manage,'request_id':str(uuid4()),'selections':[{'id':unused['id'],'expected_revision':unused['revision']}]}
         assert client.post(root+'/locations/manage',json=delete_one).json()['updated'] == 1
         assert len(client.get(root,params={'factory_id':'huakang-c','kind':'LOCATION'}).json()['deleted_items']) == 1
-        current=client.get(root,params={'factory_id':'huakang-c','kind':'LOCATION'}).json()['items'][0]
+        current=next(r for r in latest if r['id'] == location_id)
         assert client.post(root,json=master('LOCATION',current['code'],current['name'],id=current['id'],expected_revision=current['revision'],status='INACTIVE',data=current['data'])).status_code == 200
         line=stored(client)['items'][0]
         assert receive(client,line,request(line,delivery_reference='DN2',batches=[{'quantity':'1','location':'A01','location_id':location_id,'dye_lot':'002'}])).status_code == 422

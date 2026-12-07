@@ -61,6 +61,8 @@ def test_mail_account_can_sync_manually_with_auto_sync_disabled(client, monkeypa
     assert run['fetched'] == 1
     assert run['imported'] == 1
     assert run['confirmed'] == 1
+    assert run['trigger'] == 'manual'
+    assert client.get('/api/shipping/mail/account', params={'factory_id': 'huaxing'}).json()['account']['enabled'] is False
 
     repeated = client.post('/api/shipping/mail/account/sync', json=payload)
     assert repeated.status_code == 200
@@ -85,6 +87,22 @@ def test_mail_account_can_sync_manually_with_auto_sync_disabled(client, monkeypa
     interrupted = next(run for run in runs if run['id'] == 'interrupted')
     assert interrupted['status'] == 'error'
     assert '同步已中断' in interrupted['message']
+
+
+@pytest.mark.parametrize(('trigger', 'enabled', 'credential', 'detail'), [
+    ('weekly', False, 'configured', '该厂区邮箱已停用'),
+    ('weekly', True, '', '请先保存并连接该厂区邮箱'),
+    ('manual', False, '', '请先保存并连接该厂区邮箱'),
+    ('manual', True, '', '请先保存并连接该厂区邮箱'),
+])
+def test_sync_rejects_before_creating_run(monkeypatch, trigger, enabled, credential, detail):
+    from app.services import shipping_mail_account_service as accounts
+
+    account = SimpleNamespace(enabled=enabled, password_enc=credential)
+    monkeypatch.setattr(accounts, 'get_account', lambda db, factory_id: account)
+    with pytest.raises(HTTPException) as error:
+        accounts.sync_account(None, 'huaxing', trigger=trigger)
+    assert (error.value.status_code, error.value.detail) == (409, detail)
 
 
 def test_mail_account_rejects_unsupported_factory_and_missing_password(client):  # noqa: F811

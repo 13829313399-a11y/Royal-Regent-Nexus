@@ -1,7 +1,7 @@
 import { http } from '@/lib/http'
 import type { ReturnDateEvidence } from './cartonSupplierSettlement'
 
-export type ReturnAction = 'ENROLL' | 'RECEIVE' | 'DISPUTE' | 'PROPOSE_CREDIT' | 'CONFIRM_CREDIT'
+export type ReturnAction = 'ENROLL' | 'RECEIVE_AND_PROPOSE_CREDIT' | 'RECEIVE' | 'DISPUTE' | 'PROPOSE_CREDIT' | 'CONFIRM_CREDIT'
   | 'DECLARE_REFUND' | 'CONFIRM_REFUND' | 'VOID' | 'RECONFIRM_DATE' | 'CONFIRM_DATE'
 export interface ReturnCredit { id: string; confirmation_id?: string; unit_price: string; amount: string; document_no: string; credit_date: string; status: string; reason?: string; actor_name?: string; created_at?: string; confirmed_by?: string; confirmed_at?: string }
 export interface ReturnReceipt { id: string; decision: 'RECEIVE' | 'DISPUTE'; quantity: string; receipt_date: string; document_no: string; status: 'ACTIVE' | 'VOID'; reason: string; actor_name: string; created_at: string }
@@ -13,6 +13,7 @@ export interface SupplierReturn {
   movement_id: string; factory_id: string; document_no: string; customer_name: string; contract_no: string;
   item_no: string; packaging_type: string; paper_quality: string; specification: string; unit: string; currency: string;
   quantity: string; return_date: string | null; posting_date: string; date_evidence: ReturnDateState | null; date_history?: ReturnDateHistory[];
+  source_unit_price?: string | null;
   revision: number; source_fingerprint: string; enabled: boolean; legacy: boolean; source_active: boolean; pending: boolean;
   receipt_status: string; received_quantity: string; disputed_quantity: string; remaining_quantity: string;
   credit_status: string; credit: ReturnCredit | null; credits?: ReturnCredit[]; cash_confirmed_amount: string; offset_confirmed_amount: string;

@@ -9,8 +9,8 @@ from test_molding_sample_api import make_client, login_as, ensure_test_user
 from test_carton_customer_packaging import customer, assign
 from test_carton_procurement_api import _order_payload, _submit_order
 from test_carton_supplier_portal import supplier_login
-from test_carton_special_requests import setup, create_body, command, accept, ok, BASE, FACTORY
-from test_carton_unified_deliveries import dispatch_body, receive_body, INTERNAL, EXTERNAL
+from test_carton_special_requests import setup, command, ok, FACTORY
+from test_carton_unified_deliveries import issued_sample, native_dispatch, native_acceptance, INTERNAL, EXTERNAL
 
 CORE = "/api/carton-procurement"
 SCOPE = {"factory_id": FACTORY}
@@ -29,18 +29,16 @@ def mixed_note(client):
     second = ok(client.post(CORE + "/orders", json={**_order_payload(),
         "customer_code": "OTHER", "contract_no": "FACTORY-RECEIVE-OTHER"}), 201)
     _submit_order(client, second)
-    special = ok(client.post(BASE, json={**create_body(), "customer_code": "OTHER"}), 201)
-    special = ok(client.post(BASE + f"/{special['id']}/send", json=command(special)))
-    special = accept(client, special)
+    special = issued_sample(client, customer_code="OTHER")
     portal = ok(client.get("/api/carton-supplier/workspace", params=SCOPE))
     for order in portal["orders"]:
+        if order["order_kind"] != "REGULAR":
+            continue
         for line in order["lines"]:
             ok(client.put(f"/api/carton-supplier/papers/{line['id']}/commitment", json={**SCOPE,
                 "issue_id": order["issue_id"], "expected_revision": 0, "promised_date": "2026-10-20"}))
-    payload = dispatch_body(special)
+    payload = native_dispatch(*portal["orders"])
     payload["delivery_note_no"] = "QA-MULTI-CUSTOMER-" + uuid4().hex[:8]
-    payload["formal_lines"] = [{"order_line_id": line["id"], "issue_id": order["issue_id"],
-        "quantity": "2", "unit_price": "2"} for order in portal["orders"] for line in order["lines"]]
     group = ok(client.post(EXTERNAL, json=payload), 201)
     login_as(client, "admin")
     ensure_test_user("warehouse_keeper"); ensure_test_user("carton_warehouse"); ensure_test_user("carton_supervisor")
@@ -64,42 +62,39 @@ def test_mixed_customers_partial_receive_retry_and_order_scope(monkeypatch):
         assert not scope["unrestricted"]
         assert ok(client.get(CORE + "/orders", params=SCOPE))["total"] == 0
         assert client.post(CORE + "/orders", json=_order_payload()).status_code == 403
-        assert client.post(BASE + f"/{special['id']}/cancel", json=command(special)).status_code == 403
-        assert ok(client.get(BASE, params=SCOPE))["items"] == []
-        assert client.get(BASE + f"/{special['id']}", params=SCOPE).status_code == 403
-        detail = ok(client.get(BASE + f"/{special['id']}", params={**SCOPE, "receiving": True}))
-        assert detail["permissions"]["can_receive"] and detail["permissions"]["can_manual_receive"]
-        assert not any(value for key, value in detail["permissions"].items() if key not in {"can_receive", "can_manual_receive"})
-        receiving = ok(client.get(BASE, params={**SCOPE, "receiving": True}))
-        flags = next(row for row in receiving["items"] if row["id"] == special["id"])["permissions"]
-        assert flags["can_receive"] and flags["can_manual_receive"]
-        assert not any(value for key, value in flags.items() if key not in {"can_receive", "can_manual_receive"})
+        visible = ok(client.get(CORE + "/orders", params={**SCOPE, "order_kind": "SAMPLE", "responsibility_scope": "ALL", "receiving": True}))
+        assert [row["order_no"] for row in visible["items"]] == [special["order_no"]]
+        assert client.post(CORE + f"/orders/{special['order_no']}/cancel", json=dict(**SCOPE,
+            expected_revision=special["revision"], reason="验证客户归属隔离")).status_code == 403
+        assert ok(client.get("/api/carton-unified-orders", params={**SCOPE, "kind": "SAMPLE", "responsibility_scope":"ALL"}))["total"] == 0
+        assert client.post("/api/carton-unified-orders/selected", json={**SCOPE,
+            "items": [{"id": special["order_no"], "kind": "SAMPLE"}]}).status_code == 403
         workspace = ok(client.get(INTERNAL, params=SCOPE))
         assert workspace["total"] == 1
         assert workspace["items"][0]["id"] == group["id"] and workspace["items"][0]["can_operate"]
         assert len(workspace["items"][0]["lines"]) == len(group["lines"])
         internal = ok(client.get("/api/carton-supplier/internal/workspace", params=SCOPE))
-        assert len(internal["orders"]) == 2 and internal["shipments"][0]["can_operate"]
+        assert len(internal["orders"]) == 3 and internal["shipments"][0]["can_operate"]
         assert ok(client.get("/api/carton-supplier/internal/shipments/pending", params=SCOPE))["total"] == 1
-        body = receive_body(group, place, "4")
+        body = native_acceptance(group, place, "4")
         received = ok(client.post(INTERNAL + f"/{group['id']}/receive", json=body))
         assert received["status"] == "SENT"
         assert ok(client.post(INTERNAL + f"/{group['id']}/receive", json=body)) == received
         stale = {**body, "request_id": uuid4().hex}
         assert client.post(INTERNAL + f"/{group['id']}/receive", json=stale).status_code == 409
-        continuation = receive_body(received, place, "6"); continuation["formal"] = None
+        continuation = native_acceptance(received, place, "6")
         final = ok(client.post(INTERNAL + f"/{group['id']}/receive", json=continuation))
         assert final["status"] == "RECEIVED"
         assert ok(client.get("/api/carton-supplier/internal/shipments/pending", params=SCOPE))["total"] == 0
         history = ok(client.get(CORE + "/receipt-history", params=SCOPE))
-        assert history["total"] == 3
+        assert history["total"] == 2
         for receipt in history["items"]:
             assert client.get(CORE + f"/receipts/{receipt['id']}", params=SCOPE).status_code == 200
         from app.db import SessionLocal
         from app.models.carton_procurement import CartonReceipt, CartonReceiptLine, CartonInventoryMovement
         with SessionLocal() as db:
-            assert db.scalar(select(func.count()).select_from(CartonReceipt)) == 3
-            expected = Decimal(2 * len(group["formal"]["lines"]) + 10)
+            assert db.scalar(select(func.count()).select_from(CartonReceipt)) == 2
+            expected = sum(Decimal(line["quantity"]) for line in group["lines"])
             assert db.scalar(select(func.sum(CartonReceiptLine.effective_quantity))) == expected
             assert db.scalar(select(func.sum(CartonInventoryMovement.quantity))) == expected
         # Receipt scope must not turn into permanent order/customer delegation.
@@ -110,15 +105,15 @@ def test_mixed_customers_partial_receive_retry_and_order_scope(monkeypatch):
 def test_receiving_still_requires_factory_job_and_current_explicit_grants(monkeypatch):
     with make_client(monkeypatch) as client:
         group, place, _, special = mixed_note(client)
-        body = receive_body(group, place)
+        body = native_acceptance(group, place, "4")
         login_as(client, "a_warehouse_keeper")
         assert client.get(INTERNAL, params=SCOPE).status_code == 403
-        assert client.get(BASE + f"/{special['id']}", params={**SCOPE, "receiving": True}).status_code == 403
+        assert client.get("/api/carton-supplier/internal/workspace", params=SCOPE).status_code == 403
         assert client.post(INTERNAL + f"/{group['id']}/receive", json=body).status_code == 403
         supplier_login(client)
-        assert client.get(BASE + f"/{special['id']}", params={**SCOPE, "receiving": True}).status_code == 403
+        assert client.get("/api/carton-supplier/internal/workspace", params=SCOPE).status_code == 403
         assert client.post(INTERNAL + f"/{group['id']}/receive", json=body).status_code == 403
-        assert client.get(BASE + f"/{special['id']}", params={**SCOPE, "receiving": True}).status_code == 403
+        assert client.get("/api/carton-supplier/internal/workspace", params=SCOPE).status_code == 403
         login_as(client, "warehouse_keeper")
         from app.db import SessionLocal
         from app.models.auth import AuthUser, AuthPermission, AuthUserPermissionOverride
@@ -136,15 +131,14 @@ def test_receiving_still_requires_factory_job_and_current_explicit_grants(monkey
 
 
 def test_manual_receive_other_customer_keeps_order_actions_restricted(monkeypatch):
-    from test_carton_special_manual_receiving import manual_body
     with make_client(monkeypatch) as client:
         from app.db import SessionLocal
         from app.models.auth import AuthUser
         from app.models.carton_customer_assignment import CartonCustomerAssignment
         place = setup(client)
         other = customer(client, "OTHER", "另一客户")
-        special = ok(client.post(BASE, json={**create_body(), "customer_code": "OTHER"}), 201)
-        special = ok(client.post(BASE + f"/{special['id']}/confirm", json=command(special)))
+        special = issued_sample(client, customer_code="OTHER")
+        login_as(client, "admin")
         ensure_test_user("warehouse_keeper")
         with SessionLocal() as db:
             admin_id = db.scalar(select(AuthUser.id).where(AuthUser.username == "admin"))
@@ -157,12 +151,17 @@ def test_manual_receive_other_customer_keeps_order_actions_restricted(monkeypatc
         before = assignment_ids()
         assert before == {admin_id}
         login_as(client, "warehouse_keeper")
-        payload = manual_body(special, place, quantity="4")
-        result = ok(client.post(BASE + f"/{special['id']}/manual-receive", json=payload))
+        payload = command(delivery_note_no="MANUAL-MIX", delivery_date="2026-10-18", acceptance_date="2026-10-18",
+            order_revisions={special["order_no"]: special["revision"]}, formal_lines=[dict(source_type="FORMAL_ORDER",
+                order_line_id=special["lines"][0]["id"], delivered_quantity="4", received_quantity="4", unit_price="2",
+                location_allocations=[dict(location_id=place["id"], quantity="4")])])
+        endpoint = INTERNAL + "/warehouse-receive"
+        result = ok(client.post(endpoint, json=payload))
         assert assignment_ids() == before == {admin_id}
-        assert ok(client.post(BASE + f"/{special['id']}/manual-receive", json=payload)) == result
-        assert client.post(BASE + f"/{special['id']}/manual-receive", json={**payload, "request_id": uuid4().hex}).status_code == 409
-        assert client.post(BASE + f"/{special['id']}/cancel", json=command(result)).status_code == 403
+        assert ok(client.post(endpoint, json=payload)) == result
+        assert client.post(endpoint, json={**payload, "request_id": uuid4().hex}).status_code == 409
+        assert client.post(CORE + f"/orders/{special['order_no']}/cancel", json=dict(**SCOPE,
+            expected_revision=special["revision"], reason="验证收货权不能取消订单")).status_code == 403
         login_as(client, "admin")
         from app.models.carton_procurement import CartonReceiptLine
         with SessionLocal() as db:

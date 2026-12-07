@@ -19,7 +19,7 @@ import { cuttingOperationsRoutes } from '@/features/cutting-operations/routes'
 import { warehouseOperationsRoutes } from '@/features/warehouse-operations/routes'
 import { UV_BASE, UV_FACTORY } from '@/features/uv-operations/contracts'
 import { installBrowserBackExitGuard } from '@/lib/browserBackExitGuard'
-import { resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
+import { applyDefaultLanding, resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { collaborationApi, type Capabilities } from '@/api/collaboration'
@@ -144,8 +144,8 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/modules/production/injection-scheduling',
     name: 'injection-scheduling',
-    component: () => import('@/views/InjectionSchedulingPlaceholderView.vue'),
-    meta: { title: '注塑排产中枢', requiresAuth: true },
+    component: () => import('@/views/InjectionPlanningWorkspace.vue'),
+    meta: { title: '注塑排产中枢', fullPage: true, requiresAuth: true },
   },
   {
     path: '/modules/production/customer-order-inbox',
@@ -405,16 +405,6 @@ const routes: RouteRecordRaw[] = [
     },
   },
   {
-    path: '/modules/qa/engineering-tests',
-    name: 'qa-engineering-tests',
-    component: () => import('@/features/qa-engineering-tests/EngineeringTestWorkspace.vue'),
-    meta: {
-      title: 'QA 工程测试',
-      fullPage: true,
-      requiresAuth: true,
-    },
-  },
-  {
     path: '/modules/qc/inspection-operations',
     name: 'qc-inspection-schedule',
     component: qcInspectionOperationsView,
@@ -656,7 +646,7 @@ interface AuthorizationRefreshRouter {
 function factoryQueryForRoute(route: { name?: unknown; query?: Record<string, unknown> }) {
   const query = route.query ?? {}
   return route.name === 'login' || route.name === 'change-password'
-    ? router.resolve(resolvePostLoginRedirect(router, query.redirect)).query
+    ? router.resolve(applyDefaultLanding(resolvePostLoginRedirect(router, query.redirect), useAuthStore())).query
     : query
 }
 
@@ -777,7 +767,9 @@ router.beforeEach(async (to, from) => {
   if (navigationVersion !== latestNavigationVersion) return false
   // QC's same-origin frame owns drafts. Check before the global factory context
   // changes, including query-only navigation and leaving the full-page host.
-  if (from.meta.qcFactoryWorkspace && to.fullPath !== from.fullPath
+  const changingPlanningFactory = from.name === 'injection-scheduling' && to.name === from.name
+    && to.query.factory !== from.query.factory
+  if ((from.meta.qcFactoryWorkspace || changingPlanningFactory) && to.fullPath !== from.fullPath
       && to.meta.requiresAuth !== false && to.name !== 'forbidden'
       && !canChangeFactory()) return false
   routeLoadingStartedAt = window.performance.now()
@@ -798,14 +790,14 @@ router.beforeEach(async (to, from) => {
       if (navigationVersion !== latestNavigationVersion) return false
       syncAuthenticatedFactoryContextForRoute(authStore, factoryQuery)
       if (authStore.currentUser?.force_password_change) {
-        const redirect = resolvePostLoginRedirect(router, to.query.redirect)
+        const redirect = applyDefaultLanding(resolvePostLoginRedirect(router, to.query.redirect), authStore)
         return {
           name: 'change-password',
           query: redirect === '/' ? {} : { redirect },
           replace: true,
         }
       }
-      return postLoginRedirectLocation(resolvePostLoginRedirect(router, to.query.redirect))
+      return postLoginRedirectLocation(applyDefaultLanding(resolvePostLoginRedirect(router, to.query.redirect), authStore))
     }
 
     return true
@@ -838,7 +830,7 @@ router.beforeEach(async (to, from) => {
   }
 
   if (to.name === 'change-password') {
-    return postLoginRedirectLocation(resolvePostLoginRedirect(router, to.query.redirect))
+    return postLoginRedirectLocation(applyDefaultLanding(resolvePostLoginRedirect(router, to.query.redirect), authStore))
   }
 
   if (to.name === 'messages' || to.name === 'my-space' || to.name === 'people-directory') {

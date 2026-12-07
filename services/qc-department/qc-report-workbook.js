@@ -21,7 +21,8 @@ function params(kind=selected[period],periodKey=period) {
   if(periodKey==='review')return new URLSearchParams({kind}).toString();
   const cfg=periods[periodKey],date=byId(cfg.date).value;
   const day=periodKey==='yearly'?date+'-01-01':periodKey==='monthly'?date+'-01':date;
-  const query=new URLSearchParams({kind,day,customer:byId(cfg.customer).value});
+   const query=new URLSearchParams({kind,day,customer:byId(cfg.customer).value});
+   if(kind==='issues' && byId(cfg.date).dataset.endDate)query.set('endDate',byId(cfg.date).dataset.endDate);
   if(kind==='annual-stats')query.set('result',document.querySelector('#qstats-root [data-result][aria-pressed=true]').dataset.result);
   return query.toString();
 }
@@ -168,9 +169,9 @@ function showMonthlyRates(host, points){
 const columns={
   daily:[['订单',[['客户',0],['合同号',1],['产品',4]]],['验货',[['数量',5],['结果',8],['问题',9]]],['跟进',[['备注',12]]]],
   detail:[['订单',[['客户',2],['产品',6]]],['本周验货',[['日期',1],['数量',7],['结果',10]]],['跟进',[['备注',17]]]],
-  issues:[['验货记录',[['日期',0],['客户',1],['产品',4]]],['问题跟进',[['结果',10],['验货问题',11],['改善措施',15]]]],
+  issues:[['验货记录',[['日期',0],['客户',1],['产品',4]]],['问题跟进',[['结果',10],['验货问题',11],['现场照片',12],['改善措施',15]]]],
   orders:[['订单',[['客户',1],['PO 号',3],['产品',6]]],['验货',[['日期',8],['数量',14],['结果',10]]],['跟进',[['备注',20]]]],
-  tracking:[['验货问题',[['客户',1],['产品',4],['问题',11]]],['整改跟踪',[['改善措施',15],['责任人',16],['完成情况',18]]]]
+  tracking:[['验货问题',[['客户',1],['产品',4],['问题',11],['现场照片',12]]],['整改跟踪',[['改善措施',15],['责任人',16],['完成情况',18]]]]
 };
 function emptyRow(columnCount, showScene) {
   const detail='此期间没有记录';
@@ -212,7 +213,21 @@ function mount(periodKey, kind, host, data, refresh){
     const groups=columns[kind==='annual-issues'?'tracking':kind], cols=groups.flatMap(g=>g[1]);
     const band=['monthly','yearly'].includes(periodKey)?'<tr class="skim-groups">'+groups.map(([name,items])=>'<th scope="colgroup" colspan="'+items.length+'"><span>'+esc(name)+'</span></th>').join('')+'</tr>':'';
     const inspectionTotal=['issues','annual-issues'].includes(kind)?data.inspectionTotal:data.total;
-    scroll.innerHTML='<table class="skim"><thead>'+band+'<tr>'+cols.map(([label])=>'<th scope="col">'+esc(label)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+cols.map(([,i])=>'<td>'+esc(r.values[i]===''?'—':r.values[i])+'</td>').join('')+'</tr>').join('')+(!rows.length?emptyRow(cols.length,inspectionTotal===0):'')+'</tbody></table>';
+    const withPhotos=['issues','tracking','annual-issues'].includes(kind);
+    function cell(row,index){
+      if(!withPhotos||index!==12||!row.photos?.length)return '<td>'+esc(row.values[index]===''?'—':row.values[index])+'</td>';
+      return '<td><div class="qmt-photos">'+row.photos.map((photo,i)=>{
+        const src='api/report-workbook/photo?'+new URLSearchParams({entry:row.id,revision:row.revision,photo:photo.id});
+        return '<button type="button" class="qmt-photo" data-report-photo="'+i+'" aria-label="放大现场照片 '+(i+1)+'"><img loading="lazy" src="'+esc(src)+'" alt="'+esc(photo.name||'现场照片')+'"></button>';
+      }).join('')+'</div></td>';
+    }
+    scroll.innerHTML='<table class="skim"><thead>'+band+'<tr>'+cols.map(([label])=>'<th scope="col">'+esc(label)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+cols.map(([,i])=>cell(r,i)).join('')+'</tr>').join('')+(!rows.length?emptyRow(cols.length,inspectionTotal===0):'')+'</tbody></table>';
+    if(withPhotos)scroll.onclick=event=>{
+      const trigger=event.target.closest('[data-report-photo]');
+      if(!trigger)return;
+      const photos=[...trigger.parentElement.querySelectorAll('img')].map(img=>({src:img.src,name:img.alt}));
+      window.QcInspectionSummary.openPhoto(null,photos,Number(trigger.dataset.reportPhoto),null,trigger);
+    };
   }
   button.onclick=()=>{period=periodKey;selected[period]=kind;reload=refresh;opener=button;openBook();};
   const ticket=++requestId;
@@ -282,13 +297,14 @@ table{border-spacing:0;table-layout:fixed;background:white;color:#181c19;font:13
 td,th{box-sizing:border-box}
 td{position:relative;overflow-wrap:anywhere;cursor:cell;min-width:16px;white-space:pre-wrap}
 td.selected{outline:2px solid #287447;outline-offset:-2px}
+:host(.qc-pan-active) *{cursor:grabbing!important;user-select:none!important}
 td.wb-range{--wb-t:0px;--wb-r:0px;--wb-b:0px;--wb-l:0px}
 td.wb-range::after{content:"";position:absolute;inset:0;pointer-events:none;border:solid #287447;
   border-width:var(--wb-t) var(--wb-r) var(--wb-b) var(--wb-l);box-shadow:inset 0 0 0 100vmax #28744724}
 td.wb-range-top{--wb-t:2px}td.wb-range-right{--wb-r:2px}td.wb-range-bottom{--wb-b:2px}td.wb-range-left{--wb-l:2px}
 td.wb-copied::after{border-style:dashed}
 td>.cell-editor{cursor:text}
-td.writable.blank:not(.selected){box-shadow:inset 0 0 0 100vmax #c9ead899}
+td.writable.blank:not(.selected,[data-no-blank-fill]){box-shadow:inset 0 0 0 100vmax #c9ead899}
 td.writable:hover{box-shadow:inset 0 0 0 1px #73947e}
 .cell-value{display:contents}
 td>.cell-editor{position:absolute;z-index:1;inset:0;width:100%;height:100%;box-sizing:border-box;resize:none;border:2px solid #287447;outline:0;background:white;color:#17231c;padding:2px 3px;font:inherit;text-align:inherit}
@@ -309,8 +325,8 @@ img{max-width:none}
 .wb-review-table [data-review-pin="1"]{--wb-pin:var(--wb-review-pin-1)}
 .wb-review-table [data-review-pin="2"]{--wb-pin:var(--wb-review-pin-2)}
 .wb-review-table [data-review-pin="3"]{--wb-pin:var(--wb-review-pin-3);box-shadow:1px 0 #a2b5a8}
-.wb-review-table [data-review-active]>td{background:#eff8f2}
-.wb-review-table [data-review-active]>td[data-review-pin]{background:#e4f2e8}
+.wb-review-table [data-review-active]>td.blank:not([data-no-blank-fill]){background:#eff8f2}
+.wb-review-table [data-review-active]>td.blank[data-review-pin]{background:#e4f2e8}
 .wb-review-table [data-review-active]>th,.wb-review-table .wb-review-column{color:#205738;background:#d9ecdf}
 .wb-review-table .wb-review-row-button{width:100%;min-height:34px;padding:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
 .wb-review-table .wb-review-row-button:is(:hover,:focus-visible){outline:2px solid #287447;outline-offset:-2px}
@@ -323,6 +339,13 @@ const history={undo:[],redo:[]};
 let visibleCells=new Map(),composition=null,drag=null,dragFrame=0;
 let sheetCells=[],merged=[],addresses=new Map(),coords=new WeakMap(),lastRow=0,lastCol=0;
 let anchor=null,edge=null,painted=[],copyRange=null,selectionDrag=null,swept=false,focusing=false;
+view.addEventListener('qc-pan-start',()=>{
+  if(!selectionDrag)return;
+  const {previousAnchor,previousEdge}=selectionDrag;
+  selectionDrag=null;swept=true;
+  selectCell(previousAnchor,{focus:true});
+  if(previousEdge&&previousEdge!==previousAnchor)selectCell(previousEdge,{extend:true});
+});
 let internalClipboard=null,pasteTicket=0;
 const mappedCell=td=>td&&book?.cells[sheet+':'+td.dataset.addr];
 const cellAt=td=>{const cell=mappedCell(td);return cell?.special?null:cell;};
@@ -458,7 +481,10 @@ async function switchBook(kind){
     }
   }
 }
-function cellText(td){return (td?.innerText??td?.textContent??'').trim();}
+ function cellText(td){
+   const value=td?.wbReviewRender?td.querySelector('.wb-review-action'):td;
+   return (value?.innerText??value?.textContent??'').trim();
+ }
 function syncSelection(){
   const cell=cellAt(active);
   const value=cell?displayValue(cell,cellValue(cell)):cellText(active);
@@ -682,8 +708,8 @@ function drawSheet(index){
     const td=e.target.closest('td[data-addr]');
     if(e.button!==0||e.pointerType==='touch'||!td||e.target.closest('.cell-editor,.wb-fill-handle,.wb-photo,.wb-review-action'))return;
     e.preventDefault();commitInput();swept=false;
+    selectionDrag={id:e.pointerId,origin:td,previousAnchor:anchor,previousEdge:edge};
     selectCell(td,{extend:e.shiftKey,focus:true});
-    selectionDrag={id:e.pointerId,origin:td};
   };
   table.onpointermove=e=>{
     if(selectionDrag?.id!==e.pointerId||!(e.buttons&1))return;
@@ -724,7 +750,9 @@ function drawSheet(index){
 function setText(td,value){
   if(td.wbReviewRender){td.wbReviewRender(value);return;}
   const content=td.querySelector('.cell-value');
-  (content.querySelector('font')||content).textContent=displayValue(cellAt(td),value);
+  const displayed=displayValue(cellAt(td),value);
+  (content.querySelector('font')||content).textContent=displayed;
+  if(td.dataset.fieldLabel)td.setAttribute('aria-label',`${td.dataset.addr} ${td.dataset.fieldLabel}：${displayed||'空白'}`);
   td.classList.toggle('blank', !value.trim());
 }
 function startEdit(td,initial){
@@ -1111,7 +1139,9 @@ dialog.addEventListener('keydown',event=>{
     return;
   }
     if(event.key.length===1&&cellAt(active)&&!cellAt(active).choices&&cellAt(active).type!=='completion'){
-    event.preventDefault();startEdit(active,event.key);
+    event.preventDefault();
+    const td=active,edit=()=>{if(dialog.open&&active===td)startEdit(td,event.key);};
+    if(!window.QcMousePan?.deferSpace(event,edit))edit();
   }
 });
 
@@ -1129,6 +1159,8 @@ dialog.addEventListener('keydown',event=>{
   statusText.textContent='正在保存…';
   saving=(async()=>{
     let count=0;
+    try{reviewSource?.validateDrafts?.(changes);}
+    catch(error){statusText.textContent='未保存：'+error.message;return false;}
     while(changes.size){
       const [cell,value]=changes.entries().next().value;
       if(!receipt&&value===cell.value){changes.delete(cell);continue;}
@@ -1162,6 +1194,26 @@ dialog.addEventListener('keydown',event=>{
      setReviewNavigationDisabled(false);
     byId('wb-close').disabled=false;
     byId('wb-export').disabled=!book?.sheets.length;
+    const rebuilt=reviewSource?.rebuildAfterSave?.();
+    if(rebuilt){
+      // One row can change method before another row's save fails. Preserve the
+      // latter's draft, receipt and undo history across the conditional columns.
+      const id=reviewRow?.dataset.reviewEntry,field=active?.dataset.field;
+      const pending=new Map([...changes.keys()].map(cell=>[JSON.stringify([cell.customerKey,cell.field]),cell]));
+      for(const [addr,cell] of Object.entries(rebuilt.cells)){
+        rebuilt.cells[addr]=pending.get(JSON.stringify([cell.customerKey,cell.field]))??cell;
+      }
+      book=rebuilt;linkCells(book.cells);
+      for(const stack of [history.undo,history.redo]){
+        const retained=stack.map(step=>step.filter(({cell})=>changes.has(cell))).filter(step=>step.length);
+        stack.splice(0,stack.length,...retained);
+      }
+      const message=statusText.textContent;
+      drawSheet(sheet);
+      const target=sheetCells.find(td=>td.dataset.field===field&&td.closest('tr')?.dataset.reviewEntry===id);
+      if(target)selectCell(target,{focus:true,scroll:true});
+      statusText.textContent=message;
+    }
     reviewSource?.refreshAudit?.(grid);
     if(active){const cell=cellAt(active);valueInput.readOnly=!cell||Boolean(cell.choices);syncSelection();focusing=true;active.focus({preventScroll:true});focusing=false;}
   });
@@ -1250,13 +1302,14 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden){finishFill
      name=annual?(window.__QC_NEXUS.factoryLabel || window.getCompanyName?.() || '')+filters.year+'年验货统计表.xlsx':'每日验货情况统计表_'+date+'.xlsx';
     }else{
       const issue=kind==='issues'||kind==='annual-issues';
+      const range=scope.has('endDate')?{endDate:scope.get('endDate')}:{};
       let sourceRevision=book.sourceRevision;
       if(issue&&book.recordWrites){
-        const fresh=await api('issue-reports',new URLSearchParams({date,period,customer}));
+        const fresh=await api('issue-reports',new URLSearchParams({date,period,customer,...range}));
         if(fresh.workbookSourceRevision!==book.workbookSourceRevision)throw Error('审核来源已变化，请重新打开工作簿后导出');
         sourceRevision=fresh.sourceRevision;
       }
-       const payload={date,customer,sourceRevision,hideEmptyCols,...(issue?{period,photoQuality:'preview',allowPreviewFallback:false}:{template:kind,versions:book.versions})};
+       const payload={date,customer,sourceRevision,hideEmptyCols,...(issue?{period,...range,photoQuality:'preview',allowPreviewFallback:false}:{template:kind,versions:book.versions})};
      const result=await api((issue?'issue-reports':period+'-templates')+'/excel','',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
      if(!/^api\/(weekly|monthly)-templates\/excel\/[a-zA-Z0-9.-]+$/.test(result.url))throw Error('下载地址无效');
       url=result.url;name=result.filename;

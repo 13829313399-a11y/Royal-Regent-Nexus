@@ -1,7 +1,8 @@
 """Source-only identity for independent batch orders from a weekly schedule."""
+from datetime import date
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from app.schemas.carton_procurement import CartonScheduleOrderSource, CartonOrderLineCreate, _validate_iso_date
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
+from app.schemas.carton_procurement import CartonScheduleOrderSource, CartonOrderLineCreate, CartonOrderOut, _validate_iso_date
 
 
 class SchedulePaperOverride(BaseModel):
@@ -16,7 +17,40 @@ class SchedulePaperOverride(BaseModel):
 class ScheduleOrderOverrides(CartonScheduleOrderSource):
     model_config = ConfigDict(extra="forbid")
 
-    lines: list[SchedulePaperOverride] = Field(min_length=1, max_length=50)
+    planned_due_date: str | None = None
+    lines: list[SchedulePaperOverride] = Field(default_factory=list, max_length=50)
+
+    @field_validator("planned_due_date")
+    @classmethod
+    def validate_override_date(cls, value):
+        if value is not None and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("计划交期必须使用 YYYY-MM-DD 格式")
+        return value
+
+    @model_validator(mode="after")
+    def has_override(self):
+        if self.planned_due_date is None and not self.lines:
+            raise ValueError("逐单设置必须填写计划交期或纸品变更")
+        return self
+
+
+class ScheduleBatchOrderOut(CartonOrderOut):
+    @computed_field
+    @property
+    def planned_lead_days(self) -> int | None:
+        if not self.customer_due_date:
+            return None
+        return (date.fromisoformat(self.customer_due_date) - date.fromisoformat(self.due_date)).days
+
+    @computed_field
+    @property
+    def planned_due_warning(self) -> str:
+        days = self.planned_lead_days
+        if days is None or days >= self.safety_lead_days:
+            return ""
+        if days < 0:
+            return "计划交期晚于客户交期，请重点核对交付安排。"
+        return f"距客户交期仅 {days} 天，少于安全提前 {self.safety_lead_days} 天，请重点跟进。"
 
 
 class ScheduleBatchCreate(BaseModel):

@@ -148,18 +148,20 @@ def read_matches(db, factory, incoming_rows=None):
     from app.services.carton_print_split import records, HELD
     fields = ("id", "factory_id", "customer_code", "contract_no", "item_no", "customer_po", "status", "quantity_basis", "product_order_quantity")
     orders = [dict(row) for row in db.execute(select(*(getattr(CartonOrder, key) for key in fields)).where(
-        CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED")).mappings()]
+        CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory, CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED")).mappings()]
     eligible = {order["id"] for order in orders if not normalized(order.get("customer_po")) and order.get("quantity_basis") == "CALCULATED"}
     if not eligible:
         return {}
     # No dashboard dependency: imports, read projections and write guards share this service.
-    entries = coverage.batches(db, factory)
-    reviews = coverage.source_reviews(db, factory)
+    from app.services.carton_schedule_read import current_read
+    read = current_read(db, factory)
+    reviews = read.reviews if read else coverage.source_reviews(db, factory)
     sources = []
     if incoming_rows is not None:
         sources.append(("", [dict(row) for row in incoming_rows]))
-    sources.extend((entry["batch"].id, core.import_batch_out(entry["batch"]).parse_summary.get("rows", []))
-                   for entry in entries if entry["batch"].status != "REJECTED")
+    sources.extend(read.matching_rows if read else (
+        (entry["batch"].id, core.import_batch_out(entry["batch"]).parse_summary.get("rows", []))
+        for entry in coverage.batches(db, factory) if entry["batch"].status != "REJECTED"))
     latest, seen = [], set()
     for batch_id, rows in sources:
         grouped = defaultdict(list)
@@ -177,7 +179,7 @@ def read_matches(db, factory, incoming_rows=None):
                 if batch_id and key in reviews:
                     row["can_operate_source"] = coverage.source_allowed(reviews[key], row, batch_id)
                 latest.append(row)
-    links = core._schedule_order_links(db, factory)
+    links = read.links if read else core._schedule_order_links(db, factory)
     plans = live_plans(db, factory)
     split_ids = {plan["order_id"] for plan in plans}
     for plan in records(db, factory):
@@ -191,7 +193,7 @@ def read_matches(db, factory, incoming_rows=None):
         row["has_split"] = (*scope(row, source=True), effective_po(row)) in split_scopes
     lines = defaultdict(list)
     for line in db.scalars(select(CartonOrderLine).join(CartonOrder, CartonOrder.id == CartonOrderLine.order_id).where(
-            CartonOrderLine.factory_id == factory, CartonOrder.factory_id == factory,
+            CartonOrderLine.factory_id == factory, CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == factory,
             CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED",
             CartonOrder.quantity_basis == "CALCULATED", CartonOrderLine.order_id.in_(eligible))):
         if line.order_id not in eligible:
@@ -209,19 +211,21 @@ def refresh_snapshot_matches(db, result, *, matches=None):
     rows = [row for row in result.parse_summary.get("rows", []) if isinstance(row, dict) and row.get("match_basis") == BASIS]
     if not rows:
         return result
-    matches = read_matches(db, result.factory_id) if matches is None else matches
+    from app.services.carton_schedule_read import current_read
+    scope = current_read(db, result.factory_id)
+    if matches is None:
+        matches = scope.quantity_matches if scope else read_matches(db, result.factory_id)
     proofs = [(identifier, proof) for identifier, values in matches.items() for proof in values]
-    orders = {order.id: order for order in db.scalars(select(CartonOrder).where(CartonOrder.factory_id == result.factory_id,
+    orders = {order.id: order for order in db.scalars(select(CartonOrder).where(CartonOrder.order_kind == "REGULAR", CartonOrder.factory_id == result.factory_id,
         CartonOrder.status != "CANCELLED", CartonOrder.deleted_at.is_(None)))}
     by_scope = defaultdict(list)
     for order in orders.values():
         by_scope[(normalized(order.customer_code), normalized(order.contract_no), normalized(order.item_no))].append(order)
     from app.services import carton_procurement as core
     from app.services.carton_order_split import live_plans, annotate_schedule
-    links = core._schedule_order_links(db, result.factory_id)
-    plans = live_plans(db, result.factory_id)
+    plans = scope.plans if scope else live_plans(db, result.factory_id)
     from app.services.carton_schedule_order_matching import read_matches as read_po_matches
-    po = read_po_matches(db, result.factory_id)
+    po = scope.po_matches if scope else read_po_matches(db, result.factory_id)
     for row in rows:
         current = [(identifier, proof) for identifier, proof in proofs if proof_matches(row, proof)]
         for key in ("order_id", "order_no", "order_status"):

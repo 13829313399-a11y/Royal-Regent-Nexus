@@ -5,6 +5,7 @@ from app.core.time import parse_business_timestamp
 from app.db import get_db
 from app.schemas.system import (
     PasswordResetApproveOut,
+    PasswordResetMatchedUserOut,
     PasswordResetRequestOut,
     PasswordResetReviewRequest,
     RegistrationApproveRequest,
@@ -22,6 +23,7 @@ from app.services.system import (
     approve_registration_request,
     get_password_reset_request,
     list_password_reset_requests,
+    search_password_reset_candidates,
     list_registration_requests,
     list_roles,
     list_system_positions,
@@ -80,6 +82,16 @@ def password_reset_request_detail(
     current_user: AuthContext = Depends(get_current_user),
 ):
     return get_password_reset_request(db, current_user, request_id)
+
+
+@router.get("/password-reset-requests/{request_id}/candidates", response_model=list[PasswordResetMatchedUserOut])
+def password_reset_candidates(
+    request_id: str,
+    q: str = Query(min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+    current_user: AuthContext = Depends(get_current_user),
+):
+    return search_password_reset_candidates(db, current_user, request_id, q)
 
 
 @router.post(

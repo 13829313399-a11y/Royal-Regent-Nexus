@@ -16,7 +16,7 @@ class Preview(BaseModel):
 class Action(Preview):
     request_id: str = Field(min_length=8, max_length=96, pattern=r"^[A-Za-z0-9_-]+$")
     action: Literal["PROPOSE", "SUPPLIER_CONFIRM", "SUPPLIER_DISPUTE", "FINAL_CONFIRM", "WITHDRAW"]
-    reason: str = Field(min_length=4, max_length=2000)
+    reason: str = Field(default="", max_length=2000)
     document_no: str = Field(default="", max_length=128)
     document_date: date | None = None
     impact_fingerprint: str = Field(default="", max_length=64)

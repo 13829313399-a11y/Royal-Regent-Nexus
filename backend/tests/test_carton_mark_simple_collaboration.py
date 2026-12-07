@@ -39,19 +39,26 @@ def image(color="white"):
 def actors(monkeypatch, tmp_path):
     # No app/helper import happens before these disposable paths are installed.
     monkeypatch.setenv("DATABASE_URL", "sqlite:///" + (tmp_path / "guard.db").as_posix())
+    monkeypatch.setenv("CARTON_ASSET_V1_ENABLED", "true")
+    monkeypatch.setenv("CARTON_ASSET_V1_WRITES_ENABLED", "true")
     for key in ("TEMP", "TMP", "TMPDIR"): monkeypatch.setenv(key, str(tmp_path))
     import test_molding_sample_api as fixture
     monkeypatch.setattr(fixture, "TEST_TMP_DIR", tmp_path)
     from fastapi.testclient import TestClient
-    from test_carton_supplier_portal import setup_portal, supplier_login, accept_all
+    from test_carton_supplier_portal import setup_portal, supplier_login, accept_all, grant_supplier_permissions
     with fixture.make_client(monkeypatch) as seed:
         original = setup_portal(seed)
+        grant_supplier_permissions(permissions=("carton_asset:read", "carton_asset:manage"))
         with ExitStack() as stack:
             warehouse, supervisor, supplier = [TestClient(seed.app) for _ in range(3)]
             for client in (warehouse, supervisor, supplier): stack.callback(client.close)
             warehouse_profile = fixture.login_as(warehouse, "warehouse_keeper")
             fixture.login_as(supervisor, "carton_supervisor")
             supplier_login(supplier)
+            for account in ("warehouse_keeper", "carton_supervisor"):
+                for permission in ("read", "manage", "confirm"):
+                    fixture.grant_permission_override(account, f"carton_asset:{permission}",
+                        factory_id=FACTORY, department="pmc-warehouse")
             assert warehouse.cookies is not supervisor.cookies and supplier.cookies is not warehouse.cookies
             accept_all(supplier)
             from app.services import carton_procurement as core
@@ -93,6 +100,23 @@ def accept_special(actors, row):
         action="ACCEPT", promised_date="2026-10-20", request_id=uuid4().hex)))
 
 
+def native_mark_order(actors, kind='SAMPLE', *, customer='DICKIE', user=None, accept=True):
+    from test_carton_order_kind import draft
+    client = user or actors.warehouse
+    body = dict(draft(kind), customer_code=customer, order_date='2026-10-01', due_date='2026-10-20')
+    body['lines'] = [dict(body['lines'][0], required_quantity=100)]
+    order = ok(client.post(PROCUREMENT + '/orders', json=body), 201)
+    ok(client.post(PROCUREMENT + '/orders/' + order['order_no'] + '/submit-supplier',
+        json={**SCOPE, 'expected_revision': order['revision']}))
+    portal = ok(actors.supplier.get('/api/carton-supplier/workspace', params=SCOPE))
+    row = next(item for item in portal['orders'] if item['id'] == order['id'])
+    if accept:
+        ok(actors.supplier.put('/api/carton-supplier/commitments/batch', json={**SCOPE, 'lines': [
+            dict(order_line_id=line['id'], issue_id=row['issue_id'], expected_revision=0, promised_date='2026-10-18')
+            for line in row['lines']]}))
+    return row
+
+
 def target(actors, identifier, *, external=False):
     prefix = "/api/carton-supplier/carton-mark" if external else ASSETS
     rows = ok((actors.supplier if external else actors.warehouse).get(prefix + "/binding-targets", params=SCOPE))
@@ -112,7 +136,7 @@ def upload(actors, *, external=False, targets=None, request_id=None, color="whit
             request_id=request_id, targets_json=json.dumps(targets or [])),
             files=[("files", (filename, image(color), "image/png"))])
         return ok(response, 201)[0], request_id
-    options = dict(status="PENDING", sharing_mode="SUPPLIER", request_id=request_id)
+    options = dict(status="PENDING", sharing_mode="SUPPLIER", request_id=request_id, owner_department="pmc-warehouse")
     if targets is not None: options["targets"] = targets
     response = actors.warehouse.post(ASSETS + "/batch", data=dict(factory_id=FACTORY,
         options_json=json.dumps([options])), files=[("files", (filename, image(color), "image/png"))])
@@ -157,11 +181,10 @@ def assert_visible_targets(source, expected):
 
 
 def test_direct_regular_sample_misc_links_replace_clear_without_procurement_or_ready(actors):
-    sample = create_special(actors, priced=True)
-    misc = create_special(actors, "WORKSHOP_MISC")
-    assert not sample["lines"][0]["mark_ready"] and sample["status"] == "READY"
-    sample = ship(actors, sample)
-    misc = ship(actors, misc)
+    from test_carton_unified_deliveries import native_dispatch, EXTERNAL
+    sample = native_mark_order(actors)
+    misc = native_mark_order(actors, 'WORKSHOP_MISC')
+    ok(actors.supplier.post(EXTERNAL, json=native_dispatch(sample, misc)), 201)
     source = upload(actors, targets=[])[0]["asset"]
     assert source["workflow"]["status"] == "PENDING"
     wanted = [target(actors, row_id) for row_id in (actors.order["id"], sample["id"], misc["id"])]
@@ -172,34 +195,41 @@ def test_direct_regular_sample_misc_links_replace_clear_without_procurement_or_r
     assert_visible_targets(linked, expected)
     assert_visible_targets(asset(actors, source["id"], external=True), expected)
     assert linked["workflow"]["status"] == "PENDING"
-    for row in (sample,misc):
-        refreshed = special(actors, row["id"])
-        assert any(item["id"] == source["id"] and not item.get("line_id") for item in refreshed["mark_assets"])
-        assert refreshed["supplier_confirmation"]["status"] == "ACCEPTED"
-    replaced, _ = associate(actors, linked, wanted[:2], external=True)
+    for row in (sample, misc):
+        files = ok(actors.warehouse.get(ASSETS, params={**SCOPE, "order_id": row["id"]}))
+        assert source["id"] in {item["id"] for item in files}
+    associate(actors, linked, wanted[:2], external=True, expected=403)
+    assert asset(actors, source["id"])["revision"] == linked["revision"]
+    replaced, _ = associate(actors, linked, wanted[:2])
     assert_visible_targets(replaced, {("REGULAR",actors.order["id"]),("SAMPLE",sample["id"])})
     assert procurement_facts() == before
-    cleared, _ = associate(actors, replaced, [], external=True)
+    cleared, _ = associate(actors, replaced, [])
     assert_visible_targets(cleared, set())
     assert procurement_facts() == before
-    linked, _ = associate(actors, cleared, wanted, external=True)
+    linked, _ = associate(actors, cleared, wanted)
     assert_visible_targets(linked, expected)
     assert procurement_facts() == before
-    ship(actors, special(actors,sample["id"]), "2")
-    ship(actors, special(actors,misc["id"]), "2")
+    sent = ok(actors.supplier.post(EXTERNAL, json=native_dispatch(sample, misc)), 201)
+    assert {line['order_no'] for line in sent['lines']} == {sample['order_no'], misc['order_no']}
 
 
 def test_missing_marks_dispatch_still_enforces_acceptance_quantity_and_original_regular_import(actors):
-    row = create_special(actors, accepted=False)
-    assert row["lines"][0]["mark_mode"] == "PENDING"
-    ship(actors,row,expected=409)
-    accept_special(actors,row)
-    row=ship(actors,special(actors,row["id"]),"5")
-    ship(actors,row,"96",expected=409)
-    wrong_version = dict(row, current_version_id="historical-version")
-    ship(actors,wrong_version,"1",expected=409)
+    from test_carton_unified_deliveries import native_dispatch, EXTERNAL
+    row = native_mark_order(actors, accept=False)
+    def dispatch(qty, *, issue_id=None):
+        payload = native_dispatch(row)
+        payload["formal_lines"][0].update(quantity=qty, issue_id=issue_id or row["issue_id"])
+        return actors.supplier.post(EXTERNAL, json=payload)
+    assert dispatch("5").status_code == 409
+    ok(actors.supplier.put("/api/carton-supplier/commitments/batch", json={**SCOPE, "lines": [
+        dict(order_line_id=p["id"], issue_id=row["issue_id"], expected_revision=0, promised_date="2026-10-18")
+        for p in row["lines"]]}))
+    ok(dispatch("5"), 201)
+    assert dispatch("96").status_code == 409
+    assert dispatch("1", issue_id="historical-version").status_code in (403, 409)
     from test_carton_supplier_portal import _dongkang_delivery_file
-    current=ok(actors.supplier.get("/api/carton-supplier/workspace",params=SCOPE))["orders"][0]
+    current=next(x for x in ok(actors.supplier.get("/api/carton-supplier/workspace",params=SCOPE))["orders"]
+                 if x["id"] == actors.order["id"])
     original=_dongkang_delivery_file(current,source_price="2")
     files={"file":("东康原单.xlsx",original)}
     preview=ok(actors.supplier.post("/api/carton-supplier/shipments/import-preview",files=files))
@@ -213,7 +243,7 @@ def test_missing_marks_dispatch_still_enforces_acceptance_quantity_and_original_
 
 @pytest.mark.parametrize("external",[False,True])
 def test_upload_and_direct_link_retry_are_atomic_and_recoverable(actors,external):
-    row=create_special(actors)
+    row=native_mark_order(actors)
     targets=[target(actors,row["id"],external=external)]
     bad=[dict(targets[0],expected_revision=targets[0]["expected_revision"]-1)]
     before=ok(actors.warehouse.get(ASSETS,params=SCOPE))
@@ -243,85 +273,52 @@ def test_upload_and_direct_link_retry_are_atomic_and_recoverable(actors,external
 
 
 def test_old_mark_routes_only_append_evidence_and_keep_quote_acceptance(actors):
-    row=create_special(actors,priced=True)
-    source=upload(actors,targets=[])[0]["asset"]
-    before=procurement_facts()
-    data=command(row,mark_mode="EXISTING",asset_id=source["id"],asset_revision=source["revision"])
-    updated=ok(actors.supplier.post(SUP_SPECIAL+f"/{row['id']}/lines/{row['lines'][0]['id']}/mark",json=data))
+    row = native_mark_order(actors)
+    source = upload(actors, targets=[])[0]["asset"]
+    before = procurement_facts()
+    for client, prefix in ((actors.supplier, SUP_SPECIAL), (actors.warehouse, SPECIAL)):
+        data = {**SCOPE, "request_id": uuid4().hex, "expected_revision": 1,
+                "mark_mode": "EXISTING", "asset_id": source["id"], "asset_revision": source["revision"]}
+        response = client.post(prefix + f"/{row['id']}/lines/{row['lines'][0]['id']}/mark", json=data)
+        assert response.status_code in (404, 409)
+        upload_data = {**SCOPE, "request_id": uuid4().hex, "expected_revision": 1, "role": "DRAFT"}
+        response = client.post(prefix + f"/{row['id']}/attachments", data=upload_data,
+                               files={"file": ("pending.png", image("blue"), "image/png")})
+        assert response.status_code in (404, 409)
+    linked, _ = associate(actors, source, [target(actors, row["id"])])
+    assert linked["workflow"]["status"] == "PENDING"
+    assert_visible_targets(linked, {("SAMPLE", row["id"])})
     assert procurement_facts() == before
-    assert not updated["lines"][0]["mark_ready"]
-    assert len(updated["attachments"]) == 1
-    supplier_attachment=updated["attachments"][0]
-    assert supplier_attachment["filename"] == source["file_name"] and supplier_attachment["role"] == "DRAFT"
-    assert ok(actors.supplier.post(SUP_SPECIAL+f"/{row['id']}/lines/{row['lines'][0]['id']}/mark",json=data)) == updated
-    endpoint=SPECIAL+f"/{row['id']}/lines/{row['lines'][0]['id']}/mark"
-    assert actors.warehouse.post(endpoint,json=data | {"request_id":uuid4().hex}).status_code == 409
-    source=asset(actors,source["id"])
-    data=command(row,mark_mode="EXISTING",asset_id=source["id"],asset_revision=source["revision"])
-    updated=ok(actors.warehouse.post(endpoint,json=data))
-    assert len(updated["attachments"]) == 2
-    assert updated["attachments"][-1]["id"] != supplier_attachment["id"]
-    assert ok(actors.warehouse.post(endpoint,json=data)) == updated
-    assert procurement_facts() == before
-    assert asset(actors,source["id"])["workflow"]["status"] == "PENDING"
-    supplier_upload_data=command(row,role="DRAFT")
-    supplier_upload_files={"file":("supplier-pending.png",image("green"),"image/png")}
-    supplier_upload_endpoint=SUP_SPECIAL+f"/{row['id']}/attachments"
-    uploaded=ok(actors.supplier.post(supplier_upload_endpoint,data=supplier_upload_data,files=supplier_upload_files),201)
-    supplier_sources=[item for item in uploaded["mark_assets"] if item["file_name"] == "supplier-pending.png"]
-    assert len(supplier_sources) == 1 and not supplier_sources[0].get("line_id")
-    assert any(item["filename"] == "supplier-pending.png" and item["role"] == "DRAFT" for item in uploaded["attachments"])
-    assert ok(actors.supplier.post(supplier_upload_endpoint,data=supplier_upload_data,files=supplier_upload_files),201) == uploaded
-    assert procurement_facts() == before
-    updated=ok(actors.warehouse.post(SPECIAL+f"/{row['id']}/attachments",data=command(row,role="CONFIRMED"),
-        files={"file":("new-pending.png",image("blue"),"image/png")}),201)
-    assert procurement_facts() == before
-    assert all(item["role"] != "CONFIRMED" for item in updated["attachments"])
-    assert any(item["filename"] == "new-pending.png" and item["role"] == "DRAFT" for item in updated["attachments"])
-    assert any(item["file_name"] == "new-pending.png" for item in updated["mark_assets"])
-    assert updated["status"] == row["status"] and updated["quote_version_id"] == row["quote_version_id"]
-    assert updated["promised_date"] == row["promised_date"]
-    assert updated["supplier_confirmation"]["status"] == "ACCEPTED"
-    assert all(item["workflow"]["status"] != "READY" for item in ok(actors.warehouse.get(ASSETS,params=SCOPE)))
-    ship(actors,updated)
 
 
 def test_special_order_revision_inherits_associations_and_dispatched_files_stay_frozen(actors):
-    row=create_special(actors,priced=True)
-    wanted=[target(actors,row["id"])]
-    original=upload(actors,targets=wanted)[0]["asset"]
-    before=procurement_facts()
-    sent=ship(actors,row)
-    from sqlalchemy import select
+    from test_carton_unified_deliveries import native_dispatch, EXTERNAL
     from app.db import SessionLocal
-    from app.models.carton_special_requests import SpecialShipmentLine
-    with SessionLocal() as db:
-        frozen=[(paper.id,paper.snapshot_json) for paper in db.scalars(select(SpecialShipmentLine))]
-    old_manifest=json.loads(frozen[0][1])["file_manifest"]
-    entry=next(value for value in old_manifest if value.get("asset_id") == original["id"])
+    from app.models.carton_supplier_portal import SupplierShipmentLine
+    from sqlalchemy import select
+    row = native_mark_order(actors)
+    original = upload(actors, targets=[target(actors, row["id"])])[0]["asset"]
+    ok(actors.supplier.post(EXTERNAL, json=native_dispatch(row)), 201)
+
+    def frozen_manifest():
+        with SessionLocal() as db:
+            paper = db.scalars(select(SupplierShipmentLine).where(
+                SupplierShipmentLine.order_line_id == row["lines"][0]["id"])).one()
+            return json.loads(paper.snapshot_json)["file_manifest"]
+    old = frozen_manifest()
+    entry = next(file for file in old if file["asset_id"] == original["id"])
     assert entry["asset_revision"] == original["revision"] and entry["sha256"] == original["sha256"]
-    assert entry.get("line_id","") == ""
-    options=dict(status="PENDING",previous_asset_id=original["id"],previous_revision=original["revision"],request_id=uuid4().hex)
-    revised=ok(actors.warehouse.post(ASSETS+"/batch",data=dict(factory_id=FACTORY,options_json=json.dumps([options])),
-        files=[("files",("new-version.png",image("yellow"),"image/png"))]))[0]["asset"]
-    assert revised and revised["id"] != original["id"]
-    assert_visible_targets(revised,{("SAMPLE",row["id"])})
-    assert revised["workflow"]["status"] == "PENDING"
-    refreshed=special(actors,row["id"])
-    for key in ("current_version_id","quote_version_id","pricing_kind","promised_date","status"):
-        assert refreshed[key] == sent[key]
-    assert refreshed["supplier_confirmation"]["status"] == "ACCEPTED"
-    with SessionLocal() as db:
-        assert [(paper.id,paper.snapshot_json) for paper in db.scalars(select(SpecialShipmentLine))] == frozen
-    downloaded=actors.supplier.get(SUP_ASSETS+f"/{original['id']}/document",params=SCOPE)
+    before = procurement_facts()
+    options = dict(status="PENDING", previous_asset_id=original["id"], previous_revision=original["revision"],
+                   request_id=uuid4().hex)
+    revised = ok(actors.warehouse.post(ASSETS+"/batch", data=dict(factory_id=FACTORY, options_json=json.dumps([options])),
+        files=[("files", ("new-version.png", image("yellow"), "image/png"))]))[0]["asset"]
+    assert revised["id"] != original["id"] and revised["workflow"]["status"] == "PENDING"
+    assert_visible_targets(revised, {("SAMPLE", row["id"])})
+    associate(actors, revised, [])
+    assert frozen_manifest() == old and procurement_facts() == before
+    downloaded = actors.supplier.get(SUP_ASSETS+f"/{original['id']}/document", params=SCOPE)
     assert downloaded.status_code == 200 and downloaded.content == image()
-    assert len(ok(actors.supplier.get(SUP_ASSETS,params=SCOPE))) == 2
-    # The first batch is immutable even if the current reference is replaced/cleared.
-    revised,_=associate(actors,revised,[])
-    with SessionLocal() as db:
-        assert [(paper.id,paper.snapshot_json) for paper in db.scalars(select(SpecialShipmentLine))] == frozen
-    dispatched=actors.supplier.get(SUP_SPECIAL+f"/{row['id']}/attachments/{entry['attachment_id']}",params=SCOPE)
-    assert dispatched.status_code == 200 and dispatched.content == image()
 
 
 def test_legacy_pending_binding_requires_no_separate_approval_and_is_not_auto_migrated(actors):
@@ -345,8 +342,10 @@ def test_legacy_pending_binding_requires_no_separate_approval_and_is_not_auto_mi
     assert len(visible["pending_bindings"]) == 1 and not visible["associations"]
     assert len(asset(actors,source["id"],external=True)["pending_bindings"]) == 1
     before=procurement_facts()
-    linked=ok(actors.supplier.put(SUP_ASSETS+f"/{source['id']}/binding",params=SCOPE,
-        json=dict(revision=visible["revision"],order_ids=[actors.order["id"]])))
+    denied = actors.supplier.put(SUP_ASSETS+f"/{source['id']}/binding",params=SCOPE,
+        json=dict(revision=visible["revision"],order_ids=[actors.order["id"]]))
+    assert denied.status_code == 403, denied.text
+    linked,_=associate(actors,source,[current_target])
     assert_visible_targets(linked,{("REGULAR",actors.order["id"])})
     assert procurement_facts() == before
     from app.models.carton_procurement import CartonAuditEvent
@@ -388,11 +387,13 @@ def test_association_customer_supplier_factory_and_fresh_permission_boundaries(a
     source=upload(actors,targets=[original_target])[0]["asset"]
     ok(actors.supervisor.post(PROCUREMENT+"/customers",json=dict(factory_id=FACTORY,
         customer_code="OTHERCLIENT",customer_name="其他客户")),201)
-    other=create_special(actors,customer_code="OTHERCLIENT",client=actors.supervisor)
+    other=native_mark_order(actors,customer="OTHERCLIENT",user=actors.supervisor)
     other_target=target(actors,other["id"],external=True)
     before=procurement_facts()
     associate(actors,source,[original_target,other_target],client=actors.supervisor,expected=422)
-    associate(actors,source,[original_target,other_target],external=True,expected=422)
+    associate(actors,source,[original_target,other_target],external=True,expected=403)
+    vendor_source=upload(actors,external=True,targets=[original_target],color="blue")[0]["asset"]
+    associate(actors,vendor_source,[original_target,other_target],external=True,expected=422)
     assert asset(actors,source["id"])["revision"] == source["revision"]
     assert procurement_facts() == before
     from sqlalchemy import select
@@ -403,7 +404,7 @@ def test_association_customer_supplier_factory_and_fresh_permission_boundaries(a
             supplier_name="其他供应商",status="ACTIVE",created_at="2026-10-20",updated_at="2026-10-20"))
         db.commit()
     private=ok(actors.supervisor.post(ASSETS+"/batch",data=dict(factory_id=FACTORY,options_json=json.dumps([
-        dict(status="PENDING",sharing_mode="SUPPLIER",supplier_id="MARK-OTHER",targets=[])])),
+        dict(status="PENDING",sharing_mode="SUPPLIER",supplier_id="MARK-OTHER",owner_department="pmc-warehouse",targets=[])])),
         files=[("files",("other-supplier.png",image("red"),"image/png"))]))[0]["asset"]
     assert private
     assert actors.supplier.get(SUP_ASSETS+f"/{private['id']}/document",params=SCOPE).status_code == 404
@@ -415,7 +416,7 @@ def test_association_customer_supplier_factory_and_fresh_permission_boundaries(a
         assert response.status_code in {403,404},response.text
     from test_carton_supplier_portal import revoke_supplier_permission
     revoke_supplier_permission("carton_supplier:edit")
-    associate(actors,source,[],external=True,expected=403)
+    associate(actors,vendor_source,[],external=True,expected=403)
     assert asset(actors,source["id"])["revision"] == source["revision"]
     from app.models.auth import AuthUser
     from app.services import carton_procurement as core
@@ -443,20 +444,18 @@ def test_extra_pending_or_undeclared_marks_dispatch_but_real_receiving_classific
     assert actors.supplier.post(path,json=payload).status_code == 422
     extra["free_confirmed"]=True
     group=ok(actors.supplier.post(path,json=payload),201)
-    row=group["special"][0]
-    assert row["origin"] == "SUPPLIER_EXTRA" and row["lines"][0]["mark_mode"] == "PENDING"
-    assert not row["lines"][0]["mark_ready"]
-    shipment=row["shipments"][0]
-    locations=ok(actors.warehouse.get(PROCUREMENT+"/inventory/locations",params=SCOPE))
-    location=next(value["id"] for value in locations if value["bin_code"]=="A-01")
-    receive=dict(factory_id=FACTORY,request_id=uuid4().hex,expected_revision=0,acceptance_date="2026-10-20",
-        special=[dict(request_id=row["id"],shipment_id=shipment["id"],expected_revision=row["revision"],
-            lines=[dict(shipment_line_id=shipment["lines"][0]["id"],received_quantity="10",
-                location_allocations=[dict(location_id=location,quantity="10")])])])
-    endpoint="/api/carton-unified-deliveries/"+group["id"]+"/receive"
-    assert actors.warehouse.post(endpoint,json=receive).status_code == 422
-    receive["special"][0].update(received_kind="WORKSHOP_MISC",requester_name="实际车间经办人")
-    assert actors.warehouse.post(endpoint,json=receive).status_code == 422
-    receive["special"][0]["workshop_id"]=actors.workshop_id
-    accepted=ok(actors.warehouse.post(endpoint,json=receive))
-    assert accepted["special"][0]["kind"] == "WORKSHOP_MISC"
+    assert not group['special'] and group['lines'][0]['source_type'] == 'AD_HOC_REVIEW'
+    paper = group['lines'][0]
+    locations = ok(actors.warehouse.get(PROCUREMENT + '/inventory/locations', params=SCOPE))
+    location = next(value['id'] for value in locations if value['bin_code'] == 'A-01')
+    line = dict(shipment_line_id=paper['id'], received_quantity='10', unit_price='0',
+        zero_price_kind='FREE', price_action='FREE', price_reason='供应商确认免费', dimension_unit='cm',
+        location_allocations=[dict(location_id=location, quantity='10')])
+    receive = dict(**SCOPE, request_id=uuid4().hex, acceptance_date='2026-10-20',
+                   formal=dict(expected_revision=group['formal']['revision'], lines=[line]))
+    endpoint = '/api/carton-unified-deliveries/' + group['id'] + '/receive'
+    assert actors.warehouse.post(endpoint, json=receive).status_code == 422
+    line.update(no_order_decision='MISC', requested_by='实际车间经办人', workshop_id=actors.workshop_id)
+    accepted = ok(actors.warehouse.post(endpoint, json=receive))
+    assert accepted['lines'][0]['business_kind'] == 'MISC'
+    assert accepted['lines'][0]['receipt_classification']['workshop_id'] == actors.workshop_id

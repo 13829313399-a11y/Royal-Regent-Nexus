@@ -7,7 +7,7 @@ from datetime import timedelta
 import hashlib
 import json
 from types import SimpleNamespace
-from decimal import Decimal, localcontext
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from sqlalchemy import select, func, literal, union_all, cast, JSON, inspect, DateTime, case
 from app.models.cutting_ops import (
     CuttingMaster, CuttingRevision, CuttingOrder, CuttingOrderRevision,
@@ -25,8 +25,8 @@ from app.services.transaction_lock import lock_transaction
 from app.services import cutting_read_batch
 
 
-def paged(rows, page, **extra):
-    return dict(data=rows[(page-1)*50:page*50], total=len(rows), page=page, page_size=50, **extra)
+def paged(rows, page, *, page_size=50, **extra):
+    return dict(data=rows[(page-1)*page_size:page*page_size], total=len(rows), page=page, page_size=page_size, **extra)
 
 
 def sources(db, q=''):
@@ -82,11 +82,12 @@ def scheduling(db, q='', status='', bucket='', page=1, plan_status=''):
         published = data.get('planning', {}).get('published') or {}
         quantity = sum(d['sets'] for t in published.get('tasks', []) for d in t['days'])
         scheduled = bool(quantity and not summary['published_stale'])
+        partial = scheduled and quantity < (data.get('target_sets') or 0)
         stats['total'] += 1
         stats['scheduled' if scheduled else 'unscheduled'] += 1
-        stats['partial'] += int(scheduled and quantity < (data.get('target_sets') or 0))
+        stats['partial'] += int(partial)
         stats['review'] += int(summary['published_stale'])
-        if bucket and bucket != ('scheduled' if scheduled else 'unscheduled'):
+        if bucket and not {'all': True, 'scheduled': scheduled, 'unscheduled': not scheduled, 'partial': partial}.get(bucket):
             continue
         if (page-1)*50 <= len(rows) < page*50:
             current = None if revision is None else dict(version=revision.version, data=data,
@@ -96,6 +97,19 @@ def scheduling(db, q='', status='', bucket='', page=1, plan_status=''):
             rows.append(None)
     return dict(data=[r for r in rows[(page-1)*50:page*50] if r is not None], total=len(rows),
                 page=page, page_size=50, stats=stats)
+
+
+def daily_document(docs, task_id, date):
+    draft_id = None
+    for document_id, document in docs.items():
+        for kind in ('posted', 'draft'):
+            event = document.get(kind)
+            entry = event['data']['entry'] if event else {}
+            if entry.get('kind') == 'daily' and entry.get('task_id') == task_id and entry.get('day') == date:
+                if kind == 'posted':
+                    return document_id
+                draft_id = document_id
+    return draft_id
 
 
 def task_board(db, day, q='', execution='', scope='daily', page=1):
@@ -132,6 +146,9 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
             effective = [d['posted'] for d in docs.values() if d['posted'] and
                 d['posted']['data']['entry']['task_id'] == task_id and d['posted']['data']['entry']['day'] == date]
             reported = any(e['data']['entry']['kind'] == 'daily' for e in effective)
+            # Pin the exact original document so a long history cannot turn a
+            # quick correction into a second daily report on page one.
+            daily_document_id = daily_document(docs, task_id, date)
             due = max((d['day'] for d in days), default='')
             reasons = []
             if task and summary['published_stale']:
@@ -149,7 +166,7 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
             all_rows.append(dict(**order_identity(dispatch), task_id=task_id,
                 task_name=task['name'] if task else context.get('task_name', task_id),
                 resource_name=context.get('resource_name') or (task['resource']['data']['name'] if task else ''),
-                execution=executor, planned=planned, reported=reported, has_fact=bool(effective),
+                execution=executor, planned=planned, reported=reported, has_fact=bool(effective),daily_document_id=daily_document_id,
                 day_completed=balance.get('completed', 0)-old.get('completed', 0),
                 day_handed=balance.get('handed', 0)-old.get('handed', 0),
                 completed=balance.get('completed', 0), target_sets=target,
@@ -160,9 +177,11 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
         unreported=sum(not r['reported'] for r in daily), planned=sum(r['planned'] for r in daily),
         completed=sum(r['day_completed'] for r in all_rows), handed=sum(r['day_handed'] for r in all_rows),
         abnormal=sum(bool(r['reasons']) for r in all_rows), order_changes=order_changes,
+        waiting_acceptance=sum('外发收回待验收' in r['reasons'] for r in all_rows),
         unplanned_facts=sum(r['has_fact'] and not r['planned'] for r in all_rows))
     rows = [r for r in all_rows if
         (scope == 'daily' and r['planned']) or
+        (scope == 'acceptance' and '外发收回待验收' in r['reasons']) or
         (scope == 'abnormal' and r['reasons']) or
         (scope == 'unreported' and r['planned'] and not r['reported']) or
         (scope == 'reported' and r['planned'] and r['reported']) or
@@ -239,15 +258,36 @@ def capture_materials(db, q='', *, costs=False):
         production = (ready, docs, {key: SimpleNamespace(data=row.data) for key, row in versions.items()})
     db.rollback()
     entries = {}
+    sources = usage.wh.SourceIndex()
     for document in documents:
-        usage.wh.apply_entry(stock, entries, document, 'fabric')
+        usage.wh.apply_entry(stock, entries, document, 'fabric', sources)
     snapshot = material_index(entries, history)
     if production is not None:
         snapshot['production'] = production
     return identities, snapshot
 
 
-def inventory(db, q='', execution='', page=1, view='issues'):
+def inventory(db, q='', execution='', page=1, view='issues', *, day=None, material=None, line_id=None, positive_only=False):
+    if line_id is not None:
+        c.require(view == 'orders' and material is not None, '请指定订单明细对应的物料', 422)
+    if view == 'order-balances':
+        c.require(material is not None, '请先选择物料', 422)
+    if view in {'stock', 'order-balances'} or (view == 'orders' and (day is not None or material is not None)):
+        today = usage.wh.business_now().date()
+        day = day or today
+        c.require(day <= today, '业务日期不能晚于今天', 422)
+        if view == 'stock':
+            identities, snapshot = capture_materials(db)
+            return stock_inventory(identities, snapshot, day.isoformat(), q, page, positive_only=positive_only)
+        if view == 'order-balances' or line_id is not None:
+            identities, snapshot = capture_materials(db)
+            matches, selected = material_order_requests(identities, snapshot, day.isoformat(), material, q, execution, line_id)
+            if view == 'order-balances':
+                return order_balances(identities, snapshot, matches, selected, day.isoformat(), page)
+            return order_material_summary(identities, snapshot, day.isoformat(), execution, page,
+                                          material=material, selection=(matches, selected))
+        identities, snapshot = capture_materials(db, q)
+        return order_material_summary(identities, snapshot, day.isoformat(), execution, page, material=material)
     identities, snapshot = capture_materials(db, q)
     rows = []
     units = {}
@@ -272,10 +312,7 @@ def inventory(db, q='', execution='', page=1, view='issues'):
         quantities = ('issued_quantity','received_quantity','returned_quantity','consumed_quantity','loss_quantity','remaining_quantity','unsigned_quantity')
         for row in rows:
             context = row['context']
-            material = context['warehouse_material']
-            key = (row['line_id'], context['dispatch_id'], context['bom_id'], context['bom_version'],
-                context['task_id'], context['resource_id'], context['resource_version'],
-                material['id'], material['revision'], context['unit'])
+            key = material_summary_key(context, context['unit'])
             target = grouped.setdefault(key, dict(row, issue_id='|'.join(map(str,key)), issue_count=0,
                 **{k:'0' for k in quantities}))
             target['issue_count'] += 1
@@ -285,6 +322,188 @@ def inventory(db, q='', execution='', page=1, view='issues'):
                     target[field] = usage.wh.text(Decimal(target[field])+Decimal(row[field]))
         rows = list(grouped.values())
     return paged(rows, page, units={unit: {k: usage.wh.text(v) for k, v in totals.items()} for unit, totals in units.items()})
+
+
+def material_summary_key(context, unit):
+    material = context['warehouse_material']
+    return (context['line_id'], context['dispatch_id'], context['bom_id'], context['bom_version'],
+            context['task_id'], context['resource_id'], context['resource_version'], material['id'], material['revision'], unit)
+
+
+def dated_material_requests(identities, entries, day):
+    order_ids = {identity['line_id'] for identity in identities}
+    return {entry['id']: entry for entry in entries.values()
+            if entry['kind'] == 'REQUEST' and not entry.get('reversed') and entry['business_date'] <= day
+            and entry['data'].get('cutting_request', {}).get('line_id') in order_ids}
+
+
+def dated_material_positions(identities, snapshot, requests, day):
+    entries, history, docs, _, _ = snapshot['projection']
+    issues = {issue['id']: issue for identity in identities for issue in snapshot['issues'].get(identity['line_id'], [])
+              if not issue.get('reversed') and issue['business_date'] <= day and issue['data']['original_id'] in requests}
+    return issues, usage.wh.cutting_return_positions(issues, entries, docs, history, day) if issues else {}
+
+
+def stock_material(request):
+    data = request['data']
+    frozen = data['cutting_request']['warehouse_material']
+    spec, color = frozen.get('spec') or '', frozen.get('color') or ''
+    identity = (frozen['id'], data['item_code'], spec, color, data['unit'])
+    key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+    return dict(key=key, code=data['item_code'], name=data['item_name'], spec=spec, color=color, unit=data['unit'])
+
+
+def stock_inventory(identities, snapshot, day, q, page, *, positive_only=False):
+    entries, *_ = snapshot['projection']
+    requests = dated_material_requests(identities, entries, day)
+    issues, positions = dated_material_positions(identities, snapshot, requests, day)
+    materials = {identifier: stock_material(request) for identifier, request in requests.items()}
+    grouped, matching = {}, set()
+    keyword = q.strip().casefold()
+    with localcontext() as precision:
+        precision.prec = 60
+        for identifier, issue in issues.items():
+            request_id = issue['data']['original_id']
+            material = materials[request_id]
+            frozen = requests[request_id]['data']['cutting_request']
+            key = material['key']
+            if keyword in material['code'].casefold() or keyword in material['name'].casefold():
+                matching.add(key)
+            group = grouped.setdefault(key, dict(material=material, revision=-1, internal=Decimal(0), outsourced=Decimal(0)))
+            revision = frozen['warehouse_material']['revision']
+            if revision > group['revision']:
+                group.update(material=material, revision=revision)
+            group[frozen['execution']] += positions[identifier]['remaining']
+        rows = [dict(**group['material'], internal_quantity=usage.wh.text(group['internal']),
+                     outsourced_quantity=usage.wh.text(group['outsourced']),
+                     total_quantity=usage.wh.text(group['internal'] + group['outsourced']))
+                for key, group in grouped.items()
+                if key in matching and (not positive_only or group['internal'] + group['outsourced'] > 0)]
+    rows.sort(key=lambda row: (row['code'], row['spec'], row['color'], row['unit'], row['key']))
+    return paged(rows, page, day=day)
+
+
+def material_order_requests(identities, snapshot, day, material, q, execution, line_id):
+    """Use the same date, storage and search scope for the list and its evidence."""
+    entries, *_ = snapshot['projection']
+    orders_by_id = {row['line_id']: row for row in identities}
+    keyword = q.strip().casefold()
+    selected, requests = None, {}
+    for identifier, request in dated_material_requests(identities, entries, day).items():
+        item = stock_material(request)
+        if item['key'] != material:
+            continue
+        selected = item
+        frozen = request['data']['cutting_request']
+        row = orders_by_id[frozen['line_id']]
+        if line_id is not None and row['line_id'] != line_id:
+            continue
+        if execution and frozen['execution'] != execution:
+            continue
+        terms = (row['order_no'], row['item_no'], frozen.get('resource_name'))
+        if keyword and not any(keyword in str(value or '').casefold() for value in terms):
+            continue
+        requests[identifier] = request
+    return requests, selected
+
+
+def order_balances(identities, snapshot, requests, material, day, page):
+    issues, positions = dated_material_positions(identities, snapshot, requests, day)
+    groups = {}
+    totals = {'internal': Decimal(0), 'outsourced': Decimal(0)}
+    with localcontext() as precision:
+        precision.prec = 60
+        for request in requests.values():
+            frozen = request['data']['cutting_request']
+            group = groups.setdefault(frozen['line_id'], dict(received=Decimal(0), remaining=Decimal(0), locations={}))
+            location = frozen['execution'], frozen.get('resource_name', '')
+            group['locations'][location] = dict(execution=location[0], name=location[1])
+        for identifier, issue in issues.items():
+            frozen = requests[issue['data']['original_id']]['data']['cutting_request']
+            position = positions[identifier]
+            group = groups[frozen['line_id']]
+            group['received'] += position['received']
+            group['remaining'] += position['remaining']
+            totals[frozen['execution']] += position['remaining']
+        ordered = sorted((row for row in identities if row['line_id'] in groups),
+                         key=lambda row: (-groups[row['line_id']]['remaining'], row['order_no'] or '', row['line_id']))
+        rows = []
+        for identity in ordered:
+            group = groups[identity['line_id']]
+            received, remaining = group['received'], group['remaining']
+            percent = (remaining * 100 / received).quantize(Decimal('0.1'), rounding=ROUND_HALF_UP) if received else None
+            rows.append(dict(**identity, received_quantity=usage.wh.text(received), remaining_quantity=usage.wh.text(remaining),
+                             remaining_percent=usage.wh.text(percent) if percent is not None else None,
+                             locations=list(group['locations'].values())))
+        return paged(rows, page, page_size=20, day=day, material=material, internal_quantity=usage.wh.text(totals['internal']),
+                     outsourced_quantity=usage.wh.text(totals['outsourced']), total_quantity=usage.wh.text(sum(totals.values())))
+
+
+def order_material_summary(identities, snapshot, day, execution, page, *, material=None, selection=None):
+    entries, *_ = snapshot['projection']
+    requests_by_line, requests = {}, {}
+    selected_material = None
+    if selection is not None:
+        requests, selected_material = selection
+    else:
+        for identifier, request in dated_material_requests(identities, entries, day).items():
+            frozen = request['data']['cutting_request']
+            if material:
+                identity = stock_material(request)
+                if identity['key'] != material:
+                    continue
+                selected_material = identity
+            if not execution or frozen['execution'] == execution:
+                requests[identifier] = request
+    for request in requests.values():
+        requests_by_line.setdefault(request['data']['cutting_request']['line_id'], []).append(request)
+    issues, positions = dated_material_positions(identities, snapshot, requests, day)
+    issue_lists = {}
+    for identifier, issue in issues.items():
+        position = positions[identifier]
+        context = usage.issue_context(entries, identifier)
+        issue_lists.setdefault(issue['data']['original_id'], []).append(dict(
+            id=identifier, day=issue['business_date'], quantity=issue['data']['quantity'],
+            batch_id=context['root_batch_id'], lot=context['lot'], roll_no=context['roll_no'], location=context['location'],
+            received_quantity=usage.wh.text(position['received']), returnable_quantity=usage.wh.text(position['returnable']),
+            return_reason=position['reason'], receipts=[dict(id=row['id'], day=row['business_date'], quantity=row['data']['quantity'])
+                                                       for row in position['receipts']]))
+
+    quantities = ('requested_quantity', 'issued_quantity', 'received_quantity', 'returned_quantity',
+                  'consumed_quantity', 'loss_quantity', 'remaining_quantity', 'unsigned_quantity', 'returnable_quantity')
+    grouped, units = {}, {}
+    with localcontext() as precision:
+        precision.prec = 60
+        for identity in identities:
+            for request in requests_by_line.get(identity['line_id'], []):
+                data = request['data']
+                frozen, unit = data['cutting_request'], data['unit']
+                key = material_summary_key(frozen, unit)
+                if key not in grouped:
+                    context = dict(frozen, unit=unit, item_code=data['item_code'], item_name=data['item_name'],
+                                   lot='', roll_no='', location='', root_batch_id='')
+                    grouped[key] = dict(**identity, context=context, issue_id='|'.join(map(str, key)), reversed=False,
+                                        requests=[], issue_count=0, **dict.fromkeys(quantities, Decimal(0)))
+                group = grouped[key]
+                request_issues = issue_lists.get(request['id'], [])
+                group['requests'].append(dict(id=request['id'], day=request['business_date'], quantity=data['quantity'], issues=request_issues))
+                group['requested_quantity'] += Decimal(data['quantity'])
+                group['issue_count'] += len(request_issues)
+                for issue in request_issues:
+                    position = positions[issue['id']]
+                    issued = Decimal(issue['quantity'])
+                    group['issued_quantity'] += issued
+                    group['unsigned_quantity'] += issued - position['received']
+                    for name in ('received', 'returned', 'consumed', 'loss', 'remaining', 'returnable'):
+                        group[f'{name}_quantity'] += position[name]
+        for group in grouped.values():
+            total = units.setdefault(group['context']['unit'], dict.fromkeys(quantities, Decimal(0)))
+            for field in quantities:
+                total[field] += group[field]
+                group[field] = usage.wh.text(group[field])
+    return paged(list(grouped.values()), page, day=day,
+                 units={unit: {key: usage.wh.text(value) for key, value in sums.items()} for unit, sums in units.items()},
+                 **({'material': selected_material} if material else {}))
 
 
 def cost_overview(db, q='', page=1):

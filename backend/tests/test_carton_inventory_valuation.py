@@ -116,13 +116,13 @@ def test_reversing_consumed_missing_price_does_not_erase_unknown_cost():
 
 
 def test_repricing_refreshes_amount_and_quantity_together(db):
-    seed(db, [movement("a", "10", "0")])
+    seed_unpriced_opening(db, [movement("a", "10", "0")])
     current = closing(db)
     db.add(movement("new", "5", "3", at="2026-09-02T09:00:00+08:00")); db.commit()
     confirm_inventory_price(db, "a", CartonInventoryPriceConfirmRequest(
         factory_id="huaxing", unit_price=2, reason="供应商报价核实"), USER)
     assert current.ending_quantity == 15
-    assert current.inbound_quantity == 15
+    assert current.inbound_quantity == 5 and current.adjustment_quantity == 10
     assert current.ending_amount == 35
 
 
@@ -145,6 +145,19 @@ def db(monkeypatch):
 
 def seed(db, rows):
     db.add_all(rows + events_for(rows))
+    db.commit()
+
+
+def seed_unpriced_opening(db, rows):
+    original = rows[0]
+    original.source_type = "HISTORY_INVENTORY"
+    original.movement_type = "ADJUSTMENT"
+    original.source_id = "opening-batch"
+    seed(db, rows)
+    db.add(Audit(id="opening-evidence", factory_id="huaxing", actor_user_id="u", actor_name="User",
+                 event_type="HISTORY_INVENTORY_IMPORTED", entity_type="carton_inventory_import",
+                 entity_id=original.source_id, detail_json=json.dumps({"rows":[{"movement_id":original.id}]}),
+                 created_at=original.occurred_at))
     db.commit()
 
 
@@ -178,7 +191,7 @@ def test_missing_price_blocks_confirmation_even_when_consumed_and_can_be_resolve
     from zoneinfo import ZoneInfo
     monkeypatch.setattr("app.services.carton_procurement.business_now", lambda: datetime(2026, 10, 1, tzinfo=ZoneInfo("Asia/Shanghai")))
     rows = [movement("a", "10", "0", at="2026-08-01T09:00:00+08:00"), movement("b", "-10", "0")]
-    seed(db, rows)
+    seed_unpriced_opening(db, rows)
     current = advance(db, closing(db), "PENDING")
     assert closing_out(db, current).pricing_issues[0].movement_id == "a"
     with pytest.raises(HTTPException, match="计价问题"):
@@ -208,7 +221,7 @@ def test_lock_rechecks_missing_price_added_after_confirmation(db, monkeypatch):
 
 
 def test_explicit_free_price_requires_acknowledgement_and_audited_reason(db):
-    seed(db, [movement("a", "10", "0")])
+    seed_unpriced_opening(db, [movement("a", "10", "0")])
     current = closing(db)
     with pytest.raises(ValueError, match="免费"):
         CartonInventoryPriceConfirmRequest(factory_id="huaxing", unit_price=0, reason="免费供料确认")
@@ -223,7 +236,7 @@ def test_explicit_free_price_requires_acknowledgement_and_audited_reason(db):
 
 
 def test_price_cannot_revalue_any_later_locked_snapshot(db):
-    seed(db, [movement("a", "10", "0")])
+    seed_unpriced_opening(db, [movement("a", "10", "0")])
     current = closing(db)
     current.status = "LOCKED"; db.commit()
     with pytest.raises(HTTPException, match="已锁账"):

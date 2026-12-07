@@ -1,3 +1,8 @@
+/** Format plain decimal text without rounding or converting through Number. */
+export function displayQuantity(value: string): string {
+  return value.includes('.') ? value.replace(/0+$/, '').replace(/\.$/, '') : value
+}
+
 /** Exact positive Decimal text, including historical Python scientific notation. */
 export function multiplyQuantity(value: string, sets: number): string | undefined {
   const match = /^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(value)

@@ -6,7 +6,11 @@ import { getApiErrorMessage } from '@/lib/http'
 
 export interface ManualReviewAsset {
   id: string; factory_id: string; file_name: string; kind: string; revision: number
-  orders: { id: string; customer_name: string; contract_no: string; item_no: string; issue_id?: string }[]
+  orders: { id: string; customer_name: string; contract_no: string; item_no: string; issue_id?: string; document_no?: string; order_no?: string }[]
+}
+function orderLabel(row: ManualReviewAsset['orders'][number]) {
+  const document = row.document_no || row.order_no || row.issue_id || row.id
+  return `${document} · ${row.customer_name || '未填写'} · 合同 ${row.contract_no || '未填写'} · ITEM ${row.item_no || '未填写'}`
 }
 const props = defineProps<{ sources: ManualReviewAsset[]; supplier?: boolean }>()
 const emit = defineEmits<{ choose: []; saved: [id: string] }>()
@@ -46,11 +50,11 @@ onBeforeUnmount(() => { generation++; controller.abort() })
     <button type="button" :disabled="busy" class="mt-4 rounded-lg border px-4 py-2 text-sm disabled:opacity-50" @click="emit('choose')">到资料库选择 PDF / 图片</button>
     <form v-if="sources.length" class="mt-4 space-y-4" @submit.prevent="submit">
       <ol class="list-inside list-decimal rounded-lg bg-slate-50 p-3 text-sm"><li v-for="source in sources" :key="source.id" class="break-all py-1">{{ source.file_name }}</li></ol>
-      <p v-if="orders.length === 1 && order" class="rounded-lg bg-sky-50 p-3 text-sm">{{ order.customer_name }} · 合同 {{ order.contract_no }} · ITEM {{ order.item_no }}</p>
+      <p v-if="orders.length === 1 && order" class="rounded-lg bg-sky-50 p-3 text-sm">{{ orderLabel(order) }}</p>
       <label v-else class="block text-sm font-semibold">本次审核的订单
         <select v-model="orderId" aria-label="人工审核关联订单" :disabled="busy" required class="mt-2 w-full rounded-lg border bg-white p-3">
           <option value="" disabled>请选择原文件共同关联的订单</option>
-          <option v-for="row in orders" :key="row.id" :value="row.id">{{ row.customer_name }} · 合同 {{ row.contract_no }} · ITEM {{ row.item_no }}</option>
+          <option v-for="row in orders" :key="row.id" :value="row.id">{{ orderLabel(row) }}</option>
         </select>
       </label>
       <p v-if="!orders.length" role="alert" class="text-sm text-amber-800">原文件没有共同的明确订单关联，请先在资料库补齐或修正关联。</p>

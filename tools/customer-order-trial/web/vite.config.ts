@@ -14,11 +14,15 @@ export const aliases = [{ find: /^@\/lib\/http$/, replacement: path.join(root, '
 const reused = ['src/components/common/PageHeader.vue', 'src/components/common/SectionPanel.vue',
   'src/features/route-motion/spatialAnchors.ts', 'src/features/route-motion/spatialGeometry.ts',
   'src/components/common/StatusPill.vue', 'src/components/ui/button/Button.vue',
-  'src/components/ui/button/index.ts', 'src/lib/utils.ts', 'src/lib/customerOrderReconciliation.ts', 'src/style.css',
+  'src/components/ui/button/index.ts', 'src/lib/utils.ts', 'src/lib/customerOrderFiles.ts', 'src/lib/customerOrderReconciliation.ts', 'src/style.css',
   'src/components/modules/sales/customer-order-center/CustomerOrderLedger.vue',
   'src/components/modules/sales/customer-order-center/CustomerOrderHistoryImport.vue',
   'src/components/modules/sales/customer-order-center/CustomerOrderSchedule.vue',
   'src/components/modules/sales/customer-order-center/CasdonWorkbookTools.vue',
+  // The shared schedule component imports the online BuzzBee book. localOnly
+  // keeps it unmounted; its HTTP client still resolves to the loopback adapter.
+  'src/components/modules/sales/customer-order-center/BuzzBeeScheduleBook.vue',
+  'src/api/buzzbeeSchedule.ts', 'src/lib/authenticationGeneration.ts',
   'src/api/customerOrderSchedule.ts', 'src/api/casdonWorkbook.ts',
   'src/api/customerOrderLedger.ts', 'src/api/customerOrderHistory.ts', 'src/composables/useDialogFocus.ts']
 const greenToysReused = ['src/components/modules/sales/customer-order-center/CustomerOrderCenterWorkspace.vue',

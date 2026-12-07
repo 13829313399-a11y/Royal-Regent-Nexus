@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import AccountMenu from '@/components/layout/AccountMenu.vue'
-import CartonMarkAssetLibrary from '@/components/CartonMarkAssetLibrary.vue'
 import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
 import CartonSupplierMarkCheck from '@/components/CartonSupplierMarkCheck.vue'
 import CartonSupplierMarkPdf from '@/components/CartonSupplierMarkPdf.vue'
@@ -126,7 +125,7 @@ onMounted(async () => {
           <option :value="ALL_FACTORIES">全部厂区</option>
           <option v-for="member in memberships" :key="member.factory_id" :value="member.factory_id">{{ factoryDisplayName(member.factory_id) }} · {{ member.supplier_name }}</option>
         </select>
-        <button type="button" :disabled="discovering" class="rounded-lg border bg-white px-3 py-2 disabled:opacity-50" @click="refresh()">{{ discovering ? '更新中…' : '刷新' }}</button>
+        <button type="button" :disabled="discovering" class="rounded-lg border bg-white px-3 py-2 disabled:opacity-50" @click="refresh()">{{ discovering ? '正在读取厂区…' : '重新读取服务厂区' }}</button>
         <AccountMenu />
       </div>
       <label v-if="tab === 'library'" class="block w-full text-xs text-slate-600">搜索资料<input v-model="librarySearch" aria-label="顶部搜索" placeholder="搜索客户 / 合同 / 货号 / 文件名" class="mt-1 h-9 w-full rounded-lg border bg-white px-3 text-sm"></label>
@@ -136,12 +135,12 @@ onMounted(async () => {
       <p v-if="discovering" role="status" class="p-4 text-sm text-slate-500">正在查询服务厂区…</p>
       <template v-if="memberships.length && factory && !error && !discovering">
         <nav class="mb-4 flex flex-wrap gap-2" aria-label="供应商箱唛工作区"><button type="button" class="rounded-lg border px-4 py-2" :class="tab === 'library' ? 'bg-teal-700 text-white' : 'bg-white'" @click="tab = 'library'">资料库</button><button type="button" class="rounded-lg border px-4 py-2" :class="tab === 'pdf' ? 'bg-teal-700 text-white' : 'bg-white'" @click="tab = 'pdf'">文档生成 PDF</button><button type="button" class="rounded-lg border px-4 py-2" :class="tab === 'check' ? 'bg-teal-700 text-white' : 'bg-white'" @click="tab = 'check'">核对 / 审核记录</button><button type="button" class="rounded-lg border px-4 py-2" :class="tab === 'review' ? 'bg-amber-700 text-white' : 'bg-white'" @click="tab = 'review'">单 PDF / 图片审核</button></nav>
-        <CartonQuickAssetLibrary v-show="tab === 'library'" v-model:search="librarySearch" :factory-id="factory === ALL_FACTORIES ? '' : factory" audience="supplier" :refresh-key="refreshKey" :supplier-factories="memberFactoryIds" class="mb-4" @changed="load" />
+        <CartonQuickAssetLibrary carton-filters v-show="tab === 'library'" v-model:search="librarySearch" :factory-id="factory === ALL_FACTORIES ? '' : factory" audience="supplier" :refresh-key="refreshKey" :supplier-factories="memberFactoryIds" class="mb-4" @changed="load" />
         <p v-if="reviewMessage" role="status" class="mb-4 rounded-lg bg-teal-50 p-3 text-sm text-teal-800">{{ reviewMessage }}</p>
         <section v-show="tab === 'originals'" data-testid="supplier-original-materials">
           <div class="mb-3 flex flex-wrap items-center justify-between gap-3"><p class="text-sm text-slate-600">选择用于生成 PDF、核对或审核的原件。日常上传、状态和订单关联在“资料库”办理。</p><button type="button" class="rounded-lg border bg-white px-3 py-2 text-sm" @click="tab = sourceReturnTab">返回文档工具</button></div>
           <label class="mb-3 block text-xs text-slate-600">搜索文档原件<input v-model="sourceSearch" aria-label="搜索文档原件" placeholder="客户 / 合同 / 货号 / 文件名" class="mt-1 h-9 w-full rounded-lg border bg-white px-3 text-sm"></label>
-          <CartonMarkAssetLibrary title="选择文档原件" v-model:search="sourceSearch" :key="`${factory}:${refreshKey}`" :factory-id="factory === ALL_FACTORIES ? '' : factory" :supplier-factories="factory === ALL_FACTORIES ? memberFactoryIds : undefined" supplier read-only supplier-check-enabled @supplier-excel="chooseExcel" @supplier-sources="chooseSources" @supplier-review="chooseReview" @supplier-generate-pdf="chooseGeneration" />
+          <CartonQuickAssetLibrary v-if="tab === 'originals'" carton-filters audience="supplier" v-model:search="sourceSearch" :key="`${factory}:${refreshKey}`" :factory-id="factory === ALL_FACTORIES ? '' : factory" :supplier-factories="factory === ALL_FACTORIES ? memberFactoryIds : undefined" read-only source-picker @supplier-excel="chooseExcel" @supplier-sources="chooseSources" @supplier-review="chooseReview" @supplier-generate-pdf="chooseGeneration" />
         </section>
         <CartonSupplierMarkPdf v-show="tab === 'pdf'" :factory-ids="factory === ALL_FACTORIES ? memberFactoryIds : [factory]" :source="generationSource" @choose="chooseOriginals" @saved="load" @check="chooseSources" />
         <CartonMarkManualReview v-show="tab === 'review'" :sources="reviewSources" supplier @choose="chooseOriginals" @saved="reviewSaved" />

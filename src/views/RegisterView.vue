@@ -6,12 +6,13 @@ import AuthField from '@/components/auth/AuthField.vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import AuthRegistrationReceipt from '@/components/auth/AuthRegistrationReceipt.vue'
 import { useRegistrationForm } from '@/composables/useRegistrationForm'
-import { handoffRegistrationUsername } from '@/lib/authAccountPreference'
+import { useLoginUsernameOnReturn } from '@/lib/authAccountPreference'
 const router = useRouter(), route = useRoute()
 const { form, step, organizations, organization, departments, catalogState, catalogNotice, loadCatalog, errors, message, submitting, receipt, submittedSummary, next, submit, restart } = useRegistrationForm()
 const basics = [{ name: 'username', label: '企业账号 / 工号', icon: AtSign, auto: 'username' }, { name: 'display_name', label: '姓名', icon: UserRound, auto: 'name' }, { name: 'phone', label: '手机', icon: Phone, auto: 'tel' }, { name: 'email', label: '邮箱', icon: Mail, auto: 'email' }] as const
 async function back(value: number) { if (submitting.value || value > step.value) return; step.value = value; message.value = ''; await nextTick(); document.querySelector<HTMLElement>('[data-auth-step-title]')?.focus() }
-async function login() { handoffRegistrationUsername(submittedSummary.value.username); await router.push({ name: 'login', query: route.query.redirect ? { redirect: route.query.redirect } : {} }) }
+useLoginUsernameOnReturn(() => receipt.value ? submittedSummary.value.username : '')
+async function login() { await router.push({ name: 'login', query: route.query.redirect ? { redirect: route.query.redirect } : {} }) }
 </script>
 <template>
   <AuthRegistrationReceipt v-if="receipt" :receipt="receipt" :summary="submittedSummary" @login="login" @restart="restart" />

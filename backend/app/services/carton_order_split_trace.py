@@ -1,9 +1,12 @@
 """Read split provenance from exact, customer-bound schedule creation evidence."""
 import json
+from hashlib import sha256
+from weakref import ref
 
-from sqlalchemy import JSON, case, cast, func, select, type_coerce
+from sqlalchemy import JSON, and_, case, cast, func, select, tuple_, type_coerce
 
 from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch
+from app.services.carton_schedule_read import _EvidenceCache, _version_fields
 from app.services.carton_schedule_tracking import customer_key, linked_po_matches, normalized
 
 
@@ -13,6 +16,47 @@ def _object(value):
         return result if isinstance(result, dict) else {}
     except (TypeError, ValueError):
         return {}
+
+
+# Only cache the absence of a split source in an immutable PostgreSQL batch.
+# Positive and ambiguous sources retain the original row and permission checks.
+_NO_SPLITS = _EvidenceCache()
+
+
+def _split_summaries(db, factory, batch_ids):
+    batch = CartonImportBatch
+    raw = batch.parse_summary_json
+    where = (batch.factory_id == factory, batch.id.in_(batch_ids), batch.import_type == "WEEKLY_SCHEDULE")
+    bind = db.get_bind()
+    if bind.dialect.name != "postgresql":
+        return {identifier: _object(payload) for identifier, payload in db.execute(select(batch.id, raw).where(*where))}
+    engine_key = ref(bind.engine)
+    fields = _version_fields()
+    read_only = func.pg_current_xact_id_if_assigned().is_(None)
+    known = []
+    for identifier in batch_ids:
+        version = _NO_SPLITS.recent_version((engine_key, factory, identifier))
+        if version is not None:
+            known.append((identifier, *version))
+    payload = raw
+    if known:
+        unchanged = tuple_(batch.id, batch.status, batch.source_sha256, *fields).in_(known)
+        payload = case((and_(read_only, unchanged), None), else_=raw)
+    result = {}
+    # Metadata and payload are read in one statement. Tuple versions include
+    # table rewrites and uncommitted writes always read their own full content.
+    query = select(batch.id, batch.status, batch.source_sha256, *fields, read_only, payload).where(*where)
+    for identifier, status, source_hash, filenode, xmin, ctid, cacheable, data in db.execute(query):
+        if data is None:
+            continue
+        summary = _object(data)
+        rows = summary.get("rows", [])
+        if isinstance(rows, list) and any(isinstance(row, dict) and str(row.get("split_source") or "").strip() for row in rows):
+            result[identifier] = summary
+        elif cacheable:
+            _NO_SPLITS.put((engine_key, factory, identifier), (status, source_hash, filenode, xmin, ctid),
+                           sha256(data.encode("utf-8")).digest(), ())
+    return result
 
 
 def schedule_split_sources(db, orders):
@@ -48,9 +92,20 @@ def schedule_split_sources(db, orders):
     batch_ids = {detail["batch_id"] for _, detail in evidence}
     if not batch_ids:
         return {}
-    summaries = {batch.id: _object(batch.parse_summary_json) for batch in db.scalars(
-        select(CartonImportBatch).where(CartonImportBatch.factory_id == factory,
-            CartonImportBatch.id.in_(batch_ids), CartonImportBatch.import_type == "WEEKLY_SCHEDULE"))}
+    from app.services.carton_schedule_read import current_read
+
+    read = current_read(db, factory)
+    if read:
+        read.prefetch_batches(batch_ids)
+        summaries = {}
+        for identifier in batch_ids:
+            batch = read.batch(identifier)
+            if batch is not None and batch.import_type == "WEEKLY_SCHEDULE":
+                summary = read.summary(batch)
+                if isinstance(summary, dict):
+                    summaries[identifier] = summary
+    else:
+        summaries = _split_summaries(db, factory, batch_ids)
     candidates = {}
     for order, detail in evidence:
         summary = summaries.get(detail["batch_id"], {})

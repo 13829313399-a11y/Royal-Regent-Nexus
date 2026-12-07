@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, onBeforeRouteUpdate } from 'vue-router'
-import { ArrowLeft, Building2, BookOpen, LayoutDashboard, History, CalendarRange, ClipboardCheck, Boxes, CalendarCheck2, Settings2, Calculator } from '@lucide/vue'
+import { ArrowLeft, Building2, LayoutDashboard, History, CalendarRange, ClipboardCheck, Boxes, CalendarCheck2, Settings2, Calculator } from '@lucide/vue'
 import AccountMenu from '@/components/layout/AccountMenu.vue'
 import CuttingAcceptanceNotice from './CuttingAcceptanceNotice.vue'
-import UsageGuideDialog from '@/components/common/UsageGuideDialog.vue'
 import { Button } from '@/components/ui/button'
 import SectionPanel from '@/components/common/SectionPanel.vue'
-import { cuttingGuideSteps, cuttingGuideTips } from './usageGuide'
-import { CUTTING_BASE, CUTTING_FACTORY, CUTTING_WORKSPACES, isCuttingFactory } from './navigation'
+import { CUTTING_BASE, CUTTING_FACTORY, CUTTING_MAIN_WORKSPACES, cuttingMainWorkspace, isCuttingFactory } from './navigation'
 import { guardCuttingFactory } from './routes'
 import { cuttingApi, type Access } from './api'
 import './workspace.css'
@@ -23,8 +21,8 @@ const samplesAllowed = ref(false)
 const samplePermissions = ref<string[]>([])
 const validFactory = computed(() => isCuttingFactory(route.query.factory))
 const icons = { LayoutDashboard, History, CalendarRange, ClipboardCheck, Boxes, CalendarCheck2, Settings2, Calculator }
-const currentTitle = computed(() => CUTTING_WORKSPACES.find(w => route.path.endsWith(`/${w.path}`))?.title ?? '裁床部')
 const productionRoute = { path: '/modules/production', query: { factory: CUTTING_FACTORY } }
+const compactLabels:Record<string,string> = { dashboard:'工作台', materials:'库存', closing:'月结', master:'资料', activity:'日志' }
 // Parent beforeEnter does not run for query-only or sibling navigation.
 onBeforeRouteUpdate(guardCuttingFactory)
 const authorizationEpoch = ref(0), verifying = ref(true), denied = ref(false), authorizationError = ref('')
@@ -96,27 +94,31 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="validFactory" class="cutting-shell">
+  <div v-if="validFactory" class="cutting-shell" :class="{'cutting-shell-stock':cuttingMainWorkspace(route.path)==='materials'}">
     <a class="cutting-skip" href="#cutting-main">跳到工作区内容</a>
     <header class="cutting-header">
       <CuttingAcceptanceNotice :show-samples="samplesAllowed" :permissions="samplePermissions" />
-      <RouterLink :to="productionRoute" class="cutting-brand" aria-label="裁床部，返回华康 C 生产部">
-        <img :src="logoUrl" alt="华登集团" />
-        <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
-      </RouterLink>
-      <RouterLink :to="productionRoute" class="cutting-back"><ArrowLeft :size="16" aria-hidden="true" />生产部</RouterLink>
+      <div class="cutting-header-identity">
+        <Button as-child variant="outline" size="icon-lg" class="cutting-back">
+          <RouterLink :to="productionRoute" aria-label="返回生产部" title="返回生产部">
+            <ArrowLeft class="size-5" aria-hidden="true" />
+          </RouterLink>
+        </Button>
+        <div class="cutting-brand">
+          <img :src="logoUrl" alt="华登集团" />
+          <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
+        </div>
+      </div>
       <span class="cutting-factory"><Building2 :size="17" aria-hidden="true" />华康 C</span>
-      <UsageGuideDialog spatial :title="currentTitle" description="华康 C 裁床部 · 按当前岗位权限办理，原单与更正全程保留。" :steps="cuttingGuideSteps" :tips="cuttingGuideTips">
-        <template #trigger><Button variant="outline" class="cutting-help"><BookOpen :size="17" aria-hidden="true" />使用说明</Button></template>
-      </UsageGuideDialog>
       <AccountMenu compact />
     </header>
     <nav class="cutting-rail" aria-label="裁床工作区导航">
-      <RouterLink v-for="workspace in CUTTING_WORKSPACES" :key="workspace.path"
+      <RouterLink v-for="workspace in CUTTING_MAIN_WORKSPACES" :key="workspace.path"
         :to="{ path: `${CUTTING_BASE}/${workspace.path}`, query: { factory: CUTTING_FACTORY } }"
-        :aria-label="workspace.title" :aria-current="route.path === `${CUTTING_BASE}/${workspace.path}` ? 'page' : undefined">
+        :aria-label="workspace.title" :aria-current="cuttingMainWorkspace(route.path) === workspace.path ? 'page' : undefined">
         <component :is="icons[workspace.icon]" :size="21" aria-hidden="true" />
-        <span>{{ workspace.path === 'planning' ? '生产排期' : workspace.short }}</span>
+        <span class="cutting-rail-label">{{ workspace.short }}</span>
+        <span class="cutting-rail-compact" aria-hidden="true">{{ compactLabels[workspace.path] }}</span>
       </RouterLink>
     </nav>
     <main ref="main" id="cutting-main" data-rr-motion-focus class="cutting-main" tabindex="-1">

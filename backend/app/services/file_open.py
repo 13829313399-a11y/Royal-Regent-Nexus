@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 
-def open_path(path: str) -> str:
+def open_path(path: str, *, require_launch: bool = False) -> str:
     target = str(path)
     try:
         if sys.platform.startswith('win'):
@@ -20,27 +20,19 @@ def open_path(path: str) -> str:
         else:
             subprocess.Popen(['xdg-open', target])
     except OSError:
-        pass
+        if require_launch:
+            raise
     return target
 
 
-def open_bytes(filename: str, content: bytes) -> str:
+def open_bytes(filename: str, content: bytes, *, require_launch: bool = False) -> str:
     safe_name = Path(filename or 'document').name
     stem, suffix = os.path.splitext(safe_name)
     folder = Path(tempfile.gettempdir()) / 'royal-regent-open'
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f'{stem}-{datetime.now().strftime("%Y%m%d%H%M%S")}-{uuid4().hex[:6]}{suffix}'
     target.write_bytes(content)
-    try:
-        if sys.platform.startswith('win'):
-            os.startfile(str(target))  # type: ignore[attr-defined]
-        elif sys.platform == 'darwin':
-            subprocess.Popen(['open', str(target)])
-        else:
-            subprocess.Popen(['xdg-open', str(target)])
-    except OSError:
-        pass
-    return str(target)
+    return open_path(str(target), require_launch=require_launch)
 
 
 def _format_cell(value: object, num_fmt: str = '') -> str:

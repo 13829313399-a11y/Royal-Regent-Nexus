@@ -3,11 +3,10 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { http, getApiErrorMessage } from '@/lib/http'
 import type { PortalOrder } from '@/api/cartonSupplierPortal'
-import type { SpecialRequest } from '@/api/cartonSpecialRequests'
 import { factoryContexts } from '@/data/enterpriseMock'
 import { createRandomUuid } from '@/lib/randomUuid'
 const factoryName = (id: string) => factoryContexts.find(item => item.id === id)?.name || id
-const props = defineProps<{ factories: { factory_id: string; supplier_name: string }[]; orders: (PortalOrder & { factory_id: string })[]; requests: SpecialRequest[]; initialFactory?: string; viewerKey: string }>()
+const props = defineProps<{ factories: { factory_id: string; supplier_name: string }[]; orders: (PortalOrder & { factory_id: string })[]; initialFactory?: string; viewerKey: string }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 const auth = useAuthStore(), factory = ref(props.initialFactory || props.factories[0]?.factory_id || '')
 const note = ref(''), day = ref(new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })), error = ref(''), busy = ref(false), query = ref('')
@@ -17,20 +16,15 @@ type Extra = { key: string; packaging_type: string; paper_quality: string; speci
 const extras = ref<Extra[]>([])
 let generation = 0, retry: { fingerprint: string; id: string } | null = null
 const canEdit = computed(() => props.factories.some(item => item.factory_id === factory.value) && auth.can('carton_supplier:edit', '*', '*') && auth.can('carton_supplier:edit', factory.value, '*'))
-const candidates = computed(() => [
-  ...props.orders.filter(order => order.factory_id === factory.value).flatMap(order => order.lines.filter(line => Number(line.remaining_to_ship) > 0).map(line => ({
-    key: `formal:${line.id}`, kind: 'FORMAL' as const, id: line.id, order, request: null,
-    label: `正单 · ${order.order_no} · ${order.customer_name} · ${order.item_no} · ${line.packaging_type}`,
+const candidates = computed(() => props.orders.filter(order => order.factory_id === factory.value).flatMap(order => {
+  const label = order.order_kind === 'SAMPLE' ? '样板单' : order.order_kind === 'WORKSHOP_MISC' ? '杂单' : '正单'
+  return order.lines.filter(line => Number(line.remaining_to_ship) > 0).map(line => ({
+    key: `formal:${line.id}`, id: line.id, order,
+    label: `${label} · ${order.order_no} · ${order.customer_name || '未填写'} · ${line.item_no || order.item_no || '未填写'} · ${line.packaging_type}`,
     specification: `${line.paper_quality} · ${line.specification}`, remaining: line.remaining_to_ship, unit: line.unit,
     blocked: line.shipping_blocked_reason || (!line.accepted ? '请先确认接单和承诺交期' : order.awaiting_issue || ['CANCELLED', 'RETURNED'].includes(order.status) ? '当前订单不可发货' : ''),
-  }))),
-  ...props.requests.filter(request => request.factory_id === factory.value && !['DRAFT', 'SUBMITTED', 'CANCELLED'].includes(request.status)).flatMap(request => request.lines.filter(line => Number(line.remaining_to_ship ?? line.remaining_quantity ?? line.quantity) > 0).map(line => ({
-    key: `special:${line.id}`, kind: 'SPECIAL' as const, id: line.id!, order: null, request,
-    label: `${request.kind === 'SAMPLE' ? '样板单' : request.kind === 'WORKSHOP_MISC' ? '杂单' : '历史赠送'} · ${request.request_no} · ${line.item_no || request.requester_name} · ${line.packaging_type}`,
-    specification: `${line.paper_quality} · ${line.specification}`, remaining: line.remaining_to_ship ?? line.remaining_quantity ?? line.quantity, unit: line.unit,
-    blocked: !request.permissions.can_ship ? '当前需求不可发货，请核对接单及订单状态' : '',
-  }))),
-])
+  }))
+}))
 const visible = computed(() => candidates.value.filter(row => !query.value.trim() || `${row.label} ${row.specification}`.toLowerCase().includes(query.value.trim().toLowerCase())))
 watch(candidates, rows => { for (const row of rows) drafts[row.key] ??= { selected: false, quantity: row.remaining, price: '', free: false } }, { immediate: true })
 watch(() => [factory.value, props.viewerKey, canEdit.value], () => { generation++; retry = null; busy.value = false; error.value = ''; note.value = ''; extras.value = []; query.value = ''; for (const key of Object.keys(drafts)) delete drafts[key]; for (const row of candidates.value) drafts[row.key] = { selected: false, quantity: row.remaining, price: '', free: false } }, { flush: 'sync' })
@@ -46,15 +40,9 @@ async function save() {
   if (!note.value.trim() || !day.value || !selected.length && !extras.value.length) { error.value = '请填写送货单号、日期，并选择本次送货纸品。'; return }
   if (selected.some(row => row.blocked || !validQuantity(drafts[row.key]!.quantity) || Number(drafts[row.key]!.quantity) > Number(row.remaining) || !validPrice(drafts[row.key]!.price, drafts[row.key]!.free))) { error.value = '请核对所选明细：数量不得超过待发数，单价必须填写，零价须勾选本行免费；接单及订单状态须允许发货。'; return }
   if (extras.value.some(row => !row.paper_quality.trim() || !row.specification.trim() || !row.packaging_type.trim() || !row.unit.trim() || !row.purpose.trim() || !validQuantity(row.quantity) || !validPrice(row.unit_price, row.free_confirmed))) { error.value = '额外纸品须填写纸质、规格、单位、数量、用途和单价，零价须确认免费。'; return }
-  const special = new Map<string, { id: string; expected_revision: number; version_id: string; lines: { line_id: string; quantity: string; unit_price: string; free_confirmed: boolean }[] }>()
-  for (const row of selected.filter(row => row.kind === 'SPECIAL')) {
-    const request = row.request!, draft = drafts[row.key]!
-    const group = special.get(request.id) ?? { id: request.id, expected_revision: request.revision, version_id: request.current_version_id, lines: [] }
-    group.lines.push({ line_id: row.id, quantity: String(draft.quantity), unit_price: String(draft.price), free_confirmed: Number(draft.price) === 0 && draft.free }); special.set(request.id, group)
-  }
   const body = { factory_id: factory.value, delivery_note_no: note.value.trim(), delivery_date: day.value,
-    formal_lines: selected.filter(row => row.kind === 'FORMAL').map(row => ({ order_line_id: row.id, issue_id: row.order!.issue_id, quantity: String(drafts[row.key]!.quantity), unit_price: String(drafts[row.key]!.price), free_confirmed: Number(drafts[row.key]!.price) === 0 && drafts[row.key]!.free })),
-    special_requests: [...special.values()], extra_lines: extras.value.map(({ key: _key, ...row }) => ({ ...row, free_confirmed: Number(row.unit_price) === 0 && row.free_confirmed })),
+    formal_lines: selected.map(row => ({ order_line_id: row.id, issue_id: row.order.issue_id, quantity: String(drafts[row.key]!.quantity), unit_price: String(drafts[row.key]!.price), free_confirmed: Number(drafts[row.key]!.price) === 0 && drafts[row.key]!.free })),
+    extra_lines: extras.value.map(({ key: _key, ...row }) => ({ ...row, free_confirmed: Number(row.unit_price) === 0 && row.free_confirmed })),
   }
   const fingerprint = JSON.stringify(body)
   if (retry?.fingerprint !== fingerprint) retry = { fingerprint, id: createRandomUuid() }

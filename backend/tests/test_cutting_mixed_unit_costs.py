@@ -92,6 +92,45 @@ def confirm(p):
     return read(p, True)['cost_allocation']['groups'][0]
 
 
+def test_order_material_summary_counts_pending_requests_and_keeps_original_batches_and_units(mixed):
+    p = mixed
+    requested = send(p, 'request', request_body(p) | dict(row=0, quantity='3', business_date='2026-10-11'))
+    first = warehouse_post(p, 'ISSUE', original_id=requested['id'], batch_id=p.stock_id, quantity='1', counterparty='R01', business_date='2026-10-11')
+    second = warehouse_post(p, 'ISSUE', original_id=requested['id'], batch_id=p.stock_id, quantity='1', counterparty='R01', business_date='2026-10-12')
+    receipt = send(p, 'receive', decision(p, first, quantity='0.4') | dict(business_date='2026-10-12'))
+    pending = send(p, 'request', request_body(p) | dict(row=1, material_id='fabric-kg', quantity='1.25', business_date='2026-10-11'))
+    url = BASE + '/workspace/inventory'
+    params = dict(factory_id='huakang-c', view='orders')
+    revision = warehouse_view(p)['revision']
+
+    earlier = ok(p.get(url, params=params | dict(day='2026-10-11')))
+    assert earlier['units']['米']['requested_quantity'] == '5'
+    assert earlier['units']['米']['issued_quantity'] == '3'
+    assert earlier['units']['米']['received_quantity'] == '2'
+    assert earlier['units']['米']['returnable_quantity'] == '2'
+    assert earlier['units']['公斤']['requested_quantity'] == '4.25'
+    assert earlier['units']['公斤']['issued_quantity'] == '3'
+    assert earlier['units']['公斤']['received_quantity'] == '3'
+
+    current = ok(p.get(url, params=params | dict(day='2026-10-12', execution='internal')))
+    assert current['day'] == '2026-10-12'
+    assert current['total'] == 2 and set(current['units']) == {'米', '公斤'}
+    meter = next(row for row in current['data'] if row['context']['unit'] == '米')
+    assert (meter['issued_quantity'], meter['received_quantity'], meter['unsigned_quantity'], meter['returnable_quantity']) == ('4', '2.4', '1.6', '2.4')
+    trace = next(row for row in meter['requests'] if row['id'] == requested['id'])
+    assert [item['id'] for item in trace['issues']] == [first['id'], second['id']]
+    assert trace['issues'][0]['batch_id'] == p.stock_id
+    assert trace['issues'][0]['receipts'] == [dict(id=receipt['id'], day='2026-10-12', quantity='0.4')]
+    assert trace['issues'][1]['receipts'] == []
+    kilo = next(row for row in current['data'] if row['context']['unit'] == '公斤')
+    assert next(row for row in kilo['requests'] if row['id'] == pending['id'])['issues'] == []
+    assert ok(p.get(url, params=params | dict(day='2026-10-09')))['data'] == []
+    assert ok(p.get(url, params=params | dict(day='2026-10-12', execution='outsourced')))['data'] == []
+    assert ok(p.get(url, params=params | dict(day='2026-10-12', q='nonexistent-order')))['data'] == []
+    assert p.get(url, params=params | dict(day='2100-01-01')).status_code == 422
+    assert warehouse_view(p)['revision'] == revision
+
+
 def test_mixed_units_reconcile_returns_cents_corrections_and_currency_without_conversion(mixed):
     p = mixed
     stock = warehouse_view(p)['stock']

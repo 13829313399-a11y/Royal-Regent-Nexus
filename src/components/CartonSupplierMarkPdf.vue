@@ -283,14 +283,14 @@ onBeforeUnmount(() => { generation++; controller.abort(); clearPreview() })
       <p v-else-if="!readerAvailable" role="status" class="rounded-lg bg-amber-50 p-3 text-amber-900">{{ customerTemplateId ? '客户模板图片读稿尚未就绪，请联系管理员检查连接和模板素材。' : aiStatus?.message || '读稿服务暂不可用，可在生成设置中选择原版导出。' }}</p>
       <label v-else class="flex items-start gap-2 leading-6 text-slate-600"><input v-model="aiConsent" type="checkbox" aria-label="同意发送本单文字备注和图片给 DeepSeek" :disabled="busy" class="mt-1.5 shrink-0"><span>{{ selected ? '同意将本单必要文字和备注交给 DeepSeek 读稿。' : '同意将所选工作表的必要文字、备注及图片交给 DeepSeek 联合理解；选择客户模板时会附上无历史订单数据的模板参考图。' }}点击生成时读取一次，修改预览不再调用。</span></label>
     </div>
-    <p v-if="selected" class="mt-3 rounded-lg bg-teal-50 p-3 text-sm text-teal-900">已关联 {{ selected.customer_name }} · 合同 {{ selected.contract_no }} · PO {{ selected.customer_po || '未填写' }} · ITEM {{ selected.item_no }}，生成后按原流程保存到资料库。</p>
+    <p v-if="selected" class="mt-3 rounded-lg bg-teal-50 p-3 text-sm text-teal-900">已关联 {{ selected.document_no }} · {{ selected.customer_name || '未填写' }} · 合同 {{ selected.contract_no || '未填写' }} · PO {{ selected.customer_po || '未填写' }} · ITEM {{ selected.item_no || '未填写' }}，生成后按原流程保存到资料库。</p>
     <p v-if="busy && stage" role="status" class="mt-3 text-sm text-teal-800">{{ stage }}</p>
     <p v-if="sheetInfo && worksheets.length < sheetInfo.worksheets.length" class="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">本次仅选中 {{ worksheets.length }} / {{ sheetInfo.worksheets.length }} 张工作表，请在生成设置中确认读取范围。</p>
     <details :open="advancedOpen" class="mt-4 rounded-lg border p-3 text-sm" aria-label="生成设置" @toggle="advancedOpen = ($event.target as HTMLDetailsElement).open">
       <summary class="cursor-pointer font-semibold">生成设置（选填）</summary>
     <details v-if="orders.length" class="mt-4 rounded-lg border p-3 text-sm">
-      <summary class="cursor-pointer font-semibold">关联采购订单（选填）{{ selected ? ` · ${selected.contract_no}` : '' }}</summary>
-      <label class="mt-3 block">采购订单<select v-model="orderId" aria-label="PDF 生成订单" :disabled="busy || loading || !canWrite" class="mt-1 block w-full rounded-lg border bg-white p-2"><option value="">暂不关联，先生成审阅稿</option><option v-for="order in choices" :key="order.id" :value="order.id">{{ order.customer_name }} · {{ order.contract_no }} · {{ order.item_no }} · {{ order.document_no }}</option></select></label>
+      <summary class="cursor-pointer font-semibold">关联采购订单（选填）{{ selected ? ` · ${selected.document_no}` : '' }}</summary>
+      <label class="mt-3 block">采购订单<select v-model="orderId" aria-label="PDF 生成订单" :disabled="busy || loading || !canWrite" class="mt-1 block w-full rounded-lg border bg-white p-2"><option value="">暂不关联，先生成审阅稿</option><option v-for="order in choices" :key="order.id" :value="order.id">{{ order.document_no }} · {{ order.customer_name || '未填写' }} · {{ order.contract_no || '未填写' }} · {{ order.item_no || '未填写' }}</option></select></label>
     </details>
     <label class="mt-4 block text-sm font-semibold">生成方式<select v-model="engine" aria-label="PDF 生成方式" :disabled="busy || layoutLoading || editingLayout" class="mt-1 block w-full rounded-lg border bg-white p-2 sm:max-w-md"><option v-if="!selected" value="excel_original">按 Excel 原版导出（不读取制版备注）</option><option v-if="selected" value="customer_layout">客户固定模板</option><option value="deepseek_zumiez">{{ selected ? 'DeepSeek · Zumiez 原稿与备注' : 'DeepSeek · 读取原稿并核对' }}</option></select></label>
     <p v-if="!selected" class="mt-2 text-xs leading-5 text-slate-500">先预览、下载，不自动入库或提交审核。需要入库时再上传到资料库并关联订单；全部厂区范围也可直接使用新 Excel 生成。</p>

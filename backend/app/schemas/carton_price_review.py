@@ -17,8 +17,6 @@ class Propose(Command):
 
     @model_validator(mode="after")
     def explicit_price(self):
-        if len(self.reason) < 4:
-            raise ValueError("核价或更正须填写至少四字原因")
         if self.proposed_unit_price == 0 and not self.free_confirmed:
             raise ValueError("零单价须明确确认免费")
         if self.free_confirmed and self.proposed_unit_price != 0:

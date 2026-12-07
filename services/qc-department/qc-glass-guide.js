@@ -113,21 +113,6 @@
     }
   }
 
-  function reviewToolbarGap(controls, host, anchor, width, height) {
-    const top = anchor.top + (anchor.height - height) / 2;
-    const occupied = [...controls.querySelectorAll('.qis-review-tabs,.qis-review-selects,.qis-review-search,.qis-review-batch-actions')]
-      .map(el => el.getBoundingClientRect())
-      .filter(rect => rect.width && rect.top < top + height && rect.bottom > top)
-      .sort((a, b) => b.right - a.right);
-    let right = anchor.left - 8;
-    for (const rect of occupied) {
-      if (rect.left >= right) continue;
-      if (rect.right + width + 8 <= right) break;
-      right = rect.left - 8;
-    }
-    return right - width < host.left + 8 ? null : {left:right - width - host.left, top:top - host.top};
-  }
-
   function followAnchor(host, rootEl, {mode, anchor, controls, mobile, onPlace}) {
     const img = mode === 'photo' ? host.querySelector('img') : null;
     const balloon = rootEl.querySelector('.qc-guide-balloon');
@@ -138,7 +123,7 @@
     let fallbackTimer = null;
 
     function position() {
-      if (!rootEl.isConnected) return;
+      if (!rootEl.isConnected || (mobile && doc.visibilityState === 'hidden')) return;
       const hostRect = host.getBoundingClientRect();
       const anchorRect = anchor.getBoundingClientRect();
       if (!hostRect.width || !anchorRect.width) return;
@@ -148,6 +133,7 @@
         const bodyW0 = Math.ceil(copyEl.offsetWidth || 256);
         const imgRect = img ? img.getBoundingClientRect() : null;
         const hasPhoto = Boolean(imgRect && imgRect.height > 20);
+        if (mobile && img && !img.naturalWidth) return;
         if (img && !hasPhoto && !photoFallback && root.ResizeObserver) return;
         const gap = hasPhoto ? imgRect.top - anchorRect.bottom : 999;
         const toolbarRight = anchorRect.right - hostRect.left;
@@ -155,8 +141,11 @@
         const canSitBeside = toolbarRight + 6 + NECK + bodyW0 + 10 <= hostRect.width;
         const fitsBelow = gap >= bodyH + NECK + 8;
         const beside = !fitsBelow && canSitBeside;
-        rootEl.classList.toggle('qc-guide-no-room', !fitsBelow && !beside);
-        if (!fitsBelow && !beside) return;
+        // On a narrow phone use the original floating hint below the tools.
+        // Its layer ignores touch and does not take space away from the image.
+        const noRoom = !mobile && !fitsBelow && !beside;
+        rootEl.classList.toggle('qc-guide-no-room', noRoom);
+        if (noRoom) return;
 
         if (beside !== lastBeside) {
           lastBeside = beside;
@@ -192,15 +181,10 @@
         const desiredRight = Math.min(hostRect.width - 4, anchorRect.right - hostRect.left + 8);
         const left = clamp(desiredRight - bodyW, 8, Math.max(8, hostRect.width - bodyW - 8));
         const top = ay + 3;
-        const table = host.querySelector('#reviewTableWrap')?.getBoundingClientRect();
-        const needsGap = table?.height && hostRect.top + top + bodyH + NECK + 4 > table.top;
-        const gap = needsGap ? reviewToolbarGap(controls, hostRect, anchorRect, bodyW + NECK, bodyH) : null;
-        rootEl.classList.toggle('qc-guide-no-room', needsGap && !gap || bodyW > hostRect.width - 16);
-        if (rootEl.classList.contains('qc-guide-no-room')) return;
-        const neckPos = gap ? bodyH / 2 : clamp(ax - left, 26, Math.max(26, bodyW - 26));
-        applyBalloonGeometry(balloon, {side: gap ? 'right' : 'top', bodyW, bodyH, neckPos});
-        balloon.style.left = `${Math.round(gap?.left ?? left)}px`;
-        balloon.style.top = `${Math.round(gap?.top ?? top)}px`;
+        const neckPos = clamp(ax - left, 26, Math.max(26, bodyW - 26));
+        applyBalloonGeometry(balloon, {side: 'top', bodyW, bodyH, neckPos});
+        balloon.style.left = `${Math.round(left)}px`;
+        balloon.style.top = `${Math.round(top)}px`;
       }
 
       if (!placed) {
@@ -220,6 +204,7 @@
     position();
     schedulePosition();
     img?.addEventListener('load', schedulePosition);
+    if (mobile) doc.addEventListener('visibilitychange', schedulePosition);
     const observer = root.ResizeObserver ? new root.ResizeObserver(position) : null;
     observer?.observe(host);
     observer?.observe(anchor);
@@ -230,6 +215,7 @@
       root.clearTimeout(fallbackTimer);
       observer?.disconnect();
       img?.removeEventListener('load', schedulePosition);
+      if (mobile) doc.removeEventListener('visibilitychange', schedulePosition);
     };
   }
 
@@ -305,7 +291,7 @@
     }
 
     const stopFollow = followAnchor(host, bar, {mode, anchor, controls, mobile, onPlace: startLifecycle});
-    if (!root.ResizeObserver) startLifecycle();
+    if (!root.ResizeObserver && !mobile) startLifecycle();
 
     function destroy() {
       root.clearTimeout(timer);
@@ -334,7 +320,7 @@
   function photo(toolbar, {actor, mobile = false} = {}) {
     if (!actor || !toolbar?.parentElement) return null;
     const memory = photoMemory(actor);
-    if (memory.complete || (memory.count || 0) >= 2) return null;
+    if (!mobile && (memory.complete || (memory.count || 0) >= 2)) return null;
     const pulse = [
       toolbar.querySelector('[data-mark-tool="arrow"]'),
       toolbar.querySelector('[data-mark-tool="circle"]'),
@@ -345,7 +331,7 @@
       anchor: toolbar,
       mobile,
       pulse,
-      onShown: () => rememberPhoto(actor, {count: (memory.count || 0) + 1}),
+      onShown: mobile ? undefined : () => rememberPhoto(actor, {count: (memory.count || 0) + 1}),
       copy: photoCopy(mobile, false),
     });
   }

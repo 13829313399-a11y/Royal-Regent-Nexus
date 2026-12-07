@@ -169,8 +169,17 @@ def test_duplicate_link_and_malformed_json_are_blockers():
 def test_missing_source_cost_stays_unpriced_even_after_later_confirmation():
     rows, evidence = baseline(price="0")
     assert value_movements(rows, evidence).errors
+    legacy_confirmation = event(5, "INVENTORY_PRICE_CONFIRMED", rows[0].id, {"unit_price": "2"})
+    assert value_movements(rows, evidence + [legacy_confirmation]).errors
+    frozen_link = evidence[2].detail_json
     evidence.append(event(5, "INVENTORY_PRICE_CORRECTED", rows[0].id, {"unit_price": "2"}))
-    assert value_movements(rows, evidence).errors
+    corrected = value_movements(rows, evidence)
+    assert not corrected.errors and not corrected.unpriced_pools
+    assert corrected.amounts[rows[1].id] == -20
+    assert corrected.amounts[rows[2].id] == 20
+    assert rows[2].unit_price == 0
+    assert evidence[2].detail_json == frozen_link
+    assert json.loads(frozen_link)["settlement_unit_price"] == "0"
 
 
 def test_confirmed_zero_cost_can_be_restored_without_inventing_missing_price():

@@ -136,74 +136,79 @@ def test_b_sources_original_excel_independent_commitments_capacity_and_responsib
 
 
 def test_special_short_close_zero_arrival_and_receipt_reversal_preserve_real_quantities(monkeypatch):
-    from test_carton_special_requests import BASE, SUP, setup, created, command, ok, ship, receive_body
+    from test_carton_special_requests import setup, ok, FACTORY
     from test_carton_supplier_portal import supplier_login
+    from test_carton_unified_deliveries import EXTERNAL, INTERNAL, issued_sample, native_dispatch, native_acceptance
     with make_client(monkeypatch) as client:
-        place = setup(client); row = created(client)
+        place = setup(client)
+        order = issued_sample(client)
+        group = ok(client.post(EXTERNAL, json=native_dispatch(order)), 201)
+        login_as(client, 'admin')
+        url = INTERNAL + '/' + group['id']
+        data = native_acceptance(group, place, '8')
+        data['formal']['remaining_action'] = 'CLOSE'
+        done = ok(client.post(url + '/receive', json=data))
+        assert ok(client.post(url + '/receive', json=data)) == done
+        line = done['lines'][0]
+        assert D(line['received_quantity']) == 8 and D(line['closed_quantity']) == 2 and D(line['remaining_quantity']) == 0
+        pending = '/api/carton-supplier/internal/shipments/pending'
+        scope = {'factory_id': FACTORY}
+        assert ok(client.get(pending, params=scope))['total'] == 0
+        current_order = ok(client.get('/api/carton-unified-orders', params=dict(**scope, kind='SAMPLE', search=order['order_no'])))['items'][0]['order']
+        assert D(current_order['lines'][0]['required_quantity']) == 100
+        receipt_url = '/api/carton-procurement/receipts/' + done['receipts'][0]['receipt_id']
+        receipt = ok(client.get(receipt_url, params=scope))
+        ok(client.post(receipt_url + '/reverse', json=dict(**scope, expected_revision=receipt['revision'], reason='核对实际收料重新登记')))
+        current = ok(client.get(url, params=scope))
+        line = current['lines'][0]
+        assert current['requires_correction']
+        assert D(line['receivable_quantity']) == 8 and D(line['closed_quantity']) == 2 and D(line['received_quantity']) == 0
+        assert ok(client.get(pending, params=scope))['total'] == 1
+        data = native_acceptance(current, place, '8')
+        data['formal'].update(new_delivery_confirmation=True, correction_reason='按原送货单更正实收')
+        corrected = ok(client.post(url + '/receive', json=data))
+        assert D(corrected['lines'][0]['received_quantity']) == 8
         supplier_login(client)
-        row = ok(client.get(SUP + '/' + row['id'], params={'factory_id': 'huaxing'}))
-        row = ship(client, row, quantity='10', price='2')
+        more = native_dispatch(order)
+        more['formal_lines'][0]['quantity'] = '2'
+        other = ok(client.post(EXTERNAL, json=more), 201)
         login_as(client, 'admin')
-        data = receive_body(row, place, '8'); data.update(remaining_action='CLOSE', close_reason='供应商确认余货不再送')
-        url = BASE + f"/{row['id']}/shipments/{row['shipments'][0]['id']}/receive"
-        done = ok(client.post(url, json=data))
-        assert ok(client.post(url, json=data)) == done
-        line = done['shipments'][0]['lines'][0]
-        assert D(line['gross_received_quantity']) == 8 and D(line['closed_quantity']) == 2 and D(line['remaining_quantity']) == 0
-        assert client.get('/api/carton-supplier/internal/shipments/pending', params={'factory_id': 'huaxing'}).json()['total'] == 0
-        assert D(done['lines'][0]['quantity']) == 100  # No demand reduction.
-        receipt = done['shipments'][0]['receipts'][0]
-        reverse = client.post('/api/carton-procurement/receipts/' + receipt['id'] + '/reverse', json=dict(factory_id='huaxing', expected_revision=receipt['revision'], reason='核对实际收料重新登记'))
-        assert reverse.status_code == 200, reverse.text
-        current = ok(client.get(BASE + '/' + row['id'], params={'factory_id': 'huaxing'}))
-        line = current['shipments'][0]['lines'][0]
-        assert D(line['remaining_quantity']) == 8 and D(line['closed_quantity']) == 2 and D(line['gross_received_quantity']) == 0
-        assert client.get('/api/carton-supplier/internal/shipments/pending', params={'factory_id': 'huaxing'}).json()['total'] == 1
-        data = receive_body(current, place, '8')
-        corrected = ok(client.post(url, json=data))
-        assert D(corrected['shipments'][0]['lines'][0]['gross_received_quantity']) == 8
-        row = ship(client, corrected, quantity='2', price='2')
-        login_as(client, 'admin')
-        shipment = next(item for item in row['shipments'] if not item['receipts'])
-        data = command(row, acceptance_date='2026-10-18', remaining_action='CLOSE', close_reason='本张送货全未到且不再送',
-            lines=[dict(shipment_line_id=shipment['lines'][0]['id'], received_quantity='0')])
-        result = ok(client.post(BASE + f"/{row['id']}/shipments/{shipment['id']}/receive", json=data))
-        target = next(item for item in result['shipments'] if item['id'] == shipment['id'])
-        assert target['receipts'] == [] and D(target['lines'][0]['gross_received_quantity']) == 0 and D(target['lines'][0]['closed_quantity']) == 2
-        assert client.get('/api/carton-supplier/internal/shipments/pending', params={'factory_id': 'huaxing'}).json()['total'] == 0
+        data = native_acceptance(other, place, '0')
+        data['formal']['remaining_action'] = 'CLOSE'
+        last = ok(client.post(INTERNAL + '/' + other['id'] + '/receive', json=data))
+        assert not last['receipts'] and D(last['lines'][0]['received_quantity']) == 0 and D(last['lines'][0]['closed_quantity']) == 2
+        assert ok(client.get(pending, params=scope))['total'] == 0
 
 
 def test_zero_arrival_closes_only_selected_papers_of_one_mixed_original_note(monkeypatch):
-    from test_carton_special_requests import BASE, setup, create_body, command, ok, accept
+    from test_carton_special_requests import setup, command, ok
     from test_carton_supplier_portal import supplier_login, accept_all
-    from test_carton_unified_deliveries import EXTERNAL, INTERNAL
+    from test_carton_unified_deliveries import EXTERNAL, INTERNAL, issued_sample, native_dispatch
     with make_client(monkeypatch) as client:
         setup(client)
-        body = create_body(); body['lines'].append(dict(body['lines'][0], specification='22*11*9'))
-        request = ok(client.post(BASE, json=body), 201)
-        request = ok(client.post(BASE + '/' + request['id'] + '/send', json=command(request)))
-        request = accept(client, request)
-        supplier_login(client); formal = accept_all(client)
-        group = ok(client.post(EXTERNAL, json=command(delivery_note_no='PARTIAL-CLOSE-' + uuid4().hex[:8], delivery_date='2026-10-18',
-            formal_lines=[dict(order_line_id=paper['id'], issue_id=formal['issue_id'], quantity='10', unit_price='2') for paper in formal['lines']],
-            special_requests=[dict(id=request['id'], expected_revision=request['revision'], version_id=request['current_version_id'],
-                lines=[dict(line_id=paper['id'], quantity='10', unit_price='2') for paper in request['lines']])])), 201)
+        supplier_login(client)
+        regular = accept_all(client)
+        sample = issued_sample(client, paper_count=2)
+        dispatch = native_dispatch(regular, sample)
+        for paper in dispatch['formal_lines']:
+            paper['quantity'] = '10'
+        group = ok(client.post(EXTERNAL, json=dispatch), 201)
         login_as(client, 'admin')
-        special = group['special'][0]; shipment = special['shipments'][0]
-        payload = command(acceptance_date='2026-10-18', formal=dict(expected_revision=group['formal']['revision'], remaining_action='WAIT',
-            lines=[dict(shipment_line_id=paper['id'], received_quantity='0', unit_price='2', close_remaining=index == 0,
-                difference_reason='此纸品未到且确认不再送' if index == 0 else '') for index, paper in enumerate(group['formal']['lines'])]),
-            special=[dict(request_id=special['id'], shipment_id=shipment['id'], expected_revision=special['revision'],
-                remaining_action='WAIT', close_reason='仅第一纸品本单不再送', lines=[dict(shipment_line_id=paper['id'],
-                    received_quantity='0', close_remaining=index == 0) for index, paper in enumerate(shipment['lines'])])])
-        result = ok(client.post(INTERNAL + '/' + group['id'] + '/receive', json=payload))
-        assert ok(client.post(INTERNAL + '/' + group['id'] + '/receive', json=payload)) == result
+        close = {order['lines'][0]['id'] for order in (regular, sample)}
+        body = command(acceptance_date='2026-10-18', formal=dict(expected_revision=group['formal']['revision'],
+            remaining_action='WAIT', lines=[dict(shipment_line_id=line['id'], received_quantity='0', unit_price='2',
+                close_remaining=line['order_line_id'] in close, difference_reason='按实际送货核对本行余数')
+                for line in group['lines']]))
+        url = INTERNAL + '/' + group['id'] + '/receive'
+        result = ok(client.post(url, json=body))
+        assert ok(client.post(url, json=body)) == result
         assert not result['receipts'] and result['status'] == 'SENT'
-        formal_lines = [line for line in result['lines'] if line['source_kind'] == 'FORMAL']
-        special_lines = [line for line in result['lines'] if line['source_kind'] == 'SPECIAL']
-        for papers in [formal_lines, special_lines]:
-            assert D(papers[0]['received_quantity']) == 0 and D(papers[0]['closed_quantity']) == 10 and D(papers[0]['remaining_quantity']) == 0
-            assert D(papers[1]['received_quantity']) == 0 and D(papers[1]['closed_quantity']) == 0 and D(papers[1]['remaining_quantity']) == 10
+        assert {line['business_kind'] for line in result['lines']} == {'REGULAR', 'SAMPLE'}
+        for line in result['lines']:
+            closed = line['order_line_id'] in close
+            assert D(line['received_quantity']) == 0
+            assert D(line['closed_quantity']) == (10 if closed else 0)
+            assert D(line['remaining_quantity']) == (0 if closed else 10)
 
 
 def test_manual_warehouse_bridge_free_b_freezes_source_and_keeps_supplier_original_unknown(monkeypatch):

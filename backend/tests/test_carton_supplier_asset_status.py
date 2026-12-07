@@ -167,7 +167,10 @@ def test_v1_supplier_can_classify_and_collaborate_on_shared_internal_material(mo
             result = action(client, asset, status)
             assert result.status_code == 200, result.text
             asset = result.json()
-            assert asset['workflow']['status'] == status and asset['can_associate'] and asset['can_share']
+            assert asset['workflow']['status'] == status and asset['can_share']
+            assert asset['can_associate'] is (status != 'HISTORY')
+            if status == 'HISTORY':
+                assert '历史版本保留原关联' in asset['association_blocker']
         for username in ('warehouse_keeper', 'admin'):
             login_as(client, username)
             result = client.get(QUICK + '/' + asset['id'], params=F)

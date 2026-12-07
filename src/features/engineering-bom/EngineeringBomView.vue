@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
@@ -26,6 +26,9 @@ const customerSupply = (node: Node) => !!node.parent && nodeAttribute(node, sele
 function addChild(parent: string) { data.value.nodes.push({ ...newNode(), parent }); process.value = ''; dirty.value = true; quantities.value = [] }
 function includeLoss(node: Node) { node.exempt_loss = false; dirty.value = true; quantities.value = [] }
 const selected = ref<Bom | null>(null), editing = ref(false), data = ref(emptyBom()), history = ref<Array<Bom | Material>>([])
+const historyPanel=ref<InstanceType<typeof SectionPanel>>()
+const pinnedVersion=ref<number>()
+const sourceHistoryError=ref('')
 const copyFrom = ref(''), copyVersion = ref<number | null>(null), reason = ref('工程资料维护')
 const imported = ref<ImportPreview | null>(null), quantities = ref<Array<{ key: string; quantity: string; unit: string }>>([])
 const materialForm = ref(blankMaterial()), editingMaterial = ref(false)
@@ -36,7 +39,7 @@ const cuttingSource = ref<{ id: string; version: number } | null>(null)
 const cuttingPending = ref(false)
 let generation = 0, historyGeneration = 0, previewGeneration = 0
 function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T }
-function invalidateEditor() { usageMaterial.value = null; cuttingSource.value = null; cuttingPending.value = false; editorEpoch.value++; previewGeneration++; historyGeneration++; quantities.value = []; history.value = [] }
+function invalidateEditor() { usageMaterial.value = null; cuttingSource.value = null; cuttingPending.value = false; editorEpoch.value++; previewGeneration++; historyGeneration++; quantities.value = []; history.value = []; pinnedVersion.value=undefined;sourceHistoryError.value='' }
 function statusLabel(value: string) { return ({ ACTIVE: "已审核", APPROVED: "已审核", DRAFT: "待审核", INACTIVE: "已停用" } as Record<string, string>)[value] || value }
 function blankMaterial() {
   return { id: '', code: '', name: '', group: '01', unit: '', department: '', specification: '', color: '', old_code: '', attribute: '外购', warehouse_category: '', expected_version: 0,
@@ -72,6 +75,7 @@ async function load() {
         selected.value = current || null; data.value = current ? clone(current.data) : emptyBom()
         if (!current) editing.value = false
       }
+      readLinkedHistory()
     }
   } catch (e) { if (token === generation) failure(e) } finally { if (token === generation) loading.value = false }
 }
@@ -113,7 +117,26 @@ async function retry() {
     failure(e)
   } finally { if (token === generation || !pending.value) busy.value = false }
 }
-async function showHistory(id: string) { if (!discard()) return; history.value = []; const token = generation, request = ++historyGeneration; try { const h = await api.history(id); if (token === generation && request === historyGeneration) history.value = h.items } catch (e) { if (token === generation && request === historyGeneration) failure(e) } }
+async function showHistory(id: string, version?: number) {
+  if (version===undefined&&!discard()) return
+  history.value = []
+  sourceHistoryError.value=''
+  pinnedVersion.value=version
+  const token = generation, request = ++historyGeneration
+  try {
+    const h = await api.history(id)
+    if(token!==generation||request!==historyGeneration)return
+    history.value=version===undefined?h.items:h.items.filter(item=>'nodes' in item.data&&item.id===id&&item.version===version)
+    if(version!==undefined){
+      if(!history.value.length)sourceHistoryError.value='未找到关联的工程 BOM 版本。'
+      else {await nextTick();if(token===generation&&request===historyGeneration)historyPanel.value?.focusTitle?.()}
+    }
+  } catch (e) {
+    if(token!==generation||request!==historyGeneration)return
+    if(version===undefined||denied(e))failure(e)
+    else sourceHistoryError.value=message(e)
+  }
+}
 function openCuttingSource(bom: Bom) {
   if (!bom.effective_version || !discard()) return
   invalidateEditor()
@@ -135,11 +158,23 @@ watch(() => {
   return JSON.stringify([route.query.factory, getAuthenticationGeneration(), auth.currentUser?.id,
     auth.authorizationVersion, auth.permissions, auth.grants, auth.effectiveAccess])
 }, () => { generation++; clear(); void load() }, { immediate: true })
+function readLinkedHistory() {
+  const id=route.query.source_bom, version=route.query.source_version
+  if(!ready.value||typeof id!=='string'||!id||id.length>200||typeof version!=='string'||!/^[1-9]\d*$/.test(version)||!Number.isSafeInteger(Number(version))){
+    if(pinnedVersion.value!==undefined){historyGeneration++;history.value=[];pinnedVersion.value=undefined;sourceHistoryError.value=''}
+    return
+  }
+  void showHistory(id,Number(version))
+}
+watch([()=>route.query.source_bom,()=>route.query.source_version],()=>{
+  if(!loading.value)readLinkedHistory()
+})
 onBeforeUnmount(() => { generation++; window.removeEventListener('beforeunload', beforeUnload) })
 </script>
 
 <template>
   <main class="engineering-space space-y-5">
+    <p v-if="sourceHistoryError" role="alert">{{sourceHistoryError}}</p>
     <PageHeader :motion-icon="PackageCheck" title="工程 BOM" eyebrow="华康 C · 工程部" description="维护物料、工程用量和工序依据，保存每次审核版本。">
       <template #actions><Button variant="outline" :disabled="loading || locked || dirty" @click="load">刷新资料</Button></template>
     </PageHeader>
@@ -206,7 +241,7 @@ onBeforeUnmount(() => { generation++; window.removeEventListener('beforeunload',
         <template v-if="imported"><p class="my-3">{{ imported.filename }}：{{ imported.row_count }} 行，{{ imported.material_count }} 个物料编码。</p><ul class="max-h-80 overflow-y-auto"><li v-for="(issue, i) in imported.issues" :key="i">第 {{ issue.row }} 行：{{ issue.message }} {{ issue.blocking ? '（需修正源文件）' : '' }}</li></ul><Button class="mt-4" :disabled="!imported.can_save || !can('bom_write') || locked" @click="adoptImport">进入 BOM 草稿核对</Button></template>
       </SectionPanel>
       <BomVersionComparison v-if="bomHistory.length >= 2" :versions="bomHistory" :disabled="dirty || locked || loading" @denied="failure" />
-      <SectionPanel v-if="history.length" title="历史依据"><details v-for="h in history" :key="h.version" class="border-b py-2"><summary>v{{ h.version }} · {{ statusLabel(h.status) }} · {{ h.occurred_at }} · {{ h.reason }}</summary><p class="mt-2">操作人：{{ h.actor_id }}</p>
+      <SectionPanel v-if="history.length" ref="historyPanel" :title="pinnedVersion?'裁床关联的工程 BOM 原版':'历史依据'"><details v-for="h in history" :key="h.version" :open="pinnedVersion===h.version" class="border-b py-2"><summary>v{{ h.version }} · {{ statusLabel(h.status) }} · {{ h.occurred_at }} · {{ h.reason }}</summary><p class="mt-2">操作人：{{ h.actor_id }}</p>
         <template v-if="'nodes' in h.data"><p>{{ h.data.item_no }} · {{ h.data.name }} · {{ h.data.specification }}</p><p>来源：{{ h.data.source_reference || '手工建立' }}</p><div class="max-h-80 overflow-auto"><table><thead><tr><th>物料</th><th>工序</th><th>分子／分母</th><th>单位</th><th>备注</th></tr></thead><tbody><tr v-for="n in h.data.nodes" :key="n.key"><td>{{ n.source_code }} {{ n.source_name }}</td><td>{{ n.process }}</td><td>{{ n.numerator }} ／ {{ n.denominator }}</td><td>{{ n.unit }}</td><td>{{ n.note }} {{ n.review_note }}</td></tr></tbody></table></div></template>
         <template v-else><p v-if="'code' in h">{{ h.code }} · {{ h.name }}</p><p>单位：{{ h.data.unit }} · 规格：{{ h.data.spec }} · 颜色：{{ h.data.color }}</p><p>负责部门：{{ h.data.engineering?.department }} · 属性：{{ h.data.engineering?.attribute }}</p>
           <p v-if="h.data.engineering?.purchase_conversion">采购换算：1 {{ h.data.engineering.purchase_conversion.purchase_unit }} = {{ h.data.engineering.purchase_conversion.base_quantity }} {{ h.data.engineering.purchase_conversion.base_unit }}。依据：{{ h.data.engineering.purchase_conversion.reference }}</p>

@@ -916,6 +916,7 @@ def test_p3_controlled_export_is_retained_reproducible_and_superseded(monkeypatc
             "装配明细",
             "审批与版本",
             "工模报价",
+            "采用价目表",
             "工程核价依据-报价明细",
             "工程核价依据-参数",
         ]
@@ -929,9 +930,10 @@ def test_p3_controlled_export_is_retained_reproducible_and_superseded(monkeypatc
         assert quote_sheet.cell(carton_row, 15).value == 50.8
         assert quote_sheet.cell(carton_row + 1, 15).value == 25.4
         assert quote_sheet.cell(carton_row + 3, 15).value == f"=O{carton_row}/2.54*P{carton_row}/2.54*Q{carton_row}/2.54/1728"
-        assert [quote_sheet.cell(8, column).value for column in range(3, 13)] == [
-            "名称", "料型", "料重(G)", "料价(G)", "机型", "1出几套", "目标数", "啤工", "料金额", "报价啤工",
+        assert [quote_sheet.cell(8, column).value for column in range(3, 12)] == [
+            "名称", "料型", "料重(G)", "料价(G)", "机型", "1出几套", "目标数", "啤工", "料金额",
         ]
+        assert quote_sheet["L8"].value is None
         route_header_row = next(
             row
             for row in range(1, quote_sheet.max_row + 1)

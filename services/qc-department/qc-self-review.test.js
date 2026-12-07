@@ -26,7 +26,8 @@ async function page(withWorkbook=false,withGuides=false){
    else if(url.endsWith('/mark-read')){
     const read={};for(const row of rows)if(body.revisions[row.id]===row.revision){row.reviewRead=true;read[row.id]=row.revision;}
     value={read};
-   }else if(url.endsWith('/save')){const row=rows.find(r=>r.id===url.split('/').at(-2));assert.equal(row.revision,body.revision);Object.assign(row,{...body,...(body.inspectionExecution?{inspectionExecution:{...row.inspectionExecution,...body.inspectionExecution}}:{})},{revision:row.revision+1,lastLocation:'审核中心 · 待审核'});value=structuredClone(row);}
+   }else if(url.endsWith('/save')){const row=rows.find(r=>r.id===url.split('/').at(-2));assert.equal(row.revision,body.revision);Object.assign(row,{...body,...body.manualOrder,...(body.inspectionExecution?{inspectionExecution:{...row.inspectionExecution,...body.inspectionExecution}}:{})},{revision:row.revision+1,lastLocation:'审核中心 · 待审核'});value=structuredClone(row);}
+  else if(url.endsWith('/photo-info')){const row=rows.find(r=>r.id===url.split('/').at(-2));value={items:structuredClone(row.photos)};}
   else if(url.endsWith('/photos')){const row=rows.find(r=>r.id===url.split('/').at(-2));assert.equal(row.revision,body.revision);row.photos.push({id:'p-'+row.photos.length,name:body.name});row.revision++;value=structuredClone(row);}
   else if(/review\/(confirm|revoke)$/.test(url)){
    const results=body.entries.map(e=>{if(e.id===failId)return{id:e.id,ok:false,message:'并发版本变化',status:409};const row=rows.find(r=>r.id===e.id);assert.equal(row.revision,e.revision);Object.assign(row,{revision:row.revision+1,reviewState:url.endsWith('confirm')?'approved':'pending',confirmedAt:'2026-11-01T17:25:00Z',lastActor:{name:'后台用户'},lastLocation:url.endsWith('confirm')?'审核中心 · 待审核':'审核中心 · 已审核'});if(url.endsWith('revoke'))row.lastReversal={eventId:++eventId,entryId:row.id,customer:row.customer,poNo:row.poNo,at:'2026-11-01T17:26:00Z',actor:{name:'后台用户'},location:'审核中心 · 已审核',reason:body.reason};if(url.endsWith('revoke'))events.push(structuredClone(row.lastReversal));return{id:e.id,ok:true,item:structuredClone(row),...(url.endsWith('revoke')?{reversal:structuredClone(row.lastReversal)}:{})};});value={results,succeeded:results.filter(r=>r.ok).length,failed:results.filter(r=>!r.ok).length};
@@ -34,7 +35,7 @@ async function page(withWorkbook=false,withGuides=false){
   return{ok:true,json:async()=>value};
  };
   for(const file of ['qc-schedule.js','qc-photo-paste.js','qc-inspection-audit.js','qc-inspection-sheet.js'])w.eval(fs.readFileSync(path.join(__dirname,file),'utf8'));
-  if(withWorkbook)for(const file of ['qc-export-columns.js','qc-report-workbook.js','qc-review-workbook.js'])w.eval(fs.readFileSync(path.join(__dirname,file),'utf8'));
+  if(withWorkbook)for(const file of ['qc-photo-shapes.js','qc-inspection-summary.js','qc-export-columns.js','qc-report-workbook.js','qc-review-workbook.js'])w.eval(fs.readFileSync(path.join(__dirname,file),'utf8'));
  await tick();await w.QcInspectionSheet.loadReview('pending');return{dom,w,d:w.document,rows,calls,events,set failId(v){failId=v;}};
 }
 function pointer(p,target,type,y){const e=new p.w.MouseEvent(type,{bubbles:true,cancelable:true,button:0,clientY:y});Object.defineProperties(e,{pointerId:{value:1},pointerType:{value:'mouse'}});target.dispatchEvent(e);}
@@ -45,6 +46,40 @@ function dragReview(p,from,to,cancel=false){
  pointer(p,nodes[a].querySelector('td'),'pointerdown',115+a*64);pointer(p,host,'pointermove',115+b*64);pointer(p,host,cancel?'pointercancel':'pointerup',115+b*64);
 }
 function confirmRow(p,id){dragReview(p,id,id);p.d.getElementById('qis-review-batch').click();}
+test('approved selection respects server dates and shows a refusal after midnight',async()=>{
+ const p=await page();
+ try{
+  p.rows.forEach((row,i)=>Object.assign(row,{reviewState:'approved',canRevoke:i===0,legacyCompleted:i===2}));
+  await p.w.QcInspectionSheet.loadReview('approved');
+  const q=selector=>p.d.querySelector(selector);
+  for(const control of ['data-revoke','data-review-check']){
+   assert.equal(q(`[${control}=a]`).disabled,false);
+   for(const [id,reason] of [['b',/已过当天/],['c',/历史已完成/]]){
+    const input=q(`[${control}=${id}]`);
+    assert.ok(input.disabled);
+    assert.match(input.title,reason);
+   }
+  }
+  q('#qis-review-all').click();
+  assert.deepEqual([...p.w.QcInspectionSheet.model.checked],['a']);
+  assert.equal(q('#qis-review-batch').textContent,'反审核所选（1）');
+  const fetch=p.w.fetch;
+  let entries;
+  p.w.fetch=async(url,options)=>{
+   if(!url.endsWith('review/revoke'))return fetch(url,options);
+   entries=JSON.parse(options.body).entries;
+   return {ok:true,json:async()=>({succeeded:0,failed:1,results:[{id:'a',ok:false,status:403,message:'已过当天反审核期限'}]})};
+  };
+  q('#qis-review-batch').click();q('[data-execute]').click();await tick();await tick();
+  assert.deepEqual(entries,[{id:'a',revision:1}]);
+  assert.match(q('[data-feedback]').textContent,/成功 0 条，失败 1 条.*已过当天.*刷新/);
+  q('[data-close]').click();
+  p.rows[0].canRevoke=false;
+  await p.w.QcInspectionSheet.loadReview('approved');
+  assert.ok(q('#qis-review-all').disabled&&q('#qis-review-batch').disabled);
+  assert.match(q('#qis-review-all').title,/没有当天可反审核/);
+ }finally{p.dom.window.close();}
+});
 test('review guidance appears once on entering review, does not re-pop on row clicks, and marks displayed revisions after opening',async()=>{
  const p=await page(true,true);try{
   const q=s=>p.d.querySelector(s);
@@ -70,6 +105,11 @@ test('review guidance appears once on entering review, does not re-pop on row cl
   assert.equal(q('.qc-guide-badge').hidden,true);
   assert.equal(q('#qis-review-guide-slot'),null);
   assert.equal(p.calls.some(c=>c.url.endsWith('/confirm')),false);
+  p.w.QcInspectionSheet.clearReviewDates();
+  await p.w.QcInspectionSheet.loadReview('pending');
+  assert.match(q('.qc-guide-copy').textContent,/新上传 0 条.*已读 3 条/);
+  await p.w.QcInspectionSheet.loadReview('pending');
+  assert.equal(q('.qc-glass-guide').classList.contains('qc-guide-out'),false);
  }finally{p.dom.window.close();}
 });
 test('pending preview updates the released range after a quick drag ending outside the table',async()=>{
@@ -85,6 +125,124 @@ test('pending preview updates the released range after a quick drag ending outsi
     assert.equal(p.calls.some(c=>c.url.endsWith('/confirm')),false);
   }finally{p.dom.window.close();}
 });
+test('manual pending rows expose their original fields and save only explicitly',async()=>{
+  const p=await page(true);try{
+    Object.assign(p.rows[0],{sourceKey:'desk:manual:fixture:1',agency:'行验',inspectionMethod:'',quantity:'1'});
+    p.rows[1].sourceKey='desk:excel:fixture:1';
+    p.w.__QC_NEXUS.workflow.manual=true;
+    await p.w.QcInspectionSheet.loadReview('pending');
+    p.d.querySelector('#qis-review-controls .wb-open').click();await tick();
+    const grid=p.d.getElementById('wb-grid').shadowRoot;
+    const cell=(id,key)=>grid.querySelector(`[data-review-entry="${id}"] td[data-field="${key}"]`);
+    for(const key of ['date','customer','productNo','poNo','quantity','agency']){
+      assert.ok(cell('a',key).classList.contains('writable'),key);
+      assert.ok(!cell('b',key).classList.contains('writable'),key);
+    }
+    const target=cell('a','date');target.click();
+    const press=key=>grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key,ctrlKey:key==='s',bubbles:true,composed:true,cancelable:true}));
+    press('F2');const input=target.querySelector('textarea,input');
+    input.value='2026-11-30 至 2026-12-01';input.dispatchEvent(new p.w.Event('input',{bubbles:true}));input.blur();
+    assert.equal(p.calls.filter(c=>c.url.endsWith('/save')).length,0);
+    target.click();press('s');await tick();
+    assert.deepEqual(p.calls.find(c=>c.url.endsWith('/save')).body.manualOrder,{dateFrom:'2026-11-30',dateTo:'2026-12-01'});
+    const edit=async(key,value)=>{
+      const td=cell('a',key);td.click();press('F2');
+      const editor=td.querySelector('.cell-editor');editor.value=value;
+      editor.dispatchEvent(new p.w.Event('input',{bubbles:true}));editor.blur();
+      td.click();press('s');await tick();
+    };
+    await edit('quantity','0001');
+    assert.equal(cell('a','quantity').textContent,'1');
+    assert.equal(p.calls.filter(c=>c.body?.manualOrder?.quantity).length,0);
+    await edit('quantity','0002');
+    assert.equal(p.rows[0].quantity,'2');
+    assert.equal(cell('a','quantity').textContent,'2');
+    await edit('agency','客验');
+    assert.ok(cell('a','inspectionExecution.institution').classList.contains('writable'));
+    await edit('agency','行验');
+    assert.equal(cell('a','inspectionExecution.institution'),null);
+    assert.equal(p.rows[0].reviewState,'pending');
+  }finally{p.dom.window.close();}
+});
+test('pushed and imported inspections allow double-click corrections without editing order data',async()=>{
+  const p=await page(true);try{
+    p.rows[0].sourceKey='task:fixture';
+    p.rows[1].sourceKey='desk:excel:fixture:1';
+    for(const row of p.rows.slice(0,2))row.inspectionExecution={sampleQuantity:'0',inspector:'原检验员'};
+    await p.w.QcInspectionSheet.loadReview('pending');
+    p.d.querySelector('#qis-review-controls .wb-open').click();await tick();
+    const grid=p.d.getElementById('wb-grid').shadowRoot;
+    for(const id of ['a','b']){
+      const cell=key=>grid.querySelector(`[data-review-entry="${id}"] td[data-field="${key}"]`);
+      for(const key of ['customer','poNo','quantity'])assert.ok(!cell(key).classList.contains('writable'));
+      for(const [field,value] of [['inspectionExecution.sampleQuantity','18'],['inspector','复检员']]){
+        const td=cell(field);
+        td.dispatchEvent(new p.w.MouseEvent('dblclick',{bubbles:true}));
+        const input=td.querySelector('.cell-editor');assert.ok(input,field);
+        input.value=value;input.dispatchEvent(new p.w.Event('input',{bubbles:true}));input.blur();td.click();
+      }
+    }
+    assert.equal(p.calls.filter(c=>c.url.endsWith('/save')).length,0);
+    grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,composed:true,cancelable:true}));
+    await tick();
+    for(const row of p.rows.slice(0,2)){
+      assert.deepEqual(row.inspectionExecution,{sampleQuantity:'18',inspector:'复检员'});
+      assert.equal(row.reviewState,'pending');
+    }
+    for(const call of p.calls.filter(c=>c.url.endsWith('/save')))assert.equal(call.body.manualOrder,undefined);
+  }finally{p.dom.window.close();}
+});
+test('a saved method change updates the grid while a different row keeps its conflicting draft',async()=>{
+  const p=await page(true);try{
+    Object.assign(p.rows[0],{sourceKey:'desk:manual:fixture:1',agency:'行验',inspectionMethod:''});
+    p.w.__QC_NEXUS.workflow.manual=true;
+    await p.w.QcInspectionSheet.loadReview('pending');
+    const fetch=p.w.fetch;
+    p.w.fetch=(url,opts)=>url.endsWith('/b/save')?Promise.resolve({ok:false,status:409,json:async()=>({detail:'记录已更新'})}):fetch(url,opts);
+    p.d.querySelector('#qis-review-controls .wb-open').click();await tick();
+    const grid=p.d.getElementById('wb-grid').shadowRoot;
+    const cell=(id,key)=>grid.querySelector(`[data-review-entry="${id}"] td[data-field="${key}"]`);
+    const press=key=>grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key,ctrlKey:key==='s'||key==='z',bubbles:true,composed:true,cancelable:true}));
+    const stage=(id,key,value)=>{
+      const td=cell(id,key);td.click();press('F2');
+      const input=td.querySelector('.cell-editor');input.value=value;
+      input.dispatchEvent(new p.w.Event('input',{bubbles:true}));input.blur();td.click();
+    };
+    stage('a','agency','客验');stage('b','remark','并发草稿');press('s');await tick();
+    assert.equal(p.rows[0].agency,'客验');
+    assert.ok(cell('a','inspectionExecution.institution').classList.contains('writable'));
+    assert.match(cell('b','remark').textContent,/并发草稿/);
+    cell('b','remark').click();press('z');
+    assert.equal(cell('b','remark').textContent,'原备注');
+    stage('a','inspectionExecution.institution','新客验机构');press('s');await tick();
+    assert.equal(p.rows[0].inspectionExecution.institution,'新客验机构');
+  }finally{p.dom.window.close();}
+});
+test('undo and redo a partially saved multirow paste touch only the remaining draft',async()=>{
+  const p=await page(true);try{
+    for(const row of p.rows.slice(0,2))Object.assign(row,{sourceKey:`desk:manual:${row.id}:1`,agency:'行验',inspectionMethod:''});
+    p.w.__QC_NEXUS.workflow.manual=true;
+    await p.w.QcInspectionSheet.loadReview('pending');
+    const fetch=p.w.fetch;
+    p.w.fetch=(url,opts)=>url.endsWith('/b/save')?Promise.resolve({ok:false,status:409,json:async()=>({detail:'版本冲突'})}):fetch(url,opts);
+    p.d.querySelector('#qis-review-controls .wb-open').click();await tick();
+    const grid=p.d.getElementById('wb-grid').shadowRoot;
+    const method=id=>grid.querySelector(`[data-review-entry="${id}"] td[data-field="agency"]`);
+    const press=(key,shiftKey=false)=>grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key,ctrlKey:true,shiftKey,bubbles:true,composed:true,cancelable:true}));
+    method('a').click();
+    const paste=new p.w.Event('paste',{bubbles:true,composed:true,cancelable:true});
+    Object.defineProperty(paste,'clipboardData',{value:{getData:()=>'客验\n客验',types:['text/plain']}});
+    method('a').dispatchEvent(paste);
+    press('s');await tick();
+    assert.deepEqual(p.rows.slice(0,2).map(row=>row.agency),['客验','行验']);
+    method('b').click();press('z');
+    assert.deepEqual(['a','b'].map(id=>method(id).textContent),['客验','行验']);
+    assert.equal(p.w.QcReportWorkbook.navigationState().dirty,false);
+    press('z',true);
+    assert.deepEqual(['a','b'].map(id=>method(id).textContent),['客验','客验']);
+    assert.equal(p.w.QcReportWorkbook.navigationState().dirty,true);
+  }finally{p.dom.window.close();}
+});
 test('formal pending preview keeps the B columns and uses the shared sheet with live rows and explicit save',async()=>{
   const p=await page(true);try{
     const get=id=>p.d.getElementById(id), grid=get('wb-grid').shadowRoot;
@@ -96,7 +254,7 @@ test('formal pending preview keeps the B columns and uses the shared sheet with 
     const t=(id,key)=>grid.querySelector(`tr[data-review-entry="${id}"] td[data-field="${key}"]`);
     assert.equal(t('a','poNo').textContent,'PO0');
     assert.equal(t('a','poNo').classList.contains('writable'),false);
-    assert.equal(t('a','inspectionFactory').classList.contains('writable'),true);
+    assert.equal(t('a','inspectionFactory'),null);
     assert.equal(t('a','photos').querySelector('button').textContent,'选照片 / 拍照');
     const target=t('a','inspectionProblem');target.click();
     const press=key=>grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key,ctrlKey:key==='s',bubbles:true,composed:true,cancelable:true}));
@@ -114,8 +272,85 @@ test('formal pending preview keeps the B columns and uses the shared sheet with 
     assert.ok(p.d.querySelector('#qis-review-controls .wb-open').closest('div').hidden);
   }finally{p.dom.window.close();}
 });
+test('internal improvements stay editable without the blank-cell hint in the pending workbook',async()=>{
+  const p=await page(true);
+  try{
+    for(const row of p.rows)row.improvement='';
+    p.rows[1].inspectionMethod='external';
+    Object.assign(p.rows[2],{inspectionMethod:'',agency:'行验'});
+    await p.w.QcInspectionSheet.loadReview('pending');
+    p.d.querySelector('#qis-review-controls .wb-open').click();
+    await tick();
+    const grid=p.d.getElementById('wb-grid').shadowRoot;
+    const cell=id=>grid.querySelector(`[data-review-entry="${id}"] [data-field="improvement"]`);
+    for(const id of ['a','b','c']){
+      assert.ok(cell(id).matches('.writable.blank'));
+      assert.equal(cell(id).hasAttribute('data-no-blank-fill'),id!=='b');
+    }
+    for(const value of ['复核标签定位','']){
+      const previous=p.rows[0].improvement;
+      cell('a').dispatchEvent(new p.w.MouseEvent('dblclick',{bubbles:true}));
+      const editor=cell('a').querySelector('.cell-editor');
+      assert.equal(editor.value,previous);
+      editor.value=value;
+      editor.dispatchEvent(new p.w.Event('input',{bubbles:true}));
+      editor.blur();
+      assert.equal(p.rows[0].improvement,previous);
+      cell('a').click();
+      grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,composed:true,cancelable:true}));
+      await tick();
+      assert.equal(p.rows[0].improvement,value);
+      assert.ok(cell('a').getAttribute('aria-label').endsWith('：'+(value||'空白')));
+    }
+    assert.deepEqual(p.calls.filter(c=>c.url.endsWith('/save')).map(c=>c.body.improvement),['复核标签定位','']);
+    assert.ok(cell('a').matches('.writable.blank[data-no-blank-fill]'));
+  }finally{p.dom.window.close();}
+});
+test('pending workbook opens the workbench photo editor directly and keeps attachment edits staged',async()=>{
+  const p=await page(true);try{
+    p.rows[0].photos=[{id:'p1',name:'第一张.jpg'},{id:'p2',name:'第二张.jpg'}];
+    await p.w.QcInspectionSheet.loadReview('pending');
+    const q=selector=>p.d.querySelector(selector);
+    q('#qis-review-controls .wb-open').click();await tick();
+    const grid=q('#wb-grid').shadowRoot;
+    const photos=grid.querySelector('[data-review-entry=a] [data-field=photos]');
+    const [open,manage]=photos.querySelectorAll('button');
+    open.click();await tick();
+    const viewer=q('#qis-photo-viewer[open]');
+    assert.ok(viewer.querySelector('[data-mark-tool=arrow]'));
+    assert.equal(viewer.querySelector('img').alt,'第一张.jpg');
+    assert.equal(q('#wb-value').value,'2 张');
+    assert.equal(q('.qis-workbook-photos'),null);
+    q('#wb-close').click();await tick();
+    assert.equal(q('#wb-dialog').open,true);
+    viewer.dispatchEvent(new p.w.Event('cancel',{cancelable:true}));
+    assert.equal(grid.activeElement,open);
+    manage.click();
+    const dialog=()=>q('dialog[aria-labelledby="qis-photo-manager-title"]');
+    const control=label=>[...dialog().querySelectorAll('button')].find(button=>button.textContent===label);
+    assert.equal(dialog().querySelectorAll('input[type=file]').length,2);
+    assert.equal(control('应用到工作簿').disabled,true);
+    control('移除').click();
+    assert.equal(control('应用到工作簿').disabled,false);
+    control('取消').click();
+    assert.equal(p.w.QcReportWorkbook.navigationState().dirty,false);
+    assert.equal(grid.activeElement,manage);
+    manage.click();
+    assert.equal(dialog().querySelectorAll('li').length,2);
+    control('移除').click();
+    control('应用到工作簿').click();
+    assert.equal(p.w.QcReportWorkbook.navigationState().dirty,true);
+    assert.equal(grid.activeElement,manage);
+    open.click();await tick();
+    assert.equal(q('#qis-photo-viewer img').alt,'第二张.jpg');
+    assert.equal(q('#qis-photo-viewer [data-photo-prev]').hidden,true);
+    assert.equal(p.rows[0].photos.length,2);
+  }finally{p.dom.window.close();}
+});
 test('formal pending workbook preserves read-only permissions and filters without changing approval state',async()=>{
   const p=await page(true);try{
+    p.rows[1].photos=[{id:'readonly',name:'只读.jpg'}];
+    await p.w.QcInspectionSheet.loadReview('pending');
     const input=p.d.querySelector('[data-rfilter=search]');
     input.value='PO1';input.dispatchEvent(new p.w.Event('input',{bubbles:true}));
     p.w.__QC_NEXUS.workflow.edit=false;
@@ -128,6 +363,12 @@ test('formal pending workbook preserves read-only permissions and filters withou
     const td=grid.querySelector('[data-field=inspectionProblem]');td.click();
     td.dispatchEvent(new p.w.KeyboardEvent('keydown',{key:'F2',bubbles:true,composed:true,cancelable:true}));
     assert.equal(grid.querySelector('.cell-editor'),null);
+    const photos=grid.querySelector('[data-field=photos]');
+    assert.equal(photos.querySelectorAll('button').length,1);
+    photos.querySelector('button').click();await tick();
+    const viewer=p.d.querySelector('#qis-photo-viewer[open]');
+    assert.equal(viewer.querySelector('img').alt,'只读.jpg');
+    assert.equal(viewer.querySelector('[data-mark-tool]'),null);
     assert.equal(p.calls.some(c=>c.url.endsWith('/save')||c.url.endsWith('/confirm')),false);
     assert.equal(p.rows[1].reviewState,'pending');
   }finally{p.dom.window.close();}
@@ -152,33 +393,34 @@ test('pending workbook pins the three identity columns and jumps to a writable f
     locate.click();
     assert.equal(grid.activeElement,td('b','photos').querySelector('.wb-review-action'));
     assert.equal(p.d.querySelector('dialog.qis-workbook-photos'),null);
-    td('b','secondResponsible').click();
+    td('b','firstResponsible').click();
     locate.click();
-    assert.equal(grid.activeElement,td('b','inspectionFactory'));
-    assert.equal(p.d.getElementById('wb-address').textContent,td('b','inspectionFactory').dataset.addr);
-    assert.equal(grid.querySelector('thead .wb-review-column').textContent,'验货工厂');
+    assert.equal(grid.activeElement,td('b','secondResponsible'));
+    assert.equal(p.d.getElementById('wb-address').textContent,td('b','secondResponsible').dataset.addr);
+    assert.equal(grid.querySelector('thead .wb-review-column').textContent,'第二责任人');
     assert.equal(p.w.QcReportWorkbook.navigationState().dirty,false);
     row('c').querySelector('[data-review-row]').click();
-    assert.equal(grid.activeElement,td('c','inspectionFactory'));
+    assert.equal(grid.activeElement,td('c','secondResponsible'));
     assert.equal(grid.querySelector('[data-review-active]'),row('c'));
     assert.equal(row('b').hasAttribute('data-review-active'),false);
     const press=(key,ctrlKey=false)=>grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,composed:true,cancelable:true}));
     press('F2');
-    const editor=td('c','inspectionFactory').querySelector('.cell-editor');assert.equal(grid.activeElement,editor);
-    editor.value='隔离测试厂';
+    const editor=td('c','secondResponsible').querySelector('.cell-editor');assert.equal(grid.activeElement,editor);
+    editor.value='测试责任人';
     editor.dispatchEvent(new p.w.Event('input',{bubbles:true}));press('Enter');
     assert.equal(p.calls.filter(c=>c.url.endsWith('/save')).length,0);
     press('s',true);await tick();
     const [save]=p.calls.filter(c=>c.url.endsWith('/save'));
     assert.equal(save.url,'api/inspection-sheet/review/entries/c/save');
-    assert.equal(save.body.inspectionFactory,'隔离测试厂');
+    assert.equal(save.body.secondResponsible,'测试责任人');
+    assert.equal(Object.hasOwn(save.body,'inspectionFactory'),false);
     assert.equal(locate.disabled,false);
   }finally{p.dom.window.close();}
 });
 test('review uses the fixed workbench order followed by supplements for every row, retaining frozen actions',async()=>{
  const p=await page();try{
   p.rows[1].inspectionExecution={defects:[{desc:'标签错位',qty:'0'}]};p.rows[2].remark='长备注';await p.w.QcInspectionSheet.loadReview('pending');
-  const expected=['date','customer','poNo','country','productNo','productName','quantity','unitsPerCarton','cartonCount','production','agency','customerPo','result','inspectionExecution.sampleQuantity','remark','photos','inspector','inspectionProblem','inspectionExecution.analysisReason','improvement','firstResponsible','secondResponsible','inspectionFactory','reportStatus','otherRemark','inspectionExecution.defects','submittedAt','confirmedAt','reviewState','lastChangedAt','lastLocation','lastActor.name'];
+  const expected=['date','customer','poNo','country','productNo','productName','quantity','unitsPerCarton','cartonCount','production','agency','customerPo','result','inspectionExecution.sampleQuantity','remark','photos','inspector','inspectionProblem','inspectionExecution.analysisReason','improvement','firstResponsible','secondResponsible','reportStatus','otherRemark','inspectionExecution.defects','submittedAt','confirmedAt','reviewState','lastChangedAt','lastLocation','lastActor.name'];
   assert.deepEqual([...p.d.querySelectorAll('#reviewTableWrap table:first-of-type th[data-column]')].map(c=>c.dataset.column),expected);
   for(const row of p.d.querySelectorAll('#reviewTableWrap tr[data-entry]'))assert.deepEqual([...row.querySelectorAll('td[data-column]')].map(c=>c.dataset.column),expected);
   assert.equal(p.d.querySelector('[data-confirm]'),null);assert.equal(p.d.querySelector('[data-audit=a]').closest('td').dataset.column,'customer');
@@ -344,13 +586,13 @@ test('manual responsibility names retain history, save independently, and become
  }finally{p.dom.window.close();}
 });
 
-test('review inherits sample and inspector, saves analysis and leaves source status readonly',async()=>{
+test('pending review inherits editable sample and inspector and only saves changed execution fields',async()=>{
  const p=await page();try{
   p.rows[0].inspectionExecution={sampleQuantity:0,inspector:'历史检验员'};p.rows[0].inspector='历史检验员';await p.w.QcInspectionSheet.loadReview('pending');
   const row=p.d.querySelector('[data-entry=a]');
-  for(const key of ['sampleQuantity','inspector','actualQuantity','reportNo'])assert.equal(row.querySelector('[data-execution-field="'+key+'"]'),null);
-  assert.equal(row.querySelector('[data-column="inspectionExecution.sampleQuantity"]').textContent,'0');
-  assert.match(row.querySelector('[data-column=inspector]').textContent,/历史检验员/);
+  for(const key of ['actualQuantity','reportNo'])assert.equal(row.querySelector('[data-execution-field="'+key+'"]'),null);
+  assert.equal(row.querySelector('[data-execution-field=sampleQuantity]').value,'0');
+  assert.equal(row.querySelector('[data-execution-field=inspector]').value,'历史检验员');
   const input=row.querySelector('[data-execution-field=analysisReason]');input.value='设备参数未校正\n待复核';input.dispatchEvent(new p.w.Event('input'));await p.w.QcInspectionSheet.flush();
   assert.deepEqual(p.calls.find(c=>c.url.endsWith('/save')).body.inspectionExecution,{analysisReason:'设备参数未校正\n待复核'});
   await p.w.QcInspectionSheet.loadReview('pending');assert.equal(p.d.querySelector('[data-execution-field=analysisReason]').value,'设备参数未校正\n待复核');
@@ -426,8 +668,9 @@ test('retired review contract column preserves leading-zero history through othe
  const p=await page();try{
   p.rows[0].contractNo='000012';p.rows[0].responsible='历史责任人';p.rows[0].inspectionFactory='历史工厂';p.rows[0].actualQuantity=0;
   await p.w.QcInspectionSheet.loadReview('pending');
-  for(const field of ['contractNo','responsible','actualQuantity','inspectionExecution.reportNo'])assert.equal(p.d.querySelector('th[data-column="'+field+'"]'),null);
+  for(const field of ['contractNo','responsible','inspectionFactory','actualQuantity','inspectionExecution.reportNo'])assert.equal(p.d.querySelector('th[data-column="'+field+'"]'),null);
   const input=p.d.querySelector('[data-entry=a] [data-review-field=otherRemark]');input.value='补充';input.dispatchEvent(new p.w.Event('input'));await p.w.QcInspectionSheet.flush();
+  assert.equal(Object.hasOwn(p.calls.filter(c=>c.url.endsWith('/save')).at(-1).body,'inspectionFactory'),false);
   assert.equal(p.rows[0].contractNo,'000012');assert.equal(p.rows[0].responsible,'历史责任人');assert.equal(p.rows[0].actualQuantity,0);assert.equal(p.rows[0].inspectionFactory,'历史工厂');
  }finally{p.dom.window.close();}
 });
@@ -723,7 +966,7 @@ test('fill starts on an unselected cell, ignores a stationary grid click, and re
   const source=nodes[0].querySelector('[data-fill-name=remark]');
   assert.equal(source.parentElement.tagName,'TD');
   assert.equal(source.closest('tr').getAttribute('aria-selected'),'false');
-  for(const key of ['firstResponsible','secondResponsible','inspectionFactory','remark','otherRemark','inspectionProblem','analysisReason','improvement']){
+   for(const key of ['firstResponsible','secondResponsible','remark','otherRemark','inspectionProblem','analysisReason','improvement']){
    assert.ok(nodes[0].querySelector('[data-fill-name="'+key+'"]'),key);
   }
   for(const key of ['result','sampleQuantity','reportStatus'])assert.equal(host.querySelector('[data-fill-name="'+key+'"]'),null);

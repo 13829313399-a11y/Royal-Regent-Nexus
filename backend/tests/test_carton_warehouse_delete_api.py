@@ -5,7 +5,7 @@ from decimal import Decimal
 from threading import Barrier
 from uuid import uuid4
 
-from test_molding_sample_api import make_client, login_as
+from test_molding_sample_api import make_client, login_as, grant_permission_override
 from test_carton_master_api import prepare, create, read
 from test_carton_procurement_api import _submit_order
 from test_carton_transaction_guards_api import BASE, draft, confirm, outbound
@@ -28,6 +28,7 @@ def remove(client, payload):
 
 
 def test_empty_delete_requires_master_full_revisions_and_cleans_grants(monkeypatch):
+    monkeypatch.setenv("AUTHZ_MODE", "enforce")
     with make_client(monkeypatch) as client:
         prepare(client)
         first = warehouse(client)
@@ -37,14 +38,17 @@ def test_empty_delete_requires_master_full_revisions_and_cleans_grants(monkeypat
         args = request(first, second)
         assert remove(client, {**args, "expected_locations": {first["id"]: 99, second["id"]: 1}}).status_code == 409
         assert remove(client, {**args, "reason": ""}).status_code == 422
-        login_as(client, "warehouse_keeper")
-        user = client.get("/api/auth/me").json()
+        user = login_as(client, "warehouse_keeper")
+        assert read(client)["can_manage"]
+        grant_permission_override("warehouse_keeper", "carton_procurement:master_manage", factory_id="huaxing", effect="deny")
         assert remove(client, args).status_code == 403
-        login_as(client, "admin")
-        grant = client.post(BASE + "/master-data", json={"factory_id": "huaxing", "kind": "ACCESS",
-            "code": user["id"], "data": {"warehouses": ["EMPTY", "OTHER"]}, "reason": "限定仓库维护权限"}).json()
-        login_as(client, "warehouse_keeper")
-        assert remove(client, args).status_code == 403  # bin maintenance is not warehouse deletion
+        from app.db import SessionLocal
+        from app.models.carton_master import CartonMasterRecord
+        grant_id = "legacy-empty-warehouse-grant"
+        with SessionLocal.begin() as db:
+            db.add(CartonMasterRecord(id=grant_id, identity=grant_id, factory_id="huaxing", kind="ACCESS",
+                code=user["id"], data_json=json.dumps({"warehouses": ["EMPTY", "OTHER"]}), revision=1))
+        assert remove(client, args).status_code == 403  # Retired grants cannot override the current role decision.
         login_as(client, "admin")
         assert remove(client, {**args, "factory_id": "huakang"}).status_code in (403, 404, 422)
         assert len([row for row in read(client)["locations"] if row["warehouse"] == "EMPTY"]) == 2
@@ -53,9 +57,9 @@ def test_empty_delete_requires_master_full_revisions_and_cleans_grants(monkeypat
         assert result.json() == {"deleted": True}
         current = read(client)
         assert not any(row["warehouse"] == "EMPTY" for row in current["locations"])
-        updated = next(row for row in current["records"] if row["id"] == grant["id"])
+        updated = next(row for row in current["records"] if row["id"] == grant_id)
         assert updated["data"]["warehouses"] == ["OTHER"]
-        assert updated["revision"] == grant["revision"] + 1
+        assert updated["revision"] == 2
         events = client.get(BASE + "/audit-events", params={"factory_id": "huaxing"}).json()["items"]
         deleted = next(event for event in events if event["event_type"] == "MASTER_WAREHOUSE_DELETED")
         assert {row["id"] for row in deleted["detail"]["before"]} == {first["id"], second["id"]}
@@ -64,7 +68,8 @@ def test_empty_delete_requires_master_full_revisions_and_cleans_grants(monkeypat
         rebuilt = warehouse(client)
         assert rebuilt["id"] not in args["expected_locations"]
         login_as(client, "warehouse_keeper")
-        assert read(client)["warehouses"] == ["OTHER"]
+        assert read(client)["warehouses"] == []
+        assert not read(client)["can_manage"]
 
 
 def test_used_warehouse_cannot_delete_when_depleted_or_renamed(monkeypatch):

@@ -159,7 +159,7 @@ watch([loading, error, customerCode, from, to, mode, () => props.search, () => p
 <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-600">客户<select v-model="customerCode" aria-label="库存汇总客户" class="h-9 rounded-lg border border-slate-200 bg-white px-3"><option value="">全部客户</option><option v-for="customer in options" :key="customer.customer_code" :value="customer.customer_code">{{ customer.customer_name }}</option></select></label>
 <div class="carton-filter-field inline-flex items-center gap-2 text-xs font-semibold text-slate-600"><span>记账时间</span><DateRangeFilter v-model="dateRange" label="库存汇总记账时间范围" /></div>
 
-<template #actions><button :disabled="!filtersActive" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-600 disabled:opacity-40" @click="clearFilters">清空筛选</button></template>
+<template #actions><button :disabled="!filtersActive" @click="clearFilters">清空筛选</button></template>
 <template #footer><span class="ml-auto text-xs text-slate-500">{{ from && to ? `${from} 至 ${to}` : '全部日期' }} · 统计随筛选更新</span></template>
 </CartonFilterBar>
       <p v-if="search.trim()" class="border-t border-slate-100 px-4 py-2 text-xs text-teal-700">正在查询“{{ search.trim() }}”对应的库存和已归单收发记录。</p>

@@ -19,6 +19,33 @@ beforeEach(() => { vi.resetAllMocks(); api.orderSummary.mockResolvedValue(struct
 afterEach(() => { wrapper?.unmount(); document.body.innerHTML = ''; vi.useRealTimers() })
 async function open() { wrapper = mount(Summary, { attachTo: document.body }); await flushPromises() }
 describe('fabric order receiving issuing and adjustments', () => {
+  it('identifies subcontract receipts across summary, timeline and detail while keeping ordinary receipts distinct', async () => {
+    const origin = { linked: false, order_no: '', subcontract_order_id: 'WW-001', subcontract_source_no: '纸单-092' }
+    const row = { ...report.rows[0]!, ...origin }
+    api.orderSummary.mockResolvedValue({ ...report, rows: [row, { ...row, key: 'ordinary', subcontract_order_id: '', subcontract_source_no: '' }],
+      details: [
+        { ...report.details[0]!, ...origin, mode: 'INBOUND', label: '委外回仓' },
+        { ...report.details[0]!, ...origin, id: 'R', mode: 'INBOUND', label: '委外退厂返工', quantity: '-2', stock_change: '-2' },
+        { ...report.details[0]!, ...origin, id: 'V', mode: 'INBOUND', label: '委外退厂返工冲销', quantity: '2', stock_change: '2' },
+      ] })
+    await open()
+    const check = (text: string) => {
+      for (const expected of ['委外回仓 · WW-001', '委外加工回仓，不扣减采购欠货', '纸单-092']) expect(text).toContain(expected)
+    }
+    check(wrapper.get('tbody').text())
+    expect(wrapper.get('tbody').text()).toContain('未关联采购来源，不扣减采购欠货')
+    await wrapper.findAll('button').find(button => button.text() === '订单流水')!.trigger('click')
+    await flushPromises()
+    const dialog = new DOMWrapper(document.body).get('[role="dialog"]')
+    check(dialog.text())
+    expect(dialog.text()).toContain('委外退厂返工冲销')
+    expect(dialog.text()).toContain('-2 码')
+    await dialog.findAll('button').find(button => button.text() === '关闭流水')!.trigger('click')
+    await wrapper.findAll('nav button').find(button => button.text() === '入库明细')!.trigger('click')
+    check(wrapper.get('tbody').text())
+    expect(wrapper.get('tbody td').text()).toContain('委外回仓')
+    expect(wrapper.get('tbody').text()).toContain('委外退厂返工')
+  })
   it('shows the carton four-view structure and original-unit balance with order timeline', async () => {
     await open()
     expect(wrapper.get('nav').text()).toBe('订单汇总入库明细出库明细调整明细')

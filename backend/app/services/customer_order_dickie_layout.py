@@ -15,6 +15,13 @@ def series_key(value):
     return SERIES.get(product, product)
 
 
+def _numeric_location_key(value):
+    # Only placement may ignore trailing letters; order identity keeps the full
+    # code. Never truncate differing numeric variants or strip embedded letters.
+    match = re.fullmatch(r'(\d{9,10})[A-Z]*', series_key(value))
+    return SERIES.get(match[1], match[1]) if match else ''
+
+
 def _columns(sheet):
     return (4, 7, 10) if sheet.title in ('接单表', '正单评审表') else (5, 8, 11)
 
@@ -65,6 +72,12 @@ def _placement(sheet, product_key=None):
     matches = [] if product_key is None else [r for r in range(4, boundary)
                if sheet.cell(r, product).data_type != 'f'
                and series_key(sheet.cell(r, product).value) == product_key]
+    if not matches and product_key is not None:
+        numeric = _numeric_location_key(product_key)
+        if numeric:
+            matches = [r for r in range(4, boundary)
+                       if sheet.cell(r, product).data_type not in ('f', 'e')
+                       and _numeric_location_key(sheet.cell(r, product).value) == numeric]
     stock = [r for r in matches if _stock(sheet, r)]
     if matches:
         start = min(stock) if stock else max(matches) + 1
@@ -76,7 +89,7 @@ def _placement(sheet, product_key=None):
     ordinary = [r for r in range(4, boundary)
                 if _text(sheet.cell(r, product).value) and not _stock(sheet, r)
                 and sheet.cell(r, product).data_type != 'f']
-    same_item = [r for r in ordinary if series_key(sheet.cell(r, product).value) == product_key]
+    same_item = [r for r in ordinary if r in matches]
     choices = same_item or ordinary or matches or [max(4, start - 1)]
     source = min(choices, key=lambda r: abs(r - start))
     return start, sheet.cell(source, product)

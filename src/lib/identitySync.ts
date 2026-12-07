@@ -3,7 +3,7 @@ import type { Pinia } from 'pinia'
 import type { Router } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { refreshAndRevalidateAuthorization } from '@/router'
-import { resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
+import { applyDefaultLanding, resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
 
 /** Broadcast only an invalidation signal, never identity data or credentials. */
 export function installIdentitySync(router: Router, pinia: Pinia) {
@@ -40,7 +40,7 @@ export function installIdentitySync(router: Router, pinia: Pinia) {
       if (disposed || version !== boundaryVersion) return
       const route = router.currentRoute.value
       if (restored) {
-        if (route.name === 'login') await router.replace(resolvePostLoginRedirect(router, route.query.redirect))
+        if (route.name === 'login') await router.replace(applyDefaultLanding(resolvePostLoginRedirect(router, route.query.redirect), auth))
         else await refreshAndRevalidateAuthorization(auth, router)
       } else if (route.meta.requiresAuth !== false) {
         await router.replace({ name: 'login', query: { redirect: route.fullPath } })

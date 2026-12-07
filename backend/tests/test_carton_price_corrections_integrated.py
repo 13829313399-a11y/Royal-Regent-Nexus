@@ -168,9 +168,8 @@ def propose(actors, source, price, **changes):
         document_no="CREDIT-PRICE-" + uuid4().hex[:8], document_date=actors.clock["day"], free_confirmed=D(price) == 0, **changes)
 
 
-def approve(actors, source, price):
-    propose(actors, source, price)
-    return act(actors, source, "SUPPLIER_CONFIRM", external=True)[0]
+def submit_price(actors, source, price):
+    return propose(actors, source, price)[0]
 
 
 def preview(actors, source, **changes):
@@ -180,9 +179,39 @@ def preview(actors, source, **changes):
 
 
 def finish(actors, source, *, expected=200):
-    impact = preview(actors, source)
-    return act(actors, source, "FINAL_CONFIRM", expected=expected,
-        impact_fingerprint=impact["impact"]["impact_fingerprint"])[0]
+    return act(actors, source, "FINAL_CONFIRM", expected=expected)[0]
+
+
+def test_repeated_price_versions_replay_through_closing_and_hard_lock(actors):
+    batch = receive(actors, quantity="10", price="3", vendor_price="3")
+    for new_price in ("3.50", "3.60"):
+        submit_price(actors, batch, new_price)
+        finish(actors, batch)
+    row = detail(actors, batch)
+    reference = row["versions"][-1]["document_no"]
+    assert row["cost_basis_label"] == row["payable_basis_label"] == f"第 2 版核价凭证 · {reference}"
+    actors.clock["day"] = "2026-11-12"
+    query = dict(factory_id=FACTORY, period="2026-09")
+    client = actors.supervisor
+    closing = ok(client.post(BASE + "/closings/generate", json=query))[0]
+    assert D(closing["ending_amount"]) == D("36.00") and not closing["snapshot_stale"]
+    listed = ok(client.get(BASE + "/closings", params=query))[0]
+    assert listed["ending_amount"] == closing["ending_amount"] and not listed["snapshot_stale"]
+    submit_price(actors, batch, "3.70")
+    for status in ("PENDING", "CONFIRMED", "LOCKED"):
+        closing = ok(client.post(BASE + f"/closings/{closing['id']}/status",
+            json=dict(factory_id=FACTORY, expected_revision=closing["revision"], status=status)))
+        assert closing["status"] == status and not closing["snapshot_stale"]
+    for role in (actors.warehouse, actors.supervisor):
+        denied, _ = act(actors, batch, "PROPOSE", client=role, proposed_unit_price="3.80", expected=409)
+        assert "解锁" in denied["detail"]
+    result = preview(actors, batch)["impact"]
+    lock = next(block for block in result["blockers"] if block["code"] == "LOCKED_CLOSING")
+    assert not result["can_apply"] and lock["id"] == closing["id"]
+    assert all(label in lock["message"] for label in ("华兴", closing["customer_name"], "2026-09", "已锁账"))
+    assert closing["id"] not in lock["message"]
+    finish(actors, batch, expected=409)
+    assert D(detail(actors, batch)["current_cost_unit_price"]) == D("3.60")
 
 
 def goods(actors, period="2026-09"):
@@ -245,8 +274,56 @@ def test_raw_receipt_and_movement_use_acceptance_price_not_supplier_original(act
         review_id, revision = row.id, row.revision
     confirmed = ok(actors.supplier.post(f"/api/carton-price-reviews/supplier/{review_id}/decide", json=dict(
         factory_id=FACTORY, expected_revision=revision, request_id=uuid4().hex, decision="CONFIRM")))
-    assert confirmed["status"] == "CONFIRMED"
+    assert confirmed["status"] != "CONFIRMED"
+    signed = detail(actors, source, client=actors.supervisor)
+    assert signed["status"] == "SUPPLIER_CONFIRMED" and signed["current_unit_price"] is None
+    assert D(signed["current_cost_unit_price"]) == 3 and signed["proposal"]["supplier_review"]
+    vendor_queue = ok(actors.supplier.get(EXTERNAL + "/workspace", params=dict(factory_id=FACTORY, status="PENDING")))
+    assert source["line_id"] not in {row["receipt_line_id"] for row in vendor_queue["items"]}
+    assert "FINAL_CONFIRM" in signed["allowed_actions"]
+    applied = finish(actors, source)
+    assert applied["proposal"]["applied_by"] != applied["proposal"]["supplier_review"]["by"]
     assert_price(actors, source, qty="10", amount="30", payable="30")
+
+
+def test_supervisor_single_submit_without_documents_and_original_receipt_evidence(actors, monkeypatch):
+    source = receive(actors)
+    raw = raw_snapshot()
+    applied, body = act(actors, source, "PROPOSE", client=actors.supervisor,
+                         proposed_unit_price="3.25", reason="核实原单录价错误")
+    assert applied["status"] == "APPLIED"
+    assert D(applied["current_unit_price"]) == D(applied["current_cost_unit_price"]) == D("3.25")
+    version = applied["versions"][-1]
+    assert D(version["previous_cost_price"]) == D(version["previous_payable_price"]) == D("2")
+    assert version["created_by"] == version["applied_by"] and version["applied_by"]
+    assert version["reason"] == body["reason"] and not version.get("document_no") and not version.get("document_date")
+    assert [entry["action"] for entry in applied["history"]] == ["PROPOSE", "FINAL_CONFIRM"]
+    assert raw_snapshot() == raw
+    assert_price(actors, source, qty="10", amount="32.50", payable="32.50")
+    replay = ok(actors.supervisor.post(INTERNAL + f"/{source['line_id']}/actions", json=body))
+    assert replay == dict(applied, replayed=True)
+    import json
+    supplier = detail(actors, source, external=True)
+    assert all(value not in json.dumps(supplier, ensure_ascii=False) for value in (body["reason"], version["applied_by"]))
+    assert len(detail(actors, source)["versions"]) == 1
+    from app.services import carton_price_correction as correction
+    actual_role = correction.can_role
+    monkeypatch.setattr(correction, "can_role", lambda db, user, factory, role:
+                        role != "final" and actual_role(db, user, factory, role))
+    denied_replay = actors.supervisor.post(INTERNAL + f"/{source['line_id']}/actions", json=body)
+    assert denied_replay.status_code == 403
+
+
+def test_approver_can_finish_unanswered_legacy_receiving_proposal(actors):
+    source = receive(actors, price="2", vendor_price="3")
+    old = detail(actors, source, client=actors.supervisor)
+    assert old["status"] == "PENDING_SUPPLIER" and not old["proposal"]
+    assert "FINAL_CONFIRM" in old["allowed_actions"]
+    raw = raw_snapshot()
+    applied = finish(actors, source)
+    assert applied["status"] == "APPLIED" and D(applied["current_unit_price"]) == 2
+    assert raw_snapshot() == raw
+    assert [entry["action"] for entry in applied["history"]] == ["PROPOSE", "FINAL_CONFIRM"]
 
 
 def test_three_roles_consumption_preview_expiry_and_original_evidence(actors):
@@ -255,17 +332,19 @@ def test_three_roles_consumption_preview_expiry_and_original_evidence(actors):
     before = raw_snapshot()
     assert_price(actors, source, qty="6", amount="12", payable="20")
     proposed, propose_body = propose(actors, source, "3")
-    assert proposed["status"] == "PENDING_SUPPLIER"
+    assert proposed["status"] == "PENDING_APPROVAL"
+    supplier_queue = ok(actors.supplier.get(EXTERNAL + "/workspace", params=dict(factory_id=FACTORY, status="PENDING")))
+    assert source["line_id"] not in {row["receipt_line_id"] for row in supplier_queue["items"]}
     assert_price(actors, source, qty="6", amount="12", payable="20")
-    act(actors, source, "SUPPLIER_DISPUTE", external=True, reason="供应商要求先核对原单据")
+    act(actors, source, "SUPPLIER_DISPUTE", external=True, expected=409, reason="供应商要求先核对原单据")
     assert_price(actors, source, qty="6", amount="12", payable="20")
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     old = preview(actors, source)
     assert D(old["impact"]["summary"]["bridge_difference"]) == 0
     supplier_fp = detail(actors, source, external=True)["source_fingerprint"]
     outbound(actors, "1")
     current = detail(actors, source)
-    assert current["status"] == "SUPPLIER_CONFIRMED"
+    assert current["status"] == "PENDING_APPROVAL"
     assert detail(actors, source, external=True)["source_fingerprint"] == supplier_fp
     stale, _ = act(actors, source, "FINAL_CONFIRM", expected=409,
         impact_fingerprint=old["impact"]["impact_fingerprint"])
@@ -277,7 +356,7 @@ def test_three_roles_consumption_preview_expiry_and_original_evidence(actors):
     changed = next(row for row in movements(actors) if row["id"] == used["id"])
     assert D(changed["cost_amount"]) == -12
     # Historical approval is never reusable after later applied versions (ABA).
-    approve(actors, source, "2")
+    submit_price(actors, source, "2")
     finish(actors, source)
     assert_price(actors, source, qty="5", amount="10", payable="20")
     assert actors.warehouse.post(INTERNAL + f"/{source['line_id']}/actions", json=propose_body).status_code == 200
@@ -289,7 +368,7 @@ def test_mixed_price_history_full_depletion_and_exact_reversal(actors):
     outbound(actors, "4")
     receive(actors, "6", price="4", vendor_price="4", day="2026-09-25")
     used = outbound(actors, "3")
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     before = raw_snapshot()
     finish(actors, source)
     assert raw_snapshot() == before
@@ -301,7 +380,7 @@ def test_mixed_price_history_full_depletion_and_exact_reversal(actors):
         factory_id=FACTORY, reason="核实原领用单据需冲销")), 201)
     assert D(next(row for row in movements(actors) if row["id"] == reversal["id"])["cost_amount"]) == D("10.5")
     outbound(actors, "12")
-    approve(actors, source, "2")
+    submit_price(actors, source, "2")
     finish(actors, source)
     assert sum(D(row["balance"]) for row in positions(actors)) == 0
     ledger = movements(actors)
@@ -325,6 +404,7 @@ def test_locked_paid_month_requires_explicit_release_and_keeps_payment(actors, n
         targets=[dict(target_kind="SETTLEMENT", target_id=target["id"], amount="20")])
     cash_facts = financial_facts()
     assert len(cash_facts) == 2
+    submit_price(actors, source, new_price)
     locked = []
     for month in ("2026-09", "2026-10"):
         closing = ok(actors.supervisor.post(BASE + "/closings/generate", json=dict(factory_id=FACTORY, period=month)))[0]
@@ -332,7 +412,6 @@ def test_locked_paid_month_requires_explicit_release_and_keeps_payment(actors, n
             closing = ok(actors.supervisor.post(BASE + f"/closings/{closing['id']}/status", json=dict(
                 factory_id=FACTORY, expected_revision=closing["revision"], status=status)))
         locked.append(closing)
-    approve(actors, source, new_price)
     impact = preview(actors, source)["impact"]
     assert not impact["can_apply"]
     assert {row["code"] for row in impact["blockers"]} >= {"LOCKED_CLOSING", "CONFIRMED_SUPPLIER_MONTH"}
@@ -406,7 +485,7 @@ def test_pre_cutoff_correction_requires_bilateral_opening_recheck_without_double
     source = receive(actors)
     actors.clock["day"] = "2026-11-05"
     opening(actors, "20", cutoff="2026-10-01")
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     finish(actors, source)
     current = payables(actors)
     assert current["summary"]["needs_reconfirmation"] is True
@@ -433,7 +512,7 @@ def test_free_supplier_b_restores_replayed_cost_without_creating_payable(actors)
     replacement = receive(actors, "2", price="0", vendor_price="0", raw_price="2", issue_id=issued["issue"]["id"])
     assert_price(actors, source, qty="10", amount="20", payable="20")
     assert not any(row["source_key"] == "RECEIPT:" + replacement["line_id"] for row in goods(actors)["sources"])
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     before = raw_snapshot()
     impact = preview(actors, source)["impact"]
     assert impact["can_apply"], impact["blockers"]
@@ -462,7 +541,7 @@ def test_split_child_and_reversal_inherit_repriced_source_without_quantity_chang
     split = ok(action(actors.warehouse, split, "confirm"))
     child = next(row for row in positions(actors) if row["order_line_id"].startswith("CSL-"))
     used = outbound(actors, "1", line_id=child["order_line_id"])
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     before = raw_snapshot()
     impact = preview(actors, source)["impact"]
     finish(actors, source)
@@ -498,23 +577,31 @@ def test_old_review_cannot_bypass_known_cost_including_raw_zero_with_price_evide
     assert old_proposal(actors, review_row(actors, source), "3").status_code == 409
     assert raw_snapshot() == before
     pending = receive(actors, "2", price="0", zero_kind="PENDING")
-    ok(actors.supervisor.post(BASE + f"/inventory/movements/{pending['movement_id']}/price-confirmation", json=dict(
-        factory_id=FACTORY, unit_price="2", zero_price_confirmed=False, reason="依据原凭证明确核实缺价")), 204)
+    rejected = actors.supervisor.post(BASE + f"/inventory/movements/{pending['movement_id']}/price-confirmation", json=dict(
+        factory_id=FACTORY, unit_price="2", zero_price_confirmed=False, reason="依据原凭证明确核实缺价"))
+    assert rejected.status_code == 409 and pending['line_id'] in rejected.text
+    # A pre-cutover single-sided inventory confirmation is immutable evidence.
+    from app.db import SessionLocal
+    from app.models.carton_procurement import CartonAuditEvent
+    import json
+    with SessionLocal() as db:
+        db.add(CartonAuditEvent(id="historical-price", factory_id=FACTORY, actor_user_id="warehouse_keeper",
+            actor_name="仓管", event_type="INVENTORY_PRICE_CONFIRMED", entity_type="carton_inventory_movement",
+            entity_id=pending["movement_id"], detail_json=json.dumps({"unit_price": "2"}), created_at="2026-09-24"))
+        db.commit()
     row = ok(old_proposal(actors, review_row(actors, pending), "2"))
-    ok(actors.supplier.post(f"/api/carton-price-reviews/supplier/{row['id']}/decide", json=dict(
-        factory_id=FACTORY, expected_revision=row["revision"], request_id=uuid4().hex, decision="CONFIRM")))
+    # A new proposal submitted through the old warehouse URL still needs only supervisor approval.
+    supplier_reply = actors.supplier.post(f"/api/carton-price-reviews/supplier/{row['id']}/decide", json=dict(
+        factory_id=FACTORY, expected_revision=row["revision"], request_id=uuid4().hex, decision="CONFIRM"))
+    assert supplier_reply.status_code == 409 and "主管审核" in supplier_reply.text
+    assert finish(actors, pending)["status"] == "APPLIED"
     before = raw_snapshot()
     assert old_proposal(actors, review_row(actors, pending), "3").status_code == 409
     assert raw_snapshot() == before
-    approve(actors, source, "3")
-    # A same-cost legacy verification stays legal, but its new evidence version
-    # invalidates the already-signed correction source and requires a new ack.
-    same = ok(old_proposal(actors, review_row(actors, source), "2"))
-    ok(actors.supplier.post(f"/api/carton-price-reviews/supplier/{same['id']}/decide", json=dict(
-        factory_id=FACTORY, expected_revision=same["revision"], request_id=uuid4().hex, decision="CONFIRM")))
-    assert detail(actors, source)["status"] == "STALE"
-    finish(actors, source, expected=409)
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
+    # A legacy request cannot supersede an already signed unified proposal.
+    assert old_proposal(actors, review_row(actors, source), "2").status_code == 409
+    assert detail(actors, source)["status"] == "PENDING_APPROVAL"
     finish(actors, source)
     assert old_proposal(actors, review_row(actors, source), "2").status_code == 409
     assert_price(actors, source, qty="12", amount="34", payable="30")
@@ -544,7 +631,7 @@ def test_legacy_ap_only_difference_allows_same_payable_price_cost_correction(act
     current = detail(actors, source)
     assert D(current["current_cost_unit_price"]) == 2
     assert D(current["current_unit_price"]) == 3
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     impact = preview(actors, source)["impact"]
     assert not any(row["code"] in {"CONFIRMED_SUPPLIER_MONTH", "ACTIVE_ALLOCATION"} for row in impact["blockers"])
     assert D(impact["summary"]["payable_difference"]) == 0
@@ -585,7 +672,7 @@ def test_return_credit_and_real_cash_remain_independent_of_replayed_purchase_cos
     assert len(october["sources"]) == 1 and D(october["sources"][0]["amount"]) == 2
     before = raw_snapshot()
     return_facts = return_detail(actors.supervisor, identifier)
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     impact = preview(actors, source)["impact"]
     changed_return = next(row for row in impact["movements"] if row["movement_id"] == identifier)
     assert D(changed_return["old_cost_amount"]) == -4 and D(changed_return["new_cost_amount"]) == -6
@@ -615,13 +702,13 @@ def test_pre_review_legacy_source_updates_vendor_agreement_and_keeps_monthly_aba
     draft = save(actors.supervisor, original)
     signed = ok(review(actors.supplier, draft))
     original_fp = original["collaboration"]["source_fingerprint"]
-    approve(actors, source, "3")
+    submit_price(actors, source, "3")
     finish(actors, source)
     updated = goods(actors)
     agreed = next(row for row in updated["collaboration"]["lines"] if row["source_key"] == "RECEIPT:" + source["line_id"])
     assert D(agreed["unit_price"]) == 3
     assert D(agreed["amount"]) == 30
-    approve(actors, source, "2")
+    submit_price(actors, source, "2")
     finish(actors, source)
     restored = goods(actors)
     assert restored["collaboration"]["source_fingerprint"] != original_fp
@@ -649,7 +736,7 @@ def test_supplier_projection_permissions_replay_and_fresh_actor_after_lock(actor
     assert actors.supplier.post(EXTERNAL + f"/{source['line_id']}/actions", json=command(exposed, "FINAL_CONFIRM", impact_fingerprint="x")).status_code == 403
     for client, prefix in ((actors.warehouse, INTERNAL), (actors.supplier, EXTERNAL)):
         assert client.get(prefix + f"/{source['line_id']}", params={"factory_id": "huakang-a"}).status_code in {403, 404}
-    act(actors, source, "SUPPLIER_CONFIRM", external=True)
+    act(actors, source, "SUPPLIER_CONFIRM", external=True, expected=409)
     impact = preview(actors, source)["impact"]
     current = detail(actors, source)
     payload = command(current, "FINAL_CONFIRM", impact_fingerprint=impact["impact_fingerprint"])
@@ -766,3 +853,193 @@ def test_b_frozen_rounding_first_correction_timing_aba_and_multiple_generations(
         assert not reverted.errors
         assert reverted.amounts == before.amounts
     assert b1.unit_price == D("2.666667" if received_after_first else "1.666667")
+
+def test_pending_count_excludes_reversed_and_ineffective_unpriced_receipts(actors):
+    active = receive(actors, quantity="1", price="0", zero_kind="PENDING")
+    undone = receive(actors, quantity="2", price="0", zero_kind="PENDING")
+    url = BASE + "/receipts/" + undone["receipt_id"]
+    receipt = ok(actors.warehouse.get(url, params={"factory_id": FACTORY}))
+    ok(actors.warehouse.post(url + "/reverse", json={
+        "factory_id": FACTORY, "expected_revision": receipt["revision"], "reason": "退回本次错误收料"}))
+
+    def check(expected):
+        def load(status):
+            return ok(actors.warehouse.get(INTERNAL + "/workspace", params={"factory_id": FACTORY, "status": status}))
+        all_rows, pending_rows = load("ALL"), load("PENDING")
+        assert {row["receipt_line_id"] for row in all_rows["items"]} == {active["line_id"], undone["line_id"]}
+        assert all(row["status"] == "NONE" for row in all_rows["items"])
+        assert all_rows["pending_count"] == pending_rows["pending_count"] == len(expected)
+        assert {row["receipt_line_id"] for row in pending_rows["items"]} == expected
+
+    check({active["line_id"]})
+    from app.db import SessionLocal
+    from app.models.carton_procurement import CartonReceipt, CartonReceiptLine
+    with SessionLocal() as db:
+        header = db.get(CartonReceipt, undone["receipt_id"])
+        assert header.status == "REVERSED"
+        # A legacy header can still say POSTED despite the ledger reversal.
+        header.status = "POSTED"
+        db.commit()
+    check({active["line_id"]})
+    with SessionLocal() as db:
+        db.get(CartonReceiptLine, active["line_id"]).effective_quantity = 0
+        db.commit()
+    check(set())
+
+
+def test_unknown_fully_consumed_requires_supervisor_and_revalues_historical_usage(actors):
+    source = receive(actors, price="0", zero_kind="PENDING")
+    usage = outbound(actors, "10")
+    raw = raw_snapshot()
+    signed = submit_price(actors, source, "3")
+    assert signed["status"] == "PENDING_APPROVAL"
+    plan = preview(actors, source)
+    assert plan["approval_path"] == "SUPERVISOR"
+    costs = {m["movement_id"]: m for m in plan["impact"]["movements"]}
+    assert costs[usage["id"]]["old_cost_amount"] is None
+    assert D(costs[usage["id"]]["new_cost_amount"]) == -30
+    assert plan["impact"]["summary"]["outbound_cost_difference"] is None
+    assert finish(actors, source)["status"] == "APPLIED"
+    assert raw_snapshot() == raw
+    assert D(detail(actors, source)["current_unit_price"]) == 3
+
+
+def test_supervisor_approval_failure_rolls_back_cost_and_payable_and_retries_exact_request(actors, monkeypatch):
+    from app.services import carton_price_correction as correction
+    source = receive(actors, price="0", zero_kind="PENDING")
+    assert detail(actors, source)["approval_path"] == "SUPERVISOR"
+    propose(actors, source, "3")
+    signed = command(detail(actors, source, client=actors.supervisor), "FINAL_CONFIRM")
+    url = INTERNAL + "/" + source["line_id"] + "/actions"
+    original = correction.apply_price
+    def fail_after_flush(*args):
+        original(*args)
+        raise RuntimeError("injected after dual posting")
+    with monkeypatch.context() as patch:
+        patch.setattr(correction, "apply_price", fail_after_flush)
+        with pytest.raises(RuntimeError, match="after dual posting"):
+            actors.supervisor.post(url, json=signed)
+    row = detail(actors, source)
+    assert row["status"] == "PENDING_APPROVAL"
+    assert row["current_unit_price"] is None and row["current_cost_unit_price"] is None
+    result = ok(actors.supervisor.post(url, json=signed))
+    assert result["status"] == "APPLIED" and D(result["current_cost_unit_price"]) == 3
+    replay = ok(actors.supervisor.post(url, json=signed))
+    assert replay == dict(result, replayed=True)
+    assert actors.supervisor.post(url, json=dict(signed, reason="本次修改确认依据")).status_code == 409
+    row = detail(actors, source)
+    assert D(row["current_cost_unit_price"]) == D(row["current_unit_price"]) == 3
+
+
+@pytest.mark.parametrize("side", ["stock", "supplier"])
+def test_unknown_to_explicit_free_checks_locked_period_even_at_zero_delta(actors, side):
+    source = receive(actors, price="0", zero_kind="PENDING")
+    from app.db import SessionLocal
+    from app.models.carton_procurement import CartonClosing, CartonReceipt
+    from app.models.carton_supplier_settlement import CartonSupplierSettlement
+    assert submit_price(actors, source, "0")["status"] == "PENDING_APPROVAL"
+    if side == "stock":
+        closing = ok(actors.supervisor.post(BASE + "/closings/generate", json=dict(factory_id=FACTORY, period="2026-09")))[0]
+        with SessionLocal() as db:
+            db.get(CartonClosing, closing["id"]).status = "LOCKED"
+            db.commit()
+    else:
+        with SessionLocal() as db:
+            db.add(CartonSupplierSettlement(id="past-locked", factory_id=FACTORY,
+                supplier_id=db.get(CartonReceipt, source["receipt_id"]).supplier_id, period="2026-09",
+                currency="CNY", version=1, revision=1, status="CONFIRMED", source_fingerprint="f"*64,
+                created_at="2026-10-01", updated_at="2026-10-01", created_by="supervisor"))
+            db.commit()
+    plan = preview(actors, source)["impact"]
+    assert not plan["can_apply"]
+    assert any(block["code"] == ("LOCKED_CLOSING" if side == "stock" else "CONFIRMED_SUPPLIER_MONTH")
+               for block in plan["blockers"])
+    finish(actors, source, expected=409)
+    actual = detail(actors, source)
+    assert actual["current_cost_unit_price"] is None and actual["current_unit_price"] is None
+
+
+def test_confirmed_review_row_survives_repricing_and_legacy_notification_resolves(actors):
+    from sqlalchemy import select
+    from app.db import SessionLocal
+    from app.models.carton_price_review import CartonPriceReview
+    source = receive(actors)
+    def confirmed_record():
+        with SessionLocal() as db:
+            table = CartonPriceReview.__table__
+            return dict(db.execute(select(table).where(table.c.receipt_line_id == source["line_id"])).mappings().one())
+    original = confirmed_record()
+    submit_price(actors, source, "4")
+    applied = finish(actors,source)
+    assert D(applied["current_unit_price"]) == D(applied["current_cost_unit_price"]) == 4
+    assert confirmed_record() == original
+    old = ok(actors.warehouse.get(INTERNAL+"/"+original["id"], params={"factory_id":FACTORY}))
+    assert old["receipt_line_id"] == source["line_id"] and D(old["current_unit_price"]) == 4
+
+def test_mixed_native_delivery_separates_split_ct_sample_charged_extra_and_free_b(actors):
+    from test_carton_unified_deliveries import issued_sample, EXTERNAL as send
+    from test_carton_replenishment_api import body, replenish
+    from test_carton_p1_lifecycle import respond, task_for
+    from app.db import SessionLocal
+    from app.models.carton_price_review import CartonPriceReview
+    from app.models.carton_procurement import CartonReceiptLine
+    from sqlalchemy import select
+
+    first = receive(actors)
+    current = order(actors)
+    issued = ok(replenish(actors.warehouse,current,body(current,positions(actors),"SUPPLIER",2)),201)
+    task = task_for(actors.supplier,"REPLENISHMENT",current["id"])
+    ok(respond(actors.supplier,task,"ACCEPT",promised_date=actors.clock["day"]))
+    actors.clock["day"]="2026-10-18"
+    sample = issued_sample(actors.supplier)
+    workspace = ok(actors.supplier.get(PORTAL+"/workspace",params={"factory_id":FACTORY}))
+    regular = next(o for o in workspace["orders"] if o["id"] == current["id"])
+    second = next(paper for paper in regular["lines"] if paper["id"] != actors.line_id)
+    docs = ok(actors.supplier.post(send,json=dict(factory_id=FACTORY,request_id=uuid4().hex,
+        delivery_note_no="MIX-FOUR-PRICE",delivery_date=actors.clock["day"],
+        formal_lines=[dict(order_line_id=actors.line_id,issue_id=issued["issue"]["id"],quantity=2,unit_price=0,free_confirmed=True),
+                      dict(order_line_id=second["id"],issue_id=regular["issue_id"],quantity=4,unit_price=2),
+                      dict(order_line_id=sample["lines"][0]["id"],issue_id=sample["issue_id"],quantity=2,unit_price=3)],
+        extra_lines=[dict(item_no="EXTRA-CHARGED",packaging_type="外箱",paper_quality="A33",specification="7*5*3",
+                          dimension_unit="cm",quantity=2,unit="个",unit_price=4,purpose="有价额外纸品")])),201)
+    shipping = docs["formal"]
+    def accept(papers,version,remaining_only=False):
+        rows=[]
+        for paper in papers:
+            qty = 0 if remaining_only and paper.get("order_line_id") != second["id"] else 2
+            price=paper["delivery_unit_price"]
+            row=dict(shipment_line_id=paper["id"],received_quantity=qty,unit_price=price,
+                specification=paper["specification"],paper_quality=paper["paper_quality"],
+                location_allocations=[dict(location_id=first["location_id"],quantity=qty)] if qty else [],
+                difference_reason="按本批实际到仓数量验收")
+            if paper.get("order_line_id")==actors.line_id:
+                row.update(replenishment_issue_id=issued["issue"]["id"],zero_price_kind="FREE")
+            elif paper.get("source_type")=="AD_HOC_REVIEW":
+                row.update(no_order_decision="SAMPLE",customer_code="DICKIE",requested_by="纸箱部",sample_purpose="收费额外纸品")
+            elif paper.get("order_line_id")==second["id"]:
+                row["difference_reason"]="正单分两批验收"
+            rows.append(row)
+        return ok(actors.warehouse.post(PORTAL+f"/internal/shipments/{shipping['id']}/receive",json=dict(
+            factory_id=FACTORY,request_id=uuid4().hex,expected_revision=version,
+            acceptance_date=actors.clock["day"],remaining_action="WAIT",lines=rows)))
+    accepted=accept(shipping["lines"],shipping["revision"])
+    accepted2=accept(shipping["lines"],accepted["revision"],remaining_only=True)
+    with SessionLocal() as db:
+        papers=list(db.scalars(select(CartonReceiptLine).where(CartonReceiptLine.receipt_id==accepted["receipt_id"])))
+        extra=next(p for p in papers if p.order_line_id is None)
+        assert extra.item_no=="EXTRA-CHARGED"
+        target={"line_id":extra.id}
+        bline=next(p.id for p in papers if p.order_line_id==actors.line_id)
+        ct=next(p.id for p in papers if p.order_line_id==second["id"])
+        sp=next(p.id for p in papers if p.order_line_id==sample["lines"][0]["id"])
+        later=db.scalar(select(CartonReceiptLine).where(CartonReceiptLine.receipt_id==accepted2["receipt_id"],CartonReceiptLine.order_line_id==second["id"])).id
+        reviews=list(db.scalars(select(CartonPriceReview).where(CartonPriceReview.receipt_line_id.in_([ct,later]))))
+        assert len(reviews)==2 and len({r.shipment_line_id for r in reviews})==1
+    raw=raw_snapshot()
+    submit_price(actors,target,"5")
+    assert D(finish(actors,target)["current_unit_price"])==5
+    assert D(detail(actors,{"line_id":sp})["current_unit_price"])==3
+    assert all(D(detail(actors,{"line_id":i})["current_unit_price"])==2 for i in (ct,later))
+    frozen=detail(actors,{"line_id":bline})
+    assert D(frozen["current_unit_price"])==0 and not frozen["can_propose"]
+    assert raw_snapshot()==raw

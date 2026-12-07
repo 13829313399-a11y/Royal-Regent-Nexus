@@ -1,6 +1,6 @@
 from app.schemas.carton_order_groups import OrderGroupCreate
 from app.schemas.carton_contract_merge import ContractMerge
-from app.schemas.carton_schedule_batch import ScheduleBatchCreate
+from app.schemas.carton_schedule_batch import ScheduleBatchCreate, ScheduleBatchOrderOut
 from typing import Literal
 from datetime import date, datetime
 from decimal import Decimal
@@ -51,6 +51,7 @@ from app.schemas.carton_procurement import (
     CartonImportBatchOut,
     CartonImportBatchUndoRequest,
     CartonScheduleOrderMarkRequest,
+    CartonScheduleChangeReviewRequest,
     CartonScheduleOrderMarkBulkRequest,
     CartonHistoryOrderBulkDeleteRequest,
     CartonOrderBulkDeleteRequest,
@@ -198,6 +199,14 @@ def claim_customer(customer_id: str, payload: CartonCustomerClaim,
     return responsibilities.claim(db, current_user, customer_id, payload)
 
 
+@router.post("/customers/{customer_id}/release")
+def release_customer(customer_id: str, payload: CartonCustomerClaim,
+                     db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    from app.services import carton_customer_assignment as responsibilities
+    _ensure_permission(db, current_user, "carton_procurement:read", payload.factory_id)
+    return responsibilities.release(db, current_user, customer_id, payload)
+
+
 def _ensure_permission(
     db: Session,
     user: AuthContext,
@@ -241,7 +250,8 @@ def _ensure_order_deletion_permission(db: Session, user: AuthContext, factory_id
 @router.get("/orders/{order_no}/splits")
 def get_order_splits(order_no: str, factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
-    order = get_order_by_no(db, factory_id, order_no)
+    from app.services.carton_procurement import get_regular_order_by_no
+    order = get_regular_order_by_no(db, factory_id, order_no)
     from app.services.carton_customer_assignment import ensure_customer_operation
     ensure_customer_operation(db, current_user, factory_id, order.customer_code)
     return order_splits.context(db, factory_id, order_no)
@@ -287,8 +297,10 @@ def sync_business_customers(factory_id: str, request: Request, db: Session = Dep
     # Narrow derived-data operation: only server-owned names for this factory.
     # Free-form creation/edit/delete still requires customer_manage.
     from app.services.carton_special_requests import locked_actor
-    from app.services.carton_business_customers import synchronize
+    from app.services.carton_business_customers import synchronization_needed, synchronize
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
+    if not synchronization_needed(db, factory_id):
+        return {"factory_id": factory_id, "added": 0}
     locked_actor(db, current_user, factory_id)
     actor = get_current_user(request, db)
     _ensure_permission(db, actor, "carton_procurement:read", factory_id)
@@ -390,7 +402,9 @@ def get_dashboard_alert_context(
 @router.get("/orders", response_model=CartonOrderListOut)
 def get_orders(
     factory_id: str,
+    order_kind: Literal["ALL", "REGULAR", "SAMPLE", "WORKSHOP_MISC"] = "REGULAR",
     responsibility_scope: Literal["OWN", "ALL"] = "OWN",
+    receiving: bool = False,
     customer_code: str = Query(default="", max_length=64),
     search: str = Query(default="", max_length=128),
     status_filter: str = Query(default="", max_length=32),
@@ -412,6 +426,7 @@ def get_orders(
     total, items = list_orders(
         db,
         factory_id,
+        order_kind=order_kind, order_reader=current_user, receiving=receiving,
         customer_code=customer_code.strip(),
         search=search.strip(),
         status_filter=status_filter.strip(),
@@ -430,10 +445,33 @@ def get_orders(
 @router.get("/schedule-orders")
 def get_schedule_orders(factory_id: str, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500),
                         db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_schedule_read import schedule_read
+    factory_id = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    with schedule_read(db, factory_id):
+        return schedule_orders_projection(db, factory_id, offset=offset, limit=limit)
+
+
+@router.get("/schedule-evidence")
+def get_schedule_evidence(factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user),
+                          *, batch_id: str = ""):
+    from app.services.carton_schedule_read import schedule_read
+    factory_id = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    with schedule_read(db, factory_id):
+        page_size = 500
+        page = schedule_orders_projection(db, factory_id, offset=0, limit=page_size)
+        orders = page["items"]
+        for offset in range(page_size, page["total"], page_size):
+            orders.extend(schedule_orders_projection(db, factory_id, offset=offset, limit=page_size)["items"])
+        result = {"orders": orders, "marks": schedule_order_state(db, factory_id, decisions=True)}
+        if batch_id:
+            result["batch"] = get_import_batch(db, factory_id, batch_id)
+        return result
+
+
+def schedule_orders_projection(db, factory_id, *, offset, limit):
     from sqlalchemy import select, func
     from app.models.carton_procurement import CartonOrder
-    factory_id = _ensure_permission(db, user, "carton_procurement:read", factory_id)
-    query = select(CartonOrder).where(CartonOrder.factory_id == factory_id, CartonOrder.deleted_at.is_(None))
+    query = select(CartonOrder).where(CartonOrder.factory_id == factory_id, CartonOrder.order_kind == "REGULAR", CartonOrder.deleted_at.is_(None))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     orders = list(db.scalars(query.order_by(CartonOrder.id).offset(offset).limit(limit)))
     fields = ("id", "factory_id", "order_no", "customer_code", "customer_name", "contract_no", "item_no",
@@ -444,9 +482,9 @@ def get_schedule_orders(factory_id: str, offset: int = Query(0, ge=0), limit: in
         if plan["order_id"] in identifiers:
             splits.setdefault(plan["order_id"], []).append(plan)
     from app.services.carton_order_split_trace import schedule_split_sources
+    from app.services.carton_schedule_read import current_read
+    quantity_matches = current_read(db, factory_id).quantity_matches
     split_sources = schedule_split_sources(db, orders)
-    from app.services.carton_schedule_quantity_matching import read_matches
-    quantity_matches = read_matches(db, factory_id)
     return {"items": [{**{key: getattr(order, key) for key in fields},
                        "split_records": splits.get(order.id, []),
                        "schedule_quantity_matches": quantity_matches.get(order.id, []),
@@ -461,6 +499,11 @@ def read_selected_orders(payload: CartonOrderSelectionRequest, db: Session = Dep
     factory = _ensure_permission(db, current_user, "carton_procurement:read", payload.factory_id)
     orders = list(db.scalars(select(CartonOrder).where(CartonOrder.factory_id == factory,
         CartonOrder.deleted_at.is_(None), CartonOrder.order_no.in_(payload.order_nos))))
+    from app.services.carton_unified_order_actions import main_reference
+    from app.schemas.carton_unified_orders import OrderRef
+    for order in orders:
+        if order.order_kind != "REGULAR":
+            main_reference(db, current_user, factory, OrderRef(kind=order.order_kind, id=order.order_no))
     return {"items": order_page_out(db, orders)}
 
 
@@ -511,12 +554,12 @@ def merge_order_contract(payload: ContractMerge, request: Request, db: Session =
         authorize=lambda user: _ensure_permission(db, user, "carton_procurement:order_write", payload.factory_id))
 
 
-@router.post("/orders/from-schedule-batch", response_model=list[CartonOrderOut], status_code=201)
-def post_schedule_batch(payload: ScheduleBatchCreate, request: Request, db: Session = Depends(get_db),
+@router.post("/orders/from-schedule-batch", response_model=list[ScheduleBatchOrderOut], status_code=201)
+def post_schedule_batch(payload: ScheduleBatchCreate, request: Request, verify_only: bool = False, db: Session = Depends(get_db),
                         current_user: AuthContext = Depends(get_current_user)):
     from app.services.carton_schedule_batch import create
     _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
-    return create(db, payload, current_user,
+    return create(db, payload, current_user, verify_only=verify_only,
         refresh_user=lambda: get_current_user(request=request, db=db),
         authorize=lambda user: _ensure_permission(db, user, "carton_procurement:order_write", payload.factory_id))
 
@@ -527,7 +570,8 @@ def post_order(
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
-    _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
+    from app.services.carton_procurement import ensure_draft_editor
+    ensure_draft_editor(db, current_user, payload.factory_id, kind=payload.order_kind)
     return create_order_response(db, payload, current_user)
 
 
@@ -538,7 +582,6 @@ def patch_order(
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
-    _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
     return order_out(db, update_order(db, order_no, payload, current_user))
 
 
@@ -586,10 +629,13 @@ def post_order_append(
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
-    _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
+    from app.services.carton_procurement import _lock_receipt_factory
+    _lock_receipt_factory(db, require_carton_factory(payload.factory_id))
     order = get_order_by_no(db, require_carton_factory(payload.factory_id), order_no)
     if order.status in {"PENDING_SUPPLIER", "PARTIALLY_RECEIVED", "COMPLETED"}:
         _ensure_order_adjustment_permission(db, current_user, payload.factory_id)
+    else:
+        _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
     return order_out(db, append_order(db, order_no, payload, current_user))
 
 
@@ -604,6 +650,26 @@ def post_order_replenish(
     for permission in ("order_write", "inventory_write"):
         _ensure_permission(db, current_user, f"carton_procurement:{permission}", payload.factory_id)
     return replenish_order(db, order_no, payload, current_user)
+
+
+from app.schemas.carton_procurement import CartonReplenishmentUndo, CartonOrderSupplement
+
+
+@router.patch("/orders/{order_no}/supplement", response_model=CartonOrderOut)
+def supplement_order_info(order_no: str, payload: CartonOrderSupplement, db: Session = Depends(get_db),
+                              current_user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_procurement import supplement_sent_order
+    _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
+    return order_out(db, supplement_sent_order(db, current_user, order_no, payload))
+
+
+@router.post("/orders/{order_no}/replenishments/{issue_id}/undo")
+def undo_order_replenishment(order_no: str, issue_id: str, payload: CartonReplenishmentUndo,
+                            db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_replenishment import undo_replenishment
+    for action in ("order_write", "inventory_write"):
+        _ensure_permission(db, current_user, f"carton_procurement:{action}", payload.factory_id)
+    return undo_replenishment(db, order_no, issue_id, payload, current_user)
 
 
 @router.post("/orders/{order_no}/reduce", response_model=CartonOrderOut)
@@ -771,6 +837,8 @@ def get_purchase_order_workbook(
 ):
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     order = get_order_by_no(db, factory_id, order_no)
+    from app.services.carton_procurement import ensure_order_resources
+    ensure_order_resources(db, current_user, order)
     content = build_purchase_order_workbook(
         order,
         get_order_lines(db, order.id),
@@ -796,6 +864,8 @@ def get_purchase_order_context(
 ):
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     order = get_order_by_no(db, factory_id, order_no)
+    from app.services.carton_procurement import ensure_order_resources
+    ensure_order_resources(db, current_user, order)
     return purchase_order_context(db, order)
 
 
@@ -810,6 +880,8 @@ def post_purchase_order_issue_workbook(
         db, current_user, "carton_procurement:order_write", payload.factory_id
     )
     order = get_order_by_no(db, factory_id, order_no)
+    from app.services.carton_procurement import ensure_order_resources
+    ensure_order_resources(db, current_user, order)
     issue = create_purchase_order_issue(db, order, payload.expected_revision, current_user, reuse_initial=True)
     content = build_purchase_order_issue_workbook(issue)
     file_name = f"{issue.document_no}_{issue.document_type}.xlsx"
@@ -834,6 +906,8 @@ def get_purchase_order_issue_workbook(
 ):
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     order = get_order_by_no(db, factory_id, order_no)
+    from app.services.carton_procurement import ensure_order_resources
+    ensure_order_resources(db, current_user, order)
     issue = get_purchase_order_issue(db, factory_id, order, issue_id)
     content = build_purchase_order_issue_workbook(issue)
     file_name = f"{issue.document_no}_{issue.document_type}.xlsx"
@@ -1162,7 +1236,21 @@ def get_schedule_order_marks(
     current_user: AuthContext = Depends(get_current_user),
 ):
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
-    return schedule_order_state(db, factory_id)
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory_id):
+        return schedule_order_state(db, factory_id, decisions=True)
+
+
+@router.post("/schedule-change-review")
+def review_schedule_change(payload: CartonScheduleChangeReviewRequest, db: Session = Depends(get_db),
+                           current_user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_procurement import _lock_receipt_factory
+    from app.services.carton_schedule_decisions import record_review
+    factory = _ensure_permission(db, current_user, "carton_procurement:import", payload.factory_id)
+    _lock_receipt_factory(db, factory)
+    record_review(db, current_user, factory, payload.batch_id, payload.source_sheet, payload.source_row)
+    db.commit()
+    return {"reviewed": True}
 
 
 @router.post("/schedule-order-marks")
@@ -1277,6 +1365,14 @@ def post_import_undo(
     from app.services.carton_procurement import undo_schedule_import
     _ensure_permission(db, current_user, "carton_procurement:import", payload.factory_id)
     return undo_schedule_import(db, batch_id, payload, current_user)
+
+
+@router.get("/import-customers")
+def get_import_customers(factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_procurement import import_customer_options
+
+    factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
+    return import_customer_options(db, factory_id)
 
 
 @router.get("/imports/{batch_id}", response_model=CartonImportBatchOut)
@@ -1543,6 +1639,7 @@ def post_inventory_issue_photo(
     request: Request,
     factory_id: str = Form(...),
     file: UploadFile = File(...),
+    allow_server_vision: bool = Form(False),
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
@@ -1559,7 +1656,14 @@ def post_inventory_issue_photo(
     if len(content) > MAX_PHOTO_BYTES:
         raise HTTPException(413, "领料单照片不能超过 12 MB。")
     db.rollback()
-    result = file_jobs.run_file_job("issue_photo", content, extension)
+    try:
+        result = file_jobs.run_file_job("issue_photo", content, extension, allow_server_vision)
+    except HTTPException as error:
+        if error.status_code == 504:
+            raise HTTPException(504, "识别照片用时太长，可手动输入合同或货号。") from error
+        if error.status_code == 429:
+            raise HTTPException(429, "识别服务正忙，可稍后重试，也可手动输入合同或货号。") from error
+        raise
     user = get_current_user(request=request, db=db)
     _ensure_permission(db, user, "carton_procurement:read", factory_id)
     _ensure_permission(db, user, "carton_procurement:inventory_write", factory_id)
@@ -1596,7 +1700,7 @@ def get_order_timeline(
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     return order_timeline(db, factory_id, customer_code=customer_code.strip(), date_from=date_from,
                           date_to=date_to, search=search.strip(), order_id=order_id.strip(),
-                          inventory_key=inventory_key.strip())
+                          inventory_key=inventory_key.strip(), user=current_user)
 
 
 @router.get("/inventory/summary", response_model=list[CartonInventoryFlowSummaryOut])
@@ -1844,8 +1948,11 @@ def post_master_import(kind: Literal["paper-options", "configurations", "locatio
                                      expected=preview_token if action == "apply" else None, parsed=parsed)
 
 @router.get("/master-data")
-def get_master_data(factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+def get_master_data(factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user), rules_only: bool = False):
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
+    if rules_only:
+        return {"records": master_service.schedule_rule_records(db, factory_id), "can_manage": False,
+                "warehouses": [], "locations": [], "users": []}
     return master_service.workspace(db, factory_id, current_user)
 
 @router.post("/master-data", status_code=201)

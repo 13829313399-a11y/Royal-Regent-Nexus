@@ -26,6 +26,18 @@ def annotate_balances(db, factory, balances):
     keys = defaultdict(set)
     for row in rows:
         keys[inventory_key(row)].add(cost_key(row))
+    from app.schemas.carton_procurement import CartonPricingIssueOut
+    missing = defaultdict(list)
+    imports = set(db.scalars(select(CartonAuditEvent.entity_id).where(
+        CartonAuditEvent.factory_id == factory, CartonAuditEvent.event_type == "HISTORY_INVENTORY_IMPORTED")))
+    for row in value.missing:
+        ordinary = row.source_type == "RECEIPT" and row.source_line_id
+        opening = row.source_type == "HISTORY_INVENTORY" and row.movement_type == "ADJUSTMENT" and row.source_id in imports
+        if ordinary or opening:
+            missing[inventory_key(row)].append(CartonPricingIssueOut(movement_id=row.id, source_type=row.source_type,
+                receipt_line_id=row.source_line_id if ordinary else None, document_no=row.document_no,
+                item_no=row.item_no, packaging_type=row.packaging_type, occurred_at=row.occurred_at,
+                currency=row.currency, unit=row.unit, message="期初缺价" if opening else "收料待核价", can_price=True))
     bad = {cost_key(row) for row, _ in value.errors}
     grouped = defaultdict(list)
     for balance in balances:
@@ -36,6 +48,7 @@ def annotate_balances(db, factory, balances):
             candidates = [key for key in keys[identity] if value.balances[key].quantity != 0]
             for position in positions:
                 position.cost_status = "待核算"
+                position.pricing_sources = missing[identity]
             if len(candidates) != 1:
                 for position in positions:
                     if position.balance == 0:

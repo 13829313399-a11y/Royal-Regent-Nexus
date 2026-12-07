@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import PageHeader from '@/components/common/PageHeader.vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
-import { onBeforeRouteLeave, RouterLink } from 'vue-router'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { onBeforeRouteLeave, routeLocationKey, routerKey, RouterLink } from 'vue-router'
 import { ChevronLeft, ChevronRight, ClipboardList, Search } from '@lucide/vue'
 import SectionPanel from '@/components/common/SectionPanel.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import { Button } from '@/components/ui/button'
 import { cuttingApi, errorMessage, type Access, type BomData, type MasterRecord, type Command } from './api'
 import { ordersApi, type CuttingOrder, type OrderAction, type OrderCommand, type OrderRevision, type EtaBatch, type DemandInput } from './ordersApi'
-import { CUTTING_FACTORY, type CuttingWorkspace } from './navigation'
+import { CUTTING_BASE, CUTTING_FACTORY, type CuttingWorkspace } from './navigation'
 import CuttingPlanEditor from './CuttingPlanEditor.vue'
 import CuttingPlanSummary from './CuttingPlanSummary.vue'
 import CuttingPlanDiff from './CuttingPlanDiff.vue'
@@ -17,12 +17,17 @@ import CuttingMaterialUsage from './CuttingMaterialUsage.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import { taskInput, type PlanTaskInput } from './planning'
 import { orderHistoryTime, orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
-import { cuttingDestination, useCuttingLocation, type CuttingLocation } from './location'
+import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readStockFilters, scheduleBuckets, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
+import { businessDay } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingPlanningMetrics from './CuttingPlanningMetrics.vue'
 import CuttingInventory from './CuttingInventory.vue'
+import CuttingStockSummary from './CuttingStockSummary.vue'
+import CuttingStockLink from './CuttingStockLink.vue'
+import CuttingOrderStockList from './CuttingOrderStockList.vue'
 import CuttingActivityPage from './CuttingActivityPage.vue'
 import CuttingSubnav from './CuttingSubnav.vue'
+import CuttingWorkViews from './CuttingWorkViews.vue'
 import CuttingScheduleImport from './CuttingScheduleImport.vue'
 import CuttingOrderReceipt from './CuttingOrderReceipt.vue'
 import CuttingPurchaseReplyEvidence from './CuttingPurchaseReplyEvidence.vue'
@@ -31,9 +36,35 @@ import CuttingPurchaseProgress from './CuttingPurchaseProgress.vue'
 import CuttingPurchaseSourceReference from './CuttingPurchaseSourceReference.vue'
 
 const props=defineProps<{ workspace: CuttingWorkspace }>()
+const route=inject(routeLocationKey,undefined)
+const router=inject(routerKey,undefined)
 const filterId=`cutting-orders-${useId()}`
 const editorId = (name: string, row?: number) => `${filterId}-editor-${name}${row === undefined ? '' : `-${row}`}`
-const materialsView=ref('inventory')
+const linkedInventory=computed(()=>props.workspace.path==='materials'?readInventoryOrderView(route?.query):undefined)
+const stockHome=computed(()=>stockInventoryLocation(readStockFilters(route?.query)))
+const stockPreview=ref<{key:string;day:string}>()
+const stockSummary=ref<InstanceType<typeof CuttingStockSummary>>()
+const orderStock=ref<InstanceType<typeof CuttingOrderStockList>>()
+const stockOrderList=computed(()=>{
+  const target=linkedInventory.value
+  if(target?.material)return stockInventoryLocation(readStockFilters(route?.query),target.material,readOrderStockFilters(route?.query,target.day??businessDay()))
+})
+const stockReturn=computed(()=>stockOrderList.value&&route?.query&&readCuttingLocation(route.query)?.kind==='issue'?stockOrderList.value:undefined)
+const materialsView=ref(stockReturn.value?'usage':linkedInventory.value&&!linkedInventory.value.material?'orders':'inventory')
+const stockMaterial=computed(()=>linkedInventory.value?.material??stockPreview.value?.key)
+const stockDay=computed(()=>linkedInventory.value?.material?linkedInventory.value.day??businessDay():stockPreview.value?.day)
+watch([linkedInventory,()=>!!stockReturn.value],([orders,issue],[previous])=>{
+  if(orders||previous)materialsView.value=issue?'usage':orders&&!orders.material?'orders':'inventory'
+})
+function changeMaterialsView(view:string){
+  if(view===materialsView.value)return
+  if(view==='inventory'&&linkedInventory.value&&router){navigateStockLocation(router,()=>stockHome.value);return}
+  if(view==='orders'&&router){
+    const ledger=()=>({...stockHome.value,query:{...stockHome.value.query,view:'orders'}})
+    if(router.resolve(ledger()).fullPath!==route?.fullPath){navigateStockLocation(router,ledger);return}
+  }
+  materialsView.value=view
+}
 const manualLocation=ref<CuttingLocation>()
 const appliedQuery=ref(''),appliedStatus=ref(''),appliedPlanStatus=ref(''),summaryRefresh=ref(0)
 const materialTabs=[{id:'inventory',label:'库存台账'},{id:'orders',label:'订单领用汇总'},{id:'movements',label:'收发记录'},{id:'requests',label:'领料申请'},{id:'usage',label:'耗用与余料'},{id:'eta',label:'采购交期'}]
@@ -57,6 +88,18 @@ const readFailureStatus=ref<number>()
 const statusFilter = ref('')
 const planStatusFilter = ref('')
 const planStatusLabels: Record<string,string> = { unplanned:'未排',partial:'部分排期',published:'已发布',pending_actual:'待实际核定',review:'待复核' }
+const scheduleScope=computed(()=>props.workspace.path==='planning'?readScheduleBucket(route?.query):undefined)
+const scheduleBucket=computed(()=>scheduleScope.value?.bucket)
+const scopeTitle=computed(()=>scheduleBucket.value?(`${scheduleBuckets[scheduleBucket.value]}${scheduleBucket.value==='all'?'':'订单'}明细`):'')
+const ledgerTitle=computed(()=>props.workspace.path==='materials'?(materialsView.value==='eta'?'采购交期':'选择领用订单'):scopeTitle.value||'订单总台账')
+const withoutScheduleScope=computed(()=>({path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:cuttingQueryDay(route?.query.day)}}))
+watch([scheduleBucket,()=>scheduleScope.value?.q],([bucket,keyword],[previous])=>{
+  if(!bucket&&!previous)return
+  query.value=appliedQuery.value=keyword??''
+  statusFilter.value=appliedStatus.value=''
+  planStatusFilter.value=appliedPlanStatus.value=''
+  page.value=1
+},{immediate:true,flush:'sync'})
 const rows = ref<CuttingOrder[]>([]), selected = ref<CuttingOrder | null>(null)
 const action = ref<OrderAction | null>(null), reason = ref(''), targetSets = ref(1), quantityBasis = ref('')
 const bomMatchBasis = ref('')
@@ -131,7 +174,8 @@ function discard() {
   return !dirty.value || window.confirm('有尚未保存的内容，离开将放弃这些内容。确定继续？')
 }
 onBeforeRouteLeave(discard)
-const location = useCuttingLocation(discard, () => { void load(1, true, true) })
+const location = useCuttingLocation(discard, () => { void load(1, true, true) }, undefined,
+  props.workspace.path==='materials'?()=>JSON.stringify(route?readCuttingLocation(route.query):undefined):undefined)
 function beforeUnload(e: BeforeUnloadEvent) { if (dirty.value || pending.value || saving.value) { e.preventDefault(); e.returnValue = '' } }
 onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load(1, false, true) })
 onBeforeUnmount(() => { alive = false; generation++; searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
@@ -158,11 +202,21 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
       if(props.workspace.path==='materials')materialsView.value=target.kind==='usage'||target.kind==='issue'?'usage':'requests'
       return
     }
-    const result = await ordersApi.list(nextPage, appliedQuery.value, appliedStatus.value, appliedPlanStatus.value)
+    const filters = [nextPage, appliedQuery.value, appliedStatus.value, appliedPlanStatus.value] as const
+    const result = scheduleBucket.value
+      ? await ordersApi.list(...filters, false, scheduleBucket.value)
+      : await ordersApi.list(...filters)
     if (!alive || request !== generation) return
     rows.value = result.data; total.value = result.total; page.value = nextPage
   } catch (e) { if (alive && request === generation) { error.value = errorMessage(e); readFailureStatus.value=(e as {response?:{status?:number}}).response?.status; access.value = null } }
   finally { if (alive && request === generation) loading.value = false }
+}
+function openStockIssue(lineId:string,issueId:string,material:string,filters:ReturnType<typeof readOrderStockFilters>){
+  if(!router){void openMaterial(lineId,issueId);return}
+  navigateStockLocation(router,current=>{
+    const list=stockInventoryLocation(readStockFilters(current),material,filters)
+    return {...list,query:{...list.query,line_id:lineId,focus_kind:'issue',focus_id:issueId}}
+  })
 }
 function select(row: CuttingOrder) {
   if (!discard()) return
@@ -346,24 +400,50 @@ function status(row: CuttingOrder) {
     <p v-else-if="access&&!access.enabled" class="cutting-notice">裁床订单模块尚未启用，请联系系统负责人。</p>
     <p v-else class="cutting-notice">裁床订单结构尚未就绪，请先完成显式迁移；当前不读取或录入业务数据。</p>
   </section>
-  <section v-else class="cutting-page cutting-review-page orders-page">
+  <section v-else class="cutting-page cutting-review-page orders-page" :class="{'cutting-stock-workspace':workspace.path==='materials'&&materialsView==='inventory'}">
+    <CuttingWorkViews v-if="workspace.path==='planning'" active="planning" />
     <CuttingLocationNotice :location="manualLocation??location" :selected-id="selected?.line_id" />
-    <PageHeader :title="workspace.title" :description="workspace.path === 'materials' ? '本厂现场、外发在外物料与订单领用，按原实发追溯。' : '订单、工程需求与生产预排'"/>
+    <PageHeader :title="workspace.title" :description="workspace.path === 'materials' ? '查看各物料的本厂余料和外发余料，按订单追溯原实发。' : '订单、工程需求与生产预排'" />
     <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
       <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
       <p>原订单单位：{{selected.snapshot.order_unit}}；目标套数仍由工程按 BOM 明确核定。</p>
       <details><summary>批次与原文件指纹</summary><p style="overflow-wrap:anywhere">{{selected.snapshot.intake_batch}}<br>{{selected.snapshot.intake_sha256}}</p></details>
     </SectionPanel>
-    <CuttingSubnav v-if="workspace.path==='materials'" v-model="materialsView" :items="materialTabs" label="物料库存工作视图" />
-    <p v-if="workspace.path==='materials'" class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
+    <CuttingSubnav v-if="workspace.path==='materials'" :model-value="materialsView" :items="materialTabs" label="物料库存工作视图" @update:model-value="changeMaterialsView" />
+    <details v-if="workspace.path==='materials'&&materialsView!=='inventory'" class="cutting-comparison cutting-material-basis">
+      <summary>收发与计价口径</summary>
+      <p class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
+    </details>
     <p v-if="error" role="alert">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="needsLogin" role="alert">登录已失效，请在新标签页重新登录后重试。<a href="/login" target="_blank" rel="noopener">重新登录</a></p>
     <Button variant="outline" v-if="pending" :disabled="saving" @click="save">{{ saving ? '正在保存…' : '重试原操作' }}</Button>
     <Button variant="outline" v-if="pending" :disabled="saving" @click="recover">核对保存结果／停止未执行操作</Button>
     <template v-if="!needsLogin">
-      <CuttingInventory v-if="workspace.path==='materials'" v-show="materialsView==='inventory'||materialsView==='orders'" :summary="materialsView==='orders'" @open="openMaterial" />
+      <template v-if="workspace.path==='materials'">
+        <CuttingStockLink v-if="materialsView==='usage'&&stockReturn" class="cutting-detail-link cutting-stock-return" :to="stockReturn">← 返回订单库存明细</CuttingStockLink>
+        <div v-show="materialsView==='inventory'" class="cutting-stock-split">
+          <CuttingStockSummary ref="stockSummary" :active="materialsView==='inventory'" :selected-material="stockMaterial"
+            @preview="stockPreview=$event" @reselect="orderStock?.focusTitle()" />
+          <CuttingOrderStockList v-if="stockMaterial" ref="orderStock" :active="materialsView==='inventory'"
+            :material="stockMaterial" :day="stockDay" :preview="!linkedInventory?.material"
+            @open="openStockIssue" @return-to-stock="stockSummary?.focusSearch()" />
+          <SectionPanel v-else title="订单余料" class="cutting-content-panel cutting-order-stock-panel">
+            <p class="cutting-muted">选择物料后查看对应订单的余料。</p>
+          </SectionPanel>
+        </div>
+        <details v-if="materialsView==='inventory'" class="cutting-comparison cutting-material-basis">
+          <summary>收发与计价口径</summary>
+          <p class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
+        </details>
+        <CuttingInventory v-if="!linkedInventory?.material" v-show="materialsView==='orders'"
+          :active="materialsView==='orders'" :linked="linkedInventory" @open="openMaterial" />
+      </template>
       <CuttingActivityPage v-if="workspace.path==='materials'&&materialsView==='movements'" embedded initial-source="warehouse" />
       <div v-show="workspace.path!=='materials'||!['inventory','orders','movements'].includes(materialsView)" class="cutting-overview">
+      <div v-if="scheduleBucket" class="cutting-schedule-scope">
+        <p>统计范围 <strong>{{scheduleBuckets[scheduleBucket]}}</strong></p>
+        <RouterLink class="cutting-detail-link" :to="withoutScheduleScope">清除统计筛选</RouterLink>
+      </div>
       <div class="cutting-review-filters">
         <form class="order-toolbar order-filters" @submit.prevent="load(1,false,false,true)">
           <label class="order-filter-field" :for="`${filterId}-query`">
@@ -389,7 +469,7 @@ function status(row: CuttingOrder) {
           </Button>
         </form>
       </div>
-      <CuttingPlanningMetrics v-if="workspace.path==='planning'" :query="appliedQuery" :status="appliedStatus" :plan-status="appliedPlanStatus" :refresh="summaryRefresh" />
+      <CuttingPlanningMetrics v-if="workspace.path==='planning'&&!scheduleBucket" :query="appliedQuery" :status="appliedStatus" :plan-status="appliedPlanStatus" :refresh="summaryRefresh" />
       <SectionPanel v-if="workspace.path==='planning' && selected" title="当前订单排期摘要" :subtitle="`${selected.snapshot.reference_no} · ${selected.snapshot.product_no}`" class="cutting-content-panel">
         <dl class="cutting-review-grid cutting-review-facts">
           <div><dt>关联 BOM</dt><dd>{{ data?.bom ? `${data.bom.code} V${data.bom.version}` : '待关联' }}</dd>
@@ -403,12 +483,12 @@ function status(row: CuttingOrder) {
           <div><dt>计划完成</dt><dd>{{ singlePublishedTask?.completion_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '未排完') }}</dd></div>
         </dl>
       </SectionPanel>
-      <CuttingScheduleImport v-if="workspace.path==='planning'&&can('order_receive')" ref="scheduleImporter" @imported="load(1,false,false)" />
-      <SectionPanel class="order-ledger min-w-0" :title="workspace.path === 'materials' ? materialsView==='eta'?'采购交期':'选择领用订单' : '订单总台账'">
+      <CuttingScheduleImport v-if="workspace.path==='planning'&&!scheduleBucket&&can('order_receive')" ref="scheduleImporter" @imported="load(1,false,false)" />
+      <SectionPanel class="order-ledger min-w-0" :title="ledgerTitle">
         <div class="order-ledger-grid">
-          <div class="cutting-table-scroll" role="region" aria-label="订单总台账，可横向滚动" tabindex="0">
+          <div class="cutting-table-scroll" role="region" :aria-label="`${scopeTitle||'订单总台账'}，可横向滚动`" tabindex="0">
             <table class="order-ledger-table" :aria-busy="loading">
-              <caption class="sr-only">{{ workspace.path === 'materials' ? '采购交期' : '订单总台账' }}</caption>
+              <caption class="sr-only">{{ workspace.path === 'materials' ? '采购交期' : ledgerTitle }}</caption>
               <thead><tr><th scope="col">客户</th><th scope="col">订单号</th><th scope="col">货号</th><th scope="col">货名</th><th scope="col">款式分类</th><th scope="col" class="order-number">订单数量</th><th scope="col">办理状态</th><th scope="col" class="order-actions">操作</th></tr></thead>
               <tbody>
                 <tr v-for="row in rows" :key="row.line_id">
@@ -424,7 +504,7 @@ function status(row: CuttingOrder) {
           <div v-if="!rows.length" class="order-ledger-empty" role="status">
             <ClipboardList :size="28" aria-hidden="true" />
             <p class="order-empty-title">{{ loading ? '正在读取订单…' : '暂无订单记录' }}</p>
-            <p>{{ loading ? '请稍候，正在获取订单台账。' : appliedQuery||appliedStatus||appliedPlanStatus ? '当前筛选无匹配订单，请清除筛选后查看。' : '暂无已下发订单，请由华康C业务在订单中心选择裁床部下发。' }}</p>
+            <p>{{ loading ? '请稍候，正在获取订单台账。' : scheduleBucket||appliedQuery||appliedStatus||appliedPlanStatus ? '当前筛选无匹配订单。' : '暂无已下发订单，请由华康C业务在订单中心选择裁床部下发。' }}</p>
             <Button v-if="!loading&&(appliedQuery||appliedStatus||appliedPlanStatus)" type="button" variant="outline" @click="query='';statusFilter='';planStatusFilter='';load(1,false,false,true)">清除筛选</Button>
           </div>
         </div>
@@ -489,7 +569,7 @@ function status(row: CuttingOrder) {
         <CuttingPurchaseProgress v-if="writable && data && !data.purchase_reconciliation_required && data.batches.some(b => b.purchase_source)"
           :key="`${selected.line_id}-${selected.current?.version}`" :order-id="selected.line_id" />
         <template v-if="workspace.path === 'planning' && data?.planning">
-          <CuttingProductionSummary v-if="access?.reporting_schema_ready && selected.current" :key="selected.current.version" :line-id="selected.line_id" />
+          <CuttingProductionSummary v-if="access?.reporting_schema_ready && selected.current" :key="selected.current.version" :line-id="selected.line_id" :as-of="location?.day" :month="location?.month" :task-day="location?.taskDay" />
           <CuttingPlanSummary v-if="data.planning.published" :plan="data.planning.published" title="当前发布计划" :stale="selected.planning_summary?.published_stale" />
           <CuttingPlanSummary v-if="data.planning.draft" :plan="data.planning.draft" title="待发布草稿" draft :stale="selected.planning_summary?.draft_stale" />
           <details v-if="data.planning.baseline"><summary>首次基准计划</summary><CuttingPlanSummary :plan="data.planning.baseline" title="首次基准" /></details>

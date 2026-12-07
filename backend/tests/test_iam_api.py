@@ -758,11 +758,15 @@ def test_permission_catalog_supports_active_inactive_and_all(monkeypatch):
         assert invalid.status_code == 400
         assert inactive_code not in {item["code"] for item in default_active.json()}
         assert inactive_code not in {item["code"] for item in explicit_active.json()}
-        assert {item["code"] for item in inactive.json()} == {inactive_code}
         permission_codes = importlib.import_module("app.services.permission_codes")
-        assert {item["code"] for item in all_permissions.json()} == set(
-            permission_codes.APPLICATION_PERMISSION_CODES
-        )
+        catalog_retired = permission_codes.RETIRED_PERMISSION_CODES.intersection(permission_codes.APPLICATION_PERMISSION_CODES)
+        assert {item["code"] for item in inactive.json()} == catalog_retired | {inactive_code}
+        # This SQLite fixture starts from the standard seed. The injection
+        # planning pilot installs its additional catalog via an explicit migration.
+        pilot_codes = set(permission_codes.INJECTION_PLANNING_PERMISSION_CODES)
+        returned_codes = {item["code"] for item in all_permissions.json()}
+        assert returned_codes.isdisjoint(pilot_codes)
+        assert returned_codes == set(permission_codes.APPLICATION_PERMISSION_CODES) - pilot_codes
         inactive_item = next(
             item for item in all_permissions.json() if item["code"] == inactive_code
         )

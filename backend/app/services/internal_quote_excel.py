@@ -33,6 +33,7 @@ from app.models.internal_quote import (
 from app.schemas.internal_quote import SECTION_CODE_ORDER
 from app.services.internal_quote_calculator import (
     DEFAULT_ASSEMBLY_LABOR_BASE_HKD,
+    FREIGHT_ROUTE_DEFINITIONS,
     CalculationInputError,
     resolve_justplay_carton_basis,
     resolve_justplay_packaging_inputs,
@@ -42,7 +43,7 @@ from app.services.internal_quote_calculator import (
 
 P3_TEMPLATE_VERSION = "internal-quote-p3-v1"
 P4_TEMPLATE_VERSION = "internal-quote-p4-v2"
-WORKBOOK_LAYOUT_VERSION = "internal-quote-unified-desk-v46"
+WORKBOOK_LAYOUT_VERSION = "internal-quote-unified-desk-v48"
 ENGINEERING_WORKBOOK_TEMPLATE_VERSION = "internal-quote-engineering-template-v2"
 ENGINEERING_WORKBOOK_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -54,6 +55,11 @@ TEMPLATE_VERSION = P3_TEMPLATE_VERSION
 STRUCTURED_DATA_SCHEMA_VERSION = "internal-quote-structured-data-v1"
 STRUCTURED_DATA_CHUNK_SIZE = 30000
 SECTION_ORDER = SECTION_CODE_ORDER
+MOLDING_DETAIL_HEADERS = (
+    "", "", "名称", "料型", "料重(G)", "料价(G)", "机型", "1出几套", "目标数", "啤工", "料金额",
+)
+EDU_ROUTE_BY_MOQ = {3000: "yt5t", 5000: "yt20", 10000: "yt40"}
+EDU_HIGHLIGHT = PatternFill("solid", fgColor="FFFF00")
 
 NAVY = "17324D"
 TEAL = "0F766E"
@@ -1210,9 +1216,8 @@ def _merge_molding_labor_jobs(sheet, lines: list[dict[str, Any]], start_row: int
         while job and end < len(lines) and lines[end].get("labor_job_id") == job:
             end += 1
         if job and end - index > 1:
-            for column in (10, 12):
-                sheet.merge_cells(start_row=start_row + index, end_row=start_row + end - 1,
-                                  start_column=column, end_column=column)
+            sheet.merge_cells(start_row=start_row + index, end_row=start_row + end - 1,
+                              start_column=10, end_column=10)
         index = end
 
 
@@ -1851,6 +1856,26 @@ def _write_transport_inputs(sheet, start_row, routes, sales_section, cuft_ref, q
     return start_row + len(labels), results
 
 
+def _is_huaxing_edu(quote):
+    return getattr(quote, "factory_id", "") == "huaxing" and re.fullmatch(
+        r"edu(?:[\s-]*science)?", _plain_text(getattr(quote, "customer", "")), re.IGNORECASE
+    ) is not None
+
+
+def _highlight_edu_route_prices(sheet, routes, first_column, pricing_by_moq):
+    # Older saved summaries have route names only. Prefer the frozen key when present.
+    legacy_keys = {"".join(name.lower().split()): key for key, name, *_ in FREIGHT_ROUTE_DEFINITIONS}
+    for column, route in enumerate(routes, first_column):
+        name = _plain_text(route.get("name") or route.get("item"))
+        key = route.get("route_key") or legacy_keys.get("".join(name.lower().split()))
+        for moq, route_key in EDU_ROUTE_BY_MOQ.items():
+            if key == route_key and moq in pricing_by_moq:
+                tier = pricing_by_moq[moq]
+                sheet._edu_offer_cells.setdefault(str(moq), []).append(sheet.cell(tier["quote_row"], column).coordinate)
+                for row in ("markup_row", "settlement_row", "quote_row", "usd_row"):
+                    sheet.cell(tier[row], column).fill = EDU_HIGHLIGHT
+
+
 def _carton_price_label(index: int, count: int) -> str:
     if count == 1:
         return "箱价："
@@ -1894,6 +1919,7 @@ def _build_summary_sheet(
     sheet = workbook.active
     sheet.title = "报价明细"
     sheet.sheet_view.showGridLines = True
+    is_edu = _is_huaxing_edu(quote)
     by_code = {section.department: section for section in sections}
     sales_section = by_code.get("sales")
     carton_inputs_incomplete = False
@@ -2083,23 +2109,9 @@ def _build_summary_sheet(
     )
     sheet.row_dimensions[7].height = 27
 
-    # A8:L — molding/injection detail.  At least six rows are kept so the
+    # A8:K — molding/injection detail.  At least six rows are kept so the
     # sparse-product sample remains easy to inspect and can be adjusted later.
-    mold_headers = (
-        "",
-        "",
-        "名称",
-        "料型",
-        "料重(G)",
-        "料价(G)",
-        "机型",
-        "1出几套",
-        "目标数",
-        "啤工",
-        "料金额",
-        "报价啤工",
-    )
-    for column, header in enumerate(mold_headers, start=1):
+    for column, header in enumerate(MOLDING_DETAIL_HEADERS, start=1):
         _template_cell(
             sheet,
             8,
@@ -2127,7 +2139,6 @@ def _build_summary_sheet(
             _number(line.get("target_output", "")),
             _number(line.get("molding_cost_hkd", "")),
             _number(line.get("material_cost_hkd", "")),
-            _number(line.get("customer_price_hkd", "")),
         )
         for column, value in enumerate(values, start=1):
             _template_cell(
@@ -2141,12 +2152,12 @@ def _build_summary_sheet(
                     "0"
                     if column == 1 and value != ""
                     else "0.0000_ "
-                    if column in {6, 10, 12}
+                    if column in {6, 10}
                     else "0.000_ "
                     if column == 11
                     else None
                 ),
-                font_name="Times New Roman" if column in {1, 5, 6, 8, 9, 10, 11, 12} else "宋体",
+                font_name="Times New Roman" if column in {1, 5, 6, 8, 9, 10, 11} else "宋体",
             )
         if line:
             _apply_molding_row_formulas(
@@ -2156,13 +2167,10 @@ def _build_summary_sheet(
                 material_reference_cells,
                 machine_reference_cells,
             )
-        if line and values[11] == "":
-            sheet.cell(row_index, 12).value = f"=J{row_index}*1.15"
-            sheet.cell(row_index, 12).number_format = "0.0000_ "
         sheet.row_dimensions[row_index].height = 15
     _merge_molding_labor_jobs(sheet, mold_lines, mold_start_row)
     mold_total_row = mold_end_row + 1
-    for column in range(1, 13):
+    for column in range(1, len(MOLDING_DETAIL_HEADERS) + 1):
         _template_cell(sheet, mold_total_row, column, "", color=TEMPLATE_RED, wrap_text=False)
     sheet.cell(mold_total_row, 3).value = "模具合计"
     sheet.cell(mold_total_row, 3).font = Font(
@@ -2171,15 +2179,15 @@ def _build_summary_sheet(
         bold=True,
         color=TEMPLATE_BLUE,
     )
-    for column in (5, 10, 11, 12):
+    for column in (5, 10, 11):
         letter = get_column_letter(column)
         sheet.cell(mold_total_row, column).value = (
             f"=SUM({letter}{mold_start_row}:{letter}{mold_end_row})"
         )
         sheet.cell(mold_total_row, column).number_format = (
-            "0.0000_ " if column in {10, 12} else "0.000_ "
+            "0.0000_ " if column == 10 else "0.000_ "
         )
-    _apply_outline_border(sheet, 8, mold_total_row, 1, 12, TEMPLATE_MEDIUM)
+    _apply_outline_border(sheet, 8, mold_total_row, 1, len(MOLDING_DETAIL_HEADERS), TEMPLATE_MEDIUM)
 
     # A:D — sorted authoritative cost detail.
     detail_rows: list[tuple[str, str, str, object]] = []
@@ -2278,12 +2286,16 @@ def _build_summary_sheet(
     )
     color_box_amount = max(_float_value(t2.get("color_box")), 0.0)
 
-    if mold_lines:
-        add_formula_detail("", "料价", "料价", f"=K{mold_total_row}")
-        add_formula_detail("", "啤工", "啤工", f"=J{mold_total_row}")
-    else:
-        add_detail("", "料价", "料价", molding_material)
-        add_detail("", "啤工", "啤工", molding_labor)
+    edu_molding_detail_indices = set()
+    for category, column, base_amount in (("料价", "K", molding_material), ("啤工", "J", molding_labor)):
+        if is_edu and (mold_lines or abs(base_amount) >= 0.0005):
+            edu_molding_detail_indices.add(len(detail_rows))
+            base = f"{column}{mold_total_row}" if mold_lines else str(base_amount)
+            add_formula_detail("", category, category, f"={base}*1.05")
+        elif mold_lines:
+            add_formula_detail("", category, category, f"={column}{mold_total_row}")
+        else:
+            add_detail("", category, category, base_amount)
     add_detail("", "啤工", "注塑未分类成本", molding_adjustment)
     assembly_total = (
         _float_value(cost_context.get("assembly_hkd"))
@@ -2368,6 +2380,8 @@ def _build_summary_sheet(
                 border=Border(left=TEMPLATE_MEDIUM) if column == 1 else None,
                 font_name="Times New Roman" if column == 1 else "宋体",
             )
+        if index in edu_molding_detail_indices:
+            sheet.cell(row_index, 4).fill = EDU_HIGHLIGHT
         sheet.row_dimensions[row_index].height = 15
 
     # Adaptive right-side packaging/function/color-box/test blocks.  Short
@@ -3199,6 +3213,14 @@ def _build_summary_sheet(
     pricing_end_row = pricing_rows[-1]["included_row"]
     pricing_by_moq = {int(row["moq"]): row for row in pricing_rows}
     active_pricing = pricing_by_moq.get(int(active_tier["moq"]), pricing_rows[-1])
+    if edu_molding_detail_indices:
+        sheet._quote_output_price_cell = f"D{active_pricing['quote_row']}"
+    if is_edu and rendered_route_fee_rows:
+        sheet._edu_offer_cells = {}
+        _highlight_edu_route_prices(sheet, route_rows, route_start_column, pricing_by_moq)
+        sheet._edu_amount_cells = [
+            f"D{row}" for row in range(detail_start_row, detail_data_end_row + 1)
+        ] + [f"D{subtotal_row}", f"E{mold_total_row}"]
 
     test_adjusted_cells: dict[int, str] = {}
     for offset, test_tier in enumerate(testing_display_rows, start=1):
@@ -3346,7 +3368,7 @@ def _build_summary_sheet(
         [
             "按出厂货价核",
             f"=D{active_pricing['quote_row']}",
-            f"=K{mold_total_row}" if mold_lines else sum_category(f"E{first_header_row}"),
+            sum_category(f"E{first_header_row}"),
             sum_category(f"F{first_header_row}"),
             sum_category(f"G{first_header_row}"),
             sum_category(f"H{first_header_row}"),
@@ -3401,7 +3423,7 @@ def _build_summary_sheet(
         [
             f"=IFERROR(C{second_value_row}/D{first_value_row},0)",
             "",
-            f"=J{mold_total_row}" if mold_lines else sum_category(f"E{third_header_row}"),
+            sum_category(f"E{third_header_row}"),
             sum_category(f"F{third_header_row}"),
             sum_category(f"G{third_header_row}"),
             sum_category(f"H{third_header_row}"),
@@ -3814,20 +3836,6 @@ def _replace_with_component_summary_sheet(
                     )
                 )
 
-    mold_headers = (
-        "",
-        "",
-        "名称",
-        "料型",
-        "料重(G)",
-        "料价(G)",
-        "机型",
-        "1出几套",
-        "目标数",
-        "啤工",
-        "料金额",
-        "报价啤工",
-    )
     mold_lines = _molding_cost_lines(by_code.get("molding"))
     component_ids = {str(group.get("id") or "") for group in pricing_groups}
     default_component_id = str(pricing_groups[0].get("id") or "")
@@ -3996,7 +4004,7 @@ def _replace_with_component_summary_sheet(
             start_row=title_row,
             start_column=1,
             end_row=title_row,
-            end_column=12,
+            end_column=len(MOLDING_DETAIL_HEADERS),
         )
         _template_cell(
             target,
@@ -4012,7 +4020,7 @@ def _replace_with_component_summary_sheet(
         target.row_dimensions[title_row].height = 18
 
         header_row = title_row + 1
-        for column, header in enumerate(mold_headers, start=1):
+        for column, header in enumerate(MOLDING_DETAIL_HEADERS, start=1):
             _template_cell(
                 target,
                 header_row,
@@ -4042,7 +4050,6 @@ def _replace_with_component_summary_sheet(
                 _number(line.get("target_output", "")),
                 _number(line.get("molding_cost_hkd", "")),
                 _number(line.get("material_cost_hkd", "")),
-                _number(line.get("customer_price_hkd", "")),
             )
             for column, value in enumerate(values, start=1):
                 _template_cell(
@@ -4053,9 +4060,9 @@ def _replace_with_component_summary_sheet(
                     horizontal="left" if column in {2, 3, 4} else "center",
                     wrap_text=False,
                     number_format=(
-                        "0.0000_ " if column in {6, 10, 12} else "0.000_ " if column == 11 else None
+                        "0.0000_ " if column in {6, 10} else "0.000_ " if column == 11 else None
                     ),
-                    font_name="Times New Roman" if column in {1, 5, 6, 8, 9, 10, 11, 12} else "宋体",
+                    font_name="Times New Roman" if column in {1, 5, 6, 8, 9, 10, 11} else "宋体",
                 )
             if line:
                 _apply_molding_row_formulas(
@@ -4065,28 +4072,25 @@ def _replace_with_component_summary_sheet(
                     material_reference_cells,
                     machine_reference_cells,
                 )
-            if line and values[11] == "":
-                target.cell(row_index, 12).value = f"=J{row_index}*1.15"
-                target.cell(row_index, 12).number_format = "0.0000_ "
             target.row_dimensions[row_index].height = 15
 
         _merge_molding_labor_jobs(target, component_molds, mold_start_row)
         mold_total_row = mold_end_row + 1
-        for column in range(1, 13):
+        for column in range(1, len(MOLDING_DETAIL_HEADERS) + 1):
             _template_cell(target, mold_total_row, column, "", color=TEMPLATE_RED, wrap_text=False)
         target.cell(mold_total_row, 3).value = "模具合计"
         target.cell(mold_total_row, 3).font = Font(
             name="宋体", size=10, bold=True, color=TEMPLATE_BLUE
         )
-        for column in (5, 10, 11, 12):
+        for column in (5, 10, 11):
             letter = get_column_letter(column)
             target.cell(mold_total_row, column).value = (
                 f"=SUM({letter}{mold_start_row}:{letter}{mold_end_row})"
             )
             target.cell(mold_total_row, column).number_format = (
-                "0.0000_ " if column in {10, 12} else "0.000_ "
+                "0.0000_ " if column == 10 else "0.000_ "
             )
-        _apply_table_borders(target, header_row, mold_total_row, 1, 12)
+        _apply_table_borders(target, header_row, mold_total_row, 1, len(MOLDING_DETAIL_HEADERS))
         component_mold_ranges.append((mold_start_row, mold_end_row))
 
         detail_title_row = mold_total_row + 3
@@ -5208,7 +5212,7 @@ def _build_structured_data_sheet(
     reference_snapshot: dict[str, Any],
     customer_mapping: dict[str, Any] | None = None,
 ) -> None:
-    sheet = workbook.create_sheet("结构化数据")
+    sheet = workbook["结构化数据"] if "结构化数据" in workbook.sheetnames else workbook.create_sheet("结构化数据")
     _style_title(sheet, "P4 客价转换结构化数据", 12)
     _body_row(
         sheet,
@@ -5712,19 +5716,28 @@ def build_internal_quote_workbook_model(
     _build_sewing_sheet(workbook, by_code.get("sewing"), reference_snapshot or {})
     _build_hair_sheet(workbook, by_code.get("hair"))
     _build_assembly_sheet(workbook, by_code.get("assembly"))
+    edu_mapping = None
     if manifest.get("release_stage") in {"p4_final_approved", "p4_direct_issued"}:
         from app.services.internal_quote_dickie import build_dickie_handoff
         customer_mapping = build_dickie_handoff(quote, sections, reference_snapshot or {}, cost_context or {})
-        if quote.factory_id == "huaxing" and quote.customer.strip().lower() == "buzzbee":
+        edu = _is_huaxing_edu(quote)
+        if edu or (quote.factory_id == "huaxing" and quote.customer.strip().lower() == "buzzbee"):
             customer_mapping = {
-                "version": "buzzbee-v2", "factory_id": quote.factory_id,
+                "version": "edu-v1" if edu else "buzzbee-v2", "factory_id": quote.factory_id,
                 "quote_no": quote.quote_no, "version_label": quote.version_label,
                 "customer": quote.customer, "product_name": quote.product_name,
                 "quote_date": str(quote.created_at)[:10],
                 "formula_version": quote.formula_version,
                 "reference_snapshot_id": quote.reference_snapshot_id,
             }
-        _build_structured_data_sheet(workbook, quote, sections, reference_snapshot or {}, customer_mapping)
+            if edu:
+                customer_mapping["offer_cells"] = getattr(workbook["报价明细"], "_edu_offer_cells", {})
+                edu_mapping = customer_mapping
+        if edu_mapping is None:
+            _build_structured_data_sheet(workbook, quote, sections, reference_snapshot or {}, customer_mapping)
+        else:
+            # Preserve the original sheet position until price-basis formulas are bound.
+            workbook.create_sheet("结构化数据")
     _build_approval_sheet(workbook, quote, sections, manifest)
     for technical_sheet in workbook.worksheets[1:]:
         technical_sheet.sheet_state = "veryHidden"
@@ -5738,6 +5751,21 @@ def build_internal_quote_workbook_model(
     from app.services.internal_quote_price_basis import append_price_basis
     material_cells = append_price_basis(workbook, quote, sections, reference_snapshot or {})
     _append_purchase_formulas(workbook, by_code.get("engineering"), material_cells)
+    if edu_mapping is not None:
+        from app.services.internal_quote_workbook_view import WorkbookValues
+        summary = workbook["报价明细"]
+        evaluator = WorkbookValues(workbook)
+        addresses = list(getattr(summary, "_edu_amount_cells", ()))
+        for references in edu_mapping["offer_cells"].values():
+            addresses.extend(references)
+        amounts = {}
+        for address in addresses:
+            try:
+                amounts[address] = evaluator.cell(summary.title, address)
+            except (ArithmeticError, ValueError):
+                amounts[address] = None
+        edu_mapping["amount_cells"] = amounts
+        _build_structured_data_sheet(workbook, quote, sections, reference_snapshot or {}, edu_mapping)
     workbook.active = 0
     workbook.calculation.fullCalcOnLoad = True
     workbook.calculation.forceFullCalc = True

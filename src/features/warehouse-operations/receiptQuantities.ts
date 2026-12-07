@@ -11,6 +11,37 @@ export function newReceiptCounts(countedQuantity = ''): ReceiptCounts {
   return { counted_quantity: countedQuantity, damaged_quantity: '0', rejected_quantity: '0', other_unusable_quantity: '0' }
 }
 
+export const newReceiptRow = (key: number) => ({
+  key, ...newReceiptCounts(), location_id: '', dye_lot: '', roll_no: '',
+})
+export type ReceiptRow = ReturnType<typeof newReceiptRow>
+
+export function receiptRowDirty(row: ReceiptRow) {
+  return row.counted_quantity || row.location_id || row.dye_lot || row.roll_no ||
+    receiptCountFields.slice(1).some(({ key }) => row[key] !== '0')
+}
+
+export function receiptRowTotal(rows: readonly ReceiptRow[]) {
+  function sum(values: (bigint | undefined)[]) {
+    if (values.some(value => value === undefined)) return undefined
+    const result = quantityText(values.reduce<bigint>((total, value) => total + value!, 0n))
+    return receiptQuantity(result) === undefined ? undefined : result
+  }
+  const counted = sum(rows.map(row => receiptQuantity(row.counted_quantity)))
+  const accepted = sum(rows.map(receiptNetQuantity))
+  const damaged = sum(rows.map(row => receiptQuantity(row.damaged_quantity)))
+  const rejected = sum(rows.map(row => receiptQuantity(row.rejected_quantity)))
+  const other = sum(rows.map(row => receiptQuantity(row.other_unusable_quantity)))
+  return { counted, accepted, damaged, rejected, other, returned: sum([damaged, rejected, other].map(value => receiptQuantity(value ?? ''))) }
+}
+
+export function receiptRowPayload(row: ReceiptRow, fabric: boolean, location: string) {
+  return { quantity: quantityText(receiptNetQuantity(row)!), location, location_id: row.location_id,
+    dye_lot: fabric ? row.dye_lot : '', roll_no: fabric ? row.roll_no : '',
+    counted_quantity: row.counted_quantity.trim(), damaged_quantity: row.damaged_quantity.trim(),
+    rejected_quantity: row.rejected_quantity.trim(), other_unusable_quantity: row.other_unusable_quantity.trim() }
+}
+
 export function receiptNetQuantity(counts: ReceiptCounts): bigint | undefined {
   const counted = receiptQuantity(counts.counted_quantity)
   const damaged = receiptQuantity(counts.damaged_quantity)

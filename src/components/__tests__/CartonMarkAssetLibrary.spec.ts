@@ -744,11 +744,16 @@ describe('carton-mark source repository', () => {
     expect(input.attributes('multiple')).toBeDefined()
     Object.defineProperty(input.element, 'files', { configurable: true, value: files })
     await input.trigger('change')
-    api.uploadAssets.mockResolvedValue([{ file_name: files[0]!.name, status: 'created', message: '', asset },
-      { file_name: files[1]!.name, status: 'failed', message: 'PDF 损坏', asset: null }])
+    api.uploadAssets
+      .mockResolvedValueOnce([{ file_name: files[0]!.name, status: 'created', message: '', asset }])
+      .mockResolvedValueOnce([{ file_name: files[1]!.name, status: 'failed', message: 'PDF 损坏', asset: null }])
     await wrapper.findAll('button').find(b => b.text().includes('上传入库'))!.trigger('click')
     await flushPromises()
-    expect(api.uploadAssets).toHaveBeenCalledWith('huaxing', files, expect.any(AbortSignal), files.map(() => ({ status: 'DRAFT', note: '', request_id: expect.any(String), sharing_mode: 'SUPPLIER', supplier_id: 'supplier-a' })))
+    expect(api.uploadAssets).toHaveBeenCalledTimes(2)
+    for (const [index, file] of files.entries()) {
+      expect(api.uploadAssets).toHaveBeenNthCalledWith(index + 1, 'huaxing', [file], expect.any(AbortSignal),
+        [{ status: 'DRAFT', note: '', request_id: expect.any(String), sharing_mode: 'SUPPLIER', supplier_id: 'supplier-a' }])
+    }
     expect(wrapper.text()).toContain('PDF 损坏')
     expect(wrapper.text()).toContain('上传入库（1）')
     await wrapper.findAll('button').find(b => b.text() === '用于PDF核对')!.trigger('click')

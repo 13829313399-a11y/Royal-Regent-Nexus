@@ -141,3 +141,73 @@ def test_real_http_manual_missing_name_and_date_remain_authorized(client):
     w=openpyxl.load_workbook(BytesIO(response.content))
     assert w['新单数据']['H3'].value=='补录品名'
     assert str(w['新单数据']['M2'].value).startswith('2027-01-05')
+
+
+def test_style_only_cells_do_not_consume_data_limit_but_formulas_do(monkeypatch):
+    from app.services import zuru_original
+    monkeypatch.setattr(zuru_original, 'MAX_DATA_CELLS', 3)
+    w=openpyxl.Workbook();s=w.active
+    from openpyxl.styles import PatternFill
+    for row in s.iter_rows(min_row=1,max_row=100,min_col=1,max_col=10):
+        for cell in row:cell.fill=PatternFill('solid',fgColor='FFFFFF00')
+    s['A2']='history';s['B2']=10;s['C2']='=B2'
+    book=zuru_original.SourceBook(data(w),'test.xlsx')
+    assert list(book.rows(s.title))==[(2,{'A':'history','B':'10'},{'C'})]
+    book.close()
+    s['A3']='=B2'
+    book=zuru_original.SourceBook(data(w),'test.xlsx')
+    with pytest.raises(ValueError,match='有效数据单元格过多'):list(book.rows(s.title))
+    book.close()
+
+
+
+def test_observed_total_schedule_aliases_long_numeric_family_and_stray_far_cell():
+    book = original_book('100123A-S001')
+    book.active.title = '100123接单表'
+    book.active['E2'] = '序号'; book.active['F2'] = '货号'
+    book.active['XFD2'] = 46357
+    files, layouts, history = native.references('总排期.xlsx', data(book))
+    assert layouts[0]['fields']['reference_no'] == 'E'
+    assert layouts[0]['fields']['product_no'] == 'F'
+    assert layouts[0]['families'] == ['100123']
+    assert max(layouts[0]['labels']) == 15
+    assert native.family('1001234A-S001') == '1001234'
+    assert native.family('10012-S001') != native.family('100123-S001')
+    # Routing is independent of PO parsing; preserve full SKU when resolving.
+    row = dict(product_no='100123A-S009', contract_no='4500999999', reference_no='4500999999-10',
+               customer_name='ZURU', country='', quantity='12', units_per_carton='4', issues=[])
+    native.resolve([row], layouts, history)
+    assert row['_zuru_targets'] == [(0, '100123接单表')]
+
+
+@pytest.mark.anyio
+async def test_reference_upload_limits_are_per_file_and_aggregate(monkeypatch):
+    from starlette.datastructures import UploadFile
+    from fastapi import HTTPException
+    # Small fixtures exercise the same byte boundaries without giant test allocations.
+    book = data(original_book())
+    monkeypatch.setattr(native, 'MAX_FILE_BYTES', len(book))
+    monkeypatch.setattr(native, 'MAX_BYTES', len(book) * 2)
+    def upload(content=book): return UploadFile(filename='reference.xlsx', file=BytesIO(content))
+    name, packed = await native.read_uploads('zuru', upload(), [upload()])
+    assert len(native.unpack_references(name, packed)) == 2
+    with pytest.raises(HTTPException) as exc:
+        await native.read_uploads('zuru', upload(b''))
+    assert '为空' in exc.value.detail
+    with pytest.raises(HTTPException) as exc:
+        await native.read_uploads('zuru', upload(book + b'x'))
+    assert '单份' in exc.value.detail
+    with pytest.raises(HTTPException) as exc:
+        await native.read_uploads('zuru', upload(), [upload(), upload()])
+    assert '合计' in exc.value.detail
+    with pytest.raises(HTTPException) as exc:
+        await native.read_uploads('edu', upload(), [upload()])
+    assert '只有 ZURU' in exc.value.detail
+    monkeypatch.setattr(native, 'MAX_FILE_BYTES', len(book)-1)
+    with pytest.raises(ValueError, match='每份'):
+        native.unpack_references(name, packed)
+
+
+@pytest.fixture
+def anyio_backend():
+    return 'asyncio'

@@ -118,14 +118,14 @@ onBeforeUnmount(() => { generation++; controller.abort() })
         <p class="break-all rounded-lg bg-teal-50 p-3 text-sm">{{ factoryName(source.factory_id) }} · 客人 Excel：{{ source.file_name }}</p>
         <label class="block text-sm font-semibold">关联采购订单
           <select v-model="orderId" :disabled="busy" required class="mt-2 w-full rounded-lg border bg-white p-3" aria-label="核对关联采购订单">
-            <option value="" disabled>此 Excel 对应多个订单，请选择本次核对的订单</option>
-            <option v-for="row in source.orders" :key="row.id" :value="row.id">{{ row.customer_name }} · 合同 {{ row.contract_no }} · ITEM {{ row.item_no }}</option>
+            <option value="" disabled>请选择本次核对的采购版本</option>
+            <option v-for="row in source.orders" :key="row.id" :value="row.id">{{ row.document_no || row.issue_id }} · {{ row.customer_name || '未填写' }} · 合同 {{ row.contract_no || '未填写' }} · ITEM {{ row.item_no || '未填写' }}</option>
           </select>
         </label>
         <dl v-if="order" class="grid gap-3 rounded-lg border bg-slate-50 p-4 text-sm sm:grid-cols-3">
-          <div><dt class="text-slate-500">客户</dt><dd class="mt-1 break-all font-semibold">{{ order.customer_name }}</dd></div>
-          <div><dt class="text-slate-500">合同 / 客户 PO</dt><dd class="mt-1 break-all font-semibold">{{ order.contract_no }} / {{ order.customer_po || '采购单未填写' }}</dd></div>
-          <div><dt class="text-slate-500">ITEM</dt><dd class="mt-1 break-all font-semibold">{{ order.item_no }}</dd></div>
+          <div><dt class="text-slate-500">客户</dt><dd class="mt-1 break-all font-semibold">{{ order.customer_name || '未填写' }}</dd></div>
+          <div><dt class="text-slate-500">合同 / 客户 PO</dt><dd class="mt-1 break-all font-semibold">{{ order.contract_no || '未填写' }} / {{ order.customer_po || '采购单未填写' }}</dd></div>
+          <div><dt class="text-slate-500">ITEM</dt><dd class="mt-1 break-all font-semibold">{{ order.item_no || '未填写' }}</dd></div>
         </dl>
         <div class="rounded-lg border-2 border-dashed border-teal-200 p-4" @dragover.prevent @drop.prevent="selectPdf(Array.from($event.dataTransfer?.files ?? []))">
           <input ref="fileInput" type="file" accept="application/pdf,.pdf" class="sr-only" aria-label="供应商印刷 PDF" :disabled="busy || !order" @change="fileChanged">

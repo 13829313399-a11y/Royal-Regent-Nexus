@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine, event, select, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db import Base
@@ -81,30 +82,35 @@ def command(row=None, **extra):
     return {"factory_id": FACTORY, "request_id": uuid4().hex, "expected_revision": row.revision if row else 0, **extra}
 
 
-def source(db, *, kind="SAMPLE", allocations=True, quantity="100", price="2", suffix="", at=NOW):
-    row = SpecialRequest(id="parent"+suffix, factory_id=FACTORY, supplier_id="supplier", request_no="SP-PARENT"+suffix,
+def source(db, *, kind="SAMPLE", allocations=True, quantity="100", price="2", suffix="", at=NOW, supplier_id="supplier"):
+    # Reconstruct a pre-cutover receipt. Historical rows are fixtures, not new
+    # documents submitted to the current application.
+    def historical(model, **data):
+        db.execute(model.__table__.insert().values(**data))
+        return db.get(model, data["id"])
+
+    version_id = "version" + suffix
+    row = historical(SpecialRequest, id="parent"+suffix, factory_id=FACTORY, supplier_id=supplier_id, request_no="SP-PARENT"+suffix,
         kind=kind, title="测试需求", requester_name="测试人", purpose="", required_date="2026-10-20", status="COMPLETED",
-        revision=1, current_version_id="", quote_version_id="", pricing_kind="CHARGEABLE", promised_date="2026-10-20",
-        created_by=USER.id, created_at=at, updated_at=at, origin="INTERNAL")
-    db.add(row); db.flush()
-    paper = SpecialLine(id="paper"+suffix, factory_id=FACTORY, request_id=row.id, line_no=1,
+        revision=2, current_version_id=version_id, quote_version_id="", pricing_kind="FREE" if kind == "SUPPLIER_GIFT" else "CHARGEABLE", promised_date="2026-10-20",
+        created_by=USER.id, created_at=at, updated_at=at, origin="SUPPLIER_EXTRA" if kind == "SUPPLIER_GIFT" else "INTERNAL")
+    paper = historical(SpecialLine, id="paper"+suffix, factory_id=FACTORY, request_id=row.id, line_no=1,
         **{key: value for key, value in paper_input(quantity=D(quantity)).items() if key != "mark_mode"}, unit_price=D(price), mark_mode="NONE")
-    db.add(paper); db.flush()
-    special.version(db, USER, row, "SEND", execution=True)
-    shipment = SpecialShipment(id="shipment"+suffix, factory_id=FACTORY, supplier_id="supplier", request_id=row.id,
-        version_id=row.current_version_id, delivery_note_no="NOTE"+suffix, delivery_date="2026-10-20", created_by=USER.id, created_at=at)
-    db.add(shipment); db.flush()
-    shipped = SpecialShipmentLine(id="shipped"+suffix, factory_id=FACTORY, shipment_id=shipment.id, request_line_id=paper.id,
-        quantity=D(quantity), snapshot_json=special.pack(special.line_out(paper) | {"kind": kind, "pricing_kind": "CHARGEABLE",
+    historical(SpecialVersion, id=version_id, factory_id=FACTORY, request_id=row.id, revision=2, action="SEND",
+        actor_id=USER.id, actor_name=USER.display_name, created_at=at,
+        snapshot_json=special.pack({**special.snapshot(db, row), "supplier_document_after_acceptance": True}))
+    shipment = historical(SpecialShipment, id="shipment"+suffix, factory_id=FACTORY, supplier_id=supplier_id, request_id=row.id,
+        version_id=version_id, delivery_note_no="NOTE"+suffix, delivery_date="2026-10-20", created_by=USER.id, created_at=at)
+    shipped = historical(SpecialShipmentLine, id="shipped"+suffix, factory_id=FACTORY, shipment_id=shipment.id, request_line_id=paper.id,
+        quantity=D(quantity), snapshot_json=special.pack(special.line_out(paper) | {"kind": kind, "pricing_kind": row.pricing_kind,
             "customer_code": "", "customer_name": "", "request_no": row.request_no}))
-    db.add(shipped); db.flush()
     receipt = CartonReceipt(id="receipt"+suffix, factory_id=FACTORY, receipt_no="R1"+suffix, delivery_note_no="NOTE#SP"+suffix, delivery_date="2026-10-20",
-        acceptance_date="2026-10-20", supplier_id="supplier", supplier_name_snapshot="测试供应商", status="POSTED", revision=2,
+        acceptance_date="2026-10-20", supplier_id=supplier_id, supplier_name_snapshot="测试供应商", status="POSTED", revision=2,
         created_by=USER.id, created_by_name=USER.display_name, confirmed_by=USER.id, confirmed_by_name=USER.display_name,
         created_at=at, updated_at=at, confirmed_at=at)
     db.add(receipt); db.flush()
     loc = positions.create_location(db, FACTORY, "测试仓", "A")
-    marker = "__SAMPLE__" if kind == "SAMPLE" else "__WORKSHOP_MISC__"
+    marker = {"SAMPLE": "__SAMPLE__", "WORKSHOP_MISC": "__WORKSHOP_MISC__", "SUPPLIER_GIFT": "__SUPPLIER_GIFT__"}[kind]
     receipt_paper = CartonReceiptLine(id="receipt-paper"+suffix, factory_id=FACTORY, receipt_id=receipt.id, line_no=1, source_type="AD_HOC", order_line_id=None,
         customer_code=marker, customer_name="测试需求", contract_no="", item_no=paper.item_no, packaging_type=paper.packaging_type,
         paper_quality=paper.paper_quality, specification=core._unordered_specification(paper.specification, "cm"),
@@ -112,7 +118,7 @@ def source(db, *, kind="SAMPLE", allocations=True, quantity="100", price="2", su
         effective_quantity=D(quantity), unit="个", unit_price=D(price), currency="CNY", location="",
         location_allocations_json=special.pack([{"location_id": loc.id, "quantity": quantity}]) if allocations else "[]")
     db.add(receipt_paper); db.flush()
-    db.add(SpecialReceiptLink(id="link"+suffix, factory_id=FACTORY, shipment_line_id=shipped.id, receipt_line_id=receipt_paper.id)); db.flush()
+    historical(SpecialReceiptLink, id="link"+suffix, factory_id=FACTORY, shipment_line_id=shipped.id, receipt_line_id=receipt_paper.id)
     movement = Movement(id="incoming"+suffix, **{key: getattr(receipt_paper, key) for key in ("factory_id", "order_line_id", "customer_code", "customer_name", "contract_no", "item_no", "packaging_type", "paper_quality", "specification", "unit", "unit_price", "currency")},
         movement_type="INBOUND", quantity=D(quantity), location="", document_no="NOTE"+suffix, source_type="RECEIPT", source_id=receipt.id,
         source_line_id=receipt_paper.id, actor_user_id=USER.id, actor_name=USER.display_name, occurred_at=at)
@@ -121,6 +127,46 @@ def source(db, *, kind="SAMPLE", allocations=True, quantity="100", price="2", su
     db.commit()
     db.expire_all()  # A browser GET reads persisted Numeric scales, as production does.
     return row, paper, receipt, receipt_paper, movement, loc
+
+
+
+def archive_fixture(name):
+    import gzip
+    from pathlib import Path
+    path = Path(__file__).parent / "fixtures" / "carton_archive_stock_0197.json.gz"
+    return json.loads(gzip.decompress(path.read_bytes()))[name]
+
+
+def archived_stock(db, name):
+    """Load synthetic pre-0198 transactions captured from a65713d7, then install the cutover guards."""
+    from app.models.carton_special_requests import archive_guard_statements
+    tables = archive_fixture(name)
+    conn = db.connection()
+    assert not db.scalar(select(func.count()).select_from(SpecialRequest))
+    for table in Base.metadata.sorted_tables:
+        if table.name not in tables:
+            continue
+        columns, rows = tables[table.name]["columns"], tables[table.name]["rows"]
+        assert set(columns) <= set(table.columns.keys())
+        names = ", ".join(f'"{column}"' for column in columns)
+        placeholders = ", ".join("?" for _ in columns)
+        conn.exec_driver_sql(f'INSERT INTO "{table.name}" ({names}) VALUES ({placeholders})', [tuple(row) for row in rows])
+    for statement in archive_guard_statements(conn.dialect.name):
+        conn.exec_driver_sql(statement)
+    assert not conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+    db.commit()
+    return db.get(SpecialRequest, "parent")
+
+
+def child_of(db, parent):
+    return next(row for row in db.scalars(select(SpecialRequest).where(SpecialRequest.origin == stock.ORIGIN))
+                if stock.replacement(db, row)["parent_request_id"] == parent.id)
+
+
+def child_inbound(db, child):
+    link = next(event for event in db.scalars(select(Audit).where(Audit.event_type == stock.LINK_EVENT))
+                if json.loads(event.detail_json)["child_request_id"] == child.id)
+    return db.scalars(select(Movement).where(Movement.source_type == "RECEIPT", Movement.source_line_id == link.entity_id)).one()
 
 
 def submit(db, row, *, action="REPLENISH", quantity="20", responsibility="SUPPLIER", **extra):
@@ -133,26 +179,28 @@ def submit(db, row, *, action="REPLENISH", quantity="20", responsibility="SUPPLI
 
 
 def test_internal_misc_workshop_is_optional_but_provided_invalid_id_rejected(db):
-    body = schema.Create(**command(kind="WORKSHOP_MISC", requester_name="测试人", required_date="2026-10-25", lines=[paper_input()]))
-    saved = special.create(db, USER, body)
-    assert db.get(SpecialRequest, saved["id"]).workshop_id == ""
-    invalid = body.model_copy(update={"request_id": uuid4().hex, "workshop_id": "wrong-factory-workshop"})
-    with pytest.raises(HTTPException) as err:
-        special.create(db, USER, invalid)
-    assert err.value.status_code == 422
+    from app.services import carton_master as carton_master_data
+    assert carton_master_data.workshop_snapshot(db, FACTORY, "") == ""
+    with pytest.raises(HTTPException):
+        carton_master_data.workshop_snapshot(db, FACTORY, "wrong-factory-workshop")
+    payload = schema.Create(**command(kind="WORKSHOP_MISC", required_date="2026-10-25", lines=[paper_input()]))
+    with pytest.raises(HTTPException, match="只可追溯"):
+        special.create(db, USER, payload)
+    assert not db.scalar(select(SpecialRequest.id))
 
 
 @pytest.mark.parametrize("kind", ["SAMPLE", "WORKSHOP_MISC"])
 def test_completed_append_keeps_receipt_and_versions_and_replays(db, kind):
-    row, paper, receipt, *_ = source(db, kind=kind)
-    old_version = row.current_version_id
-    body = schema.Adjust(**command(row, kind=kind, requester_name=row.requester_name, required_date="2026-10-25", reason="追加实际纸品需求",
-        lines=[paper_input(id=paper.id, quantity="110"), paper_input(quantity="2", item_no="NEW")]))
-    saved = special.update(db, USER, row.id, body, adjusting=True)
-    assert row.status == "PARTIALLY_RECEIVED" and row.current_version_id != old_version
-    assert special.state_counts(db, row)[3][paper.id] == 100 and receipt.status == "POSTED"
-    assert special.update(db, USER, row.id, body, adjusting=True) == saved
-    assert db.scalar(select(func.count()).select_from(SpecialVersion).where(SpecialVersion.action == "ADJUSTED")) == 1
+    row = archived_stock(db, "append" if kind == "SAMPLE" else "append_misc")
+    assert row.status == "PARTIALLY_RECEIVED" and db.get(CartonReceipt, "receipt").status == "POSTED"
+    assert special.state_counts(db, row)[3]["paper"] == 100
+    versions = list(db.scalars(select(SpecialVersion).where(SpecialVersion.request_id == row.id)))
+    assert len(versions) >= 2 and sum(v.action == "ADJUSTED" for v in versions) == 1
+    payload = schema.Adjust(**command(row, kind=kind, required_date="2026-10-25", reason="再次追加纸品需求",
+                                     lines=[paper_input(id="paper", quantity="112")]))
+    with pytest.raises(HTTPException, match="只可追溯"):
+        special.update(db, USER, row.id, payload, adjusting=True)
+    assert db.scalar(select(func.count()).select_from(SpecialVersion)) == len(versions)
 
 
 def test_special_adjustment_can_join_a_transaction_and_rollback(db):
@@ -160,8 +208,9 @@ def test_special_adjustment_can_join_a_transaction_and_rollback(db):
     identifier, revision, version_id, paper_id = row.id, row.revision, row.current_version_id, paper.id
     body = schema.Adjust(**command(row, kind=row.kind, required_date="2026-10-25", reason="追加实际纸品需求",
         lines=[paper_input(id=paper.id, quantity="110")]))
-    special.update(db, USER, identifier, body, adjusting=True, commit=False)
-    assert row.current_version_id != version_id
+    with pytest.raises(HTTPException, match="只可追溯"):
+        special.update(db, USER, identifier, body, adjusting=True, commit=False)
+    assert row.current_version_id == version_id
     db.rollback()
     assert db.get(SpecialRequest, identifier).revision == revision
     assert db.get(SpecialRequest, identifier).current_version_id == version_id
@@ -180,31 +229,30 @@ def test_completed_append_rejects_reduction_material_rewrite_or_noop(db, changes
 def test_completed_flags_only_append_and_stock_actions(db, kind):
     row, *_ = source(db, kind=kind)
     flags = special.flags(db, USER, row, False)
-    assert flags["can_append"] and flags["can_return_stock"] and flags["can_replenish"]
-    assert not flags["can_adjust"] and not flags["can_cancel"]
+    assert {key for key, enabled in flags.items() if enabled} == {"can_view_order_resources"}
+
 
 
 def test_replenish_real_child_debit_immutable_parent_demand_and_replay(db):
-    row, paper, _, _, incoming, _ = source(db)
-    result, payload = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    debit = db.get(Movement, result["movement_ids"][0])
+    row = archived_stock(db, "open")
+    child = child_of(db, row)
+    debit = db.scalars(select(Movement).where(Movement.source_type == "SPECIAL_REPLENISHMENT")).one()
     assert child.origin == stock.ORIGIN and child.current_version_id and child.status == "SENT"
-    assert debit.quantity == -20 and debit.source_type == "SPECIAL_REPLENISHMENT" and debit.order_line_id is None
-    assert paper.quantity == 100 and special.state_counts(db, row)[3][paper.id] == 100
-    assert special.lines(db, child)[0].specification == paper.specification
-    assert stock.submit(db, USER, row.id, payload, refresh_actor=lambda: USER) == result
-    flags = special.flags(db, USER, child, False)
-    assert flags["can_undo_replenish"] and not any(flags[key] for key in ("can_adjust", "can_append", "can_cancel", "can_delete"))
+    assert debit.quantity == -20 and debit.order_line_id is None
+    assert db.get(SpecialLine, "paper").quantity == 100 and special.state_counts(db, row)[3]["paper"] == 100
     assert stock.preview(db, USER, FACTORY, child.id)["replacement"]["parent_request_no"] == row.request_no
+    assert not special.flags(db, USER, child, False)["can_undo_replenish"]
+    with pytest.raises(HTTPException, match="新增需求请从当前订单台账办理"):
+        submit(db, row)
+    assert db.scalar(select(func.count()).select_from(Movement)) == 2
 
 
 def test_return_real_stock_and_exact_supplier_evidence_without_cancelling_demand(db):
     from app.services.carton_supplier_settlement import return_supplier, sources
     from app.services.carton_return_dates import dates
-    row, paper, *_ = source(db)
-    result, _ = submit(db, row, action="RETURN")
-    movement = db.get(Movement, result["movement_ids"][0])
+    row = archived_stock(db, "returned")
+    paper = db.get(SpecialLine, "paper")
+    movement = db.scalar(select(Movement).where(Movement.source_type == "SPECIAL_RETURN"))
     assert movement.source_type == "SPECIAL_RETURN" and movement.issue_kind == "RETURN"
     assert return_supplier(db, movement) == "supplier" and dates(db, FACTORY)[movement.id] == "2026-10-21"
     assert row.status == "COMPLETED" and paper.quantity == 100
@@ -246,14 +294,25 @@ def test_missing_historical_debit_location_blocks_source_proof(db):
 
 
 def test_unknown_cost_or_changed_parent_material_is_blocked(db):
+    from app.models.carton_legacy_guards import continuation_guard_statements
+
     row, paper, *_ = source(db)
-    paper.specification = "99*99*99"; db.commit()
+    for statement in continuation_guard_statements("sqlite"):
+        db.connection().exec_driver_sql(statement)
+    paper.specification = "99*99*99"
+    with pytest.raises(IntegrityError, match="read only"):
+        db.commit()
+    db.rollback()
     assert not stock.preview(db, USER, FACTORY, row.id)["can_return"]
 
 
 def test_stale_fingerprint_atomic_no_debit_and_live_actor_before_replay(db):
-    row, _, _, _, incoming, loc = source(db)
-    result, payload = submit(db, row)
+    row = archived_stock(db, "open")
+    view = stock.preview(db, USER, FACTORY, row.id)
+    line = view["lines"][0]
+    payload = schema.StockAction(**command(row, action="REPLENISH", source_fingerprint=view["source_fingerprint"],
+        reason="历史需求再次补单", required_date="2026-10-25", responsibility="SUPPLIER",
+        lines=[{key:line[key] for key in ("receipt_line_id", "movement_id", "location_id")} | {"quantity": "2"}]))
     denied = replace(USER, permissions=frozenset({"carton_procurement:read", "carton_procurement:order_write"}))
     with pytest.raises(HTTPException) as err:
         stock.submit(db, USER, row.id, payload, refresh_actor=lambda: denied)
@@ -265,25 +324,26 @@ def test_stale_fingerprint_atomic_no_debit_and_live_actor_before_replay(db):
 
 
 def test_parent_receipt_and_generic_replacement_debit_reversals_protected(db):
-    row, _, receipt, *_ = source(db)
-    result, _ = submit(db, row)
+    row = archived_stock(db, "open")
+    receipt = db.get(CartonReceipt, "receipt")
+    debit_id = db.scalar(select(Movement.id).where(Movement.source_type == "SPECIAL_REPLENISHMENT"))
     with pytest.raises(HTTPException) as err:
         core.reverse_receipt(db, receipt.id, CartonReceiptReverseRequest(factory_id=FACTORY, expected_revision=receipt.revision, reason="核实原单收料冲销"), USER)
     assert err.value.status_code == 409
     with pytest.raises(HTTPException) as err:
-        core.reverse_inventory_movement(db, result["movement_ids"][0], CartonInventoryReversalRequest(factory_id=FACTORY, reason="核实原单库存冲销"), USER)
+        core.reverse_inventory_movement(db, debit_id, CartonInventoryReversalRequest(factory_id=FACTORY, reason="核实原单库存冲销"), USER)
     assert err.value.status_code == 409
 
 
 def test_undo_child_restores_exact_debit_and_is_idempotent(db):
-    row, *_ = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    payload = schema.Delete(**command(child, reason="尚未发货取消补单"))
-    saved = stock.undo(db, USER, child.id, payload, refresh_actor=lambda: USER)
-    assert child.status == "CANCELLED" and db.get(Movement, saved["movement_ids"][0]).quantity == 20
-    assert stock.undo(db, USER, child.id, payload, refresh_actor=lambda: USER) == saved
-    assert D(stock.preview(db, USER, FACTORY, row.id)["lines"][0]["safe_quantity"]) == 80  # reversal is not ownership proof
+    parent = archived_stock(db, "undone")
+    child = child_of(db, parent)
+    debit = db.scalars(select(Movement).where(Movement.source_type == "SPECIAL_REPLENISHMENT")).one()
+    reversal = db.scalars(select(Movement).where(Movement.reversal_of_movement_id == debit.id)).one()
+    assert child.status == "CANCELLED" and reversal.quantity == -debit.quantity == 20
+    with pytest.raises(HTTPException, match="只可追溯"):
+        stock.undo(db, USER, child.id, schema.Delete(**command(child, reason="不能重复回补库存")), refresh_actor=lambda: USER)
+    assert db.scalar(select(func.count()).select_from(Movement)) == 3
 
 
 @pytest.mark.parametrize("responsibility,price", [("SUPPLIER", None), ("OWN", "3")])
@@ -291,14 +351,8 @@ def test_real_child_receiving_restores_cost_or_payable_with_exact_link(db, respo
     from app.services.carton_special_manual_receiving import receive
     from app.services.carton_inventory_valuation import load_valuation
     from app.services.carton_supplier_settlement import sources
-    row, _, _, _, _, loc = source(db)
-    result, _ = submit(db, row, responsibility=responsibility)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    line = special.lines(db, child)[0]
-    payload = schema.ManualReceive(**command(child, delivery_note_no="CHILD-NOTE", delivery_date="2026-10-21", acceptance_date="2026-10-21",
-        lines=[{"line_id": line.id, "received_quantity": "20", "unit_price": price,
-            "location_allocations": [{"location_id": loc.id, "quantity": "20"}]}]))
-    receive(db, USER, child.id, payload)
+    row = archived_stock(db, "manual" if responsibility == "SUPPLIER" else "own")
+    child = child_of(db, row)
     event = db.scalar(select(Audit).where(Audit.event_type == stock.LINK_EVENT))
     assert event and json.loads(event.detail_json)["child_request_id"] == child.id
     linked_line = db.get(CartonReceiptLine, event.entity_id)
@@ -321,7 +375,7 @@ def test_real_child_receiving_restores_cost_or_payable_with_exact_link(db, respo
         assert correction["invalid"]
         from app.services.carton_settlement_collaboration import build
         projection = build(db, FACTORY, "supplier", "2026-10", "CNY", payable, "test")
-        entry = next(item for item in projection["unsettled_shipments"] if item["document_no"] == "CHILD-NOTE")
+        entry = next(item for item in projection["unsettled_shipments"] if item["document_no"] == "FREE-MANUAL")
         assert entry["reason"] == "供应商责任补单，恢复库存成本，不计应结"
         assert entry["original_unit_price"] is None
     with pytest.raises(HTTPException):
@@ -329,28 +383,19 @@ def test_real_child_receiving_restores_cost_or_payable_with_exact_link(db, respo
 
 
 def test_repeated_partial_returns_keep_distinct_debit_identity(db):
-    row, *_ = source(db)
-    first, _ = submit(db, row, action="RETURN", quantity="10")
-    second, _ = submit(db, row, action="RETURN", quantity="15")
-    assert set(first["movement_ids"]).isdisjoint(second["movement_ids"])
-    assert D(stock.preview(db, USER, FACTORY, row.id)["lines"][0]["safe_quantity"]) == 75
+    parent = archived_stock(db, "returned")
+    returns = list(db.scalars(select(Movement).where(Movement.source_type == "SPECIAL_RETURN")))
+    assert len({movement.source_line_id for movement in returns}) == 2
+    assert sorted(m.quantity for m in returns) == [-15, -10]
+    assert D(stock.preview(db, USER, FACTORY, parent.id)["lines"][0]["safe_quantity"]) == 75
 
 
 def test_one_return_can_debit_two_original_bins_without_source_collision(db):
-    row, _, _, paper, incoming, first = source(db)
-    second = positions.create_location(db, FACTORY, "测试仓", "B")
-    entry = db.scalar(select(CartonPositionEntry).where(CartonPositionEntry.movement_id == incoming.id))
-    entry.quantity = 50
-    db.add(CartonPositionEntry(factory_id=FACTORY, inventory_key=entry.inventory_key, location_id=second.id,
-        movement_id=incoming.id, quantity=50, transfer_id="", occurred_at=NOW))
-    paper.location_allocations_json = special.pack([{"location_id": first.id, "quantity": "50"}, {"location_id": second.id, "quantity": "50"}])
-    db.commit()
-    view = stock.preview(db, USER, FACTORY, row.id)
-    payload = schema.StockAction(**command(row, action="RETURN", return_date="2026-10-21", reason="两仓实际退货核实",
-        source_fingerprint=view["source_fingerprint"], lines=[{key: item[key] for key in ("receipt_line_id", "movement_id", "location_id")} | {"quantity": "10"} for item in view["lines"]]))
-    result = stock.submit(db, USER, row.id, payload, refresh_actor=lambda: USER)
-    assert len(result["movement_ids"]) == 2
-    assert all(D(item["safe_quantity"]) == 40 for item in stock.preview(db, USER, FACTORY, row.id)["lines"])
+    parent = archived_stock(db, "bins")
+    debits = list(db.scalars(select(Movement).where(Movement.source_type == "SPECIAL_RETURN")))
+    assert len({m.source_line_id for m in debits}) == 2
+    lines = stock.preview(db, USER, FACTORY, parent.id)["lines"]
+    assert len({x["location_id"] for x in lines}) == 2 and all(D(x["safe_quantity"]) == 40 for x in lines)
 
 
 def test_seeded_unknown_debit_never_becomes_exact_bin_ownership(db):
@@ -365,8 +410,10 @@ def test_seeded_unknown_debit_never_becomes_exact_bin_ownership(db):
 
 
 def test_replay_payload_mismatch_and_revoked_session_do_not_post(db):
-    row, *_ = source(db)
-    _, payload = submit(db, row)
+    row = archived_stock(db, "open")
+    payload = schema.StockAction(**archive_fixture("open")["_request"])
+    saved = stock.submit(db, USER, row.id, payload, refresh_actor=lambda: USER)
+    assert saved["replenishment_request"]["id"] == child_of(db, row).id
     with pytest.raises(HTTPException) as error:
         stock.submit(db, USER, row.id, payload.model_copy(update={"reason": "相同标识不同操作原因"}), refresh_actor=lambda: USER)
     assert error.value.status_code == 409
@@ -378,8 +425,10 @@ def test_replay_payload_mismatch_and_revoked_session_do_not_post(db):
 
 
 def test_live_customer_scope_is_rechecked_before_successful_replay(db, monkeypatch):
-    row, *_ = source(db)
-    _, payload = submit(db, row)
+    row = archived_stock(db, "open")
+    payload = schema.StockAction(**archive_fixture("open")["_request"])
+    saved = stock.submit(db, USER, row.id, payload, refresh_actor=lambda: USER)
+    assert saved["replenishment_request"]["id"] == child_of(db, row).id
     def denied(*args): raise HTTPException(403, "客户已转交其他负责人")
     monkeypatch.setattr(special, "customer_access", denied)
     with pytest.raises(HTTPException) as error:
@@ -421,9 +470,8 @@ def test_inventory_or_supplier_month_blocks_new_stock_action_atomically(db, lock
 
 @pytest.mark.parametrize("lock", [lock_inventory, confirm_supplier_month])
 def test_month_lock_is_visible_and_blocks_dedicated_undo(db, lock):
-    row, *_ = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
+    row = archived_stock(db, "open")
+    child = child_of(db, row)
     lock(db)
     preview = stock.preview(db, USER, FACTORY, child.id)
     assert preview["replacement"]["blockers"] and not preview["replacement"]["can_undo"]
@@ -468,16 +516,8 @@ def correct_original_price(db, line_id, price):
 @pytest.mark.parametrize("correction_before_receipt", [False, True])
 def test_real_receipt_links_propagate_later_exact_cost_correction_once(db, correction_before_receipt):
     from app.services.carton_inventory_valuation import load_valuation
-    row, _, _, original_line, incoming, loc = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    if correction_before_receipt:
-        correct_original_price(db, original_line.id, "3")
-    replacement_inbound = receive_child(db, child, loc)
-    valuation = load_valuation(db, FACTORY)
-    assert not valuation.errors
-    assert valuation.amounts[replacement_inbound.id] == (60 if correction_before_receipt else 40)
-    correct_original_price(db, original_line.id, "4")
+    row = archived_stock(db, "before" if correction_before_receipt else "after")
+    replacement_inbound = child_inbound(db, child_of(db, row))
     valuation = load_valuation(db, FACTORY)
     assert not valuation.errors and valuation.amounts[replacement_inbound.id] == 80
     assert db.scalar(select(func.count()).select_from(CartonPriceReview).where(CartonPriceReview.receipt_line_id == replacement_inbound.source_line_id)) == 0
@@ -487,14 +527,10 @@ def test_real_receipt_links_propagate_later_exact_cost_correction_once(db, corre
 
 def test_real_multi_generation_supplier_replacement_restores_cost_recursively(db):
     from app.services.carton_inventory_valuation import load_valuation
-    row, _, _, original_line, incoming, loc = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    receive_child(db, child, loc)
-    second, _ = submit(db, child, quantity="10")
-    grandchild = db.get(SpecialRequest, second["replenishment_request"]["id"])
-    new_inbound = receive_child(db, grandchild, loc, quantity="10", note="GRANDCHILD-COST")
-    correct_original_price(db, original_line.id, "3")
+    row = archived_stock(db, "chain")
+    child = child_of(db, row)
+    grandchild = child_of(db, child)
+    new_inbound = child_inbound(db, grandchild)
     result = load_valuation(db, FACTORY)
     assert not result.errors and result.amounts[new_inbound.id] == 30
     assert stock.replacement(db, grandchild)["parent_request_id"] == child.id
@@ -502,16 +538,14 @@ def test_real_multi_generation_supplier_replacement_restores_cost_recursively(db
 
 def test_completed_append_preserves_existing_workshop_identity(db):
     from app.models.carton_master import CartonMasterRecord
-    row, paper, *_ = source(db, kind="WORKSHOP_MISC")
-    db.add(CartonMasterRecord(id="legacy-workshop", factory_id=FACTORY, kind="WORKSHOP", identity="W", code="原车间", status="ACTIVE"))
-    row.workshop_id = "legacy-workshop"; db.commit()
-    payload = schema.Adjust(**command(row, kind=row.kind, workshop_id=row.workshop_id, required_date="2026-10-25", reason="保留车间历史加单",
-        lines=[paper_input(id=paper.id, quantity="110")]))
-    special.update(db, USER, row.id, payload, adjusting=True)
+    row = archived_stock(db, "workshop")
+    paper = db.get(SpecialLine, "paper")
+    payload = schema.Adjust(**command(row, kind=row.kind, workshop_id=row.workshop_id, required_date="2026-10-25",
+        reason="保留车间历史加单", lines=[paper_input(id=paper.id, quantity="110")]))
     assert row.workshop_id == "legacy-workshop"
     with pytest.raises(HTTPException) as error:
         special.update(db, USER, row.id, payload.model_copy(update={"workshop_id": "", "request_id": uuid4().hex, "expected_revision": row.revision}), adjusting=True)
-    assert error.value.status_code == 422
+    assert error.value.status_code == 409 and row.workshop_id == "legacy-workshop"
 
 
 def test_all_selected_stock_sources_validate_before_any_child_or_debit(db):
@@ -537,18 +571,8 @@ def test_zero_unknown_inventory_cost_cannot_be_replaced(db):
 
 def test_receipt_reversal_and_exact_original_note_reentry_keep_replacement_cost(db):
     from app.services.carton_inventory_valuation import load_valuation
-    row, _, _, _, _, loc = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    inbound = receive_child(db, child, loc)
-    receipt = db.get(CartonReceipt, inbound.source_id)
-    core.reverse_receipt(db, receipt.id, CartonReceiptReverseRequest(factory_id=FACTORY,
-        expected_revision=receipt.revision, reason="原收料数量核实更正"), USER)
-    shipment = db.scalar(select(SpecialShipment).where(SpecialShipment.request_id == child.id))
-    shipped_line = db.scalar(select(SpecialShipmentLine).where(SpecialShipmentLine.shipment_id == shipment.id))
-    special.receive(db, USER, child.id, shipment.id, schema.Receive(**command(child, acceptance_date="2026-10-21",
-        lines=[{"shipment_line_id": shipped_line.id, "received_quantity": "20",
-            "location_allocations": [{"location_id": loc.id, "quantity": "20"}]}])))
+    row = archived_stock(db, "reentry")
+    child = child_of(db, row)
     valuation = load_valuation(db, FACTORY)
     assert not valuation.errors and child.status == "COMPLETED"
     assert len(list(db.scalars(select(Audit).where(Audit.event_type == stock.LINK_EVENT)))) == 2
@@ -556,9 +580,9 @@ def test_receipt_reversal_and_exact_original_note_reentry_keep_replacement_cost(
 
 
 def test_supplier_child_cannot_be_changed_cancelled_deleted_or_quoted_chargeable(db):
-    row, *_ = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
+    row = archived_stock(db, "open")
+    child = child_of(db, row)
+    loc = db.get(positions.CartonLocation, db.scalar(select(CartonPositionEntry.location_id).limit(1)))
     line = special.lines(db, child)[0]
     operations = [
         lambda: special.update(db, USER, child.id, schema.Adjust(**command(child, kind=child.kind, required_date=child.required_date,
@@ -577,14 +601,14 @@ def test_supplier_child_cannot_be_changed_cancelled_deleted_or_quoted_chargeable
 
 def test_supplier_child_rejects_chargeable_warehouse_recording(db):
     from app.services.carton_special_manual_receiving import receive
-    row, _, _, _, _, loc = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
+    row = archived_stock(db, "open")
+    child = child_of(db, row)
+    loc = db.get(positions.CartonLocation, db.scalar(select(CartonPositionEntry.location_id).limit(1)))
     with pytest.raises(HTTPException) as error:
         receive(db, USER, child.id, schema.ManualReceive(**command(child, delivery_note_no="BAD-PRICE",
             delivery_date="2026-10-21", acceptance_date="2026-10-21", lines=[{"line_id": special.lines(db, child)[0].id,
                 "received_quantity": "20", "unit_price": "3", "location_allocations": [{"location_id": loc.id, "quantity": "20"}]}])))
-    assert error.value.status_code == 422
+    assert error.value.status_code == 409
     assert not db.scalar(select(SpecialShipment.id).where(SpecialShipment.request_id == child.id))
 
 
@@ -598,31 +622,9 @@ def test_optional_legacy_own_link_price_remains_unknown_in_public_history():
 def test_external_special_feedback_and_unified_note_show_free_settlement_not_stock_cost(db, monkeypatch, manual):
     from app.services import carton_unified_deliveries
     from app.services.carton_price_correction import source as correction_source
-    row, _, _, _, _, loc = source(db)
-    result, _ = submit(db, row)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    if manual:
-        inbound = receive_child(db, child, loc, note="FREE-MANUAL")
-    else:
-        # Immutable evidence from an actual supplier-entered free note, without
-        # the WAREHOUSE_MANUAL absence of original supplier price evidence.
-        line = special.lines(db, child)[0]
-        shipment = SpecialShipment(id="supplier-free-note", factory_id=FACTORY, supplier_id=child.supplier_id,
-            request_id=child.id, version_id=child.current_version_id, delivery_note_no="FREE-SUPPLIER",
-            delivery_date="2026-10-21", created_by=USER.id, created_at=NOW)
-        db.add(shipment); db.flush()
-        shipped = SpecialShipmentLine(id="supplier-free-paper", factory_id=FACTORY, shipment_id=shipment.id,
-            request_line_id=line.id, quantity=20, snapshot_json=special.pack(special.line_out(line) | {
-                "pricing_kind": "FREE", "customer_code": child.customer_code, "customer_name": child.customer_name,
-                "kind": child.kind, "request_no": child.request_no}))
-        db.add(shipped); db.commit()
-        special.receive(db, USER, child.id, shipment.id, schema.Receive(**command(child, acceptance_date="2026-10-21",
-            lines=[{"shipment_line_id": shipped.id, "received_quantity": "20",
-                "location_allocations": [{"location_id": loc.id, "quantity": "20"}]}])))
-        receipt_line = db.scalar(select(CartonReceiptLine).join(SpecialReceiptLink, SpecialReceiptLink.receipt_line_id == CartonReceiptLine.id)
-            .where(SpecialReceiptLink.shipment_line_id == shipped.id))
-        inbound = db.scalar(select(Movement).where(Movement.source_type == "RECEIPT", Movement.source_line_id == receipt_line.id))
-
+    row = archived_stock(db, "manual" if manual else "supplier")
+    child = child_of(db, row)
+    inbound = child_inbound(db, child)
     # Run the production special detail and unified note projections, bypassing
     # only unrelated mark-library discovery in this isolated stock fixture.
     def actual_detail(db, user, factory, identifier, **kwargs):
@@ -703,16 +705,10 @@ def test_inventory_report_keeps_mixed_request_stock_and_unattributed_issues_sepa
     from app.services.carton_inventory_report import inventory_report
     from app.services.carton_order_timeline import order_timeline
 
-    parent, _, _, _, incoming, loc = source(db, kind="WORKSHOP_MISC")
-    monkeypatch.setattr(core, "now_text", lambda: "2026-10-21T12:01:00+08:00")
-    replenished, _ = submit(db, parent)
-    child = db.get(SpecialRequest, replenished["replenishment_request"]["id"])
-    monkeypatch.setattr(core, "now_text", lambda: "2026-10-21T12:03:00+08:00")
-    child_receipt = receive_child(db, child, loc)
-    add_legacy_receipt_to_pool(db, incoming, loc)
-    monkeypatch.setattr(core, "now_text", lambda: "2026-10-22T09:00:00+08:00")
-    issue = issue_from_pool(db, incoming, loc, "7")
-
+    parent = archived_stock(db, "mixed")
+    child = child_of(db, parent)
+    child_receipt = child_inbound(db, child)
+    issue = db.scalars(select(Movement).where(Movement.source_type == "MANUAL")).one()
     complete = inventory_report(db, FACTORY, search="TEST")
     summaries = {item.source_request.id if item.source_request else item.unattributed: item for item in complete.order_rows}
     assert set(summaries) == {parent.id, child.id, True, False}
@@ -742,14 +738,8 @@ def test_inventory_report_keeps_mixed_request_stock_and_unattributed_issues_sepa
 def test_inventory_report_reverses_special_debits_with_the_original_request(db, monkeypatch):
     from app.services.carton_inventory_report import inventory_report
 
-    parent, _, _, _, _, _ = source(db, kind="WORKSHOP_MISC")
-    monkeypatch.setattr(core, "now_text", lambda: "2026-10-21T12:01:00+08:00")
-    result, _ = submit(db, parent)
-    child = db.get(SpecialRequest, result["replenishment_request"]["id"])
-    monkeypatch.setattr(core, "now_text", lambda: "2026-10-22T09:00:00+08:00")
-    stock.undo(db, USER, child.id, schema.Delete(**command(child, reason="测试撤销原补单")),
-        refresh_actor=lambda: USER)
-
+    parent = archived_stock(db, "undone")
+    debit = db.scalars(select(Movement).where(Movement.source_type == "SPECIAL_REPLENISHMENT")).one()
     report = inventory_report(db, FACTORY, search=parent.request_no, date_from="2026-10-22")
     assert len(report.order_rows) == 1
     row = report.order_rows[0]
@@ -757,7 +747,7 @@ def test_inventory_report_reverses_special_debits_with_the_original_request(db, 
     assert not row.balance_unconfirmed
     movement = report.movements[0]
     assert movement.source_request.id == parent.id and movement.flow_category == "OUTBOUND"
-    assert movement.reversal_of_movement_id == result["movement_ids"][0]
+    assert movement.reversal_of_movement_id == debit.id
 
 
 def test_inventory_report_timeline_keeps_single_source_and_mixed_pool_relocations(db, monkeypatch):
@@ -818,3 +808,33 @@ def test_inventory_report_starts_new_attribution_after_mixed_pool_is_emptied(db,
         (0, 10), (10, 7)]
     assert inventory_report(db, FACTORY, search=first.request_no).order_rows[0].balance_unconfirmed
     assert next(item for item in inventory_report(db, FACTORY).movements if item.id == ambiguous.id).unattributed
+
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_archived_delivery_list_batches_distinct_requests_and_matches_single_notes(db, monkeypatch, external):
+    from app.services import carton_unified_deliveries as deliveries
+    from app.services.carton_source_links import delivery_ids
+
+    archived_stock(db, "chain")
+    monkeypatch.setattr(special, "detail", REAL_DETAIL)
+    notes = list(db.scalars(select(SpecialShipment.id)))
+    assert len(notes) == 3
+    groups = delivery_ids(db, FACTORY)
+    assert any(note in groups for note in notes)
+    identifiers = {groups.get(note, "SPECIAL:" + note) for note in notes}
+    expected = {key: deliveries.project(db, USER, FACTORY, key, external=external) for key in identifiers}
+    db.expunge_all()
+    statements = []
+
+    def count_selects(connection, cursor, statement, parameters, context, many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(db.bind, "before_cursor_execute", count_selects)
+    try:
+        result = deliveries.workspace(db, USER, FACTORY, external=external)
+    finally:
+        event.remove(db.bind, "before_cursor_execute", count_selects)
+    assert {row["id"]: row for row in result["items"]} == expected
+    assert len(statements) <= 35

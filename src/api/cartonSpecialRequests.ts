@@ -12,6 +12,7 @@ export interface SpecialLine {
   quantity: string; unit: string; item_no: string; unit_price?: string; received_quantity?: string; remaining_quantity?: string; remaining_to_ship?: string
 }
 export interface SpecialShipment {
+  delivery_group_id?: string
   closures?: { quantities: Record<string, string>; reason: string; acceptance_date: string }[]
   source_origin?: 'WAREHOUSE_MANUAL' | 'SUPPLIER'
   id: string; version_id: string; delivery_note_no: string; delivery_date: string; status?: string
@@ -19,6 +20,7 @@ export interface SpecialShipment {
   receipts: { id: string; receipt_no?: string; acceptance_date?: string; status?: string; lines?: { id?: string; shipment_line_id?: string; packaging_type?: string; paper_quality?: string; specification?: string; unit?: string; received_quantity?: string; damaged_quantity?: string; rejected_quantity?: string; unusable_quantity?: string; effective_quantity?: string; unit_price?: string }[] }[]
 }
 export interface SpecialRequest {
+  continuation?: boolean
   mark_upload_departments?: Exclude<AssetDepartment, 'supplier'>[]
   updated_at?: string
   replacement?: { parent_request_id: string; parent_request_no: string; responsibility: 'OWN' | 'SUPPLIER'; can_undo: boolean; blockers: string[] } | null
@@ -49,16 +51,20 @@ export interface SpecialManualReceipt extends SpecialAction {
   lines: { line_id: string; received_quantity: string; damaged_quantity: string; rejected_quantity: string; unusable_quantity: string; unit_price: string | null; location_allocations: { location_id: string; quantity: string | number }[] }[]
 }
 const prefix = (supplier: boolean) => supplier ? '/carton-supplier/special-requests' : '/carton-special-requests'
-export interface UnifiedOrderEntry { kind: 'PURCHASE' | SpecialKind; order?: CartonOrderResponse; special?: SpecialRequest }
+export interface UnifiedOrderEntry { schedule_difference?: string; kind: 'PURCHASE' | SpecialKind; order?: CartonOrderResponse; special?: SpecialRequest }
 export interface UnifiedOrderRef { kind: UnifiedOrderEntry['kind']; id: string; expected_revision?: number }
-export interface UnifiedOrderPage { items: UnifiedOrderEntry[]; total: number; can_create: boolean; statistics: { overdue: number; today: number; dueSoon: number; pending: number } }
+export interface UnifiedOrderPage { items: UnifiedOrderEntry[]; total: number; can_create: boolean; statistics: { overdue: number; today: number; dueSoon: number; pending: number; upcoming?: number } }
 export interface MarkOption { id: string; file_name: string; revision: number; contract_number?: string }
 export const cartonSpecialRequestsApi = {
   async purchaseContext(factory: string, id: string, supplier = false, signal?: AbortSignal) { return (await http.get<import('./cartonProcurement').CartonPurchaseOrderContextResponse>(`${prefix(supplier)}/${encodeURIComponent(id)}/purchase-orders`, { params: { factory_id: factory }, signal })).data },
   async purchaseExport(factory: string, id: string, versionId: string, supplier = false, signal?: AbortSignal) { return (await http.get<Blob>(`${prefix(supplier)}/${encodeURIComponent(id)}/purchase-orders/${encodeURIComponent(versionId)}/export`, { params: { factory_id: factory }, signal, responseType: 'blob' })).data },
   async selected(factory: string, items: UnifiedOrderRef[], signal?: AbortSignal) { return (await http.post<UnifiedOrderEntry[]>('/carton-unified-orders/selected', { factory_id: factory, items }, { signal })).data },
   async batchAction(body: { factory_id: string; request_id: string; action: 'CONFIRM' | 'CANCEL' | 'DELETE'; reason: string; items: UnifiedOrderRef[] }, signal?: AbortSignal) { return (await http.post<{ count: number }>('/carton-unified-orders/batch-actions', body, { signal })).data },
-  async ledger(factory: string, filters: Record<string, string | number>, signal?: AbortSignal) { return (await http.get<UnifiedOrderPage>('/carton-unified-orders', { params: { factory_id: factory, ...filters }, signal })).data },
+  async scheduleDifferences(factory_id: string, responsibility_scope: string, order_ids: string[], signal?: AbortSignal) {
+    return (await http.post<Record<string, string>>('/carton-unified-orders/schedule-differences',
+      { factory_id, responsibility_scope, order_ids }, { signal, timeout: 60_000 })).data
+  },
+  async ledger(factory: string, filters: Record<string, string | number>, signal?: AbortSignal) { return (await http.get<UnifiedOrderPage>('/carton-unified-orders', { params: { factory_id: factory, ...filters }, signal, ...(filters.schedule_difference ? { timeout: 60_000 } : {}) })).data },
   async markOptions(factory: string, signal?: AbortSignal, supplier = false, requestId?: string) { return (await http.get<MarkOption[]>(`${prefix(supplier)}/mark-options`, { params: { factory_id: factory, request_id: requestId }, signal })).data },
   async factories(signal?: AbortSignal) { return (await http.get<{ factory_id: string; supplier_name: string }[]>('/carton-supplier/special-requests/factories', { signal })).data },
   async list(factory: string, supplier = false, signal?: AbortSignal, responsibilityScope?: string, receiving = false) { return (await http.get<SpecialWorkspace>(prefix(supplier), { params: { factory_id: factory, ...(responsibilityScope ? { responsibility_scope: responsibilityScope } : {}), ...(receiving ? { receiving: true } : {}) }, signal })).data },

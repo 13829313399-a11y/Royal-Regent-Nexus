@@ -21,15 +21,17 @@ def _create_engine():
     database_url = settings.database_url
 
     if database_url.startswith("sqlite:///"):
-        db_path = database_url.replace("sqlite:///", "", 1)
-        if db_path and db_path != ":memory:":
-            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-
         sqlite_engine = create_engine(
             database_url,
             connect_args={"check_same_thread": False, "timeout": 30},
             future=True,
         )
+
+        # Importing ORM models must not create directories for offline tools.
+        @event.listens_for(sqlite_engine, "do_connect")
+        def _prepare_sqlite_directory(dialect, record, args, params):
+            if args[0] != ":memory:":
+                Path(args[0]).parent.mkdir(parents=True, exist_ok=True)
 
         @event.listens_for(sqlite_engine, "connect")
         def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
@@ -705,6 +707,11 @@ def ensure_carton_special_schema_ready() -> None:
             missing.extend(table.name + "." + column.name for column in table.columns if column.name not in columns)
         if missing:
             raise RuntimeError("纸品统一送货和箱唛需要显式迁移至 20261019_0169；请先完整备份并迁移。缺少：" + ", ".join(missing))
+        if "carton_special_continuations" not in names:
+            raise RuntimeError("旧纸箱在办单需要显式迁移至 20261130_0206；请先完整备份并迁移。")
+        columns = {column["name"] for column in inspector.get_columns("carton_orders")} if "carton_orders" in names else set()
+        if {"order_kind", "requester_name", "workshop_id"} - columns:
+            raise RuntimeError("三类纸箱订单需要显式迁移至 20261130_0205，请先备份并迁移。")
 
 
 def ensure_carton_price_review_schema_ready() -> None:
@@ -1001,7 +1008,7 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine, tables=[table for name, table in Base.metadata.tables.items()
                             # Cutting, engineering and JP intake require explicit migrations.
                             if not name.startswith(("cutting_ops_", "jp_intake_", "engineering_bom_", "material_plan_", "material_purchase_", "qc_dossier_"))
-                            and not name.startswith("online_document")
+                            and not name.startswith(("online_document", "injection_planning_"))
                             and (not name.startswith("carton_special_") or "auth_users" not in existing_tables)
                             and (name != "carton_price_reviews" or "auth_users" not in existing_tables)
                             # Existing stores add the reference cache only through canonical 0186.
@@ -1019,6 +1026,14 @@ def init_db() -> None:
                             and (name not in {"three_d_printing_telemetry_rollups", "three_d_printing_telemetry_rollup_state"}
                                  or "three_d_printing_printer_state_events" not in existing_tables)
                             and (settings.spray_ops_enabled or not name.startswith("spray_ops_"))])
+    if "auth_users" not in existing_tables:
+        from app.models.carton_special_requests import archive_guard_statements
+        from app.models.carton_legacy_guards import continuation_guard_statements
+        with engine.begin() as connection:
+            # The shared read-only function is also used by PostgreSQL's TRUNCATE guards.
+            for statements in (archive_guard_statements, continuation_guard_statements):
+                for statement in statements(connection.dialect.name):
+                    connection.exec_driver_sql(statement)
     ensure_sqlite_legacy_columns()
 
     with SessionLocal() as db:

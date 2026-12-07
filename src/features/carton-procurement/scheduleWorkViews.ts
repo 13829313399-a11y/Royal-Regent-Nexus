@@ -12,6 +12,7 @@ export interface ScheduleWorkItem {
   historical: boolean
   priority: number
   deadline: string
+  cancellation?: boolean
   reason: string
 }
 
@@ -32,40 +33,40 @@ export function scheduleWorkItem(row: WeeklyCheckRow, projection: ScheduleWorkPr
   const ordered = category === 'ORDERED' || category === 'COMPLETED'
   const deadline = reminder?.deadline || ''
   const item = (priority: number, reason: string, attention = true, historical = false): ScheduleWorkItem =>
-    ({ attention, future: !attention && !historical && category === 'UNPLACED' && reminder?.state === 'WAIT', ordered, historical, priority, deadline, reason })
+    ({ attention, future: !attention && !historical && !ordered, ordered: ordered && !attention, historical, priority, deadline, reason,
+      cancellation: reminder?.state === 'CHANGE_REVIEW' && (row.scheduleSection === 'CANCELLED' || reminder.label.includes('退单')) })
 
-  // Placed records still need cancellation/change hand-off; they cannot vanish into the history view.
-  if (['CANCELLED', 'CANCELLED_AFTER_ORDER'].includes(row.scheduleChange || '')) return item(0, '核实退单')
-  if (row.scheduleSection === 'CANCELLED' && (ordered || category === 'CREATED')) return item(0, '核实退单')
-
+  if (reminder?.state === 'CHANGE_REVIEW') return item(0, reminder.label)
+  if (ordered) return item(6, '已下单 / 已完单', false)
+  if (projection.pendingSplit) return item(4, '拆单待仓库确认')
+  if (category === 'CREATED') return item(4, '待核对并确认锁定')
   const dateMismatch = result === '交期差异' || source?.match_status === 'DATE_MISMATCH'
   const substantiveReview = substantiveReviewResults.has(result)
     || ['QUANTITY_MISMATCH', 'AMBIGUOUS'].includes(source?.match_status || '')
-    || (!ordered && dateMismatch)
+    || dateMismatch
     || row.identityDuplicate || source?.schedule_identity_duplicate || source?.legacy_match_stale
     || row.scheduleChange === 'REVIEW_REQUIRED'
+  if (row.scheduleSection === 'CANCELLED' && ['CANCELLED', 'CANCELLED_AFTER_ORDER'].includes(row.scheduleChange || ''))
+    return item(4, '核实退单')
   const historicalSource = row.scheduleSection === 'SHIPPED'
-    || (row.scheduleSection === 'CANCELLED' && !ordered && category !== 'CREATED')
+    || row.scheduleSection === 'CANCELLED'
   // The parser labels archived source sections REVIEW_REQUIRED merely to retain them.
   // Neither that label nor an incomplete historical date creates a current procurement task.
-  if (historicalSource && category !== 'CREATED' && !projection.pendingSplit
+  if (historicalSource
     && row.scheduleChange !== 'REOPENED' && !substantiveReview)
     return item(6, row.scheduleSection === 'SHIPPED' ? '已送货排期留存' : '旧退单排期留存', false, true)
   if (reminder?.state === 'OVERDUE') return item(1, '逾期未下单')
   if (reminder?.state === 'DUE_TODAY') return item(2, '今天必须下单')
   if (reminder?.state === 'DUE_SOON') return item(3, '三天内需下单')
-  if (category === 'CREATED') return item(4, '待核对并确认锁定')
-  if (projection.pendingSplit) return item(4, '拆单待仓库确认')
   if (row.scheduleChange === 'REOPENED') return item(4, '核实恢复下单')
-  if (row.dateReviewRequired || source?.date_review_required) return item(4, '核实日期原文')
   if (substantiveReview || category === 'REVIEW' || result === '待人工确认'
     || (reminder && reviewReminderStates.has(reminder.state))) return item(4, '核实排期差异或资料')
 
   // Legacy evidence without a timing projection remains visible for review rather than guessed as far future.
-  if (!reminder && !ordered && result !== '已匹配' && (!row.scheduleSection || row.scheduleSection === 'PENDING'))
+  if (!reminder && result !== '已匹配' && (!row.scheduleSection || row.scheduleSection === 'PENDING'))
     return item(4, '核实下单与交期')
-  return item(ordered ? 6 : category === 'UNPLACED' && reminder?.state === 'WAIT' ? 5 : 7,
-    ordered ? '已下单 / 已完单' : category === 'UNPLACED' && reminder?.state === 'WAIT' ? '后续未下单' : '其他排期记录', false)
+  if (reminder?.state === 'WAIT') return item(5, '后续未下单', false)
+  return item(6, '历史排期记录', false, true)
 }
 
 export function scheduleWorkViewMatches(item: ScheduleWorkItem, view: ScheduleWorkView): boolean {
@@ -77,6 +78,7 @@ export function scheduleWorkViewMatches(item: ScheduleWorkItem, view: ScheduleWo
 
 /** Stable tie-breaks are supplied by Array.sort, retaining source order for equal/unknown dates. */
 export function compareScheduleWorkPriority(left: ScheduleWorkItem, right: ScheduleWorkItem): number {
+  if (left.priority === 0 && right.priority === 0 && !!left.cancellation !== !!right.cancellation) return left.cancellation ? -1 : 1
   if (left.priority !== right.priority) return left.priority - right.priority
   if (left.deadline && right.deadline) return left.deadline.localeCompare(right.deadline)
   return left.deadline ? -1 : right.deadline ? 1 : 0

@@ -1,6 +1,6 @@
 from urllib.parse import quote as url_quote
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from fastapi import (
     APIRouter,
@@ -14,6 +14,8 @@ from fastapi import (
     UploadFile,
     status,
 )
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -94,16 +96,46 @@ async def quick_upload(request: Request, factory_id: str, metadata: str = Form(.
     try: body=quick_schema.Upload.model_validate_json(metadata)
     except ValidationError as exc: raise HTTPException(422,'快速资料参数不正确') from exc
     asset_access.writes()
-    if body.owner_department=='supplier':asset_access.owner(db,user,factory_id,'supplier',supplier=True)
-    else:asset_access.owner(db,user,factory_id,body.owner_department)
+    department,_=asset_access.owner(db,user,factory_id,body.owner_department,supplier=body.owner_department=='supplier')
+    db.rollback()
     content=await file.read(20*1024*1024+1) if file else None
     try:
-        prepared=await run_in_threadpool(quick_assets.prepare,body,file.filename if file else None,content)
+        known_contracts = ()
+        if file and content and not body.text and len(content) <= 20 * 1024 * 1024:
+            known_contracts = await run_in_threadpool(quick_assets.upload_contracts, db, user, factory_id, department, body.target_scope)
+        prepared=await run_in_threadpool(quick_assets.prepare,body,file.filename if file else None,content,known_contracts)
     except CartonMarkDocumentConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except CartonMarkDocumentError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return quick_assets.save(db,user,factory_id,body,prepared,lambda:get_current_user(request,db))
+    return await run_in_threadpool(_save_quick_upload, db, user, factory_id, body, prepared, request)
+
+
+def _save_quick_upload(db, user, factory, body, prepared, request):
+    try:
+        return quick_assets.save(db, user, factory, body, prepared, lambda: get_current_user(request, db))
+    except OperationalError as exc:
+        _upload_database_error(db, exc)
+
+
+def _upload_database_error(db, exc):
+    db.rollback()
+    if any(word in str(exc.orig).lower() for word in ("locked", "busy")):
+        raise HTTPException(429, "其他操作正在保存，请稍后重试本件") from exc
+    raise exc
+
+
+@router.get('/api/carton-mark/assets/quick/uploads/{request_id}')
+def quick_upload_result(request_id: str, factory_id: str,
+                        db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_mark_associations import upload_receipt
+
+    result = upload_receipt(db, user, factory_id, 'QUICK_UPLOAD', request_id)
+    if not result:
+        raise HTTPException(404, "暂未查到本件保存结果")
+    asset = assets.active_asset(db, factory_id, result["asset_id"])
+    supplier = quick_assets.supplier_for(db, user, factory_id, asset.owner_department)
+    return quick_assets.output(db, user, asset, supplier=supplier)
 
 
 @router.get('/api/carton-mark/assets/quick/candidates')
@@ -126,9 +158,35 @@ def quick_candidates(factory_id: str, contract_number: str = Query('',max_length
     return dict(items=rows,total=len(rows))
 
 
+def _source_read_scope(db, user, factory):
+    if any(asset_access.allowed(user, factory, department) for department in asset_access.DEPARTMENTS):
+        return asset_access.internal_scope(user, factory)
+    return _asset_scope(db, user, factory)
+
+
+def _document_context(context: str | None = Query(None, max_length=2048)):
+    if context is None:
+        return None
+    from pydantic import ValidationError
+    try:
+        return quick_schema.DocumentContext.model_validate_json(context)
+    except ValidationError as exc:
+        raise HTTPException(422, '箱唛资料来源无效') from exc
+
+
 @router.get('/api/carton-mark/assets/quick')
-def quick_list(factory_id: str,owner_department: str | None = None,history: bool = False,
+def quick_list(factory_id: str,owner_department: str | None = None,history: bool = False, source_picker: bool = False, context=Depends(_document_context),
     db: Session = Depends(get_db),user: AuthContext = Depends(get_current_user)):
+    if context is not None:
+        from app.services.carton_asset_context import listing
+        if owner_department != 'supplier':
+            _source_read_scope(db, user, factory_id)
+        return listing(db, user, factory_id, context, quick_assets.supplier_for(db, user, factory_id, owner_department))
+    if source_picker:
+        from app.services.carton_asset_context import picker
+        if owner_department != 'supplier':
+            _source_read_scope(db, user, factory_id)
+        return picker(db, user, factory_id, quick_assets.supplier_for(db, user, factory_id, owner_department))
     return quick_assets.listing(db,user,factory_id,owner_department,history=history)
 
 
@@ -138,26 +196,67 @@ def _quick_source(db,user,factory,identifier,supplier_view):
     if not asset:raise HTTPException(404,'资料不存在')
     supplier=quick_assets.supplier_for(db,user,factory,'supplier') if supplier_view else None
     if supplier_view and asset.factory_id!=factory:raise HTTPException(404,'资料不属于当前厂区')
+    if not supplier_view and asset.factory_id == factory:
+        supplier = asset_access.external_actor(db, user, asset)
     asset_access.ensure(db,user,asset,supplier=supplier,view_factory=factory)
+    if not supplier and not asset_access.managed(asset):
+        _source_read_scope(db, user, factory)
+    from app.services.carton_asset_context import legacy_origin_access
+    legacy_origin_access(db, user, asset, supplier)
     return asset,supplier
 
 
 @router.get('/api/carton-mark/assets/quick/{identifier}')
-def quick_detail(identifier: str,factory_id: str,supplier_view: bool = False,
+def quick_detail(identifier: str,factory_id: str,supplier_view: bool = False, context=Depends(_document_context),
     db: Session = Depends(get_db),user: AuthContext = Depends(get_current_user)):
+    if context is not None:
+        from app.services.carton_asset_context import listing
+        supplier = quick_assets.supplier_for(db, user, factory_id, 'supplier') if supplier_view else None
+        if not supplier:
+            _source_read_scope(db, user, factory_id)
+        asset = listing(db, user, factory_id, context, supplier, identifier=identifier)
+        return dict(quick_assets.output(db, user, asset, supplier=supplier, view_factory=factory_id), targets=[])
     asset,supplier=_quick_source(db,user,factory_id,identifier,supplier_view)
     return quick_assets.output(db,user,asset,supplier=supplier,view_factory=factory_id)
 
 
 @router.get('/api/carton-mark/assets/quick/{identifier}/document')
-def quick_document(identifier: str,factory_id: str,supplier_view: bool = False,preview: bool = False,
+def quick_document(identifier: str,factory_id: str,supplier_view: bool = False,preview: bool = False, context=Depends(_document_context),
     db: Session = Depends(get_db),user: AuthContext = Depends(get_current_user)):
-    asset,_=_quick_source(db,user,factory_id,identifier,supplier_view)
+    if context is not None:
+        from app.services.carton_asset_context import listing
+        supplier = quick_assets.supplier_for(db, user, factory_id, 'supplier') if supplier_view else None
+        if not supplier:
+            _source_read_scope(db, user, factory_id)
+        asset = listing(db, user, factory_id, context, supplier, identifier=identifier)
+    else:
+        asset,_=_quick_source(db,user,factory_id,identifier,supplier_view)
     disposition='inline' if preview and asset.kind in {'text','pdf','image'} else 'attachment'
     return Response(asset.content,media_type=asset.content_type,headers={
         'Content-Disposition':disposition+"; filename*=UTF-8''"+url_quote(asset.file_name,safe=''),
         'X-Content-Type-Options':'nosniff','Cache-Control':'private, no-store','X-Content-SHA256':asset.sha256,
         'Content-Security-Policy':"sandbox; default-src 'none'"})
+
+
+@router.get('/api/carton-mark/assets/quick/{identifier}/attachment')
+def scoped_attachment(identifier: str, factory_id: str, supplier_view: bool = False, preview: bool = False,
+                      context=Depends(_document_context), db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services import carton_asset_context as documents, carton_special_requests, carton_supplier_portal
+    if context is None or context.source == 'SCHEDULE':
+        raise HTTPException(422, '请指定历史附件所属订单')
+    vendor = quick_assets.supplier_for(db, user, factory_id, 'supplier') if supplier_view else None
+    origin = documents.source(db, user, factory_id, context, vendor)
+    if not any(row['id'] == identifier for row in origin['attachments']):
+        raise HTTPException(404, '未找到本单附件')
+    if context.source == 'ARCHIVE':
+        file = carton_special_requests.download(db, user, factory_id, context.id, identifier, external=supplier_view)
+    else:
+        file = carton_supplier_portal.attachment_download(db, user, factory_id, identifier, internal=not supplier_view)
+    disposition = 'inline' if preview and file.media_type in {'image/png', 'image/jpeg', 'application/pdf'} else 'attachment'
+    return Response(file.content, media_type=file.media_type, headers={
+        'Content-Disposition': disposition + "; filename*=UTF-8''" + url_quote(file.filename, safe=''),
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'", 'X-Content-SHA256': file.sha256})
 
 
 @router.post('/api/carton-mark/assets/quick/{identifier}/associations')
@@ -203,16 +302,36 @@ def get_assets(factory_id: str, order_id: str | None = None, asset_ids: str = Qu
     return sharing.filter_internal(db,user,values,target_read=bool(order_id or identifiers))
 
 
+class ScheduleMarkCoordinate(BaseModel):
+    source_sheet: str = Field(max_length=255)
+    source_row: int = Field(ge=0)
+
+
+class ScheduleMarkPage(BaseModel):
+    coordinates: list[ScheduleMarkCoordinate] = Field(max_length=100)
+
+
+@router.post('/api/carton-mark/assets/schedule/read', response_model=CartonScheduleMarksOut)
+def schedule_asset_page(factory_id: str, batch_id: str, selection: ScheduleMarkPage,
+                        db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    coordinates = {(value.source_sheet, value.source_row) for value in selection.coordinates}
+    return _schedule_assets(db, user, factory_id, batch_id, coordinates)
+
+
 @router.get('/api/carton-mark/assets/schedule', response_model=CartonScheduleMarksOut)
 def schedule_assets(factory_id: str, batch_id: str,
                     db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return _schedule_assets(db, user, factory_id, batch_id)
+
+
+def _schedule_assets(db, user, factory_id, batch_id, coordinates=None):
     from app.services.auth import has_permission_in_scope, ensure_permission_in_scope
     from app.services.carton_schedule_marks import workspace
     factory = _asset_scope(db, user, factory_id)
     if not any(has_permission_in_scope(user, 'carton_procurement:read', factory, dep)
                for dep in ('carton', 'pmc-warehouse')):
         ensure_permission_in_scope(db, user, 'carton_procurement:read', factory, 'pmc-warehouse')
-    return workspace(db, user, factory, batch_id)
+    return workspace(db, user, factory, batch_id, coordinates=coordinates)
 
 
 @router.get('/api/carton-mark/assets/share-recipients')
@@ -248,37 +367,60 @@ def associate_asset(asset_id: str, factory_id: str, payload: CartonMarkAssociati
 async def upload_assets(factory_id: str = Form(...), files: list[UploadFile] = File(...),
                         options_json: str = Form(default=''),
                         db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
-    factory = _asset_scope(db, user, factory_id, True)
-    if not 1 <= len(files) <= 50:
-        raise HTTPException(422, "每批请选择 1–50 个文件")
+    # Older open pages may still submit a multipart batch. Refuse it before any
+    # write so an abandoned response cannot conceal a partially committed batch.
+    if len(files) != 1:
+        raise HTTPException(409, "请刷新页面后上传，系统会逐件保存并显示每件结果")
     try:
-        options = TypeAdapter(list[CartonMarkAssetUploadOptions]).validate_json(options_json) if options_json else [CartonMarkAssetUploadOptions() for _ in files]
+        options = TypeAdapter(list[CartonMarkAssetUploadOptions]).validate_json(options_json) if options_json else [CartonMarkAssetUploadOptions()]
     except ValidationError as exc:
-        raise HTTPException(422, '资料分类或版本参数不正确') from exc
-    if len(options) != len(files):
-        raise HTTPException(422, '请为每个文件选择资料分类')
-    if sum(file.size or 0 for file in files) > 100 * 1024 * 1024:
-        raise HTTPException(413, "每批文件合计不能超过 100 MB")
+        raise HTTPException(422, "资料分类或版本参数不正确") from exc
+    if len(options) != 1:
+        raise HTTPException(422, "请为本件文件选择资料分类")
+    file = files[0]
+    file_name = file.filename or ""
+    try:
+        content = await _read_document_upload(file, "箱唛文件")
+        result = await run_in_threadpool(_store_mark_file, db, user, factory_id, file_name, content, options[0])
+        return [result]
+    except (HTTPException, CartonMarkDocumentError, CartonMarkDocumentConfigurationError) as exc:
+        db.rollback()
+        if isinstance(exc, HTTPException) and exc.status_code in {401, 403}:
+            raise
+        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        return [CartonMarkAssetUploadResult(file_name=file_name, status="failed", message=message)]
+
+
+def _store_mark_file(db, user, factory_id, file_name, content, options):
+    from app.models.carton_procurement import CartonOrder
     from app.services.carton_schedule_marks import known_schedule_contracts
-    known = sorted({o.contract_no for o in assets.available_orders(db, factory) if o.contract_no}
-                   | known_schedule_contracts(db, factory, user))
-    results = []
-    total = 0
-    for index, file in enumerate(files):
-        try:
-            content = await _read_document_upload(file, "箱唛文件")
-            total += len(content)
-            if total > 100 * 1024 * 1024:
-                raise HTTPException(413, "每批文件合计不能超过 100 MB")
-            recognition = await run_in_threadpool(assets.recognize_asset, file.filename or "", content, known)
-            _asset_scope(db, user, factory_id, True)
-            asset, result = assets.save_asset(db, user, factory, content, recognition, options[index])
-            results.append(CartonMarkAssetUploadResult(file_name=file.filename or "", status=result, asset=asset))
-        except (HTTPException, CartonMarkDocumentError, CartonMarkDocumentConfigurationError) as exc:
-            db.rollback()
-            message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-            results.append(CartonMarkAssetUploadResult(file_name=file.filename or "", status="failed", message=message))
-    return results
+
+    factory = _asset_scope(db, user, factory_id, True)
+    known = set(db.scalars(select(CartonOrder.contract_no).where(CartonOrder.factory_id == factory,
+        CartonOrder.deleted_at.is_(None), CartonOrder.status != "CANCELLED", CartonOrder.contract_no != "").distinct()))
+    known.update(known_schedule_contracts(db, factory, user))
+    db.rollback()
+    recognition = assets.recognize_asset(file_name, content, known)
+    try:
+        asset, status = assets.save_asset(db, user, factory, content, recognition, options)
+    except OperationalError as exc:
+        _upload_database_error(db, exc)
+    return CartonMarkAssetUploadResult(file_name=file_name, status=status, asset=asset)
+
+
+@router.get("/api/carton-mark/assets/uploads/{request_id}", response_model=CartonMarkAssetUploadResult)
+def mark_upload_result(request_id: str, factory_id: str, db: Session = Depends(get_db),
+                       user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_mark_associations import upload_receipt
+
+    factory = _asset_scope(db, user, factory_id)
+    result = upload_receipt(db, user, factory, "UPLOAD", request_id)
+    if not result:
+        raise HTTPException(404, "暂未查到本件保存结果")
+    asset = assets.active_asset(db, factory, result["asset_id"])
+    sharing.ensure_asset_access(db, user, asset)
+    return CartonMarkAssetUploadResult(file_name=asset.file_name, status="created",
+        asset=assets.asset_out(asset, assets.available_orders(db, factory)))
 
 
 @router.put('/api/carton-mark/assets/{asset_id}/classification', response_model=CartonMarkAssetOut)
@@ -340,6 +482,8 @@ def download_asset(asset_id: str, factory_id: str, preview: bool = False,
     factory = _asset_scope(db, user, factory_id)
     asset = assets.active_asset(db, factory, asset_id)
     sharing.ensure_asset_access(db, user, asset)
+    from app.services.carton_asset_context import legacy_origin_access
+    legacy_origin_access(db, user, asset)
     disposition = "inline" if preview and asset.kind in {"pdf", "image", "text"} else "attachment"
     return Response(content=asset.content, media_type=asset.content_type, headers={
         "Content-Disposition": f"{disposition}; filename*=UTF-8''{url_quote(asset.file_name, safe='')}",

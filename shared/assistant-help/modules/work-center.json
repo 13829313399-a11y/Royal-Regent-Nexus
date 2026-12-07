@@ -40,7 +40,7 @@
       {
         "path": "backend/app/services/work_center/service.py",
         "symbol": "flags",
-        "sha256": "97f4216074fed28affdbdf213eeef306ad138490b8e1ea91880fe4ca738c6886"
+        "sha256": "b829dd773dc874f736a79fb7f191fc53431fbb37861b51dfe80e018fcc73a802"
       },
       {
         "path": "src/views/NotificationCenterView.vue",
@@ -50,7 +50,7 @@
       {
         "path": "backend/app/services/work_center/registry.py",
         "symbol": "def position_queries",
-        "sha256": "792d897a3ebfadc26a879562729a41219d0c04a16cf75bf311524eaa98e58409"
+        "sha256": "ee64ed7798fdba19f9847c130e204fc4ea7860a926b0f5ac6ad74ecc4baa04dc"
       },
       {
         "path": "src/features/work-center/routes.ts",

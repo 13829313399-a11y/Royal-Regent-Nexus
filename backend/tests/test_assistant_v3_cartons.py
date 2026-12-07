@@ -15,7 +15,6 @@ FACTORY = 'huakang-a'
 
 def setup(env, count=2):
     from app.models import carton_procurement as m
-    from app.models.carton_special_requests import SpecialRequest, SpecialLine
     from app.services import auth, carton_procurement as core
     from app.core.config import settings
     client, dbm, calls, patch = env
@@ -55,15 +54,17 @@ def setup(env, count=2):
             paper_quality='A33', specification='1x1x1', delivered_quantity=D(600), received_quantity=D(600),
             effective_quantity=D(600), unit='个', unit_price=D('99123.456')))
         for i in range(count):
-            kind = ('SAMPLE', 'WORKSHOP_MISC', 'SUPPLIER_GIFT')[i % 3]
-            db.add(SpecialRequest(id=f'S{i}', factory_id=FACTORY, supplier_id='supplier-'+FACTORY, request_no=f'S-{i:03}',
-                kind=kind, title='合成请求', requester_name='申请人', customer_code='C1', customer_name='C1',
-                purpose='HIDDEN_PRIVATE_PURPOSE', required_date='2026-10-24', status='SUBMITTED', revision=1,
-                created_by='alice' if i == 0 else 'bob', created_at=STAMP, updated_at=STAMP))
+            kind = ('SAMPLE', 'WORKSHOP_MISC')[i % 2]
+            owner = 'alice' if i == 0 else 'bob'
+            db.add(m.CartonOrder(id=f'S{i}', order_no=f'S{i}', factory_id=FACTORY, order_kind=kind,
+                supplier_id='supplier-'+FACTORY, supplier_name_snapshot='Synthetic', customer_code='C1',
+                customer_name='C1', contract_no='', item_no='', product_name='合成请求', quantity_basis='EXPLICIT',
+                order_date='2026-10-23', due_date='2026-10-24', status='CONFIRMED', created_by=owner,
+                updated_by=owner, created_at=STAMP, updated_at=STAMP))
             db.flush()
-            db.add(SpecialLine(id=f'SL{i}', factory_id=FACTORY, request_id=f'S{i}', line_no=1,
-                packaging_type='隔板', paper_quality='A33', specification='1x1', dimension_unit='cm',
-                quantity=D(2), unit='张', unit_price=D('99123.456')))
+            db.add(m.CartonOrderLine(id=f'SL{i}', order_id=f'S{i}', factory_id=FACTORY, line_no=1,
+                customer_code='C1', contract_no='', item_no='', packaging_type='隔板', paper_quality='A33',
+                specification='1x1', dimension_unit='cm', required_quantity=D(2), unit='张', unit_price=D('99123.456')))
         db.commit()
     return client, dbm, calls, patch, user
 
@@ -98,7 +99,7 @@ def test_native_combined_http_full_totals_selected_and_read_only(env):
     assert value(result, 'remaining_quantity[张]') == 130
     assert result['metrics']['overdue_count']['value'] == native['statistics']['overdue'] == 2
     assert result['metrics']['available_quantity']['value'] is None
-    expected = [x['kind']+':'+(x['order']['order_no'] if x['kind']=='PURCHASE' else x['special']['id']) for x in native['items']]
+    expected = [x['kind']+':'+(x['order']['order_no'] if 'order' in x else x['special']['id']) for x in native['items']]
     assert [x['id'] for x in result['rows']] == expected[:50]
     second, _, _ = query(user, limit=50, cursor=result['next_cursor'])
     assert [x['id'] for x in second['rows']] == expected[50:]
@@ -115,7 +116,6 @@ def test_native_combined_http_full_totals_selected_and_read_only(env):
 def test_native_responsibilities_applicant_readonly_and_selected_limits(env):
     from app.models.carton_customer_assignment import CartonCustomerAssignment as Assignment
     from app.models.carton_procurement import CartonOrder
-    from app.models.carton_special_requests import SpecialVersion
     from app.services import auth
     from app.services.assistant.errors import AssistantError
     client, dbm, _, _, user = setup(env, count=3)
@@ -143,8 +143,7 @@ def test_native_responsibilities_applicant_readonly_and_selected_limits(env):
         db.get(CartonOrder, 'P1').deleted_at = STAMP; db.commit()
     with pytest.raises(AssistantError): query(user, resource_id='PURCHASE:P1')
     with dbm.SessionLocal() as db:
-        db.add(SpecialVersion(id='DELETED-S0', factory_id=FACTORY, request_id='S0', revision=2,
-            action='DELETED', actor_id='alice', actor_name='合成', created_at=STAMP, snapshot_json='{}'))
+        db.get(CartonOrder, 'S0').deleted_at = STAMP
         db.commit()
     with pytest.raises(AssistantError): query(user, resource_id='SAMPLE:S0')
     supplier = actor('alice', factory=FACTORY, department='carton', permissions=('carton_supplier:read',))
@@ -192,7 +191,7 @@ def test_all_native_filter_modes_and_bounded_detail_keep_full_metrics(env):
         assert response.status_code == 200, response.text
         native = response.json()
         assert result['total_count'] == native['total'], filters
-        expected = [x['kind']+':'+(x['order']['order_no'] if x['kind']=='PURCHASE' else x['special']['id']) for x in native['items']]
+        expected = [x['kind']+':'+(x['order']['order_no'] if 'order' in x else x['special']['id']) for x in native['items']]
         assert [row['id'] for row in result['rows']] == expected, filters
     with dbm.SessionLocal() as db:
         for i in range(2, 53):
@@ -255,7 +254,7 @@ def test_inventory_native_periods_current_positions_units_and_no_write(env):
 
 def test_historical_aggregate_rechecks_off_page_rows_and_native_all_authority(env):
     from app.models.carton_customer_assignment import CartonCustomerAssignment as Assignment
-    from app.models.carton_special_requests import SpecialRequest
+    from app.models.carton_procurement import CartonOrder
     from app.services.assistant import cartons
     _, dbm, _, _, user = setup(env, count=3)
     _, own, _ = query(user, limit=1)
@@ -276,7 +275,7 @@ def test_historical_aggregate_rechecks_off_page_rows_and_native_all_authority(en
         assert cartons.visible(db, reader, source)
         # Creator changes without any IAM or assignment mutation. It is beyond
         # page one, but its quantity still contributed to the stored total.
-        db.get(SpecialRequest, 'S0').created_by = 'bob'; db.commit()
+        db.get(CartonOrder, 'S0').created_by = 'bob'; db.commit()
         assert not cartons.visible(db, reader, source)
 
 

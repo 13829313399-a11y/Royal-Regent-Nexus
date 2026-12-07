@@ -17,9 +17,11 @@ import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import CartonOrderPaperEditor from './CartonOrderPaperEditor.vue'
 import CartonPaperWeightFields from './CartonPaperWeightFields.vue'
 import type { DimensionPreferenceScope, DimensionUnit } from '@/features/carton-procurement/dimensionPreference'
-const props = defineProps<{ factoryId: string; customers: CartonCustomerResponse[]; initialTab?: string; search?: string; dimensionUnit?: DimensionUnit; dimensionPreferenceError?: string; preferenceScope?: DimensionPreferenceScope | null }>()
+const props = defineProps<{ factoryId: string; readOnly?: boolean; customers: CartonCustomerResponse[]; initialTab?: string; search?: string; dimensionUnit?: DimensionUnit; dimensionPreferenceError?: string; preferenceScope?: DimensionPreferenceScope | null }>()
 const emit = defineEmits<{ changed: []; customers: [row?: CartonCustomerResponse]; use: [MasterRecord]; 'update:search': [value: string]; 'update:dimensionUnit': [value: string] }>()
-const workspace = ref(emptyMaster()), busy = ref(false), error = ref(''), loading = ref(false)
+const loadedWorkspace = ref(emptyMaster())
+const workspace = computed(() => props.readOnly ? { ...loadedWorkspace.value, can_manage: false } : loadedWorkspace.value)
+const busy = ref(false), error = ref(''), loading = ref(false)
 const tab = ref('SETTINGS'), localSearch = ref(''), customer = ref(''), editing = ref(false), editingId = ref('')
 const search = computed({
   get: () => props.search ?? localSearch.value,
@@ -64,6 +66,7 @@ async function downloadTemplate(kind: MasterImportKind) {
   }
 }
 async function processImport(apply = false) {
+  if (props.readOnly) return
   if (importBusy.value || !importKind.value || !importFile.value) return
   const factory = props.factoryId, kind = importKind.value, file = importFile.value, version = ++importGeneration
   const preview = importPreview.value
@@ -135,6 +138,7 @@ const recognizedText = reactive({ contract_rule: '', item_rule: '', customer_po_
 const recognitionErrors = reactive({ contract_rule: '', item_rule: '', customer_po_rule: '' })
 const recognitionHints = reactive({ contract_rule: '', item_rule: '', customer_po_rule: '' })
 async function resetNumberRule(key: FormatKey) {
+  if (props.readOnly) return
   if (busy.value) return
   const label = key === 'customer_po_rule' ? '客户 PO' : key === 'contract_rule' ? '合同号' : '货号'
   const row = workspace.value.records.find(record => record.id === editingId.value && record.kind === 'RULE')
@@ -210,14 +214,14 @@ function editPaperOptions() {
 }
 function createRecord(kind: MasterRecord['kind'], code = '') { edit(undefined, kind, code) }
 const customerName = (code: string) => props.customers.find(c => c.customer_code === code)?.customer_name || (code || '本厂默认')
-const canPlace = (warehouse: string) => workspace.value.can_manage || workspace.value.warehouses.includes(warehouse)
+const canPlace = (warehouse: string) => !props.readOnly && (workspace.value.can_manage || workspace.value.warehouses.includes(warehouse))
 let generation = 0
 async function load() {
   const version = ++generation, factory = props.factoryId; loading.value = true; error.value = ''
   try {
     const data = await cartonMasterApi.get(factory)
     if (version !== generation || factory !== props.factoryId) return
-    workspace.value = data
+    loadedWorkspace.value = data
     return ''
   } catch (e) {
     if (version !== generation || factory !== props.factoryId) return
@@ -232,7 +236,7 @@ async function refreshAfterSave(factory: string, successMessage: string) {
   if (refreshError) error.value = `${successMessage}，但列表刷新失败：${refreshError}。请刷新查看，勿重复保存。`
   emit('changed')
 }
-watch(() => props.factoryId, () => { availabilityGeneration++; busy.value = false; importGeneration++; importKind.value = null; importPreview.value = null; importFile.value = null; importBusy.value = false; workspace.value = emptyMaster(); editing.value = false; locationRow.value = null; sourceRow.value = null; warehouseEditing.value = false; configToRemove.value = null; configActionMessage.value = ''; configSort.value = 'DEFAULT'; statusFilter.value = 'ACTIVE'; customer.value = ''; localSearch.value = ''; void load() }, { immediate: true })
+watch(() => props.factoryId, () => { availabilityGeneration++; busy.value = false; importGeneration++; importKind.value = null; importPreview.value = null; importFile.value = null; importBusy.value = false; loadedWorkspace.value = emptyMaster(); editing.value = false; locationRow.value = null; sourceRow.value = null; warehouseEditing.value = false; configToRemove.value = null; configActionMessage.value = ''; configSort.value = 'DEFAULT'; statusFilter.value = 'ACTIVE'; customer.value = ''; localSearch.value = ''; void load() }, { immediate: true })
 function edit(row?: MasterRecord, kind: MasterRecord['kind'] = 'CONFIG', code = customer.value) {
   paperOnly.value = false
   ruleScopeLocked.value = (row?.kind || kind) === 'RULE'
@@ -266,6 +270,7 @@ function removePaper(index: number) {
 }
 function addPaper() { form.data.lines.push({ packaging_type: '', paper_quality: '', specification: '', dimension_unit: props.dimensionUnit || 'cm', unit: '个', usage_quantity: '' }) }
 async function save() {
+  if (props.readOnly) return
   if (busy.value) return
   busy.value = true; error.value = ''; const factory = props.factoryId
   try {
@@ -345,6 +350,7 @@ function editLocation(row?: CartonLocation, warehouse?: string) {
   locationForm.reason = suggestedLocationReason.value
 }
 async function saveLocation() {
+  if (props.readOnly) return
   if (busy.value || !locationRow.value) return
   busy.value = true; error.value = ''; const factory = props.factoryId
   try {
@@ -363,6 +369,7 @@ function editWarehouse(name = '') {
   error.value = ''; warehouseEditing.value = true
 }
 async function saveWarehouse() {
+  if (props.readOnly) return
   if (busy.value || !workspace.value.can_manage) return
   const factory = props.factoryId, original = warehouseOriginal.value
   busy.value = true; error.value = ''
@@ -392,9 +399,25 @@ async function saveWarehouse() {
     <p v-if="configActionMessage && tab === 'SETTINGS'" role="status" class="rounded-lg bg-teal-50 px-3 py-2 text-xs text-teal-800">{{ configActionMessage }}</p>
     <CartonCustomerResponsibilities v-if="tab === 'SETTINGS'" :key="customers.map(c => c.id).join('|')" :factory-id="factoryId" :search="props.search" @changed="emit('changed')" />
     <div v-if="loading" class="p-10 text-center text-slate-500">正在整理历史与基础资料…</div>
-    <CartonMasterSettings v-else-if="tab === 'SETTINGS'" :key="factoryId" :workspace="workspace" :customers="customers" :busy="busy" :search="props.search" @update:search="emit('update:search', $event)" @remove="configToRemove = $event; error = ''" @restore="changeConfigAvailability($event, 'ACTIVE')" @rule="editRule" @paper="editPaperOptions" @paper-template="downloadTemplate('paper-options')" @paper-import="openImport('paper-options')" @location-template="downloadTemplate('locations')" @location-import="openImport('locations')" @edit="edit($event)" @create="createRecord" @location="editLocation" @warehouse="editWarehouse" @customer="emit('customers', $event)" @source="sourceRow = $event" />
+    <CartonMasterSettings :read-only="readOnly" v-else-if="tab === 'SETTINGS'" :key="factoryId" :workspace="workspace" :customers="customers" :busy="busy" :search="props.search" @update:search="emit('update:search', $event)" @remove="configToRemove = $event; error = ''" @restore="changeConfigAvailability($event, 'ACTIVE')" @rule="editRule" @paper="editPaperOptions" @paper-template="downloadTemplate('paper-options')" @paper-import="openImport('paper-options')" @location-template="downloadTemplate('locations')" @location-import="openImport('locations')" @edit="edit($event)" @create="createRecord" @location="editLocation" @warehouse="editWarehouse" @customer="emit('customers', $event)" @source="sourceRow = $event" />
     <article v-else class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" aria-label="货号与包装资料">
-      <CartonFilterBar label="货号包装筛选"><label v-if="props.search === undefined">关键字<input v-if="props.search === undefined" v-model="search" aria-label="基础资料搜索" placeholder="查找货号、产品名称、纸品或规格" class="h-9 min-w-56 flex-1 rounded-lg border bg-white px-3 text-xs"></label><label>排序<select v-model="configSort" aria-label="货号资料排序" class="h-9 rounded-lg border px-3 text-xs"><option value="DEFAULT">原顺序</option><option value="CODE">货号顺序</option><option value="CUSTOMER">客户 / 货号顺序</option></select></label><label>状态<select v-model="statusFilter" aria-label="货号资料状态" class="h-9 rounded-lg border px-3 text-xs"><option value="ALL">全部状态</option><option value="ACTIVE">启用</option><option value="INACTIVE">停用</option></select></label><label class="carton-filter-check"><input v-model="preferredOnly" type="checkbox"> 仅推荐</label><template #actions><button type="button" class="h-9 rounded-lg border px-3 text-xs" @click="configSort = 'DEFAULT'">恢复默认排序</button><button type="button" class="h-9 rounded-lg border px-3 text-xs" @click="customer = ''; search = ''; statusFilter = 'ACTIVE'; preferredOnly = false">清空筛选</button><button v-if="workspace.can_manage" type="button" class="h-9 rounded-lg bg-teal-700 px-4 text-xs font-bold text-white" @click="edit()">新增货号与包装</button><button v-if="workspace.can_manage" type="button" class="h-9 rounded-lg border px-3 text-xs" @click="downloadTemplate('configurations')">下载货号包装模板</button><button v-if="workspace.can_manage" type="button" class="h-9 rounded-lg border px-3 text-xs" @click="openImport('configurations')">导入货号与包装</button></template><template #footer><span class="text-xs text-slate-500">本厂货号共用，不绑定客户</span></template></CartonFilterBar>
+      <CartonFilterBar label="货号包装筛选" :active-more="[configSort !== 'DEFAULT']">
+        <label v-if="props.search === undefined">关键字<input v-if="props.search === undefined" v-model="search" aria-label="基础资料搜索" placeholder="查找货号、产品名称、纸品或规格" class="h-9 min-w-56 flex-1 rounded-lg border bg-white px-3 text-xs"></label>
+        <label>状态<select v-model="statusFilter" aria-label="货号资料状态" class="h-9 rounded-lg border px-3 text-xs"><option value="ALL">全部状态</option><option value="ACTIVE">启用</option><option value="INACTIVE">停用</option></select></label>
+        <label class="carton-filter-check"><input v-model="preferredOnly" type="checkbox"> 仅推荐</label>
+        <template #more>
+          <label>排序<select v-model="configSort" aria-label="货号资料排序" class="h-9 rounded-lg border px-3 text-xs"><option value="DEFAULT">原顺序</option><option value="CODE">货号顺序</option><option value="CUSTOMER">客户 / 货号顺序</option></select></label>
+        </template>
+        <template #actions>
+          <button type="button" @click="configSort = 'DEFAULT'; customer = ''; search = ''; statusFilter = 'ACTIVE'; preferredOnly = false">清空筛选</button>
+        </template>
+        <template #toolbar>
+          <button v-if="workspace.can_manage" type="button" class="carton-button-primary" @click="edit()">新增货号与包装</button>
+          <button v-if="workspace.can_manage" type="button" @click="downloadTemplate('configurations')">下载货号包装模板</button>
+          <button v-if="workspace.can_manage" type="button" @click="openImport('configurations')">导入货号与包装</button>
+        </template>
+        <template #footer><span class="text-xs text-slate-500">本厂货号共用，不绑定客户</span></template>
+      </CartonFilterBar>
       <p v-if="configActionMessage" role="status" class="border-b border-teal-100 bg-teal-50 px-3 py-2 text-xs text-teal-800">{{ configActionMessage }}</p>
       <p class="border-b border-teal-100 bg-teal-50/60 px-3 py-2 text-xs leading-5 text-teal-800">一个货号可以有多个纸品：手工新增时点击“添加纸品”；模板导入时每个纸品写一行，同一套纸品使用相同的“货号 + 配置组”，并在每行重复填写相同的产品名称、推荐、状态和备注。</p>
       <div class="overflow-x-auto carton-table-wrap"><table class="w-full min-w-[960px] text-left text-xs carton-table-fit"><thead class="bg-slate-50 text-slate-500"><tr><th class="p-3">包装方式</th><th class="p-3">货号 / 产品名称</th><th class="p-3">纸品类型 / 纸质 / 规格 / 单位 / 装箱数</th><th class="p-3">来源 / 状态</th><th class="p-3 text-right">操作</th></tr></thead>
@@ -403,7 +426,7 @@ async function saveWarehouse() {
               <summary class="w-fit cursor-pointer font-medium text-teal-700">工艺备注</summary>
               <p class="mt-1 whitespace-pre-wrap break-words text-slate-600">{{ line.process_note }}</p>
             </details>
-          </div><span v-if="workspace.records.filter(r => r.kind === 'CONFIG' && r.code === row.code).length > 1" class="text-amber-700">存在不同配置，落单时请核对</span><p class="mt-1 text-slate-500">{{ row.data.note }}</p></td><td data-label="来源 / 状态" class="p-3"><div>{{ row.maintained ? '高级权限维护' : '历史自动加入' }}</div><div class="mt-1" :class="row.status === 'ACTIVE' ? 'text-teal-700' : 'text-slate-400'">{{ row.status === 'ACTIVE' ? '启用' : '停用' }}{{ row.preferred ? ' · 推荐' : '' }}</div><button v-if="row.sources.length" type="button" class="mt-1 text-teal-700 underline" @click="sourceRow = row">{{ row.sources.length }} 条历史来源</button></td><td data-label="操作" class="p-3"><div class="flex justify-end gap-2 whitespace-nowrap"><button v-if="workspace.can_manage" type="button" class="rounded-lg border px-3 py-2" :aria-label="`修改基础资料 ${row.code}`" @click="edit(row)">修改</button><button v-if="workspace.can_manage && row.status === 'ACTIVE'" type="button" class="rounded-lg border border-red-200 px-3 py-2 text-red-700" :aria-label="`删除货号包装 ${row.code}`" @click="configToRemove = row; error = ''">删除</button><button v-if="workspace.can_manage && row.status === 'INACTIVE'" type="button" :disabled="busy" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-50" :aria-label="`恢复货号包装 ${row.code}`" @click="changeConfigAvailability(row, 'ACTIVE')">恢复</button><button v-if="row.status === 'ACTIVE'" type="button" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700" @click="emit('use', row)">用于落单</button></div></td></tr><tr v-if="!rows.length"><td colspan="5" class="p-12 text-center text-slate-400">暂无对应资料；正式历史订单中的货号与纸品配置会自动加入。</td></tr></tbody>
+          </div><span v-if="workspace.records.filter(r => r.kind === 'CONFIG' && r.code === row.code).length > 1" class="text-amber-700">存在不同配置，落单时请核对</span><p class="mt-1 text-slate-500">{{ row.data.note }}</p></td><td data-label="来源 / 状态" class="p-3"><div>{{ row.maintained ? '高级权限维护' : '历史自动加入' }}</div><div class="mt-1" :class="row.status === 'ACTIVE' ? 'text-teal-700' : 'text-slate-400'">{{ row.status === 'ACTIVE' ? '启用' : '停用' }}{{ row.preferred ? ' · 推荐' : '' }}</div><button v-if="row.sources.length" type="button" class="mt-1 text-teal-700 underline" @click="sourceRow = row">{{ row.sources.length }} 条历史来源</button></td><td data-label="操作" class="p-3"><div class="flex justify-end gap-2 whitespace-nowrap"><button v-if="workspace.can_manage" type="button" class="rounded-lg border px-3 py-2" :aria-label="`修改基础资料 ${row.code}`" @click="edit(row)">修改</button><button v-if="workspace.can_manage && row.status === 'ACTIVE'" type="button" class="rounded-lg border border-red-200 px-3 py-2 text-red-700" :aria-label="`删除货号包装 ${row.code}`" @click="configToRemove = row; error = ''">删除</button><button v-if="workspace.can_manage && row.status === 'INACTIVE'" type="button" :disabled="busy" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-50" :aria-label="`恢复货号包装 ${row.code}`" @click="changeConfigAvailability(row, 'ACTIVE')">恢复</button><button v-if="row.status === 'ACTIVE'" type="button" :disabled="readOnly" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-40" @click="emit('use', row)">用于落单</button></div></td></tr><tr v-if="!rows.length"><td colspan="5" class="p-12 text-center text-slate-400">暂无对应资料；正式历史订单中的货号与纸品配置会自动加入。</td></tr></tbody>
       </table></div>
     </article>
     <div v-if="configToRemove" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4">
@@ -433,7 +456,7 @@ async function saveWarehouse() {
           <ul v-if="importPreview.errors.length" role="alert" class="mt-2 max-h-48 overflow-auto text-red-700"><li v-for="(message, i) in importPreview.errors" :key="i">{{ message }}</li></ul>
           <section v-if="importPreview.details.length" class="mt-3 text-xs text-slate-600" aria-label="基础资料预览依据"><h4 class="font-semibold">{{ importKind === 'configurations' ? '本批配置、规格与计算依据' : '本批导入明细' }}</h4><ol class="mt-2 max-h-72 space-y-2 overflow-auto"><li v-for="(message, i) in importPreview.details" :key="i" class="whitespace-pre-wrap break-words rounded-lg border border-slate-100 bg-slate-50 p-2 leading-5">{{ message }}</li></ol></section>
         </div>
-        <div class="mt-4 flex justify-end gap-2"><button type="button" class="rounded-lg border px-4 py-2 text-sm" :disabled="importBusy" @click="closeImport">关闭</button><button v-if="!importDone" type="button" class="rounded-lg border px-4 py-2 text-sm" :disabled="importBusy || !importFile" @click="processImport()">{{ importBusy ? '处理中…' : '预览导入' }}</button><button v-if="!importDone" type="button" class="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white disabled:opacity-40" :disabled="importBusy || !importPreview || !!importPreview.errors.length" @click="processImport(true)">确认导入</button></div>
+        <div class="mt-4 flex justify-end gap-2"><button type="button" class="rounded-lg border px-4 py-2 text-sm" :disabled="importBusy" @click="closeImport">关闭</button><button v-if="!importDone" type="button" class="rounded-lg border px-4 py-2 text-sm" :disabled="importBusy || !importFile" @click="processImport()">{{ importBusy ? '处理中…' : '预览导入' }}</button><button v-if="!importDone" type="button" class="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white disabled:opacity-40" :disabled="readOnly || importBusy || !importPreview || !!importPreview.errors.length" @click="processImport(true)">确认导入</button></div>
       </div>
     </div>
     <div v-if="editing" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4">
@@ -528,7 +551,7 @@ async function saveWarehouse() {
           </div>
           <p v-if="error" role="alert" class="text-red-700">{{ error }}</p>
         </div>
-        <div class="flex justify-end border-t p-4"><button :disabled="busy" class="rounded-lg bg-teal-700 px-5 py-2 text-sm font-bold text-white disabled:opacity-50">{{ busy ? '保存中…' : '保存基础资料' }}</button></div>
+        <div class="flex justify-end border-t p-4"><button :disabled="readOnly || busy" class="rounded-lg bg-teal-700 px-5 py-2 text-sm font-bold text-white disabled:opacity-50">{{ busy ? '保存中…' : '保存基础资料' }}</button></div>
       </form>
     </div>
     <div v-if="warehouseEditing" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4">
@@ -547,11 +570,11 @@ async function saveWarehouse() {
         <div class="flex justify-between gap-3">
           <button v-if="warehouseOriginal && !warehouseDeleting" type="button" :disabled="busy" class="rounded-lg border border-red-200 px-4 py-2 text-red-700" @click="warehouseDeleting = true; warehouseForm.reason = '删除未使用空仓'; error = ''">删除仓库</button>
           <button v-if="warehouseDeleting" type="button" :disabled="busy" class="rounded-lg border px-4 py-2" @click="warehouseDeleting = false; warehouseForm.reason = '修改仓库名称'; error = ''">返回修改</button>
-          <button :disabled="busy" class="ml-auto rounded-lg px-4 py-2 text-white" :class="warehouseDeleting ? 'bg-red-700' : 'bg-teal-700'">{{ warehouseDeleting ? '确认删除仓库' : '保存仓库' }}</button>
+          <button :disabled="readOnly || busy" class="ml-auto rounded-lg px-4 py-2 text-white" :class="warehouseDeleting ? 'bg-red-700' : 'bg-teal-700'">{{ warehouseDeleting ? '确认删除仓库' : '保存仓库' }}</button>
         </div>
       </form>
     </div>
-    <div v-if="locationRow" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4"><form role="dialog" aria-modal="true" aria-label="维护仓位" class="w-full max-w-lg space-y-4 rounded-xl bg-white p-5 text-sm" @submit.prevent="saveLocation"><div class="flex justify-between"><b>仓库／仓位维护</b><button type="button" :disabled="busy" @click="locationRow = null">关闭</button></div><label class="block">仓库<input v-model="locationForm.warehouse" :readonly="locationWarehouseLocked" required maxlength="64" aria-label="维护仓库名称" class="mt-1 h-9 w-full rounded border px-2"></label><label class="block">仓位<input v-model="locationForm.bin_code" :required="!!locationRow.bin_code || !locationRow.id" maxlength="64" aria-label="维护仓位编号" class="mt-1 h-9 w-full rounded border px-2"></label><label v-if="locationRow.id" class="block">状态<select v-model="locationForm.status" aria-label="仓位状态" class="ml-2 h-9 rounded border"><option value="ACTIVE">启用</option><option value="INACTIVE">停用</option></select></label><p class="text-xs text-slate-500">更名不移动库存；停用后禁止新增入库，可继续清退及受控纠错。有库存请先核对是否需要调仓。</p><input v-model="locationForm.reason" required minlength="4" placeholder="维护原因，至少 4 个字" aria-label="仓位维护原因" class="h-9 w-full rounded border px-2"><p v-if="error" role="alert" class="text-red-700">{{ error }}</p><button :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white">保存仓位</button></form></div>
+    <div v-if="locationRow" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4"><form role="dialog" aria-modal="true" aria-label="维护仓位" class="w-full max-w-lg space-y-4 rounded-xl bg-white p-5 text-sm" @submit.prevent="saveLocation"><div class="flex justify-between"><b>仓库／仓位维护</b><button type="button" :disabled="busy" @click="locationRow = null">关闭</button></div><label class="block">仓库<input v-model="locationForm.warehouse" :readonly="locationWarehouseLocked" required maxlength="64" aria-label="维护仓库名称" class="mt-1 h-9 w-full rounded border px-2"></label><label class="block">仓位<input v-model="locationForm.bin_code" :required="!!locationRow.bin_code || !locationRow.id" maxlength="64" aria-label="维护仓位编号" class="mt-1 h-9 w-full rounded border px-2"></label><label v-if="locationRow.id" class="block">状态<select v-model="locationForm.status" aria-label="仓位状态" class="ml-2 h-9 rounded border"><option value="ACTIVE">启用</option><option value="INACTIVE">停用</option></select></label><p class="text-xs text-slate-500">更名不移动库存；停用后禁止新增入库，可继续清退及受控纠错。有库存请先核对是否需要调仓。</p><input v-model="locationForm.reason" required minlength="4" placeholder="维护原因，至少 4 个字" aria-label="仓位维护原因" class="h-9 w-full rounded border px-2"><p v-if="error" role="alert" class="text-red-700">{{ error }}</p><button :disabled="readOnly || busy" class="rounded-lg bg-teal-700 px-4 py-2 text-white">保存仓位</button></form></div>
     <div v-if="sourceRow" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4" @click.self="sourceRow = null"><div role="dialog" aria-modal="true" aria-label="基础资料历史来源" class="max-h-[85vh] w-full max-w-3xl overflow-auto rounded-xl bg-white p-5"><div class="flex justify-between"><b>{{ sourceRow.code }} · 历史来源</b><button type="button" @click="sourceRow = null">关闭</button></div><div v-for="(source, i) in sourceRow.sources" :key="i" class="border-b py-3 text-xs"><b>{{ source.order_date }} · {{ source.contract_no }} · {{ source.item_no }}</b><div class="mt-1 text-slate-500">{{ source.order_no }}</div><div v-for="(line, j) in source.configuration.lines" :key="j" class="mt-1">{{ line.packaging_type }} {{ line.paper_quality }} · {{ line.specification }} {{ line.dimension_unit }} · {{ line.unit }} · {{ quantityRuleLabel(line) }}<span v-if="line.net_weight_kg != null || line.gross_weight_kg != null" class="ml-2 text-slate-500">每箱净重 {{ line.net_weight_kg ?? '未记录' }} kg · 毛重 {{ line.gross_weight_kg ?? '未记录' }} kg</span></div></div></div></div>
   </section>
 </template>

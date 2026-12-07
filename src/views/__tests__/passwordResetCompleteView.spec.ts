@@ -1,26 +1,35 @@
 import { createPinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import PasswordResetCompleteView from '../PasswordResetCompleteView.vue'
+import LoginView from '../LoginView.vue'
+import { takeLoginUsername } from '@/lib/authAccountPreference'
 
 const authMocks = vi.hoisted(() => ({
   getPasswordResetClaim: vi.fn(),
   completePasswordResetClaim: vi.fn(),
 }))
-const routerReplaceMock = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/auth', () => ({ authApi: authMocks }))
-vi.mock('vue-router', () => ({ RouterLink: { template: '<a><slot /></a>' } }))
 
-function mountView() {
-  return mount(PasswordResetCompleteView, {
-    global: { plugins: [createPinia()] },
+async function mountView() {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/reset-password', name: 'reset-password', component: PasswordResetCompleteView },
+      { path: '/login', name: 'login', component: LoginView },
+      { path: '/register', name: 'register', component: { template: '<p>注册</p>' } },
+    ],
   })
+  await router.push('/reset-password')
+  return mount(RouterView, { global: { plugins: [createPinia(), router] } })
 }
 
 describe('PasswordResetCompleteView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    localStorage.clear()
     vi.useFakeTimers()
     authMocks.getPasswordResetClaim.mockResolvedValue({
       status: 'approved',
@@ -31,6 +40,7 @@ describe('PasswordResetCompleteView', () => {
     })
     authMocks.completePasswordResetClaim.mockResolvedValue({
       status: 'completed',
+      username: 'correct.account@example.test',
       message: '密码已成功重置，请使用新密码登录',
     })
   })
@@ -47,7 +57,7 @@ describe('PasswordResetCompleteView', () => {
       expires_at: '',
       message: '申请正在等待管理员审核',
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     expect(wrapper.text()).toContain('申请正在等待管理员审核')
@@ -57,7 +67,7 @@ describe('PasswordResetCompleteView', () => {
   })
 
   it('blocks mismatched passwords before calling the API', async () => {
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const inputs = wrapper.findAll('input[autocomplete="new-password"]')
     await inputs[0].setValue('FormalPass456!')
@@ -70,7 +80,7 @@ describe('PasswordResetCompleteView', () => {
   })
 
   it('completes without an old password and returns to login', async () => {
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
     const inputs = wrapper.findAll('input[autocomplete="new-password"]')
     await inputs[0].setValue('FormalPass456!')
@@ -86,7 +96,13 @@ describe('PasswordResetCompleteView', () => {
     expect(wrapper.text()).not.toContain('当前密码')
     expect(wrapper.findAll('input')).toHaveLength(0)
     expect(wrapper.text()).toContain('返回登录')
-    expect(routerReplaceMock).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('你的登录账号：correct.account@example.test')
+    await wrapper.get('a.ng-primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('#login-username').element.value).toBe('correct.account@example.test')
+    expect(wrapper.vm.$router.currentRoute.value.fullPath).toBe('/login?logged_out=1')
+    expect(localStorage.getItem('rr:last-login-account')).toBeNull()
+    expect(takeLoginUsername(wrapper.vm.$router.currentRoute.value.meta)).toBe('')
     wrapper.unmount()
   })
 
@@ -98,7 +114,7 @@ describe('PasswordResetCompleteView', () => {
       expires_at: '',
       message: '当前浏览器没有找到原申请凭证，请重新提交密码重置申请。',
     })
-    const wrapper = mountView()
+    const wrapper = await mountView()
     await flushPromises()
 
     expect(wrapper.text()).toContain('重新提交密码重置申请')

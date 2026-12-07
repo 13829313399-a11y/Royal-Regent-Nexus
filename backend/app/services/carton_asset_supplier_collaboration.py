@@ -2,6 +2,7 @@
 import json
 from fastapi import HTTPException
 from sqlalchemy import select
+from app.services.carton_asset_read_inputs import asset_inputs
 from app.models.carton_procurement import CartonAuditEvent, CartonOrder
 
 TARGETS = 'CARTON_ASSET_SUPPLIER_TARGETS'
@@ -15,6 +16,10 @@ def internal(asset):
 
 def source_stamp(db, asset):
     from app.services import carton_asset_targets as targets, carton_mark_sharing as sharing
+    projected = asset_inputs(db, asset)
+    if projected is not None:
+        kinds = (targets.EVENT, sharing.SHARED, sharing.ASSOCIATED, sharing.SPECIAL)
+        return dict(events=sorted(e.sequence for kind in kinds for e in projected["events"][kind]), targets=targets.current(db, asset))
     events = list(db.scalars(select(CartonAuditEvent.sequence).where(
         CartonAuditEvent.factory_id == asset.factory_id,
         CartonAuditEvent.entity_type == 'carton_mark_asset', CartonAuditEvent.entity_id == asset.id,
@@ -26,6 +31,10 @@ def source_stamp(db, asset):
 def latest(db, asset, event_type):
     if not internal(asset):
         return None
+    projected = asset_inputs(db, asset)
+    if projected is not None:
+        events = projected["events"][event_type]
+        return events[-1] if events else None
     return db.scalar(select(CartonAuditEvent).where(
         CartonAuditEvent.factory_id == asset.factory_id,
         CartonAuditEvent.entity_type == 'carton_mark_asset', CartonAuditEvent.entity_id == asset.id,
@@ -44,10 +53,16 @@ def authorized_event(db, asset, event_type):
     from app.services.auth import build_auth_context
     from app.services import carton_asset_access as access
     from app.services.carton_supplier_portal import supplier_access
-    actor = db.get(AuthUser, event.actor_user_id)
-    if actor is None or actor.status != 'active':
+    scope = db.info.get("carton_asset_listing")
+    if scope is not None and event.actor_user_id in scope["actors"]:
+        user = scope["actors"][event.actor_user_id]
+    else:
+        actor = db.get(AuthUser, event.actor_user_id)
+        user = build_auth_context(db, actor) if actor and actor.status == 'active' else None
+        if scope is not None:
+            scope["actors"][event.actor_user_id] = user
+    if user is None:
         return None
-    user = build_auth_context(db, actor)
     try:
         supplier = supplier_access(db, user, asset.factory_id, 'carton_supplier:edit')
         if supplier.id != data.get('supplier_id') or not access.allowed(user, asset.factory_id, 'supplier', 'manage'):
@@ -73,7 +88,15 @@ def selected_targets(db, asset):
     user, supplier, data = state
     from app.services import carton_asset_targets as targets
     saved = {(row['kind'], row['id'], tuple(row['identity'])) for row in data['targets']}
-    rows = [row for row in targets.candidates(db, user, asset.factory_id, supplier=supplier)
+    scope = db.info.get("carton_asset_listing")
+    key = (user.id, asset.factory_id, supplier.id)
+    if scope is None:
+        choices = targets.candidates(db, user, asset.factory_id, supplier=supplier)
+    else:
+        if key not in scope["choices"]:
+            scope["choices"][key] = targets.candidates(db, user, asset.factory_id, supplier=supplier)
+        choices = scope["choices"][key]
+    rows = [row for row in choices
         if (row['kind'], row['id'], tuple(row['identity'])) in saved]
     return supplier.id, rows
 
@@ -85,7 +108,8 @@ def purchase_ids(db, asset, source_ids):
     supplier_id, rows = state
     kept = {identifier for identifier in source_ids
         if (order := db.get(CartonOrder, identifier)) and order.supplier_id != supplier_id}
-    return kept | {row['id'] for row in rows if row['kind'] == 'REGULAR'}
+    from app.services.carton_mark_assets import purchase_target
+    return kept | {row['id'] for row in rows if purchase_target(row)}
 
 
 def display_targets(db, asset, rows):

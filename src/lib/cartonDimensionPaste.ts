@@ -1,3 +1,26 @@
+export const cartonBoxSpecificationError = '请按 长*宽*高 填写三组正数，例如 25*20*15'
+const boxTypes = new Set(['普通箱', '普通型', '半翼箱', '外箱', '内箱', '纸箱', '纸板箱'])
+
+function orderDimensionParts(specification: string) {
+  const value = specification.normalize('NFKC').trim()
+  const suffix = value.match(/\s*(cm|厘米|inch|in|英寸|mm|毫米|inches)\s*$/iu)
+  const parts = value.slice(0, suffix?.index).trimEnd().split(/\s*[*×xX]\s*|\s+/u)
+  if (parts.length < 2 || parts.length > 3 || parts.some(part => !/^[0-9]+(?:\.[0-9]+)?$/.test(part) || !(Number(part) > 0))) return null
+  return { parts, unit: suffix?.[1] }
+}
+
+export function normalizeCartonOrderSpecification(specification: string): string {
+  const parsed = orderDimensionParts(specification)
+  if (parsed?.parts.length !== 3) return specification.trim()
+  return parsed.parts.join('*') + (parsed.unit ? ' ' + parsed.unit : '')
+}
+
+export function invalidCartonBoxSpecification(packaging: string, specification: string, allowEmpty = false): boolean {
+  return boxTypes.has(packaging.normalize('NFKC').replace(/\s+/gu, ''))
+    && (Boolean(specification.trim()) || !allowEmpty)
+    && orderDimensionParts(specification)?.parts.length !== 3
+}
+
 /** Normalize only a complete pasted pair/triple of dimensions, without guessing units. */
 export function normalizeCartonDimensionPaste(value: string): string | null {
   const parts = value.normalize('NFKC').trim().split(/\s+/u)

@@ -1,4 +1,5 @@
 import type { InjectionKey } from 'vue'
+import type { LocationQueryRaw } from 'vue-router'
 import { formatBusinessDateTime } from '@/lib/dateTime'
 
 export interface ClosingReadLocation {month:string;id?:string;eventId?:string}
@@ -23,3 +24,5 @@ export function readClosingReportTab(value:unknown):ClosingReportTab {
 // Parent-owned URL bookkeeping does not navigate or discard any business form.
 // External routes and browser Back still run the ordinary draft/unknown-write guards.
 export const closingPresentationKey:InjectionKey<(path:string)=>boolean>=Symbol('cutting-closing-presentation')
+// Embedded costs update presentation without reloading the parent month workspace.
+export const closingCostQueryKey:InjectionKey<(query:LocationQueryRaw)=>Promise<void>>=Symbol('cutting-closing-cost-query')

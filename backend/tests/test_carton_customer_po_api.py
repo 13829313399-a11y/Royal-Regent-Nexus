@@ -54,7 +54,7 @@ def test_import_matching_never_uses_other_po(po, expected):
     pairs=[]
     for index in (1,2):
         order=SimpleNamespace(id=f"O{index}", order_no=f"O{index}", contract_no="C", item_no="I", customer_po=f"P00{index}", customer_code="D", customer_name="D", status="PENDING_SUPPLIER", due_date="2026-09-20", product_order_quantity=100)
-        line=SimpleNamespace(id=f"L{index}", order_id=order.id, packaging_type="外箱", paper_quality="A", specification="1*2*3", required_quantity=10, unit="个", unit_price=2)
+        line=SimpleNamespace(id=f"L{index}", order_id=order.id, packaging_type="外箱", paper_quality="A", specification="1*2*3", dimension_unit="cm", required_quantity=10, unit="个", unit_price=2, currency="CNY")
         pairs.append((line,order))
     class FakeDB:
         def execute(self, _):
@@ -70,7 +70,7 @@ def test_import_matching_never_uses_other_po(po, expected):
 def test_po_matching_preserves_punctuation_and_chinese(actual, supplied, expected):
     order = SimpleNamespace(id="O", order_no="O", contract_no="C", item_no="I", customer_po=actual,
         customer_code="D", customer_name="D", status="PENDING_SUPPLIER", due_date="2026-09-20")
-    line = SimpleNamespace(id="L", order_id="O", packaging_type="外箱", paper_quality="A", specification="1*2*3", required_quantity=10, unit="个", unit_price=2)
+    line = SimpleNamespace(id="L", order_id="O", packaging_type="外箱", paper_quality="A", specification="1*2*3", dimension_unit="cm", required_quantity=10, unit="个", unit_price=2, currency="CNY")
     class FakeDB:
         def execute(self, _): return SimpleNamespace(all=lambda:[(line,order)])
     rows=[{"contract_no":"C", "item_no":"I", "customer_po":supplied, "delivered_quantity":1}]

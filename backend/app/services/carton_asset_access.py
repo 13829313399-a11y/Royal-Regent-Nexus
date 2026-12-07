@@ -79,6 +79,9 @@ def ensure(db,user,asset,*,write=False,confirm=False,library=False,supplier=None
         from app.services.carton_asset_visibility import factories
         if asset.asset_purpose!='MATERIAL' or view_factory not in factories(db,asset):
             raise HTTPException(404,'资料不属于当前厂区')
+    if (write or confirm) and asset.owner_department is None and enabled():
+        from app.services.carton_asset_context import legacy_write_access
+        legacy_write_access(user, asset)
     if not managed(asset): return
     if supplier is None and view_factory in (None,asset.factory_id):supplier=external_actor(db,user,asset)
     action='confirm' if confirm else 'manage' if write else 'read'

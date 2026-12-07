@@ -81,6 +81,38 @@ async function chooseWorkbook(wrapper: ReturnType<typeof mount>, file = new File
 }
 
 describe('CustomerOrderSchedule', () => {
+  it.each(['huaxing', 'huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huadeng'])(
+    'queries saved orders directly on the %s business schedule',
+    async factoryId => {
+      api.customers.mockResolvedValue({ factory_id: factoryId, items: [{ code: 'example', name: '测试客户' }] })
+      const empty = { items: [], total: 0, page: 1, page_size: 50 }
+      api.get.mockResolvedValue(result({
+        factory_id: factoryId, customer_code: 'example', customer_name: '测试客户',
+        summary: { order_count: 0, ordered_quantity: '0', shipped_quantity: '0', remaining_quantity: '0' },
+        sections: { unshipped: empty, shipped: empty, cancelled: empty },
+      }))
+      const wrapper = mount(CustomerOrderSchedule, { props: { factoryId, factoryName: '测试厂区' } })
+      await flushPromises()
+      expect(wrapper.find('[aria-label="客户订单中心船务排期"]').exists()).toBe(false)
+      expect(wrapper.findAll('button').some(button => button.text() === '导入客户订单')).toBe(false)
+      await wrapper.get('select').setValue('example')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(api.get).toHaveBeenCalledWith(factoryId, expect.objectContaining({ customerCode: 'example' }))
+      expect(wrapper.get('[aria-label="订单汇总"]').text()).toContain('测试客户')
+    },
+  )
+
+  it('preserves the existing standalone schedule controls', async () => {
+    api.customers.mockResolvedValue({ factory_id: 'huakang-a', items: [] })
+    const wrapper = mount(CustomerOrderSchedule, { props: { factoryId: 'huakang-a', factoryName: '华康 A', localOnly: true } })
+    await flushPromises()
+    expect(wrapper.find('[aria-label="客户订单中心船务排期"]').exists()).toBe(true)
+    const importButton = wrapper.findAll('button').find(button => button.text() === '导入客户订单')
+    await importButton!.trigger('click')
+    expect(wrapper.emitted('import')).toHaveLength(1)
+  })
+
   it('requires a customer, shows persisted section totals, mapped fields and cancellation rules', async () => {
     const wrapper = mountSchedule()
     await flushPromises()

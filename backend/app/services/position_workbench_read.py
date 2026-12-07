@@ -48,20 +48,43 @@ def provisional_registration_users(db, user_ids=None):
     return set(db.scalars(query))
 
 
-def ensure_item_scope(db, actor, row, *, permissions=("system:user_manage", "system:access_manage")):
-    ensure_reader(db, actor)
+class PositionScopeInputs:
+    """Canonical identity facts for position links in one read."""
+    def __init__(self, db, actor, user_ids, now):
+        from app.services.auth_read_inputs import AuthReadInputs
+        from app.services.identity_policy import readable_scopes
+
+        self.readable = readable_scopes(db, actor)
+        self.sources = additional_source_scopes(db, user_ids)
+        self.identities = {}
+        self.inputs = []
+        users = sorted(user_ids)
+        for start in range(0, len(users), 100):
+            group = users[start:start + 100]
+            inputs = AuthReadInputs(db, group)
+            self.inputs.append(inputs)
+            for uid in group:
+                self.identities[uid] = resolve_identity_at(db, uid, now, read_inputs=inputs)
+
+
+def ensure_item_scope(db, actor, row, *, read=None, permissions=("system:user_manage", "system:access_manage")):
+    ensure_reader(db, actor, readable=read.readable if read else None)
     # Historical registrations expose current identity as well as their original
     # declaration, so they require the same complete person scope as reviews.
     provisional = not isinstance(row, PositionReview) and row.status == "pending" and row.user_id in provisional_registration_users(db)
+    identity = read.identities[row.user_id] if read else None
+    sources = read.sources.get(row.user_id, set()) if read else None
     if not provisional:
-        ensure_reader(db, actor, row.user_id)
-    identity = resolve_identity_at(db, row.user_id)
+        ensure_reader(db, actor, row.user_id, readable=read.readable if read else None,
+                      identity=identity, source_scopes=sources)
+    if identity is None:
+        identity = resolve_identity_at(db, row.user_id)
     scopes = [(a["factory_id"] or a["org_unit_id"], a["department_code"]) for a in identity["assignments"]
               if a["state"] in {"current", "scheduled"} and a["employment_epoch"] == identity["employment_epoch"]]
     current = None if provisional else reviews.official(db, row.user_id, identity)
     if current:
         scopes.append((current["org_unit_id"], current["department_code"]))
-    scopes += list(additional_source_scopes(db, [row.user_id]).get(row.user_id, set()))
+    scopes += list(additional_source_scopes(db, [row.user_id]).get(row.user_id, set()) if sources is None else sources)
     declared = declaration(row)
     scopes.append((declared["org_unit_id"], declared["department_code"]))
     if any(not all(can(actor, code, org or "*", dept or "*") for code in permissions)

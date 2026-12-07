@@ -115,22 +115,20 @@ def test_threshold_cannot_bypass_via_confirm_and_supports_handoff(stockdb, actua
     assert posted["review_assessment"]["supervisor_authorized"]
 
 
-def test_supervisor_creator_requires_another_supervisor_for_large_difference(stockdb):
+@pytest.mark.parametrize("action_name,submit_first", [("CONFIRM", False), ("CONFIRM", True), ("APPROVE", True)])
+def test_supervisor_can_post_own_large_difference_with_audit(stockdb, action_name, submit_first):
     supervisor_creator = actor(CREATOR.id, True)
     doc = create(stockdb)
-    with pytest.raises(HTTPException, match="另一位"):
-        action(stockdb, doc, "CONFIRM", actual="0", user=supervisor_creator, posting_confirmed=True)
-    stockdb.rollback()
-    assert stocktake_detail(stockdb, "huaxing", doc["id"])["status"] == "DRAFT"
-
-    submitted = action(stockdb, doc, "SUBMIT", actual="0", user=supervisor_creator)
-    for name in ("CONFIRM", "APPROVE"):
-        with pytest.raises(HTTPException, match="另一位"):
-            action(stockdb, submitted, name, user=supervisor_creator, posting_confirmed=True)
-        stockdb.rollback()
-    result = action(stockdb, submitted, "CONFIRM", user=REVIEWER, posting_confirmed=True)
-    assert result["review_assessment"]["same_actor_confirmation"] is False
-    assert result["reviewed_by"] == REVIEWER.id
+    if submit_first:
+        doc = action(stockdb, doc, "SUBMIT", actual="0", user=supervisor_creator)
+    result = action(stockdb, doc, action_name, actual="0", user=supervisor_creator, posting_confirmed=True)
+    assert result["status"] == "POSTED" and result["pending_review_count"] == 1
+    assert result["created_by"] == result["submitted_by"] == result["reviewed_by"] == supervisor_creator.id
+    event = next(row for row in result["events"] if row["action"] == f"STOCKTAKE_{action_name}")
+    assert event["actor"] == supervisor_creator.display_name
+    assessment = event["detail"]["review_assessment"]
+    assert assessment["requires_supervisor"] and assessment["supervisor_authorized"] and assessment["same_actor_confirmation"]
+    assert result["lines"][0]["movement_id"] and result["lines"][0]["reason"]
 
 
 def test_posted_stocktake_can_only_be_corrected_through_a_new_stocktake(stockdb):

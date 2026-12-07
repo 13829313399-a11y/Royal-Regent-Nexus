@@ -31,6 +31,23 @@ beforeEach(() => { vi.restoreAllMocks(); vi.spyOn(window, 'confirm').mockReturnV
 afterEach(() => { wrapper?.unmount() })
 
 describe('engineering BOM editor', () => {
+  it('reads and expands only the engineering version linked from cutting', async () => {
+    const bom=fixture()
+    const read=vi.spyOn(api,'history').mockResolvedValue({items:[{...bom,version:4,reason:'后续版'},{...bom,version:2,reason:'裁床执行依据'}]})
+    const router=await start()
+    await router.push('/modules/engineering/bom?factory=huakang-c&source_bom=bom-1&source_version=2')
+    await flushPromises()
+    expect(read).toHaveBeenCalledWith('bom-1')
+    expect(wrapper.text()).toContain('裁床关联的工程 BOM 原版')
+    expect(wrapper.get('details[open]').text()).toContain('裁床执行依据')
+    expect(wrapper.text()).not.toContain('后续版')
+    await button('刷新资料').trigger('click'); await flushPromises()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('details[open]').text()).toContain('裁床执行依据')
+    await router.push('/modules/engineering/bom?factory=huakang-c')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('裁床执行依据')
+  })
   it('loads conversion evidence and sends exact decimal text through material save', async () => {
     const m: Material = { id: 'glue', code: '03-01-00001', name: '合成胶水', status: 'ACTIVE', version: 2,
       data: { unit: '千克', engineering: { group: '03-01', department: '工程', attribute: '外购', approval: 'APPROVED',

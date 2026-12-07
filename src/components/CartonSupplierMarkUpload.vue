@@ -5,6 +5,8 @@ import { cartonMarkApi, type CartonMarkBindingTarget, type CartonMarkAssociation
 import { createRandomUuid } from '@/lib/randomUuid'
 import { getApiErrorMessage } from '@/lib/http'
 import { useAuthStore } from '@/stores/auth'
+import { checkUploadReceipt, validateUploadFile } from '@/features/carton-procurement/quickUploadQueue'
+import { responseStatus } from '@/features/carton-procurement/quickAssets'
 import { factoryContexts } from '@/data/enterpriseMock'
 
 const props = defineProps<{ factoryIds: string[] }>()
@@ -21,22 +23,25 @@ const files = ref<File[]>([]), outcomes = ref<SupplierMarkUploadResult[]>([])
 const input = ref<HTMLInputElement | null>(null)
 const busy = ref(false), loading = ref(false), error = ref('')
 let generation = 0, controller = new AbortController()
-const attempts = new Map<string, string>()
+const attempts = new Map<File, { request_id: string; targets: CartonMarkAssociationTarget[] }>()
+const resultsByFile = new Map<File, SupplierMarkUploadResult>()
+const activeFile = ref('')
+const unknownFile = ref<File | null>(null)
 function factoryName(id: string) { return factoryContexts.find(row => row.id === id)?.shortName ?? id }
 function chooseFiles(selected: File[]) {
-  if (!canUpload.value || !factory.value || busy.value) return
+  if (!canUpload.value || !factory.value || busy.value || unknownFile.value) return
   error.value = ''; outcomes.value = []
-  if (selected.length > 50 || selected.some(file => file.size > 20 * 1024 * 1024) || selected.reduce((sum, file) => sum + file.size, 0) > 100 * 1024 * 1024) {
+  if (selected.length > 50 || selected.reduce((sum, file) => sum + file.size, 0) > 100 * 1024 * 1024) {
     error.value = '每批最多 50 个文件、合计 100 MB，单个文件最多 20 MB。'; return
   }
   files.value = selected
-  attempts.clear()
+  attempts.clear(); resultsByFile.clear()
   if (input.value) input.value.value = ''
 }
 async function loadOrders() {
   const token = ++generation
   controller.abort(); controller = new AbortController()
-  busy.value = false; orders.value = []; orderId.value = ''; lineId.value = ''; search.value = ''; files.value = []; outcomes.value = []; error.value = ''; attempts.clear()
+  busy.value = false; orders.value = []; orderId.value = ''; lineId.value = ''; search.value = ''; files.value = []; outcomes.value = []; error.value = ''; attempts.clear(); resultsByFile.clear(); unknownFile.value = null; activeFile.value = ''
   loading.value = false
   if (!factory.value || !props.factoryIds.includes(factory.value) || !canUpload.value) return
   loading.value = true
@@ -54,25 +59,59 @@ async function refreshTargets() {
   catch (cause) { if (token === generation) error.value = getApiErrorMessage(cause) }
   finally { if (token === generation) loading.value = false }
 }
-async function upload() {
+async function upload(only?: File) {
   if (!canUpload.value || !factory.value || !props.factoryIds.includes(factory.value) || busy.value || loading.value || !files.value.length) return
   const selected = selectedOrder.value
   if (orderId.value && !selected || lineId.value && !selected?.lines.some(line => line.id === lineId.value)) { error.value = '订单或纸品已变更，请重新选择。'; return }
-  const targets: CartonMarkAssociationTarget[] = selected ? [{ order_kind: selected.order_kind, order_id: selected.order_id, expected_revision: selected.revision, issue_id: selected.issue_id || '', line_id: lineId.value }] : []
-  const token = generation, submitted = [...files.value]
-  const signature = JSON.stringify([factory.value, submitted.map(file => [file.name, file.size, file.lastModified]), targets])
-  if (!attempts.has(signature)) attempts.set(signature, createRandomUuid())
+  const targets: CartonMarkAssociationTarget[] = selected ? [{ order_kind: selected.order_kind, order_id: selected.order_id,
+    expected_revision: selected.revision, issue_id: selected.issue_id || '', line_id: lineId.value }] : []
+  const token = generation, scope = factory.value
+  const submitted = only ? [only] : [...files.value]
+  const queued = unknownFile.value
+  if (queued && submitted.includes(queued)) {
+    submitted.splice(submitted.indexOf(queued), 1)
+    submitted.unshift(queued)
+  } else if (queued) return
   busy.value = true; error.value = ''
+  let saved = false
   try {
-    const result = await cartonSupplierPortalApi.uploadMarkAssets(factory.value, submitted, undefined, controller.signal, true, { request_id: attempts.get(signature)!, targets })
-    if (token !== generation) return
-    outcomes.value = result
-    files.value = submitted.filter((_, index) => !result[index] || result[index]!.status === 'failed')
-    attempts.delete(signature)
-    if (result.some(row => row.status !== 'failed')) emit('uploaded')
-  } catch (cause) {
-    if (token === generation) error.value = `结果尚未确认：${getApiErrorMessage(cause)}。请先刷新资料库核实结果；保持本批文件和订单不变重试，会沿原请求核实，不重复创建。`
-  } finally { if (token === generation) busy.value = false }
+    for (const file of submitted) {
+      const attempt = attempts.get(file) ?? { request_id: createRandomUuid(), targets }
+      attempts.set(file, attempt)
+      activeFile.value = file.name
+      let outcome: SupplierMarkUploadResult | undefined
+      const validation = validateUploadFile(file)
+      try {
+        if (validation) outcome = { file_name: file.name, status: 'failed', message: validation, asset: null }
+        else [outcome] = await cartonSupplierPortalApi.uploadMarkAssets(scope, [file], undefined, controller.signal, true, attempt)
+      } catch (cause) {
+        if (token !== generation) return
+        const status = responseStatus(cause)
+        if (status === undefined || status >= 500 || unknownFile.value === file) {
+          const result = await checkUploadReceipt(() => cartonSupplierPortalApi.markUploadResult(scope, attempt.request_id, controller.signal))
+          if (token !== generation) return
+          outcome = result?.[0]
+        } else outcome = { file_name: file.name, status: 'failed', message: getApiErrorMessage(cause), asset: null }
+      }
+      if (token !== generation) return
+      if (!outcome) {
+        unknownFile.value = file
+        error.value = `${file.name} 结果尚未确认。请重试这件，后面的文件已暂停。`
+        break
+      }
+      if (unknownFile.value === file) unknownFile.value = null
+      attempts.delete(file)
+      resultsByFile.set(file, outcome)
+      outcomes.value = [...resultsByFile.values()]
+      if (outcome.status !== 'failed') {
+        files.value = files.value.filter(candidate => candidate !== file)
+        saved = true
+      }
+    }
+    if (saved) emit('uploaded')
+  } finally {
+    if (token === generation) { busy.value = false; activeFile.value = '' }
+  }
 }
 watch([() => props.factoryIds.join('\0'), () => auth.currentUser?.id, () => auth.authorizationVersion], () => {
   void loadOrders()
@@ -104,11 +143,16 @@ onBeforeUnmount(() => { generation++; controller.abort() })
     <p v-if="orderId" class="mt-2 text-xs text-amber-700">本批文件由本次经办人直接关联所选订单；不改变采购数量、价格或接单状态，也不代表审核通过。</p>
     <p v-if="loading" role="status" class="mt-3 text-sm text-slate-500">正在读取可关联的正单、样板与杂单…</p>
     <div class="mt-4 rounded-lg border-2 border-dashed border-teal-200 bg-teal-50/50 p-4" @dragover.prevent @drop.prevent="chooseFiles(Array.from($event.dataTransfer?.files ?? []))">
-      <input ref="input" type="file" multiple accept=".xls,.xlsx,.xlsm,.pdf,.jpg,.jpeg,.png,.webp" class="sr-only" aria-label="供应商批量选择箱唛原文件" :disabled="busy || !factory" @change="chooseFiles(Array.from(($event.target as HTMLInputElement).files ?? []))">
-      <div class="flex flex-wrap items-center gap-3"><button type="button" :disabled="busy || !factory" class="rounded-lg border bg-white px-4 py-2 font-semibold disabled:opacity-50" @click="input?.click()">选择 Excel / PDF / 图片</button><span class="text-xs text-slate-500">支持多选或拖入 · 单个 20 MB · 每批 50 个 / 100 MB</span><button type="button" :disabled="busy || loading || !factory || !files.length" class="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50" @click="upload">{{ busy ? '正在上传…' : `上传共享资料${files.length ? `（${files.length}）` : ''}` }}</button></div>
+      <input ref="input" type="file" multiple accept=".xls,.xlsx,.xlsm,.pdf,.jpg,.jpeg,.png,.webp" class="sr-only" aria-label="供应商批量选择箱唛原文件" :disabled="busy || !factory || !!unknownFile" @change="chooseFiles(Array.from(($event.target as HTMLInputElement).files ?? []))">
+      <div class="flex flex-wrap items-center gap-3"><button type="button" :disabled="busy || !factory || !!unknownFile" class="rounded-lg border bg-white px-4 py-2 font-semibold disabled:opacity-50" @click="input?.click()">选择 Excel / PDF / 图片</button><span class="text-xs text-slate-500">支持多选或拖入 · 单个 20 MB · 每批 50 个 / 100 MB</span><button type="button" :disabled="busy || loading || !factory || !files.length" class="rounded-lg bg-teal-700 px-4 py-2 font-semibold text-white disabled:opacity-50" @click="upload()">{{ busy ? '正在上传…' : `上传共享资料${files.length ? `（${files.length}）` : ''}` }}</button></div>
       <p v-if="files.length" class="mt-3 break-all text-xs">{{ files.map(file => file.name).join('、') }}</p>
       <p v-if="!factory" class="mt-3 text-xs text-amber-700">上传厂区沿用页面顶部选择，不在这里重复选择。</p>
       <p v-else-if="!loading && !orders.length && !error" class="mt-3 text-xs text-amber-700">当前厂区暂无可选订单，仍可先保存共享资料，之后再关联。</p>
+    </div>
+    <p v-if="activeFile" role="status" class="mt-2 text-xs">正在保存 {{ activeFile }} · 已完成 {{ outcomes.filter(row => row.status !== 'failed').length }} 件</p>
+    <div v-if="!busy && (unknownFile || (files.length && outcomes.length))" class="mt-3 space-y-1 text-xs">
+      <button v-for="file in files.filter(item => !unknownFile || item === unknownFile)" :key="file.name + file.lastModified"
+        type="button" class="block text-teal-800 underline" @click="upload(file)">重试 {{ file.name }}</button>
     </div>
     <p v-if="error" role="alert" class="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-800">{{ error }}</p>
     <ul v-if="outcomes.length" role="status" class="mt-3 space-y-2 rounded-lg bg-slate-50 p-3 text-sm"><li v-for="(result, index) in outcomes" :key="index" class="break-all" :class="result.status === 'failed' ? 'text-red-700' : 'text-teal-800'">

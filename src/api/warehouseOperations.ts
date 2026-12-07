@@ -1,10 +1,13 @@
 import { http } from '@/lib/http'
 import type { PurchasePriceReference } from './fabricProcurement'
+import type { ReceiptMetadataEvent } from './fabricReceiving'
 
 export type WarehouseDomain = 'fabric' | 'semi'
-export type WarehouseOperationKind = 'RECEIPT' | 'REQUEST' | 'ISSUE' | 'RETURN' | 'TRANSFER' | 'QUALITY' | 'CORRECTION' | 'SEMI_RELEASE' | 'TASK' | 'PROCESS_SEND' | 'PROCESS_RETURN' | 'PACK_SEND' | 'PACK_RECEIVE' | 'LOCATION_BIND' | 'REQUEST_CLOSE' | 'CUTTING_RECEIPT' | 'CUTTING_RECEIPT_VOID' | 'CUTTING_REQUEST_REUSE' | 'OPENING' | 'STOCKTAKE'
+export type SupplierReturnPolicy = 'SUPPLIER_FREE' | 'NO_REPLACEMENT'
+export type WarehouseOperationKind = 'RECEIPT' | 'REQUEST' | 'ISSUE' | 'SUPPLIER_REPLACEMENT' | 'SUPPLIER_RETURN' | 'SUB_REWORK' | 'RETURN' | 'TRANSFER' | 'QUALITY' | 'CORRECTION' | 'SEMI_RELEASE' | 'TASK' | 'PROCESS_SEND' | 'PROCESS_RETURN' | 'PACK_SEND' | 'PACK_RECEIVE' | 'LOCATION_BIND' | 'REQUEST_CLOSE' | 'CUTTING_RECEIPT' | 'CUTTING_RECEIPT_VOID' | 'CUTTING_REQUEST_REUSE' | 'OPENING' | 'STOCKTAKE'
 export type WarehouseQuality = 'PENDING_INSPECTION' | 'QUALIFIED' | 'REJECTED' | 'HOLD'
 export interface WarehouseDocumentInput {
+  supplier_return_policy?: SupplierReturnPolicy
   issue_group?: FabricIssueGroup
   factory_id: 'huakang-c'; request_id: string; expected_revision: number; kind: WarehouseOperationKind; business_date: string
   source_system: string; source_no: string; source_line: string; source_version: string
@@ -21,6 +24,14 @@ export interface WarehouseDocumentInput {
 export interface WarehouseLocation { category?: string; id: string; warehouse: string; code: string; label: string; status: string; revision: number }
 export interface WarehouseBulkIssue { factory_id: 'huakang-c'; request_id: string; expected_revision: number; business_date: string; counterparty: string; reason: string; items: { batch_id: string; quantity: string; counterparty: string }[] }
 export interface WarehouseBatch {
+  metadata_editable?: boolean
+  metadata_customer_only?: boolean
+  metadata_history?: ReceiptMetadataEvent[]
+  receipt_note?: string
+  rework_quantity?: string
+  supplier_returned_quantity?: string
+  actor_name?: string
+  procurement_receipt?: { source_facts?: { order_no?: string } }
   release_id?: string
   style_no?: string; customer_name?: string; material_detail?: string
   location_id?: string; location_verified?: boolean; location_status?: string; location_label?: string; warehouse_name?: string
@@ -30,14 +41,27 @@ export interface WarehouseBatch {
   source_no: string; source_document: string; received_on: string; counterparty: string; production_no: string
 }
 export interface WarehouseDocument {
-  id: string; kind: WarehouseOperationKind; sequence: number; business_date: string; data: WarehouseDocumentInput
+  no_replacement_quantity?: string
+  id: string; kind: WarehouseOperationKind; sequence: number; business_date: string
+  data: WarehouseDocumentInput & {
+    handover_document_id?: string; manual_receipt_id?: string; subcontract_order_id?: string; previous_location?: string
+    subcontract_stage?: string; processor_id?: string; subcontract_output_id?: string; subcontract_receipt_id?: string
+    procurement_receipt?: WarehouseBatch['procurement_receipt']
+    receipt_note?: string; receipt_reference?: string
+  }
   actor_name: string; occurred_at: string; reversed?: boolean; batch_snapshot?: WarehouseBatch
+  supplier_returned_quantity?: string; replaced_quantity?: string
+  supplier_return_batches?: { id: string; location: string; quantity: string }[]
   read_only?: boolean; receipt_record_id?: string
   closed?: boolean; close_reason?: string; cutting_received_quantity?: string
   issued_quantity?: string; returned_quantity?: string; received_quantity?: string; consumed_quantity?: string
   cutting_return_limit?: CuttingReturnLimit
 }
 export interface CuttingReturnLimit { day: string; quantity: string; reason: string }
+export interface PendingRequestSummary {
+  total: number
+  items: { id: string; item_name: string; order_no: string; task_name: string; remaining: string; unit: string }[]
+}
 export interface SemiProgressItem {
   item_code: string; item_name: string; process_state: string; unit: string
 }
@@ -59,12 +83,16 @@ export type FabricMonthlyView = 'monthly' | 'reconciliation' | 'recipients'
 export type FabricMonthlySource = 'MANUAL' | 'HANDOVER' | 'CUTTING'
 export interface FabricMonthlyQuery { month: string; direction: '' | 'IN' | 'OUT'; channel?: '' | 'MANUAL' | 'SCAN'; source?: '' | FabricMonthlySource; party_key: string; search?: string; unit?: string; date_order?: 'ASC' | 'DESC' }
 export interface FabricMonthlyQuantities {
-  received: string; receipt_reversed: string; net_received: string; issued: string; issue_reversed: string
+  subcontract_reworked?: string; subcontract_raw_returned?: string
+  received: string; supplier_returned?: string; receipt_reversed: string; net_received: string; issued: string; issue_reversed: string
   returned: string; net_issued: string; net_outbound: string; stock_change: string
   manual_received: string; scan_received: string; manual_outbound: string; scan_outbound: string
 }
 export interface FabricMonthlyDetail {
-  id: string; date: string; direction: 'IN' | 'OUT'; kind: 'RECEIPT' | 'ISSUE' | 'RETURN'; correction: boolean
+  lot?: string; roll_no?: string; receipt_note?: string; receipt_reference?: string
+  supplier_return_policy?: SupplierReturnPolicy
+  id: string; date: string; direction: 'IN' | 'OUT'; kind: 'RECEIPT' | 'ISSUE' | 'SUPPLIER_REPLACEMENT' | 'SUPPLIER_RETURN' | 'RETURN' | 'SUB_REWORK'; correction: boolean
+  kind_label?: string; subcontract_stage?: string; subcontract_order_id?: string
   original_id: string; channel: 'MANUAL' | 'SCAN'; channel_label: string; origin: string; source_no: string; source_line: string
   document_id: string; party_key: string; party_name: string; recorded_party: string; supplier_id: string; identity_basis: string
   item_code: string; item_name: string; unit: string; quantity: string; actor_name: string
@@ -77,11 +105,12 @@ export interface FabricMonthlyReport extends FabricMonthlyQuery {
   parties: { key: string; name: string; direction: 'IN' | 'OUT' }[]
   summary: (FabricMonthlyQuantities & { direction: 'IN' | 'OUT'; party_key: string; party_name: string; item_code: string; item_name: string; unit: string; document_count: number })[]
   totals: (FabricMonthlyQuantities & { unit: string })[]; details: FabricMonthlyDetail[]
-  version: string; cutting_interface: 'PENDING'; basis: string; live: boolean; closed: boolean; amounts_calculated: boolean
+  version: string; cutting_interface: 'PENDING'; cutting_actuals_included?: boolean; basis: string; live: boolean; closed: boolean; amounts_calculated: boolean
 }
 export interface FabricOrderSummaryQuery { date_from: string; date_to: string; search: string; supplier: string }
 export interface FabricOrderQuantities { opening: string; inbound: string; outbound: string; adjustment: string; balance: string }
 export interface FabricOrderIdentity {
+  subcontract_order_id?: string; subcontract_source_no?: string; processor_name?: string
   key: string; source_line_id: string; order_no: string; production_no: string; style_no: string; supplier: string
   item_code: string; item_name: string; unit: string; linked: boolean
 }
@@ -100,13 +129,18 @@ export interface FabricIssueGroupSave extends FabricIssueGroup { factory_id: 'hu
 export interface FabricIssuePlanLine { original_id: string; batch_id: string; quantity: string }
 export interface FabricIssuePlan {
   group: FabricIssueGroup; revision: number; token: string; items: FabricIssuePlanLine[]; candidates: WarehouseBatch[]
-  demands: { request: WarehouseDocument; remaining: string; recommended: string; shortage: string }[]
+  demands: { request: WarehouseDocument; remaining: string; available_on_date?: string; recommended: string; shortage: string }[]
 }
 export interface FabricGroupIssue {
   factory_id: 'huakang-c'; group_id: string; request_id: string; expected_revision: number; token: string
   business_date: string; confirmed: boolean; reason: string; items: FabricIssuePlanLine[]
 }
 export const warehouseOperationsApi = {
+  async pendingRequests() {
+    return (await http.get<PendingRequestSummary>('/warehouse-operations/fabric/pending-requests', {
+      params: { factory_id: 'huakang-c' },
+    })).data
+  },
   async recoverIssueGroup(input: { kind: 'group'; body: FabricIssueGroupSave } | { kind: 'issue'; body: FabricGroupIssue }): Promise<{ state: 'committed' | 'abandoned' }> { return (await http.post('/warehouse-operations/fabric/issue-groups/recover', input)).data },
   async saveIssueGroup(input: FabricIssueGroupSave): Promise<FabricIssueGroup> { return (await http.post('/warehouse-operations/fabric/issue-groups', input)).data },
   async previewIssueGroup(group_id: string, business_date: string): Promise<FabricIssuePlan> { return (await http.post('/warehouse-operations/fabric/issue-groups/preview', { factory_id: 'huakang-c', group_id, business_date })).data },

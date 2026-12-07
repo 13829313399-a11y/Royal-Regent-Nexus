@@ -28,7 +28,7 @@ def context(db, user, factory, number):
     from app.api.carton_procurement import _ensure_permission
     from app.services import carton_order_split as legacy
     _ensure_permission(db, user, "carton_procurement:read", factory)
-    order = core.get_order_by_no(db, factory, number)
+    order = core.get_regular_order_by_no(db, factory, number)
     ensure_customer_operation(db, user, factory, order.customer_code)
     result = legacy.context(db, factory, number)
     old = [p for p in history.records(db, factory) if p.get("workflow") != "ORDER" and p["order_id"] == order.id]
@@ -101,7 +101,7 @@ def create(db, number, payload, user):
     from app.api.carton_procurement import _ensure_permission, _ensure_order_adjustment_permission
     user = locked_actor(db, user, payload.factory_id)
     _ensure_permission(db, user, "carton_procurement:order_write", payload.factory_id)
-    order = core.get_order_by_no(db, payload.factory_id, number)
+    order = core.get_regular_order_by_no(db, payload.factory_id, number)
     if portal.latest_issue(db, order):
         _ensure_order_adjustment_permission(db, user, payload.factory_id)
     ensure_customer_operation(db, user, payload.factory_id, order.customer_code)

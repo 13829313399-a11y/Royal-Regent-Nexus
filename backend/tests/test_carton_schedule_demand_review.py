@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_carton_item_schedule import workbook, source_row, _prepare_schedule_customer, MatchingDb, order
+from test_carton_item_schedule import workbook, source_row, _prepare_schedule_customer, match_with_orders, order
 from test_carton_procurement_api import _order_payload, _submit_order
 from test_molding_sample_api import make_client, login_as
 from app.services.carton_schedule_tracking import identity, so_identity, demand_snapshot, mark_changes, annotate_changes, mark_for_row
@@ -20,7 +20,7 @@ def test_effective_po_is_shared_by_identity_duplicate_detection_and_linked_match
     assert identity(rows[0]) != identity(rows[1])
     assert so_identity(rows[0]) == so_identity(rows[1])  # The historical collision.
     poisoned = {identity(rows[1]): ['o1']}
-    _match_rows(MatchingDb([order(id='o1', customer_po='0001')]), 'huaxing', 'WEEKLY_SCHEDULE', [rows[1]], poisoned)
+    match_with_orders([rows[1]], order(id='o1', customer_po='0001'), linked_orders=poisoned)
     assert rows[1]['match_status'] == 'MISSING_ORDER' and not rows[1].get('order_id')
     assert identity({**rows[0], 'source_reference': 'SO1'}) == identity({**rows[1], 'source_reference': 'SO1'})
     blank = [{**rows[0], 'customer_po': ''}, {**rows[0], 'customer_po': ''}]
@@ -29,13 +29,13 @@ def test_effective_po_is_shared_by_identity_duplicate_detection_and_linked_match
 
 
 @pytest.mark.parametrize('field,value,label', [('quantity', 720, '数量'), ('carton_rule', '12', '装箱'),
-    ('inspection_window', '2026-09-01', '验货日期'), ('customer_due_date', '2026-09-01', '客户交期')])
+    ('inspection_window', '2026-09-01', None), ('inspection_window', 'TBD', None), ('customer_due_date', '2026-09-01', '客户交期')])
 def test_acknowledged_demand_detects_every_material_change(field, value, label):
     baseline = {'quantity': 360, 'carton_rule': '6', 'inspection_window': '2026-09-10', 'customer_due_date': '2026-09-17'}
     mark = {'marked': True, 'demand_snapshot': demand_snapshot(baseline)}
-    assert mark_changes({**baseline, field: value}, mark) == [label]
+    assert mark_changes({**baseline, field: value}, mark) == ([label] if label else [])
     assert not mark_changes({**baseline, 'quantity': 360.0, 'carton_rule': ' 6.0 '}, mark)
-    assert mark_changes(baseline, {'marked': True}) == ['原下单依据待核实']
+    assert mark_changes(baseline, {'marked': True}) == []
 
 
 def test_old_fallback_po_evidence_is_projected_only_when_its_source_is_provable():
@@ -58,7 +58,7 @@ def test_legacy_matching_normalizes_source_and_order_po_consistently():
     for source_po, order_po in [('ＰＯ－００１', 'PO-001'), ('PO-001', 'ＰＯ－００１')]:
         row = dict(template='weekly', contract_no='53135', item_no='0040220-1', customer_po=source_po,
                    quantity=60, unit='只', packaging_type='外箱', specification='10*20*30', paper_quality='A=A')
-        _match_rows(MatchingDb([order(customer_po=order_po)]), 'huaxing', 'WEEKLY_SCHEDULE', [row])
+        match_with_orders([row], order(customer_po=order_po))
         assert row.get('order_id') == 'o1' and row['match_status'] != 'MISSING_ORDER'
 
 
@@ -116,7 +116,7 @@ def dashboard(client):
     return response.json()
 
 
-def test_manual_acknowledgement_requires_reviewed_reason_and_never_mutates_orders_or_stock(monkeypatch):
+def test_manual_acknowledgement_records_optional_reason_and_never_mutates_orders_or_stock(monkeypatch):
     with make_client(monkeypatch) as client:
         _prepare_schedule_customer(client); login_as(client, 'admin')
         values = source_row(contract='REVIEW-001')
@@ -143,7 +143,12 @@ def test_manual_acknowledgement_requires_reviewed_reason_and_never_mutates_order
         duplicate = upload(client, 'changed.xlsx', [changed], changed_content)
         assert duplicate['id'] == current['id'] and duplicate['duplicate']
         assert dashboard(client)['total'] == 1
-        assert client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(current)).status_code == 422
+        confirmed_without_note = client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(current))
+        assert confirmed_without_note.status_code == 200, confirmed_without_note.text
+        assert dashboard(client)['total'] == 0
+        changed[7] = 732
+        current = upload(client, 'second-quantity-change.xlsx', [changed])
+        assert dashboard(client)['weekly_attention_count'] == 1
         assert client.post('/api/carton-procurement/schedule-order-marks', json=mark_payload(baseline, reason='供应商已确认')).status_code == 409
         bulk = {'factory_id': 'huaxing', 'batch_id': current['id'], 'marked': True,
                 'rows': [{'source_sheet': '子弹枪ITEM表', 'source_row': 4}], 'reason': '供应商确认追加并提前交付'}
@@ -156,9 +161,10 @@ def test_manual_acknowledgement_requires_reviewed_reason_and_never_mutates_order
         assert client.get('/api/carton-procurement/inventory/balances', params={'factory_id': 'huaxing'}).json() == []
         with SessionLocal() as db:
             events = db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.event_type == 'SCHEDULE_ORDER_MARK_CHANGED').order_by(CartonAuditEvent.sequence)).all()
-            assert len(events) == 2
+            assert len(events) == 3
+            assert not json.loads(events[1].detail_json).get('reason')
             detail = json.loads(events[-1].detail_json)
-            assert detail['reason'] == bulk['reason'] and detail['demand_snapshot']['quantity'] == '720'
+            assert detail['reason'] == bulk['reason'] and detail['demand_snapshot']['quantity'] == '732'
 
 
 def test_po_fallback_keeps_purchases_separate_and_stale_demand_cannot_create_or_mark(monkeypatch):

@@ -11,6 +11,7 @@ from test_cutting_settlement import fees, price as fee_price, save as fee_save, 
 from test_cutting_payments import paid_setup, save as payment_save, decision as payment_decision, reviewer
 from app.models.cutting_material_usage import CuttingMaterialEvent
 from app.models.warehouse_operations import WarehouseOperation
+from app.services.cutting_workspace import material_order_requests, order_balances, stock_inventory
 
 
 def get(p, path, **params):
@@ -37,6 +38,32 @@ def test_planning_counts_current_publication_not_new_draft(planned):
         ledger = p.get(BASE+'/orders', params={'factory_id':'huakang-c','plan_status':state}).json()
         assert summary['stats']['total'] == ledger['total']
         assert summary['stats']['total'] == summary['stats']['scheduled']+summary['stats']['unscheduled']
+
+
+def test_order_ledger_drills_into_the_same_effective_plan_totals(planned):
+    p, _ = planned
+    ref = resource(p)
+
+    def ledger(bucket, **filters):
+        response = p.get(BASE+'/orders', params={'factory_id':'huakang-c', 'schedule_bucket':bucket, **filters})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def assert_buckets():
+        stats = get(p, 'planning')['stats']
+        for bucket, metric in (('all', 'total'), ('scheduled', 'scheduled'), ('unscheduled', 'unscheduled'), ('partial', 'partial')):
+            result = ledger(bucket)
+            assert result['total'] == len(result['data']) == stats[metric]
+        return stats
+
+    assert save(p, [task(ref, days=[dict(day='2026-10-15', sets=30)])]).status_code == 200
+    assert assert_buckets()['unscheduled'] == 1
+    assert publish(p).status_code == 200
+    assert assert_buckets()['partial'] == 1
+    assert save(p, [task(ref, days=[])], reason='调整已发布排期').status_code == 200
+    assert assert_buckets()['partial'] == 1
+    assert ledger('partial', page=2)['data'] == []
+    assert ledger('partial', q='no-such-order')['total'] == 0
 
 
 def test_grouped_status_filters_match_ledger_and_metrics(flow):
@@ -83,9 +110,93 @@ def test_inventory_preserves_signed_balance_and_has_no_costs(custody):
     grouped=get(p,'inventory',view='orders')
     assert grouped['total']==1 and grouped['data'][0]['issue_count']==1
     assert grouped['units']==value['units']
+    stock=get(p,'inventory',view='stock',q='fab-01',day='2026-10-10')
+    assert stock['total']==1
+    material=stock['data'][0]
+    assert (material['code'],material['unit'],material['internal_quantity'],material['outsourced_quantity'],material['total_quantity'])==('FAB-01','米','1.5','0','1.5')
+    detail=get(p,'inventory',view='orders',day=stock['day'],material=material['key'])
+    assert detail['material']['code']=='FAB-01' and detail['total']==1
+    assert detail['data'][0]['remaining_quantity']==material['total_quantity']
+    assert detail['data'][0]['requests'][0]['issues'][0]['id']==p.issue_id
+    orders=get(p,'inventory',view='order-balances',day=stock['day'],material=material['key'])
+    assert (orders['total'],orders['page_size'],orders['total_quantity'])==(1,20,'1.5')
+    order=orders['data'][0]
+    assert (order['line_id'],order['received_quantity'],order['remaining_quantity'],order['remaining_percent'])==('line-1','4','1.5','37.5')
+    params=dict(view='orders',day=stock['day'],material=material['key'])
+    assert get(p,'inventory',**params,line_id=order['line_id'])==detail
+    assert get(p,'inventory',**params,line_id='missing-order')['total']==0
+    assert get(p,'inventory',view='orders',day=stock['day'],material='0'*64)['total']==0
+    assert get(p,'inventory',view='stock',q='missing-material')['total']==0
     with Session(p.engine) as db:
         assert before==(db.scalar(select(func.count()).select_from(WarehouseOperation)),
                         db.scalar(select(func.count()).select_from(CuttingMaterialEvent)))
+
+
+def test_stock_projects_both_locations_separately_before_pagination():
+    from decimal import Decimal
+
+    identities = []
+    entries, issue_index, docs = {}, {}, {}
+    for line, execution, unit, spec, signed, issued in [
+            ('one', 'internal', '米', 'A', '6', '9'), ('two', 'outsourced', '米', 'A', '8', '9'),
+            ('three', 'internal', '公斤', 'A', '2', '2'), ('four', 'outsourced', '米', 'B', '4', '4')]:
+        order = 'one' if line == 'two' else line
+        if line != 'two':
+            identities.append(dict(line_id=order, order_no='PO-'+order, item_no='PRODUCT', customer='客户'))
+        request_id, issue_id = 'request-'+line, 'issue-'+line
+        frozen = dict(line_id=order, execution=execution, resource_name='合成外发' if execution == 'outsourced' else '裁床',
+                      warehouse_material=dict(id='same-material', revision=1, spec=spec, color='蓝'))
+        entries[request_id] = dict(kind='REQUEST', id=request_id, business_date='2026-10-10',
+                                   data=dict(cutting_request=frozen, item_code='FAB-01', item_name='蓝布', unit=unit))
+        issue = dict(kind='ISSUE', id=issue_id, business_date='2026-10-10', data=dict(original_id=request_id, quantity=issued))
+        entries[issue_id] = issue
+        issue_index.setdefault(order, []).append(issue)
+        entries['sign-'+line] = dict(kind='CUTTING_RECEIPT', id='sign-'+line, business_date='2026-10-10', sequence=1,
+                                    data=dict(original_id=issue_id, quantity=signed))
+    entries['return-one'] = dict(kind='RETURN', id='return-one', business_date='2026-10-10', sequence=2,
+                                 data=dict(original_id='issue-one', quantity='0.6'))
+    docs['used-two'] = dict(posted=dict(data=dict(entry=dict(issue_id='issue-two', day='2026-10-10',
+                                                            consumed_quantity='1.25', loss_quantity='0.25'))))
+    snapshot = dict(projection=(entries, [], docs, {}, {}), issues=issue_index)
+    result = stock_inventory(identities, snapshot, '2026-10-10', '蓝布', 1)
+    assert result['total'] == 3
+    rows = {(row['unit'], row['spec']): row for row in result['data']}
+    meter = rows['米', 'A']
+    assert [Decimal(meter[key]) for key in ('internal_quantity', 'outsourced_quantity', 'total_quantity')] == [Decimal('5.4'), Decimal('6.5'), Decimal('11.9')]
+    assert rows['公斤', 'A']['total_quantity'] == '2'
+    assert rows['米', 'B']['outsourced_quantity'] == '4'
+    assert len({row['key'] for row in result['data']}) == 3
+    assert stock_inventory(identities, snapshot, '2026-10-10', 'fab-01', 2)['data'] == []
+    assert stock_inventory(identities, snapshot, '2026-10-09', '', 1)['total'] == 0
+    entries['return-four'] = dict(kind='RETURN', id='return-four', business_date='2026-10-10', sequence=3,
+                                  data=dict(original_id='issue-four', quantity='4'))
+    positive = stock_inventory(identities, snapshot, '2026-10-10', 'fab-01', 1, positive_only=True)
+    assert positive['total'] == 2
+    assert {(row['unit'], row['spec']) for row in positive['data']} == {('米', 'A'), ('公斤', 'A')}
+    del entries['return-four']
+
+    for index in range(21):
+        line = f'pending-{index:02}'
+        identities.append(dict(line_id=line, order_no='PO-'+line, item_no='PRODUCT', customer='客户'))
+        identifier = 'request-'+line
+        data = entries['request-one']['data']
+        entries[identifier] = dict(entries['request-one'], id=identifier,
+                                   data=dict(data, cutting_request=dict(data['cutting_request'], line_id=line)))
+    day = '2026-10-10'
+    requests, material = material_order_requests(identities, snapshot, day, meter['key'], '', '', None)
+    first = order_balances(identities, snapshot, requests, material, day, 1)
+    after = order_balances(identities, snapshot, requests, material, day, 2)
+    assert first['total'] == after['total'] == 22
+    assert len(first['data']) == 20 and len(after['data']) == 2
+    assert first['total_quantity'] == after['total_quantity'] == meter['total_quantity']
+    order = first['data'][0]
+    assert order['line_id'] == 'one' and len(order['locations']) == 2
+    assert tuple(Decimal(order[key]) for key in ('remaining_quantity', 'received_quantity', 'remaining_percent')) == (
+        Decimal('11.9'), Decimal('14'), Decimal('85'))
+    assert after['data'][0]['remaining_percent'] is None
+    filtered, material = material_order_requests(identities, snapshot, day, meter['key'], '合成外发', 'outsourced', None)
+    external = order_balances(identities, snapshot, filtered, material, day, 1)
+    assert external['total'] == 1 and Decimal(external['total_quantity']) == Decimal('6.5')
 
 
 def test_activity_factory_cost_permissions_and_linked_warehouse(custody):
@@ -197,18 +308,44 @@ def test_board_zero_report_draft_external_claim_and_outstanding(production):
     assert initial['stats']['reported']==0
     ok(send(p,'save',sets=0))
     assert get(p,'tasks',day=day)['stats']['reported']==0
+    draft_row=next(r for r in get(p,'tasks',day=day)['data'] if r['task_id']=='task-1')
+    assert draft_row['daily_document_id']
     # A separate effective zero is still a report, and an external claim is not completion.
     ok(send(p,sets=0))
     ok(send(p,task_id='external',sets=10))
     result=get(p,'tasks',day=day)
     assert result['stats']['reported']==2 and result['stats']['unreported']==0
+    for row in result['data']:
+        assert row['daily_document_id']
+        focused=p.get(BASE+'/orders/line-1/reports',params={'factory_id':'huakang-c','as_of':day,'history_page':1,'history_document_id':row['daily_document_id']})
+        assert focused.status_code==200
+        assert any(d['document_id']==row['daily_document_id'] for d in focused.json()['documents'])
+        assert next(d for d in focused.json()['documents'] if d['document_id']==row['daily_document_id'])['posted'] is not None
     assert result['stats']['completed']==0
     ok(send(p,task_id='external',kind='return',sets=8))
     abnormal=get(p,'tasks',day=day,scope='abnormal')
     external=next(r for r in abnormal['data'] if r['task_id']=='external')
     assert '外发收回待验收' in external['reasons']
+    acceptance = get(p, 'tasks', day=day, scope='acceptance')
+    assert acceptance['stats']['waiting_acceptance'] == acceptance['total'] == 1
+    assert acceptance['data'][0]['task_id'] == external['task_id']
     assert len({(r['line_id'],r['task_id']) for r in abnormal['data']})==abnormal['total']
     assert get(p,'tasks',day=day,page=2)['stats']==get(p,'tasks',day=day)['stats']
+
+
+def test_task_card_focuses_original_daily_after_first_history_page(production):
+    p=production
+    ok(send(p,document_id='internal-long-history',sets=0))
+    for _ in range(21):
+        ok(send(p,document_id='internal-long-history',sets=0))
+    ok(send(p,document_id='external-daily-after-history',task_id='external',sets=1))
+    external=next(row for row in get(p,'tasks',day='2026-10-15')['data'] if row['task_id']=='external')
+    assert external['daily_document_id']=='external-daily-after-history'
+    focused=p.get(BASE+'/orders/line-1/reports',params={'factory_id':'huakang-c','as_of':'2026-10-15','history_page':1,'history_document_id':external['daily_document_id']})
+    assert focused.status_code==200,focused.text
+    value=focused.json()
+    assert value['history_pagination']['page']>1
+    assert any(row['document_id']==external['daily_document_id'] and row['posted'] for row in value['documents'])
 
 
 def test_activity_sorts_real_instants_across_timezones(client):

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { isAxiosError } from 'axios'
 import { Camera, ImagePlus, Search, X } from '@lucide/vue'
 import { DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogRoot, DialogTitle } from 'reka-ui'
 import { getApiErrorMessage } from '@/lib/http'
@@ -19,6 +20,7 @@ const emit = defineEmits<{ apply: [draft: IssuePhotoDraft]; open: [boolean] }>()
 const empty = (): IssuePhotoRow => ({ contract_no: '', reference_kind: 'po', item_no: '', requested_quantity: '', evidence: '', top: 0, bottom: 0 })
 const open = ref(false)
 const busy = ref(false)
+const pendingPhoto = ref<File>()
 const failure = ref('')
 const missingHeader = ref(false)
 const documentNo = ref('')
@@ -78,6 +80,7 @@ function reset() {
   request?.abort()
   request = undefined
   busy.value = false
+  pendingPhoto.value = undefined
   failure.value = ''
   missingHeader.value = false
   rows.value = []
@@ -90,6 +93,7 @@ function reset() {
   previewImage = undefined
 }
 onBeforeUnmount(reset)
+watch(() => props.factory, () => { if (open.value) setOpen(false) }, { flush: 'sync' })
 
 function startManual() {
   reset()
@@ -98,21 +102,27 @@ function startManual() {
   setOpen(true)
 }
 
-async function choose(event: Event) {
+function choose(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (!file || busy.value || props.disabled) return
   reset()
+  pendingPhoto.value = file
+  preview.value = URL.createObjectURL(file)
   setOpen(true)
+}
+
+async function recognizePhoto(allowServerVision: boolean) {
+  if (!pendingPhoto.value || busy.value || props.disabled) return
+  const factory = props.factory
+  pendingPhoto.value = undefined
   const controller = new AbortController()
   request = controller
   busy.value = true
   try {
-    const url = URL.createObjectURL(file)
-    preview.value = url
     const image = new Image()
-    image.src = url
+    image.src = preview.value
     previewImage = image.decode().then(() => image)
     const decoded = await previewImage
     const longest = Math.max(decoded.naturalWidth, decoded.naturalHeight)
@@ -127,7 +137,8 @@ async function choose(event: Event) {
     context.drawImage(decoded, 0, 0, canvas.width, canvas.height)
     const jpeg = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', .94))
     if (!jpeg) throw new Error('浏览器无法转换这张照片。')
-    const result = await readIssuePhoto(props.factory, new File([jpeg], 'issue-note.jpg', { type: 'image/jpeg' }), controller.signal)
+    if (request !== controller) return
+    const result = await readIssuePhoto(factory, new File([jpeg], 'issue-note.jpg', { type: 'image/jpeg' }), controller.signal, allowServerVision)
     if (request !== controller) return
     rotation.value = result.rotation
     documentNo.value = result.document_no
@@ -136,7 +147,10 @@ async function choose(event: Event) {
     if (!result.rows.length) failure.value = '没有读到明细。可对照原图，输入合同或货号中清楚的一段。'
   } catch (error) {
     if (request !== controller) return
-    failure.value = getApiErrorMessage(error) || '无法读取照片，请重拍或手动查找。'
+    const timedOut = isAxiosError(error) && ['ECONNABORTED', 'ETIMEDOUT'].includes(error.code ?? '')
+    failure.value = timedOut
+      ? '识别照片用时太长，可以在下方输入合同或货号，也可重拍。'
+      : getApiErrorMessage(error) || '无法读取照片，请重拍或手动输入合同或货号。'
     rows.value = [empty()]
   } finally {
     if (request === controller) busy.value = false
@@ -198,14 +212,14 @@ function apply() {
     <div class="flex gap-2">
       <label class="relative flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-teal-800 px-3 font-semibold text-white has-[:focus-visible]:ring-2 has-[:disabled]:opacity-60">
         <Camera class="size-5" aria-hidden="true" />拍领料单
-        <input type="file" class="absolute inset-0 size-full cursor-pointer opacity-0" accept="image/*" capture="environment" aria-label="拍领料单" :disabled="disabled" @change="choose">
+        <input type="file" class="absolute inset-0 size-full cursor-pointer opacity-0" accept="image/*" capture="environment" aria-label="拍领料单" :disabled="disabled || busy" @change="choose">
       </label>
       <label class="relative flex min-h-12 items-center gap-1.5 rounded-xl border bg-white px-3 font-semibold text-teal-800 has-[:focus-visible]:ring-2 has-[:disabled]:opacity-60">
         <ImagePlus class="size-4" aria-hidden="true" />选照片
-        <input type="file" class="absolute inset-0 size-full cursor-pointer opacity-0" accept="image/*" aria-label="选择领料单照片" :disabled="disabled" @change="choose">
+        <input type="file" class="absolute inset-0 size-full cursor-pointer opacity-0" accept="image/*" aria-label="选择领料单照片" :disabled="disabled || busy" @change="choose">
       </label>
     </div>
-    <button type="button" :disabled="disabled" class="mt-2 flex min-h-11 items-center gap-2 rounded-xl border bg-white px-3 font-semibold text-teal-800 disabled:opacity-60" @click="startManual">
+    <button type="button" :disabled="disabled || busy" class="mt-2 flex min-h-11 items-center gap-2 rounded-xl border bg-white px-3 font-semibold text-teal-800 disabled:opacity-60" @click="startManual">
       <Search class="size-4" aria-hidden="true" />按编号找订单
     </button>
     <DialogRoot :open="open" @update:open="setOpen">
@@ -216,18 +230,23 @@ function apply() {
           <DialogClose aria-label="关闭领料单核对" class="grid size-11 shrink-0 place-items-center rounded-lg border"><X class="size-5" aria-hidden="true" /></DialogClose>
         </div>
         <div class="carton-phone-receipt-body flex-1 space-y-3 p-4">
-          <p v-if="busy" role="status" class="rounded-xl bg-teal-50 p-4 text-sm text-teal-900">正在读取领料单…</p>
+          <p v-if="busy" role="status" class="rounded-xl bg-teal-50 p-4 text-sm text-teal-900">正在识别领料单…</p>
           <p v-if="failure" role="alert" class="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">{{ failure }}</p>
           <p v-else-if="missingHeader" role="status" class="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">表头未读全，已用读到的编号找候选。请对照原图核对合同和货号。</p>
-          <details v-if="preview" class="rounded-xl border p-3">
+          <details v-if="preview" :open="!!pendingPhoto" class="rounded-xl border p-3">
             <summary class="min-h-9 cursor-pointer font-semibold text-teal-800">查看原照片</summary>
             <img :src="preview" alt="领料单原照片" class="w-full rounded-lg">
           </details>
+          <div v-if="pendingPhoto" class="space-y-2 p-1">
+            <p class="text-sm text-slate-700">确认照片里只有领料单，且没有单价、货款或其他敏感资料。视觉服务可用时，确认识别会把整张照片发送到服务器配置的视觉服务。</p>
+            <button type="button" :disabled="disabled" class="min-h-12 w-full rounded-xl bg-teal-800 px-3 font-bold text-white disabled:opacity-50" @click="recognizePhoto(true)">确认照片并识别</button>
+            <button type="button" :disabled="disabled" class="min-h-11 w-full rounded-lg border font-semibold text-teal-800 disabled:opacity-50" @click="recognizePhoto(false)">只用本机识别</button>
+          </div>
           <div v-if="crop" class="sticky top-0 z-10 rounded-xl border bg-white p-2 shadow">
             <div class="flex items-center justify-between"><strong>原单行</strong><button type="button" class="min-h-10 px-2 text-teal-800" @click="clearCrop">收起</button></div>
             <img :src="crop" alt="领料单对应行" class="w-full">
           </div>
-          <template v-if="!busy">
+          <template v-if="!busy && !pendingPhoto">
             <label class="block font-semibold">来源单据号<input v-model="documentNo" maxlength="64" class="mt-1 block min-h-11 w-full rounded-lg border px-3 text-base" placeholder="核对右上角印刷单号"></label>
             <p v-if="documentConflict" role="alert" class="rounded-lg bg-amber-50 p-2 text-sm text-amber-900">已有单号 {{ existingDocument }} 的发料草稿。若是另一张单，请先回到库存清空已选，再识别新单。</p>
             <section v-for="(row, index) in rows" :key="index" class="min-w-0 space-y-2 rounded-xl border p-3">

@@ -151,22 +151,21 @@ def test_receipt_correction_serializes_duplicate_and_confirmation_races(monkeypa
 
 
 def test_ad_hoc_same_key_accumulates_and_valuation_failure_rolls_back(monkeypatch):
-    from test_carton_procurement_api import _ensure_dickie_customer
+    from test_carton_procurement_api import _seed_legacy_ad_hoc_draft
     with make_client(monkeypatch) as client:
         login_as(client, "warehouse_keeper")
-        _ensure_dickie_customer(client)
         _freeze_carton_time(monkeypatch)
+        order = _create_order(client, submit_supplier=False)
+
         def adhoc(number, price, count=1):
-            response = client.post("/api/carton-procurement/receipts", json={
+            receipt_id = _seed_legacy_ad_hoc_draft(order, {
                 "factory_id": "huaxing", "delivery_note_no": number, "delivery_date": "2026-08-05",
                 "lines": [{"source_type": "AD_HOC", "customer_code": "DICKIE", "contract_no": "SAMPLE",
                            "item_no": "SAMPLE", "packaging_type": "外箱", "paper_quality": "A33", "specification": "1*1*1",
                            "unit": "个", "currency": "CNY", "delivered_quantity": "10", "received_quantity": "10",
                            "unit_price": price} for _ in range(count)]})
-            assert response.status_code == 201, response.text
-            doc = response.json()
-            response = client.post(f"/api/carton-procurement/receipts/{doc['id']}/confirm",
-                                   json={"factory_id": "huaxing", "expected_revision": doc["revision"]})
+            response = client.post(f"/api/carton-procurement/receipts/{receipt_id}/confirm",
+                                   json={"factory_id": "huaxing", "expected_revision": 1})
             assert response.status_code == 200, response.text
             return response.json()
         def outbound(ref, qty, number):

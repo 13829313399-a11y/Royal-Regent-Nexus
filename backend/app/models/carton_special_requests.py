@@ -1,4 +1,4 @@
-"""Lightweight carton requests. Formal purchase orders remain a separate domain."""
+"""Historical carton requests and original supplier delivery notes."""
 from decimal import Decimal
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint, DDL, event
 from sqlalchemy.orm import Mapped, mapped_column
@@ -177,3 +177,28 @@ for _table in TABLES + (UnifiedDelivery.__table__,):
         event.listen(_table, "after_create", DDL(f"CREATE TRIGGER {_table.name}_no_{_action.lower()} BEFORE {_action} ON {_table.name} BEGIN SELECT RAISE(ABORT, 'Carton special evidence is immutable'); END").execute_if(dialect="sqlite"))
     event.listen(_table, "after_create", DDL("CREATE OR REPLACE FUNCTION carton_special_immutable() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'Carton special evidence is immutable'; END; $$ LANGUAGE plpgsql").execute_if(dialect="postgresql"))
     event.listen(_table, "after_create", DDL(f"CREATE TRIGGER {_table.name}_immutable BEFORE UPDATE OR DELETE ON {_table.name} FOR EACH ROW EXECUTE FUNCTION carton_special_immutable()").execute_if(dialect="postgresql"))
+
+
+def archive_guard_statements(dialect):
+    """Freeze historical rows after upgrade, or after bootstrapping an empty store."""
+    tables = [table.name for table in TABLES] + [UnifiedDelivery.__tablename__]
+    if dialect == "postgresql":
+        yield """CREATE OR REPLACE FUNCTION carton_archive_read_only() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'Archived carton documents are read only'; END; $$"""
+    for table in tables:
+        if dialect == "postgresql":
+            yield (f"CREATE TRIGGER carton_archive_guard BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON {table} "
+                   "FOR EACH STATEMENT EXECUTE FUNCTION carton_archive_read_only()")
+        elif dialect == "sqlite":
+            for action in ("INSERT", "UPDATE", "DELETE"):
+                yield (f"CREATE TRIGGER IF NOT EXISTS archive_{table}_{action.lower()} BEFORE {action} ON {table} "
+                       "BEGIN SELECT RAISE(ABORT, 'Archived carton documents are read only'); END")
+
+
+class SpecialContinuation(Base):
+    """Membership fixed at cutover, including the original factory."""
+    __tablename__ = "carton_special_continuations"
+    __table_args__ = (ForeignKeyConstraint(
+        ["request_id", "factory_id"], ["carton_special_requests.id", "carton_special_requests.factory_id"]),)
+    request_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    factory_id: Mapped[str] = mapped_column(String(64))

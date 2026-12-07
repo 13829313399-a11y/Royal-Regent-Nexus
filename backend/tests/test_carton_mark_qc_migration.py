@@ -56,11 +56,15 @@ def test_startup_requires_qc_tables_immutable_guards_and_customer_layout(tmp_pat
     monkeypatch.setattr(db_module, "engine", engine)
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE TABLE alembic_version(version_num TEXT)")
-        connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('20261010_0154')")
+        connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('20261030_0187')")
         connection.exec_driver_sql("CREATE TABLE carton_mark_templates (id VARCHAR(96) PRIMARY KEY, factory_id VARCHAR(64), UNIQUE(id, factory_id))")
         for name in ("carton_mark_customers", "carton_mark_documents"):
             connection.exec_driver_sql(f"CREATE TABLE {name}(id TEXT PRIMARY KEY)")
-        connection.exec_driver_sql("CREATE TABLE carton_mark_assets(id TEXT PRIMARY KEY, kind TEXT, photo_group_id TEXT, CONSTRAINT ck_carton_mark_asset_kind CHECK(kind IN ('excel','pdf','image')))")
+        connection.exec_driver_sql(
+            "CREATE TABLE carton_mark_assets(id TEXT PRIMARY KEY, kind TEXT, photo_group_id TEXT, "
+            "owner_department TEXT, owner_supplier_id TEXT, asset_purpose TEXT NOT NULL, "
+            "CONSTRAINT ck_carton_mark_asset_kind CHECK(kind IN ('excel','pdf','image','text')))"
+        )
 
     with pytest.raises(RuntimeError, match="20261010_0153.*carton_mark_qc_records"):
         db_module.ensure_carton_mark_library_schema_ready()

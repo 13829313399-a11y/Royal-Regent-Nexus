@@ -12,12 +12,13 @@ import posixpath
 import xml.etree.ElementTree as ET
 
 from fastapi import HTTPException
+from app.services.fabric_receipt_pricing import excel_reference_price
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_ROWS = 50_000
 MAX_SCANNED_ROWS = 100_000
 MAX_SCANNED_CELLS = 2_500_000
-PARSER_VERSION = "material-tracking-v4"
+PARSER_VERSION = "material-tracking-v5"
 NS = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 SHEETS = {"未回物料": "PENDING", "已回料": "RETURNED", "补数未回物料": "PENDING", "补数已回": "RETURNED"}
 HEADERS = {
@@ -25,11 +26,12 @@ HEADERS = {
     "供应商": "supplier", "生产单号": "production_no", "放产单号": "production_no",
     "计划跟踪号": "plan_no", "物料编码": "material_code", "旧物料编码": "old_material_code",
     "物料名称": "material_name", "订单数量": "ordered_quantity", "基本单位": "unit",
-    "单价": "unit_price", "合同号": "contract_no", "交货明细": "delivery_detail",
+    "单价": "unit_price", "参考单价": "unit_price", "合同号": "contract_no", "交货明细": "delivery_detail",
     "入库数量": "reported_received_quantity", "二次复期": "second_reply",
     "送货单号": "delivery_note_no", "送货单日期": "delivery_note_date",
     "入库日期婷": "reported_receipt_date", "备注": "note", "备注2仓库": "warehouse_note",
     "采购明细id": "source_line_id", "采购明细编号": "source_line_id",
+    "客户": "customer_name", "客名": "customer_name", "客户名称": "customer_name", "客户名": "customer_name",
 }
 SUPPLEMENT_HEADERS = {**HEADERS, "放产日期": "release_date", "款号": "style_no", "物料编号": "material_code",
                       "旧编码": "old_material_code", "订货量": "ordered_quantity", "单位": "unit",
@@ -104,6 +106,9 @@ def normalize_row(values, status, epoch_1904=False, *, pending_empty_reference=F
         "delivery_note_no", "note", "warehouse_note", "supplier_reply", "second_reply",
     )}
     facts["status"] = status
+    customer = text(values.get('customer_name'))
+    if customer and not customer.startswith('#'):
+        facts['customer_name'] = customer
     if values.get("source_category") == "SUPPLEMENT":
         facts.update(source_category="SUPPLEMENT", **{key: text(values.get(key)) for key in ("style_no", "workshop_group", "supplement_no")})
         facts["release_date_raw"] = text(values.get("release_date"))
@@ -302,6 +307,7 @@ def parse_workbook(filename, content, scope="PENDING"):
                         sheet_data.remove(element)
                         row_no = int(element.get("r", "0"))
                         cells, raw, formulas, formula_metadata, number_formats, format_errors = {}, {}, {}, {}, {}, []
+                        numeric_price = False
                         for cell in element:
                             address = cell.get("r", "")
                             column = re.sub(r"\d", "", address)
@@ -311,6 +317,8 @@ def parse_workbook(filename, content, scope="PENDING"):
                                 value = strings[int(value)]
                             elif cell.get("t") == "inlineStr":
                                 value = "".join(t.text or "" for t in cell.findall(".//s:t", NS))
+                            elif cell.get("t", "n") == "n" and header and header.get(column) == "unit_price":
+                                numeric_price = True
                             elif cell.get("t", "n") == "n" and value and header and header.get(column) in IDENTIFIER_FIELDS:
                                 numeric_format = styles[int(cell.get("s", "0"))]
                                 number_formats[address] = {"stored": value, "format": numeric_format}
@@ -350,6 +358,11 @@ def parse_workbook(filename, content, scope="PENDING"):
                             pending_empty_reference=pending_empty_reference(values, header, formulas, row_no, status, formula_metadata, shared_formulas))
                         errors.extend(format_errors)
                         raw = {"values": cells, "formulas": formulas, "formula_metadata": formula_metadata, "number_formats": number_formats, "headers": header}
+                        if numeric_price:
+                            price = facts["unit_price"]
+                            facts["unit_price"] = excel_reference_price(price)
+                            if price != facts["unit_price"]:
+                                raw["legacy_unit_price"] = price
                         if len(dump(raw)) > 100_000:
                             errors.append("原表行内容过大，请核对")
                         rows.append({"sheet": name, "row_number": row_no, "row_key": f"{name}:{row_no}", "identity_key": key,

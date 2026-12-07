@@ -7,18 +7,19 @@ import CartonSupplierOrderRow, { type SupplierRowPresentation } from '@/componen
 import CartonPaperProcessNote from '@/components/CartonPaperProcessNote.vue'
 import CartonSupplierAcceptanceFields from '@/components/CartonSupplierAcceptanceFields.vue'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
+import { Button } from '@/components/ui/button'
 import CartonFilterBar from '@/components/CartonFilterBar.vue'
 import type { DeliveryRegistrationMode } from '@/api/cartonSupplierPortal'
 import CartonSpecialRequests from '@/components/CartonSpecialRequests.vue'
 import CartonSupplierChangeTasks from '@/components/CartonSupplierChangeTasks.vue'
-import { cartonSupplierChangesApi, type SupplierChangeAction, type SupplierChangeTask } from '@/api/cartonSupplierChanges'
+import type { SupplierChangeAction, SupplierChangeTask } from '@/api/cartonSupplierChanges'
 import CartonReplenishmentOrders from '@/components/CartonReplenishmentOrders.vue'
 import CartonUnifiedDeliveryNotes from '@/components/CartonUnifiedDeliveryNotes.vue'
 import CartonPriceReviews from '@/components/CartonPriceReviews.vue'
 import { cartonUnifiedDeliveriesApi, toPortalShipment, type UnifiedDelivery } from '@/api/cartonUnifiedDeliveries'
 import { cartonSpecialRequestsApi, type SpecialRequest } from '@/api/cartonSpecialRequests'
 import CartonImportDifference from '@/components/CartonImportDifference.vue'
-import { supplierWorkCounts, regularAwaitingShipment, specialAwaitingShipment, specialSupplierOrigin, specialSupplierActive, specialSupplierAccepted, specialSupplierNeedsAcceptance, specialSupplierCanPromise, specialSupplierPromise, specialSupplierStage, specialSupplierStatusLabel } from '@/features/carton-procurement/supplierWork'
+import { supplierWorkCounts, regularAwaitingShipment, specialSupplierOrigin, specialSupplierActive, specialSupplierAccepted, specialSupplierPromise, specialSupplierStage, specialSupplierStatusLabel } from '@/features/carton-procurement/supplierWork'
 import { deliveryNoteHtml } from '@/features/carton-procurement/deliveryNotePrint'
 import CartonActionNotice from '@/components/CartonActionNotice.vue'
 import CartonFeedbackCenter from '@/components/CartonFeedbackCenter.vue'
@@ -26,7 +27,8 @@ import CartonSettlementOverview from '@/components/CartonSettlementOverview.vue'
 import CartonSupplierReturns from '@/components/CartonSupplierReturns.vue'
 import CartonPayables from '@/components/CartonPayables.vue'
 import CartonPriceCorrectionDialog from '@/components/CartonPriceCorrectionDialog.vue'
-import CartonMarkAssetLibrary from '@/components/CartonMarkAssetLibrary.vue'
+import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
+import { mainDocument } from '@/api/cartonQuickAssets'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
 import { createSupplierReadQueue, supplierReadQueueKey } from '@/features/carton-procurement/supplierReadQueue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
@@ -36,9 +38,9 @@ import type { CartonSupplierGuideDestination } from '@/features/carton-procureme
 import AccountMenu from '@/components/layout/AccountMenu.vue'
 import { cartonSupplierPortalApi as api, type PortalOrder, type PortalPaper, type PortalShipment, type SupplierDocument, type SupplierActivity, type SupplierMarkAsset, type DeliveryImportPreview, type DeliveryImportGroup, type DeliveryImportRow, type DeliveryRowSelection } from '@/api/cartonSupplierPortal'
 import { factoryContexts } from '@/data/enterpriseMock'
+import { cartonDimensionParts } from '@/lib/cartonDimensions'
 import { formatBusinessDate, formatBusinessDateTime, parseBusinessTimestamp } from '@/lib/dateTime'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
-import { createRandomUuid } from '@/lib/randomUuid'
 import { useAuthStore } from '@/stores/auth'
 
 import CartonMaterialCorrectionDialog from '@/components/CartonMaterialCorrectionDialog.vue'
@@ -49,8 +51,8 @@ import { emptyShipmentFilters, filterShipments } from '@/features/carton-procure
 type SupplierOrder = PortalOrder & { factory_id: string }
 type SupplierShipment = PortalShipment & { factory_id: string }
 type SupplierWorkspace = { supplier_name: string; orders: SupplierOrder[]; shipments: SupplierShipment[] }
-type SupplierSelection = { kind: 'REGULAR'; order: SupplierOrder } | { kind: 'SPECIAL'; order: SpecialRequest }
-const selectionKey = (kind: SupplierSelection['kind'], order: { factory_id: string; id: string }) => JSON.stringify([kind, order.factory_id, order.id])
+type SupplierSelection = { kind: 'REGULAR'; order: SupplierOrder }
+const selectionKey = (kind: 'REGULAR' | 'SPECIAL', order: { factory_id: string; id: string }) => JSON.stringify([kind, order.factory_id, order.id])
 const auth = useAuthStore()
 const router = useRouter()
 const route = useRoute()
@@ -83,11 +85,8 @@ async function loadSpecialRequests(background = false) {
   const failedFactories = new Set(results.flatMap((result, index) => result.status === 'rejected' ? [scopes[index]!] : []))
   specialReadFailures.value = failedFactories
   specialRequests.value = [...results.flatMap(result => result.status === 'fulfilled' ? result.value.items : []), ...specialRequests.value.filter(row => failedFactories.has(row.factory_id))]
-  syncSpecialDrafts()
-  const validKeys = new Set(specialRequests.value.filter(row => failedFactories.has(row.factory_id) || canSelectSpecial(row)).map(row => selectionKey('SPECIAL', row)))
-  selectedOrderIds.value = selectedOrderIds.value.filter(key => !key.startsWith('["SPECIAL",') || validKeys.has(key) || retainedPromiseSelections.value.has(key))
   const failures = results.flatMap((result, index) => result.status === 'rejected' ? [`${factoryDisplayName(scopes[index]!)}：${getApiErrorMessage(result.reason)}`] : [])
-  specialError.value = failures.length ? `样板与杂单读取失败：${failures.join('；')}` : ''
+  specialError.value = failures.length ? `历史样板与杂单读取失败：${failures.join('；')}` : ''
 }
 function closeSpecial() { detailPinned.value = false; specialSelection.value = null; void router.replace({ query: { ...route.query, special_request: undefined } }) }
 function openSpecial(id: string, factoryId: string, create = false) {
@@ -211,7 +210,7 @@ function orderMarkPresentation(order: SupplierOrder): SupplierRowPresentation['m
   if (count?.current) return { label: `资料${count.current}份`, tone: 'available' }
   return { label: count?.history ? `历史 ${count.history} 份` : '暂无资料' }
 }
-const workCounts = computed(() => supplierWorkCounts(orders.value.filter(inFactoryFilter), scopedUnifiedShipments.value, specialRequests.value.filter(inFactoryFilter)))
+const workCounts = computed(() => supplierWorkCounts(orders.value.filter(inFactoryFilter), scopedUnifiedShipments.value.filter(row => row.group.can_operate !== false)))
 function openPendingShipments() {
   clearFilters(true)
   statusFilter.value = 'WAITING_SHIPMENT'
@@ -243,6 +242,10 @@ function changePendingLabel(category: 'ORDERS' | 'REPLENISHMENT') {
   return discovering.value || state.loading ? '读取中…' : membershipReadError.value || state.error ? '暂不可用' : `${category === 'ORDERS' ? state.counts.REGULAR + state.counts.SPECIAL + (state.counts.PRINT || 0) : state.counts.REPLENISHMENT} 项待确认`
 }
 const purchaseSelection = ref<{ factoryId: string; orderNo: string } | null>(null)
+function openDetailPurchase() {
+  const order = detailOrder.value
+  if (order) purchaseSelection.value = { factoryId: order.factory_id, orderNo: order.order_no }
+}
 const acceptedPurchase = ref<{ receipt: string; factory: string; documentNo: string } | null>(null)
 const activeTab = ref<'orders' | 'shipments' | 'documents' | 'activity' | 'settlements'>('orders')
 const settlementView = ref(route.query.settlement_view === 'returns' ? 'RETURNS' : route.query.settlement_view === 'payables' ? 'PAYABLES' : 'MONTHLY')
@@ -250,7 +253,7 @@ const priceCorrectionOpen = ref(false), priceCorrectionLineId = ref(''), priceCo
 function openPriceCorrection(factory = '', line = '') {
   priceCorrectionFactory.value = factory; priceCorrectionLineId.value = line; priceCorrectionOpen.value = true
 }
-watch(() => route.query.price_correction, value => { if (typeof value === 'string' && value) openPriceCorrection(typeof route.query.factory === 'string' ? route.query.factory : '', value === 'workspace' ? '' : value) }, { immediate: true })
+watch(() => route.query.receipt_line_id || route.query.price_correction, value => { if (typeof value === 'string' && value) openPriceCorrection(typeof route.query.factory === 'string' ? route.query.factory : '', value === 'workspace' ? '' : value) }, { immediate: true })
 watch(() => route.query.settlement_view, value => { settlementView.value = value === 'returns' ? 'RETURNS' : value === 'payables' ? 'PAYABLES' : 'MONTHLY'; if (value === 'returns' || value === 'payables') activeTab.value = 'settlements' }, { immediate: true })
 function selectSettlementView(value: 'RETURNS' | 'PAYABLES' | 'MONTHLY') {
   monthlyReturnSource.value = null
@@ -338,7 +341,12 @@ const bulkAcceptOpen = ref(false)
 const bulkPromiseOpen = ref(false)
 const bulkPromiseUniform = ref('')
 type RegularPromiseLines = Parameters<typeof api.acceptBatch>[1]
-type PromiseAttempt = { kind: 'REGULAR'; lines: RegularPromiseLines } | { kind: 'SPECIAL'; body: SpecialAcceptBody }
+const wholePromiseDates = reactive<Record<string, string>>({})
+const wholeIssueVersion = ref('')
+function currentWholeVersion(order: SupplierOrder) {
+  return JSON.stringify([order.factory_id, order.issue_id, wholePapers(order).map(line => [line.id, line.commitment_revision])])
+}
+type PromiseAttempt = { kind: 'REGULAR'; lines: RegularPromiseLines }
 type PromiseOrderDraft = {
   key: string; factoryId: string; orderNo: string; label: string; plannedDate: string; version: string
   dates: { id: string; label: string; original: string; value: string }[]
@@ -377,16 +385,10 @@ const selectedOrderIds = ref<string[]>([])
 const detailOrderId = ref('')
 const detailPinned = ref(false)
 const acceptOrderId = ref('')
-const acceptSpecialKey = ref('')
-const specialDates = reactive<Record<string, { version: string; revision: number; acceptanceId: string; date: string; dirty: boolean }>>({})
-type SpecialAcceptBody = { factory_id: string; source_kind: 'SPECIAL'; source_id: string; expected_revision: number; action: 'ACCEPT'; promised_date: string; request_id: string; expected_acceptance_id?: string }
-const specialRetries = reactive(new Map<string, SpecialAcceptBody>())
-const unresolvedSpecialRequests = reactive(new Map<string, SpecialAcceptBody>())
 const completedAcceptances = new Set<string>()
 let bulkVersions = new Map<string, string>()
 const bulkAcceptedIssues = new Map<string, Set<string>>()
 const changeTasks = ref<InstanceType<typeof CartonSupplierChangeTasks> | null>(null)
-let specialAcceptTrigger: HTMLElement | null = null
 const importOpen = ref(false)
 const importFile = ref<File | null>(null)
 const importPreview = ref<DeliveryImportPreview | null>(null)
@@ -397,15 +399,15 @@ const importFreeConfirmations = ref<Record<string, boolean>>({})
 const reviewedImportChoices = ref<DeliveryRowSelection[]>([])
 const importChoicesDirty = ref(false)
 const importRowKey = (row: DeliveryImportRow) => `${row.source_sheet}:${row.source_row}`
+const importNeedsOrderReview = (row: DeliveryImportRow) => row.source_kind !== 'SPECIAL' && (row.order_kind === 'SAMPLE' || row.order_kind === 'MISC')
 function importChoiceSelections(): DeliveryRowSelection[] {
   return (importPreview.value?.groups ?? []).flatMap(group => group.manual_delivery_id ? [] : group.rows.flatMap(row => {
     const candidate = row.candidates?.find(item => `${item.order_line_id}|${item.issue_id}` === importChoices.value[importRowKey(row)] || item.order_line_id === importChoices.value[importRowKey(row)])
-      ?? (row.source_kind === 'SPECIAL' && row.order_line_id ? row : undefined)
-    if (!candidate || !candidate.order_revision) return []
+      ?? (importNeedsOrderReview(row) && row.order_line_id ? row : undefined)
+    if (!candidate || candidate.source_kind === 'SPECIAL' || !candidate.order_revision) return []
     return [{ source_sheet: row.source_sheet, source_row: row.source_row, order_line_id: candidate.order_line_id,
       issue_id: candidate.issue_id, order_revision: candidate.order_revision,
-      ...(candidate.source_kind === 'SPECIAL' ? { source_kind: 'SPECIAL' as const,
-        special_request_id: candidate.special_request_id, free_confirmed: Boolean(importFreeConfirmations.value[importRowKey(row)]) } : {}) }]
+      ...(importNeedsOrderReview(row) ? { free_confirmed: Boolean(importFreeConfirmations.value[importRowKey(row)]) } : {}) }]
   }))
 }
 async function recheckImportChoices() {
@@ -433,10 +435,11 @@ watch(importContext, () => {
   workspaceController.abort(); workspaceController = new AbortController(); workspaceStates.value = {}; lastReadStarted = 0
   auxiliaryController.abort(); auxiliaryController = new AbortController(); auxiliaryGeneration++; auxiliaryLoading = false
   collaborationCategory.value = 'ORDERS'; collaborationExpanded.value = false; materialHistory.value = false; workspaceReadError.value = ''; membershipReadError.value = ''; specialMembershipReadError.value = ''
-  acceptSpecialKey.value = ''; specialRetries.clear(); unresolvedSpecialRequests.clear(); completedAcceptances.clear(); bulkVersions.clear(); bulkAcceptedIssues.clear()
+  wholeIssueVersion.value = ''
+  for (const id of Object.keys(wholePromiseDates)) delete wholePromiseDates[id]
+  completedAcceptances.clear(); bulkVersions.clear(); bulkAcceptedIssues.clear()
   orderImportOffers.value = []; orderImportOfferError.value = ''
   acceptedPurchase.value = null
-  for (const key of Object.keys(specialDates)) delete specialDates[key]
   changePendingState.value = { loading: true, error: '', counts: { REGULAR: 0, SPECIAL: 0, REPLENISHMENT: 0, PRINT: 0 } }
   priceCorrectionOpen.value = false; priceCorrectionLineId.value = ''; priceCorrectionFactory.value = ''
   selectedPriceFactory.value = ''
@@ -511,9 +514,9 @@ const filteredOrders = computed(() => orders.value.filter(order => {
 }))
 const visibleOrders = computed(() => (selectedOnly.value
   ? orders.value.filter(order => selectedOrderIds.value.includes(selectionKey('REGULAR', order)))
-  : filteredOrders.value).filter(() => selectedOnly.value || ['ALL', 'PURCHASE'].includes(orderKind.value)).slice().sort(compareOrders))
+  : filteredOrders.value).filter(row => selectedOnly.value || orderKind.value === 'ALL' || orderKind.value === (wholePromise(row) ? row.order_kind : 'PURCHASE')).slice().sort(compareOrders))
 const hiddenSelectedCount = computed(() => selectedOrderIds.value.filter(key => ![
-  ...filteredOrders.value.filter(() => ['ALL', 'PURCHASE'].includes(orderKind.value)).map(row => selectionKey('REGULAR', row)),
+  ...filteredOrders.value.filter(row => orderKind.value === 'ALL' || orderKind.value === (wholePromise(row) ? row.order_kind : 'PURCHASE')).map(row => selectionKey('REGULAR', row)),
   ...filteredSpecialOrders.value.map(row => selectionKey('SPECIAL', row)),
 ].includes(key)).length)
 const specialStage = specialSupplierStage
@@ -522,7 +525,7 @@ function specialDate(row: SpecialRequest) { return orderDateField.value === 'ORD
 const filteredSpecialOrders = computed(() => specialRequests.value.filter(row => (orderKind.value === 'ALL' || orderKind.value === row.kind)
   && (!factoryFilter.value || row.factory_id === factoryFilter.value)
   && (!customerFilter.value || row.customer_name === customerFilter.value)
-  && (statusFilter.value === 'WAITING_SHIPMENT' ? specialAwaitingShipment(row) :
+  && (statusFilter.value === 'WAITING_SHIPMENT' ? false :
     statusFilter.value === 'ALL' || (statusFilter.value === 'PARTIALLY_RECEIVED' ? row.status === statusFilter.value : ['SENT', 'QUOTED', 'READY'].includes(statusFilter.value) ? ['SAMPLE', 'WORKSHOP_MISC'].includes(row.kind) && row.status === statusFilter.value : specialStage(row) === statusFilter.value))
   && (!orderDateFrom.value || specialDate(row) >= orderDateFrom.value)
   && (!orderDateTo.value || Boolean(specialDate(row)) && specialDate(row) <= orderDateTo.value)
@@ -539,24 +542,19 @@ const detailSpecial = computed(() => specialRequests.value.find(row => row.id ==
 const detailOrder = computed(() => orders.value.find(order => order.id === detailOrderId.value) ?? null)
 watch([factoryFilter, customerFilter, statusFilter, orderKind, search, orderDateFrom, orderDateTo, orderDateField, selectedOnly], () => { if (!detailPinned.value) closeOrderDetail() })
 const acceptOrder = computed(() => orders.value.find(order => order.id === acceptOrderId.value) ?? null)
-const acceptSpecial = computed(() => specialRequests.value.find(row => selectionKey('SPECIAL', row) === acceptSpecialKey.value) || null)
 const selectedOrders = computed(() => orders.value.filter(order => selectedOrderIds.value.includes(selectionKey('REGULAR', order))))
-const selectedSpecialOrders = computed(() => specialRequests.value.filter(order => selectedOrderIds.value.includes(selectionKey('SPECIAL', order))))
-const selectedSources = computed<SupplierSelection[]>(() => [...selectedOrders.value.map(order => ({ kind: 'REGULAR' as const, order })), ...selectedSpecialOrders.value.map(order => ({ kind: 'SPECIAL' as const, order }))])
+const selectedSources = computed<SupplierSelection[]>(() => selectedOrders.value.map(order => ({ kind: 'REGULAR', order })))
 const canBulkAcceptSelection = computed(() =>
   canApprove.value && selectedSources.value.length > 0 && selectedSources.value.length === selectedOrderIds.value.length
   && selectedSources.value.every(source => {
     if (hasBulkPromiseAttempt(selectionKey(source.kind, source.order))) return false
-    if (source.kind === 'SPECIAL') return specialApprovalAllowed(source.order)
-      && specialSupplierCanPromise(source.order) && specialSupplierNeedsAcceptance(source.order)
     return auth.can('carton_supplier:approve', source.order.factory_id, '*') && open(source.order)
       && !!source.order.issue_id && source.order.lines.some(needsAcceptance)
   }))
 const bulkPromiseSources = computed(() => new Map<string, SupplierSelection>([
   ...orders.value.map(order => [selectionKey('REGULAR', order), { kind: 'REGULAR', order }] as const),
-  ...specialRequests.value.map(order => [selectionKey('SPECIAL', order), { kind: 'SPECIAL', order }] as const),
 ]))
-const selectableVisibleOrders = computed(() => [...visibleOrders.value.filter(canSelectOrder).map(row => selectionKey('REGULAR', row)), ...visibleSpecialOrders.value.filter(canSelectSpecial).map(row => selectionKey('SPECIAL', row))])
+const selectableVisibleOrders = computed(() => visibleOrders.value.filter(canSelectOrder).map(row => selectionKey('REGULAR', row)))
 const allVisibleSelected = computed(() => selectableVisibleOrders.value.length > 0 && selectableVisibleOrders.value.every(key => selectedOrderIds.value.includes(key)))
 const someVisibleSelected = computed(() => selectableVisibleOrders.value.some(key => selectedOrderIds.value.includes(key)))
 function importNoteKey(group: Pick<DeliveryImportGroup, 'factory_id' | 'delivery_note_no'>) {
@@ -657,6 +655,7 @@ const allVisibleDocumentsSelected = computed(() => filteredDocuments.value.lengt
   && filteredDocuments.value.every(row => selectedDocumentKeys.value.includes(documentKey(row))))
 const filteredActivity = computed(() => activity.value)
 function clearActivityFilters() {
+  activityPage.value = 1; activitySort.value = 'DESC'
   activitySearch.value = ''; activityFactory.value = ''; activityEvent.value = ''; activityFrom.value = ''; activityTo.value = ''
 }
 function clearDocumentFilters() {
@@ -711,115 +710,6 @@ function open(order: PortalOrder) {
 }
 function canSelectOrder(order: PortalOrder) {
   return (canApprove.value || canEdit.value) && order.status !== 'COMPLETED' && order.status !== 'CANCELLED'
-}
-function canSelectSpecial(order: SpecialRequest) {
-  return !specialReadFailures.value.has(order.factory_id) && (specialApprovalAllowed(order) || canEdit.value && auth.can('carton_supplier:edit', order.factory_id, '*')) && specialSupplierActive(order)
-}
-function specialApprovalAllowed(order: SpecialRequest) { return !specialReadFailures.value.has(order.factory_id) && canApprove.value && auth.can('carton_supplier:approve', order.factory_id, '*') }
-function specialVersion(row: SpecialRequest) { return JSON.stringify([row.current_version_id, row.revision]) }
-function syncSpecialDrafts() {
-  for (const row of specialRequests.value) {
-    const key = selectionKey('SPECIAL', row), previous = specialDates[key]
-    const acceptanceId = row.supplier_confirmation?.acceptance_id || ''
-    const changed = previous && (previous.version !== row.current_version_id || previous.revision !== row.revision || previous.acceptanceId !== acceptanceId)
-    if (changed) {
-      if (acceptSpecialKey.value === key) {
-        closeSpecialAccept()
-        error.value = specialRetries.has(key) ? '订单版本已变化；上次接单结果仍未确认，已保留原提交，请先核对版本回执。' : '订单版本已变化，已关闭旧接单窗口；请核对当前版本后重新操作。'
-      }
-    }
-    if (!previous || changed || !previous.dirty && !specialRetries.has(key)) {
-      const retry = specialRetries.get(key)
-      specialDates[key] = { version: row.current_version_id, revision: row.revision, acceptanceId, date: retry?.source_id === row.current_version_id ? retry.promised_date : specialSupplierPromise(row) || row.required_date, dirty: false }
-    }
-  }
-}
-function closeSpecialAccept() {
-  acceptSpecialKey.value = ''
-  void nextTick(() => specialAcceptTrigger?.isConnected && specialAcceptTrigger.focus())
-}
-function showSpecialAccept(row: SpecialRequest, event: Event) {
-  if (!specialApprovalAllowed(row) || !specialSupplierCanPromise(row)) return
-  if (hasBulkPromiseAttempt(selectionKey('SPECIAL', row))) { error.value = '这张订单有待核实的批量改期，请先在批量改期窗口处理。'; return }
-  specialAcceptTrigger = event.currentTarget as HTMLElement
-  closeOrderDetail(); closeDeliveryImport(); acceptOrderId.value = ''; error.value = ''; message.value = ''
-  acceptSpecialKey.value = selectionKey('SPECIAL', row)
-}
-async function submitSpecialAcceptance(row: SpecialRequest, context: string) {
-  const key = selectionKey('SPECIAL', row), draft = specialDates[key]
-  if (context !== importContext.value || !specialApprovalAllowed(row) || !specialSupplierCanPromise(row) || !draft?.date
-    || draft.version !== row.current_version_id || draft.revision !== row.revision) throw new Error('采购版本或权限已变化，请刷新后重新核对承诺交期。')
-  if (hasBulkPromiseAttempt(key)) throw new Error('这张订单有待核实的批量改期，请先在批量改期窗口处理。')
-  let body = specialRetries.get(key)
-  if (body && body.source_id !== row.current_version_id) throw new Error('旧提交结果尚未确认，采购版本已替换，请先核对历史回执，再明确选择处理当前版本。')
-  if (!body) {
-    const accepted = specialSupplierAccepted(row)
-    if (accepted && (!draft.acceptanceId || draft.acceptanceId !== row.supplier_confirmation?.acceptance_id)) {
-      throw new Error('当前接单回执待核实，请重新读取后改期。')
-    }
-    body = specialAcceptanceBody(row, draft.date, accepted ? draft.acceptanceId : undefined)
-    specialRetries.set(key, body)
-  }
-  let result: SupplierChangeTask
-  try { result = await cartonSupplierChangesApi.respond(body) }
-  catch (reason) {
-    const status = (reason as { response?: { status?: number } })?.response?.status
-    if (context === importContext.value && status === 409 && body.source_id === row.current_version_id) {
-      const detail = getApiErrorMessage(reason)
-      if (detail.includes('接单回执已变化')) {
-        specialRetries.delete(key)
-        closeSpecialAccept()
-        await loadSpecialRequests()
-        throw new Error('原提交未记录成功回执，当前接单回执已变化，请重新核对。')
-      }
-      if (body.expected_revision !== row.revision && detail.includes('订单修订已变化')) {
-        specialRetries.delete(key)
-        throw new Error('原提交未记录成功回执，订单修订已变化；请核对当前资料后重新确认。')
-      }
-    }
-    throw reason
-  }
-  if (context !== importContext.value) return
-  specialRetries.delete(key)
-  draft.dirty = false
-  publishSpecialAcceptance(key, body, result)
-}
-function specialAcceptanceBody(row: SpecialRequest, date: string, expectedAcceptanceId?: string): SpecialAcceptBody {
-  return { factory_id: row.factory_id, source_kind: 'SPECIAL', source_id: row.current_version_id,
-    expected_revision: row.revision, action: 'ACCEPT', promised_date: date, request_id: createRandomUuid(),
-    ...(expectedAcceptanceId ? { expected_acceptance_id: expectedAcceptanceId } : {}) }
-}
-function publishSpecialAcceptance(key: string, body: SpecialAcceptBody, result: SupplierChangeTask) {
-  invalidateDocuments()
-  const current = specialRequests.value.find(item => selectionKey('SPECIAL', item) === key)
-  if (current?.current_version_id === body.source_id && current.revision === body.expected_revision
-    && (current.supplier_confirmation?.acceptance_id || '') === (body.expected_acceptance_id || '')) {
-    current.promised_date = body.promised_date
-    current.supplier_confirmation = { status: 'ACCEPTED', version_id: body.source_id, acceptance_id: result.acceptance_id,
-      promised_date: body.promised_date, reason: '', responded_at: result.responded_at || '', responded_by: result.responded_by || '' }
-  }
-}
-function useCurrentSpecialVersion(row: SpecialRequest) {
-  const key = selectionKey('SPECIAL', row), previous = specialRetries.get(key)
-  if (!previous || previous.source_id === row.current_version_id) return
-  unresolvedSpecialRequests.set(key, previous)
-  specialRetries.delete(key)
-  error.value = '旧版本提交结果仍待核实；以下只处理当前采购版本，旧版本不视为已同意。'
-}
-async function saveSpecialAcceptance(row: SpecialRequest) {
-  if (busy.value || !canApprove.value) return
-  const context = importContext.value, accepted = specialSupplierAccepted(row)
-  if (!specialDates[selectionKey('SPECIAL', row)]?.date) { error.value = '请填写承诺交期。'; return }
-  busy.value = true; error.value = ''; message.value = ''
-  try {
-    await submitSpecialAcceptance(row, context)
-    if (context !== importContext.value) return
-    message.value = `${row.request_no} ${accepted ? '承诺交期已更新' : '已确认本版本全部纸品并接单'}`
-    closeSpecialAccept(); extraLoaded.activity = false
-    await loadSpecialRequests(); void changeTasks.value?.refresh()
-    if (context === importContext.value && specialError.value) error.value = `${message.value}，但列表刷新失败：${specialError.value}。请刷新核对，勿重复接单。`
-  } catch (reason) { if (context === importContext.value) failure(reason) }
-  finally { if (context === importContext.value) busy.value = false }
 }
 function needsAcceptance(line: PortalPaper) {
   return Number(line.required_quantity) > 0 && !line.accepted
@@ -879,6 +769,7 @@ function shipmentStatus(shipment: PortalShipment) {
   return shipment.requires_receipt_link ? '后补凭证待关联' : shipment.linked_existing_receipt && !shipment.requires_correction ? '已关联原入库' : shipment.status === 'RECEIPT_REVERSED' ? '收料已冲销，待更正' : shipment.status === 'SENT' ? shipment.partially_received ? '部分已收，余货待收' : '待仓库验收' : shipment.status === 'NOT_RECEIVED' ? '仓库未收到' : '仓库已核实'
 }
 function clearFilters(keepFactory = false) {
+  orderSort.value = 'DEFAULT'
   orderKind.value = 'ALL'
   if (!keepFactory) factoryFilter.value = ''
   search.value = ''
@@ -897,6 +788,16 @@ function toggleVisibleOrders(checked: boolean) {
 type OrderEntry = { regular?: SupplierOrder; special?: SpecialRequest }
 function toggleOrderSelection(key: string, checked: boolean) { selectedOrderIds.value = checked ? [...new Set([...selectedOrderIds.value, key])] : selectedOrderIds.value.filter(value => value !== key) }
 function specialTransit(line: SpecialRequest['lines'][number]) { return line.remaining_to_ship == null ? undefined : Math.max(0, Number(line.quantity) - Number(line.received_quantity || 0) - Number(line.remaining_to_ship)) }
+function supplierPaperSpecification(line: PortalPaper) {
+  const specification = line.specification.trim()
+  if (cartonDimensionParts(specification).specification !== specification) return specification
+  return [specification, line.dimension_unit?.trim()].filter(Boolean).join(' ')
+}
+
+function supplierOrderItems(row: SupplierOrder) {
+  const items = new Set([row.item_no, ...row.lines.map(line => line.item_no)].filter(Boolean))
+  return [...items].join(' · ') || '未填写'
+}
 function supplierRow(entry: OrderEntry): SupplierRowPresentation {
   if (entry.special) {
     const row = entry.special, active = row.lines.filter(line => Number(line.quantity) > 0)
@@ -906,7 +807,7 @@ function supplierRow(entry: OrderEntry): SupplierRowPresentation {
     return { orderNo: row.request_no, factory: factoryDisplayName(row.factory_id), kind: specialKinds[row.kind] || row.kind, customer: row.customer_name || '未关联客户', identity: row.request_no, context: '需求人 ' + row.requester_name, items: [...new Set(row.lines.map(line => line.item_no).filter(Boolean))].join(' · ') || '未填写货号', product: row.purpose || '', marks: { label: marks.size ? '已绑定 ' + marks.size + ' 份' : '未绑定', tone: marks.size ? 'available' : undefined }, orderDate: row.created_at ? formatBusinessDate(row.created_at) : '历史未记录', plannedDate: row.required_date || '待确认', due: dueReminder(due).label, dueTone: dueReminderClass(due), differences: difference ? [difference] : [], progress: active.length + ' 条有效 · ' + (specialSupplierOrigin(row) ? '供应商原送货来源' : (specialSupplierAccepted(row) ? active.length : 0) + ' 条已接'), lines: active.map((line, index) => ({ id: line.id || String(index), label: line.packaging_type, required: Number(line.quantity), received: Number(line.received_quantity || 0), inTransit: specialTransit(line), unit: line.unit })), status: specialStatus(row), statusTone: stageClass(specialStage(row)), notice: row.supplier_confirmation?.status === 'DISPUTED' ? row.supplier_confirmation.reason : '', noticeTone: 'text-red-700' }
   }
   const row = entry.regular!
-  return { orderNo: row.order_no, factory: factoryDisplayName(row.factory_id), kind: '正单', customer: row.customer_name, identity: row.contract_no, context: (row.order_split?.source_order_no ? '拆自 ' + row.order_split.source_contract_no + ' · ' : '') + (row.schedule_split_source ? '排期拆自 ' + row.schedule_split_source.source_contract_no + ' · ' : '') + (row.print_split ? (row.print_split.role === 'CHILD' ? '拆自 ' + row.print_split.source_contract_no : '拆单 → ' + row.print_split.targets.join('、')) + ' · ' : '') + '客户 PO ' + (row.customer_po || '纸箱订单未填写'), items: row.item_no, product: row.product_name, marks: orderMarkPresentation(row), orderDate: row.order_date || '历史未记录', plannedDate: row.planned_date || '待确认', due: dueReminder(row).label, dueTone: dueReminderClass(row), differences: orderPromiseDifferences(row), progress: row.lines.filter(line => Number(line.required_quantity) > 0).length + ' 条有效 · ' + row.lines.filter(line => Number(line.required_quantity) > 0 && line.accepted).length + ' 条已接', lines: progressLines(row).map(line => ({ id: line.id, label: line.packaging_type, required: Number(line.required_quantity), received: Number(line.received_quantity), inTransit: Number(line.in_transit_quantity), unit: line.unit })), status: orderStatus(row), statusTone: statusClass(row), notice: row.cancellation_notice ? row.cancellation_notice.acknowledged ? '取消通知已收到' : row.cancellation_notice.issued ? '待确认收到取消通知' : '取消变更待生成' : '', noticeTone: row.cancellation_notice?.acknowledged ? 'text-emerald-700' : 'text-red-700' }
+  return { orderNo: row.order_no, factory: factoryDisplayName(row.factory_id), kind: specialKinds[row.order_kind || ''] || '正单', customer: row.customer_name || '未填写', identity: wholePromise(row) ? row.order_no : row.contract_no, context: (wholePromise(row) ? '合同 ' + (row.contract_no || '未填写') + ' · ' : '') + (row.order_split?.source_order_no ? '拆自 ' + row.order_split.source_contract_no + ' · ' : '') + (row.schedule_split_source ? '排期拆自 ' + row.schedule_split_source.source_contract_no + ' · ' : '') + (row.print_split ? (row.print_split.role === 'CHILD' ? '拆自 ' + row.print_split.source_contract_no : '拆单 → ' + row.print_split.targets.join('、')) + ' · ' : '') + '客户 PO ' + (row.customer_po || '纸箱订单未填写'), items: supplierOrderItems(row), product: row.product_name || '未填写', marks: orderMarkPresentation(row), orderDate: row.order_date || '历史未记录', plannedDate: row.planned_date || '待确认', due: dueReminder(row).label, dueTone: dueReminderClass(row), differences: orderPromiseDifferences(row), progress: row.lines.filter(line => Number(line.required_quantity) > 0).length + ' 条有效 · ' + row.lines.filter(line => Number(line.required_quantity) > 0 && line.accepted).length + ' 条已接', lines: progressLines(row).map(line => ({ id: line.id, label: line.packaging_type, required: Number(line.required_quantity), received: Number(line.received_quantity), inTransit: Number(line.in_transit_quantity), unit: line.unit })), status: orderStatus(row), statusTone: statusClass(row), rush: row.rush ? { acknowledged: Boolean(row.rush_acknowledged), reason: row.rush_reason || '本厂要求优先处理这一单' } : undefined, notice: row.cancellation_notice ? row.cancellation_notice.acknowledged ? '取消通知已收到' : row.cancellation_notice.issued ? '待确认收到取消通知' : '取消变更待生成' : '', noticeTone: row.cancellation_notice?.acknowledged ? 'text-emerald-700' : 'text-red-700' }
 }
 function showEntryDetail(entry: OrderEntry, pinned = false) {
   if (detailPinned.value && !pinned) return
@@ -987,8 +888,7 @@ function onDetailKeydown(event: KeyboardEvent) {
     // Pinned order details and their child purchase dialog share Reka's Escape stack.
     if (!detailPinned.value) closeOrderDetail()
     acceptOrderId.value = ''
-    closeSpecialAccept()
-    closeDeliveryImport()
+      closeDeliveryImport()
     bulkAcceptOpen.value = false
     closeDocumentDetail()
     closeMergedDocuments()
@@ -1001,17 +901,24 @@ function showAccept(order: SupplierOrder) {
   closeDeliveryImport()
   error.value = ''
   message.value = ''
+  if (wholePromise(order)) {
+    wholeIssueVersion.value = currentWholeVersion(order)
+    wholePromiseDates[order.id] = wholePapers(order)[0]?.promised_date || order.planned_date
+  }
   acceptOrderId.value = order.id
 }
 function openBulkAccept() {
   if (busy.value || !canBulkAcceptSelection.value) return
   error.value = ''
+  for (const order of selectedOrders.value) {
+    if (wholePromise(order)) wholePromiseDates[order.id] = wholePapers(order)[0]?.promised_date || order.planned_date
+  }
   bulkVersions = new Map(selectedSources.value.map(source => [selectionKey(source.kind, source.order), acceptanceVersion(source)]))
   bulkAcceptedIssues.clear()
   bulkAcceptOpen.value = true
 }
 function acceptanceVersion(source: SupplierSelection) {
-  return source.kind === 'SPECIAL' ? specialVersion(source.order) : JSON.stringify([source.order.issue_id, source.order.lines.filter(needsAcceptance).map(line => [line.id, line.commitment_revision])])
+  return JSON.stringify([source.order.issue_id, source.order.lines.filter(needsAcceptance).map(line => [line.id, line.commitment_revision])])
 }
 async function readOrderImportOffers(acceptedIssues: ReadonlyMap<string, ReadonlySet<string>>) {
   const factories = [...acceptedIssues]
@@ -1063,11 +970,9 @@ async function confirmBulkAccept() {
     bulkVersions.get(selectionKey(source.kind, source.order)) !== acceptanceVersion(source))) {
     error.value = '所选订单版本或接单状态已变化，请关闭窗口并重新核对。'; return
   }
-  const pending = selectedOrders.value.flatMap(order => order.lines.filter(needsAcceptance)
+  const pending = selectedOrders.value.flatMap(order => (wholePromise(order) ? wholePapers(order) : order.lines.filter(needsAcceptance))
     .map(line => ({ order, line })))
-  const specialPending = selectedSpecialOrders.value.filter(specialSupplierNeedsAcceptance)
-  if ((!pending.length && !specialPending.length) || pending.some(({ line }) => !dates[line.id])
-    || specialPending.some(row => !specialDates[selectionKey('SPECIAL', row)]?.date)) {
+  if (!pending.length || pending.some(({ order, line }) => !(wholePromise(order) ? wholePromiseDates[order.id] : dates[line.id]))) {
     error.value = '请为每条待接纸品及样板／杂单填写承诺交期。'
     return
   }
@@ -1086,7 +991,7 @@ async function confirmBulkAccept() {
       if (completedAcceptances.has(signature)) continue
       await api.acceptBatch(factoryId, lines.map(({ order, line }) => ({
         order_line_id: line.id, issue_id: order.issue_id,
-        expected_revision: line.commitment_revision, promised_date: dates[line.id]!,
+        expected_revision: line.commitment_revision, promised_date: (wholePromise(order) ? wholePromiseDates[order.id] : dates[line.id])!,
       })))
       if (context !== importContext.value) return
       completedAcceptances.add(signature)
@@ -1100,14 +1005,7 @@ async function confirmBulkAccept() {
       selectedOrderIds.value = selectedOrderIds.value.filter(key => !keys.includes(key))
       extraLoaded.activity = false
     }
-    for (const row of specialPending) {
-      if (context !== importContext.value) return
-      await submitSpecialAcceptance(row, context)
-      if (context !== importContext.value) return
-      succeeded.push(`${factoryDisplayName(row.factory_id)} ${row.request_no}`)
-      selectedOrderIds.value = selectedOrderIds.value.filter(key => key !== selectionKey('SPECIAL', row))
-    }
-    message.value = `已确认 ${pending.length} 条正单纸品及 ${specialPending.length} 张样板／杂单；各厂区和来源分别保存。`
+    message.value = `已确认 ${pending.length} 条纸品，已按厂区保存。`
     extraLoaded.activity = false
     bulkAcceptOpen.value = false
   } catch (reason) {
@@ -1139,38 +1037,25 @@ function hasBulkPromiseAttempt(key: string) {
   return bulkPromiseDrafts.value.some(draft => draft.key === key && draft.attempt)
 }
 function bulkPromiseVersion(source: SupplierSelection) {
-  if (source.kind === 'SPECIAL') {
-    const order = source.order
-    return JSON.stringify([specialVersion(order), order.supplier_confirmation?.acceptance_id])
-  }
   return JSON.stringify([source.order.issue_id, acceptedPromisePapers(source.order).map(line => [line.id, line.commitment_revision]).sort()])
 }
 function bulkPromiseEligibility(source: SupplierSelection) {
   const order = source.order
   if (!canApprove.value || !auth.can('carton_supplier:approve', order.factory_id, '*')) return '无本厂接单确认权限。'
   if (order.status === 'COMPLETED' || order.status === 'CANCELLED') return '订单已完成或取消。'
-  if (source.kind === 'SPECIAL') {
-    if (specialReadFailures.value.has(order.factory_id)) return '本厂样板与杂单读取失败，请重新读取。'
-    if (specialSupplierOrigin(source.order)) return '供应商来源的订单沿用原处理流程。'
-    if (!specialSupplierCanPromise(source.order)) return '采购版本待生成或订单已停止执行。'
-    if (!specialSupplierAccepted(source.order)) return '当前采购版本待接单或有异议，请先处理版本回执。'
-    if (!source.order.supplier_confirmation?.acceptance_id) return '当前接单回执待核实，请重新读取后改期。'
-    if (specialRetries.has(selectionKey('SPECIAL', source.order))) return '单张接单提交仍待核实，请先处理原提交。'
-  } else {
-    if (!open(source.order) || !source.order.issue_id) return '采购版本待生成或订单已停止执行。'
-    if (!acceptedPromisePapers(source.order).length) return '当前采购版本没有已接单的纸品，请先确认接单。'
-  }
+  if (!open(order) || !order.issue_id) return '采购版本待生成或订单已停止执行。'
+  if (!acceptedPromisePapers(order).length) return '当前采购版本没有已接单的纸品，请先确认接单。'
   return ''
 }
 function newBulkPromiseDraft(source: SupplierSelection): PromiseOrderDraft {
   const { kind, order } = source
-  const dates = kind === 'SPECIAL'
-    ? [{ id: order.id, label: '整单', original: specialSupplierPromise(order), value: specialSupplierPromise(order) }]
-    : acceptedPromisePapers(order).map(line => ({ id: line.id, label: `${line.packaging_type} · ${line.child_no}`, original: line.promised_date, value: line.promised_date }))
+  const dates = wholePromise(order)
+      ? [{ id: order.issue_id, label: '整版', original: wholePapers(order)[0]?.promised_date || '', value: wholePapers(order)[0]?.promised_date || '' }]
+      : acceptedPromisePapers(order).map(line => ({ id: line.id, label: `${line.packaging_type} · ${line.child_no}`, original: line.promised_date, value: line.promised_date }))
   return {
-    key: selectionKey(kind, order), factoryId: order.factory_id, orderNo: kind === 'SPECIAL' ? order.request_no : order.order_no,
-    label: kind === 'SPECIAL' ? specialKinds[order.kind] || order.kind : `正单 · ${order.contract_no} · ${order.item_no}`,
-    plannedDate: kind === 'SPECIAL' ? order.required_date : order.planned_date, dates,
+    key: selectionKey(kind, order), factoryId: order.factory_id, orderNo: order.order_no,
+    label: `${specialKinds[order.order_kind || 'REGULAR'] || '正单'} · ${order.contract_no || '未填写'} · ${order.item_no || '未填写'}`,
+    plannedDate: order.planned_date, dates,
     version: bulkPromiseVersion(source), error: '',
   }
 }
@@ -1206,7 +1091,7 @@ function bulkPromiseReason(draft: PromiseOrderDraft) {
   if (!source) return '当前订单不可读取，请重新读取后核对。'
   const reason = bulkPromiseEligibility(source)
   if (reason) return reason
-  if (draft.attempt && bulkPromiseAttemptState(draft, source, draft.attempt) === 'CHANGED') {
+  if (draft.attempt && regularPromiseState(source.order, draft.attempt.lines) === 'CHANGED') {
     return '原提交结果待核实，采购版本或承诺交期已变化，请核对原记录。'
   }
   if (!draft.attempt && draft.version !== bulkPromiseVersion(source)) return '采购版本或承诺交期已变化，请关闭窗口后重新核对。'
@@ -1216,7 +1101,7 @@ function canReviewOriginalPromise(draft: PromiseOrderDraft) {
   const source = bulkPromiseSources.value.get(draft.key)
   return Boolean(canApprove.value && source && auth.can('carton_supplier:approve', draft.factoryId, '*') && draft.attempt
     && (source.order.status === 'COMPLETED' || source.order.status === 'CANCELLED'
-      || bulkPromiseAttemptState(draft, source, draft.attempt) === 'CHANGED'))
+      || regularPromiseState(source.order, draft.attempt.lines) === 'CHANGED'))
 }
 function reviewOriginalPromise(draft: PromiseOrderDraft) {
   const source = bulkPromiseSources.value.get(draft.key)
@@ -1238,9 +1123,12 @@ function prepareBulkPromise(draft: PromiseOrderDraft, source: SupplierSelection)
   const changed = draft.dates.filter(date => date.value !== date.original)
   if (draft.dates.some(date => !date.value)) { draft.error = '请填写新承诺交期。'; return }
   if (!changed.length) { draft.error = '承诺交期未修改。'; return }
-  if (source.kind === 'SPECIAL') {
+  if (wholePromise(source.order)) {
     const order = source.order
-    return { kind: 'SPECIAL', body: specialAcceptanceBody(order, changed[0]!.value, order.supplier_confirmation?.acceptance_id) }
+    return { kind: 'REGULAR', lines: wholePapers(order).map(line => ({
+      order_line_id: line.id, issue_id: order.issue_id, expected_revision: line.commitment_revision,
+      promised_date: changed[0]!.value,
+    })) }
   }
   if (changed.length > 200) { draft.error = '一张正单每次最多修改 200 条纸品，请分次核对。'; return }
   const papers = new Map(acceptedPromisePapers(source.order).map(line => [line.id, line]))
@@ -1257,14 +1145,6 @@ function regularPromiseState(order: PortalOrder, lines: RegularPromiseLines) {
   })) return 'MATCHED'
   if (lines.every(line => order.issue_id === line.issue_id && papers.get(line.order_line_id)?.commitment_revision === line.expected_revision)) return 'ORIGINAL'
   return 'CHANGED'
-}
-function bulkPromiseAttemptState(draft: PromiseOrderDraft, source: SupplierSelection, attempt: PromiseAttempt) {
-  if (source.kind === 'REGULAR' && attempt.kind === 'REGULAR') return regularPromiseState(source.order, attempt.lines)
-  if (source.kind !== 'SPECIAL' || attempt.kind !== 'SPECIAL') return 'CHANGED'
-  const order = source.order
-  if (order.current_version_id !== attempt.body.source_id || order.revision !== attempt.body.expected_revision) return 'CHANGED'
-  if (specialSupplierPromise(order) === attempt.body.promised_date) return 'MATCHED'
-  return bulkPromiseVersion(source) === draft.version ? 'ORIGINAL' : 'CHANGED'
 }
 function uncertainPromiseError(reason: unknown) {
   const status = (reason as { response?: { status?: number } } | undefined)?.response?.status
@@ -1292,21 +1172,15 @@ async function confirmBulkPromise() {
       const wasUncertain = Boolean(draft.attempt)
       const attempt = draft.attempt ?? prepareBulkPromise(draft, source)
       if (!attempt) continue
-      if (wasUncertain && bulkPromiseAttemptState(draft, source, attempt) === 'MATCHED') {
+      if (wasUncertain && regularPromiseState(source.order, attempt.lines) === 'MATCHED') {
         complete(draft)
         verified++
         continue
       }
       attempted = true
       try {
-        if (attempt.kind === 'SPECIAL') {
-          const result = await cartonSupplierChangesApi.respond(attempt.body)
-          if (!isCurrent()) return
-          publishSpecialAcceptance(draft.key, attempt.body, result)
-        } else {
-          await api.acceptBatch(draft.factoryId, attempt.lines)
-          if (!isCurrent()) return
-        }
+        await api.acceptBatch(draft.factoryId, attempt.lines)
+        if (!isCurrent()) return
         complete(draft)
       } catch (reason) {
         if (!isCurrent()) return
@@ -1324,7 +1198,7 @@ async function confirmBulkPromise() {
       for (const draft of bulkPromiseDrafts.value) {
         if (saved.has(draft.key) || !draft.attempt) continue
         const source = bulkPromiseSources.value.get(draft.key)
-        if (source && !bulkPromiseEligibility(source) && bulkPromiseAttemptState(draft, source, draft.attempt) === 'MATCHED') {
+        if (source && !bulkPromiseEligibility(source) && regularPromiseState(source.order, draft.attempt.lines) === 'MATCHED') {
           complete(draft)
           verified++
         }
@@ -1688,6 +1562,33 @@ async function acknowledgeRush(order: SupplierOrder) {
     await load()
   } catch (reason) { if (context === importContext.value) failure(reason) } finally { if (context === importContext.value) busy.value = false }
 }
+function wholePromise(order: SupplierOrder) {
+  return order.order_kind === 'SAMPLE' || order.order_kind === 'WORKSHOP_MISC'
+}
+function wholePapers(order: SupplierOrder) {
+  return order.lines.filter(line => Number(line.required_quantity) > 0)
+}
+async function acceptWholeOrder(order: SupplierOrder) {
+  const date = wholePromiseDates[order.id]
+  if (!date || busy.value || !canApprove.value || !open(order)) return
+  if (wholeIssueVersion.value !== currentWholeVersion(order)) {
+    error.value = '采购版本或接单记录已变化，请关闭后重新核对整版纸品。'
+    return
+  }
+  busy.value = true
+  error.value = ''
+  const context = importContext.value
+  try {
+    await api.acceptBatch(order.factory_id, wholePapers(order).map(line => ({ order_line_id: line.id,
+      issue_id: order.issue_id, expected_revision: line.commitment_revision, promised_date: date })))
+    if (context !== importContext.value) return
+    invalidateDocuments()
+    acceptOrderId.value = ''
+    message.value = order.order_no + ' 已整版确认'
+    await load()
+  } catch (reason) { if (context === importContext.value) failure(reason) }
+  finally { if (context === importContext.value) busy.value = false }
+}
 async function accept(order: SupplierOrder, line: PortalPaper) {
   if (busy.value || !canApprove.value) return
   if (!dates[line.id]) { error.value = '请填写承诺交期'; return }
@@ -1772,10 +1673,7 @@ async function confirmDeliveryImport() {
     if (token === importGeneration && context === importContext.value && refreshError) error.value = `${message.value} 发货已保存，但列表刷新失败：${refreshError}。请刷新查看，勿重复发货。`
   } catch (reason) { if (token === importGeneration && context === importContext.value) failure(reason) } finally { if (token === importGeneration && context === importContext.value) busy.value = false }
 }
-async function download(id: string, factoryId: string, filename: string) {
-  error.value = ''
-  try { await api.download(id, factoryId, filename) } catch (reason) { error.value = `附件下载失败：${await getApiErrorMessageAsync(reason)}` }
-}
+
 </script>
 
 <template>
@@ -1837,7 +1735,7 @@ async function download(id: string, factoryId: string, filename: string) {
               <button type="button" :aria-expanded="collaborationExpanded && collaborationCategory === 'ORDERS'" aria-controls="supplier-collaboration-content" :aria-pressed="collaborationExpanded && collaborationCategory === 'ORDERS'" class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-left text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" :class="collaborationExpanded && collaborationCategory === 'ORDERS' ? 'border-teal-300 bg-teal-50 font-semibold text-teal-900' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'" @click="toggleCollaboration('ORDERS')">订单与变更<span class="font-normal">{{ changePendingLabel('ORDERS') }}</span></button>
               <button type="button" :aria-expanded="collaborationExpanded && collaborationCategory === 'MATERIAL'" aria-controls="supplier-collaboration-content" :aria-pressed="collaborationExpanded && collaborationCategory === 'MATERIAL'" class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-left text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" :class="collaborationExpanded && collaborationCategory === 'MATERIAL' ? 'border-teal-300 bg-teal-50 font-semibold text-teal-900' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'" @click="toggleCollaboration('MATERIAL')">纸品资料更正<span class="font-normal">{{ materialPendingLabel }}</span></button>
               <button type="button" :aria-expanded="collaborationExpanded && collaborationCategory === 'REPLENISHMENT'" aria-controls="supplier-collaboration-content" :aria-pressed="collaborationExpanded && collaborationCategory === 'REPLENISHMENT'" class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-left text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" :class="collaborationExpanded && collaborationCategory === 'REPLENISHMENT' ? 'border-teal-300 bg-teal-50 font-semibold text-teal-900' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'" @click="toggleCollaboration('REPLENISHMENT')">补单接单与交期<span class="font-normal">{{ changePendingLabel('REPLENISHMENT') }}</span></button>
-              <button type="button" :aria-expanded="collaborationExpanded && collaborationCategory === 'PRICES'" aria-controls="supplier-collaboration-content" :aria-pressed="collaborationExpanded && collaborationCategory === 'PRICES'" class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-left text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" :class="collaborationExpanded && collaborationCategory === 'PRICES' ? 'border-teal-300 bg-teal-50 font-semibold text-teal-900' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'" @click="toggleCollaboration('PRICES')">收料核价<span class="font-normal">{{ priceReviewLabel }}</span></button>
+              <button type="button" :aria-expanded="collaborationExpanded && collaborationCategory === 'PRICES'" aria-controls="supplier-collaboration-content" :aria-pressed="collaborationExpanded && collaborationCategory === 'PRICES'" class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-left text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" :class="collaborationExpanded && collaborationCategory === 'PRICES' ? 'border-teal-300 bg-teal-50 font-semibold text-teal-900' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'" @click="toggleCollaboration('PRICES')">核价 / 改价<span class="font-normal">{{ priceReviewLabel }}</span></button>
             </nav>
             <p v-if="!collaborationExpanded && (membershipReadError || changePendingState.error || workspaceReadError)" role="alert" class="px-4 pb-3 text-xs text-red-700">协同资料暂不可用：{{ membershipReadError || changePendingState.error || workspaceReadError }}。请选择相应分类重新读取。</p>
             <p v-if="priceReviewState.error && (!collaborationExpanded || collaborationCategory !== 'PRICES')" role="alert" class="px-4 pb-3 text-xs text-red-700">{{ factoryDisplayName(priceReviewState.factoryId) }}收料核价：{{ priceReviewState.error }}。请展开收料核价核对。</p>
@@ -1867,7 +1765,7 @@ async function download(id: string, factoryId: string, filename: string) {
                 <label class="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-600">核价厂区<select v-model="priceReviewFactory" aria-label="供应商核价厂区" :disabled="!serviceFactories.length" class="h-9 max-w-full rounded-lg border border-slate-200 bg-white px-2 text-xs"><option v-for="item in serviceFactories" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }}</option></select></label>
                 <p class="text-xs leading-5 text-slate-600">在此核对当前厂区的缺价或价格异议。供应商送货单原价供核对，月结以核实结果为准。</p>
                 <p v-if="!priceReviewFactory" class="text-xs text-slate-500">{{ discovering ? '正在读取核价厂区…' : membershipReadError ? '核价厂区暂不可用，请刷新页面重新读取。' : '暂无可核价的服务厂区。' }}</p>
-                <CartonPriceReviews v-if="priceReviewFactory" :factory-id="priceReviewFactory" :viewer-key="importContext" supplier embedded @review-state="updatePriceReviewState" @changed="load()" @full-correction="openPriceCorrection(priceReviewFactory, $event)" />
+                <CartonPriceReviews v-if="priceReviewFactory" :factory-id="priceReviewFactory" :viewer-key="importContext" supplier embedded :expanded="collaborationExpanded && collaborationCategory === 'PRICES'" @review-state="updatePriceReviewState" @changed="load()" />
                 <p v-if="priceReviewFactory && !priceReviewState.canRead" class="text-xs text-slate-600">当前账号无本厂核价查看权限，请核对厂区或联系授权人员。</p>
               </section>
             </div>
@@ -1887,87 +1785,103 @@ async function download(id: string, factoryId: string, filename: string) {
         <section v-if="activeTab === 'settlements'" class="space-y-4">
           <nav aria-label="供应商月结子页面" class="flex flex-wrap gap-2 rounded-xl border bg-card p-2 text-xs">
             <button type="button" :aria-pressed="settlementView === 'MONTHLY'" class="rounded-lg px-4 py-2" :class="settlementView === 'MONTHLY' ? 'bg-teal-700 text-white' : 'text-muted-foreground'" @click="selectSettlementView('MONTHLY')">本月对账</button>
-            <button type="button" :aria-pressed="settlementView === 'RETURNS'" class="rounded-lg px-4 py-2" :class="settlementView === 'RETURNS' ? 'bg-teal-700 text-white' : 'text-muted-foreground'" @click="selectSettlementView('RETURNS')">退货签收与退款</button>
-            <button type="button" :aria-pressed="settlementView === 'PAYABLES'" class="rounded-lg px-4 py-2" :class="settlementView === 'PAYABLES' ? 'bg-teal-700 text-white' : 'text-muted-foreground'" @click="selectSettlementView('PAYABLES')">应付与收款</button>
+            <button type="button" :aria-pressed="settlementView === 'RETURNS'" class="rounded-lg px-4 py-2" :class="settlementView === 'RETURNS' ? 'bg-teal-700 text-white' : 'text-muted-foreground'" @click="selectSettlementView('RETURNS')">退货核对</button>
+
           </nav>
-          <CartonSettlementOverview v-if="settlementView === 'MONTHLY'" supplier :factories="memberships" :search="monthlySearch"
+          <CartonSettlementOverview v-if="settlementView === 'MONTHLY'" supplier :factories="memberships" v-model:search="monthlySearch"
             v-model:selected-factory="monthlyFactory" v-model:period="monthlyPeriod" v-model:currency="monthlyCurrency"
-            :viewer-key="importContext" :refresh-key="monthlyRefreshKey" @open-return="openMonthlyReturn" />
+            :viewer-key="importContext" :refresh-key="monthlyRefreshKey" :read-only="!!membershipReadError" @open-return="openMonthlyReturn" />
           <CartonSupplierReturns v-else-if="settlementView === 'RETURNS'" :factories="monthlyReturnSource ? undefined : serviceFactories"
             :factory-id="monthlyReturnSource?.factory" :viewer-key="importContext" v-model:search="returnSearch"
             :source-id="monthlyReturnSource?.id" :refund-id="monthlyReturnSource?.refundId" @close-source="monthlyReturnSource = null" />
-          <CartonPayables v-else :factories="memberships" :viewer-key="importContext" v-model:search="payablesSearch" />
+          <template v-else>
+            <button type="button" class="carton-workspace-button" @click="selectSettlementView('MONTHLY')">返回本月对账</button>
+            <CartonPayables :factories="memberships" :viewer-key="importContext" v-model:search="payablesSearch" />
+          </template>
         </section>
         <template v-else-if="activeTab === 'orders'">
           <p v-if="specialError" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{{ specialError }}</p>
           <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-            <CartonFilterBar label="供应商订单筛选" >
-<label >厂区<select v-model="factoryFilter" aria-label="供应商订单厂区筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700"><option value="">全部厂区</option><option v-for="item in serviceFactories" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }} · {{ item.supplier_name }}</option></select></label>
-<label >类型<select v-model="orderKind" aria-label="供应商订单类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="ALL">全部类型</option><option value="PURCHASE">正单</option><option value="SAMPLE">样板单</option><option value="WORKSHOP_MISC">车间杂单</option><option value="SUPPLIER_GIFT">供应商赠送</option></select></label>
-<label >客户<select v-model="customerFilter" aria-label="供应商订单客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部客户</option><option v-for="name in customers" :key="name" :value="name">{{ name }}</option></select></label>
+            <CartonFilterBar label="供应商订单筛选" :active-more="[orderDateField !== 'ORDER', orderDateFrom, orderDateTo, orderSort !== 'DEFAULT']">
+              <label v-if="serviceFactories.length > 1">厂区<select v-model="factoryFilter" aria-label="供应商订单厂区筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700"><option value="">全部厂区</option><option v-for="item in serviceFactories" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }} · {{ item.supplier_name }}</option></select></label>
+              <label >类型<select v-model="orderKind" aria-label="供应商订单类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="ALL">全部类型</option><option value="PURCHASE">正单</option><option value="SAMPLE">样板单</option><option value="WORKSHOP_MISC">车间杂单</option><option value="SUPPLIER_GIFT">供应商赠送</option></select></label>
+              <label >客户<select v-model="customerFilter" aria-label="供应商订单客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部客户</option><option v-for="name in customers" :key="name" :value="name">{{ name }}</option></select></label>
               <label >状态<select v-model="statusFilter" aria-label="供应商订单状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="ALL">全部状态</option><option value="PENDING_ACCEPTANCE">待接单</option><option value="WAITING_SHIPMENT">待发货</option><option value="ACCEPTED">已确认接单</option><option value="PARTIALLY_RECEIVED">部分收料</option><option value="RECEIPT_PENDING">待仓库验收</option><option value="COMPLETED">已完成</option><option value="CANCELLED">已取消</option><option value="PENDING_ISSUE">变更待生成</option></select></label>
-<template #more><label class="flex items-center gap-1 text-xs text-slate-600">起始日期<input v-model="orderDateFrom" type="date" aria-label="下单日期开始" :max="orderDateTo || undefined" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
-<label class="flex items-center gap-1 text-xs text-slate-600">至<input v-model="orderDateTo" type="date" aria-label="下单日期结束" :min="orderDateFrom || undefined" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
-<label >日期口径<select v-model="orderDateField" aria-label="供应商订单日期口径" class="h-9 rounded-lg border px-2 text-xs"><option value="ORDER">下单日期</option><option value="PLANNED">计划交期</option><option value="PROMISED">最早未交纸品承诺交期</option></select></label>
-<label >排序<select v-model="orderSort" aria-label="供应商订单排序" class="h-9 rounded-lg border px-2 text-xs"><option value="DEFAULT">处理阶段 / 计划交期</option><option value="PLANNED_ASC">计划交期由近到远</option><option value="PROMISED_ASC">最早未交纸品承诺交期</option><option value="ORDER_DESC">下单日期由新到旧</option></select></label>
-<button type="button" class="h-9 rounded-lg border px-3 text-xs" @click="orderSort = 'DEFAULT'">恢复默认排序</button></template>
-              <template #actions><button type="button" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:text-teal-700" @click="clearFilters()">清空筛选</button></template>
-
-</CartonFilterBar>
+              <template #more>
+                <label class="flex items-center gap-1 text-xs text-slate-600">起始日期<input v-model="orderDateFrom" type="date" aria-label="下单日期开始" :max="orderDateTo || undefined" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
+                <label class="flex items-center gap-1 text-xs text-slate-600">至<input v-model="orderDateTo" type="date" aria-label="下单日期结束" :min="orderDateFrom || undefined" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
+                <label >日期口径<select v-model="orderDateField" aria-label="供应商订单日期口径" class="h-9 rounded-lg border px-2 text-xs"><option value="ORDER">下单日期</option><option value="PLANNED">计划交期</option><option value="PROMISED">最早未交纸品承诺交期</option></select></label>
+                <label >排序<select v-model="orderSort" aria-label="供应商订单排序" class="h-9 rounded-lg border px-2 text-xs"><option value="DEFAULT">处理阶段 / 计划交期</option><option value="PLANNED_ASC">计划交期由近到远</option><option value="PROMISED_ASC">最早未交纸品承诺交期</option><option value="ORDER_DESC">下单日期由新到旧</option></select></label>
+              </template>
+              <template #actions>
+                <button type="button" @click="clearFilters()">清空筛选</button>
+              </template>
+            </CartonFilterBar>
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5 text-xs">
               <div class="flex flex-wrap items-center gap-3"><span class="font-semibold text-slate-700">订单台账 {{ visibleOrderRows.length }} / {{ orderCount(orders.length + specialRequests.length) }} 张</span><span class="text-slate-500">已选 <b class="text-teal-700">{{ selectedOrderIds.length }}</b> 张订单（筛选外 {{ hiddenSelectedCount }} 张）</span><button type="button" class="font-semibold text-teal-700 hover:text-teal-900" @click="selectedOnly = !selectedOnly">{{ selectedOnly ? '查看全部' : '查看已选' }}</button><button type="button" :disabled="!selectedOrderIds.length" class="text-slate-500 hover:text-slate-800 disabled:opacity-40" @click="selectedOrderIds = []; selectedOnly = false">清空选择</button></div>
               <div class="flex flex-wrap gap-2"><button v-if="canApprove" type="button" :disabled="busy || !canBulkAcceptSelection" class="h-9 rounded-lg border border-teal-300 bg-teal-50 px-3 font-semibold text-teal-800 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400" @click="openBulkAccept">批量确认接单</button><button v-if="canApprove" type="button" :disabled="(!selectedOrderIds.length && !hasUncertainPromise) || busy" class="h-9 rounded-lg border border-teal-200 bg-white px-3 font-semibold text-teal-800 disabled:opacity-40" @click="openBulkPromise">批量改承诺交期</button><button v-if="canEdit" type="button" :disabled="busy" class="h-9 rounded-lg bg-teal-700 px-3 font-semibold text-white hover:bg-teal-800 disabled:opacity-40" @click="openDeliveryImport">导入送货单</button></div>
             </div>
             <div class="supplier-order-surface carton-table-wrap">
               <table class="supplier-order-table text-left text-xs carton-table-fit">
-                <colgroup><col style="width:3%"><col style="width:7%"><col style="width:17%"><col style="width:12%"><col style="width:8%"><col style="width:13%"><col style="width:16%"><col style="width:10%"><col style="width:14%"></colgroup>
+                <colgroup><col style="width:3%"><col style="width:7%"><col style="width:16%"><col style="width:11%"><col style="width:8%"><col style="width:12%"><col style="width:15%"><col style="width:10%"><col style="width:18%"></colgroup>
                 <thead class="bg-slate-50 text-slate-600"><tr><th><input type="checkbox" aria-label="全选当前筛选订单" :checked="allVisibleSelected" :indeterminate="someVisibleSelected && !allVisibleSelected" :disabled="!selectableVisibleOrders.length" class="size-4 accent-teal-700" @change="toggleVisibleOrders(($event.target as HTMLInputElement).checked)"></th><th>厂区 / 类型</th><th>客户 / 合同 / 单号</th><th>货号 / 产品</th><th>箱唛资料</th><th>下单日期 / 交期提醒</th><th>纸品 / 送货进度</th><th>订单状态</th><th class="text-right">操作</th></tr></thead>
                 <tbody class="divide-y divide-slate-100">
-                  <CartonSupplierOrderRow v-for="entry in visibleOrderRows" :key="entry.key" :data-testid="entry.special ? 'supplier-special-order-row' : 'supplier-regular-order-row'" :row="supplierRow(entry)" :selected="selectedOrderIds.includes(entry.key)" :selectable="entry.special ? canSelectSpecial(entry.special) : !!entry.regular && canSelectOrder(entry.regular)" @select="toggleOrderSelection(entry.key, $event)" @marks="showEntryDetail(entry, true)" @preview="showEntryDetail(entry)" @leave="closeOrderDetailPreview" @detail="showEntryDetail(entry, true)"><template #actions><span v-if="entry.regular?.rush" class="inline-flex items-center rounded-md bg-red-600 px-2 py-1 text-[10px] font-bold text-white" :title="entry.regular.rush_reason || '本厂要求优先处理这一单'">急单</span><button v-if="entry.regular?.rush && !entry.regular.rush_acknowledged && canApprove" type="button" :disabled="busy" class="rounded-lg border border-red-300 bg-red-50 px-2 py-1.5 font-semibold text-red-700 disabled:opacity-40" @click="acknowledgeRush(entry.regular)">确认收到催货</button><span v-else-if="entry.regular?.rush && entry.regular.rush_acknowledged" class="px-1 text-[10px] font-semibold text-red-700">催货已收到</span><template v-if="entry.special"><button v-if="specialApprovalAllowed(entry.special) && specialSupplierCanPromise(entry.special)" type="button" :aria-label="specialSupplierAccepted(entry.special) ? `更新订单 ${entry.special.request_no} 承诺交期` : `确认订单 ${entry.special.request_no} 接单`" :disabled="busy" class="rounded-lg border px-2 py-1.5 font-semibold text-teal-800 disabled:opacity-40" :class="specialSupplierAccepted(entry.special) ? 'border-slate-200 bg-white hover:border-teal-300' : 'border-teal-200 bg-teal-50'" @click="showSpecialAccept(entry.special, $event)">{{ specialSupplierAccepted(entry.special) ? '更新承诺交期' : '确认接单' }}</button></template><template v-for="order in entry.regular ? [entry.regular] : []" :key="order.id"><button v-if="canApprove && open(order) && order.lines.some(needsAcceptance)" type="button" :aria-label="`确认订单 ${order.order_no} 接单`" class="rounded-lg border border-teal-200 bg-teal-50 px-2 py-1.5 font-semibold text-teal-800" @click="showAccept(order)">确认接单</button><button v-if="canApprove && order.cancellation_notice?.issued && !order.cancellation_notice.acknowledged" type="button" :disabled="busy" class="rounded-lg border border-red-200 bg-red-50 px-2 py-1.5 font-semibold text-red-700" @click="acknowledgeCancellation(order)">确认收到取消通知</button><button v-if="canApprove && open(order) && !order.lines.some(needsAcceptance) && order.lines.some(line => Number(line.required_quantity) > 0)" type="button" :aria-label="`更新订单 ${order.order_no} 承诺交期`" class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-semibold text-teal-800 hover:border-teal-300" @click="showAccept(order)">更新承诺交期</button></template></template></CartonSupplierOrderRow>
+                  <CartonSupplierOrderRow
+                    v-for="entry in visibleOrderRows" :key="entry.key"
+                    :data-testid="entry.special ? 'supplier-special-order-row' : 'supplier-regular-order-row'"
+                    :row="supplierRow(entry)" :selected="selectedOrderIds.includes(entry.key)"
+                    :selectable="!!entry.regular && canSelectOrder(entry.regular)"
+                    @select="toggleOrderSelection(entry.key, $event)" @marks="showEntryDetail(entry, true)"
+                    @preview="showEntryDetail(entry)" @leave="closeOrderDetailPreview" @detail="showEntryDetail(entry, true)"
+                  >
+                    <template #actions>
+                      <template v-for="order in entry.regular ? [entry.regular] : []" :key="order.id">
+                        <button v-if="order.rush && !order.rush_acknowledged && canApprove" type="button" :disabled="busy" class="rounded-lg border border-red-300 bg-red-50 font-semibold text-red-700 disabled:opacity-40" @click="acknowledgeRush(order)">确认收到催货</button>
+                        <button v-if="canApprove && open(order) && order.lines.some(needsAcceptance)" type="button" :aria-label="`确认订单 ${order.order_no} 接单`" class="rounded-lg border border-teal-200 bg-teal-50 font-semibold text-teal-800" @click="showAccept(order)">确认接单</button>
+                        <button v-if="canApprove && order.cancellation_notice?.issued && !order.cancellation_notice.acknowledged" type="button" :disabled="busy" class="rounded-lg border border-red-200 bg-red-50 font-semibold text-red-700" @click="acknowledgeCancellation(order)">确认收到取消通知</button>
+                        <button v-if="canApprove && open(order) && !order.lines.some(needsAcceptance) && order.lines.some(line => Number(line.required_quantity) > 0)" type="button" :aria-label="`更新订单 ${order.order_no} 承诺交期`" class="rounded-lg border border-slate-200 bg-white font-semibold text-teal-800 hover:border-teal-300" @click="showAccept(order)">更新承诺交期</button>
+                      </template>
+                    </template>
+                  </CartonSupplierOrderRow>
                   <tr v-if="!visibleOrderRows.length"><td colspan="9" class="px-4 py-10 text-center text-slate-500">{{ loading || specialLoading ? '正在读取订单…' : workspaceReadError || membershipReadError || specialError ? '部分订单未能读取，请按厂区重新读取。' : orders.length + specialRequests.length ? '没有符合当前筛选条件的订单' : '暂无已发送的订单。' }}</td></tr>
                 </tbody>
               </table>
             </div>
           </section>
 
-          <CartonOrderDetailDialog v-if="detailOrder || specialSelection" data-testid="supplier-order-detail-overlay" :pinned="detailPinned" :title="'订单明细 · ' + factoryDisplayName(detailOrder?.factory_id || specialSelection!.factoryId) + ' · ' + (detailOrder?.customer_name || detailSpecial?.customer_name || '未关联客户')" close-label="关闭供应商订单明细" @close="closeOrderDetail">
+          <CartonOrderDetailDialog v-if="detailOrder || specialSelection" data-testid="supplier-order-detail-overlay" :order-actions="Boolean(detailOrder)" :pinned="detailPinned" :title="'订单明细 · ' + factoryDisplayName(detailOrder?.factory_id || specialSelection!.factoryId) + ' · ' + (detailOrder?.customer_name || detailSpecial?.customer_name || '未关联客户')" close-label="关闭供应商订单明细" @close="closeOrderDetail">
             <template v-if="detailOrder">
               <p v-if="detailOrder.schedule_split_source" class="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900">排期拆单来源：{{ detailOrder.schedule_split_source.source_contract_no }} → {{ detailOrder.contract_no }}。按本合同及对应资料核对印刷、送货，勿与来源单混合。</p>
               <p v-if="detailOrder.order_split?.source_order_no" class="rounded-lg bg-sky-50 p-3 text-sm text-sky-900">拆单来源：{{ detailOrder.order_split.source_contract_no }}（{{ detailOrder.order_split.source_order_no }}）。本单独立送货及收料。</p>
               <CartonPrintSplitInfo v-if="detailOrder.print_split" :info="detailOrder.print_split" :factory="detailOrder.factory_id" supplier />
-              <CartonOrderDetailContent :fields="[{ label: '客户', value: detailOrder.customer_name }, { label: '订单类型', value: '正单' }, { label: '合同号', value: detailOrder.contract_no }, { label: '状态', value: orderStatus(detailOrder) }, { label: '货号', value: detailOrder.item_no }, { label: '产品名称', value: detailOrder.product_name }, { label: '客户 PO', value: detailOrder.customer_po || '纸箱订单未填写' }, { label: '下单日期', value: detailOrder.order_date || '历史未记录' }, { label: '计划交期', value: detailOrder.planned_date || '待确认' }, { label: '当前采购版本', value: detailOrder.document_no }]" :rows="detailOrder.lines.map(line => ({ id: line.id, label: line.packaging_type + ' · ' + line.child_no, quality: line.paper_quality, specification: line.specification + ' ' + line.dimension_unit, unit: line.unit, rule: '', required: Number(line.required_quantity), received: Number(line.received_quantity), remaining: Math.max(0, Number(line.required_quantity) - Number(line.received_quantity)), progress: 0, note: line.shipping_blocked_reason, processNote: line.process_note, inTransit: Number(line.in_transit_quantity), remainingToShip: Number(line.remaining_to_ship), acceptance: Number(line.required_quantity) <= 0 ? '无需接单' : line.accepted ? '已确认' : '待确认', promised: Number(line.required_quantity) <= 0 ? '需求已归零' : line.promised_date || '未承诺' }))" supplier>
+              <CartonOrderDetailContent :fields="[{ label: '客户', value: detailOrder.customer_name || '未填写' }, { label: '订单类型', value: specialKinds[detailOrder.order_kind || ''] || '正单' }, { label: '合同号', value: detailOrder.contract_no || '未填写' }, { label: '状态', value: orderStatus(detailOrder) }, { label: '货号', value: supplierOrderItems(detailOrder) }, { label: '产品名称', value: detailOrder.product_name || '未填写' }, { label: '客户 PO', value: detailOrder.customer_po || '纸箱订单未填写' }, { label: '下单日期', value: detailOrder.order_date || '历史未记录' }, { label: '计划交期', value: detailOrder.planned_date || '待确认' }, { label: '当前采购版本', value: detailOrder.document_no }]" :rows="detailOrder.lines.map(line => ({ id: line.id, label: line.packaging_type, childNo: line.child_no, quality: line.paper_quality, specification: supplierPaperSpecification(line), unit: line.unit, rule: '', required: Number(line.required_quantity), received: Number(line.received_quantity), remaining: Math.max(0, Number(line.required_quantity) - Number(line.received_quantity)), progress: 0, note: line.shipping_blocked_reason, processNote: line.process_note, inTransit: Number(line.in_transit_quantity), remainingToShip: Number(line.remaining_to_ship), acceptance: Number(line.required_quantity) <= 0 ? '无需接单' : line.accepted ? '已确认' : '待确认', promised: Number(line.required_quantity) <= 0 ? '需求已归零' : line.promised_date || '未承诺' }))" supplier>
 <template #status>
               <p v-if="detailOrder.awaiting_issue" class="text-xs font-semibold text-amber-700">订单有尚未生成的变更，旧承诺暂停执行；请等待新版本生成后重新确认接单。</p><p v-else-if="!open(detailOrder)" class="text-xs text-slate-500">{{ detailOrder.status === 'COMPLETED' ? '订单已收齐' : '订单已取消' }}，不可接单或发货。</p>
               </template>
-</CartonOrderDetailContent><div v-if="detailPinned" class="flex justify-end"><button type="button" class="h-9 rounded-lg bg-teal-700 px-4 text-xs font-bold text-white" @click="purchaseSelection = { factoryId: detailOrder.factory_id, orderNo: detailOrder.order_no }">查看采购单</button></div>
-              <div class="flex flex-wrap gap-2"><button v-for="file in detailOrder.attachments" :key="file.id" type="button" class="rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-700" @click="download(file.id, detailOrder.factory_id, file.filename)">{{ file.filename }} · v{{ file.version }}</button></div>
-              <div v-if="detailPinned" data-testid="supplier-order-marks"><CartonMarkAssetLibrary :key="detailOrder.factory_id + detailOrder.id + detailOrder.issue_id" :factory-id="detailOrder.factory_id" :order-id="detailOrder.id" :supplier-issue-id="detailOrder.issue_id" supplier read-only /></div>
+</CartonOrderDetailContent>
+              <div v-if="detailPinned" data-testid="supplier-order-marks"><CartonQuickAssetLibrary :factory-id="detailOrder.factory_id" audience="supplier" :document-context="mainDocument(detailOrder)" /></div>
               <CartonSupplierPurchaseOrders v-if="purchaseSelection" :key="purchaseSelection.factoryId + purchaseSelection.orderNo" :factory-id="purchaseSelection.factoryId" :order-no="purchaseSelection.orderNo" @close="purchaseSelection = null" />
             </template>
-            <CartonSpecialRequests v-else-if="specialSelection" :key="specialSelection.factoryId + ':' + specialSelection.id + ':' + detailPinned" :factory-id="specialSelection.factoryId" :viewer-key="importContext" supplier supplier-read-only mode="detail" :request-id="detailPinned ? specialSelection.id : undefined" :preview-request="detailPinned ? undefined : detailSpecial || undefined" @changed="loadSpecialRequests" />
+            <CartonSpecialRequests v-else-if="specialSelection" :key="specialSelection.factoryId + ':' + specialSelection.id + ':' + detailPinned" :factory-id="specialSelection.factoryId" :viewer-key="importContext" supplier mode="detail" :request-id="detailPinned ? specialSelection.id : undefined" :preview-request="detailPinned ? undefined : detailSpecial || undefined" @changed="loadSpecialRequests" />
+            <template v-if="detailOrder" #footer><Button type="button" @click="openDetailPurchase">查看采购单</Button></template>
           </CartonOrderDetailDialog>
 
-          <CartonOrderDetailDialog v-if="canApprove && (acceptOrder || acceptSpecial)" :title="(acceptSpecial && specialSupplierAccepted(acceptSpecial) || acceptOrder && !acceptOrder.lines.some(needsAcceptance) ? '更新承诺交期' : '确认接单') + ' · ' + factoryDisplayName(acceptOrder?.factory_id || acceptSpecial!.factory_id)" :description="acceptOrder ? acceptOrder.customer_name + ' · 合同 ' + acceptOrder.contract_no + ' · 货号 ' + acceptOrder.item_no : specialKinds[acceptSpecial!.kind] + ' · ' + acceptSpecial!.request_no + ' · ' + (acceptSpecial!.customer_name || '未关联客户')" :busy="busy" close-label="关闭接单窗口" @close="acceptSpecial ? closeSpecialAccept() : acceptOrderId = ''">
+          <CartonOrderDetailDialog v-if="canApprove && acceptOrder" :title="(!acceptOrder.lines.some(needsAcceptance) ? '更新承诺交期' : '确认接单') + ' · ' + factoryDisplayName(acceptOrder.factory_id)" :description="acceptOrder.order_no + ' · 客户 ' + (acceptOrder.customer_name || '未填写') + ' · 合同 ' + (acceptOrder.contract_no || '未填写') + ' · 货号 ' + (acceptOrder.item_no || '未填写')" :busy="busy" close-label="关闭接单窗口" @close="acceptOrderId = ''">
             <p v-if="error" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">{{ error }}</p><p v-if="message" role="status" class="rounded-lg border border-teal-200 bg-teal-50 p-3 text-xs text-teal-800">{{ message }}</p>
-            <template v-if="acceptOrder"><CartonSupplierAcceptanceFields :planned-date="acceptOrder.planned_date" :busy="busy" :disabled="!open(acceptOrder)" :lines="acceptOrder.lines.map(line => ({ id: line.id, label: line.packaging_type + ' · ' + line.child_no, description: line.paper_quality + ' · ' + line.specification + ' ' + line.dimension_unit + ' · 需求 ' + line.required_quantity + ' ' + line.unit, processNote: line.process_note, required: Number(line.required_quantity), accepted: line.accepted, promised: line.promised_date, date: dates[line.id] || '', dateLabel: line.child_no + ' 承诺交期', difference: promiseDifference(acceptOrder!.planned_date, dates[line.id] || '') }))" @date="(id, value) => { dates[id] = value; dirtyDates.add(id) }" @accept="id => { const line = acceptOrder!.lines.find(line => line.id === id); if (line) accept(acceptOrder!, line) }" /></template>
-            <template v-else-if="acceptSpecial"><CartonSupplierAcceptanceFields whole-order :planned-date="acceptSpecial.required_date" :busy="busy" :date-locked="specialRetries.has(acceptSpecialKey)" :accepted="specialSupplierAccepted(acceptSpecial)" :date="specialDates[acceptSpecialKey]!.date" :date-label="acceptSpecial.request_no + ' 整单承诺交期'" :difference="promiseDifference(acceptSpecial.required_date, specialDates[acceptSpecialKey]!.date)" :lines="acceptSpecial.lines.map((line, index) => ({ id: line.id || String(index), label: line.packaging_type, description: line.paper_quality + ' · ' + line.specification + ' ' + line.dimension_unit + ' · 需求 ' + line.quantity + ' ' + line.unit, required: Number(line.quantity), accepted: specialSupplierAccepted(acceptSpecial!), dateLabel: '', date: '' }))" @date="(_id, value) => { specialDates[acceptSpecialKey]!.date = value; specialDates[acceptSpecialKey]!.dirty = true }" />
-                <p v-if="specialRetries.has(acceptSpecialKey)" class="rounded-lg bg-amber-50 p-3 text-amber-900">上次提交结果未确认，日期与提交内容已保留；重试将核对同一次提交。<template v-if="specialRetries.get(acceptSpecialKey)?.source_id !== acceptSpecial.current_version_id">采购版本已替换，须先查看历史回执，不能直接重发旧版本。</template></p>
-                <p v-if="unresolvedSpecialRequests.has(acceptSpecialKey)" class="text-amber-900">旧版本提交结果仍待核实，旧版本不视为已同意；请在工作台查看历史回执。</p>
-                <button v-if="specialRetries.has(acceptSpecialKey) && specialRetries.get(acceptSpecialKey)?.source_id !== acceptSpecial.current_version_id" type="button" :disabled="busy" class="rounded-lg border border-amber-300 px-3 py-2 font-semibold text-amber-900" @click="useCurrentSpecialVersion(acceptSpecial)">已核对历史回执，处理当前版本</button>
-            </template>
-            <template #footer><template v-if="acceptSpecial"><button type="button" :disabled="busy || !specialApprovalAllowed(acceptSpecial) || !specialSupplierCanPromise(acceptSpecial) || (specialRetries.has(acceptSpecialKey) && specialRetries.get(acceptSpecialKey)?.source_id !== acceptSpecial.current_version_id)" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40" @click="saveSpecialAcceptance(acceptSpecial)">{{ busy ? '正在保存…' : specialRetries.has(acceptSpecialKey) ? '重试原接单提交' : specialSupplierAccepted(acceptSpecial) ? '保存承诺交期' : '确认接单' }}</button></template></template>
+            <template v-if="acceptOrder"><CartonSupplierAcceptanceFields :whole-order="wholePromise(acceptOrder)" :date="wholePromiseDates[acceptOrder.id]" date-label="整版承诺交期" :planned-date="acceptOrder.planned_date" :busy="busy" :disabled="!open(acceptOrder)" :lines="acceptOrder.lines.map(line => ({ id: line.id, label: line.packaging_type + ' · ' + line.child_no, description: line.paper_quality + ' · ' + supplierPaperSpecification(line) + ' · 需求 ' + line.required_quantity + ' ' + line.unit, processNote: line.process_note, required: Number(line.required_quantity), accepted: line.accepted, promised: line.promised_date, date: dates[line.id] || '', dateLabel: line.child_no + ' 承诺交期', difference: promiseDifference(acceptOrder!.planned_date, dates[line.id] || '') }))" @date="(id, value) => { if (wholePromise(acceptOrder!)) wholePromiseDates[acceptOrder!.id] = value; else { dates[id] = value; dirtyDates.add(id) } }" @accept="id => { const line = acceptOrder!.lines.find(line => line.id === id); if (line) accept(acceptOrder!, line) }" />
+              <button v-if="wholePromise(acceptOrder)" type="button" class="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white disabled:opacity-40" :disabled="busy || !open(acceptOrder) || !wholePromiseDates[acceptOrder.id]" @click="acceptWholeOrder(acceptOrder)">整版确认承诺交期</button></template>
           </CartonOrderDetailDialog>
 
           <DialogRoot :open="canApprove && bulkAcceptOpen" @update:open="value => { if (!value) bulkAcceptOpen = false }">
             <DialogOverlay class="fixed inset-0 z-[64] bg-slate-950/45" />
             <DialogContent class="fixed left-1/2 top-1/2 z-[65] flex max-h-[88vh] w-[calc(100%-2rem)] max-w-5xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" @interact-outside.prevent>
-              <div class="flex items-start justify-between border-b border-slate-200 p-5"><div><DialogTitle class="text-lg font-bold">批量确认接单 · {{ selectedSources.length }} 张订单</DialogTitle><DialogDescription class="mt-1 text-xs text-slate-500">正单纸品按厂区保存，样板／杂单逐张保存；各次保存独立生效。部分失败时保留未完成来源，重试不会重复提交已完成来源。</DialogDescription></div><button type="button" aria-label="关闭批量接单窗口" class="rounded-lg p-2 text-slate-500" @click="bulkAcceptOpen = false"><X class="size-4" /></button></div>
+              <div class="flex items-start justify-between border-b border-slate-200 p-5"><div><DialogTitle class="text-lg font-bold">批量确认接单 · {{ selectedSources.length }} 张订单</DialogTitle><DialogDescription class="mt-1 text-xs text-slate-500">按厂区保存。正单按纸品填写，样板与杂单每张填写统一日期。部分失败时保留未完成来源，重试不会重复提交已完成来源。</DialogDescription></div><button type="button" aria-label="关闭批量接单窗口" class="rounded-lg p-2 text-slate-500" @click="bulkAcceptOpen = false"><X class="size-4" /></button></div>
               <p v-if="error" role="alert" class="mx-5 mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">{{ error }}</p>
-              <div class="min-h-0 space-y-3 overflow-auto p-5"><div v-for="order in selectedOrders" :key="order.id" class="rounded-lg border border-slate-200 p-3"><h3 class="mb-2 text-sm font-bold">{{ factoryDisplayName(order.factory_id) }} · {{ order.customer_name }} · {{ order.contract_no }} · {{ order.item_no }}</h3><div v-for="line in order.lines.filter(needsAcceptance)" :key="line.id" class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 py-2 text-xs"><div class="min-w-0 flex-1 basis-64">
+              <div class="min-h-0 space-y-3 overflow-auto p-5"><div v-for="order in selectedOrders" :key="order.id" class="rounded-lg border border-slate-200 p-3"><h3 class="mb-2 text-sm font-bold">{{ factoryDisplayName(order.factory_id) }} · {{ order.customer_name }} · {{ order.contract_no }} · {{ order.item_no }}</h3><label v-if="wholePromise(order)" class="text-sm">整版承诺交期 <input v-model="wholePromiseDates[order.id]" type="date" :aria-label="`批量接单 ${order.order_no} 整版承诺交期`" :disabled="busy" class="ml-1 rounded-lg border px-2 py-1"></label><div v-for="line in order.lines.filter(needsAcceptance)" :key="line.id" class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 py-2 text-xs"><div class="min-w-0 flex-1 basis-64">
                 <span>{{ line.packaging_type }} · {{ line.child_no }} · 需求 {{ line.required_quantity }} {{ line.unit }}</span>
                 <CartonPaperProcessNote :note="line.process_note" />
-              </div><label>承诺交期 <input v-model="dates[line.id]" @input="dirtyDates.add(line.id)" type="date" :aria-label="`批量接单 ${line.child_no} 承诺交期`" :disabled="busy" class="ml-1 h-9 rounded-lg border border-slate-200 px-2"></label><p v-if="promiseDifference(order.planned_date, dates[line.id] || '')" role="status" class="w-full font-semibold text-amber-700">{{ promiseDifference(order.planned_date, dates[line.id] || '') }}</p></div></div>
-              <div v-for="row in selectedSpecialOrders" :key="selectionKey('SPECIAL', row)" class="rounded-lg border border-slate-200 p-3 text-xs"><h3 class="font-semibold">{{ factoryDisplayName(row.factory_id) }} · {{ specialKinds[row.kind] }} · {{ row.request_no }}</h3><p class="mt-1 text-slate-600">本版本全部纸品共用一个承诺交期。</p><label class="mt-2 block">承诺交期<input v-model="specialDates[selectionKey('SPECIAL', row)]!.date" type="date" :aria-label="`批量接单 ${row.request_no} 整单承诺交期`" :disabled="busy || specialRetries.has(selectionKey('SPECIAL', row))" class="ml-2 h-9 rounded-lg border border-slate-200 px-2" @input="specialDates[selectionKey('SPECIAL', row)]!.dirty = true"></label><p v-if="specialRetries.has(selectionKey('SPECIAL', row))" class="mt-2 text-amber-900">上次结果未确认，重试保留原日期与同一次提交。</p></div></div>
+              </div><label v-if="!wholePromise(order)">承诺交期 <input v-model="dates[line.id]" @input="dirtyDates.add(line.id)" type="date" :aria-label="`批量接单 ${line.child_no} 承诺交期`" :disabled="busy" class="ml-1 h-9 rounded-lg border border-slate-200 px-2"></label><p v-if="promiseDifference(order.planned_date, dates[line.id] || '')" role="status" class="w-full font-semibold text-amber-700">{{ promiseDifference(order.planned_date, dates[line.id] || '') }}</p></div></div>
+              </div>
               <div class="flex justify-end gap-2 border-t border-slate-200 p-4"><button type="button" :disabled="busy" class="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold" @click="bulkAcceptOpen = false">取消</button><button type="button" :disabled="busy" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-bold text-white disabled:opacity-40" @click="confirmBulkAccept">{{ busy ? '正在确认…' : '确认所选订单接单' }}</button></div>
             </DialogContent>
           </DialogRoot>
@@ -2010,11 +1924,11 @@ async function download(id: string, factoryId: string, filename: string) {
                 <label class="block text-sm font-semibold">选择送货明细表（.xls / .xlsx）<input type="file" accept=".xls,.xlsx" :disabled="busy" class="mt-2 block w-full rounded-lg border border-slate-200 p-2 text-xs" @change="onDeliveryFile"></label>
                 <p v-if="busy" role="status" class="text-sm text-teal-700">正在处理送货单…</p>
                 <p v-if="error" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{{ error }}</p>
-                <button v-if="importPreview?.groups.some(group => group.rows.some(row => row.candidates?.length || row.source_kind === 'SPECIAL' && row.unit_price_provided && Number(row.unit_price) === 0))" type="button" :disabled="busy" class="rounded-lg border border-teal-300 px-3 py-2 text-xs text-teal-800" @click="recheckImportChoices">重新校验订单选择</button><p v-if="importChoicesDirty" class="text-xs text-amber-700">订单选择已改变，请重新校验后提交。</p><p v-if="importPreview" class="text-xs text-slate-600">{{ importPreview.filename }} · 共 {{ importPreview.row_count }} 行 · {{ importPreview.groups.length }} 张送货单；无单候选将送仓库逐条核实，确认发货不等于入库。</p>
+                <button v-if="importPreview?.groups.some(group => group.rows.some(row => row.candidates?.length || importNeedsOrderReview(row) && row.unit_price_provided && Number(row.unit_price) === 0))" type="button" :disabled="busy" class="rounded-lg border border-teal-300 px-3 py-2 text-xs text-teal-800" @click="recheckImportChoices">重新校验订单选择</button><p v-if="importChoicesDirty" class="text-xs text-amber-700">订单选择已改变，请重新校验后提交。</p><p v-if="importPreview" class="text-xs text-slate-600">{{ importPreview.filename }} · 共 {{ importPreview.row_count }} 行 · {{ importPreview.groups.length }} 张送货单；无单候选将送仓库逐条核实，确认发货不等于入库。</p>
                 <section v-for="group in importPreview?.groups ?? []" :key="importNoteKey(group)" class="rounded-xl border p-3" :class="importGroupReady(group) ? 'border-teal-200' : 'border-amber-200 bg-amber-50/40'">
                   <div class="flex flex-wrap items-center gap-3 text-sm"><input v-model="selectedImportNotes" :value="importNoteKey(group)" type="checkbox" :disabled="!importGroupReady(group) || busy" :aria-label="`确认送货单 ${group.delivery_note_no || '未填单号'}`" class="size-4 accent-teal-700"><b>{{ group.delivery_note_no || '未填送货单号' }}</b><span>{{ factoryDisplayName(group.factory_id) }} · {{ group.delivery_date || '未填日期' }}</span><span :class="importGroupReady(group) ? 'text-teal-700' : 'text-amber-700'" class="font-semibold">{{ importModes[importNoteKey(group)] === 'EXISTING_RECEIPT' && group.receipt_link_ready ? '后补凭证 · 仅关联已有入库' : group.ready ? group.rows.some(row => row.status === 'AD_HOC_REVIEW') ? '可发货 · 含仓库待核实无单纸品' : '可确认发货' : '需核对' }}</span></div>
                   <div v-if="group.receipt_link_ready" class="mt-3 rounded-lg bg-teal-50 p-3 text-xs text-teal-900"><p>发现 {{ group.existing_receipt_count }} 张可匹配的已入库记录。若本单是已手动收料的后补凭证，请选择仅关联；确为新一批到货才选择新发货。</p><label class="mt-2 flex items-center gap-2">提交方式<select v-model="importModes[importNoteKey(group)]" :aria-label="`送货单 ${group.delivery_note_no} 提交方式`" :disabled="busy" class="rounded border bg-white p-2"><option value="SHIPMENT" :disabled="!group.ready">新发货，等待仓库验收</option><option value="EXISTING_RECEIPT">后补凭证，仅关联已有入库</option></select></label><p class="mt-2">{{ group.manual_delivery_id ? '已匹配原手工收料，确认后补入供应商原价；价格变化通知仓库，数量和验收日期保留。' : '由仓库确认关联原收料；采用供应商原价并通知仓库，数量和验收日期保留。' }}</p></div><p v-for="issue in group.issues" :key="issue" class="mt-2 text-xs text-amber-700">{{ issue }}</p>
-                  <div class="mt-2 overflow-x-auto carton-table-wrap"><table class="w-full min-w-[960px] text-left text-xs carton-table-fit"><thead class="bg-slate-50 text-slate-600"><tr><th class="p-2">原表位置</th><th class="p-2">客户单号 / 客户料号</th><th class="whitespace-nowrap p-2">纸品类型</th><th class="p-2">纸质 / 规格</th><th class="p-2">发货量</th><th class="p-2">送货单价</th><th class="p-2">匹配订单 / 纸品</th><th class="p-2">校验</th></tr></thead><tbody><tr v-for="row in group.rows" :key="`${row.source_sheet}-${row.source_row}`" class="border-t border-slate-100"><td data-label="原表位置" class="p-2">{{ row.source_sheet }} · {{ row.source_row }}</td><td data-label="客户单号 / 客户料号" class="p-2">{{ row.contract_no || '—' }} / {{ row.item_no || '—' }}</td><td data-label="纸品类型" class="whitespace-nowrap p-2">{{ row.packaging_type || '未填写' }}</td><td data-label="纸质 / 规格" class="p-2">{{ row.paper_quality || '未填写' }} · {{ row.specification || '未填写' }}</td><td data-label="发货量" class="p-2">{{ row.delivered_quantity }}</td><td data-label="送货单价" class="p-2">{{ row.unit_price_provided === false || row.unit_price == null ? '未填写' : row.unit_price }}<label v-if="row.source_kind === 'SPECIAL' && row.unit_price_provided && Number(row.unit_price) === 0" class="mt-2 flex items-center gap-1"><input v-model="importFreeConfirmations[importRowKey(row)]" type="checkbox" :disabled="busy" :aria-label="`${row.source_sheet} 第${row.source_row}行确认免费`" @change="importChoicesDirty = true; selectedImportNotes = []" />确认本行免费</label></td><td data-label="匹配订单 / 纸品" class="p-2"><span v-if="row.source_kind === 'SPECIAL'">{{ row.order_kind === 'SAMPLE' ? '样板' : '杂单' }} · </span>{{ row.order_no || (row.status === 'AD_HOC_REVIEW' ? '无单待仓库核实' : '未匹配') }} {{ row.child_no }}<label v-if="row.candidates?.length" class="mt-2 block">对应订单<select v-model="importChoices[importRowKey(row)]" :disabled="busy" :aria-label="`${row.source_sheet} 第${row.source_row}行对应订单`" class="mt-1 w-full rounded border bg-white p-2" @change="importChoicesDirty = true; selectedImportNotes = []"><option value="">请选择对应订单</option><option v-for="candidate in row.candidates" :key="`${candidate.order_line_id}|${candidate.issue_id}`" :value="`${candidate.order_line_id}|${candidate.issue_id}`">{{ candidate.document_no || candidate.order_no }} · {{ candidate.replenishment ? candidate.responsibility === 'SUPPLIER' ? '补单 · 供应商责任免费' : '补单 · 我方责任计费' : candidate.order_kind === 'SAMPLE' ? '样板' : candidate.order_kind === 'MISC' ? '杂单' : '普通采购' }} · PO {{ candidate.customer_po || '未填写' }} · 交期 {{ candidate.planned_date }} · 未送 {{ candidate.remaining_to_ship }} {{ candidate.unit }}</option></select></label></td><td data-label="校验" class="p-2" :class="importModes[importNoteKey(group)] === 'EXISTING_RECEIPT' && group.receipt_link_ready ? 'text-teal-700' : row.status === 'READY' ? 'text-teal-700' : row.status === 'AD_HOC_REVIEW' ? 'text-amber-700' : 'text-red-700'"><CartonImportDifference :message="importModes[importNoteKey(group)] === 'EXISTING_RECEIPT' && group.receipt_link_ready ? '已匹配原入库凭证，等待仓库选择并关联' : row.reason" /></td></tr></tbody></table></div>
+                  <div class="mt-2 overflow-x-auto carton-table-wrap"><table class="w-full min-w-[960px] text-left text-xs carton-table-fit"><thead class="bg-slate-50 text-slate-600"><tr><th class="p-2">原表位置</th><th class="p-2">客户单号 / 客户料号</th><th class="whitespace-nowrap p-2">纸品类型</th><th class="p-2">纸质 / 规格</th><th class="p-2">发货量</th><th class="p-2">送货单价</th><th class="p-2">匹配订单 / 纸品</th><th class="p-2">校验</th></tr></thead><tbody><tr v-for="row in group.rows" :key="`${row.source_sheet}-${row.source_row}`" class="border-t border-slate-100"><td data-label="原表位置" class="p-2">{{ row.source_sheet }} · {{ row.source_row }}</td><td data-label="客户单号 / 客户料号" class="p-2">{{ row.contract_no || '—' }} / {{ row.item_no || '—' }}</td><td data-label="纸品类型" class="whitespace-nowrap p-2">{{ row.packaging_type || '未填写' }}</td><td data-label="纸质 / 规格" class="p-2">{{ row.paper_quality || '未填写' }} · {{ row.specification || '未填写' }}</td><td data-label="发货量" class="p-2">{{ row.delivered_quantity }}</td><td data-label="送货单价" class="p-2">{{ row.unit_price_provided === false || row.unit_price == null ? '未填写' : row.unit_price }}<label v-if="importNeedsOrderReview(row) && row.unit_price_provided && Number(row.unit_price) === 0" class="mt-2 flex items-center gap-1"><input v-model="importFreeConfirmations[importRowKey(row)]" type="checkbox" :disabled="busy" :aria-label="`${row.source_sheet} 第${row.source_row}行确认免费`" @change="importChoicesDirty = true; selectedImportNotes = []" />确认本行免费</label></td><td data-label="匹配订单 / 纸品" class="p-2"><span v-if="importNeedsOrderReview(row)">{{ row.order_kind === 'SAMPLE' ? '样板' : '杂单' }} · </span>{{ row.order_no || (row.status === 'AD_HOC_REVIEW' ? '无单待仓库核实' : '未匹配') }} {{ row.child_no }}<label v-if="row.candidates?.length" class="mt-2 block">对应订单<select v-model="importChoices[importRowKey(row)]" :disabled="busy" :aria-label="`${row.source_sheet} 第${row.source_row}行对应订单`" class="mt-1 w-full rounded border bg-white p-2" @change="importChoicesDirty = true; selectedImportNotes = []"><option value="">请选择对应订单</option><option v-for="candidate in row.candidates" :key="`${candidate.order_line_id}|${candidate.issue_id}`" :value="`${candidate.order_line_id}|${candidate.issue_id}`">{{ candidate.document_no || candidate.order_no }} · {{ candidate.replenishment ? candidate.responsibility === 'SUPPLIER' ? '补单 · 供应商责任免费' : '补单 · 我方责任计费' : candidate.order_kind === 'SAMPLE' ? '样板' : candidate.order_kind === 'MISC' ? '杂单' : '普通采购' }} · PO {{ candidate.customer_po || '未填写' }} · 交期 {{ candidate.planned_date }} · 未送 {{ candidate.remaining_to_ship }} {{ candidate.unit }}</option></select></label></td><td data-label="校验" class="p-2" :class="importModes[importNoteKey(group)] === 'EXISTING_RECEIPT' && group.receipt_link_ready ? 'text-teal-700' : row.status === 'READY' ? 'text-teal-700' : row.status === 'AD_HOC_REVIEW' ? 'text-amber-700' : 'text-red-700'"><CartonImportDifference :message="importModes[importNoteKey(group)] === 'EXISTING_RECEIPT' && group.receipt_link_ready ? '已匹配原入库凭证，等待仓库选择并关联' : row.reason" /></td></tr></tbody></table></div>
                 </section>
               </div>
               <div class="flex justify-end gap-2 border-t border-slate-200 p-4"><button type="button" :disabled="busy" class="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold" @click="closeDeliveryImport">取消</button><button type="button" :disabled="busy || importChoicesDirty || !selectedImportNotes.length" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-bold text-white disabled:opacity-40" @click="confirmDeliveryImport">确认 {{ selectedImportNotes.length }} 张送货单{{ selectedImportNotes.some(key => importModes[key] === 'EXISTING_RECEIPT') ? '（含后补凭证）' : '发货' }}</button></div>
@@ -2051,18 +1965,20 @@ async function download(id: string, factoryId: string, filename: string) {
                 <template v-if="selectedDocuments.some(row => row.is_cancellation)">取消采购通知请下载核对，并在东康系统停止或关闭原单。</template>
               </p>
             </div>
-            <CartonFilterBar label="供应商单据筛选" >
-<label >厂区<select v-model="documentFactory" aria-label="单据厂区筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部厂区</option><option v-for="item in memberships" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }}</option></select></label>
-<label >类型<select v-model="documentKind" aria-label="单据类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部类型</option><option value="PURCHASE">采购单</option><option value="DELIVERY">送货单</option></select></label>
-<label >业务类型<select v-model="documentBusinessKind" aria-label="单据业务类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部业务类型</option><option value="REGULAR">正单</option><option value="SAMPLE">样板</option><option value="MISC">杂单</option><option value="UNKNOWN">待分类</option></select></label>
-<label >状态<select v-model="documentStatus" aria-label="单据状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部状态</option><option value="已生成">已生成</option><option value="SENT">待仓库确认</option><option value="RECEIVED">已核实</option><option value="RECEIPT_REVERSED">收料已冲销，待更正</option><option value="NOT_RECEIVED">仓库未收到</option></select></label>
-<label>东康模板<select v-model="documentImportStatus" aria-label="东康模板导出筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部记录</option><option value="UNEXPORTED">未导出</option><option value="EXPORTED">已导出</option></select></label>
-<label class="text-xs">日期从 <input v-model="documentDateFrom" type="date" aria-label="单据日期开始" class="h-9 rounded-lg border border-slate-200 px-2"></label>
-<label class="text-xs">至 <input v-model="documentDateTo" type="date" aria-label="单据日期结束" class="h-9 rounded-lg border border-slate-200 px-2"></label>
-
-<template #actions><button type="button" class="h-9 rounded-lg border border-slate-200 px-3 text-xs" @click="clearDocumentFilters">清空筛选</button></template>
-
-</CartonFilterBar>
+            <CartonFilterBar label="供应商单据筛选" :active-more="[documentImportStatus, documentDateFrom, documentDateTo]">
+              <label >厂区<select v-model="documentFactory" aria-label="单据厂区筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部厂区</option><option v-for="item in memberships" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }}</option></select></label>
+              <label >类型<select v-model="documentKind" aria-label="单据类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部类型</option><option value="PURCHASE">采购单</option><option value="DELIVERY">送货单</option></select></label>
+              <label >业务类型<select v-model="documentBusinessKind" aria-label="单据业务类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部业务类型</option><option value="REGULAR">正单</option><option value="SAMPLE">样板</option><option value="MISC">杂单</option><option value="UNKNOWN">待分类</option></select></label>
+              <label >状态<select v-model="documentStatus" aria-label="单据状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部状态</option><option value="已生成">已生成</option><option value="SENT">待仓库确认</option><option value="RECEIVED">已核实</option><option value="RECEIPT_REVERSED">收料已冲销，待更正</option><option value="NOT_RECEIVED">仓库未收到</option></select></label>
+              <template #more>
+                <label>东康模板<select v-model="documentImportStatus" aria-label="东康模板导出筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部记录</option><option value="UNEXPORTED">未导出</option><option value="EXPORTED">已导出</option></select></label>
+                <label class="text-xs">日期从 <input v-model="documentDateFrom" type="date" aria-label="单据日期开始" class="h-9 rounded-lg border border-slate-200 px-2"></label>
+                <label class="text-xs">至 <input v-model="documentDateTo" type="date" aria-label="单据日期结束" class="h-9 rounded-lg border border-slate-200 px-2"></label>
+              </template>
+              <template #actions>
+                <button type="button" @click="clearDocumentFilters">清空筛选</button>
+              </template>
+            </CartonFilterBar>
             <p v-if="documentReadError" role="alert" class="m-3 flex flex-wrap items-center gap-2 rounded-lg bg-red-50 p-3 text-xs text-red-700">单据读取失败：{{ documentReadError }}<button type="button" class="rounded-lg border border-red-200 bg-white px-3 py-1.5 font-semibold" @click="loadExtra('documents')">重新读取单据</button></p>
             <div class="flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-2 text-xs"><span aria-live="polite">{{ extraLoadingState.documents ? '正在读取单据…' : documentReadError ? documents.length ? `已读取厂区中符合条件的单据 ${filteredDocuments.length} 张` : '单据数量暂不可用' : `单据 ${filteredDocuments.length} / ${documents.length} 张` }}</span><span>已选 {{ selectedDocuments.length }} 张单据 · {{ mergedDocumentOrders.length }} 张订单<template v-if="hiddenDocumentSelectionCount">（筛选外 {{ hiddenDocumentSelectionCount }} 张单据）</template></span><span class="text-slate-500">一次最多 100 张单据</span><button type="button" :disabled="!selectedDocumentKeys.length" class="text-slate-500 disabled:opacity-40" @click="selectedDocumentKeys = []">清空选择</button></div>
             <div class="overflow-x-auto carton-table-wrap"><table class="w-full min-w-[980px] text-left text-xs carton-table-fit"><thead class="bg-slate-50 font-bold text-slate-600"><tr><th class="px-4 py-3"><input type="checkbox" aria-label="全选当前筛选单据" :checked="allVisibleDocumentsSelected" :disabled="busy" @change="toggleVisibleDocuments($event)"></th><th class="px-3 py-3">类型</th><th class="px-3 py-3">送货厂区</th><th class="px-3 py-3">单据号</th><th class="px-3 py-3">日期</th><th class="px-3 py-3">包含订单</th><th class="px-3 py-3">纸品条数</th><th class="px-3 py-3">状态</th><th class="px-3 py-3">是否接单</th><th class="px-3 py-3">导出记录</th><th class="px-3 py-3 text-right">操作</th></tr></thead><tbody class="divide-y divide-slate-100"><tr v-for="row in filteredDocuments" :key="documentKey(row)" :class="[busy ? '' : 'cursor-pointer hover:bg-teal-50/50', { 'bg-teal-50': selectedDocumentKeys.includes(documentKey(row)) }]" @click="selectDocumentRow"><td data-label="选择" class="px-4 py-3"><input :checked="selectedDocumentKeys.includes(documentKey(row))" type="checkbox" :aria-label="`选择单据 ${row.document_no}`" :disabled="busy" @change="toggleDocument(row, $event)"></td><td data-label="类型" class="px-3 py-3">{{ row.kind === 'PURCHASE' ? (row.is_cancellation ? '取消采购通知' : row.is_batch ? '合并采购单' : '采购单') : '送货单' }}</td><td data-label="送货厂区" class="px-3 py-3">{{ factoryDisplayName(row.factory_id) }}</td><td data-label="单据号" class="px-3 py-3 font-bold">{{ row.document_no }}</td><td data-label="日期" class="px-3 py-3">{{ row.date }}</td><td data-label="包含订单" class="px-3 py-3">{{ row.orders.length }} 张订单<span v-if="row.unmatched_line_count"> · {{ row.unmatched_line_count }} 条无单纸品</span><span v-if="row.orders.some(item => item.contract_no?.trim())"> · {{ row.orders.map(item => item.contract_no?.trim()).filter(Boolean).join('、') }}</span><p class="mt-1 text-slate-500">{{ documentBusinessLabel(row) }}</p></td><td data-label="纸品条数" class="px-3 py-3">{{ row.lines.length }}</td><td data-label="状态" class="px-3 py-3">{{ row.status === 'RECEIPT_REVERSED' ? '收料已冲销，待更正' : row.status === 'SENT' ? '待仓库确认' : row.status === 'RECEIVED' ? '已核实' : row.status === 'NOT_RECEIVED' ? '仓库未收到' : row.status }}</td><td data-label="是否接单" class="px-3 py-3" :aria-label="`${row.document_no} 接单状态`"><span :class="row.supplier_acceptance?.status === 'ACCEPTED' ? 'text-emerald-700' : 'text-amber-700'">{{ row.kind === 'PURCHASE' ? row.supplier_acceptance?.label || '接单状态待核实' : '—' }}</span><p v-if="row.kind === 'PURCHASE' && row.supplier_acceptance" class="mt-1 text-slate-500">{{ row.supplier_acceptance.accepted_line_count }}/{{ row.supplier_acceptance.total_line_count }} 条已接</p></td><td data-label="导出记录" class="px-3 py-3">
@@ -2091,17 +2007,22 @@ async function download(id: string, factoryId: string, filename: string) {
         </template>
 
         <template v-else-if="activeTab === 'activity'">
-          <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm"><div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-4"><div><h2 class="text-base font-bold">操作日志</h2><p class="mt-1 text-xs text-slate-500">显示本供应商可见订单的采购生成、接单、送货与仓库反馈。</p></div><div class="flex gap-2"><select v-model="activityFactory" aria-label="操作日志厂区筛选" class="h-9 rounded-lg border border-slate-200 px-2 text-xs"><option value="">全部厂区</option><option v-for="item in memberships" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }}</option></select></div></div><CartonFilterBar label="供应商日志筛选" >
-<label>操作类型<select v-model="activityEvent" aria-label="供应商日志操作类型" class="ml-2 h-9 rounded-lg border px-2"><option value="">全部类型</option><option v-for="(label, code) in activityTypes" :key="code" :value="code">{{ label }}</option></select></label>
-<label>操作日期从<input v-model="activityFrom" type="date" aria-label="供应商日志起始日期" class="ml-2 h-9 rounded-lg border px-2"></label>
-<label>至<input v-model="activityTo" type="date" aria-label="供应商日志结束日期" class="ml-2 h-9 rounded-lg border px-2"></label>
-<label >排序<select v-model="activitySort" aria-label="供应商日志排序" class="h-9 rounded-lg border px-2"><option value="DESC">最新操作优先</option><option value="ASC">最早操作优先</option></select></label>
-
-<template #actions><button type="button" class="h-9 rounded-lg border px-3" @click="clearActivityFilters">清除筛选</button>
-<button type="button" class="h-9 rounded-lg border px-3" @click="activitySort = 'DESC'">恢复默认排序</button>
- <button type="button" class="h-9 rounded-lg border px-3" :disabled="extraLoadingState.activity" @click="loadActivity()">刷新</button></template>
-<template #footer><span aria-live="polite">{{ extraLoadingState.activity ? '读取中…' : activityReadError ? '日志数量暂不可用' : `共 ${activityTotal} 条` }}</span></template>
-</CartonFilterBar><p v-if="activityReadError" role="alert" class="m-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">操作日志读取失败：{{ activityReadError }}</p><div class="overflow-x-auto carton-table-wrap"><table class="w-full min-w-[700px] text-left text-xs carton-table-fit"><thead class="bg-slate-50 text-slate-600"><tr><th class="p-3">时间</th><th class="p-3">厂区</th><th class="p-3">操作</th><th class="p-3">单据 / 订单</th><th class="p-3">操作人</th></tr></thead><tbody class="divide-y divide-slate-100"><tr v-for="row in filteredActivity" :key="row.id"><td data-label="时间" class="p-3">{{ row.created_at }}</td><td data-label="厂区" class="p-3">{{ factoryDisplayName(row.factory_id) }}</td><td data-label="操作" class="p-3 font-semibold">{{ row.action }}</td><td data-label="单据 / 订单" class="p-3">{{ row.reference_no }}</td><td data-label="操作人" class="p-3">{{ row.actor_name }}</td></tr><tr v-if="!filteredActivity.length && !extraLoadingState.activity && !activityReadError"><td colspan="5" class="p-10 text-center text-slate-500">暂无相关操作记录</td></tr></tbody></table></div><div class="flex items-center justify-end gap-3 border-t p-3 text-xs"><button type="button" :disabled="extraLoadingState.activity || Boolean(activityReadError) || activityPage <= 1" class="rounded-lg border px-3 py-2 disabled:opacity-40" @click="activityPage--">上一页</button><span v-if="!activityReadError && !extraLoadingState.activity">第 {{ activityPage }} / {{ Math.max(1, Math.ceil(activityTotal / 50)) }} 页</span><button type="button" :disabled="extraLoadingState.activity || Boolean(activityReadError) || activityPage * 50 >= activityTotal" class="rounded-lg border px-3 py-2 disabled:opacity-40" @click="activityPage++">下一页</button></div></section>
+          <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm"><div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-4"><div><h2 class="text-base font-bold">操作日志</h2><p class="mt-1 text-xs text-slate-500">显示本供应商可见订单的采购生成、接单、送货与仓库反馈。</p></div><div class="flex gap-2"><select v-model="activityFactory" aria-label="操作日志厂区筛选" class="h-9 rounded-lg border border-slate-200 px-2 text-xs"><option value="">全部厂区</option><option v-for="item in memberships" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }}</option></select></div></div><CartonFilterBar label="供应商日志筛选" :active-more="[activitySort !== 'DESC']">
+            <label>操作类型<select v-model="activityEvent" aria-label="供应商日志操作类型" class="ml-2 h-9 rounded-lg border px-2"><option value="">全部类型</option><option v-for="(label, code) in activityTypes" :key="code" :value="code">{{ label }}</option></select></label>
+            <label>操作日期从<input v-model="activityFrom" type="date" aria-label="供应商日志起始日期" class="ml-2 h-9 rounded-lg border px-2"></label>
+            <label>至<input v-model="activityTo" type="date" aria-label="供应商日志结束日期" class="ml-2 h-9 rounded-lg border px-2"></label>
+            <template #more>
+              <button type="button" @click="activitySort = 'DESC'">恢复默认排序</button>
+              <label >排序<select v-model="activitySort" aria-label="供应商日志排序" class="h-9 rounded-lg border px-2"><option value="DESC">最新操作优先</option><option value="ASC">最早操作优先</option></select></label>
+            </template>
+            <template #actions>
+              <button type="button" @click="clearActivityFilters">清空筛选</button>
+            </template>
+            <template #toolbar>
+              <button type="button" :disabled="extraLoadingState.activity" @click="loadActivity()">刷新</button>
+            </template>
+            <template #footer><span aria-live="polite">{{ extraLoadingState.activity ? '读取中…' : activityReadError ? '日志数量暂不可用' : `共 ${activityTotal} 条` }}</span></template>
+          </CartonFilterBar><p v-if="activityReadError" role="alert" class="m-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">操作日志读取失败：{{ activityReadError }}</p><div class="overflow-x-auto carton-table-wrap"><table class="w-full min-w-[700px] text-left text-xs carton-table-fit"><thead class="bg-slate-50 text-slate-600"><tr><th class="p-3">时间</th><th class="p-3">厂区</th><th class="p-3">操作</th><th class="p-3">单据 / 订单</th><th class="p-3">操作人</th></tr></thead><tbody class="divide-y divide-slate-100"><tr v-for="row in filteredActivity" :key="row.id"><td data-label="时间" class="p-3">{{ row.created_at }}</td><td data-label="厂区" class="p-3">{{ factoryDisplayName(row.factory_id) }}</td><td data-label="操作" class="p-3 font-semibold">{{ row.action }}</td><td data-label="单据 / 订单" class="p-3">{{ row.reference_no }}</td><td data-label="操作人" class="p-3">{{ row.actor_name }}</td></tr><tr v-if="!filteredActivity.length && !extraLoadingState.activity && !activityReadError"><td colspan="5" class="p-10 text-center text-slate-500">暂无相关操作记录</td></tr></tbody></table></div><div class="flex items-center justify-end gap-3 border-t p-3 text-xs"><button type="button" :disabled="extraLoadingState.activity || Boolean(activityReadError) || activityPage <= 1" class="rounded-lg border px-3 py-2 disabled:opacity-40" @click="activityPage--">上一页</button><span v-if="!activityReadError && !extraLoadingState.activity">第 {{ activityPage }} / {{ Math.max(1, Math.ceil(activityTotal / 50)) }} 页</span><button type="button" :disabled="extraLoadingState.activity || Boolean(activityReadError) || activityPage * 50 >= activityTotal" class="rounded-lg border px-3 py-2 disabled:opacity-40" @click="activityPage++">下一页</button></div></section>
         </template>
       </section>
     </div>
@@ -2150,7 +2071,16 @@ async function download(id: string, factoryId: string, filename: string) {
 .supplier-order-table { width: 100%; table-layout: fixed; }
 .supplier-order-table th, .supplier-order-table :deep(td) { padding: 12px 8px; vertical-align: top; overflow-wrap: anywhere; }
 .supplier-order-table th:first-child, .supplier-order-table :deep(td:first-child) { padding-left: 12px; }
-.supplier-order-actions { text-align: right; }
+.supplier-order-table :deep(.supplier-order-actions) { vertical-align: middle; }
+.supplier-order-table :deep(.supplier-order-actions button) {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: 2rem;
+  padding-inline: .5rem;
+  white-space: nowrap;
+}
 .supplier-order-table :deep(summary) { white-space: normal; }
 @media (max-width: 1023px) {
   .supplier-order-table, .supplier-order-table tbody { display: block; }

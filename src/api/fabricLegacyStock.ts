@@ -30,6 +30,6 @@ export const fabricLegacyStockApi = {
   async preview(file: File, signal?: AbortSignal): Promise<LegacyStockPreview> {
     const input = new FormData()
     input.set('factory_id', 'huakang-c'); input.set('file', file)
-    return (await http.post<LegacyStockPreview>('/warehouse-operations/fabric/legacy-stock/preview', input, { signal })).data
+    return (await http.postForm<LegacyStockPreview>('/warehouse-operations/fabric/legacy-stock/preview', input, { signal })).data
   },
 }

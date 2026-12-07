@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appendOrderFiles } from '@/lib/customerOrderFiles'
 import { isCuttingPoTestBridgeEnabled } from '@/features/cutting-operations/poTestBridge'
 import { quantityReconciliationRowId } from '@/lib/customerOrderReconciliation'
 import {
@@ -33,6 +34,7 @@ import {
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { customerOrderApi } from '@/api/customerOrder'
+import { buzzbeeSchedule, importSummary } from '@/api/buzzbeeSchedule'
 import type { MappedCustomerCode } from '@/api/customerOrder'
 import { customerOrderLedgerApi } from '@/api/customerOrderLedger'
 import type { CustomerOrderLedgerLine } from '@/api/customerOrderLedger'
@@ -134,7 +136,7 @@ const CUSTOMER_PROFILES_BY_FACTORY: Record<string, CustomerOrderCustomerProfile[
       poDescription: 'EDU 文字或扫描 PDF、Excel PO（支持同 PO 修订版批量导入）',
       templateDescription: 'EDU 华兴排期底表',
       targetTemplate: 'HUAXING_EDU_NEW_ORDER_V1',
-      ruleDescription: '完整货号区分订单，ITEM按基础货号归组；接单表和正单评审表新单按导入顺序连续追加、统一蓝字。生产单号可手填，货期周末提前至周五，空白可保留。',
+      ruleDescription: '完整货号区分订单，ITEM按完整货号归组；接单表和正单评审表新单按导入顺序连续追加、统一蓝字。生产单号自动带入，可修改，货期周末提前至周五，空白可保留。',
     },
     {
       code: '360',
@@ -426,7 +428,7 @@ Object.entries(CUSTOMER_PROFILES_BY_FACTORY).forEach(([factoryId, profiles]) => 
         profile.ruleDescription = '按货号对应 ITEM 分类页，新正单在合计或取消区域之前追加并显示“正式PO”，沿用原明细格式。彩盒编号保留完整包装 REF 和版本，后接人工维护的系列、备注；原单、历史内容和人工字段保留。'
       }
       if (profile.code === 'edu') {
-        profile.ruleDescription = 'EDU保留完整货号，ITEM按基础货号归组到绿色备料行上方；接单表和正单评审表按导入顺序连续追加，新单统一蓝字。默认续编EDUHX，也可手填同一生产单号。货期周末提前至周五、验货期提前一周，空白可保留。先匹配扣数PO，否则扣同货号最后一条绿色行，重复单不再次扣料。'
+        profile.ruleDescription = 'EDU保留完整货号，ITEM按完整货号归组到绿色备料行上方；接单表和正单评审表按导入顺序连续追加，新单统一蓝字。默认续编EDUHX，也可手填同一生产单号。货期周末提前至周五、验货期提前一周，空白可保留。自动关联本次EDUHX编号的备料行，不扣无关旧备料；重复单不再次扣料。'
       }
     }
     if (profile.code === 'zuru') {
@@ -569,6 +571,8 @@ const props = defineProps<{
   initialCustomerCode?: string
   customerCodes?: readonly string[]
   localOnly?: boolean
+  integratedLedger?: boolean
+  initialLedgerView?: 'all' | 'needs_info'
 }>()
 
 const emit = defineEmits<{
@@ -595,6 +599,8 @@ const draggingUpload = ref<'po' | 'schedule' | null>(null)
 const selectedScheduleFile = ref('尚未选择河源业务统一排期')
 const receivedDate = ref(formatLocalDate(new Date()))
 const previewBatch = ref<CustomerOrderImportPreview | null>(null)
+const generationPending = computed(() => previewBatch.value?.generation_notice?.mode === 'pending')
+const hasPreviewDetails = computed(() => Boolean(previewBatch.value?.rows.some(row => row.row_role !== 'parent')))
 const parseFailureMessage = ref('')
 const exportFailureMessage = ref('')
 const saveFailureMessage = ref('')
@@ -839,6 +845,25 @@ const selectedReconciliationLine = computed(() => reconciliationCandidates.value
 const quantityReconciliationId = computed(() => quantityReconciliationRowId(
   previewBatch.value, sourceKind.value, reconciliation.value, selectedReconciliationLine.value, manualOverrides.value,
 ))
+// A receipt belongs to the exact reviewed inputs, including edits made during a request.
+const ledgerOutcome = ref<'saved' | 'partial' | 'previous' | null>(null)
+const confirmedOnlineSchedule = ref(false)
+let ledgerDraftRevision = 0
+let exportDraftRevision = 0
+function invalidateLedgerReceipt() {
+  ledgerDraftRevision += 1
+  ledgerOutcome.value = null
+  confirmedOnlineSchedule.value = false
+}
+watch([previewBatch, resolvedIssueKeys, manualOverrides, confirmationReason], () => {
+  if (!props.integratedLedger) return
+  invalidateLedgerReceipt()
+  exportDraftRevision += 1
+  scheduleGenerated.value = false
+  generatedScheduleBlob.value = null
+  exportFailureMessage.value = ''
+}, { flush: 'sync' })
+watch([sourceKind, reconciliation], invalidateLedgerReceipt, { deep: true, flush: 'sync' })
 const selectedPoFile = computed(() => {
   if (poFiles.value.length === 0) return '尚未选择 PO 文件'
   if (poFiles.value.length === 1) return poFiles.value[0]!.name
@@ -1125,16 +1150,31 @@ const generatedOutputDescription = computed(() => {
     ? `本批已人工确认/跳过 ${skippedIssueCount.value} 项。`
     : '本批没有人工确认或跳过项。'
   const passwordText = generatedPasswordRequired.value ? '工作簿打开密码为 2026。' : ''
-  return `已按 ${customerName} 映射处理 ${previewBatch.value?.po_file_count || poFiles.value.length} 份 PO，生成 ${targetTemplate}；源排期文件未被覆盖。${confirmationText}${passwordText}`
+  if (generationPending.value) return `已生成 ${customerName} 待核对文件。未识别来源及已识别结果见文件中的待核对页，请补充后核对；源排期文件未被覆盖。${passwordText}`
+  return `已根据本批 ${previewBatch.value?.po_file_count || poFiles.value.length} 份 PO 生成 ${customerName} 文件（${targetTemplate}）；请核对文件中的明细及提醒，源排期文件未被覆盖。${confirmationText}${passwordText}`
 })
 
-const canParseFiles = computed(() => Boolean(
-  selectedCustomer.value
-  && poFiles.value.length > 0
-  && scheduleFile.value
-  && receivedDate.value
-  && !fileOperationBusy.value,
-))
+const parseUnavailableReason = computed(() => {
+  if (fileOperationBusy.value) return fileOperationLabel.value
+  if (!selectedCustomer.value) return '请先选择客户'
+  if (!poFiles.value.length) return '请添加客户 PO 文件'
+  if (!scheduleFile.value) return '请添加客户现有排期文件'
+  if (!receivedDate.value) return '请填写来单日期'
+  return ''
+})
+const canParseFiles = computed(() => !parseUnavailableReason.value)
+
+function removeImportFile(kind: 'po' | 'schedule', index: number) {
+  if (fileOperationBusy.value) return
+  if (kind === 'po') poFiles.value = poFiles.value.filter((_, i) => i !== index)
+  else {
+    const remaining = [scheduleFile.value!, ...additionalSchedules.value].filter((_, i) => i !== index)
+    scheduleFile.value = remaining[0] ?? null
+    additionalSchedules.value = remaining.slice(1)
+    selectedScheduleFile.value = remaining.map(file => file.name).join('；') || '尚未选择河源业务统一排期'
+  }
+  clearPreviewState()
+}
 
 const traceFields = computed(() => {
   const row = traceRow.value
@@ -1272,8 +1312,29 @@ function isMacMetadataFile(file: File) {
   return pathParts.includes('__macosx') || baseName.startsWith('._') || baseName === '.ds_store'
 }
 
+const onlineSyncStatus = ref('')
+const onlineSyncBusy = ref(false)
+let syncSequence = 0
+const isOnlineBuzzBee = computed(() => !props.localOnly && props.factoryId === 'huaxing' && selectedCustomerCode.value === 'buzzbee')
+watch(isOnlineBuzzBee, () => { syncSequence++; onlineSyncStatus.value = ''; onlineSyncBusy.value = false })
+async function syncBuzzBeeFile(file: File) {
+  const seq = ++syncSequence
+  onlineSyncBusy.value = true
+  onlineSyncStatus.value = '正在同步至 BuzzBee 各客排期…'
+  try {
+    const settings = await buzzbeeSchedule.revisionSettings()
+    if (seq !== syncSequence) return
+    if (!settings.import_enabled) { onlineSyncStatus.value = '过渡期导入已关闭，当前文件仅用于 PO 处理。'; return }
+    const report = await buzzbeeSchedule.importFile(file, settings.import_token)
+    if (seq === syncSequence) onlineSyncStatus.value = importSummary(report)
+  } catch (error) {
+    if (seq === syncSequence) onlineSyncStatus.value = `线上排期同步失败：${getApiErrorMessage(error)}`
+  } finally { if (seq === syncSequence) onlineSyncBusy.value = false }
+}
+
 function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
-  if (files.length === 0) return
+  if (fileOperationBusy.value || files.length === 0) return
+  if (kind === 'schedule' && isOnlineBuzzBee.value && onlineSyncBusy.value) return
   if (!selectedCustomer.value) {
     notify('请先选择当前厂区的客户，再导入文件。')
     return
@@ -1282,14 +1343,6 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
   const ignoredMacFiles = files.filter(isMacMetadataFile)
   const usableFiles = files.filter((file) => !isMacMetadataFile(file))
   if (usableFiles.length === 0) {
-    clearPreviewState()
-    if (kind === 'po') {
-      poFiles.value = []
-    } else {
-      scheduleFile.value = null
-  additionalSchedules.value = []
-      selectedScheduleFile.value = '尚未选择河源业务统一排期'
-    }
     const fileName = ignoredMacFiles[0]?.name ?? '所选文件'
     notify(`已忽略 ${fileName}：这是 Mac 解压产生的隐藏资源文件，不是真实${kind === 'po' ? ' PO' : '排期'}。请选择同名且不带“._”前缀的文件。`)
     return
@@ -1309,22 +1362,21 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
     )
     return
   }
-  if (kind === 'po' && usableFiles.length > 30) {
-    notify(`单批最多导入30份PO，当前拖入 ${usableFiles.length} 份。`)
+  const selectedFiles = kind === 'po'
+    ? appendOrderFiles(poFiles.value, usableFiles)
+    : isZuru.value ? appendOrderFiles(scheduleFile.value ? [scheduleFile.value, ...additionalSchedules.value] : [], usableFiles) : usableFiles
+  if (selectedFiles.length > (kind === 'po' ? 30 : isZuru.value ? 10 : 1)) {
+    notify(kind === 'po' ? '单批最多导入30份PO，请先移除不需要的文件。'
+      : isZuru.value ? 'ZURU参照排期最多10份，请先移除不需要的文件。' : '客户排期每次使用1份，请选择最新版本。')
     return
   }
-  if (kind === 'schedule' && usableFiles.length > (isZuru.value ? 10 : 1)) {
-    notify(isZuru.value ? 'ZURU参照排期最多选择10份，合计不超过35MB。' : '客户排期每次只能导入1份，请重新拖入。')
-    return
-  }
-
-  if (kind === 'po') {
-    poFiles.value = usableFiles
-  } else {
-    const file = usableFiles[0]!
+  if (kind === 'po') poFiles.value = selectedFiles
+  else {
+    const file = selectedFiles[0]!
     scheduleFile.value = file
-    additionalSchedules.value = usableFiles.slice(1)
-    selectedScheduleFile.value = usableFiles.map(file => file.name).join("；")
+    if (isOnlineBuzzBee.value) void syncBuzzBeeFile(file)
+    additionalSchedules.value = selectedFiles.slice(1)
+    selectedScheduleFile.value = selectedFiles.map(file => file.name).join('；')
   }
   clearPreviewState()
   const ignoredMessage = ignoredMacFiles.length > 0
@@ -1332,7 +1384,7 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
     : ''
   notify(
     kind === 'po'
-      ? `${ignoredMessage}已选择 ${usableFiles.length} 份真实 PO；客户排期齐全后可批量解析。`
+      ? `${ignoredMessage}已选择 ${selectedFiles.length} 份真实 PO；客户排期齐全后可批量解析。`
       : `${ignoredMessage}已选择 ${usableFiles[0]!.name}；PO文件齐全后可批量解析。`,
   )
 }
@@ -1484,7 +1536,9 @@ async function parseSelectedFiles() {
     manualOverrideValues.value = {}
     warehouseUpload = { file: requestedScheduleFile, kind: 'UPLOADED', customer: customerCode, factory: requestedFactoryId }
     showWarehouseSync(preview.warehouse_sync, 'UPLOADED')
-    notify(`批量解析完成：${preview.po_file_count} 份PO、${preview.summary.total} 条明细，有提醒 ${preview.summary.warning} 条，可直接保存或生成。`)
+    notify(preview.generation_notice?.mode === 'pending'
+      ? `文件读取完成：${preview.po_file_count} 份 PO，已识别 ${preview.summary.total} 条明细，部分内容待核对，可先生成文件。`
+      : `批量解析完成：${preview.po_file_count} 份PO、${preview.summary.total} 条明细，有提醒 ${preview.summary.warning} 条，可直接保存或生成。`)
     navigate('preview')
   } catch (error) {
     if (requestId !== parseRequestSequence) return
@@ -1570,6 +1624,7 @@ async function confirmAndGenerateSchedule() {
   }
 
   const requestId = ++exportRequestSequence
+  const draftRevision = exportDraftRevision
   const requestedPreview = previewBatch.value
   const requestedPoFiles = [...poFiles.value]
   const requestedScheduleFile = scheduleFile.value
@@ -1583,6 +1638,17 @@ async function confirmAndGenerateSchedule() {
   exportFailureMessage.value = ''
   try {
     const customerCode = requestedPreview.customer_code as CustomerOrderCustomerCode
+    if (customerCode === 'buzzbee' && requestedFactoryId === 'huaxing' && confirmedOnlineSchedule.value) {
+      const blob = await buzzbeeSchedule.exportBlob()
+      if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision || !confirmedOnlineSchedule.value) return
+      generatedScheduleBlob.value = blob
+      generatedScheduleFileName.value = requestedScheduleFile.name.replace(/\.xlsx$/i, '') + '_线上排期.xlsx'
+      generatedPasswordRequired.value = false
+      scheduleGenerated.value = true
+      downloadGeneratedSchedule()
+      notify('已下载各客排期的当前版本。')
+      return
+    }
     const result = customerCode === 'dickie'
       ? await customerOrderApi.exportDickieBatch(
           requestedPoFiles,
@@ -1632,7 +1698,7 @@ async function confirmAndGenerateSchedule() {
           requestedConfirmationReason,
           requestedManualOverrides,
         )
-    if (requestId !== exportRequestSequence) return
+    if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision) return
     generatedScheduleBlob.value = result.blob
     generatedScheduleFileName.value = result.fileName
     generatedPasswordRequired.value = result.passwordRequired
@@ -1642,11 +1708,11 @@ async function confirmAndGenerateSchedule() {
     downloadGeneratedSchedule()
     notify(
       result.passwordRequired
-        ? `已生成并下载 ${result.fileName}；工作簿打开密码为 2026。`
-        : `已生成并下载 ${result.fileName}；原客户排期未被覆盖。`,
+        ? `已生成并下载${generationPending.value ? '待核对文件 ' : ' '}${result.fileName}；工作簿打开密码为 2026。`
+        : `已生成并下载${generationPending.value ? '待核对文件 ' : ' '}${result.fileName}；请核对文件中的明细及提醒，原客户排期未被覆盖。`,
     )
   } catch (error) {
-    if (requestId !== exportRequestSequence) return
+    if (requestId !== exportRequestSequence || draftRevision !== exportDraftRevision) return
     const message = `生成失败：${getApiErrorMessage(error)}`
     exportFailureMessage.value = message
     notify(message)
@@ -1735,12 +1801,17 @@ async function confirmAndSaveOrder() {
     notify('请先从“PO 与客户排期导入”完成真实解析。')
     return
   }
+  if (!hasPreviewDetails.value) {
+    notify('尚未识别到可保存的订单明细，可先生成待核对文件。')
+    return
+  }
 
   if (reconciliation.value.enabled && (!reconciliation.value.lineId || reconciliation.value.expectedRevision < 1 || reconciliation.value.reason.trim().length < 4)) {
     notify('关联已有订单时，请选择订单并填写至少 4 个字的核对原因。')
     return
   }
   const requestId = ++saveRequestSequence
+  const draftRevision = ledgerDraftRevision
   const requestedPreview = previewBatch.value
   const requestedFactoryId = props.factoryId
   const payload = new FormData()
@@ -1766,6 +1837,14 @@ async function confirmAndSaveOrder() {
   try {
     const result = await customerOrderLedgerApi.importConfirmed(requestedPreview.customer_code, payload)
     if (requestId !== saveRequestSequence || requestedFactoryId !== props.factoryId) return
+    if (props.integratedLedger && draftRevision !== ledgerDraftRevision) {
+      ledgerOutcome.value = 'previous'
+      saveFailureMessage.value = '提交期间核对内容已更改。请在台账核对先前版本的保存结果，再决定是否保存当前内容。'
+      return
+    }
+    ledgerOutcome.value = result.unapplied_count ? 'partial' : 'saved'
+    const sync = result.schedule_sync
+    confirmedOnlineSchedule.value = Boolean(sync?.initialized)
     warehouseUpload = null
     showWarehouseSync(result.warehouse_sync, 'GENERATED')
     if (result.warnings?.length) {
@@ -1775,17 +1854,29 @@ async function confirmAndSaveOrder() {
       ? `已处理匹配订单；${result.unapplied_count} 条取消未应用，未新增订单。请查看提示。`
       : result.reconciled_count > 0
       ? '订单已关联并更新原订单，原走货与版本记录已保留。'
-      : `订单已保存：新增 ${result.created_count} 条，已存在 ${result.existing_count} 条。${result.advisory_count ? `其中 ${result.advisory_count} 条有资料差异或缺项，已保留提醒。` : ""}`)
-    // Keep the source files and preview available for the separate Excel export.
+      : `订单已保存：新增 ${result.created_count} 条，已存在 ${result.existing_count} 条。${result.advisory_count ? `其中 ${result.advisory_count} 条有资料差异或缺项，已保留提醒。` : ""}${sync ? `各客排期新增 ${sync.added} 行，沿用 ${sync.reused} 行。` : ""}`)
+    return ledgerOutcome.value === 'saved'
   } catch (error) {
     if (requestId !== saveRequestSequence || requestedFactoryId !== props.factoryId) return
     // A missing response or gateway failure does not prove the atomic save rolled back.
     const status = isAxiosError(error) ? error.response?.status : undefined
     saveResultUnknown.value = !status || ![400, 401, 403, 404, 409, 413, 422, 429].includes(status)
-    saveFailureMessage.value = getApiErrorMessage(error)
+    const prefix = props.integratedLedger && draftRevision !== ledgerDraftRevision ? '先前版本的保存请求：' : ''
+    saveFailureMessage.value = prefix + getApiErrorMessage(error)
     notify(`${saveResultUnknown.value ? '保存结果待核对' : '订单保存未完成'}：${saveFailureMessage.value}`)
   } finally {
     if (requestId === saveRequestSequence) savingOrder.value = false
+  }
+}
+
+async function saveAndDownload() {
+  if (fileOperationBusy.value || ledgerOutcome.value || saveResultUnknown.value) return
+  if (!hasPreviewDetails.value) {
+    await confirmAndGenerateSchedule()
+    return
+  }
+  if (await confirmAndSaveOrder() && ledgerOutcome.value === 'saved') {
+    await confirmAndGenerateSchedule()
   }
 }
 
@@ -1863,6 +1954,9 @@ watch(receivedDate, (currentDate, previousDate) => {
 })
 
 onBeforeUnmount(() => {
+  parseRequestSequence += 1
+  saveRequestSequence += 1
+  exportRequestSequence += 1
   warehouseSyncSequence += 1
   warehouseSyncController?.abort()
   if (noticeTimer) window.clearTimeout(noticeTimer)
@@ -1943,7 +2037,7 @@ onBeforeUnmount(() => {
                 <span class="flow-card__icon flow-card__icon--green"><GitBranch aria-hidden="true" /></span>
                 <div>
                   <h3>已保存订单与走货台账</h3>
-                  <p>按客户、订单状态和走货状态查看本厂已保存订单；厂区总排期只显示这些公共字段。</p>
+                  <p>{{ integratedLedger ? '在订单台账按客户、走货状态或待补下发资料筛选全厂订单。' : '按客户、订单状态和走货状态查看本厂已保存订单；厂区总排期只显示这些公共字段。' }}</p>
                 </div>
               </div>
               <ol class="flow-steps">
@@ -1953,7 +2047,7 @@ onBeforeUnmount(() => {
                 <li><b>4</b><span>确认分批走货</span></li>
               </ol>
               <button type="button" class="flow-enter" @click="navigate('schedule')">
-                查看厂区总排期 <ArrowRight aria-hidden="true" />
+                {{ integratedLedger ? '查看全厂订单' : '查看厂区总排期' }} <ArrowRight aria-hidden="true" />
               </button>
             </article>
           </div>
@@ -1965,9 +2059,9 @@ onBeforeUnmount(() => {
               </header>
               <div class="quick-action-grid">
                 <button type="button" @click="navigate('import')"><FileUp aria-hidden="true" /><span>导入PO与排期</span></button>
-                <button type="button" @click="navigate('exceptions')"><ListChecks aria-hidden="true" /><span>查看异常提醒</span></button>
+                <button type="button" @click="navigate('exceptions')"><ListChecks aria-hidden="true" /><span>{{ integratedLedger ? '查看待处理订单' : '查看异常提醒' }}</span></button>
                 <button type="button" @click="navigate('ledger')"><Database aria-hidden="true" /><span>查看订单台账</span></button>
-                <button type="button" @click="navigate('schedule')"><GitBranch aria-hidden="true" /><span>查看厂区总排期</span></button>
+                <button v-if="!integratedLedger" type="button" @click="navigate('schedule')"><GitBranch aria-hidden="true" /><span>查看厂区总排期</span></button>
               </div>
             </article>
 
@@ -2048,7 +2142,7 @@ onBeforeUnmount(() => {
           <li :class="{ active: selectedCustomer && !poFiles.length }"><b>2</b><span>选择文件</span></li>
           <li><b>3</b><span>解析与映射</span></li>
           <li><b>4</b><span>预览与确认</span></li>
-          <li><b>5</b><span>输出客户排期</span></li>
+          <li><b>5</b><span>{{ integratedLedger ? '保存或导出' : '输出客户排期' }}</span></li>
         </ol>
 
         <div class="import-layout">
@@ -2065,9 +2159,9 @@ onBeforeUnmount(() => {
                 <span class="upload-card__type">文件 01 · 客户订单来源</span>
                 <div class="upload-card__icon"><FileSpreadsheet aria-hidden="true" /></div>
                 <h3>批量导入客户原始 PO</h3>
-                <p>{{ selectedCustomer ? `${selectedCustomer.poDescription}；单批最多30份，也可直接拖入此区域。` : '请先选择客户，系统才会开放对应的 PO 文件类型。' }}</p>
+                <p>{{ selectedCustomer ? `${selectedCustomer.poDescription}；可分次添加或拖入不同格式文件，单批最多30份。` : '请先选择客户，系统才会开放对应的 PO 文件类型。' }}</p>
                 <strong :title="selectedPoFileTitle">{{ selectedPoFile }}</strong>
-                <button type="button" class="button button--primary" :disabled="!selectedCustomer" @click="selectUpload('po')"><UploadCloud aria-hidden="true" /> 批量选择PO</button>
+                <button type="button" class="button button--primary" :disabled="!selectedCustomer || fileOperationBusy" @click="selectUpload('po')"><UploadCloud aria-hidden="true" /> 批量选择PO</button>
                 <input ref="poInput" class="visually-hidden" type="file" :accept="selectedCustomer?.poAccept || ''" multiple @change="handleSelectedFile('po', $event)">
               </article>
 
@@ -2083,9 +2177,12 @@ onBeforeUnmount(() => {
                 <div class="upload-card__icon upload-card__icon--green"><Layers3 aria-hidden="true" /></div>
                 <h3>{{ isZuru ? "导入原有ZURU排期（可多选）" : "导入客户现有排期" }}</h3>
                 <p>{{ selectedCustomer ? `目标：${selectedCustomer.templateDescription}；${isZuru ? '最多10份原周排期作参照，原文件不会被修改。' : selectedCustomer.code === 'edu' ? '按货号归组到绿色备料行上方，并同步三张排期与PO订单。' : '仅在“取消单”上方追加，写入可取得的映射字段。'}` : '请先选择客户，再导入河源业务统一排期。' }}</p>
+                <p v-if="isOnlineBuzzBee">选择排期文件后会同步到华兴 BuzzBee「各客排期」。</p>
+                <p v-if="isOnlineBuzzBee && onlineSyncStatus" role="status">{{ onlineSyncStatus }}</p>
                 <strong>{{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</strong>
+                <div v-if="scheduleFile"><button v-for="(file, index) in [scheduleFile, ...additionalSchedules]" :key="index" type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除排期 ${file.name}`" @click="removeImportFile('schedule', index)">移除 {{ file.name }}</button></div>
                 <small>{{ isZuru ? '生成新单汇总和原格式复制页；资料缺失可留空，后续在Excel补填。' : localOnly ? '生成新的排期副本；保存的订单保留在本机台账。' : '解析后自动同步到纸箱仓库；保存订单或生成新排期后自动更新。' }}</small>
-                <button type="button" class="button button--secondary" :disabled="!selectedCustomer" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
+                <button type="button" class="button button--secondary" :disabled="!selectedCustomer || fileOperationBusy || (isOnlineBuzzBee && onlineSyncBusy)" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
                 <input ref="scheduleInput" class="visually-hidden" type="file" :multiple="isZuru" :accept="selectedCustomer?.scheduleAccept || '.xlsx'" @change="handleSelectedFile('schedule', $event)">
               </article>
             </div>
@@ -2104,6 +2201,7 @@ onBeforeUnmount(() => {
                   <select v-model="sourceKind" aria-label="订单资料类型"><option value="formal">正式 PO</option><option value="supplementary">补充资料</option></select>
                 </label>
               </div>
+              <span v-if="parseUnavailableReason" aria-live="polite" data-testid="parse-unavailable-reason">{{ parseUnavailableReason }}</span>
               <button type="button" class="button button--primary" :disabled="!canParseFiles" @click="parseSelectedFiles">
                 {{ fileOperationLabel || '解析并进入预览' }} <ArrowRight aria-hidden="true" />
               </button>
@@ -2146,7 +2244,7 @@ onBeforeUnmount(() => {
                 <table class="import-queue-table">
                   <thead><tr><th>文件名</th><th>文件角色</th><th>客户</th><th>识别模板</th><th>状态</th><th>时间</th></tr></thead>
                   <tbody>
-                    <tr v-for="item in poImportQueue" :key="item.key"><td><FileSpreadsheet aria-hidden="true" /> {{ item.fileName }}</td><td>客户PO</td><td>{{ selectedCustomerName }}</td><td>{{ item.inputTemplate }}</td><td><span class="status-chip status-chip--active">已选择</span></td><td>本批</td></tr>
+                    <tr v-for="(item, index) in poImportQueue" :key="item.key"><td><FileSpreadsheet aria-hidden="true" /> {{ item.fileName }} <button type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除 PO ${item.fileName}`" @click="removeImportFile('po', index)">移除</button></td><td>客户PO</td><td>{{ selectedCustomerName }}</td><td>{{ item.inputTemplate }}</td><td><span class="status-chip status-chip--active">已选择</span></td><td>本批</td></tr>
                     <tr v-if="poImportQueue.length === 0"><td><FileSpreadsheet aria-hidden="true" /> 尚未选择 PO 文件</td><td>客户PO</td><td>{{ selectedCustomerName }}</td><td>解析后识别</td><td><span class="status-chip status-chip--warning">待选择</span></td><td>本批</td></tr>
                     <tr><td><FileSpreadsheet aria-hidden="true" /> {{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</td><td>{{ isZuru ? "ZURU原排期参照" : "河源统一排期" }}</td><td>{{ selectedCustomerName }} / {{ factoryName }}</td><td>{{ previewBatch?.target_template || selectedCustomer?.targetTemplate || '待选择客户' }}</td><td><span :class="['status-chip', scheduleFile ? 'status-chip--active' : 'status-chip--warning']">{{ scheduleFile ? '已选择' : '待选择' }}</span></td><td>本次</td></tr>
                   </tbody>
@@ -2194,8 +2292,8 @@ onBeforeUnmount(() => {
             <button v-if="blockingResolutionItems.length" type="button" class="button button--ghost" data-testid="open-field-resolution" @click="resolveBlockedRow">
               查看提醒 / 补录字段
             </button>
-            <button type="button" class="button button--secondary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '确认并保存订单' }}</button>
-            <button type="button" class="button button--primary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndGenerateSchedule"><Download aria-hidden="true" /> {{ fileOperationLabel || '生成客户排期' }}</button>
+            <button v-if="!integratedLedger" type="button" class="button button--secondary" :disabled="!hasPreviewDetails || fileOperationBusy" @click="confirmAndSaveOrder">{{ fileOperationLabel || '保存到订单台账' }}</button>
+            <button v-if="!integratedLedger" type="button" class="button button--primary" :disabled="!previewBatch || fileOperationBusy" @click="confirmAndGenerateSchedule"><Download aria-hidden="true" /> {{ fileOperationLabel || '生成客户排期' }}</button>
           </div>
         </header>
 
@@ -2207,7 +2305,7 @@ onBeforeUnmount(() => {
         >
           <span class="persistent-parse-alert__icon"><AlertTriangle aria-hidden="true" /></span>
           <div class="persistent-parse-alert__content">
-            <h3>{{ saveResultUnknown ? '保存结果待核对' : '订单保存未完成' }}</h3>
+            <h3>{{ saveResultUnknown || ledgerOutcome === 'previous' ? '保存结果待核对' : '订单保存未完成' }}</h3>
             <p>{{ saveFailureMessage }}</p>
             <p v-if="saveResultUnknown">未收到完整保存结果，订单可能已经保存。请先到订单台账核对本批 PO；确认未保存后，再手动保存，系统不会自动重试。</p>
           </div>
@@ -2228,10 +2326,21 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="button button--secondary"
+            v-if="!integratedLedger"
             data-testid="retry-schedule-export"
             :disabled="!previewBatch || fileOperationBusy"
             @click="confirmAndGenerateSchedule"
           >{{ fileOperationLabel || '重试生成排期' }}</button>
+        </article>
+
+        <article v-if="generationPending" class="panel-card pending-information-card" data-testid="generation-pending" role="status">
+          <h3>识别待核对，可先生成文件</h3>
+          <p>{{ previewBatch?.generation_notice?.message }}</p>
+          <p>未识别来源及已识别结果会列在输出文件的待核对页，可下载后补充；没有识别到明细时也可生成。</p>
+        </article>
+        <article v-if="previewBatch?.warnings.length" class="panel-card pending-information-card" data-testid="file-recognition-warnings" role="status">
+          <h3>文件读取与识别提醒</h3>
+          <ul><li v-for="(warning, index) in previewBatch.warnings" :key="index">{{ warning }}</li></ul>
         </article>
 
         <article
@@ -2251,6 +2360,24 @@ onBeforeUnmount(() => {
             </ul>
           </div>
         </article>
+
+        <section v-if="integratedLedger && previewBatch" class="panel-card preview-receipt" aria-label="本批订单操作">
+          <p role="status" aria-live="polite">
+            <strong>订单台账</strong>
+            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? '有取消未应用' : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : hasPreviewDetails ? '待保存' : '无已识别明细' }}
+            <span><strong>客户排期 Excel</strong> {{ exportingSchedule ? '生成中' : scheduleGenerated ? '已生成' : exportFailureMessage ? '生成失败' : '未生成' }}</span>
+          </p>
+          <div class="view-heading__actions">
+            <button v-if="hasPreviewDetails && !ledgerOutcome && !saveResultUnknown && !scheduleGenerated" type="button" class="button button--primary"
+              :disabled="fileOperationBusy" @click="saveAndDownload">保存并下载排期</button>
+            <button v-if="hasPreviewDetails && ledgerOutcome !== 'saved'" type="button" class="button button--secondary"
+              :disabled="fileOperationBusy" @click="confirmAndSaveOrder">确认并保存订单</button>
+            <button v-if="!scheduleGenerated" type="button" class="button" :class="hasPreviewDetails ? 'button--secondary' : 'button--primary'" :disabled="fileOperationBusy"
+              @click="confirmAndGenerateSchedule">{{ exportFailureMessage ? '重试生成排期' : '仅生成客户排期' }}</button>
+            <button v-else type="button" class="button button--secondary" :disabled="fileOperationBusy" @click="downloadGeneratedSchedule">再次下载排期</button>
+            <button v-if="ledgerOutcome && !saveFailureMessage" type="button" class="button button--ghost" @click="navigate('ledger')">查看订单台账</button>
+          </div>
+        </section>
 
         <CustomerOrderAIReview v-if="previewBatch?.ai_recognition" :preview="previewBatch" />
 
@@ -2337,13 +2464,13 @@ onBeforeUnmount(() => {
               <button type="button" class="button button--ghost" :disabled="reconciliationLoading || reconciliationPage <= 1" @click="goToReconciliationPage(reconciliationPage - 1)">上一页</button>
               <button type="button" class="button button--ghost" :disabled="reconciliationLoading || reconciliationPage >= reconciliationPageCount" @click="goToReconciliationPage(reconciliationPage + 1)">下一页</button>
             </div>
-            <p v-if="quantityReconciliationId" class="reconciliation-card__scope">此数量变更将通过“确认并保存订单”修订所选原订单；单独生成排期会保留本次明细和提醒。</p>
+            <p v-if="quantityReconciliationId" class="reconciliation-card__scope">此数量变更将通过“保存到订单台账”修订所选原订单；单独生成排期会保留本次明细和提醒。</p>
             <p v-if="selectedReconciliationLine" class="reconciliation-card__selected">将关联：{{ selectedReconciliationLine.reference_no }} / {{ selectedReconciliationLine.product_no }} / 数量 {{ selectedReconciliationLine.quantity }} / 当前修订 {{ selectedReconciliationLine.revision }}</p>
             <label>正式 PO 核对原因（4–500 字）<textarea v-model="reconciliation.reason" maxlength="500" rows="2" placeholder="例如：正式 PO 补齐合同号，已核对货号、数量和交期" /></label>
           </div>
         </article>
 
-        <ol class="wizard-steps wizard-steps--preview">
+        <ol v-if="!integratedLedger" class="wizard-steps wizard-steps--preview">
           <li class="done"><b>✓</b><span>选择客户</span></li>
           <li class="done"><b>✓</b><span>选择文件</span></li>
           <li class="done"><b>✓</b><span>解析与映射</span></li>
@@ -2352,13 +2479,14 @@ onBeforeUnmount(() => {
         </ol>
 
         <article
-          v-if="previewBatch && !scheduleGenerated"
+          v-if="!integratedLedger && previewBatch && !scheduleGenerated"
           class="preview-next-step"
           data-testid="preview-next-step"
         >
           <span><FileCheck2 aria-hidden="true" /></span>
           <div>
-            <strong>解析已完成，当前尚未输出排期</strong>
+            <strong>{{ generationPending ? '文件已读取，部分内容待核对，当前尚未输出文件' : '解析已完成，当前尚未输出排期' }}</strong>
+            <p>“保存到订单台账”记录本批订单；需要 Excel 文件时，请点击“生成并下载客户排期”。</p>
             <p>下方资料缺失或差异仅作提醒，可直接保存订单或生成排期；不确定的字段可先留空，无需逐项确认或填写原因。</p>
           </div>
           <button
@@ -2373,9 +2501,9 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="button button--secondary"
-            :disabled="fileOperationBusy"
+            :disabled="fileOperationBusy || !hasPreviewDetails"
             @click="confirmAndSaveOrder"
-          >{{ fileOperationLabel || '确认并保存订单' }}</button>
+          >{{ fileOperationLabel || '保存到订单台账' }}</button>
         </article>
 
         <div class="summary-strip">
@@ -2437,7 +2565,7 @@ onBeforeUnmount(() => {
                           <div class="issue-resolution-item">
                             <p class="issue-resolution-message">{{ issue.message }}</p>
                             <label v-if="issue.can_edit" class="manual-override-field">
-                              <span><b>人工补录 {{ issue.edit_label }}</b><small>该值会写入新排期，不修改客户原 PO</small></span>
+                              <span><b>{{ issue.edit_value ? '已带入 · 可修改' : '可选补录' }} {{ issue.edit_label }}</b><small>该值会写入新排期，不修改客户原 PO</small></span>
                               <textarea
                                 v-if="issue.edit_field === 'product_version' || issue.edit_input_type === 'textarea'"
                                 :value="manualOverrideValues[issue.skip_key] ?? row.productVersion ?? ''"
@@ -2450,7 +2578,7 @@ onBeforeUnmount(() => {
                                 v-else
                                 :type="issue.edit_input_type || 'text'"
                                 :step="issue.edit_input_type === 'number' ? 'any' : undefined"
-                                :value="manualOverrideValues[issue.skip_key] || ''"
+                                :value="manualOverrideValues[issue.skip_key] ?? issue.edit_value ?? ''"
                                 :placeholder="`填写${issue.edit_label || '正确内容'}`"
                                 @input="updateManualOverride(issue, $event)"
                               >
@@ -2503,7 +2631,7 @@ onBeforeUnmount(() => {
               <div><dt>文件名</dt><dd>按本批次生成独立文件 · 不覆盖原排期</dd></div>
             </dl>
           </div>
-          <div class="generated-output-card__actions">
+          <div v-if="!integratedLedger" class="generated-output-card__actions">
             <button type="button" class="button button--ghost" @click="downloadGeneratedSchedule"><Download aria-hidden="true" /> 再次下载排期</button>
             <button type="button" class="button button--primary" @click="navigate('schedule')">下一步：查看厂区总排期 <ArrowRight aria-hidden="true" /></button>
           </div>
@@ -2511,7 +2639,7 @@ onBeforeUnmount(() => {
       </section>
 
       <section v-else-if="activeSection === 'ledger'" key="ledger" class="order-view" data-testid="order-ledger">
-        <CustomerOrderLedger :factory-id="factoryId" :factory-name="factoryName" :local-only="localOnly" :focus-line-id="focusLineId" @close-detail="emit('close-order')" @import="navigate('import')" @feedback="emit('feedback', $event)" />
+        <CustomerOrderLedger :factory-id="factoryId" :factory-name="factoryName" :local-only="localOnly" :integrated-ledger="integratedLedger" :initial-view="initialLedgerView" :focus-line-id="focusLineId" @close-detail="emit('close-order')" @import="navigate('import')" @feedback="emit('feedback', $event)" />
       </section>
 
       <section v-else-if="activeSection === 'exceptions'" key="exceptions" class="order-view" data-testid="order-exceptions">
@@ -2838,7 +2966,7 @@ onBeforeUnmount(() => {
                 <p class="blocker-resolution-item__message">{{ item.issue.message }}</p>
 
                 <label v-if="item.issue.can_edit" class="manual-override-field manual-override-field--dialog">
-                  <span><b>人工补录 {{ item.issue.edit_label }}</b><small>{{ item.issue.pending_information ? '可暂留空；补填后核对并写入新排期，不修改客户原件' : item.issue.edit_field === 'shipping_item' ? '不填写则保留当前映射；填写后写入新排期' : item.issue.severity === 'warning' ? '不填写则使用PO原值；填写后写入新排期' : '可选补录，填写后写入新排期' }}</small></span>
+                  <span><b>{{ item.issue.edit_value ? '已带入 · 可修改' : '可选补录' }} {{ item.issue.edit_label }}</b><small>{{ item.issue.pending_information ? '可暂留空；补填后核对并写入新排期，不修改客户原件' : item.issue.edit_field === 'shipping_item' ? '不填写则保留当前映射；填写后写入新排期' : item.issue.severity === 'warning' ? '不填写则使用PO原值；填写后写入新排期' : '可选补录，填写后写入新排期' }}</small></span>
                   <textarea
                     v-if="item.issue.edit_field === 'product_version' || item.issue.edit_input_type === 'textarea'"
                     :value="manualOverrideValues[item.issue.skip_key] ?? item.row.product_version ?? ''"
@@ -2851,7 +2979,7 @@ onBeforeUnmount(() => {
                     v-else
                     :type="item.issue.edit_input_type || 'text'"
                     :step="item.issue.edit_input_type === 'number' ? 'any' : undefined"
-                    :value="manualOverrideValues[item.issue.skip_key] || ''"
+                    :value="manualOverrideValues[item.issue.skip_key] ?? item.issue.edit_value ?? ''"
                     :placeholder="`填写${item.issue.edit_label || '正确内容'}`"
                     @input="updateManualOverride(item.issue, $event)"
                   >
@@ -4359,6 +4487,11 @@ tbody tr:hover td {
   grid-template-columns: 220px minmax(0, 1fr);
   gap: 12px;
 }
+
+.preview-receipt { display: grid; gap: 12px; }
+.preview-receipt p { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin: 0; }
+.preview-receipt p span { margin-inline-start: 12px; }
+.preview-receipt .view-heading__actions { justify-content: flex-start; flex-wrap: wrap; }
 
 .preview-next-step {
   display: grid;

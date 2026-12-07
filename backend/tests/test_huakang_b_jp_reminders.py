@@ -37,7 +37,7 @@ def test_no_references_review_reason_or_merchandiser_can_generate_without_claimi
     assert saved['numbering_status'] == 'pending' and saved['first_number'] == saved['last_number'] == 0
     assert row[0] is None and row[17] is None and row[19] is None
     assert row[20] is None and row[23] is None and row[39] is None
-    assert row[38] == '待核对' and row[12] == 648
+    assert row[38] is None and row[12] == 648
     record = db.get(JPExport, saved['id'])
     assert record.data['reason'] == '' and record.data['review_status'] == 'pending'
     assert record.data['generation_reminders'] and any('未上传' in w for w in preview['warnings'])
@@ -72,7 +72,7 @@ def test_missing_prices_carton_customer_and_dates_export_as_blanks_with_numbered
     sheet = openpyxl.load_workbook(BytesIO(record.content)).active
     assert sheet.cell(2, 1).value.endswith('-21615')
     assert all(sheet.cell(2, index).value is None for index in (2, 15, 18, 20, 21, 24))
-    assert sheet.cell(2, 39).value == '待核对'
+    assert sheet.cell(2, 39).value is None
     assert record.data['generation_reminders'] and not record.data['rows'][0]['manual_price_review']
 
 

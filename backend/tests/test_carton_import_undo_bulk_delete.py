@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from carton_p1_helpers import cancel_and_acknowledge
 from test_molding_sample_api import make_client, login_as
 from test_carton_history_identity_api import _customer, _row, _upload, _orders, BASE
 from test_carton_procurement_api import _freeze_carton_time, _create_order, _workbook_bytes
@@ -31,6 +32,8 @@ def test_bulk_history_delete_validates_all_revisions_scope_duplicates_and_audits
         login_as(client, "admin")
         _freeze_carton_time(monkeypatch)
         rows = histories(client)
+        assert client.post(f"{BASE}/orders/bulk-delete-history", json=bulk_body(rows)).status_code == 409
+        rows = [cancel_and_acknowledge(client, row) for row in rows]
         original_audits = audits(client)
         payload = bulk_body(rows)
         stale = bulk_body(rows)
@@ -52,15 +55,18 @@ def test_bulk_history_delete_validates_all_revisions_scope_duplicates_and_audits
             detail = event["detail"]
             assert detail["reason"] == payload["reason"]
             assert detail["order"]["lines"] and event["actor_user_id"]
-            assert detail["purchase_issues"][0]["document_type"] == "LEGACY_BASELINE"
-            assert detail["purchase_issues"][0]["snapshot"]["lines"]
+            baseline = next(issue for issue in detail["purchase_issues"] if issue["document_type"] == "LEGACY_BASELINE")
+            assert baseline["snapshot"]["lines"]
         from app.db import SessionLocal
-        from app.models.carton_procurement import CartonOrderLine, CartonPurchaseOrderIssue
+        from app.models.carton_procurement import CartonOrder, CartonOrderLine, CartonPurchaseOrderIssue
         from sqlalchemy import select
         with SessionLocal() as db:
-            assert list(db.scalars(select(CartonOrderLine)).all()) == []
-            assert list(db.scalars(select(CartonPurchaseOrderIssue)).all()) == []
-        assert _upload(client, [_row("Alpha"), _row("Beta")])["imported_count"] == 2
+            assert all(db.get(CartonOrder, row["id"]).deleted_at for row in rows)
+            assert {line.id for line in db.scalars(select(CartonOrderLine))} == {line["id"] for row in rows for line in row["lines"]}
+            assert {issue.order_id for issue in db.scalars(select(CartonPurchaseOrderIssue).where(
+                CartonPurchaseOrderIssue.document_type == "LEGACY_BASELINE"))} == {row["id"] for row in rows}
+        reimport = _upload(client, [_row("Alpha"), _row("Beta")])
+        assert reimport["imported_count"] == 0 and reimport["skipped_count"] == 2
 
 
 @pytest.mark.parametrize("evidence", ["pending", "posted", "reversed", "movement", "ordinary"])
@@ -116,8 +122,11 @@ def test_deleted_history_order_archives_its_append_work_items_without_orphans(mo
         assert len(items) == 1 and items[0]["source_id"] == row["id"]
         # The old revision cannot delete an order changed by a concurrent writer.
         assert client.post(f"{BASE}/orders/bulk-delete-history", json=bulk_body([row])).status_code == 409
+        updated = cancel_and_acknowledge(client, updated)
         assert client.post(f"{BASE}/orders/bulk-delete-history", json=bulk_body([updated])).status_code == 204
-        assert client.get(f"{BASE}/exceptions", params={"factory_id": "huaxing"}).json()["items"] == []
+        archived = client.get(f"{BASE}/exceptions", params={"factory_id": "huaxing"}).json()["items"]
+        assert [(item["id"], item["source_id"], item["status"]) for item in archived] == [
+            (items[0]["id"], row["id"], "CLOSED")]
         event = next(event for event in audits(client) if event["event_type"] == "HISTORY_ORDER_DELETED")
         assert event["detail"]["exceptions"] == items
         assert event["detail"]["order"]["master_config_id"] == ""
@@ -337,17 +346,19 @@ def test_concurrent_destructive_actions_execute_once(monkeypatch, operation):
             path = f"{BASE}/imports/{batch['id']}/undo"
             payload = {"factory_id": "huaxing", "reason": "错误排期整批撤销"}
         else:
-            path, payload = f"{BASE}/orders/bulk-delete-history", bulk_body(histories(client))
+            rows = [cancel_and_acknowledge(client, row) for row in histories(client)]
+            path, payload = f"{BASE}/orders/bulk-delete-history", bulk_body(rows)
         from app.services import carton_procurement as service
-        original_lock = service.lock_transaction
+        entry = "undo_schedule_import" if operation == "undo" else "bulk_delete_history_orders"
+        original = getattr(service, entry)
         barrier = Barrier(2)
 
-        def synchronized_lock(*args, **kwargs):
+        def concurrent_entry(*args, **kwargs):
+            # Meet before either request acquires a transaction or factory lock.
             barrier.wait(timeout=10)
-            return original_lock(*args, **kwargs)
+            return original(*args, **kwargs)
 
-        monkeypatch.setattr(service, "lock_transaction", synchronized_lock)
+        monkeypatch.setattr(service, entry, concurrent_entry)
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(lambda _: client.post(path, json=payload), (1, 2)))
-        monkeypatch.setattr(service, "lock_transaction", original_lock)
         assert sorted(response.status_code for response in responses) == ([200, 409] if operation == "undo" else [204, 404]), [r.text for r in responses]
