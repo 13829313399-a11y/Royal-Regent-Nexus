@@ -10,7 +10,7 @@ import re
 from sqlalchemy import select
 
 from app.models.carton_procurement import CartonOrder, CartonOrderLine
-from app.services.carton_schedule_tracking import identity, normalized, effective_po
+from app.services.carton_schedule_tracking import TRACKED_TYPES, identity, normalized, effective_po
 
 BASIS = "CONTRACT_ITEM_QUANTITY_PACKING"
 REVIEW_REASON = "合同、货号、产品数量及装箱相同的采购或排期不唯一，请核对原订单，勿重复下单"
@@ -91,7 +91,7 @@ def solve(rows, orders, *, factory_id):
     for row in rows:
         if (row.get("template") != "unified-item" or not all(scope(row, source=True))
                 or row.get("schedule_section") != "PENDING"
-                or row.get("order_type") not in {"正单", "加单", "改单", "正式PO"}
+                or row.get("order_type") not in TRACKED_TYPES
                 or factory_id is not None and row.get("factory_id", factory_id) != factory_id
                 or positive(row.get("quantity")) is None or packing(row.get("carton_rule")) is None):
             continue
@@ -166,8 +166,10 @@ def read_matches(db, factory, incoming_rows=None):
     for batch_id, rows in sources:
         grouped = defaultdict(list)
         for source in rows:
-            if isinstance(source, dict) and source.get("schedule_customer_code") and identity(source):
-                grouped[identity(source)].append(source)
+            if isinstance(source, dict) and source.get("schedule_customer_code"):
+                key = identity(source)
+                if key:
+                    grouped[key].append(source)
         for key, group in grouped.items():
             if key in seen:
                 continue
@@ -180,7 +182,7 @@ def read_matches(db, factory, incoming_rows=None):
                     row["can_operate_source"] = coverage.source_allowed(reviews[key], row, batch_id)
                 latest.append(row)
     links = read.links if read else core._schedule_order_links(db, factory)
-    plans = live_plans(db, factory)
+    plans = read.plans if read else live_plans(db, factory)
     split_ids = {plan["order_id"] for plan in plans}
     for plan in records(db, factory):
         if plan.get("status") in {"ACTIVE", *HELD}:

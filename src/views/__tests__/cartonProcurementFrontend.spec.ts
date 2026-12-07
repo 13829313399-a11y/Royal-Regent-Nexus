@@ -645,22 +645,42 @@ describe('CartonProcurementView frontend workspace', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('loads schedule labels after the ledger and applies the optional difference filter on the server', async () => {
+  it('loads schedule labels only for pinned order details and applies the optional difference filter on the server', async () => {
     const order = orderFixture('CT-DIFFERENCE', businessDateOffset(15), 'COMPLETED')
     mockReceiptWorkspace([order])
     unifiedApiMock.scheduleDifferences.mockRejectedValueOnce(new Error('timeout')).mockResolvedValue({ [order.id]: '与排期有差异（历史待核）' })
     const wrapper = mountView('orders')
     try {
       await flushPromises()
-      expect(unifiedApiMock.scheduleDifferences).toHaveBeenCalledWith('huaxing', expect.any(String), [order.id], expect.any(AbortSignal))
-      await findButton(wrapper, '重试标签').trigger('click')
+      expect(unifiedApiMock.scheduleDifferences).not.toHaveBeenCalled()
+      const card = wrapper.get('[data-order-no="CT-DIFFERENCE"]')
+      const details = card.get('[aria-label="查看 CT-DIFFERENCE 完整订单明细"]')
+      await details.trigger('mouseenter')
       await flushPromises()
-      expect(wrapper.get('[data-order-no="CT-DIFFERENCE"]').text()).toContain('与排期有差异（历史待核）')
+      expect(unifiedApiMock.scheduleDifferences).not.toHaveBeenCalled()
+      await details.trigger('click')
+      await flushPromises()
+      expect(unifiedApiMock.scheduleDifferences).toHaveBeenCalledExactlyOnceWith('huaxing', expect.any(String), [order.id], expect.any(AbortSignal))
+      const section = wrapper.get('[aria-label="订单排期差异"]')
+      expect(section.text()).toContain('排期差异暂未载入')
+      await findButton(wrapper, '重试加载排期差异').trigger('click')
+      await flushPromises()
+      expect(section.text()).toContain('与排期有差异（历史待核）')
+      expect(card.text()).not.toContain('与排期有差异（历史待核）')
+      await wrapper.get('[aria-label="关闭订单明细"]').trigger('click')
       const filter = wrapper.get<HTMLInputElement>('input[type="checkbox"][aria-label="仅看与排期有差异"]')
       expect(filter.element.checked).toBe(false)
+      unifiedApiMock.ledger.mockResolvedValueOnce({
+        total: 1, can_create: true, statistics: { upcoming: 0 },
+        items: [{ kind: 'PURCHASE', order, schedule_difference: '差异筛选已载入的本单变动' }],
+      })
       await filter.setValue(true)
       await flushPromises()
       expect(unifiedApiMock.ledger).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ schedule_difference: 1, offset: 0 }), expect.any(AbortSignal))
+      await wrapper.get('[aria-label="查看 CT-DIFFERENCE 完整订单明细"]').trigger('click')
+      await flushPromises()
+      expect(unifiedApiMock.scheduleDifferences).toHaveBeenCalledTimes(2)
+      expect(wrapper.get('[aria-label="订单排期差异"]').text()).toContain('差异筛选已载入的本单变动')
     } finally { wrapper.unmount() }
   })
 
@@ -3625,6 +3645,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     ['PENDING', '供应商待接单', 0],
     ['PARTIAL', '供应商部分接单', 1],
     ['ACCEPTED', '供应商已接单', 2],
+    ['NOT_REQUIRED', '无需供应商接单', 0],
     ['PENDING_CHANGE', '变更待生成', 0],
     ['NOT_ISSUED', '尚未发送供应商', 0],
   ])('shows current supplier acknowledgement %s independently of internal locking', async (status, label, accepted) => {
@@ -3639,8 +3660,9 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     const wrapper = mountView('orders')
     await flushPromises()
     const card = wrapper.get('[data-order-no="CT-ACK"]')
-    const acknowledgement = card.get('[aria-label="CT-ACK 供应商接单状态"]')
-    expect(acknowledgement.text()).toContain(label)
+    const acknowledgement = card.find('[aria-label="CT-ACK 供应商接单状态"]')
+    if (status === 'ACCEPTED' || status === 'NOT_REQUIRED') expect(acknowledgement.exists()).toBe(false)
+    else expect(acknowledgement.text()).toContain(label)
     expect(card.text()).toContain('已确认锁定')
     if (status === 'PARTIAL') expect(acknowledgement.text()).toContain('1/2')
     await card.get('[aria-label="查看 CT-ACK 完整订单明细"]').trigger('click')
@@ -3672,7 +3694,9 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       accepted_line_count: 1, accepted_at: '2026-09-28T04:00:00+00:00' } }])
     await findButton(wrapper, '刷新').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[aria-label="CT-ACK-REFRESH 供应商接单状态"]').text()).toContain('供应商已接单')
+    expect(wrapper.find('[aria-label="CT-ACK-REFRESH 供应商接单状态"]').exists()).toBe(false)
+    await wrapper.get('[aria-label="查看 CT-ACK-REFRESH 完整订单明细"]').trigger('click')
+    expect(wrapper.get('[aria-label="订单供应商接单信息"]').text()).toContain('供应商已接单')
     wrapper.unmount()
   })
 
@@ -5628,6 +5652,22 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       await flushPromises()
       expect(wrapper.text()).toContain('排期关联读取超时')
       expect(wrapper.text()).toContain('未连接 · 只读预览')
+    } finally { wrapper.unmount() }
+  })
+
+  it('falls back to the requested import detail when combined evidence contains a different batch', async () => {
+    mockReceiptWorkspace([])
+    const batch = mockWeeklySchedule([pendingScheduleFixture('SC-CURRENT-ONLY', 4)])
+    cartonApiMock.listImportsPage.mockImplementation(async (_factory: string, filters: { types?: string[] } = {}) =>
+      filters.types?.includes('WEEKLY_SCHEDULE') ? { items: [{ ...batch, detail_loaded: false }], total: 1 } : { items: [], total: 0 })
+    cartonApiMock.scheduleEvidence.mockResolvedValue({ orders: [], marks: {}, batch: { ...batch, id: 'OTHER-BATCH' } })
+    cartonApiMock.importDetail.mockResolvedValue(batch)
+    const wrapper = mountView('weekly-check')
+    try {
+      await flushPromises()
+      expect(cartonApiMock.scheduleEvidence).toHaveBeenCalledWith('huaxing', batch.id)
+      expect(cartonApiMock.importDetail).toHaveBeenCalledWith('huaxing', batch.id)
+      expect(wrapper.text()).toContain('SC-CURRENT-ONLY')
     } finally { wrapper.unmount() }
   })
 

@@ -747,7 +747,7 @@ describe('cutting read-only workspaces',()=>{
   })
 
   it('splits exception actions and retains the result day and correct reporting view',async()=>{
-    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:task.data.map(r=>({...r,reasons:['外发收回待验收','已结束业务日未填报','计划依据已变更']}))})
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:task.data.map(r=>({...r,reasons:['外发收回待验收','已结束业务日未填报','计划依据已变更','物料及前置条件待实际核定']}))})
     wrapper=mount(TaskBoard,{global:{plugins:[router]}});await flushPromises()
     await wrapper.get('input[type=date]').setValue('2026-10-19')
     const link=(name:string)=>wrapper.findAll('a').find(a=>a.text()===name)!.attributes('href')
@@ -755,6 +755,10 @@ describe('cutting read-only workspaces',()=>{
     expect(link('补填当日日报')).toContain('/reporting?')
     expect(link('补填当日日报')).toContain('day=2026-10-10')
     expect(link('复核计划')).toContain('/planning?')
+    expect(router.resolve(link('复核计划')).query).toMatchObject({focus_kind:'task',focus_id:'task-1'})
+    const readiness=router.resolve(link('核定执行条件'))
+    expect(readiness.path).toBe('/modules/production/cutting/planning')
+    expect(readiness.query).toEqual({factory:'huakang-c',line_id:'line-1',month:'2026-10',day:'2026-10-10'})
   })
   it('refreshes inventory after a write without clearing its filters',async()=>{
     vi.mocked(workspaceApi.inventory).mockResolvedValue({...empty,units:{}})
