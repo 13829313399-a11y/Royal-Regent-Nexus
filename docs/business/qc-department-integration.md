@@ -4,7 +4,7 @@
 
 原 `/modules/qc/inspection-operations` 页面已替换成 QC_department 宿主，点击 QC 部入口直接显示嵌入工作台。检验、审核、统计、PDF 和表格导出沿用独立系统；上方保留返回 QC 模块中心按钮。旧子路由继续进入这个宿主，不把旧 Nexus 记录 ID 对应到新系统记录。
 
-唯一 Git 仓库及日常开发目录为 `/Users/chris/Desktop/QC_test/qc-update-20261107`，QC 源码位于其中的 `services/qc-department`，固定开发分支为 `codex/qc-development`，本地 `main` 保留为 ERP 同步基线。后续复用该目录和分支，按 AGENTS.md 中的固定发布流程执行，不再将父目录或旧副本当作 Git 仓库，也不为每次发布创建克隆或工作区。旧目录的私有运行数据保留；开发目录调整不代表数据库或运行服务已经迁移。原 Nexus 的 QC 表、接口和历史附件保留，没有删库，也没有把两套记录混合。
+指定 Mac 上的 QC 开发沿用[固定工作区和分支](#qc-工作区与发布约定)，源码位于仓库内的 `services/qc-department`。不得将父目录或旧副本当作开发仓库，也不为每次发布创建克隆或工作区。保留旧目录的私有运行数据，数据库和运行服务的迁移状态需单独核实。原 Nexus 的 QC 表、接口和历史附件保留，没有删库，也没有把两套记录混合。
 
 ## 业务部代码定位
 
@@ -60,17 +60,19 @@
 
 ## QC 工作区与发布约定
 
-以下工作区和例行发布授权适用于指定 Mac 的 QC 工作。固定开发仓库是 `/Users/chris/Desktop/QC_test/qc-update-20261107`，固定分支是 `codex/qc-development`，本地 `main` 用于 ERP 上游同步。正式 QC 功能基线包含该分支尚未合并的有效提交及工作区修改。运行目录 `/Users/chris/Desktop/QC_test/Royal-Regent-Nexus` 只用于核对实际服务，保留其数据库、凭据和运行配置。父目录 `QC_test` 和 `/Users/chris/Desktop/Analysis__output` 均不能充当正式仓库。获准用于比较的主线工作树要记录绝对路径和起始提交。
+QC 在所有设备上遵循仓库统一的 [Git 与发布规则](../../AGENTS.md#git-与发布)。原指定 Mac 的常设发布授权已取消。
+
+以下工作区约定适用于指定 Mac 的 QC 工作。固定开发仓库是 `/Users/chris/Desktop/QC_test/qc-update-20261107`，固定分支是 `codex/qc-development`，本地 `main` 用于 ERP 上游同步。正式 QC 功能基线包含该分支尚未合并的有效提交及工作区修改。运行目录 `/Users/chris/Desktop/QC_test/Royal-Regent-Nexus` 只用于核对实际服务，保留其数据库、凭据和运行配置。父目录 `QC_test` 和 `/Users/chris/Desktop/Analysis__output` 均不能充当正式仓库。获准用于比较的主线工作树要记录绝对路径和起始提交。
 
 1. **每次开始或环境发生变化后重新核对。** 包括只读调查、设计和预览。记录聊天目录，运行 `pwd`、`git rev-parse --show-toplevel`、`git branch --show-current`、`git remote -v`、`git status --short` 和 `git rev-parse HEAD`。核对 GitHub 仓库 `13829313399-a11y/Royal-Regent-Nexus`、固定分支及本机路径。目录、分支、远端或 detached HEAD 有出入时说明实际情况，保留原工作树。新建克隆或比较工作树需要明确授权。
 2. **比较两侧版本。** 运行 `git fetch origin --prune` 后解析 `origin/main`。失败时标注缓存引用未经本次验证。用 `git rev-list --left-right --count HEAD...origin/main` 和双向 `git log --oneline`（`HEAD..origin/main`、`origin/main..HEAD`）检查本地独有及上游独有提交，再检查相关文件和未提交差异。用 `git worktree list --porcelain`、`git rev-parse --git-dir --git-common-dir` 分辨主检出及关联工作树。报告实际源目录与用途、分支、两端 SHA、双方差异数量、工作区状态和未解差异。预览另列源码与运行副本。非 Git 聊天目录没有起始提交。
 3. **同步和冲突。** 只读或预览任务只获取和比较。正式 QC 业务开发前，先保护本地增加、修改和有意删除，再在获准范围内将最新主线集成至固定分支。重查状态、祖先关系和相关验证。遇到可能损失已有工作或需要业务取舍的冲突，报告具体问题再处理。保留现有分支、远端和工作区，禁止强推或用清空工作树的方式消除差异。
-4. **QC 例行发布。** 对符合原授权的 QC 更新，修复实际失败，运行完整 QC 套件和应用构建。核对删除和最终差异，按既定授权提交，通过已登录的 GitHub Desktop/浏览器发布，创建正式 PR、开启自动合并并满足仓库检查。核对远端合并后的树，随后同步本地 `main` 与固定 QC 分支。Squash 后先保护未发布工作再理顺分支。固定分支继续保留，其他旧 QC 分支只在明确批准、已合并、无未完成 PR 和独有有效工作时删除。
-5. **当次范围优先。** 只读、设计、指令文件或不发布的当次要求均优先。版本核查本身不授权合并、部署、迁移、重启或删除目录。生产发布与业务数据迁移分别确认。保护其他部门改动、私有业务数据及凭据，将虚拟环境（含 `backend/.venv` 符号链接）留在 Git 之外。
+4. **发布检查。** 获准发布时，运行完整 QC 测试套件和应用构建，修复失败并复查，核对删除项和最终差异。按授权范围执行 Git 操作，合并前须满足仓库检查。合并后核对远端结果，在授权范围内同步本地 `main` 与固定 QC 分支。Squash 后先保护未发布工作再理顺分支。固定分支继续保留，其他旧 QC 分支只在明确批准、已合并、无未完成 PR 和独有有效工作时删除。
+5. **保护工作区与数据。** 版本核查本身不授权合并、部署、迁移、重启或删除目录。保护其他部门改动、私有业务数据及凭据，将虚拟环境（含 `backend/.venv` 符号链接）留在 Git 之外。
 
 ## 本地运行
 
-Mac 上的固定开发目录为 `/Users/chris/Desktop/QC_test/qc-update-20261107`。使用旧启动快捷方式时，先核对它指向的目录。配置好私有环境和数据库路径后，在仓库根目录运行 `npm run dev` 或 `npm run dev:web` 启动前端（`http://127.0.0.1:5173/`），在另一个终端运行 Uvicorn 启动 API（端口 8000）。需要联调私有 QC 服务（端口 3411）时，按下文配置后端。Windows 的分开启动命令见 [README](../../README.md#scripts)。
+Mac 上的固定开发目录为 `/Users/chris/Desktop/QC_test/qc-update-20261107`。使用旧启动快捷方式时，先核对它指向的目录。配置好私有环境和数据库路径后，在仓库根目录运行 `npm run dev` 或 `npm run dev:web` 启动前端（`http://127.0.0.1:5173/`），在另一个终端运行 Uvicorn 启动 API（端口 8000）。需要联调私有 QC 服务（端口 3411）时，按下文配置后端。Windows 的分终端启动命令见 [README 的“快速开始”](../../README.md#快速开始)，展开“手动分终端启动 / 指定 Python 环境”即可查看。
 
 `backend/.env` 保留原主系统数据库和文件存储设置，启用 `QC_DEPARTMENT_MANAGED=true`。主 API 的 lifespan 自动启动私有 QC，等待受令牌保护的就绪响应；正常退出、启动异常或父进程消失均回收自己启动的 QC。占用端口时报错，不接管或结束未知服务。直接重启原有 uvicorn 后端也会启动最新 QC，不需要独立运行 QC_department。
 

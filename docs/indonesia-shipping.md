@@ -2,11 +2,11 @@
 
 ## 交付范围与来源
 
-业务部 → **印尼走货明细**，路由 `/modules/sales-business/indonesia-shipping?factory=huaxing`。原“送印尼物料”已下线，历史数据在原库保留，两套业务数据继续独立存放。
+业务部 → **印尼走货明细**，路由 `/modules/sales-business/indonesia-shipping?factory=huaxing`。工作区中文名称为“印尼走货管理”，英文标识为 `INDONESIA SHIPPING`。原“送印尼物料”已下线，历史数据在原库保留，两套业务数据继续独立存放。
 
-完整源码位于 `services/indonesia-shipping/`，来自 `charlesskl/RR-Portal` 的 `apps/印尼小组/印尼走货明细`，固定提交 `d2f5db84551690f9103dcb91f4b5d7480c4709c0`。`UPSTREAM.json` 保存每个上游文件的 SHA-256；`NEXUS_PATCHES.json` 列出接入修改后的校验值。运行 `python scripts/verify-indonesia-source.py` 检查原始文件完整性及明确记录的适配文件。原文 README 的 SQL Server 描述已过时：当前实际实现是 **.NET 8 / EF Core + Dapper / PostgreSQL，React + TypeScript + Vite + Ant Design**。
+服务和独立前端位于 `services/indonesia-shipping/`。上游为 `charlesskl/RR-Portal` 的印尼走货明细，固定提交 `d2f5db84551690f9103dcb91f4b5d7480c4709c0`。`UPSTREAM.json` 与 `NEXUS_PATCHES.json` 记录原文件和 Nexus 适配摘要，`VUE_FRONTEND_BOUNDARY.json` 单列 Vue 替代路径与额外保护文件。运行 `python scripts/verify-indonesia-source.py` 核对。实际技术栈为 .NET 8、EF Core、Dapper、PostgreSQL 及独立 Vue 3、TypeScript 与 Vite。
 
-保留客户、货号及物料、供应商、工具及非生产物料、HS/翻译字典、报价、采购订单、生产单、排期、物料追踪、出库、走货、合并/装箱、Excel 导入审阅和原有报关/合同/发票导出逻辑。按用户要求，接入模式停用原系统账号管理和数据库管理，人员和权限统一由 Nexus 管理；业务资料通过对应业务页面维护，实际数据库与历史记录保留。所有三个报关工作簿与 vendored SheetJS 包均随源码保留。React 工作区放在同源 iframe，避免其样式覆盖 Nexus；业务页原表格、筛选、弹窗与操作习惯不重绘。原独立运行的账号及数据库维护源码保留以便核对上游，接入 Nexus 时不可使用。
+保留客户、货号及物料、供应商、工具及非生产物料、HS/翻译字典、报价、采购订单、生产单、排期、物料追踪、出库、走货、合并/装箱、Excel 导入审阅和原有报关/合同/发票导出逻辑。按用户要求，接入模式停用原系统账号管理和数据库管理，人员和权限统一由 Nexus 管理；业务资料通过对应业务页面维护，实际数据库与历史记录保留。所有三个报关工作簿与 vendored SheetJS 包均随源码保留。Vue 工作区在同源 iframe 内独立构建和加载。业务字段、权限、筛选、导入和操作流程沿用原合同。旧账号和数据库管理页面已停用。
 
 导航按“基础资料”和“订单与走货”两组折叠显示，当前页面所属组自动展开。基础资料包含客户、货号库、工具及非生产物料、供应商汇总、供应商报价和 HS/翻译字典；订单与走货包含排期、采购订单、生产单、物料追踪、出库和走货明细。各页面保留原地址与独立权限，空分组隐藏；“供应商报价”继续为采购提供阶梯价。
 
@@ -38,7 +38,7 @@
 需要 .NET 8 SDK、Node 22+、独立 PostgreSQL 16 数据库。无需 Docker即可开发。新建空库并使用独立账号，连接字符串必须包含 `Search Path=indo_shipping`。下面仅说明环境变量，不含任何真实凭据。
 
 1. 在启动侧车的 PowerShell 中配置 `INDONESIA_SHIPPING_CONNECTION_STRING` 和随机 `INDONESIA_SHIPPING_BRIDGE_KEY`（至少 32 字节）。
-2. 执行 `powershell -File scripts/start-indonesia-shipping.ps1 -Factory huaxing -Port 5180 -Build`。可用 `-Dotnet <SDK可执行文件>` 指定 SDK。脚本安装锁定依赖、以 `VITE_BASE_PATH=./` 构建完整 React 工作区、发布 .NET、复制静态文件并绑定 loopback。后续无需重建时省略 `-Build`。
+2. 执行 `powershell -File scripts/start-indonesia-shipping.ps1 -Factory huaxing -Port 5180 -Build`。可用 `-Dotnet <SDK可执行文件>` 指定 SDK。脚本安装锁定依赖、以 `VITE_BASE_PATH=./` 构建独立 Vue 3 工作区、发布 .NET、复制静态文件并绑定 loopback。后续无需重建时省略 `-Build`。
 3. 在 Nexus API 进程的环境配置 `INDONESIA_SHIPPING_UPSTREAMS={"huaxing":"http://127.0.0.1:5180"}` 与相同的 `INDONESIA_SHIPPING_BRIDGE_KEY`，按原启动方式启动/重启 API。不要覆盖它的现有数据库和 IAM 环境。
 4. Nexus 前端仍用现有端口和 `/api` 代理，不启动另一个用户入口。确认正常账号已具备上面的明确权限，然后从业务部打开新模块。
 

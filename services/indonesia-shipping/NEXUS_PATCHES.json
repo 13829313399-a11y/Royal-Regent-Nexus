@@ -59,5 +59,9 @@
     "web/src/utils/shipmentSheetFlow.test.ts": "58e1fd832f31df01cfb2e6cbd9b6b01c816671f0cb055c79d06b137e26e02dc4",
     "web/src/utils/shipmentSheetUndo.test.ts": "e24c1f5dd36c55381d3c5b63518fe051785bbab1e57c4f2d3aa29b2d1353752e",
     "web/src/utils/supplierDocuments.test.ts": "219d0b2f39e11eefce320d2a4a294a4f780308065ab483b5927e3522d4d59815"
+  },
+  "vue_frontend_boundary": {
+    "manifest": "VUE_FRONTEND_BOUNDARY.json",
+    "reason": "独立 Vue 3 工程替代旧 React 页面、样式、测试探针和构建入口。仅下列具体旧路径按替代关系校验，后端、数据、模板、生产工具和未改基础设施继续逐文件核对完整 SHA-256。"
   }
 }

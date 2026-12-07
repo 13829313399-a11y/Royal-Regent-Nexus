@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { message } from 'antd'
+import { toast } from '../components/ui/toast'
 import { getSessionGeneration, getStoredSession, saveSession, invalidateNexusSession } from '../auth/permissions'
 import { beginNavigationWrite } from '../auth/navigationState'
 import { apiBase, nexusBase } from '../deployment'
@@ -53,7 +53,7 @@ api.interceptors.response.use(
       (status === 409 ? '数据已被他人修改，请刷新后重试' : null) ||
       error?.message || '网络错误'
     if (!(error?.config as any)?.skipErrorToast) {
-      message.error({ key: 'api-error', content: '操作失败：' + text })
+      toast.error('操作失败：' + text, 'api-error')
     }
     return Promise.reject(error)
   },
