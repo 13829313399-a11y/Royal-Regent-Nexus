@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
   ArrowLeft,
+  BookOpen,
   Building2,
   CalendarClock,
   ClipboardCheck,
@@ -31,6 +32,12 @@ import ShippingPalletStatsPanel from './ShippingPalletStatsPanel.vue'
 import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from './contracts'
 
 type ShippingPage = 'email' | 'orders' | 'so' | 'truck' | 'supplement' | 'customs' | 'codes' | 'master' | 'daily' | 'bills' | 'pallets'
+
+const shippingGuideUrl = import.meta.glob<string>('./assets/shipping-guide.ppt', {
+  eager: true,
+  import: 'default',
+  query: '?url',
+})['./assets/shipping-guide.ppt']
 
 const route = useRoute()
 const router = useRouter()
@@ -66,6 +73,9 @@ function normalizePage(value: unknown): ShippingPage {
 }
 
 const activePage = ref<ShippingPage>(normalizePage(route.query.tab))
+const preferW217 = ref(activePage.value === 'so' && route.query.sheet === 'w217')
+const w217MailSource = ref<{ factoryId: string; taskId: string }>()
+const initialW217MailTaskId = computed(() => w217MailSource.value?.factoryId === factoryId.value ? w217MailSource.value.taskId : undefined)
 const feedback = ref('')
 let feedbackTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -81,7 +91,21 @@ const activeMenuId = computed(() => {
 
 function setPage(page: ShippingPage) {
   activePage.value = page
-  void router.replace({ query: { ...route.query, tab: page === 'email' ? undefined : page } })
+  preferW217.value = false
+  w217MailSource.value = undefined
+  void router.replace({ query: { ...route.query, tab: page === 'email' ? undefined : page, sheet: undefined } })
+}
+
+function selectSoSheet(sheet: 'cabinet' | 'w217') {
+  preferW217.value = sheet === 'w217' && factoryId.value === 'huaxing'
+  void router.replace({ query: { ...route.query, tab: 'so', sheet: preferW217.value ? 'w217' : undefined } })
+}
+
+function openW217(taskId: string) {
+  if (factoryId.value !== 'huaxing') return
+  w217MailSource.value = { factoryId: factoryId.value, taskId }
+  activePage.value = 'so'
+  selectSoSheet('w217')
 }
 
 function onMenu(id: string) {
@@ -96,19 +120,25 @@ function notify(message: string) {
   feedbackTimer = setTimeout(() => { feedback.value = '' }, 5000)
 }
 
+watch(factoryId, () => { feedback.value = '' })
+
 /** 船务工作区自带的厂区切换：与全局厂区选择共用 app store，不跨厂合并数据。 */
 function switchFactoryById(value: string) {
   if (!isShippingFactory(value) || value === factoryId.value) return
+  preferW217.value = false
+  w217MailSource.value = undefined
   appStore.setActiveFactory(value)
-  void router.replace({ query: { ...route.query, factory: value } })
+  void router.replace({ query: { ...route.query, factory: value, sheet: undefined } })
 }
 
 function switchFactory(event: Event) {
   switchFactoryById((event.target as HTMLSelectElement).value)
 }
 
-watch(() => route.query.tab, (tab) => {
+watch([() => route.query.tab, () => route.query.sheet], ([tab, sheet]) => {
   activePage.value = normalizePage(tab)
+  preferW217.value = activePage.value === 'so' && sheet === 'w217'
+  if (activePage.value !== 'so') w217MailSource.value = undefined
 })
 
 onBeforeUnmount(() => clearTimeout(feedbackTimer))
@@ -138,6 +168,16 @@ onBeforeUnmount(() => clearTimeout(feedbackTimer))
         </div>
 
         <div class="ml-auto flex flex-wrap items-center gap-2">
+          <a
+            v-if="profile && shippingGuideUrl"
+            :href="shippingGuideUrl"
+            download="船务指南.ppt"
+            title="下载船务指南（PPT）"
+            class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-semibold text-slate-700 hover:border-teal-300 hover:text-teal-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600"
+          >
+            <BookOpen class="size-4" aria-hidden="true" />
+            船务指南
+          </a>
           <label
             v-if="profile"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-medium text-slate-600"
@@ -205,19 +245,19 @@ onBeforeUnmount(() => clearTimeout(feedbackTimer))
 
         <div class="min-w-0 flex-1">
           <section v-if="activePage === 'email'" aria-label="邮件导入">
-            <ShippingEmailImportPanel :factory-id="factoryId" @notify="notify" @open-module="setPage" @select-factory="switchFactoryById" />
+            <ShippingEmailImportPanel :key="factoryId" :factory-id="factoryId" @notify="notify" @open-module="setPage" @open-w217="openW217" @select-factory="switchFactoryById" />
           </section>
           <section v-else-if="activePage === 'so'" aria-label="SO出货表">
-            <ShippingSoSchedulePanel :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
+            <ShippingSoSchedulePanel :key="factoryId" :factory-id="factoryId" :prefer-w217="preferW217" :initial-mail-task-id="initialW217MailTaskId" @notify="notify" @back="setPage('orders')" @select-sheet="selectSoSheet" />
           </section>
           <section v-else-if="activePage === 'daily'" aria-label="一键出货">
             <ShippingProductHistoryPanel :factory-id="factoryId" @notify="notify" />
           </section>
           <section v-else-if="activePage === 'truck'" aria-label="车的出货单">
-            <ShippingTruckSheetPanel :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
+            <ShippingTruckSheetPanel :key="factoryId" :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
           </section>
           <section v-else-if="activePage === 'supplement'" aria-label="补料单">
-            <ShippingSupplementPanel :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
+            <ShippingSupplementPanel :key="factoryId" :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
           </section>
           <section v-else-if="activePage === 'customs'" aria-label="通关一体化资料">
             <ShippingCustomsPanel :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
@@ -229,7 +269,7 @@ onBeforeUnmount(() => clearTimeout(feedbackTimer))
             <ShippingPalletStatsPanel :factory-id="factoryId" @notify="notify" />
           </section>
           <section v-else-if="activePage === 'codes'" aria-label="货号映射">
-            <ShippingCodeMappingPanel :factory-id="factoryId" @notify="notify" />
+            <ShippingCodeMappingPanel :key="factoryId" :factory-id="factoryId" @notify="notify" />
           </section>
           <section v-else-if="activePage === 'orders'" aria-label="出货单管理">
             <ShippingOrderWorkspace :profile="profile" @notify="notify" @open-so-sheet="setPage('so')" @open-truck-sheet="setPage('truck')" @open-supplement="setPage('supplement')" />

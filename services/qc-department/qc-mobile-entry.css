@@ -1,13 +1,31 @@
 #page-records .qis-submit-actions{gap:8px}
 #page-records #qc-mobile-entry{min-height:36px;padding:8px 13px;border:1px solid var(--border-hi);border-radius:7px;background:var(--bg-card);color:var(--accent);font:inherit;white-space:nowrap;cursor:pointer}
 #page-records #qc-mobile-entry:hover{background:var(--bg-hover)}
-/* Explicit auto margins override the QC universal margin reset. */
-dialog.qc-mobile-pair{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(288px,calc(100vw - 40px),calc(100dvh - 40px));height:auto;aspect-ratio:1;max-width:none;max-height:none;padding:0;border:0;border-radius:12px;background:#fff;color:#334155;overflow:hidden;box-shadow:0 16px 60px #0003;outline:none}
-dialog.qc-mobile-pair::backdrop{background:rgb(10 18 30 / .48);backdrop-filter:none}
-.qc-mobile-pair [hidden]{display:none!important}
-.qc-mobile-pair img{display:block;width:100%;height:100%;object-fit:contain}
-.qc-mobile-pair-state{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;padding:24px;text-align:center}
-.qc-mobile-pair-state p{font-size:14px;margin:0;line-height:1.6;overflow-wrap:anywhere}
-.qc-mobile-pair-state button{min-height:40px;padding:6px 14px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#2563eb;font:inherit;cursor:pointer}
-.qc-mobile-pair-state button:focus-visible{outline:2px solid #2563eb;outline-offset:3px}
 @media(max-width:640px){#page-records #qc-mobile-entry{min-height:44px}}
+
+dialog.qc-mobile-pair{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(292px,calc(100vw - 24px));height:fit-content;max-height:calc(100dvh - 24px);overflow:auto;padding:18px;border:1px solid #0000000c;border-radius:18px;background:#fff;color:#1d1d1f;box-shadow:0 12px 30px -14px #24282a40,0 1px 3px #0001;font:15px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+dialog.qc-mobile-pair::backdrop{background:rgb(10 18 30 / .32)}
+.qc-mobile-pair [hidden]{display:none!important}
+.qc-mobile-pair header,.qc-mobile-pair footer{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.qc-mobile-pair h2{font-size:17px;letter-spacing:-.02em}
+.qc-mobile-pair button{cursor:pointer;font:inherit;border:0;background:transparent;color:inherit}
+.qc-mobile-pair button:disabled{opacity:.45;cursor:default}
+.qc-mobile-pair .pair-round{width:26px;height:26px;padding:0;border-radius:50%;line-height:1;background:#f1f1f3;color:#5b5b62;font-size:17px}
+.qc-mobile-pair fieldset{display:flex;margin:12px 0 0;padding:3px;border:0;border-radius:9px;background:#efeff1;min-width:0}
+.qc-mobile-pair label{position:relative;flex:1;cursor:pointer;text-align:center;font-size:13px}
+.qc-mobile-pair label input{position:absolute;opacity:0;width:1px;height:1px}
+.qc-mobile-pair label span{display:block;border-radius:7px;padding:5px}
+.qc-mobile-pair input:checked+span{background:white;box-shadow:0 1px 4px #0002;font-weight:600}
+.qc-mobile-pair :is(button,a):focus-visible,.qc-mobile-pair input:focus-visible+span{outline:2px solid #007aff;outline-offset:2px}
+.pair-center{text-align:center}
+.qc-mobile-pair .pair-code{display:grid;place-items:center;width:min(158px,100%);aspect-ratio:1;margin:12px auto 4px;font-size:13px;color:#59595f;overflow-wrap:anywhere}
+.pair-code img{display:block;grid-area:1/1;width:100%;height:auto;image-rendering:pixelated}
+.pair-code [role=status]{grid-area:1/1}
+.pair-center p{margin:3px 0 0;color:#6a6a70;font-size:12px}
+.qc-mobile-pair footer{position:relative;border-top:1px solid #e4e4e6;padding-top:11px;margin-top:14px}
+.qc-mobile-pair [data-status]{text-align:center;color:#59595f;font-size:12px;font-variant-numeric:tabular-nums}
+.qc-mobile-pair [data-new]{color:#0069cb;padding:3px;font-size:13px;white-space:nowrap}
+#pair-menu{position:absolute;left:0;bottom:30px;z-index:1;background:white;border:1px solid #d5d5d8;border-radius:10px;box-shadow:0 4px 16px #0002;padding:4px;min-width:132px}
+#pair-menu :is(a,button){display:block;box-sizing:border-box;width:100%;border-radius:6px;text-align:left;padding:7px 10px;font-size:13px;color:inherit;text-decoration:none}
+#pair-menu :is(a,button):hover{background:#f3f3f5}
+#pair-menu [data-stop]{color:#bd3535}

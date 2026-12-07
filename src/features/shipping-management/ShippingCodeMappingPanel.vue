@@ -1,95 +1,38 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Download, Info, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from '@lucide/vue'
-import { exportCodeMappingRows, getGeneratedDoc, getLoadingSheet, importCodeMappingFile, listGeneratedDocs, listLoadingSheets, type GeneratedDoc } from '@/api/shippingMail'
+import { exportCodeMappingRows, fetchMappingYear, importCodeMappingFile } from '@/api/shippingMail'
+
+import { isShippingFactory, shippingFactoryProfiles } from './contracts'
+import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
 
 const props = defineProps<{ factoryId: string }>()
 const emit = defineEmits<{ notify: [message: string] }>()
 
-interface CodeRow {
-  code: string
-  name: string
-  perCarton: string
-  category: string
-  note: string
-  gross: string
-  net: string
-  source: string
-  customer: string
-  date?: string
-  contractNo?: string
-  quantity?: string
-  cartons?: string
-  volume?: string
-  country?: string
-  transport?: string
-  containerMode?: string
-  trip?: string
-  containerType?: string
-  plate?: string
-  containerNo?: string
-  sealNo?: string
-  port?: string
-  mode?: string
-  po?: string
-  status: string
-  tone: 'blue' | 'orange' | 'red'
-}
-
-const seedRows: CodeRow[] = [
-  { code: '10201', name: '全能足球6个/箱', perCarton: '6 个', category: '塑胶', note: '-', gross: '4.047', net: '2.496', source: 'X盘', customer: 'ZURU', status: '已同步', tone: 'blue' },
-  { code: '10731', name: '公仔系列', perCarton: '默认', category: '塑胶', note: '-', gross: '1.350', net: '1.100', source: 'X盘', customer: 'MOOSE', status: '已同步', tone: 'blue' },
-  { code: '10740', name: '工具盒', perCarton: '默认', category: '塑胶', note: '-', gross: '2.470', net: '2.150', source: 'X盘', customer: 'TIG', status: '待同步', tone: 'orange' },
-  { code: '10761', name: '公仔系列', perCarton: '默认', category: '塑胶', note: '-', gross: '1.180', net: '0.900', source: 'X盘', customer: 'TOMY', status: '已同步', tone: 'blue' },
-  { code: '1085', name: '马桶3个/箱', perCarton: '3 个', category: '塑胶', note: '-', gross: '1.993', net: '1.140', source: 'X盘', customer: 'CEPIA', status: '异常', tone: 'red' },
-  { code: '11-1501', name: '风扇香蕉机12个/箱', perCarton: '12 个', category: '电子', note: '-', gross: '7.161', net: '5.760', source: 'X盘', customer: 'AZAD', status: '已同步', tone: 'blue' },
-  { code: '11-2101', name: '香蕉套装24个/箱', perCarton: '24 个', category: '塑胶', note: '-', gross: '4.777', net: '1.920', source: 'X盘', customer: 'ZANZOON', status: '待同步', tone: 'orange' },
-  { code: '11-PROD-001-0003', name: '风扇香蕉机40个/箱', perCarton: '40 个', category: '电子', note: '-', gross: '9.820', net: '9.200', source: 'X盘', customer: 'JOHN ADAMS', status: '已同步', tone: 'blue' },
-  { code: '11-PROD-002-0001-B', name: '香蕉盒144个/箱', perCarton: '144 个', category: '塑胶', note: '-', gross: '7.185', net: '5.760', source: 'X盘', customer: 'ZURU', status: '已同步', tone: 'blue' },
-  { code: '11-PROD-002-0002', name: '蜡烛香蕉灯100个/箱', perCarton: '100 个', category: '电子', note: '-', gross: '7.185', net: '5.100', source: 'X盘', customer: 'MOOSE', status: '异常', tone: 'red' },
-  { code: '11-PROD-002-0003', name: '蜡烛香蕉灯100个/箱', perCarton: '100 个', category: '电子', note: '-', gross: '10.556', net: '7.700', source: 'X盘', customer: 'TIG', status: '已同步', tone: 'blue' },
-  { code: '11250', name: '雨衣8个/箱', perCarton: '8 个', category: '电子', note: '-', gross: '5.039', net: '3.560', source: 'X盘', customer: 'TOMY', status: '待同步', tone: 'orange' },
-]
-
-const rows = ref<CodeRow[]>([...seedRows])
+const factoryName = computed(() => isShippingFactory(props.factoryId) ? shippingFactoryProfiles[props.factoryId].label : props.factoryId)
+const rows = ref<CodeRow[]>([])
 const keyword = ref('')
 const appliedKeyword = ref('')
 const activeCustomer = ref<string>('全部')
 const page = ref(1)
 const pageSize = 50
 const selectedKeys = ref<string[]>([])
-function loadDeletedKeys(): string[] {
-  if (typeof window === 'undefined' || !window.localStorage) return []
-  try {
-    return JSON.parse(window.localStorage.getItem('shipping-code-mapping-deleted') || '[]') as string[]
-  } catch {
-    return []
-  }
-}
-
-const deletedKeys = ref<Set<string>>(new Set(loadDeletedKeys()))
+const deletedKeys = ref<Set<string>>(new Set(loadDeletedKeys(props.factoryId)))
 const fileInput = ref<HTMLInputElement | null>(null)
 const importingFile = ref(false)
-const CUSTOM_KEY = `shipping-code-mapping-imported:${props.factoryId}`
+const CUSTOM_KEY = customMappingKey(props.factoryId)
 
-function loadCustomRows(): CodeRow[] {
-  if (typeof window === 'undefined' || !window.localStorage) return []
+const customRows = ref<CodeRow[]>(loadCustomRows(props.factoryId))
+
+function storeMappingData(key: string, records: CodeRow[] | string[]) {
   try {
-    return JSON.parse(window.localStorage.getItem(CUSTOM_KEY) || '[]') as CodeRow[]
+    window.localStorage.setItem(key, JSON.stringify(records))
   } catch {
-    return []
+    emit('notify', `${factoryName.value}的货号映射保存失败，请检查浏览器存储空间或权限后重试。`)
+    return false
   }
-}
-
-const customRows = ref<CodeRow[]>(loadCustomRows())
-
-function persistCustomRows() {
-  if (typeof window === 'undefined' || !window.localStorage) return
-  try {
-    window.localStorage.setItem(CUSTOM_KEY, JSON.stringify(customRows.value))
-  } catch {
-    // ignore quota errors
-  }
+  window.dispatchEvent(new StorageEvent('storage', { key }))
+  return true
 }
 const customers = computed(() => ['全部', ...new Set(rows.value.map((row) => row.customer).filter(Boolean))])
 
@@ -123,11 +66,14 @@ const statusDot: Record<CodeRow['tone'], string> = {
   red: 'bg-rose-500',
 }
 
-const yearOptions = ['2026', '2025', '2024', '2023', '2022', '2021', '2020']
 const selectedYear = ref('2026')
 const generatedRows = ref<CodeRow[]>([])
 const importedRows = ref<CodeRow[]>([])
 const loadingYear = ref(false)
+const loadingGenerated = ref(true)
+const loading = computed(() => loadingYear.value || loadingGenerated.value)
+const registrationReady = ref(false)
+const loadError = ref('')
 const yearCache = new Map<string, CodeRow[]>()
 
 function modeLabel(row: CodeRow) {
@@ -137,15 +83,6 @@ function modeLabel(row: CodeRow) {
     return mode.slice(customer.length).replace(/^出/, '').trim() || '-'
   }
   return mode || '-'
-}
-
-function rowKey(row: CodeRow) {
-  return [row.date, row.contractNo, row.code, row.quantity, row.cartons, row.trip, row.containerNo, row.sealNo].join('|')
-}
-
-function persistDeleted() {
-  if (typeof window === 'undefined' || !window.localStorage) return
-  window.localStorage.setItem('shipping-code-mapping-deleted', JSON.stringify([...deletedKeys.value]))
 }
 
 const allPageSelected = computed(() => pagedRows.value.length > 0 && pagedRows.value.every((row) => selectedKeys.value.includes(rowKey(row))))
@@ -168,13 +105,10 @@ function togglePage() {
 function deleteRows(keys: string[]) {
   if (!keys.length) return
   const removing = new Set(keys)
-  deletedKeys.value = new Set([...deletedKeys.value, ...keys])
-  persistDeleted()
-  rows.value = rows.value.filter((row) => !removing.has(rowKey(row)))
-  generatedRows.value = generatedRows.value.filter((row) => !removing.has(rowKey(row)))
-  importedRows.value = importedRows.value.filter((row) => !removing.has(rowKey(row)))
-  customRows.value = customRows.value.filter((row) => !removing.has(rowKey(row)))
-  persistCustomRows()
+  const deleted = new Set([...loadDeletedKeys(props.factoryId), ...keys])
+  if (!storeMappingData(deletedMappingKey(props.factoryId), [...deleted])) return
+  const kept = customRows.value.filter(row => !removing.has(rowKey(row)))
+  if (kept.length < customRows.value.length) storeMappingData(CUSTOM_KEY, kept)
   selectedKeys.value = selectedKeys.value.filter((key) => !removing.has(key))
   page.value = Math.min(page.value, pageCount.value)
   emit('notify', `已删除 ${keys.length} 条货号映射`)
@@ -185,16 +119,15 @@ function deleteSelected() {
 }
 
 function mergeRows() {
-  const seen = new Set<string>()
-  const combined = [...generatedRows.value, ...importedRows.value, ...customRows.value]
-  if (!combined.length) {
-    rows.value = [...seedRows]
-    page.value = 1
+  if (!registrationReady.value) {
+    rows.value = []
     return
   }
+  const seen = new Set<string>()
+  const combined = [...generatedRows.value, ...importedRows.value, ...customRows.value]
   rows.value = combined.filter((row) => {
     const key = rowKey(row)
-    if (deletedKeys.value.has(key)) return false
+    if (deletedKeys.value.has(key) || deletedKeys.value.has(legacyRowKey(row))) return false
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -211,9 +144,7 @@ async function importMappingFile(event: Event) {
   try {
     const result = await importCodeMappingFile(props.factoryId, file)
     const imported = result.rows as CodeRow[]
-    customRows.value = [...imported, ...customRows.value]
-    persistCustomRows()
-    mergeRows()
+    if (!storeMappingData(CUSTOM_KEY, [...imported, ...loadCustomRows(props.factoryId)])) return
     emit('notify', `${file.name} 已识别导入 ${result.count} 条货号映射。`)
   } catch (error) {
     emit('notify', `文件识别失败：${String(error)}`)
@@ -223,24 +154,28 @@ async function importMappingFile(event: Event) {
 }
 
 async function loadYear(year: string) {
+  loadError.value = ''
   const cached = yearCache.get(year)
   if (cached) {
+    registrationReady.value = true
     importedRows.value = cached
     mergeRows()
     return
   }
+  registrationReady.value = false
+  rows.value = []
   loadingYear.value = true
   try {
-    const response = await fetch(`/data/code-mappings-${year}.json?v=20261124`, { cache: 'no-store' })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    const data = (await response.json()) as CodeRow[]
+    const data = await fetchMappingYear(props.factoryId, year)
     yearCache.set(year, data)
+    registrationReady.value = true
     importedRows.value = data
     mergeRows()
   } catch (error) {
     importedRows.value = []
     mergeRows()
-    emit('notify', `读取 ${year} 年出货登记失败：${String(error)}`)
+    loadError.value = `读取${factoryName.value} ${year} 年出货登记失败，请刷新重试。`
+    emit('notify', `${loadError.value} ${String(error)}`)
   } finally {
     loadingYear.value = false
   }
@@ -252,97 +187,17 @@ async function changeYear() {
 }
 
 async function loadGeneratedRows() {
-  const soDocs = await listGeneratedDocs(props.factoryId, 'so')
-  const truckDocs = [
-    ...(await listGeneratedDocs(props.factoryId, 'truck_export')),
-    ...(await listGeneratedDocs(props.factoryId, 'truck_bulk')),
-  ]
-  const docs: GeneratedDoc[] = [...soDocs.slice(0, 12), ...truckDocs.slice(0, 12)]
-  const next: CodeRow[] = []
-  const seen = new Set<string>()
-  const sheetMetrics = new Map<string, { cartons: number; quantity: number; gross: number; net: number; cbm: number }>()
+  loadingGenerated.value = true
   try {
-    const sheets = await listLoadingSheets(props.factoryId, 'dk')
-    for (const sheet of sheets.slice(0, 12)) {
-      const detail = await getLoadingSheet(props.factoryId, sheet.id)
-      for (const line of detail.lines ?? []) {
-        const code = String(line.filingCode || line.declareCode || '').trim()
-        if (!code) continue
-        const contract = String(line.contract || '').trim()
-        const key = `${contract}|${code}`
-        const cartons = Number(line.cartons) || 0
-        const quantity = Number(line.quantity) || 0
-        const grossPerCarton = Number(line.grossPerCarton) || (cartons ? (Number(line.grossWeight) || 0) / cartons : 0)
-        const netPerCarton = Number(line.netPerCarton) || (cartons ? (Number(line.netWeight) || 0) / cartons : 0)
-        sheetMetrics.set(key, { cartons, quantity, gross: grossPerCarton, net: netPerCarton, cbm: Number(line.cbm) || 0 })
-      }
-    }
-  } catch {
-    // generated docs still provide a partial mapping when loading sheets are unavailable
+    generatedRows.value = await loadGeneratedMappingRows(props.factoryId)
+    mergeRows()
+  } finally {
+    loadingGenerated.value = false
   }
-  for (const doc of docs) {
-    let detail
-    try { detail = await getGeneratedDoc(props.factoryId, doc.id) } catch { continue }
-    const header = (detail.header ?? {}) as Record<string, unknown>
-    const customer = String(doc.brand_name || header.brandName || header.brandNote || '').trim() || '—'
-    for (const line of detail.lines ?? []) {
-      const row = line as Record<string, unknown>
-      const code = String(row.filingCode || row.product_code || row.declareCode || '').trim()
-      if (!code) continue
-      const metric = sheetMetrics.get(`${String(row.contract || row.contract_no || '').trim()}|${code}`)
-      const cartons = Number(row.cartons) || metric?.cartons || 0
-      const qty = Number(row.quantity) || metric?.quantity || 0
-      const coefficient = Number(row.coefficient) || (cartons ? qty / cartons : 0)
-      const perCarton = coefficient ? `${Math.round(coefficient * 100) / 100} 个` : '默认'
-      const key = `${code}|${String(row.description || row.name || '')}|${perCarton}|${customer}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      const gross = Number(row.grossPerCarton) || metric?.gross || (cartons ? (Number(row.grossWeight) || 0) / cartons : 0)
-      const net = Number(row.netPerCarton) || metric?.net || (cartons ? (Number(row.netWeight) || 0) / cartons : 0)
-      const headerDate = String(header.sheetDate || header.etd || header.shipDate || '').slice(0, 10)
-      const rowCbm = Number(row.cbm) || metric?.cbm || 0
-      const transport = String(header.transportCompany || header.transport || '').trim()
-      const trip = String(header.truckHead || header.vehicle || header.number || header.truckNo || header.truck_no || '').trim()
-      const containerType = String(header.containerType || header.truckType || '').trim()
-      const plate = String(header.plate || row.plate || '').trim()
-      const containerNo = String(header.containerNo || row.containerNo || '').trim()
-      const sealNo = String(header.sealNo || row.sealNo || '').trim()
-      next.push({
-        code,
-        name: String(row.description || row.name || ''),
-        date: headerDate || doc.created_at.slice(0, 10),
-        contractNo: String(header.contractNo || row.contractNo || row.contract_no || '-'),
-        quantity: qty ? String(qty) : '-',
-        cartons: cartons ? String(cartons) : '-',
-        volume: rowCbm ? rowCbm.toFixed(3) : '-',
-        country: String(header.destinationCountry || header.country || row.country || '-'),
-        transport: transport || '-',
-        containerMode: containerType ? '柜' : (trip ? 'T车' : '-'),
-        trip: trip || '-',
-        containerType: containerType || '-',
-        plate: plate || '-',
-        containerNo: containerNo || '-',
-        sealNo: sealNo || '-',
-        port: String(header.originPort || '-'),
-        mode: String(header.truckType || header.containerType || '-'),
-        po: String(row.customer_po || header.poNo || '-'),
-        perCarton,
-        category: String(row.category || '塑胶'),
-        note: String(row.cartonMark || '-'),
-        gross: gross ? gross.toFixed(3) : '-',
-        net: net ? net.toFixed(3) : '-',
-        source: doc.module === 'truck_export' ? '车表' : 'SO',
-        customer,
-        status: '已同步',
-        tone: 'blue',
-      })
-    }
-  }
-  generatedRows.value = next
-  mergeRows()
 }
 
 async function loadMappings() {
+  yearCache.delete(selectedYear.value)
   try {
     await Promise.all([loadGeneratedRows(), loadYear(selectedYear.value)])
   } catch (error) {
@@ -350,7 +205,18 @@ async function loadMappings() {
   }
 }
 
-onMounted(loadMappings)
+function onRowsStored(event: StorageEvent) {
+  if (event.key !== CUSTOM_KEY && event.key !== deletedMappingKey(props.factoryId)) return
+  customRows.value = loadCustomRows(props.factoryId)
+  deletedKeys.value = new Set(loadDeletedKeys(props.factoryId))
+  mergeRows()
+}
+
+onMounted(() => {
+  window.addEventListener('storage', onRowsStored)
+  void loadMappings()
+})
+onBeforeUnmount(() => window.removeEventListener('storage', onRowsStored))
 
 const showExport = ref(false)
 const exportPreview = ref<{ path: string; filename: string; rows: CodeRow[] } | null>(null)
@@ -378,7 +244,7 @@ function saveAdd() {
   }
   addSaving.value = true
   try {
-    customRows.value = [{
+    const row: CodeRow = {
       code,
       name: addForm.name.trim() || '-',
       perCarton: addForm.perCarton.trim() || '-',
@@ -393,9 +259,8 @@ function saveAdd() {
       port: addForm.port.trim() || '盐田',
       status: '已同步',
       tone: 'blue',
-    }, ...customRows.value]
-    persistCustomRows()
-    mergeRows()
+    }
+    if (!storeMappingData(CUSTOM_KEY, [row, ...loadCustomRows(props.factoryId)])) return
     showAdd.value = false
     emit('notify', `已新增货号映射 ${code}`)
   } finally {
@@ -448,7 +313,7 @@ function reset() {
     <div class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex min-w-0 items-center gap-2">
-          <h2 class="text-[16px] font-bold tracking-[-0.02em] text-emerald-950">货号映射管理</h2>
+          <h2 class="text-[16px] font-bold tracking-[-0.02em] text-emerald-950">{{ factoryName }} · 货号映射管理</h2>
           <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-900">{{ rows.length }}</span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -474,6 +339,7 @@ function reset() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50"
+            :disabled="loading"
             @click="loadMappings"
           >
             <RefreshCw class="size-3.5" aria-hidden="true" />刷新
@@ -481,7 +347,7 @@ function reset() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 disabled:opacity-60"
-            :disabled="importingFile"
+            :disabled="importingFile || !registrationReady"
             @click="fileInput?.click()"
           >
             <Upload class="size-3.5" aria-hidden="true" />{{ importingFile ? '识别中…' : '导入文件' }}
@@ -505,6 +371,7 @@ function reset() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50"
+            :disabled="!registrationReady"
             @click="openExport"
           >
             <Download class="size-3.5" aria-hidden="true" />导出
@@ -512,6 +379,7 @@ function reset() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white shadow-sm transition hover:bg-emerald-800"
+            :disabled="!registrationReady"
             @click="openAdd"
           >
             <Plus class="size-3.5" aria-hidden="true" />新增
@@ -525,7 +393,7 @@ function reset() {
             <option v-for="year in yearOptions" :key="year" :value="year">{{ year }}</option>
           </select>
         </label>
-        <span v-if="loadingYear" class="text-[11px] text-emerald-700">读取中…</span>
+        <span v-if="loading" class="text-[11px] text-emerald-700">读取中…</span>
         <span class="text-[11px] text-slate-500">客户筛选：</span>
         <button
           v-for="customer in customers"
@@ -629,7 +497,9 @@ function reset() {
           <button type="button" class="rounded border border-emerald-200 px-2 py-1 font-semibold text-emerald-800 disabled:opacity-40" :disabled="page >= pageCount" @click="page = Math.min(pageCount, page + 1)">下一页</button>
         </div>
       </div>
-      <p v-if="!filteredRows.length" class="px-4 py-10 text-center text-[12px] text-slate-500">没有匹配的货号映射</p>
+      <p v-if="!filteredRows.length" role="status" class="px-4 py-10 text-center text-[12px] text-slate-500">
+        {{ loadError || (loading ? `正在读取${factoryName}的货号映射…` : rows.length ? '没有匹配的货号映射' : `${factoryName}暂无货号映射`) }}
+      </p>
     </div>
     <div v-if="exportPreview" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="exportPreview = null">
       <div class="max-h-[90vh] w-full max-w-5xl overflow-hidden rounded-xl bg-white shadow-xl" role="dialog" aria-label="导出表格预览">

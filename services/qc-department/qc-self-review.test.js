@@ -254,7 +254,7 @@ test('formal pending preview keeps the B columns and uses the shared sheet with 
     const t=(id,key)=>grid.querySelector(`tr[data-review-entry="${id}"] td[data-field="${key}"]`);
     assert.equal(t('a','poNo').textContent,'PO0');
     assert.equal(t('a','poNo').classList.contains('writable'),false);
-    assert.equal(t('a','inspectionFactory').classList.contains('writable'),true);
+    assert.equal(t('a','inspectionFactory'),null);
     assert.equal(t('a','photos').querySelector('button').textContent,'选照片 / 拍照');
     const target=t('a','inspectionProblem');target.click();
     const press=key=>grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key,ctrlKey:key==='s',bubbles:true,composed:true,cancelable:true}));
@@ -393,33 +393,34 @@ test('pending workbook pins the three identity columns and jumps to a writable f
     locate.click();
     assert.equal(grid.activeElement,td('b','photos').querySelector('.wb-review-action'));
     assert.equal(p.d.querySelector('dialog.qis-workbook-photos'),null);
-    td('b','secondResponsible').click();
+    td('b','firstResponsible').click();
     locate.click();
-    assert.equal(grid.activeElement,td('b','inspectionFactory'));
-    assert.equal(p.d.getElementById('wb-address').textContent,td('b','inspectionFactory').dataset.addr);
-    assert.equal(grid.querySelector('thead .wb-review-column').textContent,'验货工厂');
+    assert.equal(grid.activeElement,td('b','secondResponsible'));
+    assert.equal(p.d.getElementById('wb-address').textContent,td('b','secondResponsible').dataset.addr);
+    assert.equal(grid.querySelector('thead .wb-review-column').textContent,'第二责任人');
     assert.equal(p.w.QcReportWorkbook.navigationState().dirty,false);
     row('c').querySelector('[data-review-row]').click();
-    assert.equal(grid.activeElement,td('c','inspectionFactory'));
+    assert.equal(grid.activeElement,td('c','secondResponsible'));
     assert.equal(grid.querySelector('[data-review-active]'),row('c'));
     assert.equal(row('b').hasAttribute('data-review-active'),false);
     const press=(key,ctrlKey=false)=>grid.activeElement.dispatchEvent(new p.w.KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,composed:true,cancelable:true}));
     press('F2');
-    const editor=td('c','inspectionFactory').querySelector('.cell-editor');assert.equal(grid.activeElement,editor);
-    editor.value='隔离测试厂';
+    const editor=td('c','secondResponsible').querySelector('.cell-editor');assert.equal(grid.activeElement,editor);
+    editor.value='测试责任人';
     editor.dispatchEvent(new p.w.Event('input',{bubbles:true}));press('Enter');
     assert.equal(p.calls.filter(c=>c.url.endsWith('/save')).length,0);
     press('s',true);await tick();
     const [save]=p.calls.filter(c=>c.url.endsWith('/save'));
     assert.equal(save.url,'api/inspection-sheet/review/entries/c/save');
-    assert.equal(save.body.inspectionFactory,'隔离测试厂');
+    assert.equal(save.body.secondResponsible,'测试责任人');
+    assert.equal(Object.hasOwn(save.body,'inspectionFactory'),false);
     assert.equal(locate.disabled,false);
   }finally{p.dom.window.close();}
 });
 test('review uses the fixed workbench order followed by supplements for every row, retaining frozen actions',async()=>{
  const p=await page();try{
   p.rows[1].inspectionExecution={defects:[{desc:'标签错位',qty:'0'}]};p.rows[2].remark='长备注';await p.w.QcInspectionSheet.loadReview('pending');
-  const expected=['date','customer','poNo','country','productNo','productName','quantity','unitsPerCarton','cartonCount','production','agency','customerPo','result','inspectionExecution.sampleQuantity','remark','photos','inspector','inspectionProblem','inspectionExecution.analysisReason','improvement','firstResponsible','secondResponsible','inspectionFactory','reportStatus','otherRemark','inspectionExecution.defects','submittedAt','confirmedAt','reviewState','lastChangedAt','lastLocation','lastActor.name'];
+  const expected=['date','customer','poNo','country','productNo','productName','quantity','unitsPerCarton','cartonCount','production','agency','customerPo','result','inspectionExecution.sampleQuantity','remark','photos','inspector','inspectionProblem','inspectionExecution.analysisReason','improvement','firstResponsible','secondResponsible','reportStatus','otherRemark','inspectionExecution.defects','submittedAt','confirmedAt','reviewState','lastChangedAt','lastLocation','lastActor.name'];
   assert.deepEqual([...p.d.querySelectorAll('#reviewTableWrap table:first-of-type th[data-column]')].map(c=>c.dataset.column),expected);
   for(const row of p.d.querySelectorAll('#reviewTableWrap tr[data-entry]'))assert.deepEqual([...row.querySelectorAll('td[data-column]')].map(c=>c.dataset.column),expected);
   assert.equal(p.d.querySelector('[data-confirm]'),null);assert.equal(p.d.querySelector('[data-audit=a]').closest('td').dataset.column,'customer');
@@ -667,8 +668,9 @@ test('retired review contract column preserves leading-zero history through othe
  const p=await page();try{
   p.rows[0].contractNo='000012';p.rows[0].responsible='历史责任人';p.rows[0].inspectionFactory='历史工厂';p.rows[0].actualQuantity=0;
   await p.w.QcInspectionSheet.loadReview('pending');
-  for(const field of ['contractNo','responsible','actualQuantity','inspectionExecution.reportNo'])assert.equal(p.d.querySelector('th[data-column="'+field+'"]'),null);
+  for(const field of ['contractNo','responsible','inspectionFactory','actualQuantity','inspectionExecution.reportNo'])assert.equal(p.d.querySelector('th[data-column="'+field+'"]'),null);
   const input=p.d.querySelector('[data-entry=a] [data-review-field=otherRemark]');input.value='补充';input.dispatchEvent(new p.w.Event('input'));await p.w.QcInspectionSheet.flush();
+  assert.equal(Object.hasOwn(p.calls.filter(c=>c.url.endsWith('/save')).at(-1).body,'inspectionFactory'),false);
   assert.equal(p.rows[0].contractNo,'000012');assert.equal(p.rows[0].responsible,'历史责任人');assert.equal(p.rows[0].actualQuantity,0);assert.equal(p.rows[0].inspectionFactory,'历史工厂');
  }finally{p.dom.window.close();}
 });
@@ -964,7 +966,7 @@ test('fill starts on an unselected cell, ignores a stationary grid click, and re
   const source=nodes[0].querySelector('[data-fill-name=remark]');
   assert.equal(source.parentElement.tagName,'TD');
   assert.equal(source.closest('tr').getAttribute('aria-selected'),'false');
-  for(const key of ['firstResponsible','secondResponsible','inspectionFactory','remark','otherRemark','inspectionProblem','analysisReason','improvement']){
+   for(const key of ['firstResponsible','secondResponsible','remark','otherRemark','inspectionProblem','analysisReason','improvement']){
    assert.ok(nodes[0].querySelector('[data-fill-name="'+key+'"]'),key);
   }
   for(const key of ['result','sampleQuantity','reportStatus'])assert.equal(host.querySelector('[data-fill-name="'+key+'"]'),null);

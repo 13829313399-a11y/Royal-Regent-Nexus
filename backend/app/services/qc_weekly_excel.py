@@ -10,16 +10,14 @@ import os
 from pathlib import Path
 import re
 import secrets
-import struct
 import time
 import unicodedata
 
 from fastapi import HTTPException
 import xlrd
 import xlwt
-from xlwt.Cell import FormulaCell
-from xlwt.UnicodeUtils import upack2
 from xlutils.filter import XLWTWriter
+from app.services.xls_formula import CachedFormulaCell
 from app.core.config import settings
 from app.services import qc_weekly_templates as weekly
 from app.services.qc_approved_statistics import factory_label
@@ -40,23 +38,6 @@ WIDTHS = {
 def versions(data):
     return {key: {field: cell['version'] for field, cell in cells.items()}
             for key, cells in data['fields'].items()}
-
-
-class CachedFormulaCell(FormulaCell):
-    """BIFF8 cached result: previews match the snapshot; Excel still recalculates edits."""
-    def __init__(self, row, col, style, formula, value):
-        super().__init__(row, col, style, formula, calc_flags=3)
-        self.value = value
-
-    def get_biff_data(self):
-        record = super().get_biff_data()
-        if isinstance(self.value, (int, float)):
-            return record[:10] + struct.pack('<d', self.value) + record[18:]
-        if self.value == '':
-            return record
-        payload = upack2(str(self.value))
-        return (record[:10] + b'\x00\x00\x00\x00\x00\x00\xff\xff' + record[18:]
-                + struct.pack('<HH', 0x0207, len(payload)) + payload)
 
 
 def render(data, kind, hidden_columns=()):

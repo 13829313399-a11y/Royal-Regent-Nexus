@@ -1624,6 +1624,14 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
     previewPaintingSource(quoteId: string, sourceId: string, draft: { revision: number; payload: Record<string, unknown> }, styleRow?: number) {
       return this.performFileOperation(() => internalQuoteApi.previewPaintingSource(quoteId, sourceId, draft.revision, draft.payload, styleRow))
     },
+    async downloadLibraryTemplate(factoryId: string, type: ApiInternalQuoteImportPreview['import_type'] | 'bundle',
+                                  fileName: string, signal: AbortSignal) {
+      const generation = this.factoryContextGeneration
+      const blob = await internalQuoteApi.downloadLibraryTemplate(factoryId, type, signal)
+      if (signal.aborted) return
+      this.assertContextGeneration(generation)
+      triggerDownload(blob, fileName)
+    },
     async downloadImportTemplate(
       quoteId: string,
       importType: ApiInternalQuoteImportPreview['import_type'],

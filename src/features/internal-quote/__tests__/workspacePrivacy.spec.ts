@@ -17,10 +17,12 @@ const Child = defineComponent({ setup() {
 async function setup(financial = true) {
   const pinia = createPinia(), auth = useAuthStore(pinia), store = useInternalQuoteDeskStore(pinia)
   auth.currentUser = { id: 'actor-1', identity: { employment_epoch: '1' } } as never
-  vi.spyOn(auth, 'can').mockImplementation(permission => permission === 'internal_quote:summary_read' ? financial : true)
+  const readAccess = ref(true)
+  vi.spyOn(auth, 'can').mockImplementation(permission => permission === 'internal_quote:summary_read' ? financial : readAccess.value)
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/quotes', component: InternalQuoteDeskView, children: [
     { path: '', name: 'internal-quote-desk-home', component: { template: '<h1>报价首页</h1>' } },
     { path: ':quoteId/collaboration', name: 'internal-quote-collaboration', component: Child },
+    { path: ':quoteId/summary', name: 'internal-quote-summary', component: Child },
   ] }] })
   router.beforeEach(guardQuoteNavigation)
   await router.push('/quotes/q1/collaboration?factory=huakang-a')
@@ -29,12 +31,26 @@ async function setup(financial = true) {
     QuoteRecordReadOnly: { props: ['quoteId', 'factoryId'], template: '<div data-readonly>{{ factoryId }} / {{ quoteId }}</div>' },
   } } })
   wrappers.push(wrapper); await flushPromises()
-  return { wrapper, router, auth, store }
+  return { wrapper, router, auth, store, readAccess }
 }
 beforeEach(() => { clearQuoteNavigationGuards(); vi.spyOn(window, 'scrollTo').mockImplementation(() => {}) })
 afterEach(() => { wrappers.splice(0).forEach(w => w.unmount()); clearQuoteNavigationGuards(); vi.restoreAllMocks() })
 
 describe('native quote workspace identity boundary', () => {
+  it('offers template downloads next to the guide across quote pages with factory read access', async () => {
+    const { wrapper, router, auth, readAccess } = await setup()
+    for (const path of ['/quotes', '/quotes/q1/collaboration', '/quotes/q1/summary']) {
+      await router.push(path + '?factory=huakang-a')
+      await flushPromises()
+      const actions = wrapper.get('.quote-guide-actions').findAll('button').map(button => button.text())
+      expect(actions.slice(-2)).toEqual(['模板下载', '使用教程'])
+    }
+    readAccess.value = false
+    auth.authorizationVersion++
+    await flushPromises()
+    expect(wrapper.find('.template-trigger').exists()).toBe(false)
+  })
+
   it('uses the native operational-only surface when summary permission is absent', async () => {
     const { wrapper } = await setup(false)
     expect(wrapper.get('[data-readonly]').text()).toBe('huakang-a / q1')

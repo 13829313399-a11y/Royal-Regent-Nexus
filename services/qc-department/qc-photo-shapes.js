@@ -1,7 +1,7 @@
 (function(root){
   'use strict';
   const coordinates=['x1','y1','x2','y2'];
-  const textFields=['text','x','y','size','rotation','color','background'];
+  const textFields=['text','x','y','size','rotation','color','background','syncProblem'];
   // Same character set as the server's report renderer.
   const textMarkBody=/^[\n\x20-\x7e\u00c0-\u00ff\u3000\u4e00-\u9fa5\uff01-\uff5e，。！？、；：‘’“”（）【】《》〈〉—–…·±×÷°℃℉≤≥≠φΦμµØø㎜①②③ΔΩ※％￥]+$/u;
   const colors={
@@ -137,7 +137,7 @@
     layer.replaceChildren(...shapes,...labels);
   }
 
-  function composeText(parent,mark,save,restore){
+  function composeText(parent,mark,save,restore,syncOption){
     const doc=parent.ownerDocument;
     const dialog=doc.createElement('dialog');
     dialog.className='qc-photo-text-dialog';
@@ -149,6 +149,12 @@
       '<div class="qc-photo-text-colors" role="group" aria-label="文字颜色"></div></div>'+
       '<p class="qc-photo-text-error" role="status" hidden></p></form>';
     dialog.querySelector('strong').textContent=mark?'编辑文字':'添加文字';
+    if(syncOption){
+      const label=doc.createElement('label');
+      label.innerHTML='<input type="checkbox" data-sync> 同步写入验货问题';
+      label.firstChild.checked=mark?.syncProblem!==false;
+      dialog.querySelector('.qc-photo-text-options').after(label);
+    }
     const input=dialog.querySelector('textarea'),done=dialog.querySelector('[data-text-done]');
     const backgroundButton=dialog.querySelector('[data-text-background]');
     const error=dialog.querySelector('[role=status]');
@@ -187,7 +193,7 @@
       event.preventDefault();
       update();
       if(done.disabled)return;
-      const saved=save({text:input.value.trim(),color,background});
+      const saved=save({text:input.value.trim(),color,background,...(syncOption?{syncProblem:dialog.querySelector('[data-sync]').checked}:{})});
       if(saved===false||typeof saved==='string'){
         error.textContent=typeof saved==='string'&&saved?saved:'照片状态已变化，未能保存，已保留输入文字，请核对后重试。';
         error.hidden=false;
@@ -220,7 +226,7 @@
     return dialog;
   }
 
-  function textEditor({parent,surface,binHost,image,layer,button,mobile,read,edit,selectBrowse,redraw,message,target}){
+  function textEditor({parent,surface,binHost,image,layer,button,mobile,read,edit,selectBrowse,redraw,message,target,syncOption}){
     let selected=-1,gesture=null,request=0,lastTap=null,enabled=false,composer=null;
     const bin=parent.ownerDocument.createElement('div');
     bin.className='qc-photo-text-bin';bin.textContent='拖到这里删除';bin.hidden=true;
@@ -260,11 +266,11 @@
       composer=composeText(parent,mark,fields=>{
         if(target&&target()!==owner)return '照片已切换，未能保存，已保留输入文字。';
         if(!image.naturalWidth||!image.naturalHeight)return '照片尚未载入，已保留输入文字。';
-        if(mark&&mark.text===fields.text&&mark.color===fields.color&&mark.background===fields.background)return true;
+        if(mark&&mark.text===fields.text&&mark.color===fields.color&&mark.background===fields.background&&mark.syncProblem===fields.syncProblem)return true;
         // Older labels may store a center outside the space their text actually occupied.
         const anchor=mark?visibleMark(mark):{type:'text',x:.5,y:.5,size:.065,rotation:0};
         return apply(index,{...anchor,...fields});
-      },()=>(find(selected)||button).focus({preventScroll:true}));
+      },()=>(find(selected)||button).focus({preventScroll:true}),syncOption);
     }
     button.addEventListener('click',()=>open());
     function start(event){

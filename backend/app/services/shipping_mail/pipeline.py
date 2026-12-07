@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .documents import read_docx_text, read_pdf_ocr_text, read_pdf_tables, read_pdf_text, read_xls_rows, read_xlsx_rows
 from .email import read_eml
-from .fields import PARSER_VERSION, _contract_tails, extract_fields
+from .fields import PARSER_VERSION, _contract_tails, _country, _country_from_unlocode, extract_fields
 
 PACKING_SUFFIXES = {'.xlsx', '.xlsm', '.xls', '.pdf', '.docx'}
 _BRAND_NAMES = ('ZURU', 'BUZZBEE', 'PLAYMATES', 'MOOSE', 'SPIN MASTER', 'HASBRO', 'MATTEL', 'TOMY', 'BUKI', 'DICKIE', 'SIMBA')
@@ -114,6 +114,18 @@ _ATTACHMENT_CACHE: dict[tuple[str, str], dict] = {}
 _ATTACHMENT_CACHE_LOCK = threading.Lock()
 
 
+def _normalize_destination_country(fields: dict) -> None:
+    """Prefer the explicit destination port over country words elsewhere in the email."""
+    for key in ('destination', 'to_port'):
+        raw = str(fields.get(key) or '').strip()
+        if not raw:
+            continue
+        country = _country(raw) or _country_from_unlocode(raw)
+        if country:
+            fields['destination_country'] = country
+            return
+
+
 def _parse_attachment(filename: str, data: bytes) -> dict:
     key = (filename, hashlib.sha256(data).hexdigest())
     with _ATTACHMENT_CACHE_LOCK:
@@ -121,6 +133,8 @@ def _parse_attachment(filename: str, data: bytes) -> dict:
     if cached is not None:
         return copy.deepcopy(cached)
     result = _parse_attachment_uncached(filename, data)
+    if isinstance(result.get('fields'), dict):
+        _normalize_destination_country(result['fields'])
     with _ATTACHMENT_CACHE_LOCK:
         if len(_ATTACHMENT_CACHE) >= 128:
             _ATTACHMENT_CACHE.clear()

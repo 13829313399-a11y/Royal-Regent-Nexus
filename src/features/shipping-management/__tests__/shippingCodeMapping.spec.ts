@@ -1,11 +1,14 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ShippingCodeMappingPanel from '../ShippingCodeMappingPanel.vue'
 
+const fetchMappingYearMock = vi.hoisted(() => vi.fn())
 const listGeneratedDocsMock = vi.hoisted(() => vi.fn())
 const getGeneratedDocMock = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/shippingMail', () => ({
+  fetchMappingYear: fetchMappingYearMock,
+  listLoadingSheets: vi.fn().mockResolvedValue([]),
   listGeneratedDocs: listGeneratedDocsMock,
   getGeneratedDoc: getGeneratedDocMock,
 }))
@@ -44,17 +47,7 @@ describe('ShippingCodeMappingPanel columns', () => {
     listGeneratedDocsMock.mockReset()
     getGeneratedDocMock.mockReset()
     listGeneratedDocsMock.mockResolvedValue([])
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => SAMPLE_ROWS,
-      }),
-    )
-  })
-
-  afterEach(() => {
-    vi.unstubAllGlobals()
+    fetchMappingYearMock.mockReset().mockResolvedValue(SAMPLE_ROWS)
   })
 
   it('removes 备注（柜单） and shows 运输公司, 车牌号, 车次, 柜型, 柜号, 封条号 after 客户', async () => {
@@ -90,5 +83,26 @@ describe('ShippingCodeMappingPanel columns', () => {
     await wrapper.get('input[aria-label="搜索合同号或货号"]').setValue('GESU6635235')
     await wrapper.findAll('button').find((b) => b.text().trim() === '搜索')!.trigger('click')
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('keeps the new record editable when browser storage is full', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => null,
+      setItem: () => { throw new DOMException('storage full', 'QuotaExceededError') },
+    })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '新增')!.trigger('click')
+      await wrapper.get('[aria-label="新增货号映射"] input').setValue('UNSAVED')
+      await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      expect(wrapper.get('[aria-label="新增货号映射"] input').element).toHaveProperty('value', 'UNSAVED')
+      expect(wrapper.get('tbody').text()).not.toContain('UNSAVED')
+      expect(wrapper.emitted('notify')?.at(-1)?.[0]).toContain('华兴的货号映射保存失败')
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 })
