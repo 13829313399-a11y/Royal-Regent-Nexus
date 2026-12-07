@@ -13,13 +13,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 
-from app.models.carton_procurement import CartonOrder, CartonCustomer, CartonImportBatch, CartonException, CartonAuditEvent
+from app.models.carton_procurement import CartonOrder, CartonCustomer, CartonImportBatch, CartonException
 from app.models.carton_master import CartonMasterRecord
 from app.schemas.carton_procurement import CartonExceptionOut
 from app.services import carton_procurement as core, carton_order_split
 from app.services.carton_schedule_decisions import PLACED, row_dates
+from app.services.carton_schedule_tracking import TRACKED_TYPES
 
 
 def compact(value):
@@ -92,7 +93,7 @@ def reminder(source, *, today, lead_days, production_days, marked=False, orders=
         return result("ORDERED", "人工已下单" if marked else "已完单" if status == "COMPLETED" else "已下单", "green", "下单时已确认的差异留在历史，业务新变动另行核对。")
     if source.get("schedule_section") and source["schedule_section"] != "PENDING":
         return None
-    if source.get("template") == "unified-item" and (source.get("order_type") or "").strip() not in ("正单", "加单", "改单", "正式PO"):
+    if source.get("template") == "unified-item" and (source.get("order_type") or "").strip() not in TRACKED_TYPES:
         return None
     if len(orders) > 1 or source.get("match_status") == "AMBIGUOUS":
         return result("REVIEW", "待人工确认", "amber", "订单身份或关联不唯一，请核实后判断是否已下单。")
@@ -321,36 +322,37 @@ ORDER_FIELDS = ("id", "factory_id", "order_no", "customer_code", "customer_name"
 
 
 def read_context(db, factory):
+    from app.services.carton_schedule_read import current_read
+    from app.services.carton_schedule_quantity_matching import read_matches
+
+    read = current_read(db, factory)
     fields = [getattr(CartonOrder, k) for k in ORDER_FIELDS]
     orders = [dict(row) for row in db.execute(select(*fields).where(CartonOrder.factory_id == factory,
         CartonOrder.order_kind == "REGULAR", CartonOrder.deleted_at.is_(None))).mappings()]
     splits = defaultdict(list)
-    for plan in carton_order_split.plans(db, factory):
+    for plan in read.order_plans if read else carton_order_split.plans(db, factory):
         splits[plan["order_id"]].append(plan)
     for o in orders:
         o["split_records"] = splits[o["id"]]
-    from app.services.carton_schedule_quantity_matching import read_matches
-    quantity_matches = read_matches(db, factory)
+    quantity_matches = read.quantity_matches if read else read_matches(db, factory)
     for o in orders:
         o["schedule_quantity_matches"] = quantity_matches.get(o["id"], [])
     customers = [dict(row) for row in db.execute(select(CartonCustomer.factory_id, CartonCustomer.customer_code, CartonCustomer.customer_name, CartonCustomer.status).where(CartonCustomer.factory_id == factory)).mappings()]
     rules = {row.customer_code: json.loads(row.data_json) for row in db.scalars(select(CartonMasterRecord).where(CartonMasterRecord.factory_id == factory, CartonMasterRecord.kind == "RULE", CartonMasterRecord.status == "ACTIVE"))}
-    return Context(factory, orders, customers, core.schedule_order_state(db, factory, decisions=True), rules, core.business_now().date()), orders
+    state = read.order_state if read else core.schedule_order_state(db, factory, decisions=True)
+    return Context(factory, orders, customers, state, rules, core.business_now().date()), orders
 
 
-def active_batches(db, factory, read):
-    # Stream immutable evidence in deterministic business-import order; never silently cut at 50 batches.
-    sequence = select(func.max(CartonAuditEvent.sequence)).where(CartonAuditEvent.factory_id == factory,
-        CartonAuditEvent.entity_id == CartonImportBatch.id, CartonAuditEvent.entity_type == "carton_import_batch",
-        CartonAuditEvent.event_type == "IMPORT_BATCH_CREATED").correlate(CartonImportBatch).scalar_subquery()
-    query = select(CartonImportBatch.id).where(CartonImportBatch.factory_id == factory, CartonImportBatch.import_type == "WEEKLY_SCHEDULE",
-        CartonImportBatch.status != "REJECTED").order_by(sequence.desc().nulls_last(), CartonImportBatch.created_at.desc(), CartonImportBatch.id.desc())
-    for identifier in db.scalars(query):
-        batch = read.batch(identifier)
-        if batch is not None:
-            yield dict(id=batch.id, factory_id=batch.factory_id, status=batch.status,
-                       original_filename=batch.original_filename, imported_by_name=batch.imported_by_name,
-                       created_at=batch.created_at, parse_summary=read.projection(batch))
+def active_batches(read):
+    # The first audit row per batch has the maximum import sequence.
+    seen = set()
+    for batch, _ in read.ordered_entries:
+        if batch.status == "REJECTED" or batch.id in seen:
+            continue
+        seen.add(batch.id)
+        yield dict(id=batch.id, factory_id=batch.factory_id, status=batch.status,
+                   original_filename=batch.original_filename, imported_by_name=batch.imported_by_name,
+                   created_at=batch.created_at, parse_summary=read.projection(batch))
 
 
 def read_alerts(db, factory):
@@ -368,7 +370,7 @@ def read_alerts(db, factory):
         exceptions = [dict(row) for row in db.execute(query).mappings()]
 
         def batches():
-            for index, batch in enumerate(active_batches(db, factory, read)):
+            for index, batch in enumerate(active_batches(read)):
                 rows = batch["parse_summary"].get("rows", [])
                 if index == 0:
                     context.latest_rows = rows

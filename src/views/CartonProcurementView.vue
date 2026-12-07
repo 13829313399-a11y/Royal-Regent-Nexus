@@ -544,7 +544,6 @@ const collaborationOptions = [
 ]
 const orderStatusFilter = ref('ALL')
 const scheduleDifferenceOnly = ref(false)
-const retryScheduleLabels = shallowRef<(() => void) | null>(null)
 const collaborationFilter = ref('ALL')
 const orderDueFilter = ref<'ALL' | 'OVERDUE' | 'TODAY' | 'DUE_SOON' | 'UPCOMING'>('ALL')
 const orderDateRange = shallowRef<DateRange>({ start: undefined, end: undefined })
@@ -808,11 +807,18 @@ let latestKnownForRestoredBatch = ''
 const activeInspectionBatch = ref<CartonImportBatchResponse | null>(null)
 const scheduleMarkPreview = ref<{ contract: string; context: CartonDocumentContext } | null>(null)
 let scheduleHistorySequence = 0, importDetailSequence = 0
+function matchesScheduleDetail(detail: CartonImportBatchResponse | undefined, factory: string, id: string,
+  kind: CartonImportBatchResponse['import_type']): detail is CartonImportBatchResponse {
+  return detail?.id === id && detail.factory_id === factory
+    && detail.import_type === kind && detail.detail_loaded !== false
+}
+
 async function viewImportResult(batch: CartonImportBatchResponse, knownLatest = '', prepared?: CartonImportBatchResponse) {
   const token = ++importDetailSequence, factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
   importDetailLoading.value = true; importDetailError.value = ''
   try {
-    const data = prepared ?? (batch.detail_loaded === false ? await cartonProcurementApi.importDetail(factory, batch.id) : batch)
+    const data = matchesScheduleDetail(prepared, factory, batch.id, batch.import_type)
+      ? prepared : (batch.detail_loaded === false ? await cartonProcurementApi.importDetail(factory, batch.id) : batch)
     if (token !== importDetailSequence || factory !== selectedFactoryId.value || viewer !== authStore.currentUser?.id || authorization !== authStore.authorizationVersion || activeTab.value !== 'weekly-check') return
     if (data.id !== batch.id || (data.factory_id && data.factory_id !== factory) || data.import_type !== batch.import_type) throw new Error('排期明细与当前批次不一致，请重试')
     if (data.status === 'REJECTED') throw new Error('该批次已撤销，请刷新历史列表')
@@ -821,7 +827,33 @@ async function viewImportResult(batch: CartonImportBatchResponse, knownLatest = 
   } catch (cause) { if (token === importDetailSequence) importDetailError.value = getApiErrorMessage(cause) }
   finally { if (token === importDetailSequence) importDetailLoading.value = false }
 }
-async function loadScheduleHistory(restore = false, loadEvidence?: (batchId?: string) => Promise<CartonImportBatchResponse | undefined>) {
+
+async function loadEntryScheduleEvidence(factory: string, current: () => boolean, batchId?: string) {
+  const generation = scheduleEvidenceGeneration
+  const applicable = () => current() && generation === scheduleEvidenceGeneration
+  try {
+    const result = await cartonProcurementApi.scheduleEvidence(factory, batchId).catch(error => {
+      if (!batchId || !axios.isAxiosError(error) || error.response?.status !== 404 || !applicable()) throw error
+      return cartonProcurementApi.scheduleEvidence(factory)
+    })
+    if (!applicable()) return undefined
+    scheduleOrderRecords.value = result.orders
+    scheduleMarkRecords.value = result.marks
+    scheduleEvidenceGeneration++
+    scheduleEvidenceLoading.value = false
+    scheduleEvidenceError.value = false
+    return result.batch
+  } catch (error) {
+    if (applicable()) {
+      scheduleEvidenceGeneration++
+      scheduleEvidenceLoading.value = false
+      scheduleEvidenceError.value = true
+    }
+    throw error
+  }
+}
+
+async function loadScheduleHistory(restore = false, includeEvidence = false) {
   if (weeklyCheckMode.value === 'HISTORY') return
   const token = ++scheduleHistorySequence, factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
   const kind: 'WEEKLY_SCHEDULE' | 'INSPECTION_SCHEDULE' = weeklyCheckMode.value === 'ORDER_GAP' ? 'WEEKLY_SCHEDULE' : 'INSPECTION_SCHEDULE'
@@ -837,19 +869,20 @@ async function loadScheduleHistory(restore = false, loadEvidence?: (batchId?: st
     const navigation = pendingScheduleNavigation.value
     const selected = kind === 'WEEKLY_SCHEDULE' ? activeWeeklyBatch.value : activeInspectionBatch.value
     const batch = page.items.find(item => item.id === selected?.id) ?? (selected ? { ...selected, detail_loaded: false } : page.items.find(item => item.status !== 'REJECTED'))
-    const batchId = navigation?.kind !== kind && restore && batch?.status !== 'REJECTED' && batch?.detail_loaded === false ? batch.id : undefined
+    const batchId = navigation?.kind === kind ? navigation.batchId
+      : restore && batch?.status !== 'REJECTED' && batch?.detail_loaded === false ? batch.id : undefined
     let prepared: CartonImportBatchResponse | undefined
     let evidenceFailure: { cause: unknown } | undefined
     try {
-      if (loadEvidence) prepared = await loadEvidence(batchId)
+      if (includeEvidence) prepared = await loadEntryScheduleEvidence(factory, current, batchId)
     } catch (cause) {
       evidenceFailure = { cause }
     }
     if (!current()) return
     if (navigation?.kind === kind) {
-      const batch = kind === 'WEEKLY_SCHEDULE'
-        ? await cartonDashboardApi.batch(factory, navigation.batchId)
-        : await cartonProcurementApi.importDetail(factory, navigation.batchId)
+      const batch = matchesScheduleDetail(prepared, factory, navigation.batchId, kind) ? prepared
+        : kind === 'WEEKLY_SCHEDULE' ? await cartonDashboardApi.batch(factory, navigation.batchId)
+          : await cartonProcurementApi.importDetail(factory, navigation.batchId)
       if (!current() || pendingScheduleNavigation.value !== navigation) return
       if (batch.id !== navigation.batchId || batch.status === 'REJECTED' || batch.factory_id !== factory || batch.import_type !== kind) {
         throw new Error('原排期批次已撤回或当前不可用。')
@@ -1065,6 +1098,11 @@ function usageLabel(orderNo: string) { return orderRecords.value.find(row => row
 
 function supplierAcceptance(orderNo: string) {
   return orderRecords.value.find(row => row.order_no === orderNo)?.supplier_acceptance
+}
+
+function showSupplierAcceptanceInLedger(orderNo: string) {
+  const status = supplierAcceptance(orderNo)?.status
+  return status !== 'ACCEPTED' && status !== 'NOT_REQUIRED'
 }
 
 function supplierAcceptanceTone(orderNo: string) {
@@ -2018,7 +2056,7 @@ const selectedUnifiedSummary = computed(() => selectedUnifiedEntries.value.map(e
   label: entry.order ? `${entry.order.customer_name} · ${entry.order.contract_no} · ${entry.order.item_no}` : `${specialKindLabels[entry.kind]} · ${entry.special!.request_no} · ${entry.special!.customer_name || '未关联客户'}`,
 })))
 const visibleUnifiedIds = computed(() => displayedUnifiedEntries.value.map(entry => entry.order ? `PURCHASE:${entry.order.id}` : `SPECIAL:${entry.special!.id}`))
-type LedgerEntry = { difference?: string; order?: CartonOrderRow; special?: SpecialRequest }
+type LedgerEntry = { order?: CartonOrderRow; special?: SpecialRequest }
 function toggleLedgerSelection(entry: LedgerEntry, checked: boolean) {
   const target = entry.order ? selectedOrderNos : selectedSpecialOrderIds, id = entry.order?.id || entry.special!.id
   target.value = checked ? [...new Set([...target.value, id])] : target.value.filter(value => value !== id)
@@ -2077,7 +2115,7 @@ function ledgerRow(entry: LedgerEntry): LedgerOrderPresentation {
     return { orderNo: row.request_no, orderDate: row.created_at?.slice(0, 10) || '', kind: specialKindLabels[row.kind] || row.kind, customer: row.customer_name || '未关联客户', identity: row.request_no, item: row.lines.map(line => line.item_no).filter(Boolean).join('、') || '未填写', papers: row.lines.map(line => ({ label: line.packaging_type, quantity: Number(line.quantity), unit: line.unit })), quantity: specialQuantity(row), received: specialQuantity(row, true), remaining: specialRemaining(row), progress: specialProgress(row), dates: [{ label: '需', value: row.required_date }], status: specialStatusLabel(row), tone: toneClass(orderTone(['SENT', 'QUOTED', 'READY'].includes(row.status) ? 'PENDING_SUPPLIER' : row.status)), due: reminder.label, dueTone }
   }
   const row = entry.order!
-  const base: LedgerOrderPresentation = { difference: entry.difference, orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
+  const base: LedgerOrderPresentation = { orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
   const split = splitLedgerByOrder.value.get(row.id)
   if (!split?.valid || !split.children.length) return { ...base, quantityNote: split?.errors[0] }
   const active = split.children.some(child => child.status === 'ACTIVE')
@@ -2887,7 +2925,34 @@ const orderedVisibleOrders = computed(() => [...visibleOrders.value].sort((left,
 
 const displayedUnifiedEntries = computed(() => {
   const regular = new Map(orderedVisibleOrders.value.map(row => [row.id, row]))
-  return unifiedEntries.value.map(entry => ({ special: entry.special, difference: entry.schedule_difference, order: entry.order ? regular.get(entry.order.order_no) : undefined })).filter(entry => entry.special || entry.order)
+  return unifiedEntries.value.map(entry => ({ special: entry.special, order: entry.order ? regular.get(entry.order.order_no) : undefined })).filter(entry => entry.special || entry.order)
+})
+const orderDetailScheduleId = computed(() => {
+  const order = orderDetailRecord.value
+  return activeTab.value === 'orders' && orderDetailPinned.value && apiConnected.value && canReadRegularCarton.value
+    && order?.factory_id === selectedFactoryId.value && (order.order_kind ?? 'REGULAR') === 'REGULAR' ? order.id : ''
+})
+const filteredDetailScheduleLabel = computed(() => scheduleDifferenceOnly.value
+  ? unifiedEntries.value.find(entry => entry.kind === 'PURCHASE' && entry.order?.id === orderDetailScheduleId.value)?.schedule_difference
+  : undefined)
+const detailScheduleDifference = shallowRef<{ loading?: boolean; label?: string; error?: string }>({})
+const detailScheduleRetry = ref(0)
+watch([orderDetailScheduleId, filteredDetailScheduleLabel, selectedFactoryId, customerViewScope, detailScheduleRetry,
+  () => authStore.currentUser?.id, () => authStore.authorizationVersion],
+async ([orderId, filteredLabel, factory, scope], _, onCleanup) => {
+  if (!orderId || filteredLabel) {
+    detailScheduleDifference.value = { label: filteredLabel }
+    return
+  }
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  detailScheduleDifference.value = { loading: true }
+  try {
+    const labels = await cartonSpecialRequestsApi.scheduleDifferences(factory, scope, [orderId], controller.signal)
+    if (!controller.signal.aborted) detailScheduleDifference.value = { label: labels[orderId] }
+  } catch (cause) {
+    if (!controller.signal.aborted) detailScheduleDifference.value = { error: getApiErrorMessage(cause) }
+  }
 })
 const orderReadPending = computed(() => backendLoading.value && !displayedUnifiedEntries.value.length && !pageReadErrors.value['订单台账'])
 const orderDueSummary = computed(() => apiConnected.value && activeTab.value === 'orders' ? { ...orderStatistics.value, upcoming: upcomingOrderCount.value } : visibleOrders.value.reduce((summary, order) => {
@@ -5106,7 +5171,6 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
   ledgerController?.abort()
   const controller = new AbortController()
   ledgerController = controller
-  retryScheduleLabels.value = null
   const current = () => !controller.signal.aborted && factoryId === selectedFactoryId.value && generation === backendLoadGeneration
   const selectedRefs = selectedSpecialOrders.value.map(row => ({ kind: row.kind, id: row.id }))
   const selectedBatches = Array.from({ length: Math.ceil(selectedRefs.length / 100) }, (_, index) => selectedRefs.slice(index * 100, (index + 1) * 100))
@@ -5133,21 +5197,6 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
     const availableSpecial = new Set(selectedSpecialCache.value.map(row => row.id))
     selectedSpecialOrderIds.value = selectedSpecialOrderIds.value.filter(id => availableSpecial.has(id))
     unifiedEntries.value = page.items; canCreateSpecial.value = page.can_create
-    const displayed = page.items.flatMap(entry => entry.kind === 'PURCHASE' && entry.order ? [entry.order.id] : [])
-    if (!filters.schedule_difference && displayed.length) {
-      const loadLabels = async () => {
-        if (!current()) return
-        retryScheduleLabels.value = null
-        try {
-          const labels = await cartonSpecialRequestsApi.scheduleDifferences(factoryId, filters.responsibility_scope, displayed, controller.signal)
-          if (current()) unifiedEntries.value = page.items.map(entry => entry.order
-            ? { ...entry, schedule_difference: labels[entry.order.id] } : entry)
-        } catch {
-          if (current()) retryScheduleLabels.value = loadLabels
-        }
-      }
-      void loadLabels()
-    }
     orderTotal.value = page.total
     if (filters.due_filter === 'UPCOMING') upcomingOrderCount.value = page.total
     else if (filters.due_filter !== 'ALL' || page.total === 0) upcomingOrderCount.value = 0
@@ -5281,29 +5330,10 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
     }, true)
   } else if (tab === 'weekly-check') {
     const showingHistory = weeklyCheckMode.value === 'HISTORY'
-    async function loadEntryEvidence(batchId?: string) {
-      const evidenceGeneration = scheduleEvidenceGeneration
-      const result = await cartonProcurementApi.scheduleEvidence(factoryId, batchId).catch(error => {
-        if (!batchId || !axios.isAxiosError(error) || error.response?.status !== 404 || !current()) throw error
-        return cartonProcurementApi.scheduleEvidence(factoryId)
-      }).catch(error => {
-        if (current() && evidenceGeneration === scheduleEvidenceGeneration) {
-          scheduleEvidenceGeneration++
-          scheduleEvidenceLoading.value = false
-          scheduleEvidenceError.value = true
-        }
-        throw error
-      })
-      if (current() && evidenceGeneration === scheduleEvidenceGeneration) {
-        scheduleOrderRecords.value = result.orders; scheduleMarkRecords.value = result.marks
-        scheduleEvidenceGeneration++; scheduleEvidenceLoading.value = false; scheduleEvidenceError.value = false
-      }
-      return result.batch
-    }
     if (!showingHistory) {
       if (!responsibilityLoading.value) void refreshResponsibilities()
       if (weeklyMode !== 'ORDER_GAP') read('排期关联订单与处理标记', async () => {
-        await loadEntryEvidence()
+        await loadEntryScheduleEvidence(factoryId, current)
         return true
       }, () => {}, true)
       scheduleRulesLoaded.value = false
@@ -5315,8 +5345,7 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
       await loadHistory(true)
       return true
     }, () => {}, true)
-    else read('排期历史', () => loadScheduleHistory(options.restoreSchedule ?? true,
-      weeklyMode === 'ORDER_GAP' ? loadEntryEvidence : undefined), () => {}, true)
+    else read('排期历史', () => loadScheduleHistory(options.restoreSchedule ?? true, weeklyMode === 'ORDER_GAP'), () => {}, true)
   } else if (tab === 'receipts' && receiptPage.value === 'PENDING') {
     pendingSpecialOrders.value = []
     read('待收订单', () => cartonProcurementApi.listOrders(factoryId, { responsibilityScope: receiptViewScope, orderKind: 'ALL', receiving: true }), data => {
@@ -9591,9 +9620,6 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </template>
         </CartonFilterBar>
 
-        <p v-if="retryScheduleLabels" role="status" class="px-4 py-2 text-xs text-slate-600">
-          排期差异标签暂未载入。<button type="button" class="font-semibold text-teal-800 underline" @click="retryScheduleLabels?.()">重试标签</button>
-        </p>
         <div aria-label="订单批量操作栏" class="min-h-[3.25rem] border-b border-slate-200 bg-white px-4 py-2">
           <div v-if="unifiedSelectionCount" role="group" aria-label="所选订单批量操作" class="flex flex-wrap items-center gap-3 xl:flex-nowrap">
             <CartonSelectionSummary class="min-w-0 flex-1" :rows="selectedUnifiedSummary" :visible-ids="visibleUnifiedIds" unit="张" @clear="clearUnifiedSelection" @remove="removeUnifiedSelection" />
@@ -9664,7 +9690,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <template v-for="entry in displayedUnifiedEntries" :key="entry.order ? 'REGULAR:' + entry.order.id : 'SPECIAL:' + entry.special!.id">
           <CartonOrderLedgerRow v-for="display in ledgerDisplayRows(entry)" :key="display.key" :data-order-no="display.child ? undefined : entry.order?.id" :data-special-request="entry.special?.id" :data-split-child="display.child?.key" :data-source-order="display.child ? entry.order!.id : undefined" :row="display.child ? splitChildRow(entry, display.child) : ledgerRow(entry)" :child="!!display.child" :selectable="!display.child" :selected="!display.child && (entry.order ? selectedOrderNos.includes(entry.order.id) : selectedSpecialOrderIds.includes(entry.special!.id))" @select="value => !display.child && toggleLedgerSelection(entry, value)">
             <template #status><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><button v-if="heldMaterialCorrection(row.id)" type="button" class="mt-1 block max-w-full truncate text-left text-[10px] font-semibold text-amber-800" :title="heldMaterialCorrection(row.id)?.status === 'RETURNED' ? '资料更正退回核实' : '资料更正待供应商确认'" @click="correctionOrderNo = row.id">{{ heldMaterialCorrection(row.id)?.status === 'RETURNED' ? '资料更正退回核实' : '资料更正待供应商确认' }}</button>
-                <div class="mt-1 flex max-w-full items-center gap-1" :aria-label="`${row.id} 供应商接单状态`" :title="supplierAcceptanceDescription(row.id)"><span class="inline-block max-w-full truncate whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold leading-4 ring-1 ring-inset" :class="supplierAcceptanceTone(row.id)">{{ supplierAcceptanceShortLabel(row.id) }}</span><span v-if="supplierAcceptance(row.id)?.status === 'PARTIAL'" class="shrink-0 text-[10px] tabular-nums text-sky-700">{{ supplierAcceptance(row.id)?.accepted_line_count }}/{{ supplierAcceptance(row.id)?.total_line_count }}</span></div></template></template>
+                <div v-if="showSupplierAcceptanceInLedger(row.id)" class="mt-1 flex max-w-full items-center gap-1" :aria-label="`${row.id} 供应商接单状态`" :title="supplierAcceptanceDescription(row.id)"><span class="inline-block max-w-full truncate whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold leading-4 ring-1 ring-inset" :class="supplierAcceptanceTone(row.id)">{{ supplierAcceptanceShortLabel(row.id) }}</span><span v-if="supplierAcceptance(row.id)?.status === 'PARTIAL'" class="shrink-0 text-[10px] tabular-nums text-sky-700">{{ supplierAcceptance(row.id)?.accepted_line_count }}/{{ supplierAcceptance(row.id)?.total_line_count }}</span></div></template></template>
             <template #reminders><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><p v-if="row.rush" class="mt-1 inline-flex max-w-full items-center rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-bold leading-4 text-red-700 ring-1 ring-inset ring-red-200" :aria-label="`急单 ${row.id}`" :title="`急单 · ${row.rushReason || '优先处理'} · ${row.rushAcknowledged ? '供应商已收到' : '待供应商确认'}`"><span class="truncate whitespace-nowrap">急单 · {{ row.rushAcknowledged ? '已确认' : '待确认' }}</span><span class="sr-only"> · {{ row.rushReason || '优先处理' }} · {{ row.rushAcknowledged ? '供应商已收到' : '待供应商确认' }}</span></p><p v-for="difference in supplierAcceptance(row.id)?.delivery_differences || []" :key="difference.order_line_id" class="mt-1 truncate whitespace-nowrap text-[10px] font-semibold leading-4" :class="difference.difference_days > 0 ? 'text-red-600' : 'text-amber-700'" :title="`${difference.packaging_type}承诺 ${difference.promised_date}，比计划${difference.difference_days > 0 ? '晚' : '早'} ${Math.abs(difference.difference_days)} 天`">{{ difference.packaging_type }}承诺 {{ difference.promised_date.slice(5) }}（{{ difference.difference_days > 0 ? '晚' : '早' }}{{ Math.abs(difference.difference_days) }}天）<span class="sr-only">{{ difference.packaging_type }}承诺 {{ difference.promised_date }}，比计划{{ difference.difference_days > 0 ? '晚' : '早' }} {{ Math.abs(difference.difference_days) }} 天</span></p></template></template>
             <template #actions><CartonSpecialOrderActions v-if="entry.special" :request="entry.special" @action="openSpecialDetails(entry.special)" @preview="previewSpecialDetails(entry.special)" @close-preview="closeSpecialDetailsPreview(entry.special.id)" /><template v-for="row in entry.order ? [entry.order] : []" :key="row.id">                <div class="grid w-full grid-cols-[7.25rem_3.25rem_2.5rem] items-center justify-start gap-1 overflow-visible">
                   <button v-if="display.child" type="button" :disabled="!apiConnected" class="inline-flex h-8 w-full items-center justify-center whitespace-nowrap rounded-md border border-teal-300 px-2 text-[10px] font-bold text-teal-700" @click="openOrderSplit(row.id)">转为独立订单</button>
@@ -10824,6 +10850,17 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <CartonOrderScheduleHistory v-if="orderDetailPinned && orderDetailRecord && (orderDetailRecord.order_kind ?? 'REGULAR') === 'REGULAR' && orderDetailRecord.factory_id === 'huakang-a' && selectedFactoryId === 'huakang-a' && apiConnected && canReadRegularCarton"
             :key="specialViewerKey" :factory-id="selectedFactoryId" :order-no="orderDetailRecord.order_no" />
           <details v-if="orderDetailPinned && orderDetailRecord" class="rounded-xl border p-3 text-xs"><summary class="cursor-pointer font-semibold">本单箱唛资料</summary><CartonQuickAssetLibrary :factory-id="selectedFactoryId" audience="warehouse" :document-context="mainDocument(orderDetailRecord)" :read-only="!apiConnected" /></details>
+
+          <section v-if="orderDetailScheduleId" aria-label="订单排期差异" class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[12px]">
+            <h3 class="font-semibold text-slate-700">排期差异</h3>
+            <p v-if="detailScheduleDifference.loading" role="status" class="mt-1 text-slate-600">正在读取本单排期差异…</p>
+            <div v-else-if="detailScheduleDifference.error" class="mt-1 text-amber-800">
+              <p role="alert">排期差异暂未载入：{{ detailScheduleDifference.error }}</p>
+              <button type="button" class="mt-1 font-semibold text-teal-800 underline" @click="detailScheduleRetry++">重试加载排期差异</button>
+            </div>
+            <p v-else-if="detailScheduleDifference.label" class="mt-1 break-words text-amber-800">{{ detailScheduleDifference.label }}</p>
+            <p v-else class="mt-1 text-slate-600">未发现与排期有差异。</p>
+          </section>
 
           <section aria-label="订单供应商接单信息" class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[12px]">
             <div class="flex flex-wrap items-center gap-2"><span class="font-semibold text-slate-600">供应商接单</span><span class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-bold ring-1 ring-inset" :class="supplierAcceptanceTone(orderDetailRow.id)">{{ supplierAcceptance(orderDetailRow.id)?.label || '接单状态待同步' }}</span></div><p v-for="difference in supplierAcceptance(orderDetailRow.id)?.delivery_differences || []" :key="difference.order_line_id" class="mt-2 font-semibold text-amber-700">{{ difference.packaging_type }}：我方计划 {{ difference.planned_date }}，供应商承诺 {{ difference.promised_date }}，{{ difference.difference_days > 0 ? '延后' : '提前' }} {{ Math.abs(difference.difference_days) }} 天，请核对。</p>

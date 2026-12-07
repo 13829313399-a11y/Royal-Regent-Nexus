@@ -58,7 +58,7 @@ def test_item_sheets_only_by_header_preserve_po_and_nonformal_rows():
     assert first['customer_due_date'] == '2026-09-17'
     assert first['inspection_window'] == '2026-09-10'
     assert first['source_row'] == 4
-    assert result['review_count'] == 2
+    assert result['review_count'] == 1
     assert result['rows'][1]['quantity'] == 0
     assert result['rows'][1]['contract_no'] == ''
     assert result['field_mappings'][0]['fields']['quantity'] == '數量'
@@ -72,12 +72,13 @@ def test_duplicate_formal_rows_and_missing_keys_require_review():
     assert result['review_count'] == 5
 
 
-def test_blank_order_type_still_requires_warehouse_review():
-    result = _parse_weekly('schedule.xlsx', workbook([source_row(kind='')]))
+@pytest.mark.parametrize("kind", ["", "备料单", "样板单", "问单", "其他"])
+def test_nonformal_order_type_still_requires_warehouse_review(kind):
+    result = _parse_weekly('schedule.xlsx', workbook([source_row(kind=kind)]))
     row = result['rows'][0]
-    assert row['order_type'] == ''
+    assert row['order_type'] == kind
     assert row['match_status'] == 'REVIEW_REQUIRED'
-    assert '未标订单类型' in row['suggestion']
+    assert (kind or '未标订单类型') in row['suggestion']
 
 
 def test_same_contract_item_and_source_po_are_distinct_when_so_differs():
@@ -267,6 +268,31 @@ def test_unified_matching_never_falls_back_to_only_contract_or_only_item():
     assert rows[0]['match_status'] == 'MISSING_ORDER'
 
 
+@pytest.mark.parametrize("kind", ["正单", "正式PO", "加单", "改单"])
+def test_formal_types_use_the_same_matching_and_360_validation(kind):
+    from app.services.carton_procurement_imports import _schedule_360_reviews
+
+    rows = _parse_weekly('schedule.xlsx', workbook([source_row(kind=kind)]))['rows']
+    assert rows[0].get('match_status') != 'REVIEW_REQUIRED'
+    assert [reason for _, reason in _schedule_360_reviews(rows)] == ['']
+    match_with_orders(rows, order())
+    assert rows[0]['match_status'] == 'MATCHED'
+    assert rows[0]['order_id'] == 'o1'
+
+
+@pytest.mark.parametrize("old_version", ["schedule-item-source-customer-po-v8", "schedule-item-360-shipping-fallback-v9"])
+def test_previous_parser_versions_keep_existing_po_links_and_review(old_version):
+    from app.services.carton_procurement import _project_item_schedule_rows
+
+    rows = _parse_weekly('schedule.xlsx', workbook([source_row(kind='正式PO')]))['rows']
+    rows[0].update(match_status='REVIEW_REQUIRED', order_id='existing-order', manual_ordered=True)
+    _project_item_schedule_rows('existing-batch', {"rows": rows, "parser_version": old_version})
+    assert rows[0]['order_id'] == 'existing-order'
+    assert rows[0]['manual_ordered'] is True
+    assert rows[0]['match_status'] == 'REVIEW_REQUIRED'
+    assert not rows[0].get('legacy_match_stale')
+
+
 def test_unified_matching_uses_so_instead_of_shared_original_po():
     first = source_row()
     second = list(first)
@@ -403,6 +429,42 @@ def test_import_api_persists_review_and_is_idempotent_without_writing_orders(mon
         assert any('来源：子弹枪ITEM表 · 第 4 行 · SO：未填' in row['description'] for row in exceptions['items'])
         assert client.get('/api/carton-procurement/orders', params={'factory_id': 'huaxing'}).json()['total'] == 0
         assert client.get('/api/carton-procurement/receipts', params={'factory_id': 'huaxing'}).json()['total'] == 0
+
+
+def test_parser_upgrade_reimports_once_and_preserves_the_previous_batch(monkeypatch):
+    from test_molding_sample_api import make_client, login_as
+
+    with make_client(monkeypatch) as client:
+        from app.api import carton_procurement as routes
+        from app.services import carton_procurement_imports as imports
+
+        _prepare_schedule_customer(client)
+        login_as(client, 'warehouse_keeper')
+        path = '/api/carton-procurement/weekly-imports'
+        params = {'factory_id': 'huaxing'}
+        kwargs = dict(params=params, data={'customer_code': 'DICKIE'},
+                      files={'file': ('unified.xlsx', workbook([source_row('正式PO')]))})
+        with monkeypatch.context() as old:
+            old.setattr(imports, 'SCHEDULE_IMPORT_PARSER_VERSION', 'schedule-item-source-customer-po-v8')
+            old.setattr(imports, 'TRACKED_TYPES', {'正单', '改单'})
+            # The subprocess runs the current code. Supply its historical
+            # parser output while exercising the genuine import identity path.
+            old.setattr(routes.file_jobs, 'run_file_job',
+                        lambda action, kind, filename, content: imports.parse_carton_file(kind, filename, content))
+            before = client.post(path, **kwargs)
+        assert before.status_code == 201
+        assert before.json()['parse_summary']['parser_version'] == 'schedule-item-source-customer-po-v8'
+        assert before.json()['parse_summary']['rows'][0]['match_status'] == 'REVIEW_REQUIRED'
+        after = client.post(path, **kwargs)
+        assert after.status_code == 201
+        assert after.json()['id'] != before.json()['id']
+        assert after.json()['parse_summary']['rows'][0]['match_status'] == 'MISSING_ORDER'
+        repeated = client.post(path, **kwargs)
+        assert repeated.status_code == 201
+        assert repeated.json()['id'] == after.json()['id'] and repeated.json()['duplicate'] is True
+        saved = client.get('/api/carton-procurement/imports/' + before.json()['id'], params=params)
+        assert saved.status_code == 200
+        assert saved.json()['parse_summary']['rows'][0]['match_status'] == 'REVIEW_REQUIRED'
 
 
 def test_legacy_business_review_exception_is_hidden_without_removing_delivery_review(monkeypatch):

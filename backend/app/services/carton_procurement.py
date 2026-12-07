@@ -105,7 +105,7 @@ from app.services.carton_procurement_imports import (
     parse_carton_import,
     weekly_schedule_parser_version,
 )
-from app.services.carton_schedule_tracking import annotate_changes, customer_key, identity, legacy_identity, operation_identity, tracked, so_identity, effective_po, demand_snapshot, mark_changes, mark_for_row, material_identity
+from app.services.carton_schedule_tracking import annotate_changes, customer_key, identity, legacy_identity, normalized, operation_identity, tracked, so_identity, effective_po, demand_snapshot, mark_changes, mark_for_row, material_identity
 
 
 CARTON_DEPARTMENTS = ("pmc-warehouse", "carton")
@@ -4739,18 +4739,21 @@ _SO_DUPLICATE_SUGGESTION = "合同、货号和 SO#/Reference 相同，待人工�
 def _project_item_schedule_rows(batch_id: str, summary: dict[str, object]) -> None:
     """Expose independent actions for repeated SO rows without rewriting import evidence."""
     rows = [row for row in summary.get("rows", []) if isinstance(row, dict) and row.get("template") == "unified-item"]
-    counts = Counter(identity(row) for row in rows if tracked(row) and identity(row))
+    keys = [identity(row) for row in rows]
+    counts = Counter(key for row, key in zip(rows, keys) if key and tracked(row))
     effective_po_versions = {SCHEDULE_360_FALLBACK_VERSION, SCHEDULE_IMPORT_PARSER_VERSION,
+        "schedule-item-source-customer-po-v8", "schedule-item-360-shipping-fallback-v9",
         "schedule-item-shipping-split-source-v7", "schedule-item-amendment-v6", "schedule-item-effective-po-v5"}
     legacy = summary.get("parser_version") not in effective_po_versions | {"schedule-item-so-identity-v4-complete"}
     before_po_fallback = summary.get("parser_version") not in effective_po_versions
-    for row in rows:
-        key = identity(row)
+    for row, key in zip(rows, keys):
         duplicate = bool(key and counts[key] > 1)
         row["schedule_batch_id"] = batch_id
         row["schedule_identity_duplicate"] = duplicate
-        row["schedule_identity"] = operation_identity(row, batch_id, duplicate)
-        row["schedule_identity_aliases"] = sorted({legacy_identity(row), so_identity(row)} - {row["schedule_identity"]})
+        row["schedule_identity"] = operation_identity(row, batch_id, True) if duplicate else key
+        legacy_key = legacy_identity(row)
+        so_key = key if normalized(row.get("source_reference")) else legacy_key
+        row["schedule_identity_aliases"] = sorted({legacy_key, so_key} - {row["schedule_identity"]})
         if legacy or duplicate:
             # Old snapshots used the three-field key. Current audit decisions,
             # remapped per SO, are the only authority for the live mark state.
@@ -5875,14 +5878,16 @@ def list_import_batches(
         query = query.where(func.substr(CartonImportBatch.created_at, 1, 10) >= date_from)
     if date_to:
         query = query.where(func.substr(CartonImportBatch.created_at, 1, 10) <= date_to)
-    if customer_code:
-        customer = _import_summary_json(db)["schedule_customer"]["customer_code"].as_string()
-        query = query.where(or_(customer.is_(None), customer == "") if customer_code == "__UNBOUND__" else customer == customer_code)
     if search:
         from app.services.carton_query import literal_pattern
         pattern = literal_pattern(search)
         query = query.where(or_(CartonImportBatch.original_filename.ilike(pattern, escape="!"),
                                CartonImportBatch.created_at.ilike(pattern, escape="!")))
+    if customer_code:
+        from app.services.carton_schedule_read import filter_import_customer
+
+        customer = _import_summary_json(db)["schedule_customer"]["customer_code"].as_string()
+        query = filter_import_customer(db, query, factory_id, customer, customer_code)
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
     weekly_only = requested_types == ["WEEKLY_SCHEDULE"] or (not requested_types and import_type == "WEEKLY_SCHEDULE")
     if weekly_only:

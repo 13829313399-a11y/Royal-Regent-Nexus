@@ -1,24 +1,21 @@
 """Request-scoped live evidence and bounded reuse of immutable PostgreSQL import JSON."""
 
-import hashlib
 import json
 from collections import OrderedDict
 from contextlib import contextmanager
-from copy import deepcopy
 from functools import cached_property
-from sys import getsizeof
 from threading import Lock
 from time import monotonic
 from weakref import ref
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import JSON, case, cast, event, func, literal_column, or_, select, tuple_
 from sqlalchemy.orm import defer
 
 from app.models.carton_procurement import CartonImportBatch
 
 _INVALID_SUMMARY = object()
-_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
-_CACHE_LIMIT_ENTRIES = 128
+_CACHE_LIMIT_BYTES = 192 * 1024 * 1024
+_CACHE_LIMIT_ENTRIES = 256
 _CACHE_MAX_AGE = 600
 
 
@@ -32,7 +29,7 @@ class _FrozenDict(dict):
     __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = _read_only
 
     def __deepcopy__(self, memo):
-        return {key: deepcopy(value, memo) for key, value in self.items()}
+        return _thaw(self)
 
 
 class _FrozenList(list):
@@ -40,77 +37,71 @@ class _FrozenList(list):
     __setitem__ = __delitem__ = append = clear = extend = insert = pop = remove = reverse = sort = __iadd__ = __imul__ = _read_only
 
     def __deepcopy__(self, memo):
-        return [deepcopy(value, memo) for value in self]
+        return _thaw(self)
 
 
-def _freeze(value):
-    if isinstance(value, _FrozenDict | _FrozenList):
-        return value
-    if isinstance(value, dict):
-        return _FrozenDict((key, _freeze(item)) for key, item in value.items())
-    if isinstance(value, list):
-        return _FrozenList(_freeze(item) for item in value)
+def _thaw(value):
+    if isinstance(value, _FrozenDict):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, _FrozenList):
+        return [_thaw(item) for item in value]
     return value
 
 
-def _weight(values):
-    seen = set()
-
-    def measure(value):
-        if id(value) in seen:
-            return 0
-        seen.add(id(value))
-        size = getsizeof(value)
-        if isinstance(value, dict):
-            return size + sum(measure(key) + measure(item) for key, item in value.items())
-        if isinstance(value, list):
-            return size + sum(measure(item) for item in value)
-        return size
-
-    return sum(measure(value) for value in values)
+def _freeze(value):
+    if type(value) is dict:
+        return _FrozenDict({key: _freeze(item) for key, item in value.items()})
+    if type(value) is list:
+        return _FrozenList([_freeze(item) for item in value])
+    return value
 
 
 class _EvidenceCache:
-    def __init__(self):
+    def __init__(self, *, limit_bytes=_CACHE_LIMIT_BYTES, limit_entries=_CACHE_LIMIT_ENTRIES):
         self.entries = OrderedDict()
         self.size = 0
         self.lock = Lock()
+        self.limit_bytes = limit_bytes
+        self.limit_entries = limit_entries
 
     def get(self, key, version):
         with self.lock:
             if key not in self.entries:
                 return None
-            stored_version, _content_digest, evidence, size, loaded_at = self.entries[key]
-            if stored_version != version or monotonic() - loaded_at > _CACHE_MAX_AGE:
+            stored_version, evidence, size, loaded_at = self.entries[key]
+            now = monotonic()
+            if stored_version != version or now - loaded_at > _CACHE_MAX_AGE:
                 self.entries.pop(key)
                 self.size -= size
                 return None
+            self.entries[key] = (stored_version, evidence, size, now)
             self.entries.move_to_end(key)
             return evidence
 
     def recent_version(self, key):
         with self.lock:
             entry = self.entries.get(key)
-            if entry and monotonic() - entry[4] <= _CACHE_MAX_AGE:
+            if entry and monotonic() - entry[3] <= _CACHE_MAX_AGE:
                 return entry[0]
         return None
 
-    def put(self, key, version, content_digest, evidence):
-        size = _weight(evidence)
-        if size > _CACHE_LIMIT_BYTES:
+    def put(self, key, version, evidence, size):
+        if size > self.limit_bytes:
             return
         with self.lock:
             old = self.entries.pop(key, None)
             if old:
-                self.size -= old[3]
-            self.entries[key] = (version, content_digest, evidence, size, monotonic())
+                self.size -= old[2]
+            self.entries[key] = (version, evidence, size, monotonic())
             self.size += size
-            while self.size > _CACHE_LIMIT_BYTES or len(self.entries) > _CACHE_LIMIT_ENTRIES:
-                _, (_, _, _, removed, _) = self.entries.popitem(last=False)
+            while self.size > self.limit_bytes or len(self.entries) > self.limit_entries:
+                _, (_, _, removed, _) = self.entries.popitem(last=False)
                 self.size -= removed
 
 
 _CACHE = _EvidenceCache()
+_CUSTOMER_CODES = _EvidenceCache(limit_bytes=2 * 1024 * 1024, limit_entries=4096)
+_INVALID_MESSAGE = _FrozenDict(message="历史导入批次的解析摘要无法读取，请重新导入原文件")
 
 
 def _version_fields():
@@ -125,6 +116,54 @@ def _version(batch, fields):
     return (batch.status, batch.source_sha256, *fields)
 
 
+def filter_import_customer(db, query, factory, customer, customer_code):
+    """Resolve customer headers once per tuple version, preserving the SQL filter."""
+    def matches(expression):
+        if customer_code == "__UNBOUND__":
+            return or_(expression.is_(None), expression == "")
+        return expression == customer_code
+
+    bind = db.get_bind()
+    if bind.dialect.name != "postgresql":
+        return query.where(matches(customer))
+    batch = CartonImportBatch
+    fields = (batch.status, batch.source_sha256, *_version_fields())
+    namespace = ref(bind.engine)
+    cacheable = func.pg_current_xact_id_if_assigned().is_(None)
+    metadata = query.with_only_columns(batch.id, *fields, cacheable, maintain_column_froms=True)
+    candidates = list(db.execute(metadata.limit(2001)))
+    if len(candidates) > 2000 or any(not row[-1] for row in candidates):
+        return query.where(matches(customer))
+
+    known = []
+    unknown = []
+    for identifier, *version, _ in candidates:
+        entry = _CUSTOMER_CODES.get((namespace, factory, identifier), tuple(version))
+        if entry is None:
+            unknown.append(identifier)
+        else:
+            known.append((identifier, tuple(version), entry[0]))
+    if unknown:
+        headers = metadata.with_only_columns(batch.id, *fields, cacheable, customer,
+                                            maintain_column_froms=True).where(batch.id.in_(unknown))
+        for identifier, *version, share, code in db.execute(headers):
+            version = tuple(version)
+            if share:
+                _CUSTOMER_CODES.put((namespace, factory, identifier), version, (code,), 256 + 4 * len(code or ""))
+            known.append((identifier, version, code))
+
+    unbound = customer_code == "__UNBOUND__"
+    matching, other = [], []
+    for identifier, version, code in known:
+        group = matching if (code in (None, "") if unbound else code == customer_code) else other
+        group.append((identifier, *version))
+    versions = tuple_(batch.id, *fields)
+    conditions = [(versions.in_(keys), value) for keys, value in ((matching, True), (other, False)) if keys]
+    # A concurrent import or update between statements falls through to the
+    # original expression. A cached header can only decide its exact tuple.
+    return query.where(case(*conditions, else_=matches(customer))) if conditions else query.where(matches(customer))
+
+
 def _decode(raw):
     try:
         return json.loads(raw or "{}")
@@ -136,12 +175,76 @@ def _project(batch, raw):
     from app.services.carton_procurement import _project_weekly_import_summary
 
     if raw is _INVALID_SUMMARY:
-        return {"message": "历史导入批次的解析摘要无法读取，请重新导入原文件"}
+        return _INVALID_MESSAGE
     value = dict(raw) if isinstance(raw, dict) else raw
     if isinstance(value, dict) and isinstance(value.get("rows"), list):
         value["rows"] = [dict(row) if isinstance(row, dict) else row for row in value["rows"]]
     _project_weekly_import_summary(batch.id, value)
     return value
+
+
+def _reverse_changes(original, projected):
+    added = tuple(projected.keys() - original.keys())
+    replaced = {key: _freeze(value) for key, value in original.items()
+                if key not in projected or projected[key] is not value}
+    return added, replaced
+
+
+def _restore(projected, changes):
+    added, replaced = changes
+    restored = dict(projected)
+    for key in added:
+        restored.pop(key)
+    restored.update(replaced)
+    return _FrozenDict(restored)
+
+
+class _Evidence:
+    """One frozen projection and only the fields needed to reconstruct the original."""
+
+    __slots__ = ("projected", "header_changes", "row_changes", "invalid", "size")
+
+    def __init__(self, batch, text):
+        original = _decode(text)
+        self.invalid = original is _INVALID_SUMMARY
+        self.header_changes = None
+        self.row_changes = ()
+        raw_text = text or ""
+        # Estimate resident data with a few native string scans instead of
+        # revisiting the decoded tree. Container tokens count even when nested.
+        self.size = (1024 + 3 * len(raw_text) + 256 * raw_text.count("{")
+                     + 96 * raw_text.count("[") + 8 * raw_text.count(","))
+        if self.invalid:
+            self.projected = _INVALID_MESSAGE
+        elif batch.import_type == "WEEKLY_SCHEDULE" and isinstance(original, dict):
+            projected = _project(batch, original)
+            original_header = {key: value for key, value in original.items() if key != "rows"}
+            projected_header = {key: value for key, value in projected.items() if key != "rows"}
+            self.header_changes = _reverse_changes(original_header, projected_header)
+            rows = original.get("rows", [])
+            if isinstance(rows, list):
+                changes = []
+                for index, (before, after) in enumerate(zip(rows, projected.get("rows", []))):
+                    if isinstance(before, dict):
+                        added, replaced = _reverse_changes(before, after)
+                        if added or replaced:
+                            changes.append((index, (added, replaced)))
+                self.row_changes = tuple(changes)
+                self.size += 256 * len(rows)
+            self.projected = _freeze(projected)
+        else:
+            self.projected = _freeze(original)
+
+    def original(self):
+        if not self.header_changes:
+            return self.projected
+        restored = _restore(self.projected, self.header_changes)
+        if not self.row_changes:
+            return restored
+        rows = list(self.projected["rows"])
+        for index, changes in self.row_changes:
+            rows[index] = _restore(rows[index], changes)
+        return _FrozenDict({**restored, "rows": _FrozenList(rows)})
 
 
 class ScheduleRead:
@@ -151,20 +254,26 @@ class ScheduleRead:
         self.factory = factory
         bind = db.get_bind()
         self.namespace = ref(bind.engine) if bind.dialect.name == "postgresql" else None
+        self.invalidate()
+
+    def invalidate(self):
         self.by_id = {}
         self.versions = {}
         self.summaries = {}
-        self.projections = {}
+        self.evidence = {}
+        self.rejected_coverage = {}
         self.source_indexes = {}
+        for key in ("ordered_entries", "decisions", "matching_rows", "reviews",
+                    "quantity_matches", "po_matches", "order_plans", "plans", "links", "order_state"):
+            self.__dict__.pop(key, None)
 
     def _select(self, query):
         if self.namespace is None:
-            rows = list(self.db.execute(query))
+            rows = list(self.db.execute(query.execution_options(populate_existing=True)))
             self.by_id.update((row[0].id, row[0]) for row in rows)
             return rows
         # The tuple key covers table rewrites and any UPDATE, even a second
-        # update in the same transaction. The SHA-256 recorded on fill is
-        # therefore bound to exactly the content version witnessed here.
+        # update in the same transaction.
         column = CartonImportBatch.parse_summary_json
         fields = _version_fields()
         metadata = query.options(defer(column)).add_columns(
@@ -178,37 +287,39 @@ class ScheduleRead:
             if self.versions.get(batch.id) == version:
                 continue
             self.source_indexes.pop(batch.id, None)
-            if batch.import_type != "WEEKLY_SCHEDULE" or not row[-1]:
-                missing.add(batch.id)
+            self.summaries.pop(batch.id, None)
+            self.evidence.pop(batch.id, None)
+            self.rejected_coverage.pop(batch.id, None)
+            if batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
+                self.versions[batch.id] = version
                 continue
             key = (self.namespace, self.factory, batch.id)
-            saved = _CACHE.get(key, version)
+            saved = _CACHE.get(key, version) if row[-1] else None
             if saved is None:
                 missing.add(batch.id)
             else:
                 self.versions[batch.id] = version
-                self.summaries[batch.id], self.projections[batch.id] = saved
+                self.evidence[batch.id] = saved
         self.by_id.update((row[0].id, row[0]) for row in rows)
         if missing:
             # Read the payload and its version together so a concurrent
             # change cannot populate the cache under the previous version.
             batch_model = CartonImportBatch
-            candidates = select(batch_model, *fields, func.pg_current_xact_id_if_assigned().is_(None)).where(
+            candidates = select(batch_model, column, *fields, func.pg_current_xact_id_if_assigned().is_(None)).where(
                 batch_model.factory_id == self.factory, batch_model.id.in_(missing),
-            ).execution_options(populate_existing=True)
+            ).options(defer(column)).execution_options(populate_existing=True)
             available = set()
-            for batch, filenode, xmin, ctid, read_transaction in self.db.execute(candidates):
+            for batch, text, filenode, xmin, ctid, read_transaction in self.db.execute(candidates):
                 available.add(batch.id)
-                raw = _freeze(_decode(batch.parse_summary_json))
-                projected = _freeze(_project(batch, raw)) if batch.import_type == "WEEKLY_SCHEDULE" else raw
-                self.summaries[batch.id] = raw
-                self.projections[batch.id] = projected
                 version = _version(batch, (filenode, xmin, ctid))
                 self.versions[batch.id] = version
-                if batch.import_type == "WEEKLY_SCHEDULE" and read_transaction:
-                    content = hashlib.sha256((batch.parse_summary_json or "").encode("utf-8")).digest()
+                if batch.status == "REJECTED":
+                    continue
+                value = _Evidence(batch, text)
+                self.evidence[batch.id] = value
+                if read_transaction:
                     key = (self.namespace, self.factory, batch.id)
-                    _CACHE.put(key, version, content, (raw, projected))
+                    _CACHE.put(key, version, value, value.size)
             for identifier in missing - available:
                 self.by_id[identifier] = None
         return [row for row in rows if self.by_id[row[0].id] is not None]
@@ -239,20 +350,61 @@ class ScheduleRead:
 
     def summary(self, batch):
         if batch.id not in self.summaries:
-            self.summaries[batch.id] = _decode(batch.parse_summary_json)
-        result = self.summaries[batch.id]
-        return {"message": "历史导入批次的解析摘要无法读取，请重新导入原文件"} if result is _INVALID_SUMMARY else result
+            self.summaries[batch.id] = self._evidence_for(batch).original()
+        return self.summaries[batch.id]
 
-    def coverage_summary(self, batch):
-        self.summary(batch)
-        result = self.summaries[batch.id]
+    def coverage_summary(self, batch, *, include_rows=True):
+        if batch.status == "REJECTED":
+            if batch.id not in self.rejected_coverage:
+                candidates = {item.id: item for item in self.by_id.values()
+                              if item is not None and item.status == "REJECTED" and item.id not in self.rejected_coverage}
+                candidates[batch.id] = batch
+                self._load_rejected_headers(candidates)
+            return self.rejected_coverage[batch.id]
+        evidence = self._evidence_for(batch)
+        if evidence.invalid:
+            return {}
+        result = self.summary(batch) if include_rows else evidence.projected
         return result if isinstance(result, dict) else {}
 
+    def _load_rejected_headers(self, batches):
+        keys = ("schedule_customer", "schedule_coverage")
+        if self.namespace is None:
+            values = {identifier: _decode(batch.parse_summary_json) for identifier, batch in batches.items()}
+        else:
+            raw = CartonImportBatch.parse_summary_json
+            # jsonb validation detects escapes PostgreSQL cannot extract.
+            # Keep text JSON for the actual extraction so audit values retain
+            # their number types. Legacy Python JSON still has a raw fallback.
+            valid = func.pg_input_is_valid(raw, "jsonb")
+            safe_json = cast(case((valid, raw), else_="{}"), JSON)
+            rows = self.db.execute(select(CartonImportBatch.id, *(safe_json[key] for key in keys),
+                case((valid, None), else_=raw)).where(
+                CartonImportBatch.id.in_(batches), CartonImportBatch.factory_id == self.factory,
+            ))
+            values = {
+                identifier: _decode(fallback) if fallback is not None else {
+                    key: value for key, value in zip(keys, (customer, coverage)) if value is not None
+                }
+                for identifier, customer, coverage, fallback in rows
+            }
+        for identifier in batches:
+            data = values.get(identifier)
+            self.rejected_coverage[identifier] = _freeze(
+                {key: data[key] for key in keys if key in data} if isinstance(data, dict) else {}
+            )
+
+    def _evidence_for(self, batch):
+        if batch.id not in self.evidence:
+            # A previously handed-out ORM instance can outlive a write that
+            # invalidated this scope. Re-read it before using any deferred value.
+            current = self.batch(batch.id)
+            if batch.id not in self.evidence:
+                self.evidence[batch.id] = _Evidence(batch, current.parse_summary_json if current else None)
+        return self.evidence[batch.id]
+
     def projection(self, batch):
-        if batch.id not in self.projections:
-            self.summary(batch)
-            self.projections[batch.id] = _project(batch, self.summaries[batch.id])
-        return self.projections[batch.id]
+        return self._evidence_for(batch).projected
 
     @cached_property
     def matching_rows(self):
@@ -273,7 +425,7 @@ class ScheduleRead:
     def reviews(self):
         from app.services.carton_schedule_coverage import source_reviews
 
-        if not any(self.coverage_summary(batch).get("schedule_coverage", {}).get("missing_rows")
+        if not any(self.coverage_summary(batch, include_rows=False).get("schedule_coverage", {}).get("missing_rows")
                    for batch, _ in self.ordered_entries):
             return {}
         return source_reviews(self.db, self.factory)
@@ -291,10 +443,20 @@ class ScheduleRead:
         return read_matches(self.db, self.factory)
 
     @cached_property
-    def plans(self):
-        from app.services.carton_order_split import live_plans
+    def order_plans(self):
+        from app.services.carton_order_split import plans
 
-        return live_plans(self.db, self.factory)
+        return plans(self.db, self.factory)
+
+    @cached_property
+    def plans(self):
+        return [plan for plan in self.order_plans if plan["status"] != "CANCELLED"]
+
+    @cached_property
+    def order_state(self):
+        from app.services.carton_procurement import schedule_order_state
+
+        return schedule_order_state(self.db, self.factory, decisions=True)
 
     @cached_property
     def links(self):
@@ -316,9 +478,36 @@ def schedule_read(db, factory, *, order_scopes=None):
         return
     scope = ScheduleRead(db, factory, order_scopes)
     db.info[ScheduleRead] = scope
+
+    def invalidate(*_):
+        scope.invalidate()
+
+    def invalidate_before_flush(session, *_):
+        if any(isinstance(batch, CartonImportBatch) for batch in session.new | session.dirty | session.deleted):
+            scope.invalidate()
+
+    def invalidate_on_write(execution):
+        if execution.is_select:
+            return
+        # Order and audit writes retain the read snapshot used to validate a
+        # locked bulk operation. Re-read evidence when the source batch changes.
+        table = getattr(execution.statement, "table", None)
+        if table is None or table.name == CartonImportBatch.__tablename__:
+            scope.invalidate()
+
+    listeners = (
+        ("do_orm_execute", invalidate_on_write),
+        ("before_flush", invalidate_before_flush),
+        ("after_commit", invalidate),
+        ("after_rollback", invalidate),
+    )
+    for name, callback in listeners:
+        event.listen(db, name, callback)
     try:
         yield scope
     finally:
+        for name, callback in listeners:
+            event.remove(db, name, callback)
         if previous is None:
             db.info.pop(ScheduleRead, None)
         else:
