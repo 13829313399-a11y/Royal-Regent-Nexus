@@ -211,6 +211,20 @@ describe('cutting read-only workspaces',()=>{
       expect(workspaceApi.activity).toHaveBeenLastCalledWith(expect.objectContaining({month:'2026-11',q:'原料签收'}))
     }finally{vi.unstubAllGlobals()}
   })
+  it.each(['clear button','deliberate move'])('restores activity clear focus for %s',async mode=>{
+    let resolve!:(value:Page<ActivityRow>)=>void
+    vi.mocked(workspaceApi.activity).mockResolvedValueOnce({...empty,token:'initial'})
+      .mockImplementationOnce(()=>new Promise(r=>{resolve=r}))
+    wrapper=mount(Activity,{attachTo:document.body,global:{plugins:[router]}});await flushPromises()
+    const clear=button('清除筛选')
+    const input=wrapper.get<HTMLInputElement>('input[name="order_q"]').element
+    clear.element.focus()
+    await clear.trigger('click');await flushPromises()
+    clear.element.blur()
+    if(mode==='deliberate move')input.focus()
+    resolve({...empty,token:'refreshed'});await flushPromises()
+    expect(document.activeElement).toBe(mode==='deliberate move'?input:clear.element)
+  })
   it.each([false,true])('discards an in-flight task retry after the linked day changes (reporting=%s)',async reporting=>{
     let resolve!:(value:TaskView)=>void
     vi.mocked(workspaceApi.tasks).mockResolvedValueOnce(task).mockRejectedValueOnce(new Error('offline'))

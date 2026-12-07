@@ -42,9 +42,11 @@ export function readScheduleBucket(query?: LocationQuery) {
 export function readScheduleKeyword(query?: LocationQuery) {
   return query?.factory===CUTTING_FACTORY ? inventoryKeyword(query.schedule_q) : ''
 }
-export function scheduleWorkbenchQuery(query:LocationQuery) {
-  const scope=readScheduleBucket(query)
-  if(scope)return {day:cuttingQueryDay(query.day),schedule_q:scope.q||undefined}
+export function scheduleWorkbenchQuery(query:LocationQuery,appliedKeyword=readScheduleKeyword(query)) {
+  if(query.factory!==CUTTING_FACTORY)return
+  const day=cuttingQueryDay(query.task_day)??cuttingQueryDay(query.day)
+  const keyword=inventoryKeyword(appliedKeyword)
+  return {...(day?{day}:{}),...(keyword?{schedule_q:keyword}:{})}
 }
 export function readStockFilters(query?: LocationQuery): StockFilters {
   if (query?.factory !== CUTTING_FACTORY) return { q: '', page: 1 }
