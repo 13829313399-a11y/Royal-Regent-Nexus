@@ -9,32 +9,59 @@ import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import CuttingWorkViews from './CuttingWorkViews.vue'
 import { cuttingApi, errorMessage, type Access } from './api'
 import { workspaceApi, businessDay, type PlanningView } from './workspaceApi'
-import { cuttingDestination, cuttingQueryDay, scheduleBuckets, type ScheduleBucket, type TaskFilters } from './location'
+import { cuttingDestination, cuttingQueryDay, readScheduleKeyword, scheduleBuckets, type ScheduleBucket, type TaskFilters } from './location'
 import { orderProductName } from './orderDisplay'
 import { watchCuttingWorkspace } from './workspaceRefresh'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 import { closingReadTime } from './closingPresentation'
-import { trackReadFocus } from './readFocus'
+import { requestScheduleHeadingFocus, trackReadFocus } from './readFocus'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import type { CuttingOrder } from './ordersApi'
 const route=inject(routeLocationKey,undefined)
 const router=inject(routerKey,undefined)
+const workbenchPath=route?.path
 const appliedTaskDay=ref<string>()
-const day=computed(()=>appliedTaskDay.value??cuttingQueryDay(route?.query.day)??businessDay())
+const day=computed(()=>appliedTaskDay.value??cuttingQueryDay(route?.query.task_query_day)??cuttingQueryDay(route?.query.task_day)??cuttingQueryDay(route?.query.day)??businessDay())
+let locationUpdate=Promise.resolve()
+function replaceWorkbenchQuery(update:(query:LocationQueryRaw)=>void){
+  if(!router)return
+  locationUpdate=locationUpdate.catch(()=>{}).then(async()=>{
+    const current=router.currentRoute.value
+    if(!alive||current.path!==workbenchPath||current.query.factory!==CUTTING_FACTORY)return
+    const query:LocationQueryRaw={...current.query}
+    update(query)
+    const target={path:current.path,query}
+    if(router.resolve(target).fullPath!==current.fullPath)await router.replace(target)
+  })
+}
 function taskLoaded(filters:TaskFilters){
   appliedTaskDay.value=filters.day
-  if(!router||!route)return
-  const query:LocationQueryRaw={...route.query,day:filters.day,task_q:filters.q||undefined,task_execution:filters.execution||undefined,task_scope:filters.scope==='daily'?undefined:filters.scope}
-  delete query.task_day;delete query.task_query_day
-  const target={path:route.path,query}
-  if(router.resolve(target).fullPath!==route.fullPath)void router.replace(target)
+  replaceWorkbenchQuery(query=>{
+    Object.assign(query,{day:filters.day,task_q:filters.q||undefined,task_execution:filters.execution||undefined,task_scope:filters.scope==='daily'?undefined:filters.scope})
+    delete query.task_day
+    delete query.task_query_day
+  })
 }
 const id=`cutting-workbench-${useId()}`
-const result=ref<PlanningView>(),access=ref<Access>(),error=ref(''),busy=ref(false),query=ref(''),applied=ref('')
+const result=ref<PlanningView>(),access=ref<Access>(),error=ref(''),busy=ref(false)
+const query=ref(readScheduleKeyword(route?.query)),applied=ref(query.value)
 const readAt=ref(''),failedTarget=ref<string>(),retryButton=ref<HTMLButtonElement>(),resultTitle=ref<HTMLElement>()
 function orderGroup(bucket:ScheduleBucket){
   return {path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:day.value,
     schedule_bucket:bucket,schedule_q:applied.value||undefined}}
+}
+async function openOrderGroup(bucket:ScheduleBucket,event:MouseEvent){
+  if(!router||event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.altKey||event.shiftKey)return
+  event.preventDefault()
+  const target=orderGroup(bucket)
+  const path=router.resolve(target).fullPath
+  const cancelFocus=event.detail===0?requestScheduleHeadingFocus(router,path,event):undefined
+  try{
+    await locationUpdate
+    if(!alive||router.currentRoute.value.path!==workbenchPath){cancelFocus?.();return}
+    const failure=await router.push(target)
+    if(failure||router.currentRoute.value.fullPath!==path)cancelFocus?.()
+  }catch(error){cancelFocus?.();throw error}
 }
 let generation=0,alive=true
 let readFocus:ReturnType<typeof trackReadFocus>
@@ -55,7 +82,10 @@ async function load(apply=false,event?:Event,retry=false){
     access.value=rights
     if(!rights.enabled||!rights.orders_schema_ready||!rights.permissions.includes('read')){result.value=undefined;readAt.value='';failedTarget.value=undefined;return}
     const value=await workspaceApi.planning({page:1,q:target})
-    if(current()){result.value=value;applied.value=target;readAt.value=new Date().toISOString();failedTarget.value=undefined}
+    if(current()){
+      result.value=value;applied.value=target;readAt.value=new Date().toISOString();failedTarget.value=undefined
+      replaceWorkbenchQuery(query=>{query.schedule_q=target||undefined})
+    }
   }catch(e){if(current()){error.value=errorMessage(e)
     const status=(e as {response?:{status?:number}}).response?.status
     if(status===401||status===403){result.value=undefined;readAt.value='';failedTarget.value=undefined;access.value=undefined;window.dispatchEvent(new Event('cutting-authorization-recheck'))}
@@ -88,11 +118,12 @@ watchCuttingWorkspace(()=>void load())
       <CuttingTaskBoard cards reporting actionable @loaded-query="taskLoaded" />
       <section aria-label="订单进度" class="cutting-workbench-orders">
         <nav class="cutting-workbench-summary" aria-label="订单排期汇总">
-          <RouterLink v-for="(label,bucket) in scheduleBuckets" :key="bucket" :to="orderGroup(bucket)"
-            :class="{'cutting-workbench-pending':bucket==='unscheduled'}">
+          <RouterLink v-for="(label,bucket) in scheduleBuckets" :key="bucket" :to="orderGroup(bucket)" custom v-slot="{href}">
+            <a :href="href" :class="{'cutting-workbench-pending':bucket==='unscheduled'}" @click="openOrderGroup(bucket,$event)">
             <span>{{label}}</span>
             <span class="cutting-workbench-amount">{{result?.stats[bucket==='all'?'total':bucket]??'—'}} <small>笔</small></span>
             <ChevronRight :size="15" aria-hidden="true" />
+            </a>
           </RouterLink>
         </nav>
         <div class="cutting-card-section-heading"><h2 ref="resultTitle" tabindex="-1">订单进度</h2><form class="order-toolbar" @submit.prevent="load(true,$event)"><label :for="id">订单／货号<input :id="id" v-model="query" name="workbench_order_q" maxlength="80" /></label><Button type="submit" :disabled="busy">查询订单</Button></form><RouterLink class="cutting-detail-link" :to="{path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY}}">全部订单 →</RouterLink></div>

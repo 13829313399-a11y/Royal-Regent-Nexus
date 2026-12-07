@@ -1,3 +1,5 @@
+import type { Router } from 'vue-router'
+
 // A read may replace its initiating button. Restore focus only while the user
 // still intends to follow that read; an explicit move always takes precedence.
 export function trackReadFocus(event?: Event, fromAction = false) {
@@ -23,4 +25,26 @@ export function trackReadFocus(event?: Event, fromAction = false) {
       return restore
     },
   }
+}
+
+const scheduleHeadingFocus = new WeakMap<Router, { path:string; focus:NonNullable<ReturnType<typeof trackReadFocus>> }>()
+
+export function requestScheduleHeadingFocus(router:Router,path:string,event:MouseEvent) {
+  const focus=trackReadFocus(event)
+  if(!focus)return
+  scheduleHeadingFocus.get(router)?.focus.cancel()
+  const intent={path,focus}
+  scheduleHeadingFocus.set(router,intent)
+  return ()=>{
+    if(scheduleHeadingFocus.get(router)===intent)scheduleHeadingFocus.delete(router)
+    focus.cancel()
+  }
+}
+
+export function takeScheduleHeadingFocus(router:Router,path:string) {
+  const intent=scheduleHeadingFocus.get(router)
+  if(!intent)return
+  scheduleHeadingFocus.delete(router)
+  if(intent.path===path)return intent.focus
+  intent.focus.cancel()
 }

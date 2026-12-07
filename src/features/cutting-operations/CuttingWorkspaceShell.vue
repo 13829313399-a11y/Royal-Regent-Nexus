@@ -11,6 +11,7 @@ import { guardCuttingFactory } from './routes'
 import { cuttingApi, type Access } from './api'
 import './workspace.css'
 import { trackCuttingWrites } from './workspaceRefresh'
+import { scheduleWorkbenchQuery } from './location'
 const stopTrackingWrites = trackCuttingWrites()
 
 const route = useRoute()
@@ -114,7 +115,8 @@ onBeforeUnmount(() => {
     </header>
     <nav class="cutting-rail" aria-label="裁床工作区导航">
       <RouterLink v-for="workspace in CUTTING_MAIN_WORKSPACES" :key="workspace.path"
-        :to="{ path: `${CUTTING_BASE}/${workspace.path}`, query: { factory: CUTTING_FACTORY } }"
+        :to="{ path: `${CUTTING_BASE}/${workspace.path}`, query: { factory: CUTTING_FACTORY,
+          ...(workspace.path==='dashboard'&&route.path===`${CUTTING_BASE}/planning`?scheduleWorkbenchQuery(route.query):undefined) } }"
         :aria-label="workspace.title" :aria-current="cuttingMainWorkspace(route.path) === workspace.path ? 'page' : undefined">
         <component :is="icons[workspace.icon]" :size="21" aria-hidden="true" />
         <span class="cutting-rail-label">{{ workspace.short }}</span>

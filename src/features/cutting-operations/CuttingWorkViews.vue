@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { inject } from 'vue'
 import { RouterLink, routeLocationKey } from 'vue-router'
+import { scheduleWorkbenchQuery } from './location'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 defineProps<{ active:'daily'|'planning'|'history' }>()
 const views=[{id:'daily',path:'dashboard',label:'当日任务'},{id:'planning',path:'planning',label:'订单与排期'},{id:'history',path:'reporting',label:'历史记录'}]
@@ -15,6 +16,7 @@ function target(view:typeof views[number]) {
     query.day=query.task_day??query.day??''
     for(const key of ['line_id','focus_kind','focus_id','task_query_day','month'])delete query[key]
     if(!query.day)delete query.day
+    if(route)Object.assign(query,scheduleWorkbenchQuery(route.query))
   }
   if(view.id==='history')query.reporting_view='records'
   return {path:`${CUTTING_BASE}/${view.path}`,query}
