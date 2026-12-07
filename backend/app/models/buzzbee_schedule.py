@@ -17,8 +17,9 @@ class BuzzBeeScheduleBook(Base):
 
 class BuzzBeeScheduleRow(Base):
     __tablename__ = "buzzbee_schedule_rows"
-    __table_args__ = (UniqueConstraint("sheet", "position", name="uq_buzzbee_schedule_position"),)
+    __table_args__ = (UniqueConstraint("book_id", "sheet", "position", name="uq_buzzbee_schedule_position"),)
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    book_id: Mapped[str] = mapped_column(String(64), default="huaxing/buzzbee")
     sheet: Mapped[str] = mapped_column(String(16))
     position: Mapped[int] = mapped_column(Integer)
     identity: Mapped[str] = mapped_column(String(64))
@@ -34,6 +35,7 @@ class BuzzBeeScheduleEdit(Base):
     __tablename__ = "buzzbee_schedule_edits"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     revision: Mapped[int] = mapped_column(Integer, index=True)
+    book_id: Mapped[str] = mapped_column(String(64), index=True, default="huaxing/buzzbee")
     actor: Mapped[str] = mapped_column(String(255))
     at: Mapped[str] = mapped_column(String(32))
     origin: Mapped[str] = mapped_column(String(16))

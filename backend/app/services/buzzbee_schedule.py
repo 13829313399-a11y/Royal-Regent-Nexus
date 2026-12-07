@@ -5,7 +5,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from app.models.buzzbee_schedule import BuzzBeeScheduleBook as Book, BuzzBeeScheduleRow as Row, BuzzBeeScheduleEdit as Edit
 from app.services import buzzbee_schedule_excel as excel
 from app.services.auth import now_text
@@ -14,8 +14,13 @@ from app.services.transaction_lock import lock_transaction
 BOOK_ID = "huaxing/buzzbee"
 
 
-def reserve(db):
-    lock_transaction(db, "customer-online-schedule", BOOK_ID)
+def book_scope(factory, customer):
+    scope = f"{factory}/{customer}"
+    return scope if len(scope) <= 64 else excel.digest([factory, customer])
+
+
+def reserve(db, book_id=BOOK_ID):
+    lock_transaction(db, "customer-online-schedule", book_id)
 
 
 def cell(row, field):
@@ -33,7 +38,7 @@ def write_cell(row, field, value, revision, origin):
 
 
 def audit(db, book, origin, actor, details, audit_id=None):
-    db.add(Edit(id=audit_id or uuid4().hex, revision=book.revision, actor=actor,
+    db.add(Edit(book_id=book.id, id=audit_id or uuid4().hex, revision=book.revision, actor=actor,
                 at=now_text(), origin=origin, details=details))
 
 
@@ -44,7 +49,7 @@ def public_row(row, columns, original):
             "display": display_values(row, columns, original)}
 
 
-def linked_rows(records):
+def linked_rows(records, normalize_sku=True):
     # The official order sheets carry the base SKU. ITEM may add a numeric version
     # suffix. Only join a unique full contract and SKU across the actual sheets,
     # rejecting conflicting references, ambiguous splits, and multiple ITEM rows.
@@ -57,7 +62,7 @@ def linked_rows(records):
         if not record["identity"]:
             continue
         base = re.fullmatch(r"(\d+)(?:-\d+)?", product)
-        canonical = (contract, base[1] if base else product) if contract else (record["identity"], product)
+        canonical = (contract, base[1] if normalize_sku and base else product) if contract else (record["identity"], product)
         groups[canonical].append(record)
     links = {}
     for identity, peers in groups.items():
@@ -75,13 +80,71 @@ def linked_rows(records):
     return links
 
 
-def apply_workbook(db, parsed, content, filename, actor, expected_import=None):
+def adopt_uploaded_layout(db, book, existing, incoming, layout, content, filename, revision, report):
+    """Reuse physical IDs and PO receipts when replacing the Excel envelope is lossless."""
+    def locator(sheet, identity, position):
+        return (sheet, identity or ("row", position))
+    previous = defaultdict(list)
+    for row in existing:
+        previous[locator(row.sheet, row.identity, row.position)].append(row)
+    incoming_keys = Counter(locator(r["sheet"], r["identity"], r["position"]) for r in incoming)
+    if any(len(rows) != 1 or incoming_keys[key] != 1 for key, rows in previous.items()):
+        return False
+    registered = {r.identity for r in existing if r.identity}
+    pairs = []
+    skipped = []
+    for record in incoming:
+        key = locator(record["sheet"], record["identity"], record["position"])
+        matches = previous.get(key)
+        if not matches and (incoming_keys[key] > 1 or record["sheet"] in book.layout or
+                            (record["identity"] and record["identity"] not in registered)):
+            skipped.append(record)
+            continue
+        pairs.append((record, matches[0] if matches else None))
+    # Under the book write lock, park positions before moving or swapping two rows.
+    db.execute(update(Row).where(Row.book_id == book.id).values(position=-Row.position)
+               .execution_options(synchronize_session=False))
+    from sqlalchemy.orm.attributes import flag_modified
+    for record in skipped:
+        spec = layout[record["sheet"]]
+        spec.setdefault("excluded_positions", []).append(record["position"])
+        key = locator(record["sheet"], record["identity"], record["position"])
+        kind = "ambiguous" if incoming_keys[key] > 1 else "unmatched"
+        report[kind] += 1
+        if len(report["issues"]) < 100:
+            report["issues"].append(dict(kind=kind, sheet=spec["label"], row=record["position"], field=""))
+    links = linked_rows([r for r,_ in pairs], book.id == BOOK_ID)
+    for sheet, spec in layout.items():
+        old = book.layout.get(sheet)
+        if old:
+            spec["schema_revision"] = (revision if old["columns"] != spec["columns"] else old.get("schema_revision", 0))
+    for record, row in pairs:
+        if row is None:
+            db.add(Row(id=uuid4().hex, book_id=book.id, link=links.get((record["sheet"],record["position"]), ""),
+                       baseline=record["cells"], changes={}, versions={c["key"]:revision for c in layout[record["sheet"]]["columns"]}, **record))
+            report["imported"] += 1
+            continue
+        fields = {c["key"] for c in layout[row.sheet]["columns"]}
+        values = record["cells"]
+        changed = {field for field in fields if not same(cell(row, field), values.get(field, excel.EMPTY))}
+        report["updated"] += len(changed)
+        versions = {field:revision for field in fields} if (row.position != record["position"] or book.layout[row.sheet]["columns"] != layout[row.sheet]["columns"]) else {
+            **row.versions, **{field:revision for field in changed}}
+        row.position = record["position"]
+        flag_modified(row, "position")
+        row.cells, row.baseline, row.versions, row.changes = values, values, versions, {}
+        row.link = links.get((row.sheet, row.position), "")
+    book.source, book.filename, book.layout, book.revision = content, filename, layout, revision
+    return True
+
+
+def apply_workbook(db, parsed, content, filename, actor, expected_import=None, book_id=BOOK_ID, upload_revision=None):
     layout, incoming = parsed
-    if not any(r["identity"] for r in incoming):
-        raise HTTPException(422, "工作簿没有可识别的订单明细")
-    reserve(db)
-    book = db.get(Book, BOOK_ID)
+    reserve(db, book_id)
+    book = db.get(Book, book_id)
     fingerprint = sha256(content).hexdigest()
+    if book_id != BOOK_ID:
+        fingerprint = excel.digest([book_id, fingerprint])
     report = dict(initialized=False, imported=0, updated=0, unmatched=0, ambiguous=0, unkeyed=0, conflicts=0, issues=[])
     def issue(kind, row, field=""):
         report[kind] += 1
@@ -96,25 +159,38 @@ def apply_workbook(db, parsed, content, filename, actor, expected_import=None):
                 return
             issues.pop(removable)
         col = next((c for c in layout[row["sheet"]]["columns"] if c["key"] == field), None)
-        issues.append(dict(kind=kind, sheet=excel.SHEETS[row["sheet"]], row=row["position"], field=field,
+        issues.append(dict(kind=kind, sheet=layout[row["sheet"]]["label"], row=row["position"], field=field,
                            column=f'{col["letter"]} · {col["label"]}' if col else ""))
     previous = db.get(Edit, fingerprint)
-    if previous is not None:
+    if previous is not None and (upload_revision is None or (book and book.last_digest == fingerprint and previous.revision == book.revision)):
         return {**previous.details[0], "duplicate": True}
     if expected_import is not None and expected_import != (book.last_digest if book else "new"):
         raise HTTPException(409, "另一位跟客刚导入了排期，请刷新核对后重新选择文件")
     if book is None:
-        book = Book(id=BOOK_ID, filename=filename, source=content, layout=layout, revision=1, last_digest=fingerprint)
+        book = Book(id=book_id, filename=filename, source=content, layout=layout, revision=1, last_digest=fingerprint)
         db.add(book)
-        links = linked_rows(incoming)
+        links = linked_rows(incoming, book_id == BOOK_ID)
         for r in incoming:
-            db.add(Row(id=uuid4().hex, link=links.get((r["sheet"], r["position"]), ""),
+            db.add(Row(book_id=book_id, id=uuid4().hex, link=links.get((r["sheet"], r["position"]), ""),
                        baseline=r["cells"], changes={}, versions={}, **r))
         report.update(initialized=True, imported=len(incoming))
     else:
-        if any(layout[s]["columns"] != book.layout[s]["columns"] for s in excel.SHEETS):
-            raise HTTPException(422, "工作表列结构已改变，请核对模板后重试")
-        existing = db.scalars(select(Row)).all()
+        existing = db.scalars(select(Row).where(Row.book_id == book_id)).all()
+        if upload_revision is not None:
+            if book.revision != upload_revision:
+                raise HTTPException(409, "排期已由其他跟客更新，请刷新核对最新值后重新选择文件")
+            if adopt_uploaded_layout(db, book, existing, incoming, layout, content, filename, book.revision+1, report):
+                book.last_digest = fingerprint
+                if previous:
+                    previous.details, previous.revision = [report], book.revision
+                else:
+                    audit(db, book, "import", actor, [report], fingerprint)
+                db.flush()
+                return report
+        if upload_revision is not None:
+            report["kept_layout"] = True
+        if set(layout) != set(book.layout) or any(layout[s]["columns"] != book.layout[s]["columns"] for s in layout):
+            raise HTTPException(422, "新模板与线上明细不能逐行唯一对应，无法安全替换表结构。请核对缺失、重复或新增的订单后重传。")
         known = defaultdict(list)
         groups = defaultdict(list)
         for row in existing:
@@ -147,9 +223,9 @@ def apply_workbook(db, parsed, content, filename, actor, expected_import=None):
                     issue("conflicts", r, field)
                     continue
                 baseline = row.baseline.get(field, excel.EMPTY)
-                if same(value, baseline):
+                if same(value, baseline) and (upload_revision is None or same(cell(row, field), value)):
                     continue
-                if field in excel.SHARED and row.link:
+                if upload_revision is None and field in excel.SHARED and row.link:
                     key_field = (row.link, field)
                 else:
                     key_field = (row.id, field)
@@ -164,7 +240,7 @@ def apply_workbook(db, parsed, content, filename, actor, expected_import=None):
                             (proposed["t"] != "f" and (same(r.baseline.get(field, excel.EMPTY), first.baseline.get(field, excel.EMPTY))
                                                        or same(cell(r, field), cell(first, field)))))]
             if (any(not same(value, proposed) for _, value, _ in edits) or
-                any(target.changes.get(field) == "online" and not same(cell(target, field), proposed) for target in targets)):
+                any(upload_revision is None and target.changes.get(field) == "online" and not same(cell(target, field), proposed) for target in targets)):
                 issue("conflicts", evidence, field)
                 continue
             for target in targets:
@@ -173,14 +249,17 @@ def apply_workbook(db, parsed, content, filename, actor, expected_import=None):
                     report["updated"] += 1
             for target, value, _ in edits:
                 target.baseline = {**target.baseline, field:value}
-    audit(db, book, "import", actor, [report], fingerprint)
+    if previous:
+        previous.details, previous.revision = [report], book.revision
+    else:
+        audit(db, book, "import", actor, [report], fingerprint)
     db.flush()
     return report
 
 
-def patch(db, edits, actor):
-    reserve(db)
-    book = db.get(Book, BOOK_ID)
+def patch(db, edits, actor, book_id=BOOK_ID):
+    reserve(db, book_id)
+    book = db.get(Book, book_id)
     if book is None:
         raise HTTPException(409, "请先初始化排期")
     journal = []
@@ -189,11 +268,13 @@ def patch(db, edits, actor):
     revision = book.revision + 1
     for edit in edits:
         row = db.get(Row, edit.row_id)
-        if row is None or row.sheet != edit.sheet:
+        if row is None or row.book_id != book_id or row.sheet != edit.sheet:
             raise HTTPException(404, "工作表中没有此行")
         field = edit.field
         if field not in {c["key"] for c in book.layout[row.sheet]["columns"]}:
             raise HTTPException(422, "当前工作表没有此列")
+        if edit.base_version < book.layout[row.sheet].get("schema_revision", 0):
+            raise HTTPException(409, {"code":"layout_changed", "message":"此表列结构已更改，请复制草稿、放弃本次编辑，然后在新表重新选择目标列"})
         original = cell(row, field)
         current_version = row.versions.get(field, 0)
         if edit.base_version != current_version or edit.base_value != original["v"]:
@@ -209,7 +290,7 @@ def patch(db, edits, actor):
         if address in submitted:
             raise HTTPException(422, "同一批粘贴重复修改了同一个字段")
         submitted.add(address)
-        peers = db.scalars(select(Row).where(Row.link == row.link)).all() if shared else [row]
+        peers = db.scalars(select(Row).where(Row.book_id == book_id, Row.link == row.link)).all() if shared else [row]
         if shared and new["t"] == "f":
             raise HTTPException(422, "该字段关联多张表且含公式，请在 Excel 核对公式；在线可修改普通关联数值")
         for peer in peers:

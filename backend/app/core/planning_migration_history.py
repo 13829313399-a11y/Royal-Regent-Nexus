@@ -9,6 +9,22 @@ PLANNING_REVISIONS = frozenset({
 })
 
 
-def is_split_planning_history(revisions: Collection[str]) -> bool:
-    return (len(revisions) == 2 and not CARTON_REVISIONS.isdisjoint(revisions)
-            and not PLANNING_REVISIONS.isdisjoint(revisions))
+SHIPPING_DK_REVISION = "20261206_0204"
+CUSTOMER_SCHEDULE_REVISION = "20261206_0207"
+SCHEDULE_MERGE = "20261207_schedule_merge"
+SCHEDULE_REVISIONS = frozenset({SHIPPING_DK_REVISION, CUSTOMER_SCHEDULE_REVISION, SCHEDULE_MERGE})
+
+
+def is_known_split_history(revisions: Collection[str]) -> bool:
+    """Recognize only heads on independent branches after the shipping fork."""
+    if len(revisions) < 2:
+        return False
+    independent = set(revisions) - {SHIPPING_DK_REVISION}
+    if len(independent) == 1:
+        return (SHIPPING_DK_REVISION in revisions
+                and independent <= (CARTON_REVISIONS | PLANNING_REVISIONS | {MERGED_REVISION, CUSTOMER_SCHEDULE_REVISION}))
+    if independent == {MERGED_REVISION, CUSTOMER_SCHEDULE_REVISION}:
+        return True
+    carton_branch = CARTON_REVISIONS | {CUSTOMER_SCHEDULE_REVISION}
+    return (len(independent) == 2 and not carton_branch.isdisjoint(independent)
+            and not PLANNING_REVISIONS.isdisjoint(independent))

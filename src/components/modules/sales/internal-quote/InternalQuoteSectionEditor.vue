@@ -5,6 +5,7 @@ import { registerQuoteNavigationGuard } from '@/features/internal-quote/navigati
 import type { ApiPaintingSource, ApiInternalQuoteImportPreview, ApiInternalQuoteSection, ApiInternalQuoteAttachment } from '@/api/internalQuote'
 import InternalQuoteAttachmentPreview from './InternalQuoteAttachmentPreview.vue'
 import InternalQuoteSectionForm from './InternalQuoteSectionForm.vue'
+import { formatBusinessDate } from '@/lib/dateTime'
 import { rebaseEngineeringMolding } from '@/lib/internalQuoteMoldingSync'
 import { validateMoldSplit, type EngineeringMoldSplitChange } from '@/lib/internalQuoteMoldSplit'
 import type { EngineeringMoldRow } from '@/lib/internalQuoteSectionPayload'
@@ -20,7 +21,7 @@ import { engineeringMaterialSources, linkEngineeringMolding, normalizeEngineerin
 import type { EngineeringPayload, MoldingPayload } from '@/lib/internalQuoteSectionPayload'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
 import type { InternalQuote, InternalQuoteAttachmentRecord, InternalQuoteSection, InternalQuoteSectionCode, InternalQuoteSectionStatus, InternalQuoteSidebarPricingDraft } from '@/types/internalQuoteDesk'
-import type { SalesPricingComponent } from '@/lib/internalQuoteSectionPayload'
+import type { SalesPayload, SalesPricingComponent } from '@/lib/internalQuoteSectionPayload'
 
 const props = withDefaults(defineProps<{
   quote: InternalQuote
@@ -34,6 +35,7 @@ const props = withDefaults(defineProps<{
   mainMarkupPreview?: number
   differsFromBaseline?: boolean
   differenceDetails?: string[]
+  salesDraft?: Record<string, unknown>
   engineeringPayload?: Record<string, unknown>
   canEditMaterialPrices?: boolean
 }>(), {
@@ -100,6 +102,10 @@ const moldSplitPending = ref(false)
 const salesPricingPayload = computed(() => {
   const salesSection = props.quote.sections.find((section) => section.code === 'sales')
   return salesSection?.payload && typeof salesSection.payload === 'object' ? salesSection.payload : {}
+})
+const caixingSales = computed(() => {
+  const fields = (props.salesDraft ?? salesPricingPayload.value).customer_quote_fields as SalesPayload['customer_quote_fields'] | undefined
+  return fields?.caixing
 })
 const pricingComponents = computed<SalesPricingComponent[]>(() => {
   const source = salesPricingPayload.value.pricing_components
@@ -463,7 +469,18 @@ watch([
   draftContext = context
   cancelLivePreviewTimer()
   quoteStore.clearLiveCostPreview(props.quote.id, props.section.code)
-  if (contextChanged || incomingText !== currentText) draftPayload.value = incoming
+  if (contextChanged || incomingText !== currentText) {
+    // Old editable drafts can predate server-side header defaults. Record the
+    // defaults as draft edits so the ordinary save also puts them in the handoff.
+    if (props.canEdit && mutable.value && !props.archived && props.section.code === 'sales' && props.quote.factoryId === 'huaxing'
+      && ['彩星', 'caixing'].includes(props.quote.customer.toLowerCase().replace(/[\s_-]+/g, ''))) {
+      const header = (incoming as unknown as SalesPayload).customer_quote_fields.caixing
+      header.item_number ||= props.quote.batchQuoteNo || props.quote.quoteNo
+      header.item_name ||= props.quote.productName
+      header.quote_date ||= formatBusinessDate(new Date().toISOString())
+    }
+    draftPayload.value = incoming
+  }
   baselinePayload.value = incomingText
   draftRevision.value = props.section.revision
   importPreview.value = undefined
@@ -1105,7 +1122,7 @@ function confirmRemoveParticipation() {
     </section>
     <div v-if="section.code === 'electronic' && !showElectronicForm" class="electronic-empty-state"><FileSpreadsheet /><strong>暂无电子报价</strong><span>可新增空白电子报价，或上传报价单后选择“新增独立电子报价”。</span></div>
     <div v-if="section.code === 'molding' && draftPayload.engineering_prefill_paused === true" class="section-note" role="status"><p>复制时未选择啤机部，当前保留为空待填写。可手工填写，或从本方案工程资料生成胶件。</p><button type="button" :disabled="!editable || quoteStore.submitting || !engineeringPayload" @click="resumeEngineeringPrefill">从工程生成胶件</button></div>
-    <InternalQuoteSectionForm v-if="showElectronicForm" :key="`${quote.id}:${section.code}`" v-model="formPayload" :code="section.code" :quote-id="quote.id" :factory-id="quote.factoryId" :attachments="section.attachments" :customer="quote.customer" :rmb-hkd-rate="quote.fxRmbHkd" :reference-snapshot="quote.referenceSnapshot" :material-sources="materialSources" :can-edit-material-prices="canEditMaterialPrices" :calculation="currentCalculation" :pricing-mode="pricingMode" :pricing-components="pricingComponents" :active-pricing-component-id="activePricingComponentId" :main-markup="mainMarkup" :disabled="!editable || quoteStore.submitting" @block-progress="handleBlockProgress" @preview-attachment="previewAttachment" @upload-painting-image="uploadPaintingRowImage" @request-material-prices="emit('request-material-prices')" @mold-parts-split="saveMoldPartSplit" @mold-split-open="moldSplitPending = $event" />
+    <InternalQuoteSectionForm v-if="showElectronicForm" :key="`${quote.id}:${section.code}`" v-model="formPayload" :code="section.code" :quote-id="quote.id" :factory-id="quote.factoryId" :attachments="section.attachments" :customer="quote.customer" :caixing-sales="caixingSales" :rmb-hkd-rate="quote.fxRmbHkd" :reference-snapshot="quote.referenceSnapshot" :material-sources="materialSources" :can-edit-material-prices="canEditMaterialPrices" :calculation="currentCalculation" :pricing-mode="pricingMode" :pricing-components="pricingComponents" :active-pricing-component-id="activePricingComponentId" :main-markup="mainMarkup" :disabled="!editable || quoteStore.submitting" @block-progress="handleBlockProgress" @preview-attachment="previewAttachment" @upload-painting-image="uploadPaintingRowImage" @request-material-prices="emit('request-material-prices')" @mold-parts-split="saveMoldPartSplit" @mold-split-open="moldSplitPending = $event" />
 
     <InternalQuoteAttachmentPreview
       :quote-id="quote.id"

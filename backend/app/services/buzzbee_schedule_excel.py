@@ -46,6 +46,8 @@ def key_for(cells):
     values = [cells.get(k, EMPTY)["v"].strip().casefold() for k in IDENTITY]
     if not values[3] or not any(values[:3]) or any(v.startswith("=") for v in values):
         return ""
+    if cells.get("caixing_mix_no", EMPTY)["v"]:
+        values.append(cells["caixing_mix_no"]["v"].strip().casefold())
     return digest(values)
 
 
@@ -53,24 +55,48 @@ def norm(value):
     return re.sub(r"\s+", "", str(value or "")).casefold().replace("：", ":")
 
 
+def sheet_roles(names):
+    roles = {}
+    for name in names:
+        title = norm(name)
+        if title in ("接单表", "接單表", "接单", "订单接收表"):
+            role = "order"
+        elif title in ("正单评审表", "正單評審表", "正单评审", "订单评审表"):
+            role = "review"
+        elif re.search(r"it(?:em|eam)", title) and not any(word in title for word in ("汇总", "说明", "模板")):
+            role = next((k for k,v in SHEETS.items() if v == name), "i" + digest(name)[:14])
+        else:
+            continue
+        if role in roles:
+            raise HTTPException(422, f"无法唯一识别工作表「{name}」")
+        roles[role] = name
+    if not roles:
+        raise HTTPException(422, "未找到接单表、正单评审表或 ITEM 表，请选择对应客户的业务排期 XLSX")
+    return roles
+
+
 def columns_for(sheet, headers):
     item = sheet not in ("order", "review")
     expected = ITEM_HEADERS if item else ORDER_HEADERS
-    if len(headers) < len(expected) or any(norm(a) != norm(b) for a, b in zip(headers, expected)):
-        raise HTTPException(422, f"{SHEETS[sheet]} 第三行表头与华兴统一排期不符")
-    fields = list(ITEM_FIELDS if item else [*ORDER_FIELDS, sheet + "_note"])
+    fields = ITEM_FIELDS if item else [*ORDER_FIELDS, sheet + "_note"]
+    lookup = {norm(label): field for label, field in zip(expected, fields)}
+    lookup.update({"mix编号":"caixing_mix_no", "日期码": "date_code", "拆单来源": "split_source", "合同号": "contract_no",
+                   "合同编号": "contract_no", "po": "po_no", "po号": "po_no", "客户po": "po_no",
+                   "订单号": "po_no", "货号": "product_no", "产品货号": "product_no",
+                   "itemno.": "product_no", "itemno": "product_no", "数量": "quantity",
+                   "so号": "reference_no", "交期": "requested_ship_date"})
+    used = set()
     columns = []
     for i, header in enumerate(headers):
         letter = get_column_letter(i + 1)
-        if i < len(fields):
-            key = fields[i]
-        elif header == "拆单来源":
-            key = "split_source"
-        else:
+        label = norm(header)
+        key = lookup.get(label)
+        if key == "date_code" and key in used:
+            key = "second_date_code"
+        if not key or key in used:
             key = f"{sheet}_{letter}"
+        used.add(key)
         columns.append(dict(key=key, label=str(header or letter).replace("\n", ""), letter=letter))
-    if len({c["key"] for c in columns}) != len(columns):
-        raise HTTPException(422, "模板扩展列无法唯一识别")
     return columns
 
 
@@ -108,20 +134,29 @@ def parse(content):
         cached = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
         layout, rows = {}, []
         try:
-            for key, name in SHEETS.items():
-                if name not in book:
-                    raise HTTPException(422, f"缺少华兴 BuzzBee 工作表「{name}」")
+            for key, name in sheet_roles(book.sheetnames).items():
                 sheet = book[name]
                 height, width = worksheet_bounds(book, sheet, 20000, 128, "工作表范围超出试点支持范围")
-                height = max(3, height)
-                data = sheet.iter_rows(min_row=3, max_row=height, max_col=width)
-                headers = [c.value for c in next(data)]
-                while headers and not headers[-1]:
-                    headers.pop()
-                columns = columns_for(key, headers)
-                layout[key] = dict(label=name, columns=columns, path=paths[name])
-                cache_rows = cached[name].iter_rows(min_row=4, max_row=height, max_col=len(columns))
-                for position, (row, cache) in enumerate(zip(data, cache_rows), 4):
+                data = sheet.iter_rows(max_row=height, max_col=width)
+                recognized = False
+                for header, raw in enumerate(data, 1):
+                    headers = [c.value for c in raw]
+                    while headers and not headers[-1]:
+                        headers.pop()
+                    columns = columns_for(key, headers)
+                    fields = {c["key"] for c in columns}
+                    if "product_no" in fields and fields.intersection(IDENTITY[:3]):
+                        recognized = True
+                        break
+                    if header >= 30:
+                        break
+                if not recognized:
+                    if key not in ("order","review") and not re.search(r"it(?:em|eam)表",norm(name)):
+                        continue
+                    raise HTTPException(422, f"「{name}」缺少可识别的订单号、货号表头")
+                layout[key] = dict(label=name, header=header, columns=columns, path=paths[name])
+                cache_rows = cached[name].iter_rows(min_row=header+1, max_row=height, max_col=len(columns))
+                for position, (row, cache) in enumerate(zip(data, cache_rows), header+1):
                     cells = {}
                     for col, cell, cv in zip(columns, row, cache):
                         if cell.value is None:
@@ -135,11 +170,13 @@ def parse(content):
         finally:
             cached.close()
             book.close()
+        if not layout:
+            raise HTTPException(422, "文件中没有可识别的业务排期工作表")
         return layout, rows
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(422, "无法读取华兴 BuzzBee 排期，请选择完整的统一排期 XLSX") from exc
+        raise HTTPException(422, "无法读取客户排期，请选择完整的 XLSX 工作簿") from exc
 
 
 def edited_value(field, text, previous):
@@ -151,19 +188,21 @@ def edited_value(field, text, previous):
         # Keep existing Excel formulas losslessly. New formulas may reference cells
         # within this workbook, but cannot initiate external links or data access.
         if not re.fullmatch(r"=[0-9A-Za-z$().,+*/^%:\s-]+", text) or any(
-                fn.upper() not in {"SUM", "ROUND", "ROUNDUP", "ROUNDDOWN", "IF", "IFERROR", "MIN", "MAX", "ABS"}
+                fn.upper() not in {"SUM", "ROUND", "CEILING", "ROUNDUP", "ROUNDDOWN", "IF", "IFERROR", "MIN", "MAX", "ABS"}
                 for fn in re.findall(r"([A-Za-z]+)\s*\(", text)):
             raise HTTPException(422, "支持本表单元格引用、算术和常用汇总公式")
         return {"t": "f", "v": text}
     if previous.get("t") == "protected":
         raise HTTPException(422, "数组公式需要在原工作簿中维护")
+    if previous.get("t") == "b" and text.upper() in ("TRUE", "FALSE"):
+        return {"t": "b", "v": text.upper()}
     if field in DATES or previous.get("t") == "d":
         try:
             return {"t": "d", "v": date.fromisoformat(text).isoformat()}
         except ValueError:
             # Existing schedule columns may deliberately contain pending-date notes.
             return {"t": "s", "v": text}
-    if field in NUMERIC:
+    if field in NUMERIC or previous.get("t") == "n":
         try:
             value = Decimal(text)
             if not value.is_finite() or abs(value) > 10**18 or value.as_tuple().exponent < -12:
@@ -189,8 +228,38 @@ def translated(value, letter, old, new):
         raise HTTPException(422, "移动行中的公式无法安全换算，请核对源表")
 
 
+def workbook_envelope(book):
+    excluded = {spec["path"]: set(spec["excluded_positions"]) for spec in book.layout.values()
+                if spec.get("excluded_positions")}
+    if not excluded:
+        return book.source
+    output = BytesIO()
+    with ZipFile(BytesIO(book.source)) as source, ZipFile(output, "w") as target:
+        for item in source.infolist():
+            data = source.read(item)
+            if item.filename in excluded:
+                root = _xml(data)
+                for row in root.findall("m:sheetData/m:row", NS):
+                    if int(row.get("r")) in excluded[item.filename]:
+                        for cell in row.findall("m:c", NS):
+                            cell.attrib.pop("t", None)
+                            for child in list(cell):
+                                if child.tag in {tag("v"), tag("is"), tag("f")}:
+                                    cell.remove(child)
+                data = ET.tostring(root, encoding="utf-8")
+            elif item.filename == "xl/workbook.xml":
+                root = _xml(data)
+                calc = root.find("m:calcPr", NS)
+                if calc is None:
+                    calc = ET.SubElement(root, tag("calcPr"))
+                calc.set("fullCalcOnLoad", "1")
+                data = ET.tostring(root, encoding="utf-8")
+            target.writestr(item, data)
+    return output.getvalue()
+
+
 def export(book, rows):
-    content = book.source
+    content = workbook_envelope(book)
     changed = {}
     for row in rows:
         if row.changes:

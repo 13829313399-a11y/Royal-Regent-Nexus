@@ -7,7 +7,7 @@ import re
 
 from lxml import etree as ET
 from openpyxl import Workbook
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 from sqlalchemy import update
 
 from . import buzzbee_schedule_excel as excel
@@ -22,16 +22,17 @@ def first_boundary(sheet, records, layout):
     # historical template without sections can grow immediately after its last row.
     wb = Workbook()
     ws = wb.active
-    ws.title = excel.SHEETS[sheet]
+    ws.title = layout["label"]
     columns = {c["key"]: c["letter"] for c in layout["columns"]}
-    last = 3
+    last = layout.get("header", 3)
     for record in records:
         if record.sheet == sheet:
             last = max(last, record.position)
             for field, value in record.cells.items():
                 ws[columns[field] + str(record.position)] = value["v"]
     try:
-        return boundary(ws)[0]
+        identity_columns = [column_index_from_string(columns[f]) for f in excel.IDENTITY if f in columns]
+        return boundary(ws, layout.get("header", 3) + 1, identity_columns)[0]
     except CustomerOrderUnifiedError:
         return last + 1
     finally:
@@ -45,12 +46,12 @@ def rewrite(formula, sheet, position, shifts):
     return formula
 
 
-def shifted_formula(formula, sheet, position, column, shifts):
+def shifted_formula(formula, sheet, position, column, shifts, first_detail=4):
     formula = rewrite(formula, sheet, position, shifts)
     shift = shifts.get(sheet)
     if shift and position == shift[0]:
         total = re.fullmatch(r"(SUM\(\$?([A-Z]+)\$?(\d+):\$?\2\$?)(\d+)(\))", formula[1:], re.I)
-        if total and total[2] == column and int(total[3]) <= 4 and int(total[4]) < shift[0]:
+        if total and total[2] == column and int(total[3]) <= first_detail and int(total[4]) < shift[0]:
             formula = "=" + total[1] + str(shift[0] + shift[1] - 1) + total[5]
     return formula
 
@@ -67,13 +68,13 @@ def make_room(db, book, records, counts, revision):
         spec["po_count"] = spec.get("po_count", 0) + count
     # Park moved positions in a disjoint range first (SQLite constraints are immediate).
     for sheet in counts:
-        cut, count = shifts[excel.SHEETS[sheet]]
-        db.execute(update(Row).where(Row.sheet == sheet, Row.position >= cut)
+        cut, count = shifts[layout[sheet]["label"]]
+        db.execute(update(Row).where(Row.book_id == book.id, Row.sheet == sheet, Row.position >= cut)
                    .values(position=-Row.position).execution_options(synchronize_session=False))
     letters = {s:{c["key"]:c["letter"] for c in spec["columns"]} for s,spec in layout.items()}
     for row in records:
         old = row.position
-        cut, count = shifts.get(excel.SHEETS[row.sheet], (old + 1, 0))
+        cut, count = shifts.get(layout[row.sheet]["label"], (old + 1, 0))
         if old >= cut:
             row.position = old + count
             # A draft formula may refer to the previous physical address.
@@ -83,7 +84,7 @@ def make_room(db, book, records, counts, revision):
             edits = {}
             for field, value in cells.items():
                 if value["t"] == "f":
-                    formula = shifted_formula(value["v"], excel.SHEETS[row.sheet], old, letters[row.sheet][field], shifts)
+                    formula = shifted_formula(value["v"], layout[row.sheet]["label"], old, letters[row.sheet][field], shifts, layout[row.sheet].get("header", 3)+1)
                     if formula != value["v"]:
                         edits[field] = {"t":"f", "v":formula}
                         if attr == "cells":
@@ -92,7 +93,7 @@ def make_room(db, book, records, counts, revision):
                 setattr(row, attr, {**cells, **edits})
     db.flush()
     book.layout = layout
-    return {sheet: shifts[excel.SHEETS[sheet]][0] for sheet in counts}
+    return {sheet: shifts[layout[sheet]["label"]][0] for sheet in counts}
 
 
 def related_parts(archive, path):
@@ -150,6 +151,7 @@ def expanded_parts(archive, workbook, layout):
         name = sheet.get("name")
         path = paths[sheet.get(f"{{{excel.DOC_REL}}}id")][1]
         root = excel._xml(archive.read(path))
+        first_detail = next((spec.get("header",3)+1 for spec in layout.values() if spec["label"] == name), 4)
         shift = shifts.get(name)
         dirty = bool(shift)
         for node in root.xpath('//*[local-name()="f" or local-name()="formula" or local-name()="formula1" or local-name()="formula2"]'):
@@ -157,7 +159,7 @@ def expanded_parts(archive, workbook, layout):
                 continue
             address = re.fullmatch(r"([A-Z]+)(\d+)", node.getparent().get("r", ""))
             number = int(address[2]) if address else 0
-            formula = shifted_formula("=" + node.text, name, number, address[1] if address else "", shifts)[1:]
+            formula = shifted_formula("=" + node.text, name, number, address[1] if address else "", shifts, first_detail)[1:]
             if formula != node.text:
                 node.text = formula
                 dirty = True
@@ -170,7 +172,7 @@ def expanded_parts(archive, workbook, layout):
             data = root.find("m:sheetData", excel.NS)
             rows = data.findall("m:row", excel.NS)
             # Transfer styles only, never formulas, values, hidden flags or comments.
-            sample = next((r for r in reversed(rows) if 4 <= int(r.get("r")) < cut
+            sample = next((r for r in reversed(rows) if first_detail <= int(r.get("r")) < cut
                            and any(c.find("m:v", excel.NS) is not None or c.find("m:is", excel.NS) is not None
                                    for c in r.findall("m:c", excel.NS))), None)
             insertion = len(rows)
