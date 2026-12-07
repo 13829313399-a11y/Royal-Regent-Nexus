@@ -17,7 +17,7 @@ import CuttingMaterialUsage from './CuttingMaterialUsage.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import { taskInput, type PlanTaskInput } from './planning'
 import { orderHistoryTime, orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
-import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readStockFilters, scheduleBuckets, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
+import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readScheduleKeyword, readStockFilters, scheduleBuckets, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
 import { businessDay } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingPlanningMetrics from './CuttingPlanningMetrics.vue'
@@ -34,7 +34,7 @@ import CuttingPurchaseReplyEvidence from './CuttingPurchaseReplyEvidence.vue'
 import CuttingPurchaseSourcePicker from './CuttingPurchaseSourcePicker.vue'
 import CuttingPurchaseProgress from './CuttingPurchaseProgress.vue'
 import CuttingPurchaseSourceReference from './CuttingPurchaseSourceReference.vue'
-import { takeScheduleHeadingFocus, type trackReadFocus } from './readFocus'
+import { takeScheduleHeadingFocus, watchScheduleReturnFocus, type trackReadFocus } from './readFocus'
 
 const props=defineProps<{ workspace: CuttingWorkspace }>()
 const route=inject(routeLocationKey,undefined)
@@ -89,20 +89,16 @@ const readFailureStatus=ref<number>()
 const statusFilter = ref('')
 const planStatusFilter = ref('')
 const planStatusLabels: Record<string,string> = { unplanned:'未排',partial:'部分排期',published:'已发布',pending_actual:'待实际核定',review:'待复核' }
-const scheduleScope=computed(()=>props.workspace.path==='planning'?readScheduleBucket(route?.query):undefined)
-const scheduleBucket=computed(()=>scheduleScope.value?.bucket)
+const scheduleBucket=computed(()=>props.workspace.path==='planning'?readScheduleBucket(route?.query)?.bucket:undefined)
+const scheduleKeyword=computed(()=>readScheduleKeyword(route?.query))
 const scopeTitle=computed(()=>scheduleBucket.value?(`${scheduleBuckets[scheduleBucket.value]}${scheduleBucket.value==='all'?'':'订单'}明细`):'')
 const ledgerTitle=computed(()=>props.workspace.path==='materials'?(materialsView.value==='eta'?'采购交期':'选择领用订单'):scopeTitle.value||'订单总台账')
 const ledgerPanel=ref<InstanceType<typeof SectionPanel>>()
 let ledgerFocus:ReturnType<typeof trackReadFocus>
-const withoutScheduleScope=computed(()=>({path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:cuttingQueryDay(route?.query.day)}}))
-watch([scheduleBucket,()=>scheduleScope.value?.q],([bucket,keyword],[previous])=>{
-  if(!bucket&&!previous)return
-  query.value=appliedQuery.value=keyword??''
-  statusFilter.value=appliedStatus.value=''
-  planStatusFilter.value=appliedPlanStatus.value=''
-  page.value=1
-},{immediate:true,flush:'sync'})
+let stopReturnFocus:ReturnType<typeof watchScheduleReturnFocus>|undefined
+const withoutFilters=computed(()=>({path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:cuttingQueryDay(route?.query.day)}}))
+const withoutScheduleScope=computed(()=>({...withoutFilters.value,query:{...withoutFilters.value.query,
+  schedule_q:appliedQuery.value||undefined,schedule_status:appliedStatus.value||undefined,schedule_plan_status:appliedPlanStatus.value||undefined}}))
 const rows = ref<CuttingOrder[]>([]), selected = ref<CuttingOrder | null>(null)
 const action = ref<OrderAction | null>(null), reason = ref(''), targetSets = ref(1), quantityBasis = ref('')
 const bomMatchBasis = ref('')
@@ -168,6 +164,16 @@ const planningStatusLabels = {
   procurement_ready: '物料已齐／无需采购',
   cancelled: statusLabels.cancelled,
 }
+function knownFilter(value:unknown,options:Record<string,string>){
+  return typeof value==='string'&&Object.hasOwn(options,value)?value:''
+}
+watch([scheduleBucket,scheduleKeyword,()=>route?.query.schedule_status,()=>route?.query.schedule_plan_status],([_bucket,keyword,status,planStatus])=>{
+  if(props.workspace.path!=='planning')return
+  query.value=appliedQuery.value=keyword
+  statusFilter.value=appliedStatus.value=knownFilter(status,planningStatusLabels)
+  planStatusFilter.value=appliedPlanStatus.value=knownFilter(planStatus,planStatusLabels)
+  page.value=1
+},{immediate:true,flush:'sync'})
 let alive = true, generation = 0, searchGeneration = 0, historyGeneration = 0
 function discard() {
   if (scheduleImporter.value && !scheduleImporter.value.discard()) return false
@@ -180,8 +186,12 @@ onBeforeRouteLeave(discard)
 const location = useCuttingLocation(discard, () => { void load(1, true, true) }, undefined,
   props.workspace.path==='materials'?()=>JSON.stringify(route?readCuttingLocation(route.query):undefined):undefined)
 function beforeUnload(e: BeforeUnloadEvent) { if (dirty.value || pending.value || saving.value) { e.preventDefault(); e.returnValue = '' } }
-onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load(1, false, true) })
-onBeforeUnmount(() => { alive = false; generation++; ledgerFocus?.cancel(); searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
+onMounted(() => {
+  if(router&&props.workspace.path==='planning')stopReturnFocus=watchScheduleReturnFocus(router)
+  window.addEventListener('beforeunload', beforeUnload)
+  void load(1, false, true)
+})
+onBeforeUnmount(() => { alive = false; generation++; ledgerFocus?.cancel(); stopReturnFocus?.(); searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
 watch(bomQuery, () => { searchGeneration++; bomRows.value = []; versions.value = []; versionId.value = '' }, { flush: 'sync' })
 
 async function load(nextPage = page.value, navigation = false, followLocation = false, apply = false) {
@@ -222,6 +232,14 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
       if(loadedScope)await nextTick()
       if(focus.finish()&&loadedScope&&alive&&request===generation)ledgerPanel.value?.focusTitle()
     }
+  }
+}
+function clearAllPlanningFilters(){
+  if(router&&(scheduleBucket.value||scheduleKeyword.value||route?.query.schedule_status||route?.query.schedule_plan_status)){
+    void router.push(withoutFilters.value)
+  }else if(discard()){
+    query.value=statusFilter.value=planStatusFilter.value=''
+    void load(1,true,false,true)
   }
 }
 function openStockIssue(lineId:string,issueId:string,material:string,filters:ReturnType<typeof readOrderStockFilters>){
@@ -453,9 +471,10 @@ function status(row: CuttingOrder) {
       </template>
       <CuttingActivityPage v-if="workspace.path==='materials'&&materialsView==='movements'" embedded initial-source="warehouse" />
       <div v-show="workspace.path!=='materials'||!['inventory','orders','movements'].includes(materialsView)" class="cutting-overview">
-      <div v-if="scheduleBucket" class="cutting-schedule-scope">
-        <p>统计范围 <strong>{{scheduleBuckets[scheduleBucket]}}</strong></p>
-        <RouterLink class="cutting-detail-link" :to="withoutScheduleScope">清除统计筛选</RouterLink>
+      <div v-if="workspace.path==='planning'&&(scheduleBucket||appliedQuery||appliedStatus||appliedPlanStatus)" class="cutting-schedule-scope">
+        <p v-if="scheduleBucket">统计范围 <strong>{{scheduleBuckets[scheduleBucket]}}</strong></p>
+        <RouterLink v-if="scheduleBucket" class="cutting-detail-link" :to="withoutScheduleScope">清除排期范围</RouterLink>
+        <button type="button" class="cutting-detail-link" @click="clearAllPlanningFilters">清除全部筛选</button>
       </div>
       <div class="cutting-review-filters">
         <form class="order-toolbar order-filters" @submit.prevent="load(1,false,false,true)">
@@ -518,7 +537,7 @@ function status(row: CuttingOrder) {
             <ClipboardList :size="28" aria-hidden="true" />
             <p class="order-empty-title">{{ loading ? '正在读取订单…' : '暂无订单记录' }}</p>
             <p>{{ loading ? '请稍候，正在获取订单台账。' : scheduleBucket||appliedQuery||appliedStatus||appliedPlanStatus ? '当前筛选无匹配订单。' : '暂无已下发订单，请由华康C业务在订单中心选择裁床部下发。' }}</p>
-            <Button v-if="!loading&&(appliedQuery||appliedStatus||appliedPlanStatus)" type="button" variant="outline" @click="query='';statusFilter='';planStatusFilter='';load(1,false,false,true)">清除筛选</Button>
+            <Button v-if="workspace.path!=='planning'&&!loading&&(appliedQuery||appliedStatus||appliedPlanStatus)" type="button" variant="outline" @click="query='';statusFilter='';planStatusFilter='';load(1,false,false,true)">清除筛选</Button>
           </div>
         </div>
         <nav class="order-pagination" aria-label="订单分页">
