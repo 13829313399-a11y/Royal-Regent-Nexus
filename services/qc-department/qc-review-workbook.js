@@ -85,7 +85,7 @@
   }
   function create(context){
     const {api,requestKey}=context,snapshots=new Map(context.rows.map(row=>[row.id,clone(row)]));
-    let columns=context.columns,cells={},methodsChanged=false;
+    let columns=context.columns,cells={},rebuildNeeded=false;
     const files=new Map(), removed=new Map(), receipts=new Map();
     let sectionModal=null,photoViewer=null,photoBusy=false;
     const institutionOptions=context.options.institutions||[];
@@ -207,6 +207,7 @@
         if(aliases.includes(photo.id))continue;
         if(!removed.has(photo.id))removed.set(photo.id,requestKey());
         const updated=await api(entryPath(row.id,'remove-photo'),{revision:row.revision,photoId:photo.id,requestKey:removed.get(photo.id)});
+        if(updated.inspectionProblem!==row.inspectionProblem)rebuildNeeded=true;
         row=record(row,updated);
       }
       for(const id of ids){
@@ -241,7 +242,7 @@
         }else payload[field]=value;
         const updated=await api(entryPath(row.id,'save'),payload);
         record(row,updated);
-        if(field==='agency'&&row.agency!==updated.agency)methodsChanged=true;
+        if(field==='agency'&&row.agency!==updated.agency)rebuildNeeded=true;
       }
       receipts.delete(key);
       return {customerKey,field,value,version:sent.baseVersion+1};
@@ -424,17 +425,25 @@
       }
     }
     function rebuildAfterSave(){
-      if(!methodsChanged)return null;
-      methodsChanged=false;
+      if(!rebuildNeeded)return null;
+      rebuildNeeded=false;
       columns=context.columnsFor([...snapshots.values()]);
       cells={};
       return build();
     }
     function validateDrafts(changes){
       const internal=new Set([...changes].filter(([cell,v])=>cell.manualOrder&&cell.field==='agency'&&v==='行验').map(([cell])=>cell.customerKey));
+      const editedProblems=new Set([...changes.keys()].filter(cell=>cell.field==='inspectionProblem').map(cell=>cell.customerKey));
       for(const [cell,v] of changes){
         if(internal.has(cell.customerKey)&&context.executionKey(cell.field)==='institution'&&v)
           throw Error('行验不适用第三方机构，请先清空该行机构或保留客验');
+      }
+      // Apply the handwritten problem draft first, then clean up the removed
+      // photo's text against that version rather than restoring a stale draft.
+      for(const [cell,v] of [...changes]){
+        if(cell.field==='photos'&&editedProblems.has(cell.customerKey)){
+          changes.delete(cell);changes.set(cell,v);
+        }
       }
     }
     async function exportSheet(){

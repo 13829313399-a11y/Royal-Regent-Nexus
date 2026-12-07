@@ -1,6 +1,7 @@
 """Inline inspection journal; additive storage, no writes to Sales or reviewed history."""
 import base64
 import binascii
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import date
 from hashlib import sha256
@@ -43,6 +44,8 @@ CREATE TABLE IF NOT EXISTS photos (
  created_at TEXT NOT NULL, UNIQUE(entry_id,origin));
 CREATE TABLE IF NOT EXISTS photo_annotations (
  photo_id TEXT PRIMARY KEY REFERENCES photos(id), version INTEGER NOT NULL, annotations TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cancelled_inspector_uploads (
+ entry_id TEXT NOT NULL REFERENCES entries(id), origin TEXT NOT NULL, PRIMARY KEY(entry_id,origin));
 CREATE TABLE IF NOT EXISTS changes (
   id INTEGER PRIMARY KEY, entry_id TEXT NOT NULL REFERENCES entries(id), revision INTEGER NOT NULL,
   action TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL, snapshot TEXT NOT NULL);
@@ -122,6 +125,8 @@ def migrate_review(conn):
     # Additive migration: old submissions keep flow_version=0 and their original timestamps.
     # Serialize first-open additive DDL across concurrent requests.
     conn.execute('BEGIN IMMEDIATE')
+    if 'locked' not in {r['name'] for r in conn.execute('PRAGMA table_info(photo_annotations)')}:
+        conn.execute('ALTER TABLE photo_annotations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0')
     fields={'flow_version':"INTEGER NOT NULL DEFAULT 0",'review_state':"TEXT NOT NULL DEFAULT ''",
         'inspection_problem':"TEXT DEFAULT NULL",'review_execution':"TEXT DEFAULT NULL",'confirmed_at':"TEXT NOT NULL DEFAULT ''",
         'confirmed_by':"TEXT NOT NULL DEFAULT ''",'approved_snapshot':"TEXT NOT NULL DEFAULT ''",
@@ -362,10 +367,14 @@ def mark_review_read(factory, actor_id, body):
 def unpack(conn, row, include_photos=True):
     photos = []
     if include_photos:
-        for photo in conn.execute('''SELECT p.id,p.name,m.version,m.annotations FROM photos p
+        for photo in conn.execute('''SELECT p.id,p.name,p.origin,m.version,m.annotations,m.locked FROM photos p
                 LEFT JOIN photo_annotations m ON m.photo_id=p.id
                 WHERE p.entry_id=? AND p.removed=0 ORDER BY p.created_at,p.id''',(row['id'],)):
             item = {'id':photo['id'],'name':photo['name']}
+            if photo['locked']:
+                item['annotationLocked'] = True
+                if (photo['origin'] or '').startswith('inspector:'):
+                    item['captureKey'] = photo['origin'].split(':', 1)[1]
             if photo['annotations'] is not None:
                 item.update(annotations=json.loads(photo['annotations']),annotationVersion=photo['version'])
             photos.append(item)
@@ -839,8 +848,12 @@ def normalize_photo(content):
         raise HTTPException(422,'图片损坏或格式不支持，请选择 JPG、PNG、WebP，或将手机照片转为 JPEG 后重试') from None
 
 
-def add_photo(factory, entry_id, body, actor, review=False, *, include_upload_id=False):
-    if set(body) != {'revision','name','content','requestKey'} or not re.fullmatch(r'[a-f0-9-]{16,64}',str(body['requestKey'])):
+def add_photo(factory, entry_id, body, actor, review=False, *, include_upload_id=False, capture=False):
+    required = {'name', 'content', 'requestKey'}
+    extra = {'annotations', 'problemTexts', 'result', 'expectedResult'} if capture else {'revision'}
+    if not capture:
+        required.add('revision')
+    if not required <= body.keys() or body.keys() - required - extra or not isinstance(body['requestKey'], str) or not re.fullmatch(r'[a-f0-9-]{16,64}',body['requestKey']):
         raise HTTPException(422,'照片提交字段不正确')
     name=body['name']
     if not isinstance(name,str) or not 1<=len(name)<=255:
@@ -851,20 +864,39 @@ def add_photo(factory, entry_id, body, actor, review=False, *, include_upload_id
         raise HTTPException(422,'照片内容无效') from None
     details=photo_assets.inspect(content)
     digest=details['sha256']
+    if capture:
+        marks = normalize_marks(body.get('annotations', []))
+        texts = [m['text'].strip() for m in marks if m['type'] == 'text']
+        chosen = body.get('problemTexts', texts)
+        if not isinstance(chosen, list) or any(text not in texts for text in chosen):
+            raise HTTPException(422, '同步文字必须来自本张照片')
+        wanted = body.get('result', '')
+        if wanted not in ('', 'PASS', 'FAIL', 'PENDING', 'LG'):
+            raise HTTPException(422, '验货结果不正确')
+        fingerprint = sha256(wf.dump([name,digest,marks,chosen,wanted,body.get('expectedResult')]).encode()).hexdigest()
     with store(True) as conn:
         row=get(conn,factory,entry_id)
-        origin='upload:'+body['requestKey']
+        origin=('inspector:' if capture else 'upload:')+body['requestKey']
+        if capture and conn.execute('SELECT 1 FROM cancelled_inspector_uploads WHERE entry_id=? AND origin=?',(entry_id,origin)).fetchone():
+            return {**unpack(conn,row),'captureCancelled':True}
         previous=conn.execute('SELECT id,digest FROM photos WHERE entry_id=? AND origin=?',(entry_id,origin)).fetchone()
         if previous:
             if previous['digest'] != digest and previous['digest'] != sha256(normalize_photo(content)).hexdigest():
                 raise HTTPException(409,'同一上传编号不能用于不同照片')
             saved = unpack(conn,row)
+            if capture:
+                receipt = conn.execute('SELECT snapshot,diff FROM changes WHERE entry_id=? AND request_key=?',(entry_id,origin)).fetchone()
+                if not receipt or json.loads(receipt['snapshot']).get('_saveRequestFingerprint') != fingerprint:
+                    raise HTTPException(409,'同一拍图编号不能用于不同草稿')
+                conflict = json.loads(receipt['diff']).get('resultConflict',{}).get('after')
+                return {**saved,'uploadedPhotoId':previous['id'],'resultConflict':conflict}
             if include_upload_id:
                 saved['uploadedPhotoId'] = previous['id']
             return saved
         ensure_editable(conn,row,review)
         before=unpack(conn,row)
-        revision(row,body)
+        if not capture:
+            revision(row,body)
         count,total=conn.execute('''SELECT count(*),coalesce(sum(coalesce(json_extract(a.metadata,'$.sourceSize'),
             json_extract(a.metadata,'$.original.size'),length(p.content))),0)
             FROM photos p LEFT JOIN photo_assets a ON a.photo_id=p.id WHERE p.entry_id=? AND p.removed=0''',(entry_id,)).fetchone()
@@ -872,11 +904,207 @@ def add_photo(factory, entry_id, body, actor, review=False, *, include_upload_id
             raise HTTPException(413,'每条任务最多 50 张、100 MB')
         photo_id=uuid4().hex
         conn.execute('INSERT INTO photos VALUES(?,?,?,?,?,?,0,?)',(photo_id,entry_id,name,b'',digest,origin,wf.now()))
-        photo_assets.save(conn,photo_id,content,'preview-only',details=details)
+        photo_assets.save(conn,photo_id,content,'available' if capture else 'preview-only',details=details)
+        if capture:
+            conn.execute('INSERT INTO photo_annotations(photo_id,version,annotations,locked) VALUES(?,1,?,1)', (photo_id,wf.dump(marks)))
+            existing = before.get('inspectionProblem') or ''
+            known = {line.strip() for line in existing.splitlines()}
+            synced = list(dict.fromkeys(line.strip() for text in chosen for line in text.splitlines() if line.strip()))
+            additions = [line for line in synced if line not in known]
+            if additions:
+                # Keep the previous field verbatim, including its trailing whitespace.
+                # Do not turn a final lone CR into one CRLF with the new separator.
+                separator = '\r' if existing.endswith('\r') else '\n'
+                merged = (existing + separator if existing else '') + '\n'.join(additions)
+                if len(merged)>20000:
+                    raise HTTPException(422,'验货问题超过 20000 字')
+                conn.execute('INSERT INTO entry_details(entry_id,inspection_problem) VALUES(?,?) ON CONFLICT(entry_id) DO UPDATE SET inspection_problem=excluded.inspection_problem',(entry_id,merged))
+            conflict = None
+            if wanted and wanted != before['result']:
+                if before['result'] or body.get('expectedResult','') != before['result']:
+                    conflict = {'serverResult':before['result'],'wantedResult':wanted}
+                else:
+                    write_inspector_result(conn,row,wanted)
+            saved = changed(conn,row,'inspector-capture',actor,before=before,location='移动验货 · 验货人员',request_key=origin,request_fingerprint=fingerprint,extra={'resultConflict':{'after':conflict},'appendedProblem':{'after':additions},'syncedProblem':{'after':synced}})
+            return {**saved,'uploadedPhotoId':photo_id,'resultConflict':conflict}
         saved=changed(conn,row,'upload',actor,before=before,location='审核中心 · 待审核' if review else '验货台')
         if include_upload_id:
             saved['uploadedPhotoId'] = photo_id
         return saved
+
+
+def write_inspector_result(conn,row,value):
+    base = {**json.loads(row['base']), 'resultOverride':True}
+    conn.execute('UPDATE entries SET result=?,base=? WHERE id=?',(value,wf.dump(base),row['id']))
+
+
+def inspector_result(factory,entry_id,body,actor):
+    if body.keys()-{'result','expectedResult','force'} or body.get('result') not in ('PASS','FAIL','PENDING','LG'):
+        raise HTTPException(422,'验货结果不正确')
+    with store(True) as conn:
+        row=get(conn,factory,entry_id)
+        ensure_editable(conn,row)
+        before=unpack(conn,row)
+        current=before['result']
+        if current==body['result']:
+            return before
+        if current!=body.get('expectedResult','') or (current and body.get('force') is not True):
+            raise HTTPException(409,{'serverResult':current,'wantedResult':body['result']})
+        write_inspector_result(conn,row,body['result'])
+        return changed(conn,row,'save',actor,before=before,location='移动验货 · 验货人员')
+
+
+def annotation_lines(photo):
+    return {line.strip() for mark in photo.get('annotations', []) if mark.get('type') == 'text'
+            for line in mark['text'].splitlines() if line.strip()}
+
+
+def inserted_line_positions(old, new, reverse=False):
+    """Locate the earliest/latest possible embedding of the previous lines."""
+    positions = {}
+    indices = iter(reversed(range(len(new))) if reverse else range(len(new)))
+    for i in (reversed(range(len(old))) if reverse else range(len(old))):
+        for j in indices:
+            if old[i] == new[j]:
+                positions[i] = j
+                break
+        else:
+            return {}
+    return positions
+
+
+def anchored_occurrence(old, new, index, anchors):
+    """Match equal occurrences between unchanged, uniquely named neighbors."""
+    if not any(src != index for src, _ in anchors):
+        return None
+    old_lo, new_lo = 0, 0
+    old_hi, new_hi = len(old), len(new)
+    for src, dest in anchors:
+        if src < index:
+            old_lo, new_lo = src + 1, max(new_lo, dest + 1)
+        elif src > index:
+            old_hi, new_hi = min(old_hi, src), min(new_hi, dest)
+    previous, current = old[old_lo:old_hi], new[new_lo:new_hi]
+    offset = index - old_lo
+    if len(previous) <= len(current):
+        first = inserted_line_positions(previous, current)
+        last = inserted_line_positions(previous, current, reverse=True)
+    else:
+        first = {src: dest for dest, src in inserted_line_positions(current, previous).items()}
+        last = {src: dest for dest, src in inserted_line_positions(current, previous, reverse=True).items()}
+    if offset in first and first[offset] == last.get(offset):
+        return new_lo + first[offset]
+    return None
+
+
+def orphan_problem_lines(conn, entry_id, photos, removed):
+    if not annotation_lines(removed):
+        return {}
+    events = conn.execute('SELECT action,request_key,diff FROM changes WHERE entry_id=? ORDER BY id', (entry_id,))
+    refs = {}
+    edits = []
+    for event in events:
+        diff = json.loads(event['diff'])
+        if event['action'] == 'inspector-capture' and 'syncedProblem' in diff:
+            refs[event['request_key']] = set(diff['syncedProblem']['after'])
+        if 'inspectionProblem' in diff:
+            edits.append((event['action'],diff['inspectionProblem'],diff.get('appendedProblem',{})))
+
+    def synced_lines(photo):
+        if not photo.get('captureKey'):
+            return set()
+        key = 'inspector:' + photo['captureKey']
+        # Older receipts only recorded newly appended lines, not shared choices.
+        return refs[key] if key in refs else annotation_lines(photo)
+
+    candidates = synced_lines(removed).copy()
+    for photo in photos:
+        if photo['id'] != removed['id']:
+            candidates.difference_update(synced_lines(photo))
+    if not candidates:
+        return {}
+    # Track the occurrence actually inserted. A later handwritten duplicate
+    # can sit before or after it; a removed and retyped line is no longer ours.
+    automatic = {}
+    for action, field, appended in edits:
+        old = (field.get('before') or '').splitlines()
+        new = (field.get('after') or '').splitlines()
+        old_values, new_values = set(old), set(new)
+        old_indices = [i for i, value in enumerate(old) if value in new_values]
+        new_indices = [i for i, value in enumerate(new) if value in old_values]
+        retained_old = [old[i] for i in old_indices]
+        retained_new = [new[i] for i in new_indices]
+        if len(retained_new) < len(retained_old):
+            # The remaining lines may be an unambiguous subsequence after
+            # another problem is removed. Map old indices to surviving ones.
+            earliest = {old_indices[src]: new_indices[dest] for dest, src in inserted_line_positions(retained_new, retained_old).items()}
+            latest = {old_indices[src]: new_indices[dest] for dest, src in inserted_line_positions(retained_new, retained_old, reverse=True).items()}
+        else:
+            earliest = {old_indices[src]: new_indices[dest] for src, dest in inserted_line_positions(retained_old, retained_new).items()}
+            latest = {old_indices[src]: new_indices[dest] for src, dest in inserted_line_positions(retained_old, retained_new, reverse=True).items()}
+        anchors = None
+        for value, index in list(automatic.items()):
+            del automatic[value]
+            if index >= len(old) or old[index] != value or value not in new:
+                continue
+            if index in earliest and earliest[index] == latest.get(index):
+                automatic[value] = earliest[index]
+            elif not earliest and not latest:
+                if anchors is None:
+                    old_counts, new_counts = Counter(old), Counter(new)
+                    unique_new = {v: i for i, v in enumerate(new) if new_counts[v] == 1}
+                    anchors = [(i, unique_new[v]) for i, v in enumerate(old) if old_counts[v] == 1 and v in unique_new]
+                position = anchored_occurrence(old, new, index, anchors)
+                if position is not None:
+                    automatic[value] = position
+        if action == 'inspector-capture':
+            added = appended.get('after', set(new) - set(old))
+            for value in candidates.intersection(added):
+                if value not in old and value in new:
+                    automatic[value] = new.index(value)
+    return automatic
+
+
+def remove_entry_photo(conn, before, photo_id):
+    photo = next((p for p in before['photos'] if p['id'] == photo_id), None)
+    if photo is None:
+        raise HTTPException(404, '照片不存在或已删除')
+    entry_id = before['id']
+    conn.execute('UPDATE photos SET removed=1 WHERE entry_id=? AND id=?', (entry_id,photo_id))
+    if photo.get('captureKey'):
+        orphaned = orphan_problem_lines(conn, entry_id, before['photos'], photo)
+        problem = before.get('inspectionProblem') or ''
+        lines = problem.splitlines(keepends=True)
+        values = problem.splitlines()
+        kept = [line for i,line in enumerate(lines) if orphaned.get(values[i]) != i]
+        if len(kept) != len(lines):
+            cleaned = ''.join(kept)
+            if kept and orphaned.get(values[-1]) == len(lines)-1 and lines[-1] == values[-1]:
+                kept[-1] = kept[-1].splitlines()[0]
+                cleaned = ''.join(kept)
+            conn.execute('UPDATE entry_details SET inspection_problem=? WHERE entry_id=?', (cleaned,entry_id))
+    return photo
+
+
+def inspector_remove_photo(factory, entry_id, body, actor):
+    if set(body) != {'photoId'} or not isinstance(body['photoId'], str) or not body['photoId'].strip():
+        raise HTTPException(422, '请选择要删除的照片')
+    with store(True) as conn:
+        row = get(conn, factory, entry_id)
+        ensure_editable(conn, row)
+        before = unpack(conn, row)
+        photo_id = body['photoId']
+        # A device may lose the upload receipt after the server commits. Its
+        # scoped upload key identifies that photo without resending the image.
+        if re.fullmatch(r'inspector:[a-f0-9-]{16,64}', photo_id):
+            conn.execute('INSERT OR IGNORE INTO cancelled_inspector_uploads VALUES(?,?)', (entry_id,photo_id))
+            pending = conn.execute('SELECT id FROM photos WHERE entry_id=? AND origin=? AND removed=0', (entry_id,photo_id)).fetchone()
+            if pending is None:
+                return before
+            photo_id = pending['id']
+        photo = remove_entry_photo(conn, before, photo_id)
+        return changed(conn, row, 'remove-photo', actor, before=before, location='移动验货 · 验货人员',
+                       extra={'photoName': {'after':photo['name']}})
 
 
 def remove_photo(factory, entry_id, body, actor, review=False):
@@ -888,9 +1116,7 @@ def remove_photo(factory, entry_id, body, actor, review=False):
         receipt=workbook_saved(conn,row,key,fingerprint,actor,'remove-photo')
         if receipt:return receipt
         revision(row,body);before=unpack(conn,row)
-        found=conn.execute('UPDATE photos SET removed=1 WHERE id=? AND entry_id=? AND removed=0',(body['photoId'],entry_id))
-        if not found.rowcount:
-            raise HTTPException(404,'照片不存在或已删除')
+        remove_entry_photo(conn, before, body['photoId'])
         return changed(conn,row,'remove-photo',actor,before=before,location='审核中心 · 待审核' if review else '验货台',
             request_key=key,request_fingerprint=fingerprint)
 
@@ -898,36 +1124,45 @@ def remove_photo(factory, entry_id, body, actor, review=False):
 def photo_info(factory, entry_id):
     with store() as conn:
         get(conn,factory,entry_id)
-        rows=conn.execute('''SELECT p.id,p.name,a.metadata,m.version,m.annotations
+        rows=conn.execute('''SELECT p.id,p.name,a.metadata,m.version,m.annotations,m.locked
             FROM photos p LEFT JOIN photo_assets a ON a.photo_id=p.id
             LEFT JOIN photo_annotations m ON m.photo_id=p.id
             WHERE p.entry_id=? AND p.removed=0 ORDER BY p.created_at,p.id''',(entry_id,))
         return {'items': [
             {'id':r['id'],'name':r['name'],'originalAvailable':bool(r['metadata'] and json.loads(r['metadata']).get('original')),
+             **({'annotationLocked':True} if r['locked'] else {}),
              **({'annotationVersion':r['version'],'annotations':json.loads(r['annotations'])} if r['version'] is not None else {})}
             for r in rows
         ]}
 
 
-def save_photo_annotations(factory, entry_id, body, actor, review=False):
-    if (set(body) != {'photoId','annotationVersion','annotations'} or not isinstance(body['photoId'], str)
-            or type(body['annotationVersion']) is not int or body['annotationVersion'] < 0
-            or not isinstance(body['annotations'], list) or len(body['annotations']) > 40):
+def normalize_marks(raw):
+    if not isinstance(raw, list) or len(raw)>40:
         raise HTTPException(422,'照片标记格式不正确，每张最多 40 笔')
     shapes = []
-    for shape in body['annotations']:
+    for shape in raw:
         mark = photo_assets.normalize_annotation(shape, strict=True)
         if mark is None:
             raise HTTPException(422,'照片标记的文字、形状或坐标不正确')
         shapes.append(mark)
+    return shapes
+
+
+def save_photo_annotations(factory, entry_id, body, actor, review=False):
+    if (set(body) != {'photoId','annotationVersion','annotations'} or not isinstance(body['photoId'], str)
+            or type(body['annotationVersion']) is not int or body['annotationVersion'] < 0):
+        raise HTTPException(422,'照片标记格式不正确')
+    shapes=normalize_marks(body['annotations'])
     with store(True) as conn:
         row=get(conn,factory,entry_id)
         ensure_editable(conn,row,review)
-        photo=conn.execute('''SELECT p.name,m.version,m.annotations FROM photos p
+        photo=conn.execute('''SELECT p.name,m.version,m.annotations,m.locked FROM photos p
             LEFT JOIN photo_annotations m ON m.photo_id=p.id
             WHERE p.id=? AND p.entry_id=? AND p.removed=0''',(body['photoId'],entry_id)).fetchone()
         if photo is None:
             raise HTTPException(404,'照片不存在或已删除')
+        if photo['locked']:
+            raise HTTPException(409,'验货照片标注已定稿，请重拍并由文员处理废图')
         version = photo['version'] or 0
         previous = json.loads(photo['annotations']) if version else []
         # An identical retry after a lost response must not create a second event.

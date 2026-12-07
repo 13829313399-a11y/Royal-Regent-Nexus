@@ -23,7 +23,7 @@ async function boot(wide=false){
    const data=url.endsWith('/context')?{factory:'huaxing',actor:{id:'qa',name:'验货员'}}:url.endsWith('/options')?{inspectors:[]}:url.endsWith('/entries')?{items:live}:live.find(r=>url.endsWith('/'+r.id));
   assert(data,url);return {ok:true,json:async()=>structuredClone(data)};
  };
- w.eval(fs.readFileSync(folder+'remote.js','utf8'));w.eval(fs.readFileSync(folder+'app.js','utf8'));await wait();
+ w.eval(fs.readFileSync(folder+'remote.js','utf8'));for(const file of ['../qc-layer-back.js','../photo-swipe.js','photo-gallery.js','inspector.js','app.js'])w.eval(fs.readFileSync(folder+file,'utf8')+(file==='inspector.js'?'\nwindow.Inspector=Inspector;':''));await wait();
  return {w,d,live,poll:()=>poll(),close:()=>w.close(),ids:()=>[...d.querySelectorAll('#task-list [data-task]')].map(e=>e.dataset.task)};
 }
 test('mobile polling leaves unchanged list and photo nodes intact and applies new remote content',async()=>{

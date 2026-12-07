@@ -5,13 +5,16 @@
   const api=async(path,data)=>{
     const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),20000);
     try{
-      const response=await fetch(prefix+path,{cache:'no-store',credentials:'same-origin',signal:abort.signal,...(data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})});
+      const headers={};
+      if(path.startsWith('/sheet/') && remote.context?.scope)headers['X-QC-Mobile-Scope']=remote.context.scope;
+      if(data!==undefined)headers['Content-Type']='application/json';
+      const response=await fetch(prefix+path,{cache:'no-store',credentials:'same-origin',headers,signal:abort.signal,...(data===undefined?{}:{method:'POST',body:JSON.stringify(data)})});
       const json=await response.json().catch(()=>null);
       if(!response.ok||!json){
         const message=typeof json?.detail==='string'?json.detail:
           response.status===401||response.status===403?'请从验货台重新扫码':
           '移动验货服务暂时不可用，请稍后重试';
-        const error=Error(message);error.status=response.status;throw error;
+        const error=Error(message);error.status=response.status;error.detail=json?.detail;throw error;
       }
       return json;
     }catch(e){
@@ -22,6 +25,7 @@
   };
   function convert(r){
     const row={id:r.id,customer:r.customer||'',po:r.poNo||'',sku:r.productNo||'',product:r.productName||'',customerPo:r.customerPo||'',start:r.dateFrom||'',dateTo:r.dateTo||'',batch:r.batch||'',quantity:String(r.quantity??''),cartons:String(r.cartonCount??''),packing:String(r.unitsPerCarton??''),result:r.result||'',problem:r.inspectionProblem||'',improvement:r.improvement||'',remark:r.remark||'',sampleQuantity:String(r.inspectionExecution?.sampleQuantity??''),inspectorId:r.inspectionExecution?.inspectorId||'',inspector:r.inspectionExecution?.inspector||'',submittedAt:r.reviewState==='returned_to_inspection'?'':r.submittedAt||'',returned:r.lastReturn?.reason||r.returnReason||'',revision:r.revision,photos:(r.photos||[]).map(p=>({id:p.id,remoteId:p.id,name:p.name,annotations:p.annotations||[],annotationVersion:p.annotationVersion||0,url:prefix+'/sheet/entries/'+encodeURIComponent(r.id)+'/photos/'+encodeURIComponent(p.id)}))};
+    row.photos.forEach((p,i)=>{p.annotationLocked=Boolean(r.photos[i].annotationLocked);p.captureKey=r.photos[i].captureKey;});
     row._base=values(row);return row;
   }
   function values(row){return Object.fromEntries(fields.map(k=>[k,String(row[k]??'')]));}
@@ -61,16 +65,36 @@
   }
   async function prepare(){
     const ticket=/^#pair=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1];
-    if(ticket){history.replaceState(null,'',location.pathname);await api('/exchange',{ticket});}
-    const cacheKey=c=>'qc-mobile-main-v1-'+c.factory+'-'+c.actor.id;
-    let remembered;try{remembered=JSON.parse(localStorage.getItem('qc-mobile-main-v1-context'));}catch{}
+    const legacyKey='qc-mobile-main-v1-context', generationKey=legacyKey+'-generation';
+    let generation=localStorage.getItem(generationKey);
+    const slot=id=>id?legacyKey+'-'+id:legacyKey;
+    if(ticket){
+      const previous=slot(generation);
+      generation=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+      localStorage.setItem(generationKey,generation);
+      localStorage.removeItem(previous);
+      localStorage.removeItem(previous+'-scope');
+      history.replaceState(null,'',location.pathname);
+      const receipt=await api('/exchange',{ticket});
+      localStorage.setItem(slot(generation)+'-scope',receipt.scope);
+    }
+    const contextKey=slot(generation);
+    const checkGeneration=()=>{
+      if(localStorage.getItem(generationKey)!==generation)throw Object.assign(Error('扫码会话已切换，请刷新'),{status:409});
+    };
+    const cacheKey=c=>(c.mode==='inspector'?'qc-mobile-inspector-v1-':'qc-mobile-main-v1-')+c.factory+'-'+c.actor.id;
+    let remembered;try{remembered=JSON.parse(localStorage.getItem(contextKey));}catch{}
     try{
       remote.context=await api('/context');remote.cacheKey=cacheKey(remote.context);
+      if(generation && localStorage.getItem(contextKey+'-scope')!==remote.context.scope)
+        throw Object.assign(Error('请从验货台重新扫码'),{status:401});
       remote.options=await api('/sheet/options');
       const payload=await api('/sheet/entries');
-      try{localStorage.setItem('qc-mobile-main-v1-context',JSON.stringify({context:remote.context,options:remote.options}));}catch{}
+      checkGeneration();
+      try{localStorage.setItem(contextKey,JSON.stringify({context:remote.context,options:remote.options}));}catch{}
       remote.offline=false;return payload.items.map(convert);
     }catch(error){
+      checkGeneration();
       // Only a network failure permits local recovery; authorization errors never do.
       if(ticket||error.status||!remembered?.context?.actor?.id||!remembered?.context?.factory||!remembered?.options||remote.context&&cacheKey(remote.context)!==cacheKey(remembered.context))throw error;
       remote.context=remembered.context;remote.options=remembered.options;remote.cacheKey=cacheKey(remote.context);remote.offline=true;return null;
@@ -152,6 +176,6 @@
     baseline.set(row.id,{...old,...Object.fromEntries(conflict.keys.map(k=>[k,conflict.latest[k]]))});
     row._base=baseline.get(row.id);conflicts.delete(row.id);
   }
-  const remote={api,prepare,mergeCache,write,resolve,conflicts,convert,remember,values,dirtyFields,rebaseDraft,findPhoto,context:null,options:null};
+  const remote={api,prepare,mergeCache,write,resolve,conflicts,convert,remember,values,dirtyFields,rebaseDraft,findPhoto,readFile,context:null,options:null};
   window.QcMobileRemote=remote;
 })();
