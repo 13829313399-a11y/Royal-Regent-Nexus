@@ -19,7 +19,8 @@ def test_unique_revisions_and_jp_follows_both_cutting_and_carton_branches():
     config = Config(str(backend / 'alembic.ini'))
     config.set_main_option('script_location', str(backend / 'alembic'))
     graph = ScriptDirectory.from_config(config)
-    assert graph.get_heads() == ['20261202_planning_merge']
+    assert graph.get_heads() == ['20261207_schedule_merge']
+    assert set(graph.get_revision('20261207_schedule_merge').down_revision) == {'20261202_planning_merge', '20261206_0204', '20261206_0207'}
     assert set(graph.get_revision('20261202_planning_merge').down_revision) == {'20261130_0206', '20261125_0210'}
     assert graph.get_revision('20261130_0206').down_revision == '20261130_0205'
     assert graph.get_revision('20261130_0205').down_revision == '20261129_0204'
@@ -71,12 +72,13 @@ def test_newer_revision_numbers_are_not_reused():
         suffix = node.revision.rsplit('_', 1)[-1]
         if suffix.isdigit() and int(suffix) >= 177:
             numbers.setdefault(suffix, set()).add(node.revision)
-    # These independent shipping, main and planning histories have existing databases.
+    # Existing shipping, customer schedule, carton and planning revisions retain their full IDs.
     assert {key: ids for key, ids in numbers.items() if len(ids) > 1} == {
         '0195': {'20261113_0195', '20261116_0195'},
         '0196': {'20261113_0196', '20261119_0196'},
         '0197': {'20261114_0197', '20261119_0197'},
-        '0204': {'20261129_0204', '20261125_0204'},
+        '0204': {'20261129_0204', '20261125_0204', '20261206_0204'},
         '0205': {'20261130_0205', '20261125_0205'},
         '0206': {'20261130_0206', '20261125_0206'},
+        '0207': {'20261125_0207', '20261206_0207'},
     }

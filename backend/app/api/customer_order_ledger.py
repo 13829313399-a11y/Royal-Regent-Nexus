@@ -295,6 +295,7 @@ def source_download(source_id: str, factory_id: str, db: Session = Depends(get_d
 async def import_orders(customer_code: str, request: Request, factory_id: str = Form(...), received_date: str = Form(...),
     confirmed: bool = Form(...), skipped_issue_keys: str = Form("[]"), manual_overrides: str = Form("[]"),
     preview_fingerprint: str = Form(...), confirmation_reason: str = Form(""),
+    schedule_item_choices: str = Form("{}", max_length=40000),
     source_kind: Literal["formal", "supplementary"] = Form("formal"),
     reconcile_line_id: str = Form(""), expected_revision: int | None = Form(None), reconciliation_reason: str = Form(""),
     po_files: list[UploadFile] = File(...), schedule_file: UploadFile = File(...),
@@ -333,7 +334,7 @@ async def import_orders(customer_code: str, request: Request, factory_id: str = 
                 'factory_id': reconcile_line.factory_id, 'customer_code': reconcile_line.customer_code,
                 'reference_no': reconcile_line.reference_no, 'product_no': reconcile_line.product_no,
             }
-        output, file_name, resolved = await run_order_job(export, db=db, **kwargs,
+        output, file_name, resolved = await mapping.run_schedule_job(export, db=db, runner=run_order_job, **kwargs,
             skipped_issue_keys=resolution_keys, manual_overrides=overrides)
         # Confirmation policy can alter display status; retain the writer's
         # original resolved rows for the ledger's existing payload contract.
@@ -345,14 +346,23 @@ async def import_orders(customer_code: str, request: Request, factory_id: str = 
     except (mapping.CustomerOrderWorkbookError, mapping.HuaxingCustomerOrderError,
             mapping.HuadengCustomerOrderError, mapping.HuakangACustomerOrderError, mapping.HuakangCCustomerOrderError) as exc:
         raise HTTPException(400, str(exc)) from exc
+    try:
+        item_choices = TypeAdapter(dict[str, str]).validate_json(schedule_item_choices)
+    except ValidationError as exc:
+        raise HTTPException(422, "ITEM 分类选择格式有误") from exc
+    if item_choices and (source_kind != "formal" or set(item_choices) - {r["id"] for r in resolved["rows"] if r.get("row_role") != "parent"}):
+        raise HTTPException(422, "请选择当前正式 PO 的明细")
     resolved["customer_name"] = mapping.CUSTOMER_NAMES.get(customer_code, customer_code)
     result = transaction(db, lambda: ledger.import_preview(db, preview=resolved,
         files=[(name, content, source_kind) for name, content in files] + [(schedule_name, schedule_content, "schedule")],
         source_kind=source_kind, actor=ledger.actor_name(current_user), reason=reconciliation_reason.strip() if reconcile_line else reason,
-        sync_buzzbee=(factory_id, customer_code, source_kind) == ("huaxing", "buzzbee", "formal"),
+        sync_buzzbee=source_kind == "formal" and resolved.get("target_template") != "ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1", native_schedule=output,
         reconcile_line=reconcile_line, expected_revision=expected_revision,
         authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id),
-        controls={"preview_fingerprint": preview_fingerprint, "confirmed_issue_keys": sorted(actual_keys), "manual_overrides": overrides, "reason": reason}))
+        controls={"schedule_item_choices": item_choices, "preview_fingerprint": preview_fingerprint, "confirmed_issue_keys": sorted(actual_keys), "manual_overrides": overrides, "reason": reason}))
+    if result.get("schedule_sync") and any(r.get("document_kind") == "cancellation" or r.get("row_role") == "parent" for r in resolved["rows"]):
+        result["schedule_sync"]["native_output_required"] = True
+
     result["warehouse_sync"] = await mapping.sync_report(db, current_user, request, resolved, file_name, output, "GENERATED")
     return result
 

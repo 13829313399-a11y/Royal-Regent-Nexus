@@ -14,6 +14,7 @@ export interface InternalQuoteGuideSection {
 
 // Prepend new entries with the corresponding chapter edit. The guide shows the latest five.
 export const internalQuoteRecentChanges = [
+  { date: '2026-12-07', sectionId: 'departments', text: '华兴彩星自动带出业务表头、工程报客模价和啤机 Tool Plan。' },
   { date: '2026-12-03', sectionId: 'import', text: '顶部「模板下载」支持按部门单独下载或打包下载。喷油模板新增供打印使用的 Panton号。' },
   { date: '2026-12-01', sectionId: 'import', text: '同系列喷油报价可上传一次，再为每款选择对应的款式。' },
   { date: '2026-12-01', sectionId: 'output', text: '华兴 EDU 转客价时，按数量档取对应盐田路线的港币单价。' },
@@ -79,6 +80,8 @@ export const internalQuoteGuideSections: InternalQuoteGuideSection[] = [
       '对照原资料填写物料、规格、用量、币种、单价及工时等本部门内容。没有实际数据的费用先核实，不用随意填写的零代替。',
       '啤机核对料重、材料及 A 码；装配和包装核对人数及工序；喷油核对油漆、人工和操作数量；电子核对每份独立报价是否都应计入。',
       '业务核对包装、装箱数、尺寸单位、倍率、汇率、启用的运输路线和 MOQ 档位。客户专用补录项按当前客户要求填写。',
+      '华兴彩星业务表头带出建单货号、品名和当天日期，可修改后保存。工程部导入工模资料后，报客模价默认取换算好的整套港币模价。可逐套改价或填 0，清空恢复默认。',
+      '华兴彩星啤机部填写注塑或吹气报价，目标数按 22 小时成品件数录入。核对自动生成的 Tool Plan，材料编号无法唯一匹配时选择本单塑胶或毛绒客表编号。转报时 E 列采用工程部最后保存的报客模价，同模多行只计一次。',
       '单个部门可“保存草稿”；底部“整单操作”的“保存”保存当前款全部现有内容。等待保存结果，处理重算或缺项提示。',
     ],
     result: '本次输入已保存，部门完成情况和报价汇总与已保存资料一致。',

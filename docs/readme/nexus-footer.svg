@@ -1,0 +1,41 @@
+<svg id="still" xmlns="http://www.w3.org/2000/svg" width="1280" height="140" viewBox="0 0 1280 140" role="img" aria-labelledby="title desc">
+  <title id="title">ROYAL REGENT NEXUS</title>
+  <desc id="desc">一体化工作空间 · 可追溯业务流程 · 持续演进的企业数字化平台</desc>
+  <style>
+    text{font-family:'Segoe UI',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif;text-anchor:middle}
+    .near{animation:drift 12s linear infinite}
+    .far{animation:drift 10s linear infinite reverse}
+    @keyframes drift{to{transform:translateX(-640px)}}
+    .halo{animation:breathe 5s ease-in-out infinite}
+    @keyframes breathe{50%{opacity:.35}}
+    svg:target *{animation:none!important}svg:target .motion{display:none}
+    @media (prefers-reduced-motion:reduce){*{animation:none!important}.motion{display:none}}
+  </style>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35"><stop stop-color="#06161c"/><stop offset="1" stop-color="#0b2d34"/></linearGradient>
+    <radialGradient id="aura"><stop stop-color="#5ae6c1" stop-opacity=".34"/><stop offset=".5" stop-color="#2fd6af" stop-opacity=".11"/><stop offset="1" stop-color="#2fd6af" stop-opacity="0"/></radialGradient>
+    <clipPath id="panel"><rect x="1" y="1" width="1278" height="138" rx="18"/></clipPath>
+    <linearGradient id="fade"><stop stop-color="white"/><stop offset=".32" stop-color="white" stop-opacity=".06"/><stop offset=".68" stop-color="white" stop-opacity=".06"/><stop offset="1" stop-color="white"/></linearGradient>
+    <mask id="sides" maskUnits="userSpaceOnUse" x="0" y="0" width="1280" height="140"><rect width="1280" height="140" fill="url(#fade)"/></mask>
+    <linearGradient id="wash" x2="0" y2="1"><stop stop-color="#5ae6c1" stop-opacity=".18"/><stop offset="1" stop-color="#5ae6c1" stop-opacity="0"/></linearGradient>
+    <path id="wave" d="M-640 0c53.33 0 106.67 30 160 30s106.67-30 160-30 106.67-30 160-30 106.67 30 160 30c53.33 0 106.67 30 160 30s106.67-30 160-30 106.67-30 160-30 106.67 30 160 30c53.33 0 106.67 30 160 30s106.67-30 160-30 106.67-30 160-30 106.67 30 160 30c53.33 0 106.67 30 160 30s106.67-30 160-30 106.67-30 160-30 106.67 30 160 30v120H-640Z" fill="url(#wash)"/>
+    <g id="lines" stroke-width="1.6"><use href="#wave"/><use href="#wave" y="6" opacity=".4"/><use href="#wave" y="13" opacity=".16"/></g>
+  </defs>
+  <g clip-path="url(#panel)">
+    <rect width="1280" height="140" fill="url(#bg)"/>
+    <g mask="url(#sides)">
+      <g transform="translate(0 73)"><use class="far" href="#lines" stroke="#57afc1" opacity=".72"/></g>
+      <g transform="translate(-170 86)"><use class="near" href="#lines" x="640" stroke="#5ae6c1"/></g>
+    </g>
+    <g transform="translate(640 33)">
+      <ellipse class="halo" rx="92" ry="41" fill="url(#aura)"/>
+      <circle r="14" fill="none" stroke="#68dabc" stroke-opacity=".68"/>
+      <ellipse rx="27" ry="7" transform="rotate(-19)" fill="none" stroke="#7ff5d4"/>
+      <path d="M0-10Q2-2 9 0 2 2 0 10-2 2-9 0-2-2 0-10" fill="#bfffe9"/>
+      <circle cx="24" cy="-10" r="2.5" fill="#9ef5dc"/>
+    </g>
+    <text x="644" y="81" font-size="25" font-weight="600" letter-spacing="8" fill="#f0fffc">ROYAL REGENT NEXUS</text>
+    <text x="640" y="113" font-size="17" letter-spacing="1" fill="#abd5ce">一体化工作空间 · 可追溯业务流程 · 持续演进的企业数字化平台</text>
+  </g>
+  <rect x="1" y="1" width="1278" height="138" rx="18" fill="none" stroke="#316966" stroke-width="2"/>
+</svg>

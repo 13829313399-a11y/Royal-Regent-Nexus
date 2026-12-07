@@ -8,10 +8,31 @@ import {
 } from '@/lib/customerPriceConverters/caixing'
 import type { CustomerPricingSettings } from '@/lib/customerPriceConverters/pricingSettings'
 import type { P4InternalQuoteArtifact, P4SectionCode } from '@/lib/customerPriceConverters/p4Artifact'
-import { parseXlsxWorkbook } from '@/lib/customerPriceConverters/xlsxLite'
+import { prepareP4CustomerConversion } from '@/lib/customerPriceConverters/p4CustomerAdapter'
+import { createXlsxWorkbook, excelDateSerial, parseXlsxWorkbook, type XlsxCellInput } from '@/lib/customerPriceConverters/xlsxLite'
 
 function asArrayBuffer(bytes: Uint8Array) {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+}
+
+function receiveUnifiedQuote(source: P4InternalQuoteArtifact) {
+  const rows: XlsxCellInput[][] = [[], ['结构版本', source.structuredDataSchemaVersion],
+    ['记录类型', '分段代码', '分段名称', '状态', 'revision', '计算状态', '依赖状态', '计算hash', '分片序号', '分片总数', 'JSON分片', '是否参与'],
+    ['reference_snapshot', 'quote', '参考快照', '', 1, '', '', '', 1, 1, JSON.stringify(source.referenceSnapshot), '否']]
+  for (const section of Object.values(source.sections)) {
+    for (const key of ['payload', 'calculation'] as const) rows.push([key, section.code, section.name, section.status,
+      section.revision, section.calculationStatus, section.dependencyStatus, section.calculationHash, 1, 1, JSON.stringify(section[key]), '是'])
+  }
+  const bytes = createXlsxWorkbook([
+    { name: '报价明细', rows: [[source.productName]] },
+    { name: '审批与版本', rows: [[], ['模板版本', source.templateVersion, '公式版本', source.formulaVersion],
+      ['参考快照', source.referenceSnapshotId], ['导出阶段', 'P4 最终业务放行'], ['边界说明', '最终业务放行完成，可交接客价转换台']] },
+    { name: '结构化数据', rows },
+  ])
+  const conversion = prepareP4CustomerConversion(asArrayBuffer(bytes), 'released.xlsx', 'caixing',
+    { customer: source.customer, quoteNo: source.quoteNo, factoryAndWorkshop: 'huaxing' })
+  if (conversion.customerId !== 'caixing') throw new Error('Unexpected customer')
+  return conversion.result
 }
 
 function caixingPricing(): CustomerPricingSettings {
@@ -112,6 +133,87 @@ function artifact(productType: 'plastic' | 'plush' = 'plastic'): P4InternalQuote
 }
 
 describe('Caixing P4 customer adapter', () => {
+  it('respects explicit manual references when different molds share a name', () => {
+    const source = artifact()
+    const rows = source.sections.molding.payload.caixing_tool_plan_rows as Record<string, unknown>[]
+    Object.assign(rows[0]!, { ref_no: 'A', tool_no: '', description: '车轮' })
+    rows.push({ ...rows[0], ref_no: 'B' })
+    source.sections.engineering.payload.molds = ['B', 'A'].map((ref, i) => ({
+      mold_id: ref, item: '车轮', caixing_tool_plan_ref: ref, caixing_mold_price_mode: 'manual', caixing_customer_mold_cost_hkd: 200 - 100 * i,
+    }))
+    const readPrices = () => receiveUnifiedQuote(source).sheets[0].quoteData.injectionRows.map(row => row.customerMoldCostHkd)
+    expect(readPrices()).toEqual([100, 200])
+    // Older hand-filled plans may carry a shared mold number and unique part names.
+    const molds = source.sections.engineering.payload.molds as Record<string, unknown>[]
+    Object.assign(molds[0]!, { caixing_tool_plan_ref: '', mold_no: 'X', item: '后轮' })
+    Object.assign(molds[1]!, { caixing_tool_plan_ref: '', mold_no: 'X', item: '前轮' })
+    Object.assign(rows[0]!, { tool_no: 'X', description: '前轮' })
+    Object.assign(rows[1]!, { tool_no: 'X', description: '后轮' })
+    expect(readPrices()).toEqual([100, 200])
+  })
+
+  it.each(['plastic', 'plush'] as const)('writes the saved engineering amount once in %s Tool Plan E, including waived tooling', (profile) => {
+    const source = artifact(profile)
+    const toolRows = source.sections.molding.payload.caixing_tool_plan_rows as Record<string, unknown>[]
+    toolRows.push({ ...toolRows[0], ref_no: '2' }, { ...toolRows[0], ref_no: '3', tool_no: 'T-02' })
+    source.sections.engineering.payload.molds = [
+      { mold_no: 'T-02', caixing_mold_price_mode: 'manual', caixing_customer_mold_cost_hkd: '0.0000', caixing_mold_cost_hkd: 999 },
+      { mold_no: 'T-01', caixing_mold_price_mode: 'manual', caixing_customer_mold_cost_hkd: '987.6543', cost_rmb: 84 },
+    ]
+    const template = readFileSync(`public/templates/caixing-${profile}-customer-quote-template.bin`)
+    const result = receiveUnifiedQuote(source)
+    const book = parseXlsxWorkbook(asArrayBuffer(createCaixingCustomerQuoteWorkbook(result, template)))
+    const tool = book.sheets.find(sheet => sheet.name === 'Tool Plan')!
+    expect(tool.rows.slice(13, 16).map(row => row[4])).toEqual([987.6543, '', 0])
+    const fallback = parseXlsxWorkbook(asArrayBuffer(createCaixingCustomerQuoteWorkbook(result)))
+    expect(fallback.sheets.find(sheet => sheet.name === 'Tool Plan')!.rows.slice(5, 8).map(row => row[4])).toEqual([987.6543, '', 0])
+  })
+
+  it.each([['plastic', 4], ['plush', 8]] as const)('derives %s Tool Plan from the released molding quotation', (profile, peCode) => {
+    const source = artifact(profile)
+    const itemNo = '000721'
+    const savedHeader = { product_type: profile, item_number: itemNo, item_name: 'Teddy with Cap', quote_date: '2026-12-01' }
+    source.sections.sales.payload.customer_quote_fields = { caixing: savedHeader }
+    const molding = source.sections.molding
+    const injection = { line_id: 'line-a', engineering_mold_id: 'm1', item: '外壳', mold_no: 'T01', material: 'PE', grade: 'A',
+      color: '白', cavity: '1出4', sets: 2, net_weight_g: 4.5, target_output: 4800, machine_code: '4A-6A' }
+    const blow = { item: '瓶身', material: 'ABS', grade: '750SW', daily_capacity: '6600', output_count: '1出3', estimated_weight_g: 8, labor_hkd: 0.2, burr_hkd: 0.1 }
+    molding.payload = { injection_lines: [injection], blow_lines: [blow], caixing_tool_plan_rows: [] }
+    source.sections.engineering.payload.molds = [{ mold_id: 'm1', item: '外壳', caixing_tool_plan_ref: 'old-ref',
+      caixing_customer_mold_cost_hkd: 2500, caixing_mold_cost_hkd: 1800 },
+      { mold_no: 'B02', item: '瓶身', caixing_mold_price_mode: 'auto', caixing_customer_mold_cost_hkd: '1234.5678' }]
+    molding.calculation.line_breakdown = [
+      { ...injection, kind: 'injection', material_price_hkd_lb: 8, machine_shift_price_hkd: 940 },
+      { ...blow, kind: 'blow', material_price_hkd_lb: 8.5, labor_hkd: 0.2, burr_hkd: 0.1 },
+    ]
+    const secondBlow = { ...blow, item: '盖', daily_capacity: '7200', quantity: 2, labor_hkd: 0.4, burr_hkd: 0.07 }
+    molding.payload.blow_lines = [blow, secondBlow]
+    ;(molding.calculation.line_breakdown as Record<string, unknown>[]).push({ ...secondBlow, kind: 'blow', material_price_hkd_lb: 8.5 })
+    const result = receiveUnifiedQuote(source)
+    const template = readFileSync(`public/templates/caixing-${profile}-customer-quote-template.bin`)
+    const workbook = parseXlsxWorkbook(asArrayBuffer(createCaixingCustomerQuoteWorkbook(result, template)), { includeFormulas: true })
+    const tool = workbook.sheets.find(sheet => sheet.name === 'Tool Plan')!
+    const summary = workbook.sheets.find(sheet => sheet.name === 'Summary')!
+    expect(summary.rows[2]?.[1]).toBe(itemNo)
+    expect(summary.rows[4]?.[1]).toBe(savedHeader.item_name)
+    expect(summary.rows[4]?.[6]).toBe(excelDateSerial(new Date(2026, 11, 1)))
+    expect(tool.rows[13]?.slice(0, 13)).toEqual([1, 'IN', 'T01', '', 2500, '外壳', itemNo, 4, 2, 4.5, peCode, 'PE', '白'])
+    expect(tool.rows[13]?.slice(14, 16)).toEqual(['4A-6A', 33])
+    expect(tool.rows[14]?.slice(5, 12)).toEqual(['瓶身', itemNo, 3, 3, 8, 1, 'ABS'])
+    expect(tool.rows[14]?.[4]).toBe(1234.5678)
+    expect(tool.rows[14]?.[0]).toBe(2)
+    expect(tool.rows[14]?.[1]).toBe('BL')
+    expect(tool.rows[14]?.slice(14, 16)).toEqual(['BL', 36])
+    expect(tool.rows[14]?.[16]).toBeCloseTo(0.3)
+    expect(tool.rows[15]?.[16]).toBeCloseTo(0.94)
+    expect(tool.cellFormulas?.N16).toContain('*2')
+    expect(summary.rows[19]?.[4]).toBeCloseTo(1.24)
+    expect(summary.rows.some(row => row[6] === '4A-6A' && Number(row[7]) > 0)).toBe(true)
+    injection.material = 'PVC'
+    ;(molding.calculation.line_breakdown as Record<string, unknown>[])[0]!.material = 'PVC'
+    expect(() => convertCaixingP4InternalQuote(source, 'released.xlsx')).toThrow('选择')
+  })
+
   it.each([
     ['plastic', 'public/templates/caixing-plastic-customer-quote-template.bin'],
     ['plush', 'public/templates/caixing-plush-customer-quote-template.bin'],

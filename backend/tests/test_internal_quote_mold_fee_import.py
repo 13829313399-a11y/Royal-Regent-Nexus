@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from openpyxl import Workbook
 import pytest
 
-from test_internal_quote_api import login, make_client
+from test_internal_quote_api import create_payload, login, make_client
 from test_internal_quote_alternatives import create
 from test_internal_quote_calculator import SNAPSHOT
 from test_internal_quote_incomplete_drafts import detail
@@ -157,6 +157,62 @@ def mold_workbook(prices):
     workbook.save(output)
     workbook.close()
     return output.getvalue()
+
+
+def test_caixing_reimport_repeated_numbers_keep_the_correct_manual_prices():
+    from app.services.internal_quote_caixing_plan import retain_caixing_import_prices
+    old = [{"mold_no": "T1", "item": name, "mold_id": name, "caixing_mold_price_mode": "manual",
+            "caixing_customer_mold_cost_hkd": price} for name, price in [("cap", 16), ("lid", 0)]]
+    new = [{"mold_no": "T1", "item": name} for name in ("lid", "cap")]
+    retain_caixing_import_prices(new, old)
+    assert [(row["mold_id"], row["caixing_customer_mold_cost_hkd"]) for row in new] == [("lid", 0), ("cap", 16)]
+    with pytest.raises(ValueError, match="无法唯一匹配"):
+        retain_caixing_import_prices([{"mold_no": "T1", "item": "cap"}] * 2, old)
+
+
+def test_caixing_import_and_save_customer_mold_prices(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "mold-price-owner", "admin", "*", "*")
+        request = dict(create_payload(suffix="CX-TOOLING"), customer="彩星")
+        created = client.post("/api/internal-quotes", json=request)
+        assert created.status_code == 201, created.text
+        quote_id = created.json()["id"]
+        base = f"/api/internal-quotes/{quote_id}"
+
+        def current():
+            return detail(client, quote_id)[1]["engineering"]
+
+        def import_prices(prices):
+            revision = current()["revision"]
+            preview = client.post(base + "/imports/mold/preview",
+                files={"file": ("模价.xlsx", mold_workbook(prices), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")})
+            assert preview.status_code == 201, preview.text
+            confirmed = client.post(base + f"/imports/{preview.json()['batch_id']}/confirm", json={"revision": revision})
+            assert confirmed.status_code == 200, confirmed.text
+            return current()
+
+        def save(payload):
+            return client.put(base + "/sections/engineering", json={"revision": current()["revision"], "payload": payload})
+
+        section = import_prices([84, 168, 84])
+        molds = section["payload"]["molds"]
+        engineering_amounts = [row["amount_hkd"] for row in section["calculation"]["line_breakdown"] if row["kind"] == "mold_quote"]
+        assert [row["caixing_customer_mold_cost_hkd"] for row in molds] == engineering_amounts
+        assert all(row["caixing_mold_price_mode"] == "auto" for row in molds)
+        molds[0].update(caixing_mold_price_mode="manual", caixing_customer_mold_cost_hkd=123.4567)
+        molds[1].update(caixing_mold_price_mode="manual", caixing_customer_mold_cost_hkd=0)
+        assert save(section["payload"]).status_code == 200
+        section = import_prices([168, 336, 168])
+        molds = section["payload"]["molds"]
+        assert [row["caixing_mold_price_mode"] for row in molds] == ["manual", "manual", "auto"]
+        assert [row["caixing_customer_mold_cost_hkd"] for row in molds[:2]] == ["123.4567", "0.0000"]
+        assert Decimal(molds[2]["caixing_customer_mold_cost_hkd"]) == 2 * Decimal(engineering_amounts[2])
+        molds[0]["caixing_customer_mold_cost_hkd"] = -1
+        assert save(section["payload"]).status_code == 400
+        assert current()["payload"]["molds"][0]["caixing_customer_mold_cost_hkd"] == "123.4567"
+        molds[0].update(caixing_mold_price_mode="auto", caixing_customer_mold_cost_hkd=0)
+        assert save(section["payload"]).status_code == 200
+        assert current()["payload"]["molds"][0]["caixing_customer_mold_cost_hkd"] == molds[2]["caixing_customer_mold_cost_hkd"]
 
 
 def test_api_mold_fee_import_edit_reimport_and_source_delete_lifecycle(monkeypatch):

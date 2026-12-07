@@ -172,7 +172,7 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
             payloads["sales"] = canonical_json({"pricing_mode": "component", "pricing_components": [{key: part[key] for key in ("id", "name") if key in part} for part in source_sales.get("pricing_components", []) if isinstance(part, dict)]})
     if "molding" in participating and "molding" not in selected:
         payloads["molding"] = canonical_json({"engineering_prefill_paused": True})
-    _create_sections(db, target, user, participating, payloads)
+    _create_sections(db, target, user, participating, payloads, same_product=source)
     by_code = {row.department: row for row in db.scalars(select(InternalQuoteSection).where(InternalQuoteSection.quote_id == target.id))}
     for code in SECTION_CODE_ORDER:
         section = by_code[code]

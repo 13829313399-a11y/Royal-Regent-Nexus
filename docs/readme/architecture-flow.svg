@@ -1,0 +1,98 @@
+<svg id="still" xmlns="http://www.w3.org/2000/svg" width="1280" height="410" viewBox="0 0 1280 410" role="img" aria-labelledby="title desc">
+  <title id="title">从主站和现场连接器到业务数据</title>
+  <desc id="desc">集团与六厂用户通过 Vue 3 主站访问 FastAPI。服务端校验会话、任职及厂区权限。3D 与 UV 连接器按各自协议接入 API。业务服务使用数据库和受管文件，独立文档 worker 从数据库领取任务并处理文件。</desc>
+  <style>
+    text{font:19px 'Segoe UI',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif;fill:#c1dbdc}
+    .head{font-size:25px;font-weight:650;fill:#f1fffc}
+    .index{font:600 16px 'SFMono-Regular',Consolas,'Liberation Mono',monospace;letter-spacing:1px;fill:#62e4bf}
+    .label{font-size:18px;font-weight:600;letter-spacing:2px;fill:#bde7df}
+    .box{fill:#0c252d;stroke:#366064;stroke-width:1.4}
+    .icon{fill:none;stroke:#8cf4d7;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+    .core{animation:glow 5s ease-in-out infinite}
+    @keyframes glow{50%{opacity:.34}}
+    svg:target *{animation:none!important}svg:target .motion{display:none}
+    @media (prefers-reduced-motion:reduce){*{animation:none!important}.motion{display:none}}
+  </style>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35"><stop stop-color="#06161c"/><stop offset="1" stop-color="#0b2d34"/></linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#9ef5dc" stroke-opacity=".083"/><circle r="1.3" fill="#9ef5dc" opacity=".22"/></pattern>
+    <radialGradient id="aura"><stop stop-color="#5ae6c1" stop-opacity=".34"/><stop offset=".5" stop-color="#2fd6af" stop-opacity=".11"/><stop offset="1" stop-color="#2fd6af" stop-opacity="0"/></radialGradient>
+    <linearGradient id="gate" x2=".15" y2="1"><stop stop-color="#134640"/><stop offset="1" stop-color="#0b242d"/></linearGradient>
+    <marker id="mint" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="12" refX="13" refY="6" orient="auto"><path d="M2 1l8 5-8 5" fill="none" stroke="#5ae6c1" stroke-width="2"/></marker>
+    <marker id="gold" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="12" refX="13" refY="6" orient="auto"><path d="M2 1l8 5-8 5" fill="none" stroke="#ffcb80" stroke-width="2"/></marker>
+    <marker id="blue" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="12" refX="13" refY="6" orient="auto"><path d="M2 1l8 5-8 5" fill="none" stroke="#83caff" stroke-width="2"/></marker>
+    <g id="pulse"><circle r="9" opacity=".14"/><circle r="4.1"/><circle r="1.9" fill="white"/></g>
+  </defs>
+  <rect x="1" y="1" width="1278" height="408" rx="20" fill="url(#bg)" stroke="#316966" stroke-width="2"/>
+  <rect x="2" y="2" width="1276" height="406" rx="19" fill="url(#grid)" opacity=".66"/>
+  <ellipse class="core" cx="458" cy="218" rx="207" ry="189" fill="url(#aura)"/>
+  <g transform="translate(0 48)">
+    <text x="41" class="index">01</text><text x="75" class="label">用户与现场</text><path d="M195-6H275" stroke="#3e6667"/>
+    <text x="348" class="index">02</text><text x="382" class="label">接入与授权</text><path d="M502-6H568" stroke="#3e6667"/>
+    <text x="638" class="index">03</text><text x="672" class="label">业务与任务</text><path d="M792-6H922" stroke="#3e6667"/>
+    <text x="1000" class="index">04</text><text x="1034" class="label">数据与文件</text><path d="M1154-6H1239" stroke="#3e6667"/>
+  </g>
+  <!-- Arrowheads preserve direction when motion is disabled. Edge clients contact the API directly. -->
+  <g fill="none" stroke-width="1.9">
+    <path id="users" d="M158 124V156" stroke="#5ae6c1" stroke-opacity=".7" marker-end="url(#mint)"/>
+    <path id="web" d="M275 196H348" stroke="#5ae6c1" stroke-opacity=".7" marker-end="url(#mint)"/>
+    <path id="edge" d="M275 315H348" stroke="#ffcb80" stroke-opacity=".7" marker-end="url(#gold)"/>
+    <path id="business" d="M568 155H638" stroke="#5ae6c1" stroke-opacity=".7" marker-end="url(#mint)"/>
+    <path id="jobs" d="M568 314H638" stroke="#83caff" stroke-opacity=".7" marker-end="url(#blue)"/>
+    <path id="records" d="M922 143H1000" stroke="#5ae6c1" stroke-opacity=".7" marker-end="url(#mint)"/>
+    <path id="originals" d="M922 184H949Q961 184 961 196V275Q961 287 973 287H1000" stroke="#5ae6c1" stroke-opacity=".7" marker-end="url(#mint)"/>
+    <path id="outputs" d="M922 339H1000" stroke="#83caff" stroke-opacity=".7" marker-end="url(#blue)"/>
+  </g>
+  <g class="motion">
+    <g fill="#5ae6c1"><animateMotion dur="4s" begin="-0s" repeatCount="indefinite"><mpath href="#users"/></animateMotion><use href="#pulse"/></g>
+    <g fill="#5ae6c1"><animateMotion dur="4s" begin="-1.8s" repeatCount="indefinite"><mpath href="#web"/></animateMotion><use href="#pulse"/></g>
+    <g fill="#ffcb80"><animateMotion dur="5s" begin="-3.4s" repeatCount="indefinite"><mpath href="#edge"/></animateMotion><use href="#pulse"/></g>
+    <g fill="#5ae6c1"><animateMotion dur="4s" begin="-2.4s" repeatCount="indefinite"><mpath href="#business"/></animateMotion><use href="#pulse"/></g>
+    <g fill="#83caff"><animateMotion dur="5s" begin="-1.4s" repeatCount="indefinite"><mpath href="#jobs"/></animateMotion><use href="#pulse"/></g>
+    <g fill="#5ae6c1"><animateMotion dur="4s" begin="-1.5s" repeatCount="indefinite"><mpath href="#records"/></animateMotion><use href="#pulse"/></g>
+    <g fill="#5ae6c1"><animateMotion dur="6s" begin="-3s" repeatCount="indefinite"><mpath href="#originals"/></animateMotion><use href="#pulse"/></g>
+    <g fill="#83caff"><animateMotion dur="5s" begin="-0.5s" repeatCount="indefinite"><mpath href="#outputs"/></animateMotion><use href="#pulse"/></g>
+  </g>
+  <g text-anchor="middle">
+    <rect class="box" x="41" y="76" width="234" height="48" rx="24"/>
+    <g class="icon" transform="translate(74 100)"><circle cy="-4" r="5"/><path d="M-9 10q1-9 9-9t9 9m0-18q7 4 0 8m3 3q5 1 5 7"/></g>
+    <text x="176" y="108" style="font-size:21px;fill:#effffb">集团与六厂用户</text>
+    <rect class="box" x="41" y="157" width="234" height="87" rx="12"/>
+    <path d="M73 178h8l10 17 10-17h8l-18 31Z" fill="#54d9ae"/><path d="M81 178h6l4 7 4-7h6l-10 17Z" fill="#9acce8"/>
+    <text x="180" y="199" class="head">Vue 3 主站</text>
+    <text x="158" y="227">Vite · TypeScript</text>
+    <rect class="box" x="41" y="263" width="234" height="105" rx="12"/>
+    <g class="icon" transform="translate(73 296)" style="stroke:#ffcb80"><path d="m0-13 12 6v14L0 13-12 7V-7Zm-12 6 12 7 12-7M0 0v13"/></g>
+    <text x="178" y="304" class="head">3D / UV</text>
+    <text x="158" y="342">现场连接器直连 API</text>
+    <rect class="core" x="344" y="72" width="228" height="300" rx="19" fill="none" stroke="#55eac1" stroke-opacity=".24" stroke-width="4"/>
+    <rect x="348" y="76" width="220" height="292" rx="15" fill="url(#gate)" stroke="#5ae6c1" stroke-width="1.6"/>
+    <g transform="translate(458 131)">
+      <circle r="35" fill="#0a302e" stroke="#3b927d"/>
+      <path class="icon" d="M0-20 17-14V-2Q17 12 0 21-17 12-17-2V-14ZM-8 0l6 6L9-6" style="stroke-width:2.8"/>
+    </g>
+    <text x="458" y="201" class="head" style="font-size:32px">FastAPI</text>
+    <text x="458" y="231" style="fill:#a8ffe1">AuthSession · IAM</text>
+    <text x="458" y="261">会话、任职与厂区授权</text>
+    <path d="M372 282H544" stroke="#36625e"/>
+    <text x="458" y="313" style="fill:#ffdb9e">现场接入</text>
+    <text x="458" y="340">按各模块协议校验</text>
+    <rect class="box" x="638" y="76" width="284" height="145" rx="12"/>
+    <g class="icon" transform="translate(780 109)"><path d="M0-13 17-5 0 3-17-5ZM-17 2 0 10 17 2M-17 9 0 17 17 9"/></g>
+    <text x="780" y="161" class="head">业务域服务</text>
+    <text x="780" y="195">订单、物料、生产、质量等</text>
+    <rect class="box" x="638" y="245" width="284" height="123" rx="12"/>
+    <g class="icon" transform="translate(670 277)" style="stroke:#83caff"><path d="M-10-13H4l7 7v7M4-13v8h7M-10-13v26H0M-5-1h7m-7 6h4"/><circle cx="8" cy="9" r="7"/><path d="M8 5v4l3 2"/></g>
+    <text x="801" y="286" class="head">独立文档任务</text>
+    <text x="780" y="320" style="font:18px 'SFMono-Regular',Consolas,'Liberation Mono',monospace;fill:#a7d7ff">document-tools-worker</text>
+    <text x="780" y="347">领取任务并处理文件</text>
+    <rect class="box" x="1000" y="76" width="239" height="145" rx="12"/>
+    <g class="icon" transform="translate(1119 109)"><ellipse cy="-9" rx="15" ry="6"/><path d="M-15-9V10c0 8 30 8 30 0V-9M-15 0c0 8 30 8 30 0"/></g>
+    <text x="1119" y="161" class="head">PostgreSQL</text>
+    <text x="1119" y="195">本地可按模块用 SQLite</text>
+    <rect class="box" x="1000" y="245" width="239" height="123" rx="12"/>
+    <g class="icon" transform="translate(1119 274)"><path d="M-16 11v-22h12l4 5h16v17ZM-15-2h30"/></g>
+    <text x="1119" y="318" class="head">受管文件</text>
+    <text x="1119" y="347">业务原件与处理结果</text>
+  </g>
+</svg>

@@ -22,7 +22,7 @@ function asArrayBuffer(bytes: Uint8Array) {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
 }
 
-function createMinimalCaixingWorkbook() {
+function createMinimalCaixingWorkbook(customerToolingCost: number | string = 5300) {
   const rows: XlsxCellInput[][] = Array.from({ length: 90 }, () => [])
 
   rows[9][0] = '68963发声亮灯剑报价（按图报价）'
@@ -50,7 +50,7 @@ function createMinimalCaixingWorkbook() {
   rows[12][11] = 1.94
   rows[12][13] = 24
   rows[12][14] = 5000
-  rows[12][15] = 5300
+  rows[12][15] = customerToolingCost
   rows[13][2] = '剑柄下盖'
   rows[13][8] = 2
   rows[14][9] = '合计：'
@@ -233,6 +233,12 @@ function readSheetPictureCount(zip: Record<string, Uint8Array>, sheetName: strin
 }
 
 describe('Caixing customer price converter', () => {
+  it.each([[0, 0], ['', 5000]] as const)('distinguishes waived tooling from an empty customer price (%s)', (price, expected) => {
+    const result = convertCaixingInternalQuote(createMinimalCaixingWorkbook(price), '68963.xlsx', 'plastic')
+    const book = parseXlsxWorkbook(asArrayBuffer(createCaixingCustomerQuoteWorkbook(result, readFileAsArrayBuffer(plasticTemplatePath))))
+    expect(book.sheets.find(sheet => sheet.name === 'Tool Plan')!.rows[13]?.[4]).toBe(expected)
+  })
+
   it('converts plastic and exports the plastic quote workbook structure', () => {
     const result = convertCaixingInternalQuote(
       createMinimalCaixingWorkbook(),

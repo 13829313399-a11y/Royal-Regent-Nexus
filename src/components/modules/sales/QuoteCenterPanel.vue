@@ -856,6 +856,7 @@ async function prepareP4Artifact(handoff: CustomerPriceInternalQuoteArtifact, bl
     customerId,
     {
       ...(customerId === 'edu' ? { quoteDate: handoff.created_at.slice(0,10) } : {}),
+      ...(customerId === 'caixing' ? { factoryAndWorkshop: handoff.factory_id } : {}),
       quoteNo: handoff.quote_no,
       versionLabel: handoff.version_label,
       customer: handoff.customer,

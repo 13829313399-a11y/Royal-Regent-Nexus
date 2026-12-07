@@ -1,0 +1,327 @@
+.indonesia-shipping-workspace {
+  height: 100dvh;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #09262e;
+  color: #e7f4f1;
+}
+.shipping-header {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 58px;
+  flex: none;
+  padding: 6px clamp(12px, 2vw, 32px);
+  border-bottom: 1px solid #548d83;
+  box-shadow: 0 2px 14px #031b2370;
+  color: #e6f7f3;
+  background:
+    repeating-linear-gradient(90deg, transparent 0 39px, #c4ffed08 39px 40px),
+    repeating-linear-gradient(0deg, transparent 0 23px, #c4ffed06 23px 24px),
+    linear-gradient(105deg, #05161cf7, #09262ef7 60%, #0d383ff7);
+  backdrop-filter: blur(14px);
+}
+.shipping-heading,
+.subtitle,
+.helm-btn,
+.shipping-factory,
+.link-lamp {
+  display: flex;
+  align-items: center;
+}
+.shipping-heading {
+  flex: 1;
+  min-width: 0;
+  gap: 10px;
+}
+.identity {
+  min-width: 0;
+}
+.shipping-heading h1 {
+  font-size: 18px;
+  letter-spacing: 0.03em;
+  font-weight: 670;
+  line-height: 1.25;
+}
+.subtitle {
+  gap: 7px;
+  font-size: 10px;
+  color: #bad5ce;
+  line-height: 15px;
+  margin-top: 2px;
+  min-width: 0;
+}
+.subtitle b {
+  border: 1px solid #4a7069;
+  background: linear-gradient(#254b4c, #1b393d);
+  padding: 0 5px;
+  font-weight: 500;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.operator {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: clamp(16ch, 24vw, 36ch);
+}
+.link-lamp {
+  white-space: nowrap;
+  gap: 4px;
+}
+.link-lamp:before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  background: #d6ae70;
+  border-radius: 50%;
+}
+.link-lamp.online:before {
+  background: #6be2b9;
+  box-shadow: 0 0 5px #68d7af;
+}
+.helm-btn,
+.shipping-factory {
+  position: relative;
+  border: 1px solid #486867;
+  border-radius: 7px;
+  background: #dffff007;
+  color: #e6f3ef;
+  min-height: 32px;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.helm-btn {
+  padding: 0 10px;
+  cursor: pointer;
+}
+.helm-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.helm-btn:hover:not(:disabled),
+.shipping-factory:focus-within {
+  border-color: #8ad7c5;
+  background: #23494b;
+}
+.helm-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+.helm-btn:focus-visible,
+.shipping-factory select:focus-visible {
+  outline: 2px solid #a1eece;
+  outline-offset: 2px;
+}
+.helm-back {
+  border-radius: 18px;
+}
+.shipping-menu-toggle {
+  display: none;
+}
+.shipping-factory {
+  gap: 0;
+  padding-left: 9px;
+  font-size: 11px;
+  color: #b5d2cb;
+}
+.shipping-factory select {
+  appearance: none;
+  cursor: pointer;
+  background: transparent;
+  color: #eefaf6;
+  padding: 5px 22px 5px 8px;
+  font-size: 13px;
+  min-width: 0;
+}
+.shipping-factory option {
+  color: #112d30;
+  background: #fff;
+}
+.shipping-factory svg {
+  position: absolute;
+  right: 6px;
+  pointer-events: none;
+}
+.alert-count {
+  border-radius: 12px;
+  background: #f6bd71;
+  color: #382204;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.has-alerts {
+  border-color: #ba8054;
+  animation: signal-pulse 2.5s ease-out infinite;
+}
+.reconnect svg {
+  transition: transform 0.36s;
+}
+.reconnect:active svg {
+  transform: rotate(115deg);
+}
+.spinning {
+  animation: turn 1s linear infinite;
+}
+.frame-port {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.shipping-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #f2f7f8;
+  opacity: 0;
+  transform: translateY(5px);
+}
+.shipping-frame.revealed {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 0.32s,
+    transform 0.32s cubic-bezier(0.21, 0.85, 0.24, 1.05);
+}
+.curtain {
+  position: absolute;
+  inset: 0;
+}
+.curtain-leave-active {
+  transition: opacity 0.32s;
+  pointer-events: none;
+}
+.curtain-leave-to {
+  opacity: 0;
+}
+.shipping-leave-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: #041a21a6;
+  backdrop-filter: blur(5px);
+}
+.shipping-leave-dialog {
+  position: fixed;
+  z-index: 1101;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(440px, calc(100vw - 28px));
+  padding: 24px;
+  border-radius: 14px;
+  border: 1px solid #cbe2da;
+  background: #f7fffbf5;
+  color: #17312f;
+  box-shadow: 0 24px 80px #041c2573;
+  backdrop-filter: blur(22px);
+}
+.warning-mark {
+  display: inline-grid;
+  place-items: center;
+  background: #f9e9cf;
+  color: #8e5613;
+  padding: 8px;
+  border-radius: 9px;
+  margin-bottom: 12px;
+}
+.shipping-leave-dialog h2 {
+  font-size: 20px;
+  font-weight: 650;
+}
+.shipping-leave-dialog p {
+  font-size: 14px;
+  line-height: 1.7;
+  color: #45615a;
+  margin: 9px 0 19px;
+}
+.shipping-leave-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+@keyframes signal-pulse {
+  50% {
+    box-shadow: 0 0 0 3px #f9ae571f;
+  }
+}
+@keyframes turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (max-width: 767px) {
+  .operator {
+    max-width: min(19ch, 42vw);
+  }
+  .shipping-header {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .shipping-heading {
+    order: -1;
+    flex-basis: 100%;
+  }
+  .shipping-menu-toggle {
+    display: flex;
+  }
+  .helm-btn {
+    min-height: 36px;
+  }
+  .shipping-factory {
+    min-height: 36px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .has-alerts,
+  .spinning {
+    animation: none;
+  }
+  .shipping-frame,
+  .reconnect svg,
+  .curtain-leave-active {
+    transition: none;
+    transform: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .shipping-header {
+    background: #09262e;
+    backdrop-filter: none;
+  }
+  .shipping-leave-dialog {
+    background: #f7fffb;
+    backdrop-filter: none;
+  }
+  .shipping-leave-overlay {
+    background: #132f36;
+    backdrop-filter: none;
+  }
+}
+@media print {
+  .shipping-header,
+  .curtain {
+    display: none;
+  }
+  .indonesia-shipping-workspace,
+  .frame-port {
+    height: auto;
+    background: white;
+    color: black;
+  }
+  .shipping-frame {
+    transform: none;
+    box-shadow: none;
+  }
+}
