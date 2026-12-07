@@ -457,34 +457,36 @@ def get_schedule_evidence(factory_id: str, db: Session = Depends(get_db), user: 
                           *, batch_id: str = ""):
     from app.services.carton_schedule_read import schedule_read
     factory_id = _ensure_permission(db, user, "carton_procurement:read", factory_id)
-    with schedule_read(db, factory_id):
+    with schedule_read(db, factory_id) as read:
         page_size = 500
         page = schedule_orders_projection(db, factory_id, offset=0, limit=page_size)
         orders = page["items"]
         for offset in range(page_size, page["total"], page_size):
-            orders.extend(schedule_orders_projection(db, factory_id, offset=offset, limit=page_size)["items"])
-        result = {"orders": orders, "marks": schedule_order_state(db, factory_id, decisions=True)}
+            orders.extend(schedule_orders_projection(db, factory_id, offset=offset, limit=page_size, total=page["total"])["items"])
+        result = {"orders": orders, "marks": read.order_state}
         if batch_id:
             result["batch"] = get_import_batch(db, factory_id, batch_id)
         return result
 
 
-def schedule_orders_projection(db, factory_id, *, offset, limit):
+def schedule_orders_projection(db, factory_id, *, offset, limit, total=None):
     from sqlalchemy import select, func
     from app.models.carton_procurement import CartonOrder
     query = select(CartonOrder).where(CartonOrder.factory_id == factory_id, CartonOrder.order_kind == "REGULAR", CartonOrder.deleted_at.is_(None))
-    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    if total is None:
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
     orders = list(db.scalars(query.order_by(CartonOrder.id).offset(offset).limit(limit)))
     fields = ("id", "factory_id", "order_no", "customer_code", "customer_name", "contract_no", "item_no",
               "customer_po", "status", "product_order_quantity", "product_name", "customer_due_date")
     identifiers = {order.id for order in orders}
     splits = {}
-    for plan in order_splits.plans(db, factory_id):
+    from app.services.carton_schedule_read import current_read
+    read = current_read(db, factory_id)
+    for plan in read.order_plans:
         if plan["order_id"] in identifiers:
             splits.setdefault(plan["order_id"], []).append(plan)
     from app.services.carton_order_split_trace import schedule_split_sources
-    from app.services.carton_schedule_read import current_read
-    quantity_matches = current_read(db, factory_id).quantity_matches
+    quantity_matches = read.quantity_matches
     split_sources = schedule_split_sources(db, orders)
     return {"items": [{**{key: getattr(order, key) for key in fields},
                        "split_records": splits.get(order.id, []),

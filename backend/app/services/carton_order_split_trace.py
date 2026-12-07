@@ -1,6 +1,5 @@
 """Read split provenance from exact, customer-bound schedule creation evidence."""
 import json
-from hashlib import sha256
 from weakref import ref
 
 from sqlalchemy import JSON, and_, case, cast, func, select, tuple_, type_coerce
@@ -54,8 +53,7 @@ def _split_summaries(db, factory, batch_ids):
         if isinstance(rows, list) and any(isinstance(row, dict) and str(row.get("split_source") or "").strip() for row in rows):
             result[identifier] = summary
         elif cacheable:
-            _NO_SPLITS.put((engine_key, factory, identifier), (status, source_hash, filenode, xmin, ctid),
-                           sha256(data.encode("utf-8")).digest(), ())
+            _NO_SPLITS.put((engine_key, factory, identifier), (status, source_hash, filenode, xmin, ctid), (), 256)
     return result
 
 
