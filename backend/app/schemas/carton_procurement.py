@@ -1467,6 +1467,39 @@ class CartonScheduleChangeReviewRequest(BaseModel):
     source_row: int = Field(ge=1)
 
 
+class CartonInspectionAction(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    order_no: str = Field(min_length=1, max_length=64)
+    expected_revision: int = Field(ge=1)
+    expected_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    planned_arrival: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    mark_rush: bool = False
+
+    @field_validator("planned_arrival")
+    @classmethod
+    def valid_arrival(cls, value):
+        return _validate_iso_date(value) if value is not None else None
+
+
+class CartonScheduleReviewActionRequest(CartonScheduleChangeReviewRequest):
+    inspection_action: CartonInspectionAction | None = None
+
+
+class CartonScheduleBulkReviewRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    batch_id: str = Field(min_length=1, max_length=96)
+    source_sheet: str = Field(min_length=1, max_length=128)
+    source_row: int = Field(ge=1)
+    expected_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    inspection_action: CartonInspectionAction | None = None
+
+
+class CartonScheduleBulkReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    factory_id: str = Field(min_length=1, max_length=64)
+    rows: list[CartonScheduleBulkReviewRow] = Field(min_length=1, max_length=100)
+
+
 class CartonScheduleOrderMarkRequest(CartonScheduleChangeReviewRequest):
     reason: str = Field(default="", max_length=500)
     marked: bool

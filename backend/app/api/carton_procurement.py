@@ -51,7 +51,8 @@ from app.schemas.carton_procurement import (
     CartonImportBatchOut,
     CartonImportBatchUndoRequest,
     CartonScheduleOrderMarkRequest,
-    CartonScheduleChangeReviewRequest,
+    CartonScheduleReviewActionRequest,
+    CartonScheduleBulkReviewRequest,
     CartonScheduleOrderMarkBulkRequest,
     CartonHistoryOrderBulkDeleteRequest,
     CartonOrderBulkDeleteRequest,
@@ -852,6 +853,17 @@ def get_purchase_order_workbook(
     )
 
 
+@router.get("/orders/{order_no}/schedule-changes")
+def get_order_schedule_changes(order_no: str, factory_id: str, db: Session = Depends(get_db),
+                               current_user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_procurement import ensure_order_resources
+    from app.services.carton_schedule_decisions import order_history
+    factory = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
+    order = get_order_by_no(db, factory, order_no)
+    ensure_order_resources(db, current_user, order)
+    return {"items": order_history(db, order)}
+
+
 @router.get(
     "/orders/{order_no}/purchase-order-context",
     response_model=CartonPurchaseOrderContextOut,
@@ -1242,15 +1254,24 @@ def get_schedule_order_marks(
 
 
 @router.post("/schedule-change-review")
-def review_schedule_change(payload: CartonScheduleChangeReviewRequest, db: Session = Depends(get_db),
+def review_schedule_change(payload: CartonScheduleReviewActionRequest, db: Session = Depends(get_db),
                            current_user: AuthContext = Depends(get_current_user)):
     from app.services.carton_procurement import _lock_receipt_factory
     from app.services.carton_schedule_decisions import record_review
     factory = _ensure_permission(db, current_user, "carton_procurement:import", payload.factory_id)
     _lock_receipt_factory(db, factory)
-    record_review(db, current_user, factory, payload.batch_id, payload.source_sheet, payload.source_row)
+    record_review(db, current_user, factory, payload.batch_id, payload.source_sheet, payload.source_row,
+                  inspection_action=payload.inspection_action)
     db.commit()
     return {"reviewed": True}
+
+
+@router.post("/schedule-change-review/bulk")
+def review_schedule_changes(payload: CartonScheduleBulkReviewRequest, db: Session = Depends(get_db),
+                            current_user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_schedule_decisions import record_bulk_reviews
+    factory = _ensure_permission(db, current_user, "carton_procurement:import", payload.factory_id)
+    return record_bulk_reviews(db, current_user, factory, payload.rows)
 
 
 @router.post("/schedule-order-marks")
@@ -1278,7 +1299,7 @@ def post_schedule_order_marks_bulk(
         db, factory_id, payload.batch_id,
         [(row.source_sheet, row.source_row) for row in payload.rows],
         payload.marked, current_user,
-        reason=payload.reason,
+        reason=payload.reason, bulk_registration=True,
     )
 
 
