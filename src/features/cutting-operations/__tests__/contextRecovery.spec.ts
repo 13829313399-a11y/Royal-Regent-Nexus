@@ -73,12 +73,20 @@ it('opens every workbench total with its matching ledger scope and the last appl
   expect(wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]').element.value).toBe('ORDER-1')
   expect(router.currentRoute.value.query.day).toBe('2026-11-19')
   expect(workspaceApi.planning).toHaveBeenLastCalledWith({page:1,q:'ORDER-1'})
+  expect(document.activeElement).toBe(wrapper.get('a[data-schedule-bucket="partial"]').element)
   router.forward();await flushPromises()
   expect(document.activeElement?.textContent).not.toBe('部分排期订单明细')
-  const clear=wrapper.findAll('a').find(a=>a.text()==='清除统计筛选')!
+  await wrapper.get('input[name="order_q"]').setValue('ORDER-2')
+  await wrapper.get('select[name="plan_status"]').setValue('published')
+  await wrapper.get('.order-filters').trigger('submit');await flushPromises()
+  await wrapper.get('input[name="order_q"]').setValue('尚未查询')
+  const clear=wrapper.findAll('a').find(a=>a.text()==='清除排期范围')!
   await clear.trigger('click');await flushPromises()
-  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'','','')
+  expect(router.currentRoute.value.query.schedule_bucket).toBeUndefined()
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'ORDER-2','','published')
   expect(wrapper.text()).toContain('订单总台账')
+  await button('清除全部筛选').trigger('click');await flushPromises()
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'','','')
 })
 
 it.each(['mouse','moves focus'])('leaves the ledger title unfocused when navigation starts with %s',async mode=>{
@@ -99,6 +107,13 @@ it.each(['mouse','moves focus'])('leaves the ledger title unfocused when navigat
   request.resolve({...planning});await flushPromises()
   expect(document.activeElement===wrapper.get('.order-ledger h2').element).toBe(false)
   if(mode==='moves focus')expect(document.activeElement).toBe(control.element)
+  const backRead=deferred<PlanningView>()
+  vi.mocked(workspaceApi.planning).mockReturnValueOnce(backRead.promise)
+  router.back();await flushPromises()
+  const search=wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]')
+  if(mode==='moves focus')search.element.focus()
+  backRead.resolve(planning);await flushPromises()
+  expect(document.activeElement).toBe(mode==='moves focus'?search.element:wrapper.get('a[data-schedule-bucket="all"]').element)
 })
 
 describe('cost details in the monthly workspace',()=>{
