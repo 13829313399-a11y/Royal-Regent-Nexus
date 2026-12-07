@@ -4,6 +4,8 @@ import { RouterLink } from 'vue-router'
 import type { EnterpriseModule } from '@/data/enterpriseMock'
 import StatusPill from '@/components/common/StatusPill.vue'
 import { useModuleEntryMotion } from '@/features/route-motion/useModuleEntryMotion'
+import { useAuroraNavigation } from '@/components/aurora/scope'
+const aurora = useAuroraNavigation()
 const recordEntry = useModuleEntryMotion()
 defineProps<{ module: EnterpriseModule | null; pinned: boolean; searching?: boolean }>()
 defineEmits<{ unpin: [] }>()
@@ -16,6 +18,7 @@ const isExternalLink = (href: string) => /^https?:\/\//i.test(href)
       <div class="home-preview__identity"><span class="home-preview__icon" data-route-entry-icon><component :is="module.icon" :size="28" aria-hidden="true" /></span><StatusPill :label="module.status" :tone="module.statusTone" compact /></div>
       <h3>{{ module.title }}</h3><p class="home-preview__owner">{{ module.owner }}</p>
       <p class="home-preview__summary">{{ module.summary }}</p>
+      <p v-if="aurora && module.statusMetrics.length" class="av-example-label">目录信息 · 示例</p>
       <dl v-if="module.statusMetrics.length" class="home-preview__metrics"><div v-for="metric in module.statusMetrics" :key="metric.label"><dt>{{ metric.label }}</dt><dd>{{ metric.value }}</dd></div></dl>
       <div v-if="module.children.length" class="home-preview__tags"><span v-for="child in module.children" :key="child.label">{{ child.label }}</span></div>
       <div v-if="module.todos.length" class="home-preview__todos"><h4>目录待办 · 示例</h4><ul><li v-for="todo in module.todos" :key="todo">{{ todo }}</li></ul></div>

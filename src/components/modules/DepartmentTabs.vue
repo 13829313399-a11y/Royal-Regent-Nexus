@@ -9,6 +9,9 @@ import { homePrismPresentation } from '@/components/portal/homePrismPresentation
 import { useModuleEntryMotion } from '@/features/route-motion/useModuleEntryMotion'
 const recordEntry = useModuleEntryMotion()
 
+import { RouterLink } from 'vue-router'
+import { useAuroraNavigation } from '@/components/aurora/scope'
+const aurora = useAuroraNavigation()
 const props = defineProps<{ homeExperience?: boolean }>()
 const route = useRoute()
 const router = useRouter()
@@ -121,12 +124,10 @@ watch(activeDepartmentId, () => {
       :style="indicatorStyle"
       aria-hidden="true"
     />
-    <Button
+    <component :is="aurora ? RouterLink : Button"
       v-for="department in departmentTabs"
       :key="department.id"
-      type="button"
-      size="lg"
-      :variant="department.id === activeDepartmentId ? 'default' : 'ghost'"
+      v-bind="aurora ? {to:{path:getDepartmentRoute(department.id as ModuleDepartmentId), query:{...route.query,factory:appStore.activeFactoryId}}} : {type:'button',size:'lg',variant:department.id === activeDepartmentId ? 'default' : 'ghost'}"
       :class="['portal-tab', { 'portal-tab--current': department.id === activeDepartmentId }]"
       class="min-w-24"
       :data-department-id="department.id"
@@ -134,12 +135,12 @@ watch(activeDepartmentId, () => {
       :data-route-entry-id="`department:${department.id}`"
       :data-portal-current="department.id === activeDepartmentId ? 'true' : 'false'"
       :aria-current="department.id === activeDepartmentId ? 'page' : undefined"
-      @click="selectDepartment(department.id as ModuleDepartmentId, $event)"
+      @click.capture="aurora ? recordEntry($event, {id:department.id,icon:homePrismPresentation[department.id as ModuleDepartmentId].icon}, {path:getDepartmentRoute(department.id as ModuleDepartmentId),query:{...route.query,factory:appStore.activeFactoryId}}) : selectDepartment(department.id as ModuleDepartmentId, $event)"
     >
       <span v-if="homeExperience" data-route-entry-icon aria-hidden="true" class="inline-flex shrink-0">
         <component :is="homePrismPresentation[department.id as ModuleDepartmentId].icon" :size="18" aria-hidden="true" />
       </span>
       {{ department.name }}
-    </Button>
+    </component>
   </div>
 </template>

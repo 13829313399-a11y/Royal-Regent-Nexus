@@ -30,11 +30,16 @@ vi.mock('vue-router', () => ({
   RouterLink: {
     name: 'RouterLink',
     props: ['to'],
-    template: '<a><slot /></a>',
+    template: '<a :href="to"><slot /></a>',
   },
-  useRoute: () => routeState,
+  useRoute: () => ({ ...routeState, get query() { return { factory: useAppStore().activeFactoryId } } }),
   useRouter: () => ({
     push: routerPushMock,
+    // Test factory scoping here. The real router and strict permission cases are covered in auroraHome.
+    resolve: (path: string) => {
+      const url = new URL(path, 'https://example.invalid')
+      return { name:'module', matched:[{path:url.pathname}], query:Object.fromEntries(url.searchParams), meta:{} }
+    },
   }),
 }))
 
@@ -95,7 +100,7 @@ function expectNoForeignFactoryData(
 ) {
   const serializedVisibleData = JSON.stringify({
     moduleTodos: modules.flatMap((module) => module.todos),
-    departmentTodos: wrapper.getComponent(TodoQueue).props('items'),
+    visible: wrapper.text(),
   })
 
   const foreignReferences = [
@@ -111,16 +116,16 @@ function expectNoForeignFactoryData(
   }
 
   expect(modules.every((module) => module.todos.length === 0)).toBe(true)
-  expect(wrapper.getComponent(TodoQueue).props('items')).toEqual([])
+  expect(wrapper.findComponent(TodoQueue).exists()).toBe(false)
   expect(modules.some((module) => module.stats === `${factoryName} · 当前暂无本厂数据`)).toBe(true)
   expect(modules.some((module) => module.metrics.every(({ value }) => value === '—'))).toBe(true)
   expectFactoryScopedRoutes(modules, factoryId)
 }
 
-function expectSharedPageComponents(wrapper: VueWrapper) {
-  expect(wrapper.findComponent(DepartmentTabs).exists()).toBe(true)
-  expect(wrapper.findComponent(PermissionMatrix).exists()).toBe(true)
-  expect(wrapper.findComponent(TodoQueue).exists()).toBe(true)
+function expectCompactDirectory(wrapper: VueWrapper) {
+  expect(wrapper.findComponent(DepartmentTabs).exists()).toBe(false)
+  expect(wrapper.findComponent(PermissionMatrix).exists()).toBe(false)
+  expect(wrapper.findComponent(TodoQueue).exists()).toBe(false)
 }
 
 describe('module center factory scope', () => {
@@ -159,8 +164,7 @@ describe('module center factory scope', () => {
     expect(getModule('carton-procurement').route).toBe('/modules/pmc-warehouse/carton-procurement?factory=huaxing')
     expect(getModule('carton-supplier').route).toBe('/carton-supplier')
     expect(getModule('carton-mark-check').route).toBe('/carton-supplier/carton-mark')
-    await wrapper.findAllComponents(ModuleCard).find(card => card.props('module').id === 'carton-mark-check')!.trigger('click')
-    expect(routerPushMock).toHaveBeenLastCalledWith('/carton-supplier/carton-mark')
+    expect(wrapper.findAllComponents(ModuleCard).find(card => card.props('module').id === 'carton-mark-check')!.get('a.st-row-main').attributes('href')).toBe('/carton-supplier/carton-mark')
     auth.permissions = ['carton_procurement:read', 'carton_mark:read']
     auth.effectiveAccess = []
     await nextTick()
@@ -221,8 +225,7 @@ describe('module center factory scope', () => {
       expect(card!.props('module').title).toBe('船务管理')
       expect(card!.props('module').detailPage).toBe(true)
       expect(card!.props('module').route).toBe(`/modules/pmc-warehouse/shipping-management?factory=${factory}`)
-      await card!.trigger('click')
-      expect(routerPushMock).toHaveBeenLastCalledWith(`/modules/pmc-warehouse/shipping-management?factory=${factory}`)
+      expect(card!.get('a.st-row-main').attributes('href')).toBe(`/modules/pmc-warehouse/shipping-management?factory=${factory}`)
     }
 
     store.setActiveFactory('huakang-c')
@@ -248,7 +251,7 @@ describe('module center factory scope', () => {
     expect(card.find('a').exists()).toBe(false)
     expect(card.find('.portal-module-card__children').exists()).toBe(false)
     expect(card.attributes('role')).toBeUndefined()
-    expect(card.attributes('tabindex')).toBeUndefined()
+    expect(card.get('.st-row-main').attributes('role')).toBe('button')
     await card.trigger('click')
     await card.trigger('keydown', { key: 'Enter' })
     await card.trigger('keydown', { key: ' ' })
@@ -270,8 +273,7 @@ describe('module center factory scope', () => {
     await nextTick()
     expect(findCard()!.props('module').detailPage).toBe(true)
     expect(findCard()!.find('a').exists()).toBe(true)
-    await findCard()!.trigger('click')
-    expect(routerPushMock).toHaveBeenCalledWith('/modules/production/uv-printing/live?factory=huakang-a')
+    expect(findCard()!.get('a.st-row-main').attributes('href')).toBe('/modules/production/uv-printing/live?factory=huakang-a')
     for (const factory of ['group', 'huaxing', 'huakang-b', 'huakang-c', 'huakang-d', 'huadeng'] as const) {
       store.setActiveFactory(factory)
       await nextTick()
@@ -288,7 +290,7 @@ describe('module center factory scope', () => {
   })
 
   it.each(['huaxing', 'huakang-a', 'huakang-b', 'huadeng'] as const)(
-    'keeps only an inert production placeholder in %s',
+    'offers a description without navigation for the production placeholder in %s',
     async (factoryId) => {
       routeState.path = '/modules/production'
       routeState.params.department = 'production'
@@ -306,7 +308,7 @@ describe('module center factory scope', () => {
       expect(card.find('.portal-module-card__metrics').exists()).toBe(false)
       expect(card.find('.portal-module-card__children').exists()).toBe(false)
       expect(card.attributes('role')).toBeUndefined()
-      expect(card.attributes('tabindex')).toBeUndefined()
+      expect(card.get('.st-row-main').attributes('role')).toBe('button')
       await card.trigger('click')
       await card.trigger('keydown', { key: 'Enter' })
       expect(routerPushMock).not.toHaveBeenCalled()
@@ -323,8 +325,7 @@ describe('module center factory scope', () => {
     const wrapper = mount(ModuleCenterView, { global: { plugins: [pinia] } })
     const card = wrapper.findAllComponents(ModuleCard).find(item => item.props('module').id === 'cutting')!
     expect(card.props('module').stats).toBe('工作区已开放 · 业务待接入')
-    await card.trigger('keydown', { key: 'Enter' })
-    expect(routerPushMock).toHaveBeenCalledWith('/modules/production/cutting?factory=huakang-c')
+    expect(card.get('a.st-row-main').attributes('href')).toBe('/modules/production/cutting?factory=huakang-c')
     for (const factory of ['group', 'huaxing', 'huakang-a', 'huakang-b', 'huakang-d', 'huadeng'] as const) {
       store.setActiveFactory(factory)
       await nextTick()
@@ -368,8 +369,7 @@ describe('module center factory scope', () => {
     for (const id of warehouseIds) {
       const card = wrapper.findAllComponents(ModuleCard).find(item => item.props('module').id === id)!
       expect(card.props('module').stats).toBe(id === 'fabric-warehouse' ? '七个工作区 · 追货与实收入库' : '八个工作区 · 加工流转待接入')
-      await card.trigger('keydown', { key: 'Enter' })
-      expect(routerPushMock).toHaveBeenCalledWith(`/modules/pmc-warehouse/${id}?factory=huakang-c`)
+      expect(card.get('a.st-row-main').attributes('href')).toBe(`/modules/pmc-warehouse/${id}?factory=huakang-c`)
     }
     for (const factory of ['group', 'huaxing', 'huakang-a', 'huakang-b', 'huakang-d', 'huadeng'] as const) {
       store.setActiveFactory(factory)
@@ -396,10 +396,9 @@ describe('module center factory scope', () => {
       })
       await nextTick()
 
-      expectSharedPageComponents(wrapper)
-      expect(wrapper.getComponent(PageHeader).props('title')).toBe(
-        `华康C · ${departmentMap[departmentId].name}模块中心`,
-      )
+      expectCompactDirectory(wrapper)
+      expect(wrapper.getComponent(PageHeader).props('title')).toBe(departmentMap[departmentId].name)
+      expect(wrapper.get('.st-site').text()).toContain('华康C')
 
       const huakangCModules = moduleSnapshots(wrapper)
       // This session has no grants for the C-only material and procurement workspaces.
@@ -430,7 +429,7 @@ describe('module center factory scope', () => {
       store.setActiveFactory('huakang-d')
       await nextTick()
 
-      expect(wrapper.getComponent(PageHeader).props('title')).toContain('华康D · ')
+      expect(wrapper.get('.st-site').text()).toContain('华康D')
       expect(wrapper.getComponent(PageHeader).props('title')).not.toContain('华兴')
       const huakangDModules = moduleSnapshots(wrapper)
       // Huakang C discovery workspaces and the Huakang D-only shipping placeholder

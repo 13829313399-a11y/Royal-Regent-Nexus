@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1448 1448"><defs><path id="hd-r-left" d="M195 164H559C687 164 798 278 798 427C798 550 734 649 624 705L839 921H552L199 569H501C553 569 601 505 601 435C601 374 559 327 503 327H195Z"/>
+  <path id="hd-r-right" d="M658 163H996C1128 163 1233 280 1233 432C1233 549 1171 647 1075 705L1291 922H997L713 637C733 617 750 592 762 567H943C997 567 1044 508 1044 439C1044 377 1006 328 951 328H781C758 265 715 216 658 192Z"/>
+  <clipPath id="hd-clip"><use href="#hd-r-right"/><use href="#hd-r-left"/></clipPath>
+<linearGradient id="hd-forest" x1="0" y1="0" x2=".88" y2=".35"><stop offset="0" stop-color="#003d33"/><stop offset=".13" stop-color="#058266"/><stop offset=".25" stop-color="#075649"/><stop offset=".42" stop-color="#002f2d"/><stop offset=".55" stop-color="#008565"/><stop offset=".67" stop-color="#0fa681"/><stop offset=".71" stop-color="#20b994"/><stop offset=".79" stop-color="#036453"/><stop offset="1" stop-color="#002d2d"/></linearGradient>
+<linearGradient id="hd-emerald" x1="0" y1="0" x2=".88" y2=".35"><stop offset="0" stop-color="#006849"/><stop offset=".16" stop-color="#00ab63"/><stop offset=".36" stop-color="#07d47b"/><stop offset=".5" stop-color="#009c58"/><stop offset=".65" stop-color="#00b965"/><stop offset=".78" stop-color="#2adc92"/><stop offset=".85" stop-color="#0fc075"/><stop offset="1" stop-color="#007754"/></linearGradient>
+<linearGradient id="hd-wall" x1="0" y1="0" x2=".86" y2=".46"><stop offset="0" stop-color="#08362d"/><stop offset=".19" stop-color="#02705a"/><stop offset=".28" stop-color="#002b26"/><stop offset=".48" stop-color="#001e1d"/><stop offset=".62" stop-color="#00654c"/><stop offset=".7" stop-color="#004338"/><stop offset="1" stop-color="#00231f"/></linearGradient>
+<linearGradient id="hd-rim" x1="0" y1="0" x2=".5" y2=".86"><stop offset="0" stop-color="#b9ffdc"/><stop offset=".26" stop-color="#49d599"/><stop offset=".48" stop-color="#1c9574"/><stop offset=".54" stop-color="#b7ffdc"/><stop offset=".62" stop-color="#107b64"/><stop offset=".85" stop-color="#064437"/><stop offset="1" stop-color="#00a475"/></linearGradient>
+<linearGradient id="hd-type" x1="0" y1="0" x2=".83" y2=".42"><stop offset="0" stop-color="#0a423d"/><stop offset=".35" stop-color="#006855"/><stop offset=".46" stop-color="#0a8266"/><stop offset=".59" stop-color="#004a41"/><stop offset="1" stop-color="#003b33"/></linearGradient>
+<radialGradient id="hd-halo" cx=".24" cy="0" r=".95"><stop stop-color="#f1fffe" stop-opacity=".25"/><stop offset="1" stop-color="#bdfff0" stop-opacity="0"/></radialGradient>
+<g id="hd-pair"><use href="#hd-r-right"/><use href="#hd-r-left"/></g></defs><rect width="1448" height="1448" rx="280" fill="#f6fffc"/><g transform="translate(0 182)"><g transform="translate(716 521) scale(1.09) translate(-743 -542)">
+ <use href="#hd-pair" transform="translate(14 39)" fill="#001e1b"/>
+ <use href="#hd-pair" transform="translate(12 36)" fill="url(#hd-wall)" stroke="#00382e" stroke-width="5" stroke-linejoin="round"/>
+<use href="#hd-pair" transform="translate(10 30)" fill="url(#hd-wall)" stroke="#00382e" stroke-width="5" stroke-linejoin="round"/>
+<use href="#hd-pair" transform="translate(8 24)" fill="url(#hd-wall)" stroke="#00382e" stroke-width="5" stroke-linejoin="round"/>
+<use href="#hd-pair" transform="translate(6 18)" fill="url(#hd-wall)" stroke="#00382e" stroke-width="5" stroke-linejoin="round"/>
+<use href="#hd-pair" transform="translate(4 12)" fill="url(#hd-wall)" stroke="#00382e" stroke-width="5" stroke-linejoin="round"/>
+<use href="#hd-pair" transform="translate(2 6)" fill="url(#hd-wall)" stroke="#00382e" stroke-width="5" stroke-linejoin="round"/>
+<use href="#hd-pair" transform="translate(0 0)" fill="url(#hd-wall)" stroke="#00382e" stroke-width="5" stroke-linejoin="round"/>
+ <use href="#hd-r-left" fill="url(#hd-forest)"/><use href="#hd-r-right" fill="url(#hd-emerald)"/>
+ <g clip-path="url(#hd-clip)">
+  <rect class="hd-ambient" x="175" y="142" width="1140" height="800" fill="url(#hd-halo)"/>
+  <use href="#hd-pair" fill="none" stroke="url(#hd-rim)" stroke-width="37" stroke-linejoin="round"/>
+  <use href="#hd-pair" fill="none" stroke="#064d3a" stroke-width="9" stroke-linejoin="round"/>
+  <use href="#hd-pair" transform="translate(0 13)" fill="none" stroke="#e8fff9" stroke-width="7" opacity=".49"/>
+
+ </g>
+ </g></g></svg>
