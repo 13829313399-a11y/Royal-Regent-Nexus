@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowRight, UserRound, CircleAlert, X } from '@lucide/vue'
-import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import AuthField from '@/components/auth/AuthField.vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import PasswordRecoveryDialog from '@/components/auth/PasswordRecoveryDialog.vue'
@@ -78,11 +78,10 @@ onBeforeUnmount(() => { disposed = true; password.value = '' })
         <div class="ng-control"><UserRound class="ng-icon" aria-hidden="true" /><input id="login-username" v-model="username" name="username" autocomplete="username" autocapitalize="off" :spellcheck="false" placeholder="企业账号 / 工号" :aria-invalid="field.invalid" :aria-describedby="field.describedby" :disabled="isSubmitting" @input="delete errors.username" @keydown.enter="focusPasswordInput" /></div>
       </AuthField>
       <AuthPasswordField ref="passwordInput" id="login-password" v-model="password" name="password" label="登录密码" autocomplete="current-password" :error="errors.password" :disabled="isSubmitting" @update:model-value="delete errors.password" />
-      <div class="ng-form-options"><label class="ng-checkbox"><input v-model="rememberAccount" type="checkbox" />记住账号</label><button class="ng-text-link" type="button" @click="recoveryOpen = true">忘记密码？</button></div>
+      <div class="ng-form-options"><label class="ng-checkbox"><input v-model="rememberAccount" type="checkbox" aria-describedby="login-remember-note" />记住账号</label><button class="ng-text-link" type="button" @click="recoveryOpen = true">忘记密码？</button></div>
+      <p id="login-remember-note" class="ng-login-note">仅记住账号，下次仍需输入密码。</p>
       <button class="ng-primary" type="submit" :disabled="isSubmitting || remaining > 0"><span v-if="isSubmitting" class="ng-spinner" aria-hidden="true" />{{ isSubmitting ? '正在登录' : remaining > 0 ? `${remaining} 秒后可重试` : '进入工作空间' }}<ArrowRight v-if="!isSubmitting" class="ng-icon ng-arrow" aria-hidden="true" /></button>
-      <p class="ng-login-note">仅记住账号，下次仍需输入密码。</p>
     </form>
-    <p class="ng-login-signup">还没有企业账号？<RouterLink class="ng-text-link" :to="{ name: 'register', query: route.query.redirect ? { redirect: route.query.redirect } : {} }">申请开通账号</RouterLink></p>
     <PasswordRecoveryDialog v-model:open="recoveryOpen" :username="username" :claim="claim" :refreshing="refreshing" :refresh-error="refreshError" @refresh="refresh" />
   </div>
 </template>

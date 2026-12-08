@@ -10,7 +10,7 @@ import { useAuthDeadline } from '@/composables/useAuthDeadline'
 import { readRecentAccount, saveRecentAccount, removeRecentAccount } from '@/lib/authAccountPreference'
 const mocks = vi.hoisted(() => ({ login: vi.fn(), getPasswordResetClaim: vi.fn(), requestPasswordReset: vi.fn(), register: vi.fn(), organizationCatalog: vi.fn(), replace: vi.fn(), push: vi.fn() }))
 vi.mock('@/api/auth', () => ({ authApi: mocks }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: { redirect: '/orders?factory=huaxing#item' } }), useRouter: () => ({ replace: mocks.replace, push: mocks.push, resolve: (path: string) => ({ fullPath: path, meta: { requiresAuth: true } }) }), RouterLink: { template: '<a><slot /></a>' } }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: { redirect: '/orders?factory=huaxing#item' } }), useRouter: () => ({ replace: mocks.replace, push: mocks.push, resolve: (path: string) => ({ fullPath: path, meta: { requiresAuth: true } }) }), onBeforeRouteLeave: vi.fn(), RouterLink: { template: '<a><slot /></a>' } }))
 enableAutoUnmount(afterEach)
 const user = { id: 'qa-user', username: '001', display_name: '测试员工', force_password_change: false, roles: [], permissions: [], grants: [], factory_scopes: [], department_scopes: [] }
 const none = { status: 'none', request_id: '', can_complete: false, expires_at: '', message: '无申请' }
