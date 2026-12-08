@@ -837,7 +837,7 @@ def _item_duplicate_reviews(rows, item_numbers, review_reasons):
     for duplicates in identities.values():
         if len(duplicates) > 1:
             for index in duplicates:
-                review_reasons[index] = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；可继续标记或按此下单"
+                review_reasons[index] = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；核实前暂停标记和下单"
 
 
 def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict[str, Any]:
@@ -865,9 +865,9 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
     mappings: list[dict[str, Any]] = []
     for name, rows, datemode in sheets:
         header = _header_mapping(rows, aliases)
-        required = {"contract_no", "order_type", "item_no", "quantity"}
-        if header is None or not required.issubset(header[1]):
-            raise HTTPException(422, f"ITEM 工作表“{name}”缺少合同号、订单类型、产品编号或数量表头，请检查统一模板")
+        identity_headers = {"contract_no", "item_no", "source_reference", "customer_po"}
+        if header is None or "quantity" not in header[1] or not identity_headers.intersection(header[1]):
+            raise HTTPException(422, f"ITEM 工作表“{name}”缺少数量或可识别的订单字段，请检查统一模板")
         index, mapping = header
         header_keys = [_header_key(value) for value in rows[index]]
         for field, names in aliases.items():
@@ -880,7 +880,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
             values = {field: _text(_cell(cells, mapping, field)) for field in mapping}
             section_label = _text(cells[0]) if cells else ""
             if section_label in {"取消单", "退单", "退货单", "已走货订单", "已送货订单", "已送货", "已走货", "待下单", "待下订单", "未下单订单"} and not any(
-                values.get(field) for field in ("contract_no", "source_reference", "item_no", "quantity")
+                values.get(field) for field in ("contract_no", "source_reference", "customer_po", "item_no", "quantity")
             ):
                 if section_label in {"取消单", "退单", "退货单"}:
                     section = "CANCELLED"
@@ -889,7 +889,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
                 else:
                     section = "PENDING"
                 continue
-            if not any(values.get(field) for field in ("contract_no", "source_reference", "item_no", "quantity", "order_type")):
+            if not any(values.get(field) for field in ("contract_no", "source_reference", "customer_po", "item_no", "quantity", "order_type")):
                 continue
             quantity = _number(_cell(cells, mapping, "quantity"))
             row: dict[str, Any] = {

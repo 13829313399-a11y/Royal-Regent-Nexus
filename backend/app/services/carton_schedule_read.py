@@ -263,8 +263,9 @@ class ScheduleRead:
         self.evidence = {}
         self.rejected_coverage = {}
         self.source_indexes = {}
+        self.coordinates = {}
         for key in ("ordered_entries", "decisions", "matching_rows", "reviews",
-                    "quantity_matches", "po_matches", "order_plans", "plans", "links", "order_state"):
+                    "quantity_matches", "po_matches", "order_plans", "plans", "links", "order_state", "effective_summary"):
             self.__dict__.pop(key, None)
 
     def _select(self, query):
@@ -287,6 +288,7 @@ class ScheduleRead:
             if self.versions.get(batch.id) == version:
                 continue
             self.source_indexes.pop(batch.id, None)
+            self.coordinates.pop(batch.id, None)
             self.summaries.pop(batch.id, None)
             self.evidence.pop(batch.id, None)
             self.rejected_coverage.pop(batch.id, None)
@@ -406,14 +408,28 @@ class ScheduleRead:
     def projection(self, batch):
         return self._evidence_for(batch).projected
 
+    def row_at(self, batch, sheet, number):
+        if batch.id not in self.coordinates:
+            rows = {}
+            for row in self.projection(batch).get("rows", ()):
+                if isinstance(row, dict):
+                    key = row.get("source_sheet"), row.get("source_row")
+                    rows[key] = None if key in rows else row
+            self.coordinates[batch.id] = rows
+        return self.coordinates[batch.id].get((sheet, number))
+
     @cached_property
     def matching_rows(self):
         from app.services.carton_schedule_quantity_matching import scope
+        from app.services.carton_schedule_summary import for_read
+
+        effective = for_read(self)
         result = []
         for batch, _ in self.ordered_entries:
             if batch.status == "REJECTED":
                 continue
-            rows = self.projection(batch).get("rows", [])
+            rows = [row for row in self.projection(batch).get("rows", []) if isinstance(row, dict)
+                    and effective.contains(row, batch.id)]
             if self.order_scopes is not None:
                 # All competing orders and rows within a customer/contract/item
                 # remain visible, including those on other ledger pages.

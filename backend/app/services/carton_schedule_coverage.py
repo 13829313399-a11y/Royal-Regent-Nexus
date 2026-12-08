@@ -117,11 +117,11 @@ def customer_of(data):
 
 
 def require_current_version(db, factory, profile):
+    if not profile.get("as_of_date"):
+        return
     code = profile["customer_code"]
     active = [entry for entry in batches(db, factory) if entry["batch"].status != "REJECTED" and customer_of(entry["summary"]) == code]
     declared = [entry["summary"]["schedule_coverage"] for entry in active if entry["summary"].get("schedule_coverage", {}).get("scope_mode") in {"FULL", "INCREMENTAL"}]
-    if declared and not profile.get("scope_mode"):
-        raise HTTPException(409, "该客户已启用排期范围声明，请填写全量或增量及排期版本日；未保存新批次")
     if declared and profile["as_of_date"] < max(item["as_of_date"] for item in declared):
         raise HTTPException(409, "此排期版本早于该客户最新有效声明，不能用迟到旧文件覆盖当前排期")
 

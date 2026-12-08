@@ -94,7 +94,7 @@ def test_same_contract_item_and_source_po_are_distinct_when_so_differs():
     third = list(first)
     repeated = _parse_weekly('schedule.xlsx', workbook([first, third]))
     assert all(row['match_status'] == 'REVIEW_REQUIRED' for row in repeated['rows'])
-    assert all('可继续' in row['suggestion'] for row in repeated['rows'])
+    assert all('暂停标记和下单' in row['suggestion'] for row in repeated['rows'])
 
 
 def test_legacy_batch_projection_uses_so_without_spreading_old_audit_marks():
@@ -302,7 +302,7 @@ def test_unified_matching_uses_so_instead_of_shared_original_po():
     assert [row['order_id'] for row in rows] == ['o1', 'o2']
 
 
-def test_duplicate_so_rows_can_each_create_an_order_with_separate_source_links(monkeypatch):
+def test_duplicate_so_rows_keep_separate_evidence_and_block_both_orders(monkeypatch):
     from test_molding_sample_api import make_client, login_as
     from test_carton_procurement_api import _order_payload
 
@@ -320,17 +320,12 @@ def test_duplicate_so_rows_can_each_create_an_order_with_separate_source_links(m
         assert rows[0]['schedule_identity'] != rows[1]['schedule_identity']
         payload = {**_order_payload(), 'contract_no': '53135', 'item_no': '0040220-1',
                    'customer_po': first[3], 'product_order_quantity': 360}
-        created = []
         for source_row_no in (4, 5):
             response = client.post('/api/carton-procurement/orders', json={**payload, 'schedule_source': {
                 'batch_id': batch['id'], 'source_sheet': '子弹枪ITEM表', 'source_row': source_row_no}})
-            assert response.status_code == 201, response.text
-            created.append(response.json()['id'])
+            assert response.status_code == 409, response.text
         state = client.get('/api/carton-procurement/schedule-order-marks', params={'factory_id': 'huaxing'}).json()
-        assert state[rows[0]['schedule_identity']]['order_ids'] == [created[0]]
-        assert state[rows[1]['schedule_identity']]['order_ids'] == [created[1]]
-        assert client.post('/api/carton-procurement/orders', json={**payload, 'schedule_source': {
-            'batch_id': batch['id'], 'source_sheet': '子弹枪ITEM表', 'source_row': 4}}).status_code == 409
+        assert not any(state.get(row['schedule_identity'], {}).get('order_ids') for row in rows)
 
 
 def test_duplicate_so_source_must_come_from_latest_effective_batch(monkeypatch):
@@ -353,7 +348,10 @@ def test_duplicate_so_source_must_come_from_latest_effective_batch(monkeypatch):
                    'schedule_source': {'batch_id': old.json()['id'], 'source_sheet': '子弹枪ITEM表', 'source_row': 5}}
         rejected = client.post('/api/carton-procurement/orders', json=payload)
         assert rejected.status_code == 409, rejected.text
-        assert '最新有效批次' in rejected.json()['detail']
+        assert '来源排期已更新' in rejected.json()['detail']
+        latest_source = {**payload['schedule_source'], 'batch_id': latest.json()['id'], 'source_row': 4}
+        created = client.post('/api/carton-procurement/orders', json={**payload, 'schedule_source': latest_source})
+        assert created.status_code == 201, created.text
 
 
 @pytest.mark.parametrize('status,quantity,state', [
@@ -641,7 +639,7 @@ def test_bulk_marks_are_atomic_idempotent_and_keep_ordered_cancellation_reminder
         assert client.get('/api/carton-procurement/orders', params={'factory_id': 'huaxing'}).json()['total'] == 0
 
 
-def test_bulk_marks_keep_duplicate_source_rows_independent_and_check_permissions(monkeypatch):
+def test_bulk_marks_reject_a_conflicted_coordinate_without_partial_update(monkeypatch):
     from test_molding_sample_api import make_client, login_as
     with make_client(monkeypatch) as client:
         _prepare_schedule_customer(client)
@@ -655,12 +653,14 @@ def test_bulk_marks_keep_duplicate_source_rows_independent_and_check_permissions
         assert client.post('/api/carton-procurement/schedule-order-marks/bulk', json={**payload, 'rows': [source] * 101}).status_code == 422
         repeated = client.post('/api/carton-procurement/schedule-order-marks/bulk', json={
             **payload, 'rows': [source, {'source_sheet': '子弹枪ITEM表', 'source_row': 4}]})
-        assert repeated.status_code == 200, repeated.text
-        assert repeated.json()['changed_count'] == 2
-        assert len({item['identity'] for item in repeated.json()['items']}) == 2
+        assert repeated.status_code == 409, repeated.text
+        after_rejection = client.get('/api/carton-procurement/schedule-order-marks', params={'factory_id': 'huaxing'}).json()
+        assert not any(entry.get('marked') for entry in after_rejection.values())
+        saved = client.post('/api/carton-procurement/schedule-order-marks/bulk', json=payload)
+        assert saved.status_code == 200 and saved.json()['changed_count'] == 1, saved.text
         assert client.post('/api/carton-procurement/schedule-order-marks/bulk', json={**payload, 'factory_id': 'huadeng'}).status_code == 404
         state = client.get('/api/carton-procurement/schedule-order-marks', params={'factory_id': 'huaxing'}).json()
-        assert all(state[item['identity']]['marked'] for item in repeated.json()['items'])
+        assert all(state[item['identity']]['marked'] for item in saved.json()['items'])
         login_as(client, 'engineer')
         denied = client.post('/api/carton-procurement/schedule-order-marks/bulk', json=payload)
         assert denied.status_code == 403, denied.text
@@ -750,10 +750,9 @@ def test_source_order_creation_rejects_marked_ambiguous_stale_and_other_factory_
             files={'file': ('duplicate.xlsx', workbook([source_row(contract='53137'), source_row(contract='53137')]))})
         assert duplicate.status_code == 201, duplicate.text
         ambiguous = {**payload, 'contract_no': '53137', 'schedule_source': {**source, 'batch_id': duplicate.json()['id']}}
-        created = client.post('/api/carton-procurement/orders', json=ambiguous)
-        assert created.status_code == 201, created.text
-        assert client.post('/api/carton-procurement/orders', json=ambiguous).status_code == 409
-        assert client.get('/api/carton-procurement/orders', params={'factory_id': 'huaxing'}).json()['total'] == 1
+        blocked = client.post('/api/carton-procurement/orders', json=ambiguous)
+        assert blocked.status_code == 409, blocked.text
+        assert client.get('/api/carton-procurement/orders', params={'factory_id': 'huaxing'}).json()['total'] == 0
 
 
 def test_weekly_import_requires_active_factory_customer_and_isolated_customer_identity(monkeypatch):
