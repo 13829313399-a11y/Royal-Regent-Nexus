@@ -38,7 +38,11 @@ vi.mock('vue-router', () => ({
     // Test factory scoping here. The real router and strict permission cases are covered in auroraHome.
     resolve: (path: string) => {
       const url = new URL(path, 'https://example.invalid')
-      return { name:'module', matched:[{path:url.pathname}], query:Object.fromEntries(url.searchParams), meta:{} }
+      return {
+        matched: [{ path: url.pathname, components: { default: { template: '<div />' } } }],
+        query: Object.fromEntries(url.searchParams),
+        meta: {},
+      }
     },
   }),
 }))

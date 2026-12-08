@@ -101,7 +101,7 @@ export function allowedTarget(
 ) {
   if (!path || !/^\/(?![\/\\])/.test(path)) return false
   let target = router.resolve(path)
-  for (let i = 0; i < 6; i++) {
+  for (let redirects = 0; ; redirects++) {
     const record = target.matched.at(-1)
     if (
       !record ||
@@ -109,7 +109,12 @@ export function allowedTarget(
       (target.query.factory !== undefined && target.query.factory !== factory)
     )
       return false
-    if (!record.redirect) break
+    if (!record.redirect) {
+      // Vue Router can render an unnamed workspace after following its default child redirect.
+      if (!record.components?.default) return false
+      break
+    }
+    if (redirects >= 6) return false
     const raw =
       typeof record.redirect === 'function'
         ? record.redirect(target, router.currentRoute.value)
@@ -118,13 +123,7 @@ export function allowedTarget(
       typeof raw === 'string' ? { path: raw, query: target.query } : { query: target.query, ...raw }
     target = router.resolve(next)
   }
-  if (
-    (target.query.factory !== undefined && target.query.factory !== factory) ||
-    !target.name ||
-    target.matched.at(-1)?.redirect ||
-    ['forbidden', 'login', 'dashboard'].includes(String(target.name))
-  )
-    return false
+  if (['forbidden', 'login', 'dashboard'].includes(String(target.name))) return false
   if (target.name === 'module-detail') {
     const dept = String(target.params.department)
     if (!isModuleDepartmentId(dept)) return false
