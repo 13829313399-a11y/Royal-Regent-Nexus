@@ -37,10 +37,11 @@ import { ArrowLeft, BookOpen, ClipboardList, FileText, History, PackageCheck, Se
 import type { CartonSupplierGuideDestination } from '@/features/carton-procurement/supplierUsageGuide'
 import AccountMenu from '@/components/layout/AccountMenu.vue'
 import { cartonSupplierPortalApi as api, type PortalOrder, type PortalPaper, type PortalShipment, type SupplierDocument, type SupplierActivity, type SupplierMarkAsset, type DeliveryImportPreview, type DeliveryImportGroup, type DeliveryImportRow, type DeliveryRowSelection } from '@/api/cartonSupplierPortal'
-import { factoryContexts } from '@/data/enterpriseMock'
+import { factoryContexts, getDepartmentRoute, getFactoryScopedRoute } from '@/data/enterpriseMock'
 import { cartonDimensionParts } from '@/lib/cartonDimensions'
 import { formatBusinessDate, formatBusinessDateTime, parseBusinessTimestamp } from '@/lib/dateTime'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
+import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 
 import CartonMaterialCorrectionDialog from '@/components/CartonMaterialCorrectionDialog.vue'
@@ -54,8 +55,13 @@ type SupplierWorkspace = { supplier_name: string; orders: SupplierOrder[]; shipm
 type SupplierSelection = { kind: 'REGULAR'; order: SupplierOrder }
 const selectionKey = (kind: 'REGULAR' | 'SPECIAL', order: { factory_id: string; id: string }) => JSON.stringify([kind, order.factory_id, order.id])
 const auth = useAuthStore()
+const appStore = useAppStore()
 const router = useRouter()
 const route = useRoute()
+const warehouseDepartmentRoute = computed(() => getFactoryScopedRoute(
+  getDepartmentRoute('pmc-warehouse'),
+  appStore.activeFactoryId,
+))
 const readQueue = createSupplierReadQueue()
 provide(supplierReadQueueKey, readQueue)
 let workspaceController = new AbortController()
@@ -1682,7 +1688,7 @@ async function confirmDeliveryImport() {
     <header :inert="detailDocumentPinned || mergedDocumentsOpen ? true : undefined" class="z-20 border-b border-slate-200 bg-white/95 shadow-sm backdrop-blur sm:sticky sm:top-0">
       <div class="mx-auto flex max-w-[1720px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
         <div class="flex min-w-0 items-center gap-3">
-          <RouterLink to="/modules/pmc-warehouse" aria-label="返回 PMC / 仓管模块" class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:border-teal-300 hover:text-teal-700"><ArrowLeft class="size-4" aria-hidden="true" />返回</RouterLink>
+          <RouterLink :to="warehouseDepartmentRoute" aria-label="返回 PMC / 仓管模块" class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 hover:border-teal-300 hover:text-teal-700"><ArrowLeft class="size-4" aria-hidden="true" />返回</RouterLink>
           <div class="flex size-10 shrink-0 items-center justify-center rounded-xl bg-teal-700 text-white"><PackageCheck class="size-5" /></div>
           <div class="min-w-0"><h1 class="truncate text-lg font-bold leading-tight">纸箱供应商协同</h1><p class="truncate text-xs text-slate-500">{{ workspace?.supplier_name || '供应商工作区' }} · 已下单订单 / 接单 / 发货 / 仓库反馈</p></div>
         </div>
