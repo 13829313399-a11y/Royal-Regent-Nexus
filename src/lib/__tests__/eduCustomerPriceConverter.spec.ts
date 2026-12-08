@@ -71,6 +71,8 @@ describe('华兴 EDU 客表', () => {
     expect(readEduDeskRoutes(sheet, 0, mapping)).toEqual([12.0401, 12.014, 11.909])
     sheet.rows[1]![3] = ''
     expect(readEduDeskRoutes(sheet, 0, mapping)).toEqual([12.0401, 12.014, 11.909])
+    sheet.rows[0]![3] = '盐田小柜'
+    expect(readEduDeskRoutes(sheet, 0, mapping)).toEqual([12.0401, 12.014, 11.909])
     mapping.offer_cells['3000'] = ['F4']
     expect(() => readEduDeskRoutes(sheet, 0, mapping)).toThrow('不一致')
   })
@@ -85,6 +87,18 @@ describe('华兴 EDU 客表', () => {
     expect(sheets[0]?.rows[24]?.[1]).toBeCloseTo(12.2)
     expect(sheets[1]?.rows[13]?.slice(1, 4)).toEqual(q.prices)
     expect(sheets[0]?.rows[11]?.[3]).toBeFalsy()
+  })
+  it('links the reviewed category and the three prices to the selected internal sheet', () => {
+    const q = fixture()
+    q.internalSheet = "报价'明细"
+    q.routeCells = ['G41', 'F45', 'E49']
+    q.costs[0] = { ...q.costs[0]!, sourceCell: 'D19', bucket: 'packaging' }
+    const output = createEduWorkbook(q, bytes('public/templates/edu-standard-quote.bin'), true)
+    const [bom, cover] = parseXlsxWorkbook(Uint8Array.from(output).buffer, { includeFormulas: true }).sheets
+    expect(bom!.cellFormulas!.B15).toBe("'报价''明细'!D19")
+    expect(bom!.cellFormulas!.B12).toBeUndefined()
+    expect(cover!.cellFormulas!.B14).toBe("ROUND('报价''明细'!G41,2)")
+    expect(cover!.cellFormulas!.D14).toBe("ROUND('报价''明细'!E49,2)")
   })
   it('requires assignment and reconciliation, validates factory and customer', () => {
     expect(isEduCustomer(' EDU-Science ')).toBe(true)

@@ -58,7 +58,7 @@ SECTION_ORDER = SECTION_CODE_ORDER
 MOLDING_DETAIL_HEADERS = (
     "", "", "名称", "料型", "料重(G)", "料价(G)", "机型", "1出几套", "目标数", "啤工", "料金额",
 )
-EDU_ROUTE_BY_MOQ = {3000: "yt5t", 5000: "yt20", 10000: "yt40"}
+from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, is_edu
 EDU_HIGHLIGHT = PatternFill("solid", fgColor="FFFF00")
 
 NAVY = "17324D"
@@ -1236,11 +1236,12 @@ def _engineering_mold_groups(
             mold.get("item") or mold.get("name") or mold.get("chinese_name")
         )
         matched: list[tuple[int, dict[str, Any]]] = []
+        run_ids = {f"{mold.get('mold_id')}/edu/{run['id']}" for run in mold.get('edu_runs', [])}
         for injection_index, injection in enumerate(injections):
             if injection_index in used_injections:
                 continue
             if mold.get("mold_id") and injection.get("engineering_mold_id"):
-                if mold["mold_id"] == injection["engineering_mold_id"]:
+                if mold["mold_id"] == injection["engineering_mold_id"] or injection["engineering_mold_id"] in run_ids:
                     matched.append((injection_index, injection))
                     used_injections.add(injection_index)
                 continue
@@ -1571,6 +1572,10 @@ def _populate_engineering_mold_template(
             applied_templates[row_index] = template
 
             injection = _matching_injection_for_part(part, injections, part_index, strict=huadeng_part)
+            if mold.get("edu_runs"):
+                run = next((r for r in mold["edu_runs"] if any(p.get("source_row") == part.get("source_row") for p in r.get("parts", []))), {})
+                run_id = f"{mold.get('mold_id')}/edu/{run.get('id')}"
+                injection = next((r for r in injections if r.get("engineering_mold_id") == run_id), run)
             if huadeng_part and not injection:
                 injection = {"material": part.get("material", ""), "grade": part.get("material_type", ""),
                              "net_weight_g": part.get("unit_net_weight_g"), "sets": part.get("quantity"),
@@ -1857,9 +1862,7 @@ def _write_transport_inputs(sheet, start_row, routes, sales_section, cuft_ref, q
 
 
 def _is_huaxing_edu(quote):
-    return getattr(quote, "factory_id", "") == "huaxing" and re.fullmatch(
-        r"edu(?:[\s-]*science)?", _plain_text(getattr(quote, "customer", "")), re.IGNORECASE
-    ) is not None
+    return is_edu(getattr(quote, "factory_id", ""), getattr(quote, "customer", ""))
 
 
 def _highlight_edu_route_prices(sheet, routes, first_column, pricing_by_moq):
@@ -2251,7 +2254,7 @@ def _build_summary_sheet(
         molding_material_breakdown.get("total_hkd"),
         _float_value(t1.get("material"), legacy_molding_material),
     )
-    molding_labor = t3.get("injection_labor", 0.0)
+    molding_labor = _float_value(rr2_cost_summary.get("raw_injection_labor_hkd"), t3.get("injection_labor", 0.0))
     molding_blow = t1.get("blow", 0.0)
     molding_adjustment = (
         _float_value(cost_context.get("molding_hkd"))
@@ -3213,11 +3216,16 @@ def _build_summary_sheet(
     pricing_end_row = pricing_rows[-1]["included_row"]
     pricing_by_moq = {int(row["moq"]): row for row in pricing_rows}
     active_pricing = pricing_by_moq.get(int(active_tier["moq"]), pricing_rows[-1])
+    edu_route_column = None
     if edu_molding_detail_indices:
         sheet._quote_output_price_cell = f"D{active_pricing['quote_row']}"
     if is_edu and rendered_route_fee_rows:
         sheet._edu_offer_cells = {}
         _highlight_edu_route_prices(sheet, route_rows, route_start_column, pricing_by_moq)
+        selected = sheet._edu_offer_cells.get(str(active_pricing["moq"]), [])
+        if len(selected) == 1:
+            edu_route_column = sheet[selected[0]].column_letter
+            sheet._quote_output_price_cell = selected[0]
         sheet._edu_amount_cells = [
             f"D{row}" for row in range(detail_start_row, detail_data_end_row + 1)
         ] + [f"D{subtotal_row}", f"E{mold_total_row}"]
@@ -3366,8 +3374,8 @@ def _build_summary_sheet(
         first_header_row,
         ["旺季价", "货价", "料价", "吹气", "搪胶", "车发", "车衣", "五金", "电子", "马达", "吸塑", "彩盒/内卡"],
         [
-            "按出厂货价核",
-            f"=D{active_pricing['quote_row']}",
+            f"按 {route_rows[sheet[selected[0]].column - route_start_column].get('name', '')} 货价核" if edu_route_column else "按出厂货价核",
+            f"={edu_route_column or 'D'}{active_pricing['quote_row']}",
             sum_category(f"E{first_header_row}"),
             sum_category(f"F{first_header_row}"),
             sum_category(f"G{first_header_row}"),
@@ -3400,8 +3408,8 @@ def _build_summary_sheet(
             sum_category(f"H{second_header_row}"),
             sum_category(f"I{second_header_row}"),
             sum_category(f"J{second_header_row}"),
-            0.0,
-            0.0,
+            f"={edu_route_column}{freight_row}" if edu_route_column and freight_row else 0.0,
+            f"={edu_route_column}{lifting_row}" if edu_route_column and lifting_row else 0.0,
             f"=D{first_value_row}*$Q$6",
             (
                 f"=SUM(E{first_value_row}:N{first_value_row},"
@@ -5635,7 +5643,7 @@ def _legacy_attachment_workbook(content: bytes) -> Workbook:
                     if cell.ctype == xlrd.XL_CELL_TEXT:
                         dest.data_type = "s"
                     xf = source.xf_list[cell.xf_index]
-                    dest.number_format = source.format_map[xf.format_key].format_str
+                    dest.number_format = source.format_map[xf.format_key].format_str or 'General'
                     font = source.font_list[xf.font_index]
                     dest.font = Font(name=font.name, size=font.height / 20, bold=bool(font.bold), italic=bool(font.italic))
                     dest.alignment = Alignment(wrap_text=bool(xf.alignment.text_wrapped))
@@ -5787,8 +5795,18 @@ def build_internal_quote_workbook(
     )
     # Downloads retain source formulas; the output view uses saved values only
     # and never exposes source cells as editable quote inputs.
+    from app.services.edu_bom_originals import add_originals_sheet, embed_originals
+    originals = []
+    if manifest.get("edu_original_ids"):
+        attached = {attachment.id: attachment for attachment in attachments or []}
+        for key in manifest["edu_original_ids"]:
+            source = attached.get(key)
+            if source is None:
+                raise ValueError("EDU 成套原件不完整，请重新导入")
+            originals.append((source.file_name, source.content))
+        add_originals_sheet(workbook, originals)
     _append_spreadsheet_attachment_sheets(workbook, attachments or [])
     buffer = BytesIO()
     workbook.save(buffer)
     workbook.close()
-    return buffer.getvalue()
+    return embed_originals(buffer.getvalue(), originals)

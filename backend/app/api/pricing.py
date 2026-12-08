@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -44,6 +44,23 @@ def translate_pricing_descriptions(
         raise HTTPException(status_code=503, detail="本地翻译已被管理员关闭。")
     response.headers["Cache-Control"] = "no-store"
     return translate_quote_descriptions(payload.texts, model_dir=settings.document_translation_model_dir, device=settings.document_translation_device)
+
+
+@router.post("/edu/internal-package")
+def package_edu_quote(internal: UploadFile = File(...), customer: UploadFile = File(...),
+                      db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    from app.services.edu_quote_package import edu_quote_package
+    ensure_permission_in_scope(db, current_user, "customer_price:export_customer_quote", "huaxing", "sales-business")
+    limit = 45 * 1024 * 1024
+    inputs = [file.file.read(limit + 1) for file in (internal, customer)]
+    if any(len(data) > limit for data in inputs):
+        raise HTTPException(413, "EDU 合并输出单份工作簿最大 45 MB")
+    try:
+        content = edu_quote_package(*inputs)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Cache-Control": "no-store"})
 
 
 @router.get("/context", response_model=PricingContext)

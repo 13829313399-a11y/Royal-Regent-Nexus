@@ -61,7 +61,14 @@ export interface EngineeringMoldPartRow {
   output_count: number
   quantity: number
 }
+export interface EduMoldRun {
+  reference_only?: boolean
+  id: string; shot: string; item: string; material: string; material_type: string; color: string
+  machine_code: string; machine_tons: string; quantity: number; target_output: number; theoretical_output: number; cycle_time_seconds: number
+  net_weight_g: number; gross_weight_g: number; cavity: string; remark: string; source_row: number; parts: EngineeringMoldPartRow[]
+}
 export interface EngineeringMoldRow extends QuotePricingMetadata {
+  edu_runs?: EduMoldRun[]
   molding_profile?: 'huadeng_parts_v1'
   mold_id?: string
   legacy_source_key?: string
@@ -210,6 +217,8 @@ export interface ElectronicSummary {
 }
 
 export interface InjectionRow extends Omit<QuotePricingMetadata, 'markup_override'> {
+  edu_run?: boolean
+  edu_theoretical_output?: number
   line_id?: string
   engineering_mold_id?: string
   engineering_parts?: EngineeringMoldPartRow[]
@@ -1421,6 +1430,7 @@ function engineeringMoldParts(row: Record<string, unknown>): EngineeringMoldPart
     const existingId = textValue(part.id).trim()
     const partId = textValue(part.part_id).trim() || (existingId.startsWith('legacy-name:') ? '' : existingId)
     return {
+      ...(part.edu_shot ? { edu_shot: textValue(part.edu_shot), remark: textValue(part.remark), source_row: numberValue(part.source_row) } : {}),
       ...(row.molding_profile === 'huadeng_parts_v1' || 'material_type' in part ? {
         material: textValue(part.material), material_type: textValue(part.material_type),
         machine_code: textValue(part.machine_code),
@@ -1681,6 +1691,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
   if (code === 'engineering') {
     const hasLegacyCartons = Object.prototype.hasOwnProperty.call(source, 'cartons')
     const normalizedMolds: EngineeringMoldRow[] = rows(source.molds).map((row) => ({
+      ...(Array.isArray(row.edu_runs) ? { edu_runs: JSON.parse(JSON.stringify(row.edu_runs)) as EduMoldRun[] } : {}),
       ...(row.molding_profile === 'huadeng_parts_v1' ? { molding_profile: 'huadeng_parts_v1' as const } : {}),
       ...(row.mold_id ? { mold_id: textValue(row.mold_id) } : {}),
       ...(row.legacy_source_key ? { legacy_source_key: textValue(row.legacy_source_key) } : {}),
@@ -1767,6 +1778,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
       ...(source.engineering_prefill_paused === true ? { engineering_prefill_paused: true } : {}),
       injection_loss_rate_percent: injectionLossRate,
       injection_lines: rows(source.injection_lines).map((row) => ({
+        ...(row.edu_run === true ? { edu_run: true, edu_theoretical_output: numberValue(row.edu_theoretical_output) } : {}),
         ...(row.line_id ? { line_id: textValue(row.line_id) } : {}),
         ...(Array.isArray(row.material_choice_for) && (row.material_choice_for.length === 0 || row.material_choice_for.length === 2)
           && row.material_choice_for.every((value) => typeof value === 'string') ? { material_choice_for: [...row.material_choice_for] } : {}),

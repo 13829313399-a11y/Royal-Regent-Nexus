@@ -968,9 +968,10 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       })
       return response.data
     },
-    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string) {
+    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string, eduCompanion?: File) {
       const form = new FormData()
       form.append('file', file)
+      if (eduCompanion) form.append('edu_companion', eduCompanion)
       if (replaceAttachmentId) form.append('replace_attachment_id', replaceAttachmentId)
       if (draft) {
         form.append('draft_payload', JSON.stringify(draft.payload))

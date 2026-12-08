@@ -215,7 +215,7 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
                 section.calculation_json = canonical_json({"status": "stale", "warnings": [_molding_projection_warning()]})
         editable = set()
     context = _cost_context(db, quote, calculation_overrides={"molding": {"status": "stale"}} if projection_pending else None)
-    summary = _rr2_cost_summary([s for s in sections if s.is_required], context, snapshot, quote.qty, factory_id=quote.factory_id)
+    summary = _rr2_cost_summary([s for s in sections if s.is_required], context, snapshot, quote.qty, factory_id=quote.factory_id, customer=quote.customer)
     if quote.module_version == "v4" and quote.final_release_status == "issued":
         summary = _json_object(quote.final_submission_manifest_json).get("rr2_cost_summary", summary)
     if preview is not None:
