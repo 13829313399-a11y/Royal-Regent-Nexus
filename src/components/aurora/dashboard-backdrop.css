@@ -1,0 +1,381 @@
+/* Portal finishes share one upper-left light source. Keep color in the
+ * department artwork and active controls; the surrounding surfaces stay neutral. */
+.app-shell[data-home-experience='aurora-v5'][data-portal-material] {
+  --mineral-canvas: #e1ddd8;
+  --mineral-edge: #30291f20;
+  --mineral-tile: linear-gradient(147deg, #f6f3ef, #eae5e0);
+  --mineral-panel: linear-gradient(147deg, #f6f3ef, #ede8e3);
+  --mineral-titanium: linear-gradient(146deg, #eeeae6f2, #dedad6f7);
+  --mineral-highlight: inset .6px .85px 0 #fffdfadd, inset -.45px -1px 1px #62524715;
+  --mineral-contact: 0 2px 3px -1px #3b312329;
+  --mineral-ambient: 3px 8px 17px -8px #4e403148;
+  --mineral-lift: var(--mineral-contact), var(--mineral-ambient);
+  background-color: var(--mineral-canvas);
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='192' height='192'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.88' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='linear' slope='.07'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Cpath fill='%23827c70' filter='url(%23grain)' d='M0 0h192v192H0z'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 85rem 56rem at 0 0, #f7f4efb8, transparent);
+  background-repeat: repeat, no-repeat;
+
+  & header.topbar-surface {
+    background: var(--mineral-titanium);
+    border-color: var(--mineral-edge);
+    box-shadow: inset 0 -1px 0 #fffaf3b0, 0 2px 5px #42382912, 0 8px 22px -12px #42382945;
+    backdrop-filter: blur(8px);
+  }
+
+  & .topbar-surface .topbar-factory-slot > div {
+    background: linear-gradient(150deg, #e2deda, #ebe7e3);
+    border-color: #4a41351a;
+    box-shadow: inset 0 1px 3px #4a413518, 0 .75px 0 #fffaf3c4;
+  }
+
+  /* Match the specificity of the desktop shell chrome without changing layout. */
+  html body & .sidebar-surface {
+    background: var(--mineral-titanium);
+    border-color: var(--mineral-edge);
+    backdrop-filter: blur(8px);
+    box-shadow: var(--mineral-highlight), 1px 3px 6px -3px #3b31232b, 4px 13px 22px -14px #4e40314a;
+  }
+
+  & .st-board .st-cover {
+    /* Keep the jade badge and its motion; the surround reads as smoked metal. */
+    --light: #91c6a8;
+    background:
+      radial-gradient(ellipse at 80% 64%, #365d53 0%, #233f39 32%, transparent 63%),
+      linear-gradient(122deg, #151b1b 12%, #202a29 64%, #152626);
+    box-shadow: inset 0 1px 0 #c5d0c640, 0 23px 38px -27px #161e1ec9;
+  }
+
+  & .st-board .st-cover::before {
+    opacity: .24;
+  }
+
+  & .st-board .st-orbit {
+    border-color: #bac7bc56;
+  }
+
+  & .st-board .av-focus,
+  & .av-examples .av-panel {
+    background: var(--mineral-panel);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .st-board .av-tasks li:first-child button {
+    background: linear-gradient(151deg, #dfe5df, #eef0e9 70%);
+    border-color: #2b514426;
+    box-shadow: inset 0 1px 0 #ffffffe0;
+  }
+
+  & .st-board .av-tasks li:first-child button:hover {
+    background: linear-gradient(151deg, #d6e2d9, #eaeee8 70%);
+  }
+
+  & .st-board .av-tile {
+    background: var(--mineral-tile);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .st-board .av-tile.st-saved {
+    border-inline-start-color: #7f9c8d;
+  }
+
+  & .st-board .av-tile:is(:hover, :focus-visible) {
+    border-color: #667d7280;
+    box-shadow: var(--mineral-highlight), 0 3px 4px -2px #3b31233d, 4px 13px 22px -9px #4e403153;
+  }
+
+  & .av-filters button[aria-pressed='false'] {
+    background: #fbf9f44d;
+    color: #48534f;
+  }
+
+  & .av-filters button[aria-pressed='false']:hover {
+    background: #fbf9f4dc;
+  }
+}
+
+/* Color still identifies a metric or department; it no longer colors the whole surface. */
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] {
+  & .av-examples {
+    border-color: var(--mineral-edge);
+  }
+
+  & .av-examples h2 span {
+    background: #d9d3cd;
+  }
+
+  & .av-examples .av-metrics article {
+    background: var(--mineral-tile);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .av-examples .av-factories article[data-current='true'] {
+    background: #e2e8e0;
+    box-shadow: inset 0 0 0 1px #648c7d80, var(--mineral-highlight);
+  }
+
+  & .av-examples .av-dial-score circle:first-child {
+    stroke: #d8d2cb;
+  }
+
+  & .av-examples .av-health [role='progressbar'],
+  & .av-examples .av-extras li:not(:last-child)::before {
+    background: #d8d2cb;
+  }
+}
+
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='department'] .av-page.av-department {
+  & .st-intro {
+    /* Same smoked-metal base as the workbench. Keep each instrument's own glow. */
+    background:
+      radial-gradient(ellipse at 79% 107%, color-mix(in srgb, var(--sky) 56%, #202928), transparent 54%),
+      radial-gradient(ellipse at 75% -24%, color-mix(in srgb, var(--horizon) 52%, #202928), transparent 65%),
+      linear-gradient(122deg, #151b1b 12%, #202a29 64%, #152626);
+    box-shadow: inset 0 1px 0 #d8dfd64d, 0 23px 38px -27px #161e1ec9;
+  }
+
+  & .st-directory .st-row {
+    background: var(--mineral-tile);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .st-directory .st-row:not(:has(a)) {
+    background: var(--mineral-panel);
+    box-shadow: var(--mineral-highlight), var(--mineral-contact);
+  }
+
+  & .st-directory .st-row:has(a):is(:hover, :focus-within) {
+    border-color: color-mix(in srgb, var(--accent) 35%, #ddd8d0);
+    box-shadow: var(--mineral-highlight), 0 3px 4px -2px #3b31233d, 4px 13px 22px -9px #4e403153;
+  }
+
+  & .st-directory .home-empty {
+    background: var(--mineral-panel);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+}
+
+/* The tools entry keeps its controls and layout; only its outer surfaces inherit the portal finish. */
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='tools'] .dt-workbench {
+  & .av-tools-heading,
+  & .dt-desk {
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .av-tools-heading {
+    background: var(--mineral-panel);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material] {
+    --mineral-tile: #f1ede8;
+    --mineral-panel: #f2eee9;
+    --mineral-titanium: #e7e3df;
+    background: var(--mineral-canvas);
+    & .topbar-surface .topbar-factory-slot > div {
+      background: #e7e3df;
+    }
+  }
+}
+
+@media print {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material] {
+    --mineral-tile: #fff;
+    --mineral-panel: #fff;
+    --mineral-titanium: #fff;
+    --mineral-highlight: none;
+    --mineral-lift: none;
+    --mineral-contact: none;
+    background: white;
+    html body & .sidebar-surface,
+    & :is(.st-board .st-cover, .st-board .av-tile, header.topbar-surface, .topbar-factory-slot > div, .av-examples .av-panel) {
+      box-shadow: none;
+    }
+    & .topbar-surface .topbar-factory-slot > div {
+      background: white;
+    }
+  }
+}
+
+
+@media print {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='department'] .av-page.av-department {
+    & .st-intro,
+    & .st-directory .st-row:has(a):is(:hover, :focus-within) {
+      box-shadow: none;
+    }
+  }
+}
+
+/* Composition: the inbox is a utility, not a second hero. Let the launch tiles
+ * span the usable width, while the navigation and task panel fit their contents. */
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] {
+  & .st-board .av-focus {
+    --inbox-hairline: #242a211d;
+    align-self: start;
+    min-height: 0;
+    padding: clamp(16px, 2.1cqi, 24px);
+  }
+  & .st-board .av-focus .av-section {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-bottom: 12px;
+  }
+  & .st-board .av-focus .av-section h2 {
+    font-size: 19px;
+  }
+  & .st-board .av-focus h2 b {
+    min-width: 25px;
+    height: 25px;
+    padding-inline: 5px;
+    font-size: 13px;
+    border-radius: 8px;
+    background: #e5ebe4;
+    font-variant-numeric: tabular-nums;
+  }
+  & .st-board .av-focus .av-tasks {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    flex: 0 1 auto;
+  }
+  & .st-board .av-tasks li:first-child button {
+    gap: 5px 10px;
+    padding: 12px 14px;
+    border-radius: 13px;
+    border-color: #35493828;
+    background: linear-gradient(148deg, #e4e9e2, #eef0e9 72%);
+  }
+  & .st-board .av-tasks .st-next {
+    font-size: 11px;
+    letter-spacing: .05em;
+  }
+  & .st-board .av-tasks li:first-child .st-next + span {
+    font-size: 17px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  & .st-board .av-tasks li:first-child small {
+    margin-top: 3px;
+    font-size: 12px;
+  }
+  & .st-board .av-tasks .st-open {
+    background: transparent;
+    color: #075847;
+    border-radius: 0;
+    padding: 0;
+    gap: 5px;
+    line-height: 1.5;
+    font-size: 12px;
+    font-weight: 650;
+  }
+  & .st-board .av-tasks .st-open svg {
+    color: currentColor;
+  }
+  & .st-board .av-tasks li:not(:first-child) {
+    margin: 0;
+    border: 0;
+  }
+  & .st-board .av-tasks li:not(:first-child) + li {
+    border-top: 1px solid var(--inbox-hairline);
+  }
+  & .st-board .av-tasks li:not(:first-child) button {
+    padding: 8px 2px;
+    min-height: 45px;
+    overflow-wrap: anywhere;
+  }
+  & .st-board .av-focus :is(.av-message, .av-loading) {
+    flex: none;
+    min-height: 0;
+    margin: 0;
+    padding: 10px 0;
+    text-align: start;
+    justify-content: start;
+  }
+  & .st-board .av-focus:has(.av-message):not(:has(.av-notice)) {
+    padding-block: 17px;
+  }
+  & .st-board .av-focus .av-message:has(> svg) {
+    position: relative;
+    padding-inline-start: 27px;
+  }
+  & .st-board .av-focus .av-message > svg {
+    position: absolute;
+    inset-inline-start: 0;
+    top: 11px;
+    width: 19px;
+    height: 19px;
+    margin: 0;
+  }
+  & .st-board .av-focus .av-loading i {
+    height: 8px;
+    margin-top: 9px;
+  }
+  & .st-board .av-focus .av-foot {
+    min-height: 35px;
+    margin-top: 7px;
+    padding-top: 7px;
+    border-color: var(--inbox-hairline);
+  }
+  & .st-board .av-launch {
+    padding-top: 0;
+  }
+  & .st-board .av-launch > .av-section {
+    border-bottom: 1px solid var(--mineral-edge);
+    padding-bottom: 10px;
+    margin-bottom: 10px;
+  }
+  & .st-board .av-tile {
+    border-radius: 13px;
+  }
+}
+
+@container dashboard-page (min-width: 860px) {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] {
+    & .st-board {
+      grid-template-columns: minmax(0, 1.92fr) minmax(300px, 1fr);
+      grid-template-rows: auto auto;
+      gap: 24px 22px;
+    }
+    & .st-board .st-cover {
+      align-self: stretch;
+    }
+    & .st-board .av-focus {
+      grid-area: 1 / 2;
+    }
+    & .st-board .av-focus .av-tasks {
+      max-height: 12rem;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: #8b988b transparent;
+    }
+    & .st-board .av-launch {
+      grid-area: 2 / 1 / 3 / -1;
+    }
+    & .st-board .av-launch:not(.st-offices) .av-launch-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+}
+
+@container dashboard-page (min-width: 1250px) {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard']
+    .st-board .av-launch:not(.st-offices) .av-launch-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] .sidebar-surface {
+    height: fit-content;
+    max-height: calc(100dvh - var(--home-topbar-height, 72px) - 36px);
+    align-self: start;
+  }
+}

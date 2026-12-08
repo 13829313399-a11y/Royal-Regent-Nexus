@@ -1,28 +1,42 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
-import { defineComponent, h, nextTick, onMounted, onUnmounted } from 'vue'
-import { createMemoryHistory, createRouter, createWebHistory } from 'vue-router'
+import { defineComponent, h, nextTick, onMounted, ref, onUnmounted } from 'vue'
+import { createMemoryHistory, createRouter, createWebHistory, RouterLink } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Boxes } from '@lucide/vue'
 import AppShell from '@/components/layout/AppShell.vue'
 import ModuleCard from '@/components/modules/ModuleCard.vue'
 import { useHomeAppearance, type HomeAppearance } from '@/composables/useHomeAppearance'
 import { installRouteMotionNavigation } from '../navigation'
+import { useSidebarArtwork } from '../useModuleEntryMotion'
 import type { EnterpriseModule } from '@/data/enterpriseMock'
 
 vi.mock('@/composables/usePresenceHeartbeat', () => ({ usePresenceHeartbeat: vi.fn() }))
 vi.mock('@/components/layout/TopBar.vue', () => ({ default: defineComponent({ template: '<header>Topbar</header>' }) }))
-vi.mock('@/components/layout/SidebarNav.vue', () => ({ default: defineComponent({ template: '<aside>Sidebar</aside>' }) }))
+vi.mock('@/components/layout/SidebarNav.vue', async () => {
+  const { RouterLink } = await import('vue-router')
+  const { useModuleEntryMotion } = await import('../useModuleEntryMotion')
+  return { default: defineComponent({ setup() {
+    const record = useModuleEntryMotion()
+    return () => h('aside', ['/plain', '/alternate', '/'].map(path =>
+      h(RouterLink, { to: path, 'data-sidebar-test': path,
+        onClickCapture: (event: MouseEvent) => record(event, { id: path, icon: Boxes, source: 'sidebar' }, path),
+      }, () => path)))
+  } }) }
+})
 vi.mock('@/components/auth/AuthExperienceShell.vue', () => ({ default: defineComponent({ template: '<div><slot /></div>' }) }))
 
 const entry: EnterpriseModule = { id: 'full', title: 'Full workspace', route: '/full?factory=huakang-a', icon: Boxes, owner: 'QA', summary: 'Test', status: 'ready', statusTone: 'teal', stats: '', statusMetrics: [], children: [], todos: [] }
 let appearance: HomeAppearance
 const mediaListeners = new Set<(event: MediaQueryListEvent) => void>()
 let reduced = false
+const stopArtwork = vi.fn()
+const playArtwork = vi.fn(() => stopArtwork)
 const animations: { target: HTMLElement; frames: Keyframe[]; options: KeyframeAnimationOptions }[] = []
 const cleanup: (() => void)[] = []
 
 beforeEach(() => {
+  playArtwork.mockClear(); stopArtwork.mockClear()
   reduced = false; mediaListeners.clear(); animations.length = 0
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
@@ -45,14 +59,49 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); document.body.innerHTML = ''
 })
 
-async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
+async function setup(options: { anchors?: boolean; native?: boolean; portalHome?: boolean } = {}) {
   const counts = { plainMount: 0, plainUnmount: 0, fullMount: 0, fullUnmount: 0 }
-  const Home = defineComponent({ setup() { appearance = useHomeAppearance(); return () => h('section', { 'data-page': 'home' }, [
-    h('h1', 'Home'), h(ModuleCard, { module: entry, 'data-rr-motion-source': options.anchors ? 'surface' : undefined }),
+  const Home = defineComponent({ setup() {
+    appearance = useHomeAppearance()
+    const artwork = ref<HTMLElement>()
+    if (options.portalHome) useSidebarArtwork(artwork, playArtwork)
+    return () => h('section', { 'data-page': 'home' }, [
+      h('h1', 'Home'), h(ModuleCard, { module: entry, 'data-rr-motion-source': options.anchors ? 'surface' : undefined }),
+      ...(options.portalHome ? [
+        h('div', { ref: artwork, 'data-rr-sidebar-artwork': '' }),
+        h('div', { 'data-rr-sidebar-shelf': '' }, [
+          h('div', { class: 'portal-module-grid' }, [
+            h('article', { class: 'st-row' }, 'First portal card'),
+            h('article', { class: 'st-row' }, 'Second portal card'),
+          ]),
+        ]),
+      ] : []),
   ]) } })
   const Plain = defineComponent({ setup() {
     onMounted(() => counts.plainMount++); onUnmounted(() => counts.plainUnmount++)
-    return () => h('section', { 'data-page': 'plain' }, [h('h1', 'Plain'), h('input', { 'aria-label': 'Plain draft' })])
+    const artwork = ref<HTMLElement>()
+    useSidebarArtwork(artwork, playArtwork)
+    return () => h('section', { 'data-page': 'plain' }, [
+      h('h1', 'Plain'), h('input', { 'aria-label': 'Plain draft' }),
+      h('div', { ref: artwork, 'data-rr-sidebar-artwork': '' }),
+      h('div', { 'data-rr-sidebar-shelf': '' }, [
+        h('div', { class: 'portal-module-grid' }, ['One', 'Two', 'Three'].map(name =>
+          h('article', { class: 'st-row' }, h('button', name)))),
+      ]),
+    ])
+  } })
+  const Dashboard = defineComponent({ setup() {
+    const artwork = ref<HTMLElement>()
+    useSidebarArtwork(artwork, playArtwork)
+    return () => h('div', { 'data-page': 'dashboard' }, [
+      h('h1', 'Dashboard'),
+      h('div', { ref: artwork, class: 'dn-seal', 'data-rr-sidebar-artwork': '' }),
+      h('section', { class: 'av-focus' }, h('button', 'My tasks')),
+      h('div', { class: 'av-launch-grid', 'data-rr-sidebar-shelf': '' }, [
+        h('a', { class: 'av-tile', href: '/plain' }, 'Shortcut A'),
+        h('a', { class: 'av-tile', href: '/alternate' }, 'Shortcut B'),
+      ]),
+    ])
   } })
   const Full = defineComponent({ setup() {
     onMounted(() => counts.fullMount++); onUnmounted(() => counts.fullUnmount++)
@@ -62,13 +111,17 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
         h('h1', { 'data-route-motion-anchor': '' }, 'Full'),
       ]),
       h('input', { 'aria-label': 'Full draft' }), h('button', 'Action'),
+      ...(options.portalHome ? [h(RouterLink, { to: '/modules/production?factory=huakang-a', 'data-return-to-portal': '' }, () => 'Return to portal')] : []),
     ])
   } })
   if (options.native) window.history.replaceState(null, '', '/modules/production?factory=huakang-a')
   const history = options.native ? createWebHistory() : createMemoryHistory()
   const router = createRouter({ history, routes: [
     { path: '/modules/:department', name: 'modules-department', component: Home },
+    { path: '/', name: 'dashboard', component: Dashboard },
+    { path: '/tools', name: 'shared-tool-center', component: Plain },
     { path: '/plain', name: 'plain', component: Plain },
+    { path: '/alternate', name: 'alternate', component: Plain },
     { path: '/full', name: 'full', component: Full, meta: { fullPage: true } },
   ] })
   const nav = installRouteMotionNavigation(router)
@@ -80,6 +133,88 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
 }
 
 describe('real AppShell single-business-tree integration', () => {
+  it('shares the material across dashboard, departments and tools, not business pages', async () => {
+    const { router, wrapper } = await setup()
+    const material = () => wrapper.get('.app-shell').attributes('data-portal-material')
+    expect(material()).toBe('department')
+    for (const factory of ['group', 'huakang-a', 'huakang-b']) {
+      await router.push('/?factory=' + factory); await flushPromises()
+      expect(material()).toBe('dashboard')
+    }
+    for (const department of ['engineering', 'pmc-warehouse', 'production', 'qa', 'qc', 'sales-business', 'accounting']) {
+      await router.push('/modules/' + department + '?factory=huakang-b'); await flushPromises()
+      expect(material()).toBe('department')
+    }
+    await router.push('/tools?factory=huakang-b'); await flushPromises()
+    expect(material()).toBe('tools')
+    await router.push('/tools?factory=huakang-b&mode=merge'); await flushPromises()
+    expect(material()).toBe('tools')
+    await router.push('/plain'); await flushPromises()
+    expect(material()).toBeUndefined()
+  })
+
+  it('uses the real artwork controller and staggers only the visible portal cards', async () => {
+    const { router, wrapper, counts } = await setup()
+    const cancel = holdAnimations()
+    vi.spyOn(performance, 'now').mockReturnValue(20)
+    await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/plain')
+    expect(counts.plainMount).toBe(1)
+    expect(document.querySelectorAll('[data-page]')).toHaveLength(1)
+    expect(animations.map(a => a.target.textContent)).toEqual(['One', 'Two', 'Three'])
+    expect(animations.map(a => a.options.delay)).toEqual([0, 38, 76])
+    expect(animations.every(a => a.frames[0]?.translate === '0 26px' && a.frames[1]?.translate === '0 0')).toBe(true)
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(document.querySelector('.rr-route-motion')).toBeNull()
+    expect(document.querySelector('button')?.disabled).toBe(false)
+    document.dispatchEvent(new WheelEvent('wheel', { bubbles: true }))
+    expect(stopArtwork).toHaveBeenCalledOnce()
+    expect(cancel).toHaveBeenCalledTimes(3)
+    await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
+    await flushPromises()
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(animations).toHaveLength(3)
+  })
+
+  it('stages dashboard shortcut tiles and the seal, leaving the task panel untouched', async () => {
+    const { router, wrapper } = await setup()
+    vi.spyOn(performance, 'now').mockReturnValue(20)
+    await wrapper.get('[data-sidebar-test="/"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('dashboard')
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(animations.map(a => a.target.textContent)).toEqual(['Shortcut A', 'Shortcut B'])
+    expect(animations.map(a => a.options.delay)).toEqual([0, 38])
+    expect(wrapper.get('.av-focus button').text()).toBe('My tasks')
+    await wrapper.get('[data-sidebar-test="/"]').trigger('click')
+    await flushPromises()
+    expect(playArtwork).toHaveBeenCalledOnce()
+  })
+
+  it('does not stage portal content on rejected, reduced-motion, or programmatic navigation', async () => {
+    const { router, wrapper } = await setup()
+    const reject = router.beforeEach(to => to.path !== '/plain')
+    await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).not.toBe('/plain')
+    expect(animations).toHaveLength(0)
+    expect(playArtwork).not.toHaveBeenCalled()
+    reject()
+    await router.push('/plain')
+    await flushPromises()
+    expect(animations.some(a => a.target.classList.contains('st-row'))).toBe(false)
+    expect(playArtwork).not.toHaveBeenCalled()
+    const previous = animations.length
+    reduced = true
+    for (const listener of mediaListeners) listener({ matches: true } as MediaQueryListEvent)
+    await wrapper.get('[data-sidebar-test="/alternate"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/alternate')
+    expect(animations).toHaveLength(previous)
+    expect(playArtwork).not.toHaveBeenCalled()
+  })
+
   it('immediately replaces standard/fullPage content; query/hash preserve input and instances', async () => {
     const { router, counts } = await setup()
     await router.push('/plain?factory=huakang-a'); await flushPromises()
@@ -161,7 +296,8 @@ describe('real AppShell single-business-tree integration', () => {
     const count = animations.length
     await router.push('/plain?factory=huakang-a'); await flushPromises()
     expect(animations).toHaveLength(count)
-    reduced = false; for (const listener of mediaListeners) listener({ matches: false } as MediaQueryListEvent)
+    playArtwork.mockClear(); stopArtwork.mockClear()
+  reduced = false; for (const listener of mediaListeners) listener({ matches: false } as MediaQueryListEvent)
     document.dispatchEvent(new Event('visibilitychange')); await nextTick()
     expect(animations).toHaveLength(count)
   })
@@ -254,6 +390,26 @@ describe('V2 alongside the existing route host', () => {
     expect((document.activeElement as HTMLElement).dataset.routeEntryId).toBe('full')
     expect(animations.filter(a => a.target.matches('.rr-spatial-plane'))).toHaveLength(2)
   })
+  it.each(['module link', 'browser back'])('stages the same portal entrance on %s without a return overlay', async exit => {
+    vi.stubEnv('VITE_ROUTE_MOTION_V2_ENABLED', 'true')
+    vi.spyOn(performance, 'now').mockReturnValue(10)
+    holdAnimations()
+    const { router, wrapper } = await setup({ native: true, anchors: true, portalHome: true })
+    await wrapper.get('[data-route-entry-id="full"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('full')
+    animations.length = 0
+    if (exit === 'browser back') await back(router)
+    else await wrapper.get('[data-return-to-portal]').trigger('click')
+    await flushPromises(); await nextPaint(); await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe(homePath)
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(animations.map(a => a.target.textContent)).toEqual(['First portal card', 'Second portal card'])
+    expect(animations.map(a => a.options.delay)).toEqual([0, 38])
+    expect(document.querySelector('.rr-route-motion')).toBeNull()
+    if (exit === 'browser back') expect((document.activeElement as HTMLElement).dataset.routeEntryId).toBe('full')
+  })
+
   it('never restores focus to a newly inert home card', async () => {
     vi.stubEnv('VITE_ROUTE_MOTION_V2_ENABLED', 'true')
     const { router, wrapper } = await setup({ native: true })

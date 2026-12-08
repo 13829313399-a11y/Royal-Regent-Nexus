@@ -567,12 +567,6 @@
 /* Navigation shell and dashboard. */
 html body .app-shell[data-home-experience='aurora-v5'] {
   background: radial-gradient(ellipse at 25% 0%, #e4f3f1, transparent 47%), #f5f7fa;
-  &:has(.av-department[data-department='production']) {
-    background: radial-gradient(ellipse at 30% 0%, #fcf3e7, transparent 47%), #f6f7f9;
-  }
-  &:has(.av-department[data-department='qc']) {
-    background: radial-gradient(ellipse at 30% 0%, #e4effe, transparent 47%), #f5f7fa;
-  }
   & .topbar-surface {
     background-color: #ffffffec;
     border-color: #dce5e9;

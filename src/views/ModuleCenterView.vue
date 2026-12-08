@@ -14,7 +14,7 @@ import { useHomeAppearance } from '@/composables/useHomeAppearance'
 import { useVisibleModules } from '@/composables/useVisibleModules'
 import { useAppStore } from '@/stores/app'
 import CuttingAcceptanceNotice from '@/features/cutting-operations/CuttingAcceptanceNotice.vue'
-import { useRouteEntryOwnership } from '@/features/route-motion/useModuleEntryMotion'
+import { useRouteEntryOwnership, useSidebarArtwork } from '@/features/route-motion/useModuleEntryMotion'
 const route = useRoute(),
   appStore = useAppStore(),
   identity = useIdentityScope()
@@ -37,7 +37,9 @@ const catalogKey = computed(() =>
   JSON.stringify([identity.value, scene.value, visibleModules.value.map((m) => [m.id, m.route, m.href])]),
 )
 const { density, effectiveMotion } = useHomeAppearance()
-const { canvas, aim, leave, lost } = useInstrument(scene, effectiveMotion, ref(true))
+const artwork = ref<HTMLElement>()
+const { canvas, aim, leave, lost, arrive } = useInstrument(scene, effectiveMotion, ref(true))
+useSidebarArtwork(artwork, arrive)
 watch(scene, (id) => appStore.setActiveDepartment(id), { immediate: true })
 </script>
 <template>
@@ -61,7 +63,7 @@ watch(scene, (id) => appStore.setActiveDepartment(id), { immediate: true })
         @pointerleave="leave"
         @pointercancel="leave"
       >
-        <div class="st-banner-art" aria-hidden="true">
+        <div ref="artwork" class="st-banner-art" data-rr-sidebar-artwork aria-hidden="true">
           <svg viewBox="0 0 1200 280" preserveAspectRatio="none" fill="none" focusable="false">
             <defs>
               <linearGradient id="st-beam" x1="0" y1="0" x2="1" y2="0">

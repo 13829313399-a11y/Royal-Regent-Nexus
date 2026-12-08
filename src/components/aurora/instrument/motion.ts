@@ -39,6 +39,7 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     columns = 1,
     previous = -1
   let cancelWarm = () => {}
+  let arrival: { elapsed: number } | undefined
   const wrap = () => canvas.value?.parentElement
   const allowed = () => enabled.value && motion.value !== 'off' && !document.hidden
   function schedule() {
@@ -47,6 +48,7 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
   function reset() {
     cancelAnimationFrame(raf)
     raf = last = 0
+    arrival = undefined
     dirty = false
     previous = -1
     for (const a of [horizontal, vertical, spread]) Object.assign(a, axis())
@@ -197,6 +199,12 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
       return
     }
     const dt = last ? Math.min(0.06, (now - last) / 1000) : 1 / 60
+    // The opening owns rendered spring time, not wall time spent decoding an
+    // atlas or painting the new route. A stalled first frame cannot eat the cue.
+    if (arrival) {
+      arrival.elapsed += dt
+      if (arrival.elapsed >= 0.5) spread.target = 0
+    }
     last = now
     const ax = step(horizontal, dt, 16),
       ay = step(vertical, dt, 16),
@@ -210,7 +218,24 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     else if (!spread.value) reset()
     else last = 0
   }
+  // Route arrival drives the very same spread spring, atlas and poster as hover.
+  // Actual pointer intent takes over without clearing the spring's velocity.
+  function arrive() {
+    const el = canvas.value
+    if (!el || !allowed() || motion.value !== 'expressive' || spread.target || arrival) return
+    const width = el.getBoundingClientRect().width
+    if (!width) return
+    const pulse = { elapsed: 0 }
+    arrival = pulse
+    resize(width)
+    horizontal.target = vertical.target = 0
+    spread.target = 1
+    prepare()
+    schedule()
+    return () => { if (arrival === pulse) reset() }
+  }
   function leave() {
+    if (arrival) return
     horizontal.target = vertical.target = spread.target = 0
     if (spread.value || raf) schedule()
   }
@@ -226,6 +251,7 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
       if (spread.target) leave()
       return
     }
+    arrival = undefined
     resize(r.width)
     spread.target = t * t * (3 - 2 * t)
     horizontal.target = clamp(x) * spread.target
@@ -245,14 +271,18 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     }
   }
   watch([canvas, kind, enabled, motion], restart, { flush: 'post' })
+  function blur() {
+    if (arrival) reset()
+    else leave()
+  }
   onMounted(() => {
-    window.addEventListener('blur', leave)
+    window.addEventListener('blur', blur)
     document.addEventListener('visibilitychange', visibility)
   })
   onScopeDispose(() => {
-    window.removeEventListener('blur', leave)
+    window.removeEventListener('blur', blur)
     document.removeEventListener('visibilitychange', visibility)
     dispose()
   })
-  return { canvas, aim, leave, lost: restart }
+  return { canvas, aim, leave, arrive, lost: restart }
 }

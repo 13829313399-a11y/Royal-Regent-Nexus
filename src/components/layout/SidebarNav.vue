@@ -320,7 +320,7 @@ onBeforeUnmount(() => {
             :key="`${group.label}-${item.label}`"
             :to="getNavigationTarget(item)"
             :data-route-entry-id="`nav:${group.label}:${item.to}`"
-            @click.capture="recordEntry($event, { id: item.to, icon: item.icon }, getNavigationTarget(item))"
+            @click.capture="recordEntry($event, { id: item.to, icon: item.icon, source: 'sidebar' }, getNavigationTarget(item))"
             class="sidebar-nav-link group relative flex h-10 items-center gap-3 overflow-hidden rounded-lg px-3 text-sm transition-[color,background-color,box-shadow] duration-150 lg:justify-center lg:px-0 2xl:justify-start 2xl:px-3"
             :class="
               isActive(item, group.label)
