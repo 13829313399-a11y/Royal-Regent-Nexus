@@ -1,29 +1,40 @@
-/* Dashboard only. Mineral backdrop, satin surfaces, one colored focal point. */
+/* Dashboard finishes share one upper-left light source. Keep color in the
+ * jade artwork and active controls; the surrounding surfaces stay neutral. */
 .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
-  --mineral-canvas: #e7e3dc;
-  --mineral-edge: #27342b1c;
-  --mineral-tile: linear-gradient(174deg, #fbfaf6, #f1efea);
-  --mineral-panel: linear-gradient(156deg, #fffdf7ed, #ecebe6ed);
-  --mineral-nav: #f4f2ecf5;
-  --mineral-highlight: inset 0 1px 0 #fffdf8;
-  --mineral-lift: 0 19px 29px -24px #1b2424a3, 0 3px 6px -4px #1b24243a;
+  --mineral-canvas: #e1ddd8;
+  --mineral-edge: #30291f20;
+  --mineral-tile: linear-gradient(147deg, #f6f3ef, #eae5e0);
+  --mineral-panel: linear-gradient(147deg, #f6f3ef, #ede8e3);
+  --mineral-titanium: linear-gradient(146deg, #eeeae6f2, #dedad6f7);
+  --mineral-highlight: inset .6px .85px 0 #fffdfadd, inset -.45px -1px 1px #62524715;
+  --mineral-contact: 0 2px 3px -1px #3b312329;
+  --mineral-ambient: 3px 8px 17px -8px #4e403148;
+  --mineral-lift: var(--mineral-contact), var(--mineral-ambient);
   background-color: var(--mineral-canvas);
   background-image:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='144' height='144'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.68' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='linear' slope='.12'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Cpath fill='%23827c70' filter='url(%23grain)' d='M0 0h144v144H0z'/%3E%3C/svg%3E"),
-    radial-gradient(ellipse 67rem 52rem at 65% 2rem, #fff9ee 1%, #fff9ee1a 72%, transparent),
-    linear-gradient(118deg, #d8d4cb 2%, #e3dfd6 15%, #dedad2 27%, #f2efe6 56%, #e3e1d9 74%, #d7d9d4 100%);
-  background-repeat: repeat, no-repeat, no-repeat;
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='192' height='192'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.88' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='linear' slope='.07'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Cpath fill='%23827c70' filter='url(%23grain)' d='M0 0h192v192H0z'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 85rem 56rem at 0 0, #f7f4efb8, transparent);
+  background-repeat: repeat, no-repeat;
 
-  & .topbar-surface {
-    background: #faf8f1f5;
-    border-color: #272c2324;
-    box-shadow: var(--mineral-highlight);
+  & header.topbar-surface {
+    background: var(--mineral-titanium);
+    border-color: var(--mineral-edge);
+    box-shadow: inset 0 -1px 0 #fffaf3b0, 0 2px 5px #42382912, 0 8px 22px -12px #42382945;
+    backdrop-filter: blur(8px);
   }
 
-  & .sidebar-surface {
-    background: var(--mineral-nav);
+  & .topbar-surface .topbar-factory-slot > div {
+    background: linear-gradient(150deg, #e2deda, #ebe7e3);
+    border-color: #4a41351a;
+    box-shadow: inset 0 1px 3px #4a413518, 0 .75px 0 #fffaf3c4;
+  }
+
+  /* Match the specificity of the desktop shell chrome without changing layout. */
+  html body & .sidebar-surface {
+    background: var(--mineral-titanium);
     border-color: var(--mineral-edge);
-    box-shadow: var(--mineral-highlight), 0 13px 32px -27px #282c25ad;
+    backdrop-filter: blur(8px);
+    box-shadow: var(--mineral-highlight), 1px 3px 6px -3px #3b31232b, 4px 13px 22px -14px #4e40314a;
   }
 
   & .st-board .st-cover {
@@ -63,7 +74,7 @@
   & .st-board .av-tile {
     background: var(--mineral-tile);
     border-color: var(--mineral-edge);
-    box-shadow: var(--mineral-highlight), 0 3px 7px -5px #23292260;
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
   }
 
   & .st-board .av-tile.st-saved {
@@ -71,8 +82,8 @@
   }
 
   & .st-board .av-tile:is(:hover, :focus-visible) {
-    border-color: #899b91;
-    box-shadow: var(--mineral-highlight), 0 7px 17px -13px #283d34a6;
+    border-color: #667d7280;
+    box-shadow: var(--mineral-highlight), 0 3px 4px -2px #3b31233d, 4px 13px 22px -9px #4e403153;
   }
 
   & .av-filters button[aria-pressed='false'] {
@@ -87,12 +98,12 @@
 
 @media (prefers-reduced-transparency: reduce) {
   .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
-    --mineral-tile: #fbfaf6;
-    --mineral-panel: #faf8f3;
-    --mineral-nav: #f4f2ec;
-    background: #e7e3dc;
-    & .topbar-surface {
-      background: #faf8f1;
+    --mineral-tile: #f1ede8;
+    --mineral-panel: #f2eee9;
+    --mineral-titanium: #e7e3df;
+    background: var(--mineral-canvas);
+    & .topbar-surface .topbar-factory-slot > div {
+      background: #e7e3df;
     }
   }
 }
@@ -101,11 +112,16 @@
   .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
     --mineral-tile: #fff;
     --mineral-panel: #fff;
+    --mineral-titanium: #fff;
     --mineral-highlight: none;
     --mineral-lift: none;
     background: white;
-    & :is(.st-board .st-cover, .st-board .av-tile, .sidebar-surface, .topbar-surface) {
+    html body & .sidebar-surface,
+    & :is(.st-board .st-cover, .st-board .av-tile, header.topbar-surface, .topbar-factory-slot > div) {
       box-shadow: none;
+    }
+    & .topbar-surface .topbar-factory-slot > div {
+      background: white;
     }
   }
 }
