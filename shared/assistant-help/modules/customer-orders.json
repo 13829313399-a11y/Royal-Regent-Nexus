@@ -40,12 +40,12 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def ship",
-        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
+        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def ship",
-        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
+        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
       },
       {
         "path": "backend/app/api/customer_order_ledger.py",
@@ -55,7 +55,7 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def dispatch",
-        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
+        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
       },
       {
         "path": "backend/app/services/cutting_orders.py",
@@ -340,7 +340,7 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def _apply_jakks_cancellation",
-        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
+        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
       },
       {
         "path": "backend/app/services/customer_order_jakks_unified.py",
@@ -359,7 +359,7 @@
       }
     ],
     "knowledge_version": "2026-12-03-dickie-suffix-location",
-    "verified_commit": "7b650f7a",
+    "verified_commit": "95bf2f87",
     "status": "verified"
   }
 ]

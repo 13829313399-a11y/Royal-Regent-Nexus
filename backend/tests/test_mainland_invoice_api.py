@@ -54,7 +54,8 @@ def test_invoice_api_auth_scope_templates_and_rollout(monkeypatch, tmp_path, mod
                 response = client.get(f"/api/mainland-invoices/templates/{key}", params={"factory_id": factory})
                 assert response.content == b"PK-test-private-" + factory.encode()
                 assert "no-store" in response.headers["cache-control"]
-        for factory in ("group", "huakang-c", "huaxing", "huadeng", "xingxin", "../huakang-a"):
+        assert client.get(endpoint, params={"factory_id": "huadeng"}).json()['templates']['/hdd-ledger-tpl.xlsx'] == 'hd-ledger'
+        for factory in ("group", "huakang-c", "xingxin", "../huakang-a"):
             assert client.get(endpoint, params={"factory_id": factory}).status_code == 422
         assert client.get("/api/mainland-invoices/templates/d-maxx", params={"factory_id": "huakang-a"}).status_code == 404
         assert client.get("/api/mainland-invoices/templates/unknown", params={"factory_id": "huakang-a"}).status_code == 404
@@ -70,10 +71,22 @@ def test_invoice_api_auth_scope_templates_and_rollout(monkeypatch, tmp_path, mod
             active_permission_codes=frozenset({permission}), permission_catalog_loaded=True,
         )
         main.app.dependency_overrides[auth.get_current_user] = lambda: scoped
+        original_scoped = scoped
+        for factory in ("huaxing", "huadeng"):
+            own_grant = replace(grant, factory_id=factory)
+            scoped = replace(original_scoped, grants=(own_grant,), factory_scopes=(factory,))
+            assert client.get(endpoint, params={"factory_id": factory}).status_code == 200
+            other = "huadeng" if factory == "huaxing" else "huaxing"
+            assert client.get(endpoint, params={"factory_id": other}).status_code == 403
+            foreign_key = next(iter(api.TEMPLATES[other]))
+            assert client.get(f"/api/mainland-invoices/templates/{foreign_key}", params={"factory_id": factory}).status_code == 404
+            scoped = replace(scoped, grants=(replace(own_grant, department="sales-business"),))
+            assert client.get(endpoint, params={"factory_id": factory}).status_code == 403
+        scoped = original_scoped
         assert client.get(endpoint, params={"factory_id": "huakang-a"}).json()["user_id"] == scoped.id
         scoped = replace(scoped, identity={"employment_epoch": 2})
         assert client.get(endpoint, params={"factory_id": "huakang-a"}).json()["employment_epoch"] == 2
-        for factory in ("huakang-b", "huakang-d"):
+        for factory in ("huakang-b", "huakang-d", "huaxing", "huadeng"):
             assert client.get(endpoint, params={"factory_id": factory}).status_code == 403
             assert client.get("/api/mainland-invoices/templates/b-trade", params={"factory_id": factory}).status_code == 403
         scoped = replace(scoped, grants=(replace(grant, department="sales-business"),))

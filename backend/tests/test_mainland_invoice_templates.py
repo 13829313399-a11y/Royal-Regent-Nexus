@@ -22,7 +22,8 @@ def test_private_template_preparation_does_not_overwrite_or_copy_into_git(tmp_pa
     destination = tmp_path / "private-v1"
     module.prepare(source, destination)
     manifest = json.loads((destination / "manifest.json").read_text())
-    assert len(manifest) == 16
+    assert len(manifest) == 40
+    assert {entry['factory_id'] for entry in manifest} == {'huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'}
     assert destination.stat().st_mode & 0o777 == 0o700
     for entry in manifest:
         target = destination / entry["factory_id"] / entry["file_name"]

@@ -9,7 +9,7 @@ const app = useAppStore()
 const auth = useAuthStore()
 app.setActiveDepartment('accounting')
 const factory = computed(() => app.activeFactory.id)
-const supported = computed(() => ['huakang-a', 'huakang-b', 'huakang-d'].includes(factory.value))
+const supported = computed(() => ['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'].includes(factory.value))
 const allowed = computed(() => auth.can('mainland_invoice:generate', factory.value, 'accounting'))
 const frameKey = computed(() => [factory.value, auth.currentUser?.id ?? '', auth.currentUser?.identity?.employment_epoch ?? 1].join(':'))
 const source = computed(() => '/mainland-invoice/?factory_id=' + encodeURIComponent(factory.value))
@@ -20,7 +20,7 @@ const source = computed(() => '/mainland-invoice/?factory_id=' + encodeURICompon
     department-to="/modules/accounting" department-label="会计部模块中心">
     <template #icon><FileSpreadsheet aria-hidden="true" /></template>
     <section v-if="!supported" class="rounded-xl border bg-white p-8" role="status">
-      第一版仅开放华康 A、B、D。兴信不接入，其他厂区暂未开放。
+      支持华兴、华登及华康 A、B、D。请选择对应厂区；华康 C 暂未开放，兴信不接入。
     </section>
     <section v-else-if="!allowed" class="rounded-xl border bg-white p-8" role="status">
       当前账号没有本厂区大陆发票权限，请管理员按厂区与会计部授予权限。

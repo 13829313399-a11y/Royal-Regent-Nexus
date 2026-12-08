@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { assertOperationAllowed, downloadBuffer, invalidateSession, loadPrivateTemplate, startSession } from './session.js'
+import { assertOperationAllowed, downloadBuffer, downloadZip, invalidateSession, loadPrivateTemplate, startSession } from './session.js'
 
 const context = (factory = 'huakang-a') => ({
   factory_id: factory, user_id: 'user-a', employment_epoch: 1, templates: { '/hka-tpl/华康A-zuru.xlsx': 'a-zuru' },
@@ -16,10 +16,26 @@ const response = (data) => new Response(JSON.stringify(data), { headers: { 'Cont
 
 describe('private invoice session', () => {
   it('rejects unsupported factories before fetching', async () => {
-    for (const factory of ['group', 'huakang-c', 'huaxing', 'xingxin', null]) {
-      await expect(startSession(factory)).rejects.toThrow('第一版')
+    for (const factory of ['group', 'huakang-c', 'xingxin', null]) {
+      await expect(startSession(factory)).rejects.toThrow('请选择')
     }
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it.each(['huaxing', 'huadeng'])('starts an isolated session for %s and rejects foreign templates', async factory => {
+    const path = factory === 'huaxing' ? '/hx-tpl/华兴-套打.xlsx' : '/hdd-ledger-tpl.xlsx'
+    fetchMock.mockImplementation(async () => response({ ...context(factory), templates: { [path]: 'own-template' } }))
+    await startSession(factory)
+    expect((await assertOperationAllowed()).factoryId).toBe(factory)
+    await expect(loadPrivateTemplate('/hka-tpl/华康A-zuru.xlsx')).rejects.toThrow('不属于')
+  })
+  it('does not download a ZIP when source selection changed while rechecking authorization', async () => {
+    fetchMock.mockResolvedValue(response(context('huadeng')))
+    await startSession('huadeng')
+    let current = true
+    fetchMock.mockImplementation(async () => { current = false; return response(context('huadeng')) })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click')
+    await expect(downloadZip([{ fileName: 'test.xlsx', buffer: new Uint8Array([1]) }], 'test.zip', { isCurrent: () => current })).rejects.toThrow('筛选已变化')
+    expect(click).not.toHaveBeenCalled()
   })
   it('does not fetch a different factory template or fall back to a public path', async () => {
     fetchMock.mockResolvedValue(response(context()))

@@ -2,9 +2,11 @@ import { useEffect, useState } from 'react'
 import FactoryHka from './pages/FactoryHka'
 import FactoryHkb from './pages/FactoryHkb'
 import FactoryHkd from './pages/FactoryHkd'
+import FactoryHxg from './pages/FactoryHxg'
+import FactoryHdd from './pages/FactoryHdd'
 import { assertOperationAllowed, invalidateSession, startSession } from './lib/session.js'
 
-const pages = { 'huakang-a': FactoryHka, 'huakang-b': FactoryHkb, 'huakang-d': FactoryHkd }
+const pages = { 'huakang-a': FactoryHka, 'huakang-b': FactoryHkb, 'huakang-d': FactoryHkd, huaxing: FactoryHxg, huadeng: FactoryHdd }
 type Factory = keyof typeof pages
 
 export default function App() {

@@ -14,10 +14,11 @@ describe('mainland invoice integration boundaries', () => {
     const invoice = accounting.at(-1)!
     expect(invoice.owner).toBe('会计部')
     expect(invoice.route).toBe('/modules/accounting/mainland-invoice')
-    expect(invoice.factoryIds).toEqual(['huakang-a', 'huakang-b', 'huakang-d'])
+    expect(invoice.factoryIds).toEqual(['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'])
     expect(invoice.permissions).toEqual(['mainland_invoice:generate'])
     expect(invoice.permissionDepartment).toBe('accounting')
-    expect(invoice.strictAccess).toBe(true)
+    // Catalog visibility does not grant access; unauthorized entries are locked.
+    expect(invoice.strictAccess).not.toBe(true)
     for (const [department, registry] of Object.entries(departmentModuleRegistry)) {
       if (department !== 'accounting') {
         expect(registry.modules.some(module => module.id === 'mainland-invoice')).toBe(false)

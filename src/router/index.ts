@@ -237,6 +237,7 @@ const routes: RouteRecordRaw[] = [
       requiresAuth: true,
       permissions: ['mainland_invoice:generate'],
       permissionDepartment: 'accounting',
+      permissionFactoryContext: true,
       enforcePermissions: true,
       strictPermissions: true,
     },

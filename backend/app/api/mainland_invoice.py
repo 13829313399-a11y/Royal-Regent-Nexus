@@ -11,7 +11,7 @@ from app.db import get_db
 from app.services.auth import AuthContext, can, get_current_user
 
 router = APIRouter(prefix="/api/mainland-invoices", tags=["mainland-invoices"])
-Factory = Literal["huakang-a", "huakang-b", "huakang-d"]
+Factory = Literal["huakang-a", "huakang-b", "huakang-d", "huaxing", "huadeng"]
 PERMISSION = "mainland_invoice:generate"
 NO_STORE = {"Cache-Control": "no-store, private", "X-Content-Type-Options": "nosniff"}
 
@@ -38,6 +38,34 @@ TEMPLATES = {
         "d-seasons-huijie": ("hkd-tpl", "华康D-思信（辉捷）.xlsx"),
         "d-seasons-kangyi": ("hkd-tpl", "华康D-思信（康宜）.xlsx"),
         "d-seasons-indonesia": ("hkd-tpl", "华康D-思信印尼（辉捷RRI）.xlsx"),
+    },
+    "huaxing": {
+        "hx-buzz": ("hx-tpl", "华兴-buzz.xlsx"),
+        "hx-edu": ("hx-tpl", "华兴-EDU.xlsx"),
+        "hx-seasons": ("hx-tpl", "华兴-思信.xlsx"),
+        "hx-hongkong": ("hx-tpl", "华兴-香港.xlsx"),
+        "hx-international": ("hx-tpl", "华兴-国际.xlsx"),
+        "hx-trade": ("hx-tpl", "华兴-贸易.xlsx"),
+        "hx-extra-preprinted": ("hx-tpl", "华兴-其他款模费-打印纸.xlsx"),
+        "hx-extra-international": ("hx-tpl", "华兴-其他款模费-国际.xlsx"),
+        "hx-extra-trade": ("hx-tpl", "华兴-其他款模费-贸易.xlsx"),
+        "hx-preprinted": ("hx-tpl", "华兴-套打.xlsx"),
+    },
+    "huadeng": {
+        "hd-international-goods": ("hd-tpl", "华登-国际USD货款.xlsx"),
+        "hd-international-goods-pt": ("hd-tpl", "华登-国际USD货款PT.xlsx"),
+        "hd-international-other": ("hd-tpl", "华登-国际USD其它款.xlsx"),
+        "hd-international-mold": ("hd-tpl", "华登-国际USD模款.xlsx"),
+        "hd-products-usd-goods": ("hd-tpl", "华登-制品USD货款.xlsx"),
+        "hd-products-usd-mold": ("hd-tpl", "华登-制品USD模款.xlsx"),
+        "hd-products-usd-other": ("hd-tpl", "华登-制品USD其它款.xlsx"),
+        "hd-products-hkd-goods": ("hd-tpl", "华登-制品HKD货款.xlsx"),
+        "hd-products-hkd-mold": ("hd-tpl", "华登-制品HKD模款.xlsx"),
+        "hd-products-hkd-other": ("hd-tpl", "华登-制品HKD其它款.xlsx"),
+        "hd-far-east-goods": ("hd-tpl", "华登-远东USD货款.xlsx"),
+        "hd-far-east-mold": ("hd-tpl", "华登-远东USD模款.xlsx"),
+        "hd-far-east-other": ("hd-tpl", "华登-远东USD其它款.xlsx"),
+        "hd-ledger": ("", "hdd-ledger-tpl.xlsx"),
     },
 }
 
@@ -83,7 +111,7 @@ def context(
         "employment_epoch": int((current_user.identity or {}).get("employment_epoch", 1)),
         "mode": "generate-download-only",
         "templates": {
-            "/" + folder + "/" + name: key
+            "/" + "/".join(part for part in (folder, name) if part): key
             for key, (folder, name) in TEMPLATES[factory_id].items()
         },
     }

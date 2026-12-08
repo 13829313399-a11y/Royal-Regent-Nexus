@@ -174,16 +174,16 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def amend",
-        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
+        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def _apply_jakks_cancellation",
-        "sha256": "c5052da7d1d2b193c974a4fd85519a6c6e757839f06a45cea7996c17c6180842"
+        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
       }
     ],
     "knowledge_version": "2026.12.02-order-source-review",
-    "verified_commit": "ba02e15c",
+    "verified_commit": "95bf2f87",
     "status": "verified"
   },
   {
