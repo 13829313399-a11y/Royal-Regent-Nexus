@@ -45,7 +45,7 @@ export function createSidebarPortalArrival(effects: RouteMotionCoordinator) {
     const hide = () => { if (document.hidden) finish() }
     document.addEventListener('visibilitychange', hide)
     effects.own(token, () => document.removeEventListener('visibilitychange', hide))
-    effects.timeout(token, stopArtwork ? 1680 : budget, finish)
+    effects.timeout(token, stopArtwork ? 4200 : budget, finish)
   }
 
   return { register, play, active: () => playing }

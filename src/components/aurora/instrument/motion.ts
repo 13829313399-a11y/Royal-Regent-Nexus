@@ -39,7 +39,7 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     columns = 1,
     previous = -1
   let cancelWarm = () => {}
-  let arrival: { closeAt: number } | undefined
+  let arrival: { elapsed: number } | undefined
   const wrap = () => canvas.value?.parentElement
   const allowed = () => enabled.value && motion.value !== 'off' && !document.hidden
   function schedule() {
@@ -198,8 +198,13 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
       reset()
       return
     }
-    if (arrival && now >= arrival.closeAt) spread.target = 0
     const dt = last ? Math.min(0.06, (now - last) / 1000) : 1 / 60
+    // The opening owns rendered spring time, not wall time spent decoding an
+    // atlas or painting the new route. A stalled first frame cannot eat the cue.
+    if (arrival) {
+      arrival.elapsed += dt
+      if (arrival.elapsed >= 0.5) spread.target = 0
+    }
     last = now
     const ax = step(horizontal, dt, 16),
       ay = step(vertical, dt, 16),
@@ -220,7 +225,7 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     if (!el || !allowed() || motion.value !== 'expressive' || spread.target || arrival) return
     const width = el.getBoundingClientRect().width
     if (!width) return
-    const pulse = { closeAt: performance.now() + 500 }
+    const pulse = { elapsed: 0 }
     arrival = pulse
     resize(width)
     horizontal.target = vertical.target = 0
