@@ -2,6 +2,7 @@ from app.schemas.carton_order_groups import OrderGroupCreate
 from app.schemas.carton_contract_merge import ContractMerge
 from app.schemas.carton_procurement import CartonScheduleOrderSource
 from app.schemas.carton_schedule_batch import ScheduleBatchCreate, ScheduleBatchOrderOut
+from app.services.carton_schedule_summary import ScheduleSummaryFilters
 from typing import Literal
 from datetime import date, datetime
 from decimal import Decimal
@@ -455,6 +456,7 @@ def get_schedule_orders(factory_id: str, offset: int = Query(0, ge=0), limit: in
 
 @router.get("/schedule-summary")
 def get_schedule_summary(factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user),
+                         filters: ScheduleSummaryFilters = Depends(),
                          *, customer_code: str = "", search: str = Query("", max_length=200),
                          queue: Literal["ALL", "ATTENTION", "FUTURE", "ORDERED"] = "ALL",
                          offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
@@ -463,11 +465,52 @@ def get_schedule_summary(factory_id: str, db: Session = Depends(get_db), user: A
     from app.services.carton_schedule_read import schedule_read
     from app.services.carton_schedule_summary import for_read, page
 
-    factory_id = _ensure_permission(db, user, "carton_procurement:read", factory_id)
-    with schedule_read(db, factory_id) as read:
-        context, _ = read_context(db, factory_id)
-        return page(for_read(read), context, customer_code=customer_code, search=search,
-                    queue=queue, offset=offset, limit=limit, expected_version=expected_version)
+    factory = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    with schedule_read(db, factory) as read:
+        context, _ = read_context(db, factory)
+        return page(for_read(read), context, customer_code=customer_code, search=search, queue=queue,
+                    offset=offset, limit=limit, expected_version=expected_version, filters=filters)
+
+
+@router.get("/schedule-summary/export")
+def export_schedule_summary(factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_dashboard import read_context
+    from app.services.carton_procurement_export import FACTORY_NAMES, XLSX_MEDIA_TYPE
+    from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_summary import for_read
+    from app.services.carton_schedule_summary_export import schedule_workbook
+
+    factory = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    with schedule_read(db, factory) as read:
+        context, _ = read_context(db, factory)
+        effective = for_read(read)
+    workbook = schedule_workbook(effective, context)
+    name = FACTORY_NAMES[factory].removesuffix("厂").strip()
+    file_name = f"{name}_全厂最新有效排期_{context.today.isoformat()}.xlsx"
+    return StreamingResponse(workbook, media_type=XLSX_MEDIA_TYPE, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{url_quote(file_name)}",
+        "Cache-Control": "private, no-store",
+    })
+
+
+@router.get("/schedule-summary/item-group")
+def get_schedule_summary_item_group(
+    factory_id: str, customer_code: str, item_no: str, has_inner_box: bool,
+    filters: ScheduleSummaryFilters = Depends(),
+    search: str = Query("", max_length=200), queue: Literal["ALL", "ATTENTION", "FUTURE", "ORDERED"] = "ALL",
+    expected_version: str = Query("", max_length=64), db: Session = Depends(get_db),
+    user: AuthContext = Depends(get_current_user),
+):
+    from app.services.carton_dashboard import read_context
+    from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_summary import for_read, item_group
+
+    factory = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    with schedule_read(db, factory) as read:
+        context, _ = read_context(db, factory)
+        return item_group(for_read(read), context, customer_code=customer_code, item_no=item_no,
+                          has_inner_box=has_inner_box, queue=queue, search=search,
+                          expected_version=expected_version, filters=filters)
 
 
 @router.get("/schedule-summary/source")
@@ -1343,6 +1386,16 @@ def post_schedule_order_marks_bulk(
     current_user: AuthContext = Depends(get_current_user),
 ):
     factory_id = _ensure_permission(db, current_user, "carton_procurement:import", payload.factory_id)
+    if payload.batch_id is None:
+        from app.services.carton_procurement import set_effective_schedule_order_marks
+        from app.services.carton_special_requests import locked_actor
+
+        actor = locked_actor(db, current_user, factory_id)
+        _ensure_permission(db, actor, "carton_procurement:import", factory_id)
+        return set_effective_schedule_order_marks(
+            db, factory_id, [(row.batch_id, row.source_sheet, row.source_row) for row in payload.rows],
+            payload.marked, actor, reason=payload.reason,
+        )
     return set_schedule_order_marks(
         db, factory_id, payload.batch_id,
         [(row.source_sheet, row.source_row) for row in payload.rows],

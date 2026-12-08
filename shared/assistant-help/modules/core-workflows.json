@@ -230,7 +230,7 @@
       {
         "path": "src/views/CartonProcurementView.vue",
         "symbol": "inventoryMoneySummary",
-        "sha256": "328b6677b9ae8b2252c92ade6166342ae8fc9522c0be3f4921b6a1288c4b295a"
+        "sha256": "fd0d253c482532e0329d58037ca2c6d357996a630cace23d553d17b2c0bdf9e2"
       },
       {
         "path": "backend/app/services/carton_inventory_report.py",

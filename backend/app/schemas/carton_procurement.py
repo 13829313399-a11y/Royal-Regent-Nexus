@@ -1506,6 +1506,7 @@ class CartonScheduleOrderMarkRequest(CartonScheduleChangeReviewRequest):
 
 
 class CartonScheduleOrderMarkRow(BaseModel):
+    batch_id: str | None = Field(default=None, min_length=1, max_length=96)
     source_sheet: str = Field(min_length=1, max_length=128)
     source_row: int = Field(ge=1)
 
@@ -1513,9 +1514,17 @@ class CartonScheduleOrderMarkRow(BaseModel):
 class CartonScheduleOrderMarkBulkRequest(BaseModel):
     reason: str = Field(default="", max_length=500)
     factory_id: str = Field(min_length=1, max_length=64)
-    batch_id: str = Field(min_length=1, max_length=96)
+    batch_id: str | None = Field(default=None, min_length=1, max_length=96)
     rows: list[CartonScheduleOrderMarkRow] = Field(min_length=1, max_length=100)
     marked: bool
+
+    @model_validator(mode="after")
+    def require_consistent_batch_coordinates(self):
+        if self.batch_id is None and any(row.batch_id is None for row in self.rows):
+            raise ValueError("跨批选择须为每行提供来源批次")
+        if self.batch_id is not None and any(row.batch_id not in (None, self.batch_id) for row in self.rows):
+            raise ValueError("来源批次与单批次请求不一致")
+        return self
 
 
 class CartonExceptionUpdate(BaseModel):
