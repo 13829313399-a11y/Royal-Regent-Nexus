@@ -13,6 +13,8 @@ import { useFactorySwitch } from '@/components/aurora/switchFactory'
 import LaunchPanel from '@/components/aurora/LaunchPanel.vue'
 import CommandPalette from '@/components/aurora/CommandPalette.vue'
 import { useInstrument } from '@/components/aurora/instrument/motion'
+import { cuttingOperationsRoutes } from '@/features/cutting-operations/routes'
+import { warehouseOperationsRoutes } from '@/features/warehouse-operations/routes'
 import ModuleCenterView from '@/views/ModuleCenterView.vue'
 
 const page = { template: '<div />' }
@@ -36,6 +38,8 @@ async function setup(path = '/?factory=huakang-a') {
       { path: '/modules/production/three-d-printing', name: '3d', component: page },
       { path: '/modules/production/uv-printing/live', name: 'uv', component: page },
       { path: '/modules/qc/inspection-operations', name: 'qc', component: page },
+      ...cuttingOperationsRoutes,
+      ...warehouseOperationsRoutes,
       {
         path: '/restricted',
         name: 'strict',
@@ -54,6 +58,8 @@ async function setup(path = '/?factory=huakang-a') {
         meta: { enforcePermissions: true, permissions: ['restricted:read'] },
       },
       { path: '/via', redirect: { name: 'strict' } },
+      { path: '/loop', redirect: '/loop' },
+      { path: '/empty', name: 'empty', children: [] },
       ...['notifications', 'tools', 'workbench', 'me'].map((name) => ({
         name,
         path: '/' + name,
@@ -149,19 +155,50 @@ describe('home routing and navigation', () => {
   it('distinguishes a readable route from strict access, redirects, invalid routes and cross-factory destinations', async () => {
     const { router, auth } = await setup()
     const check = (path: string) => allowedTarget(router, auth, 'huakang-a', path)
+    router.addRoute({ path: '/unnamed', component: page, meta: router.resolve('/restricted').meta })
     expect(check('/browse')).toBe(true)
     expect(check('/restricted')).toBe(false)
     expect(check('/via')).toBe(false)
+    expect(check('/unnamed')).toBe(false)
     auth.permissions = ['restricted:read']
     expect(check('/via')).toBe(true)
+    expect(check('/unnamed')).toBe(true)
     for (const path of [
       '/restricted?factory=huakang-c',
       '/missing/path',
+      '/loop',
+      '/empty',
       '//external',
       'javascript:x',
       '/modules/qc/missing',
     ])
       expect(check(path)).toBe(false)
+  })
+  it.each([
+    ['production', 'cutting', '裁床部', 'dashboard'],
+    ['pmc-warehouse', 'semi-finished-warehouse', '半成品仓', 'overview'],
+  ])('opens the real %s/%s workspace from the card and search only in Huakang C', async (dept, id, title, landing) => {
+    const { router, app, catalog, options } = await setup(`/modules/${dept}?factory=huakang-c`)
+    app.setActiveFactory('huakang-c')
+    const portal = mount(ModuleCenterView, options)
+    wrappers.push(portal)
+    const card = `[data-route-entry-id="${id}"]`
+    const base = `/modules/${dept}/${id}`
+    const link = portal.get(`${card} a.st-row-main`)
+    expect(link.attributes('href')).toBe(`${base}?factory=huakang-c`)
+    expect(link.text()).not.toContain('仅说明')
+    expect(searchLaunch(catalog.all, title).map((m) => m.to)).toContain(link.attributes('href'))
+    const navigation = new Promise<void>((resolve, reject) => {
+      router.afterEach((_to, _from, failure) => (failure ? reject(failure) : resolve()))
+      router.onError(reject)
+    })
+    await link.trigger('click')
+    await navigation
+    expect(router.currentRoute.value.fullPath).toBe(`${base}/${landing}?factory=huakang-c`)
+    app.setActiveFactory('huakang-a')
+    await router.push(`/modules/${dept}?factory=huakang-a`)
+    expect(portal.find(card).exists()).toBe(false)
+    expect(searchLaunch(catalog.all, title)).toHaveLength(0)
   })
   it('requires one matching factory, including for injection, and never treats group as Huaxing', async () => {
     const { router, app, catalog } = await setup()

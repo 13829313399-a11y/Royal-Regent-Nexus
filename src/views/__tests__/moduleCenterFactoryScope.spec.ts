@@ -38,7 +38,11 @@ vi.mock('vue-router', () => ({
     // Test factory scoping here. The real router and strict permission cases are covered in auroraHome.
     resolve: (path: string) => {
       const url = new URL(path, 'https://example.invalid')
-      return { name:'module', matched:[{path:url.pathname}], query:Object.fromEntries(url.searchParams), meta:{} }
+      return {
+        matched: [{ path: url.pathname, components: { default: { template: '<div />' } } }],
+        query: Object.fromEntries(url.searchParams),
+        meta: {},
+      }
     },
   }),
 }))
@@ -432,11 +436,17 @@ describe('module center factory scope', () => {
       expect(wrapper.get('.st-site').text()).toContain('华康D')
       expect(wrapper.getComponent(PageHeader).props('title')).not.toContain('华兴')
       const huakangDModules = moduleSnapshots(wrapper)
-      // Huakang C discovery workspaces and the Huakang D-only shipping placeholder
-      // are separate from the shared module structure.
+      // Compare shared entries separately from the two factories' distinct catalogs.
       const cSpecific = ['cutting', 'fabric-warehouse', 'semi-finished-warehouse', 'material-handover', 'bom-process']
-      expect(sharedStructure(huakangDModules.filter(module => !['shipping-management', 'bom-process'].includes(module.id))))
+      const dSpecific = ['shipping-management', 'bom-process', 'mainland-invoice']
+      expect(sharedStructure(huakangDModules.filter(module => !dSpecific.includes(module.id))))
         .toEqual(sharedStructure(huakangCModules.filter(module => !cSpecific.includes(module.id))))
+      if (departmentId === 'accounting') {
+        expect(huakangCModules.some(module => module.id === 'mainland-invoice')).toBe(false)
+        const invoice = wrapper.get('[data-route-entry-id="mainland-invoice"]')
+        expect(invoice.text()).toContain('权限待开通')
+        expect(invoice.find('a').exists()).toBe(false)
+      }
       if (departmentId === 'engineering') {
         const generic = departmentModuleRegistry.engineering.modules.find(module => module.id === 'bom-process')!
         expect(huakangDModules.find(module => module.id === generic.id)).toMatchObject({

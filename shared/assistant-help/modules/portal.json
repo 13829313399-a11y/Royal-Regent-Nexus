@@ -60,7 +60,7 @@
       {
         "path": "src/components/aurora/catalog.ts",
         "symbol": "useCheckedModules",
-        "sha256": "90d42ccbf9d16be4f18a4c2acfc73a1abe19fc8d71b386a096cad415d636cee2"
+        "sha256": "a980fb2204d4cea70c55147bc1a3f3155b8161e86b43b5949ab88cd382450c02"
       },
       {
         "path": "src/components/aurora/preview/ModuleShelf.vue",
