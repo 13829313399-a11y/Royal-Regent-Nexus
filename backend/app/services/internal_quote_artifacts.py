@@ -39,6 +39,7 @@ from app.schemas.internal_quote import (
 from app.services.auth import AuthContext, has_permission_in_scope, now_text
 from app.services.internal_quote import (
     quote_write,
+    list_quote_batch_products,
     MUTABLE_SECTION_STATUSES,
     SECTION_DEPARTMENTS,
     _add_audit,
@@ -66,7 +67,7 @@ from app.services.internal_quote import (
     ensure_quote_read,
     ensure_section_permission,
 )
-from app.services.internal_quote_document import document_versions
+from app.services.internal_quote_document import document_products, document_versions
 from app.services.internal_quote_calculator import CalculationInputError, canonical_json, content_hash
 from app.services.internal_quote_excel import (
     ENGINEERING_WORKBOOK_TEMPLATE_VERSION,
@@ -83,12 +84,11 @@ from app.services.internal_quote_components import (
 )
 
 
-from app.services.internal_quote_import import IMPORT_TYPE_DEPARTMENTS, PaintingStyleInputError, parse_internal_quote_workbook
+from app.services.internal_quote_import import IMPORT_TYPE_DEPARTMENTS, MAX_ATTACHMENT_SIZE, PaintingStyleInputError, parse_internal_quote_workbook
 from app.services.internal_quote_prefill import reuse_huadeng_import_identities
 
 
 MAX_IMPORT_SIZE = 15 * 1024 * 1024
-MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
 IMPORT_EXTENSIONS = {".xlsx", ".xlsm"}
 ATTACHMENT_CONTENT_TYPES = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -268,6 +268,42 @@ def preview_painting_source(db: Session, quote_id: str, source_id: str, payload:
                                  painting_style_row=payload.style_row, replace_attachment_id=replace_id)
 
 
+def _painting_targets(db, quote, user):
+    targets = []
+    for member in list_quote_batch_products(db, quote.id, user):
+        target = _get_quote(db, member.quote_id)
+        if target.workshop_code != quote.workshop_code or target.factory_id != quote.factory_id:
+            continue
+        section = _get_section(db, target.id, "painting")
+        if (not section.is_required or member.archived or member.working_version_warning
+                or section.status not in MUTABLE_SECTION_STATUSES
+                or (target.module_version == "v4" and target.final_release_status == "issued")):
+            continue
+        targets.append({"quote_id": target.id, "quote_no": target.quote_no, "product_name": target.product_name,
+                        "version_label": target.version_label, "scenario_name": member.scenario_name,
+                        "revision": section.revision, "components": quote_components(db, target)})
+    return targets
+
+
+def _painting_style_preview(style):
+    option = next(o for o in style.painting_options if o["row"] == style.painting_style_row)
+    label = " · ".join(v for v in (option["code"], option["name"]) if v)
+    total = Decimal(0)
+    for row in style.payload_fragment["rows"]:
+        row["source_painting_style"] = label
+        total += sum(Decimal(op["quantity"]) * Decimal(op["unit_price_hkd"]) for op in row["operations"].values())
+    return {"sheet_name": style.sheet_name, "header_row": style.header_row, "row_count": style.row_count,
+            "painting_style_row": style.painting_style_row, "payload_fragment": style.payload_fragment,
+            "warnings": style.warnings, "embedded_images": _import_images(style),
+            "diff_summary": {"painting_total_hkd": format(total, ".4f"), "imported_rows": style.row_count,
+                             "replace_result_rows": style.row_count}}
+
+
+def _import_images(parsed):
+    return [{"source_row": image.source_row, "file_name": image.file_name, "content_type": image.content_type,
+             "data_base64": base64.b64encode(image.content).decode("ascii")} for image in parsed.embedded_images]
+
+
 def _preview_payload(batch: InternalQuoteImportBatch) -> dict[str, Any]:
     preview = _json_object(batch.preview_json)
     return {
@@ -284,6 +320,7 @@ def _preview_payload(batch: InternalQuoteImportBatch) -> dict[str, Any]:
         "header_row": int(preview.get("header_row", 0) or 0),
         "row_count": int(preview.get("row_count", 0) or 0),
         "painting_options": preview.get("painting_options", []),
+        "painting_targets": preview.get("painting_targets", []),
         "painting_style_row": preview.get("painting_style_row"),
         "payload_fragment": preview.get("payload_fragment", {}),
         "embedded_images": preview.get("embedded_images", []),
@@ -350,6 +387,8 @@ def create_import_preview(
             fallback_product_name=quote.product_name,
             factory_id=quote.factory_id,
             painting_style_row=painting_style_row,
+            include_painting_styles=(import_type == "painting" and painting_style_row is None and not replacement
+                                     and len(document_products(db, quote)) > 1),
         )
     except PaintingStyleInputError as error:
         raise HTTPException(422, str(error)) from error
@@ -408,28 +447,27 @@ def create_import_preview(
             "replace_result_rows": parsed.row_count,
         },
         "warnings": parsed.warnings,
-        "embedded_images": [
-            {
-                "source_row": image.source_row,
-                "file_name": image.file_name,
-                "content_type": image.content_type,
-                "data_base64": base64.b64encode(image.content).decode("ascii"),
-            }
-            for image in parsed.embedded_images
-        ],
+        "embedded_images": _import_images(parsed),
     }
     if parsed.painting_options:
         preview["painting_options"] = parsed.painting_options
         preview["painting_style_row"] = parsed.painting_style_row
         if parsed.painting_style_row:
-            option = next(o for o in parsed.painting_options if o["row"] == parsed.painting_style_row)
-            label = " · ".join(v for v in (option["code"], option["name"]) if v)
-            for row in parsed.payload_fragment["rows"]:
-                row["source_painting_style"] = label
-            preview["diff_summary"]["painting_total_hkd"] = format(sum(
-                Decimal(op["quantity"]) * Decimal(op["unit_price_hkd"])
-                for row in parsed.payload_fragment["rows"] for op in row["operations"].values()
-            ), ".4f")
+            preview["diff_summary"].update(_painting_style_preview(parsed)["diff_summary"])
+        if parsed.painting_styles:
+            targets = _painting_targets(db, quote, user)
+            details = {}
+            for style, option in zip(parsed.painting_styles, parsed.painting_options, strict=True):
+                detail = _painting_style_preview(style)
+                details[str(option["row"])] = detail
+                option["total_hkd"] = detail["diff_summary"]["painting_total_hkd"]
+                option["lines"] = import_assignment_rows("painting", style.payload_fragment)
+                for line, row in zip(option["lines"], style.payload_fragment["rows"], strict=True):
+                    line["label"] = " · ".join(v for v in (row["name"], row["position"]) if v) or line["label"]
+                option["image_count"] = len(style.embedded_images)
+                option["warnings"] = [w for w in style.warnings if w.startswith("第")]
+            preview.update(painting_targets=targets, painting_details=details,
+                           row_count=sum(style.row_count for style in parsed.painting_styles))
     if draft_payload is not None:
         # Bind the user's unsaved form to this preview. Confirmation replaces
         # only the template-owned region, atomically retaining other inputs.
@@ -983,6 +1021,59 @@ def _materialize_imported_source_workbook(
     return attachment.id
 
 
+def _confirm_painting_allocations(db, quote, batch, section, preview, allocations, user, request):
+    if batch.import_type != "painting" or not preview.get("painting_targets") or not preview.get("painting_details"):
+        raise HTTPException(400, "此预览没有可分配的系列喷油报价")
+    if batch.created_by != user.id:
+        raise HTTPException(403, "请使用本人预览的喷油报价单")
+    snapshot = {target["quote_id"]: target for target in preview["painting_targets"]}
+    if set(allocations) != set(snapshot) or not any(allocations.values()):
+        raise HTTPException(400, "请为每份报价选择喷油款式或跳过，并至少分配一份报价")
+    current = {target["quote_id"]: target for target in _painting_targets(db, quote, user)}
+    selected = {}
+    for target_id, allocation in allocations.items():
+        if allocation is None:
+            continue
+        previous = snapshot[target_id]
+        if target_id not in current or current[target_id]["components"] != previous["components"]:
+            raise HTTPException(409, f"{previous['product_name']} 的报价状态或分项已变化，请重新预览")
+        _check_revision(current[target_id]["revision"], previous["revision"], previous["product_name"] + "喷油报价")
+        detail = preview["painting_details"].get(str(allocation.style_row))
+        if detail is None:
+            raise HTTPException(400, "请选择预览中有效的喷油款式")
+        selected[target_id] = detail
+    # The outer quote_write holds the document lock throughout. Child imports use the
+    # normal calculation, attachment and audit path and flush into the same transaction.
+    for target_id, detail in selected.items():
+        target = current[target_id]
+        child_preview = {**detail, "source_workbook_base64": preview["source_workbook_base64"],
+                         "painting_options": preview["painting_options"], "allocation_batch_id": batch.id}
+        if target_id == quote.id and "draft_payload" in preview:
+            child_preview["draft_payload"] = preview["draft_payload"]
+        child = InternalQuoteImportBatch(
+            id=f"IQIMP-{uuid4().hex}", quote_id=target_id, factory_id=quote.factory_id, import_type="painting",
+            target_department="painting", source_file_name=batch.source_file_name, source_sha256=batch.source_sha256,
+            source_size_bytes=batch.source_size_bytes, status="previewed", preview_schema_version="painting-series-v1",
+            preview_json=canonical_json(child_preview), target_revision=target["revision"], created_by=user.id,
+            created_by_name=user.display_name, created_at=now_text())
+        db.add(child)
+        db.flush()
+        confirm_import_batch(db, target_id, child.id, InternalQuoteImportConfirmRequest(
+            revision=target["revision"], component_assignments=allocations[target_id].component_assignments),
+            user, request, commit=False)
+    batch.status = "allocated"
+    batch.confirm_mode = "series_allocate"
+    batch.confirmed_at = now_text()
+    batch.confirmed_by, batch.confirmed_by_name = user.id, user.display_name
+    batch.confirmed_revision = section.revision
+    for field in ("source_workbook_base64", "painting_details", "draft_payload"):
+        preview.pop(field, None)
+    preview["allocated_quotes"] = {key: allocations[key].style_row for key in selected}
+    batch.preview_json = canonical_json(preview)
+    db.commit()
+    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section))
+
+
 @quote_write
 def confirm_import_batch(
     db: Session,
@@ -991,6 +1082,7 @@ def confirm_import_batch(
     payload: InternalQuoteImportConfirmRequest,
     user: AuthContext,
     request: Request | None = None,
+    *, commit: bool = True,
 ) -> InternalQuoteImportConfirmOut:
     quote = _get_quote(db, quote_id)
     _ensure_active(quote)
@@ -1015,6 +1107,14 @@ def confirm_import_batch(
     if section.status not in MUTABLE_SECTION_STATUSES:
         raise HTTPException(status_code=409, detail="目标分段当前状态不可导入，请先重新打开")
     preview = _json_object(batch.preview_json)
+    if payload.painting_allocations is not None:
+        if payload.component_assignments or payload.electronic_quote_target is not None:
+            raise HTTPException(400, "请按目标报价填写喷油分配")
+        try:
+            return _confirm_painting_allocations(db, quote, batch, section, preview, payload.painting_allocations, user, request)
+        except Exception:
+            db.rollback()
+            raise
     if preview.get("painting_options") and not preview.get("painting_style_row"):
         raise HTTPException(400, "请先选择当前产品采用的喷油款式")
     merge_base = preview.get("draft_payload", _json_object(section.payload_json))
@@ -1030,6 +1130,9 @@ def confirm_import_batch(
     if components and batch.import_type in {"mold", "painting"}:
         fragment = apply_import_assignments(batch.import_type, fragment, payload.component_assignments, components)
         preview["component_assignments"] = payload.component_assignments
+        detail_rows = fragment["molds"] if batch.import_type == "mold" else fragment["rows"]
+        used_rows = {item.get("source_row") for row in detail_rows for item in (row, *(row.get("parts") or []))}
+        preview["embedded_images"] = [image for image in preview.get("embedded_images", []) if image["source_row"] in used_rows]
     elif payload.component_assignments:
         raise HTTPException(status_code=400, detail="当前导入不支持分项分配")
     fragment = _tag_import_fragment(batch.import_type, fragment, batch.id)
@@ -1191,7 +1294,10 @@ def confirm_import_batch(
         reason=reason,
         request=request,
     )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(batch)
     db.refresh(section)
     return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section))
