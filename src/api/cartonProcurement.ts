@@ -1364,6 +1364,11 @@ export const cartonProcurementApi = {
     )
     return response.data
   },
+  async setEffectiveScheduleOrderMarks(factoryId: string, rows: Array<{ batch_id: string; source_sheet: string; source_row: number }>) {
+    const response = await http.post<{ changed_count: number }>('/carton-procurement/schedule-order-marks/bulk',
+      { factory_id: factoryId, rows, marked: true })
+    return response.data
+  },
   async listImports(
     factoryId: string,
     importType: 'DELIVERY_NOTE' | 'WEEKLY_SCHEDULE' | 'INSPECTION_SCHEDULE',

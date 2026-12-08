@@ -5522,23 +5522,39 @@ def set_schedule_order_marks(
     factory_id = require_carton_factory(factory_id)
     from app.services.carton_schedule_read import schedule_read
     with schedule_read(db, factory_id) as read:
-        return _set_schedule_order_marks(db, factory_id, batch_id, sources, marked, user,
-                                         reason=reason, bulk_registration=bulk_registration, read=read)
+        points = [(batch_id, source_sheet, source_row) for source_sheet, source_row in sources]
+        return _set_schedule_order_marks(db, factory_id, points, marked, user, reason=reason,
+                                         bulk_registration=bulk_registration, read=read)
 
 
-def _set_schedule_order_marks(db, factory_id, batch_id, sources, marked, user, *, reason, bulk_registration, read):
+def set_effective_schedule_order_marks(db, factory_id, sources, marked, user, *, reason=""):
+    factory_id = require_carton_factory(factory_id)
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory_id) as read:
+        try:
+            return _set_schedule_order_marks(db, factory_id, sources, marked, user, reason=reason,
+                                             bulk_registration=True, read=read, require_current=True)
+        except Exception:
+            db.rollback()
+            raise
+
+
+def _set_schedule_order_marks(db, factory_id, sources, marked, user, *, reason, bulk_registration, read,
+                              require_current=False):
     if not sources or len(sources) > 100 or len(set(sources)) != len(sources):
         raise HTTPException(422, "每次请选择 1 至 100 条不同的业务排期记录")
     if factory_id == "huakang-a" and not marked and len(sources) > 1:
         raise HTTPException(422, "请逐条撤销人工已下单标记")
     _lock_receipt_factory(db, factory_id)
-    batch = read.batch(batch_id)
-    if batch is None or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
-        raise HTTPException(404, "有效的业务排期批次不存在")
     marks = schedule_order_marks(db, factory_id)
     huakang_positive = factory_id == "huakang-a" and marked
     selected: list[tuple[str, dict[str, object], str]] = []
-    for source_sheet, source_row in sources:
+    selected_batches: list[str] = []
+    selected_identities: set[str] = set()
+    for batch_id, source_sheet, source_row in sources:
+        batch = read.batch(batch_id)
+        if batch is None or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
+            raise HTTPException(404, "有效的业务排期批次不存在")
         row = read.row_at(batch, source_sheet, source_row)
         if row is None:
             raise HTTPException(404, "排期明细不存在，所选记录均未修改")
@@ -5553,20 +5569,27 @@ def _set_schedule_order_marks(db, factory_id, batch_id, sources, marked, user, *
         if huakang_positive and not code:
             raise HTTPException(409, "排期来源缺少可核实的客户，请先核实原表")
         ensure_customer_operation(db, user, factory_id, code)
-        if marked:
+        if marked or require_current:
             from app.services.carton_schedule_summary import guard_source
             if not guard_source(db, factory_id, row, batch.id):
+                if require_current:
+                    raise HTTPException(409, "来源排期未绑定有效客户，所选记录均未修改")
                 latest = [item for item in _previous_schedule_by_customer(db, factory_id, {customer_key(row)}).get(customer_key(row), [])
                           if identity(item) == identity(row)]
                 if (len(latest) != 1 or latest[0].get("schedule_section") != "PENDING"
                         or demand_snapshot(latest[0]) != demand_snapshot(row)):
                     raise HTTPException(409, "最新排期的状态或需求已变化，请在最新排期中核对后标记")
+        if require_current:
+            if key in selected_identities or bool(mark_for_row(row, marks).get("marked")) == marked:
+                raise HTTPException(409, "所选排期已有相同标记或来源重复，请刷新后重新选择")
+            selected_identities.add(key)
         selected.append((key, row, code))
+        selected_batches.append(batch_id)
     if huakang_positive:
         from app.services.carton_schedule_read import schedule_read
         with schedule_read(db, factory_id) as read:
             decisions = read.decisions
-            for key, row, code in selected:
+            for (key, row, code), batch_id in zip(selected, selected_batches):
                 mark = mark_for_row(row, marks)
                 if mark.get("review_required") or bulk_registration and mark.get("marked"):
                     raise HTTPException(409, "排期已有下单标记或下单依据待核实，请重新选择")
@@ -5582,7 +5605,7 @@ def _set_schedule_order_marks(db, factory_id, batch_id, sources, marked, user, *
             raise HTTPException(409, f"排期 {conflict.get('contract_no')} {conflict.get('item_no')} 已关联正式订单，请查看原订单。本次标记未保存。")
     operation_id = f"SM-{uuid4().hex}"
     changed_count = 0
-    for key, row, _ in selected:
+    for (key, row, _), batch_id in zip(selected, selected_batches):
         current = marks.get(key, {}).get("marked") is True
         if current != marked or mark_for_row(row, marks).get("review_required") or (marked and mark_changes(row, mark_for_row(row, marks))):
             _audit(db, user, factory_id, "SCHEDULE_ORDER_MARK_CHANGED", "schedule_order_mark", key, {

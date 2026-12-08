@@ -1,12 +1,14 @@
 """Independent expected physical sources for the effective weekly schedule."""
 from datetime import date
+from io import BytesIO
+from urllib.parse import unquote
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
 from app.services.carton_dashboard import Context, weekly_attention
-from app.services.carton_schedule_summary import EffectiveSchedule, classified, page
+from app.services.carton_schedule_summary import EffectiveSchedule, ScheduleSummaryFilters, classified, item_group, page
 
 
 TODAY = date(2026, 12, 7)
@@ -225,3 +227,248 @@ def test_item_parser_preserves_po_only_and_missing_type_column_as_evidence():
         (4, "0989551378"), (5, "PO-ONLY"),
     ]
     assert all(row["match_status"] == "REVIEW_REQUIRED" for row in parsed["rows"])
+
+def test_date_ranges_match_any_valid_token_and_sort_by_first_matching_token():
+    schedule = effective(batch("mixed-dates", [
+        row(1, inspection_window="2026-12-10 / 2026-12-22", customer_due_date="2027-01-18"),
+        row(2, inspection_window="2026-12-18"),
+        row(3, inspection_window="2026-12-16", source_inspection_window="2026-12-21 / 2026-02-30"),
+        row(4, inspection_window="TBD"),
+    ]))
+    query = dict(date_field="INSPECTION", date_from=date(2026, 12, 17), date_to=date(2026, 12, 22))
+    ascend = ScheduleSummaryFilters(**query, sort="DUE_ASC")
+    descend = ScheduleSummaryFilters(**query, sort="DUE_DESC")
+    first = page(schedule, context(), filters=ascend, limit=2)
+    second = page(schedule, context(), filters=ascend, offset=2, limit=2, expected_version=first["version"])
+    assert [item["contract_no"] for item in first["items"] + second["items"]] == ["CT-2", "CT-3", "CT-1"]
+    assert sum(first["counts"][key] for key in ("ATTENTION", "FUTURE", "ORDERED")) == first["counts"]["ALL"] == 3
+    assert [item["contract_no"] for item in page(schedule, context(), filters=descend)["items"]] == ["CT-1", "CT-3", "CT-2"]
+    for sort, expected in (("DUE_ASC", ["CT-1", "CT-3", "CT-2", "CT-4"]),
+                           ("DUE_DESC", ["CT-2", "CT-3", "CT-1", "CT-4"])):
+        result = page(schedule, context(), filters=ScheduleSummaryFilters(date_field="INSPECTION", sort=sort))
+        assert [item["contract_no"] for item in result["items"]] == expected
+
+
+def test_summary_filters_and_group_counts_are_global_before_pagination():
+    older = batch("older", [row(1), row(2, carton_rule="6/12"), row(3, order_type=""),
+                            row(4, schedule_section="SHIPPED"), row(8, "C2")])
+    newer = batch("newer", [row(5, item_no="Ｉ－１", order_type="加单"), row(6, order_type="改单", carton_rule="6/12")])
+    schedule = effective(older, newer)
+    ctx = context()
+    for criteria, expected in (
+        ({"order_type": "FORMAL"}, {1, 2, 4, 8}),
+        ({"order_type": "ADDITION", "order_status": "UNPLACED", "schedule_section": "PENDING"}, {5}),
+        ({"order_type": "REVISION"}, {6}),
+        ({"order_type": "MISSING", "order_status": "REVIEW", "change_type": "PROBLEM"}, {3}),
+        ({"schedule_section": "SHIPPED"}, {4}),
+        ({"schedule_section": "CANCELLED", "change_type": "CANCELLED"}, set()),
+    ):
+        result = page(schedule, ctx, filters=ScheduleSummaryFilters(**criteria))
+        assert {int(item["contract_no"].split("-")[-1]) for item in result["items"]} == expected
+        assert sum(result["counts"][kind] for kind in ("ATTENTION", "FUTURE", "ORDERED")) == result["counts"]["ALL"] == len(expected)
+    setup = dict(customer_code="C1", item_no="i-1", has_inner_box=False)
+    first = page(schedule, ctx, search="CT-1", limit=1)
+    assert first["items"][0]["same_item_batch_count"] == 2
+    picked = item_group(schedule, ctx, **setup, search="CT-1", expected_version=first["version"])
+    assert coords(picked["rows"]) == {("older", "ITEM", 5), ("newer", "ITEM", 9)}
+    assert {item["contract_no"] for item in picked["rows"] if item["inside_filters"]} == {"CT-1"}
+    assert picked["excluded"]["装箱结构不同需单独办理"] == 2
+    assert sum(picked["excluded"].values()) == 4
+    with pytest.raises(HTTPException) as outdated:
+        item_group(effective(older, newer, batch("late", [row(1, quantity=112)])), ctx, **setup,
+                   expected_version=picked["version"])
+    assert outdated.value.status_code == 409
+
+
+def test_review_classifier_uses_live_anomalies_and_retains_recovered_batch_sources():
+    schedule = effective(batch("initial", [
+        row(1, match_status="AMBIGUOUS"),
+        row(2, schedule_change="REVIEW_REQUIRED", carton_rule="０ ／ ２４"),
+        row(3, schedule_change="NEW"),
+        row(4, customer_due_date="2027-01-20", manual_ordered=True),
+    ]))
+    ctx = context()
+    problem = page(schedule, ctx, filters=ScheduleSummaryFilters(order_status="REVIEW", change_type="PROBLEM"))
+    assert [item["contract_no"] for item in problem["items"]] == ["CT-1"]
+    new = page(schedule, ctx, filters=ScheduleSummaryFilters(change_type="NEW"))
+    assert [item["contract_no"] for item in new["items"]] == ["CT-3"]
+    picked = item_group(schedule, ctx, customer_code="C1", item_no="I-1", has_inner_box=False)
+    assert "CT-2" in {item["contract_no"] for item in picked["rows"]}
+
+
+def test_change_and_order_filters_follow_live_marks_and_cancellation():
+    schedule = effective(
+        batch("first", [row(1), row(2), row(3)]),
+        batch("changes", [row(1, quantity=124), row(2, schedule_section="CANCELLED")]),
+    )
+    ctx = context()
+    for key, item in schedule.good.items():
+        if item.row["contract_no"] in {"CT-2", "CT-3"}:
+            item.row["schedule_identity"] = key
+            ctx.marks[key] = {"marked": True}
+    for criteria, expected in (
+        (dict(order_status="ORDERED"), {"CT-3"}),
+        (dict(change_type="MODIFIED", date_from=date(2027, 1, 20), date_to=date(2027, 1, 20)), {"CT-1"}),
+        (dict(change_type="CANCELLED", order_status="REVIEW", schedule_section="CANCELLED"), {"CT-2"}),
+    ):
+        counts = page(schedule, ctx, filters=ScheduleSummaryFilters(**criteria))
+        assert {item["contract_no"] for item in counts["items"]} == expected
+        assert sum(counts["counts"][kind] for kind in ("ATTENTION", "FUTURE", "ORDERED")) == counts["counts"]["ALL"]
+
+
+def test_version_changes_when_a_shipped_mark_changes_without_changing_its_queue():
+    shipped = effective(batch("first", [row(1, schedule_section="SHIPPED")]))
+    key, source = next(iter(shipped.good.items()))
+    source.row["schedule_identity"] = key
+    ctx = context()
+    marked_ctx = context()
+    marked_ctx.marks[key] = {"marked": True}
+    before = page(shipped, marked_ctx)
+    after = page(shipped, ctx)
+    assert before["items"] == after["items"]
+    assert before["version"] != after["version"]
+    with pytest.raises(HTTPException) as outdated:
+        page(shipped, ctx, expected_version=before["version"], offset=1,
+             filters=ScheduleSummaryFilters(order_status="ORDERED"))
+    assert outdated.value.status_code == 409
+
+
+def test_cross_batch_marks_check_every_row_and_commit_once(monkeypatch, tmp_path):
+    import test_molding_sample_api
+    from sqlalchemy import func, select
+    from test_carton_item_schedule import _prepare_schedule_customer, source_row
+    from test_carton_schedule_demand_review import source, upload
+    from test_molding_sample_api import login_as, make_client
+
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        first = source_row(contract="MIXED-A")
+        first[3] = "PO-MARK-A"
+        second = source_row(contract="MIXED-B")
+        second[3] = "PO-MARK-B"
+        first_batch = upload(client, "marks-a.xlsx", [first])
+        second_batch = upload(client, "marks-b.xlsx", [second])
+
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonAuditEvent
+
+        def marked_events():
+            with SessionLocal() as db:
+                return db.scalar(select(func.count()).select_from(CartonAuditEvent)
+                                 .where(CartonAuditEvent.event_type == "SCHEDULE_ORDER_MARK_CHANGED"))
+
+        base = "/api/carton-procurement"
+        params = {"factory_id": FACTORY}
+        first_summary = client.get(base + "/schedule-summary", params=params)
+        assert first_summary.status_code == 200, first_summary.text
+        row_data = first_summary.json()["items"]
+        assert len(row_data) == 2 and {r["same_item_batch_count"] for r in row_data} == {2}
+        group_args = params | {"customer_code": row_data[0]["customer_code"], "item_no": row_data[0]["item_no"],
+                               "has_inner_box": "false", "expected_version": first_summary.json()["version"]}
+        group = client.get(base + "/schedule-summary/item-group", params=group_args)
+        assert group.status_code == 200, group.text
+        assert {r["batch_id"] for r in group.json()["rows"]} == {first_batch["id"], second_batch["id"]}
+
+        newer = second.copy()
+        newer[7] = 500
+        newest_batch = upload(client, "marks-b-newer.xlsx", [newer])
+        assert client.get(base + "/schedule-summary/item-group", params=group_args).status_code == 409
+        payload = {**params, "marked": True, "rows": [source(first_batch), source(second_batch)]}
+        before = marked_events()
+        denied = client.post(base + "/schedule-order-marks/bulk", json=payload)
+        assert denied.status_code == 409, denied.text
+        assert marked_events() == before
+
+        payload["rows"][1] = source(newest_batch)
+        accepted = client.post(base + "/schedule-order-marks/bulk", json=payload)
+        assert accepted.status_code == 200 and accepted.json()["changed_count"] == 2, accepted.text
+        assert marked_events() == before + 2
+        assert client.post(base + "/schedule-order-marks/bulk", json=payload).status_code == 409
+        assert marked_events() == before + 2
+
+
+def test_workbook_retains_safe_text_and_separates_customer_codes():
+    from openpyxl import load_workbook
+    from app.services.carton_schedule_summary_export import schedule_workbook
+
+    ctx = context()
+    prefix = "客户超长名称" * 7
+    ctx.customers[0]["customer_name"] = prefix + "/:*?[甲]"
+    ctx.customers[1]["customer_name"] = prefix + "\\:*?[乙]"
+    ctx.customers[2]["customer_name"] = "全厂总表"
+    effective_schedule = effective(batch("valid", [
+        row(1, contract_no="=1+1", item_no="+123", customer_po="-045", product_name="@item"),
+        row(2, "C2", quantity=88, customer_po="000123"),
+        row(3, "C3", schedule_section="SHIPPED"),
+        row(4, "", schedule_customer_name="", customer_name=""),
+    ]), batch("withdrawn", [row(99)], rejected=True))
+    book = load_workbook(schedule_workbook(effective_schedule, ctx))
+    assert book.sheetnames[0] == "全厂总表"
+    assert book.sheetnames[-1] == "未绑定客户"
+    assert len(book.sheetnames) == len({title.casefold() for title in book.sheetnames}) == 5
+    assert "全厂总表 (2)" in book.sheetnames
+    assert all(len(title.encode("utf-16-le")) <= 62 and not any(c in title for c in set(r"\/*?:[]"))
+               for title in book.sheetnames)
+    assert any(title.endswith("(2)") and title.startswith("客户超长名称") for title in book.sheetnames)
+    total = book.worksheets[0]
+    assert total.freeze_panes == "A2" and total.auto_filter.ref == "A1:S5"
+    formula_row = next(cells for cells in total.iter_rows(min_row=2) if cells[4].value == "=1+1")
+    for column, value in ((4, "=1+1"), (5, "+123"), (7, "-045"), (6, "@item")):
+        assert formula_row[column].value == value and formula_row[column].data_type == "s"
+    assert any(values[7] == "000123" and values[9] == 88 for values in total.values)
+    assert {values[-1] for values in list(total.values)[1:]} == {"valid"}
+
+
+def test_schedule_summary_export_matches_all_pages_and_checks_factory_permissions(monkeypatch, tmp_path):
+    from openpyxl import load_workbook
+    import test_molding_sample_api
+    from test_carton_item_schedule import _prepare_schedule_customer, source_row
+    from test_carton_schedule_demand_review import upload
+    from test_molding_sample_api import grant_permission_override, login_as, make_client
+
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path)
+    monkeypatch.setenv("AUTHZ_MODE", "enforce")
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        seed = source_row(contract="EXPORT-KEEP")
+        latest = source_row(contract="EXPORT-NEW")
+        rejected = source_row(contract="EXPORT-UNDO")
+        first = upload(client, "kept.xlsx", [seed])
+        second = upload(client, "second.xlsx", [latest])
+        withdrawn = upload(client, "undone.xlsx", [rejected])
+        base = "/api/carton-procurement"
+        undo = client.post(f"{base}/imports/{withdrawn['id']}/undo", json={
+            "factory_id": FACTORY, "reason": "模拟撤销",
+        })
+        assert undo.status_code == 200, undo.text
+
+        grant_permission_override("carton_warehouse", "carton_procurement:read",
+                                  factory_id=FACTORY, department="pmc-warehouse")
+        login_as(client, "carton_warehouse")
+        params = {"factory_id": FACTORY, "queue": "ALL", "limit": 1}
+        before = client.get(base + "/schedule-summary", params=params)
+        assert before.status_code == 200, before.text
+        first_page = before.json()
+        after = client.get(base + "/schedule-summary", params=params | {
+            "offset": 1, "expected_version": first_page["version"],
+        })
+        assert after.status_code == 200, after.text
+        summary_rows = first_page["items"] + after.json()["items"]
+
+        result = client.get(base + "/schedule-summary/export", params=params | {"search": "NONEXISTENT"})
+        assert result.status_code == 200, result.text[:300]
+        assert result.headers["cache-control"] == "private, no-store"
+        assert "华兴_全厂最新有效排期_" in unquote(result.headers["content-disposition"])
+        book = load_workbook(BytesIO(result.content))
+        assert book.sheetnames == ["全厂总表", first_page["items"][0]["customer_name"]]
+        whole = list(book.worksheets[0].values)[1:]
+        assert list(book.worksheets[1].values)[1:] == whole
+        assert len(whole) == first_page["counts"]["ALL"] == 2
+        assert [(r[18], r[16], r[17]) for r in whole] == [
+            (r["batch_id"], r["source_sheet"], r["source_row"]) for r in summary_rows
+        ]
+        assert {r[18] for r in whole} == {first["id"], second["id"]}
+        forbidden = client.get(base + "/schedule-summary/export", params={"factory_id": "huakang-a"})
+        assert forbidden.status_code == 403, forbidden.text

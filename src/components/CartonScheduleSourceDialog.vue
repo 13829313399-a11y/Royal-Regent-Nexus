@@ -63,18 +63,18 @@ watch([() => props.factoryId, () => props.batchId, retry], async ([factory, id],
       <div v-else class="overflow-x-auto rounded-lg border border-slate-200">
         <table class="w-full min-w-[680px] text-left text-xs">
           <thead class="bg-slate-50 text-slate-600"><tr>
-            <th scope="col" class="px-3 py-2">原表行</th><th scope="col">合同</th><th scope="col">货号</th><th scope="col">分区 / 订单类型</th>
-            <th scope="col">SO / 客户 PO</th><th scope="col">数量 / 装箱</th><th scope="col">走货期</th>
+            <th scope="col" class="px-3 py-2">原表行</th><th scope="col" class="px-3 py-2">合同</th><th scope="col" class="px-3 py-2">货号</th><th scope="col" class="px-3 py-2">分区 / 订单类型</th>
+            <th scope="col" class="px-3 py-2">SO / 客户 PO</th><th scope="col" class="px-3 py-2">数量 / 装箱</th><th scope="col" class="px-3 py-2">走货期</th>
           </tr></thead>
           <tbody class="divide-y divide-slate-100">
             <tr v-for="(item, index) in shown" :key="page * pageSize + index"
               :ref="el => { if (page * pageSize + index === target) focusRow = el as HTMLElement | null }"
               :tabindex="page * pageSize + index === target ? -1 : undefined"
               :class="page * pageSize + index === target ? 'bg-teal-100 outline-teal-800 focus-visible:outline' : ''">
-              <td class="px-3 py-2">{{ item.source_row ?? '—' }}</td><td>{{ item.contract_no || item.reference || '—' }}</td>
-              <td>{{ item.item_no || '—' }}</td><td>{{ sections[item.schedule_section || ''] || '未保留分区' }} / {{ item.order_type || '未填' }}</td>
-              <td>{{ item.source_reference || '—' }} / {{ item.customer_po || '—' }}</td>
-              <td>{{ item.quantity ?? '—' }} / {{ item.carton_rule || '—' }}</td><td>{{ item.source_customer_due_date || item.customer_due_date || '—' }}</td>
+              <td class="px-3 py-2">{{ item.source_row ?? '—' }}</td><td class="px-3 py-2">{{ item.contract_no || item.reference || '—' }}</td>
+              <td class="px-3 py-2">{{ item.item_no || '—' }}</td><td class="px-3 py-2">{{ sections[item.schedule_section || ''] || '未保留分区' }} / {{ item.order_type || '未填' }}</td>
+              <td class="px-3 py-2">{{ item.source_reference || '—' }} / {{ item.customer_po || '—' }}</td>
+              <td class="px-3 py-2">{{ item.quantity ?? '—' }} / {{ item.carton_rule || '—' }}</td><td class="px-3 py-2">{{ item.source_customer_due_date || item.customer_due_date || '—' }}</td>
             </tr>
           </tbody>
         </table>
