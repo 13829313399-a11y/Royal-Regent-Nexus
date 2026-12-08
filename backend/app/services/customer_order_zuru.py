@@ -422,6 +422,15 @@ def finish_row(row):
     currency = row.get('_zuru_currency', 'USD')
     price_field, amount_field = 'unit_price_' + currency.lower(), 'amount_' + currency.lower()
     qty, price = _number(row.get('quantity')), _number(row.get(price_field))
+    if row.get('po_price_source') and row.get('_po_price_applied'):
+        # The template explicitly prices one order quantity unit, including special packs.
+        if amount_field in row.get('_po_price_original_amounts', {}):
+            row[amount_field] = row['_po_price_original_amounts'][amount_field]
+        else:
+            row[amount_field] = _number_text(qty * price, 2) if qty is not None and price is not None else ''
+            row.setdefault('lineage', {})[amount_field] = row['po_price_source'] + ' · 数量×单价'
+        refresh_cny_notice(row)
+        return
     if qty != _number(row.get('_zuru_source_quantity')) or price != _number(row.get('_zuru_source_price')):
         if row.get('_zuru_special_pack') or currency == 'CNY':
             row[amount_field] = ''
@@ -435,7 +444,19 @@ def finish_row(row):
 def refresh_cny_notice(row):
     for issue in row.get('issues', []):
         if issue['code'] == 'zuru_cny_source':
-            issue['message'] = f"原单人民币（CNY）单价：{row.get('unit_price_cny') or '未提供'}；金额：{row.get('amount_cny') or '待核对'}。单独保留在人民币价格明细，美元及港币列不换算。"
+            price = row.get('unit_price_cny') or '未提供'
+            amount = row.get('amount_cny') or '待核对'
+            if 'unit_price_cny' in row.get('_po_price_applied', {}):
+                amount_basis = '原单金额' if 'amount_cny' in row.get('_po_price_original_amounts', {}) else '计算金额'
+                issue['message'] = (
+                    f'人民币（CNY）单价 {price} 来自 PO 单价参照，{amount_basis} {amount}。'
+                    '单独保留在人民币价格明细，美元及港币列不换算。'
+                )
+            else:
+                issue['message'] = (
+                    f'原单人民币（CNY）单价：{price}；金额：{amount}。'
+                    '单独保留在人民币价格明细，美元及港币列不换算。'
+                )
 
 
 def write_cny_prices(workbook, rows):

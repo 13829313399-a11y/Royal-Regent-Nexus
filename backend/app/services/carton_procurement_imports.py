@@ -25,6 +25,7 @@ from app.services.carton_dimensions import specification_unit
 from app.services.carton_header_aliases import DELIVERY_IDENTITY_ALIASES
 from app.services.carton_material_identity import material_conflicts
 from app.services.carton_schedule_tracking import TRACKED_TYPES, identity as schedule_identity, tracked, effective_po
+from app.services.order_workbook_bounds import worksheet_value_width
 
 
 MAX_IMPORT_ROWS = 5_000
@@ -325,10 +326,22 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                                   and (sheet.title != _ORDER_TYPE_OPTIONS_SHEET or not official_options))
                 sheets = selected
             for sheet in sheets:
+                if strict_item_limit:
+                    row_limit = MAX_IMPORT_ROWS if 'item' in sheet.title.casefold() else MAX_IMPORT_ROWS + 1
+                    if strict_row_limit is not None:
+                        row_limit = min(row_limit, strict_row_limit)
+                    height, width = worksheet_value_width(
+                        workbook, sheet, row_limit, 256,
+                        f'工作表“{sheet.title}”超过 {row_limit} 行或 256 列有效内容，请拆分后导入；本次未导入任何行',
+                    )
+                    # Skip distant formatting without moving or dropping stored values.
+                    rows = [list(row) for row in sheet.iter_rows(
+                        min_row=1, max_row=height, min_col=1, max_col=width, values_only=True,
+                    )] if height and width else []
+                    result.append((sheet.title, rows, 1 if workbook.epoch.year == 1904 else 0))
+                    continue
                 if strict_row_limit and (sheet.max_row or 0) > strict_row_limit:
                     raise HTTPException(422, f"送货工作表“{sheet.title}”超过 {strict_row_limit} 行，请拆分文件后导入")
-                if strict_item_limit and "item" in sheet.title.casefold() and (sheet.max_row or 0) > MAX_IMPORT_ROWS:
-                    raise HTTPException(422, f"ITEM 工作表“{sheet.title}”超过 {MAX_IMPORT_ROWS} 行，请拆分或清理空白格式后导入")
                 if (sheet.max_row or 0) > MAX_IMPORT_ROWS + 1 or (sheet.max_column or 0) > 256:
                     raise HTTPException(422, f"工作表“{sheet.title}”超过 5000 条明细或 256 列，请拆分或清理空白格式后导入；本次未导入任何行")
                 # Valid OOXML may omit dimensions (including our published templates).
@@ -337,8 +350,6 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                 for index, row in enumerate(sheet.iter_rows(values_only=True), 1):
                     if strict_row_limit and index > strict_row_limit:
                         raise HTTPException(422, f"送货工作表“{sheet.title}”超过 {strict_row_limit} 行，请拆分文件后导入")
-                    if strict_item_limit and "item" in sheet.title.casefold() and index > MAX_IMPORT_ROWS:
-                        raise HTTPException(422, f"ITEM 工作表“{sheet.title}”超过 {MAX_IMPORT_ROWS} 行，请拆分或清理空白格式后导入")
                     if index > MAX_IMPORT_ROWS + 1 or len(row) > 256:
                         raise HTTPException(422, f"工作表“{sheet.title}”超过 5000 条明细或 256 列，请拆分或清理空白格式后导入；本次未导入任何行")
                     rows.append(list(row))

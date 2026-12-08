@@ -68,6 +68,52 @@ def test_archive_is_only_history_and_duplicates_never_become_new_orders():
     assert not any('已走货' in n for n in w.sheetnames)
 
 
+
+def test_hidden_and_invoiced_sheets_are_history_only_even_without_an_active_sheet():
+    book = original_book()
+    archive = book.active
+    archive.title = '已打票'
+    archive['C3'], archive['E3'] = '4500999001', '4500999001-10'
+    hidden = book.copy_worksheet(archive)
+    hidden.title = '9560旧表'
+    hidden.sheet_state = 'hidden'
+    hidden['P2'] = '另一组归档列'
+
+    args = arguments(factory='huaxing', books=[('原排期.xlsx', data(book))])
+    output, _, preview = service.export_unified_customer_schedule(**args)
+    assert preview['target_template'] == 'ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1'
+    assert preview['summary']['blocked'] == 0
+    assert any('只有归档或隐藏的订单页' in warning for warning in preview['warnings'])
+    result = openpyxl.load_workbook(BytesIO(output))
+    try:
+        assert result.sheetnames == ['新单数据', '已有订单参考', '复制说明']
+        assert result['已有订单参考']['F2'].value == '4500999001-10'
+        assert result['新单数据']['F2'].value == '4500999001-20'
+    finally:
+        result.close()
+
+
+def test_repeated_invoice_customer_header_does_not_displace_order_customer():
+    source = original_book()
+    sheet = source.active
+    sheet['A2'] = sheet['P2'] = '客户名称'
+    sheet['P3'] = '供发票使用的客户抬头'
+
+    args = arguments(factory='huaxing', books=[('原排期.xlsx', data(source))])
+    _, layouts, history = native.references(args['schedule_file_name'], args['schedule_content'])
+    assert layouts[0]['fields']['customer_name'] == 'A'
+    assert history[0]['customer_name'] == 'Example Retail'
+
+    output, _, _ = service.export_unified_customer_schedule(**args)
+    result = openpyxl.load_workbook(BytesIO(output))
+    try:
+        copied = result['9560接单表_新单']
+        assert copied['A2'].value == 'Example Retail'
+        assert copied['P2'].value is None
+    finally:
+        result.close()
+
+
 def test_manual_change_recalculates_and_remaps_but_preserves_source_amount_without_edit():
     args=arguments();p=service.create_unified_customer_preview(**args);rid=p['rows'][0]['id']
     overrides=[dict(row_id=rid,issue_key='x',field='quantity',value='120'),dict(row_id=rid,issue_key='y',field='product_no',value='77903-S002')]

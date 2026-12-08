@@ -235,7 +235,13 @@ async def run_schedule_job(operation, *, db, runner=None, **kwargs):
         expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
         if saved == expected:
             kwargs["registered_layout"] = True
-    return await (runner or run_order_job)(operation, db=db, **kwargs)
+    from app.services.customer_order_prices import snapshot
+    kwargs['po_price_reference'] = snapshot(db, kwargs['factory_id'], kwargs['customer_code'])
+    result = await (runner or run_order_job)(operation, db=db, **kwargs)
+    current_prices = snapshot(db, kwargs['factory_id'], kwargs['customer_code'])
+    if any(current_prices[k] != kwargs['po_price_reference'][k] for k in ('revision', 'sha256')):
+        raise HTTPException(409, '处理期间客户 PO 单价参照已更新，请重新预览后再保存或生成')
+    return result
 
 
 def _with_registered_layout(native, customer_code, registered_layout, *, exporting=False):
@@ -437,6 +443,7 @@ def _preview_fingerprint(preview: dict, received_date: str) -> str:
         "preview_schema_version": preview.get("preview_schema_version", ""),
         "customer_code": preview.get("customer_code", ""),
         "factory_id": preview.get("factory_id", ""),
+        "po_price_reference": preview.get("po_price_reference") if (preview.get("po_price_reference") or {}).get('revision') else {},
         "received_date": received_date.strip(),
         "po_file_names": preview.get("po_file_names", []),
         "source_po_sha256s": preview.get("source_po_sha256s", []),

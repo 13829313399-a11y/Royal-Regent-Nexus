@@ -1563,6 +1563,7 @@ def _build_preview_rows(
                 "standard": _clean_text(values.get("standard")),
                 "unit_price_hkd": _decimal_text(unit_price, 6),
                 "amount_hkd": _decimal_text(amount, 4),
+                "_po_price_history_fields": ["unit_price_hkd", "amount_hkd"] if unit_price is not None else [],
                 "packaging": _clean_text(values.get("packaging")),
                 "line_q": line_q,
                 "customer_q": customer_q,

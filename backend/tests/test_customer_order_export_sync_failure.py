@@ -17,6 +17,8 @@ from test_customer_order_zuru_api import client, actor
     ('dickie', 'export-batch', 'po_files', 'pdf', 'huaxing'),
     ('caixing', 'export-batch', 'po_files', 'pdf', 'huaxing'),
     ('casdon', 'export-batch', 'po_files', 'pdf', 'huadeng'),
+    ('jakks', 'export-batch', 'po_files', 'pdf', 'huadeng'),
+    ('goliath', 'export-batch', 'po_files', 'pdf', 'huadeng'),
 ])
 def test_committed_download_survives_database_failure_during_warehouse_sync(
         client, monkeypatch, customer, path, field, extension, factory):

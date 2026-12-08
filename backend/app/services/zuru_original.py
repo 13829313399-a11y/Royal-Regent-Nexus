@@ -47,12 +47,16 @@ class SourceBook:
             relationships = XML.fromstring(xml_bytes(self.archive, 'xl/_rels/workbook.xml.rels'))
             targets = {r.get('Id'): r.get('Target') for r in relationships if r.get('TargetMode') != 'External'}
             self.sheets = {}
+            self.hidden_sheets = set()
             for s in root.findall(f'{NS}sheets/{NS}sheet'):
                 target = targets.get(s.get(REL), '')
                 path = posixpath.normpath(target.lstrip('/') if target.startswith('/') else 'xl/' + target)
                 if not path.startswith('xl/') or path not in names:
                     raise ValueError('工作表路径不正确')
-                self.sheets[s.get('name')] = path
+                sheet_name = s.get('name')
+                self.sheets[sheet_name] = path
+                if s.get('state') in {'hidden', 'veryHidden'}:
+                    self.hidden_sheets.add(sheet_name)
             if not 1 <= len(self.sheets) <= 50:
                 raise ValueError('工作表数量超出限制')
             properties = root.find(f'{NS}workbookPr')

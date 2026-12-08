@@ -39,6 +39,7 @@ from app.api.carton_unified_deliveries import router as carton_unified_deliverie
 from app.api.customer_order import router as customer_order_router
 from app.api.buzzbee_schedule import router as buzzbee_schedule_router
 from app.api.customer_order_ledger import router as customer_order_ledger_router
+from app.api.customer_order_prices import router as customer_order_prices_router
 from app.api.huakang_b_jp import router as huakang_b_jp_router
 from app.api.directory import router as directory_router
 from app.api.collaboration import router as collaboration_router
@@ -370,6 +371,7 @@ app.include_router(carton_supplier_unified_deliveries_router)
 app.include_router(carton_supplier_special_router)
 app.include_router(customer_order_router)
 app.include_router(customer_order_ledger_router)
+app.include_router(customer_order_prices_router)
 app.include_router(buzzbee_schedule_router)
 app.include_router(huakang_b_jp_router)
 app.include_router(directory_router)

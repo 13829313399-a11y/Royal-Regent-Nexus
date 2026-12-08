@@ -411,7 +411,12 @@ def output_slots(workbook, count, *, sheet_counts=None, top_order_area=False):
         occupied = [r for r in range(first, marker) if any(
             c.value not in (None, "") and c.data_type != "f" for c in cells_by_row.get(r, ())
         )]
-        start = max(occupied, default=first - 1) + 1
+        # A visually empty merged row still belongs to the template. Starting
+        # after it preserves its layout and leaves each generated cell writable.
+        merged_rows = [area for area in sheet.merged_cells.ranges
+                       if area.max_row >= first and area.min_row < marker]
+        last_merged = max((min(area.max_row, marker - 1) for area in merged_rows), default=first - 1)
+        start = max(max(occupied, default=first - 1), last_merged) + 1
         template_row = next((r for r in range(start - 1, first - 1, -1) if any(
             c.data_type == "f" for c in cells_by_row.get(r, ())
         )), max(first, start - 1) if top_order_area else first)
@@ -422,6 +427,8 @@ def output_slots(workbook, count, *, sheet_counts=None, top_order_area=False):
         free = marker - start
         inserted = max(0, count - free)
         if inserted:
+            if any(area.max_row >= marker for area in merged_rows):
+                raise CustomerOrderUnifiedError(f"{name} 的合并单元格跨过订单区边界，识别明细另列待核对页。")
             if top_order_area:
                 from app.services.customer_order_top_area import insert_rows
                 insert_rows(workbook, sheet, marker, inserted)

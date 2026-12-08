@@ -1,6 +1,7 @@
 """MAXX save regression using constructed PO and disposable SQLite only."""
 from io import BytesIO
 
+import openpyxl
 import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
@@ -55,3 +56,37 @@ def test_maxx_http_save_missing_cartons_nonblocking_and_permissions(client, db, 
         assert retry.status_code == 200, retry.text
         assert retry.json()['created_count'] == 0
         assert retry.json()['existing_count'] == 1
+
+
+@pytest.mark.parametrize('merge_range', ['A4:B6', 'B4:B7'])
+def test_maxx_export_preserves_blank_merged_rows(merge_range):
+    args = arguments()
+    workbook = openpyxl.load_workbook(BytesIO(args['schedule_content']))
+    item = workbook['ITEM表']
+    item['C4'] = None
+    item.merge_cells(merge_range)
+    schedule = BytesIO()
+    workbook.save(schedule)
+    workbook.close()
+    args['schedule_content'] = schedule.getvalue()
+
+    content, _, preview = mapping._export_mapped_customer_schedule(**args)
+    exported = openpyxl.load_workbook(BytesIO(content))
+    try:
+        item = exported['ITEM表']
+        assert merge_range in item.merged_cells
+        if merge_range == 'B4:B7':
+            assert preview['_generation_fallback']
+            assert item['A7'].value == '取消单'
+            assert '已识别字段明细' in exported.sheetnames
+            return
+
+        assert not preview.get('_generation_fallback')
+        assert item['H7'].value == '260999-001'
+        assert item['A8'].value == '取消单'
+        for name in ('接单表', '正单评审表'):
+            sheet = exported[name]
+            row = next(cell.row for cell in sheet['G'] if cell.value == '260999-001')
+            assert "'ITEM表'!K7" in sheet.cell(row, 10).value
+    finally:
+        exported.close()

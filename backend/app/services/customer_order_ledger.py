@@ -442,6 +442,50 @@ def _goliath_parser_replay_fields(db, row, line, sources):
     return {'po_no'}
 
 
+def _disney_parser_replay_fields(db, row, line, sources):
+    """Previously omitted USD facts from the same PO are not another order."""
+    if line.factory_id not in {'huaxing', 'huakang-d'} or line.customer_code != 'disney':
+        return set()
+    prices = row.get('_disney_source_prices')
+    if (not isinstance(prices, dict) or not prices.get('unit_price_usd')
+            or any(row.get(k) != v for k, v in prices.items())
+            or any(line.data.get(k) not in (None, '') for k in ('unit_price_usd', 'amount_usd'))
+            or any(line.data.get(k) != prices.get(k) for k in ('unit_price_hkd', 'amount_hkd'))):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    current_name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not original_name or original_name != current_name:
+        return set()
+    if not any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_disney_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources):
+        return set()
+    return {'unit_price_usd', 'amount_usd'}
+
+
+def _360_price_reference_replay_fields(db, row, line, sources):
+    if (line.factory_id, line.customer_code) != ('huakang-a', '360'):
+        return set()
+    if not row.get('po_price_source') or not isinstance(row.get('po_price_values'), dict):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    current_name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not original_name or original_name != current_name:
+        return set()
+    # Source IDs are looked up by the submitted bytes' SHA256 and document kind.
+    # Batch intake links every supplied file to the row. Names therefore have
+    # to identify a single original on both the new and historical sides.
+    incoming = {source.id for source in sources if source.kind != 'schedule' and source.file_name == current_name}
+    if len(incoming) != 1:
+        return set()
+    linked = set(db.scalars(select(Source.id).join(LineSource, LineSource.source_id == Source.id).where(
+        LineSource.line_id == line.id, Source.kind != 'schedule', Source.file_name == original_name,
+    )))
+    if linked != incoming:
+        return set()
+    return {'po_price_source', 'po_price_values'}
+
+
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
                    actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
                    authorize_dispatch=None, sync_buzzbee=False, native_schedule=None) -> dict:
@@ -544,6 +588,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         replay_fields = _seasons_parser_replay_fields(db, row, line, sources) if line and not reconcile_line else set()
         if line and not reconcile_line:
             replay_fields |= _goliath_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _disney_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _360_price_reference_replay_fields(db, row, line, sources)
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
         if transition == 'upgrade':
             lock_line(db, line, line.revision)
@@ -591,9 +637,13 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 line = db.get(Line, alias.line_id) if alias else db.scalar(select(Line).where(
                     Line.factory_id == factory, Line.customer_code == customer, Line.identity_key == identity))
             elif any(data.get(key) != line.data.get(key) for key in replay_fields):
-                parser_replay_warnings.append(
-                    f"{reference} / {product}：同一原件已保存，本次识别修正未重复新增数量；"
-                    '下载排期使用本次识别值，已存台账及历史版本保留，需更正旧记录时请在台账核对修改。')
+                if 'po_price_values' in replay_fields:
+                    parser_replay_warnings.append(
+                        f"{reference} / {product}：同一原件已保存，本次补价可随新排期下载。原台账单价及数量保持原样。")
+                else:
+                    parser_replay_warnings.append(
+                        f"{reference} / {product}：同一原件已保存，本次识别修正未重复新增数量；"
+                        '下载排期使用本次识别值，已存台账及历史版本保留，需更正旧记录时请在台账核对修改。')
         if reconcile_line:
             incoming_product = full_edu_item(product, row.get('source_product_no')) if customer == "edu" else product
             existing_product = full_edu_item(reconcile_line.product_no, reconcile_line.data.get('source_product_no')) if customer == "edu" else reconcile_line.product_no
@@ -683,12 +733,15 @@ def amend(db: Session, line: Line, body, actor: str, *, authorize_dispatch=None)
     previous_version = line.version
     notices = []
     if qty != line.quantity:
-        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount_cny", "amount", "total_amount", "total_cartons"):
+        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount_cny", "factory_amount_hkd", "amount", "total_amount", "total_cartons"):
             if key in data:
                 data[key] = ""
         if line.customer_code == "zuru" and "amount_cny" in data:
             from .customer_order_zuru import refresh_cny_notice
             refresh_cny_notice(data)
+        if line.factory_id == 'huakang-a' and line.customer_code == '360' and data.get('po_price_source'):
+            if isinstance(data.get('po_price_values'), dict):
+                data['po_price_values']['amount_usd'] = ''
         if line.factory_id == "huaxing" and line.customer_code == "shushupapa":
             price = data.get("unit_price_usd")
             price_text = "" if price is None else str(price).strip()
