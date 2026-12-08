@@ -132,6 +132,17 @@ async function setup(options: { anchors?: boolean; native?: boolean; portalHome?
 }
 
 describe('real AppShell single-business-tree integration', () => {
+  it('applies the dashboard backdrop only to the dashboard shell', async () => {
+    const { router, wrapper } = await setup()
+    expect(wrapper.find('[data-dashboard-backdrop]').exists()).toBe(false)
+    await router.push('/?factory=huakang-a'); await flushPromises()
+    expect(wrapper.get('.app-shell').attributes('data-dashboard-backdrop')).toBe('mineral')
+    await router.push('/?factory=huakang-b'); await flushPromises()
+    expect(wrapper.get('.app-shell').attributes('data-dashboard-backdrop')).toBe('mineral')
+    await router.push('/modules/production?factory=huakang-b'); await flushPromises()
+    expect(wrapper.find('[data-dashboard-backdrop]').exists()).toBe(false)
+  })
+
   it('uses the real artwork controller and staggers only the visible portal cards', async () => {
     const { router, wrapper, counts } = await setup()
     const cancel = holdAnimations()

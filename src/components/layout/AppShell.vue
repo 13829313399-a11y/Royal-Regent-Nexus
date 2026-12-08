@@ -18,6 +18,7 @@ import '@/components/portal/styles/home-prism-shell.css'
 
 import '@/components/aurora/aurora.css'
 import '@/components/aurora/portal.css'
+import '@/components/aurora/dashboard-backdrop.css'
 import { commandKey, navigationScope, auroraKey } from '@/components/aurora/scope'
 const CommandPalette = defineAsyncComponent(() => import('@/components/aurora/CommandPalette.vue'))
 const route = useRoute()
@@ -114,6 +115,7 @@ onBeforeUnmount(() => {
     class="app-shell"
     :data-portal-shell="portalShellAttribute"
     :data-home-experience="aurora ? 'aurora-v5' : undefined"
+    :data-dashboard-backdrop="homeScope === 'dashboard' ? 'mineral' : undefined"
     :data-rail="(aurora && collapsed) || undefined"
     :data-home-motion="homeScope ? effectiveMotion : undefined"
     :data-home-density="homeScope ? density : undefined"

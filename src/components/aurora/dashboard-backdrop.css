@@ -1,0 +1,278 @@
+/* Dashboard only. Mineral backdrop, satin surfaces, one colored focal point. */
+.app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+  --mineral-canvas: #e7e3dc;
+  --mineral-edge: #27342b1c;
+  --mineral-tile: linear-gradient(174deg, #fbfaf6, #f1efea);
+  --mineral-panel: linear-gradient(156deg, #fffdf7ed, #ecebe6ed);
+  --mineral-nav: #f4f2ecf5;
+  --mineral-highlight: inset 0 1px 0 #fffdf8;
+  --mineral-lift: 0 19px 29px -24px #1b2424a3, 0 3px 6px -4px #1b24243a;
+  background-color: var(--mineral-canvas);
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='144' height='144'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.68' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='linear' slope='.12'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Cpath fill='%23827c70' filter='url(%23grain)' d='M0 0h144v144H0z'/%3E%3C/svg%3E"),
+    radial-gradient(ellipse 67rem 52rem at 65% 2rem, #fff9ee 1%, #fff9ee1a 72%, transparent),
+    linear-gradient(118deg, #d8d4cb 2%, #e3dfd6 15%, #dedad2 27%, #f2efe6 56%, #e3e1d9 74%, #d7d9d4 100%);
+  background-repeat: repeat, no-repeat, no-repeat;
+
+  & .topbar-surface {
+    background: #faf8f1f5;
+    border-color: #272c2324;
+    box-shadow: var(--mineral-highlight);
+  }
+
+  & .sidebar-surface {
+    background: var(--mineral-nav);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), 0 13px 32px -27px #282c25ad;
+  }
+
+  & .st-board .st-cover {
+    /* Keep the jade badge and its motion; the surround reads as smoked metal. */
+    --light: #91c6a8;
+    background:
+      radial-gradient(ellipse at 80% 64%, #365d53 0%, #233f39 32%, transparent 63%),
+      linear-gradient(122deg, #151b1b 12%, #202a29 64%, #152626);
+    box-shadow: inset 0 1px 0 #c5d0c640, 0 23px 38px -27px #161e1ec9;
+  }
+
+  & .st-board .st-cover::before {
+    opacity: .24;
+  }
+
+  & .st-board .st-orbit {
+    border-color: #bac7bc56;
+  }
+
+  & .st-board .av-focus,
+  & .av-examples.av-panel {
+    background: var(--mineral-panel);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .st-board .av-tasks li:first-child button {
+    background: linear-gradient(151deg, #dfe5df, #eef0e9 70%);
+    border-color: #2b514426;
+    box-shadow: inset 0 1px 0 #ffffffe0;
+  }
+
+  & .st-board .av-tasks li:first-child button:hover {
+    background: linear-gradient(151deg, #d6e2d9, #eaeee8 70%);
+  }
+
+  & .st-board .av-tile {
+    background: var(--mineral-tile);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), 0 3px 7px -5px #23292260;
+  }
+
+  & .st-board .av-tile.st-saved {
+    border-inline-start-color: #7f9c8d;
+  }
+
+  & .st-board .av-tile:is(:hover, :focus-visible) {
+    border-color: #899b91;
+    box-shadow: var(--mineral-highlight), 0 7px 17px -13px #283d34a6;
+  }
+
+  & .av-filters button[aria-pressed='false'] {
+    background: #fbf9f44d;
+    color: #48534f;
+  }
+
+  & .av-filters button[aria-pressed='false']:hover {
+    background: #fbf9f4dc;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+    --mineral-tile: #fbfaf6;
+    --mineral-panel: #faf8f3;
+    --mineral-nav: #f4f2ec;
+    background: #e7e3dc;
+    & .topbar-surface {
+      background: #faf8f1;
+    }
+  }
+}
+
+@media print {
+  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+    --mineral-tile: #fff;
+    --mineral-panel: #fff;
+    --mineral-highlight: none;
+    --mineral-lift: none;
+    background: white;
+    & :is(.st-board .st-cover, .st-board .av-tile, .sidebar-surface, .topbar-surface) {
+      box-shadow: none;
+    }
+  }
+}
+
+
+/* Composition: the inbox is a utility, not a second hero. Let the launch tiles
+ * span the usable width, while the navigation and task panel fit their contents. */
+.app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+  & .st-board .av-focus {
+    --inbox-hairline: #242a211d;
+    align-self: start;
+    min-height: 0;
+    padding: clamp(16px, 2.1cqi, 24px);
+  }
+  & .st-board .av-focus .av-section {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-bottom: 12px;
+  }
+  & .st-board .av-focus .av-section h2 {
+    font-size: 19px;
+  }
+  & .st-board .av-focus h2 b {
+    min-width: 25px;
+    height: 25px;
+    padding-inline: 5px;
+    font-size: 13px;
+    border-radius: 8px;
+    background: #e5ebe4;
+    font-variant-numeric: tabular-nums;
+  }
+  & .st-board .av-focus .av-tasks {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    flex: 0 1 auto;
+  }
+  & .st-board .av-tasks li:first-child button {
+    gap: 5px 10px;
+    padding: 12px 14px;
+    border-radius: 13px;
+    border-color: #35493828;
+    background: linear-gradient(148deg, #e4e9e2, #eef0e9 72%);
+  }
+  & .st-board .av-tasks .st-next {
+    font-size: 11px;
+    letter-spacing: .05em;
+  }
+  & .st-board .av-tasks li:first-child .st-next + span {
+    font-size: 17px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  & .st-board .av-tasks li:first-child small {
+    margin-top: 3px;
+    font-size: 12px;
+  }
+  & .st-board .av-tasks .st-open {
+    background: transparent;
+    color: #075847;
+    border-radius: 0;
+    padding: 0;
+    gap: 5px;
+    line-height: 1.5;
+    font-size: 12px;
+    font-weight: 650;
+  }
+  & .st-board .av-tasks .st-open svg {
+    color: currentColor;
+  }
+  & .st-board .av-tasks li:not(:first-child) {
+    margin: 0;
+    border: 0;
+  }
+  & .st-board .av-tasks li:not(:first-child) + li {
+    border-top: 1px solid var(--inbox-hairline);
+  }
+  & .st-board .av-tasks li:not(:first-child) button {
+    padding: 8px 2px;
+    min-height: 45px;
+    overflow-wrap: anywhere;
+  }
+  & .st-board .av-focus :is(.av-message, .av-loading) {
+    flex: none;
+    min-height: 0;
+    margin: 0;
+    padding: 10px 0;
+    text-align: start;
+    justify-content: start;
+  }
+  & .st-board .av-focus:has(.av-message):not(:has(.av-notice)) {
+    padding-block: 17px;
+  }
+  & .st-board .av-focus .av-message:has(> svg) {
+    position: relative;
+    padding-inline-start: 27px;
+  }
+  & .st-board .av-focus .av-message > svg {
+    position: absolute;
+    inset-inline-start: 0;
+    top: 11px;
+    width: 19px;
+    height: 19px;
+    margin: 0;
+  }
+  & .st-board .av-focus .av-loading i {
+    height: 8px;
+    margin-top: 9px;
+  }
+  & .st-board .av-focus .av-foot {
+    min-height: 35px;
+    margin-top: 7px;
+    padding-top: 7px;
+    border-color: var(--inbox-hairline);
+  }
+  & .st-board .av-launch {
+    padding-top: 0;
+  }
+  & .st-board .av-launch > .av-section {
+    border-bottom: 1px solid var(--mineral-edge);
+    padding-bottom: 10px;
+    margin-bottom: 10px;
+  }
+  & .st-board .av-tile {
+    border-radius: 13px;
+  }
+}
+
+@container dashboard-page (min-width: 860px) {
+  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+    & .st-board {
+      grid-template-columns: minmax(0, 1.92fr) minmax(300px, 1fr);
+      grid-template-rows: auto auto;
+      gap: 24px 22px;
+    }
+    & .st-board .st-cover {
+      align-self: stretch;
+    }
+    & .st-board .av-focus {
+      grid-area: 1 / 2;
+    }
+    & .st-board .av-focus .av-tasks {
+      max-height: 12rem;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: #8b988b transparent;
+    }
+    & .st-board .av-launch {
+      grid-area: 2 / 1 / 3 / -1;
+    }
+    & .st-board .av-launch:not(.st-offices) .av-launch-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+}
+
+@container dashboard-page (min-width: 1250px) {
+  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral']
+    .st-board .av-launch:not(.st-offices) .av-launch-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] .sidebar-surface {
+    height: fit-content;
+    max-height: calc(100dvh - var(--home-topbar-height, 72px) - 36px);
+    align-self: start;
+  }
+}
