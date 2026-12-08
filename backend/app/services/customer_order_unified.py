@@ -1108,6 +1108,8 @@ def _parse_huadeng_rows(
             sheet_name=ITEM_SHEET,
         )
         if customer_code == 'goliath':
+            for key in ('_goliath_legacy_po_no', '_goliath_source_po_no', '_goliath_source_sha256'):
+                row[key] = record.get(key)
             row.setdefault('lineage', {})['order_type'] = record.get('order_type_source', '')
             if not record.get('order_type'):
                 row.setdefault('issues', []).append(dict(_issue('blocked', 'order_type_unresolved', 'order_type',

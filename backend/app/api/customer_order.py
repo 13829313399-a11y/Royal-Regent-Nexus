@@ -594,6 +594,17 @@ def _record_export_audit(
     return audit
 
 
+def _export_audit_headers(audit: CustomerOrderExportAudit) -> dict[str, str]:
+    # Capture committed evidence before optional warehouse work can roll back
+    # and expire ORM state. A sync failure must not trigger a new DB read just
+    # to return an already generated and audited download.
+    return {
+        "X-Content-SHA256": audit.output_sha256,
+        "X-Preview-Fingerprint": audit.preview_fingerprint,
+        "X-Export-Audit-ID": audit.id,
+    }
+
+
 def _complete_export_control(
     db: Session,
     current_user: AuthContext,
@@ -877,6 +888,7 @@ async def export_buzzbee_customer_schedule(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -888,9 +900,7 @@ async def export_buzzbee_customer_schedule(
                 "true" if preview.get("_schedule_encrypted") or output.startswith(b"\xd0\xcf\x11\xe0") else "false"
             ),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
         },
     )
@@ -965,6 +975,7 @@ async def export_buzzbee_customer_schedule_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -977,9 +988,7 @@ async def export_buzzbee_customer_schedule_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
         },
     )
@@ -1104,6 +1113,7 @@ async def export_dickie_customer_schedule_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -1116,9 +1126,7 @@ async def export_dickie_customer_schedule_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
         },
     )
@@ -1251,6 +1259,7 @@ async def export_caixing_customer_schedule_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -1267,9 +1276,7 @@ async def export_caixing_customer_schedule_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
         },
     )
@@ -1456,6 +1463,7 @@ async def export_mapped_customer_order_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -1468,9 +1476,7 @@ async def export_mapped_customer_order_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
         },
     )

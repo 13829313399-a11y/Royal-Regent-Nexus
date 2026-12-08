@@ -423,6 +423,25 @@ def _seasons_parser_replay_fields(db, row, line, sources):
             and line.data.get(key) == legacy[key]}
 
 
+def _goliath_parser_replay_fields(db, row, line, sources):
+    """Recognize only a source-proven customer-PO extraction correction."""
+    if line.factory_id != 'huadeng' or line.customer_code != 'goliath':
+        return set()
+    legacy, current = row.get('_goliath_legacy_po_no'), row.get('_goliath_source_po_no')
+    if (not isinstance(legacy, str) or not isinstance(current, str) or not current
+            or legacy == current or row.get('po_no') != current or line.data.get('po_no') != legacy):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    current_name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not original_name or current_name != original_name:
+        return set()
+    if not any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_goliath_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources):
+        return set()
+    return {'po_no'}
+
+
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
                    actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
                    authorize_dispatch=None, sync_buzzbee=False, native_schedule=None) -> dict:
@@ -523,6 +542,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                             or value == previous.data.get(key) for key, value in data.items()):
                         line = previous
         replay_fields = _seasons_parser_replay_fields(db, row, line, sources) if line and not reconcile_line else set()
+        if line and not reconcile_line:
+            replay_fields |= _goliath_parser_replay_fields(db, row, line, sources)
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
         if transition == 'upgrade':
             lock_line(db, line, line.revision)
