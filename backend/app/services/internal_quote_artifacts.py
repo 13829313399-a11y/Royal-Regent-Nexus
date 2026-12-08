@@ -356,6 +356,7 @@ def create_import_preview(
     draft_revision: int | None = None,
     replace_attachment_id: str | None = None,
     painting_style_row: int | None = None,
+    edu_companion: tuple[str, bytes] | None = None,
 ) -> InternalQuoteImportPreviewOut:
     if import_type not in IMPORT_TYPE_DEPARTMENTS:
         raise HTTPException(status_code=404, detail="不支持的内部报价导入类型")
@@ -368,28 +369,50 @@ def create_import_preview(
     if section.status not in MUTABLE_SECTION_STATUSES:
         raise HTTPException(409, "目标分段当前不可编辑，请先返回修改")
     replacement = _replacement_source(db, quote.id, target_department, import_type, replace_attachment_id) if replace_attachment_id else None
+    if replacement and any(b.preview_schema_version == "edu-bom-v1" for b in replacement[1]):
+        raise HTTPException(409, "请通过导入 EDU 来模资料更换成套 BOM")
     if draft_payload is not None and draft_revision is None:
         raise HTTPException(400, "导入预览缺少表单版本号")
     if draft_revision is not None:
         _check_revision(section.revision, draft_revision)
     clean_name = safe_file_name(file_name)
-    _validate_import_file(clean_name, content, import_type=import_type)
+    if edu_companion is None:
+        if import_type == "mold" and db.scalar(select(InternalQuoteImportBatch.id).where(
+            InternalQuoteImportBatch.quote_id == quote.id,
+            InternalQuoteImportBatch.status == "confirmed",
+            InternalQuoteImportBatch.preview_schema_version == "edu-bom-v1",
+        ).limit(1)):
+            raise HTTPException(409, "请通过导入 EDU 来模资料更换本款工模和包装 BOM。如需改用普通模具表，请先清除原成套资料。")
+        _validate_import_file(clean_name, content, import_type=import_type)
+    else:
+        from app.services.internal_quote_edu_bom import is_edu
+        if import_type != 'mold' or not is_edu(quote.factory_id, quote.customer):
+            raise HTTPException(400, '成套来模导入仅适用于华兴 EDU 工程部')
+        for name, data in ((clean_name, content), edu_companion):
+            suffix, _ = _validate_attachment(name, data)
+            if suffix not in {'.xls', '.xlsx', '.xlsm'}:
+                raise HTTPException(400, '请选择 Excel 工作簿')
 
     reference = db.get(InternalQuoteReferenceSet, quote.reference_snapshot_id)
     snapshot = _json_object(reference.snapshot_json) if reference is not None else {}
     fx_value = snapshot.get("fx", {}).get("rmb_hkd", "0.85") if isinstance(snapshot.get("fx", {}), dict) else "0.85"
     try:
-        parsed = parse_internal_quote_workbook(
-            content,
-            import_type,
-            rmb_hkd=Decimal(str(fx_value)),
-            fallback_qty=Decimal(str(max(quote.qty, 1))),
-            fallback_product_name=quote.product_name,
-            factory_id=quote.factory_id,
-            painting_style_row=painting_style_row,
-            include_painting_styles=(import_type == "painting" and painting_style_row is None and not replacement
-                                     and len(document_products(db, quote)) > 1),
-        )
+        if edu_companion is not None:
+            from app.services.internal_quote_edu_bom import read_edu_pair
+            parsed, clean_name, content, pack_name, pack_content = read_edu_pair(
+                [(clean_name, content), (safe_file_name(edu_companion[0]), edu_companion[1])], snapshot, quote.quote_no)
+        else:
+            parsed = parse_internal_quote_workbook(
+                content,
+                import_type,
+                rmb_hkd=Decimal(str(fx_value)),
+                fallback_qty=Decimal(str(max(quote.qty, 1))),
+                fallback_product_name=quote.product_name,
+                factory_id=quote.factory_id,
+                painting_style_row=painting_style_row,
+                include_painting_styles=(import_type == "painting" and painting_style_row is None and not replacement
+                                         and len(document_products(db, quote)) > 1),
+            )
     except PaintingStyleInputError as error:
         raise HTTPException(422, str(error)) from error
     except (ValueError, ArithmeticError) as error:
@@ -449,6 +472,10 @@ def create_import_preview(
         "warnings": parsed.warnings,
         "embedded_images": _import_images(parsed),
     }
+    if edu_companion is not None:
+        preview['edu_packaging'] = {'name': pack_name, 'sha256': digest(pack_content),
+                                    'data': base64.b64encode(pack_content).decode('ascii')}
+        preview['diff_summary']['packaging_file'] = pack_name
     if parsed.painting_options:
         preview["painting_options"] = parsed.painting_options
         preview["painting_style_row"] = parsed.painting_style_row
@@ -500,7 +527,7 @@ def create_import_preview(
         source_sha256=digest(content),
         source_size_bytes=len(content),
         status="previewed",
-        preview_schema_version="painting-series-v1" if parsed.painting_options else "p3-v3",
+        preview_schema_version="edu-bom-v1" if edu_companion else ("painting-series-v1" if parsed.painting_options else "p3-v3"),
         preview_json=canonical_json(preview),
         target_revision=section.revision,
         confirm_mode="",
@@ -989,12 +1016,19 @@ def _materialize_imported_source_workbook(
             status_code=400,
             detail="导入预览中的原始 Excel 校验失败，请重新上传报价单",
         )
-    _extension, content_type = _validate_attachment(batch.source_file_name, content)
+    attachment_id = _store_source_attachment(db, quote, section, batch.source_file_name, content, batch.source_sha256, user)
+    preview.pop('source_workbook_base64', None)
+    batch.preview_json = canonical_json(preview)
+    return attachment_id
+
+
+def _store_source_attachment(db, quote, section, file_name, content, sha256, user):
+    _extension, content_type = _validate_attachment(file_name, content)
     attachment = db.scalar(
         select(InternalQuoteAttachment).where(
             InternalQuoteAttachment.quote_id == quote.id,
             InternalQuoteAttachment.department == section.department,
-            InternalQuoteAttachment.sha256 == batch.source_sha256,
+            InternalQuoteAttachment.sha256 == sha256,
         )
     )
     if attachment is None:
@@ -1003,10 +1037,10 @@ def _materialize_imported_source_workbook(
             quote_id=quote.id,
             factory_id=quote.factory_id,
             department=section.department,
-            file_name=batch.source_file_name,
+            file_name=file_name,
             content_type=content_type,
             size_bytes=len(content),
-            sha256=batch.source_sha256,
+            sha256=sha256,
             content=content,
             uploaded_by=user.id,
             uploaded_by_name=user.display_name,
@@ -1014,11 +1048,74 @@ def _materialize_imported_source_workbook(
         )
         db.add(attachment)
         db.flush()
-    # The materialized attachment becomes the single durable binary source.
-    # Removing the temporary base64 copy keeps confirmed preview rows compact.
-    preview.pop("source_workbook_base64", None)
-    batch.preview_json = canonical_json(preview)
     return attachment.id
+
+
+def copy_edu_bom_sources(db, source_id, target, engineering, attachment_map, user):
+    """Carry the current pair into a copy that received both engineering attachments."""
+    from app.services.internal_quote_edu_bom import is_edu
+    if not is_edu(target.factory_id, target.customer) or attachment_map == {}:
+        return
+    source = db.scalar(select(InternalQuoteImportBatch).where(
+        InternalQuoteImportBatch.quote_id == source_id, InternalQuoteImportBatch.status == "confirmed",
+        InternalQuoteImportBatch.preview_schema_version == "edu-bom-v1"))
+    if source is None:
+        return
+    original = _json_object(source.preview_json)
+    keys = ("source_workbook_attachment_id", "edu_packaging_attachment_id")
+    if attachment_map is None:
+        # The legacy clone route has no general attachment-copy step.
+        attachment_map = {}
+        for key in keys:
+            old = db.get(InternalQuoteAttachment, original[key])
+            if old is None or old.quote_id != source_id or old.department != "engineering":
+                raise HTTPException(409, "来源报价的 EDU 客户原件不完整，请重新导入")
+            new_id = f"IQATT-{uuid4().hex}"
+            attachment_map[old.id] = new_id
+            db.add(InternalQuoteAttachment(id=new_id, quote_id=target.id, factory_id=target.factory_id,
+                department=old.department, file_name=old.file_name, content_type=old.content_type,
+                size_bytes=old.size_bytes, sha256=old.sha256, content=old.content,
+                uploaded_by=user.id, uploaded_by_name=user.display_name, uploaded_at=now_text()))
+    files = {key: attachment_map.get(original.get(key)) for key in keys}
+    if not all(files.values()):
+        return
+    batch_id = f"IQIMP-{uuid4().hex}"
+    molds = [row for row in engineering.get("molds", []) if row.get("edu_runs")]
+    for row in molds:
+        row[IMPORT_BATCH_FIELD] = batch_id
+    for row in engineering.get("production_mold_costs", []):
+        if "mold_import_default_rmb" in row:
+            row[IMPORT_BATCH_FIELD] = batch_id
+    timestamp = now_text()
+    preview = {key: original[key] for key in ("header_row", "sheet_name", "warnings", "diff_summary") if key in original}
+    preview.update(files, row_count=len(molds), payload_fragment={"molds": molds}, copied_from=source.id)
+    db.add(InternalQuoteImportBatch(
+        id=batch_id, quote_id=target.id, factory_id=target.factory_id, import_type="mold",
+        target_department="engineering", source_file_name=source.source_file_name, source_sha256=source.source_sha256,
+        source_size_bytes=source.source_size_bytes, status="confirmed", preview_schema_version="edu-bom-v1",
+        preview_json=canonical_json(preview), target_revision=1, confirmed_revision=1, confirm_mode="copy",
+        created_by=user.id, created_by_name=user.display_name, created_at=timestamp,
+        confirmed_by=user.id, confirmed_by_name=user.display_name, confirmed_at=timestamp))
+
+
+def _retire_edu_sources(db, quote_id, current, keep):
+    # Retire the previous pair within the confirmation transaction.
+    batches = db.scalars(select(InternalQuoteImportBatch).where(
+        InternalQuoteImportBatch.quote_id == quote_id, InternalQuoteImportBatch.target_department == "engineering",
+        InternalQuoteImportBatch.status == "confirmed").with_for_update()).all()
+    obsolete = set()
+    for previous in batches:
+        data = _json_object(previous.preview_json)
+        if previous.preview_schema_version == "edu-bom-v1":
+            previous.status = "replaced"
+            previous.preview_json = canonical_json({**data, "replaced_by_batch_id": current.id})
+            obsolete.update([data.get("source_workbook_attachment_id"), data.get("edu_packaging_attachment_id")])
+        else:
+            keep.add(data.get("source_workbook_attachment_id"))
+    for attachment_id in obsolete - keep - {None}:
+        attachment = db.get(InternalQuoteAttachment, attachment_id)
+        if attachment and attachment.quote_id == quote_id and attachment.department == "engineering":
+            db.delete(attachment)
 
 
 def _confirm_painting_allocations(db, quote, batch, section, preview, allocations, user, request):
@@ -1200,6 +1297,13 @@ def confirm_import_batch(
         preview,
         user,
     )
+    if package := preview.pop('edu_packaging', None):
+        data = base64.b64decode(package['data'], validate=True)
+        if digest(data) != package['sha256']:
+            raise HTTPException(400, '包装 BOM 校验失败，请重新预览')
+        preview['edu_packaging_attachment_id'] = _store_source_attachment(
+            db, quote, section, package['name'], data, package['sha256'], user)
+        _retire_edu_sources(db, quote.id, batch, {source_workbook_attachment_id, preview['edu_packaging_attachment_id']})
     embedded_image_attachment_ids: list[str] = []
     if batch.import_type in {"mold", "painting"}:
         embedded_image_attachment_ids = _materialize_imported_mold_images(
@@ -1674,6 +1778,9 @@ def delete_import_attachment(
         all_batches=candidate_batches,
     )
     for batch in batches:
+        packaging_id = _json_object(batch.preview_json).get("edu_packaging_attachment_id")
+        if packaging_id:
+            imported_image_ids.add(packaging_id)
         imported_image_ids.update(
             str(image_id) for image_id in _json_object(batch.preview_json).get("embedded_image_attachment_ids", [])
         )
@@ -1772,6 +1879,10 @@ def delete_supporting_attachment(
     _check_revision(section.revision, revision)
     if section.status not in MUTABLE_SECTION_STATUSES:
         raise HTTPException(409, "当前分段已提交或审核完成，请先返回修改后删除附件")
+    for batch in db.scalars(select(InternalQuoteImportBatch).where(InternalQuoteImportBatch.quote_id == quote_id,
+            InternalQuoteImportBatch.preview_schema_version == "edu-bom-v1", InternalQuoteImportBatch.status == "confirmed")):
+        if _json_object(batch.preview_json).get("edu_packaging_attachment_id") == attachment_id:
+            raise HTTPException(409, "请通过工程部的导入 EDU 来模资料更换成套 BOM")
     listed = list_attachments(db, quote_id, attachment.department, user)
     if any(item.id == attachment_id and item.is_import_source for item in listed):
         raise HTTPException(409, "导入源文件必须使用联动删除，不能只删除文件")
@@ -2108,6 +2219,11 @@ def _ensure_export_sections_ready(
         )
 
 
+def _quote_layout_version(quote):
+    from app.services.internal_quote_edu_bom import is_edu
+    return WORKBOOK_LAYOUT_VERSION + "-edu2" if is_edu(quote.factory_id, quote.customer) else WORKBOOK_LAYOUT_VERSION
+
+
 def _export_matches_current_state(
     record: InternalQuoteExportFile,
     quote: InternalQuote,
@@ -2119,7 +2235,7 @@ def _export_matches_current_state(
     section_revisions = {section.department: section.revision for section in sections}
     section_hashes = {section.department: section.calculation_hash for section in sections}
     if require_layout and (
-        manifest.get("workbook_layout_version") != WORKBOOK_LAYOUT_VERSION
+        manifest.get("workbook_layout_version") != _quote_layout_version(quote)
         or manifest.get("export_file_name_version") != EXPORT_FILE_NAME_VERSION
     ):
         return False
@@ -2296,7 +2412,7 @@ def create_controlled_export(
     section_revisions = {section.department: section.revision for section in sections}
     manifest = {
         "template_version": template_version,
-        "workbook_layout_version": WORKBOOK_LAYOUT_VERSION,
+        "workbook_layout_version": _quote_layout_version(quote),
         "export_file_name_version": EXPORT_FILE_NAME_VERSION,
         "formula_version": quote.formula_version,
         "reference_snapshot_id": quote.reference_snapshot_id,
@@ -2340,6 +2456,14 @@ def create_controlled_export(
             if Path(attachment.file_name).suffix.lower() in IMPORT_EXTENSIONS
         ],
     }
+    edu_batch = db.scalar(select(InternalQuoteImportBatch).where(
+        InternalQuoteImportBatch.quote_id == quote.id,
+        InternalQuoteImportBatch.status == "confirmed",
+        InternalQuoteImportBatch.preview_schema_version == "edu-bom-v1",
+    ))
+    if edu_batch:
+        pair = _json_object(edu_batch.preview_json)
+        manifest["edu_original_ids"] = [pair["source_workbook_attachment_id"], pair["edu_packaging_attachment_id"]]
     manifest["manifest_sha256"] = content_hash(manifest)
     reference_set = db.scalar(
         select(InternalQuoteReferenceSet).where(
@@ -2354,7 +2478,7 @@ def create_controlled_export(
         cost_context,
         reference_snapshot,
         quote.qty,
-        factory_id=quote.factory_id,
+        factory_id=quote.factory_id, customer=quote.customer,
     )
     content = build_internal_quote_workbook(
         quote,
@@ -2445,7 +2569,7 @@ def create_controlled_export(
                 "export_id": record.id,
                 "sha256": record.sha256,
                 "release_stage": record.release_stage,
-                "workbook_layout_version": WORKBOOK_LAYOUT_VERSION,
+                "workbook_layout_version": _quote_layout_version(quote),
                 "layout_refresh": layout_refresh,
             },
             ensure_ascii=False,

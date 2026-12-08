@@ -18,6 +18,7 @@ from app.services.internal_quote_artifacts import (
 from app.services.internal_quote_calculator import canonical_json
 from app.services.internal_quote_document import document_products, product_root
 from app.services.internal_quote_excel import _copy_attachment_worksheet, _unique_sheet_title
+from app.services.edu_bom_originals import SHEET as EDU_ORIGINALS_SHEET, embed_original_pages, read_originals
 from app.services.transaction_lock import lock_transaction
 from app.services.internal_quote_document import lock_documents, ensure_not_archived
 
@@ -43,6 +44,7 @@ def combine_series_workbooks(products, *, summary_builder=None):
     used = {"方案汇总"} if summary_builder else set()
     visible = []
     sources = []
+    original_pages = []
     try:
         for index, (name, content) in enumerate(products, 1):
             source = load_workbook(BytesIO(content), data_only=False, keep_links=False)
@@ -50,6 +52,10 @@ def combine_series_workbooks(products, *, summary_builder=None):
             names = {sheet.title: _unique_sheet_title(
                 name if offset == 0 else f"{index}-{sheet.title}", used,
             ) for offset, sheet in enumerate(source.worksheets)}
+            if EDU_ORIGINALS_SHEET in names:
+                files = read_originals(content, source)
+                if files:
+                    original_pages.append((names[EDU_ORIGINALS_SHEET], files))
             for offset, sheet in enumerate(source.worksheets):
                 copied = target.create_sheet(names[sheet.title])
                 _copy_attachment_worksheet(sheet, copied, {})
@@ -75,7 +81,7 @@ def combine_series_workbooks(products, *, summary_builder=None):
         target.calculation.calcMode = "auto"
         buffer = BytesIO()
         target.save(buffer)
-        return buffer.getvalue()
+        return embed_original_pages(buffer.getvalue(), original_pages)
     finally:
         target.close()
         for source in sources:

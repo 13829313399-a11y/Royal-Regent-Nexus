@@ -78,6 +78,16 @@ export function useCartonScheduleSummaryActions(actions: SummaryActions) {
     })
   }
 
+  function bulkMark(rows: ScheduleSummaryRow[]) {
+    if (!rows.length || rows.length > SCHEDULE_BATCH_LIMIT || rows.some(row => !row.can_order || !actions.canMark(row.customer_code))) return
+    return run(async (factory, current) => {
+      const points = rows.map(schedulePoint)
+      if (points.some(point => !point)) throw new Error('选中的排期缺少原表行号')
+      const result = await cartonProcurementApi.setEffectiveScheduleOrderMarks(factory, points as SchedulePoint[])
+      if (current()) actions.saved(`已标记 ${result.changed_count} 条排期下单。`)
+    })
+  }
+
   function review(row: ScheduleSummaryRow) {
     const point = schedulePoint(row)
     if (!point || !row.can_review || !actions.canMark(row.customer_code)) return
@@ -96,5 +106,5 @@ export function useCartonScheduleSummaryActions(actions: SummaryActions) {
     })
   }
 
-  return { busy, order, batch, mark, review, linked }
+  return { busy, order, batch, mark, bulkMark, review, linked }
 }

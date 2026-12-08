@@ -393,6 +393,7 @@ const headerSearchPlaceholder = computed(() => activeTab.value === 'inventory' &
   : activeTab.value === 'master-data' ? '搜索客户 / 合同 / 货号 / 纸品 / 仓位...'
   : activeTab.value === 'audit' ? '搜索订单 / 单据 / 原因 / 变更内容...'
   : activeTab.value === 'inventory-summary' ? '搜索需求号 / 合同 / 货号 / 纸品 / 单据...'
+  : activeTab.value === 'weekly-check' && showScheduleSummary.value ? '客户 / 合同 / 货号 / SO / PO'
   : activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'HISTORY' ? '搜索文件名 / 客户...'
   : activeTab.value === 'closing' && closingView.value === 'OVERVIEW' ? '搜索对账客户 / 合同 / 货号 / 单据...'
   : activeTab.value === 'closing' && closingView.value === 'RETURNS' ? '搜索退货客户 / 合同 / 货号 / 退货单...'
@@ -788,7 +789,7 @@ const legacyWeeklyBatch = ref(false)
 const showScheduleSummary = computed(() => weeklyCheckMode.value === 'ORDER_GAP' && !legacyWeeklyBatch.value)
 const summaryRevision = ref(0)
 const summaryInitialCustomer = ref('')
-const summaryInitialSearch = ref('')
+const summarySearchSubmit = ref(0)
 const previewScheduleSource = ref<{ batch_id: string; source_sheet?: string; source_row?: number } | null>(null)
 function showCurrentSchedule() {
   legacyWeeklyBatch.value = false
@@ -798,13 +799,8 @@ function openDashboardSchedule() {
   const customer = selectedCustomer.value
   summaryInitialCustomer.value = customer === '全部客户' ? '' :
     customerRecords.value.find(item => item.factory_id === selectedFactoryId.value && item.customer_name === customer)?.customer_code ?? ''
-  summaryInitialSearch.value = globalSearch.value.trim()
   showCurrentSchedule()
   setActiveTab('weekly-check')
-}
-function openSummaryHistory() {
-  legacyWeeklyBatch.value = false
-  weeklyCheckMode.value = 'HISTORY'
 }
 function openScheduleSource(point: SchedulePoint) {
   previewScheduleSource.value = point
@@ -9361,12 +9357,13 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </div>
         </div>
 
-        <label v-if="activeTab !== 'weekly-check' || !showScheduleSummary" class="relative order-last w-full lg:order-none lg:ml-1 lg:w-auto">
+        <label class="relative order-last w-full lg:order-none lg:ml-1 lg:w-auto">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
           <input
             v-model="activeHeaderSearch"
             aria-label="顶部搜索"
             :placeholder="headerSearchPlaceholder"
+            @keydown.enter="activeTab === 'weekly-check' && showScheduleSummary && summarySearchSubmit++"
             class="h-8 w-full lg:w-72 rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 text-[12px] outline-none transition focus:border-teal-500 focus:bg-white"
           >
         </label>
@@ -9866,12 +9863,11 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 
       <section v-else-if="activeTab === 'weekly-check'" class="space-y-4">
         <CartonScheduleSummary v-if="showScheduleSummary" :key="specialViewerKey" :factory-id="selectedFactoryId"
-          :revision="summaryRevision" :initial-customer="summaryInitialCustomer" :initial-search="summaryInitialSearch" :can-work="canWorkSummary" :can-mark="canMarkSummary"
+          :revision="summaryRevision" :initial-customer="summaryInitialCustomer" :initial-search="globalSearch" :search-submit="summarySearchSubmit" :can-work="canWorkSummary" :can-mark="canMarkSummary"
           :action-busy="summaryActions.busy.value || scheduleBatchBusy"
           :draft-label="canIssuePurchaseOrders && (savedScheduleDraft || scheduleNeedsVerification) ? (scheduleNeedsVerification ? '核对原提交结果' : '继续上次草稿') : undefined"
-          @resume="resumeScheduleBatch($event)" @history="openSummaryHistory" @source="openScheduleSource" @order="summaryActions.order"
-          @batch="summaryActions.batch" @mark="summaryActions.mark" @review="summaryActions.review" @linked="summaryActions.linked" />
-        <button v-if="!showScheduleSummary && weeklyCheckMode !== 'INSPECTION_REMINDER'" type="button" class="carton-workspace-button" @click="showCurrentSchedule">返回全厂当前有效排期汇总</button>
+          @resume="resumeScheduleBatch($event)" @source="openScheduleSource" @order="summaryActions.order"
+          @batch="summaryActions.batch" @bulk-mark="summaryActions.bulkMark" @clear-search="globalSearch = ''" @mark="summaryActions.mark" @review="summaryActions.review" @linked="summaryActions.linked" />
         <template v-if="weeklyCheckMode !== 'HISTORY'">
         <component :is="weeklyCheckMode === 'ORDER_GAP' ? 'details' : 'div'" :key="weeklyCheckMode" :class="weeklyCheckMode === 'ORDER_GAP' ? 'rounded-xl border border-slate-200 bg-white p-4' : ''" data-testid="warehouse-schedule-import">
           <summary v-if="weeklyCheckMode === 'ORDER_GAP'" class="cursor-pointer text-sm font-semibold text-teal-700">仓库补充导入排期<span class="ml-2 text-xs font-normal text-slate-500">通常由业务上传，需要补导时展开</span></summary>

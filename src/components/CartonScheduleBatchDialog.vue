@@ -186,31 +186,41 @@ async function load() {
     const canUseCustomer = (code?: string) => !!code && (responsibility.unrestricted || responsibility.own_customer_codes.includes(code)
       || Array.isArray(responsibility.blocked_customer_codes) && !responsibility.blocked_customer_codes.includes(code))
     if (preview.some(row => !canUseCustomer(row.source.customer_code))) throw new Error('当前账号无权办理这份草稿的客户，请联系主管核对客户责任')
-    const effective = props.effectiveSelection && !cached ? await readScheduleSources(scope.factory, preview.map(entry => ({
-      batch_id: entry.batchId, source_sheet: entry.source.source_sheet!, source_row: entry.source.source_row!,
-    })), controller.signal) : undefined
-    const batches = effective || cached ? [] : await Promise.all(
-      [...new Set(preview.map(row => row.batchId))].map(id => cartonProcurementApi.importDetail(scope.factory, id)))
-    if (token !== generation) return
     const refreshed: ScheduleBatchPreview[] = []
-    for (const [index, entry] of preview.entries()) {
-      const batch = batches.find(batch => batch.id === entry.batchId)
-      const current = cached ? entry.source : effective?.[index]?.row ??
-        batch?.parse_summary.rows?.find(row => row.source_sheet === entry.source.source_sheet && row.source_row === entry.source.source_row)
-      if (!current || (!cached && current.can_operate_source === false)) throw new Error('部分来源不可访问，请刷新排期或联系主管核对')
-      const source = { ...current, customer_code: current.schedule_customer_code || current.customer_code || batch?.parse_summary.schedule_customer?.customer_code, customer_name: current.schedule_customer_name || current.customer_name || batch?.parse_summary.schedule_customer?.customer_name }
-      if (!canUseCustomer(source.customer_code)) throw new Error('当前账号无权办理此客户，请联系主管核对客户责任')
-      if (!cached && batchSourceError(source)) throw new Error(batchSourceError(source))
-      if (!sameScheduleItem(preview[0]!.source, source)) throw new Error('只能批量创建同客户、同货号的订单')
-      if (source.quantity !== entry.source.quantity || source.carton_rule !== entry.source.carton_rule || source.customer_due_date !== entry.source.customer_due_date
-        || source.contract_no !== entry.source.contract_no || source.source_reference !== entry.source.source_reference
-        || source.customer_po !== entry.source.customer_po
-        || (saved?.leadDays?.[scheduleSourceKey(entry)] !== undefined && saved.leadDays[scheduleSourceKey(entry)] !== masterDueRules(workspace.records, source.customer_code || '').lead_days)) {
-        changedRows.value[scheduleSourceKey(entry)] = true
+    try {
+      const effective = props.effectiveSelection ? await readScheduleSources(scope.factory, preview.map(entry => ({
+        batch_id: entry.batchId, source_sheet: entry.source.source_sheet!, source_row: entry.source.source_row!,
+      })), controller.signal) : undefined
+      const batches = effective ? [] : await Promise.all(
+        [...new Set(preview.map(row => row.batchId))].map(id => cartonProcurementApi.importDetail(scope.factory, id)))
+      if (token !== generation) return
+      for (const [index, entry] of preview.entries()) {
+        const batch = batches.find(batch => batch.id === entry.batchId)
+        const current = effective?.[index]?.row ??
+          batch?.parse_summary.rows?.find(row => row.source_sheet === entry.source.source_sheet && row.source_row === entry.source.source_row)
+        if (!current || current.can_operate_source === false) throw new Error('部分来源不可访问，请刷新排期或联系主管核对')
+        const source = { ...current, customer_code: current.schedule_customer_code || current.customer_code || batch?.parse_summary.schedule_customer?.customer_code, customer_name: current.schedule_customer_name || current.customer_name || batch?.parse_summary.schedule_customer?.customer_name }
+        if (!canUseCustomer(source.customer_code)) throw new Error('当前账号无权办理此客户，请联系主管核对客户责任')
+        if (!cached && batchSourceError(source)) throw new Error(batchSourceError(source))
+        if (!sameScheduleItem(preview[0]!.source, source)) throw new Error('只能批量创建同客户、同货号的订单')
+        if (source.quantity !== entry.source.quantity || source.carton_rule !== entry.source.carton_rule || source.customer_due_date !== entry.source.customer_due_date
+          || source.contract_no !== entry.source.contract_no || source.source_reference !== entry.source.source_reference
+          || source.customer_po !== entry.source.customer_po
+          || (saved?.leadDays?.[scheduleSourceKey(entry)] !== undefined && saved.leadDays[scheduleSourceKey(entry)] !== masterDueRules(workspace.records, source.customer_code || '').lead_days)) {
+          changedRows.value[scheduleSourceKey(entry)] = true
+        }
+        refreshed.push({ batchId: entry.batchId, source })
       }
-      refreshed.push({ batchId: entry.batchId, source })
+    } catch (cause) {
+      if (!cached) throw cause
+      if (token !== generation) return
+      refreshed.length = 0
+      error.value = '部分来源不可访问。仍可核对原提交结果。'
     }
-    records.value = workspace.records; rows.value = JSON.parse(JSON.stringify(cached ? preview : refreshed))
+    records.value = workspace.records
+    // A frozen replay keeps the original request. Display its preview only
+    // after every live source has been checked under the current viewer.
+    rows.value = JSON.parse(JSON.stringify(cached && refreshed.length === preview.length ? preview : refreshed))
     if (cached) {
       frozen.value = true
       papers.value = JSON.parse(JSON.stringify(cached.body.lines)); planned.value = cached.body.planned_due_date; configId.value = cached.body.master_config_id; configRevision.value = cached.body.master_config_revision
