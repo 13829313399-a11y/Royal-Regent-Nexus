@@ -17,7 +17,7 @@ afterEach(async () => {
 })
 
 describe('warehouse schedule upload transport', () => {
-  it.each(['UPLOADED', 'GENERATED'] as const)('sends %s bytes and fields through the real shared HTTP client', async (sourceKind) => {
+  it('sends the formal bytes and receipt through the real shared HTTP client', async () => {
     let received: { url?: string; contentType: string; form: FormData } | undefined
     server = createServer(async (request, response) => {
       try {
@@ -47,13 +47,14 @@ describe('warehouse schedule upload transport', () => {
     const file = new File([bytes], '华兴测试排期.xlsx', {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     })
-    const result = await createCustomerOrderApi().synchronizeWarehouseSchedule('buzzbee', file, 'huaxing', sourceKind)
+    const result = await createCustomerOrderApi().synchronizeWarehouseSchedule('buzzbee', file, 'huaxing', 'signed-version')
 
     expect(result.batch_id).toBe('transport-test')
     expect(received?.url).toBe('/api/customer-orders/buzzbee/warehouse-schedule')
     expect(received?.contentType).toMatch(/^multipart\/form-data; boundary=.+/)
     expect(received?.form.get('factory_id')).toBe('huaxing')
-    expect(received?.form.get('source_kind')).toBe(sourceKind)
+    expect(received?.form.get('retry_token')).toBe('signed-version')
+    expect(received?.form.has('source_kind')).toBe(false)
     const uploaded = received?.form.get('schedule_file') as File
     expect(uploaded).toBeInstanceOf(File)
     expect(uploaded.name).toBe(file.name)

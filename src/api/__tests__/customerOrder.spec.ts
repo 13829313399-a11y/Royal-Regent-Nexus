@@ -33,20 +33,21 @@ describe('customer order api', () => {
     const post = vi.fn().mockResolvedValue({ data: new Blob(['schedule']) })
     const result = await createCustomerOrderApi({ post }).exportMappedBatch('360', [], new File(['old'], 'old.xlsx'),
       '2026-10-28', 'new.xlsx', 'huakang-a')
-    expect(result.warehouseSync.status).toBe('ERROR')
+    expect(result.warehouseSync?.status).toBe('ERROR')
   })
 
   it('retries only the chosen factory/customer schedule without invoking procurement APIs', async () => {
     const post = vi.fn().mockResolvedValue({ data: { batch_id: 'retry-1', duplicate: true, message: '已同步' } })
     const file = new File(['schedule'], 'new.xlsx')
     const controller = new AbortController()
-    const result = await createCustomerOrderApi({ post }).synchronizeWarehouseSchedule('360', file, 'huakang-a', 'GENERATED', controller.signal)
+    const result = await createCustomerOrderApi({ post }).synchronizeWarehouseSchedule('360', file, 'huakang-a', 'signed-version', controller.signal)
     expect(result.duplicate).toBe(true)
     const [url, payload, config] = post.mock.calls[0]!
     expect(url).toBe('/customer-orders/360/warehouse-schedule')
     expect((payload as FormData).get('factory_id')).toBe('huakang-a')
     expect((payload as FormData).get('schedule_file')).toBe(file)
-    expect((payload as FormData).get('source_kind')).toBe('GENERATED')
+    expect((payload as FormData).get('retry_token')).toBe('signed-version')
+    expect((payload as FormData).has('source_kind')).toBe(false)
     expect(config.signal).toBe(controller.signal)
   })
   it('uploads both source files for preview and returns the mapped batch', async () => {

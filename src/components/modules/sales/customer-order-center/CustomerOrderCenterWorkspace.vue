@@ -605,33 +605,59 @@ const parseFailureMessage = ref('')
 const exportFailureMessage = ref('')
 const saveFailureMessage = ref('')
 const saveResultUnknown = ref(false)
-const warehouseSync = ref<{ state: 'idle' | 'pending' | 'success' | 'error'; message: string }>({ state: 'idle', message: '' })
+const warehouseSync = ref<{ state: 'idle' | 'preview' | 'pending' | 'success' | 'skipped' | 'error'; message: string }>({ state: 'idle', message: '' })
 let warehouseSyncSequence = 0
 let warehouseSyncController: AbortController | null = null
-let warehouseUpload: { file: File; kind: 'UPLOADED' | 'GENERATED'; customer: string; factory: string } | null = null
+let warehouseRetry: {
+  file: File | { file_name: string; content_base64: string }; token: string; customer: string; factory: string
+} | null = null
 
-function showWarehouseSync(result: WarehouseScheduleSyncResult | null | undefined, kind: 'UPLOADED' | 'GENERATED') {
-  if (props.localOnly || isZuru.value) { warehouseSync.value = { state: 'idle', message: '' }; return }
-  warehouseSync.value = result?.status === 'SUCCESS'
-    ? { state: 'success', message: `${result.message}。${kind === 'UPLOADED' ? '本次新增 PO 将在生成客户排期后自动更新。' : '仓库可查看最新排期并下单。'}` }
-    : { state: 'error', message: `纸箱仓库同步未完成：${result?.message || '服务端未返回同步结果'}。业务解析及排期下载仍可继续。` }
+function clearWarehouseSync() {
+  warehouseSyncSequence += 1
+  warehouseSyncController?.abort()
+  warehouseSyncController = null
+  warehouseRetry = null
+  warehouseSync.value = { state: 'idle', message: '' }
+}
+
+function showWarehouseSync(result: WarehouseScheduleSyncResult | null | undefined) {
+  if (props.localOnly || isZuru.value || result === null) {
+    warehouseSync.value = { state: 'idle', message: '' }
+  } else if (result?.status === 'SUCCESS') {
+    warehouseSync.value = { state: 'success', message: result.message }
+  } else if (result?.status === 'SKIPPED') {
+    warehouseSync.value = { state: 'skipped', message: result.message }
+  } else {
+    warehouseSync.value = { state: 'error', message: result?.message || '服务端未返回同步结果，请核对仓库排期。' }
+  }
 }
 
 async function retryWarehouseSync() {
-  if (props.localOnly) return
-  if (!warehouseUpload || fileOperationBusy.value) return
-  const { file, kind, customer, factory } = warehouseUpload
+  if (props.localOnly || !warehouseRetry || fileOperationBusy.value) return
+  const { file, token, customer, factory } = warehouseRetry
   const sequence = ++warehouseSyncSequence
   const controller = new AbortController()
   warehouseSyncController = controller
   warehouseSync.value = { state: 'pending', message: '正在重试同步到纸箱仓库…' }
   try {
-    const result = await customerOrderApi.synchronizeWarehouseSchedule(customer, file, factory, kind, controller.signal)
+    let scheduleFile: File
+    if (file instanceof File) {
+      scheduleFile = file
+    } else {
+      const decoded = atob(file.content_base64)
+      const bytes = new Uint8Array(decoded.length)
+      for (let index = 0; index < decoded.length; index++) bytes[index] = decoded.charCodeAt(index)
+      scheduleFile = new File([bytes], file.file_name)
+    }
+    const result = await customerOrderApi.synchronizeWarehouseSchedule(customer, scheduleFile, factory, token, controller.signal)
     if (sequence !== warehouseSyncSequence || factory !== props.factoryId) return
-    showWarehouseSync({ status: 'SUCCESS', ...result }, kind)
+    warehouseRetry = null
+    showWarehouseSync({ status: 'SUCCESS', ...result })
   } catch (error) {
     if (sequence !== warehouseSyncSequence || controller.signal.aborted || factory !== props.factoryId) return
-    showWarehouseSync({ status: 'ERROR', message: getApiErrorMessage(error) }, kind)
+    showWarehouseSync({ status: 'ERROR', message: getApiErrorMessage(error) })
+  } finally {
+    if (sequence === warehouseSyncSequence) warehouseSyncController = null
   }
 }
 
@@ -1249,10 +1275,7 @@ function getCustomerScheduleLabel(row: OrderRow) {
 
 function clearPreviewState() {
   scheduleItemChoices.value = {}
-  warehouseSyncSequence += 1
-  warehouseSyncController?.abort()
-  warehouseSync.value = { state: 'idle', message: '' }
-  warehouseUpload = null
+  clearWarehouseSync()
   parseRequestSequence += 1
   exportRequestSequence += 1
   saveRequestSequence += 1
@@ -1507,6 +1530,7 @@ async function parseSelectedFiles() {
   const requestedAdditionalSchedules = [...additionalSchedules.value]
   const requestedReceivedDate = receivedDate.value
   const requestedFactoryId = props.factoryId
+  clearWarehouseSync()
   parsingFiles.value = true
   parseFailureMessage.value = ''
   exportFailureMessage.value = ''
@@ -1559,8 +1583,9 @@ async function parseSelectedFiles() {
     orderRows.value = preview.rows.map((row) => mapPreviewRow(row, requestedFactoryId))
     skippedIssueKeys.value = []
     manualOverrideValues.value = {}
-    warehouseUpload = { file: requestedScheduleFile, kind: 'UPLOADED', customer: customerCode, factory: requestedFactoryId }
-    showWarehouseSync(preview.warehouse_sync, 'UPLOADED')
+    if (!props.localOnly && !isZuru.value) {
+      warehouseSync.value = { state: 'preview', message: '预览阶段尚未发布给纸箱仓，正式导出或确认入台账后将自动同步。' }
+    }
     notify(preview.generation_notice?.mode === 'pending'
       ? `文件读取完成：${preview.po_file_count} 份 PO，已识别 ${preview.summary.total} 条明细，部分内容待核对，可先生成文件。`
       : `批量解析完成：${preview.po_file_count} 份PO、${preview.summary.total} 条明细，有提醒 ${preview.summary.warning} 条，可直接保存或生成。`)
@@ -1728,8 +1753,11 @@ async function confirmAndGenerateSchedule() {
     generatedScheduleFileName.value = result.fileName
     generatedPasswordRequired.value = result.passwordRequired
     scheduleGenerated.value = true
-    warehouseUpload = { file: new File([result.blob], result.fileName), kind: 'GENERATED', customer: customerCode, factory: requestedFactoryId }
-    showWarehouseSync(result.warehouseSync, 'GENERATED')
+    const token = result.warehouseSync?.status === 'ERROR' ? result.warehouseSync.retry_token : undefined
+    warehouseRetry = token ? {
+      file: new File([result.blob], result.fileName), token, customer: customerCode, factory: requestedFactoryId,
+    } : null
+    showWarehouseSync(result.warehouseSync)
     downloadGeneratedSchedule()
     notify(
       result.passwordRequired
@@ -1875,8 +1903,12 @@ async function confirmAndSaveOrder() {
     const sync = result.schedule_sync
     confirmedOnlineSchedule.value = Boolean(sync?.initialized && !sync.native_output_required)
     pendingScheduleRows.value = sync?.pending ?? 0
-    warehouseUpload = null
-    showWarehouseSync(result.warehouse_sync, 'GENERATED')
+    const token = result.warehouse_sync?.status === 'ERROR' ? result.warehouse_sync.retry_token : undefined
+    const retryFile = result.warehouse_retry_file
+    warehouseRetry = token && retryFile ? {
+      file: retryFile, token, customer: requestedPreview.customer_code, factory: requestedFactoryId,
+    } : null
+    showWarehouseSync(result.warehouse_sync)
     if (result.warnings?.length) {
       saveFailureMessage.value = result.warnings.join('\n')
     }
@@ -1987,8 +2019,7 @@ onBeforeUnmount(() => {
   parseRequestSequence += 1
   saveRequestSequence += 1
   exportRequestSequence += 1
-  warehouseSyncSequence += 1
-  warehouseSyncController?.abort()
+  clearWarehouseSync()
   if (noticeTimer) window.clearTimeout(noticeTimer)
 })
 </script>
@@ -1997,8 +2028,8 @@ onBeforeUnmount(() => {
   <div class="order-workspace" data-testid="customer-order-center-workspace">
     <p v-if="warehouseSync.state !== 'idle'" class="panel-card" role="status" aria-live="polite" data-testid="warehouse-schedule-sync">
       <strong>{{ warehouseSync.state === 'error' ? '仓库同步未完成' : '纸箱仓库排期' }}</strong> · {{ warehouseSync.message }}
-      <button v-if="warehouseSync.state === 'error' && warehouseUpload" type="button" class="button button--secondary" :disabled="fileOperationBusy" @click="retryWarehouseSync">{{ fileOperationLabel || '重试仓库同步' }}</button>
-      <span v-else-if="warehouseSync.state === 'error' && !warehouseUpload">可生成客户排期以重试仓库同步；已保存的订单无需再次保存。</span>
+      <span v-if="warehouseSync.state === 'error' && warehouseRetry">可补发本次定稿。已保存的订单无需再次保存。</span>
+      <button v-if="warehouseSync.state === 'error' && warehouseRetry" type="button" class="button button--secondary" :disabled="fileOperationBusy" @click="retryWarehouseSync">{{ fileOperationLabel || '重试仓库同步' }}</button>
     </p>
     <Transition name="order-panel" mode="out-in">
       <section v-if="activeSection === 'dashboard'" key="dashboard" class="order-view" data-testid="order-dashboard">
@@ -2211,7 +2242,7 @@ onBeforeUnmount(() => {
                 <p v-if="onlineWorkbookEnabled && onlineSyncStatus" role="status">{{ onlineSyncStatus }}</p>
                 <strong>{{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</strong>
                 <div v-if="scheduleFile"><button v-for="(file, index) in [scheduleFile, ...additionalSchedules]" :key="index" type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除排期 ${file.name}`" @click="removeImportFile('schedule', index)">移除 {{ file.name }}</button></div>
-                <small>{{ isZuru ? '生成新单汇总和原格式复制页；资料缺失可留空，后续在Excel补填。' : localOnly ? '生成新的排期副本；保存的订单保留在本机台账。' : '解析后自动同步到纸箱仓库；保存订单或生成新排期后自动更新。' }}</small>
+                <small>{{ isZuru ? '生成新单汇总和原格式复制页；资料缺失可留空，后续在Excel补填。' : localOnly ? '生成新的排期副本；保存的订单保留在本机台账。' : '上传用于预览，正式导出或确认入台账后才会发布给纸箱仓。' }}</small>
                 <button type="button" class="button button--secondary" :disabled="!selectedCustomer || fileOperationBusy || (onlineWorkbookEnabled && onlineSyncBusy)" @click="selectUpload('schedule')"><UploadCloud aria-hidden="true" /> 选择排期文件</button>
                 <input ref="scheduleInput" class="visually-hidden" type="file" :multiple="isZuru" :accept="selectedCustomer?.scheduleAccept || '.xlsx'" @change="handleSelectedFile('schedule', $event)">
               </article>

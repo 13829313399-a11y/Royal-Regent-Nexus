@@ -6,6 +6,7 @@ from openpyxl import Workbook, load_workbook
 
 from test_carton_item_schedule import HEADERS, source_row, _prepare_schedule_customer
 from test_molding_sample_api import make_client, login_as
+from test_customer_order_carton_schedule import upload as retry_formal
 
 BASE = '/api/carton-procurement'
 
@@ -40,9 +41,7 @@ def test_both_intakes_keep_split_quantities_and_only_360_uses_shipping(monkeypat
 
         def upload():
             if sales:
-                return client.post(f'/api/customer-orders/{customer.lower()}/warehouse-schedule',
-                    data=dict(factory_id='huaxing', source_kind='UPLOADED'),
-                    files={'schedule_file': ('schedule.xlsx', content)})
+                return retry_formal(client, content, customer=customer.lower(), filename='schedule.xlsx')
             return client.post(BASE + '/weekly-imports', params={'factory_id': 'huaxing'},
                 data={'customer_code': customer}, files={'file': ('schedule.xlsx', content)})
 
@@ -120,9 +119,7 @@ def test_both_factory_layouts_support_missing_column_and_blank_shipping_cells(mo
         for sales in (True, False):
             def upload():
                 if sales:
-                    return client.post('/api/customer-orders/360/warehouse-schedule',
-                        data=dict(factory_id=factory, source_kind='UPLOADED'),
-                        files={'schedule_file': ('schedule.xlsx', content)})
+                    return retry_formal(client, content, factory, customer='360', filename='schedule.xlsx')
                 return client.post(BASE + '/weekly-imports', params={'factory_id': factory},
                     data={'customer_code': 'LOCAL-360'}, files={'file': ('schedule.xlsx', content)})
 

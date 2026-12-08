@@ -1,4 +1,5 @@
 from typing import Literal
+from base64 import b64encode
 from copy import deepcopy
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -292,7 +293,7 @@ def source_download(source_id: str, factory_id: str, db: Session = Depends(get_d
 
 
 @router.post("/imports/{customer_code}")
-async def import_orders(customer_code: str, request: Request, factory_id: str = Form(...), received_date: str = Form(...),
+async def import_orders(customer_code: str, request: Request, response: Response, factory_id: str = Form(...), received_date: str = Form(...),
     confirmed: bool = Form(...), skipped_issue_keys: str = Form("[]"), manual_overrides: str = Form("[]"),
     preview_fingerprint: str = Form(...), confirmation_reason: str = Form(""),
     schedule_item_choices: str = Form("{}", max_length=40000),
@@ -364,6 +365,9 @@ async def import_orders(customer_code: str, request: Request, factory_id: str = 
         result["schedule_sync"]["native_output_required"] = True
 
     result["warehouse_sync"] = await mapping.sync_report(db, current_user, request, resolved, file_name, output, "GENERATED")
+    if (result["warehouse_sync"] or {}).get("retry_token"):
+        response.headers["Cache-Control"] = "private, no-store"
+        result["warehouse_retry_file"] = {"file_name": file_name, "content_base64": b64encode(output).decode("ascii")}
     return result
 
 
