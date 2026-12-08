@@ -9,7 +9,7 @@ import FocusPanel from '@/components/aurora/FocusPanel.vue'
 import ExamplePanel from '@/components/aurora/ExamplePanel.vue'
 import { useCommand } from '@/components/aurora/scope'
 import { useHomeAppearance } from '@/composables/useHomeAppearance'
-import { useRouteEntryOwnership } from '@/features/route-motion/useModuleEntryMotion'
+import { useRouteEntryOwnership, useSidebarArtwork } from '@/features/route-motion/useModuleEntryMotion'
 import { useAppStore } from '@/stores/app'
 
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
@@ -19,7 +19,9 @@ const title = computed(() =>
   app.activeFactoryId === 'group' ? '集团工作台' : app.activeFactory.name + ' 工作台',
 )
 const { density, effectiveMotion } = useHomeAppearance()
-const { canvas, aim, leave, lost } = useInstrument(ref('group'), effectiveMotion, ref(true))
+const artwork = ref<HTMLElement>()
+const { canvas, aim, leave, lost, arrive } = useInstrument(ref('group'), effectiveMotion, ref(true))
+useSidebarArtwork(artwork, arrive)
 const show = useCommand(),
   owned = useRouteEntryOwnership()
 </script>
@@ -43,7 +45,7 @@ const show = useCommand(),
           data-yl-help="portal.dashboard.header"
         >
           <div class="st-orbit" aria-hidden="true"><i /><i /><i /></div>
-          <div class="dn-seal" aria-hidden="true">
+          <div ref="artwork" class="dn-seal" data-rr-sidebar-artwork aria-hidden="true">
             <img :src="cover('home')" alt="" fetchpriority="high" /><canvas
               ref="canvas"
               width="1"

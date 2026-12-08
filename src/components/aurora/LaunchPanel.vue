@@ -89,7 +89,7 @@ function activate(e: MouseEvent, item: Launch) {
         {{ d.shortName }}
       </button>
     </div>
-    <div v-if="shown.length" class="av-launch-grid">
+    <div v-if="shown.length" class="av-launch-grid" data-rr-sidebar-shelf>
       <component
         :is="item.to.startsWith('https:') ? 'a' : 'RouterLink'"
         v-for="item in shown"

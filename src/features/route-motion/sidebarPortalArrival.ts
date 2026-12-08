@@ -23,7 +23,7 @@ export function createSidebarPortalArrival(effects: RouteMotionCoordinator) {
     playing = true
     effects.own(token, () => { playing = false })
     const finish = () => effects.finish(token)
-    const cards = Array.from(shelf?.querySelectorAll<HTMLElement>(':scope > .portal-module-grid > .st-row') ?? [])
+    const cards = Array.from(shelf?.querySelectorAll<HTMLElement>(':scope > .av-tile, :scope > .portal-module-grid > .st-row') ?? [])
     const top = document.querySelector('[data-rr-motion-topbar]')?.getBoundingClientRect().bottom ?? 0
     const visible = cards.filter(card => {
       const r = card.getBoundingClientRect()

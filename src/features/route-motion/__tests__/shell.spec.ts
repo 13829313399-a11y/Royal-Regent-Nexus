@@ -18,7 +18,7 @@ vi.mock('@/components/layout/SidebarNav.vue', async () => {
   const { useModuleEntryMotion } = await import('../useModuleEntryMotion')
   return { default: defineComponent({ setup() {
     const record = useModuleEntryMotion()
-    return () => h('aside', ['/plain', '/alternate'].map(path =>
+    return () => h('aside', ['/plain', '/alternate', '/'].map(path =>
       h(RouterLink, { to: path, 'data-sidebar-test': path,
         onClickCapture: (event: MouseEvent) => record(event, { id: path, icon: Boxes, source: 'sidebar' }, path),
       }, () => path)))
@@ -77,6 +77,19 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
       ]),
     ])
   } })
+  const Dashboard = defineComponent({ setup() {
+    const artwork = ref<HTMLElement>()
+    useSidebarArtwork(artwork, playArtwork)
+    return () => h('div', { 'data-page': 'dashboard' }, [
+      h('h1', 'Dashboard'),
+      h('div', { ref: artwork, class: 'dn-seal', 'data-rr-sidebar-artwork': '' }),
+      h('section', { class: 'av-focus' }, h('button', 'My tasks')),
+      h('div', { class: 'av-launch-grid', 'data-rr-sidebar-shelf': '' }, [
+        h('a', { class: 'av-tile', href: '/plain' }, 'Shortcut A'),
+        h('a', { class: 'av-tile', href: '/alternate' }, 'Shortcut B'),
+      ]),
+    ])
+  } })
   const Full = defineComponent({ setup() {
     onMounted(() => counts.fullMount++); onUnmounted(() => counts.fullUnmount++)
     return () => h('main', { 'data-page': 'full' }, [
@@ -91,6 +104,7 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
   const history = options.native ? createWebHistory() : createMemoryHistory()
   const router = createRouter({ history, routes: [
     { path: '/modules/:department', name: 'modules-department', component: Home },
+    { path: '/', name: 'dashboard', component: Dashboard },
     { path: '/plain', name: 'plain', component: Plain },
     { path: '/alternate', name: 'alternate', component: Plain },
     { path: '/full', name: 'full', component: Full, meta: { fullPage: true } },
@@ -126,6 +140,21 @@ describe('real AppShell single-business-tree integration', () => {
     await flushPromises()
     expect(playArtwork).toHaveBeenCalledOnce()
     expect(animations).toHaveLength(3)
+  })
+
+  it('stages dashboard shortcut tiles and the seal, leaving the task panel untouched', async () => {
+    const { router, wrapper } = await setup()
+    vi.spyOn(performance, 'now').mockReturnValue(20)
+    await wrapper.get('[data-sidebar-test="/"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('dashboard')
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(animations.map(a => a.target.textContent)).toEqual(['Shortcut A', 'Shortcut B'])
+    expect(animations.map(a => a.options.delay)).toEqual([0, 38])
+    expect(wrapper.get('.av-focus button').text()).toBe('My tasks')
+    await wrapper.get('[data-sidebar-test="/"]').trigger('click')
+    await flushPromises()
+    expect(playArtwork).toHaveBeenCalledOnce()
   })
 
   it('does not stage portal content on rejected, reduced-motion, or programmatic navigation', async () => {

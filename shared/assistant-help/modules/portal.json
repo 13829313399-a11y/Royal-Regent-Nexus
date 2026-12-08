@@ -123,12 +123,12 @@
       {
         "path": "src/views/DashboardView.vue",
         "symbol": "运营指标示例",
-        "sha256": "f1d4f956d18bb34f5e33dc3d56e78de40049eb2eb52bba93f26016fd45447a86"
+        "sha256": "de8373cb9e468653a106aaae8fcc6624d167fb245384600e315e57446b96b1e1"
       },
       {
         "path": "src/components/aurora/LaunchPanel.vue",
         "symbol": "useCatalog",
-        "sha256": "800d4dab26c9974991d8f887315c4c56e8b6b9f408d1801aecb6d6a477de1326"
+        "sha256": "554935cf245998da50f835e573d4e960058221a090d4e902ac2c7e61f7a797b4"
       },
       {
         "path": "src/components/aurora/FocusPanel.vue",
