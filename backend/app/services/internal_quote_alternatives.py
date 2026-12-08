@@ -163,6 +163,9 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
         if isinstance(value, list):
             return [remap(child) for child in value]
         return id_map.get(value, value) if isinstance(value, str) else value
+    if "engineering" in source_payloads:
+        from app.services.internal_quote_artifacts import copy_edu_bom_sources
+        copy_edu_bom_sources(db, source.id, target, source_payloads["engineering"], id_map, user)
     payloads = {code: canonical_json(remap(value)) for code, value in source_payloads.items()}
     if "sales" not in selected:
         sales = next((row for row in sections if row.department == "sales"), None)
@@ -304,7 +307,7 @@ def issue_alternative(db, quote_id, payload, user, request=None, *, commit=True,
     reference = _find_reference_set(db, quote)
     if reference is None:
         raise HTTPException(409, "报价缺少料价及汇率快照")
-    summary = _rr2_cost_summary(sections, cost_context, _json_object(reference.snapshot_json), quote.qty, factory_id=quote.factory_id)
+    summary = _rr2_cost_summary(sections, cost_context, _json_object(reference.snapshot_json), quote.qty, factory_id=quote.factory_id, customer=quote.customer)
     quote.header_revision += 1
     quote.final_release_revision += 1
     quote.final_release_status = "issued" if freeze else "output"

@@ -881,6 +881,27 @@ async function detectImportPreview(file: File, draft: { revision: number; payloa
   return undefined
 }
 
+const eduFilesInput = ref<HTMLInputElement>()
+const eduEngineering = computed(() => props.section.code === 'engineering' && props.quote.factoryId === 'huaxing' && /^edu(?:[\s-]*science)?$/i.test(props.quote.customer.trim()))
+const eduPreviewMolds = computed(() => (importPreview.value?.payload_fragment.molds ?? []) as EngineeringMoldRow[])
+async function handleEduFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  if (!editable.value || !eduEngineering.value || !files.length) return
+  resetFeedback()
+  closeImportPreview()
+  if (files.length !== 2) { localError.value = '请同时选择本款的 BOM 工模表和包装 BOM。'; return }
+  const quoteId = props.quote.id
+  const draft = { revision: draftRevision.value, payload: cloneInternalQuotePayload('engineering', draftPayload.value) }
+  const token = paintingRequest
+  try {
+    const preview = await quoteStore.previewImport(quoteId, 'mold', files[0]!, draft, undefined, files[1]!)
+    if (token !== paintingRequest || props.quote.id !== quoteId || !eduEngineering.value) return
+    importDraft = draft
+    importPreview.value = preview
+  } catch (error) { if (token === paintingRequest) localError.value = errorText(error) }
+}
 async function handleUploadFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -1086,6 +1107,8 @@ function confirmRemoveParticipation() {
     <header class="quote-editor-head">
       <div><div class="quote-editor-title-row"><h2>{{ section.label }}核价明细</h2><span v-if="differsFromBaseline" class="baseline-difference"><AlertCircle />与基准款不同</span><span class="quote-editor-status" :class="`tone-${activeStatusMeta.tone}`"><i />{{ wholeQuoteReview && section.filledAt && section.calculationStatus === 'blocked' ? '草稿已保存，待补全' : activeStatusMeta.label }}</span><span class="quote-revision">revision {{ section.revision }}</span><span v-if="isDirty" class="dirty">本部门有未保存修改</span></div><p v-if="isDirty && section.code === 'engineering'">此状态包含五金、辅助材料及模具的修改；可直接选择报价单预览，无需先保存。</p></div>
       <div class="quote-editor-tools">
+        <button v-if="eduEngineering" type="button" class="primary-upload" :disabled="!editable || moldSplitPending || quoteStore.fileBusy || quoteStore.submitting" @click="eduFilesInput?.click()"><FileSpreadsheet />导入 EDU 来模资料</button>
+        <input v-if="eduEngineering" ref="eduFilesInput" type="file" multiple accept=".xls,.xlsx,.xlsm" class="sr-only" aria-label="选择本款工模与包装 BOM" @change="handleEduFiles">
         <button v-if="section.code !== 'sales'" class="primary-upload" type="button" title="Excel 自动识别导入内容；其他文件按普通附件保存" :disabled="!editable || quoteStore.fileBusy || quoteStore.submitting" @click="replacementSource = undefined; uploadInput?.click()"><Paperclip />上传附件</button>
         <button v-if="section.code === 'painting' && editable && (quote.batchSize > 1 || (quoteStore.batchProductsByQuoteId[quote.id]?.length ?? 0) > 1)" type="button" :disabled="quoteStore.fileBusy || quoteStore.submitting" @click="listPaintingSources"><FileSpreadsheet />选用同系列喷油报价</button>
         <div v-if="importOptions.length" class="template-download-control">
@@ -1130,6 +1153,11 @@ function confirmRemoveParticipation() {
     </section>
     <section v-if="importPreview && editable" class="quote-import-preview">
       <header><div><FileSpreadsheet /><span><strong>{{ importOption(importPreview.import_type)?.label }} · {{ importPreview.source_file_name }}</strong><small>{{ importPreview.sheet_name }} · 表头第 {{ importPreview.header_row }} 行 · {{ allocatingPainting ? `已识别 ${importPreview.painting_options?.length} 款，共 ${importPreview.row_count} 行` : needsPaintingStyle ? "请先选款" : `识别 ${importPreview.row_count} 行` }} · 预览不会修改正式数据</small></span></div><button type="button" aria-label="关闭导入预览" @click="closeImportPreview"><XCircle /></button></header>
+      <div v-if="importPreview.diff_summary.packaging_file" class="edu-mold-preview"><strong>包装附件 · {{ importPreview.diff_summary.packaging_file }}</strong>
+        <details v-for="mold in eduPreviewMolds" :key="mold.mold_no"><summary>{{ mold.mold_no }} · {{ mold.item }}（{{ mold.edu_runs?.length }} 组啤机资料）</summary>
+          <p v-for="run in mold.edu_runs" :key="run.id">{{ run.item }}{{ run.reference_only ? '（塞模资料，仅供核对）' : '' }} · {{ run.color }} · {{ run.material }} {{ run.material_type }} · {{ run.machine_tons || '吨位待核' }} · {{ run.cycle_time_seconds || '待核' }} 秒/啤 · {{ run.quantity || '待核' }} 套/啤 · 22 小时理论产量 {{ run.theoretical_output || '待核' }} 件</p>
+        </details>
+      </div>
       <InternalQuotePaintingAllocation v-if="allocatingPainting" v-model="paintingAllocations" :preview="importPreview" :disabled="quoteStore.fileBusy || quoteStore.submitting" />
       <InternalQuotePaintingStylePicker v-else-if="importPreview.painting_options?.length" :preview="importPreview" :product="quote.productName" :disabled="quoteStore.fileBusy || quoteStore.submitting" @select="choosePaintingSource(importPreview!.batch_id, $event)" />
       <div v-if="!needsPaintingStyle" class="preview-metrics"><span>{{ section.code === 'electronic' ? electronicImportExistingLabel : `当前 ${Number(importPreview.diff_summary.existing_rows ?? 0)} 行` }}</span><span>本次识别 {{ Number(importPreview.diff_summary.imported_rows ?? 0) }} 行</span><span>{{ section.code === 'electronic' ? `导入后该报价 ${electronicImportResultRows} 行` : `导入后 ${Number(importPreview.diff_summary.replace_result_rows ?? 0)} 行` }}</span></div>
@@ -1138,7 +1166,7 @@ function confirmRemoveParticipation() {
       <div v-if="!needsPaintingStyle && importPreview.warnings.length" class="preview-warnings"><p v-for="warning in importPreview.warnings" :key="warning"><AlertCircle />{{ warning }}</p></div>
       <div v-if="!needsPaintingStyle && importPreview.embedded_images?.length" class="import-image-preview" aria-label="导入图片预览"><strong>识别 {{ importPreview.embedded_images.length }} 张图片 · 按原表行关联</strong><figure v-for="(image,imageIndex) in importPreview.embedded_images" :key="`${image.source_row}-${imageIndex}`"><img v-if="['image/png','image/jpeg','image/webp'].includes(image.content_type)" :src="`data:${image.content_type};base64,${image.data_base64}`" :alt="image.file_name"><figcaption>原表第 {{ image.source_row }} 行 · {{ image.file_name }}</figcaption></figure></div>
       <InternalQuoteImportAssignment v-if="!needsPaintingStyle && importPreview.assignment_rows?.length" :key="importPreview.batch_id" v-model="importAssignments" :rows="importPreview.assignment_rows" :components="importPreview.assignment_components ?? []" :disabled="quoteStore.submitting" />
-      <footer><strong class="replace-only-note">{{ allocatingPainting ? '确认后，各目标报价的喷油明细按所选款式替换并重新核价。' : importPreview.diff_summary.replaced_file_name ? '确认后清除所选旧报价单及其生成资料，并换用新报价；其他来源和手动新增明细保留' : section.code === 'electronic' ? '确认后仅更新目标报价；各份电子报价金额均计入电子部总价' : importPreview.import_type === 'mold' ? '确认后替换模具明细，并将模具总价填入“模具费用”，导入后可手动修改；其他费用和已填内容保留，取消不修改表单' : '确认后替换本模板对应区域，其他已填写内容一并保留；取消不修改表单' }}</strong><span /><button type="button" class="secondary" @click="closeImportPreview">取消</button><button type="button" class="primary" :disabled="quoteStore.submitting || quoteStore.fileBusy || !editable || !assignmentComplete || (allocatingPainting ? !paintingComplete : needsPaintingStyle)" @click="confirmImport">{{ allocatingPainting ? '确认分配并导入' : '确认导入' }}</button></footer>
+      <footer><strong class="replace-only-note">{{ importPreview.diff_summary.packaging_file ? '确认后替换工模明细、带入啤机报价，并附上本款物料和包装 BOM。' : allocatingPainting ? '确认后，各目标报价的喷油明细按所选款式替换并重新核价。' : importPreview.diff_summary.replaced_file_name ? '确认后清除所选旧报价单及其生成资料，并换用新报价；其他来源和手动新增明细保留' : section.code === 'electronic' ? '确认后仅更新目标报价；各份电子报价金额均计入电子部总价' : importPreview.import_type === 'mold' ? '确认后替换模具明细，并将模具总价填入“模具费用”，导入后可手动修改；其他费用和已填内容保留，取消不修改表单' : '确认后替换本模板对应区域，其他已填写内容一并保留；取消不修改表单' }}</strong><span /><button type="button" class="secondary" @click="closeImportPreview">取消</button><button type="button" class="primary" :disabled="quoteStore.submitting || quoteStore.fileBusy || !editable || !assignmentComplete || (allocatingPainting ? !paintingComplete : needsPaintingStyle)" @click="confirmImport">{{ allocatingPainting ? '确认分配并导入' : '确认导入' }}</button></footer>
     </section>
 
     <InternalQuoteMappedAssignment v-if="pricingMode === 'component' && ['engineering', 'painting'].includes(section.code)" v-model="draftPayload" :code="section.code" :components="pricingComponents" :disabled="!editable" />

@@ -1616,8 +1616,8 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         if (generation === this.factoryContextGeneration) this.fileBusy = false
       }
     },
-    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string) {
-      return this.performFileOperation(() => internalQuoteApi.previewImport(quoteId, importType, file, draft, replaceAttachmentId))
+    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string, eduCompanion?: File) {
+      return this.performFileOperation(() => internalQuoteApi.previewImport(quoteId, importType, file, draft, replaceAttachmentId, eduCompanion))
     },
     paintingSources(quoteId: string) {
       return this.performFileOperation(() => internalQuoteApi.paintingSources(quoteId))

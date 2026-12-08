@@ -881,6 +881,7 @@ async def post_internal_quote_import_preview(
     import_type: str,
     request: Request,
     file: UploadFile = File(...),
+    edu_companion: UploadFile | None = File(default=None),
     draft_payload: str | None = Form(default=None, max_length=2_000_000),
     draft_revision: int | None = Form(default=None, ge=1),
     replace_attachment_id: str | None = Form(default=None, max_length=100),
@@ -908,6 +909,7 @@ async def post_internal_quote_import_preview(
         draft_payload=draft,
         draft_revision=draft_revision,
         replace_attachment_id=replace_attachment_id,
+        edu_companion=(edu_companion.filename or '', await edu_companion.read(10 * 1024 * 1024 + 1)) if edu_companion else None,
     )
 
 

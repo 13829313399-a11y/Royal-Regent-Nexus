@@ -129,7 +129,11 @@ def clone_document(db, quote_id, payload, user, request=None):
                     if isinstance(value, dict): return {k: remap(v) for k,v in value.items() if k != 'import_batch_id'}
                     if isinstance(value, list): return [remap(v) for v in value]
                     return mapping.get(value, value) if isinstance(value, str) else value
-                payloads = {s.department: canonical_json(remap(_json_object(s.payload_json))) for s in sections}
+                copied_sections = {s.department: remap(_json_object(s.payload_json)) for s in sections}
+                if "engineering" in copied_sections:
+                    from app.services.internal_quote_artifacts import copy_edu_bom_sources
+                    copy_edu_bom_sources(db, item.id, target, copied_sections["engineering"], mapping, user)
+                payloads = {code: canonical_json(data) for code, data in copied_sections.items()}
             else:
                 payloads = _initial_section_payloads(SimpleNamespace(products=[SimpleNamespace(
                     history_source=None, pricing_components=row.pricing_components)]))
