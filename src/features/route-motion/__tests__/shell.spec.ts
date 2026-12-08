@@ -12,7 +12,17 @@ import type { EnterpriseModule } from '@/data/enterpriseMock'
 
 vi.mock('@/composables/usePresenceHeartbeat', () => ({ usePresenceHeartbeat: vi.fn() }))
 vi.mock('@/components/layout/TopBar.vue', () => ({ default: defineComponent({ template: '<header>Topbar</header>' }) }))
-vi.mock('@/components/layout/SidebarNav.vue', () => ({ default: defineComponent({ template: '<aside>Sidebar</aside>' }) }))
+vi.mock('@/components/layout/SidebarNav.vue', async () => {
+  const { RouterLink } = await import('vue-router')
+  const { useModuleEntryMotion } = await import('../useModuleEntryMotion')
+  return { default: defineComponent({ setup() {
+    const record = useModuleEntryMotion()
+    return () => h('aside', ['/plain', '/alternate'].map(path =>
+      h(RouterLink, { to: path, 'data-sidebar-test': path,
+        onClickCapture: (event: MouseEvent) => record(event, { id: path, icon: Boxes, source: 'sidebar' }, path),
+      }, () => path)))
+  } }) }
+})
 vi.mock('@/components/auth/AuthExperienceShell.vue', () => ({ default: defineComponent({ template: '<div><slot /></div>' }) }))
 
 const entry: EnterpriseModule = { id: 'full', title: 'Full workspace', route: '/full?factory=huakang-a', icon: Boxes, owner: 'QA', summary: 'Test', status: 'ready', statusTone: 'teal', stats: '', statusMetrics: [], children: [], todos: [] }
@@ -69,6 +79,7 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
   const router = createRouter({ history, routes: [
     { path: '/modules/:department', name: 'modules-department', component: Home },
     { path: '/plain', name: 'plain', component: Plain },
+    { path: '/alternate', name: 'alternate', component: Plain },
     { path: '/full', name: 'full', component: Full, meta: { fullPage: true } },
   ] })
   const nav = installRouteMotionNavigation(router)
@@ -80,6 +91,46 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
 }
 
 describe('real AppShell single-business-tree integration', () => {
+  it('uses the sidebar-only depth plane without transforming or duplicating a routed page', async () => {
+    const { router, wrapper, counts } = await setup()
+    Object.defineProperty(document.getElementById('app-content')!, 'getBoundingClientRect', {
+      value: () => new DOMRect(232, 76, 770, 560),
+    })
+    await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/plain')
+    expect(counts.plainMount).toBe(1)
+    expect(document.querySelectorAll('[data-page]')).toHaveLength(1)
+    const plane = animations.find(a => a.target.classList.contains('rr-sidebar-plane'))
+    expect(plane?.frames.some(frame => String(frame.transform).includes('rotateY'))).toBe(true)
+    expect(plane?.target.parentElement?.hasAttribute('inert')).toBe(true)
+    expect(animations.filter(a => a.target.dataset.page).every(a => a.frames.every(f => !f.transform))).toBe(true)
+    const previous = animations.length
+    await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
+    await flushPromises()
+    expect(animations).toHaveLength(previous)
+  })
+
+  it('does not paint a sidebar plane for rejected, reduced-motion, or programmatic navigation', async () => {
+    const { router, wrapper } = await setup()
+    const reject = router.beforeEach(to => to.path !== '/plain')
+    await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).not.toBe('/plain')
+    expect(animations).toHaveLength(0)
+    reject()
+    await router.push('/plain')
+    await flushPromises()
+    expect(animations.some(a => a.target.classList.contains('rr-sidebar-plane'))).toBe(false)
+    const previous = animations.length
+    reduced = true
+    for (const listener of mediaListeners) listener({ matches: true } as MediaQueryListEvent)
+    await wrapper.get('[data-sidebar-test="/alternate"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/alternate')
+    expect(animations).toHaveLength(previous)
+  })
+
   it('immediately replaces standard/fullPage content; query/hash preserve input and instances', async () => {
     const { router, counts } = await setup()
     await router.push('/plain?factory=huakang-a'); await flushPromises()

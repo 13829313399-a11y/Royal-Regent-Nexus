@@ -17,6 +17,7 @@ export interface SpatialDecoration {
   soft: string
   chrome?: boolean
   clip?: string
+  sidebar?: boolean
 }
 interface RenderRequest {
   token: number

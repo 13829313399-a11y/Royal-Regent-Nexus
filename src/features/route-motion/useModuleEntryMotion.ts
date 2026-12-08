@@ -1,7 +1,7 @@
 import { computed, inject, provide, type Component, type InjectionKey } from 'vue'
 import type { RouteLocationRaw, Router } from 'vue-router'
 
-export interface EntryVisual { id: string; icon: Component }
+export interface EntryVisual { id: string; icon: Component; source?: 'sidebar' }
 export interface RouteMotionContext {
   record(event: MouseEvent | KeyboardEvent, visual: EntryVisual, to: RouteLocationRaw): void
   ownsEntry(): boolean

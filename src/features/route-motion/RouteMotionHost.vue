@@ -13,7 +13,7 @@ defineExpose({ layer })
     <div v-if="spatial || ghost" ref="layer" class="rr-route-motion" :data-rr-spatial-layer="spatial?.token" :data-rr-motion-chrome="spatial?.chrome || undefined"
       :style="spatial?.clip ? { clipPath: spatial.clip } : undefined" aria-hidden="true" inert>
       <template v-if="spatial">
-        <div class="rr-spatial-plane" :style="{ left: spatial.surface.x + 'px', top: spatial.surface.y + 'px',
+        <div class="rr-spatial-plane" :class="{ 'rr-sidebar-plane': spatial.sidebar }" :style="{ left: spatial.surface.x + 'px', top: spatial.surface.y + 'px',
           width: spatial.surface.width + 'px', height: spatial.surface.height + 'px',
           '--rr-flight-accent': spatial.accent, '--rr-flight-soft': spatial.soft }" />
         <div v-if="spatial.badge" class="rr-spatial-icon" :style="{ left: spatial.badge.x + 'px', top: spatial.badge.y + 'px',

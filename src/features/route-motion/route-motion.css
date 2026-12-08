@@ -84,3 +84,12 @@
   color: var(--color-teal-700, #0f766e);
   background: var(--color-teal-100, #e0f3ee);
 }
+
+/* The sidebar plane is clipped to the right workspace; the navigation chrome never moves. */
+.rr-sidebar-plane {
+  transform-origin: 0 48%;
+  border-radius: 17px;
+  border: 1px solid rgb(124 194 233 / 29%);
+  background: linear-gradient(106deg, rgb(157 215 245 / 30%), rgb(230 245 255 / 9%) 53%, rgb(89 150 194 / 12%));
+  box-shadow: inset 2px 0 0 rgb(228 246 255 / 46%), inset 0 1px 0 rgb(255 255 255 / 31%);
+}
