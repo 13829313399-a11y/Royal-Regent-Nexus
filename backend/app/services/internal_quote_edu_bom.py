@@ -69,17 +69,63 @@ def _headers(row):
     return [_text(v).replace(" ", "").translate(str.maketrans("編號稱顏數產機淨週備註", "编号称颜数产机净周备注")) for v in row]
 
 
-def _machine_code(tonnage, snapshot):
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)(?:\s*T)?", tonnage, re.I)
-    if not match:
-        return ""
-    tons = Decimal(match[1])
-    candidates = []
-    for machine in snapshot.get("machine_prices", []):
-        bounds = re.fullmatch(r"(\d+)(?:T?\s*[-~]\s*(\d+))?T", _text(machine.get("machine")), re.I)
-        if bounds and Decimal(bounds[1]) <= tons <= Decimal(bounds[2] or bounds[1]):
-            candidates.append(machine["range"])
-    return candidates[0] if len(candidates) == 1 else ""
+# 华兴 2026 年《机器设备明细》E 列安数、J 列合模力，同规格设备合并。
+HUAXING_MACHINE_AMPS_BY_TONS = {
+    50: 5, 55: 5, 85: 14, 90: 7, 100: 7, 110: 7, 120: 12, 130: 12,
+    150: 12, 160: 14, 180: 14, 200: 18, 250: 24, 260: 24, 320: 32,
+    350: 35, 400: 50, 500: 60, 800: 104, 1100: 120,
+}
+
+
+def _machine_band(label, unit):
+    """Read the bounds of a frozen price row, e.g. 60–80T or 7A-9A."""
+    number = r"(\d+(?:\.\d+)?)"
+    match = re.fullmatch(rf"{number}(?:\s*{unit}?\s*[-~–—至]\s*{number})?\s*{unit}", label.strip(), re.I)
+    if match:
+        lower, upper = Decimal(match[1]), Decimal(match[2] or match[1])
+        if 0 < lower <= upper:
+            return lower, upper
+    return None
+
+
+def _machine_quote(tonnage, snapshot):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:T|吨|噸)?", tonnage, re.I)
+    tons = _positive(match[1]) if match else None
+    if tons is None:
+        return "", ""
+    ranges = {}
+    direct = []
+    for row in snapshot.get("machine_prices", []):
+        label = _text(row.get("range"))
+        if not label:
+            continue
+        amps = _machine_band(label, "A")
+        if amps:
+            ranges[label] = amps
+        rated = _machine_band(_text(row.get("machine")), "T")
+        if rated and rated[0] <= tons <= rated[1]:
+            direct.append(label)
+
+    if len(set(direct)) == 1:
+        return direct[0], ""
+    if direct:
+        if any(label not in ranges for label in direct):
+            return "", ""
+        label = max(direct, key=lambda key: (ranges[key][1], ranges[key][0], key))
+        return label, f"{tons:g}T 同时符合多个报价档，取较大安数 {label}"
+
+    equipment = min((t for t in HUAXING_MACHINE_AMPS_BY_TONS if t >= tons), default=None)
+    if equipment is None:
+        return "", ""
+    machine_a = HUAXING_MACHINE_AMPS_BY_TONS[equipment]
+    # Match the equipment rating first. In a gap, round up to the next priced A rating.
+    eligible = [max(machine_a, low) for low, high in ranges.values() if high >= machine_a]
+    if not eligible:
+        return "", ""
+    priced_a = min(eligible)
+    bands = [label for label, (low, high) in ranges.items() if low <= priced_a <= high]
+    label = max(bands, key=lambda key: (ranges[key][1], ranges[key][0], key))
+    return label, f"{tons:g}T 按华兴设备 {equipment}T／{machine_a}A，报价取 {label}"
 
 
 def _parse_molds(rows, usages, snapshot, product):
@@ -87,6 +133,7 @@ def _parse_molds(rows, usages, snapshot, product):
     if header is None or _headers(rows[header])[8:13] != ["材料", "颜色", "机型(TON)", "周期(秒)", "日产(套)"]:
         raise ValueError("EDU 工模表缺少零件、出模数、吨位或周期表头")
     molds, warnings = {}, []
+    machine_notes = {}
     mold = run = None
     model_code = product.split('-')[0]
     for row in rows[:header]:
@@ -138,7 +185,9 @@ def _parse_molds(rows, usages, snapshot, product):
                 return options[0] if len(options) == 1 else None
             sets, cycle, daily = unique("sets"), unique("cycle"), unique("daily")
             machine, material = unique("machine") or "", unique("material") or ""
-            code = _machine_code(machine, snapshot)
+            code, machine_note = _machine_quote(machine, snapshot)
+            if machine_note and not run["reference_only"]:
+                machine_notes[machine_note] = None
             # H is net grams per shot for that component. The BOM gives pieces per finished product.
             weight_known = all(p["net"] and p["pieces"] and p["usage"] for p in parts)
             weight = sum(p["net"] * p["usage"] / p["pieces"] for p in parts) if weight_known else 0
@@ -146,7 +195,7 @@ def _parse_molds(rows, usages, snapshot, product):
             names = "、".join(p["name"] for p in parts)
             raw_notes = [f'{p["code"]} {p["name"]} 出模数 {p["pieces"] or "待核"}，出模套数 {p["sets"] or "同组"}' for p in parts]
             gross = unique("gross")
-            notes = "；".join([*values("note"), *values("machine"), *raw_notes])
+            notes = "；".join(filter(None, [*values("note"), *values("machine"), machine_note, *raw_notes]))
             family, _, grade = material.partition("-")
             run.update(item=names, color="/".join(values("color")), material=family, material_type=grade,
                        machine_code=code, machine_tons="/".join(values("machine")), cycle_time_seconds=float(cycle or 0),
@@ -177,7 +226,7 @@ def _parse_molds(rows, usages, snapshot, product):
                 identity += f'/{r["source_row"]}'
                 warnings.append(f'工模表第 {r["source_row"]} 行注塑件编号重复，请核对独立生产组')
             r["id"] = sha256(identity.encode()).hexdigest()[:20]
-    return ParsedInternalQuoteImport("engineering", "工模表", header + 1, len(molds), {"molds": list(molds.values())}, warnings)
+    return ParsedInternalQuoteImport("engineering", "工模表", header + 1, len(molds), {"molds": list(molds.values())}, [*machine_notes, *warnings])
 
 
 def read_edu_pair(files, snapshot, quote_no):

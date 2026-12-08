@@ -1778,7 +1778,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
       ...(source.engineering_prefill_paused === true ? { engineering_prefill_paused: true } : {}),
       injection_loss_rate_percent: injectionLossRate,
       injection_lines: rows(source.injection_lines).map((row) => ({
-        ...(row.edu_run === true ? { edu_run: true, edu_theoretical_output: numberValue(row.edu_theoretical_output) } : {}),
+        ...(row.edu_run === true ? { edu_run: true, edu_theoretical_output: numberValue(row.edu_theoretical_output), engineering_machine_hint: textValue(row.engineering_machine_hint) } : {}),
         ...(row.line_id ? { line_id: textValue(row.line_id) } : {}),
         ...(Array.isArray(row.material_choice_for) && (row.material_choice_for.length === 0 || row.material_choice_for.length === 2)
           && row.material_choice_for.every((value) => typeof value === 'string') ? { material_choice_for: [...row.material_choice_for] } : {}),

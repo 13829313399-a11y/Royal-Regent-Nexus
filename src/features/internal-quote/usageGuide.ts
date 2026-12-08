@@ -14,7 +14,7 @@ export interface InternalQuoteGuideSection {
 
 // Prepend new entries with the corresponding chapter edit. The guide shows the latest five.
 export const internalQuoteRecentChanges = [
-  { date: '2026-12-08', sectionId: 'import', text: '华兴 EDU 工程支持成套导入来模资料，按档核运费，并可输出关联内部报价的报客总表。' },
+  { date: '2026-12-08', sectionId: 'import', text: '华兴 EDU 来模导入自动选啤机报价档，80T 默认 7A–9A。报客总表关联内部报价及分档运费。' },
   { date: '2026-12-07', sectionId: 'departments', text: '华兴彩星自动带出业务表头、工程报客模价和啤机 Tool Plan。' },
   { date: '2026-12-03', sectionId: 'import', text: '顶部「模板下载」支持按部门单独下载或打包下载。喷油模板新增供打印使用的 Panton号。' },
   { date: '2026-12-01', sectionId: 'import', text: '同系列喷油报价可上传一次，再为每款选择对应的款式。' },
@@ -95,7 +95,7 @@ export const internalQuoteGuideSections: InternalQuoteGuideSection[] = [
     entry: '报价台顶部 → 模板下载，或部门核价明细 → 下载模板 / 上传附件',
     steps: [
       '在报价首页、协作页或汇总页，点「使用教程」左边的「模板下载」。可以按部门下载单份，也可以点「下载全部模板（ZIP）」并解压到部门文件夹。建单前也能下载，填单时的「下载模板」提供同一份文件。',
-      '华兴 EDU 在工程部点「导入 EDU 来模资料」，同时选择同款 BOM 工模表和包装 BOM。核对各模的生产组、机型、出模套数后确认。啤机部按原规则填写正式目标数，22 小时理论产量仅供参考。两张物料清单随表输出。在 Excel「EDU 客户原件」页双击图标，可打开完整原表及图形。',
+      '华兴 EDU 在工程部点「导入 EDU 来模资料」，同时选择同款 BOM 工模表和包装 BOM。核对各模的生产组、机型、出模套数后确认。机型先按本单机价表选档，同时符合多档取较大安数。无对应吨位时用华兴同吨或往上最近的设备，按其安数选报价档，啤机部可改选。啤机部按原规则填写正式目标数，22 小时理论产量仅供参考。两张物料清单随表输出。在 Excel「EDU 客户原件」页双击图标，可打开完整原表及图形。',
       '点击“上传附件”。支持的 Excel 报价文件进入识别预览，其他文件作为参考附件保存。',
       '同系列喷油报价单每款填一个区块，写明款号或款名并填写工序。只报一款就填一块，其余留空。Panton号可供喷油部打印生产，导入报价时只读取原有报价字段。',
       '先在任一款的喷油部上传原表，在预览中按款号或款名选中本款，核对工序、数量及港币总价后点「确认导入」。其他款点「选用同系列喷油报价」，选择同一份原表和对应款式，核对后分别确认。每款只计入所选款式的明细。',

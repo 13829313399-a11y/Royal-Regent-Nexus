@@ -7,6 +7,27 @@ const engineering = (molds: unknown[]) => normalizeInternalQuotePayload('enginee
 const molding = (injection_lines: unknown[] = []) => normalizeInternalQuotePayload('molding', { injection_lines }) as unknown as MoldingPayload
 
 describe('stable whole mold linkage', () => {
+  it('keeps the larger EDU default and an edited machine through form reloads', () => {
+    const src = engineering([{ mold_id: 'm1', edu_runs: [{ id: 'shot', item: '球',
+      machine_code: '7A-9A', machine_tons: '80T', parts: [] }] }])
+    const prices = { machine_prices: [
+      { range: '4A-6A', machine: '80T', shift_price_hkd: 940 },
+      { range: '7A-9A', machine: '80T', shift_price_hkd: 1050 },
+    ] }
+    const draft = linkEngineeringMolding(src, molding(), 'huaxing')
+    const first = draft.injection_lines[0]!
+    first.machine_name = '80T'
+    canonicalizeMoldingReferences(draft, prices)
+    expect(first.machine_code).toBe('7A-9A')
+    first.machine_code = '4A-6A'
+    const reloaded = linkEngineeringMolding(src, molding(draft.injection_lines), 'huaxing')
+    expect(reloaded.injection_lines[0]).toMatchObject({ machine_code: '4A-6A', engineering_machine_hint: '7A-9A' })
+    src.molds[0]!.edu_runs![0]!.machine_code = '18A'
+    expect(linkEngineeringMolding(src, reloaded, 'huaxing').injection_lines[0]!.machine_code).toBe('4A-6A')
+    first.machine_code = '7A-9A'
+    expect(linkEngineeringMolding(src, draft, 'huaxing').injection_lines[0]!.machine_code).toBe('18A')
+  })
+
   it.each([
     ['导电PP', ['导电'], '导电'],
     ['导电', ['导电', '加强'], '导电'],

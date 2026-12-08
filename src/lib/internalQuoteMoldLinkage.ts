@@ -204,7 +204,15 @@ export function linkEngineeringMolding(engineering: EngineeringPayload, molding:
     syncText('cavity', mold.cavity)
     syncPositive('sets', mold.quantity)
     if (mold.part_source_id) syncPositive('quantity', 1)
-    if (text(mold.machine_code)) {
+    if (mold.edu_run) {
+      const suggested = text(mold.machine_code)
+      if (!row.machine_code || row.machine_code === row.engineering_machine_hint || row.machine_code === suggested) {
+        if (row.machine_code !== suggested) row.machine_name = ''
+        row.machine_code = suggested
+        if (suggested) synced.push('machine_code')
+      }
+      row.engineering_machine_hint = suggested
+    } else if (text(mold.machine_code)) {
       const raw = token(mold.machine_code)
       const numeric = /^\d+(?:\.\d+)?A?$/.test(raw) ? Number(raw.replace(/A$/, '')) : undefined
       const bounds = token(row.machine_code).split('-', 2).map((bound) => /^\d+(?:\.\d+)?A?$/.test(bound) ? Number(bound.replace(/A$/, '')) : NaN)
