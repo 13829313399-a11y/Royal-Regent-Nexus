@@ -9,7 +9,7 @@ import re
 
 from sqlalchemy import select
 
-from app.models.carton_procurement import CartonAuditEvent, CartonOrder
+from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch, CartonOrder
 from app.services.carton_schedule_tracking import demand_snapshot, identity, normalized
 from app.services.carton_schedule_quantity_matching import BASIS as QUANTITY_BASIS
 from app.services.carton_schedule_inspection import InspectionContext
@@ -38,8 +38,11 @@ def changes(before, after, *, manual=False):
     result = []
     if after.get("section") == "CANCELLED" and before.get("section") != "CANCELLED":
         return ["退单"]
-    if after.get("section") in {"SHIPPED", "CANCELLED"}:
+    if after.get("section") == "CANCELLED":
         return []
+    if after.get("section") == "SHIPPED":
+        return [label for key, label in (("quantity", "数量"), ("carton_rule", "装箱"))
+                if after.get(key) and before.get(key) and before[key] != after[key]]
     for key, label in (("quantity", "数量"), ("carton_rule", "装箱")):
         if before.get(key) != after.get(key):
             result.append(label)
@@ -47,6 +50,8 @@ def changes(before, after, *, manual=False):
     if not manual:
         date_fields.append(("inspection_window", "验货日期"))
     for key, label in date_fields:
+        if before.get(key) == after.get(key):
+            continue
         new_dates = valid_dates(after.get(key))
         if new_dates and valid_dates(before.get(key)) != new_dates:
             result.append(label)
@@ -201,7 +206,8 @@ class Decisions:
 
     def manual_reconstruction_basis(self, key, marked_at):
         history = self.history.get(key, ())
-        barrier = self.duplicate_versions.get(key, 0)
+        from app.services.carton_schedule_summary import for_read
+        barrier = max(self.duplicate_versions.get(key, 0), for_read(self.read).review_barriers.get(key, 0))
         before = next((entry for entry in history if entry[1] and barrier < entry[1] <= marked_at), None)
         return before or next((entry for entry in reversed(history) if entry[1] and entry[1] > max(barrier, marked_at)), None)
 
@@ -216,13 +222,13 @@ class Decisions:
             keys.update(proof["schedule_identity"] for proof in proofs if proof.get("ambiguous"))
         return keys
 
-    def bulk_source_allowed(self, key):
+    def bulk_source_allowed(self, key, *, incremental=False):
         from app.services.carton_schedule_coverage import source_allowed
         from app.services.carton_order_split import schedule_matches
         row = self.rows[key]
         if key in self.ambiguous_sources or row.get("schedule_identity_duplicate") or row.get("legacy_match_stale"):
             return False
-        if row.get("schedule_change") == "REVIEW_REQUIRED":
+        if row.get("schedule_change") == "REVIEW_REQUIRED" and not incremental:
             return False
         if (row.get("match_status") == "AMBIGUOUS" and row.get("match_basis") != QUANTITY_BASIS
                 and not self.matches.get(key)):
@@ -231,7 +237,7 @@ class Decisions:
             # A split represents a separate purchasing workflow. It cannot stand
             # in for a single original order in the warehouse bulk decision.
             return False
-        coverage = self.read.reviews.get(identity(row))
+        coverage = None if incremental else self.read.reviews.get(identity(row))
         return not coverage or source_allowed(coverage, row, self.history[key][0][0].id)
 
     @cached_property
@@ -432,6 +438,17 @@ class Decisions:
                 current["section"] == "CANCELLED" and self.rows[key].get("schedule_change") in ("CANCELLED", "CANCELLED_AFTER_ORDER")
                 and self.linked_at(key, order_id, self.rows[key], current["sequence"], current["batch_id"])):
             delta = ["退单"]
+        if current["section"] == "SHIPPED" and (manual or order_id) and not delta:
+            review_sequence = (reviewed or {}).get("sequence") or 0
+            for (batch, sequence, row), (old_batch, old_sequence, old_row) in zip(history, history[1:]):
+                if (sequence or 0) <= review_sequence or row.get("schedule_section") != "SHIPPED":
+                    break
+                prior_shipment = snapshot(old_row, old_batch, old_sequence)
+                ship_edit = changes(prior_shipment, snapshot(row, batch, sequence), manual=manual_comparison)
+                if ship_edit:
+                    delta = ship_edit
+                    anchor = prior_shipment
+                    break
         inspection = None
         silent_inspection = False
         if inspection_order and anchor and current["section"] not in {"SHIPPED", "CANCELLED"}:
@@ -488,16 +505,40 @@ class Decisions:
 def order_history(db, order):
     """Show attributable import differences, regardless of warehouse acknowledgement."""
     from app.services.carton_schedule_read import schedule_read
-    if order.factory_id != "huakang-a" or order.order_kind != "REGULAR":
+    if order.order_kind != "REGULAR":
         return []
     scope = (normalized(order.customer_code), normalized(order.contract_no), normalized(order.item_no))
     entries = []
+    # The creation audit remains attributable after its batch is withdrawn, and
+    # a draft already has an origin before it has a formal placement snapshot.
+    citations = []
+    for sequence, raw in db.execute(select(CartonAuditEvent.sequence, CartonAuditEvent.detail_json).where(
+            CartonAuditEvent.factory_id == order.factory_id, CartonAuditEvent.event_type == "SCHEDULE_ORDER_LINKED",
+            CartonAuditEvent.detail_json.contains(order.id))):
+        try:
+            detail = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if (isinstance(detail, dict) and detail.get("order_id") == order.id and detail.get("batch_id")
+                and detail.get("source_sheet") and detail.get("source_row")):
+            citations.append((sequence, detail))
+    batch_ids = {detail["batch_id"] for _, detail in citations}
+    if batch_ids:
+        batches = dict(db.execute(select(CartonImportBatch.id, CartonImportBatch.created_at).where(
+            CartonImportBatch.factory_id == order.factory_id, CartonImportBatch.id.in_(batch_ids))).all())
+        for sequence, detail in citations:
+            if detail["batch_id"] in batches:
+                entries.append((sequence, dict(batch_id=detail["batch_id"], imported_at=batches[detail["batch_id"]],
+                    source_sheet=detail["source_sheet"], source_row=detail["source_row"], changes=[])))
     with schedule_read(db, order.factory_id, order_scopes={scope}) as read:
         decisions = read.decisions
         for key, matches in decisions.matches.items():
             if matches != [order.id] or key not in decisions.history:
                 continue
             anchor, _, _ = decisions.placement_basis(key, order.id)
+            if anchor and anchor.get("batch_id") and anchor.get("source_sheet") and anchor.get("source_row"):
+                entries.append((anchor["sequence"], dict(batch_id=anchor["batch_id"], imported_at=anchor["batch_time"],
+                    source_sheet=anchor["source_sheet"], source_row=anchor["source_row"], changes=[])))
             for before, after in decisions.transitions(key, order.id, anchor):
                 details = []
                 labels = changes(before, after)
@@ -512,8 +553,13 @@ def order_history(db, order):
                 if details:
                     entries.append((after["sequence"], dict(batch_id=after["batch_id"], imported_at=after["batch_time"],
                                     source_sheet=after["source_sheet"], source_row=after["source_row"], changes=details)))
-    entries.sort(key=lambda entry: entry[0], reverse=True)
-    return [item for _, item in entries]
+    entries.sort(key=lambda entry: entry[0] or 0, reverse=True)
+    with_coordinates = {}
+    for _, item in entries:
+        coordinate = (item["batch_id"], item["source_sheet"], item["source_row"])
+        if coordinate not in with_coordinates or item["changes"]:
+            with_coordinates[coordinate] = item
+    return list(with_coordinates.values())
 
 
 def submission_snapshots(db, factory, order_ids):

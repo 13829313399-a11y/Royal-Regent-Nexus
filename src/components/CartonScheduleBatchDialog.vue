@@ -14,6 +14,7 @@ import { cartonMasterApi, masterPaperOptions, masterDueRules, type MasterRecord 
 import { cartonProcurementApi } from '@/api/cartonProcurement'
 import { cartonCustomerResponsibilitiesApi } from '@/api/cartonCustomerResponsibilities'
 import { cartonScheduleBatchApi, type ScheduleBatchResult, type ScheduleBatchBody, type ScheduleBatchLineOverride } from '@/api/cartonScheduleBatch'
+import { readScheduleSources } from '@/features/carton-procurement/scheduleSummary'
 import { batchPaperPreview, batchPaperError, batchSourceError, batchWeightError, effectiveBatchWeights, emptyBatchPapers, isScheduleBox, matchesScheduleBatchSearch, pendingScheduleBatches, sameScheduleItem, scheduleBatchConfigurations, scheduleSourceKey, readScheduleBatchDraft, writeScheduleBatchDraft, clearScheduleBatchDraft, scheduleBatchDraftKey, type BatchPaper, type BatchOverrides, type ScheduleBatchPreview, type ScheduleBatchDraft } from '@/features/carton-procurement/scheduleBatch'
 import { referencesAfterRemoval, reusableQuantityRule } from '@/features/carton-procurement/paperQuantity'
 import { isCardPaper, showPaperWeightInputs } from '@/features/carton-procurement/paperCatalog'
@@ -22,7 +23,7 @@ import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
 import '@/features/carton-procurement/layout.css'
 
-const props = defineProps<{ open: boolean; factoryId: string; viewerKey: string; identityKey: string; selection: ScheduleBatchPreview[]; expectedDraft?: string | null; defaultDimension?: 'cm' | 'inch' | 'mm' }>()
+const props = defineProps<{ open: boolean; factoryId: string; effectiveSelection?: boolean; viewerKey: string; identityKey: string; selection: ScheduleBatchPreview[]; expectedDraft?: string | null; defaultDimension?: 'cm' | 'inch' | 'mm' }>()
 const emit = defineEmits<{ 'update:open': [value: boolean]; saved: [orders: ScheduleBatchResult[]]; 'remove-source': [row: ScheduleBatchPreview]; 'draft-change': []; 'close-auto-focus': [event: Event] }>()
 const rows = ref<ScheduleBatchPreview[]>([]), records = ref<MasterRecord[]>([]), papers = ref<BatchPaper[]>([])
 const planned = ref(''), configId = ref(''), configRevision = ref(0), error = ref(''), busy = ref(false), loading = ref(false), frozen = ref(false)
@@ -185,13 +186,18 @@ async function load() {
     const canUseCustomer = (code?: string) => !!code && (responsibility.unrestricted || responsibility.own_customer_codes.includes(code)
       || Array.isArray(responsibility.blocked_customer_codes) && !responsibility.blocked_customer_codes.includes(code))
     if (preview.some(row => !canUseCustomer(row.source.customer_code))) throw new Error('当前账号无权办理这份草稿的客户，请联系主管核对客户责任')
-    const batches = await Promise.all([...new Set(preview.map(row => row.batchId))].map(id => cartonProcurementApi.importDetail(scope.factory, id)))
+    const effective = props.effectiveSelection && !cached ? await readScheduleSources(scope.factory, preview.map(entry => ({
+      batch_id: entry.batchId, source_sheet: entry.source.source_sheet!, source_row: entry.source.source_row!,
+    })), controller.signal) : undefined
+    const batches = effective || cached ? [] : await Promise.all(
+      [...new Set(preview.map(row => row.batchId))].map(id => cartonProcurementApi.importDetail(scope.factory, id)))
     if (token !== generation) return
     const refreshed: ScheduleBatchPreview[] = []
-    for (const entry of preview) {
+    for (const [index, entry] of preview.entries()) {
       const batch = batches.find(batch => batch.id === entry.batchId)
-      const current = batch?.parse_summary.rows?.find(row => row.source_sheet === entry.source.source_sheet && row.source_row === entry.source.source_row)
-      if (!current || current.can_operate_source === false) throw new Error('部分来源不可访问，请刷新排期或联系主管核对')
+      const current = cached ? entry.source : effective?.[index]?.row ??
+        batch?.parse_summary.rows?.find(row => row.source_sheet === entry.source.source_sheet && row.source_row === entry.source.source_row)
+      if (!current || (!cached && current.can_operate_source === false)) throw new Error('部分来源不可访问，请刷新排期或联系主管核对')
       const source = { ...current, customer_code: current.schedule_customer_code || current.customer_code || batch?.parse_summary.schedule_customer?.customer_code, customer_name: current.schedule_customer_name || current.customer_name || batch?.parse_summary.schedule_customer?.customer_name }
       if (!canUseCustomer(source.customer_code)) throw new Error('当前账号无权办理此客户，请联系主管核对客户责任')
       if (!cached && batchSourceError(source)) throw new Error(batchSourceError(source))

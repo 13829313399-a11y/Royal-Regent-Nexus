@@ -4733,7 +4733,7 @@ def reverse_inventory_movement(
 
 
 _OLD_ITEM_DUPLICATE_SUGGESTION = "同合同、客户PO和货号存在多行正单，请先确认是重复还是分批需求；不会自动合并"
-_SO_DUPLICATE_SUGGESTION = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；可继续标记或按此下单"
+_SO_DUPLICATE_SUGGESTION = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；核实前暂停标记和下单"
 
 
 def _project_item_schedule_rows(batch_id: str, summary: dict[str, object]) -> None:
@@ -5397,22 +5397,26 @@ def _schedule_source_for_order(db: Session, factory_id: str, payload: CartonOrde
     source = payload.schedule_source
     if source is None:
         return None
-    batch = db.get(CartonImportBatch, source.batch_id)
-    if batch is None or batch.factory_id != factory_id or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory_id) as read:
+        return _valid_schedule_purchase_source(db, read, factory_id, payload, source)
+
+
+def _valid_schedule_purchase_source(db, read, factory_id, payload, source):
+    from app.services.carton_schedule_summary import guard_source
+    batch = read.batch(source.batch_id)
+    if batch is None or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
         raise HTTPException(404, "有效的业务排期批次不存在")
-    rows = [row for row in import_batch_out(batch).parse_summary.get("rows", []) if isinstance(row, dict)]
-    matches = [row for row in rows if row.get("source_sheet") == source.source_sheet and row.get("source_row") == source.source_row]
-    if len(matches) != 1:
+    row = read.row_at(batch, source.source_sheet, source.source_row)
+    if row is None:
         raise HTTPException(404, "排期明细不存在")
-    row = matches[0]
-    from app.services.carton_schedule_coverage import guard_source
-    guard_source(db, factory_id, row, batch_id=batch.id)
+    bound = guard_source(db, factory_id, row, batch.id)
     key = identity(row)
     if row.get("schedule_customer_code") and row["schedule_customer_code"] != payload.customer_code:
         raise HTTPException(422, "新订单客户必须与导入排期时选择的基础客户一致")
     if not key or not tracked(row) or row.get("schedule_section") != "PENDING":
         raise HTTPException(422, "只能使用待下单区的正单、加单、改单或正式 PO 新建订单")
-    if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate"):
+    if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate") and not bound:
         raise HTTPException(409, "业务订单身份不唯一，请先核对排期")
     if not isinstance(row.get("quantity"), (int, float)) or row["quantity"] <= 0:
         raise HTTPException(422, "来源排期数量无效，请先核对")
@@ -5422,18 +5426,19 @@ def _schedule_source_for_order(db: Session, factory_id: str, payload: CartonOrde
     from app.services.carton_schedule_tracking import normalized
     if normalized(row.get("customer_po")) != normalized(payload.customer_po):
         raise HTTPException(422, "来源排期的客户 PO 与新订单不一致，请核对原表 P/O#；SO 不能代替客户 PO")
-    latest = [item for item in _previous_schedule_by_customer(db, factory_id, {customer_key(row)}).get(customer_key(row), [])
-              if identity(item) == key and tracked(item)]
-    if not latest or (len(latest) != 1 and not row.get("schedule_identity_duplicate")) or any(
-        item.get("schedule_section") != "PENDING" for item in latest
-    ):
-        raise HTTPException(409, "最新排期已退单、走货或身份不唯一，请刷新后核对")
-    if row.get("schedule_identity_duplicate") and any(item.get("_batch_id") != batch.id for item in latest):
-        raise HTTPException(409, "该重复 SO 来源不是最新有效批次，请在最新排期中核对后操作")
-    if any(normalized(item.get("customer_po")) != normalized(row.get("customer_po")) for item in latest):
-        raise HTTPException(409, "最新排期的客户 PO 已变化，请刷新最新来源后重新核对")
-    if not row.get("schedule_identity_duplicate") and any(demand_snapshot(item) != demand_snapshot(row) for item in latest):
-        raise HTTPException(409, "最新排期的数量、装箱或交期已变化，请刷新最新来源后重新核对")
+    if not bound:
+        latest = [item for item in _previous_schedule_by_customer(db, factory_id, {customer_key(row)}).get(customer_key(row), [])
+                  if identity(item) == key and tracked(item)]
+        if not latest or (len(latest) != 1 and not row.get("schedule_identity_duplicate")) or any(
+            item.get("schedule_section") != "PENDING" for item in latest
+        ):
+            raise HTTPException(409, "最新排期已退单、走货或身份不唯一，请刷新后核对")
+        if row.get("schedule_identity_duplicate") and any(item.get("_batch_id") != batch.id for item in latest):
+            raise HTTPException(409, "该重复 SO 来源不是最新有效批次，请在最新排期中核对后操作")
+        if any(normalized(item.get("customer_po")) != normalized(row.get("customer_po")) for item in latest):
+            raise HTTPException(409, "最新排期的客户 PO 已变化，请刷新最新来源后重新核对")
+        if not row.get("schedule_identity_duplicate") and any(demand_snapshot(item) != demand_snapshot(row) for item in latest):
+            raise HTTPException(409, "最新排期的数量、装箱或交期已变化，请刷新最新来源后重新核对")
     operation_key = str(row["schedule_identity"])
     source_mark = mark_for_row(row, schedule_order_marks(db, factory_id))
     if source_mark.get("marked") or source_mark.get("review_required") or _schedule_order_links(db, factory_id).get(operation_key):
@@ -5515,29 +5520,32 @@ def set_schedule_order_marks(
 ) -> dict[str, object]:
     """Validate the entire selection before recording one atomic manual decision."""
     factory_id = require_carton_factory(factory_id)
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory_id) as read:
+        return _set_schedule_order_marks(db, factory_id, batch_id, sources, marked, user,
+                                         reason=reason, bulk_registration=bulk_registration, read=read)
+
+
+def _set_schedule_order_marks(db, factory_id, batch_id, sources, marked, user, *, reason, bulk_registration, read):
     if not sources or len(sources) > 100 or len(set(sources)) != len(sources):
         raise HTTPException(422, "每次请选择 1 至 100 条不同的业务排期记录")
     if factory_id == "huakang-a" and not marked and len(sources) > 1:
         raise HTTPException(422, "请逐条撤销人工已下单标记")
     _lock_receipt_factory(db, factory_id)
-    batch = db.get(CartonImportBatch, batch_id)
-    if batch is None or batch.factory_id != factory_id or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
+    batch = read.batch(batch_id)
+    if batch is None or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
         raise HTTPException(404, "有效的业务排期批次不存在")
-    summary = import_batch_out(batch).parse_summary
-    rows = [row for row in summary.get("rows", []) if isinstance(row, dict)]
     marks = schedule_order_marks(db, factory_id)
     huakang_positive = factory_id == "huakang-a" and marked
-    latest_by_customer = _previous_schedule_by_customer(db, factory_id, {customer_key(row) for row in rows}) if marked else {}
     selected: list[tuple[str, dict[str, object], str]] = []
     for source_sheet, source_row in sources:
-        matches = [row for row in rows if row.get("source_sheet") == source_sheet and row.get("source_row") == source_row]
-        if len(matches) != 1:
+        row = read.row_at(batch, source_sheet, source_row)
+        if row is None:
             raise HTTPException(404, "排期明细不存在，所选记录均未修改")
-        row = matches[0]
         key = str(row.get("schedule_identity") or "")
         if not key or not tracked(row) or row.get("schedule_section") != "PENDING":
             raise HTTPException(422, "只有身份完整且位于待下单区的正单、加单、改单或正式 PO 可标记已下单")
-        if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate"):
+        if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate") and not row.get("schedule_customer_code"):
             raise HTTPException(409, "本批次业务订单身份不唯一，请先人工核对，所选记录均未修改")
         if not isinstance(row.get("quantity"), (int, float)) or row["quantity"] <= 0:
             raise HTTPException(422, "来源排期数量无效，所选记录均未修改")
@@ -5546,13 +5554,13 @@ def set_schedule_order_marks(
             raise HTTPException(409, "排期来源缺少可核实的客户，请先核实原表")
         ensure_customer_operation(db, user, factory_id, code)
         if marked:
-            from app.services.carton_schedule_coverage import guard_source
-            guard_source(db, factory_id, row, batch_id=batch.id)
-            latest = [item for item in latest_by_customer.get(customer_key(row), []) if identity(item) == identity(row)]
-            if (not latest or any(item.get("schedule_section") != "PENDING" for item in latest)
-                    or row.get("schedule_identity_duplicate") and any(item.get("_batch_id") != batch.id for item in latest)
-                    or not row.get("schedule_identity_duplicate") and (len(latest) != 1 or demand_snapshot(latest[0]) != demand_snapshot(row))):
-                raise HTTPException(409, "最新排期的状态或需求已变化，请在最新排期中核对后标记")
+            from app.services.carton_schedule_summary import guard_source
+            if not guard_source(db, factory_id, row, batch.id):
+                latest = [item for item in _previous_schedule_by_customer(db, factory_id, {customer_key(row)}).get(customer_key(row), [])
+                          if identity(item) == identity(row)]
+                if (len(latest) != 1 or latest[0].get("schedule_section") != "PENDING"
+                        or demand_snapshot(latest[0]) != demand_snapshot(row)):
+                    raise HTTPException(409, "最新排期的状态或需求已变化，请在最新排期中核对后标记")
         selected.append((key, row, code))
     if huakang_positive:
         from app.services.carton_schedule_read import schedule_read
@@ -5564,7 +5572,7 @@ def set_schedule_order_marks(
                     raise HTTPException(409, "排期已有下单标记或下单依据待核实，请重新选择")
                 if key not in decisions.rows or decisions.latest(key)["batch_id"] != batch_id:
                     raise HTTPException(409, "排期批次已更新，请刷新后重新选择")
-                if not decisions.bulk_source_allowed(key):
+                if not decisions.bulk_source_allowed(key, incremental=bool(row.get("schedule_customer_code"))):
                     raise HTTPException(409, "来源或候选订单待核实，请先核对原单，再办理下单标记")
                 if read.links.get(key) or decisions.matches.get(key) or _legacy_schedule_orders(db, factory_id, row, code):
                     raise HTTPException(409, "已有正式采购单或候选订单，请先核实原单")

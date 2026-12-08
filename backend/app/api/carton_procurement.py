@@ -1,5 +1,6 @@
 from app.schemas.carton_order_groups import OrderGroupCreate
 from app.schemas.carton_contract_merge import ContractMerge
+from app.schemas.carton_procurement import CartonScheduleOrderSource
 from app.schemas.carton_schedule_batch import ScheduleBatchCreate, ScheduleBatchOrderOut
 from typing import Literal
 from datetime import date, datetime
@@ -452,6 +453,48 @@ def get_schedule_orders(factory_id: str, offset: int = Query(0, ge=0), limit: in
         return schedule_orders_projection(db, factory_id, offset=offset, limit=limit)
 
 
+@router.get("/schedule-summary")
+def get_schedule_summary(factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user),
+                         *, customer_code: str = "", search: str = Query("", max_length=200),
+                         queue: Literal["ALL", "ATTENTION", "FUTURE", "ORDERED"] = "ALL",
+                         offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+                         expected_version: str = Query("", max_length=64)):
+    from app.services.carton_dashboard import read_context
+    from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_summary import for_read, page
+
+    factory_id = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    with schedule_read(db, factory_id) as read:
+        context, _ = read_context(db, factory_id)
+        return page(for_read(read), context, customer_code=customer_code, search=search,
+                    queue=queue, offset=offset, limit=limit, expected_version=expected_version)
+
+
+@router.get("/schedule-summary/source")
+def get_schedule_summary_source(factory_id: str, batch_id: str, source_sheet: str, source_row: int,
+                                db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_summary import for_read
+
+    factory = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    with schedule_read(db, factory) as read:
+        return for_read(read).resolve(batch_id, source_sheet, source_row)
+
+
+@router.post("/schedule-summary/sources")
+def get_schedule_summary_sources(factory_id: str, sources: list[CartonScheduleOrderSource],
+                                 db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_summary import for_read
+
+    factory = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    if not 1 <= len(sources) <= 100:
+        raise HTTPException(422, "请选择 1 至 100 条业务排期")
+    with schedule_read(db, factory) as read:
+        effective = for_read(read)
+        return [effective.resolve(s.batch_id, s.source_sheet, s.source_row) for s in sources]
+
+
 @router.get("/schedule-evidence")
 def get_schedule_evidence(factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user),
                           *, batch_id: str = ""):
@@ -561,10 +604,13 @@ def merge_order_contract(payload: ContractMerge, request: Request, db: Session =
 def post_schedule_batch(payload: ScheduleBatchCreate, request: Request, verify_only: bool = False, db: Session = Depends(get_db),
                         current_user: AuthContext = Depends(get_current_user)):
     from app.services.carton_schedule_batch import create
-    _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
-    return create(db, payload, current_user, verify_only=verify_only,
-        refresh_user=lambda: get_current_user(request=request, db=db),
-        authorize=lambda user: _ensure_permission(db, user, "carton_procurement:order_write", payload.factory_id))
+    from app.services.carton_schedule_read import schedule_read
+    factory = _ensure_permission(db, current_user, "carton_procurement:order_write", payload.factory_id)
+    with schedule_read(db, factory):
+        return create(db, payload, current_user, verify_only=verify_only,
+            refresh_user=lambda: get_current_user(request=request, db=db),
+            authorize=lambda user: _ensure_permission(db, user, "carton_procurement:order_write", factory))
+
 
 
 @router.post("/orders", response_model=CartonOrderOut, status_code=201)

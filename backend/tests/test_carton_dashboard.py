@@ -240,7 +240,8 @@ def test_workspace_categories_reuse_one_factory_alert_snapshot(classified_alerts
     seen = []
     ctx = context()
 
-    def read_alerts(db, factory):
+    def read_alerts(db, factory, *, include_weekly=False):
+        assert include_weekly
         seen.append(factory)
         return ctx, [], [], classified_alerts
 
