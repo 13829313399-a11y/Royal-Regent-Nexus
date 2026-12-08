@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { defineComponent, h, nextTick, onMounted, ref, onUnmounted } from 'vue'
-import { createMemoryHistory, createRouter, createWebHistory } from 'vue-router'
+import { createMemoryHistory, createRouter, createWebHistory, RouterLink } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Boxes } from '@lucide/vue'
 import AppShell from '@/components/layout/AppShell.vue'
@@ -59,10 +59,23 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); document.body.innerHTML = ''
 })
 
-async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
+async function setup(options: { anchors?: boolean; native?: boolean; portalHome?: boolean } = {}) {
   const counts = { plainMount: 0, plainUnmount: 0, fullMount: 0, fullUnmount: 0 }
-  const Home = defineComponent({ setup() { appearance = useHomeAppearance(); return () => h('section', { 'data-page': 'home' }, [
-    h('h1', 'Home'), h(ModuleCard, { module: entry, 'data-rr-motion-source': options.anchors ? 'surface' : undefined }),
+  const Home = defineComponent({ setup() {
+    appearance = useHomeAppearance()
+    const artwork = ref<HTMLElement>()
+    if (options.portalHome) useSidebarArtwork(artwork, playArtwork)
+    return () => h('section', { 'data-page': 'home' }, [
+      h('h1', 'Home'), h(ModuleCard, { module: entry, 'data-rr-motion-source': options.anchors ? 'surface' : undefined }),
+      ...(options.portalHome ? [
+        h('div', { ref: artwork, 'data-rr-sidebar-artwork': '' }),
+        h('div', { 'data-rr-sidebar-shelf': '' }, [
+          h('div', { class: 'portal-module-grid' }, [
+            h('article', { class: 'st-row' }, 'First portal card'),
+            h('article', { class: 'st-row' }, 'Second portal card'),
+          ]),
+        ]),
+      ] : []),
   ]) } })
   const Plain = defineComponent({ setup() {
     onMounted(() => counts.plainMount++); onUnmounted(() => counts.plainUnmount++)
@@ -98,6 +111,7 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
         h('h1', { 'data-route-motion-anchor': '' }, 'Full'),
       ]),
       h('input', { 'aria-label': 'Full draft' }), h('button', 'Action'),
+      ...(options.portalHome ? [h(RouterLink, { to: '/modules/production?factory=huakang-a', 'data-return-to-portal': '' }, () => 'Return to portal')] : []),
     ])
   } })
   if (options.native) window.history.replaceState(null, '', '/modules/production?factory=huakang-a')
@@ -355,6 +369,26 @@ describe('V2 alongside the existing route host', () => {
     expect((document.activeElement as HTMLElement).dataset.routeEntryId).toBe('full')
     expect(animations.filter(a => a.target.matches('.rr-spatial-plane'))).toHaveLength(2)
   })
+  it.each(['module link', 'browser back'])('stages the same portal entrance on %s without a return overlay', async exit => {
+    vi.stubEnv('VITE_ROUTE_MOTION_V2_ENABLED', 'true')
+    vi.spyOn(performance, 'now').mockReturnValue(10)
+    holdAnimations()
+    const { router, wrapper } = await setup({ native: true, anchors: true, portalHome: true })
+    await wrapper.get('[data-route-entry-id="full"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('full')
+    animations.length = 0
+    if (exit === 'browser back') await back(router)
+    else await wrapper.get('[data-return-to-portal]').trigger('click')
+    await flushPromises(); await nextPaint(); await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe(homePath)
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(animations.map(a => a.target.textContent)).toEqual(['First portal card', 'Second portal card'])
+    expect(animations.map(a => a.options.delay)).toEqual([0, 38])
+    expect(document.querySelector('.rr-route-motion')).toBeNull()
+    if (exit === 'browser back') expect((document.activeElement as HTMLElement).dataset.routeEntryId).toBe('full')
+  })
+
   it('never restores focus to a newly inert home card', async () => {
     vi.stubEnv('VITE_ROUTE_MOTION_V2_ENABLED', 'true')
     const { router, wrapper } = await setup({ native: true })

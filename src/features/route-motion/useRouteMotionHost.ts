@@ -12,7 +12,7 @@ import { historyPoint, matchReturn, rememberEntry, type ReturnEntry } from './re
 import { sameAnchors, sourceAnchors, targetAnchors, visibleAnchorRect, type AnchorSnapshot } from './spatialAnchors'
 import { readViewport, sameViewport } from './spatialGeometry'
 import { createSpatialRenderer } from './spatialRenderer'
-import { createSidebarPortalArrival } from './sidebarPortalArrival'
+import { createSidebarPortalArrival, hasPortalArrival } from './sidebarPortalArrival'
 
 export interface RouteGhost { token: number; icon: Component; accent: string; soft: string; x: number; y: number }
 const easing = 'cubic-bezier(0.16, 1, 0.3, 1)'
@@ -31,7 +31,7 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
   const featureEnabled = import.meta.env.VITE_ROUTE_MOTION_ENABLED !== 'false'
   const spatialEnabled = featureEnabled && import.meta.env.VITE_ROUTE_MOTION_V2_ENABLED === 'true'
   const renderer = createSpatialRenderer(effects, getLayer)
-  const sidebar = createSidebarPortalArrival(effects)
+  const portalArrival = createSidebarPortalArrival(effects)
   let returns: ReturnEntry[] = []
   let revision = 0
   let inputRevision = 0
@@ -164,9 +164,12 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
       focusOnce(focusMain && headingHidden ? focusMain : heading ?? surface)
     }
     if (commit.silentRedirect || !allowed() || !current()) return
-    if (sidebarSurface) {
+    // Returning to an opted-in portal uses the same local entrance as the
+    // sidebar. History/scroll/focus restoration above still owns the return.
+    const portalReturn = commit.kind === 'module-to-home' && !commit.to.meta.fullPage && hasPortalArrival(surface)
+    if (sidebarSurface || portalReturn) {
       if (startRevision !== revision) return
-      sidebar.play(token, surface, appearance.effectiveMotion.value, committedAt)
+      portalArrival.play(token, surface, appearance.effectiveMotion.value, committedAt)
       return
     }
     if (spatialEnabled) {
@@ -223,7 +226,7 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
     void play(commit).catch(() => { if (!commit || navigation.isCurrent(commit.token)) cancel() })
   })
   provide(routeMotionKey, {
-    registerSidebarArtwork: sidebar.register,
+    registerSidebarArtwork: portalArrival.register,
     ownsEntry: () => {
       const entry = navigation.entry.value
       return Boolean(entry && entry.context === contextStamp() && entry.to.path === router.currentRoute.value.path)
@@ -267,7 +270,7 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
   watch(context, clearContext, { flush: 'sync' })
   // A preference change cancels paint, not a legitimate in-flight navigation.
   watch(appearance.effectiveMotion, interrupt, { flush: 'sync' })
-  const input = () => { if (spatialEnabled || sidebar.active()) userInput() }
+  const input = () => { if (spatialEnabled || portalArrival.active()) userInput() }
   const inputEvents = ['pointerdown', 'keydown', 'beforeinput', 'wheel', 'touchmove'] as const
   onMounted(() => {
     window.addEventListener('resize', resized)

@@ -1,6 +1,10 @@
 import type { HomeMotion } from '@/composables/useHomeAppearance'
 import type { RouteMotionCoordinator } from './createRouteMotionCoordinator'
 
+export function hasPortalArrival(owner: HTMLElement) {
+  return !!owner.querySelector('[data-rr-sidebar-artwork], [data-rr-sidebar-shelf]')
+}
+
 type PlayArtwork = () => (() => void) | undefined
 const ease = 'cubic-bezier(0.16, 1, 0.3, 1)'
 
