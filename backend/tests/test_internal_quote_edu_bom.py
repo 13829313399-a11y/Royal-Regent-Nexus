@@ -3,7 +3,8 @@ from io import BytesIO
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from app.services.internal_quote_edu_bom import read_edu_pair, validate_edu_runs
+from app.services.internal_quote_edu_bom import _machine_quote, read_edu_pair, validate_edu_runs
+from app.services.internal_quote_calculator import DEFAULT_MACHINE_PRICES
 from app.services.internal_quote_prefill import prefill_molding_from_engineering
 from test_internal_quote_api import create_payload, login, make_client
 
@@ -31,6 +32,40 @@ def sources(key="GM068-C011", note="第一版"):
                                  ["", "S2", "P2", "暂用", 1, 1, 4, 3, "ABS", "", "", "", "", "塞模"]]})
     pack = workbook({"BOM": [[sku], ["编码", "名称", "数量", "材料/规格"], ["B1", "彩盒", 1, note]]})
     return [("工模.xlsx", product), ("包材.xlsx", pack)]
+
+
+@pytest.mark.parametrize(("tons", "expected"), [
+    ("80T", "7A-9A"), ("80.0", "7A-9A"), ("65T", "7A-9A"),
+    ("100T", "7A-9A"), ("160T", "14A-16A"), ("190T", "18A"),
+    ("200T", "20A"), ("220T", "24A"), ("400T", "60A-65A"),
+    ("", ""), ("0", ""), ("80/100T", ""), ("1200T", ""),
+])
+def test_edu_uses_frozen_price_then_nearest_larger_equipment(tons, expected):
+    prices = [{"machine": tonnage, "range": label} for label, tonnage, _ in DEFAULT_MACHINE_PRICES]
+    for order in (prices, list(reversed(prices))):
+        code, note = _machine_quote(tons, {"machine_prices": order})
+        assert code == expected
+        if tons == "190T":
+            assert "200T／18A" in note
+
+
+def test_edu_uses_this_quotes_prices_and_keeps_manual_machine_choice():
+    prices = {"machine_prices": [{"machine": "80T", "range": "6A"}, {"machine": "80T", "range": "8A"}]}
+    parsed, *_ = read_edu_pair(sources(), prices, "GM068")
+    assert any("8A" in w for w in parsed.warnings)
+    engineering = parsed.payload_fragment
+    line, = (molding := prefill_molding_from_engineering(engineering, {}, factory_id="huaxing"))["injection_lines"]
+    assert line["machine_code"] == line["engineering_machine_hint"] == "8A"
+    run = engineering["molds"][0]["edu_runs"][0]
+    run["machine_code"] = "10A"
+    auto = prefill_molding_from_engineering(engineering, molding, factory_id="huaxing")
+    assert auto["injection_lines"][0]["machine_code"] == "10A"
+    line["machine_code"] = "6A"
+    edited = prefill_molding_from_engineering(engineering, molding, factory_id="huaxing")
+    assert edited["injection_lines"][0]["machine_code"] == "6A"
+    del line["engineering_machine_hint"]  # An older saved department choice.
+    assert prefill_molding_from_engineering(engineering, molding, factory_id="huaxing")["injection_lines"][0]["machine_code"] == "6A"
+    assert _machine_quote("220", prices)[0] == ""
 
 
 def test_edu_projects_working_shots_without_adopting_theory():

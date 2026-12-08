@@ -536,7 +536,17 @@ def prefill_molding_from_engineering(
             sync_positive("quantity", 1)
         source_machine_code = _canonical_machine_code(source.get("machine_code"))
         selected_machine_code = _text(row.get("machine_code"))
-        if source_machine_code:
+        if source.get("_edu_run"):
+            # A saved Molding choice takes precedence over the imported default.
+            last_default = _text(row.get("engineering_machine_hint"))
+            if not selected_machine_code or selected_machine_code in (last_default, source_machine_code):
+                if selected_machine_code != source_machine_code:
+                    row["machine_name"] = ""
+                row["machine_code"] = source_machine_code
+                if source_machine_code:
+                    synced_fields.append("machine_code")
+            row["engineering_machine_hint"] = source_machine_code
+        elif source_machine_code:
             if selected_machine_code and ((source.get("_part_id") and row.get("engineering_machine_hint") == source_machine_code) or _machine_selection_matches(
                 source_machine_code,
                 selected_machine_code,
