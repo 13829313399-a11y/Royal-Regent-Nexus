@@ -1,6 +1,7 @@
 """Goliath Far East purchase orders with column-aware decimal extraction."""
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from io import BytesIO
 import re
 
@@ -78,6 +79,7 @@ def _order_type(text):
 
 def parse_po(content: bytes, filename: str):
     records=[]
+    source_sha256=sha256(content).hexdigest()
     from app.services.customer_order_generation import advisory_generation
     advisory = advisory_generation()
     document_flags=[]
@@ -111,9 +113,28 @@ def parse_po(content: bytes, filename: str):
         order_date=re.search(r'Order date\s+(\d{1,2}\s+\w+\s+\d{4})',text,re.I)
         cargo=re.findall(r'\b(?:CARGO READY DATE|CRD)\s*:\s*(\d{1,2}[ -]+[A-Z]+[ -]+\d{4})',text,re.I)
         po_refs=set(re.findall(r'(?:US|UK|EU)\s+PO\s+NO\.?\s*:?\s*(P[A-Z]{2}\d+_\d+)',text,re.I))
+        legacy_customer_po=next(iter(po_refs),'') if len(po_refs)<=1 else ''
+        # CUSTOMER PO may be an alphanumeric buyer reference, not a Pxx code.
+        # Require a complete, explicit same-line label so a blank field cannot
+        # consume the following shipping instruction or SO number.
+        customer_refs=re.findall(
+            r'(?im)^[ \t]*CUSTOMER[ \t]+PO[ \t]*(?:NO\.?[ \t]*|#[ \t]*)?'
+            r':[ \t]*([^\r\n]*)$', text)
+        unclear_customer_po=False
+        for value in customer_refs:
+            value=value.strip()
+            if not value:
+                continue
+            if re.fullmatch(r'[A-Z0-9][A-Z0-9._/-]*', value, re.I):
+                po_refs.add(value)
+            else:
+                unclear_customer_po=True
+        if unclear_customer_po:
+            finding('Goliath CUSTOMER PO 字段内容无法明确识别；客户 PO 留空，请核对原单。',
+                'goliath_customer_po_unrecognized', 'po_no')
         if len(set(cargo))>1 or len(po_refs)>1:
             finding('Goliath PO 含多个交期或客户 PO；无法唯一归属的字段留空，请按对应明细核对。', 'goliath_document_conflict')
-        customer_po=next(iter(po_refs),'') if len(po_refs)<=1 else ''
+        customer_po=next(iter(po_refs),'') if len(po_refs)<=1 and not unclear_customer_po else ''
         ship_date=source_date(cargo[0], 'requested_ship_date') if len(set(cargo))==1 else ''
         ship=re.search(r'(?<!BEFORE )SHIP DATE\s*:\s*(\d{1,2}[ -]+[A-Z]+[ -]+\d{4})',text,re.I)
         if ship:ship_date=source_date(ship[1], 'requested_ship_date')
@@ -231,6 +252,9 @@ def parse_po(content: bytes, filename: str):
                 if qty is not None and price is not None and amount is not None and abs(qty*price-amount)>Decimal('0.01'):
                     flags.append({'level':'high','code':'price_amount_conflict','field':'unit_price_usd','text':'Goliath 数量×单价与 PO 金额不一致，请核对单价末位及换行'})
                 records.append({'contract_no':order,'customer_po':customer_po,
+                    '_goliath_legacy_po_no':legacy_customer_po,
+                    '_goliath_source_po_no':customer_po,
+                    '_goliath_source_sha256':source_sha256,
                     'order_type':order_type,
                     'order_type_source':order_type_source,
                     'customer':customer,
