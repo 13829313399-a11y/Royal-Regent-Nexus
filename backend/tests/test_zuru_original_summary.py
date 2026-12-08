@@ -101,7 +101,7 @@ def test_http_extra_reference_fingerprint_and_non_zuru_rejection(client):
     files=[('po_files',('PO.xlsx',data(po_book()))),('schedule_file',('one.xlsx',data(original_book()))),('schedule_files',('two.xlsx',data(original_book(role='item'))))]
     r=client.post('/api/customer-orders/zuru/preview-batch',data=fields,files=files)
     assert r.status_code==200,r.text
-    p=r.json();assert p['warehouse_sync'] is None
+    p=r.json();assert 'warehouse_sync' not in p
     controls=dict(fields,confirmed='true',preview_fingerprint=p['preview_fingerprint'])
     r=client.post('/api/customer-orders/zuru/export-batch',data=controls,files=files)
     assert r.status_code==200,r.text

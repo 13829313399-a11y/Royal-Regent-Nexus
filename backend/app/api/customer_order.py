@@ -9,7 +9,7 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.services.customer_order_jobs import run_order_job, order_job_request
-from app.services.customer_order_carton_schedule import sync_report
+from app.services.customer_order_carton_schedule import retry_schedule, sync_report
 
 from app.core.config import settings
 from app.db import get_db
@@ -26,7 +26,6 @@ from app.services.customer_order_buzzbee import (
     MAX_BATCH_PO_BYTES,
     MAX_BATCH_PO_FILES,
     MAX_PO_BYTES,
-    MAX_SCHEDULE_BYTES,
     create_buzzbee_batch_preview,
     create_buzzbee_preview,
     export_buzzbee_batch_schedule,
@@ -158,21 +157,14 @@ FACTORY_NAMES = {
 @router.post("/{customer_code}/warehouse-schedule")
 async def synchronize_warehouse_schedule(
     customer_code: str, request: Request, factory_id: str = Form(...),
-    source_kind: Literal["UPLOADED", "GENERATED"] = Form("UPLOADED"),
+    retry_token: str = Form(..., max_length=4096),
     schedule_file: UploadFile = File(...), db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
-    from app.services.customer_order_carton_schedule import synchronize, authorize_sales
     factory_id = factory_id.strip()
     _ensure_customer_factory(customer_code, factory_id)
-    authorize_sales(db, current_user, factory_id)
-    _validate_upload(schedule_file, kind="客户排期", supported=(".xlsx", ".xls"))
-    content = await schedule_file.read(MAX_SCHEDULE_BYTES + 1)
-    if not content or len(content) > MAX_SCHEDULE_BYTES:
-        raise HTTPException(422, f"仓库排期须为非空文件，且不超过 {MAX_SCHEDULE_BYTES // (1024 * 1024)} MB")
-    return await synchronize(db, current_user, factory_id, customer_code, CUSTOMER_NAMES[customer_code],
-        schedule_file.filename or "schedule.xlsx", content, source_kind,
-        refresh_actor=lambda: get_current_user(request, db))
+    return await retry_schedule(db, current_user, request, factory_id, customer_code,
+        CUSTOMER_NAMES[customer_code], retry_token, schedule_file)
 
 
 def _ensure_customer_order_permission(
@@ -720,7 +712,6 @@ async def _read_po_uploads(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_buzzbee_customer_order(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_file: UploadFile = File(...),
@@ -760,8 +751,6 @@ async def preview_buzzbee_customer_order(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -772,7 +761,6 @@ async def preview_buzzbee_customer_order(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_buzzbee_customer_order_batch(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_files: list[UploadFile] = File(...),
@@ -810,8 +798,6 @@ async def preview_buzzbee_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -902,6 +888,7 @@ async def export_buzzbee_customer_schedule(
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
             **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -990,6 +977,7 @@ async def export_buzzbee_customer_schedule_batch(
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
             **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -999,7 +987,6 @@ async def export_buzzbee_customer_schedule_batch(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_dickie_customer_order_batch(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_files: list[UploadFile] = File(...),
@@ -1037,8 +1024,6 @@ async def preview_dickie_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1128,6 +1113,7 @@ async def export_dickie_customer_schedule_batch(
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
             **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -1137,7 +1123,6 @@ async def export_dickie_customer_schedule_batch(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_caixing_customer_order_batch(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_files: list[UploadFile] = File(...),
@@ -1179,8 +1164,6 @@ async def preview_caixing_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1278,6 +1261,7 @@ async def export_caixing_customer_schedule_batch(
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
             **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -1319,7 +1303,6 @@ def list_customer_order_export_audits(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_mapped_customer_order_batch(
-    request: Request,
     customer_code: str,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
@@ -1366,8 +1349,6 @@ async def preview_mapped_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except (
         HuaxingCustomerOrderError,
@@ -1478,5 +1459,6 @@ async def export_mapped_customer_order_batch(
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
             **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )

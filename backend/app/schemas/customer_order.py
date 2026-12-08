@@ -92,7 +92,6 @@ class CustomerOrderImportSummaryOut(BaseModel):
 class CustomerOrderImportPreviewOut(BaseModel):
     generation_notice: dict | None = None
     ai_recognition: dict | None = None
-    warehouse_sync: dict | None = None
     preview_schema_version: str
     customer_code: str
     factory_id: str

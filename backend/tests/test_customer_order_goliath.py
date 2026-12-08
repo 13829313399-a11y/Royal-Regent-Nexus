@@ -231,23 +231,25 @@ def preview_client(monkeypatch):
     # isolating auth/DB dependencies; no business database is started or changed.
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from unittest.mock import AsyncMock
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
     from app.api import customer_order as api
+    from app.models.buzzbee_schedule import BuzzBeeScheduleBook
     app=FastAPI()
     app.include_router(api.router)
-    app.dependency_overrides[api.get_db]=lambda: None
     app.dependency_overrides[api.get_current_user]=lambda: object()
     monkeypatch.setattr(api,'_ensure_customer_order_permission',lambda *a: None)
     monkeypatch.setattr(api,'_has_duplicate_confirmation_permission',lambda *a: False)
-    # This parser/serialization fixture has no online schedule database.
-    # The full-app warehouse regression covers the production schedule wrapper.
-    monkeypatch.setattr(api, 'run_schedule_job', api.run_order_job)
-    # The real handoff needs authentication and a database, both intentionally
-    # absent in this parser/response-serialization fixture.
-    monkeypatch.setattr(api, 'sync_report', AsyncMock(return_value={
-        'status': 'SUCCESS', 'batch_id': 'synthetic-handoff', 'duplicate': False}))
-    with TestClient(app) as client:
-        yield client
+    engine = create_engine('sqlite://', poolclass=StaticPool, connect_args={'check_same_thread': False})
+    BuzzBeeScheduleBook.__table__.create(engine)
+    try:
+        with Session(engine) as db:
+            app.dependency_overrides[api.get_db] = lambda: db
+            with TestClient(app) as client:
+                yield client
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize('document', [po, european_po], ids=['far-east','european'])
@@ -258,8 +260,7 @@ def test_preview_endpoint_serializes_warnings_without_500(preview_client, docume
                ('schedule_file',('latest.xlsx',template(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))])
     assert response.status_code==200,response.text
     data=response.json()
-    assert data['warehouse_sync'] == {
-        'status': 'SUCCESS', 'batch_id': 'synthetic-handoff', 'duplicate': False}
+    assert 'warehouse_sync' not in data
     assert data['preview_fingerprint']
     assert data['summary']['total']==1
     assert data['summary']['blocked']==0

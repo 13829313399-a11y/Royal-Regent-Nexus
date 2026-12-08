@@ -81,10 +81,11 @@ export interface CustomerOrderPreviewRow {
 }
 
 export interface WarehouseScheduleSyncResult {
-  status: 'SUCCESS' | 'ERROR'
+  status: 'SUCCESS' | 'SKIPPED' | 'ERROR'
   message: string
   batch_id?: string
   duplicate?: boolean
+  retry_token?: string
 }
 
 export interface CustomerOrderImportPreview {
@@ -103,7 +104,6 @@ export interface CustomerOrderImportPreview {
     unmatched: { file: string; document_kind: string; fields: Record<string, string>; evidence: Record<string, { source: string; quote: string; text_verified: boolean }> }[]
     matched: { file: string; document_kind: string; fields: Record<string, string>; evidence: Record<string, { source: string; quote: string; text_verified: boolean }> }[]
   } | null
-  warehouse_sync?: WarehouseScheduleSyncResult | null
   preview_schema_version: string
   customer_code: string
   factory_id: string
