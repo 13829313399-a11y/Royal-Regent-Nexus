@@ -132,15 +132,20 @@ async function setup(options: { anchors?: boolean; native?: boolean; portalHome?
 }
 
 describe('real AppShell single-business-tree integration', () => {
-  it('applies the dashboard backdrop only to the dashboard shell', async () => {
+  it('shares the material across dashboard and department portals, not business pages', async () => {
     const { router, wrapper } = await setup()
-    expect(wrapper.find('[data-dashboard-backdrop]').exists()).toBe(false)
-    await router.push('/?factory=huakang-a'); await flushPromises()
-    expect(wrapper.get('.app-shell').attributes('data-dashboard-backdrop')).toBe('mineral')
-    await router.push('/?factory=huakang-b'); await flushPromises()
-    expect(wrapper.get('.app-shell').attributes('data-dashboard-backdrop')).toBe('mineral')
-    await router.push('/modules/production?factory=huakang-b'); await flushPromises()
-    expect(wrapper.find('[data-dashboard-backdrop]').exists()).toBe(false)
+    const material = () => wrapper.get('.app-shell').attributes('data-portal-material')
+    expect(material()).toBe('department')
+    for (const factory of ['group', 'huakang-a', 'huakang-b']) {
+      await router.push('/?factory=' + factory); await flushPromises()
+      expect(material()).toBe('dashboard')
+    }
+    for (const department of ['engineering', 'pmc-warehouse', 'production', 'qa', 'qc', 'sales-business', 'accounting']) {
+      await router.push('/modules/' + department + '?factory=huakang-b'); await flushPromises()
+      expect(material()).toBe('department')
+    }
+    await router.push('/plain'); await flushPromises()
+    expect(material()).toBeUndefined()
   })
 
   it('uses the real artwork controller and staggers only the visible portal cards', async () => {

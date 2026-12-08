@@ -1,6 +1,6 @@
-/* Dashboard finishes share one upper-left light source. Keep color in the
- * jade artwork and active controls; the surrounding surfaces stay neutral. */
-.app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+/* Portal finishes share one upper-left light source. Keep color in the
+ * department artwork and active controls; the surrounding surfaces stay neutral. */
+.app-shell[data-home-experience='aurora-v5'][data-portal-material] {
   --mineral-canvas: #e1ddd8;
   --mineral-edge: #30291f20;
   --mineral-tile: linear-gradient(147deg, #f6f3ef, #eae5e0);
@@ -55,7 +55,7 @@
   }
 
   & .st-board .av-focus,
-  & .av-examples.av-panel {
+  & .av-examples .av-panel {
     background: var(--mineral-panel);
     border-color: var(--mineral-edge);
     box-shadow: var(--mineral-highlight), var(--mineral-lift);
@@ -96,8 +96,72 @@
   }
 }
 
+/* Color still identifies a metric or department; it no longer colors the whole surface. */
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] {
+  & .av-examples {
+    border-color: var(--mineral-edge);
+  }
+
+  & .av-examples h2 span {
+    background: #d9d3cd;
+  }
+
+  & .av-examples .av-metrics article {
+    background: var(--mineral-tile);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .av-examples .av-factories article[data-current='true'] {
+    background: #e2e8e0;
+    box-shadow: inset 0 0 0 1px #648c7d80, var(--mineral-highlight);
+  }
+
+  & .av-examples .av-dial-score circle:first-child {
+    stroke: #d8d2cb;
+  }
+
+  & .av-examples .av-health [role='progressbar'],
+  & .av-examples .av-extras li:not(:last-child)::before {
+    background: #d8d2cb;
+  }
+}
+
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='department'] .av-page.av-department {
+  & .st-intro {
+    /* Same smoked-metal base as the workbench. Keep each instrument's own glow. */
+    background:
+      radial-gradient(ellipse at 79% 107%, color-mix(in srgb, var(--sky) 56%, #202928), transparent 54%),
+      radial-gradient(ellipse at 75% -24%, color-mix(in srgb, var(--horizon) 52%, #202928), transparent 65%),
+      linear-gradient(122deg, #151b1b 12%, #202a29 64%, #152626);
+    box-shadow: inset 0 1px 0 #d8dfd64d, 0 23px 38px -27px #161e1ec9;
+  }
+
+  & .st-directory .st-row {
+    background: var(--mineral-tile);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .st-directory .st-row:not(:has(a)) {
+    background: var(--mineral-panel);
+    box-shadow: var(--mineral-highlight), var(--mineral-contact);
+  }
+
+  & .st-directory .st-row:has(a):is(:hover, :focus-within) {
+    border-color: color-mix(in srgb, var(--accent) 35%, #ddd8d0);
+    box-shadow: var(--mineral-highlight), 0 3px 4px -2px #3b31233d, 4px 13px 22px -9px #4e403153;
+  }
+
+  & .st-directory .home-empty {
+    background: var(--mineral-panel);
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
-  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material] {
     --mineral-tile: #f1ede8;
     --mineral-panel: #f2eee9;
     --mineral-titanium: #e7e3df;
@@ -109,15 +173,16 @@
 }
 
 @media print {
-  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material] {
     --mineral-tile: #fff;
     --mineral-panel: #fff;
     --mineral-titanium: #fff;
     --mineral-highlight: none;
     --mineral-lift: none;
+    --mineral-contact: none;
     background: white;
     html body & .sidebar-surface,
-    & :is(.st-board .st-cover, .st-board .av-tile, header.topbar-surface, .topbar-factory-slot > div) {
+    & :is(.st-board .st-cover, .st-board .av-tile, header.topbar-surface, .topbar-factory-slot > div, .av-examples .av-panel) {
       box-shadow: none;
     }
     & .topbar-surface .topbar-factory-slot > div {
@@ -127,9 +192,18 @@
 }
 
 
+@media print {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='department'] .av-page.av-department {
+    & .st-intro,
+    & .st-directory .st-row:has(a):is(:hover, :focus-within) {
+      box-shadow: none;
+    }
+  }
+}
+
 /* Composition: the inbox is a utility, not a second hero. Let the launch tiles
  * span the usable width, while the navigation and task panel fit their contents. */
-.app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] {
   & .st-board .av-focus {
     --inbox-hairline: #242a211d;
     align-self: start;
@@ -251,7 +325,7 @@
 }
 
 @container dashboard-page (min-width: 860px) {
-  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] {
     & .st-board {
       grid-template-columns: minmax(0, 1.92fr) minmax(300px, 1fr);
       grid-template-rows: auto auto;
@@ -279,14 +353,14 @@
 }
 
 @container dashboard-page (min-width: 1250px) {
-  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral']
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard']
     .st-board .av-launch:not(.st-offices) .av-launch-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
 @media (min-width: 1024px) {
-  .app-shell[data-home-experience='aurora-v5'][data-dashboard-backdrop='mineral'] .sidebar-surface {
+  .app-shell[data-home-experience='aurora-v5'][data-portal-material='dashboard'] .sidebar-surface {
     height: fit-content;
     max-height: calc(100dvh - var(--home-topbar-height, 72px) - 36px);
     align-self: start;
