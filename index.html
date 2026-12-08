@@ -5,9 +5,55 @@
     <link rel="icon" type="image/svg+xml" href="/brand/rr-tab.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Royal Regent Nexus</title>
+    <style>
+      .rr-auth-entry-status {
+        min-height: 100svh;
+        display: grid;
+        place-content: center;
+        justify-items: center;
+        gap: 14px;
+        padding: 20px;
+        box-sizing: border-box;
+        text-align: center;
+        background: radial-gradient(ellipse 85rem 56rem at 0 0, #f7f4efb8, transparent), #e1ddd8;
+        color: #152328;
+        font: 15px "Microsoft YaHei", sans-serif;
+      }
+      .rr-auth-entry-status span { color: #53615d; }
+      #auth-boot .boot-logo {
+        display: grid;
+        place-items: center;
+        width: 64px;
+        height: 64px;
+        border: 1px solid #fffaf5;
+        border-radius: 15px;
+        background: linear-gradient(147deg, #f6f3ef, #eae5e0);
+        box-shadow: inset 1px 1px #fffdfb, 2px 6px 13px -5px #4e403163;
+      }
+      #boot-retry {
+        display: none;
+        min-height: 44px;
+        padding-inline: 16px;
+        border: 1px solid #7e8c80;
+        border-radius: 9px;
+        background: #f6f3ef;
+        color: #0b5c4d;
+        font: inherit;
+      }
+      @media (prefers-reduced-transparency: reduce) {
+        .rr-auth-entry-status { background: #e1ddd8; }
+      }
+    </style>
   </head>
   <body>
-    <div id="app"><div id="auth-boot" role="status" style="min-height:100svh;display:grid;place-content:center;gap:20px;text-align:center;background:#083831;color:#f7faf6;font:16px 'Microsoft YaHei',sans-serif"><img src="/brand/huadeng_group_dynamic_logo_topbar.svg" width="96" height="72" alt="华登集团" /><strong>Royal Regent Nexus</strong><span id="boot-message">正在准备工作空间</span><button id="boot-retry" type="button" style="display:none;padding:12px;border:1px solid #a8c4b8;border-radius:8px;background:transparent;color:inherit" onclick="location.reload()">重新连接</button></div></div>
+    <div id="app">
+      <div id="auth-boot" class="rr-auth-entry-status" role="status">
+        <div class="boot-logo"><img src="/brand/huadeng_group_dynamic_logo_topbar.svg" width="56" height="42" alt="华登集团" /></div>
+        <strong>Royal Regent Nexus</strong>
+        <span id="boot-message">正在准备工作空间</span>
+        <button id="boot-retry" type="button" onclick="location.reload()">重新连接</button>
+      </div>
+    </div>
     <noscript>工作空间需要 JavaScript，请启用后刷新页面。</noscript>
     <script>setTimeout(function(){if(document.getElementById('auth-boot')){document.getElementById('boot-message').textContent='连接耗时较长，请检查网络后重试';document.getElementById('boot-retry').style.display='block'}},12000)</script>
     <script type="module" src="/src/main.ts"></script>
