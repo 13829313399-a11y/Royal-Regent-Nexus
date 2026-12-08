@@ -119,6 +119,7 @@ async function setup(options: { anchors?: boolean; native?: boolean; portalHome?
   const router = createRouter({ history, routes: [
     { path: '/modules/:department', name: 'modules-department', component: Home },
     { path: '/', name: 'dashboard', component: Dashboard },
+    { path: '/tools', name: 'shared-tool-center', component: Plain },
     { path: '/plain', name: 'plain', component: Plain },
     { path: '/alternate', name: 'alternate', component: Plain },
     { path: '/full', name: 'full', component: Full, meta: { fullPage: true } },
@@ -132,7 +133,7 @@ async function setup(options: { anchors?: boolean; native?: boolean; portalHome?
 }
 
 describe('real AppShell single-business-tree integration', () => {
-  it('shares the material across dashboard and department portals, not business pages', async () => {
+  it('shares the material across dashboard, departments and tools, not business pages', async () => {
     const { router, wrapper } = await setup()
     const material = () => wrapper.get('.app-shell').attributes('data-portal-material')
     expect(material()).toBe('department')
@@ -144,6 +145,10 @@ describe('real AppShell single-business-tree integration', () => {
       await router.push('/modules/' + department + '?factory=huakang-b'); await flushPromises()
       expect(material()).toBe('department')
     }
+    await router.push('/tools?factory=huakang-b'); await flushPromises()
+    expect(material()).toBe('tools')
+    await router.push('/tools?factory=huakang-b&mode=merge'); await flushPromises()
+    expect(material()).toBe('tools')
     await router.push('/plain'); await flushPromises()
     expect(material()).toBeUndefined()
   })

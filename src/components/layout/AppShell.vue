@@ -115,7 +115,7 @@ onBeforeUnmount(() => {
     class="app-shell"
     :data-portal-shell="portalShellAttribute"
     :data-home-experience="aurora ? 'aurora-v5' : undefined"
-    :data-portal-material="homeScope === 'dashboard' || homeScope === 'department' ? homeScope : undefined"
+    :data-portal-material="homeScope ?? undefined"
     :data-rail="(aurora && collapsed) || undefined"
     :data-home-motion="homeScope ? effectiveMotion : undefined"
     :data-home-density="homeScope ? density : undefined"

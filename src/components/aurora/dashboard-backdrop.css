@@ -160,6 +160,19 @@
   }
 }
 
+/* The tools entry keeps its controls and layout; only its outer surfaces inherit the portal finish. */
+.app-shell[data-home-experience='aurora-v5'][data-portal-material='tools'] .dt-workbench {
+  & .av-tools-heading,
+  & .dt-desk {
+    border-color: var(--mineral-edge);
+    box-shadow: var(--mineral-highlight), var(--mineral-lift);
+  }
+
+  & .av-tools-heading {
+    background: var(--mineral-panel);
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .app-shell[data-home-experience='aurora-v5'][data-portal-material] {
     --mineral-tile: #f1ede8;
