@@ -10,6 +10,7 @@ import {
   type ApiInternalQuoteDashboard,
   type ApiInternalQuoteExport,
   type ApiInternalQuoteImportPreview,
+  type PaintingAllocations,
   type ApiInternalQuotePricingBaseline,
   type ApiInternalQuoteReferenceSet,
   type ApiInternalQuoteSection,
@@ -1638,6 +1639,9 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
       fileName: string,
     ) {
       triggerDownload(await this.performFileOperation(() => internalQuoteApi.downloadImportTemplate(quoteId, importType)), fileName)
+    },
+    confirmPaintingAllocations(quoteId: string, batchId: string, revision: number, allocations: PaintingAllocations) {
+      return this.executeMutation(quoteId, () => internalQuoteApi.confirmImport(quoteId, batchId, revision, undefined, undefined, allocations))
     },
     confirmImport(
       quoteId: string,

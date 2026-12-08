@@ -2,13 +2,14 @@
 import { AlertCircle, CheckCircle2, Download, Eye, FileSpreadsheet, Info, LockKeyhole, Paperclip, RefreshCw, Save, Send, Trash2, Undo2, XCircle, Zap } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { registerQuoteNavigationGuard } from '@/features/internal-quote/navigationGuard'
-import type { ApiPaintingSource, ApiInternalQuoteImportPreview, ApiInternalQuoteSection, ApiInternalQuoteAttachment } from '@/api/internalQuote'
+import type { PaintingAllocations, ApiPaintingSource, ApiInternalQuoteImportPreview, ApiInternalQuoteSection, ApiInternalQuoteAttachment } from '@/api/internalQuote'
 import InternalQuoteAttachmentPreview from './InternalQuoteAttachmentPreview.vue'
 import InternalQuoteSectionForm from './InternalQuoteSectionForm.vue'
 import { formatBusinessDate } from '@/lib/dateTime'
 import { rebaseEngineeringMolding } from '@/lib/internalQuoteMoldingSync'
 import { validateMoldSplit, type EngineeringMoldSplitChange } from '@/lib/internalQuoteMoldSplit'
 import type { EngineeringMoldRow } from '@/lib/internalQuoteSectionPayload'
+import InternalQuotePaintingAllocation from './InternalQuotePaintingAllocation.vue'
 import InternalQuotePaintingStylePicker from './InternalQuotePaintingStylePicker.vue'
 import InternalQuoteImportAssignment from './InternalQuoteImportAssignment.vue'
 import InternalQuoteMappedAssignment from './InternalQuoteMappedAssignment.vue'
@@ -61,6 +62,21 @@ const draftRevision = ref(props.section.revision)
 const sidebarPricingDraft = ref<InternalQuoteSidebarPricingDraft>()
 const importPreview = ref<ApiInternalQuoteImportPreview>()
 const paintingSources = ref<ApiPaintingSource[]>()
+const paintingAllocations = ref<PaintingAllocations>({})
+const allocatingPainting = computed(() => Boolean(importPreview.value?.painting_targets?.length))
+const paintingComplete = computed(() => {
+  const selections = paintingAllocations.value
+  const preview = importPreview.value
+  return Boolean(preview?.painting_targets?.every(target => {
+    const choice = selections[target.quote_id]
+    if (choice === null) return true
+    if (!choice) return false
+    const style = preview.painting_options?.find(option => option.row === choice.style_row)
+    if (!style || !target.components.length) return Boolean(style)
+    const assigned = choice.component_assignments ?? {}
+    return style.lines?.every(line => assigned[line.key]) && Object.values(assigned).some(id => id !== '__skip__')
+  }) && Object.values(selections).some(Boolean))
+})
 const needsPaintingStyle = computed(() => Boolean(importPreview.value?.painting_options?.length && !importPreview.value.painting_style_row))
 const savedPaintingStyles = computed(() => {
   if (props.section.code !== 'painting' || !Array.isArray(props.section.payload.rows)) return ''
@@ -89,6 +105,7 @@ const electronicImportTarget = ref<string>()
 const activeElectronicGroupId = ref('legacy')
 watch(() => importPreview.value?.batch_id, () => {
   importAssignments.value = {}
+  paintingAllocations.value = {}
   electronicImportTarget.value = props.section.code === 'electronic' ? 'new' : undefined
 })
 const assignmentComplete = computed(() => (importPreview.value?.assignment_rows ?? []).every(row => Boolean(importAssignments.value[row.key])))
@@ -952,7 +969,7 @@ async function confirmImport() {
   }
   resetFeedback()
   try {
-    if (needsPaintingStyle.value || quoteStore.fileBusy) return
+    if (quoteStore.fileBusy || quoteStore.submitting || (allocatingPainting.value ? !paintingComplete.value : needsPaintingStyle.value)) return
     if (!assignmentComplete.value) { localError.value = '请为每条映射明细选择应用分项，或选择不采用。'; return }
     const quoteId = props.quote.id
     const sectionCode = props.section.code
@@ -960,14 +977,22 @@ async function confirmImport() {
     const element = editorElement.value
     const originalTop = element?.getBoundingClientRect().top
     const target = props.section.code === 'electronic' && !importPreview.value.diff_summary.replaced_file_name ? electronicImportTarget.value : undefined
-    const result = await quoteStore.confirmImport(
+    const allocations = allocatingPainting.value ? paintingAllocations.value : undefined
+    const result = (allocations
+      ? await quoteStore.confirmPaintingAllocations(quoteId, importPreview.value.batch_id, importPreview.value.target_revision, allocations)
+      : await quoteStore.confirmImport(
       props.quote.id,
       importPreview.value.batch_id,
       importPreview.value.target_revision,
       importPreview.value.assignment_rows?.length ? importAssignments.value : undefined,
       target,
-    ) as { section: ApiInternalQuoteSection }
+    )) as { section: ApiInternalQuoteSection }
     if (props.quote.id !== quoteId || props.section.code !== sectionCode) return
+    if (allocations && !allocations[quoteId]) {
+      importPreview.value = undefined
+      localMessage.value = `已分配到 ${Object.values(allocations).filter(Boolean).length} 份产品报价，当前报价已跳过。`
+      return
+    }
     const saved = normalizedDraft(result.section.payload)
     const current = cloneInternalQuotePayload(sectionCode, draftPayload.value)
     // Accept imported fields, retaining any edits made while the request ran.
@@ -979,7 +1004,8 @@ async function confirmImport() {
     draftPayload.value = saved
     acceptSavedPayload(result.section.payload, submitted, result.section.revision)
     localError.value = ''
-    localMessage.value = props.section.code === 'electronic' && target === 'new'
+    localMessage.value = allocations ? `已分配到 ${Object.values(allocations).filter(Boolean).length} 份产品报价，喷油明细已分别核价。`
+      : props.section.code === 'electronic' && target === 'new'
       ? '电子报价已作为独立报价导入；每份报价金额都会合计到电子部总价。'
       : '报价单已导入并按模板负责区域更新，分段已重新计算。'
     importPreview.value = undefined
@@ -1103,15 +1129,16 @@ function confirmRemoveParticipation() {
       <p v-else>本系列还没有已确认导入的分款喷油报价单。请先在任一款上传模板并确认导入。</p>
     </section>
     <section v-if="importPreview && editable" class="quote-import-preview">
-      <header><div><FileSpreadsheet /><span><strong>{{ importOption(importPreview.import_type)?.label }} · {{ importPreview.source_file_name }}</strong><small>{{ importPreview.sheet_name }} · 表头第 {{ importPreview.header_row }} 行 · {{ needsPaintingStyle ? "请先选款" : `识别 ${importPreview.row_count} 行` }} · 预览不会修改正式数据</small></span></div><button type="button" aria-label="关闭导入预览" @click="closeImportPreview"><XCircle /></button></header>
-      <InternalQuotePaintingStylePicker v-if="importPreview.painting_options?.length" :preview="importPreview" :product="quote.productName" :disabled="quoteStore.fileBusy || quoteStore.submitting" @select="choosePaintingSource(importPreview!.batch_id, $event)" />
+      <header><div><FileSpreadsheet /><span><strong>{{ importOption(importPreview.import_type)?.label }} · {{ importPreview.source_file_name }}</strong><small>{{ importPreview.sheet_name }} · 表头第 {{ importPreview.header_row }} 行 · {{ allocatingPainting ? `已识别 ${importPreview.painting_options?.length} 款，共 ${importPreview.row_count} 行` : needsPaintingStyle ? "请先选款" : `识别 ${importPreview.row_count} 行` }} · 预览不会修改正式数据</small></span></div><button type="button" aria-label="关闭导入预览" @click="closeImportPreview"><XCircle /></button></header>
+      <InternalQuotePaintingAllocation v-if="allocatingPainting" v-model="paintingAllocations" :preview="importPreview" :disabled="quoteStore.fileBusy || quoteStore.submitting" />
+      <InternalQuotePaintingStylePicker v-else-if="importPreview.painting_options?.length" :preview="importPreview" :product="quote.productName" :disabled="quoteStore.fileBusy || quoteStore.submitting" @select="choosePaintingSource(importPreview!.batch_id, $event)" />
       <div v-if="!needsPaintingStyle" class="preview-metrics"><span>{{ section.code === 'electronic' ? electronicImportExistingLabel : `当前 ${Number(importPreview.diff_summary.existing_rows ?? 0)} 行` }}</span><span>本次识别 {{ Number(importPreview.diff_summary.imported_rows ?? 0) }} 行</span><span>{{ section.code === 'electronic' ? `导入后该报价 ${electronicImportResultRows} 行` : `导入后 ${Number(importPreview.diff_summary.replace_result_rows ?? 0)} 行` }}</span></div>
       <label v-if="!importPreview.diff_summary.replaced_file_name && section.code === 'engineering' && ['hardware', 'auxiliary'].includes(importPreview.import_type)" class="electronic-import-target"><span>导入区域</span><select :value="importPreview.import_type" :disabled="quoteStore.fileBusy || quoteStore.submitting" aria-label="工程报价导入区域" @change="retargetMaterialImport"><option value="hardware">五金</option><option value="auxiliary">辅助材料 / 外购件</option></select><small>两个区域沿用相同表格格式，请确认本次报价的归属；导入只替换所选区域。</small></label>
       <p v-if="importPreview.diff_summary.replaced_file_name" class="replace-only-note">更换报价单：{{ importPreview.diff_summary.replaced_file_name }} → {{ importPreview.source_file_name }}。确认后删除旧来源及其明细，其他来源和手动新增明细保留。</p><label v-if="section.code === 'electronic' && !importPreview.diff_summary.replaced_file_name" class="electronic-import-target"><span>导入方式</span><select v-model="electronicImportTarget" :disabled="quoteStore.submitting"><option value="new">新增独立电子报价（全部金额会合计）</option><option v-for="target in electronicImportTargets" :key="target.id" :value="target.id">替换“{{ target.name }}”</option></select><small>新增会保留现有各份报价；替换只更新所选报价。若同一源文件已导入，请选择该报价替换。</small></label>
       <div v-if="!needsPaintingStyle && importPreview.warnings.length" class="preview-warnings"><p v-for="warning in importPreview.warnings" :key="warning"><AlertCircle />{{ warning }}</p></div>
       <div v-if="!needsPaintingStyle && importPreview.embedded_images?.length" class="import-image-preview" aria-label="导入图片预览"><strong>识别 {{ importPreview.embedded_images.length }} 张图片 · 按原表行关联</strong><figure v-for="(image,imageIndex) in importPreview.embedded_images" :key="`${image.source_row}-${imageIndex}`"><img v-if="['image/png','image/jpeg','image/webp'].includes(image.content_type)" :src="`data:${image.content_type};base64,${image.data_base64}`" :alt="image.file_name"><figcaption>原表第 {{ image.source_row }} 行 · {{ image.file_name }}</figcaption></figure></div>
       <InternalQuoteImportAssignment v-if="!needsPaintingStyle && importPreview.assignment_rows?.length" :key="importPreview.batch_id" v-model="importAssignments" :rows="importPreview.assignment_rows" :components="importPreview.assignment_components ?? []" :disabled="quoteStore.submitting" />
-      <footer><strong class="replace-only-note">{{ importPreview.diff_summary.replaced_file_name ? '确认后清除所选旧报价单及其生成资料，并换用新报价；其他来源和手动新增明细保留' : section.code === 'electronic' ? '确认后仅更新目标报价；各份电子报价金额均计入电子部总价' : importPreview.import_type === 'mold' ? '确认后替换模具明细，并将模具总价填入“模具费用”，导入后可手动修改；其他费用和已填内容保留，取消不修改表单' : '确认后替换本模板对应区域，其他已填写内容一并保留；取消不修改表单' }}</strong><span /><button type="button" class="secondary" @click="closeImportPreview">取消</button><button type="button" class="primary" :disabled="quoteStore.submitting || quoteStore.fileBusy || !editable || !assignmentComplete || needsPaintingStyle" @click="confirmImport">确认导入</button></footer>
+      <footer><strong class="replace-only-note">{{ allocatingPainting ? '确认后，各目标报价的喷油明细按所选款式替换并重新核价。' : importPreview.diff_summary.replaced_file_name ? '确认后清除所选旧报价单及其生成资料，并换用新报价；其他来源和手动新增明细保留' : section.code === 'electronic' ? '确认后仅更新目标报价；各份电子报价金额均计入电子部总价' : importPreview.import_type === 'mold' ? '确认后替换模具明细，并将模具总价填入“模具费用”，导入后可手动修改；其他费用和已填内容保留，取消不修改表单' : '确认后替换本模板对应区域，其他已填写内容一并保留；取消不修改表单' }}</strong><span /><button type="button" class="secondary" @click="closeImportPreview">取消</button><button type="button" class="primary" :disabled="quoteStore.submitting || quoteStore.fileBusy || !editable || !assignmentComplete || (allocatingPainting ? !paintingComplete : needsPaintingStyle)" @click="confirmImport">{{ allocatingPainting ? '确认分配并导入' : '确认导入' }}</button></footer>
     </section>
 
     <InternalQuoteMappedAssignment v-if="pricingMode === 'component' && ['engineering', 'painting'].includes(section.code)" v-model="draftPayload" :code="section.code" :components="pricingComponents" :disabled="!editable" />

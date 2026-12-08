@@ -1,19 +1,13 @@
 """Read template-specific cell evidence and embedded photos without evaluating Excel."""
 from collections import defaultdict
 from decimal import Decimal, DecimalException, InvalidOperation, ROUND_HALF_UP, localcontext
-import posixpath
 import re
 from xml.etree import ElementTree as ET
 
 from PIL import Image
 from app.services.indonesia_master_images import SOURCE_IMAGE_LIMIT, prepare_photo
+from app.services.workbook_cell_images import NS, cell_image_candidates, relationships
 
-NS = {
-    's': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
-    'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
-    'xdr': 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing',
-    'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
-}
 NUMERIC_LABELS = {'net_weight_kg': '单个净重', 'price': '采购单价', 'piece_usage': '单件用量', 'procurement_days': '采购周期'}
 IMAGE_TOTAL_LIMIT = 12_000_000
 
@@ -119,42 +113,6 @@ def formula_cache(field, cached):
             return format(value.quantize(Decimal('.00000001'), rounding=ROUND_HALF_UP), 'f')
     except (InvalidOperation, ValueError, OverflowError):
         return None
-
-
-def relationships(archive, part):
-    path = posixpath.join(posixpath.dirname(part), '_rels', posixpath.basename(part) + '.rels')
-    if path not in archive.namelist():
-        return {}
-    result, seen = {}, set()
-    for node in ET.fromstring(archive.read(path)):
-        relation_id = node.get('Id')
-        if relation_id in seen:
-            result.pop(relation_id, None)
-            continue
-        seen.add(relation_id)
-        target = node.get('Target', '')
-        if node.get('TargetMode') == 'External' or not target or '\\' in target or ':' in target:
-            continue
-        resolved = posixpath.normpath(target.lstrip('/') if target.startswith('/') else posixpath.join(posixpath.dirname(part), target))
-        if resolved.startswith('xl/') and resolved in archive.namelist():
-            result[relation_id] = (resolved, node.get('Type', ''))
-    return result
-
-
-def cell_image_candidates(archive, references):
-    """Resolve static WPS DISPIMG IDs only; never evaluate formulas or fetch links."""
-    result = defaultdict(list)
-    if not references or 'xl/cellimages.xml' not in archive.namelist():
-        return result
-    rels = relationships(archive, 'xl/cellimages.xml')
-    for picture in ET.fromstring(archive.read('xl/cellimages.xml')).iter('{'+NS['xdr']+'}pic'):
-        name = picture.find('xdr:nvPicPr/xdr:cNvPr', NS)
-        if name is None or name.get('name') not in references:
-            continue
-        blip = picture.find('xdr:blipFill/a:blip', NS)
-        image = rels.get(blip.get('{'+NS['r']+'}embed')) if blip is not None else None
-        result[name.get('name')].append(image[0] if image and image[1].endswith('/image') else None)
-    return result
 
 
 def sheet_photos(archive, sheet_part, sheet_xml, image_column, rows, budget, cell_images=None):
