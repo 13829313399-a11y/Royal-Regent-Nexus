@@ -989,7 +989,13 @@ class InternalQuoteReferenceSetOut(BaseModel):
     superseded_at: str
 
 
+class InternalQuotePaintingAllocation(BaseModel):
+    style_row: int = Field(ge=1)
+    component_assignments: dict[str, str] = Field(default_factory=dict, max_length=5000)
+
+
 class InternalQuoteImportConfirmRequest(BaseModel):
+    painting_allocations: dict[str, InternalQuotePaintingAllocation | None] | None = Field(default=None, max_length=500)
     electronic_quote_target: str | None = Field(default=None, min_length=1, max_length=80)
     component_assignments: dict[str, str] = Field(default_factory=dict, max_length=5000)
     revision: int = Field(ge=1)
@@ -1011,6 +1017,7 @@ class InternalQuotePaintingSourcePreview(BaseModel):
 
 
 class InternalQuoteImportPreviewOut(BaseModel):
+    painting_targets: list[dict[str, Any]] = Field(default_factory=list)
     painting_options: list[dict[str, Any]] = Field(default_factory=list)
     painting_style_row: int | None = None
     embedded_images: list[dict[str, Any]] = Field(default_factory=list)
