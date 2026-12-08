@@ -45,7 +45,7 @@
       {
         "path": "src/views/ModuleCenterView.vue",
         "symbol": "visibleModules",
-        "sha256": "78c84da7172fabdd7de0850a3bedd6642e62b5106bad9eef5960d4e424a56c05"
+        "sha256": "9f944860f959517502cab14427b47bb6541b73398929bdae654cab5d6953fd8e"
       },
       {
         "path": "src/composables/useVisibleModules.ts",
@@ -65,7 +65,7 @@
       {
         "path": "src/components/aurora/preview/ModuleShelf.vue",
         "symbol": "portal.modules",
-        "sha256": "fceebf69342ed6f85384d2370a310b298287f170848160d3c8e71c8fb8a91f44"
+        "sha256": "b1bf0b0b29ee19d2d11b01b9ee7c9e3042074e30cd3120ef9599b3bbae5561f0"
       },
       {
         "path": "src/components/aurora/preview/guides.ts",

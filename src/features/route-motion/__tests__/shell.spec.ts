@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
-import { defineComponent, h, nextTick, onMounted, onUnmounted } from 'vue'
+import { defineComponent, h, nextTick, onMounted, ref, onUnmounted } from 'vue'
 import { createMemoryHistory, createRouter, createWebHistory } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Boxes } from '@lucide/vue'
@@ -8,6 +8,7 @@ import AppShell from '@/components/layout/AppShell.vue'
 import ModuleCard from '@/components/modules/ModuleCard.vue'
 import { useHomeAppearance, type HomeAppearance } from '@/composables/useHomeAppearance'
 import { installRouteMotionNavigation } from '../navigation'
+import { useSidebarArtwork } from '../useModuleEntryMotion'
 import type { EnterpriseModule } from '@/data/enterpriseMock'
 
 vi.mock('@/composables/usePresenceHeartbeat', () => ({ usePresenceHeartbeat: vi.fn() }))
@@ -29,10 +30,13 @@ const entry: EnterpriseModule = { id: 'full', title: 'Full workspace', route: '/
 let appearance: HomeAppearance
 const mediaListeners = new Set<(event: MediaQueryListEvent) => void>()
 let reduced = false
+const stopArtwork = vi.fn()
+const playArtwork = vi.fn(() => stopArtwork)
 const animations: { target: HTMLElement; frames: Keyframe[]; options: KeyframeAnimationOptions }[] = []
 const cleanup: (() => void)[] = []
 
 beforeEach(() => {
+  playArtwork.mockClear(); stopArtwork.mockClear()
   reduced = false; mediaListeners.clear(); animations.length = 0
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
@@ -62,7 +66,16 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
   ]) } })
   const Plain = defineComponent({ setup() {
     onMounted(() => counts.plainMount++); onUnmounted(() => counts.plainUnmount++)
-    return () => h('section', { 'data-page': 'plain' }, [h('h1', 'Plain'), h('input', { 'aria-label': 'Plain draft' })])
+    const artwork = ref<HTMLElement>()
+    useSidebarArtwork(artwork, playArtwork)
+    return () => h('section', { 'data-page': 'plain' }, [
+      h('h1', 'Plain'), h('input', { 'aria-label': 'Plain draft' }),
+      h('div', { ref: artwork, 'data-rr-sidebar-artwork': '' }),
+      h('div', { 'data-rr-sidebar-shelf': '' }, [
+        h('div', { class: 'portal-module-grid' }, ['One', 'Two', 'Three'].map(name =>
+          h('article', { class: 'st-row' }, h('button', name)))),
+      ]),
+    ])
   } })
   const Full = defineComponent({ setup() {
     onMounted(() => counts.fullMount++); onUnmounted(() => counts.fullUnmount++)
@@ -91,37 +104,43 @@ async function setup(options: { anchors?: boolean; native?: boolean } = {}) {
 }
 
 describe('real AppShell single-business-tree integration', () => {
-  it('uses the sidebar-only depth plane without transforming or duplicating a routed page', async () => {
+  it('uses the real artwork controller and staggers only the visible portal cards', async () => {
     const { router, wrapper, counts } = await setup()
-    Object.defineProperty(document.getElementById('app-content')!, 'getBoundingClientRect', {
-      value: () => new DOMRect(232, 76, 770, 560),
-    })
+    const cancel = holdAnimations()
+    vi.spyOn(performance, 'now').mockReturnValue(20)
     await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/plain')
     expect(counts.plainMount).toBe(1)
     expect(document.querySelectorAll('[data-page]')).toHaveLength(1)
-    const plane = animations.find(a => a.target.classList.contains('rr-sidebar-plane'))
-    expect(plane?.frames.some(frame => String(frame.transform).includes('rotateY'))).toBe(true)
-    expect(plane?.target.parentElement?.hasAttribute('inert')).toBe(true)
-    expect(animations.filter(a => a.target.dataset.page).every(a => a.frames.every(f => !f.transform))).toBe(true)
-    const previous = animations.length
+    expect(animations.map(a => a.target.textContent)).toEqual(['One', 'Two', 'Three'])
+    expect(animations.map(a => a.options.delay)).toEqual([0, 38, 76])
+    expect(animations.every(a => a.frames[0]?.translate === '0 26px' && a.frames[1]?.translate === '0 0')).toBe(true)
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(document.querySelector('.rr-route-motion')).toBeNull()
+    expect(document.querySelector('button')?.disabled).toBe(false)
+    document.dispatchEvent(new WheelEvent('wheel', { bubbles: true }))
+    expect(stopArtwork).toHaveBeenCalledOnce()
+    expect(cancel).toHaveBeenCalledTimes(3)
     await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
     await flushPromises()
-    expect(animations).toHaveLength(previous)
+    expect(playArtwork).toHaveBeenCalledOnce()
+    expect(animations).toHaveLength(3)
   })
 
-  it('does not paint a sidebar plane for rejected, reduced-motion, or programmatic navigation', async () => {
+  it('does not stage portal content on rejected, reduced-motion, or programmatic navigation', async () => {
     const { router, wrapper } = await setup()
     const reject = router.beforeEach(to => to.path !== '/plain')
     await wrapper.get('[data-sidebar-test="/plain"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).not.toBe('/plain')
     expect(animations).toHaveLength(0)
+    expect(playArtwork).not.toHaveBeenCalled()
     reject()
     await router.push('/plain')
     await flushPromises()
-    expect(animations.some(a => a.target.classList.contains('rr-sidebar-plane'))).toBe(false)
+    expect(animations.some(a => a.target.classList.contains('st-row'))).toBe(false)
+    expect(playArtwork).not.toHaveBeenCalled()
     const previous = animations.length
     reduced = true
     for (const listener of mediaListeners) listener({ matches: true } as MediaQueryListEvent)
@@ -129,6 +148,7 @@ describe('real AppShell single-business-tree integration', () => {
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/alternate')
     expect(animations).toHaveLength(previous)
+    expect(playArtwork).not.toHaveBeenCalled()
   })
 
   it('immediately replaces standard/fullPage content; query/hash preserve input and instances', async () => {
@@ -212,7 +232,8 @@ describe('real AppShell single-business-tree integration', () => {
     const count = animations.length
     await router.push('/plain?factory=huakang-a'); await flushPromises()
     expect(animations).toHaveLength(count)
-    reduced = false; for (const listener of mediaListeners) listener({ matches: false } as MediaQueryListEvent)
+    playArtwork.mockClear(); stopArtwork.mockClear()
+  reduced = false; for (const listener of mediaListeners) listener({ matches: false } as MediaQueryListEvent)
     document.dispatchEvent(new Event('visibilitychange')); await nextTick()
     expect(animations).toHaveLength(count)
   })

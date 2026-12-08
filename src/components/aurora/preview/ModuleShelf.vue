@@ -159,6 +159,7 @@ onBeforeUnmount(() => {
   <section
     ref="shelf"
     class="st-directory mp-shelf"
+    data-rr-sidebar-shelf
     data-yl-help="portal.modules"
     aria-labelledby="st-modules-title"
     @pointerover.passive="over"
