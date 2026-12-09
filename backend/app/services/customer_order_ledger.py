@@ -486,6 +486,47 @@ def _360_price_reference_replay_fields(db, row, line, sources):
     return {'po_price_source', 'po_price_values'}
 
 
+def _same_named_po_source(db, line, row, sources):
+    name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    previous = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not name or name != previous:
+        return False
+    incoming = {source.sha256 for source in sources if source.kind != 'schedule' and source.file_name == name}
+    if len(incoming) != 1:
+        return False
+    linked = set(db.scalars(select(Source.sha256).join(LineSource, LineSource.source_id == Source.id).where(
+        LineSource.line_id == line.id, Source.kind != 'schedule', Source.file_name == name,
+    )))
+    return linked == incoming
+
+
+def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields):
+    previous_controls = line.data.get('import_controls') or {}
+    if bool(previous_controls.get('ledger_only')) == bool(controls.get('ledger_only')):
+        return False
+    # Keep conflicting facts and explicit corrections subject to the ordinary
+    # variant rules. Missing schedule-derived data must not duplicate quantity.
+    edited = {
+        item['field'] for stored, row_id in ((controls, row['id']), (previous_controls, line.data.get('id')))
+        for item in stored.get('manual_overrides', []) if item['row_id'] == row_id
+    }
+    if 'carton_count' in changed_fields and line.customer_code == 'zuru' and row.get('_zuru_source_boxes'):
+        from .customer_order_unified import _number
+        printed, qty, outer = (_number(row.get(key)) for key in (
+            '_zuru_source_boxes', '_zuru_source_quantity', '_zuru_source_outer'))
+        source_only, schedule = (row, line.data) if controls.get('ledger_only') else (line.data, row)
+        if (qty is not None and outer and outer > 0 and not edited & {'quantity', 'units_per_carton', 'carton_count'}
+                and _number(source_only.get('carton_count')) == printed and _number(schedule.get('carton_count')) in {
+                    qty / outer, (qty / outer).to_integral_value(rounding='ROUND_CEILING'),
+                }):
+            changed_fields = [field for field in changed_fields if field != 'carton_count']
+    for field in changed_fields:
+        if field in edited or (field != 'price_details_text' and row.get(field) not in ('', None)
+                               and line.data.get(field) not in ('', None)):
+            return False
+    return _same_named_po_source(db, line, row, sources)
+
+
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
                    actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
                    authorize_dispatch=None, sync_buzzbee=False, native_schedule=None) -> dict:
@@ -517,6 +558,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             db.add(source)
             db.flush()
         sources.append(source)
+    pending_source_rows: dict[tuple[str, str], int] = {}
     created = 0
     cancellation_warnings = []
     parser_replay_warnings = []
@@ -541,8 +583,21 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         # Never invent a PO, product or quantity merely to pass an intake check.
         incomplete_identity = not reference or not product or (
             customer == 'edu' and not any(str(row.get(k) or '').strip() for k in ('contract_no', 'po_no')))
-        identity = (digest(['incomplete-intake', sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
-                    if incomplete_identity else identity_for(row, customer))
+        pending_source = None
+        if controls.get('ledger_only'):
+            name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+            row_sources = {source.sha256 for source in sources if source.kind != 'schedule' and source.file_name == name}
+            if len(row_sources) == 1:
+                source_key = (name, next(iter(row_sources)))
+                # Count within the actual source so unrelated source files and
+                # corrections to adjacent rows do not change pending identities.
+                pending_source_rows[source_key] = pending_source_rows.get(source_key, 0) + 1
+                pending_source = (*source_key, pending_source_rows[source_key])
+        if incomplete_identity:
+            identity = (digest(['incomplete-ledger', *pending_source]) if pending_source else
+                        digest(['incomplete-intake', sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']]))
+        else:
+            identity = identity_for(row, customer)
         data = json_copy({key: value for key, value in row.items() if not key.startswith("_")})
         data.update(source_kind=source_kind, import_controls=controls)
         try:
@@ -575,6 +630,28 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
             alias = db.get(Identity, (factory, customer, identity))
             line = db.get(Line, alias.line_id) if alias else None
+        if (line is None and not reconcile_line and (factory, customer) == ('huaxing', 'shushupapa')
+                and product == '50002011' and row.get('customer_name') == 'Meijer'
+                and row.get('country') == 'USA' and reference):
+            # The old PDF parser classified these Meijer source rows as generic
+            # Shushupapa and replaced their SKU. Reuse the archived source without
+            # changing historical facts or allocating another quantity.
+            legacy = resolve_existing_line(db, factory, customer, {**row, 'product_no': '50002010'})
+            unchanged = ('contract_no', 'po_no', 'reference_no', 'requested_ship_date',
+                         'units_per_carton', 'unit_price_usd', 'amount_usd')
+            if (legacy and legacy.status == 'active' and legacy.version == 1
+                    and legacy.data.get('customer_name') == 'SHUSHUPAPA' and legacy.quantity == qty
+                    and not controls.get('manual_overrides')
+                    and not (legacy.data.get('import_controls') or {}).get('manual_overrides')
+                    and all(str(row.get(key) or '') == str(legacy.data.get(key) or '') for key in unchanged)
+                    and _same_named_po_source(db, legacy, row, sources)):
+                if legacy.id not in seen:
+                    lines.append(legacy)
+                    seen.add(legacy.id)
+                    parser_replay_warnings.append(
+                        f"{reference}：同一原件已保存，旧台账货号为 50002010；"
+                        "原单货号为 50002011，既有台账及走货数量保留，请核对旧记录。")
+                continue
         if line is None and not reconcile_line and factory in {'huaxing', 'huakang-d'} and customer == 'seasons':
             legacy_fields = row.get('_seasons_legacy_fields') or {}
             if legacy_fields.get('reference_no') and legacy_fields['reference_no'] != row.get('reference_no'):
@@ -626,7 +703,9 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 and not _same_zuru_contact_representation(db, key, row, line, sources)
                 and key not in replay_fields
                 and data.get(key) != line.data.get(key)]
-            if line.quantity != qty or changed_fields:
+            same_po = (line.quantity == qty and bool(changed_fields)
+                       and _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields))
+            if (line.quantity != qty or changed_fields) and not same_po:
                 # An advisory must not become an unrequested amendment. Keep a
                 # separate, idempotent source variant and leave old versions,
                 # dispatches and shipment quantities exactly as they were.

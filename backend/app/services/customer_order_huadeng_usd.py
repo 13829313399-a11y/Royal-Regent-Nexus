@@ -35,7 +35,7 @@ def _convert(value, rate, currency):
 
 def apply_preview(workbook, rows):
     from .customer_order_unified import _number, _number_text
-    raw_rate = workbook['接单表'].cell(1,16).value
+    raw_rate = workbook['接单表'].cell(1,16).value if workbook is not None else None
     # Match Excel ISNUMBER used by the generated formulas; text/bools are not rates.
     rate = _number(raw_rate) if isinstance(raw_rate,(int,float,Decimal)) and not isinstance(raw_rate,bool) else None
     for row in rows:
@@ -51,6 +51,15 @@ def apply_preview(workbook, rows):
         price, qty = _number(row.get('unit_price_'+source)), _number(row.get('quantity'))
         amount = source_amount(row,source,price,qty)
         price_field, amount_field = 'unit_price_' + target, 'amount_' + target
+        if workbook is None:
+            # Clear any legacy synthetic conversion. Explicit prices from a
+            # matching catalog row or verified manual correction remain facts.
+            explicit = set(row.get('_po_price_applied') or {}) | set(row.get('_regional_manual_fields', ()))
+            for field in (price_field, amount_field):
+                if field not in explicit:
+                    row[field] = ''
+                    row.get('lineage', {}).pop(field, None)
+            continue
         row[price_field] = _number_text(_convert(price, rate, currency))
         conversion_amount = price * qty if price is not None and qty is not None else amount if qty is None else None
         if source in row.get('_huadeng_literal_amounts', []):

@@ -106,7 +106,8 @@ def test_writer_layout_failure_keeps_fingerprint_and_original_workbook(monkeypat
     def failure(**kwargs):
         raise CustomerOrderWorkbookError('三张表取消单边界不一致')
     monkeypatch.setattr(api, 'export_unified_customer_schedule', failure)
-    output, _, result = api._export_mapped_customer_schedule(**args)
+    output, filename, result = api._export_mapped_customer_schedule(**args)
+    assert filename == 'schedule_识别结果待核对.xlsx'
     assert api._preview_fingerprint(preview, args['received_date']) == api._preview_fingerprint(result, args['received_date'])
     assert result['generation_notice']['mode'] == 'pending'
     book = parsed_book(output)
@@ -127,6 +128,14 @@ def test_encrypted_readable_schedule_stays_encrypted_in_pending_copy():
     output, _, preview = api._export_mapped_customer_schedule(**args)
     assert not output.startswith(b'PK') and preview['_schedule_encrypted']
     assert parsed_book(output)['人工原排期']['A2'].value == 'OLD-001'
+
+
+def test_successful_native_export_preserves_source_workbook_encryption():
+    args = arguments(schedule_content=_encrypt_schedule(template()))
+    output, name, preview = api._export_mapped_customer_schedule(**args)
+    assert not output.startswith(b'PK') and preview['_schedule_encrypted']
+    assert not name.endswith('_识别结果待核对.xlsx')
+    assert '本次识别结果' not in parsed_book(output).sheetnames
 
 
 def test_readable_image_without_ocr_generates_review_copy():
@@ -271,3 +280,37 @@ def test_native_short_biff_xls_output_keeps_original_format():
     assert output == native_output and filename == 'native.xls'
     assert result['generation_notice']['mode'] == 'standard'
     assert result['_schedule_encrypted'] is False
+
+
+def test_po_only_recovers_recognized_files_when_readable_batch_fails(monkeypatch):
+    native_parse = unified._create_customer_rows
+
+    def parse_batch(customer_code, factory_id, files, received_date, history):
+        if any(name == 'unmapped.pdf' for name, _ in files):
+            raise CustomerOrderWorkbookError('未识别订单')
+        return native_parse(customer_code, factory_id, files, received_date, history)
+
+    monkeypatch.setattr(unified, '_create_customer_rows', parse_batch)
+    known, unknown = ('native.pdf', compact()), ('unmapped.pdf', pdf_page([(50, 50, 'Unknown PO')]))
+    preview = generation.preview_ledger_only(customer_code='goliath', factory_id='huadeng',
+        received_date='2026-12-03', po_files=[known, unknown], po_price_reference=None)
+    assert preview['target_template'] == 'LEDGER_ONLY' and preview['summary']['total'] == 2
+    assert all(row['source_po_file_name'] == 'native.pdf' for row in preview['rows'])
+    assert any('unmapped.pdf' in warning for warning in preview['warnings'])
+
+
+def test_ledger_only_huadeng_uses_native_currency_amount_without_legacy_exchange_rate():
+    from app.services.customer_order_huadeng_usd import apply_preview
+
+    row = dict(_huadeng_source_currency='USD', _huadeng_original_amounts={'usd': '13.50000000001'},
+        quantity='10', unit_price_usd='1.35', amount_usd='13.50000000001',
+        unit_price_hkd='10.4625', amount_hkd='104.625',
+        lineage={'unit_price_hkd': '历史默认换算'})
+    apply_preview(None, [row])
+    assert row['amount_usd'] == '13.5'
+    assert row['unit_price_hkd'] == row['amount_hkd'] == ''
+    assert 'unit_price_hkd' not in row['lineage']
+
+    row.update(_regional_manual_fields=['quantity'], quantity='20')
+    apply_preview(None, [row])
+    assert row['amount_usd'] == '27'

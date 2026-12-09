@@ -374,7 +374,8 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
                 row['_huaxing_customer'] = 'zuru'
             rows.append(row)
     return rows, version_notes + ['ZURU 以 PO号＋原单Line、完整SKU-SPEC分别保留订单与产品身份；仅导入正单，不导入MA/库存。',
-                  '原周排期仅作映射参考；本次上传目标为统一ITEM表、接单表、正单评审表。USD、CNY与HKD分开，不自动换汇。'], input_template
+                  '原周排期仅作映射参考；本次上传目标为统一ITEM表、接单表、正单评审表。USD、CNY与HKD分开，不自动换汇。'
+                  if history is not None else '按原单币种保存 USD、CNY 或 HKD；不自动换汇。'], input_template
 
 
 def refresh_edited_history(preview, original, history, overrides=()):
@@ -417,7 +418,7 @@ def refresh_cartons(row):
 
 def finish_row(row):
     from .customer_order_unified import _number, _number_text
-    if row.get('_zuru_special_pack'):
+    if row.get('_zuru_special_pack') or row.get('target_template') == 'LEDGER_ONLY':
         refresh_cartons(row)
     currency = row.get('_zuru_currency', 'USD')
     price_field, amount_field = 'unit_price_' + currency.lower(), 'amount_' + currency.lower()

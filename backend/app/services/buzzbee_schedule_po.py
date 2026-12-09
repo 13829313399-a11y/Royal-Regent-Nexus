@@ -92,7 +92,7 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
     book = db.get(Book, book_id)
     result = dict(initialized=bool(book), added=0, reused=0, pending=0, warnings=[])
     if not book:
-        result["warnings"].append("订单已保存。请先导入此客户的排期，再确认同一 PO 即可补入。")
+        result["warnings"].append("订单已保存。此客户的在线排期尚未初始化，仍可单独生成 Excel 排期。")
         result["pending"] = len(pairs)
         return result
     lanes_by_name = {spec["label"]: key for key, spec in book.layout.items() if key not in ("order", "review")}

@@ -228,13 +228,14 @@ async def run_schedule_job(operation, *, db, runner=None, **kwargs):
     from app.models.buzzbee_schedule import BuzzBeeScheduleBook
     from app.services import buzzbee_schedule as schedule, buzzbee_schedule_excel as excel
 
-    book_id = schedule.book_scope(kwargs["factory_id"], kwargs["customer_code"])
-    saved = db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id))
-    if saved:
-        digest = sha256(kwargs["schedule_content"]).hexdigest()
-        expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
-        if saved == expected:
-            kwargs["registered_layout"] = True
+    if "schedule_content" in kwargs:
+        book_id = schedule.book_scope(kwargs["factory_id"], kwargs["customer_code"])
+        saved = db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id))
+        if saved:
+            digest = sha256(kwargs["schedule_content"]).hexdigest()
+            expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
+            if saved == expected:
+                kwargs["registered_layout"] = True
     from app.services.customer_order_prices import snapshot
     kwargs['po_price_reference'] = snapshot(db, kwargs['factory_id'], kwargs['customer_code'])
     result = await (runner or run_order_job)(operation, db=db, **kwargs)
@@ -580,7 +581,8 @@ def _record_export_audit(
         source_schedule_sha256=str(preview.get("source_schedule_sha256") or ""),
         output_file_name=file_name,
         output_sha256=sha256(output).hexdigest(),
-        output_template=str(preview.get("target_template") or ""),
+        output_template=("READABLE_SCHEDULE_REVIEW_COPY" if preview.get("_generation_fallback")
+                         else str(preview.get("target_template") or "")),
         confirmed_issue_keys_json=json.dumps(sorted(actual_issue_keys), ensure_ascii=False),
         confirmed_issue_count=len(actual_issue_keys),
         manual_overrides_json=json.dumps(manual_overrides, ensure_ascii=False),

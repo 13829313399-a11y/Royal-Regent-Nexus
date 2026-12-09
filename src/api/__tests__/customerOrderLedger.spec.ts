@@ -32,6 +32,21 @@ describe('customer order ledger api', () => {
     expect(post).toHaveBeenNthCalledWith(3, '/customer-order-ledger/shipments/shipment-1/reverse?factory_id=huaxing', { expected_revision: 6, reason: '单据录入错误' })
   })
 
+  it('previews PO-only batches with factory scope and no schedule part', async () => {
+    const preview = { target_template: 'LEDGER_ONLY', preview_fingerprint: 'order-only' }
+    const post = vi.fn().mockResolvedValue({ data: preview })
+    const api = createCustomerOrderLedgerApi({ get: vi.fn(), post })
+    const files = [new File(['po'], 'order.pdf'), new File(['other'], 'order.xlsx')]
+    expect(await api.previewOrderOnly('dickie', files, '2026-12-09', 'huaxing')).toEqual(preview)
+    const [url, payload, config] = post.mock.calls[0]!
+    expect(url).toBe('/customer-order-ledger/preview/dickie')
+    expect(payload.get('factory_id')).toBe('huaxing')
+    expect(payload.get('received_date')).toBe('2026-12-09')
+    expect(payload.getAll('po_files')).toEqual(files)
+    expect(payload.has('schedule_file')).toBe(false)
+    expect(config).toEqual({ headers: { 'Content-Type': 'multipart/form-data' }, timeout: 300_000 })
+  })
+
   it('posts confirmed imports as multipart without client-side order JSON', async () => {
     const post = vi.fn().mockResolvedValue({ data: { items: [], created_count: 0, existing_count: 0, reconciled_count: 1 } })
     const api = createCustomerOrderLedgerApi({ get: vi.fn(), post })

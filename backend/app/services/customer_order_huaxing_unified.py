@@ -497,7 +497,7 @@ def validate_edited_identities(preview, original, history, available_sheets, ove
                 '修改后的订单身份存在重复或数量差异，本次明细独立保留，请留意。'))
 
 
-def _repair_shushupapa_summary_amounts(workbook, order_row, review_row, row):
+def _repair_shushupapa_summary_amounts(workbook, item, item_row, order_row, review_row, row):
     """Bind new detail amounts to their prices, never a copied subtotal row."""
     from app.services import customer_order_unified as unified
 
@@ -508,6 +508,18 @@ def _repair_shushupapa_summary_amounts(workbook, order_row, review_row, row):
         letter = 'N' if column == 14 else 'P'
         ref = f"'接单表'!{letter}{order_row}"
         review.cell(review_row, column).value = f'=IF(LEN({ref})=0,"",{ref})'
+
+    # A generated ITEM row may inherit literal price/rate formulas from its
+    # formatting donor. Use the same verified price as the paired order row.
+    item_hkd_columns = {
+        '单价HK$': 'N', '单价HKD': 'N', '港币单价': 'N',
+        '总金额HK$': 'O', '总金额HKD': 'O', '港币金额': 'O',
+    }
+    for header in item[3][28:]:
+        key = unified._normalized_header(header.value).upper()
+        if key in item_hkd_columns:
+            ref = f"'接单表'!{item_hkd_columns[key]}{order_row}"
+            item.cell(item_row, header.column).value = f'=IF(LEN({ref})=0,"",{ref})'
 
     for sheet, number in ((order, order_row), (review, review_row)):
         for amount_column, price_column in ((15, 'N'), (17, 'P')):
@@ -653,7 +665,7 @@ def export_rows(workbook, rows):
             write_huaxing_summary_prices(workbook, slots['接单表'][index], slots['正单评审表'][index], row)
         if row.get('_huaxing_customer') == 'shushupapa':
             _repair_shushupapa_summary_amounts(
-                workbook, slots['接单表'][index], slots['正单评审表'][index], row,
+                workbook, workbook[name], item_row, slots['接单表'][index], slots['正单评审表'][index], row,
             )
         if row.get('_huaxing_customer') == 'disney':
             # The supplied unified template's P column derives from manual N.

@@ -174,12 +174,12 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def amend",
-        "sha256": "b65b396b2b09c76abfc86d6e5f26de3a3fe7800ca438000cb210aa64305edb9a"
+        "sha256": "9d73a6a3541bbfbc953943aba35fd1fe51f18e518ee5584d6bdc9ddd90fc62df"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def _apply_jakks_cancellation",
-        "sha256": "b65b396b2b09c76abfc86d6e5f26de3a3fe7800ca438000cb210aa64305edb9a"
+        "sha256": "9d73a6a3541bbfbc953943aba35fd1fe51f18e518ee5584d6bdc9ddd90fc62df"
       }
     ],
     "knowledge_version": "2026.12.02-order-source-review",

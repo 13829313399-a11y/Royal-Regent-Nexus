@@ -43,6 +43,9 @@ def compute(source):
     if operation == 'parse_po_price_reference':
         from app.services.customer_order_prices import parse_po_price_reference
         function = parse_po_price_reference
+    elif operation == 'preview_ledger_only':
+        from app.services.customer_order_generation import preview_ledger_only
+        function = preview_ledger_only
     elif operation in {"_casdon_preview", "_casdon_export"}:
         from app.services import customer_order_casdon
         function = getattr(customer_order_casdon, operation)
