@@ -1,11 +1,14 @@
 """Output-layout reads, non-persisting previews and atomic source-field edits."""
 import hashlib
+from pathlib import Path
+from uuid import uuid4
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from copy import deepcopy
 from typing import Literal
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
+from openpyxl import Workbook
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session, defer
@@ -26,6 +29,61 @@ from app.services.internal_quote_document import document_archive
 from app.services.internal_quote_excel import build_internal_quote_workbook_model, _append_spreadsheet_attachment_sheets
 from app.services.internal_quote_output_fields import source_groups, _bind_aggregate_cells
 from app.services.internal_quote_workbook_view import WorkbookValues, serialize_workbook
+
+
+# A different running build must always render its own formulas and presentation.
+_PREVIEW_GENERATION = uuid4().hex
+
+
+def _revalidate(request, response, identity):
+    tag = '"' + hashlib.sha256(canonical_json([_PREVIEW_GENERATION, identity]).encode()).hexdigest() + '"'
+    headers = {"ETag": tag, "Cache-Control": "private, no-cache", "Vary": "Cookie, Authorization"}
+    response.headers.update(headers)
+    tags = [item.strip().removeprefix("W/") for item in request.headers.get("if-none-match", "").split(",")]
+    if tag in tags or "*" in tags:
+        return Response(status_code=304, headers=headers)
+    return None
+
+
+def _visible_attachments(db, quote, user):
+    records = db.scalars(select(InternalQuoteAttachment).where(
+        InternalQuoteAttachment.quote_id == quote.id,
+    ).options(defer(InternalQuoteAttachment.content)).order_by(InternalQuoteAttachment.uploaded_at, InternalQuoteAttachment.id))
+    return [a for a in records if _can_access_attachment_department(user, quote, a.department)]
+
+
+def _source_workbooks(attachments):
+    seen = set()
+    result = []
+    for attachment in attachments:
+        if Path(attachment.file_name).suffix.lower() in {".xlsx", ".xlsm", ".xls"} and attachment.sha256 not in seen:
+            seen.add(attachment.sha256)
+            result.append({"id": attachment.id, "file_name": attachment.file_name,
+                           "department": attachment.department, "sha256": attachment.sha256})
+    return result
+
+
+def get_output_source_sheets(db, quote_id, attachment_id, user, request, response):
+    quote = _get_quote(db, quote_id)
+    ensure_quote_permission(db, user, "internal_quote:summary_read", quote.factory_id, ALL_QUOTE_DEPARTMENTS)
+    attachment = db.scalar(select(InternalQuoteAttachment).options(defer(InternalQuoteAttachment.content)).where(
+        InternalQuoteAttachment.quote_id == quote.id, InternalQuoteAttachment.id == attachment_id))
+    if attachment is None or not _can_access_attachment_department(user, quote, attachment.department):
+        raise HTTPException(404, "找不到此报价中的原表")
+    sources = _source_workbooks([attachment])
+    if not sources:
+        raise HTTPException(415, "请选择 Excel 原表")
+    cached = _revalidate(request, response, [quote.id, sources])
+    if cached is not None:
+        return cached
+    book = Workbook()
+    try:
+        book.remove(book.active)
+        _append_spreadsheet_attachment_sheets(book, [attachment], cached_values_only=True)
+        sheets, _ = serialize_workbook(book, compact=True)
+    finally:
+        book.close()
+    return {"sha256": attachment.sha256, "sheets": sheets}
 
 
 class PriceAnnotationEdit(BaseModel):
@@ -202,7 +260,30 @@ def _prepare(db, quote_id, request, user, *, persist_images=False):
 
 
 
-def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workbooks=True):
+def _import_sources(db, quote, sections, attachments, editable):
+    if not attachments:
+        return []
+    revisions = {s.department: s.revision for s in sections}
+    by_id, by_hash = {}, {}
+    batches = db.scalars(select(InternalQuoteImportBatch).where(
+        InternalQuoteImportBatch.quote_id == quote.id, InternalQuoteImportBatch.status == "confirmed"))
+    for batch in batches:
+        source_id = _json_object(batch.preview_json).get("source_workbook_attachment_id")
+        if source_id:
+            by_id.setdefault((batch.target_department, source_id), batch)
+        else:
+            by_hash.setdefault((batch.target_department, batch.source_sha256), batch)
+    result = []
+    for a in attachments:
+        batch = by_id.get((a.department, a.id)) or by_hash.get((a.department, a.sha256))
+        if batch:
+            result.append({"id": a.id, "file_name": a.file_name, "department": a.department,
+                           "import_type": batch.import_type, "editable": a.department in editable,
+                           "revision": revisions[a.department]})
+    return result
+
+
+def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workbooks=True, compact=False, request=None, response=None):
     quote, sections, reference, token, editable = loaded
     snapshot = _json_object(reference.snapshot_json)
     projection_pending = _projection_pending(db, quote, sections)
@@ -228,28 +309,33 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
                 section.dependency_status = "current"
         context = {**context, **preview.components_hkd, "factory_price_hkd": preview.preview_factory_price_hkd}
         summary = preview.rr2_cost_summary
+    # Match download ordering and include every retained workbook as read-only
+    # evidence. Source sheets use saved values outside the formula evaluator.
+    source_attachments = _visible_attachments(db, quote, user)
+    sources = _import_sources(db, quote, sections, source_attachments, editable)
+    originals = _source_workbooks(source_attachments)
+    if compact and request is not None and response is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+        if quote.final_release_status == "issued" and not include_source_workbooks:
+            # Permissions, evidence and the frozen calculation must still match on every read.
+            identity = [user.id, token, summary, {k: str(v) for k, v in context.items()}, sorted(editable), sources, projection_pending,
+                        [getattr(quote, c.key) for c in quote.__table__.columns],
+                        [(s.department, s.calculation_formula_version) for s in sections],
+                        [(a.id, a.sha256, a.file_name, a.department, a.content_type, a.uploaded_at) for a in source_attachments]]
+            cached = _revalidate(request, response, identity)
+            if cached is not None:
+                return cached
     groups = source_groups(sections, quote.region_code, snapshot)
     for group in groups:
         group["editable"] = group["section"] in editable
-    # Match download ordering and include every retained workbook as read-only
-    # evidence. Source sheets use saved values outside the formula evaluator.
-    attachment_query = select(InternalQuoteAttachment).where(
-        InternalQuoteAttachment.quote_id == quote.id,
-    ).order_by(InternalQuoteAttachment.uploaded_at, InternalQuoteAttachment.id)
-    if not include_source_workbooks:
-        # The initial table only needs image bytes; do not read/parse every
-        # uploaded workbook while the user waits for the quotation itself.
-        attachment_query = attachment_query.options(defer(InternalQuoteAttachment.content))
-    attachments = list(db.scalars(attachment_query).all())
-    source_attachments = [attachment for attachment in attachments
-                          if _can_access_attachment_department(user, quote, attachment.department)]
-    workbook = build_internal_quote_workbook_model(quote, sections, {}, snapshot, summary, context, source_attachments, allow_incomplete=True)
+    workbook = build_internal_quote_workbook_model(quote, sections, {}, snapshot, summary, context, source_attachments,
+                                                   allow_incomplete=True, preview_images=compact)
     try:
         _bind_aggregate_cells(workbook, groups)
         if include_source_workbooks:
             _append_spreadsheet_attachment_sheets(workbook, source_attachments, cached_values_only=True)
         evaluator = WorkbookValues(workbook)
-        sheets, errors = serialize_workbook(workbook, evaluator=evaluator)
+        sheets, errors = serialize_workbook(workbook, evaluator=evaluator, compact=compact)
         sheet = workbook["报价明细"]
         price_cell = getattr(sheet, "_quote_output_price_cell", None)
         output_price = evaluator.cell(sheet.title, price_cell) if price_cell and not errors else None
@@ -268,17 +354,6 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
     warnings.extend(warning for section in sections if section.is_required and section.department == "sewing"
                     for warning in _json_object(section.calculation_json).get("warnings", [])
                     if warning.get("code") == "sewing_quoted_price_pending")
-    batches = list(db.scalars(select(InternalQuoteImportBatch).where(
-        InternalQuoteImportBatch.quote_id == quote.id, InternalQuoteImportBatch.status == "confirmed")).all())
-    sources = []
-    for attachment in source_attachments:
-        matches = [b for b in batches if b.target_department == attachment.department and (
-            _json_object(b.preview_json).get("source_workbook_attachment_id") == attachment.id or
-            (not _json_object(b.preview_json).get("source_workbook_attachment_id") and b.source_sha256 == attachment.sha256))]
-        if matches:
-            sources.append({"id": attachment.id, "file_name": attachment.file_name, "department": attachment.department,
-                            "import_type": matches[0].import_type, "editable": attachment.department in editable,
-                            "revision": next(s.revision for s in sections if s.department == attachment.department)})
     if projection_pending:
         warnings.append(_molding_projection_warning())
     quote_price = _authoritative_factory_quote(summary, warnings or errors)
@@ -296,18 +371,19 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
                                      for section in sections if section.is_required
                                      for item in _json_object(section.payload_json).get("removed_amount_adjustments", [])],
             "import_sources": sources,
-            "source_workbooks_pending": not include_source_workbooks and any(
-                attachment.file_name.lower().endswith((".xlsx", ".xlsm", ".xls")) for attachment in source_attachments),
+            "source_workbooks_pending": not include_source_workbooks and bool(originals),
+            **({"source_workbooks": originals} if compact else {}),
             "read_only": not editable, "warnings": [*warnings, *(preview.warnings if preview is not None else [])]}
 
 
-def get_output_layout(db: Session, quote_id: str, user: AuthContext, *, include_source_workbooks=True):
-    return _render(db, _load(db, quote_id, user), user=user, include_source_workbooks=include_source_workbooks)
+def get_output_layout(db: Session, quote_id: str, user: AuthContext, *, include_source_workbooks=True, compact=False, request=None, response=None):
+    return _render(db, _load(db, quote_id, user), user=user, include_source_workbooks=include_source_workbooks,
+                   compact=compact, request=request, response=response)
 
 
-def preview_output_layout(db: Session, quote_id: str, payload: OutputLayoutEdits, user: AuthContext, *, include_source_workbooks=True):
+def preview_output_layout(db: Session, quote_id: str, payload: OutputLayoutEdits, user: AuthContext, *, include_source_workbooks=True, compact=False):
     loaded, drafts, preview = _prepare(db, quote_id, payload, user)
-    return _render(db, loaded, preview, drafts, user=user, include_source_workbooks=include_source_workbooks)
+    return _render(db, loaded, preview, drafts, user=user, include_source_workbooks=include_source_workbooks, compact=compact)
 
 
 @quote_write

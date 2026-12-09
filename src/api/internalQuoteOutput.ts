@@ -33,17 +33,19 @@ export interface OutputCell {
   text: string
   rowspan: number
   colspan: number
-  style: Record<string, string>
+  style?: Record<string, string>
+  style_id?: number
   unavailable: boolean
   binding: { group?: string; groups?: string[]; kind: 'name' | 'price' | 'source' } | null
 }
 export interface OutputLayout {
+  source_workbooks?: OutputSourceWorkbook[]
   source_workbooks_pending?: boolean
   import_sources?: Array<{ id: string; file_name: string; department: string; import_type: import('./internalQuote').ApiInternalQuoteImportPreview['import_type']; editable: boolean; revision: number }>
   quote_id: string
   version_label: string
   base_token: string
-  sheets: Array<{ name: string; source?: { file_name: string; department: string }; widths: number[]; rows: Array<{ index: number; height: number; cells: OutputCell[] }>; images?: Array<{ src: string; left: number; top: number; width: number; height: number }> }>
+  sheets: Array<{ name: string; source?: { file_name: string; department: string }; styles?: Record<number, Record<string, string>>; widths: number[]; rows: Array<{ index: number; height: number; cells: OutputCell[] }>; images?: Array<{ src: string; left: number; top: number; width: number; height: number }> }>
   groups: OutputGroup[]
   formula_errors: string[]
   factory_price_hkd: string
@@ -60,15 +62,26 @@ export interface OutputEdits {
   edits: Array<{ field_id: string; value: string | number | null; adjustment_mode?: 'formula' | 'per_piece' | 'per_carton'; annotation?: { text: string; image_attachment_ids: string[]; new_images: string[] } }>
 }
 
+export interface OutputSourceWorkbook {
+  id: string
+  file_name: string
+  department: string
+  sha256: string
+}
+
 export function createInternalQuoteOutputApi(client: InternalQuoteHttpClient = http) {
   return {
     async get(quoteId: string, includeSourceWorkbooks = true) {
       return (await client.get<OutputLayout>(`/internal-quotes/${quoteId}/output-layout`,
-        { params: { include_source_workbooks: includeSourceWorkbooks } })).data
+        { params: { include_source_workbooks: includeSourceWorkbooks, compact: !includeSourceWorkbooks } })).data
+    },
+    async source(quoteId: string, attachmentId: string) {
+      return (await client.get<{ sha256: string; sheets: OutputLayout['sheets'] }>(
+        `/internal-quotes/${quoteId}/output-layout/sources/${attachmentId}`)).data
     },
     async preview(quoteId: string, edits: OutputEdits, includeSourceWorkbooks = true) {
       return (await client.post<OutputLayout>(`/internal-quotes/${quoteId}/output-layout/preview`, edits,
-        { params: { include_source_workbooks: includeSourceWorkbooks } })).data
+        { params: { include_source_workbooks: includeSourceWorkbooks, compact: !includeSourceWorkbooks } })).data
     },
     async save(quoteId: string, edits: OutputEdits) {
       return (await client.put<ApiInternalQuoteWholeProductSave>(`/internal-quotes/${quoteId}/output-layout`, edits)).data

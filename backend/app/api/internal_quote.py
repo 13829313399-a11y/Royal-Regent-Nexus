@@ -153,7 +153,7 @@ from app.services.internal_quote_release import (
 
 
 from app.services.internal_quote_output_layout import (
-    OutputLayoutEdits, get_output_layout, preview_output_layout, save_output_layout,
+    OutputLayoutEdits, get_output_layout, get_output_source_sheets, preview_output_layout, save_output_layout,
 )
 
 
@@ -198,13 +198,20 @@ def download_department_template(import_type: str):
 
 
 @router.get("/{quote_id}/output-layout")
-def get_internal_quote_output_layout(quote_id: str, include_source_workbooks: bool = True, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    return get_output_layout(db, quote_id, current_user, include_source_workbooks=include_source_workbooks)
+def get_internal_quote_output_layout(quote_id: str, request: Request, response: Response, include_source_workbooks: bool = True, compact: bool = False, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return get_output_layout(db, quote_id, current_user, include_source_workbooks=include_source_workbooks,
+                             compact=compact, request=request, response=response)
+
+
+@router.get("/{quote_id}/output-layout/sources/{attachment_id}")
+def get_internal_quote_output_source(quote_id: str, attachment_id: str, request: Request, response: Response,
+                                     db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return get_output_source_sheets(db, quote_id, attachment_id, current_user, request, response)
 
 
 @router.post("/{quote_id}/output-layout/preview")
-def post_internal_quote_output_layout_preview(quote_id: str, payload: OutputLayoutEdits, include_source_workbooks: bool = True, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    return preview_output_layout(db, quote_id, payload, current_user, include_source_workbooks=include_source_workbooks)
+def post_internal_quote_output_layout_preview(quote_id: str, payload: OutputLayoutEdits, include_source_workbooks: bool = True, compact: bool = False, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return preview_output_layout(db, quote_id, payload, current_user, include_source_workbooks=include_source_workbooks, compact=compact)
 
 
 @router.put("/{quote_id}/output-layout", response_model=InternalQuoteWholeProductSaveOut)

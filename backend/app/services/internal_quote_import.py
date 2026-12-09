@@ -439,7 +439,12 @@ def _parse_mold(
         and "GATE" in layout_token(18)
         and "PICTURES" in layout_token(20)
     )
-    is_zhanxing_mold_base_layout = (
+    chinese_tooling_header = (
+        tuple(layout_token(i) for i in (0, 1, 2, 3, 4, 6)) ==
+        ("模号", "项目内容", "原料", "件", "套", "工模尺寸")
+        and "模价" in layout_token(7)
+    )
+    is_zhanxing_mold_base_layout = chinese_tooling_header or (
         len(header) >= 12
         and "ITEMDESCRIPTION" in layout_token(1)
         and "MATERIAL" in layout_token(2)
@@ -448,14 +453,14 @@ def _parse_mold(
     )
     is_zhanxing_split_capacity_machine_layout = (
         is_zhanxing_mold_base_layout
-        and len(header) >= 13
+        and len(header) >= 12
         and "产能" in layout_token(9)
         and "机型" in layout_token(10)
         and "重量" in layout_token(11)
-        and "REMARK" in layout_token(12)
     )
     is_zhanxing_combined_capacity_machine_layout = (
         is_zhanxing_mold_base_layout
+        and not is_zhanxing_split_capacity_machine_layout
         and (
             "日产能" in layout_token(9)
             or "机台大小" in layout_token(9)
@@ -544,11 +549,12 @@ def _parse_mold(
         joined = "".join(text(cell) for cell in row)
         if re.search(r"^[一二三四五六七八九十]、.+部分", joined):
             break
-        if (
-            is_zhanxing_mold_layout
-            and re.search(r"工模.*注塑模", normalized(value_at(row, 0)))
-        ):
-            break
+        raw_mold_no = text(value_at(row, columns["mold_no"]))
+        if re.fullmatch(r"工模(?:\(注塑模\)|注塑模)(?:[-－—–:：]?\d*套)?", normalized(raw_mold_no)):
+            if is_zhanxing_mold_layout:
+                break
+            last_mold_no = ""
+            continue
         if re.search(r"^(合计|小计|总计|说明|备注|客户确认|签名)", joined):
             continue
         # Merged footer clauses occupy the description column just like a
@@ -561,6 +567,10 @@ def _parse_mold(
             "machine", "target", "mold_base_type", "mold_base_material",
             "structure", "process", "cycle", "mold_size", "mold_specification",
         ))
+        if not has_detail_input:
+            note_header = normalized(raw_mold_no or value_at(row, columns["name"]))
+            if re.match(r"^NOTES?(?:[:：]|$)", note_header):
+                break
         if not has_detail_input and re.match(
             r"^(?:此报价(?:含|不含|未含)税|此報價(?:含|不含|未含)稅|"
             r"PAYMENT(?=[(:：]|$)|VALIDITY(?=[(:：]|$)|付款(?:方式|条款|條款)?(?=[(:：]|$)|"
@@ -570,7 +580,6 @@ def _parse_mold(
             last_mold_no = ""
             warnings.append(f"第 {source_row} 行为报价条款或签名栏，未作为模具导入")
             continue
-        raw_mold_no = text(value_at(row, columns["mold_no"]))
         name = text(value_at(row, columns["name"]))
         chinese_name = text(value_at(row, columns["chinese_name"]))
         price = number(value_at(row, columns["price"]))
