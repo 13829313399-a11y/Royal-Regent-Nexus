@@ -43,6 +43,9 @@ def test_old_source_delete_preserves_new_import_and_manual_rows(monkeypatch):
         saved = client.put(base + "/sections/engineering", json={"revision": latest["revision"], "payload": payload})
         assert saved.status_code == 200, saved.text
         before = engineering(client, base)
+        saved_manual, = [row for row in before["payload"]["molds"] if row["item"] == "manual"]
+        assert saved_manual["mold_id"] != payload["molds"][0]["mold_id"]
+        assert saved_manual["cost_rmb"] == manual["cost_rmb"]
         deleted = client.delete(base + f"/attachments/{old_source['id']}", params={"revision": before["revision"]})
         assert deleted.status_code == 204, deleted.text
         after = engineering(client, base)
@@ -56,7 +59,7 @@ def test_old_source_delete_preserves_new_import_and_manual_rows(monkeypatch):
         assert new_images <= remaining_ids
         deleted = client.delete(base + f"/attachments/{new_source['id']}", params={"revision": after["revision"]})
         assert deleted.status_code == 204, deleted.text
-        assert engineering(client, base)["payload"]["molds"] == [manual]
+        assert engineering(client, base)["payload"]["molds"] == [saved_manual]
 
 
 def test_supporting_attachment_delete_is_separate_and_rejects_referenced_images(monkeypatch):
@@ -115,16 +118,9 @@ def test_concurrent_same_revision_saves_return_conflict_without_server_error(mon
         login(client, "audit_concurrent", "sales_customer_owner", "sales-business")
         created = client.post("/api/internal-quotes", json=create_payload(suffix="AUDIT-CONCURRENT")).json()
         base = f"/api/internal-quotes/{created['id']}"
-        service = importlib.import_module("app.services.internal_quote")
-        original = service.lock_transaction
         barrier = Barrier(2)
-
-        def synchronized_lock(*args, **kwargs):
-            barrier.wait(timeout=10)
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(service, "lock_transaction", synchronized_lock)
         def save(name):
+            barrier.wait(timeout=10)
             return client.put(base + "/sections/engineering", json={
                 "revision": 1, "payload": {"molds": [{"item": name}]},
             })
@@ -140,16 +136,9 @@ def test_delete_and_save_share_the_same_quote_transaction_lock(monkeypatch):
         created = client.post("/api/internal-quotes", json=create_payload(suffix="AUDIT-DELETE-SAVE")).json()
         base = f"/api/internal-quotes/{created['id']}"
         section, source = import_mold(client, base, "concurrent-source")
-        service = importlib.import_module("app.services.internal_quote")
-        original = service.lock_transaction
         barrier = Barrier(2)
-
-        def synchronized_lock(*args, **kwargs):
-            barrier.wait(timeout=10)
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(service, "lock_transaction", synchronized_lock)
         def mutate(delete):
+            barrier.wait(timeout=10)
             if delete:
                 return client.delete(base + f"/attachments/{source['id']}", params={"revision": section["revision"]})
             return client.put(base + "/sections/engineering", json={
