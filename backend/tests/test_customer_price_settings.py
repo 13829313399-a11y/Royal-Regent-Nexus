@@ -133,6 +133,28 @@ def test_huaxing_360_rejects_ambiguous_business_settings(api, change):
     assert client.put(url, json=body).status_code == 422
 
 
+def test_huaxing_caixing_follower_only_edits_conversion_and_markup(api):
+    client, context, _ = api
+    url = URL.replace("buzzbee", "caixing")
+    context["user"] = user(PERMISSIONS - {"customer_price:settings_manage"})
+    data = client.get(url).json()
+    body = {key: data[key] for key in ("revision", "materials", "rates", "texts")}
+    assert body["rates"]["plush_markup_rate"] == body["rates"]["plastic_markup_rate"] == 0.16
+    frozen = client.post(SNAPSHOTS.replace("buzzbee", "caixing"), json={"revision": 0}).json()
+    body["rates"].update(plush_markup_rate=0.18, plastic_markup_rate=0.15, machine_utilization_factor=0.95)
+    response = client.put(url, json=body)
+    assert response.status_code == 200
+    assert response.json()["rates"] == body["rates"]
+    assert client.get("/api/customer-price/settings/snapshots/" + frozen["snapshot_id"]).json() == frozen
+    assert client.put(url, json=body).status_code == 409
+    body["revision"] = 1
+    body["rates"]["machine_hours_per_day"] = 12
+    assert client.put(url, json=body).status_code == 403
+    body["rates"]["machine_hours_per_day"] = 24
+    body["rates"]["machine_utilization_factor"] = 0
+    assert client.put(url, json=body).status_code == 422
+
+
 def test_huaxing_360_follower_only_updates_material_prices_and_allocations(api):
     client, context, _ = api
     url = URL.replace("buzzbee", "three-sixty-huaxing")
@@ -160,12 +182,16 @@ def test_huaxing_360_follower_only_updates_material_prices_and_allocations(api):
 
 
 @pytest.mark.parametrize("permission", ["customer_price:settings_manage", "customer_price:import_internal_quote"])
-def test_huaxing_360_follower_maintenance_respects_explicit_denies(api, permission):
+@pytest.mark.parametrize("customer", ["three-sixty-huaxing", "caixing"])
+def test_huaxing_follower_maintenance_respects_explicit_denies(api, permission, customer):
     client, context, _ = api
-    url = URL.replace("buzzbee", "three-sixty-huaxing")
+    url = URL.replace("buzzbee", customer)
     data = client.get(url).json()
     body = {key: data[key] for key in ("revision", "materials", "rates", "texts")}
-    body["materials"][0]["price"] += 0.1
+    if customer == "caixing":
+        body["rates"]["plush_markup_rate"] = 0.2
+    else:
+        body["materials"][0]["price"] += 0.1
     follower = user(PERMISSIONS - {"customer_price:settings_manage"})
     context["user"] = replace(follower, overrides=(AuthOverrideContext(
         id="deny", permission_code=permission, effect="deny", factory_id="huaxing", department="sales-business",

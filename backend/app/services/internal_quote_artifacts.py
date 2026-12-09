@@ -319,6 +319,7 @@ def _preview_payload(batch: InternalQuoteImportBatch) -> dict[str, Any]:
         "sheet_name": str(preview.get("sheet_name", "")),
         "header_row": int(preview.get("header_row", 0) or 0),
         "row_count": int(preview.get("row_count", 0) or 0),
+        "sewing_options": preview.get("sewing_options", []),
         "painting_options": preview.get("painting_options", []),
         "painting_targets": preview.get("painting_targets", []),
         "painting_style_row": preview.get("painting_style_row"),
@@ -409,6 +410,7 @@ def create_import_preview(
                 fallback_qty=Decimal(str(max(quote.qty, 1))),
                 fallback_product_name=quote.product_name,
                 factory_id=quote.factory_id,
+                caixing_sewing=import_type == "sewing" and _caixing_customer(quote),
                 painting_style_row=painting_style_row,
                 include_painting_styles=(import_type == "painting" and painting_style_row is None and not replacement
                                          and len(document_products(db, quote)) > 1),
@@ -476,6 +478,10 @@ def create_import_preview(
         preview['edu_packaging'] = {'name': pack_name, 'sha256': digest(pack_content),
                                     'data': base64.b64encode(pack_content).decode('ascii')}
         preview['diff_summary']['packaging_file'] = pack_name
+    if parsed.sewing_plans:
+        preview["sewing_plans"] = parsed.sewing_plans
+        preview["sewing_options"] = [{key: value for key, value in plan.items() if key != "payload_fragment"}
+                                     for plan in parsed.sewing_plans]
     if parsed.painting_options:
         preview["painting_options"] = parsed.painting_options
         preview["painting_style_row"] = parsed.painting_style_row
@@ -1214,6 +1220,12 @@ def confirm_import_batch(
             raise
     if preview.get("painting_options") and not preview.get("painting_style_row"):
         raise HTTPException(400, "请先选择当前产品采用的喷油款式")
+    if batch.import_type == "sewing":
+        from app.services.internal_quote_caixing_sewing import select_plan
+        try:
+            select_plan(preview, payload.sewing_sheet)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
     merge_base = preview.get("draft_payload", _json_object(section.payload_json))
     if not isinstance(merge_base, dict):
         raise HTTPException(400, "导入预览的表单数据无效，请重新选择文件")
@@ -1282,7 +1294,7 @@ def confirm_import_batch(
                 for fee in merged_payload.get("production_mold_costs", []):
                     if fee.get(IMPORT_BATCH_FIELD) == batch.id and "mold_import_default_rmb" in fee:
                         fee["cost_rmb"] = fee["mold_import_default_rmb"] = _imported_mold_total(merged_payload["molds"])
-    if preview.get("painting_style_row"):
+    if preview.get("painting_style_row") or preview.get("sewing_options"):
         merged_payload["quote_mode"] = "detail"
     if replacement:
         effective_mode = "replace_source"

@@ -102,7 +102,9 @@ export function prepareP4CustomerConversion(
     const artifact = parseP4InternalQuoteArtifact(buffer, handoffMetadata, true)
     return { customerId, artifact, result: convertEduQuote(buffer, sourceFileName, pricing, artifact, !!handoffMetadata.quoteNo && !!handoffMetadata.customer) }
   }
-  const artifact = parseP4InternalQuoteArtifact(buffer, handoffMetadata)
+  const artifact = parseP4InternalQuoteArtifact(buffer, handoffMetadata,
+    customerId === 'caixing' && handoffMetadata.factoryAndWorkshop === 'huaxing'
+    && !!handoffMetadata.quoteNo && !!handoffMetadata.customer)
   if (!customerNameMatches(customerId, artifact.customer)) {
     throw new P4CustomerMappingError(`受控文件客户“${artifact.customer || '未填写'}”与当前客户模板不一致`)
   }

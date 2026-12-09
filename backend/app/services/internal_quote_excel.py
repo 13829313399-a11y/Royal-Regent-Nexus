@@ -5724,6 +5724,12 @@ def build_internal_quote_workbook_model(
     _build_painting_image_sheet(workbook, by_code.get("painting"), attachments)
     _build_electronic_sheet(workbook, by_code.get("electronic"), reference_snapshot or {}, allow_incomplete=allow_incomplete)
     _build_sewing_sheet(workbook, by_code.get("sewing"), reference_snapshot or {})
+    if quote.factory_id == "huaxing" and by_code.get("sewing"):
+        from app.services.internal_quote import _caixing_customer
+        from app.services.internal_quote_caixing_sewing import append_sewing_sheet
+        if _caixing_customer(quote):
+            append_sewing_sheet(workbook, quote.batch_quote_no or quote.quote_no, quote.product_name,
+                                _section_calculation(by_code["sewing"]))
     _build_hair_sheet(workbook, by_code.get("hair"))
     _build_assembly_sheet(workbook, by_code.get("assembly"))
     edu_mapping = None

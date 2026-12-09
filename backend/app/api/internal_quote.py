@@ -940,6 +940,13 @@ def get_internal_quote_import_template(
     current_user: AuthContext = Depends(get_current_user),
 ):
     ensure_quote_read_access(db, current_user, quote_id)
+    if import_type == "sewing":
+        from app.models.internal_quote import InternalQuote
+        from app.services.internal_quote import _caixing_customer
+        from app.services.internal_quote_caixing_sewing import download_template
+        quote = db.get(InternalQuote, quote_id)
+        if quote and quote.factory_id == "huaxing" and _caixing_customer(quote):
+            return template_file_response(download_template(), "彩星车缝报价单.xlsx", XLSX_CONTENT_TYPE)
     return import_template_response(import_type, series_painting=series_template)
 
 

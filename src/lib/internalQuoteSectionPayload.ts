@@ -344,6 +344,10 @@ export interface HairRow extends QuotePricingMetadata {
 export interface HairPayload { lines: HairRow[] }
 
 export interface SewingMaterialRow {
+  caixing_description?: string
+  caixing_unit?: string
+  caixing_moq?: string
+  caixing_lead_time?: string
   item: string
   part: string
   craft: '' | '电绣' | '丝印'
@@ -362,7 +366,7 @@ export interface SewingMaterialRow {
   remark: string
   source_row?: number
 }
-export interface SewingGroup extends QuotePricingMetadata { name: string; category: 'clothes' | 'hair'; materials: SewingMaterialRow[]; labor_rmb: number }
+export interface SewingGroup extends QuotePricingMetadata { caixing_plan?: string; caixing_group_en?: string; name: string; category: 'clothes' | 'hair'; materials: SewingMaterialRow[]; labor_rmb: number }
 export interface SewingQuickQuoteRow extends QuotePricingMetadata { doll_name: string; unit_price_hkd: number }
 export interface SewingPayload { quote_mode: InternalQuoteEntryMode; quick_quotes: SewingQuickQuoteRow[]; groups: SewingGroup[] }
 
@@ -1888,10 +1892,15 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
       groups: rows(source.groups).map((group) => ({
         ...importBatchMetadata(group),
         ...pricingMetadata(group),
+        ...(group.caixing_plan ? { caixing_plan: textValue(group.caixing_plan), caixing_group_en: textValue(group.caixing_group_en) } : {}),
         name: textValue(group.name),
         category: ['hair', '车发'].includes(textValue(group.category)) ? 'hair' : 'clothes',
         labor_rmb: numberValue(group.labor_rmb ?? group.labor_amount),
         materials: rows(group.materials ?? group.items).map((row) => ({
+          ...(group.caixing_plan ? {
+            caixing_description: textValue(row.caixing_description), caixing_unit: textValue(row.caixing_unit),
+            caixing_moq: textValue(row.caixing_moq), caixing_lead_time: textValue(row.caixing_lead_time),
+          } : {}),
           item: textValue(row.item ?? row.fabric ?? row.material),
           part: textValue(row.part),
           craft: ['电绣', '丝印'].includes(textValue(row.craft)) ? textValue(row.craft) as SewingMaterialRow['craft'] : '',
