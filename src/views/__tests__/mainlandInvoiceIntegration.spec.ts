@@ -14,7 +14,7 @@ describe('mainland invoice integration boundaries', () => {
     const invoice = accounting.at(-1)!
     expect(invoice.owner).toBe('会计部')
     expect(invoice.route).toBe('/modules/accounting/mainland-invoice')
-    expect(invoice.factoryIds).toEqual(['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'])
+    expect(invoice.factoryIds).toEqual(['huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huaxing', 'huadeng'])
     expect(invoice.permissions).toEqual(['mainland_invoice:generate'])
     expect(invoice.permissionDepartment).toBe('accounting')
     // Catalog visibility does not grant access; unauthorized entries are locked.
