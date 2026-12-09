@@ -14,6 +14,8 @@ def prepare_row(row, record):
         row['amount_usd'] = _text(record.get('amount'))
         row['_shushupapa_source_amount_usd'] = row['amount_usd']
         row['price_basis'] = 'po_usd'
+    elif any(_number(record.get(field)) is not None for field in ('unit_price', 'amount')):
+        row['_shushupapa_unmapped_source_price'] = True
     # A single product can be sold to different retailers at different prices.
     # The PO's USD price must never become an HKD price or inherit one from history.
     row['unit_price_hkd'] = row['amount_hkd'] = ''
@@ -55,13 +57,17 @@ def finish_row(row):
     row['amount_usd'] = _number_text((price * quantity).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)) if price is not None and quantity is not None else ''
     hkd_price = _number(row.get('unit_price_hkd'))
     row['amount_hkd'] = _number_text((hkd_price * quantity).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)) if hkd_price is not None and quantity is not None else ''
-    if row['amount_usd']:
+    schedule_price = 'unit_price_usd' in row.get('_schedule_price_fields', ())
+    if row['amount_usd'] and schedule_price:
+        row.setdefault('lineage', {})['amount_usd'] = '当前数量 × 当前排期参照美元单价'
+    elif row['amount_usd']:
         row.setdefault('lineage', {})['amount_usd'] = (
             '当前数量 × PO 美元单价，四舍五入到美分；原 PO 数字金额 USD '
             + _text(row.get('_shushupapa_source_amount_usd'))
         )
     if price is not None:
-        row['price_details_text'] = f"PO 单价 USD {_number_text(price)}；金额 USD {row['amount_usd']}"
+        label = '排期参照单价' if schedule_price else 'PO 单价'
+        row['price_details_text'] = f"{label} USD {_number_text(price)}；金额 USD {row['amount_usd']}"
         if _number(row.get('unit_price_hkd')) is None:
             row['price_details_text'] += '；HKD 待核对汇率后填写'
     derived = row.get('_shushupapa_derived_inspection')

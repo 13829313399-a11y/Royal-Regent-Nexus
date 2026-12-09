@@ -35,6 +35,20 @@ def test_all_registered_unified_scopes_preserve_data_and_reuse_headers(factory,c
         assert all(after[name][coord]==value for coord,value in cells.items())
     assert not any(c.value=='出货货号' for s in book for c in s._cells.values())
 
+def test_shushupapa_subtotal_above_review_headers_preserves_price_formulas():
+    book = openpyxl.load_workbook(BytesIO(_template_bytes()))
+    review = book['正单评审表']
+    review.insert_rows(3)
+    review['O3'] = '=SUBTOTAL(9,O5:O10)'
+    assert not any(cell.row == 3 and cell.column == 19 for cell in review._cells.values())
+
+    assert '正单评审表' in ensure_carton_columns(book, factory_id='huaxing', customer_code='shushupapa')['added']
+    assert '正单评审表' in ensure_split_source_columns(book, factory_id='huaxing', customer_code='shushupapa')['added']
+    assert {cell.value for cell in review[4]} >= {'纸箱', '拆单来源'}
+    assert review['O3'].value == '=SUBTOTAL(9,O5:O10)'
+    assert ensure_carton_columns(book, factory_id='huaxing', customer_code='shushupapa')['added'] == []
+    book.close()
+
 @pytest.mark.parametrize('factory,customer',[('huaxing','seasons'),('huadeng','casdon'),('huakang-a','headstart'),('huakang-d','maxx')])
 def test_shared_export_path_appends_two_manual_fields_only(monkeypatch,factory,customer):
     row=_parsed_row();row.update(order_type='正单')

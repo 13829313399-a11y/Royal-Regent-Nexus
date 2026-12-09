@@ -268,6 +268,31 @@ def export(book, rows):
         return content
     replacements = {}
     with ZipFile(BytesIO(content)) as source:
+        price_styles, styles = {}, None
+        def disney_price_style(cell):
+            nonlocal styles
+            from copy import deepcopy
+            if styles is None:
+                styles = _xml(source.read('xl/styles.xml'))
+            xfs = styles.find(tag('cellXfs'))
+            formats = styles.find(tag('numFmts'))
+            if formats is None:
+                formats = ET.Element(tag('numFmts'), count='0')
+                styles.insert(0, formats)
+            code = '#,##0.00#####'
+            format_id = next((f.get('numFmtId') for f in formats if f.get('formatCode') == code), None)
+            if format_id is None:
+                format_id = str(max([163, *(int(f.get('numFmtId')) for f in formats)]) + 1)
+                ET.SubElement(formats, tag('numFmt'), numFmtId=format_id, formatCode=code)
+                formats.set('count', str(len(formats)))
+            base = int(cell.get('s', '0'))
+            if base not in price_styles:
+                style = deepcopy(xfs[base])
+                style.attrib.update({'numFmtId': format_id, 'applyNumberFormat': '1'})
+                price_styles[base] = str(len(xfs))
+                xfs.append(style)
+                xfs.set('count', str(len(xfs)))
+            cell.set('s', price_styles[base])
         wb = _xml(source.read("xl/workbook.xml"))
         from .buzzbee_schedule_space import expanded_parts
         replacements.update(expanded_parts(source, wb, book.layout))
@@ -303,6 +328,8 @@ def export(book, rows):
                     cell.attrib.pop("t", None)
                     value = record.cells.get(field, EMPTY)
                     t, v = value["t"], value["v"]
+                    if getattr(book, 'id', '') in {'huaxing/disney', 'huakang-d/disney'} and field == 'unit_price_usd' and t in {'n', 'f'}:
+                        disney_price_style(cell)
                     if t == "f":
                         ET.SubElement(cell, tag("f")).text = v[1:]
                     elif t == "d":
@@ -318,6 +345,8 @@ def export(book, rows):
                         text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
                         text.text = v
             replacements[spec["path"]] = ET.tostring(root, encoding="utf-8")
+        if styles is not None:
+            replacements['xl/styles.xml'] = ET.tostring(styles, encoding='utf-8')
         output = BytesIO()
         with ZipFile(output, "w") as target:
             for item in source.infolist():

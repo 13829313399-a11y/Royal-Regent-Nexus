@@ -51,6 +51,12 @@ def po_cells(data, columns, sheet, position, buzzbee=True):
               "order_type": "正式PO" if buzzbee and original_type in ("正单", "", None) else original_type,
               "agency": data.get("third_party_inspection"),
               "inspection_date": data.get("customer_q") or data.get("line_q") or data.get("inspection_date")}
+    if data.get('_huaxing_customer') == 'disney':
+        # The ledger keeps its legacy converted HKD facts, but the schedule's
+        # HKD column is the independently entered factory price.
+        price, qty = _number(data.get('factory_unit_price_hkd')), _number(data.get('quantity'))
+        values['unit_price_hkd'] = price
+        values['amount_hkd'] = price * qty if price is not None and qty is not None else None
     result = {}
     for column in columns:
         field = column["key"]

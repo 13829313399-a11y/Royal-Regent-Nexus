@@ -236,9 +236,13 @@ def _recoverable(exc):
 
 def _invoke(function, args):
     token = _ADVISORY.set(True)
+    from .customer_order_prices import ACTIVE_REFERENCE
+    args = dict(args)
+    price_token = ACTIVE_REFERENCE.set(args.pop('po_price_reference', None))
     try:
         return function(**args)
     finally:
+        ACTIVE_REFERENCE.reset(price_token)
         _ADVISORY.reset(token)
 
 
@@ -347,7 +351,13 @@ def _preview_prepared(function, customer_code, args, files, source):
         preview['warnings'].append('自动映射待核对：' + str(exc))
         preview['rows'], notes = _retry_rows(function, customer_code, args, files)
         preview['warnings'].extend(notes)
-    return _finish_preview(preview, source)
+    from .customer_order_prices import ACTIVE_REFERENCE, apply_reference
+    price_token = ACTIVE_REFERENCE.set(args.get('po_price_reference'))
+    try:
+        apply_reference(preview)
+        return _finish_preview(preview, source)
+    finally:
+        ACTIVE_REFERENCE.reset(price_token)
 
 
 def _validate_controls(preview, args):
@@ -432,6 +442,8 @@ def _review_sheets(preview, source, *, fallback):
     for item in source:
         info.append(['原文件', item['name'], 'SHA256', item['sha256']])
     additions = [('生成说明', info)]
+    from .customer_order_prices import supplement_sheets
+    additions.extend(supplement_sheets(preview))
     if fallback:
         fields = [('source_po_file_name', '来源文件'), ('po_no', 'PO号'), ('contract_no', '合同号'),
             ('reference_no', 'SO/Reference'), ('product_no', '产品编号'), ('product_name_zh', '中文品名'),
@@ -470,6 +482,15 @@ def _review_sheets(preview, source, *, fallback):
 
 
 def export_readable(preview_function, export_function, *, customer_code, **args):
+    from .customer_order_prices import ACTIVE_REFERENCE
+    token = ACTIVE_REFERENCE.set(args.get('po_price_reference'))
+    try:
+        return _export_readable(preview_function, export_function, customer_code=customer_code, **args)
+    finally:
+        ACTIVE_REFERENCE.reset(token)
+
+
+def _export_readable(preview_function, export_function, *, customer_code, **args):
     files, source, schedules = _inputs(customer_code, args)
     for control in args.get('manual_overrides') or []:
         coerce_manual_value(control['field'], control['value'])

@@ -5,11 +5,12 @@ import re
 
 
 def header_row(sheet):
-    if sheet.title != 'ITEM表':
+    if sheet.title not in {'ITEM表', '正单评审表'}:
         return 3
-    from .customer_order_unified import ITEM_HEADERS, _normalized_header
-    expected = tuple(_normalized_header(v) for v in ITEM_HEADERS[:28])
-    for row, values in enumerate(sheet.iter_rows(min_row=3, max_row=4, max_col=28, values_only=True), start=3):
+    from .customer_order_unified import ITEM_HEADERS, ORDER_HEADERS, _normalized_header
+    headers = ITEM_HEADERS[:28] if sheet.title == 'ITEM表' else ORDER_HEADERS
+    expected = tuple(_normalized_header(v) for v in headers)
+    for row, values in enumerate(sheet.iter_rows(min_row=3, max_row=4, max_col=len(expected), values_only=True), start=3):
         if tuple(_normalized_header(value) for value in values) == expected:
             return row
     return 3

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CustomerPOPrices from './CustomerPOPrices.vue'
 import { appendOrderFiles } from '@/lib/customerOrderFiles'
 import { isCuttingPoTestBridgeEnabled } from '@/features/cutting-operations/poTestBridge'
 import { quantityReconciliationRowId } from '@/lib/customerOrderReconciliation'
@@ -224,7 +225,7 @@ const CUSTOMER_PROFILES_BY_FACTORY: Record<string, CustomerOrderCustomerProfile[
       poExtensions: ['.pdf'],
       scheduleAccept: '.xlsx,.xlsm',
       scheduleExtensions: ['.xlsx', '.xlsm'],
-      poDescription: 'DLR、WDW、TDSE、国际 F 单及日本 V 单 PDF',
+      poDescription: 'DLR、WDW、香港 HK、巴黎 MO、美国 CP、TDSE、国际 F 单及日本 V 单 PDF',
       templateDescription: '华兴迪士尼 ITEM表 / 正单评审表 / 接单表',
       targetTemplate: 'HUAXING_DISNEY_SCHEDULE_APPEND_V2',
       ruleDescription: '按货号分组写入 ITEM表并生成分组合计，同步新增正单评审表和接单表公式行；验货期为走货期前 5 天，日期码及出厂价保留人工补录。',
@@ -541,6 +542,8 @@ interface OrderRow {
   standard: string
   unitPriceHkd: string
   amountHkd: string
+  unitPriceUsd?: string
+  amountUsd?: string
   packaging: string
   lineQ: string
   customerQ: string
@@ -736,7 +739,9 @@ const manualRowFieldMap: Partial<Record<string, keyof OrderRow>> = {
   carton_count: 'cartonCount',
   standard: 'standard',
   unit_price_hkd: 'unitPriceHkd',
+  factory_unit_price_hkd: 'unitPriceHkd',
   amount_hkd: 'amountHkd',
+  unit_price_usd: 'unitPriceUsd',
   packaging: 'packaging',
   line_q: 'lineQ',
   customer_q: 'customerQ',
@@ -808,6 +813,10 @@ const activeOrderRows = computed(() => (
           const value = manualOverrideValues.value[issue.skip_key]?.trim()
           const target = issue.edit_field ? manualRowFieldMap[issue.edit_field] : undefined
           if (value && target) row[target] = value as never
+        }
+        if (selectedCustomerCode.value === 'disney' &&
+            (row.quantity !== sourceRow.quantity || row.unitPriceHkd !== sourceRow.unitPriceHkd)) {
+          row.amountHkd = ''
         }
         if (previewBatch.value?.factory_id === 'huakang-a' && previewBatch.value.customer_code === '360') {
           if (issues.some((issue) => issue.edit_field === 'shipping_item' && isIssueManuallyOverridden(issue))) {
@@ -1247,8 +1256,17 @@ const traceFields = computed(() => {
     { label: '装箱数', value: row.unitsPerCarton, source: lineage.units_per_carton || `${inputKind} · Shipping Carton Packing` },
     { label: '箱数', value: row.cartonCount, source: lineage.carton_count || '系统计算 · 数量 ÷ 装箱数' },
     { label: '国家标准', value: row.standard, source: lineage.standard || '模板规则 · 按客户/国家映射' },
-    { label: '单价HK', value: row.unitPriceHkd, source: lineage.unit_price_hkd || '河源业务统一排期 · 产品最近有效单价' },
-    { label: '金额HK', value: row.amountHkd, source: lineage.amount_hkd || '系统计算 · 数量 × 单价HK' },
+    ...(selectedCustomerCode.value === 'disney' ? [
+      { label: '出厂单价 HKD', value: row.unitPriceHkd, source: row.unitPriceHkd ? '业务填写 · 出厂单价' : '' },
+      { label: '出厂金额 HKD', value: row.amountHkd, source: row.amountHkd ? '系统计算 · 数量 × 出厂单价' : '' },
+    ] : [
+      { label: '单价HK', value: row.unitPriceHkd, source: lineage.unit_price_hkd || '' },
+      { label: '金额HK', value: row.amountHkd, source: lineage.amount_hkd || '系统计算 · 数量 × 单价HK' },
+    ]),
+    ...(row.unitPriceUsd ? [
+      { label: '订单单价 USD', value: row.unitPriceUsd, source: lineage.unit_price_usd || '客户 PO 原单美元单价' },
+      { label: '订单金额 USD', value: row.amountUsd ?? '', source: lineage.amount_usd || '' },
+    ] : []),
     { label: '包装', value: row.packaging, source: lineage.packaging || `${inputKind} · 包装REF` },
     { label: '行Q', value: row.lineQ, source: lineage.line_q || `${inputKind} · 验货/交付日期规则` },
     { label: '客Q', value: row.customerQ, source: lineage.customer_q || `${inputKind} · 客户验货说明` },
@@ -1462,7 +1480,7 @@ function handleDroppedFiles(kind: 'po' | 'schedule', event: DragEvent) {
   applySelectedFiles(kind, Array.from(event.dataTransfer?.files ?? []))
 }
 
-function mapPreviewRow(row: CustomerOrderPreviewRow, factoryId: string): OrderRow {
+function mapPreviewRow(row: CustomerOrderPreviewRow, factoryId: string, customerCode: string): OrderRow {
   return {
     id: row.id,
     factoryId,
@@ -1488,8 +1506,10 @@ function mapPreviewRow(row: CustomerOrderPreviewRow, factoryId: string): OrderRo
     unitsPerCarton: row.units_per_carton,
     cartonCount: row.carton_count,
     standard: row.standard,
-    unitPriceHkd: row.unit_price_hkd,
-    amountHkd: row.amount_hkd,
+    unitPriceHkd: customerCode === 'disney' ? row.factory_unit_price_hkd ?? '' : row.unit_price_hkd,
+    amountHkd: customerCode === 'disney' ? row.factory_amount_hkd ?? '' : row.amount_hkd,
+    unitPriceUsd: row.unit_price_usd,
+    amountUsd: row.amount_usd,
     packaging: row.packaging,
     lineQ: row.line_q,
     customerQ: row.customer_q,
@@ -1580,7 +1600,7 @@ async function parseSelectedFiles() {
       throw new Error(`服务端返回厂区 ${preview.factory_id || '未知'}，与当前厂区 ${requestedFactoryId} 不一致，已拒绝展示。`)
     }
     previewBatch.value = preview
-    orderRows.value = preview.rows.map((row) => mapPreviewRow(row, requestedFactoryId))
+    orderRows.value = preview.rows.map((row) => mapPreviewRow(row, requestedFactoryId, preview.customer_code))
     skippedIssueKeys.value = []
     manualOverrideValues.value = {}
     if (!props.localOnly && !isZuru.value) {
@@ -2208,6 +2228,7 @@ onBeforeUnmount(() => {
 
         <div class="import-layout">
           <div class="import-main">
+            <CustomerPOPrices v-if="selectedCustomer && !localOnly" :key="`${factoryId}:${selectedCustomer.code}`" :factory-id="factoryId" :customer-code="selectedCustomer.code" :customer-name="selectedCustomer.name" @changed="clearPreviewState" />
             <div class="upload-grid">
               <article
                 :class="['upload-card', { 'upload-card--dragging': draggingUpload === 'po', 'upload-card--disabled': !selectedCustomer }]"
@@ -2361,12 +2382,13 @@ onBeforeUnmount(() => {
         <article
           v-if="saveFailureMessage"
           class="persistent-parse-alert persistent-parse-alert--preview"
+          :class="{ 'persistent-parse-alert--advisory': ledgerOutcome === 'saved' }"
           data-testid="preview-save-alert"
-          role="alert"
+          :role="ledgerOutcome === 'saved' ? 'status' : 'alert'"
         >
           <span class="persistent-parse-alert__icon"><AlertTriangle aria-hidden="true" /></span>
           <div class="persistent-parse-alert__content">
-            <h3>{{ saveResultUnknown || ledgerOutcome === 'previous' ? '保存结果待核对' : '订单保存未完成' }}</h3>
+            <h3>{{ saveResultUnknown || ledgerOutcome === 'previous' ? '保存结果待核对' : ledgerOutcome === 'saved' ? '订单已保存，排期待核对' : ledgerOutcome === 'partial' ? '部分记录待核对' : '订单保存未完成' }}</h3>
             <p>{{ saveFailureMessage }}</p>
             <p v-if="saveResultUnknown">未收到完整保存结果，订单可能已经保存。请先到订单台账核对本批 PO；确认未保存后，再手动保存，系统不会自动重试。</p>
           </div>
@@ -2467,6 +2489,13 @@ onBeforeUnmount(() => {
           </div>
         </article>
 
+        <article v-if="previewBatch?.rows.some(row => row.po_price_source)" class="panel-card" data-testid="po-price-supplements">
+          <header class="panel-card__head"><div><h3>客户 PO 单价补入</h3><p>以下原单缺价的明细已采用单价参照。仅沿用排期已明确的汇率；原排期缺少对应币种列时，导出文件另附补价明细。</p></div></header>
+          <div class="table-scroll"><table class="unified-table">
+            <thead><tr><th>产品编号</th><th>PO号</th><th>单价 USD</th><th>单价 HKD</th><th>单价 CNY</th><th>价格来源</th></tr></thead>
+            <tbody><tr v-for="row in previewBatch.rows.filter(row => row.po_price_source)" :key="row.id"><td>{{ row.product_no }}</td><td>{{ row.po_no }}</td><td>{{ row.po_price_values?.unit_price_usd ?? row.unit_price_usd }}</td><td>{{ row.po_price_values?.unit_price_hkd ?? row.unit_price_hkd }}</td><td>{{ row.po_price_values?.unit_price_cny ?? row.unit_price_cny }}</td><td>{{ row.po_price_source }}</td></tr></tbody>
+          </table></div>
+        </article>
         <article v-if="rowsNeedingLane.length" class="panel-card">
           <header class="panel-card__head"><div><h3>在线排期的 ITEM 分类</h3><p>暂未确定的明细可先登记主表，补选后再次确认即可补齐 ITEM。</p></div></header>
           <label v-for="row in rowsNeedingLane" :key="row.id" class="mapping-card">{{ row.po_no || row.contract_no }} · {{ row.product_no }}
@@ -2483,6 +2512,7 @@ onBeforeUnmount(() => {
             <p>日期码：{{ previewDateCode(row) || '待补录' }}</p>
             <p v-if="row.lineage.date_code">{{ row.lineage.date_code }}</p>
             <p v-if="row.price_basis === 'weighted'">单价口径：按 PO 数量加权均价，原始单价保留在下方明细及导出表中。</p>
+            <p v-if="row.po_price_source">{{ row.po_price_source }}</p>
             <p v-if="row.price_details_text" style="white-space: pre-line"><span v-if="previewPoPriceOverride(row)">原单识别明细：<br></span>{{ row.price_details_text }}</p>
             <p v-if="previewPoPriceOverride(row)" style="white-space: pre-line">各 PO 单价补录（保存和导出时校验并计算金额）：{{ previewPoPriceOverride(row) }}</p>
           </div>
@@ -2613,7 +2643,7 @@ onBeforeUnmount(() => {
                     <th class="sticky-left">状态</th><th class="resolution-column">人工处理</th>
                     <th>来单日期</th><th>P/O#</th><th>Contract No.</th><th>客名/国家</th><th>产品编号</th>
                     <th>中文名称</th><th>产品名称</th><th v-if="props.factoryId === 'huakang-a' && selectedCustomerCode === '360'">版本</th><th>数量</th><th>装箱数</th><th>箱数</th>
-                    <th>国家标准</th><th>单价HK</th><th>金额HK</th><th>包装</th><th>行Q</th><th>客Q</th><th>客要求走货期</th><th>溯源</th>
+                    <th>国家标准</th><th>{{ selectedCustomerCode === 'disney' ? '出厂单价 HKD' : '单价HK' }}</th><th>{{ selectedCustomerCode === 'disney' ? '出厂金额 HKD' : '金额HK' }}</th><template v-if="selectedCustomerCode === 'disney'"><th>订单单价 USD</th><th>订单金额 USD</th></template><th>包装</th><th>行Q</th><th>客Q</th><th>客要求走货期</th><th>溯源</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2674,7 +2704,7 @@ onBeforeUnmount(() => {
                       <b>{{ row.productNo }}</b>
                     </td>
                     <td :class="{ 'cell-issue': row.productNameZh === '待映射' }">{{ row.productNameZh }}</td><td>{{ row.productNameEn }}</td><td v-if="props.factoryId === 'huakang-a' && selectedCustomerCode === '360'" class="version-note-cell">{{ row.productVersion || '—' }}</td><td class="number">{{ row.quantity }}</td><td class="number">{{ row.unitsPerCarton }}</td><td class="number">{{ row.cartonCount }}</td>
-                    <td>{{ row.standard }}</td><td class="number">{{ row.unitPriceHkd }}</td><td class="number">{{ row.amountHkd }}</td><td>{{ row.packaging }}</td><td>{{ row.lineQ }}</td><td>{{ row.customerQ }}</td><td>{{ row.requestedShipDate || '待补充' }}</td>
+                    <td>{{ row.standard }}</td><td class="number">{{ row.unitPriceHkd }}</td><td class="number">{{ row.amountHkd }}</td><template v-if="selectedCustomerCode === 'disney'"><td class="number">{{ row.unitPriceUsd }}</td><td class="number">{{ row.amountUsd }}</td></template><td>{{ row.packaging }}</td><td>{{ row.lineQ }}</td><td>{{ row.customerQ }}</td><td>{{ row.requestedShipDate || '待补充' }}</td>
                     <td><button type="button" class="trace-button" @click="traceRow = row">查看来源</button></td>
                   </tr>
                 </tbody>
@@ -3931,7 +3961,10 @@ tbody tr:hover td {
 .import-main,
 .import-aside {
   min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
+
+.import-main > *, .import-aside > * { min-width: 0; max-width: 100%; }
 
 .upload-grid {
   display: grid;
@@ -4060,6 +4093,7 @@ tbody tr:hover td {
 
 .parse-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   border: 1px solid #71dba6;
@@ -4068,7 +4102,7 @@ tbody tr:hover td {
   padding: 13px 14px;
 }
 
-.parse-banner > span {
+.parse-banner > span:first-child {
   display: grid;
   width: 34px;
   height: 34px;
@@ -4078,6 +4112,9 @@ tbody tr:hover td {
   background: #8df7c1;
   color: #005235;
 }
+
+.parse-banner > [data-testid="parse-unavailable-reason"] { color: var(--muted-foreground); font-size: 12px; flex: 0 1 auto; overflow-wrap: anywhere; }
+.parse-banner > .button { flex: 0 0 auto; }
 
 .parse-banner svg {
   width: 17px;
@@ -4120,6 +4157,16 @@ tbody tr:hover td {
 
 .persistent-parse-alert--preview {
   margin-bottom: 14px;
+}
+
+.persistent-parse-alert--advisory {
+  border-color: #e3ba6f;
+  background: #fff8eb;
+  color: #613d06;
+}
+
+.persistent-parse-alert--advisory .persistent-parse-alert__icon {
+  background: #fce7be;
 }
 
 .persistent-parse-alert__icon {

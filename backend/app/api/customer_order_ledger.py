@@ -27,6 +27,7 @@ from app.services import customer_order_history as history
 from app.services import customer_order_schedule as schedule
 from app.services import customer_order_queries as queries
 from app.services.customer_order_360_workbook import organize_workbook
+from app.services.customer_order_zuru_native import read_uploads
 
 router = APIRouter(prefix="/api/customer-order-ledger", tags=["customer-order-ledger"], dependencies=[Depends(order_job_request)])
 FACTORIES = {"huaxing", "huadeng", "huakang-a", "huakang-b", "huakang-c", "huakang-d"}
@@ -171,10 +172,7 @@ async def organize_360_schedule(factory_id: str, schedule_file: UploadFile = Fil
     if factory_id != "huakang-a":
         raise HTTPException(400, "按验货日期整理仅适用于华康 A 的 360 排期")
     mapping._validate_upload(schedule_file, kind="客户排期", supported=(".xlsx",))
-    content = await schedule_file.read(mapping.MAX_SCHEDULE_BYTES + 1)
-    if not content or len(content) > mapping.MAX_SCHEDULE_BYTES:
-        raise HTTPException(400, "客户排期为空或超过 35MB 限制")
-    name = schedule_file.filename or "360排期.xlsx"
+    name, content = await read_uploads("360", schedule_file)
     try:
         output, output_name, report, source_hash = await run_order_job(organize_workbook, name, content, db=db)
     except ValueError as exc:
@@ -207,10 +205,7 @@ async def casdon_upload(db, current_user, factory_id, upload, *, exporting=False
     if exporting:
         authorize(db, current_user, factory_id, 'export')
     mapping._validate_upload(upload, kind='Casdon 排期', supported=('.xlsx',))
-    content = await upload.read(mapping.MAX_SCHEDULE_BYTES + 1)
-    if not content or len(content) > mapping.MAX_SCHEDULE_BYTES:
-        raise HTTPException(400, '客户排期为空或超过 35MB 限制')
-    return upload.filename or 'Casdon排期.xlsx', content
+    return await read_uploads('casdon', upload)
 
 
 @router.post('/schedule/casdon/preview')

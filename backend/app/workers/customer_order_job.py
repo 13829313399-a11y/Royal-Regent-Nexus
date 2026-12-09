@@ -40,7 +40,10 @@ def compute(source):
         operation, args, kwargs = pickle.load(stream)
     if operation not in OPERATIONS:
         raise ValueError("Unsupported customer-order job")
-    if operation in {"_casdon_preview", "_casdon_export"}:
+    if operation == 'parse_po_price_reference':
+        from app.services.customer_order_prices import parse_po_price_reference
+        function = parse_po_price_reference
+    elif operation in {"_casdon_preview", "_casdon_export"}:
         from app.services import customer_order_casdon
         function = getattr(customer_order_casdon, operation)
     elif operation.startswith("_jp_"):
@@ -74,6 +77,7 @@ def compute(source):
 
 
 def main():
+    from fastapi import HTTPException
     from app.services.huaxing_order_legacy.order_ocr_worker import _expire
     source, result = Path(sys.argv[1]), Path(sys.argv[2])
     deadline = float(sys.argv[3])
@@ -102,6 +106,8 @@ def main():
                 payload, code = {"value": value}, 0
             except MemoryError:
                 payload, code = {"error": "订单文件超出处理内存限制，请缩小批次或整理排期后重试。", "status": 422}, 1
+            except HTTPException as error:
+                payload, code = {"error": str(error.detail), "status": error.status_code}, 1
             except ValueError as error:
                 payload, code = {"error": str(error), "status": 400}, 1
             except Exception:
