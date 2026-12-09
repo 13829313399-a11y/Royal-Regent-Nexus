@@ -1649,8 +1649,9 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
       revision: number,
       componentAssignments?: Record<string, string>,
       electronicQuoteTarget?: string,
+      sewingSheet?: string,
     ) {
-      return this.executeMutation(quoteId, () => internalQuoteApi.confirmImport(quoteId, batchId, revision, componentAssignments, electronicQuoteTarget))
+      return this.executeMutation(quoteId, () => internalQuoteApi.confirmImport(quoteId, batchId, revision, componentAssignments, electronicQuoteTarget, undefined, sewingSheet))
     },
     uploadAttachment(quoteId: string, sectionCode: InternalQuoteSectionCode, file: File) {
       return this.executeMutation(quoteId, () => internalQuoteApi.uploadAttachment(quoteId, sectionCode, file))

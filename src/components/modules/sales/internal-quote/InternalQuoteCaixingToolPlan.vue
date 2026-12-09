@@ -19,10 +19,10 @@ function choose(row: (typeof plan.value)[number], event: Event) {
 
 <template>
   <section class="payload-block">
-    <header><div><strong>彩星 Tool Plan</strong><span>{{ template === 'plush' ? '毛绒' : '塑胶' }}客表 · 注塑和吹气均按 22 小时成品件数换算每啤秒数</span></div></header>
+    <header><div><strong>彩星 Tool Plan</strong><span>{{ template === 'plush' ? '毛绒' : '塑胶' }}客表 · 注塑周期＝86400 ÷ 目标数，吹气按 22 小时成品件数换算</span></div></header>
     <div class="payload-table-scroll">
       <table class="wide">
-        <thead><tr><th>Ref</th><th>工艺</th><th>模号</th><th>零件</th><th>SKU</th><th>Cav.</th><th>Up</th><th>净重 g</th><th>材料</th><th>客户材料编号</th><th>机型</th><th>周期 s</th></tr></thead>
+        <thead><tr><th>Ref</th><th>工艺</th><th>模号</th><th>零件</th><th>SKU</th><th>Cav. 胶件数</th><th>Up 套数</th><th>净重 g</th><th>材料</th><th>客户材料编号</th><th>机型</th><th>周期 s</th></tr></thead>
         <tbody><tr v-for="({ source, fields, match }, index) in plan" :key="fields.ref_no">
           <td>{{ fields.ref_no }}</td><td>{{ fields.process_type }}</td><td>{{ fields.tool_no || '—' }}</td><td>{{ fields.description }}</td>
           <td>{{ fields.sku_no || '待填业务货号' }}</td><td>{{ fields.cavities || '待填出模数' }}</td><td>{{ fields.up || '待填出数' }}</td>
@@ -33,7 +33,7 @@ function choose(row: (typeof plan.value)[number], event: Event) {
               <option v-for="code in match.options" :key="code" :value="code">{{ code }} · {{ caixingTemplateMaterials[template][code - 1] || '空位' }}{{ match.alternate ? ` → ${match.label}` : '' }}</option>
             </select>
           </td>
-          <td>{{ fields.machine_size || '待选机型' }}</td><td>{{ fields.cycle_time_seconds ? Number(fields.cycle_time_seconds.toFixed(4)) : '待补产量或出数' }}</td>
+          <td>{{ fields.machine_size || '待选机型' }}</td><td>{{ fields.cycle_time_seconds ? Number(fields.cycle_time_seconds.toFixed(4)) : '待补目标数或出数' }}</td>
         </tr><tr v-if="!plan.length"><td colspan="12" class="empty">填写注塑或吹气报价后，Tool Plan 会自动列出。</td></tr></tbody>
       </table>
     </div>

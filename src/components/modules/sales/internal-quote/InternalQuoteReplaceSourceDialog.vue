@@ -5,6 +5,7 @@ import { internalQuoteApi, type ApiInternalQuoteImportPreview } from '@/api/inte
 import type { OutputLayout } from '@/api/internalQuoteOutput'
 import { getApiErrorMessage } from '@/lib/http'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
+import InternalQuoteSewingPlanPicker from './InternalQuoteSewingPlanPicker.vue'
 import InternalQuotePaintingStylePicker from './InternalQuotePaintingStylePicker.vue'
 import InternalQuoteImportAssignment from './InternalQuoteImportAssignment.vue'
 const props = defineProps<{ quoteId: string; sources: NonNullable<OutputLayout['import_sources']> }>()
@@ -13,12 +14,14 @@ const store = useInternalQuoteDeskStore()
 const sourceId = ref(props.sources.find(s => s.editable)?.id ?? '')
 const source = computed(() => props.sources.find(s => s.id === sourceId.value))
 const preview = ref<ApiInternalQuoteImportPreview>()
+const sewingSheet = ref<string>()
 const assignments = ref<Record<string, string>>({})
 const busy = ref(false)
 const error = ref('')
 let active = true
 onBeforeUnmount(() => { active = false })
 const complete = computed(() => (!preview.value?.painting_options?.length || Boolean(preview.value.painting_style_row))
+  && ((preview.value?.sewing_options?.length ?? 0) <= 1 || Boolean(sewingSheet.value))
   && (preview.value?.assignment_rows ?? []).every(r => Boolean(assignments.value[r.key])))
 async function choosePaintingStyle(styleRow: number) {
   const current = preview.value
@@ -34,6 +37,7 @@ async function choosePaintingStyle(styleRow: number) {
   finally { if (active) busy.value = false }
 }
 async function choose(event: Event) {
+  sewingSheet.value = undefined
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]; input.value = ''
   if (!file || !source.value || busy.value) return
@@ -48,7 +52,7 @@ async function replace() {
   if (!preview.value || !complete.value || busy.value) return
   busy.value = true; error.value = ''
   try {
-    const result = await internalQuoteApi.confirmImport(props.quoteId, preview.value.batch_id, preview.value.target_revision, assignments.value)
+    const result = await internalQuoteApi.confirmImport(props.quoteId, preview.value.batch_id, preview.value.target_revision, assignments.value, ...(sewingSheet.value ? [undefined, undefined, sewingSheet.value] as const : []))
     store.applySavedSections(props.quoteId, [result.section])
     if (active) emit('replaced')
   } catch (cause) { if (active) error.value = getApiErrorMessage(cause) }
@@ -61,7 +65,7 @@ async function replace() {
       <DialogTitle>更换报价单</DialogTitle><DialogDescription>确认后清除所选旧文件及其生成的明细，更新为新报价。其他来源和手动新增明细保留。</DialogDescription>
       <label>旧报价单<select v-model="sourceId" :disabled="busy" @change="preview = undefined; error = ''"><option value="">请选择</option><option v-for="item in sources.filter(s => s.editable)" :key="item.id" :value="item.id">{{ item.file_name }}</option></select></label>
       <label>选择新报价单<input type="file" accept=".xlsx,.xlsm,.xls" :disabled="busy || !source" @change="choose"></label>
-      <div v-if="preview" class="replace-source-preview"><strong>{{ preview.diff_summary.replaced_file_name }} → {{ preview.source_file_name }}</strong><InternalQuotePaintingStylePicker v-if="preview.painting_options?.length" :preview="preview" :disabled="busy" @select="choosePaintingStyle" /><p v-if="!preview.painting_options?.length || preview.painting_style_row">新报价识别 {{ preview.row_count }} 行。原文件关联的批注和截图引用随旧明细一并清除。</p><p v-for="warning in preview.warnings" :key="warning">{{ warning }}</p><InternalQuoteImportAssignment v-if="preview.assignment_rows?.length" v-model="assignments" :rows="preview.assignment_rows" :components="preview.assignment_components ?? []" :disabled="busy" /></div>
+      <div v-if="preview" class="replace-source-preview"><strong>{{ preview.diff_summary.replaced_file_name }} → {{ preview.source_file_name }}</strong><InternalQuoteSewingPlanPicker v-if="preview.sewing_options?.length" v-model="sewingSheet" :options="preview.sewing_options" :disabled="busy" /><InternalQuotePaintingStylePicker v-if="preview.painting_options?.length" :preview="preview" :disabled="busy" @select="choosePaintingStyle" /><p v-if="!preview.sewing_options?.length && (!preview.painting_options?.length || preview.painting_style_row)">新报价识别 {{ preview.row_count }} 行。原文件关联的批注和截图引用随旧明细一并清除。</p><p v-for="warning in preview.warnings" :key="warning">{{ warning }}</p><InternalQuoteImportAssignment v-if="preview.assignment_rows?.length" v-model="assignments" :rows="preview.assignment_rows" :components="preview.assignment_components ?? []" :disabled="busy" /></div>
       <p v-if="error" class="replace-source-error" role="alert">{{ error }}</p>
       <footer><button :disabled="busy" @click="emit('close')">取消</button><button class="primary" :disabled="busy || !preview || !complete" @click="replace">{{ busy ? '正在处理…' : '确认更换报价单' }}</button></footer>
     </DialogContent>

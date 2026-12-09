@@ -198,17 +198,17 @@ describe('Caixing P4 customer adapter', () => {
     expect(summary.rows[4]?.[1]).toBe(savedHeader.item_name)
     expect(summary.rows[4]?.[6]).toBe(excelDateSerial(new Date(2026, 11, 1)))
     expect(tool.rows[13]?.slice(0, 13)).toEqual([1, 'IN', 'T01', '', 2500, '外壳', itemNo, 4, 2, 4.5, peCode, 'PE', '白'])
-    expect(tool.rows[13]?.slice(14, 16)).toEqual(['4A-6A', 33])
+    expect(tool.rows[13]?.slice(14, 16)).toEqual([4, 18])
     expect(tool.rows[14]?.slice(5, 12)).toEqual(['瓶身', itemNo, 3, 3, 8, 1, 'ABS'])
     expect(tool.rows[14]?.[4]).toBe(1234.5678)
     expect(tool.rows[14]?.[0]).toBe(2)
     expect(tool.rows[14]?.[1]).toBe('BL')
     expect(tool.rows[14]?.slice(14, 16)).toEqual(['BL', 36])
-    expect(tool.rows[14]?.[16]).toBeCloseTo(0.3)
-    expect(tool.rows[15]?.[16]).toBeCloseTo(0.94)
+    expect(tool.rows[14]?.[16]).toBeCloseTo(0.3 / .98)
+    expect(tool.rows[15]?.[16]).toBeCloseTo(0.94 / .98)
     expect(tool.cellFormulas?.N16).toContain('*2')
-    expect(summary.rows[19]?.[4]).toBeCloseTo(1.24)
-    expect(summary.rows.some(row => row[6] === '4A-6A' && Number(row[7]) > 0)).toBe(true)
+    expect(summary.rows.find(row => row[0] === 'Blow Molding')?.[4]).toBeCloseTo(1.24 / .98)
+    expect(summary.rows.some(row => row[6] === 4 && Number(row[7]) > 0)).toBe(true)
     injection.material = 'PVC'
     ;(molding.calculation.line_breakdown as Record<string, unknown>[])[0]!.material = 'PVC'
     expect(() => convertCaixingP4InternalQuote(source, 'released.xlsx')).toThrow('选择')
@@ -227,7 +227,7 @@ describe('Caixing P4 customer adapter', () => {
       height: productType === 'plastic' ? 9.5 : 9.25,
       cube: productType === 'plastic' ? .786 : .471,
       pcsPerCarton: 4,
-      cartonPrice: productType === 'plastic' ? 3.913 : 2.426,
+      cartonPrice: (productType === 'plastic' ? 3.913 : 2.426) / .98,
     })
     expect(result.sheets[0].quoteData.injectionRows[0]).toMatchObject({
       processType: productType === 'plastic' ? 'IN' : 'RC',
@@ -307,7 +307,7 @@ describe('Caixing P4 customer adapter', () => {
     ]
     source.sections.electronic.calculation.totals = { total_hkd: 5.1339 }
 
-    source.sections.painting.payload = { quote_mode: 'quick', quick_quote: { spray_labor_hkd: 1.4082, paint_hkd: .2959 } }
+    source.sections.painting.payload = { quote_mode: 'quick', rows: [{ operations: { spray: { quantity: 1, unit_price_hkd: .1 } } }], quick_quote: { spray_labor_hkd: 1.4082, paint_hkd: .2959 } }
     source.sections.painting.calculation.line_breakdown = [
       { kind: 'painting_quick_paint', item: '油漆', amount_hkd: .2959 },
       { kind: 'painting_quick_labor', item: '喷油工', amount_hkd: 1.4082 },
@@ -323,12 +323,13 @@ describe('Caixing P4 customer adapter', () => {
     const result = convertCaixingP4InternalQuote(source, 'classification.xlsx')
     const summaryData = result.sheets[0].quoteData.summary
     expect(summaryData.process.moldingCasting).toBeCloseTo(.229, 6)
-    expect(summaryData.process.spraying).toBeCloseTo(1.4286, 6)
-    expect(summaryData.process.tampo).toBeCloseTo(1.7041, 6)
-    expect(summaryData.material.specialMaterial).toBeCloseTo(.7226, 6)
-    expect(summaryData.material.electronicMaterial).toBeCloseTo(4.514, 6)
-    expect(summaryData.material.purchasePart).toBeCloseTo(1.2648, 6)
-    expect(summaryData.material.packagingMaterial).toBeCloseTo(2.7568, 6)
+    expect(summaryData.process.blowMolding).toBeCloseTo(1.4286, 6)
+    expect(summaryData.process.spraying).toBeCloseTo(1.7041 / .98, 4)
+    expect(summaryData.process.tampo).toBe(0)
+    expect(summaryData.material.specialMaterial).toBeCloseTo(.7084 * 1.02 / .98, 4)
+    expect(summaryData.material.electronicMaterial).toBeCloseTo(4.4255 * 1.02 / .98, 4)
+    expect(summaryData.material.purchasePart).toBeCloseTo(1.24 * 1.02 / .98, 4)
+    expect(summaryData.material.packagingMaterial).toBeCloseTo((.2353 + .1412 + .1 + .048 + 1.2 + 3.913 / 4) * 1.02 / .98, 4)
 
     const template = readFileSync('public/templates/caixing-plastic-customer-quote-template.bin')
     const output = createCaixingCustomerQuoteWorkbook(result, template)
@@ -341,11 +342,12 @@ describe('Caixing P4 customer adapter', () => {
     const templatePacking = templateWorkbook.sheets.find((sheet) => sheet.name === 'Packing')
 
     expect(summary?.rows[18]?.[4]).toBeCloseTo(.229, 6)
-    expect(summary?.rows[19]?.[4]).toBeCloseTo(1.4286, 6)
+    expect(summary?.rows[19]?.[4]).toBeCloseTo(1.7041 / .98, 4)
     expect(summary?.rows[19]?.[2]).toBe(1)
-    expect(summary?.rows[19]?.[3]).toBeCloseTo(1.4286, 6)
+    expect(summary?.rows[19]?.[3]).toBeCloseTo(1.7041 / .98, 4)
     expect(summary?.cellFormulas?.E20).toBe('C20*D20')
-    expect(summary?.rows[20]?.[4]).toBeCloseTo(1.7041, 6)
+    expect(summary?.rows[21]?.[4]).toBeCloseTo(1.4286, 6)
+    expect(summary?.cellFormulas?.E22).toContain('"BL"')
     expect(elect?.rows[7]?.[1]).toBe('IC')
     expect(elect?.rows[20]?.[1]).toBe('电子套装含喇叭')
     expect(purchase?.rows[8]?.[1]).toBe('3A碳性电池')
@@ -357,6 +359,85 @@ describe('Caixing P4 customer adapter', () => {
     expect(packing?.rows[39]?.[2]).toBe('胶纸')
     expect(packing?.rows[42]?.[2]).toBe('锡线')
   }, 30_000)
+
+  it.each(['plastic', 'plush'] as const)('links split operations, groups, rates and expanded %s totals', profile => {
+    const source = artifact(profile)
+    const { molding, engineering, painting, assembly, sewing } = source.sections
+    const line = { line_id: '1', engineering_mold_id: 'm', item: '笔身上下盖', mold_no: 'A1', material: 'ABS',
+      grade: '750SW', color: '', cavity: '4', sets: 1, net_weight_g: 16, target_output: 3800, machine_code: '7A-9A' }
+    molding.payload = { injection_lines: [line], blow_lines: [] }
+    molding.calculation.line_breakdown = [{ ...line, kind: 'injection', material_price_hkd_lb: 7.2, machine_shift_price_hkd: 1050 }]
+    engineering.payload.molds = [{ mold_id: 'm', cost_rmb: 840, caixing_customer_mold_cost_hkd: 0 }]
+    source.referenceSnapshot = { fx: { rmb_hkd: .84 }, machine_prices: [{ range: '4A-6A', shift_price_hkd: 940 }] }
+    const op = (quantity: number, unit_price_hkd: number) => ({ quantity, unit_price_hkd })
+    painting.payload = { rows: [
+      { operations: { spray: op(7, .1), clamp: op(2, .12), edge: op(1, .13) } },
+      { operations: { clamp: op(2, .15), pad_print: op(3, .05), uv: op(1, .2) } },
+    ] }
+    painting.calculation.totals = { total_hkd: 1.72 }
+    const extra = profile === 'plush' ? 5 : 0
+    assembly.calculation.group_summaries = [
+      { category: 'assembly', group: '笔半成品', amount_hkd_pcs: .57 },
+      { category: 'assembly', group: '笔记本半成品', amount_hkd_pcs: 1.14 },
+      { category: 'packaging', group: '包装', amount_hkd_pcs: 2.755 },
+      ...Array.from({ length: extra }, (_, n) => ({ category: 'packaging', group: '附件' + n, amount_hkd_pcs: .1 })),
+    ]
+    assembly.calculation.totals = { total_hkd: 4.465 + extra * .1, assembly_hkd: 1.71, packaging_hkd: 2.755 + extra * .1 }
+    sewing.calculation.line_breakdown = Array.from({ length: 38 }, (_, index) => ({
+      kind: 'sewing_material', category: 'clothes', cost_kind: 'material', item: '胶纸朴' + index, amount_hkd: 1,
+    }))
+    sewing.calculation.totals = { clothes_hkd: 38 }
+    const pricing = caixingPricing()
+    const divisor = profile === 'plush' ? .98 : .95
+    pricing.rates.machine_utilization_factor = divisor
+    pricing.rates.plastic_markup_rate = .18
+    const result = convertCaixingP4InternalQuote(source, 'split.xlsx', pricing)
+    const bytes = createCaixingCustomerQuoteWorkbook(result, readFileSync('public/templates/caixing-' + profile + '-customer-quote-template.bin'))
+    const { sheets } = parseXlsxWorkbook(asArrayBuffer(bytes), { includeFormulas: true })
+    const summary = sheets.find(sheet => sheet.name === 'Summary')!
+    const tool = sheets.find(sheet => sheet.name === 'Tool Plan')!
+    const fabric = sheets.find(sheet => sheet.name === 'Fabric')!
+    expect(summary.rows[10]?.[5]).toBe(profile === 'plush' ? .16 : .18)
+    expect(summary.rows.slice(19, 24).map(row => row[2])).toEqual([7, 4, 1, 3, 1])
+    expect(summary.rows[20]?.[3]).toBeCloseTo(.135 / divisor, 7)
+    expect(summary.rows[23]?.[4]).toBeCloseTo(.2 / divisor, 7)
+    expect(summary.rows[24]?.[2]).toBeCloseTo(.57 / divisor / 24, 8)
+    expect(summary.rows[25]?.[3]).toBe(24)
+    expect(summary.rows[26]?.[4]).toBeCloseTo(2.755 / divisor, 7)
+    expect(summary.cellFormulas?.F25).toBe('$F$11')
+    const factory = 30 + extra
+    for (const freight of [factory + 3, factory + 5]) {
+      expect(summary.cellFormulas?.['H' + freight]).toContain('G' + freight + '/G$' + factory)
+      expect(summary.cellFormulas?.['G' + freight]).toContain('F' + freight + '*B6/B7')
+    }
+    expect(strFromU8(unzipSync(bytes)['xl/workbook.xml']!)).not.toContain('>#REF!<')
+    expect(summary.cellFormulas?.E16).toBe('Fabric!I46')
+    expect(fabric.cellFormulas?.I46).toBe('SUM(I8:I45)')
+    expect(summary.rows[factory - 3]?.[4]).toBeCloseTo((1.72 + 4.465 + extra * .1 + 1050 / 3800) / divisor, 3)
+    expect(tool.rows[13]?.[4]).toBe(1000)
+    expect(tool.rows[13]?.slice(7, 11)).toEqual([4, 1, 16, 1])
+    expect(tool.rows[13]?.[14]).toBe(7)
+    expect(tool.rows[13]?.[15]).toBeCloseTo(86400 / 3800, 7)
+    expect(tool.rows[13]?.[16]).toBeCloseTo(1050 / 3800 / divisor, 6)
+    expect(tool.cellFormulas?.Q14).toContain(profile === 'plastic' ? 'Summary!$G$41:$H$50' : 'Summary!$G$46:$H$55')
+    expect(summary.rows.find(row => row[6] === 4)?.[7]).toBeCloseTo(940 / 24 / divisor, 5)
+    painting.calculation.totals = { total_hkd: 1.71 }
+    expect(() => convertCaixingP4InternalQuote(source, 'inconsistent.xlsx', pricing)).toThrow('内部核算金额不一致')
+  }, 30_000)
+
+  it('keeps historical adopted assembly amounts separately from grouped packaging amounts', () => {
+    const source = artifact()
+    source.sections.assembly.calculation.line_breakdown = [
+      { kind: 'assembly_manual_total', group: '笔', category: 'assembly', amount_hkd_pcs: .57 },
+      { kind: 'assembly_process', group: '包装', category: 'packaging', amount_hkd_pcs: .4 },
+      { kind: 'assembly_process', group: '包装', category: 'packaging', amount_hkd_pcs: .3 },
+    ]
+    source.sections.assembly.calculation.totals = { assembly_hkd: .57, packaging_hkd: .7, total_hkd: 1.27 }
+    const quote = convertCaixingP4InternalQuote(source, 'manual-group.xlsx').sheets[0]!.quoteData
+    expect(quote.summary.process.assemblyLabor).toBeCloseTo(.57 / .98, 4)
+    expect(quote.summary.process.packoutLabor).toBeCloseTo(.7 / .98, 4)
+    expect(quote.costRows.filter(row => row.customerGroup === 'packout')).toHaveLength(1)
+  })
 
   it('rejects mismatched customer mold prices before consumption', () => {
     const source = artifact()
@@ -382,18 +463,18 @@ describe('Caixing P4 customer adapter', () => {
     const pricing = caixingPricing()
     const result = convertCaixingP4InternalQuote(source, 'plush.xlsx', pricing)
     const summaryData = result.sheets[0].quoteData.summary
-    expect(summaryData.material.specialMaterial).toBeCloseTo(1.02, 6)
-    expect(summaryData.material.electronicMaterial).toBeCloseTo(2.04, 6)
-    expect(summaryData.material.fabric).toBeCloseTo(3.04, 6)
+    expect(summaryData.material.specialMaterial).toBeCloseTo(1.02 / .98, 4)
+    expect(summaryData.material.electronicMaterial).toBeCloseTo(2.04 / .98, 4)
+    expect(summaryData.material.fabric).toBeCloseTo(3.04 / .98, 4)
     const output = createCaixingCustomerQuoteWorkbook(result, readFileSync('public/templates/caixing-plush-customer-quote-template.bin'))
     const workbook = parseXlsxWorkbook(asArrayBuffer(output))
     const summary = workbook.sheets.find((sheet) => sheet.name === 'Summary')!
     const fabric = workbook.sheets.find((sheet) => sheet.name === 'Fabric')!
     expect(summary.rows[11]?.[5]).toBe(0)
     expect(summary.rows[12]?.[5]).toBe(0)
-    expect(summary.rows[15]?.[5]).toBe(.17)
-    expect(summary.rows[11]?.[6]).toBeCloseTo(1.02, 6)
-    expect(summary.rows[12]?.[6]).toBeCloseTo(2.04, 6)
+    expect(summary.rows[15]?.[5]).toBe(.16)
+    expect(summary.rows[11]?.[6]).toBeCloseTo(1.02 / .98, 4)
+    expect(summary.rows[12]?.[6]).toBeCloseTo(2.04 / .98, 4)
     expect(fabric.rows[7]?.[7]).toBe(.02)
     expect(fabric.rows[8]?.[7]).toBe(0)
     expect(summary.rows[32]?.[6]).toBe(summaryData.exFactoryHkd)
@@ -441,6 +522,63 @@ describe('Caixing P4 customer adapter', () => {
     pricing.rates.material_price_uplift_rate = .02
     pricing.rates.machine_utilization_factor = .95
     expect(() => convertCaixingP4InternalQuote(artifact(), 'missing-raw.xlsx', pricing)).toThrow('缺少内部啤机日价')
+  })
+
+  it.each(['plush', 'plastic'] as const)('exports whole slush cost once and keeps the selected Fabric breakdown in %s', (profile) => {
+    const source = artifact(profile)
+    const { engineering, molding, sewing, slush, sales } = source.sections
+    engineering.payload.molds = [{ mold_no: 'RC-01', item: '公仔头', caixing_mold_price_mode: 'manual', caixing_customer_mold_cost_hkd: 800 }]
+    molding.payload.caixing_tool_plan_rows = []
+    source.factoryAndWorkshop = 'huaxing'
+    slush.calculation.line_breakdown = [
+      { kind: 'slush', item: '公仔头', material: 'PVC', weight_g: 8, quantity: 2, unit_price_hkd: 4.5, amount_hkd: 9 },
+    ]
+    const common = { kind: 'sewing_material', category: 'clothes', group: '帽子', caixing_plan: '方案 A', caixing_group_en: 'Hat' }
+    sewing.calculation.line_breakdown = [
+      { ...common, item: '布', caixing_description: 'Cloth', caixing_unit: 'Yd', usage: 2.35, unit_price_hkd: 10, markup: 1.02, amount_hkd: 23.97 },
+      { ...common, item: '扣', caixing_description: 'Buttons', caixing_unit: 'Pc', usage: 6, unit_price_hkd: 0, markup: 1.02, amount_hkd: 0 },
+      { ...common, item: '人工', cost_kind: 'labor', usage: 1, unit_price_hkd: 9, markup: 1, amount_hkd: 9 },
+    ]
+    sewing.calculation.totals = { clothes_hkd: 32.97 }
+    engineering.calculation.line_breakdown = Array.from({ length: 26 }, (_, i) => ({
+      kind: 'material', category: 'auxiliary', item: '配件' + i, quantity: 2, unit: 'Set', amount_hkd: .09,
+    }))
+    sales.calculation.line_breakdown = [
+      { kind: 'packaging_material', category: 'other_purchase', item: '包装胶针', quantity: 5, amount_hkd: .45 },
+      { kind: 'packaging_material', item: '窗口盒', specification: '15*22*3“', amount_hkd: .9 },
+      { kind: 'carton', item: '主纸箱', qty_per_carton: 4, carton_price_hkd: 9, flat_card_price_hkd: 1.8 },
+    ]
+    const pricing = caixingPricing()
+    pricing.rates.machine_utilization_factor = .9
+    const result = convertCaixingP4InternalQuote(source, '58430.xlsx', pricing)
+    const { summary } = result.sheets[0].quoteData
+    expect(summary.process.moldingCasting).toBe(10)
+    expect(summary.material.plasticParts).toBe(0)
+    expect(summary.material.specialMaterial).toBe(0)
+    expect(summary.material.fabric).toBeCloseTo(32.97 / .9, 4)
+    const template = readFileSync(`public/templates/caixing-${profile}-customer-quote-template.bin`)
+    const book = parseXlsxWorkbook(asArrayBuffer(createCaixingCustomerQuoteWorkbook(result, template)), { includeFormulas: true })
+    const sheet = (name: string) => book.sheets.find(item => item.name.toLowerCase() === name.toLowerCase())!
+    const tool = sheet('Tool Plan')
+    expect(tool.rows[13]?.[1]).toBe('RC')
+    expect(tool.rows[13]?.[4]).toBe(800)
+    expect(tool.rows[13]?.[10]).toBe(14)
+    expect(tool.rows[13]?.[13]).toBe('')
+    expect(tool.rows[13]?.[16]).toBe(10)
+    expect(tool.cellFormulas?.N14).toBeUndefined()
+    expect(tool.cellFormulas?.Q14).toBeUndefined()
+    const fabric = sheet('Fabric')
+    expect(fabric.rows[7]?.[1]).toBe('Hat')
+    expect(fabric.rows[8]?.slice(1, 6)).toEqual(['Cloth', '', '', 2.35, 'Yd'])
+    expect(fabric.rows[8]?.[6]).toBeCloseTo(10 / .9, 6)
+    expect(fabric.rows[8]?.[7]).toBeCloseTo(.02)
+    expect(fabric.rows[9]?.[6]).toBe(0)
+    expect(fabric.rows[10]?.slice(6, 9)).toEqual([10, 0, 10])
+    expect(sheet('Purchase').rows[32]?.slice(4, 7)).toEqual([2, 'Set', .05])
+    expect(sheet('Summary').cellFormulas?.E14).toContain('!I34')
+    expect(sheet('Packing').rows[13]?.slice(6, 10)).toEqual([15, 22, 3, 1])
+    expect(sheet('Packing').rows.find(row => row?.[2] === '包装胶针')?.[9]).toBe(5)
+    expect(sheet('Packing').rows.find(row => String(row?.[2]).startsWith('平卡'))?.[9]).toBe(.25)
   })
 
   it('does not guess a fabric scrap allowance from an unsplit sewing total', () => {

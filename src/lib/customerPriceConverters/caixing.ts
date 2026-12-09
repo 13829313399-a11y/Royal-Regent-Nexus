@@ -1,4 +1,4 @@
-import { caixingPlanRows, type CaixingTemplate } from '../caixingToolPlan'
+import { caixingMachineSize, caixingPlanRows, type CaixingTemplate } from '../caixingToolPlan'
 import { pricingRate, assertPricingCustomer, type CustomerPricingSettings } from './pricingSettings'
 import {
   XLSX_STYLE,
@@ -49,6 +49,7 @@ interface CaixingInjectionRow {
   templateMaterialName?: string
   piecesPerProduct?: number
   quotedBlowCost?: boolean
+  quotedSlushCost?: boolean
   setsPerShot: number
   partsPerShot: number
   targetYield: number
@@ -69,7 +70,7 @@ interface CaixingInjectionRow {
   color?: string
 }
 
-export type CaixingCustomerCostGroup = 'special' | 'electronic' | 'purchase' | 'packing' | 'carton' | 'fabric' | 'spraying' | 'tampo' | 'assembly' | 'packout' | 'rooting' | 'sewing' | 'special_offer'
+export type CaixingCustomerCostGroup = 'special' | 'electronic' | 'purchase' | 'packing' | 'carton' | 'fabric' | 'spraying' | 'tampo' | 'uv' | 'assembly' | 'packout' | 'rooting' | 'sewing' | 'special_offer'
 
 interface CaixingCostRow {
   taxTag: string
@@ -79,6 +80,14 @@ interface CaixingCostRow {
   customerCostHkd: number
   customerGroup?: CaixingCustomerCostGroup
   costKind?: 'material' | 'labor'
+  operation?: string
+  quantity?: number
+  unit?: string
+  scrap?: number
+  moq?: string
+  leadTime?: string
+  heading?: boolean
+  dimensions?: number[]
 }
 
 interface CaixingMoldingProcessRow {
@@ -100,8 +109,10 @@ interface CaixingSummary {
   }
   process: {
     moldingCasting: number
+    blowMolding: number
     spraying: number
     tampo: number
+    uv: number
     assemblyLabor: number
     packoutLabor: number
     rootingHair: number
@@ -116,6 +127,7 @@ interface CaixingSummary {
 }
 
 interface CaixingQuoteData {
+  machineRates?: Map<string, number>
   pricing?: CustomerPricingSettings
   image?: YinhuiProductImage
   metadata: CaixingQuoteMetadata
@@ -184,6 +196,14 @@ function caixingOptionalRate(pricing: CustomerPricingSettings | undefined, key: 
   return pricing?.rates[key] === undefined ? legacy : pricingRate(pricing, key, legacy)
 }
 
+function caixingFactor(pricing?: CustomerPricingSettings) {
+  return p4Positive(caixingOptionalRate(pricing, 'machine_utilization_factor', 0.98), '报客换算系数必须大于 0')
+}
+
+function caixingHours(pricing?: CustomerPricingSettings) {
+  return p4Positive(caixingOptionalRate(pricing, 'machine_hours_per_day', 24), '每日计价小时必须大于 0')
+}
+
 function caixingScrapRate(pricing: CustomerPricingSettings | undefined, productType: CaixingProductType, group: CaixingCustomerCostGroup, costKind?: CaixingCostRow['costKind']) {
   if (group === 'fabric') return costKind === 'labor'
     ? caixingOptionalRate(pricing, 'fabric_labor_scrap_rate', 0)
@@ -197,7 +217,7 @@ function caixingScrapRate(pricing: CustomerPricingSettings | undefined, productT
 }
 
 function caixingMarkupRate(pricing: CustomerPricingSettings | undefined, productType: CaixingProductType, group: 'special' | 'electronic' | 'standard', override?: number) {
-  const standard = override ?? (productType === 'plush' ? pricingRate(pricing, 'plush_markup_rate', 0.17) : pricingRate(pricing, 'plastic_markup_rate', 0.16))
+  const standard = override ?? (productType === 'plush' ? pricingRate(pricing, 'plush_markup_rate', 0.16) : pricingRate(pricing, 'plastic_markup_rate', 0.16))
   if (productType !== 'plush') return standard
   if (group === 'special') return caixingOptionalRate(pricing, 'plush_special_markup_rate', 0)
   if (group === 'electronic') return caixingOptionalRate(pricing, 'plush_electronic_markup_rate', 0)
@@ -526,6 +546,7 @@ function parseCostRows(rows: XlsxCellValue[][], startRow: number) {
 }
 
 function effectiveCustomerGroup(row: CaixingCostRow): CaixingCustomerCostGroup | null {
+  if (row.customerGroup) return row.customerGroup
   const haystack = `${row.category} ${row.description}`
 
   if (/\bIC\b/i.test(haystack)) {
@@ -538,10 +559,7 @@ function effectiveCustomerGroup(row: CaixingCostRow): CaixingCustomerCostGroup |
     return 'packing'
   }
   if (/油漆|喷油/i.test(haystack)) {
-    return 'tampo'
-  }
-  if (row.customerGroup) {
-    return row.customerGroup
+    return 'spraying'
   }
   if (/外箱|纸箱|carton/i.test(haystack)) {
     return 'carton'
@@ -652,7 +670,7 @@ function buildSummary(
     (row) => row.costHkd,
   )
   const pricedGroup = (group: CaixingCustomerCostGroup) => sumBy(filterCustomerGroup(costRows, group), (row) =>
-    costRowAmount(row) * (1 + caixingScrapRate(pricing, productType, group, row.costKind)))
+    costRowAmount(row) * (1 + (row.scrap ?? caixingScrapRate(pricing, productType, group, row.costKind))))
   const electronicMaterial = roundMoney(pricedGroup('electronic'))
   const packingMultiplier = 1 + caixingScrapRate(pricing, productType, 'packing')
   const packagingMaterial = roundMoney(
@@ -670,10 +688,9 @@ function buildSummary(
       )
     : 0))
   const moldingCasting = roundMoney(injectionMolding + legacyNonBlowMolding)
-  const spraying = roundMoney(blowMolding + sumCustomerGroup(costRows, 'spraying'))
-  const tampo = sprayingDetailTotal === null || sprayingDetailTotal === undefined
-    ? sumCustomerGroup(costRows, 'tampo')
-    : roundMoney(sprayingDetailTotal)
+  const spraying = roundMoney(sprayingDetailTotal ?? sumCustomerGroup(costRows, 'spraying'))
+  const tampo = sumCustomerGroup(costRows, 'tampo')
+  const uv = sumCustomerGroup(costRows, 'uv')
   const assemblyLabor = sumCustomerGroup(costRows, 'assembly')
   const packoutLabor = sumCustomerGroup(costRows, 'packout')
   const rootingHair = sumCustomerGroup(costRows, 'rooting')
@@ -681,7 +698,7 @@ function buildSummary(
   const specialOffer = sumCustomerGroup(costRows, 'special_offer')
   const markupRate = caixingMarkupRate(pricing, productType, 'standard', markupRateOverride)
   const materialTotal = roundMoney(injectionMaterial + specialMaterial + electronicMaterial + purchasePart + packagingMaterial + fabric)
-  const processTotal = roundMoney(moldingCasting + spraying + tampo + assemblyLabor + packoutLabor + rootingHair + sewingHandfinish + specialOffer)
+  const processTotal = roundMoney(moldingCasting + blowMolding + spraying + tampo + uv + assemblyLabor + packoutLabor + rootingHair + sewingHandfinish + specialOffer)
   const exFactoryHkd = round(
     (injectionMaterial + purchasePart + packagingMaterial + fabric + processTotal) * (1 + markupRate)
       + specialMaterial * (1 + caixingMarkupRate(pricing, productType, 'special', markupRateOverride))
@@ -702,8 +719,10 @@ function buildSummary(
     },
     process: {
       moldingCasting,
+      blowMolding: roundMoney(blowMolding),
       spraying: roundMoney(spraying),
       tampo,
+      uv,
       assemblyLabor: roundMoney(assemblyLabor),
       packoutLabor: roundMoney(packoutLabor),
       rootingHair: roundMoney(rootingHair),
@@ -776,10 +795,11 @@ function buildDetailRows(sheetId: string, data: CaixingQuoteData) {
   })
 
   data.costRows.forEach((row, index) => {
+    if (row.heading) return
     const group = effectiveCustomerGroup(row)
     const markupGroup = group === 'special' || group === 'electronic' ? group : 'standard'
     const customer = costRowAmount(row)
-      * (1 + (group ? caixingScrapRate(data.pricing, data.metadata.productType, group, row.costKind) : 0))
+      * (1 + (row.scrap ?? (group ? caixingScrapRate(data.pricing, data.metadata.productType, group, row.costKind) : 0)))
       * (1 + caixingMarkupRate(data.pricing, data.metadata.productType, markupGroup, data.metadata.markupRateOverride))
     rows.push(detailRow(
       sheetId,
@@ -860,8 +880,20 @@ function parseCaixingSheet(
 
   const metadata = parseMetadata(rows, sheetName, sourceFileName, productType)
   const { injectionRows, total } = parseInjectionRows(rows, headerRow)
+  const factor = caixingFactor(pricing)
+  for (const item of injectionRows) {
+    item.moldingCostHkd /= factor
+    item.materialCostHkd /= factor
+  }
+  if (total) {
+    total.moldingCostHkd /= factor
+    total.materialCostHkd /= factor
+  }
   const costRows = parseCostRows(rows, (total?.rowIndex ?? headerRow) + 1)
-  const summary = buildSummary(productType, injectionRows, total, costRows, metadata.carton, sprayingDetailTotal, pricing)
+    .map(row => ({ ...row, customerCostHkd: row.customerCostHkd / factor }))
+  metadata.carton.cartonPrice /= factor
+  const summary = buildSummary(productType, injectionRows, total, costRows, metadata.carton,
+    sprayingDetailTotal == null ? sprayingDetailTotal : sprayingDetailTotal / factor, pricing)
 
   return {
     pricing,
@@ -1112,10 +1144,13 @@ function getPackingTemplateCandidates(row: CaixingCostRow): CaixingPackingTempla
   const description = row.description
   const haystack = `${category} ${description}`
 
+  if (/^平卡|^纸板|^包装纸板/.test(description)) return ['carton_insert', 'reinforce_plate', 'packing_material', 'blank']
+  if (/^内卡|^内咭/.test(description)) return ['box_insert', 'insert', 'card_insert', 'packing_material', 'blank']
+  if (/^雪梨纸/.test(description)) return ['tissue_paper', 'packing_material', 'blank']
   if (/说明书|instruction\s*sheet/i.test(description)) return ['instruction_sheet', 'packing_material', 'blank']
   if (/利宝|label/i.test(description)) return ['label_product', 'label_warning', 'packing_material', 'blank']
-  if (/开窗|window/i.test(description)) return ['box_window', 'box_open', 'packing_material', 'blank']
-  if (/闭口|closed/i.test(description)) return ['box_closed', 'box_open', 'packing_material', 'blank']
+  if (/开窗|窗口盒|window/i.test(description)) return ['box_window', 'box_open', 'packing_material', 'blank']
+  if (/闭口|密封盒|closed/i.test(description)) return ['box_closed', 'box_open', 'packing_material', 'blank']
   if (/彩盒|box/i.test(description)) return ['box_open', 'box_closed', 'box_window', 'packing_material', 'blank']
   if (/胶针|plastic\s*nail/i.test(haystack)) return ['plastic_nail', 'dennison', 'packing_material', 'blank']
   if (/胶纸|tape/i.test(haystack)) return ['pp_tape', 'packing_material', 'blank']
@@ -1131,8 +1166,8 @@ function getPackingTemplateCandidates(row: CaixingCostRow): CaixingPackingTempla
   if (/内咭|内卡|插咭|插卡|card\s*insert/i.test(haystack)) return ['card_insert', 'insert', 'packing_material', 'blank']
   if (/内箱/i.test(haystack)) return ['carton_inner', 'carton_insert', 'packing_material', 'blank']
   if (/纸板|carton\s*insert/i.test(haystack)) return ['carton_insert', 'reinforce_plate', 'packing_material', 'blank']
-  if (/开窗|window/i.test(haystack)) return ['box_window', 'box_open', 'packing_material', 'blank']
-  if (/闭口|closed/i.test(haystack)) return ['box_closed', 'box_open', 'packing_material', 'blank']
+  if (/开窗|窗口盒|window/i.test(haystack)) return ['box_window', 'box_open', 'packing_material', 'blank']
+  if (/闭口|密封盒|closed/i.test(haystack)) return ['box_closed', 'box_open', 'packing_material', 'blank']
   if (/彩盒|box/i.test(haystack)) return ['box_open', 'box_closed', 'box_window', 'packing_material', 'blank']
   if (/吸塑咭|吸塑卡|blister\s*card/i.test(haystack)) return ['blister_card', 'blister_tray', 'blister_insert', 'packing_material', 'blank']
   if (/吸塑.*外|blister\s*outer/i.test(haystack)) return ['blister_outer', 'blister_tray', 'packing_material', 'blank']
@@ -1434,7 +1469,7 @@ function stripTemplatePictureAnchors(drawingXml: string, relationIds: Set<string
   }, drawingXml)
 }
 
-function replaceTemplateSheetProductPictures(zip: Record<string, Uint8Array>, sheetName: string, image?: YinhuiProductImage) {
+function replaceTemplateSheetProductPictures(zip: Record<string, Uint8Array>, sheetName: string, image?: YinhuiProductImage, discard: string[] = []) {
   const sheetPath = getTemplateSheetPath(zip, sheetName)
   const sheetXml = sheetPath && zip[sheetPath] ? strFromU8(zip[sheetPath]) : ''
   if (!sheetXml) {
@@ -1472,17 +1507,24 @@ function replaceTemplateSheetProductPictures(zip: Record<string, Uint8Array>, sh
       const drawingRelsPath = getTemplatePartRelsPath(drawingPath)
       let drawingRelsXml = zip[drawingRelsPath] ? strFromU8(zip[drawingRelsPath]) : ''
       const productRelationIds = new Set<string>()
+      const removed = new Set<string>()
       drawingRelsXml = drawingRelsXml.replace(/<Relationship\b([^>]*)\/>/g, (relationXml, attrs: string) => {
         const target = readTemplateAttr(attrs, 'Target')
+        if (discard.some(file => target.endsWith('/' + file))) {
+          removed.add(readTemplateAttr(attrs, 'Id'))
+          delete zip[resolveTemplatePartPath(drawingPath, target)]
+          return ''
+        }
         if (!/\/image[123]\.png$/i.test(target)) return relationXml
         const id = readTemplateAttr(attrs, 'Id')
         productRelationIds.add(id)
         if (!image) return ''
         return relationXml.replace(/Target="[^"]*"/, `Target="../media/caixing-product.${image.extension}"`)
       })
-      if (!productRelationIds.size) continue
+      if (!productRelationIds.size && !removed.size) continue
       zip[drawingRelsPath] = strToU8(drawingRelsXml)
-      if (!image) zip[drawingPath] = strToU8(stripTemplatePictureAnchors(drawingXml, productRelationIds))
+      if (!image) productRelationIds.forEach(id => removed.add(id))
+      if (removed.size) zip[drawingPath] = strToU8(stripTemplatePictureAnchors(drawingXml, removed))
     }
   }
 }
@@ -1531,7 +1573,7 @@ function extendPlasticToolPlanTemplate(zip: Record<string, Uint8Array>, extraRow
   }
 }
 
-function appendTemplateGeneralNumberStyles(stylesXml: string, sourceStyleIndexes: number[]) {
+function appendTemplateNumberStyles(stylesXml: string, sourceStyleIndexes: number[], formatId = 0) {
   const cellXfsMatch = stylesXml.match(/<cellXfs\b([^>]*)>([\s\S]*?)<\/cellXfs>/)
   if (!cellXfsMatch) {
     throw new Error('彩星报客价模板缺少 cellXfs 样式定义')
@@ -1543,9 +1585,8 @@ function appendTemplateGeneralNumberStyles(stylesXml: string, sourceStyleIndexes
     if (!source) {
       throw new Error(`彩星报客价模板缺少样式索引：${sourceIndex}`)
     }
-    return source
-      .replace(/\bnumFmtId="\d+"/, 'numFmtId="0"')
-      .replace(/\sapplyNumberFormat="1"/, '')
+    const formatted = source.replace(/\bnumFmtId="\d+"/, 'numFmtId="' + formatId + '"').replace(/\sapplyNumberFormat="[01]"/, '')
+    return formatId ? formatted.replace('<xf ', '<xf applyNumberFormat="1" ') : formatted
   })
   const indexes = clonedStyles.map((_, index) => styles.length + index)
   const attrs = cellXfsMatch[1].match(/\bcount="\d+"/)
@@ -1582,6 +1623,12 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
   const machinePrices = new Map<string, number>()
   const usedMachines = new Set(data.injectionRows.map((row) => row.processType && row.processType !== 'IN' ? row.processType : String(row.machineTons)))
   if (p4) {
+    const quoted = [...usedMachines].filter(size => Number(size) > 0)
+    if (quoted.length > 10) throw new Error('彩星本单啤机规格超过模板可容纳的 10 种')
+    if (data.machineRates?.size) {
+      const sizes = [...new Set([...quoted, ...data.machineRates.keys(), ...machineRows.slice(0, 10)])]
+      machineRows.splice(0, 10, ...sizes.slice(0, 10).sort((a, b) => Number(a) - Number(b)))
+    }
     usedMachines.forEach((size) => {
       if (machineRows.includes(size)) return
       if (['BL', 'CP', 'DC', 'RC'].includes(size)) throw new Error(`彩星啤机工艺 ${size} 不在模板范围内`)
@@ -1592,6 +1639,7 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
   }
   const scrap = caixingOptionalRate(data.pricing, 'tool_material_scrap_rate', 0.02)
   data.injectionRows.forEach((row) => {
+    if (row.quotedSlushCost) return
     if (p4 && row.materialCode && row.material) {
       const code = row.materialCode
       if (code < 1 || code > 14) throw new Error(`彩星 Tool Plan ${row.lineNo} 的材料编号不在模板范围内`)
@@ -1627,6 +1675,7 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
     }
   })
   if (p4) data.injectionRows.forEach((row) => {
+    if (row.quotedSlushCost) return
     const code = row.materialCode ?? 0
     const materialPrice = materialPrices.get(code)
     if (materialPrice !== undefined && roundMoney((row.piecesPerProduct ?? 1) * row.weightG / 1000 * (1 + scrap) * round(materialPrice, 6)) !== roundMoney(row.materialCostHkd)) {
@@ -1639,6 +1688,13 @@ function patchCaixingToolRates(data: CaixingQuoteData, patch: (sheet: string, re
       throw new Error(`彩星 Tool Plan ${row.lineNo} 的啤工与机型 ${size} 共用小时价重算不一致，请核对啤机日价`)
     }
   })
+  if (p4) {
+    machineRows.forEach((size, index) => {
+      const price = machinePrices.get(size) ?? data.machineRates?.get(size)
+      patch(summarySheet, 'H' + (firstMaterialRow + index), price === undefined ? null : round(price, 6))
+      if (!materialPrices.has(index + 1)) patch(summarySheet, 'F' + (firstMaterialRow + index), null)
+    })
+  }
   materialNames.forEach((name, code) => patch(summarySheet, `D${firstMaterialRow + code - 1}`, name))
   materialPrices.forEach((value, code) => {
     const row = firstMaterialRow + code - 1
@@ -1700,6 +1756,8 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
   const materialFinalTotal = roundMoney(summary.material.total * (1 + summary.markupRate))
   const pct = (value: number) => summary.exFactoryHkd ? round(value / summary.exFactoryHkd, 6) : 0
 
+  const purchaseTotal = Math.max(metadata.productType === 'plush' ? 32 : 26, 8 + purchaseRows.length)
+  const fabricTotal = Math.max(metadata.productType === 'plush' ? 41 : 31, 8 + fabricRows.length)
   patchCaixingToolRates(data, patch, summarySheet)
 
   patch(summarySheet, 'B3', metadata.itemNo)
@@ -1718,9 +1776,9 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
     ['E11', summary.material.plasticParts, `'Tool Plan'!N${toolTotalRow}`],
     ['E12', summary.material.specialMaterial, 'Elect!I19'],
     ['E13', summary.material.electronicMaterial, 'Elect!I89'],
-    ['E14', summary.material.purchasePart, 'purchase!I26'],
+    ['E14', summary.material.purchasePart, 'purchase!I' + purchaseTotal],
     ['E15', summary.material.packagingMaterial, 'Packing!$N$53'],
-    ['E16', summary.material.fabric, 'Fabric!I31'],
+    ['E16', summary.material.fabric, 'Fabric!I' + fabricTotal],
   ].forEach(([cellRef, value, formulaText]) => {
     formula(summarySheet, cellRef as string, value as number, formulaText as string)
   })
@@ -1733,7 +1791,9 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
             : rowNumber === 15 ? summary.material.packagingMaterial
               : summary.material.fabric)
     const group = rowNumber === 12 ? 'special' : rowNumber === 13 ? 'electronic' : 'standard'
-    patch(summarySheet, `F${rowNumber}`, caixingMarkupRate(pricing, 'plastic', group, metadata.markupRateOverride))
+    const markup = caixingMarkupRate(pricing, 'plastic', group, metadata.markupRateOverride)
+    if (rowNumber === 11) patch(summarySheet, 'F' + rowNumber, markup)
+    else formula(summarySheet, 'F' + rowNumber, markup, '$F$11')
     formula(summarySheet, `G${rowNumber}`, finalCost(base), `E${rowNumber}*(1+F${rowNumber})`)
     formula(summarySheet, `H${rowNumber}`, pct(finalCost(base)), `IF(G$29=0,"",G${rowNumber}/G$29)`)
   }
@@ -1747,27 +1807,6 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
     summary.process.moldingCasting,
     `SUMIF('Tool Plan'!B14:B57,"<>BL",'Tool Plan'!Q14:Q57)+SUMIF('Tool Plan'!B60:B${secondToolLastRow},"<>BL",'Tool Plan'!Q60:Q${secondToolLastRow})`,
   )
-  for (let rowNumber = 19; rowNumber <= 26; rowNumber += 1) {
-    const base = toNumber(rowNumber === 19 ? summary.process.moldingCasting
-      : rowNumber === 20 ? summary.process.spraying
-        : rowNumber === 21 ? summary.process.tampo
-          : rowNumber === 22 ? summary.process.assemblyLabor
-            : rowNumber === 23 ? summary.process.packoutLabor
-              : rowNumber === 24 ? summary.process.rootingHair
-                : rowNumber === 25 ? summary.process.sewingHandfinish
-                  : summary.process.specialOffer)
-    if (rowNumber > 19) {
-      patch(summarySheet, `C${rowNumber}`, base ? 1 : null)
-      patch(summarySheet, `D${rowNumber}`, base || null)
-      formula(summarySheet, `E${rowNumber}`, base, `C${rowNumber}*D${rowNumber}`)
-    }
-    patch(summarySheet, `F${rowNumber}`, summary.markupRate)
-    formula(summarySheet, `G${rowNumber}`, finalCost(base), `E${rowNumber}*(1+F${rowNumber})`)
-    formula(summarySheet, `H${rowNumber}`, pct(finalCost(base)), `IF(G$29=0,"",G${rowNumber}/G$29)`)
-  }
-
-  formula(summarySheet, 'E27', summary.process.total, 'SUM(E18:E26)')
-  formula(summarySheet, 'G27', finalCost(summary.process.total), 'SUM(G18:G26)')
   formula(summarySheet, 'H27', pct(finalCost(summary.process.total)), 'IF(G$29=0,"",G27/G$29)')
   formula(summarySheet, 'E29', summary.material.total + summary.process.total, 'E17+E27')
   formula(summarySheet, 'G29', summary.exFactoryHkd, 'ROUND(G17+G27,2)')
@@ -1820,17 +1859,18 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
     patch(toolSheet, `E${rowNumber}`, toolingPriceCell(item), 508)
     patch(toolSheet, `F${rowNumber}`, item.name)
     patch(toolSheet, `G${rowNumber}`, item.skuNo || metadata.itemNo)
-    patch(toolSheet, `H${rowNumber}`, item.cavities || item.partsPerShot || 1)
-    patch(toolSheet, `I${rowNumber}`, item.up || item.setsPerShot || 1)
+    patch(toolSheet, `H${rowNumber}`, item.cavities || item.partsPerShot || (item.quotedSlushCost ? null : 1))
+    patch(toolSheet, `I${rowNumber}`, item.up || item.setsPerShot || (item.quotedSlushCost ? null : 1))
     patch(toolSheet, `J${rowNumber}`, item.weightG || null)
-    patch(toolSheet, `K${rowNumber}`, item.materialCode || (item.material ? getTemplateMaterialCode(item.material) : null))
+    patch(toolSheet, `K${rowNumber}`, item.materialCode || (item.material && !item.quotedSlushCost ? getTemplateMaterialCode(item.material) : null))
     patch(toolSheet, `L${rowNumber}`, item.displayMaterial || null)
     patch(toolSheet, `M${rowNumber}`, item.color || null)
-    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 40, item.piecesPerProduct))
+    if (item.quotedSlushCost) patch(toolSheet, `N${rowNumber}`, null)
+    else if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 40, item.piecesPerProduct))
     else patch(toolSheet, `N${rowNumber}`, item.materialCostHkd)
     patch(toolSheet, `O${rowNumber}`, item.processType && item.processType !== 'IN' ? item.processType : item.machineTons || null)
     patch(toolSheet, `P${rowNumber}`, item.cycleSeconds || null)
-    if (metadata.sourceSheetName === 'P4 v2' && !item.quotedBlowCost) formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 40, item.piecesPerProduct))
+    if (metadata.sourceSheetName === 'P4 v2' && !item.quotedBlowCost && !item.quotedSlushCost) formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 40, item.piecesPerProduct))
     else patch(toolSheet, `Q${rowNumber}`, item.moldingCostHkd)
   })
 
@@ -1845,6 +1885,7 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
     patch(toolSheet, `Q${rowNumber}`, item.costHkd)
   })
 
+  formula(toolSheet, 'E58', sumBy(toolInjectionRows.slice(0, 44), item => toolingPriceCell(item) ?? 0), 'SUM(E14:E57)')
   formula(toolSheet, 'J58', sumBy(toolInjectionRows.slice(0, 44), (item) => item.weightG), 'SUM(J14:J57)')
   formula(toolSheet, 'N58', sumBy(toolInjectionRows.slice(0, 44), (item) => item.materialCostHkd), 'SUM(N14:N57)')
   formula(toolSheet, 'Q58', sumBy(toolMoldingCosts.slice(0, 44), (item) => item), 'SUM(Q14:Q57)')
@@ -1875,25 +1916,31 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
     rows.slice(0, endRow - startRow + 1).forEach((item, index) => {
       const rowNumber = startRow + index
       const cost = item.customerCostHkd || item.baseCostHkd
-      const rowScrap = typeof scrapRate === 'number' ? scrapRate : scrapRate(item)
+      const rowScrap = item.scrap ?? (typeof scrapRate === 'number' ? scrapRate : scrapRate(item))
       patch(sheetName, `A${rowNumber}`, index + 1)
-      patch(sheetName, `B${rowNumber}`, item.description)
-      patch(sheetName, `E${rowNumber}`, 1)
-      patch(sheetName, `F${rowNumber}`, 'Pc')
-      patch(sheetName, `G${rowNumber}`, cost)
+      patch(sheetName, `B${rowNumber}`, item.description, item.heading ? (metadata.productType === 'plush' ? 173 : 47) : undefined)
+      if (item.heading) {
+        clear(sheetName, rowNumber, [2, 3, 4, 5, 6, 7, 8])
+        return
+      }
+      patch(sheetName, `C${rowNumber}`, item.moq || null)
+      patch(sheetName, `D${rowNumber}`, item.leadTime || null)
+      patch(sheetName, `E${rowNumber}`, item.quantity || 1)
+      patch(sheetName, `F${rowNumber}`, item.unit || 'Pc')
+      patch(sheetName, `G${rowNumber}`, cost / (item.quantity || 1))
       patch(sheetName, `H${rowNumber}`, rowScrap)
       formula(sheetName, `I${rowNumber}`, roundMoney(cost * (1 + rowScrap)), `E${rowNumber}*G${rowNumber}*(1+H${rowNumber})`)
     })
 
-    formula(sheetName, totalCell, sumBy(rows, (item) => costRowAmount(item) * (1 + (typeof scrapRate === 'number' ? scrapRate : scrapRate(item)))), totalFormula)
+    formula(sheetName, totalCell, sumBy(rows, (item) => costRowAmount(item) * (1 + (item.scrap ?? (typeof scrapRate === 'number' ? scrapRate : scrapRate(item))))), totalFormula)
   }
 
   patchPurchasedSection(electSheet, 8, 18, 'I19', 'SUM(I8:I18)', specialRows, caixingScrapRate(pricing, 'plastic', 'special'))
   patchPurchasedSection(electSheet, 21, 88, 'I89', 'SUM(I21:I88)', electronicRows, caixingScrapRate(pricing, 'plastic', 'electronic'))
-  patchPurchasedSection(purchaseSheet, 8, 25, 'I26', 'SUM(I8:I25)', purchaseRows, pricingRate(pricing, 'plastic_scrap_rate', CAIXING_PLASTIC_SCRAP_RATE))
-  patchPurchasedSection(fabricSheet, 8, 30, 'I31', 'SUM(I8:I30)', fabricRows, (row) => caixingScrapRate(pricing, 'plastic', 'fabric', row.costKind))
+  patchPurchasedSection(purchaseSheet, 8, purchaseTotal - 1, 'I' + purchaseTotal, `SUM(I8:I${purchaseTotal - 1})`, purchaseRows, pricingRate(pricing, 'plastic_scrap_rate', CAIXING_PLASTIC_SCRAP_RATE))
+  patchPurchasedSection(fabricSheet, 8, fabricTotal - 1, 'I' + fabricTotal, `SUM(I8:I${fabricTotal - 1})`, fabricRows, (row) => caixingScrapRate(pricing, 'plastic', 'fabric', row.costKind))
 
-  const nonCartonPackingRows = packingRows.filter((row) => !isCartonCostRow(row))
+  const nonCartonPackingRows = packingRows.filter((row) => row.customerGroup === 'packing' || !isCartonCostRow(row))
   const packingDataRows = CAIXING_PLASTIC_PACKING_SLOTS.map((slot) => slot.rowNumber)
 
   packingDataRows.forEach((rowNumber) => {
@@ -1906,9 +1953,12 @@ function buildPlasticTemplatePatches(data: CaixingQuoteData, pricing?: CustomerP
   assignPackingTemplateRows(nonCartonPackingRows, CAIXING_PLASTIC_PACKING_SLOTS).forEach(({ item, rowNumber }) => {
     const cost = item.customerCostHkd || item.baseCostHkd
     patch(packingSheet, `C${rowNumber}`, item.description)
-    patch(packingSheet, `J${rowNumber}`, 1)
-    patch(packingSheet, `K${rowNumber}`, 'Pc')
-    patch(packingSheet, `L${rowNumber}`, cost)
+    patch(packingSheet, `G${rowNumber}`, item.dimensions?.[0] || null)
+    patch(packingSheet, `H${rowNumber}`, item.dimensions?.[1] || null)
+    patch(packingSheet, `I${rowNumber}`, item.dimensions?.[2] || null)
+    patch(packingSheet, `J${rowNumber}`, item.quantity || 1)
+    patch(packingSheet, `K${rowNumber}`, item.unit || 'Pc')
+    patch(packingSheet, `L${rowNumber}`, cost / (item.quantity || 1))
     patch(packingSheet, `M${rowNumber}`, pricingRate(pricing, 'plastic_scrap_rate', CAIXING_PLASTIC_SCRAP_RATE))
     formula(packingSheet, `N${rowNumber}`, roundMoney(cost * (1 + pricingRate(pricing, 'plastic_scrap_rate', CAIXING_PLASTIC_SCRAP_RATE))), `L${rowNumber}*J${rowNumber}*(1+M${rowNumber})`)
   })
@@ -1971,6 +2021,8 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
   )
   const pct = (value: number) => summary.exFactoryHkd ? round(value / summary.exFactoryHkd, 6) : 0
 
+  const purchaseTotal = Math.max(metadata.productType === 'plush' ? 32 : 26, 8 + purchaseRows.length)
+  const fabricTotal = Math.max(metadata.productType === 'plush' ? 41 : 31, 8 + fabricRows.length)
   patchCaixingToolRates(data, patch, summarySheet)
 
   patch(summarySheet, 'B3', metadata.itemNo)
@@ -1989,9 +2041,9 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
     ['E11', summary.material.plasticParts, "'Tool Plan'!N67"],
     ['E12', summary.material.specialMaterial, 'Elect!I19'],
     ['E13', summary.material.electronicMaterial, 'Elect!I89'],
-    ['E14', summary.material.purchasePart, 'Purchase!I32'],
+    ['E14', summary.material.purchasePart, 'Purchase!I' + purchaseTotal],
     ['E15', summary.material.packagingMaterial, 'Packing!$N$54'],
-    ['E16', summary.material.fabric, 'Fabric!I41'],
+    ['E16', summary.material.fabric, 'Fabric!I' + fabricTotal],
   ].forEach(([cellRef, value, formulaText]) => {
     formula(summarySheet, cellRef as string, value as number, formulaText as string)
   })
@@ -2004,7 +2056,9 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
             : rowNumber === 15 ? summary.material.packagingMaterial
               : summary.material.fabric)
     const group = rowNumber === 12 ? 'special' : rowNumber === 13 ? 'electronic' : 'standard'
-    patch(summarySheet, `F${rowNumber}`, caixingMarkupRate(pricing, 'plush', group, metadata.markupRateOverride))
+    const markup = caixingMarkupRate(pricing, 'plush', group, metadata.markupRateOverride)
+    if (rowNumber === 11 || group !== 'standard') patch(summarySheet, 'F' + rowNumber, markup)
+    else formula(summarySheet, 'F' + rowNumber, markup, '$F$11')
     formula(summarySheet, `G${rowNumber}`, finalCost(base, group), `E${rowNumber}*(1+F${rowNumber})`)
     formula(summarySheet, `H${rowNumber}`, pct(finalCost(base, group)), `IF(G$33=0,"",G${rowNumber}/G$33)`)
   }
@@ -2018,37 +2072,6 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
     summary.process.moldingCasting,
     `SUMIF('Tool Plan'!B14:B58,"<>BL",'Tool Plan'!Q14:Q58)+SUMIF('Tool Plan'!B60:B65,"<>BL",'Tool Plan'!Q60:Q65)`,
   )
-  const processBaseByRow = new Map<number, number>([
-    [19, summary.process.moldingCasting],
-    [20, summary.process.spraying],
-    [21, summary.process.tampo],
-    [22, summary.process.specialOffer],
-    [23, summary.process.assemblyLabor],
-    [24, 0],
-    [25, 0],
-    [26, 0],
-    [27, summary.process.packoutLabor],
-    [28, 0],
-    [29, summary.process.rootingHair],
-    [30, summary.process.sewingHandfinish],
-  ])
-
-  for (let rowNumber = 20; rowNumber <= 30; rowNumber += 1) {
-    const base = processBaseByRow.get(rowNumber) ?? 0
-    patch(summarySheet, `C${rowNumber}`, base ? 1 : null)
-    patch(summarySheet, `D${rowNumber}`, base || null)
-    formula(summarySheet, `E${rowNumber}`, base, `C${rowNumber}*D${rowNumber}`)
-  }
-
-  for (let rowNumber = 19; rowNumber <= 30; rowNumber += 1) {
-    const base = processBaseByRow.get(rowNumber) ?? 0
-    patch(summarySheet, `F${rowNumber}`, summary.markupRate)
-    formula(summarySheet, `G${rowNumber}`, finalCost(base), `E${rowNumber}*(1+F${rowNumber})`)
-    formula(summarySheet, `H${rowNumber}`, pct(finalCost(base)), `IF(G$33=0,"",G${rowNumber}/G$33)`)
-  }
-
-  formula(summarySheet, 'E31', summary.process.total, 'SUM(E18:E30)')
-  formula(summarySheet, 'G31', finalCost(summary.process.total), 'SUM(G18:G30)')
   formula(summarySheet, 'H31', pct(finalCost(summary.process.total)), 'IF(G$33=0,"",G31/G$33)')
   formula(summarySheet, 'E33', summary.material.total + summary.process.total, 'E17+E31')
   formula(summarySheet, 'G33', summary.exFactoryHkd, 'ROUND(G17+G31,2)')
@@ -2092,17 +2115,18 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
     patch(toolSheet, `E${rowNumber}`, toolingPriceCell(item), 533)
     patch(toolSheet, `F${rowNumber}`, item.name)
     patch(toolSheet, `G${rowNumber}`, item.skuNo || metadata.itemNo)
-    patch(toolSheet, `H${rowNumber}`, item.cavities || item.partsPerShot || 1)
-    patch(toolSheet, `I${rowNumber}`, item.up || item.setsPerShot || 1)
+    patch(toolSheet, `H${rowNumber}`, item.cavities || item.partsPerShot || (item.quotedSlushCost ? null : 1))
+    patch(toolSheet, `I${rowNumber}`, item.up || item.setsPerShot || (item.quotedSlushCost ? null : 1))
     patch(toolSheet, `J${rowNumber}`, item.weightG || null)
-    patch(toolSheet, `K${rowNumber}`, item.materialCode || (item.material ? getTemplateMaterialCode(item.material, 'plush') : null))
+    patch(toolSheet, `K${rowNumber}`, item.materialCode || (item.material && !item.quotedSlushCost ? getTemplateMaterialCode(item.material, 'plush') : null))
     patch(toolSheet, `L${rowNumber}`, item.displayMaterial || null)
     patch(toolSheet, `M${rowNumber}`, item.color || null)
-    if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 44, item.piecesPerProduct))
+    if (item.quotedSlushCost) patch(toolSheet, `N${rowNumber}`, null)
+    else if (metadata.sourceSheetName === 'P4 v2') formula(toolSheet, `N${rowNumber}`, item.materialCostHkd, caixingToolMaterialFormula(rowNumber, 44, item.piecesPerProduct))
     else patch(toolSheet, `N${rowNumber}`, item.materialCostHkd)
     patch(toolSheet, `O${rowNumber}`, item.processType && item.processType !== 'IN' ? item.processType : item.machineTons || null)
     patch(toolSheet, `P${rowNumber}`, item.cycleSeconds || null)
-    if (metadata.sourceSheetName === 'P4 v2' && !item.quotedBlowCost) formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 44, item.piecesPerProduct))
+    if (metadata.sourceSheetName === 'P4 v2' && !item.quotedBlowCost && !item.quotedSlushCost) formula(toolSheet, `Q${rowNumber}`, item.moldingCostHkd, caixingToolProcessFormula(rowNumber, 44, item.piecesPerProduct))
     else patch(toolSheet, `Q${rowNumber}`, item.moldingCostHkd)
   })
 
@@ -2117,6 +2141,7 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
     patch(toolSheet, `Q${rowNumber}`, item.costHkd)
   })
 
+  formula(toolSheet, 'E59', sumBy(toolInjectionRows.slice(0, 45), item => toolingPriceCell(item) ?? 0), 'SUM(E14:E58)')
   formula(toolSheet, 'J59', sumBy(toolInjectionRows.slice(0, 45), (item) => item.weightG), 'SUM(J14:J58)')
   formula(toolSheet, 'N59', sumBy(toolInjectionRows.slice(0, 45), (item) => item.materialCostHkd), 'SUM(N14:N58)')
   formula(toolSheet, 'Q59', sumBy(toolMoldingCosts.slice(0, 45), (item) => item), 'SUM(Q14:Q58)')
@@ -2146,26 +2171,32 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
     rows.slice(0, endRow - startRow + 1).forEach((item, index) => {
       const rowNumber = startRow + index
       const cost = item.customerCostHkd || item.baseCostHkd
-      const rowScrap = typeof scrapRate === 'number' ? scrapRate : scrapRate(item)
+      const rowScrap = item.scrap ?? (typeof scrapRate === 'number' ? scrapRate : scrapRate(item))
       patch(sheetName, `A${rowNumber}`, index + 1)
-      patch(sheetName, `B${rowNumber}`, item.description)
-      patch(sheetName, `E${rowNumber}`, 1)
-      patch(sheetName, `F${rowNumber}`, 'Pc')
-      patch(sheetName, `G${rowNumber}`, cost)
+      patch(sheetName, `B${rowNumber}`, item.description, item.heading ? (metadata.productType === 'plush' ? 173 : 47) : undefined)
+      if (item.heading) {
+        clear(sheetName, rowNumber, [2, 3, 4, 5, 6, 7, 8])
+        return
+      }
+      patch(sheetName, `C${rowNumber}`, item.moq || null)
+      patch(sheetName, `D${rowNumber}`, item.leadTime || null)
+      patch(sheetName, `E${rowNumber}`, item.quantity || 1)
+      patch(sheetName, `F${rowNumber}`, item.unit || 'Pc')
+      patch(sheetName, `G${rowNumber}`, cost / (item.quantity || 1))
       patch(sheetName, `H${rowNumber}`, rowScrap)
       formula(sheetName, `I${rowNumber}`, roundMoney(cost * (1 + rowScrap)), `E${rowNumber}*G${rowNumber}*(1+H${rowNumber})`)
     })
 
-    formula(sheetName, totalCell, sumBy(rows, (item) => costRowAmount(item) * (1 + (typeof scrapRate === 'number' ? scrapRate : scrapRate(item)))), totalFormula)
+    formula(sheetName, totalCell, sumBy(rows, (item) => costRowAmount(item) * (1 + (item.scrap ?? (typeof scrapRate === 'number' ? scrapRate : scrapRate(item))))), totalFormula)
   }
 
   patchPurchasedSection(electSheet, 8, 18, 'I19', 'SUM(I8:I18)', specialRows, caixingScrapRate(pricing, 'plush', 'special'))
   patchPurchasedSection(electSheet, 21, 88, 'I89', 'SUM(I21:I88)', electronicRows, caixingScrapRate(pricing, 'plush', 'electronic'))
-  patchPurchasedSection(purchaseSheet, 8, 31, 'I32', 'SUM(I8:I31)', purchaseRows, caixingScrapRate(pricing, 'plush', 'purchase'))
-  patchPurchasedSection(fabricSheet, 8, 40, 'I41', 'SUM(I8:I40)', fabricRows, (row) => caixingScrapRate(pricing, 'plush', 'fabric', row.costKind))
+  patchPurchasedSection(purchaseSheet, 8, purchaseTotal - 1, 'I' + purchaseTotal, `SUM(I8:I${purchaseTotal - 1})`, purchaseRows, caixingScrapRate(pricing, 'plush', 'purchase'))
+  patchPurchasedSection(fabricSheet, 8, fabricTotal - 1, 'I' + fabricTotal, `SUM(I8:I${fabricTotal - 1})`, fabricRows, (row) => caixingScrapRate(pricing, 'plush', 'fabric', row.costKind))
 
   const cartonDescription = (row: CaixingCostRow) => /外箱|纸箱|Carton/i.test(`${row.category} ${row.description}`)
-  const nonCartonPackingRows = packingRows.filter((row) => !cartonDescription(row))
+  const nonCartonPackingRows = packingRows.filter((row) => row.customerGroup === 'packing' || !cartonDescription(row))
   const packingDataRows = CAIXING_PLUSH_PACKING_SLOTS.map((slot) => slot.rowNumber)
 
   packingDataRows.forEach((rowNumber) => {
@@ -2177,9 +2208,12 @@ function buildPlushTemplatePatches(data: CaixingQuoteData, decoNumberStyles?: nu
   assignPackingTemplateRows(nonCartonPackingRows, CAIXING_PLUSH_PACKING_SLOTS).forEach(({ item, rowNumber }) => {
     const cost = item.customerCostHkd || item.baseCostHkd
     patch(packingSheet, `C${rowNumber}`, item.description)
-    patch(packingSheet, `J${rowNumber}`, 1)
-    patch(packingSheet, `K${rowNumber}`, 'Pc')
-    patch(packingSheet, `L${rowNumber}`, cost)
+    patch(packingSheet, `G${rowNumber}`, item.dimensions?.[0] || null)
+    patch(packingSheet, `H${rowNumber}`, item.dimensions?.[1] || null)
+    patch(packingSheet, `I${rowNumber}`, item.dimensions?.[2] || null)
+    patch(packingSheet, `J${rowNumber}`, item.quantity || 1)
+    patch(packingSheet, `K${rowNumber}`, item.unit || 'Pc')
+    patch(packingSheet, `L${rowNumber}`, cost / (item.quantity || 1))
     const scrapRate = caixingScrapRate(pricing, 'plush', 'packing')
     patch(packingSheet, `M${rowNumber}`, scrapRate)
     formula(packingSheet, `N${rowNumber}`, roundMoney(cost * (1 + scrapRate)), `L${rowNumber}*J${rowNumber}*(1+M${rowNumber})`)
@@ -2242,6 +2276,190 @@ function setSummaryLine(rows: XlsxCellInput[][], rowNumber: number, line: Summar
   setNumber(rows, rowNumber, 7, finalTotal ? finalCost / finalTotal : 0)
 }
 
+function caixingProcessLines(data: CaixingQuoteData): SummaryLine[] {
+  const { process } = data.summary
+  const lines: SummaryLine[] = [{ label: 'Molding & Casting', basic: process.moldingCasting }]
+  const operations = data.costRows.filter(row => row.operation)
+  if (operations.length) {
+    for (const [key, label] of Object.entries(caixingPaintingLabels)) {
+      const row = operations.find(item => item.operation === key)
+      if (!row && !['spray', 'clamp', 'edge', 'pad_print', 'uv'].includes(key)) continue
+      const count = row?.quantity ?? 0
+      const basic = row?.customerCostHkd ?? 0
+      lines.push({ label, basic, count: count || null, rate: count ? basic / count : null })
+    }
+  } else {
+    lines.push({ label: 'Spraying', basic: process.spraying }, { label: 'Tampo', basic: process.tampo })
+  }
+  if (process.blowMolding) lines.push({ label: 'Blow Molding', basic: process.blowMolding })
+  const hours = caixingHours(data.pricing)
+  for (const group of ['assembly', 'packout'] as const) {
+    const label = group === 'assembly' ? 'Assembly labor' : 'Packout Labor'
+    const groups = filterCustomerGroup(data.costRows, group)
+    for (const row of groups) {
+      const name = row.description.replace(/半成品$/, '').trim()
+      const suffix = name && !['包装', '包装人工', '装配工'].includes(name) ? '（' + name + '）' : ''
+      const basic = costRowAmount(row)
+      lines.push({ label: label + suffix, basic, count: basic / hours, rate: hours })
+    }
+    if (!groups.length) lines.push({ label, basic: 0 })
+  }
+  if (process.rootingHair) lines.push({ label: 'Hair Rooting', basic: process.rootingHair })
+  if (process.sewingHandfinish) lines.push({ label: 'Sewing / Handfinish', basic: process.sewingHandfinish })
+  if (process.specialOffer) lines.push({ label: 'Special offer', basic: process.specialOffer })
+  return lines
+}
+
+// Only rows below the insertion point move. Keep styles on the copied detail rows
+// and rewrite the controlled template's references, including absolute VLOOKUP ranges.
+function shiftRows(text: string, from: number, extra: number) {
+  return text.replace(/(\$?[A-Z]{1,3}\$?)(\d+)\b/g, (ref, column, number) =>
+    Number(number) >= from ? column + (Number(number) + extra) : ref)
+}
+
+function extendDetailRows(zip: Record<string, Uint8Array>, sheet: string, from: number, extra: number) {
+  if (!extra) return
+  const path = getTemplateSheetPath(zip, sheet)
+  const xml = strFromU8(zip[path]!)
+  const rows = /<row\b[^>]*\br="(\d+)"[^>]*>[\s\S]*?<\/row>/g
+  const sample = Array.from(xml.matchAll(rows)).find(match => Number(match[1]) === from - 1)?.[0]
+  if (!sample) throw new Error('彩星' + sheet + '缺少扩展明细的样式行')
+  const move = (row: string, number: number) => row.replace(/(\br="[A-Z]*)\d+"/g, (_, start) => start + number + '"')
+  const inserted = Array.from({ length: extra }, (_, index) => move(sample, from + index)).join('')
+  const updated = xml.replace(rows, (row, n) => {
+    const number = Number(n)
+    if (number < from) return row
+    return (number === from ? inserted : '') + move(row, number + extra)
+  }).replace(/<(?:dimension|mergeCell)\b[^>]*\/>/g, tag => shiftRows(tag, from, extra))
+  zip[path] = strToU8(updated)
+  const workbook = strFromU8(zip['xl/workbook.xml']!)
+  zip['xl/workbook.xml'] = strToU8(workbook.replace(/<definedName\b[^>]*>([^<]*)<\/definedName>/g,
+    (tag, range) => range.replaceAll("'", '').startsWith(sheet + '!') ? shiftRows(tag, from, extra) : tag))
+  if (sheet === 'Summary') {
+    const drawingPath = 'xl/drawings/drawing2.xml'
+    if (zip[drawingPath]) {
+      zip[drawingPath] = strToU8(strFromU8(zip[drawingPath]).replace(/<xdr:row>(\d+)<\/xdr:row>/g,
+        (tag, n) => Number(n) >= from - 1 ? '<xdr:row>' + (Number(n) + extra) + '</xdr:row>' : tag))
+    }
+  }
+}
+
+// Clone each source style so precision changes preserve borders, fills and protection.
+function formatCaixingNumbers(zip: Record<string, Uint8Array>, sheet: string, patches: CaixingTemplateCellPatch[],
+  formatFor: (patch: CaixingTemplateCellPatch) => number | undefined) {
+  const cells = createTemplateCellMap(strFromU8(zip[getTemplateSheetPath(zip, sheet)]!))
+  const groups = new Map<number, Map<number, CaixingTemplateCellPatch[]>>()
+  for (const patch of patches) {
+    if (typeof patch.value !== 'number') continue
+    const format = formatFor(patch)
+    if (format === undefined) continue
+    const style = Number(readTemplateAttr(cells.get(patch.ref)?.attrs ?? '', 's')) || 0
+    const styles = groups.get(format) ?? new Map<number, CaixingTemplateCellPatch[]>()
+    styles.set(style, [...(styles.get(style) ?? []), patch])
+    groups.set(format, styles)
+  }
+  let xml = strFromU8(zip['xl/styles.xml']!)
+  groups.forEach((styles, format) => {
+    const result = appendTemplateNumberStyles(xml, [...styles.keys()], format)
+    xml = result.stylesXml
+    Array.from(styles.values()).forEach((items, index) => items.forEach(item => { item.style = result.indexes[index] }))
+  })
+  zip['xl/styles.xml'] = strToU8(xml)
+}
+
+function patchProcessSummary(zip: Record<string, Uint8Array>, data: CaixingQuoteData,
+  patches: Record<string, CaixingTemplateCellPatch[]>) {
+  const plush = data.metadata.productType === 'plush'
+  const lines = caixingProcessLines(data)
+  const originalTotal = plush ? 31 : 27
+  const extra = Math.max(0, 19 + lines.length - originalTotal)
+  const total = originalTotal + extra
+  const factory = total + 2
+  const summary = patches.Summary!
+  const tool = patches['Tool Plan']!
+  if (extra) {
+    extendDetailRows(zip, 'Summary', originalTotal, extra)
+    for (const patch of summary) {
+      patch.ref = shiftRows(patch.ref, originalTotal, extra)
+      if (patch.formula && !patch.formula.includes('!')) patch.formula = shiftRows(patch.formula, originalTotal, extra)
+    }
+    for (const patch of tool) {
+      if (patch.formula) patch.formula = patch.formula.replace(/Summary!\$[A-Z]+\$\d+:\$[A-Z]+\$\d+/g,
+        range => shiftRows(range, originalTotal, extra))
+    }
+  }
+  const { markupRate, exFactoryHkd, process } = data.summary
+  const add = (ref: string, value: XlsxCellValue, formula?: string) => summary.push({ ref, value, formula })
+  for (let n = 19; n < total; n++) {
+    const line = lines[n - 19]
+    const basic = line?.basic ?? 0
+    const final = basic * (1 + markupRate)
+    if (n > 19) {
+      add('A' + n, line?.label ?? null)
+      add('C' + n, line?.count ?? (basic ? 1 : null))
+      add('D' + n, line?.rate ?? (basic || null))
+      const blowFormula = line?.label === 'Blow Molding'
+        ? summary.find(patch => patch.ref === 'E19')?.formula?.replaceAll('<>BL', 'BL') : undefined
+      add('E' + n, basic, blowFormula ?? `C${n}*D${n}`)
+    }
+    add('F' + n, markupRate, '$F$11')
+    add('G' + n, final, `E${n}*(1+F${n})`)
+    add('H' + n, exFactoryHkd ? final / exFactoryHkd : 0, `IF(G$${factory}=0,"",G${n}/G$${factory})`)
+  }
+  add('E' + total, process.total, `SUM(E18:E${total - 1})`)
+  add('G' + total, process.total * (1 + markupRate), `SUM(G18:G${total - 1})`)
+  const deco = patches['Deco List & Product Image']!
+  const { itemNo, itemName, quoteDate } = data.metadata
+  const date = excelDateSerial(quoteDate)
+  deco.push({ ref: 'G1', value: itemNo, formula: 'Summary!B3' },
+    { ref: 'G2', value: itemName, formula: 'Summary!B5' }, { ref: 'O2', value: date, formula: 'Summary!G5' })
+  tool.push({ ref: 'P2', value: date, formula: 'Summary!G5' }, { ref: 'E4', value: itemNo, formula: 'Summary!B3' },
+    { ref: 'E5', value: itemNo, formula: 'Summary!B4' }, { ref: 'E6', value: itemName, formula: 'Summary!B5' },
+    { ref: 'E7', value: date, formula: 'Summary!G5' }, { ref: 'L8', value: 'See Summary for material codes' },
+    { ref: 'L9', value: null })
+  for (const sheet of ['Elect', plush ? 'Purchase' : 'purchase', 'Fabric', 'Packing']) {
+    patches[sheet]!.push({ ref: sheet === 'Packing' ? 'L2' : 'H2', value: date, formula: 'Summary!G5' })
+  }
+  if (plush) {
+    for (const ref of ['O7', 'R12', 'S12', 'T12', 'U12', 'O24', 'R30']) patches.Packing!.push({ ref, value: null })
+    for (const ref of ['I15', 'I27']) add(ref, null)
+  }
+  const threeDecimals = plush ? 200 : 183
+  formatCaixingNumbers(zip, 'Tool Plan', tool, patch => /^P\d+$/.test(patch.ref) && patch.ref !== 'P2' ? 2 : undefined)
+  formatCaixingNumbers(zip, 'Summary', summary, patch => {
+    const n = Number(patch.ref.slice(1))
+    if (n >= 20 && n < total) {
+      const labor = /^(Assembly labor|Packout Labor)/.test(lines[n - 19]?.label ?? '')
+      if (patch.ref.startsWith('C')) return labor ? threeDecimals : 1
+      if (patch.ref.startsWith('D')) return labor ? 2 : threeDecimals
+    }
+    const firstRate = (plush ? 44 : 40) + extra
+    return n >= firstRate && n < firstRate + 14 && /^[FH]/.test(patch.ref) ? 2 : undefined
+  })
+  const decoRow = plush ? 80 : 70
+  const split = data.costRows.some(row => row.operation)
+  const spray = split ? sumBy(data.costRows.filter(row => row.operation && row.customerGroup === 'spraying'), costRowAmount) : process.spraying
+  const sprayRefs = lines.flatMap((line, i) => line.label.startsWith('Spraying') || ['油色', '浸油', '抹油', '擦PP水'].includes(line.label)
+    ? ['Summary!E' + (19 + i)] : [])
+  deco.push({ ref: 'T' + decoRow, value: spray, formula: sprayRefs.join('+') },
+    { ref: 'U' + decoRow, value: process.tampo, formula: 'Summary!E' + (split ? 23 : 21) })
+  const fx = pricingRate(data.pricing, 'hkd_usd', 7.8)
+  const fxRef = '$H$' + (plush ? 60 : 56)
+  const currency = shiftRows(fxRef, originalTotal, extra)
+  for (const [offset, freight] of [[4, data.summary.domesticTransportationHkd], [6, data.summary.fobTransportationHkd]] as const) {
+    const n = factory + offset
+    const price = exFactoryHkd + freight
+    const freightRow = n - 1
+    add('G' + freightRow, freight, `IF(B6="","",F${freightRow}*B6/B7)`)
+    add('H' + freightRow, exFactoryHkd ? freight / exFactoryHkd : 0,
+      `IF(OR(B6="",G$${factory}=0),"",G${freightRow}/G$${factory})`)
+    add('E' + n, '@' + fx.toFixed(2) + '= US$', `"@"&TEXT(${currency},"0.00")&"= US$"`)
+    add('G' + n, price, `IF(G${factory}=0,"",G${factory}+G${n - 1})`)
+    add('F' + n, price / fx, `IF(G${factory}=0,"",G${n}/${currency})`)
+    add('H' + n, exFactoryHkd ? price / exFactoryHkd : 0, `IF(G${factory}=0,"",G${n}/G${factory})`)
+  }
+}
+
 function buildSummarySheet(data: CaixingQuoteData, pricing?: CustomerPricingSettings): XlsxOutputSheet {
   const rows: XlsxCellInput[][] = []
   const { metadata, summary } = data
@@ -2253,28 +2471,8 @@ function buildSummarySheet(data: CaixingQuoteData, pricing?: CustomerPricingSett
     { label: 'Packaging Material', basic: summary.material.packagingMaterial },
     { label: 'Fabric', basic: summary.material.fabric },
   ]
-  const processLines: SummaryLine[] = data.metadata.productType === 'plush'
-    ? [
-        { label: 'Molding & Casting', basic: summary.process.moldingCasting },
-        { label: 'Spraying', basic: summary.process.spraying },
-        { label: 'Tampo', basic: summary.process.tampo },
-        { label: 'Assembly labor', basic: summary.process.assemblyLabor },
-        { label: 'Packout Labor', basic: summary.process.packoutLabor },
-        { label: 'Hair Rooting', basic: summary.process.rootingHair },
-        { label: 'Sewing / Handfinish', basic: summary.process.sewingHandfinish },
-        { label: 'Special offer', basic: summary.process.specialOffer },
-      ]
-    : [
-        { label: 'Molding & Casting', basic: summary.process.moldingCasting },
-        { label: 'Spraying', basic: summary.process.spraying },
-        { label: 'Tampo Printing', basic: summary.process.tampo },
-        { label: 'Assembly labor', basic: summary.process.assemblyLabor },
-        { label: 'Packout Labor', basic: summary.process.packoutLabor },
-        { label: 'Rooting Hair', basic: summary.process.rootingHair },
-        { label: 'Sewing / Handfinish', basic: summary.process.sewingHandfinish },
-        { label: 'Special offer', basic: summary.process.specialOffer },
-      ]
-  const finalTotal = roundMoney((summary.material.total + summary.process.total) * (1 + summary.markupRate))
+  const processLines = caixingProcessLines(data)
+  const finalTotal = summary.exFactoryHkd
 
   setCell(rows, 1, 0, 'VENDOR QUOTATION', XLSX_STYLE.title)
   setCell(rows, 3, 0, 'ITEM No : ')
@@ -2359,7 +2557,7 @@ function buildToolPlanSheet(data: CaixingQuoteData): XlsxOutputSheet {
     setCell(rows, rowNumber, 4, toolingPriceCell(item), XLSX_STYLE.number3)
     setCell(rows, rowNumber, 5, item.machineTons)
     setNumber(rows, rowNumber, 6, item.cycleSeconds)
-    setNumber(rows, rowNumber, 7, item.materialCostHkd)
+    if (!item.quotedSlushCost) setNumber(rows, rowNumber, 7, item.materialCostHkd)
     setNumber(rows, rowNumber, 8, item.moldingCostHkd)
     setNumber(rows, rowNumber, 9, item.partsPerShot, XLSX_STYLE.number0)
   })
@@ -2377,7 +2575,9 @@ function buildToolPlanSheet(data: CaixingQuoteData): XlsxOutputSheet {
   }
 }
 
-function buildCostSheet(name: string, title: string, rowsData: CaixingCostRow[], markupRate: number): XlsxOutputSheet {
+function buildCostSheet(name: string, title: string, rowsData: CaixingCostRow[], data: CaixingQuoteData): XlsxOutputSheet {
+  const scrap = (item: CaixingCostRow) => item.scrap ?? caixingScrapRate(
+    data.pricing, data.metadata.productType, effectiveCustomerGroup(item) ?? 'purchase', item.costKind)
   const rows: XlsxCellInput[][] = []
   setCell(rows, 1, 0, title, XLSX_STYLE.title)
   ;['Ref No.', 'Description', 'Internal Category', 'Qty per Toy', 'U/M', 'Unit Cost', 'Scrap Allow', 'Cost per Toy'].forEach((label, index) => {
@@ -2388,17 +2588,18 @@ function buildCostSheet(name: string, title: string, rowsData: CaixingCostRow[],
     const rowNumber = 5 + index
     setNumber(rows, rowNumber, 0, index + 1, XLSX_STYLE.number0)
     setCell(rows, rowNumber, 1, item.description)
+    if (item.heading) return
     setCell(rows, rowNumber, 2, item.category)
-    setNumber(rows, rowNumber, 3, 1, XLSX_STYLE.number0)
-    setCell(rows, rowNumber, 4, 'Pc')
-    setNumber(rows, rowNumber, 5, item.baseCostHkd)
-    setNumber(rows, rowNumber, 6, markupRate)
-    setNumber(rows, rowNumber, 7, item.customerCostHkd * (1 + markupRate))
+    setNumber(rows, rowNumber, 3, item.quantity || 1)
+    setCell(rows, rowNumber, 4, item.unit || 'Pc')
+    setNumber(rows, rowNumber, 5, costRowAmount(item) / (item.quantity || 1))
+    setNumber(rows, rowNumber, 6, scrap(item))
+    setNumber(rows, rowNumber, 7, costRowAmount(item) * (1 + scrap(item)))
   })
 
   const totalRow = 5 + rowsData.length + 1
   setCell(rows, totalRow, 6, 'TOTAL COST PER TOY :', XLSX_STYLE.boldBorder)
-  setNumber(rows, totalRow, 7, sumBy(rowsData, (item) => item.customerCostHkd * (1 + markupRate)), XLSX_STYLE.number3Bold)
+  setNumber(rows, totalRow, 7, sumBy(rowsData, (item) => costRowAmount(item) * (1 + scrap(item))), XLSX_STYLE.number3Bold)
 
   return {
     name,
@@ -2409,7 +2610,11 @@ function buildCostSheet(name: string, title: string, rowsData: CaixingCostRow[],
 }
 
 function buildPackingSheet(data: CaixingQuoteData, rowsData: CaixingCostRow[]): XlsxOutputSheet {
-  const sheet = buildCostSheet('Packing', 'PACKING MATERIAL COST', rowsData, data.summary.markupRate)
+  const sheet = buildCostSheet('Packing', 'PACKING MATERIAL COST', [...rowsData, {
+    customerGroup: 'carton', taxTag: '', category: '纸箱', description: 'Carton Shipper',
+    quantity: 1 / data.metadata.carton.pcsPerCarton, baseCostHkd: data.metadata.carton.cartonPrice / data.metadata.carton.pcsPerCarton,
+    customerCostHkd: data.metadata.carton.cartonPrice / data.metadata.carton.pcsPerCarton,
+  }], data)
   const rows = sheet.rows
   const start = rows.length + 3
   setCell(rows, start, 0, 'Carton Info', XLSX_STYLE.boldBorder)
@@ -2557,11 +2762,11 @@ function p4EngineeringCostRows(artifact: P4InternalQuoteArtifact) {
       || (p4Text(row.category) === 'hardware' ? '五金' : '其他外购')
     const costRow = p4DerivedCostRow(
       row,
-      p4Text(row.category) === 'packaging' ? 'packing' : undefined,
+      p4Text(row.category) === 'packaging' || /^(雪梨纸、胶针|封箱胶纸|包装纸板|纸板)$/.test(p4Text(row.item)) ? 'packing' : 'purchase',
       category,
       '外购物料',
     )
-    return costRow ? [costRow] : []
+    return costRow ? [{ ...costRow, quantity: p4Number(row.quantity) || 1, unit: p4Text(row.unit) }] : []
   })
 }
 
@@ -2570,8 +2775,31 @@ function p4SalesPackagingCostRows(artifact: P4InternalQuoteArtifact) {
     if (p4Text(row.kind) !== 'packaging_material') return []
     const category = P4_SALES_PACKAGING_LABELS[p4Text(row.category)] || p4Text(row.category) || '包装材料'
     const costRow = p4DerivedCostRow(row, 'packing', category, '包装材料')
-    return costRow ? [costRow] : []
+    const size = p4Text(row.specification).match(/^(\d+(?:\.\d+)?)\s*[*x×]\s*(\d+(?:\.\d+)?)(?:\s*[*x×]\s*(\d+(?:\.\d+)?))?\s*(?:["“”″]|in|英寸|吋)$/i)
+    return costRow ? [{ ...costRow, quantity: p4Number(row.quantity) || 1, unit: p4Text(row.unit),
+      dimensions: size ? size.slice(1).map(Number) : undefined }] : []
   })
+}
+
+function p4CartonExtras(artifact: P4InternalQuoteArtifact) {
+  const rows: CaixingCostRow[] = []
+  const cartons = p4Rows(artifact.sections.sales.payload.cartons)
+  p4SectionCalculationRows(artifact, 'sales').filter(row => row.kind === 'carton').forEach((row, i) => {
+    const source = cartons[i] ?? {}
+    const count = p4Positive(row.qty_per_carton ?? source.qty_per_carton, '纸箱装量必须大于 0')
+    const add = (description: string, amount: number, quantity: number, dimensions?: number[]) => {
+      if (amount > 0) rows.push({ description, quantity: quantity / count, dimensions,
+        category: '纸箱', customerGroup: 'packing', taxTag: '', baseCostHkd: amount / count, customerCostHkd: amount / count })
+    }
+    if (i) add('内箱 ' + p4Text(row.item), p4Number(row.carton_price_hkd), 1,
+      [source.height_in, source.length_in, source.width_in].map(p4Number))
+    const flats = p4Rows(source.flat_cards)
+    const flat = flats.length === 1 ? flats[0] : undefined
+    add('平卡 ' + flats.map(card => p4Text(card.name)).filter(Boolean).join(' / '),
+      p4Number(row.flat_card_price_hkd), p4Number(flat?.quantity) || 1,
+      flat ? [0, p4Number(flat.length_in), p4Number(flat.width_in)] : undefined)
+  })
+  return rows
 }
 
 function p4ElectronicCostRows(artifact: P4InternalQuoteArtifact) {
@@ -2611,29 +2839,73 @@ function p4ElectronicCostRows(artifact: P4InternalQuoteArtifact) {
   })
 }
 
-function p4PaintingCostRows(artifact: P4InternalQuoteArtifact) {
-  return p4SectionCalculationRows(artifact, 'painting').flatMap((row) => {
-    const kind = p4Text(row.kind)
-    if (!['painting', 'painting_quick_labor', 'painting_quick_paint', 'painting_quick_paint_tax'].includes(kind)) return []
-    const category = kind === 'painting_quick_labor'
-      ? '喷油工'
-      : kind.includes('paint') ? '油漆' : '喷油'
-    const costRow = p4DerivedCostRow(row, 'tampo', category, category)
-    return costRow ? [costRow] : []
-  })
+const caixingPaintingLabels = {
+  spray: 'Spraying－散枪', clamp: 'Spraying－夹模', edge: 'Spraying－边模',
+  pad_print: 'Tampo', uv: 'UV Printing', paint: '油色', dip: '浸油', wipe: '抹油', pp_water: '擦PP水',
 }
 
-function p4SlushCostRows(artifact: P4InternalQuoteArtifact, productType: CaixingProductType) {
-  return p4SectionCalculationRows(artifact, 'slush').flatMap((row) => {
-    if (p4Text(row.kind) !== 'slush') return []
-    const costRow = p4DerivedCostRow(
-      row,
-      productType === 'plush' ? 'special' : 'special_offer',
-      '搪胶',
-      '搪胶',
-    )
-    return costRow ? [costRow] : []
-  })
+function p4PaintingCostRows(artifact: P4InternalQuoteArtifact): CaixingCostRow[] {
+  const payload = artifact.sections.painting.payload
+  // Switching to quick mode retains the old rows for editing, but the quote no longer uses them.
+  const sources = payload.quote_mode === 'quick' ? [] : p4Rows(payload.rows)
+  const calculated = p4SectionCalculationRows(artifact, 'painting')
+    .filter(row => ['painting', 'painting_quick_labor', 'painting_quick_paint', 'painting_quick_paint_tax'].includes(p4Text(row.kind)))
+  const approvedTotal = p4Number(p4SectionTotals(artifact, 'painting').total_hkd)
+    || sumBy(calculated, row => p4Number(row.amount_hkd))
+  const rows: CaixingCostRow[] = []
+  // Split labor and paint entries share the same operations. Count the source operations once.
+  for (const [operation, label] of Object.entries(caixingPaintingLabels)) {
+    let quantity = 0
+    let amount = 0
+    for (const source of sources) {
+      const values = p4Object(p4Object(source.operations)[operation])
+      const count = p4Number(values.quantity)
+      if (!count) continue
+      quantity += p4Positive(count, label + '次数必须大于 0')
+      amount += count * p4NonNegative(values.unit_price_hkd, label + '单价无效')
+    }
+    if (!quantity) continue
+    const customerGroup = operation === 'pad_print' ? 'tampo' : operation === 'uv' ? 'uv' : 'spraying'
+    rows.push({ category: '喷油', taxTag: '', description: label, operation, quantity, customerGroup,
+      baseCostHkd: amount, customerCostHkd: amount })
+  }
+  if (!rows.length && approvedTotal > 0) {
+    return [{ category: '喷油', taxTag: '', description: 'Spraying', customerGroup: 'spraying',
+      baseCostHkd: approvedTotal, customerCostHkd: approvedTotal }]
+  }
+  if (Math.abs(sumBy(rows, row => row.baseCostHkd) - approvedTotal) > 0.0001) {
+    throw new Error('彩星喷油工艺数量和单价合计与内部核算金额不一致，请核对喷油报价')
+  }
+  return rows
+}
+
+// Keep approved slush quotes intact. They cover both material and processing.
+function includeSlushTools(artifact: P4InternalQuoteArtifact, tools: Record<string, unknown>[]) {
+  const lines = p4SectionCalculationRows(artifact, 'slush').filter(row => row.kind === 'slush')
+  if (!lines.length) return tools
+  const result = tools.map(tool => ({ ...tool }))
+  const manual = result.filter(tool => tool.process_type === 'RC')
+  const molds = p4Rows(artifact.sections.engineering.payload.molds)
+  const used = new Set(result.map(tool => p4Text(tool.ref_no)))
+  let next = 1
+  for (const line of lines) {
+    const name = p4RequiredText(line.item, '搪胶明细缺少名称')
+    if (line.amount_hkd == null || line.amount_hkd === '') throw new Error(`彩星搪胶 ${name} 缺少已核金额`)
+    const matches = manual.filter(tool => p4Text(tool.description) === name)
+    if (matches.length > 1 || matches[0]?.approvedSlush) throw new Error(`彩星搪胶 ${name} 对应多个报价，请核对 Tool Plan`)
+    let tool = matches[0]
+    if (!tool) {
+      while (used.has(String(next))) next++
+      const matching = molds.filter(mold => p4Text(mold.item || mold.chinese_name) === name)
+      const mold = matching.length === 1 ? matching[0] : undefined
+      tool = { ref_no: String(next++), process_type: 'RC', description: name, tooling_cost_hkd: 0,
+        engineering_mold_id: mold?.mold_id, tool_no: mold?.mold_no }
+      result.push(tool)
+    }
+    tool.approvedSlush = line
+  }
+  if (manual.some(tool => !tool.approvedSlush)) throw new Error('彩星手填 RC 与搪胶报价名称不符，请核对 Tool Plan，避免重复计价')
+  return result
 }
 
 function p4SewingCostRows(artifact: P4InternalQuoteArtifact) {
@@ -2651,12 +2923,38 @@ function p4SewingCostRows(artifact: P4InternalQuoteArtifact) {
   if (clothesHkd > 0 && !clothesLines.length) {
     throw new Error('彩星直转被阻断：车衣合计缺少逐项材料与人工明细')
   }
-  const itemized = clothesLines.flatMap((row) => {
-    const costRow = p4DerivedCostRow(row, 'fabric', '车衣', '车衣材料')
-    return costRow ? [{ ...costRow, costKind: p4Text(row.cost_kind) === 'labor' || p4Text(row.kind) !== 'sewing_material' ? 'labor' as const : 'material' as const }] : []
-  })
-  const itemizedTotal = sumBy(itemized, (row) => row.customerCostHkd)
+  const groups = new Map<string, CaixingCostRow[]>()
+  let itemizedTotal = 0
+  for (const row of clothesLines) {
+    const cost = p4Number(row.amount_hkd)
+    itemizedTotal += cost
+    const dedicated = Boolean(row.caixing_plan)
+    if (cost <= 0 && !dedicated) continue
+    const labor = row.cost_kind === 'labor' || row.kind !== 'sewing_material'
+    const group = p4Text(row.caixing_group_en) || p4Text(row.group)
+    if (!groups.has(group)) groups.set(group, [])
+    const quantity = p4Number(row.usage) || 1
+    // Dedicated imports already carry their scrap in the approved amount.
+    const scrap = dedicated ? (labor ? 0 : p4Number(row.markup) - 1) : undefined
+    if (scrap !== undefined && (scrap < 0 || scrap > 1)) throw new Error('彩星车缝材料损耗率无效，请重新核价')
+    const raw = quantity * p4Number(row.caixing_unit_price_hkd ?? row.unit_price_hkd)
+    const base = dedicated && Math.abs(raw * (1 + (scrap ?? 0)) - cost) < .000051
+      ? raw : cost / (1 + (scrap ?? 0))
+    groups.get(group)!.push({
+      category: '车衣', customerGroup: 'fabric', taxTag: '', costKind: labor ? 'labor' : 'material',
+      description: p4Text(row.caixing_description) || p4CostDescription(row, '车衣材料'),
+      quantity, unit: p4Text(row.caixing_unit || row.unit) || 'Pc', scrap,
+      moq: p4Text(row.caixing_moq), leadTime: p4Text(row.caixing_lead_time),
+      baseCostHkd: base, customerCostHkd: base,
+    })
+  }
   if (Math.abs(itemizedTotal - clothesHkd) > 0.01) throw new Error('彩星直转被阻断：车衣明细金额与已审批车衣合计不一致')
+  const itemized: CaixingCostRow[] = []
+  groups.forEach((items, group) => {
+    if (group) itemized.push({ customerGroup: 'fabric', category: '车衣', taxTag: '', heading: true,
+      description: group, baseCostHkd: 0, customerCostHkd: 0 })
+    itemized.push(...items)
+  })
   return [
     ...itemized,
     ...(legacyHairHkd > 0 ? [{
@@ -2678,29 +2976,48 @@ function p4HairCostRows(artifact: P4InternalQuoteArtifact) {
   })
 }
 
-function p4AssemblyCostRows(artifact: P4InternalQuoteArtifact) {
-  return p4SectionCalculationRows(artifact, 'assembly').flatMap((row) => {
-    if (p4Text(row.kind) !== 'assembly_process') return []
-    const isPackout = p4Text(row.category) === 'packaging'
-    const category = isPackout ? '包装人工' : '装配工'
-    const costRow = p4DerivedCostRow(
-      row,
-      isPackout ? 'packout' : 'assembly',
-      category,
-      category,
-      'amount_hkd_pcs',
-    )
-    return costRow ? [costRow] : []
-  })
+function p4AssemblyCostRows(artifact: P4InternalQuoteArtifact): CaixingCostRow[] {
+  const groups = p4Rows(artifact.sections.assembly.calculation.group_summaries)
+  const lines = groups.length ? groups : p4SectionCalculationRows(artifact, 'assembly')
+    .filter(row => row.kind === 'assembly_process' || row.kind === 'assembly_manual_total')
+  const amounts = new Map<string, CaixingCostRow>()
+  for (const [index, line] of lines.entries()) {
+    const packout = line.category === 'packaging'
+    const group = p4Text(line.group)
+    const category = packout ? '包装人工' : '装配工'
+    const key = groups.length ? String(index) : JSON.stringify([category, line.source_path, group])
+    const amount = p4Number(line.amount_hkd_pcs)
+    if (!amount) continue
+    const row = amounts.get(key) ?? {
+      category, taxTag: '', description: group || category, customerGroup: packout ? 'packout' : 'assembly',
+      baseCostHkd: 0, customerCostHkd: 0,
+    }
+    row.baseCostHkd += amount
+    row.customerCostHkd += amount
+    amounts.set(key, row)
+  }
+  const results = [...amounts.values()]
+  const totals = p4SectionTotals(artifact, 'assembly')
+  for (const [group, field, category] of [['assembly', 'assembly_hkd', '装配工'], ['packout', 'packaging_hkd', '包装人工']] as const) {
+    if (totals[field] == null) continue
+    const approved = p4Number(totals[field])
+    const items = results.filter(row => row.customerGroup === group)
+    if (!items.length && approved > 0) {
+      results.push({ category, description: category, taxTag: '', customerGroup: group, baseCostHkd: approved, customerCostHkd: approved })
+    } else if (Math.abs(sumBy(items, row => row.baseCostHkd) - approved) > (items.length + 1) * .00005) {
+      throw new Error('彩星' + category + '分组与内部核算金额不一致，请核对装配报价')
+    }
+  }
+  return results
 }
 
-function p4DerivedCostRows(artifact: P4InternalQuoteArtifact, productType: CaixingProductType) {
+function p4DerivedCostRows(artifact: P4InternalQuoteArtifact) {
   return [
     ...p4EngineeringCostRows(artifact),
     ...p4ElectronicCostRows(artifact),
     ...p4SalesPackagingCostRows(artifact),
     ...p4PaintingCostRows(artifact),
-    ...p4SlushCostRows(artifact, productType),
+    ...p4CartonExtras(artifact),
     ...p4SewingCostRows(artifact),
     ...p4HairCostRows(artifact),
     ...p4AssemblyCostRows(artifact),
@@ -2805,7 +3122,7 @@ function automaticToolRows(artifact: P4InternalQuoteArtifact, productType: Caixi
       throw new Error(`彩星 Tool Plan 第 ${ref} 行与已审批啤机明细不一致，请重新核算`)
     }
     if (!fields.material_code) throw new Error(`请在啤机部为 Tool Plan 第 ${ref} 行「${source.material}」选择${productType === 'plush' ? '毛绒' : '塑胶'}客表材料编号`)
-    if (!fields.cycle_time_seconds) throw new Error(`请补齐啤机第 ${ref} 行的 22 小时成品件数及每啤出数`)
+    if (!fields.cycle_time_seconds) throw new Error(`请补齐啤机第 ${ref} 行的目标产量及每啤出数`)
     const mold = injection && pricedMolds.find(candidate => source.engineering_mold_id
       ? p4Text(candidate.mold_id) === p4Text(source.engineering_mold_id)
       : fields.tool_no && p4Text(candidate.mold_no) === fields.tool_no)
@@ -2839,7 +3156,7 @@ export function convertCaixingP4InternalQuote(
   }
   const productType = productTypeText as CaixingProductType
   const itemNo = p4RequiredText(caixing.item_number, '缺少 Item No.')
-  const itemName = p4RequiredText(caixing.item_name, '缺少 Item Description')
+  const itemName = p4RequiredText(p4Text(caixing.item_name) || artifact.productName, '缺少 Item Description')
   const quoteDate = p4Date(caixing.quote_date)
   const overrideValue = caixing.markup_rate_override
   const markupRateOverride = overrideValue === null || overrideValue === undefined || overrideValue === ''
@@ -2847,12 +3164,14 @@ export function convertCaixingP4InternalQuote(
   if (markupRateOverride !== undefined && (!Number.isFinite(markupRateOverride) || markupRateOverride < 0 || markupRateOverride > 1)) {
     throw new Error('彩星直转被阻断：本单加价比例必须在 0 到 1 之间')
   }
+  const factor = caixingFactor(pricing)
   const carton = p4PrimaryCarton(artifact)
+  carton.cartonPrice /= factor
 
   const manualRows = p4Rows(artifact.sections.molding.payload.caixing_tool_plan_rows)
   const automatic = !manualRows.length && /huaxing|华兴|華興/i.test(artifact.factoryAndWorkshop)
   const generated = automatic ? automaticToolRows(artifact, productType, itemNo) : undefined
-  const rawToolRows: Record<string, unknown>[] = generated?.rows ?? manualRows
+  const rawToolRows: Record<string, unknown>[] = includeSlushTools(artifact, generated?.rows ?? manualRows)
   if (rawToolRows.length === 0 || rawToolRows.length > (productType === 'plastic' ? 100 : 51)) {
     throw new Error(`彩星直转被阻断：${productType === 'plastic' ? '塑胶 Tool Plan 须在 1–100 行' : '车衣 Tool Plan 须在 1–51 行'}`)
   }
@@ -2863,7 +3182,15 @@ export function convertCaixingP4InternalQuote(
     ['injection', 'blow'].includes(p4Text(row.kind)) && p4Number(row.material_price_hkd_lb) > 0)
   const moldByRef = new Map<string, Record<string, unknown>>()
   const engineeringMolds = p4Rows(artifact.sections.engineering.payload.molds)
-  const savedPrices = savedToolingPricesByRef(engineeringMolds, rawToolRows, automatic)
+  // Releases before per-mold prices existed have only the frozen RMB cost and exchange rate.
+  const exchange = p4Number(p4Object(artifact.referenceSnapshot.fx).rmb_hkd)
+  const pricedMolds = engineeringMolds.map(mold => {
+    const cost = p4Number(mold.cost_rmb)
+    if (!automatic || hasSavedToolingPrice(mold) || p4Text(mold.caixing_tool_plan_ref)
+      || p4Number(mold.caixing_customer_mold_cost_hkd) !== 0 || cost <= 0 || exchange <= 0) return mold
+    return { ...mold, caixing_mold_price_mode: 'auto', caixing_customer_mold_cost_hkd: cost / exchange }
+  })
+  const savedPrices = savedToolingPricesByRef(pricedMolds, rawToolRows, automatic)
   const moldRows = generated ? [...generated.moldRefs.keys()] : engineeringMolds.filter(mold => !hasSavedToolingPrice(mold))
   moldRows.forEach((row, index) => {
     const ref = generated?.moldRefs.get(row) ?? p4Text(row.caixing_tool_plan_ref)
@@ -2892,6 +3219,21 @@ export function convertCaixingP4InternalQuote(
       }
     } else if (mold) {
       throw new Error(`彩星直转被阻断：工程模具 ${ref} 已填写客户模价，但 Tool Plan 对应行为空`)
+    }
+    if (processType === 'RC' && row.approvedSlush) {
+      const line = p4Object(row.approvedSlush)
+      const material = p4Text(line.material) || p4Text(row.material)
+      const daily = p4Number(line.daily_output_24h)
+      return {
+        lineNo: ref, name: p4Text(line.item), processType: 'RC', toolNo: p4Text(row.tool_no),
+        skuNo: p4Text(line.product_code) || itemNo, material, displayMaterial: material,
+        materialCode: /PVC/i.test(material) ? 14 : undefined, weightG: p4Number(line.weight_g),
+        machineTons: 'RC', setsPerShot: p4Number(row.up), partsPerShot: p4Number(row.cavities),
+        targetYield: daily, cycleSeconds: daily > 0 ? 86400 / daily : 0,
+        moldingCostHkd: p4NonNegative(line.amount_hkd, '搪胶金额无效') / factor,
+        materialCostHkd: 0, quotedSlushCost: true, moldCostHkd: 0,
+        customerMoldCostHkd, savedToolingCostHkd: savedPrice ?? undefined,
+      }
     }
     const machineSize = p4RequiredText(row.machine_size, `Tool Plan ${ref} 缺少 M/C Size`)
     const approvedMachineLabel = Boolean(generated && processType === 'IN' && !/^\d+(?:\.\d+)?$/.test(machineSize))
@@ -2933,8 +3275,7 @@ export function convertCaixingP4InternalQuote(
       : undefined
     const machineHourlyHkd = hasRawMachinePrice
       ? p4Positive(machinePriceInput, `Tool Plan ${ref} 内部啤机日价必须大于 0`)
-        / p4Positive(caixingOptionalRate(pricing, 'machine_hours_per_day', 24), '每日计价小时必须大于 0')
-        / p4Positive(caixingOptionalRate(pricing, 'machine_utilization_factor', 0.98), '啤机有效工时系数必须大于 0')
+        / caixingHours(pricing) / factor
       : undefined
     return {
       lineNo: ref,
@@ -2948,13 +3289,13 @@ export function convertCaixingP4InternalQuote(
       partsPerShot: p4Positive(row.cavities, `Tool Plan ${ref} Cav. 必须大于 0`),
       targetYield: 0,
       moldingCostHkd: quotedBlowCost
-        ? roundMoney(p4NonNegative(row.process_cost_hkd, `Tool Plan ${ref} 吹工及披锋须为非负数`) * piecesPerProduct)
+        ? roundMoney(p4NonNegative(row.process_cost_hkd, `Tool Plan ${ref} 吹工及披锋须为非负数`) * piecesPerProduct / factor)
         : machineHourlyHkd === undefined
         ? p4Positive(row.process_cost_hkd, `Tool Plan ${ref} Process Cost 必须大于 0`)
-        : roundMoney(piecesPerProduct * cycleSeconds / 3600 * machineHourlyHkd / up),
+        : piecesPerProduct * cycleSeconds / 3600 * machineHourlyHkd / up,
       materialCostHkd: materialUnitPriceHkdKg === undefined
         ? p4Positive(row.material_cost_hkd, `Tool Plan ${ref} Material Cost 必须大于 0`)
-        : roundMoney(piecesPerProduct * weightG / 1000 * materialUnitPriceHkdKg * (1 + caixingOptionalRate(pricing, 'tool_material_scrap_rate', 0.02))),
+        : piecesPerProduct * weightG / 1000 * materialUnitPriceHkdKg * (1 + caixingOptionalRate(pricing, 'tool_material_scrap_rate', 0.02)),
       materialUnitPriceHkdKg,
       machineHourlyHkd,
       cycleSeconds,
@@ -2974,7 +3315,8 @@ export function convertCaixingP4InternalQuote(
     if (!refs.has(ref)) throw new Error(`彩星直转被阻断：工程模具 ${ref} 未匹配 Tool Plan 行`)
   }
 
-  const costRows = p4DerivedCostRows(artifact, productType)
+  const costRows: CaixingCostRow[] = p4DerivedCostRows(artifact)
+    .map(row => ({ ...row, customerCostHkd: row.customerCostHkd / factor }))
 
   const metadata: CaixingQuoteMetadata = {
     itemNo,
@@ -2987,7 +3329,14 @@ export function convertCaixingP4InternalQuote(
     productTypeName: PRODUCT_TYPE_LABELS[productType],
     carton,
   }
+  const machineRates = new Map<string, number>()
+  for (const tariff of p4Rows(artifact.referenceSnapshot.machine_prices)) {
+    const size = caixingMachineSize(tariff.range)
+    const price = p4Number(tariff.shift_price_hkd)
+    if (Number(size) > 0 && price > 0) machineRates.set(size, price / caixingHours(pricing) / factor)
+  }
   const quoteData: CaixingQuoteData = {
+    machineRates,
     pricing,
     metadata,
     injectionRows,
@@ -3065,7 +3414,7 @@ export function createCaixingCustomerQuoteWorkbookFromTemplate(
   }
   let plushDecoNumberStyles: number[] | undefined
   if (result.productType === 'plush' && zip['xl/styles.xml']) {
-    const appended = appendTemplateGeneralNumberStyles(
+    const appended = appendTemplateNumberStyles(
       strFromU8(zip['xl/styles.xml']),
       [920, 923, 925, 929],
     )
@@ -3078,6 +3427,26 @@ export function createCaixingCustomerQuoteWorkbookFromTemplate(
   const templateSheets = result.productType === 'plush'
     ? CAIXING_PLUSH_TEMPLATE_SHEETS
     : CAIXING_PLASTIC_TEMPLATE_SHEETS
+
+  const data = firstSheet.quoteData
+  const fabricTotal = result.productType === 'plush' ? 41 : 31
+  extendDetailRows(zip, templateSheets.fabric, fabricTotal, Math.max(0, 8 + filterCustomerGroup(data.costRows, 'fabric').length - fabricTotal))
+  const plush = result.productType === 'plush'
+  const purchaseTotal = plush ? 32 : 26
+  extendDetailRows(zip, templateSheets.purchase, purchaseTotal, Math.max(0, 8 + filterCustomerGroup(data.costRows, 'purchase').length - purchaseTotal))
+  // Remove the sample workbook's internal notes and side calculations outside the customer columns.
+  for (const [sheet, refs] of [
+    [templateSheets.purchase, plush ? ['J9', 'J15'] : []],
+    [templateSheets.fabric, plush ? ['J25', 'K25', 'K27'] : []],
+    [templateSheets.packing, plush ? ['O7', 'R12', 'S12', 'T12', 'U12', 'O24', 'R30'] : ['O13', 'R31']],
+  ] as const) {
+    for (const ref of refs) patchesBySheet[sheet]!.push({ ref, value: null })
+    const numeric = sheet === templateSheets.packing ? /^[JL]/ : /^[EG]/
+    formatCaixingNumbers(zip, sheet, patchesBySheet[sheet]!, patch =>
+      numeric.test(patch.ref) && typeof patch.value === 'number' && Math.abs(patch.value * 100 - Math.round(patch.value * 100)) > .000001
+        ? (plush ? 187 : 185) : undefined)
+  }
+  patchProcessSummary(zip, data, patchesBySheet)
 
   Object.entries(patchesBySheet).forEach(([sheetName, patches]) => {
     const sheetPath = getTemplateSheetPath(zip, sheetName)
@@ -3092,7 +3461,8 @@ export function createCaixingCustomerQuoteWorkbookFromTemplate(
 
   const productImage = firstSheet.quoteData.image
   replaceTemplateSheetProductPictures(zip, templateSheets.deco, productImage)
-  replaceTemplateSheetProductPictures(zip, templateSheets.summary, productImage)
+  replaceTemplateSheetProductPictures(zip, templateSheets.summary, productImage, plush ? ['image5.png'] : [])
+  if (plush) replaceTemplateSheetProductPictures(zip, templateSheets.packing, undefined, ['image11.png'])
   delete zip['xl/media/image1.png']
   delete zip['xl/media/image2.png']
   delete zip['xl/media/image3.png']
@@ -3107,7 +3477,8 @@ export function createCaixingCustomerQuoteWorkbookFromTemplate(
   }
 
   if (zip['xl/workbook.xml']) {
-    zip['xl/workbook.xml'] = strToU8(forceTemplateRecalculation(strFromU8(zip['xl/workbook.xml'])))
+    const workbook = strFromU8(zip['xl/workbook.xml']).replace(/<definedName\b[^>]*>#REF!<\/definedName>/g, '')
+    zip['xl/workbook.xml'] = strToU8(forceTemplateRecalculation(workbook))
   }
 
   return zipSync(zip)
@@ -3142,17 +3513,17 @@ export function createCaixingCustomerQuoteWorkbook(result: CaixingConversionResu
 
   if (data.metadata.productType === 'plastic') {
     sheets.push(
-      buildCostSheet('Elect', 'SPECIAL / ELECTRONIC MATERIAL COST', electRows, data.summary.markupRate),
-      buildCostSheet('Purchase', 'PURCHASED PARTS COST', purchaseRows, data.summary.markupRate),
+      buildCostSheet('Elect', 'SPECIAL / ELECTRONIC MATERIAL COST', electRows, data),
+      buildCostSheet('Purchase', 'PURCHASED PARTS COST', purchaseRows, data),
       buildPackingSheet(data, packingRows),
-      buildCostSheet('Fabric', 'FABRIC COST', fabricRows, data.summary.markupRate),
+      buildCostSheet('Fabric', 'FABRIC COST', fabricRows, data),
     )
   } else {
     sheets.push(
-      buildCostSheet('Purchase', 'PURCHASED PARTS COST', purchaseRows, data.summary.markupRate),
-      buildCostSheet('Fabric', 'FABRIC / PLUSH COST', fabricRows, data.summary.markupRate),
+      buildCostSheet('Purchase', 'PURCHASED PARTS COST', purchaseRows, data),
+      buildCostSheet('Fabric', 'FABRIC / PLUSH COST', fabricRows, data),
       buildPackingSheet(data, packingRows),
-      buildCostSheet('Elect', 'SPECIAL / ELECTRONIC MATERIAL COST', electRows, data.summary.markupRate),
+      buildCostSheet('Elect', 'SPECIAL / ELECTRONIC MATERIAL COST', electRows, data),
     )
   }
 

@@ -995,6 +995,7 @@ class InternalQuotePaintingAllocation(BaseModel):
 
 
 class InternalQuoteImportConfirmRequest(BaseModel):
+    sewing_sheet: str | None = Field(default=None, min_length=1, max_length=100)
     painting_allocations: dict[str, InternalQuotePaintingAllocation | None] | None = Field(default=None, max_length=500)
     electronic_quote_target: str | None = Field(default=None, min_length=1, max_length=80)
     component_assignments: dict[str, str] = Field(default_factory=dict, max_length=5000)
@@ -1017,6 +1018,7 @@ class InternalQuotePaintingSourcePreview(BaseModel):
 
 
 class InternalQuoteImportPreviewOut(BaseModel):
+    sewing_options: list[dict[str, Any]] = Field(default_factory=list)
     painting_targets: list[dict[str, Any]] = Field(default_factory=list)
     painting_options: list[dict[str, Any]] = Field(default_factory=list)
     painting_style_row: int | None = None

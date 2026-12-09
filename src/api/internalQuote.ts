@@ -256,6 +256,7 @@ export interface ApiPaintingSource {
 
 export type PaintingAllocations = Record<string, { style_row: number; component_assignments?: Record<string, string> } | null>
 export interface ApiInternalQuoteImportPreview {
+  sewing_options?: Array<{ sheet_name: string; sku: string; row_count: number; group_count: number; total_hkd: string }>
   painting_targets?: Array<{ quote_id: string; quote_no: string; product_name: string; version_label: string; scenario_name: string; components: Array<{ id: string; name: string }> }>
   painting_options?: Array<{ row: number; code: string; name: string; detail_count: number; sheet_name?: string; source_row?: number; total_hkd?: string; image_count?: number; warnings?: string[]
     lines?: Array<{ key: string; label: string; source_row: number }> }>
@@ -1016,10 +1017,12 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       componentAssignments?: Record<string, string>,
       electronicQuoteTarget?: string,
       paintingAllocations?: PaintingAllocations,
+      sewingSheet?: string,
     ) {
       const response = await client.post<ApiInternalQuoteImportConfirm>(`/internal-quotes/${quoteId}/imports/${batchId}/confirm`, {
         revision,
         ...(componentAssignments ? { component_assignments: componentAssignments } : {}),
+        ...(sewingSheet ? { sewing_sheet: sewingSheet } : {}),
         ...(paintingAllocations ? { painting_allocations: paintingAllocations } : {}),
         ...(electronicQuoteTarget ? { electronic_quote_target: electronicQuoteTarget } : {}),
       })
