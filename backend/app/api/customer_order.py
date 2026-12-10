@@ -565,6 +565,13 @@ def _record_export_audit(
     output: bytes,
     file_name: str,
 ) -> CustomerOrderExportAudit:
+    preview_version = str(preview.get("preview_schema_version") or "")
+    version_limit = CustomerOrderExportAudit.__table__.c.preview_schema_version.type.length
+    if len(preview_version) > version_limit:
+        # Composite parser versions can exceed the legacy VARCHAR width that
+        # SQLite does not enforce. Keep an identifier for the full version
+        # without changing the already-confirmed preview fingerprint.
+        preview_version = "sha256:" + sha256(preview_version.encode("utf-8")).hexdigest()
     audit = CustomerOrderExportAudit(
         id=f"customer-order-export-{uuid4().hex}",
         actor_user_id=current_user.id,
@@ -573,7 +580,7 @@ def _record_export_audit(
         factory_id=str(preview.get("factory_id") or ""),
         customer_code=str(preview.get("customer_code") or ""),
         received_date=received_date.strip(),
-        preview_schema_version=str(preview.get("preview_schema_version") or ""),
+        preview_schema_version=preview_version,
         preview_fingerprint=preview_fingerprint,
         po_file_names_json=json.dumps(preview.get("po_file_names", []), ensure_ascii=False),
         source_po_sha256s_json=json.dumps(preview.get("source_po_sha256s", [])),
