@@ -101,17 +101,7 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   background: var(--ng-tile);
   box-shadow: var(--ng-edge), 2px 5px 9px -3px #1117179c;
 }
-.rr-auth .ng-logo > svg { display: block; width: 100%; height: auto; }
-.rr-auth .ng-logo :is(.hd-mark, .hd-wordmark, .hd-sheen, .hd-word-sheen, .hd-ambient) {
-  animation-play-state: paused;
-}
-/* Preserve the official 16-second timeline on deliberate pointer hover. */
-@media (min-width: 900px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .rr-auth .ng-brand:not([data-hidden]) .ng-logo:hover
-    :is(.hd-mark, .hd-wordmark, .hd-sheen, .hd-word-sheen, .hd-ambient) {
-    animation-play-state: running;
-  }
-}
+.rr-auth .ng-logo > img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .rr-auth .ng-brand-name { min-width: 0; }
 .rr-auth .ng-brand-word {
   font: 680 clamp(18px, 1.75vw, 21px)/1.12 "Segoe UI Variable Display", "Segoe UI", sans-serif;
@@ -137,21 +127,6 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   margin-inline: -14px;
   translate: 0 -9px;
 }
-.rr-auth .ng-motion-toggle {
-  position: absolute;
-  z-index: 3;
-  inset: auto 18px 12px auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  min-height: 44px;
-  padding: 0;
-  border-radius: 12px;
-  color: #b7c9bd;
-}
-.rr-auth .ng-motion-toggle:hover { color: #edf6ee; background: #cfe8da11; }
-.rr-auth .ng-motion-toggle:focus-visible { outline-color: #a8e0bd; }
 
 /* The sheet has one common left axis for the segmenter, title and controls. */
 .rr-auth .ng-panel {
@@ -429,7 +404,6 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   .rr-auth .ng-heading { width: fit-content; max-width: 68%; margin: 0; font-size: clamp(19px, 4.5vw, 26px); letter-spacing: 0; }
   .rr-auth .ng-heading span { margin-top: 2px; }
   .rr-auth .ng-art { position: absolute; top: 60%; right: 7px; width: clamp(132px, 45%, 228px); height: 78%; margin: 0; translate: 0 -50%; pointer-events: none; }
-  .rr-auth .ng-motion-toggle { inset: 5px 9px auto auto; }
   .rr-auth .ng-panel { padding: 19px clamp(17px, 5.5vw, 34px) 16px; }
   .rr-auth .ng-form-region { padding: 18px 0 9px; }
   .rr-auth .ng-form-header { margin-bottom: 15px; }
