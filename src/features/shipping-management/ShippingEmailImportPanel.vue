@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ChevronDown, CloudUpload, RefreshCw, Trash2, UserRound } from '@lucide/vue'
 import { isAxiosError } from 'axios'
 import {
@@ -8,31 +8,54 @@ import {
   generateShippingDocs,
   getShippingMailAccount,
   getShippingMailBatch,
+  importShippingPackingSchedule,
   listShippingMailBatches,
   listShippingMailRuns,
-  previewShippingMail,
   searchScheduleProducts,
   saveShippingMailAccount,
   syncShippingMailAccount,
   testShippingMailAccount,
   type ShippingMailAccount,
   type ShippingMailBatch,
+  type ShippingMailBatchItem,
   type ShippingMailLine,
   type ShippingMailPreview,
   type ShippingMailSyncRun,
 } from '@/api/shippingMail'
 import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuidHex } from '@/lib/randomUuid'
-import { SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from './contracts'
+import { SHIPPING_FACTORY_IDS, shippingFactoryProfiles, supportsW217 } from './contracts'
+import { queuePackingLines } from './packingImportQueue'
+import ShippingCfsImagePreview from './ShippingCfsImagePreview.vue'
 
 const props = defineProps<{ factoryId: string }>()
-const emit = defineEmits<{ notify: [message: string]; 'open-module': [page: 'so' | 'truck' | 'supplement' | 'customs']; 'open-w217': [taskId: string]; 'select-factory': [factoryId: string] }>()
+const emit = defineEmits<{
+  notify: [message: string]
+  'open-module': [page: 'so' | 'truck' | 'supplement' | 'customs', taskId?: string]
+  'open-w217': [taskId?: string]
+  'open-schedule': [taskIds: string[]]
+  'select-factory': [factoryId: string]
+}>()
 
+const acceptedExtensions = '.eml,.pdf,.docx,.xls,.xlsx,.xlsm,.txt,.png,.jpg,.jpeg,.webp'
+const supportedExtensions = new Set(acceptedExtensions.split(','))
+const clipboardImageExtensions: Record<string, string> = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp' }
+const ALL_CFS_ROWS = 'all'
+const legacyCfsBookingWarnings = new Set([
+  '图片含多个订舱号，创建出货单时请按订舱号分别上传。',
+  '图片含多个订舱号，请核对明细后按订舱号分别导入出货单。',
+])
 const selectedFiles = ref<File[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
+const pasteArea = ref<HTMLDivElement | null>(null)
+const readingClipboard = ref(false)
 const recordsOpen = ref(false)
+const recordsError = ref('')
 const selectedBatchId = ref('')
-const selectedBatchItem = ref<{ id: string; status: string; task_ids: string[] } | null>(null)
+const selectedBatchItem = ref<ShippingMailBatchItem | null>(null)
+const parsedBatchItems = ref<ShippingMailBatchItem[]>([])
+const newlyParsedItemIds = ref<Set<string>>(new Set())
+const selectedCfsBooking = ref('')
 const pendingBatchDelete = ref('')
 const deletingBatch = ref(false)
 const batchLoading = ref(false)
@@ -62,6 +85,7 @@ const latestSyncRun = ref<ShippingMailSyncRun | null>(null)
 const syncError = ref('')
 const syncInProgress = computed(() => syncing.value || latestSyncRun.value?.status === 'running')
 let mailboxScope = 0
+let batchListRequest = 0
 let draftSourceVersion = 0
 let syncRunRequest = 0
 let syncPollTimer: ReturnType<typeof setTimeout> | undefined
@@ -121,7 +145,7 @@ const statusDot: Record<string, string> = {
 const items = computed<ShippingMailLine[]>(() => {
   const parsed = previews.value.flatMap((preview) => preview.items ?? [])
   if (parsed.length) return parsed
-  return selectedBatchId.value ? [] : demoPackingList
+  return selectedBatchId.value || selectedFiles.value.length ? [] : demoPackingList
 })
 
 const recordRows = computed(() => {
@@ -138,9 +162,31 @@ const recordRows = computed(() => {
 
 const tableName = computed(() => `${summary.terminal || '待定码头'}SO排期表`)
 
-const warnings = computed(() => [...new Set(previews.value.flatMap((preview) => preview.warnings ?? []))])
-
-const canConfirm = computed(() => selectedFiles.value.length > 0)
+const recognizedImages = computed(() => previews.value.flatMap(preview =>
+  (preview.attachments ?? []).filter(attachment => attachment.kind === 'image' && attachment.text),
+))
+const cfsTables = computed(() => previews.value.flatMap(preview =>
+  (preview.attachments ?? []).filter(attachment => attachment.layout === 'cfs_packing_list')
+    .map(attachment => ({ ...attachment, rows: preview.items ?? [] })),
+))
+const hasCfsTable = computed(() => cfsTables.value.length > 0)
+const warnings = computed(() => [...new Set(previews.value.flatMap(preview => preview.warnings ?? []))]
+  .filter(warning => !hasCfsTable.value || !legacyCfsBookingWarnings.has(warning)))
+const cfsRows = computed(() => cfsTables.value.flatMap(table => table.rows))
+const cfsBookings = computed(() => {
+  const bookings = new Map<string, ShippingMailLine[]>()
+  for (const line of cfsRows.value) {
+    const booking = line.booking_no?.trim()
+    if (booking) bookings.set(booking, [...(bookings.get(booking) ?? []), line])
+  }
+  return bookings
+})
+const selectedCfsLines = computed(() => selectedCfsBooking.value === ALL_CFS_ROWS
+  ? cfsRows.value
+  : cfsBookings.value.get(selectedCfsBooking.value) ?? [])
+const packingScheduleRowCount = computed(() => selectedBatchItem.value?.packing_schedule_rows ?? 0)
+const linkedScheduleTaskIds = computed(() => selectedBatchItem.value?.status === 'confirmed'
+  ? selectedBatchItem.value.task_ids ?? [] : [])
 
 function previewMessage(title: string) {
   emit('notify', `界面预览：${title}尚未接入后端接口。`)
@@ -282,6 +328,7 @@ async function syncNow() {
 
 watch(() => props.factoryId, () => {
   const scope = ++mailboxScope
+  readingClipboard.value = false
   clearTimeout(syncPollTimer)
   latestSyncRun.value = null
   syncError.value = ''
@@ -298,22 +345,104 @@ watch(() => props.factoryId, () => {
   selectedBatchIds.value = []
   void loadAccount()
   void loadLatestSyncRun(scope)
-  if (recordsOpen.value) void loadBatches()
+  void loadBatches()
 }, { immediate: true })
 
+onMounted(() => window.addEventListener('paste', onPaste))
 onUnmounted(() => {
+  window.removeEventListener('paste', onPaste)
   mailboxScope++
   draftSourceVersion++
   clearTimeout(syncPollTimer)
 })
 
 function onFileChange(event: Event) {
-  const files = [...((event.target as HTMLInputElement).files ?? [])]
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
   setFiles(files)
 }
 
 function onDrop(event: DragEvent) {
   setFiles([...(event.dataTransfer?.files ?? [])])
+}
+
+function fileExtension(filename: string) {
+  return /\.[^.]+$/.exec(filename.toLowerCase())?.[0] ?? ''
+}
+
+function importClipboardFiles(files: File[]) {
+  setFiles(files.map((file, index) => {
+    const extension = clipboardImageExtensions[file.type]
+    if (!extension || supportedExtensions.has(fileExtension(file.name))) return file
+    return new File([file], `粘贴图片${files.length > 1 ? index + 1 : ''}${extension}`, { type: file.type })
+  }))
+}
+
+async function pasteClipboardImages() {
+  if (submittingModule.value || readingClipboard.value) return
+  pasteArea.value?.focus()
+  if (!navigator.clipboard?.read) {
+    loadError.value = '请在虚线框内按 Ctrl+V 粘贴截图。'
+    return
+  }
+
+  const scope = mailboxScope
+  const source = draftSourceVersion
+  readingClipboard.value = true
+  loadError.value = ''
+  try {
+    const items = await navigator.clipboard.read()
+    const files = await Promise.all(items.flatMap(item => {
+      const type = item.types.find(type => clipboardImageExtensions[type])
+      return type ? [item.getType(type).then(blob => new File([blob], 'clipboard', { type }))] : []
+    }))
+    if (scope !== mailboxScope || source !== draftSourceVersion) return
+    if (!files.length) {
+      loadError.value = '剪贴板里没有可识别的图片。请复制截图后再粘贴。'
+      return
+    }
+    importClipboardFiles(files)
+  } catch {
+    if (scope === mailboxScope && source === draftSourceVersion) {
+      loadError.value = '浏览器无法通过按钮读取剪贴板，请在虚线框内按 Ctrl+V 粘贴截图。'
+    }
+  } finally {
+    if (scope === mailboxScope) readingClipboard.value = false
+  }
+}
+
+function onPaste(event: ClipboardEvent) {
+  const data = event.clipboardData
+  if (!data || event.defaultPrevented || submittingModule.value) return
+  if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]')) return
+
+  let files = Array.from(data.files ?? [])
+  if (!files.length) {
+    files = Array.from(data.items ?? []).flatMap(item => {
+      const file = item.kind === 'file' ? item.getAsFile() : null
+      return file ? [file] : []
+    })
+  }
+  if (files.length) {
+    event.preventDefault()
+    importClipboardFiles(files)
+    return
+  }
+
+  const text = data.getData('text/plain').trim()
+  if (!text) return
+  event.preventDefault()
+  if (text.split(/\r?\n/).every(line => /^(?:file:\/\/|[a-z]:[\\/]|\\\\)/i.test(line.trim()))) {
+    loadError.value = '剪贴板中只有文件路径。请把原文件拖进上传区，或点击上传。'
+    return
+  }
+  const file = new File([text], '粘贴文档.txt', { type: 'text/plain' })
+  if (file.size > 1_000_000) {
+    loadError.value = '粘贴文字超过 1 MB，请分段复制。'
+    return
+  }
+  setFiles([file])
 }
 
 function resetSummary() {
@@ -326,6 +455,9 @@ function resetDraftSource(files: File[] = []) {
   previews.value = []
   selectedBatchId.value = ''
   selectedBatchItem.value = null
+  parsedBatchItems.value = []
+  newlyParsedItemIds.value = new Set()
+  selectedCfsBooking.value = ''
   confirmedTaskId.value = ''
   scheduleSuppliedPo.value = false
   parsing.value = false
@@ -337,9 +469,14 @@ function resetDraftSource(files: File[] = []) {
 }
 
 function setFiles(files: File[]) {
-  if (submittingModule.value) return
-  if (!files.length) {
-    resetDraftSource()
+  if (submittingModule.value || !files.length) return
+  if (files.length > 20) {
+    loadError.value = '一次最多解析 20 个文件。'
+    return
+  }
+  const unsupported = files.find(file => !supportedExtensions.has(fileExtension(file.name)))
+  if (unsupported) {
+    loadError.value = `无法解析 ${unsupported.name}。请选择 .eml、PDF、DOCX、Excel、TXT、PNG、JPG 或 WebP。`
     return
   }
   emit('notify', `已选择 ${files.length} 个文件，正在自动解析…`)
@@ -371,6 +508,7 @@ async function fillPoFromSchedule() {
 }
 
 function applyFields(preview: ShippingMailPreview) {
+  if (preview.attachments?.some(attachment => attachment.review_only)) return
   const fields = preview.fields ?? {}
   const str = (key: string) => (typeof fields[key] === 'string' ? (fields[key] as string) : '')
   const tails = fields.contract_tails
@@ -399,6 +537,13 @@ function applyFields(preview: ShippingMailPreview) {
       scheduleSuppliedPo.value = false
     }
   }
+  const firstLine = preview.items?.[0]
+  if (firstLine) {
+    if (!summary.bookingNo) summary.bookingNo = String(firstLine.booking_no || '').trim()
+    if (!summary.containerSo) summary.containerSo = String(firstLine.booking_no || '').trim()
+    if (!summary.contractNo) summary.contractNo = String(firstLine.contract_no || firstLine.customer_po || '').trim()
+    if (!summary.poNo) summary.poNo = String(firstLine.customer_po || '').trim()
+  }
   if (!summary.brandName) summary.brandName = str('brand') || str('brand_name') || str('customer')
   if (!summary.containerType) summary.containerType = str('container_type')
   if (!summary.bookingDate) summary.bookingDate = str('cutoff_date') || str('si_deadline') || str('booking_date') || str('planned_ship_date')
@@ -406,20 +551,25 @@ function applyFields(preview: ShippingMailPreview) {
 }
 
 async function parseSelected(files = selectedFiles.value) {
-  if (submittingModule.value) return
+  if (submittingModule.value || (parsing.value && files === selectedFiles.value)) return
   if (!files.length) {
-    emit('notify', '请先选择 .eml 邮件或扫描件（PDF / Word / Excel）。')
+    emit('notify', '请先粘贴、拖入或上传邮件、文档或图片。')
     return
   }
   const source = resetDraftSource(files)
   const factoryId = props.factoryId
   parsing.value = true
   try {
-    const results = await Promise.all(files.map((file) => previewShippingMail(factoryId, file)))
+    const result = await createShippingMailBatch(factoryId, files)
     if (source !== draftSourceVersion) return
-    previews.value = results
-    for (const preview of results) applyFields(preview)
-    emit('notify', `解析完成：${results.length} 个文件，${items.value.length} 行货物明细。`)
+    const stored = [...result.items, ...(result.existing_items ?? [])]
+    newlyParsedItemIds.value = new Set(result.items.map(item => item.id))
+    setStoredItems(stored, result.batch?.id ?? '')
+    recordsOpen.value = true
+    if (result.batch) batches.value = [result.batch, ...batches.value.filter(batch => batch.id !== result.batch?.id)]
+    await loadBatches()
+    if (source !== draftSourceVersion) return
+    emit('notify', stored.length ? `解析记录中已有 ${stored.length} 份资料，可打开查看。` : '没有可查看的解析结果。')
   } catch (error) {
     if (source !== draftSourceVersion) return
     loadError.value = getApiErrorMessage(error)
@@ -429,59 +579,68 @@ async function parseSelected(files = selectedFiles.value) {
   }
 }
 
-const missingBooking = computed(() => previews.value.length > 0 && !summary.bookingNo && !summary.contractNo)
+function useStoredItem(item: ShippingMailBatchItem) {
+  resetSummary()
+  scheduleSuppliedPo.value = false
+  createError.value = ''
+  selectedBatchId.value = item.batch_id || selectedBatchId.value
+  selectedBatchItem.value = item
+  confirmedTaskId.value = item.status === 'confirmed' ? String(item.task_ids?.[0] || '') : ''
+  const rows = item.items ?? []
+  const attachments = item.attachments?.length ? item.attachments : (
+    item.status === 'needs_review' && rows.some(line => line.booking_no)
+      ? [{ filename: item.filename, kind: 'image', layout: 'cfs_packing_list' as const, review_only: true }]
+      : []
+  )
+  const preview = {
+    filename: item.filename, fields: item.fields ?? {}, items: rows, attachments,
+    warnings: item.warnings ?? [], status: item.status,
+  }
+  previews.value = [preview]
+  selectedCfsBooking.value = cfsRows.value.length ? ALL_CFS_ROWS : ''
+  applyFields(preview)
+}
+
+function setStoredItems(items: ShippingMailBatchItem[], batchId: string) {
+  selectedBatchId.value = batchId
+  parsedBatchItems.value = items
+  const first = items[0]
+  if (first) useStoredItem(first)
+}
+
+function selectStoredItem(event: Event) {
+  const id = (event.target as HTMLSelectElement).value
+  const item = parsedBatchItems.value.find(entry => entry.id === id)
+  if (item) {
+    draftSourceVersion++
+    useStoredItem(item)
+  }
+}
+
+const missingBooking = computed(() => previews.value.length > 0 && !hasCfsTable.value && !packingScheduleRowCount.value && !summary.bookingNo && !summary.contractNo)
 
 async function ensureConfirmedTask(modules?: string[], { includeSchedulePo = true } = {}): Promise<string | null> {
-  if (selectedBatchId.value && !selectedBatchItem.value) {
-    createError.value = '请先重新打开有邮件明细的解析记录，再创建单据。'
+  if (hasCfsTable.value) return null
+  const item = selectedBatchItem.value
+  if (!selectedBatchId.value || !item) {
+    createError.value = selectedBatchId.value
+      ? '请先重新打开有邮件明细的解析记录，再创建单据。'
+      : '请先上传并解析邮件或附件，再创建单据。'
     return null
   }
   if (confirmedTaskId.value) return confirmedTaskId.value
-  const scope = mailboxScope
-  const source = draftSourceVersion
-  const factoryId = props.factoryId
-  createError.value = ''
-  if (selectedBatchId.value && selectedBatchItem.value) {
-    const item = selectedBatchItem.value
-    if (item.status === 'confirmed') {
-      confirmedTaskId.value = String(item.task_ids[0] || '')
-      if (confirmedTaskId.value) return confirmedTaskId.value
-      createError.value = '该解析记录已确认，但没有关联排期'
-      return null
-    }
-    if (item.status !== 'pending') {
-      createError.value = `该解析记录状态为 ${item.status}，不能创建`
-      return null
-    }
-    confirming.value = true
-    try {
-      const confirmed = await confirmShippingMailBatch(selectedBatchId.value, factoryId, [item.id], {}, modules)
-      if (source !== draftSourceVersion) return null
-      const taskId = String((confirmed.tasks?.[0] as { id?: string } | undefined)?.id || '')
-      confirmedTaskId.value = taskId
-      selectedBatchItem.value = { ...item, status: 'confirmed', task_ids: taskId ? [taskId] : [] }
-      emit('notify', '已确认该解析记录并生成排期。')
-      await loadBatches()
-      return taskId || null
-    } catch (error) {
-      if (source === draftSourceVersion) createError.value = `创建失败：${getApiErrorMessage(error)}`
-      return null
-    } finally {
-      if (scope === mailboxScope) confirming.value = false
-    }
-  }
-  if (!canConfirm.value) {
-    createError.value = '请先上传并解析邮件或附件，再创建单据。'
-    return null
-  }
-  if (!previews.value.length) {
-    createError.value = '请先上传并解析邮件，再创建单据。'
+  if (item.status !== 'pending') {
+    createError.value = '此解析记录暂时无法生成排期，请核对识别结果。'
     return null
   }
   if (!summary.bookingNo) {
     createError.value = '没有识别到订舱号/订舱信息，无法创建排期；请上传订舱确认邮件，或在上方补填订舱号后再试。'
     return null
   }
+  const scope = mailboxScope
+  const source = draftSourceVersion
+  const factoryId = props.factoryId
+  createError.value = ''
   const overrides = {
     so_number: summary.bookingNo.trim(),
     contract_no: summary.contractNo.trim(),
@@ -500,15 +659,15 @@ async function ensureConfirmedTask(modules?: string[], { includeSchedulePo = tru
   }
   confirming.value = true
   try {
-    const created = await createShippingMailBatch(factoryId, selectedFiles.value)
-    if (source !== draftSourceVersion) return null
-    const pending = created.items.filter((item) => item.status === 'pending').map((item) => item.id)
-    if (!pending.length) throw new Error('没有可确认的邮件')
-    const confirmed = await confirmShippingMailBatch(created.batch.id, factoryId, pending, overrides, modules)
+    const changes = newlyParsedItemIds.value.has(item.id) ? overrides : {}
+    const confirmed = await confirmShippingMailBatch(selectedBatchId.value, factoryId, [item.id], changes, modules)
     if (source !== draftSourceVersion) return null
     const taskId = String((confirmed.tasks?.[0] as { id?: string } | undefined)?.id || '')
     confirmedTaskId.value = taskId
-    emit('notify', `已创建 ${pending.length} 条 SO 排期（${tableName.value}）。`)
+    const confirmedItem = { ...item, status: 'confirmed', task_ids: taskId ? [taskId] : [] }
+    selectedBatchItem.value = confirmedItem
+    parsedBatchItems.value = parsedBatchItems.value.map(entry => entry.id === item.id ? confirmedItem : entry)
+    emit('notify', '已确认该解析记录并生成排期。')
     await loadBatches()
     return taskId || null
   } catch (error) {
@@ -520,14 +679,26 @@ async function ensureConfirmedTask(modules?: string[], { includeSchedulePo = tru
 }
 
 async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs' | 'w217') {
-  if (moduleCreationBusy.value || (target === 'w217' && props.factoryId !== 'huaxing')) return
+  if (moduleCreationBusy.value || (target === 'w217' && !supportsW217(props.factoryId))) return
+  const queueTarget = target === 'so' ? 'cabinet' : target === 'w217' ? 'w217' : target === 'truck' ? 'truck' : null
+  if (hasCfsTable.value) {
+    const lines = selectedCfsLines.value
+    if (!queueTarget || !lines.length) {
+      createError.value = queueTarget ? '此记录没有可导入的 CFS 明细。' : '请为 CFS 明细选择出货单或 W 车。'
+      return
+    }
+    queuePackingLines(props.factoryId, lines, queueTarget)
+    if (target === 'w217') emit('open-w217')
+    else if (target === 'so' || target === 'truck') emit('open-module', target)
+    return
+  }
   const scope = mailboxScope
   const source = draftSourceVersion
   const factoryId = props.factoryId
   const module = target === 'w217' ? 'so' : target
   creatingModule.value = true
   try {
-    const taskId = await ensureConfirmedTask(module === 'customs' ? undefined : [module], { includeSchedulePo: target !== 'w217' })
+    const taskId = await ensureConfirmedTask(undefined, { includeSchedulePo: target !== 'w217' })
     if (!taskId || source !== draftSourceVersion) return
     if (module !== 'customs') {
       const result = await generateShippingDocs(factoryId, taskId, [module])
@@ -535,7 +706,7 @@ async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs' | 
       if (target !== 'w217') emit('notify', result.docs.length ? `已创建 ${result.docs.length} 份文件。` : '文件已存在，正在打开模块。')
     }
     if (target === 'w217') emit('open-w217', taskId)
-    else emit('open-module', module)
+    else emit('open-module', module, taskId)
   } catch (error) {
     if (source === draftSourceVersion) createError.value = `创建失败：${getApiErrorMessage(error)}`
   } finally {
@@ -543,8 +714,37 @@ async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs' | 
   }
 }
 
-async function confirmCreate() {
-  if (!moduleCreationBusy.value) await ensureConfirmedTask()
+async function importFactorySchedule() {
+  if (moduleCreationBusy.value) return
+  if (linkedScheduleTaskIds.value.length) {
+    emit('open-schedule', linkedScheduleTaskIds.value)
+    return
+  }
+  const item = selectedBatchItem.value
+  if (!packingScheduleRowCount.value || !item || !selectedBatchId.value) {
+    const source = draftSourceVersion
+    const taskId = await ensureConfirmedTask()
+    if (taskId && source === draftSourceVersion) emit('open-schedule', [taskId])
+    return
+  }
+
+  const scope = mailboxScope
+  const source = draftSourceVersion
+  const rowCount = packingScheduleRowCount.value
+  createError.value = ''
+  confirming.value = true
+  try {
+    const result = await importShippingPackingSchedule(selectedBatchId.value, props.factoryId, item.id)
+    if (source !== draftSourceVersion) return
+    const taskIds = result.tasks.map(task => String(task.id || '')).filter(Boolean)
+    if (!taskIds.length) throw new Error('没有收到工厂排期编号')
+    emit('notify', `已导入 ${rowCount} 行明细，共 ${taskIds.length} 组工厂排期。`)
+    emit('open-schedule', taskIds)
+  } catch (error) {
+    if (source === draftSourceVersion) createError.value = `工厂排期导入失败：${getApiErrorMessage(error)}`
+  } finally {
+    if (scope === mailboxScope) confirming.value = false
+  }
 }
 
 function onSummaryInput(key: keyof typeof summary) {
@@ -559,25 +759,11 @@ async function openBatch(batchId: string) {
   try {
     const detail = await getShippingMailBatch(props.factoryId, batchId)
     if (source !== draftSourceVersion) return
-    const item = detail.items[0]
-    if (!item) {
+    if (!detail.items.length) {
       loadError.value = '该解析记录没有邮件明细'
-      previews.value = []
       return
     }
-    previews.value = [{
-      filename: item.filename,
-      fields: item.fields ?? {},
-      items: item.items ?? [],
-      warnings: item.warnings ?? [],
-      attachments: [],
-      rule_trace: [],
-      status: item.status,
-      parser_version: '',
-    } as ShippingMailPreview]
-    selectedBatchItem.value = { id: item.id, status: item.status, task_ids: item.task_ids ?? [] }
-    confirmedTaskId.value = item.status === 'confirmed' ? String(item.task_ids?.[0] || '') : ''
-    applyFields(previews.value[0])
+    setStoredItems(detail.items, batchId)
     createError.value = ''
     loadError.value = ''
   } catch (error) {
@@ -587,43 +773,21 @@ async function openBatch(batchId: string) {
   }
 }
 
-async function createFromBatch(batchId: string, module: 'so' | 'truck' | 'supplement' | 'customs') {
+async function createFromBatch(batchId: string, module: 'so' | 'truck' | 'supplement' | 'customs' | 'w217') {
   if (!batchId || moduleCreationBusy.value) return
   const scope = mailboxScope
-  const factoryId = props.factoryId
-  creatingModule.value = true
-  createError.value = ''
-  try {
-    const detail = await getShippingMailBatch(factoryId, batchId)
-    if (scope !== mailboxScope) return
-    const item = detail.items[0]
-    if (!item) throw new Error('该解析记录没有邮件明细')
-    let taskId = item.status === 'confirmed' ? String(item.task_ids?.[0] || '') : ''
-    if (!taskId) {
-      if (item.status !== 'pending') throw new Error(`该记录状态为 ${item.status}，不能创建`)
-      const confirmed = await confirmShippingMailBatch(batchId, factoryId, [item.id])
-      if (scope !== mailboxScope) return
-      taskId = String((confirmed.tasks?.[0] as { id?: string } | undefined)?.id || '')
-    }
-    if (!taskId) throw new Error('没有生成排期任务')
-    if (module !== 'customs') {
-      await generateShippingDocs(factoryId, taskId, [module])
-      if (scope !== mailboxScope) return
-    }
-    await loadBatches()
-    if (scope !== mailboxScope) return
-    emit('open-module', module)
-    emit('notify', '已从解析记录创建单据。')
-  } catch (error) {
-    if (scope === mailboxScope) createError.value = `创建失败：${getApiErrorMessage(error)}`
-  } finally {
-    if (scope === mailboxScope) creatingModule.value = false
+  await openBatch(batchId)
+  if (scope !== mailboxScope || selectedBatchId.value !== batchId || !selectedBatchItem.value) return
+  if (parsedBatchItems.value.length > 1) {
+    emit('notify', '请在识别结果中选择文件，再导入出货单。')
+    return
   }
+  await createModule(module)
 }
 
 function onCreateFromRecord(event: Event, batchId: string) {
   const select = event.target as HTMLSelectElement
-  const module = select.value as 'so' | 'truck' | 'supplement' | 'customs' | ''
+  const module = select.value as 'so' | 'truck' | 'supplement' | 'customs' | 'w217' | ''
   select.value = ''
   if (module) void createFromBatch(batchId, module)
 }
@@ -653,15 +817,16 @@ async function confirmDeleteBatch(batchId: string) {
 
 async function loadBatches() {
   const scope = mailboxScope
+  const request = ++batchListRequest
+  recordsError.value = ''
   try {
     const result = await listShippingMailBatches(props.factoryId)
-    if (scope !== mailboxScope) return
+    if (scope !== mailboxScope || request !== batchListRequest) return
     batches.value = result
     const ids = new Set(batches.value.map((batch) => batch.id))
     selectedBatchIds.value = selectedBatchIds.value.filter((id) => ids.has(id))
-    loadError.value = ''
   } catch (error) {
-    if (scope === mailboxScope) loadError.value = getApiErrorMessage(error)
+    if (scope === mailboxScope && request === batchListRequest) recordsError.value = getApiErrorMessage(error)
   }
 }
 
@@ -753,7 +918,7 @@ async function refreshRecords() {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="min-w-0">
         <h2 class="text-[16px] font-bold tracking-[-0.02em] text-emerald-950">邮件导入</h2>
-        <p class="mt-0.5 text-[11px] text-slate-500">上传 .eml 或扫描件，自动识别合同号、航次、码头并生成 SO 排期表。</p>
+        <p class="mt-0.5 text-[11px] text-slate-500">识别订舱号、合同号和航次等资料，核对后生成 SO 排期表。</p>
       </div>
       <span class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-900">
         <UserRound class="size-3.5" aria-hidden="true" />查看员 admin
@@ -762,23 +927,43 @@ async function refreshRecords() {
 
     <section class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="上传邮件">
       <div
-        class="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-emerald-300/70 bg-emerald-50/40 px-4 py-8 text-center transition hover:border-emerald-400 hover:bg-emerald-100/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
-        role="button"
+        ref="pasteArea"
+        class="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-emerald-300/70 bg-emerald-50/40 px-4 py-6 text-center focus-within:border-emerald-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
+        :class="{ 'cursor-pointer': !submittingModule }"
+        role="group"
         tabindex="0"
-        aria-label="拖拽或点击上传邮件与扫描件"
+        aria-label="选择、粘贴或拖入邮件、文档和图片"
         :aria-disabled="submittingModule || undefined"
         @click="openFilePicker"
-        @keydown.enter.prevent="openFilePicker"
-        @keydown.space.prevent="openFilePicker"
+        @keydown.enter.self.prevent="openFilePicker"
+        @keydown.space.self.prevent="openFilePicker"
         @dragover.prevent
         @drop.prevent="onDrop"
       >
         <span class="flex size-12 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
           <CloudUpload class="size-7" aria-hidden="true" />
         </span>
-        <p class="mt-3 text-[13px] font-semibold text-emerald-950">将邮件或扫描件拖到此处，或点击上传（支持多封）</p>
-        <p class="mt-1 text-[11px] text-emerald-800/60">支持 .eml / PDF / Word / Excel；扫描件需可提取文本或人工补录。</p>
-        <input ref="fileInput" type="file" accept=".eml,.pdf,.docx,.xlsx,.xlsm" multiple class="hidden" :disabled="submittingModule" @change="onFileChange">
+        <p class="mt-3 text-[13px] font-semibold text-emerald-950">点击选择文件，按 Ctrl+V 粘贴文档或截图，也可拖入文件</p>
+        <p class="mt-1 text-[11px] text-emerald-800/70">支持 .eml / PDF / DOCX / Excel / TXT / PNG / JPG / WebP</p>
+        <div class="mt-3 flex flex-wrap justify-center gap-2">
+          <button
+            type="button"
+            class="h-9 rounded-lg bg-emerald-800 px-3 text-[12px] font-semibold text-white hover:bg-emerald-900 disabled:opacity-60"
+            :disabled="readingClipboard || submittingModule"
+            @click.stop="pasteClipboardImages"
+          >
+            {{ readingClipboard ? '读取剪贴板中…' : '粘贴图片' }}
+          </button>
+          <button
+            type="button"
+            class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-60"
+            :disabled="submittingModule"
+            @click.stop="openFilePicker"
+          >
+            选择文件
+          </button>
+        </div>
+        <input ref="fileInput" type="file" :accept="acceptedExtensions" multiple class="hidden" :disabled="submittingModule" @click.stop @change="onFileChange">
       </div>
       <div class="mt-3 flex flex-wrap items-center gap-2">
         <button
@@ -787,7 +972,7 @@ async function refreshRecords() {
           :disabled="parsing || submittingModule"
           @click="parseSelected()"
         >
-          {{ parsing ? '解析中…' : `解析邮件（${selectedFiles.length}封）` }}
+          {{ parsing ? '解析中…' : `解析资料（${selectedFiles.length}个）` }}
         </button>
         <button
           type="button"
@@ -801,7 +986,7 @@ async function refreshRecords() {
           {{ selectedFiles.map((file) => file.name).join('、') }}
         </span>
       </div>
-      <p v-if="loadError" class="mt-2 text-[11px] text-rose-600">{{ loadError }}</p>
+      <p v-if="loadError" role="alert" class="mt-2 text-[11px] text-rose-600">{{ loadError }}</p>
     </section>
 
     <section class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="从邮箱直接导入">
@@ -888,6 +1073,7 @@ async function refreshRecords() {
         </div>
       </div>
       <div v-if="recordsOpen" class="border-t border-emerald-100 px-4 py-2">
+        <p v-if="recordsError" role="alert" class="mb-2 text-[11px] text-rose-600">{{ recordsError }}</p>
         <table class="w-full text-left text-[11px]">
           <thead class="text-slate-400">
             <tr>
@@ -932,6 +1118,7 @@ async function refreshRecords() {
                   <option value="">创建…</option>
                   <option value="so">创建SO出货表</option>
                   <option value="truck">创建车的出货单</option>
+                  <option v-if="factoryId === 'huaxing'" value="w217">导入 W 车</option>
                   <option value="supplement">创建补料单</option>
                 </select>
                 <button
@@ -957,11 +1144,18 @@ async function refreshRecords() {
 
     <section class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="出货单草稿">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h3 class="text-[13px] font-bold text-emerald-950">{{ tableName }}</h3>
+        <h3 class="text-[13px] font-bold text-emerald-950">{{ hasCfsTable ? 'CFS 出货表识别结果' : tableName }}</h3>
         <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-900">{{ items.length }} 行</span>
       </div>
 
-      <div class="mt-3 grid gap-3 rounded-lg bg-emerald-50/70 px-3 py-2.5 sm:grid-cols-2 lg:grid-cols-3">
+      <label v-if="parsedBatchItems.length > 1" class="mt-3 flex flex-wrap items-center gap-2 text-[12px] text-emerald-950">
+        解析文件
+        <select :value="selectedBatchItem?.id" :disabled="moduleCreationBusy" class="h-8 min-w-0 max-w-full rounded-lg border border-emerald-200 bg-white px-2" @change="selectStoredItem">
+          <option v-for="file in parsedBatchItems" :key="file.id" :value="file.id">{{ file.filename }}</option>
+        </select>
+      </label>
+
+      <div v-if="!hasCfsTable" class="mt-3 grid gap-3 rounded-lg bg-emerald-50/70 px-3 py-2.5 sm:grid-cols-2 lg:grid-cols-3">
         <label v-for="field in summaryFields" :key="field.key" class="block min-w-0">
           <span class="block text-[10px] font-medium text-emerald-800/70">{{ field.label }}</span>
           <input
@@ -975,12 +1169,33 @@ async function refreshRecords() {
         </label>
       </div>
 
-      <div v-if="warnings.length" class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-5 text-amber-900">
+      <template v-for="(table, index) in cfsTables" :key="index">
+        <ShippingCfsImagePreview v-if="table.rows.length" :rows="table.rows" :filename="table.filename" />
+      </template>
+
+      <details v-for="(image, index) in recognizedImages" :key="index" class="mt-2 rounded-lg border border-emerald-100 px-3 py-2 text-[12px]">
+        <summary class="cursor-pointer break-words font-medium text-emerald-800">识别文字 · {{ image.filename }}</summary>
+        <pre class="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words text-slate-700">{{ image.text }}</pre>
+      </details>
+
+      <div v-if="warnings.length" role="status" class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-5 text-amber-900">
         <p v-for="warning in warnings" :key="warning">{{ warning }}</p>
       </div>
+      <div v-if="hasCfsTable && cfsRows.length" class="mt-3 flex flex-wrap items-center gap-2">
+        <label class="flex flex-wrap items-center gap-2 text-[12px] font-semibold text-emerald-950">
+          导入范围
+          <select v-model="selectedCfsBooking" class="h-8 rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" aria-label="导入范围">
+            <option :value="ALL_CFS_ROWS">全部明细 · {{ cfsRows.length }} 行</option>
+            <option v-for="[booking, rows] in cfsBookings" :key="booking" :value="booking">{{ booking }} · {{ rows.length }} 行</option>
+          </select>
+        </label>
+        <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('so')">导入 SO 排出货单</button>
+        <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('truck')">导入车的出货单</button>
+        <button v-if="supportsW217(factoryId)" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('w217')">导入 W 车</button>
+      </div>
 
-      <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2">
+      <div v-if="!hasCfsTable || packingScheduleRowCount || linkedScheduleTaskIds.length" class="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <div v-if="!hasCfsTable" class="flex flex-wrap items-center gap-2">
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('so')">创建SO出货表</button>
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('truck')">创建车的出货单</button>
           <button v-if="factoryId === 'huaxing'" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('w217')">创建W车</button>
@@ -990,15 +1205,15 @@ async function refreshRecords() {
           type="button"
           class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-60"
           :disabled="moduleCreationBusy"
-          @click="confirmCreate"
+          @click="importFactorySchedule"
         >
-          {{ confirming ? '创建中…' : '确认创建出货单' }}
+          {{ confirming ? '正在导入…' : linkedScheduleTaskIds.length ? '查看关联工厂排期' : packingScheduleRowCount ? `整表导入工厂排期（${packingScheduleRowCount} 行）` : '导入工厂排期' }}
         </button>
       </div>
       <p v-if="missingBooking" class="mt-2 text-[11px] font-medium text-amber-700">
-        只识别到装箱明细：未识别到订舱号/合同号，无法创建排期。请在上方补填订舱号，或上传订舱确认邮件（含 SO、船名、港口）。
+        未识别到订舱号或合同号。请核对源资料，在上方补填订舱号后再创建排期。
       </p>
-      <p v-if="createError" class="mt-1 text-[11px] font-medium text-rose-600">{{ createError }}</p>
+      <p v-if="createError" role="alert" class="mt-1 text-[11px] font-medium text-rose-600">{{ createError }}</p>
     </section>
   </div>
 </template>

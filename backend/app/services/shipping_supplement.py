@@ -1,14 +1,15 @@
 """补料单 / Shipping Advice sheets."""
-import io
 import json
 from copy import copy
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+from itertools import groupby
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Alignment, Border, Font, Side
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from sqlalchemy import select
 
@@ -16,11 +17,16 @@ from app.models.shipping_mail import ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext
 from app.services.customer_order_top_area import insert_rows
 from app.services.shipping_sheet_layout import detail_slots
+from app.services.shipping_sheet_numbers import shipping_number
 from app.services.shipping_mail_service import authorize, task_fields
+from app.services.xlsx_formula import save_with_formula_results
 
 HEADERS = ['No.', 'Mix#', 'Container#', 'Seal#', 'Size', 'Item#', 'Description', 'Sales Conf.#',
            'P.O. No.#', 'Ctns', 'pallet', 'Qty (Pcs)', 'Booking#', 'Delivery Date', 'cbm',
            'G.W (kgs)', 'pack (pcs)', 'Container Tare Weight (kgs)', 'VGM (kgs)']
+
+_GRID_EDGE = Side(style='thin', color='FF000000')
+_GRID_BORDER = Border(left=_GRID_EDGE, right=_GRID_EDGE, top=_GRID_EDGE, bottom=_GRID_EDGE)
 
 ENGLISH_VALUES = {
     '美国': 'USA', '德国': 'GERMANY', '英国': 'UNITED KINGDOM', '法国': 'FRANCE',
@@ -86,11 +92,17 @@ def _round(value: float | None) -> float | None:
     return round(value, 3) if value is not None else None
 
 
+def _kg(value: float | Decimal) -> float:
+    precise = Decimal(str(value)).quantize(Decimal('0.000000001'), rounding=ROUND_HALF_UP)
+    return float(precise.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+
+
 def _line(item: dict, fields: dict, task: ShippingTask) -> dict:
     ctns = _num(item.get('cartons'))
     qty = _num(item.get('quantity'))
     cbm_per = item.get('cbm') / ctns if item.get('cbm') and ctns else None
-    gw_per = item.get('gross_weight') / ctns if item.get('gross_weight') and ctns else None
+    gross = shipping_number(item.get('gross_weight'))
+    gw_per = gross / ctns if gross is not None and ctns else None
     return {
         'id': uuid4().hex, 'mixNo': '',
         'containerNo': str(fields.get('container_no') or ''),
@@ -102,16 +114,49 @@ def _line(item: dict, fields: dict, task: ShippingTask) -> dict:
         'booking': task.so_number or '',
         'deliveryDate': task.planned_ship_date or '',
         'cbmPerCarton': _round(cbm_per), 'cbm': _round(ctns * cbm_per) if ctns and cbm_per else None,
-        'gwPerCarton': _round(gw_per), 'gw': _round(ctns * gw_per) if ctns and gw_per else None,
+        'gwPerCarton': _round(gw_per), 'gw': _round(gross),
         'pack': _round(qty / ctns) if qty and ctns else '', 'tare': None, 'vgm': None,
     }
 
 
-def compute_totals(lines: list[dict]) -> dict:
+def _container_key(line: dict) -> str:
+    return ''.join(str(line.get('containerNo') or '').upper().split())
+
+
+def _weight_groups(lines: list[dict], header: dict) -> list[dict]:
+    keys = [_container_key(line) for line in lines]
+    named = set(keys) - {''}
+    default = next(iter(named)) if len(named) == 1 else ''
+    groups = {}
+    for index, key in enumerate(keys):
+        groups.setdefault(key or default, []).append(index)
+    saved = header.get('containerTares')
+    if not isinstance(saved, dict):
+        saved = {}
+    result = []
+    for key, indices in groups.items():
+        assignable = bool(key) or not named
+        if key in saved:
+            tare = shipping_number(saved[key])
+        else:
+            legacy = {shipping_number(lines[index].get('tare')) for index in indices}
+            provided = {value for value in legacy if value is not None and value > 0}
+            tare = next(iter(provided)) if len(provided) == 1 else None
+        tare = tare if assignable and tare is not None and tare > 0 else None
+        gross = [shipping_number(lines[index].get('gw')) for index in indices]
+        vgm = (_kg(Decimal(str(tare)) + sum(Decimal(str(value)) for value in gross))
+               if tare is not None and all(value is not None and value >= 0 for value in gross) else None)
+        result.append({'indices': indices, 'tare': tare, 'vgm': vgm, 'assignable': assignable})
+    return result
+
+
+def compute_totals(lines: list[dict], header: dict | None = None) -> dict:
     def total(key: str) -> float:
         return round(sum(_num(line.get(key)) or 0 for line in lines), 3)
-    totals = {key: total(key) for key in ('ctns', 'pallet', 'qty', 'cbm', 'gw', 'tare')}
-    totals['vgm'] = round(totals['gw'] + totals['tare'], 3)
+    totals = {key: total(key) for key in ('ctns', 'pallet', 'qty', 'cbm', 'gw')}
+    groups = _weight_groups(lines, header or {})
+    for key in ('tare', 'vgm'):
+        totals[key] = _kg(sum(group[key] for group in groups)) if groups and all(group[key] is not None for group in groups) else None
     return totals
 
 
@@ -160,11 +205,118 @@ def _as_date(value):
         return value or ''
 
 
+def _write_purchase_order(cell, value):
+    if value is not None:
+        cell.value = str(value)
+        cell.data_type = 's'
+
+
+def _format_detail_fields(sheet, slots, header_row, first_row, columns):
+    edge = Side(style='thin', color='FFD0FAE5')  # Shipping UI's emerald-100 in sRGB.
+    border = Border(left=edge, right=edge, top=edge, bottom=edge)
+
+    def style_cell(cell):
+        cell.fill = PatternFill()
+        cell.border = border
+        alignment = copy(cell.alignment)
+        alignment.horizontal = 'center'
+        alignment.vertical = 'center'
+        cell.alignment = alignment
+        font = copy(cell.font)
+        font.color = 'FF000000'
+        cell.font = font
+
+    keys = [_container_key(slot[1]) if slot is not None else None for slot in slots]
+    multiple_containers = len({key for key in keys if key}) > 1
+    for field, column in columns.items():
+        style_cell(sheet[f'{column}{header_row}'])
+        signatures = []
+        for index, (key, slot) in enumerate(zip(keys, slots)):
+            if slot is not None:
+                style_cell(sheet[f'{column}{first_row + index}'])
+            if slot is None or (not key and multiple_containers):
+                signatures.append((index, None))
+                continue
+            value = slot[1].get(field)
+            signatures.append((key, key if field == 'containerNo' else str(value if value is not None else '').strip()))
+
+        for _, chunk in groupby(enumerate(signatures, first_row), key=lambda entry: entry[1]):
+            rows = [row for row, _ in chunk]
+            if len(rows) > 1:
+                sheet.merge_cells(f'{column}{rows[0]}:{column}{rows[-1]}')
+
+
+def _write_container_weights(sheet, lines, header, first_row, total_row, gross_col, tare_col, vgm_col):
+    rows = [row for row, slot in enumerate(detail_slots(lines), first_row) if slot is not None]
+    groups = _weight_groups(lines, header)
+    results = {}
+    fmt = '#,##0.00'
+    green = PatternFill('solid', fgColor='FF92D050')
+    centered = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    helper_col = get_column_letter(max(sheet.max_column, sheet[f'{vgm_col}{first_row}'].column) + 1)
+    for group in groups:
+        group_rows = [rows[index] for index in group['indices']]
+        first = group_rows[0]
+        runs = [[row for _, row in chunk]
+                for _, chunk in groupby(enumerate(group_rows), key=lambda entry: entry[1] - entry[0])]
+        for run in runs:
+            for column in (tare_col, vgm_col):
+                for row in run:
+                    cell = sheet[f'{column}{row}']
+                    cell.border = _GRID_BORDER
+                    if column == tare_col and run[0] == first and group['assignable']:
+                        cell.fill = green
+                if len(run) > 1:
+                    sheet.merge_cells(f'{column}{run[0]}:{column}{run[-1]}')
+                anchor = sheet[f'{column}{run[0]}']
+                anchor.alignment = centered
+                anchor.number_format = fmt
+        if not group['assignable']:
+            continue
+        tare_cell = f'{tare_col}{first}'
+        vgm_cell = f'{vgm_col}{first}'
+        sheet[tare_cell] = group['tare']
+        tare_font = copy(sheet[tare_cell].font)
+        tare_font.color = 'FFFF0000'
+        sheet[tare_cell].font = tare_font
+        gross_ranges = []
+        for _, chunk in groupby(enumerate(group['indices']), key=lambda entry: entry[1] - entry[0]):
+            indices = [index for _, index in chunk]
+            gross_ranges.append(f'{gross_col}{rows[indices[0]]}:{gross_col}{rows[indices[-1]]}')
+        if len(gross_ranges) <= 128:
+            gross = ','.join(gross_ranges)
+            invalid = f'COUNT({gross})<{len(group_rows)},MIN({gross})<0'
+            cargo_total = f'SUM({gross})'
+        else:
+            # A long interleaved shipment may exceed Excel's formula argument and length limits.
+            sheet.column_dimensions[helper_col].hidden = True
+            for row in group_rows:
+                sheet[f'{helper_col}{row}'] = first
+            tags = f'${helper_col}${first_row}:${helper_col}${total_row - 1}'
+            gross = f'{gross_col}{first_row}:{gross_col}{total_row - 1}'
+            invalid = (f'SUMPRODUCT(--({tags}={first}),--ISNUMBER({gross}))<{len(group_rows)},'
+                       f'COUNTIFS({tags},{first},{gross},"<0")>0')
+            cargo_total = f'SUMIF({tags},{first},{gross})'
+        sheet[vgm_cell] = f'=IF(OR(COUNT({tare_cell})=0,{tare_cell}<=0,{invalid}),"",ROUND(ROUND({tare_cell}+{cargo_total},9),2))'
+        if group['vgm'] is not None:
+            results[vgm_cell] = group['vgm']
+
+    if groups:
+        tare_range = f'{tare_col}{first_row}:{tare_col}{total_row - 1}'
+        address = f'{tare_col}{total_row}'
+        sheet[address] = f'=IF(COUNT({tare_range})<{len(groups)},"",ROUND(ROUND(SUM({tare_range}),9),2))'
+        sheet[address].number_format = fmt
+        if all(group['tare'] is not None for group in groups):
+            results[address] = _kg(sum(group['tare'] for group in groups))
+    sheet[f'{vgm_col}{total_row}'] = None
+    return results
+
+
 def _render_template(payload: dict) -> bytes:
     template = Path(__file__).resolve().parent.parent / 'templates' / 'playmates_supplement.xlsx'
     header = payload.get('header') or {}
     lines = payload.get('lines') or []
-    totals = compute_totals(lines)
+    totals = compute_totals(lines, header)
     book = load_workbook(template)
     sheet = book.worksheets[0]
 
@@ -210,30 +362,25 @@ def _render_template(payload: dict) -> bytes:
         values = {
             'B': line.get('mixNo'), 'C': line.get('containerNo'), 'E': line.get('sealNo'),
             'F': line.get('size'), 'G': line.get('itemNo'), 'H': _english_description(line.get('description'), line.get('itemNo')),
-            'I': line.get('salesConf'), 'J': line.get('po'), 'K': line.get('ctns'),
+            'I': line.get('salesConf'), 'K': line.get('ctns'),
             'L': line.get('pallet'), 'M': line.get('qty'), 'N': line.get('booking'),
-            'O': _as_date(line.get('deliveryDate')), 'P': line.get('cbm'), 'Q': line.get('gw'),
-            'R': line.get('pack'), 'S': line.get('tare'), 'T': line.get('vgm'),
+            'O': _as_date(line.get('deliveryDate')), 'P': line.get('cbm'), 'Q': shipping_number(line.get('gw')),
+            'R': line.get('pack'),
         }
         for column, value in values.items():
             if value is not None:
                 sheet[f'{column}{row}'] = value
-    group_start = 24
-    for index, slot in enumerate([*slots, None], start=24):
-        if slot is None:
-            if index - group_start > 1:
-                for column in ('C', 'E', 'F', 'N', 'S', 'T'):
-                    first_value = sheet[f'{column}{group_start}'].value
-                    # A merged cell keeps only its first value. Preserve separate bookings and weights.
-                    allowed = (None, '') if column in ('S', 'T') else (None, '', first_value)
-                    if all(sheet[f'{column}{r}'].value in allowed for r in range(group_start + 1, index)):
-                        sheet.merge_cells(f'{column}{group_start}:{column}{index - 1}')
-            group_start = index + 1
+        _write_purchase_order(sheet[f'J{row}'], line.get('po'))
+    _format_detail_fields(sheet, slots, 22, 24, {'containerNo': 'C', 'sealNo': 'E', 'size': 'F', 'booking': 'N'})
 
+    results = _write_container_weights(sheet, lines, header, 24, total_row, 'Q', 'S', 'T')
     for column, value in (('K', totals['ctns']), ('L', totals['pallet']), ('M', totals['qty']),
-                          ('P', totals['cbm']), ('Q', totals['gw']), ('S', totals['tare']),
-                          ('T', totals['vgm'])):
-        sheet[f'{column}{total_row}'] = value
+                          ('P', totals['cbm']), ('Q', totals['gw'])):
+        if total_row > 24:
+            sheet[f'{column}{total_row}'] = f'=SUM({column}24:{column}{total_row - 1})'
+            results[f'{column}{total_row}'] = value
+        else:
+            sheet[f'{column}{total_row}'] = value
         sheet[f'{column}{total_row}'].number_format = number_formats[column]
 
     summary_start = 36 + extra
@@ -257,9 +404,7 @@ def _render_template(payload: dict) -> bytes:
     if extra or summary_extra or len(slots) != len(lines):
         sheet.print_area = f'A3:T{summary_total}'
 
-    stream = io.BytesIO()
-    book.save(stream)
-    return stream.getvalue()
+    return save_with_formula_results(book, sheet, results)
 
 
 def render_supplement_xlsx(payload: dict) -> bytes:
@@ -272,7 +417,7 @@ def render_supplement_xlsx(payload: dict) -> bytes:
 def _render_generated(payload: dict) -> bytes:
     header = payload.get('header') or {}
     lines = payload.get('lines') or []
-    totals = compute_totals(lines)
+    totals = compute_totals(lines, header)
     book = Workbook()
     sheet = book.active
     sheet.title = '补料单'
@@ -322,21 +467,26 @@ def _render_generated(payload: dict) -> bytes:
     header_row = 21
     for index, text in enumerate(HEADERS, start=1):
         put(f'{get_column_letter(index)}{header_row}', text, bold=True, bordered=True)
+    for column in ('R', 'S'):
+        sheet[f'{column}{header_row}'].fill = PatternFill('solid', fgColor='FFFFFF00')
 
     start = header_row + 1
-    row = start
-    for seq, line in enumerate(lines, start=1):
+    slots = detail_slots(lines)
+    for row, slot in enumerate(slots, start):
+        if slot is None:
+            continue
+        seq, line = slot
         values = [seq, line.get('mixNo'), line.get('containerNo'), line.get('sealNo'), line.get('size'),
-                  line.get('itemNo'), _english_description(line.get('description'), line.get('itemNo')), line.get('salesConf'), line.get('po'),
+                  line.get('itemNo'), _english_description(line.get('description'), line.get('itemNo')), line.get('salesConf'), None,
                   line.get('ctns'), line.get('pallet'), line.get('qty'), line.get('booking'),
-                  line.get('deliveryDate'), line.get('cbm'), line.get('gw'), line.get('pack'),
-                  line.get('tare'), line.get('vgm')]
+                  line.get('deliveryDate'), line.get('cbm'), shipping_number(line.get('gw')), line.get('pack')]
         for index, value in enumerate(values, start=1):
             put(f'{get_column_letter(index)}{row}', value if value is not None else '', bordered=True)
-        row += 2 if line.get('blankAfter') is True else 1
-
-    for column, key in (('J', 'ctns'), ('K', 'pallet'), ('L', 'qty'), ('O', 'cbm'), ('P', 'gw'),
-                        ('R', 'tare'), ('S', 'vgm')):
+        _write_purchase_order(sheet[f'I{row}'], line.get('po'))
+    row = start + len(slots)
+    _format_detail_fields(sheet, slots, header_row, start, {'containerNo': 'C', 'sealNo': 'D', 'size': 'E', 'booking': 'M'})
+    results = _write_container_weights(sheet, lines, header, start, row, 'P', 'R', 'S')
+    for column, key in (('J', 'ctns'), ('K', 'pallet'), ('L', 'qty'), ('O', 'cbm'), ('P', 'gw')):
         put(f'{column}{row}', totals[key], bold=True, bordered=True)
 
     summary_row = row + 4
@@ -351,6 +501,4 @@ def _render_generated(payload: dict) -> bytes:
         put(f'E{summary_row}', contract, bordered=True)
         summary_row += 1
 
-    stream = io.BytesIO()
-    book.save(stream)
-    return stream.getvalue()
+    return save_with_formula_results(book, sheet, results)

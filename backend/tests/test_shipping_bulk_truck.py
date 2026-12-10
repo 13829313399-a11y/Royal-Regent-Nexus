@@ -4,7 +4,7 @@ import pytest
 import xlrd
 from openpyxl import load_workbook
 
-from app.services import shipping_bulk_truck
+from app.services import file_open, shipping_bulk_truck
 from app.services.shipping_bulk_truck import _line, compute_totals, render_bulk_xlsx
 
 
@@ -88,21 +88,44 @@ def test_truck_workbook_exports_whole_cartons_and_weights(use_template, monkeypa
         monkeypatch.setattr(shipping_bulk_truck, 'BULK_TEMPLATE', tmp_path / 'missing.xls')
     line = _line({
         'quantity': 1200, 'coefficient': 26, 'gross_weight': 3046.153846,
-        'net_weight': 2965.384615, 'cbm': 2.345,
+        'net_weight': 2965.384615, 'cbm': 2.345, 'brand': '自定义品牌一',
     }, 'CONTRACT', 'SO')
     assert (line['quantity'], line['cartons'], line['grossWeight'], line['netWeight']) == (1200, 46, 3036, 2956)
-    legacy = {'quantity': 5, 'cartons': 2.5, 'grossWeight': 1.5, 'netWeight': 0.49, 'cbm': 0.125}
+    legacy = {'quantity': 5, 'cartons': 2.5, 'grossWeight': 1.5, 'netWeight': 0.49, 'cbm': 0.125, 'brand': '=自定义品牌二'}
     content = render_bulk_xlsx({'header': {}, 'lines': [line, legacy]})
     if use_template:
-        sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
+        book = xlrd.open_workbook(file_contents=content, formatting_info=True)
+        sheet = book.sheet_by_index(0)
         assert sheet.row_values(6, 7, 12) == [1200, 46, 3036, 2956, 2.345]
         assert sheet.row_values(7, 7, 12) == [5, 3, 2, 0, 0.125]
+        assert sheet.col_values(18, 5, 8) == ['品牌', '自定义品牌一', '=自定义品牌二']
         assert sheet.row_values(19, 8, 11) == [49, 3038, 2956]
+        for row in (5, 6, 7, 19):
+            for col in range(19):
+                if sheet.cell_value(row, col) == '':
+                    continue
+                alignment = book.xf_list[sheet.cell_xf_index(row, col)].alignment
+                assert (alignment.hor_align, alignment.vert_align) == (2, 1)
+        assert book.xf_list[sheet.cell_xf_index(6, 5)].alignment.text_wrapped
     else:
         sheet = load_workbook(io.BytesIO(content)).active
         assert [cell.value for cell in sheet[6][5:10]] == [1200, 46, None, 3036, 2956]
         assert [cell.value for cell in sheet[7][5:10]] == [5, 3, None, 2, 0]
+        assert [sheet[cell].value for cell in ('P5', 'P6', 'P7')] == ['品牌', '自定义品牌一', '=自定义品牌二']
+        assert sheet['P7'].data_type == 's'
         assert sheet['K6'].value == '=IF(OR(G6="",O6=""),"",G6*(O6/35.34))'
         assert sheet['K8'].value == '=SUM(K6:K7)'
         assert sheet['O7'].value == pytest.approx(0.125 / 3 * 35.34)
         assert [sheet[cell].value for cell in ('G8', 'I8', 'J8')] == [49, 3038, 2956]
+        assert all(cell.alignment.horizontal == cell.alignment.vertical == 'center'
+                   for row in sheet.iter_rows(min_row=5, max_row=8) for cell in row if cell.value is not None)
+        values = load_workbook(io.BytesIO(content), data_only=True)
+        try:
+            assert [values.active[cell].value for cell in ('K6', 'K7', 'K8')] == pytest.approx([2.345, 0.125, 2.47])
+        finally:
+            values.close()
+    preview, = file_open.workbook_preview('车货单.xls' if use_template else '车货单.xlsx', content)
+    if not use_template:
+        assert [preview['cells'][index][10]['v'] for index in (5, 6, 7)] == ['2.35', '0.12', '2.47']
+    brand = next(cell for row in preview['cells'] for cell in row if cell.get('v') == '自定义品牌一')
+    assert (brand['align'], brand['valign']) == ('center', 'middle')

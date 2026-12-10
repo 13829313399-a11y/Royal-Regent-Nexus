@@ -60,7 +60,9 @@ def test_supplement_spacers_split_merges_and_preserve_detail_and_item_totals():
         assert all(cell.value is None for cell in sheet[gap])
         assert all(not (area.min_row <= gap <= area.max_row) for area in sheet.merged_cells.ranges)
     assert sheet['G26'].value == 'I2' and sheet['G31'].value == 'I7'
-    assert sheet['M33'].value == 28
     assert sheet['A45'].value == 'I7' and sheet['C46'].value == 28
     assert '$T$46' in sheet.print_area
     book.close()
+    cached = load_workbook(BytesIO(content), data_only=True)
+    assert cached.active['M33'].value == 28
+    cached.close()

@@ -212,6 +212,10 @@ export function isShippingFactory(value: string): value is ShippingFactoryId {
   return (SHIPPING_FACTORY_IDS as string[]).includes(value)
 }
 
+export function supportsW217(factoryId: string) {
+  return factoryId === 'huaxing' || factoryId === 'huakang-a'
+}
+
 export const shipmentStatusMeta: Record<ShipmentStatus, { label: string; tone: Tone; hint: string }> = {
   waiting: { label: '等待客户通知', tone: 'slate', hint: '剩余散货，收到客户通知后再安排走货' },
   review: { label: '待复核', tone: 'amber', hint: '核对邮件解析结果与货物明细后进入待走货' },

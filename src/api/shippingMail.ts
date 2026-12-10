@@ -1,4 +1,5 @@
 import { http } from '../lib/http.js'
+import { shippingHistoryDownloadRequest } from './shippingDownload'
 
 export function shippingGuideDownloadUrl(factoryId: string) {
   return http.getUri({ url: '/shipping/guide', params: { factory_id: factoryId } })
@@ -14,12 +15,18 @@ export async function openShippingGuide(factoryId: string) {
 export interface ShippingMailLine {
   product_code?: string
   product_name?: string
+  contract_no?: string
+  booking_no?: string
+  client?: string
   customer_po?: string
   quantity?: number | null
   cartons?: number | null
+  boards?: number | null
   cbm?: number | null
   gross_weight?: number | null
   net_weight?: number | null
+  factory?: string
+  closing?: string
   source_file?: string
 }
 
@@ -28,6 +35,9 @@ export interface ShippingAttachment {
   kind?: string
   status?: string
   warnings?: string[]
+  text?: string
+  layout?: 'cfs_packing_list'
+  review_only?: boolean
 }
 
 export interface ShippingMailPreview {
@@ -59,13 +69,16 @@ export interface ShippingMailBatch {
 
 export interface ShippingMailBatchItem {
   id: string
+  batch_id?: string
   filename: string
   status: string
   subject?: string
   fields?: Record<string, unknown>
   items?: ShippingMailLine[]
   warnings?: string[]
+  attachments?: ShippingAttachment[]
   task_ids?: string[]
+  packing_schedule_rows?: number
 }
 
 export interface ShippingMailConfirmResult {
@@ -88,7 +101,7 @@ export async function createShippingMailBatch(factoryId: string, files: File[]) 
   const form = new FormData()
   form.append('factory_id', factoryId)
   for (const file of files) form.append('files', file)
-  const { data } = await http.post<{ batch: ShippingMailBatch; items: ShippingMailBatchItem[] }>(
+  const { data } = await http.post<{ batch: ShippingMailBatch | null; items: ShippingMailBatchItem[]; existing_items?: ShippingMailBatchItem[] }>(
     '/shipping/mail/batches',
     form,
     { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120_000 },
@@ -185,6 +198,9 @@ export interface WorkbookPreviewSheet {
   colWidths?: number[]
   rowHeights?: Array<number | null>
   cells?: WorkbookPreviewCell[][]
+  totalRows?: number
+  totalColumns?: number
+  truncated?: boolean
 }
 
 export async function updateLoadingSheetHeader(
@@ -192,7 +208,7 @@ export async function updateLoadingSheetHeader(
   sheetId: string,
   header: Partial<Pick<LoadingHeader, 'contractNo' | 'soNo' | 'vessel' | 'voyage' | 'plate' | 'containerNo' | 'sealNo' | 'tareWeight'>>,
 ) {
-  const { data } = await http.patch<{ updated: boolean; filename: string; path: string }>(
+  const { data } = await http.patch<{ updated: boolean; filename: string }>(
     `/shipping/loading-sheets/${sheetId}/header`, header, { params: { factory_id: factoryId } },
   )
   return data
@@ -206,12 +222,8 @@ export async function openLoadingSheet(factoryId: string, sheetId: string) {
 }
 
 export async function downloadLoadingSheet(factoryId: string, sheetId: string) {
-  const { data } = await http.get(`/shipping/loading-sheets/${sheetId}/download`, {
-    params: { factory_id: factoryId },
-    responseType: 'blob',
-    timeout: 120_000,
-  })
-  return data as Blob
+  const { data, headers } = await requestShippingHistoryDownload('loading', factoryId, sheetId)
+  return { blob: data, filename: attachmentFilename(headers['content-disposition']) }
 }
 
 export async function deleteLoadingSheet(factoryId: string, sheetId: string) {
@@ -231,6 +243,15 @@ export async function confirmShippingMailBatch(
   const { data } = await http.post<ShippingMailConfirmResult>(
     `/shipping/mail/batches/${batchId}/confirm`,
     { factory_id: factoryId, item_ids: itemIds, fields, ...(modules?.length ? { modules } : {}) },
+    { timeout: 120_000 },
+  )
+  return data
+}
+
+export async function importShippingPackingSchedule(batchId: string, factoryId: string, itemId: string) {
+  const { data } = await http.post<ShippingMailConfirmResult>(
+    `/shipping/mail/batches/${batchId}/packing-schedule`,
+    { factory_id: factoryId, item_id: itemId },
     { timeout: 120_000 },
   )
   return data
@@ -277,6 +298,25 @@ export async function getShippingMailAccount(factoryId: string) {
     params: { factory_id: factoryId },
   })
   return data.account
+}
+
+export interface ShippingBillMailCandidate {
+  id: string
+  subject: string
+  sender: string
+  customer: string
+  contract_no: string
+  attachment: string
+  cartons: number | null
+  cbm: number | null
+}
+
+export async function listShippingBillMailCandidates(factoryId: string) {
+  const { data } = await http.get<{ rows: ShippingBillMailCandidate[]; truncated: boolean }>(
+    '/shipping/mail/bill-candidates',
+    { params: { factory_id: factoryId } },
+  )
+  return data
 }
 
 export async function saveShippingMailAccount(payload: {
@@ -329,6 +369,7 @@ export interface LoadingLine {
   blankAfter?: boolean
   id: string
   tradingCompany: string
+  brand?: string
   contract: string
   filingCode: string
   declareCode: string
@@ -449,15 +490,18 @@ export async function getNextCabinetNumber(factoryId: string): Promise<string> {
   return data.number
 }
 
-export async function exportLoadingSheet(factoryId: string, draft: LoadingDraft, variant: 'dk' | 'hq' = 'dk') {
+export async function exportLoadingSheet(factoryId: string, draft: LoadingDraft, variant: 'dk' | 'hq' = 'dk', overwriteSheetId = '') {
   const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/export', {
     factory_id: factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
     variant,
+    ...(overwriteSheetId ? { sheetId: overwriteSheetId } : {}),
   }, { responseType: 'blob', timeout: 120_000 })
-  return { blob: data, number: String(headers['x-cabinet-number'] || '') }
+  const filename = attachmentFilename(headers['content-disposition'])
+  if (!filename) throw new Error('未收到柜货单文件名，请从导出记录下载')
+  return { blob: data, filename, number: String(headers['x-cabinet-number'] || '') }
 }
 
 export interface ZuruLine {
@@ -658,6 +702,8 @@ export interface BulkTruckLine {
   manual?: boolean
 }
 
+export type TruckCargoType = '散货' | '柜货'
+
 export interface BulkTruckHeader {
   toNames: string[]
   fromName: string
@@ -670,6 +716,8 @@ export interface BulkTruckHeader {
   tableNameEdited?: boolean
   cutoff: string
   originPort: string
+  cargoType?: TruckCargoType
+  filenameOverride?: string
   brandName?: string
   brandNote?: string
   contractNo?: string
@@ -705,14 +753,16 @@ export async function draftBulkTruckSheet(factoryId: string, taskId: string): Pr
   return data
 }
 
-export async function exportBulkTruckSheet(factoryId: string, draft: BulkTruckDraft): Promise<Blob> {
-  const { data } = await http.post('/shipping/loading-sheets/bulk-truck/export', {
+export async function exportBulkTruckSheet(factoryId: string, draft: BulkTruckDraft) {
+  const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/bulk-truck/export', {
     factory_id: factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
   }, { responseType: 'blob', timeout: 120_000 })
-  return data as Blob
+  const filename = attachmentFilename(headers['content-disposition'])
+  if (!filename) throw new Error('未收到车货单文件名，请从生成记录下载')
+  return { blob: data, filename }
 }
 
 export interface W217Header {
@@ -726,6 +776,7 @@ export interface W217Header {
   preparer: string
   preparedDate: string | null
   brand: string
+  tradingHouse: string
   transportCompany: string
 }
 
@@ -753,6 +804,22 @@ export interface W217Line {
 export interface W217Draft {
   header: W217Header
   lines: W217Line[]
+  cbmDivisor?: 35.34 | 35.4 | null
+}
+
+export type ShipmentWorkbookKind = 'dk' | 'truck' | 'w217'
+export type ImportedShipmentWorkbook =
+  | { kind: 'dk'; draft: LoadingDraft }
+  | { kind: 'truck'; draft: BulkTruckDraft }
+  | { kind: 'w217'; draft: W217Draft }
+
+export async function importShipmentWorkbook(factoryId: string, kind: ShipmentWorkbookKind, file: File) {
+  const data = new FormData()
+  data.append('factory_id', factoryId)
+  data.append('kind', kind)
+  data.append('file', file)
+  const result = await http.post<ImportedShipmentWorkbook>('/shipping/loading-sheets/import-workbook', data, { timeout: 120_000 })
+  return result.data
 }
 
 export async function getW217Draft(factoryId: string): Promise<W217Draft> {
@@ -765,9 +832,14 @@ export async function exportW217Draft(factoryId: string, draft: W217Draft) {
     factory_id: factoryId,
     ...draft,
   }, { responseType: 'blob' })
-  const encoded = String(headers['content-disposition'] ?? '').match(/filename\*=UTF-8''([^;]+)/i)?.[1]
-  if (!encoded) throw new Error('未收到 W 车文件名，请从导出记录下载')
-  return { blob: data, filename: decodeURIComponent(encoded) }
+  const filename = attachmentFilename(headers['content-disposition'])
+  if (!filename) throw new Error('未收到 W 车文件名，请从导出记录下载')
+  return { blob: data, filename }
+}
+
+function attachmentFilename(disposition: unknown) {
+  const encoded = String(disposition ?? '').match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  return encoded ? decodeURIComponent(encoded) : ''
 }
 
 export interface W217ExportRecord {
@@ -787,14 +859,26 @@ export interface W217ExportRecord {
 
 const w217ExportsPath = '/shipping/loading-sheets/w217/exports'
 
+export async function getW217ExportDraft(factoryId: string, id: string) {
+  const { data } = await http.get<W217Draft>(`${w217ExportsPath}/${encodeURIComponent(id)}/draft`, {
+    params: { factory_id: factoryId },
+  })
+  return data
+}
+
 export async function listW217Exports(factoryId: string) {
   const { data } = await http.get<{ records: W217ExportRecord[] }>(w217ExportsPath, { params: { factory_id: factoryId } })
   return data.records
 }
 
 export async function downloadW217Export(factoryId: string, id: string) {
-  const { data } = await http.get<Blob>(`${w217ExportsPath}/${encodeURIComponent(id)}/download`, {
-    params: { factory_id: factoryId }, responseType: 'blob', timeout: 120_000,
+  const { data, headers } = await requestShippingHistoryDownload('w217', factoryId, id)
+  return { blob: data, filename: attachmentFilename(headers['content-disposition']) }
+}
+
+export async function renameW217Export(factoryId: string, id: string, filename: string) {
+  const { data } = await http.patch<{ filename: string }>(`${w217ExportsPath}/${encodeURIComponent(id)}/filename`, { filename }, {
+    params: { factory_id: factoryId },
   })
   return data
 }
@@ -803,6 +887,13 @@ export async function openW217Export(factoryId: string, id: string) {
   const { data } = await http.post<{ filename: string; path: string }>(`${w217ExportsPath}/${encodeURIComponent(id)}/open`, null, {
     params: { factory_id: factoryId }, timeout: 120_000,
   })
+  return data
+}
+
+export async function previewW217Export(factoryId: string, id: string) {
+  const { data } = await http.post<{ filename: string; sheets: WorkbookPreviewSheet[] }>(
+    `${w217ExportsPath}/${encodeURIComponent(id)}/preview`, null, { params: { factory_id: factoryId } },
+  )
   return data
 }
 
@@ -844,6 +935,7 @@ export interface SupplementLine {
 }
 
 export interface SupplementHeader {
+  containerTares?: Record<string, number | null>
   to: string
   from: string
   subject: string
@@ -860,10 +952,11 @@ export interface SupplementHeader {
 }
 
 export interface SupplementDraft {
+  purchaseOrderPairs?: [string, string][]
   taskId: string
   header: SupplementHeader
   lines: SupplementLine[]
-  totals: Record<string, number>
+  totals: Record<string, number | null>
 }
 
 export interface SupplementTruckSource {
@@ -901,14 +994,22 @@ export async function draftSupplementSheet(factoryId: string, taskId: string): P
   return data
 }
 
-export async function exportSupplementSheet(factoryId: string, draft: SupplementDraft): Promise<Blob> {
-  const { data } = await http.post('/shipping/loading-sheets/supplement/export', {
+export async function lookupSupplementPurchaseOrders(factoryId: string, pairs: [string, string][]) {
+  const { data } = await http.post<{ purchase_orders: Array<string | null> }>('/shipping/loading-sheets/supplement/purchase-orders', {
+    factory_id: factoryId,
+    pairs,
+  })
+  return data.purchase_orders
+}
+
+export async function exportSupplementSheet(factoryId: string, draft: SupplementDraft) {
+  const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/supplement/export', {
     factory_id: factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
   }, { responseType: 'blob', timeout: 120_000 })
-  return data as Blob
+  return { blob: data, filename: attachmentFilename(headers['content-disposition']) }
 }
 
 export interface CustomsDoc {
@@ -995,12 +1096,14 @@ export async function fetchMappingYear(factoryId: string, year: string) {
 }
 
 export async function exportCodeMappingRows(factoryId: string, date: string, rows: Array<Record<string, unknown>>) {
-  const { data } = await http.post<{ path: string; filename: string; count: number }>('/shipping/code-mappings/export', {
+  const { data, headers } = await http.post<Blob>('/shipping/code-mappings/export', {
     factory_id: factoryId,
     date,
     rows,
-  })
-  return data
+  }, { responseType: 'blob' })
+  const filename = attachmentFilename(headers['content-disposition'])
+  if (!filename) throw new Error('未收到货号映射文件名')
+  return { blob: data, filename }
 }
 
 export async function importCodeMappingFile(factoryId: string, file: File): Promise<{ filename: string; rows: CodeMappingImportRow[]; count: number }> {
@@ -1020,6 +1123,11 @@ export interface ScheduleFileImportResult {
   groups: number
   created: number
   updated: number
+  undated_rows?: number
+  task_ids?: string[]
+  skipped_rows?: number
+  skipped_locations?: { sheet: string; row: number }[]
+  unrecognized_sheets?: string[]
 }
 
 export async function importFactoryScheduleFile(factoryId: string, file: File): Promise<ScheduleFileImportResult> {
@@ -1076,13 +1184,19 @@ export async function updateGeneratedDoc(
   return data
 }
 
+function requestShippingHistoryDownload(kind: Parameters<typeof shippingHistoryDownloadRequest>[0], factoryId: string, id: string) {
+  const { url, params } = shippingHistoryDownloadRequest(kind, factoryId, id)
+  return http.get<Blob>(url, { params, responseType: 'blob', timeout: 120_000 })
+}
+
 export async function downloadGeneratedDoc(factoryId: string, docId: string) {
-  const { data } = await http.get(`/shipping/generated-docs/${docId}/download`, {
-    params: { factory_id: factoryId },
-    responseType: 'blob',
-    timeout: 120_000,
-  })
-  return data as Blob
+  const { data } = await requestShippingHistoryDownload('generated', factoryId, docId)
+  return data
+}
+
+export async function downloadGeneratedDocAttachment(factoryId: string, docId: string) {
+  const { data, headers } = await requestShippingHistoryDownload('generated', factoryId, docId)
+  return { blob: data, filename: attachmentFilename(headers['content-disposition']) }
 }
 
 export async function previewGeneratedDoc(factoryId: string, docId: string) {
@@ -1099,8 +1213,17 @@ export async function previewLoadingSheet(factoryId: string, sheetId: string) {
   return data
 }
 
-export async function updateGeneratedDocHeader(factoryId: string, docId: string, header: { contractNo?: string; plate?: string; remark?: string }) {
-  const { data } = await http.patch<{ updated: boolean; filename: string; path: string }>(
+export async function renameLoadingSheet(factoryId: string, id: string, filename: string) {
+  const { data } = await http.patch<{ filename: string }>(`/shipping/loading-sheets/${encodeURIComponent(id)}/filename`, { filename }, {
+    params: { factory_id: factoryId },
+  })
+  return data
+}
+
+export async function updateGeneratedDocHeader(factoryId: string, docId: string, header: {
+  contractNo?: string; plate?: string; remark?: string; filenameOverride?: string; cargoType?: TruckCargoType
+}) {
+  const { data } = await http.patch<{ updated: boolean; filename: string }>(
     `/shipping/generated-docs/${docId}/header`, header, { params: { factory_id: factoryId } },
   )
   return data
@@ -1109,6 +1232,13 @@ export async function updateGeneratedDocHeader(factoryId: string, docId: string,
 export async function openGeneratedDoc(factoryId: string, docId: string) {
   const { data } = await http.post<{ opened: boolean; path: string; filename?: string; sheets?: WorkbookPreviewSheet[] }>(
     `/shipping/generated-docs/${docId}/open`, null, { params: { factory_id: factoryId } },
+  )
+  return data
+}
+
+export async function previewCustomsWorkbook(factoryId: string, docId: string) {
+  const { data } = await http.post<{ filename: string; sheets: WorkbookPreviewSheet[] }>(
+    `/shipping/customs-docs/${docId}/preview`, null, { params: { factory_id: factoryId } },
   )
   return data
 }

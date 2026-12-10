@@ -7,8 +7,8 @@ type ShipmentVolume = {
   cbmPerCarton?: number | null
 }
 
-export function shipmentCbm(cartons: number | null, cubicFeet: number | null) {
-  return cartons === null || cubicFeet === null ? null : cartons * (cubicFeet / CUBIC_FEET_PER_CBM)
+export function shipmentCbm(cartons: number | null, cubicFeet: number | null, divisor = CUBIC_FEET_PER_CBM) {
+  return cartons === null || cubicFeet === null ? null : cartons * (cubicFeet / divisor)
 }
 
 export function updateShipmentVolume(line: ShipmentVolume, cubicFeet: unknown) {

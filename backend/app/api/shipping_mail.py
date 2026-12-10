@@ -1,5 +1,5 @@
 """Shipping management endpoints: mail preview/import, manual entry and task state."""
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
@@ -28,6 +28,7 @@ from app.services import shipping_autogen
 from app.services import shipping_pallets
 from app.services import shipping_product_history
 from app.services import shipping_w217
+from app.services import shipping_workbook_import
 from app.services.auth import AuthContext, get_current_user
 from app.services.shipping_sheet_numbers import normalize_shipment_volume
 from app.models.shipping_mail import ShippingTask
@@ -45,6 +46,11 @@ class ConfirmRequest(BaseModel):
     item_ids: list[str] = Field(min_length=1)
     fields: dict = Field(default_factory=dict)
     modules: list[str] | None = None
+
+
+class PackingScheduleRequest(BaseModel):
+    factory_id: str
+    item_id: str
 
 
 class ManualTaskRequest(BaseModel):
@@ -89,16 +95,26 @@ class LoadingDraftRequest(BaseModel):
     task_id: str
 
 
+class SupplementPurchaseOrdersRequest(BaseModel):
+    factory_id: str
+    pairs: list[tuple[str, str]]
+
+
 class LoadingExportRequest(BaseModel):
     factory_id: str
     taskId: str = ''
     header: dict
     lines: list[dict] = Field(default_factory=list)
     variant: str = 'dk'
+    sheetId: str = ''
 
 
 class W217ExportRequest(shipping_w217.W217Draft):
     factory_id: str
+
+
+class ShippingExportRenameRequest(BaseModel):
+    filename: str
 
 
 class ZuruExportRequest(BaseModel):
@@ -174,6 +190,11 @@ def confirm_batch(db: Db, user: User, batch_id: str, body: ConfirmRequest):
     return service.confirm_batch(db, user, batch_id, body.factory_id, body.item_ids, body.fields, body.modules)
 
 
+@router.post('/mail/batches/{batch_id}/packing-schedule')
+def import_packing_schedule(db: Db, user: User, batch_id: str, body: PackingScheduleRequest):
+    return service.import_packing_schedule(db, user, batch_id, body.factory_id, body.item_id)
+
+
 @router.delete('/mail/batches/{batch_id}')
 def delete_mail_batch(db: Db, user: User, batch_id: str, factory_id: str = Query(...)):
     return service.delete_batch(db, user, batch_id, factory_id)
@@ -209,6 +230,11 @@ def mail_account_runs(db: Db, user: User, factory_id: str = Query(...)):
     return {'runs': accounts.list_runs(db, user, factory_id)}
 
 
+@router.get('/mail/bill-candidates')
+def bill_mail_candidates(db: Db, user: User, factory_id: str = Query(...)):
+    return service.list_bill_mail_candidates(db, user, factory_id)
+
+
 @router.post('/loading-sheets/draft')
 def loading_draft(db: Db, user: User, body: LoadingDraftRequest):
     return shipping_loading.draft(db, user, body.factory_id, body.task_id)
@@ -235,10 +261,8 @@ def loading_next_number(db: Db, user: User, factory_id: str = Query(...)):
     return {'number': shipping_loading.next_number(db, factory_id)}
 
 
-def _export_response(filename: str, content: bytes, media_type: str, saved_path: str = '') -> Response:
+def _export_response(filename: str, content: bytes, media_type: str) -> Response:
     headers = {'Content-Disposition': f"attachment; filename*=UTF-8''{quote(filename)}"}
-    if saved_path:
-        headers['X-Saved-Path'] = quote(saved_path)
     return Response(content=content, media_type=media_type, headers=headers)
 
 
@@ -265,6 +289,18 @@ def w217_draft(db: Db, user: User, factory_id: str = Query(...)):
 def w217_import(user: User, factory_id: Annotated[str, Form()], file: Annotated[UploadFile, File()]):
     shipping_w217.authorize_factory(user, factory_id, 'import')
     return shipping_w217.parse_workbook(_read(file))
+
+
+@router.post('/loading-sheets/import-workbook')
+def import_workbook(
+    user: User, factory_id: Annotated[str, Form()], kind: Annotated[Literal['dk', 'truck', 'w217'], Form()],
+    file: Annotated[UploadFile, File()],
+):
+    if kind == 'w217':
+        shipping_w217.authorize_factory(user, factory_id, 'import')
+        return {'kind': kind, 'draft': shipping_w217.parse_workbook(_read(file), restore_export=True)}
+    service.authorize(user, factory_id, 'import')
+    return {'kind': kind, 'draft': shipping_workbook_import.read_shipment_workbook(_read(file), kind)}
 
 
 @router.post('/loading-sheets/w217/export')
@@ -297,14 +333,29 @@ def w217_export_download(db: Db, user: User, export_id: str, factory_id: str = Q
     return _export_response(filename, content, shipping_w217.MEDIA_TYPE)
 
 
+@router.get('/loading-sheets/w217/exports/{export_id}/draft')
+def w217_export_draft(db: Db, user: User, export_id: str, factory_id: str = Query(...)):
+    return shipping_w217.export_draft(db, user, factory_id, export_id)
+
+
 @router.post('/loading-sheets/w217/exports/{export_id}/open')
 def w217_export_open(db: Db, user: User, export_id: str, factory_id: str = Query(...)):
     return shipping_w217.open_export(db, user, factory_id, export_id)
 
 
+@router.post('/loading-sheets/w217/exports/{export_id}/preview')
+def w217_export_preview(db: Db, user: User, export_id: str, factory_id: str = Query(...)):
+    return shipping_w217.preview_export(db, user, factory_id, export_id)
+
+
 @router.patch('/loading-sheets/w217/exports/{export_id}/exception')
 def w217_export_exception(db: Db, user: User, export_id: str, body: W217ExportException, factory_id: str = Query(...)):
     return shipping_w217.set_export_exception(db, user, factory_id, export_id, body.reason)
+
+
+@router.patch('/loading-sheets/w217/exports/{export_id}/filename')
+def w217_export_rename(db: Db, user: User, export_id: str, body: ShippingExportRenameRequest, factory_id: str = Query(...)):
+    return shipping_w217.rename_export(db, user, factory_id, export_id, body.filename)
 
 
 @router.get('/customs-docs')
@@ -332,6 +383,23 @@ def customs_doc_open(db: Db, user: User, doc_id: str, factory_id: str = Query(..
     return shipping_customs.open_doc(db, user, factory_id, doc_id)
 
 
+@router.post('/customs-docs/{doc_id}/preview')
+def customs_workbook_preview(db: Db, user: User, doc_id: str, factory_id: str = Query(...)):
+    return shipping_customs.preview_workbook(db, user, factory_id, doc_id)
+
+
+@router.get('/customs-docs/{doc_id}/preview')
+def customs_pdf_preview(db: Db, user: User, doc_id: str, factory_id: str = Query(...)):
+    filename, content = shipping_customs.get_content(db, user, factory_id, doc_id)
+    if not filename.lower().endswith('.pdf') or not content.startswith(b'%PDF-'):
+        raise HTTPException(422, '无法预览此 PDF，请下载原文件')
+    return Response(content, media_type='application/pdf', headers={
+        'Content-Disposition': f"inline; filename*=UTF-8''{quote(filename, safe='')}",
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+    })
+
+
 @router.get('/customs-docs/{doc_id}/download')
 def customs_doc_download(db: Db, user: User, doc_id: str, factory_id: str = Query(...)):
     filename, content = shipping_customs.get_content(db, user, factory_id, doc_id)
@@ -345,6 +413,11 @@ def customs_doc_download(db: Db, user: User, doc_id: str, factory_id: str = Quer
 @router.post('/loading-sheets/supplement/draft')
 def supplement_draft(db: Db, user: User, body: LoadingDraftRequest):
     return shipping_supplement.draft_supplement(db, user, body.factory_id, body.task_id)
+
+
+@router.post('/loading-sheets/supplement/purchase-orders')
+def supplement_purchase_orders(db: Db, user: User, body: SupplementPurchaseOrdersRequest):
+    return {'purchase_orders': service.schedule_purchase_orders(db, user, body.factory_id, body.pairs)}
 
 
 @router.get('/loading-sheets/supplement/truck-sources')
@@ -375,9 +448,8 @@ def supplement_export(db: Db, user: User, body: LoadingExportRequest):
         f"{body.header.get('to') or 'PLAYMATE'}补料单.xlsx",
     )
     shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'supplement', name, body.header, body.lines)
-    saved_path = shipping_exports.save_generated_file('supplement', name, content)
     return _export_response(
-        name, content, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', saved_path,
+        name, content, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     )
 
 
@@ -390,14 +462,14 @@ def bulk_truck_draft(db: Db, user: User, body: LoadingDraftRequest):
 def bulk_truck_export(db: Db, user: User, body: LoadingExportRequest):
     service.authorize(user, body.factory_id, 'read')
     lines = [normalize_shipment_volume(line) for line in body.lines]
-    name = _resolve_export_filename(
-        db, body.factory_id, body.taskId, body.header, lines, '.xls',
-        f"{body.header.get('tableName') or '2026年盐田散货'}.xls",
-    )
     content = shipping_bulk_truck.render_bulk_xlsx({**body.model_dump(), 'lines': lines})
-    shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'truck_export', name, body.header, lines)
-    saved_path = shipping_exports.save_generated_file('truck_bulk', name, content)
-    return _export_response(name, content, 'application/vnd.ms-excel', saved_path)
+    extension = shipping_bulk_truck.bulk_workbook_extension(content)
+    filename = shipping_autogen.record_export(
+        db, user, body.factory_id, body.taskId, 'truck_export',
+        f"{body.header.get('tableName') or '散货车货表'}{extension}", body.header, lines,
+    )
+    media = 'application/vnd.ms-excel' if extension == '.xls' else 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    return _export_response(filename, content, media)
 
 
 @router.post('/loading-sheets/truck/draft')
@@ -408,14 +480,12 @@ def truck_draft(db: Db, user: User, body: LoadingDraftRequest):
 @router.post('/loading-sheets/truck/export')
 def truck_export(db: Db, user: User, body: LoadingExportRequest):
     service.authorize(user, body.factory_id, 'read')
-    name = _resolve_export_filename(
-        db, body.factory_id, body.taskId, body.header, body.lines, '.xls',
-        f"{body.header.get('tableName') or '客上车'}.xls",
-    )
     content = shipping_truck.render_truck_xls(body.model_dump())
-    shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'truck_export', name, body.header, body.lines)
-    saved_path = shipping_exports.save_generated_file('truck_buzzbee', name, content)
-    return _export_response(name, content, 'application/vnd.ms-excel', saved_path)
+    filename = shipping_autogen.record_export(
+        db, user, body.factory_id, body.taskId, 'truck_export',
+        f"{body.header.get('tableName') or '客上车'}.xls", body.header, body.lines,
+    )
+    return _export_response(filename, content, 'application/vnd.ms-excel')
 
 
 @router.post('/loading-sheets/zuru/draft')
@@ -432,9 +502,8 @@ def zuru_export(db: Db, user: User, body: ZuruExportRequest):
     )
     content = shipping_zuru.render_zuru_xlsx(body.model_dump())
     shipping_autogen.record_export(db, user, body.factory_id, body.taskId, 'so_zuru', filename, body.header, body.lines)
-    saved_path = shipping_exports.save_generated_file('so_zuru', filename, content)
     return _export_response(
-        filename, content, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', saved_path,
+        filename, content, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     )
 
 
@@ -450,16 +519,13 @@ def loading_sheet_detail(db: Db, user: User, sheet_id: str, factory_id: str = Qu
 
 @router.get('/loading-sheets/{sheet_id}/download')
 def loading_sheet_download(db: Db, user: User, sheet_id: str, factory_id: str = Query(...)):
-    filename, content, saved_path = shipping_loading.download_sheet(db, user, factory_id, sheet_id)
+    filename, content = shipping_loading.download_sheet(db, user, factory_id, sheet_id)
     media_type = (
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         if filename.lower().endswith('.xlsx')
         else 'application/vnd.ms-excel'
     )
-    headers = {'Content-Disposition': f"attachment; filename*=UTF-8''{quote(filename)}"}
-    if saved_path:
-        headers['X-Saved-Path'] = quote(saved_path)
-    return Response(content=content, media_type=media_type, headers=headers)
+    return _export_response(filename, content, media_type)
 
 
 @router.post('/loading-sheets/{sheet_id}/open')
@@ -475,6 +541,11 @@ def loading_sheet_preview(db: Db, user: User, sheet_id: str, factory_id: str = Q
 @router.patch('/loading-sheets/{sheet_id}/header')
 def loading_sheet_header_update(db: Db, user: User, sheet_id: str, body: dict, factory_id: str = Query(...)):
     return shipping_loading.update_sheet_header(db, user, factory_id, sheet_id, body)
+
+
+@router.patch('/loading-sheets/{sheet_id}/filename')
+def loading_sheet_rename(db: Db, user: User, sheet_id: str, body: ShippingExportRenameRequest, factory_id: str = Query(...)):
+    return shipping_loading.rename_sheet(db, user, factory_id, sheet_id, body.filename)
 
 
 @router.delete('/loading-sheets/{sheet_id}')
@@ -569,16 +640,9 @@ def generated_doc_update(db: Db, user: User, doc_id: str, body: dict):
 
 @router.get('/generated-docs/{doc_id}/download')
 def generated_doc_download(db: Db, user: User, doc_id: str, factory_id: str = Query(...)):
-    filename, content, saved_path = shipping_autogen.download_with_path(db, user, factory_id, doc_id)
+    filename, content = shipping_autogen.download(db, user, factory_id, doc_id)
     media = 'application/vnd.ms-excel' if filename.endswith('.xls') else 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    headers = {'Content-Disposition': f"attachment; filename*=UTF-8''{quote(filename)}"}
-    if saved_path:
-        headers['X-Saved-Path'] = quote(saved_path)
-    return Response(
-        content=content,
-        media_type=media,
-        headers=headers,
-    )
+    return _export_response(filename, content, media)
 
 
 @router.post('/schedule-import')
@@ -598,7 +662,8 @@ def code_mapping_export(db: Db, user: User, body: dict):
     factory_id = str(body.get('factory_id') or '')
     service.authorize(user, factory_id, 'write')
     rows = body.get('rows') if isinstance(body.get('rows'), list) else []
-    return shipping_code_mapping.export_rows(factory_id, rows, str(body.get('date') or ''))
+    filename, content = shipping_code_mapping.export_rows(factory_id, rows, str(body.get('date') or ''))
+    return _export_response(filename, content, 'text/csv')
 
 
 @router.post('/code-mappings/import')
@@ -614,14 +679,13 @@ async def code_mapping_import(
 
 
 @router.post('/schedule-import/file')
-async def schedule_file_import(
+def schedule_file_import(
     db: Db, user: User,
     factory_id: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
 ):
-    raw = await file.read()
     return shipping_schedule_file.import_schedule_workbook(
-        db, user, factory_id, file.filename or 'schedule.xlsx', raw,
+        db, user, factory_id, file.filename or 'schedule.xlsx', _read(file),
     )
 
 
@@ -759,7 +823,6 @@ def pallet_stats_export(
         unit_price=unit_price,
         q=q,
     )
-    shipping_exports.save_desktop_copy('pallets', filename, content)
     return _export_response(
         filename,
         content,

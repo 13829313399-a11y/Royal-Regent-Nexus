@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import type { WeightOption } from './shipmentWeightMappings'
+import { computed } from 'vue'
+import type { CartonWeights, WeightOption } from './shipmentWeightMappings'
 
-defineProps<{ options: WeightOption[]; rowNumber: number; unmatched: boolean }>()
+const props = defineProps<{ options: WeightOption[]; weights: CartonWeights; rowNumber: number; unmatched: boolean }>()
 const emit = defineEmits<{ choose: [index: number] }>()
+const weightsMissing = computed(() => !Number.isFinite(props.weights.grossPerCarton) || !Number.isFinite(props.weights.netPerCarton))
 </script>
 
 <template>
-  <label v-if="options.length > 1" class="mt-1 block max-w-40 text-[11px] text-emerald-900">
+  <label v-if="options.length > 1 && weightsMissing" class="mt-1 block max-w-40 text-[11px] text-emerald-900">
     同货号有多组重量
     <select :aria-label="`第${rowNumber}行选择每箱毛重和净重`" class="mt-1 h-7 w-full rounded border border-emerald-200 bg-white" @change="emit('choose', Number(($event.target as HTMLSelectElement).value))">
       <option value="" selected disabled>选择毛重 / 净重（kg）</option>
