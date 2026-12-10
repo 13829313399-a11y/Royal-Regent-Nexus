@@ -1329,27 +1329,27 @@ function addBuzzBeeColorBoxTier() {
       <section v-else :id="blockDomId('sewing')" class="payload-block" data-form-block>
         <header><div><strong>车缝部分</strong><span>价钱 = 用量 × 港币单价 × 码点 × 额外倍率；人民币按行汇率换算。额外倍率逐行可改，留空为 1。待补行暂用原价，补齐用量、单价后重算。</span></div><div class="block-header-actions"><button v-if="importSourceAttachment('sewing')" type="button" title="预览本部分最近导入的 Excel 原文件" @click="previewImportSource('sewing')"><Eye />预览附件</button><button type="button" :disabled="disabled" @click="addSewingGroup"><Plus />新增产品组</button></div></header>
         <article v-for="(group,index) in visibleSewingGroups" :key="index" class="nested-card sewing-card">
-          <div class="nested-head"><strong>产品组 {{ index + 1 }}</strong><button type="button" class="icon" :disabled="disabled" @click="removeItem(sewing.groups,group)"><Trash2 /></button></div>
-          <div class="inline-fields sewing-group-fields"><label><span>产品</span><input v-model="group.name" :disabled="disabled" placeholder="例如：6寸小蜥蜴 / 盾牌" aria-label="车缝产品名称"></label><label><span>类型</span><select v-model="group.category" :disabled="disabled" aria-label="车缝产品类型"><option value="clothes">车衣</option><option v-if="group.category === 'hair'" value="hair">车发（历史数据，请改用车发部）</option></select></label></div>
+          <div class="nested-head"><strong>产品组 {{ index + 1 }}<template v-if="group.caixing_plan"> · {{ group.caixing_plan }}</template></strong><button type="button" class="icon" :disabled="disabled" @click="removeItem(sewing.groups,group)"><Trash2 /></button></div>
+          <div class="inline-fields sewing-group-fields"><label><span>产品</span><input v-model="group.name" :disabled="disabled" placeholder="例如：6寸小蜥蜴 / 盾牌" aria-label="车缝产品名称"></label><label v-if="group.caixing_plan"><span>部件英文名</span><input v-model="group.caixing_group_en" :disabled="disabled" aria-label="车缝部件英文名"></label><label><span>类型</span><select v-model="group.category" :disabled="disabled" aria-label="车缝产品类型"><option value="clothes">车衣</option><option v-if="group.category === 'hair'" value="hair">车发（历史数据，请改用车发部）</option></select></label></div>
           <div class="subhead"><span>车缝物料明细</span><button type="button" :disabled="disabled" @click="addSewingMaterial(group)"><Plus />增加行</button></div>
           <div class="payload-table-scroll">
             <table class="sewingTable">
-              <thead><tr><th>#</th><th>物料名称</th><th>裁片部位</th><th>工艺</th><th>裁片数</th><th>供应商</th><th>布料 MOQ/Y</th><th>低于 MOQ/每色费用 RMB</th><th>用量/码</th><th>单价（原币种）</th><th>汇率</th><th>成本 HKD（自动）</th><th>码点</th><th>额外倍率</th><th>价钱 HKD</th><th>备注</th><th /></tr></thead>
+              <thead><tr><th>#</th><th>物料名称</th><th>裁片部位</th><th>工艺</th><th>裁片数</th><th>供应商</th><th>布料 MOQ/Y</th><th>低于 MOQ/每色费用 RMB</th><th>{{ group.caixing_plan ? '用量 / 单位' : '用量/码' }}</th><th>单价（原币种）</th><th>汇率</th><th>成本 HKD（自动）</th><th>码点</th><th>额外倍率</th><th>价钱 HKD</th><th>备注</th><th /></tr></thead>
               <tbody>
                 <tr v-for="(row,rowIndex) in group.materials" :key="rowIndex">
                   <td class="row-number">{{ rowIndex + 1 }}</td>
-                  <td><textarea v-model="row.item" :disabled="disabled" rows="2" aria-label="车缝布料名称"></textarea></td>
+                  <td><textarea v-model="row.item" :disabled="disabled" rows="2" aria-label="车缝布料名称"></textarea><textarea v-if="group.caixing_plan" v-model="row.caixing_description" :disabled="disabled" rows="2" aria-label="车缝物料英文名"></textarea></td>
                   <td><input v-model="row.part" :disabled="disabled" aria-label="车缝部位"></td>
                   <td><select v-model="row.craft" :disabled="disabled" aria-label="车缝工艺"><option value="">常规</option><option value="电绣">电绣</option><option value="丝印">丝印</option></select></td>
                   <td><input v-model.number="row.pieces" :disabled="disabled" type="number" min="0" step="1" aria-label="车缝裁片数"></td>
                   <td><input v-model="row.supplier" :disabled="disabled" aria-label="车缝供应商"></td>
                   <td><input v-model.number="row.fabric_moq_y" :disabled="disabled" type="number" min="0" step="1" aria-label="车缝布料 MOQ 每码"></td>
                   <td><input v-model.number="row.below_moq_fee_rmb" :disabled="disabled" type="number" min="0" step="0.001" aria-label="车缝低于 MOQ 每色费用 RMB"></td>
-                  <td><input v-model.number="row.usage" :disabled="disabled" type="number" min="0" step="1" aria-label="车缝用量每码"></td>
+                  <td><input v-model.number="row.usage" :disabled="disabled" type="number" min="0" step="any" aria-label="车缝用量每码"><input v-if="group.caixing_plan" v-model="row.caixing_unit" :disabled="disabled" aria-label="车缝用量单位"></td>
                   <td><template v-if="row.unit_price_source_currency === 'HKD'"><span>HKD</span><input v-model.number="row.unit_price_hkd" :disabled="disabled" type="number" min="0" step="0.001" aria-label="车缝单价 HKD"></template><template v-else><span>RMB</span><input v-model.number="row.unit_price_rmb" :disabled="disabled" type="number" min="0" step="0.001" aria-label="车缝单价 RMB"></template></td>
                   <td><input v-model.number="row.exchange_rate" :disabled="disabled" type="number" min="0.0001" step="0.0001" :placeholder="String(props.rmbHkdRate || '')" aria-label="车缝汇率 RMB 转 HKD"></td>
                   <td class="calculated-cell">{{ calculated(calculateSewingBasePriceHkd(row, props.rmbHkdRate)) }}</td>
-                  <td><input v-model.number="row.markup" :disabled="disabled" type="number" min="0" step="0.0001" aria-label="车缝码点"></td>
+                  <td><input v-model.number="row.markup" :disabled="disabled || Boolean(group.caixing_plan && row.part === '人工')" type="number" min="0" step="0.0001" aria-label="车缝码点"></td>
                   <td><input v-model.number="row.extra_multiplier" :disabled="disabled" type="number" min="0.0001" step="0.01" placeholder="1" aria-label="车缝额外倍率"></td>
                   <td class="calculated-cell">{{ calculated(calculateSewingRowTotalHkd(row, props.rmbHkdRate)) }}<small v-if="sewingUsesQuotedPrice(row)" class="legacy-labor">待补用量、单价；已按原价计入</small></td>
                   <td><input v-model="row.remark" :disabled="disabled" aria-label="车缝备注"></td>

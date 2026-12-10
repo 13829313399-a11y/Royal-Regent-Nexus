@@ -309,13 +309,13 @@
           "kind": "rate"
         },
       "plastic_markup_rate": {
-        "label": "塑胶加价比例",
+        "label": "塑胶报客加价比例",
         "value": 0.16,
         "kind": "rate"
       },
       "plush_markup_rate": {
-        "label": "毛绒加价比例",
-        "value": 0.17,
+        "label": "毛绒报客加价比例",
+        "value": 0.16,
         "kind": "rate"
       },
         "plush_special_markup_rate": {
@@ -329,12 +329,13 @@
           "kind": "rate"
         },
         "machine_hours_per_day": {
-          "label": "啤机每日计价小时",
+          "label": "啤机及装配每日计价小时",
           "value": 24,
           "kind": "price"
         },
         "machine_utilization_factor": {
-          "label": "啤机有效工时系数",
+          "label": "报客换算系数",
+          "description": "内部明细和啤机小时价统一除以该系数，每项只换算一次。",
           "value": 0.98,
           "kind": "rate"
         },

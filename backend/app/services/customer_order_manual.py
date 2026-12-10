@@ -174,6 +174,8 @@ def decorate_manual_resolution_policy(preview: dict[str, Any]) -> dict[str, Any]
     File validity, authorization and source fingerprints are separate checks.
     No reminder is automatically recorded as reviewed or corrected.
     """
+    from .customer_order_prices import apply_reference
+    apply_reference(preview)
     for row in preview.get("rows", []):
         for issue in row.get("issues", []):
             # Warning-only issues also cross the typed preview API boundary.
@@ -263,14 +265,21 @@ def apply_overrides_to_preview(
     preview: dict[str, Any],
     overrides: Iterable[dict[str, str]],
 ) -> dict[str, Any]:
+    overrides = list(overrides)
     rows = {str(row.get("id") or ""): row for row in preview.get("rows", [])}
+    edited_by_row: dict[str, set[str]] = {}
     for override in overrides:
         row = rows.get(override["row_id"])
         if row is None:
             continue
         field = override["field"]
         value = override["value"]
-        if field in PREVIEW_VALUE_FIELDS:
+        edited_by_row.setdefault(override["row_id"], set()).add(field)
+        editable_usd = field == "unit_price_usd" and (
+            row.get("_huaxing_customer") in {"shushupapa", "disney"}
+            or field in row.get("_schedule_price_fields", ())
+        )
+        if field in PREVIEW_VALUE_FIELDS or editable_usd:
             row[field] = value
         for issue in row.get("issues", []):
             if (issue.get("requires_manual_correction") and issue.get("can_edit")
@@ -281,6 +290,12 @@ def apply_overrides_to_preview(
         export_record = row.get("_export_record")
         if isinstance(export_record, dict) and field in export_record:
             export_record[field] = coerce_manual_value(field, value)
+    if edited_by_row:
+        from .customer_order_schedule_prices import invalidate_edited_schedule_prices
+        for row_id, fields in edited_by_row.items():
+            invalidate_edited_schedule_prices(rows[row_id], fields)
+    from .customer_order_prices import apply_reference
+    apply_reference(preview, reset=True, overrides=overrides)
     return preview
 
 

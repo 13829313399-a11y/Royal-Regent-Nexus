@@ -118,6 +118,71 @@ def test_mail_account_rejects_unsupported_factory_and_missing_password(client): 
     assert missing.status_code == 422
 
 
+def test_bill_candidates_use_only_synced_mail_from_requested_factory(client):
+    import io
+    import json
+    from email.message import EmailMessage
+
+    from openpyxl import Workbook
+
+    from app.db import SessionLocal
+    from app.models.shipping_mail import ShippingMailItem
+    from app.services.shipping_mail_service import create_batch_internal
+
+    def packing_list(cartons, cbm):
+        workbook = Workbook()
+        workbook.active.append(['货号', '数量', '箱数', 'CBM'])
+        workbook.active.append(['ITEM-01', 500, cartons, cbm])
+        data = io.BytesIO()
+        workbook.save(data)
+        return data.getvalue()
+
+    attachment_only = EmailMessage()
+    attachment_only['Subject'] = 'Shipment documents'
+    attachment_only.set_content('See attached.')
+    attachment_only.add_attachment(packing_list(25, 2.5), maintype='application', subtype='octet-stream',
+                                   filename='Draft_BL.xlsx')
+    attachment_only.add_attachment(packing_list(80, 8), maintype='application', subtype='octet-stream',
+                                   filename='Packing.xlsx')
+    raw = bytes(attachment_only)
+    with SessionLocal() as db:
+        result = create_batch_internal(db, 'huaxing', [
+            ('1.eml', booking_email(subject='提單草稿 NX42')),
+            ('2.eml', raw),
+            ('3.eml', booking_email(subject='Booking Confirmation NX42')),
+        ], created_by='system:imap', source='imap')
+        prior = db.get(ShippingMailItem, result['items'][1]['id'])
+        prior.trace_json = '[]'
+        prior.fields_json = json.dumps({'contract_no': 12345})
+        db.commit()
+        repeated = create_batch_internal(db, 'huaxing', [('2.eml', raw)], created_by='system:imap', source='imap')
+        assert repeated == {'batch': None, 'items': [], 'duplicates': 1}
+        create_batch_internal(db, 'huaxing', [
+            ('4.eml', booking_email(subject='Draft B/L upload')),
+        ], created_by='tester')
+        create_batch_internal(db, 'huadeng', [
+            ('5.eml', booking_email(subject='Bill of Lading other factory')),
+        ], created_by='system:imap', source='imap')
+
+    endpoint = '/api/shipping/mail/bill-candidates'
+    response = client.get(endpoint, params={'factory_id': 'huaxing'})
+    assert response.status_code == 200, response.text
+    rows = {row['subject']: row for row in response.json()['rows']}
+    assert set(rows) == {'提單草稿 NX42', 'Shipment documents'}
+    assert rows['Shipment documents']['attachment'] == 'Draft_BL.xlsx'
+    assert rows['Shipment documents']['contract_no'] == '12345'
+    assert rows['Shipment documents']['cartons'] == 25
+    assert rows['Shipment documents']['cbm'] == 2.5
+    assert rows['提單草稿 NX42']['cartons'] is None
+    assert rows['提單草稿 NX42']['cbm'] is None
+    assert [row['subject'] for row in client.get(endpoint, params={'factory_id': 'huadeng'}).json()['rows']] == [
+        'Bill of Lading other factory',
+    ]
+    assert client.get(endpoint, params={'factory_id': 'huakang-c'}).status_code == 422
+    client.cookies.clear()
+    assert client.get(endpoint, params={'factory_id': 'huaxing'}).status_code == 401
+
+
 def test_reconnecting_clears_previous_mailbox_error_without_recording_a_sync(client, monkeypatch):  # noqa: F811
     from app.services import shipping_mail_account_service as accounts
 

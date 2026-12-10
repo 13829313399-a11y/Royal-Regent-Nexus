@@ -102,6 +102,14 @@ def test_paper_catalog_is_frozen_copied_and_exported_consistently(monkeypatch):
             assert any("*1.94*2/1000" in f for f in formulas)
             assert any("*3.20/1000" in f for f in formulas)
         finally: book.close()
+        editable = client.get(f"/api/internal-quotes/{qid}").json()
+        changed = client.put(f"/api/internal-quotes/{qid}/reference-snapshot/materials", json={
+            "revision": editable["header_revision"], "material_prices": materials,
+            "paper_prices": [*PAPERS, {"key": "test", "name": "试用纸", "price_factor_hkd": "2.22", "remark": ""}],
+        })
+        assert changed.status_code == 200, changed.text
+        from test_internal_quote_alternatives import freeze_versions
+        freeze_versions(client, [changed.json()])
         frozen = client.get(f"/api/internal-quotes/{qid}").json()
         blocked = client.put(f"/api/internal-quotes/{qid}/reference-snapshot/materials", json={"revision": frozen["header_revision"], "material_prices": materials, "paper_prices": []})
         assert blocked.status_code == 409

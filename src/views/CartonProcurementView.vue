@@ -20,8 +20,13 @@ import type { IssuePhotoDraft } from '@/features/carton-procurement/issuePhoto'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
 import CartonOrderScheduleHistory from '@/components/CartonOrderScheduleHistory.vue'
 import CartonScheduleSummary from '@/components/CartonScheduleSummary.vue'
+import CartonScheduleWithdrawControl from '@/components/CartonScheduleWithdrawControl.vue'
+import CartonScheduleWithdrawDialog from '@/components/CartonScheduleWithdrawDialog.vue'
+import CartonScheduleHistoryDownload from '@/components/CartonScheduleHistoryDownload.vue'
 import CartonScheduleSourceDialog from '@/components/CartonScheduleSourceDialog.vue'
-import type { SchedulePoint } from '@/features/carton-procurement/scheduleSummary'
+import type { ScheduleSourcePoint } from '@/features/carton-procurement/scheduleSummary'
+import CartonSchedulePurchaseCheck from '@/components/CartonSchedulePurchaseCheck.vue'
+import { hasSchedulePurchaseRisk } from '@/features/carton-procurement/schedulePurchaseCheck'
 import { useCartonScheduleSummaryActions } from '@/features/carton-procurement/useCartonScheduleSummaryActions'
 import CartonInspectionReviewDialog, { type CartonReviewDialogRow } from '@/components/CartonInspectionReviewDialog.vue'
 import { Button } from '@/components/ui/button'
@@ -516,6 +521,8 @@ const deleteOrderTargets = ref<CartonOrderResponse[]>([])
 const deleteOrderReason = ref('订单录入有误')
 const deletingOrders = ref(false)
 const undoImportTarget = ref<CartonImportBatchResponse | null>(null)
+const scheduleWithdrawTarget = ref<CartonImportBatchResponse | null>(null)
+const scheduleHistoryList = ref<HTMLElement | null>(null)
 const undoImportReason = ref('本次导入文件有误')
 const undoingImport = ref(false)
 const selectedWeeklyBatchId = ref('')
@@ -576,6 +583,13 @@ const orderFeedbackElement = ref<HTMLElement | null>(null)
 const editingOrderNo = ref('')
 const copiedOrderNo = ref('')
 const scheduleOrderSource = ref<{ batchId: string; filename: string; row: CartonImportPreviewRow } | null>(null)
+const purchaseCheckGeneration = ref<number | null>(null)
+
+function confirmSchedulePurchase() {
+  const generation = purchaseCheckGeneration.value
+  purchaseCheckGeneration.value = null
+  if (showOrderModal.value && generation === orderFormContextGeneration) void createLocalOrder(true)
+}
 const orderChangeReason = ref('')
 const submitSupplierOrderNo = ref('')
 const bulkSubmitSupplierOrderNos = ref<string[]>([])
@@ -790,7 +804,7 @@ const showScheduleSummary = computed(() => weeklyCheckMode.value === 'ORDER_GAP'
 const summaryRevision = ref(0)
 const summaryInitialCustomer = ref('')
 const summarySearchSubmit = ref(0)
-const previewScheduleSource = ref<{ batch_id: string; source_sheet?: string; source_row?: number } | null>(null)
+const previewScheduleSource = ref<Pick<ScheduleSourcePoint, 'batch_id'> & Partial<ScheduleSourcePoint> | null>(null)
 function showCurrentSchedule() {
   legacyWeeklyBatch.value = false
   weeklyCheckMode.value = 'ORDER_GAP'
@@ -802,7 +816,7 @@ function openDashboardSchedule() {
   showCurrentSchedule()
   setActiveTab('weekly-check')
 }
-function openScheduleSource(point: SchedulePoint) {
+function openScheduleSource(point: ScheduleSourcePoint) {
   previewScheduleSource.value = point
 }
 
@@ -3345,6 +3359,7 @@ watch(selectedFactoryId, (factoryId, previousFactory) => {
   deleteOrderTarget.value = null
   deleteOrderTargets.value = []
   undoImportTarget.value = null
+  scheduleWithdrawTarget.value = null
   selectedWeeklyBatchId.value = ''
   selectedInspectionBatchId.value = ''
   replenishTarget.value = null
@@ -4822,7 +4837,8 @@ async function reviewPlacedChange(row: WeeklyCheckRow, event: Event) {
   }
   scheduleMarkBusy.value = row.id
   try {
-    await cartonProcurementApi.reviewScheduleChange(factory, batch, row.sourceSheet, row.sourceRow)
+    const decision = scheduleMarkRecords.value[row.scheduleIdentity || '']?.decision
+    await cartonProcurementApi.reviewScheduleChange(factory, batch, row.sourceSheet, row.sourceRow, undefined, decision?.manual_review_fingerprint)
     if (factory === selectedFactoryId.value && batch === selectedWeeklyBatchId.value) await loadBackendData(factory, { supersede: true })
   } catch (error) {
     actionMessage.value = getApiErrorMessage(error)
@@ -5488,8 +5504,8 @@ function replaceOrderState(order: CartonOrderResponse, { refreshSchedule = true 
   if (refreshSchedule) refreshScheduleEvidence()
 }
 
-async function createLocalOrder() {
-  if (!apiConnected.value) return
+async function createLocalOrder(purchaseChecked = false) {
+  if (!apiConnected.value || savingOrder.value || purchaseCheckGeneration.value !== null) return
   orderFeedbackMessage.value = ''
   if (!(specialEditor.value ? canCreateSpecial.value : canIssuePurchaseOrders.value)) {
     setOrderFeedback('当前没有本厂区订单维护权限，草稿保留在本机；请刷新权限后再创建订单。')
@@ -5591,6 +5607,10 @@ async function createLocalOrder() {
       || scheduleIdentifier(scheduleSource.row.customer_po) !== scheduleIdentifier(orderForm.customerPo)
       || (scheduleSource.row.schedule_customer_code && scheduleSource.row.schedule_customer_code !== selectedCustomer.customer_code))) {
     setOrderFeedback('排期来源的客户、合同、货号和客户 PO 必须与原表一致，请返回对应排期重新打开。')
+    return
+  }
+  if (scheduleSource && hasSchedulePurchaseRisk(scheduleSource.row) && !purchaseChecked) {
+    purchaseCheckGeneration.value = orderFormContextGeneration
     return
   }
   savingOrder.value = true
@@ -8257,22 +8277,32 @@ async function undoScheduleImport() {
   undoingImport.value = true
   try {
     const updated = await cartonProcurementApi.undoScheduleImport(factoryId, batch.id, undoImportReason.value.trim())
-    if (selectedFactoryId.value !== factoryId) return
-    rememberImportBatch(batch.import_type === 'WEEKLY_SCHEDULE' ? weeklyImportHistory.value : inspectionImportHistory.value, updated)
-    exceptionRecords.value = exceptionRecords.value.filter(item => item.source_id !== batch.id)
-    localExceptions.splice(0, localExceptions.length, ...exceptionRecords.value.map(mapException))
-    selectedExceptionNos.value = selectedExceptionNos.value.filter(id => exceptionRecords.value.some(item => item.exception_no === id))
-    if (selectedWeeklyBatchId.value === batch.id) {
-      selectedWeeklyFileName.value = ''; selectedWeeklyBatchId.value = ''; localWeeklyChecks.splice(0)
-    }
-    if (selectedInspectionBatchId.value === batch.id) {
-      selectedInspectionFileName.value = ''; selectedInspectionBatchId.value = ''; localInspectionChecks.splice(0)
-    }
-    undoImportTarget.value = null
-    await refreshAfterSavedAction(`已整批撤销 ${batch.original_filename} 的核对结果和异常工作项，原始记录保留；可重新导入该文件生成新批次。`, factoryId)
+    await applyScheduleUndo(updated, factoryId)
   } catch (error) {
     if (selectedFactoryId.value === factoryId) reportActionFailure(`撤销未完成：${getApiErrorMessage(error)}`)
   } finally { undoingImport.value = false }
+}
+
+async function applyScheduleUndo(updated: CartonImportBatchResponse, factoryId = updated.factory_id) {
+  const batch = updated
+  if (selectedFactoryId.value !== factoryId) return
+  scheduleWithdrawTarget.value = null
+  rememberImportBatch(batch.import_type === 'WEEKLY_SCHEDULE' ? weeklyImportHistory.value : inspectionImportHistory.value, updated)
+  exceptionRecords.value = exceptionRecords.value.filter(item => item.source_id !== batch.id)
+  localExceptions.splice(0, localExceptions.length, ...exceptionRecords.value.map(mapException))
+  selectedExceptionNos.value = selectedExceptionNos.value.filter(id => exceptionRecords.value.some(item => item.exception_no === id))
+  if (selectedWeeklyBatchId.value === batch.id) {
+    selectedWeeklyFileName.value = ''; selectedWeeklyBatchId.value = ''; localWeeklyChecks.splice(0)
+  }
+  if (selectedInspectionBatchId.value === batch.id) {
+    selectedInspectionFileName.value = ''; selectedInspectionBatchId.value = ''; localInspectionChecks.splice(0)
+  }
+  undoImportTarget.value = null
+  await refreshAfterSavedAction(`已整批撤销 ${batch.original_filename} 的核对结果和异常工作项，原始记录保留；可重新导入该文件生成新批次。`, factoryId)
+  await nextTick()
+  if (selectedFactoryId.value === factoryId && activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'HISTORY') {
+    scheduleHistoryList.value?.focus({ preventScroll: true })
+  }
 }
 
 async function handleWeeklyFile(event: Event) {
@@ -9203,6 +9233,7 @@ watch(canIssuePurchaseOrders, allowed => {
     resetOrderForm()
   }
 })
+watch([showOrderModal, scheduleOrderSource, selectedFactoryId], () => { purchaseCheckGeneration.value = null }, { flush: 'sync' })
 watch([orderForm, orderDraftCustomerQuery, copiedOrderNo, scheduleOrderSource, chosenMaster, selectedHistoryItemSource], () => {
   const context = currentOrderDraftContext.value
   if (showOrderModal.value && context && activeOrderDraftContext && orderDraftKey(context) === orderDraftKey(activeOrderDraftContext)) persistNewOrderDraft()
@@ -9582,7 +9613,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             </div>
           </div>
         </section>
-        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 xl:gap-4">
           <button type="button" aria-label="查看待跟进订单" class="rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm hover:border-teal-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" @click="openFollowUpOrders">
             <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500">
               待跟进订单
@@ -9596,7 +9627,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
               本周核对与提醒
               <CalendarClock class="size-4 text-amber-600" aria-hidden="true" />
             </div>
-            <div class="mt-2 text-3xl font-bold tabular-nums text-slate-950">{{ dashboardActive ? weeklyAttentionCount : '—' }}</div>
+            <div class="mt-2 text-3xl font-bold tabular-nums text-slate-950">{{ !canReadRegularCarton ? '无权查看' : dashboardActive ? weeklyAttentionCount : dashboardReadStatus }}</div>
             <p class="mt-1 text-[11px] text-slate-400">查看当前筛选范围内需处理的有效排期</p>
           </button>
           <button type="button" aria-label="查看当前库存结存" class="rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm hover:border-teal-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" @click="setActiveTab('inventory')">
@@ -9617,30 +9648,6 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </button>
         </div>
 
-        <article aria-label="纸箱协同流程" class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-            <h2 class="text-[14px] font-bold text-slate-950">从客户排期到月结的协同链路</h2>
-            <p class="mt-1 text-[11px] text-slate-500">按实际工作需要，进入对应页面核对和办理。</p>
-            <div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              <button v-for="(step, index) in [
-                { label: '人工下单', detail: '历史规格复用', tab: 'orders' },
-                { label: '排期辅助下单', detail: '标记已下单 / 带入新单', tab: 'weekly-check' },
-                { label: '送货与收料', detail: '逐行反馈数量', tab: 'receipts' },
-                { label: '库存流水', detail: '入出调整留痕', tab: 'inventory' },
-                { label: '客户月结', detail: '对账后再锁定', tab: 'closing' },
-              ]"
-              :key="step.label"
-              type="button"
-              class="flex min-w-0 items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-left transition hover:border-teal-300 hover:bg-teal-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
-              @click="setActiveTab(step.tab as CartonTab)"
-              >
-                <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-[11px] font-bold text-teal-700">0{{ index + 1 }}</span>
-                <div class="min-w-0">
-                  <div class="text-[12px] font-bold text-slate-900">{{ step.label }}</div>
-                  <div class="mt-1 text-[10px] leading-5 text-slate-500">{{ step.detail }}</div>
-                </div>
-              </button>
-            </div>
-        </article>
       </section>
 
       <section v-else-if="activeTab === 'orders'" class="space-y-4">
@@ -10103,7 +10110,10 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 <p class="mt-1 text-[11px] text-slate-500">每次导入及核对结果均由后端保存；查看结果会恢复该批次当时的明细，撤销后原记录仍保留。</p>
                 <p class="mt-1 text-[11px] font-semibold text-teal-800" data-testid="latest-schedule-hint">{{ latestScheduleHint }}</p>
               </div>
-              <span class="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-bold text-slate-600">{{ historyTotal }} 个批次</span>
+              <div class="flex flex-wrap items-start gap-2">
+                <span class="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-bold text-slate-600">{{ historyTotal }} 个批次</span>
+                <CartonScheduleHistoryDownload :key="specialViewerKey" :factory-id="selectedFactoryId" />
+              </div>
             </div>
             <div class="mt-3 flex flex-wrap items-end gap-3 text-xs">
               <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">类型</span><select v-model="historyType" aria-label="核对历史类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="option in historyTypeOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
@@ -10115,23 +10125,25 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <p v-if="historyDateInvalid" role="alert" class="mt-2 text-xs text-red-700">结束日期不能早于开始日期。</p>
           </article>
           <p v-if="historyCustomerOptionsError" role="status" class="px-4 text-xs text-amber-800">历史客户列表暂时无法加载。<button type="button" class="ml-2 underline" @click="refreshHistoryCustomerOptions">重试客户列表</button></p>
-          <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" aria-label="核对历史批次">
+          <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" ref="scheduleHistoryList" aria-label="核对历史批次" tabindex="-1">
             <div v-if="historyItems.length" class="divide-y divide-slate-100">
-              <div v-for="batch in historyItems" :key="batch.id" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <div v-for="batch in historyItems" :key="batch.id" class="flex flex-col gap-2 px-4 py-3 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="rounded px-1.5 py-0.5 text-[10px] font-bold" :class="batch.import_type === 'INSPECTION_SCHEDULE' ? 'bg-blue-50 text-blue-800' : 'bg-teal-50 text-teal-800'">{{ historyTypeLabel(batch.import_type) }}</span>
                     <span class="truncate text-[12px] font-semibold text-slate-900">{{ batch.original_filename }}</span>
                     <span v-if="batch.status === 'REJECTED'" class="text-[10px] font-bold text-slate-500">已整批撤销</span>
                   </div>
-                  <div class="mt-0.5 text-[10px] text-slate-500">{{ batch.parse_summary.schedule_customer?.customer_name || '未绑定客户' }} · {{ (batch.created_at || '').replace('T', ' ').slice(0, 16) || '历史时间待补充' }} · {{ batch.imported_by_name || '历史操作人' }} · {{ batch.parse_summary.row_count ?? 0 }} 行<span v-if="historyReviewCount(batch) !== null"> · 待人工确认 {{ historyReviewCount(batch) }}</span> · 排期版本 {{ historyAsOf(batch) }}</div>
+                  <div class="mt-0.5 text-[10px] text-slate-500">{{ batch.parse_summary.schedule_customer?.customer_name || '未绑定客户' }} · {{ (batch.created_at || '').replace('T', ' ').slice(0, 16) || '历史时间待补充' }} · {{ batch.imported_by_name || '历史操作人' }} · {{ batch.parse_summary.row_count ?? 0 }} 行<span v-if="historyReviewCount(batch) !== null"> · 待人工确认 {{ historyReviewCount(batch) }}</span> · 排期版本 {{ historyAsOf(batch) }}<span v-if="batch.parse_summary.sheet_warning_count"> · 未识别附页 {{ batch.parse_summary.sheet_warning_count }} 项</span></div>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-2 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_8rem]">
                   <template v-if="batch.status !== 'REJECTED'">
-                    <button type="button" class="h-8 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-700 hover:border-teal-300 hover:text-teal-700" :disabled="importDetailLoading" @click="openHistoryBatch(batch)">查看结果</button>
-                    <button v-if="canUndoScheduleImport" type="button" :disabled="undoingImport || !apiConnected" :aria-label="`撤销本次导入 ${batch.original_filename}`" class="h-8 rounded-lg border border-red-200 px-3 text-[11px] font-bold text-red-700 disabled:opacity-40" @click="undoImportTarget = batch; undoImportReason = '本次导入文件有误'">撤销本次导入</button>
+                    <button type="button" class="h-8 shrink-0 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-700 hover:border-teal-300 hover:text-teal-700 lg:col-start-2 lg:row-start-1" :disabled="importDetailLoading" @click="openHistoryBatch(batch)">查看结果</button>
+                    <CartonScheduleWithdrawControl v-if="batch.import_type === 'WEEKLY_SCHEDULE'" :batch="batch" :busy="undoingImport || !apiConnected"
+                      @preview="value => scheduleWithdrawTarget = value" />
+                    <button v-else-if="canUndoScheduleImport" type="button" :disabled="undoingImport || !apiConnected" :aria-label="`撤销本次导入 ${batch.original_filename}`" class="h-8 shrink-0 whitespace-nowrap rounded-lg border border-red-200 px-3 text-[11px] font-bold text-red-700 disabled:opacity-40 lg:col-start-3 lg:row-start-1 lg:justify-self-end" @click="undoImportTarget = batch; undoImportReason = '本次导入文件有误'">撤销本次导入</button>
                   </template>
-                    <button v-else type="button" class="carton-workspace-button" @click="openHistoryBatch(batch)">查看已撤销批次</button>
+                    <button v-else type="button" class="carton-workspace-button shrink-0 whitespace-nowrap lg:col-start-2 lg:col-span-2 lg:justify-self-end" @click="openHistoryBatch(batch)">查看已撤销批次</button>
                 </div>
               </div>
             </div>
@@ -10635,6 +10647,8 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </DialogContent>
     </DialogRoot>
 
+    <CartonScheduleWithdrawDialog v-if="scheduleWithdrawTarget" :factory-id="selectedFactoryId" :batch="scheduleWithdrawTarget"
+      @close="scheduleWithdrawTarget = null" @complete="applyScheduleUndo" @pending="value => undoingImport = value" />
     <DialogRoot :open="Boolean(undoImportTarget)" @update:open="open => { if (!open && !undoingImport) undoImportTarget = null }">
       <DialogOverlay class="fixed inset-0 z-[70] bg-slate-950/40" />
       <DialogContent class="fixed left-1/2 top-1/2 z-[71] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-white p-6 shadow-xl" @interact-outside.prevent @escape-key-down="event => { if (undoingImport) event.preventDefault() }">
@@ -10972,7 +10986,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </div>
     </div>
     <div v-if="showOrderModal" data-testid="order-form-overlay" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <CartonOrderEditorForm :title="editingOrderNo ? '修改纸箱合同订单 ' + editingOrderNo : '新建纸箱订单'" :description="editingOrderNo ? '待发送且尚未确认的订单可以修订，保存后生成新版本并保留原因。' : specialEditor ? '创建后可在订单台账复核并确认锁定。' : '先创建为待发送订单；复核无误后再从台账发给供应商。'" :busy="savingOrder" :disabled="Boolean(supplierOrderSource?.createdOrderNo)" :submit-disabled="!apiConnected || !(specialEditor ? canCreateSpecial : canIssuePurchaseOrders)" :close-label="editingOrderNo ? '关闭修改订单' : '关闭新建订单'" :back-label="editingOrderNo ? '返回' : '保存草稿并离开'" :submit-label="supplierOrderSource?.createdOrderNo ? '继续办理已保存订单' : editingOrderNo ? '保存订单修订' : orderCreateLabel" @submit="createLocalOrder" @close="closeOrderForm">
+      <CartonOrderEditorForm :title="editingOrderNo ? '修改纸箱合同订单 ' + editingOrderNo : '新建纸箱订单'" :description="editingOrderNo ? '待发送且尚未确认的订单可以修订，保存后生成新版本并保留原因。' : specialEditor ? '创建后可在订单台账复核并确认锁定。' : '先创建为待发送订单；复核无误后再从台账发给供应商。'" :busy="savingOrder" :disabled="Boolean(supplierOrderSource?.createdOrderNo)" :submit-disabled="!apiConnected || !(specialEditor ? canCreateSpecial : canIssuePurchaseOrders)" :close-label="editingOrderNo ? '关闭修改订单' : '关闭新建订单'" :back-label="editingOrderNo ? '返回' : '保存草稿并离开'" :submit-label="supplierOrderSource?.createdOrderNo ? '继续办理已保存订单' : editingOrderNo ? '保存订单修订' : orderCreateLabel" @submit="createLocalOrder()" @close="closeOrderForm">
           <section v-if="supplierOrderSource" aria-label="送货单补建订单来源" class="rounded-xl border border-teal-200 bg-teal-50 p-4 text-xs leading-6 text-teal-900">
             <strong>补录正单 · 原送货单 {{ supplierOrderSource.deliveryNoteNo }}</strong>
             <p>填写整张订单的全部纸品和总需求，可新增本次未送的纸品。本次送货只作为核对参考，产品数量不反推，总需求不自动按送货量填写。</p>
@@ -11055,6 +11069,8 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </div>
         <template #feedback><p v-if="orderFeedbackMessage" ref="orderFeedbackElement" data-testid="order-save-feedback" role="alert" aria-live="polite" class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold leading-5 text-red-700">{{ orderFeedbackMessage }}</p><p v-else class="text-[10px] text-slate-500">{{ editingOrderNo ? '保存后版本号递增并写入修改原因。' : '创建后仍可修改、追加或取消；必须另行“确认订单并锁定”后才允许入库。' }}</p></template>
       </CartonOrderEditorForm>
+      <CartonSchedulePurchaseCheck v-if="purchaseCheckGeneration !== null && scheduleOrderSource" :sources="[scheduleOrderSource.row]"
+        @close="purchaseCheckGeneration = null" @confirm="confirmSchedulePurchase" />
     </div>
 
     <CartonMaterialCorrectionDialog v-if="correctionOrderNo" :key="`${authStore.currentUser?.id}:${selectedFactoryId}:${correctionOrderNo}`" :factory-id="selectedFactoryId" :order-no="correctionOrderNo" @close="correctionOrderNo = ''" @changed="loadBackendData(selectedFactoryId, { supersede: true })" />
@@ -11184,7 +11200,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </div>
     </CartonOrderDetailDialog>
     <CartonScheduleSourceDialog v-if="previewScheduleSource" :key="specialViewerKey" :factory-id="selectedFactoryId"
-      :batch-id="previewScheduleSource.batch_id" :sheet="previewScheduleSource.source_sheet" :row="previewScheduleSource.source_row" @close="previewScheduleSource = null" />
+      :batch-id="previewScheduleSource.batch_id" :sheet="previewScheduleSource.source_sheet" :row="previewScheduleSource.source_row" :folded="previewScheduleSource.folded" @source="openScheduleSource" @close="previewScheduleSource = null" />
     <CartonScheduleBatchDialog v-model:open="scheduleBatchOpen" :effective-selection="showScheduleSummary" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="scheduleBatchSelection" :expected-draft="expectedScheduleDraft" :default-dimension="newPaperDimensionUnit" @saved="scheduleBatchSaved" @remove-source="removeScheduleBatchSource" @close-auto-focus="restoreScheduleBatchFocus" />
     <CartonBatchAppendDialog v-model:open="batchAppendOpen" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="batchAppendSelection" @saved="result => batchOrderSaved(result)" />
     <CartonOrderImportDialog v-model:open="demandImportOpen" :file="demandImportFile" :mode="newImportMode" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" @saved="result => batchOrderSaved(result, true)" @close-auto-focus="restoreOrderImportFocus" />

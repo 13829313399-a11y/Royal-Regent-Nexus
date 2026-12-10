@@ -68,6 +68,36 @@ def test_money_precision_zero_and_manual_values():
     assert round(4.3555/7.75*1000,2)==562
 
 
+@pytest.mark.parametrize("rate", [7.75, None])
+def test_approved_schedule_price_conversion_preserves_provenance(rate):
+    from app.services.customer_order_huadeng_usd import apply_preview, write_prices
+
+    workbook = fixture()
+    order_sheet = workbook['接单表']
+    order_sheet['P1'] = rate
+    source = 'Casdon.xlsx · 接单表!N4'
+    row = {
+        '_regional_customer': 'casdon',
+        '_huadeng_source_currency': 'HKD',
+        '_schedule_price_fields': ['unit_price_hkd'],
+        'quantity': '10',
+        'unit_price_hkd': '7.75',
+        'lineage': {'unit_price_hkd': source},
+        'issues': [],
+    }
+    apply_preview(workbook, [row])
+    assert row['lineage']['unit_price_hkd'] == source
+    assert row['lineage']['unit_price_usd'].startswith(source)
+    assert row['unit_price_hkd'] == '7.75'
+    assert row['unit_price_usd'] == ('1' if rate else '')
+    assert all('原单HKD' not in issue['message'] for issue in row['issues'])
+    write_prices(workbook, row, 8, 8)
+    assert order_sheet['N8'].value == 7.75
+    assert 'N8/$P$1' in order_sheet['P8'].value
+    assert "接单表'!N8" in workbook['正单评审表']['N8'].value
+    workbook.close()
+
+
 def test_ambiguous_money_stays_blank():
     w=fixture();w['接单表']['D5']='A';w['接单表']['G5']='30050'
     report=service.prepare_money(w)

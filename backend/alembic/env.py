@@ -23,6 +23,7 @@ from app.core.planning_migration_history import (
 )
 from app.db import Base, validate_injection_retirement_history
 from app.models import (
+    customer_order_prices,
     injection_planning,  # noqa: F401
     indonesia_materials,  # noqa: F401
     collaboration,  # noqa: F401

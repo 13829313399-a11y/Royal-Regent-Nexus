@@ -31,10 +31,18 @@ describe('mainland invoice accounting catalog across Heyuan factories', () => {
     app.setActiveFactory(factory === 'huaxing' ? 'huadeng' : 'huaxing')
     expect(modules.value.find(m => m.id === 'mainland-invoice')?.route).toBeUndefined()
   })
-  it.each(['group', 'huakang-c'] as const)('does not misrepresent unsupported %s as an enabled factory', factory => {
-    useAppStore().setActiveFactory(factory)
+  it('does not show an invoice entry in the group view', () => {
+    useAppStore().setActiveFactory('group')
     vi.spyOn(useAuthStore(), 'can').mockReturnValue(true)
     expect(useVisibleModules('accounting').value.some(m => m.id === 'mainland-invoice')).toBe(false)
+  })
+  it('shows an informational card for Huakang C even when the account has broad grants', () => {
+    useAppStore().setActiveFactory('huakang-c')
+    vi.spyOn(useAuthStore(), 'can').mockReturnValue(true)
+    const card = useVisibleModules('accounting').value.find(m => m.id === 'mainland-invoice')
+    expect(card).toMatchObject({ owner: '会计部', status: '待接入', detailPage: false })
+    expect(card?.route).toBeUndefined()
+    expect(card?.href).toBeUndefined()
   })
   it('requires accounting permission for the selected factory on direct links', () => {
     const can = vi.fn((_codes, factory, department) => factory === 'huakang-a' && department === 'accounting')

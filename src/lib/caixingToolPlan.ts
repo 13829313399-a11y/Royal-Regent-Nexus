@@ -48,7 +48,8 @@ function matchMaterials(sources: Source[], template: CaixingTemplate, prices: re
     const automatic = candidates.length > 0 && !alternate && options.length === 1
     const choice = readCaixingMaterialChoice(source).caixing_material_choice
     const confirmed = choice?.template === template && choice.material === material && choice.grade === grade && options.includes(choice.code)
-    const code = automatic ? options[0]! : confirmed ? choice!.code : 0
+    const defaultPvc = material === 'PVC' && grade === '普通本白' && options.includes(2)
+    const code = automatic ? options[0]! : confirmed ? choice!.code : defaultPvc ? 2 : 0
     const label = labelFor(code, alternate)
     matches[index] = { automatic, options, code, label, material, grade, alternate }
     if (code) used.set(code, { label, price })
@@ -62,6 +63,13 @@ export function selectCaixingMaterial(row: Source, template: CaixingTemplate, ma
   } else {
     delete row.caixing_material_choice
   }
+}
+
+export function caixingMachineSize(value: unknown) {
+  const machine = token(value)
+  const sizes = /^(\d+(?:\.\d+)?)A?(?:[-–—~至](\d+(?:\.\d+)?)A?)?$/.exec(machine)
+  if (!sizes) return machine
+  return String(Math.min(Number(sizes[1]), Number(sizes[2] ?? sizes[1])))
 }
 
 function outputCount(value: unknown) {
@@ -79,19 +87,18 @@ export function caixingPlanRows(payload: Source, template: CaixingTemplate, sku:
   return sources.map(({ source, process }, index) => {
     const blow = process === 'BL'
     const up = blow ? outputCount(source.output_count ?? source.cavity_note) : Number(source.sets)
-    const quantity22h = Number(blow ? source.daily_capacity ?? source.capacity : source.target_output ?? source.target)
+    const target = Number(blow ? source.daily_capacity ?? source.capacity : source.target_output ?? source.target)
     const match = matches[index]!
-    const machine = token(source.machine_code ?? source.machine_model)
-    // A single shot size is numeric in Excel. A selected range must remain a range.
-    const singleSize = /^(\d+(?:\.\d+)?)A?$/.exec(machine)
-    const machineSize = blow ? 'BL' : singleSize?.[1] || machine
+    const machineSize = blow ? 'BL' : caixingMachineSize(source.machine_code ?? source.machine_model)
+    // Injection targets are shots per day. Blow molding still reports finished pieces per 22 hours.
+    const cycleSeconds = blow ? 22 * 3600 * up / target : 24 * 3600 / target
     return { source, match, fields: {
       ref_no: String(index + 1), process_type: process,
       tool_no: stringValue(source.mold_no), description: stringValue(source.item ?? source.name), sku_no: sku,
       cavities: outputCount(blow ? source.output_count ?? source.cavity_note : source.cavity),
       up, net_weight_g: Number(blow ? source.estimated_weight_g ?? source.weight_g : source.net_weight_g ?? source.weight_g),
       material_code: match.code, material: match.label, color: stringValue(source.color), machine_size: machineSize,
-      cycle_time_seconds: quantity22h > 0 && up > 0 ? 22 * 3600 * up / quantity22h : 0,
+      cycle_time_seconds: target > 0 && up > 0 ? cycleSeconds : 0,
     } }
   })
 }

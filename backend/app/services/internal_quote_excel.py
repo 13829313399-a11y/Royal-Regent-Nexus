@@ -417,19 +417,6 @@ def _add_product_image_to_region(
     if attachment is None or min_row > max_row or min_column > max_column:
         return False
 
-    image_buffer = BytesIO()
-    try:
-        with PillowImage.open(BytesIO(attachment.content)) as source:
-            normalized = ImageOps.exif_transpose(source)
-            if normalized.mode not in {"RGB", "RGBA"}:
-                normalized = normalized.convert("RGBA")
-            normalized.save(image_buffer, format="PNG")
-            source_width, source_height = normalized.size
-    except (OSError, ValueError):
-        return False
-    if source_width <= 0 or source_height <= 0:
-        return False
-
     region_width = sum(
         _excel_column_pixels(
             sheet.column_dimensions[get_column_letter(column)].width
@@ -443,6 +430,19 @@ def _add_product_image_to_region(
     padding = 8
     available_width = max(region_width - padding * 2, 1)
     available_height = max(region_height - padding * 2, 1)
+    image_buffer = BytesIO()
+    try:
+        with PillowImage.open(BytesIO(attachment.content)) as source:
+            normalized = ImageOps.exif_transpose(source)
+            source_width, source_height = normalized.size
+            if getattr(sheet.parent, "_quote_preview_images", False):
+                # Two device pixels per display pixel also covers the table's 120% zoom.
+                normalized.thumbnail((available_width * 2, available_height * 2))
+            if normalized.mode not in {"RGB", "RGBA"}:
+                normalized = normalized.convert("RGBA")
+            normalized.save(image_buffer, format="PNG")
+    except (OSError, ValueError):
+        return False
     scale = min(
         available_width / source_width,
         available_height / source_height,
@@ -5704,8 +5704,10 @@ def build_internal_quote_workbook_model(
     attachments: list[InternalQuoteAttachment] | None = None,
     *,
     allow_incomplete: bool = False,
+    preview_images: bool = False,
 ) -> Workbook:
     workbook = Workbook()
+    workbook._quote_preview_images = preview_images
     workbook.properties.creator = "Royal Regent Nexus"
     workbook.properties.title = f"{quote.quote_no} 内部报价"
     _build_summary_sheet(
@@ -5722,6 +5724,12 @@ def build_internal_quote_workbook_model(
     _build_painting_image_sheet(workbook, by_code.get("painting"), attachments)
     _build_electronic_sheet(workbook, by_code.get("electronic"), reference_snapshot or {}, allow_incomplete=allow_incomplete)
     _build_sewing_sheet(workbook, by_code.get("sewing"), reference_snapshot or {})
+    if quote.factory_id == "huaxing" and by_code.get("sewing"):
+        from app.services.internal_quote import _caixing_customer
+        from app.services.internal_quote_caixing_sewing import append_sewing_sheet
+        if _caixing_customer(quote):
+            append_sewing_sheet(workbook, quote.batch_quote_no or quote.quote_no, quote.product_name,
+                                _section_calculation(by_code["sewing"]))
     _build_hair_sheet(workbook, by_code.get("hair"))
     _build_assembly_sheet(workbook, by_code.get("assembly"))
     edu_mapping = None

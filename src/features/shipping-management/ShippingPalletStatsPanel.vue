@@ -35,6 +35,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { Tone } from '@/data/enterpriseMock'
 import { getApiErrorMessage } from '@/lib/http'
+import { downloadBlob } from './downloadBlob'
 import {
   batchDeleteShippingPalletRecords,
   createShippingPalletRecord,
@@ -833,19 +834,10 @@ async function handleExportExcel() {
   errorMessage.value = ''
   try {
     const blob = await exportShippingPalletStats(queryParams())
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    if (filters.year === 'all') {
-      link.download = '卡板对账_全部.xlsx'
-    } else if (filters.month === 'all') {
-      link.download = `卡板年度对账_${filters.year}全年.xlsx`
-    } else {
-      link.download = `卡板月度对账_${filters.year}-${filters.month}.xlsx`
-    }
-    link.click()
-    URL.revokeObjectURL(url)
-    emit('notify', `已导出 ${link.download}`)
+    const filename = filters.year === 'all' ? '卡板对账_全部.xlsx'
+      : filters.month === 'all' ? `卡板年度对账_${filters.year}全年.xlsx`
+      : `卡板月度对账_${filters.year}-${filters.month}.xlsx`
+    emit('notify', await downloadBlob(blob, filename))
   } catch (error) {
     errorMessage.value = `导出月度对账 Excel 失败：${getApiErrorMessage(error)}`
   } finally {

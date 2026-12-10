@@ -56,6 +56,8 @@ export interface CustomerOrderPreviewRow {
   customer_release_no?: string
   customer_label?: string
   price_basis?: string
+  po_price_source?: string
+  po_price_values?: Record<string, string> | null
   price_details?: Record<string, string>[]
   price_details_text?: string
   quantity: string
@@ -64,6 +66,8 @@ export interface CustomerOrderPreviewRow {
   standard: string
   unit_price_hkd: string
   amount_hkd: string
+  factory_unit_price_hkd?: string
+  factory_amount_hkd?: string
   unit_price_usd?: string
   amount_usd?: string
   unit_price_cny?: string

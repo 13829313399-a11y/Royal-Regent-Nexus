@@ -420,9 +420,8 @@ def test_competing_import_then_withdraw_recomputes_existing_proof(monkeypatch, t
         assert not before['parse_summary']['rows'][0].get('order_id')
         assert before['parse_summary']['matched_count'] == 0
         assert before['parse_summary']['issue_count'] == 1
-        undone = client.post('/api/carton-procurement/imports/' + second['id'] + '/undo',
-                             json={'factory_id': 'huaxing', 'reason': '撤回错误竞争排期'})
-        assert undone.status_code == 200, undone.text
+        from test_carton_schedule_final_closure import seed_legacy_rejection
+        seed_legacy_rejection(second)
         assert proof()['ambiguous'] is False
         after = client.get('/api/carton-procurement/imports/' + first['id'], params={'factory_id': 'huaxing'}).json()
         assert after['parse_summary']['rows'][0]['order_id'] == order['id']

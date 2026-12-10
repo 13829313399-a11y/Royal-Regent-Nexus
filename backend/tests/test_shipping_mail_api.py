@@ -1,4 +1,6 @@
 from email.message import EmailMessage
+from io import BytesIO
+from urllib.parse import unquote
 
 import pytest
 
@@ -46,18 +48,20 @@ def upload(client, factory_id: str, filename: str, data: bytes):
 
 
 def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F811
+    raw = booking_email(f'{BOOKING_BODY}\n出口国家：中国\n')
     preview = client.post(
         '/api/shipping/mail/preview',
         data={'factory_id': 'huaxing'},
-        files={'file': ('booking.eml', booking_email(), 'message/rfc822')},
+        files={'file': ('booking.eml', raw, 'message/rfc822')},
     )
     assert preview.status_code == 200, preview.text
     fields = preview.json()['fields']
     assert fields['so_number'] == '700149016'
     assert fields['si_deadline'] == '2026-10-26T20:30'
     assert fields['planned_ship_date'] == '2026-10-27'
+    assert fields['destination_country'] == '中国'
 
-    created = upload(client, 'huaxing', 'booking.eml', booking_email())
+    created = upload(client, 'huaxing', 'booking.eml', raw)
     assert created.status_code == 200, created.text
     body = created.json()
     batch_id = body['batch']['id']
@@ -73,13 +77,33 @@ def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F81
 
     confirmed = client.post(
         f'/api/shipping/mail/batches/{batch_id}/confirm',
-        json={'factory_id': 'huaxing', 'item_ids': [item_id]},
+        json={'factory_id': 'huaxing', 'item_ids': [item_id], 'modules': ['so', 'truck']},
     )
     assert confirmed.status_code == 200, confirmed.text
     task = confirmed.json()['tasks'][0]
     assert task['so_number'] == '700149016'
     assert task['planned_ship_date'] == '2026-10-27'
     assert task['status'] == 'review'
+    assert task['destination_country'] == '中国'
+    for module, field in [('so', 'destinationCountry'), ('truck', 'country')]:
+        params = {'factory_id': 'huaxing', 'module': module}
+        docs = client.get('/api/shipping/generated-docs', params=params).json()['docs']
+        doc = next(doc for doc in docs if doc['task_id'] == task['id'])
+        generated = client.get(f"/api/shipping/generated-docs/{doc['id']}", params=params)
+        assert generated.status_code == 200, generated.text
+        assert generated.json()['header'][field] == '中国'
+        if module == 'truck':
+            import xlrd
+
+            attachment = client.get(f"/api/shipping/generated-docs/{doc['id']}/download", params=params)
+            assert attachment.status_code == 200
+            assert attachment.headers['content-type'] == 'application/vnd.ms-excel'
+            assert unquote(attachment.headers['content-disposition']).endswith('.xls')
+            workbook = xlrd.open_workbook(file_contents=attachment.content)
+            assert workbook.nsheets == 1
+    schedule = client.get('/api/shipping/schedule/rows', params={'factory_id': 'huaxing'})
+    assert schedule.status_code == 200, schedule.text
+    assert [(row['task_id'], row['so_number']) for row in schedule.json()['rows']] == [(task['id'], '700149016')]
 
     again = client.post(
         f'/api/shipping/mail/batches/{batch_id}/confirm',
@@ -91,7 +115,142 @@ def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F81
     assert [row['id'] for row in tasks] == [task['id']]
 
 
-def test_scanned_and_incomplete_mail_need_manual_entry(client):  # noqa: F811
+def test_bulk_truck_export_and_history_use_xlsx_when_template_is_unavailable(client, monkeypatch, tmp_path):  # noqa: F811
+    from openpyxl import load_workbook
+
+    from app.services import shipping_bulk_truck
+
+    monkeypatch.setattr(shipping_bulk_truck, 'BULK_TEMPLATE', tmp_path / 'missing.xls')
+    params = {'factory_id': 'huaxing'}
+    exported = client.post('/api/shipping/loading-sheets/bulk-truck/export', json={
+        **params, 'header': {'tableName': '散货车单'}, 'lines': [{'filingCode': 'ABC01'}],
+    })
+    docs = client.get('/api/shipping/generated-docs', params={**params, 'module': 'truck_export'}).json()['docs']
+    assert len(docs) == 1
+    history = client.get(f"/api/shipping/generated-docs/{docs[0]['id']}/download", params=params)
+    for response in (exported, history):
+        assert response.status_code == 200
+        assert response.headers['content-type'] == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        assert unquote(response.headers['content-disposition']).endswith('.xlsx')
+        workbook = load_workbook(BytesIO(response.content))
+        assert workbook.active['D6'].value == 'ABC01'
+        workbook.close()
+
+
+def test_cfs_image_record_keeps_original_rows_and_ocr_on_reopen_and_retry(client, monkeypatch):  # noqa: F811
+    from app.services.shipping_mail.documents import ImageText
+    from app.services.shipping_mail import pipeline
+
+    rows = [
+        ['CFS SO NO', 'Po#', 'CLIENT', 'Item #', '箱', '卡板', '毛重', 'CBM', '廠名', 'CLOSING'],
+        ['SBK0000123456', '00057', 'WMC', '00420', '10', '', '12.35', '0.6', 'NA', '12/11-12'],
+        ['SBK0000123457', '00059', 'WMU', '00019', '6', '', '3.8', '0.25', 'WH', '12/14-16'],
+        ['SBK0000123456', '00060', 'WMC', '00421', '3', '1', '5', '0.35', 'NA', '12/11-12'],
+    ]
+    ocr_text = 'CFS SO NO PO# CLIENT ITEM # CARTONS GROSS WEIGHT CBM CLOSING'
+    monkeypatch.setattr(pipeline, 'read_image_ocr_text', lambda _raw: ImageText(ocr_text, rows))
+    raw = b'synthetic CFS image bytes'
+    saved = client.post('/api/shipping/mail/batches', data={'factory_id': 'huaxing'}, files=[
+        ('files', ('CFS.png', raw, 'image/png')),
+        ('files', ('CFS-copy.png', raw, 'image/png')),
+    ])
+    assert saved.status_code == 200, saved.text
+    batch = saved.json()['batch']
+    item, = saved.json()['items']
+    assert saved.json()['duplicates'] == 1
+    assert item['status'] == 'needs_review'
+    assert item['packing_schedule_rows'] == 3
+    assert [row['booking_no'] for row in item['items']] == ['SBK0000123456', 'SBK0000123457', 'SBK0000123456']
+    assert item['attachments'][0]['layout'] == 'cfs_packing_list'
+    assert item['attachments'][0]['text'] == ocr_text
+
+    detail = f"/api/shipping/mail/batches/{batch['id']}"
+    assert client.get(detail, params={'factory_id': 'huaxing'}).json()['items'] == [item]
+    assert client.get(detail, params={'factory_id': 'huadeng'}).status_code == 404
+    duplicate = upload(client, 'huaxing', 'CFS-copy.png', raw)
+    assert duplicate.status_code == 200
+    assert duplicate.json() == {'batch': None, 'items': [], 'existing_items': [item], 'duplicates': 1}
+    assert client.get('/api/shipping/mail/batches', params={'factory_id': 'huaxing'}).json()['batches'][0]['id'] == batch['id']
+    assert client.get('/api/shipping/tasks', params={'factory_id': 'huaxing'}).json()['tasks'] == []
+
+    payload = {'factory_id': 'huaxing', 'item_id': item['id']}
+    url = f'{detail}/packing-schedule'
+    assert client.post(url, json={**payload, 'factory_id': 'huadeng'}).status_code == 404
+    imported = client.post(url, json=payload)
+    assert imported.status_code == 200, imported.text
+    first, second = imported.json()['tasks']
+    assert first['items'] == [item['items'][0], item['items'][2]]
+    assert second['items'] == [item['items'][1]]
+    assert first['planned_ship_date'] == second['planned_ship_date'] == ''
+    assert imported.json()['batch']['status'] == 'confirmed'
+    assert client.post(url, json=payload).json()['tasks'] == [first, second]
+    reopened, = client.get(detail, params={'factory_id': 'huaxing'}).json()['items']
+    assert reopened['status'] == 'confirmed'
+    assert reopened['task_ids'] == [first['id'], second['id']]
+
+    params = {'factory_id': 'huaxing'}
+    schedule = client.get('/api/shipping/schedule/rows', params=params)
+    assert schedule.status_code == 200, schedule.text
+    assert schedule.json()['tasks'] == 2
+    assert {(row['so_number'], row['contract_no'], row['product_code']) for row in schedule.json()['rows']} == {
+        ('SBK0000123456', '00057', '00420'), ('SBK0000123457', '00059', '00019'), ('SBK0000123456', '00060', '00421'),
+    }
+    matched, = client.get('/api/shipping/schedule/rows', params={
+        **params, 'contract_no': '00059', 'product_code': '00019',
+    }).json()['rows']
+    assert (matched['customer_po'], matched['cartons'], matched['gross_weight'], matched['cbm']) == ('00059', 6, 3.8, 0.25)
+    assert (matched['customer'], matched['remark'], matched['shipping_note']) == ('WMU', 'WH', '12/14-16')
+    assert client.get('/api/shipping/schedule/rows', params={'factory_id': 'huadeng'}).json()['rows'] == []
+
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    workbook.active.append(rows[0])
+    workbook.active.append(rows[1])
+    buffer = BytesIO()
+    workbook.save(buffer)
+    attachment = buffer.getvalue()
+    message = EmailMessage()
+    message['Subject'] = 'Booking Amendment'
+    message.set_content(BOOKING_BODY.replace('700149016', '700149017'))
+    message.add_attachment(attachment, maintype='application', subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename='packing.xlsx')
+    ordinary = upload(client, 'huaxing', 'ordinary.eml', bytes(message)).json()
+    ordinary_item, = ordinary['items']
+    assert ordinary_item['items'][0]['product_code'] == '00420'
+    assert ordinary_item['packing_schedule_rows'] == 0
+    ordinary_url = f"/api/shipping/mail/batches/{ordinary['batch']['id']}"
+    assert client.post(f'{ordinary_url}/packing-schedule', json={**payload, 'item_id': ordinary_item['id']}).status_code == 422
+    ordinary_confirmation = client.post(f'{ordinary_url}/confirm', json={**params, 'item_ids': [ordinary_item['id']]})
+    assert ordinary_confirmation.status_code == 200, ordinary_confirmation.text
+    ordinary_task, = ordinary_confirmation.json()['tasks']
+    assert ordinary_task['so_number'] == '700149017'
+    assert ordinary_task['id'] not in (first['id'], second['id'])
+    assert client.post(url, json=payload).json()['tasks'] == [first, second]
+
+    packing = upload(client, 'huaxing', 'packing.xlsx', attachment).json()
+    packing_item, = packing['items']
+    assert packing_item['packing_schedule_rows'] == 1
+    packing_url = f"/api/shipping/mail/batches/{packing['batch']['id']}/packing-schedule"
+    packing_confirmation = client.post(packing_url, json={**payload, 'item_id': packing_item['id']})
+    assert packing_confirmation.status_code == 200, packing_confirmation.text
+    assert packing_confirmation.json()['tasks'][0]['so_number'] == 'SBK0000123456'
+
+    monkeypatch.setattr(pipeline, 'read_image_ocr_text', lambda _raw: ImageText(ocr_text, []))
+    incomplete = upload(client, 'huaxing', 'Incomplete-CFS.png', b'incomplete CFS image bytes')
+    assert incomplete.status_code == 200
+    incomplete_item, = incomplete.json()['items']
+    assert incomplete_item['status'] == 'needs_review'
+    assert incomplete_item['items'] == []
+    incomplete_url = f"/api/shipping/mail/batches/{incomplete.json()['batch']['id']}/packing-schedule"
+    assert client.post(incomplete_url, json={**payload, 'item_id': incomplete_item['id']}).status_code == 422
+    retried = upload(client, 'huaxing', 'Incomplete-CFS-copy.png', b'incomplete CFS image bytes')
+    assert retried.status_code == 200
+    assert retried.json()['existing_items'] == [incomplete_item]
+
+
+def test_scanned_and_incomplete_mail_need_manual_entry(client, monkeypatch):  # noqa: F811
+    from app.services.shipping_mail.documents import DocumentText
+    monkeypatch.setattr('app.services.shipping_mail.pipeline.read_pdf_ocr_text', lambda _: DocumentText('', 1, False))
     scanned = upload(client, 'huaxing', 'scan.pdf', scan_pdf())
     assert scanned.status_code == 200, scanned.text
     scanned_body = scanned.json()

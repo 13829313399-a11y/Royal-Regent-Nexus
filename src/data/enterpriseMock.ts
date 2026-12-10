@@ -1351,7 +1351,7 @@ export const departmentModuleRegistry: Record<ModuleDepartmentId, DepartmentModu
         stats: '河源五厂 · 按厂区会计部授权',
         icon: FileSpreadsheet,
         route: '/modules/accounting/mainland-invoice',
-        factoryIds: ['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'],
+        factoryIds: ['huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huaxing', 'huadeng'],
         permissions: ['mainland_invoice:generate'],
         permissionDepartment: 'accounting',
         statusMetrics: [],

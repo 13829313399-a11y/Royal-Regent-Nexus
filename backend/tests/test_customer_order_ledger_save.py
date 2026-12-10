@@ -161,3 +161,59 @@ def test_save_allows_business_reminders_without_reason_or_acknowledgement(client
     response = client.post('/api/customer-order-ledger/imports/' + args['customer_code'], data=form, files=files)
     assert response.status_code == 200, response.text
     assert response.json()['created_count'] == len(preview['rows'])
+
+
+def test_supplementary_po_only_save_checks_fingerprint_and_leaves_schedule_untouched(client, db, monkeypatch):
+    from test_customer_order_dickie import STANDARD_PAGES
+
+    pages = [page.replace("14.60 HKD", "") for page in STANDARD_PAGES]
+    monkeypatch.setattr(dickie, "_extract_pdf_ocr_pages", lambda _: pages)
+    calls = inline_jobs(monkeypatch)
+    files = [("po_files", ("po.pdf", readable_ocr_fixture(), "application/pdf"))]
+    form = {"factory_id": "huaxing", "received_date": "2026-03-18", "source_kind": "supplementary"}
+    preview = client.post("/api/customer-order-ledger/preview/dickie", data=form, files=files)
+    assert preview.status_code == 200, preview.text
+    parsed = preview.json()
+    assert parsed["target_template"] == "LEDGER_ONLY"
+    assert parsed["schedule_file_name"] == parsed["output_file_name"] == ""
+    row, = parsed["rows"]
+    issue = next(issue for issue in row["issues"] if issue["edit_field"] == "po_unit_prices")
+    assert row["unit_price_hkd"] == ""
+    data = dict(form, confirmed="true", preview_fingerprint=parsed["preview_fingerprint"])
+    data["manual_overrides"] = json.dumps([dict(row_id=row["id"], issue_key=issue["skip_key"],
+        field="po_unit_prices", value="300481454/10=14.60")])
+    import_path = "/api/customer-order-ledger/imports/dickie"
+
+    mismatch = client.post(import_path, data={**data, "received_date": "2026-03-19"}, files=files)
+    assert mismatch.status_code == 409, mismatch.text
+    assert db.scalar(select(func.count()).select_from(Source)) == 0
+
+    for expected_created in (1, 0):
+        response = client.post(import_path, data=data, files=files)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["created_count"] == expected_created
+        stored = result["items"][0]["data"]
+        assert stored["unit_price_hkd"] == "14.6" and stored["amount_hkd"] == "10512"
+        assert stored["price_details"][0]["po_no"] == "300481454/10"
+        assert not result.get("warehouse_sync") and "schedule_sync" not in result
+    assert calls == ["preview_ledger_only"] * 4
+    assert db.scalar(select(Source.kind)) == "supplementary"
+    assert db.scalar(select(func.count()).select_from(Line)) == 1
+
+
+def test_pending_po_only_row_dedupes_against_its_own_source(db):
+    from app.services.customer_order_ledger import import_preview
+    from test_customer_order_ledger import preview
+
+    pending = preview(reference="")
+    pending["rows"][0].update(po_no="", source_po_file_name="known.pdf")
+    known = ("known.pdf", b"synthetic-known", "supplementary")
+    unknown = ("unknown.pdf", b"synthetic-unknown", "supplementary")
+
+    for index, files in enumerate(([known, unknown], [known], [unknown, known])):
+        pending["rows"][0]["id"] = f"derived-row-{index}"
+        result = import_preview(db, preview=pending, files=files, source_kind="supplementary",
+            actor="reviewer", reason="", controls={"ledger_only": True})
+        assert result["created_count"] == (1 if index == 0 else 0)
+    assert db.scalar(select(func.count()).select_from(Line)) == 1

@@ -127,7 +127,7 @@ def export_excel(request: Request, factory_id: str, db: Session = Depends(get_db
     # Snapshot only the envelope and edited cells, then release the business lock
     # before compressing the output so other editors can continue saving.
     from types import SimpleNamespace
-    snapshot = SimpleNamespace(source=book.source, layout=book.layout)
+    snapshot = SimpleNamespace(id=book.id, source=book.source, layout=book.layout)
     rows = []
     if book.revision > 1:
         for record in db.execute(select(Row.sheet, Row.position, Row.cells, Row.changes).where(Row.book_id == book_id)):

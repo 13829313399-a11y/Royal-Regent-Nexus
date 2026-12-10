@@ -106,6 +106,7 @@ const cartonApiMock = vi.hoisted(() => ({
   deleteOrder: vi.fn(),
   bulkDeleteOrders: vi.fn(),
   undoScheduleImport: vi.fn(),
+  previewScheduleWithdrawal: vi.fn(),
   bulkUpdateExceptions: vi.fn(),
   appendOrder: vi.fn(),
   adjustOrderDates: vi.fn(),
@@ -558,6 +559,75 @@ describe('CartonProcurementView frontend workspace', () => {
   })
   afterAll(() => {
     if (needsScrollIntoView) Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+  })
+
+  it.each([
+    { paused: true, withMother: true },
+    { paused: true, withMother: false },
+    { paused: false, withMother: true },
+    { paused: false, withMother: false },
+  ])('submits a changed row once with the matching purchase risks (paused $paused, mother $withMother)', async ({ paused, withMother }) => {
+    mockReceiptWorkspace([])
+    cartonApiMock.createOrder.mockClear()
+    const source = pendingScheduleFixture('RL-500-2', 8, {
+      schedule_change: 'MODIFIED', customer_due_date: businessDateOffset(15),
+      note: ['验货改期', paused ? '客户暂停' : '', withMother ? 'RL-500-1拆单' : ''].filter(Boolean).join('；'),
+      ...(withMother ? { split_source: 'RL-500-1' } : {}),
+    })
+    const summary = await import('@/features/carton-procurement/scheduleSummary')
+    const read = vi.spyOn(summary, 'readScheduleSource').mockResolvedValue({ row: source, filename: '有效排期.xlsx' })
+    let finish!: (value: ReturnType<typeof orderFixture>) => void
+    cartonApiMock.createOrder.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const dialogStubs = Object.fromEntries(['DialogRoot', 'DialogOverlay', 'DialogContent', 'DialogTitle', 'DialogDescription', 'DialogClose'].map(name => [name, { template: '<div><slot /></div>' }]))
+    const view = mountView('weekly-check', { ...dialogStubs, Teleport: true, CartonScheduleSummary: defineComponent({
+      emits: ['order'], setup(_, { emit }) {
+        return { open: () => emit('order', {
+          batch_id: 'FACTORY-SCHEDULE', source_sheet: source.source_sheet, source_row: source.source_row,
+          customer_code: 'DICKIE', can_order: true, paused,
+        }) }
+      }, template: '<button @click="open">从汇总试下单</button>',
+    }) })
+    try {
+      await flushPromises()
+      await findButton(view, '从汇总试下单').trigger('click')
+      await flushPromises()
+      const form = view.get('[data-testid="order-form-overlay"] form')
+      expect(form.get<HTMLInputElement>('[aria-label="客户交期"]').element.value).toBe(businessDateOffset(15))
+      await form.get('[aria-label="纸质 1"]').setValue('A33+B')
+      await form.get('[aria-label="规格 1"]').setValue('18*12.5*17.25')
+      if (paused || withMother) {
+        await form.trigger('submit')
+        expect(view.text()).toContain('下单前风险核对')
+        const rows = view.get('[aria-label="本次采购风险排期"]').findAll('li')
+        expect(rows).toHaveLength(1)
+        expect(rows[0]!.text()).toContain('排期 RL-500-2')
+        expect(rows[0]!.text().includes('客户暂停')).toBe(paused)
+        expect(rows[0]!.text().includes('核查母单')).toBe(withMother)
+        expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
+        const riskButton = (label: string) => view.findAll('form')
+          .find(dialog => dialog.find('[aria-label="本次采购风险排期"]').exists())!
+          .findAll('button').find(button => button.text() === label)!
+        await riskButton('返回核对').trigger('click')
+        expect(view.find('[aria-label="本次采购风险排期"]').exists()).toBe(false)
+        expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
+        await form.trigger('submit')
+        const confirm = riskButton('核对后仍然创建')
+        await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
+      } else {
+        await Promise.all([form.trigger('submit'), form.trigger('submit')])
+        expect(view.find('[aria-label="本次采购风险排期"]').exists()).toBe(false)
+      }
+      expect(cartonApiMock.createOrder).toHaveBeenCalledTimes(1)
+      expect(cartonApiMock.createOrder).toHaveBeenCalledWith(expect.objectContaining({
+        contract_no: 'RL-500-2', customer_due_date: businessDateOffset(15),
+        schedule_source: { batch_id: 'FACTORY-SCHEDULE', source_sheet: 'ITEM表', source_row: 8 },
+      }))
+      finish(orderFixture('CT-SYNTHETIC', businessDateOffset(15), 'CONFIRMED'))
+      await flushPromises()
+    } finally {
+      view.unmount()
+      read.mockRestore()
+    }
   })
 
   it('pairs the four connection labels with their tones and disables writes on an offline event', async () => {
@@ -2073,7 +2143,9 @@ it('shows supplier date differences in both the internal ledger and order detail
 
   it.each(['WEEKLY_SCHEDULE', 'INSPECTION_SCHEDULE'])('supersedes an in-flight refresh after %s undo without reviving results or exceptions', async (kind) => {
     mockReceiptWorkspace([])
-    const batch = { id: 'B-STALE', import_type: kind, status: 'REQUIRES_REVIEW', original_filename: '旧响应排期.xlsx',
+    const batch = { id: 'B-STALE', factory_id: 'huaxing', import_type: kind, status: 'REQUIRES_REVIEW', original_filename: '旧响应排期.xlsx',
+      schedule_withdraw: kind === 'WEEKLY_SCHEDULE' ? { source_kind: 'UPLOADED', row_count: 1, effective_rows: 1, represented_sources: 1,
+        later_generated: false, blockers: [], automatic_exceptions: 1 } : null,
       created_at: '2026-09-17T10:00:00', imported_by_name: '业务员', parse_summary: { row_count: 1, rows: [{
         source_sheet: '排期', source_row: 2, reference: 'SC-STALE-RESULT', contract_no: 'SC-STALE-RESULT',
         customer_name: 'Dickie', item_no: 'ITEM-STALE', product_name: '旧排期产品', quantity: 120,
@@ -2089,16 +2161,31 @@ it('shows supplier date differences in both the internal ledger and order detail
     if (kind === 'INSPECTION_SCHEDULE') {
       await findButton(wrapper, '下周查货提醒').trigger('click'); await flushPromises()
     }
-    expect(wrapper.text()).toContain('SC-STALE-RESULT')
+    if (kind === 'WEEKLY_SCHEDULE') {
+      expect(wrapper.find('[data-testid="carton-schedule-summary"]').exists()).toBe(true)
+      await findButton(wrapper, '核对历史').trigger('click'); await flushPromises()
+    } else {
+      expect(wrapper.text()).toContain('SC-STALE-RESULT')
+    }
     let releaseOld!: (page: { items: typeof batch[]; total: number }) => void
     const oldResponse = new Promise<{ items: typeof batch[]; total: number }>(resolve => { releaseOld = resolve })
     cartonApiMock.listImportsPage.mockReturnValueOnce(oldResponse)
     const pageReads = cartonApiMock.listImportsPage.mock.calls.length
     await findButton(wrapper, '刷新').trigger('click'); await flushPromises()
     expect(cartonApiMock.listImportsPage).toHaveBeenCalledTimes(pageReads + 1)
-    expect(cartonApiMock.listImportsPage).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ types: [kind] }))
-    await findButton(wrapper, '核对历史').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="撤销本次导入 旧响应排期.xlsx"]').trigger('click'); await flushPromises()
+    expect(cartonApiMock.listImportsPage).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ types: expect.arrayContaining([kind]) }))
+    if (kind === 'INSPECTION_SCHEDULE') {
+      await findButton(wrapper, '核对历史').trigger('click'); await flushPromises()
+    }
+    if (kind === 'WEEKLY_SCHEDULE') {
+      cartonApiMock.previewScheduleWithdrawal.mockResolvedValue({ ...batch.schedule_withdraw, filename: batch.original_filename,
+        unique_count: 1, resurfaced_count: 0, replacement_count: 0, net_difference: -1, preview_fingerprint: 'checked' })
+      await findButton(wrapper, '预演退回').trigger('click'); await flushPromises()
+      await wrapper.get('#schedule-withdraw-confirmation textarea').setValue('确认撤回错误排期')
+      await wrapper.get('#schedule-withdraw-confirmation input[type=checkbox]').setValue(true)
+    } else {
+      await wrapper.get('[aria-label="撤销本次导入 旧响应排期.xlsx"]').trigger('click'); await flushPromises()
+    }
     cartonApiMock.undoScheduleImport.mockImplementation(async () => {
       const updated = { ...batch, status: 'REJECTED' }
       cartonApiMock.listExceptions.mockResolvedValue([])
@@ -2106,7 +2193,9 @@ it('shows supplier date differences in both the internal ledger and order detail
       return updated
     })
     const readsBeforeUndo = cartonApiMock.listImportsPage.mock.calls.length
-    await wrapper.get('[aria-label="导入批次撤销原因"]').element.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    const form = kind === 'WEEKLY_SCHEDULE' ? wrapper.get('#schedule-withdraw-confirmation').element :
+      wrapper.get('[aria-label="导入批次撤销原因"]').element.closest('form')!
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushPromises()
     expect(cartonApiMock.listImportsPage.mock.calls.length).toBeGreaterThan(readsBeforeUndo)
     releaseOld({ items: [batch], total: 1 }); await flushPromises()
@@ -2137,7 +2226,9 @@ it('shows supplier date differences in both the internal ledger and order detail
 
   it.each(['WEEKLY_SCHEDULE', 'INSPECTION_SCHEDULE'])('confirms whole %s undo once and shows the retained inactive batch', async (kind) => {
     mockReceiptWorkspace([])
-    const batch = { id: 'B-UNDO', import_type: kind, status: 'REQUIRES_REVIEW', original_filename: '待撤销排期.xlsx',
+    const batch = { id: 'B-UNDO', factory_id: 'huaxing', import_type: kind, status: 'REQUIRES_REVIEW', original_filename: '待撤销排期.xlsx',
+      schedule_withdraw: kind === 'WEEKLY_SCHEDULE' ? { source_kind: 'UPLOADED', row_count: 2, effective_rows: 1, represented_sources: 2,
+        later_generated: false, blockers: [], automatic_exceptions: 1 } : null,
       created_at: '2026-09-17T10:00:00', imported_by_name: '业务员', parse_summary: { row_count: 2, rows: [] } }
     cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === kind ? [batch] : [])
     const wrapper = mountView('weekly-check'); await flushPromises()
@@ -2145,10 +2236,19 @@ it('shows supplier date differences in both the internal ledger and order detail
       await findButton(wrapper, '下周查货提醒').trigger('click'); await flushPromises()
     }
     await findButton(wrapper, '核对历史').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="撤销本次导入 待撤销排期.xlsx"]').trigger('click'); await flushPromises()
+    if (kind === 'WEEKLY_SCHEDULE') {
+      cartonApiMock.previewScheduleWithdrawal.mockResolvedValue({ ...batch.schedule_withdraw, filename: batch.original_filename,
+        unique_count: 1, resurfaced_count: 0, replacement_count: 0, net_difference: -1, preview_fingerprint: 'checked' })
+      await findButton(wrapper, '预演退回').trigger('click'); await flushPromises()
+      expect(wrapper.text()).toContain('本次退回会移除 1 条独有有效行')
+      expect((findButton(wrapper, '确认退回').element as HTMLButtonElement).disabled).toBe(true)
+      await wrapper.get('#schedule-withdraw-confirmation input[type=checkbox]').setValue(true)
+    } else {
+      await wrapper.get('[aria-label="撤销本次导入 待撤销排期.xlsx"]').trigger('click'); await flushPromises()
+      expect(wrapper.text()).toContain('不支持单条删除')
+    }
     expect(cartonApiMock.undoScheduleImport).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('不支持单条删除')
-    const reason = wrapper.get('[aria-label="导入批次撤销原因"]')
+    const reason = wrapper.get(kind === 'WEEKLY_SCHEDULE' ? '#schedule-withdraw-confirmation textarea' : '[aria-label="导入批次撤销原因"]')
     await reason.setValue('本次文件上传错误')
     cartonApiMock.undoScheduleImport.mockImplementation(async () => {
       const updated = { ...batch, status: 'REJECTED' }
@@ -2157,7 +2257,12 @@ it('shows supplier date differences in both the internal ledger and order detail
     })
     await reason.element.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushPromises()
-    expect(cartonApiMock.undoScheduleImport).toHaveBeenCalledExactlyOnceWith('huaxing', batch.id, '本次文件上传错误')
+    if (kind === 'WEEKLY_SCHEDULE') {
+      expect(cartonApiMock.undoScheduleImport).toHaveBeenCalledExactlyOnceWith('huaxing', batch.id, '本次文件上传错误',
+        expect.objectContaining({ confirmed: true, preview_fingerprint: 'checked', request_id: expect.any(String) }))
+    } else {
+      expect(cartonApiMock.undoScheduleImport).toHaveBeenCalledExactlyOnceWith('huaxing', batch.id, '本次文件上传错误')
+    }
     expect(wrapper.text()).toContain('已整批撤销')
     expect(wrapper.find('[aria-label="撤销本次导入 待撤销排期.xlsx"]').exists()).toBe(false)
     expect(wrapper.findAll('button').some(button => button.text() === '查看结果')).toBe(false)
@@ -3232,6 +3337,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     const wrapper = mountView('dashboard'); await flushPromises()
     expect(wrapper.text()).toContain('客户资料读取中')
     expect(wrapper.get('[aria-label="查看待跟进订单"]').text()).toContain('27')
+    expect(wrapper.find('[aria-label="纸箱协同流程"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('车间领料通知')
     rejectCustomerRead(new Error('客户读取超时')); await flushPromises()
     const searches = cartonApiMock.synchronizeBusinessCustomers.mock.calls.length

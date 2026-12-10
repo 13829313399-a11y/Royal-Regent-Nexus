@@ -63,6 +63,32 @@ describe('private customer pricing maintenance', () => {
     auth.applySession(user)
     expect(auth.can(read,'huaxing','sales-business')).toBe(false)
   })
+  it('lets Huaxing Caixing sales maintain the common divisor and markup only', async () => {
+    useAuthStore().applySession(session('sales-business', [read, 'customer_price:import_internal_quote']))
+    vi.mocked(customerPricingSettingsApi.get).mockResolvedValue({
+      ...settings('caixing'), rates: { hkd_usd: 7.8, plush_markup_rate: .16, machine_utilization_factor: .98 },
+      rate_definitions: {
+        hkd_usd: { label: '港元兑美元', kind: 'exchange' },
+        plush_markup_rate: { label: '毛绒加价比例', kind: 'rate' },
+        machine_utilization_factor: { label: '报客换算系数', kind: 'multiplier' },
+      },
+    })
+    const wrapper = panel()
+    await wrapper.setProps({ customerId: 'caixing', customerName: '彩星' })
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[aria-label="港元兑美元"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[aria-label="毛绒加价比例"]').setValue(.18)
+    await wrapper.get('[aria-label="报客换算系数"]').setValue(.95)
+    vi.mocked(customerPricingSettingsApi.save).mockImplementation(async value => ({ ...value, revision: 2 }))
+    await wrapper.findAll('button').find(b => b.text() === '保存基础信息')!.trigger('click')
+    await flushPromises()
+    expect(customerPricingSettingsApi.save).toHaveBeenCalledWith(expect.objectContaining({
+      customer_id: 'caixing', rates: { hkd_usd: 7.8, plush_markup_rate: .18, machine_utilization_factor: .95 },
+    }))
+    wrapper.unmount()
+  })
+
   it('lets a Huaxing 360 follower maintain material prices and allocations only', async () => {
     const auth = useAuthStore()
     auth.applySession(session('sales-business', [read, 'customer_price:import_internal_quote']))

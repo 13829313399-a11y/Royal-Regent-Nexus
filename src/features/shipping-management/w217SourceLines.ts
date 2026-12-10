@@ -9,7 +9,12 @@ export type W217MailSource = {
   lines: Array<Record<string, unknown>>
 }
 
-type W217SourceTotals = { grossWeight: number | null; netWeight: number | null; cbm: number | null }
+type W217SourceTotals = {
+  grossWeight: number | null
+  netWeight: number | null
+  cbm: number | null
+  fromPackingList?: boolean
+}
 export type W217SourceRow = W217Line & { sourceTotals?: W217SourceTotals }
 
 function firstText(...values: unknown[]) {
@@ -52,9 +57,9 @@ function perCarton(total: number | null, cartons: number | null) {
   return total !== null && cartons !== null && cartons > 0 ? measure(total / cartons) : null
 }
 
-export function w217CartonVolume(totals: W217SourceTotals, cartons: number | null) {
+export function w217CartonVolume(totals: W217SourceTotals, cartons: number | null, divisor = CUBIC_FEET_PER_CBM) {
   const volume = perCarton(totals.cbm, cartons)
-  return volume === null ? null : measure(volume * CUBIC_FEET_PER_CBM)
+  return volume === null ? null : measure(volume * divisor)
 }
 
 export function w217SourceDefaults(header: Record<string, unknown>) {
@@ -63,12 +68,14 @@ export function w217SourceDefaults(header: Record<string, unknown>) {
     contract: firstText(header.contractNo, header.contract_no),
     country: firstText(header.country, header.destinationCountry, header.destination_country),
     brand: firstText(header.brandName, header.brandNote, header.brand),
-    so: firstText(header.soNo, header.so_number, header.bookingNo),
+    so: firstText(header.soNo, header.so_number, header.bookingNo, header.booking_no),
     po: firstText(header.poNo, header.po_no, header.cartonMark),
   }
 }
 
-export function w217SourceLine(item: Record<string, unknown>, defaults: Partial<ReturnType<typeof w217SourceDefaults>> = {}): W217SourceRow {
+export function w217SourceLine(
+  item: Record<string, unknown>, defaults: Partial<ReturnType<typeof w217SourceDefaults>> = {}, divisor = CUBIC_FEET_PER_CBM,
+): W217SourceRow {
   const details = item.source && typeof item.source === 'object' ? item.source as Record<string, unknown> : {}
   const rawQuantity = measure(item.quantity)
   const coefficient = measure(item.piecesPerCarton, item.coefficient, item.pieces_per_carton, item.pack_qty)
@@ -90,7 +97,7 @@ export function w217SourceLine(item: Record<string, unknown>, defaults: Partial<
   const filingCode = w217FilingCode(item)
   return {
     ...(item.blankAfter === true ? { blankAfter: true } : {}),
-    tradingHouse: firstText(details.tradingHouse, item.tradingHouse, item.trading_house, item.trading_company, item.customer, defaults.tradingHouse, item.tradingCompany),
+    tradingHouse: firstText(details.tradingHouse, item.tradingHouse, item.trading_house, item.trading_company, item.client, item.customer, defaults.tradingHouse, item.tradingCompany),
     contract: firstText(details.contract, item.contract, item.contract_no, defaults.contract),
     filingCode,
     declareCode: firstText(item.declareCode, filingCode),
@@ -101,12 +108,12 @@ export function w217SourceLine(item: Record<string, unknown>, defaults: Partial<
     country: firstText(details.country, item.country, item.destination_country, defaults.country),
     grossPerCarton: null,
     netPerCarton: null,
-    cartonVolume: measure(item.cartonVolume) ?? w217CartonVolume(originalTotals, cartons),
+    cartonVolume: measure(item.cartonVolume) ?? w217CartonVolume(originalTotals, cartons, divisor),
     brand: firstText(details.brand, item.brand, item.brandName, item.brand_name, defaults.brand),
-    so: firstText(details.so, item.so, item.so_number, item.soNo, defaults.so),
+    so: firstText(details.so, item.so, item.so_number, item.soNo, item.booking_no, item.bookingNo, defaults.so),
     po: firstText(item.po, item.customer_po, item.cartonMark, item.poNo, defaults.po),
-    shippingNote: firstText(details.shippingNote, item.shippingNote, item.shipping_note),
-    remark: firstText(details.remark, item.remark),
+    shippingNote: firstText(details.shippingNote, item.shippingNote, item.shipping_note, item.closing),
+    remark: firstText(details.remark, item.remark, item.factory),
     ...(requiresCartonCount ? { sourceTotals: originalTotals } : {}),
   }
 }
@@ -141,7 +148,7 @@ export function reconcileW217MailLines(imported: W217SourceRow[], scheduled: W21
       declareCode: line.declareCode || match.declareCode,
       tradingHouse: match.tradingHouse || line.tradingHouse,
       boards: match.boards ?? line.boards,
-      country: match.country || line.country,
+      country: line.country || match.country,
       brand: match.brand || line.brand,
       so: match.so || line.so,
       shippingNote: match.shippingNote || line.shippingNote,

@@ -61,6 +61,7 @@ def test_output_table_roundtrip_preview_export_and_stale_freeze(monkeypatch):
         assert source_cells["B1"]["text"] == "=1+2"
         assert all(cell["binding"] is None for cell in source_cells.values())
         import app.services.internal_quote_output_layout as layout_service
+        compact_url = root + "/output-layout?include_source_workbooks=false&compact=true"
         with monkeypatch.context() as quick:
             def unexpected_parse(*args, **kwargs):
                 raise AssertionError("initial quotation must not parse uploaded spreadsheets")
@@ -71,11 +72,40 @@ def test_output_table_roundtrip_preview_export_and_stale_freeze(monkeypatch):
             assert initial.json()["source_workbooks_pending"] is True
             for key in ["base_token", "groups", "factory_price_hkd", "quote_price_hkd", "warnings"]:
                 assert initial.json()[key] == layout[key]
+            compact = client.get(compact_url)
+            assert compact.status_code == 200, compact.text
+            assert "no-store" in compact.headers["cache-control"]
+            assert len(compact.content) < len(initial.content)
+            assert compact.json()["quote_price_hkd"] == layout["quote_price_hkd"]
+            sheet = compact.json()["sheets"][0]
+            for concise_row, original_row in zip(sheet["rows"], layout["sheets"][0]["rows"], strict=True):
+                for cell, original in zip(concise_row["cells"], original_row["cells"], strict=True):
+                    style = sheet["styles"][str(cell.pop("style_id"))]
+                    assert {**cell, "style": style} == original
+        sources = compact.json()["source_workbooks"]
+        assert [(f["id"], f["file_name"]) for f in sources] == [(uploaded.json()["id"], "original.xlsx")]
+        source_url = root + "/output-layout/sources/" + sources[0]["id"]
+        with monkeypatch.context() as only_source:
+            only_source.setattr(layout_service, "build_internal_quote_workbook_model", unexpected_parse)
+            source = client.get(source_url)
+            assert source.status_code == 200, source.text
+            assert source.json()["sha256"] == sources[0]["sha256"]
+            assert [s["name"] for s in source.json()["sheets"]] == ["original"]
+            for row in source.json()["sheets"][0]["rows"]:
+                for cell in row["cells"]:
+                    assert cell["text"] == source_cells[cell["address"]]["text"] and cell["binding"] is None
+            only_source.setattr(layout_service, "_append_spreadsheet_attachment_sheets", unexpected_parse)
+            cached_source = client.get(source_url, headers={"If-None-Match": source.headers["etag"]})
+            assert cached_source.status_code == 304 and not cached_source.content
         with monkeypatch.context() as restricted:
             restricted.setattr(layout_service, "_can_access_attachment_department", lambda user, quote, department: False)
             restricted_view = client.get(root + "/output-layout")
             assert restricted_view.status_code == 200
             assert all("source" not in sheet for sheet in restricted_view.json()["sheets"])
+            assert client.get(compact_url).json()["source_workbooks"] == []
+            assert client.get(source_url, headers={"If-None-Match": source.headers["etag"]}).status_code == 404
+        other_quote = create(client, "OTHER-SOURCE")
+        assert client.get(source_url.replace(quote["id"], other_quote["id"])).status_code == 404
         group = next(g for g in layout["groups"] if g["label"] == "螺丝")
         assert group["editable"]
         cells = [c for row in layout["sheets"][0]["rows"] for c in row["cells"]]
@@ -136,6 +166,14 @@ def test_output_table_roundtrip_preview_export_and_stale_freeze(monkeypatch):
         assert frozen_initial["read_only"] is True
         assert frozen_initial["source_workbooks_pending"] is True
         assert not any("source" in sheet for sheet in frozen_initial["sheets"])
+        frozen_compact = client.get(compact_url)
+        assert frozen_compact.status_code == 200, frozen_compact.text
+        assert "private" in frozen_compact.headers["cache-control"]
+        assert frozen_compact.json()["quote_price_hkd"] == frozen_initial["quote_price_hkd"]
+        with monkeypatch.context() as same_version:
+            same_version.setattr(layout_service, "build_internal_quote_workbook_model", unexpected_parse)
+            cached_quote = client.get(compact_url, headers={"If-None-Match": frozen_compact.headers["etag"]})
+            assert cached_quote.status_code == 304 and not cached_quote.content
 
         exported = client.get(root + f"/exports/{issued.json()['id']}/download")
         book = load_workbook(BytesIO(exported.content))
@@ -148,6 +186,38 @@ def test_output_table_roundtrip_preview_export_and_stale_freeze(monkeypatch):
         assert frozen["read_only"] and all(not g["editable"] for g in frozen["groups"])
         body["base_token"] = frozen["base_token"]
         assert client.put(root + "/output-layout", json=body).status_code == 409
+        from test_internal_quote_manual_freeze import freeze
+        freeze(client, [current], frozen=False)
+        reopened = client.get(compact_url, headers={"If-None-Match": frozen_compact.headers["etag"]})
+        assert reopened.status_code == 200 and not reopened.json()["read_only"]
+        logout(client)
+        login(client, "source-other-factory", "sales_customer_owner", "sales-business", "huakang-a")
+        assert client.get(source_url, headers={"If-None-Match": source.headers["etag"]}).status_code == 403
+        assert client.get(compact_url, headers={"If-None-Match": frozen_compact.headers["etag"]}).status_code == 403
+
+
+def test_preview_thumbnail_preserves_export_image_resolution_and_placement():
+    from types import SimpleNamespace
+    from PIL import Image
+    from app.services.internal_quote_excel import _add_product_image_to_region
+
+    original = BytesIO()
+    Image.effect_noise((1000, 800), 50).convert("RGB").save(original, "PNG")
+    attachment = SimpleNamespace(department="product-image", content_type="image/png", content=original.getvalue())
+    images = []
+    for preview in (False, True):
+        book = Workbook()
+        book._quote_preview_images = preview
+        assert _add_product_image_to_region(book.active, [attachment], min_row=1, max_row=4, min_column=1, max_column=3)
+        picture = book.active._images[0]
+        data = picture._data()
+        with Image.open(BytesIO(data)) as png:
+            images.append((png.size, len(data), picture.anchor.ext.cx, picture.anchor.ext.cy))
+        book.close()
+    full, small = images
+    assert full[0] == (1000, 800)
+    assert small[0][0] < 1000 and small[0][1] < 800 and small[1] < full[1]
+    assert full[2:] == small[2:]
 
 
 @pytest.mark.parametrize("mode,count", [("ordinary", 2), ("product", 3)])

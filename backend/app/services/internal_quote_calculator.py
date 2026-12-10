@@ -1751,6 +1751,11 @@ def _sewing(payload: dict[str, Any], snapshot: dict[str, Any], result: dict[str,
             exchange_rate = positive_value(row.get("exchange_rate"), "车缝行汇率", str(fx))
             unit_price, unit_price_hkd, source_currency = dual_currency_unit_prices(row, exchange_rate, "车缝物料价")
             markup = decimal_value(row.get("markup"), "车缝码点", "1")
+            if group.get("caixing_plan"):
+                if is_labor_line:
+                    markup = Decimal("1")
+                elif not Decimal("1") <= markup <= Decimal("2"):
+                    raise CalculationInputError("彩星车缝材料码点须为 1 加损耗率，范围 1 至 2")
             if markup <= ZERO:
                 markup = Decimal("1")
             extra_multiplier = positive_value(row.get("extra_multiplier"), "车缝额外倍率", "1")
@@ -1779,6 +1784,11 @@ def _sewing(payload: dict[str, Any], snapshot: dict[str, Any], result: dict[str,
             result["line_breakdown"].append({
                 **pricing,
                 "kind": "sewing_material",
+                **({"caixing_plan": group["caixing_plan"], "caixing_group_en": group.get("caixing_group_en", ""),
+                    "caixing_unit_price_hkd": str(unit_price_hkd),
+                    **{key: str(row.get(key, "")) for key in (
+                        "caixing_description", "caixing_unit", "caixing_moq", "caixing_lead_time")}
+                    } if group.get("caixing_plan") else {}),
                 "group": str(group.get("name", "")),
                 "category": category,
                 "item": item,

@@ -16,7 +16,7 @@ import { importFactorySchedule, importFactoryScheduleFile, listScheduleRows, typ
 import type { ShippingFactoryProfile, ShippingOrder, ShippingOrderStatus } from './contracts'
 import { shippingOrderStatusMeta } from './contracts'
 
-const props = defineProps<{ profile: ShippingFactoryProfile }>()
+const props = defineProps<{ profile: ShippingFactoryProfile; initialTaskIds?: string[] }>()
 const emit = defineEmits<{ notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
 
 const PAGE_SIZE = 100
@@ -41,6 +41,7 @@ function emptyFilters(): OrderFilters {
 }
 
 const filters = reactive<OrderFilters>(emptyFilters())
+const orderKeyword = computed(() => filters.keyword.trim().toLowerCase())
 
 const page = ref(1)
 const detail = ref<ShippingOrder | null>(null)
@@ -48,16 +49,26 @@ const refreshNote = ref('')
 const closeButton = ref<HTMLButtonElement | null>(null)
 
 const scheduleRows = ref<ShippingScheduleRow[]>([])
+const fileImportTaskIds = ref<Set<string> | null>(props.initialTaskIds?.length ? new Set(props.initialTaskIds) : null)
 const scheduleTaskCount = ref(0)
 const scheduleLoading = ref(false)
 const scheduleError = ref('')
 const scheduleKeyword = ref('')
+let scheduleRequest = 0
+let workspaceActive = true
 
 function scheduleOrderStatus(value: string): ShippingOrderStatus {
   return (value in shippingOrderStatusMeta ? value : '已创建') as ShippingOrderStatus
 }
 
-const importedOrders = computed<ShippingOrder[]>(() => scheduleRows.value.map((row, index) => ({
+const shownScheduleRows = computed(() => {
+  const taskIds = fileImportTaskIds.value
+  return taskIds && !orderKeyword.value
+    ? scheduleRows.value.filter((row) => taskIds.has(row.task_id))
+    : scheduleRows.value
+})
+
+const importedOrders = computed<ShippingOrder[]>(() => shownScheduleRows.value.map((row, index) => ({
   id: row.so_number || `schedule-${index + 1}`,
   containerNo: '',
   so: row.so_number || '',
@@ -86,7 +97,9 @@ const importedOrders = computed<ShippingOrder[]>(() => scheduleRows.value.map((r
   products: [{ code: row.product_code || '', name: row.product_name || '' }],
 })))
 
-const orderSource = computed<ShippingOrder[]>(() => importedOrders.value.length ? importedOrders.value : props.profile.orders)
+const orderSource = computed<ShippingOrder[]>(() =>
+  fileImportTaskIds.value || importedOrders.value.length || scheduleError.value ? importedOrders.value : props.profile.orders,
+)
 
 /** 一个备案货号对应多个合同号时，接口已拆行；这里标记出来便于人工核对。 */
 const multiContractCodes = computed(() => {
@@ -111,18 +124,20 @@ const visibleScheduleRows = computed(() => {
 })
 
 async function loadScheduleRows() {
+  const request = ++scheduleRequest
   scheduleLoading.value = true
   scheduleError.value = ''
   try {
     const result = await listScheduleRows(props.profile.factoryId)
+    if (request !== scheduleRequest) return false
     scheduleRows.value = result.rows
     scheduleTaskCount.value = result.tasks
+    return true
   } catch (error) {
-    scheduleError.value = getApiErrorMessage(error)
-    scheduleRows.value = []
-    scheduleTaskCount.value = 0
+    if (request === scheduleRequest) scheduleError.value = getApiErrorMessage(error)
+    return false
   } finally {
-    scheduleLoading.value = false
+    if (request === scheduleRequest) scheduleLoading.value = false
   }
 }
 
@@ -147,13 +162,13 @@ const statuses = computed(() => Object.keys(shippingOrderStatusMeta) as Shipping
 
 /** 所有条件都是即时筛选：下拉、日期、关键字变化后立即重新过滤。 */
 const filteredOrders = computed(() => {
-  const keyword = filters.keyword.trim().toLowerCase()
+  const keyword = orderKeyword.value
   return orderSource.value
     .filter((order) => {
       if (keyword) {
         const matched = order.products.some((product) =>
           product.code.toLowerCase().includes(keyword) || product.name.toLowerCase().includes(keyword),
-        ) || [order.contractNo, order.filingNo, order.so, order.customer].some((value) =>
+        ) || [order.contractNo, order.filingNo, order.so, order.salesOrderNo, order.poNo, order.special, order.customer].some((value) =>
           String(value || '').toLowerCase().includes(keyword),
         )
         if (!matched) return false
@@ -195,29 +210,49 @@ watch(pageCount, (count) => {
 
 function clearFilters() {
   Object.assign(filters, emptyFilters())
+  selectedYear.value = 'all'
+  fileImportTaskIds.value = null
   refreshNote.value = ''
   page.value = 1
 }
 
-function refresh() {
+function showAllSchedules() {
+  fileImportTaskIds.value = null
   page.value = 1
-  refreshNote.value = `已刷新 · 共 ${total.value} 条`
+}
+
+const refreshing = ref(false)
+
+async function refresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  page.value = 1
+  try {
+    if (await loadScheduleRows()) refreshNote.value = `已刷新 · 共 ${total.value} 条`
+  } finally {
+    refreshing.value = false
+  }
 }
 
 const importing = ref(false)
+const importFileError = ref('')
+const importFileWarnings = ref<string[]>([])
 const scheduleFileInput = ref<HTMLInputElement | null>(null)
 
 async function importSchedule(history = false) {
   importing.value = true
   try {
     const result = await importFactorySchedule(props.profile.factoryId, history)
-    refresh()
+    if (!workspaceActive) return
+    fileImportTaskIds.value = null
+    page.value = 1
+    await loadScheduleRows()
+    if (!workspaceActive) return
     const label = history ? '厂区总排期旧单' : '厂区总排期'
     refreshNote.value = `${label}已导入 · 新增 ${result.created} / 更新 ${result.updated}`
     emit('notify', `${label}导入完成：新增 ${result.created} 条、更新 ${result.updated} 条排期。`)
-    await loadScheduleRows()
   } catch (error) {
-    emit('notify', `厂区总排期导入失败：${getApiErrorMessage(error)}`)
+    if (workspaceActive) emit('notify', `厂区总排期导入失败：${getApiErrorMessage(error)}`)
   } finally {
     importing.value = false
   }
@@ -229,13 +264,28 @@ async function importScheduleFile(event: Event) {
   input.value = ''
   if (!file) return
   importing.value = true
+  importFileError.value = ''
+  importFileWarnings.value = []
+  refreshNote.value = ''
   try {
     const result = await importFactoryScheduleFile(props.profile.factoryId, file)
-    refreshNote.value = `${file.name} 已导入 · ${result.groups} 组 / ${result.rows} 行`
+    if (!workspaceActive) return
+    clearFilters()
+    fileImportTaskIds.value = result.task_ids?.length ? new Set(result.task_ids) : null
+    const undated = result.undated_rows ? ` · ${result.undated_rows} 行走货期待定` : ''
+    refreshNote.value = `${result.filename} 已导入 · ${result.groups} 组 / ${result.rows} 行${undated}`
+    if (result.skipped_rows) {
+      const locations = result.skipped_locations?.map(({ sheet, row }) => `${sheet}第 ${row} 行`).join('、')
+      const remaining = result.skipped_rows - (result.skipped_locations?.length ?? 0)
+      importFileWarnings.value.push(`${result.skipped_rows} 行未导入，请核对货号、合同号或 SO。${locations || ''}${locations && remaining > 0 ? `等 ${result.skipped_rows} 行` : ''}`)
+    }
+    if (result.unrecognized_sheets?.length) {
+      importFileWarnings.value.push(`未识别排期表头的工作表：${result.unrecognized_sheets.join('、')}`)
+    }
     emit('notify', `排期表导入完成：新增 ${result.created} 组、更新 ${result.updated} 组。`)
     await loadScheduleRows()
   } catch (error) {
-    emit('notify', `排期表导入失败：${getApiErrorMessage(error)}`)
+    if (workspaceActive) importFileError.value = `排期表导入失败：${getApiErrorMessage(error)}`
   } finally {
     importing.value = false
   }
@@ -275,9 +325,12 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+onBeforeUnmount(() => {
+  workspaceActive = false
+  scheduleRequest++
+  window.removeEventListener('keydown', onKeydown)
+})
 onMounted(() => { void loadScheduleRows() })
-watch(() => props.profile.factoryId, () => { void loadScheduleRows() })
 
 function shortDate(value: string) {
   return value ? value.slice(5).replace('-', '/') : ''
@@ -350,7 +403,7 @@ function statusTone(order: ShippingOrder) {
           >
             <FileSpreadsheet class="size-3.5" aria-hidden="true" />导入表格
           </button>
-          <input ref="scheduleFileInput" type="file" accept=".xlsx,.xls" class="hidden" @change="importScheduleFile">
+          <input ref="scheduleFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" @change="importScheduleFile">
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[12px] font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-60"
@@ -362,12 +415,25 @@ function statusTone(order: ShippingOrder) {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-semibold text-slate-600 transition hover:border-teal-200 hover:text-teal-800"
+            :disabled="importing || refreshing || scheduleLoading"
             @click="refresh"
           >
-            <RefreshCw class="size-3.5" aria-hidden="true" />刷新
+            <RefreshCw class="size-3.5" :class="refreshing ? 'animate-spin' : ''" aria-hidden="true" />{{ refreshing ? '刷新中…' : '刷新' }}
           </button>
         </div>
       </header>
+
+      <div v-if="fileImportTaskIds" class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-slate-100 px-4 py-2 text-[12px] sm:px-5">
+        <span class="text-slate-600">{{ orderKeyword ? '正在搜索当前厂区的全部排期' : '正在查看本次导入涉及的排期组' }}</span>
+        <button type="button" class="font-semibold text-teal-700 hover:underline" @click="showAllSchedules">查看全部排期</button>
+      </div>
+
+      <p v-if="importFileError || scheduleError" role="alert" class="px-4 py-2 text-[12px] text-rose-700 sm:px-5">
+        {{ importFileError || `工厂排期读取失败：${scheduleError}` }}
+      </p>
+      <ul v-if="importFileWarnings.length" role="status" class="space-y-1 bg-amber-50 px-4 py-2 text-[12px] text-amber-900 sm:px-5">
+        <li v-for="warning in importFileWarnings" :key="warning">{{ warning }}</li>
+      </ul>
 
       <div class="border-b border-slate-100 px-4 py-3 sm:px-5">
         <div class="flex flex-wrap items-center gap-2">
@@ -431,8 +497,8 @@ function statusTone(order: ShippingOrder) {
           </thead>
           <tbody class="divide-y divide-slate-100">
             <tr
-              v-for="order in pagedOrders"
-              :key="order.id"
+              v-for="(order, index) in pagedOrders"
+              :key="`${order.id}-${order.contractNo || ''}-${order.filingNo || ''}-${index}`"
               class="bg-white hover:bg-slate-50/60"
             >
               <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.orderDate ? fullDate(order.orderDate) : '—' }}</td>
@@ -449,9 +515,9 @@ function statusTone(order: ShippingOrder) {
               <td class="max-w-[160px] truncate px-2 py-1 text-slate-700" :title="order.products[0]?.name">{{ order.products[0]?.name || '—' }}</td>
               <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.quantity ?? '—' }}</td>
               <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.packing ?? '—' }}</td>
-              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.requestedShipDate ? fullDate(order.requestedShipDate) : '—' }}</td>
+              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.requestedShipDate ? fullDate(order.requestedShipDate) : '待定' }}</td>
               <td class="min-w-20 max-w-32 truncate px-2 py-1 text-slate-700" :title="order.standard || order.destination">{{ order.standard || order.destination || '—' }}</td>
-              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.inspectionDate ? fullDate(order.inspectionDate) : '—' }}</td>
+              <td class="whitespace-pre-line px-2 py-1 tabular-nums text-slate-700">{{ order.inspectionDate?.match(/^\d{4}-\d{2}-\d{2}$/) ? fullDate(order.inspectionDate) : order.inspectionDate || '—' }}</td>
               <td class="px-2 py-1 text-right tabular-nums text-slate-800">{{ order.cbm.toFixed(2) }}</td>
               <td class="max-w-[190px] truncate px-2 py-1 text-slate-500" :title="order.remark">{{ order.remark || '—' }}</td>
               <td class="whitespace-nowrap px-2 py-1"><StatusPill :label="order.status" :tone="statusTone(order)" compact /></td>

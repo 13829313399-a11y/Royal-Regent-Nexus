@@ -4,6 +4,7 @@ import pytest
 from test_cutting_jp_migration import BACKEND, base_database, clone, migrate, run_ddl, snapshot, version_snapshot
 
 MERGED_HEAD = '20261202_planning_merge'
+CURRENT_HEAD = '20261208_po_prices'
 MAIN_BRANCH = ('20261129_0204', '20261130_0205', '20261130_0206')
 PLANNING_BRANCH = ('20261125_0204', '20261125_0205', '20261125_0206', '20261125_0207',
                    '20261125_0208', '20261125_0209', '20261125_0210')
@@ -29,13 +30,20 @@ def fork_database(base_database, tmp_path_factory):
 
 
 @pytest.fixture(scope='module')
-def latest_database(fork_database, tmp_path_factory):
+def schedule_merge_database(fork_database, tmp_path_factory):
     path = clone(fork_database, tmp_path_factory.mktemp('latest-head-preflight'))
     for revision in (*MAIN_BRANCH, MERGED_HEAD):
         upgrade_and_repeat(path, revision)
     migrate(path, '20261206_0204')
     assert version_snapshot(path) == sorted([(MERGED_HEAD,), ('20261206_0204',)])
     upgrade_and_repeat(path, '20261207_schedule_merge')
+    return path
+
+
+@pytest.fixture(scope='module')
+def latest_database(schedule_merge_database, tmp_path_factory):
+    path = clone(schedule_merge_database, tmp_path_factory.mktemp('po-price-preflight'))
+    upgrade_and_repeat(path, CURRENT_HEAD)
     return path
 
 
@@ -53,10 +61,12 @@ def test_split_histories_can_resume_from_both_tips(fork_database, tmp_path):
     upgrade_and_repeat(path, MERGED_HEAD)
 
 
-def test_latest_heads_repeat_without_rewriting_existing_rows(latest_database):
-    before = snapshot(latest_database)
-    migrate(latest_database, 'head')
-    assert snapshot(latest_database) == before
+def test_latest_heads_repeat_without_rewriting_existing_rows(schedule_merge_database, latest_database):
+    before = snapshot(schedule_merge_database)
+    after = snapshot(latest_database)
+    assert set(after) - set(before) == {'customer_po_price_references'}
+    assert after['customer_po_price_references'][1] == []
+    assert {name: after[name] for name in before} == before
     with sqlite3.connect(latest_database) as db:
         assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
@@ -111,7 +121,7 @@ def test_carton_process_history_upgrades_with_its_original_note(base_database, t
     assert snapshot(damaged) == before and version_snapshot(damaged) == [('20261119_0195',)]
 
     migrate(path, 'head', extra_args=reconcile)
-    assert version_snapshot(path) == [('20261207_schedule_merge',)]
+    assert version_snapshot(path) == [(CURRENT_HEAD,)]
     after = snapshot(path)
     retired_prefixes = ('injection_v3_', 'injection_schedule_', 'injection_scheduling_', 'injection_ops_')
     assert not any(name.startswith(retired_prefixes) for name in after)
@@ -165,7 +175,7 @@ def test_published_retirement_upgrades_with_carton_and_3d_intact(base_database, 
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO three_d_printing_retention_cursors VALUES ('huakang-a','test-printer','now','keep')")
     migrate(path, 'head')
-    assert version_snapshot(path) == [('20261207_schedule_merge',)]
+    assert version_snapshot(path) == [(CURRENT_HEAD,)]
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT event_id FROM three_d_printing_retention_cursors").fetchall() == [('keep',)]
         assert 'process_note' in {row[1] for row in db.execute("PRAGMA table_info(carton_order_lines)")}

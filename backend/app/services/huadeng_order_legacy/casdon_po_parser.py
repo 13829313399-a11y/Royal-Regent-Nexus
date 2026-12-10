@@ -120,6 +120,9 @@ class CasdonLine:
     is_charge: bool = False
     price_identified: bool = True
     amount_identified: bool = True
+    pack_size: float | None = None
+    total_cartons: float | None = None
+    pack_conflict: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -657,15 +660,30 @@ class CasdonPOParser:
     def _parse_lines(self, text: str) -> list[CasdonLine]:
         parsed: list[CasdonLine] = []
         allow_continuation = False
+        product = None
         for raw in self._candidate_lines(text):
             line = self._parse_product_line(raw) or self._parse_charge_line(raw)
             if line:
                 parsed.append(line)
                 allow_continuation = not line.is_charge
-            elif parsed and allow_continuation and self._is_description_continuation(raw):
-                parsed[-1].description_en = f"{parsed[-1].description_en} {raw}".strip()
+                product = line if not line.is_charge else None
+            elif product is not None and (match := re.fullmatch(
+                    r'(Pack\s+Size|Size\s+pack|Total\s+Cartons)\s*[:：]\s*(.*)', raw, re.I)):
+                field = 'total_cartons' if match[1].lower().startswith('total') else 'pack_size'
+                if re.fullmatch(r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?', match[2]):
+                    number = _num(match[2])
+                    previous = getattr(product, field)
+                    if previous is not None and previous != number:
+                        product.pack_conflict = True
+                    setattr(product, field, number)
+                else:
+                    product.pack_conflict = True
                 allow_continuation = False
-            elif re.match(r"^\d+\s+", raw):
+            elif self._ends_product_details(raw):
+                product = None
+                allow_continuation = False
+            elif product is not None and allow_continuation and re.search(r'[A-Za-z]', raw):
+                product.description_en = f"{product.description_en} {raw}".strip()
                 allow_continuation = False
         return parsed
 
@@ -712,18 +730,31 @@ class CasdonPOParser:
         )
 
     @staticmethod
-    def _is_description_continuation(line: str) -> bool:
-        if re.match(r"^\d+\s+", line):
-            return False
-        if re.match(r"^(TOTAL|Deliver To|This order|on behalf|Supplier:|Purchase Order)\b", line, re.I):
-            return False
-        if re.search(r"\b(?:NET|VAT|GROSS)\b", line):
-            return False
-        return bool(re.search(r"[A-Za-z]", line))
+    def _ends_product_details(line: str) -> bool:
+        return bool(re.match(
+            r"^(?:\d+\s+|Supplier\s*:|(?:TOTAL|Deliver To|This order|on behalf|Purchase Order|Packing Breakdown)\b)",
+            line, re.I,
+        ) or re.search(r"\b(?:NET|VAT|GROSS)\b", line))
+
+
+def has_pack_note(line: dict) -> bool:
+    return bool(line.get('pack_conflict') or line.get('pack_size') is not None or line.get('total_cartons') is not None)
+
+
+def confirmed_outer_pack(line: dict):
+    """A pack note alone can mean an inner pack; require the stated cartons too."""
+    pack, cartons = line.get('pack_size'), line.get('total_cartons')
+    if (not line.get('pack_conflict') and pack is not None and cartons is not None
+            and pack > 0 and cartons > 0 and abs(pack * cartons - line.get('qty', 0)) < 0.000001):
+        return pack
+    return None
 
 
 def validate(parsed: dict, filename: str = "") -> list[str]:
     warnings = []
+    for line in parsed.get('lines', []):
+        if has_pack_note(line) and confirmed_outer_pack(line) is None:
+            warnings.append(f"{filename}: 产品 {line.get('item_code', '')} 的 Pack Size、Total Cartons 与数量未能完整核对；装箱数留空待核对。")
     if not parsed.get("po_number"):
         warnings.append(f"{filename}: 未识别到合同号/PO号")
     missing_header = []

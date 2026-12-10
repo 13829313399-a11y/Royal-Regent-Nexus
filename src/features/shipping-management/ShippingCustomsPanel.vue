@@ -6,9 +6,12 @@ import {
   deleteCustomsDoc,
   listCustomsDocs,
   markCustomsDocsRead,
-  openCustomsDoc,
+  previewCustomsWorkbook,
   type CustomsDoc,
 } from '@/api/shippingMail'
+
+import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
+import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 
 const props = defineProps<{ factoryId: string }>()
 const emit = defineEmits<{ notify: [message: string]; back: [] }>()
@@ -26,6 +29,7 @@ const typeFilter = ref('')
 const page = ref(1)
 const pendingId = ref('')
 const busyId = ref('')
+const { preview, showPreview, closePreview } = useShippingWorkbookPreview<CustomsDoc>(() => props.factoryId)
 
 const ports = computed(() => [...new Set(docs.value.map((doc) => doc.port).filter(Boolean))])
 const containerTypes = computed(() => [...new Set(docs.value.map((doc) => doc.container_type).filter(Boolean))])
@@ -112,13 +116,14 @@ async function confirmDelete(doc: CustomsDoc) {
   }
 }
 
-async function openFile(doc: CustomsDoc) {
-  try {
-    await openCustomsDoc(props.factoryId, doc.id)
-  } catch (error) {
-    message.value = `打开失败：${getApiErrorMessage(error)}`
-  }
+function openFile(doc: CustomsDoc) {
+  return showPreview(doc, doc.filename, () => previewCustomsWorkbook(props.factoryId, doc.id))
 }
+
+function pdfPreviewUrl(doc: CustomsDoc) {
+  return `/api/shipping/customs-docs/${doc.id}/preview?factory_id=${encodeURIComponent(props.factoryId)}`
+}
+
 
 onMounted(() => load(true))
 </script>
@@ -210,7 +215,16 @@ onMounted(() => load(true))
             <td class="px-3 py-2 tabular-nums text-slate-500">{{ formatMonthDayTime(doc.created_at) }}</td>
             <td class="px-3 py-2 text-right">
               <div class="flex items-center justify-end gap-3">
-                <button type="button" class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700" @click="openFile(doc)">
+                <a
+                  v-if="/\.pdf$/i.test(doc.filename)"
+                  :href="pdfPreviewUrl(doc)"
+                  target="_blank"
+                  rel="noopener"
+                  class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700"
+                >
+                  <ExternalLink class="size-3.5" />打开
+                </a>
+                <button v-else type="button" class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700" @click="openFile(doc)">
                   <ExternalLink class="size-3.5" />打开
                 </button>
                 <a :href="downloadUrl(doc)" :download="doc.filename" target="_blank" rel="noopener" class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
@@ -249,5 +263,15 @@ onMounted(() => load(true))
         </button>
       </div>
     </footer>
+    <ShippingWorkbookPreviewModal
+      v-if="preview"
+      :filename="preview.filename"
+      :sheets="preview.sheets"
+      :loading="preview.loading"
+      :preview-error="preview.error"
+      preview-note="每张表最多显示前 120 行、30 列，最多预览 10 张。下载原文件可查看完整内容。"
+      :download-href="downloadUrl(preview.record)"
+      @close="closePreview"
+    />
   </section>
 </template>

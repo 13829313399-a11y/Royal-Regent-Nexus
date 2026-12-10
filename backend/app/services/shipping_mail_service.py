@@ -3,6 +3,7 @@ import json
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -10,6 +11,7 @@ from sqlalchemy import or_, select
 
 from app.models.shipping_mail import ShippingMailBatch, ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext, authorization_decision
+from app.services.shipping_mail.bill_candidates import has_bill_marker, is_bill_attachment
 from app.services.shipping_mail.fields import PARSER_VERSION
 from app.services.shipping_mail.pipeline import parse_shipping_document, parse_shipping_email
 from app.services.shipping_schedule import (
@@ -21,6 +23,8 @@ from app.services.shipping_schedule import (
     truck_type_format_error,
     validate_warehouse_trips,
 )
+from app.services.shipping_sheet_numbers import shipping_number
+from app.services.transaction_lock import lock_transaction
 
 # 船务管理只对华兴、华登、华康 A/B/D 开放；华康 C 与集团不显示、也不允许直接写入。
 SHIPPING_FACTORIES = ('huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d')
@@ -30,6 +34,9 @@ PERMISSION = {
     'confirm': 'shipping:confirm',
     'write': 'shipping:write',
 }
+_BILL_ATTACHMENT_RULE = 'SHIP-BL-001'
+_IMAGE_PREVIEW_RULE = 'SHIP-IMAGE-PREVIEW'
+_PACKING_GROUP_PREFIX = 'packing-'
 
 
 def authorize(user: AuthContext, factory_id: str, action: str = 'read') -> None:
@@ -184,33 +191,44 @@ def create_batch_internal(
         total_count=0, parsed_count=0, failed_count=0, parser_version=PARSER_VERSION,
         created_by=created_by, created_at=now,
     )
+    parsed_items = [_build_item(factory_id, batch.id, filename, raw, now) for filename, raw in files]
+    lock_transaction(db, 'shipping-mail-records', factory_id)
     db.add(batch)
     db.flush()
     items = []
+    fingerprints = set()
+    existing_items = {}
     seen = 0
-    for filename, raw in files:
-        item = _build_item(factory_id, batch.id, filename, raw, now)
+    for item, (filename, raw) in zip(parsed_items, files):
         if item.fingerprint:
+            if item.fingerprint in fingerprints:
+                seen += 1
+                continue
             duplicate = db.scalar(
-                select(ShippingMailItem.id).where(
+                select(ShippingMailItem).where(
                     ShippingMailItem.factory_id == factory_id,
                     ShippingMailItem.fingerprint == item.fingerprint,
                 )
             )
             if duplicate:
+                if source == 'imap':
+                    _restore_bill_attachment(db, duplicate, item)
+                elif source == 'upload':
+                    existing_items[duplicate.id] = duplicate
                 seen += 1
                 continue
+            fingerprints.add(item.fingerprint)
         if not _loads(item.items_json):
             fields = _loads(item.fields_json)
             contract = str((fields or {}).get('contract_no') or '').strip()
             if contract:
-                found, source = lookup_contract_items(db, factory_id, contract)
+                found, match_source = lookup_contract_items(db, factory_id, contract)
                 if found:
                     item.items_json = _dump(found)
                     warnings = _loads(item.warnings_json)
                     warnings.append(
                         f'已按合同号 {contract} 从'
-                        + ('工厂排期' if source == 'factory_schedule' else '厂区总排期')
+                        + ('工厂排期' if match_source == 'factory_schedule' else '厂区总排期')
                         + f'带出 {len(found)} 行货物明细'
                     )
                     item.warnings_json = _dump(warnings)
@@ -230,10 +248,13 @@ def create_batch_internal(
             batch.parsed_count += 1
     if not items:
         db.delete(batch)
-        db.commit()
-        return {'batch': None, 'items': [], 'duplicates': seen}
+    elif batch.failed_count == batch.total_count:
+        batch.status = 'failed'
     db.commit()
-    return {'batch': _batch_dict(batch), 'items': [_item_dict(item) for item in items], 'duplicates': seen}
+    result = {'batch': _batch_dict(batch) if items else None, 'items': [_item_dict(item) for item in items], 'duplicates': seen}
+    if existing_items:
+        result['existing_items'] = [_item_dict(item) for item in existing_items.values()]
+    return result
 
 
 def list_batches(db, user: AuthContext, factory_id: str) -> list[dict]:
@@ -246,8 +267,8 @@ def list_batches(db, user: AuthContext, factory_id: str) -> list[dict]:
     ).all()
     labels: dict[str, tuple[str, str]] = {}
     if rows:
-        for item in db.scalars(
-            select(ShippingMailItem)
+        for item in db.execute(
+            select(ShippingMailItem.batch_id, ShippingMailItem.subject, ShippingMailItem.sender)
             .where(ShippingMailItem.batch_id.in_([row.id for row in rows]))
             .order_by(ShippingMailItem.created_at)
         ).all():
@@ -255,8 +276,78 @@ def list_batches(db, user: AuthContext, factory_id: str) -> list[dict]:
     return [_batch_dict(row, *labels.get(row.id, ('', ''))) for row in rows]
 
 
+def _bill_attachment_trace(item: ShippingMailItem) -> dict:
+    return next(
+        (entry for entry in _loads(item.trace_json) or [] if entry.get('rule_id') == _BILL_ATTACHMENT_RULE),
+        {},
+    )
+
+
+def _restore_bill_attachment(db, previous: ShippingMailItem, parsed: ShippingMailItem) -> None:
+    trace = _bill_attachment_trace(parsed)
+    if not trace or _bill_attachment_trace(previous):
+        return
+    batch = db.get(ShippingMailBatch, previous.batch_id)
+    if batch is not None and batch.source == 'imap' and batch.factory_id == previous.factory_id:
+        previous.trace_json = _dump([*(_loads(previous.trace_json) or []), trace])
+
+
+def list_bill_mail_candidates(db, user: AuthContext, factory_id: str) -> dict:
+    authorize(user, factory_id, 'read')
+    limit = 200
+    query = (
+        select(ShippingMailItem)
+        .join(ShippingMailBatch, ShippingMailBatch.id == ShippingMailItem.batch_id)
+        .where(
+            ShippingMailItem.factory_id == factory_id,
+            ShippingMailBatch.factory_id == factory_id,
+            ShippingMailBatch.source == 'imap',
+            ShippingMailItem.status != 'failed',
+        )
+        .order_by(ShippingMailItem.created_at.desc(), ShippingMailItem.received_at.desc(), ShippingMailItem.id.desc())
+        .execution_options(yield_per=100)
+    )
+    rows = []
+    with db.scalars(query) as items:
+        for item in items:
+            fields = _loads(item.fields_json) or {}
+            details = _bill_attachment_trace(item).get('result', {})
+            attachment = details.get('attachment', '')
+            if not attachment and fields.get('cargo_source') == 'attachment':
+                attachment_names = (str(line.get('source_file') or '') for line in _loads(item.items_json) or [])
+                attachment = next((name for name in attachment_names if is_bill_attachment(name)), '')
+            if not attachment and not has_bill_marker(item.subject):
+                continue
+            if len(rows) == limit:
+                return {'rows': rows, 'truncated': True}
+            rows.append({
+                'id': item.id, 'subject': item.subject, 'sender': item.sender,
+                'customer': str(fields.get('customer') or ''),
+                'contract_no': str(fields.get('contract_no') or ''),
+                'attachment': attachment,
+                'cartons': details.get('cartons'),
+                'cbm': details.get('cbm'),
+            })
+    return {'rows': rows, 'truncated': False}
+
+
+def _bill_cargo_total(cargo: list[dict], key: str) -> int | float | None:
+    if not cargo:
+        return None
+    total = 0.0
+    for line in cargo:
+        amount = shipping_number(line.get(key))
+        if amount is None or amount < 0 or (key == 'cartons' and not amount.is_integer()):
+            return None
+        total += amount
+    if shipping_number(total) is None:
+        return None
+    return int(total) if key == 'cartons' else round(total, 2)
+
+
 def delete_batch(db, user: AuthContext, batch_id: str, factory_id: str) -> dict:
     authorize(user, factory_id, 'write')
+    lock_transaction(db, 'shipping-mail-records', factory_id)
     batch = _load_batch(db, batch_id, factory_id)
     items = db.scalars(select(ShippingMailItem).where(ShippingMailItem.batch_id == batch.id)).all()
     item_ids = [item.id for item in items]
@@ -289,12 +380,15 @@ def task_fields(db, task) -> dict:
             ShippingTask.factory_id == task.factory_id,
             ShippingTask.so_number == task.so_number,
             ShippingTask.mail_item_id.isnot(None),
+            ~ShippingTask.source_group_key.startswith(_PACKING_GROUP_PREFIX),
         ))
         if related is not None:
             item = db.get(ShippingMailItem, related.mail_item_id)
     if item is None:
         return {}
     fields = json.loads(item.fields_json or '{}')
+    if task.mail_item_id == item.id and task.source_group_key.startswith(_PACKING_GROUP_PREFIX):
+        fields.update(so_number=task.so_number, booking_no=task.so_number)
     if item.received_at:
         fields['received_at'] = item.received_at
     return fields
@@ -303,6 +397,7 @@ def task_fields(db, task) -> dict:
 def confirm_batch(db, user: AuthContext, batch_id: str, factory_id: str, item_ids: list[str],
                   overrides: dict | None = None, modules: list[str] | None = None) -> dict:
     authorize(user, factory_id, 'confirm')
+    lock_transaction(db, 'shipping-mail-records', factory_id)
     batch = _load_batch(db, batch_id, factory_id)
     if not item_ids:
         raise HTTPException(422, '请选择要确认的邮件')
@@ -384,21 +479,105 @@ def confirm_batch(db, user: AuthContext, batch_id: str, factory_id: str, item_id
         item.task_ids_json = _dump([task.id])
         item.updated_at = _now()
         tasks.append(task)
-    batch.status = 'confirmed'
+    _update_batch_confirmation(db, batch)
     db.commit()
-    try:
-        from app.services.shipping_autogen import generate_for_task
-        module_map = {'so': {'so_dk'}, 'truck': {'truck_buzzbee', 'truck_bulk'}, 'supplement': {'supplement'}}
-        selected: set[str] | None = None
-        if modules:
-            selected = set()
+    if modules:
+        try:
+            from app.services.shipping_autogen import generate_for_task
+            module_map = {'so': {'so_dk'}, 'truck': {'truck_buzzbee', 'truck_bulk'}, 'supplement': {'supplement'}}
+            selected: set[str] = set()
             for module in modules:
                 selected.update(module_map.get(module, set()))
-        for task in tasks:
-            generate_for_task(db, user, factory_id, task.id, selected, replace=True)
-    except Exception:  # noqa: BLE001 - generation must not fail the confirmation
-        pass
+            for task in tasks:
+                generate_for_task(db, user, factory_id, task.id, selected, replace=True)
+        except Exception:  # noqa: BLE001 - generation must not fail the confirmation
+            pass
     return {'batch': _batch_dict(batch), 'tasks': [_task_dict(task) for task in tasks]}
+
+
+def import_packing_schedule(db, user: AuthContext, batch_id: str, factory_id: str, item_id: str) -> dict:
+    authorize(user, factory_id, 'confirm')
+    lock_transaction(db, 'shipping-mail-records', factory_id)
+    batch = _load_batch(db, batch_id, factory_id)
+    item = db.scalar(select(ShippingMailItem).where(
+        ShippingMailItem.id == item_id, ShippingMailItem.batch_id == batch.id,
+        ShippingMailItem.factory_id == factory_id,
+    ))
+    if item is None:
+        raise HTTPException(404, '解析记录不存在或不属于该批次')
+    if item.status == 'confirmed':
+        task_ids = list(dict.fromkeys(_loads(item.task_ids_json) or []))
+        existing = {task.id: task for task in db.scalars(select(ShippingTask).where(
+            ShippingTask.factory_id == factory_id, ShippingTask.id.in_(task_ids),
+            ShippingTask.source.in_(('mail', 'schedule')),
+        ))}
+        if not task_ids or len(existing) != len(task_ids):
+            raise HTTPException(409, '此记录关联的排期已缺失，请核对工厂排期')
+        return {'batch': _batch_dict(batch), 'tasks': [_task_dict(existing[task_id]) for task_id in task_ids]}
+    if item.status not in ('pending', 'needs_review'):
+        raise HTTPException(409, '此解析记录暂时无法导入工厂排期')
+
+    rows = _packing_schedule_rows(item, _loads(item.items_json) or [], _loads(item.trace_json) or [])
+    if not rows:
+        raise HTTPException(422, '此解析记录没有可整表导入的装箱明细，请核对每行的订舱号和货号')
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(str(row['booking_no']).strip(), []).append(row)
+
+    tasks = []
+    warnings = _loads(item.warnings_json) or []
+    for booking, lines in groups.items():
+        clients = {str(line.get('client') or '').strip() for line in lines} - {''}
+        task = _new_task(
+            factory_id=factory_id, fields={'so_number': booking, 'customer': next(iter(clients)) if len(clients) == 1 else ''},
+            items=lines, source='mail', mail_item_id=item.id, warnings=warnings, planned=None,
+        )
+        task.source_group_key = f'{_PACKING_GROUP_PREFIX}{sha256(booking.encode()).hexdigest()[:40]}'
+        tasks.append(task)
+    db.add_all(tasks)
+    item.status = 'confirmed'
+    item.task_ids_json = _dump([task.id for task in tasks])
+    item.updated_at = _now()
+    _update_batch_confirmation(db, batch)
+    db.commit()
+    return {'batch': _batch_dict(batch), 'tasks': [_task_dict(task) for task in tasks]}
+
+
+def _packing_schedule_rows(item: ShippingMailItem, rows: list, trace: list) -> list[dict]:
+    if not rows or not all(
+        isinstance(row, dict)
+        and 0 < len(str(row.get('booking_no') or '').strip()) <= 64
+        and str(row.get('product_code') or '').strip()
+        for row in rows
+    ):
+        return []
+    if any(entry.get('rule_id') == _IMAGE_PREVIEW_RULE
+           and entry.get('result', {}).get('layout') == 'cfs_packing_list' for entry in trace):
+        return rows
+    if not all(re.search(r'\.xls[xm]?$', str(row.get('source_file') or ''), re.I) for row in rows):
+        return []
+    fields = _loads(item.fields_json) or {}
+    declared_booking = str(fields.get('so_number') or fields.get('booking_no') or '').strip()
+    return [] if declared_booking else rows
+
+
+def _update_batch_confirmation(db, batch: ShippingMailBatch) -> None:
+    db.flush()
+    unfinished = db.scalar(select(ShippingMailItem.id).where(
+        ShippingMailItem.batch_id == batch.id,
+        ShippingMailItem.status.not_in(('confirmed', 'failed')),
+    ).limit(1))
+    batch.status = 'pending' if unfinished else 'confirmed'
+
+
+def _factory_schedule_tasks(factory_id: str):
+    return select(ShippingTask).where(
+        ShippingTask.factory_id == factory_id, ShippingTask.source.in_(('schedule', 'mail')),
+    )
+
+
+def _schedule_pair(contract_no, product_code) -> tuple[str, str]:
+    return (str(contract_no or '').strip().lower(), str(product_code or '').strip().lower())
 
 
 def schedule_rows(
@@ -408,43 +587,55 @@ def schedule_rows(
     authorize(user, factory_id, 'read')
     pair = None
     if contract_no is not None or product_code is not None:
-        pair = ((contract_no or '').strip().lower(), (product_code or '').strip().lower())
+        pair = _schedule_pair(contract_no, product_code)
         if not all(pair):
             raise HTTPException(422, '请填写合同号和备案货号')
-    tasks = db.scalars(
-        select(ShippingTask)
-        .where(ShippingTask.factory_id == factory_id, ShippingTask.source == 'schedule')
-        .order_by(ShippingTask.planned_ship_date.desc(), ShippingTask.created_at.desc())
-    ).all()
-    rows = expand_schedule_rows(tasks, pair)
+    # Large imports can spill SQLite's sort of rows containing items_json to a temporary file.
+    # This endpoint already reads every matching task, so sort the loaded references instead.
+    tasks = sorted(
+        db.scalars(_factory_schedule_tasks(factory_id)),
+        key=lambda task: (task.planned_ship_date, task.created_at),
+        reverse=True,
+    )
+    rows = expand_schedule_rows(tasks, {pair} if pair else None)
     task_count = len({row['task_id'] for row in rows}) if pair else len(tasks)
     return {'rows': rows, 'tasks': task_count}
 
 
-def expand_schedule_rows(tasks, pair: tuple[str, str] | None = None) -> list[dict]:
+def expand_schedule_rows(tasks, pairs: set[tuple[str, str]] | None = None) -> list[dict]:
     """One row per item so a 备案货号 with several 合同号 appears as several rows."""
     rows: list[dict] = []
     for task in tasks:
         items = _loads(task.items_json)
         exportable = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
-        if not exportable and pair is None:
+        if not exportable and pairs is None:
             rows.append(_schedule_row(task, {}))
             continue
         for item in exportable:
-            if pair is not None:
-                contract = str(item.get('contract_no') or '').strip().lower()
-                code = str(item.get('product_code') or '').strip().lower()
-                if (contract, code) != pair:
-                    continue
+            if pairs is not None and _schedule_pair(item.get('contract_no'), item.get('product_code')) not in pairs:
+                continue
             rows.append(_schedule_row(task, item))
     return rows
+
+
+def schedule_purchase_orders(db, user: AuthContext, factory_id: str, pairs: list[tuple[str, str]]) -> list[str | None]:
+    authorize(user, factory_id, 'read')
+    requested = [_schedule_pair(contract, filing_code) for contract, filing_code in pairs]
+    candidates = {pair: set() for pair in requested if all(pair)}
+    if candidates:
+        tasks = db.scalars(_factory_schedule_tasks(factory_id))
+        for row in expand_schedule_rows(tasks, set(candidates)):
+            po = row['customer_po'].strip()
+            if po:
+                candidates[_schedule_pair(row['contract_no'], row['product_code'])].add(po)
+    return [next(iter(candidates[pair])) if len(candidates.get(pair, ())) == 1 else None for pair in requested]
 
 
 def _schedule_row(task: ShippingTask, item: dict) -> dict:
     return {
         'task_id': task.id,
         'so_number': task.so_number,
-        'customer': task.customer,
+        'customer': task.customer or str(item.get('client') or ''),
         'container_type': task.container_type,
         'port': task.port,
         'destination_country': task.destination_country,
@@ -457,7 +648,7 @@ def _schedule_row(task: ShippingTask, item: dict) -> dict:
         'declare_code': str(item.get('declare_code') or item.get('declareCode') or item.get('product_code') or ''),
         'product_name': str(item.get('product_name') or ''),
         'customer_po': str(item.get('customer_po') or ''),
-        'trading_house': str(item.get('trading_house') or item.get('trading_company') or task.customer or ''),
+        'trading_house': str(item.get('trading_house') or item.get('trading_company') or item.get('client') or task.customer or ''),
         'country': str(item.get('country') or item.get('destination_country') or task.destination_country or ''),
         'brand': str(item.get('brand') or item.get('brand_name') or item.get('brandName') or ''),
         'quantity': item.get('quantity'),
@@ -471,8 +662,8 @@ def _schedule_row(task: ShippingTask, item: dict) -> dict:
         'sales_order_no': str(item.get('sales_order_no') or task.so_number or ''),
         'packing': item.get('coefficient'),
         'standard': str(item.get('standard') or item.get('country') or task.destination_country or ''),
-        'shipping_note': str(item.get('shipping_note') or item.get('shippingNote') or ''),
-        'remark': str(item.get('remark') or ''),
+        'shipping_note': str(item.get('shipping_note') or item.get('shippingNote') or item.get('closing') or ''),
+        'remark': str(item.get('remark') or item.get('factory') or ''),
     }
 
 
@@ -566,14 +757,33 @@ def _build_item(factory_id: str, batch_id: str, filename: str, raw: bytes, now: 
                 status = 'needs_ocr'
             fields, items, warnings = parsed['fields'], parsed['items'], parsed['warnings']
             trace = parsed['rule_trace']
+            bill_attachments = [
+                attachment for attachment in parsed['attachments'] if is_bill_attachment(attachment['filename'])
+            ]
+            if bill_attachments:
+                attachment = bill_attachments[0]
+                cargo = attachment['items'] if len(bill_attachments) == 1 else []
+                trace.append({
+                    'rule_id': _BILL_ATTACHMENT_RULE,
+                    'result': {
+                        'attachment': attachment['filename'][:500],
+                        'cartons': _bill_cargo_total(cargo, 'cartons'),
+                        'cbm': _bill_cargo_total(cargo, 'cbm'),
+                    },
+                })
             subject, sender, received_at = parsed['subject'], parsed['sender'], parsed['received_at']
             fingerprint = parsed['fingerprint']
         else:
             parsed = parse_shipping_document(raw, filename)
-            status = 'needs_ocr' if parsed['status'] == 'needs_ocr' else 'pending'
+            status = parsed['status'] if parsed['status'] in ('needs_ocr', 'failed') else 'pending'
+            if parsed.get('review_only'):
+                status = 'needs_review'
             fields, items, warnings, trace = parsed['fields'], parsed['items'], parsed['warnings'], []
+            if parsed.get('kind') == 'image':
+                attachment = {key: parsed[key] for key in ('filename', 'kind', 'status', 'text', 'layout', 'review_only') if key in parsed}
+                trace.append({'rule_id': _IMAGE_PREVIEW_RULE, 'result': attachment})
             subject = sender = received_at = ''
-            fingerprint = ''
+            fingerprint = sha256(raw).hexdigest() if status in ('pending', 'needs_review') else ''
     except Exception as error:  # noqa: BLE001 - 单封失败只影响该封邮件
         return ShippingMailItem(
             id=_new_id('mail'), batch_id=batch_id, factory_id=factory_id, filename=filename[:500],
@@ -629,6 +839,7 @@ def _match_schedule_task(db, factory_id: str, items: list[dict]):
         candidates = db.scalars(select(ShippingTask).where(
             ShippingTask.factory_id == factory_id,
             ShippingTask.source == source,
+            ~ShippingTask.source_group_key.startswith(_PACKING_GROUP_PREFIX),
         )).all()
         for task in candidates:
             for row in _loads(task.items_json):
@@ -665,7 +876,7 @@ def _merge_task_items(task, incoming: list[dict]) -> None:
     task.items_json = _dump(current)
 
 
-def _new_task(*, factory_id: str, fields: dict, items: list, source: str, planned: date,
+def _new_task(*, factory_id: str, fields: dict, items: list, source: str, planned: date | None,
               mail_item_id: str | None = None, warnings: list | None = None) -> ShippingTask:
     now = _now()
     return ShippingTask(
@@ -676,7 +887,7 @@ def _new_task(*, factory_id: str, fields: dict, items: list, source: str, planne
         port=str(fields.get('port') or '')[:64],
         destination_country=str(fields.get('destination_country') or '')[:64],
         shipment_mode=str(fields.get('shipment_mode') or 'unknown')[:24],
-        status='review', planned_ship_date=planned.isoformat(),
+        status='review', planned_ship_date=planned.isoformat() if planned else '',
         si_deadline=str(fields.get('si_deadline') or '')[:20],
         cutoff_date=str(fields.get('cutoff_date') or '')[:20],
         items_json=_dump(items), warnings_json=_dump(list(warnings or [])),
@@ -706,12 +917,17 @@ def _batch_dict(batch: ShippingMailBatch, subject: str = '', sender: str = '') -
 
 
 def _item_dict(item: ShippingMailItem) -> dict:
+    trace = _loads(item.trace_json) or []
+    rows = _loads(item.items_json)
     return {
         'id': item.id, 'batch_id': item.batch_id, 'filename': item.filename, 'status': item.status,
         'subject': item.subject, 'sender': item.sender, 'received_at': item.received_at,
-        'fields': _loads(item.fields_json), 'items': _loads(item.items_json),
-        'warnings': _loads(item.warnings_json), 'rule_trace': _loads(item.trace_json),
+        'fields': _loads(item.fields_json), 'items': rows,
+        'warnings': _loads(item.warnings_json),
+        'rule_trace': [entry for entry in trace if entry.get('rule_id') != _IMAGE_PREVIEW_RULE],
+        'attachments': [entry['result'] for entry in trace if entry.get('rule_id') == _IMAGE_PREVIEW_RULE],
         'task_ids': _loads(item.task_ids_json), 'created_at': item.created_at,
+        'packing_schedule_rows': len(_packing_schedule_rows(item, rows, trace)) if item.status in ('pending', 'needs_review') else 0,
     }
 
 

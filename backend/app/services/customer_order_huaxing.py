@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -106,7 +106,7 @@ HUAXING_CUSTOMER_MAPPINGS: dict[str, HuaxingCustomerMappingSpec] = {
     "disney": HuaxingCustomerMappingSpec(
         "disney", "迪士尼", (".pdf",), (".xlsx", ".xlsm"),
         "HUAXING_DISNEY_PO_V1", "HUAXING_DISNEY_SCHEDULE_APPEND_V2",
-        "支持 DLR、WDW、TDSE、国际 F 单及日本 V 单；按货号分组并同步写入 ITEM表、正单评审表和接单表。",
+        "支持 DLR、WDW、香港 HK、巴黎 MO、美国 CP、TDSE、国际 F 单及日本 V 单；同步写入三张排期表，原单美元单价独立于人工出厂价。",
     ),
 }
 
@@ -750,7 +750,7 @@ def _record_fields(customer_code: str, record: dict[str, Any]) -> dict[str, Any]
             "customer_q": record.get("inspection_date"),
             "requested_ship_date": record.get("ship_date"),
         }
-    return {
+    fields = {
         "po_no": record.get("po_number"),
         "contract_no": record.get("po_number"),
         "customer_name": record.get("customer"),
@@ -766,6 +766,9 @@ def _record_fields(customer_code: str, record: dict[str, Any]) -> dict[str, Any]
         "customer_q": record.get("inspection_date"),
         "requested_ship_date": record.get("ship_date"),
     }
+    if customer_code == "maxx" and record.get("source_currency") == "USD":
+        fields.update(unit_price_usd=record.get("unit_price"), amount_usd=record.get("amount"))
+    return fields
 
 
 def _issues(record: dict[str, Any], row_id: str) -> list[dict[str, Any]]:
@@ -874,6 +877,24 @@ def _preview_row(
     }
     for field, value in values.items():
         common[field] = _text(value)
+    if customer_code == "maxx":
+        source_prices = {field: common[field] for field in ("unit_price_usd", "amount_usd") if common.get(field)}
+        if source_prices:
+            common["_maxx_source_usd_prices"] = source_prices
+            for field in source_prices:
+                common["lineage"][field] = f"{source_reference} · MAXX 原单美元明细"
+    if customer_code == "disney":
+        from .customer_order_unified import _number, _number_text
+
+        factory_price = _number(record.get("factory_unit_price_hkd"))
+        quantity = _number(record.get("quantity"))
+        if factory_price is not None:
+            common["factory_unit_price_hkd"] = _number_text(factory_price)
+            if quantity is not None:
+                common["factory_amount_hkd"] = _number_text(
+                    (factory_price * quantity).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+                )
+        common["_disney_currency_pending"] = bool(record.get("_disney_currency_pending"))
     if not common["customer_country"]:
         common["customer_country"] = _joined(common["customer_name"], common["country"])
     return common

@@ -51,6 +51,12 @@ def po_cells(data, columns, sheet, position, buzzbee=True):
               "order_type": "正式PO" if buzzbee and original_type in ("正单", "", None) else original_type,
               "agency": data.get("third_party_inspection"),
               "inspection_date": data.get("customer_q") or data.get("line_q") or data.get("inspection_date")}
+    if data.get('_huaxing_customer') == 'disney':
+        # The ledger keeps its legacy converted HKD facts, but the schedule's
+        # HKD column is the independently entered factory price.
+        price, qty = _number(data.get('factory_unit_price_hkd')), _number(data.get('quantity'))
+        values['unit_price_hkd'] = price
+        values['amount_hkd'] = price * qty if price is not None and qty is not None else None
     result = {}
     for column in columns:
         field = column["key"]
@@ -86,7 +92,7 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
     book = db.get(Book, book_id)
     result = dict(initialized=bool(book), added=0, reused=0, pending=0, warnings=[])
     if not book:
-        result["warnings"].append("订单已保存。请先导入此客户的排期，再确认同一 PO 即可补入。")
+        result["warnings"].append("订单已保存。此客户的在线排期尚未初始化，仍可单独生成 Excel 排期。")
         result["pending"] = len(pairs)
         return result
     lanes_by_name = {spec["label"]: key for key, spec in book.layout.items() if key not in ("order", "review")}

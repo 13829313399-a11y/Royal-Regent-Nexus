@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { Download, RefreshCw } from '@lucide/vue'
+import { RefreshCw } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
 import {
-  defaultScheduleSummaryFilters, downloadScheduleSummary, readScheduleSummary, readScheduleSummaryGroup, schedulePoint,
-  schedulePointKey, type SchedulePoint, type ScheduleSummaryRow,
+  defaultScheduleSummaryFilters, readScheduleSummary, readScheduleSummaryGroup, schedulePoint,
+  schedulePointKey, type ScheduleSourcePoint, type ScheduleSummaryRow,
 } from '@/features/carton-procurement/scheduleSummary'
 import { scheduleBatchGroupKey, schedulePacking, SCHEDULE_BATCH_LIMIT } from '@/features/carton-procurement/scheduleBatch'
-import type { ScheduleWorkView } from '@/features/carton-procurement/scheduleWorkViews'
+import type { ScheduleSummaryQueue } from '@/features/carton-procurement/scheduleWorkViews'
+import CartonScheduleRowEvidence from './CartonScheduleRowEvidence.vue'
 import CartonScheduleSummaryActionsCell from './CartonScheduleSummaryActionsCell.vue'
 import CartonScheduleSummaryFilters from './CartonScheduleSummaryFilters.vue'
 import CartonScheduleBatchPicker from './CartonScheduleBatchPicker.vue'
@@ -18,16 +19,17 @@ const props = defineProps<{
   canWork: (customer: string) => boolean; actionBusy: boolean; canMark: (customer: string) => boolean; draftLabel?: string
 }>()
 const emit = defineEmits<{
-  source: [point: SchedulePoint]; order: [row: ScheduleSummaryRow]; batch: [rows: ScheduleSummaryRow[]]
+  source: [point: ScheduleSourcePoint]; order: [row: ScheduleSummaryRow]; batch: [rows: ScheduleSummaryRow[]]
   resume: [event: MouseEvent]; mark: [row: ScheduleSummaryRow]; bulkMark: [rows: ScheduleSummaryRow[]]
   review: [row: ScheduleSummaryRow]; linked: [orderNo: string]; clearSearch: []
 }>()
 const cards = [
-  { key: 'ATTENTION', label: '当前需处理' }, { key: 'FUTURE', label: '后续待安排' },
+  { key: 'ATTENTION', label: '当前需处理' }, { key: 'DATA_ISSUE', label: '原表缺资料' },
+  { key: 'FUTURE', label: '后续待安排' },
   { key: 'ORDERED', label: '已下单／历史' }, { key: 'ALL', label: '全部' },
 ] as const
 const pageSize = 50
-const queue = ref<ScheduleWorkView>('ATTENTION')
+const queue = ref<ScheduleSummaryQueue>('ATTENTION')
 const customer = ref(props.initialCustomer)
 const search = ref(props.initialSearch.trim())
 const filters = ref({ ...defaultScheduleSummaryFilters })
@@ -40,9 +42,6 @@ const loading = ref(true)
 const error = ref('')
 const stale = ref(false)
 const pickerError = ref('')
-const downloadError = ref('')
-const downloading = ref(false)
-let downloadController: AbortController | null = null
 const linkedOrders = shallowRef<ScheduleSummaryRow['orders'] | null>(null)
 let linkedTrigger: HTMLElement | null = null
 const pickerLoading = ref(false)
@@ -136,8 +135,6 @@ watch(() => props.searchSubmit, () => { search.value = props.initialSearch.trim(
 watch(() => props.initialCustomer, value => { customer.value = value })
 watch([() => props.factoryId, () => props.revision], ([factory], prior) => {
   if (prior && factory !== prior[0]) {
-    downloadController?.abort()
-    downloadError.value = ''
     linkedOrders.value = null
     customer.value = ''; queue.value = 'ATTENTION'; data.value = null
     filters.value = { ...defaultScheduleSummaryFilters }; search.value = ''
@@ -169,26 +166,7 @@ watch([offset, request], async ([skip], _, onCleanup) => {
     if (!controller.signal.aborted) loading.value = false
   }
 }, { immediate: true })
-onBeforeUnmount(() => {
-  pickerController?.abort()
-  downloadController?.abort()
-})
-
-async function downloadLatest() {
-  if (downloading.value) return
-  downloading.value = true
-  downloadError.value = ''
-  const controller = new AbortController()
-  downloadController = controller
-  try {
-    await downloadScheduleSummary(props.factoryId, controller.signal)
-  } catch (cause) {
-    if (!controller.signal.aborted) downloadError.value = `下载最新排期失败。${getApiErrorMessage(cause)}`
-  } finally {
-    downloading.value = false
-    downloadController = null
-  }
-}
+onBeforeUnmount(() => pickerController?.abort())
 
 function openLinked(row: ScheduleSummaryRow, event: MouseEvent) {
   if (row.orders.length === 1) emit('linked', row.orders[0]!.order_no)
@@ -256,9 +234,18 @@ function restorePickerFocus(event: Event) {
   pickerTrigger = null
 }
 
+function customerDue(row: ScheduleSummaryRow) {
+  if (row.customer_due_date) return row.customer_due_date
+  const evidence = row.field_capability?.customer_due_date
+  return evidence && evidence !== 'EMPTY' ? '交期待核' : '交期未填'
+}
+
 function openSource(row: ScheduleSummaryRow) {
   const point = schedulePoint(row)
-  if (point) emit('source', point)
+  if (point) {
+    const count = row.folded_old_batches
+    emit('source', count && data.value ? { ...point, folded: { count, version: data.value.version } } : point)
+  }
 }
 </script>
 
@@ -267,28 +254,24 @@ function openSource(row: ScheduleSummaryRow) {
     <header class="flex flex-wrap items-center justify-between gap-3 px-4 pt-4">
       <h2 id="carton-summary-heading" class="text-base font-bold text-slate-950">全厂当前有效排期汇总</h2>
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="carton-workspace-button !border-teal-200 !bg-teal-50/70 !text-teal-800 hover:!bg-teal-100"
-          :disabled="downloading" @click="downloadLatest">
-          <Download class="size-4" aria-hidden="true" />{{ downloading ? '正在下载…' : '下载最新排期' }}
-        </button>
         <button type="button" class="carton-workspace-button" :disabled="loading || actionBusy" @click="reset">
           <RefreshCw class="size-4" aria-hidden="true" />刷新汇总
         </button>
       </div>
     </header>
-    <p v-if="downloadError" role="alert" class="mx-4 mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900">{{ downloadError }}</p>
-    <div class="grid grid-cols-2 gap-2 px-4 pb-3 pt-3 lg:grid-cols-4" aria-label="排期分类">
+    <div class="grid grid-cols-2 gap-2 px-4 pb-3 pt-3 lg:grid-cols-5" aria-label="排期分类">
       <button v-for="card in cards" :key="card.key" type="button" :aria-pressed="queue === card.key"
-        class="flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700"
+        class="flex items-center justify-between gap-2 rounded-lg border min-w-0 px-3 py-2.5 text-left text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700"
         :class="queue === card.key ? 'border-teal-600 bg-teal-50 text-teal-900' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'"
         @click="queue = card.key">
         {{ card.label }} <span class="text-base font-bold tabular-nums">{{ !loading && !error && !invalidDates ? data?.counts[card.key] ?? '—' : '—' }}</span>
       </button>
     </div>
     <CartonScheduleSummaryFilters v-model="filters" v-model:customer="customer" :customers="data?.customers ?? []" :invalid-dates="invalidDates" @clear="clearFilters" />
-    <div class="flex h-[52px] items-center justify-between gap-3 overflow-x-auto overflow-y-hidden whitespace-nowrap border-b border-slate-200 px-4"
+    <div class="grid h-[88px] content-center gap-1.5 whitespace-nowrap border-b border-slate-200 px-3 sm:flex sm:h-[52px] sm:items-center sm:justify-between sm:gap-3 sm:px-4"
       role="group" aria-label="批量排期操作">
-      <div class="flex shrink-0 items-center gap-3 text-xs">
+      <div class="flex h-8 min-w-0 items-center gap-2 overflow-x-auto text-xs sm:h-auto sm:gap-3">
+        <button v-if="draftLabel" type="button" class="carton-workspace-button" :disabled="actionBusy" @click="emit('resume', $event)">{{ draftLabel }}</button>
         <span class="tabular-nums" :class="batch.length ? 'font-semibold text-slate-800' : 'text-slate-500'"
           aria-live="polite">已选 {{ batch.length }} 条</span>
         <span v-if="batch.length && !allSelectedSameBatchGroup" class="text-slate-500">
@@ -299,8 +282,7 @@ function openSource(row: ScheduleSummaryRow) {
         <button v-if="anchor && allSelectedSameBatchGroup && remainingGroup > 0" type="button" class="carton-workspace-button text-teal-800"
           :disabled="busy" @click="openPicker(anchor, $event)">一键带上同货号其余 {{ remainingGroup }} 条</button>
       </div>
-      <div class="flex shrink-0 items-center gap-2">
-        <button v-if="draftLabel" type="button" class="carton-workspace-button" :disabled="actionBusy" @click="emit('resume', $event)">{{ draftLabel }}</button>
+      <div class="grid grid-cols-2 gap-2 sm:flex sm:shrink-0">
         <button type="button" class="carton-workspace-button" :disabled="busy || !selectedForMark.length"
           @click="emit('bulkMark', selectedForMark)">批量标记已下单（{{ selectedForMark.length }}）</button>
         <button type="button" class="carton-workspace-button carton-button-primary" :disabled="busy || !allSelectedSameBatchGroup"
@@ -319,7 +301,7 @@ function openSource(row: ScheduleSummaryRow) {
       <div v-else class="carton-table-wrap overflow-x-auto">
         <table class="carton-table-fit w-full min-w-[1130px] table-fixed text-left text-xs">
           <colgroup><col class="w-[4%]"><col class="w-[12%]"><col class="w-[12%]"><col class="w-[11%]">
-            <col class="w-[18%]"><col class="w-[18%]"><col class="w-[25%]"></colgroup>
+            <col class="w-[29%]"><col class="w-[7%]"><col class="w-[25%]"></colgroup>
           <thead class="bg-slate-50 text-slate-600">
             <tr>
               <th class="px-3 py-2.5 text-center" scope="col"><input type="checkbox" aria-label="勾选本页可操作排期"
@@ -327,7 +309,7 @@ function openSource(row: ScheduleSummaryRow) {
                 :disabled="!selectableOnPage.length || busy || (batch.length >= SCHEDULE_BATCH_LIMIT && !selectedOnPage)" class="size-4 accent-teal-700" @change="togglePage"></th>
               <th class="px-3 py-2.5" scope="col">客户 / 合同</th><th class="px-3 py-2.5" scope="col">货号 / SO</th>
               <th class="px-3 py-2.5 text-right" scope="col">数量 / 客户交期</th><th class="px-3 py-2.5" scope="col">下单状态 / 关联单</th>
-              <th class="px-3 py-2.5" scope="col">来源批次</th><th class="px-4 py-2.5 text-right" scope="col">操作</th>
+              <th class="px-3 py-2.5" scope="col">来源</th><th class="px-4 py-2.5 text-right" scope="col">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
@@ -342,31 +324,23 @@ function openSource(row: ScheduleSummaryRow) {
                 <div class="truncate text-slate-600" :title="row.contract_no ?? undefined">{{ row.contract_no || '—' }}</div></td>
               <td class="px-3 py-2.5"><strong class="block truncate" :title="row.item_no ?? undefined">{{ row.item_no || '—' }}</strong>
                 <div class="truncate text-slate-600" :title="row.source_reference || row.customer_po || undefined">{{ row.source_reference || row.customer_po || '—' }}</div></td>
-              <td class="px-3 py-2.5 text-right tabular-nums"><strong>{{ row.quantity ?? '—' }}</strong><div class="text-slate-600">{{ row.customer_due_date || '未填交期' }}</div></td>
-              <td class="break-words px-3 py-2.5">
-                <span class="inline-block rounded-full px-2 py-0.5 font-semibold" :class="row.queue === 'ATTENTION' ? 'bg-amber-50 text-amber-900' : 'bg-slate-100 text-slate-700'">{{ row.label }}</span>
-                <div v-if="row.changes.length || row.previous_source" class="mt-1 flex flex-wrap items-baseline gap-x-2 text-slate-600">
-                  <ul v-if="row.changes.length"><li v-for="change in row.changes" :key="change.field">{{ change.field }} {{ change.before || '未填' }} → {{ change.after || '未填' }}</li></ul>
-                  <button v-if="row.previous_source?.source_sheet && row.previous_source?.source_row != null" type="button"
-                    class="whitespace-nowrap font-semibold text-teal-800 hover:underline" @click="emit('source', row.previous_source)">看前版</button>
-                </div>
-                <button v-if="row.orders.length" type="button" class="mt-0.5 flex w-full min-w-0 items-center gap-1 whitespace-nowrap text-left font-semibold text-teal-800 hover:underline"
-                  :title="row.orders.map(order => order.order_no).join('、')"
-                  :aria-haspopup="row.orders.length > 1 ? 'dialog' : undefined"
-                  :disabled="busy" @click="openLinked(row, $event)">
-                  <span class="shrink-0">原单</span><span class="min-w-0 truncate">{{ row.orders[0]?.order_no }}</span>
-                  <span v-if="row.orders.length > 1" class="shrink-0">等 {{ row.orders.length }} 张</span>
-                </button>
+              <td class="px-3 py-2.5 text-right tabular-nums">
+                <strong class="block">{{ row.quantity ?? '—' }}</strong>
+                <div class="truncate text-slate-600" :title="row.customer_due_date || row.field_notes?.customer_due_date">{{ customerDue(row) }}</div>
               </td>
-              <td class="break-words px-3 py-2.5">
-                <button v-if="schedulePoint(row)" type="button" class="block max-w-full truncate text-left font-semibold text-teal-800 hover:underline" :title="row.source_sheet ?? undefined" @click="openSource(row)">{{ row.source_sheet }} · 第 {{ row.source_row }} 行</button>
-                <span v-else>未保留行号</span><div class="truncate text-slate-500" :title="row.filename">{{ row.filename }}</div>
+              <td class="schedule-status-cell min-w-0 px-3 py-2">
+                <CartonScheduleRowEvidence :row="row" :busy="busy" @linked="openLinked(row, $event)" />
               </td>
-              <td class="px-4 py-2.5">
+              <td class="schedule-source-cell px-3 py-2.5">
+                <button v-if="schedulePoint(row)" type="button" class="block max-w-full truncate whitespace-nowrap text-left font-semibold text-teal-800 hover:underline"
+                  :title="[row.filename, row.source_sheet].filter(Boolean).join(' · ')" @click="openSource(row)">第 {{ row.source_row }} 行</button>
+                <span v-else class="text-slate-500">未留行号</span>
+              </td>
+              <td class="schedule-actions-cell px-4 py-2.5">
                 <CartonScheduleSummaryActionsCell :row="row" :can-batch="showBatch(row)" :can-order="canOrder(row)"
                   :can-mark="canMark(row)" :can-review="row.can_review && props.canMark(row.customer_code) && !!schedulePoint(row)" :busy="busy"
                   @pick="openPicker(row, $event)" @order="emit('order', row)" @mark="emit('mark', row)"
-                  @review="emit('review', row)" @linked="openLinked(row, $event)" />
+                  @review="emit('review', row)" @linked="openLinked(row, $event)" @source="openSource(row)" />
               </td>
             </tr>
           </tbody>
@@ -397,3 +371,14 @@ function openSource(row: ScheduleSummaryRow) {
       @close="picker = null" @next="nextFromPicker" @close-auto-focus="restorePickerFocus" />
   </section>
 </template>
+
+
+<style scoped>
+@container (max-width:900px) {
+  .carton-table-fit tbody tr > .schedule-actions-cell { grid-column: 1 / -1; }
+  .schedule-actions-cell > :deep(div) { flex-wrap: wrap; }
+}
+@container (max-width:600px) {
+  .carton-table-fit tbody tr > :is(.schedule-status-cell, .schedule-source-cell) { grid-column: 1 / -1; }
+}
+</style>

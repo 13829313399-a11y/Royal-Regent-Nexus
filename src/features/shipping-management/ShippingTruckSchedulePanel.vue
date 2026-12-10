@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import ShippingBulkTruckSheetPanel from './ShippingBulkTruckSheetPanel.vue'
 import ShippingGeneratedDocs from './ShippingGeneratedDocs.vue'
 
-defineProps<{ factoryId: string }>()
+const props = defineProps<{ factoryId: string; initialTaskId?: string; initialTaskRevision?: number }>()
 const emit = defineEmits<{ notify: [message: string]; back: [] }>()
 
 const seedTaskId = ref('')
 const seedHeader = ref<Record<string, unknown> | null>(null)
 const seedLines = ref<Array<Record<string, unknown>> | null>(null)
+
+watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) => {
+  if (!taskId) return
+  seedTaskId.value = ''
+  seedHeader.value = null
+  seedLines.value = null
+})
 
 function importTruck(payload: { taskId: string; header: Record<string, unknown>; lines: Array<Record<string, unknown>> }) {
   const header = { ...payload.header }
@@ -28,8 +35,9 @@ function importTruck(payload: { taskId: string; header: Record<string, unknown>;
 
 <template>
   <section class="space-y-4" aria-label="车的出货单">
-    <ShippingGeneratedDocs :factory-id="factoryId" module="truck" label="车的出货单" heading="邮件信息资料" @import-truck="importTruck" />
+    <ShippingGeneratedDocs :factory-id="factoryId" module="truck" label="车的出货单" heading="邮件信息资料"
+      :initial-mail-task-id="initialTaskId" :initial-mail-revision="initialTaskRevision" @import-truck="importTruck" />
 
-    <ShippingBulkTruckSheetPanel :factory-id="factoryId" :initial-task-id="seedTaskId" :initial-header="seedHeader" :initial-lines="seedLines" @notify="emit('notify', $event)" @back="emit('back')" />
+    <ShippingBulkTruckSheetPanel :factory-id="factoryId" :initial-task-id="seedTaskId || initialTaskId" :initial-task-revision="initialTaskRevision" :initial-header="seedHeader" :initial-lines="seedLines" @notify="emit('notify', $event)" @back="emit('back')" />
   </section>
 </template>

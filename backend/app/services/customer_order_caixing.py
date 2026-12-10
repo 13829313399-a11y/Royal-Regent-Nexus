@@ -1617,6 +1617,11 @@ def export_caixing_batch_schedule(
     workbook.set_recalculation()
     output = workbook.to_bytes()
     if prepared_schedule.legacy_xls:
+        from .customer_order_generation import _append_sheets
+        from .customer_order_prices import supplement_sheets
+        additions = supplement_sheets(preview)
+        if additions:
+            output = _append_sheets(output, additions)
         try:
             output = convert_xlsx_to_legacy_xls(
                 output,

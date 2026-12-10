@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
+import { computed, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  deleteW217Exports, downloadW217Export, listW217Exports, openW217Export, setW217ExportException,
+  deleteW217Exports, downloadW217Export, listW217Exports, previewW217Export, renameW217Export, setW217ExportException,
   type W217ExportRecord,
 } from '@/api/shippingMail'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { getApiErrorMessage } from '@/lib/http'
+import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
+import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
 import { useAuthStore } from '@/stores/auth'
+import { downloadBlob } from './downloadBlob'
+import { useShippingHistoryDownload } from './useShippingHistoryDownload'
+import ShippingExportRenameAction from './ShippingExportRenameAction.vue'
+import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 
-const props = defineProps<{ factoryId: string }>()
+const props = defineProps<{ factoryId: string; importDisabled?: boolean }>()
+const emit = defineEmits<{ import: [id: string, filename: string] }>()
 const auth = useAuthStore()
 const records = ref<W217ExportRecord[]>([])
 const viewedKeys = ref(new Set<string>())
@@ -19,11 +26,14 @@ const selectedIds = ref<string[]>([])
 const viewingId = ref('')
 const confirmingDelete = ref(false)
 const editing = ref<W217ExportRecord | null>(null)
+onDeactivated(() => { editing.value = null })
 const reason = ref('')
 const loading = ref(false)
 const listError = ref('')
 const busy = ref(false)
 const feedback = ref<{ text: string; error: boolean } | null>(null)
+const { href: downloadHref, prepareDownload } = useShippingHistoryDownload('w217', () => props.factoryId)
+const { preview, showPreview, closePreview } = useShippingWorkbookPreview<W217ExportRecord>(() => props.factoryId)
 let loadRequest = 0
 
 const filtered = computed(() => {
@@ -59,6 +69,7 @@ async function refresh() {
   const request = ++loadRequest
   loading.value = true
   listError.value = ''
+  downloadHref.value = ''
   try {
     const next = await listW217Exports(props.factoryId)
     if (request !== loadRequest) return
@@ -122,14 +133,16 @@ function viewRecord(record: W217ExportRecord) {
   if (record.trackViews) markViewed(viewKey(record))
 }
 
-async function runAction(failure: string, action: () => Promise<string>) {
+async function runAction(failure: string, action: () => Promise<string | void>) {
   if (busy.value) return
   busy.value = true
   feedback.value = null
+  downloadHref.value = ''
   try {
-    feedback.value = { text: await action(), error: false }
+    const message = await action()
+    feedback.value = message ? { text: message, error: false } : null
   } catch (error) {
-    feedback.value = { text: `${failure}：${getApiErrorMessage(error)}`, error: true }
+    feedback.value = { text: `${failure}：${await getApiErrorMessageAsync(error)}`, error: true }
   } finally {
     busy.value = false
   }
@@ -137,24 +150,25 @@ async function runAction(failure: string, action: () => Promise<string>) {
 
 function downloadRecord(record: W217ExportRecord) {
   return runAction('下载失败', async () => {
-    const blob = await downloadW217Export(props.factoryId, record.id)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = record.filename
-    link.click()
-    URL.revokeObjectURL(url)
-    return `已下载 ${record.filename}`
+    const { factoryId, isCurrent } = prepareDownload(record.id)
+    feedback.value = { text: `正在下载 ${record.filename}…`, error: false }
+    const { blob, filename } = await downloadW217Export(factoryId, record.id)
+    if (!isCurrent()) return
+    return downloadBlob(blob, filename || record.filename, 'w217', isCurrent)
   })
 }
 
+function showRenamedRecord(recordId: string, filename: string) {
+  records.value = records.value.map(record => record.id === recordId ? { ...record, filename } : record)
+  downloadHref.value = ''
+  feedback.value = { text: `已改名为 ${filename}`, error: false }
+}
+
 function openRecord(record: W217ExportRecord) {
-  const key = viewKey(record)
-  return runAction('打开失败', async () => {
-    const result = await openW217Export(props.factoryId, record.id)
-    if (record.trackViews) markViewed(key)
-    return `已请求打开 ${result.filename}`
-  })
+  if (busy.value) return
+  feedback.value = null
+  downloadHref.value = ''
+  return showPreview(record, record.filename, () => previewW217Export(props.factoryId, record.id), () => { if (record.trackViews) markViewed(viewKey(record)) })
 }
 
 function removeSelected() {
@@ -218,7 +232,10 @@ function saveException() {
     </div>
 
     <p v-if="listError" role="alert" class="mt-2 text-[11px] text-rose-700">{{ listError }}</p>
-    <p v-if="feedback && !editing" :role="feedback.error ? 'alert' : 'status'" class="mt-2 text-[11px]" :class="feedback.error ? 'text-rose-700' : 'text-emerald-700'">{{ feedback.text }}</p>
+    <div v-if="!editing && (feedback || downloadHref)" class="mt-2 flex flex-wrap items-center gap-x-2 text-[11px]">
+      <p v-if="feedback" :role="feedback.error ? 'alert' : 'status'" :class="feedback.error ? 'text-rose-700' : busy ? 'text-slate-600' : 'text-emerald-700'">{{ feedback.text }}</p>
+      <a v-if="downloadHref" :href="downloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
+    </div>
 
     <div v-show="expanded" id="w217-export-history" :aria-busy="loading">
       <div v-if="filtered.length" class="mt-2 overflow-x-auto" role="region" aria-label="W217 导出文件列表" tabindex="0">
@@ -238,10 +255,10 @@ function saveException() {
           <tbody class="divide-y divide-emerald-50">
             <tr v-for="record in filtered" :key="record.id" class="hover:bg-emerald-50/50">
               <td class="px-2 py-1.5"><input type="checkbox" :aria-label="`选择 ${record.filename} ${createdTimes.get(record.id)}`" :checked="selectedIds.includes(record.id)" :disabled="busy" @change="toggleRecord(record.id, $event)"></td>
-              <td class="whitespace-nowrap px-2 py-1.5">
-                <button type="button" class="inline-flex items-center gap-1.5 font-semibold text-emerald-800 hover:underline" @click="viewRecord(record)">
+              <td class="max-w-[300px] px-2 py-1.5">
+                <button type="button" :title="record.filename" class="inline-flex max-w-full items-center gap-1.5 font-semibold text-emerald-800 hover:underline" @click="viewRecord(record)">
                   <span v-if="record.trackViews && !viewedKeys.has(viewKey(record))" role="img" aria-label="新文件" title="新文件" class="size-2 shrink-0 rounded-full bg-rose-500"></span>
-                  {{ record.filename }}
+                  <span class="truncate">{{ record.filename }}</span>
                 </button>
               </td>
               <td :title="joined(record.filingCodes)" class="max-w-[200px] truncate px-2 py-1.5 text-slate-600">{{ joined(record.filingCodes) }}</td>
@@ -250,9 +267,12 @@ function saveException() {
               <td :title="joined(record.soNos)" class="max-w-[180px] truncate px-2 py-1.5">{{ joined(record.soNos) }}</td>
               <td :title="joined(record.contractNos)" class="max-w-[180px] truncate px-2 py-1.5">{{ joined(record.contractNos) }}</td>
               <td class="whitespace-nowrap px-2 py-1.5 text-right">
+                <button type="button" :disabled="busy || importDisabled" class="mr-2 text-emerald-700 disabled:opacity-40" @click="emit('import', record.id, record.filename)">导入</button>
                 <button type="button" :disabled="busy" class="mr-2 text-emerald-700 disabled:opacity-40" @click="downloadRecord(record)">下载</button>
                 <button type="button" class="mr-2 text-emerald-700" @click="viewRecord(record)">查看</button>
                 <button type="button" :disabled="busy" class="mr-2 text-emerald-700 disabled:opacity-40" @click="openRecord(record)">打开</button>
+                <ShippingExportRenameAction :filename="record.filename" :disabled="busy || loading"
+                  :rename="filename => renameW217Export(factoryId, record.id, filename)" @renamed="showRenamedRecord(record.id, $event)" />
                 <button type="button" :disabled="busy" :title="record.exceptionReason || '异常处理'" class="max-w-[100px] truncate rounded border border-rose-200 px-1.5 py-0.5 align-middle text-[10px] text-rose-600 disabled:opacity-40" @click="editException(record)">{{ record.exceptionReason || '异常' }}</button>
               </td>
             </tr>
@@ -277,6 +297,20 @@ function saveException() {
         <button type="button" class="mt-2 text-[11px] text-slate-600 hover:underline" @click="viewingId = ''">关闭查看</button>
       </div>
     </div>
+
+    <ShippingWorkbookPreviewModal
+      v-if="preview"
+      :filename="preview.filename"
+      :sheets="preview.sheets"
+      :loading="preview.loading"
+      :preview-error="preview.error"
+      can-download
+      :download-busy="busy"
+      :status-message="feedback?.text"
+      :browser-download-href="shippingHistoryDownloadUrl('w217', factoryId, preview.record.id)"
+      @close="closePreview"
+      @download="downloadRecord(preview.record)"
+    />
 
     <Dialog :open="!!editing" @update:open="!$event && !busy && (editing = null)">
       <DialogContent class="sm:max-w-md">

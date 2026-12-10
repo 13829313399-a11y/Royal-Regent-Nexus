@@ -395,12 +395,16 @@ def target_origin(db, factory, identifier):
                  for line in target["lines"] if line["target_line_id"] == identifier), None)
 
 
-def schedule_matches(db, factory, row, records=None):
+def target_po_matches(row, target):
     po = row.get("source_reference") if row.get("template") == "unified-item" and row.get("source_reference") else row.get("customer_po")
+    return not po or norm(po) == norm(target["customer_po"])
+
+
+def schedule_matches(db, factory, row, records=None):
     return [(plan, target) for plan in (live_plans(db, factory) if records is None else records) for target in plan["targets"]
             if row.get("schedule_customer_code") == plan["customer_code"] and norm(row.get("contract_no")) == norm(target["contract_no"])
             and norm(row.get("item_no")) == norm(plan["item_no"])
-            and (not po or norm(po) == norm(target["customer_po"]))]
+            and target_po_matches(row, target)]
 
 
 def annotate_schedule(db, factory, row, records=None):

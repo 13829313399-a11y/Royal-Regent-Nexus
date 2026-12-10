@@ -68,6 +68,7 @@ class ParsedInternalQuoteImport:
     embedded_images: list[EmbeddedWorkbookImage] = field(default_factory=list)
     painting_options: list[dict[str, Any]] = field(default_factory=list)
     painting_style_row: int | None = None
+    sewing_plans: list[dict[str, Any]] = field(default_factory=list)
     painting_styles: list[ParsedInternalQuoteImport] = field(default_factory=list)
 
 
@@ -136,7 +137,7 @@ def _validate_ooxml(content: bytes) -> None:
         raise ValueError("文件不是有效的 xlsx/xlsm 工作簿") from error
 
 
-def _xls_workbook_rows(content: bytes) -> list[tuple[str, list[list[object]]]]:
+def _xls_workbook_rows(content: bytes, *, row_limit: int, visible_only: bool) -> list[tuple[str, list[list[object]]]]:
     import xlrd
 
     try:
@@ -144,8 +145,10 @@ def _xls_workbook_rows(content: bytes) -> list[tuple[str, list[list[object]]]]:
         try:
             sheets = []
             for sheet in workbook.sheets():
+                if visible_only and sheet.visibility != 0:
+                    continue
                 rows = []
-                for row_index in range(min(sheet.nrows, MAX_WORKBOOK_ROWS)):
+                for row_index in range(min(sheet.nrows, row_limit)):
                     rows.append([
                         xlrd.error_text_from_code.get(cell.value, "#VALUE!")
                         if cell.ctype == xlrd.XL_CELL_ERROR else cell.value
@@ -162,9 +165,10 @@ def _xls_workbook_rows(content: bytes) -> list[tuple[str, list[list[object]]]]:
     return sheets
 
 
-def workbook_rows(content: bytes, *, allow_xls: bool = False, row_limit: int = MAX_WORKBOOK_ROWS) -> list[tuple[str, list[list[object]]]]:
+def workbook_rows(content: bytes, *, allow_xls: bool = False, row_limit: int = MAX_WORKBOOK_ROWS,
+                  visible_only: bool = False) -> list[tuple[str, list[list[object]]]]:
     if allow_xls and content.startswith(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"):
-        return _xls_workbook_rows(content)
+        return _xls_workbook_rows(content, row_limit=row_limit, visible_only=visible_only)
     _validate_ooxml(content)
     try:
         workbook = load_workbook(BytesIO(content), data_only=True, read_only=True)
@@ -173,6 +177,8 @@ def workbook_rows(content: bytes, *, allow_xls: bool = False, row_limit: int = M
     sheets: list[tuple[str, list[list[object]]]] = []
     try:
         for sheet in workbook.worksheets:
+            if visible_only and sheet.sheet_state != "visible":
+                continue
             rows = [
                     list(row[:MAX_WORKBOOK_COLUMNS])
                     for row in sheet.iter_rows(
@@ -439,7 +445,12 @@ def _parse_mold(
         and "GATE" in layout_token(18)
         and "PICTURES" in layout_token(20)
     )
-    is_zhanxing_mold_base_layout = (
+    chinese_tooling_header = (
+        tuple(layout_token(i) for i in (0, 1, 2, 3, 4, 6)) ==
+        ("模号", "项目内容", "原料", "件", "套", "工模尺寸")
+        and "模价" in layout_token(7)
+    )
+    is_zhanxing_mold_base_layout = chinese_tooling_header or (
         len(header) >= 12
         and "ITEMDESCRIPTION" in layout_token(1)
         and "MATERIAL" in layout_token(2)
@@ -448,14 +459,14 @@ def _parse_mold(
     )
     is_zhanxing_split_capacity_machine_layout = (
         is_zhanxing_mold_base_layout
-        and len(header) >= 13
+        and len(header) >= 12
         and "产能" in layout_token(9)
         and "机型" in layout_token(10)
         and "重量" in layout_token(11)
-        and "REMARK" in layout_token(12)
     )
     is_zhanxing_combined_capacity_machine_layout = (
         is_zhanxing_mold_base_layout
+        and not is_zhanxing_split_capacity_machine_layout
         and (
             "日产能" in layout_token(9)
             or "机台大小" in layout_token(9)
@@ -544,11 +555,12 @@ def _parse_mold(
         joined = "".join(text(cell) for cell in row)
         if re.search(r"^[一二三四五六七八九十]、.+部分", joined):
             break
-        if (
-            is_zhanxing_mold_layout
-            and re.search(r"工模.*注塑模", normalized(value_at(row, 0)))
-        ):
-            break
+        raw_mold_no = text(value_at(row, columns["mold_no"]))
+        if re.fullmatch(r"工模(?:\(注塑模\)|注塑模)(?:[-－—–:：]?\d*套)?", normalized(raw_mold_no)):
+            if is_zhanxing_mold_layout:
+                break
+            last_mold_no = ""
+            continue
         if re.search(r"^(合计|小计|总计|说明|备注|客户确认|签名)", joined):
             continue
         # Merged footer clauses occupy the description column just like a
@@ -561,6 +573,10 @@ def _parse_mold(
             "machine", "target", "mold_base_type", "mold_base_material",
             "structure", "process", "cycle", "mold_size", "mold_specification",
         ))
+        if not has_detail_input:
+            note_header = normalized(raw_mold_no or value_at(row, columns["name"]))
+            if re.match(r"^NOTES?(?:[:：]|$)", note_header):
+                break
         if not has_detail_input and re.match(
             r"^(?:此报价(?:含|不含|未含)税|此報價(?:含|不含|未含)稅|"
             r"PAYMENT(?=[(:：]|$)|VALIDITY(?=[(:：]|$)|付款(?:方式|条款|條款)?(?=[(:：]|$)|"
@@ -570,7 +586,6 @@ def _parse_mold(
             last_mold_no = ""
             warnings.append(f"第 {source_row} 行为报价条款或签名栏，未作为模具导入")
             continue
-        raw_mold_no = text(value_at(row, columns["mold_no"]))
         name = text(value_at(row, columns["name"]))
         chinese_name = text(value_at(row, columns["chinese_name"]))
         price = number(value_at(row, columns["price"]))
@@ -1940,11 +1955,27 @@ def parse_internal_quote_workbook(
     factory_id: str = "",
     painting_style_row: int | None = None,
     include_painting_styles: bool = False,
+    caixing_sewing: bool = False,
 ) -> ParsedInternalQuoteImport:
     if import_type not in IMPORT_TYPE_DEPARTMENTS:
         raise ValueError("不支持的内部报价导入类型")
-    sheets = workbook_rows(content, allow_xls=import_type in {"hair", "sewing"},
-                           row_limit=MAX_WORKBOOK_ROWS + (1 if import_type == "painting" else 0))
+    dedicated = import_type == "sewing" and factory_id == "huaxing" and caixing_sewing
+    sheets = workbook_rows(content, allow_xls=import_type in {"hair", "sewing"}, visible_only=dedicated,
+                           row_limit=MAX_WORKBOOK_ROWS + (1 if import_type == "painting" or dedicated else 0))
+    if dedicated:
+        from app.services.internal_quote_caixing_sewing import parse_plans
+        plans = parse_plans(sheets, max_rows=MAX_WORKBOOK_ROWS)
+        if plans:
+            first = plans[0]
+            warnings = []
+            for plan in plans:
+                prefix = re.match(r"^\d{4,}", plan["sheet_name"])
+                if prefix and plan["sku"] and prefix[0] != plan["sku"]:
+                    warnings.append(f'工作表「{plan["sheet_name"]}」名称与表内货号 {plan["sku"]} 不同，请核对款号。')
+            return ParsedInternalQuoteImport(
+                "sewing", first["sheet_name"] if len(plans) == 1 else "请选择车缝方案",
+                first["header_row"], first["row_count"] if len(plans) == 1 else 0,
+                first["payload_fragment"] if len(plans) == 1 else {}, warnings=warnings, sewing_plans=plans)
     if import_type == "painting":
         catalog = _painting_catalog(content, sheets, painting_style_row, include_painting_styles)
         if catalog is not None:

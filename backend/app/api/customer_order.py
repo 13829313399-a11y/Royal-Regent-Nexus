@@ -89,6 +89,10 @@ MIN_CONFIRMATION_REASON_LENGTH = 4
 MAX_MANUAL_OVERRIDES = MAX_BATCH_PO_FILES * 200
 MAX_MANUAL_OVERRIDE_VALUE_LENGTH = 500
 PREVIEW_FINGERPRINT_VERSION = "customer-order-preview-fingerprint-v2-reminders"
+_CORRECTED_ORDER_PREVIEW_SCOPES = {
+    ("huadeng", "casdon"), ("huaxing", "barter"), ("huaxing", "maxx"),
+    ("huakang-c", "index"), ("huakang-c", "jazwares"), ("huakang-c", "strottman"),
+}
 TEST_DUPLICATE_ISSUE_CODES = frozenset({
     "duplicate_reference",
     "existing_order_line",
@@ -228,14 +232,21 @@ async def run_schedule_job(operation, *, db, runner=None, **kwargs):
     from app.models.buzzbee_schedule import BuzzBeeScheduleBook
     from app.services import buzzbee_schedule as schedule, buzzbee_schedule_excel as excel
 
-    book_id = schedule.book_scope(kwargs["factory_id"], kwargs["customer_code"])
-    saved = db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id))
-    if saved:
-        digest = sha256(kwargs["schedule_content"]).hexdigest()
-        expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
-        if saved == expected:
-            kwargs["registered_layout"] = True
-    return await (runner or run_order_job)(operation, db=db, **kwargs)
+    if "schedule_content" in kwargs:
+        book_id = schedule.book_scope(kwargs["factory_id"], kwargs["customer_code"])
+        saved = db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id))
+        if saved:
+            digest = sha256(kwargs["schedule_content"]).hexdigest()
+            expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
+            if saved == expected:
+                kwargs["registered_layout"] = True
+    from app.services.customer_order_prices import snapshot
+    kwargs['po_price_reference'] = snapshot(db, kwargs['factory_id'], kwargs['customer_code'])
+    result = await (runner or run_order_job)(operation, db=db, **kwargs)
+    current_prices = snapshot(db, kwargs['factory_id'], kwargs['customer_code'])
+    if any(current_prices[k] != kwargs['po_price_reference'][k] for k in ('revision', 'sha256')):
+        raise HTTPException(409, '处理期间客户 PO 单价参照已更新，请重新预览后再保存或生成')
+    return result
 
 
 def _with_registered_layout(native, customer_code, registered_layout, *, exporting=False):
@@ -432,11 +443,16 @@ def _apply_customer_order_confirmation_policy(
 
 
 def _preview_fingerprint(preview: dict, received_date: str) -> str:
+    scope = (preview.get("factory_id"), preview.get("customer_code"))
+    version = PREVIEW_FINGERPRINT_VERSION
+    if scope in _CORRECTED_ORDER_PREVIEW_SCOPES:
+        version += "-customer-order-corrections-v1"
     identity = {
-        "fingerprint_version": PREVIEW_FINGERPRINT_VERSION,
+        "fingerprint_version": version,
         "preview_schema_version": preview.get("preview_schema_version", ""),
         "customer_code": preview.get("customer_code", ""),
         "factory_id": preview.get("factory_id", ""),
+        "po_price_reference": preview.get("po_price_reference") if (preview.get("po_price_reference") or {}).get('revision') else {},
         "received_date": received_date.strip(),
         "po_file_names": preview.get("po_file_names", []),
         "source_po_sha256s": preview.get("source_po_sha256s", []),
@@ -557,6 +573,13 @@ def _record_export_audit(
     output: bytes,
     file_name: str,
 ) -> CustomerOrderExportAudit:
+    preview_version = str(preview.get("preview_schema_version") or "")
+    version_limit = CustomerOrderExportAudit.__table__.c.preview_schema_version.type.length
+    if len(preview_version) > version_limit:
+        # Composite parser versions can exceed the legacy VARCHAR width that
+        # SQLite does not enforce. Keep an identifier for the full version
+        # without changing the already-confirmed preview fingerprint.
+        preview_version = "sha256:" + sha256(preview_version.encode("utf-8")).hexdigest()
     audit = CustomerOrderExportAudit(
         id=f"customer-order-export-{uuid4().hex}",
         actor_user_id=current_user.id,
@@ -565,7 +588,7 @@ def _record_export_audit(
         factory_id=str(preview.get("factory_id") or ""),
         customer_code=str(preview.get("customer_code") or ""),
         received_date=received_date.strip(),
-        preview_schema_version=str(preview.get("preview_schema_version") or ""),
+        preview_schema_version=preview_version,
         preview_fingerprint=preview_fingerprint,
         po_file_names_json=json.dumps(preview.get("po_file_names", []), ensure_ascii=False),
         source_po_sha256s_json=json.dumps(preview.get("source_po_sha256s", [])),
@@ -573,7 +596,8 @@ def _record_export_audit(
         source_schedule_sha256=str(preview.get("source_schedule_sha256") or ""),
         output_file_name=file_name,
         output_sha256=sha256(output).hexdigest(),
-        output_template=str(preview.get("target_template") or ""),
+        output_template=("READABLE_SCHEDULE_REVIEW_COPY" if preview.get("_generation_fallback")
+                         else str(preview.get("target_template") or "")),
         confirmed_issue_keys_json=json.dumps(sorted(actual_issue_keys), ensure_ascii=False),
         confirmed_issue_count=len(actual_issue_keys),
         manual_overrides_json=json.dumps(manual_overrides, ensure_ascii=False),

@@ -177,8 +177,12 @@ def _project(batch, raw):
     if raw is _INVALID_SUMMARY:
         return _INVALID_MESSAGE
     value = dict(raw) if isinstance(raw, dict) else raw
-    if isinstance(value, dict) and isinstance(value.get("rows"), list):
-        value["rows"] = [dict(row) if isinstance(row, dict) else row for row in value["rows"]]
+    if isinstance(value, dict):
+        for key in ("schedule_customer", "schedule_coverage", "business_source"):
+            if key in value and not isinstance(value[key], dict):
+                value.pop(key)
+        if isinstance(value.get("rows"), list):
+            value["rows"] = [dict(row) if isinstance(row, dict) else row for row in value["rows"]]
     _project_weekly_import_summary(batch.id, value)
     return value
 
@@ -206,7 +210,9 @@ class _Evidence:
 
     def __init__(self, batch, text):
         original = _decode(text)
-        self.invalid = original is _INVALID_SUMMARY
+        self.invalid = original is _INVALID_SUMMARY or batch.import_type == "WEEKLY_SCHEDULE" and (
+            not isinstance(original, dict) or "rows" in original and not isinstance(original["rows"], list)
+        )
         self.header_changes = None
         self.row_changes = ()
         raw_text = text or ""
@@ -248,8 +254,9 @@ class _Evidence:
 
 
 class ScheduleRead:
-    def __init__(self, db, factory, order_scopes=None):
+    def __init__(self, db, factory, order_scopes=None, excluded=frozenset()):
         self.order_scopes = order_scopes
+        self.excluded = excluded
         self.db = db
         self.factory = factory
         bind = db.get_bind()
@@ -265,7 +272,7 @@ class ScheduleRead:
         self.source_indexes = {}
         self.coordinates = {}
         for key in ("ordered_entries", "decisions", "matching_rows", "reviews",
-                    "quantity_matches", "po_matches", "order_plans", "plans", "links", "order_state", "effective_summary"):
+                    "quantity_matches", "po_matches", "order_plans", "plans", "links", "order_state", "effective_summary", "references"):
             self.__dict__.pop(key, None)
 
     def _select(self, query):
@@ -335,7 +342,14 @@ class ScheduleRead:
     def ordered_entries(self):
         from app.services.carton_schedule_coverage import ordered_batch_query
 
-        return [(row[0], row[1]) for row in self._select(ordered_batch_query(self.factory))]
+        return [(row[0], row[1]) for row in self._select(ordered_batch_query(self.factory))
+                if row[0].id not in self.excluded]
+
+    @cached_property
+    def references(self):
+        from app.services.carton_schedule_references import load
+
+        return load(self)
 
     def prefetch_batches(self, identifiers):
         missing = set(identifiers) - self.by_id.keys()
@@ -370,7 +384,7 @@ class ScheduleRead:
         return result if isinstance(result, dict) else {}
 
     def _load_rejected_headers(self, batches):
-        keys = ("schedule_customer", "schedule_coverage")
+        keys = ("schedule_customer", "schedule_coverage", "business_source")
         if self.namespace is None:
             values = {identifier: _decode(batch.parse_summary_json) for identifier, batch in batches.items()}
         else:
@@ -386,9 +400,9 @@ class ScheduleRead:
             ))
             values = {
                 identifier: _decode(fallback) if fallback is not None else {
-                    key: value for key, value in zip(keys, (customer, coverage)) if value is not None
+                    key: value for key, value in zip(keys, (customer, coverage, source)) if value is not None
                 }
-                for identifier, customer, coverage, fallback in rows
+                for identifier, customer, coverage, source, fallback in rows
             }
         for identifier in batches:
             data = values.get(identifier)
@@ -440,8 +454,9 @@ class ScheduleRead:
     @cached_property
     def reviews(self):
         from app.services.carton_schedule_coverage import source_reviews
+        from app.services.carton_schedule_display_evidence import summary_list, summary_object
 
-        if not any(self.coverage_summary(batch, include_rows=False).get("schedule_coverage", {}).get("missing_rows")
+        if not any(summary_list(summary_object(self.coverage_summary(batch, include_rows=False), "schedule_coverage"), "missing_rows")
                    for batch, _ in self.ordered_entries):
             return {}
         return source_reviews(self.db, self.factory)
@@ -487,12 +502,13 @@ def current_read(db, factory):
 
 
 @contextmanager
-def schedule_read(db, factory, *, order_scopes=None):
+def schedule_read(db, factory, *, order_scopes=None, excluded=frozenset()):
     previous = db.info.get(ScheduleRead)
-    if previous is not None and previous.factory == factory and order_scopes == previous.order_scopes:
+    if (previous is not None and previous.factory == factory
+            and order_scopes == previous.order_scopes and excluded == previous.excluded):
         yield previous
         return
-    scope = ScheduleRead(db, factory, order_scopes)
+    scope = ScheduleRead(db, factory, order_scopes, excluded)
     db.info[ScheduleRead] = scope
 
     def invalidate(*_):

@@ -1,5 +1,17 @@
-import { searchScheduleProducts, type ShippingScheduleRow } from '@/api/shippingMail'
+import { searchScheduleProducts, type ShippingMailLine, type ShippingScheduleRow } from '@/api/shippingMail'
 import { listShippingTasks, type ShippingScheduleTask } from '@/api/shippingTasks'
+
+export function commonPackingListHeader(lines: ShippingMailLine[]) {
+  const shared = (pick: (line: ShippingMailLine) => string | undefined) => {
+    const first = lines[0] && (pick(lines[0]) ?? '').trim()
+    return first && lines.every(line => (pick(line) ?? '').trim() === first) ? first : ''
+  }
+  return {
+    bookingNo: shared(line => line.booking_no),
+    contractNo: shared(line => line.contract_no || line.customer_po),
+    tradingHouse: shared(line => line.client),
+  }
+}
 
 export async function listLoadingSchedules(factoryId: string) {
   const tasks = await listShippingTasks(factoryId)

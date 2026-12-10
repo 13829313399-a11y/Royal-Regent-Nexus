@@ -33,6 +33,7 @@ const customerOrderLedgerApiMock = vi.hoisted(() => ({
   confirmShipment: vi.fn(),
   reverseShipment: vi.fn(),
   importConfirmed: vi.fn(),
+  previewOrderOnly: vi.fn(),
 }))
 
 const workbookApi = vi.hoisted(() => ({ revisionSettings: vi.fn(), importFile: vi.fn(), exportBlob: vi.fn() }))
@@ -93,7 +94,7 @@ describe('customer order center static frontend', () => {
       warehouseSync: { status: 'ERROR', message: '纸箱客户尚未维护', retry_token: 'export-version' } }
   }
 
-  async function mountDickieExportPreview(options: { withWarning?: boolean; pendingInformation?: boolean; quantityConflict?: boolean; otherBlocker?: boolean; integratedLedger?: boolean; generationPending?: boolean; empty?: boolean } = {}) {
+  async function mountDickieExportPreview(options: { withWarning?: boolean; pendingInformation?: boolean; quantityConflict?: boolean; otherBlocker?: boolean; integratedLedger?: boolean; generationPending?: boolean; empty?: boolean; orderOnly?: boolean } = {}) {
     const rows = options.empty ? [] : [{
       id: 'synthetic-warning', status: options.quantityConflict ? 'blocked' : options.withWarning ? 'warning' : 'valid', status_label: '需复核', received_date: '2026-11-05',
       po_no: 'SYNTHETIC-PO', contract_no: 'SYNTHETIC-CONTRACT', customer_country: 'Dickie / 测试',
@@ -108,11 +109,12 @@ describe('customer order center static frontend', () => {
       ] : options.withWarning ? [{ severity: 'warning', code: 'missing_date_code', field: 'date_code', message: '日期码可选补录', pending_information: options.pendingInformation,
         can_skip: true, skip_key: 'synthetic-date-code', skip_label: '', can_edit: true, edit_field: 'date_code', edit_label: '日期码' }] : [],
     }]
-    customerOrderApiMock.previewDickieBatch.mockResolvedValueOnce({
+    const previewApi = options.orderOnly ? customerOrderLedgerApiMock.previewOrderOnly : customerOrderApiMock.previewDickieBatch
+    previewApi.mockResolvedValueOnce({
       customer_code: 'dickie', factory_id: 'huaxing', preview_fingerprint: 'dickie-export-feedback',
       po_file_count: 1, po_file_names: ['release.pdf'], po_file_name: 'release.pdf',
-      schedule_file_name: 'schedule.xlsx', output_file_name: 'new-schedule.xlsx',
-      input_template: 'DICKIE_SIMBA_RELEASE_ORDER_PDF_V1', target_template: 'HEYUAN_BUSINESS_UNIFIED_HUAXING_V2',
+      schedule_file_name: options.orderOnly ? '' : 'schedule.xlsx', output_file_name: options.orderOnly ? '' : 'new-schedule.xlsx',
+      input_template: 'DICKIE_SIMBA_RELEASE_ORDER_PDF_V1', target_template: options.orderOnly ? 'LEDGER_ONLY' : 'HEYUAN_BUSINESS_UNIFIED_HUAXING_V2',
       summary: { total: rows.length, valid: 0, warning: rows.length, blocked: 0 }, rows,
       generation_notice: options.generationPending ? { mode: 'pending', unrecognized_file_count: 1, message: 'release.pdf 的商品表格待核对。' } : undefined,
       warnings: options.generationPending ? ['release.pdf：未识别部分保留在输出文件的待核对页。'] : [],
@@ -123,7 +125,8 @@ describe('customer order center static frontend', () => {
     await wrapper.get('[data-testid="customer-choice-dickie"]').trigger('click')
     expect(wrapper.text()).toContain('上传用于预览，正式导出或确认入台账后才会发布给纸箱仓。')
     const inputs = wrapper.findAll('input[type="file"]')
-    for (const [index, file] of [new File(['po'], 'release.pdf'), new File(['schedule'], 'schedule.xlsx')].entries()) {
+    const files = options.orderOnly ? [new File(['po'], 'release.pdf')] : [new File(['po'], 'release.pdf'), new File(['schedule'], 'schedule.xlsx')]
+    for (const [index, file] of files.entries()) {
       Object.defineProperty(inputs[index]!.element, 'files', { configurable: true, value: [file] })
       await inputs[index]!.trigger('change')
     }
@@ -133,13 +136,111 @@ describe('customer order center static frontend', () => {
     return wrapper
   }
 
+  it.each([false, true])('previews and saves online PO-only orders without offering schedule generation, integrated=%s', async integratedLedger => {
+    const wrapper = await mountDickieExportPreview({ orderOnly: true, integratedLedger, withWarning: true })
+    onTestFinished(() => wrapper.unmount())
+    expect(customerOrderLedgerApiMock.previewOrderOnly).toHaveBeenCalledWith('dickie', [expect.any(File)], expect.any(String), 'huaxing')
+    expect(customerOrderApiMock.previewDickieBatch).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="order-only-preview"]').text()).toContain('本批未上传排期文件')
+    expect(wrapper.find('[data-testid="warehouse-schedule-sync"]').exists()).toBe(false)
+    expect(wrapper.findAll('button').some(button => /生成.*排期|保存并下载|再次下载/.test(button.text()))).toBe(false)
+    customerOrderLedgerApiMock.importConfirmed.mockResolvedValueOnce({ items: [], created_count: 1, existing_count: 0, reconciled_count: 0, warehouse_sync: null })
+    await wrapper.findAll('button').find(button => integratedLedger ? button.text() === '确认并保存订单' : button.text() === '保存到订单台账')!.trigger('click')
+    await flushPromises()
+    const [customer, payload] = customerOrderLedgerApiMock.importConfirmed.mock.calls[0]!
+    expect(customer).toBe('dickie')
+    expect(payload.get('factory_id')).toBe('huaxing')
+    expect(payload.get('preview_fingerprint')).toBe('dickie-export-feedback')
+    expect(payload.get('confirmed')).toBe('true')
+    expect(payload.getAll('po_files')).toHaveLength(1)
+    expect(payload.has('schedule_file')).toBe(false)
+    expect(payload.has('schedule_files')).toBe(false)
+    expect(customerOrderApiMock.exportDickieBatch).not.toHaveBeenCalled()
+    expect(customerOrderApiMock.synchronizeWarehouseSchedule).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(integratedLedger ? '未上传排期，仅保存订单' : '订单已保存到台账，尚未生成排期')
+    expect(wrapper.find('[data-testid="generated-schedule-output"]').exists()).toBe(false)
+  })
+
+  it.each([false, true])('shows post-save schedule warnings as notes instead of a failed order save, orderOnly=%s', async orderOnly => {
+    const wrapper = await mountDickieExportPreview({ orderOnly, integratedLedger: true })
+    onTestFinished(() => wrapper.unmount())
+    const message = '订单已保存。此客户的在线排期尚未初始化，仍可单独生成 Excel 排期。'
+    customerOrderLedgerApiMock.importConfirmed.mockResolvedValueOnce({ items: [], created_count: 1, existing_count: 0, reconciled_count: 0, warnings: [message], warehouse_sync: null })
+    await wrapper.findAll('button').find(button => button.text() === '确认并保存订单')!.trigger('click')
+    await flushPromises()
+    const notes = wrapper.get('[data-testid="preview-save-notes"]')
+    expect(notes.attributes('role')).toBe('status')
+    expect(notes.text()).toContain(message)
+    expect(wrapper.find('[data-testid="preview-save-alert"]').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="本批订单操作"]').text()).toContain('已保存')
+    expect(wrapper.get('[aria-label="本批订单操作"]').text()).not.toContain('保存未完成')
+    expect(customerOrderApiMock.exportDickieBatch).not.toHaveBeenCalled()
+  })
+
+  it('keeps an empty PO-only preview advisory without inventing orders or offering a nonexistent output', async () => {
+    const wrapper = await mountDickieExportPreview({ orderOnly: true, integratedLedger: true, generationPending: true, empty: true })
+    onTestFinished(() => wrapper.unmount())
+    expect(wrapper.get('[data-testid="generation-pending"]').text()).toContain('订单识别待核对')
+    expect(wrapper.get('[data-testid="file-recognition-warnings"]').text()).toContain('release.pdf')
+    const receipt = wrapper.get('[aria-label="本批订单操作"]')
+    expect(receipt.text()).toContain('无已识别明细')
+    expect(wrapper.text()).toContain('尚无可保存明细，请核对识别提醒或更换 PO 文件。')
+    expect(receipt.findAll('button')).toHaveLength(0)
+    expect(customerOrderLedgerApiMock.importConfirmed).not.toHaveBeenCalled()
+  })
+
+  it('invalidates the PO-only preview when a schedule is added and reparses through the customer schedule API', async () => {
+    const wrapper = await mountDickieExportPreview({ orderOnly: true, integratedLedger: true })
+    onTestFinished(() => wrapper.unmount())
+    await wrapper.setProps({ activeSection: 'import' })
+    const input = wrapper.findAll('input[type="file"]')[1]!
+    const schedule = new File(['schedule'], 'schedule.xlsx')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [schedule] })
+    await input.trigger('change')
+    await flushPromises()
+    await wrapper.setProps({ activeSection: 'preview' })
+    expect(wrapper.find('[data-testid="order-only-preview"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('尚未建立真实预览批次')
+    await wrapper.setProps({ activeSection: 'import' })
+    customerOrderApiMock.previewDickieBatch.mockRejectedValueOnce(new Error('synthetic schedule parse failure'))
+    await wrapper.findAll('button').find(button => button.text().includes('解析并进入预览'))!.trigger('click')
+    await flushPromises()
+    expect(customerOrderApiMock.previewDickieBatch).toHaveBeenCalledWith([expect.any(File)], schedule, expect.any(String), 'huaxing')
+    expect(customerOrderLedgerApiMock.previewOrderOnly).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([{ factoryId: 'huaxing', customer: 'dickie', localOnly: true }, { factoryId: 'huakang-a', customer: 'zuru', localOnly: true }])('still requires a schedule for $customer localOnly=$localOnly', async props => {
+    const wrapper = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryName: '测试厂', ...props } })
+    onTestFinished(() => wrapper.unmount())
+    await wrapper.get(`[data-testid="customer-choice-${props.customer}"]`).trigger('click')
+    const input = wrapper.findAll('input[type="file"]')[0]!
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['po'], 'release.pdf')] })
+    await input.trigger('change')
+    expect(wrapper.find('[data-testid="optional-schedule-notice"]').exists()).toBe(false)
+    const parse = wrapper.findAll('button').find(button => button.text().includes('解析并进入预览'))!
+    expect(parse.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="parse-unavailable-reason"]').text()).toBe('请添加客户现有排期文件')
+    expect(customerOrderLedgerApiMock.previewOrderOnly).not.toHaveBeenCalled()
+  })
+
+  it('does not label an ordinary output as a review copy merely because its filename contains 待核对', async () => {
+    const wrapper = await mountDickieExportPreview({ generationPending: true })
+    onTestFinished(() => wrapper.unmount())
+    customerOrderApiMock.exportDickieBatch.mockResolvedValueOnce({ blob: new Blob(['ordinary']), fileName: '待核对.xlsx', passwordRequired: false })
+    await wrapper.get('[data-testid="preview-next-step"] .button--primary').trigger('click')
+    await flushPromises()
+    const output = wrapper.get('[data-testid="generated-schedule-output"]')
+    expect(output.text()).not.toContain('排期主表尚未新增这些订单')
+    expect(output.text()).toContain('部分来源仍待核对')
+  })
+
   it.each([false, true])('shows file-level recognition findings and permits pending output with recognized rows=%s', async withRows => {
     const wrapper = await mountDickieExportPreview({ withWarning: withRows, generationPending: true, empty: !withRows })
     onTestFinished(() => wrapper.unmount())
     expect(wrapper.get('[data-testid="generation-pending"]').text()).toContain('没有识别到明细时也可生成')
     expect(wrapper.get('[data-testid="file-recognition-warnings"]').text()).toContain('release.pdf')
     expect(wrapper.get('[data-testid="preview-next-step"]').text()).toContain('文件已读取，部分内容待核对')
-    customerOrderApiMock.exportDickieBatch.mockResolvedValueOnce({ blob: new Blob(['pending']), fileName: '待核对.xlsx', passwordRequired: false })
+    customerOrderApiMock.exportDickieBatch.mockResolvedValueOnce({ blob: new Blob(['pending']), fileName: 'Dickie_识别结果待核对.xlsx', passwordRequired: false })
     const generate = wrapper.get('[data-testid="preview-next-step"] .button--primary')
     expect(generate.attributes('disabled')).toBeUndefined()
     await generate.trigger('click')
@@ -158,12 +259,12 @@ describe('customer order center static frontend', () => {
     expect(actions.text()).not.toContain('保存并下载排期')
     expect(actions.text()).not.toContain('确认并保存订单')
     expect(actions.text()).toContain('无已识别明细')
-    customerOrderApiMock.exportDickieBatch.mockResolvedValueOnce({ blob: new Blob(['pending']), fileName: '待核对.xlsx', passwordRequired: false })
+    customerOrderApiMock.exportDickieBatch.mockResolvedValueOnce({ blob: new Blob(['pending']), fileName: 'Dickie_识别结果待核对.xlsx', passwordRequired: false })
     await actions.get('.button--primary').trigger('click')
     await flushPromises()
     expect(customerOrderApiMock.exportDickieBatch).toHaveBeenCalledTimes(1)
     expect(customerOrderLedgerApiMock.importConfirmed).not.toHaveBeenCalled()
-    expect(actions.text()).toContain('已生成')
+    expect(actions.text()).toContain('已下载待核对文件')
   })
 
   it('downloads the saved online BuzzBee workbook on retry without confirming the PO again', async () => {
@@ -1285,8 +1386,7 @@ describe('customer order center static frontend', () => {
     }
 
     const generateButton = wrapper.findAll('button').find((button) => button.text().includes('生成客户排期'))
-    expect(generateButton).toBeDefined()
-    expect((generateButton!.element as HTMLButtonElement).disabled).toBe(true)
+    expect(generateButton).toBeUndefined()
     expect(wrapper.text()).toContain('尚未建立真实预览批次')
     expect(wrapper.text()).toContain('显示 0 / 0 条')
 
@@ -1734,7 +1834,8 @@ describe('customer order center static frontend', () => {
     expect(zone.get('strong').text()).toBe('已选择 2 份 PO')
     await zone.trigger('drop', { dataTransfer: { files: [new File(['meta'], '._first.pdf')] } })
     expect(zone.get('strong').text()).toBe('已选择 2 份 PO')
-    expect(wrapper.get('[data-testid="parse-unavailable-reason"]').text()).toContain('排期')
+    expect(wrapper.find('[data-testid="parse-unavailable-reason"]').exists()).toBe(false)
+    expect(wrapper.findAll('button').find(button => button.text().includes('解析并进入预览'))!.attributes('disabled')).toBeUndefined()
     await wrapper.get('button[aria-label="移除 PO first.pdf"]').trigger('click')
     expect(zone.get('strong').text()).toBe('second.xlsx')
     await zone.trigger('drop', { dataTransfer: { files: Array.from({ length: 30 }, (_, i) => new File([String(i)], `batch-${i}.pdf`)) } })

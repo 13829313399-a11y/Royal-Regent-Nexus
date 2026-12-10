@@ -174,12 +174,12 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def amend",
-        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
+        "sha256": "9d73a6a3541bbfbc953943aba35fd1fe51f18e518ee5584d6bdc9ddd90fc62df"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def _apply_jakks_cancellation",
-        "sha256": "752bc4d18ae6356d8220355243955cf3e985089a4cd3e777a7c7ebccf8002596"
+        "sha256": "9d73a6a3541bbfbc953943aba35fd1fe51f18e518ee5584d6bdc9ddd90fc62df"
       }
     ],
     "knowledge_version": "2026.12.02-order-source-review",
@@ -230,7 +230,7 @@
       {
         "path": "src/views/CartonProcurementView.vue",
         "symbol": "inventoryMoneySummary",
-        "sha256": "fd0d253c482532e0329d58037ca2c6d357996a630cace23d553d17b2c0bdf9e2"
+        "sha256": "ffa21dea5292c5db2a8d5188392b4dec512a431ae2a615d222eb85497b5f3b44"
       },
       {
         "path": "backend/app/services/carton_inventory_report.py",

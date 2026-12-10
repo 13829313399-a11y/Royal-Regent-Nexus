@@ -73,13 +73,15 @@ def ensure_manual_columns(workbook, *, factory_id, customer_code, label, aliases
         report["columns"][name] = [get_column_letter(right + 1)]
 
     for sheet, column in plans:
-        header = header_row(sheet)
+        header_number = header_row(sheet)
         common_end = 19 if sheet.title in ('接单表', '正单评审表') else 28
-        source = max((c for c in sheet._cells.values() if c.row == header and c.column < column
+        source = max((c for c in sheet._cells.values() if c.row == header_number and c.column < column
                       and c.value not in (None, "")), key=lambda c: c.column,
-                     default=sheet.cell(header_row(sheet), common_end))
-        header = sheet.cell(header_row(sheet), column, label)
-        header._style = copy(source._style)
+                     default=None)
+        source = source or sheet._cells.get((header_number, common_end))
+        header = sheet.cell(header_number, column, label)
+        if source is not None:
+            header._style = copy(source._style)
         alignment = copy(header.alignment)
         alignment.wrap_text = True
         header.alignment = alignment

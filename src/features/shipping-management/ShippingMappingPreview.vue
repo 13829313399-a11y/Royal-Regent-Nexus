@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from 'vue'
-import { FocusScope } from 'reka-ui'
 import { previewGeneratedDoc, type WorkbookPreviewSheet } from '@/api/shippingMail'
 import type { CodeRow } from './shippingCodeMappings'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
@@ -59,15 +58,10 @@ onMounted(async () => {
 </script>
 
 <template>
-  <Teleport to="body">
-    <FocusScope as-child loop trapped>
-      <ShippingWorkbookPreviewModal
-        :filename="title"
-        :sheets="displayedSheets"
-        :status-message="loading ? '正在读取来源表格…' : message"
-        @close="emit('close')"
-        @keydown.esc.stop.prevent="emit('close')"
-      />
-    </FocusScope>
-  </Teleport>
+  <ShippingWorkbookPreviewModal
+    :filename="title"
+    :sheets="displayedSheets"
+    :status-message="loading ? '正在读取来源表格…' : message"
+    @close="emit('close')"
+  />
 </template>

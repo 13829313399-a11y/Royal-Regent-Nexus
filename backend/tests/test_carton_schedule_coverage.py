@@ -155,11 +155,11 @@ def test_concurrent_review_has_one_winner_old_tasks_supersede_and_undo_restores(
         forbidden = client.post(BASE + "/schedule-order-marks", json=dict(factory_id="huaxing", batch_id=baseline["id"],
             source_sheet=old_source["source_sheet"], source_row=old_source["source_row"], marked=True))
         assert forbidden.status_code == 409, forbidden.text
-        assert client.post(BASE + f"/imports/{appeared['id']}/undo", json=dict(factory_id="huaxing", reason="撤销业务类型填错的来源")).status_code == 200
+        from test_carton_schedule_final_closure import seed_legacy_rejection
+        seed_legacy_rejection(appeared)
         restored = client.get(COVERAGE + f"/missing/{pending[0]['id']}", params={"factory_id": "huaxing"}).json()
         assert restored["status"] == "PENDING" and not restored["can_operate_source"]
-        undone = client.post(BASE + f"/imports/{newer['id']}/undo", json=dict(factory_id="huaxing", reason="撤销误上传的全量排期"))
-        assert undone.status_code == 200, undone.text
+        seed_legacy_rejection(newer)
         old = client.get(COVERAGE + f"/missing/{row['id']}", params={"factory_id": "huaxing"}).json()
         assert old["status"] in {"KEEP_REQUIRED", "SOURCE_OMISSION"} and old["can_review"]
         current = client.get(BASE + f"/imports/{baseline['id']}", params={"factory_id": "huaxing"}).json()

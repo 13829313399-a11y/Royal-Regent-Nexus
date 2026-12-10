@@ -5,7 +5,7 @@ from hashlib import sha256
 from urllib.parse import unquote
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 
 from test_customer_order_zuru_api import client, actor
@@ -17,6 +17,8 @@ from test_customer_order_zuru_api import client, actor
     ('dickie', 'export-batch', 'po_files', 'pdf', 'huaxing'),
     ('caixing', 'export-batch', 'po_files', 'pdf', 'huaxing'),
     ('casdon', 'export-batch', 'po_files', 'pdf', 'huadeng'),
+    ('jakks', 'export-batch', 'po_files', 'pdf', 'huadeng'),
+    ('goliath', 'export-batch', 'po_files', 'pdf', 'huadeng'),
 ])
 def test_committed_download_survives_database_failure_during_warehouse_sync(
         client, monkeypatch, customer, path, field, extension, factory):
@@ -63,3 +65,53 @@ def test_committed_download_survives_database_failure_during_warehouse_sync(
     finally:
         failure['active'] = False
         event.remove(engine, 'before_cursor_execute', reject_query)
+
+
+@pytest.mark.parametrize("version", [
+    "v" * 96,
+    "v" * 96 + "-distinct-parser",
+    "customer-order-heyuan-unified-preview-v6-huadeng-source-price-v1-casdon-original-sku-v1-readable-input-generation-v1",
+])
+def test_export_audit_fits_postgresql_width_without_changing_preview_fingerprint(client, monkeypatch, version):
+    api = importlib.import_module("app.api.customer_order")
+    auth = importlib.import_module("app.services.auth")
+    get_db = importlib.import_module("app.db").get_db
+    Audit = importlib.import_module("app.models.customer_order").CustomerOrderExportAudit
+    db = client.test_app.dependency_overrides[get_db]()
+    client.test_app.dependency_overrides[auth.get_current_user] = lambda: actor(factory="huadeng")
+    preview = dict(factory_id="huadeng", customer_code="casdon", rows=[], po_file_count=1,
+        po_file_names=["order.pdf"], schedule_file_name="schedule.xlsx", target_template="TEST",
+        preview_schema_version=version, generation_notice={"mode": "pending"})
+    output = b"generated workbook"
+    received = "2026-12-10"
+    fingerprint = api._preview_fingerprint(preview, received)
+
+    async def compute(*args, **kwargs):
+        return output, "output.xlsx", preview
+
+    monkeypatch.setattr(api, "run_schedule_job", compute)
+    with db.get_bind().begin() as connection:
+        # SQLite ignores VARCHAR(n); enforce the production audit column width.
+        connection.execute(text("""
+            CREATE TEMP TRIGGER strict_audit_version BEFORE INSERT ON customer_order_export_audits
+            WHEN length(NEW.preview_schema_version) > 96
+            BEGIN SELECT RAISE(ABORT, 'value too long for type character varying(96)'); END
+        """))
+    try:
+        response = client.post("/api/customer-orders/casdon/export-batch",
+            data=dict(factory_id="huadeng", received_date=received, confirmed="true",
+                preview_fingerprint=fingerprint, confirmation_reason="已核对原件"),
+            files=[("po_files", ("order.pdf", b"po")), ("schedule_file", ("schedule.xlsx", b"schedule"))])
+        assert response.status_code == 200, response.text
+        assert response.content == output
+        assert response.headers["x-preview-fingerprint"] == fingerprint
+        assert preview["preview_schema_version"] == version
+        assert api._preview_fingerprint(preview, received) == fingerprint
+        record = db.get(Audit, response.headers["x-export-audit-id"])
+        assert record.preview_schema_version == (version if len(version) <= 96 else
+            "sha256:" + sha256(version.encode("utf-8")).hexdigest())
+        assert record.confirmation_reason == "已核对原件"
+        assert record.output_sha256 == sha256(output).hexdigest()
+    finally:
+        with db.get_bind().begin() as connection:
+            connection.execute(text("DROP TRIGGER strict_audit_version"))

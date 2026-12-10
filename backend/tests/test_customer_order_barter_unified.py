@@ -1,5 +1,6 @@
 """Synthetic Barter orders cover duplicate handling and workbook preservation."""
 from copy import copy
+from hashlib import sha256
 from io import BytesIO
 
 from openpyxl import Workbook, load_workbook
@@ -167,3 +168,47 @@ def test_existing_quantity_conflict_still_blocks_export():
     content, _, resolved = service.export_unified_customer_schedule(**args)
     assert content.startswith(b"PK") and resolved["summary"]["blocked"] == 0
     workbook.close()
+
+
+@pytest.mark.parametrize("receipt_sheet,same_original", [
+    ("生成说明", True), ("生成说明2", True), ("生成说明", False),
+])
+def test_barter_old_wrong_sku_workbook_replay_preserves_the_main_order(monkeypatch, receipt_sheet, same_original):
+    from pypdf import PdfWriter
+    from app.api.customer_order import _create_mapped_customer_preview, _export_mapped_customer_schedule
+
+    scan = scan_pages()[0].replace("88111 SAMPLE TOY", "87292 AF QUICK DRAW")
+    monkeypatch.setattr(parser, "read_pdf_pages", lambda *args, **kwargs: ([scan], True))
+    writer = PdfWriter()
+    writer.add_blank_page(width=300, height=400)
+    original = BytesIO()
+    writer.write(original)
+    name, payload = "Barter approved PO.pdf", original.getvalue()
+
+    workbook = template()
+    workbook["ITEM表"]["H4"] = "88292"
+    for title in ("接单表", "正单评审表"):
+        workbook[title]["G4"] = "88292"
+    if receipt_sheet != "生成说明":
+        workbook.create_sheet("生成说明").append(["原文件", name, "SHA256", "unrelated"])
+    receipt = workbook.create_sheet(receipt_sheet)
+    receipt.append(["原文件", name, "SHA256", sha256(payload if same_original else b"different").hexdigest()])
+    args = dict(arguments(workbook), po_files=[(name, payload)])
+    workbook.close()
+
+    preview = _create_mapped_customer_preview(**args)
+    row, = preview["rows"]
+    assert row["product_no"] == "87292"
+    assert any(i["code"] == "barter_old_sku_replay" for i in row["issues"]) == same_original
+    output, _, result = _export_mapped_customer_schedule(**args)
+    with BytesIO(output) as stream:
+        book = load_workbook(stream)
+        try:
+            for title, column in (("ITEM表", 8), ("接单表", 7), ("正单评审表", 7)):
+                assert book[title].cell(4, column).value == "88292"
+                assert any(c.value == "87292" for c, in book[title].iter_rows(min_col=column, max_col=column)) != same_original
+            if same_original:
+                assert result["generation_notice"]["mode"] == "pending"
+                assert any("87292" in row for row in book["本次识别结果"].values)
+        finally:
+            book.close()

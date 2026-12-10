@@ -18,7 +18,7 @@ from app.services.shipping_supplement import compute_totals
 def _sources(user, factory_id):
     authorize(user, factory_id, 'read')
     modules = ['truck_export']
-    if factory_id == 'huaxing':
+    if factory_id in shipping_w217.SUPPORTED_FACTORIES:
         modules.append(shipping_w217.MODULE)
     return select(ShippingGeneratedDoc).where(
         ShippingGeneratedDoc.factory_id == factory_id, ShippingGeneratedDoc.module.in_(modules),
@@ -98,7 +98,7 @@ def _line(line, kind, sheet_date, divisor):
         'ctns': cartons, 'pallet': str(boards) if boards is not None else '', 'qty': qty,
         'booking': line.get('so') or '', 'deliveryDate': sheet_date,
         'cbmPerCarton': cbm_rate, 'cbm': cbm, 'gwPerCarton': gross_rate, 'gw': gross,
-        'pack': str(pack) if pack is not None else '', 'tare': None, 'vgm': gross,
+        'pack': str(pack) if pack is not None else '', 'tare': None, 'vgm': None,
     }
 
 
@@ -114,6 +114,7 @@ def draft_from_truck(db, user, factory_id, export_id):
     source = json.loads(record.lines_json)
     sheet_date = header.get('sheetDate') or ''
     lines = []
+    purchase_order_pairs = []
     divisor = shipping_w217.saved_cbm_divisor(header)
     for item in source:
         line = _line(item, kind, sheet_date, divisor)
@@ -121,6 +122,7 @@ def draft_from_truck(db, user, factory_id, export_id):
             'itemNo', 'description', 'salesConf', 'po', 'qty', 'ctns', 'pallet', 'gw', 'cbm', 'pack',
         )):
             lines.append(line)
+            purchase_order_pairs.append((str(item.get('contract') or ''), str(item.get('filingCode') or '')))
         elif lines and line['blankAfter']:
             lines[-1]['blankAfter'] = True
     if not lines:
@@ -134,4 +136,5 @@ def draft_from_truck(db, user, factory_id, export_id):
         'portOfDischarge': ' / '.join(countries) or header.get('country') or '',
         'etd': '', 'invoice': ' / '.join(_values(source, 'contract')), 'origin': 'CHINA', 'receipt': '',
     }
-    return {'taskId': record.id, 'header': advice_header, 'lines': lines, 'totals': compute_totals(lines)}
+    return {'taskId': record.id, 'header': advice_header, 'lines': lines,
+            'purchaseOrderPairs': purchase_order_pairs, 'totals': compute_totals(lines)}

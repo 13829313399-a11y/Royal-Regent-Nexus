@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import axios from 'axios'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
 import CartonOrderEditorForm from './CartonOrderEditorForm.vue'
+import CartonSchedulePurchaseCheck from './CartonSchedulePurchaseCheck.vue'
+import { hasSchedulePurchaseRisk } from '@/features/carton-procurement/schedulePurchaseCheck'
 import CartonOrderPaperEditor from './CartonOrderPaperEditor.vue'
 import { cartonBoxSpecificationError, invalidCartonBoxSpecification, normalizeCartonOrderSpecification } from '@/lib/cartonDimensionPaste'
 import CartonOrderPaperSection from './CartonOrderPaperSection.vue'
@@ -25,7 +27,9 @@ import '@/features/carton-procurement/layout.css'
 
 const props = defineProps<{ open: boolean; factoryId: string; effectiveSelection?: boolean; viewerKey: string; identityKey: string; selection: ScheduleBatchPreview[]; expectedDraft?: string | null; defaultDimension?: 'cm' | 'inch' | 'mm' }>()
 const emit = defineEmits<{ 'update:open': [value: boolean]; saved: [orders: ScheduleBatchResult[]]; 'remove-source': [row: ScheduleBatchPreview]; 'draft-change': []; 'close-auto-focus': [event: Event] }>()
+const purchaseCheck = ref(false)
 const rows = ref<ScheduleBatchPreview[]>([]), records = ref<MasterRecord[]>([]), papers = ref<BatchPaper[]>([])
+const riskSources = computed(() => rows.value.map(row => row.source).filter(hasSchedulePurchaseRisk))
 const planned = ref(''), configId = ref(''), configRevision = ref(0), error = ref(''), busy = ref(false), loading = ref(false), frozen = ref(false)
 const note = ref(''), rush = ref(false), rushReason = ref(''), overrides = ref<BatchOverrides>({}), expanded = ref<string[]>([])
 const weightOpen = reactive(new WeakMap<BatchPaper, boolean>())
@@ -160,6 +164,7 @@ function dateWarning(row: ScheduleBatchPreview) {
   return available < 0 ? '计划交期晚于客户交期，请重点核对交付安排。' : available < lead ? `距客户交期仅 ${available} 天，少于安全提前 ${lead} 天，请重点跟进。` : ''
 }
 async function load() {
+  purchaseCheck.value = false
   const token = ++generation; ready = false; activeScope = null; controller.abort(); controller = new AbortController()
   rows.value = []; records.value = []; papers.value = []; error.value = ''; planned.value = ''; configId.value = ''; configRevision.value = 0; busy.value = false; loading.value = false
   note.value = ''; rush.value = false; rushReason.value = ''; overrides.value = {}; expanded.value = []; restored.value = false; discardConfirm.value = false; removeLastConfirm.value = false
@@ -260,13 +265,24 @@ const validation = computed(() => {
   if (early) return `${early.source.contract_no}（${early.source.source_sheet} 第 ${early.source.source_row} 行）：计划交期不能早于今天的下单日期`
   return ''
 })
-async function submit() {
-  if (busy.value || loading.value || (!rows.value.length && !frozen.value)) return
+function confirmSchedulePurchase() {
+  if (!purchaseCheck.value) return
+  purchaseCheck.value = false
+  void submit(true)
+}
+
+async function submit(purchaseChecked = false) {
+  if (purchaseCheck.value || busy.value || loading.value || (!rows.value.length && !frozen.value)) return
   const key = cacheKey.value, token = generation, identity = props.identityKey, factory = props.factoryId
   let attempt = pendingScheduleBatches.get(key), dispatched = false
   try {
     if (!attempt) {
       if (validation.value) throw new Error(validation.value)
+      assertCurrentDraft()
+      if (riskSources.value.length && !purchaseChecked) {
+        purchaseCheck.value = true
+        return
+      }
       const body: ScheduleBatchBody = { factory_id: factory, request_id: createRandomUuid(), planned_due_date: planned.value,
         sources: rows.value.map(row => ({ batch_id: row.batchId, source_sheet: row.source.source_sheet!, source_row: row.source.source_row! })),
         lines: papers.value.map(paper => ({
@@ -371,7 +387,7 @@ function close() { if (!busy.value && persist()) emit('update:open', false) }
     <DialogOverlay class="fixed inset-0 z-[80] bg-slate-950/40" />
     <DialogContent class="fixed left-1/2 top-1/2 z-[81] w-[calc(100%-2rem)] max-w-5xl -translate-x-1/2 -translate-y-1/2" @close-auto-focus="emit('close-auto-focus', $event)" @interact-outside.prevent @escape-key-down="event => { if (busy) event.preventDefault() }">
       <DialogTitle class="sr-only">同货号批量下单</DialogTitle><DialogDescription class="sr-only">共用普通订单的纸品、数量和重量字段，各条排期分别生成独立订单。</DialogDescription>
-      <CartonOrderEditorForm fixed-actions title="同货号批量下单" description="每条排期分别生成待发送订单；供应商接单、上传资料和仓库入库继续逐单办理。" :busy="busy" :disabled="frozen || loading" :submit-disabled="storageConflict || loading || (!rows.length && !frozen)" :submit-label="frozen ? '核对原提交结果' : `创建 ${rows.length} 张独立订单`" close-label="关闭批量下单" :back-label="storedExists && !frozen ? '保存并退出' : '关闭'" @submit="submit" @close="close">
+      <CartonOrderEditorForm fixed-actions title="同货号批量下单" description="每条排期分别生成待发送订单；供应商接单、上传资料和仓库入库继续逐单办理。" :busy="busy" :disabled="frozen || loading" :submit-disabled="storageConflict || loading || (!rows.length && !frozen)" :submit-label="frozen ? '核对原提交结果' : `创建 ${rows.length} 张独立订单`" close-label="关闭批量下单" :back-label="storedExists && !frozen ? '保存并退出' : '关闭'" @submit="submit()" @close="close">
         <p v-if="loading" role="status" class="text-sm text-slate-600">正在读取纸箱资料并核对来源…</p>
         <div v-if="!loading && !rows.length && storedExists && !frozen" class="rounded-lg border border-amber-200 p-3 text-xs"><p>这份本机草稿的来源目前不能继续下单。可以只清空本机未提交草稿后重新选择，不会修改正式订单。</p><button type="button" class="mt-2 text-teal-700 underline" @click="discardConfirm = true">清空不可用草稿</button><button v-if="discardConfirm" type="button" class="ml-3 rounded border px-3 py-2" @click="discard">确认清空草稿</button></div>
         <p v-if="frozen" role="status" class="rounded-lg bg-amber-50 p-3 text-xs text-amber-900">上次提交结果待确认，已保存原内容和提交记录，关闭或刷新后仍可恢复。只能点击“核对原提交结果”，不会重复下单。</p>
@@ -453,6 +469,8 @@ function close() { if (!busy.value && persist()) emit('update:open', false) }
           <button v-if="storageConflict" type="button" class="ml-2 font-semibold underline" @click="emit('update:open', false)">放弃本页改动并关闭</button>
         </div><p v-else-if="!error && !frozen && !loading && validation" class="text-xs text-slate-600">{{ validation }}</p></template>
       </CartonOrderEditorForm>
+      <CartonSchedulePurchaseCheck v-if="purchaseCheck" :sources="riskSources"
+        @close="purchaseCheck = false" @confirm="confirmSchedulePurchase" />
     </DialogContent>
   </DialogPortal></DialogRoot>
 </template>

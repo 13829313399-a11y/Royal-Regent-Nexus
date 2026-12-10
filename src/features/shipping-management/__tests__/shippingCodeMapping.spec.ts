@@ -6,6 +6,10 @@ const fetchMappingYearMock = vi.hoisted(() => vi.fn())
 const listGeneratedDocsMock = vi.hoisted(() => vi.fn())
 const getGeneratedDocMock = vi.hoisted(() => vi.fn())
 const previewGeneratedDocMock = vi.hoisted(() => vi.fn())
+const exportCodeMappingRowsMock = vi.hoisted(() => vi.fn())
+const downloadBlobMock = vi.hoisted(() => vi.fn())
+
+vi.mock('../downloadBlob', () => ({ downloadBlob: downloadBlobMock }))
 
 vi.mock('@/api/shippingMail', () => ({
   fetchMappingYear: fetchMappingYearMock,
@@ -13,6 +17,7 @@ vi.mock('@/api/shippingMail', () => ({
   listGeneratedDocs: listGeneratedDocsMock,
   getGeneratedDoc: getGeneratedDocMock,
   previewGeneratedDoc: previewGeneratedDocMock,
+  exportCodeMappingRows: exportCodeMappingRowsMock,
 }))
 
 const SAMPLE_ROWS = [
@@ -46,11 +51,66 @@ const SAMPLE_ROWS = [
 
 describe('ShippingCodeMappingPanel columns', () => {
   beforeEach(() => {
+    const storage = new Map<string, string>()
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => { storage.set(key, value) },
+        removeItem: (key: string) => { storage.delete(key) },
+        clear: () => { storage.clear() },
+      },
+    })
     listGeneratedDocsMock.mockReset()
     getGeneratedDocMock.mockReset()
     previewGeneratedDocMock.mockReset()
+    exportCodeMappingRowsMock.mockReset()
+    downloadBlobMock.mockReset().mockResolvedValue('已开始下载货号映射')
     listGeneratedDocsMock.mockResolvedValue([])
     fetchMappingYearMock.mockReset().mockResolvedValue(SAMPLE_ROWS)
+  })
+
+  it('downloads the selected factory CSV and shows its filename in the preview', async () => {
+    const blob = new Blob(['code\n1019461'], { type: 'text/csv' })
+    const filename = '货号映射_huaxing_2026.csv'
+    exportCodeMappingRowsMock.mockResolvedValue({ blob, filename })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '导出')!.trigger('click')
+      const dialog = wrapper.get('[role="dialog"][aria-label="选择导出日期"]')
+      await dialog.get('select').setValue('2026')
+      await dialog.findAll('button').find(button => button.text() === '导出')!.trigger('click')
+      await flushPromises()
+      expect(exportCodeMappingRowsMock).toHaveBeenCalledWith('huaxing', '2026', expect.arrayContaining([
+        expect.objectContaining({ code: '1019461' }),
+      ]))
+      expect(downloadBlobMock).toHaveBeenCalledWith(blob, filename)
+      expect(wrapper.get('[role="dialog"][aria-label="导出表格预览"]').text()).toContain(filename)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('edits a mapping row and keeps the updated values in the table', async () => {
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' }, global: { stubs: { teleport: true } } })
+    try {
+      await flushPromises()
+      const edit = wrapper.findAll('button').find(button => button.text() === '编辑')
+      expect(edit).toBeDefined()
+      await edit!.trigger('click')
+      const dialog = wrapper.get('[role="dialog"][aria-label="编辑货号映射"]')
+      const inputs = dialog.findAll('input')
+      await inputs[0]!.setValue('1019462')
+      await inputs[6]!.setValue('2.000')
+      await dialog.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[aria-label="编辑货号映射"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('1019462')
+      expect(wrapper.text()).toContain('2.000')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('shows the selected registration as a table without guessing a source workbook', async () => {
@@ -58,7 +118,9 @@ describe('ShippingCodeMappingPanel columns', () => {
     try {
       await flushPromises()
       const headers = wrapper.findAll('thead th').map(th => th.text())
-      expect(headers.slice(headers.indexOf('港口'), headers.indexOf('状态') + 1)).toEqual(['港口', '表格', '状态'])
+      expect(headers).toEqual(expect.arrayContaining(['备案货号', '客户', '表格', '操作']))
+      expect(headers).not.toContain('日期')
+      expect(headers).not.toContain('合同号')
       await wrapper.get('button[aria-label="查看 1019461 的表格"]').trigger('click')
       const dialog = wrapper.get('[role="dialog"]')
       expect(dialog.get('table').text()).toContain('RL-447283-116-1')
@@ -98,7 +160,7 @@ describe('ShippingCodeMappingPanel columns', () => {
     }
   })
 
-  it('removes 备注（柜单） and shows 运输公司, 车牌号, 车次, 柜型, 柜号, 封条号 after 客户', async () => {
+  it('removes extra logistics columns and keeps the core mapping fields', async () => {
     const wrapper = mount(ShippingCodeMappingPanel, {
       props: { factoryId: 'huaxing' },
     })
@@ -107,26 +169,13 @@ describe('ShippingCodeMappingPanel columns', () => {
 
     const headers = wrapper.findAll('thead th').map((th) => th.text().trim())
     expect(headers).not.toContain('备注（柜单）')
-    expect(headers).toContain('柜型/T车')
-
-    const customerIdx = headers.indexOf('客户')
-    expect(customerIdx).toBeGreaterThan(-1)
-    expect(headers.slice(customerIdx + 1, customerIdx + 7)).toEqual([
-      '运输公司',
-      '车牌号',
-      '车次',
-      '柜型',
-      '柜号',
-      '封条号',
-    ])
+    expect(headers).toContain('备案货号')
+    for (const removed of ['日期', '合同号', '柜型/T车', '数量', '运输公司', '车牌号', '车次', '柜型', '柜号', '封条号', '港口', '状态']) {
+      expect(headers).not.toContain(removed)
+    }
 
     const rowText = wrapper.find('tbody tr').text()
-    expect(rowText).toContain('成隆达运输')
-    expect(rowText).toContain('粤BPB110')
-    expect(rowText).toContain('W2柜')
-    expect(rowText).toContain('40GP')
-    expect(rowText).toContain('GESU6635235')
-    expect(rowText).toContain('M8021996')
+    expect(rowText).toContain('1019461')
 
     await wrapper.get('input[aria-label="搜索合同号或备案货号"]').setValue('GESU6635235')
     await wrapper.findAll('button').find((b) => b.text().trim() === '搜索')!.trigger('click')
