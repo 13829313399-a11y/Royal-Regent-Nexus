@@ -105,7 +105,7 @@ describe('AccountMenu', () => {
     })
   })
 
-  it('still clears the local session and leaves the workspace when the logout API fails', async () => {
+  it('clears local state and opens the retry warning when the logout API fails', async () => {
     logoutMock.mockRejectedValueOnce(new Error('network down'))
     const authStore = seedUser()
     const wrapper = mountAccountMenu()
@@ -120,7 +120,7 @@ describe('AccountMenu', () => {
     expect(authStore.currentUser).toBeNull()
     expect(routerReplace).toHaveBeenCalledWith({
       name: 'login',
-      query: { logged_out: '1' },
+      query: { logged_out: '1', logout_failed: '1' },
     })
   })
 

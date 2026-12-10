@@ -74,6 +74,16 @@ def _format_cell(value: object, num_fmt: str = '') -> str:
     return str(value)
 
 
+def format_workbook_cell(value: object, num_fmt: str = '') -> str:
+    """Preserve zero-padded identifiers in customs attachment previews."""
+    if re.fullmatch(r'0+', num_fmt) and (
+        type(value) is int or (isinstance(value, float) and value.is_integer())
+    ):
+        number = int(value)
+        return ('-' if number < 0 else '') + str(abs(number)).zfill(len(num_fmt))
+    return _format_cell(value, num_fmt)
+
+
 DEFAULT_XLSX_THEME = [
     'FFFFFF', '000000', 'EEECE1', '1F497D',
     '4F81BD', 'C0504D', '9BBB59', '8064A2', '4BACC6', 'F79646',

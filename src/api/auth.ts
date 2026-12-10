@@ -13,6 +13,7 @@ export interface AuthHttpClient {
 export interface LoginRequest {
   username: string
   password: string
+  keep_signed_in?: boolean
 }
 
 export interface RegisterRequest {

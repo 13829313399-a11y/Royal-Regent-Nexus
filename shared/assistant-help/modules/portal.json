@@ -99,7 +99,7 @@
     "steps": [
       {
         "title": "核对首页身份与范围",
-        "description": "确认页面标题和所选厂区。查看待办时，另行核对各事项的来源厂和执行厂。",
+        "description": "在日期下方核对当前工作台名称和顶栏所选厂区。横幅中的待办数量覆盖全部授权范围，查看具体事项时请核对来源厂和执行厂。",
         "anchor_id": "portal.dashboard.header",
         "precondition": "已进入对应页面；目标可见且当前没有未保存修改",
         "completion": "已定位，请在原页面核对；不会自动保存、审批或提交业务"
@@ -123,7 +123,7 @@
       {
         "path": "src/views/DashboardView.vue",
         "symbol": "运营指标示例",
-        "sha256": "de8373cb9e468653a106aaae8fcc6624d167fb245384600e315e57446b96b1e1"
+        "sha256": "17e5a1c5ea65b53c8d96084462f6862a392dce282fad2a114240dcc96604132d"
       },
       {
         "path": "src/components/aurora/LaunchPanel.vue",
@@ -141,8 +141,8 @@
         "sha256": "6f9108ce9bde315d7d0b29dbce306ce3bf1613a6e3955d2d69929d6cdc0bdecf"
       }
     ],
-    "knowledge_version": "2026-12-07-home-portals",
-    "verified_commit": "working-tree:7f34a964 with local portal changes",
+    "knowledge_version": "2026-12-10-home-welcome",
+    "verified_commit": "working-tree:b279f884 with home welcome changes",
     "status": "verified"
   }
 ]

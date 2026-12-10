@@ -1,4 +1,5 @@
 export type FieldErrors = Record<string, string>
+export const newPasswordHint = '6–256 个字符，不支持中文。输入的空格会保留。'
 export const passwordChineseMessage = '密码不能包含中文，请使用英文、数字或符号'
 const chinese = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u
 export function passwordError(value: string, isNew = true) {
