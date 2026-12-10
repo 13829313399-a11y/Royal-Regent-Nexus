@@ -305,6 +305,8 @@ def map_record(row, record, customer_code):
                    units_per_carton=outer_pack(get('outer_pack')))
         if customer_code in {'shushupapa', 'barter'}:
             row['po_no'] = get('customer_po')
+        if customer_code == 'barter':
+            row['_barter_source_date_code'] = get('date_code')
     if customer_code in {'360', 'yinhui'} and get('product_name') and not re.search(r'[\u3400-\u9fff]', get('product_name')):
         row['product_name_en'] = get('product_name')
         row['product_name_zh'] = ''
@@ -448,6 +450,38 @@ def write_extras(sheet, row_number, row):
         sheet.cell(row_number, column).value = row.get(field) or None
 
 
+def mark_barter_old_sku_replay(workbook, rows, history, po_files):
+    """Keep a previously generated wrong-SKU row out of a second append."""
+    from hashlib import sha256
+    from .customer_order_unified import _issue, _number, _text
+
+    recorded = {
+        (_text(name), _text(digest))
+        for sheet_name in workbook.sheetnames if re.fullmatch(r'生成说明(?:[2-9]|[1-9]\d+)?', sheet_name)
+        for label, name, digest_label, digest in workbook[sheet_name].iter_rows(max_col=4, values_only=True)
+        if label == '原文件' and digest_label == 'SHA256'
+    }
+    if not recorded:
+        return
+    hashes = {}
+    for name, content in po_files:
+        hashes.setdefault(name, set()).add(sha256(content).hexdigest())
+    originals = {name for name, digests in hashes.items() if len(digests) == 1
+                 and (name, next(iter(digests))) in recorded}
+    for row in rows:
+        reference, po = (_text(row.get(key)) for key in ('reference_no', 'po_no'))
+        quantity = _number(row.get('quantity'))
+        if (row.get('product_no'), row.get('product_name_en')) != ('87292', 'AF QUICK DRAW'):
+            continue
+        if row.get('source_po_file_name') not in originals or not reference or not po or quantity is None:
+            continue
+        if any(item.product_no == '88292' and item.reference_no == reference and item.po_no == po
+               and _number(item.quantity) == quantity for item in history):
+            row.setdefault('issues', []).append(_issue(
+                'warning', 'barter_old_sku_replay', 'product_no',
+                '排期已用同一原件生成过货号 88292；本次识别原单货号 87292，另列待核对，未重复追加。'))
+
+
 def validate_edited_identities(preview, original, history, available_sheets, overrides=()):
     from app.services import customer_order_unified as unified
     for row in preview['rows']:
@@ -495,6 +529,28 @@ def validate_edited_identities(preview, original, history, available_sheets, ove
         if same_order or batch_matches:
             row.setdefault('issues', []).append(unified._issue('warning', 'edited_identity_overlap', 'reference_no',
                 '修改后的订单身份存在重复或数量差异，本次明细独立保留，请留意。'))
+
+
+def _write_maxx_usd_prices(workbook, order_row, review_row, row):
+    from .customer_order_unified import _excel_value, _number
+
+    order, review = workbook['接单表'], workbook['正单评审表']
+    prices = {letter: _excel_value(_number(row.get(field))) for letter, field in (
+        ('P', 'unit_price_usd'), ('Q', 'amount_usd')
+    )}
+    if all(value is None for value in prices.values()):
+        return
+    # New rows can inherit a USD formula based on the manual HKD column.
+    # Keep USD sourced from the PO and keep HKD blank until its own price is supplied.
+    for column, letter, number_format in ((16, 'P', '#,##0.00######'), (17, 'Q', '#,##0.00')):
+        value = prices[letter]
+        order.cell(order_row, column).value = value
+        ref = f"'接单表'!{letter}{order_row}"
+        review.cell(review_row, column).value = f'=IF(LEN({ref})=0,"",{ref})' if value is not None else None
+        order.cell(order_row, column).number_format = number_format
+        review.cell(review_row, column).number_format = number_format
+    for sheet, index in ((order, order_row), (review, review_row)):
+        sheet.cell(index, 15).value = f'=IF(OR(LEN(N{index})=0,LEN(J{index})=0),"",ROUND(N{index}*J{index},2))'
 
 
 def _repair_shushupapa_summary_amounts(workbook, item, item_row, order_row, review_row, row):
@@ -663,6 +719,8 @@ def export_rows(workbook, rows):
         if row.get('_huaxing_customer') in {'barter', 'buzzbee'}:
             from .customer_order_schedule_prices import write_huaxing_summary_prices
             write_huaxing_summary_prices(workbook, slots['接单表'][index], slots['正单评审表'][index], row)
+        if row.get('_huaxing_customer') == 'maxx':
+            _write_maxx_usd_prices(workbook, slots['接单表'][index], slots['正单评审表'][index], row)
         if row.get('_huaxing_customer') == 'shushupapa':
             _repair_shushupapa_summary_amounts(
                 workbook, workbook[name], item_row, slots['接单表'][index], slots['正单评审表'][index], row,

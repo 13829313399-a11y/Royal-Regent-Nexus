@@ -750,7 +750,7 @@ def _record_fields(customer_code: str, record: dict[str, Any]) -> dict[str, Any]
             "customer_q": record.get("inspection_date"),
             "requested_ship_date": record.get("ship_date"),
         }
-    return {
+    fields = {
         "po_no": record.get("po_number"),
         "contract_no": record.get("po_number"),
         "customer_name": record.get("customer"),
@@ -766,6 +766,9 @@ def _record_fields(customer_code: str, record: dict[str, Any]) -> dict[str, Any]
         "customer_q": record.get("inspection_date"),
         "requested_ship_date": record.get("ship_date"),
     }
+    if customer_code == "maxx" and record.get("source_currency") == "USD":
+        fields.update(unit_price_usd=record.get("unit_price"), amount_usd=record.get("amount"))
+    return fields
 
 
 def _issues(record: dict[str, Any], row_id: str) -> list[dict[str, Any]]:
@@ -874,6 +877,12 @@ def _preview_row(
     }
     for field, value in values.items():
         common[field] = _text(value)
+    if customer_code == "maxx":
+        source_prices = {field: common[field] for field in ("unit_price_usd", "amount_usd") if common.get(field)}
+        if source_prices:
+            common["_maxx_source_usd_prices"] = source_prices
+            for field in source_prices:
+                common["lineage"][field] = f"{source_reference} · MAXX 原单美元明细"
     if customer_code == "disney":
         from .customer_order_unified import _number, _number_text
 

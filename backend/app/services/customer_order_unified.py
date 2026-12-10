@@ -955,6 +955,9 @@ def _parse_huadeng_rows(
             for line in order.get("lines", []):
                 values = schedule_module._compose_row(order, line, index)
                 record = service._legacy_row_record(customer_code, order, line, values)
+                if is_casdon:
+                    # The legacy composed PO may have been copied from the item's catalog.
+                    record['_casdon_source_customer_po'] = _text(order.get('customer_po_header'))
                 if is_casdon and not line.get('is_charge'):
                     # AW/SS is a packaging season, not part of the PO's item code.
                     # Keep the original SKU (including actual customer suffixes).
@@ -1475,6 +1478,14 @@ def create_unified_customer_preview(
                     old_filename_conflict(book, row)
         finally:
             book.close()
+    if (factory_id, customer_code) == ('huaxing', 'barter') and any(
+        row.get('product_no') == '87292' for row in detail_rows
+    ):
+        book = _load_workbook(schedule_content, read_only=True)
+        try:
+            huaxing.mark_barter_old_sku_replay(book, detail_rows, history, po_files)
+        finally:
+            book.close()
     for row in rows:
         mark_pending_information(row)
         _refresh_status(row)
@@ -1985,6 +1996,11 @@ def export_unified_customer_schedule(
     requested = set(skipped_issue_keys or set())
     _validate_resolutions(preview, requested, reconciliation_target)
 
+    if (factory_id, customer_code) == ('huaxing', 'barter') and any(
+        issue.get('code') == 'barter_old_sku_replay' for row in preview['rows'] for issue in row.get('issues', [])
+    ):
+        raise CustomerOrderUnifiedError('排期已有同一百德原件的旧货号，保留原表，按原单识别的货号另列待核对。')
+
     if (factory_id, customer_code) == ('huadeng', 'casdon') and any(
         issue.get('code') in {'duplicate_existing_order', 'existing_quantity_conflict', 'edited_identity_overlap'}
         for row in preview['rows'] for issue in row.get('issues', [])
@@ -2055,7 +2071,10 @@ def export_unified_customer_schedule(
             green_pairs = []
             for index, row in enumerate(rows):
                 row_number = slots_by_sheet[ITEM_SHEET][index]
-                _write_item_row(workbook[ITEM_SHEET], row_number, row)
+                schedule_row = row
+                if (factory_id, customer_code) == ('huadeng', 'casdon'):
+                    schedule_row = {**row, 'po_no': casdon.schedule_po_no(row)}
+                _write_item_row(workbook[ITEM_SHEET], row_number, schedule_row)
                 if huadeng_columns:
                     clear_new_manual_fields(workbook[ITEM_SHEET], row_number)
                 if huakang_unified.enabled(factory_id, customer_code):
@@ -2069,7 +2088,7 @@ def export_unified_customer_schedule(
                     write_extensions(workbook[ITEM_SHEET], row_number, row)
                 for name in (ORDER_SHEET, REVIEW_SHEET):
                     summary_row = recovered_rows[index][name] if recovered_rows[index] else slots_by_sheet[name][summary_index]
-                    _write_summary_row(workbook[name], summary_row, row, item_row=row_number, item_sheet=workbook[ITEM_SHEET])
+                    _write_summary_row(workbook[name], summary_row, schedule_row, item_row=row_number, item_sheet=workbook[ITEM_SHEET])
                     if factory_id == 'huakang-d' and customer_code != 'ubtech':
                         regional.write_summary_prices(workbook[name], summary_row, row)
                     if version_columns:
@@ -2114,6 +2133,9 @@ def export_unified_customer_schedule(
                 _write_item_row(workbook[ITEM_SHEET], row_number, row)
                 _write_summary_row(workbook[ORDER_SHEET], row_number, row)
                 _write_summary_row(workbook[REVIEW_SHEET], row_number, row)
+                if factory_id == "huakang-c" and customer_code in {"index", "jazwares", "strottman"}:
+                    for name in (ORDER_SHEET, REVIEW_SHEET):
+                        regional.write_summary_prices(workbook[name], row_number, row)
                 if factory_id == 'huaxing' and customer_code in huaxing.ADVISORY_CUSTOMERS:
                     duplicate = any(i.get('code') == 'duplicate_order_warning' for i in row.get('issues', []))
                     for name in SHEETS:

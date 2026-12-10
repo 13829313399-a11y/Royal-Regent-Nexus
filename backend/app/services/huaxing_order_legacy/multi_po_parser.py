@@ -195,18 +195,23 @@ def _parse_maxx(text: str, filename: str, pages: int) -> dict[str, Any]:
         "customer": "MAXX",
     })
     result["project_no"] = _search(r"Project#\s+([A-Z0-9-]+)", text)
+    currency_headers = set(re.findall(r"\b([A-Z]{3})\s+UNIT\s+PRICE\s+([A-Z]{3})\s+AMOUNT\b", text.upper()))
+    if currency_headers == {("USD", "USD")}:
+        result["source_currency"] = "USD"
     line_re = re.compile(
         r"(?m)^(\d{6}(?:-\d+)?)\s+(.+?)\s+([\d,]+)\s+(Pieces?|PCS|Sets?|Set|Lot)\s+([\d,.]+)\s+([\d,.]+)\s*$",
         re.I,
     )
     for match in line_re.finditer(text):
+        item, description = match.group(1), _clean(match.group(2))
         result["lines"].append({
-            "item_code": match.group(1),
-            "description": _clean(match.group(2)),
+            "item_code": item,
+            "description": description,
             "quantity": _number(match.group(3)),
             "unit": match.group(4),
             "unit_price": _number(match.group(5)),
             "amount": _number(match.group(6)),
+            "is_charge": item == "510080" or "tooling" in description.lower(),
         })
     known = {(line["item_code"], line["description"]) for line in result["lines"]}
     no_unit_re = re.compile(
@@ -288,6 +293,9 @@ def _maxx_excel_lines(rows: list[list[Any]]) -> list[dict[str, Any]]:
     if header_row < 0:
         return []
 
+    header = rows[header_row]
+    usd_prices = all(field in columns and _normalise_excel_header(header[columns[field]]) == label
+                     for field, label in (("unit_price", "USDUNITPRICE"), ("amount", "USDAMOUNT")))
     result: list[dict[str, Any]] = []
     for values in rows[header_row + 1:]:
         item = _clean(values[columns["item_code"]]) if columns["item_code"] < len(values) else ""
@@ -309,12 +317,12 @@ def _maxx_excel_lines(rows: list[list[Any]]) -> list[dict[str, Any]]:
             else ""
         )
         unit_price = (
-            _number(values[columns["unit_price"]])
+            _number(str(values[columns["unit_price"]]))
             if "unit_price" in columns and columns["unit_price"] < len(values)
             else None
         )
         amount = (
-            _number(values[columns["amount"]])
+            _number(str(values[columns["amount"]]))
             if "amount" in columns and columns["amount"] < len(values)
             else None
         )
@@ -325,6 +333,7 @@ def _maxx_excel_lines(rows: list[list[Any]]) -> list[dict[str, Any]]:
             "unit": unit,
             "unit_price": unit_price,
             "amount": amount,
+            "source_currency": "USD" if usd_prices else "",
             "is_charge": item == "510080" or "tooling" in description.lower(),
         })
     return result
@@ -956,9 +965,7 @@ _BARTER_DIGIT_TRANSLATION = str.maketrans({
     "O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "Z": "2",
     "S": "5", "$": "5", "§": "5", "G": "6", "T": "7", "B": "8",
 })
-_BARTER_PRODUCTS = {
-    "AF QUICK DRAW": {"item_code": "88292", "product_name_zh": "绿色发声枪"},
-}
+_BARTER_PRODUCT_NAMES_ZH = {"AF QUICK DRAW": "绿色发声枪"}
 
 
 def _barter_digits(value: Any) -> str:
@@ -1051,18 +1058,18 @@ def _parse_barter_page(
         product_line,
         re.I,
     )
-    parsed_item = _barter_digits(product_match.group(1)) if product_match else ""
+    item_code = _barter_digits(product_match.group(1)) if product_match else ""
     description = _clean(product_match.group(2)).upper() if product_match else ""
     known_product = next((
-        (name, values) for name, values in _BARTER_PRODUCTS.items()
+        name for name in _BARTER_PRODUCT_NAMES_ZH
         if name in description or name in text.upper()
     ), None)
     if known_product:
-        description = known_product[0]
-        item_code = known_product[1]["item_code"]
-        product_name_zh = known_product[1]["product_name_zh"]
+        description = known_product
+        product_name_zh = _BARTER_PRODUCT_NAMES_ZH[known_product]
+        if not item_code:
+            warnings.append(f"第 {page_number} 页 {description} 的原单货号未能确认，请按原单补录。")
     else:
-        item_code = parsed_item
         product_name_zh = description
 
     parsed_quantity = _barter_number(product_match.group(3)) if product_match else None
