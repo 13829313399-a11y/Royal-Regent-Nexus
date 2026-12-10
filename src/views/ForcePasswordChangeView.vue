@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { CircleAlert } from '@lucide/vue'
+import { ArrowRight, CircleAlert } from '@lucide/vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import { useAuthStore } from '@/stores/auth'
 import { applyDefaultLanding, resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
 import { authProblem } from '@/lib/authProblem'
-import { newPasswordErrors, passwordError, focusFirstError, type FieldErrors } from '@/lib/authFormValidation'
+import { newPasswordErrors, newPasswordHint, passwordError, focusFirstError, type FieldErrors } from '@/lib/authFormValidation'
 const authStore = useAuthStore(), route = useRoute(), router = useRouter()
 const currentPassword = ref(''), newPassword = ref(''), confirmPassword = ref(''), submitting = ref(false), changed = ref(false), errorMessage = ref(''), errors = ref<FieldErrors>({})
 let disposed = false
@@ -32,16 +32,23 @@ async function submitPasswordChange() {
 onBeforeUnmount(() => { disposed = true; currentPassword.value = ''; newPassword.value = ''; confirmPassword.value = '' })
 </script>
 <template>
-  <div class="ng-page-enter"><header class="ng-form-header"><h1 tabindex="-1">设置正式密码</h1><p>请先更新密码，再进入你的工作空间。</p></header>
+  <div class="ng-page-enter">
+    <header class="ng-form-header">
+      <h1 tabindex="-1">{{ changed ? '密码已更新' : '修改登录密码' }}</h1>
+      <p v-if="!changed">请输入当前密码，再设置一个不同的新密码。</p>
+    </header>
     <div v-if="errorMessage" class="ng-alert" data-tone="error" role="alert"><CircleAlert class="ng-icon" aria-hidden="true" />{{ errorMessage }}</div>
     <form novalidate :aria-busy="submitting" @submit.prevent="submitPasswordChange" @keydown.enter="event => { if (event.isComposing) event.preventDefault() }">
       <template v-if="!changed">
-        <AuthPasswordField id="change-current-password" v-model="currentPassword" name="current_password" label="当前密码" autocomplete="current-password" :error="errors.current_password" :disabled="submitting" @update:model-value="delete errors.current_password" />
-        <AuthPasswordField id="change-new-password" v-model="newPassword" name="new_password" label="新密码" hint="6–256 个字符，当前不支持中文。" :error="errors.new_password" :disabled="submitting" @update:model-value="delete errors.new_password" />
-        <AuthPasswordField id="change-confirm-password" v-model="confirmPassword" name="confirm_password" label="确认新密码" :error="errors.confirm_password" :disabled="submitting" @update:model-value="delete errors.confirm_password" />
+        <AuthPasswordField id="change-current-password" v-model="currentPassword" name="current_password" label="当前密码" placeholder="请输入当前密码" autocomplete="current-password" :error="errors.current_password" :disabled="submitting" @update:model-value="delete errors.current_password" />
+        <AuthPasswordField id="change-new-password" v-model="newPassword" name="new_password" label="新密码" placeholder="请输入新密码" :hint="newPasswordHint" :error="errors.new_password" :disabled="submitting" @update:model-value="delete errors.new_password" />
+        <AuthPasswordField id="change-confirm-password" v-model="confirmPassword" name="confirm_password" label="确认新密码" placeholder="请再次输入新密码" :error="errors.confirm_password" :disabled="submitting" @update:model-value="delete errors.confirm_password" />
       </template>
-      <button class="ng-primary" type="submit" :disabled="submitting">{{ submitting ? '正在更新密码' : changed ? '进入工作空间' : '更新密码并继续' }}</button>
-      <p class="ng-form-note">更新后旧会话及旧恢复申请会失效，本浏览器使用新会话继续工作。</p>
+      <button class="ng-primary" type="submit" :disabled="submitting">
+        <span v-if="submitting" class="ng-spinner" aria-hidden="true" />{{ submitting ? '正在更新密码' : changed ? '进入工作空间' : '更新密码并继续' }}
+        <ArrowRight v-if="!submitting" class="ng-icon ng-arrow" aria-hidden="true" />
+      </button>
+      <p v-if="!changed" class="ng-form-note">修改后，本浏览器会保持登录。其他设备需重新登录，之前的找回密码申请也会失效。</p>
     </form>
   </div>
 </template>

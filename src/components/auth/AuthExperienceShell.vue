@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { KeyRound, UserPlus } from '@lucide/vue'
 import AuthBrandScene from './AuthBrandScene.vue'
+import { prepareWelcomeSeal } from '@/components/aurora/instrument/motion'
 import './auth-experience.css'
 const route = useRoute()
 const router = useRouter()
@@ -38,7 +39,7 @@ watch(() => route.name, async () => {
             <span class="ng-tab-label"><UserPlus class="ng-icon" aria-hidden="true" /><span class="ng-tab-text">申请账号</span></span>
           </RouterLink>
         </nav>
-        <main id="auth-content" ref="formRegion" class="ng-form-region" tabindex="-1"><slot /></main>
+        <main id="auth-content" ref="formRegion" class="ng-form-region" tabindex="-1" @input="route.name === 'login' && prepareWelcomeSeal()"><slot /></main>
         <footer class="ng-panel-footer">华登集团 · 统一身份入口</footer>
       </section>
     </div>

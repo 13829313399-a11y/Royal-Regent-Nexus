@@ -1,10 +1,28 @@
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AuthMeResponse } from '@/api/auth'
-import { applyDefaultLanding, resolvePostLoginRedirect } from '../postLoginRedirect'
+import { applyDefaultLanding, logoutToLogin, resolvePostLoginRedirect } from '../postLoginRedirect'
 
 const EmptyView = defineComponent({ template: '<div />' })
+
+describe('logout when the login route cannot open', () => {
+  it.each([true, false])('warns locally and preserves unsaved work when declined (offline=%s)', async offline => {
+    const router = createTestRouter()
+    await router.push('/')
+    router.beforeEach(() => {
+      if (offline) throw new Error('login chunk unavailable')
+      return false
+    })
+    router.onError(() => {})
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    try {
+      await logoutToLogin(router, { logout: async () => { if (offline) throw new Error('offline') } })
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining(offline ? '未能确认退出' : '已退出登录'))
+      expect(router.currentRoute.value.path).toBe('/')
+    } finally { confirm.mockRestore() }
+  })
+})
 
 function createTestRouter() {
   return createRouter({
