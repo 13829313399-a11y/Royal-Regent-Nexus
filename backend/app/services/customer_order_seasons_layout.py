@@ -15,6 +15,8 @@ from openpyxl.worksheet.formula import ArrayFormula
 
 SHEETS = ('ITEM表', '接单表', '正单评审表')
 INACTIVE = {'取消单', '取消订单', '已走货订单', '已走货'}
+WORLD_MARKET_BASE_SKU = 'W81626'
+WORLD_MARKET_RESERVATION_SKU = 'W81626-02'
 
 
 def text(value):
@@ -56,13 +58,143 @@ def entries(sheet, *, active=True):
         if not qf and re.fullmatch(r'QF\d+(?:-\d+)?', reference) and not po_value:
             qf = reference
         result.append(dict(cell=sheet.cell(r, product), po=po_value, ref=reference,
-                           product=sku, qf=qf, quantity=sheet.cell(r, qty)))
+                           product=sku, qf=qf, quantity=sheet.cell(r, qty),
+                           customer=sheet.cell(r, product - 1).value))
     return result
 
 
 def note(row, message):
     from .customer_order_unified import _issue
-    row.setdefault('issues', []).append(_issue('warning', 'seasons_reservation', 'row', message))
+    issues = row.setdefault('issues', [])
+    if not any(issue.get('code') == 'seasons_reservation' and issue.get('message') == message for issue in issues):
+        issues.append(_issue('warning', 'seasons_reservation', 'row', message))
+
+
+def _customer_key(value):
+    name = ' '.join(re.sub(r'[.,]', ' ', text(value).upper()).split())
+    if name == 'WORLD MARKET MANAGEMENT SERVICES LLC':
+        return 'WORLD MARKET'
+    if name.startswith('WORLD MARKET '):
+        return name
+    return re.sub(r' (?:INC|LLC)$', '', name)
+
+
+def _world_market_variant(workbook, qf, existing):
+    """Match the documented SKU alias within one explicit QF and customer."""
+    base, variant = WORLD_MARKET_BASE_SKU, WORLD_MARKET_RESERVATION_SKU
+    paired = {}
+    for name in SHEETS:
+        sheet = workbook[name]
+        records = existing if name == 'ITEM表' else entries(sheet, active=False)
+        same_qf = [entry for entry in records if entry['qf'] == qf]
+        candidates = [entry for entry in same_qf if entry['product'].startswith(base + '-')]
+        if not candidates:
+            continue
+        if len(candidates) != 1:
+            return {}, '对应多条预备单或排期货号版本'
+        match = candidates[0]
+        if match['cell'].row >= boundary(sheet) or any(entry['product'] == base for entry in same_qf):
+            return {}, '排期货号存在历史或跨表冲突'
+        if match['product'] != variant or _customer_key(match['customer']) != 'WORLD MARKET':
+            return {}, '预备单货号或客名与已确认对应关系不一致'
+        paired[name] = match
+    if paired and len(paired) != len(SHEETS):
+        return {}, '预备单在三张表中未对应'
+    return paired, ''
+
+
+def _world_market_quantities(entry, active_items, qf):
+    """Read the original quantity and balance from known sheet formulas only."""
+    from .customer_order_unified import _number
+    from .huaxing_order_legacy.edu_grouped_export import reservation_balance
+    value = entry['quantity'].value
+    balance = reservation_balance(value)
+    if balance is not None or not isinstance(value, str) or not value.startswith('='):
+        return balance, balance
+    expression = re.sub(r'\s+', '', value[1:])
+    match = re.fullmatch(r'(\(+)([+\-\d.]+)((?:\)-K[1-9][0-9]*)+)', expression, re.I)
+    if not match:
+        return None, None
+    base = reservation_balance('=' + match[2])
+    references = re.findall(r'K([1-9][0-9]*)', match[3], re.I)
+    if base is None or len(references) != len(match[1]) or len(set(references)) != len(references):
+        return None, None
+    sheet = entry['cell'].parent
+    deductions = {
+        str(item['cell'].row): _number(item['quantity'].value)
+        for item in active_items
+        if item['po'] and not item['qf'] and item['product'] in {WORLD_MARKET_BASE_SKU, WORLD_MARKET_RESERVATION_SKU}
+        and _customer_key(item['customer']) == 'WORLD MARKET'
+        and text(sheet.cell(item['cell'].row, 3).value).upper() == qf
+    }
+    if any(deductions.get(ref) is None or deductions[ref] <= 0 for ref in references):
+        return None, None
+    return base, base - sum(deductions[ref] for ref in references)
+
+
+def _world_market_reimport(workbook, row, existing):
+    from .customer_order_unified import _number
+    if (text(row.get('product_no')).upper() != WORLD_MARKET_BASE_SKU
+            or _customer_key(row.get('customer_name')) != 'WORLD MARKET'):
+        return False, ''
+    qf = text(row.get('po_no')).upper()
+    paired, reason = _world_market_variant(workbook, qf, existing)
+    if reason:
+        return True, f'{qf} / {WORLD_MARKET_BASE_SKU} 的{reason}，本次 QF 另列待补资料，不新增预备单。'
+    if not paired:
+        return False, ''
+    end = boundary(workbook['ITEM表'])
+    active = [entry for entry in existing if entry['cell'].row < end]
+    prior, _ = _world_market_quantities(paired['ITEM表'], active, qf)
+    if prior is None or prior != _number(row.get('quantity')):
+        return True, (f'{qf} / {WORLD_MARKET_RESERVATION_SKU} 的原预备数量不同或无法核实，'
+                      '保留排期余量，本次 QF 另列待补资料，不重复新增。')
+    return True, ''
+
+
+def _reservation_link(workbook, row, existing):
+    from .customer_order_unified import _number
+    qf = text(row.get('_seasons_qf')).upper()
+    sku = text(row.get('product_no')).upper()
+    qty = _number(row.get('quantity'))
+    if not qf or not row.get('_seasons_explicit_qf') or not text(row.get('po_no')) or not qty or qty < 0:
+        return {}, ''
+
+    item = workbook['ITEM表']
+    item_boundary = boundary(item)
+    active = [entry for entry in existing if entry['cell'].row < item_boundary]
+    exact = [entry for entry in active if entry['qf'] == qf and entry['product'] == sku]
+    customer = _customer_key(row.get('customer_name'))
+    world_market = customer == 'WORLD MARKET' and sku in {WORLD_MARKET_BASE_SKU, WORLD_MARKET_RESERVATION_SKU}
+    paired = {}
+    if exact:
+        for name in SHEETS:
+            candidates = exact if name == 'ITEM表' else [entry for entry in entries(workbook[name])
+                                                         if entry['qf'] == qf and entry['product'] == sku]
+            if len(candidates) != 1:
+                return {}, f'{qf} / {sku} 在三张表中的预备单未唯一对应，本次只新增正式单，不扣数。'
+            paired[name] = candidates[0]
+    elif world_market and sku == WORLD_MARKET_BASE_SKU:
+        paired, reason = _world_market_variant(workbook, qf, existing)
+        if reason:
+            return {}, f'{qf} / {sku} 的{reason}，本次只新增正式单，不扣数。'
+    if not paired:
+        other_qfs = sorted({entry['qf'] for entry in active if entry['qf'] and entry['qf'] != qf
+                            and entry['product'] == sku and customer and _customer_key(entry['customer']) == customer})
+        if other_qfs:
+            return {}, f'正式 PO 引用 {qf}，当前排期同货号 {sku} 的预备单为 {"、".join(other_qfs)}，单号不同，本次不扣数。'
+        return {}, ''
+    item_entry = paired['ITEM表']
+    value = item_entry['quantity'].value
+    if world_market:
+        if any(_customer_key(entry['customer']) != customer for entry in paired.values()):
+            return {}, f'{qf} / {sku} 的预备单客名不一致，本次只新增正式单，不扣数。'
+        _, balance = _world_market_quantities(item_entry, active, qf)
+        if balance is None or balance < qty:
+            return {}, f'{qf} / {item_entry["product"]} 的预备余量不足或无法核实，本次只新增正式单，不扣数。'
+    elif not (isinstance(value, str) and value.startswith('=')) and _number(value) is None:
+        return {}, f'{qf} / {sku} 的预备余量无法核实，本次只新增正式单，不扣数。'
+    return paired, ''
 
 
 def _old_filename_entries(existing, row):
@@ -99,15 +231,26 @@ def hold_old_filename_rows(workbook, rows):
 def annotate(workbook, rows):
     """Expose existing-row and explicit-link behavior before generation."""
     existing = entries(workbook['ITEM表'], active=False)
+    batch_reservations = {(text(row.get('po_no')).upper(), text(row.get('product_no')).upper())
+                          for row in rows if row.get('order_type') == 'QF预备单'}
     for row in rows:
         sku, po = text(row.get('product_no')).upper(), text(row.get('po_no')).upper()
         matches = [e for e in existing if e['product'] == sku and e['po'] == po and po]
         if not matches and _old_filename_entries(existing, row):
             note(row, _OLD_FILENAME_NOTICE)
+        if not matches and row.get('order_type') == 'QF预备单':
+            _, diagnostic = _world_market_reimport(workbook, row, existing)
+            if diagnostic:
+                note(row, diagnostic)
         if matches:
             note(row, '当前排期已有此单及货号；相同单据不重复新增、不重复扣预备数量。差异保留提醒。')
-        if row.get('order_type') == '正式PO' and not row.get('_seasons_explicit_qf'):
-            note(row, '未从本产品原单识别到唯一 QF 号；可生成正式单，不猜测或扣减其他预备单。')
+        if row.get('order_type') == '正式PO':
+            if not row.get('_seasons_explicit_qf'):
+                note(row, '未从本产品原单识别到唯一 QF 号；可生成正式单，不猜测或扣减其他预备单。')
+            elif not matches and (text(row.get('_seasons_qf')).upper(), sku) not in batch_reservations:
+                _, diagnostic = _reservation_link(workbook, row, existing)
+                if diagnostic:
+                    note(row, diagnostic)
         if any(e['qf'] and e['ref'] != e['qf'] for e in matches):
             note(row, '排期 SO 与客户 QF 不一致；按本次原单及排期 P/O 号校正对应 SO，保留人工价格和其他资料。')
 
@@ -363,6 +506,14 @@ def export_rows(workbook, rows):
             pending.append(row)
             note(row, _OLD_FILENAME_NOTICE)
             continue
+        if is_qf and not matches:
+            reuse, diagnostic = _world_market_reimport(workbook, row, all_existing)
+            if reuse:
+                if diagnostic:
+                    row['_seasons_world_market_qf_hold'] = diagnostic
+                    pending.append(row)
+                    note(row, diagnostic)
+                continue
         if matches:
             if len(matches) == 1 and matches[0]['cell'].row < boundary(workbook['ITEM表']):
                 match = matches[0]
@@ -383,31 +534,16 @@ def export_rows(workbook, rows):
             pending.append(row)
             note(row, '排期已有此单但数量/身份不同；原行和预备余量保留，差异另列待补资料。')
             continue
-        qf = text(row.get('_seasons_qf')).upper()
-        linked = [e for e in entries(workbook['ITEM表']) if e['qf'] == qf and e['product'] == sku]
-        can_link = bool(po) and not is_qf and row.get('_seasons_explicit_qf') and len(linked) == 1 and (_number(row.get('quantity')) or 0) > 0
-        paired = {}
-        if can_link:
-            for name in SHEETS:
-                candidates = [e for e in entries(workbook[name]) if e['qf'] == qf and e['product'] == sku]
-                if len(candidates) != 1:
-                    can_link = False
-                    break
-                paired[name] = candidates[0]
-            value = linked[0]['quantity'].value
-            if not (isinstance(value, str) and value.startswith('=')) and _number(value) is None:
-                can_link = False
-            if isinstance(value, ArrayFormula):
-                can_link = False
-        if can_link:
+        paired, diagnostic = ({}, '') if is_qf else _reservation_link(workbook, row, all_existing)
+        if paired:
             for name in SHEETS:
                 _move_to_formal(workbook, workbook[name], paired[name])
         elif not is_qf:
-            note(row, 'QF 关系或余量未能唯一确认，本次只新增正式单，不扣其他预备单。')
+            note(row, diagnostic or 'QF 关系或余量未能唯一确认，本次只新增正式单，不扣其他预备单。')
         numbers = {}
         for name in SHEETS:
             sheet = workbook[name]
-            after = paired[name]['cell'].row if can_link else None
+            after = paired[name]['cell'].row if paired else None
             n = _append(workbook, sheet, reservation=is_qf, after=after)
             numbers[name] = n
             if name == 'ITEM表':
@@ -415,11 +551,15 @@ def export_rows(workbook, rows):
                 write_extras(sheet, n, row)
             else:
                 _write_summary_row(sheet, n, row, item_row=numbers['ITEM表'], item_sheet=workbook['ITEM表'])
+            if is_qf:
+                # Keep new reservations at the workbook's fixed height after text fitting.
+                sheet.row_dimensions[n].height = 25
             _mark_generated_row(sheet, n)
         _prices(workbook, row, numbers)
-        if can_link:
+        if paired:
             cell = paired['ITEM表']['quantity']
-            expression = cell.value[1:] if isinstance(cell.value, str) else _number_text(_number(cell.value))
+            value = cell.value
+            expression = value[1:] if isinstance(value, str) and value.startswith('=') else _number_text(_number(value))
             cell.value = f'=({expression})-K{numbers["ITEM表"]}'
             # Exact links avoid key-based lookups going blank on a source typo.
             for name in SHEETS[1:]:
@@ -448,10 +588,22 @@ def write_pending_rows(workbook, pending):
         for c, header in ((30, '本次原单单价HKD'), (31, '本次原单金额HKD'), (32, '来源文件'), (33, '本次关联QF')):
             sheet.cell(3, c, header)
         for row in pending:
+            source = text(row.get('source_file_name') or row.get('source_po_file_name'))
+            reason = row.get('_seasons_world_market_qf_hold')
+            if reason and source and any(
+                sheet.cell(r, 2).value == 'QF预备单'
+                and text(sheet.cell(r, 6).value).upper() == text(row.get('po_no')).upper()
+                and text(sheet.cell(r, 8).value).upper() == WORLD_MARKET_BASE_SKU
+                and _number(sheet.cell(r, 11).value) == _number(row.get('quantity'))
+                and text(sheet.cell(r, 32).value) == source
+                and text(sheet.cell(r, 33).value).upper() == text(row.get('_seasons_qf')).upper()
+                for r in range(4, sheet.max_row + 1)
+            ):
+                continue
             n = max(4, sheet.max_row + 1)
             _write_item_row(sheet, n, row)
-            sheet.cell(n, 29, '同单存在不同记录；未覆盖原订单、未重复扣预备数量，也未计入三表合计。')
+            sheet.cell(n, 29, reason or '同单存在不同记录；未覆盖原订单、未重复扣预备数量，也未计入三表合计。')
             sheet.cell(n, 30, _number(row.get('unit_price_hkd')))
             sheet.cell(n, 31, _number(row.get('amount_hkd')))
-            sheet.cell(n, 32, text(row.get('source_file_name') or row.get('source_po_file_name'))).data_type = 's'
+            sheet.cell(n, 32, source).data_type = 's'
             sheet.cell(n, 33, text(row.get('_seasons_qf'))).data_type = 's'
