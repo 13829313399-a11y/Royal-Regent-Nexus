@@ -1,6 +1,6 @@
 ---
 name: visual-qa-loop
-description: Verify Royal Regent Nexus frontend appearance and interactions with Chrome DevTools MCP; for new modules and substantial redesigns, require a separate independent design review and rework of material visual defects. Skip backend-only, documentation and workflow configuration.
+description: Verify Royal Regent Nexus frontend appearance and interactions in a real browser, including changes driven by configuration. For quick checks, prefer the current client's built-in browser when available. Prefer Chrome DevTools MCP for deep debugging and formal technical QA of new modules or substantial redesigns. These larger changes also require independent design review and rework of material visual defects. Skip backend, documentation and workflow changes with no effect on appearance or interaction.
 ---
 
 # Visual QA Loop
@@ -10,16 +10,17 @@ Follow [AGENTS.md](../../../AGENTS.md), [DESIGN.md](../../../DESIGN.md) §17, an
 ## 1. Establish the actual test environment
 
 - Read affected package scripts, route, acceptance criteria, account/factory context and design brief/reference. Reuse an appropriate local server after confirming source and port; use the existing loopback-bound dev command when authorized and necessary.
-- Use Chrome DevTools MCP and its current schemas. It replaces Browser/IAB-first and automatic Playwright fallback routing. Playwright CLI Skill is only used on explicit user request; existing automatic tests retain their purpose. Do not install another plugin/MCP/package merely for this workflow.
-- On tool/environment failure, follow WORKFLOWS.md, state specific limitations and unverified items; continue independent work without silently switching tools. Reuse equivalent current-route evidence.
+- Follow the [browser selection rules](../../../docs/frontend/WORKFLOWS.md#浏览器选择). Respect user and module requirements. For previews, annotations and local visual checks, prefer the current client's built-in browser when available. Prefer Chrome DevTools MCP for detailed diagnostics, emulation, isolated sessions and formal technical QA of new modules or substantial redesigns.
+- If a tool fails, report the failure. Switch only when permitted and able to obtain the required evidence. State the switch, recheck version, origin, route, role, factory and state, and reuse only matching evidence. Mark blocked checks UNVERIFIED, including any that mandate an unavailable tool. Continue independent checks.
+- Do not install tools, change global settings or broaden access for QA without authorization. Use Playwright CLI only on explicit user request. Keep existing automated tests and verify the rendered page separately.
 
 ## 2. Technical QA (DESIGN.md §17.1)
 
-- `list_pages` identifies the relevant page; reuse or `new_page` for the exact URL, retain returned pageId, use `navigate_page` to navigate/reload. Read `take_snapshot` before targeting UIDs; exercise `click`, `fill_form`, `press_key` as relevant; refresh snapshot after transitions. `evaluate_script` may inspect identity, geometry, focus and viewport read-only.
-- Inspect `list_console_messages` and `list_network_requests`; inspect individual messages/requests as needed, distinguishing expected from unexplained failures. DOM alone does not prove visual quality.
-- Select viewports from DESIGN.md §17 and page contract: new/major ordinary pages cover required breakpoint matrix plus actual desktop such as 1366×768 or 1440×900, add 1920×1080 when useful; fixed-width workspaces verify minimum and fallback; small fixes target relevant widths. Record actual innerWidth/innerHeight; when using emulate include continuing settings and reduced-motion preferences.
-- Exercise changed interactions and a main journey, covering relevant loading/empty/error/permission/read-only/long-text states available in authorized test conditions. Verify keyboard/focus, contrast, scrolling, overlays and reduced motion/transparency as relevant. Mark unavailable states unverified.
-- Capture `take_screenshot` evidence. Save only to permitted paths; if denied omit filePath for inline evidence and report unsaved. Do not widen permissions or change tools to bypass restrictions.
+- Apply the [shared acceptance criteria](../../../docs/frontend/WORKFLOWS.md#浏览器验收与结束条件) with the selected browser's actual capabilities. The workflow includes separate Chrome DevTools MCP instructions. A quick preview alone cannot establish a technical pass.
+- Open the real route, confirm the expected content and inspect unexpected blank regions. Keep the same page context through the journey and refresh element references after transitions. For concurrent roles or factories, verify session isolation and identity separately.
+- Use the project breakpoint matrix and business desktop sizes for new or substantially redesigned ordinary pages. Check minimum width and fallback for fixed workspaces, affected widths for small fixes. Record actual content viewport dimensions and verify active emulation settings.
+- Exercise changed interactions and a main journey. Check relevant loading, empty, error, permission, read-only and long-text states, keyboard and focus, contrast, scrolling, overlays and reduced motion or transparency. Inspect console and network results, distinguishing expected failures from unexplained errors. Mark inaccessible states or missing checks UNVERIFIED.
+- Capture representative screenshots. Save only where authorized and permitted, or report inline evidence as unsaved when allowed. Never bypass a path restriction. Document defects, fix within scope and recheck the affected route, state, viewport and actions. Report technical results separately from design review.
 
 ## 3. Independent design review (DESIGN.md §17.2)
 

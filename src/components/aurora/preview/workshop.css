@@ -1,0 +1,145 @@
+.mo-work {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 6em 4em #1b365438);
+}
+/* Double the raster surface of filtered SVG on standard-density screens at rest.
+   Scaling from the bottom right keeps the larger source outside the scrollable edges. */
+@media (max-resolution: 1.49dppx) {
+  :is(.st-row, .mp-frame[data-phase='open'], figure) .mo-work {
+    inset: auto 0 0 auto;
+    width: 200%;
+    height: 200%;
+    transform: scale(0.5);
+    transform-origin: 100% 100%;
+    filter: drop-shadow(0 12em 8em #1b365438);
+  }
+}
+.mo-work g {
+  transform-box: view-box;
+}
+.tool-press {
+  transform-origin: 80px 80px;
+  transform: rotate(calc(-6deg + 6deg * var(--hinge, 0))) rotateY(calc(7deg * var(--leaf1, 0)));
+}
+.die-left {
+  transform: translateX(calc(9px - 63px * var(--hinge, 0)));
+}
+.die-right {
+  transform: translateX(calc(-7px + 53px * var(--hinge, 0)));
+}
+.die-rails {
+  transform-origin: 80px 80px;
+  transform: scaleX(calc(1 + 0.78 * var(--hinge, 0)));
+}
+.die-insert {
+  transform-origin: 81px 82px;
+  opacity: clamp(0, calc(var(--hinge, 0) * 4), 1);
+  transform: translateY(calc(-22px * var(--leaf2, 0))) rotate(calc(40deg * var(--leaf2, 0)));
+}
+.tool-board {
+  transform-origin: 80px 80px;
+  transform: rotate(calc(9deg - 15deg * var(--hinge, 0))) translateX(calc(-36px * var(--hinge, 0)))
+    rotateY(-11deg);
+}
+.job-clip {
+  transform-origin: 80px 12px;
+  transform: rotateX(calc(-53deg * var(--hinge, 0)));
+}
+.job-sheet {
+  transform-origin: 80px 80px;
+  transform: translate(calc(96px * var(--leaf1, 0)), calc(-7px * var(--leaf1, 0)))
+    rotate(calc(16deg * var(--leaf1, 0)));
+  filter: drop-shadow(0 2px 2px #072d3b44);
+}
+.job-nut {
+  transform-origin: 120px 112px;
+  transform: translate(calc(35px * var(--leaf2, 0)), calc(12px * var(--leaf2, 0)))
+    rotate(calc(68deg * var(--leaf2, 0)));
+}
+.job-tick {
+  stroke-dasharray: 1;
+  stroke-dashoffset: calc(1 - clamp(0, var(--leaf2, 0) * 2 - var(--order) * 0.5, 1));
+}
+.qc-tag {
+  transform-origin: 80px 80px;
+  opacity: var(--hinge, 0);
+  transform: translateX(calc(8px - 26px * var(--hinge, 0))) rotate(-8deg);
+}
+.qc-loupe {
+  transform-origin: 64px 63px;
+  transform: translate(
+      calc(3px - 26px * var(--hinge, 0) + 79px * var(--leaf2, 0)),
+      calc(2px + 3px * var(--hinge, 0))
+    )
+    rotate(calc(-3deg + 12deg * var(--hinge, 0))) scale(calc(1 - 0.13 * var(--spread, 0)));
+}
+.qc-reticle {
+  opacity: calc(1 - var(--leaf2, 0));
+}
+.qc-light {
+  transform: translateX(calc(72px * var(--leaf2, 0)));
+  filter: drop-shadow(0 0 3px #00edcd);
+}
+.qc-pass {
+  stroke-dasharray: 1;
+  stroke-dashoffset: calc(1 - clamp(0, var(--leaf2, 0) * 2.5 - 1.5, 1));
+  filter: drop-shadow(0 0 3px #12c4c9);
+}
+.qc-glint {
+  transform: translateX(calc(var(--glint, 0) * 6px));
+}
+.tool-fabric {
+  transform-origin: 80px 80px;
+  transform: translateX(-8px) rotate(-14deg) scale(0.91);
+}
+.cloth,
+.roll {
+  transform: translateY(calc(-16px * var(--hinge, 0)));
+}
+.cloth {
+  transform-origin: 40px 60px;
+  transform: translateY(calc(-16px * var(--hinge, 0))) scaleY(calc(0.65 + 0.67 * var(--hinge, 0)));
+}
+.shears {
+  transform: translate(calc(19px - 70px * var(--leaf1, 0)), calc(-8px * var(--hinge, 0)));
+}
+.blade {
+  transform-origin: 0 0;
+  transform: rotate(calc(12deg * var(--snip, 0)));
+}
+
+.tool-uv {
+  transform-origin: 80px 80px;
+  transform: rotate(-6deg) scale(0.92);
+}
+.uv-hood {
+  transform: translateY(calc(-25px * var(--hinge, 0)));
+}
+.uv-carriage {
+  transform: translateX(calc(66px * var(--leaf1, 0)));
+  filter: drop-shadow(0 2px 3px #ad5aff);
+}
+.uv-sheet {
+  transform: translate(calc(-7px * var(--leaf2, 0)), calc(15px * var(--leaf2, 0)));
+}
+.tool-paint {
+  transform-origin: 80px 80px;
+  transform: rotate(7deg) scale(0.88);
+}
+.paint-tin {
+  transform: translateX(calc(-40px * var(--hinge, 0)));
+}
+.paint-lid {
+  transform-origin: 79px 46px;
+  transform: translateY(calc(-39px * var(--hinge, 0))) rotate(calc(-15deg * var(--hinge, 0)));
+}
+.paint-chip {
+  transform-origin: 96px 125px;
+  opacity: var(--hinge, 0);
+  transform: translateX(calc(22px * var(--hinge, 0)))
+    rotate(calc((var(--n) * 24deg - 13deg) * var(--leaf1, 0)));
+}

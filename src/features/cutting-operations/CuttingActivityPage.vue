@@ -20,7 +20,7 @@ const rowKey=(row:ActivityRow)=>`${row.source}:${row.id}:${row.version}`
 const source=ref(props.initialSource??''),query=ref(''),orderQuery=ref(''),month=ref(''),result=ref<Page<ActivityRow>>(),busy=ref(false),error=ref('')
 const applied=ref({source:source.value,q:'',order_q:'',month:undefined as string|undefined})
 type ActivityQuery=typeof applied.value & {page:number;expected_token?:string}
-type FocusTrigger={button:HTMLElement;onFailure:boolean}
+type FocusTrigger={button:HTMLElement;onFailure:boolean;restoreOnSuccess?:boolean}
 const failedQuery=ref<ActivityQuery>(),readingTarget=ref<ActivityQuery & {retry:boolean;expiredBasis:boolean}>(),staleResult=ref(false),restartRequired=ref(false)
 const firstPageFailed=ref(false)
 const lastSuccessAt=ref<string>()
@@ -52,11 +52,10 @@ function link(row:ActivityRow){
   const target=cuttingDestination(row.line_id,row.business_day?.slice(0,7)??'',row.source==='production'?'reporting':row.source==='warehouse'?'materials':row.source==='material'?(row.action==='price'||row.action==='allocate'?'costs':'materials'):'planning',row.source==='production'?'report':row.source==='warehouse'?'warehouse':row.source==='material'?'usage':undefined,row.document_id)
   return {...target,query:{...target.query,...(row.business_day?{day:row.business_day}:{})}}
 }
-async function load(page=1,apply=false,keyboardTrigger?:HTMLElement){
+async function load(page=1,apply=false,focusTrigger?:FocusTrigger){
   const filters=apply?{source:source.value,q:query.value,order_q:orderQuery.value,month:month.value||undefined}:applied.value
   if(apply)page=1
   const token=page>1?result.value?.token:undefined
-  const focusTrigger=keyboardTrigger?{button:keyboardTrigger,onFailure:true}:undefined
   await read({...filters,page,expected_token:token},false,focusTrigger,!apply)
 }
 async function read(request:ActivityQuery,retry=false,focusTrigger?:FocusTrigger,keepFirstPageResult=false){
@@ -106,6 +105,7 @@ async function read(request:ActivityQuery,retry=false,focusTrigger?:FocusTrigger
     cleanupFocus()
     if(restoreFocus&&focusTrigger&&alive&&ticket===generation&&(document.activeElement===document.body||document.activeElement===focusTrigger.button)){
       if(succeeded&&retry)resultRegion.value?.focus({preventScroll:true})
+      if(succeeded&&focusTrigger.restoreOnSuccess)focusTrigger.button.focus({preventScroll:true})
       if(focusTrigger.onFailure&&failedQuery.value)retryAlert.value?.querySelector<HTMLButtonElement>('button')?.focus({preventScroll:true})
     }
   }
@@ -115,7 +115,9 @@ function focusedButton(event:MouseEvent){
   if(button instanceof HTMLElement&&button===document.activeElement)return button
 }
 function refresh(event:MouseEvent){
-  if(!busy.value)void load(1,false,props.embedded&&event.detail===0?focusedButton(event):undefined)
+  if(busy.value)return
+  const button=props.embedded&&event.detail===0?focusedButton(event):undefined
+  void load(1,false,button?{button,onFailure:true}:undefined)
 }
 function retry(event:MouseEvent){
   if(!failedQuery.value||busy.value)return
@@ -123,7 +125,11 @@ function retry(event:MouseEvent){
   const button=keyboard||props.embedded?focusedButton(event):undefined
   void read({...failedQuery.value},true,button?{button,onFailure:keyboard}:undefined)
 }
-function clearFilters(){source.value=props.initialSource??'';query.value='';orderQuery.value='';month.value='';void load(1,true)}
+function clearFilters(event:MouseEvent){
+  const button=focusedButton(event)
+  source.value=props.initialSource??'';query.value='';orderQuery.value='';month.value=''
+  void load(1,true,button?{button,onFailure:true,restoreOnSuccess:true}:undefined)
+}
 onMounted(()=>void load());onBeforeUnmount(()=>{alive=false;generation++;for(const cleanup of focusCleanups)cleanup()})
 watchCuttingWorkspace(()=>void load())
 </script>
@@ -131,7 +137,7 @@ watchCuttingWorkspace(()=>void load())
   <section :class="embedded?'cutting-overview':'cutting-page cutting-overview'">
     <PageHeader v-if="!embedded" title="操作日志" description="追溯原单、版本、操作人及更正依据；仅展示当前权限可查看的业务记录。" />
     <SectionPanel title="业务操作与关联记录" class="cutting-content-panel">
-      <form class="cutting-activity-filters" @submit.prevent="load(1,true)">
+      <form class="cutting-activity-filters" :class="{'cutting-activity-standalone-filters':!embedded}" @submit.prevent="load(1,true)">
         <label :for="`${filterId}-source`">业务来源<select :id="`${filterId}-source`" v-model="source" name="source"><option value="">全部授权来源</option><option v-for="(label,key) in sources" :key="key" :value="key">{{label}}</option></select></label>
         <label :for="`${filterId}-order`">订单号／货号<input :id="`${filterId}-order`" v-model="orderQuery" name="order_q" maxlength="80" /></label>
         <div class="cutting-activity-more">

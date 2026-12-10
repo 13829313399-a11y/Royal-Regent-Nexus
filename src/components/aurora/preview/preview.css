@@ -1,0 +1,392 @@
+.mp-shelf {
+  position: relative;
+  isolation: isolate;
+}
+.mp-frame.mp-prime {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: min(95vw, 840px);
+  height: 216px;
+  opacity: 0.004;
+  overflow: hidden;
+  pointer-events: none;
+}
+.mp-prime .mp-object {
+  width: 160px;
+  height: 160px;
+}
+.mp-mark {
+  position: absolute;
+  inset: 30%;
+  width: 40%;
+  height: 40%;
+  opacity: 0;
+  stroke-width: 1.45;
+}
+.mp-shelf .st-row[data-presenting='true'] .st-row-symbol > .mo {
+  visibility: hidden;
+}
+.mp-shelf .st-row[data-presenting='true'] .mp-frame.mp-prime {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: min(95vw, 840px);
+  height: 216px;
+  opacity: 0.004;
+  overflow: hidden;
+  pointer-events: none;
+}
+.mp-prime .mp-object {
+  width: 160px;
+  height: 160px;
+}
+.mp-mark {
+  opacity: 0.48;
+}
+.mp-shelf .st-row[data-presenting='true'] {
+  border-color: color-mix(in srgb, var(--accent) 44%, white);
+}
+.mp-shelf div.st-row-main .mo {
+  filter: saturate(0.48);
+}
+.mp-frame {
+  position: absolute;
+  z-index: 4;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  --wash: color-mix(in srgb, var(--hue) 21%, white);
+  --ice: color-mix(in srgb, var(--hue) 4%, white);
+}
+.mp-frame:is([data-phase='opening'], [data-phase='closing']) :is(.mp-object, .mp-glass) {
+  will-change: transform, opacity;
+}
+.mp-frame[data-active='true'] {
+  z-index: 5;
+}
+.mp-frame[data-active='true'] .mp-glass {
+  pointer-events: auto;
+}
+.mp-glass {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: stretch;
+  transform-origin: var(--anchor) top;
+  opacity: 0;
+  isolation: isolate;
+  border-radius: 23px;
+  color: #10243a;
+  /* A fixed glaze keeps the header legible on dismissal without re-blurring it on every frame. */
+  background: linear-gradient(113deg, var(--ice), #fff 32%, #fff 68%, var(--ice));
+  box-shadow:
+    0 18px 44px -18px #132d5342,
+    0 5px 12px -7px #10233720,
+    0 0 0 1px color-mix(in srgb, var(--hue) 19%, #f1f3f9),
+    inset 0 1px 1px #fff;
+}
+.mp-frame[data-side='above'] .mp-glass {
+  transform-origin: var(--anchor) bottom;
+}
+.mp-frame[data-flip='true'] .mp-glass {
+  flex-direction: row-reverse;
+}
+.mp-glass::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border: 1px solid #fffd;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.mp-glass::after {
+  content: '';
+  position: absolute;
+  left: var(--anchor);
+  top: 0;
+  width: 13px;
+  height: 13px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: white;
+  border-top: 1px solid #cedbed;
+  border-left: 1px solid #cedbed;
+}
+.mp-frame[data-side='above'] .mp-glass::after {
+  top: 100%;
+  transform: translate(-50%, -50%) rotate(225deg);
+}
+.mp-stage {
+  position: relative;
+  flex: 0 0 31%;
+  overflow: hidden;
+  border-radius: inherit;
+  background: radial-gradient(ellipse at center, var(--wash), transparent 70%);
+}
+.mp-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(color-mix(in srgb, var(--hue) 26%, transparent) 0.7px, transparent 0.9px) 0
+    0/15px 15px;
+  mask-image: radial-gradient(ellipse, #000 22%, transparent 69%);
+}
+.mp-stage::after {
+  content: '';
+  position: absolute;
+  left: 14%;
+  top: 8%;
+  width: 72%;
+  height: 84%;
+  border: 1px solid color-mix(in srgb, var(--hue) 13%, transparent);
+  border-radius: 50%;
+  transform: rotate(-12deg);
+  box-shadow:
+    0 0 0 11px #ffffff59,
+    0 0 0 12px color-mix(in srgb, var(--hue) 7%, transparent);
+}
+.mp-object {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform-origin: center;
+  z-index: 2;
+}
+.mp-object::before {
+  content: '';
+  position: absolute;
+  bottom: 1%;
+  left: 7%;
+  width: 86%;
+  height: 18%;
+  opacity: var(--lift);
+  background: radial-gradient(ellipse, #142d5e39, transparent 67%);
+  /* The radial falloff supplies the soft shadow without a second filter pass. */
+}
+.mp-copy {
+  flex: 1;
+  min-width: 0;
+  align-self: center;
+  padding: 10px 3.4% 10px 1.2%;
+  opacity: var(--detail);
+  transform: translateY(calc(7px * (1 - var(--detail))));
+}
+.mp-frame[data-flip='true'] .mp-copy {
+  padding: 10px 1.2% 10px 3.4%;
+}
+.mp-caption {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 650;
+  color: var(--hue);
+}
+.mp-caption span + span {
+  border-left: 1px solid #cdd7e3;
+  padding-left: 11px;
+  color: #506477;
+  font-weight: 500;
+}
+.mp-copy h3 {
+  margin: 7px 0 19px;
+  color: #0e2339;
+  font-size: clamp(21px, 2.1cqi, 29px);
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+  font-weight: 700;
+}
+.mp-copy ul {
+  display: flex;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.mp-copy li {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  line-height: 1.4;
+  padding-right: 3%;
+}
+.mp-copy li + li {
+  padding-left: 3%;
+  border-left: 1px solid #e0e7ef;
+}
+.mp-copy li:last-child {
+  padding-right: 0;
+}
+.mp-copy strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #172d43;
+  font-size: 15px;
+  font-weight: 660;
+}
+.mp-copy strong svg {
+  color: var(--hue);
+  flex: none;
+}
+.mp-copy p {
+  color: #485e72;
+  font-size: clamp(13px, 1.27cqi, 15px);
+  line-height: 1.6;
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+.mp-frame[data-compact='true'] .mp-stage {
+  flex-basis: 28%;
+}
+.mp-frame[data-compact='true'] .mp-copy h3 {
+  font-size: 18px;
+  margin: 5px 0 10px;
+}
+.mp-frame[data-compact='true'] .mp-copy ul {
+  display: grid;
+  gap: 5px;
+}
+.mp-frame[data-compact='true'] .mp-copy li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 0;
+  border: 0;
+}
+.mp-frame[data-compact='true'] .mp-copy strong {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.mp-frame[data-compact='true'] .mp-copy strong svg {
+  display: none;
+}
+.mp-frame[data-compact='true'] .mp-copy p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.mp-frame[data-tiny='true'] .mp-glass {
+  display: block;
+  border-radius: 18px;
+}
+.mp-frame[data-tiny='true'] .mp-stage {
+  position: absolute;
+  left: 3%;
+  top: 3%;
+  width: 25%;
+  height: 42%;
+}
+.mp-frame[data-tiny='true'] .mp-copy {
+  padding: 0 5%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 100%;
+}
+.mp-frame[data-tiny='true'] .mp-caption,
+.mp-frame[data-tiny='true'] .mp-copy h3 {
+  margin-left: 28%;
+  font-size: 12px;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.mp-frame[data-tiny='true'] .mp-copy h3 {
+  font-size: 15px;
+  margin-bottom: 17px;
+}
+.mp-frame[data-tiny='true'] .mp-caption span + span {
+  padding-left: 4px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mp-shelf .st-row-arrow,
+  .mp-frame.mp-prime {
+    position: fixed;
+    inset: 0 auto auto 0;
+    width: min(95vw, 840px);
+    height: 216px;
+    opacity: 0.004;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .mp-prime .mp-object {
+    width: 160px;
+    height: 160px;
+  }
+  .mp-mark {
+    transition:
+      transform 0.24s ease,
+      opacity 0.18s;
+  }
+  .mp-shelf .st-row[data-presenting='true'] .st-row-arrow {
+    transform: translateX(3px);
+  }
+}
+
+.mp-frame[data-short='true'] .mp-copy h3 {
+  margin: 4px 0 12px;
+}
+.mp-frame[data-short='true'] .mp-copy p {
+  margin-top: 4px;
+}
+.mp-object .mo {
+  transform: perspective(650px) rotateX(var(--pitch, 0deg)) rotateY(var(--yaw, 0deg));
+  transition: transform 0.36s cubic-bezier(0.18, 0.76, 0.27, 1);
+}
+[data-home-motion='off'] .mp-object .mo,
+[data-home-motion='off'] .mp-shelf :is(.mp-mark, .st-row-arrow) {
+  transition: none;
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mp-object .mo {
+    transition: none;
+    transform: none;
+  }
+}
+
+.mp-frame[data-active='true'] .mp-bridge {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: var(--bridge);
+  pointer-events: auto;
+}
+.mp-frame[data-side='above'] .mp-bridge {
+  bottom: auto;
+  top: 100%;
+}
+.mp-copy p {
+  text-wrap: pretty;
+}
+.mp-short {
+  display: none;
+}
+.mp-frame[data-tiny='true'][data-short='true'] {
+  & .mp-stage {
+    top: 18%;
+    height: 64%;
+    left: 1%;
+    width: 25%;
+  }
+  & .mp-copy {
+    padding: 0 3% 0 28%;
+  }
+  & .mp-caption {
+    margin: 0 0 9px;
+  }
+  & .mp-copy h3,
+  & .mp-full {
+    display: none;
+  }
+  & .mp-short {
+    display: inline;
+  }
+  & .mp-copy li {
+    gap: 5px;
+  }
+  & .mp-copy strong {
+    font-size: 12px;
+  }
+}

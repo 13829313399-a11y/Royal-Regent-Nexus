@@ -1,6 +1,6 @@
 import JSZip from 'jszip'
 
-const SUPPORTED = new Set(['huakang-a', 'huakang-b', 'huakang-d'])
+const SUPPORTED = new Set(['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'])
 const INVALIDATED = 'mainland-invoice-access-lost'
 let active = null
 let epoch = 0
@@ -25,7 +25,7 @@ async function request(url) {
 }
 
 export async function startSession(factoryId) {
-  if (!SUPPORTED.has(factoryId)) throw new Error('第一版仅支持华康 A、B、D，不能选择其他厂区')
+  if (!SUPPORTED.has(factoryId)) throw new Error('请选择华兴、华登或华康 A、B、D 厂区')
   const token = ++epoch
   active = null
   const context = await (await request('/api/mainland-invoices/context?factory_id=' + encodeURIComponent(factoryId))).json()
@@ -80,19 +80,28 @@ function saveBlob(blob, name) {
 }
 
 // Individual buttons do not await the handler; failures are caught here.
-export async function downloadBuffer(buffer, name) {
+function assertCurrent(options) {
+  if (options.isCurrent && !options.isCurrent()) throw new Error('源文件或筛选已变化，请重新生成')
+}
+
+export async function downloadBuffer(buffer, name, options = {}) {
   try {
+    assertCurrent(options)
     await assertOperationAllowed()
+    assertCurrent(options)
     saveBlob(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), name)
   } catch (error) { window.alert(error.message) }
 }
 
-export async function downloadZip(files, name) {
+export async function downloadZip(files, name, options = {}) {
+  assertCurrent(options)
   const snapshot = await assertOperationAllowed()
+  assertCurrent(options)
   const zip = new JSZip()
   for (const file of files) zip.file(file.fileName, file.buffer)
   const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' })
   await assertOperationAllowed()
   if (snapshot !== active) throw new Error('厂区已变化，请重新打开')
+  assertCurrent(options)
   saveBlob(blob, name)
 }

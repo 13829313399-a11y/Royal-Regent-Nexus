@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import EduQuoteReview from './EduQuoteReview.vue'
+import { http } from '@/lib/http'
 import { convertEduQuote, eduIssue, isEduCustomer, type EduQuote } from '@/lib/customerPriceConverters/edu'
 import { createEduWorkbook } from '@/lib/customerPriceConverters/eduWorkbook'
 import CustomerPricingSettingsPanel from './CustomerPricingSettingsPanel.vue'
@@ -856,6 +857,7 @@ async function prepareP4Artifact(handoff: CustomerPriceInternalQuoteArtifact, bl
     customerId,
     {
       ...(customerId === 'edu' ? { quoteDate: handoff.created_at.slice(0,10) } : {}),
+      ...(customerId === 'caixing' ? { factoryAndWorkshop: handoff.factory_id } : {}),
       quoteNo: handoff.quote_no,
       versionLabel: handoff.version_label,
       customer: handoff.customer,
@@ -1361,7 +1363,7 @@ function sourceVersionFileName(fileName: string) {
   return fileName.replace(/(\.xlsx?)$/i, `_${identity}$1`)
 }
 
-async function exportCustomerQuoteExcel() {
+async function exportCustomerQuoteExcel(eduPackage = false) {
   if (!selectedCustomer.value || !canExportSelectedCustomer.value || !canExportCustomerQuote.value || isExportingCustomerQuote.value) {
     return
   }
@@ -1392,9 +1394,20 @@ async function exportCustomerQuoteExcel() {
       const quote = eduQuote.value
       const template = await fetchTemplateBuffer('/templates/edu-' + (quote.supplied ? 'supplied' : 'standard') + '-quote.bin', 'EDU 报客')
       if (!isCurrentExportRequest() || quote !== eduQuote.value || !canExportCustomerQuote.value) return
-      const workbook = createEduWorkbook(quote, template)
-      fileName = sourceVersionFileName(('EDU-' + quote.fields.item + '-' + quote.date).replace(/[<>:"/\\|?*]/g, '_') + '.xlsx')
+      let workbook: Uint8Array = createEduWorkbook(quote, template, eduPackage)
+      if (eduPackage) {
+        if (!quote.internalFile) throw new Error('请重新导入内部报价')
+        const form = new FormData()
+        form.append('internal', new Blob([quote.internalFile]), 'internal.xlsx')
+        form.append('customer', new Blob([new Uint8Array(workbook).buffer]), 'edu.xlsx')
+        const response = await http.post<ArrayBuffer>('/pricing/edu/internal-package', form, { responseType: 'arraybuffer', timeout: 120000, headers: { 'Content-Type': 'multipart/form-data' } })
+        if (!isCurrentExportRequest() || quote !== eduQuote.value || !canExportCustomerQuote.value) return
+        workbook = new Uint8Array(response.data)
+      }
+      fileName = sourceVersionFileName(((eduPackage ? 'EDU-内部报价及附件-' : 'EDU-') + quote.fields.item + '-' + quote.date).replace(/[<>:"/\\|?*]/g, '_') + '.xlsx')
       downloadGeneratedFile(stampPricingReference(workbook, pricing), fileName, XLSX_MIME_TYPE)
+      // The internal copy includes costing and source attachments. Only customer exports create a customer version.
+      if (eduPackage) return
     } else if (selectedCustomer.value.id === 'buzzbee' && buzzBeeConversionResult.value) {
       const template = await fetchTemplateBuffer(buzzBeeTemplateUrl(buzzBeeConversionResult.value.sheets[0]?.quoteData.templateProfile), 'BuzzBee 原版报客')
       if (!isCurrentExportRequest()) return
@@ -1589,12 +1602,17 @@ async function exportCustomerQuoteExcel() {
             :disabled="isImportingInternalQuote || isExportingCustomerQuote"
             @click="addDickieToBatch"
           >加入 Dickie 合并清单</button>
+          <button v-if="canExportCustomerQuote && selectedCustomerId === 'edu'" type="button"
+            class="inline-flex h-9 items-center gap-2 rounded-lg border border-teal-300 px-3 text-xs font-semibold text-teal-800"
+            :disabled="!canExportSelectedCustomer || isExportingCustomerQuote" @click="exportCustomerQuoteExcel(true)">
+            <Download class="size-4" />输出总表、内部报价及附件
+          </button>
           <button
             v-if="canExportCustomerQuote"
             type="button"
             class="inline-flex h-9 items-center gap-2 rounded-lg bg-slate-950 px-3 text-xs font-semibold text-white shadow-[0_10px_26px_rgba(15,23,42,0.16)] transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-400"
             :disabled="isExportingCustomerQuote"
-            @click="exportCustomerQuoteExcel"
+            @click="exportCustomerQuoteExcel()"
           >
             <Download class="size-4" aria-hidden="true" />
             {{ isExportingCustomerQuote ? '正在输出...' : '输出报客价 Excel' }}

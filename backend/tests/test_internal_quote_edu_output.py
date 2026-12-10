@@ -151,8 +151,16 @@ def test_edu_preview_and_download_use_the_same_price(monkeypatch, tmp_path):
             resin_ref = f"D{_find_row(sheet, 2, '料价')}"
             assert mapping["amount_cells"][resin_ref] == pytest.approx(values.cell(sheet.title, resin_ref))
             row = _find_row(sheet, 2, "报价（MOQ5K）")
-            price = WorkbookValues(book).cell(sheet.title, f"D{row}")
+            ref, = mapping["offer_cells"]["5000"]
+            price = values.cell(sheet.title, ref)
+            summary_price = sheet.cell(_find_row(sheet, 4, "货价") + 1, 4)
+            assert summary_price.value == f"={ref}"
+            summary_freight = sheet.cell(_find_row(sheet, 11, "运费") + 1, 11)
+            freight_row = _find_row(sheet, 2, "运费")
+            assert summary_freight.value == f"=F{freight_row}"
             assert float(layout["quote_price_hkd"]) == pytest.approx(price, abs=.00005)
+            summary = client.get(root + "/summary").json()
+            assert float(summary["authoritative_factory_quote_hkd"]) == pytest.approx(price, abs=.00005)
             assert yellow(sheet[f"F{row}"])
             view = {cell["address"]: cell for row in layout["sheets"][0]["rows"] for cell in row["cells"]}
             for label, column in (("MOQ3K", "G"), ("MOQ5K", "F"), ("MOQ10K", "E")):

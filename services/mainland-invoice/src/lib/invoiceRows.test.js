@@ -27,7 +27,7 @@ describe('Excel serial compatibility and selected ledger sheets', () => {
       XLSX.utils.book_append_sheet(book, sheet, name)
     }
     const untouched = structuredClone(book.Sheets['华登（贸易）'])
-    const result = computeHkbLedgerFills([], book, new Set([1]), { sheets: new Set(['USC（国际）']) })
+    const result = computeHkbLedgerFills([], book, new Set([1]), { sheets: new Set(['USC（国际）']), allowLeftFallback: true })
     expect(Object.keys(result.stat)).toEqual(['USC（国际）'])
     expect(result.fills).toHaveLength(1)
     expect(result.fills[0].I).toBe(46026)

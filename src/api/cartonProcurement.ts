@@ -537,7 +537,41 @@ export interface CartonClosingResponse {
   revision: number
 }
 
+export interface ScheduleWithdrawStatus {
+  source_kind: 'UPLOADED' | 'GENERATED' | 'UNKNOWN' | ''
+  row_count: number
+  effective_rows: number
+  represented_sources: number
+  later_generated: boolean
+  blockers: string[]
+  automatic_exceptions: number
+}
+
+interface ScheduleWithdrawalRow {
+  batch_id: string
+  filename: string
+  source_sheet: string | null
+  source_row: number | null
+  contract_no: string | null
+  item_no: string | null
+  quantity: number | null
+  replacement?: ScheduleWithdrawalRow
+}
+
+export interface ScheduleWithdrawPreview extends ScheduleWithdrawStatus {
+  filename: string
+  preview_fingerprint?: string
+  unique_count?: number
+  resurfaced_count?: number
+  replacement_count?: number
+  net_difference?: number
+  unique_rows?: ScheduleWithdrawalRow[]
+  resurfaced_rows?: ScheduleWithdrawalRow[]
+  replacement_rows?: ScheduleWithdrawalRow[]
+}
+
 export interface CartonImportBatchResponse {
+  schedule_withdraw?: ScheduleWithdrawStatus | null
   detail_loaded?: boolean
   id: string
   factory_id: string
@@ -565,6 +599,7 @@ export interface CartonImportBatchResponse {
     advance_days?: number | null
     parser_version?: string | null
     warnings?: string[]
+    sheet_warning_count?: number
     review_count?: number
     field_mappings?: Array<{ sheet: string; header_row: number; fields: Record<string, string> }>
     change_counts?: Record<string, number>
@@ -618,6 +653,7 @@ export interface CartonScheduleDecision {
   changes: string[]
   confirmed: boolean
   review_fields?: CartonScheduleChangeEntry['changes']
+  manual_review_fingerprint?: string
   review_fingerprint?: string
   inspection_review?: CartonInspectionReview | null
 }
@@ -645,6 +681,10 @@ export interface CartonScheduleOrderMark {
 }
 
 export interface CartonImportPreviewRow {
+  mother_hint?: import('@/features/carton-procurement/scheduleSummary').ScheduleMotherHint
+  note?: string | null
+  field_capability?: Record<string, string>
+  field_notes?: Record<string, string>
   schedule_batch_id?: string
   can_operate_source?: boolean
   missing_review?: { id: string; status: string; can_operate_source: boolean; reason: string }
@@ -856,8 +896,8 @@ export const cartonProcurementApi = {
       { factory_id: factoryId, key })
     return response.data
   },
-  async reviewScheduleChange(factory_id: string, batch_id: string, source_sheet: string, source_row: number, inspection_action?: CartonInspectionAction) {
-    await http.post('/carton-procurement/schedule-change-review', { factory_id, batch_id, source_sheet, source_row, inspection_action })
+  async reviewScheduleChange(factory_id: string, batch_id: string, source_sheet: string, source_row: number, inspection_action?: CartonInspectionAction, expected_fingerprint?: string) {
+    await http.post('/carton-procurement/schedule-change-review', { factory_id, batch_id, source_sheet, source_row, inspection_action, expected_fingerprint })
   },
   async reviewScheduleChanges(factory_id: string, rows: CartonScheduleReviewItem[]) {
     return (await http.post<{ reviewed_count: number }>('/carton-procurement/schedule-change-review/bulk', { factory_id, rows })).data
@@ -1018,9 +1058,17 @@ export const cartonProcurementApi = {
       items: orders.map(order => ({ order_no: order.order_no, expected_revision: order.revision })),
     })
   },
-  async undoScheduleImport(factoryId: string, batchId: string, reason: string) {
+  async previewScheduleWithdrawal(factoryId: string, batchId: string, signal?: AbortSignal) {
+    const response = await http.get<ScheduleWithdrawPreview>(`/carton-procurement/imports/${encodeURIComponent(batchId)}/undo-preview`, {
+      params: { factory_id: factoryId }, signal,
+    })
+    return response.data
+  },
+  async undoScheduleImport(factoryId: string, batchId: string, reason: string, confirmation?: {
+    preview_fingerprint: string; confirmed: boolean; request_id: string
+  }) {
     const response = await http.post<CartonImportBatchResponse>(`/carton-procurement/imports/${encodeURIComponent(batchId)}/undo`, {
-      factory_id: factoryId, reason,
+      factory_id: factoryId, reason, ...confirmation,
     })
     return response.data
   },
@@ -1362,6 +1410,11 @@ export const cartonProcurementApi = {
       '/carton-procurement/schedule-order-marks/bulk',
       { factory_id: factoryId, batch_id: batchId, rows, marked, ...(reason ? { reason } : {}) },
     )
+    return response.data
+  },
+  async setEffectiveScheduleOrderMarks(factoryId: string, rows: Array<{ batch_id: string; source_sheet: string; source_row: number }>) {
+    const response = await http.post<{ changed_count: number }>('/carton-procurement/schedule-order-marks/bulk',
+      { factory_id: factoryId, rows, marked: true })
     return response.data
   },
   async listImports(

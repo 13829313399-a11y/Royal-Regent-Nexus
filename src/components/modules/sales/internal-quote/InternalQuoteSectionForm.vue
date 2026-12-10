@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InternalQuoteCaixingToolPlan from './InternalQuoteCaixingToolPlan.vue'
 import InternalQuotePaperMaterialSelect from './InternalQuotePaperMaterialSelect.vue'
 import { selectedPaperFactor } from '@/lib/internalQuotePaper'
 import { sewingUsesQuotedPrice } from '@/lib/internalQuoteSectionPayload'
@@ -24,7 +25,7 @@ import type { InternalQuoteAttachmentRecord, InternalQuoteSectionCode } from '@/
 import type { QuotePricingMetadata, SalesPricingComponent } from '@/lib/internalQuoteSectionPayload'
 import { calculateCustomerSuppliedFeeHkd, type CustomerSuppliedMaterialRow } from '@/lib/internalQuoteSectionPayload'
 
-const props = defineProps<{ code: InternalQuoteSectionCode; quoteId?: string; factoryId?: string; attachments?: InternalQuoteAttachmentRecord[]; disabled?: boolean; customer?: string; rmbHkdRate?: number; referenceSnapshot?: Record<string, unknown>; calculation?: Record<string, unknown>; materialSources?: Map<string, string[]>; canEditMaterialPrices?: boolean; pricingMode?: 'standard' | 'component'; pricingComponents?: SalesPricingComponent[]; activePricingComponentId?: string; mainMarkup?: number }>()
+const props = defineProps<{ code: InternalQuoteSectionCode; quoteId?: string; factoryId?: string; attachments?: InternalQuoteAttachmentRecord[]; disabled?: boolean; customer?: string; caixingSales?: SalesPayload['customer_quote_fields']['caixing']; rmbHkdRate?: number; referenceSnapshot?: Record<string, unknown>; calculation?: Record<string, unknown>; materialSources?: Map<string, string[]>; canEditMaterialPrices?: boolean; pricingMode?: 'standard' | 'component'; pricingComponents?: SalesPricingComponent[]; activePricingComponentId?: string; mainMarkup?: number }>()
 const model = defineModel<Record<string, unknown>>({ required: true })
 const emit = defineEmits<{
   'block-progress': [blocks: InternalQuoteFormBlock[]]
@@ -216,6 +217,21 @@ const isDisney = computed(() => ['disney', '迪士尼'].includes(normalizedCusto
 const isDickie = computed(() => props.factoryId === 'huaxing' && ['dickie', 'dicky'].includes(normalizedCustomer.value))
 const isYinhui = computed(() => props.factoryId === 'huaxing' && ['银辉', '銀輝', '银辉客', '銀輝客', 'yinhui', 'silverlit'].includes(normalizedCustomer.value))
 const isCaixing = computed(() => ['caixing', '彩星'].includes(normalizedCustomer.value))
+const showCaixingMoldPrice = computed(() => props.factoryId === 'huaxing' && isCaixing.value)
+
+function caixingMoldPrice(row: EngineeringMoldRow) {
+  if (row.caixing_mold_price_mode === 'manual' || (!row.caixing_mold_price_mode && row.caixing_customer_mold_cost_hkd > 0)) {
+    return row.caixing_customer_mold_cost_hkd
+  }
+  return Number(fixedDecimal(calculateEngineeringMoldPriceHkd(row, props.rmbHkdRate), 4))
+}
+
+function editCaixingMoldPrice(row: EngineeringMoldRow, event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.validity.badInput) return
+  row.caixing_mold_price_mode = input.value === '' ? 'auto' : 'manual'
+  row.caixing_customer_mold_cost_hkd = input.value === '' ? caixingMoldPrice(row) : input.valueAsNumber
+}
 const isThreeSixty = computed(() => ['360', 'threesixty'].includes(normalizedCustomer.value))
 const referenceFreightRoutes = computed(() => salesFreightReferenceRoutesFromSnapshot(props.referenceSnapshot?.freight))
 const formBlocks = computed(() => getInternalQuoteFormBlocks(
@@ -250,6 +266,7 @@ const auxiliaryRows = computed(() => engineering.value.materials.filter((row) =>
 const hardwareTotal = computed(() => hardwareRows.value.reduce((total, row) => total + calculateEngineeringMaterialAmountHkd(row, props.rmbHkdRate), 0))
 const auxiliaryTotal = computed(() => auxiliaryRows.value.reduce((total, row) => total + calculateEngineeringMaterialAmountHkd(row, props.rmbHkdRate), 0))
 const visibleEngineeringMolds = computed(() => engineering.value.molds.filter(belongsToCurrentPricingComponent))
+const splittableMolds = computed(() => visibleEngineeringMolds.value.filter(row => !row.edu_runs?.length))
 const moldQuoteTotalRmb = computed(() => visibleEngineeringMolds.value.reduce((total, row) => total + Number(row.cost_rmb || 0), 0))
 const moldQuoteTotalHkd = computed(() => visibleEngineeringMolds.value.reduce((total, row) => total + calculateEngineeringMoldPriceHkd(row, props.rmbHkdRate), 0))
 const moldAllocation = computed(() => calculateEngineeringMoldAllocation(engineering.value))
@@ -902,10 +919,10 @@ function addBuzzBeeColorBoxTier() {
         <div class="payload-table-scroll"><table class="extraWide disneyPurchasedParts"><thead><tr><th>#</th><th>内部零件</th><th>内部类别</th><th>Disney Description</th><th>客户模板归属</th><th>Unit Cost USD</th><th>Included</th></tr></thead><tbody><tr v-for="(row,index) in engineering.materials" :key="index"><td>{{ index + 1 }}</td><td><span class="fixed-field">{{ row.item || '未填写' }}</span></td><td><span class="fixed-field">{{ row.category === 'hardware' ? '五金' : row.auxiliary_category }}</span></td><td><input v-model="row.disney_description" :disabled="disabled" aria-label="迪士尼采购件英文说明"></td><td><select v-model="row.disney_section" :disabled="disabled" aria-label="迪士尼采购件模板归属"><option value="product">Product Part</option><option value="package">Package Part</option></select></td><td><input v-model.number="row.disney_unit_price_usd" :disabled="disabled" type="number" min="0" step="0.001" aria-label="迪士尼采购件单价 USD"></td><td><input v-model.number="row.disney_included" :disabled="disabled" type="number" min="0" step="0.0001" aria-label="迪士尼采购件 Included"></td></tr><tr v-if="!engineering.materials.length"><td colspan="7" class="empty">请先在五金或辅助材料/外购件部分新增内部成本行</td></tr></tbody></table></div>
       </section>
       <section :id="blockDomId('molds')" class="payload-block engineering-molds" data-form-block>
-        <header><div><strong>模具部分</strong><span>字段按原内部报价模具表统一；模具价格为整套总价，模价 HKD 按本报价冻结汇率自动换算。</span></div><div class="block-header-actions"><button v-if="importSourceAttachment('mold')" type="button" title="预览本部分最近导入的 Excel 原文件" @click="previewImportSource('mold')"><Eye />预览附件</button><button type="button" :disabled="disabled || !visibleEngineeringMolds.length" @click="splitEngineeringMoldParts(visibleEngineeringMolds)">全部拆分</button><button type="button" :disabled="disabled" @click="addEngineeringMold"><Plus />新增模具</button></div></header>
+        <header><div><strong>模具部分</strong><span>字段按原内部报价模具表统一；模具价格为整套总价，模价 HKD 按本报价冻结汇率自动换算。<template v-if="showCaixingMoldPrice">报客模价默认取模价 HKD，可按套修改，清空后恢复默认。</template></span></div><div class="block-header-actions"><button v-if="importSourceAttachment('mold')" type="button" title="预览本部分最近导入的 Excel 原文件" @click="previewImportSource('mold')"><Eye />预览附件</button><button type="button" :disabled="disabled || !splittableMolds.length" @click="splitEngineeringMoldParts(splittableMolds)">全部拆分</button><button type="button" :disabled="disabled" @click="addEngineeringMold"><Plus />新增模具</button></div></header>
         <div class="payload-table-scroll">
           <table class="extraWide engineeringMolds">
-            <thead><tr><th>#</th><th>模具名称</th><th>中文名称</th><th>模号</th><th>模胚材质</th><th>料型</th><th>颜色</th><th>出模数</th><th>套数</th><th>净重 (g)</th><th>模具尺寸</th><th>图片</th><th>模具价格 RMB</th><th>模价 HKD（自动）</th><th>备注</th><th /></tr></thead>
+            <thead><tr><th>#</th><th>模具名称</th><th>中文名称</th><th>模号</th><th>模胚材质</th><th>料型</th><th>颜色</th><th>出模数</th><th>套数</th><th>净重 (g)</th><th>模具尺寸</th><th>图片</th><th>模具价格 RMB</th><th>模价 HKD（自动）</th><th v-if="showCaixingMoldPrice">报客模价 HKD</th><th>备注</th><th /></tr></thead>
             <tbody>
               <template v-for="(row,index) in visibleEngineeringMolds" :key="row.mold_id || index"><tr>
                 <td>{{ index + 1 }}</td>
@@ -913,11 +930,11 @@ function addBuzzBeeColorBoxTier() {
                 <td><textarea v-model="row.chinese_name" :disabled="disabled" rows="2" aria-label="模具中文名称" /></td>
                 <td><input v-model="row.mold_no" :disabled="disabled" aria-label="模号"></td>
                 <td><input v-model="row.mold_base_material" :disabled="disabled" aria-label="模胚材质"></td>
-                <td><span v-if="isHuadengMold(row)">按下方胶件</span><input v-else v-model="row.material_type" :disabled="disabled" aria-label="料型"></td>
-                <td><span v-if="isHuadengMold(row)">按下方胶件</span><input v-else v-model="row.color" :disabled="disabled" aria-label="模具颜色"></td>
-                <td><span v-if="isHuadengMold(row)">按下方胶件</span><input v-else v-model="row.cavity" :disabled="disabled" aria-label="出模数"></td>
+                <td><span v-if="isHuadengMold(row)">按下方胶件</span><span v-else-if="row.edu_runs?.length">见下方啤次</span><input v-else v-model="row.material_type" :disabled="disabled" aria-label="料型"></td>
+                <td><span v-if="isHuadengMold(row)">按下方胶件</span><span v-else-if="row.edu_runs?.length">见下方啤次</span><input v-else v-model="row.color" :disabled="disabled" aria-label="模具颜色"></td>
+                <td><span v-if="isHuadengMold(row)">按下方胶件</span><span v-else-if="row.edu_runs?.length">见下方啤次</span><input v-else v-model="row.cavity" :disabled="disabled" aria-label="出模数"></td>
                 <td><span v-if="isHuadengMold(row)">按下方胶件</span><input v-else v-model.number="row.quantity" :disabled="disabled" type="number" min="0" step="1" aria-label="模具套数"></td>
-                <td><output v-if="isHuadengMold(row)" aria-label="胶件净重合计">{{ calculated(row.parts.reduce((sum, part) => sum + finiteNumber(part.unit_net_weight_g), 0)) }}</output><input v-else v-model.number="row.net_weight_g" :disabled="disabled" type="number" min="0" step="0.0001" aria-label="模具净重"></td>
+                <td><output v-if="isHuadengMold(row)" aria-label="胶件净重合计">{{ calculated(row.parts.reduce((sum, part) => sum + finiteNumber(part.unit_net_weight_g), 0)) }}</output><span v-else-if="row.edu_runs?.length">见下方啤次</span><input v-else v-model.number="row.net_weight_g" :disabled="disabled" type="number" min="0" step="0.0001" aria-label="模具净重"></td>
                 <td><input v-model="row.mold_size" :disabled="disabled" aria-label="模具尺寸"></td>
                 <td class="mold-image-cell">
                   <div v-if="moldImageAttachments(row).length" class="mold-image-list">
@@ -929,15 +946,23 @@ function addBuzzBeeColorBoxTier() {
                   <small v-if="moldImageAttachments(row).length">{{ moldImageAttachments(row).length }} 张 · 点击放大</small>
                 </td>
                 <td><input v-model.number="row.cost_rmb" :disabled="disabled" type="number" min="0" step="0.01" aria-label="模具价格 RMB"></td>
-                <td class="calculated-cell">{{ calculated(calculateEngineeringMoldPriceHkd(row, props.rmbHkdRate)) }}</td>
+                <td class="calculated-cell">{{ fixedDecimal(calculateEngineeringMoldPriceHkd(row, props.rmbHkdRate), showCaixingMoldPrice ? 4 : 3) }}</td>
+                <td v-if="showCaixingMoldPrice"><input :value="caixingMoldPrice(row)" :disabled="disabled" type="number" min="0" step="0.0001" aria-label="报客模价 HKD" @input="editCaixingMoldPrice(row, $event)" @blur="($event.target as HTMLInputElement).value = String(caixingMoldPrice(row))"></td>
                 <td><textarea v-model="row.remark" :disabled="disabled" rows="2" aria-label="模具备注" /></td>
-                <td class="mold-row-actions"><button type="button" class="mold-split-button" :disabled="disabled" :aria-label="`拆分第 ${index + 1} 行模具`" @click="splitEngineeringMoldParts([row])">拆分</button><button type="button" class="icon" :disabled="disabled" @click="removeItem(engineering.molds,row)"><Trash2 /></button></td>
+                <td class="mold-row-actions"><button type="button" class="mold-split-button" :disabled="disabled || !!row.edu_runs?.length" :aria-label="`拆分第 ${index + 1} 行模具`" @click="splitEngineeringMoldParts([row])">拆分</button><button type="button" class="icon" :disabled="disabled" @click="removeItem(engineering.molds,row)"><Trash2 /></button></td>
               </tr>
+              <tr v-if="row.edu_runs?.length" class="huadeng-engineering-parts"><td colspan="16">
+                <details><summary>客户工模表 · {{ row.edu_runs.length }} 组啤次</summary>
+                  <table><thead><tr><th>注塑件</th><th>原料</th><th>颜色</th><th>出模数</th><th>套/啤</th><th>每件成品净重 g</th><th>原表机型</th><th>周期（秒）</th><th>22 小时理论产量</th></tr></thead>
+                    <tbody><tr v-for="run in row.edu_runs" :key="run.id"><td>{{ run.item }}{{ run.reference_only ? '（塞模，仅供核对）' : '' }}</td><td>{{ [run.material, run.material_type].filter(Boolean).join(' ') || '待核' }}</td><td>{{ run.color }}</td><td>{{ run.cavity }}</td><td>{{ run.quantity || '待核' }}</td><td>{{ run.net_weight_g || '待核' }}</td><td>{{ run.machine_tons || '待核' }}</td><td>{{ run.cycle_time_seconds || '待核' }}</td><td>{{ run.theoretical_output || '待核' }}</td></tr></tbody>
+                  </table>
+                </details>
+              </td></tr>
               <tr v-if="isHuadengMold(row)" class="huadeng-engineering-parts"><td colspan="16"><table><thead><tr><th>胶件</th><th>原料</th><th>净重 g</th><th>出模数</th><th>套数</th><th>源备注</th><th>图片</th></tr></thead><tbody><tr v-for="part in row.parts" :key="part.part_id"><td>{{ part.name }}</td><td>{{ part.material_type || part.material || '待填' }}</td><td>{{ part.unit_net_weight_g }}</td><td>{{ part.output_count }}</td><td>{{ part.quantity }}</td><td>{{ part.remark }}</td><td><div class="mold-image-list"><a v-for="attachment in moldImageAttachments(part)" :key="attachment.id" :href="attachmentPreviewUrl(attachment.id)" target="_blank" rel="noopener"><img :src="attachmentPreviewUrl(attachment.id)" :alt="part.name"></a></div></td></tr></tbody></table></td></tr>
               </template>
-              <tr v-if="!visibleEngineeringMolds.length"><td colspan="16" class="empty">暂无模具明细，可新增或从模具报价单预览导入</td></tr>
+              <tr v-if="!visibleEngineeringMolds.length"><td :colspan="showCaixingMoldPrice ? 17 : 16" class="empty">暂无模具明细，可新增或从模具报价单预览导入</td></tr>
             </tbody>
-            <tfoot v-if="visibleEngineeringMolds.length"><tr><td colspan="12">模具报价小计（RMB→HKD {{ Number(props.rmbHkdRate || 0).toFixed(2) }}）</td><td>RMB {{ calculated(moldQuoteTotalRmb) }}</td><td>HKD {{ calculated(moldQuoteTotalHkd) }}</td><td colspan="2" /></tr></tfoot>
+            <tfoot v-if="visibleEngineeringMolds.length"><tr><td colspan="12">模具报价小计（RMB→HKD {{ Number(props.rmbHkdRate || 0).toFixed(2) }}）</td><td>RMB {{ calculated(moldQuoteTotalRmb) }}</td><td>HKD {{ calculated(moldQuoteTotalHkd) }}</td><td :colspan="showCaixingMoldPrice ? 3 : 2" /></tr></tfoot>
           </table>
         </div>
         <DialogRoot :open="moldSplitGroups.length > 0" @update:open="open => { if (!open) closeMoldSplit() }">
@@ -1129,7 +1154,7 @@ function addBuzzBeeColorBoxTier() {
         <div class="payload-table-scroll">
           <div v-if="moldingValidationErrors.length" class="molding-validation" role="status"><strong>草稿已保留，以下资料待核价：</strong><button v-for="(error,errorIndex) in moldingValidationErrors" :key="errorIndex" type="button" @click="focusInjectionError(error)">{{ error.moldNo ? `${error.moldNo} · ` : '' }}{{ error.message }} · 定位</button></div>
           <table class="moldingInjectionTable">
-            <thead><tr><th>#</th><th>模具名称</th><th>材质</th><th>料型</th><th>啤净重 (g)</th><th>料价 HKD/g（快照）</th><th>原料单价 HKD（自动）</th><th>啤价 HKD/啤（自动）</th><th>出模数</th><th>套数</th><th>机型 A码</th><th>目标数</th><th>成品金额 HKD（自动）</th><th>成品用量</th><th>备注</th><th /></tr></thead>
+            <thead><tr><th>#</th><th>模具名称</th><th>材质</th><th>料型</th><th>啤净重 (g)</th><th>料价 HKD/g（快照）</th><th>原料单价 HKD（自动）</th><th>啤价 HKD/啤（自动）</th><th>出模数</th><th>套数</th><th>机型 A码</th><th>{{ isCaixing && props.factoryId === 'huaxing' ? '目标产量（成品件 / 22H）' : '目标数' }}</th><th>成品金额 HKD（自动）</th><th>成品用量</th><th>备注</th><th /></tr></thead>
             <tbody>
               <template v-for="(row,index) in visibleInjectionRows" :key="row.line_id || row.engineering_source_key || index">
               <tr :data-injection-index="molding.injection_lines.indexOf(row)">
@@ -1144,7 +1169,7 @@ function addBuzzBeeColorBoxTier() {
                 <td><input v-model="row.cavity" :disabled="disabled || injectionFieldLocked(row, 'cavity')" :class="{ 'engineering-prefilled': injectionFieldLocked(row, 'cavity') }"></td>
                 <td><input data-injection-field="sets" v-model.number="row.sets" :disabled="disabled || injectionFieldLocked(row, 'sets')" :class="{ 'engineering-prefilled': injectionFieldLocked(row, 'sets') }" type="number" min="0" step="1"></td>
                 <td><select :value="selectedMachineReference(row)?.range ?? row.machine_code" :disabled="disabled" data-injection-field="machine_code" aria-label="注塑机型 A码" @change="selectMachine(row, ($event.target as HTMLSelectElement).value)"><option value="">请选择机型</option><option v-if="row.machine_code && !selectedMachineReference(row)" :value="row.machine_code">未匹配：{{ row.machine_code }}</option><option v-for="item in moldingMachineReferences" :key="item.range" :value="item.range">{{ item.range }} · {{ item.machine }} · HKD {{ fixedDecimal(item.shiftPriceHkd, 3) }}/班</option></select></td>
-                <td><input data-injection-field="target_output" v-model.number="row.target_output" :disabled="disabled || injectionFieldLocked(row, 'target_output')" :class="{ 'engineering-prefilled': injectionFieldLocked(row, 'target_output') }" type="number" min="0" step="1"></td>
+                <td><input data-injection-field="target_output" v-model.number="row.target_output" :disabled="disabled || injectionFieldLocked(row, 'target_output')" :class="{ 'engineering-prefilled': injectionFieldLocked(row, 'target_output') }" type="number" min="0" step="1"><small v-if="row.edu_run && row.edu_theoretical_output">22 小时理论产量 {{ row.edu_theoretical_output }} 件，仅供参考</small></td>
                 <td class="snapshot-cell amount">{{ injectionPreviewText(row, 'lineAmountHkd') }}</td>
                 <td><input v-model.number="row.quantity" :disabled="disabled || injectionFieldLocked(row, 'quantity')" type="number" min="0" step="1"></td>
                 <td><small v-if="row.engineering_remark">源备注：{{ row.engineering_remark }}</small><input v-model="row.remark" :disabled="disabled"></td>
@@ -1177,12 +1202,13 @@ function addBuzzBeeColorBoxTier() {
         <header><div><strong>迪士尼注塑客户参数部分</strong><span>每条注塑行必须匹配工程部 Disney Mold No.，并填写客户 Resin、Cycle 与 Labor Rate；这些值不从内部成本反推。</span></div></header>
         <div class="payload-table-scroll"><table class="extraWide disneyInjectionFields"><thead><tr><th>#</th><th>内部注塑件</th><th>Disney Mold No.</th><th>Resin USD/kg</th><th>Cycle Time (sec)</th><th>Labor USD/hr</th></tr></thead><tbody><tr v-for="(row,index) in molding.injection_lines" :key="index"><td>{{ index + 1 }}</td><td><span class="fixed-field">{{ row.item || row.mold_no || '未填写' }}</span></td><td><input v-model="row.disney_mold_no" :disabled="disabled || injectionFieldLocked(row, 'disney_mold_no')" :class="{ 'engineering-prefilled': injectionFieldLocked(row, 'disney_mold_no') }" aria-label="迪士尼注塑模号"></td><td><input v-model.number="row.disney_resin_cost_usd_kg" :disabled="disabled" type="number" min="0" step="0.001" aria-label="迪士尼 Resin USD 每公斤"></td><td><input v-model.number="row.disney_cycle_time_seconds" :disabled="disabled" type="number" min="0" step="0.01" aria-label="迪士尼 Cycle Time"></td><td><input v-model.number="row.disney_labor_rate_usd_hr" :disabled="disabled" type="number" min="0" step="0.001" aria-label="迪士尼 Labor USD 每小时"></td></tr><tr v-if="!molding.injection_lines.length"><td colspan="6" class="empty">请先在注塑部分新增或同步模具行</td></tr></tbody></table></div>
       </section>
-      <section v-if="isCaixing" class="payload-block"><header><div><strong>彩星 Tool Plan 部分</strong><span>逐件填写 Cycle、Cav.、Up；录入内部材料磅价或啤机日价时按彩星参数自动换算，留空则使用已填客户料金额、啤工</span></div><button type="button" :disabled="disabled" @click="addCaixingToolPlanRow"><Plus />新增 Tool Plan</button></header><div class="payload-table-scroll"><table class="extraWide caixingToolPlan"><thead><tr><th>Ref</th><th>Type</th><th>Tool No.</th><th>Tooling HKD</th><th>Description</th><th>SKU</th><th>Cav.</th><th>Up</th><th>Net Wt. g</th><th>Material Code</th><th>Material</th><th>Color</th><th>客户料金额</th><th>内部料价 HKD/lb</th><th>M/C Size</th><th>Cycle s</th><th>客户啤工</th><th>内部啤机日价 HKD</th><th /></tr></thead><tbody><tr v-for="(row,index) in molding.caixing_tool_plan_rows" :key="index"><td><input v-model="row.ref_no" :disabled="disabled" aria-label="彩星 Tool Plan Ref"></td><td><select v-model="row.process_type" :disabled="disabled" aria-label="彩星 Tool Plan Type"><option value="IN">IN</option><option value="BL">BL</option><option value="CP">CP</option><option value="DC">DC</option><option value="RC">RC</option></select></td><td><input v-model="row.tool_no" :disabled="disabled" aria-label="彩星 Tool Number"></td><td><input v-model.number="row.tooling_cost_hkd" :disabled="disabled" type="number" min="0" step="0.01" aria-label="彩星 Tooling Cost"></td><td><input v-model="row.description" :disabled="disabled" aria-label="彩星 Tool Description"></td><td><input v-model="row.sku_no" :disabled="disabled" aria-label="彩星 Tool SKU"></td><td><input v-model.number="row.cavities" :disabled="disabled" type="number" min="0" aria-label="彩星 Cavities"></td><td><input v-model.number="row.up" :disabled="disabled" type="number" min="0" aria-label="彩星 Up"></td><td><input v-model.number="row.net_weight_g" :disabled="disabled" type="number" min="0" step="0.001" aria-label="彩星 Net Weight"></td><td><input v-model.number="row.material_code" :disabled="disabled" type="number" min="0" aria-label="彩星 Material Code"></td><td><input v-model="row.material" :disabled="disabled" aria-label="彩星 Material"></td><td><input v-model="row.color" :disabled="disabled" aria-label="彩星 Color"></td><td><input v-model.number="row.material_cost_hkd" :disabled="disabled" type="number" min="0" step="0.001" aria-label="彩星 Material Cost"></td><td><input v-model.number="row.material_price_hkd_lb" :disabled="disabled" type="number" min="0" step="0.0001" placeholder="可选：自动换算料价" aria-label="彩星内部材料磅价"></td><td><input v-model="row.machine_size" :disabled="disabled" aria-label="彩星 Machine Size"></td><td><input v-model.number="row.cycle_time_seconds" :disabled="disabled" type="number" min="0" step="0.01" aria-label="彩星 Cycle Time"></td><td><input v-model.number="row.process_cost_hkd" :disabled="disabled" type="number" min="0" step="0.001" aria-label="彩星 Process Cost"></td><td><input v-model.number="row.machine_daily_hkd" :disabled="disabled" type="number" min="0" step="0.01" placeholder="可选：自动换算啤工" aria-label="彩星内部啤机日价"></td><td><button type="button" class="icon" :disabled="disabled" @click="remove(molding.caixing_tool_plan_rows,index)"><Trash2 /></button></td></tr><tr v-if="!molding.caixing_tool_plan_rows.length"><td colspan="19" class="empty">未填写 Tool Plan 将阻断彩星 P4 接收</td></tr></tbody></table></div></section>
+      <InternalQuoteCaixingToolPlan v-if="isCaixing && props.factoryId === 'huaxing' && !molding.caixing_tool_plan_rows.length" :molding="molding" :reference-snapshot="referenceSnapshot" :sku="caixingSales?.item_number || ''" :template="caixingSales?.product_type || 'plastic'" :disabled="disabled" @manual="addCaixingToolPlanRow" />
+      <section v-else-if="isCaixing" class="payload-block"><header><div><strong>彩星 Tool Plan 部分</strong><span>逐件填写 Cycle、Cav.、Up；录入内部材料磅价或啤机日价时按彩星参数自动换算，留空则使用已填客户料金额、啤工</span></div><button type="button" :disabled="disabled" @click="addCaixingToolPlanRow"><Plus />新增 Tool Plan</button></header><div class="payload-table-scroll"><table class="extraWide caixingToolPlan"><thead><tr><th>Ref</th><th>Type</th><th>Tool No.</th><th>Tooling HKD</th><th>Description</th><th>SKU</th><th>Cav.</th><th>Up</th><th>Net Wt. g</th><th>Material Code</th><th>Material</th><th>Color</th><th>客户料金额</th><th>内部料价 HKD/lb</th><th>M/C Size</th><th>Cycle s</th><th>客户啤工</th><th>内部啤机日价 HKD</th><th /></tr></thead><tbody><tr v-for="(row,index) in molding.caixing_tool_plan_rows" :key="index"><td><input v-model="row.ref_no" :disabled="disabled" aria-label="彩星 Tool Plan Ref"></td><td><select v-model="row.process_type" :disabled="disabled" aria-label="彩星 Tool Plan Type"><option value="IN">IN</option><option value="BL">BL</option><option value="CP">CP</option><option value="DC">DC</option><option value="RC">RC</option></select></td><td><input v-model="row.tool_no" :disabled="disabled" aria-label="彩星 Tool Number"></td><td><input v-model.number="row.tooling_cost_hkd" :disabled="disabled" type="number" min="0" step="0.01" aria-label="彩星 Tooling Cost"></td><td><input v-model="row.description" :disabled="disabled" aria-label="彩星 Tool Description"></td><td><input v-model="row.sku_no" :disabled="disabled" aria-label="彩星 Tool SKU"></td><td><input v-model.number="row.cavities" :disabled="disabled" type="number" min="0" aria-label="彩星 Cavities"></td><td><input v-model.number="row.up" :disabled="disabled" type="number" min="0" aria-label="彩星 Up"></td><td><input v-model.number="row.net_weight_g" :disabled="disabled" type="number" min="0" step="0.001" aria-label="彩星 Net Weight"></td><td><input v-model.number="row.material_code" :disabled="disabled" type="number" min="0" aria-label="彩星 Material Code"></td><td><input v-model="row.material" :disabled="disabled" aria-label="彩星 Material"></td><td><input v-model="row.color" :disabled="disabled" aria-label="彩星 Color"></td><td><input v-model.number="row.material_cost_hkd" :disabled="disabled" type="number" min="0" step="0.001" aria-label="彩星 Material Cost"></td><td><input v-model.number="row.material_price_hkd_lb" :disabled="disabled" type="number" min="0" step="0.0001" placeholder="可选：自动换算料价" aria-label="彩星内部材料磅价"></td><td><input v-model="row.machine_size" :disabled="disabled" aria-label="彩星 Machine Size"></td><td><input v-model.number="row.cycle_time_seconds" :disabled="disabled" type="number" min="0" step="0.01" aria-label="彩星 Cycle Time"></td><td><input v-model.number="row.process_cost_hkd" :disabled="disabled" type="number" min="0" step="0.001" aria-label="彩星 Process Cost"></td><td><input v-model.number="row.machine_daily_hkd" :disabled="disabled" type="number" min="0" step="0.01" placeholder="可选：自动换算啤工" aria-label="彩星内部啤机日价"></td><td><button type="button" class="icon" :disabled="disabled" @click="remove(molding.caixing_tool_plan_rows,index)"><Trash2 /></button></td></tr><tr v-if="!molding.caixing_tool_plan_rows.length"><td colspan="19" class="empty">未填写 Tool Plan 将阻断彩星 P4 接收</td></tr></tbody></table></div></section>
       <section :id="blockDomId('blow')" class="payload-block molding-blow" data-form-block>
         <header><div><strong>吹气部分</strong><span>填写用料后按厂区冻结快照生成可选料型；唯一料型自动选中并即时计算</span></div><button type="button" :disabled="disabled" @click="addBlow"><Plus />新增吹气货号</button></header>
         <div class="payload-table-scroll">
           <table class="moldingBlowTable">
-            <thead><tr><th>#</th><th>货名</th><th>日产量 / 22H</th><th>用料</th><th>料型</th><th>预估料重 g</th><th>料价 HKD/lb（快照）</th><th>产品料价 HKD（自动）</th><th>吹工 HKD</th><th>披锋 HKD</th><th>小计 HKD（自动）</th><th>利润倍率</th><th>合计 HKD（自动）</th><th>成品用量</th><th>出数</th><th>模价 RMB</th><th>备注</th><th /></tr></thead>
+            <thead><tr><th>#</th><th>货名</th><th>{{ isCaixing && props.factoryId === 'huaxing' ? '日产量（成品件 / 22H）' : '日产量 / 22H' }}</th><th>用料</th><th>料型</th><th>预估料重 g</th><th>料价 HKD/lb（快照）</th><th>产品料价 HKD（自动）</th><th>吹工 HKD</th><th>披锋 HKD</th><th>小计 HKD（自动）</th><th>利润倍率</th><th>合计 HKD（自动）</th><th>成品用量</th><th>出数</th><th>模价 RMB</th><th>备注</th><th /></tr></thead>
             <tbody>
               <tr v-for="(row,index) in visibleBlowRows" :key="index">
                 <td class="row-number">{{ index + 1 }}</td>
@@ -1303,27 +1329,27 @@ function addBuzzBeeColorBoxTier() {
       <section v-else :id="blockDomId('sewing')" class="payload-block" data-form-block>
         <header><div><strong>车缝部分</strong><span>价钱 = 用量 × 港币单价 × 码点 × 额外倍率；人民币按行汇率换算。额外倍率逐行可改，留空为 1。待补行暂用原价，补齐用量、单价后重算。</span></div><div class="block-header-actions"><button v-if="importSourceAttachment('sewing')" type="button" title="预览本部分最近导入的 Excel 原文件" @click="previewImportSource('sewing')"><Eye />预览附件</button><button type="button" :disabled="disabled" @click="addSewingGroup"><Plus />新增产品组</button></div></header>
         <article v-for="(group,index) in visibleSewingGroups" :key="index" class="nested-card sewing-card">
-          <div class="nested-head"><strong>产品组 {{ index + 1 }}</strong><button type="button" class="icon" :disabled="disabled" @click="removeItem(sewing.groups,group)"><Trash2 /></button></div>
-          <div class="inline-fields sewing-group-fields"><label><span>产品</span><input v-model="group.name" :disabled="disabled" placeholder="例如：6寸小蜥蜴 / 盾牌" aria-label="车缝产品名称"></label><label><span>类型</span><select v-model="group.category" :disabled="disabled" aria-label="车缝产品类型"><option value="clothes">车衣</option><option v-if="group.category === 'hair'" value="hair">车发（历史数据，请改用车发部）</option></select></label></div>
+          <div class="nested-head"><strong>产品组 {{ index + 1 }}<template v-if="group.caixing_plan"> · {{ group.caixing_plan }}</template></strong><button type="button" class="icon" :disabled="disabled" @click="removeItem(sewing.groups,group)"><Trash2 /></button></div>
+          <div class="inline-fields sewing-group-fields"><label><span>产品</span><input v-model="group.name" :disabled="disabled" placeholder="例如：6寸小蜥蜴 / 盾牌" aria-label="车缝产品名称"></label><label v-if="group.caixing_plan"><span>部件英文名</span><input v-model="group.caixing_group_en" :disabled="disabled" aria-label="车缝部件英文名"></label><label><span>类型</span><select v-model="group.category" :disabled="disabled" aria-label="车缝产品类型"><option value="clothes">车衣</option><option v-if="group.category === 'hair'" value="hair">车发（历史数据，请改用车发部）</option></select></label></div>
           <div class="subhead"><span>车缝物料明细</span><button type="button" :disabled="disabled" @click="addSewingMaterial(group)"><Plus />增加行</button></div>
           <div class="payload-table-scroll">
             <table class="sewingTable">
-              <thead><tr><th>#</th><th>物料名称</th><th>裁片部位</th><th>工艺</th><th>裁片数</th><th>供应商</th><th>布料 MOQ/Y</th><th>低于 MOQ/每色费用 RMB</th><th>用量/码</th><th>单价（原币种）</th><th>汇率</th><th>成本 HKD（自动）</th><th>码点</th><th>额外倍率</th><th>价钱 HKD</th><th>备注</th><th /></tr></thead>
+              <thead><tr><th>#</th><th>物料名称</th><th>裁片部位</th><th>工艺</th><th>裁片数</th><th>供应商</th><th>布料 MOQ/Y</th><th>低于 MOQ/每色费用 RMB</th><th>{{ group.caixing_plan ? '用量 / 单位' : '用量/码' }}</th><th>单价（原币种）</th><th>汇率</th><th>成本 HKD（自动）</th><th>码点</th><th>额外倍率</th><th>价钱 HKD</th><th>备注</th><th /></tr></thead>
               <tbody>
                 <tr v-for="(row,rowIndex) in group.materials" :key="rowIndex">
                   <td class="row-number">{{ rowIndex + 1 }}</td>
-                  <td><textarea v-model="row.item" :disabled="disabled" rows="2" aria-label="车缝布料名称"></textarea></td>
+                  <td><textarea v-model="row.item" :disabled="disabled" rows="2" aria-label="车缝布料名称"></textarea><textarea v-if="group.caixing_plan" v-model="row.caixing_description" :disabled="disabled" rows="2" aria-label="车缝物料英文名"></textarea></td>
                   <td><input v-model="row.part" :disabled="disabled" aria-label="车缝部位"></td>
                   <td><select v-model="row.craft" :disabled="disabled" aria-label="车缝工艺"><option value="">常规</option><option value="电绣">电绣</option><option value="丝印">丝印</option></select></td>
                   <td><input v-model.number="row.pieces" :disabled="disabled" type="number" min="0" step="1" aria-label="车缝裁片数"></td>
                   <td><input v-model="row.supplier" :disabled="disabled" aria-label="车缝供应商"></td>
                   <td><input v-model.number="row.fabric_moq_y" :disabled="disabled" type="number" min="0" step="1" aria-label="车缝布料 MOQ 每码"></td>
                   <td><input v-model.number="row.below_moq_fee_rmb" :disabled="disabled" type="number" min="0" step="0.001" aria-label="车缝低于 MOQ 每色费用 RMB"></td>
-                  <td><input v-model.number="row.usage" :disabled="disabled" type="number" min="0" step="1" aria-label="车缝用量每码"></td>
+                  <td><input v-model.number="row.usage" :disabled="disabled" type="number" min="0" step="any" aria-label="车缝用量每码"><input v-if="group.caixing_plan" v-model="row.caixing_unit" :disabled="disabled" aria-label="车缝用量单位"></td>
                   <td><template v-if="row.unit_price_source_currency === 'HKD'"><span>HKD</span><input v-model.number="row.unit_price_hkd" :disabled="disabled" type="number" min="0" step="0.001" aria-label="车缝单价 HKD"></template><template v-else><span>RMB</span><input v-model.number="row.unit_price_rmb" :disabled="disabled" type="number" min="0" step="0.001" aria-label="车缝单价 RMB"></template></td>
                   <td><input v-model.number="row.exchange_rate" :disabled="disabled" type="number" min="0.0001" step="0.0001" :placeholder="String(props.rmbHkdRate || '')" aria-label="车缝汇率 RMB 转 HKD"></td>
                   <td class="calculated-cell">{{ calculated(calculateSewingBasePriceHkd(row, props.rmbHkdRate)) }}</td>
-                  <td><input v-model.number="row.markup" :disabled="disabled" type="number" min="0" step="0.0001" aria-label="车缝码点"></td>
+                  <td><input v-model.number="row.markup" :disabled="disabled || Boolean(group.caixing_plan && row.part === '人工')" type="number" min="0" step="0.0001" aria-label="车缝码点"></td>
                   <td><input v-model.number="row.extra_multiplier" :disabled="disabled" type="number" min="0.0001" step="0.01" placeholder="1" aria-label="车缝额外倍率"></td>
                   <td class="calculated-cell">{{ calculated(calculateSewingRowTotalHkd(row, props.rmbHkdRate)) }}<small v-if="sewingUsesQuotedPrice(row)" class="legacy-labor">待补用量、单价；已按原价计入</small></td>
                   <td><input v-model="row.remark" :disabled="disabled" aria-label="车缝备注"></td>

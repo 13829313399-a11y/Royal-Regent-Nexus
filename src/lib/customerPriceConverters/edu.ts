@@ -35,6 +35,7 @@ export interface EduCost {
   amount: number
   bucket: EduBucket | ''
   review: boolean
+  sourceCell?: string
 }
 export interface EduQuote {
   pricing: CustomerPricingSettings
@@ -42,6 +43,9 @@ export interface EduQuote {
   costs: EduCost[]
   base: number
   routePrices: number[]
+  internalFile?: ArrayBuffer
+  internalSheet?: string
+  routeCells?: string[]
   prices: number[]
   fields: Record<string, string>
   cbm: number | null
@@ -109,7 +113,7 @@ const groups: Record<string, EduBucket> = {
   '利宝/说明书': 'packaging',
   吸塑: 'packaging',
 }
-function cost(category: string, label: string, amount: number): EduCost {
+function cost(category: string, label: string, amount: number, sourceCell?: string): EduCost {
   let bucket: EduBucket | '' = groups[category] || ''
   if (category === '其他外购') {
     if (/扎带|雪梨纸|拷贝纸|包装辅料|^辅料(?:$|[（(])/.test(label))
@@ -121,6 +125,7 @@ function cost(category: string, label: string, amount: number): EduCost {
     amount,
     bucket,
     review: !groups[category],
+    sourceCell,
   }
 }
 function dimensions(values: unknown[]) {
@@ -228,27 +233,31 @@ function setEduPrices(q: EduQuote) {
   return q
 }
 
-export function readEduDeskRoutes(s: XlsxParsedSheet, header: number, map?: Record<string, unknown>) {
+export function readEduDeskRoutes(s: XlsxParsedSheet, header: number, map?: Record<string, unknown>, cells?: string[]) {
   const amounts = obj(map?.amount_cells)
   return routes.map((route) => {
-    const col = only(
-      s.rows[header]!.flatMap((v, i) =>
-        route.label.test(txt(v).replace(/\s/g, '')) ? [i] : [],
-      ),
-      route.moq + ' 盐田路线',
-    )
+    const headings = s.rows[header]!.map(value => txt(value).replace(/\s/g, ''))
+    let columns = headings.flatMap((value, i) => route.label.test(value) ? [i] : [])
     const offer = indexOf(
       s.rows,
       (r) =>
         txt(r[1]).normalize('NFKC') === '报价(MOQ' + route.moq / 1000 + 'K)',
       'MOQ ' + route.moq,
     )
+    if (map && !columns.length) {
+      const refs = obj(map.offer_cells)[String(route.moq)]
+      const ref = only(Array.isArray(refs) ? refs : [], route.moq + ' 对应路线')
+      columns = headings.flatMap((value, index) =>
+        value && !routes.some(other => other.label.test(value)) && columnIndexToName(index) + (offer + 1) === ref ? [index] : [])
+    }
+    const col = only(columns, route.moq + ' 盐田路线')
     const address = columnIndexToName(col) + (offer + 1)
     if (map) {
       const refs = obj(map.offer_cells)[String(route.moq)]
       if (only(Array.isArray(refs) ? refs : [], route.moq + ' 对应路线') !== address)
         throw new Error(route.moq + ' 的报价行、盐田路线列与签发记录不一致')
     }
+    cells?.push(address)
     const value = s.rows[offer]?.[col]
     return num(value === '' || value == null ? amounts[address] : value, route.moq + ' 港币报价')
   })
@@ -279,7 +288,7 @@ export function mapEduDeskQuote(
     if (!row) continue
     if (row[1] || (row[3] !== undefined && row[3] !== '')) {
       if (!row[1] && !row[3]) continue
-      q.costs.push(cost(txt(row[1]), txt(row[2]), amount('D' + (i+1), txt(row[2]))))
+      q.costs.push(cost(txt(row[1]), txt(row[2]), amount('D' + (i+1), txt(row[2])), 'D' + (i+1)))
     }
   }
   const candidates = Object.entries(s.cellFormulas ?? {}).filter(
@@ -293,7 +302,10 @@ export function mapEduDeskQuote(
   )[0]
   if (!first) throw new Error('缺少出厂成本小计')
   q.base = amount(first[0], '出厂成本小计')
-  q.routePrices = readEduDeskRoutes(s, header, map)
+  q.internalFile = buffer
+  q.internalSheet = s.name
+  q.routeCells = []
+  q.routePrices = readEduDeskRoutes(s, header, map, q.routeCells)
   const sales = a.sections.sales.payload
   const carton = obj(Array.isArray(sales.cartons) ? sales.cartons[0] : null)
   const dims = [carton.length_in, carton.width_in, carton.height_in].map((v) =>
@@ -390,11 +402,15 @@ function readLegacy(q: EduQuote, buffer: ArrayBuffer, names: string[]) {
   )
   const subtotal = freight + 1
   q.base = num(s.rows[subtotal]?.[3], '明细成本小计')
-  for (const r of s.rows.slice(first + 1, freight)) {
+  q.internalFile = buffer
+  q.internalSheet = sheetName
+  q.routeCells = []
+  for (let i = first + 1; i < freight; i++) {
+    const r = s.rows[i]
     if (!r) continue
     const cat = txt(r[1])
     if (['料价', '电子', '啤工', '喷油工', '装配工'].includes(cat))
-      q.costs.push(cost(cat, txt(r[2]), num(r[3], cat)))
+      q.costs.push(cost(cat, txt(r[2]), num(r[3], cat), 'D' + (i + 1)))
   }
   for (const [label, bucket] of [
     ['Outsourced material cost', 'outsourced'],
@@ -409,6 +425,7 @@ function readLegacy(q: EduQuote, buffer: ArrayBuffer, names: string[]) {
       bucket,
       review: false,
       amount: num(s.rows[i + 2]?.[j], label),
+      sourceCell: columnIndexToName(j) + (i + 3),
     })
   }
   const priceRow =
@@ -424,6 +441,7 @@ function readLegacy(q: EduQuote, buffer: ArrayBuffer, names: string[]) {
         ),
       route.moq + ' 运输路线',
     )
+    q.routeCells!.push(columnIndexToName(col) + (priceRow + 1))
     return num(s.rows[priceRow]?.[col], route.moq + ' 港币报价')
   })
   const fields: Record<string, string> = {

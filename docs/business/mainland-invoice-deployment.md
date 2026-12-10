@@ -2,9 +2,11 @@
 
 ## 范围与现状
 
-第一版仅华康 A / B / D，兴信不接入。前端路由为
+支持华兴、华登及华康 A / B / D，华康 C 暂未接入，兴信不接入。前端路由为
 `/modules/accounting/mainland-invoice?factory=huakang-a`；
 “大陆发票”卡片位于会计部模块中心，不再列入业务部；保留其他既有模块顺序。
+支持厂区的目录卡片始终显示；无本厂会计部权限时标明“权限待开通”，不提供操作链接。
+正式路由仍严格检查当前厂区权限，Vue 无权限时不挂载生成界面，API 继续独立鉴权。
 原 `/modules/sales-business/mainland-invoice` 书签转到会计部入口，保留厂区查询参数与锚点。
 独立 React 生成界面挂在 `/mainland-invoice/`，不与 Vue 主界面的样式混用。
 仅浏览器内解析记录、生成与下载，不上传记录，不保存服务器发票台账，不修改订单数据。
@@ -18,7 +20,7 @@
 ## 权限和模板
 
 所有 context/template 请求都走现有登录及
-`mainland_invoice:generate@厂区/accounting` 检查，厂区只能为 A/B/D。
+`mainland_invoice:generate@厂区/accounting` 检查，厂区只能为华兴、华登、华康 A/B/D。
 权限只加入可授权目录，不自动增补现有职位或用户的权限；
 请通过已有 IAM 流程给实际操作人员按厂区、会计部授权，不用全厂通配。
 IAM 部门目录包含会计部，该权限仅支持会计部范围。原业务部专属授权不会自动复制为会计授权；需要按原 IAM 审核流程重新授权，已有明确拒绝仍有效。
@@ -26,7 +28,7 @@ IAM 部门目录包含会计部，该权限仅支持会计部范围。原业务�
 生成/面单填充/每次下载都重新验证，权限失效后卸载界面。
 切换厂区、账号或任职身份销毁 iframe 内的上传和输出状态；操作与模板读取前后复核服务端账号/任职身份。已经下载到浏览器或磁盘的文件无法远程撤回。
 
-只安装 16 个白名单模板。禁止将离线 HTML、客户 XLS/XLSX/ET、发票记录、
+只安装 40 个白名单模板（华康 A/B/D 共16个、华兴10个、华登14个含面单模板）。禁止将离线 HTML、客户 XLS/XLSX/ET、发票记录、
 生成输出、嵌入式 base64 资源、兴信和备份模板放进公开仓库或 Nginx 静态目录。
 私有目录仅 API 读权限，不挂载给 Web 或其他服务。
 配置默认 `MAINLAND_INVOICE_ENABLED=false`。
@@ -41,8 +43,10 @@ IAM 部门目录包含会计部，该权限仅支持会计部范围。原业务�
    保持私有目录权限，使 API 容器运行用户可读；不要改成公共可读并通过 Web 暴露。
 3. 本地 API 用独立测试数据库运行，配置开关和模板目录；主 Vite 页面
    通过插件读取独立界面的构建目录。不要将本地测试开关写回生产配置。
-4. 依次验证 A/B/D 原始记录生成、单个/ZIP/合并下载、面单填充、
+4. 依次验证华兴、华登、华康 A/B/D 原始记录生成、单个/ZIP/合并下载、面单填充、
    登录/越厂/撤权/错误模板/厂区切换，以及订单等既有功能。
+   华兴核对套打去固定抬头与零值子行，华登核对续页、空行、客户标签颜色、面单每页46条。
+   在线版不保存内置解密密码；加密原件须先在本机另存无密码副本。
 5. 完成独立复核后，由用户明确要求 Git 发布。先 fetch 最新 main，在专用分支
    合并他人更新、只提交本模块 diff，并重新测试。不得 force push 或全目录覆盖。
 
@@ -51,7 +55,7 @@ IAM 部门目录包含会计部，该权限仅支持会计部范围。原业务�
 - `npm run build` 和 `npm run typecheck:test`。
 - `npm run test:unit -- src/views/__tests__/mainlandInvoice.spec.ts src/views/__tests__/customerOrderCenterLayout.spec.ts`。
 - `cd services/mainland-invoice && npm test`；使用仓库外原件时设置
-  `INVOICE_ACCEPTANCE_SOURCE=<invoice-generator绝对路径>`，否则三项原件流程测试会明确跳过。
+  `INVOICE_ACCEPTANCE_SOURCE=<invoice-generator绝对路径>`，未提供时私有原件流程测试会明确跳过。
 - 后端：`python -m pytest tests/test_mainland_invoice_api.py tests/test_mainland_invoice_templates.py tests/test_system_position_catalog.py tests/test_pricing_api.py -q`。
 - 新独立模块运行依赖：`cd services/mainland-invoice && npm audit --omit=dev`；不等同于整个主系统的安全审计。
 

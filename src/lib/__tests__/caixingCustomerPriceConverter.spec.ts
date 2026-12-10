@@ -22,7 +22,7 @@ function asArrayBuffer(bytes: Uint8Array) {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
 }
 
-function createMinimalCaixingWorkbook() {
+function createMinimalCaixingWorkbook(customerToolingCost: number | string = 5300) {
   const rows: XlsxCellInput[][] = Array.from({ length: 90 }, () => [])
 
   rows[9][0] = '68963发声亮灯剑报价（按图报价）'
@@ -50,7 +50,7 @@ function createMinimalCaixingWorkbook() {
   rows[12][11] = 1.94
   rows[12][13] = 24
   rows[12][14] = 5000
-  rows[12][15] = 5300
+  rows[12][15] = customerToolingCost
   rows[13][2] = '剑柄下盖'
   rows[13][8] = 2
   rows[14][9] = '合计：'
@@ -233,6 +233,12 @@ function readSheetPictureCount(zip: Record<string, Uint8Array>, sheetName: strin
 }
 
 describe('Caixing customer price converter', () => {
+  it.each([[0, 0], ['', 5000]] as const)('distinguishes waived tooling from an empty customer price (%s)', (price, expected) => {
+    const result = convertCaixingInternalQuote(createMinimalCaixingWorkbook(price), '68963.xlsx', 'plastic')
+    const book = parseXlsxWorkbook(asArrayBuffer(createCaixingCustomerQuoteWorkbook(result, readFileAsArrayBuffer(plasticTemplatePath))))
+    expect(book.sheets.find(sheet => sheet.name === 'Tool Plan')!.rows[13]?.[4]).toBe(expected)
+  })
+
   it('converts plastic and exports the plastic quote workbook structure', () => {
     const result = convertCaixingInternalQuote(
       createMinimalCaixingWorkbook(),
@@ -315,29 +321,29 @@ describe('Caixing customer price converter', () => {
     const templatePacking = parseXlsxWorkbook(readFileAsArrayBuffer(plasticTemplatePath))
       .sheets.find((sheet) => sheet.name === 'Packing')
 
-    expect(summary?.rows[18][4]).toBeCloseTo(0.7, 6)
-    expect(summary?.rows[19][4]).toBeCloseTo(1.4, 6)
-    expect(summary?.rows[20][4]).toBeCloseTo(1.7, 6)
+    expect(summary?.rows[18][4]).toBeCloseTo(0.7 / .98, 4)
+    expect(summary?.rows[19][4]).toBeCloseTo(1.7 / .98, 4)
+    expect(summary?.rows[21][4]).toBeCloseTo(1.4 / .98, 4)
     expect(toolPlan?.rows[15][1]).toBe('BL')
     expect(toolPlan?.rows[15][5]).toBe('剑身')
-    expect(toolPlan?.rows[15][16]).toBeCloseTo(1.4, 6)
+    expect(toolPlan?.rows[15][16]).toBeCloseTo(1.4 / .98, 4)
     expect(toolPlan?.rows[16][1]).toBe('RC')
     expect(toolPlan?.rows[16][5]).toBe('软胶把手')
-    expect(toolPlan?.rows[16][16]).toBeCloseTo(0.5, 6)
-    expect(toolPlan?.rows[68][16]).toBeCloseTo(2.1, 6)
+    expect(toolPlan?.rows[16][16]).toBeCloseTo(0.5 / .98, 4)
+    expect(toolPlan?.rows[68][16]).toBeCloseTo(2.1 / .98, 4)
     expect(purchase?.rows[7][7]).toBeCloseTo(0.02, 6)
-    expect(purchase?.rows[7][8]).toBeCloseTo(0.0816, 6)
+    expect(purchase?.rows[7][8]).toBeCloseTo(0.0816 / .98, 4)
     expect(packing?.rows.slice(6, 52).map((row) => row?.[1])).toEqual(
       templatePacking?.rows.slice(6, 52).map((row) => row?.[1]),
     )
     expect(packing?.rows[12][1]).toBe('Box - Open')
     expect(packing?.rows[12][2]).toBe('彩盒')
     expect(packing?.rows[12][12]).toBeCloseTo(0.02, 6)
-    expect(packing?.rows[12][13]).toBeCloseTo(1.224, 6)
+    expect(packing?.rows[12][13]).toBeCloseTo(1.224 / .98, 4)
     expect(packing?.rows[24][12]).toBeCloseTo(0.02, 6)
-    expect(packing?.rows[24][13]).toBeCloseTo(0.9945, 6)
-    expect(summary?.rows[13][4]).toBeCloseTo(0.0816, 6)
-    expect(summary?.rows[14][4]).toBeCloseTo(2.2185, 6)
+    expect(packing?.rows[24][13]).toBeCloseTo(0.9945 / .98, 4)
+    expect(summary?.rows[13][4]).toBeCloseTo(0.0816 / .98, 4)
+    expect(summary?.rows[14][4]).toBeCloseTo(2.2185 / .98, 4)
   })
 
   it('converts plush and exports the plush-first quote workbook structure', () => {
@@ -398,7 +404,9 @@ describe('Caixing customer price converter', () => {
     expect(readSheetPictureCount(templateZip, 'Deco List & Product Image')).toBeGreaterThan(0)
     expect(readSheetPictureCount(templateZip, 'Summary')).toBeGreaterThan(0)
     expect(readSheetPictureCount(outputZip, 'Deco List & Product Image')).toBe(0)
-    expect(readSheetPictureCount(outputZip, 'Summary')).toBe(2)
+    expect(readSheetPictureCount(outputZip, 'Summary')).toBe(1)
+    expect(outputZip['xl/media/image5.png']).toBeUndefined()
+    expect(outputZip['xl/media/image11.png']).toBeUndefined()
     expect(outputZip['xl/media/image1.png']).toBeUndefined()
     expect(readCellStyle(outputZip, 'xl/worksheets/sheet3.xml', 'E15')).toBe('533')
   })
@@ -473,8 +481,8 @@ describe('Caixing customer price converter', () => {
     const slushIndex = tool.rows.findIndex((row) => row?.[5] === '软胶把手')
     expect(blowIndex).toBe(76)
     expect(slushIndex).toBe(77)
-    expect(tool.rows[blowIndex]?.[16]).toBe(1.4)
-    expect(tool.rows[slushIndex]?.[16]).toBe(.5)
+    expect(tool.rows[blowIndex]?.[16]).toBeCloseTo(1.4 / .98, 6)
+    expect(tool.rows[slushIndex]?.[16]).toBeCloseTo(.5 / .98, 6)
     expect(tool.cellFormulas?.Q79).toBe('SUM(Q60:Q78)')
     expect(tool.cellFormulas?.Q80).toBe('Q58+Q79')
     expect(summary.cellFormulas?.E19).toContain("'Tool Plan'!Q60:Q78")

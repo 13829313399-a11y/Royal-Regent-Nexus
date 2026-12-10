@@ -60,6 +60,69 @@ def test_unknown_sheets_are_visible_in_both_structured_diagnostic_and_warnings()
     assert not any("请核对这些表是否还有业务明细" in warning for warning in clean["warnings"])
 
 
+def test_standard_companions_allow_full_import_but_unknown_or_spoofed_sheets_do_not(monkeypatch):
+    from zipfile import ZipFile
+    from app.services.carton_procurement_imports import _parse_weekly
+    from app.services.customer_order_360_order_types import _materialize_list
+
+    book = load_workbook(BytesIO(workbook([source_row(contract="KNOWN")])))
+    book.create_sheet("正单评审表").append(["年度汇总"])
+    book.create_sheet("填写说明与示例").append(["既有模板说明"])
+    _materialize_list(book, {"key": 'literal:"正单,正式PO,加单,改单"', "values": ["正单", "正式PO", "加单", "改单"]})
+    helper = book["_360订单类型选项"]
+
+    def content():
+        output = BytesIO()
+        book.save(output)
+        return output.getvalue()
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        allowed = upload(client, content())
+        assert allowed["parse_summary"]["coverage_parse"]["unrecognized_sheets"] == []
+        assert all("工作表未按 ITEM 识别" not in warning for warning in allowed["parse_summary"]["warnings"])
+
+        helper["A2"] = "独立业务内容"
+        upload(client, content(), day="2026-10-11", expected=422)
+        helper["A2"] = None
+
+        helper["C1"] = "literal:额外说明"
+        helper["C2"] = "独立业务内容"
+        assert _parse_weekly("scope.xlsx", content())["coverage_parse"]["unrecognized_sheets"] == ["_360订单类型选项"]
+        helper["C1"] = helper["C2"] = None
+
+        helper["B3"] = "独立业务内容"
+        assert _parse_weekly("scope.xlsx", content())["coverage_parse"]["unrecognized_sheets"] == ["_360订单类型选项"]
+        helper["B3"] = "正式PO"
+
+        helper["A6"] = "=1+1"
+        stale_dimensions = BytesIO()
+        with ZipFile(BytesIO(content())) as original, ZipFile(stale_dimensions, "w") as output:
+            for name in original.namelist():
+                value = original.read(name)
+                if name == f"xl/worksheets/sheet{len(book.worksheets)}.xml":
+                    assert b'ref="A1:C6"' in value
+                    value = value.replace(b'ref="A1:C6"', b'ref="A1:C5"', 1)
+                output.writestr(name, value)
+        parsed = _parse_weekly("scope.xlsx", stale_dimensions.getvalue())
+        assert parsed["coverage_parse"]["unrecognized_sheets"] == ["_360订单类型选项"]
+        helper["A6"] = None
+
+        # A spoof with the official title is still evidence that FULL is unsafe.
+        helper.sheet_state = "visible"
+        book.create_sheet("360出货货号映射").append(["映射资料"])
+        book.create_sheet("额外业务明细").append(["独有明细", 25])
+        upload(client, content(), day="2026-10-12", expected=422)
+        rejected_names = upload(client, content(), mode="INCREMENTAL", day="2026-10-12")[
+            "parse_summary"]["coverage_parse"]["unrecognized_sheets"]
+        assert rejected_names == ["_360订单类型选项", "360出货货号映射", "额外业务明细"]
+
+        helper.sheet_state = "veryHidden"
+        helper["A1"] = "非官方标记"
+        incremental = upload(client, content(), mode="INCREMENTAL", day="2026-10-13")
+        assert "_360订单类型选项" in incremental["parse_summary"]["coverage_parse"]["unrecognized_sheets"]
+
+
 def test_concurrent_review_has_one_winner_old_tasks_supersede_and_undo_restores(monkeypatch):
     with make_client(monkeypatch) as client:
         _prepare_schedule_customer(client)
@@ -92,11 +155,11 @@ def test_concurrent_review_has_one_winner_old_tasks_supersede_and_undo_restores(
         forbidden = client.post(BASE + "/schedule-order-marks", json=dict(factory_id="huaxing", batch_id=baseline["id"],
             source_sheet=old_source["source_sheet"], source_row=old_source["source_row"], marked=True))
         assert forbidden.status_code == 409, forbidden.text
-        assert client.post(BASE + f"/imports/{appeared['id']}/undo", json=dict(factory_id="huaxing", reason="撤销业务类型填错的来源")).status_code == 200
+        from test_carton_schedule_final_closure import seed_legacy_rejection
+        seed_legacy_rejection(appeared)
         restored = client.get(COVERAGE + f"/missing/{pending[0]['id']}", params={"factory_id": "huaxing"}).json()
         assert restored["status"] == "PENDING" and not restored["can_operate_source"]
-        undone = client.post(BASE + f"/imports/{newer['id']}/undo", json=dict(factory_id="huaxing", reason="撤销误上传的全量排期"))
-        assert undone.status_code == 200, undone.text
+        seed_legacy_rejection(newer)
         old = client.get(COVERAGE + f"/missing/{row['id']}", params={"factory_id": "huaxing"}).json()
         assert old["status"] in {"KEEP_REQUIRED", "SOURCE_OMISSION"} and old["can_review"]
         current = client.get(BASE + f"/imports/{baseline['id']}", params={"factory_id": "huaxing"}).json()

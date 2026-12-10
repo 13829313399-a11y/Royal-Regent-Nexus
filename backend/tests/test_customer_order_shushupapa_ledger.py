@@ -97,3 +97,28 @@ def test_quantity_amend_retains_zero_or_unknown_unit_price_without_guessing(db, 
     assert line.data["unit_price_usd"] == price
     assert line.data["amount_usd"] == ""
     assert line.data["price_details_text"] == prefix + "数量已调整，美元金额待新 PO 核对"
+
+
+@pytest.mark.parametrize('different_fact', [None, 'source', 'requested_ship_date'])
+def test_meijer_source_replay_preserves_original_legacy_line(db, different_fact):
+    source = [('example.pdf', b'same-original-pdf', 'formal')]
+    legacy = payload()
+    legacy["rows"][0].update(
+        customer_name="SHUSHUPAPA", product_no="50002010", po_no="",
+        reference_no="EXAMPLE-CONTRACT", source_po_file_name="example.pdf",
+    )
+    previous = service.import_preview(db, preview=legacy, files=source, source_kind="formal",
+        actor="reviewer", reason="", controls={})
+    current = deepcopy(legacy)
+    current["rows"][0].update(customer_name="Meijer", country="USA", product_no="50002011")
+    if different_fact == "source":
+        source = [('example.pdf', b'different-original-pdf', 'formal')]
+    elif different_fact == "requested_ship_date":
+        current["rows"][0]["requested_ship_date"] = "2026-11-15"
+    result = service.import_preview(db, preview=current, files=source, source_kind="formal",
+        actor="reviewer", reason="", controls={})
+    assert result["created_count"] == (0 if different_fact is None else 1)
+    if different_fact is None:
+        assert result["items"][0]["id"] == previous["items"][0]["id"]
+        assert result["items"][0]["product_no"] == "50002010"
+        assert any("同一原件已保存" in warning for warning in result["warnings"])

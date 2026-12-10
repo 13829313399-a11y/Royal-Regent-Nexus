@@ -1,10 +1,11 @@
-import { computed, inject, provide, type Component, type InjectionKey } from 'vue'
+import { computed, inject, provide, type Component, type InjectionKey, type Ref, watch } from 'vue'
 import type { RouteLocationRaw, Router } from 'vue-router'
 
-export interface EntryVisual { id: string; icon: Component }
+export interface EntryVisual { id: string; icon: Component; source?: 'sidebar' }
 export interface RouteMotionContext {
   record(event: MouseEvent | KeyboardEvent, visual: EntryVisual, to: RouteLocationRaw): void
   ownsEntry(): boolean
+  registerSidebarArtwork(element: HTMLElement, play: () => (() => void) | undefined): () => void
 }
 export const routeMotionKey: InjectionKey<RouteMotionContext> = Symbol('route-motion')
 
@@ -40,6 +41,14 @@ export function useRouteEntryOwned() { return inject(routeMotionKey, null)?.owns
 export function useRouteEntryOwnership() {
   const context = inject(routeMotionKey, null)
   return computed(() => context?.ownsEntry() ?? false)
+}
+
+/** Bind the portal's real hover controller to its own mounted artwork. */
+export function useSidebarArtwork(element: Ref<HTMLElement | undefined>, play: () => (() => void) | undefined) {
+  const context = inject(routeMotionKey, null)
+  watch(element, (node, _, onCleanup) => {
+    if (node && context) onCleanup(context.registerSidebarArtwork(node, play))
+  }, { flush: 'post' })
 }
 
 const localEntryKey: InjectionKey<() => boolean> = Symbol('module-first-entry')

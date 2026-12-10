@@ -1,3 +1,4 @@
+import { readCaixingMaterialChoice } from './caixingToolPlan'
 import { selectedPaperFactor, type PaperSelection } from './internalQuotePaper'
 import type { InternalQuoteSectionCode } from '@/types/internalQuoteDesk'
 import { normalizeDickieMapping, normalizeDickieMold, type DickieMapping, type DickieMoldSupplement } from './dickieQuote'
@@ -60,7 +61,14 @@ export interface EngineeringMoldPartRow {
   output_count: number
   quantity: number
 }
+export interface EduMoldRun {
+  reference_only?: boolean
+  id: string; shot: string; item: string; material: string; material_type: string; color: string
+  machine_code: string; machine_tons: string; quantity: number; target_output: number; theoretical_output: number; cycle_time_seconds: number
+  net_weight_g: number; gross_weight_g: number; cavity: string; remark: string; source_row: number; parts: EngineeringMoldPartRow[]
+}
 export interface EngineeringMoldRow extends QuotePricingMetadata {
+  edu_runs?: EduMoldRun[]
   molding_profile?: 'huadeng_parts_v1'
   mold_id?: string
   legacy_source_key?: string
@@ -108,6 +116,7 @@ export interface EngineeringMoldRow extends QuotePricingMetadata {
   caixing_tool_plan_ref: string
   caixing_mold_cost_hkd: number
   caixing_customer_mold_cost_hkd: number
+  caixing_mold_price_mode?: 'auto' | 'manual'
 }
 export interface EngineeringProductionMoldCostRow { item: string; cost_rmb: number; import_batch_id?: string; mold_import_default_rmb?: string }
 export interface SalesDimensions { length: number; width: number; height: number }
@@ -208,6 +217,8 @@ export interface ElectronicSummary {
 }
 
 export interface InjectionRow extends Omit<QuotePricingMetadata, 'markup_override'> {
+  edu_run?: boolean
+  edu_theoretical_output?: number
   line_id?: string
   engineering_mold_id?: string
   engineering_parts?: EngineeringMoldPartRow[]
@@ -333,6 +344,10 @@ export interface HairRow extends QuotePricingMetadata {
 export interface HairPayload { lines: HairRow[] }
 
 export interface SewingMaterialRow {
+  caixing_description?: string
+  caixing_unit?: string
+  caixing_moq?: string
+  caixing_lead_time?: string
   item: string
   part: string
   craft: '' | '电绣' | '丝印'
@@ -351,7 +366,7 @@ export interface SewingMaterialRow {
   remark: string
   source_row?: number
 }
-export interface SewingGroup extends QuotePricingMetadata { name: string; category: 'clothes' | 'hair'; materials: SewingMaterialRow[]; labor_rmb: number }
+export interface SewingGroup extends QuotePricingMetadata { caixing_plan?: string; caixing_group_en?: string; name: string; category: 'clothes' | 'hair'; materials: SewingMaterialRow[]; labor_rmb: number }
 export interface SewingQuickQuoteRow extends QuotePricingMetadata { doll_name: string; unit_price_hkd: number }
 export interface SewingPayload { quote_mode: InternalQuoteEntryMode; quick_quotes: SewingQuickQuoteRow[]; groups: SewingGroup[] }
 
@@ -1419,6 +1434,7 @@ function engineeringMoldParts(row: Record<string, unknown>): EngineeringMoldPart
     const existingId = textValue(part.id).trim()
     const partId = textValue(part.part_id).trim() || (existingId.startsWith('legacy-name:') ? '' : existingId)
     return {
+      ...(part.edu_shot ? { edu_shot: textValue(part.edu_shot), remark: textValue(part.remark), source_row: numberValue(part.source_row) } : {}),
       ...(row.molding_profile === 'huadeng_parts_v1' || 'material_type' in part ? {
         material: textValue(part.material), material_type: textValue(part.material_type),
         machine_code: textValue(part.machine_code),
@@ -1679,6 +1695,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
   if (code === 'engineering') {
     const hasLegacyCartons = Object.prototype.hasOwnProperty.call(source, 'cartons')
     const normalizedMolds: EngineeringMoldRow[] = rows(source.molds).map((row) => ({
+      ...(Array.isArray(row.edu_runs) ? { edu_runs: JSON.parse(JSON.stringify(row.edu_runs)) as EduMoldRun[] } : {}),
       ...(row.molding_profile === 'huadeng_parts_v1' ? { molding_profile: 'huadeng_parts_v1' as const } : {}),
       ...(row.mold_id ? { mold_id: textValue(row.mold_id) } : {}),
       ...(row.legacy_source_key ? { legacy_source_key: textValue(row.legacy_source_key) } : {}),
@@ -1693,6 +1710,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
       machine_code: textValue(row.machine_code), target_output: numberValue(row.target_output), parts: engineeringMoldParts(row), source_row: numberValue(row.source_row),
       disney_mold_no: textValue(row.disney_mold_no), disney_parts: textValue(row.disney_parts), disney_material: textValue(row.disney_material), disney_cavities: numberValue(row.disney_cavities), disney_parts_per_shot: numberValue(row.disney_parts_per_shot), disney_tool_cost_usd: numberValue(row.disney_tool_cost_usd),
       dickie_project_name_en: textValue(row.dickie_project_name_en), dickie_mold_no: textValue(row.dickie_mold_no), dickie_parts_en: textValue(row.dickie_parts_en), dickie_resin: textValue(row.dickie_resin), dickie_mold_size: textValue(row.dickie_mold_size), dickie_mold_material: textValue(row.dickie_mold_material), dickie_cavities: numberValue(row.dickie_cavities), dickie_parts_per_shot: numberValue(row.dickie_parts_per_shot), dickie_mold_cost_hkd: numberValue(row.dickie_mold_cost_hkd), dickie_remark_en: textValue(row.dickie_remark_en),
+      ...(row.caixing_mold_price_mode === 'auto' || row.caixing_mold_price_mode === 'manual' ? { caixing_mold_price_mode: row.caixing_mold_price_mode } : {}),
       caixing_tool_plan_ref: textValue(row.caixing_tool_plan_ref), caixing_mold_cost_hkd: numberValue(row.caixing_mold_cost_hkd), caixing_customer_mold_cost_hkd: numberValue(row.caixing_customer_mold_cost_hkd),
     }))
     const hasProductionMoldCosts = Array.isArray(source.production_mold_costs)
@@ -1764,9 +1782,11 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
       ...(source.engineering_prefill_paused === true ? { engineering_prefill_paused: true } : {}),
       injection_loss_rate_percent: injectionLossRate,
       injection_lines: rows(source.injection_lines).map((row) => ({
+        ...(row.edu_run === true ? { edu_run: true, edu_theoretical_output: numberValue(row.edu_theoretical_output), engineering_machine_hint: textValue(row.engineering_machine_hint) } : {}),
         ...(row.line_id ? { line_id: textValue(row.line_id) } : {}),
         ...(Array.isArray(row.material_choice_for) && (row.material_choice_for.length === 0 || row.material_choice_for.length === 2)
           && row.material_choice_for.every((value) => typeof value === 'string') ? { material_choice_for: [...row.material_choice_for] } : {}),
+        ...readCaixingMaterialChoice(row),
         ...(row.engineering_mold_id ? { engineering_mold_id: textValue(row.engineering_mold_id) } : {}),
         ...(Array.isArray(row.engineering_parts) ? { engineering_parts: engineeringMoldParts({ parts: row.engineering_parts }) } : {}),
         ...(row.cost_scope === 'huadeng_part' ? {
@@ -1794,6 +1814,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
         disney_mold_no: textValue(row.disney_mold_no), disney_resin_cost_usd_kg: numberValue(row.disney_resin_cost_usd_kg), disney_cycle_time_seconds: numberValue(row.disney_cycle_time_seconds), disney_labor_rate_usd_hr: numberValue(row.disney_labor_rate_usd_hr),
       })),
       blow_lines: rows(source.blow_lines).map((row) => ({
+        ...readCaixingMaterialChoice(row),
         ...importBatchMetadata(row),
         ...pricingMetadata(row, false),
         item: textValue(row.item ?? row.name), daily_capacity: textValue(row.daily_capacity ?? row.capacity), material: textValue(row.material), grade: textValue(row.grade),
@@ -1871,10 +1892,15 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
       groups: rows(source.groups).map((group) => ({
         ...importBatchMetadata(group),
         ...pricingMetadata(group),
+        ...(group.caixing_plan ? { caixing_plan: textValue(group.caixing_plan), caixing_group_en: textValue(group.caixing_group_en) } : {}),
         name: textValue(group.name),
         category: ['hair', '车发'].includes(textValue(group.category)) ? 'hair' : 'clothes',
         labor_rmb: numberValue(group.labor_rmb ?? group.labor_amount),
         materials: rows(group.materials ?? group.items).map((row) => ({
+          ...(group.caixing_plan ? {
+            caixing_description: textValue(row.caixing_description), caixing_unit: textValue(row.caixing_unit),
+            caixing_moq: textValue(row.caixing_moq), caixing_lead_time: textValue(row.caixing_lead_time),
+          } : {}),
           item: textValue(row.item ?? row.fabric ?? row.material),
           part: textValue(row.part),
           craft: ['电绣', '丝印'].includes(textValue(row.craft)) ? textValue(row.craft) as SewingMaterialRow['craft'] : '',

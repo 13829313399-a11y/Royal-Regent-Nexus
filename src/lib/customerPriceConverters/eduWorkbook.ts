@@ -57,7 +57,7 @@ function writer(doc: Document) {
     }
   }
 }
-export function createEduWorkbook(q: EduQuote, template: ArrayBuffer) {
+export function createEduWorkbook(q: EduQuote, template: ArrayBuffer, linkInternal = false) {
   const issue = eduIssue(q)
   if (issue || !q.confirmed) throw new Error(issue || '请核对并确认 EDU 客表')
   const zip = unzipSync(new Uint8Array(template))
@@ -75,16 +75,15 @@ export function createEduWorkbook(q: EduQuote, template: ArrayBuffer) {
   bom('B4', f.description)
   bom('B5', f.packing)
   const totals = eduTotals(q)
-  for (const [addr, v] of Object.entries({
-    B12: totals.resin,
-    B13: totals.electronic,
-    B14: totals.outsourced,
-    B15: totals.packaging,
-    B16: totals.injection,
-    B17: totals.deco,
-    B19: totals.assembly,
-  }))
-    bom(addr, v)
+  if (linkInternal && (!q.internalSheet || q.routeCells?.length !== 3 || q.costs.some(c => !c.sourceCell))) {
+    throw new Error('内部报价缺少成本或报客路线的来源单元格，请重新导入。')
+  }
+  const sheetRef = "'" + (q.internalSheet ?? '').replace(/'/g, "''") + "'!"
+  const buckets = { B12: 'resin', B13: 'electronic', B14: 'outsourced', B15: 'packaging', B16: 'injection', B17: 'deco', B19: 'assembly' } as const
+  for (const [address, bucket] of Object.entries(buckets)) {
+    const refs = q.costs.filter(c => c.bucket === bucket).map(c => sheetRef + c.sourceCell)
+    bom(address, totals[bucket], linkInternal && refs.length ? refs.join('+') : undefined)
+  }
   const scrap = pricingRate(q.pricing, 'scrap_rate', 0.02),
     markup = pricingRate(q.pricing, 'markup_rate', 0.2)
   bom('B21', q.base, 'SUM(B12:B20)')
@@ -93,7 +92,7 @@ export function createEduWorkbook(q: EduQuote, template: ArrayBuffer) {
   bom('B25', q.base * (1 + scrap + markup), 'B21*B23+B21*B24+B21')
   const targets = ['B14', 'C14', 'D14']
   q.prices.forEach((v, i) => {
-    cover(targets[i]!, v)
+    cover(targets[i]!, v, linkInternal ? `ROUND(${sheetRef}${q.routeCells![i]},2)` : undefined)
     bom('B' + (33 + 2 * i), v, '总表!' + targets[i])
   })
   for (const [addr, v] of Object.entries({

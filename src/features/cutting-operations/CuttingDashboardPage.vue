@@ -14,13 +14,16 @@ import { orderProductName } from './orderDisplay'
 import { watchCuttingWorkspace } from './workspaceRefresh'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 import { closingReadTime } from './closingPresentation'
-import { requestScheduleHeadingFocus, trackReadFocus } from './readFocus'
+import { requestScheduleHeadingFocus, takeScheduleReturnFocus, trackReadFocus } from './readFocus'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import type { CuttingOrder } from './ordersApi'
+import { useMediaQuery } from '@/composables/useMediaQuery'
 const route=inject(routeLocationKey,undefined)
 const router=inject(routerKey,undefined)
 const workbenchPath=route?.path
 const appliedTaskDay=ref<string>()
+const narrow=useMediaQuery('(max-width: 1023px)')
+let firstTasksLoaded=false,pendingReturnCard:HTMLAnchorElement|undefined
 const day=computed(()=>appliedTaskDay.value??cuttingQueryDay(route?.query.task_query_day)??cuttingQueryDay(route?.query.task_day)??cuttingQueryDay(route?.query.day)??businessDay())
 let locationUpdate=Promise.resolve()
 function replaceWorkbenchQuery(update:(query:LocationQueryRaw)=>void){
@@ -36,6 +39,11 @@ function replaceWorkbenchQuery(update:(query:LocationQueryRaw)=>void){
 }
 function taskLoaded(filters:TaskFilters){
   appliedTaskDay.value=filters.day
+  if(!firstTasksLoaded){
+    firstTasksLoaded=true
+    if(pendingReturnCard)revealReturnCard(pendingReturnCard)
+    pendingReturnCard=undefined
+  }
   replaceWorkbenchQuery(query=>{
     Object.assign(query,{day:filters.day,task_q:filters.q||undefined,task_execution:filters.execution||undefined,task_scope:filters.scope==='daily'?undefined:filters.scope})
     delete query.task_day
@@ -46,6 +54,18 @@ const id=`cutting-workbench-${useId()}`
 const result=ref<PlanningView>(),access=ref<Access>(),error=ref(''),busy=ref(false)
 const query=ref(readScheduleKeyword(route?.query)),applied=ref(query.value)
 const readAt=ref(''),failedTarget=ref<string>(),retryButton=ref<HTMLButtonElement>(),resultTitle=ref<HTMLElement>()
+const summaryCards=ref<HTMLElement>()
+let returnFocus:ReturnType<typeof takeScheduleReturnFocus>
+function revealReturnCard(card:HTMLAnchorElement){
+  void nextTick(()=>requestAnimationFrame(()=>{
+    if(!alive||document.activeElement!==card)return
+    const scroller=card.closest('.cutting-main')?.getBoundingClientRect()
+    const rect=card.getBoundingClientRect()
+    if(rect.top<Math.max(0,scroller?.top??0)||rect.bottom>Math.min(window.innerHeight,scroller?.bottom??window.innerHeight)){
+      card.scrollIntoView?.({block:'center',inline:'nearest',behavior:'instant'})
+    }
+  }))
+}
 function orderGroup(bucket:ScheduleBucket){
   return {path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:day.value,
     schedule_bucket:bucket,schedule_q:applied.value||undefined}}
@@ -65,7 +85,7 @@ async function openOrderGroup(bucket:ScheduleBucket,event:MouseEvent){
 }
 let generation=0,alive=true
 let readFocus:ReturnType<typeof trackReadFocus>
-function clearSession(){generation++;readFocus?.cancel();result.value=undefined;access.value=undefined;readAt.value='';failedTarget.value=undefined;error.value='';busy.value=false}
+function clearSession(){generation++;readFocus?.cancel();returnFocus?.focus.cancel();pendingReturnCard=undefined;result.value=undefined;access.value=undefined;readAt.value='';failedTarget.value=undefined;error.value='';busy.value=false}
 function orderAction(row:CuttingOrder){
   if(row.needs_receipt)return '核对订单变更'
   if(row.planning_summary?.published_stale)return '复核排期依据'
@@ -93,14 +113,30 @@ async function load(apply=false,event?:Event,retry=false){
   }}
   finally{
     if(current()){busy.value=false;await nextTick()}
+    if(returnFocus&&current()){
+      const {bucket,focus}=returnFocus
+      returnFocus=undefined
+      if(focus.finish()&&result.value){
+        const card=summaryCards.value?.querySelector<HTMLAnchorElement>(`[data-schedule-bucket="${bucket}"]`)
+        card?.focus({preventScroll:narrow.value})
+        if(card&&narrow.value){
+          if(!firstTasksLoaded)pendingReturnCard=card
+          revealReturnCard(card)
+        }
+      }
+    }
     if(focus?.finish()&&current()){
       if(failedTarget.value!==undefined)retryButton.value?.focus()
       else if(retry&&result.value)resultTitle.value?.focus()
     }
   }
 }
-onMounted(()=>{window.addEventListener('auth-session-boundary-changed',clearSession);void load()})
-onBeforeUnmount(()=>{alive=false;generation++;readFocus?.cancel();window.removeEventListener('auth-session-boundary-changed',clearSession)})
+onMounted(()=>{
+  if(router&&route)returnFocus=takeScheduleReturnFocus(router,route.fullPath)
+  window.addEventListener('auth-session-boundary-changed',clearSession)
+  void load()
+})
+onBeforeUnmount(()=>{alive=false;generation++;readFocus?.cancel();returnFocus?.focus.cancel();window.removeEventListener('auth-session-boundary-changed',clearSession)})
 watchCuttingWorkspace(()=>void load())
 </script>
 <template>
@@ -117,9 +153,9 @@ watchCuttingWorkspace(()=>void load())
       <div class="cutting-workbench-body">
       <CuttingTaskBoard cards reporting actionable @loaded-query="taskLoaded" />
       <section aria-label="订单进度" class="cutting-workbench-orders">
-        <nav class="cutting-workbench-summary" aria-label="订单排期汇总">
+        <nav ref="summaryCards" class="cutting-workbench-summary" aria-label="订单排期汇总">
           <RouterLink v-for="(label,bucket) in scheduleBuckets" :key="bucket" :to="orderGroup(bucket)" custom v-slot="{href}">
-            <a :href="href" :class="{'cutting-workbench-pending':bucket==='unscheduled'}" @click="openOrderGroup(bucket,$event)">
+            <a :href="href" :data-schedule-bucket="bucket" :class="{'cutting-workbench-pending':bucket==='unscheduled'}" @click="openOrderGroup(bucket,$event)">
             <span>{{label}}</span>
             <span class="cutting-workbench-amount">{{result?.stats[bucket==='all'?'total':bucket]??'—'}} <small>笔</small></span>
             <ChevronRight :size="15" aria-hidden="true" />

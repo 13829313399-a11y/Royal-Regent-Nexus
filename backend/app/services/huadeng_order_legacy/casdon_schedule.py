@@ -424,6 +424,7 @@ def _casdon_packaging(customer: str) -> tuple[str, str]:
 
 
 def _compose_row(order: dict, line: dict, idx: MasterIndex) -> dict[int, Any]:
+    from .casdon_po_parser import confirmed_outer_pack, has_pack_note
     po = normalize_po(order.get("po_number"))
     customer = order.get("customer") or ""
     base = "额外运费" if line.get("is_charge") else item_base(line.get("item_code"))
@@ -443,6 +444,7 @@ def _compose_row(order: dict, line: dict, idx: MasterIndex) -> dict[int, Any]:
     total_usd = line.get("total_usd", "")
     unit_hkd = round(float(unit_usd) * HKD_RATE, 6) if unit_usd not in (None, "") else ""
     total_hkd = round(float(total_usd) * HKD_RATE, 2) if total_usd not in (None, "") else ""
+    outer = (confirmed_outer_pack(line) or '') if has_pack_note(line) else cat.get('outer', '')
 
     values = {
         COL["po_date"]: excel_serial(po_date),
@@ -454,10 +456,10 @@ def _compose_row(order: dict, line: dict, idx: MasterIndex) -> dict[int, Any]:
         COL["item"]: item_value,
         COL["cn_name"]: cn_name,
         COL["qty"]: qty,
-        # 内箱没有明确继承规则，继续留空；外箱按反馈从同客户、同货号
-        # 的排期主数据继承，总箱由导出层按“数量 / 外箱”写公式。
+        # Only a pack note reconciled with explicit cartons proves an outer
+        # pack. Otherwise use history only when the source has no pack notes.
         COL["inner"]: "",
-        COL["outer"]: "" if line.get("is_charge") else cat.get("outer", ""),
+        COL["outer"]: "" if line.get("is_charge") else outer,
         COL["special_note"]: "",
         COL["carton_mark"]: "" if line.get("is_charge") else carton_mark,
         COL["customer_label"]: "" if line.get("is_charge") else customer_label,

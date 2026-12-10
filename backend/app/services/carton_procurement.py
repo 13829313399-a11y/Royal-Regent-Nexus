@@ -105,7 +105,7 @@ from app.services.carton_procurement_imports import (
     parse_carton_import,
     weekly_schedule_parser_version,
 )
-from app.services.carton_schedule_tracking import annotate_changes, customer_key, identity, legacy_identity, operation_identity, tracked, so_identity, effective_po, demand_snapshot, mark_changes, mark_for_row, material_identity
+from app.services.carton_schedule_tracking import annotate_changes, customer_key, identity, legacy_identity, normalized, operation_identity, tracked, so_identity, effective_po, demand_snapshot, mark_changes, mark_for_row, material_identity
 
 
 CARTON_DEPARTMENTS = ("pmc-warehouse", "carton")
@@ -4733,24 +4733,27 @@ def reverse_inventory_movement(
 
 
 _OLD_ITEM_DUPLICATE_SUGGESTION = "同合同、客户PO和货号存在多行正单，请先确认是重复还是分批需求；不会自动合并"
-_SO_DUPLICATE_SUGGESTION = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；可继续标记或按此下单"
+_SO_DUPLICATE_SUGGESTION = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；核实前暂停标记和下单"
 
 
 def _project_item_schedule_rows(batch_id: str, summary: dict[str, object]) -> None:
     """Expose independent actions for repeated SO rows without rewriting import evidence."""
     rows = [row for row in summary.get("rows", []) if isinstance(row, dict) and row.get("template") == "unified-item"]
-    counts = Counter(identity(row) for row in rows if tracked(row) and identity(row))
+    keys = [identity(row) for row in rows]
+    counts = Counter(key for row, key in zip(rows, keys) if key and tracked(row))
     effective_po_versions = {SCHEDULE_360_FALLBACK_VERSION, SCHEDULE_IMPORT_PARSER_VERSION,
+        "schedule-item-source-customer-po-v8", "schedule-item-360-shipping-fallback-v9",
         "schedule-item-shipping-split-source-v7", "schedule-item-amendment-v6", "schedule-item-effective-po-v5"}
     legacy = summary.get("parser_version") not in effective_po_versions | {"schedule-item-so-identity-v4-complete"}
     before_po_fallback = summary.get("parser_version") not in effective_po_versions
-    for row in rows:
-        key = identity(row)
+    for row, key in zip(rows, keys):
         duplicate = bool(key and counts[key] > 1)
         row["schedule_batch_id"] = batch_id
         row["schedule_identity_duplicate"] = duplicate
-        row["schedule_identity"] = operation_identity(row, batch_id, duplicate)
-        row["schedule_identity_aliases"] = sorted({legacy_identity(row), so_identity(row)} - {row["schedule_identity"]})
+        row["schedule_identity"] = operation_identity(row, batch_id, True) if duplicate else key
+        legacy_key = legacy_identity(row)
+        so_key = key if normalized(row.get("source_reference")) else legacy_key
+        row["schedule_identity_aliases"] = sorted({legacy_key, so_key} - {row["schedule_identity"]})
         if legacy or duplicate:
             # Old snapshots used the three-field key. Current audit decisions,
             # remapped per SO, are the only authority for the live mark state.
@@ -4802,8 +4805,12 @@ def import_batch_out(batch: CartonImportBatch, *, duplicate: bool = False, summa
         parse_summary = json.loads(batch.parse_summary_json or "{}")
     except (TypeError, json.JSONDecodeError):
         parse_summary = {"message": "历史导入批次的解析摘要无法读取，请重新导入原文件"}
+    if batch.import_type == "WEEKLY_SCHEDULE" and isinstance(parse_summary, dict):
+        from app.services.carton_schedule_display_evidence import present_batch
+
+        parse_summary = present_batch(parse_summary, rows=not summary_only)
     if summary_only:
-        keys = {"row_count", "matched_count", "issue_count", "reminder_count", "advance_days", "schedule_customer", "review_count", "change_counts"}
+        keys = {"sheet_warning_count", "row_count", "matched_count", "issue_count", "reminder_count", "advance_days", "schedule_customer", "review_count", "change_counts"}
         from app.services.carton_schedule_coverage import compact_coverage
         coverage = compact_coverage(parse_summary.get("schedule_coverage")) if isinstance(parse_summary, dict) else None
         parse_summary = {key: value for key, value in parse_summary.items() if key in keys} if isinstance(parse_summary, dict) else {}
@@ -5051,7 +5058,10 @@ def create_import_batch(
             _require_delivery_destination(factory_id, json.loads(existing.parse_summary_json))
         result = import_batch_out(existing, duplicate=True)
         if import_type == "WEEKLY_SCHEDULE":
+            from app.services.carton_schedule_original import archive
             from app.services.carton_schedule_quantity_matching import refresh_snapshot_matches
+            archive(db, factory_id, customer_code, filename, sha256, content)
+            db.commit()
             return refresh_snapshot_matches(db, coverage.decorate(db, result))
         return result
     if import_type == "WEEKLY_SCHEDULE":
@@ -5095,6 +5105,8 @@ def create_import_batch(
     if import_type == "WEEKLY_SCHEDULE":
         _project_item_schedule_rows(batch_id, parse_summary)
         coverage.attach(db, factory_id, batch_id, parse_summary, effective_profile)
+        from app.services.carton_schedule_original import archive
+        archive(db, factory_id, customer_code, filename, sha256, content)
     batch = CartonImportBatch(
         id=batch_id,
         factory_id=factory_id,
@@ -5394,22 +5406,27 @@ def _schedule_source_for_order(db: Session, factory_id: str, payload: CartonOrde
     source = payload.schedule_source
     if source is None:
         return None
-    batch = db.get(CartonImportBatch, source.batch_id)
-    if batch is None or batch.factory_id != factory_id or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory_id) as read:
+        return _valid_schedule_purchase_source(db, read, factory_id, payload, source)
+
+
+def _valid_schedule_purchase_source(db, read, factory_id, payload, source):
+    from app.services.carton_schedule_summary import guard_source
+    batch = read.batch(source.batch_id)
+    if batch is None or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
         raise HTTPException(404, "有效的业务排期批次不存在")
-    rows = [row for row in import_batch_out(batch).parse_summary.get("rows", []) if isinstance(row, dict)]
-    matches = [row for row in rows if row.get("source_sheet") == source.source_sheet and row.get("source_row") == source.source_row]
-    if len(matches) != 1:
+    row = read.row_at(batch, source.source_sheet, source.source_row)
+    if row is None:
         raise HTTPException(404, "排期明细不存在")
-    row = matches[0]
-    from app.services.carton_schedule_coverage import guard_source
-    guard_source(db, factory_id, row, batch_id=batch.id)
+    resolved_customer = "" if row.get("schedule_customer_code") else schedule_source_customer(db, factory_id, row)
+    bound = guard_source(db, factory_id, row, batch.id, resolved_customer=resolved_customer)
     key = identity(row)
     if row.get("schedule_customer_code") and row["schedule_customer_code"] != payload.customer_code:
         raise HTTPException(422, "新订单客户必须与导入排期时选择的基础客户一致")
     if not key or not tracked(row) or row.get("schedule_section") != "PENDING":
         raise HTTPException(422, "只能使用待下单区的正单、加单、改单或正式 PO 新建订单")
-    if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate"):
+    if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate") and not bound:
         raise HTTPException(409, "业务订单身份不唯一，请先核对排期")
     if not isinstance(row.get("quantity"), (int, float)) or row["quantity"] <= 0:
         raise HTTPException(422, "来源排期数量无效，请先核对")
@@ -5419,18 +5436,20 @@ def _schedule_source_for_order(db: Session, factory_id: str, payload: CartonOrde
     from app.services.carton_schedule_tracking import normalized
     if normalized(row.get("customer_po")) != normalized(payload.customer_po):
         raise HTTPException(422, "来源排期的客户 PO 与新订单不一致，请核对原表 P/O#；SO 不能代替客户 PO")
-    latest = [item for item in _previous_schedule_by_customer(db, factory_id, {customer_key(row)}).get(customer_key(row), [])
-              if identity(item) == key and tracked(item)]
-    if not latest or (len(latest) != 1 and not row.get("schedule_identity_duplicate")) or any(
-        item.get("schedule_section") != "PENDING" for item in latest
-    ):
-        raise HTTPException(409, "最新排期已退单、走货或身份不唯一，请刷新后核对")
-    if row.get("schedule_identity_duplicate") and any(item.get("_batch_id") != batch.id for item in latest):
-        raise HTTPException(409, "该重复 SO 来源不是最新有效批次，请在最新排期中核对后操作")
-    if any(normalized(item.get("customer_po")) != normalized(row.get("customer_po")) for item in latest):
-        raise HTTPException(409, "最新排期的客户 PO 已变化，请刷新最新来源后重新核对")
-    if not row.get("schedule_identity_duplicate") and any(demand_snapshot(item) != demand_snapshot(row) for item in latest):
-        raise HTTPException(409, "最新排期的数量、装箱或交期已变化，请刷新最新来源后重新核对")
+    if not bound:
+        customer = customer_key(row)
+        history = _previous_schedule_by_customer(db, factory_id, {customer}, include_untracked=True)
+        latest = [item for item in history.get(customer, ()) if identity(item) == key]
+        if not latest or (len(latest) != 1 and not row.get("schedule_identity_duplicate")) or any(
+            not tracked(item) or item.get("schedule_section") != "PENDING" for item in latest
+        ):
+            raise HTTPException(409, "最新排期已退单、走货或身份不唯一，请刷新后核对")
+        if row.get("schedule_identity_duplicate") and any(item.get("_batch_id") != batch.id for item in latest):
+            raise HTTPException(409, "该重复 SO 来源不是最新有效批次，请在最新排期中核对后操作")
+        if any(normalized(item.get("customer_po")) != normalized(row.get("customer_po")) for item in latest):
+            raise HTTPException(409, "最新排期的客户 PO 已变化，请刷新最新来源后重新核对")
+        if not row.get("schedule_identity_duplicate") and any(demand_snapshot(item) != demand_snapshot(row) for item in latest):
+            raise HTTPException(409, "最新排期的数量、装箱或交期已变化，请刷新最新来源后重新核对")
     operation_key = str(row["schedule_identity"])
     source_mark = mark_for_row(row, schedule_order_marks(db, factory_id))
     if source_mark.get("marked") or source_mark.get("review_required") or _schedule_order_links(db, factory_id).get(operation_key):
@@ -5512,29 +5531,48 @@ def set_schedule_order_marks(
 ) -> dict[str, object]:
     """Validate the entire selection before recording one atomic manual decision."""
     factory_id = require_carton_factory(factory_id)
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory_id) as read:
+        points = [(batch_id, source_sheet, source_row) for source_sheet, source_row in sources]
+        return _set_schedule_order_marks(db, factory_id, points, marked, user, reason=reason,
+                                         bulk_registration=bulk_registration, read=read)
+
+
+def set_effective_schedule_order_marks(db, factory_id, sources, marked, user, *, reason=""):
+    factory_id = require_carton_factory(factory_id)
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory_id) as read:
+        try:
+            return _set_schedule_order_marks(db, factory_id, sources, marked, user, reason=reason,
+                                             bulk_registration=True, read=read, require_current=True)
+        except Exception:
+            db.rollback()
+            raise
+
+
+def _set_schedule_order_marks(db, factory_id, sources, marked, user, *, reason, bulk_registration, read,
+                              require_current=False):
     if not sources or len(sources) > 100 or len(set(sources)) != len(sources):
         raise HTTPException(422, "每次请选择 1 至 100 条不同的业务排期记录")
     if factory_id == "huakang-a" and not marked and len(sources) > 1:
         raise HTTPException(422, "请逐条撤销人工已下单标记")
     _lock_receipt_factory(db, factory_id)
-    batch = db.get(CartonImportBatch, batch_id)
-    if batch is None or batch.factory_id != factory_id or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
-        raise HTTPException(404, "有效的业务排期批次不存在")
-    summary = import_batch_out(batch).parse_summary
-    rows = [row for row in summary.get("rows", []) if isinstance(row, dict)]
     marks = schedule_order_marks(db, factory_id)
     huakang_positive = factory_id == "huakang-a" and marked
-    latest_by_customer = _previous_schedule_by_customer(db, factory_id, {customer_key(row) for row in rows}) if marked else {}
     selected: list[tuple[str, dict[str, object], str]] = []
-    for source_sheet, source_row in sources:
-        matches = [row for row in rows if row.get("source_sheet") == source_sheet and row.get("source_row") == source_row]
-        if len(matches) != 1:
+    selected_batches: list[str] = []
+    selected_identities: set[str] = set()
+    for batch_id, source_sheet, source_row in sources:
+        batch = read.batch(batch_id)
+        if batch is None or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
+            raise HTTPException(404, "有效的业务排期批次不存在")
+        row = read.row_at(batch, source_sheet, source_row)
+        if row is None:
             raise HTTPException(404, "排期明细不存在，所选记录均未修改")
-        row = matches[0]
         key = str(row.get("schedule_identity") or "")
         if not key or not tracked(row) or row.get("schedule_section") != "PENDING":
             raise HTTPException(422, "只有身份完整且位于待下单区的正单、加单、改单或正式 PO 可标记已下单")
-        if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate"):
+        if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate") and not row.get("schedule_customer_code"):
             raise HTTPException(409, "本批次业务订单身份不唯一，请先人工核对，所选记录均未修改")
         if not isinstance(row.get("quantity"), (int, float)) or row["quantity"] <= 0:
             raise HTTPException(422, "来源排期数量无效，所选记录均未修改")
@@ -5542,26 +5580,34 @@ def set_schedule_order_marks(
         if huakang_positive and not code:
             raise HTTPException(409, "排期来源缺少可核实的客户，请先核实原表")
         ensure_customer_operation(db, user, factory_id, code)
-        if marked:
-            from app.services.carton_schedule_coverage import guard_source
-            guard_source(db, factory_id, row, batch_id=batch.id)
-            latest = [item for item in latest_by_customer.get(customer_key(row), []) if identity(item) == identity(row)]
-            if (not latest or any(item.get("schedule_section") != "PENDING" for item in latest)
-                    or row.get("schedule_identity_duplicate") and any(item.get("_batch_id") != batch.id for item in latest)
-                    or not row.get("schedule_identity_duplicate") and (len(latest) != 1 or demand_snapshot(latest[0]) != demand_snapshot(row))):
-                raise HTTPException(409, "最新排期的状态或需求已变化，请在最新排期中核对后标记")
+        if marked or require_current:
+            from app.services.carton_schedule_summary import guard_source
+            if not guard_source(db, factory_id, row, batch.id, resolved_customer=code):
+                if require_current:
+                    raise HTTPException(409, "来源排期未绑定有效客户，所选记录均未修改")
+                customer = customer_key(row)
+                history = _previous_schedule_by_customer(db, factory_id, {customer}, include_untracked=True)
+                latest = [item for item in history.get(customer, ()) if identity(item) == identity(row)]
+                if (len(latest) != 1 or not tracked(latest[0]) or latest[0].get("schedule_section") != "PENDING"
+                        or demand_snapshot(latest[0]) != demand_snapshot(row)):
+                    raise HTTPException(409, "最新排期的状态或需求已变化，请在最新排期中核对后标记")
+        if require_current:
+            if key in selected_identities or bool(mark_for_row(row, marks).get("marked")) == marked:
+                raise HTTPException(409, "所选排期已有相同标记或来源重复，请刷新后重新选择")
+            selected_identities.add(key)
         selected.append((key, row, code))
+        selected_batches.append(batch_id)
     if huakang_positive:
         from app.services.carton_schedule_read import schedule_read
         with schedule_read(db, factory_id) as read:
             decisions = read.decisions
-            for key, row, code in selected:
+            for (key, row, code), batch_id in zip(selected, selected_batches):
                 mark = mark_for_row(row, marks)
                 if mark.get("review_required") or bulk_registration and mark.get("marked"):
                     raise HTTPException(409, "排期已有下单标记或下单依据待核实，请重新选择")
                 if key not in decisions.rows or decisions.latest(key)["batch_id"] != batch_id:
                     raise HTTPException(409, "排期批次已更新，请刷新后重新选择")
-                if not decisions.bulk_source_allowed(key):
+                if not decisions.bulk_source_allowed(key, incremental=bool(row.get("schedule_customer_code"))):
                     raise HTTPException(409, "来源或候选订单待核实，请先核对原单，再办理下单标记")
                 if read.links.get(key) or decisions.matches.get(key) or _legacy_schedule_orders(db, factory_id, row, code):
                     raise HTTPException(409, "已有正式采购单或候选订单，请先核实原单")
@@ -5571,7 +5617,7 @@ def set_schedule_order_marks(
             raise HTTPException(409, f"排期 {conflict.get('contract_no')} {conflict.get('item_no')} 已关联正式订单，请查看原订单。本次标记未保存。")
     operation_id = f"SM-{uuid4().hex}"
     changed_count = 0
-    for key, row, _ in selected:
+    for (key, row, _), batch_id in zip(selected, selected_batches):
         current = marks.get(key, {}).get("marked") is True
         if current != marked or mark_for_row(row, marks).get("review_required") or (marked and mark_changes(row, mark_for_row(row, marks))):
             _audit(db, user, factory_id, "SCHEDULE_ORDER_MARK_CHANGED", "schedule_order_mark", key, {
@@ -5587,7 +5633,11 @@ def set_schedule_order_marks(
     return {"items": [{"identity": key, "marked": marked, "demand_snapshot": demand_snapshot(row)} for key, row, _ in selected], "changed_count": changed_count}
 
 
-def _previous_schedule_by_customer(db: Session, factory_id: str, customers: set[str]) -> dict[str, list[dict[str, object]]]:
+def _previous_schedule_by_customer(
+    db: Session, factory_id: str, customers: set[str], *, include_untracked=False,
+) -> dict[str, list[dict[str, object]]]:
+    from app.services.carton_schedule_business_evidence import template_example
+
     previous: dict[str, list[dict[str, object]]] = {}
     seen: dict[str, set[str]] = defaultdict(set)
     if not customers:
@@ -5623,7 +5673,7 @@ def _previous_schedule_by_customer(db: Session, factory_id: str, customers: set[
             by_identity: dict[str, list[dict[str, object]]] = defaultdict(list)
             for row in source_rows:
                 key = identity(row)
-                if key and tracked(row):
+                if key and (not template_example(row) if include_untracked else tracked(row)):
                     by_identity[key].append(row)
             for key, matching_rows in by_identity.items():
                 if key not in seen[customer]:
@@ -5649,8 +5699,10 @@ def get_import_batch(
             raise HTTPException(status_code=404, detail="导入批次不存在")
         if batch.import_type == "WEEKLY_SCHEDULE":
             # Only the response batch needs mutable rows for live overlays.
+            from app.services.carton_schedule_display_evidence import present_batch
+
             result = CartonImportBatchOut.model_validate(batch).model_copy(
-                update={"parse_summary": deepcopy(scope.projection(batch))}
+                update={"parse_summary": present_batch(deepcopy(scope.projection(batch)), rows=True)}
             )
         else:
             result = import_batch_out(batch)
@@ -5659,15 +5711,18 @@ def get_import_batch(
 
 def undo_schedule_import(db: Session, batch_id: str, payload: CartonImportBatchUndoRequest, user: AuthContext) -> CartonImportBatchOut:
     factory_id = require_carton_factory(payload.factory_id)
-    from app.services import carton_schedule_coverage as coverage
-    user = coverage.locked_import_actor(db, user, factory_id)
     batch = db.get(CartonImportBatch, batch_id)
     if batch is None or batch.factory_id != factory_id:
         raise HTTPException(404, "导入批次不存在")
-    if batch.import_type not in {"WEEKLY_SCHEDULE", "INSPECTION_SCHEDULE"}:
-        raise HTTPException(409, "仅周排期核对和查货提醒可以整批撤销")
     if batch.import_type == "WEEKLY_SCHEDULE":
-        coverage.authorize(db, user, factory_id, coverage.customer_of(coverage.summary(batch)), write=True)
+        from app.services.carton_schedule_withdraw import withdraw
+
+        return withdraw(db, batch_id, payload, user)
+    from app.services import carton_schedule_coverage as coverage
+
+    user = coverage.locked_import_actor(db, user, factory_id)
+    if batch.import_type != "INSPECTION_SCHEDULE":
+        raise HTTPException(409, "仅周排期核对和查货提醒可以整批撤销")
     if batch.status == "REJECTED":
         raise HTTPException(409, "该导入批次已撤销，不能重复撤销")
     exceptions = list(db.scalars(select(CartonException).where(
@@ -5683,6 +5738,13 @@ def undo_schedule_import(db: Session, batch_id: str, payload: CartonImportBatchU
         "batch": import_batch_out(batch).model_dump(mode="json"),
         "exceptions": [CartonExceptionOut.model_validate(item).model_dump(mode="json") for item in exceptions],
     })
+    reject_schedule_batch(batch, exceptions, user, payload.reason)
+    db.commit()
+    db.refresh(batch)
+    return import_batch_out(batch)
+
+
+def reject_schedule_batch(batch, exceptions, user, reason):
     timestamp = now_text()
     batch.status = "REJECTED"
     for item in exceptions:
@@ -5691,10 +5753,7 @@ def undo_schedule_import(db: Session, batch_id: str, payload: CartonImportBatchU
         item.updated_by = item.resolved_by = user.id
         item.updated_by_name = item.resolved_by_name = user.display_name
         item.updated_at = item.resolved_at = timestamp
-        item.resolution_note = f"整批撤销：{payload.reason}"
-    db.commit()
-    db.refresh(batch)
-    return import_batch_out(batch)
+        item.resolution_note = f"整批撤销：{reason}"
 
 
 def _active_import_exception():
@@ -5875,14 +5934,16 @@ def list_import_batches(
         query = query.where(func.substr(CartonImportBatch.created_at, 1, 10) >= date_from)
     if date_to:
         query = query.where(func.substr(CartonImportBatch.created_at, 1, 10) <= date_to)
-    if customer_code:
-        customer = _import_summary_json(db)["schedule_customer"]["customer_code"].as_string()
-        query = query.where(or_(customer.is_(None), customer == "") if customer_code == "__UNBOUND__" else customer == customer_code)
     if search:
         from app.services.carton_query import literal_pattern
         pattern = literal_pattern(search)
         query = query.where(or_(CartonImportBatch.original_filename.ilike(pattern, escape="!"),
                                CartonImportBatch.created_at.ilike(pattern, escape="!")))
+    if customer_code:
+        from app.services.carton_schedule_read import filter_import_customer
+
+        customer = _import_summary_json(db)["schedule_customer"]["customer_code"].as_string()
+        query = filter_import_customer(db, query, factory_id, customer, customer_code)
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
     weekly_only = requested_types == ["WEEKLY_SCHEDULE"] or (not requested_types and import_type == "WEEKLY_SCHEDULE")
     if weekly_only:

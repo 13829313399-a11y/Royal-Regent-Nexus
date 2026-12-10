@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from test_molding_sample_api import make_client, login_as
 from test_carton_item_schedule import workbook, source_row
+from test_customer_order_carton_schedule import upload as retry_formal
 
 BASE = "/api/carton-procurement"
 
@@ -28,9 +29,7 @@ def customers(client, factory="huaxing"):
 
 
 def upload(client, code="dickie", factory="huaxing"):
-    return client.post(f"/api/customer-orders/{code}/warehouse-schedule",
-        data={"factory_id": factory, "source_kind": "UPLOADED"},
-        files={"schedule_file": ("source.xlsx", workbook([source_row()]))})
+    return retry_formal(client, workbook([source_row()]), factory, customer=code, filename="source.xlsx")
 
 
 def fast_parser(monkeypatch):

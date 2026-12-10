@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><defs>
+<radialGradient id="g" cx="28%" cy="18%" r="86%"><stop stop-color="#ffdc78"/><stop offset=".52" stop-color="#ee9825"/><stop offset=".87" stop-color="#a3480b"/><stop offset="1" stop-color="#ee9825"/></radialGradient>
+<linearGradient id="blue" x2=".75" y2="1"><stop stop-color="#95dfff"/><stop offset=".5" stop-color="#357fc7"/><stop offset="1" stop-color="#173c75"/></linearGradient>
+<linearGradient id="rim" x2="1" y2=".2"><stop stop-color="#8a9ca2"/><stop offset=".19" stop-color="#fff"/><stop offset=".37" stop-color="#94a5aa"/><stop offset=".59" stop-color="#495e6d"/><stop offset=".8" stop-color="#fff"/><stop offset="1" stop-color="#597580"/></linearGradient>
+</defs><circle cx="24" cy="8" r="4" fill="url(#g)"/><circle cx="24" cy="38" r="5.5" fill="#a85a13"/><path d="M7 34c0-3 4-5 4-12C11 3 37 3 37 22c0 6 5 8 5 12q0 5-17 5T7 34" fill="url(#g)" stroke="#b46d0f"/><path d="M15 26q0-12 7-13" fill="none" stroke="#fff8b6" stroke-width="3.4" stroke-linecap="round"/><ellipse cx="24.5" cy="34" rx="17" ry="4" fill="url(#rim)"/><path d="M10 35q12 4 29 0" fill="none" stroke="#974809"/></svg>

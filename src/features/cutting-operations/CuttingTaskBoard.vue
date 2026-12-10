@@ -57,10 +57,12 @@ function quickDestination(row:TaskView['data'][number]){
 function exceptionLink(row:TaskView['data'][number],reason:string) {
   const date=result.value?.day??day.value
   const isReport=reason==='外发收回待验收'||reason==='已结束业务日未填报'
-  const target=cuttingDestination(row.line_id,date.slice(0,7),isReport?'reporting':'planning','task',row.task_id)
+  const taskId=reason===pendingReadiness?undefined:row.task_id
+  const target=cuttingDestination(row.line_id,date.slice(0,7),isReport?'reporting':'planning','task',taskId)
   return {...target,query:{...target.query,day:date,...(isReport?{task_day:date,reporting_view:reason==='外发收回待验收'?'external':'records'}:{})}}
 }
-const exceptionLabels:Record<string,string>={'外发收回待验收':'收回与验收','已结束业务日未填报':'补填当日日报','计划依据已变更':'复核计划','计划已逾期未完成':'核对逾期计划','物料及前置条件待实际核定':'核定执行条件'}
+const pendingReadiness='物料及前置条件待实际核定'
+const exceptionLabels:Record<string,string>={'外发收回待验收':'收回与验收','已结束业务日未填报':'补填当日日报','计划依据已变更':'复核计划','计划已逾期未完成':'核对逾期计划',[pendingReadiness]:'核定执行条件'}
 const waitingAcceptance='外发收回待验收'
 const stalePlan='计划依据已变更'
 function taskDetail(row:TaskView['data'][number]){

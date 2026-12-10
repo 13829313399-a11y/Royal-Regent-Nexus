@@ -29,8 +29,9 @@ const customerMessage = ref('')
 const draft = ref<AppliedFilters>({ customerCode: '', q: '', dateFrom: '', dateTo: '' })
 const bookRef = ref<InstanceType<typeof BuzzBeeScheduleBook> | null>(null)
 const showSavedOrders = ref(false)
-const buzzbeeSelected = computed(() => !props.localOnly && props.factoryId === 'huaxing' && draft.value.customerCode === 'buzzbee')
-const onlineBook = computed(() => buzzbeeSelected.value && !showSavedOrders.value)
+const bookReady = ref(false)
+const workbookSelected = computed(() => !props.localOnly && !!draft.value.customerCode)
+const onlineBook = computed(() => workbookSelected.value && !showSavedOrders.value)
 const applied = ref<AppliedFilters | null>(null)
 const schedule = ref<CustomerOrderScheduleResult | null>(null)
 function initialPages(): Record<SectionKey, number> {
@@ -79,6 +80,7 @@ function pageCount(key: SectionKey) {
 }
 
 function resetForFactory() {
+  bookReady.value = false
   showSavedOrders.value = false
   customersRequestSequence += 1
   scheduleRequestSequence += 1
@@ -127,6 +129,7 @@ function shippingStatusLabel(status: string) {
 }
 
 function resetForCustomer() {
+  bookReady.value = false
   showSavedOrders.value = false
   scheduleRequestSequence += 1
   loading.value = false
@@ -232,7 +235,7 @@ function applyFilters() {
     message.value = '请先保存或放弃当前编辑。'
     return
   }
-  if (buzzbeeSelected.value) showSavedOrders.value = true
+  if (workbookSelected.value) showSavedOrders.value = true
   if (!draft.value.customerCode) {
     schedule.value = null
     applied.value = null
@@ -421,19 +424,19 @@ watch(() => props.factoryId, () => {
 
     <form class="customer-schedule__filters" @submit.prevent="applyFilters">
       <label>客户
-        <select v-model="draft.customerCode" :disabled="customersLoading" @change="resetForCustomer">
+        <select v-model="draft.customerCode" :disabled="customersLoading || !!bookRef?.hasPending()" @change="resetForCustomer">
           <option value="">请选择客户</option>
           <option v-for="customer in customers" :key="customer.code" :value="customer.code">{{ customer.name }}（{{ customer.code }}）</option>
         </select>
       </label>
-      <template v-if="!onlineBook">
+      <template v-if="!onlineBook || (!bookReady && draft.customerCode !== 'buzzbee')">
       <label>订单号或货号<input v-model="draft.q" type="search" placeholder="输入后点击查询"></label>
       <label>交期从<input v-model="draft.dateFrom" type="date"></label>
       <label>交期至<input v-model="draft.dateTo" type="date"></label>
-      <button class="customer-schedule__button" type="submit" :disabled="loading">{{ loading ? '查询中…' : '查询' }}</button>
+      <button v-if="!onlineBook" class="customer-schedule__button" type="submit" :disabled="loading">{{ loading ? '查询中…' : '查询' }}</button>
       </template>
       <button v-if="onlineBook" class="customer-schedule__button" type="submit">查看已保存订单</button>
-      <button v-else-if="buzzbeeSelected" class="customer-schedule__button" type="button" @click="showSavedOrders = false">返回在线排期</button>
+      <button v-else-if="workbookSelected" class="customer-schedule__button" type="button" @click="showSavedOrders = false">返回在线排期</button>
     </form>
     <p v-if="customerMessage" class="customer-schedule__message">{{ customerMessage }}</p>
     <p v-if="message" class="customer-schedule__message">{{ message }}</p>
@@ -455,7 +458,7 @@ watch(() => props.factoryId, () => {
 
     <CasdonWorkbookTools v-if="workbookToolsEnabled && factoryId === 'huadeng' && draft.customerCode === 'casdon'" :key="factoryId + draft.customerCode" :factory-id="factoryId" />
 
-    <BuzzBeeScheduleBook v-if="onlineBook" ref="bookRef" />
+    <BuzzBeeScheduleBook v-if="onlineBook" :key="factoryId + '/' + draft.customerCode" ref="bookRef" @ready="bookReady = $event" :factory-id="factoryId" :customer-code="draft.customerCode" :customer-name="customers.find(c => c.code === draft.customerCode)?.name || draft.customerCode" />
     <template v-if="schedule && !onlineBook">
       <section class="customer-schedule__summary" aria-label="订单汇总">
         <div><span>客户</span><strong>{{ customerName }}</strong></div>

@@ -88,6 +88,11 @@ def test_manual_shared_po_is_ambiguous_and_blocks_duplicate_creation(monkeypatch
             assert state['matching_order_ids'] == []
             assert state['ambiguous_order_ids'] == [order.json()['id']]
         assert client.post(BASE + '/orders', json=order_body(batch, 'RL-452547-8')).status_code == 409
+        from test_carton_schedule_final_closure import preview_request
+        from test_molding_sample_api import login_as
+        login_as(client, "warehouse_schedule_supervisor")
+        preview, _ = preview_request(client, batch)
+        assert "存在采购关联或待核实匹配" in preview["blockers"]
 
 
 def test_po_change_invalidates_old_source_even_when_so_demand_is_unchanged(monkeypatch):

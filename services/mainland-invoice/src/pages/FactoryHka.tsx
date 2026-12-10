@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Badge } from '@/components/ui/badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { HKA_CUSTOMERS, parseHkaRecords, generateHkaFiles } from '@/lib/huakangA.js'
+import { LedgerReviewTable } from '@/components/LedgerReviewTable'
 import { scanHkaLedgerMonths, computeHkaLedgerFills, fillHkaLedgerWorkbook } from '@/lib/hkaLedger.js'
 import { assertOperationAllowed, downloadBuffer, downloadZip } from '@/lib/session.js'
 import { loadAsset } from '@/lib/loadAsset.js'
@@ -577,6 +578,7 @@ export default function FactoryHka() {
                       </AlertDescription>
                     </Alert>
                   ))}
+                  <LedgerReviewTable rows={ledgerResult.reviewRows} />
                   {ledgerResult.noMismatch.length === 0 && ledgerResult.amtMismatch.length === 0 &&
                     ledgerResult.dateMismatch.length === 0 && ledgerResult.wrongMonth.length === 0 &&
                     ledgerResult.notInSys.length === 0 && ledgerResult.onlySys.length === 0 && (

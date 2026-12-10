@@ -61,6 +61,7 @@ def map_huadeng(row, record, customer_code):
         row['remarks'] = _text(record.get('remarks'))
         row['_casdon_original_sku'] = bool(record.get('_casdon_original_sku'))
         row['end_customer_po'] = _text(record.get('po_no'))
+        row['_casdon_source_customer_po'] = _text(record.get('_casdon_source_customer_po'))
         row['po_no'] = _text(record.get('contract_no'))
         row['reference_no'] = _text(record.get('contract_no'))
     elif customer_code == 'jakks':

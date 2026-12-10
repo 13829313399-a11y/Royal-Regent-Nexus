@@ -1,0 +1,67 @@
+import type { ShipmentContext } from './types'
+import * as undoAndCartons from './undoAndCartons'
+import * as materials from './materials'
+import * as calculations from './calculations'
+import * as allocation from './allocation'
+import * as editor from './editor'
+import * as customs from './customs'
+import * as sheetEdits from './sheetEdits'
+export function shipmentActions(ctx: ShipmentContext) {
+  return {
+    recordSheetUndo: undoAndCartons.recordSheetUndo.bind(null, ctx),
+    resetSheetUndo: undoAndCartons.resetSheetUndo.bind(null, ctx),
+    undoSheetEdit: undoAndCartons.undoSheetEdit.bind(null, ctx),
+    setItems: undoAndCartons.setItems.bind(null, ctx),
+    requestMergeCartons: undoAndCartons.requestMergeCartons.bind(null, ctx),
+    mergeCartons: undoAndCartons.mergeCartons.bind(null, ctx),
+    unmergeCartons: undoAndCartons.unmergeCartons.bind(null, ctx),
+    selectedSourceKeys: undoAndCartons.selectedSourceKeys.bind(null, ctx),
+    load: materials.load.bind(null, ctx),
+    loadCustomers: materials.loadCustomers.bind(null, ctx),
+    loadLatestSchedule: materials.loadLatestSchedule.bind(null, ctx),
+    buildMatToPo: materials.buildMatToPo.bind(null, ctx),
+    makeItem: materials.makeItem.bind(null, ctx),
+    loadMatsByCodes: materials.loadMatsByCodes.bind(null, ctx),
+    appendItems: materials.appendItems.bind(null, ctx),
+    loadMatsForItems: materials.loadMatsForItems.bind(null, ctx),
+    calc: calculations.calc.bind(null, ctx),
+    effectiveWeighingQty: calculations.effectiveWeighingQty.bind(null, ctx),
+    partitionOf: calculations.partitionOf.bind(null, ctx),
+    applyPartition: calculations.applyPartition.bind(null, ctx),
+    pullFromSchedule: allocation.pullFromSchedule.bind(null, ctx),
+    loadOutbound: allocation.loadOutbound.bind(null, ctx),
+    closeOutboundLink: allocation.closeOutboundLink.bind(null, ctx),
+    openOutboundLink: allocation.openOutboundLink.bind(null, ctx),
+    confirmOutboundLink: allocation.confirmOutboundLink.bind(null, ctx),
+    loadProductCodes: allocation.loadProductCodes.bind(null, ctx),
+    closeOutboundPicker: allocation.closeOutboundPicker.bind(null, ctx),
+    pullFromOutbound: allocation.pullFromOutbound.bind(null, ctx),
+    loadManMats: allocation.loadManMats.bind(null, ctx),
+    pullManual: allocation.pullManual.bind(null, ctx),
+    openTools: allocation.openTools.bind(null, ctx),
+    pullTools: allocation.pullTools.bind(null, ctx),
+    openCreate: editor.openCreate.bind(null, ctx),
+    openEdit: editor.openEdit.bind(null, ctx),
+    save: editor.save.bind(null, ctx),
+    closeEditor: editor.closeEditor.bind(null, ctx),
+    requestCloseEditor: editor.requestCloseEditor.bind(null, ctx),
+    requestDiscardChanges: editor.requestDiscardChanges.bind(null, ctx),
+    del: editor.del.bind(null, ctx),
+    delSelected: editor.delSelected.bind(null, ctx),
+    computeValidation: customs.computeValidation.bind(null, ctx),
+    runValidation: customs.runValidation.bind(null, ctx),
+    exportShipmentExcel: customs.exportShipmentExcel.bind(null, ctx),
+    patchItem: sheetEdits.patchItem.bind(null, ctx),
+    editSheetCells: sheetEdits.editSheetCells.bind(null, ctx),
+    mergedCellValue: sheetEdits.mergedCellValue.bind(null, ctx),
+    sheetDisplayValue: sheetEdits.sheetDisplayValue.bind(null, ctx),
+    writeMergedCells: sheetEdits.writeMergedCells.bind(null, ctx),
+    kgForItem: sheetEdits.kgForItem.bind(null, ctx),
+    patchQtyOrPack: sheetEdits.patchQtyOrPack.bind(null, ctx),
+    patchMatDim: sheetEdits.patchMatDim.bind(null, ctx),
+    addItem: sheetEdits.addItem.bind(null, ctx),
+    delItem: sheetEdits.delItem.bind(null, ctx),
+    fillItemDown: sheetEdits.fillItemDown.bind(null, ctx),
+    runImport: sheetEdits.runImport.bind(null, ctx),
+  }
+}

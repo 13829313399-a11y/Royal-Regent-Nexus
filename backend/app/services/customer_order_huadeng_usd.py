@@ -27,9 +27,15 @@ def source_amount(row, suffix, price, qty):
     return expected
 
 
+def _convert(value, rate, currency):
+    if value is None or rate is None or rate <= 0:
+        return None
+    return value * rate if currency == 'USD' else value / rate
+
+
 def apply_preview(workbook, rows):
     from .customer_order_unified import _number, _number_text
-    raw_rate = workbook['接单表'].cell(1,16).value
+    raw_rate = workbook['接单表'].cell(1,16).value if workbook is not None else None
     # Match Excel ISNUMBER used by the generated formulas; text/bools are not rates.
     rate = _number(raw_rate) if isinstance(raw_rate,(int,float,Decimal)) and not isinstance(raw_rate,bool) else None
     for row in rows:
@@ -44,14 +50,42 @@ def apply_preview(workbook, rows):
         source, target = currency.lower(), 'hkd' if currency == 'USD' else 'usd'
         price, qty = _number(row.get('unit_price_'+source)), _number(row.get('quantity'))
         amount = source_amount(row,source,price,qty)
-        multiplier = (rate if currency == 'USD' else Decimal(1)/rate) if rate is not None and rate > 0 else None
-        row['unit_price_'+target] = _number_text(price*multiplier) if price is not None and multiplier is not None else ''
-        conversion_amount = price*qty if price is not None and qty is not None else amount if qty is None else None
-        if source in row.get('_huadeng_literal_amounts',[]): conversion_amount=amount
-        row['amount_'+target] = _number_text((conversion_amount*multiplier).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP),2) if conversion_amount is not None and multiplier is not None else ''
-        row.setdefault('lineage',{})['unit_price_'+target] = f'原单{currency}单价按接单表P1汇率换算；保留单价精度'
-        if multiplier is None and not any(i.get('code')=='usd_exchange_rate_missing' for i in row.get('issues',[])):
-            row.setdefault('issues',[]).append(dict(severity='warning',code='usd_exchange_rate_missing',field='exchange_rate',message=f'接单表P1没有有效汇率；原单{currency}价格保留，换算价格留空。请在排期Excel的接单表P1填写汇率后重新上传。',can_skip=False))
+        price_field, amount_field = 'unit_price_' + target, 'amount_' + target
+        if workbook is None:
+            # Clear any legacy synthetic conversion. Explicit prices from a
+            # matching catalog row or verified manual correction remain facts.
+            explicit = set(row.get('_po_price_applied') or {}) | set(row.get('_regional_manual_fields', ()))
+            for field in (price_field, amount_field):
+                if field not in explicit:
+                    row[field] = ''
+                    row.get('lineage', {}).pop(field, None)
+            continue
+        row[price_field] = _number_text(_convert(price, rate, currency))
+        conversion_amount = price * qty if price is not None and qty is not None else amount if qty is None else None
+        if source in row.get('_huadeng_literal_amounts', []):
+            conversion_amount = amount
+        converted_amount = _convert(conversion_amount, rate, currency)
+        row[amount_field] = (_number_text(converted_amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP), 2)
+                             if converted_amount is not None else '')
+        lineage = row.setdefault('lineage', {})
+        source_field = 'unit_price_' + source
+        from_schedule = source_field in row.get('_schedule_price_fields', ())
+        from_manual = source_field in row.get('_regional_manual_fields', ())
+        if from_manual:
+            source_label = f'人工更正的{currency}单价'
+        else:
+            source_label = f'排期{currency}单价' if from_schedule else f'原单{currency}单价'
+        price_origin = (row.get('po_price_source') or lineage.get(source_field)) if row.get('_po_price_applied') or from_schedule or from_manual else None
+        lineage[price_field] = f'{price_origin or source_label} · 按接单表P1汇率换算，保留单价精度'
+        if row.get('_po_price_applied'):
+            for field in (price_field, amount_field):
+                row['_po_price_applied'][field] = row[field]
+                lineage[field] = lineage[price_field]
+        if from_schedule:
+            row['_schedule_price_fields'] = list(dict.fromkeys([*row['_schedule_price_fields'], price_field, amount_field]))
+        if (rate is None or rate <= 0) and not any(i.get('code') == 'usd_exchange_rate_missing' for i in row.get('issues', [])):
+            row.setdefault('issues', []).append(dict(severity='warning', code='usd_exchange_rate_missing', field='exchange_rate',
+                message=f'接单表P1没有有效汇率；{source_label}保留，换算价格留空。请在排期Excel的接单表P1填写汇率后重新上传。', can_skip=False))
 
 
 def write_prices(workbook, row, order_row, review_row, *, preserve_amount_formulas=False):

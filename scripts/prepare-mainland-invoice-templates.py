@@ -1,4 +1,4 @@
-"""Copy only approved A/B/D templates to a NEW private directory, never public."""
+"""Copy approved factory templates to a NEW private directory, never public."""
 import argparse
 import hashlib
 import json

@@ -107,6 +107,47 @@ def test_cny_missing_price_still_keeps_explicit_currency_and_amount():
     assert result['lines'][0]['amount']==250
 
 
+
+@pytest.mark.parametrize('currency', ['USD', 'CNY'])
+def test_native_template_price_keeps_document_total_and_explains_price_source(currency):
+    from app.api.customer_order import _create_mapped_customer_preview, _export_mapped_customer_schedule, _preview_fingerprint
+    from app.services import customer_order_prices as prices
+    from test_customer_order_prices import catalog, filled
+
+    params = arguments(factory='huaxing')
+    # Printed totals remain available even though the unit-price column is absent.
+    params['po_files'] = [('amount-only.pdf', sample_pdf(omit=(7,), currency=currency))]
+    entries = prices.parse_template(filled(('9560-S.001', 3.125, currency, '订单单位')))
+    params['po_price_reference'] = {**catalog(entries), 'factory_id': 'huaxing'}
+
+    preview = _create_mapped_customer_preview(**params)
+    content, _, exported = _export_mapped_customer_schedule(**params)
+    assert _preview_fingerprint(preview, params['received_date']) == _preview_fingerprint(exported, params['received_date'])
+    currency_key = currency.lower()
+    for result in (preview, exported):
+        row = result['rows'][0]
+        assert Decimal(row[f'unit_price_{currency_key}']) == Decimal('3.125')
+        assert Decimal(row[f'amount_{currency_key}']) == Decimal('250')
+        assert f'Total {currency}原金额' in row['lineage'][f'amount_{currency_key}']
+        assert sum(issue['code'] == 'po_price_source_amount_conflict' for issue in row['issues']) == 1
+        if currency == 'CNY':
+            notice = next(issue['message'] for issue in row['issues'] if issue['code'] == 'zuru_cny_source')
+            assert '单价 3.125 来自 PO 单价参照' in notice and '原单金额 250' in notice
+            assert row['unit_price_usd'] == row['unit_price_hkd'] == ''
+
+    workbook = openpyxl.load_workbook(BytesIO(content))
+    try:
+        if currency == 'CNY':
+            sheet = workbook['ZURU人民币价格明细']
+            assert (sheet['E2'].value, sheet['F2'].value) == (3.125, 250)
+            assert workbook['新单数据']['Q2'].value is None
+        else:
+            sheet = workbook['新单数据']
+            assert (sheet['Q2'].value, sheet['R2'].value) == (3.125, 250)
+    finally:
+        workbook.close()
+
+
 def test_usd_reimport_after_upgrade_does_not_create_new_currency_variants(db):
     from copy import deepcopy
     preview=unified.create_unified_customer_preview(**arguments())

@@ -18,6 +18,7 @@ from app.services.business_authz import is_wildcard_super_admin
 
 DEFAULTS_PATH = Path(__file__).resolve().parents[3] / "shared" / "customerPriceDefaults.json"
 DEFINITIONS = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))
+CAIXING_FOLLOWER_KEYS = frozenset({"plastic_markup_rate", "plush_markup_rate", "machine_utilization_factor"})
 HUAXING_360_ALLOCATION_KEYS = frozenset({
     "testing_allocation_qty", "tooling_allocation_qty", "sample_allocation_qty",
 })
@@ -70,6 +71,11 @@ def _out(row, *, merge_current_defaults=False):
         # A frozen snapshot must never acquire parameters introduced after creation.
         return result
     defaults = _default(result.factory_id, result.customer_id)
+    if result.customer_id == "caixing":
+        # Revision zero is a cached default created on first snapshot, never a user edit.
+        if result.revision == 0:
+            return defaults
+        result.rate_definitions = defaults.rate_definitions
     # Current EDU settings no longer expose a multiplier on the quoted route price.
     if result.customer_id == "edu":
         result.rates.pop("small_order_multiplier", None)
@@ -100,7 +106,7 @@ def _validate(payload, definition):
         if payload.rates["machine_hours_per_day"] <= 0:
             raise HTTPException(422, "彩星啤机每日计价小时必须大于 0")
         if payload.rates["machine_utilization_factor"] <= 0:
-            raise HTTPException(422, "彩星啤机有效工时系数必须大于 0")
+            raise HTTPException(422, "彩星报客换算系数必须大于 0")
     if any(len(value) > 10000 for value in payload.texts.values()):
         raise HTTPException(422, "报价文字不能超过10000字")
     if definition.get("name") == "360（华兴临时）":
@@ -155,23 +161,27 @@ def update_settings(db: Session, factory_id: str, customer_id: str,
     _authorize(db, user, factory_id)
     definition = _definition(factory_id, customer_id)
     management = authorization_decision(user, "customer_price:settings_manage", factory_id, "sales-business")
-    # This temporary route gives its authorized sales operators a narrow editing
-    # scope. A deliberate IAM denial/inactive permission still wins; no grants
-    # are changed and other customers keep their existing management boundary.
+    # Only the customer-specific allowlist is editable by sales operators.
+    # Explicit denials and inactive permissions still take precedence.
     follower_maintenance = (
         not management[0] and management[1] == "default"
-        and factory_id == "huaxing" and customer_id == "three-sixty-huaxing"
+        and factory_id == "huaxing" and customer_id in {"three-sixty-huaxing", "caixing"}
     )
     if follower_maintenance:
         _authorize(db, user, factory_id, "customer_price:import_internal_quote")
         current = get_settings(db, factory_id, customer_id, user)
         if payload.revision != current.revision:
             _conflict(db)
+        editable_keys = CAIXING_FOLLOWER_KEYS if customer_id == "caixing" else HUAXING_360_ALLOCATION_KEYS
+        if customer_id == "caixing" and payload.materials != current.materials:
+            raise HTTPException(403, "彩星跟客仅可维护加价比例及报客换算系数")
         protected_rates = {key: value for key, value in current.rates.items()
-                           if key not in HUAXING_360_ALLOCATION_KEYS}
+                           if key not in editable_keys}
         submitted_rates = {key: value for key, value in payload.rates.items()
-                           if key not in HUAXING_360_ALLOCATION_KEYS}
+                           if key not in editable_keys}
         if payload.texts != current.texts or submitted_rates != protected_rates:
+            if customer_id == "caixing":
+                raise HTTPException(403, "彩星跟客仅可维护加价比例及报客换算系数")
             raise HTTPException(403, "跟客可维护360料价及费用摊分数量；其他参数需要基础信息维护权限")
     else:
         _authorize(db, user, factory_id, "customer_price:settings_manage")

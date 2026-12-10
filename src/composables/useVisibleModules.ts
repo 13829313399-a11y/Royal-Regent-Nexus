@@ -18,6 +18,8 @@ return computed(() => {
 
   return departmentModuleRegistry[toValue(department)].modules
     .filter((module) => {
+      // Show the invoice catalog in its real factory, never the group's fallback factory.
+      if (module.id === 'mainland-invoice' && !module.factoryIds?.includes(appStore.activeFactoryId)) return false
       if (module.id === 'injection-scheduling'
         && (!isPlanningFactory(requestedFactory) || requestedFactory !== appStore.activeFactoryId)) return false
       // 新 UV 工作区仅属于华康 A，不采用集团厂区兜底。
@@ -40,6 +42,32 @@ return computed(() => {
     })
     .map((module) => {
     const scopedModule = getFactoryScopedModule(module, factory.id)
+
+    if (module.id === 'mainland-invoice') {
+      if (factory.id === 'huakang-c') {
+        return { ...scopedModule,
+          owner: '会计部',
+          summary: '华康 C 尚缺本厂票记录、台账及打印模板，待核对后接入。',
+          status: '待接入',
+          statusTone: 'amber' as const,
+          stats: '华康 C · 待接入',
+          detailPage: false,
+          route: undefined,
+          href: undefined,
+          children: [],
+        }
+      }
+      const authorized = authStore.can('mainland_invoice:generate', factory.id, 'accounting')
+      return { ...scopedModule,
+        owner: '会计部',
+        status: authorized ? module.status : '权限待开通',
+        statusTone: 'amber' as const,
+        stats: `${factory.shortName} · ${authorized ? '按本厂模板生成' : '需要本厂会计部授权'}`,
+        detailPage: authorized,
+        route: authorized ? getFactoryScopedRoute('/modules/accounting/mainland-invoice', factory.id) : undefined,
+        href: undefined,
+      }
+    }
 
     if (['material-planning', 'process-material-dates', 'material-purchasing'].includes(module.id)) {
       return { ...scopedModule, stats: module.stats, detailPage: true }

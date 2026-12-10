@@ -928,6 +928,7 @@ def init_db() -> None:
         carton_price_review,  # noqa: F401
         customer_order,  # noqa: F401
         customer_order_ledger,  # noqa: F401
+        customer_order_prices,  # noqa: F401
         huakang_b_jp,  # noqa: F401
         internal_quote,  # noqa: F401
         module_feedback,  # noqa: F401

@@ -60,7 +60,8 @@ function machineCodeValue(value: unknown) {
 export function selectedMoldingMachine(row: { machine_code: string; machine_name: string }, references: MoldingMachineReference[]) {
   const code = normalizedReferenceToken(row.machine_code)
   const name = normalizedReferenceToken(row.machine_name)
-  const exact = references.find((item) => normalizedReferenceToken(item.range) === code || (name && normalizedReferenceToken(item.machine) === name))
+  const exact = references.find((item) => normalizedReferenceToken(item.range) === code)
+    ?? references.find((item) => name && normalizedReferenceToken(item.machine) === name)
   if (exact) return exact
   const numeric = machineCodeValue(row.machine_code)
   if (numeric === undefined) return undefined

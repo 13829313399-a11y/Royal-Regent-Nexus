@@ -25,6 +25,9 @@ EXCHANGE_RATE = Decimal("7.75")
 CUSTOMERS = {
     "DLR": ("DLR（美国乐园）", "美国乐园"),
     "WDW": ("WDW（美国乐园）", "美国乐园"),
+    "HKDL": ("HKDL（香港迪士尼）", "香港"),
+    "DLP": ("DLP（巴黎迪士尼）", "法国"),
+    "TDS_US": ("Disney Stores USA", "美国"),
     "TDSE": ("TDSE（欧洲）", "欧洲"),
     "LIVERPOOL": ("LIVERPOOL（利物浦）", "墨西哥/利物浦"),
     "INTERNATIONALTOYWORLD": ("菲律宾（INTERNATIONALTOYWORLD）", "菲律宾"),
@@ -120,7 +123,7 @@ def _pdf_text(source: str | Path | bytes | BinaryIO) -> tuple[str, int]:
             pass
     with pdfplumber.open(payload) as pdf:
         pages = [page.extract_text(x_tolerance=2, y_tolerance=3) or "" for page in pdf.pages]
-    return "\n".join(pages).strip(), len(pages)
+    return "\f".join(pages).strip(), len(pages)
 
 
 def _record(
@@ -145,11 +148,11 @@ def _record(
 
 
 def _parse_theme_park(text: str) -> list[dict[str, Any]]:
-    po_match = re.search(r"\b([LW]-\d{6,})\b", text)
+    po_match = re.search(r"\b((?:HK|L|W)-\d{6,})\b", text)
     if not po_match:
         return []
     po_number = po_match.group(1)
-    customer_code = "DLR" if po_number.startswith("L-") else "WDW"
+    customer_code = "HKDL" if po_number.startswith("HK-") else "DLR" if po_number.startswith("L-") else "WDW"
     date_section = re.search(
         r"EARLIEST\s+SHIP\s+DATE.*?REVISION\s+NUMBER",
         text,
@@ -284,9 +287,83 @@ def _parse_japan(text: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _parse_paris_mo(text: str) -> list[dict[str, Any]]:
+    """Euro Disney bilingual MO: pack, VAT, quantity and unit cost are distinct."""
+    if not re.search(r"Merchandise\s+ORDER\s+FORM", text, re.I):
+        return []
+    orders = set(re.findall(r"ORDER\s+NUMBER\s*\nMO\s+(\d{6,})\b", text, re.I))
+    if len(orders) != 1:
+        return []
+    ship = re.search(r"Date\s+d['’]envoi\s+(\d{2}/\d{2}/\d{4})\s+Ship\s+date", text, re.I)
+    try:
+        ship_date = datetime.strptime(ship.group(1), '%d/%m/%Y').date().isoformat() if ship else None
+    except ValueError:
+        ship_date = None
+    currency = re.search(r"DEVISE\s*/\s*CURRENCY\s+([A-Z]{3})\b", text, re.I)
+    usd = bool(currency and currency.group(1).upper() == 'USD')
+    pattern = re.compile(
+        r"(?m)^(\d{10})\s+\d{12,13}\s+(.+?)\s+(\d+)\s+\d+(?:\.\d+)?\s+([\d,]+)\s+(\d+(?:\.\d+)?)\s*$"
+    )
+    rows = []
+    for page_no, page in enumerate(text.split('\f'), 1):
+        if not re.search(r"Style\s+Number.*?Unit\s+buying\s+Price", page, re.I | re.S):
+            continue
+        for match in pattern.finditer(page):
+            row = _record(po_number='MO ' + next(iter(orders)), customer_code='DLP',
+                item=match.group(1), description=match.group(2), case_pack=_number(match.group(3)),
+                quantity=_number(match.group(4)), unit_price_usd=_number(match.group(5)) if usd else None,
+                ship_date=ship_date, source_type='paris_mo')
+            row['source_page'] = page_no
+            if not usd:
+                row['_disney_currency_pending'] = True
+                row['source_notices'] = ['MO 原单币种不是明确 USD，美元单价留空；请核对原单币种及价格。']
+            rows.append(row)
+    # A printed total is independent evidence, not a way to derive/correct unit cost.
+    totals = re.findall(r"TOTAL\s+H\.T\.\s+([\d,]+\.\d+)", text)
+    if usd and rows and len(totals) == 1:
+        total = Decimal(totals[0].replace(',', ''))
+        computed = sum(Decimal(str(r['quantity'])) * Decimal(str(r['unit_price_usd'])) for r in rows)
+        if abs(total - computed) > Decimal('0.01'):
+            for row in rows:
+                row.setdefault('source_notices', []).append(
+                    f'MO 原单总额 {total} USD 与数量×原单单价合计 {computed} USD 不一致；保留原单单价，请核对。')
+    return rows
+
+
+def _parse_us_cp(text: str) -> list[dict[str, Any]]:
+    # This printed form has image-only headings. The native reference block and
+    # Disney issuer identify it; a four-date row is ordered/ship/anticipate/cancel.
+    if not re.search(r"DISNEY\s+(?:STORES\s+USA|MERCH\s+SRC)", text, re.I):
+        return []
+    orders = set(re.findall(r"REFERENCE\s+BLOCKOUT\s+NO\.?\s*(CP\d+)\b", text, re.I))
+    if len(orders) != 1:
+        return []
+    date_line = re.search(r"(?m)^\d{1,2}/\d{1,2}/\d{2}\s+(\d{1,2}/\d{1,2}/\d{2})\s+\d{1,2}/\d{1,2}/\d{2}\s+\d{1,2}/\d{1,2}/\d{2}\b", text)
+    usd = bool(re.search(r"COST\s+IN\s+US\s+DOLLARS", text, re.I))
+    pattern = re.compile(r"(?m)^(\d{10})\s+(.+?)\s+NO\s+COLOR\s*\n[^\n]*?\s+(\d+\.\d+)\s+NO\s+SIZE\s+([\d,]+)\s*$", re.I)
+    rows = []
+    for page_no, page in enumerate(text.split('\f'), 1):
+        matches = list(pattern.finditer(page))
+        for index, match in enumerate(matches):
+            segment = page[match.end():matches[index+1].start() if index+1 < len(matches) else len(page)]
+            pack = re.search(r"CASE\s+PACK\s*=\s*(\d+)", segment, re.I)
+            row = _record(po_number=next(iter(orders)), customer_code='TDS_US', item=match.group(1),
+                description=match.group(2), quantity=_number(match.group(4)),
+                unit_price_usd=_number(match.group(3)) if usd else None,
+                case_pack=_number(pack.group(1)) if pack else None,
+                ship_date=_iso_date(date_line.group(1)) if date_line else None, source_type='us_cp')
+            row['source_page'] = page_no
+            if not usd:
+                row['_disney_currency_pending'] = True
+                row['source_notices'] = ['CP 原单未明确标注美元币种，美元单价留空，请核对原单。']
+            rows.append(row)
+    return rows
+
+
 def parse_text(text: str, filename: str) -> dict[str, Any]:
     normalized_name = Path(filename).stem
-    if re.search(r"(?:^|[ _-])TL(?:$|[ _-]|\s*\(R\d+\))", normalized_name, re.I):
+    if (re.search(r"(?:^|[ _-])TL(?:$|[ _-]|\s*\(R\d+\))", normalized_name, re.I)
+            or re.search(r"^TDS\s+NORTH\s+AMERICA\s+Ticketing\s+Letter\b", text, re.I)):
         return {
             "filename": filename,
             "po_number": "",
@@ -300,12 +377,15 @@ def parse_text(text: str, filename: str) -> dict[str, Any]:
         _parse_tdse,
         _parse_f_order,
         _parse_japan,
+        _parse_paris_mo,
+        _parse_us_cp,
     )
     rows = next((parsed for parser in parsers if (parsed := parser(text))), [])
     po_number = _clean(rows[0].get("po_number")) if rows else ""
     warnings: list[str] = []
     if not rows:
-        warnings.append("未识别到受支持的迪士尼 PO 明细；支持 DLR、WDW、TDSE、国际 F 单及日本 V 单。")
+        warnings.append("未识别到受支持的迪士尼 PO 明细；支持 DLR、WDW、香港 HK、巴黎 MO、美国 CP、TDSE、国际 F 单及日本 V 单。")
+    warnings.extend(dict.fromkeys(notice for row in rows for notice in row.get('source_notices', [])))
     return {
         "filename": filename,
         "po_number": po_number,
@@ -449,7 +529,10 @@ def add_schedule_fields(record: dict[str, Any], schedule: Mapping[str, Any]) -> 
         if quantity not in (None, ""):
             record["amount_usd"] = float(usd * Decimal(str(quantity)))
             record["amount_hkd"] = float(hkd * Decimal(str(quantity)))
-    flags: list[dict[str, Any]] = []
+    flags: list[dict[str, Any]] = [
+        {'level': 'medium', 'code': 'disney_source_price_review', 'field': 'unit_price_usd', 'text': notice}
+        for notice in record.get('source_notices', [])
+    ]
     required = (
         ("po_number", "P/O#"), ("customer", "客名"), ("item", "产品编号"),
         ("description", "英文产品名称"), ("product_name_zh", "中文产品名称"),

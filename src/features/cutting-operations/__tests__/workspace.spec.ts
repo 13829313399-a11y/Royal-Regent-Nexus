@@ -211,6 +211,20 @@ describe('cutting read-only workspaces',()=>{
       expect(workspaceApi.activity).toHaveBeenLastCalledWith(expect.objectContaining({month:'2026-11',q:'原料签收'}))
     }finally{vi.unstubAllGlobals()}
   })
+  it.each(['clear button','deliberate move'])('restores activity clear focus for %s',async mode=>{
+    let resolve!:(value:Page<ActivityRow>)=>void
+    vi.mocked(workspaceApi.activity).mockResolvedValueOnce({...empty,token:'initial'})
+      .mockImplementationOnce(()=>new Promise(r=>{resolve=r}))
+    wrapper=mount(Activity,{attachTo:document.body,global:{plugins:[router]}});await flushPromises()
+    const clear=button('清除筛选')
+    const input=wrapper.get<HTMLInputElement>('input[name="order_q"]').element
+    clear.element.focus()
+    await clear.trigger('click');await flushPromises()
+    clear.element.blur()
+    if(mode==='deliberate move')input.focus()
+    resolve({...empty,token:'refreshed'});await flushPromises()
+    expect(document.activeElement).toBe(mode==='deliberate move'?input:clear.element)
+  })
   it.each([false,true])('discards an in-flight task retry after the linked day changes (reporting=%s)',async reporting=>{
     let resolve!:(value:TaskView)=>void
     vi.mocked(workspaceApi.tasks).mockResolvedValueOnce(task).mockRejectedValueOnce(new Error('offline'))
@@ -733,7 +747,7 @@ describe('cutting read-only workspaces',()=>{
   })
 
   it('splits exception actions and retains the result day and correct reporting view',async()=>{
-    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:task.data.map(r=>({...r,reasons:['外发收回待验收','已结束业务日未填报','计划依据已变更']}))})
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:task.data.map(r=>({...r,reasons:['外发收回待验收','已结束业务日未填报','计划依据已变更','物料及前置条件待实际核定']}))})
     wrapper=mount(TaskBoard,{global:{plugins:[router]}});await flushPromises()
     await wrapper.get('input[type=date]').setValue('2026-10-19')
     const link=(name:string)=>wrapper.findAll('a').find(a=>a.text()===name)!.attributes('href')
@@ -741,6 +755,10 @@ describe('cutting read-only workspaces',()=>{
     expect(link('补填当日日报')).toContain('/reporting?')
     expect(link('补填当日日报')).toContain('day=2026-10-10')
     expect(link('复核计划')).toContain('/planning?')
+    expect(router.resolve(link('复核计划')).query).toMatchObject({focus_kind:'task',focus_id:'task-1'})
+    const readiness=router.resolve(link('核定执行条件'))
+    expect(readiness.path).toBe('/modules/production/cutting/planning')
+    expect(readiness.query).toEqual({factory:'huakang-c',line_id:'line-1',month:'2026-10',day:'2026-10-10'})
   })
   it('refreshes inventory after a write without clearing its filters',async()=>{
     vi.mocked(workspaceApi.inventory).mockResolvedValue({...empty,units:{}})

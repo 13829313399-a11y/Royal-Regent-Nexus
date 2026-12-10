@@ -232,7 +232,8 @@ def test_export_only_uses_rows_above_cancel_and_leaves_ac_ad_for_user(monkeypatc
         assert item["M7"].value == "=K7/L7"
         assert item["AC7"].value is None
         assert item["AD7"].value is None
-        assert order["N7"].value is None
+        assert order["N7"].value == 12.5
+        assert order["O7"].value == '=IF(OR(LEN(J7)=0,LEN(N7)=0),"",ROUND(J7*N7,2))'
         assert item["E4"].value == "SO-DEMO-4"
         assert item["AD4"].value == "模拟数据"
         assert order["A12"].value == "取消单"

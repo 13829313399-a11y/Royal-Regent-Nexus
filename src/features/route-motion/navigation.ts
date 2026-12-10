@@ -6,6 +6,7 @@ import type { MotionViewport } from './spatialGeometry'
 import { resolveMotionDestination } from './useModuleEntryMotion'
 
 export interface EntryOrigin {
+  source?: 'sidebar'
   icon: Component
   accent: string
   soft: string

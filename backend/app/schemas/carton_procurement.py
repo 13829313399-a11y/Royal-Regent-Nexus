@@ -599,6 +599,9 @@ class CartonImportBatchUndoRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     factory_id: str = Field(min_length=1, max_length=64)
     reason: str = Field(min_length=4, max_length=500)
+    confirmed: bool = False
+    preview_fingerprint: str = Field(default="", max_length=64)
+    request_id: str = Field(default="", max_length=96)
 
 
 class CartonOrderSelectionRequest(BaseModel):
@@ -1450,6 +1453,7 @@ class CartonImportBatchOut(BaseModel):
     parse_summary: dict[str, object] = Field(default_factory=dict)
     duplicate: bool = False
     detail_loaded: bool = True
+    schedule_withdraw: dict[str, object] | None = None
 
 
 class CartonImportBatchListOut(BaseModel):
@@ -1482,6 +1486,7 @@ class CartonInspectionAction(BaseModel):
 
 
 class CartonScheduleReviewActionRequest(CartonScheduleChangeReviewRequest):
+    expected_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     inspection_action: CartonInspectionAction | None = None
 
 
@@ -1506,6 +1511,7 @@ class CartonScheduleOrderMarkRequest(CartonScheduleChangeReviewRequest):
 
 
 class CartonScheduleOrderMarkRow(BaseModel):
+    batch_id: str | None = Field(default=None, min_length=1, max_length=96)
     source_sheet: str = Field(min_length=1, max_length=128)
     source_row: int = Field(ge=1)
 
@@ -1513,9 +1519,17 @@ class CartonScheduleOrderMarkRow(BaseModel):
 class CartonScheduleOrderMarkBulkRequest(BaseModel):
     reason: str = Field(default="", max_length=500)
     factory_id: str = Field(min_length=1, max_length=64)
-    batch_id: str = Field(min_length=1, max_length=96)
+    batch_id: str | None = Field(default=None, min_length=1, max_length=96)
     rows: list[CartonScheduleOrderMarkRow] = Field(min_length=1, max_length=100)
     marked: bool
+
+    @model_validator(mode="after")
+    def require_consistent_batch_coordinates(self):
+        if self.batch_id is None and any(row.batch_id is None for row in self.rows):
+            raise ValueError("跨批选择须为每行提供来源批次")
+        if self.batch_id is not None and any(row.batch_id not in (None, self.batch_id) for row in self.rows):
+            raise ValueError("来源批次与单批次请求不一致")
+        return self
 
 
 class CartonExceptionUpdate(BaseModel):

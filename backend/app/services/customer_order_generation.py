@@ -18,7 +18,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from lxml import etree as ET
 
 from .customer_order_buzzbee import CustomerOrderWorkbookError, _decrypt_schedule, _encrypt_schedule
-from .customer_order_manual import decorate_manual_resolution_policy, coerce_manual_value, apply_overrides_to_preview
+from .customer_order_manual import PREVIEW_VALUE_FIELDS, decorate_manual_resolution_policy, coerce_manual_value, apply_overrides_to_preview
 from .order_workbook_compat import _xml, MAIN, DOC_REL, MAX_EXPANDED_BYTES
 
 _ADVISORY = ContextVar('customer_order_advisory_generation', default=False)
@@ -191,7 +191,7 @@ def _read_source(name, content, *, schedule=False):
             'sha256': sha256(content).hexdigest()}
 
 
-def _inputs(customer_code, args):
+def _po_inputs(customer_code, args):
     from .customer_order_unified import _validate_po_batch, _factory_allowed
     if not _factory_allowed(customer_code, args['factory_id']):
         raise CustomerOrderWorkbookError('客户不属于当前厂区')
@@ -202,6 +202,11 @@ def _inputs(customer_code, args):
     files = args.get('po_files') or [(args.get('po_file_name', ''), args.get('po_content', b''))]
     _validate_po_batch(files)
     source = [_read_source(name, data) for name, data in files]
+    return files, source
+
+
+def _inputs(customer_code, args):
+    files, source = _po_inputs(customer_code, args)
     schedule_files = [(args['schedule_file_name'], args['schedule_content'])]
     if customer_code == 'zuru':
         from .customer_order_zuru_native import unpack_references
@@ -236,9 +241,13 @@ def _recoverable(exc):
 
 def _invoke(function, args):
     token = _ADVISORY.set(True)
+    from .customer_order_prices import ACTIVE_REFERENCE
+    args = dict(args)
+    price_token = ACTIVE_REFERENCE.set(args.pop('po_price_reference', None))
     try:
         return function(**args)
     finally:
+        ACTIVE_REFERENCE.reset(price_token)
         _ADVISORY.reset(token)
 
 
@@ -246,18 +255,22 @@ def _native_args(args):
     return {k: v for k, v in args.items() if k not in {'manual_overrides', 'skipped_issue_keys', 'reconciliation_target'}}
 
 
+def _review_copy_name(schedule_file_name):
+    stem = re.sub(r'[\\/:*?"<>|]', '_', Path(schedule_file_name).stem)
+    return f'{stem}_识别结果待核对.xlsx'
+
+
 def _base_preview(customer_code, args, files):
     from .customer_order_unified import _combined_hash
     names = [name for name, _ in files]
     hashes = [sha256(content).hexdigest() for _, content in files]
-    stem = re.sub(r'[\\/:*?"<>|]', '_', Path(args['schedule_file_name']).stem)
     return {'preview_schema_version': VERSION, 'customer_code': customer_code, 'factory_id': args['factory_id'],
         'po_file_name': names[0] if len(names) == 1 else f'{len(names)}个文件', 'po_file_names': names,
         'po_file_count': len(names), 'source_po_sha256': _combined_hash(names, hashes),
         'source_po_sha256s': hashes, 'schedule_file_name': args['schedule_file_name'],
         'source_schedule_sha256': sha256(args['schedule_content']).hexdigest(),
         'input_template': 'READABLE_SOURCE_PENDING_MAPPING', 'target_template': 'READABLE_SCHEDULE_REVIEW_COPY',
-        'output_file_name': f'{stem}_识别结果待核对.xlsx', 'rows': [], 'warnings': [], '_generation_fallback': True}
+        'output_file_name': _review_copy_name(args['schedule_file_name']), 'rows': [], 'warnings': [], '_generation_fallback': True}
 
 
 def _retry_rows(function, customer_code, args, files):
@@ -337,6 +350,105 @@ def preview_readable(function, *, customer_code, **args):
     return _preview_prepared(function, customer_code, args, files, source)
 
 
+def _parse_ledger_po_rows(customer_code, factory_id, files, received_date):
+    from .customer_order_unified import _create_customer_rows
+    try:
+        return _create_customer_rows(customer_code, factory_id, files, received_date, None)
+    except ValueError as error:
+        if not _recoverable(error):
+            raise
+        warnings = [str(error)]
+    rows, input_template, recognized_files = [], '', []
+    if len(files) > 1:
+        for index, (name, data) in enumerate(files):
+            try:
+                recognized, notes, input_template = _create_customer_rows(
+                    customer_code, factory_id, [(name, data)], received_date, None)
+            except ValueError as error:
+                if not _recoverable(error):
+                    raise
+                warnings.append(f'{name}：{error}')
+                continue
+            for row in recognized:
+                row['id'] = f'ledger-{index}-{row["id"]}'
+                for issue in row.get('issues', []):
+                    issue['skip_key'] = ''
+            if recognized:
+                recognized_files.append((name, data))
+            rows.extend(recognized)
+            warnings.extend(notes)
+    if len(recognized_files) > 1:
+        try:
+            reconciled, notes, input_template = _create_customer_rows(
+                customer_code, factory_id, recognized_files, received_date, None)
+            return reconciled, warnings + notes, input_template
+        except ValueError as error:
+            if not _recoverable(error):
+                raise
+            warnings.append(f'已识别原单的批量归并待核对：{error}')
+    return rows, warnings, input_template or 'READABLE_SOURCE_PENDING_MAPPING'
+
+
+def normalize_ledger_source_amounts(preview):
+    if preview['factory_id'] == 'huadeng' and preview['customer_code'] in {'jakks', 'goliath', 'casdon', 'spin', 'simba'}:
+        from .customer_order_huadeng_usd import apply_preview
+        apply_preview(None, preview['rows'])
+
+
+def preview_ledger_only(*, customer_code, factory_id, received_date, po_files, po_price_reference):
+    from .customer_order_unified import (
+        _customer_name, _enrich_row, _mark_batch_duplicates, _recalculate_preview_row, huaxing,
+    )
+    from .customer_order_prices import ACTIVE_REFERENCE, apply_reference
+
+    args = dict(factory_id=factory_id, received_date=received_date, po_files=po_files,
+                schedule_file_name='', schedule_content=b'')
+    files, source = _po_inputs(customer_code, args)
+    token = _ADVISORY.set(True)
+    price_token = ACTIVE_REFERENCE.set(po_price_reference)
+    try:
+        rows, warnings, input_template = _parse_ledger_po_rows(customer_code, factory_id, files, received_date)
+        covered = {row.get('source_po_file_name') for row in rows}
+        missing = sorted({item['name'] for item in source} - covered)
+        if missing:
+            warnings.append('以下文件没有单独形成可保存明细，请核对版本、重复文件及识别提示：' + '、'.join(missing))
+        customer_name = _customer_name(customer_code, factory_id)
+        for row in rows:
+            if row.get('row_role') != 'parent':
+                if (factory_id, customer_code) == ('huaxing', 'seasons') and not re.search(
+                        r'[㐀-鿿]', row.get('product_name_zh', '')):
+                    row['product_name_zh'] = ''
+                _enrich_row(row, [], customer_name)
+            row['target_template'] = 'LEDGER_ONLY'
+            if row.get('row_role') != 'parent':
+                _recalculate_preview_row(row)
+        _mark_batch_duplicates(rows)
+        if factory_id == 'huaxing' and customer_code in huaxing.ADVISORY_CUSTOMERS:
+            huaxing.apply_advisory_policy([row for row in rows if row.get('row_role') != 'parent'])
+        preview = _base_preview(customer_code, args, files)
+        preview.update(input_template=input_template, target_template='LEDGER_ONLY', output_file_name='',
+                       source_schedule_sha256='', rows=rows, warnings=list(dict.fromkeys(warnings)))
+        preview.pop('_generation_fallback')
+        apply_reference(preview)
+        normalize_ledger_source_amounts(preview)
+        decorate_manual_resolution_policy(preview)
+        for row in rows:
+            editable = PREVIEW_VALUE_FIELDS - {'edu_reservation_row'}
+            if row.get('_schedule_price_fields') or customer_code in {'shushupapa', 'disney', 'zuru'} or factory_id == 'huadeng':
+                editable |= {'unit_price_usd'}
+            if customer_code == 'disney':
+                editable |= {'factory_unit_price_hkd'}
+            if customer_code == 'dickie':
+                editable |= {'po_unit_prices'}
+            for issue in row['issues']:
+                if issue['can_edit'] and issue['edit_field'] not in editable:
+                    issue.update(can_edit=False, requires_source_correction=True)
+        return preview
+    finally:
+        ACTIVE_REFERENCE.reset(price_token)
+        _ADVISORY.reset(token)
+
+
 def _preview_prepared(function, customer_code, args, files, source):
     try:
         preview = _invoke(function, args)
@@ -347,7 +459,13 @@ def _preview_prepared(function, customer_code, args, files, source):
         preview['warnings'].append('自动映射待核对：' + str(exc))
         preview['rows'], notes = _retry_rows(function, customer_code, args, files)
         preview['warnings'].extend(notes)
-    return _finish_preview(preview, source)
+    from .customer_order_prices import ACTIVE_REFERENCE, apply_reference
+    price_token = ACTIVE_REFERENCE.set(args.get('po_price_reference'))
+    try:
+        apply_reference(preview)
+        return _finish_preview(preview, source)
+    finally:
+        ACTIVE_REFERENCE.reset(price_token)
 
 
 def _validate_controls(preview, args):
@@ -432,6 +550,8 @@ def _review_sheets(preview, source, *, fallback):
     for item in source:
         info.append(['原文件', item['name'], 'SHA256', item['sha256']])
     additions = [('生成说明', info)]
+    from .customer_order_prices import supplement_sheets
+    additions.extend(supplement_sheets(preview))
     if fallback:
         fields = [('source_po_file_name', '来源文件'), ('po_no', 'PO号'), ('contract_no', '合同号'),
             ('reference_no', 'SO/Reference'), ('product_no', '产品编号'), ('product_name_zh', '中文品名'),
@@ -470,6 +590,15 @@ def _review_sheets(preview, source, *, fallback):
 
 
 def export_readable(preview_function, export_function, *, customer_code, **args):
+    from .customer_order_prices import ACTIVE_REFERENCE
+    token = ACTIVE_REFERENCE.set(args.get('po_price_reference'))
+    try:
+        return _export_readable(preview_function, export_function, customer_code=customer_code, **args)
+    finally:
+        ACTIVE_REFERENCE.reset(token)
+
+
+def _export_readable(preview_function, export_function, *, customer_code, **args):
     files, source, schedules = _inputs(customer_code, args)
     for control in args.get('manual_overrides') or []:
         coerce_manual_value(control['field'], control['value'])
@@ -500,7 +629,7 @@ def export_readable(preview_function, export_function, *, customer_code, **args)
         # Several ZURU reference files cannot become one original workbook. Keep
         # the first reference intact and list every reference in the receipt.
         output = schedules[0]['plain']
-        filename = preview['output_file_name']
+        filename = _review_copy_name(args['schedule_file_name'])
     plain, encrypted = output, False
     if not output.startswith(b'PK'):
         # Plain BIFF XLS and encrypted OOXML both use an OLE container.
@@ -513,10 +642,11 @@ def export_readable(preview_function, export_function, *, customer_code, **args)
             plain, encrypted = _decrypt_schedule(output)
         else:
             legacy_book.release_resources()
+    preserve_encryption = encrypted or schedules[0]['encrypted']
     if not plain.startswith(b'PK'):
         # Successful legacy XLS generation keeps its established format. A
         # pending result needs the readable XLSX review sheets instead.
-        if not fallback and preview['generation_notice']['mode'] == 'standard':
+        if not fallback and not preserve_encryption and preview['generation_notice']['mode'] == 'standard':
             preview['_schedule_encrypted'] = encrypted
             return output, filename, preview
         converted = _read_source('generated.xls', plain, schedule=True)
@@ -531,7 +661,6 @@ def export_readable(preview_function, export_function, *, customer_code, **args)
         additions[0][1].append(['排期参照', '以下排期均已读取；待核对副本保留第一份原表，其余原件请按名称核对。' if fallback else '本次读取的全部排期参照'])
         additions[0][1].extend([['排期原件', s['name'], 'SHA256', s['sha256']] for s in schedules])
     output = _append_sheets(plain, additions)
-    preserve_encryption = encrypted or (fallback and schedules[0]['encrypted'])
     preview['_schedule_encrypted'] = preserve_encryption
     if preserve_encryption:
         output = _encrypt_schedule(output)

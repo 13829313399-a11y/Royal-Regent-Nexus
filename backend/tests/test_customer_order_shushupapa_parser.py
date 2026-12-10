@@ -91,6 +91,32 @@ def test_native_costco_source_fields_and_page_evidence():
     assert line["source_lineage"]["outer_pack"]["raw_text"] == "Master Carton Packed with 12 pcs"
 
 
+@pytest.mark.parametrize("terminal", ["Costco PO Number:\n801-9999-121", "Costco PO\nNumber: 801-9999-121"])
+def test_wrapped_costco_po_number_keeps_existing_recognition(terminal):
+    assert parse(costco_text().replace("Costco PO Number: 801-9999-121", terminal))["customer_po"] == "801-9999-121"
+
+
+@pytest.mark.parametrize("printed_po,expected_po", [("", ""), (" 0123-M987", "0123-M987")])
+def test_explicit_meijer_destination_wins_over_filename_and_preserves_po_sku(printed_po, expected_po):
+    text = costco_text().replace("Costco PO Number: 801-9999-121\n", f"Meijer PO Number:{printed_po}\n")
+    text = text.replace("Costco Wholesale Japan", "Meijer USA")
+    text = text.replace(
+        "87654321 18” Example Figure, Orbit 180pcs $3.25 Costco POD USD$585.00\nPilot, Blue Variant 12pcs Per\nPOD.",
+        "50002011 18” Example Figure, Orbit 180pcs $3.25 12pcs Per USD$585.00\nPilot, Blue Variant Tray.",
+    )
+
+    order = parse(text, "old-Costco-filename.pdf")
+    line, = order["lines"]
+    assert (order["customer"], order["country"], order["customer_po"]) == ("Meijer", "USA", expected_po)
+    assert order["po_number"] == "2098-0701"
+    assert (line["item_code"], line["po_item_code"]) == ("50002011", "50002011")
+    assert line["description"] == "18” Example Figure, Orbit Pilot, Blue Variant"
+    assert (line["quantity"], line["unit_price"], line["amount"], line["source_currency"]) == (180, 3.25, 585, "USD")
+    assert (line["outer_pack"], line["cartons"], line["color_box"]) == (12, 15, "12pcs Per Tray.")
+    assert line["source_lineage"]["customer"]["page"] == 2
+    assert any("Meijer PO Number" in note for note in order["warnings"]) is (not expected_po)
+
+
 def test_item_amount_and_description_lineage_use_the_complete_source_row():
     line, = parse()["lines"]
     for field in ("quantity", "unit_price", "amount", "description"):

@@ -23,6 +23,15 @@ def bulk_body(rows, **changes):
         {"order_no": row["order_no"], "expected_revision": row["revision"]} for row in rows], **changes}
 
 
+def weekly_undo_body(client, batch, reason):
+    from test_carton_schedule_final_closure import preview_request
+
+    login_as(client, "warehouse_schedule_supervisor")
+    preview, body = preview_request(client, batch, reason=reason)
+    assert not preview["blockers"], preview
+    return body
+
+
 def audits(client):
     return client.get(f"{BASE}/audit-events", params={"factory_id": "huaxing"}).json()["items"]
 
@@ -160,23 +169,26 @@ def test_schedule_undo_keeps_audit_retires_all_results_and_exceptions_once(monke
         batch, upload = schedule(client, kind)
         exceptions = client.get(f"{BASE}/exceptions", params={"factory_id": "huaxing"}).json()["items"]
         assert len(exceptions) == 2
-        # An already handled work item is still covered by the whole-batch undo.
-        changed = client.patch(f"{BASE}/exceptions/{exceptions[0]['id']}", json={
-            "factory_id": "huaxing", "expected_revision": exceptions[0]["revision"], "status": "IN_PROGRESS",
-        })
-        assert changed.status_code == 200
         body = {"factory_id": "huaxing", "reason": "错误排期整批撤销"}
+        if kind == "inspection":
+            changed = client.patch(f"{BASE}/exceptions/{exceptions[0]['id']}", json={
+                "factory_id": "huaxing", "expected_revision": exceptions[0]["revision"], "status": "IN_PROGRESS",
+            })
+            assert changed.status_code == 200
+        else:
+            body = weekly_undo_body(client, batch, body["reason"])
         path = f"{BASE}/imports/{batch['id']}/undo"
-        assert client.post(path, json={**body, "factory_id": "huadeng"}).status_code == 404
+        assert client.post(path, json={**body, "factory_id": "huadeng"}).status_code == (403 if kind == "weekly" else 404)
         assert client.post(path, json={**body, "reason": "  x  "}).status_code == 422
         assert client.post(path, json={**body, "row_id": "1"}).status_code == 422
         response = client.post(path, json=body)
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "REJECTED"
         assert response.json()["parse_summary"] == batch["parse_summary"]
-        assert client.post(path, json=body).status_code == 409
+        assert client.post(path, json=body).status_code == (200 if kind == "weekly" else 409)
         assert client.get(f"{BASE}/exceptions", params={"factory_id": "huaxing"}).json()["total"] == 0
         assert client.get(f"{BASE}/imports/{batch['id']}", params={"factory_id": "huaxing"}).json()["status"] == "REJECTED"
+        login_as(client, "admin")
         assert _orders(client) == original_orders
         assert client.get(f"{BASE}/inventory/movements", params={"factory_id": "huaxing"}).json()["items"] == []
         from app.db import SessionLocal
@@ -197,7 +209,12 @@ def test_schedule_undo_keeps_audit_retires_all_results_and_exceptions_once(monke
         assert event["detail"]["filename"] == "schedule.xlsx"
         assert event["detail"]["reason"] == body["reason"]
         assert len(event["detail"]["exceptions"]) == 2
-        assert event["detail"]["batch"]["parse_summary"] == batch["parse_summary"]
+        if kind == "weekly":
+            from app.models.carton_procurement import CartonImportBatch
+            with SessionLocal() as db:
+                assert event["detail"]["batch"]["parse_summary"] == json.loads(db.get(CartonImportBatch, batch["id"]).parse_summary_json)
+        else:
+            assert event["detail"]["batch"]["parse_summary"] == batch["parse_summary"]
         reimport = client.post(f"{BASE}/{kind}-imports", **upload)
         assert reimport.status_code == 201, reimport.text
         replacement = reimport.json()
@@ -219,7 +236,9 @@ def test_schedule_undo_keeps_audit_retires_all_results_and_exceptions_once(monke
         created_events = [entry for entry in audits(client) if entry["event_type"] == "IMPORT_BATCH_CREATED"]
         assert len(created_events) == 2
         assert next(entry for entry in created_events if entry["entity_id"] == replacement["id"])["detail"]["reimported_from_batch_id"] == batch["id"]
-        assert client.post(f"{BASE}/imports/{replacement['id']}/undo", json=body).status_code == 200
+        replacement_body = weekly_undo_body(client, replacement, body["reason"]) if kind == "weekly" else body
+        assert client.post(f"{BASE}/imports/{replacement['id']}/undo", json=replacement_body).status_code == 200
+        login_as(client, "admin")
         third = client.post(f"{BASE}/{kind}-imports", **upload).json()
         assert third["id"] not in {batch["id"], replacement["id"]}
         assert third["parse_summary"]["reimported_from_batch_id"] == replacement["id"]
@@ -227,7 +246,9 @@ def test_schedule_undo_keeps_audit_retires_all_results_and_exceptions_once(monke
         assert _orders(client) == original_orders
         assert client.get(f"{BASE}/inventory/movements", params={"factory_id": "huaxing"}).json()["items"] == []
         if kind == "weekly":
-            assert client.post(f"{BASE}/imports/{third['id']}/undo", json=body).status_code == 200
+            assert client.post(f"{BASE}/imports/{third['id']}/undo",
+                               json=weekly_undo_body(client, third, body["reason"])).status_code == 200
+            login_as(client, "admin")
             from test_carton_history_delete_and_exception_bulk import create_exceptions
             delivery_rows = create_exceptions(client)
             response = client.post(f"{BASE}/imports/{delivery_rows[0]['source_id']}/undo", json=body)
@@ -240,9 +261,10 @@ def test_concurrent_schedule_reimports_share_one_new_batch(monkeypatch, kind):
         login_as(client, "admin")
         _freeze_carton_time(monkeypatch)
         batch, upload = schedule(client, kind)
-        assert client.post(f"{BASE}/imports/{batch['id']}/undo", json={
-            "factory_id": "huaxing", "reason": "撤销后重新导入",
-        }).status_code == 200
+        body = {"factory_id": "huaxing", "reason": "撤销后重新导入"}
+        if kind == "weekly":
+            body = weekly_undo_body(client, batch, body["reason"])
+        assert client.post(f"{BASE}/imports/{batch['id']}/undo", json=body).status_code == 200
         from app.services import carton_procurement as service
         from app.services import identity_policy
         # Weekly imports acquire IAM before the factory lock. Synchronize
@@ -293,9 +315,9 @@ def test_reimport_identity_keeps_factory_customer_and_inspection_options_isolate
         _customer(client, "Dickie", factory="huadeng")
         other_customer = client.post(f"{BASE}/weekly-imports", **{**upload, "data": {"customer_code": "OTHER"}}).json()
         other_factory = client.post(f"{BASE}/weekly-imports", **{**upload, "params": {"factory_id": "huadeng"}}).json()
-        assert client.post(f"{BASE}/imports/{batch['id']}/undo", json={
-            "factory_id": "huaxing", "reason": "撤销当前客户排期",
-        }).status_code == 200
+        assert client.post(f"{BASE}/imports/{batch['id']}/undo",
+                           json=weekly_undo_body(client, batch, "撤销当前客户排期")).status_code == 200
+        login_as(client, "admin")
         replacement = client.post(f"{BASE}/weekly-imports", **upload).json()
         assert replacement["id"] != batch["id"]
         for kwargs, original in (({**upload, "data": {"customer_code": "OTHER"}}, other_customer),
@@ -344,7 +366,7 @@ def test_concurrent_destructive_actions_execute_once(monkeypatch, operation):
         if operation == "undo":
             batch, _ = schedule(client)
             path = f"{BASE}/imports/{batch['id']}/undo"
-            payload = {"factory_id": "huaxing", "reason": "错误排期整批撤销"}
+            payload = weekly_undo_body(client, batch, "错误排期整批撤销")
         else:
             rows = [cancel_and_acknowledge(client, row) for row in histories(client)]
             path, payload = f"{BASE}/orders/bulk-delete-history", bulk_body(rows)
@@ -361,4 +383,4 @@ def test_concurrent_destructive_actions_execute_once(monkeypatch, operation):
         monkeypatch.setattr(service, entry, concurrent_entry)
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(lambda _: client.post(path, json=payload), (1, 2)))
-        assert sorted(response.status_code for response in responses) == ([200, 409] if operation == "undo" else [204, 404]), [r.text for r in responses]
+        assert sorted(response.status_code for response in responses) == ([200, 200] if operation == "undo" else [204, 404]), [r.text for r in responses]

@@ -19,6 +19,15 @@ import CartonMobileIssue from '@/features/carton-procurement/CartonMobileIssue.v
 import type { IssuePhotoDraft } from '@/features/carton-procurement/issuePhoto'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
 import CartonOrderScheduleHistory from '@/components/CartonOrderScheduleHistory.vue'
+import CartonScheduleSummary from '@/components/CartonScheduleSummary.vue'
+import CartonScheduleWithdrawControl from '@/components/CartonScheduleWithdrawControl.vue'
+import CartonScheduleWithdrawDialog from '@/components/CartonScheduleWithdrawDialog.vue'
+import CartonScheduleHistoryDownload from '@/components/CartonScheduleHistoryDownload.vue'
+import CartonScheduleSourceDialog from '@/components/CartonScheduleSourceDialog.vue'
+import type { ScheduleSourcePoint } from '@/features/carton-procurement/scheduleSummary'
+import CartonSchedulePurchaseCheck from '@/components/CartonSchedulePurchaseCheck.vue'
+import { hasSchedulePurchaseRisk } from '@/features/carton-procurement/schedulePurchaseCheck'
+import { useCartonScheduleSummaryActions } from '@/features/carton-procurement/useCartonScheduleSummaryActions'
 import CartonInspectionReviewDialog, { type CartonReviewDialogRow } from '@/components/CartonInspectionReviewDialog.vue'
 import { Button } from '@/components/ui/button'
 import CartonOrderPaperEditor from '@/components/CartonOrderPaperEditor.vue'
@@ -389,6 +398,7 @@ const headerSearchPlaceholder = computed(() => activeTab.value === 'inventory' &
   : activeTab.value === 'master-data' ? '搜索客户 / 合同 / 货号 / 纸品 / 仓位...'
   : activeTab.value === 'audit' ? '搜索订单 / 单据 / 原因 / 变更内容...'
   : activeTab.value === 'inventory-summary' ? '搜索需求号 / 合同 / 货号 / 纸品 / 单据...'
+  : activeTab.value === 'weekly-check' && showScheduleSummary.value ? '客户 / 合同 / 货号 / SO / PO'
   : activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'HISTORY' ? '搜索文件名 / 客户...'
   : activeTab.value === 'closing' && closingView.value === 'OVERVIEW' ? '搜索对账客户 / 合同 / 货号 / 单据...'
   : activeTab.value === 'closing' && closingView.value === 'RETURNS' ? '搜索退货客户 / 合同 / 货号 / 退货单...'
@@ -511,6 +521,8 @@ const deleteOrderTargets = ref<CartonOrderResponse[]>([])
 const deleteOrderReason = ref('订单录入有误')
 const deletingOrders = ref(false)
 const undoImportTarget = ref<CartonImportBatchResponse | null>(null)
+const scheduleWithdrawTarget = ref<CartonImportBatchResponse | null>(null)
+const scheduleHistoryList = ref<HTMLElement | null>(null)
 const undoImportReason = ref('本次导入文件有误')
 const undoingImport = ref(false)
 const selectedWeeklyBatchId = ref('')
@@ -544,7 +556,6 @@ const collaborationOptions = [
 ]
 const orderStatusFilter = ref('ALL')
 const scheduleDifferenceOnly = ref(false)
-const retryScheduleLabels = shallowRef<(() => void) | null>(null)
 const collaborationFilter = ref('ALL')
 const orderDueFilter = ref<'ALL' | 'OVERDUE' | 'TODAY' | 'DUE_SOON' | 'UPCOMING'>('ALL')
 const orderDateRange = shallowRef<DateRange>({ start: undefined, end: undefined })
@@ -572,6 +583,13 @@ const orderFeedbackElement = ref<HTMLElement | null>(null)
 const editingOrderNo = ref('')
 const copiedOrderNo = ref('')
 const scheduleOrderSource = ref<{ batchId: string; filename: string; row: CartonImportPreviewRow } | null>(null)
+const purchaseCheckGeneration = ref<number | null>(null)
+
+function confirmSchedulePurchase() {
+  const generation = purchaseCheckGeneration.value
+  purchaseCheckGeneration.value = null
+  if (showOrderModal.value && generation === orderFormContextGeneration) void createLocalOrder(true)
+}
 const orderChangeReason = ref('')
 const submitSupplierOrderNo = ref('')
 const bulkSubmitSupplierOrderNos = ref<string[]>([])
@@ -781,6 +799,27 @@ const businessAlertKindFilter = ref<'ALL' | 'ACTIONABLE' | 'TIMING' | 'REDUCTION
 type WeeklyCheckMode = 'ORDER_GAP' | 'INSPECTION_REMINDER' | 'HISTORY'
 const scheduleRulesOpen = ref(false)
 const weeklyCheckMode = ref<WeeklyCheckMode>('ORDER_GAP')
+const legacyWeeklyBatch = ref(false)
+const showScheduleSummary = computed(() => weeklyCheckMode.value === 'ORDER_GAP' && !legacyWeeklyBatch.value)
+const summaryRevision = ref(0)
+const summaryInitialCustomer = ref('')
+const summarySearchSubmit = ref(0)
+const previewScheduleSource = ref<Pick<ScheduleSourcePoint, 'batch_id'> & Partial<ScheduleSourcePoint> | null>(null)
+function showCurrentSchedule() {
+  legacyWeeklyBatch.value = false
+  weeklyCheckMode.value = 'ORDER_GAP'
+}
+function openDashboardSchedule() {
+  const customer = selectedCustomer.value
+  summaryInitialCustomer.value = customer === '全部客户' ? '' :
+    customerRecords.value.find(item => item.factory_id === selectedFactoryId.value && item.customer_name === customer)?.customer_code ?? ''
+  showCurrentSchedule()
+  setActiveTab('weekly-check')
+}
+function openScheduleSource(point: ScheduleSourcePoint) {
+  previewScheduleSource.value = point
+}
+
 const inspectionFileInput = ref<HTMLInputElement | null>(null)
 const selectedInspectionFileName = ref('')
 const inspectionAdvanceDays = ref(3)
@@ -808,11 +847,18 @@ let latestKnownForRestoredBatch = ''
 const activeInspectionBatch = ref<CartonImportBatchResponse | null>(null)
 const scheduleMarkPreview = ref<{ contract: string; context: CartonDocumentContext } | null>(null)
 let scheduleHistorySequence = 0, importDetailSequence = 0
+function matchesScheduleDetail(detail: CartonImportBatchResponse | undefined, factory: string, id: string,
+  kind: CartonImportBatchResponse['import_type']): detail is CartonImportBatchResponse {
+  return detail?.id === id && detail.factory_id === factory
+    && detail.import_type === kind && detail.detail_loaded !== false
+}
+
 async function viewImportResult(batch: CartonImportBatchResponse, knownLatest = '', prepared?: CartonImportBatchResponse) {
   const token = ++importDetailSequence, factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
   importDetailLoading.value = true; importDetailError.value = ''
   try {
-    const data = prepared ?? (batch.detail_loaded === false ? await cartonProcurementApi.importDetail(factory, batch.id) : batch)
+    const data = matchesScheduleDetail(prepared, factory, batch.id, batch.import_type)
+      ? prepared : (batch.detail_loaded === false ? await cartonProcurementApi.importDetail(factory, batch.id) : batch)
     if (token !== importDetailSequence || factory !== selectedFactoryId.value || viewer !== authStore.currentUser?.id || authorization !== authStore.authorizationVersion || activeTab.value !== 'weekly-check') return
     if (data.id !== batch.id || (data.factory_id && data.factory_id !== factory) || data.import_type !== batch.import_type) throw new Error('排期明细与当前批次不一致，请重试')
     if (data.status === 'REJECTED') throw new Error('该批次已撤销，请刷新历史列表')
@@ -821,7 +867,33 @@ async function viewImportResult(batch: CartonImportBatchResponse, knownLatest = 
   } catch (cause) { if (token === importDetailSequence) importDetailError.value = getApiErrorMessage(cause) }
   finally { if (token === importDetailSequence) importDetailLoading.value = false }
 }
-async function loadScheduleHistory(restore = false, loadEvidence?: (batchId?: string) => Promise<CartonImportBatchResponse | undefined>) {
+
+async function loadEntryScheduleEvidence(factory: string, current: () => boolean, batchId?: string) {
+  const generation = scheduleEvidenceGeneration
+  const applicable = () => current() && generation === scheduleEvidenceGeneration
+  try {
+    const result = await cartonProcurementApi.scheduleEvidence(factory, batchId).catch(error => {
+      if (!batchId || !axios.isAxiosError(error) || error.response?.status !== 404 || !applicable()) throw error
+      return cartonProcurementApi.scheduleEvidence(factory)
+    })
+    if (!applicable()) return undefined
+    scheduleOrderRecords.value = result.orders
+    scheduleMarkRecords.value = result.marks
+    scheduleEvidenceGeneration++
+    scheduleEvidenceLoading.value = false
+    scheduleEvidenceError.value = false
+    return result.batch
+  } catch (error) {
+    if (applicable()) {
+      scheduleEvidenceGeneration++
+      scheduleEvidenceLoading.value = false
+      scheduleEvidenceError.value = true
+    }
+    throw error
+  }
+}
+
+async function loadScheduleHistory(restore = false, includeEvidence = false) {
   if (weeklyCheckMode.value === 'HISTORY') return
   const token = ++scheduleHistorySequence, factory = selectedFactoryId.value, viewer = authStore.currentUser?.id, authorization = authStore.authorizationVersion
   const kind: 'WEEKLY_SCHEDULE' | 'INSPECTION_SCHEDULE' = weeklyCheckMode.value === 'ORDER_GAP' ? 'WEEKLY_SCHEDULE' : 'INSPECTION_SCHEDULE'
@@ -837,19 +909,20 @@ async function loadScheduleHistory(restore = false, loadEvidence?: (batchId?: st
     const navigation = pendingScheduleNavigation.value
     const selected = kind === 'WEEKLY_SCHEDULE' ? activeWeeklyBatch.value : activeInspectionBatch.value
     const batch = page.items.find(item => item.id === selected?.id) ?? (selected ? { ...selected, detail_loaded: false } : page.items.find(item => item.status !== 'REJECTED'))
-    const batchId = navigation?.kind !== kind && restore && batch?.status !== 'REJECTED' && batch?.detail_loaded === false ? batch.id : undefined
+    const batchId = navigation?.kind === kind ? navigation.batchId
+      : restore && batch?.status !== 'REJECTED' && batch?.detail_loaded === false ? batch.id : undefined
     let prepared: CartonImportBatchResponse | undefined
     let evidenceFailure: { cause: unknown } | undefined
     try {
-      if (loadEvidence) prepared = await loadEvidence(batchId)
+      if (includeEvidence) prepared = await loadEntryScheduleEvidence(factory, current, batchId)
     } catch (cause) {
       evidenceFailure = { cause }
     }
     if (!current()) return
     if (navigation?.kind === kind) {
-      const batch = kind === 'WEEKLY_SCHEDULE'
-        ? await cartonDashboardApi.batch(factory, navigation.batchId)
-        : await cartonProcurementApi.importDetail(factory, navigation.batchId)
+      const batch = matchesScheduleDetail(prepared, factory, navigation.batchId, kind) ? prepared
+        : kind === 'WEEKLY_SCHEDULE' ? await cartonDashboardApi.batch(factory, navigation.batchId)
+          : await cartonProcurementApi.importDetail(factory, navigation.batchId)
       if (!current() || pendingScheduleNavigation.value !== navigation) return
       if (batch.id !== navigation.batchId || batch.status === 'REJECTED' || batch.factory_id !== factory || batch.import_type !== kind) {
         throw new Error('原排期批次已撤回或当前不可用。')
@@ -956,12 +1029,17 @@ async function refreshHistoryCustomerOptions() {
   }
 }
 async function openHistoryBatch(batch: CartonImportBatchResponse) {
-  if (batch.status === 'REJECTED') return
+  if (batch.status === 'REJECTED') {
+    previewScheduleSource.value = { batch_id: batch.id }
+    return
+  }
+  legacyWeeklyBatch.value = batch.import_type === 'WEEKLY_SCHEDULE'
   openingHistoryResult = true
   weeklyCheckMode.value = batch.import_type === 'INSPECTION_SCHEDULE' ? 'INSPECTION_REMINDER' : 'ORDER_GAP'
   await nextTick()
   openingHistoryResult = false
   await viewImportResult(batch)
+  if (legacyWeeklyBatch.value) scheduleWorkView.value = 'ALL'
 }
 function goHistoryPage(page: number) {
   historyPage.value = Math.min(Math.max(1, page), historyPageCount.value)
@@ -1065,6 +1143,11 @@ function usageLabel(orderNo: string) { return orderRecords.value.find(row => row
 
 function supplierAcceptance(orderNo: string) {
   return orderRecords.value.find(row => row.order_no === orderNo)?.supplier_acceptance
+}
+
+function showSupplierAcceptanceInLedger(orderNo: string) {
+  const status = supplierAcceptance(orderNo)?.status
+  return status !== 'ACCEPTED' && status !== 'NOT_REQUIRED'
 }
 
 function supplierAcceptanceTone(orderNo: string) {
@@ -2018,7 +2101,7 @@ const selectedUnifiedSummary = computed(() => selectedUnifiedEntries.value.map(e
   label: entry.order ? `${entry.order.customer_name} · ${entry.order.contract_no} · ${entry.order.item_no}` : `${specialKindLabels[entry.kind]} · ${entry.special!.request_no} · ${entry.special!.customer_name || '未关联客户'}`,
 })))
 const visibleUnifiedIds = computed(() => displayedUnifiedEntries.value.map(entry => entry.order ? `PURCHASE:${entry.order.id}` : `SPECIAL:${entry.special!.id}`))
-type LedgerEntry = { difference?: string; order?: CartonOrderRow; special?: SpecialRequest }
+type LedgerEntry = { order?: CartonOrderRow; special?: SpecialRequest }
 function toggleLedgerSelection(entry: LedgerEntry, checked: boolean) {
   const target = entry.order ? selectedOrderNos : selectedSpecialOrderIds, id = entry.order?.id || entry.special!.id
   target.value = checked ? [...new Set([...target.value, id])] : target.value.filter(value => value !== id)
@@ -2077,7 +2160,7 @@ function ledgerRow(entry: LedgerEntry): LedgerOrderPresentation {
     return { orderNo: row.request_no, orderDate: row.created_at?.slice(0, 10) || '', kind: specialKindLabels[row.kind] || row.kind, customer: row.customer_name || '未关联客户', identity: row.request_no, item: row.lines.map(line => line.item_no).filter(Boolean).join('、') || '未填写', papers: row.lines.map(line => ({ label: line.packaging_type, quantity: Number(line.quantity), unit: line.unit })), quantity: specialQuantity(row), received: specialQuantity(row, true), remaining: specialRemaining(row), progress: specialProgress(row), dates: [{ label: '需', value: row.required_date }], status: specialStatusLabel(row), tone: toneClass(orderTone(['SENT', 'QUOTED', 'READY'].includes(row.status) ? 'PENDING_SUPPLIER' : row.status)), due: reminder.label, dueTone }
   }
   const row = entry.order!
-  const base: LedgerOrderPresentation = { difference: entry.difference, orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
+  const base: LedgerOrderPresentation = { orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
   const split = splitLedgerByOrder.value.get(row.id)
   if (!split?.valid || !split.children.length) return { ...base, quantityNote: split?.errors[0] }
   const active = split.children.some(child => child.status === 'ACTIVE')
@@ -2887,7 +2970,34 @@ const orderedVisibleOrders = computed(() => [...visibleOrders.value].sort((left,
 
 const displayedUnifiedEntries = computed(() => {
   const regular = new Map(orderedVisibleOrders.value.map(row => [row.id, row]))
-  return unifiedEntries.value.map(entry => ({ special: entry.special, difference: entry.schedule_difference, order: entry.order ? regular.get(entry.order.order_no) : undefined })).filter(entry => entry.special || entry.order)
+  return unifiedEntries.value.map(entry => ({ special: entry.special, order: entry.order ? regular.get(entry.order.order_no) : undefined })).filter(entry => entry.special || entry.order)
+})
+const orderDetailScheduleId = computed(() => {
+  const order = orderDetailRecord.value
+  return activeTab.value === 'orders' && orderDetailPinned.value && apiConnected.value && canReadRegularCarton.value
+    && order?.factory_id === selectedFactoryId.value && (order.order_kind ?? 'REGULAR') === 'REGULAR' ? order.id : ''
+})
+const filteredDetailScheduleLabel = computed(() => scheduleDifferenceOnly.value
+  ? unifiedEntries.value.find(entry => entry.kind === 'PURCHASE' && entry.order?.id === orderDetailScheduleId.value)?.schedule_difference
+  : undefined)
+const detailScheduleDifference = shallowRef<{ loading?: boolean; label?: string; error?: string }>({})
+const detailScheduleRetry = ref(0)
+watch([orderDetailScheduleId, filteredDetailScheduleLabel, selectedFactoryId, customerViewScope, detailScheduleRetry,
+  () => authStore.currentUser?.id, () => authStore.authorizationVersion],
+async ([orderId, filteredLabel, factory, scope], _, onCleanup) => {
+  if (!orderId || filteredLabel) {
+    detailScheduleDifference.value = { label: filteredLabel }
+    return
+  }
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  detailScheduleDifference.value = { loading: true }
+  try {
+    const labels = await cartonSpecialRequestsApi.scheduleDifferences(factory, scope, [orderId], controller.signal)
+    if (!controller.signal.aborted) detailScheduleDifference.value = { label: labels[orderId] }
+  } catch (cause) {
+    if (!controller.signal.aborted) detailScheduleDifference.value = { error: getApiErrorMessage(cause) }
+  }
 })
 const orderReadPending = computed(() => backendLoading.value && !displayedUnifiedEntries.value.length && !pageReadErrors.value['订单台账'])
 const orderDueSummary = computed(() => apiConnected.value && activeTab.value === 'orders' ? { ...orderStatistics.value, upcoming: upcomingOrderCount.value } : visibleOrders.value.reduce((summary, order) => {
@@ -3249,6 +3359,7 @@ watch(selectedFactoryId, (factoryId, previousFactory) => {
   deleteOrderTarget.value = null
   deleteOrderTargets.value = []
   undoImportTarget.value = null
+  scheduleWithdrawTarget.value = null
   selectedWeeklyBatchId.value = ''
   selectedInspectionBatchId.value = ''
   replenishTarget.value = null
@@ -4726,7 +4837,8 @@ async function reviewPlacedChange(row: WeeklyCheckRow, event: Event) {
   }
   scheduleMarkBusy.value = row.id
   try {
-    await cartonProcurementApi.reviewScheduleChange(factory, batch, row.sourceSheet, row.sourceRow)
+    const decision = scheduleMarkRecords.value[row.scheduleIdentity || '']?.decision
+    await cartonProcurementApi.reviewScheduleChange(factory, batch, row.sourceSheet, row.sourceRow, undefined, decision?.manual_review_fingerprint)
     if (factory === selectedFactoryId.value && batch === selectedWeeklyBatchId.value) await loadBackendData(factory, { supersede: true })
   } catch (error) {
     actionMessage.value = getApiErrorMessage(error)
@@ -4840,7 +4952,7 @@ function canMarkScheduleRow(row: WeeklyCheckRow, batchId = selectedWeeklyBatchId
     && Boolean(source) && !scheduleHasFormalOrder(source)
     && (!huakangSchedule.value || source && responsibleForCustomer(source.schedule_customer_code || source.customer_code || '')
       && (!marked || !scheduleMatchUncertain(source)))
-    && (!marked || source?.can_operate_source !== false && !scheduleEvidenceLoading.value && !scheduleEvidenceError.value
+    && (!marked || !source?.schedule_identity_duplicate && source?.can_operate_source !== false && !scheduleEvidenceLoading.value && !scheduleEvidenceError.value
       && !pageReadErrors.value['排期关联订单与处理标记'])
     && (activeWeeklyBatch.value?.id === batchId && activeWeeklyBatch.value?.status !== 'REJECTED'
       || weeklyImportHistory.value.some(batch => batch.id === batchId && batch.status !== 'REJECTED'))
@@ -4912,7 +5024,7 @@ function resumeScheduleBatch(event?: Event, rawDraft?: string | null) {
   if (event?.currentTarget instanceof HTMLElement) scheduleBatchOpener = event.currentTarget
   const draft = savedScheduleDraft.value
   const pending = pendingScheduleBatches.get(`schedule:${batchIdentityKey.value}:${selectedFactoryId.value}`)
-  scheduleBatchSelection.value = huakangSchedule.value ? draft?.attempt?.preview ?? pending?.preview ?? draft?.preview ?? [] : []
+  scheduleBatchSelection.value = huakangSchedule.value || showScheduleSummary.value ? draft?.attempt?.preview ?? pending?.preview ?? draft?.preview ?? [] : []
   expectedScheduleDraft.value = rawDraft
   scheduleBatchOpen.value = true
 }
@@ -4930,7 +5042,7 @@ async function scheduleBatchSaved(orders: ScheduleBatchResult[]) {
 }
 
 function restoreScheduleBatchFocus(event: Event) {
-  if (activeTab.value !== 'weekly-check' || weeklyCheckMode.value !== 'ORDER_GAP') return
+  if (activeTab.value !== 'weekly-check' || weeklyCheckMode.value !== 'ORDER_GAP' || showScheduleSummary.value) return
   event.preventDefault()
   void nextTick(() => {
     if (schedulePickerOpen.value || scheduleBatchPicker.value || draftChoice.value || scheduleBatchOpen.value) return
@@ -5106,7 +5218,6 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
   ledgerController?.abort()
   const controller = new AbortController()
   ledgerController = controller
-  retryScheduleLabels.value = null
   const current = () => !controller.signal.aborted && factoryId === selectedFactoryId.value && generation === backendLoadGeneration
   const selectedRefs = selectedSpecialOrders.value.map(row => ({ kind: row.kind, id: row.id }))
   const selectedBatches = Array.from({ length: Math.ceil(selectedRefs.length / 100) }, (_, index) => selectedRefs.slice(index * 100, (index + 1) * 100))
@@ -5133,21 +5244,6 @@ async function loadLedgerOrders(factoryId: string, generation: number) {
     const availableSpecial = new Set(selectedSpecialCache.value.map(row => row.id))
     selectedSpecialOrderIds.value = selectedSpecialOrderIds.value.filter(id => availableSpecial.has(id))
     unifiedEntries.value = page.items; canCreateSpecial.value = page.can_create
-    const displayed = page.items.flatMap(entry => entry.kind === 'PURCHASE' && entry.order ? [entry.order.id] : [])
-    if (!filters.schedule_difference && displayed.length) {
-      const loadLabels = async () => {
-        if (!current()) return
-        retryScheduleLabels.value = null
-        try {
-          const labels = await cartonSpecialRequestsApi.scheduleDifferences(factoryId, filters.responsibility_scope, displayed, controller.signal)
-          if (current()) unifiedEntries.value = page.items.map(entry => entry.order
-            ? { ...entry, schedule_difference: labels[entry.order.id] } : entry)
-        } catch {
-          if (current()) retryScheduleLabels.value = loadLabels
-        }
-      }
-      void loadLabels()
-    }
     orderTotal.value = page.total
     if (filters.due_filter === 'UPCOMING') upcomingOrderCount.value = page.total
     else if (filters.due_filter !== 'ALL' || page.total === 0) upcomingOrderCount.value = 0
@@ -5281,42 +5377,25 @@ async function loadBackendData(factoryId = selectedFactoryId.value, options: { s
     }, true)
   } else if (tab === 'weekly-check') {
     const showingHistory = weeklyCheckMode.value === 'HISTORY'
-    async function loadEntryEvidence(batchId?: string) {
-      const evidenceGeneration = scheduleEvidenceGeneration
-      const result = await cartonProcurementApi.scheduleEvidence(factoryId, batchId).catch(error => {
-        if (!batchId || !axios.isAxiosError(error) || error.response?.status !== 404 || !current()) throw error
-        return cartonProcurementApi.scheduleEvidence(factoryId)
-      }).catch(error => {
-        if (current() && evidenceGeneration === scheduleEvidenceGeneration) {
-          scheduleEvidenceGeneration++
-          scheduleEvidenceLoading.value = false
-          scheduleEvidenceError.value = true
-        }
-        throw error
-      })
-      if (current() && evidenceGeneration === scheduleEvidenceGeneration) {
-        scheduleOrderRecords.value = result.orders; scheduleMarkRecords.value = result.marks
-        scheduleEvidenceGeneration++; scheduleEvidenceLoading.value = false; scheduleEvidenceError.value = false
-      }
-      return result.batch
-    }
+    if (showScheduleSummary.value) summaryRevision.value++
     if (!showingHistory) {
       if (!responsibilityLoading.value) void refreshResponsibilities()
       if (weeklyMode !== 'ORDER_GAP') read('排期关联订单与处理标记', async () => {
-        await loadEntryEvidence()
+        await loadEntryScheduleEvidence(factoryId, current)
         return true
       }, () => {}, true)
+      if (!showScheduleSummary.value) {
       scheduleRulesLoaded.value = false
       read('排期交期规则', () => cartonMasterApi.get(factoryId, true), data => {
         scheduleRuleRecords.value = data.records; scheduleRulesLoaded.value = true
       }, true)
+      }
     }
     if (showingHistory) read('核对历史', async () => {
       await loadHistory(true)
       return true
     }, () => {}, true)
-    else read('排期历史', () => loadScheduleHistory(options.restoreSchedule ?? true,
-      weeklyMode === 'ORDER_GAP' ? loadEntryEvidence : undefined), () => {}, true)
+    else if (!showScheduleSummary.value) read('排期历史', () => loadScheduleHistory(options.restoreSchedule ?? true, weeklyMode === 'ORDER_GAP'), () => {}, true)
   } else if (tab === 'receipts' && receiptPage.value === 'PENDING') {
     pendingSpecialOrders.value = []
     read('待收订单', () => cartonProcurementApi.listOrders(factoryId, { responsibilityScope: receiptViewScope, orderKind: 'ALL', receiving: true }), data => {
@@ -5374,6 +5453,10 @@ watch([selectedFactoryId, specialViewerKey], () => {
   scheduleEvidenceGeneration++; scheduleEvidenceLoading.value = false; scheduleEvidenceError.value = false
 }, { flush: 'sync' })
 function refreshScheduleEvidence({ includeMarks = false } = {}) {
+  if (activeTab.value === 'weekly-check' && showScheduleSummary.value) {
+    summaryRevision.value++
+    return
+  }
   if (!['weekly-check', 'dashboard', 'business-alerts'].includes(activeTab.value)) return
   const factory = selectedFactoryId.value, viewer = specialViewerKey.value, generation = ++scheduleEvidenceGeneration
   scheduleEvidenceLoading.value = true; scheduleEvidenceError.value = false
@@ -5421,8 +5504,8 @@ function replaceOrderState(order: CartonOrderResponse, { refreshSchedule = true 
   if (refreshSchedule) refreshScheduleEvidence()
 }
 
-async function createLocalOrder() {
-  if (!apiConnected.value) return
+async function createLocalOrder(purchaseChecked = false) {
+  if (!apiConnected.value || savingOrder.value || purchaseCheckGeneration.value !== null) return
   orderFeedbackMessage.value = ''
   if (!(specialEditor.value ? canCreateSpecial.value : canIssuePurchaseOrders.value)) {
     setOrderFeedback('当前没有本厂区订单维护权限，草稿保留在本机；请刷新权限后再创建订单。')
@@ -5517,6 +5600,19 @@ async function createLocalOrder() {
     return
   }
 
+  const scheduleSource = currentOrder ? null : scheduleOrderSource.value
+  if (scheduleSource && (!scheduleSource.row.source_sheet || !scheduleSource.row.source_row
+      || scheduleIdentifier(scheduleSource.row.contract_no) !== scheduleIdentifier(orderForm.contractNo)
+      || scheduleIdentifier(scheduleSource.row.item_no) !== scheduleIdentifier(orderForm.itemNo)
+      || scheduleIdentifier(scheduleSource.row.customer_po) !== scheduleIdentifier(orderForm.customerPo)
+      || (scheduleSource.row.schedule_customer_code && scheduleSource.row.schedule_customer_code !== selectedCustomer.customer_code))) {
+    setOrderFeedback('排期来源的客户、合同、货号和客户 PO 必须与原表一致，请返回对应排期重新打开。')
+    return
+  }
+  if (scheduleSource && hasSchedulePurchaseRisk(scheduleSource.row) && !purchaseChecked) {
+    purchaseCheckGeneration.value = orderFormContextGeneration
+    return
+  }
   savingOrder.value = true
   const factoryId = selectedFactoryId.value
   const formGeneration = orderFormContextGeneration
@@ -5524,10 +5620,6 @@ async function createLocalOrder() {
   persistNewOrderDraft()
   let submittedDraftRaw: string | null | undefined
   try { if (savedDraftContext) submittedDraftRaw = window.localStorage.getItem(orderDraftKey(savedDraftContext)) } catch { /* A business save remains available when local storage is unavailable. */ }
-  const scheduleSource = !currentOrder && scheduleOrderSource.value?.row.schedule_identity
-    && scheduleIdentifier(scheduleOrderSource.value.row.contract_no) === scheduleIdentifier(orderForm.contractNo)
-    && scheduleIdentifier(scheduleOrderSource.value.row.item_no) === scheduleIdentifier(orderForm.itemNo)
-    ? scheduleOrderSource.value : null
   let savedOrderNo = ''
   let draftCleanupError = ''
   let newerDraftPreserved = false
@@ -7374,8 +7466,9 @@ function scheduleIdentifier(value: string | undefined) {
 }
 
 function scheduleCustomerForSource(source: CartonImportPreviewRow) {
-  const matches = activeCustomers.value.filter(customer => customer.factory_id === selectedFactoryId.value && (source.customer_code
-    ? customer.customer_code === source.customer_code
+  const code = source.schedule_customer_code || source.customer_code
+  const matches = activeCustomers.value.filter(customer => customer.factory_id === selectedFactoryId.value && (code
+    ? customer.customer_code === code
     : scheduleIdentifier(customer.customer_name) === scheduleIdentifier(source.customer_name || source.source_customer_name)))
   return matches.length === 1 ? matches[0] : undefined
 }
@@ -7575,7 +7668,7 @@ function canUseScheduleSource(source: CartonImportPreviewRow) {
     && (!huakangSchedule.value || !scheduleMatchUncertain(source) && !scheduleHasFormalOrder(source))
     && source.can_operate_source !== false && (!source.schedule_section || source.schedule_section === 'PENDING')
     && (source.template !== 'unified-item' || ['正单', '正式PO', '加单', '改单'].includes(source.order_type ?? ''))
-    && (source.schedule_change !== 'REVIEW_REQUIRED' || source.schedule_identity_duplicate)
+    && !source.schedule_identity_duplicate && source.schedule_change !== 'REVIEW_REQUIRED'
     && (source.match_status !== 'AMBIGUOUS' || source.match_basis === scheduleQuantityMatchBasis)
     && !scheduleQuantityReview(source).length
     && Boolean(source.contract_no || source.reference) && Boolean(source.item_no)
@@ -7622,8 +7715,12 @@ async function openOrderFromSchedule(source: CartonImportPreviewRow, batchId: st
     return
   }
   if (orders.length > 1 || !canIssuePurchaseOrders.value || scheduleSourceIsMarked(source) || !canUseScheduleSource(source)) return
+  fillOrderFromSchedule(source, batchId, batch.original_filename, note)
+}
+
+function fillOrderFromSchedule(source: CartonImportPreviewRow, batchId: string, filename: string, note = '') {
   if (!prepareOrderFromSource()) return
-  scheduleOrderSource.value = { batchId, filename: batch.original_filename, row: { ...source } }
+  scheduleOrderSource.value = { batchId, filename, row: { ...source } }
   orderForm.customerCode = scheduleCustomerForSource(source)?.customer_code ?? ''
   orderForm.customerPo = scheduleCustomerPo(source)
   orderForm.contractNo = source.contract_no || source.reference || ''
@@ -7634,7 +7731,7 @@ async function openOrderFromSchedule(source: CartonImportPreviewRow, batchId: st
   orderForm.orderQuantity = Number(source.quantity) > 0 ? Number(source.quantity) : ''
   orderForm.customerDueDate = /^\d{4}-\d{2}-\d{2}$/.test(source.customer_due_date || '') ? source.customer_due_date! : ''
   orderForm.note = [note, ['加单', '改单'].includes(source.order_type?.trim() ?? '') ? `业务排期订单类型：${source.order_type!.trim()}` : '',
-    `来源业务排期：${batch.original_filename} · ${source.source_sheet || '来源表'} 第 ${source.source_row ?? ''} 行`,
+    `来源业务排期：${filename} · ${source.source_sheet || '来源表'} 第 ${source.source_row ?? ''} 行`,
     source.source_reference ? `业务 SO：${source.source_reference}` : '', source.carton_rule ? `原表装箱：${source.carton_rule}` : '',
     source.split_source ? `拆单来源：${source.split_source}` : '',
     source.source_item_no ? `原表产品编号：${source.source_item_no}` : '',
@@ -7652,6 +7749,30 @@ async function openOrderFromSchedule(source: CartonImportPreviewRow, batchId: st
   } else orderForm.materials[0]!.unitsPerCarton = ''
   showOrderModal.value = true
 }
+
+function canWorkSummary(customer: string) {
+  return apiConnected.value && canIssuePurchaseOrders.value && responsibleForCustomer(customer)
+}
+
+function canMarkSummary(customer: string) {
+  return apiConnected.value && canUndoScheduleImport.value && responsibleForCustomer(customer)
+}
+
+const summaryActions = useCartonScheduleSummaryActions({
+  scope: () => ({ factory: selectedFactoryId.value, viewer: specialViewerKey.value, revision: summaryRevision.value,
+    active: activeTab.value === 'weekly-check' && showScheduleSummary.value, draftIdentity: batchIdentityKey.value }),
+  canOrder: canWorkSummary,
+  canMark: canMarkSummary,
+  openOrderForm: fillOrderFromSchedule,
+  openBatchForm: (preview, raw) => editPickedScheduleBatch([], preview, raw),
+  resumeBatch: raw => resumeScheduleBatch(undefined, raw),
+  openLinkedOrder: order => {
+    replaceOrderState(order, { refreshSchedule: false })
+    openOrderDetails(order.order_no)
+  },
+  saved: message => { summaryRevision.value++; actionMessage.value = message },
+  failure: reportActionFailure,
+})
 
 function openScheduleOrder(row: WeeklyCheckRow) {
   const source = scheduleSourceRow(row)
@@ -7836,6 +7957,7 @@ function openBusinessAlertException(alert: BusinessOrderAlert) {
   if (!alert.exception || alert.reminder?.state === 'CHANGE_REVIEW'
     || alert.reminder?.state === 'REVIEW' && alert.kind === 'QUANTITY_REVIEW') {
     clearWeeklyFilters()
+    legacyWeeklyBatch.value = true
     pendingScheduleNavigation.value = { batchId: alert.batchId, kind: 'WEEKLY_SCHEDULE' }
     weeklyCheckMode.value = 'ORDER_GAP'
     selectedWeeklyBatchId.value = ''; selectedWeeklyFileName.value = ''; localWeeklyChecks.splice(0)
@@ -7927,7 +8049,7 @@ function canMarkBusinessAlert(alert: BusinessOrderAlert) {
   const source = alert.sourceRow
   if (!source || source.can_operate_source === false || alert.orderNo || scheduleHasFormalOrder(source)) return false
   if (dashboardActive.value) {
-    return apiConnected.value && canUndoScheduleImport.value && !dashboardActionBusy.value && Boolean(source.schedule_section === 'PENDING' && source.schedule_identity && source.source_sheet && source.source_row && ['正单', '正式PO', '加单', '改单'].includes(source.order_type || '') && Number(source.quantity) > 0 && (source.schedule_change !== 'REVIEW_REQUIRED' || source.schedule_identity_duplicate)) && ['MISSING_ORDER', 'NEW_ORDER'].includes(alert.kind)
+    return apiConnected.value && canUndoScheduleImport.value && !dashboardActionBusy.value && Boolean(source.schedule_section === 'PENDING' && source.schedule_identity && source.source_sheet && source.source_row && ['正单', '正式PO', '加单', '改单'].includes(source.order_type || '') && Number(source.quantity) > 0 && !source.schedule_identity_duplicate && source.schedule_change !== 'REVIEW_REQUIRED') && ['MISSING_ORDER', 'NEW_ORDER'].includes(alert.kind)
   }
   return ['MISSING_ORDER', 'NEW_ORDER'].includes(alert.kind) && canMarkScheduleRow(mapWeeklyPreview(source, 0), alert.batchId)
 }
@@ -8120,6 +8242,7 @@ function rememberImportBatch(history: CartonImportBatchResponse[], batch: Carton
 }
 
 function restoreWeeklyImport(batch: CartonImportBatchResponse, knownLatest = '') {
+  if (showScheduleSummary.value) summaryRevision.value++
   latestKnownForRestoredBatch = knownLatest
   activeWeeklyBatch.value = batch
   if (batch.status === 'REJECTED') return
@@ -8154,22 +8277,32 @@ async function undoScheduleImport() {
   undoingImport.value = true
   try {
     const updated = await cartonProcurementApi.undoScheduleImport(factoryId, batch.id, undoImportReason.value.trim())
-    if (selectedFactoryId.value !== factoryId) return
-    rememberImportBatch(batch.import_type === 'WEEKLY_SCHEDULE' ? weeklyImportHistory.value : inspectionImportHistory.value, updated)
-    exceptionRecords.value = exceptionRecords.value.filter(item => item.source_id !== batch.id)
-    localExceptions.splice(0, localExceptions.length, ...exceptionRecords.value.map(mapException))
-    selectedExceptionNos.value = selectedExceptionNos.value.filter(id => exceptionRecords.value.some(item => item.exception_no === id))
-    if (selectedWeeklyBatchId.value === batch.id) {
-      selectedWeeklyFileName.value = ''; selectedWeeklyBatchId.value = ''; localWeeklyChecks.splice(0)
-    }
-    if (selectedInspectionBatchId.value === batch.id) {
-      selectedInspectionFileName.value = ''; selectedInspectionBatchId.value = ''; localInspectionChecks.splice(0)
-    }
-    undoImportTarget.value = null
-    await refreshAfterSavedAction(`已整批撤销 ${batch.original_filename} 的核对结果和异常工作项，原始记录保留；可重新导入该文件生成新批次。`, factoryId)
+    await applyScheduleUndo(updated, factoryId)
   } catch (error) {
     if (selectedFactoryId.value === factoryId) reportActionFailure(`撤销未完成：${getApiErrorMessage(error)}`)
   } finally { undoingImport.value = false }
+}
+
+async function applyScheduleUndo(updated: CartonImportBatchResponse, factoryId = updated.factory_id) {
+  const batch = updated
+  if (selectedFactoryId.value !== factoryId) return
+  scheduleWithdrawTarget.value = null
+  rememberImportBatch(batch.import_type === 'WEEKLY_SCHEDULE' ? weeklyImportHistory.value : inspectionImportHistory.value, updated)
+  exceptionRecords.value = exceptionRecords.value.filter(item => item.source_id !== batch.id)
+  localExceptions.splice(0, localExceptions.length, ...exceptionRecords.value.map(mapException))
+  selectedExceptionNos.value = selectedExceptionNos.value.filter(id => exceptionRecords.value.some(item => item.exception_no === id))
+  if (selectedWeeklyBatchId.value === batch.id) {
+    selectedWeeklyFileName.value = ''; selectedWeeklyBatchId.value = ''; localWeeklyChecks.splice(0)
+  }
+  if (selectedInspectionBatchId.value === batch.id) {
+    selectedInspectionFileName.value = ''; selectedInspectionBatchId.value = ''; localInspectionChecks.splice(0)
+  }
+  undoImportTarget.value = null
+  await refreshAfterSavedAction(`已整批撤销 ${batch.original_filename} 的核对结果和异常工作项，原始记录保留；可重新导入该文件生成新批次。`, factoryId)
+  await nextTick()
+  if (selectedFactoryId.value === factoryId && activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'HISTORY') {
+    scheduleHistoryList.value?.focus({ preventScroll: true })
+  }
 }
 
 async function handleWeeklyFile(event: Event) {
@@ -8810,6 +8943,7 @@ async function openExceptionSource(record: CartonExceptionResponse, event: Event
     const navigation = { batchId: record.source_id, kind, search: record.contract_no || record.item_no } as const
     clearWeeklyFilters()
     pendingScheduleNavigation.value = navigation
+    legacyWeeklyBatch.value = navigation.kind === 'WEEKLY_SCHEDULE'
     if (kind === 'WEEKLY_SCHEDULE') {
       weeklyCheckMode.value = 'ORDER_GAP'
       activeWeeklyBatch.value = null; selectedWeeklyBatchId.value = ''; selectedWeeklyFileName.value = ''; localWeeklyChecks.splice(0)
@@ -8969,12 +9103,13 @@ watch([selectedFactoryId, () => authStore.currentUser?.id, () => authStore.autho
 })
 watch(weeklyCheckMode, (mode, previous) => {
   if (activeTab.value !== 'weekly-check') return
-  if (mode === 'HISTORY') void loadBackendData(selectedFactoryId.value, { supersede: true })
+  if (showScheduleSummary.value || mode === 'HISTORY') void loadBackendData(selectedFactoryId.value, { supersede: true })
   else if (previous === 'HISTORY') {
     void loadBackendData(selectedFactoryId.value, { supersede: true, restoreSchedule: !openingHistoryResult })
   } else reloadScheduleSelection(!openingHistoryResult)
 })
 watch([selectedFactoryId, specialViewerKey], () => {
+  previewScheduleSource.value = null
   historySequence++
   if (historySearchTimer) clearTimeout(historySearchTimer)
   historyItems.value = []; historyTotal.value = 0; historyPage.value = 1
@@ -8986,7 +9121,7 @@ watch([activeWeeklyBatch, selectedFactoryId, specialViewerKey, activeTab, weekly
   const knownLatest = latestKnownForRestoredBatch
   latestKnownForRestoredBatch = ''
   latestCustomerWeeklyBatchId.value = ''
-  if (tab !== 'weekly-check' || mode !== 'ORDER_GAP' || !batch || batch.factory_id !== factory || batch.status === 'REJECTED'
+  if (tab !== 'weekly-check' || showScheduleSummary.value || mode !== 'ORDER_GAP' || !batch || batch.factory_id !== factory || batch.status === 'REJECTED'
     || !batch.parse_summary.rows?.some(row => row.schedule_change === 'NEW')) return
   if (knownLatest) {
     latestCustomerWeeklyBatchId.value = knownLatest
@@ -9098,6 +9233,7 @@ watch(canIssuePurchaseOrders, allowed => {
     resetOrderForm()
   }
 })
+watch([showOrderModal, scheduleOrderSource, selectedFactoryId], () => { purchaseCheckGeneration.value = null }, { flush: 'sync' })
 watch([orderForm, orderDraftCustomerQuery, copiedOrderNo, scheduleOrderSource, chosenMaster, selectedHistoryItemSource], () => {
   const context = currentOrderDraftContext.value
   if (showOrderModal.value && context && activeOrderDraftContext && orderDraftKey(context) === orderDraftKey(activeOrderDraftContext)) persistNewOrderDraft()
@@ -9258,6 +9394,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             v-model="activeHeaderSearch"
             aria-label="顶部搜索"
             :placeholder="headerSearchPlaceholder"
+            @keydown.enter="activeTab === 'weekly-check' && showScheduleSummary && summarySearchSubmit++"
             class="h-8 w-full lg:w-72 rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-3 text-[12px] outline-none transition focus:border-teal-500 focus:bg-white"
           >
         </label>
@@ -9350,7 +9487,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         <button v-for="page in [{ id: 'orders' as const, label: '订单台账' }, ...(!specialOnlyAccess ? [{ id: 'weekly-check' as const, label: '排期核对与交期提醒' }] : []), ...(canReadAnyMarks ? [{ id: 'carton-marks' as const, label: '箱唛资料库' }] : [])]" :key="page.id" type="button" :aria-current="activeTab === page.id || page.id === 'weekly-check' && activeTab === 'business-alerts' ? 'page' : undefined" class="rounded-lg px-4 py-2 text-xs font-semibold" :class="activeTab === page.id || page.id === 'weekly-check' && activeTab === 'business-alerts' ? 'bg-teal-50 text-teal-800 ring-1 ring-teal-200' : 'text-slate-500 hover:bg-slate-50'" @click="setActiveTab(page.id)">{{ page.label }}</button>
       </nav>
       <nav v-if="activeTab === 'weekly-check'" aria-label="业务排期子页面" class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
-        <button v-for="page in [{ id: 'ORDER_GAP' as const, label: '下单防漏核对' }, { id: 'INSPECTION_REMINDER' as const, label: '下周查货提醒' }, { id: 'HISTORY' as const, label: '核对历史' }]" :key="page.id" type="button" :aria-current="weeklyCheckMode === page.id ? 'page' : undefined" :aria-pressed="weeklyCheckMode === page.id" class="rounded-lg px-4 py-2 text-xs font-semibold" :class="weeklyCheckMode === page.id ? 'bg-teal-700 text-white' : 'text-slate-500 hover:bg-slate-50'" @click="weeklyCheckMode = page.id; setActiveTab('weekly-check')">{{ page.label }}</button>
+        <button v-for="page in [{ id: 'ORDER_GAP' as const, label: '下单防漏核对' }, { id: 'INSPECTION_REMINDER' as const, label: '下周查货提醒' }, { id: 'HISTORY' as const, label: '核对历史' }]" :key="page.id" type="button" :aria-current="weeklyCheckMode === page.id ? 'page' : undefined" :aria-pressed="weeklyCheckMode === page.id" class="rounded-lg px-4 py-2 text-xs font-semibold" :class="weeklyCheckMode === page.id ? 'bg-teal-700 text-white' : 'text-slate-500 hover:bg-slate-50'" @click="if (page.id === 'ORDER_GAP') showCurrentSchedule(); else weeklyCheckMode = page.id; setActiveTab('weekly-check')">{{ page.label }}</button>
       </nav>
       <nav v-if="!mobileWorkspace && activeModule === 'inventory'" aria-label="库存管理子页面" class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
         <button v-for="page in [{ id: 'inventory' as const, label: '实时库存' }, { id: 'inventory-summary' as const, label: '收发汇总' }, { id: 'inventory-movements' as const, label: '库存流水' }]" :key="page.id" type="button" :aria-current="activeTab === page.id && !showStocktake && !showInventoryImport ? 'page' : undefined" class="rounded-lg px-4 py-2 text-xs font-semibold" :class="activeTab === page.id && !showStocktake && !showInventoryImport ? 'bg-teal-50 text-teal-800 ring-1 ring-teal-200' : 'text-slate-500 hover:bg-slate-50'" @click="openInventoryPage(page.id)">{{ page.label }}</button>
@@ -9476,7 +9613,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             </div>
           </div>
         </section>
-        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 xl:gap-4">
           <button type="button" aria-label="查看待跟进订单" class="rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm hover:border-teal-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" @click="openFollowUpOrders">
             <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500">
               待跟进订单
@@ -9485,13 +9622,13 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <div class="mt-2 text-3xl font-bold tabular-nums text-slate-950">{{ dashboardActive ? pendingOrderCount : '—' }}</div>
             <p class="mt-1 text-[11px] text-slate-400">查看当前客户范围内仍需跟进的订单</p>
           </button>
-          <button type="button" aria-label="查看本周核对与提醒" class="rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm hover:border-teal-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" @click="setActiveTab('weekly-check')">
+          <button type="button" aria-label="查看本周核对与提醒" class="rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm hover:border-teal-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" @click="openDashboardSchedule">
             <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500">
               本周核对与提醒
               <CalendarClock class="size-4 text-amber-600" aria-hidden="true" />
             </div>
-            <div class="mt-2 text-3xl font-bold tabular-nums text-slate-950">{{ dashboardActive ? weeklyAttentionCount : '—' }}</div>
-            <p class="mt-1 text-[11px] text-slate-400">汇总漏单风险与下周查货交期提醒</p>
+            <div class="mt-2 text-3xl font-bold tabular-nums text-slate-950">{{ !canReadRegularCarton ? '无权查看' : dashboardActive ? weeklyAttentionCount : dashboardReadStatus }}</div>
+            <p class="mt-1 text-[11px] text-slate-400">查看当前筛选范围内需处理的有效排期</p>
           </button>
           <button type="button" aria-label="查看当前库存结存" class="rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm hover:border-teal-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700" @click="setActiveTab('inventory')">
             <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500">
@@ -9511,30 +9648,6 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </button>
         </div>
 
-        <article aria-label="纸箱协同流程" class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-            <h2 class="text-[14px] font-bold text-slate-950">从客户排期到月结的协同链路</h2>
-            <p class="mt-1 text-[11px] text-slate-500">按实际工作需要，进入对应页面核对和办理。</p>
-            <div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              <button v-for="(step, index) in [
-                { label: '人工下单', detail: '历史规格复用', tab: 'orders' },
-                { label: '排期辅助下单', detail: '标记已下单 / 带入新单', tab: 'weekly-check' },
-                { label: '送货与收料', detail: '逐行反馈数量', tab: 'receipts' },
-                { label: '库存流水', detail: '入出调整留痕', tab: 'inventory' },
-                { label: '客户月结', detail: '对账后再锁定', tab: 'closing' },
-              ]"
-              :key="step.label"
-              type="button"
-              class="flex min-w-0 items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-left transition hover:border-teal-300 hover:bg-teal-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
-              @click="setActiveTab(step.tab as CartonTab)"
-              >
-                <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-[11px] font-bold text-teal-700">0{{ index + 1 }}</span>
-                <div class="min-w-0">
-                  <div class="text-[12px] font-bold text-slate-900">{{ step.label }}</div>
-                  <div class="mt-1 text-[10px] leading-5 text-slate-500">{{ step.detail }}</div>
-                </div>
-              </button>
-            </div>
-        </article>
       </section>
 
       <section v-else-if="activeTab === 'orders'" class="space-y-4">
@@ -9591,9 +9704,6 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </template>
         </CartonFilterBar>
 
-        <p v-if="retryScheduleLabels" role="status" class="px-4 py-2 text-xs text-slate-600">
-          排期差异标签暂未载入。<button type="button" class="font-semibold text-teal-800 underline" @click="retryScheduleLabels?.()">重试标签</button>
-        </p>
         <div aria-label="订单批量操作栏" class="min-h-[3.25rem] border-b border-slate-200 bg-white px-4 py-2">
           <div v-if="unifiedSelectionCount" role="group" aria-label="所选订单批量操作" class="flex flex-wrap items-center gap-3 xl:flex-nowrap">
             <CartonSelectionSummary class="min-w-0 flex-1" :rows="selectedUnifiedSummary" :visible-ids="visibleUnifiedIds" unit="张" @clear="clearUnifiedSelection" @remove="removeUnifiedSelection" />
@@ -9664,7 +9774,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <template v-for="entry in displayedUnifiedEntries" :key="entry.order ? 'REGULAR:' + entry.order.id : 'SPECIAL:' + entry.special!.id">
           <CartonOrderLedgerRow v-for="display in ledgerDisplayRows(entry)" :key="display.key" :data-order-no="display.child ? undefined : entry.order?.id" :data-special-request="entry.special?.id" :data-split-child="display.child?.key" :data-source-order="display.child ? entry.order!.id : undefined" :row="display.child ? splitChildRow(entry, display.child) : ledgerRow(entry)" :child="!!display.child" :selectable="!display.child" :selected="!display.child && (entry.order ? selectedOrderNos.includes(entry.order.id) : selectedSpecialOrderIds.includes(entry.special!.id))" @select="value => !display.child && toggleLedgerSelection(entry, value)">
             <template #status><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><button v-if="heldMaterialCorrection(row.id)" type="button" class="mt-1 block max-w-full truncate text-left text-[10px] font-semibold text-amber-800" :title="heldMaterialCorrection(row.id)?.status === 'RETURNED' ? '资料更正退回核实' : '资料更正待供应商确认'" @click="correctionOrderNo = row.id">{{ heldMaterialCorrection(row.id)?.status === 'RETURNED' ? '资料更正退回核实' : '资料更正待供应商确认' }}</button>
-                <div class="mt-1 flex max-w-full items-center gap-1" :aria-label="`${row.id} 供应商接单状态`" :title="supplierAcceptanceDescription(row.id)"><span class="inline-block max-w-full truncate whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold leading-4 ring-1 ring-inset" :class="supplierAcceptanceTone(row.id)">{{ supplierAcceptanceShortLabel(row.id) }}</span><span v-if="supplierAcceptance(row.id)?.status === 'PARTIAL'" class="shrink-0 text-[10px] tabular-nums text-sky-700">{{ supplierAcceptance(row.id)?.accepted_line_count }}/{{ supplierAcceptance(row.id)?.total_line_count }}</span></div></template></template>
+                <div v-if="showSupplierAcceptanceInLedger(row.id)" class="mt-1 flex max-w-full items-center gap-1" :aria-label="`${row.id} 供应商接单状态`" :title="supplierAcceptanceDescription(row.id)"><span class="inline-block max-w-full truncate whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold leading-4 ring-1 ring-inset" :class="supplierAcceptanceTone(row.id)">{{ supplierAcceptanceShortLabel(row.id) }}</span><span v-if="supplierAcceptance(row.id)?.status === 'PARTIAL'" class="shrink-0 text-[10px] tabular-nums text-sky-700">{{ supplierAcceptance(row.id)?.accepted_line_count }}/{{ supplierAcceptance(row.id)?.total_line_count }}</span></div></template></template>
             <template #reminders><template v-for="row in entry.order ? [entry.order] : []" :key="row.id"><p v-if="row.rush" class="mt-1 inline-flex max-w-full items-center rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-bold leading-4 text-red-700 ring-1 ring-inset ring-red-200" :aria-label="`急单 ${row.id}`" :title="`急单 · ${row.rushReason || '优先处理'} · ${row.rushAcknowledged ? '供应商已收到' : '待供应商确认'}`"><span class="truncate whitespace-nowrap">急单 · {{ row.rushAcknowledged ? '已确认' : '待确认' }}</span><span class="sr-only"> · {{ row.rushReason || '优先处理' }} · {{ row.rushAcknowledged ? '供应商已收到' : '待供应商确认' }}</span></p><p v-for="difference in supplierAcceptance(row.id)?.delivery_differences || []" :key="difference.order_line_id" class="mt-1 truncate whitespace-nowrap text-[10px] font-semibold leading-4" :class="difference.difference_days > 0 ? 'text-red-600' : 'text-amber-700'" :title="`${difference.packaging_type}承诺 ${difference.promised_date}，比计划${difference.difference_days > 0 ? '晚' : '早'} ${Math.abs(difference.difference_days)} 天`">{{ difference.packaging_type }}承诺 {{ difference.promised_date.slice(5) }}（{{ difference.difference_days > 0 ? '晚' : '早' }}{{ Math.abs(difference.difference_days) }}天）<span class="sr-only">{{ difference.packaging_type }}承诺 {{ difference.promised_date }}，比计划{{ difference.difference_days > 0 ? '晚' : '早' }} {{ Math.abs(difference.difference_days) }} 天</span></p></template></template>
             <template #actions><CartonSpecialOrderActions v-if="entry.special" :request="entry.special" @action="openSpecialDetails(entry.special)" @preview="previewSpecialDetails(entry.special)" @close-preview="closeSpecialDetailsPreview(entry.special.id)" /><template v-for="row in entry.order ? [entry.order] : []" :key="row.id">                <div class="grid w-full grid-cols-[7.25rem_3.25rem_2.5rem] items-center justify-start gap-1 overflow-visible">
                   <button v-if="display.child" type="button" :disabled="!apiConnected" class="inline-flex h-8 w-full items-center justify-center whitespace-nowrap rounded-md border border-teal-300 px-2 text-[10px] font-bold text-teal-700" @click="openOrderSplit(row.id)">转为独立订单</button>
@@ -9759,6 +9869,12 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </section>
 
       <section v-else-if="activeTab === 'weekly-check'" class="space-y-4">
+        <CartonScheduleSummary v-if="showScheduleSummary" :key="specialViewerKey" :factory-id="selectedFactoryId"
+          :revision="summaryRevision" :initial-customer="summaryInitialCustomer" :initial-search="globalSearch" :search-submit="summarySearchSubmit" :can-work="canWorkSummary" :can-mark="canMarkSummary"
+          :action-busy="summaryActions.busy.value || scheduleBatchBusy"
+          :draft-label="canIssuePurchaseOrders && (savedScheduleDraft || scheduleNeedsVerification) ? (scheduleNeedsVerification ? '核对原提交结果' : '继续上次草稿') : undefined"
+          @resume="resumeScheduleBatch($event)" @source="openScheduleSource" @order="summaryActions.order"
+          @batch="summaryActions.batch" @bulk-mark="summaryActions.bulkMark" @clear-search="globalSearch = ''" @mark="summaryActions.mark" @review="summaryActions.review" @linked="summaryActions.linked" />
         <template v-if="weeklyCheckMode !== 'HISTORY'">
         <component :is="weeklyCheckMode === 'ORDER_GAP' ? 'details' : 'div'" :key="weeklyCheckMode" :class="weeklyCheckMode === 'ORDER_GAP' ? 'rounded-xl border border-slate-200 bg-white p-4' : ''" data-testid="warehouse-schedule-import">
           <summary v-if="weeklyCheckMode === 'ORDER_GAP'" class="cursor-pointer text-sm font-semibold text-teal-700">仓库补充导入排期<span class="ml-2 text-xs font-normal text-slate-500">通常由业务上传，需要补导时展开</span></summary>
@@ -9827,7 +9943,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         </div>
         <CartonBusinessImportSummary v-if="weeklyCheckMode === 'ORDER_GAP'" class="mt-4" :batch="activeWeeklyBatch || undefined" :ordered-marks="scheduleMarkRecords" />
         </component>
-        <article v-if="weeklyCheckMode === 'ORDER_GAP'" class="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <article v-if="weeklyCheckMode === 'ORDER_GAP' && legacyWeeklyBatch" class="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <header class="flex items-center justify-between gap-3 px-4 py-3">
             <h2 class="font-bold text-slate-950">按客户查看排期变化</h2>
             <button type="button" class="carton-workspace-button" aria-controls="carton-schedule-rules" :aria-expanded="scheduleRulesOpen" @click="scheduleRulesOpen = !scheduleRulesOpen">规则说明</button>
@@ -9869,7 +9985,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <p v-else-if="scheduleDateFrom || scheduleDateTo" class="mx-4 mt-2 text-[11px] text-slate-500">日期范围包含起止当天；日期未填或原文待确认的记录不计入该范围。</p>
           <p v-if="activeWeeklyBatch && !activeWeeklyBatch.parse_summary.schedule_customer" class="mx-4 mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">此旧批次尚未绑定基础客户。请在上方选择客户并重新导入；旧标记保留在原批次，新批次的已下单状态需重新确认。</p>
           <p v-else-if="activeWeeklyBatch" class="mx-4 mt-3 text-[11px] text-slate-500">当前批次客户：{{ activeWeeklyBatch.parse_summary.schedule_customer?.customer_name }} · 排期版本 {{ activeWeeklyBatch.parse_summary.schedule_coverage?.as_of_date || '未声明' }} · 导入时间 {{ activeWeeklyBatch.created_at.replace('T', ' ').slice(0, 16) }}</p>
-          <p v-if="activeWeeklyBatch && scheduleCustomer === '全部客户'" class="mx-4 mt-1 text-[11px] text-slate-500">默认展示本厂最近一次导入的单个客户批次。查看其他客户，请在上方选择具体客户或前往核对历史。</p>
+          <p v-if="activeWeeklyBatch && scheduleCustomer === '全部客户'" class="mx-4 mt-1 text-[11px] text-slate-500">当前查看单份历史批次。查看其他客户，请在上方选择具体客户或前往核对历史。</p>
           <p v-if="scheduleMarks.error.value" role="alert" class="mx-4 my-2 text-xs text-red-700">箱唛状态读取失败：{{ scheduleMarks.error.value }}；不影响下单，可刷新重试。</p>
           <div v-if="huakangSchedule && canIssuePurchaseOrders && (savedScheduleDraft || scheduleNeedsVerification)" class="px-4 py-2">
             <button type="button" :disabled="scheduleBatchBusy" class="carton-workspace-button" @click="resumeScheduleBatch($event)">{{ scheduleNeedsVerification ? '核对原提交结果' : '继续上次草稿' }}</button>
@@ -9957,7 +10073,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <button type="button" aria-label="排期下一页" :disabled="schedulePage >= schedulePageCount" class="rounded border px-3 py-2 disabled:opacity-40" @click="schedulePage++">下一页</button>
           </nav>
         </article>
-        <div v-else class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <div v-else-if="weeklyCheckMode === 'INSPECTION_REMINDER'" class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <div class="overflow-x-auto carton-table-wrap">
             <table class="min-w-[1260px] w-full text-left carton-table-fit">
               <thead class="bg-slate-50 text-[10px] font-bold text-slate-500">
@@ -9994,7 +10110,10 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                 <p class="mt-1 text-[11px] text-slate-500">每次导入及核对结果均由后端保存；查看结果会恢复该批次当时的明细，撤销后原记录仍保留。</p>
                 <p class="mt-1 text-[11px] font-semibold text-teal-800" data-testid="latest-schedule-hint">{{ latestScheduleHint }}</p>
               </div>
-              <span class="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-bold text-slate-600">{{ historyTotal }} 个批次</span>
+              <div class="flex flex-wrap items-start gap-2">
+                <span class="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-bold text-slate-600">{{ historyTotal }} 个批次</span>
+                <CartonScheduleHistoryDownload :key="specialViewerKey" :factory-id="selectedFactoryId" />
+              </div>
             </div>
             <div class="mt-3 flex flex-wrap items-end gap-3 text-xs">
               <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">类型</span><select v-model="historyType" aria-label="核对历史类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="option in historyTypeOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
@@ -10006,22 +10125,25 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <p v-if="historyDateInvalid" role="alert" class="mt-2 text-xs text-red-700">结束日期不能早于开始日期。</p>
           </article>
           <p v-if="historyCustomerOptionsError" role="status" class="px-4 text-xs text-amber-800">历史客户列表暂时无法加载。<button type="button" class="ml-2 underline" @click="refreshHistoryCustomerOptions">重试客户列表</button></p>
-          <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" aria-label="核对历史批次">
+          <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" ref="scheduleHistoryList" aria-label="核对历史批次" tabindex="-1">
             <div v-if="historyItems.length" class="divide-y divide-slate-100">
-              <div v-for="batch in historyItems" :key="batch.id" class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <div v-for="batch in historyItems" :key="batch.id" class="flex flex-col gap-2 px-4 py-3 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="rounded px-1.5 py-0.5 text-[10px] font-bold" :class="batch.import_type === 'INSPECTION_SCHEDULE' ? 'bg-blue-50 text-blue-800' : 'bg-teal-50 text-teal-800'">{{ historyTypeLabel(batch.import_type) }}</span>
                     <span class="truncate text-[12px] font-semibold text-slate-900">{{ batch.original_filename }}</span>
                     <span v-if="batch.status === 'REJECTED'" class="text-[10px] font-bold text-slate-500">已整批撤销</span>
                   </div>
-                  <div class="mt-0.5 text-[10px] text-slate-500">{{ batch.parse_summary.schedule_customer?.customer_name || '未绑定客户' }} · {{ (batch.created_at || '').replace('T', ' ').slice(0, 16) || '历史时间待补充' }} · {{ batch.imported_by_name || '历史操作人' }} · {{ batch.parse_summary.row_count ?? 0 }} 行<span v-if="historyReviewCount(batch) !== null"> · 待人工确认 {{ historyReviewCount(batch) }}</span> · 排期版本 {{ historyAsOf(batch) }}</div>
+                  <div class="mt-0.5 text-[10px] text-slate-500">{{ batch.parse_summary.schedule_customer?.customer_name || '未绑定客户' }} · {{ (batch.created_at || '').replace('T', ' ').slice(0, 16) || '历史时间待补充' }} · {{ batch.imported_by_name || '历史操作人' }} · {{ batch.parse_summary.row_count ?? 0 }} 行<span v-if="historyReviewCount(batch) !== null"> · 待人工确认 {{ historyReviewCount(batch) }}</span> · 排期版本 {{ historyAsOf(batch) }}<span v-if="batch.parse_summary.sheet_warning_count"> · 未识别附页 {{ batch.parse_summary.sheet_warning_count }} 项</span></div>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-2 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_8rem]">
                   <template v-if="batch.status !== 'REJECTED'">
-                    <button type="button" class="h-8 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-700 hover:border-teal-300 hover:text-teal-700" :disabled="importDetailLoading" @click="openHistoryBatch(batch)">查看结果</button>
-                    <button v-if="canUndoScheduleImport" type="button" :disabled="undoingImport || !apiConnected" :aria-label="`撤销本次导入 ${batch.original_filename}`" class="h-8 rounded-lg border border-red-200 px-3 text-[11px] font-bold text-red-700 disabled:opacity-40" @click="undoImportTarget = batch; undoImportReason = '本次导入文件有误'">撤销本次导入</button>
+                    <button type="button" class="h-8 shrink-0 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-700 hover:border-teal-300 hover:text-teal-700 lg:col-start-2 lg:row-start-1" :disabled="importDetailLoading" @click="openHistoryBatch(batch)">查看结果</button>
+                    <CartonScheduleWithdrawControl v-if="batch.import_type === 'WEEKLY_SCHEDULE'" :batch="batch" :busy="undoingImport || !apiConnected"
+                      @preview="value => scheduleWithdrawTarget = value" />
+                    <button v-else-if="canUndoScheduleImport" type="button" :disabled="undoingImport || !apiConnected" :aria-label="`撤销本次导入 ${batch.original_filename}`" class="h-8 shrink-0 whitespace-nowrap rounded-lg border border-red-200 px-3 text-[11px] font-bold text-red-700 disabled:opacity-40 lg:col-start-3 lg:row-start-1 lg:justify-self-end" @click="undoImportTarget = batch; undoImportReason = '本次导入文件有误'">撤销本次导入</button>
                   </template>
+                    <button v-else type="button" class="carton-workspace-button shrink-0 whitespace-nowrap lg:col-start-2 lg:col-span-2 lg:justify-self-end" @click="openHistoryBatch(batch)">查看已撤销批次</button>
                 </div>
               </div>
             </div>
@@ -10525,6 +10647,8 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </DialogContent>
     </DialogRoot>
 
+    <CartonScheduleWithdrawDialog v-if="scheduleWithdrawTarget" :factory-id="selectedFactoryId" :batch="scheduleWithdrawTarget"
+      @close="scheduleWithdrawTarget = null" @complete="applyScheduleUndo" @pending="value => undoingImport = value" />
     <DialogRoot :open="Boolean(undoImportTarget)" @update:open="open => { if (!open && !undoingImport) undoImportTarget = null }">
       <DialogOverlay class="fixed inset-0 z-[70] bg-slate-950/40" />
       <DialogContent class="fixed left-1/2 top-1/2 z-[71] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-white p-6 shadow-xl" @interact-outside.prevent @escape-key-down="event => { if (undoingImport) event.preventDefault() }">
@@ -10821,9 +10945,20 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
 
           <p v-if="orderDetailRecord && (orderDetailRecord.net_weight_kg != null || orderDetailRecord.gross_weight_kg != null)" class="px-5 py-2 text-xs text-slate-600">历史整单每箱净重：{{ orderDetailRecord.net_weight_kg ?? '未记录' }} kg · 毛重：{{ orderDetailRecord.gross_weight_kg ?? '未记录' }} kg</p>
 
-          <CartonOrderScheduleHistory v-if="orderDetailPinned && orderDetailRecord && (orderDetailRecord.order_kind ?? 'REGULAR') === 'REGULAR' && orderDetailRecord.factory_id === 'huakang-a' && selectedFactoryId === 'huakang-a' && apiConnected && canReadRegularCarton"
-            :key="specialViewerKey" :factory-id="selectedFactoryId" :order-no="orderDetailRecord.order_no" />
+          <CartonOrderScheduleHistory v-if="orderDetailPinned && orderDetailRecord && (orderDetailRecord.order_kind ?? 'REGULAR') === 'REGULAR' && orderDetailRecord.factory_id === selectedFactoryId && apiConnected && canReadRegularCarton"
+            :key="specialViewerKey" :factory-id="selectedFactoryId" :order-no="orderDetailRecord.order_no" @source="openScheduleSource" />
           <details v-if="orderDetailPinned && orderDetailRecord" class="rounded-xl border p-3 text-xs"><summary class="cursor-pointer font-semibold">本单箱唛资料</summary><CartonQuickAssetLibrary :factory-id="selectedFactoryId" audience="warehouse" :document-context="mainDocument(orderDetailRecord)" :read-only="!apiConnected" /></details>
+
+          <section v-if="orderDetailScheduleId" aria-label="订单排期差异" class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[12px]">
+            <h3 class="font-semibold text-slate-700">排期差异</h3>
+            <p v-if="detailScheduleDifference.loading" role="status" class="mt-1 text-slate-600">正在读取本单排期差异…</p>
+            <div v-else-if="detailScheduleDifference.error" class="mt-1 text-amber-800">
+              <p role="alert">排期差异暂未载入：{{ detailScheduleDifference.error }}</p>
+              <button type="button" class="mt-1 font-semibold text-teal-800 underline" @click="detailScheduleRetry++">重试加载排期差异</button>
+            </div>
+            <p v-else-if="detailScheduleDifference.label" class="mt-1 break-words text-amber-800">{{ detailScheduleDifference.label }}</p>
+            <p v-else class="mt-1 text-slate-600">未发现与排期有差异。</p>
+          </section>
 
           <section aria-label="订单供应商接单信息" class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[12px]">
             <div class="flex flex-wrap items-center gap-2"><span class="font-semibold text-slate-600">供应商接单</span><span class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-bold ring-1 ring-inset" :class="supplierAcceptanceTone(orderDetailRow.id)">{{ supplierAcceptance(orderDetailRow.id)?.label || '接单状态待同步' }}</span></div><p v-for="difference in supplierAcceptance(orderDetailRow.id)?.delivery_differences || []" :key="difference.order_line_id" class="mt-2 font-semibold text-amber-700">{{ difference.packaging_type }}：我方计划 {{ difference.planned_date }}，供应商承诺 {{ difference.promised_date }}，{{ difference.difference_days > 0 ? '延后' : '提前' }} {{ Math.abs(difference.difference_days) }} 天，请核对。</p>
@@ -10851,7 +10986,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       </div>
     </div>
     <div v-if="showOrderModal" data-testid="order-form-overlay" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4">
-      <CartonOrderEditorForm :title="editingOrderNo ? '修改纸箱合同订单 ' + editingOrderNo : '新建纸箱订单'" :description="editingOrderNo ? '待发送且尚未确认的订单可以修订，保存后生成新版本并保留原因。' : specialEditor ? '创建后可在订单台账复核并确认锁定。' : '先创建为待发送订单；复核无误后再从台账发给供应商。'" :busy="savingOrder" :disabled="Boolean(supplierOrderSource?.createdOrderNo)" :submit-disabled="!apiConnected || !(specialEditor ? canCreateSpecial : canIssuePurchaseOrders)" :close-label="editingOrderNo ? '关闭修改订单' : '关闭新建订单'" :back-label="editingOrderNo ? '返回' : '保存草稿并离开'" :submit-label="supplierOrderSource?.createdOrderNo ? '继续办理已保存订单' : editingOrderNo ? '保存订单修订' : orderCreateLabel" @submit="createLocalOrder" @close="closeOrderForm">
+      <CartonOrderEditorForm :title="editingOrderNo ? '修改纸箱合同订单 ' + editingOrderNo : '新建纸箱订单'" :description="editingOrderNo ? '待发送且尚未确认的订单可以修订，保存后生成新版本并保留原因。' : specialEditor ? '创建后可在订单台账复核并确认锁定。' : '先创建为待发送订单；复核无误后再从台账发给供应商。'" :busy="savingOrder" :disabled="Boolean(supplierOrderSource?.createdOrderNo)" :submit-disabled="!apiConnected || !(specialEditor ? canCreateSpecial : canIssuePurchaseOrders)" :close-label="editingOrderNo ? '关闭修改订单' : '关闭新建订单'" :back-label="editingOrderNo ? '返回' : '保存草稿并离开'" :submit-label="supplierOrderSource?.createdOrderNo ? '继续办理已保存订单' : editingOrderNo ? '保存订单修订' : orderCreateLabel" @submit="createLocalOrder()" @close="closeOrderForm">
           <section v-if="supplierOrderSource" aria-label="送货单补建订单来源" class="rounded-xl border border-teal-200 bg-teal-50 p-4 text-xs leading-6 text-teal-900">
             <strong>补录正单 · 原送货单 {{ supplierOrderSource.deliveryNoteNo }}</strong>
             <p>填写整张订单的全部纸品和总需求，可新增本次未送的纸品。本次送货只作为核对参考，产品数量不反推，总需求不自动按送货量填写。</p>
@@ -10865,7 +11000,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <button v-if="hasStoredOrderDraft && !editingOrderNo && !supplierOrderSource?.createdOrderNo" type="button" :disabled="savingOrder" aria-label="继续上次新建订单草稿" class="shrink-0 rounded border border-teal-200 bg-white px-2 py-1 font-semibold text-teal-700 disabled:opacity-40" @click="resumeNewOrderDraft">继续上次草稿</button>
             <button type="button" :disabled="savingOrder" aria-label="清空新建订单草稿" class="shrink-0 rounded border border-blue-200 bg-white px-2 py-1 font-semibold disabled:opacity-40" @click="clearNewOrderDraft">清空草稿</button>
           </div>
-          <div v-if="scheduleOrderSource" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-[11px] leading-5 text-teal-800"><p>来自业务排期 {{ scheduleOrderSource.filename }} · {{ scheduleOrderSource.row.source_sheet }} 第 {{ scheduleOrderSource.row.source_row }} 行。已带入下单资料，请补齐纸质、规格并核对后保存。</p><p v-if="scheduleOrderSource.row.schedule_identity_duplicate" class="font-bold text-amber-800">合同、货号和 SO#/Reference 在本批次重复，请确认是否为分批需求；可继续保存本行订单。</p><p v-if="scheduleOrderSource.row.legacy_match_stale" class="font-bold text-amber-800">此旧批次的历史匹配不能直接证明该 SO 已下单，请核对原订单；重新导入原文件可刷新结果。</p><p v-if="scheduleDuplicateCandidates(scheduleOrderSource.row).length" class="font-bold text-amber-800">已有同 SO 候选订单：{{ scheduleDuplicateCandidates(scheduleOrderSource.row).map(order => order.order_no).join('、') }}。请核实是否需要再建一张订单。</p><p v-if="scheduleOtherPoCandidates(scheduleOrderSource.row).length" class="font-bold text-amber-800">同合同货号已有其他 PO 或未填 PO 的订单：{{ scheduleOtherPoCandidates(scheduleOrderSource.row).map(order => order.order_no).join('、') }}。请确认不是同一需求。</p><p v-if="scheduleOrderSource.row.order_type?.trim() === '加单'" aria-label="业务排期加单提示" class="font-bold text-amber-800">加单提示：本次下单来源于业务加单。</p><p v-if="!orderForm.customerCode" class="font-bold text-amber-800">原表客户尚未匹配本厂客户资料，请先选择正确客户。</p><p v-if="scheduleOrderSource.row.date_review_required" class="font-bold text-amber-800">原表日期需要人工确认：{{ scheduleOrderSource.row.source_customer_due_date || scheduleOrderSource.row.source_inspection_window }}，请填写完整交期。</p></div>
+          <div v-if="scheduleOrderSource" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-[11px] leading-5 text-teal-800"><p>来自业务排期 {{ scheduleOrderSource.filename }} · {{ scheduleOrderSource.row.source_sheet }} 第 {{ scheduleOrderSource.row.source_row }} 行。已带入下单资料，请补齐纸质、规格并核对后保存。</p><p v-if="scheduleOrderSource.row.schedule_identity_duplicate" class="font-bold text-amber-800">合同、货号和 SO#/Reference 在本批次重复，请核实是否为分批需求，确认前暂停下单订单。</p><p v-if="scheduleOrderSource.row.legacy_match_stale" class="font-bold text-amber-800">此旧批次的历史匹配不能直接证明该 SO 已下单，请核对原订单；重新导入原文件可刷新结果。</p><p v-if="scheduleDuplicateCandidates(scheduleOrderSource.row).length" class="font-bold text-amber-800">已有同 SO 候选订单：{{ scheduleDuplicateCandidates(scheduleOrderSource.row).map(order => order.order_no).join('、') }}。请核实是否需要再建一张订单。</p><p v-if="scheduleOtherPoCandidates(scheduleOrderSource.row).length" class="font-bold text-amber-800">同合同货号已有其他 PO 或未填 PO 的订单：{{ scheduleOtherPoCandidates(scheduleOrderSource.row).map(order => order.order_no).join('、') }}。请确认不是同一需求。</p><p v-if="scheduleOrderSource.row.order_type?.trim() === '加单'" aria-label="业务排期加单提示" class="font-bold text-amber-800">加单提示：本次下单来源于业务加单。</p><p v-if="!orderForm.customerCode" class="font-bold text-amber-800">原表客户尚未匹配本厂客户资料，请先选择正确客户。</p><p v-if="scheduleOrderSource.row.date_review_required" class="font-bold text-amber-800">原表日期需要人工确认：{{ scheduleOrderSource.row.source_customer_due_date || scheduleOrderSource.row.source_inspection_window }}，请填写完整交期。</p></div>
           <p v-if="copiedOrderNo" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-[11px] leading-5 text-teal-800">复制自订单 {{ copiedOrderNo }}，已带入 {{ orderForm.materials.length }} 条纸品资料。请核对本次合同、客户 PO、数量和纸品信息，并重新选择交期；保存后生成新的待发送订单。</p>
           <div v-if="editingOrderStructureLocked" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-semibold text-amber-800">该订单已确认锁定或发生正式收料，不能再保存修改。</div>
 <CartonOrderMainFields :kind="editorKind" :kind-choices="orderEditorKinds" :type-locked="orderEditorKindLocked || orderEditorKinds.length === 1" hide-date @update:kind="switchNewOrderKind"><template #customer><CartonCustomerPicker :optional="specialEditor" v-model="orderForm.customerCode" v-model:search-text="orderDraftCustomerQuery" :customers="orderCustomers" :known-customers="customerRecords" :can-create="apiConnected && masterLoaded && masterWorkspace.can_manage && !responsibilityLoading && !responsibilityError" :disabled="editingOrderStructureLocked" @create="createOrderCustomer" @refresh="refreshResponsibilities" /></template>
@@ -10934,6 +11069,8 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           </div>
         <template #feedback><p v-if="orderFeedbackMessage" ref="orderFeedbackElement" data-testid="order-save-feedback" role="alert" aria-live="polite" class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold leading-5 text-red-700">{{ orderFeedbackMessage }}</p><p v-else class="text-[10px] text-slate-500">{{ editingOrderNo ? '保存后版本号递增并写入修改原因。' : '创建后仍可修改、追加或取消；必须另行“确认订单并锁定”后才允许入库。' }}</p></template>
       </CartonOrderEditorForm>
+      <CartonSchedulePurchaseCheck v-if="purchaseCheckGeneration !== null && scheduleOrderSource" :sources="[scheduleOrderSource.row]"
+        @close="purchaseCheckGeneration = null" @confirm="confirmSchedulePurchase" />
     </div>
 
     <CartonMaterialCorrectionDialog v-if="correctionOrderNo" :key="`${authStore.currentUser?.id}:${selectedFactoryId}:${correctionOrderNo}`" :factory-id="selectedFactoryId" :order-no="correctionOrderNo" @close="correctionOrderNo = ''" @changed="loadBackendData(selectedFactoryId, { supersede: true })" />
@@ -11062,7 +11199,9 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         <button type="button" :disabled="scheduleBatchStartDisabled" class="rounded-lg bg-teal-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-40" @click="resolveDraftChoice(true)">放弃旧草稿，按这次选的排期重开</button>
       </div>
     </CartonOrderDetailDialog>
-    <CartonScheduleBatchDialog v-model:open="scheduleBatchOpen" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="scheduleBatchSelection" :expected-draft="expectedScheduleDraft" :default-dimension="newPaperDimensionUnit" @saved="scheduleBatchSaved" @remove-source="removeScheduleBatchSource" @close-auto-focus="restoreScheduleBatchFocus" />
+    <CartonScheduleSourceDialog v-if="previewScheduleSource" :key="specialViewerKey" :factory-id="selectedFactoryId"
+      :batch-id="previewScheduleSource.batch_id" :sheet="previewScheduleSource.source_sheet" :row="previewScheduleSource.source_row" :folded="previewScheduleSource.folded" @source="openScheduleSource" @close="previewScheduleSource = null" />
+    <CartonScheduleBatchDialog v-model:open="scheduleBatchOpen" :effective-selection="showScheduleSummary" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="scheduleBatchSelection" :expected-draft="expectedScheduleDraft" :default-dimension="newPaperDimensionUnit" @saved="scheduleBatchSaved" @remove-source="removeScheduleBatchSource" @close-auto-focus="restoreScheduleBatchFocus" />
     <CartonBatchAppendDialog v-model:open="batchAppendOpen" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" :selection="batchAppendSelection" @saved="result => batchOrderSaved(result)" />
     <CartonOrderImportDialog v-model:open="demandImportOpen" :file="demandImportFile" :mode="newImportMode" :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" :identity-key="batchIdentityKey" @saved="result => batchOrderSaved(result, true)" @close-auto-focus="restoreOrderImportFocus" />
     <CartonOrderDetailDialog v-if="specialPreviewRequest" data-testid="special-order-detail-preview" :pinned="false" :title="'订单明细 — ' + specialPreviewRequest.request_no"><CartonSpecialRequests :factory-id="selectedFactoryId" :viewer-key="specialViewerKey" mode="detail" :preview-request="specialPreviewRequest" /></CartonOrderDetailDialog>

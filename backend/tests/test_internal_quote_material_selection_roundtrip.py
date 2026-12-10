@@ -47,6 +47,11 @@ def test_added_material_survives_save_refresh_repeated_save_and_excel(monkeypatc
         engineering = {"molds": [{"mold_id": "resin-mold", "mold_no": "3", "item": "船身左",
             "material_type": material, "net_weight_g": 75, "quantity": 2, "target_output": 14142.8571,
             "machine_code": "18A", "pricing_component_id": "component-01"}]}
+        if grade == "导电":
+            engineering["molds"].extend(
+                {**engineering["molds"][0], "mold_id": f"standard-{i}", "mold_no": str(4 + i),
+                 "item": f"标准件{i + 1}", "material_type": "1#PP"} for i in range(4)
+            )
         save("engineering", engineering)
         before = client.get(base + "/reference-snapshot").json()["snapshot"]
         prices = [{"material": key.split("|", 1)[0], "grade": key.split("|", 1)[1], "price_hkd_lb": value}
@@ -61,6 +66,8 @@ def test_added_material_survives_save_refresh_repeated_save_and_excel(monkeypatc
         assert response.status_code == 200, response.text
         payload = deepcopy(section("molding")["payload"])
         payload["injection_lines"][0].update(material=alias, grade=grade, quantity=3)
+        for other in payload["injection_lines"][1:]:
+            other.update(material="1#PP", grade="7032 E3")
         if existing_grade:
             payload["injection_lines"][0]["material_choice_for"] = ["", "导电PP"]
         if material == "导电PP" and not existing_grade:
@@ -91,6 +98,10 @@ def test_added_material_survives_save_refresh_repeated_save_and_excel(monkeypatc
         assert (row["target_output"], row["quantity"], row["sets"], row["net_weight_g"]) == (14142.8571, 3, 2, 75)
         assert repeated["calculation_status"] == "valid"
         assert repeated["calculation"]["totals"] == selected["calculation"]["totals"]
+        if grade == "导电":
+            assert [r["grade"] for r in repeated["payload"]["injection_lines"]] == ["导电"] + ["7032 E3"] * 4
+            costed = [r for r in repeated["calculation"]["line_breakdown"] if r["kind"] == "injection"]
+            assert len(costed) == 5 and all(Decimal(r["material_price_hkd_lb"]) > 0 for r in costed)
         line = next(line for line in repeated["calculation"]["line_breakdown"] if line["kind"] == "injection")
         assert Decimal(line["material_price_hkd_lb"]) == Decimal(expected_price)
         assert "grade" not in row["engineering_synced_fields"]

@@ -6,7 +6,7 @@ from datetime import date
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import select
-from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch, CartonOrder
+from app.models.carton_procurement import CartonAuditEvent, CartonOrder
 from app.schemas.carton_procurement import CartonOrderCreate, CartonOrderLineCreate
 from app.schemas.carton_quantity import PaperQuantityRule
 from app.services import carton_procurement as core
@@ -58,14 +58,14 @@ def request_content(payload):
 
 
 def source_row(db, factory, source):
-    batch = db.get(CartonImportBatch, source.batch_id)
-    if not batch or batch.factory_id != factory or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
-        raise HTTPException(404, "有效的业务排期批次不存在，请刷新")
-    rows = [r for r in core.import_batch_out(batch).parse_summary.get("rows", [])
-            if isinstance(r, dict) and r.get("source_sheet") == source.source_sheet and r.get("source_row") == source.source_row]
-    if len(rows) != 1:
-        raise HTTPException(404, "排期明细不存在，请刷新")
-    row = rows[0]
+    from app.services.carton_schedule_read import schedule_read
+    with schedule_read(db, factory) as read:
+        batch = read.batch(source.batch_id)
+        if not batch or batch.import_type != "WEEKLY_SCHEDULE" or batch.status == "REJECTED":
+            raise HTTPException(404, "有效的业务排期批次不存在，请刷新")
+        row = read.row_at(batch, source.source_sheet, source.source_row)
+        if row is None:
+            raise HTTPException(404, "排期明细不存在，请刷新")
     code = str(row.get("schedule_customer_code") or "").strip().upper()
     if not code:
         name = " ".join(str(row.get("source_customer_name") or row.get("customer_name") or "").split()).casefold()
@@ -165,8 +165,6 @@ def create(db, payload, user, *, refresh_user, authorize, verify_only=False):
         selected, bodies, scope = [], [], None
         for index, source in enumerate(payload.sources, 1):
             try:
-                if source.batch_id != payload.sources[0].batch_id:
-                    raise HTTPException(422, "只能选择同一批次的排期")
                 row, code, filename = source_row(db, factory, source)
                 ensure_customer_operation(db, user, factory, code)
                 if row.get("schedule_identity_duplicate"):

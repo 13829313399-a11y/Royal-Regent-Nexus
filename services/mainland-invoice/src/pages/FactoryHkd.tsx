@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { LedgerReviewTable } from '@/components/LedgerReviewTable'
 import { HKD_CUSTOMERS, HKD_TPLS, parseHkdRecords, generateHkdFiles } from '@/lib/huakangD.js'
 import { scanHkdLedgerMonths, computeHkdLedgerFills, fillHkdLedgerWorkbook } from '@/lib/hkdLedger.js'
 import { assertOperationAllowed, downloadBuffer, downloadZip } from '@/lib/session.js'
@@ -58,30 +59,46 @@ export default function FactoryHkd() {
   const [mergeNote, setMergeNote] = useState('')
   const [mergeSel, setMergeSel] = useState(new Set())
   const fileRef = useRef(null)
+  const recordUpload = useRef(0)
   const [dragOver, setDragOver] = useState(false)
   // 台账填充与核对（右侧大陆发票区 I日期/J发票号/K金额/M备注）
   const ledgerRef = useRef(null)
+  const ledgerRevision = useRef(0)
   const [ledger, setLedger] = useState(null)            // { name, buffer, months }
   const [ledgerMonthSel, setLedgerMonthSel] = useState(new Set())
+  const [ledgerAllowLeftFallback, setLedgerAllowLeftFallback] = useState(false)
   const [ledgerBusy, setLedgerBusy] = useState(false)
   const [ledgerResult, setLedgerResult] = useState(null) // { fills, stat, anomalies, unfillable, crossMonth, buffer, fileName }
   const [ledgerError, setLedgerError] = useState('')
 
+  const clearLedgerResult = () => {
+    ledgerRevision.current++
+    setLedgerResult(null)
+    setLedgerError('')
+  }
+
   const onPicked = async (fileList) => {
     const f = Array.from(fileList || [])[0]
     if (!f) return
+    const upload = ++recordUpload.current
+    clearLedgerResult()
+    setLedgerAllowLeftFallback(false)
+    setRecord(null)
     setParsed(null); setParseError(''); setResult(null); setGenError(''); setMergeNote('')
     if (!/\.(et|xlsx?|xlsm)$/i.test(f.name)) { setParseError('请上传记录文件（.et / .xls / .xlsx）'); return }
     try {
       const buffer = await f.arrayBuffer()
+      if (upload !== recordUpload.current) return
       const wb = XLSX.read(buffer)
       setRecord({ name: f.name, wb })
     } catch (e) {
-      setParseError(`读取失败：${e && e.message ? e.message : e}`)
+      if (upload === recordUpload.current) setParseError(`读取失败：${e && e.message ? e.message : e}`)
     }
   }
 
   const doParse = () => {
+    if (!record) return
+    clearLedgerResult()
     setParseError(''); setResult(null); setGenError(''); setMergeNote('')
     try {
       const p = parseHkdRecords(record.wb)
@@ -173,18 +190,23 @@ export default function FactoryHkd() {
   const onLedgerUpload = async (fileList) => {
     const f = Array.from(fileList || [])[0]
     if (!f) return
+    clearLedgerResult()
+    setLedgerAllowLeftFallback(false)
+    setLedger(null)
     if (!/\.xlsx?$/i.test(f.name)) { setLedgerError('请上传台账工作簿（.xls 或 .xlsx）'); return }
-    setLedgerError(''); setLedgerResult(null); setLedger(null)
+    const revision = ledgerRevision.current
     try {
       const buffer = await f.arrayBuffer()
-      const { months, factory, titles } = scanHkdLedgerMonths(XLSX.read(buffer))
+      if (revision !== ledgerRevision.current) return
+      const { months, factory, factories, titles, excludedSheets } = scanHkdLedgerMonths(XLSX.read(buffer))
+      if (factories.length > 1) throw new Error('工作簿包含多个厂区的双栏台账，请单独选用华康 D 台账。')
       if (factory && factory !== 'D')
         throw new Error(`这本是华康${factory}的台账（块标题如「${titles[0] ?? ''}」），请到华康${factory}页面填充`)
-      if (!months.length) throw new Error('没识别到月份块标题（应为「…X年Y月份(…大陆发票)」），请确认是华康D台账工作簿')
-      setLedger({ name: f.name, buffer, months })
+      if (!months.length) throw new Error('没识别到华康 D 双栏台账。请使用有月份标题且左右两侧都有发票号、右侧 K 列为金额的工作表。')
+      setLedger({ name: f.name, buffer, months, excludedSheets })
       setLedgerMonthSel(new Set(months))
     } catch (e) {
-      setLedgerError(String(e.message || e))
+      if (revision === ledgerRevision.current) setLedgerError(String(e.message || e))
     }
   }
 
@@ -192,20 +214,34 @@ export default function FactoryHkd() {
     if (!ledger || !parsed || ledgerBusy) return
     if (ledgerMonthSel.size === 0) { setLedgerError('请至少勾选一个月份'); return }
     setLedgerBusy(true); setLedgerError(''); setLedgerResult(null)
+    const revision = ++ledgerRevision.current
     try {
       const operation = await assertOperationAllowed()
+      if (revision !== ledgerRevision.current) return
       // 纯计算（解析结果 + 票面总额公式），不需要重新生成发票工作簿，秒出
       // 重新读取台账，避免重复点击时在已覆写的簿上累积
       const lwb = XLSX.read(ledger.buffer, { cellStyles: true })
-      const res = computeHkdLedgerFills(parsed, lwb, ledgerMonthSel)
+      const res = computeHkdLedgerFills(parsed, lwb, ledgerMonthSel, { allowLeftFallback: ledgerAllowLeftFallback })
       fillHkdLedgerWorkbook(lwb, res.fills)
       const buffer = XLSX.write(lwb, { bookType: 'xlsx', type: 'array' })
       await assertOperationAllowed(operation)
-      setLedgerResult({ ...res, buffer, fileName: ledger.name.replace(/\.xlsx?$/i, '') + '_已填充.xlsx' })
+      if (revision === ledgerRevision.current)
+        setLedgerResult({ ...res, buffer, fileName: ledger.name.replace(/\.xlsx?$/i, '') + '_已填充.xlsx', revision })
     } catch (e) {
       console.error(e)
-      setLedgerError(`台账填充失败：${e && e.message ? e.message : e}`)
+      if (revision === ledgerRevision.current) setLedgerError(`台账填充失败：${e && e.message ? e.message : e}`)
     } finally { setLedgerBusy(false) }
+  }
+
+  const downloadLedger = async () => {
+    if (!ledgerResult?.fills.length) return
+    try {
+      await downloadBlob(ledgerResult.buffer, ledgerResult.fileName, {
+        isCurrent: () => ledgerResult.revision === ledgerRevision.current,
+      })
+    } catch (e) {
+      if (ledgerResult.revision === ledgerRevision.current) setLedgerError(String(e.message || e))
+    }
   }
 
   return (
@@ -458,8 +494,7 @@ export default function FactoryHkd() {
             <CardHeader className="pb-2">
               <CardTitle className="text-base">4. 台账填充与核对（右侧大陆发票区）</CardTitle>
               <CardDescription>
-                上传华康D台账工作簿，按上方解析出的记录自动回填右侧 I日期 / J发票号 / K金额 / M备注，并把勾选月份里所有对不上的逐条提示。
-                只写右侧几列，左侧香港票区一律不动；N 列对账公式按口径自动同步（打折行 =E×折率−L，模款全额行 =E−L）。输出为 .xlsx，公式完整保留。
+                选择台账与月份。右侧已有票号但缺金额时，只补空白资料。未匹配发票和左右票号冲突会列出供核对。
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -473,6 +508,9 @@ export default function FactoryHkd() {
               </div>
               {ledger && (
                 <>
+                  {ledger.excludedSheets.length > 0 && (
+                    <p className="text-xs text-amber-800">已跳过未识别为左右双栏台账的工作表：{ledger.excludedSheets.join('、')}</p>
+                  )}
                   <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-600">
                     <span className="font-medium">填充/核对月份：</span>
                     {ledger.months.map((m) => (
@@ -481,18 +519,23 @@ export default function FactoryHkd() {
                           onChange={(e) => {
                             const next = new Set(ledgerMonthSel)
                             e.target.checked ? next.add(m) : next.delete(m)
-                            setLedgerMonthSel(next); setLedgerResult(null)
+                            setLedgerMonthSel(next); clearLedgerResult()
                           }} />
                         {m}月
                       </label>
                     ))}
-                    <button className="text-teal-700 hover:underline" onClick={() => { setLedgerMonthSel(new Set(ledger.months)); setLedgerResult(null) }}>全选</button>
-                    <button className="text-teal-700 hover:underline" onClick={() => { setLedgerMonthSel(new Set()); setLedgerResult(null) }}>清空</button>
+                    <button className="text-teal-700 hover:underline" onClick={() => { setLedgerMonthSel(new Set(ledger.months)); clearLedgerResult() }}>全选</button>
+                    <button className="text-teal-700 hover:underline" onClick={() => { setLedgerMonthSel(new Set()); clearLedgerResult() }}>清空</button>
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
                     <Button onClick={fillLedger} disabled={ledgerBusy || ledgerMonthSel.size === 0} className="bg-teal-700 hover:bg-teal-800">
                       {ledgerBusy ? '填充并核对中…' : '填充台账右侧并核对'}
                     </Button>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-neutral-600">
+                      <input type="checkbox" className="accent-teal-700" checked={ledgerAllowLeftFallback}
+                        onChange={(e) => { setLedgerAllowLeftFallback(e.target.checked); clearLedgerResult() }} />
+                      缺生成票时按左侧原额回填（仍需核对）
+                    </label>
                   </div>
                 </>
               )}
@@ -505,11 +548,12 @@ export default function FactoryHkd() {
                     <table className="w-full text-sm">
                       <thead className="border-b border-neutral-200 bg-neutral-50/95 text-xs text-neutral-500">
                         <tr>
-                          <th className="px-3 py-2.5 text-left font-medium">台账 sheet</th>
+                          <th className="px-3 py-2.5 text-left font-medium">工作表</th>
                           <th className="px-3 py-2.5 text-right font-medium">按系统填充</th>
                           <th className="px-3 py-2.5 text-right font-medium">按左侧全额填充</th>
-                          <th className="px-3 py-2.5 text-right font-medium">未填（系统无此票）</th>
-                          <th className="px-3 py-2.5 text-right font-medium">已填跳过</th>
+                          <th className="px-3 py-2.5 text-right font-medium">其中补齐</th>
+                          <th className="px-3 py-2.5 text-right font-medium">未填待核对</th>
+                          <th className="px-3 py-2.5 text-right font-medium">保留已填</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -518,20 +562,17 @@ export default function FactoryHkd() {
                             <td className="px-3 py-1.5 text-xs">{sn}</td>
                             <td className="px-3 py-1.5 text-right text-xs tabular-nums">{s.gen}</td>
                             <td className="px-3 py-1.5 text-right text-xs tabular-nums">{s.left}</td>
+                            <td className="px-3 py-1.5 text-right text-xs tabular-nums">{s.repaired}</td>
                             <td className="px-3 py-1.5 text-right text-xs tabular-nums">{s.skip}</td>
-                            <td className="px-3 py-1.5 text-right text-xs tabular-nums">{s.over}</td>
+                            <td className="px-3 py-1.5 text-right text-xs tabular-nums">{s.kept}</td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   </div>
-                  {ledgerResult.skippedFilled > 0 && (
-                    <p className="text-xs text-neutral-400">右侧已填过的行共 {ledgerResult.skippedFilled} 行，已跳过未动。</p>
-                  )}
+                  <LedgerReviewTable rows={ledgerResult.reviewRows} />
                   {[
-                    { list: ledgerResult.anomalies, title: '金额/票号不符', desc: '已按台账口径回填，请人工核对' },
-                    { list: ledgerResult.crossMonth, title: '月份位置不符', desc: '发票年月与所在块不一致，未填，请人工确认' },
-                    { list: ledgerResult.unfillable, title: '台账有、系统没有', desc: '系统记录里没有这些票且左侧不全，未填，请人工确认' },
+                    { list: ledgerResult.anomalies, title: '匹配或金额有差异', desc: '请核对来源和右侧金额' },
                     { list: ledgerResult.onlySys, title: '系统有、台账没有', desc: '记录里有这些票但台账勾选月份块没有对应行，未填，请人工确认' },
                   ].filter((s) => s.list.length > 0).map((s) => (
                     <Alert key={s.title} className="border-amber-200 bg-amber-50/60">
@@ -545,17 +586,11 @@ export default function FactoryHkd() {
                       </AlertDescription>
                     </Alert>
                   ))}
-                  {ledgerResult.anomalies.length === 0 && ledgerResult.crossMonth.length === 0 &&
-                    ledgerResult.unfillable.length === 0 && ledgerResult.onlySys.length === 0 && (
-                    <Alert className="border-teal-200 bg-teal-50/60">
-                      <AlertDescription className="text-xs text-teal-800">勾选月份全部对得上，没有需要人工核对的地方。</AlertDescription>
-                    </Alert>
-                  )}
                   <div className="flex items-center gap-3">
-                    <Button onClick={() => downloadBlob(ledgerResult.buffer, ledgerResult.fileName)} className="bg-teal-700 hover:bg-teal-800">
+                    <Button onClick={downloadLedger} disabled={!ledgerResult.fills.length} className="bg-teal-700 hover:bg-teal-800">
                       下载已填充台账（{ledgerResult.fills.length} 行）
                     </Button>
-                    <span className="text-xs text-neutral-400">.xlsx 格式，公式完整保留</span>
+                    <span className="text-xs text-neutral-500">.xlsx 格式</span>
                   </div>
                 </div>
               )}

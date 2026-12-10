@@ -19,6 +19,7 @@ import CartonPriceReviews from '@/components/CartonPriceReviews.vue'
 import { correctionRow, correctionWorkspace } from '@/components/__tests__/cartonPriceCorrectionsFixture'
 import { quickAsset } from '@/components/__tests__/cartonQuickAssetFixtures'
 import type { CartonDocumentContext } from '@/api/cartonQuickAssets'
+import type { FactoryContextId } from '@/data/enterpriseMock'
 const quick = vi.hoisted(() => ({ list: vi.fn(), document: vi.fn(), sources: vi.fn() }))
 vi.mock('@/api/cartonQuickAssets', async original => ({ ...await original<typeof import('@/api/cartonQuickAssets')>(), cartonQuickAssetsApi: quick }))
 const changesApi = vi.hoisted(() => ({ list: vi.fn(), respond: vi.fn() }))
@@ -47,12 +48,40 @@ vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ can: (permission: strin
 },
   get currentUser() { return authState.currentUser }, get authorizationVersion() { return authState.authorizationVersion },
   get sessionVersion() { return authState.sessionVersion }, get authzMode() { return authState.authzMode } }) }))
-vi.mock('@/stores/app', () => ({ useAppStore: () => ({ activeProductionFactory: { id: 'huaxing' } }) }))
+const appState = vi.hoisted(() => ({
+  activeFactoryId: 'huaxing' as FactoryContextId,
+  activeProductionFactory: { id: 'huaxing' },
+}))
+vi.mock('@/stores/app', () => ({ useAppStore: () => appState }))
 vi.mock('vue-router', () => ({ useRoute: () => routeState, useRouter: () => router, RouterLink: { name: 'RouterLink', props: ['to'], template: '<a><slot /></a>' } }))
 function fixture(): PortalWorkspace {
   return { factory_id: 'huaxing', supplier_name: '河源东康', orders: [{ id: 'ORDER-A', order_no: 'ORDER-A', customer_name: 'Dickie', contract_no: 'SC-A', customer_po: 'PO-A', item_no: 'ITEM-A', product_name: '产品', status: 'PENDING_SUPPLIER', issue_id: 'ISSUE-A', document_no: 'ORDER-A-P00', order_date: '2026-09-10', planned_date: '2026-09-25', awaiting_issue: false, attachments: [], lines: ['外箱', '平卡'].map((name, index) => ({ id: `LINE-${index}`, line_no: index+1, child_no: `ORDER-A/0${index+1}`, packaging_type: name, paper_quality: 'A33', specification: '10*20', dimension_unit: 'cm', unit: index ? '张' : '个', required_quantity: '100', received_quantity: '0', in_transit_quantity: '0', remaining_to_ship: '100', accepted: true, commitment_revision: 1, promised_date: '2026-09-25' })) }], shipments: [{ id: 'SHIP-A', delivery_note_no: 'DN-A', delivery_date: '2026-09-21', status: 'SENT', revision: 1, created_at: '', confirmed_at: '', acceptance_date: null, acceptance_lines: [], lines: [0,1].map(index => ({ id: `SL-${index}`, order_line_id: `LINE-${index}`, order_no: 'ORDER-A', contract_no: 'SC-A', customer_po: 'PO-A', item_no: 'ITEM-A', customer_name: 'Dickie', child_no: `ORDER-A/0${index+1}`, packaging_type: index ? '平卡' : '外箱', paper_quality: 'A33', specification: '10*20', unit: '个', quantity: '10', unit_price: '2', delivery_unit_price: '2', currency: 'CNY' })) }] }
 }
 const options = { global: { stubs: { AccountMenu: true, NotificationCenter: true, RouterLink: { template: '<a><slot /></a>' }, CartonReceiptAllocations: true } } }
+
+it.each(['huakang-a', 'huakang-b', 'group'] as const)(
+  'returns to the PMC portal with the current %s factory context, independent of supplier filters',
+  async (factory) => {
+    const previousFactory = appState.activeFactoryId
+    appState.activeFactoryId = factory
+    const wrapper = mount(CartonSupplierView, {
+      global: {
+        stubs: {
+          ...options.global.stubs,
+          RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
+        },
+      },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.get('a[aria-label="返回 PMC / 仓管模块"]').attributes('href'))
+        .toBe(`/modules/pmc-warehouse?factory=${factory}`)
+    } finally {
+      wrapper.unmount()
+      appState.activeFactoryId = previousFactory
+    }
+  },
+)
 
 it('keeps rush orders first under each supplier order sort', async () => {
   const data = fixture(), original = data.orders[0]!

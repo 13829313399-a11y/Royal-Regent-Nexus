@@ -1,47 +1,44 @@
 {
-  "name": "web",
+  "name": "indonesia-shipping-web",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
-    "lint": "eslint .",
+    "build": "vue-tsc -b && vite build",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.app.json",
     "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {
-    "@ant-design/icons": "^6.2.5",
-    "@ant-design/pro-components": "^2.8.10",
-    "@ant-design/v5-patch-for-react-19": "^1.0.3",
-    "antd": "^5.29.3",
-    "axios": "^1.17.0",
-    "buffer": "^6.0.3",
+    "vue": "^3.5.38",
+    "vue-router": "^5.1.0",
+    "tailwindcss": "^4.3.1",
+    "@tailwindcss/vite": "^4.3.1",
+    "reka-ui": "^2.10.0",
+    "@lucide/vue": "^1.21.0",
+    "@tanstack/vue-virtual": "^3.13.35",
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.6.0",
+    "dayjs": "^1.11.0",
+    "axios": "^1.18.1",
     "jszip": "^3.10.1",
-    "react": "^19.2.6",
-    "react-dom": "^19.2.6",
-    "react-router-dom": "^7.16.0",
+    "buffer": "^6.0.3",
     "xlsx": "file:vendor/xlsx-0.20.3.tgz",
     "xlsx-js-style": "^1.2.0"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "@types/node": "^24.12.3",
-    "@types/react": "^19.2.14",
-    "@types/react-dom": "^19.2.3",
-    "@vitejs/plugin-react": "^6.0.1",
+    "@vitejs/plugin-vue": "^6.0.7",
+    "vue-tsc": "^3.3.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.1.0",
+    "vitest": "^4.1.9",
+    "@vue/test-utils": "^2.4.11",
+    "jsdom": "^29.1.1",
     "@xmldom/xmldom": "^0.9.10",
-    "eslint": "^10.3.0",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "eslint-plugin-react-refresh": "^0.5.2",
-    "globals": "^17.6.0",
-    "typescript": "~6.0.2",
-    "typescript-eslint": "^8.59.2",
-    "vite": "^8.0.12",
-    "vitest": "^4.0.16"
+    "@types/node": "^26.0.1"
   },
   "overrides": {
-    "form-data": "4.0.6",
-    "path-to-regexp": "8.4.0"
+    "form-data": "4.0.6"
   }
 }

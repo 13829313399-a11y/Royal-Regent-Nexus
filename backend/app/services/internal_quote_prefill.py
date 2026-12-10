@@ -237,10 +237,16 @@ def _inherited_part_target(value: object, parent: object) -> object:
     return value
 
 
-def _huadeng_part_sources(molds: list[dict[str, Any]], factory_id: str) -> list[dict[str, Any]]:
-    """Expand only explicitly imported Huadeng groups; never migrate old molds."""
+def _molding_sources(molds: list[dict[str, Any]], factory_id: str) -> list[dict[str, Any]]:
+    """Project imported EDU production groups and Huadeng parts into individual injection rows."""
     sources = []
     for mold_index, mold in enumerate(molds):
+        if factory_id == 'huaxing' and mold.get('edu_runs'):
+            for run in mold['edu_runs']:
+                if run.get('reference_only'):
+                    continue
+                sources.append({**mold, **run, 'mold_id': f"{mold.get('mold_id') or mold.get('mold_no')}/edu/{run['id']}", 'legacy_source_key': '', '_edu_run': True})
+            continue
         if factory_id != "huadeng" or mold.get("molding_profile") != "huadeng_parts_v1":
             sources.append(mold)
             continue
@@ -308,7 +314,7 @@ def prefill_molding_from_engineering(
     source_rows = engineering_payload.get("molds", [])
     existing_rows = molding_payload.get("injection_lines", [])
     molds = [row for row in source_rows if isinstance(row, dict)] if isinstance(source_rows, list) else []
-    molds = _huadeng_part_sources(molds, factory_id)
+    molds = _molding_sources(molds, factory_id)
     existing = [deepcopy(row) for row in existing_rows if isinstance(row, dict)] if isinstance(existing_rows, list) else []
     if not molds and not existing:
         # Opening/recalculating a new quote must not manufacture an empty input
@@ -448,6 +454,11 @@ def prefill_molding_from_engineering(
             row["labor_job_id"] = f"mold-id:{source['mold_id']}/job:" + (source["_part_id"] if row["engineering_labor_mode"] == "transfer" else "shared")
             if existing_index is None:
                 row["remark"] = _text(source.get("remark"))
+        if source.get('_edu_run'):
+            row['edu_run'] = True
+            row['edu_theoretical_output'] = source.get('theoretical_output', 0)
+            if existing_index is None:
+                row['remark'] = source.get('remark', '')
         row["engineering_parts"] = deepcopy(source.get("parts", []))
         row.pop("engineering_source_missing", None)
 
@@ -525,7 +536,17 @@ def prefill_molding_from_engineering(
             sync_positive("quantity", 1)
         source_machine_code = _canonical_machine_code(source.get("machine_code"))
         selected_machine_code = _text(row.get("machine_code"))
-        if source_machine_code:
+        if source.get("_edu_run"):
+            # A saved Molding choice takes precedence over the imported default.
+            last_default = _text(row.get("engineering_machine_hint"))
+            if not selected_machine_code or selected_machine_code in (last_default, source_machine_code):
+                if selected_machine_code != source_machine_code:
+                    row["machine_name"] = ""
+                row["machine_code"] = source_machine_code
+                if source_machine_code:
+                    synced_fields.append("machine_code")
+            row["engineering_machine_hint"] = source_machine_code
+        elif source_machine_code:
             if selected_machine_code and ((source.get("_part_id") and row.get("engineering_machine_hint") == source_machine_code) or _machine_selection_matches(
                 source_machine_code,
                 selected_machine_code,

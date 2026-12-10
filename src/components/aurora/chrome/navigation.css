@@ -1,0 +1,553 @@
+/* The link remains stationary. Only its artwork travels towards the viewer. */
+html body .app-shell[data-home-experience='aurora-v5'] {
+  --dn-ease: cubic-bezier(0.19, 0.87, 0.26, 1.12);
+  --dn-rise: perspective(340px) translate3d(calc(var(--dx, 0) * 2px), -2px, 44px)
+    rotateX(calc(var(--dy, 0) * -12deg)) rotateY(calc(var(--dx, 0) * 18deg)) scale(1.18);
+  & .dn-seal {
+    position: absolute;
+    left: 75%;
+    top: 50%;
+    translate: -50% -50%;
+    height: 100%;
+    aspect-ratio: 1;
+    filter: drop-shadow(0 14px 14px #001b17a6);
+    pointer-events: none;
+  }
+  & :is(.dn-seal, .dn-piece) > :is(img, canvas),
+  & .st-board .av-tile .dn-piece > img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: contain;
+    transform: none;
+    filter: none;
+    transition: none;
+    pointer-events: none;
+  }
+  & .dn-seal > img {
+    transform: perspective(640px) rotateY(calc(var(--turn, 0) * 18deg))
+      rotateX(calc(var(--pitch, 0) * -13deg)) scale(calc(1 + var(--spread, 0) * 0.14));
+  }
+  & :is(.dn-seal, .dn-piece) > canvas {
+    visibility: hidden;
+  }
+  & :is(.dn-seal[data-live], .dn-piece[data-frame]:not([data-frame='0'])) {
+    & > canvas {
+      visibility: visible;
+    }
+    & > img {
+      visibility: hidden;
+    }
+  }
+  & .st-board .av-tile:hover .dn-piece > img {
+    transform: none;
+  }
+  & .dn-piece {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  & .st-board .av-tile:is(:hover, :focus-visible) {
+    transform: none;
+    translate: none;
+  }
+  & .st-board .av-tile {
+    overflow: visible;
+    transform: none;
+    transition:
+      border-color 0.24s,
+      background 0.24s,
+      box-shadow 0.24s;
+  }
+  & .st-board .av-tile .av-icon {
+    overflow: visible;
+    position: relative;
+    z-index: 1;
+    transition: transform 0.38s var(--dn-ease);
+  }
+  /* A soft contact shadow moves with the model without filtering each canvas frame. */
+  & .st-board .av-tile .av-icon:has(.dn-piece)::before {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    inset: 68% 3% -4%;
+    background: radial-gradient(ellipse closest-side, #12355042, #12355012 58%, transparent);
+    pointer-events: none;
+  }
+  /* Horizontal shortcuts need room on both sides when the mould opens. */
+  & .st-board .av-launch:not(.st-offices) .av-tile .av-icon {
+    margin-inline: 5px 10px;
+    --tile-depth: 32px;
+    --tile-scale: 1.08;
+  }
+  & .st-board .st-offices .av-tile .av-icon {
+    width: 76px;
+    height: 76px;
+    background: none;
+    border: 0;
+    box-shadow: none;
+  }
+  & .st-board .av-tile:is([data-aim]:hover, :focus-visible) {
+    border-color: #9acac0;
+    box-shadow:
+      inset 0 1px white,
+      0 9px 26px -10px #164b4240;
+  }
+  & .sidebar-surface.sidebar-scrollbar {
+    --dn-row: clamp(40px, calc((100dvh - 157px) / 12), 52px);
+    scrollbar-width: thin;
+    scrollbar-color: #254a5426 transparent;
+    background: linear-gradient(165deg, #ffffffed, #f6fbfbd9);
+    box-shadow:
+      inset 0 1px #fff,
+      0 10px 34px -18px #0e484630;
+  }
+  & .sidebar-surface .home-sidebar-track {
+    padding: 10px;
+    position: relative;
+    overflow: visible;
+  }
+  & .sidebar-surface .home-sidebar-track > div,
+  & .sidebar-surface .home-sidebar-track nav {
+    margin: 0;
+    padding: 0;
+  }
+  & .sidebar-surface .home-sidebar-track .sidebar-group-label {
+    display: none;
+  }
+  & .sidebar-surface .home-sidebar-track > div:has(a[href='/workbench']) {
+    margin-top: 7px;
+    padding-top: 7px;
+    border-top: 1px solid #173a421a;
+  }
+  & .sidebar-surface .sidebar-nav-link {
+    overflow: visible;
+    isolation: isolate;
+    margin: 0;
+    height: var(--dn-row);
+    gap: 12px;
+    padding-inline: 12px;
+    border-radius: 13px;
+    background: transparent;
+    color: #233d48;
+    font-size: 14px;
+    font-weight: 520;
+    letter-spacing: 0.01em;
+    transform: none;
+  }
+  & .sidebar-surface .sidebar-nav-link:not([aria-current]):hover {
+    background: #e7f3f2bb;
+    color: #004b40;
+  }
+  & .sidebar-surface .sidebar-nav-link[aria-current='page'] {
+    color: #004f42;
+    font-weight: 710;
+  }
+  & .sidebar-surface .home-sidebar-indicator {
+    border-radius: 13px;
+    background: linear-gradient(110deg, #c5ede0, #e2f6ef);
+    box-shadow:
+      inset 0 0 0 1px #16856320,
+      inset 0 1px #ffffffd9;
+  }
+  & .sidebar-surface .home-sidebar-indicator::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 27%;
+    bottom: 27%;
+    width: 3px;
+    border-radius: 2px;
+    background: #00846b;
+  }
+  & .sidebar-surface .sidebar-nav-link .sidebar-nav-icon {
+    position: relative;
+    overflow: visible;
+    width: 32px;
+    height: 32px;
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+    transform: none;
+  }
+  & .dn-mini {
+    display: block;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    max-width: none;
+    object-fit: contain;
+    pointer-events: none;
+    filter: drop-shadow(0 2px 2px #102c3824);
+  }
+  & .dn-symbol {
+    width: 27px;
+    height: 27px;
+    background: center/contain no-repeat;
+  }
+  & .dn-symbol[data-icon='work'] {
+    background-image: url('./art/work.svg');
+  }
+  & .dn-symbol[data-icon='people'] {
+    background-image: url('./art/people.svg');
+  }
+  & .dn-symbol[data-icon='key'] {
+    background-image: url('./art/key.svg');
+  }
+  & .sidebar-surface .av-nav-head {
+    display: none;
+  }
+  @media (min-width: 1280px) {
+    & .sidebar-surface .av-nav-head {
+      display: flex;
+      position: absolute;
+      top: calc(10px + (var(--dn-row) - 32px) / 2);
+      right: 11px;
+      align-items: center;
+      justify-content: center;
+      z-index: 3;
+      height: 32px;
+      margin: 0;
+      padding: 0;
+      border: none;
+    }
+    & .sidebar-surface .av-nav-head button {
+      display: grid;
+      place-items: center;
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      color: #48676e;
+      background: transparent;
+      border: 0;
+      border-radius: 10px;
+    }
+    & .sidebar-surface .av-nav-head button:hover {
+      background: #dcece9;
+      color: #00604d;
+    }
+    &:not([data-rail]) .home-sidebar-track > div:first-of-type nav a:first-child {
+      width: calc(100% - 37px);
+    }
+    &[data-rail] .sidebar-surface .av-nav-head {
+      position: static;
+      flex: none;
+      margin: 8px auto 0;
+    }
+    &[data-rail] .sidebar-surface {
+      --dn-row: clamp(40px, calc((100dvh - 197px) / 12), 52px);
+    }
+    &[data-rail] .sidebar-surface .sidebar-nav-link {
+      justify-content: center;
+      padding-inline: 0;
+    }
+  }
+  @media (min-width: 1024px) and (max-width: 1279px) {
+    & .sidebar-surface .sidebar-nav-link {
+      justify-content: center;
+      padding-inline: 0;
+    }
+  }
+  @media (max-width: 1023px) {
+    & .sidebar-surface {
+      --dn-row: 48px;
+    }
+  }
+  & header.topbar-surface {
+    background: linear-gradient(110deg, #fff 10%, #f6fcfaee 55%, #fff);
+    border-bottom: 1px solid #124d4121;
+    box-shadow:
+      0 3px 16px -7px #12373726,
+      inset 0 -1px #fff;
+  }
+  & .topbar-surface a.rr-brand-link > span:first-child {
+    overflow: visible;
+  }
+  & .topbar-surface .topbar-factory-slot > div {
+    background: linear-gradient(#eaf1f1, #f4f8f7);
+    box-shadow:
+      inset 0 1px 3px #0d393514,
+      0 1px white;
+    border-color: #19374012;
+    border-radius: 17px;
+  }
+
+  /* Keep every glyph on the same baseline. Move the color boundary in sync with
+    the selection, so a white label is only visible over the dark glass. */
+  & .topbar-surface .topbar-factory-slot > div {
+    --slide: 0.42s cubic-bezier(0.2, 0.86, 0.25, 1);
+  }
+  & .topbar-surface .topbar-factory-slot > div::before {
+    background: linear-gradient(163deg, #159982, #00755e 43%, #004d43 100%);
+    box-shadow:
+      inset 0 1px 1px #baffeead,
+      inset 0 0 0 1px #003e3947,
+      inset 0 -2px 4px #002b3033,
+      0 3px 7px -2px #004c457a;
+    transition: transform var(--slide);
+  }
+  & .topbar-surface .topbar-factory-slot > div::after {
+    content: '';
+    position: absolute;
+    inset: 4px auto 4px 4px;
+    width: calc((100% - 8px) / 7);
+    border-radius: 12px;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 52% 11% at 50% 100%, #74ffe9a6, transparent),
+      linear-gradient(115deg, transparent 20%, #ffffff0a 47%, transparent 53%);
+    transform: translateX(calc(100% * var(--av-index)));
+    transition: transform var(--slide);
+  }
+  & .topbar-surface .topbar-factory-slot button.topbar-factory-button[aria-pressed] {
+    padding: 0;
+    min-width: clamp(58px, 4.72vw, 78px);
+    position: relative;
+    font-weight: 600;
+    transform: none;
+    translate: none;
+    text-shadow: none;
+    color: #28434d;
+    background: transparent;
+    box-shadow: none;
+    transition: none;
+  }
+  & .topbar-surface .topbar-factory-slot button.topbar-factory-button[aria-pressed='false']:hover {
+    background: radial-gradient(ellipse at calc(50% + var(--dx, 0) * 34%) 100%, #32d5b62b, transparent 80%);
+    box-shadow: inset 0 -2px #10977d69;
+  }
+  & .topbar-surface .topbar-factory-slot button.topbar-factory-button[aria-pressed='true'] {
+    color: white;
+  }
+  & .topbar-surface .dn-factory-label {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    font: inherit;
+    transform: none;
+    text-shadow: none;
+    white-space: nowrap;
+  }
+  @supports (background-clip: text) {
+    & .topbar-surface .dn-factory-label {
+      background-color: #28434d;
+      background-image: linear-gradient(
+        90deg,
+        #28434d 0 33.333333%,
+        white 33.333333% 66.666667%,
+        #28434d 66.666667%
+      );
+      background-size: 300% 100%;
+      background-repeat: no-repeat;
+      background-position: calc(50% + (var(--dn-index) - var(--av-index)) * 50%) 0;
+      background-clip: text;
+      color: transparent;
+      transition: background-position var(--slide);
+    }
+  }
+  & .home-sidebar-indicator .dn-arrive {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  & .home-sidebar-indicator .dn-arrive::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 16%, #ffffffa6 49%, transparent 83%);
+    transform: translateX(106%);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    &:not([data-home-motion='off']) .home-sidebar-indicator[data-moving='true'] .dn-arrive::before {
+      animation: dn-arrive 0.56s 0.09s cubic-bezier(0.19, 0.7, 0.32, 1) both;
+    }
+  }
+  &[data-home-motion='off'] .topbar-surface .topbar-factory-slot > div {
+    --slide: 0s;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    & .topbar-surface .topbar-factory-slot > div {
+      --slide: 0s;
+    }
+  }
+  @media (forced-colors: active) {
+    & .topbar-surface .dn-factory-label {
+      color: ButtonText;
+      background: none;
+    }
+    & .topbar-surface .topbar-factory-button[aria-pressed='true'] {
+      outline: 2px solid Highlight;
+      outline-offset: -3px;
+    }
+  }
+
+  & .topbar-surface .av-search {
+    background: #fff;
+    border-color: #183e4629;
+    box-shadow:
+      inset 0 1px 3px #1938410b,
+      0 1px #fff;
+    color: #334f56;
+  }
+  &
+    .topbar-surface
+    :is(
+      .av-search,
+      .nc-bell,
+      .connect-message-entry,
+      .account-menu__trigger,
+      .av-factory-trigger,
+      [data-testid='topbar-member-directory-slot'] > button
+    ) {
+    border-radius: 13px;
+  }
+  &
+    .topbar-surface
+    :is(.nc-bell, .connect-message-entry, [data-testid='topbar-member-directory-slot'] > button) {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  &
+    .topbar-surface
+    :is(
+      .av-search,
+      .nc-bell,
+      .connect-message-entry,
+      .account-menu__trigger,
+      .av-factory-trigger,
+      [data-testid='topbar-member-directory-slot'] > button
+    ):is(:hover, :focus-visible) {
+    background: #eaf6f2;
+    border-color: #14857639;
+    color: #00564a;
+  }
+  & .topbar-surface :is(.nc-bell, .connect-message-entry) {
+    position: relative;
+    overflow: visible;
+  }
+  & .topbar-surface :is(.nc-bell, .connect-message-entry) > svg,
+  & [data-testid='topbar-member-directory-slot'] > button > .relative.grid > svg {
+    opacity: 0;
+  }
+  & :is(.av-search, .st-cover button, .av-factory-trigger) > svg:first-child {
+    display: none;
+  }
+  & .topbar-surface :is(.nc-bell, .connect-message-entry)::before,
+  & [data-testid='topbar-member-directory-slot'] > button > .relative.grid::before,
+  & :is(.av-search, .st-cover button, .av-factory-trigger)::before {
+    content: '';
+    display: block;
+    flex: none;
+    width: 24px;
+    height: 24px;
+    background: center/contain no-repeat url('./art/search.svg');
+    pointer-events: none;
+  }
+  & .topbar-surface :is(.nc-bell, .connect-message-entry)::before,
+  & [data-testid='topbar-member-directory-slot'] > button > .relative.grid::before {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    translate: -50% -50%;
+  }
+  & .topbar-surface .nc-bell::before {
+    background-image: url('./art/bell.svg');
+  }
+  & .topbar-surface .connect-message-entry::before {
+    background-image: url('./art/chat.svg');
+  }
+  & [data-testid='topbar-member-directory-slot'] > button > .relative.grid::before {
+    background-image: url('./art/people.svg');
+  }
+  & .topbar-surface .av-factory-trigger::before {
+    background-image: url('./art/site.svg');
+  }
+  & :is(.sidebar-surface, .topbar-surface, .st-cover) :is(button, a):focus-visible {
+    outline: 2px solid #008773;
+    outline-offset: 1px;
+  }
+  & :is(.topbar-surface, .sidebar-surface, .st-cover) :is(a, button) {
+    & .dn-mini,
+    &.av-search::before,
+    &.nc-bell::before,
+    &.connect-message-entry::before,
+    &.av-factory-trigger::before,
+    & > .relative.grid::before,
+    &.account-menu__trigger > :first-child,
+    &.rr-brand-link img,
+    & > svg:only-child,
+    &:is(.st-cover button)::before {
+      transition:
+        transform 0.32s var(--dn-ease),
+        filter 0.27s;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    &:not([data-home-motion='off']) {
+      & .st-board .av-tile:is([data-aim]:hover, :focus-visible) .av-icon {
+        transform: perspective(420px) translate3d(calc(var(--dx, 0) * 3px), -6px, var(--tile-depth, 70px))
+          rotateY(calc(var(--dx, 0) * 20deg)) rotateX(calc(var(--dy, 0) * -14deg))
+          scale(var(--tile-scale, 1.16));
+      }
+      &
+        :is(.topbar-surface, .sidebar-surface, .st-cover)
+        :is(a, button):is([data-aim]:hover, :focus-visible) {
+        & .dn-mini,
+        &.av-search::before,
+        &.nc-bell::before,
+        &.connect-message-entry::before,
+        &.av-factory-trigger::before,
+        & > .relative.grid::before,
+        &.account-menu__trigger > :first-child,
+        &.rr-brand-link img,
+        & > svg:only-child,
+        &:is(.st-cover button)::before {
+          transform: var(--dn-rise);
+          filter: drop-shadow(0 5px 3px #00273538);
+        }
+      }
+    }
+  }
+  @media (min-width: 1536px) {
+    &
+      [data-testid='topbar-member-directory-slot']
+      > button:not(:has(> span:first-child.hidden > *))
+      > .relative.grid {
+      display: grid;
+    }
+    & [data-testid='topbar-member-directory-slot'] > button > span.hidden[aria-hidden='true']:empty {
+      display: none;
+    }
+  }
+  @media (min-width: 1280px) and (max-height: 745px) {
+    & .st-board .st-offices .av-tile {
+      padding-block: 7px 8px;
+      gap: 2px;
+    }
+  }
+  @media (max-width: 600px) {
+    & .dn-seal {
+      width: 44%;
+      height: auto;
+      left: 79%;
+      top: 43%;
+    }
+  }
+}
+
+@keyframes dn-arrive {
+  from {
+    transform: translateX(-106%);
+  }
+  to {
+    transform: translateX(106%);
+  }
+}

@@ -29,10 +29,12 @@ def client(monkeypatch):
     authz = importlib.import_module('app.services.business_authz')
     get_db = importlib.import_module('app.db').get_db
     audit = importlib.import_module('app.models.customer_order').CustomerOrderExportAudit
+    workbook = importlib.import_module('app.models.buzzbee_schedule').BuzzBeeScheduleBook
     monkeypatch.setattr(authz.settings, 'authz_mode', 'enforce')
     monkeypatch.setattr(authz, 'add_auth_audit', lambda *a, **k: None)
     database = create_engine('sqlite://', poolclass=StaticPool, connect_args={'check_same_thread': False})
     audit.__table__.create(database)
+    workbook.__table__.create(database)
     app = FastAPI()
     app.include_router(api.router)
     with Session(database) as session:

@@ -10,6 +10,7 @@ import {
   type ApiInternalQuoteDashboard,
   type ApiInternalQuoteExport,
   type ApiInternalQuoteImportPreview,
+  type PaintingAllocations,
   type ApiInternalQuotePricingBaseline,
   type ApiInternalQuoteReferenceSet,
   type ApiInternalQuoteSection,
@@ -1615,8 +1616,8 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         if (generation === this.factoryContextGeneration) this.fileBusy = false
       }
     },
-    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string) {
-      return this.performFileOperation(() => internalQuoteApi.previewImport(quoteId, importType, file, draft, replaceAttachmentId))
+    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string, eduCompanion?: File) {
+      return this.performFileOperation(() => internalQuoteApi.previewImport(quoteId, importType, file, draft, replaceAttachmentId, eduCompanion))
     },
     paintingSources(quoteId: string) {
       return this.performFileOperation(() => internalQuoteApi.paintingSources(quoteId))
@@ -1639,14 +1640,18 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
     ) {
       triggerDownload(await this.performFileOperation(() => internalQuoteApi.downloadImportTemplate(quoteId, importType)), fileName)
     },
+    confirmPaintingAllocations(quoteId: string, batchId: string, revision: number, allocations: PaintingAllocations) {
+      return this.executeMutation(quoteId, () => internalQuoteApi.confirmImport(quoteId, batchId, revision, undefined, undefined, allocations))
+    },
     confirmImport(
       quoteId: string,
       batchId: string,
       revision: number,
       componentAssignments?: Record<string, string>,
       electronicQuoteTarget?: string,
+      sewingSheet?: string,
     ) {
-      return this.executeMutation(quoteId, () => internalQuoteApi.confirmImport(quoteId, batchId, revision, componentAssignments, electronicQuoteTarget))
+      return this.executeMutation(quoteId, () => internalQuoteApi.confirmImport(quoteId, batchId, revision, componentAssignments, electronicQuoteTarget, undefined, sewingSheet))
     },
     uploadAttachment(quoteId: string, sectionCode: InternalQuoteSectionCode, file: File) {
       return this.executeMutation(quoteId, () => internalQuoteApi.uploadAttachment(quoteId, sectionCode, file))

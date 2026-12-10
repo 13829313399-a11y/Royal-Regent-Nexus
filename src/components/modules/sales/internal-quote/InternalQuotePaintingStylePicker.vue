@@ -10,7 +10,7 @@ defineEmits<{ select: [styleRow: number] }>()
     <span>{{ product || '当前产品' }}采用的喷油款式</span>
     <select aria-label="本款采用的喷油报价" :value="preview.painting_style_row ?? ''" :disabled="disabled" @change="$emit('select', Number(($event.target as HTMLSelectElement).value))">
       <option value="" disabled>请选择喷油款式</option>
-      <option v-for="style in preview.painting_options" :key="style.row" :value="style.row">{{ [style.code, style.name].filter(Boolean).join(' · ') }}（第 {{ style.row }} 行）</option>
+      <option v-for="style in preview.painting_options" :key="style.row" :value="style.row">{{ [style.code, style.name].filter(Boolean).join(' · ') }}（{{ style.sheet_name ? style.sheet_name + " · " : "" }}第 {{ style.source_row ?? style.row }} 行）</option>
     </select>
     <small v-if="preview.painting_style_row">所选工序总报价 HKD {{ preview.diff_summary.painting_total_hkd }}，确认后按明细核价。</small>
   </label>

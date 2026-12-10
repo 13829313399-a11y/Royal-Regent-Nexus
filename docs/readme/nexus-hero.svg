@@ -1,49 +1,108 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="352" viewBox="0 0 1280 352" role="img" aria-labelledby="title desc">
-  <title id="title">Royal Regent Nexus</title>
-  <desc id="desc">An enterprise operations platform. Six factory sites, connected workflows and governed access, represented by a central network.</desc>
+<svg id="still" xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="title desc">
+  <title id="title">Royal Regent Nexus · 集团运营与协同平台</title>
+  <desc id="desc">集团双 R 标识与六厂相连。01 华康 A，02 华康 B，03 华康 C，04 华康 D，05 华登，06 华兴。光点表示协作关系，不反映在线状态。</desc>
+  <style>
+    text{font-family:'Segoe UI',Arial,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif}
+    .site{font-size:20px;font-weight:600;fill:#e6fcf6}
+    .id{font:16px 'SFMono-Regular',Consolas,'Liberation Mono',monospace;fill:#68eac6;letter-spacing:1px}
+    .breathe{animation:light 5s ease-in-out infinite}
+    @keyframes light{50%{opacity:.4}}
+    .orbit{animation:turn 12s linear infinite}
+    .inner{animation:turn 8s linear infinite reverse}
+    @keyframes turn{to{transform:rotate(60deg)}}
+    svg:target *{animation:none!important}svg:target .motion{display:none}
+    @media (prefers-reduced-motion:reduce){*{animation:none!important}.motion{display:none}}
+  </style>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#071a20"/><stop offset=".55" stop-color="#0b3036"/><stop offset="1" stop-color="#071921"/></linearGradient>
-    <radialGradient id="glow"><stop stop-color="#25b8a5" stop-opacity=".28"/><stop offset="1" stop-color="#25b8a5" stop-opacity="0"/></radialGradient>
-    <linearGradient id="line" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#226d71"/><stop offset="1" stop-color="#83efcf"/></linearGradient>
-    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" stroke="#91d8d6" stroke-opacity=".07" fill="none"/></pattern>
-    <clipPath id="clip"><rect x="1" y="1" width="1278" height="350" rx="20"/></clipPath>
+    <linearGradient id="bg" x2="1" y2=".35"><stop stop-color="#06161c"/><stop offset="1" stop-color="#0b2d34"/></linearGradient>
+    <radialGradient id="aura"><stop stop-color="#5ae6c1" stop-opacity=".34"/><stop offset=".5" stop-color="#2fd6af" stop-opacity=".11"/><stop offset="1" stop-color="#2fd6af" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse"><path d="M36 0H0V36" fill="none" stroke="#9ef5dc" stroke-opacity=".083"/><circle r="1.3" fill="#9ef5dc" opacity=".22"/></pattern>
+    <clipPath id="panel"><rect x="1" y="1" width="1278" height="358" rx="22"/></clipPath>
+    <linearGradient id="mint" x2=".15" y2="1"><stop stop-color="#caffeb"/><stop offset="1" stop-color="#5ae6c1"/></linearGradient>
+    <linearGradient id="pearl" x2=".38" y2="1"><stop stop-color="white"/><stop offset=".46" stop-color="#ddfff2"/><stop offset=".54" stop-color="#c5f7e6"/><stop offset="1" stop-color="#85dcbf"/></linearGradient>
+    <linearGradient id="darkR"><stop stop-color="#03371f"/><stop offset=".55" stop-color="#004a2a"/><stop offset="1" stop-color="#075f36"/></linearGradient>
+    <linearGradient id="greenR"><stop stop-color="#00a944"/><stop offset=".52" stop-color="#00bd4f"/><stop offset="1" stop-color="#05cf63"/></linearGradient>
+    <linearGradient id="specular"><stop stop-color="white" stop-opacity="0"/><stop offset=".47" stop-color="white" stop-opacity=".28"/><stop offset=".53" stop-color="white" stop-opacity=".94"/><stop offset=".6" stop-color="white" stop-opacity=".43"/><stop offset="1" stop-color="white" stop-opacity="0"/></linearGradient>
+    <clipPath id="headline"><text x="57" y="139" font-size="80" font-weight="700" letter-spacing="-3.8">Royal Regent</text><text x="55" y="231" font-size="101" font-weight="700" letter-spacing="-3.8">Nexus</text></clipPath>
+    <!-- Original outlines from public/brand/huadeng_group_dynamic_logo.svg. One uniform scale for both paths. -->
+    <path id="right" d="M 658 163 L 658 192 L 677 202 L 702 220 L 736 253 L 759 284 L 770 303 L 781 328 L 951 328 L 976 334 L 989 340 L 1001 348 L 1022 369 L 1034 389 L 1040 406 L 1043 421 L 1044 439 L 1041 462 L 1035 482 L 1024 505 L 1010 525 L 992 543 L 974 556 L 959 563 L 943 567 L 762 567 L 742 599 L 713 634 L 713 637 L 997 922 L 1291 922 L 1291 920 L 1075 707 L 1076 702 L 1104 684 L 1142 651 L 1173 615 L 1191 588 L 1206 559 L 1217 532 L 1227 496 L 1233 455 L 1233 409 L 1227 369 L 1220 343 L 1208 312 L 1191 281 L 1173 256 L 1141 223 L 1107 198 L 1063 177 L 1022 166 L 996 163 Z"/>
+    <path id="left" d="M 195 164 L 195 327 L 503 327 L 521 330 L 536 335 L 551 343 L 562 351 L 577 366 L 585 377 L 594 395 L 601 424 L 601 445 L 598 463 L 588 491 L 578 509 L 565 526 L 549 542 L 536 552 L 515 563 L 501 567 L 203 567 L 199 568 L 199 570 L 283 651 L 552 921 L 839 921 L 839 919 L 624 708 L 625 702 L 658 682 L 682 663 L 712 635 L 734 609 L 759 571 L 771 547 L 782 520 L 792 486 L 798 443 L 798 412 L 795 384 L 790 359 L 780 327 L 766 297 L 753 276 L 737 255 L 706 224 L 685 208 L 662 194 L 619 176 L 577 166 L 559 164 Z"/>
+    <clipPath id="rr"><use href="#right"/><use href="#left"/></clipPath>
+    <g id="pin">
+      <circle r="23" fill="url(#aura)"/>
+      <path d="M0-13 11.26-6.5V6.5L0 13-11.26 6.5v-13Z" fill="#0d3539" stroke="#60d8bc" stroke-width="1.5"/>
+      <circle r="5" fill="#9ef5dc"/><circle r="2" fill="white"/>
+    </g>
+    <linearGradient id="comet" gradientUnits="userSpaceOnUse" x1="-29" x2="0"><stop stop-color="#77ffdd" stop-opacity="0"/><stop offset="1" stop-color="#8effe2"/></linearGradient>
+    <g id="spark"><path d="M-29 0H0" stroke="url(#comet)" stroke-width="2.5"/><circle r="13" fill="url(#aura)"/><circle r="4" fill="#5ae6c1" opacity=".65"/><circle r="2.2" fill="#ecfffa"/></g>
+    <g id="arc"><path d="M0-138a138 138 0 0 1 64.8 16.15" fill="none" stroke="#81dac8" opacity=".48"/><circle cy="-138" r="2.1" fill="#b7ffed"/></g>
+    <g id="ring"><use href="#arc" transform="rotate(0)"/><use href="#arc" transform="rotate(60)"/><use href="#arc" transform="rotate(120)"/><use href="#arc" transform="rotate(180)"/><use href="#arc" transform="rotate(240)"/><use href="#arc" transform="rotate(300)"/></g>
+    <g id="pill"><rect width="144" height="40" rx="20" fill="#113039" stroke="#31605e"/></g>
   </defs>
-  <g clip-path="url(#clip)">
-    <rect width="1280" height="352" fill="url(#bg)"/>
-    <rect width="1280" height="352" fill="url(#grid)"/>
-    <ellipse cx="1010" cy="172" rx="340" ry="250" fill="url(#glow)"/>
-    <path d="M735 0L1100 352M802 0L1167 352M869 0L1234 352" stroke="#7fdbd1" opacity=".075"/>
-    <g font-family="Segoe UI, Arial, sans-serif">
-      <rect x="64" y="43" width="9" height="9" rx="2" fill="#79e6c5"/>
-      <text x="85" y="52" fill="#9ee7d7" font-size="12" font-weight="700" letter-spacing="3">ENTERPRISE OPERATIONS PLATFORM</text>
-      <text x="60" y="119" fill="#eaf8f8" font-size="49" font-weight="600" letter-spacing="-1.4">Royal Regent</text>
-      <text x="57" y="190" fill="#a4f2d9" font-size="76" font-weight="700" letter-spacing="-3">Nexus</text>
-      <text x="64" y="228" fill="#a8c8ce" font-size="19">Connect people, operations and data.</text>
-      <path d="M64 250H655" stroke="#47737a" stroke-opacity=".7"/>
-      <g font-size="12" font-weight="600" letter-spacing=".8">
-        <rect x="64" y="268" width="138" height="34" rx="8" fill="#13383d" stroke="#36746f"/><text x="133" y="290" text-anchor="middle" fill="#c6f6e8">6 FACTORY SITES</text>
-        <rect x="214" y="268" width="179" height="34" rx="8" fill="#132f3b" stroke="#355967"/><text x="303.5" y="290" text-anchor="middle" fill="#c8e8f3">CONNECTED WORKFLOWS</text>
-        <rect x="405" y="268" width="158" height="34" rx="8" fill="#132f3b" stroke="#355967"/><text x="484" y="290" text-anchor="middle" fill="#c8e8f3">GOVERNED ACCESS</text>
+  <g clip-path="url(#panel)">
+    <rect width="1280" height="360" fill="url(#bg)"/>
+    <rect width="1280" height="360" fill="url(#grid)"/>
+    <ellipse cx="940" cy="180" rx="385" ry="330" fill="url(#aura)"/>
+    <path d="M32 42v-9h9m1198 0h9v9M32 318v9h9m1198 0h9v-9" fill="none" stroke="#5ae6c1" opacity=".45"/>
+    <circle cx="68" cy="52" r="11" fill="#5ae6c1" fill-opacity=".19" class="breathe"/>
+    <circle cx="68" cy="52" r="5" fill="#5ae6c1"/>
+    <text x="89" y="58" fill="#9ef5dc" font-size="15" font-weight="600" letter-spacing="3.5">ENTERPRISE OPERATIONS PLATFORM</text>
+    <text x="57" y="139" fill="#f4fcfc" font-size="80" font-weight="700" letter-spacing="-3.8">Royal Regent</text>
+    <text x="55" y="231" fill="url(#mint)" font-size="101" font-weight="700" letter-spacing="-3.8">Nexus</text>
+    <g class="motion" clip-path="url(#headline)" opacity=".66">
+      <g transform="skewX(-22)"><rect x="-230" y="72" width="182" height="170" fill="url(#specular)">
+        <animateTransform attributeName="transform" type="translate" values="0;910;910" keyTimes="0;.34;1" dur="10s" repeatCount="indefinite"/>
+      </rect></g>
+    </g>
+    <g transform="translate(61 267)" fill="#dcfaf3" font-size="17" font-weight="600">
+      <use href="#pill"/><use href="#pill" x="156"/><use href="#pill" x="312"/>
+      <g fill="none" stroke="#73edca" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+        <path d="m29 10 9 5v10l-9 5-9-5V15zM20 15l9 5 9-5m-9 5v10"/>
+        <path d="M176 15h13l-4-4m4 4-4 4m10 6h-14l4-4m-4 4 4 4"/>
+        <path d="M341 10l9 3v7q0 6-9 10-9-4-9-10v-7zM337 20l3 3 5-6"/>
+      </g>
+      <text x="50" y="26">六厂协同</text><text x="206" y="26">流程追溯</text><text x="362" y="26">按厂授权</text>
+    </g>
+    <g transform="translate(940 180)">
+      <g fill="none" stroke="#7ee8d0">
+        <circle r="222" opacity=".1"/><circle r="216" opacity=".24" stroke-dasharray="1 11.57" stroke-width="5"/>
+        <circle r="162" opacity=".24" stroke-dasharray="3 7.18"/>
+        <circle r="138" opacity=".18"/><circle r="103" opacity=".36" stroke-dasharray="1 4.39" stroke-width="4"/>
+        <path d="M-90-120H90L180 0 90 120H-90L-180 0Z" fill="#09292e" fill-opacity=".24" stroke-opacity=".54"/>
+        <path d="M-90-120 90 120M90-120-90 120M-180 0H180" stroke="#5ae6c1" stroke-width="1.6" opacity=".72"/>
+      </g>
+      <use class="orbit" href="#ring"/>
+      <g transform="scale(.82)"><use class="inner" href="#ring"/></g>
+      <g class="motion">
+        <g><animateMotion rotate="auto" path="M-90 -120L-49.2 -65.6" dur="6s" begin="-1s" repeatCount="indefinite"/><use href="#spark"/></g>
+        <g><animateMotion rotate="auto" path="M90 -120L49.2 -65.6" dur="6s" begin="-4s" repeatCount="indefinite"/><use href="#spark"/></g>
+        <g><animateMotion rotate="auto" path="M180 0L82.0 0.0" dur="6s" begin="-2s" repeatCount="indefinite"/><use href="#spark"/></g>
+        <g><animateMotion rotate="auto" path="M90 120L49.2 65.6" dur="6s" begin="-3s" repeatCount="indefinite"/><use href="#spark"/></g>
+        <g><animateMotion rotate="auto" path="M-90 120L-49.2 65.6" dur="6s" begin="-0s" repeatCount="indefinite"/><use href="#spark"/></g>
+        <g><animateMotion rotate="auto" path="M-180 0L-82.0 0.0" dur="6s" begin="-5s" repeatCount="indefinite"/><use href="#spark"/></g>
+      </g>
+      <g class="site">
+        <use href="#pin" x="-90" y="-120"/><text x="-115" y="-113" text-anchor="end"><tspan class="id">01</tspan>  华康 A</text>
+        <use href="#pin" x="90" y="-120"/><text x="115" y="-113" text-anchor="start"><tspan class="id">02</tspan>  华康 B</text>
+        <use href="#pin" x="180" y="0"/><text x="205" y="7" text-anchor="start"><tspan class="id">03</tspan>  华康 C</text>
+        <use href="#pin" x="90" y="120"/><text x="115" y="127" text-anchor="start"><tspan class="id">04</tspan>  华康 D</text>
+        <use href="#pin" x="-90" y="120"/><text x="-115" y="127" text-anchor="end"><tspan class="id">05</tspan>  华登</text>
+        <use href="#pin" x="-180" y="0"/><text x="-205" y="7" text-anchor="end"><tspan class="id">06</tspan>  华兴</text>
+      </g>
+      <circle r="94" fill="none" stroke="#b1ffea" stroke-width="2" stroke-dasharray="1 3.92" opacity=".5"/>
+      <circle r="91" fill="#09282c" stroke="#4caa97"/>
+      <circle r="85" fill="none" stroke="#5ae6c1" stroke-width="2" class="breathe"/>
+      <circle r="78" fill="url(#pearl)" stroke="#f1fff9" stroke-width="1.5"/>
+      <circle r="74" fill="none" stroke="#2f9470" opacity=".32"/>
+      <g transform="scale(.098) translate(-743 -542.5)">
+        <use href="#right" fill="url(#greenR)"/><use href="#left" fill="url(#darkR)"/>
+        <g class="motion" clip-path="url(#rr)">
+          <g transform="skewX(-20)"><rect x="-500" width="460" height="1086" fill="url(#specular)">
+            <animateTransform attributeName="transform" type="translate" values="0;0;2300;2300" keyTimes="0;.28;.52;1" dur="10s" repeatCount="indefinite"/>
+          </rect></g>
+        </g>
       </g>
     </g>
-    <g transform="translate(1004 173)" fill="none">
-      <ellipse rx="207" ry="143" stroke="#73d9cc" stroke-opacity=".18" stroke-dasharray="3 9"/>
-      <ellipse rx="158" ry="110" stroke="#73d9cc" stroke-opacity=".24"/>
-      <circle r="89" stroke="#87d8d0" stroke-opacity=".23" stroke-dasharray="2 8"/>
-      <path d="M0-128L153-65V65L0 128-153 65V-65Z" stroke="#6ec9c0" stroke-opacity=".4"/>
-      <path d="M0 0V-128M0 0L153-65M0 0L153 65M0 0V128M0 0L-153 65M0 0L-153-65" stroke="url(#line)" stroke-width="1.6" opacity=".85"/>
-      <path d="M0-72 62-36V36L0 72-62 36V-36Z" fill="#103e42" stroke="#66d8c5" stroke-width="2"/>
-      <path d="M0-48 42-24V24L0 48-42 24V-24Z" fill="#174e50" stroke="#a4f2d9" stroke-opacity=".7"/>
-      <path d="M-21 24V-24L21 24V-24" stroke="#d0fff0" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
-      <g fill="#122f38" stroke="#78d6c7" stroke-width="1.4">
-        <rect x="-17" y="-145" width="34" height="34" rx="9"/><rect x="136" y="-82" width="34" height="34" rx="9"/><rect x="136" y="48" width="34" height="34" rx="9"/><rect x="-17" y="111" width="34" height="34" rx="9"/><rect x="-170" y="48" width="34" height="34" rx="9"/><rect x="-170" y="-82" width="34" height="34" rx="9"/>
-      </g>
-      <g fill="#b8f6e4" font-family="Segoe UI, Arial, sans-serif" font-weight="600" font-size="11" text-anchor="middle">
-        <text y="-124">01</text><text x="153" y="-61">02</text><text x="153" y="69">03</text><text y="132">04</text><text x="-153" y="69">05</text><text x="-153" y="-61">06</text>
-      </g>
-      <circle cx="-80" cy="-94" r="3" fill="#b6f6e4"/><circle cx="80" cy="94" r="3" fill="#b6f6e4"/>
-    </g>
-    <path d="M0 351H1280" stroke="#5aafa6" stroke-opacity=".65"/>
   </g>
-  <rect x="1" y="1" width="1278" height="350" rx="20" fill="none" stroke="#417a7b" stroke-width="2"/>
+  <rect x="1" y="1" width="1278" height="358" rx="22" fill="none" stroke="#316966" stroke-width="2"/>
 </svg>

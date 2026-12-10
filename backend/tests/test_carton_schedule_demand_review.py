@@ -221,6 +221,8 @@ def test_deleted_active_order_no_longer_claims_source_or_blocks_recreation(monke
         refreshed = upload(client, 'after-deletion.xlsx', [refreshed_values])
         assert not refreshed['parse_summary']['rows'][0].get('order_id')
         assert refreshed['parse_summary']['rows'][0]['match_status'] == 'MISSING_ORDER'
-        replay = client.post('/api/carton-procurement/orders', json={**payload, 'schedule_source': source(linked)})
+        superseded = client.post('/api/carton-procurement/orders', json={**payload, 'schedule_source': source(linked)})
+        assert superseded.status_code == 409, superseded.text
+        replay = client.post('/api/carton-procurement/orders', json={**payload, 'schedule_source': source(refreshed)})
         assert replay.status_code == 201, replay.text
         assert replay.json()['id'] != original['id']

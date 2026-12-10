@@ -1,7 +1,8 @@
-"""Project confirmed Huaxing BuzzBee PO details onto the editable schedule, once."""
+"""Project confirmed PO details onto the registered customer schedule, once."""
 from collections import Counter, defaultdict
 from uuid import uuid4
 
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from . import buzzbee_schedule as schedule, buzzbee_schedule_excel as excel
@@ -10,17 +11,19 @@ from .customer_order_buzzbee import packaging_references
 from .customer_order_unified import _number, _number_text
 from app.models.buzzbee_schedule import BuzzBeeScheduleBook as Book, BuzzBeeScheduleRow as Row, BuzzBeeScheduleEdit as Edit
 
-LANES = {name: sheet for sheet, name in excel.SHEETS.items() if sheet not in ("order", "review")}
 IDENTIFIERS = ("contract_no", "po_no", "reference_no", "product_no", "split_source")
 
 
 def key_values(data):
     contract, po, ref, sku, split = (str(data.get(f) or "").strip().casefold() for f in IDENTIFIERS)
+    mix = str(data.get("caixing_mix_no") or "").strip().casefold()
+    if mix:
+        split = excel.digest(["mix",mix,split])
     return contract, po, "" if ref in (po, contract) else ref, sku, split
 
 
 def historical_key(cells):
-    return key_values({f: cells[f]["v"] for f in IDENTIFIERS if f in cells and cells[f]["t"] not in ("f","protected")})
+    return key_values({f: cells[f]["v"] for f in (*IDENTIFIERS,"caixing_mix_no") if f in cells and cells[f]["t"] not in ("f","protected")})
 
 
 def sku_family(sku):
@@ -29,11 +32,11 @@ def sku_family(sku):
     return match[1] if match else sku
 
 
-def matches(key, other):
+def matches(key, other, family_for=sku_family):
     contract, po, reference, sku, split = key
-    if not sku or not other[3] or sku_family(sku) != sku_family(other[3]):
+    if not sku or not other[3] or family_for(sku) != family_for(other[3]):
         return False
-    if sku != other[3] and sku_family(sku) not in (sku, other[3]):
+    if sku != other[3] and family_for(sku) not in (sku, other[3]):
         return False
     if split != other[4]:
         return False
@@ -41,18 +44,24 @@ def matches(key, other):
     return any(a and a == b for a,b in pairs) and not any(a and b and a != b for a,b in pairs)
 
 
-def po_cells(data, columns, sheet, position):
+def po_cells(data, columns, sheet, position, buzzbee=True):
     original_type = data.get("order_type")
     values = {**data,
               "market": data.get("customer_name") or data.get("customer_country"),
-              "order_type": "正式PO" if original_type in ("正单", "", None) else original_type,
+              "order_type": "正式PO" if buzzbee and original_type in ("正单", "", None) else original_type,
               "agency": data.get("third_party_inspection"),
               "inspection_date": data.get("customer_q") or data.get("line_q") or data.get("inspection_date")}
+    if data.get('_huaxing_customer') == 'disney':
+        # The ledger keeps its legacy converted HKD facts, but the schedule's
+        # HKD column is the independently entered factory price.
+        price, qty = _number(data.get('factory_unit_price_hkd')), _number(data.get('quantity'))
+        values['unit_price_hkd'] = price
+        values['amount_hkd'] = price * qty if price is not None and qty is not None else None
     result = {}
     for column in columns:
         field = column["key"]
         value = values.get(field)
-        if sheet == "review" and column["label"] == "彩盒编号":
+        if buzzbee and sheet == "review" and column["label"] == "彩盒编号":
             value = packaging_references(str(data.get("packaging") or ""), codes_only=True)
         if value is None or value == "":
             continue
@@ -79,20 +88,27 @@ def po_cells(data, columns, sheet, position):
     return result
 
 
-def sync_confirmed(db, pairs, actor):
-    book = db.get(Book, schedule.BOOK_ID)
+def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=None):
+    book = db.get(Book, book_id)
     result = dict(initialized=bool(book), added=0, reused=0, pending=0, warnings=[])
     if not book:
-        result["warnings"].append("订单已保存。请先初始化华兴 BuzzBee 各客排期，再确认同一 PO 即可补入。")
+        result["warnings"].append("订单已保存。此客户的在线排期尚未初始化，仍可单独生成 Excel 排期。")
         result["pending"] = len(pairs)
         return result
-    records = list(db.scalars(select(Row)))
+    lanes_by_name = {spec["label"]: key for key, spec in book.layout.items() if key not in ("order", "review")}
+    for _, data in pairs:
+        choice = data.get("schedule_item_choice")
+        if choice and (choice not in lanes_by_name or
+                       (data.get("item_sheet_name") in lanes_by_name and data["item_sheet_name"] != choice)):
+            raise HTTPException(409, "ITEM 分类或排期模板已改变，请重新核对预览")
+    family_for = sku_family if book_id == schedule.BOOK_ID else str
+    records = list(db.scalars(select(Row).where(Row.book_id == book_id)))
     by_sku = defaultdict(list)
     lanes_for_product = defaultdict(set)
     for row in records:
         for identity in dict.fromkeys((historical_key(row.baseline), historical_key(row.cells))):
             if identity[3]:
-                by_sku[sku_family(identity[3])].append((row, identity))
+                by_sku[family_for(identity[3])].append((row, identity))
                 if row.sheet not in ("order","review"):
                     lanes_for_product[identity[3]].add(row.sheet)
     # Inspect the whole batch before adopting sparse historical rows. File
@@ -104,22 +120,22 @@ def sync_confirmed(db, pairs, actor):
         key = key_values(data)
         if line.status != "active" or not key[3] or not any(key[:3]):
             continue
-        family = sku_family(key[3])
+        family = family_for(key[3])
         for row, identity in by_sku[family]:
-            if matches(key, identity):
+            if matches(key, identity, family_for):
                 contenders[row.id].add(key)
         for i, value in enumerate(key[:3]):
             if value:
                 group = batch_keys[family, i, value]
                 for other in group:
-                    if key != other and matches(key, other):
+                    if key != other and matches(key, other, family_for):
                         overlapping.update((key, other))
                 group.add(key)
     contested = {row_id for row_id, keys in contenders.items() if len(keys) > 1}
     jobs = []
     boundaries = {}
     claimed = {}
-    for receipt in db.scalars(select(Edit).where(Edit.origin == "po")):
+    for receipt in db.scalars(select(Edit).where(Edit.book_id == book_id, Edit.origin == "po")):
         entry = receipt.details[0]
         for row_id in entry["rows"].values():
             claimed[row_id] = entry["identity"]
@@ -136,7 +152,8 @@ def sync_confirmed(db, pairs, actor):
         if line.status != "active" or not sku or not any(key[:3]):
             warn("请核对订单状态、订单号和货号后再同步排期。")
             continue
-        token = excel.digest(["confirmed-po", *key])
+        token_key = [line.id] if book_id.endswith("/edu") else key
+        token = excel.digest(["confirmed-po", *key] if book_id == schedule.BOOK_ID else [book_id, "confirmed-po", *token_key])
         if token in seen:
             continue
         seen.add(token)
@@ -145,20 +162,26 @@ def sync_confirmed(db, pairs, actor):
         receipt = db.get(Edit, token)
         if receipt and receipt.details[0].get("complete"):
             registered = receipt.details[0]["rows"]
-            requested_lane = LANES.get(data.get("item_sheet_name"))
+            if receipt.details[0].get("native_output_required"):
+                result["native_output_required"] = True
+            requested_lane = lanes_by_name.get(data.get("schedule_item_choice") or data.get("item_sheet_name"))
             if requested_lane and requested_lane not in registered:
                 warn("该 PO 已登记在其他 ITEM 分类，请核对后再处理。")
             else:
                 result["reused"] += len(registered)
             continue
-        hits = list({r.id:(r, identity) for r,identity in by_sku[sku_family(sku)] if matches(key, identity)}.values())
+        if data.get("caixing_mix_no") and any(not other[4] and matches((*key[:4], ""),other,str) and row.id not in claimed
+                                                  for row,other in by_sku[sku]):
+            warn("排期中同单货号缺少 MIX 编号，无法区分明细，请核对后重试。")
+            continue
+        hits = list({r.id:(r, identity) for r,identity in by_sku[family_for(sku)] if matches(key, identity, family_for)}.values())
         candidates = [r for r,_ in hits]
         if key in overlapping or any(r.id in contested for r in candidates):
             warn("同一批的多个明细可能对应同一排期行，请核对完整订单号和货号。")
             continue
         identities = [key, *(identity for _,identity in hits), *(claimed[r.id] for r in candidates if r.id in claimed)]
         if (any(len({k[i] for k in identities if k[i]}) > 1 for i in (0,1,2,4))
-                or len({k[3] for k in identities if k[3] != sku_family(sku)}) > 1):
+                or len({k[3] for k in identities if k[3] != family_for(sku)}) > 1):
             warn("历史行的订单号、货号版本或拆单来源互相矛盾，请核对后重试。")
             continue
         existing = {row.sheet:row for row in candidates}
@@ -166,7 +189,9 @@ def sync_confirmed(db, pairs, actor):
             for sheet, row_id in receipt.details[0]["rows"].items():
                 existing[sheet] = db.get(Row, row_id)
         lanes = set(existing) - {"order","review"}
-        lane = LANES.get(data.get("item_sheet_name"))
+        lane = lanes_by_name.get(data.get("schedule_item_choice") or data.get("item_sheet_name"))
+        if not lane and len(lanes_by_name) == 1:
+            lane = next(iter(lanes_by_name.values()))
         if not lane and len(lanes or lanes_for_product[sku]) == 1:
             lane = next(iter(lanes or lanes_for_product[sku]))
         links = {row.link for row in existing.values() if row.link}
@@ -194,9 +219,11 @@ def sync_confirmed(db, pairs, actor):
         if any(any(not schedule.same(v, values[0]) for v in values) for values in online.values()):
             warn("已在线维护的共享字段在现有工作表中不一致，请先核对。")
             continue
-        if not lane:
+        if not lane and not data.get("_native_mix_heading"):
             warn("接单表和正单评审表已登记。请在预览的 ITEM 分类提醒中补录类别后再次确认。")
-        targets = ["order", "review"] + ([lane] if lane else [])
+        targets = [s for s in ("order", "review", lane) if s in book.layout]
+        if "order" not in targets or "review" not in targets:
+            warn("上传排期缺少接单表或正单评审表，补齐模板后可再次确认。")
         missing = [sheet for sheet in targets if sheet not in existing]
         counts.update(missing)
         for row in existing.values():
@@ -204,18 +231,54 @@ def sync_confirmed(db, pairs, actor):
         jobs.append((data, key, token, receipt, existing, missing, next(iter(links), token), lane, line.id, online))
     if not jobs:
         return result
+    # A projected MIX title belongs above the children in each of their ITEM sheets.
+    # Use resolved child jobs so ambiguous details never assign a heading by guesswork.
+    if any(job[0].get("_native_mix_heading") for job in jobs):
+        def mix_group(data):
+            return (data.get("po_no"), data.get("reference_no"), data.get("caixing_mix_no"))
+        child_lanes = defaultdict(set)
+        for data, _, _, _, _, _, _, lane, _, _ in jobs:
+            if lane and data.get("caixing_mix_no") and not data.get("_native_mix_heading"):
+                child_lanes[mix_group(data)].add(lane)
+        for data, _, _, _, existing, missing, _, _, _, _ in jobs:
+            if data.get("_native_mix_heading") and child_lanes[mix_group(data)]:
+                desired = child_lanes[mix_group(data)]
+                for sheet in list(missing):
+                    if sheet not in ("order", "review") and sheet not in desired:
+                        missing.remove(sheet)
+                        counts[sheet] -= 1
+                for sheet in book.layout:
+                    if sheet in desired and sheet not in existing and sheet not in missing:
+                        missing.append(sheet)
+                        counts[sheet] += 1
+    native = None
+    if counts and native_content and book_id != schedule.BOOK_ID:
+        from .customer_schedule_native import ConfirmedWorkbook
+        try:
+            native = ConfirmedWorkbook(excel.parse(native_content), book.layout)
+        except HTTPException:
+            result["native_output_required"] = True
     positions = make_room(db, book, records, counts, revision) if counts else {}
     for data, key, token, receipt, existing, missing, link, lane, line_id, online in jobs:
         result["reused"] += len(existing)
         for row in existing.values():
             row.link = link
+        destinations = {s:r.position for s,r in existing.items()}
         for sheet in missing:
-            position = positions[sheet]
+            destinations[sheet] = positions[sheet]
             positions[sheet] += 1
-            cells = po_cells(data, book.layout[sheet]["columns"], sheet, position)
-            row = Row(id=uuid4().hex, sheet=sheet, position=position, link=link,
+        origins = native.matching(key) if native else {}
+        for sheet in missing:
+            position = destinations[sheet]
+            cells = po_cells(data, book.layout[sheet]["columns"], sheet, position, book_id == schedule.BOOK_ID)
+            if native and not native.copy_cells(sheet, origins, destinations, cells):
+                result["native_output_required"] = True
+            if data.get("_native_mix_heading"):
+                for field in excel.NUMERIC:
+                    cells.pop(field,None)
+            row = Row(book_id=book.id, id=uuid4().hex, sheet=sheet, position=position, link=link,
                       identity=excel.key_for(cells), cells=cells, baseline=cells,
-                      versions={k:revision for k in cells}, changes={k:"po" for k in cells})
+                      versions={c["key"]:revision for c in book.layout[sheet]["columns"]}, changes={k:"po" for k in cells})
             allowed = {c["key"] for c in book.layout[sheet]["columns"]}
             for field, values in online.items():
                 if field in allowed and values[0]["t"] != "f":
@@ -223,7 +286,7 @@ def sync_confirmed(db, pairs, actor):
             db.add(row)
             existing[sheet] = row
             result["added"] += 1
-        details = [dict(line_id=line_id, identity=list(key), rows={k:r.id for k,r in existing.items()}, complete=bool(lane))]
+        details = [dict(line_id=line_id, native_output_required=bool(result.get("native_output_required")), identity=list(key), rows={k:r.id for k,r in existing.items()}, complete=bool(lane and "order" in existing and "review" in existing))]
         if receipt and receipt.details == details:
             continue
         book.revision = revision
@@ -232,5 +295,7 @@ def sync_confirmed(db, pairs, actor):
             schedule.audit(db, book, "po", actor, details)
         else:
             schedule.audit(db, book, "po", actor, details, token)
+    if result.get("native_output_required"):
+        result["warnings"].append("部分客户专用公式或字段需在原模板中核对，生成并下载将使用本次客户原版排期。")
     db.flush()
     return result

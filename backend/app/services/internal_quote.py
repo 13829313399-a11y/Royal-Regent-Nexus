@@ -14,6 +14,7 @@ from sqlalchemy import and_, delete, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 
+from app.core.time import business_today
 from app.services.transaction_lock import lock_transaction
 from app.services.internal_quote_metrics import first_output_metrics
 from app.services.internal_quote_document import document_archive, document_versions, lock_documents, ensure_not_archived
@@ -83,6 +84,7 @@ from app.services.internal_quote_calculator import (
     FORMULA_VERSION,
     CalculationInputError,
     adopt_engineering_formula_prices,
+    adopt_caixing_mold_prices,
     build_reference_snapshot,
     calculate_section,
     canonical_json,
@@ -909,6 +911,12 @@ def _sales_owns_packaging_material_cost(payload: dict[str, object]) -> bool:
 
 
 def _validate_customer_supplied_scope(quote, section_code, payload):
+    if section_code == "engineering":
+        from app.services.internal_quote_edu_bom import validate_edu_runs
+        try:
+            validate_edu_runs(payload.get("molds"), quote.factory_id, quote.customer)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
     if section_code == "sales" and payload.get("customer_supplied_materials") and not (
         quote.factory_id == "huakang-b"
         and "".join(c for c in quote.customer.lower() if c.isalnum()) == "justplay"
@@ -919,6 +927,7 @@ def _validate_customer_supplied_scope(quote, section_code, payload):
 def _normalize_mutable_section_payload(db, quote, department, payload):
     from app.services.internal_quote_price_notes import validate_note_images
     validate_note_images(db, quote, department, payload)
+    _validate_customer_supplied_scope(quote, department, payload)
     if quote.factory_id != "huadeng" and any(
         isinstance(row, dict) and (row.get("molding_profile") == "huadeng_parts_v1" or row.get("cost_scope") == "huadeng_part")
         for field in ("molds", "injection_lines") for row in payload.get(field, []) or []
@@ -947,6 +956,10 @@ def _normalize_mutable_section_payload(db, quote, department, payload):
                         decimal_value(part.get(field), f"模具第 {index + 1} 行第 {part_index + 1} 子件{label}")
                     if mold.get("molding_profile") == "huadeng_parts_v1":
                         decimal_value(str(part.get("target_output") or "").strip(), f"模具第 {index + 1} 行第 {part_index + 1} 子件产能")
+            if payload.get("molds") and quote.factory_id == "huaxing" and _caixing_customer(quote):
+                reference = _find_reference_set(db, quote)
+                if reference:
+                    adopt_caixing_mold_prices(payload, _json_object(reference.snapshot_json))
         except CalculationInputError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         existing = _get_section(db, quote.id, "engineering")
@@ -1144,6 +1157,28 @@ def quote_readiness(db, quote, sections):
     return dict(ready_sections=ready, required_sections=required_count, state=state, blockers=blockers)
 
 
+def _caixing_customer(quote):
+    return "".join(c for c in str(getattr(quote, "customer", "")).lower() if c.isalnum()) in {"caixing", "彩星"}
+
+
+def _caixing_sales_header(sales):
+    fields = sales.get("customer_quote_fields")
+    if not isinstance(fields, dict):
+        fields = sales["customer_quote_fields"] = {}
+    header = fields.get("caixing")
+    if not isinstance(header, dict):
+        header = fields["caixing"] = {}
+    return header
+
+
+def _caixing_header_defaults(quote, item_number=None):
+    return {
+        "item_number": item_number or quote.batch_quote_no or quote.quote_no,
+        "item_name": quote.product_name,
+        "quote_date": business_today(),
+    }
+
+
 def ensure_current_molding_pricing(db: Session, quote: InternalQuote, sections: list[InternalQuoteSection]) -> None:
     """Revalidate mutable release inputs without rewriting historical evidence."""
     if quote.module_version == "v4" and quote.final_release_status == "issued":
@@ -1168,6 +1203,14 @@ def ensure_current_molding_pricing(db: Session, quote: InternalQuote, sections: 
         raise HTTPException(409, {"message": "啤机部输入存在阻断警告，请修正后保存再提交或输出", "section_code": "molding", "validation_errors": [{"field": "", "message": str(error)}]}) from error
     if current.get("status") != "valid":
         raise HTTPException(409, {"message": "啤机部输入存在阻断警告，请补全并保存后再提交或输出", "section_code": "molding", "validation_errors": current.get("validation_errors", []), "warnings": current.get("warnings", [])})
+    if quote.factory_id == "huaxing" and _caixing_customer(quote):
+        from app.services.internal_quote_caixing_plan import caixing_plan_issue
+        sales = by_code.get("sales")
+        fields = _json_object(sales.payload_json).get("customer_quote_fields", {}) if sales else {}
+        template = (fields.get("caixing") or {}).get("product_type")
+        issue = caixing_plan_issue(template, payload, current.get("line_breakdown", []))
+        if issue:
+            raise HTTPException(409, {"message": issue, "section_code": "molding"})
     stored_totals = _json_object(molding.calculation_json).get("totals", {})
     current_totals = current.get("totals", {})
     if not isinstance(stored_totals, dict) or any(
@@ -1243,6 +1286,7 @@ def _rr2_cost_summary(
     snapshot: dict[str, object],
     quote_quantity: object = 10000,
     factory_id: str = "huaxing",
+    customer: str = "",
 ) -> dict[str, object]:
     """Build the four rr2 summary tables from saved authoritative calculations.
 
@@ -1507,11 +1551,12 @@ def _rr2_cost_summary(
             legacy_total * lift_share if lifting_charge_enabled else Decimal("0"),
         )
 
-    yt40 = next((
-        row for row in freight_options
-        if str(row.get("route_key") or row.get("key") or "") == "yt40"
-    ), None)
-    freight, cabinet = transport_parts(yt40) if freight_enabled and yt40 else (Decimal("0"), Decimal("0"))
+    from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, is_edu
+    edu = is_edu(factory_id, customer)
+    route_key = EDU_ROUTE_BY_MOQ.get(active_markup_moq) if edu else "yt40"
+    matches = [row for row in freight_options if (row.get("route_key") or row.get("key")) == route_key and route_key]
+    summary_route = matches[0] if len(matches) == 1 else None
+    freight, cabinet = transport_parts(summary_route) if freight_enabled and summary_route else (Decimal("0"), Decimal("0"))
 
     # The misc ratio is a share of the grossed-up quote, not a replacement for
     # direct costs such as Indonesia freight and additional tax.  This mirrors
@@ -1525,7 +1570,8 @@ def _rr2_cost_summary(
     # so they remain in cost totals exactly once without being displayed as the
     # percentage-based ``t2.misc`` amount.
     direct_misc_cost = indonesia_freight + additional_tax
-    shipping_floor = factory_price + additional_tax
+    molding_surcharge = (molding_material + injection_labor) * Decimal("0.05") if edu else Decimal("0")
+    shipping_floor = factory_price + additional_tax + molding_surcharge
     sales_has_cartons = bool(sales_payload.get("cartons"))
     sales_has_packaging_materials = _sales_owns_packaging_material_cost(sales_payload)
     section_labels = {
@@ -1820,6 +1866,10 @@ def _rr2_cost_summary(
             "inherits_main_markup": True,
         }, *detached.values()]
 
+    # The EDU workbook adds 5% to injection resin and machine labor before the main markup.
+    if molding_surcharge and base_pricing_groups:
+        base_pricing_groups[0]["cost_hkd"] = _summary_decimal(base_pricing_groups[0]["cost_hkd"]) + molding_surcharge
+
     def priced_groups(extra_main_cost: Decimal = Decimal("0")) -> tuple[list[dict[str, str]], Decimal, Decimal]:
         rows_out: list[dict[str, str]] = []
         after_markup_total = (
@@ -1864,11 +1914,13 @@ def _rr2_cost_summary(
         if settlement > 0
         else Decimal("0")
     )
+    if edu and summary_route:
+        _, _, base_price = priced_groups(freight + cabinet)
     percentage_misc = (base_price - customer_supplied_hkd) * misc_ratio
 
     t1_values = {
         "base_price": base_price,
-        "material": molding_material,
+        "material": molding_material * (Decimal("1.05") if edu else 1),
         "imp_mat": import_material,
         "dom_mat": domestic_material,
         "blow": _summary_decimal(molding_totals.get("blow_hkd")),
@@ -1897,7 +1949,7 @@ def _rr2_cost_summary(
         "misc": percentage_misc,
     }
     t3_values = {
-        "injection_labor": injection_labor,
+        "injection_labor": injection_labor * (Decimal("1.05") if edu else 1),
         "painting_labor": painting_labor,
         "paint_material": paint_material,
         "assembly_labor": assembly_total,
@@ -1920,6 +1972,8 @@ def _rr2_cost_summary(
     labor_cost = t3_values["injection_labor"] + t3_values["painting_labor"] + t3_values["assembly_labor"]
     total_cost = no_labor_cost + labor_cost
     base_price = t1_values["base_price"]
+    if edu and total_cost > 0:
+        t2_values["code_before"] = base_price / total_cost
     gross = base_price - no_labor_cost
     profit = base_price - total_cost
 
@@ -1936,7 +1990,7 @@ def _rr2_cost_summary(
     cloth_rate = sewing_deduction_rate(snapshot, "sewing_clothes", factory_id)
     tax_specs = (
         ("tax13", "含税13%类成本", tax_13_cost, None),
-        ("labor13", "人工类13%", injection_labor + t3_values["painting_labor"] + t3_values["assembly_labor"], None),
+        ("labor13", "人工类13%", t3_values["injection_labor"] + t3_values["painting_labor"] + t3_values["assembly_labor"], None),
         # Carton is carried as a cost category only.  It is intentionally
         # excluded from tax deduction in the authoritative summary.
         ("carton", "纸箱类", t2_values["carton"], None),
@@ -2041,6 +2095,7 @@ def _rr2_cost_summary(
         "t2": t2_rows,
         "t3": t3_rows,
         "t4": tax_rows,
+        "raw_injection_labor_hkd": decimal_text(injection_labor),
         "molding_material_breakdown": {
             "total_hkd": decimal_text(molding_material),
             "imported_hkd": decimal_text(import_material),
@@ -2164,6 +2219,10 @@ def _calculation_dependencies(
             for row in molds
             if isinstance(row, dict)
         ]
+        if quote.factory_id == 'huaxing':
+            for source, projected in zip((m for m in molds if isinstance(m, dict)), projected_molds):
+                if source.get('edu_runs'):
+                    projected['edu_runs'] = source['edu_runs']
         # Huadeng's explicit profile projects these child fields into pricing
         # and lineage. Keep legacy descriptive children outside this contract.
         if quote.factory_id == "huadeng":
@@ -2246,6 +2305,12 @@ def _apply_uncalculated_state(
     section.dependency_status = "current"
 
 
+def _adopt_engineering_prices(quote, payload, snapshot):
+    if quote.factory_id == "huaxing" and _caixing_customer(quote):
+        adopt_caixing_mold_prices(payload, snapshot)
+    adopt_engineering_formula_prices(payload, snapshot, {"factory_id": quote.factory_id, "customer": quote.customer})
+
+
 def _calculate_and_apply(
     db: Session,
     quote: InternalQuote,
@@ -2258,7 +2323,7 @@ def _calculate_and_apply(
     dependencies = _calculation_dependencies(db, quote, section.department)
     section_payload = _json_object(section.payload_json)
     if section.department == "engineering":
-        adopt_engineering_formula_prices(section_payload, snapshot, {"factory_id": quote.factory_id, "customer": quote.customer})
+        _adopt_engineering_prices(quote, section_payload, snapshot)
         section.payload_json = canonical_json(section_payload)
     if section.department in {"assembly", "sales"}:
         from app.services.internal_quote_amount_adjustments import mark_stale_adjustments
@@ -2489,8 +2554,22 @@ def _create_sections(
     user: AuthContext,
     participating_sections: set[str],
     payloads: dict[str, str] | None = None,
+    *,
+    same_product: InternalQuote | None = None,
 ) -> None:
     timestamp = now_text()
+    payloads = dict(payloads or {})
+    if quote.factory_id == "huaxing" and _caixing_customer(quote):
+        sales = _json_object(payloads.get("sales", "{}"))
+        header = _caixing_sales_header(sales)
+        header.setdefault("product_type", "plastic")
+        defaults = _caixing_header_defaults(quote, same_product.batch_quote_no if same_product else None)
+        # A new document has a new customer-facing identity. A packaging version
+        # of the same product keeps the sales team's chosen header when copied.
+        for key, value in defaults.items():
+            if same_product is None or not header.get(key):
+                header[key] = value
+        payloads["sales"] = canonical_json(sales)
     for code, name, _ in SECTION_DEFINITIONS:
         is_required = code in participating_sections
         section = InternalQuoteSection(
@@ -2499,7 +2578,7 @@ def _create_sections(
             department=code,
             department_name=name,
             status="draft",
-            payload_json=(payloads or {}).get(code, "{}") if is_required else "{}",
+            payload_json=payloads.get(code, "{}") if is_required else "{}",
             calculation_json="{}",
             calculation_status="pending",
             calculation_hash="",
@@ -3629,6 +3708,9 @@ def copy_batch_baseline_to_product(
         copied_payload = _remap_attachment_ids(
             _without_import_batch_ids(_json_object(source_section.payload_json)), attachment_ids,
         )
+        if code == "engineering":
+            from app.services.internal_quote_artifacts import copy_edu_bom_sources
+            copy_edu_bom_sources(db, baseline.id, target, copied_payload, attachment_ids, user)
         if code == "sales" and baseline.region_code != target.region_code:
             # Indonesia freight belongs to the destination-specific product,
             # not to the batch baseline.  Preserve an Indonesia target's own
@@ -4175,6 +4257,11 @@ def clone_quote(
             else {section.department for section in source_sections if section.is_required}
         )
         participating_sections.update(MANDATORY_SECTION_CODES)
+        if "engineering" in participating_sections and "engineering" in payloads:
+            from app.services.internal_quote_artifacts import copy_edu_bom_sources
+            engineering = _json_object(payloads["engineering"])
+            copy_edu_bom_sources(db, source.id, target, engineering, None, user)
+            payloads["engineering"] = canonical_json(engineering)
         _create_sections(db, target, user, participating_sections, payloads)
         _add_audit(
             db,
@@ -4242,6 +4329,7 @@ def preview_quote_costs(
         _check_revision(section.revision, draft.revision)
         if section.status not in MUTABLE_SECTION_STATUSES:
             raise HTTPException(status_code=409, detail=f"{section.department_name}当前状态不可试算")
+        _validate_customer_supplied_scope(quote, section_code, draft.payload)
         payload_overrides[section_code] = draft.payload
         if quote.factory_id == "huakang-d" and section_code == "engineering" and not draft.payload:
             # Match an explicit empty save without treating untouched defaults
@@ -4278,7 +4366,6 @@ def preview_quote_costs(
             payload_overrides=payload_overrides,
         )
         factory_price_hkd = current_context["factory_price_hkd"]
-        _validate_customer_supplied_scope(quote, section_code, section_payload)
         if section_code == "sales":
             factory_price_hkd -= current_context["customer_supplied_hkd"]
         if section_code == "sales" and draft.payload.get("cartons"):
@@ -4287,7 +4374,7 @@ def preview_quote_costs(
             factory_price_hkd -= current_context["packaging_material_hkd"]
         try:
             if section_code == "engineering":
-                adopt_engineering_formula_prices(section_payload, snapshot, {"factory_id": quote.factory_id, "customer": quote.customer})
+                _adopt_engineering_prices(quote, section_payload, snapshot)
             calculation = calculate_section(
                 section_code,
                 section_payload,
@@ -4346,7 +4433,7 @@ def preview_quote_costs(
         preview_context,
         snapshot,
         quote.qty,
-        factory_id=quote.factory_id,
+        factory_id=quote.factory_id, customer=quote.customer,
     )
     saved_factory_price = saved_context["factory_price_hkd"]
     preview_factory_price = preview_context["factory_price_hkd"]
@@ -4464,6 +4551,12 @@ def _save_section_in_transaction(
         # confirmed zero engineering cost from a section that was never saved.
         next_payload = {"mold_allocation_enabled": False}
     next_payload = _normalize_mutable_section_payload(db, quote, section.department, next_payload)
+    if section.department == "sales" and quote.factory_id == "huaxing" and _caixing_customer(quote):
+        incoming = _caixing_sales_header(next_payload)
+        saved = _caixing_sales_header(_json_object(section.payload_json))
+        # Clients saving only packaging or pricing may omit the customer header.
+        for key, value in {"product_type": "plastic", **_caixing_header_defaults(quote), **saved}.items():
+            incoming.setdefault(key, value)
     if section.department == "molding":
         engineering = _get_section(db, quote.id, "engineering")
         if engineering.is_required:
@@ -5153,7 +5246,7 @@ def get_quote_summary(db: Session, quote_id: str, user: AuthContext, *, read_onl
         cost_context,
         _json_object(reference.snapshot_json),
         quote.qty,
-        factory_id=quote.factory_id,
+        factory_id=quote.factory_id, customer=quote.customer,
     )
     if quote.module_version == "v4" and quote.final_release_status == "issued":
         rr2_cost_summary = _json_object(quote.final_submission_manifest_json).get("rr2_cost_summary", rr2_cost_summary)
