@@ -28,6 +28,13 @@ def text(value):
     return '' if value is None else str(value).strip()
 
 
+def schedule_po_no(row):
+    """Choose the workbook P/O# without changing the persisted contract key."""
+    if 'po_no' in row.get('_regional_manual_fields', ()):
+        return text(row.get('po_no'))
+    return text(row.get('_casdon_source_customer_po')) or text(row.get('contract_no'))
+
+
 def key(value):
     # Full article identity: never discard seasonal/customer suffixes.
     return re.sub(r'\s+', '', text(value)).replace('（', '(').replace('）', ')').upper()

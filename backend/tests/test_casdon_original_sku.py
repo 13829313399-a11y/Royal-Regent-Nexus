@@ -1,15 +1,16 @@
 """Casdon season notes must not change the source SKU."""
 from io import BytesIO
 import openpyxl
+import pytest
 from openpyxl.styles import Font
 from app.services import customer_order_unified as service
 from test_customer_order_goliath import _pdf_document
 from test_customer_order_casdon_workbook import fixture, content
 
 
-def casdon_po():
+def casdon_po(reference="UK"):
     lines = ['Purchase Order No: 0000099991', 'Order Date 18/11/2026',
-        'Shipment Date 23/03/2027', 'Your Reference UK', 'All Items are AW26 version',
+        'Shipment Date 23/03/2027', f'Your Reference {reference}', 'All Items are AW26 version',
         '1 30050 Test Kitchen 95030000 100 PCS 3.715 371.50',
         '2 30050.TAR001 Test Variant 95030000 20 PCS 2.00 40.00']
     commands = []
@@ -54,3 +55,38 @@ def test_original_bracketed_sku_never_inherits_another_customer_article(monkeypa
     params=dict(factory_id='huadeng',customer_code='casdon',received_date='2026-11-19',
         po_files=[('source.xlsx',b'fixture')],schedule_file_name='old.xlsx',schedule_content=content(old))
     assert service.create_unified_customer_preview(**params)['rows'][0]['product_no']=='30050(AW26)'
+
+
+@pytest.mark.parametrize(('reference', 'expected'), [
+    ('DAM [TARGET] 0000123456', '0000123456'),
+    ('DUK [AMAZON] 7CU324UE', '7CU324UE'),
+    ('DEM [NTI] 40FTHC', '0000099991'),
+])
+def test_casdon_schedule_uses_only_original_customer_po_or_contract(reference, expected):
+    schedule = fixture()
+    item = schedule['ITEM表']
+    item['AF3'] = None
+    item['AF4'] = None
+    params = dict(
+        factory_id='huadeng', customer_code='casdon', received_date='2026-11-19',
+        po_files=[('demo.pdf', casdon_po(reference))],
+        schedule_file_name='schedule.xlsx', schedule_content=content(schedule),
+    )
+
+    output, _, preview = service.export_unified_customer_schedule(**params)
+    assert {row['po_no'] for row in preview['rows']} == {'0000099991'}
+    book = openpyxl.load_workbook(BytesIO(output))
+    try:
+        for name, contract_col in (('ITEM表', 4), ('接单表', 3), ('正单评审表', 3)):
+            sheet = book[name]
+            new_rows = [row for row in range(4, sheet.max_row + 1)
+                        if sheet.cell(row, contract_col).value == '0000099991']
+            assert len(new_rows) == 2
+            for row in new_rows:
+                assert sheet.cell(row, contract_col + 1).value == '0000099991'
+                cell = sheet.cell(row, contract_col + 2)
+                assert cell.value == expected and cell.data_type == 's'
+            assert sheet.cell(4, contract_col + 2).value == 'A'
+        assert '客PO' not in [cell.value for cell in book['ITEM表'][3]]
+    finally:
+        book.close()

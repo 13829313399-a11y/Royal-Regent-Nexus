@@ -89,6 +89,10 @@ MIN_CONFIRMATION_REASON_LENGTH = 4
 MAX_MANUAL_OVERRIDES = MAX_BATCH_PO_FILES * 200
 MAX_MANUAL_OVERRIDE_VALUE_LENGTH = 500
 PREVIEW_FINGERPRINT_VERSION = "customer-order-preview-fingerprint-v2-reminders"
+_CORRECTED_ORDER_PREVIEW_SCOPES = {
+    ("huadeng", "casdon"), ("huaxing", "barter"), ("huaxing", "maxx"),
+    ("huakang-c", "index"), ("huakang-c", "jazwares"), ("huakang-c", "strottman"),
+}
 TEST_DUPLICATE_ISSUE_CODES = frozenset({
     "duplicate_reference",
     "existing_order_line",
@@ -439,8 +443,12 @@ def _apply_customer_order_confirmation_policy(
 
 
 def _preview_fingerprint(preview: dict, received_date: str) -> str:
+    scope = (preview.get("factory_id"), preview.get("customer_code"))
+    version = PREVIEW_FINGERPRINT_VERSION
+    if scope in _CORRECTED_ORDER_PREVIEW_SCOPES:
+        version += "-customer-order-corrections-v1"
     identity = {
-        "fingerprint_version": PREVIEW_FINGERPRINT_VERSION,
+        "fingerprint_version": version,
         "preview_schema_version": preview.get("preview_schema_version", ""),
         "customer_code": preview.get("customer_code", ""),
         "factory_id": preview.get("factory_id", ""),

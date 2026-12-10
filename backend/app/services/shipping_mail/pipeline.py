@@ -1,31 +1,47 @@
 """Turn realistic shipping emails and their attachments into reviewable fields and items."""
 import copy
 import hashlib
+import math
 import re
 from datetime import datetime
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .documents import read_docx_text, read_pdf_ocr_text, read_pdf_tables, read_pdf_text, read_xls_rows, read_xlsx_rows
+from .documents import (
+    IMAGE_SUFFIXES, ImageText, ShippingImageReadError, read_docx_text, read_image_ocr_text, read_pdf_ocr_text,
+    read_pdf_tables, read_pdf_text, read_xls_rows, read_xlsx_rows,
+)
 from .email import read_eml
-from .fields import PARSER_VERSION, _contract_tails, _country, _country_from_unlocode, extract_fields
+from .fields import PARSER_VERSION, _contract_tails, explicit_destination_country, extract_fields
 
 PACKING_SUFFIXES = {'.xlsx', '.xlsm', '.xls', '.pdf', '.docx'}
+_UPLOAD_ONLY_SUFFIXES = IMAGE_SUFFIXES | {'.txt'}
+_MAX_TEXT_BYTES = 1_000_000
 _BRAND_NAMES = ('ZURU', 'BUZZBEE', 'PLAYMATES', 'MOOSE', 'SPIN MASTER', 'HASBRO', 'MATTEL', 'TOMY', 'BUKI', 'DICKIE', 'SIMBA')
 _HEADER_ALIASES = {
-    'product_code': ('货号', 'item', 'item no', 'itemno', 'product code', 'sku', '款号', '产品编号'),
+    'product_code': ('货号', 'item', 'item no', 'itemno', 'item #', 'product code', 'sku', '款号', '产品编号'),
     'product_name': ('品名', 'description', '产品名称', '货名', 'name'),
+    'contract_no': ('合同号', '合同', 'contract', 'contract no', 'po#', 'po no'),
+    'booking_no': ('cfs so no', 'cfs so', 'so no', '订仓号', '订舱号', 'booking no', 'booking'),
+    'client': ('client', '客户', '客戶', '洋行', 'trading house'),
     'customer_po': ('客户po', 'customer po', 'po', 'po no', 'po#', '订单号'),
     'quantity': ('数量', 'qty', 'quantity', '订单数量', 'order qty'),
-    'cartons': ('箱数', 'cartons', 'ctns', '件数', 'no of carton'),
+    'cartons': ('箱', '箱数', 'cartons', 'ctns', '件数', 'no of carton'),
+    'boards': ('卡板', 'pallet', 'pallets'),
     'cbm': ('cbm', '体积', 'volume'),
     'gross_weight': ('毛重', 'gross weight', 'g.w', 'gw'),
     'net_weight': ('净重', 'net weight', 'n.w', 'nw'),
+    'factory': ('廠名', '厂名', 'factory'),
+    'closing': ('closing', '截仓', '截倉', '截关'),
 }
 
 
 _CONTRACT_IN_FILENAME = re.compile(r"(?<![A-Z0-9])([A-Z]{2,12}-\d{4,})(?=[-_.]|$)", re.I)
+_REPLY_DIVIDER = re.compile(
+    r'^[ \t]*(?:-{2,}[ \t]*(?:original message|forwarded message|原始邮件|转发邮件)[ \t]*-*|'
+    r'On .+ wrote:|在.+写道[:：])[ \t]*\r?$', re.I | re.M,
+)
 
 
 def _contract_from_filename(filename: str) -> str:
@@ -37,8 +53,14 @@ def parse_shipping_email(raw: bytes, filename: str = 'message.eml', *, received_
     message = read_eml(raw)
     contact = received_at or message.received_at
     body = f'{message.subject}\n{message.body_text}'
+    current_body = re.sub(r'^[ \t]*>[^\r\n]*', '', _REPLY_DIVIDER.split(body, maxsplit=1)[0], flags=re.M)
     extraction = extract_fields(body, received_at=contact)
     fields = extraction.fields
+    quoted_country = ''
+    if current_body != body:
+        unmarked_body = re.sub(r'^[ \t]*(?:>[ \t]*)+', '', body, flags=re.M)
+        quoted_country = fields.get('destination_country') or explicit_destination_country(unmarked_body)
+        fields['destination_country'] = extract_fields(current_body, received_at=contact).fields['destination_country']
     if not fields.get('brand'):
         subject_upper = message.subject.upper()
         for brand in _BRAND_NAMES:
@@ -72,6 +94,11 @@ def parse_shipping_email(raw: bytes, filename: str = 'message.eml', *, received_
     if booking_fields:
         fields.update(booking_fields)
         fields['table_name'] = f"{fields.get('terminal') or fields.get('port') or '待定码头'}SO排期表"
+        # Explicit country corrections in the message apply even with a booking PDF.
+        if country := explicit_destination_country(current_body):
+            fields['destination_country'] = country
+    if not fields.get('destination_country'):
+        fields['destination_country'] = quoted_country
     if fields.get('so_number'):
         warnings = [w for w in warnings if 'SO/BN' not in w]
     if fields.get('si_deadline'):
@@ -98,7 +125,7 @@ def parse_shipping_email(raw: bytes, filename: str = 'message.eml', *, received_
 
 def parse_shipping_document(data: bytes, filename: str) -> dict:
     """Parse one attachment on its own, for direct upload or preview."""
-    parsed = _parse_attachment(filename, data)
+    parsed = _parse_attachment(filename, data, direct_upload=True)
     return {
         'filename': filename,
         'fields': parsed.get('fields') or {},
@@ -106,40 +133,115 @@ def parse_shipping_document(data: bytes, filename: str) -> dict:
         'warnings': parsed['warnings'],
         'kind': parsed['kind'],
         'status': parsed['status'],
+        **({key: parsed[key] for key in ('text', 'layout', 'review_only') if key in parsed} if parsed['kind'] == 'image' else {}),
         'parser_version': PARSER_VERSION,
     }
 
 
-_ATTACHMENT_CACHE: dict[tuple[str, str], dict] = {}
+_ATTACHMENT_CACHE: dict[tuple[str, str, bool], dict] = {}
 _ATTACHMENT_CACHE_LOCK = threading.Lock()
 
 
-def _normalize_destination_country(fields: dict) -> None:
-    """Prefer the explicit destination port over country words elsewhere in the email."""
-    for key in ('destination', 'to_port'):
-        raw = str(fields.get(key) or '').strip()
-        if not raw:
-            continue
-        country = _country(raw) or _country_from_unlocode(raw)
-        if country:
-            fields['destination_country'] = country
-            return
-
-
-def _parse_attachment(filename: str, data: bytes) -> dict:
-    key = (filename, hashlib.sha256(data).hexdigest())
+def _parse_attachment(filename: str, data: bytes, *, direct_upload: bool = False) -> dict:
+    suffix = Path(filename).suffix.lower()
+    upload_only = direct_upload and suffix in _UPLOAD_ONLY_SUFFIXES
+    key = (filename, hashlib.sha256(data).hexdigest(), upload_only)
     with _ATTACHMENT_CACHE_LOCK:
         cached = _ATTACHMENT_CACHE.get(key)
     if cached is not None:
         return copy.deepcopy(cached)
-    result = _parse_attachment_uncached(filename, data)
-    if isinstance(result.get('fields'), dict):
-        _normalize_destination_country(result['fields'])
+    result = _parse_uploaded_media(filename, data, suffix) if upload_only else _parse_attachment_uncached(filename, data)
+    if result['kind'] == 'image' and result['status'] == 'needs_ocr':
+        return result  # An OCR engine error can be retried with the same file.
     with _ATTACHMENT_CACHE_LOCK:
         if len(_ATTACHMENT_CACHE) >= 128:
             _ATTACHMENT_CACHE.clear()
         _ATTACHMENT_CACHE[key] = result
     return copy.deepcopy(result)
+
+
+def _parsed_text_document(filename: str, text: str, kind: str = 'text_document') -> dict:
+    extraction = extract_fields(text)
+    return {
+        'filename': filename, 'kind': kind, 'status': 'parsed', 'text': text,
+        'fields': extraction.fields, 'items': [], 'warnings': extraction.warnings,
+    }
+
+
+def _parse_cfs_image(filename: str, document: ImageText) -> dict | None:
+    if not (re.search(r'\bCFS[ \t]+S\s*/?\s*O\b', document.text, re.I)
+            and re.search(r'\bITEM\s*(?:#|NO\b)|货号', document.text, re.I)
+            and re.search(r'\bCBM\b', document.text, re.I)):
+        return None
+    result = {
+        'filename': filename, 'kind': 'image', 'layout': 'cfs_packing_list', 'status': 'parsed',
+        'text': document.text, 'items': [], 'fields': {}, 'warnings': [], 'review_only': True,
+    }
+    required = {'booking_no', 'customer_po', 'product_code', 'cartons', 'gross_weight', 'cbm'}
+    for index, row in enumerate(document.rows):
+        headers = [re.sub(r'\s+', ' ', cell.lower().replace('s/o', 'so')).strip() for cell in row]
+        mapping = _column_map(headers)
+        if required <= mapping.keys() and headers[mapping['booking_no']].startswith('cfs so'):
+            break
+    else:
+        result['warnings'].append(f'{filename} 的表格线或表头不完整，请上传包含完整表头和表格线的截图。')
+        return result
+
+    for line_number, row in enumerate(document.rows[index + 1:], start=1):
+        if not any(row) or any(cell.lower() in {'total', '合计', '小计'} for cell in row):
+            continue
+        item = _row_item(row, mapping, filename)
+        if (not item or not re.fullmatch(r'[A-Z0-9][A-Z0-9-]{4,}', item['booking_no'], re.I)
+                or any(
+                    row[mapping[key]] and (item[key] is None or not math.isfinite(item[key]) or item[key] < 0)
+                    for key in ('cartons', 'boards', 'gross_weight', 'cbm') if key in mapping
+                )):
+            result['warnings'].append(f'{filename} 第 {line_number} 行订舱号、货号或数值无法确认，请核对原图。')
+            continue
+        result['items'].append(item)
+
+    bookings = {item['booking_no'] for item in result['items']}
+    if len(bookings) > 1:
+        result['warnings'].append('图片含多个订舱号，请核对明细后按订舱号分别导入出货单。')
+    elif not bookings and not result['warnings']:
+        result['warnings'].append(f'{filename} 未识别到可用的表格明细。')
+    if len(bookings) == 1 and not result['warnings']:
+        booking = next(iter(bookings))
+        result['fields'] = {'so_number': booking, 'booking_no': booking, 'cargo_source': 'attachment'}
+        purchase_orders = {item['customer_po'] for item in result['items'] if item['customer_po']}
+        if len(purchase_orders) == 1:
+            po = next(iter(purchase_orders))
+            result['fields'].update(contract_no=po, po_no=po)
+        result['review_only'] = False
+    return result
+
+
+def _parse_uploaded_media(filename: str, data: bytes, suffix: str) -> dict:
+    if suffix in IMAGE_SUFFIXES:
+        empty = {'filename': filename, 'kind': 'image', 'fields': {}, 'items': []}
+        try:
+            document = read_image_ocr_text(data)
+        except ShippingImageReadError as error:
+            return {**empty, 'status': 'failed', 'warnings': [f'{filename}：{error}']}
+        except Exception:  # noqa: BLE001 - report per-file OCR failure without losing other previews
+            return {**empty, 'status': 'needs_ocr', 'warnings': [f'{filename} 的图片识别失败，请重试或改用原文档。']}
+        if not document.text:
+            return {**empty, 'status': 'needs_ocr', 'warnings': [f'{filename} 未识别到文字，请换一张更清晰的图片。']}
+        return _parse_cfs_image(filename, document) or _parsed_text_document(filename, document.text, kind='image')
+
+    try:
+        if len(data) > _MAX_TEXT_BYTES:
+            raise ValueError('文本超过 1 MB，请分段复制')
+        text = data.decode('utf-8-sig').strip()
+        if not text:
+            raise ValueError('未读取到文字')
+    except UnicodeDecodeError:
+        warning = f'{filename} 无法按 UTF-8 读取，请直接复制文档文字后粘贴。'
+    except ValueError as error:
+        warning = f'{filename}：{error}'
+    else:
+        return _parsed_text_document(filename, text)
+    return {'filename': filename, 'kind': 'text_document', 'status': 'failed', 'fields': {}, 'items': [], 'warnings': [warning]}
 
 
 _DELIVERY_ORDER = re.compile(r'Delivery\s+order|送货单号|入仓通知', re.I)
@@ -420,12 +522,7 @@ def _parse_attachment_uncached(filename: str, data: bytes) -> dict:
         text = read_docx_text(data)
     except Exception as error:  # noqa: BLE001
         return {**empty, 'status': 'failed', 'warnings': [f'Word 附件读取失败：{filename}（{type(error).__name__}）']}
-    extraction = extract_fields(text)
-    return {
-        'filename': filename, 'kind': 'text_document', 'status': 'parsed',
-        'fields': extraction.fields, 'items': [], 'warnings': extraction.warnings,
-        'text': text,
-    }
+    return _parsed_text_document(filename, text)
 
 
 def _packing_items(rows: list[list], filename: str) -> list[dict]:
@@ -468,12 +565,18 @@ def _row_item(values, mapping: dict, filename: str) -> dict | None:
     return {
         'product_code': code,
         'product_name': str(cell('product_name') or '').strip(),
+        'contract_no': str(cell('contract_no') or cell('customer_po') or '').strip(),
+        'booking_no': str(cell('booking_no') or '').strip(),
+        'client': str(cell('client') or '').strip(),
         'customer_po': str(cell('customer_po') or '').strip(),
         'quantity': quantity,
         'cartons': cartons,
+        'boards': _number(cell('boards')),
         'cbm': _number(cell('cbm')),
         'gross_weight': _number(cell('gross_weight')),
         'net_weight': _number(cell('net_weight')),
+        'factory': str(cell('factory') or '').strip(),
+        'closing': str(cell('closing') or '').strip(),
         'source_file': filename,
     }
 

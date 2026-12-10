@@ -1,9 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 import json
-from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import unquote
 
 import pytest
 from fastapi import FastAPI
@@ -22,7 +23,8 @@ from app.services.auth import AuthContext, AuthGrantContext, get_current_user
 
 @pytest.fixture
 def shipping_export_client(tmp_path, monkeypatch):
-    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path)
+    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path / '导入文件', raising=False)
+    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(tmp_path / 'Desktop'))
     engine = create_engine('sqlite:///' + (tmp_path / 'exports.db').as_posix())
     for model in (ShippingDkDailyNumber, ShippingLoadingSheet, ShippingGeneratedDoc, ShippingTask, OrderLedgerLine):
         model.__table__.create(engine)
@@ -77,7 +79,8 @@ def test_saving_either_sheet_adds_huaxing_brands_to_the_shared_list(shipping_exp
         **params, 'header': {'brandName': 'Moonbeam Toys', 'brandNote': '旧车单品牌'},
     })
     assert truck.status_code == 200
-    assert {path.read_bytes() for path in desktop.rglob('*.xls')} == {so.content, truck.content}
+    assert so.content and truck.content
+    assert not desktop.exists()
     assert set(client.get(f'{root}/brands', params=params).json()['brands']) == {'星月客户', 'Moonbeam Toys'}
 
     repeated = client.post(f'{root}/export', json={
@@ -107,6 +110,149 @@ def test_failed_so_export_does_not_add_a_brand(shipping_export_client, monkeypat
     brands = client.get('/api/shipping/loading-sheets/brands', params={'factory_id': 'huaxing'})
     assert brands.json() == {'brands': []}
     assert client.get('/api/shipping/loading-sheets/next-number', params={'factory_id': 'huaxing'}).json() == {'number': 'W1'}
+
+
+@pytest.mark.parametrize(('header', 'filename'), [
+    ({'sheetDate': '2026-12-07', 'originPort': '盐田', 'vehicle': 'W218'}, '2026年盐田散货W218车.xls'),
+    ({'sheetDate': '2027-01-02', 'originPort': '蛇口', 'cargoType': '柜货', 'vehicle': 'W219车'}, '2027年蛇口柜货W219车.xls'),
+])
+def test_truck_export_name_matches_history_download_and_preview(shipping_export_client, header, filename):
+    client, _ = shipping_export_client
+    params = {'factory_id': 'huaxing'}
+    exported = client.post('/api/shipping/loading-sheets/bulk-truck/export', json={
+        **params, 'header': {**header, 'tableName': '手填表头'}, 'lines': [{'filingCode': '42661'}],
+    })
+    assert exported.status_code == 200
+    assert unquote(exported.headers['content-disposition'].split("''", 1)[1]) == filename
+
+    root = '/api/shipping/generated-docs'
+    record, = client.get(root, params={**params, 'module': 'truck_export'}).json()['docs']
+    assert record['filename'] == filename
+    endpoint = f"{root}/{record['id']}"
+    detail = client.get(endpoint, params=params).json()
+    assert detail['filename'] == filename
+    assert detail['header']['tableName'] == '手填表头'
+    assert detail['header']['cargoType'] == header.get('cargoType', '散货')
+    downloaded = client.get(endpoint + '/download', params=params)
+    assert downloaded.status_code == 200
+    assert unquote(downloaded.headers['content-disposition'].split("''", 1)[1]) == filename
+    preview = client.post(endpoint + '/preview', params=params).json()
+    assert preview['filename'] == filename
+    assert preview['sheets']
+
+
+def test_truck_file_can_be_renamed_and_restored_to_automatic_naming(shipping_export_client):
+    client, user = shipping_export_client
+    params = {'factory_id': 'huaxing'}
+    root = '/api/shipping/generated-docs'
+    exported = client.post('/api/shipping/loading-sheets/bulk-truck/export', json={
+        **params, 'header': {
+            'sheetDate': '2026-12-07', 'originPort': '盐田', 'vehicle': 'W218',
+            'tableName': '发货表头', 'filenameOverride': '客户发货单.XLSX',
+        }, 'lines': [{'filingCode': '42661'}],
+    })
+    assert exported.status_code == 200
+    assert unquote(exported.headers['content-disposition'].split("''", 1)[1]) == '客户发货单.xls'
+    record, = client.get(root, params={**params, 'module': 'truck_export'}).json()['docs']
+    assert record['filename'] == '客户发货单.xls'
+    endpoint = f"{root}/{record['id']}"
+
+    renamed = client.patch(endpoint + '/header', params=params, json={'filenameOverride': '客户专用车表', 'cargoType': '柜货'})
+    assert renamed.status_code == 200
+    assert renamed.json()['filename'] == '客户专用车表.xls'
+    detail = client.get(endpoint, params=params).json()
+    assert detail['header']['cargoType'] == '柜货'
+    assert detail['header']['tableName'] == '发货表头'
+    assert detail['lines'][0]['filingCode'] == '42661'
+    assert client.post(endpoint + '/preview', params=params).json()['filename'] == '客户专用车表.xls'
+    downloaded = client.get(endpoint + '/download', params=params)
+    assert unquote(downloaded.headers['content-disposition'].split("''", 1)[1]) == '客户专用车表.xls'
+
+    assert client.patch(endpoint + '/header', params=params, json={'filenameOverride': '../覆盖文件'}).status_code == 422
+    assert client.patch(endpoint + '/header', params=params, json={'cargoType': '其他'}).status_code == 422
+    assert client.get(endpoint, params=params).json()['filename'] == '客户专用车表.xls'
+    reset = client.patch(endpoint + '/header', params=params, json={'filenameOverride': ''})
+    assert reset.json()['filename'] == '2026年盐田柜货W218车.xls'
+    client.app.dependency_overrides[get_current_user] = lambda: user('huadeng')
+    assert client.patch(endpoint + '/header', params=params, json={'filenameOverride': '跨厂修改'}).status_code == 403
+
+
+def test_legacy_truck_filename_uses_saved_fields_when_available():
+    saved_at = '2025-12-31T16:02:00Z'
+    assert shipping_autogen._resolved_doc_filename(
+        'truck_export', '42661.xls', {'originPort': '盐田', 'vehicle': 'W218'}, [], created_at=saved_at,
+    ) == '2026年盐田散货W218车.xls'
+    assert shipping_autogen._resolved_doc_filename(
+        'truck_export', '42661.xls', {'vehicle': 'W218'}, [], created_at=saved_at,
+    ) == '42661.xls'
+
+
+def test_dk_cabinet_filename_matches_export_history_and_preview(shipping_export_client, monkeypatch):
+    client, user = shipping_export_client
+    now = datetime.fromisoformat('2026-12-08T16:00:00+08:00')
+    monkeypatch.setattr(shipping_loading, 'business_now', lambda: now)
+    with contextmanager(client.app.dependency_overrides[get_db])() as db:
+        db.add(ShippingDkDailyNumber(factory_id='huaxing', business_day='2026-12-08', last_number=10))
+        db.commit()
+    params = {'factory_id': 'huaxing'}
+    root = '/api/shipping/loading-sheets'
+    header = {'tradingCompany': 'DK', 'originPort': '盐田', 'number': 'W99'}
+    lines = [{'tradingCompany': 'ZURU', 'filingCode': '42661'}]
+    exported = client.post(root + '/export', json={**params, 'header': header, 'lines': lines})
+    assert exported.status_code == 200
+    assert exported.headers['x-cabinet-number'] == 'W11'
+    filename = 'DK盐田W11柜.xls'
+    assert unquote(exported.headers['content-disposition'].split("''", 1)[1]) == filename
+    record, = client.get(root, params=params).json()['sheets']
+    assert (record['filename'], record['filingCodes']) == (filename, ['42661'])
+    endpoint = f"{root}/{record['id']}"
+    assert client.get(endpoint, params=params).json()['filename'] == filename
+    download = client.get(endpoint + '/download', params=params)
+    assert unquote(download.headers['content-disposition'].split("''", 1)[1]) == filename
+    assert client.post(endpoint + '/preview', params=params).json()['filename'] == filename
+
+    updated = client.post(root + '/export', json={
+        **params, 'sheetId': record['id'], 'header': {**header, 'originPort': '蛇口', 'tradingCompany': '彩星'}, 'lines': lines,
+    })
+    assert updated.headers['x-cabinet-number'] == 'W11'
+    assert unquote(updated.headers['content-disposition'].split("''", 1)[1]) == '彩星蛇口W11柜.xls'
+    assert client.get(root + '/next-number', params=params).json()['number'] == 'W12'
+
+    rename_url = endpoint + '/filename'
+    assert client.patch(rename_url, params={'factory_id': 'huadeng'}, json={'filename': '客户柜单'}).status_code == 404
+    reader = user('huaxing')
+    read_permissions = frozenset({'shipping:read'})
+    client.app.dependency_overrides[get_current_user] = lambda: replace(reader, permissions=read_permissions, grants=(
+        AuthGrantContext('shipping', '船务', 'huaxing', '*', read_permissions),
+    ))
+    assert client.patch(rename_url, params=params, json={'filename': '客户柜单'}).status_code == 403
+    client.app.dependency_overrides[get_current_user] = lambda: user('huaxing', 'huadeng')
+    for invalid in (' ', '客户/柜单', 'CON', '.xls', '柜' * 81):
+        assert client.patch(rename_url, params=params, json={'filename': invalid}).status_code == 422
+    assert client.get(endpoint, params=params).json()['filename'] == '彩星蛇口W11柜.xls'
+
+    filename = '客户柜单.xls'
+    renamed = client.patch(rename_url, params=params, json={'filename': ' 客户柜单.xlsx '})
+    assert renamed.json() == {'filename': filename}
+    assert client.get(root, params=params).json()['sheets'][0]['filename'] == filename
+    assert client.get(endpoint, params=params).json()['filename'] == filename
+    assert client.post(endpoint + '/preview', params=params).json()['filename'] == filename
+    original = client.get(endpoint + '/download', params=params)
+    assert unquote(original.headers['content-disposition'].split("''", 1)[1]) == filename
+    assert original.content == updated.content
+    reexported = client.post(root + '/export', json={
+        **params, 'sheetId': record['id'], 'header': {**header, 'filenameOverride': '过期文件名'}, 'lines': lines,
+    })
+    assert reexported.headers['x-cabinet-number'] == 'W11'
+    assert unquote(reexported.headers['content-disposition'].split("''", 1)[1]) == filename
+    assert client.patch(endpoint + '/header', params=params, json={'plate': 'TEST'}).json()['filename'] == filename
+
+
+def test_legacy_dk_filename_uses_saved_number_and_line_company():
+    header = {'originPort': '盐田', 'number': 'W99'}
+    lines = [{'tradingCompany': 'DK', 'filingCode': '42661'}]
+    assert shipping_loading._sheet_filename(header, lines, cabinet_number='11') == 'DK盐田W11柜.xls'
+    assert shipping_loading._sheet_filename({'number': 'W11'}, lines) == '42661.xls'
 
 
 def test_daily_dk_numbers_are_issued_at_export(shipping_export_client, monkeypatch, tmp_path):
@@ -189,9 +335,11 @@ def test_dk_mail_sources_wait_for_export_and_keep_legacy_numbers(shipping_export
         first, = shipping_autogen.generate_for_task(*args)
         source = db.get(ShippingGeneratedDoc, first['id'])
         assert json.loads(source.header_json)['number'] == ''
-        folder = tmp_path / 'SO 出货表' / '邮件资料'
-        pending, = folder.rglob('*.xls')
-        assert '待制单' in xlrd.open_workbook(str(pending)).sheet_by_index(0).row_values(4)
+        filename, pending = shipping_autogen.download(db, user('huaxing'), 'huaxing', first['id'])
+        assert filename.endswith('.xls')
+        assert '待制单' in xlrd.open_workbook(file_contents=pending).sheet_by_index(0).row_values(4)
+        assert not (tmp_path / '导入文件').exists()
+        assert not (tmp_path / 'Desktop').exists()
         source.header_json = json.dumps({'number': 'W12'})
         db.commit()
         shipping_autogen.generate_for_task(*args, replace=True)
@@ -199,67 +347,53 @@ def test_dk_mail_sources_wait_for_export_and_keep_legacy_numbers(shipping_export
         assert shipping_loading.next_number(db, 'huaxing') == 'W1'
 
 
-def test_desktop_archives_by_generation_month_and_preserves_same_named_versions(tmp_path, monkeypatch):
-    monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(tmp_path))
-    december = datetime(2026, 12, 31, 23, 59)
-    january = datetime(2027, 1, 1)
-    name = '26年W217车.xlsx'
-    def save(content):
-        return shipping_exports.save_desktop_copy('so_w217', name, content, december)
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        first, second, duplicate, other = pool.map(save, [b'first', b'second', b'first', b'other'])
-    assert duplicate == first
-    assert [path.read_bytes() for path in (first, second, other)] == [b'first', b'second', b'other']
-    folder = tmp_path / '船务表格' / '2026年' / '12月' / 'W217 车单'
-    assert set(folder.iterdir()) == {first, second, other}
-    next_month = shipping_exports.save_desktop_copy('so_w217', name, b'first', january)
-    assert next_month == tmp_path / '船务表格' / '2027年' / '01月' / 'W217 车单' / name
-    assert next_month.read_bytes() == b'first'
+@pytest.mark.parametrize('module', ['bulk-truck', 'truck', 'supplement', 'zuru'])
+def test_export_returns_download_without_local_copies(module, shipping_export_client, tmp_path):
+    client, _ = shipping_export_client
+    response = client.post(f'/api/shipping/loading-sheets/{module}/export', json={
+        'factory_id': 'huaxing', 'header': {'tableName': '测试出货单'}, 'lines': [],
+    })
+    assert response.status_code == 200, response.text
+    assert response.headers['content-disposition'].startswith('attachment;')
+    assert 'x-saved-path' not in response.headers
+    assert response.content
+    assert not (tmp_path / '导入文件').exists()
+    assert not (tmp_path / 'Desktop').exists()
 
 
-def test_so_exports_archive_into_monthly_and_daily_folders_with_filing_code(tmp_path, monkeypatch):
-    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path)
+def test_dk_history_updates_and_deletes_only_the_system_record(shipping_export_client, monkeypatch, tmp_path):
+    client, _ = shipping_export_client
+    root = '/api/shipping/loading-sheets'
+    params = {'factory_id': 'huaxing'}
+    exported = client.post(root + '/export', json={**params, 'header': {}})
+    assert exported.status_code == 200
+    assert not (tmp_path / '导入文件').exists()
+    assert not (tmp_path / 'Desktop').exists()
+    sheet, = client.get(root, params=params).json()['sheets']
+    endpoint = f"{root}/{sheet['id']}"
+    prior = tmp_path / '导入文件' / 'SO 出货表' / sheet['filename']
+    prior.parent.mkdir(parents=True)
+    prior.write_bytes(b'original copy')
+    opened = Mock(return_value='temporary copy.xls')
+    monkeypatch.setattr(file_open, 'open_bytes', opened)
 
-    so_name = shipping_loading.sheet_code_filename(
-        {'number': 'W1'},
-        [{'filingCode': 'ROSS-279188253'}],
-    )
-    truck_name = shipping_autogen.filing_code_filename({}, [{'filingCode': 'GDSM-HKGM002686'}], '.xls')
-    supp_name = shipping_autogen.filing_code_filename({}, [{'itemNo': 'BZ2001'}, {'itemNo': 'BZ2002'}], '.xlsx')
-    assert so_name == 'ROSS-279188253.xls'
-    assert truck_name == 'GDSM-HKGM002686.xls'
-    assert supp_name == 'BZ2001_BZ2002.xlsx'
+    updated = client.patch(endpoint + '/header', params=params, json={'plate': 'TEST-999'})
+    assert updated.status_code == 200
+    assert 'path' not in updated.json()
+    assert client.get(endpoint, params=params).json()['header']['plate'] == 'TEST-999'
+    downloaded = client.get(endpoint + '/download', params=params)
+    assert downloaded.status_code == 200
+    assert 'x-saved-path' not in downloaded.headers
+    assert client.post(endpoint + '/open', params=params).json()['path'] == 'temporary copy.xls'
+    assert opened.call_args.args[1] == downloaded.content
 
-    p1 = shipping_exports.save_import_file('so_dk', so_name, b'day1', now=datetime(2026, 11, 1, 8, 30, 5))
-    p2 = shipping_exports.save_import_file('so_zuru', 'ZURU01.xlsx', b'day24', now=datetime(2026, 11, 24, 9, 15, 0))
-    p3 = shipping_exports.save_import_file('so_dk', 'DEC01.xls', b'dec', now=datetime(2026, 12, 3, 10, 0, 0))
-    p_truck_day1 = shipping_exports.save_import_file('truck_bulk', 'TRUCK_A.xls', b't1', now=datetime(2026, 11, 1, 9, 0, 0))
-    p_truck_day24 = shipping_exports.save_import_file('truck_export', truck_name, b't2', now=datetime(2026, 11, 24, 9, 15, 0))
-    p_supp_day1 = shipping_exports.save_import_file('supplement', 'SUPP_A.xlsx', b'supp1', now=datetime(2026, 11, 1, 8, 0, 0))
-    p_supp_day24 = shipping_exports.save_import_file('supplement', supp_name, b'supp2', now=datetime(2026, 11, 24, 9, 15, 0))
-    p_customs = shipping_exports.save_import_file('customs', 'CUSTOMS.pdf', b'cust', now=datetime(2026, 11, 24, 9, 15, 0))
-
-    assert p1 == str(tmp_path / 'SO 出货表' / '2026年11月' / 'ROSS-279188253.xls')
-    assert p2 == str(tmp_path / 'SO 出货表' / '2026年11月' / 'ZURU01.xlsx')
-    assert p3 == str(tmp_path / 'SO 出货表' / '2026年12月' / 'DEC01.xls')
-    assert p_truck_day1 == str(tmp_path / '车的排出货表' / '2026年11月' / 'TRUCK_A.xls')
-    assert p_truck_day24 == str(tmp_path / '车的排出货表' / '2026年11月' / 'GDSM-HKGM002686.xls')
-    assert p_supp_day1 == str(tmp_path / '补料单' / '2026年11月' / 'SUPP_A.xlsx')
-    assert p_supp_day24 == str(tmp_path / '补料单' / '2026年11月' / 'BZ2001_BZ2002.xlsx')
-    assert p_customs == str(tmp_path / '通关一体化资料' / 'CUSTOMS.pdf')
-
-    so_nov_files = sorted(f.name for f in (tmp_path / 'SO 出货表' / '2026年11月').iterdir())
-    assert so_nov_files == ['ROSS-279188253.xls', 'ZURU01.xlsx']
-    truck_nov_files = sorted(f.name for f in (tmp_path / '车的排出货表' / '2026年11月').iterdir())
-    assert truck_nov_files == ['GDSM-HKGM002686.xls', 'TRUCK_A.xls']
-    supp_nov_files = sorted(f.name for f in (tmp_path / '补料单' / '2026年11月').iterdir())
-    assert supp_nov_files == ['BZ2001_BZ2002.xlsx', 'SUPP_A.xlsx']
+    assert client.delete(endpoint, params=params).status_code == 200
+    assert prior.read_bytes() == b'original copy'
+    assert list(prior.parent.rglob('*.xls')) == [prior]
 
 
-@pytest.mark.parametrize('archive_is_current', [True, False])
-def test_open_truck_export_uses_saved_heading_when_archive_is_stale(tmp_path, monkeypatch, archive_is_current):
-    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path)
+def test_open_truck_export_uses_record_heading_and_leaves_legacy_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path, raising=False)
     filename = 'TRUCK_TEST.xls'
     title = '我的公司运输，出东莞冠宏仓'
     header = {
@@ -267,46 +401,48 @@ def test_open_truck_export_uses_saved_heading_when_archive_is_stale(tmp_path, mo
         'warehouseNo': '8', 'truckType': '3T',
     }
     content = shipping_bulk_truck.render_bulk_xlsx({'header': header})
-    archived_content = content if archive_is_current else shipping_bulk_truck.render_bulk_xlsx({
-        'header': {**header, 'tableName': ''},
-    })
-    path = shipping_exports.save_import_file('truck_export', filename, archived_content)
-    monkeypatch.setattr(shipping_autogen, 'download_with_path', Mock(return_value=(filename, content, '')))
-    open_path = Mock(return_value=path)
+    prior = tmp_path / '车的排出货表' / '2026年12月' / filename
+    prior.parent.mkdir(parents=True)
+    prior.write_bytes(b'original copy')
+    monkeypatch.setattr(shipping_autogen, 'download', Mock(return_value=(filename, content)))
+    open_path = Mock()
     open_copy = Mock(return_value='regenerated.xls')
     monkeypatch.setattr(file_open, 'open_path', open_path)
     monkeypatch.setattr(file_open, 'open_bytes', open_copy)
-    db = Mock()
-    db.scalar.return_value = SimpleNamespace(module='truck_export')
 
-    result = shipping_autogen.open_doc(db, None, 'huaxing', 'truck-test')
+    result = shipping_autogen.open_doc(Mock(), None, 'huaxing', 'truck-test')
 
     assert result['sheets'][0]['cells'][3][4]['v'] == f'{title}  入港8号仓 1只3吨车如下：各'
-    if archive_is_current:
-        open_path.assert_called_once_with(path)
-        open_copy.assert_not_called()
-    else:
-        open_copy.assert_called_once_with(filename, content)
-        open_path.assert_not_called()
-    with open(path, 'rb') as original:
-        assert original.read() == archived_content
+    open_copy.assert_called_once_with(filename, content)
+    open_path.assert_not_called()
+    assert prior.read_bytes() == b'original copy'
+
+
+def test_exports_keep_filing_code_filenames():
+    assert shipping_loading.sheet_code_filename({'number': 'W1'}, [{'filingCode': 'ROSS-279188253'}]) == 'ROSS-279188253.xls'
+    assert shipping_autogen.filing_code_filename({}, [{'filingCode': 'GDSM-HKGM002686'}], '.xls') == 'GDSM-HKGM002686.xls'
+    assert shipping_autogen.filing_code_filename({}, [{'itemNo': 'BZ2001'}, {'itemNo': 'BZ2002'}], '.xlsx') == 'BZ2001_BZ2002.xlsx'
 
 
 def test_so_mail_exposes_its_own_factory_planned_ship_date(monkeypatch):
-    monkeypatch.setattr(shipping_autogen, 'task_fields', lambda *_: {})
+    monkeypatch.setattr(shipping_autogen, 'task_fields', lambda *_: {'destination_country': '中国'})
     db = Mock()
     db.get.return_value = ShippingTask(factory_id='huaxing', planned_ship_date='2026-07-15')
     doc = ShippingGeneratedDoc(factory_id='huaxing', task_id='task-hk', module='so_dk')
     payload = {'header': {'cutoff': '2026-07-16T17:00', 'sheetDate': '2026-12-02'}}
     enrich = shipping_autogen._enrich_payload
-    assert enrich(db, doc, payload)['header']['plannedShipDate'] == '2026-07-15'
-    assert enrich(db, doc, {'header': {'plannedShipDate': '2026-07-14'}})['header']['plannedShipDate'] == '2026-07-14'
+    header = enrich(db, doc, payload)['header']
+    assert header['plannedShipDate'] == '2026-07-15'
+    assert header['destinationCountry'] == '中国'
+    saved_header = enrich(db, doc, {'header': {'plannedShipDate': '2026-07-14', 'destinationCountry': '法国'}})['header']
+    assert saved_header['plannedShipDate'] == '2026-07-14'
+    assert saved_header['destinationCountry'] == '法国'
     doc.factory_id = 'huadeng'
     assert 'plannedShipDate' not in enrich(db, doc, payload)['header']
+    assert 'destinationCountry' not in enrich(db, doc, payload)['header']
 
 
-def test_generated_doc_resolves_filing_code_from_order_ledger_when_lines_blank(tmp_path, monkeypatch):
-    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path)
+def test_generated_doc_resolves_filing_code_from_order_ledger_when_lines_blank(tmp_path):
     engine = create_engine('sqlite:///:memory:')
     ShippingTask.__table__.create(engine)
     OrderLedgerLine.__table__.create(engine)
@@ -383,14 +519,3 @@ def test_generated_doc_resolves_filing_code_from_order_ledger_when_lines_blank(t
         assert truck_name == 'GDSM-HKGM002686.xlsx'
         assert so_name == 'GDSM-HKGM002686.xls'
         assert supp_name == 'BZ2001_BZ2002.xlsx'
-
-        now = datetime(2026, 11, 24, 9, 50, 0)
-        assert shipping_exports.save_import_file('truck_bulk', truck_name, b'x', now=now) == str(
-            tmp_path / '车的排出货表' / '2026年11月' / 'GDSM-HKGM002686.xlsx'
-        )
-        assert shipping_exports.save_import_file('so_dk', so_name, b'x', now=now) == str(
-            tmp_path / 'SO 出货表' / '2026年11月' / 'GDSM-HKGM002686.xls'
-        )
-        assert shipping_exports.save_import_file('supplement', supp_name, b'x', now=now) == str(
-            tmp_path / '补料单' / '2026年11月' / 'BZ2001_BZ2002.xlsx'
-        )

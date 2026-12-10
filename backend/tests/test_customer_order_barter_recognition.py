@@ -47,6 +47,25 @@ PLEASE APPLY DATE CODE WM88111RR-!?26TO BOTH ON PRODUCT & PACKAGING.
     assert not warnings
 
 
+@pytest.mark.parametrize("item_code", ["87292", "88292", "087292"])
+def test_barter_uses_printed_item_even_when_description_is_shared(item_code):
+    line, _ = parser._parse_barter_page(
+        f"{item_code} AF QUICK DRAW 500 PCS 16.4000/PCS 8,200.00\n(100 CTN)\n5 PC PER MASTER",
+        page_number=1, expected_contract=None, ocr_used=True,
+    )
+    assert line["item_code"] == item_code
+    assert line["product_name_zh"] == "绿色发声枪"
+    assert (line["quantity"], line["unit_price"], line["amount"]) == (500, 16.4, 8200)
+
+
+def test_barter_does_not_guess_an_item_from_the_description_without_a_product_row():
+    line, warnings = parser._parse_barter_page(
+        "AF QUICK DRAW", page_number=1, expected_contract=None, ocr_used=True,
+    )
+    assert line["item_code"] == ""
+    assert any("原单货号未能确认" in warning for warning in warnings)
+
+
 HEADER = """PURCHASE CONTRACT CONTRACT #: TNT/F90701
 DELIVERY :OCT 12, 2026
 CUSTOMER :WAL-MART USA (0100000001)

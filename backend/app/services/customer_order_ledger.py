@@ -463,6 +463,16 @@ def _disney_parser_replay_fields(db, row, line, sources):
     return {'unit_price_usd', 'amount_usd'}
 
 
+def _maxx_parser_replay_fields(db, row, line, sources):
+    """Newly recognized original USD facts do not create another MAXX order."""
+    if (line.factory_id, line.customer_code) != ('huaxing', 'maxx'):
+        return set()
+    prices = row.get('_maxx_source_usd_prices') or {}
+    missing = {field for field in ('unit_price_usd', 'amount_usd')
+               if prices.get(field) and row.get(field) == prices[field] and line.data.get(field) in (None, '')}
+    return missing if missing and _same_named_po_source(db, line, row, sources) else set()
+
+
 def _360_price_reference_replay_fields(db, row, line, sources):
     if (line.factory_id, line.customer_code) != ('huakang-a', '360'):
         return set()
@@ -500,6 +510,33 @@ def _same_named_po_source(db, line, row, sources):
     return linked == incoming
 
 
+def _barter_previous_parser_line(db, row, data, sources, controls, qty):
+    if (row.get('product_no'), row.get('product_name_en')) != ('87292', 'AF QUICK DRAW'):
+        return None
+    if not qty or not row.get('reference_no') or controls.get('manual_overrides'):
+        return None
+    line = resolve_existing_line(db, 'huaxing', 'barter', {**row, 'product_no': '88292'})
+    if not line or line.product_no != '88292' or line.quantity != qty:
+        return None
+    old = line.data
+    if (old.get('product_no') != '88292' or data.get('source_kind') != old.get('source_kind')
+            or (old.get('import_controls') or {}).get('manual_overrides')):
+        return None
+    allowed = {'product_no'}
+    date_code = row.get('date_code')
+    date_code_lineage = (row.get('lineage') or {}).get('date_code')
+    if (old.get('date_code') in ('', None) and date_code
+            and (date_code == row.get('_barter_source_date_code')
+                 or date_code_lineage == '当前排期同合同/同产品唯一日期码；原单未可靠识别')):
+        allowed.add('date_code')
+    if (not data.get('packaging') and (old.get('lineage') or {}).get('packaging')
+            == '河源业务统一排期 · 货号 88292 唯一历史值'):
+        allowed.add('packaging')
+    if any(data.get(key) != old.get(key) for key in (data.keys() | old.keys()) - IMPORT_METADATA_FIELDS - allowed):
+        return None
+    return line if _same_named_po_source(db, line, row, sources) else None
+
+
 def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields):
     previous_controls = line.data.get('import_controls') or {}
     if bool(previous_controls.get('ledger_only')) == bool(controls.get('ledger_only')):
@@ -525,6 +562,44 @@ def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_
                                and line.data.get(field) not in ('', None)):
             return False
     return _same_named_po_source(db, line, row, sources)
+
+
+def _same_huakang_c_layout_replay(db, line, data, sources, controls):
+    """The same original PO can use a blank reference in its review copy."""
+    if line.factory_id != "huakang-c" or line.customer_code not in {"index", "jazwares", "strottman"}:
+        return False
+    from .customer_order_huakang_c import get_huakang_c_customer_mapping
+    from .customer_order_unified import TARGET_TEMPLATE
+
+    previous = line.data
+    spec = get_huakang_c_customer_mapping(line.customer_code)
+    legacy, unified = previous, data
+    if previous.get("target_template") == TARGET_TEMPLATE:
+        legacy, unified = data, previous
+    if (
+        legacy.get("target_template") != spec.target_template
+        or not str(legacy.get("id", "")).startswith("pending-")
+        or unified.get("target_template") != TARGET_TEMPLATE
+        or data.get("source_kind") != previous.get("source_kind")
+        or controls.get("manual_overrides")
+        or (previous.get("import_controls") or {}).get("manual_overrides")
+        or data.get("product_no") != line.product_no
+    ):
+        return False
+    reference = str(legacy.get("contract_no") or legacy.get("po_no") or "").strip()
+    if not reference or not (
+        legacy.get("reference_no") in (None, "")
+        and unified.get("reference_no") == line.reference_no == reference
+    ):
+        return False
+    # These manual-form placeholders are blank in the old review-copy row
+    # and may be omitted entirely from the unified row.
+    empty_placeholders = {"date_code", "edu_reservation_row", "product_version", "shipping_item"}
+    for key in (legacy.keys() | unified.keys()) - IMPORT_METADATA_FIELDS - {"reference_no"}:
+        old, new = legacy.get(key), unified.get(key)
+        if old != new and not (key in empty_placeholders and old in (None, "") and new in (None, "")):
+            return False
+    return _same_named_po_source(db, line, data, sources)
 
 
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
@@ -630,6 +705,15 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
             alias = db.get(Identity, (factory, customer, identity))
             line = db.get(Line, alias.line_id) if alias else None
+        if line is None and not reconcile_line and (factory, customer) == ('huaxing', 'barter'):
+            previous = _barter_previous_parser_line(db, row, data, sources, controls, qty)
+            if previous:
+                if previous.id not in seen:
+                    lines.append(previous)
+                    seen.add(previous.id)
+                    parser_replay_warnings.append(
+                        f'{reference}：同一原件已保存，旧台账货号为 88292；原单货号为 87292，请核对旧记录。')
+                continue
         if (line is None and not reconcile_line and (factory, customer) == ('huaxing', 'shushupapa')
                 and product == '50002011' and row.get('customer_name') == 'Meijer'
                 and row.get('country') == 'USA' and reference):
@@ -666,6 +750,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         if line and not reconcile_line:
             replay_fields |= _goliath_parser_replay_fields(db, row, line, sources)
             replay_fields |= _disney_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _maxx_parser_replay_fields(db, row, line, sources)
             replay_fields |= _360_price_reference_replay_fields(db, row, line, sources)
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
         if transition == 'upgrade':
@@ -704,7 +789,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 and key not in replay_fields
                 and data.get(key) != line.data.get(key)]
             same_po = (line.quantity == qty and bool(changed_fields)
-                       and _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields))
+                       and (_same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields)
+                            or _same_huakang_c_layout_replay(db, line, data, sources, controls)))
             if (line.quantity != qty or changed_fields) and not same_po:
                 # An advisory must not become an unrequested amendment. Keep a
                 # separate, idempotent source variant and leave old versions,

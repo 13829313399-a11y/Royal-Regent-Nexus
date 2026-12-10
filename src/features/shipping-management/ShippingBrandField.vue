@@ -10,7 +10,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 
-const props = defineProps<{ factoryId: string }>()
+const props = defineProps<{ factoryId: string; label?: string }>()
+const fieldLabel = computed(() => props.label ?? '品牌')
 const brand = defineModel<string>({ default: '' })
 const inputId = useId()
 const savedBrands = ref<string[]>([])
@@ -68,7 +69,7 @@ async function refreshSavedBrands(open: boolean) {
 
 <template>
   <div class="min-w-0 text-[11px] text-slate-500">
-    <label :for="inputId">品牌</label>
+    <label :for="inputId">{{ fieldLabel }}</label>
     <div class="relative mt-1">
       <input
         :id="inputId"
@@ -81,8 +82,8 @@ async function refreshSavedBrands(open: boolean) {
         <DropdownMenuTrigger as-child>
           <button
             type="button"
-            aria-label="选择品牌"
-            title="选择品牌"
+            :aria-label="`选择${fieldLabel}`"
+            :title="`选择${fieldLabel}`"
             class="absolute inset-y-px right-px inline-flex w-8 items-center justify-center rounded-r-lg border-l border-emerald-100 text-emerald-800 outline-none hover:bg-emerald-50 focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
             <ChevronDown class="size-4" aria-hidden="true" />
@@ -91,7 +92,7 @@ async function refreshSavedBrands(open: boolean) {
         <DropdownMenuContent
           align="end"
           :side-offset="4"
-          aria-label="品牌选项"
+          :aria-label="`${fieldLabel}选项`"
           class="w-44 rounded-lg border border-emerald-100 bg-white"
         >
           <DropdownMenuLabel v-if="brandLoadState !== 'ready'" class="text-[11px] font-normal text-slate-500">

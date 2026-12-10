@@ -50,6 +50,14 @@ def _whole_number(number: float | None) -> int | None:
     return lower + int(number - lower >= 0.5)
 
 
+def w217_weight(cartons: float | None, rate: float | None) -> int | None:
+    if cartons is None or rate is None:
+        return None
+    product = shipping_number(cartons * rate)
+    # Match the twelve-place rounding in W217's Excel formula before rounding to kilograms.
+    return _whole_number(round(product, 12)) if product is not None else None
+
+
 def normalize_shipment_line(line: dict) -> dict:
     """Return the whole carton count and weights used in a shipment sheet."""
     original_cartons = shipping_number(line.get('cartons'))

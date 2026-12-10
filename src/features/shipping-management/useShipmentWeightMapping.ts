@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref, shallowReactive, watch } from 'vue'
+import { computed, onScopeDispose, ref, shallowReactive, toRaw, watch } from 'vue'
 import { loadWeightCatalog, type CartonWeights, type WeightCatalog, type WeightOption } from './shipmentWeightMappings'
 import { roundShippingNumber, shippingNumber } from './shipmentNumbers'
 
@@ -27,10 +27,10 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
   onScopeDispose(() => { ++generation })
 
   function resolve(line: Line, match: Match) {
-    if (!catalog || match.manual) return
+    if (!catalog) return
     const options = catalog.byCode.get(match.code) ?? []
-    matches.set(line, { code: match.code, options })
-    setShipmentWeights(line, options.length === 1 ? options[0]! : emptyWeights)
+    matches.set(line, { ...match, options })
+    if (!match.manual) setShipmentWeights(line, options.length === 1 ? options[0]! : emptyWeights)
   }
 
   async function load() {
@@ -73,8 +73,16 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
 
   function manual(line: Line) {
     if (!scope) return
-    matches.set(line, { code: line.filingCode.trim(), options: [], manual: true })
+    const code = line.filingCode.trim()
+    matches.set(line, { code, options: catalog?.byCode.get(code) ?? [], manual: true })
     setShipmentWeights(line, { grossPerCarton: shippingNumber(line.grossPerCarton), netPerCarton: shippingNumber(line.netPerCarton) })
+  }
+
+  function restore(savedLines: readonly Line[]) {
+    for (const line of savedLines) {
+      const code = line.filingCode?.trim() ?? ''
+      matches.set(toRaw(line), { code, options: catalog?.byCode.get(code) ?? [], manual: true })
+    }
   }
   function choose(line: Line, index: number) {
     const match = matches.get(line)
@@ -87,6 +95,6 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
     pending: computed(() => loading.value && lines().some(line => line.filingCode?.trim() && !matches.get(line)?.manual)),
     options: (line: Line) => matches.get(line)?.options ?? [],
     unmatched: (line: Line) => !!line.filingCode?.trim() && !loading.value && !incomplete.value && matches.get(line)?.options.length === 0 && !matches.get(line)?.manual,
-    incomplete, retry: load, manual, choose,
+    incomplete, retry: load, manual, choose, restore,
   }
 }

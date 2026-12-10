@@ -2,6 +2,7 @@
 import io
 import json
 import re
+from copy import copy
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -111,6 +112,7 @@ def _line_from_item(item: dict, fields: dict) -> dict:
     return normalize_shipment_line({
         'id': uuid4().hex,
         'tradingCompany': 'DK',
+        'brand': str(item.get('brand') or item.get('brand_name') or item.get('brandName') or '').strip(),
         'contract': str(fields.get('contract_no') or item.get('contract_no') or ''),
         'filingCode': str(item.get('product_code') or ''),
         'declareCode': str(item.get('product_code') or ''),
@@ -339,7 +341,7 @@ def _display_cutoff(value: str) -> str:
     return _format_date(value)
 
 
-def _style_from_template(book, xf_index: int) -> xlwt.XFStyle:
+def _style_from_template(book, xf_index: int, *, centered: bool = False) -> xlwt.XFStyle:
     xf = book.xf_list[xf_index]
     style = xlwt.XFStyle()
     font = book.font_list[xf.font_index]
@@ -351,6 +353,8 @@ def _style_from_template(book, xf_index: int) -> xlwt.XFStyle:
     style.font.underline = font.underline_type
     style.font.colour_index = font.colour_index
     style.font.struck_out = bool(font.struck_out)
+    style.font.family = font.family
+    style.font.charset = font.character_set
     border = xf.border
     style.borders = xlwt.Borders()
     style.borders.left = border.left_line_style
@@ -369,11 +373,11 @@ def _style_from_template(book, xf_index: int) -> xlwt.XFStyle:
         style.pattern.pattern_back_colour = background.background_colour_index
     alignment = xf.alignment
     style.alignment = xlwt.Alignment()
-    style.alignment.horz = alignment.hor_align
-    style.alignment.vert = alignment.vert_align
+    style.alignment.horz = xlwt.Alignment.HORZ_CENTER if centered else alignment.hor_align
+    style.alignment.vert = xlwt.Alignment.VERT_CENTER if centered else alignment.vert_align
     style.alignment.wrap = alignment.text_wrapped
     style.alignment.rota = alignment.rotation
-    style.alignment.inde = alignment.indent_level
+    style.alignment.inde = 0 if centered else alignment.indent_level
     style.alignment.shri = alignment.shrink_to_fit
     try:
         format_string = book.format_map[xf.format_key].format_str
@@ -421,15 +425,16 @@ def _render_template(payload: dict) -> bytes:
     sheet.col(19).hidden = True
     sheet.write(6, 19, '每箱体积 (ft³)')
     source = book_in.sheet_by_index(0)
-    cache: dict[int, xlwt.XFStyle] = {}
+    cache: dict[tuple[int, bool], xlwt.XFStyle] = {}
 
-    def style_at(row: int, col: int) -> xlwt.XFStyle:
+    def style_at(row: int, col: int, centered: bool = False) -> xlwt.XFStyle:
         index = source.cell_xf_index(row, col)
-        if index not in cache:
-            cache[index] = _style_from_template(book_in, index)
-        return cache[index]
+        key = (index, centered)
+        if key not in cache:
+            cache[key] = _style_from_template(book_in, index, centered=centered)
+        return cache[key]
 
-    def write(row: int, col: int, value, style_row: int | None = None, style_col: int | None = None, style=None, *, detail=False):
+    def write(row: int, col: int, value, style_row: int | None = None, style_col: int | None = None, style=None, *, detail=False, centered=False):
         style_row = row if style_row is None else style_row
         if not detail and row >= 12:
             row += extra
@@ -437,7 +442,7 @@ def _render_template(payload: dict) -> bytes:
         cells = getattr(row_obj, '_Row__cells', {})
         if col in cells:
             del cells[col]
-        cell_style = style or style_at(style_row, style_col if style_col is not None else col)
+        cell_style = style or style_at(style_row, style_col if style_col is not None else col, detail or centered)
         write_xls_value(book, sheet, row, col, value, cell_style)
 
     write(0, 0, f'发货商：{header.get("shipper") or SHIPPER}')
@@ -487,6 +492,11 @@ def _render_template(payload: dict) -> bytes:
         write(row, 11, text, style=header_align_style(row, 11))
     write(4, 12, '柜', style=header_align_style(4, 12))
 
+    has_brand = any(line.get('brand') for line in lines)
+    for col, text in enumerate(source.row_values(6, 0, 16)):
+        write(6, col, text, centered=True)
+    if has_brand:
+        write(6, 16, '品牌', style_col=14, centered=True)
     for index in range(5 + extra):
         row = 7 + index
         # Repeat an ordinary cargo row when the original detail area grows.
@@ -494,17 +504,31 @@ def _render_template(payload: dict) -> bytes:
         if 5 <= index < 5 + extra:
             sheet.row(row).height = sheet.row(11).height
             sheet.row(row).height_mismatch = True
-        if index >= len(slots) or slots[index] is None:
+        slot = slots[index] if index < len(slots) else None
+        if has_brand:
+            write(row, 16, (slot[1].get('brand') or '') if slot else '', style_row=style_row, style_col=14, detail=True)
+        if slot is None:
             for col in range(16):
                 write(row, col, '', style_row=style_row, detail=True)
             continue
-        number, line = slots[index]
+        number, line = slot
         values = [number, line.get('tradingCompany') or 'DK', line.get('contract') or '',
                   line.get('filingCode') or '', line.get('declareCode') or '', line.get('quantity'), line.get('cartons'),
                   line.get('grossWeight'), line.get('netWeight'), xls_cbm(line, row, 'G'), line.get('category') or '塑胶',
                   line.get('grossPerCarton'), line.get('netPerCarton'),
                   line.get('description') or '', line.get('cartonMark') or header.get('cartonMark') or '',
                   line.get('department') or DEPARTMENT]
+        excel_row = row + 1
+        if line.get('cartons') is not None and line.get('grossPerCarton') is not None:
+            values[7] = XlsFormula(
+                f'IF(OR(G{excel_row}="",L{excel_row}=""),"",ROUND(G{excel_row}*L{excel_row},0))',
+                line.get('grossWeight'),
+            )
+        if line.get('cartons') is not None and line.get('netPerCarton') is not None:
+            values[8] = XlsFormula(
+                f'IF(OR(G{excel_row}="",M{excel_row}=""),"",ROUND(G{excel_row}*M{excel_row},0))',
+                line.get('netWeight'),
+            )
         for col, value in enumerate(values):
             write(row, col, value, style_row=style_row, detail=True)
         sheet.write(row, 19, line.get('cartonVolume'))
@@ -516,14 +540,16 @@ def _render_template(payload: dict) -> bytes:
     write(17, 11, f'品牌:{header.get("brandNote") or ""}')
     tare = str(header.get('tareWeight') or '')
     write(18, 6, f'空柜重量:{tare}{"KGS" if tare and not tare.upper().endswith("KGS") else ""}')
-    write(17, 16, '车头注明 W 柜')
+    write(17, 16, '')
     write(18, 16, str(header.get('vehicle') or ''))
     write(18, 17, '')
-    write(19, 4, '     合计')
+    write(19, 4, '合计', centered=True)
     totals = compute_totals(lines)
     for col, key in ((5, 'quantity'), (6, 'cartons'), (7, 'grossWeight'), (8, 'netWeight'), (9, 'cbm')):
-        value = XlsFormula(f'SUM(J8:J{12 + extra})', totals[key], '0.00') if key == 'cbm' else totals[key]
-        write(19, col, value, style_row=19, style_col=col)
+        letter = chr(ord('A') + col)
+        formula = f'SUM({letter}8:{letter}{12 + extra})'
+        value = XlsFormula(formula, totals[key], '0.00' if key == 'cbm' else '0')
+        write(19, col, value, centered=True)
     write(20, 0, f' 截数期: {_display_cutoff(header.get("cutoff") or "")}')
     write(20, 8, f'      日期  : {_format_date(header.get("sheetDate") or "")}')
     write(20, 12, f'制表人: {header.get("preparer") or PREPARERS[0]}')
@@ -582,6 +608,8 @@ def _render_built(payload: dict) -> bytes:
     center = xlwt.Alignment(); center.horz = xlwt.Alignment.HORZ_CENTER; center.vert = xlwt.Alignment.VERT_CENTER; center.wrap = 1
     left = xlwt.Alignment(); left.horz = xlwt.Alignment.HORZ_LEFT; left.vert = xlwt.Alignment.VERT_CENTER; left.wrap = 1
     base.alignment = left; bold.alignment = center
+    detail_style = copy(base)
+    detail_style.alignment = center
 
     def put(row, col, value, style=base, *, detail=False):
         if row >= 12 and not detail:
@@ -632,30 +660,37 @@ def _render_built(payload: dict) -> bytes:
 
     headers = ['洋行', '合同', '备案货号', '走货申报货号', '数量', '件数', '毛重', '净重', '体积CBM',
                '玩具类别', 'KG/箱\n（毛重）', 'KG/箱\n（净重）', '每单/\n总件数', '部门']
+    has_brand = any(line.get('brand') for line in lines)
+    if has_brand:
+        sheet.col(14).width = 3520
+        headers.append('品牌')
     for col, text in enumerate(headers):
         put(6, col, text, bold)
 
     for index in range(5 + extra):
         row = 7 + index
-        if index >= len(slots) or slots[index] is None:
-            for col in range(14):
-                put(row, col, '', detail=True)
+        slot = slots[index] if index < len(slots) else None
+        if slot is None:
+            for col in range(len(headers)):
+                put(row, col, '', detail_style, detail=True)
             continue
-        _, line = slots[index]
+        _, line = slot
         values = [line.get('tradingCompany') or 'DK', line.get('contract') or '', line.get('filingCode') or '',
                   line.get('declareCode') or '', line.get('quantity'), line.get('cartons'),
                   line.get('grossWeight'), line.get('netWeight'), xls_cbm(line, row, 'F'),
                   line.get('category') or '塑胶', line.get('grossPerCarton'), line.get('netPerCarton'), line.get('description') or '',
                   line.get('department') or DEPARTMENT]
+        if has_brand:
+            values.append(line.get('brand') or '')
         for col, value in enumerate(values):
             if value is not None:
-                put(row, col, value, detail=True)
+                put(row, col, value, detail_style, detail=True)
         sheet.write(row, 19, line.get('cartonVolume'))
 
-    put(20, 3, '     合计', bold)
+    put(20, 3, '合计', bold)
     for col, key in ((5, 'cartons'), (6, 'grossWeight'), (7, 'netWeight')):
         put(20, col, totals[key], bold)
-    put(20, 4, xlwt.Formula(f'SUM(E8:E{12 + extra})'), bold)
+    put(20, 4, XlsFormula(f'SUM(E8:E{12 + extra})', totals['quantity']), bold)
     put(20, 8, XlsFormula(f'SUM(I8:I{12 + extra})', totals['cbm'], '0.00'), bold)
 
     put(16, 3, header.get('photoNote') or '注，要照相', title)
@@ -966,10 +1001,26 @@ def _sheet_variant(header: dict) -> str:
 
 def _sheet_filename(
     header: dict, lines: list, *,
-    db=None, factory_id: str = '', task_id: str = '', index: dict | None = None,
+    db=None, factory_id: str = '', task_id: str = '', index: dict | None = None, cabinet_number: str = '',
 ) -> str:
+    variant = _sheet_variant(header)
+    if variant == 'dk':
+        if stem := header.get('filenameOverride'):
+            return f'{stem}.xls'
+        trading_company = str(header.get('tradingCompany') or '').strip()
+        if not trading_company:
+            trading_company = next((
+                name for line in lines if isinstance(line, dict)
+                if (name := str(line.get('tradingCompany') or '').strip())
+            ), '')
+        port = str(header.get('originPort') or '').strip()
+        number = str(cabinet_number or header.get('number') or '').strip()
+        match = re.fullmatch(r'(?:W\s*)?([0-9]+)(?:\s*柜)?', number, re.IGNORECASE)
+        if trading_company and port and match:
+            stem = f'{trading_company}{port}W{match[1]}柜'
+            return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', stem) + '.xls'
     codes = resolve_filing_codes(db, factory_id, header, lines, task_id=task_id, index=index)
-    if _sheet_variant(header) == 'hq':
+    if variant == 'hq':
         base = '_'.join(codes) if codes else f"HQ柜出货_{header.get('soNo') or header.get('number') or '未命名'}"
         return f'{base}.xlsx'
     base = '_'.join(codes) if codes else 'SO出货表'
@@ -978,9 +1029,14 @@ def _sheet_filename(
 
 def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple[str, bytes, str]:
     authorize(user, factory_id, 'import')
-    header = payload.get('header') or {}
+    header = dict(payload.get('header') or {})
+    header.pop('filenameOverride', None)
     lines = payload.get('lines') or []
     task_id = str(payload.get('taskId') or '')
+    variant = 'hq' if str(payload.get('variant') or 'dk').lower() == 'hq' else 'dk'
+    sheet_id = str(payload.get('sheetId') or '')
+    if sheet_id or variant == 'dk':
+        lock_transaction(db, 'shipping-dk-number', factory_id)
     if task_id:
         task = db.scalar(select(ShippingTask).where(
             ShippingTask.id == task_id, ShippingTask.factory_id == factory_id,
@@ -989,14 +1045,23 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
             email_day = _email_date(task_fields(db, task).get('received_at'))
             if email_day:
                 header['sheetDate'] = email_day
-    variant = 'hq' if str(payload.get('variant') or 'dk').lower() == 'hq' else 'dk'
+    existing_sheet = None
+    if sheet_id:
+        existing_sheet = db.scalar(select(ShippingLoadingSheet).where(
+            ShippingLoadingSheet.id == sheet_id, ShippingLoadingSheet.factory_id == factory_id,
+        ))
+        if existing_sheet is None:
+            raise HTTPException(404, '要覆盖的柜货单不存在')
+        if stem := json.loads(existing_sheet.header_json or '{}').get('filenameOverride'):
+            header['filenameOverride'] = stem
     if variant == 'dk':
         lines = [_normalize_export_line(line) for line in lines]
-        lock_transaction(db, 'shipping-dk-number', factory_id)
     issued_at = business_now()
     day = issued_at.date().isoformat()
     header['_variant'] = variant
-    if variant == 'dk':
+    if existing_sheet is not None:
+        number = existing_sheet.number
+    elif variant == 'dk':
         counter = _daily_counter(db, factory_id, day)
         counter.last_number += 1
         db.add(counter)
@@ -1005,28 +1070,32 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
         number = str(header.get('number') or '').strip() or next_number(db, factory_id)
     header['number'] = number
     totals = compute_totals(lines)
-    sheet = ShippingLoadingSheet(
-        id=_new_id(), factory_id=factory_id, number=number,
-        sheet_date=day, task_id=task_id,
-        header_json=json.dumps(header, ensure_ascii=False),
-        lines_json=json.dumps(lines, ensure_ascii=False),
-        totals_json=json.dumps(totals, ensure_ascii=False),
-        created_by=user.id, created_at=issued_at.replace(tzinfo=None).isoformat(timespec='microseconds'),
-    )
     filename = _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=task_id)
     if variant == 'hq':
         from app.services import shipping_zuru
         content = shipping_zuru.render_hq_xlsx(_hq_payload(header, lines))
-        module = 'so_zuru'
     else:
         content = render_xls({'header': header, 'lines': lines})
-        module = 'so_dk'
-    db.add(sheet)
+    if existing_sheet is not None:
+        existing_sheet.sheet_date = day
+        existing_sheet.task_id = task_id
+        existing_sheet.header_json = json.dumps(header, ensure_ascii=False)
+        existing_sheet.lines_json = json.dumps(lines, ensure_ascii=False)
+        existing_sheet.totals_json = json.dumps(totals, ensure_ascii=False)
+        existing_sheet.created_by = user.id
+        existing_sheet.created_at = issued_at.replace(tzinfo=None).isoformat(timespec='microseconds')
+        sheet = existing_sheet
+    else:
+        sheet = ShippingLoadingSheet(
+            id=_new_id(), factory_id=factory_id, number=number,
+            sheet_date=day, task_id=task_id,
+            header_json=json.dumps(header, ensure_ascii=False),
+            lines_json=json.dumps(lines, ensure_ascii=False),
+            totals_json=json.dumps(totals, ensure_ascii=False),
+            created_by=user.id, created_at=issued_at.replace(tzinfo=None).isoformat(timespec='microseconds'),
+        )
+        db.add(sheet)
     db.commit()
-    try:
-        shipping_exports.save_generated_file(module, filename, content)
-    except Exception:  # noqa: BLE001 - drop-folder copy is best effort
-        pass
     return filename, content, number
 
 
@@ -1049,7 +1118,9 @@ def list_sheets(db, user: AuthContext, factory_id: str, limit: int = 50, variant
         codes = resolve_filing_codes(db, factory_id, header, lines, task_id=row.task_id, index=index)
         result.append({
             'id': row.id, 'number': row.number, 'sheetDate': row.sheet_date,
-            'filename': _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=row.task_id, index=index),
+            'filename': _sheet_filename(
+                header, lines, db=db, factory_id=factory_id, task_id=row.task_id, index=index, cabinet_number=row.number,
+            ),
             'filingCodes': codes,
             'variant': current,
             'task_id': row.task_id,
@@ -1078,79 +1149,62 @@ def get_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
     codes = resolve_filing_codes(db, factory_id, header, lines, task_id=row.task_id)
     return {
         'id': row.id, 'number': row.number, 'sheetDate': row.sheet_date,
-        'filename': _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=row.task_id), 'createdAt': row.created_at,
+        'filename': _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=row.task_id, cabinet_number=row.number),
+        'createdAt': row.created_at,
         'filingCodes': codes, 'variant': _sheet_variant(header),
         'task_id': row.task_id,
         'header': header, 'lines': lines, 'totals': json.loads(row.totals_json or '{}'),
     }
 
 
-def _render_sheet_bytes(db, user: AuthContext, factory_id: str, sheet_id: str) -> tuple[str, bytes, str]:
+def download_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> tuple[str, bytes]:
     row, header, lines = _load_sheet(db, user, factory_id, sheet_id)
     header['transportCompany'] = _transport_company_name(header.get('transportCompany') or '')
-    filename = _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=row.task_id)
+    filename = _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=row.task_id, cabinet_number=row.number)
     variant = _sheet_variant(header)
     if variant == 'hq':
         from app.services import shipping_zuru
         content = shipping_zuru.render_hq_xlsx(_hq_payload(header, lines))
     else:
         content = render_xls({'header': header, 'lines': lines})
-    return filename, content, variant
-
-
-def download_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> tuple[str, bytes, str]:
-    filename, content, variant = _render_sheet_bytes(db, user, factory_id, sheet_id)
-    module = 'so_zuru' if variant == 'hq' else 'so_dk'
-    saved_path = shipping_exports.save_import_file(module, filename, content)
-    return filename, content, saved_path
+    return filename, content
 
 
 def open_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
-    filename, content, variant = _render_sheet_bytes(db, user, factory_id, sheet_id)
-    module = 'so_zuru' if variant == 'hq' else 'so_dk'
-    export_root = shipping_exports.EXPORT_ROOT / 'SO 出货表'
-    target = shipping_exports.build_so_target(export_root, filename)
-    if not target.exists():
-        safe = shipping_exports._safe_name(filename)
-        target = next((item for item in export_root.glob(f'*年*月/{safe}') if item.exists()), target)
-    if target.exists():
-        if variant == 'dk' and not shipping_exports.archive_matches(target, content):
-            path = file_open.open_bytes(filename, content)
-        else:
-            path = file_open.open_path(str(target))
-    else:
-        saved = shipping_exports.save_import_file(module, filename, content)
-        path = file_open.open_path(saved) if saved and Path(saved).exists() else file_open.open_bytes(filename, content)
+    filename, content = download_sheet(db, user, factory_id, sheet_id)
+    path = file_open.open_bytes(filename, content)
     return {'opened': True, 'path': path, 'filename': filename, 'sheets': file_open.workbook_preview(filename, content)}
 
 
 def preview_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
-    filename, content, _variant = _render_sheet_bytes(db, user, factory_id, sheet_id)
-    from app.services import file_open
+    filename, content = download_sheet(db, user, factory_id, sheet_id)
     return {'opened': False, 'path': '', 'filename': filename, 'sheets': file_open.workbook_preview(filename, content)}
 
 
 def update_sheet_header(db, user: AuthContext, factory_id: str, sheet_id: str, payload: dict) -> dict:
     authorize(user, factory_id, 'write')
+    lock_transaction(db, 'shipping-dk-number', factory_id)
     row, header, lines = _load_sheet(db, user, factory_id, sheet_id)
     allowed = ('contractNo', 'soNo', 'vessel', 'voyage', 'plate', 'containerNo', 'sealNo', 'tareWeight')
     for key in allowed:
         if key in payload:
             header[key] = str(payload.get(key) or '')
     row.header_json = json.dumps(header, ensure_ascii=False)
+    filename = _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=row.task_id, cabinet_number=row.number)
     db.commit()
-    filename, content, variant = _render_sheet_bytes(db, user, factory_id, sheet_id)
-    export_root = shipping_exports.EXPORT_ROOT / 'SO 出货表'
-    target = shipping_exports.build_so_target(export_root, filename)
-    if not target.exists():
-        safe = shipping_exports._safe_name(filename)
-        target = next((item for item in export_root.glob(f'*年*月/{safe}') if item.exists()), target)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
-    except OSError:
-        target = Path(shipping_exports.save_import_file('so_zuru' if variant == 'hq' else 'so_dk', filename, content) or '')
-    return {'updated': True, 'filename': filename, 'path': str(target)}
+    return {'updated': True, 'filename': filename}
+
+
+def rename_sheet(db, user: AuthContext, factory_id: str, sheet_id: str, filename: str) -> dict:
+    authorize(user, factory_id, 'write')
+    lock_transaction(db, 'shipping-dk-number', factory_id)
+    row, header, lines = _load_sheet(db, user, factory_id, sheet_id)
+    if _sheet_variant(header) != 'dk':
+        raise HTTPException(404, 'DK 柜货单不存在')
+    header['filenameOverride'] = shipping_exports.normalize_filename_stem(filename)
+    row.header_json = json.dumps(header, ensure_ascii=False)
+    db.commit()
+    return {'filename': _sheet_filename(header, lines)}
 
 
 def delete_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
@@ -1160,22 +1214,9 @@ def delete_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
     if row is None or row.factory_id != factory_id:
         raise HTTPException(404, '柜货单不存在')
     header = json.loads(row.header_json or '{}')
-    lines = json.loads(row.lines_json or '[]')
-    filenames = {_sheet_filename(header, lines), sheet_filename(header)}
     if row.sheet_date == _today().isoformat() and _sheet_variant(header) == 'dk':
         # Remember legacy numbers even if the first action after rollout is deletion.
         db.add(_daily_counter(db, factory_id, row.sheet_date))
     db.delete(row)
     db.commit()
-    so_dir = shipping_exports.EXPORT_ROOT / 'SO 出货表'
-    for name in filenames:
-        if not name:
-            continue
-        safe = shipping_exports._safe_name(name)
-        try:
-            (so_dir / safe).unlink(missing_ok=True)
-            for monthly_match in so_dir.glob(f'*年*月/*_{safe}'):
-                monthly_match.unlink(missing_ok=True)
-        except OSError:
-            pass
     return {'deleted': True}

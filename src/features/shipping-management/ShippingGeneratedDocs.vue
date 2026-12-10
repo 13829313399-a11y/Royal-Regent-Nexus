@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, useId, watch } from 'vue'
+import ShippingCountryInput from './ShippingCountryInput.vue'
+import { computed, onMounted, onScopeDispose, reactive, ref, useId, watch } from 'vue'
 import { ChevronDown, Download, FileSpreadsheet, Mail, RefreshCw, Trash2 } from '@lucide/vue'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
-import { getApiErrorMessage } from '@/lib/http'
+import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
+import { downloadBlob } from './downloadBlob'
+import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 import { productNameForCode } from './productName'
 import { formatTruckTableName, manualTruckTableName } from './truckTableName'
 import {
   deleteGeneratedDoc,
+  downloadGeneratedDocAttachment,
   getGeneratedDoc,
   listGeneratedDocs,
   searchScheduleProducts,
@@ -17,10 +21,10 @@ import {
 
 import { w217FilingCode, type W217MailSource } from './w217SourceLines'
 
-const props = defineProps<{ factoryId: string; module: 'so' | 'truck' | 'supplement'; label?: string; heading?: string; compact?: boolean; w217Target?: boolean; initialMailTaskId?: string }>()
+const props = defineProps<{ factoryId: string; module: 'so' | 'truck' | 'supplement'; label?: string; heading?: string; compact?: boolean; w217Target?: boolean; initialMailTaskId?: string; initialMailRevision?: number }>()
 const emit = defineEmits<{
   'import-cabinet': [payload: { taskId: string; filename: string; header: Record<string, unknown>; lines: Array<Record<string, unknown>> }]
-  'import-w217': [payload: W217MailSource]
+  'import-w217': [payload: W217MailSource, onImported?: () => void]
   'import-truck': [payload: { mode: 'buzzbee' | 'bulk'; taskId: string; filename: string; header: Record<string, unknown>; lines: Array<Record<string, unknown>> }]
 }>()
 
@@ -29,20 +33,31 @@ const docsPanelOpen = ref(true)
 const docsListOpen = ref(true)
 const docsListId = useId()
 const loading = ref(false)
+const downloadingDoc = ref(false)
+const { href: downloadHref, prepareDownload } = useShippingHistoryDownload('generated', () => props.factoryId)
 const message = ref('')
 const lookupWarning = ref('')
-const docIssues = ref<Record<string, boolean>>({})
 const pendingId = ref('')
 const busyId = ref('')
 const selectedDocIds = ref<string[]>([])
 const bulkDeleteArmed = ref(false)
 const bulkDeleting = ref(false)
-const imported = ref<Record<string, boolean>>({})
+const imported = reactive(new Set<string>())
 const selectedId = ref('')
 const detail = ref<GeneratedDocDetail | null>(null)
 const showDetail = ref(false)
 const loadingDetail = ref(false)
 const saving = ref(false)
+let detailRequest = 0
+let listRequest = 0
+let truckImportRequest = 0
+let disposed = false
+onScopeDispose(() => {
+  disposed = true
+  detailRequest++
+  listRequest++
+  truckImportRequest++
+})
 const isSo = computed(() => props.module === 'so')
 const simplifyMailPanel = computed(() => props.factoryId === 'huaxing' && (isSo.value || props.module === 'truck'))
 const showSelectedMailActions = computed(() => !simplifyMailPanel.value && !props.w217Target)
@@ -126,7 +141,7 @@ const truckFields: CabinetField[] = [
   { key: 'bookingNo', label: '订舱号', hint: '邮件自动识别' },
   { key: 'filingCode', label: '备案货号', hint: '手动' },
   { key: 'poNo', label: '箱唛（PO）', hint: '邮件识别·合同带出' },
-  { key: 'country', label: '国家', hint: '邮件自动识别' },
+  { key: 'country', label: '出口国家', hint: '邮件自动识别' },
   { key: 'brandName', label: '品牌', hint: '邮件识别/合同带出' },
   { key: 'vehicle', label: '车头注明（车次）', hint: '手动' },
   { key: 'arrivalCutoff', label: '到货截止日期', hint: '邮件自动识别' },
@@ -149,18 +164,26 @@ const displayFields = computed(() => {
 const form = reactive<Record<string, string>>({})
 const tableNameEdited = ref(false)
 const manualPo = ref<string>()
+const countryEdited = ref(false)
 
-function importedKey(id: string) {
-  return `shipping-cabinet-imported:${props.factoryId}:${id}`
+function importedKey(factoryId: string, id: string, target: 'cabinet' | 'w217' = 'cabinet') {
+  return `shipping-${target}-imported:${factoryId}:${id}`
 }
 
-function markImported(docId: string) {
-  imported.value = { ...imported.value, [docId]: true }
-  window.localStorage.setItem(importedKey(docId), '1')
+function markImported(factoryId: string, docId: string, target: 'cabinet' | 'w217' = 'cabinet') {
+  if (disposed) return
+  const key = importedKey(factoryId, docId, target)
+  imported.add(key)
+  try { window.localStorage.setItem(key, '1') }
+  catch { /* The current workspace still remembers the import. */ }
+}
+
+function isCabinetImported(doc: GeneratedDoc | null) {
+  return Boolean(doc && imported.has(importedKey(props.factoryId, doc.id)))
 }
 
 function isImported(doc: GeneratedDoc | null) {
-  return Boolean(doc && imported.value[doc.id])
+  return isCabinetImported(doc) || Boolean(doc && isSo.value && imported.has(importedKey(props.factoryId, doc.id, 'w217')))
 }
 
 function displayName(doc: GeneratedDoc) {
@@ -172,20 +195,25 @@ function attachmentLabel(doc: GeneratedDoc) {
   return doc.email_name?.trim() || doc.filename
 }
 
-function attachmentIssue(doc: GeneratedDoc) {
-  return Boolean(docIssues.value[doc.id])
-}
-
-function downloadName(doc: GeneratedDoc) {
-  const ext = doc.filename.match(/\.[^.]+$/)?.[0] || ''
-  if (doc.id === selectedId.value && form.filingCode?.trim()) {
-    return `${form.filingCode.trim()}${ext}`
+async function downloadDoc(doc: GeneratedDoc) {
+  if (downloadingDoc.value) return
+  const customStem = doc.id === selectedId.value ? form.filingCode?.trim() : ''
+  const { factoryId, isCurrent } = prepareDownload(doc.id)
+  downloadingDoc.value = true
+  message.value = `正在下载 ${doc.filename}…`
+  try {
+    const { blob, filename } = await downloadGeneratedDocAttachment(factoryId, doc.id)
+    if (!isCurrent()) return
+    const actualName = filename || doc.filename
+    const extension = actualName.match(/\.[^.]+$/)?.[0] || ''
+    const downloadName = customStem ? `${customStem}${extension}` : actualName
+    message.value = await downloadBlob(blob, downloadName, props.module, isCurrent)
+  } catch (error) {
+    message.value = `下载失败：${await getApiErrorMessageAsync(error)}`
+  } finally {
+    if (!isCurrent()) message.value = ''
+    downloadingDoc.value = false
   }
-  return doc.filename
-}
-
-function downloadUrl(doc: GeneratedDoc) {
-  return `/api/shipping/generated-docs/${doc.id}/download?factory_id=${encodeURIComponent(props.factoryId)}`
 }
 
 function value(value: unknown) {
@@ -200,9 +228,27 @@ function fillSchedulePo(po: unknown) {
   if (!props.w217Target && !form.poNo?.trim() && po) form.poNo = value(po)
 }
 
+function fillScheduleCountry(items: Awaited<ReturnType<typeof searchScheduleProducts>>, query: string) {
+  if (countryEdited.value || form.country?.trim()) return
+  const key = query.trim().toLowerCase()
+  const countries = new Set(items
+    .filter(item => [item.so_number, item.contract_no, item.product_code, item.customer_po]
+      .some(field => value(field).trim().toLowerCase() === key))
+    .map(item => value(item.country).trim())
+    .filter(Boolean))
+  if (countries.size === 1) form.country = [...countries][0]!
+}
+
+function mailCountry(header: Record<string, unknown>) {
+  return value(isSo.value ? header.destinationCountry : header.country).trim()
+    || value(isSo.value ? header.country : header.destinationCountry).trim()
+    || value(header.destination_country).trim()
+}
+
 function fillForm(source: GeneratedDocDetail) {
   const header = source.header ?? {}
   manualPo.value = undefined
+  countryEdited.value = false
   form.number = value(header.number)
   form.shipper = value(header.shipper) || '华兴玩具制品（河源）有限公司'
   form.consignee = value(header.consignee) || '华登玩具制品有限公司'
@@ -214,7 +260,6 @@ function fillForm(source: GeneratedDocDetail) {
   form.transportCompany = value(header.transportCompany)
   form.containerType = value(header.containerType)
   form.tradeTerm = value(header.tradeTerm) || 'FOB'
-  form.country = value(header.destinationCountry)
   form.originPort = value(header.originPort) || '盐田'
   form.bookingNo = value(header.bookingNo) || value(header.soNo)
   form.containerNo = value(header.containerNo)
@@ -231,7 +276,7 @@ function fillForm(source: GeneratedDocDetail) {
   form.brandNote = value(header.brandNote) || value(header.brandName)
   form.brandName = value(header.brandName) || value(header.brandNote)
   form.warehouseNo = value(header.warehouseNo) || value(header.warehouse_no)
-  form.country = value(header.country) || value(header.destinationCountry)
+  form.country = mailCountry(header)
   form.arrivalCutoff = value(header.arrivalCutoff) || value(header.cutoff)
   form.vehicle = value(header.vehicle)
   form.truckType = value(header.truckType)
@@ -248,18 +293,21 @@ function fillForm(source: GeneratedDocDetail) {
 }
 
 async function enrichFromSchedule() {
+  const doc = detail.value
+  const factoryId = props.factoryId
   const query = [form.soNo, form.bookingNo, form.contractNo, form.filingCode, form.poNo]
     .map((item) => String(item || '').trim())
     .find(Boolean)
   if (!query) return
   try {
-    const items = await searchScheduleProducts(props.factoryId, query)
+    const items = await searchScheduleProducts(factoryId, query)
+    if (detail.value !== doc || props.factoryId !== factoryId) return
     const item = items[0]
     if (!item) return
     if (!String(form.contractNo || '').trim() && item.contract_no) form.contractNo = String(item.contract_no)
     fillSchedulePo(item.customer_po)
     if (!String(form.filingCode || '').trim() && item.product_code) form.filingCode = String(item.product_code)
-    if (!String(form.country || '').trim() && item.country) form.country = String(item.country)
+    fillScheduleCountry(items, query)
     if (!String(form.brandName || '').trim() && item.brand) form.brandName = String(item.brand)
     if (!String(form.brandNote || '').trim() && item.brand) form.brandNote = String(item.brand)
     form.soNo = String(form.soNo || item.so_number || '')
@@ -270,13 +318,18 @@ async function enrichFromSchedule() {
 }
 
 async function loadDetail(doc: GeneratedDoc | null) {
+  const request = ++detailRequest
+  const factoryId = props.factoryId
   detail.value = null
   lookupWarning.value = ''
+  loadingDetail.value = Boolean(doc)
   if (!doc) return
-  loadingDetail.value = true
+  const isCurrent = () => detailRequest === request && props.factoryId === factoryId && selectedId.value === doc.id
   try {
-    detail.value = await getGeneratedDoc(props.factoryId, doc.id)
-    fillForm(detail.value)
+    const loaded = await getGeneratedDoc(factoryId, doc.id)
+    if (!isCurrent()) return
+    detail.value = loaded
+    fillForm(loaded)
     void enrichFromSchedule()
     if (!String(form.poNo || '').trim() && String(form.contractNo || '').trim()) {
       void onContractChange()
@@ -286,6 +339,7 @@ async function loadDetail(doc: GeneratedDoc | null) {
       void onContractChange()
     }
   } catch (error) {
+    if (!isCurrent()) return
     const text = getApiErrorMessage(error)
     if (text.includes('生成文件不存在')) {
       docs.value = docs.value.filter((item) => item.id !== doc.id)
@@ -294,29 +348,47 @@ async function loadDetail(doc: GeneratedDoc | null) {
     }
     message.value = `读取文件详情失败：${text}`
   } finally {
-    loadingDetail.value = false
+    if (detailRequest === request) loadingDetail.value = false
   }
 }
 
 async function load() {
+  const request = ++listRequest
+  const factoryId = props.factoryId
+  const module = props.module
+  const isCurrent = () => listRequest === request && props.factoryId === factoryId && props.module === module
   loading.value = true
   try {
-    docs.value = await listGeneratedDocs(props.factoryId, props.module)
+    const listed = await listGeneratedDocs(factoryId, module)
+    if (!isCurrent()) return
+    docs.value = listed
     const ids = new Set(docs.value.map((doc) => doc.id))
     selectedDocIds.value = selectedDocIds.value.filter((id) => ids.has(id))
-    imported.value = Object.fromEntries(docs.value.map((doc) => [doc.id, window.localStorage.getItem(importedKey(doc.id)) === '1']))
+    try {
+      for (const doc of listed) {
+        const key = importedKey(factoryId, doc.id)
+        if (window.localStorage.getItem(key) === '1') imported.add(key)
+        if (module === 'so') {
+          const w217Key = importedKey(factoryId, doc.id, 'w217')
+          if (window.localStorage.getItem(w217Key) === '1') imported.add(w217Key)
+        }
+      }
+    } catch { /* Storage restrictions must not block reading the mail data. */ }
     if (!ids.has(selectedId.value)) {
       selectedId.value = props.initialMailTaskId
         ? docs.value.find(doc => doc.task_id === props.initialMailTaskId)?.id ?? ''
         : docs.value[0]?.id ?? ''
     }
     await loadDetail(selectedDoc.value)
-    if (!selectedDoc.value && props.initialMailTaskId) message.value = '未找到本次 W 车的邮件资料，请在列表中选择后导入。'
+    if (!isCurrent()) return
+    if (!selectedDoc.value && props.initialMailTaskId) {
+      message.value = `未找到本次${props.w217Target ? ' W 车' : ''}的邮件资料，请在列表中选择后导入。`
+    }
     else if (detail.value || !selectedId.value) message.value = ''
   } catch (error) {
-    message.value = getApiErrorMessage(error)
+    if (isCurrent()) message.value = getApiErrorMessage(error)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -384,8 +456,8 @@ function mailLineContract(line: Record<string, unknown>, exactContract: boolean)
 async function resolveValidatedScheduleLines(
   contractValue: string,
   lines: Array<Record<string, unknown>>,
-  fallbackCode?: string,
-  lookup: ScheduleLookup = { factoryId: props.factoryId, fields: form },
+  fallbackCode: string | undefined,
+  lookup: ScheduleLookup,
 ): Promise<Array<Record<string, unknown>> | null> {
   const contract = String(contractValue || '').trim()
   if (!contract) {
@@ -483,7 +555,7 @@ async function resolveValidatedScheduleLines(
       grossWeight: item.gross_weight ?? null,
       netWeight: item.net_weight ?? null,
       cbm: item.cbm ?? null,
-      country: item.country || fields.country || '',
+      country: fields.country || item.country || '',
       brand: item.brand || fields.brandName || fields.brandNote || '',
       so: item.so_number || fields.bookingNo || fields.soNo || '',
       po: knownPo || item.customer_po || fields.poNo || '',
@@ -573,7 +645,7 @@ async function importCabinet() {
       : contractSet.size <= 1
         ? await resolveValidatedScheduleLines(contract, lines, formAtClick.filingCode, lookup)
         : await fillProductNames(lines, factoryId)
-    if (props.factoryId !== factoryId || props.w217Target !== w217Target || detail.value?.id !== doc.id || selectedId.value !== doc.id) return
+    if (disposed || props.factoryId !== factoryId || props.w217Target !== w217Target || detail.value?.id !== doc.id || selectedId.value !== doc.id) return
     if (Object.keys(form).length !== Object.keys(formAtClick).length || Object.entries(formAtClick).some(([key, value]) => form[key] !== value)) {
       message.value = '邮件资料已修改，请重新导入。'
       return
@@ -585,12 +657,12 @@ async function importCabinet() {
     }
     message.value = ''
     if (contractSet.size > 1) header.contractNo = [...contractSet][0]
-    const payload = { taskId: doc.task_id, filename: doc.filename, header, lines: resolvedLines }
+    const payload = { taskId: doc.task_id, filename: doc.filename, header, lines: applyEditedCountry(resolvedLines, formAtClick.country) }
     if (w217Target) {
-      emit('import-w217', payload)
+      emit('import-w217', payload, () => markImported(factoryId, doc.id, 'w217'))
     } else {
       emit('import-cabinet', payload)
-      markImported(doc.id)
+      markImported(factoryId, doc.id)
       message.value = `已把 ${doc.filename} 的表头与明细导入柜货单。`
     }
   } catch (error) {
@@ -601,32 +673,53 @@ async function importCabinet() {
 }
 
 async function saveData() {
-  if (!selectedDoc.value || !detail.value) return
+  const doc = detail.value
+  const factoryId = props.factoryId
+  if (!doc || selectedId.value !== doc.id || saving.value) return
   saving.value = true
+  const isCurrent = () => detail.value === doc && selectedId.value === doc.id && props.factoryId === factoryId
   try {
-    detail.value = await updateGeneratedDoc(props.factoryId, selectedDoc.value.id, buildHeader(), detail.value.lines ?? [])
-    message.value = `已保存 ${selectedDoc.value.filename} 的资料。`
+    const lines = applyEditedCountry(doc.lines ?? [], form.country)
+    const saved = await updateGeneratedDoc(factoryId, doc.id, buildHeader(), lines)
+    if (!isCurrent()) return
+    detail.value = saved
+    message.value = `已保存 ${doc.filename} 的资料。`
   } catch (error) {
-    message.value = `保存失败：${getApiErrorMessage(error)}`
+    if (isCurrent()) message.value = `保存失败：${getApiErrorMessage(error)}`
   } finally {
     saving.value = false
   }
 }
 
+function applyEditedCountry(lines: Array<Record<string, unknown>>, country?: string) {
+  const edited = country?.trim()
+  if (!countryEdited.value || !edited) return lines
+  return lines.map((line) => ({
+    ...line,
+    country: edited,
+    ...(line.source && typeof line.source === 'object' ? { source: { ...line.source, country: edited } } : {}),
+  }))
+}
+
 async function importTruck(mode: 'buzzbee' | 'bulk') {
-  if (!selectedDoc.value || !detail.value) return
-  const lines = detail.value.lines ?? []
+  const doc = detail.value
+  if (!selectedDoc.value || !doc) return
+  const factoryId = props.factoryId
+  const request = ++truckImportRequest
+  const lookup = { factoryId, fields: { ...form } }
+  const lines = doc.lines ?? []
   const contractSet = new Set(lines.map((line) => String((line as Record<string, unknown>).contract_no || (line as Record<string, unknown>).contract || '').trim()).filter(Boolean))
   let resolvedLines: Array<Record<string, unknown>> | null = null
-  const warehouseDoc = String(detail.value.header?.shipment_mode || '').toLowerCase() === 'warehouse'
+  const warehouseDoc = String(doc.header?.shipment_mode || '').toLowerCase() === 'warehouse'
   if (contractSet.size <= 1) {
     resolvedLines = await resolveValidatedScheduleLines(
-      form.contractNo || String(detail.value.header?.contractNo || ''),
+      form.contractNo || String(doc.header?.contractNo || ''),
       lines as Array<Record<string, unknown>>,
       form.filingCode,
+      lookup,
     )
     if (!resolvedLines) {
-      if (!warehouseDoc) return
+      if (!warehouseDoc || doc !== detail.value || props.factoryId !== factoryId || request !== truckImportRequest) return
       resolvedLines = await fillProductNames(lines as Array<Record<string, unknown>>)
       message.value = ''
     }
@@ -634,17 +727,18 @@ async function importTruck(mode: 'buzzbee' | 'bulk') {
     resolvedLines = await fillProductNames(lines as Array<Record<string, unknown>>)
     message.value = ''
   }
+  if (doc !== detail.value || props.factoryId !== factoryId || selectedId.value !== doc.id || request !== truckImportRequest) return
   const header = buildHeader()
   if (contractSet.size > 1) header.contractNo = [...contractSet][0]
   emit('import-truck', {
     mode,
-    taskId: detail.value.task_id,
-    filename: detail.value.filename,
+    taskId: doc.task_id,
+    filename: doc.filename,
     header,
-    lines: resolvedLines,
+    lines: applyEditedCountry(resolvedLines, form.country),
   })
-  markImported(detail.value.id)
-  message.value = `已把 ${detail.value.filename} 导到${mode === 'buzzbee' ? '运输公司派车' : '盐田散货W车'}。`
+  markImported(factoryId, doc.id)
+  message.value = `已把 ${doc.filename} 导到${mode === 'buzzbee' ? '运输公司派车' : '盐田散货W车'}。`
 }
 
 function onFieldChange(key: string) {
@@ -660,41 +754,43 @@ function onFieldInput(key: string, event: Event) {
 }
 
 async function onContractChange() {
+  const doc = detail.value
+  const factoryId = props.factoryId
   const contract = String(form.contractNo || '').trim()
   if (!contract) return
+  const isCurrent = () => detail.value === doc && props.factoryId === factoryId && form.contractNo?.trim() === contract
   lookupWarning.value = ''
   try {
-    const items = await searchScheduleProducts(props.factoryId, contract)
+    const items = await searchScheduleProducts(factoryId, contract)
+    if (!isCurrent()) return
     const matched = items.find((item) => String(item.contract_no || '').trim().toLowerCase() === contract.toLowerCase())
     if (!matched) {
       if (String(form.filingCode || '').trim()) {
         await onFilingCodeChange()
+        if (!isCurrent()) return
         if (String(form.contractNo || '').trim()) return
       }
       lookupWarning.value = `未找到合同号 ${contract} 对应的厂区总排期`
-      if (selectedDoc.value) docIssues.value = { ...docIssues.value, [selectedDoc.value.id]: true }
       return
     }
     fillSchedulePo(matched.customer_po)
     if (!form.filingCode) form.filingCode = String(matched.product_code || '')
     if (!String(form.brandNote || '').trim() && matched.brand) form.brandNote = String(matched.brand)
     if (!String(form.brandName || '').trim() && matched.brand) form.brandName = String(matched.brand)
-    if (selectedDoc.value) {
-      const next = { ...docIssues.value }
-      delete next[selectedDoc.value.id]
-      docIssues.value = next
-    }
     message.value = props.w217Target ? `已按合同号 ${contract} 找到厂区排期。` : `已按合同号 ${contract} 带出 PO（箱唛）和品牌。`
   } catch (error) {
-    lookupWarning.value = `合同号 ${contract} 识别失败：${getApiErrorMessage(error)}`
+    if (isCurrent()) lookupWarning.value = `合同号 ${contract} 识别失败：${getApiErrorMessage(error)}`
   }
 }
 
 async function onFilingCodeChange() {
+  const doc = detail.value
+  const factoryId = props.factoryId
   const code = String(form.filingCode || '').trim()
   if (!code) return
   try {
-    const items = await searchScheduleProducts(props.factoryId, code)
+    const items = await searchScheduleProducts(factoryId, code)
+    if (detail.value !== doc || props.factoryId !== factoryId || form.filingCode?.trim() !== code) return
     const item = items[0]
     if (!item) {
       message.value = `未找到备案货号 ${code} 对应的业务排期`
@@ -705,7 +801,7 @@ async function onFilingCodeChange() {
     if (!String(form.brandNote || '').trim() && item.brand) form.brandNote = String(item.brand)
     if (!String(form.brandName || '').trim() && item.brand) form.brandName = String(item.brand)
     form.soNo = String(item.so_number || form.soNo || '')
-    form.country = String(item.country || form.country || '')
+    fillScheduleCountry(items, code)
     message.value = props.w217Target ? `已按备案货号 ${code} 找到厂区排期。` : `已按备案货号 ${code} 带出合同号、PO、SO。`
   } catch (error) {
     message.value = `识别备案货号失败：${getApiErrorMessage(error)}`
@@ -713,29 +809,49 @@ async function onFilingCodeChange() {
 }
 
 async function importTruckDoc(doc: GeneratedDoc) {
+  if (doc.id === detail.value?.id) {
+    await importTruck('bulk')
+    return
+  }
+  const factoryId = props.factoryId
+  const request = ++truckImportRequest
+  const isCurrent = () => request === truckImportRequest && factoryId === props.factoryId
   try {
-    const data = await getGeneratedDoc(props.factoryId, doc.id)
+    const data = await getGeneratedDoc(factoryId, doc.id)
+    if (!isCurrent()) return
+    const header = data.header ?? {}
+    const country = mailCountry(header)
+    const fields = {
+      country,
+      brandName: value(header.brandName),
+      brandNote: value(header.brandNote),
+      bookingNo: value(header.bookingNo),
+      soNo: value(header.soNo),
+      poNo: value(header.poNo),
+      filingCode: value(header.filingCode),
+    }
     const resolvedLines = await resolveValidatedScheduleLines(
-      String(data.header?.contractNo || ''),
+      value(header.contractNo),
       (data.lines ?? []) as Array<Record<string, unknown>>,
-      String(data.header?.filingCode || ''),
+      fields.filingCode,
+      { factoryId, fields },
     )
-    if (!resolvedLines) return
+    if (!isCurrent() || !resolvedLines) return
     emit('import-truck', {
       mode: 'bulk',
       taskId: data.task_id,
       filename: data.filename,
-      header: data.header ?? {},
+      header: { ...header, country },
       lines: resolvedLines,
     })
-    markImported(data.id)
+    markImported(factoryId, data.id)
     message.value = `已把 ${doc.filename} 导入盐田散货W车。`
   } catch (error) {
-    message.value = `导入失败：${getApiErrorMessage(error)}`
+    if (isCurrent()) message.value = `导入失败：${getApiErrorMessage(error)}`
   }
 }
 
-function exportEmail() {
+async function exportEmail() {
   if (!selectedDoc.value || !detail.value) return
   const subject = form.subject || `${props.module === 'truck' ? 'Truck' : 'Shipment'} Advice ${form.soNo || form.contractNo || ''}`.trim()
   const lines = detail.value.lines ?? []
@@ -771,13 +887,12 @@ function exportEmail() {
     body,
   ].join('\r\n')
   const blob = new Blob([eml], { type: 'message/rfc822' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `${selectedDoc.value.filename.replace(/\.[^.]+$/, '')}_邮件资料.eml`
-  link.click()
-  URL.revokeObjectURL(url)
-  message.value = `已导出邮件 ${link.download}`
+  const filename = `${selectedDoc.value.filename.replace(/\.[^.]+$/, '')}_邮件资料.eml`
+  try {
+    message.value = await downloadBlob(blob, filename, props.module)
+  } catch (error) {
+    message.value = `导出邮件失败：${getApiErrorMessage(error)}`
+  }
 }
 
 async function exportEmailDoc(doc: GeneratedDoc) {
@@ -811,13 +926,8 @@ async function exportEmailDoc(doc: GeneratedDoc) {
       'Content-Type: text/plain; charset=UTF-8',
       '', body,
     ].join('\r\n')
-    const url = URL.createObjectURL(new Blob([eml], { type: 'message/rfc822' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `${subject}.eml`
-    link.click()
-    URL.revokeObjectURL(url)
-    message.value = `已导出邮件 ${link.download}`
+    const blob = new Blob([eml], { type: 'message/rfc822' })
+    message.value = await downloadBlob(blob, `${subject}.eml`, props.module)
   } catch (error) {
     message.value = `导出邮件失败：${getApiErrorMessage(error)}`
   }
@@ -846,6 +956,13 @@ async function confirmDelete(doc: GeneratedDoc) {
 
 onMounted(load)
 watch(() => props.factoryId, load)
+watch([() => props.initialMailTaskId, () => props.initialMailRevision], ([taskId]) => {
+  if (!taskId) return
+  selectedId.value = ''
+  showDetail.value = false
+  void loadDetail(null)
+  void load()
+})
 watch(() => props.w217Target, (active) => {
   if (!detail.value) return
   if (active) form.poNo = w217MailPo(detail.value)
@@ -913,14 +1030,17 @@ watch(
     </header>
 
     <CollapsibleContent>
-      <p v-if="message" class="break-all px-4 py-2 text-[11px]" :class="message.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ message }}</p>
+      <div v-if="message" class="flex flex-wrap items-center gap-x-2 px-4 py-2 text-[11px]">
+        <p class="break-all" :class="downloadingDoc ? 'text-slate-600' : message.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ message }}</p>
+        <a v-if="downloadHref" :href="downloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
+      </div>
 
       <template v-if="!compact && docs.length">
         <div v-show="docsListOpen" :id="docsListId" class="flex flex-wrap gap-2 border-b border-slate-100 px-4 py-2">
           <div v-for="doc in docs" :key="doc.id" class="inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px]" :class="doc.id === selectedId ? 'border-emerald-400 bg-emerald-50 ring-2 ring-emerald-400/30' : 'border-slate-200'">
             <input type="checkbox" :aria-label="`选择 ${attachmentLabel(doc)}`" :checked="selectedDocIds.includes(doc.id)" @change="toggleDoc(doc.id)">
             <button type="button" class="inline-flex max-w-full items-center gap-1.5" :class="doc.id === selectedId ? 'text-emerald-800' : 'text-slate-600'" @click="selectDoc(doc)">
-              <span v-if="!isImported(doc) || attachmentIssue(doc)" class="size-1.5 shrink-0 rounded-full bg-rose-500"></span>
+              <span v-if="!isImported(doc)" role="img" aria-label="待导入邮件" class="size-1.5 shrink-0 rounded-full bg-rose-500"></span>
               <span class="truncate" :title="doc.filename">{{ attachmentLabel(doc) }}</span>
             </button>
           </div>
@@ -941,29 +1061,37 @@ watch(
           </p>
 
           <div class="mt-2 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-            <label v-for="field in displayFields" :key="field.key" class="block">
-              <span class="mb-0.5 flex items-center gap-1 text-[9px] font-medium text-slate-400">
-                {{ field.label }}
-                <span class="rounded bg-slate-100 px-1 py-0.5 text-[8px] text-slate-500">{{ detail?.module === 'so_dk' && field.key === 'number' ? '生成时编号' : w217Target && field.key === 'poNo' ? '邮件识别/手动' : field.hint }}</span>
-              </span>
-              <select
-                v-if="field.type === 'select'"
-                v-model="form[field.key]"
-                class="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2 text-[11px] text-slate-800 outline-none focus:border-emerald-400"
-              >
-                <option v-for="option in field.options ?? []" :key="option" :value="option">{{ option }}</option>
-              </select>
-              <input
-                v-else
-                v-model="form[field.key]"
-                :type="field.type === 'date' ? 'date' : 'text'"
-                :readonly="detail?.module === 'so_dk' && field.key === 'number'"
-                :placeholder="detail?.module === 'so_dk' && field.key === 'number' ? '待制单' : field.hint === '手动' ? '装柜后补录' : ''"
-                class="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2 text-[11px] text-slate-800 outline-none placeholder:text-slate-300 focus:border-emerald-400"
-                @input="onFieldInput(field.key, $event)"
-                @change="onFieldChange(field.key)"
-              >
-            </label>
+            <template v-for="field in displayFields" :key="field.key">
+              <ShippingCountryInput
+                v-if="field.key === 'country'"
+                v-model="form.country"
+                :hint="field.hint"
+                @update:model-value="countryEdited = true"
+              />
+              <label v-else class="block">
+                <span class="mb-0.5 flex items-center gap-1 text-[9px] font-medium text-slate-400">
+                  {{ field.label }}
+                  <span class="rounded bg-slate-100 px-1 py-0.5 text-[8px] text-slate-500">{{ detail?.module === 'so_dk' && field.key === 'number' ? '生成时编号' : w217Target && field.key === 'poNo' ? '邮件识别/手动' : field.hint }}</span>
+                </span>
+                <select
+                  v-if="field.type === 'select'"
+                  v-model="form[field.key]"
+                  class="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2 text-[11px] text-slate-800 outline-none focus:border-emerald-400"
+                >
+                  <option v-for="option in field.options ?? []" :key="option" :value="option">{{ option }}</option>
+                </select>
+                <input
+                  v-else
+                  v-model="form[field.key]"
+                  :type="field.type === 'date' ? 'date' : 'text'"
+                  :readonly="detail?.module === 'so_dk' && field.key === 'number'"
+                  :placeholder="detail?.module === 'so_dk' && field.key === 'number' ? '待制单' : field.hint === '手动' ? '装柜后补录' : ''"
+                  class="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2 text-[11px] text-slate-800 outline-none placeholder:text-slate-300 focus:border-emerald-400"
+                  @input="onFieldInput(field.key, $event)"
+                  @change="onFieldChange(field.key)"
+                >
+              </label>
+            </template>
           </div>
 
           <div class="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2">
@@ -975,7 +1103,7 @@ watch(
               :disabled="busyId === selectedDoc.id || loadingDetail"
               @click="importCabinet"
             >
-              {{ w217Target ? '导入 W217 明细' : isImported(selectedDoc) ? '已导入柜表' : '导入柜表' }}
+              {{ w217Target ? '导入 W217 明细' : isCabinetImported(selectedDoc) ? '已导入柜表' : '导入柜表' }}
             </button>
             <button
               v-else
@@ -985,9 +1113,9 @@ watch(
               @click="importTruck('bulk')"
             >导入盐田散货W车</button>
             <template v-if="showSelectedMailActions">
-              <a :href="downloadUrl(selectedDoc)" :download="downloadName(selectedDoc)" target="_blank" rel="noopener" class="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-200 px-2.5 text-[10px] font-semibold text-emerald-700">
+              <button type="button" :disabled="downloadingDoc" @click="downloadDoc(selectedDoc)" class="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-200 px-2.5 text-[10px] font-semibold text-emerald-700 disabled:opacity-50">
                 <Download class="size-3" />下载
-              </a>
+              </button>
               <button type="button" class="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 px-2.5 text-[10px] font-semibold text-slate-700" :disabled="!detail" @click="exportEmail">
                 <Mail class="size-3" />导出邮件
               </button>
@@ -1030,9 +1158,9 @@ watch(
             </span>
             <span class="text-slate-400 tabular-nums">{{ doc.created_at.replace('T', ' ') }}</span>
             <div class="flex items-center gap-3">
-              <a :href="downloadUrl(doc)" :download="downloadName(doc)" target="_blank" rel="noopener" class="inline-flex items-center gap-1 font-semibold text-emerald-700">
+              <button type="button" :disabled="downloadingDoc" @click="downloadDoc(doc)" class="inline-flex items-center gap-1 font-semibold text-emerald-700 disabled:opacity-50">
                 <Download class="size-3" />下载
-              </a>
+              </button>
               <button v-if="module === 'truck'" type="button" class="inline-flex items-center gap-1 font-semibold text-emerald-700" @click="importTruckDoc(doc)">导入</button>
               <button v-if="module === 'truck'" type="button" class="inline-flex items-center gap-1 font-semibold text-slate-600" @click="exportEmailDoc(doc)">导出邮件</button>
               <button
