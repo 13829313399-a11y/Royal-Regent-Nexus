@@ -71,7 +71,6 @@ describe('authentication layout boundary', () => {
     ] })
     const { wrapper } = await mountAuth()
     await flushPromises()
-    expect(wrapper.find('.ng-logo svg .hd-mark').exists()).toBe(true)
     const graphic = wrapper.get('.ng-art [role="group"]')
     expect(graphic.element.tagName).toBe('svg')
     expect(graphic.find('[data-face="tower-inner-0"]').exists()).toBe(true)
@@ -138,7 +137,7 @@ describe('authentication layout boundary', () => {
     expect(nextLap.progress).toBeCloseTo(first.progress)
   })
 
-  it('offers a pause for the continuous SVG exchange on narrow screens without mounting a canvas', async () => {
+  it('uses the homepage logo image on narrow screens without a pause control', async () => {
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     vi.mocked(authApi.organizationCatalog).mockResolvedValue({ organizations: [
@@ -146,19 +145,42 @@ describe('authentication layout boundary', () => {
     ] })
     const { wrapper } = await mountAuth()
     await flushPromises()
+    const brand = wrapper.get('.ng-brand')
+    const logo = brand.get('.ng-logo img')
     const scene = wrapper.get('.ng-portal-art')
+    expect(logo.attributes('src')).toBe('/brand/huadeng_group_dynamic_logo_topbar.svg')
+    expect(logo.attributes('alt')).toBe('')
+    expect(brand.findAll('button')).toHaveLength(0)
     expect(scene.find('canvas').exists()).toBe(false)
     expect(scene.find('.ng-portal-orbit-pulses').exists()).toBe(false)
     expect(scene.get('.ng-portal-compact-name').text()).toBe('公开厂区甲')
     expect(scene.attributes('data-running')).toBe('true')
-    expect(wrapper.get('.ng-motion-toggle').text()).toBe('')
-    await wrapper.get('button[aria-label="暂停厂区动效"]').trigger('click')
+  })
+
+  it('pauses the factory scene while the page is hidden and resumes when visible', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('min-width'),
+      addEventListener() {},
+      removeEventListener() {},
+    }))
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const { wrapper } = await mountAuth()
+    await flushPromises()
+    const scene = wrapper.get('.ng-portal-art')
+    expect(scene.attributes('data-running')).toBe('true')
+
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
     expect(scene.attributes('data-running')).toBe('false')
-    await wrapper.get('button[aria-label="继续厂区动效"]').trigger('click')
+
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
     expect(scene.attributes('data-running')).toBe('true')
   })
 
-  it('does not start the exchange when the user prefers reduced motion', async () => {
+  it('keeps the factory scene static when the user prefers reduced motion', async () => {
     vi.stubGlobal('matchMedia', (query: string) => ({
       matches: query.includes('prefers-reduced-motion'),
       addEventListener() {},
@@ -168,7 +190,6 @@ describe('authentication layout boundary', () => {
     const { wrapper } = await mountAuth()
     await flushPromises()
     expect(wrapper.get('.ng-portal-art').attributes('data-running')).toBe('false')
-    expect(wrapper.find('.ng-motion-toggle').exists()).toBe(false)
   })
 
   it('keeps the startup status and retry affordance before the app mounts', () => {
