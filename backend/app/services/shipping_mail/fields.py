@@ -42,6 +42,21 @@ COUNTRY_HINTS = (
     (('ITALY', 'GENOA', 'LA SPEZIA', 'ITGOA', 'ITSPE'), '意大利'),
     (('POLAND', 'GDANSK', 'GDYNIA', 'PLGDN', 'PLGDY'), '波兰'),
     (('SWEDEN', 'GOTHENBURG', 'SEGOT'), '瑞典'),
+    (('ARGENTINA',), '阿根廷'),
+    (('NORWAY',), '挪威'),
+    (('FINLAND',), '芬兰'),
+    (('PORTUGAL',), '葡萄牙'),
+    (('IRELAND',), '爱尔兰'),
+    (('AUSTRIA',), '奥地利'),
+    (('SWITZERLAND',), '瑞士'),
+    (('GREECE',), '希腊'),
+    (('TURKEY', 'TÜRKİYE', 'TURKIYE'), '土耳其'),
+    (('RUSSIA',), '俄罗斯'),
+    (('UKRAINE',), '乌克兰'),
+    (('INDIA',), '印度'),
+    (('NEW ZEALAND',), '新西兰'),
+    (('ISRAEL',), '以色列'),
+    (('EGYPT',), '埃及'),
 )
 _DEST_UNLOCODES = {
     'DEHAM': '德国', 'DEBRV': '德国', 'DEWVN': '德国',
@@ -133,7 +148,13 @@ _VESSEL = (
 _DESTINATION = (
     re.compile(r'^\s*To\s*[:：]\s*([^\n]{3,80})', re.I | re.M),
     re.compile(r'Destination\s*[:：]\s*([^\n]{3,80})', re.I),
+    re.compile(r'(?:Discharge\s+Port|Deliver\s+to|Delivery\s+Place)\s*[:：]\s*([^\n]{3,80})', re.I),
     re.compile(r'目的港\s*[:：\s]*([^\n]{2,60})'),
+)
+_DESTINATION_COUNTRY = re.compile(
+    r'(?:出口国家|目的国家?|目的地国家|收货国家|Destination\s+Country|Country\s+of\s+Destination|'
+    r'Ship[- ]to\s+Country)\s*[:：|][ \t]*(?:\r?\n[ \t]*)?([^|\r\n]{1,64})',
+    re.I,
 )
 _BRAND = (
     re.compile(r'Brand(?:\s+Name)?\s*[:：]\s*([^\n]{2,40})', re.I),
@@ -223,7 +244,7 @@ _AMENDMENT_VESSEL = re.compile(r'Vessel\s*/\s*Voyage\s*[:：]\s*([A-Z][A-Z0-9 .-
 _ZIM_CONTAINER = re.compile(r'(\d+)\s*[xX×]\s*(HQ|GP|HC|ST|OT|FR|RF|DRY)[\s\'-]*(\d{2})', re.I)
 _ZIM_VESSEL = re.compile(r'Vessel\s+Code\s*[:：]\s*([A-Z][A-Z0-9 .-]{2,30}?)\s+(\d{2,3}[A-Z]?)\s*Vessel/Voyage', re.I)
 
-PARSER_VERSION = '2026-11-23.p8'
+PARSER_VERSION = '2026-11-23.p9'
 
 _COMMON_CONTRACT = (
     re.compile(r'RATE\s+AGREEMENT\s+REFERENCE\s*[:：]\s*([A-Z0-9][A-Z0-9\-/]{3,40})', re.I),
@@ -380,10 +401,11 @@ def _apply_one_booking(text: str, result: FieldExtraction) -> None:
         fields['port'] = fields['from_port']
     discharge = _ONE_DISCHARGE.search(text)
     if discharge:
-        value = _clean(discharge.group(1)).split(',')[0].strip()
+        raw_destination = _clean(discharge.group(1))
+        value = raw_destination.split(',')[0].strip()
         fields['to_port'] = value
         fields['destination'] = value
-        fields['destination_country'] = _country(value) or _country(text)
+        fields['destination_country'] = destination_country_from_value(raw_destination)
     rate = _ONE_RATE.search(text)
     if rate:
         fields['contract_no'] = rate.group(1).strip()
@@ -451,8 +473,9 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
     result.trace.append(_trace('SHIP-WH-001', {'warehouse_no': warehouse_no}))
 
     destination = _first_port_group(text, _DESTINATION)
+    explicit_country = explicit_destination_country(text)
     result.fields['destination'] = destination
-    result.fields['destination_country'] = _country(destination) or _country_from_unlocode(destination)
+    result.fields['destination_country'] = explicit_country or destination_country_from_value(destination)
     result.trace.append(_trace('SHIP-DEST-001', {
         'destination': destination, 'destination_country': result.fields['destination_country'],
     }))
@@ -490,11 +513,7 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
     result.fields['from_port'] = from_port
     result.fields['to_port'] = to_port or destination
     if not result.fields['destination_country']:
-        result.fields['destination_country'] = (
-            _country(result.fields['to_port'])
-            or _country_from_unlocode(result.fields['to_port'])
-            or _country(text)
-        )
+        result.fields['destination_country'] = destination_country_from_value(result.fields['to_port'])
     result.trace.append(_trace('SHIP-ROUTE-001', {
         'from_port': from_port, 'to_port': result.fields['to_port'],
         'destination_country': result.fields['destination_country'],
@@ -573,14 +592,12 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
         value = str(result.fields.get(key) or '').strip()
         if _is_invalid_port(value):
             result.fields[key] = ''
-    if not result.fields.get('destination_country'):
-        result.fields['destination_country'] = (
-            _country(result.fields.get('to_port') or '')
-            or _country_from_unlocode(result.fields.get('to_port') or '')
-            or _country(result.fields.get('destination') or '')
-            or _country_from_unlocode(result.fields.get('destination') or '')
-            or _country(text)
-        )
+    result.fields['destination_country'] = (
+        explicit_country
+        or destination_country_from_value(result.fields['destination'])
+        or destination_country_from_value(result.fields['to_port'])
+        or result.fields.get('destination_country')
+    )
     return result
 
 
@@ -621,16 +638,17 @@ def _apply_booking_confirmation(text: str, result: FieldExtraction, year: int) -
     if from_match:
         fields['from_port'] = _normalize_origin_port(from_match.group(0))
         fields['port'] = fields['from_port']
-    to_match = _UNLOCODE_DEST_PATTERN.search(text)
+    destination_text = re.sub(
+        r'^[ \t]*(?:From|Port of Loading|Loading Port|POL|装货港|起运港)[ \t]*[:：=]'
+        r'[ \t]*(?:\r?\n[ \t]*)?[^\r\n]*',
+        '', text, flags=re.I | re.M,
+    )
+    to_match = _UNLOCODE_DEST_PATTERN.search(destination_text)
     if to_match:
         raw_to = _clean(to_match.group(0)).split(' DP ')[0].strip()
         fields['to_port'] = raw_to
         fields['destination'] = raw_to
-        fields['destination_country'] = (
-            _country(raw_to)
-            or _country_from_unlocode(raw_to)
-            or _country(text)
-        )
+        fields['destination_country'] = destination_country_from_value(raw_to)
 
     si, _ = _deadline(text, (re.compile(r'Shipping\s+instruction\s+closing', re.I),), year)
     if si:
@@ -688,11 +706,7 @@ def _apply_common_labels(text: str, result: FieldExtraction) -> None:
     if discharge and (not fields.get('to_port') or _is_invalid_port(fields.get('to_port') or '')):
         fields['to_port'] = discharge
         fields['destination'] = discharge
-        fields['destination_country'] = (
-            _country(discharge)
-            or _country_from_unlocode(discharge)
-            or _country(text)
-        )
+        fields['destination_country'] = destination_country_from_value(discharge)
 
     vessel_raw = _first_vessel_group(text, _COMMON_VESSEL)
     if vessel_raw and (not fields.get('vessel_name') or _is_invalid_vessel(fields.get('vessel_name') or '')):
@@ -768,7 +782,7 @@ def _apply_maersk_booking(text: str, result: FieldExtraction, year: int) -> None
         destination = _clean(destination_match.group(1))
         fields['to_port'] = destination
         fields['destination'] = destination
-        fields['destination_country'] = _country(destination) or _country_from_unlocode(destination) or _country(text)
+        fields['destination_country'] = destination_country_from_value(destination)
 
     if not fields.get('vessel_name'):
         table_vessel = _MAERSK_TABLE_VESSEL.search(text)
@@ -790,7 +804,7 @@ def _apply_maersk_booking(text: str, result: FieldExtraction, year: int) -> None
         destination = _clean(to_value).split(',')[0].strip()
         fields['to_port'] = destination
         fields['destination'] = destination
-        fields['destination_country'] = _country(to_value) or _country_from_unlocode(to_value) or _country(text)
+        fields['destination_country'] = destination_country_from_value(to_value)
     if not fields.get('container_type'):
         sizes = []
         for size in re.findall(r'\b(20|40)\s+DRY\b', text, re.I):
@@ -910,6 +924,36 @@ def _country_from_unlocode(text: str) -> str:
     upper = (text or '').upper()
     for match in re.finditer(r'\b([A-Z]{5})\b', upper):
         country = _DEST_UNLOCODES.get(match.group(1))
+        if country:
+            return country
+    return ''
+
+
+def destination_country_from_value(value: str) -> str:
+    """Resolve a country only from a destination field, never a sender or origin address."""
+    country = _country(value) or _country_from_unlocode(value)
+    if country:
+        return country
+    if any(name in value for name in ('中国台湾', '台湾')):
+        return '中国台湾'
+    if '中国' in value or '东莞' in value or any(port in value for port in PORTS.values()):
+        return '中国'
+    if re.search(r'\b(?:CHINA|DONGGUAN|CN[A-Z]{3})\b', value, re.I):
+        return '中国'
+    if any(re.search(rf'\b{port}\b', value, re.I) for port in PORTS if port.isascii()):
+        return '中国'
+    return next((name for _, name in COUNTRY_HINTS if name in value), '')
+
+
+def explicit_destination_country(text: str) -> str:
+    for match in _DESTINATION_COUNTRY.finditer(text):
+        line_start = text.rfind('\n', 0, match.start()) + 1
+        if text[line_start:match.start()].lstrip().startswith('>'):
+            continue
+        value = _clean(re.split(r'[ \t]{2,}(?=[^:：\r\n]{2,35}[:：])', match.group(1), maxsplit=1)[0])
+        if re.search(r'[:：]', value):
+            continue  # A blank country field sometimes wraps onto a different labeled field.
+        country = destination_country_from_value(value)
         if country:
             return country
     return ''

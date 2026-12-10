@@ -3,8 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 import xlrd
+import xlwt
 
-from app.services import shipping_loading
+from app.services import file_open, shipping_loading
 from app.services.shipping_loading import _hq_payload, _line_from_item, compute_totals, render_xls
 
 
@@ -50,6 +51,7 @@ def test_draft_carries_source_metadata_for_each_cargo_line(monkeypatch):
         'so': '', 'shippingNote': '', 'remark': '', 'grossWeight': 7, 'netWeight': None, 'cbm': 0.5,
     }
     assert (second['source']['contract'], second['source']['country'], second['source']['brand']) == ('00013', '法国', '品牌二')
+    assert [first['brand'], second['brand']] == ['品牌一', '品牌二']
 
 
 def test_workbook_is_a_non_empty_xls():
@@ -73,18 +75,38 @@ def test_loading_workbook_exports_whole_cartons_and_weights(use_template, monkey
         monkeypatch.setattr(shipping_loading, 'DK_TEMPLATE', tmp_path / 'missing.xls')
     lines = [
         {'quantity': 1200, 'coefficient': 26, 'cartons': 46.154, 'grossWeight': 3046.2,
-         'netWeight': 2965.4, 'grossPerCarton': 66, 'netPerCarton': 64.25, 'cbm': 2.345},
-        {'quantity': 5, 'coefficient': 2, 'grossWeight': 1.5, 'netWeight': 0.49, 'cbm': 0.125},
+         'netWeight': 2965.4, 'grossPerCarton': 66, 'netPerCarton': 64.25, 'cbm': 2.345, 'brand': '自定义品牌一'},
+        {'quantity': 5, 'coefficient': 2, 'grossWeight': 1.5, 'netWeight': 0.49, 'cbm': 0.125, 'brand': '自定义品牌二'},
         {},
     ]
     content = render_xls({'header': {}, 'lines': lines})
-    sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
+    book = xlrd.open_workbook(file_contents=content, formatting_info=True)
+    sheet = book.sheet_by_index(0)
     quantity_col = 5 if use_template else 4
     assert sheet.row_values(7, quantity_col, quantity_col + 5) == [1200, 46, 3036, 2956, 2.345]
     assert sheet.row_values(8, quantity_col, quantity_col + 5) == [5, 3, 2, 0, 0.125]
     assert sheet.row_values(9, quantity_col + 1, quantity_col + 4) == ['', '', '']
+    brand_col = 16 if use_template else 14
+    assert sheet.col_values(brand_col, 6, 10) == ['品牌', '自定义品牌一', '自定义品牌二', '']
     total_row = 19 if use_template else 20
-    assert sheet.row_values(total_row, quantity_col + 1, quantity_col + 4) == [49, 3038, 2956]
+    assert sheet.row_values(total_row, quantity_col, quantity_col + 5) == [1205, 49, 3038, 2956, 2.47]
+    for row in (6, 7, 8, total_row):
+        for col in range(brand_col + 1):
+            if sheet.cell_value(row, col) == '':
+                continue
+            alignment = book.xf_list[sheet.cell_xf_index(row, col)].alignment
+            assert alignment.hor_align == xlwt.Alignment.HORZ_CENTER
+            assert alignment.vert_align == xlwt.Alignment.VERT_CENTER
+    if use_template:
+        original = xlrd.open_workbook(str(shipping_loading.DK_TEMPLATE), formatting_info=True)
+        original_sheet = original.sheet_by_index(0)
+        for col in range(16):
+            original_font = original.font_list[original.xf_list[original_sheet.cell_xf_index(6, col)].font_index]
+            font = book.font_list[book.xf_list[sheet.cell_xf_index(6, col)].font_index]
+            assert (font.name, font.family, font.character_set) == (original_font.name, original_font.family, original_font.character_set)
+    preview, = file_open.workbook_preview('柜货单.xls', content)
+    brand = next(cell for row in preview['cells'] for cell in row if cell.get('v') == '自定义品牌一')
+    assert (brand['align'], brand['valign']) == ('center', 'middle')
 
 
 def test_pallet_count_is_not_written_into_exported_xls_or_hq():

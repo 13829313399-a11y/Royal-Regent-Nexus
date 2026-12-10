@@ -112,7 +112,7 @@ describe('shipping mailbox sync feedback', () => {
     await vi.advanceTimersByTimeAsync(3000)
 
     expect(wrapper.get('[role="status"]').text()).toContain('新增 46 封')
-    expect(api.listShippingMailBatches).toHaveBeenCalledTimes(1)
+    expect(api.listShippingMailBatches.mock.calls).toEqual([['huaxing'], ['huaxing']])
     expect(api.syncShippingMailAccount).toHaveBeenCalledTimes(1)
   })
 
@@ -151,7 +151,7 @@ describe('shipping mailbox sync feedback', () => {
     await flushPromises()
 
     expect(wrapper.get('[role="status"]').text()).toBe('')
-    expect(api.listShippingMailBatches).not.toHaveBeenCalled()
+    expect(api.listShippingMailBatches.mock.calls).toEqual([['huaxing'], ['huadeng']])
     expect(api.getShippingMailAccount).toHaveBeenLastCalledWith('huadeng')
   })
 })

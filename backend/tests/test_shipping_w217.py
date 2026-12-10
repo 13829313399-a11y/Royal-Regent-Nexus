@@ -16,7 +16,7 @@ from app.db import get_db
 from app.models.customer_order_ledger import OrderLedgerLine
 from app.models.shipping_mail import ShippingGeneratedDoc, ShippingLoadingSheet, ShippingTask
 from app.services.auth import AuthContext, AuthGrantContext, get_current_user
-from app.services import shipping_w217
+from app.services import file_open, shipping_w217
 
 
 def _source_workbook(cartons=47.4, *, swap_brand_and_so=False):
@@ -88,12 +88,53 @@ def test_w217_workbook_keeps_calculations_and_accepts_all_detail_rows():
     assert reimported.lines[5].brand == '=literal brand'
 
 
+@pytest.mark.parametrize('divisor', [35.34, 35.4])
+def test_w217_displays_calculated_lines_and_totals_without_recalculation(divisor):
+    draft = shipping_w217.W217Draft(lines=[
+        shipping_w217.W217Line(filingCode='A001', piecesPerCarton=6, cartons=667, boards=2.5,
+                                grossPerCarton=6.25, netPerCarton=3.95, cartonVolume=0.600833, blankAfter=True),
+        shipping_w217.W217Line(filingCode='A002', quantity=600, cartons=100, boards=3,
+                                grossPerCarton=6.25, netPerCarton=3.95, cartonVolume=2.2971),
+        shipping_w217.W217Line(filingCode='A003', piecesPerCarton=0, cartons=5,
+                                grossPerCarton=0, netPerCarton=0, cartonVolume=0),
+        shipping_w217.W217Line(filingCode='A004', piecesPerCarton=6),
+    ])
+    exported = shipping_w217.render_workbook(draft, divisor=divisor)
+    first_cbm = 667 * 0.600833 / divisor
+    second_cbm = 100 * 2.2971 / divisor
+    book = load_workbook(BytesIO(exported), data_only=True)
+    try:
+        sheet = book.active
+        expected = {
+            6: [4002, 667, 2.5, 4169, 2635, pytest.approx(first_cbm)],
+            7: [None] * 6,
+            8: [600, 100, 3, 625, 395, pytest.approx(second_cbm)],
+            9: [0, 5, None, 0, 0, 0],
+            10: [None] * 6,
+            12: [4602, 772, 5.5, 4794, 3030, pytest.approx(first_cbm + second_cbm)],
+        }
+        for row, values in expected.items():
+            assert [cell.value for cell in sheet[row][5:11]] == values
+    finally:
+        book.close()
+
+    preview, = file_open.workbook_preview('W217.xlsx', exported)
+    cells = [[cell['v'] for cell in row] for row in preview['cells']]
+    assert cells[5][5:10] == ['4002', '667', '2.5', '4169', '2635']
+    assert cells[8][8:10] == ['0', '0']
+    assert cells[9][5:11] == [''] * 6
+    assert cells[11][5:10] == ['4602', '772', '5.5', '4794', '3030']
+    if divisor == 35.34:
+        assert cells[5][10] == f'{first_cbm:.2f}'
+        assert cells[11][10] == f'{first_cbm + second_cbm:.2f}'
+
+
 def test_w217_expands_detail_area_and_preserves_shifted_footer_and_formulas():
     draft = shipping_w217.parse_workbook(_source_workbook())
     draft.lines.pop(0)
     draft.lines.extend([
-        shipping_w217.W217Line(contract='ADD006', cartons=2, piecesPerCarton=4),
-        shipping_w217.W217Line(contract='ADD007', cartons=5, grossPerCarton=2.01, cartonVolume=0.25),
+        shipping_w217.W217Line(contract='ADD006', declareCode='0011009', country='中国', cartons=2, piecesPerCarton=4),
+        shipping_w217.W217Line(contract='ADD007', declareCode='0011019', country='中国', cartons=50, grossPerCarton=2.01, cartonVolume=0.25),
         shipping_w217.W217Line(contract='ADD008', cartons=12, brand='新品牌', remark='新增备注'),
     ])
 
@@ -113,10 +154,23 @@ def test_w217_expands_detail_area_and_preserves_shifted_footer_and_formulas():
             assert sheet['N16'].value == draft.header.preparer
             assert sheet['K17'].value.date() == draft.header.preparedDate
             assert {'L16:M16', 'N16:P16', 'G17:J17', 'K17:P17'} <= {str(merged) for merged in sheet.merged_cells.ranges}
+            assert all(cell.alignment.horizontal == cell.alignment.vertical == 'center'
+                       for row in sheet.iter_rows(min_row=5, max_row=14, max_col=20) for cell in row if cell.value is not None)
         finally:
             book.close()
 
     assert shipping_w217.parse_workbook(exported) == draft
+    preview, = file_open.workbook_preview('W217.xlsx', exported)
+    highlighted = [cell for row in preview['cells'] for cell in row if cell.get('v') in ('0011009', '0011019', '中国')]
+    assert {'0011009', '0011019', '中国'} <= {cell['v'] for cell in highlighted}
+    assert all((cell['align'], cell['valign']) == ('center', 'middle') for cell in highlighted)
+    book = load_workbook(BytesIO(exported), data_only=True)
+    try:
+        sheet = book.active
+        assert [sheet[cell].value for cell in ('F11', 'I12', 'G14')] == [8, 101, 64]
+        assert sheet['K14'].value == pytest.approx(50 * 0.25 / 35.34)
+    finally:
+        book.close()
 
 
 def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_path):
@@ -143,10 +197,11 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             yield db
 
     permissions = frozenset({'shipping:read', 'shipping:import', 'shipping:write'})
+    factories = ('huaxing', 'huadeng', 'huakang-a')
     user = AuthContext(
         id='test-user', username='tester', display_name='船务', roles=('船务',), role_codes=('shipping',),
-        permissions=permissions, factory_scopes=('huaxing', 'huadeng'), department_scopes=('*',),
-        grants=tuple(AuthGrantContext('shipping', '船务', factory, '*', permissions) for factory in ('huaxing', 'huadeng')),
+        permissions=permissions, factory_scopes=factories, department_scopes=('*',),
+        grants=tuple(AuthGrantContext('shipping', '船务', factory, '*', permissions) for factory in factories),
     )
     app.dependency_overrides[get_db] = session
     app.dependency_overrides[get_current_user] = lambda: user
@@ -172,8 +227,22 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             assert exported.status_code == 200
             assert exported.content.startswith(b'PK')
             assert unquote(exported.headers['content-disposition']).endswith(filename)
-            archived, = tmp_path.rglob(filename)
-            assert archived.read_bytes() == exported.content
+            assert not (tmp_path / '船务表格').exists()
+            a_params = {'factory_id': 'huakang-a'}
+            a_draft = client.get(f'{root}/draft', params=a_params)
+            assert a_draft.status_code == 200 and a_draft.json()['lines'] == []
+            saved_a = client.post(f'{root}/export', json={**draft, **a_params, 'header': {**draft['header'], 'brand': '华康 A 客户'}})
+            assert saved_a.status_code == 200
+            records_a = client.get(f'{root}/exports', params=a_params).json()['records']
+            assert len(records_a) == 1
+            record_a = records_a[0]['id']
+            restored_a = client.get(f'{root}/exports/{record_a}/draft', params=a_params)
+            assert restored_a.status_code == 200 and restored_a.json()['header']['brand'] == '华康 A 客户'
+            assert client.get(f'{root}/exports/{record_a}/draft', params=params).status_code == 404
+            assert client.get(f'{root}/draft', params={'factory_id': 'huakang-b'}).status_code == 403
+            sources = '/api/shipping/loading-sheets/supplement/truck-sources'
+            assert {record['id'] for record in client.get(sources, params=a_params).json()['records']} == {record_a}
+            assert record_a not in {record['id'] for record in client.get(sources, params=params).json()['records']}
             assert client.get(f'{root}/draft', params=params).json() == draft
             assert client.get('/api/shipping/loading-sheets/brands', params=params).json() == {'brands': ['测试客户']}
             book = load_workbook(BytesIO(exported.content))
@@ -196,6 +265,8 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
 
             history = f'{root}/exports'
             assert client.get(history, params={'factory_id': 'huadeng'}).status_code == 404
+            assert client.get(f'{history}/other-factory/draft', params=params).status_code == 404
+            assert client.get(f'{history}/{w217_id}/draft', params=params).json() == {**draft, 'cbmDivisor': 35.34}
             assert client.get(f'{history}/other-factory/download', params=params).status_code == 404
             assert client.get(f'{history}/cabinet/download', params=params).status_code == 404
             missing_head = {**draft, 'header': {**draft['header'], 'truckHead': '  车 '}}
@@ -218,6 +289,8 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
                 del header['trackViews']
                 legacy.header_json = json.dumps(header)
                 db.commit()
+
+            assert client.get(f'{history}/{w217_id}/draft', params=params).json() == {**draft, 'cbmDivisor': 35.4}
 
             newer = {**draft, 'header': {**draft['header'], 'title': '第二次导出', 'titleEdited': True, 'truckHead': ' w 007 '}}
             assert client.post(f'{root}/export', json={**newer, **params}).status_code == 200
@@ -248,6 +321,12 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
 
             monkeypatch.setattr(shipping_w217.file_open, 'open_bytes', launch_failed)
             assert client.post(f'{history}/{new_id}/open', params=params).status_code == 503
+            preview = client.post(f'{history}/{new_id}/preview', params=params)
+            assert preview.status_code == 200
+            assert preview.json()['filename'] == '27年W007车.xlsx'
+            assert any('第二次导出' in row for sheet in preview.json()['sheets'] for row in sheet['rows'])
+            assert any(row[5] == '752' for sheet in preview.json()['sheets'] for row in sheet['rows'] if len(row) > 5)
+            assert client.post(f'{history}/{new_id}/preview', params={'factory_id': 'huadeng'}).status_code == 404
 
             read_permissions = frozenset({'shipping:read'})
             reader = replace(user, permissions=read_permissions, grants=(
@@ -255,9 +334,27 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             ))
             app.dependency_overrides[get_current_user] = lambda: reader
             assert client.get(history, params=params).status_code == 200
+            assert client.post(f'{history}/{new_id}/preview', params=params).status_code == 200
             assert client.patch(f'{history}/{new_id}/exception', params=params, json={'reason': '超重'}).status_code == 403
+            assert client.patch(f'{history}/{new_id}/filename', params=params, json={'filename': '客户车单'}).status_code == 403
             assert client.post(f'{history}/bulk-delete', params=params, json={'ids': [new_id]}).status_code == 403
             app.dependency_overrides[get_current_user] = lambda: user
+
+            rename_url = f'{history}/{w217_id}/filename'
+            assert client.patch(f'{history}/cabinet/filename', params=params, json={'filename': '客户车单'}).status_code == 404
+            assert client.patch(rename_url, params={'factory_id': 'huadeng'}, json={'filename': '客户车单'}).status_code == 404
+            assert client.patch(rename_url, params=params, json={'filename': '客户:车单'}).status_code == 422
+            renamed = client.patch(rename_url, params=params, json={'filename': '26年W217车.xls'})
+            assert renamed.json() == {'filename': '26年W217车.xlsx'}
+            assert [record['filename'] for record in client.get(history, params=params).json()['records']] == [
+                '27年W007车.xlsx', '26年W217车.xlsx',
+            ]
+            renamed_download = client.get(f'{history}/{w217_id}/download', params=params)
+            assert unquote(renamed_download.headers['content-disposition']).endswith('26年W217车.xlsx')
+            assert shipping_w217.parse_workbook(renamed_download.content).model_dump(mode='json') == draft
+            assert client.post(f'{history}/{w217_id}/preview', params=params).json()['filename'] == '26年W217车.xlsx'
+            client.patch(f'{history}/{w217_id}/exception', params=params, json={'reason': '超重'})
+            assert client.get(history, params=params).json()['records'][1]['filename'] == '26年W217车.xlsx'
 
             marked = client.patch(f'{history}/{new_id}/exception', params=params, json={'reason': ' 超重 '})
             assert marked.json() == {'exceptionReason': '超重'}

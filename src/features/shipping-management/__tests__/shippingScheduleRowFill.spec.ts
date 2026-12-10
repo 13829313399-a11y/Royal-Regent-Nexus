@@ -8,6 +8,9 @@ import ShippingW217SheetPanel from '../ShippingW217SheetPanel.vue'
 const listScheduleRowsMock = vi.hoisted(() => vi.fn())
 const draftLoadingSheetMock = vi.hoisted(() => vi.fn())
 const draftBulkTruckSheetMock = vi.hoisted(() => vi.fn())
+const exportLoadingSheetMock = vi.hoisted(() => vi.fn())
+const exportBulkTruckSheetMock = vi.hoisted(() => vi.fn())
+const exportW217DraftMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../shipmentWeightMappings', () => ({
   loadWeightCatalog: async () => ({
@@ -22,11 +25,15 @@ vi.mock('@/api/shippingMail', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/shippingMail')>(),
   listScheduleRows: listScheduleRowsMock,
   draftLoadingSheet: draftLoadingSheetMock,
+  exportLoadingSheet: exportLoadingSheetMock,
   getNextCabinetNumber: vi.fn().mockResolvedValue('W1'),
   draftBulkTruckSheet: draftBulkTruckSheetMock,
+  exportBulkTruckSheet: exportBulkTruckSheetMock,
   listLoadingSheets: vi.fn().mockResolvedValue([]),
-  getW217Draft: vi.fn().mockResolvedValue({ header: { title: '', brand: '', transportCompany: '' }, lines: [] }),
+  getW217Draft: vi.fn().mockResolvedValue({ header: { title: '', brand: '', transportCompany: '', truckHead: 'W218' }, lines: [] }),
+  exportW217Draft: exportW217DraftMock,
 }))
+vi.mock('../downloadBlob', () => ({ downloadBlob: vi.fn().mockResolvedValue('已下载') }))
 
 const cargo: ShippingScheduleRow = {
   task_id: 'plan-1', so_number: 'SO-123', customer: '排期洋行', container_type: '散货', port: '盐田',
@@ -39,6 +46,14 @@ const cargo: ShippingScheduleRow = {
 const field = (wrapper: Pick<VueWrapper, 'get'>, name: string) => wrapper.get<HTMLInputElement>(`input[aria-label="${name}"]`)
 const rowValues = (wrapper: VueWrapper, index = 0) => wrapper.findAll('tbody tr')[index]!.findAll<HTMLInputElement>('input').map(input => input.element.value)
 const result = (...rows: ShippingScheduleRow[]) => ({ rows, tasks: rows.length })
+const tradingHouseCases = [
+  { name: 'DK cabinet', panel: ShippingLoadingSheetPanel, code: '第1行备案货号', contract: '合同号',
+    draftMock: draftLoadingSheetMock, exportMock: exportLoadingSheetMock, exportLabel: '导出柜货单', key: 'tradingCompany' },
+  { name: 'bulk truck', panel: ShippingBulkTruckSheetPanel, code: '第1行工厂备案货号', contract: '合同号',
+    draftMock: draftBulkTruckSheetMock, exportMock: exportBulkTruckSheetMock, exportLabel: '导出发货表', key: 'tradingHouse' },
+  { name: 'W217', panel: ShippingW217SheetPanel, code: '第1行工厂备案货号', contract: '合约',
+    draftMock: null, exportMock: exportW217DraftMock, exportLabel: '保存并下载', key: 'tradingHouse' },
+] as const
 
 beforeEach(() => {
   listScheduleRowsMock.mockReset()
@@ -47,6 +62,63 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: vi.fn().mockReturnValue(null), setItem: vi.fn() })
 })
 afterEach(() => vi.unstubAllGlobals())
+
+it.each(tradingHouseCases)('edits each $name trading house and brand independently and exports the row values', async ({
+  panel, code, contract, draftMock, exportMock, exportLabel, key,
+}) => {
+  listScheduleRowsMock.mockResolvedValueOnce(result(cargo))
+  draftMock?.mockResolvedValueOnce({
+    number: 'W1', taskId: 'plan-1', totals: {},
+    header: { number: 'W1', contractNo: '', tableName: '试单', soNo: 'SO-123', tradeTerm: 'FOB' },
+    lines: [],
+  })
+  exportMock.mockReset().mockResolvedValue({ blob: new Blob(), filename: 'test.xls', number: 'W1' })
+  const wrapper = mount(panel, {
+    props: { factoryId: 'huaxing' }, global: { stubs: { ShippingTruckExportHistory: true } }, attachTo: document.body,
+  })
+  try {
+    await flushPromises()
+    const first = field(wrapper, '第1行洋行')
+    const firstBrand = field(wrapper, '第1行品牌')
+    expect(firstBrand.element.readOnly).toBe(false)
+    await first.setValue('第一行自定义洋行')
+    await firstBrand.setValue('第一行品牌')
+    await field(wrapper, `第1行${contract}`).setValue('00012')
+    await field(wrapper, code).setValue('A 001')
+    await flushPromises()
+    expect(first.element.value).toBe('第一行自定义洋行')
+    expect(first.attributes('title')).toBe('第一行自定义洋行')
+    expect(firstBrand.element.value).toBe('第一行品牌')
+
+    await wrapper.findAll('button').find(button => button.text() === '添加明细')!.trigger('click')
+    const second = field(wrapper, '第2行洋行')
+    await field(wrapper, `第2行${contract}`).setValue('00013')
+    await field(wrapper, '第2行品牌').setValue('第二行品牌')
+    expect(firstBrand.element.value).toBe('第一行品牌')
+    const label = wrapper.findAll('label').find(label => label.text().trim().startsWith('洋行'))!
+    const header = key === 'tradingCompany' ? label.get('select') : wrapper.get(`input[id="${label.attributes('for')}"]`)
+    await header.setValue('360')
+    expect(first.element.value).toBe('第一行自定义洋行')
+    expect(second.element.value).toBe('360')
+    await wrapper.get('button[aria-label="第2行选择洋行"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    const menu = document.querySelector('[aria-label="第2行洋行选项"]')!
+    const candidate = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.trim() === '360')!
+    candidate.click()
+    await flushPromises()
+    await header.setValue('EDU')
+    expect(second.element.value).toBe('360')
+    expect(first.element.value).toBe('第一行自定义洋行')
+    expect((header.element as HTMLInputElement | HTMLSelectElement).value).toBe('EDU')
+
+    await wrapper.findAll('button').find(button => button.text() === exportLabel)!.trigger('click')
+    await flushPromises()
+    expect(exportMock.mock.calls[0]?.[1].lines.map((line: Record<string, string>) => [line[key], line.brand]))
+      .toEqual([['第一行自定义洋行', '第一行品牌'], ['360', '第二行品牌']])
+  } finally {
+    wrapper.unmount()
+  }
+})
 
 describe('fill a shipment row by exact contract and filing code', () => {
   it('fills the same W217 row on Enter and keeps the carton formulas', async () => {

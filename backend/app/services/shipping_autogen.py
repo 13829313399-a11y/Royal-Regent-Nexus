@@ -12,7 +12,6 @@ from app.models.shipping_mail import ShippingGeneratedDoc, ShippingLoadingSheet,
 from app.services.auth import AuthContext
 from app.services.shipping_mail_service import task_fields
 from app.services import shipping_bulk_truck, shipping_loading, shipping_supplement, shipping_truck, shipping_zuru
-from app.services import shipping_exports
 from app.services.shipping_w217 import MODULE as W217_MODULE
 
 
@@ -20,8 +19,9 @@ def _enrich_payload(db, row: ShippingGeneratedDoc, payload: dict) -> dict:
     """Fill legacy generated-doc headers from the linked mail task when fields are missing."""
     header = dict(payload.get('header') or {})
     task = db.get(ShippingTask, row.task_id) if row.task_id else None
-    if task is not None:
-        if row.module in ('so_dk', 'so_zuru') and task.factory_id == row.factory_id and not header.get('plannedShipDate'):
+    if task is not None and task.factory_id == row.factory_id:
+        is_so = row.module in ('so_dk', 'so_zuru')
+        if is_so and not header.get('plannedShipDate'):
             header['plannedShipDate'] = task.planned_ship_date
         try:
             fields = task_fields(db, task)
@@ -39,11 +39,16 @@ def _enrich_payload(db, row: ShippingGeneratedDoc, payload: dict) -> dict:
             header['consignee'] = str(fields.get('consignee') or '')
         if str(header.get('consignee') or '').strip() and str(header.get('consignee')).strip() == str(task.customer or '').strip():
             header['consignee'] = ''
-        if not str(header.get('country') or '').strip() and fields.get('destination_country'):
-            header['country'] = str(fields.get('destination_country'))
+        country_key, legacy_key = ('destinationCountry', 'country') if is_so else ('country', 'destinationCountry')
+        if not str(header.get(country_key) or '').strip():
+            country = str(header.get(legacy_key) or fields.get('destination_country') or task.destination_country or '').strip()
+            if country:
+                header[country_key] = country
     port = str(header.get('originPort') or '').strip()
     if not port or 'FLAG:' in port.upper() or '码头' in port:
         header['originPort'] = '盐田'
+    if row.module == 'truck_export':
+        header['cargoType'] = shipping_bulk_truck.cargo_type(header)
     payload = {**payload, 'header': header}
     return payload
 
@@ -105,11 +110,15 @@ def filing_code_filename(
 
 def _resolved_doc_filename(
     module: str, raw_filename: str, header: dict, lines: list, *,
-    db=None, factory_id: str = '', task_id: str = '', index: dict | None = None,
+    db=None, factory_id: str = '', task_id: str = '', index: dict | None = None, created_at: str = '',
 ) -> str:
     ext = Path(raw_filename or '').suffix or (
         '.xls' if module in {'so_dk', 'truck_buzzbee', 'truck_export'} else '.xlsx'
     )
+    if module == 'truck_export':
+        filename = shipping_bulk_truck.export_filename(header, created_at, ext)
+        if filename or header.get('filenameOverride'):
+            return shipping_bulk_truck.apply_filename_override(filename or raw_filename, header)
     return filing_code_filename(
         header, lines, ext, db=db, factory_id=factory_id, task_id=task_id, index=index,
     ) or raw_filename
@@ -132,12 +141,15 @@ def _render_content(module: str, draft: dict) -> bytes:
     return b''
 
 
-def _archive_module(module: str, header: dict) -> str:
-    return 'so_dk_mail' if module == 'so_dk' and not header.get('number') else module
-
-
 def record_export(db, user: AuthContext, factory_id: str, task_id: str, module: str,
                   filename: str, header: dict, lines: list[dict]) -> str:
+    created_at = _now()
+    if module == 'truck_export':
+        header = shipping_bulk_truck.normalize_export_naming(header)
+        filename = _resolved_doc_filename(
+            module, filename, {**header, 'filenameOverride': ''}, lines,
+            db=db, factory_id=factory_id, task_id=task_id, created_at=created_at,
+        )
     row = db.scalar(select(ShippingGeneratedDoc).where(
         ShippingGeneratedDoc.factory_id == factory_id,
         ShippingGeneratedDoc.task_id == task_id,
@@ -147,16 +159,16 @@ def record_export(db, user: AuthContext, factory_id: str, task_id: str, module: 
         row = ShippingGeneratedDoc(
             id=f'gen-{uuid4().hex}', factory_id=factory_id, task_id=task_id, module=module,
             filename=filename, header_json='{}', lines_json='[]',
-            created_at=_now(), created_by=user.id,
+            created_at=created_at, created_by=user.id,
         )
         db.add(row)
     row.filename = filename
     row.header_json = json.dumps(header, ensure_ascii=False)
     row.lines_json = json.dumps(lines, ensure_ascii=False)
-    row.created_at = _now()
+    row.created_at = created_at
     row.created_by = user.id
     db.commit()
-    return row.id
+    return shipping_bulk_truck.apply_filename_override(filename, header) if module == 'truck_export' else filename
 
 
 def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
@@ -167,7 +179,6 @@ def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
     if task is None:
         return []
     created = []
-    workbooks = []
     for module in _modules(task):
         if modules and module not in modules:
             continue
@@ -204,14 +215,8 @@ def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
                 created_at=_now(), created_by=user.id,
             )
             db.add(doc)
-        try:
-            workbooks.append((_archive_module(module, header), doc.filename, _render_content(module, draft)))
-        except Exception:  # noqa: BLE001 - export copy must not block generation
-            pass
         created.append({'module': module, 'filename': doc.filename, 'id': doc.id})
     db.commit()
-    for module, filename, content in workbooks:
-        shipping_exports.save_generated_file(module, filename, content)
     return created
 
 
@@ -301,7 +306,7 @@ def list_docs(db, user: AuthContext, factory_id: str, module_prefix: str = '') -
             brand = str(task.customer or '') if task is not None else ''
         filename = _resolved_doc_filename(
             row.module, row.filename, header, lines,
-            db=db, factory_id=factory_id, task_id=row.task_id, index=index,
+            db=db, factory_id=factory_id, task_id=row.task_id, index=index, created_at=row.created_at,
         )
         result.append({
             'id': row.id, 'module': row.module, 'filename': filename,
@@ -318,13 +323,14 @@ def get_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
     row = _generated_doc(db, factory_id, doc_id)
     if row is None:
         raise HTTPException(404, '生成文件不存在')
+    header = json.loads(row.header_json or '{}')
     payload = _enrich_payload(db, row, {
-        'header': json.loads(row.header_json or '{}'),
+        'header': header,
         'lines': json.loads(row.lines_json or '[]'),
     })
     filename = _resolved_doc_filename(
-        row.module, row.filename, payload['header'], payload['lines'],
-        db=db, factory_id=factory_id, task_id=row.task_id,
+        row.module, row.filename, header if row.module == 'truck_export' else payload['header'], payload['lines'],
+        db=db, factory_id=factory_id, task_id=row.task_id, created_at=row.created_at,
     )
     return {
         'id': row.id, 'module': row.module, 'filename': filename, 'task_id': row.task_id,
@@ -343,28 +349,31 @@ def update_doc(db, user: AuthContext, factory_id: str, doc_id: str, header: dict
         raise HTTPException(404, '生成文件不存在')
     if row.module == 'so_dk':
         header = {**(header or {}), 'number': json.loads(row.header_json or '{}').get('number', '')}
+    filename_header = header
+    if row.module == 'truck_export':
+        header = shipping_bulk_truck.normalize_export_naming(header)
+        filename_header = {**header, 'filenameOverride': ''}
     row.header_json = json.dumps(header or {}, ensure_ascii=False)
     row.lines_json = json.dumps(lines or [], ensure_ascii=False)
     row.filename = _resolved_doc_filename(
-        row.module, row.filename, header or {}, lines or [],
-        db=db, factory_id=factory_id, task_id=row.task_id,
+        row.module, row.filename, filename_header or {}, lines or [],
+        db=db, factory_id=factory_id, task_id=row.task_id, created_at=row.created_at,
     )
     db.commit()
     return get_doc(db, user, factory_id, doc_id)
 
 
-def download_with_path(
-    db, user: AuthContext, factory_id: str, doc_id: str, *, archive: bool = True,
-) -> tuple[str, bytes, str]:
+def download(db, user: AuthContext, factory_id: str, doc_id: str) -> tuple[str, bytes]:
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'read')
     doc = _generated_doc(db, factory_id, doc_id)
     if doc is None:
         from fastapi import HTTPException
         raise HTTPException(404, '文件不存在')
+    header = json.loads(doc.header_json or '{}')
     payload = {
         'factory_id': factory_id, 'taskId': doc.task_id,
-        'header': json.loads(doc.header_json or '{}'), 'lines': json.loads(doc.lines_json or '[]'),
+        'header': header, 'lines': json.loads(doc.lines_json or '[]'),
     }
     payload = _enrich_payload(db, doc, payload)
     if doc.module == 'so_dk':
@@ -378,67 +387,25 @@ def download_with_path(
     else:
         content = shipping_supplement.render_supplement_xlsx(payload)
     filename = _resolved_doc_filename(
-        doc.module, doc.filename, payload['header'], payload['lines'],
-        db=db, factory_id=factory_id, task_id=doc.task_id,
+        doc.module, doc.filename, header if doc.module == 'truck_export' else payload['header'], payload['lines'],
+        db=db, factory_id=factory_id, task_id=doc.task_id, created_at=doc.created_at,
     )
-    saved_path = ''
-    if archive:
-        try:
-            saved_path = shipping_exports.save_import_file(_archive_module(doc.module, payload['header']), filename, content)
-        except Exception:  # noqa: BLE001 - the drop-folder copy is best effort
-            saved_path = ''
-    return filename, content, saved_path
-
-
-def download(db, user: AuthContext, factory_id: str, doc_id: str, *, archive: bool = True) -> tuple[str, bytes]:
-    filename, content, _ = download_with_path(db, user, factory_id, doc_id, archive=archive)
+    if doc.module in {'truck_bulk', 'truck_export'}:
+        filename = str(Path(filename or '车的出货单').with_suffix(shipping_bulk_truck.bulk_workbook_extension(content)))
     return filename, content
 
 
-def _truck_heading(sheets: list[dict]) -> str:
-    cells = sheets[0].get('cells', []) if sheets else []
-    if len(cells) > 3 and len(cells[3]) > 4:
-        return str(cells[3][4].get('v') or '')
-    return ''
-
-
-def _archive_has_truck_heading(target: Path, heading: str) -> bool:
-    from app.services.file_open import workbook_preview
-
-    try:
-        sheets = workbook_preview(target.name, target.read_bytes(), max_rows=4, max_cols=5)
-        return _truck_heading(sheets) == heading
-    except Exception:  # noqa: BLE001 - an unreadable archive should not block opening the generated copy
-        return False
-
-
 def open_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
-    from app.services import file_open, shipping_exports
-    filename, content, _ = download_with_path(db, user, factory_id, doc_id, archive=False)
-    doc = _generated_doc(db, factory_id, doc_id)
-    module = doc.module
+    from app.services import file_open
+    filename, content = download(db, user, factory_id, doc_id)
     sheets = file_open.workbook_preview(filename, content)
-    archive_module = _archive_module(module, json.loads(doc.header_json or '{}')) if module == 'so_dk' else module
-    folder = shipping_exports.EXPORT_ROOT / shipping_exports.FOLDERS.get(archive_module, '')
-    target = shipping_exports.build_so_target(folder, filename)
-    if not target.exists():
-        safe = shipping_exports._safe_name(filename)
-        target = next((item for item in folder.glob(f'*年*月/{safe}') if item.exists()), target)
-    if target.exists():
-        heading = _truck_heading(sheets) if module in {'truck_bulk', 'truck_export'} else ''
-        if (module == 'so_dk' and not shipping_exports.archive_matches(target, content)) or (heading and not _archive_has_truck_heading(target, heading)):
-            path = file_open.open_bytes(filename, content)
-        else:
-            path = file_open.open_path(str(target))
-    else:
-        saved = shipping_exports.save_import_file(archive_module, filename, content)
-        path = file_open.open_path(saved) if saved and Path(saved).exists() else file_open.open_bytes(filename, content)
+    path = file_open.open_bytes(filename, content)
     return {'opened': True, 'path': path, 'filename': filename, 'sheets': sheets}
 
 
 def preview_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
     from app.services.file_open import workbook_preview
-    filename, content = download(db, user, factory_id, doc_id, archive=False)
+    filename, content = download(db, user, factory_id, doc_id)
     return {'opened': False, 'path': '', 'filename': filename, 'sheets': workbook_preview(filename, content)}
 
 
@@ -453,6 +420,9 @@ def update_doc_header(db, user: AuthContext, factory_id: str, doc_id: str, paylo
     for key in ('contractNo', 'plate'):
         if key in payload:
             header[key] = str(payload.get(key) or '')
+    if doc.module == 'truck_export':
+        header.update({key: payload[key] for key in ('filenameOverride', 'cargoType') if key in payload})
+        header = shipping_bulk_truck.normalize_export_naming(header)
     doc.header_json = json.dumps(header, ensure_ascii=False)
     remark = str(payload.get('remark') or '').strip()
     if remark:
@@ -470,8 +440,7 @@ def update_doc_header(db, user: AuthContext, factory_id: str, doc_id: str, paylo
         header['exceptionNote'] = remark
         doc.header_json = json.dumps(header, ensure_ascii=False)
     db.commit()
-    filename, _content, saved_path = download_with_path(db, user, factory_id, doc_id, archive=True)
-    return {'updated': True, 'filename': filename, 'path': saved_path}
+    return {'updated': True, 'filename': get_doc(db, user, factory_id, doc_id)['filename']}
 
 
 def delete_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:

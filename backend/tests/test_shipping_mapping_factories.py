@@ -1,4 +1,4 @@
-from pathlib import Path
+from urllib.parse import unquote
 
 from test_identity_changes import client  # noqa: F401
 from test_iam_api import create_user, login
@@ -42,21 +42,19 @@ def test_registration_requires_factory_access_and_only_reads_its_own_year(client
     assert get('huaxing').status_code == 403
 
 
-def test_export_same_period_has_separate_factory_files(client, monkeypatch, tmp_path):
+def test_export_same_period_downloads_separate_factory_files(client, monkeypatch, tmp_path):
     from app.services import shipping_exports
 
-    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path)
+    monkeypatch.setattr(shipping_exports, 'EXPORT_ROOT', tmp_path / '导入文件', raising=False)
     desktop = tmp_path / 'desktop'
     monkeypatch.setenv('SHIPPING_DESKTOP_DIR', str(desktop))
-    paths = {}
     for factory_id in ('huaxing', 'huadeng'):
         response = client.post('/api/shipping/code-mappings/export', json={
             'factory_id': factory_id, 'date': '2026-12', 'rows': [{'code': factory_id}],
         })
         assert response.status_code == 200, response.text
-        paths[factory_id] = Path(response.json()['path'])
-    for factory_id, path in paths.items():
-        assert path.parent.name == factory_id
-        archived, = desktop.glob(f'船务表格/*/*/货号映射/{factory_id}/{path.name}')
-        assert archived.read_bytes() == path.read_bytes()
-        assert factory_id in path.read_text(encoding='utf-8-sig')
+        assert response.headers['content-type'].startswith('text/csv')
+        assert unquote(response.headers['content-disposition']).endswith(f'货号映射_{factory_id}_2026-12.csv')
+        assert factory_id in response.content.decode('utf-8-sig')
+        assert 'x-saved-path' not in response.headers
+    assert not list(tmp_path.iterdir())

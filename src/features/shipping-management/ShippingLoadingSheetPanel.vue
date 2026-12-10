@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 import ShippingSpacerButton from './ShippingSpacerButton.vue'
 import { newId } from './ids'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { Download, Plus, Trash2 } from '@lucide/vue'
-import { getApiErrorMessage } from '@/lib/http'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { formatBusinessDate } from '@/lib/dateTime'
 import {
   deleteLoadingSheet,
@@ -14,7 +16,8 @@ import {
   getNextCabinetNumber,
   listLoadingSheets,
   lookupScheduleLines,
-  openLoadingSheet,
+  previewLoadingSheet,
+  renameLoadingSheet,
   updateLoadingSheetHeader,
   searchScheduleProducts,
   type LoadingDraft,
@@ -22,23 +25,33 @@ import {
   type LoadingLine,
   type LoadingSheetDetail,
   type LoadingSheetRecord,
-  type WorkbookPreviewSheet,
+  type ShippingMailLine,
 } from '@/api/shippingMail'
 import type { ShippingScheduleTask } from '@/api/shippingTasks'
-import { filingCodeFilename } from './contracts'
 import { productNameForCode } from './productName'
 import { cartonsFromPacking, initializeShipmentVolume, updateShipmentVolume, normalizeShipmentLine, recalculateShipmentWeights, roundShippingNumber, shippingNumber } from './shipmentNumbers'
-import { factoryScheduleLineSource, findLoadingProducts, listLoadingSchedules, loadingScheduleLabel as scheduleOptionLabel, matchesLoadingSchedule } from './shippingLoadingSources'
+import { commonPackingListHeader, factoryScheduleLineSource, findLoadingProducts, listLoadingSchedules, loadingScheduleLabel as scheduleOptionLabel, matchesLoadingSchedule } from './shippingLoadingSources'
 import ShippingBrandField from './ShippingBrandField.vue'
+import { packingImportVersion, takePackingLines } from './packingImportQueue'
+import { SHIPPING_TRADING_HOUSE_OPTIONS } from './shippingTradingHouseOptions'
+import ShippingTradingHouseInput from './ShippingTradingHouseInput.vue'
+import { createShipmentLineEdits } from './shipmentLineEdits'
+import ShippingCountryInput from './ShippingCountryInput.vue'
+import { downloadBlob } from './downloadBlob'
+import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
+import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 import ShippingWeightOptions from './ShippingWeightOptions.vue'
 import { useShipmentWeightMapping, setShipmentWeights } from './useShipmentWeightMapping'
 import ShippingScheduleRowFeedback from './ShippingScheduleRowFeedback.vue'
+import ShippingExportRenameAction from './ShippingExportRenameAction.vue'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 import { scheduleRowLookupHint, useFactoryScheduleRowLookup } from './useFactoryScheduleRowLookup'
 
 const props = defineProps<{
   factoryId: string
   initialDraft?: LoadingDraft | null
+  initialTaskId?: string
+  initialTaskRevision?: number
   searchQuery?: string
   variant?: 'dk' | 'hq'
   exportInToolbar?: boolean
@@ -61,15 +74,28 @@ const sheetLines = computed(() => draft.value?.lines ?? starterLines.value)
 const tableNameEdited = ref(false)
 const loadedTaskId = ref('')
 const loading = ref(false)
+let draftLoad = 0
+let restoredDraft: LoadingDraft | null = null
 const exporting = ref(false)
 const canExport = computed(() => !!draft.value && !exporting.value && !rowLookup.pending.value && !weightMapping.pending.value)
 const recognizing = ref(false)
 const message = ref('')
 const sheets = ref<LoadingSheetRecord[]>([])
+const editingSheetId = ref('')
+const importedSheet = computed(() => sheets.value.find(sheet => sheet.id === editingSheetId.value))
+const draftHeading = ref<HTMLElement | null>(null)
 const selectedSheetIds = ref<string[]>([])
 const viewedSheetIds = ref<Record<string, boolean>>({})
 const sheetDetail = ref<LoadingSheetDetail | null>(null)
+let sheetDetailTrigger: HTMLElement | null = null
+let sheetDetailRequest = 0
+onDeactivated(() => {
+  sheetDetailRequest++
+  sheetDetail.value = null
+})
 const sheetMessage = ref('')
+const sheetActionId = ref('')
+const { href: sheetDownloadHref, prepareDownload } = useShippingHistoryDownload('loading', () => props.factoryId)
 const sheetLoading = ref(false)
 const sheetBusy = ref(false)
 const sheetDeleteArmed = ref(false)
@@ -88,6 +114,8 @@ const exceptionForm = reactive({
 })
 
 async function openException(sheet: LoadingSheetRecord) {
+  if (sheetBusy.value) return
+  sheetActionId.value = ''
   exceptionSheet.value = sheet
   exceptionForm.reason = exceptions.value[sheet.id] || ''
   sheetBusy.value = true
@@ -132,9 +160,9 @@ async function saveException() {
       window.localStorage.setItem(EXCEPTION_KEY, JSON.stringify(next))
     }
     await loadSheets()
-    sheetMessage.value = `已更新并覆盖 ${result.filename}`
+    sheetMessage.value = `已更新记录 ${result.filename}`
     exceptionSheet.value = null
-    emit('notify', `异常处理已保存，原文件已替换：${result.path}`)
+    emit('notify', `已保存 ${result.filename} 的异常处理`)
   } catch (error) {
     sheetMessage.value = `保存失败：${getApiErrorMessage(error)}`
   } finally {
@@ -143,7 +171,7 @@ async function saveException() {
 }
 const sheetPanelOpen = ref(true)
 const sheetSearch = ref('')
-const previewState = ref<{ sheet: LoadingSheetRecord; filename: string; path: string; sheets: WorkbookPreviewSheet[] } | null>(null)
+const { preview, showPreview, closePreview } = useShippingWorkbookPreview<LoadingSheetRecord>(() => props.factoryId)
 
 const preparers = ['农建壮', '小美']
 const isHq = computed(() => props.variant === 'hq')
@@ -182,6 +210,12 @@ watch([() => Boolean(draft.value), () => props.factoryId, isHq], ([hasDraft, , h
 }, { immediate: true })
 
 const showSchedulePicker = computed(() => props.factoryId !== 'huaxing')
+const tradingHouseEdits = createShipmentLineEdits('tradingCompany')
+const brandEdits = createShipmentLineEdits('brand')
+const headerTradingCompany = computed({
+  get: () => draft.value?.header.tradingCompany ?? 'DK',
+  set: syncHeaderTradingCompany,
+})
 const weightMapping = useShipmentWeightMapping(() => isHq.value ? '' : props.factoryId, () => sheetLines.value)
 const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
   includeWeightsInSnapshot: () => isHq.value,
@@ -200,12 +234,18 @@ const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
         },
         lines: starterLines.value,
       }
+      editingSheetId.value = ''
       starterLines.value = [emptyCabinetLine()]
       loadedTaskId.value = scheduled.taskId
       ensureTableName()
     }
     const weights = { grossPerCarton: line.grossPerCarton, netPerCarton: line.netPerCarton }
-    Object.assign(line, lineFromSchedule(source), { id: line.id, filingCode: isHq.value ? source.product_code : line.filingCode, declareCode: source.declareCode, pallet: line.pallet })
+    const mapped = lineFromSchedule(source)
+    Object.assign(line, mapped, {
+      id: line.id, filingCode: isHq.value ? source.product_code : line.filingCode, declareCode: source.declareCode,
+      pallet: line.pallet, tradingCompany: tradingHouseEdits.fromSchedule(line, mapped.tradingCompany),
+      brand: brandEdits.fromSchedule(line, mapped.brand ?? ''),
+    })
     if (!isHq.value) setShipmentWeights(line, weights)
   },
 })
@@ -229,18 +269,20 @@ const allContracts = computed(() => [...new Set(
   (draft.value?.lines ?? []).map((line) => String(line.contract || '').trim()).filter(Boolean),
 )])
 
-watch(() => draft.value?.header.contractNo, (value) => {
-  if (!draft.value || !value || !value.includes('/')) return
-  draft.value.header.contractNo = value.split('/').map((part) => part.trim()).join('')
+watch([draft, () => draft.value?.header.contractNo], ([current, value], [previous]) => {
+  if (!current || !value?.includes('/') || (current !== previous && current === restoredDraft)) return
+  current.header.contractNo = value.split('/').map((part) => part.trim()).join('')
 })
 
 async function runSearch() {
   const query = search.value.trim()
   if (!query) return
+  const load = draftLoad
   searching.value = true
   message.value = ''
   try {
     const matched = await findLoadingProducts(props.factoryId, query)
+    if (load !== draftLoad) return
     if (!matched.length) {
       message.value = `合同号与备案货号未同时匹配：${query}`
       return
@@ -283,7 +325,7 @@ async function runSearch() {
     }
     message.value = `合同号/备案货号 ${query} 对应数据已在明细中`
   } catch (error) {
-    message.value = `搜索失败：${getApiErrorMessage(error)}`
+    if (load === draftLoad) message.value = `搜索失败：${getApiErrorMessage(error)}`
   } finally {
     searching.value = false
   }
@@ -307,6 +349,7 @@ function lineFromSchedule(item: Record<string, unknown>): LoadingLine {
   const line: LoadingLine = {
     id: newId(),
     tradingCompany: 'DK',
+    brand: String(item.brand || '').trim(),
     contract: String(item.contract_no || ''),
     filingCode: String(item.product_code || ''),
     declareCode: String(item.product_code || ''),
@@ -330,13 +373,16 @@ function lineFromSchedule(item: Record<string, unknown>): LoadingLine {
 }
 
 async function recognizeContract() {
-  if (!draft.value) return
-  const query = draft.value.header.contractNo?.trim() || draft.value.header.soNo.trim()
+  const current = draft.value
+  if (!current) return
+  const query = current.header.contractNo?.trim() || current.header.soNo.trim()
   if (!query) return
+  const load = draftLoad
   recognizing.value = true
   message.value = ''
   try {
     const items = await lookupScheduleLines(props.factoryId, query)
+    if (load !== draftLoad || current !== draft.value) return
     if (!items.length) {
       syncLineContracts()
       if (!draft.value.lines.length) addLine()
@@ -364,6 +410,7 @@ async function recognizeContract() {
     if (selectedTaskId.value) {
       try {
         const scheduled = await draftLoadingSheet(props.factoryId, selectedTaskId.value)
+        if (load !== draftLoad || current !== draft.value) return
         const target = draft.value.header as unknown as Record<string, string>
         const source = scheduled.header as unknown as Record<string, string>
         for (const key of ['vessel', 'voyage', 'bookingNo', 'cutoff', 'transportCompany', 'originPort', 'consignee']) {
@@ -373,17 +420,20 @@ async function recognizeContract() {
         // header fields from the imported document remain authoritative
       }
     }
-    message.value = added ? `已从工厂排期识别并填入 ${added} 行产品` : '对应产品已在明细中'
+    if (load === draftLoad) message.value = added ? `已从工厂排期识别并填入 ${added} 行产品` : '对应产品已在明细中'
   } catch (error) {
-    message.value = `识别失败：${getApiErrorMessage(error)}`
+    if (load === draftLoad) message.value = `识别失败：${getApiErrorMessage(error)}`
   } finally {
     recognizing.value = false
   }
 }
 
 async function loadDraft() {
+  const current = ++draftLoad
   if (!selectedTaskId.value) {
+    loading.value = false
     draft.value = null
+    editingSheetId.value = ''
     return
   }
   loading.value = true
@@ -395,6 +445,7 @@ async function loadDraft() {
       ? JSON.parse(JSON.stringify(draft.value!.header)) as LoadingHeader
       : null
     const scheduled = await draftLoadingSheet(props.factoryId, selectedTaskId.value)
+    if (current !== draftLoad) return
     const recognizedTableName = String(scheduled.header.tableName || '').trim()
     if (previousHeader) {
       scheduled.header = previousHeader
@@ -404,21 +455,22 @@ async function loadDraft() {
     }
     scheduled.lines.forEach(normalizeLine)
     draft.value = scheduled
+    editingSheetId.value = ''
     loadedTaskId.value = selectedTaskId.value
     ensureTableName()
     if (!draft.value.header.shippingClerk) draft.value.header.shippingClerk = draft.value.header.preparer || '农建壮'
     if (!draft.value.header.tradeTerm) draft.value.header.tradeTerm = 'FOB'
     if (draft.value.lines.length === 0) addLine()
   } catch (error) {
-    message.value = `生成柜单失败：${getApiErrorMessage(error)}`
+    if (current === draftLoad) message.value = `生成柜单失败：${getApiErrorMessage(error)}`
   } finally {
-    loading.value = false
+    if (current === draftLoad) loading.value = false
   }
 }
 
 function emptyCabinetLine(contract = ''): LoadingLine {
   return {
-    id: newId(), tradingCompany: 'DK', contract,
+    id: newId(), tradingCompany: draft.value?.header.tradingCompany ?? 'DK', contract,
     filingCode: '', declareCode: '', coefficient: null, quantity: null, cartons: null, grossWeight: null, netWeight: null,
     cbm: null, category: '塑胶', grossPerCarton: null, netPerCarton: null, description: '', department: 'W', pallet: null,
   }
@@ -449,11 +501,98 @@ function syncTableName() {
   draft.value.header.tableName = formatTableName(draft.value.header.transportCompany, draft.value.header.originPort)
 }
 
+function applyPackingList(lines: ShippingMailLine[], fileName: string) {
+  if (!draft.value) return
+  const header = draft.value.header
+  const defaultTrading = header.tradingCompany || 'DK'
+  const preferredTrading = header.tradingCompany && header.tradingCompany !== 'DK' ? header.tradingCompany : ''
+  const imported = lines.map((line) => {
+    const code = String(line.product_code || '').trim()
+    const contract = String(line.contract_no || line.customer_po || '').trim()
+    const tradingHouse = String(preferredTrading || line.client || defaultTrading).trim()
+    const cartons = line.cartons ?? null
+    const gross = line.gross_weight ?? null
+    const net = line.net_weight ?? null
+    const cbm = line.cbm ?? null
+    return {
+      ...emptyCabinetLine(contract),
+      tradingCompany: tradingHouse,
+      contract,
+      filingCode: code,
+      declareCode: code,
+      quantity: line.quantity ?? null,
+      cartons,
+      pallet: line.boards ?? null,
+      grossWeight: gross,
+      netWeight: net,
+      cbm,
+      grossPerCarton: cartons && gross != null ? gross / cartons : null,
+      cartonMark: String(line.customer_po || '').trim(),
+      description: String(line.product_name || '').trim(),
+      source: {
+        contract,
+        tradingHouse,
+        country: '',
+        brand: '',
+        so: String(line.booking_no || '').trim(),
+        shippingNote: String(line.closing || '').trim(),
+        remark: String(line.factory || '').trim(),
+        grossWeight: gross,
+        netWeight: net,
+        cbm,
+      },
+    }
+  })
+  draft.value.lines = [
+    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.cartons != null),
+    ...imported,
+  ]
+  const shared = commonPackingListHeader(lines)
+  header.bookingNo ||= shared.bookingNo
+  header.soNo ||= shared.bookingNo
+  header.contractNo ||= shared.contractNo
+  message.value = `已从 ${fileName} 导入 ${imported.length} 行装箱明细。`
+  emit('notify', message.value)
+}
+
+function consumeQueuedPackingLines() {
+  const lines = takePackingLines(props.factoryId, 'cabinet')
+  if (!lines.length) return
+  ++draftLoad
+  loading.value = false
+  selectedTaskId.value = loadedTaskId.value = editingSheetId.value = ''
+  draft.value = {
+    number: '', taskId: '', lines: [], totals: {},
+    header: blankCabinetHeader({
+      number: '', shipper: '', consignee: '', tradingCompany: '', soNo: '', vessel: '', voyage: '',
+      containerType: '', cutoff: '', sheetDate: '', preparer: '', brandNote: '', originPort: '',
+      transportCompany: '', plate: '', containerNo: '', sealNo: '', tareWeight: '', destinationCountry: '',
+      bookingDate: '', photoNote: '', department: 'W',
+    }),
+  }
+  applyPackingList(lines, '邮件识别的装箱表')
+}
+
+function syncHeaderTradingCompany(tradingCompany: string) {
+  const current = draft.value
+  if (!current) return
+  tradingHouseEdits.applyHeader(current.lines, headerTradingCompany.value, tradingCompany)
+  current.header.tradingCompany = tradingCompany
+}
+
+watch(() => packingImportVersion.value, consumeQueuedPackingLines)
+
 function toDateTimeLocal(value: unknown) {
   const text = String(value || '').trim()
   if (!text) return ''
   if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return `${text}T00:00`
   return text.slice(0, 16)
+}
+
+function toggleEndBlank() {
+  const lines = draft.value?.lines ?? []
+  const last = lines[lines.length - 1]
+  if (last) last.blankAfter = !last.blankAfter
 }
 
 function syncLineContracts() {
@@ -480,6 +619,7 @@ function removeLine(index: number) {
 }
 
 function normalizeLine(line: LoadingLine) {
+  line.brand ??= line.source?.brand ?? ''
   line.cartons = shippingNumber(line.cartons) ?? cartonsFromPacking(line.quantity, line.coefficient)
   normalizeShipmentLine(line)
   if (!isHq.value) initializeShipmentVolume(line)
@@ -495,26 +635,12 @@ async function download() {
   if (!draft.value || !canExport.value) return
   exporting.value = true
   try {
-    const { blob, number } = await exportLoadingSheet(props.factoryId, {
+    const { blob, filename, number } = await exportLoadingSheet(props.factoryId, {
       ...draft.value,
       lines: draft.value.lines,
-    }, props.variant === 'hq' ? 'hq' : 'dk')
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    const so = String(draft.value.header.soNo || '')
-    const title = String(draft.value.header.tableName || '').trim()
-      || formatTableName(draft.value.header.transportCompany, draft.value.header.originPort)
-    const fallback = props.variant === 'hq' ? 'HQ柜出货' : `${title}${so ? `_${so}` : ''}`
-    link.download = filingCodeFilename(
-      draft.value.lines,
-      props.variant === 'hq' ? '.xlsx' : '.xls',
-      fallback,
-      draft.value.header.filingCode,
-    )
-    link.click()
-    URL.revokeObjectURL(url)
-    emit('notify', `${isHq.value ? 'HQ柜出货' : '柜单'} ${number || (isHq.value ? draft.value.header.number : '')} 已生成并下载。`)
+    }, props.variant === 'hq' ? 'hq' : 'dk', editingSheetId.value)
+    const saved = await downloadBlob(blob, filename, 'so')
+    emit('notify', number ? `柜单 ${number} 已生成。${saved}` : saved)
     if (!isHq.value) {
       cabinetNumber.value = ''
       await refreshCabinetNumber()
@@ -530,7 +656,8 @@ async function download() {
 
 defineExpose({ canExport, exporting, requestExport: download })
 
-async function loadSheets() {  sheetLoading.value = true
+async function loadSheets() {
+  sheetLoading.value = true
   try {
     sheets.value = await listLoadingSheets(props.factoryId, props.variant === 'hq' ? 'hq' : 'dk')
     const ids = new Set(sheets.value.map((sheet) => sheet.id))
@@ -548,6 +675,7 @@ async function loadSheets() {  sheetLoading.value = true
       saveKnownSheetIds([...known, ...ids])
     }
   } catch (error) {
+    sheetActionId.value = ''
     sheetMessage.value = `读取导出记录失败：${getApiErrorMessage(error)}`
   } finally {
     sheetLoading.value = false
@@ -589,55 +717,104 @@ function isNewSheet(sheet: LoadingSheetRecord) {
 }
 
 function markSheetViewed(sheet: LoadingSheetRecord) {
-  window.localStorage.setItem(viewedSheetKey(sheet.id), '1')
   viewedSheetIds.value = { ...viewedSheetIds.value, [sheet.id]: true }
+  try {
+    window.localStorage.setItem(viewedSheetKey(sheet.id), '1')
+  } catch {
+    // When browser storage is unavailable the current page still tracks read state.
+  }
 }
 
-async function viewSheet(sheet: LoadingSheetRecord) {
-  markSheetViewed(sheet)
+async function runSheetAction(sheet: LoadingSheetRecord, action: string, run: () => Promise<string | void>) {
+  if (sheetBusy.value) return
+  sheetDownloadHref.value = ''
   sheetBusy.value = true
-  sheetMessage.value = ''
+  sheetActionId.value = sheet.id
+  sheetMessage.value = `正在${action} ${sheet.filename || sheet.number}…`
   try {
-    sheetDetail.value = await getLoadingSheet(props.factoryId, sheet.id)
+    sheetMessage.value = await run() ?? ''
   } catch (error) {
-    sheetMessage.value = `查看失败：${getApiErrorMessage(error)}`
+    sheetMessage.value = `${action}失败：${await getApiErrorMessageAsync(error)}`
   } finally {
     sheetBusy.value = false
   }
 }
 
-async function downloadSheet(sheet: LoadingSheetRecord) {
-  markSheetViewed(sheet)
-  sheetBusy.value = true
-  sheetMessage.value = ''
-  try {
-    const blob = await downloadLoadingSheet(props.factoryId, sheet.id)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = sheet.filename || `${sheet.number}.xls`
-    link.click()
-    URL.revokeObjectURL(url)
-    sheetMessage.value = `已下载 ${link.download}，并按月存入 D:\\导入文件\\SO 出货表`
-  } catch (error) {
-    sheetMessage.value = `下载失败：${getApiErrorMessage(error)}`
-  } finally {
-    sheetBusy.value = false
-  }
+function importSheet(sheet: LoadingSheetRecord) {
+  return runSheetAction(sheet, '导入', async () => {
+    const load = ++draftLoad
+    loading.value = false
+    const detail = await getLoadingSheet(props.factoryId, sheet.id)
+    if (load !== draftLoad) return ''
+    restoreDraft({
+      number: detail.number || sheet.number,
+      header: { ...detail.header, number: detail.number || sheet.number },
+      lines: (detail.lines ?? []).map(line => ({ ...line, brand: line.brand ?? line.source?.brand ?? '' })),
+      totals: detail.totals ?? {},
+      taskId: detail.task_id || '',
+    }, sheet.id)
+    message.value = ''
+    await nextTick()
+    draftHeading.value?.scrollIntoView?.({ block: 'start' })
+    draftHeading.value?.focus({ preventScroll: true })
+    return `已导入 ${sheet.filename || sheet.number}（${sheet.number}）`
+  })
 }
 
-async function openSheet(sheet: LoadingSheetRecord) {
-  markSheetViewed(sheet)
-  sheetBusy.value = true
-  sheetMessage.value = ''
-  try {
-    const result = await openLoadingSheet(props.factoryId, sheet.id)
-    sheetMessage.value = result.opened ? `已在 WPS 打开 ${sheet.filename}` : `已保存 ${result.path}`
-  } catch (error) {
-    sheetMessage.value = `打开失败：${getApiErrorMessage(error)}`
-  } finally {
-    sheetBusy.value = false
+function restoreDraft(value: LoadingDraft, sheetId = '') {
+  ++draftLoad
+  loading.value = false
+  selectedTaskId.value = ''
+  loadedTaskId.value = value.taskId
+  editingSheetId.value = sheetId
+  tableNameEdited.value = !!value.header.tableName?.trim()
+  weightMapping.restore(value.lines)
+  draft.value = value
+  restoredDraft = draft.value
+}
+
+function viewSheet(sheet: LoadingSheetRecord, event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLElement | null
+  return runSheetAction(sheet, '查看', async () => {
+    const request = ++sheetDetailRequest
+    const detail = await getLoadingSheet(props.factoryId, sheet.id)
+    if (request !== sheetDetailRequest) return
+    sheetDetailTrigger = trigger
+    sheetDetail.value = detail
+    markSheetViewed(sheet)
+  })
+}
+
+function restoreSheetDetailFocus(event: Event) {
+  if (sheetDetailTrigger?.isConnected) {
+    event.preventDefault()
+    sheetDetailTrigger.focus({ preventScroll: true })
   }
+  sheetDetailTrigger = null
+}
+
+function downloadSheet(sheet: LoadingSheetRecord) {
+  return runSheetAction(sheet, '下载', async () => {
+    const { factoryId, isCurrent } = prepareDownload(sheet.id)
+    const { blob, filename } = await downloadLoadingSheet(factoryId, sheet.id)
+    if (!isCurrent()) return
+    const result = await downloadBlob(blob, filename || sheet.filename || `${sheet.number}.xls`, 'so', isCurrent)
+    if (isCurrent()) markSheetViewed(sheet)
+    return result
+  })
+}
+
+function openSheet(sheet: LoadingSheetRecord) {
+  if (sheetBusy.value) return
+  sheetMessage.value = ''
+  return showPreview(sheet, sheet.filename || (sheet.number + '.xls'), () => previewLoadingSheet(props.factoryId, sheet.id), () => markSheetViewed(sheet))
+}
+
+function showRenamedSheet(sheetId: string, filename: string) {
+  sheets.value = sheets.value.map(sheet => sheet.id === sheetId ? { ...sheet, filename } : sheet)
+  sheetDownloadHref.value = ''
+  sheetActionId.value = sheetId
+  sheetMessage.value = `已改名为 ${filename}`
 }
 
 async function bulkDeleteSheets() {
@@ -648,6 +825,7 @@ async function bulkDeleteSheets() {
     return
   }
   sheetBusy.value = true
+  sheetActionId.value = ''
   try {
     let deleted = 0
     for (const sheetId of [...selectedSheetIds.value]) {
@@ -699,9 +877,9 @@ function toggleAllVisibleSheets(event: Event) {
   sheetDeleteArmed.value = false
 }
 
-async function viewSelectedSheet() {
+async function viewSelectedSheet(event: MouseEvent) {
   const sheet = firstSelectedSheet()
-  if (sheet) await viewSheet(sheet)
+  if (sheet) await viewSheet(sheet, event)
 }
 
 async function openSelectedSheet() {
@@ -710,11 +888,18 @@ async function openSelectedSheet() {
 }
 
 watch(selectedTaskId, (id) => saveLastTask(id))
+watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) => {
+  if (taskId) {
+    selectedTaskId.value = taskId
+    void loadDraft()
+  }
+}, { immediate: true })
 
 onMounted(async () => {
+  consumeQueuedPackingLines()
   await loadTasks()
   void loadSheets()
-  if (!props.initialDraft && !selectedTaskId.value) {
+  if (!draft.value && !props.initialDraft && !selectedTaskId.value) {
     const last = typeof window !== 'undefined' && window.localStorage
       ? window.localStorage.getItem(LAST_TASK_KEY)
       : ''
@@ -771,7 +956,7 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
   for (const line of imported) {
     const matches = byCode.get(lineCode(line)) ?? []
     if (!matches.length) {
-      merged.push({ ...line, id: newId(), contract: contract || line.contract })
+      merged.push(brandEdits.retainEdit(line, { ...line, id: newId(), contract: contract || line.contract }))
       continue
     }
     const groupStart = merged.length
@@ -779,7 +964,9 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
       const key = `${match.contract}|${lineCode(match)}`
       if (emitted.has(key)) continue
       emitted.add(key)
-      merged.push({ ...match, id: newId(), contract: match.contract || contract })
+      merged.push(brandEdits.retainEdit(line, {
+        ...match, id: newId(), contract: match.contract || contract, brand: line.brand || match.brand,
+      }))
     }
     if (line.blankAfter && merged.length > groupStart) merged[merged.length - 1]!.blankAfter = true
   }
@@ -792,8 +979,9 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
 }
 
 async function fillMissingDescriptions() {
-  if (!draft.value) return
-  const blank = draft.value.lines.filter((line) => !String(line.description || '').trim() && String(line.filingCode || line.declareCode || '').trim())
+  const currentDraft = draft.value
+  if (!currentDraft) return
+  const blank = currentDraft.lines.filter((line) => !String(line.description || '').trim() && String(line.filingCode || line.declareCode || '').trim())
   if (!blank.length) return
   const names = new Map<string, string>()
   for (const line of blank) {
@@ -808,7 +996,8 @@ async function fillMissingDescriptions() {
       // keep descriptions blank when schedule lookup fails
     }
   }
-  for (const line of draft.value.lines) {
+  if (draft.value !== currentDraft) return
+  for (const line of currentDraft.lines) {
     const code = String(line.filingCode || line.declareCode || '').trim()
     const contract = String(line.contract || '').trim()
     const name = names.get(`${contract}|${code}`) || names.get(`|${code}`)
@@ -818,7 +1007,11 @@ async function fillMissingDescriptions() {
 
 watch(() => props.initialDraft, async (value) => {
   if (!value) return
+  const load = ++draftLoad
+  loading.value = false
   draft.value = JSON.parse(JSON.stringify(value)) as LoadingDraft
+  const mailDraft = draft.value
+  editingSheetId.value = ''
   draft.value.lines.forEach(normalizeLine)
   ensureTableName()
   if (!draft.value.header.shippingClerk) draft.value.header.shippingClerk = draft.value.header.preparer || '农建壮'
@@ -832,6 +1025,7 @@ watch(() => props.initialDraft, async (value) => {
   if (scheduleTaskId && !multiContract) {
     try {
       const scheduled = await draftLoadingSheet(props.factoryId, scheduleTaskId)
+      if (load !== draftLoad || draft.value !== mailDraft) return
       const importedSo = (draft.value.header.soNo || '').trim()
       const scheduledSo = (scheduled.header.soNo || '').trim()
       const importedContractKey = String(draft.value.header.contractNo || '').replace(/\/\d+$/, '').trim().toLowerCase()
@@ -841,7 +1035,7 @@ watch(() => props.initialDraft, async (value) => {
       const target = draft.value.header as unknown as Record<string, string>
       const source = scheduled.header as unknown as Record<string, string>
       if (rebooked) {
-        for (const key of ['soNo', 'contractNo', 'bookingNo', 'cutoff', 'vessel', 'voyage', 'containerType', 'originPort', 'destinationCountry', 'transportCompany']) {
+        for (const key of ['soNo', 'contractNo', 'bookingNo', 'cutoff', 'vessel', 'voyage', 'containerType', 'originPort', 'transportCompany']) {
           if (source[key]) target[key] = source[key]
         }
       } else {
@@ -851,6 +1045,11 @@ watch(() => props.initialDraft, async (value) => {
         for (const key of ['vessel', 'voyage', 'bookingNo', 'cutoff', 'transportCompany', 'originPort', 'consignee']) {
           if (!target[key] && source[key]) target[key] = source[key]
         }
+      }
+      const sameCountrySource = scheduleTaskId === value.taskId
+        || (Boolean(importedContractKey) && importedContractKey === scheduledContractKey)
+      if (sameCountrySource && !target.destinationCountry?.trim() && source.destinationCountry) {
+        target.destinationCountry = source.destinationCountry
       }
       const contract = (draft.value.header.contractNo || '').trim()
       draft.value.lines = mergeScheduleLines(draft.value.lines, scheduled.lines, contract)
@@ -878,6 +1077,7 @@ watch(() => props.initialDraft, async (value) => {
     }
   }
   await fillMissingDescriptions()
+  if (draft.value !== mailDraft) return
   syncLineContracts()
   ensureTableName()
   if (!draft.value.header.poNo) {
@@ -896,7 +1096,7 @@ watch(() => props.initialDraft, async (value) => {
     <div class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 class="text-[16px] font-bold text-emerald-950">柜货单</h2>
+          <h2 ref="draftHeading" tabindex="-1" class="scroll-mt-20 text-[16px] font-bold text-emerald-950">柜货单</h2>
           <p v-if="isHq" class="mt-0.5 text-[11px] text-slate-500">按 ZURU 盐田柜货模板生成；数量 = 箱数 × 装箱数，毛重/净重 = 每箱重量 × 箱数。</p>
           <p v-else class="mt-0.5 text-[11px] text-slate-500">{{ showSchedulePicker ? '选择工厂排期生成柜货单；' : '' }}单号按当天顺序从 W1 起递增。</p>
           <p v-if="allContracts.length" class="mt-0.5 text-[11px] font-medium text-emerald-700">合同号：{{ allContracts.join(' / ') }}</p>
@@ -922,6 +1122,9 @@ watch(() => props.initialDraft, async (value) => {
           </select>
         </div>
       </div>
+      <p v-if="importedSheet" role="status" class="mt-2 text-[11px] font-medium text-emerald-800">
+        已导入 {{ importedSheet.filename }}（{{ importedSheet.number }}）。修改后导出会覆盖这份柜货单。
+      </p>
       <p v-if="message" class="mt-2 text-[11px]" :class="message.startsWith('提示：') ? 'text-amber-700' : 'text-rose-600'">{{ message }}</p>
       <p v-if="loading" class="mt-2 text-[11px] text-slate-500">正在按排期生成…</p>
       <p v-else-if="!draft && !showSchedulePicker && !message" class="mt-2 text-[11px] text-slate-500">可从上方「邮件信息资料」导入柜货单，或按下方明细行填写。</p>
@@ -931,7 +1134,7 @@ watch(() => props.initialDraft, async (value) => {
       <div class="rounded-xl border border-emerald-100/80 bg-white p-4" :class="{ 'mb-1!': exportInToolbar }">
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label class="text-[11px] text-slate-500">柜
-            <input v-if="!isHq" :value="cabinetNumber" readonly placeholder="生成时自动编号" title="按北京时间每天从 W1 起，生成柜货单时确定编号" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-slate-50 px-2 text-[12px] font-semibold">
+            <input v-if="!isHq" :value="editingSheetId ? draft.number : cabinetNumber" readonly placeholder="生成时自动编号" :title="editingSheetId ? '当前导入的柜货单编号' : '按北京时间每天从 W1 起，生成柜货单时确定编号'" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-slate-50 px-2 text-[12px] font-semibold">
             <input v-else v-model="draft.header.number" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold">
           </label>
           <label class="text-[11px] text-slate-500">发货商
@@ -970,9 +1173,7 @@ watch(() => props.initialDraft, async (value) => {
               <option value="CIF">CIF</option>
             </select>
           </label>
-          <label class="text-[11px] text-slate-500">出口国家
-            <input v-model="draft.header.destinationCountry" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
+          <ShippingCountryInput v-model="draft.header.destinationCountry" />
           <label class="text-[11px] text-slate-500">出港口
             <select v-model="draft.header.originPort" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @change="syncTableName">
               <option value="盐田">盐田</option>
@@ -1006,7 +1207,11 @@ watch(() => props.initialDraft, async (value) => {
             <input v-model="draft.header.truckHead" placeholder="如 W187" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">洋行
-            <input v-model="draft.header.tradingCompany" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            <select v-model="headerTradingCompany" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-white px-2 text-[12px]">
+              <option value="">请选择</option>
+              <option v-if="headerTradingCompany && !SHIPPING_TRADING_HOUSE_OPTIONS.includes(headerTradingCompany)" :value="headerTradingCompany">{{ headerTradingCompany }}</option>
+              <option v-for="option in SHIPPING_TRADING_HOUSE_OPTIONS" :key="option" :value="option">{{ option }}</option>
+            </select>
           </label>
           <ShippingBrandField v-model="draft.header.brandNote" :factory-id="factoryId" />
           <label class="text-[11px] text-slate-500">PO（箱唛）
@@ -1057,29 +1262,30 @@ watch(() => props.initialDraft, async (value) => {
         <table class="w-full min-w-[1260px] text-left text-[11px]">
           <thead class="bg-emerald-50 text-emerald-900/70">
             <tr>
-              <th scope="col" class="w-[72px] px-2 py-2 text-left">分隔</th>
-              <th class="px-2 py-2">洋行</th><th class="px-2 py-2">合同号</th><th class="px-2 py-2">备案货号</th>
+              <th class="w-36 px-2 py-2">洋行</th><th class="px-2 py-2">合同号</th><th class="px-2 py-2">备案货号</th>
               <th class="px-2 py-2">走货申报货号</th><th class="px-2 py-2">出箱数</th><th class="px-2 py-2">数量</th><th class="px-2 py-2">件数</th>
               <th class="px-2 py-2">毛重</th><th class="px-2 py-2">净重</th><th class="px-2 py-2">体积CBM</th>
               <th v-if="!isHq" class="px-2 py-2 whitespace-nowrap">每箱体积 (ft³)</th>
               <th class="px-2 py-2">玩具类别</th><th class="px-2 py-2">KG/箱（毛重）</th><th class="px-2 py-2">KG/箱（净重）</th>
-              <th class="px-2 py-2">产品名称</th><th class="px-2 py-2">箱唛</th><th class="px-2 py-2">部门</th><th class="px-2 py-2" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格">卡板数量</th><th class="px-2 py-2"></th>
+              <th class="px-2 py-2">产品名称</th><th class="px-2 py-2">箱唛</th><th v-if="!isHq" class="px-2 py-2">品牌</th><th class="px-2 py-2">部门</th><th class="px-2 py-2" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格">卡板数量</th><th class="px-2 py-2"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
             <template v-for="(line, index) in sheetLines" :key="line.id">
               <tr data-shipping-detail class="align-top">
-                <td class="px-1 py-1 text-center"><ShippingSpacerButton :row-number="index + 1" :active="line.blankAfter" @toggle="line.blankAfter = !line.blankAfter" /></td>
-                <td class="px-2 py-1"><input v-model="line.tradingCompany" class="h-7 w-14 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1">
+                  <ShippingTradingHouseInput :model-value="line.tradingCompany" :row-number="index + 1" @update:model-value="tradingHouseEdits.edit(line, $event)" />
+                </td>
                 <td class="px-2 py-1">
                   <input v-model="line.contract" :aria-label="`第${index + 1}行合同号`" class="h-7 w-40 rounded border border-emerald-100 px-1"
                     @input="rowLookup.clear(line)" @change="rowLookup.match(line)" @keydown.enter="rowLookup.enter($event, line)">
+                  <span v-if="line.source?.so && line.source.so !== draft?.header.soNo" class="mt-0.5 block break-all text-[10px] text-slate-600">SO {{ line.source.so }}</span>
                 </td>
                 <td class="px-2 py-1">
                   <input v-model="line.filingCode" :aria-label="`第${index + 1}行备案货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"
                     @input="rowLookup.clear(line)" @change="rowLookup.match(line)" @keydown.enter="rowLookup.enter($event, line)">
                   <ShippingScheduleRowFeedback :feedback="rowLookup.feedback(line)" :row-number="index + 1" @choose="rowLookup.choose(line, $event)" />
-                  <ShippingWeightOptions v-if="!isHq" :key="line.filingCode" :options="weightMapping.options(line)" :unmatched="weightMapping.unmatched(line)" :row-number="index + 1" @choose="weightMapping.choose(line, $event)" />
+                  <ShippingWeightOptions v-if="!isHq" :key="line.filingCode" :options="weightMapping.options(line)" :weights="line" :unmatched="weightMapping.unmatched(line)" :row-number="index + 1" @choose="weightMapping.choose(line, $event)" />
                 </td>
                 <td class="px-2 py-1"><input v-model="line.declareCode" :aria-label="`第${index + 1}行走货申报货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1"><input v-model.number="line.coefficient" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
@@ -1097,23 +1303,24 @@ watch(() => props.initialDraft, async (value) => {
                 <td class="px-2 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
                 <td class="px-2 py-1"><input v-model="line.description" class="h-7 w-40 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1"><input v-model="line.cartonMark" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
+                <td v-if="!isHq" class="px-2 py-1"><input v-model.trim="line.brand" :aria-label="`第${index + 1}行品牌`" class="h-7 w-28 rounded border border-emerald-100 px-1" @input="brandEdits.markEdited(line)"></td>
                 <td class="px-2 py-1"><input v-model="line.department" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1"><input v-model.number="line.pallet" type="number" min="0" step="0.5" placeholder="0" aria-label="卡板数量" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right tabular-nums"></td>
                 <td class="px-2 py-1 text-center">
                   <button v-if="draft" type="button" class="text-rose-500 hover:text-rose-700" aria-label="删除明细" @click="removeLine(index)"><Trash2 class="size-3.5" /></button>
                 </td>
               </tr>
-              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td :colspan="isHq ? 19 : 20" class="h-6 bg-white"></td></tr>
+              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td :colspan="isHq ? 18 : 20" class="h-6 bg-white"></td></tr>
             </template>
             <tr class="bg-emerald-50/60 font-semibold text-emerald-950">
-              <td class="px-2 py-2" colspan="5">合计</td>
+              <td class="px-2 py-2" colspan="4">合计</td>
               <td class="px-2 py-2"></td>
               <td class="px-2 py-2 text-right">{{ totals.quantity }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cartons }}</td>
               <td class="px-2 py-2 text-right">{{ totals.grossWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.netWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cbm.toFixed(2) }}</td>
-              <td :colspan="isHq ? 6 : 7"></td>
+              <td :colspan="isHq ? 6 : 8"></td>
               <td class="px-2 py-2 text-right tabular-nums">{{ totals.pallet }}</td>
               <td></td>
             </tr>
@@ -1123,6 +1330,7 @@ watch(() => props.initialDraft, async (value) => {
           <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="addLine">
             <Plus class="size-3.5" />添加明细
           </button>
+          <ShippingSpacerButton :row-number="draft?.lines.length || 0" :active="!!draft?.lines[draft.lines.length - 1]?.blankAfter" @toggle="toggleEndBlank" />
         </div>
       </div>
     </template>
@@ -1154,12 +1362,12 @@ watch(() => props.initialDraft, async (value) => {
             :disabled="!selectedSheetIds.length || sheetBusy"
             @click="bulkDeleteSheets"
           >{{ sheetDeleteArmed ? `确认删除 ${selectedSheetIds.length} 份` : `批量删除${selectedSheetIds.length ? ` (${selectedSheetIds.length})` : ''}` }}</button>
-          <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :disabled="sheetLoading" @click="loadSheets">刷新</button>
+          <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :disabled="sheetLoading || sheetBusy" @click="loadSheets">刷新</button>
           <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :aria-expanded="sheetPanelOpen" @click="sheetPanelOpen = !sheetPanelOpen">{{ sheetPanelOpen ? '收起' : '展开' }}</button>
         </div>
       </div>
 
-      <p v-if="sheetMessage" class="mt-2 text-[11px]" :class="sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
+      <p v-if="sheetMessage && (!sheetActionId || !sheetPanelOpen || !filteredSheets.some(sheet => sheet.id === sheetActionId))" role="status" class="mt-2 text-[11px]" :class="sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
 
       <template v-if="sheetPanelOpen">
 
@@ -1178,29 +1386,45 @@ watch(() => props.initialDraft, async (value) => {
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
-            <tr v-for="sheet in filteredSheets" :key="sheet.id" class="hover:bg-emerald-50/50">
+            <template v-for="sheet in filteredSheets" :key="sheet.id">
+            <tr class="hover:bg-emerald-50/50">
               <td class="px-2 py-1.5"><input type="checkbox" :aria-label="`选择 ${sheet.filename}`" :checked="selectedSheetIds.includes(sheet.id)" @change="toggleSheet(sheet.id)"></td>
-              <td class="max-w-[300px] truncate px-2 py-1.5"><button type="button" class="inline-flex items-center gap-1.5 font-semibold text-emerald-800 hover:underline" @click="viewSheet(sheet)"><span v-if="isNewSheet(sheet)" class="size-2 shrink-0 rounded-full bg-rose-500" :data-sheet-id="sheet.id" aria-label="新文件"></span>{{ sheet.filename || `${sheet.number}.xls` }}</button></td>
+              <td class="max-w-[300px] px-2 py-1.5"><button type="button" class="inline-flex max-w-full items-center gap-1.5 font-semibold text-emerald-800 hover:underline" :title="sheet.filename" :aria-disabled="sheetBusy" @click="viewSheet(sheet, $event)"><span v-if="isNewSheet(sheet)" class="size-2 shrink-0 rounded-full bg-rose-500" :data-sheet-id="sheet.id" aria-label="新文件"></span><span class="truncate">{{ sheet.filename || `${sheet.number}.xls` }}</span></button></td>
               <td class="px-2 py-1.5 tabular-nums text-slate-600">{{ (sheet.filingCodes ?? []).join(' / ') || '—' }}</td>
               <td class="px-2 py-1.5 tabular-nums">{{ sheet.number }}</td>
               <td class="px-2 py-1.5 tabular-nums">{{ sheetDateTime(sheet.sheetDate, sheet.createdAt) }}</td>
               <td class="px-2 py-1.5">{{ sheet.soNo || '—' }}</td>
               <td class="px-2 py-1.5">{{ sheet.contractNo || '—' }}</td>
-              <td class="px-2 py-1.5 text-right whitespace-nowrap">
-                <button type="button" class="mr-2 text-emerald-700" @click="downloadSheet(sheet)">下载</button>
-                <button type="button" class="mr-2 text-emerald-700" @click="viewSheet(sheet)">查看</button>
-                <button type="button" class="mr-2 text-emerald-700" @click="openSheet(sheet)">打开</button>
-                <button type="button" class="max-w-[110px] truncate rounded border border-rose-200 px-1.5 py-0.5 text-[10px] text-rose-600" :title="exceptions[sheet.id] || '异常处理'" @click="openException(sheet)">{{ exceptions[sheet.id] || '异常' }}</button>
+              <td class="px-2 py-1.5 text-right whitespace-nowrap [&_button[aria-disabled=true]]:opacity-50">
+                <button type="button" class="mr-2 text-teal-700" :aria-disabled="sheetBusy" @click="importSheet(sheet)">导入</button>
+                <button type="button" class="mr-2 text-emerald-700" :aria-disabled="sheetBusy" @click="downloadSheet(sheet)">下载</button>
+                <button type="button" class="mr-2 text-emerald-700" :aria-disabled="sheetBusy" @click="viewSheet(sheet, $event)">查看</button>
+                <button type="button" class="mr-2 text-emerald-700" :aria-disabled="sheetBusy" @click="openSheet(sheet)">打开</button>
+                <ShippingExportRenameAction v-if="!isHq" :filename="sheet.filename || `${sheet.number}.xls`" :disabled="sheetBusy || sheetLoading || exporting"
+                  :rename="filename => renameLoadingSheet(factoryId, sheet.id, filename)" @renamed="showRenamedSheet(sheet.id, $event)" />
+                <button type="button" class="max-w-[110px] truncate rounded border border-rose-200 px-1.5 py-0.5 text-[10px] text-rose-600" :aria-disabled="sheetBusy" :title="exceptions[sheet.id] || '异常处理'" @click="openException(sheet)">{{ exceptions[sheet.id] || '异常' }}</button>
               </td>
             </tr>
+            <tr v-if="sheetMessage && sheetActionId === sheet.id">
+              <td colspan="8" class="px-2 py-1.5 text-right">
+                <p role="status" class="whitespace-normal break-all" :class="sheetBusy ? 'text-slate-600' : sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
+                <a v-if="sheetDownloadHref" :href="sheetDownloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
+              </td>
+            </tr>
+            </template>
           </tbody>
         </table>
       </div>
       <p v-else class="mt-2 text-[11px] text-slate-400">暂无导出记录；导出一份柜货单后会出现在这里。</p>
 
-      <div v-if="sheetDetail" class="mt-3 rounded-lg border border-emerald-100 bg-emerald-50/40 p-3 text-[11px]">
-        <div class="grid gap-2 sm:grid-cols-3">
-          <p><span class="text-slate-400">文件：</span>{{ sheetDetail.filename }}</p>
+      </template>
+    </div>
+
+    <Dialog :open="Boolean(sheetDetail)" @update:open="open => { if (!open) sheetDetail = null }">
+      <DialogContent class="max-w-lg gap-3" @close-auto-focus="restoreSheetDetailFocus">
+        <DialogTitle>柜货单详情</DialogTitle>
+        <DialogDescription>{{ sheetDetail?.filename }}</DialogDescription>
+        <div v-if="sheetDetail" class="grid gap-2 text-[12px] sm:grid-cols-2">
           <p><span class="text-slate-400">柜号：</span>{{ sheetDetail.number }}</p>
           <p><span class="text-slate-400">建表时间：</span>{{ sheetDateTime(sheetDetail.sheetDate, sheetDetail.createdAt) }}</p>
           <p><span class="text-slate-400">SO：</span>{{ sheetDetail.header.soNo || '—' }}</p>
@@ -1211,19 +1435,21 @@ watch(() => props.initialDraft, async (value) => {
           <p><span class="text-slate-400">CBM：</span>{{ sheetDetail.totals.cbm ?? 0 }}</p>
           <p><span class="text-slate-400">卡板数量：</span>{{ sheetDetail.lines.reduce((acc, item) => acc + (Number(item.pallet) || 0), 0) }}</p>
         </div>
-        <button type="button" class="mt-2 text-[11px] text-slate-500 hover:text-slate-700" @click="sheetDetail = null">关闭查看</button>
-      </div>
-      </template>
-    </div>
+      </DialogContent>
+    </Dialog>
 
     <ShippingWorkbookPreviewModal
-      v-if="previewState"
-      :filename="previewState.filename"
-      :path="previewState.path"
-      :sheets="previewState.sheets"
+      v-if="preview"
+      :filename="preview.filename"
+      :sheets="preview.sheets"
+      :loading="preview.loading"
+      :preview-error="preview.error"
       can-download
-      @close="previewState = null"
-      @download="downloadSheet(previewState.sheet)"
+      :download-busy="sheetBusy"
+      :status-message="sheetMessage"
+      :browser-download-href="shippingHistoryDownloadUrl('loading', factoryId, preview.record.id)"
+      @close="closePreview"
+      @download="downloadSheet(preview.record)"
     />
       <div v-if="exceptionSheet" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="exceptionSheet = null">
         <div class="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl bg-white p-4 shadow-xl" role="dialog" aria-label="柜货单异常处理">
@@ -1244,7 +1470,7 @@ watch(() => props.initialDraft, async (value) => {
           </div>
           <div class="mt-4 flex justify-end gap-2">
             <button type="button" class="h-8 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="exceptionSheet = null">取消</button>
-            <button type="button" class="h-8 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="exceptionSaving" @click="saveException">{{ exceptionSaving ? '保存中…' : '保存并替换原文件' }}</button>
+            <button type="button" class="h-8 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="exceptionSaving" @click="saveException">{{ exceptionSaving ? '保存中…' : '保存异常处理' }}</button>
           </div>
         </div>
       </div>

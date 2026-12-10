@@ -131,14 +131,10 @@ def _port(mode: str) -> str:
     return '-'
 
 
-def export_rows(factory_id: str, rows: list[dict], label: str = '') -> dict:
-    from app.services.shipping_exports import EXPORT_ROOT, save_desktop_copy
+def export_rows(factory_id: str, rows: list[dict], label: str = '') -> tuple[str, bytes]:
     if label and not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', label):
         raise HTTPException(422, '无效的导出日期')
-    folder = EXPORT_ROOT / '货号映射' / factory_id
-    folder.mkdir(parents=True, exist_ok=True)
-    filename = f"货号映射_{label or datetime.now().strftime('%Y-%m-%d')}.csv"
-    target = folder / filename
+    filename = f"货号映射_{factory_id}_{label or datetime.now().strftime('%Y-%m-%d')}.csv"
     headers = ['日期', '合同号', '备案货号', '货名', '每箱个数', '类别', '毛重', '净重', '体积', '客户', '港口', '来源', '状态']
     keys = ['date', 'contractNo', 'code', 'name', 'perCarton', 'category', 'gross', 'net', 'volume', 'customer', 'port', 'source', 'status']
     output = io.StringIO(newline='')
@@ -147,9 +143,7 @@ def export_rows(factory_id: str, rows: list[dict], label: str = '') -> dict:
     for row in rows:
         writer.writerow([row.get(key, '') for key in keys])
     content = output.getvalue().encode('utf-8-sig')
-    target.write_bytes(content)
-    save_desktop_copy('codes', filename, content, factory=factory_id)
-    return {'path': str(target), 'filename': filename, 'count': len(rows)}
+    return filename, content
 
 
 def parse_code_mapping_workbook(raw: bytes, filename: str) -> list[dict]:

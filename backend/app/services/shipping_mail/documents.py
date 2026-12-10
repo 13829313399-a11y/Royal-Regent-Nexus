@@ -1,6 +1,7 @@
 """Extract machine-readable text and rows from shipping attachments."""
 import io
 import threading
+from bisect import bisect_right
 from dataclasses import dataclass
 
 import openpyxl
@@ -8,6 +9,8 @@ import pdfplumber
 
 # 扫描件整份几乎提取不到字符时，不能当作"空内容"处理，必须提示人工录入。
 SCANNED_TEXT_THRESHOLD = 40
+IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp'}
+MAX_IMAGE_PIXELS = 10_000_000
 
 
 @dataclass
@@ -15,6 +18,12 @@ class DocumentText:
     text: str
     pages: int
     scanned: bool
+
+
+@dataclass
+class ImageText:
+    text: str
+    rows: list[list[str]]
 
 
 def read_pdf_text(data: bytes) -> DocumentText:
@@ -41,24 +50,99 @@ _OCR_ENGINE = None
 _OCR_LOCK = threading.Lock()
 
 
+class ShippingImageReadError(ValueError):
+    pass
+
+
+def _ocr(image):
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        from rapidocr import RapidOCR
+
+        _OCR_ENGINE = RapidOCR()
+    return _OCR_ENGINE(image)
+
+
+def _ocr_lines(result) -> list[str]:
+    return [str(text).strip() for text in (getattr(result, 'txts', None) or []) if text and str(text).strip()]
+
+
+def _ruling_centers(counts, minimum: float) -> list[int]:
+    import numpy as np
+
+    positions = np.flatnonzero(counts >= minimum)
+    if not positions.size:
+        return []
+    groups = np.split(positions, np.flatnonzero(np.diff(positions) > 1) + 1)
+    return [int((group[0] + group[-1]) // 2) for group in groups]
+
+
+def _read_grid(image, result) -> list[list[str]]:
+    boxes = getattr(result, 'boxes', None)
+    texts = getattr(result, 'txts', None) or ()
+    if boxes is None or not any('cfsso' in ''.join(text.lower().replace('/', '').split()) for text in texts):
+        return []
+
+    import cv2
+    import numpy as np
+
+    grayscale = np.asarray(image.convert('L'))
+    _, ink = cv2.threshold(grayscale, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    horizontal = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(16, image.width // 4)), dtype=np.uint8))
+    coverage = np.count_nonzero(horizontal, axis=1)
+    y_lines = _ruling_centers(coverage, max(image.width * 0.35, coverage.max() * 0.85))
+    if not 3 <= len(y_lines) <= 257:
+        return []
+
+    table = ink[y_lines[0]:y_lines[-1] + 1, :]
+    vertical = cv2.morphologyEx(table, cv2.MORPH_OPEN, np.ones((max(10, len(table) // 3), 1), dtype=np.uint8))
+    x_lines = _ruling_centers(np.count_nonzero(vertical, axis=0), len(table) * 0.85)
+    if not 7 <= len(x_lines) <= 33:
+        return []
+
+    cells: dict[tuple[int, int], list[tuple[float, str]]] = {}
+    for box, text in zip(boxes, texts):
+        x, y = np.asarray(box).mean(axis=0)
+        column = bisect_right(x_lines, x) - 1
+        row = bisect_right(y_lines, y) - 1
+        if text.strip() and 0 <= column < len(x_lines) - 1 and 0 <= row < len(y_lines) - 1:
+            cells.setdefault((row, column), []).append((x, text.strip()))
+    return [
+        [' '.join(text for _, text in sorted(cells.get((row, col), []))) for col in range(len(x_lines) - 1)]
+        for row in range(len(y_lines) - 1)
+    ]
+
+
+def read_image_ocr_text(data: bytes) -> ImageText:
+    from PIL import Image, ImageOps
+
+    with _OCR_LOCK:
+        try:
+            with Image.open(io.BytesIO(data), formats=('PNG', 'JPEG', 'WEBP')) as source:
+                if source.width * source.height > MAX_IMAGE_PIXELS:
+                    raise ShippingImageReadError('图片超过 1000 万像素，请裁剪后重试')
+                if getattr(source, 'n_frames', 1) != 1:
+                    raise ShippingImageReadError('请将需要识别的页面保存为静态图片')
+                image = ImageOps.exif_transpose(source).convert('RGBA')
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+            raise ShippingImageReadError('图片超过 1000 万像素，请裁剪后重试') from error
+        except OSError as error:
+            raise ShippingImageReadError('无法读取图片，请使用有效的 PNG、JPG 或 WebP') from error
+        background = Image.new('RGB', image.size, 'white')
+        background.paste(image, mask=image.getchannel('A'))
+        result = _ocr(background)
+        return ImageText('\n'.join(_ocr_lines(result)), _read_grid(background, result))
+
+
 def read_pdf_ocr_text(data: bytes, resolution: int = 180, max_pages: int = 3) -> DocumentText:
     """OCR a scanned PDF page-by-page with RapidOCR (offline ONNX models)."""
-    global _OCR_ENGINE
     lines: list[str] = []
-    pages = 0
     with _OCR_LOCK:
-        if _OCR_ENGINE is None:
-            from rapidocr import RapidOCR
-
-            _OCR_ENGINE = RapidOCR()
         with pdfplumber.open(io.BytesIO(data)) as pdf:
             pages = len(pdf.pages)
             for page in pdf.pages[:max_pages]:
                 image = page.to_image(resolution=resolution).original
-                result = _OCR_ENGINE(image)
-                for text in getattr(result, 'txts', None) or []:
-                    if text and str(text).strip():
-                        lines.append(str(text).strip())
+                lines.extend(_ocr_lines(_ocr(image)))
     return DocumentText(text='\n'.join(lines).strip(), pages=pages, scanned=False)
 
 

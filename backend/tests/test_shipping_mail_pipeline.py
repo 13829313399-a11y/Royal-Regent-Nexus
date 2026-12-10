@@ -2,12 +2,15 @@ import io
 import json
 from email.message import EmailMessage
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from app.services.shipping_mail import documents
 from app.services.shipping_mail.documents import DocumentText
 from app.services.shipping_mail.fields import extract_fields
 from app.services.shipping_mail.pipeline import parse_shipping_document, parse_shipping_email
+from app.services.shipping_mail_service import _build_item
 
 BOOKING_BODY = """\
 Booking Amendment
@@ -42,6 +45,60 @@ def build_email(body: str, attachments: list[tuple[str, bytes]] | None = None,
         )
         message.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
     return bytes(message)
+
+
+@pytest.mark.parametrize(('body', 'country'), [
+    ('出口国家：中国\n出港口：盐田', '中国'),
+    ('Destination Country:\nFrance\nFrom: Yantian, China', '法国'),
+    ('Destination Country: India', '印度'),
+    ('目的港：东莞\n发货商：示例运输', '中国'),
+    ('目的港：上海', '中国'),
+    ('Destination Country | France | Origin Country | China', '法国'),
+    ('Destination Country: Germany  Port of Loading: Long Beach, USA', '德国'),
+    ('Destination: Hamburg\n-----Original Message-----\nDestination Country: USA', '德国'),
+    ('From: Yantian, China\nTo: DEHAM (Hamburg)', '德国'),
+    ('From: Yantian, China\nPlease let us know when ready', ''),
+    ('From: HAMBURG, Germany\nPlease confirm receipt', ''),
+    ('Booking Confirmation\nPort of Loading: USLAX (Los Angeles)', ''),
+    ('Destination Country:\nPort of Loading: Yantian\nDestination: Hamburg', '德国'),
+    ('Discharge Port: Hamburg', '德国'),
+    ('Delivery Place: Toronto, Canada', '加拿大'),
+    ('Export Country: China\nPort of Discharge: Hamburg', '德国'),
+])
+def test_email_country_uses_destination_fields(body, country):
+    result = parse_shipping_email(build_email(body))
+    assert result['fields']['destination_country'] == country
+
+
+def test_explicit_mail_country_takes_precedence_over_booking_attachment(monkeypatch):
+    from app.services.shipping_mail import pipeline
+
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda _: DocumentText(
+        text='Booking confirmation\nTo: DEHAM (Hamburg)\nDestination Country: France',
+        pages=1, scanned=False,
+    ))
+    booking = [('country-correction.pdf', b'booking-pdf-country-correction')]
+    attachment = parse_shipping_email(build_email('请查收订舱资料', booking))
+    assert attachment['fields']['destination_country'] == '法国'
+    corrected = parse_shipping_email(build_email('出口国家：中国', booking))
+    assert corrected['fields']['destination_country'] == '中国'
+    quoted = parse_shipping_email(build_email('请查收订舱资料\n> Destination Country: China', booking))
+    assert quoted['fields']['destination_country'] == '法国'
+    forwarded = parse_shipping_email(build_email('请查收订舱资料\n-----Original Message-----\n出口国家：中国', booking))
+    assert forwarded['fields']['destination_country'] == '法国'
+
+
+@pytest.mark.parametrize('quote', ['> Destination: Hamburg', '-----Original Message-----\nDestination Country: Germany'])
+def test_current_word_attachment_country_precedes_quoted_country(monkeypatch, quote):
+    from app.services.shipping_mail import pipeline
+
+    monkeypatch.setattr(pipeline, 'read_docx_text', lambda _: 'Destination Country | France')
+    body = f'请查收更新后的资料。\n{quote}'
+    attachment = [('current-country.docx', b'word-destination-country-' + quote.encode())]
+    result = parse_shipping_email(build_email(body, attachment))
+    assert result['fields']['destination_country'] == '法国'
+    forwarded = parse_shipping_email(build_email(body))
+    assert forwarded['fields']['destination_country'] == '德国'
 
 
 def text_pdf(lines: list[str]) -> bytes:
@@ -144,6 +201,116 @@ def test_text_pdf_booking_is_parsed():
     assert result['fields']['planned_ship_date'] == '2026-11-04'
 
 
+def test_direct_shipping_image_is_ocr_parsed_and_can_be_saved_as_a_pending_item():
+    from PIL import Image, ImageDraw, ImageFont
+
+    font = ImageFont.load_default(size=28)
+    image = Image.new('RGB', (820, 280), 'white')
+    ImageDraw.Draw(image).multiline_text((45, 35), '\n'.join([
+        'Booking No: TEST926431', 'Contract No: CT-700120', 'Vessel: OCEAN STAR',
+        'Voyage No: 123E', 'Terminal: YICT',
+    ]), fill='black', font=font, spacing=12)
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    data = buffer.getvalue()
+    result = parse_shipping_document(data, 'pasted-booking.png')
+    assert result['kind'] == 'image'
+    assert result['status'] == 'parsed'
+    assert 'TEST926431' in result['text']
+    assert result['fields']['so_number'] == 'TEST926431'
+    assert result['fields']['contract_no'] == 'CT-700120'
+    assert result['fields']['vessel_name'] == 'OCEAN STAR'
+    assert result['fields']['voyage_no'] == '123E'
+    assert result['fields']['terminal'] == '盐田国际码头'
+
+    item = _build_item('huaxing', 'test-batch', 'pasted-booking.png', data, '2026-12-08T15:00:00')
+    assert item.status == 'pending'
+    assert json.loads(item.fields_json)['so_number'] == 'TEST926431'
+    assert parse_shipping_email(build_email(BOOKING_BODY, [('pasted-booking.png', data)]))['attachments'][0]['status'] == 'ignored'
+
+
+def test_unreadable_or_empty_ocr_images_provide_file_specific_feedback(monkeypatch):
+    from PIL import Image
+
+    corrupt = parse_shipping_document(b'invalid raster data', 'broken-shot.png')
+    assert corrupt['status'] == 'failed'
+    assert corrupt['items'] == []
+    assert any('无法读取图片' in warning for warning in corrupt['warnings'])
+
+    buffer = io.BytesIO()
+    Image.new('RGB', (70, 50), 'white').save(buffer, format='WEBP')
+    data = buffer.getvalue()
+    with monkeypatch.context() as limit:
+        limit.setattr(documents, 'MAX_IMAGE_PIXELS', 3000)
+        limited = parse_shipping_document(data, 'too-large.webp')
+    assert limited['status'] == 'failed'
+    assert any('像素' in warning for warning in limited['warnings'])
+
+    def engine_unavailable(_image):
+        raise RuntimeError('engine unavailable')
+
+    monkeypatch.setattr(documents, '_OCR_ENGINE', engine_unavailable)
+    error = parse_shipping_document(data, 'clipboard-shot.webp')
+    assert error['status'] == 'needs_ocr'
+    assert any('请重试' in warning for warning in error['warnings'])
+    monkeypatch.setattr(documents, '_OCR_ENGINE', lambda _image: SimpleNamespace(txts=[]))
+    blank = parse_shipping_document(data, 'clipboard-shot.webp')
+    assert blank['status'] == 'needs_ocr'
+    assert any('未识别到文字' in warning for warning in blank['warnings'])
+
+
+def test_pasted_document_text_uses_shipping_field_rules():
+    result = parse_shipping_document('SO# 5012345678\n合同号：0001208\n船名：OCEAN STAR'.encode(), '粘贴文档.txt')
+    assert result['status'] == 'parsed'
+    assert result['fields']['so_number'] == '5012345678'
+    assert result['fields']['contract_no'] == '0001208'
+    assert result['fields']['vessel_name'] == 'OCEAN STAR'
+
+
+@pytest.mark.parametrize('second_booking', ['SBK0000123456', 'SBK0000123457'])
+def test_gridded_cfs_image_assigns_ocr_words_to_the_source_rows_and_columns(monkeypatch, second_booking):
+    from PIL import Image, ImageDraw
+
+    headers = ['CFS SO NO', 'Po#', 'CLIENT', 'Item #', '箱', '卡板', '毛重', 'CBM', '廠名', 'CLOSING']
+    values = [headers,
+              ['SBK0000123456', '00057', 'WMU', '00420', '10', '', '12.35', '0.6', 'WH', '12/14-16'],
+              [second_booking, '00057', 'WMC', '00019', '6', '2', '3.8', '0.25', 'NA', '12/15-17'],
+              ['', '', '', 'Total', '16', '2', '16.15', '0.85', '', '']]
+    xs = list(range(10, 961, 95))
+    ys = list(range(15, 216, 40))
+    image = Image.new('RGB', (990, 245), 'white')
+    draw = ImageDraw.Draw(image)
+    for x in xs:
+        draw.line((x, ys[0], x, ys[-1]), fill='black')
+    for y in ys:
+        draw.line((xs[0], y, xs[-1], y), fill='black')
+    words = [(value, [[x + 6, y + 7], [x + 61, y + 7], [x + 61, y + 22], [x + 6, y + 22]])
+             for row, y in zip(values, ys) for value, x in zip(row, xs) if value]
+    monkeypatch.setattr(documents, '_OCR_ENGINE', lambda _image: SimpleNamespace(
+        txts=[value for value, _ in words], boxes=[box for _, box in words],
+    ))
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    filename = f'{second_booking}.png'
+    result = parse_shipping_document(buffer.getvalue(), filename)
+    assert result['layout'] == 'cfs_packing_list'
+    assert len(result['items']) == 2
+    first, second = result['items']
+    assert (first['booking_no'], first['customer_po'], first['product_code']) == ('SBK0000123456', '00057', '00420')
+    assert (first['cartons'], first['boards'], first['gross_weight'], first['cbm']) == (10, None, 12.35, .6)
+    assert (second['booking_no'], second['client'], second['factory'], second['closing']) == (second_booking, 'WMC', 'NA', '12/15-17')
+    item = _build_item('huaxing', 'test-batch', filename, buffer.getvalue(), '2026-12-08T15:00:00')
+    if second_booking == first['booking_no']:
+        assert result['review_only'] is False
+        assert item.status == 'pending'
+        assert result['fields']['so_number'] == first['booking_no']
+        assert 'cutoff_date' not in result['fields']
+    else:
+        assert result['review_only'] is True
+        assert item.status == 'needs_review'
+        assert result['fields'] == {}
+
+
 def test_scanned_pdf_requires_manual_entry(monkeypatch):
     monkeypatch.setattr('app.services.shipping_mail.pipeline.read_pdf_ocr_text', lambda data: DocumentText('', 1, False))
     canvas = pytest.importorskip('reportlab.pdfgen.canvas')
@@ -190,6 +357,27 @@ def test_packing_list_workbook_becomes_items():
     assert first['quantity'] == 1200 and first['cartons'] == 100 and first['cbm'] == 6.5
     assert first['customer_po'] == 'PO-77'
     assert first['source_file'] == 'packing-list.xlsx'
+
+
+def test_cfs_packing_list_maps_booking_po_and_item_number():
+    data = packing_workbook([
+        ['', 'CFS SO NO', 'Po#', 'CLIENT', 'Item #', '箱', '卡板', '毛重', 'CBM', '廠名', 'CLOSING'],
+        ['', 'SBK0005312632', '53629', 'WMC', '42661', 600, '', 2544, 22.8, 'NA', '12/11-12'],
+    ])
+    result = parse_shipping_document(data, '裝箱表 CFS WMU.xlsx')
+    assert result['kind'] == 'packing_list'
+    item = result['items'][0]
+    assert item['booking_no'] == 'SBK0005312632'
+    assert item['contract_no'] == '53629'
+    assert item['customer_po'] == '53629'
+    assert item['client'] == 'WMC'
+    assert item['product_code'] == '42661'
+    assert item['cartons'] == 600
+    assert item['boards'] is None
+    assert item['gross_weight'] == 2544
+    assert item['cbm'] == 22.8
+    assert item['factory'] == 'NA'
+    assert item['closing'] == '12/11-12'
 
 
 def test_email_with_packing_list_attachment_collects_items():

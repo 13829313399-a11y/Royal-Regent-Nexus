@@ -11,11 +11,11 @@ from sqlalchemy.pool import StaticPool
 from app.api.shipping_mail import router
 from app.db import get_db
 from app.models.shipping_mail import ShippingGeneratedDoc, ShippingTask
-from app.services import shipping_exports, shipping_w217
+from app.services import shipping_w217
 from app.services.auth import AuthContext, AuthGrantContext, get_current_user
 
 
-def test_select_exact_saved_truck_and_export_shipment_advice(monkeypatch, tmp_path):
+def test_select_exact_saved_truck_and_export_shipment_advice():
     engine = create_engine('sqlite://', poolclass=StaticPool, connect_args={'check_same_thread': False})
     for model in (ShippingGeneratedDoc, ShippingTask):
         model.__table__.create(engine)
@@ -34,14 +34,13 @@ def test_select_exact_saved_truck_and_export_shipment_advice(monkeypatch, tmp_pa
     app.include_router(router)
     app.dependency_overrides[get_db] = session
     app.dependency_overrides[get_current_user] = lambda: user
-    monkeypatch.setattr(shipping_exports, 'save_import_file', lambda module, name, content, now=None: str(tmp_path / name))
     params = {'factory_id': 'huaxing'}
     root = '/api/shipping/loading-sheets'
     sources = f'{root}/supplement/truck-sources'
     header = {'sheetDate': '2026-10-31', 'brand': 'Brand', 'truckHead': 'W217'}
     first = dict(contract='0004', filingCode='A01', cartons=5, quantity=999, piecesPerCarton=3,
                  so='007', po='008', boards=1, grossPerCarton=1.5, cartonVolume=3.534)
-    second = {**first, 'contract': '0005', 'so': '009', 'cartons': 2}
+    second = {**first, 'contract': '0005', 'so': '009', 'cartons': 2, 'po': ''}
     third = dict(declareCode='B', quantity=0, cartons=0, grossPerCarton=0, cartonVolume=0)
     with TestClient(app) as client:
         def save_w(lines):
@@ -52,6 +51,19 @@ def test_select_exact_saved_truck_and_export_shipment_advice(monkeypatch, tmp_pa
         chosen = save_w([first, second, {'remark': '另附柜号', 'blankAfter': True}, third])
         latest = save_w([{**first, 'contract': 'other'}])
         with Session(engine) as db:
+            for factory, source, cargos in (
+                ('huaxing', 'schedule', [('0005', 'A01', '00019'), ('0005', 'a01', '00019'),
+                                         ('0005', 'A010', 'other'), ('5', 'A01', 'other'),
+                                         ('0006', 'A01', 'one'), ('0006', 'A01', 'two')]),
+                ('huadeng', 'schedule', [('0005', 'A01', 'foreign'), ('0007', 'A01', 'foreign')]),
+                ('huaxing', 'manual', [('0007', 'A01', 'manual')]),
+            ):
+                db.add(ShippingTask(id=f'{factory}-{source}', factory_id=factory, source=source,
+                        source_group_key=f'{factory}-{source}', so_number='', customer='', container_type='',
+                        port='', destination_country='', shipment_mode='', status='created', planned_ship_date='',
+                        si_deadline='', cutoff_date='', warnings_json='[]', created_at='2026-10-31', updated_at='2026-10-31',
+                        items_json=json.dumps([dict(contract_no=contract, product_code=code, customer_po=po)
+                                               for contract, code, po in cargos])))
             for id_, module, factory, hdr in (
                 ('bulk', 'truck_export', 'huaxing', {'truckType': '3T', 'originPort': '盐田', 'consignee': 'Consignee'}),
                 ('buzzbee', 'truck_export', 'huaxing', {'toName': 'other'}),
@@ -85,17 +97,34 @@ def test_select_exact_saved_truck_and_export_shipment_advice(monkeypatch, tmp_pa
         assert draft['header']['invoice'] == '0004 / 0005'
         assert draft['header']['etd'] == draft['header']['vessel'] == ''
         assert draft['lines'][0]['po'] == '008' and draft['lines'][2]['qty'] == 0
+        assert draft['lines'][1]['po'] == ''
+        assert draft['purchaseOrderPairs'] == [['0004', 'A01'], ['0005', 'A01'], ['', '']]
+        request = {'pairs': [[' 0005 ', 'a01'], ['0006', 'A01'], ['0007', 'A01'], ['0005', ''], ['005', 'A01']]}
+        pos_url = f'{root}/supplement/purchase-orders'
+        assert client.post(pos_url, json={'factory_id': 'huadeng', **request}).status_code == 403
+        matches = client.post(pos_url, json={**params, **request})
+        assert matches.status_code == 200
+        assert matches.json() == {'purchase_orders': ['00019', None, None, None, None]}
+        draft['lines'][1]['po'] = matches.json()['purchase_orders'][0]
         assert draft['lines'][1]['blankAfter'] and draft['totals']['pallet'] == 2
         assert draft['totals']['gw'] == 11 and draft['totals']['cbm'] == 0.7
+        assert draft['totals']['vgm'] is None
+        draft['header']['containerTares'] = {'': 3700}
         exported = client.post(f'{root}/supplement/export', json={**params, **draft})
         assert exported.status_code == 200
         book = load_workbook(BytesIO(exported.content))
         sheet = book.active
         assert [sheet[f'{c}24'].value for c in ('I', 'J', 'K', 'M', 'N', 'Q')] == ['0004', '008', 5, 15, '007', 8]
-        assert (sheet['N25'].value, sheet['T25'].value) == ('009', 3)
-        assert sheet['T30'].value == 11
+        assert (sheet['J25'].value, sheet['N25'].value, sheet['T25'].value) == ('00019', '009', None)
+        assert sheet['T24'].data_type == 'f' and sheet['T30'].value is None
         assert all(c.value is None for c in sheet[26])
         assert (sheet['G27'].value, sheet['M27'].value) == ('B', 0)
         assert (sheet['F36'].value, sheet['F37'].value) == ('0004', '0005')
         book.close()
+        cached = load_workbook(BytesIO(exported.content), data_only=True)
+        assert (cached.active['S24'].value, cached.active['T24'].value, cached.active['S30'].value) == (3700, 3711, 3700)
+        cached.close()
+        with Session(engine) as db:
+            saved = db.query(ShippingGeneratedDoc).filter_by(module='supplement').one()
+            assert json.loads(saved.header_json)['containerTares'] == {'': 3700}
     engine.dispose()

@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 import ShippingSpacerButton from './ShippingSpacerButton.vue'
 import { newId } from './ids'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Check, ChevronDown, Download, Plus, Trash2 } from '@lucide/vue'
 import { isAxiosError } from 'axios'
-import { getApiErrorMessage } from '@/lib/http'
+import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
+import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
@@ -12,22 +14,26 @@ import {
   draftSupplementSheet,
   exportSupplementSheet,
   deleteGeneratedDoc,
-  downloadGeneratedDoc,
+  downloadGeneratedDocAttachment,
   importSupplementTruckSource,
   listSupplementTruckSources,
+  lookupSupplementPurchaseOrders,
   getLoadingSheet,
+  getGeneratedDoc,
   listGeneratedDocs,
   listLoadingSheets,
-  openGeneratedDoc,
+  previewGeneratedDoc,
   type GeneratedDoc,
   type LoadingSheetRecord,
   type SupplementDraft,
   type SupplementLine,
   type SupplementTruckSource,
-  type WorkbookPreviewSheet,
 } from '@/api/shippingMail'
 import type { LoadingSheetDetail } from '@/api/shippingMail'
 import { filingCodeFilename } from './contracts'
+import { downloadBlob, validateShippingDownload } from './downloadBlob'
+import { useShippingHistoryDownload } from './useShippingHistoryDownload'
+import { shippingNumber } from './shipmentNumbers'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 
 const props = defineProps<{ factoryId: string }>()
@@ -37,6 +43,7 @@ const sheets = ref<LoadingSheetRecord[]>([])
 const truckSheets = ref<SupplementTruckSource[]>([])
 const sourceListError = ref('')
 let importVersion = 0
+let historyLoadRequest = 0
 let importedSource = ''
 const LAST_TASK_KEY = `shipping-supplement-last-task:${props.factoryId}`
 const LAST_SOURCE_KEY = `shipping-supplement-last-source:${props.factoryId}`
@@ -51,7 +58,11 @@ const draft = ref<SupplementDraft | null>(null)
 const loading = ref(false)
 const exporting = ref(false)
 const message = ref('')
-const previewState = ref<{ doc: GeneratedDoc; filename: string; path: string; sheets: WorkbookPreviewSheet[] } | null>(null)
+const { preview, showPreview, closePreview } = useShippingWorkbookPreview<GeneratedDoc>(() => props.factoryId)
+const historyBusy = ref(false)
+const historyMessage = ref('')
+const historyLoadError = ref('')
+const { href: downloadHref, prepareDownload } = useShippingHistoryDownload('generated', () => props.factoryId)
 
 const sourceGroups = computed(() => {
   const cabinets = sheets.value.map(sheet => ({
@@ -88,12 +99,137 @@ const filteredGenerated = computed(() => {
   return query ? generatedDocs.value.filter((doc) => doc.filename.toLowerCase().includes(query)) : generatedDocs.value
 })
 
+function containerKey(value: string) {
+  return String(value || '').replace(/\s+/g, '').toUpperCase()
+}
+
+const containerFields = [
+  { key: 'containerNo', label: '柜号', width: 'w-24' },
+  { key: 'sealNo', label: '封条号', width: 'w-24' },
+  { key: 'size', label: '柜型', width: 'w-14' },
+] as const
+type DetailField = typeof containerFields[number]['key'] | 'booking'
+const shipmentCell = 'border border-emerald-100 bg-white text-center align-middle text-black'
+const shipmentInput = 'h-7 bg-transparent px-1 text-center focus-visible:outline focus-visible:outline-1 focus-visible:outline-emerald-600'
+
+const detailSpans = computed(() => {
+  const lines = draft.value?.lines ?? []
+  const keys = lines.map(line => containerKey(line.containerNo))
+  const multipleContainers = new Set(keys.filter(Boolean)).size > 1
+  const spans: Record<DetailField, number[]> = { containerNo: [], sealNo: [], size: [], booking: [] }
+  for (const field of ['containerNo', 'sealNo', 'size', 'booking'] as const) {
+    const values = field === 'containerNo' ? keys : lines.map(line => String(line[field] ?? '').trim())
+    for (let start = 0; start < lines.length;) {
+      const key = keys[start]
+      let end = start + 1
+      while ((key || !multipleContainers) && end < lines.length && !lines[end - 1]?.blankAfter
+        && keys[end] === key && values[end] === values[start]) end++
+      spans[field][start] = end - start
+      start = end
+    }
+  }
+  return spans
+})
+
+const weightKeys = computed(() => {
+  const keys = (draft.value?.lines ?? []).map(line => containerKey(line.containerNo))
+  const named = new Set(keys.filter(Boolean))
+  const fallback = named.size === 1 ? [...named][0]! : ''
+  return keys.map(key => key || fallback)
+})
+
+const containerWeights = computed(() => {
+  const groups = new Map<string, number[]>()
+  for (const [index, key] of weightKeys.value.entries()) {
+    const indices = groups.get(key) ?? []
+    indices.push(index)
+    groups.set(key, indices)
+  }
+  const lines = draft.value?.lines ?? []
+  const stored = draft.value?.header.containerTares ?? {}
+  return new Map([...groups].map(([key, indices]) => {
+    const legacy = new Set(indices.map(index => shippingNumber(lines[index]?.tare))
+      .filter((value): value is number => value !== null && value > 0))
+    const provided = Object.hasOwn(stored, key)
+      ? shippingNumber(stored[key])
+      : legacy.size === 1 ? [...legacy][0]! : null
+    const assignable = Boolean(key) || groups.size === 1
+    const tare = assignable && provided !== null && provided > 0 ? provided : null
+    const gross = indices.map(index => shippingNumber(lines[index]?.gw))
+    const vgm = tare !== null && gross.every((weight): weight is number => weight !== null && weight >= 0)
+      ? tare + gross.reduce((sum, weight) => sum + weight, 0)
+      : null
+    return [key, { first: indices[0], tare, vgm, assignable, conflicting: !Object.hasOwn(stored, key) && legacy.size > 1 }] as const
+  }))
+})
+
+const weightCells = computed(() => {
+  const keys = weightKeys.value
+  const lines = draft.value?.lines ?? []
+  const cells: Array<{ key: string; span: number; showValues: boolean } | undefined> = []
+  for (let start = 0; start < keys.length;) {
+    const key = keys[start]!
+    let end = start + 1
+    while (end < keys.length && keys[end] === key && !lines[end - 1]?.blankAfter) end++
+    cells[start] = { key, span: end - start, showValues: containerWeights.value.get(key)?.first === start }
+    start = end
+  }
+  return cells
+})
+
+function setTare(key: string, event: Event) {
+  if (!draft.value) return
+  const value = shippingNumber((event.target as HTMLInputElement).value)
+  const header = draft.value.header
+  header.containerTares = { ...header.containerTares, [key]: value !== null && value > 0 ? value : null }
+}
+
+function updateDetailField(field: DetailField, index: number, event: Event) {
+  const span = detailSpans.value[field][index] ?? 1
+  const lines = draft.value?.lines.slice(index, index + span) ?? []
+  const value = (event.target as HTMLInputElement).value
+  if (field === 'containerNo') updateContainerNo(lines, index, value)
+  else for (const line of lines) line[field] = value
+}
+
+function updateContainerNo(lines: SupplementLine[], index: number, value: string) {
+  const header = draft.value?.header
+  const previous = weightKeys.value[index] ?? ''
+  const previousWeight = containerWeights.value.get(previous)
+  for (const line of lines) line.containerNo = value
+  const next = weightKeys.value[index] ?? ''
+  const stored = header?.containerTares
+  if (previous !== next && previousWeight && !previousWeight.assignable) {
+    for (const line of lines) line.tare = null
+    return
+  }
+  if (header && previous && previous !== next) {
+    if (previousWeight?.tare != null && !Object.hasOwn(stored ?? {}, previous)) {
+      header.containerTares = { ...stored, [previous]: previousWeight.tare }
+    }
+    for (const line of lines) line.tare = null
+    return
+  }
+  if (header && stored && previous === '' && next && !weightKeys.value.includes(previous)
+    && Object.hasOwn(stored, previous) && !Object.hasOwn(stored, next)) {
+    header.containerTares = { ...stored, [next]: stored[previous] ?? null }
+    delete header.containerTares[previous]
+  }
+}
+
+const weightFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+function formatWeight(value?: number | null) {
+  return value == null ? '' : weightFormat.format(Number(value.toFixed(9)))
+}
+
 const totals = computed(() => {
   const sum = (key: keyof SupplementLine) => (draft.value?.lines ?? [])
     .reduce((total, line) => total + (Number(line[key]) || 0), 0)
-  const gw = sum('gw')
-  const tare = sum('tare')
-  return { ctns: sum('ctns'), pallet: sum('pallet'), qty: sum('qty'), cbm: sum('cbm'), gw, tare, vgm: gw + tare }
+  const weights = [...containerWeights.value.values()]
+  const tare = weights.length > 0 && weights.every(weight => weight.tare !== null)
+    ? weights.reduce((total, weight) => total + (weight.tare ?? 0), 0) : null
+  return { ctns: sum('ctns'), pallet: sum('pallet'), qty: sum('qty'), cbm: sum('cbm'), gw: sum('gw'), tare }
 })
 
 const summary = computed(() => {
@@ -130,13 +266,24 @@ function isGeneratedUnread(doc: GeneratedDoc) {
 }
 
 function markGeneratedViewed(doc: GeneratedDoc) {
-  window.localStorage.setItem(generatedKey(doc.id), doc.created_at)
   generatedViewed.value = { ...generatedViewed.value, [doc.id]: doc.created_at }
+  try { window.localStorage.setItem(generatedKey(doc.id), doc.created_at) }
+  catch { /* Keep the in-memory read state when storage is unavailable. */ }
 }
 
 async function loadGeneratedDocs() {
+  const request = ++historyLoadRequest
+  historyLoadError.value = ''
   try {
-    generatedDocs.value = await listGeneratedDocs(props.factoryId, 'supplement')
+    const records = await listGeneratedDocs(props.factoryId, 'supplement')
+    if (request !== historyLoadRequest) return
+    generatedDocs.value = records
+    selectedGenerated.value = selectedGenerated.value.filter((id) => generatedDocs.value.some((doc) => doc.id === id))
+  } catch (error) {
+    if (request === historyLoadRequest) historyLoadError.value = `读取补料单记录失败：${getApiErrorMessage(error)}`
+    return
+  }
+  try {
     const cutoff = Date.now() - 30 * 60 * 1000
     for (const doc of generatedDocs.value) {
       if (!window.localStorage.getItem(generatedKey(doc.id)) && Date.parse(doc.created_at || '') < cutoff) {
@@ -144,9 +291,8 @@ async function loadGeneratedDocs() {
       }
     }
     generatedViewed.value = Object.fromEntries(generatedDocs.value.map((doc) => [doc.id, window.localStorage.getItem(generatedKey(doc.id)) || '']))
-    selectedGenerated.value = selectedGenerated.value.filter((id) => generatedDocs.value.some((doc) => doc.id === id))
   } catch {
-    generatedDocs.value = []
+    // Keep the download records available when the browser blocks read-history storage.
   }
 }
 
@@ -179,30 +325,58 @@ async function removeAllGenerated() {
   await loadGeneratedDocs()
 }
 
-async function downloadGenerated(doc: GeneratedDoc) {
+async function importGenerated(doc: GeneratedDoc) {
+  const version = ++importVersion
+  loading.value = true
   try {
-    const blob = await downloadGeneratedDoc(props.factoryId, doc.id)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = doc.filename
-    link.click()
-    URL.revokeObjectURL(url)
-    emit('notify', `已下载 ${doc.filename}，并按月存入 D:\\导入文件\\补料单`)
+    const detail = await getGeneratedDoc(props.factoryId, doc.id)
+    if (version !== importVersion) return
+    selectedSheetId.value = importedSource
+    const lines = (detail.lines as Array<Record<string, unknown>>).map(line => ({
+      ...line,
+      id: String(line.id || newId()),
+    })) as unknown as SupplementLine[]
+    draft.value = {
+      taskId: String(detail.task_id || ''),
+      header: detail.header as unknown as SupplementDraft['header'],
+      lines: lines.length ? lines : [],
+      totals: {},
+    }
+    message.value = `已导入 ${doc.filename}，可修改后重新导出覆盖。`
+    emit('notify', message.value)
   } catch (error) {
-    message.value = `下载失败：${getApiErrorMessage(error)}`
+    if (version === importVersion) {
+      selectedSheetId.value = importedSource
+      message.value = `导入失败：${getApiErrorMessage(error)}`
+    }
+  } finally {
+    if (version === importVersion) loading.value = false
   }
 }
 
-async function openGenerated(doc: GeneratedDoc) {
-  markGeneratedViewed(doc)
-  message.value = ''
+async function downloadGenerated(doc: GeneratedDoc) {
+  if (historyBusy.value) return
+  const { factoryId, isCurrent } = prepareDownload(doc.id)
+  historyBusy.value = true
+  historyMessage.value = `正在下载 ${doc.filename}…`
   try {
-    const result = await openGeneratedDoc(props.factoryId, doc.id)
-    emit('notify', result.opened ? `已在 WPS 打开 ${doc.filename}` : `已保存 ${result.path}`)
+    const { blob, filename } = await downloadGeneratedDocAttachment(factoryId, doc.id)
+    if (!isCurrent()) return
+    historyMessage.value = await downloadBlob(blob, filename || doc.filename, 'supplement', isCurrent)
+    if (isCurrent()) emit('notify', historyMessage.value)
   } catch (error) {
-    message.value = `打开失败：${getApiErrorMessage(error)}`
+    historyMessage.value = `下载失败：${await getApiErrorMessageAsync(error)}`
+  } finally {
+    if (!isCurrent()) historyMessage.value = ''
+    historyBusy.value = false
   }
+}
+
+function openGenerated(doc: GeneratedDoc) {
+  if (historyBusy.value) return
+  historyMessage.value = ''
+  downloadHref.value = ''
+  return showPreview(doc, doc.filename, () => previewGeneratedDoc(props.factoryId, doc.id), () => markGeneratedViewed(doc))
 }
 
 async function removeGenerated(doc: GeneratedDoc) {
@@ -225,9 +399,13 @@ async function loadSheet(key: string) {
       ? await importCabinet(await getLoadingSheet(props.factoryId, id))
       : await importSupplementTruckSource(props.factoryId, id)
     if (version !== importVersion) return
+    const poWarning = await fillMissingPurchaseOrders(next)
+    if (version !== importVersion) return
     draft.value = next
+    message.value = poWarning
     importedSource = key
-    window.localStorage.setItem(LAST_SOURCE_KEY, key)
+    try { window.localStorage.setItem(LAST_SOURCE_KEY, key) }
+    catch { /* The current form still retains the imported source. */ }
     emit('notify', `已从 ${selectedSource.value?.filename || '出货单'} 导入补料单。`)
   } catch (error) {
     if (version !== importVersion) return
@@ -236,6 +414,41 @@ async function loadSheet(key: string) {
     if (isAxiosError(error) && [404, 409].includes(error.response?.status ?? 0)) await loadSheets()
   } finally {
     if (version === importVersion) loading.value = false
+  }
+}
+
+function shipmentPair(contract: string | undefined, filingCode: string | undefined): [string, string] {
+  return [String(contract ?? '').trim().toLowerCase(), String(filingCode ?? '').trim().toLowerCase()]
+}
+
+async function fillMissingPurchaseOrders(source: SupplementDraft) {
+  const byPair = new Map<string, { pair: [string, string]; missing: SupplementLine[]; known: Set<string> }>()
+  for (const [index, line] of source.lines.entries()) {
+    const sourcePair = source.purchaseOrderPairs?.[index]
+    if (!sourcePair) continue
+    const pair = shipmentPair(...sourcePair)
+    if (!pair.every(Boolean)) continue
+    const key = JSON.stringify(pair)
+    const group = byPair.get(key) ?? { pair, missing: [], known: new Set<string>() }
+    const po = String(line.po ?? '').trim()
+    if (po) group.known.add(po)
+    else group.missing.push(line)
+    byPair.set(key, group)
+  }
+  const groups = [...byPair.values()].filter(group => group.missing.length && group.known.size <= 1)
+  if (!groups.length) return ''
+
+  try {
+    const purchaseOrders = await lookupSupplementPurchaseOrders(props.factoryId, groups.map(group => group.pair))
+    for (const [index, group] of groups.entries()) {
+      const po = purchaseOrders[index]
+      if (po && (!group.known.size || group.known.has(po))) {
+        for (const line of group.missing) line.po = po
+      }
+    }
+    return ''
+  } catch (error) {
+    return `工厂排期 PO 回填失败：${getApiErrorMessage(error)}`
   }
 }
 
@@ -251,78 +464,112 @@ async function importCabinet(detail: LoadingSheetDetail) {
   base.header.receipt = '中国'
   base.header.etd = detail.sheetDate || base.header.etd
   base.header.date = detail.sheetDate || base.header.date
+  const savedTare = shippingNumber(String(detail.header.tareWeight || '').replaceAll(',', '').replace(/\s*kgs?\.?\s*$/i, '').trim())
+  if (savedTare !== null && savedTare > 0) {
+    base.header.containerTares = { [containerKey(detail.header.containerNo)]: savedTare }
+  }
   const contracts = [...new Set([
     String(detail.header.contractNo || '').trim(),
     ...(detail.lines ?? []).map((line) => String(line.contract || '').trim()),
   ].filter(Boolean))]
   if (contracts.length) base.header.invoice = contracts.join(' / ')
-  base.lines = detail.lines.map((line) => ({
-    id: newId(),
-    blankAfter: line.blankAfter,
-    mixNo: '',
-    containerNo: detail.header.containerNo || '',
-    sealNo: detail.header.sealNo || '',
-    size: detail.header.containerType || '',
-    itemNo: line.filingCode || line.declareCode || '',
-    description: line.description || '',
-    salesConf: line.contract || '',
-    po: line.cartonMark || '',
-    ctns: line.cartons ?? null,
-    pallet: '',
-    qty: line.quantity ?? null,
-    booking: detail.header.soNo || '',
-    deliveryDate: detail.sheetDate || '',
-    cbmPerCarton: line.cbm && line.cartons ? Number(line.cbm) / Number(line.cartons) : null,
-    cbm: line.cbm ?? null,
-    gwPerCarton: line.grossWeight && line.cartons ? Number(line.grossWeight) / Number(line.cartons) : null,
-    gw: line.grossWeight ?? null,
-    pack: line.coefficient != null ? String(line.coefficient) : '',
-    tare: 0,
-    vgm: line.grossWeight ?? null,
-  }))
+  const headerPair = shipmentPair(detail.header.contractNo, detail.header.filingCode)
+  const headerPo = String(detail.header.poNo ?? '').trim() || String(detail.header.cartonMark ?? '').trim()
+  const sourcePairs = detail.lines.map(line => shipmentPair(line.contract, line.filingCode))
+  const matchesHeader = (pair: [string, string]) => headerPair.every(Boolean)
+    && headerPair[0] === pair[0] && headerPair[1] === pair[1]
+  const contradictsHeader = detail.lines.some((line, index) => {
+    const linePo = String(line.cartonMark ?? '').trim()
+    return linePo && linePo !== headerPo && matchesHeader(sourcePairs[index]!)
+  })
+  base.purchaseOrderPairs = sourcePairs
+  base.lines = detail.lines.map((line, index) => {
+    const pair = sourcePairs[index]!
+    const matchingHeaderPo = !contradictsHeader && matchesHeader(pair) ? headerPo : ''
+    return {
+      id: newId(),
+      blankAfter: line.blankAfter,
+      mixNo: '',
+      containerNo: detail.header.containerNo || '',
+      sealNo: detail.header.sealNo || '',
+      size: detail.header.containerType || '',
+      itemNo: line.filingCode || line.declareCode || '',
+      description: line.description || '',
+      salesConf: line.contract || '',
+      po: String(line.cartonMark ?? '').trim() || matchingHeaderPo,
+      ctns: line.cartons ?? null,
+      pallet: '',
+      qty: line.quantity ?? null,
+      booking: detail.header.soNo || '',
+      deliveryDate: detail.sheetDate || '',
+      cbmPerCarton: line.cbm && line.cartons ? Number(line.cbm) / Number(line.cartons) : null,
+      cbm: line.cbm ?? null,
+      gwPerCarton: line.grossWeight && line.cartons ? Number(line.grossWeight) / Number(line.cartons) : null,
+      gw: line.grossWeight ?? null,
+      pack: line.coefficient != null ? String(line.coefficient) : '',
+      tare: null,
+      vgm: null,
+    }
+  })
   return base
 }
 
 function updateCartonTotals(line: SupplementLine) {
-  if (line.cbmPerCarton != null && line.ctns != null) {
-    line.cbm = Math.round(line.ctns * line.cbmPerCarton * 1000) / 1000
+  const cartons = shippingNumber(line.ctns)
+  if (line.cbmPerCarton != null) {
+    line.cbm = cartons === null ? null : Math.round(cartons * line.cbmPerCarton * 1000) / 1000
   }
-  if (line.gwPerCarton != null && line.ctns != null) {
-    line.gw = Math.round(line.ctns * line.gwPerCarton * 1000) / 1000
+  if (line.gwPerCarton != null) {
+    line.gw = cartons === null ? null : Math.round(cartons * line.gwPerCarton * 1000) / 1000
   }
-  updateVgm(line)
 }
 
-function updateVgm(line: SupplementLine) {
-  line.vgm = (Number(line.gw) || 0) + (Number(line.tare) || 0)
+function toggleEndBlank() {
+  const lines = draft.value?.lines ?? []
+  const last = lines[lines.length - 1]
+  if (last) last.blankAfter = !last.blankAfter
 }
 
 function addLine() {
   if (!draft.value) return
+  const previous = draft.value.lines.at(-1)
   draft.value.lines.push({
-    id: newId(), mixNo: '', containerNo: '', sealNo: '', size: draft.value.lines[0]?.size ?? '',
+    id: newId(), mixNo: '', containerNo: previous?.containerNo ?? '', sealNo: previous?.sealNo ?? '', size: previous?.size ?? '',
     itemNo: '', description: '', salesConf: '', po: '', ctns: null, pallet: '', qty: null,
-    booking: '', deliveryDate: '', cbmPerCarton: null, cbm: null, gwPerCarton: null, gw: null,
+    booking: previous?.blankAfter ? '' : previous?.booking ?? '', deliveryDate: '',
+    cbmPerCarton: null, cbm: null, gwPerCarton: null, gw: null,
     pack: '', tare: null, vgm: null,
   })
 }
 
 async function download() {
-  if (!draft.value) return
+  if (!draft.value || exporting.value || historyBusy.value) return
+  const { factoryId, isCurrent } = prepareDownload()
+  const fallbackName = filingCodeFilename(draft.value.lines, '.xlsx', '补料单')
   exporting.value = true
+  message.value = ''
+  historyMessage.value = ''
+  let historyRefresh: Promise<void> | undefined
   try {
-    const blob = await exportSupplementSheet(props.factoryId, draft.value)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filingCodeFilename(draft.value.lines, '.xlsx', '补料单')
-    link.click()
-    URL.revokeObjectURL(url)
-    await loadGeneratedDocs()
-    emit('notify', '补料单已生成并下载，并按月存入 D:\\导入文件\\补料单。')
+    const containerTares = Object.fromEntries([...containerWeights.value].map(([key, weight]) => [key, weight.tare]))
+    const { blob, filename } = await exportSupplementSheet(factoryId, {
+      ...draft.value,
+      header: { ...draft.value.header, containerTares },
+    })
+    if (!isCurrent()) return
+    validateShippingDownload(blob)
+    historyRefresh = loadGeneratedDocs()
+    message.value = await downloadBlob(blob, filename || fallbackName, 'supplement', isCurrent)
+    if (isCurrent()) emit('notify', message.value)
   } catch (error) {
-    message.value = `导出失败：${getApiErrorMessage(error)}`
+    if (isCurrent()) {
+      const detail = await getApiErrorMessageAsync(error)
+      message.value = historyRefresh
+        ? `补料单已生成，本地保存失败：${detail}。可从「已生成补料单」重新下载。`
+        : `导出失败：${detail}`
+    }
   } finally {
+    await historyRefresh
     exporting.value = false
   }
 }
@@ -330,14 +577,20 @@ async function download() {
 onMounted(async () => {
   await Promise.all([loadSheets(), loadGeneratedDocs()])
   if (importVersion) return
-  const source = window.localStorage.getItem(LAST_SOURCE_KEY)
+  let source: string | null
+  let lastTask: string | null
+  try {
+    source = window.localStorage.getItem(LAST_SOURCE_KEY)
+    lastTask = window.localStorage.getItem(LAST_TASK_KEY)
+  } catch {
+    return
+  }
   if (source) {
     if (sourceGroups.value.some(group => group.options.some(sheet => sheet.key === source))) {
       await loadSheet(source)
     }
     return
   }
-  const lastTask = window.localStorage.getItem(LAST_TASK_KEY)
   if (!lastTask) return
   const version = ++importVersion
   loading.value = true
@@ -350,7 +603,10 @@ onMounted(async () => {
     if (version === importVersion) loading.value = false
   }
 })
-onBeforeUnmount(() => { importVersion++ })
+onBeforeUnmount(() => {
+  importVersion++
+  historyLoadRequest++
+})
 </script>
 
 <template>
@@ -397,13 +653,13 @@ onBeforeUnmount(() => { importVersion++ })
         </DropdownMenu>
         <div class="ml-auto flex flex-wrap items-center gap-2">
           <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800" @click="emit('back')">← 返回工厂排期</button>
-          <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="!draft || loading || exporting" @click="download">
+          <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="!draft || loading || exporting || historyBusy" @click="download">
             <Download class="size-3.5" />{{ exporting ? '生成中…' : '导出补料单' }}
           </button>
         </div>
       </div>
       <p v-if="sourceListError" class="mt-2 text-[11px] text-rose-600">{{ sourceListError }}</p>
-      <p v-if="message" class="mt-2 text-[11px] text-rose-600">{{ message }}</p>
+      <p v-if="message" role="status" class="mt-2 text-[11px]" :class="message.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ message }}</p>
       <p v-if="loading" class="mt-2 text-[11px] text-slate-500">正在生成…</p>
     </div>
 
@@ -458,19 +714,18 @@ onBeforeUnmount(() => { importVersion++ })
       <div class="overflow-x-auto rounded-xl border border-emerald-100/80 bg-white">
         <div class="flex justify-end gap-2 border-b border-emerald-100 px-3 py-2">
           <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[11px] font-semibold text-emerald-800" @click="emit('back')">← 返回工厂排期</button>
-          <button type="button" class="inline-flex h-9 items-center gap-1 rounded-lg bg-emerald-700 px-3 text-[11px] font-semibold text-white disabled:opacity-60" :disabled="!draft || loading || exporting" @click="download">
+          <button type="button" class="inline-flex h-9 items-center gap-1 rounded-lg bg-emerald-700 px-3 text-[11px] font-semibold text-white disabled:opacity-60" :disabled="!draft || loading || exporting || historyBusy" @click="download">
             <Download class="size-3.5" />{{ exporting ? '生成中…' : '导出补料单' }}
           </button>
         </div>
         <table class="w-full min-w-[1700px] text-left text-[11px]">
           <thead class="bg-emerald-50 text-emerald-900/70">
             <tr>
-              <th scope="col" class="w-[72px] px-2 py-2 text-left">分隔</th>
               <th class="px-2 py-2">No.<span class="block text-[9px] font-normal text-emerald-700/60">序号</span></th>
               <th class="px-2 py-2">Mix#<span class="block text-[9px] font-normal text-emerald-700/60">混装号</span></th>
-              <th class="px-2 py-2">Container#<span class="block text-[9px] font-normal text-emerald-700/60">柜号</span></th>
-              <th class="px-2 py-2">Seal#<span class="block text-[9px] font-normal text-emerald-700/60">封条号</span></th>
-              <th class="px-2 py-2">Size<span class="block text-[9px] font-normal text-emerald-700/60">柜型</span></th>
+              <th scope="col" class="px-2 py-2 text-center">Container#<span class="block text-[9px] font-normal text-emerald-700/60">柜号</span></th>
+              <th scope="col" class="px-2 py-2 text-center">Seal#<span class="block text-[9px] font-normal text-emerald-700/60">封条号</span></th>
+              <th scope="col" class="px-2 py-2 text-center">Size<span class="block text-[9px] font-normal text-emerald-700/60">柜型</span></th>
               <th class="px-2 py-2">Item#<span class="block text-[9px] font-normal text-emerald-700/60">货号</span></th>
               <th class="px-2 py-2">Description<span class="block text-[9px] font-normal text-emerald-700/60">品名</span></th>
               <th class="px-2 py-2">Sales Conf#<span class="block text-[9px] font-normal text-emerald-700/60">销售合同号</span></th>
@@ -478,46 +733,71 @@ onBeforeUnmount(() => { importVersion++ })
               <th class="px-2 py-2">Ctns<span class="block text-[9px] font-normal text-emerald-700/60">箱数</span></th>
               <th class="px-2 py-2">pallet<span class="block text-[9px] font-normal text-emerald-700/60">卡板数</span></th>
               <th class="px-2 py-2">Qty (Pcs)<span class="block text-[9px] font-normal text-emerald-700/60">数量</span></th>
-              <th class="px-2 py-2">Booking#<span class="block text-[9px] font-normal text-emerald-700/60">订舱号</span></th>
+              <th scope="col" class="px-2 py-2 text-center">Booking#<span class="block text-[9px] font-normal text-emerald-700/60">订舱号</span></th>
               <th class="px-2 py-2">Delivery Date<span class="block text-[9px] font-normal text-emerald-700/60">交货日期</span></th>
               <th class="px-2 py-2">cbm<span class="block text-[9px] font-normal text-emerald-700/60">体积</span></th>
               <th class="px-2 py-2">G.W (kgs)<span class="block text-[9px] font-normal text-emerald-700/60">毛重</span></th>
               <th class="px-2 py-2">pack (pcs)<span class="block text-[9px] font-normal text-emerald-700/60">每箱数量</span></th>
-              <th class="px-2 py-2">Tare (kgs)<span class="block text-[9px] font-normal text-emerald-700/60">柜重</span></th>
-              <th class="px-2 py-2">VGM (kgs)<span class="block text-[9px] font-normal text-emerald-700/60">总重</span></th>
+              <th scope="col" class="min-w-[112px] border-x border-yellow-300 bg-yellow-200 px-2 py-2 text-center text-slate-900">Container Tare Weight (kgs)<span class="block text-[9px] font-normal">运输公司提供</span></th>
+              <th scope="col" class="min-w-[132px] border-r border-yellow-300 bg-yellow-200 px-2 py-2 text-center text-slate-900">
+                核实总重 VGM (kgs)
+                <span class="block text-[9px] font-normal">货物总毛重＋空柜重量</span>
+              </th>
+              <th scope="col" aria-label="操作"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
             <template v-for="(line, index) in draft.lines" :key="line.id">
               <tr data-shipping-detail>
-                <td class="px-1 py-1 text-center"><ShippingSpacerButton :row-number="index + 1" :active="line.blankAfter" @toggle="line.blankAfter = !line.blankAfter" /></td>
                 <td class="px-1 py-1 text-center">{{ index + 1 }}</td>
                 <td class="px-1 py-1"><input v-model="line.mixNo" class="h-7 w-12 rounded border border-emerald-100 px-1"></td>
-                <td class="px-1 py-1"><input v-model="line.containerNo" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
-                <td class="px-1 py-1"><input v-model="line.sealNo" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
-                <td class="px-1 py-1"><input v-model="line.size" class="h-7 w-14 rounded border border-emerald-100 px-1"></td>
+                <template v-for="field in containerFields" :key="field.key">
+                  <td v-if="detailSpans[field.key][index]" :rowspan="detailSpans[field.key][index]" :class="shipmentCell" class="px-1 py-1">
+                    <input :value="line[field.key]" :aria-label="`第${index + 1}行${field.label}`" :class="[shipmentInput, field.width]"
+                      @change="updateDetailField(field.key, index, $event)">
+                  </td>
+                </template>
                 <td class="px-1 py-1"><input v-model="line.itemNo" class="h-7 w-20 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model="line.description" class="h-7 w-52 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model="line.salesConf" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
-                <td class="px-1 py-1"><input v-model="line.po" class="h-7 w-20 rounded border border-emerald-100 px-1"></td>
-                <td class="px-1 py-1"><input v-model.number="line.ctns" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="updateCartonTotals(line)"></td>
+                <td class="px-1 py-1"><input v-model="line.po" :aria-label="`第${index + 1}行 PO（箱唛）`" class="h-7 w-20 rounded border border-emerald-100 px-1"></td>
+                <td class="px-1 py-1"><input v-model.number="line.ctns" :aria-label="`第${index + 1}行箱数`" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="updateCartonTotals(line)"></td>
                 <td class="px-1 py-1"><input v-model="line.pallet" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model.number="line.qty" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right"></td>
-                <td class="px-1 py-1"><input v-model="line.booking" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
+                <td v-if="detailSpans.booking[index]" :rowspan="detailSpans.booking[index]" :class="shipmentCell" class="px-1 py-1">
+                  <input :value="line.booking" :aria-label="`第${index + 1}行订舱号`" :class="shipmentInput" class="w-24" @change="updateDetailField('booking', index, $event)">
+                </td>
                 <td class="px-1 py-1"><input v-model="line.deliveryDate" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model.number="line.cbm" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right"></td>
-                <td class="px-1 py-1"><input v-model.number="line.gw" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="updateVgm(line)"></td>
+                <td class="px-1 py-1"><input v-model.number="line.gw" :aria-label="`第${index + 1}行毛重`" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right"></td>
                 <td class="px-1 py-1"><input v-model="line.pack" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
-                <td class="px-1 py-1"><input v-model.number="line.tare" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="updateVgm(line)"></td>
-                <td class="px-1 py-1"><input v-model.number="line.vgm" type="number" class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly></td>
+                <template v-if="weightCells[index]">
+                  <td :rowspan="weightCells[index].span" class="border border-lime-500 px-2 text-center align-middle" :class="{ 'bg-[#92D050]': weightCells[index].showValues && containerWeights.get(weightCells[index].key)?.assignable }">
+                    <template v-if="weightCells[index].showValues">
+                      <input
+                        v-if="containerWeights.get(weightCells[index].key)?.assignable"
+                        :value="containerWeights.get(weightCells[index].key)?.tare ?? ''"
+                        :aria-label="weightCells[index].key ? `柜重 ${weightCells[index].key}` : '柜重'"
+                        type="number" min="0.01" step="any" inputmode="decimal"
+                        class="w-full min-w-20 rounded border border-transparent bg-transparent px-1 py-1 text-center font-semibold text-red-800 tabular-nums focus-visible:outline-2 focus-visible:outline-emerald-900"
+                        @input="setTare(weightCells[index].key, $event)"
+                      >
+                      <span v-else class="text-[10px] text-slate-600">请先填写柜号</span>
+                      <span v-if="containerWeights.get(weightCells[index].key)?.assignable && containerWeights.get(weightCells[index].key)?.conflicting" class="block pb-1 text-[10px] text-slate-900">请核对原柜重</span>
+                    </template>
+                  </td>
+                  <td :rowspan="weightCells[index].span" class="border border-emerald-400 bg-white px-2 text-center align-middle text-emerald-950">
+                    <output v-if="weightCells[index].showValues" :aria-label="weightCells[index].key ? `VGM ${weightCells[index].key}` : 'VGM'" class="font-semibold tabular-nums">{{ formatWeight(containerWeights.get(weightCells[index].key)?.vgm) }}</output>
+                  </td>
+                </template>
                 <td class="px-1 py-1 text-center">
                   <button type="button" class="text-rose-500" aria-label="删除明细" @click="draft.lines.splice(index, 1)"><Trash2 class="size-3.5" /></button>
                 </td>
               </tr>
-              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td colspan="21" class="h-6 bg-white"></td></tr>
+              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td colspan="20" class="h-6 bg-white"></td></tr>
             </template>
             <tr class="bg-emerald-50/60 font-semibold text-emerald-950">
-              <td class="px-2 py-2" colspan="10">合计</td>
+              <td class="px-2 py-2" colspan="9">合计</td>
               <td class="px-2 py-2 text-right">{{ totals.ctns }}</td>
               <td class="px-2 py-2 text-right">{{ totals.pallet }}</td>
               <td class="px-2 py-2 text-right">{{ totals.qty }}</td>
@@ -525,8 +805,8 @@ onBeforeUnmount(() => { importVersion++ })
               <td class="px-2 py-2 text-right">{{ totals.cbm.toFixed(2) }}</td>
               <td class="px-2 py-2 text-right">{{ totals.gw.toFixed(2) }}</td>
               <td></td>
-              <td class="px-2 py-2 text-right">{{ totals.tare.toFixed(2) }}</td>
-              <td class="px-2 py-2 text-right">{{ totals.vgm.toFixed(2) }}</td>
+              <td class="px-2 py-2 text-center tabular-nums">{{ formatWeight(totals.tare) }}</td>
+              <td></td>
               <td></td>
             </tr>
           </tbody>
@@ -535,6 +815,7 @@ onBeforeUnmount(() => { importVersion++ })
           <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="addLine">
             <Plus class="size-3.5" />添加明细
           </button>
+          <ShippingSpacerButton :row-number="draft.lines.length" :active="!!draft.lines[draft.lines.length - 1]?.blankAfter" @toggle="toggleEndBlank" />
         </div>
       </div>
 
@@ -563,7 +844,7 @@ onBeforeUnmount(() => { importVersion++ })
       </div>
 
     </template>
-      <div v-if="generatedDocs.length" class="rounded-xl border border-emerald-100/80 bg-white p-4">
+      <div v-if="generatedDocs.length || historyLoadError" class="rounded-xl border border-emerald-100/80 bg-white p-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-[13px] font-bold text-slate-800">已生成补料单</h3>
           <div class="flex flex-wrap items-center gap-2">
@@ -573,17 +854,23 @@ onBeforeUnmount(() => { importVersion++ })
             <button type="button" class="text-[11px] text-emerald-700" @click="loadGeneratedDocs">刷新</button>
           </div>
         </div>
+        <p v-if="historyLoadError" role="alert" class="mt-2 text-[11px] text-rose-600">{{ historyLoadError }}</p>
+        <div v-if="historyMessage || downloadHref" class="mt-2 flex flex-wrap items-center gap-x-2 text-[11px]">
+          <p v-if="historyMessage" role="status" :class="historyBusy ? 'text-slate-600' : historyMessage.startsWith('下载失败') ? 'text-rose-600' : 'text-emerald-700'">{{ historyMessage }}</p>
+          <a v-if="downloadHref" :href="downloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
+        </div>
         <div class="mt-2 divide-y divide-slate-100">
           <div v-for="doc in filteredGenerated" :key="doc.id" class="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[11px]">
             <span class="flex min-w-0 flex-1 items-center gap-1.5">
               <input type="checkbox" :aria-label="`选择 ${doc.filename}`" :checked="selectedGenerated.includes(doc.id)" @change="toggleGenerated(doc)">
-              <span v-if="isGeneratedUnread(doc)" class="size-1.5 shrink-0 rounded-full bg-rose-500"></span>
+              <span v-if="isGeneratedUnread(doc)" role="img" aria-label="新文件" class="size-1.5 shrink-0 rounded-full bg-rose-500"></span>
               <span class="truncate font-semibold text-emerald-700">{{ doc.filename }}</span>
             </span>
             <span class="tabular-nums text-slate-400">{{ String(doc.created_at || '').replace('T', ' ').slice(0, 16) }}</span>
             <span class="flex gap-3">
-              <button type="button" class="text-emerald-700 hover:underline" @click="downloadGenerated(doc)">下载</button>
-              <button type="button" class="text-emerald-700 hover:underline" @click="openGenerated(doc)">打开</button>
+              <button type="button" class="text-teal-700 hover:underline" @click="importGenerated(doc)">导入</button>
+              <button type="button" :disabled="historyBusy || exporting" class="text-emerald-700 hover:underline disabled:opacity-40" @click="downloadGenerated(doc)">下载</button>
+              <button type="button" :disabled="historyBusy" class="text-emerald-700 hover:underline disabled:opacity-40" @click="openGenerated(doc)">打开</button>
               <button type="button" class="text-rose-600 hover:underline" @click="removeGenerated(doc)">删除</button>
             </span>
           </div>
@@ -591,13 +878,17 @@ onBeforeUnmount(() => { importVersion++ })
       </div>
 
     <ShippingWorkbookPreviewModal
-      v-if="previewState"
-      :filename="previewState.filename"
-      :path="previewState.path"
-      :sheets="previewState.sheets"
+      v-if="preview"
+      :filename="preview.filename"
+      :sheets="preview.sheets"
+      :loading="preview.loading"
+      :preview-error="preview.error"
       can-download
-      @close="previewState = null"
-      @download="downloadGenerated(previewState.doc)"
+      :download-busy="historyBusy || exporting"
+      :status-message="historyMessage"
+      :browser-download-href="shippingHistoryDownloadUrl('generated', factoryId, preview.record.id)"
+      @close="closePreview"
+      @download="downloadGenerated(preview.record)"
     />
   </section>
 </template>
