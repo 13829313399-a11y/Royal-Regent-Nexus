@@ -212,6 +212,10 @@ def login_as(client, username: str):
 
 
 TEST_USER_SPECS = {
+    "warehouse_schedule_supervisor": ("user-warehouse-schedule-supervisor", "华兴仓库主管",
+                                      "position_warehouse_supervisor", "huaxing", "pmc-warehouse"),
+    "warehouse_schedule_manager": ("user-warehouse-schedule-manager", "仓库经理",
+                                   "position_warehouse_manager", "huaxing", "pmc-warehouse"),
     "qc_inspector": (
         "user-qc-inspector",
         "华兴QC检验员",

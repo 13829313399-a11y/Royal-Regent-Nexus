@@ -93,10 +93,10 @@ def review(client, case, decision, *, expected=200):
 
 
 def undo(client, batch):
-    response = client.post(BASE + f"/imports/{batch['id']}/undo", json=dict(
-        factory_id='huaxing', reason='本次排期文件有误，整批撤销核实'))
-    assert response.status_code == 200, response.text
-    return response.json()
+    from test_carton_schedule_final_closure import seed_legacy_rejection
+
+    seed_legacy_rejection(batch)
+    return dict(batch, status="REJECTED")
 
 
 def source(batch, contract):
@@ -243,6 +243,11 @@ def test_withdrawing_referenced_demand_cannot_release_a_still_effective_full_abs
         frozen_rows = case['source_rows']
         stale_decision = review_body(case, 'KEEP_REQUIRED')
         before = business_snapshot()
+        from test_carton_schedule_final_closure import preview_request
+        login_as(client, "warehouse_schedule_supervisor")
+        preview, _ = preview_request(client, revised)
+        assert "被范围缺行证据引用" in preview["blockers"]
+        login_as(client, "admin")
         undo(client, revised)
         assert detail(client, case['id'])['source_rows'] == frozen_rows
         attempted = client.post(COVERAGE + f"/missing/{case['id']}/review", json=stale_decision)

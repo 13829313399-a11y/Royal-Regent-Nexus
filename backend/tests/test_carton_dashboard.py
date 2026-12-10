@@ -104,7 +104,11 @@ def test_deadline_zero_override_incomplete_date_and_business_midnight():
 
 
 def test_split_target_stops_timing_and_does_not_cross_customer_or_factory():
-    r = row(); parent = order(r, contract_no="PARENT", status="PENDING_SUPPLIER", split_records=[dict(status="ACTIVE", item_no=r["item_no"], targets=[dict(contract_no=r["contract_no"], customer_po=r["source_reference"])])])
+    r = row(carton_rule="10")
+    target = dict(contract_no=r["contract_no"], customer_po=r["source_reference"], product_quantity=100,
+                  lines=[dict(packaging_type="外箱", unit="箱", pending_quantity=10)])
+    parent = order(r, contract_no="PARENT", status="PENDING_SUPPLIER",
+                   split_records=[dict(status="ACTIVE", item_no=r["item_no"], targets=[target])])
     assert context([parent]).matching(r) == [parent]
     assert not build_alerts(context([parent]), [batch([r])], [])
     assert not context([{**parent, "factory_id": "huaxing"}]).matching(r)
@@ -386,3 +390,16 @@ def test_workspace_inventory_keeps_units_precision_and_filters(db, monkeypatch, 
     assert {i["unit"]: i["quantity"] for i in result["inventory_by_unit"]} == {"个": "100.0001", "张": "90"}
     assert workspace(db, "huakang-b", reader, search="not present")["inventory_by_unit"] == []
     assert seen == ["huakang-b"] * 3
+
+
+
+def test_template_samples_are_not_actionable_alerts_and_keep_the_exception_read_only():
+    example = {**row(), "template": "unified-item", "order_type": "正单",
+               "contract_no": "CTR-2608-001", "note": "模拟数据：首单"}
+    real = {**row(1), "template": "unified-item", "order_type": "正单", "note": "模拟数据：首单"}
+    persisted = exception(example, "EXAMPLE")
+    ctx = context()
+    alerts = build_alerts(ctx, [batch([example, real])], [persisted])
+    assert [alert["contractNo"] for alert in alerts] == [real["contract_no"]]
+    assert ctx.quiet_exceptions == {"EXAMPLE"}
+    assert persisted["status"] == "OPEN"

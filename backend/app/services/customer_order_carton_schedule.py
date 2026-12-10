@@ -116,20 +116,31 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
         # Choose the warehouse master again under the factory lock, after CPU work.
         profile.update(customer_code=customer.customer_code, source_system="CUSTOMER_ORDER_CENTER",
             business_customer_code=customer_code)
-        active = [entry for entry in coverage.batches(db, locked_factory)
-            if entry["batch"].status != "REJECTED" and coverage.customer_of(entry["summary"]) == customer.customer_code]
-        accepted_times = [entry["summary"].get("business_source", {}).get("received_at", "") for entry in active]
-        active_ids = [entry["batch"].id for entry in active]
-        if active_ids:
+        history = [entry for entry in coverage.batches(db, locked_factory)
+                   if coverage.customer_of(entry["summary"]) == customer.customer_code]
+        active = [entry for entry in history if entry["batch"].status != "REJECTED"]
+
+        def source(entry):
+            value = entry["summary"].get("business_source")
+            return value if isinstance(value, dict) else {}
+
+        accepted_times = [stamp for entry in history if isinstance(stamp := source(entry).get("received_at"), str) and stamp]
+        historical_ids = [entry["batch"].id for entry in history]
+        if historical_ids:
             for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == locked_factory,
                 CartonAuditEvent.event_type == "BUSINESS_SCHEDULE_SYNCED",
-                CartonAuditEvent.entity_type == "carton_import_batch", CartonAuditEvent.entity_id.in_(active_ids))):
-                detail = json.loads(event.detail_json)
-                if detail.get("customer_code") == customer.customer_code:
-                    accepted_times.append(detail.get("received_at", ""))
+                CartonAuditEvent.entity_type == "carton_import_batch", CartonAuditEvent.entity_id.in_(historical_ids))):
+                try:
+                    detail = json.loads(event.detail_json)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(detail, dict) and detail.get("customer_code") == customer.customer_code:
+                    stamp = detail.get("received_at")
+                    if isinstance(stamp, str) and stamp:
+                        accepted_times.append(stamp)
         if any(stamp > received_at for stamp in accepted_times):
             raise StaleSchedule("已有更新的业务排期同步完成，本次旧请求未覆盖仓库排期")
-        same = [entry for entry in active if entry["summary"].get("business_source", {}).get("semantic_sha256") == semantic_sha256]
+        same = [entry for entry in active if source(entry).get("semantic_sha256") == semantic_sha256]
         if same:
             if same[0]["batch"].id != active[0]["batch"].id:
                 raise StaleSchedule("这份排期之后已有更新版本，已保留仓库当前排期；请核对最新排期")
@@ -137,9 +148,14 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
             # source intent. Retain an append-only watermark so an older slow
             # request cannot overwrite it after its duplicate response succeeds.
             if not retry or received_at > max(accepted_times, default=""):
+                from app.services.carton_schedule_original import archive
+                digest = sha256(content).hexdigest()
+                name = filename.replace("\\", "/").split("/")[-1][:255]
+                archive(db, locked_factory, customer.customer_code, name, digest, content)
                 carton._audit(db, actor, locked_factory, "BUSINESS_SCHEDULE_SYNCED", "carton_import_batch",
                     same[0]["batch"].id, dict(customer_code=customer.customer_code, received_at=received_at,
-                        semantic_sha256=semantic_sha256, source_kind=source_kind, output_sha256=sha256(content).hexdigest()))
+                        semantic_sha256=semantic_sha256, source_kind=source_kind, output_sha256=digest,
+                        original_filename=name))
             raise AlreadySynchronized(same[0]["batch"].id)
         # No full-scope claim is made by a normal business upload. Existing full
         # declarations remain authoritative; absence never cancels purchases.

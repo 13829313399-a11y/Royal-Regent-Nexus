@@ -1,4 +1,5 @@
 """Independent expected physical sources for the effective weekly schedule."""
+from decimal import Decimal
 from datetime import date
 from io import BytesIO
 from urllib.parse import unquote
@@ -26,7 +27,7 @@ def row(index, customer="C1", *, physical=None, **fields):
 
 def batch(name, rows, *, factory=FACTORY, rejected=False, day=None, timestamp=None, fingerprint=None, owner="C1"):
     return SimpleNamespace(id=name, status="REJECTED" if rejected else "CONFIRMED",
-                           original_filename=name + ".xlsx", factory_id=factory,
+                           original_filename=name + ".xlsx", factory_id=factory, created_at="2026-12-07T08:00:00",
                            data=dict(rows=rows, schedule_customer={"customer_code": owner},
                                      schedule_coverage={"as_of_date": day},
                                      business_source={"received_at": timestamp, "semantic_sha256": fingerprint}))
@@ -66,8 +67,8 @@ def test_large_snapshot_survives_dirty_four_row_update_with_seven_customers():
     expected |= {(f"customer-{i}", "ITEM", 4) for i in range(2, 8)}
     expected |= {("four", "ITEM", i) for i in range(5, 9)}
     assert coords([item.response() for item in current]) == expected
-    assert coords(page(result, context(), queue="ATTENTION")["items"]) == {("four", "ITEM", i) for i in range(5, 9)}
-    assert page(result, context(), customer_code="missing")["counts"] == {"ALL": 0, "ATTENTION": 0, "FUTURE": 0, "ORDERED": 0}
+    assert coords(page(result, context(), queue="DATA_ISSUE")["items"]) == {("four", "ITEM", i) for i in range(5, 9)}
+    assert page(result, context(), customer_code="missing")["counts"] == {"ALL": 0, "ATTENTION": 0, "DATA_ISSUE": 0, "FUTURE": 0, "ORDERED": 0}
     for index in (1, 3):
         with pytest.raises(HTTPException, match="冲突"):
             result.guard(row(index), "large")
@@ -173,14 +174,11 @@ def test_api_refuses_dirty_source_then_restores_and_cites_withdrawn_order_origin
             assert result.status_code == 200, result.text
             return result.json()
 
-        def withdraw(batch):
-            result = client.post(base + f"/imports/{batch['id']}/undo",
-                                 json=params | {"reason": "测试撤销错误文件"})
-            assert result.status_code == 200, result.text
+        from test_carton_schedule_final_closure import seed_legacy_rejection
 
         result = api_page()
         assert coords(result["items"]) == {(good["id"], "子弹枪ITEM表", 4), (bad["id"], "子弹枪ITEM表", 4)}
-        assert result["counts"] == {"ALL": 2, "ATTENTION": 1, "FUTURE": 0, "ORDERED": 1}
+        assert result["counts"] == {"ALL": 2, "ATTENTION": 0, "DATA_ISSUE": 1, "FUTURE": 0, "ORDERED": 1}
         dashboard = client.get(base + "/dashboard/workspace", params=params)
         assert dashboard.status_code == 200, dashboard.text
         assert dashboard.json()["weekly_attention_count"] == result["counts"]["ATTENTION"]
@@ -190,7 +188,7 @@ def test_api_refuses_dirty_source_then_restores_and_cites_withdrawn_order_origin
         assert client.post(base + "/orders", json=body).status_code == 409
         result = client.post(base + "/schedule-order-marks", json=params | source(good) | {"marked": True})
         assert result.status_code == 409
-        withdraw(bad)
+        seed_legacy_rejection(bad)
         assert coords(api_page()["items"]) == {(good["id"], "子弹枪ITEM表", 4)}
         created = client.post(base + "/orders", json=body)
         assert created.status_code == 201, created.text
@@ -203,7 +201,7 @@ def test_api_refuses_dirty_source_then_restores_and_cites_withdrawn_order_origin
             return result.json()["items"]
 
         assert coords(history()) == {(good["id"], "子弹枪ITEM表", 4)}
-        withdraw(good)
+        seed_legacy_rejection(good)
         assert api_page()["items"] == []
         assert coords(history()) == {(good["id"], "子弹枪ITEM表", 4)}
         origin = client.get(base + f"/imports/{good['id']}", params=params)
@@ -241,7 +239,7 @@ def test_date_ranges_match_any_valid_token_and_sort_by_first_matching_token():
     first = page(schedule, context(), filters=ascend, limit=2)
     second = page(schedule, context(), filters=ascend, offset=2, limit=2, expected_version=first["version"])
     assert [item["contract_no"] for item in first["items"] + second["items"]] == ["CT-2", "CT-3", "CT-1"]
-    assert sum(first["counts"][key] for key in ("ATTENTION", "FUTURE", "ORDERED")) == first["counts"]["ALL"] == 3
+    assert sum(first["counts"][key] for key in ("ATTENTION", "DATA_ISSUE", "FUTURE", "ORDERED")) == first["counts"]["ALL"] == 3
     assert [item["contract_no"] for item in page(schedule, context(), filters=descend)["items"]] == ["CT-1", "CT-3", "CT-2"]
     for sort, expected in (("DUE_ASC", ["CT-1", "CT-3", "CT-2", "CT-4"]),
                            ("DUE_DESC", ["CT-2", "CT-3", "CT-1", "CT-4"])):
@@ -265,7 +263,7 @@ def test_summary_filters_and_group_counts_are_global_before_pagination():
     ):
         result = page(schedule, ctx, filters=ScheduleSummaryFilters(**criteria))
         assert {int(item["contract_no"].split("-")[-1]) for item in result["items"]} == expected
-        assert sum(result["counts"][kind] for kind in ("ATTENTION", "FUTURE", "ORDERED")) == result["counts"]["ALL"] == len(expected)
+        assert sum(result["counts"][kind] for kind in ("ATTENTION", "DATA_ISSUE", "FUTURE", "ORDERED")) == result["counts"]["ALL"] == len(expected)
     setup = dict(customer_code="C1", item_no="i-1", has_inner_box=False)
     first = page(schedule, ctx, search="CT-1", limit=1)
     assert first["items"][0]["same_item_batch_count"] == 2
@@ -313,7 +311,7 @@ def test_change_and_order_filters_follow_live_marks_and_cancellation():
     ):
         counts = page(schedule, ctx, filters=ScheduleSummaryFilters(**criteria))
         assert {item["contract_no"] for item in counts["items"]} == expected
-        assert sum(counts["counts"][kind] for kind in ("ATTENTION", "FUTURE", "ORDERED")) == counts["counts"]["ALL"]
+        assert sum(counts["counts"][kind] for kind in ("ATTENTION", "DATA_ISSUE", "FUTURE", "ORDERED")) == counts["counts"]["ALL"]
 
 
 def test_version_changes_when_a_shipped_mark_changes_without_changing_its_queue():
@@ -325,7 +323,12 @@ def test_version_changes_when_a_shipped_mark_changes_without_changing_its_queue(
     marked_ctx.marks[key] = {"marked": True}
     before = page(shipped, marked_ctx)
     after = page(shipped, ctx)
-    assert before["items"] == after["items"]
+    marked_row, = before["items"]
+    unmarked_row, = after["items"]
+    assert marked_row["queue"] == unmarked_row["queue"] == "ORDERED"
+    assert marked_row["manual_ordered"] is True
+    assert unmarked_row["manual_ordered"] is False
+    assert {**marked_row, "manual_ordered": False} == unmarked_row
     assert before["version"] != after["version"]
     with pytest.raises(HTTPException) as outdated:
         page(shipped, ctx, expected_version=before["version"], offset=1,
@@ -413,12 +416,13 @@ def test_workbook_retains_safe_text_and_separates_customer_codes():
                for title in book.sheetnames)
     assert any(title.endswith("(2)") and title.startswith("客户超长名称") for title in book.sheetnames)
     total = book.worksheets[0]
-    assert total.freeze_panes == "A2" and total.auto_filter.ref == "A1:S5"
+    assert total.freeze_panes == "A2" and total.auto_filter.ref == "A1:V5"
     formula_row = next(cells for cells in total.iter_rows(min_row=2) if cells[4].value == "=1+1")
     for column, value in ((4, "=1+1"), (5, "+123"), (7, "-045"), (6, "@item")):
         assert formula_row[column].value == value and formula_row[column].data_type == "s"
     assert any(values[7] == "000123" and values[9] == 88 for values in total.values)
-    assert {values[-1] for values in list(total.values)[1:]} == {"valid"}
+    header, *records = list(total.values)
+    assert {values[header.index("来源批次 ID")] for values in records} == {"valid"}
 
 
 def test_schedule_summary_export_matches_all_pages_and_checks_factory_permissions(monkeypatch, tmp_path):
@@ -439,10 +443,8 @@ def test_schedule_summary_export_matches_all_pages_and_checks_factory_permission
         second = upload(client, "second.xlsx", [latest])
         withdrawn = upload(client, "undone.xlsx", [rejected])
         base = "/api/carton-procurement"
-        undo = client.post(f"{base}/imports/{withdrawn['id']}/undo", json={
-            "factory_id": FACTORY, "reason": "模拟撤销",
-        })
-        assert undo.status_code == 200, undo.text
+        from test_carton_schedule_final_closure import seed_legacy_rejection
+        seed_legacy_rejection(withdrawn)
 
         grant_permission_override("carton_warehouse", "carton_procurement:read",
                                   factory_id=FACTORY, department="pmc-warehouse")
@@ -462,9 +464,10 @@ def test_schedule_summary_export_matches_all_pages_and_checks_factory_permission
         assert result.headers["cache-control"] == "private, no-store"
         assert "华兴_全厂最新有效排期_" in unquote(result.headers["content-disposition"])
         book = load_workbook(BytesIO(result.content))
-        assert book.sheetnames == ["全厂总表", first_page["items"][0]["customer_name"]]
+        assert book.sheetnames == ["全厂总表", "折叠成员证据", first_page["items"][0]["customer_name"]]
         whole = list(book.worksheets[0].values)[1:]
-        assert list(book.worksheets[1].values)[1:] == whole
+        assert list(book["折叠成员证据"].values)[1:] == []
+        assert list(book[first_page["items"][0]["customer_name"]].values)[1:] == whole
         assert len(whole) == first_page["counts"]["ALL"] == 2
         assert [(r[18], r[16], r[17]) for r in whole] == [
             (r["batch_id"], r["source_sheet"], r["source_row"]) for r in summary_rows
@@ -472,3 +475,110 @@ def test_schedule_summary_export_matches_all_pages_and_checks_factory_permission
         assert {r[18] for r in whole} == {first["id"], second["id"]}
         forbidden = client.get(base + "/schedule-summary/export", params={"factory_id": "huakang-a"})
         assert forbidden.status_code == 403, forbidden.text
+
+def test_cancelled_preparation_retires_only_its_prior_conflict_and_keeps_other_conflicts():
+    old = batch("old", [row(1), row(1, physical=7), row(2), row(2, physical=8)])
+    new = batch("new", [row(1, order_type="备料单", schedule_section="CANCELLED", quantity=0),
+                        row(3, order_type="取消单", schedule_section="CANCELLED", quantity=20)])
+    result = page(effective(old, new), context())
+    assert result["counts"] == {"ATTENTION": 0, "DATA_ISSUE": 3, "FUTURE": 0, "ORDERED": 1, "ALL": 4}
+    assert {r["label"] for r in result["items"] if r["batch_id"] == "new"} == {"退单历史", "取消数量待核"}
+
+
+def test_examples_leave_live_counts_and_unidentified_shipped_rows_keep_source():
+    sample = row(1, contract_no="CTR-2608-001", item_no="", note="模拟数据：首单", physical=4)
+    old = batch("old", [sample], factory="huakang-a")
+    current = batch("current", [row(1, contract_no="CTR-2608-003", note="模拟数据：正单", physical=4),
+                                row(2, contract_no="", schedule_section="SHIPPED", schedule_customer_name="Green Toys"),
+                                row(3, contract_no="", note="客户要求核对模拟数据")], factory="huakang-a")
+    schedule = effective(old, current, factory="huakang-a")
+    result = page(schedule, context())
+    assert result["counts"] == {"ATTENTION": 0, "DATA_ISSUE": 1, "FUTURE": 0, "ORDERED": 1, "ALL": 2}
+    assert all(not entry["contract_no"].startswith("CTR-2608-") for entry in result["items"] if entry["contract_no"])
+    assert len(old.data["rows"]) == 1 and len(current.data["rows"]) == 3
+    assert next(r for r in result["items"] if r["queue"] == "ORDERED")["source_row"] == 6
+
+
+
+def test_only_sufficient_confirmed_split_suppresses_child_reorder():
+    order = complete(1)
+    target = {"contract_no": "CT-2", "customer_po": "SO-2", "product_quantity": 80,
+              "lines": [{"packaging_type": "普通箱", "unit": "个", "pending_quantity": "8", "stock": []}]}
+    plan = {"item_no": "I-1", "status": "ACTIVE", "targets": [target]}
+    order["split_records"] = [plan]
+    schedule = effective(batch("older", [row(2, quantity=70)]), batch("children", [
+        row(2, quantity=80, customer_due_date="2026-12-10"),
+        row(3, quantity=80, customer_due_date="2026-12-10", note="CT-1拆单"),
+        row(2, physical=22, source_reference="SO-NEW", customer_po="", quantity=80, customer_due_date="2026-12-10"),
+    ]))
+    def projected():
+        return {entry["source_reference"]: entry for entry in page(schedule, context(order))["items"]}
+    assert projected()["SO-2"]["label"] == "母单已覆盖，无需再下"
+    assert not projected()["SO-2"]["can_order"]
+    assert projected()["SO-3"]["can_order"]
+    assert projected()["SO-NEW"]["can_order"]
+    target["product_quantity"] = 79
+    assert projected()["SO-2"]["queue"] == "ATTENTION"
+    target["product_quantity"] = 80
+    target["lines"][0]["pending_quantity"] = "7"
+    assert projected()["SO-2"]["queue"] == "ATTENTION"
+    target["lines"][0]["pending_quantity"] = "8"
+    plan["status"] = "PENDING_WAREHOUSE"
+    target["product_quantity"] = 80
+    assert projected()["SO-2"]["queue"] == "ATTENTION"
+
+
+def test_split_note_is_a_hint_and_raw_note_is_visible_without_locking():
+    order = complete(1) | {"contract_no": "RL-100-1", "product_order_quantity": Decimal("7000")}
+    schedule = effective(batch("earlier", [
+        row(2, contract_no="RL-100-2", note="RL-100-1拆单"),
+    ]), batch("current", [
+        row(2, contract_no="RL-100-2", note="拆单，客通知暂停", customer_due_date="2026-12-10"),
+        row(3, contract_no="RL-100-3", note="RL-100-2拆单", customer_due_date="2026-12-10"),
+    ]))
+    items = {entry["contract_no"]: entry for entry in page(schedule, context(order))["items"]}
+    for entry in items.values():
+        assert entry["mother_hint"]["contract_no"] == "RL-100-1"
+        assert entry["mother_hint"]["product_order_quantity"] == "7000"
+        assert entry["queue"] == "ATTENTION"
+        assert entry["can_order"]
+    assert items["RL-100-2"]["note"] == "拆单，客通知暂停"
+    assert items["RL-100-2"]["paused"]
+
+
+
+def test_original_archive_is_exact_scoped_and_never_falls_back_to_a_previous_batch():
+    from hashlib import sha256
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.models.carton_procurement import CartonAuditEvent
+    from app.models.customer_order_ledger import OrderLedgerSource
+    from app.services.carton_schedule_original import archive, latest_original
+
+    content = b"PK exact original with all tabs"
+    digest = sha256(content).hexdigest()
+    missing = batch("latest-no-bytes", [row(1)])
+    missing.source_sha256 = "0" * 64
+    saved = batch("archived", [row(1)])
+    saved.source_sha256 = digest
+    other_customer = batch("other-customer", [row(1, "C2")], owner="C2")
+    other_customer.source_sha256 = digest
+    read = SimpleNamespace(factory=FACTORY, ordered_entries=[(other_customer, 3), (missing, 2), (saved, 1)],
+                           coverage_summary=lambda batch: batch.data)
+    engine = create_engine("sqlite://")
+    OrderLedgerSource.__table__.create(engine)
+    CartonAuditEvent.__table__.create(engine)
+    with Session(engine) as db:
+        read.db = db
+        archive(db, FACTORY, "C1", saved.original_filename, digest, content)
+        db.flush()
+        with pytest.raises(HTTPException, match="原件未留存"):
+            latest_original(read, "C1")
+        missing.status = "REJECTED"
+        with pytest.raises(HTTPException, match="原件未留存"):
+            latest_original(read, "C2")
+        assert latest_original(read, "C1") == (saved.original_filename, content)
+        db.query(OrderLedgerSource).one().content = b"different bytes"
+        db.flush()
+        with pytest.raises(HTTPException, match="原件未留存"):
+            latest_original(read, "C1")

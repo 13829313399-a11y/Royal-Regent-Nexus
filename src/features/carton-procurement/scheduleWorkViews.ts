@@ -3,6 +3,7 @@ import type { WeeklyCheckRow } from './demoData'
 import type { ScheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
 
 export type ScheduleWorkView = 'ATTENTION' | 'FUTURE' | 'ORDERED' | 'ALL'
+export type ScheduleSummaryQueue = ScheduleWorkView | 'DATA_ISSUE'
 export type ScheduleOrderCategory = 'UNPLACED' | 'CREATED' | 'ORDERED' | 'COMPLETED' | 'REVIEW'
 
 export interface ScheduleWorkItem {

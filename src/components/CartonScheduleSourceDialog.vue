@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
+import CartonScheduleFoldedMembers from '@/components/CartonScheduleFoldedMembers.vue'
+import type { ScheduleSourcePoint } from '@/features/carton-procurement/scheduleSummary'
 import { cartonProcurementApi, type CartonImportBatchResponse } from '@/api/cartonProcurement'
 import { getApiErrorMessage } from '@/lib/http'
 
-const props = defineProps<{ factoryId: string; batchId: string; sheet?: string; row?: number }>()
-const emit = defineEmits<{ close: [] }>()
+const props = defineProps<{ factoryId: string; batchId: string; sheet?: string; row?: number; folded?: ScheduleSourcePoint['folded'] }>()
+const emit = defineEmits<{ close: []; source: [point: ScheduleSourcePoint] }>()
 const batch = shallowRef<CartonImportBatchResponse | null>(null)
 const loading = ref(true), error = ref(''), retry = ref(0)
 const focusRow = ref<HTMLElement | null>(null)
@@ -57,10 +59,17 @@ watch([() => props.factoryId, () => props.batchId, retry], async ([factory, id],
           </select>
         </label>
         <strong v-if="props.sheet && props.row != null" class="text-teal-800">{{ props.sheet }} · 第 {{ props.row }} 行</strong>
+        <CartonScheduleFoldedMembers v-if="folded && props.sheet && props.row != null" :factory-id="factoryId"
+          :representative="{ batch_id: batchId, source_sheet: props.sheet, source_row: props.row }"
+          :version="folded.version" :count="folded.count" @source="emit('source', $event)" />
       </div>
       <p v-if="props.sheet === sheet && props.row != null && target < 0" role="status" class="text-xs text-amber-900">这条来源坐标在保存的解析明细中找不到。</p>
       <p v-if="!shown.length" class="text-sm text-slate-500">这份批次没有可读的解析行。</p>
-      <div v-else class="overflow-x-auto rounded-lg border border-slate-200">
+      <p v-if="batch?.parse_summary.sheet_warning_count" class="text-sm text-amber-900">
+        未识别业务附页 {{ batch.parse_summary.sheet_warning_count }} 项
+      </p>
+      <p v-for="warning in batch?.parse_summary.warnings ?? []" :key="warning" class="text-xs text-slate-600">{{ warning }}</p>
+      <div v-if="shown.length" class="overflow-x-auto rounded-lg border border-slate-200">
         <table class="w-full min-w-[680px] text-left text-xs">
           <thead class="bg-slate-50 text-slate-600"><tr>
             <th scope="col" class="px-3 py-2">原表行</th><th scope="col" class="px-3 py-2">合同</th><th scope="col" class="px-3 py-2">货号</th><th scope="col" class="px-3 py-2">分区 / 订单类型</th>
@@ -72,9 +81,15 @@ watch([() => props.factoryId, () => props.batchId, retry], async ([factory, id],
               :tabindex="page * pageSize + index === target ? -1 : undefined"
               :class="page * pageSize + index === target ? 'bg-teal-100 outline-teal-800 focus-visible:outline' : ''">
               <td class="px-3 py-2">{{ item.source_row ?? '—' }}</td><td class="px-3 py-2">{{ item.contract_no || item.reference || '—' }}</td>
-              <td class="px-3 py-2">{{ item.item_no || '—' }}</td><td class="px-3 py-2">{{ sections[item.schedule_section || ''] || '未保留分区' }} / {{ item.order_type || '未填' }}</td>
+              <td class="px-3 py-2">{{ item.item_no || '—' }}</td><td class="px-3 py-2">{{ sections[item.schedule_section || ''] || item.field_notes?.schedule_section || '未保留分区' }} / {{ item.order_type || item.field_notes?.order_type || '未留存类型' }}
+                <p v-if="item.source_inspection_window || item.inspection_window" class="mt-1 text-slate-600">
+                  验货期 {{ item.source_inspection_window || item.inspection_window }}
+                </p>
+                <p v-else-if="item.field_notes?.inspection_window" class="mt-1 text-slate-600">{{ item.field_notes.inspection_window }}</p>
+                <p v-if="item.field_notes?.customer_due_date" class="mt-1 text-slate-600">{{ item.field_notes.customer_due_date }}</p></td>
               <td class="px-3 py-2">{{ item.source_reference || '—' }} / {{ item.customer_po || '—' }}</td>
-              <td class="px-3 py-2">{{ item.quantity ?? '—' }} / {{ item.carton_rule || '—' }}</td><td class="px-3 py-2">{{ item.source_customer_due_date || item.customer_due_date || '—' }}</td>
+              <td class="px-3 py-2">{{ item.quantity ?? '—' }} / {{ item.carton_rule || '—' }}</td><td class="px-3 py-2">{{ item.source_customer_due_date || item.customer_due_date || '—' }}
+                <p v-if="item.note" class="mt-1 text-slate-700">原表备注 {{ item.note }}</p></td>
             </tr>
           </tbody>
         </table>

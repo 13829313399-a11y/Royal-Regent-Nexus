@@ -283,7 +283,9 @@ def line_detail(line_id: str, factory_id: str, db: Session = Depends(get_db), cu
 @router.get("/sources/{source_id}")
 def source_download(source_id: str, factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
-    source = db.scalar(select(Source).where(Source.id == source_id, Source.factory_id == factory_id))
+    from app.services.carton_schedule_original import KIND as CARTON_WEEKLY_SOURCE
+    source = db.scalar(select(Source).where(Source.id == source_id, Source.factory_id == factory_id,
+                                            Source.kind != CARTON_WEEKLY_SOURCE))
     if not source:
         raise HTTPException(404, "原件不存在")
     return Response(source.content, media_type="application/octet-stream", headers={
