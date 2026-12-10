@@ -108,6 +108,8 @@ CUSTOMER_ORDER_PERMISSION_CODES = (
 # Request-only access is an explicit grant, separate from built-in carton jobs.
 CARTON_SPECIAL_REQUEST_PERMISSION_CODES = ("carton_procurement:special_request_submit",)
 
+CARTON_SCHEDULE_WITHDRAW = "carton_procurement:schedule_withdraw"
+
 CARTON_PROCUREMENT_PERMISSION_CODES = (
     "carton_procurement:read",
     "carton_procurement:order_write",
@@ -254,6 +256,7 @@ BUSINESS_PERMISSION_CODES = (
     *CARTON_ASSET_PERMISSION_CODES,
     *CARTON_SPECIAL_REQUEST_PERMISSION_CODES,
     *CARTON_PROCUREMENT_PERMISSION_CODES,
+    CARTON_SCHEDULE_WITHDRAW,
     *CARTON_SUPPLIER_PERMISSION_CODES,
     *CUSTOMER_PRICE_PERMISSION_CODES,
     *CUSTOMER_ORDER_PERMISSION_CODES,

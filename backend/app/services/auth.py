@@ -61,6 +61,7 @@ from app.services.iam_scope import (
 )
 from app.services.identity_catalog import DEPARTMENTS as IDENTITY_DEPARTMENTS
 from app.services.permission_codes import (
+    CARTON_SCHEDULE_WITHDRAW,
     INJECTION_PLANNING_PERMISSION_CODES,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
@@ -416,7 +417,7 @@ ROLE_PERMISSIONS = {
         "qc_inspection:audit_read",
         "qc_inspection:factory_summary",
     },
-    "admin": set(APPLICATION_PERMISSIONS) - {"qc_inspection:record_delete", *INJECTION_PLANNING_PERMISSION_CODES},
+    "admin": set(APPLICATION_PERMISSIONS) - {"qc_inspection:record_delete", CARTON_SCHEDULE_WITHDRAW, *INJECTION_PLANNING_PERMISSION_CODES},
 }
 
 QC_RECORD_ADMIN_ROLE_ID = "qc_record_admin"
@@ -3001,6 +3002,18 @@ def authorization_decision(
     denied = [override for override in matching_overrides if override.effect == "deny"]
     if denied:
         return False, "user_override", tuple(sorted(override.id for override in denied)), "用户单独禁止"
+
+    if permission == CARTON_SCHEDULE_WITHDRAW:
+        if factory_id in ALLOWED_FACTORY_IDS and department in {"pmc-warehouse", "warehouse"}:
+            for grant in user.grants:
+                if (grant.role_id not in {"position_warehouse_supervisor", "position_warehouse_manager"}
+                        or grant.department not in {"pmc-warehouse", "warehouse"} or permission not in grant.permissions
+                        or not time_window_is_active(grant.valid_from, grant.valid_until, at)):
+                    continue
+                scope = system_position_grant_scope_source(grant, permission, factory_id)
+                if scope == "local" or scope == "cross_operate" and grant.role_id == "position_warehouse_manager":
+                    return True, scope, (grant.binding_id,), "仓库岗位授权"
+        return False, "schedule_withdraw_position_required", (), "仅有效授权范围内的仓库主管或经理可退回排期"
 
     # This capability is not delegable by a wildcard, override or another role.
     if permission == QC_RECORD_DELETE:

@@ -28,7 +28,7 @@ const activeCount = computed(() => props.activeMore?.filter(Boolean).length ?? 0
     </div>
     <div v-if="$slots.more" v-show="moreOpen" :id="moreId" class="carton-filter-fields carton-filter-extra"><slot name="more" /></div>
     <div v-if="$slots.toolbar" class="carton-filter-toolbar"><slot name="toolbar" /></div>
-    <slot name="footer" />
+    <slot name="footer" :more-open="moreOpen" />
   </div>
 </template>
 

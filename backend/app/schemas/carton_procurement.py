@@ -599,6 +599,9 @@ class CartonImportBatchUndoRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     factory_id: str = Field(min_length=1, max_length=64)
     reason: str = Field(min_length=4, max_length=500)
+    confirmed: bool = False
+    preview_fingerprint: str = Field(default="", max_length=64)
+    request_id: str = Field(default="", max_length=96)
 
 
 class CartonOrderSelectionRequest(BaseModel):
@@ -1450,6 +1453,7 @@ class CartonImportBatchOut(BaseModel):
     parse_summary: dict[str, object] = Field(default_factory=dict)
     duplicate: bool = False
     detail_loaded: bool = True
+    schedule_withdraw: dict[str, object] | None = None
 
 
 class CartonImportBatchListOut(BaseModel):
@@ -1482,6 +1486,7 @@ class CartonInspectionAction(BaseModel):
 
 
 class CartonScheduleReviewActionRequest(CartonScheduleChangeReviewRequest):
+    expected_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     inspection_action: CartonInspectionAction | None = None
 
 

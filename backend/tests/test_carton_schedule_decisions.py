@@ -187,3 +187,41 @@ def test_reconstructing_withdrawn_mark_does_not_cross_duplicate_business_identit
         assert state["decision"]["changes"] == [] and state["decision"]["previous_quantity"] == "408"
         version("subsequent-change", 480)
         assert mark()["decision"]["changes"] == ["数量"]
+
+
+
+def test_already_cancelled_purchase_still_requires_weekly_cancellation_acknowledgement(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        row = source_row(contract="WS-CANCEL-AFTER-PO", qty=360)
+        original = upload(client, "initial.xlsx", [row])
+        data = dict(_order_payload(), contract_no=row[1], item_no=row[5], customer_po=row[3],
+                    product_order_quantity=360, customer_due_date="2026-09-17", schedule_source=source(original))
+        created = client.post("/api/carton-procurement/orders", json=data)
+        assert created.status_code == 201, created.text
+        placed = _submit_order(client, created.json())
+        factory = {"factory_id": "huaxing"}
+        cancel_po = client.post(f"/api/carton-procurement/orders/{placed['order_no']}/cancel",
+            json=dict(factory, expected_revision=placed["revision"], reason="客户正式通知取消该合同"))
+        assert cancel_po.status_code == 200, cancel_po.text
+        row[0] = "备料单"
+        row[7] = 0
+        latest = upload(client, "cancelled.xlsx", [["取消单"], row])
+
+        def summary():
+            response = client.get("/api/carton-procurement/schedule-summary", params=factory)
+            assert response.status_code == 200, response.text
+            return response.json()["items"][0]
+
+        before = summary()
+        assert (before["queue"], before["label"], before["can_review"], before["can_order"]) == (
+            "ATTENTION", "退单待核对", True, False)
+        assert before["batch_id"] == latest["id"]
+        body = dict(factory, **{key: before[key] for key in ("batch_id", "source_sheet", "source_row")},
+                    expected_fingerprint=before["review_fingerprint"])
+        for _ in range(2):
+            done = client.post("/api/carton-procurement/schedule-change-review", json=body)
+            assert done.status_code == 200, done.text
+        after = summary()
+        assert (after["queue"], after["label"], after["can_order"]) == ("ORDERED", "退单历史", False)

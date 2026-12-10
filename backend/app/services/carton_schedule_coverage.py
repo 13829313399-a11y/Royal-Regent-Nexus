@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from app.models.carton_procurement import CartonImportBatch, CartonAuditEvent
 from app.services import carton_procurement as core
+from app.services.carton_schedule_display_evidence import summary_list, summary_object
 from app.services.carton_schedule_tracking import identity, tracked
 
 ENTITY = "carton_schedule_missing"
@@ -113,7 +114,8 @@ def batches(db, factory):
 
 
 def customer_of(data):
-    return str((data.get("schedule_customer") or {}).get("customer_code") or "")
+    value = summary_object(data, "schedule_customer").get("customer_code")
+    return value if isinstance(value, str) else ""
 
 
 def require_current_version(db, factory, profile):
@@ -121,7 +123,7 @@ def require_current_version(db, factory, profile):
         return
     code = profile["customer_code"]
     active = [entry for entry in batches(db, factory) if entry["batch"].status != "REJECTED" and customer_of(entry["summary"]) == code]
-    declared = [entry["summary"]["schedule_coverage"] for entry in active if entry["summary"].get("schedule_coverage", {}).get("scope_mode") in {"FULL", "INCREMENTAL"}]
+    declared = [entry["summary"]["schedule_coverage"] for entry in active if summary_object(entry["summary"], "schedule_coverage").get("scope_mode") in {"FULL", "INCREMENTAL"}]
     if declared and profile["as_of_date"] < max(item["as_of_date"] for item in declared):
         raise HTTPException(409, "此排期版本早于该客户最新有效声明，不能用迟到旧文件覆盖当前排期")
 
@@ -178,24 +180,24 @@ def attach(db, factory, batch_id, data, profile):
 
 
 def compact_coverage(data):
-    if not data: return None
+    if not isinstance(data, dict) or not data: return None
     return {key: data.get(key) for key in ("version", "scope_mode", "as_of_date", "coverage_start", "coverage_end", "date_basis", "full_scope_confirmed")} | {
-        "excluded_count": len(data.get("excluded_rows", [])), "missing_count": len(data.get("missing_rows", []))}
+        "excluded_count": len(summary_list(data, "excluded_rows")), "missing_count": len(summary_list(data, "missing_rows"))}
 
 
 def scope_summary(entry):
-    batch, data = entry["batch"], entry["summary"].get("schedule_coverage") or {}
+    batch, data = entry["batch"], summary_object(entry["summary"], "schedule_coverage")
     return dict(batch_id=batch.id, filename=batch.original_filename, created_at=batch.created_at,
         scope_mode=data.get("scope_mode", ZERO_SCOPE), as_of_date=data.get("as_of_date"), coverage_start=data.get("coverage_start"),
         coverage_end=data.get("coverage_end"), date_basis=BASIS,
-        excluded_count=len(data.get("excluded_rows", [])), missing_count=len(data.get("missing_rows", [])))
+        excluded_count=len(summary_list(data, "excluded_rows")), missing_count=len(summary_list(data, "missing_rows")))
 
 
 def cases(db, factory):
     entries = batches(db, factory)
     for entry in entries:
         entry["groups"] = defaultdict(list)
-        for source in entry["summary"].get("rows", []):
+        for source in summary_list(entry["summary"], "rows"):
             if isinstance(source, dict) and identity(source):
                 entry["groups"][identity(source)].append({**source, "batch_id": entry["batch"].id})
     reviews = defaultdict(list)
@@ -206,7 +208,11 @@ def cases(db, factory):
             actor_name=event.actor_name, created_at=event.created_at, revision=data["revision"], source_fingerprint=data.get("source_fingerprint")))
     result = []
     for entry in entries:
-        for frozen in entry["summary"].get("schedule_coverage", {}).get("missing_rows", []):
+        scope = summary_object(entry["summary"], "schedule_coverage")
+        for frozen in summary_list(scope, "missing_rows"):
+            if not isinstance(frozen, dict) or not all(isinstance(frozen.get(key), str)
+                for key in ("id", "identity", "customer_code", "coverage_start", "coverage_end")) or not isinstance(frozen.get("source_rows"), (tuple, list)):
+                continue
             row = dict(frozen)
             # Rebase the live guard on the latest surviving earlier evidence.
             # The original missing snapshot is never rewritten by withdrawal.
@@ -271,11 +277,11 @@ def workspace(db, user, factory, *, customer_code="", status="PENDING", keyword=
     masters = core.list_customers(db, factory, include_inactive=True)
     for customer in masters:
         active = [entry for entry in entries if entry["batch"].status != "REJECTED" and customer_of(entry["summary"]) == customer.customer_code]
-        full = next((entry for entry in active if entry["summary"].get("schedule_coverage", {}).get("scope_mode") == "FULL"), None)
+        full = next((entry for entry in active if summary_object(entry["summary"], "schedule_coverage").get("scope_mode") == "FULL"), None)
         customers.append(dict(customer_code=customer.customer_code, customer_name=customer.customer_name, status=customer.status,
             latest_import=scope_summary(active[0]) if active else None, full_coverage=scope_summary(full) if full else None,
             pending_count=sum(row["status"] == "PENDING" for row in current_rows if row["customer_code"] == customer.customer_code),
-            excluded_count=len((active[0]["summary"].get("schedule_coverage") or {}).get("excluded_rows", [])) if active else 0))
+            excluded_count=len(summary_list(summary_object(active[0]["summary"], "schedule_coverage"), "excluded_rows")) if active else 0))
     unbound = [entry for entry in entries if entry["batch"].status != "REJECTED" and not customer_of(entry["summary"])]
     if unbound:
         customers.append(dict(customer_code="__UNBOUND__", customer_name="未绑定客户", status="LEGACY", latest_import=scope_summary(unbound[0]),

@@ -92,7 +92,7 @@ export function useCartonScheduleSummaryActions(actions: SummaryActions) {
     const point = schedulePoint(row)
     if (!point || !row.can_review || !actions.canMark(row.customer_code)) return
     return run(async (factory, current) => {
-      await cartonProcurementApi.reviewScheduleChange(factory, point.batch_id, point.source_sheet, point.source_row)
+      await cartonProcurementApi.reviewScheduleChange(factory, point.batch_id, point.source_sheet, point.source_row, undefined, row.review_fingerprint || undefined)
       if (current()) actions.saved('已确认核对。')
     })
   }

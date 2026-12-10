@@ -13,13 +13,16 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 
-from app.models.carton_procurement import CartonOrder, CartonCustomer, CartonImportBatch, CartonException
+from app.models.carton_procurement import CartonOrder, CartonCustomer, CartonImportBatch, CartonException, CartonPurchaseOrderIssue
 from app.models.carton_master import CartonMasterRecord
 from app.schemas.carton_procurement import CartonExceptionOut
 from app.services import carton_procurement as core, carton_order_split
 from app.services.carton_schedule_decisions import PLACED, row_dates
+from app.services.carton_schedule_business_evidence import (
+    confirmed_split, mother_stock, order_key, split_candidates, template_example,
+)
 from app.services.carton_schedule_tracking import TRACKED_TYPES
 
 
@@ -120,10 +123,12 @@ def reminder(source, *, today, lead_days, production_days, marked=False, orders=
 
 
 class Context:
-    def __init__(self, factory, orders, customers, marks, rules, today):
+    def __init__(self, factory, orders, customers, marks, rules, today, *, db=None):
+        self.db = db
         self.factory, self.marks, self.rules, self.today = factory, marks, rules, today
         self.schedule_queue = []
         self.quiet_exceptions = set()
+        self.archived_orders = {o["id"]: o for o in orders if o["factory_id"] == factory and o["status"] == "CANCELLED"}
         self.orders = {o["id"]: o for o in orders if o["factory_id"] == factory and o["status"] != "CANCELLED"}
         self.customers = [c for c in customers if c["factory_id"] == factory and c["status"] == "ACTIVE"]
         self.by_code, self.by_name = defaultdict(list), defaultdict(list)
@@ -140,12 +145,19 @@ class Context:
                 if plan["status"] == "CANCELLED":
                     continue
                 for target in plan["targets"]:
-                    self.splits[(o["customer_code"], norm(plan["item_no"]), norm(target["contract_no"]))].append((o, target))
+                    self.splits[(o["customer_code"], norm(plan["item_no"]), norm(target["contract_no"]))].append((o, plan, target))
 
     def customer(self, row):
         code = row.get("schedule_customer_code") or row.get("customer_code")
         matches = self.by_code.get(code, []) if code else self.by_name.get(norm(row.get("customer_name") or row.get("source_customer_name")), [])
         return matches[0] if len(matches) == 1 else None
+
+    def full_shipment_rows(self, rows):
+        if self.db is None:
+            return set()
+        from app.services.carton_schedule_shipments import full_shipment_rows
+
+        return full_shipment_rows(self.db, self.factory, rows)
 
     def marked(self, row):
         return bool(self.marks.get(row.get("schedule_identity"), {}).get("marked", row.get("manual_ordered", False))) if row.get("schedule_identity") else False
@@ -153,6 +165,26 @@ class Context:
     def mark_changes(self, row):
         from app.services.carton_schedule_tracking import mark_changes, mark_for_row
         return mark_changes(row, mark_for_row(row, self.marks))
+
+    def split_candidates(self, row):
+        customer, contract, item = order_key(row)
+        return split_candidates(row, self.splits.get((customer, item, contract), ()))
+
+    def confirmed_split(self, row):
+        return confirmed_split(row, self.split_candidates(row))
+
+    def mother_stock(self, parents):
+        return mother_stock(self.db, self.factory, parents) if self.db is not None else {}
+
+    def mother_initial_quantities(self, parent_ids):
+        if self.db is None or not parent_ids:
+            return {}
+        issue = CartonPurchaseOrderIssue
+        query = select(issue.order_id, func.max(issue.after_product_quantity)).where(
+            issue.factory_id == self.factory, issue.order_id.in_(list(parent_ids)),
+            issue.document_type == "INITIAL",
+        ).group_by(issue.order_id).having(func.count() == 1)
+        return {order_id: str(value) for order_id, value in self.db.execute(query) if value is not None}
 
     def matching(self, row):
         from app.services.carton_schedule_quantity_matching import BASIS, candidates
@@ -162,10 +194,8 @@ class Context:
                 return [self.orders[identifier] for identifier in state['matching_order_ids'] if identifier in self.orders]
             if row.get('schedule_identity_duplicate'):
                 return []
-            po = row.get('source_reference') or row.get('customer_po')
-            split = {o['id']: o for o, target in self.splits.get((row.get('schedule_customer_code'), norm(row.get('item_no')), norm(row.get('contract_no'))), [])
-                     if not po or norm(target.get('customer_po')) == norm(po)}
-            return list(split.values()) or candidates(row, self.quantity_index.get(row.get('schedule_identity'), []))
+            parent = self.confirmed_split(row)
+            return [parent] if parent else candidates(row, self.quantity_index.get(row.get('schedule_identity'), []))
         linked_ids = list(dict.fromkeys(self.marks.get(row.get("schedule_identity"), {}).get("order_ids", []) + (
             [row["order_id"]] if row.get("order_id") and row.get("match_basis") != BASIS else [])))
         linked = [self.orders[i] for i in linked_ids if i in self.orders and (not row.get("schedule_customer_code") or self.orders[i]["customer_code"] == row["schedule_customer_code"])
@@ -176,15 +206,12 @@ class Context:
         if row.get("schedule_identity_duplicate"):
             return []
         po = row.get("source_reference") or row.get("customer_po")
-        split = {o["id"]: o for o, target in self.splits.get((row.get("schedule_customer_code"), norm(row.get("item_no")), norm(row.get("contract_no"))), [])
-                 if not po or norm(target.get("customer_po")) == norm(po)}
-        if split:
-            return list(split.values())
         customer = self.customer(row)
         if not customer:
             return []
         exact = [o for o in self.index.get((customer["customer_code"], norm(row.get("contract_no") or row.get("reference")), norm(row.get("item_no"))), []) if not po or norm(o.get("customer_po")) == norm(po)]
-        return exact or candidates(row, self.quantity_index.get(row.get("schedule_identity"), []))
+        parent = self.confirmed_split(row)
+        return exact or ([parent] if parent else candidates(row, self.quantity_index.get(row.get("schedule_identity"), [])))
 
     def quantity_review(self, row):
         from app.services.carton_schedule_quantity_matching import candidates
@@ -241,6 +268,10 @@ def build_alerts(context, batches, exceptions):
             lookup = SourceIndex(rows)
         for e in batch_exceptions:
             row = lookup.find(e)
+            if row is not None and template_example(row):
+                if e["status"] in ("OPEN", "IN_PROGRESS"):
+                    context.quiet_exceptions.add(e["id"])
+                continue
             decision = context.marks.get((row or {}).get("schedule_identity"), {}).get("decision")
             if decision and decision.get("change_batch_id") != batch["id"]:
                 if e["status"] in ("OPEN", "IN_PROGRESS"):
@@ -289,6 +320,8 @@ def build_alerts(context, batches, exceptions):
                     sourceCreatedAt=batch["created_at"], suggestion=(row or {}).get("suggestion") or e["description"], exception=e,
                     batchId=batch["id"], status=e["status"], reminder=change_reminder, sourceRow=row, order=order)
         for row in rows:
+            if template_example(row):
+                continue
             key = source_key(row)
             if key in seen:
                 continue
@@ -341,7 +374,7 @@ def read_context(db, factory):
     customers = [dict(row) for row in db.execute(select(CartonCustomer.factory_id, CartonCustomer.customer_code, CartonCustomer.customer_name, CartonCustomer.status).where(CartonCustomer.factory_id == factory)).mappings()]
     rules = {row.customer_code: json.loads(row.data_json) for row in db.scalars(select(CartonMasterRecord).where(CartonMasterRecord.factory_id == factory, CartonMasterRecord.kind == "RULE", CartonMasterRecord.status == "ACTIVE"))}
     state = read.order_state if read else core.schedule_order_state(db, factory, decisions=True)
-    return Context(factory, orders, customers, state, rules, core.business_now().date()), orders
+    return Context(factory, orders, customers, state, rules, core.business_now().date(), db=db), orders
 
 
 def active_batches(read):
@@ -358,7 +391,7 @@ def active_batches(read):
 
 def read_alerts(db, factory, *, include_weekly=False):
     from app.services.carton_schedule_read import schedule_read
-    from app.services.carton_schedule_summary import classified, for_read
+    from app.services.carton_schedule_summary import displayed, for_read
 
     with schedule_read(db, factory) as read:
         context, orders = read_context(db, factory)
@@ -372,7 +405,7 @@ def read_alerts(db, factory, *, include_weekly=False):
         exceptions = [dict(row) for row in db.execute(query).mappings()]
 
         if include_weekly:
-            context.schedule_queue = classified(for_read(read), context)
+            context.schedule_queue = displayed(for_read(read), context, read.references)
         return context, orders, exceptions, build_alerts(context, active_batches(read), exceptions)
 
 
@@ -434,6 +467,7 @@ def alert_context(db, factory, identifier):
 
 
 def weekly_attention(context, customer, search):
+    """Count actionable warehouse rows from the same projection as the summary cards."""
     keyword = search.casefold().split()
     return sum(item.queue == "ATTENTION" and item.matches("", customer, keyword) for item in context.schedule_queue)
 

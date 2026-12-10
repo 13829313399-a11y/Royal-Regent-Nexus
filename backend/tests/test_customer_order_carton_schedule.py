@@ -438,3 +438,106 @@ def test_delayed_first_retry_is_stale_and_small_formal_update_keeps_every_other_
             ("SHARED", other.json()["batch_id"]): 80,
             ("OLD-BUZZBEE", other.json()["batch_id"]): 70,
         }
+
+
+def test_withdrawn_upload_keeps_sync_watermark_and_allows_new_formal_retry(monkeypatch):
+    from test_carton_schedule_final_closure import persist, preview_request
+    from test_carton_schedule_summary import row
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        from app.services import customer_order_carton_schedule as handoff
+
+        async def inline(fn, *args, **kwargs):
+            return fn(*args)
+
+        monkeypatch.setattr(handoff, "run_order_job", inline)
+        accepted = "2026-09-07T08:20:00.000000+00:00"
+        history = persist(client, [row(99, customer="DICKIE", contract_no="OLD-PREVIEW")],
+            schedule_customer={"customer_code":"DICKIE", "customer_name":"Dickie"},
+            business_source={"system":"CUSTOMER_ORDER_CENTER", "source_kind":"UPLOADED", "received_at":accepted})
+        login_as(client, "warehouse_schedule_supervisor")
+        preview, payload = preview_request(client, history)
+        assert not preview["blockers"], preview
+        result = client.post(f"{BASE}/imports/{history['id']}/undo", json=payload)
+        assert result.status_code == 200, result.text
+        login_as(client, "admin")
+        delayed = workbook([source_row(contract="DELAYED-BEFORE-WITHDRAWAL", qty=20)])
+        response = upload(client, delayed, received_at="2026-09-07T08:10:00.000000+00:00")
+        assert response.status_code == 409 and "已有更新" in response.text
+        formal = workbook([source_row(contract="CONFIRMED-AFTER-WITHDRAWAL", qty=40)])
+        response = upload(client, formal, received_at="2026-09-07T08:30:00.000000+00:00")
+        assert response.status_code == 200, response.text
+        rows = client.get(BASE + "/schedule-summary", params={"factory_id":"huaxing"}).json()["items"]
+        assert [item["contract_no"] for item in rows] == ["CONFIRMED-AFTER-WITHDRAWAL"]
+
+
+
+def test_latest_original_bytes_follow_accepted_duplicate_and_remain_factory_scoped(monkeypatch):
+    from zipfile import ZipFile
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        original = workbook([source_row()])
+        same_rows = BytesIO(original)
+        with ZipFile(same_rows, "a") as package:
+            package.comment = b"different workbook bytes with the same schedule rows"
+        next_bytes = same_rows.getvalue()
+        first = upload(client, original, filename="first.xlsx")
+        assert first.status_code == 200, first.text
+        second = upload(client, next_bytes, filename="current.xlsx")
+        assert second.status_code == 200 and second.json()["duplicate"], second.text
+        assert second.json()["batch_id"] == first.json()["batch_id"]
+        params = {"factory_id": "huaxing", "customer_code": "DICKIE"}
+        response = client.get(BASE + "/schedule-summary/original", params=params)
+        assert response.status_code == 200, response.text
+        assert response.content == next_bytes and "current.xlsx" in response.headers["content-disposition"]
+        assert client.get(BASE + "/schedule-summary/original", params=dict(params, customer_code="OTHER")).status_code == 404
+        login_as(client, "huaxing_molding_a_sales")
+        assert client.get(BASE + "/schedule-summary/original", params=params).status_code == 403
+
+
+
+def test_hidden_examples_stay_in_scoped_original(monkeypatch):
+    from openpyxl import load_workbook
+    from test_molding_sample_api import ensure_test_user
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        book = load_workbook(BytesIO(workbook([source_row(contract="CTR-2608-001")])))
+        book["子弹枪ITEM表"].cell(3, 12, "备注")
+        book["子弹枪ITEM表"].cell(4, 12, "模拟数据：首单")
+        file = BytesIO()
+        book.save(file)
+        assert upload(client, file.getvalue()).status_code == 200
+
+        ensure_test_user("warehouse_keeper")
+        ensure_test_user("carton_warehouse")
+        factory = {"factory_id": "huaxing"}
+        customer_scope = dict(factory, customer_code="DICKIE")
+        from sqlalchemy import delete, select
+        from app.db import SessionLocal
+        from app.models.auth import AuthUser
+        from app.models.carton_customer_assignment import CartonCustomerAssignment
+        from app.models.carton_procurement import CartonCustomer
+
+        with SessionLocal() as db:
+            customer = db.scalar(select(CartonCustomer).where(
+                CartonCustomer.factory_id == "huaxing", CartonCustomer.customer_code == "DICKIE"))
+            owner = db.scalar(select(AuthUser).where(AuthUser.username == "warehouse_keeper"))
+            db.execute(delete(CartonCustomerAssignment).where(CartonCustomerAssignment.customer_id == customer.id))
+            db.add(CartonCustomerAssignment(factory_id="huaxing", customer_id=customer.id, user_id=owner.id))
+            db.commit()
+        summary = BASE + "/schedule-summary"
+        original = BASE + "/schedule-summary/original"
+        login_as(client, "admin")
+        assert client.get(summary, params=factory).json()["counts"]["ALL"] == 0
+        assert client.get(original, params=customer_scope).content == file.getvalue()
+        login_as(client, "carton_warehouse")
+        assert client.get(summary, params=factory).status_code == 200
+        assert client.get(original, params=customer_scope).status_code == 403
+        login_as(client, "warehouse_keeper")
+        assert client.get(original, params=customer_scope).content == file.getvalue()

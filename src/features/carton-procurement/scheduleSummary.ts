@@ -1,11 +1,15 @@
 import type { CartonImportPreviewRow } from '@/api/cartonProcurement'
 import { http } from '@/lib/http'
-import type { ScheduleWorkView } from './scheduleWorkViews'
+import type { ScheduleSummaryQueue } from './scheduleWorkViews'
 
 export interface SchedulePoint {
   batch_id: string
   source_sheet: string
   source_row: number
+}
+
+export interface ScheduleSourcePoint extends SchedulePoint {
+  folded?: { count: number; version: string }
 }
 
 export interface ScheduleSummaryFilters {
@@ -30,6 +34,14 @@ function summaryFilterParams(filters?: ScheduleSummaryFilters) {
   return { ...rest, date_from: date_from || undefined, date_to: date_to || undefined }
 }
 
+export interface ScheduleMotherHint {
+  contract_no: string
+  order_no: string
+  initial_product_quantity?: string | null
+  product_order_quantity?: string | null
+  stock: Array<{ packaging_type: string; unit: string; inbound: string; outbound: string; opening?: string; balance: string }>
+}
+
 export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' | 'source_row'> {
   factory_id: string
   source_sheet: string | null
@@ -45,21 +57,30 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
   quantity: number | null
   carton_rule: string | null
   customer_due_date: string | null
-  queue: Exclude<ScheduleWorkView, 'ALL'>
+  queue: Exclude<ScheduleSummaryQueue, 'ALL'>
   label: string
+  note?: string | null
+  paused?: boolean
+  mother_hint?: ScheduleMotherHint | null
+  date_lost?: boolean
   changes: Array<{ field: string; before: string | null; after: string | null }>
   can_order: boolean
   batch_orderable?: boolean
   same_item_batch_count?: number
   has_inner_box?: boolean | null
   can_review: boolean
+  manual_ordered?: boolean
+  review_fingerprint?: string
   previous_source?: SchedulePoint | null
+  field_capability?: Record<string, string>
+  field_notes?: Record<string, string>
+  folded_old_batches?: number
   orders: Array<{ order_no: string; status: string }>
 }
 
 interface ScheduleSummaryPage {
   items: ScheduleSummaryRow[]
-  counts: Record<ScheduleWorkView, number>
+  counts: Record<ScheduleSummaryQueue, number>
   customers: Array<{ code: string; name: string }>
   version: string
 }
@@ -73,7 +94,7 @@ export function schedulePoint(row: ScheduleSummaryRow): SchedulePoint | null {
 }
 
 export async function readScheduleSummary(params: {
-  factory_id: string; customer_code: string; search: string; queue: ScheduleWorkView;
+  factory_id: string; customer_code: string; search: string; queue: ScheduleSummaryQueue;
   offset: number; limit: number; expected_version: string
 }, signal: AbortSignal, filters?: ScheduleSummaryFilters) {
   return (await http.get<ScheduleSummaryPage>('/carton-procurement/schedule-summary', {
@@ -81,14 +102,29 @@ export async function readScheduleSummary(params: {
   })).data
 }
 
+export interface FoldedScheduleMember extends SchedulePoint {
+  filename: string
+  created_at: string
+}
+
+export async function readFoldedScheduleMembers(factoryId: string, point: SchedulePoint, version: string, signal: AbortSignal) {
+  return (await http.get<FoldedScheduleMember[]>('/carton-procurement/schedule-summary/folded-members', {
+    params: { factory_id: factoryId, ...point, expected_version: version }, signal,
+  })).data
+}
+
 export async function downloadScheduleSummary(factoryId: string, signal: AbortSignal) {
   const response = await http.get<Blob>('/carton-procurement/schedule-summary/export', {
     params: { factory_id: factoryId }, responseType: 'blob', signal,
   })
-  const header = String(response.headers['content-disposition'] || '')
+  if (signal.aborted) return
+  saveScheduleWorkbook(response.data, String(response.headers['content-disposition'] || ''), '全厂最新有效排期.xlsx')
+}
+
+function saveScheduleWorkbook(content: Blob, header: string, fallback: string) {
   const encoded = /filename\*=UTF-8''([^;]+)/i.exec(header)?.[1]
-  const filename = encoded ? decodeURIComponent(encoded) : '全厂最新有效排期.xlsx'
-  const url = URL.createObjectURL(response.data)
+  const filename = encoded ? decodeURIComponent(encoded) : fallback
+  const url = URL.createObjectURL(content)
   const link = document.createElement('a')
   link.href = url
   link.download = filename
@@ -112,7 +148,7 @@ export interface ScheduleSummaryGroupRow extends SchedulePoint {
 
 export async function readScheduleSummaryGroup(params: {
   factory_id: string; customer_code: string; item_no: string; has_inner_box: boolean
-  search: string; queue: ScheduleWorkView; expected_version: string
+  search: string; queue: ScheduleSummaryQueue; expected_version: string
 }, filters: ScheduleSummaryFilters, signal: AbortSignal) {
   return (await http.get<{ rows: ScheduleSummaryGroupRow[]; excluded: Record<string, number>; version: string }>(
     '/carton-procurement/schedule-summary/item-group', { params: { ...params, ...summaryFilterParams(filters) }, signal },

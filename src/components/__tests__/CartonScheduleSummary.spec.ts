@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import CartonScheduleSummary from '@/components/CartonScheduleSummary.vue'
+import CartonScheduleHistoryDownload from '@/components/CartonScheduleHistoryDownload.vue'
 import { downloadScheduleSummary, readScheduleSummary, readScheduleSummaryGroup } from '@/features/carton-procurement/scheduleSummary'
 
 vi.mock('@/features/carton-procurement/scheduleSummary', async importActual => ({
@@ -17,7 +18,7 @@ const source = { factory_id: 'huaxing', batch_id: 'batch2', source_sheet: 'ITEM'
   customer_code: 'C1', customer_name: '客户一', contract_no: 'CT-1', item_no: 'ITEM-1', product_name: null,
   source_reference: 'SO-1', customer_po: null, quantity: 100, carton_rule: '10', customer_due_date: '2026-12-13',
   queue: 'ATTENTION', label: '排期有新变动待核', changes: [], orders: [], can_order: true, can_review: false } as const
-const result = { items: [{ ...source, changes: [], orders: [] }], counts: { ALL: 53, ATTENTION: 51, ORDERED: 1, FUTURE: 1 },
+const result = { items: [{ ...source, changes: [], orders: [] }], counts: { ALL: 53, ATTENTION: 51, DATA_ISSUE: 0, ORDERED: 1, FUTURE: 1 },
   customers: [{ code: 'C1', name: '客户一' }, { code: 'EMPTY', name: '空客户' }], version: 'verified' }
 const props = { factoryId: 'huaxing', revision: 0, initialCustomer: '', initialSearch: '', canWork: () => false,
   canMark: () => true, actionBusy: false }
@@ -48,7 +49,7 @@ describe('factory schedule summary', () => {
 
   it('pins pagination to the current version, offers recovery, and shows a filtered empty set', async () => {
     read.mockResolvedValueOnce(result).mockRejectedValueOnce({ response: { status: 409 } })
-      .mockResolvedValueOnce(result).mockResolvedValueOnce({ ...result, items: [], counts: { ALL: 0, ATTENTION: 0, ORDERED: 0, FUTURE: 0 } })
+      .mockResolvedValueOnce(result).mockResolvedValueOnce({ ...result, items: [], counts: { ALL: 0, ATTENTION: 0, DATA_ISSUE: 0, ORDERED: 0, FUTURE: 0 } })
     const view = mount(CartonScheduleSummary, { props })
     await flushPromises()
     await view.get('[aria-label="汇总下一页"]').trigger('click')
@@ -83,7 +84,11 @@ describe('factory schedule summary', () => {
     await flushPromises()
     expect(view.get('#schedule-summary-date-error').text()).toBe('结束日期不能早于开始日期')
     expect(read.mock.calls.length).toBe(previous)
+    await end!.setValue('')
+    await view.findAll('button').find(button => button.text().includes('更多筛选'))!.trigger('click')
+    expect(view.get('[aria-label="已生效的更多筛选"]').text()).toContain('开始日期 2026-12-20')
     await view.findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
+    expect(view.find('[aria-label="已生效的更多筛选"]').exists()).toBe(false)
     await flushPromises()
     expect(view.emitted('clearSearch')).toHaveLength(1)
     expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ search: '', offset: 0 })
@@ -202,7 +207,7 @@ describe('factory schedule summary', () => {
   it('limits selection across pages and clears only the current page at the cap', async () => {
     read.mockImplementation(async ({ offset }) => ({
       ...result,
-      counts: { ALL: 150, ATTENTION: 150, ORDERED: 0, FUTURE: 0 },
+      counts: { ALL: 150, ATTENTION: 150, DATA_ISSUE: 0, ORDERED: 0, FUTURE: 0 },
       items: Array.from({ length: 50 }, (_, index) => ({
         ...result.items[0]!, source_row: offset + index + 4, contract_no: `CT-${offset + index}`,
       })),
@@ -256,29 +261,141 @@ describe('factory schedule summary', () => {
     view.unmount()
   })
 
-  it('guards repeat downloads and preserves the selection and filters on failure', async () => {
+  it('keeps the summary selection and filters alongside a refresh-only header', async () => {
     read.mockResolvedValue(result)
-    let rejectDownload!: (reason: Error) => void
-    download.mockImplementationOnce(() => new Promise((_, reject) => { rejectDownload = reject }))
     const view = mount(CartonScheduleSummary, { props: { ...props, initialSearch: 'SO-1', draftLabel: '继续上次草稿' } })
     await flushPromises()
     const batchBar = view.get('[aria-label="批量排期操作"]')
-    expect(batchBar.text()).toContain('已选 0 条')
     expect(batchBar.findAll('button:enabled').map(button => button.text())).toEqual(['继续上次草稿'])
     await view.get('[aria-label="选择 CT-1 ITEM 17"]').setValue(true)
-    const button = view.findAll('button').find(item => item.text() === '下载最新排期')!
+    expect(batchBar.text()).toContain('已选 1 条')
+    expect(view.get('header').findAll('button').map(button => button.text())).toEqual(['刷新汇总'])
+    expect(download).not.toHaveBeenCalled()
+    expect(read.mock.calls[0]?.[0]).toMatchObject({ search: 'SO-1' })
+    view.unmount()
+  })
+
+  it('downloads the whole factory from history and guards duplicate clicks and failure', async () => {
+    let rejectDownload!: (reason: Error) => void
+    download.mockImplementationOnce(() => new Promise((_, reject) => { rejectDownload = reject }))
+    const view = mount(CartonScheduleHistoryDownload, { props: { factoryId: 'huaxing' } })
+    const button = view.get('button')
+    expect(button.text()).toBe('下载排期')
     await button.trigger('click')
     expect(button.attributes('disabled')).toBeDefined()
     await button.trigger('click')
     expect(download).toHaveBeenCalledExactlyOnceWith('huaxing', expect.any(AbortSignal))
     rejectDownload(new Error('网络异常'))
     await flushPromises()
-    expect(view.get('[role="alert"]').text()).toContain('下载最新排期失败')
+    expect(view.get('[role="alert"]').text()).toContain('下载排期失败')
     expect(button.attributes('disabled')).toBeUndefined()
-    expect(view.get('[aria-label="批量排期操作"]').text()).toContain('已选 1 条')
-    expect(read).toHaveBeenCalledTimes(1)
-    expect(read.mock.calls[0]?.[0]).toMatchObject({ search: 'SO-1' })
     view.unmount()
   })
 
+  it('aborts the history download when the factory or view changes', async () => {
+    download.mockImplementation(() => Promise.resolve())
+    download.mockImplementationOnce(() => new Promise(() => {}))
+    const view = mount(CartonScheduleHistoryDownload, { props: { factoryId: 'huaxing' } })
+    await view.get('button').trigger('click')
+    const signal = download.mock.calls[0]![1]
+    await view.setProps({ factoryId: 'huadeng' })
+    expect(signal.aborted).toBe(true)
+    await view.get('button').trigger('click')
+    expect(download.mock.calls[1]?.[0]).toBe('huadeng')
+    view.unmount()
+  })
+
+})
+
+
+it('round2 exposes a manual-placement change review and keeps the data issue queue separate', async () => {
+  const review = { ...source, changes: [], orders: [], can_order: false, can_review: true,
+    manual_ordered: true, review_fingerprint: 'current-evidence' }
+  read.mockReset()
+  read.mockResolvedValue({ ...result, items: [review],
+    counts: { ALL: 2, ATTENTION: 1, DATA_ISSUE: 1, FUTURE: 0, ORDERED: 0 } })
+  const view = mount(CartonScheduleSummary, { props })
+  await flushPromises()
+  expect(view.text()).toContain('已标下单')
+  await view.findAll('button').find(button => button.text() === '确认已核对')!.trigger('click')
+  expect(view.emitted('review')?.[0]?.[0]).toMatchObject({ review_fingerprint: 'current-evidence' })
+  const issue = view.findAll('button').find(button => button.text().includes('原表缺资料'))
+  expect(issue?.text()).toContain('1')
+  await issue!.trigger('click')
+  await flushPromises()
+  expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ queue: 'DATA_ISSUE', offset: 0 })
+  view.unmount()
+})
+
+
+
+it('keeps the compact mother and pause labels, details and ordinary row actions', async () => {
+  read.mockResolvedValue({ ...result, items: [{
+    ...result.items[0]!, note: '客通知暂停', paused: true,
+    mother_hint: { contract_no: 'PARENT-1', order_no: 'PO-1', initial_product_quantity: '2522', product_order_quantity: '2622',
+      stock: [{ packaging_type: '外箱', unit: '个', inbound: '1261', outbound: '500', balance: '761' }] },
+  }] })
+  const view = mount(CartonScheduleSummary, { props: { ...props, canWork: () => true },
+    global: { stubs: { Teleport: true, CartonOrderDetailDialog: {
+      template: '<section role="dialog"><slot /></section>',
+    } } } })
+  await flushPromises()
+  const row = view.get('tbody tr')
+  expect(row.text()).toContain('暂停')
+  expect(row.text()).not.toContain('净结存')
+  expect(row.findAll('button').map(button => button.text())).toEqual(expect.arrayContaining(['下单', '标记已下单']))
+  const byText = (label: string) => view.findAll('button').find(button => button.text() === label)!
+  expect(byText('备注 客通知暂停').attributes('title')).toBe('客通知暂停')
+  await byText('母单余 761 箱').trigger('click')
+  expect(view.get('[role="dialog"]').text()).toContain('母单合同 PARENT-1 · 原采购单 PO-1')
+  expect(view.get('[role="dialog"]').text()).toContain('净结存 761')
+  expect(view.get('[role="dialog"]').text()).toContain('原采购产品数量 2522')
+  expect(view.get('[role="dialog"]').text()).toContain('采购单当前产品数量 2622')
+  expect(view.get('header').findAll('button').map(button => button.text())).toEqual(['刷新汇总'])
+  view.unmount()
+})
+
+it('keeps two compact status lines and only the source row number while preserving source evidence', async () => {
+  read.mockResolvedValue({ ...result, items: [{
+    ...result.items[0]!, source_row: 8, source_sheet: 'ITEM表', filename: '完整文件.xlsx',
+    customer_due_date: '2026-12-10', field_notes: { inspection_window: '验货期需核对原文' },
+    changes: [{ field: '验货日期', before: '2026-12-03', after: '2026-12-08' }],
+    previous_source: { batch_id: 'older', source_sheet: 'ITEM表', source_row: 16 },
+    folded_old_batches: 2, note: '原表备注', orders: [{ order_no: 'PO-1', status: 'SENT' }],
+    mother_hint: { contract_no: 'PARENT-1', order_no: 'PO-1', product_order_quantity: null,
+      stock: [{ packaging_type: '外箱', unit: '个', inbound: '7', outbound: '7', balance: '0' }] },
+  }] })
+  const view = mount(CartonScheduleSummary, { props })
+  await flushPromises()
+  const row = view.get('tbody tr')
+  expect(row.text()).toContain('2026-12-10')
+  expect(row.text()).toContain('母单已购（库存0）')
+  expect(row.text()).toContain('PO-1')
+  expect(row.text()).not.toMatch(/看前版|看相邻前版|验货期|原表备注|ITEM表|完整文件/)
+  const source = row.get('.schedule-source-cell button')
+  expect(source.text()).toBe('第 8 行')
+  expect(source.attributes('title')).toContain('完整文件.xlsx')
+  await source.trigger('click')
+  expect(view.emitted('source')?.[0]?.[0]).toMatchObject({ source_row: 8, folded: { count: 2 } })
+  view.unmount()
+})
+
+it('shows the former valid date and the new raw text on demand', async () => {
+  read.mockReset()
+  read.mockResolvedValue({ ...result, items: [{
+    ...result.items[0]!, date_lost: true, label: '有效交期丢失待核',
+    changes: [{ field: '客户交期', before: '2026-12-10', after: '下月中' }],
+    orders: [{ order_no: 'PO-1', status: 'SENT' }], can_order: false, can_review: true,
+  }] })
+  const view = mount(CartonScheduleSummary, { props, global: { stubs: {
+    Teleport: true, CartonOrderDetailDialog: { template: '<section role="dialog"><slot /></section>' },
+  } } })
+  await flushPromises()
+  const row = view.get('tbody tr')
+  expect(row.text()).not.toContain('原有效日期')
+  expect(row.text()).toContain('确认已核对')
+  await row.findAll('button').find(button => button.text() === '有效交期丢失待核')!.trigger('click')
+  expect(view.get('[role="dialog"]').text()).toContain('原有效日期 2026-12-10')
+  expect(view.get('[role="dialog"]').text()).toContain('新版原文 下月中')
+  view.unmount()
 })

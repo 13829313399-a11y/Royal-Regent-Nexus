@@ -498,3 +498,66 @@ it('defaults prefilled paper weights open and allows manually collapsing them', 
   expect(wrapper.get<HTMLInputElement>('[aria-label="纸品每箱净重 1"]').element.value).toBe('0.5')
   wrapper.unmount()
 })
+
+
+it('requires mother confirmation before creating a batch, and returning leaves the draft editable', async () => {
+  const hinted = selection.map((entry, index) => index ? entry : { ...entry, source: { ...entry.source, note: 'RL-500-2拆单' } })
+  api.importDetail.mockResolvedValue(batch(hinted))
+  const wrapper = mount(Dialog, { props: { ...props, selection: hinted }, global: { stubs: { ...stubs, Teleport: true } } })
+  await flushPromises()
+  await wrapper.get('input[type="date"]').setValue('2026-11-30')
+  const create = () => wrapper.get('form').trigger('submit')
+  const button = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!
+  await create()
+  expect(wrapper.text()).toContain('下单前风险核对')
+  expect(api.create).not.toHaveBeenCalled()
+  await button('返回核对').trigger('click')
+  expect(wrapper.text()).not.toContain('下单前风险核对')
+  expect(api.create).not.toHaveBeenCalled()
+  await create()
+  await button('核对后仍然创建').trigger('click')
+  await flushPromises()
+  expect(api.create).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+})
+
+it('keeps only one create in flight for a mixed batch with a changed, paused split row', async () => {
+  const pausedOnly = { batchId: 'B1', source: { ...source, contract_no: '53609', source_reference: 'SO-3', source_row: 4, note: '客户暂停' } }
+  const mixed = [
+    { batchId: 'B1', source: { ...source, customer_due_date: '2026-12-08', source_customer_due_date: '2026-12-08',
+      note: '验货改期；客人暂停；RL-500-2拆单' } },
+    selection[1]!,
+    pausedOnly,
+  ]
+  api.importDetail.mockResolvedValue(batch(mixed))
+  let finish!: (result: []) => void
+  api.create.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const wrapper = mount(Dialog, { props: { ...props, selection: [...selection, pausedOnly] }, global: { stubs: { ...stubs, Teleport: true } } })
+  await flushPromises()
+  await wrapper.get('input[type="date"]').setValue('2026-11-30')
+  const form = wrapper.get('form')
+  await form.trigger('submit')
+  await form.trigger('submit')
+  expect(wrapper.text()).toContain('下单前风险核对')
+  const riskRows = wrapper.get('[aria-label="本次采购风险排期"]').findAll('li').map(row => row.text())
+  expect(riskRows).toHaveLength(2)
+  expect(riskRows[0]).toContain('排期 53607')
+  expect(riskRows[0]).toContain('客人暂停')
+  expect(riskRows[0]).toContain('核查母单')
+  expect(riskRows[1]).toContain('排期 53609')
+  expect(riskRows[1]).toContain('客户暂停')
+  expect(riskRows[1]).not.toContain('核查母单')
+  expect(api.create).not.toHaveBeenCalled()
+  const confirm = wrapper.findAll('button').find(button => button.text() === '核对后仍然创建')!
+  await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
+  expect(api.create).toHaveBeenCalledTimes(1)
+  expect(api.create.mock.calls[0]![0].sources).toEqual([
+    { batch_id: 'B1', source_sheet: 'ITEM', source_row: 2 },
+    { batch_id: 'B1', source_sheet: 'ITEM', source_row: 3 },
+    { batch_id: 'B1', source_sheet: 'ITEM', source_row: 4 },
+  ])
+  finish([])
+  await flushPromises()
+  expect(api.create).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+})
