@@ -130,7 +130,12 @@ describe('ShippingLoadingSheetPanel', () => {
     }
   })
 
-  it('keeps the recognized brand editable and exports a brand picked from the Huaxing list', async () => {
+  it('filters hidden brand suggestions while retaining the entered brand and exporting the selected brand', async () => {
+    listShippingSheetBrandsMock.mockResolvedValueOnce([
+      'SALLING GROUP A/S', 'Simba Dickie Toys HK Ltd.', 'ROSS', 'WMU', 'CENTURY (CDS)',
+      '360', '彩星', '迪士尼', '施信（SEASONS）', '银辉', 'EDU', 'MMI', 'TMAX',
+      'Barter', 'BuzzBee', 'Dickie', 'MAXX', 'Shushupapa', 'ZURU',
+    ])
     const wrapper = mount(ShippingLoadingSheetPanel, {
       attachTo: document.body,
       props: { factoryId: 'huaxing', initialDraft: JSON.parse(JSON.stringify(SAMPLE_DRAFT)) },
@@ -140,6 +145,7 @@ describe('ShippingLoadingSheetPanel', () => {
 
       const brandField = wrapper.getComponent(ShippingBrandField)
       expect(brandField.get('input').element.value).toBe('FLEXPORT')
+      await brandField.get('input').setValue('WMU')
       const trigger = brandField.get('button[aria-label="选择品牌"]')
       await trigger.trigger('keydown', { key: 'Enter' })
       await flushPromises()
@@ -147,25 +153,26 @@ describe('ShippingLoadingSheetPanel', () => {
       expect(trigger.attributes('aria-expanded')).toBe('true')
       const menu = new DOMWrapper(document.getElementById(trigger.attributes('aria-controls'))!)
       const options = menu.findAll('[role="menuitem"]')
-      expect(options.map(option => option.text())).toEqual([
-        '360', '彩星', '迪士尼', '施信（SEASONS）', '银辉', 'EDU', 'MMI', 'TMAX',
-        'Barter', 'BuzzBee', 'Dickie', 'MAXX', 'Shushupapa', 'ZURU',
-      ])
-      await options.find(option => option.text() === '施信（SEASONS）')!.trigger('click')
-      expect(brandField.get('input').element.value).toBe('施信')
+      expect(options.map(option => option.text())).toEqual(['SALLING GROUP A/S', 'Simba Dickie Toys HK Ltd.'])
+      expect(brandField.get('input').element.value).toBe('WMU')
+      await options[1]!.trigger('click')
+      expect(brandField.get('input').element.value).toBe('Simba Dickie Toys HK Ltd.')
 
       await wrapper.findAll('button').find(button => button.text().includes('导出柜货单'))!.trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock).toHaveBeenCalledWith('huaxing', expect.objectContaining({
-        header: expect.objectContaining({ brandNote: '施信' }),
+        header: expect.objectContaining({ brandNote: 'Simba Dickie Toys HK Ltd.' }),
       }), 'dk')
 
-      listShippingSheetBrandsMock.mockResolvedValue(['新客户品牌', ' 新客户品牌 ', 'edu', 'Barter (barter)', 'SEASONS（施信）'])
+      listShippingSheetBrandsMock.mockResolvedValue([
+        '新客户品牌', ' 新客户品牌 ', 'edu', 'Barter (barter)', 'SEASONS（施信）',
+        'ｗｍｕ', 'CENTURY  ( CDS )', 'ＲＯＳＳ',
+      ])
       await trigger.trigger('keydown', { key: 'Enter' })
       await flushPromises()
       const refreshedMenu = new DOMWrapper(document.getElementById(trigger.attributes('aria-controls'))!)
       const refreshedOptions = refreshedMenu.findAll('[role="menuitem"]')
-      expect(refreshedOptions.map(option => option.text())).toEqual(['新客户品牌', ...options.map(option => option.text())])
+      expect(refreshedOptions.map(option => option.text())).toEqual(['新客户品牌'])
       expect(listShippingSheetBrandsMock).toHaveBeenLastCalledWith('huaxing')
       await refreshedOptions[0]!.trigger('click')
       expect(brandField.get('input').element.value).toBe('新客户品牌')

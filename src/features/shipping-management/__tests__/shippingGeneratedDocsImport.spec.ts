@@ -619,10 +619,10 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     }
     await pickBrand('已保存客户')
     expect(input('品牌').element.value).toBe('已保存客户')
-    await pickBrand('TMAX')
+    await brandField.get('input').setValue('TMAX')
     expect(input('品牌').element.value).toBe('TMAX')
     await input('品牌').setValue('行内品牌')
-    await pickBrand('EDU')
+    await brandField.get('input').setValue('EDU')
     expect(brandField.get('input').element.value).toBe('EDU')
 
     await wrapper.findAll('button').find((button) => button.text() === '导出发货表')!.trigger('click')

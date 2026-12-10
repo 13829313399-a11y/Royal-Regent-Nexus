@@ -104,7 +104,7 @@
 
 盐田散货 W 车的「表格名称」默认由运输公司和出港口生成，手填后随邮件资料导入和草稿导出保留。Excel 主表头按保存的名称、入仓号和车辆资料生成。打开历史车货单时，如存档表头与当前记录生成的表头不同，打开重新生成的副本，保留原存档。[页面标题规则](../../src/features/shipping-management/truckTableName.ts) · [历史文件打开](../../backend/app/services/shipping_autogen.py)
 
-华兴的「SO排出货单」和「车的出货单」在出货单表头共用品牌选择。品牌支持手填和下拉选择。下拉框打开时读取华兴已保存的 DK、W217 和车货单表头品牌，与预设客户名单去重后显示。盐田散货 W 车编辑表头品牌时，导出的品牌备注及沿用表头品牌的明细行同步更新，各行可单独填写品牌。[品牌选择](../../src/features/shipping-management/ShippingBrandField.vue) · [已保存品牌](../../backend/app/services/shipping_autogen.py)
+华兴的「SO排出货单」和「车的出货单」在出货单表头共用品牌选择。品牌支持手填和下拉选择。下拉框打开时读取华兴已保存的 DK、W217 和车货单表头品牌，去重并过滤指定候选后显示。候选清理涉及 ROSS、WMU、CENTURY (CDS) 和曾用作品牌候选的固定洋行名单。历史单据上的品牌继续显示并可手填。盐田散货 W 车编辑表头品牌时，导出的品牌备注及沿用表头品牌的明细行同步更新，各行可单独填写品牌。[品牌选择](../../src/features/shipping-management/ShippingBrandField.vue) · [已保存品牌](../../backend/app/services/shipping_autogen.py)
 
 <a id="shipping-so-w217"></a>
 ## 华兴 SO 排出货单 W217 车

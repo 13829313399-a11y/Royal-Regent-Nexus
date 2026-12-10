@@ -17,10 +17,11 @@ const savedBrands = ref<string[]>([])
 const brandLoadState = ref<'ready' | 'loading' | 'failed'>('ready')
 let latestRequest = 0
 
-const huaxingBrands = [
+const hiddenBrands = [
+  'ROSS', 'WMU', 'CENTURY (CDS)',
   '360', '彩星', '迪士尼', '施信', '银辉', 'EDU', 'MMI', 'TMAX',
   'Barter', 'BuzzBee', 'Dickie', 'MAXX', 'Shushupapa', 'ZURU',
-] as const
+]
 
 const brandAliases = new Map([
   ['caixing', '彩星'], ['彩星(caixing)', '彩星'],
@@ -34,19 +35,20 @@ function brandKey(name: string) {
   const key = name.normalize('NFKC').trim().toLowerCase()
     .replace(/\s+/g, ' ').replace(/\s*\(\s*/g, '(').replace(/\s*\)/g, ')')
   const repeatedName = key.match(/^(.+)\(\1\)$/)
-  return repeatedName?.[1] ?? brandAliases.get(key) ?? key
+  const nameKey = repeatedName?.[1] ?? key
+  return brandAliases.get(nameKey) ?? nameKey
 }
 
+const hiddenBrandKeys = hiddenBrands.map(brandKey)
 const selectedBrandKey = computed(() => brandKey(brand.value))
 const brandOptions = computed(() => {
-  const seen = new Set(huaxingBrands.map(brandKey))
-  const additional = savedBrands.value.filter((name) => {
+  const seen = new Set(hiddenBrandKeys)
+  return savedBrands.value.filter((name) => {
     const key = brandKey(name)
     if (!key || seen.has(key)) return false
     seen.add(key)
     return true
   })
-  return [...additional, ...huaxingBrands]
 })
 
 async function refreshSavedBrands(open: boolean) {
@@ -95,13 +97,16 @@ async function refreshSavedBrands(open: boolean) {
           <DropdownMenuLabel v-if="brandLoadState !== 'ready'" class="text-[11px] font-normal text-slate-500">
             {{ brandLoadState === 'loading' ? '正在读取已保存品牌…' : '已保存品牌暂未更新' }}
           </DropdownMenuLabel>
+          <DropdownMenuLabel v-else-if="!brandOptions.length" class="text-[11px] font-normal text-slate-500">
+            暂无可选品牌，可手填
+          </DropdownMenuLabel>
           <DropdownMenuItem
             v-for="option in brandOptions"
             :key="option"
             class="justify-between px-2 py-1.5 text-[12px]"
             @select="brand = option"
           >
-            <span class="min-w-0 break-words">{{ option === '施信' ? '施信（SEASONS）' : option }}</span>
+            <span class="min-w-0 break-words">{{ option }}</span>
             <Check v-if="selectedBrandKey === brandKey(option)" class="size-3.5 text-emerald-700" aria-hidden="true" />
           </DropdownMenuItem>
         </DropdownMenuContent>
