@@ -510,6 +510,7 @@ def test_workbench_template_import_requires_bound_factory_and_write_permissions(
     from app.services.qc_inspection_schedule_excel import schedule_workbook
 
     with make_client(monkeypatch) as client:
+        monkeypatch.setattr(importlib.import_module('app.services.qc_inspection_intake'), 'business_today', lambda: '2026-11-20')
         calls = install_upstream(monkeypatch)
         # The private example is not installed in this environment.
         monkeypatch.setattr(importlib.import_module('app.api.qc_department'), 'ASSETS', tmp_path)
