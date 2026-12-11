@@ -72,7 +72,7 @@ const modules = computed(() =>
           @click="segment(s.id)"
         />
       </div>
-      <div class="nc-legend">
+      <div class="nc-legend" role="group" aria-label="按待办责任筛选">
         <Button
           v-for="s in segments"
           :key="s.id"
@@ -96,6 +96,7 @@ const modules = computed(() =>
         size="xs"
         :variant="query.factory_scope === 'authorized' ? 'soft' : 'ghost'"
         :aria-pressed="query.factory_scope === 'authorized'"
+        title="恢复全部授权厂区"
         @click="emit('change', { factory: undefined })"
         >全部授权</Button
       ><Button

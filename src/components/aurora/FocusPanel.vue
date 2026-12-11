@@ -3,8 +3,10 @@ import { computed, ref, watch } from 'vue'
 import { ArrowRight, ChevronRight, CircleCheck, Clock3, ListChecks, RefreshCw } from '@lucide/vue'
 import { useWorkCenterStore } from '@/stores/workCenter'
 import { workHealth, workEmptyState } from '@/features/work-center/health'
-import { isSnoozed } from '@/features/work-center/time'
+import { aging, isSnoozed, recentActivityTime } from '@/features/work-center/time'
+import { entryProgress, entryTitle, factoryLabel, moduleMeta } from '@/features/work-center/metadata'
 import { useWorkActions } from '@/features/work-center/useWorkActions'
+import { formatBusinessDateTime } from '@/lib/dateTime'
 import type { WorkEntry } from '@/features/work-center/types'
 defineProps<{ enabled: boolean }>()
 const center = useWorkCenterStore(),
@@ -20,31 +22,32 @@ const items = computed(
       )
       .slice(0, 5) ?? [],
 )
+const rows = computed(() => items.value.map(item => {
+  const serverTime = snap.value?.context.server_time
+  return {
+    item,
+    title: entryTitle(item),
+    attribution: [...new Set([factoryLabel(item), moduleMeta(item.module).label, item.department_label].filter(Boolean))].join(' · '),
+    progress: entryProgress(item),
+    updated: recentActivityTime(item, serverTime),
+    overdue: aging(item, serverTime).tone === 'overdue',
+  }
+}))
+const shortcuts = computed(() => [
+  { label: '今日进展', count: snap.value?.summary.recent_activity_total, query: { view: 'activity' } },
+  { label: '未读知会', count: snap.value?.summary.info_unread_total, query: { view: 'info', unread: '1' } },
+  { label: '我在等待', count: snap.value?.summary.waiting_total, query: { view: 'waiting' } },
+].filter(item => !!item.count))
 watch(
   () => items.value[0]?.id,
   () => {
     showRest.value = false
   },
 )
-function factory(row: WorkEntry) {
-  const a = row.source_factory,
-    b = row.execution_factory
-  return a && b && a.id !== b.id ? a.label + ' → ' + b.label : a?.label || b?.label || '集团'
-}
 function activate(row: WorkEntry) {
   if (items.value.includes(row)) void actions.open(row)
 }
-const stamp = computed(() => {
-  const at = Date.parse(snap.value?.health.as_of ?? '')
-  return Number.isFinite(at)
-    ? new Date(at).toLocaleString('zh-CN', {
-        month: 'numeric',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    : ''
-})
+const stamp = computed(() => formatBusinessDateTime(snap.value?.health.as_of, { fallback: '' }).slice(5))
 </script>
 <template>
   <section class="av-panel av-focus" aria-labelledby="av-focus-title">
@@ -56,6 +59,13 @@ const stamp = computed(() => {
     </header>
     <p v-if="!enabled" class="av-message">事项汇总未启用，请从顶栏查看通知。</p>
     <template v-else>
+      <nav v-if="shortcuts.length" class="av-focus-shortcuts" aria-label="我的待办快捷视图">
+        <RouterLink
+          v-for="shortcut in shortcuts"
+          :key="shortcut.label"
+          :to="{ path: '/notifications', query: shortcut.query }"
+          >{{ shortcut.label }} <b>{{ shortcut.count }}</b></RouterLink>
+      </nav>
       <div v-if="center.error || health" class="av-notice" role="status">
         <strong>{{ center.error || health?.title }}</strong>
         <p>{{ health?.description }}</p>
@@ -65,17 +75,18 @@ const stamp = computed(() => {
       <div v-if="!snap && !center.error" role="status" class="av-loading">
         正在同步事项…<i v-for="i in 4" :key="i" />
       </div>
-      <ul v-else-if="items.length" id="st-tasks" class="av-tasks" :class="{ 'st-expanded': showRest }">
-        <li v-for="(item, index) in items" :key="item.id">
-          <button @click="activate(item)">
-            <i :data-priority="item.priority" aria-hidden="true" />
+      <ul v-else-if="rows.length" id="st-tasks" class="av-tasks" :class="{ 'st-expanded': showRest }">
+        <li v-for="(row, index) in rows" :key="row.item.id">
+          <button @click="activate(row.item)">
+            <i :data-priority="row.item.priority" aria-hidden="true" />
             <span v-if="index === 0" class="st-next">优先查看</span>
-            <span
-              >{{ item.title
-              }}<small>{{ factory(item) }} · {{ item.stage_label || item.department_label }}</small></span
-            >
-            <em v-if="item.priority === 'urgent'" :title="item.priority_reasons.join(' · ')">紧急</em>
-            <em v-else-if="item.priority === 'high'" class="av-important">优先</em>
+            <span class="av-task-copy">
+              <strong>{{ row.title }}</strong>
+              <small>{{ row.attribution }} · {{ row.progress }}<template v-if="row.updated.text"> · <time :datetime="row.updated.dateTime" :title="row.updated.exact">{{ row.updated.text }}</time></template></small>
+            </span>
+            <em v-if="row.overdue" class="av-overdue" :title="row.item.priority_reasons.join(' · ')">逾期</em>
+            <em v-else-if="row.item.priority === 'urgent'" :title="row.item.priority_reasons.join(' · ')">紧急</em>
+            <em v-else-if="row.item.priority === 'high'" class="av-important">优先</em>
             <span v-if="index === 0" class="st-open">查看事项 <ArrowRight :size="16" /></span>
             <ChevronRight v-else :size="16" />
           </button>

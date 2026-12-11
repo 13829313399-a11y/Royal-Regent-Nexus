@@ -1,14 +1,16 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { workCenterApi } from '@/api/workCenter'
 import WorkEntryRow from '../WorkEntryRow.vue'
 import WorkEntryDetail from '../WorkEntryDetail.vue'
 import WorkCenterHealth from '../WorkCenterHealth.vue'
 import { workHealth, workEmptyState, verificationCount } from '../health'
 import { entryRoute } from '../routes'
 import type { WorkEntry, WorkSnapshot } from '../types'
-import { aging, customSnooze, snoozePresets } from '../time'
-import { workflow } from '../metadata'
+import { aging, customSnooze, recentActivityTime, snoozePresets } from '../time'
+import { entryTitle, stageLabel, workflow } from '../metadata'
 
 vi.mock('@/api/workCenter', () => ({ workCenterApi: { events: vi.fn().mockResolvedValue({ items: [], next_cursor: null }) } }))
 const entry: WorkEntry = {
@@ -57,6 +59,22 @@ describe('time and workflow presentation', () => {
     expect(workflow({...entry,module:'position_reviews',stage_code:'position_review'})?.current).toBe(1)
     for (const v of [{kind:'info' as const},{stage_code:'unknown'},{lifecycle:'resolved' as const}]) expect(workflow({...entry,...v})).toBeNull()
   })
+  it('formats real actions and references without duplicating the source title', () => {
+    const position = { ...entry, module: 'position_reviews', title: 'kk', reference_label: 'kk', stage_code: 'position_review' }
+    expect(entryTitle(position)).toBe('核对岗位与权限 · kk')
+    expect(stageLabel(position)).toBe('待核对')
+    expect(entryTitle({ ...position, title: '核对岗位与权限 · kk' })).toBe('核对岗位与权限 · kk')
+    expect(entryTitle({ ...entry, module: 'molding', title: '审核啤办单', reference_label: 'MS-2026018' })).toBe('审核啤办单 · MS-2026018')
+  })
+  it('keeps Shanghai update time separate from the waiting interval', () => {
+    const data = { ...entry, updated_at: '2026-09-29T16:05:10Z' }
+    expect(recentActivityTime(data, '2026-09-29T16:05:22Z')).toMatchObject({ text: '刚刚', exact: '2026-09-30 00:05:10（上海时间）' })
+    expect(recentActivityTime(data, '2026-09-29T16:21:00Z').text).toBe('15 分钟前')
+    expect(recentActivityTime(data, '2026-09-30T01:00:00Z').text).toBe('今日 00:05')
+    expect(recentActivityTime(data, '2026-09-30T18:00:00Z').text).toBe('昨日 00:05')
+    expect(recentActivityTime(data, '2026-10-02T18:00:00Z').text).toBe('09-30')
+    expect(aging(data, '2026-10-02T18:00:00Z').text).toBe('已等待 3 天')
+  })
 })
 
 describe('readable account request previews', () => {
@@ -73,7 +91,7 @@ describe('readable account request previews', () => {
     expect(wrapper.text()).toContain('工程技术员')
     expect(wrapper.text()).toContain('2026-09-29 09:30 提交')
     expect(wrapper.text()).not.toContain('registration-opaque-id')
-    expect(wrapper.get('.nc-row-heading strong').text()).toBe('张三（zhangsan）')
+    expect(wrapper.get('.nc-row-heading strong').text()).toBe('审核注册申请 · 张三（zhangsan）')
     expect(wrapper.text()).not.toContain('请核对申请组织')
     const trigger = wrapper.get('[data-work-entry]')
     await trigger.trigger('click')
@@ -83,15 +101,29 @@ describe('readable account request previews', () => {
     expect(selections?.[0]?.[0]).toBe(entry.id)
     expect(selections?.[0]?.[1]).toBe(trigger.element)
   })
-  it('puts readable request details before responsibility explanation and formats business time', async () => {
-    const wrapper = mount(WorkEntryDetail, { props: { entry }, global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } } })
+  it('shows responsibility, current progress and historical actors from sources', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] })
+    const data = { ...entry, latest_activity: { summary: '张工 核对了岗位', actor_name: '张工', occurred_at: '2026-09-29T02:30:00Z', kind: 'action' as const } }
+    vi.mocked(workCenterApi.events).mockResolvedValueOnce({ next_cursor: 'before', items: [
+      { id: 'history-1', occurred_at: '2026-09-29T02:01:00Z', summary: '提出补充说明', actor_name: '李工', kind: 'comment' },
+    ] }).mockResolvedValueOnce({ next_cursor: null, items: [{ id: 'history-2', occurred_at: null, summary: '提交申请' }] })
+    const wrapper = mount(WorkEntryDetail, { props: { entry: data }, global: { plugins: [router] } })
     await flushPromises()
     const text = wrapper.text()
     expect(text).toContain('13800000000')
     expect(text).toContain('2026-09-29 09:30')
     expect(text).toContain('申请详情')
-    expect(text).not.toContain('为什么需要我')
+    expect(wrapper.get('.nc-why').text()).toContain(entry.why_me)
+    expect(wrapper.get('.nc-latest').text()).toContain('张工 · 核对了岗位')
+    expect(wrapper.get('.nc-latest').text().match(/张工/g)).toHaveLength(1)
+    expect(wrapper.get('.nc-timeline time').text()).toBe('2026-09-29 10:01（上海时间）')
+    expect(wrapper.get('.nc-timeline').text()).toContain('李工 · 提出补充说明')
     expect(text).not.toContain('registration-opaque-id')
+    await wrapper.findAll('button').find(button => button.text() === '加载更早经过')!.trigger('click')
+    await flushPromises()
+    expect(workCenterApi.events).toHaveBeenLastCalledWith(entry.id, 'before')
+    expect(wrapper.findAll('.nc-timeline li')).toHaveLength(2)
+    wrapper.unmount()
   })
   it.each(['*', 'group-management', 'group'])('opens global account requests from organization %s', factory => {
     const value = structuredClone(entry)

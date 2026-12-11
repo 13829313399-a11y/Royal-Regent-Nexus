@@ -3,10 +3,31 @@ import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useMessagingStore } from '@/stores/messaging'
+import type { Conversation } from '@/api/collaboration'
 const mocks = vi.hoisted(() => ({ get: vi.fn(), stream: vi.fn() }))
 vi.mock('@/api/collaboration', () => ({ collaborationApi: { get: mocks.get } }))
 vi.mock('../stream', () => ({ consumeStream: mocks.stream }))
 afterEach(() => vi.restoreAllMocks())
+
+it('keeps a single conversation when a direct link and initial list load overlap', async () => {
+  setActivePinia(createPinia())
+  vi.resetAllMocks()
+  useAuthStore().applySession({ id: 'alice', username: 'alice', display_name: 'alice', roles: [], permissions: [], grants: [], factory_scopes: [], department_scopes: [], force_password_change: false })
+  const store = useMessagingStore()
+  store.bind('alice:1')
+  let finish = (_conversation: Conversation) => {}
+  mocks.get.mockImplementation((path: string) => path === '/conversations/cid'
+    ? new Promise<Conversation>(resolve => { finish = resolve })
+    : Promise.resolve(path.endsWith('/messages') ? { items: [] } : {}))
+  const current = { id: 'cid', revision: 2 } as Conversation
+  const selection = store.select('cid')
+  store.conversations = [current]
+  finish({ ...current, revision: 1 })
+  await selection
+  expect(store.conversations).toEqual([current])
+  expect(store.selected).toEqual(current)
+  store.bind('')
+})
 
 it.each(['handshake', 'poll'])('bootstraps automatically after an expired cursor in %s', async mode => {
   setActivePinia(createPinia()); vi.resetAllMocks()

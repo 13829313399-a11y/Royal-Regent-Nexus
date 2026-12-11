@@ -8,14 +8,14 @@ import math
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import Float, and_, case, exists, false, func, literal, or_, select, true, union_all
-from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy import DateTime, and_, case, cast, exists, func, literal, null, or_, select, true, union_all
 
 from app.core.time import parse_business_timestamp, BUSINESS_TIME_ZONE
 from app.models.auth import EmployeeProfile
 from app.models.work_center import WorkCenterEntry as Entry, WorkCenterEvent, WorkCenterUserState as State, WorkCenterPreferences
+from app.services.work_center.activity import latest_by_subject, source_events, subject
 from app.services.work_center.registry import AccountVisibility, COVERAGE, current_query, scoped
+from app.services.work_center.timestamps import Epoch, StoredEpoch
 from app.models.carton_procurement import CartonSupplier
 from app.models.carton_supplier_portal import SupplierShipment, SupplierShipmentLine, SupplierShipmentUnmatchedLine
 from app.models.molding_sample import MoldingSampleOrder
@@ -23,27 +23,6 @@ from app.models.position_review import PositionReview
 
 MODULE_LABELS = {"molding": "啤办", "internal_quote": "内部报价", "account_requests": "账户申请",
                  "carton_supplier": "供应商送货", "identity": "任职知会", "position_reviews": "岗位核对"}
-
-
-class Epoch(FunctionElement):
-    type = Float()
-    inherit_cache = True
-
-
-@compiles(Epoch, "sqlite")
-def sqlite_epoch(element, compiler, **kw):
-    value = compiler.process(list(element.clauses)[0], **kw)
-    # Offset-less legacy values are business wall time. Explicit ISO offsets
-    # and Z are already handled by julianday.
-    return f"((julianday({value}) - 2440587.5) * 86400 - CASE WHEN upper(substr({value}, -1)) = 'Z' OR instr(substr({value}, 20), '+') > 0 OR instr(substr({value}, 20), '-') > 0 THEN 0 ELSE 28800 END)"
-
-
-@compiles(Epoch, "postgresql")
-def postgres_epoch(element, compiler, **kw):
-    value = compiler.process(list(element.clauses)[0], **kw)
-    return (f"CASE WHEN {value} IS NULL OR {value} = '' THEN NULL "
-            f"WHEN {value} ~ '([Zz]|[+-][0-9]{{2}}:[0-9]{{2}})$' THEN extract(epoch FROM CAST({value} AS timestamptz)) "
-            f"ELSE extract(epoch FROM (CAST({value} AS timestamp) AT TIME ZONE 'Asia/Shanghai')) END")
 
 
 def now():
@@ -88,8 +67,10 @@ def history_visibility(user, e, account_visibility):
     quote = exists(select(Q.id).where(Q.id == e.entity_id, scoped(user, Q.factory_id, "internal_quote:read", ALL_QUOTE_DEPARTMENTS, duty=False)))
     shipment = exists(select(S.id).where(S.id == e.entity_id, and_(*(scoped(user, S.factory_id, p, ("pmc-warehouse", "carton"), duty=False)
         for p in ("carton_procurement:read", "carton_procurement:receipt_write", "carton_procurement:inventory_write")))))
-    registration = exists(select(R.id).where(R.id == e.entity_id, R.id.in_(account_visibility.registration_ids)))
-    reset = exists(select(P.id).where(P.id == e.entity_id, P.id.in_(account_visibility.reset_ids)))
+    stage = e.evidence["stage"].as_string()
+    registration = and_(stage == "registration", exists(select(R.id).where(R.id == e.entity_id, R.id.in_(account_visibility.registration_ids))))
+    reset = and_(stage.in_(("password_reset", "password_reset_claim")),
+                 exists(select(P.id).where(P.id == e.entity_id, P.id.in_(account_visibility.reset_ids))))
     return or_(and_(e.module == "molding", mold), and_(e.module == "internal_quote", quote),
                and_(e.module == "carton_supplier", shipment), and_(e.module == "account_requests", or_(registration, reset)))
 
@@ -108,16 +89,21 @@ def authorized_rows(db, user):
                        for name in current.c.keys())).select_from(Entry.__table__.outerjoin(current, current.c.id == e.id)).where(
                            e.kind == "task", e.lifecycle.in_(("resolved", "cancelled", "superseded")),
                            history_visibility(user, e, account_visibility), current.c.id.is_(None))
-    all_rows = (select(current) if degraded
-                else union_all(select(current), history)).subquery("visible_work")
+    live = select(current, literal(False).label("stored_history"))
+    all_rows = (live if degraded else union_all(live, history.add_columns(literal(True)))).subquery("visible_work")
     epoch, viewer_key = context(db, user)
+    history_changed = case((all_rows.c.stored_history, func.coalesce(Entry.resolved_at, Entry.updated_at)))
+    opened_epoch = Epoch(all_rows.c.opened)
+    activity_epoch = func.coalesce(StoredEpoch(history_changed),
+        Epoch(func.coalesce(func.nullif(all_rows.c.updated, ""), all_rows.c.opened)), opened_epoch, 0)
     joined = select(all_rows, func.coalesce(Entry.content_version, all_rows.c.content_version).label("version"),
                     func.coalesce(Entry.attention_version, 0).label("attention"), Entry.resolution_reason,
                     func.coalesce(State.read_version, 0).label("read_version"), State.snoozed_until,
                     State.snoozed_attention_version, State.archived_at, State.pinned_at,
                     func.coalesce(State.state_version, 0).label("state_version"),
                     func.coalesce(State.following, True).label("following"),
-                    func.coalesce(Epoch(all_rows.c.opened), 0).label("opened_epoch"),
+                    func.coalesce(opened_epoch, 0).label("opened_epoch"), history_changed.label("history_changed_at"),
+                    activity_epoch.label("activity_epoch"),
                     Epoch(case((func.length(all_rows.c.due) == 10, all_rows.c.due + " 23:59:59"), else_=all_rows.c.due)).label("due_epoch")
                     ).outerjoin(Entry, Entry.id == all_rows.c.id).outerjoin(State, and_(State.entry_id == all_rows.c.id,
                         State.user_id == user.id, State.employment_epoch == epoch)).subquery("personal_work")
@@ -133,50 +119,64 @@ def flags(rows, user, clock):
     return dict(actionable_total=actionable, assigned_total=and_(actionable, c.assignee == user.id),
                 team_queue_total=and_(actionable, c.assignee != user.id), focus_total=and_(actionable, ~func.coalesce(snoozed, False)),
                 snoozed_total=snoozed, overdue_total=and_(actionable, c.due_epoch < clock.timestamp()),
-                info_unread_total=and_(info, unread), waiting_total=and_(c.kind == "task", ~c.can_act,
+                info_total=info, info_unread_total=and_(info, unread), waiting_total=and_(c.kind == "task", ~c.can_act,
                     c.lifecycle.in_(("open", "in_progress")), c.watcher == user.id, c.following.is_(True)))
 
 
-def decode_cursor(cursor, fingerprint):
+def decode_cursor(cursor, fingerprint, clock):
     try:
         value = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-        if value["q"] != fingerprint or len(value["k"]) != 5:
+        if value["q"] != fingerprint or not 2 <= len(value["k"]) <= 5:
             raise ValueError()
-        if any(type(x) not in (int, float) or not math.isfinite(x) for x in value["k"][:4]) or not isinstance(value["k"][4], str):
+        if any(type(x) not in (int, float) or not math.isfinite(x) for x in value["k"][:-1]) or not isinstance(value["k"][-1], str):
             raise ValueError()
-        return value["k"]
-    except (ValueError, KeyError, TypeError, UnicodeError, binascii.Error):
+        at = datetime.fromisoformat(value["at"])
+        if at.tzinfo is None or at > clock:
+            raise ValueError()
+        # SQLite binds DateTime values as wall time, like the stored UTC values.
+        return value["k"], at.astimezone(timezone.utc)
+    except (ValueError, KeyError, TypeError, UnicodeError, OverflowError, binascii.Error):
         raise HTTPException(409, "查询范围已改变，请重新载入第一页")
 
 
-def encode_cursor(fingerprint, values):
-    return base64.urlsafe_b64encode(json.dumps({"q": fingerprint, "k": values}, separators=(",", ":")).encode()).decode()
+def encode_cursor(fingerprint, values, clock):
+    return base64.urlsafe_b64encode(json.dumps({"q": fingerprint, "k": values, "at": stamp(clock)}, separators=(",", ":")).encode()).decode()
 
 
 def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q="", unread_only=False,
-             due="all", cursor=None, limit=30, selected_id=None):
+             due="all", cursor=None, limit=30, selected_id=None, sort="smart"):
     from app.services.auth import ALLOWED_FACTORY_IDS
-    if view not in {"todo", "assigned", "team", "waiting", "info", "history", "verification"}:
+    if view not in {"todo", "assigned", "team", "waiting", "info", "history", "verification", "activity"}:
         raise HTTPException(422, "事项视图无效")
+    if sort not in {"smart", "latest", "oldest"}:
+        raise HTTPException(422, "事项排序无效")
     if factory_scope != "authorized" and factory_scope not in ALLOWED_FACTORY_IDS:
         raise HTTPException(422, "厂区范围无效")
     if due not in {"all", "none", "today", "overdue"}:
         raise HTTPException(422, "期限筛选无效")
     clock = now()
     authorized, viewer_key = authorized_rows(db, user)
+    fingerprint = hashlib.sha256(json.dumps([viewer_key, view, factory_scope, module, q, unread_only, due, sort]).encode()).hexdigest()[:24]
+    values, page_clock = decode_cursor(cursor, fingerprint, clock) if cursor else (None, clock)
     # Both engines support a statement-scoped materialization fence. All
     # branches below consume the same authorized rows in the same snapshot.
     rows = select(authorized).cte("snapshot_authorized").prefix_with("MATERIALIZED")
     c, f = rows.c, flags(rows, user, clock)
-    not_overdue = or_(c.due_epoch.is_(None), c.due_epoch >= clock.timestamp())
+    now_epoch = clock.timestamp()
+    ended = c.lifecycle.in_(("resolved", "cancelled", "superseded"))
+    current_activity = or_(f["actionable_total"], f["waiting_total"], f["info_total"])
+    not_overdue = or_(c.due_epoch.is_(None), c.due_epoch >= now_epoch)
     f.update(overdue_active_total=and_(f["focus_total"], f["overdue_total"]),
              assigned_focus_total=and_(f["focus_total"], not_overdue, f["assigned_total"]),
-             team_focus_total=and_(f["focus_total"], not_overdue, f["team_queue_total"]))
+             team_focus_total=and_(f["focus_total"], not_overdue, f["team_queue_total"]),
+             history_recent_total=and_(ended, c.activity_epoch >= now_epoch - 14 * 86400),
+             recent_activity_total=and_(current_activity, c.activity_epoch >= now_epoch - 86400))
     summary_query = select(*(func.coalesce(func.sum(case((condition, 1), else_=0)), 0).label(name) for name, condition in f.items()),
         func.coalesce(func.sum(case((c.verified.is_(False), 1), else_=0)), 0).label("verification_required_total")).select_from(rows)
     conditions = {"todo": f["actionable_total"], "assigned": f["assigned_total"], "team": f["team_queue_total"],
-                  "waiting": f["waiting_total"], "info": and_(c.kind == "info", c.archived_at.is_(None)),
-                  "history": or_(c.lifecycle.in_(("resolved", "cancelled", "superseded")), c.archived_at.is_not(None)),
+                  "waiting": f["waiting_total"], "info": f["info_total"],
+                  "history": or_(ended, c.archived_at.is_not(None)),
+                  "activity": or_(current_activity, and_(ended, c.activity_epoch >= page_clock.timestamp() - 14 * 86400)),
                   "verification": and_(c.kind == "task", c.verified.is_(False))}
     query = select(rows).where(conditions[view])
     if q.strip():
@@ -185,9 +185,10 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
                                and_(c.module == "account_requests", c.entity_id.ilike(f"%{term}%", escape="\\"))))
     if unread_only:
         query = query.where(c.attention > 0, c.read_version < c.version)
-    today = clock.astimezone(BUSINESS_TIME_ZONE).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    today = page_clock.astimezone(BUSINESS_TIME_ZONE).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    page_epoch = page_clock.timestamp()
     if due == "none": query = query.where(c.due_epoch.is_(None))
-    if due == "overdue": query = query.where(c.due_epoch < clock.timestamp())
+    if due == "overdue": query = query.where(c.due_epoch < page_epoch)
     if due == "today": query = query.where(c.due_epoch >= today, c.due_epoch < today + 86400)
     # Count facets before keyset pagination. Each visible row counts once per
     # matching factory, including when source and execution are the same.
@@ -204,16 +205,27 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
         *(func.count(case((condition, 1))).label(key) for key, condition in (factory_counts | module_counts).items()),
         maintain_column_froms=True)
     query = query.where(factory_filter, module_filter)
-    # Stable keyset; neither creation IDs nor browser clocks are event cursors.
-    ordering = [case((f["snoozed_total"], 1), else_=0), case((c.due_epoch < clock.timestamp(), 0), (and_(c.due_epoch >= today, c.due_epoch < today + 86400), 1), else_=2),
-                func.coalesce(c.due_epoch, 253402300799.0), c.opened_epoch, c.id]
-    fingerprint = hashlib.sha256(json.dumps([viewer_key, view, factory_scope, module, q, unread_only, due]).encode()).hexdigest()[:24]
-    if cursor:
-        values = decode_cursor(cursor, fingerprint)
-        query = query.where(or_(*(and_(*(ordering[j] == values[j] for j in range(i)), ordering[i] > values[i]) for i in range(len(ordering)))))
+    newest = view == "activity" or sort == "latest"
+    snoozed = and_(f["actionable_total"], c.snoozed_until > page_clock, c.snoozed_attention_version == c.attention)
+    snoozed_order = case((snoozed, 1), else_=0)
+    due_order = case((c.due_epoch < page_epoch, 0), (and_(c.due_epoch >= today, c.due_epoch < today + 86400), 1), else_=2)
+    by_deadline = [func.coalesce(c.due_epoch, 253402300799.0), c.opened_epoch, c.id]
+    if newest:
+        ordering = [c.activity_epoch, c.id]
+    elif sort == "oldest":
+        ordering = by_deadline
+    elif view in {"todo", "assigned", "team"}:
+        ordering = [snoozed_order, due_order, case((due_order < 2, c.due_epoch), else_=-c.activity_epoch), c.id]
+    else:
+        ordering = [snoozed_order, due_order, *by_deadline]
+    if values is not None:
+        if len(values) != len(ordering):
+            raise HTTPException(409, "查询范围已改变，请重新载入第一页")
+        query = query.where(or_(*(and_(*(ordering[j] == values[j] for j in range(i)),
+            key < values[i] if newest else key > values[i]) for i, key in enumerate(ordering))))
     sort_names = tuple(f"sort_{index}" for index in range(len(ordering)))
     page_query = query.add_columns(*(value.label(name) for name, value in zip(sort_names, ordering)
-                                     )).order_by(*ordering).limit(limit + 1).subquery("snapshot_page")
+                                     )).order_by(*(value.desc() if newest else value for value in ordering)).limit(limit + 1).subquery("snapshot_page")
     summary_source = summary_query.subquery("snapshot_summary")
     facet_source = facet_query.subquery("snapshot_facets")
     payload_columns = (*c.keys(), *sort_names, "issue_count")
@@ -233,7 +245,7 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
     payload = union_all(*packets).subquery("snapshot_payload")
     statement = select(summary_source, facet_source, payload).select_from(
         summary_source.join(facet_source, true()).outerjoin(payload, true())
-    ).order_by(payload.c.packet, *(payload.c[name] for name in sort_names))
+    ).order_by(payload.c.packet, *(payload.c[name].desc() if newest else payload.c[name] for name in sort_names))
     result = db.execute(statement).mappings().all()
     totals = result[0]
     summary = {name: totals[name] for name in summary_source.c.keys()}
@@ -245,7 +257,8 @@ def snapshot(db, user, *, view="todo", factory_scope="authorized", module="", q=
                           for key in module_counts if totals[key]]}
     total = totals["total"]
     page = [row for row in result if row["packet"] == "page"]
-    next_cursor = encode_cursor(fingerprint, [page[limit-1][name] for name in sort_names]) if len(page) > limit else None
+    next_cursor = encode_cursor(fingerprint, [float(page[limit-1][name]) for name in sort_names[:-1]] +
+                                [page[limit-1][sort_names[-1]]], page_clock) if len(page) > limit else None
     selected_row = next((row for row in result if row["packet"] == "selected"), None)
     selected = {"id": selected_id, "state": "unavailable"} if selected_id else None
     presented = present_entries(db, [*page[:limit], *([selected_row] if selected_row else [])], user, clock)
@@ -294,6 +307,7 @@ def dto(row, user, clock):
             "priority": "urgent" if "已到业务期限" in reasons else "high" if reasons else "normal", "priority_reasons": reasons,
             "due_at": stamp(datetime.fromtimestamp(row["due_epoch"], timezone.utc)) if row["due_epoch"] else None,
             "due_source": "business" if row["due_epoch"] else None, "opened_at": stamp(row["opened"]),
+            "updated_at": stamp(row["history_changed_at"] or row["updated"]) or stamp(row["opened"]),
             "can_act_now": active, "unavailable_reason": "当前业务版本或状态需要核对，请查看源单据。" if not row["verified"] else None if active or row["kind"] == "info" else row["resolution_reason"] or "当前阶段等待其他责任人处理",
             "resolution_reason": row["resolution_reason"], "verification_state": "verified" if row["verified"] else "unverified",
             "content_version": row["version"], "attention_version": row["attention"],
@@ -416,9 +430,13 @@ def present_entries(db, rows, user, clock):
                 for stage in stages:
                     sources[(stage, request.id)] = request
     facts = page_facts(db, rows)
+    activities = latest_by_subject(db, rows, user)
     result = []
     for row in rows:
         item = dto(row, user, clock)
+        group, identifier, _ = subject(row)
+        activity = activities.get(f"{group}:{identifier}")
+        item["latest_activity"] = activity_dto(activity) if activity else None
         quote = quotes.get(row["entity_id"]) if row["module"] == "internal_quote" else None
         if quote is not None:
             item.update(quote_facts(quote))
@@ -453,33 +471,60 @@ def present_entries(db, rows, user, clock):
     return result
 
 
-def detail(db, user, entry_id):
+def detail(db, user, entry_id, *, source_only=False):
     rows, _ = authorized_rows(db, user)
     row = db.execute(select(rows).where(rows.c.id == entry_id, rows.c.kind.in_(("task", "info")))).mappings().first()
     if not row:
         raise HTTPException(404, "事项已失效或不在当前可见范围")
-    return present_entries(db, [row], user, now())[0]
+    return row if source_only else present_entries(db, [row], user, now())[0]
+
+
+def activity_dto(row):
+    actor = (row["actor_name"] or "").strip() or None
+    summary = row["summary"]
+    if actor and row["id"].startswith(("molding_audit:", "quote_audit:")):
+        summary = f"{actor} {summary}"
+    return {"occurred_at": stamp(row.get("native_at") or row["occurred"]), "summary": summary,
+            "actor_name": actor, "kind": row["kind"]}
 
 
 def events(db, user, entry_id, cursor=None, limit=5):
-    detail(db, user, entry_id)
+    entry = detail(db, user, entry_id, source_only=True)
     _, viewer_key = context(db, user)
     fingerprint = f"{viewer_key}:{entry_id}"
-    query = select(WorkCenterEvent).where(WorkCenterEvent.entry_id == entry_id)
+    business = select(source_events(db, [entry], user)).cte("entry_business_events")
+    source = select(business.c.id, business.c.occurred, cast(null(), DateTime(timezone=True)).label("native_at"), business.c.epoch,
+                    business.c.summary, business.c.actor_name, business.c.kind).where(business.c.epoch.is_not(None))
+    e = WorkCenterEvent
+    center = select(e.id, literal(None), e.occurred_at, StoredEpoch(e.occurred_at), e.safe_summary, literal(None),
+                    case((e.event_kind == "baseline", "created"), (e.event_kind.in_(("resolved", "cancelled", "superseded")), "status"),
+                         else_="action")).where(e.entry_id == entry_id,
+        or_(e.event_kind.not_in(("source_changed", "baseline")), ~exists(select(business.c.id).where(business.c.epoch.is_not(None)))))
+    timeline = union_all(source, center).subquery("entry_timeline")
+    c = timeline.c
+    query = select(timeline)
     if cursor:
         try:
             value = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-            occurred = datetime.fromisoformat(value["at"])
             if value["q"] != fingerprint or not isinstance(value["id"], str):
                 raise ValueError()
-        except (ValueError, KeyError, TypeError, UnicodeError, binascii.Error):
+            occurred = datetime.fromisoformat(value["at"])
+            if occurred.tzinfo is None:
+                raise ValueError()
+            epoch = value.get("epoch", occurred.timestamp())
+            if type(epoch) not in (float, int) or not math.isfinite(epoch):
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, UnicodeError, OverflowError, binascii.Error):
             raise HTTPException(409, "经过查询范围已改变，请重新载入")
-        query = query.where(or_(WorkCenterEvent.occurred_at < occurred,
-            and_(WorkCenterEvent.occurred_at == occurred, WorkCenterEvent.id < value["id"])))
-    rows = db.scalars(query.order_by(WorkCenterEvent.occurred_at.desc(), WorkCenterEvent.id.desc()).limit(limit + 1)).all()
-    next_cursor = base64.urlsafe_b64encode(json.dumps({"q": fingerprint, "at": stamp(rows[limit-1].occurred_at), "id": rows[limit-1].id}).encode()).decode() if len(rows) > limit else None
-    return {"items": [{"id": item.id, "occurred_at": stamp(item.occurred_at), "summary": item.safe_summary} for item in rows[:limit]],
-            "next_cursor": next_cursor}
+        query = query.where(or_(c.epoch < epoch, and_(c.epoch == epoch, c.id < value["id"])))
+    rows = db.execute(query.order_by(c.epoch.desc(), c.id.desc()).limit(limit + 1)).mappings().all()
+    items = [{"id": row["id"], **activity_dto(row)} for row in rows[:limit]]
+    next_cursor = None
+    if len(rows) > limit:
+        last = items[-1]
+        next_cursor = base64.urlsafe_b64encode(json.dumps({"q": fingerprint, "at": last["occurred_at"], "id": last["id"],
+            "epoch": float(rows[limit - 1]["epoch"])}).encode()).decode()
+    return {"items": items, "next_cursor": next_cursor}
 
 
 def patch_state(db, user, entry_id, payload):

@@ -13,6 +13,7 @@ import { useVisibleModules } from '@/composables/useVisibleModules'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { hasRoutePermissions, shouldEnforcePagePermissions } from '@/config/pageAccessPolicy'
+import { getHomeExperienceScope } from '@/lib/portalRouteScope'
 
 export const offices = departments.flatMap((d) => (isModuleDepartmentId(d.id) ? [{ ...d, id: d.id }] : []))
 export interface Launch {
@@ -58,7 +59,7 @@ const aliases: Record<string, string> = {
   'carton-procurement': 'zhixiangcaigou zxcg',
   tools: 'gongju gj',
   workbench: 'shenpi sp gongzuotai gzt',
-  notifications: 'daiban db shixiang sx',
+  notifications: '事项 待办 通知 daiban db shixiang sx tongzhi tz',
 }
 const normalize = (s: string) =>
   s
@@ -180,9 +181,9 @@ export function useCatalog() {
       to: router.resolve({
         path: '/modules/' + d.id,
         query:
-          route.name === 'shared-tool-center'
-            ? { factory: app.activeFactoryId }
-            : { ...route.query, factory: app.activeFactoryId },
+          getHomeExperienceScope(route)
+            ? { ...route.query, factory: app.activeFactoryId }
+            : { factory: app.activeFactoryId },
       }).fullPath,
       kind: 'department',
     })),

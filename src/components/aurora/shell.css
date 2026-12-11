@@ -4,8 +4,35 @@
   &::before {
     content: none;
   }
-  & .app-main {
-    padding: 24px clamp(20px, 2.1vw, 38px) 46px;
+  & > .app-shell-content > .app-main {
+    --av-main-top: 24px;
+    --av-main-bottom: 46px;
+    padding: var(--av-main-top) clamp(20px, 2.1vw, 38px) var(--av-main-bottom);
+  }
+  &[data-portal-material='collaboration'] {
+    & .app-main:has(> .connect-messages-page) {
+      --av-main-bottom: var(--av-main-top);
+    }
+    & .app-main > :is(.connect-page, .connect-messages-page) {
+      min-width: 0;
+      padding: 0;
+    }
+    & .connect-messages-page {
+      background: transparent;
+    }
+    & .connect-messages-page .connect-chat--full {
+      margin-top: 0;
+      min-height: 0;
+      height: max(320px, calc(100dvh - var(--home-topbar-height) - var(--av-main-top) - var(--av-main-bottom)));
+    }
+    & .connect-space-section[id] {
+      scroll-margin-top: calc(var(--home-topbar-height) + 12px);
+    }
+    @media (max-width: 639px) {
+      & .connect-directory-detail {
+        top: calc(var(--home-topbar-height) + 8px);
+      }
+    }
   }
   & .topbar-surface,
   & .sidebar-surface {
@@ -181,8 +208,8 @@
   &[data-home-density='compact'] .sidebar-nav-link {
     height: 36px;
   }
-  &[data-home-density='compact'] .app-main {
-    padding-top: 16px;
+  &[data-home-density='compact'] > .app-shell-content > .app-main {
+    --av-main-top: 16px;
   }
 }
 [data-home-experience='aurora-v5'] :is(.av-factory-trigger, .av-confirm) {
@@ -321,8 +348,10 @@
     & .topbar-surface a[href='/'] > span:last-child {
       display: none;
     }
-    & .app-main {
-      padding: 14px 12px 30px;
+    & > .app-shell-content > .app-main {
+      --av-main-top: 14px;
+      --av-main-bottom: 30px;
+      padding-inline: 12px;
     }
     & .topbar-surface > div:first-child {
       min-height: 58px;

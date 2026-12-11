@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import TopBar from '../TopBar.vue'
 import { useAuthStore } from '@/stores/auth'
 import type { AuthEffectiveAccess, AuthGrantScopeMode, AuthzMode } from '@/api/auth'
@@ -24,7 +24,6 @@ const systemApiMock = vi.hoisted(() => ({
 }))
 
 const mountedWrappers: Array<ReturnType<typeof mount>> = []
-vi.mock('@/components/notifications/NotificationCenter.vue', () => import('@/components/notifications/LegacyNotificationCenter.vue'))
 
 vi.mock('vue-router', () => ({
   RouterLink: {
@@ -143,6 +142,9 @@ function mountTopBar() {
 }
 
 describe('TopBar notifications', () => {
+  beforeAll(async () => {
+    await import('@/components/notifications/LegacyNotificationCenter.vue')
+  })
   beforeEach(() => {
     // This suite retains rollback-component behavior. The new center is covered
     // by workCenter.spec.ts and the new component/API regression suites.

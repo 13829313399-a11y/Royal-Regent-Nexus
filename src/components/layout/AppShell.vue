@@ -10,6 +10,7 @@ import { getPortalScope, resolvePortalShellAttribute } from '@/lib/portalRouteSc
 import { createHomeAppearance, homeAppearanceKey, homeSearchKey } from '@/composables/useHomeAppearance'
 import RouteMotionHost from '@/features/route-motion/RouteMotionHost.vue'
 import { useRouteMotionHost } from '@/features/route-motion/useRouteMotionHost'
+import { useWorkCenterShortcuts } from '@/features/work-center/useWorkCenterShortcuts'
 import '@/components/portal/styles/portal.css'
 import '@/components/portal/styles/portal-shell.css'
 import '@/components/portal/styles/home-prism.css'
@@ -22,8 +23,8 @@ import '@/components/aurora/dashboard-backdrop.css'
 import { commandKey, navigationScope, auroraKey } from '@/components/aurora/scope'
 const CommandPalette = defineAsyncComponent(() => import('@/components/aurora/CommandPalette.vue'))
 const route = useRoute()
-const homeScope = computed(() => navigationScope(route))
-const aurora = computed(() => homeScope.value !== null)
+const shellScope = computed(() => navigationScope(route))
+const aurora = computed(() => shellScope.value !== null)
 provide(auroraKey, aurora)
 const palette = ref<{ show: (trigger: HTMLElement) => void }>()
 provide(commandKey, (trigger) => palette.value?.show(trigger))
@@ -48,6 +49,13 @@ provide(homeSearchKey, searchRequest)
 const topbarHeight = ref(72)
 usePresenceHeartbeat()
 const isMobileNavigationOpen = ref(false)
+const focusWorkSearch = useWorkCenterShortcuts((key) => {
+  if (key !== '/' || shellScope.value !== 'work-center' || isMobileNavigationOpen.value) return false
+  const search = standardSurface.value?.querySelector<HTMLInputElement>('[data-work-search]')
+  if (!search || document.querySelector('[data-reka-popper-content-wrapper]')) return false
+  search.focus()
+  return true
+})
 let releaseNavigationScrollLock: BodyScrollLockRelease | null = null
 let desktopMediaQuery: MediaQueryList | null = null
 
@@ -94,12 +102,14 @@ function closeNavigationAtDesktop(event: MediaQueryListEvent) {
 
 onMounted(() => {
   document.addEventListener('keydown', closeNavigationOnEscape)
+  document.addEventListener('keydown', focusWorkSearch)
   desktopMediaQuery = window.matchMedia('(min-width: 1024px)')
   desktopMediaQuery.addEventListener('change', closeNavigationAtDesktop)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', closeNavigationOnEscape)
+  document.removeEventListener('keydown', focusWorkSearch)
   desktopMediaQuery?.removeEventListener('change', closeNavigationAtDesktop)
   releaseNavigationScrollLock?.()
   releaseNavigationScrollLock = null
@@ -115,11 +125,11 @@ onBeforeUnmount(() => {
     class="app-shell"
     :data-portal-shell="portalShellAttribute"
     :data-home-experience="aurora ? 'aurora-v5' : undefined"
-    :data-portal-material="homeScope ?? undefined"
+    :data-portal-material="shellScope ?? undefined"
     :data-rail="(aurora && collapsed) || undefined"
-    :data-home-motion="homeScope ? effectiveMotion : undefined"
-    :data-home-density="homeScope ? density : undefined"
-    :style="homeScope ? { '--home-topbar-height': `${topbarHeight}px` } : undefined"
+    :data-home-motion="aurora ? effectiveMotion : undefined"
+    :data-home-density="aurora ? density : undefined"
+    :style="aurora ? { '--home-topbar-height': `${topbarHeight}px` } : undefined"
   >
     <a
       href="#app-content"
@@ -129,8 +139,8 @@ onBeforeUnmount(() => {
     </a>
     <TopBar
       :navigation-open="isMobileNavigationOpen"
-      :home-scope="homeScope"
-      @home-search="homeScope === 'department' && searchRequest++"
+      :home-scope="shellScope"
+      @home-search="shellScope === 'department' && searchRequest++"
       @height-change="topbarHeight = $event"
       @toggle-navigation="isMobileNavigationOpen = !isMobileNavigationOpen"
     />

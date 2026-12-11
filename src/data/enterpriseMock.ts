@@ -11,6 +11,7 @@ import {
   FileStack,
   FileText,
   GitBranch,
+  Inbox,
   LayoutDashboard,
   Network,
   PackageCheck,
@@ -506,6 +507,9 @@ export const navigationGroups: NavigationGroup[] = [
   {
     label: 'CROSS FACTORY',
     items: [
+      ...(import.meta.env.VITE_WORK_CENTER_ENABLED !== 'false'
+        ? [{ label: '事项工作台', to: '/notifications', icon: Inbox }]
+        : []),
       { label: '跨厂区审批', to: '/workbench', icon: GitBranch },
       { label: '异常与预警', to: '/workbench', icon: AlertTriangle },
       { label: '权限与组织', to: '/system/users', icon: Users, permissions: ['system:user_manage'] },
