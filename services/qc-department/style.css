@@ -754,18 +754,16 @@ input:disabled { opacity: .55; cursor: not-allowed; }
   padding:5px 10px;
   border-radius:11px;
   cursor:pointer;
-  transition:color 160ms ease,transform 120ms ease;
+  transition:color 160ms ease,scale 110ms ease-out;
   -webkit-tap-highlight-color:transparent;
 }
 .report-period-switch > button[aria-pressed="true"] { color:var(--text-hi);font-weight:600; }
 .report-period-switch > button:hover { color:var(--text-hi); }
-.report-period-switch > button:active { transform:scale(.96); }
 .report-period-switch > button:focus-visible { outline:2px solid var(--accent);outline-offset:2px; }
 .report-period-switch > [hidden] { display:none!important; }
 @media(pointer:coarse) { .report-period-switch > button { min-height:44px; } }
 @media(prefers-reduced-motion:reduce) {
   .report-period-switch > button { transition:none; }
-  .report-period-switch > button:active { transform:none; }
 }
 @media print {
   .report-type-slot { display: none !important; }
@@ -3455,7 +3453,7 @@ body.qc-liquid-glass {
   --sidebar-w: 224px;
   --radius: 9px;
   --radius-lg: 14px;
-  --trans: background-color 160ms cubic-bezier(.2,.8,.2,1), border-color 160ms cubic-bezier(.2,.8,.2,1), box-shadow 160ms cubic-bezier(.2,.8,.2,1);
+  --trans: background-color 160ms cubic-bezier(.2,.8,.2,1), border-color 160ms cubic-bezier(.2,.8,.2,1), box-shadow 160ms cubic-bezier(.2,.8,.2,1), scale 110ms ease-out;
   --bg-base: #151c28; --bg-panel: #202a39; --bg-card: #222d3d; --bg-hover: #2d3b50; --bg-input: #192332;
   --border: #3a485d; --border-hi: #64758d;
   --text-hi: #f1f5fc; --text-main: #d0dbea; --text-dim: #a6b6ca; --text-muted: #9caec4;

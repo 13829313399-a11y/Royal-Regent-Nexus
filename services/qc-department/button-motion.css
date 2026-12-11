@@ -1,0 +1,19 @@
+/* Shared by the Nexus shell and its independently rendered workspaces. */
+@media screen and (prefers-reduced-motion: no-preference) {
+  :where(
+    button, input:is([type="button"], [type="submit"], [type="reset"], [type="image"]),
+    [role="button"], [role="tab"], [data-slot="button"], a.nav-item, a[data-route-entry-id],
+    nav a[href], a.btn, label:has(> input[type="file"]:enabled)
+  ):not(:disabled, [aria-disabled="true"], [data-disabled], [inert] *,
+        [aria-disabled="true"] *, [data-rr-local-button="off"], [data-home-motion="off"] *,
+        [data-motion="off"] *, [data-motion="paused"] *) {
+    @layer rr-button-feedback {
+      transition: scale 110ms ease-out;
+    }
+    /* Use individual scale so positioned controls keep their translate/rotate. */
+    @media (hover: hover) and (pointer: fine) {
+      &:hover { scale: 1.03; }
+    }
+    &:active { scale: .92; }
+  }
+}
