@@ -758,7 +758,7 @@ describe('cutting read-only workspaces',()=>{
     expect(router.resolve(link('复核计划')).query).toMatchObject({focus_kind:'task',focus_id:'task-1'})
     const readiness=router.resolve(link('核定执行条件'))
     expect(readiness.path).toBe('/modules/production/cutting/planning')
-    expect(readiness.query).toEqual({factory:'huakang-c',line_id:'line-1',month:'2026-10',day:'2026-10-10'})
+    expect(readiness.query).toEqual({factory:'huakang-c',line_id:'line-1',month:'2026-10',day:'2026-10-10',plan_action:'readiness'})
   })
   it('refreshes inventory after a write without clearing its filters',async()=>{
     vi.mocked(workspaceApi.inventory).mockResolvedValue({...empty,units:{}})

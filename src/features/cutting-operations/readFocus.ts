@@ -13,7 +13,7 @@ export function trackReadFocus(event?: Event, fromAction = false) {
   return trackFocus(origin)
 }
 
-function trackFocus(origin:HTMLElement) {
+export function trackFocus(origin = document.activeElement instanceof HTMLElement ? document.activeElement : document.body) {
   const tracker = new AbortController()
   const options = { signal: tracker.signal }
   const cancel = () => tracker.abort()
@@ -66,8 +66,7 @@ export function watchScheduleReturnFocus(router:Router) {
     const scope=readScheduleBucket(detail.query)
     if(!scope||detail.path!==`${CUTTING_BASE}/planning`||
       workbench.path!==`${CUTTING_BASE}/dashboard`||workbench.query.factory!==CUTTING_FACTORY)return
-    const origin=document.activeElement instanceof HTMLElement?document.activeElement:document.body
-    scheduleReturnFocus.set(router,{path:workbench.fullPath,bucket:scope.bucket,focus:trackFocus(origin)})
+    scheduleReturnFocus.set(router,{path:workbench.fullPath,bucket:scope.bucket,focus:trackFocus()})
   })
   const stopNavigation=router.afterEach((to,_from,failure)=>{
     const intent=scheduleReturnFocus.get(router)
