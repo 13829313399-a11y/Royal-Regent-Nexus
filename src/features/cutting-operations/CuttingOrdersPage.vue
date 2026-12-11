@@ -34,7 +34,7 @@ import CuttingPurchaseReplyEvidence from './CuttingPurchaseReplyEvidence.vue'
 import CuttingPurchaseSourcePicker from './CuttingPurchaseSourcePicker.vue'
 import CuttingPurchaseProgress from './CuttingPurchaseProgress.vue'
 import CuttingPurchaseSourceReference from './CuttingPurchaseSourceReference.vue'
-import { requestScheduleHeadingFocus, takeScheduleHeadingFocus, trackReadFocus, watchScheduleReturnFocus } from './readFocus'
+import { requestScheduleHeadingFocus, takeScheduleHeadingFocus, trackFocus, trackReadFocus, watchScheduleReturnFocus } from './readFocus'
 
 const props=defineProps<{ workspace: CuttingWorkspace }>()
 const emit=defineEmits<{ 'planning-query-applied':[keyword:string] }>()
@@ -97,7 +97,8 @@ const planningReturnKeyword=computed(()=>returnedSearch.value?.path===route?.ful
 const scopeTitle=computed(()=>scheduleBucket.value?(`${scheduleBuckets[scheduleBucket.value]}${scheduleBucket.value==='all'?'':'订单'}明细`):'')
 const ledgerTitle=computed(()=>props.workspace.path==='materials'?(materialsView.value==='eta'?'采购交期':'选择领用订单'):scopeTitle.value||'订单总台账')
 const ledgerPanel=ref<InstanceType<typeof SectionPanel>>()
-let ledgerFocus:ReturnType<typeof trackReadFocus>
+const orderPanel=ref<InstanceType<typeof SectionPanel>>()
+let readFocus:ReturnType<typeof trackReadFocus>
 let stopReturnFocus:ReturnType<typeof watchScheduleReturnFocus>|undefined
 const withoutFilters=computed(()=>({path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY,day:cuttingQueryDay(route?.query.day)}}))
 const withoutScheduleScope=computed(()=>({...withoutFilters.value,query:{...withoutFilters.value.query,
@@ -188,20 +189,25 @@ function discard() {
 onBeforeRouteLeave(discard)
 const location = useCuttingLocation(discard, () => { void load(1, true, true) }, undefined,
   props.workspace.path==='materials'?()=>JSON.stringify(route?readCuttingLocation(route.query):undefined):undefined)
+const readinessDay=computed(()=>props.workspace.path==='planning'&&route?.query.plan_action==='readiness'&&!location.value?.kind
+  ?location.value?.day:undefined)
 function beforeUnload(e: BeforeUnloadEvent) { if (dirty.value || pending.value || saving.value) { e.preventDefault(); e.returnValue = '' } }
 onMounted(() => {
   if(router&&props.workspace.path==='planning')stopReturnFocus=watchScheduleReturnFocus(router)
   window.addEventListener('beforeunload', beforeUnload)
   void load(1, false, true)
 })
-onBeforeUnmount(() => { alive = false; generation++; ledgerFocus?.cancel(); stopReturnFocus?.(); searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
+onBeforeUnmount(() => { alive = false; generation++; readFocus?.cancel(); stopReturnFocus?.(); searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
 watch(bomQuery, () => { searchGeneration++; bomRows.value = []; versions.value = []; versionId.value = '' }, { flush: 'sync' })
 
 async function load(nextPage = page.value, navigation = false, followLocation = false, apply = false, actionFocus?:ReturnType<typeof trackReadFocus>) {
   if (!navigation && !discard()) return
-  ledgerFocus?.cancel()
-  const focus=ledgerFocus=actionFocus??(followLocation&&props.workspace.path==='planning'&&router&&route?takeScheduleHeadingFocus(router,route.fullPath):undefined)
-  let loadedLedger=false
+  readFocus?.cancel()
+  const target=followLocation?location.value:undefined
+  const focusOrder=Boolean(target&&readinessDay.value)
+  const focus=readFocus=actionFocus??(followLocation&&props.workspace.path==='planning'&&router&&route?takeScheduleHeadingFocus(router,route.fullPath):undefined)
+    ??(focusOrder?trackFocus():undefined)
+  let focusResult=false
   if(apply){appliedQuery.value=query.value;appliedStatus.value=statusFilter.value;appliedPlanStatus.value=planStatusFilter.value;nextPage=1}
   const request = ++generation
   manualLocation.value=undefined
@@ -213,11 +219,11 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
     access.value = rights
     if (!available.value) return
     summaryRefresh.value++
-    const target = followLocation ? location.value : undefined
     if (target) {
       const order = await ordersApi.read(target.lineId)
       if (!alive || request !== generation) return
       rows.value = [order]; total.value = 1; page.value = 1; selected.value = order
+      focusResult=focusOrder&&order.line_id===target.lineId
       if(props.workspace.path==='materials')materialsView.value=target.kind==='usage'||target.kind==='issue'?'usage':'requests'
       return
     }
@@ -227,7 +233,7 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
       : await ordersApi.list(...filters)
     if (!alive || request !== generation) return
     rows.value = result.data; total.value = result.total; page.value = nextPage
-    loadedLedger=true
+    focusResult=true
     if(props.workspace.path==='planning'&&route){
       returnedSearch.value={path:route.fullPath,keyword:filters[1]}
       emit('planning-query-applied',filters[1])
@@ -236,8 +242,13 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
   finally {
     if (alive && request === generation) loading.value = false
     if(focus){
-      if(loadedLedger)await nextTick()
-      if(focus.finish()&&loadedLedger&&alive&&request===generation)ledgerPanel.value?.focusTitle()
+      if(focusResult)await nextTick()
+      if(focus.finish()&&focusResult&&alive&&request===generation){
+        if(focusOrder){
+          const heading=orderPanel.value?.focusTitle({preventScroll:true})
+          heading?.scrollIntoView?.({block:'center',inline:'nearest',behavior:'instant'})
+        }else ledgerPanel.value?.focusTitle()
+      }
     }
   }
 }
@@ -454,7 +465,10 @@ function status(row: CuttingOrder) {
   </section>
   <section v-else class="cutting-page cutting-review-page orders-page" :class="{'cutting-stock-workspace':workspace.path==='materials'&&materialsView==='inventory'}">
     <CuttingWorkViews v-if="workspace.path==='planning'" active="planning" :planning-keyword="planningReturnKeyword" />
-    <CuttingLocationNotice :location="manualLocation??location" :selected-id="selected?.line_id" />
+    <p v-if="readinessDay&&selected&&selected.line_id===location?.lineId" class="cutting-notice" role="status">
+      订单 {{ selected.snapshot.reference_no }} · 任务业务日期 <time :datetime="readinessDay">{{ readinessDay }}</time>
+    </p>
+    <CuttingLocationNotice v-else :location="manualLocation??location" :selected-id="selected?.line_id" />
     <PageHeader :title="workspace.title" :description="workspace.path === 'materials' ? '查看各物料的本厂余料和外发余料，按订单追溯原实发。' : '订单、工程需求与生产预排'" />
     <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
       <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
@@ -579,7 +593,7 @@ function status(row: CuttingOrder) {
       </SectionPanel>
       <CuttingMaterialRequests v-if="workspace.path === 'materials' && selected && selected.current" v-show="materialsView!=='usage'&&materialsView!=='eta'" ref="materialEditor" :key="selected.line_id" :order="selected" :permissions="access?.permissions ?? []" :blocked="saving || !!pending || !!action || usageEditing" @editing="materialEditing=$event" @refreshed="r => { if(selected?.line_id===r.line_id){selected=r;rows=rows.map(old=>old.line_id===r.line_id?r:old)} }" />
       <CuttingMaterialUsage v-if="workspace.path==='materials'&&selected?.current&&access?.usage_schema_ready" v-show="materialsView==='usage'" ref="usageEditor" :key="`usage-${selected.line_id}`" :line-id="selected.line_id" :permissions="access.permissions" :blocked="saving||!!pending||!!action||materialEditing" @editing="usageEditing=$event" />
-      <SectionPanel v-if="selected" class="cutting-content-panel" :title="`${selected.snapshot.reference_no} · ${selected.snapshot.product_no}`">
+      <SectionPanel v-if="selected" ref="orderPanel" class="cutting-content-panel" :title="`${selected.snapshot.reference_no} · ${selected.snapshot.product_no}`">
         <p>货名：{{ orderProductName(selected.snapshot) }} · 款式分类：<span :title="unclassifiedStyleHint">{{ unclassifiedStyle }}</span></p>
         <p>{{ status(selected) }} · 裁床记录 V{{ selected.current?.version ?? 0 }}</p>
         <details v-if="selected.current?.data.receipt?.mode === 'note_only'">

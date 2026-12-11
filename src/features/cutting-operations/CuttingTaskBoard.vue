@@ -56,9 +56,12 @@ function quickDestination(row:TaskView['data'][number]){
 }
 function exceptionLink(row:TaskView['data'][number],reason:string) {
   const date=result.value?.day??day.value
+  if(reason===pendingReadiness){
+    const target=cuttingDestination(row.line_id,date.slice(0,7),'planning')
+    return {...target,query:{...target.query,day:date,plan_action:'readiness'}}
+  }
   const isReport=reason==='外发收回待验收'||reason==='已结束业务日未填报'
-  const taskId=reason===pendingReadiness?undefined:row.task_id
-  const target=cuttingDestination(row.line_id,date.slice(0,7),isReport?'reporting':'planning','task',taskId)
+  const target=cuttingDestination(row.line_id,date.slice(0,7),isReport?'reporting':'planning','task',row.task_id)
   return {...target,query:{...target.query,day:date,...(isReport?{task_day:date,reporting_view:reason==='外发收回待验收'?'external':'records'}:{})}}
 }
 const pendingReadiness='物料及前置条件待实际核定'
