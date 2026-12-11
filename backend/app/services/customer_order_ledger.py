@@ -1006,7 +1006,10 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     schedule_result = {}
     if sync_buzzbee:
         from .buzzbee_schedule_po import sync_confirmed
-        report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule)
+        intake_source = (next((content for _, content, kind in files if kind == "schedule"), None)
+                         if (factory, customer) == ("huaxing", "buzzbee") else None)
+        report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule,
+                                intake_source=intake_source)
         if jakks_legacy_reused:
             report["native_output_required"] = True
         schedule_result["schedule_sync"] = report

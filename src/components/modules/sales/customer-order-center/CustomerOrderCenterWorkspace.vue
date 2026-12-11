@@ -1376,6 +1376,21 @@ function clearLedgerOutcomeForLane() {
 }
 const rowsNeedingLane = computed(() => scheduleLanes.value.length > 1 && sourceKind.value === 'formal'
   ? (previewBatch.value?.rows ?? []).filter(r => r.row_role !== 'parent' && !scheduleLanes.value.includes(r.item_sheet_name)) : [])
+const selectedScheduleItemChoices = computed(() => Object.fromEntries(rowsNeedingLane.value
+  .filter(row => scheduleItemChoices.value[row.id]).map(row => [row.id, scheduleItemChoices.value[row.id]])))
+
+function intakeManualOverrides(preview: CustomerOrderImportPreview): CustomerOrderManualOverride[] {
+  if (preview.factory_id !== 'huaxing' || preview.customer_code !== 'buzzbee') return [...manualOverrides.value]
+  const lanes: CustomerOrderManualOverride[] = []
+  for (const row of rowsNeedingLane.value) {
+    const choice = selectedScheduleItemChoices.value[row.id]
+    if (!choice || !/^ITEM表-(子弹枪|水枪|套装|公仔)$/.test(choice)) continue
+    const issue = row.issues.find(item => item.can_edit && item.edit_field === 'buzzbee_item_lane' && item.skip_key)
+    if (issue) lanes.push({ row_id: row.id, issue_key: issue.skip_key, field: 'buzzbee_item_lane', value: choice })
+  }
+  const chosenIssues = new Set(lanes.map(item => item.issue_key))
+  return [...manualOverrides.value.filter(item => !chosenIssues.has(item.issue_key)), ...lanes]
+}
 
 let syncSequence = 0
 const onlineWorkbookEnabled = computed(() => !props.localOnly && !!selectedCustomerCode.value)
@@ -1715,7 +1730,7 @@ async function confirmAndGenerateSchedule() {
   const requestedReceivedDate = receivedDate.value
   const requestedFactoryId = props.factoryId
   const requestedSkippedIssueKeys = [...resolvedIssueKeys.value]
-  const requestedManualOverrides = [...manualOverrides.value]
+  const requestedManualOverrides = intakeManualOverrides(requestedPreview)
   const requestedConfirmationReason = confirmationReason.value.trim()
   exportingSchedule.value = true
   exportFailureMessage.value = ''
@@ -1908,12 +1923,11 @@ async function confirmAndSaveOrder() {
   additionalSchedules.value.forEach(file => payload.append('schedule_files', file))
   payload.append('confirmed', 'true')
   payload.append('skipped_issue_keys', JSON.stringify(resolvedIssueKeys.value))
-  payload.append('manual_overrides', JSON.stringify(manualOverrides.value))
+  payload.append('manual_overrides', JSON.stringify(intakeManualOverrides(requestedPreview)))
   payload.append('preview_fingerprint', requestedPreview.preview_fingerprint)
   payload.append('confirmation_reason', confirmationReason.value.trim())
   payload.append('source_kind', sourceKind.value)
-  const choices = Object.fromEntries(rowsNeedingLane.value.filter(r => scheduleItemChoices.value[r.id])
-    .map(r => [r.id,scheduleItemChoices.value[r.id]]))
+  const choices = selectedScheduleItemChoices.value
   if (Object.keys(choices).length) payload.append('schedule_item_choices', JSON.stringify(choices))
   if (reconciliation.value.enabled) {
     payload.append('reconcile_line_id', reconciliation.value.lineId)

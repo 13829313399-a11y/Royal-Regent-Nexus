@@ -98,5 +98,6 @@ export function importSummary(r: ImportReport) {
   if (r.duplicate) return '这份排期已导入过，线上数据已保留。'
   if (r.initialized) return `已按上传工作簿初始化，共 ${r.imported} 行。`
   const layoutNotice = r.kept_layout ? ' 线上存在文件未覆盖或重复的明细，本次沿用原工作簿版式。' : ''
-  return `已更新 ${r.updated} 个单元格；未匹配 ${r.unmatched} 行、重复身份 ${r.ambiguous} 行、无订单标识 ${r.unkeyed} 行，保留冲突 ${r.conflicts} 处。` + layoutNotice
+  const added = r.imported ? `已导入 ${r.imported} 行，` : ''
+  return `${added}已更新 ${r.updated} 个单元格；未匹配 ${r.unmatched} 行、重复身份 ${r.ambiguous} 行、无订单标识 ${r.unkeyed} 行，保留冲突 ${r.conflicts} 处。` + layoutNotice
 }

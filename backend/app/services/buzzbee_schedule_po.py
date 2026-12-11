@@ -88,7 +88,18 @@ def po_cells(data, columns, sheet, position, buzzbee=True):
     return result
 
 
-def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=None):
+def intake_source_has_more_history(content, records):
+    try:
+        _, incoming = excel.parse(content)
+    except HTTPException:
+        # The native writer may support a layout the online workbook cannot read.
+        return True
+    registered = Counter((row.sheet, row.identity) for row in records if row.identity)
+    supplied = Counter((row["sheet"], row["identity"]) for row in incoming if row["identity"])
+    return bool(supplied - registered)
+
+
+def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=None, *, intake_source=None):
     book = db.get(Book, book_id)
     result = dict(initialized=bool(book), added=0, reused=0, pending=0, warnings=[])
     if not book:
@@ -103,6 +114,11 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
             raise HTTPException(409, "ITEM 分类或排期模板已改变，请重新核对预览")
     family_for = sku_family if book_id == schedule.BOOK_ID else str
     records = list(db.scalars(select(Row).where(Row.book_id == book_id)))
+    download_from_intake = book_id == schedule.BOOK_ID and intake_source is not None and intake_source_has_more_history(
+        intake_source, records)
+    if download_from_intake:
+        result["warnings"].append("本次上传的 BuzzBee 排期含线上未收录的原有订单，下载以本次上传的 Excel 为底稿。"
+                                  "线上独有的订单和修改仍可在「各客排期」中查看。")
     by_sku = defaultdict(list)
     lanes_for_product = defaultdict(set)
     for row in records:
@@ -230,6 +246,8 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
             claimed[row.id] = key
         jobs.append((data, key, token, receipt, existing, missing, next(iter(links), token), lane, line.id, online))
     if not jobs:
+        if download_from_intake:
+            result["native_output_required"] = True
         return result
     # A projected MIX title belongs above the children in each of their ITEM sheets.
     # Use resolved child jobs so ambiguous details never assign a heading by guesswork.
@@ -297,5 +315,7 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
             schedule.audit(db, book, "po", actor, details, token)
     if result.get("native_output_required"):
         result["warnings"].append("部分客户专用公式或字段需在原模板中核对，生成并下载将使用本次客户原版排期。")
+    if download_from_intake:
+        result["native_output_required"] = True
     db.flush()
     return result
