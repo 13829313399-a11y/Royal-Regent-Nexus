@@ -151,7 +151,7 @@ watchCuttingWorkspace(()=>void load())
     <p v-if="access&&!access.enabled" class="cutting-notice">生产工作台尚未启用，请联系授权负责人。</p>
     <template v-if="access?.enabled&&access.orders_schema_ready">
       <div class="cutting-workbench-body">
-      <CuttingTaskBoard cards reporting actionable @loaded-query="taskLoaded" />
+      <CuttingTaskBoard cards reporting actionable :permissions="access.permissions" @loaded-query="taskLoaded" />
       <section aria-label="订单进度" class="cutting-workbench-orders">
         <nav ref="summaryCards" class="cutting-workbench-summary" aria-label="订单排期汇总">
           <RouterLink v-for="(label,bucket) in scheduleBuckets" :key="bucket" :to="orderGroup(bucket)" custom v-slot="{href}">

@@ -13,7 +13,7 @@
 
 [岗位跳转、发布与退耗](../business/huakang-c-cutting-module-plan.md#发布依据岗位跳转与退耗核对)规定 BOM 执行版本、原实发与退料额度、失败后的读取/焦点和分页统计。[验收样本边界](../business/huakang-c-cutting-independent-acceptance.md#独立验收样本的可见范围)用于独立验收版，P2b 原岗位签认件仍待现场确认。
 [裁床壳](../../src/features/cutting-operations/CuttingWorkspaceShell.vue) → [API](../../backend/app/api/cutting_operations.py)、[工作台服务](../../backend/app/services/cutting_workspace.py)、[authorize](../../backend/app/services/cutting_ops.py)、[Schema](../../backend/app/services/cutting_schemas.py)、[物料耗用迁移](../../backend/alembic/versions/20261014_0156_cutting_material_usage.py)、[生产模型](../../backend/app/models/cutting_ops.py)与[物料耗用](../../backend/app/models/cutting_material_usage.py)。[定向回归](../../backend/tests/test_cutting_materials.py)结合[布料仓收发](warehouse.md#fabric)核对同厂申请、实发、签收和更正。
-从「核定执行条件」进入订单排期时，按[订单定位回归](../../src/features/cutting-operations/__tests__/contextRecovery.spec.ts)核对任务业务日、订单标题和读取期间的主动移焦。
+工作台按日报和排期的写权限分别显示办理入口。无对应写权限时显示「查看日报」或「查看排期」，保留任务业务日并优先定位原日报。从「核定执行条件」或「查看排期」进入订单排期时，按[订单定位回归](../../src/features/cutting-operations/__tests__/contextRecovery.spec.ts)核对任务业务日、订单标题和读取期间的主动移焦。
 
 <a id="injection"></a>
 ## 四厂注塑排产
