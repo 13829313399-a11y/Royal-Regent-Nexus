@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from datetime import date, datetime
+from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 
 import openpyxl
@@ -80,7 +83,7 @@ ALIASES = {
     'netEach': ('每箱净重', 'KG/箱（净重）', 'KG/箱(净重)', 'netPerCarton'),
     'gross': ('毛重', 'gross'),
     'net': ('净重', 'net'),
-    'volume': ('体积', 'cbm'),
+    'volume': ('CBM', 'cbm'),
     'country': ('国家', '国家标准', 'country'),
     'customer': ('客户', 'customer'),
     'transport': ('运输公司', '运输', 'transport'),
@@ -112,6 +115,92 @@ def _header_map(row: list) -> dict[str, int]:
     return result
 
 
+def _carton_size_columns(header: tuple, subhead: tuple):
+    columns = _header_map(header)
+    if 'code' not in columns:
+        return None
+
+    labels = [_norm(cell) for cell in header]
+    dimensions = [_norm(cell) for cell in subhead]
+    inch_group = next((i for i, label in enumerate(labels)
+                       if label.startswith('做箱size') and ('inch' in label or '英寸' in label)), None)
+    cm_group = next((i for i, label in enumerate(labels) if label.startswith('外箱') and 'cm' in label), None)
+    if inch_group is None or cm_group is None or inch_group >= cm_group:
+        return None
+
+    inch_start = next((i for i in range(inch_group, min(inch_group + 3, cm_group - 2))
+                       if dimensions[i:i + 3] in (['l', 'w', 'h'], ['长', 'w', 'h'])), None)
+    if inch_start is None or dimensions[cm_group:cm_group + 3] not in (['长', '宽', '高'], ['l', 'w', 'h']):
+        return None
+    return columns, inch_start, cm_group
+
+
+def _carton_size_identifier(value: str) -> tuple[str, str]:
+    value = re.sub(r'^20\d{2}年\s*[-—–]\s*', '', value)
+    match = re.fullmatch(r'([A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*(?:\s*/\s*[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)*)'
+                         r'(?:(?:\s+|(?=[\u4e00-\u9fff（(])).*)?', value)
+    if not match or not any(char.isdigit() for char in match[1]):
+        return '', ''
+    code = re.sub(r'\s*/\s*', '/', match[1])
+    return code, value[match.end(1):].strip()
+
+
+def _positive(value) -> bool:
+    number = _number(value)
+    return not isinstance(value, bool) and number is not None and isfinite(number) and number > 0
+
+
+def _parse_carton_size_sheets(book) -> list[dict] | None:
+    result = {}
+    recognized = False
+    for sheet in book.worksheets:
+        if sheet.sheet_state != 'visible':
+            continue
+        head = list(sheet.iter_rows(max_row=16, max_col=min(sheet.max_column or 48, 48), values_only=True))
+        for header_row, (header, subhead) in enumerate(zip(head, head[1:]), 1):
+            layout = _carton_size_columns(header, subhead)
+            if layout is not None:
+                break
+        else:
+            continue
+
+        recognized = True
+        columns, inch_start, cm_start = layout
+        last_column = max(len(header), cm_start + 3)
+        cuft_col = next((i for i, value in enumerate(header) if _norm(value) == 'cuft'), None)
+        for cells in sheet.iter_rows(min_row=header_row + 2, max_col=last_column):
+            code_cell = cells[columns['code']]
+            code, name = _carton_size_identifier(_text(_display_identifier(code_cell.value, code_cell.number_format)))
+            if not code:
+                continue
+            inches = tuple(cell.value for cell in cells[inch_start:inch_start + 3])
+            centimeters = tuple(cell.value for cell in cells[cm_start:cm_start + 3])
+            if not all(_positive(value) for value in (*inches, *centimeters)):
+                continue
+
+            per_carton = _text(cells[columns['perCarton']].value) if 'perCarton' in columns else ''
+            package = re.fullmatch(r'(?:0\s*/\s*)?(\d+(?:\.\d+)?)', per_carton)
+            per_carton = f'{package[1]} 个' if package and _positive(package[1]) else per_carton or '-'
+            volume = cells[columns['volume']].value if 'volume' in columns else None
+            cuft = cells[cuft_col].value if cuft_col is not None else None
+            size_id = sha256(json.dumps([sheet.title, code, name, per_carton, *inches, *centimeters],
+                                        default=str, ensure_ascii=False).encode()).hexdigest()
+            raw_length, raw_width, raw_height = map(_text, inches)
+            length, width, height = map(_text, centimeters)
+            result.setdefault(size_id, {
+                'sizeSpecId': size_id, 'code': code, 'name': name or '-', 'perCarton': per_carton,
+                'category': '-', 'note': '-', 'gross': '-', 'net': '-', 'source': '尺码表', 'customer': sheet.title,
+                'date': '', 'contractNo': '', 'quantity': '-', 'cartons': '-', 'country': '-',
+                'transport': '-', 'containerMode': '-', 'trip': '-', 'containerType': '-', 'plate': '-',
+                'containerNo': '-', 'sealNo': '-', 'port': '-', 'mode': '-', 'po': '-',
+                'rawLength': raw_length, 'rawWidth': raw_width, 'rawHeight': raw_height,
+                'cartonLength': length, 'cartonWidth': width, 'cartonHeight': height,
+                'volume': _text(volume) if _positive(volume) else '-', 'cuft': _text(cuft) if _positive(cuft) else '-',
+                'status': '已同步', 'tone': 'blue',
+            })
+    return list(result.values()) if recognized else None
+
+
 def _customer_and_mode(mode: str) -> tuple[str, str]:
     text = _text(mode)
     if not text:
@@ -135,8 +224,8 @@ def export_rows(factory_id: str, rows: list[dict], label: str = '') -> tuple[str
     if label and not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', label):
         raise HTTPException(422, '无效的导出日期')
     filename = f"货号映射_{factory_id}_{label or datetime.now().strftime('%Y-%m-%d')}.csv"
-    headers = ['日期', '合同号', '备案货号', '货名', '每箱个数', '类别', '毛重', '净重', '体积', '客户', '港口', '来源', '状态']
-    keys = ['date', 'contractNo', 'code', 'name', 'perCarton', 'category', 'gross', 'net', 'volume', 'customer', 'port', 'source', 'status']
+    headers = ['日期', '合同号', '备案货号', '货名', '每箱个数', '类别', '毛重', '净重', 'CBM / 体积', 'CUFT', '客户', '港口', '来源', '状态', '备注']
+    keys = ['date', 'contractNo', 'code', 'name', 'perCarton', 'category', 'gross', 'net', 'volume', 'cuft', 'customer', 'port', 'source', 'status', 'note']
     output = io.StringIO(newline='')
     writer = csv.writer(output)
     writer.writerow(headers)
@@ -181,6 +270,10 @@ def parse_code_mapping_workbook(raw: bytes, filename: str) -> list[dict]:
                         if 'code' in header and ('contract' in header or 'date' in header):
                             code_column = header['code']
                     rows.append(values)
+                if code_column is None:
+                    carton_sizes = _parse_carton_size_sheets(book)
+                    if carton_sizes is not None:
+                        return carton_sizes
             finally:
                 book.close()
         else:

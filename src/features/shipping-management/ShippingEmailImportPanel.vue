@@ -160,6 +160,12 @@ const recordRows = computed(() => {
   }))
 })
 
+const recordPage = ref(1)
+const recordPageSize = ref(50)
+const pagedRecordRows = computed(() => recordRows.value.slice((recordPage.value - 1) * recordPageSize.value, recordPage.value * recordPageSize.value))
+const recordPageCount = computed(() => Math.max(1, Math.ceil(recordRows.value.length / recordPageSize.value)))
+watch([recordPageSize], () => { recordPage.value = 1 })
+
 const tableName = computed(() => `${summary.terminal || '待定码头'}SO排期表`)
 
 const recognizedImages = computed(() => previews.value.flatMap(preview =>
@@ -565,7 +571,6 @@ async function parseSelected(files = selectedFiles.value) {
     const stored = [...result.items, ...(result.existing_items ?? [])]
     newlyParsedItemIds.value = new Set(result.items.map(item => item.id))
     setStoredItems(stored, result.batch?.id ?? '')
-    recordsOpen.value = true
     if (result.batch) batches.value = [result.batch, ...batches.value.filter(batch => batch.id !== result.batch?.id)]
     await loadBatches()
     if (source !== draftSourceVersion) return
@@ -684,7 +689,7 @@ async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs' | 
   if (hasCfsTable.value) {
     const lines = selectedCfsLines.value
     if (!queueTarget || !lines.length) {
-      createError.value = queueTarget ? '此记录没有可导入的 CFS 明细。' : '请为 CFS 明细选择出货单或 W 车。'
+      createError.value = queueTarget ? '此记录没有可导入的 CFS 明细。' : '请为 CFS 明细选择出货单或 W 柜。'
       return
     }
     queuePackingLines(props.factoryId, lines, queueTarget)
@@ -1088,7 +1093,7 @@ async function refreshRecords() {
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50 text-slate-600">
-            <tr v-for="record in recordRows" :key="record.id || record.subject" :class="record.id ? 'cursor-pointer hover:bg-emerald-50/60' : ''" @click="openBatch(record.id)">
+            <tr v-for="record in pagedRecordRows" :key="record.id || record.subject" :class="record.id ? 'cursor-pointer hover:bg-emerald-50/60' : ''" @click="openBatch(record.id)">
               <td class="py-1.5" @click.stop>
                 <input
                   v-if="record.id"
@@ -1118,27 +1123,26 @@ async function refreshRecords() {
                   <option value="">创建…</option>
                   <option value="so">创建SO出货表</option>
                   <option value="truck">创建车的出货单</option>
-                  <option v-if="factoryId === 'huaxing'" value="w217">导入 W 车</option>
-                  <option value="supplement">创建补料单</option>
+                  <option value="supplement">创建W柜单</option>
                 </select>
-                <button
-                  v-if="record.id && pendingBatchDelete === record.id"
-                  type="button"
-                  class="text-[11px] font-semibold text-rose-700 disabled:opacity-50"
-                  :disabled="deletingBatch"
-                  @click="confirmDeleteBatch(record.id)"
-                >确认删除</button>
-                <button
-                  v-else-if="record.id"
-                  type="button"
-                  class="text-[11px] font-semibold text-rose-600"
-                  @click="askDeleteBatch(record.id)"
-                >删除</button>
-                <span v-else class="text-slate-300">—</span>
+
               </td>
             </tr>
           </tbody>
         </table>
+        <footer class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-emerald-50 pt-2 text-[11px] text-slate-500">
+          <span>共 {{ recordRows.length }} 条</span>
+          <div class="flex items-center gap-2">
+            <label>每页
+              <select v-model.number="recordPageSize" aria-label="解析记录每页条数" class="ml-1 h-7 rounded border border-emerald-200 bg-white px-1.5 text-[11px]">
+                <option :value="50">50 条</option><option :value="100">100 条</option><option :value="200">200 条</option>
+              </select>
+            </label>
+            <button type="button" class="h-7 rounded border border-emerald-200 px-2 disabled:opacity-40" :disabled="recordPage <= 1" @click="recordPage -= 1">上一页</button>
+            <span>{{ recordPage }} / {{ recordPageCount }}</span>
+            <button type="button" class="h-7 rounded border border-emerald-200 px-2 disabled:opacity-40" :disabled="recordPage >= recordPageCount" @click="recordPage += 1">下一页</button>
+          </div>
+        </footer>
       </div>
     </section>
 
@@ -1191,15 +1195,15 @@ async function refreshRecords() {
         </label>
         <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('so')">导入 SO 排出货单</button>
         <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('truck')">导入车的出货单</button>
-        <button v-if="supportsW217(factoryId)" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('w217')">导入 W 车</button>
+        <button v-if="supportsW217(factoryId)" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('w217')">导入 W 柜</button>
       </div>
 
       <div v-if="!hasCfsTable || packingScheduleRowCount || linkedScheduleTaskIds.length" class="mt-3 flex flex-wrap items-center justify-between gap-2">
         <div v-if="!hasCfsTable" class="flex flex-wrap items-center gap-2">
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('so')">创建SO出货表</button>
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('truck')">创建车的出货单</button>
-          <button v-if="factoryId === 'huaxing'" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('w217')">创建W车</button>
-          <button v-else type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('supplement')">创建补料单</button>
+          <button v-if="supportsW217(factoryId)" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('w217')">创建W柜</button>
+          <button v-else type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('supplement')">创建W柜单</button>
         </div>
         <button
           type="button"

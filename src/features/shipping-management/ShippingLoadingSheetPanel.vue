@@ -2,9 +2,10 @@
 import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 import ShippingSpacerButton from './ShippingSpacerButton.vue'
 import { newId } from './ids'
-import { computed, nextTick, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
-import { Download, Plus, Trash2 } from '@lucide/vue'
+import { computed, nextTick, onDeactivated, onMounted, reactive, ref, useId, watch } from 'vue'
+import { ChevronDown, Download, Plus, Trash2 } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { formatBusinessDate } from '@/lib/dateTime'
 import {
@@ -71,6 +72,7 @@ const searching = ref(false)
 const draft = ref<LoadingDraft | null>(null)
 const starterLines = ref([emptyCabinetLine()])
 const sheetLines = computed(() => draft.value?.lines ?? starterLines.value)
+const lastLine = computed(() => draft.value?.lines.at(-1))
 const tableNameEdited = ref(false)
 const loadedTaskId = ref('')
 const loading = ref(false)
@@ -212,6 +214,7 @@ watch([() => Boolean(draft.value), () => props.factoryId, isHq], ([hasDraft, , h
 const showSchedulePicker = computed(() => props.factoryId !== 'huaxing')
 const tradingHouseEdits = createShipmentLineEdits('tradingCompany')
 const brandEdits = createShipmentLineEdits('brand')
+const tradingHouseId = useId()
 const headerTradingCompany = computed({
   get: () => draft.value?.header.tradingCompany ?? 'DK',
   set: syncHeaderTradingCompany,
@@ -589,10 +592,9 @@ function toDateTimeLocal(value: unknown) {
   return text.slice(0, 16)
 }
 
-function toggleEndBlank() {
-  const lines = draft.value?.lines ?? []
-  const last = lines[lines.length - 1]
-  if (last) last.blankAfter = !last.blankAfter
+function applyBrandToAll(value: string) {
+  if (!draft.value) return
+  for (const line of draft.value.lines) line.brand = value
 }
 
 function syncLineContracts() {
@@ -1206,14 +1208,24 @@ watch(() => props.initialDraft, async (value) => {
           <label v-if="factoryId !== 'huaxing' || isHq" class="text-[11px] text-slate-500">车头注明 W 柜
             <input v-model="draft.header.truckHead" placeholder="如 W187" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
-          <label class="text-[11px] text-slate-500">洋行
-            <select v-model="headerTradingCompany" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-white px-2 text-[12px]">
-              <option value="">请选择</option>
-              <option v-if="headerTradingCompany && !SHIPPING_TRADING_HOUSE_OPTIONS.includes(headerTradingCompany)" :value="headerTradingCompany">{{ headerTradingCompany }}</option>
-              <option v-for="option in SHIPPING_TRADING_HOUSE_OPTIONS" :key="option" :value="option">{{ option }}</option>
-            </select>
-          </label>
-          <ShippingBrandField v-model="draft.header.brandNote" :factory-id="factoryId" />
+          <div class="min-w-0 text-[11px] text-slate-500">
+            <label :for="tradingHouseId">洋行</label>
+            <div class="relative mt-1">
+              <input :id="tradingHouseId" v-model.trim="headerTradingCompany" type="text" placeholder="可手填或选择"
+                class="block h-9 w-full rounded-lg border border-emerald-100 bg-white px-2 pr-10 text-[12px]">
+              <DropdownMenu>
+                <DropdownMenuTrigger as-child>
+                  <button type="button" aria-label="选择洋行" class="absolute inset-y-px right-px inline-flex w-8 items-center justify-center rounded-r-lg border-l border-emerald-100 text-emerald-800 hover:bg-emerald-50 focus-visible:ring-2 focus-visible:ring-emerald-400">
+                    <ChevronDown class="size-4" aria-hidden="true" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" :side-offset="4" aria-label="洋行选项" class="rounded-lg border border-emerald-100 bg-white">
+                  <DropdownMenuItem v-for="option in SHIPPING_TRADING_HOUSE_OPTIONS" :key="option" class="text-[12px]" @select="syncHeaderTradingCompany(option)">{{ option }}</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </div>
+          <ShippingBrandField v-model="draft.header.brandNote" :factory-id="factoryId" @update:model-value="applyBrandToAll" />
           <label class="text-[11px] text-slate-500">PO（箱唛）
             <input v-model="draft.header.poNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
@@ -1236,12 +1248,6 @@ watch(() => props.initialDraft, async (value) => {
             @keyup.enter="runSearch"
           >
           <button type="button" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="searching" @click="runSearch">{{ searching ? '同步中…' : '搜索' }}</button>
-          <select v-if="showSchedulePicker" v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 max-w-[320px] rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft">
-            <option value="">选择工厂排期</option>
-            <option v-for="task in filteredTasks" :key="task.id" :value="task.id">
-              {{ scheduleOptionLabel(task) }}
-            </option>
-          </select>
           <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white transition hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-emerald-500 disabled:opacity-60" :disabled="!canExport" @click="download">
             <Download class="size-3.5" aria-hidden="true" />{{ exporting ? '生成中…' : (exportInToolbar ? '导出DK柜货单' : '导出柜货单') }}
           </button>
@@ -1263,11 +1269,11 @@ watch(() => props.initialDraft, async (value) => {
           <thead class="bg-emerald-50 text-emerald-900/70">
             <tr>
               <th class="w-36 px-2 py-2">洋行</th><th class="px-2 py-2">合同号</th><th class="px-2 py-2">备案货号</th>
-              <th class="px-2 py-2">走货申报货号</th><th class="px-2 py-2">出箱数</th><th class="px-2 py-2">数量</th><th class="px-2 py-2">件数</th>
+              <th class="px-2 py-2">走货申报货号</th><th class="px-2 py-2">数量</th><th class="px-2 py-2">箱数</th>
               <th class="px-2 py-2">毛重</th><th class="px-2 py-2">净重</th><th class="px-2 py-2">体积CBM</th>
-              <th v-if="!isHq" class="px-2 py-2 whitespace-nowrap">每箱体积 (ft³)</th>
               <th class="px-2 py-2">玩具类别</th><th class="px-2 py-2">KG/箱（毛重）</th><th class="px-2 py-2">KG/箱（净重）</th>
-              <th class="px-2 py-2">产品名称</th><th class="px-2 py-2">箱唛</th><th v-if="!isHq" class="px-2 py-2">品牌</th><th class="px-2 py-2">部门</th><th class="px-2 py-2" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格">卡板数量</th><th class="px-2 py-2"></th>
+              <th class="px-2 py-2">产品名称</th><th class="px-2 py-2">箱唛</th><th v-if="!isHq" class="px-2 py-2">品牌</th><th class="px-2 py-2">部门</th><th class="px-2 py-2" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格">卡板数量</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">插入空行</th><th scope="col" aria-label="删除明细"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
@@ -1288,7 +1294,6 @@ watch(() => props.initialDraft, async (value) => {
                   <ShippingWeightOptions v-if="!isHq" :key="line.filingCode" :options="weightMapping.options(line)" :weights="line" :unmatched="weightMapping.unmatched(line)" :row-number="index + 1" @choose="weightMapping.choose(line, $event)" />
                 </td>
                 <td class="px-2 py-1"><input v-model="line.declareCode" :aria-label="`第${index + 1}行走货申报货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
-                <td class="px-2 py-1"><input v-model.number="line.coefficient" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
                 <td class="px-2 py-1"><input v-model.number="line.quantity" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
                 <td class="px-2 py-1"><input v-model.number="line.cartons" type="number" class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="数量 ÷ 出箱数，四舍五入取整"></td>
                 <td class="px-2 py-1"><input v-model.number="line.grossWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="KG/箱毛重 × 件数，四舍五入取整"></td>
@@ -1297,7 +1302,6 @@ watch(() => props.initialDraft, async (value) => {
                   <input v-if="isHq" v-model.number="line.cbm" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right">
                   <output v-else :aria-label="`第${index + 1}行CBM`" class="block py-1 text-right tabular-nums">{{ line.cbm?.toFixed(2) }}</output>
                 </td>
-                <td v-if="!isHq" class="px-2 py-1"><input :value="line.cartonVolume == null ? null : Number(line.cartonVolume.toPrecision(12))" type="number" min="0" step="any" :aria-label="`第${index + 1}行每箱体积`" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="updateShipmentVolume(line, ($event.target as HTMLInputElement).value)"></td>
                 <td class="px-2 py-1"><input v-model="line.category" class="h-7 w-16 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
                 <td class="px-2 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
@@ -1307,22 +1311,25 @@ watch(() => props.initialDraft, async (value) => {
                 <td class="px-2 py-1"><input v-model="line.department" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1"><input v-model.number="line.pallet" type="number" min="0" step="0.5" placeholder="0" aria-label="卡板数量" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right tabular-nums"></td>
                 <td class="px-2 py-1 text-center">
+                  <ShippingSpacerButton v-if="draft" :row-number="index + 1" :active="line.blankAfter" @toggle="line.blankAfter = !line.blankAfter" />
+                </td>
+                <td class="px-2 py-1 text-center">
                   <button v-if="draft" type="button" class="text-rose-500 hover:text-rose-700" aria-label="删除明细" @click="removeLine(index)"><Trash2 class="size-3.5" /></button>
                 </td>
               </tr>
-              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td :colspan="isHq ? 18 : 20" class="h-6 bg-white"></td></tr>
+              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td :colspan="isHq ? 18 : 19" class="h-6 bg-white"></td></tr>
             </template>
             <tr class="bg-emerald-50/60 font-semibold text-emerald-950">
-              <td class="px-2 py-2" colspan="4">合计</td>
+              <td class="px-2 py-2" colspan="3">合计</td>
               <td class="px-2 py-2"></td>
               <td class="px-2 py-2 text-right">{{ totals.quantity }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cartons }}</td>
               <td class="px-2 py-2 text-right">{{ totals.grossWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.netWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cbm.toFixed(2) }}</td>
-              <td :colspan="isHq ? 6 : 8"></td>
+              <td :colspan="isHq ? 6 : 7"></td>
               <td class="px-2 py-2 text-right tabular-nums">{{ totals.pallet }}</td>
-              <td></td>
+              <td colspan="2"></td>
             </tr>
           </tbody>
         </table>
@@ -1330,7 +1337,7 @@ watch(() => props.initialDraft, async (value) => {
           <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="addLine">
             <Plus class="size-3.5" />添加明细
           </button>
-          <ShippingSpacerButton :row-number="draft?.lines.length || 0" :active="!!draft?.lines[draft.lines.length - 1]?.blankAfter" @toggle="toggleEndBlank" />
+          <ShippingSpacerButton v-if="lastLine" :active="lastLine.blankAfter" @toggle="lastLine.blankAfter = !lastLine.blankAfter" />
         </div>
       </div>
     </template>

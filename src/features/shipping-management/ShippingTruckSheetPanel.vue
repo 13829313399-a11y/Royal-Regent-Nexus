@@ -166,7 +166,7 @@ watch(() => props.initialTaskId, (taskId) => {
       <div class="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h2 class="text-[16px] font-bold text-emerald-950">车的出货单</h2>
-          <p class="mt-0.5 text-[11px] text-slate-500">盐田仓 CFS 客上车（B 线车货）；W 车次手动填写，表格按 CFS + 车次命名。</p>
+          <p class="mt-0.5 text-[11px] text-slate-500">盐田仓 CFS 客上车（B 线车货）；W 柜次手动填写，表格按 CFS + 车次命名。</p>
         </div>
         <button type="button" class="text-[13px] font-semibold text-emerald-800 hover:underline" @click="emit('back')">← 返回工厂排期单</button>
       </div>

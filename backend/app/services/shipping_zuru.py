@@ -178,7 +178,13 @@ def render_hq_xlsx(payload: dict) -> bytes:
     number = str(header.get('number') or '').strip()
     if number:
         match = re.match(r'^[Ww]\s*(\d+)$', number)
-        ws['L3'] = f'车头注明   W {match.group(1)}柜' if match else f'车头注明   {number}柜'
+        k_match = re.match(r'^[Kk]\s*(\d+)$', number)
+        if match:
+            ws['L3'] = f'车头注明   W {match.group(1)} 柜'
+        elif k_match:
+            ws['L3'] = f'车头注明   K {k_match.group(1)} 柜'
+        else:
+            ws['L3'] = f'车头注明   {number} 柜'
     ws['L4'] = str(header.get('soNo') or '')
     ws['L5'] = str(header.get('vesselVoyage') or '')
     ws['L6'] = str(header.get('blNo') or '')
@@ -212,21 +218,21 @@ def render_hq_xlsx(payload: dict) -> bytes:
             ws.cell(row=row, column=6, value=line.get('quantity'))
         ws.cell(row=row, column=7, value=cartons)
         if gross_per and cartons:
+            ws.cell(row=row, column=8, value=f'=M{row}*G{row}')
+        else:
+            ws.cell(row=row, column=8, value=line.get('grossWeight'))
+        if net_per and cartons:
             ws.cell(row=row, column=9, value=f'=N{row}*G{row}')
         else:
-            ws.cell(row=row, column=9, value=line.get('grossWeight'))
-        if net_per and cartons:
-            ws.cell(row=row, column=10, value=f'=O{row}*G{row}')
-        else:
-            ws.cell(row=row, column=10, value=line.get('netWeight'))
-        ws.cell(row=row, column=11, value=line.get('cbm'))
-        ws.cell(row=row, column=12, value=line.get('country') or '')
-        ws.cell(row=row, column=13, value=line.get('brand') or '')
-        ws.cell(row=row, column=14, value=gross_per)
-        ws.cell(row=row, column=15, value=net_per)
-        ws.cell(row=row, column=16, value=cbm_per)
-        ws.cell(row=row, column=17, value=line.get('remark') or '')
-        ws.cell(row=row, column=18, value=line.get('po') or '')
+            ws.cell(row=row, column=9, value=line.get('netWeight'))
+        ws.cell(row=row, column=10, value=line.get('cbm'))
+        ws.cell(row=row, column=11, value=line.get('country') or '')
+        ws.cell(row=row, column=12, value=line.get('brand') or '')
+        ws.cell(row=row, column=13, value=gross_per)
+        ws.cell(row=row, column=14, value=net_per)
+        ws.cell(row=row, column=15, value=cbm_per)
+        ws.cell(row=row, column=16, value=line.get('remark') or '')
+        ws.cell(row=row, column=17, value=line.get('po') or '')
 
     extras = [
         ('D14', '车牌', header.get('plate')),
@@ -286,7 +292,7 @@ def render_zuru_xlsx(payload: dict) -> bytes:
     put('E7', f"{header.get('transportCompany') or ''}派{header.get('containerType') or '40HQ'}柜出货如下", border=False)
     put('P7', f"成交方式：{header.get('tradeTerm') or 'FOB'}", border=False)
 
-    headers = ['序号', '洋行', '合约', '工厂备案货号', '出货申报货号', '数量', '箱数', '毛重', '毛重', '净重', 'CBM',
+    headers = ['序号', '洋行', '合约', '工厂备案货号', '出货申报货号', '数量', '箱数', '毛重', '净重', 'CBM',
                '出口国家', '品牌', '每箱毛重', '每箱净重', '每箱体积', '备注', 'PO']
     for index, text in enumerate(headers, start=1):
         put(f'{get_column_letter(index)}8', text, bold=True)
@@ -294,7 +300,7 @@ def render_zuru_xlsx(payload: dict) -> bytes:
     row = 9
     for seq, line in enumerate(lines, start=1):
         values = [seq, line.get('tradingHouse'), line.get('contract'), line.get('filingCode'),
-                  line.get('declareCode'), line.get('quantity'), line.get('cartons'), '',
+                  line.get('declareCode'), line.get('quantity'), line.get('cartons'),
                   line.get('grossWeight'), line.get('netWeight'), line.get('cbm'), line.get('country'),
                   line.get('brand'), line.get('grossPerCarton'), line.get('netPerCarton'), line.get('cbmPerCarton'),
                   line.get('remark'), line.get('po')]
@@ -304,8 +310,8 @@ def render_zuru_xlsx(payload: dict) -> bytes:
 
     total_row = row
     put(f'A{total_row}', '合计', bold=True)
-    for column, key in (('F', 'quantity'), ('G', 'cartons'), ('I', 'grossWeight'),
-                        ('J', 'netWeight'), ('K', 'cbm')):
+    for column, key in (('F', 'quantity'), ('G', 'cartons'), ('H', 'grossWeight'),
+                        ('I', 'netWeight'), ('J', 'cbm')):
         put(f'{column}{total_row}', totals[key], bold=True)
 
     manual = total_row + 2

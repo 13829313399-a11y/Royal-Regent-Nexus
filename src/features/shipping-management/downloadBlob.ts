@@ -18,9 +18,10 @@ const pickerWindow = () => window as DirectoryPickerWindow
 const shippingArchiveFolder = '船务表格'
 const shippingModuleFolders = {
   so: 'SO排出货单',
-  w217: 'W车单',
+  w217: 'W柜单',
   truck: '车的出货单',
   supplement: '补料',
+  codeMapping: '货号映射',
 } as const
 type ShippingDownloadModule = keyof typeof shippingModuleFolders
 

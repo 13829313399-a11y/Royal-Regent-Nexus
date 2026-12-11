@@ -23,7 +23,6 @@ import { cartonsFromPacking, initializeShipmentVolume, updateShipmentVolume, nor
 import { commonPackingListHeader, factoryScheduleLineSource } from './shippingLoadingSources'
 import { formatTruckTableName, manualTruckTableName } from './truckTableName'
 import ShippingBrandField from './ShippingBrandField.vue'
-import ShippingPackingListImport from './ShippingPackingListImport.vue'
 import { packingImportVersion, takePackingLines } from './packingImportQueue'
 import { SHIPPING_TRADING_HOUSE_OPTIONS } from './shippingTradingHouseOptions'
 import ShippingTradingHouseInput from './ShippingTradingHouseInput.vue'
@@ -49,7 +48,6 @@ const tasks = ref<ShippingScheduleTask[]>([])
 const selectedTaskId = ref('')
 const LAST_TASK_KEY = `shipping-truck-last-task:${props.factoryId}`
 const search = ref('')
-const searchField = ref<'all' | 'contract' | 'filing'>('all')
 const searching = ref(false)
 const historyVersion = ref(0)
 const draft = ref<BulkTruckDraft | null>(null)
@@ -62,6 +60,7 @@ const headerTradingHouse = computed({
 const DEFAULT_COUNTRY = '中国'
 const starterLines = ref([emptyTruckLine()])
 const sheetLines = computed(() => draft.value?.lines ?? starterLines.value)
+const lastLine = computed(() => draft.value?.lines.at(-1))
 const loading = ref(false)
 const exporting = ref(false)
 const message = ref('')
@@ -584,12 +583,6 @@ function emptyTruckHeader(): BulkTruckHeader {
 
 watch(() => packingImportVersion.value, consumeQueuedPackingLines)
 
-function toggleEndBlank() {
-  const lines = draft.value?.lines ?? []
-  const last = lines[lines.length - 1]
-  if (last) last.blankAfter = !last.blankAfter
-}
-
 function toDateTimeLocal(value: unknown) {
   const text = String(value || '').trim()
   if (!text) return ''
@@ -707,15 +700,10 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
     <div class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4">
       <div class="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h2 class="text-[16px] font-bold text-emerald-950">2026 盐田散货（W 车）</h2>
+          <h2 class="text-[16px] font-bold text-emerald-950">2026 盐田散货（W 柜）</h2>
           <p class="mt-0.5 text-[11px] text-slate-500">散货送仓车货表；数量 = 箱数 × 每箱数量，毛重/净重 = 每箱重量 × 箱数。</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <ShippingPackingListImport
-            :factory-id="factoryId"
-            @import="applyPackingList"
-            @notify="(value: string) => { message = value }"
-          />
           <button type="button" class="text-[11px] font-semibold text-emerald-800 hover:underline" @click="emit('back')">← 返回工厂排期单</button>
         </div>
       </div>
@@ -832,7 +820,7 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
               <option value="12T">12吨</option>
               <option value="15T">15吨</option>
               <option value="客上车">客上车</option>
-              <option value="W">客车W车</option>
+              <option value="W">客车W柜</option>
             </select>
           </label>
           <label key="truckCount" class="text-[11px] text-slate-500">车辆数量
@@ -847,11 +835,6 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
         </div>
       </div>
       <div class="mt-3 flex flex-wrap items-center justify-end gap-2">
-        <select v-model="searchField" aria-label="搜索字段" class="h-9 rounded-lg border border-emerald-200 bg-white px-2 text-[12px]">
-          <option value="all">全部</option>
-          <option value="contract">合同号</option>
-          <option value="filing">备案货号</option>
-        </select>
         <input
           v-model="search"
           type="search"
@@ -861,12 +844,6 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
           @keyup.enter="runSearch"
         >
         <button type="button" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="searching" @click="runSearch">{{ searching ? '搜索中…' : '搜索' }}</button>
-        <select v-if="showSchedulePicker" v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft">
-          <option value="">选择工厂排期</option>
-          <option v-for="task in tasks" :key="task.id" :value="task.id">
-            {{ task.so_number || task.id }} · {{ task.port || '-' }} · {{ task.planned_ship_date || '-' }}
-          </option>
-        </select>
         <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800" @click="emit('back')">← 返回工厂排期</button>
         <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="exporting || rowLookup.pending.value || weightMapping.pending.value" @click="download">
           <Download class="size-3.5" />{{ exporting ? '生成中…' : '导出发货表' }}
@@ -885,9 +862,10 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
               <th class="px-2 py-2">工厂备案货号</th><th class="px-2 py-2">出货申报货号</th><th class="px-2 py-2">货名</th><th class="px-2 py-2">数量</th>
               <th class="px-2 py-2">箱数</th><th class="px-2 py-2">毛重</th><th class="px-2 py-2">净重</th>
               <th class="px-2 py-2">CBM</th><th class="px-2 py-2">出口国家</th><th class="px-2 py-2">每箱毛重</th>
-              <th class="px-2 py-2">每箱净重</th><th class="px-2 py-2">每箱体积 (ft³)</th><th class="px-2 py-2">品牌</th>
+              <th class="px-2 py-2">每箱净重</th><th class="px-2 py-2">品牌</th>
               <th class="px-2 py-2">SO/订舱号</th><th class="px-2 py-2">PO/箱唛</th><th class="px-2 py-2">船期</th><th class="px-2 py-2">备注</th>
-              <th class="px-2 py-2">板数</th><th></th>
+              <th class="px-2 py-2">板数</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">插入空行</th><th scope="col" aria-label="删除明细"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
@@ -917,13 +895,15 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
                 <td class="px-1 py-1"><ShippingCountryInput v-model="line.country" :row-number="index + 1" class="w-20" /></td>
                 <td class="px-1 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="weightMapping.manual(line)"></td>
                 <td class="px-1 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="weightMapping.manual(line)"></td>
-                <td class="px-1 py-1"><input :value="line.cartonVolume == null ? null : Number(line.cartonVolume.toPrecision(12))" type="number" min="0" step="any" :aria-label="`第${index + 1}行每箱体积`" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="updateShipmentVolume(line, ($event.target as HTMLInputElement).value)"></td>
                 <td class="px-1 py-1"><input v-model.trim="line.brand" :aria-label="`第${index + 1}行品牌`" class="h-7 w-28 rounded border border-emerald-100 bg-white px-1" @input="brandEdits.markEdited(line)"></td>
                 <td class="px-1 py-1"><input v-model="line.so" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model="line.po" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-20 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model="line.shippingNote" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model="line.remark" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model="line.boards" aria-label="板数" class="h-7 w-12 rounded border border-emerald-100 px-1"></td>
+                <td class="px-1 py-1 text-center">
+                  <ShippingSpacerButton v-if="draft" :row-number="index + 1" :active="line.blankAfter" @toggle="line.blankAfter = !line.blankAfter" />
+                </td>
                 <td class="px-1 py-1 text-center"><button v-if="draft" type="button" class="inline-flex size-6 items-center justify-center rounded text-rose-500 hover:bg-rose-50" aria-label="删除明细" @click="removeLine(index)"><Trash2 class="size-3.5" /></button></td>
               </tr>
               <tr v-if="line.blankAfter" aria-label="空白分隔行"><td colspan="22" class="h-6 bg-white"></td></tr>
@@ -932,10 +912,12 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
               <td class="px-2 py-2" colspan="6">
                 <div class="flex flex-col items-start gap-2">
                   <span>合计</span>
-                  <button v-if="draft" type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-semibold text-emerald-800 hover:bg-emerald-50" @click="addLine">
-                    <Plus class="size-3.5" />添加明细
-                  </button>
-                  <ShippingSpacerButton v-if="draft" :row-number="draft.lines.length" :active="!!draft.lines[draft.lines.length - 1]?.blankAfter" @toggle="toggleEndBlank" />
+                  <div v-if="draft" class="flex flex-wrap items-center gap-2">
+                    <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 text-[12px] font-semibold text-emerald-800 hover:bg-emerald-50" @click="addLine">
+                      <Plus class="size-3.5" />添加明细
+                    </button>
+                    <ShippingSpacerButton v-if="lastLine" :active="lastLine.blankAfter" @toggle="lastLine.blankAfter = !lastLine.blankAfter" />
+                  </div>
                 </div>
               </td>
               <td class="px-2 py-2 text-right">{{ totals.quantity }}</td>

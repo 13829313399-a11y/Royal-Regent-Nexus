@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   BookOpen,
   Building2,
+  Factory,
   CalendarClock,
   ClipboardCheck,
   ClipboardList,
@@ -30,13 +31,14 @@ import ShippingSupplementPanel from './ShippingSupplementPanel.vue'
 import ShippingCustomsPanel from './ShippingCustomsPanel.vue'
 import ShippingProductHistoryPanel from './ShippingProductHistoryPanel.vue'
 import ShippingMasterDataPanel from './ShippingMasterDataPanel.vue'
+import ShippingFactoryMappingPanel from './ShippingFactoryMappingPanel.vue'
 import ShippingBillManagementPanel from './ShippingBillManagementPanel.vue'
 import ShippingDownloadLocation from './ShippingDownloadLocation.vue'
 import ShippingPalletStatsPanel from './ShippingPalletStatsPanel.vue'
 import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles, supportsW217 } from './contracts'
 import { clearPackingLines } from './packingImportQueue'
 
-type ShippingPage = 'email' | 'orders' | 'so' | 'truck' | 'supplement' | 'customs' | 'codes' | 'master' | 'daily' | 'bills' | 'pallets'
+type ShippingPage = 'email' | 'orders' | 'so' | 'truck' | 'supplement' | 'customs' | 'codes' | 'master' | 'factory' | 'daily' | 'bills' | 'pallets'
 type SoSheet = 'cabinet' | 'w217'
 type MailSheetSource = { factoryId: string; taskId: string; revision: number }
 
@@ -49,7 +51,7 @@ const menu = [
   { id: 'email', label: '邮件导入', icon: Mail, page: 'email' },
   { id: 'orders', label: '工厂排期单', icon: ClipboardList, page: 'orders' },
   { id: 'codes', label: '货号映射', icon: Tags, page: 'codes' },
-  { id: 'vendor', label: '厂商映射', icon: Building2, page: 'master' },
+  { id: 'vendor', label: '工厂映射', icon: Factory, page: 'factory' },
   { id: 'pallet', label: '卡板统计', icon: Package, page: 'pallets' },
   { id: 'container', label: '找提单/核对', icon: ClipboardCheck, page: 'bills' },
 ] as const
@@ -70,6 +72,7 @@ function normalizePage(value: unknown): ShippingPage {
   if (value === 'customs') return 'customs'
   if (value === 'codes') return 'codes'
   if (value === 'master') return 'master'
+  if (value === 'factory') return 'factory'
   if (value === 'daily') return 'daily'
   if (value === 'bills') return 'bills'
   if (value === 'pallets') return 'pallets'
@@ -95,7 +98,7 @@ let feedbackTimer: ReturnType<typeof setTimeout> | undefined
 const activeMenuId = computed(() => {
   if (activePage.value === 'orders' || activePage.value === 'so' || activePage.value === 'truck' || activePage.value === 'supplement' || activePage.value === 'customs') return 'orders'
   if (activePage.value === 'codes') return 'codes'
-  if (activePage.value === 'master') return 'vendor'
+  if (activePage.value === 'master' || activePage.value === 'factory') return 'vendor'
   if (activePage.value === 'daily') return 'daily'
   if (activePage.value === 'bills') return 'container'
   if (activePage.value === 'pallets') return 'pallet'
@@ -330,6 +333,9 @@ onBeforeUnmount(() => {
           </section>
           <section v-else-if="activePage === 'orders'" aria-label="出货单管理">
             <ShippingOrderWorkspace :key="factoryId" :profile="profile" :initial-task-ids="initialScheduleTaskIds" @notify="notify" @open-so-sheet="setPage('so', lastSoSheet)" @open-truck-sheet="setPage('truck')" @open-supplement="setPage('supplement')" />
+          </section>
+          <section v-else-if="activePage === 'factory'" aria-label="工厂映射管理">
+            <ShippingFactoryMappingPanel :profile="profile" />
           </section>
           <section v-else-if="activePage === 'master'" aria-label="基础资料">
             <ShippingMasterDataPanel :profile="profile" />
