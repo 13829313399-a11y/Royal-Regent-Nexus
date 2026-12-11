@@ -5,7 +5,7 @@ import pytest
 
 from test_molding_sample_api import make_client, login_as
 from test_carton_supplier_portal import setup_portal, supplier_login, ship_payload, receive_payload
-from test_carton_history_identity_api import _orders
+from carton_test_data import _orders
 from test_carton_replenishment_api import body, replenish
 from test_carton_transaction_guards_api import BASE
 

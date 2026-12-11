@@ -117,7 +117,7 @@ def tracked(row: dict[str, Any]) -> bool:
     order_type = str(row.get("order_type") or "").strip()
     return order_type in TRACKED_TYPES or (
         not order_type and row.get("schedule_section") in {"CANCELLED", "SHIPPED"}
-    )
+    ) or (row.get("huakang_b") is True and order_type == "取消单" and row.get("schedule_section") == "CANCELLED")
 
 
 def annotate_changes(

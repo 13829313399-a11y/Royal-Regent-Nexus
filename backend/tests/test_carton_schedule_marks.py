@@ -143,3 +143,84 @@ def test_schedule_api_recognizes_preorder_files_and_rechecks_archive_factory_and
             client.app.dependency_overrides[auth.get_current_user] = lambda: user
             assert client.get(url, params=params).status_code == 403
         client.app.dependency_overrides.clear()
+
+
+def test_same_batch_current_manual_decisions_are_atomic_and_refresh_the_source_basis(monkeypatch, tmp_path):
+    from fastapi import HTTPException
+    import json
+    from sqlalchemy import select
+    from test_carton_inspection_review import ok
+    from test_carton_item_schedule import source_row, workbook
+    from test_carton_schedule_quantity_matching_acceptance import isolated_client
+
+    factory = {'factory_id': 'huaxing'}
+    root = '/api/carton-procurement'
+    with isolated_client(monkeypatch, tmp_path) as client:
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonAuditEvent
+        from app.services import carton_procurement as core
+
+        rows = [source_row(contract=f'QA-MARK-{i}', item=f'QA-ITEM-{i}', qty=100 + i) for i in range(3)]
+        points = [{'source_sheet': '子弹枪ITEM表', 'source_row': number} for number in (4, 5, 6)]
+
+        def upload(filename):
+            return ok(client.post(root + '/weekly-imports', params=factory, data={'customer_code': 'DICKIE'},
+                                  files={'file': (filename, workbook(rows))}))['id']
+
+        def submit(batch, selected, marked, **options):
+            return client.post(root + '/schedule-order-marks/bulk', json={
+                **factory, 'batch_id': batch, 'rows': selected, 'marked': marked, **options,
+            })
+
+        def events():
+            with SessionLocal() as db:
+                return [json.loads(event.detail_json) for event in db.scalars(select(CartonAuditEvent)
+                        .where(CartonAuditEvent.event_type == 'SCHEDULE_ORDER_MARK_CHANGED')
+                        .order_by(CartonAuditEvent.sequence))]
+
+        old_batch = upload('initial.xlsx')
+        # Legacy callers omit current_only. The middle line has never been marked.
+        assert ok(submit(old_batch, [points[0], points[2]], True))['changed_count'] == 2
+        rows[0][7] = 150
+        current_batch = upload('changed.xlsx')
+        initial_events = events()
+
+        # A later version invalidates the whole selection, including a request to revoke.
+        assert submit(old_batch, points, False, current_only=True).status_code == 409
+        assert events() == initial_events
+
+        # Even a row already in the target state must undergo the live responsibility check.
+        check = core.ensure_customer_operation
+        calls = []
+
+        def deny_last(db, user, factory_id, customer):
+            check(db, user, factory_id, customer)
+            calls.append((factory_id, customer))
+            if len(calls) == len(points):
+                raise HTTPException(403, '责任范围已变化')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(core, 'ensure_customer_operation', deny_last)
+            assert submit(current_batch, points, True, current_only=True).status_code == 403
+        assert calls == [('huaxing', 'DICKIE')] * len(points)
+        assert events() == initial_events
+
+        # Update the changed mark basis and register the new line in one operation.
+        # The unchanged third mark keeps its existing audit and is excluded from changed_count.
+        response = ok(submit(current_batch, points, True, current_only=True, reason='已核对测试采购凭证'))
+        assert response['changed_count'] == 2
+        updated = events()[len(initial_events):]
+        assert [(event['source_row'], int(event['demand_snapshot']['quantity'])) for event in updated] == [(4, 150), (5, 101)]
+        assert len({event['operation_id'] for event in updated}) == 1
+        assert all(event['batch_id'] == current_batch and event['reason'] == '已核对测试采购凭证' for event in updated)
+        assert ok(submit(current_batch, points, True, current_only=True))['changed_count'] == 0
+        assert events() == [*initial_events, *updated]
+
+        # A mixed revoke keeps an already-cleared row as a no-op and clears only selected live marks.
+        assert ok(submit(current_batch, [points[1]], False, current_only=True))['changed_count'] == 1
+        before_revoke = events()
+        assert ok(submit(current_batch, points, False, current_only=True))['changed_count'] == 2
+        cleared = events()[len(before_revoke):]
+        assert [event['source_row'] for event in cleared] == [4, 6]
+        assert len({event['operation_id'] for event in cleared}) == 1
+        assert all(event['batch_id'] == current_batch and not event['marked'] for event in cleared)

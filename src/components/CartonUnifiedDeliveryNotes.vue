@@ -28,7 +28,7 @@ const editing = ref(false), busy = ref(false), error = ref(''), message = ref(''
 const receiptForm = ref<HTMLFormElement | null>(null)
 const focusedPaperIds = shallowRef<string[] | null>(null)
 function allowedReceiptLine(line: UnifiedDeliveryLine) {
-  return line.source_kind !== 'SPECIAL' || props.group.special.find(item => item.id === line.special_request_id)?.permissions.can_receive !== false
+  return line.source_kind !== 'SPECIAL'
 }
 const editableRows = computed(() => rows.value.filter(row => allowedReceiptLine(row.source)
   && (!focusedPaperIds.value || focusedPaperIds.value.includes(row.source.id))))
@@ -43,7 +43,7 @@ const date = ref(''), correctionReason = ref(''), splitConfirmation = ref('')
 const remainingAction = ref<'WAIT' | 'CLOSE'>('WAIT'), closeReason = ref('')
 const reopening = ref(false), reopenReason = ref('')
 const reopenRows = ref<{ source: UnifiedDeliveryLine; selected: boolean; quantity: string }[]>([])
-const closedLines = computed(() => props.group.lines.filter(line => scaled(line.closed_quantity || '0') > 0n))
+const closedLines = computed(() => props.group.lines.filter(line => allowedReceiptLine(line) && scaled(line.closed_quantity || '0') > 0n))
 const closureNotes = computed(() => [
   ...(props.group.formal?.acceptance_history || []).flatMap(batch => batch.lines.filter(line => line.difference_reason).map(line => `${batch.acceptance_date || ''} · ${line.difference_reason}`)),
   ...props.group.special.flatMap(request => request.shipments.flatMap(shipment => (shipment.closures || []).map(item => `${item.acceptance_date} · ${item.reason}`))),
@@ -58,7 +58,6 @@ async function checkCandidates() {
   catch (cause) { if (token === generation) candidateError.value = getApiErrorMessage(cause) }
   finally { if (token === generation) candidateLoading.value = false }
 }
-const extra = ref<Record<string, { kind: '' | 'SAMPLE' | 'WORKSHOP_MISC'; requester: string; workshop: string }>>({})
 let generation = 0, controller = new AbortController()
 const attempts = new Map<string, string>()
 const receiptAuthority = computed(() => !props.supplier && props.canReceive && props.group.can_operate)
@@ -127,7 +126,6 @@ function open() {
     received: '', damaged: '0', rejected: '0', unusable: '0', allocations: [],
     action: originalPrice(source) == null ? 'PENDING' : Number(originalPrice(source)) === 0 ? source.free_confirmed ? 'FREE' : 'PENDING' : 'MATCH', price: originalPrice(source) ?? '', reason: supplierReceiptPrice(source).price_reason, difference: '', close: false }))
   void checkCandidates()
-  extra.value = Object.fromEntries(props.group.special.filter(item => item.origin === 'SUPPLIER_EXTRA').map(item => [item.id, { kind: item.shipments.some(shipment => shipment.receipts?.some(receipt => receipt.status === 'POSTED')) && item.kind === 'SAMPLE' ? 'SAMPLE' : item.shipments.some(shipment => shipment.receipts?.some(receipt => receipt.status === 'POSTED')) && item.kind === 'WORKSHOP_MISC' ? 'WORKSHOP_MISC' : '', requester: item.requester_name || '', workshop: item.workshop_id || '' }]))
   if (props.mobile || papers) void nextTick(() => {
     if (props.mobile && editing.value) receiptForm.value?.focus({ preventScroll: true })
     if (!papers) return
@@ -176,12 +174,7 @@ async function submitReopening() {
     error.value = '请选择误关闭纸品，填写不超过已结束余量的重开数量及至少四字原因。'; return
   }
   const formal = selected.filter(row => row.source.source_kind === 'FORMAL')
-  const special = props.group.special.flatMap(request => request.shipments.flatMap(shipment => {
-    const chosen = selected.filter(row => row.source.special_shipment_id === shipment.id)
-    return chosen.length ? [{ request_id: request.id, shipment_id: shipment.id, expected_revision: request.revision,
-      lines: chosen.map(row => ({ shipment_line_id: row.source.id, quantity: row.quantity })) }] : []
-  }))
-  const payload = { factory_id: props.group.factory_id, reason: reopenReason.value.trim(), special,
+  const payload = { factory_id: props.group.factory_id, reason: reopenReason.value.trim(),
     ...(formal.length && props.group.formal ? { formal: { expected_revision: props.group.formal.revision,
       lines: formal.map(row => ({ shipment_line_id: row.source.id, quantity: row.quantity })) } } : {}) }
   const signature = 'reopen:' + JSON.stringify(payload)
@@ -222,14 +215,6 @@ async function submit() {
     location_allocations: effective(row) > 0n ? row.allocations : [],
     ...(row.close ? { close_remaining: true } : {}), price_action: row.action, price_reason: row.reason.trim(), unit_price: row.action === 'PENDING' ? originalPrice(row.source) ?? '0' : row.price,
     ...(row.action === 'FREE' || row.action === 'PROPOSE' && Number(row.price) === 0 ? { zero_price_kind: 'FREE' } : {}) })
-  const special = props.group.special.flatMap(request => request.shipments.flatMap(shipment => {
-    const groupRows = chosen.filter(row => row.source.special_shipment_id === shipment.id)
-    if (!groupRows.length) return []
-    const extraChoice = extra.value[request.id]
-    return [{ request_id: request.id, shipment_id: shipment.id, expected_revision: request.revision, lines: groupRows.map(common), remaining_action: remainingAction.value, close_reason: closeReason.value.trim(),
-      ...(extraChoice?.kind ? { received_kind: extraChoice.kind, requester_name: extraChoice.requester.trim(), workshop_id: extraChoice.kind === 'WORKSHOP_MISC' ? extraChoice.workshop : '' } : {}) }]
-  }))
-  if (chosen.some(row => effective(row) > 0n && row.source.origin === 'SUPPLIER_EXTRA' && !extra.value[row.source.special_request_id || '']?.kind)) { error.value = '额外送货须核对用途：请选择样板或杂单入库类型。'; return }
   const formalRows = chosen.some(row => row.source.source_kind === 'FORMAL') ? rows.value.filter(row => row.source.source_kind === 'FORMAL') : []
   const formalLines = formalRows.map(row => {
     const closing = (remainingAction.value === 'CLOSE' || row.close) && scaled(row.received) < scaled(receivableQuantity(row.source))
@@ -243,7 +228,7 @@ async function submit() {
   if (formalLines.some(line => line.difference_reason.length > 1000)) {
     error.value = '差异说明与短送结案原因合计不能超过 1000 字。'; return
   }
-  const payload = { factory_id: props.group.factory_id, expected_revision: props.group.revision, acceptance_date: date.value, special,
+  const payload = { factory_id: props.group.factory_id, expected_revision: props.group.revision, acceptance_date: date.value,
     ...(formalLines.length && props.group.formal ? { formal: { expected_revision: props.group.formal.revision, remaining_action: remainingAction.value, split_confirmation: splitConfirmation.value, new_delivery_confirmation: newDeliveryConfirmed.value, correction_reason: reason,
        lines: formalLines } } : {}) }
   const signature = JSON.stringify(payload)
@@ -296,7 +281,6 @@ async function download(line: UnifiedDeliveryLine) {
           <input v-model="correctionReason" aria-label="送货单验收更正原因" aria-required="true" :disabled="busy" maxlength="1000" placeholder="请填写至少四字更正原因">
         </label>
       </div>
-      <section v-for="request in group.special.filter(item => item.origin === 'SUPPLIER_EXTRA' && (!focusedPaperIds || editableRows.some(row => row.source.special_request_id === item.id)))" :key="request.id" class="grid gap-3 rounded-lg bg-amber-50 p-3 sm:grid-cols-3"><label>额外纸品用途<select v-model="extra[request.id]!.kind" :aria-label="`${request.id}额外用途`" :disabled="busy"><option value="">选择入库类型</option><option value="SAMPLE">样板</option><option value="WORKSHOP_MISC">杂单</option></select></label></section>
       <fieldset v-for="{ row, inbound, quantityValid, missingLocation } in receiptEntries" :key="row.source.id" :disabled="busy" class="min-w-0 space-y-3 rounded-lg border p-3">
         <legend class="px-1 text-sm font-semibold">{{ row.source.packaging_type }} · {{ row.source.specification }}</legend>
         <p class="break-words text-xs text-slate-600">客户 {{ row.source.customer_name || '未填写' }}<template v-if="row.source.contract_no"> · 合同 {{ row.source.contract_no }}</template> · 订单 {{ row.source.order_no || '未关联' }} · 货号 {{ row.source.item_no || '未填写' }}</p>

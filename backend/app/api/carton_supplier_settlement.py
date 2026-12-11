@@ -2,7 +2,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.db import get_db
-from app.api.carton_procurement import _ensure_permission
+from app.api.carton_procurement_access import _ensure_permission
 from app.services.auth import AuthContext, get_current_user
 from app.schemas.carton_supplier_settlement import SettlementSave, SettlementAction, AcceptanceDateUpdate, ReturnDateUpdate, ReturnDateCorrection, MonthlySettlementAction, MonthlySnapshotAction
 from app.services import carton_supplier_settlement as service

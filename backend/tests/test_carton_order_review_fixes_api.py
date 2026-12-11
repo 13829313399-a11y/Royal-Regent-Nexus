@@ -127,16 +127,32 @@ def test_failed_order_request_does_not_reserve_request_id(monkeypatch):
         with SessionLocal() as db:
             from sqlalchemy import select
             assert not db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.event_type == "SCHEDULE_ORDER_LINKED")).all()
+        lookup = {"factory_id": "huaxing", "request_id": request_id}
+        query = BASE + "/schedule-summary/submitted-order"
+        absent = client.get(query, params=lookup)
+        assert absent.status_code == 200 and absent.json() is None
         payload["lines"] = _order_payload()["lines"]
         first = client.post(BASE + "/orders", json=payload)
         assert first.status_code == 201, first.text
         row = first.json()
         assert row["revision"] == 1
+        found = client.get(query, params=lookup)
+        assert found.status_code == 200 and found.json()["id"] == row["id"]
+        assert client.get(query, params={**lookup, "request_id": uuid4().hex}).json() is None
         assert client.post(BASE + "/orders", json=payload).json() == row
         assert client.get(BASE + "/orders", params={"factory_id": "huaxing"}).json()["total"] == 1
         with SessionLocal() as db:
             assert len(db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.event_type == "SCHEDULE_ORDER_LINKED")).all()) == 1
             assert len(db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.event_type == "ORDER_CREATED")).all()) == 1
+
+        with SessionLocal() as db:
+            from app.models.carton_procurement import CartonOrder
+            db.get(CartonOrder, row["id"]).deleted_at = "2026-08-06T10:00:00+08:00"
+            db.commit()
+        assert client.get(query, params=lookup).status_code == 410
+        login_as(client, "admin")
+        other_user = client.get(query, params=lookup)
+        assert other_user.status_code == 200 and other_user.json() is None
 
 
 def test_date_authorization_reads_state_only_after_factory_lock(monkeypatch):

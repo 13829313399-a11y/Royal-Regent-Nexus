@@ -59,7 +59,7 @@ def binding_key(asset):
     special_targets = tuple(sorted({(x['order_id'], x.get('line_id', ''))
         for x in audience(session, asset)['special_orders']})) if session else ()
     from app.services import carton_asset_targets as quick_targets
-    quick=tuple(sorted((row['kind'],tuple(row['identity'])) for row in quick_targets.current(session,asset))) if session and asset.owner_department else ()
+    quick=tuple(sorted((row['kind'],tuple(row['identity'])) for row in quick_targets.current(session,asset,include_opening=False))) if session and asset.owner_department else ()
     return (asset.contract_number, asset.bound_order_id, asset.recognition_source,
         tuple(sorted(link.order_id for link in asset.order_bindings)), special_targets,quick)
 

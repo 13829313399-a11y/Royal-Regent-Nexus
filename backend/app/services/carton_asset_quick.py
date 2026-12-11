@@ -126,7 +126,7 @@ def save(db,user,factory,body,prepared,refresh_actor=None):
             else:
                 rows=resolve_many(db,user,factory,selected,supplier,scope=body.target_scope)
         elif body.target is not None or body.targets:raise HTTPException(422,'自动匹配或不关联时不可暗带目标')
-        elif parent:rows=targets.valid(db,parent)
+        elif parent:rows=targets.valid(db,parent,include_opening=False)
         elif body.target_scope == 'WAREHOUSE':
             rows = []
             if contract and body.association == 'AUTO':
@@ -154,6 +154,9 @@ def save(db,user,factory,body,prepared,refresh_actor=None):
         db.add(asset)
         lifecycle.initialize(db,user,asset,CartonMarkAssetUploadOptions(status=body.status,previous_asset_id=body.previous_asset_id,previous_revision=body.previous_revision))
         targets.record(db,user,asset,rows)
+        if parent and body.association != 'MANUAL':
+            from app.services.carton_asset_context import record_revision_originals
+            record_revision_originals(db, user, asset, parent)
         from app.services.carton_asset_visibility import record as record_visibility
         record_visibility(db,user,asset,body.shared_factory_ids)
         recipient=receiver(db,asset,rows)
@@ -206,11 +209,26 @@ def output(db,user,asset,*,supplier=None,view_factory=None,schedule_rows_by_fact
         candidates=targets.candidates(db,user,asset.factory_id,supplier=supplier) if supplier_candidates is None else supplier_candidates
         visible_targets=[x for x in candidates
             if assets.purchase_target(x) and x['id'] in purchase_ids] + archived
+    if state.previous_asset_id and visible_targets and view_factory in (None, asset.factory_id):
+        from app.models.carton_procurement import CartonOrder
+        from app.services.carton_asset_context import revision_would_replace_issued_original
+        from app.services.carton_asset_read_inputs import target_row
+
+        visible_targets = [row for row in visible_targets if not assets.purchase_target(row)
+            or not revision_would_replace_issued_original(db, asset,
+                target_row(db, CartonOrder, asset.factory_id, row['id']), row.get('issue_id'))]
     blocker=association_blocker(db,asset,supplier)
     original_manage=access.visible(db,user,asset,write=True,supplier=supplier,view_factory=view_factory)
+    can_rebind_opening = False
+    if can_manage and asset.asset_purpose == 'MATERIAL' and not asset.photo_group_id:
+        try:
+            access.require_warehouse_targets(user, view_factory or asset.factory_id, supplier=supplier, asset=asset)
+            can_rebind_opening = True
+        except HTTPException:
+            pass
     return dict(id=asset.id,factory_id=asset.factory_id,owner_department=asset.owner_department,
         legacy_source=not bool(asset.owner_department),association_blocker=blocker,
-        can_manage_original=original_manage,photo_group_id=asset.photo_group_id,
+        can_manage_original=original_manage,can_rebind_opening=can_rebind_opening,photo_group_id=asset.photo_group_id,
         sharing_mode=audience['sharing_mode'],shared_supplier_name=audience['shared_supplier_name'],
         can_change_audience=bool(not supplier and audience_editable(asset) and view_factory in (None,asset.factory_id)
             and original_manage and can_change_audience(db, user, asset)),
@@ -286,21 +304,31 @@ def associate(db,user,factory,identifier,body,refresh_actor=None):
             _lock_receipt_factory(db,factory)
         supplier=access.external_actor(db,user,asset) if factory==asset.factory_id else None
         access.ensure(db,user,asset,write=True,supplier=supplier,view_factory=factory,collaborate=True,collaboration_action='associate')
-        if body.target_scope == 'WAREHOUSE':
+        opening = body.target_scope == 'OPENING_PURCHASES'
+        if opening:
+            from app.services import carton_mark_cutover
+
+            carton_mark_cutover.ensure_source(db, user, factory, asset, supplier=supplier)
+        elif body.target_scope == 'WAREHOUSE':
             access.require_warehouse_targets(user, factory, supplier=supplier, asset=asset)
         rid,saved=requests.request_event(db,user,factory,body.request_id,'QUICK_ASSOCIATE',dict(id=identifier,body=body.model_dump()))
         if not saved or 'result' not in saved:
-            blocker=association_blocker(db,asset,supplier)
-            if blocker:raise HTTPException(409,blocker)
+            if not opening:
+                blocker=association_blocker(db,asset,supplier)
+                if blocker:raise HTTPException(409,blocker)
             if body.targets and body.target:raise HTTPException(422,'不能同时提交两组关联目标')
             selected = body.targets or ([body.target] if body.target else [])
-            if body.target_scope == 'WAREHOUSE':
+            if opening:
+                rows = carton_mark_cutover.append(db, user, factory, asset, selected)
+            elif body.target_scope == 'WAREHOUSE':
                 picker = targets.warehouse_picker(db, user, factory, asset=asset)
                 rows = picker.save(targets.resolve_selected(picker.rows, selected))
             else:
                 rows=resolve_many(db,user,factory,selected,supplier,scope=body.target_scope,retain=asset)
             lifecycle.bump(db,asset,body.revision)
-            if supplier and collaboration.internal(asset):
+            if opening:
+                carton_mark_cutover.save_links(db, user, asset, rows)
+            elif supplier and collaboration.internal(asset):
                 collaboration.record(db,user,asset,supplier,collaboration.TARGETS,targets=rows)
             else:
                 if body.target_scope=='ORDERS':

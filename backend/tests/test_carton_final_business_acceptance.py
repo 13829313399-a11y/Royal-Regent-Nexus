@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from openpyxl import load_workbook
 from test_molding_sample_api import make_client, login_as
-from test_carton_history_wide import workbook as history_book, row as history_row
+from test_carton_opening_purchases import upload as upload_opening_purchase
 from test_carton_opening_preview import workbook as opening_book
 from test_carton_return_dates import confirm_collaborative_returns
 
@@ -118,20 +118,23 @@ def test_complete_order_import_opening_receive_issue_and_two_month_closing(monke
         stock = {("QA-OPEN", "外箱"): 90, ("QA-OPEN", "平卡"): 50}
         check("期初90个外箱及50张平卡入账，未产生收料", stock, 195)
 
-        history = history_book([history_row(**{"客户名称": customer["customer_name"], "合同号": "QA-HISTORY", "货号": "QA-HISTORY",
-            "历史订单号": "QA-HISTORY-ORDER", "下单日期": "2026-08-20", "计划交期": "2026-09-25", "外箱需求数量": 30,
-            "外箱纸质": "A33", "外箱规格": "30*20*15"})])
-        (output / "history-input.xlsx").write_bytes(history)
-        upload_args = {"params": FACTORY, "files": {"file": ("history.xlsx", history)}}
-        response = client.post(BASE + "/history-orders/preview", **upload_args)
-        assert response.status_code == 200 and not response.json()["errors"], response.text
-        response = client.post(BASE + "/orders/history-imports", **upload_args, data={"expected_preview_fingerprint": response.json()["source_fingerprint"]})
-        assert response.status_code == 201, response.text
+        template = client.get(BASE + "/opening-purchases/template", params=FACTORY)
+        assert template.status_code == 200, template.text
+        book = load_workbook(BytesIO(template.content))
+        book.active.append(["2026-09-01", "QA-HISTORY-ORDER", customer["customer_code"], "QA-HISTORY",
+                            "QA-HISTORY", None, "2026-08-20", "2026-09-25", "外箱", "A33", "30*20*15",
+                            "cm", "个", 30, 0, 4, "CNY"])
+        stream = BytesIO()
+        book.save(stream)
+        preview = upload_opening_purchase(client, stream.getvalue())
+        assert preview.status_code == 200 and not preview.json()["errors"], preview.text
+        imported = upload_opening_purchase(client, stream.getvalue(), preview.json()["fingerprint"])
+        assert imported.status_code == 200 and imported.json()["imported_count"] == 1, imported.text
         old = orders()[0]
         assert old["quantity_basis"] == "EXPLICIT" and old["product_order_quantity"] is None
         assert D(old["lines"][0]["received_quantity"]) == 0
         assert old["status"] == "PENDING_SUPPLIER"
-        check("历史订单30个需求导入并锁定，库存未增加", stock, 195)
+        check("在途采购期初导入30个，库存未增加", stock, 195)
 
         day("2026-09-10")
         order = post("/orders", {"customer_code": customer["customer_code"], "customer_name": customer["customer_name"],
@@ -194,7 +197,7 @@ def test_complete_order_import_opening_receive_issue_and_two_month_closing(monke
         issue("QA-HISTORY", "外箱", 5, "QA-OUT-HISTORY")
         issue("QA-OPEN", "外箱", 10, "QA-OUT-OPEN-BOX")
         issue("QA-OPEN", "平卡", 20, "QA-OUT-OPEN-CARD")
-        check("历史订单正常收料出库，期初库存也可领用", stock, 594)
+        check("在途采购正常收料出库，期初库存也可领用", stock, 594)
         day("2026-09-26")
         issue("QA-NEW", "外箱", 10, "QA-RETURN-SEP", return_date="2026-09-26")
         check("供应商退货10个，库存扣平均成本34元", stock, 560)

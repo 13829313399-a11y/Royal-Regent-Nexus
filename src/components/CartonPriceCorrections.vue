@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import StatusPill from '@/components/common/StatusPill.vue'
 import CartonFilterBar from './CartonFilterBar.vue'
+import CartonPriceBatchDialog from './CartonPriceBatchDialog.vue'
 import CartonReasonQuickPicks from './CartonReasonQuickPicks.vue'
 import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
 import { useAuthStore } from '@/stores/auth'
@@ -12,7 +13,7 @@ import { factoryContexts } from '@/data/enterpriseMock'
 import { cartonPriceCorrectionsApi as api, pendingPriceCorrection, type PendingPriceCorrection, type PriceCorrectionAction, type PriceCorrectionActionBody, type PriceCorrectionBlocker, type PriceCorrectionDetail, type PriceCorrectionImpact, type PriceCorrectionsWorkspace } from '@/api/cartonPriceCorrections'
 import '@/features/carton-procurement/layout.css'
 
-const props = withDefaults(defineProps<{ factoryId?: string; visible?: boolean; readOnly?: boolean; factories?: { factory_id: string }[]; internal?: boolean; receiptLineId?: string; viewerKey?: string }>(), { internal: false, visible: true, factoryId: '', receiptLineId: '' })
+const props = withDefaults(defineProps<{ factoryId?: string; visible?: boolean; readOnly?: boolean; factories?: { factory_id: string }[]; internal?: boolean; batchDialog?: boolean; detailOnly?: boolean; receiptLineId?: string; viewerKey?: string }>(), { internal: false, visible: true, factoryId: '', receiptLineId: '' })
 const emit = defineEmits<{ changed: []; 'review-state': [state: {factoryId: string; loading: boolean; readError: string; error: string; pendingCount: number | null; canRead: boolean}]; navigate: [blocker: PriceCorrectionBlocker, currency: string] }>()
 const auth = useAuthStore()
 const factories = computed(() => [...new Set(props.internal ? [props.factoryId].filter(Boolean) : props.factories?.map(row => row.factory_id) ?? [props.factoryId].filter(Boolean))])
@@ -20,6 +21,7 @@ const factory = ref(''), keyword = ref(''), status = ref<'PENDING' | 'ALL'>(prop
 const workspace = ref<PriceCorrectionsWorkspace | null>(null), selected = ref<PriceCorrectionDetail | null>(null), impact = ref<PriceCorrectionImpact | null>(null)
 const loading = ref(false), detailLoading = ref(false), busy = ref(false), error = ref(''), message = ref(''), action = ref<PriceCorrectionAction | ''>('')
 const readError = ref('')
+const batchLine = ref(''), batchOpener = ref<HTMLElement | null>(null)
 const basis = ref<{ revision: number; fingerprint: string } | null>(null), pending = ref<PendingPriceCorrection | null>(null)
 const form = reactive({ price: '', free: false, document: '', date: '', reason: '' })
 const viewer = computed(() => JSON.stringify([props.viewerKey, auth.currentUser?.id, auth.authorizationVersion, auth.authzMode, auth.currentUser?.identity?.effective_context_key, auth.currentUser?.identity?.employment_epoch]))
@@ -65,7 +67,7 @@ function clearPriceFilters() {
 }
 
 async function load() {
-  if (!canRead.value) return
+  if (!canRead.value || props.detailOnly) return
   const token = generation, read = ++readSequence
   loading.value = true; error.value = ''
   try {
@@ -77,6 +79,10 @@ async function load() {
 }
 async function open(line: string, preserveForm = false) {
   if (!canRead.value || busy.value) return
+  if (props.batchDialog && !batchLine.value) {
+    batchOpener.value = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+  if (props.batchDialog) batchLine.value = line
   const token = generation, read = ++detailSequence
   detailLoading.value = true; error.value = ''; impact.value = null
   if (!preserveForm) { resetForm(); selected.value = null }
@@ -87,6 +93,18 @@ async function open(line: string, preserveForm = false) {
   } catch (cause) { if (token === generation && read === detailSequence) error.value = getApiErrorMessage(cause) }
   finally { if (token === generation && read === detailSequence) detailLoading.value = false }
 }
+function closeBatch() {
+  if (busy.value) return
+  detailSequence++
+  detailLoading.value = false
+  selected.value = null
+  impact.value = null
+  error.value = ''
+  message.value = ''
+  resetForm()
+  batchLine.value = ''
+}
+
 async function refresh() { impact.value = null; await load(); if (selected.value) await open(selected.value.receipt_line_id, true) }
 async function preview() {
   const row = selected.value
@@ -131,7 +149,7 @@ async function write(retry = false) {
 watch(factories, ids => { if (!ids.includes(factory.value)) factory.value = props.factoryId && ids.includes(props.factoryId) ? props.factoryId : ids[0] || '' }, { immediate: true })
 watch(() => JSON.stringify([factory.value, props.internal, viewer.value, canRead.value, canPropose.value, supervisor.value, supplierAccess('approve')]), () => {
   generation++; readSequence++; detailSequence++; operation++; controller.abort(); controller = new AbortController()
-  workspace.value = null; readError.value = ''; selected.value = null; impact.value = null; offset.value = 0; busy.value = false; loading.value = false; detailLoading.value = false; error.value = ''; message.value = ''; resetForm()
+  workspace.value = null; readError.value = ''; batchLine.value = ''; selected.value = null; impact.value = null; offset.value = 0; busy.value = false; loading.value = false; detailLoading.value = false; error.value = ''; message.value = ''; resetForm()
   pending.value = pendingPriceCorrection(props.internal, factory.value, viewer.value)
   if (canRead.value) { void load(); if (props.receiptLineId) void open(props.receiptLineId) }
 }, { immediate: true, flush: 'sync' })
@@ -148,8 +166,8 @@ defineExpose({ refresh, busy })
 
 <template>
   <section class="flex flex-col gap-4" aria-label="核价 / 改价工作区"><template v-if="visible">
-    <p class="text-xs leading-6 text-muted-foreground">按厂区与实收行核对单价、单位和币种。同一张送货单可分行处理。</p>
-    <CartonFilterBar label="单价更正筛选">
+    <p v-if="!detailOnly" class="text-xs leading-6 text-muted-foreground">按厂区与实收行核对单价、单位和币种。同一张送货单可分行处理。</p>
+    <CartonFilterBar v-if="!detailOnly" label="单价更正筛选">
       <label v-if="!internal && factories.length > 1">厂区<select v-model="factory" aria-label="价格更正厂区" :disabled="busy || !!pending" class="h-10 rounded-lg border bg-card px-3"><option v-for="id in factories" :key="id" :value="id">{{ name(id) }}</option></select></label>
       <label>查看范围<select v-model="status" aria-label="价格更正状态" :disabled="busy" class="h-10 rounded-lg border bg-card px-3"><option value="PENDING">待核价及在途提议</option><option value="ALL">全部可核对批次及历史</option></select></label>
       <label class="min-w-0 flex-1">单据 / 合同 / 货号<input v-model="keyword" aria-label="价格更正关键词" class="h-10 w-full rounded-lg border bg-card px-3" @keydown.enter.prevent="offset = 0; load()"></label>
@@ -162,15 +180,21 @@ defineExpose({ refresh, busy })
       <template #footer><span>{{ name(factory) }} · 待处理 {{ workspace?.pending_count ?? '—' }} 项；此数不代表全部采购欠数或未付款。</span></template>
     </CartonFilterBar>
     <p v-if="!canRead" class="rounded-lg bg-muted p-4 text-sm">没有当前厂区的价格更正查看权限。</p>
-    <p v-if="error" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{{ error }}</p>
-    <p v-if="message" role="status" class="text-sm text-teal-700">{{ message }}</p>
+    <p v-if="error && !batchLine" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{{ error }}</p>
+    <p v-if="message && !batchLine" role="status" class="text-sm text-teal-700">{{ message }}</p>
     <div v-if="pending && canRead" class="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs"><b>有原请求结果待核实</b><p>请先读取该批次核对；重试将使用原请求标识与原版本，不按刷新后的数据重新登记。</p><Button type="button" variant="outline" :disabled="readOnly || busy || !roleAllows(pending.body.action)" @click="write(true)">重试原未确认请求</Button><Button type="button" variant="ghost" :disabled="busy" @click="open(pending.receipt_line_id)">核对原批次记录</Button></div>
     <p v-if="loading" class="p-4 text-sm text-muted-foreground">正在读取单价更正清单…</p>
     <div v-if="workspace && canRead" class="overflow-hidden rounded-xl border bg-card">
       <div class="carton-table-wrap overflow-x-auto"><table aria-label="收料价格更正清单" class="carton-table-fit w-full text-left text-xs"><thead class="bg-muted/50 text-muted-foreground"><tr><th class="p-3">原单与实收批次</th><th class="p-3">纸品 / 数量</th><th class="p-3">原价 / 当前 / 提议</th><th class="p-3">当前进度</th><th class="p-3">处理</th></tr></thead><tbody class="divide-y"><tr v-for="row in workspace.items" :key="row.receipt_line_id"><td data-label="原单与实收批次" class="p-3"><b>{{ row.document_no }}</b><p class="mt-1">验收 {{ row.acceptance_date }} · {{ row.customer_name }} · {{ row.contract_no }} · {{ row.item_no }}</p></td><td data-label="纸品 / 数量" class="p-3">{{ row.packaging_type }} {{ row.paper_quality }}<p class="mt-1">{{ row.specification }} · {{ row.quantity }} {{ row.unit }}</p></td><td data-label="原价 / 当前 / 提议" class="p-3 tabular-nums"><p>{{ internal ? '原入库价' : '原送货价' }} {{ price(internal ? row.raw_unit_price : row.original_supplier_unit_price) }}</p><p>当前应付价 {{ price(row.current_unit_price) }}</p><p>提议价 {{ price(row.proposed_unit_price) }} {{ row.currency }} / {{ row.unit }}</p></td><td data-label="当前进度" class="p-3"><StatusPill :label="label(row.status)" compact /></td><td data-label="处理" class="p-3"><Button type="button" variant="outline" size="sm" :disabled="busy || detailLoading" :aria-label="`核对价格批次 ${row.receipt_line_id}`" @click="open(row.receipt_line_id)">查看 / 处理</Button></td></tr><tr v-if="!workspace.items.length && !loading"><td colspan="5" class="p-8 text-center text-muted-foreground">{{ internal ? '当前范围没有价格更正记录。仓管可在“全部”中选择有效收料批次提议。' : '当前没有供应商可核对的已发布更正方案，请等待本厂提议。' }}</td></tr></tbody></table></div>
       <nav aria-label="价格更正分页" class="flex justify-end gap-3 border-t p-3 text-xs"><span>共 {{ workspace.total }} 项</span><Button variant="outline" size="sm" :disabled="busy || loading || !offset" @click="offset = Math.max(0, offset - limit)">上一页</Button><Button variant="outline" size="sm" :disabled="busy || loading || offset + limit >= workspace.total" @click="offset += limit">下一页</Button></nav>
     </div>
-    <p v-if="detailLoading" class="p-3 text-sm text-muted-foreground">正在读取确切批次依据…</p>
+    <CartonPriceBatchDialog :modal="batchDialog === true" :open="Boolean(batchLine) && canRead" :busy="busy" :opener="batchOpener" @close="closeBatch">
+    <p v-if="batchLine && error" role="alert" class="mb-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+      {{ error }}
+      <Button v-if="!selected" type="button" size="sm" variant="outline" :disabled="detailLoading" @click="open(batchLine)">重试</Button>
+    </p>
+    <p v-if="batchLine && message" role="status" class="mb-3 text-sm text-teal-700">{{ message }}</p>
+    <p v-if="detailLoading" role="status" class="p-3 text-sm text-muted-foreground">正在读取确切批次依据…</p>
     <article v-if="selected && canRead" :class="{ 'order-first': receiptLineId }" role="region" class="space-y-4 rounded-xl border bg-card p-4" aria-label="单价更正批次详情">
       <p v-if="!internal && selected.blockers.length" class="rounded-lg bg-amber-50 p-3 text-xs text-amber-900">本厂尚有账务前置条件待处理；供应商只确认本批商务新价，不代表更正已经最终生效。</p>
       <div class="flex flex-wrap items-start justify-between gap-3"><div><h3 class="font-semibold">{{ selected.document_no }} · {{ selected.item_no }} · {{ selected.packaging_type }}</h3><p class="mt-1 text-xs text-muted-foreground">{{ selected.specification }} · 实收 {{ selected.quantity }} {{ selected.unit }} · {{ selected.currency }} · 验收 {{ selected.acceptance_date }}</p></div><Button type="button" size="sm" variant="ghost" :disabled="busy" @click="open(selected.receipt_line_id, true)">重新读取此批次</Button></div>
@@ -193,6 +217,7 @@ defineExpose({ refresh, busy })
       <details v-if="selected.versions?.length" class="rounded-lg border p-3 text-xs"><summary class="cursor-pointer font-semibold">历次价格方案（{{ selected.versions.length }}）</summary><div v-for="version in selected.versions" :key="version.id" class="mt-3 space-y-2 border-t pt-3"><b>版本 {{ version.version }} · {{ label(version.status) }} · {{ version.proposed_unit_price }} {{ selected.currency }} / {{ selected.unit }}</b><p v-if="internal && 'previous_payable_price' in version">变更前应付单价 {{ price(version.previous_payable_price) }} · 变更前库存单价 {{ price(version.previous_cost_price) }} · 新单价 {{ version.proposed_unit_price }}</p><p>{{ version.created_by }} · {{ version.reason }}<span v-if="version.document_no"> · 凭证 {{ version.document_no }}</span><span v-if="version.document_date"> · {{ version.document_date }}</span></p><p v-if="internal && version.applied_at">生效人 {{ version.applied_by }} · {{ formatBusinessDateTime(version.applied_at) }}</p><p v-if="version.supplier_review">供应商 {{ label(version.supplier_review.decision) }} · {{ formatBusinessDateTime(version.supplier_review.at) }} · {{ version.supplier_review.reason }}</p></div></details>
       <details class="rounded-lg border p-3 text-xs"><summary class="cursor-pointer font-semibold">更正历史（{{ selected.history.length }}）</summary><p v-for="entry in selected.history" :key="entry.id" class="mt-3 whitespace-pre-wrap break-words border-t pt-2">{{ formatBusinessDateTime(entry.created_at) }} · {{ entry.actor_name }} · {{ label(entry.action) }} · {{ entry.reason }}</p></details>
     </article>
+    </CartonPriceBatchDialog>
     </template>
   </section>
 </template>

@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.services.carton_dashboard import Context, weekly_attention
+from app.services.carton_schedule_location import resolve_location
 from app.services.carton_schedule_summary import EffectiveSchedule, ScheduleSummaryFilters, classified, item_group, page
 
 
@@ -49,6 +50,65 @@ def coords(rows):
     return {(r["batch_id"], r["source_sheet"], r["source_row"]) for r in rows}
 
 
+def location_read(*batches):
+    for entry in batches:
+        if not hasattr(entry, "import_type"):
+            entry.import_type = "WEEKLY_SCHEDULE"
+    return SimpleNamespace(
+        ordered_entries=list(reversed(list(zip(batches, range(1, len(batches) + 1))))),
+        batch={entry.id: entry for entry in batches}.get, projection=lambda entry: entry.data,
+        references=SimpleNamespace(row_reasons=lambda *args: ()), versions={},
+    )
+
+
+def test_history_location_reaches_exact_versioned_third_page_and_never_guesses_a_new_source():
+    first = batch("old", [row(120, customer_due_date="2027-02-01")])
+    current = batch("current", [row(i) for i in range(1, 103)] + [
+        row(120, physical=81, source_sheet="新版", customer_due_date="2027-02-01"),
+    ])
+    revoked = batch("revoked", [row(120)], rejected=True)
+    read = location_read(first, current, revoked)
+    ctx = context()
+    result = resolve_location(read, ctx, first.id, "ITEM", 124)
+    assert result["status"] == "SUPERSEDED"
+    target = result["location"]
+    assert target["requested"] == {"batch_id": "old", "source_sheet": "ITEM", "source_row": 124}
+    assert target["target"] == {"batch_id": "current", "source_sheet": "新版", "source_row": 81}
+    assert (target["page"], target["offset"]) == (3, 100)
+    items = page(read.effective_summary, ctx, queue=target["queue"], offset=target["offset"],
+                 expected_version=target["version"], refs=read.references)["items"]
+    assert ("current", "新版", 81) in coords(items)
+    assert resolve_location(read, ctx, current.id, "新版", 81)["status"] == "CURRENT"
+    assert resolve_location(read, ctx, current.id, "ITEM", 150) == {"status": "MISSING"}
+    assert resolve_location(read, ctx, revoked.id, "ITEM", 124) == {"status": "WITHDRAWN"}
+    with pytest.raises(HTTPException, match="没有该历史批次"):
+        resolve_location(read, ctx, "different-factory", "ITEM", 124)
+
+    uncertain = batch("ambiguous", [row(120, physical=101), row(120, physical=102)])
+    conflict = location_read(first, current, uncertain)
+    assert resolve_location(conflict, ctx, first.id, "ITEM", 124) == {"status": "AMBIGUOUS"}
+    duplicate = batch("duplicate-coordinate", [row(119, physical=19), row(120, physical=19)])
+    assert resolve_location(location_read(duplicate), ctx, duplicate.id, "ITEM", 19) == {"status": "AMBIGUOUS"}
+
+
+def test_history_location_preserves_folded_evidence_and_unbound_history():
+    old = batch("old", [row(10, contract_no="")])
+    main = batch("current", [row(10, contract_no="", physical=22)])
+    unbound = batch("unbound", [row(17, customer="")], owner="")
+    inspection = batch("inspection", [row(9)])
+    inspection.import_type = "INSPECTION_SCHEDULE"
+    read = location_read(old, main, unbound)
+    read.batch = {entry.id: entry for entry in (old, main, unbound, inspection)}.get
+    ctx = context()
+    result = resolve_location(read, ctx, old.id, "ITEM", 14)
+    assert result["status"] == "FOLDED"
+    assert result["location"]["target"] == {"batch_id": "current", "source_sheet": "ITEM", "source_row": 22}
+    assert resolve_location(read, ctx, unbound.id, "ITEM", 21) == {"status": "UNBOUND"}
+    assert resolve_location(read, ctx, inspection.id, "ITEM", 13) == {"status": "NOT_WEEKLY"}
+    example = batch("template", [row(11, contract_no="CTR-2608-001", note="模拟数据:正单")])
+    assert resolve_location(location_read(example), ctx, example.id, "ITEM", 15) == {"status": "NO_CURRENT"}
+
+
 def complete(index):
     return dict(id=f"P-{index}", order_no=f"P-{index}", customer_code="C1", status="COMPLETED",
                 factory_id=FACTORY, contract_no=f"CT-{index}", item_no="I-1",
@@ -67,17 +127,47 @@ def test_large_snapshot_survives_dirty_four_row_update_with_seven_customers():
     expected |= {(f"customer-{i}", "ITEM", 4) for i in range(2, 8)}
     expected |= {("four", "ITEM", i) for i in range(5, 9)}
     assert coords([item.response() for item in current]) == expected
-    assert coords(page(result, context(), queue="DATA_ISSUE")["items"]) == {("four", "ITEM", i) for i in range(5, 9)}
-    assert page(result, context(), customer_code="missing")["counts"] == {"ALL": 0, "ATTENTION": 0, "DATA_ISSUE": 0, "FUTURE": 0, "ORDERED": 0}
+    assert coords([item.response() for item in current if item.queue == "DATA_ISSUE"]) == {("four", "ITEM", 5)}
+    problems = page(result, context(), queue="FUTURE", filters=ScheduleSummaryFilters(change_type="PROBLEM"))
+    assert coords(problems["items"]) == {("four", "ITEM", i) for i in range(6, 9)}
+    assert not any(item["can_order"] for item in problems["items"])
+    assert page(result, context(), customer_code="missing")["counts"] == {"ALL": 0, "ATTENTION": 0, "FUTURE": 0, "ORDERED": 0}
     for index in (1, 3):
         with pytest.raises(HTTPException, match="冲突"):
             result.guard(row(index), "large")
     corrected = batch("corrected", [row(3, quantity=114, schedule_change="REVIEW_REQUIRED")])
     fixed_items = classified(effective(large, *other, four, corrected), context())
     fixed = next(item for item in fixed_items if item.source.batch.id == "corrected")
-    assert fixed.can_order and fixed.queue == "ATTENTION"
+    assert fixed.can_order and fixed.queue == "FUTURE"
     assert fixed.source.difference[0]["after"] == "114"
     assert {item.source.row["source_row"] for item in fixed_items if item.source.batch.id == "four"} == {5, 6}
+
+
+def test_formal_rows_use_earliest_date_and_keep_unconfirmed_types_in_source_evidence():
+    ctx = context()
+    book = batch("near-far", [
+        row(1, order_type="正式PO", customer_due_date="2027-01-20", inspection_window="2026-12-20"),
+        row(2, order_type="加单", customer_due_date="2026-12-21", quantity=0),
+        row(3, order_type="改单", customer_due_date="待定"),
+        row(4, order_type="样板", customer_due_date="2026-12-08"),
+        row(5, order_type="", customer_due_date="2026-12-08"),
+        row(6, order_type="正单", customer_due_date="2026-12-20", contract_no="", reference=""),
+    ])
+    read = location_read(book)
+    projection = effective(book)
+    overview = page(projection, ctx)
+    assert overview["counts"] == {"ATTENTION": 3, "FUTURE": 1, "ORDERED": 0, "ALL": 4}
+    views = {item["source_row"]: item for item in overview["items"]}
+    assert (views[5]["queue"], views[6]["queue"], views[7]["queue"], views[10]["queue"]) == (
+        "ATTENTION", "FUTURE", "ATTENTION", "ATTENTION",
+    )
+    assert views[7]["label"] == "交期待确认"
+    assert not views[6]["can_order"] and not views[10]["can_order"]
+    assert (views[6]["label"], views[10]["label"]) == ("缺少有效订单数量", "缺少订单身份")
+    assert resolve_location(read, ctx, book.id, "ITEM", 8) == {"status": "SOURCE_ONLY"}
+    assert resolve_location(read, ctx, book.id, "ITEM", 9) == {"status": "SOURCE_ONLY"}
+    ctx.schedule_queue = classified(projection, ctx)
+    assert weekly_attention(ctx, "", "") == 3
 
 
 def test_seven_uploads_clear_old_evidence_and_restore_after_rejection():
@@ -90,10 +180,10 @@ def test_seven_uploads_clear_old_evidence_and_restore_after_rejection():
     foreign = batch("other-factory", [row(1, quantity=15)], factory="huakang-a")
     error = batch("user-mistake", [row(1, quantity=70)])
     trail = (first, newest, undated, old_date, old_sync, replay, foreign, error)
-    current = page(effective(*trail), context(), queue="ATTENTION")
+    current = page(effective(*trail), context(), queue="FUTURE")
     assert coords(current["items"]) == {("user-mistake", "ITEM", 5)}
     error.status = "REJECTED"
-    restored = page(effective(*trail), context(), queue="ATTENTION")
+    restored = page(effective(*trail), context(), queue="FUTURE")
     assert coords(restored["items"]) == {("normal-arrival", "ITEM", 5)}
     assert restored["items"][0]["changes"] == [{"field": "数量", "before": "150", "after": "160"}]
     assert current["version"] != restored["version"]
@@ -177,8 +267,10 @@ def test_api_refuses_dirty_source_then_restores_and_cites_withdrawn_order_origin
         from test_carton_schedule_final_closure import seed_legacy_rejection
 
         result = api_page()
-        assert coords(result["items"]) == {(good["id"], "子弹枪ITEM表", 4), (bad["id"], "子弹枪ITEM表", 4)}
-        assert result["counts"] == {"ALL": 2, "ATTENTION": 0, "DATA_ISSUE": 1, "FUTURE": 0, "ORDERED": 1}
+        assert coords(result["items"]) == {(good["id"], "子弹枪ITEM表", 4)}
+        assert result["counts"] == {"ALL": 1, "ATTENTION": 0, "FUTURE": 0, "ORDERED": 1}
+        raw = client.get(base + "/schedule-summary/location", params=params | source(bad))
+        assert raw.status_code == 200 and raw.json()["status"] == "SOURCE_ONLY"
         dashboard = client.get(base + "/dashboard/workspace", params=params)
         assert dashboard.status_code == 200, dashboard.text
         assert dashboard.json()["weekly_attention_count"] == result["counts"]["ATTENTION"]
@@ -239,7 +331,7 @@ def test_date_ranges_match_any_valid_token_and_sort_by_first_matching_token():
     first = page(schedule, context(), filters=ascend, limit=2)
     second = page(schedule, context(), filters=ascend, offset=2, limit=2, expected_version=first["version"])
     assert [item["contract_no"] for item in first["items"] + second["items"]] == ["CT-2", "CT-3", "CT-1"]
-    assert sum(first["counts"][key] for key in ("ATTENTION", "DATA_ISSUE", "FUTURE", "ORDERED")) == first["counts"]["ALL"] == 3
+    assert sum(first["counts"][key] for key in ("ATTENTION", "FUTURE", "ORDERED")) == first["counts"]["ALL"] == 3
     assert [item["contract_no"] for item in page(schedule, context(), filters=descend)["items"]] == ["CT-1", "CT-3", "CT-2"]
     for sort, expected in (("DUE_ASC", ["CT-1", "CT-3", "CT-2", "CT-4"]),
                            ("DUE_DESC", ["CT-2", "CT-3", "CT-1", "CT-4"])):
@@ -257,13 +349,13 @@ def test_summary_filters_and_group_counts_are_global_before_pagination():
         ({"order_type": "FORMAL"}, {1, 2, 4, 8}),
         ({"order_type": "ADDITION", "order_status": "UNPLACED", "schedule_section": "PENDING"}, {5}),
         ({"order_type": "REVISION"}, {6}),
-        ({"order_type": "MISSING", "order_status": "REVIEW", "change_type": "PROBLEM"}, {3}),
+        ({"order_type": "MISSING", "order_status": "REVIEW", "change_type": "PROBLEM"}, set()),
         ({"schedule_section": "SHIPPED"}, {4}),
         ({"schedule_section": "CANCELLED", "change_type": "CANCELLED"}, set()),
     ):
         result = page(schedule, ctx, filters=ScheduleSummaryFilters(**criteria))
         assert {int(item["contract_no"].split("-")[-1]) for item in result["items"]} == expected
-        assert sum(result["counts"][kind] for kind in ("ATTENTION", "DATA_ISSUE", "FUTURE", "ORDERED")) == result["counts"]["ALL"] == len(expected)
+        assert sum(result["counts"][kind] for kind in ("ATTENTION", "FUTURE", "ORDERED")) == result["counts"]["ALL"] == len(expected)
     setup = dict(customer_code="C1", item_no="i-1", has_inner_box=False)
     first = page(schedule, ctx, search="CT-1", limit=1)
     assert first["items"][0]["same_item_batch_count"] == 2
@@ -271,7 +363,7 @@ def test_summary_filters_and_group_counts_are_global_before_pagination():
     assert coords(picked["rows"]) == {("older", "ITEM", 5), ("newer", "ITEM", 9)}
     assert {item["contract_no"] for item in picked["rows"] if item["inside_filters"]} == {"CT-1"}
     assert picked["excluded"]["装箱结构不同需单独办理"] == 2
-    assert sum(picked["excluded"].values()) == 4
+    assert sum(picked["excluded"].values()) == 3
     with pytest.raises(HTTPException) as outdated:
         item_group(effective(older, newer, batch("late", [row(1, quantity=112)])), ctx, **setup,
                    expected_version=picked["version"])
@@ -311,7 +403,7 @@ def test_change_and_order_filters_follow_live_marks_and_cancellation():
     ):
         counts = page(schedule, ctx, filters=ScheduleSummaryFilters(**criteria))
         assert {item["contract_no"] for item in counts["items"]} == expected
-        assert sum(counts["counts"][kind] for kind in ("ATTENTION", "DATA_ISSUE", "FUTURE", "ORDERED")) == counts["counts"]["ALL"]
+        assert sum(counts["counts"][kind] for kind in ("ATTENTION", "FUTURE", "ORDERED")) == counts["counts"]["ALL"]
 
 
 def test_version_changes_when_a_shipped_mark_changes_without_changing_its_queue():
@@ -480,9 +572,14 @@ def test_cancelled_preparation_retires_only_its_prior_conflict_and_keeps_other_c
     old = batch("old", [row(1), row(1, physical=7), row(2), row(2, physical=8)])
     new = batch("new", [row(1, order_type="备料单", schedule_section="CANCELLED", quantity=0),
                         row(3, order_type="取消单", schedule_section="CANCELLED", quantity=20)])
-    result = page(effective(old, new), context())
-    assert result["counts"] == {"ATTENTION": 0, "DATA_ISSUE": 3, "FUTURE": 0, "ORDERED": 1, "ALL": 4}
-    assert {r["label"] for r in result["items"] if r["batch_id"] == "new"} == {"退单历史", "取消数量待核"}
+    projection = effective(old, new)
+    ctx = context()
+    result = page(projection, ctx)
+    assert result["counts"] == {"ATTENTION": 0, "FUTURE": 2, "ORDERED": 0, "ALL": 2}
+    assert coords(result["items"]) == {("old", "ITEM", 6), ("old", "ITEM", 8)}
+    assert {item.label for item in classified(projection, ctx) if item.queue == "DATA_ISSUE"} == {
+        "非正单退单记录", "取消数量待核",
+    }
 
 
 def test_examples_leave_live_counts_and_unidentified_shipped_rows_keep_source():
@@ -493,7 +590,7 @@ def test_examples_leave_live_counts_and_unidentified_shipped_rows_keep_source():
                                 row(3, contract_no="", note="客户要求核对模拟数据")], factory="huakang-a")
     schedule = effective(old, current, factory="huakang-a")
     result = page(schedule, context())
-    assert result["counts"] == {"ATTENTION": 0, "DATA_ISSUE": 1, "FUTURE": 0, "ORDERED": 1, "ALL": 2}
+    assert result["counts"] == {"ATTENTION": 0, "FUTURE": 1, "ORDERED": 1, "ALL": 2}
     assert all(not entry["contract_no"].startswith("CTR-2608-") for entry in result["items"] if entry["contract_no"])
     assert len(old.data["rows"]) == 1 and len(current.data["rows"]) == 3
     assert next(r for r in result["items"] if r["queue"] == "ORDERED")["source_row"] == 6
@@ -582,3 +679,70 @@ def test_original_archive_is_exact_scoped_and_never_falls_back_to_a_previous_bat
         db.flush()
         with pytest.raises(HTTPException, match="原件未留存"):
             latest_original(read, "C1")
+
+
+def test_incomplete_schedule_changes_are_one_review_without_merging_sources():
+    from app.services.carton_schedule_references import References
+
+    def incomplete(contract, due, **extra):
+        return row(1, contract_no=contract, item_no="", source_reference="SO-" + contract,
+                   customer_po="PO-" + contract, customer_due_date=due, **extra)
+
+    first = batch("old", [
+        incomplete("7500002", "2026-12-09"),
+        incomplete("UNCERTAIN", "2026-12-09", physical=7),
+        incomplete("TWO-ORDERS", "2026-12-09", physical=9),
+        incomplete("TWO-ORDERS", "2027-01-12", physical=10),
+        row(12, contract_no="READY", customer_due_date="2026-12-09"),
+        incomplete("SAMPLE", "2026-12-09", physical=20, order_type="样板单"),
+    ])
+    second = batch("new", [
+        incomplete("7500002", "2027-01-26", order_type="改单"),
+        row(2, contract_no="UNCERTAIN", item_no="", physical=7, customer_po="PO-OTHER",
+            source_reference="SO-UNCERTAIN", customer_due_date="2027-01-26", order_type="改单"),
+        incomplete("TWO-ORDERS", "2027-01-26", physical=9, order_type="改单"),
+        incomplete("SAMPLE", "2027-01-26", physical=20, order_type="样板单"),
+    ])
+    snapshot = page(effective(first, second), context(), refs=References())
+    candidates = [item for item in snapshot["items"] if item["contract_no"] == "7500002"]
+    assert len(candidates) == 1
+    assert candidates[0]["queue"] == "ATTENTION" and not candidates[0]["can_order"]
+    assert [(s["batch_id"], s["customer_due_date"]) for s in candidates[0]["possible_revisions"]] == [
+        ("old", "2026-12-09"), ("new", "2027-01-26")]
+    totals = {contract: sum(item["contract_no"] == contract for item in snapshot["items"])
+              for contract in ("TWO-ORDERS", "UNCERTAIN", "SAMPLE", "READY")}
+    assert totals == {"TWO-ORDERS": 3, "UNCERTAIN": 2, "SAMPLE": 0, "READY": 1}
+    assert snapshot["counts"]["ALL"] == sum(snapshot["counts"][key] for key in ("ATTENTION", "FUTURE", "ORDERED"))
+    for source in (first, second):
+        with pytest.raises(HTTPException):
+            effective(first, second).guard(source.data["rows"][0], source.id)
+
+
+def test_complete_schedule_revision_has_only_latest_formal_demand():
+    from app.services.carton_schedule_location import resolve_location
+    from app.services.carton_schedule_references import References
+
+    old = batch("old", [row(1, contract_no="KNOWN", customer_due_date="2026-12-09")])
+    new = batch("new", [row(1, contract_no="KNOWN", customer_due_date="2027-01-26", order_type="改单")])
+    read = location_read(old, new)
+    ctx = context()
+    snapshot = page(EffectiveSchedule(read), ctx, refs=References())
+    assert [(entry["batch_id"], entry["queue"]) for entry in snapshot["items"]] == [("new", "FUTURE")]
+    resolved = resolve_location(read, ctx, old.id, "ITEM", 5)
+    assert resolved["status"] == "SUPERSEDED" and resolved["location"]["target"]["batch_id"] == new.id
+
+
+def test_missing_item_rows_follow_latest_when_both_exact_sources_are_linked_to_same_order():
+    from app.services.carton_schedule_references import References
+
+    common = dict(contract_no="KNOWN", item_no="", customer_po="PO-77")
+    old = batch("old", [row(1, customer_due_date="2026-12-09", **common)])
+    new = batch("new", [row(1, customer_due_date="2027-01-26", order_type="改单", **common)])
+    refs = References()
+    for source in (old, new):
+        refs.verify_order_source(dict(batch_id=source.id, source_sheet="ITEM", source_row=5), "PO-EXPLICIT")
+    purchase = dict(id="PO-EXPLICIT", factory_id=FACTORY, customer_code="C1", order_no="P00",
+                    contract_no="KNOWN", item_no="I-1", customer_po="PO-77", status="PENDING_SUPPLIER")
+    merged = page(effective(old, new), context(purchase), refs=refs)["items"]
+    assert [(entry["batch_id"], entry["queue"], entry["can_order"]) for entry in merged] == [("new", "FUTURE", False)]
+    assert merged[0]["possible_revisions"] == [] and merged[0]["folded_old_batches"] == 1

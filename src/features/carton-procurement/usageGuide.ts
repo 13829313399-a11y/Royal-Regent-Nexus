@@ -1,7 +1,7 @@
 export type CartonGuideDestination =
   | 'dashboard' | 'master-data' | 'opening-inventory' | 'orders' | 'carton-marks' | 'weekly-check'
-  | 'receipts' | 'supplier-receiving' | 'inventory' | 'inventory-movements'
-  | 'closing' | 'exceptions' | 'audit' | 'feedback'
+  | 'receipts' | 'receipt-history' | 'supplier-receiving' | 'inventory' | 'inventory-movements'
+  | 'closing' | 'audit' | 'feedback'
 
 export const cartonWarehouseGuideGroups = ['每天日常工作', '常见特殊情况', '月底月结专章', '上线初始化'] as const
 export type CartonWarehouseGuideGroup = typeof cartonWarehouseGuideGroups[number]
@@ -59,11 +59,11 @@ export const cartonGuideSections: WarehouseGuideSection[] = [
   {
     id: 'schedule', number: '02', group: '每天日常工作', title: '排期核对与下单',
     summary: '先查排期有没有对应订单，再按实际需求下单。',
-    entry: '订单管理 → 排期核对与交期提醒 → 下单防漏核对', destination: 'weekly-check', actionLabel: '打开排期核对',
-    steps: ['进「下单防漏核对」看最新排期，核对客户、合同、货号、交期和关联订单。', '已有订单就点「查看订单」。确实要新下一条时，点「按此下单」。', '同客户、同货号有多条时，勾选后点「同货号批量下单」。也可以先按货号组挑选。', '核对带出的基础资料、计划交期和逐单数量。平卡按箱配套时选对应纸箱、填每箱用量，核对后创建。'],
-    reminders: ['批量箱重默认收起，已有净重或毛重时自动展开。', '改动后自动存本机草稿，可用同账号、同厂区继续上次草稿。', '需要查货表时，再按需看「下周查货提醒」。'],
+    entry: '订单管理 → 排期核对与交期提醒 → 排期核对', destination: 'weekly-check', actionLabel: '打开排期核对',
+    steps: ['在「全厂当前有效排期汇总」看最新排期，核对客户、合同、货号、交期和关联订单。', '已有订单可点采购单号查原单。确实要新下一条时，在汇总点「去下单」。', '同客户、同货号有多条时，勾选后点「同货号批量下单」。也可以从行内选择同货号排期。', '核对带出的基础资料、计划交期和逐单数量。平卡按箱配套时选对应纸箱、填每箱用量，核对后创建。'],
+    reminders: ['批量箱重默认收起，已有净重或毛重时自动展开。', '改动后自动存本机草稿，可用同账号、同厂区继续上次草稿。', '需补导时点右上「补导排期」，选客户和文件后确认导入。「核对历史」保留原行和查货提醒。从历史或提醒点「查看当前排期」可定位到汇总办理。'],
     result: '每条新排期都有一张对应的待发送订单。',
-    images: [photo('guide02-a', '① 下单防漏核对 · ② 按此下单 · ③ 同货号批量下单'), photo('guide02-b', '④ 批量表单核对交期和纸品')],
+    images: [photo('guide02-a', '排期原单与同货号批量下单'), photo('guide02-b', '④ 批量表单核对交期和纸品')],
   },
   {
     id: 'purchase', number: '03', group: '每天日常工作', title: '手工新建订单并发给供应商',
@@ -113,11 +113,11 @@ export const cartonGuideSections: WarehouseGuideSection[] = [
   {
     id: 'price', number: '08', group: '常见特殊情况', title: '缺价或改价一步核价',
     summary: '有凭证后给原收料补价或改价。',
-    entry: '库存管理 → 实时库存 → 核价 / 改价', destination: 'inventory', actionLabel: '打开实时库存',
+    entry: '收料入库 → 收料历史 → 核价 / 改价', destination: 'receipt-history', actionLabel: '打开收料历史',
     steps: ['点「核价 / 改价」，在待办中打开原收料和对应纸品。', '按凭证填新单价，核对币种和纸品，确认是补缺价还是改原价。', '仓管提交后由主管审核一次生效。主管自己办时可直接生效，办完回批次查有效价。'],
-    reminders: ['旧直收须已入库，且原收料、唯一有效入库流水、原订单、同一供应商都能唯一对上，才由主管补核价。', '日常核价或改价原因选填，提异议须手写原因。'],
+    reminders: ['收料改价须能核对原送货行与供应商凭据。旧直收缺少此项依据时，可查原收料和库存流水，不能据此改成本或供应商应付。', '日常核价或改价原因选填，提异议须手写原因。'],
     result: '原凭证与现在的有效单价都查得到。',
-    images: [photo('guide08-a', '① 核价 / 改价入口'), photo('guide08-b', '② 新单价和币种 · ③ 主管保存并生效')],
+    images: [photo('guide08-b', '新单价和币种 · 主管保存并生效')],
   },
   {
     id: 'correction', number: '09', group: '常见特殊情况', title: '退货、录错冲销、盘点与样板杂单收料',
@@ -166,11 +166,11 @@ export const cartonGuideSections: WarehouseGuideSection[] = [
   {
     id: 'opening', number: '13', group: '上线初始化', title: '期初库存与历史旧单衔接',
     summary: '把切换日的实存和旧单未到货分开录。',
-    entry: '库存管理 → 期初库存 / 订单台账 → 导入历史订单', destination: 'opening-inventory', actionLabel: '打开期初库存',
-    steps: ['切换当天先盘实物。去「期初库存」下载模板，填实存量、仓位和必填的入库时间。', '选文件核对预览再确认导入，在实时库存按仓位核实结余。单价选填，缺价留待核价。', '尚未到货的已下单历史正单，从订单台账「导入 / 模板」选「导入历史订单」，核对未收量后导入。'],
-    reminders: ['已入期初的现存余货只记一次。台账已有的在办单沿原单收。', '历史单直接进待收，无需再发给供应商。'],
+    entry: '库存管理 → 期初库存 / 订单台账 → 在途采购期初导入', destination: 'opening-inventory', actionLabel: '打开期初库存',
+    steps: ['先在订单台账「导入 / 模板」选「在途采购期初导入」。逐行核对原订、切前已收和剩余量，再确认。', '按切换当天实盘结果，去「期初库存」下载模板。分仓填原入库时间、月首生效日及人民币成本单价，原供应商、原凭证号选填。', '核对预览后确认，在实时库存逐仓核实结余。缺价可留待核价。'],
+    reminders: ['已入期初的现存余货只记一次。台账已有的在办单沿原单收。', '切前已收只作采购进度。到货后从原单续收，东康期初往来另按原币双方确认。'],
     result: '实存和未到量各归其位，库存和待收都能查原凭据。',
-    images: [photo('guide13-a', '① 下载期初库存模板 · ② 导入前核对预览'), photo('guide13-b', '③ 订单台账里的导入历史订单')],
+    images: [photo('guide13-a', '① 下载期初库存模板 · ② 导入前核对预览')],
   },
 ]
 

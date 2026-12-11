@@ -10,7 +10,7 @@ from test_molding_sample_api import make_client, login_as
 from test_carton_procurement_api import _freeze_carton_time
 from test_carton_transaction_guards_api import BASE, order, ledger
 from test_carton_direct_receipt_api import payload as receipt_payload
-from test_carton_history_identity_api import _orders
+from carton_test_data import _orders
 
 
 def setup(client, monkeypatch, *, original_zero_price_kind=None):

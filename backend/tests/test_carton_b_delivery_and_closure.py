@@ -18,26 +18,31 @@ def test_pre_close_controls_receipt_retry_identity_is_preserved_and_explicit_clo
     import hashlib
     from types import SimpleNamespace
     from fastapi import HTTPException
-    from app.schemas.carton_special_requests import Receive
+    from app.schemas.carton_unified_deliveries import Receive
     from app.services import carton_special_requests as service
-    payload = Receive(factory_id='huaxing', request_id='legacy-close-request', expected_revision=2, acceptance_date='2026-10-18',
-        lines=[dict(shipment_line_id='S1', received_quantity='1', location_allocations=[dict(location_id='B1', quantity='1')])])
-    old = payload.model_dump(mode='json'); old.pop('remaining_action'); old.pop('close_reason')
-    old['lines'][0].pop('close_remaining')
-    digest = hashlib.sha256(service.pack(dict(action='RECEIVE', id='R1', payload=old, extra='SHIP1')).encode()).hexdigest()
+
+    payload = Receive(factory_id='huaxing', request_id='receipt-close-request', expected_revision=2,
+        acceptance_date='2026-10-18', formal=dict(expected_revision=2, lines=[dict(shipment_line_id='S1',
+            received_quantity='1', unit_price='2', location_allocations=[dict(location_id='B1', quantity='1')])]))
+    original = payload.model_dump(mode='json')
+    line = original['formal']['lines'][0]
+    line.pop('close_remaining')
+    line.pop('replenishment_issue_id')
+    digest = hashlib.sha256(service.pack(dict(action='UNIFIED_RECEIVE', id='FORMAL:R1', payload=original, extra=None)).encode()).hexdigest()
     db = SimpleNamespace(scalar=lambda statement: SimpleNamespace(detail_json=service.pack(dict(fingerprint=digest, response=dict(id='saved')))))
     user = SimpleNamespace(id='U1')
-    assert service.replay(db, user, payload, 'RECEIVE', 'R1', 'SHIP1')[1] == dict(id='saved')
-    changed = payload.model_dump(); changed['lines'][0]['close_remaining'] = True
-    changed['close_reason'] = '本纸品余货不再送'
-    with pytest.raises(HTTPException): service.replay(db, user, Receive(**changed), 'RECEIVE', 'R1', 'SHIP1')
+    assert service.replay(db, user, payload, 'UNIFIED_RECEIVE', 'FORMAL:R1')[1] == dict(id='saved')
+    changed = payload.model_dump()
+    changed['formal']['lines'][0]['close_remaining'] = True
+    with pytest.raises(HTTPException):
+        service.replay(db, user, Receive(**changed), 'UNIFIED_RECEIVE', 'FORMAL:R1')
 
 
 def test_b_sources_original_excel_independent_commitments_capacity_and_responsibility(monkeypatch):
     from test_carton_partial_shipment_receiving import begin, payload, post
     from test_carton_supplier_portal import BASE, supplier_login, receive_payload
     from test_carton_replenishment_api import body, replenish
-    from test_carton_history_identity_api import _orders
+    from carton_test_data import _orders
     with make_client(monkeypatch) as client:
         original, shipment = begin(client, monkeypatch)
         post(client, shipment, payload(client, shipment, 6, "2026-09-30", "CLOSE"))

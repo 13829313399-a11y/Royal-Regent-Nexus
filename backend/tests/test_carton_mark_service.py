@@ -1,3 +1,4 @@
+from importlib import import_module
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -33,12 +34,12 @@ def _empty_pdf_bytes() -> bytes:
     return output.getvalue()
 
 
-def _use_passthrough_document_scope(monkeypatch, carton_mark) -> None:
+def _use_passthrough_document_scope(monkeypatch) -> None:
     """Keep comparison-focused tests independent from scope-selection policy."""
 
     diagnostics = SimpleNamespace(describe=lambda: "测试正文选区。")
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "prepare_carton_mark_document_scope",
         lambda excel_items, pdf_items: SimpleNamespace(
             excel_items=excel_items,
@@ -55,10 +56,10 @@ def test_carton_mark_document_check_ignores_layout_whitespace_and_case(monkeypat
     from app.schemas.carton_mark import CartonMarkDocumentTextItem, CartonMarkExtractionStatus
     from app.services import carton_mark
 
-    _use_passthrough_document_scope(monkeypatch, carton_mark)
+    _use_passthrough_document_scope(monkeypatch)
 
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "extract_pdf_document_items",
         lambda _content: carton_mark.DocumentExtraction(
             items=[CartonMarkDocumentTextItem(
@@ -91,10 +92,10 @@ def test_carton_mark_document_check_reports_changed_missing_and_unexpected(monke
     from app.schemas.carton_mark import CartonMarkDocumentTextItem, CartonMarkExtractionStatus
     from app.services import carton_mark
 
-    _use_passthrough_document_scope(monkeypatch, carton_mark)
+    _use_passthrough_document_scope(monkeypatch)
 
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "extract_pdf_document_items",
         lambda _content: carton_mark.DocumentExtraction(
             items=[
@@ -132,7 +133,7 @@ def test_carton_mark_document_check_skips_hidden_cells_and_reviews_uncached_form
     from app.schemas.carton_mark import CartonMarkDocumentTextItem, CartonMarkExtractionStatus
     from app.services import carton_mark
 
-    _use_passthrough_document_scope(monkeypatch, carton_mark)
+    _use_passthrough_document_scope(monkeypatch)
 
     workbook = Workbook()
     sheet = workbook.active
@@ -147,7 +148,7 @@ def test_carton_mark_document_check_skips_hidden_cells_and_reviews_uncached_form
     workbook.save(output)
 
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "extract_pdf_document_items",
         lambda _content: carton_mark.DocumentExtraction(
             items=[CartonMarkDocumentTextItem(text="VISIBLE", location="第 1 页 · 第 1 行")],
@@ -753,10 +754,10 @@ def test_document_check_caps_unreliable_pdf_differences_at_review(
     from app.schemas.carton_mark import CartonMarkDocumentTextItem, CartonMarkExtractionStatus
     from app.services import carton_mark
 
-    _use_passthrough_document_scope(monkeypatch, carton_mark)
+    _use_passthrough_document_scope(monkeypatch)
 
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "extract_pdf_document_items",
         lambda _content: carton_mark.DocumentExtraction(
             items=[CartonMarkDocumentTextItem(
@@ -790,7 +791,7 @@ def test_document_check_scope_review_forces_manual_review(monkeypatch):
     from app.services import carton_mark
 
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "extract_pdf_document_items",
         lambda _content: carton_mark.DocumentExtraction(
             items=[CartonMarkDocumentTextItem(
@@ -805,7 +806,7 @@ def test_document_check_scope_review_forces_manual_review(monkeypatch):
     )
     diagnostics = SimpleNamespace(describe=lambda: "候选正文有两个相近选区。")
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "prepare_carton_mark_document_scope",
         lambda excel_items, pdf_items: SimpleNamespace(
             excel_items=excel_items,
@@ -838,9 +839,9 @@ def test_document_check_high_confidence_scope_keeps_real_missing_values(monkeypa
     from app.schemas.carton_mark import CartonMarkDocumentTextItem, CartonMarkExtractionStatus
     from app.services import carton_mark
 
-    _use_passthrough_document_scope(monkeypatch, carton_mark)
+    _use_passthrough_document_scope(monkeypatch)
     monkeypatch.setattr(
-        carton_mark,
+        import_module("app.services.carton_mark_verification"),
         "extract_pdf_document_items",
         lambda _content: carton_mark.DocumentExtraction(
             items=[CartonMarkDocumentTextItem(
@@ -1085,7 +1086,7 @@ def test_pdf_ocr_configuration_error_is_not_downgraded_to_document_review(monkey
             "服务器未配置 OCR 组件"
         )
 
-    monkeypatch.setattr(carton_mark, "_ocr_document_page", raise_configuration_error)
+    monkeypatch.setattr(import_module("app.services.carton_mark_pdf_document"), "_ocr_document_page", raise_configuration_error)
 
     with pytest.raises(
         carton_mark.CartonMarkDocumentConfigurationError,
@@ -1141,16 +1142,16 @@ def test_carton_mark_batch_auto_check_keeps_front_and_side_images_independent(mo
             raw_text="",
         )
 
-    monkeypatch.setattr(carton_mark, "extract_pdf_text", lambda _: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_pdf_text", lambda _: (
         "PO 62098330\nITEM 203302017\nCOLOR MULTICOLOR",
         status("pdf_template"),
     ))
-    monkeypatch.setattr(carton_mark, "extract_pdf_template_side_texts", lambda *_args, **_kwargs: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_pdf_template_side_texts", lambda *_args, **_kwargs: (
         "PO 62098330\nITEM 203302017\nCOLOR MULTICOLOR",
         "PO 62098330\nITEM 203302017\nQTY 24 PCS",
         status("pdf_layout"),
     ))
-    monkeypatch.setattr(carton_mark, "extract_image_text", lambda image, *, source: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_image_text", lambda image, *, source: (
         image.decode("utf-8"),
         status(source),
     ))
@@ -1327,7 +1328,7 @@ def test_carton_mark_auto_check_matches_photo_raw_values_when_labels_are_noisy(m
             raw_text=text,
         )
 
-    monkeypatch.setattr(carton_mark, "extract_image_text", fake_extract_image_text)
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_image_text", fake_extract_image_text)
 
     response = carton_mark.build_carton_mark_auto_check(
         pdf_bytes=(
@@ -1367,7 +1368,7 @@ def test_carton_mark_auto_check_backfills_unlabeled_pdf_values_from_photo_fields
             raw_text=text,
         )
 
-    monkeypatch.setattr(carton_mark, "extract_image_text", fake_extract_image_text)
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_image_text", fake_extract_image_text)
 
     response = carton_mark.build_carton_mark_auto_check(
         pdf_bytes=(
@@ -1411,7 +1412,7 @@ def test_carton_mark_auto_check_tolerates_extracted_identifier_ocr_confusions(mo
             raw_text=text,
         )
 
-    monkeypatch.setattr(carton_mark, "extract_image_text", fake_extract_image_text)
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_image_text", fake_extract_image_text)
 
     response = carton_mark.build_carton_mark_auto_check(
         pdf_bytes=(
@@ -1476,7 +1477,7 @@ def test_pdf_template_side_texts_ignores_repeated_second_pair(monkeypatch):
             raw_text="",
         )
 
-    monkeypatch.setattr(carton_mark, "extract_pdf_mark_regions", fake_extract_pdf_mark_regions)
+    monkeypatch.setattr(import_module("app.services.carton_mark_pdf_photo"), "extract_pdf_mark_regions", fake_extract_pdf_mark_regions)
 
     front_text, side_text, status = carton_mark.extract_pdf_template_side_texts(
         b"pdf",
@@ -1551,15 +1552,15 @@ def _install_multi_page_photo_check_fakes(monkeypatch, carton_mark, photo_text: 
         PdfMarkRegion(kind="front", text="PO 4500\nITEM 2002", box=(10, 10, 300, 200), page_index=1),
         PdfMarkRegion(kind="side", text="ITEM 2002\nG.W. 5 KGS\nN.W. 4 KGS", box=(320, 10, 500, 200), page_index=1),
     ]
-    monkeypatch.setattr(carton_mark, "extract_pdf_text", lambda _content: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_pdf_text", lambda _content: (
         "\n".join(region.text for region in regions),
         status("pdf_template"),
     ))
-    monkeypatch.setattr(carton_mark, "extract_pdf_mark_regions", lambda _content: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_pdf_photo"), "extract_pdf_mark_regions", lambda _content: (
         regions,
         status("pdf_template_regions"),
     ))
-    monkeypatch.setattr(carton_mark, "extract_image_text", lambda _content, *, source: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_image_text", lambda _content, *, source: (
         photo_text,
         status(source),
     ))
@@ -1782,18 +1783,18 @@ def test_carton_number_of_layout_is_equivalent_but_missing_item_needs_review(mon
     from app.services.carton_mark import PdfMarkRegion
 
     status = CartonMarkExtractionStatus(source="test", ok=True, engine="test", raw_text="")
-    monkeypatch.setattr(carton_mark, "extract_pdf_text", lambda _content: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_pdf_text", lambda _content: (
         "Order No. 21894319\nDescription RB AXOLOTLCORNS SURP\nCarton No. of 5",
         status,
     ))
-    monkeypatch.setattr(carton_mark, "extract_pdf_mark_regions", lambda _content: ([
+    monkeypatch.setattr(import_module("app.services.carton_mark_pdf_photo"), "extract_pdf_mark_regions", lambda _content: ([
         PdfMarkRegion(
             kind="full",
             text="Order No. 21894319\nDescription RB AXOLOTLCORNS SURP\nCarton No. of 5",
             box=(0, 0, 800, 600),
         ),
     ], status))
-    monkeypatch.setattr(carton_mark, "extract_image_text", lambda _content, *, source: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_image_text", lambda _content, *, source: (
         "Order No. 21894319\nDescription RB AXOLOTLCORNS SURP\nCarton No. 5",
         status.model_copy(update={"source": source}),
     ))
@@ -1834,11 +1835,11 @@ def test_single_page_wrong_item_remains_anomaly(monkeypatch):
 
     status = CartonMarkExtractionStatus(source="test", ok=True, engine="test", raw_text="")
     template = "PO NUMBER 484860\nITEM NO. 415647\nDESCRIPTION FUGGLER BADDIE"
-    monkeypatch.setattr(carton_mark, "extract_pdf_text", lambda _content: (template, status))
-    monkeypatch.setattr(carton_mark, "extract_pdf_mark_regions", lambda _content: ([
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_pdf_text", lambda _content: (template, status))
+    monkeypatch.setattr(import_module("app.services.carton_mark_pdf_photo"), "extract_pdf_mark_regions", lambda _content: ([
         PdfMarkRegion(kind="full", text=template, box=(0, 0, 800, 600)),
     ], status))
-    monkeypatch.setattr(carton_mark, "extract_image_text", lambda _content, *, source: (
+    monkeypatch.setattr(import_module("app.services.carton_mark_verification"), "extract_image_text", lambda _content, *, source: (
         "ARTICLE NUMBER 7496.100.000.00\nG.W. 3.01 KGS\nN.W. 2.48 KGS",
         status.model_copy(update={"source": source}),
     ))

@@ -295,7 +295,12 @@ def test_public_ad_hoc_and_forged_special_source_cannot_create_payable(monkeypat
             "lines": [{"source_type": "AD_HOC", "special_source_line_id": "forged", "packaging_type": "外箱", "paper_quality": "A33+B",
             "specification": "10*10*10", "delivered_quantity": "1", "received_quantity": "1", "unit_price": "1"}]}
         response = client.post("/api/carton-procurement/receipts", json=payload)
-        assert response.status_code == 422 and "原需求" in response.text
+        assert response.status_code == 422 and "历史特殊单只供查证" in response.text
+        from sqlalchemy import func, select
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonReceipt
+        with SessionLocal() as db:
+            assert db.scalar(select(func.count()).select_from(CartonReceipt)) == 0
 
 
 def test_submit_permission_is_scoped_to_own_requests_and_notifications_recheck_access(monkeypatch):
@@ -386,7 +391,7 @@ def test_gift_cannot_be_repriced_and_same_second_files_stay_independent_evidence
             review = db.scalars(select(CartonPriceReview)).one()
             assert free_contract(db, review) and review.original_unit_price == 0
         supplier_login(client)
-        assert client.post(SUP + "/gifts", json=create_body("SUPPLIER_GIFT")).status_code == 409
+        assert client.post(SUP + "/gifts", json=create_body("SUPPLIER_GIFT")).status_code == 405
 
 
 def test_concurrent_identical_receiving_replays_one_stock_and_price_source(monkeypatch):

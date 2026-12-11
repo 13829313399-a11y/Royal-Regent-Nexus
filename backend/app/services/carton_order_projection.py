@@ -43,16 +43,12 @@ def order_page_out(db, orders, *, usage=None):
     for plan in plans(db, factory):
         if plan["order_id"] in order_ids:
             split_by_order[plan["order_id"]].append(plan)
-    events = list(db.scalars(select(CartonAuditEvent).where(
-        CartonAuditEvent.factory_id == factory, CartonAuditEvent.entity_id.in_(order_ids),
-        CartonAuditEvent.event_type.in_(["HISTORY_ORDER_IMPORTED", "ORDER_APPENDED"])
-    ).order_by(CartonAuditEvent.sequence.desc())))
-    history, append_details = set(), defaultdict(list)
-    for event in events:
-        if event.event_type == "HISTORY_ORDER_IMPORTED":
-            history.add(event.entity_id)
-        elif event.entity_type == "carton_order":
-            append_details[event.entity_id].append(event.detail_json)
+    append_details = defaultdict(list)
+    for order_id, detail in db.execute(select(CartonAuditEvent.entity_id, CartonAuditEvent.detail_json).where(
+            CartonAuditEvent.factory_id == factory, CartonAuditEvent.entity_type == "carton_order",
+            CartonAuditEvent.entity_id.in_(order_ids), CartonAuditEvent.event_type == "ORDER_APPENDED"
+    ).order_by(CartonAuditEvent.sequence.desc())):
+        append_details[order_id].append(detail)
     business_lines = set(db.scalars(select(CartonReceiptLine.order_line_id).where(CartonReceiptLine.order_line_id.in_(line_ids))))
     business_lines.update(db.scalars(select(CartonInventoryMovement.order_line_id).where(CartonInventoryMovement.order_line_id.in_(line_ids))))
     supplier_lines = set(db.scalars(select(SupplierShipmentLine.order_line_id).where(SupplierShipmentLine.order_line_id.in_(line_ids))))
@@ -85,7 +81,7 @@ def order_page_out(db, orders, *, usage=None):
         projection = {**shared, "lines": own_lines, "issues": by_issue_order[order.id],
             "supplier_change_states": supplier_change_states,
             "material_corrections": corrections[order.id],
-            "plans": split_by_order[order.id], "history_imported": order.id in history,
+            "plans": split_by_order[order.id],
             "schedule_split_source": split_sources.get(order.id),
             "append_details": append_details[order.id],
             "business_activity": bool(own_ids & business_lines),

@@ -1,12 +1,10 @@
 from types import SimpleNamespace
 
 import pytest
-from test_molding_sample_api import make_client, login_as
+from carton_test_data import BASE, _orders
+from test_molding_sample_api import make_client
 from test_carton_master_api import prepare, create
 from test_carton_procurement_api import _order_payload
-from test_carton_history_preview_api import upload, BASE
-from test_carton_history_identity_api import _customer, _orders
-from test_carton_history_wide import workbook, row, MINIMAL_HEADERS
 from app.services.carton_master import number_warnings
 from app.services.carton_procurement_imports import _match_rows
 
@@ -24,21 +22,6 @@ def test_customer_po_orders_keep_normal_submission_flow(monkeypatch):
         # Unknown old flags may be rejected or ignored, but can never bypass normal confirmation.
         assert legacy.status_code == 422 or (legacy.status_code == 201 and legacy.json()["status"] == "CONFIRMED")
         assert client.get(BASE + "/inventory/movements", params={"factory_id":"huaxing"}).json()["total"] == 0
-
-
-def test_history_groups_and_deduplicates_by_customer_po(monkeypatch):
-    with make_client(monkeypatch) as client:
-        login_as(client, "admin"); _customer(client, "迪奇")
-        content = workbook([row(客户PO="P001"), row(客户PO="P002")], MINIMAL_HEADERS + ["客户PO"])
-        preview = upload(client, content).json()
-        assert not preview["errors"], preview
-        assert preview["group_count"] == 2
-        result = upload(client, content, preview=False, fingerprint=preview["source_fingerprint"])
-        assert result.status_code == 201, result.text
-        assert {o["customer_po"] for o in _orders(client)} == {"P001", "P002"}
-        assert upload(client, content).json()["skipped_count"] == 2
-        explicit = workbook([row(客户PO="P001", 历史订单号="NEW-HISTORY-ID")], MINIMAL_HEADERS + ["客户PO", "历史订单号"])
-        assert upload(client, explicit).json()["skipped_count"] == 1
 
 
 def test_blank_po_remains_optional_even_with_block_rule():
@@ -105,19 +88,3 @@ def test_receiving_one_po_does_not_receive_the_other(monkeypatch):
         movements = client.get(BASE + "/inventory/movements", params={"factory_id":"huaxing"}).json()["items"]
         assert {m["order_line_id"] for m in movements} == {line["id"] for line in first["lines"]}
         assert not {line["id"] for line in second["lines"]} & {m["order_line_id"] for m in movements}
-
-
-def test_vertical_legacy_history_preserves_customer_po():
-    from io import BytesIO
-    from openpyxl import load_workbook
-    from app.services.carton_procurement_history_import import _parse_rows
-    from test_carton_procurement_api import _history_workbook_bytes
-    from test_carton_history_identity_api import _row
-    wb = load_workbook(BytesIO(_history_workbook_bytes([_row("迪奇")])))
-    ws = wb.active
-    column = ws.max_column + 1
-    ws.cell(5, column, "客户PO")
-    ws.cell(6, column, "客户甲-001")
-    stream = BytesIO(); wb.save(stream)
-    rows, _ = _parse_rows("legacy.xlsx", stream.getvalue())
-    assert rows[0]["customer_po"] == "客户甲-001"

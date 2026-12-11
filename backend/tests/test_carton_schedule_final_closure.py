@@ -37,7 +37,7 @@ def seed_legacy_rejection(item):
         db.commit()
 
 
-def persist(client, rows, *, kind="UPLOADED", factory=FACTORY, **metadata):
+def persist(client, rows, *, kind="UPLOADED", factory=FACTORY, owner="user-admin", **metadata):
     import json
     from app.db import SessionLocal
     from app.models.carton_procurement import CartonImportBatch
@@ -56,7 +56,7 @@ def persist(client, rows, *, kind="UPLOADED", factory=FACTORY, **metadata):
             data["business_source"] = dict(system="CUSTOMER_ORDER_CENTER", source_kind=kind, received_at=stamp)
         batch_model = CartonImportBatch(id=identifier, factory_id=factory, import_type="WEEKLY_SCHEDULE",
             original_filename=identifier + ".xlsx", source_sha256=identifier, status="REQUIRES_REVIEW",
-            imported_by=admin.id, imported_by_name=admin.display_name, created_at=stamp,
+            imported_by=owner, imported_by_name=admin.display_name, created_at=stamp,
             parse_summary_json=json.dumps({**data, **metadata}, ensure_ascii=False))
         db.add(batch_model)
         core._audit(db, actor, factory, "IMPORT_BATCH_CREATED", "carton_import_batch", identifier, {})
@@ -64,7 +64,7 @@ def persist(client, rows, *, kind="UPLOADED", factory=FACTORY, **metadata):
     return dict(id=identifier, factory_id=factory)
 
 
-def audit_link(item, event_type, entity, data):
+def audit_link(item, event_type, entity, data, *, entity_type="schedule-fixture"):
     from app.db import SessionLocal
     from app.models.auth import AuthUser
     from app.services import carton_procurement as core
@@ -72,7 +72,7 @@ def audit_link(item, event_type, entity, data):
 
     with SessionLocal() as db:
         actor = build_auth_context(db, db.get(AuthUser, "user-admin"))
-        core._audit(db, actor, item["factory_id"], event_type, "schedule-fixture", entity, data)
+        core._audit(db, actor, item["factory_id"], event_type, entity_type, entity, data)
         db.commit()
 
 
@@ -91,7 +91,7 @@ def test_fold_six_batches_and_slot_two_with_exact_independent_members():
     ctx = context()
     refs = References()
     snapshot = page(projection, ctx, refs=refs, limit=1)
-    assert snapshot["counts"] == {"ATTENTION": 0, "DATA_ISSUE": 2, "FUTURE": 0, "ORDERED": 0, "ALL": 2}
+    assert snapshot["counts"] == {"ATTENTION": 0, "FUTURE": 2, "ORDERED": 0, "ALL": 2}
     pages = snapshot["items"] + page(projection, ctx, refs=refs, limit=1, offset=1, expected_version=snapshot["version"])["items"]
     assert [(r["batch_id"], r["source_row"], r["folded_old_batches"]) for r in pages] == [
         ("old", 8, 0), ("batch-5", 7, 5),
@@ -241,6 +241,35 @@ def test_history_reference_types_lock_without_relying_on_live_order_state(monkey
         preview, payload = preview_request(client, item)
         assert preview["blockers"] and "preview_fingerprint" not in preview
         assert client.post(f"{BASE}/imports/{item['id']}/undo", json=payload).status_code == 409
+
+
+def test_warehouse_employee_may_only_withdraw_own_local_import(monkeypatch):
+    import test_molding_sample_api as support
+
+    username = "schedule_warehouse_keeper"
+    employee = "user-schedule-warehouse-keeper"
+    monkeypatch.setitem(support.TEST_USER_SPECS, username,
+                        (employee, "排期仓管员工", "position_warehouse_keeper", FACTORY, "pmc-warehouse"))
+    with make_client(monkeypatch) as client:
+        login_as(client, username)
+        own = persist(client, missing_rows(7), owner=employee)
+        other = persist(client, missing_rows(8))
+        cross = persist(client, missing_rows(9), factory="huadeng", owner=employee)
+        official = persist(client, missing_rows(10), owner=employee, kind="GENERATED")
+        history = client.get(f"{BASE}/imports", params={"factory_id": FACTORY, "import_type": "WEEKLY_SCHEDULE",
+                              "summary_only": True})
+        assert history.status_code == 200, history.text
+        eligibility = {item["id"]: item["schedule_withdraw"] for item in history.json()["items"]}
+        assert eligibility[own["id"]]["blockers"] == []
+        assert eligibility[other["id"]] is None
+        for batch in (other, cross):
+            assert client.get(f"{BASE}/imports/{batch['id']}/undo-preview",
+                              params={"factory_id": batch["factory_id"]}).status_code == 403
+        assert "正式定稿批次" in preview_request(client, official)[0]["blockers"]
+        _, payload = preview_request(client, own)
+        assert client.post(f"{BASE}/imports/{other['id']}/undo", json=payload).status_code == 403
+        saved = client.post(f"{BASE}/imports/{own['id']}/undo", json=payload)
+        assert saved.status_code == 200 and saved.json()["status"] == "REJECTED"
 
 
 def test_weekly_supervisor_scope_and_automatic_vs_worked_exception(monkeypatch):
@@ -503,7 +532,7 @@ def test_round2_manual_placement_review_keeps_mark_and_closes_pending_attention(
             displayed = client.get(f"{BASE}/schedule-summary", params=params).json()["items"]
             invalid, = [r for r in displayed if r["batch_id"] == latest["id"]]
             retained, = [r for r in displayed if r["batch_id"] == editable["id"]]
-            assert invalid["queue"] == "DATA_ISSUE" and not invalid["can_review"]
+            assert invalid["queue"] == "ATTENTION" and not invalid["can_review"] and not invalid["can_order"]
             assert not retained["can_review"]
             denied = client.post(f"{BASE}/schedule-change-review", json=dict(
                 factory_id=factory, batch_id=editable["id"], source_sheet="ITEM", source_row=5,
@@ -559,3 +588,52 @@ def test_round2_manual_placement_review_keeps_mark_and_closes_pending_attention(
             kinds = list(db.scalars(select(CartonAuditEvent.event_type).where(CartonAuditEvent.entity_id == key)))
             assert kinds.count("SCHEDULE_ORDER_MARK_CHANGED") == 2  # original and explicit new mark
             assert kinds.count("SCHEDULE_CHANGE_REVIEWED") == 1
+
+
+def test_confirm_distinct_missing_item_demands_keeps_both_source_records(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login_as(client, "admin")
+        common = dict(contract_no="SEPARATE-TEST", item_no="", customer_po="PO-77")
+        old = persist(client, [row(1, customer_due_date="2026-12-09", **common)], kind=None)
+        new = persist(client, [row(1, customer_due_date="2027-01-26", order_type="改单", **common)], kind=None)
+        query = dict(factory_id=FACTORY, search="SEPARATE-TEST")
+        first = client.get(BASE + "/schedule-summary", params=query).json()
+        [review] = first["items"]
+        assert not review["can_order"] and len(review["possible_revisions"]) == 2
+        payload = dict(source={key: review[key] for key in ("batch_id", "source_sheet", "source_row")},
+                       expected_version=first["version"])
+        url = BASE + "/schedule-summary/distinct-revisions"
+        response = client.post(url, params=dict(factory_id=FACTORY), json=payload)
+        assert response.status_code == 200, response.text
+        final = client.get(BASE + "/schedule-summary", params=query).json()
+        assert {item["batch_id"] for item in final["items"]} == {old["id"], new["id"]}
+        assert all(not item["can_order"] and not item["possible_revisions"] for item in final["items"])
+        assert client.post(url, params=dict(factory_id=FACTORY), json=payload).status_code == 409
+
+
+def test_immutable_purchase_audits_prove_same_demand_with_missing_item(monkeypatch):
+    from test_carton_procurement_api import _ensure_dickie_customer, _order_payload
+
+    with make_client(monkeypatch) as client:
+        login_as(client, "admin")
+        _ensure_dickie_customer(client)
+        contract = "R3-PROVEN-SAME"
+        created = client.post(BASE + "/orders", json={**_order_payload(), "contract_no": contract})
+        assert created.status_code == 201, created.text
+        order = created.json()
+        common = dict(contract_no=contract, item_no="", customer_po="PO-77")
+        old = persist(client, [row(1, "DICKIE", customer_due_date="2026-12-11", **common)], kind=None)
+        new = persist(client, [row(1, "DICKIE", customer_due_date="2027-01-26", order_type="改单", **common)], kind=None)
+
+        def snapshot(batch):
+            return dict(batch_id=batch["id"], source_sheet="ITEM", source_row=5)
+
+        audit_link(old, "SCHEDULE_ORDER_ANCHORED", order["id"],
+                   {"schedule_snapshot": snapshot(old)}, entity_type="carton_order")
+        audit_link(new, "ORDER_SUBMITTED_SUPPLIER", order["id"],
+                   {"schedule_snapshots": [snapshot(new)]}, entity_type="carton_order")
+        result = client.get(BASE + "/schedule-summary", params=dict(factory_id=FACTORY, search=contract))
+        assert result.status_code == 200, result.text
+        [current] = result.json()["items"]
+        assert current["batch_id"] == new["id"] and current["folded_old_batches"] == 1
+        assert current["orders"][0]["order_no"] == order["order_no"] and not current["can_order"]

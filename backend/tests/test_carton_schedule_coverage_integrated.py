@@ -63,10 +63,21 @@ def upload(client, name, rows=None, *, content=None, declared=None, expected=201
     return response.json()
 
 
-def workspace(client, status='ALL', factory='huaxing'):
-    response = client.get(COVERAGE + '/workspace', params=dict(factory_id=factory, status=status, limit=100))
-    assert response.status_code == 200, response.text
-    return response.json()
+def coverage_read(client, action, factory, *args, **kwargs):
+    from starlette.requests import Request
+    from app.db import SessionLocal
+    from app.services.auth import SESSION_COOKIE_NAME, get_current_user
+    from app.services import carton_schedule_coverage as service
+
+    cookie = f"{SESSION_COOKIE_NAME}={client.cookies.get(SESSION_COOKIE_NAME)}".encode()
+    request = Request({"type": "http", "method": "GET", "path": BASE, "headers": [(b"cookie", cookie)]})
+    with SessionLocal() as db:
+        user = get_current_user(request, db)
+        return getattr(service, action)(db, user, factory, *args, **kwargs)
+
+
+def workspace(client, status='ALL', factory='huaxing', **filters):
+    return coverage_read(client, 'workspace', factory, status=status, **({'limit': 100} | filters))
 
 
 def missing(client, contract):
@@ -74,9 +85,7 @@ def missing(client, contract):
 
 
 def detail(client, case_id):
-    response = client.get(COVERAGE + f'/missing/{case_id}', params={'factory_id': 'huaxing'})
-    assert response.status_code == 200, response.text
-    return response.json()
+    return coverage_read(client, 'detail', 'huaxing', case_id)
 
 
 def review_body(case, decision, **extra):

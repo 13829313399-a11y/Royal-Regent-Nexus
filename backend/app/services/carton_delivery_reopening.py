@@ -108,46 +108,6 @@ def formal(db, user, shipment, command, reason):
     notification.message = "原关闭记录及重开原因已保留；仅恢复选中纸品的未到货余量，请沿原单核实实际到货。"
 
 
-def special(db, user, shipment, command, reason):
-    from app.services import carton_special_requests as service
-    from app.services.carton_special_receiving import closures
-    from app.services.carton_supplier_changes import special_confirmation
-    from app.services.carton_supplier_evidence_guard import ensure_evidence_open
-    row = service.access(db, user, shipment.factory_id, shipment.request_id, receiving=True)
-    service.require_revision(row, command)
-    if (row.status not in {"SENT", "QUOTED", "READY", "PARTIALLY_RECEIVED"}
-        or shipment.version_id != row.current_version_id or service.detail(db, user, row.factory_id, row.id, receiving=True)["deleted"]
-        or special_confirmation(db, row)["status"] not in {"ACCEPTED", "SUPPLIER_ORIGIN"}):
-        raise HTTPException(409, "原样板或杂单已结束、取消、资料版本改变或存在接单异议，请先核实来源")
-    shipped, _, consumed, received_by_request, _ = service.state_counts(db, row)
-    sources = {paper.id: paper for paper in shipped if paper.shipment_id == shipment.id}
-    if any(item.shipment_line_id not in sources for item in command.lines):
-        raise HTTPException(422, "重开纸品不属于此样板或杂单送货单")
-    pool = {}
-    for event, closure in closures(db, row.factory_id, [shipment.id]):
-        for key, value in closure["quantities"].items():
-            pool.setdefault(key, []).append({"closure_event_id": event.id, "remaining_quantity": Decimal(value),
-                "acceptance_date": closure["acceptance_date"]})
-    allocations = allocate(pool, command.lines)
-    ensure_evidence_open(db, row.factory_id, row.supplier_id, shipment.delivery_date,
-        *(item["acceptance_date"] for item in allocations))
-    current = {paper.id: paper for paper in service.lines(db, row)}
-    requested = {}
-    for item in command.lines:
-        key = sources[item.shipment_line_id].request_line_id
-        requested[key] = requested.get(key, Decimal(0)) + item.quantity
-    for key, quantity in requested.items():
-        reserved = sum((max(Decimal(0), paper.quantity - consumed.get(paper.id, Decimal(0)))
-            for paper in shipped if paper.request_line_id == key), Decimal(0))
-        if key not in current or quantity > current[key].quantity - received_by_request.get(key, Decimal(0)) - reserved:
-            raise HTTPException(409, "原样板或杂单需求已被其他收料/送货占用，不能重开此余量")
-    service.version(db, user, row, "DELIVERY_SHORTFALL_REOPENED", reason=reason)
-    record(db, user, shipment, "carton_special_shipment", allocations, reason, row.revision)
-    db.flush()
-    service.notify(db, row, "SHIPPED", audience="INTERNAL")
-    service.notify(db, row, "DELIVERY_SHORTFALL_REOPENED", audience="SUPPLIER")
-
-
 def legacy_non_arrival(db, user, shipment, payload):
     """Retain the old zero-arrival endpoint with the same net closure ledger."""
     from types import SimpleNamespace

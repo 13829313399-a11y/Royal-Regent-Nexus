@@ -9,8 +9,6 @@ from sqlalchemy import create_engine, text
 
 from test_molding_sample_api import login_as, make_client, ensure_test_user
 from test_carton_procurement_api import _order_payload
-from test_carton_history_preview_api import upload as history_upload
-from test_carton_history_wide import workbook, row
 from test_carton_mark_assets import upload, seed_order
 from test_carton_mark_api import _workbook_bytes
 from test_alembic_migrations import BACKEND_DIR
@@ -87,7 +85,6 @@ def test_weights_master_copy_snapshot_and_partial_update_validation(monkeypatch)
         assert client.patch(BASE + f"/orders/{order['order_no']}", json=edit).status_code == 409
 
 
-
 def test_customer_claim_delegation_revocation_and_atomic_batch(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
@@ -134,25 +131,6 @@ def test_customer_claim_delegation_revocation_and_atomic_batch(monkeypatch):
         assert client.post(BASE + f"/orders/{own['order_no']}/append", json={**SCOPE, "expected_revision": 1, "additional_quantity": 1}).status_code == 200
         login_as(client, "carton_supervisor")
         assert client.get(BASE + "/orders", params=SCOPE).json()["total"] == 3
-
-
-def test_history_customer_due_fallback_preserves_plan_and_explicit_customer_due(monkeypatch):
-    with make_client(monkeypatch) as client:
-        login_as(client, "admin"); customer(client, "DICKIE", "迪奇")
-        rules = client.post(BASE + "/master-data", json={**SCOPE, "kind": "RULE", "customer_code": "DICKIE",
-            "data": {"lead_days": 5}, "reason": "维护客户采购保护期"})
-        assert rules.status_code == 201, rules.text
-        content = workbook([row(历史订单号="H-1"), row(历史订单号="H-2", 合同号="4500219760-20", 客户交期="2026-09-20")])
-        preview = history_upload(client, content).json()
-        assert preview["errors"] == []
-        assert [order["customer_due_date"] for order in preview["orders"]] == ["2026-09-15", "2026-09-20"]
-        assert all(order["due_date"] == "2026-09-10" for order in preview["orders"])
-        assert "保护期 5" in " ".join(preview["orders"][0]["warnings"])
-        result = history_upload(client, content, preview=False, fingerprint=preview["source_fingerprint"])
-        assert result.status_code == 201, result.text
-        orders = client.get(BASE + "/orders", params=SCOPE).json()["items"]
-        assert {order["customer_due_date"] for order in orders} == {"2026-09-15", "2026-09-20"}
-        assert {order["due_date"] for order in orders} == {"2026-09-10"}
 
 
 def test_source_multiple_contracts_atomic_revision_and_deleted_binding(monkeypatch):

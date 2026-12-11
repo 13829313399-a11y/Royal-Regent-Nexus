@@ -10,7 +10,20 @@ vi.mock('@/api/cartonSupplierPortal', () => ({ cartonSupplierPortalApi: portal }
 vi.mock('@/api/cartonSpecialRequests', () => ({ cartonSpecialRequestsApi: { download: vi.fn() } }))
 const allocations = defineComponent({ props: ['effective', 'modelValue'], emits: ['update:modelValue'], template: `<button type="button" aria-label="选择测试仓位" @click="$emit('update:modelValue', [{ location_id: 'B1', quantity: effective }])">测试仓位</button>` })
 function group(): UnifiedDelivery {
-  return { id: 'U1', factory_id: 'huaxing', delivery_note_no: 'DN-1', delivery_date: '2026-10-20', created_at: '2026-10-20', status: 'SENT', revision: 1, can_operate: true, requires_correction: false, formal: null, receipts: [],
+  const line = {
+    id: 'L1', source_kind: 'FORMAL' as const, source_type: 'FORMAL_ORDER' as const, business_kind: 'SAMPLE' as const,
+    order_no: 'SP-1', order_line_id: 'ORDER-L1', contract_no: '', customer_po: '', item_no: '', customer_name: '',
+    child_no: '1', packaging_type: '外箱', paper_quality: 'A=B', specification: '10*20*30', dimension_unit: 'cm',
+    unit: '个', quantity: '10', received_quantity: '0', remaining_quantity: '10', delivery_unit_price: '0', free_confirmed: false,
+  }
+  const formal = { id: 'SHIP-1', delivery_note_no: 'DN-1', delivery_date: '2026-10-20', created_at: '2026-10-20',
+    revision: 2, status: 'SENT', confirmed_at: '', acceptance_date: null, lines: [line], acceptance_lines: [] }
+  return { id: 'FORMAL:SHIP-1', factory_id: 'huaxing', delivery_note_no: formal.delivery_note_no, delivery_date: formal.delivery_date,
+    created_at: formal.created_at, status: 'SENT', revision: 2, can_operate: true, requires_correction: false,
+    formal, receipts: [], special: [], lines: [line] }
+}
+function archivedGroup(): UnifiedDelivery {
+  return { id: 'U1', factory_id: 'huaxing', delivery_note_no: 'DN-1', delivery_date: '2026-10-20', created_at: '2026-10-20', status: 'SENT', revision: 1, can_operate: false, requires_correction: false, formal: null, receipts: [],
     special: [{ id: 'R1', kind: 'SAMPLE', revision: 2, shipments: [{ id: 'S1' }], attachments: [], permissions: {} }] as unknown as UnifiedDelivery['special'],
     lines: [{ id: 'L1', source_kind: 'SPECIAL', source_type: 'SPECIAL_REQUEST', special_request_id: 'R1', special_shipment_id: 'S1', special_request_revision: 2, original_special_line_id: 'RL1', origin: 'INTERNAL', order_no: 'SP-1', order_line_id: null, contract_no: '', customer_po: '', item_no: '', customer_name: '', child_no: '1', packaging_type: '外箱', paper_quality: 'A=B', specification: '10*20*30', dimension_unit: 'cm', unit: '个', quantity: '10', received_quantity: '0', remaining_quantity: '10', delivery_unit_price: '0', free_confirmed: false, mark_mode: 'NONE' }] }
 }
@@ -47,7 +60,7 @@ describe('unified delivery receipt', () => {
   it('keeps unrelated mixed-note papers waiting when opened from a selected order', async () => {
     const source = group()
     Object.assign(source.lines[0]!, { customer_name: '所选客户', contract_no: 'CT-1', item_no: 'SKU-1' })
-    source.lines.push({ ...source.lines[0]!, id: 'OTHER', original_special_line_id: 'RL2', customer_name: '另一个客户' })
+    source.lines.push({ ...source.lines[0]!, id: 'OTHER', order_line_id: 'ORDER-L2', customer_name: '另一个客户' })
     const wrapper = setup(source, { autoOpen: true, receiptEntryPaperIds: ['L1'] })
     try {
       await flushPromises()
@@ -59,9 +72,8 @@ describe('unified delivery receipt', () => {
       await fillRemaining(wrapper)
       await wrapper.get('[aria-label="选择测试仓位"]').trigger('click')
       await wrapper.get('form').trigger('submit'); await flushPromises()
-      expect(api.receive.mock.calls[0]![1].special).toMatchObject([{ remaining_action: 'WAIT',
-        lines: [{ shipment_line_id: 'L1', received_quantity: '10' }] }])
-      expect(api.receive.mock.calls[0]![1].special[0].lines).toHaveLength(1)
+      expect(api.receive.mock.calls[0]![1].formal).toMatchObject({ remaining_action: 'WAIT',
+        lines: [{ shipment_line_id: 'L1', received_quantity: '10' }, { shipment_line_id: 'OTHER', received_quantity: '0' }] })
     } finally { wrapper.unmount() }
   })
   it('starts blank, previews this batch by paper, and prompts for a warehouse bin before posting', async () => {
@@ -98,9 +110,9 @@ describe('unified delivery receipt', () => {
       expect(confirm.element.disabled).toBe(false)
       await form.trigger('submit')
       await flushPromises()
-      expect(api.receive.mock.calls[0]![1].special).toMatchObject([{ remaining_action: 'WAIT', lines: [
+      expect(api.receive.mock.calls[0]![1].formal).toMatchObject({ remaining_action: 'WAIT', lines: [
         { shipment_line_id: 'L1', received_quantity: '20', damaged_quantity: '2', location_allocations: [{ location_id: 'B1', quantity: 18 }] },
-      ] }])
+      ] })
     } finally { wrapper.unmount() }
   })
 
@@ -132,7 +144,7 @@ describe('unified delivery receipt', () => {
     await fillRemaining(wrapper)
     await wrapper.get('[aria-label="选择测试仓位"]').trigger('click')
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive.mock.calls[0]![1].special[0].lines[0]).toMatchObject({ unit_price: '0', price_action: action })
+    expect(api.receive.mock.calls[0]![1].formal.lines[0]).toMatchObject({ unit_price: '0', price_action: action })
     wrapper.unmount()
   })
   it('displays an absent original price and submits pending instead of treating it as free', async () => {
@@ -145,11 +157,11 @@ describe('unified delivery receipt', () => {
     await fillRemaining(wrapper)
     await wrapper.get('[aria-label="选择测试仓位"]').trigger('click')
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive.mock.calls[0]![1].special[0].lines[0]).toMatchObject({ price_action: 'PENDING', unit_price: '0' })
+    expect(api.receive.mock.calls[0]![1].formal.lines[0]).toMatchObject({ price_action: 'PENDING', unit_price: '0' })
     wrapper.unmount()
   })
   it.each([false, true])('routes sources and exposes files according to resource access (allowed=%s)', allowed => {
-    const source = group(); source.special[0]!.permissions.can_view_order_resources = allowed
+    const source = archivedGroup(); source.special[0]!.permissions.can_view_order_resources = allowed
     source.lines[0]!.mark_attachment_id = 'A1'
     const wrapper = setup(source)
     const link = wrapper.getComponent({ name: 'CartonSourceLinks' })
@@ -179,20 +191,19 @@ describe('unified delivery receipt', () => {
       expect(wrapper.get('[aria-label="本批验收汇总"]').findAll('dd').map(item => item.text())).toEqual(['0 个', '0 个'])
       expect(wrapper.get<HTMLButtonElement>('form button[type="submit"]').element.disabled).toBe(false)
       await wrapper.get('form').trigger('submit'); await flushPromises()
-      expect(api.receive.mock.calls[0]![1].special[0].lines[0]).toMatchObject({ received_quantity: '10', rejected_quantity: '10', location_allocations: [] })
+      expect(api.receive.mock.calls[0]![1].formal.lines[0]).toMatchObject({ received_quantity: '10', rejected_quantity: '10', location_allocations: [] })
       expect(wrapper.text()).toContain('有效入库 0')
     } finally { wrapper.unmount() }
   })
-  it('accepts supplier extras by selecting the type without collecting customer, requester or workshop', async () => {
-    const source = group(); source.special[0]!.origin = 'SUPPLIER_EXTRA'; source.lines[0]!.origin = 'SUPPLIER_EXTRA'
-    const wrapper = setup(source); await open(wrapper)
-    await wrapper.get('[aria-label="R1额外用途"]').setValue('WORKSHOP_MISC')
-    expect(wrapper.find('[aria-label="R1需求人"]').exists()).toBe(false)
-    expect(wrapper.find('[aria-label="R1车间"]').exists()).toBe(false)
-    await fillRemaining(wrapper)
-    await wrapper.get('[aria-label="选择测试仓位"]').trigger('click')
-    await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive).toHaveBeenCalledWith('U1', expect.objectContaining({ special: [expect.objectContaining({ received_kind: 'WORKSHOP_MISC', requester_name: '', workshop_id: '' })] }), expect.any(AbortSignal))
+  it('keeps archived supplier extras available for inspection without issuing a receipt or reopening a shortfall', () => {
+    const source = archivedGroup()
+    source.special[0]!.origin = 'SUPPLIER_EXTRA'
+    Object.assign(source.lines[0]!, { origin: 'SUPPLIER_EXTRA', closed_quantity: '2' })
+    const wrapper = setup(source)
+    expect(wrapper.text()).toContain('额外送货')
+    expect(wrapper.findAll('button').some(button => ['核实实际收到', '恢复原单待收'].includes(button.text()))).toBe(false)
+    expect(api.receive).not.toHaveBeenCalled()
+    expect(api.reopenShortfall).not.toHaveBeenCalled()
     wrapper.unmount()
   })
   it('supports both receive and compact reopen when HTTP crypto has no randomUUID', async () => {
@@ -232,8 +243,8 @@ describe('unified delivery receipt', () => {
     expect(api.reopenShortfall).not.toHaveBeenCalled()
     await reason.setValue('核对原单误关闭')
     await reopen.trigger('submit'); await flushPromises()
-    expect(api.reopenShortfall).toHaveBeenCalledWith('U1', expect.objectContaining({ factory_id: 'huaxing', reason: '核对原单误关闭',
-      special: [{ request_id: 'R1', shipment_id: 'S1', expected_revision: 2, lines: [{ shipment_line_id: 'L1', quantity: '1' }] }] }), expect.any(AbortSignal))
+    expect(api.reopenShortfall).toHaveBeenCalledWith('FORMAL:SHIP-1', expect.objectContaining({ factory_id: 'huaxing', reason: '核对原单误关闭',
+      formal: { expected_revision: 2, lines: [{ shipment_line_id: 'L1', quantity: '1' }] } }), expect.any(AbortSignal))
     expect(api.receive).not.toHaveBeenCalled()
     expect(wrapper.emitted('shortfall-reopened')).toEqual([['1 个']])
     expect(wrapper.emitted('changed')).toHaveLength(1)
@@ -267,9 +278,9 @@ describe('unified delivery receipt', () => {
     await wrapper.get('[aria-label="统一短送结束原因"]').setValue('第一种纸品本单不再送')
     await wrapper.get('form').trigger('submit'); await flushPromises()
     const payload = api.receive.mock.calls[0]![1]
-    expect(payload.special[0].remaining_action).toBe('WAIT')
-    expect(payload.special[0].lines[0]).toMatchObject({ received_quantity: '0', close_remaining: true })
-    expect(payload.special[0].lines[1].close_remaining).toBeUndefined()
+    expect(payload.formal.remaining_action).toBe('WAIT')
+    expect(payload.formal.lines[0]).toMatchObject({ received_quantity: '0', close_remaining: true })
+    expect(payload.formal.lines[1].close_remaining).toBeUndefined()
     wrapper.unmount()
   })
   it.each(['', '供应商确认本单不再送'])('records a zero-arrival closure with an optional reason (%j)', async reason => {
@@ -283,7 +294,7 @@ describe('unified delivery receipt', () => {
     expect(wrapper.get('[aria-label="统一短送结束原因"]').attributes('required')).toBeUndefined()
     await wrapper.get('[aria-label="统一短送结束原因"]').setValue(reason)
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive).toHaveBeenCalledWith('U1', expect.objectContaining({ special: [expect.objectContaining({ remaining_action: 'CLOSE', close_reason: reason, lines: [expect.objectContaining({ received_quantity: '0', location_allocations: [] })] })] }), expect.any(AbortSignal))
+    expect(api.receive).toHaveBeenCalledWith('FORMAL:SHIP-1', expect.objectContaining({ formal: expect.objectContaining({ remaining_action: 'CLOSE', lines: [expect.objectContaining({ received_quantity: '0', difference_reason: reason, location_allocations: [] })] }) }), expect.any(AbortSignal))
     wrapper.unmount()
   })
   it('opens the precise pending original note from a source link without a second click', async () => {
@@ -300,19 +311,19 @@ describe('unified delivery receipt', () => {
     await fillRemaining(wrapper)
     await wrapper.get('[aria-label="选择测试仓位"]').trigger('click')
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive).toHaveBeenCalledWith('U1', expect.objectContaining({ special: [expect.objectContaining({ request_id: 'R1', shipment_id: 'S1', expected_revision: 2, lines: [expect.objectContaining({ price_action: 'PENDING', unit_price: '0', price_reason: '供应商原单缺价或零价未注明免费，待供应商补价', received_quantity: '10', location_allocations: [{ location_id: 'B1', quantity: 10 }] })] })] }), expect.any(AbortSignal))
+    expect(api.receive).toHaveBeenCalledWith('FORMAL:SHIP-1', expect.objectContaining({ formal: expect.objectContaining({ expected_revision: 2, lines: [expect.objectContaining({ price_action: 'PENDING', unit_price: '0', price_reason: '供应商原单缺价或零价未注明免费，待供应商补价', received_quantity: '10', location_allocations: [{ location_id: 'B1', quantity: 10 }] })] }) }), expect.any(AbortSignal))
     wrapper.unmount()
   })
   it('submits every formal paper including zero-received rows when receiving part of a mixed note', async () => {
     const source = group()
     const formalLines = ['F1', 'F2'].map(id => ({ ...source.lines[0]!, id, source_kind: 'FORMAL' as const, source_type: 'FORMAL_ORDER', special_request_id: undefined, special_shipment_id: undefined, delivery_unit_price: '2' }))
-    source.lines.push(...formalLines)
+    source.lines = formalLines
     source.formal = { id: 'FORMAL-1', revision: 3, lines: formalLines } as unknown as NonNullable<UnifiedDelivery['formal']>
     const wrapper = setup(source); await open(wrapper)
     await fillRemaining(wrapper, 'F1')
-    await wrapper.findAll('[aria-label="选择测试仓位"]')[1]!.trigger('click')
+    await wrapper.findAll('[aria-label="选择测试仓位"]')[0]!.trigger('click')
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(api.receive).toHaveBeenCalledWith('U1', expect.objectContaining({ special: [], formal: expect.objectContaining({ expected_revision: 3, lines: [expect.objectContaining({ shipment_line_id: 'F1', received_quantity: '10' }), expect.objectContaining({ shipment_line_id: 'F2', received_quantity: '0', location_allocations: [] })] }) }), expect.any(AbortSignal))
+    expect(api.receive).toHaveBeenCalledWith('FORMAL:SHIP-1', expect.objectContaining({ formal: expect.objectContaining({ expected_revision: 3, lines: [expect.objectContaining({ shipment_line_id: 'F1', received_quantity: '10' }), expect.objectContaining({ shipment_line_id: 'F2', received_quantity: '0', location_allocations: [] })] }) }), expect.any(AbortSignal))
     wrapper.unmount()
   })
   it.each(['', '外箱压坏一件'])('keeps the optional defect note and shortfall reason on the selected formal paper (%j)', async defectNote => {
@@ -343,7 +354,7 @@ describe('unified delivery receipt', () => {
     const wrapper = setup(source); await open(wrapper); await fillRemaining(wrapper); await wrapper.get('[aria-label="选择测试仓位"]').trigger('click')
     await wrapper.get('form').trigger('submit'); await flushPromises(); const first = api.receive.mock.calls[0]![1]
     await wrapper.get('form').trigger('submit'); await flushPromises(); expect(api.receive.mock.calls[1]![1].request_id).toBe(first.request_id)
-    expect(first.special[0].lines[0]).toMatchObject({ price_action: 'MATCH', unit_price: '2', price_reason: '' }); expect(source.lines[0]!.delivery_unit_price).toBe('2')
+    expect(first.formal.lines[0]).toMatchObject({ price_action: 'MATCH', unit_price: '2', price_reason: '' }); expect(source.lines[0]!.delivery_unit_price).toBe('2')
     wrapper.unmount()
   })
   it('keeps supplier read-only and resets receipt drafts on viewer changes', async () => {
@@ -351,9 +362,14 @@ describe('unified delivery receipt', () => {
     const supplier = setup(source, { supplier: true }); expect(supplier.text()).toContain('USD 0'); expect(supplier.text()).not.toContain('核实实际收到'); expect(portal.receiptOptions).not.toHaveBeenCalled(); supplier.unmount()
     const wrapper = setup(); await open(wrapper); await wrapper.setProps({ viewerKey: 'different-actor' }); expect(wrapper.find('form').exists()).toBe(false); expect(api.receive).not.toHaveBeenCalled(); wrapper.unmount()
   })
-  it('rejects invalid effective quantities and requires classification of supplier extras', async () => {
-    const source = group(); source.special[0]!.origin = 'SUPPLIER_EXTRA'; source.lines[0]!.origin = 'SUPPLIER_EXTRA'
-    const wrapper = setup(source); await open(wrapper); await fillRemaining(wrapper); await wrapper.get('[aria-label="L1破损"]').setValue('11'); await wrapper.get('form').trigger('submit'); await flushPromises(); expect(api.receive).not.toHaveBeenCalled()
-    await wrapper.get('[aria-label="L1破损"]').setValue('0'); await wrapper.get('[aria-label="选择测试仓位"]').trigger('click'); await wrapper.get('form').trigger('submit'); await flushPromises(); expect(wrapper.text()).toContain('额外送货须核对用途'); expect(api.receive).not.toHaveBeenCalled(); wrapper.unmount()
+  it('shows the supplier original price and confirmed free flag for a current extra paper', () => {
+    const source = group()
+    Object.assign(source.lines[0]!, { source_type: 'AD_HOC_REVIEW', order_line_id: null, business_kind: 'UNKNOWN',
+      receipt_classification: { no_order_decision: 'GIFT' }, delivery_unit_price: '0', free_confirmed: true })
+    const wrapper = setup(source, { supplier: true })
+    expect(wrapper.text()).toContain('供应商原价 CNY 0')
+    expect(wrapper.text()).toContain('供应商已明确本行免费')
+    expect(wrapper.text()).not.toContain('核实实际收到')
+    wrapper.unmount()
   })
 })

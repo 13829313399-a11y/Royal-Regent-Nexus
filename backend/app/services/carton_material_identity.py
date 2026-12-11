@@ -51,8 +51,9 @@ def dimension_identity(value):
         return ()
 
 
-def dimension_unit(value):
-    found = re.search(r"(inches|inch|in|英寸|cm|厘米|mm|毫米)\s*$", str(value or ""), re.I)
+def dimension_unit(value, *, standalone=False):
+    text = str(value or "").strip()
+    found = _DIMENSION_SUFFIX.fullmatch(text) if standalone else _DIMENSION_SUFFIX.search(text)
     if not found:
         return ""
     unit = found.group(1).casefold()

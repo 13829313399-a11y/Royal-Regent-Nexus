@@ -122,8 +122,7 @@ def excel_logo(filename, content, selected_sheets):
 def render(original):
     config = MarkLayoutConfig.model_validate(original["layout"]["config"])
     if config.series == "zuru":
-        from app.services.carton_mark_zuru import render_zuru
-        return render_zuru(original, config)
+        raise HTTPException(409, "此历史版式已退役，请保存通用版式后生成")
     reference = original["layout"]["reference_bytes"]
     validate_reference(reference, config)
     records = extract_fields(original["excel_file_name"], original["excel_bytes"], config.field_cells)

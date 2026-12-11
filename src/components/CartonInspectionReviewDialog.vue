@@ -3,6 +3,7 @@ import type { CartonScheduleDecision } from '@/api/cartonProcurement'
 
 export interface CartonReviewDialogRow {
   id: string
+  batchId?: string
   identity: string
   sourceSheet: string
   sourceRow: number
@@ -23,7 +24,7 @@ import { Button } from '@/components/ui/button'
 import { cartonProcurementApi, type CartonScheduleReviewItem } from '@/api/cartonProcurement'
 import { getApiErrorMessage } from '@/lib/http'
 
-const props = defineProps<{ factoryId: string; batchId: string; rows: CartonReviewDialogRow[] }>()
+const props = defineProps<{ factoryId: string; batchId?: string; rows: CartonReviewDialogRow[] }>()
 const emit = defineEmits<{ close: []; done: [message: string, completedIds: string[]] }>()
 const entries = ref(props.rows.map(row => ({
   row, decision: row.decision, changePlan: false, plan: row.decision.inspection_review?.planned_arrival || '', rush: false,
@@ -37,6 +38,10 @@ let active = true
 onBeforeUnmount(() => { active = false })
 
 type Entry = (typeof entries.value)[number]
+function batchFor(row: CartonReviewDialogRow) {
+  return row.batchId || props.batchId || row.decision.batch_id
+}
+
 function canRushOrder(entry: Entry) {
   const review = entry.decision.inspection_review
   return Boolean(review && (review.late_days ?? 0) > 0 && review.remaining_lines.length)
@@ -61,13 +66,16 @@ async function recheck() {
   if (busy.value) return
   busy.value = true
   try {
-    const fresh = await cartonProcurementApi.scheduleEvidence(props.factoryId, props.batchId)
+    const batches = [...new Set(entries.value.map(entry => batchFor(entry.row)))]
+    const fresh = new Map(await Promise.all(batches.map(async batch =>
+      [batch, await cartonProcurementApi.scheduleEvidence(props.factoryId, batch)] as const)))
     if (!active) return
     const pending: Entry[] = []
     const resolved: string[] = []
     for (const entry of entries.value) {
-      const decision = fresh.marks[entry.row.identity]?.decision
-      if (!decision || decision.batch_id !== props.batchId || decision.order_id !== entry.decision.order_id) {
+      const batch = batchFor(entry.row)
+      const decision = fresh.get(batch)?.marks[entry.row.identity]?.decision
+      if (!decision || decision.batch_id !== batch || decision.order_id !== entry.decision.order_id) {
         emit('done', '排期批次或关联订单已变化，请从列表重新选择。', [...inactiveIds])
         return
       }
@@ -113,7 +121,7 @@ async function save() {
       return
     }
     const item: CartonScheduleReviewItem = {
-      batch_id: props.batchId, source_sheet: row.sourceSheet, source_row: row.sourceRow, expected_fingerprint: decision.review_fingerprint,
+      batch_id: batchFor(row), source_sheet: row.sourceSheet, source_row: row.sourceRow, expected_fingerprint: decision.review_fingerprint,
     }
     const review = decision.inspection_review
     if (review) {

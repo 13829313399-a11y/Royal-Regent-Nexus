@@ -3,7 +3,6 @@ import pytest
 from test_molding_sample_api import make_client, login_as
 from test_carton_procurement_api import _create_order, _freeze_carton_time, _order_payload
 from test_carton_receipt_correction_api import receipt, reverse
-from test_carton_history_delete_and_exception_bulk import historical
 from carton_p1_helpers import cancel_and_acknowledge
 
 
@@ -38,7 +37,7 @@ def test_supervisor_deletes_unused_ordinary_orders_with_full_audit(monkeypatch, 
             assert blocked.status_code == 409, blocked.text
             order = cancel_and_acknowledge(client, order)
             status = "CANCELLED"
-        assert order["can_delete"] and not order["can_delete_history"]
+        assert order["can_delete"]
         path = f"{BASE}/orders/{order['order_no']}/delete"
         assert client.post(path, json=delete_body(order, reason="   错")).status_code == 422
         assert client.post(path, json=delete_body(order, expected_revision=99)).status_code == 409
@@ -148,15 +147,13 @@ def test_supplier_acceptance_blocks_order_deletion(monkeypatch):
         assert client.post(f"{BASE}/orders/{order['order_no']}/delete", json=delete_body(current)).status_code == 409
 
 
-@pytest.mark.parametrize("operation", ["delete", "bulk-delete", "delete-history", "bulk-delete-history"])
+@pytest.mark.parametrize("operation", ["delete", "bulk-delete"])
 @pytest.mark.parametrize("username", ["warehouse_keeper", "carton_warehouse"])
 def test_warehouse_operator_can_delete_eligible_orders(monkeypatch, operation, username):
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
         _freeze_carton_time(monkeypatch)
-        order = historical(client) if "history" in operation else _create_order(client, submit_supplier=False)
-        if "history" in operation:
-            order = cancel_and_acknowledge(client, order)
+        order = _create_order(client, submit_supplier=False)
         actor = login_as(client, username)
         assert "carton_procurement:order_adjust" not in actor["permissions"]
         if operation.startswith("bulk"):
@@ -170,7 +167,7 @@ def test_warehouse_operator_can_delete_eligible_orders(monkeypatch, operation, u
         login_as(client, "admin")
         assert not current_orders(client)
         events = client.get(f"{BASE}/audit-events", params={"factory_id": "huaxing"}).json()["items"]
-        event = next(row for row in events if row["event_type"] == ("HISTORY_ORDER_DELETED" if "history" in operation else "ORDER_DELETED"))
+        event = next(row for row in events if row["event_type"] == "ORDER_DELETED")
         assert event["actor_user_id"] == actor["id"]
         assert event["detail"]["reason"] == body["reason"]
 
@@ -236,7 +233,7 @@ def test_warehouse_deletion_rejects_incomplete_foreign_department_and_denied_gra
                                 frozenset(p for g in grants for p in g.permissions), ("huaxing",), ("pmc-warehouse",),
                                 grants=tuple(grants), overrides=overrides)
             client.app.dependency_overrides[get_current_user] = lambda: actor
-            for operation in ("delete", "bulk-delete", "delete-history", "bulk-delete-history"):
+            for operation in ("delete", "bulk-delete"):
                 bulk = operation.startswith("bulk")
                 path = f"{BASE}/orders/{operation}" if bulk else f"{BASE}/orders/{order['order_no']}/{operation}"
                 body = {"factory_id": "huaxing", "reason": "权限边界删除核对", "items": [

@@ -91,13 +91,12 @@ describe('spreadsheet merge workspace', () => {
       packagingTemplate,
       { ...packagingTemplate, id: 'carton-paper-options', label: '纸品选项模板', profile: 'generic', description: '填写纸品类型与纸质。' },
       { ...packagingTemplate, id: 'carton-locations', label: '仓位模板', profile: 'generic', description: '填写仓库与仓位范围。' },
-      { ...packagingTemplate, id: 'carton-history-orders', label: '历史订单模板', profile: 'generic', description: '填写已发生的历史订单。', header_row: 2 },
       { ...packagingTemplate, id: 'carton-opening-inventory', label: '期初库存模板', profile: 'generic', description: '填写切换期初的实物库存。', header_row: 2 },
       { ...packagingTemplate, id: 'carton-weekly-schedule', label: '周排期模板', profile: 'generic', description: '填写每周到货需求。', header_row: 3 },
     ]
     vi.mocked(spreadsheetMergeApi.templates).mockResolvedValue(catalog)
     await prepare()
-    expect(wrapper.findAll('[aria-label="选择系统模板"] option')).toHaveLength(6)
+    expect(wrapper.findAll('[aria-label="选择系统模板"] option')).toHaveLength(5)
     for (const template of catalog) {
       await wrapper.get('[aria-label="选择系统模板"]').setValue(template.id)
       expect(wrapper.text()).toContain(template.description)

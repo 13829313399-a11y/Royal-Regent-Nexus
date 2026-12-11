@@ -209,7 +209,7 @@ def test_large_schedule_manual_background_retry_and_automatic_handoff(monkeypatc
         again = upload(client, content)
         assert again.status_code == 200 and again.json()["duplicate"], again.text
         # Exercise the background-entry transport; completion uses the same persistence guard.
-        from app.api import carton_procurement as api
+        from app.api import carton_procurement_imports as api
         captured = {}
         def start(owner, factory, operation, args, metadata):
             captured.update(kind=args[0], size=len(args[2]))

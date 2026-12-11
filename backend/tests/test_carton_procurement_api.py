@@ -327,49 +327,6 @@ def _workbook_bytes(headers: list[str], rows: list[list[object]]) -> bytes:
     return output.getvalue()
 
 
-def _history_workbook_bytes(
-    rows: list[list[object]],
-    *,
-    units_per_carton_header: str = "每箱个数*",
-) -> bytes:
-    headers = [
-        "历史订单号（选填）",
-        "合同号*",
-        "客户名称*",
-        "货号*",
-        "产品名称",
-        "产品订单数量*",
-        "下单日期*",
-        "计划交期*",
-        "订单备注",
-        "纸品类型*",
-        "纸质*",
-        "规格*",
-        "规格单位",
-        units_per_carton_header,
-        "纸品单位*",
-        "单价",
-        "币种",
-        "价格来源",
-        "明细备注",
-        "纸箱数量（自动校验）",
-    ]
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "历史订单导入"
-    sheet.append(["纸箱历史订单导入模板"])
-    sheet.append(["填写说明"])
-    sheet.append(["分组规则"])
-    sheet.append([])
-    sheet.append(headers)
-    for row in rows:
-        sheet.append(row)
-    output = BytesIO()
-    workbook.save(output)
-    workbook.close()
-    return output.getvalue()
-
-
 def _history_inventory_workbook_bytes(rows: list[list[object]]) -> bytes:
     headers = [
         "历史库存行号（选填）",
@@ -2129,7 +2086,7 @@ def test_dongkang_delivery_import_redirects_to_destination_without_saving_wrong_
 
 def test_delivery_import_parser_version_reprocesses_an_older_file(monkeypatch):
     with make_client(monkeypatch) as client:
-        import app.services.carton_procurement as service
+        import app.services.carton_import_batches as batches
         import app.services.carton_procurement_imports as imports
 
         login_as(client, "warehouse_keeper")
@@ -2140,7 +2097,7 @@ def test_delivery_import_parser_version_reprocesses_an_older_file(monkeypatch):
             [["2026-08-05", "DN-PARSER-VERSION", "SC700145365", "203302044", 10, "A33+B外箱"]],
         )
 
-        monkeypatch.setattr(service, "DELIVERY_IMPORT_PARSER_VERSION", "delivery-note-v1")
+        monkeypatch.setattr(batches, "DELIVERY_IMPORT_PARSER_VERSION", "delivery-note-v1")
         monkeypatch.setattr(imports, "DELIVERY_IMPORT_PARSER_VERSION", "delivery-note-v1")
         first = client.post(
             "/api/carton-procurement/receipt-imports",
@@ -2151,7 +2108,7 @@ def test_delivery_import_parser_version_reprocesses_an_older_file(monkeypatch):
         assert first.json()["duplicate"] is False
         assert first.json()["parse_summary"]["parser_version"] == "delivery-note-v1"
 
-        monkeypatch.setattr(service, "DELIVERY_IMPORT_PARSER_VERSION", "delivery-note-v2")
+        monkeypatch.setattr(batches, "DELIVERY_IMPORT_PARSER_VERSION", "delivery-note-v2")
         monkeypatch.setattr(imports, "DELIVERY_IMPORT_PARSER_VERSION", "delivery-note-v2")
         reprocessed = client.post(
             "/api/carton-procurement/receipt-imports",
@@ -2189,9 +2146,10 @@ def test_delivery_heic_photo_uses_quality_and_specification_to_select_order_line
         assert created.status_code == 201, created.text
         order = _submit_order(client, created.json())
 
-        def delivery_ocr_result(operation, import_type, filename, content):
+        def delivery_ocr_result(operation, import_type, filename, content, factory_id):
             assert operation == "parse"
             assert (import_type, filename, content) == ("DELIVERY_NOTE", "DN26061301.heic", b"delivery-photo")
+            assert factory_id == "huaxing"
             return {
                 "rows": [
                     {
@@ -2429,166 +2387,27 @@ def test_inspection_schedule_import_calculates_delivery_reminders_without_writin
         assert changed_profile.json()["parse_summary"]["rows"][0]["reminder_status"] == "DUE_SOON"
 
 
-def test_history_order_import_groups_lines_skips_duplicates_and_validates(monkeypatch):
-    with make_client(monkeypatch) as client:
-        login_as(client, "warehouse_keeper")
-        _freeze_carton_time(monkeypatch)
-        _ensure_dickie_customer(client)
-
-        common = [
-            "HIST-2025-001",
-            "SC700145365",
-            "Dickie",
-            "203302044",
-            "产品示例",
-            3600,
-            "2025-08-05",
-            "2025-08-12",
-            "历史订单补录",
-        ]
-        content = _history_workbook_bytes(
-            [
-                [*common, "外箱", "A33+B", "31.5 × 11.125 × 11.25", "in", 120, "个", 3.46, "CNY", "历史合同", "", None],
-                [*common, "内箱", "B3B", "15.5 × 10.625 × 5.25", "in", 30, "个", 0.96, "CNY", "历史合同", "", None],
-                [*common, "滑板纸", "A9A", "30.75 × 10.5", "in", 1, "张", 0.96, "CNY", "历史合同", "", None],
-                [*common, "卡纸", "250g 灰底白", "8.5 × 5.5", "in", 1, "张", 0.45, "CNY", "历史合同", "", None],
-            ]
-        )
-        response = client.post(
-            "/api/carton-procurement/orders/history-imports",
-            params={"factory_id": "huaxing"},
-            files={
-                "file": (
-                    "纸箱历史订单导入模板.xlsx",
-                    content,
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-            },
-        )
-        assert response.status_code == 201, response.text
-        result = response.json()
-        assert result["row_count"] == 4
-        assert result["group_count"] == 1
-        assert result["imported_count"] == 1
-        assert result["imported_line_count"] == 4
-        assert result["imported_orders"] == ["HIST-2025-001"]
-
-        orders = client.get(
-            "/api/carton-procurement/orders", params={"factory_id": "huaxing"}
-        ).json()
-        assert orders["total"] == 1
-        assert len(orders["items"][0]["lines"]) == 4
-        assert Decimal(orders["items"][0]["lines"][0]["required_quantity"]) == Decimal("30.0000")
-
-        duplicate = client.post(
-            "/api/carton-procurement/orders/history-imports",
-            params={"factory_id": "huaxing"},
-            files={"file": ("纸箱历史订单导入模板.xlsx", content)},
-        )
-        assert duplicate.status_code == 201, duplicate.text
-        assert duplicate.json()["imported_count"] == 0
-        assert duplicate.json()["skipped_count"] == 1
-        assert client.get(
-            "/api/carton-procurement/orders", params={"factory_id": "huaxing"}
-        ).json()["total"] == 1
-
-        legacy_common = list(common)
-        legacy_common[0] = "HIST-2025-LEGACY"
-        legacy_common[1] = "SC700145367"
-        legacy_common[2] = "Dickie"
-        legacy_content = _history_workbook_bytes(
-            [[
-                *legacy_common,
-                "外箱",
-                "A33+B",
-                "31.5 × 11.125 × 11.25",
-                "in",
-                1 / 120,
-                "个",
-                3.46,
-                "CNY",
-                "历史合同",
-                "",
-                None,
-            ]],
-            units_per_carton_header="单件用量*",
-        )
-        legacy = client.post(
-            "/api/carton-procurement/orders/history-imports",
-            params={"factory_id": "huaxing"},
-            files={"file": ("旧版纸箱历史订单.xlsx", legacy_content)},
-        )
-        assert legacy.status_code == 201, legacy.text
-        assert any("自动换算" in warning for warning in legacy.json()["warnings"])
-        imported_orders = client.get(
-            "/api/carton-procurement/orders", params={"factory_id": "huaxing"}
-        ).json()["items"]
-        legacy_order = next(
-            order for order in imported_orders if order["order_no"] == "HIST-2025-LEGACY"
-        )
-        assert Decimal(legacy_order["lines"][0]["usage_quantity"]) == Decimal("120")
-        assert Decimal(legacy_order["lines"][0]["required_quantity"]) == Decimal("30.0000")
-
-        first_conflict = list(common)
-        second_conflict = list(common)
-        first_conflict[0] = second_conflict[0] = "HIST-2025-002"
-        first_conflict[1] = second_conflict[1] = "SC700145366"
-        first_conflict[5] = 3600
-        second_conflict[5] = 7200
-        conflicting_rows = [
-            [*first_conflict, "外箱", "A33+B", "31 × 11 × 11", "in", 1, "个", 1, "CNY", "历史合同", "", None],
-            [*second_conflict, "内箱", "B3B", "15 × 10 × 5", "in", 1, "个", 1, "CNY", "历史合同", "", None],
-        ]
-        invalid = client.post(
-            "/api/carton-procurement/orders/history-imports",
-            params={"factory_id": "huaxing"},
-            files={"file": ("纸箱历史订单导入模板.xlsx", _history_workbook_bytes(conflicting_rows))},
-        )
-        assert invalid.status_code == 422
-        assert "主信息不一致" in invalid.json()["detail"]
-
-
 def test_history_order_item_suggestions_rank_and_return_latest_reusable_snapshot(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "warehouse_keeper")
         _freeze_carton_time(monkeypatch)
         _ensure_dickie_customer(client)
 
-        content = _history_workbook_bytes(
-            [
-                [
-                    "HIST-2024-ITEM-001", "SC-HIST-OLD", "Dickie", "203302044",
-                    "旧产品名称", 1200, "2024-08-05", "2024-08-12", "旧资料",
-                    "外箱", "A33", "30 × 20 × 15", "cm", 120, "个", 2.8,
-                    "CNY", "历史合同", "旧版纸箱", None,
-                ],
-                [
-                    "HIST-2025-ITEM-001", "SC-HIST-LATEST", "Dickie", "203302044",
-                    "消防车套装", 3600, "2025-08-05", "2025-08-12", "最近资料",
-                    "外箱", "A33+B", "31.5 × 11.125 × 11.25", "in", 120, "个", 3.46,
-                    "CNY", "历史合同", "主箱", None,
-                ],
-                [
-                    "HIST-2025-ITEM-001", "SC-HIST-LATEST", "Dickie", "203302044",
-                    "消防车套装", 3600, "2025-08-05", "2025-08-12", "最近资料",
-                    "内箱", "B3B", "15.5 × 10.625 × 5.25", "in", 30, "个", 0.96,
-                    "CNY", "历史合同", "内盒", None,
-                ],
-                [
-                    "HIST-2025-ITEM-002", "SC-HIST-NEAR", "Dickie", "203302045",
-                    "近似货号产品", 2400, "2025-07-01", "2025-07-08", "近似资料",
-                    "外箱", "A9A", "29 × 19", "cm", 60, "个", 1.8,
-                    "CNY", "历史合同", "", None,
-                ],
-            ]
-        )
-        imported = client.post(
-            "/api/carton-procurement/orders/history-imports",
-            params={"factory_id": "huaxing"},
-            files={"file": ("历史订单.xlsx", content)},
-        )
-        assert imported.status_code == 201, imported.text
-        assert imported.json()["imported_count"] == 3
+        # Three ordinary orders provide two versions of the same item and a near match.
+        order_numbers = {}
+        for contract, item, name, date in [
+            ("SC-HIST-OLD", "203302044", "旧产品名称", "2024-08-05"),
+            ("SC-HIST-LATEST", "203302044", "消防车套装", "2025-08-05"),
+            ("SC-HIST-NEAR", "203302045", "近似货号产品", "2025-07-01"),
+        ]:
+            payload = _order_payload()
+            payload.update(contract_no=contract, item_no=item, product_name=name, order_date=date,
+                           due_date=date[:7] + "-12")
+            payload["lines"][1].update(packaging_type="内箱", specification="15.5 × 10.625 × 5.25",
+                                       paper_quality="B3B", unit="个", usage_quantity="30")
+            response = client.post("/api/carton-procurement/orders", json=payload)
+            assert response.status_code == 201, response.text
+            order_numbers[contract] = response.json()["order_no"]
 
         exact = client.get(
             "/api/carton-procurement/order-history/item-suggestions",
@@ -2598,7 +2417,7 @@ def test_history_order_item_suggestions_rank_and_return_latest_reusable_snapshot
         exact_result = exact.json()
         assert exact_result["query"] == "203302044"
         assert exact_result["items"][0]["match_type"] == "EXACT"
-        assert exact_result["items"][0]["latest_order_no"] == "HIST-2025-ITEM-001"
+        assert exact_result["items"][0]["latest_order_no"] == order_numbers["SC-HIST-LATEST"]
         assert exact_result["items"][0]["latest_contract_no"] == "SC-HIST-LATEST"
         assert exact_result["items"][0]["product_name"] == "消防车套装"
         assert exact_result["items"][0]["order_count"] == 2

@@ -50,43 +50,25 @@ def test_zero_price_declarations_post_once_and_keep_monthly_meaning(monkeypatch)
             'factory_id': 'huaxing', 'unit_price': '2.5', 'reason': '供应商报价核实'})
         assert legacy.status_code == 409, legacy.text
         price_url = PRICES + f"/{receipt['lines'][1]['id']}"
-        current = client.get(price_url, params={'factory_id': 'huaxing'})
-        assert current.status_code == 200, current.text
-        def propose(detail):
-            return client.post(price_url + '/actions', json=price_command(detail, 'PROPOSE',
-                proposed_unit_price='2.5', reason='核实原收料单价'))
-        assert propose(current.json()).status_code == 403
-        login_as(client, 'carton_supervisor')
-        from app.models.carton_procurement import CartonInventoryMovement
-        with SessionLocal.begin() as db:
-            db.get(CartonInventoryMovement, pending_movement['id']).document_no = 'OTHER-ORIGINAL-NOTE'
-        mismatched = client.get(price_url, params={'factory_id': 'huaxing'})
-        assert mismatched.status_code == 200, mismatched.text
-        rejected = propose(mismatched.json())
-        assert rejected.status_code == 409, rejected.text
-        with SessionLocal.begin() as db:
-            db.get(CartonInventoryMovement, pending_movement['id']).document_no = receipt['delivery_note_no']
-        current = client.get(price_url, params={'factory_id': 'huaxing'})
-        assert current.status_code == 200, current.text
-        saved = propose(current.json())
-        assert saved.status_code == 200, saved.text
-        assert saved.json()['status'] == 'APPLIED'
-        assert Decimal(saved.json()['current_cost_unit_price']) == Decimal('2.5')
-        assert Decimal(saved.json()['current_unit_price']) == Decimal('2.5')
-        detail = client.get(BASE + f"/receipts/{receipt['id']}", params={'factory_id': 'huaxing'})
-        assert detail.status_code == 200, detail.text
-        assert all(line['pending_cost_movement_id'] is None for line in detail.json()['lines'])
-        from app.services.carton_settlement_collaboration import build
+        # A warehouse receipt proves stock, but it cannot supply the original
+        # supplier delivery line required to confirm the pending price.
+        for role in ("admin", "carton_supervisor"):
+            login_as(client, role)
+            current = client.get(price_url, params={"factory_id": "huaxing"})
+            assert current.status_code == 200, current.text
+            detail = current.json()
+            assert "PROPOSE" not in detail["allowed_actions"] and not detail["versions"]
+            assert any(blocker["code"] == "INVALID_SOURCE" for blocker in detail["blockers"])
+            rejected = client.post(price_url + "/actions", json=price_command(
+                detail, "PROPOSE", proposed_unit_price="2.5", reason="核实原收料单价"
+            ))
+            assert rejected.status_code == 409 and "原送货行及供应商凭据" in rejected.text
+        assert ledger(client) == movements
         with SessionLocal() as db:
-            rows, fingerprint, *_ = sources(db, 'huaxing', row['supplier_id'], '2026-08', 'CNY')
-            assert all(item['unit_price'] is not None for item in rows)
-            settlement = build(db, 'huaxing', row['supplier_id'], '2026-08', 'CNY', rows, fingerprint)
-            pending_key = 'RECEIPT:' + receipt['lines'][1]['id']
-            supplier_line = next(item for item in settlement['lines'] if item['source_key'] == pending_key)
-            assert Decimal(supplier_line['unit_price']) == Decimal('2.5')
-            assert Decimal(supplier_line['amount']) == Decimal(supplier_line['quantity']) * Decimal('2.5')
-            original = db.get(CartonInventoryMovement, pending_movement['id'])
-            assert original.unit_price == 0 and original.document_no == receipt['delivery_note_no']
+            rows, *_ = sources(db, "huaxing", row["supplier_id"], "2026-08", "CNY")
+            by_id = {item["source_key"]: item for item in rows}
+            assert by_id[free["source_key"]] == free
+            assert by_id[pending["source_key"]] == pending
 
 
 def test_unclassified_zero_and_legacy_drafts_default_to_pending(monkeypatch):

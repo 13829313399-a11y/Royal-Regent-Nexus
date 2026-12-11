@@ -220,6 +220,8 @@ def test_all_return_entries_use_actual_month_without_backdating_stock_or_inventi
         legacy_bulk = {key: value for key, value in bulk.items() if key != 'return_date'}
         old_body = CartonInventoryBulkCreate(**legacy_bulk).model_dump(exclude={'request_id', 'return_date'})
         for item in old_body['items']:
+            item.pop('original_supplier', None)
+            item.pop('original_document_no', None)
             item['quantity'] = format(item['quantity'].quantize(Decimal('.0001')), 'f')
         old_hash = hashlib.sha256(json.dumps(['bulk', old_body], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
         with SessionLocal() as db:
@@ -269,7 +271,9 @@ def test_legacy_return_keeps_fingerprint_and_retry_until_supervisor_verifies_bot
         from app.schemas.carton_procurement import CartonInventoryMovementCreate
         from app.services.carton_return_dates import EVENT
         from app.services.carton_return_collaboration import OPEN
-        body = CartonInventoryMovementCreate(**command).model_dump(exclude={'request_id', 'return_date'})
+        body = CartonInventoryMovementCreate(**command).model_dump(
+            exclude={'request_id', 'return_date', 'original_supplier', 'original_document_no'}
+        )
         body['quantity'] = format(body['quantity'].quantize(Decimal('.0001')), 'f')
         old_fingerprint = hashlib.sha256(json.dumps(['single', body], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
         with SessionLocal() as db:

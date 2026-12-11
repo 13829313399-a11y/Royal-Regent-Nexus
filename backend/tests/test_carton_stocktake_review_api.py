@@ -49,7 +49,7 @@ def test_policy_handoff_and_fresh_exception_authorization(monkeypatch):
         from app.db import SessionLocal
         from app.models.auth import AuthUser
         from app.services.auth import build_auth_context, AuthOverrideContext
-        from app.api import carton_procurement as api
+        from app.api import carton_procurement_operations as api
         identifier = client.get('/api/auth/me').json()['id']
         with SessionLocal() as db:
             actor = build_auth_context(db, db.get(AuthUser, identifier))

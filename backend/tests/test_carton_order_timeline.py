@@ -198,17 +198,20 @@ def test_legacy_same_second_balance_order_is_not_fabricated(db):
 def test_route_requires_scoped_read_and_rejects_invalid_dates(db, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from app.api import carton_procurement as api
+    from app.api import carton_procurement_access as access
+    from app.api.carton_procurement import router
+    from app.db import get_db
+    from app.services.auth import get_current_user
 
     seed(db, movement("m", "0.125"))
-    monkeypatch.setattr(api, "has_permission_in_scope", lambda user, permission, factory, department:
+    monkeypatch.setattr(access, "has_permission_in_scope", lambda user, permission, factory, department:
                         permission == "carton_procurement:read" and factory == "huaxing")
     def deny(*args):
         raise HTTPException(403, "无此工厂权限")
-    monkeypatch.setattr(api, "ensure_permission_in_scope", deny)
+    monkeypatch.setattr(access, "ensure_permission_in_scope", deny)
     app = FastAPI()
-    app.include_router(api.router)
-    app.dependency_overrides[api.get_db] = lambda: db
+    app.include_router(router)
+    app.dependency_overrides[get_db] = lambda: db
     reader = AuthContext(id="reader", username="reader", display_name="仓库只读", roles=(), role_codes=(),
                          permissions=frozenset({"carton_procurement:read"}),
                          factory_scopes=("huaxing",), department_scopes=("carton",))
@@ -219,7 +222,7 @@ def test_route_requires_scoped_read_and_rejects_invalid_dates(db, monkeypatch):
     other.product_order_quantity = None
     other.created_by = "another-user"
     seed(db, audit("other-event", "ORDER_CREATED", other.id))
-    app.dependency_overrides[api.get_current_user] = lambda: reader
+    app.dependency_overrides[get_current_user] = lambda: reader
     with TestClient(app) as client:
         url = "/api/carton-procurement/inventory/order-timeline"
         response = client.get(url, params={"factory_id": "huaxing"})

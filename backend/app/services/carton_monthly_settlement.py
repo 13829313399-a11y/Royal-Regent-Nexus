@@ -368,7 +368,7 @@ def _build_workspace(db, factory: str, period: str, currency: str) -> dict:
 
 def require_monthly_read(db, user, factory: str) -> None:
     core.require_carton_factory(factory)
-    from app.api.carton_procurement import _ensure_permission
+    from app.api.carton_procurement_access import _ensure_permission
     from app.services.carton_special_requests import allowed
     _ensure_permission(db, user, "carton_procurement:read", factory)
     # The legacy role check can grant read despite an explicit factory IAM denial.
@@ -377,7 +377,7 @@ def require_monthly_read(db, user, factory: str) -> None:
 
 
 def _permissions(db, user, factory: str) -> None:
-    from app.api.carton_procurement import _ensure_permission
+    from app.api.carton_procurement_access import _ensure_permission
     require_monthly_read(db, user, factory)
     _ensure_permission(db, user, "carton_procurement:closing_manage", factory)
     _ensure_permission(db, user, "carton_procurement:order_adjust", factory)

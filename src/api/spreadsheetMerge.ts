@@ -14,7 +14,7 @@ export interface MergeTable {
   rows: SpreadsheetCell[][]
   header_row: number
 }
-export type MergeTemplateId = 'carton-packaging' | 'carton-paper-options' | 'carton-locations' | 'carton-history-orders' | 'carton-opening-inventory' | 'carton-weekly-schedule'
+export type MergeTemplateId = 'carton-packaging' | 'carton-paper-options' | 'carton-locations' | 'carton-opening-inventory' | 'carton-weekly-schedule'
 export interface MergeTemplate {
   id: MergeTemplateId
   label: string

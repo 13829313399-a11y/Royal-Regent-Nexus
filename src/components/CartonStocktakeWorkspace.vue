@@ -35,6 +35,7 @@ import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPrese
 const stocktakeDiffPresets = CARTON_REASON_PRESETS.stocktakeDiff
 const counts = ref<Record<string, { actual: string; reason: string }>>({})
 const reviewReason = ref(''), offset = ref(0)
+const postedConclusion = ref('')
 const cancelReason = ref('取消本次盘点')
 const serviceReady = ref(false)
 const policy = ref<StocktakePolicy | null>(null), policyAmount = ref(''), policyPercent = ref(''), policyReason = ref('')
@@ -51,8 +52,10 @@ async function savePolicy() {
 }
 let active = true
 const statusNames = { DRAFT: '待盘点', SUBMITTED: '待确认入账', POSTED: '已入账', CANCELLED: '已取消' }
-const actionNames: Record<string, string> = { STOCKTAKE_CREATED: '生成盘点单', STOCKTAKE_SAVE: '保存草稿', STOCKTAKE_CONFIRM: '确认提交并入账', STOCKTAKE_SUBMIT: '提交主管确认', STOCKTAKE_APPROVE: '复核入账', STOCKTAKE_RETURN: '退回重盘', STOCKTAKE_CANCEL: '取消盘点' }
+const actionNames: Record<string, string> = { STOCKTAKE_CREATED: '生成盘点单', STOCKTAKE_SAVE: '保存草稿', STOCKTAKE_CONFIRM: '确认提交并入账', STOCKTAKE_SUBMIT: '提交主管确认', STOCKTAKE_APPROVE: '复核入账', STOCKTAKE_RETURN: '退回重盘', STOCKTAKE_CANCEL: '取消盘点', STOCKTAKE_DIFFERENCES_REVIEWED: '保存差异复核结论' }
 const canWrite = computed(() => !props.readOnly && ['carton', 'pmc-warehouse'].some(dept => auth.can('carton_procurement:inventory_write', props.factoryId, dept)))
+const canReviewPosted = computed(() => !props.readOnly && ['order_adjust', 'exception_manage'].every(permission =>
+  ['carton', 'pmc-warehouse'].some(dept => auth.can(`carton_procurement:${permission}`, props.factoryId, dept))))
 const supervisor = computed(() => canWrite.value && ['carton', 'pmc-warehouse'].some(dept => auth.can('carton_procurement:order_adjust', props.factoryId, dept)))
 const own = computed(() => doc.value?.created_by === auth.currentUser?.id)
 const requiresSupervisor = computed(() => !!doc.value?.review_assessment?.requires_supervisor)
@@ -74,6 +77,7 @@ function accept(result: StocktakeDetail, preserve = false) {
   dirty.value = preserve
   acknowledged.value = false
   reviewReason.value = ''
+  postedConclusion.value = ''
   cancelReason.value = '取消本次盘点'
 }
 async function run(action: () => Promise<void>, writing = '') {
@@ -126,6 +130,10 @@ async function create() {
   await run(async () => accept(await cartonStocktakeApi.create(props.factoryId, chosen.value)), '正在生成盘点单')
 }
 async function initialize() {
+  if (props.initialDocumentId) {
+    await open(props.initialDocumentId)
+    return
+  }
   await load()
   if (!active) return
   if (!error.value) await run(async () => {
@@ -133,10 +141,6 @@ async function initialize() {
     if (active) acceptPolicy(result)
   })
   if (!active) return
-  if (props.initialDocumentId) {
-    await open(props.initialDocumentId)
-    return
-  }
   const initial = [...new Set(props.initialPositionKeys ?? [])]
   if (initial.length) {
     chosen.value = initial
@@ -169,6 +173,20 @@ async function act(action: StocktakeAction) {
     APPROVE: '正在复核盘点并入账', RETURN: '正在退回盘点单', CANCEL: '正在取消盘点单' } as const)[action])
 }
 async function back() { if (leave()) { doc.value = null; dirty.value = false; chosen.value = []; await load() } }
+async function reviewPosted() {
+  const current = doc.value
+  const conclusion = postedConclusion.value.trim()
+  if (!current || !current.pending_review_count || !canReviewPosted.value || !conclusion) return
+  await run(async () => {
+    const result = await cartonStocktakeApi.reviewPosted(current.id, {
+      factory_id: props.factoryId, expected_revision: current.revision, conclusion,
+    })
+    if (!active) return
+    accept(result)
+    message.value = '已保存盘点差异复核结论。'
+    emit('posted')
+  }, '正在保存盘点差异复核结论')
+}
 async function page(step: number) { offset.value = Math.max(0, offset.value + step * 100); await load() }
 function beforeUnload(event: BeforeUnloadEvent) {
   if (navigationBlocked.value) { event.preventDefault(); event.returnValue = '' }
@@ -208,14 +226,14 @@ onBeforeUnmount(() => { active = false; window.removeEventListener('beforeunload
         <template #actions>
           <button type="button" @click="customer = ''; location = ''; inventoryQuery = ''; paper = ''; unit = ''">清空筛选</button>
         </template>
-        <template #toolbar>
-          <button class="carton-button-primary" :disabled="busy || !serviceReady || !canWrite || !chosen.length || chosen.length > 500" @click="create">生成盘点单</button>
+        <template v-if="canWrite" #toolbar>
+          <button class="carton-button-primary" :disabled="busy || !serviceReady || !chosen.length || chosen.length > 500" @click="create">生成盘点单</button>
         </template>
-        <template #footer><span class="ml-auto text-xs text-slate-500">已选 {{ chosen.length }} 条 / 最多 500 条</span></template>
+        <template v-if="canWrite" #footer><span class="ml-auto text-xs text-slate-500">已选 {{ chosen.length }} 条 / 最多 500 条</span></template>
       </CartonFilterBar>
-      <CartonSelectionSummary :rows="balances.filter(row => chosen.includes(row.position_key || row.latest_movement_id)).map(row => ({ id: row.position_key || row.latest_movement_id, label: `${row.customer_name} · ${row.contract_no} · ${row.item_no} · ${row.latest_location}` }))" :visible-ids="filtered.map(row => row.position_key || row.latest_movement_id)" @clear="chosen = []" @remove="chosen = chosen.filter(id => id !== $event)" />
-      <div class="max-h-80 overflow-auto rounded-lg border border-slate-200 carton-table-wrap"><table class="min-w-[900px] carton-table-fit"><colgroup><col style="width:44px"><col style="width:8%"><col style="width:22%"><col style="width:18%"><col><col style="width:13%"><col style="width:110px"></colgroup><thead><tr><th><input type="checkbox" aria-label="全选盘点筛选结果" :checked="selectedVisible" :indeterminate="!selectedVisible && filtered.some(row => chosen.includes(row.position_key || row.latest_movement_id))" @change="selectVisible(($event.target as HTMLInputElement).checked)"></th><th>客户</th><th>合同号</th><th>货号</th><th>纸品 / 纸质 / 规格</th><th>仓位</th><th class="text-right">账面数量</th></tr></thead><tbody>
-        <tr v-for="row in filtered" :key="(row.position_key || row.latest_movement_id)"><td data-label="选择"><input v-model="chosen" type="checkbox" :value="(row.position_key || row.latest_movement_id)" :aria-label="`盘点 ${row.contract_no} ${row.item_no} ${row.packaging_type}`"></td><td data-label="客户">{{ row.customer_name }}</td><td data-label="合同号">{{ row.contract_no }}</td><td data-label="货号">{{ row.item_no }}</td><td data-label="纸品 / 纸质 / 规格">{{ row.packaging_type }} · {{ row.paper_quality }} · {{ row.specification }}</td><td data-label="仓位">{{ row.latest_location || '未设置' }}</td><td data-label="账面数量" class="text-right font-semibold">{{ Number(row.balance).toLocaleString() }} {{ row.unit }}</td></tr>
+      <CartonSelectionSummary v-if="canWrite" :rows="balances.filter(row => chosen.includes(row.position_key || row.latest_movement_id)).map(row => ({ id: row.position_key || row.latest_movement_id, label: `${row.customer_name} · ${row.contract_no} · ${row.item_no} · ${row.latest_location}` }))" :visible-ids="filtered.map(row => row.position_key || row.latest_movement_id)" @clear="chosen = []" @remove="chosen = chosen.filter(id => id !== $event)" />
+      <div class="rounded-lg border border-slate-200 carton-table-wrap"><table class="min-w-[900px] carton-table-fit"><colgroup><col style="width:44px"><col style="width:8%"><col style="width:22%"><col style="width:18%"><col><col style="width:13%"><col style="width:110px"></colgroup><thead><tr><th><input v-if="canWrite" type="checkbox" aria-label="全选盘点筛选结果" :checked="selectedVisible" :indeterminate="!selectedVisible && filtered.some(row => chosen.includes(row.position_key || row.latest_movement_id))" @change="selectVisible(($event.target as HTMLInputElement).checked)"></th><th>客户</th><th>合同号</th><th>货号</th><th>纸品 / 纸质 / 规格</th><th>仓位</th><th class="text-right">账面数量</th></tr></thead><tbody>
+        <tr v-for="row in filtered" :key="(row.position_key || row.latest_movement_id)"><td data-label="选择"><input v-if="canWrite" v-model="chosen" type="checkbox" :value="(row.position_key || row.latest_movement_id)" :aria-label="`盘点 ${row.contract_no} ${row.item_no} ${row.packaging_type}`"></td><td data-label="客户">{{ row.customer_name }}</td><td data-label="合同号">{{ row.contract_no }}</td><td data-label="货号">{{ row.item_no }}</td><td data-label="纸品 / 纸质 / 规格">{{ row.packaging_type }} · {{ row.paper_quality }} · {{ row.specification }}</td><td data-label="仓位">{{ row.latest_location || '未设置' }}</td><td data-label="账面数量" class="text-right font-semibold">{{ Number(row.balance).toLocaleString() }} {{ row.unit }}</td></tr>
         <tr v-if="!filtered.length"><td colspan="7" class="text-center text-slate-400">没有符合条件的库存</td></tr>
       </tbody></table></div>
       <div class="border-t pt-4"><div class="mb-2 flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-3"><h3 class="font-bold">盘点记录</h3><button type="button" class="secondary" :disabled="busy" @click="documentStatus = 'SUBMITTED'; offset = 0; load()">待确认入账</button></div></div><CartonFilterBar label="盘点记录筛选" :active-more="[documentSort !== 'DESC']">
@@ -237,7 +255,15 @@ onBeforeUnmount(() => { active = false; window.removeEventListener('beforeunload
       <div class="rounded-lg bg-slate-50 p-3 text-xs leading-6 text-slate-600"><div class="font-mono">{{ doc.id }}</div><div>创建人 {{ doc.created_by_name }} · {{ doc.created_at.replace('T', ' ').slice(0, 19) }}</div><div v-if="doc.submitted_at">提交人 {{ doc.submitted_by_name }} · 盘点截止 {{ doc.submitted_at.replace('T', ' ').slice(0, 19) }}</div><div v-if="doc.reviewed_at">确认人 {{ doc.reviewed_by_name }} · {{ doc.reviewed_at.replace('T', ' ').slice(0, 19) }}</div><div v-if="doc.note" class="text-amber-700">退回 / 取消说明：{{ doc.note }}</div></div>
       <div v-if="doc.status === 'DRAFT'" class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm leading-6 text-amber-900">账面截止：{{ doc.cutoff_at.replace('T', ' ').slice(0, 19) }}。请以此时点核对实物；期间有收发货或调仓，先刷新并重新核对。空白表示未盘，实际没有库存请填 0。<button class="ml-2 underline" :disabled="busy" @click="refresh">刷新账面</button></div>
       <p v-if="doc.reconciliation_error" role="alert" class="rounded-lg bg-red-50 p-3 text-sm text-red-700">{{ doc.reconciliation_error }}</p>
-      <p v-if="doc.pending_review_count" role="status" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">本单有 {{ doc.pending_review_count }} 条差异待抽查 / 复核，请到“异常处理”填写主管处理结论。</p>
+      <section v-if="doc.pending_review_count" class="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950" aria-label="盘点差异复核">
+        <p role="status">本单已入账，还有 {{ doc.pending_review_count }} 条差异待抽查。</p>
+        <form v-if="canReviewPosted" class="flex flex-wrap items-end gap-2" @submit.prevent="reviewPosted">
+          <label class="min-w-0 flex-1 basis-64">主管复核结论
+            <textarea v-model="postedConclusion" class="mt-1 block min-h-16 w-full rounded-lg border border-amber-200 bg-white px-3 py-2" maxlength="4000" required :disabled="busy"></textarea>
+          </label>
+          <button type="submit" class="primary" :disabled="busy || !postedConclusion.trim()">保存复核结论</button>
+        </form>
+      </section>
       <p v-if="doc.review_assessment?.requires_supervisor && ['DRAFT', 'SUBMITTED'].includes(doc.status)" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">已保存结果需要主管确认：{{ doc.review_assessment.triggers.join('；') }}。{{ dirty ? '当前有未保存填写，最终以入账时校验为准。' : '具备本厂主管调整权限的人员可确认入账，包括本单创建人或提交人。' }}</p>
       <p v-if="doc.status === 'DRAFT' && doc.basis_changed" role="alert" class="rounded-lg bg-amber-50 p-3 text-sm font-semibold text-amber-800">上次填写后有收发货或仓位变化，原实盘数字仅供参考。请对照上次账面重新核对，不能直接沿用旧数字提交。</p>
       <p v-if="doc.status !== 'DRAFT'" class="text-sm text-slate-600">按已确认的盘点差额入账；旧待确认单保留提交后的正常收发货。盘盈按当前平均库存成本计价；无可用成本时标记缺价，核价后才能关账。</p>
@@ -258,6 +284,10 @@ onBeforeUnmount(() => { active = false; window.removeEventListener('beforeunload
           </template>
         </div>
       </footer>
+      <details v-if="doc.review_conclusions?.length" class="text-xs text-slate-600">
+        <summary class="cursor-pointer font-semibold">盘点差异复核记录（{{ doc.review_conclusions.length }}）</summary>
+        <p v-for="entry in doc.review_conclusions" :key="entry.id" class="mt-2">{{ entry.at.replace('T', ' ').slice(0, 19) }} · {{ entry.actor }} · {{ entry.conclusion }}</p>
+      </details>
       <details class="text-xs text-slate-500"><summary class="cursor-pointer">操作记录（{{ doc.events.length }}）</summary><p v-for="(event, index) in doc.events" :key="index" class="mt-2">{{ event.at.replace('T', ' ').slice(0, 19) }} · {{ event.actor }} · {{ actionNames[event.action] || event.action }}<span v-if="event.detail.review_assessment?.requires_supervisor && event.detail.review_assessment.same_actor_confirmation && event.detail.review_assessment.supervisor_authorized"> · 主管本人复核</span> {{ event.detail.reason }}</p></details>
     </template>
   </section>

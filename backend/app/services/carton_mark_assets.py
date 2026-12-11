@@ -140,12 +140,12 @@ def recognize_asset(file_name, content, known_contracts):
                 recognition_source=source, candidates=[v[0] for v in values], warning=warning)
 
 
-def matching_asset_orders(asset, orders):
+def _matching_asset_orders(asset, orders, *, include_opening):
     if getattr(asset,'owner_department',None):
         session=object_session(asset)
         if session:
             from app.services.carton_asset_targets import purchase_order_ids
-            identifiers=purchase_order_ids(session,asset)
+            identifiers=purchase_order_ids(session,asset,include_opening=include_opening)
             return [order for order in orders if order.id in identifiers]
         identifiers={link.order_id for link in asset.order_bindings}
         if asset.bound_order_id:identifiers.add(asset.bound_order_id)
@@ -160,6 +160,17 @@ def matching_asset_orders(asset, orders):
     if asset.recognition_source == "manual_order" or asset.bound_order_id:
         matches = [o for o in matches if o.id == asset.bound_order_id]
     return matches
+
+
+def matching_asset_orders(asset, orders, *, include_opening=True):
+    matched = _matching_asset_orders(asset, orders, include_opening=include_opening)
+    if include_opening and not getattr(asset, 'owner_department', None):
+        session = object_session(asset)
+        if session:
+            from app.services.carton_asset_targets import opening_purchase_order_ids
+            additions = opening_purchase_order_ids(session, asset) - {order.id for order in matched}
+            return [*matched, *(order for order in orders if order.id in additions)]
+    return matched
 
 
 def asset_out(asset, orders, workflow=None, sharing=None):
@@ -280,10 +291,13 @@ def save_asset(db, user, factory, content, recognition, options=None):
     elif ownership.enabled() and asset.owner_department:
         from app.services import carton_asset_targets as quick_targets
         if options.previous_asset_id:
-            quick_targets.record(db,user,asset,quick_targets.valid(db,parent))
+            quick_targets.record(db,user,asset,quick_targets.valid(db,parent,include_opening=False))
         else:
             rows=quick_targets.candidates(db,user,factory,recognition['contract_number']) if recognition['contract_number'] else []
             quick_targets.record(db,user,asset,rows if len(rows)==1 else [])
+    if parent and options.targets is None:
+        from app.services.carton_asset_context import record_revision_originals
+        record_revision_originals(db, user, asset, parent)
     audit(db, user, asset, "CARTON_MARK_ASSET_CREATED", {"sha256": sha, "contract_number": asset.contract_number})
     associations.record_request(db, user, asset, request_id, saved, {'asset_id': asset.id})
     db.commit()

@@ -33,11 +33,6 @@ _CATALOG = {
         'sheet_name': '导入数据', 'header_row': 1, 'audit_sheet': '说明与示例', 'max_data_rows': 1000,
         'description': '维护仓库及仓位或范围，保留文本前导零；范围展开、重复项和已有仓位由原业务导入预览校验。',
     },
-    'carton-history-orders': {
-        'label': '历史订单导入模板', 'profile': 'generic', 'file': 'carton-history-order-import-template.xlsx',
-        'sheet_name': '历史订单导入', 'header_row': 2, 'audit_sheet': '字段说明', 'max_data_rows': 4999,
-        'description': '使用客户、合同、货号及各纸品需求数量的历史宽表；保留标题行及空白附加纸品明细。附加纸品须另行核对填写，示例不导入；订单分组与资料匹配须经历史订单导入预览。',
-    },
     'carton-opening-inventory': {
         'label': '期初库存导入模板', 'profile': 'generic', 'file': 'carton-history-inventory-import-template.xlsx',
         'sheet_name': '期初库存导入', 'header_row': 2, 'audit_sheet': '字段说明', 'max_data_rows': 4999,

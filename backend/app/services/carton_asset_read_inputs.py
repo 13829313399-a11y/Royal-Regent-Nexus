@@ -29,7 +29,7 @@ def listing_inputs(db, assets, view_factory):
             saved = targets.states(db, factory, ids)
             by_asset = defaultdict(lambda: defaultdict(list))
             kinds = [collaboration.TARGETS, collaboration.FACTORIES, visibility.EVENT,
-                     'CARTON_MARK_ASSET_CREATED', targets.EVENT, sharing.SHARED, sharing.ASSOCIATED, sharing.SPECIAL]
+                     'CARTON_MARK_ASSET_CREATED', targets.EVENT, targets.EXTEND_EVENT, targets.OPENING_EVENT, targets.LEGACY_BIND_EVENT, sharing.SHARED, sharing.ASSOCIATED, sharing.SPECIAL]
             for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
                     CartonAuditEvent.entity_type == 'carton_mark_asset', CartonAuditEvent.entity_id.in_(ids),
                     CartonAuditEvent.event_type.in_(kinds)).order_by(CartonAuditEvent.sequence)):
@@ -83,6 +83,7 @@ def _target_rows(db, factory, identifiers, originals, context):
     from app.models.carton_procurement import CartonImportBatch, CartonOrder, CartonPurchaseOrderIssue
     from app.models.carton_special_requests import SpecialRequest, SpecialLine, SpecialVersion
     from app.services.carton_mark_assets import purchase_target
+    from app.services.carton_asset_targets import OPENING_EVENT
     regular, special, line_ids, schedules, issues = set(), set(), set(), set(), set()
     for identifier in identifiers:
         asset = originals[identifier]
@@ -97,6 +98,11 @@ def _target_rows(db, factory, identifiers, originals, context):
                         issue = json.loads(event.detail_json).get("supplier_context", {}).get("issue_id")
                         if issue:
                             issues.add(issue)
+        appended_orders = {
+            row["id"] for event in data["events"][OPENING_EVENT]
+            for row in json.loads(event.detail_json)["targets"]
+        }
+        regular.update(appended_orders)
         for target in data["saved_targets"] or []:
             if target["kind"] == "SCHEDULE":
                 schedules.add(target["id"])

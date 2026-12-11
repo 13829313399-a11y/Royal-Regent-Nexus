@@ -10,6 +10,9 @@ from app.services import carton_mark_assets as assets
 from app.services.carton_schedule_tracking import effective_po, identity as schedule_identity, material_identity, normalized, tracked
 
 EVENT='CARTON_ASSET_TARGETS_V1'
+EXTEND_EVENT = 'CARTON_ASSET_TARGETS_V1_EXTENDED'
+OPENING_EVENT = 'CARTON_MARK_OPENING_PURCHASE_LINKED'
+LEGACY_BIND_EVENT = 'CARTON_MARK_ASSET_BOUND'
 
 
 def digest(value):
@@ -189,7 +192,7 @@ def resolve_selected(choices, selected):
 
 def states(db,factory,ids=None):
     query=select(CartonAuditEvent).where(CartonAuditEvent.factory_id==factory,
-        CartonAuditEvent.entity_type=='carton_mark_asset',CartonAuditEvent.event_type==EVENT)
+        CartonAuditEvent.entity_type=='carton_mark_asset',CartonAuditEvent.event_type.in_((EVENT, EXTEND_EVENT)))
     if ids is not None:
         if not ids:return {}
         query=query.where(CartonAuditEvent.entity_id.in_(ids))
@@ -199,7 +202,7 @@ def states(db,factory,ids=None):
     return result
 
 
-def current(db,asset,factory=None):
+def _base_targets(db, asset, factory=None):
     factory=factory or asset.factory_id
     projected = asset_inputs(db, asset, factory)
     if projected is not None:
@@ -212,11 +215,72 @@ def current(db,asset,factory=None):
     return saved[asset.id] if asset.id in saved else legacy_targets(db,asset) if factory==asset.factory_id else []
 
 
+def opening_targets(db, asset):
+    from app.services.carton_mark_sharing import ASSOCIATED
+
+    replacing_events = (EVENT,) if asset.owner_department else (EVENT, ASSOCIATED, LEGACY_BIND_EVENT)
+    projected = asset_inputs(db, asset)
+    if projected is not None:
+        events = projected["events"][OPENING_EVENT]
+        cutoff = max((event.sequence for kind in replacing_events for event in projected["events"][kind]), default=0)
+    else:
+        base = select(CartonAuditEvent.sequence).where(
+            CartonAuditEvent.factory_id == asset.factory_id,
+            CartonAuditEvent.entity_type == 'carton_mark_asset',
+            CartonAuditEvent.entity_id == asset.id, CartonAuditEvent.event_type.in_(replacing_events),
+        ).order_by(CartonAuditEvent.sequence.desc()).limit(1).scalar_subquery()
+        from sqlalchemy import func
+        cutoff = 0
+        events = db.scalars(select(CartonAuditEvent).where(
+            CartonAuditEvent.factory_id == asset.factory_id,
+            CartonAuditEvent.entity_type == 'carton_mark_asset',
+            CartonAuditEvent.entity_id == asset.id, CartonAuditEvent.event_type == OPENING_EVENT,
+            CartonAuditEvent.sequence > func.coalesce(base, 0),
+        ).order_by(CartonAuditEvent.sequence))
+    rows = {}
+    for event in events:
+        if event.sequence <= cutoff:
+            continue
+        detail = json.loads(event.detail_json)
+        if detail["sha256"] == asset.sha256:
+            rows.update((target_key(row), row) for row in detail["targets"])
+    return list(rows.values())
+
+
+def current(db, asset, factory=None, *, include_opening=True):
+    base = _base_targets(db, asset, factory)
+    if not include_opening or factory not in (None, asset.factory_id):
+        return base
+    appended = [row for row in opening_targets(db, asset) if _matches_purchase_order(db, asset, row, freeze_identity=True)]
+    if not appended:
+        return base
+    rows = {target_key(row): row for row in base}
+    rows.update((target_key(row), row) for row in appended)
+    return list(rows.values())
+
+
+def _matches_purchase_order(db, asset, target, *, freeze_identity=False):
+    from app.models.carton_procurement import CartonOrder
+
+    order = target_row(db, CartonOrder, asset.factory_id, target['id'])
+    if (order is None or assets.target_kind(order) != target['kind'] or order.factory_id != asset.factory_id
+            or order.deleted_at or order.status == 'CANCELLED' or order.supplier_id != target.get('supplier_id')):
+        return False
+    if freeze_identity:
+        live = {key: getattr(order, key) for key in ('customer_code', 'contract_no', 'item_no', 'customer_po')}
+        return identity(live) == target['identity']
+    return order_identity_matches(order, target)
+
+
+def opening_purchase_order_ids(db, asset):
+    return {row['id'] for row in opening_targets(db, asset) if _matches_purchase_order(db, asset, row, freeze_identity=True)}
+
+
 def legacy_targets(db,asset,*,current_authorized=False):
     if not asset.owner_department:
         # Read the original matcher without changing its mode, IDs or bindings.
         # In particular, manual_orders + [] is an intentional empty selection.
-        orders=assets.matching_asset_orders(asset,assets.available_orders(db,asset.factory_id))
+        orders=assets.matching_asset_orders(asset,assets.available_orders(db,asset.factory_id),include_opening=False)
         if asset.recognition_source not in {'manual_orders','manual_order'} and not asset.bound_order_id:
             if len({assets.identity(o.customer_code) for o in orders})>1:orders=[]
         result=[]
@@ -463,7 +527,7 @@ def special_target_exists(db, asset, factory, request_id, line_id):
     return not db.scalar(select(SpecialVersion.id).where(SpecialVersion.request_id == request_id, SpecialVersion.action == 'DELETED').limit(1))
 
 
-def valid(db,asset,factory=None,*,schedule_rows_by_factory=None):
+def valid(db,asset,factory=None,*,schedule_rows_by_factory=None,include_opening=True):
     factory=factory or asset.factory_id
     from app.models.carton_procurement import CartonOrder
     latest=None;result=[]
@@ -472,7 +536,7 @@ def valid(db,asset,factory=None,*,schedule_rows_by_factory=None):
         schedule_rows_by_factory = scope["schedule_rows"]
     source_cache = scope["source_indexes"].setdefault(factory, {}) if scope is not None else {}
     links = None
-    for target in current(db,asset,factory):
+    for target in current(db,asset,factory,include_opening=include_opening):
         if target['kind']=='SCHEDULE':
             # Unassociated/ordinary-order sources do not need a factory schedule
             # scan. A library read may reuse rows within this one response only.
@@ -529,21 +593,20 @@ def record(db,user,asset,rows,factory=None):
     db.flush()
 
 
-def source_purchase_order_ids(db,asset,*,schedule_target=None):
+def source_purchase_order_ids(db,asset,*,schedule_target=None,include_opening=True):
     """Follow explicit schedule creation evidence, never a contract-wide guess.
 
     Read the saved source batch so later schedule removal cannot erase a purchase
     link. Current order identity and factory still have to match that source.
     """
-    from app.models.carton_procurement import CartonOrder
     result=set()
     scope = db.info.get("carton_asset_listing")
     source_cache = scope["source_indexes"].setdefault(asset.factory_id, {}) if scope is not None else {}
     links = None
-    for target in [schedule_target] if schedule_target else current(db,asset):
+    for target in [schedule_target] if schedule_target else current(db,asset,include_opening=include_opening):
         if assets.purchase_target(target):
-            order=target_row(db,CartonOrder,asset.factory_id,target['id'])
-            if order and assets.target_kind(order)==target['kind'] and order.factory_id==asset.factory_id and not order.deleted_at and order.status!='CANCELLED' and order.supplier_id==target.get('supplier_id') and order_identity_matches(order, target):result.add(order.id)
+            if _matches_purchase_order(db, asset, target):
+                result.add(target['id'])
             continue
         if target['kind']!='SCHEDULE':continue
         source, key, unique = _saved_schedule_source(db, asset.factory_id, target, source_cache)
@@ -555,10 +618,10 @@ def source_purchase_order_ids(db,asset,*,schedule_target=None):
     return result
 
 
-def purchase_order_ids(db,asset,*,schedule_target=None):
+def purchase_order_ids(db,asset,*,schedule_target=None,include_opening=True):
     from app.services.carton_asset_supplier_collaboration import purchase_ids
-    source_ids=source_purchase_order_ids(db,asset,schedule_target=schedule_target)
-    return source_ids if schedule_target is not None else purchase_ids(db,asset,source_ids)
+    source_ids=source_purchase_order_ids(db,asset,schedule_target=schedule_target,include_opening=include_opening)
+    return source_ids if schedule_target is not None else purchase_ids(db,asset,source_ids,include_opening=include_opening)
 
 
 def shared_with_internal(db,user,asset):
@@ -601,12 +664,13 @@ def shared_with_supplier(db,asset,supplier):
     return False
 
 
-def sync_legacy(db,user,asset):
+def sync_legacy(db,user,asset,*,preserve_opening=False):
     """Refresh legacy order choices while retaining warehouse schedule provenance."""
     if not asset.owner_department:return
     rows=legacy_targets(db,asset,current_authorized=True)
     rows.extend(row for row in current(db,asset)
                 if row['kind']=='SCHEDULE' and row.get('warehouse_association'))
     # Never rebuild an implicit contract-wide match for an owned source.
-    assets.audit(db,user,asset,EVENT,dict(revision=asset.revision,targets=rows,sha256=asset.sha256))
+    event = EXTEND_EVENT if preserve_opening and opening_targets(db, asset) else EVENT
+    assets.audit(db,user,asset,event,dict(revision=asset.revision,targets=rows,sha256=asset.sha256))
     db.flush()

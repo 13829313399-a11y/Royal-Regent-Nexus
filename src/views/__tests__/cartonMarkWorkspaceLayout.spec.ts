@@ -8,6 +8,10 @@ const templateViewSource = readFileSync(join(process.cwd(), 'src/views/CartonMar
 const verificationViewSource = readFileSync(join(process.cwd(), 'src/views/CartonMarkVerificationView.vue'), 'utf8')
 const qcVerificationViewSource = readFileSync(join(process.cwd(), 'src/views/CartonMarkQcVerificationView.vue'), 'utf8')
 const cartonPanelSource = readFileSync(join(process.cwd(), 'src/components/modules/qa/CartonMarkCheckPanel.vue'), 'utf8')
+const documentComparisonSource = readFileSync(join(process.cwd(), 'src/components/modules/qa/CartonMarkDocumentComparison.vue'), 'utf8')
+const photoComparisonSource = readFileSync(join(process.cwd(), 'src/components/modules/qa/CartonMarkPhotoComparison.vue'), 'utf8')
+const releaseDialogSource = readFileSync(join(process.cwd(), 'src/components/modules/qa/CartonMarkReleaseDialog.vue'), 'utf8')
+const photoEditingSource = readFileSync(join(process.cwd(), 'src/components/modules/qa/useCartonMarkPhotoEditing.ts'), 'utf8')
 const moduleDetailSource = readFileSync(join(process.cwd(), 'src/views/ModuleDetailView.vue'), 'utf8')
 
 describe('carton mark standalone workspaces', () => {
@@ -89,7 +93,7 @@ describe('carton mark standalone workspaces', () => {
       'handleBatchPhotoFileChange',
       'handleBatchPhotoDrop',
       'rotateActiveBatchPhoto',
-      'rotateImageBlob',
+
       '当前正唛向左旋转 90 度',
       '当前侧唛向右旋转 90 度',
       'submitBatchPhoto',
@@ -98,14 +102,15 @@ describe('carton mark standalone workspaces', () => {
       expect(cartonPanelSource).toContain(requiredCopy)
     }
 
+    expect(photoEditingSource).toContain('rotateImageBlob')
     expect(cartonPanelSource).toContain('multiple')
     expect(cartonPanelSource).toContain(':disabled="!canSubmitBatchPhoto || isSavingBatchPhoto"')
     expect(cartonPanelSource).toContain('batchPhotoCount.value === 1')
     expect(cartonPanelSource).toContain('当前照片可框选箱唛区域')
-    expect(cartonPanelSource).toContain('files[getActiveBatchPhotoIndex(side)] = croppedFile')
+    expect(photoEditingSource).toContain('files[getActiveBatchPhotoIndex(side)] = croppedFile')
     expect(cartonPanelSource).toContain("@drop.prevent=\"handleBatchPhotoDrop($event, 'front')\"")
     expect(cartonPanelSource).toContain("@drop.prevent=\"handleBatchPhotoDrop($event, 'side')\"")
-    expect(cartonPanelSource).toContain('files[requestedIndex] = rotatedFile')
+    expect(photoEditingSource).toContain('files[requestedIndex] = rotatedFile')
     expect(cartonPanelSource).not.toContain('selectedFrontBatchFiles.value = [croppedFile]')
     expect(cartonPanelSource).not.toContain('selectedSideBatchFiles.value = [croppedFile]')
     expect(cartonPanelSource).not.toContain('批量核验同一箱唛')
@@ -180,9 +185,6 @@ describe('carton mark standalone workspaces', () => {
       'factoryId: requestedFactoryId',
       'excelContract: currentExcelFile',
       'printPdf: currentFile',
-      'documentCheckResult.summary.changed_count',
-      'documentCheckResult.summary.missing_count',
-      'documentCheckResult.summary.unexpected_count',
       'record.qcReady',
     ]) {
       expect(cartonPanelSource).toContain(requiredContract)
@@ -194,7 +196,11 @@ describe('carton mark standalone workspaces', () => {
     expect(cartonPanelSource).toContain('自动核对通过，或经纸箱部主管以上填写理由人工放行后')
     expect(cartonPanelSource).toContain('图形内文字不参与比较')
     expect(cartonPanelSource).toContain('排版与图形内文字不报差异')
-    expect(cartonPanelSource).toContain("recheckingDocumentId === documentComparisonRecord.id ? '核对中' : '重新核对'")
+    expect(cartonPanelSource).toContain('<CartonMarkDocumentComparison')
+    for (const count of ['changed_count', 'missing_count', 'unexpected_count']) {
+      expect(documentComparisonSource).toContain(`documentCheckResult.summary.${count}`)
+    }
+    expect(documentComparisonSource).toContain("recheckingDocumentId === documentComparisonRecord.id ? '核对中' : '重新核对'")
     expect(cartonPanelSource).toContain('documentCheckedAt: record.updated_at')
     expect(cartonPanelSource).toContain('templateRequestController?.abort()')
     expect(cartonPanelSource).toContain('if (!isCurrentFactoryTask(factoryId, generation) || !isPanelMounted) return')
@@ -234,46 +240,49 @@ describe('carton mark standalone workspaces', () => {
       '放行理由',
       'manualReleaseSourceStatus',
       'manualReleasedByName',
-      '重新自动核对后，本次放行将自动撤销',
       'reason.length < 5',
     ]) {
       expect(cartonPanelSource).toContain(requiredContract)
     }
+    expect(cartonPanelSource).toContain('<CartonMarkReleaseDialog')
+    expect(releaseDialogSource).toContain('重新自动核对后，本次放行将自动撤销')
     expect(cartonPanelSource).toContain('canReleaseTemplate && !record.qcReady')
     expect(cartonPanelSource).toContain('record.manualReleased')
     expect(cartonPanelSource).toContain('photoForm.templateId = releasedRecord.id')
   })
 
   it('separates successful page-match extraction information from warnings', () => {
-    expect(cartonPanelSource).toContain('documentCheckExtractionInfoMessages')
-    expect(cartonPanelSource).toContain('documentCheckExtractionWarningMessages')
-    expect(cartonPanelSource).toContain('/需复核|无法|失败|未识别/')
-    expect(cartonPanelSource).toMatch(/<div\b[^>]*v-if="documentCheckExtractionInfoMessages\.length"[^>]*>\s*<p\b[^>]*>文件识别信息<\/p>/)
-    expect(cartonPanelSource).toMatch(/<div\b[^>]*v-if="documentCheckExtractionWarningMessages\.length"[^>]*>\s*<p\b[^>]*>文件识别警告<\/p>/)
-    expect(cartonPanelSource).toContain('v-for="(status, index) in documentCheckExtractionInfoMessages"')
-    expect(cartonPanelSource).toContain('v-for="(status, index) in documentCheckExtractionWarningMessages"')
-    expect(cartonPanelSource).toContain(':key="`document-info-${status.source}-${status.engine}-${index}`"')
-    expect(cartonPanelSource).toContain(':key="`document-warning-${status.source}-${status.engine}-${index}`"')
+    expect(documentComparisonSource).toContain('documentCheckExtractionInfoMessages')
+    expect(documentComparisonSource).toContain('documentCheckExtractionWarningMessages')
+    expect(documentComparisonSource).toContain('/需复核|无法|失败|未识别/')
+    expect(documentComparisonSource).toMatch(/<div\b[^>]*v-if="documentCheckExtractionInfoMessages\.length"[^>]*>\s*<p\b[^>]*>文件识别信息<\/p>/)
+    expect(documentComparisonSource).toMatch(/<div\b[^>]*v-if="documentCheckExtractionWarningMessages\.length"[^>]*>\s*<p\b[^>]*>文件识别警告<\/p>/)
+    expect(documentComparisonSource).toContain('v-for="(status, index) in documentCheckExtractionInfoMessages"')
+    expect(documentComparisonSource).toContain('v-for="(status, index) in documentCheckExtractionWarningMessages"')
+    expect(documentComparisonSource).toContain(':key="`document-info-${status.source}-${status.engine}-${index}`"')
+    expect(documentComparisonSource).toContain(':key="`document-warning-${status.source}-${status.engine}-${index}`"')
   })
 
   it('opens the exact PDF page selected from the现场照片 anchors', () => {
     expect(cartonPanelSource).toContain('const autoCheckMatchedPage = computed')
     expect(cartonPanelSource).toContain("find((status) => status.matched_page)?.matched_page ?? null")
     expect(cartonPanelSource).toContain('`${url}#page=${pdfPage}`')
-    expect(cartonPanelSource).toContain("openTemplateDocument(comparisonTemplate, 'print_pdf', autoCheckMatchedPage)")
-    expect(cartonPanelSource).toContain('`打开 PDF 第 ${autoCheckMatchedPage} 页`')
-    expect(cartonPanelSource).toContain('autoCheckExtractionInfoMessages')
-    expect(cartonPanelSource).toContain('autoCheckExtractionWarningMessages')
-    expect(cartonPanelSource).toContain('status.requires_review')
-    expect(cartonPanelSource).toContain('页面匹配信息')
+    expect(cartonPanelSource).toContain('<CartonMarkPhotoComparison')
+    expect(cartonPanelSource).toContain('@open="openTemplateDocument" @open-original=')
+    expect(photoComparisonSource).toContain("emit('open', comparisonTemplate, 'print_pdf', autoCheckMatchedPage)")
+    expect(photoComparisonSource).toContain('`打开 PDF 第 ${autoCheckMatchedPage} 页`')
+    expect(photoComparisonSource).toContain('autoCheckExtractionInfoMessages')
+    expect(photoComparisonSource).toContain('autoCheckExtractionWarningMessages')
+    expect(photoComparisonSource).toContain('status.requires_review')
+    expect(photoComparisonSource).toContain('页面匹配信息')
   })
 
   it('keeps QC verification bound to the approved PDF and现场照片 rather than the source Excel', () => {
     expect(cartonPanelSource).toContain('v-if="!isWarehouseWorkspace"')
     expect(cartonPanelSource).toContain('上传实际收到箱唛图片')
     expect(cartonPanelSource).toContain('选择箱唛模板')
-    expect(cartonPanelSource).toContain('打印 PDF 长框 vs QC 现场正唛')
-    expect(cartonPanelSource).toContain('打印 PDF 短框 vs QC 现场侧唛')
+    expect(photoComparisonSource).toContain('打印 PDF 长框 vs QC 现场正唛')
+    expect(photoComparisonSource).toContain('打印 PDF 短框 vs QC 现场侧唛')
     expect(cartonPanelSource).toContain('cartonMarkApi.createQcRecords(submission)')
     expect(cartonPanelSource).toContain('templateId: template.id')
     expect(cartonPanelSource).toContain("frontPhotos, sidePhotos, mode: 'batch'")

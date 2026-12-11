@@ -16,7 +16,7 @@ from PIL import Image
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
-from app.services.carton_mark_ai_pilot import Evidence
+from app.services.carton_mark_model import Evidence
 
 
 def images(filename,content,worksheets=None):

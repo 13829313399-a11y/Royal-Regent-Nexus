@@ -31,13 +31,13 @@ def delivery_children(db, group, extensions=None):
     return children
 
 
-def ensure_native_shipment_writable(db, shipment, *, delivery_group_id=None):
+def ensure_native_shipment_writable(db, shipment):
     group = db.scalar(select(UnifiedDelivery).where(
         UnifiedDelivery.factory_id == shipment.factory_id,
         UnifiedDelivery.supplier_id == shipment.supplier_id,
         UnifiedDelivery.delivery_note_no == shipment.delivery_note_no))
-    if group and delivery_children(db, group).get('formal_id') == shipment.id and group.id != delivery_group_id:
-        raise HTTPException(409, "此收料属于原混装送货单，请从原单办理")
+    if group and delivery_children(db, group).get('formal_id') == shipment.id:
+        raise HTTPException(409, "此收料属于历史混装送货单，只供原单查证")
 
 
 def delivery_ids(db, factory):

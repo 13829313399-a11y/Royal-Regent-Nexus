@@ -213,7 +213,7 @@ def initialize(db, user, asset, options):
         if previous['special_orders'] and options.targets is None:
             from app.services.carton_mark_associations import projection, target_rows
             from app.schemas.carton_mark import CartonMarkAssociationTarget
-            inherited = projection(db, parent, assets.matching_asset_orders(parent, assets.available_orders(db, asset.factory_id)), previous)
+            inherited = projection(db, parent, assets.matching_asset_orders(parent, assets.available_orders(db, asset.factory_id), include_opening=False), previous)
             special_targets = [CartonMarkAssociationTarget.model_validate({k: v for k, v in x.items()
                 if k in {'order_kind', 'order_id', 'expected_revision', 'issue_id', 'line_id'}})
                 for x in inherited if x['order_kind'] != 'REGULAR']
@@ -325,7 +325,7 @@ def confirm(db, user, factory, identifier, binding_id, payload):
     if current_state['sharing_mode'] == 'INTERNAL' or (current_state['sharing_mode'] == 'SUPPLIER'
             and current_state['shared_supplier_id'] != request['supplier_id']):
         raise HTTPException(409, '共享范围已变化，请重新核实')
-    existing = assets.matching_asset_orders(asset, assets.available_orders(db, factory))
+    existing = assets.matching_asset_orders(asset, assets.available_orders(db, factory), include_opening=False)
     if len({assets.identity(row.customer_code) for row in related_orders(db, asset) + [order]}) > 1:
         raise HTTPException(422, '同一资料不能跨客户关联')
     lifecycle.bump(db, asset, payload.revision)
@@ -337,7 +337,7 @@ def confirm(db, user, factory, identifier, binding_id, payload):
     assets.audit(db, user, asset, DECIDED, dict(id=binding_id, order_id=order.id,
         revision=asset.revision, sha256=asset.sha256))
     from app.services import carton_asset_targets
-    carton_asset_targets.sync_legacy(db,user,asset)
+    carton_asset_targets.sync_legacy(db,user,asset,preserve_opening=True)
     db.commit()
     return assets.asset_out(asset, assets.available_orders(db, factory))
 

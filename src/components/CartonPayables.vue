@@ -12,7 +12,12 @@ import '@/features/carton-procurement/layout.css'
 const props = withDefaults(defineProps<{ internal?: boolean; readOnly?: boolean; factoryId?: string; factories?: { factory_id: string }[]; viewerKey: string; search?: string }>(), { internal: false, factoryId: '' })
 const emit = defineEmits<{ 'update:search': [value: string]; changed: [] }>()
 const options = computed(() => [...new Set(props.internal ? [props.factoryId].filter(Boolean) : props.factories?.map(row => row.factory_id) || [])])
-const factory = ref(''), currency = ref('CNY'), localSearch = ref('')
+const selectedFactory = defineModel<string>('selectedFactory', { default: '' })
+const factory = computed({
+  get: () => options.value.includes(selectedFactory.value) ? selectedFactory.value : options.value[0] ?? '',
+  set: value => { selectedFactory.value = value },
+})
+const currency = ref('CNY'), localSearch = ref('')
 const query = computed({ get: () => props.search ?? localSearch.value, set: value => { if (props.search === undefined) localSearch.value = value; else emit('update:search', value) } })
 const kind = ref<'ALL' | PayableKind>('ALL'), status = ref<'ALL' | 'PENDING'>('ALL'), offset = ref(0), limit = 25
 const view = ref<'OVERVIEW' | 'RECORDS' | 'ALLOCATIONS'>(props.internal ? 'OVERVIEW' : 'RECORDS')
@@ -70,7 +75,6 @@ const recordButton = (row: PayableEntry) => { const value = directAction(row); r
 let generation = 0, listSequence = 0, detailSequence = 0, controller = new AbortController(), timer: ReturnType<typeof setTimeout> | undefined
 function resetEditor() { action.value = ''; basis.value = null; sourceId.value = ''; checkedTargets.value = []; amounts.value = {}; releaseIds.value = []; Object.assign(form, { amount: '', date: '', document_no: '', reason: '', direction: 'PAYABLE', category: 'FREIGHT', related_settlement_id: '', bank_reference: '', confirmation_reference: '', correction_reference: '', parent_payment_id: '', decision: 'CONFIRMED', acknowledge_unknown_sources: false }) }
 function readPending() { pending.value = pendingPayableAction(props.internal, factory.value, currency.value, props.viewerKey) }
-watch(options, ids => { if (!ids.includes(factory.value)) factory.value = ids[0] || '' }, { immediate: true })
 watch(context, () => {
   detailOpener = null
   generation++; listSequence++; detailSequence++; controller.abort(); controller = new AbortController(); workspace.value = null; selected.value = null; offset.value = 0; error.value = ''; message.value = ''; busy.value = false; exporting.value = false; resetEditor(); readPending(); void load()

@@ -5,17 +5,18 @@ from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.carton_procurement import CartonAuditEvent, CartonInventoryMovement, CartonSupplier, CartonException
 from app.models.carton_stocktake import CartonStocktake, CartonStocktakeLine
-from app.schemas.carton_stocktake import StocktakeAction, StocktakeCreate
+from app.schemas.carton_stocktake import PostedStocktakeReview, StocktakeAction, StocktakeCreate
 from app.services import carton_procurement as ledger
 from app.services import carton_positions as positions
 from app.services.carton_inventory_valuation import cost_key, load_valuation
 from app.services.carton_inventory_identity import aliases_for, resolve_key
 from app.services import carton_stocktake_policy as review_policy
+from app.services.carton_ledger_time import ledger_time
 
 
 def _fail(message: str, status: int = 409):
@@ -119,6 +120,25 @@ def list_stocktakes(db: Session, factory: str, limit=100, offset=0, status="", d
         .limit(limit).offset(offset))]
 
 
+def pending_stocktake_reviews(db: Session, factory: str, period: str = ""):
+    pending_counts = (
+        select(CartonException.source_id.label("id"), func.count().label("count"))
+        .where(CartonException.factory_id == factory, CartonException.source_type == "STOCKTAKE",
+               CartonException.category == "STOCKTAKE_REVIEW", CartonException.status.in_(["OPEN", "IN_PROGRESS"]))
+        .group_by(CartonException.source_id)
+        .subquery()
+    )
+    query = (select(CartonStocktake, pending_counts.c.count)
+             .join(pending_counts, pending_counts.c.id == CartonStocktake.id)
+             .where(CartonStocktake.factory_id == factory, CartonStocktake.status == "POSTED")
+             .order_by(CartonStocktake.reviewed_at.desc(), CartonStocktake.id))
+    return [
+        {"id": document.id, "date": day, "pending_count": count}
+        for document, count in db.execute(query)
+        if (day := ledger_time(document.reviewed_at or document.created_at).date().isoformat()).startswith(period)
+    ]
+
+
 def stocktake_detail(db: Session, factory: str, identifier: str):
     doc, lines = _get(db, factory, identifier)
     reconciliation_error = ""
@@ -137,9 +157,12 @@ def stocktake_detail(db: Session, factory: str, identifier: str):
         assessment = review_policy.assess(lines, {row.id: row for row in rows}, load_valuation(db, factory), review_policy.policy(db, factory))
     reviews = list(db.scalars(select(CartonException).where(CartonException.factory_id == factory,
         CartonException.source_type == "STOCKTAKE", CartonException.source_id == doc.id,
-        CartonException.status.in_(["OPEN", "IN_PROGRESS"]))))
+        CartonException.category == "STOCKTAKE_REVIEW").order_by(CartonException.created_at, CartonException.id)))
+    old_notes = [{"id": row.id, "at": row.resolved_at, "actor": row.resolved_by_name, "conclusion": row.resolution_note}
+                 for row in reviews if row.status in {"RESOLVED", "CLOSED"} and row.resolution_note]
     return {**_header(doc), "ledger_token": token, "basis_changed": basis != doc.basis_token,
-            "review_assessment": assessment, "pending_review_count": len(reviews),
+            "review_assessment": assessment, "pending_review_count": sum(row.status in {"OPEN", "IN_PROGRESS"} for row in reviews),
+            "review_conclusions": old_notes,
             "reconciliation_error": reconciliation_error,
             "cutoff_at": ledger.now_text(), "lines": [
         {"id": line.id, **json.loads(line.snapshot_json),
@@ -152,6 +175,36 @@ def stocktake_detail(db: Session, factory: str, identifier: str):
             {"action": event.event_type, "actor": event.actor_name, "at": event.created_at,
              "detail": json.loads(event.detail_json)}
             for event in events]}
+
+
+def review_posted_stocktake(db: Session, identifier: str, payload: PostedStocktakeReview, user, refresh_user):
+    from app.services.carton_warehouse_audit import update_exception
+    from app.schemas.carton_procurement import CartonExceptionUpdate
+    from app.services.identity_policy import lock_mutation
+
+    factory = ledger.require_carton_factory(payload.factory_id)
+    lock_mutation(db)
+    ledger._lock_receipt_factory(db, factory)
+    user = refresh_user()
+    for permission in ("read", "exception_manage", "order_adjust"):
+        review_policy.require(user, f"carton_procurement:{permission}", factory)
+    doc, _ = _get(db, factory, identifier)
+    if doc.status != "POSTED" or doc.revision != payload.expected_revision:
+        _fail("盘点单状态或版本已变化，请重新读取")
+    reviews = list(db.scalars(select(CartonException).where(
+        CartonException.factory_id == factory, CartonException.source_type == "STOCKTAKE",
+        CartonException.source_id == identifier, CartonException.category == "STOCKTAKE_REVIEW",
+        CartonException.status.in_(["OPEN", "IN_PROGRESS"])).order_by(CartonException.id)))
+    if not reviews:
+        _fail("本单差异已复核，请重新读取")
+    for review in reviews:
+        update_exception(db, review.id, CartonExceptionUpdate(factory_id=factory, expected_revision=review.revision,
+            status="RESOLVED", resolution_note=payload.conclusion), user, commit=False)
+    doc.revision += 1
+    ledger._audit(db, user, factory, "STOCKTAKE_DIFFERENCES_REVIEWED", "carton_stocktake", identifier,
+                  {"reason": payload.conclusion, "reviewed_count": len(reviews)})
+    db.commit()
+    return stocktake_detail(db, factory, identifier)
 
 
 def create_stocktake(db: Session, payload: StocktakeCreate, user):

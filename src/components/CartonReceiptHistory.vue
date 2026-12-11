@@ -54,7 +54,7 @@ onBeforeUnmount(() => { generation++; detailGeneration++ })
 
 <template>
   <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-    <div class="flex flex-wrap items-center justify-between gap-3 border-b p-4"><div><h2 class="font-bold">收料历史台账</h2><p class="mt-1 text-xs text-slate-500">先查看送货单摘要，点击明细核对纸品、数量和仓位。</p></div><span class="text-xs">共 {{ total }} 张收料单</span></div>
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b p-4"><div><h2 class="font-bold">收料历史台账</h2><p class="mt-1 text-xs text-slate-500">先查看送货单摘要，点击明细核对纸品、数量和仓位。</p></div><div class="flex flex-wrap items-center gap-3"><span class="text-xs">共 {{ total }} 张收料单</span><slot name="tools" /></div></div>
     <CartonFilterBar label="收料历史筛选" :active-more="[dateField !== 'ACCEPTANCE', !!dateRange.start || !!dateRange.end, sort !== 'DESC']">
       <label >类型<select v-model="businessKind" aria-label="收料历史订单类型" class="h-9 rounded-lg border px-3"><option value="">全部类型</option><option v-for="kind in ['PURCHASE', 'SAMPLE', 'WORKSHOP_MISC', 'SUPPLIER_GIFT', 'LEGACY']" :key="kind" :value="kind">{{ sourceKindLabel(kind) }}</option></select></label>
       <label >客户<select :value="customer" aria-label="收料历史客户" class="h-9 rounded-lg border px-3" @change="emit('customer', ($event.target as HTMLSelectElement).value)"><option value="全部客户">全部客户</option><option v-for="item in customers" :key="item.customer_code" :value="item.customer_name">{{ item.customer_name }}</option></select></label>

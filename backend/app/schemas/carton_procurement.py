@@ -591,10 +591,6 @@ class CartonOrderBulkDeleteRequest(CartonOrderBulkCancelRequest):
         return value.strip()
 
 
-class CartonHistoryOrderBulkDeleteRequest(CartonOrderBulkDeleteRequest):
-    pass
-
-
 class CartonImportBatchUndoRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     factory_id: str = Field(min_length=1, max_length=64)
@@ -741,7 +737,6 @@ class CartonOrderOut(BaseModel):
     schedule_split_source: CartonScheduleSplitSourceOut | None = None
     can_delete: bool = False
     deletion_block_reason: str = ""
-    can_delete_history: bool = False
     customer_po: str = ""
     usage_status: str = "NOT_RECEIVED"
     usage_status_label: str = "未入库"
@@ -857,19 +852,6 @@ class CartonReplenishmentCreate(BaseModel):
 class CartonReplenishmentOut(BaseModel):
     order: CartonOrderOut
     issue: CartonPurchaseOrderIssueOut
-
-
-class CartonHistoryOrderImportOut(BaseModel):
-    factory_id: str
-    original_filename: str
-    row_count: int
-    group_count: int
-    imported_count: int
-    imported_line_count: int
-    skipped_count: int
-    imported_orders: list[str] = Field(default_factory=list)
-    skipped_orders: list[str] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
 
 
 class CartonLocationAllocation(BaseModel):
@@ -1114,6 +1096,8 @@ class CartonInventoryRelocateRequest(BaseModel):
 
 
 class CartonInventoryMovementCreate(BaseModel):
+    original_supplier: str = Field(default="", max_length=255)
+    original_document_no: str = Field(default="", max_length=128)
     return_date: str | None = None
     workshop_id: str = Field(default="", max_length=96)
     location_id: str = ""
@@ -1155,6 +1139,8 @@ class CartonInventoryMovementCreate(BaseModel):
 
 
 class CartonInventoryBulkItem(BaseModel):
+    original_supplier: str = Field(default="", max_length=255)
+    original_document_no: str = Field(default="", max_length=128)
     movement_type: Literal["OUTBOUND"] = Field(default="OUTBOUND", exclude=True)
     workshop_id: str = Field(default="", max_length=96)
     location_id: str = ""
@@ -1488,6 +1474,7 @@ class CartonInspectionAction(BaseModel):
 class CartonScheduleReviewActionRequest(CartonScheduleChangeReviewRequest):
     expected_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     inspection_action: CartonInspectionAction | None = None
+    reason: str = Field(default="", max_length=500)
 
 
 class CartonScheduleBulkReviewRow(BaseModel):
@@ -1517,6 +1504,7 @@ class CartonScheduleOrderMarkRow(BaseModel):
 
 
 class CartonScheduleOrderMarkBulkRequest(BaseModel):
+    current_only: bool = False
     reason: str = Field(default="", max_length=500)
     factory_id: str = Field(min_length=1, max_length=64)
     batch_id: str | None = Field(default=None, min_length=1, max_length=96)

@@ -1,47 +1,66 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RefreshCw } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
 import {
   defaultScheduleSummaryFilters, readScheduleSummary, readScheduleSummaryGroup, schedulePoint,
-  schedulePointKey, type ScheduleSourcePoint, type ScheduleSummaryRow,
+  schedulePointKey, separateScheduleRevisions, type ScheduleSourcePoint, type ScheduleSummaryLocation, type ScheduleSummaryRow,
 } from '@/features/carton-procurement/scheduleSummary'
 import { scheduleBatchGroupKey, schedulePacking, SCHEDULE_BATCH_LIMIT } from '@/features/carton-procurement/scheduleBatch'
-import type { ScheduleSummaryQueue } from '@/features/carton-procurement/scheduleWorkViews'
+import type { ScheduleSummaryQueue } from '@/features/carton-procurement/scheduleSummary'
+import { scheduleReviewDialogRow, type CartonScheduleSummaryActions } from '@/features/carton-procurement/useCartonScheduleSummaryActions'
+import CartonScheduleSummaryDialogs from './CartonScheduleSummaryDialogs.vue'
 import CartonScheduleRowEvidence from './CartonScheduleRowEvidence.vue'
 import CartonScheduleSummaryActionsCell from './CartonScheduleSummaryActionsCell.vue'
 import CartonScheduleSummaryFilters from './CartonScheduleSummaryFilters.vue'
 import CartonScheduleBatchPicker from './CartonScheduleBatchPicker.vue'
 import CartonOrderDetailDialog from './CartonOrderDetailDialog.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
+  location?: ScheduleSummaryLocation | null
+  actions?: CartonScheduleSummaryActions; canAdjust?: (customer: string) => boolean; canReadOrders?: boolean
   factoryId: string; revision: number; initialCustomer: string; initialSearch: string; searchSubmit?: number;
   canWork: (customer: string) => boolean; actionBusy: boolean; canMark: (customer: string) => boolean; draftLabel?: string
-}>()
+  singleDraftLabel?: string; singleDraftBusy?: boolean
+}>(), { canReadOrders: true })
 const emit = defineEmits<{
   source: [point: ScheduleSourcePoint]; order: [row: ScheduleSummaryRow]; batch: [rows: ScheduleSummaryRow[]]
-  resume: [event: MouseEvent]; mark: [row: ScheduleSummaryRow]; bulkMark: [rows: ScheduleSummaryRow[]]
-  review: [row: ScheduleSummaryRow]; linked: [orderNo: string]; clearSearch: []
+  resume: [event: MouseEvent]; mark: [row: ScheduleSummaryRow]; bulkMark: [rows: ScheduleSummaryRow[], event?: MouseEvent]
+  resumeSingle: []
+  review: [row: ScheduleSummaryRow, event: MouseEvent]; linked: [orderNo: string]; clearSearch: []
+  bulkReview: [rows: ScheduleSummaryRow[], event: MouseEvent]
+  manualMark: [row: ScheduleSummaryRow, event: MouseEvent]; candidates: [row: ScheduleSummaryRow, event: MouseEvent]
 }>()
 const cards = [
-  { key: 'ATTENTION', label: '当前需处理' }, { key: 'DATA_ISSUE', label: '原表缺资料' },
-  { key: 'FUTURE', label: '后续待安排' },
-  { key: 'ORDERED', label: '已下单／历史' }, { key: 'ALL', label: '全部' },
+  { key: 'ATTENTION', label: '当前需处理', hint: '' },
+  { key: 'FUTURE', label: '后续待安排', hint: '这些单还没到最迟下单日，先确认交期，需要提前采购时可点「去下单」。' },
+  { key: 'ORDERED', label: '已下单／历史', hint: '查已下单、走货或退单的记录，点「查看原单」或行号追溯。' },
+  { key: 'ALL', label: '全部', hint: '这里合看三组正单，找某张单可用页顶搜索。' },
 ] as const
 const pageSize = 50
 const queue = ref<ScheduleSummaryQueue>('ATTENTION')
+const queueHint = computed(() => cards.find(card => card.key === queue.value)?.hint)
 const customer = ref(props.initialCustomer)
 const search = ref(props.initialSearch.trim())
 const filters = ref({ ...defaultScheduleSummaryFilters })
 const invalidDates = computed(() => !!filters.value.date_from && !!filters.value.date_to && filters.value.date_from > filters.value.date_to)
 const offset = ref(0)
 const request = ref(0)
+const location = shallowRef<ScheduleSummaryLocation | null>(null)
+const locatedRow = ref<HTMLElement | null>(null)
+const locationKey = computed(() => location.value ? schedulePointKey(location.value.target) : '')
+function locateRowRef(element: unknown, row: ScheduleSummaryRow) {
+  if (locationKey.value === schedulePointKey(row)) locatedRow.value = element as HTMLElement | null
+}
 const data = shallowRef<Awaited<ReturnType<typeof readScheduleSummary>> | null>(null)
 const selected = shallowRef(new Map<string, ScheduleSummaryRow>())
 const loading = ref(true)
 const error = ref('')
 const stale = ref(false)
 const pickerError = ref('')
+const revisionReview = shallowRef<{ row: ScheduleSummaryRow; version: string } | null>(null)
+const revisionReviewBusy = ref(false)
+const revisionReviewError = ref('')
 const linkedOrders = shallowRef<ScheduleSummaryRow['orders'] | null>(null)
 let linkedTrigger: HTMLElement | null = null
 const pickerLoading = ref(false)
@@ -55,7 +74,14 @@ const anchor = computed(() => batch.value[0])
 const canOrder = (row: ScheduleSummaryRow) => row.can_order && props.canWork(row.customer_code) && !!schedulePoint(row)
 const canBatch = (row: ScheduleSummaryRow) => canOrder(row) && (row.batch_orderable ?? row.can_order)
 const canMark = (row: ScheduleSummaryRow) => row.can_order && props.canMark(row.customer_code) && !!schedulePoint(row)
-const selectable = (row: ScheduleSummaryRow) => canBatch(row) || canMark(row)
+const canEditMark = (row: ScheduleSummaryRow) => !!(props.actions && row.manual_mark_action && props.canMark(row.customer_code) && schedulePoint(row))
+const canInspectCandidates = (row: ScheduleSummaryRow) => !!(props.actions && props.canReadOrders && row.candidate_orders != null)
+const canReview = (row: ScheduleSummaryRow) => row.can_review && row.manual_mark_action !== 'CORRECT' &&
+  row.candidate_orders == null && props.canMark(row.customer_code) && !!schedulePoint(row)
+const canBulkReview = (row: ScheduleSummaryRow) => props.factoryId === 'huakang-a' && !!row.review_decision && canReview(row)
+const canSelectMark = (row: ScheduleSummaryRow) => canMark(row) ||
+  (props.factoryId !== 'huakang-a' && row.manual_mark_action === 'CORRECT' && canEditMark(row))
+const selectable = (row: ScheduleSummaryRow) => canBatch(row) || canSelectMark(row) || canBulkReview(row)
 function innerBox(row: ScheduleSummaryRow) {
   if (row.has_inner_box != null) return row.has_inner_box
   const packing = schedulePacking({ carton_rule: row.carton_rule ?? '' })
@@ -65,8 +91,32 @@ const groupKey = (row: ScheduleSummaryRow) => JSON.stringify([
   scheduleBatchGroupKey({ customer_code: row.customer_code, item_no: row.item_no ?? undefined }), innerBox(row),
 ])
 const showBatch = (row: ScheduleSummaryRow) => canBatch(row) && (row.same_item_batch_count ?? 0) >= 2
-const selectedForMark = computed(() => batch.value.filter(canMark))
+const selectedForMark = computed(() => batch.value.filter(canSelectMark))
+function submitSelectedMarks(event: MouseEvent) {
+  if (selectedForMark.value.some(row => row.manual_mark_action === 'CORRECT')) {
+    emit('bulkMark', selectedForMark.value, event)
+  } else {
+    emit('bulkMark', selectedForMark.value)
+  }
+}
 const selectedForBatch = computed(() => batch.value.filter(canBatch))
+const selectedForReview = computed(() => batch.value.filter(canBulkReview))
+const reviewRows = computed(() => (props.actions?.reviewRows.value ?? []).flatMap(row => {
+  if (!canBulkReview(row)) return []
+  const item = scheduleReviewDialogRow(row, props.canWork(row.customer_code), props.canAdjust?.(row.customer_code) ?? false)
+  return item ? [item] : []
+}))
+const manualRows = computed(() => {
+  const rows = props.actions?.manualRows.value ?? []
+  return rows.every(row => canEditMark(row) || canMark(row)) ? rows : []
+})
+const candidateRow = computed(() => {
+  const row = props.actions?.candidateRow.value
+  return row && canInspectCandidates(row) ? row : null
+})
+watch([reviewRows, manualRows, candidateRow], ([rows, mark, candidates]) => {
+  if (!rows.length && !mark.length && !candidates && props.actions?.dialogOpen.value) props.actions.closeDialog()
+})
 const allSelectedSameBatchGroup = computed(() => {
   const first = anchor.value
   if (!first || selectedForBatch.value.length !== batch.value.length) return false
@@ -110,9 +160,10 @@ function togglePage(event: Event) {
   input.indeterminate = pagePartiallyChecked.value
 }
 
-function reset() {
+function reset(keepSelection = false) {
+  location.value = null
   offset.value = 0
-  selected.value = new Map()
+  if (!keepSelection) selected.value = new Map()
   pickerController?.abort()
   pickerLoading.value = false
   pickerError.value = ''
@@ -134,15 +185,26 @@ watch(() => props.initialSearch, (value, _, onCleanup) => {
 watch(() => props.searchSubmit, () => { search.value = props.initialSearch.trim() })
 watch(() => props.initialCustomer, value => { customer.value = value })
 watch([() => props.factoryId, () => props.revision], ([factory], prior) => {
+  const completed = new Set(props.actions?.consumeCompleted())
   if (prior && factory !== prior[0]) {
     linkedOrders.value = null
     customer.value = ''; queue.value = 'ATTENTION'; data.value = null
     filters.value = { ...defaultScheduleSummaryFilters }; search.value = ''
     emit('clearSearch')
   }
-  reset()
+  const keepSelection = prior?.[0] === factory && completed.size > 0
+  if (keepSelection) selected.value = new Map([...selected.value].filter(([id]) => !completed.has(id)))
+  reset(keepSelection)
 })
-watch([queue, customer, search, filters], reset, { deep: true })
+watch([queue, customer, search, filters], () => reset(), { deep: true, flush: 'sync' })
+watch(() => props.location, (target) => {
+  if (!target || target.factory_id !== props.factoryId) return
+  clearFilters()
+  queue.value = target.queue
+  reset()
+  location.value = target
+  offset.value = target.offset
+}, { immediate: true })
 watch([offset, request], async ([skip], _, onCleanup) => {
   if (invalidDates.value) {
     loading.value = false
@@ -151,25 +213,50 @@ watch([offset, request], async ([skip], _, onCleanup) => {
   const controller = new AbortController()
   onCleanup(() => controller.abort())
   loading.value = true; error.value = ''; stale.value = false
+  const target = location.value?.offset === skip ? location.value : null
   try {
     const page = await readScheduleSummary({
       factory_id: props.factoryId, customer_code: customer.value, search: search.value,
-      queue: queue.value, offset: skip, limit: pageSize, expected_version: skip ? data.value?.version ?? '' : '',
+      queue: queue.value, offset: skip, limit: pageSize, expected_version: target?.version ?? (skip ? data.value?.version ?? '' : ''),
     }, controller.signal, filters.value)
-    if (!controller.signal.aborted) data.value = page
+    if (controller.signal.aborted) return
+    if (target && !page.items.some(row => schedulePointKey(row) === schedulePointKey(target.target))) {
+      error.value = '这一页已找不到原定位行，请返回历史重新定位。'
+      return
+    }
+    data.value = page
+    if (selected.value.size) {
+      const fresh = new Map(selected.value)
+      for (const row of page.items) {
+        const key = schedulePointKey(row)
+        if (fresh.has(key)) selectable(row) ? fresh.set(key, row) : fresh.delete(key)
+      }
+      selected.value = fresh
+    }
   } catch (cause) {
     if (controller.signal.aborted) return
     stale.value = (cause as { response?: { status?: number } }).response?.status === 409
-    error.value = stale.value ? '排期在翻页期间已更新。请刷新后从第一页核对。' : getApiErrorMessage(cause)
+    error.value = stale.value
+      ? target ? '排期在定位期间已更新，请返回历史重新定位。' : '排期在翻页期间已更新。请刷新后从第一页核对。'
+      : getApiErrorMessage(cause)
     if (stale.value) selected.value = new Map()
   } finally {
     if (!controller.signal.aborted) loading.value = false
+  }
+  if (target && !error.value && !controller.signal.aborted) {
+    await nextTick()
+    if (!controller.signal.aborted && location.value === target) {
+      locatedRow.value?.focus()
+      locatedRow.value?.scrollIntoView?.({ block: 'nearest' })
+    }
   }
 }, { immediate: true })
 onBeforeUnmount(() => pickerController?.abort())
 
 function openLinked(row: ScheduleSummaryRow, event: MouseEvent) {
-  if (row.orders.length === 1) emit('linked', row.orders[0]!.order_no)
+  if (canInspectCandidates(row)) emit('candidates', row, event)
+  else if (props.canReadOrders === false) return
+  else if (row.orders.length === 1) emit('linked', row.orders[0]!.order_no)
   else if (row.orders.length > 1) {
     linkedTrigger = event.currentTarget as HTMLElement
     linkedOrders.value = row.orders
@@ -243,10 +330,31 @@ function customerDue(row: ScheduleSummaryRow) {
 function openSource(row: ScheduleSummaryRow) {
   const point = schedulePoint(row)
   if (point) {
+    if (row.possible_revisions?.length && data.value) {
+      revisionReviewError.value = ''
+      revisionReview.value = { row, version: data.value.version }
+      return
+    }
     const count = row.folded_old_batches
     emit('source', count && data.value ? { ...point, folded: { count, version: data.value.version } } : point)
   }
 }
+async function confirmSeparateRevisions() {
+  const review = revisionReview.value
+  const point = review && schedulePoint(review.row)
+  if (!point || !review || revisionReviewBusy.value) return
+  const factory = props.factoryId
+  revisionReviewBusy.value = true
+  revisionReviewError.value = ''
+  try {
+    await separateScheduleRevisions(factory, point, review.version)
+    if (factory === props.factoryId) { revisionReview.value = null; reset() }
+  } catch (cause) {
+    if (factory === props.factoryId) revisionReviewError.value = getApiErrorMessage(cause)
+  } finally { revisionReviewBusy.value = false }
+}
+watch(() => props.factoryId, () => { revisionReview.value = null })
+
 </script>
 
 <template>
@@ -254,12 +362,13 @@ function openSource(row: ScheduleSummaryRow) {
     <header class="flex flex-wrap items-center justify-between gap-3 px-4 pt-4">
       <h2 id="carton-summary-heading" class="text-base font-bold text-slate-950">全厂当前有效排期汇总</h2>
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="carton-workspace-button" :disabled="loading || actionBusy" @click="reset">
+        <button type="button" class="carton-workspace-button" :disabled="loading || actionBusy" @click="reset()">
           <RefreshCw class="size-4" aria-hidden="true" />刷新汇总
         </button>
+        <slot name="actions" />
       </div>
     </header>
-    <div class="grid grid-cols-2 gap-2 px-4 pb-3 pt-3 lg:grid-cols-5" aria-label="排期分类">
+    <div class="grid grid-cols-2 gap-2 px-4 pb-3 pt-3 lg:grid-cols-4" aria-label="排期分类">
       <button v-for="card in cards" :key="card.key" type="button" :aria-pressed="queue === card.key"
         class="flex items-center justify-between gap-2 rounded-lg border min-w-0 px-3 py-2.5 text-left text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700"
         :class="queue === card.key ? 'border-teal-600 bg-teal-50 text-teal-900' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'"
@@ -267,34 +376,43 @@ function openSource(row: ScheduleSummaryRow) {
         {{ card.label }} <span class="text-base font-bold tabular-nums">{{ !loading && !error && !invalidDates ? data?.counts[card.key] ?? '—' : '—' }}</span>
       </button>
     </div>
+    <p v-if="queueHint" class="mx-4 mb-3 border-l-2 border-teal-500 pl-2.5 text-xs leading-5 text-slate-700" aria-live="polite">{{ queueHint }}</p>
     <CartonScheduleSummaryFilters v-model="filters" v-model:customer="customer" :customers="data?.customers ?? []" :invalid-dates="invalidDates" @clear="clearFilters" />
-    <div class="grid h-[88px] content-center gap-1.5 whitespace-nowrap border-b border-slate-200 px-3 sm:flex sm:h-[52px] sm:items-center sm:justify-between sm:gap-3 sm:px-4"
+    <div class="grid h-[5.25rem] grid-rows-2 items-center gap-0.5 border-b border-slate-200 px-3 sm:h-12 sm:grid-cols-[minmax(0,1fr)_auto] sm:grid-rows-1 sm:gap-3 sm:px-4"
       role="group" aria-label="批量排期操作">
-      <div class="flex h-8 min-w-0 items-center gap-2 overflow-x-auto text-xs sm:h-auto sm:gap-3">
-        <button v-if="draftLabel" type="button" class="carton-workspace-button" :disabled="actionBusy" @click="emit('resume', $event)">{{ draftLabel }}</button>
-        <span class="tabular-nums" :class="batch.length ? 'font-semibold text-slate-800' : 'text-slate-500'"
-          aria-live="polite">已选 {{ batch.length }} 条</span>
-        <span v-if="batch.length && !allSelectedSameBatchGroup" class="text-slate-500">
-          {{ selectedForMark.length ? '可批量标记已下单' : '同货号批下需选择同组排期' }}
+      <div class="flex min-w-0 items-center gap-2 overflow-x-auto text-xs">
+        <span v-if="!batch.length && !singleDraftLabel && !draftLabel" class="line-clamp-2 text-slate-600">
+          勾选后可批量标已下单，同客户、同货号、同装箱可合并下单。
         </span>
-        <button type="button" class="font-semibold text-slate-600 enabled:hover:underline disabled:text-slate-400"
-          :disabled="actionBusy || !batch.length" @click="selected = new Map()">清空排期选择</button>
-        <button v-if="anchor && allSelectedSameBatchGroup && remainingGroup > 0" type="button" class="carton-workspace-button text-teal-800"
-          :disabled="busy" @click="openPicker(anchor, $event)">一键带上同货号其余 {{ remainingGroup }} 条</button>
+        <button v-if="singleDraftLabel" type="button" class="carton-workspace-button shrink-0" :disabled="actionBusy || singleDraftBusy"
+          @click="emit('resumeSingle')">{{ singleDraftBusy ? '正在核实草稿…' : singleDraftLabel }}</button>
+        <button v-if="draftLabel" type="button" class="carton-workspace-button shrink-0" :disabled="actionBusy" @click="emit('resume', $event)">{{ draftLabel }}</button>
+        <span v-if="batch.length && !allSelectedSameBatchGroup && !selectedForReview.length" class="line-clamp-2 text-slate-600">
+          {{ selectedForMark.length ? '可批量标已下单，合并下单需同客户、同货号、同装箱。' : '选择同客户、同货号、同装箱的排期可合并下单。' }}
+        </span>
+        <button v-if="anchor && allSelectedSameBatchGroup && remainingGroup > 0" type="button" class="carton-workspace-button shrink-0 text-teal-800"
+          :disabled="busy" @click="openPicker(anchor, $event)">带上其余 {{ remainingGroup }} 条</button>
       </div>
-      <div class="grid grid-cols-2 gap-2 sm:flex sm:shrink-0">
-        <button type="button" class="carton-workspace-button" :disabled="busy || !selectedForMark.length"
-          @click="emit('bulkMark', selectedForMark)">批量标记已下单（{{ selectedForMark.length }}）</button>
-        <button type="button" class="carton-workspace-button carton-button-primary" :disabled="busy || !allSelectedSameBatchGroup"
+      <div v-if="batch.length" class="flex min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap sm:justify-self-end">
+        <button v-if="selectedForReview.length" type="button" class="carton-workspace-button shrink-0 text-teal-800" :disabled="busy"
+          @click="emit('bulkReview', selectedForReview, $event)">确认已核对（{{ selectedForReview.length }}）</button>
+        <button v-if="selectedForMark.length" type="button" class="carton-workspace-button shrink-0 text-teal-800" :disabled="busy"
+          title="仅记录线下已买，不生成线上采购单" @click="submitSelectedMarks($event)">批量标记已下单（{{ selectedForMark.length }}）</button>
+        <button v-if="allSelectedSameBatchGroup" type="button" class="carton-workspace-button carton-button-primary shrink-0" :disabled="busy"
           title="同货号批量下单仅支持同一客户、同一货号且同一装箱结构"
-          @click="allSelectedSameBatchGroup && !busy && emit('batch', selectedForBatch)">同货号批量下单（{{ allSelectedSameBatchGroup ? selectedForBatch.length : 0 }}）</button>
+          @click="emit('batch', selectedForBatch)">同货号批量下单（{{ selectedForBatch.length }}）</button>
       </div>
     </div>
     <p v-if="pickerLoading" role="status" class="bg-teal-50 px-4 py-2 text-xs text-teal-900">正在读取同货号排期…</p>
     <p v-if="pickerError" role="alert" class="bg-amber-50 px-4 py-2 text-xs text-amber-900">{{ pickerError }}</p>
+    <p v-if="location?.status === 'FOLDED' && location.offset === offset && !loading && !error" role="status"
+      class="bg-teal-50 px-4 py-2 text-xs text-teal-900">
+      已定位折叠代表行。可从高亮行的来源展开查看原批 {{ location.requested.source_sheet }} 第 {{ location.requested.source_row }} 行。
+    </p>
     <template v-if="!invalidDates">
       <p v-if="error" role="alert" class="bg-amber-50 px-4 py-4 text-sm text-amber-900">{{ error }}
-        <button type="button" class="ml-2 font-semibold underline" @click="reset">{{ stale ? '刷新并返回第一页' : '重新读取' }}</button>
+        <button type="button" class="ml-2 font-semibold underline" @click="reset()">{{ stale ? '刷新并返回第一页' : '重新读取' }}</button>
+        <button v-if="location" type="button" class="ml-2 font-semibold underline" @click="emit('source', location.requested)">返回原表行</button>
       </p>
       <p v-else-if="loading" role="status" class="px-4 py-8 text-sm text-slate-600">正在读取有效排期…</p>
       <p v-else-if="!data?.items.length" class="px-4 py-10 text-center text-sm text-slate-500">当前筛选没有排期记录。</p>
@@ -314,7 +432,8 @@ function openSource(row: ScheduleSummaryRow) {
           </thead>
           <tbody class="divide-y divide-slate-100">
             <tr v-for="row in data.items" :key="schedulePointKey(row)" :data-source-id="schedulePointKey(row)"
-              class="align-middle hover:bg-slate-50" :class="selected.has(schedulePointKey(row)) ? 'bg-teal-50/50' : ''">
+              :ref="el => locateRowRef(el, row)" :tabindex="locationKey === schedulePointKey(row) ? -1 : undefined"
+              class="align-middle hover:bg-slate-50" :class="locationKey === schedulePointKey(row) ? 'bg-teal-100 outline outline-2 -outline-offset-2 outline-teal-700' : selected.has(schedulePointKey(row)) ? 'bg-teal-50/50' : ''">
               <td class="px-3 py-2.5 text-center">
                 <input v-if="selectable(row)" type="checkbox" :checked="selected.has(schedulePointKey(row))"
                   :disabled="busy || (batch.length >= SCHEDULE_BATCH_LIMIT && !selected.has(schedulePointKey(row)))"
@@ -338,9 +457,11 @@ function openSource(row: ScheduleSummaryRow) {
               </td>
               <td class="schedule-actions-cell px-4 py-2.5">
                 <CartonScheduleSummaryActionsCell :row="row" :can-batch="showBatch(row)" :can-order="canOrder(row)"
-                  :can-mark="canMark(row)" :can-review="row.can_review && props.canMark(row.customer_code) && !!schedulePoint(row)" :busy="busy"
+                  :can-mark="canMark(row)" :can-review="canReview(row)" :can-edit-mark="canEditMark(row)"
+                  :can-inspect-candidates="canInspectCandidates(row)" :busy="busy"
                   @pick="openPicker(row, $event)" @order="emit('order', row)" @mark="emit('mark', row)"
-                  @review="emit('review', row)" @linked="openLinked(row, $event)" @source="openSource(row)" />
+                  @review="emit('review', row, $event)" @linked="openLinked(row, $event)" @source="openSource(row)"
+                  @manual-mark="emit('manualMark', row, $event)" @candidates="emit('candidates', row, $event)" />
               </td>
             </tr>
           </tbody>
@@ -356,6 +477,32 @@ function openSource(row: ScheduleSummaryRow) {
       </nav>
     </template>
 
+    <CartonScheduleSummaryDialogs v-if="actions" :actions="actions" :factory-id="factoryId"
+      :review-rows="reviewRows" :manual-rows="manualRows" :candidate-row="candidateRow" />
+    <CartonOrderDetailDialog v-if="revisionReview" title="核对原表" hide-footer compact :busy="revisionReviewBusy"
+      description="这两条可能是同一单，先核对原表，确认前不要下单。" close-label="关闭原表核对" @close="revisionReview = null">
+      <div class="grid gap-3 sm:grid-cols-2">
+        <article v-for="source in revisionReview.row.possible_revisions" :key="schedulePointKey(source)"
+          class="min-w-0 rounded-lg border p-3 text-sm">
+          <h4 class="break-all font-semibold">{{ source.filename }}</h4>
+          <p class="mt-1 text-slate-600">{{ source.source_sheet }} · 第 {{ source.source_row }} 行</p>
+          <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
+            <dt>订单类型</dt><dd>{{ source.order_type || '未填' }}</dd>
+            <dt>合同</dt><dd class="break-all">{{ source.contract_no || '未填' }}</dd>
+            <dt>客户 PO / SO</dt><dd class="break-all">{{ source.customer_po || '未填' }} / {{ source.source_reference || '未填' }}</dd>
+            <dt>货号</dt><dd>{{ source.item_no || '未填' }}</dd>
+            <dt>数量 / 装箱</dt><dd>{{ source.quantity ?? '未填' }} / {{ source.carton_rule || '未填' }}</dd>
+            <dt>客户交期</dt><dd>{{ source.customer_due_date || '未填' }}</dd>
+          </dl>
+          <button type="button" class="carton-workspace-button mt-3" :disabled="revisionReviewBusy"
+            @click="revisionReview = null; emit('source', source)">打开原表第 {{ source.source_row }} 行</button>
+        </article>
+      </div>
+      <p v-if="revisionReviewError" role="alert" class="text-sm text-red-700">{{ revisionReviewError }}</p>
+      <div v-if="canWork(revisionReview.row.customer_code)" class="mt-3 flex justify-end">
+        <button type="button" class="carton-workspace-button" :disabled="revisionReviewBusy" @click="confirmSeparateRevisions">确认是两笔</button>
+      </div>
+    </CartonOrderDetailDialog>
     <CartonOrderDetailDialog v-if="linkedOrders" narrow hide-footer title="查看关联采购单"
       description="选择要查看的采购单" close-label="关闭关联采购单" @close="linkedOrders = null" @close-auto-focus="restoreLinkedFocus">
       <ul class="space-y-1">
@@ -376,7 +523,6 @@ function openSource(row: ScheduleSummaryRow) {
 <style scoped>
 @container (max-width:900px) {
   .carton-table-fit tbody tr > .schedule-actions-cell { grid-column: 1 / -1; }
-  .schedule-actions-cell > :deep(div) { flex-wrap: wrap; }
 }
 @container (max-width:600px) {
   .carton-table-fit tbody tr > :is(.schedule-status-cell, .schedule-source-cell) { grid-column: 1 / -1; }

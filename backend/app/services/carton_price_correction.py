@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 from types import SimpleNamespace
 from uuid import uuid4
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from app.models.carton_procurement import CartonAuditEvent, CartonReceipt, CartonReceiptLine, CartonInventoryMovement, CartonSupplier, CartonClosing
 from app.models.carton_price_review import CartonPriceReview
 from app.services import carton_procurement as core, carton_supplier_settlement as settlement
@@ -16,7 +16,6 @@ from app.services.carton_ledger_time import ledger_rows, ledger_time
 ENTITY = "carton_price_correction"
 EVENT = "RECEIPT_PRICE_CORRECTION_ACTION"
 COST_EVENT = "INVENTORY_PRICE_CORRECTED"
-LEGACY_DIRECT = "LEGACY_DIRECT"
 ZERO = Decimal(0)
 
 
@@ -118,41 +117,6 @@ def can_role(db, user, factory, role):
     except HTTPException as exc:
         if exc.status_code != 403: raise
         return False
-
-
-def legacy_direct_binding(db, receipt, line, movement, order, order_line):
-    """Prove the four original records without inventing a supplier shipment."""
-    from app.models.carton_special_requests import SpecialShipment
-    from app.models.carton_supplier_portal import SupplierShipment
-    from app.services.carton_replenishment_receipts import legacy_review_lines
-
-    if (not order or order.order_kind != "REGULAR" or order.deleted_at
-            or line.source_type != "FORMAL_ORDER" or receipt.import_batch_id
-            or not receipt.delivery_note_no.strip() or movement.document_no != receipt.delivery_note_no
-            or movement.order_line_id != order_line.id or line.customer_code != order.customer_code
-            or line.contract_no != order.contract_no):
-        return None
-    if any(getattr(movement, key) != getattr(line, key) for key in (
-        "customer_code", "contract_no", "item_no", "packaging_type", "paper_quality", "specification"
-    )):
-        return None
-    if db.scalar(select(CartonInventoryMovement.id).where(CartonInventoryMovement.factory_id == receipt.factory_id,
-            CartonInventoryMovement.source_type == "RECEIPT", CartonInventoryMovement.source_line_id == line.id,
-            CartonInventoryMovement.id != movement.id).limit(1)):
-        return None
-    # An old warehouse-only receipt is different from one with an ambiguous or
-    # mismatched real shipment. The latter must go through source verification.
-    if db.scalar(select(SupplierShipment.id).where(SupplierShipment.factory_id == receipt.factory_id,
-            or_(SupplierShipment.receipt_id == receipt.id, (SupplierShipment.supplier_id == receipt.supplier_id)
-                & (SupplierShipment.delivery_note_no == receipt.delivery_note_no))).limit(1)):
-        return None
-    if db.scalar(select(SpecialShipment.id).where(SpecialShipment.factory_id == receipt.factory_id,
-            SpecialShipment.supplier_id == receipt.supplier_id,
-            SpecialShipment.delivery_note_no == receipt.delivery_note_no).limit(1)):
-        return None
-    if legacy_review_lines(db, receipt.factory_id, [order_line.id]):
-        return None
-    return (LEGACY_DIRECT, receipt.id, order_line.id)
 
 
 def workspace_sources(db, factory, entries, records):
@@ -346,8 +310,6 @@ def source(db, factory, identifier, records=None, *, inputs=None):
         order_line = lookup(CartonOrderLine, line.order_line_id)
         order = lookup(CartonOrder, order_line.order_id) if order_line and order_line.factory_id == factory else None
         if not order or order.factory_id != factory or order.supplier_id != receipt.supplier_id: invalid.append("原收料与关联订单供应商不一致，请先核实来源归属")
-    if not binding and not invalid and not (review or evidence or special_link or replacement or gift):
-        binding = legacy_direct_binding(db, receipt, line, movement, order, order_line)
     if not binding:
         invalid.append("收料行缺少唯一有效的原送货行及供应商凭据，请核实来源")
     if frozen:
@@ -366,13 +328,10 @@ def source(db, factory, identifier, records=None, *, inputs=None):
         [getattr(line, key) for key in ("id", "order_line_id", "effective_quantity", "unit", "unit_price", "currency")],
         [movement.id, movement.quantity, movement.unit_price, movement.currency] if movement else None, number(price), price_version,
         [review.id, review.revision, review.status, number(review.proposed_unit_price)] if review else None, frozen, replacement]
-    legacy_direct = bool(binding and binding[0] == LEGACY_DIRECT)
-    if legacy_direct:
-        facts.append([LEGACY_DIRECT, order.id, order_line.id, supplier.id, movement.id])
     fp = digest(facts + ([evidence] if evidence else []) + ([payable_event] if payable_event else []))
     return dict(line=line, receipt=receipt, movement=movement, movement_reversed=movement_reversed,
         supplier=supplier, review=review, cost=price if known else None, payable=payable,
-        binding=binding, legacy_direct=legacy_direct, evidence=evidence, fixed_free=gift or replacement.get("responsibility") == "SUPPLIER",
+        binding=binding, evidence=evidence, fixed_free=gift or replacement.get("responsibility") == "SUPPLIER",
         payable_basis=("东康责任免费补单" if supplier_replacement else payable_event or (review.id if review else "原送货行")) if payable is not None else None, cost_basis=price_version if known else None,
         known=known, source_fingerprint=fp, records=records, state=state(line_events, identifier), invalid=invalid,
         original_supplier_price=original_supplier_price)
@@ -557,7 +516,7 @@ def detail(db, user, factory, identifier, *, external=False, loaded=None, includ
     if not external and workspace_access is None:
         from app.services.carton_special_requests import ensure_customer_operation
         ensure_customer_operation(db, user, factory, line.customer_code)
-    can_propose = (can_approve or (can_manage_proposal and not current["legacy_direct"])) and not current["invalid"]
+    can_propose = (can_approve or can_manage_proposal) and not current["invalid"]
     if can_propose: allowed.append("PROPOSE")
     if external and legacy_pending and not proposal and not current["invalid"]:
         from app.services.carton_supplier_portal import supplier_permission
@@ -792,8 +751,6 @@ def act(db,user,identifier,payload,*,external=False,commit=True):
     final_impact=None
     if name=="PROPOSE":
         if current["invalid"]: raise HTTPException(409,"；".join(current["invalid"]))
-        if current["legacy_direct"] and not direct:
-            raise HTTPException(403, "可追溯的历史直收单须由主管核价并生效")
         price=_price(payload.proposed_unit_price,payload.free_confirmed,current)
         if payload.document_date:
             settlement.date_check(payload.document_date.isoformat())
@@ -871,17 +828,12 @@ def apply_price(db, user, current, proposal, affected):
         raise HTTPException(409, "；".join(row["message"] for row in affected["blockers"]))
     price = Decimal(proposal["proposed_unit_price"])
     receipt, line, review = current["receipt"], current["line"], current["review"]
-    if current["cost"] != price or current["legacy_direct"]:
+    if current["cost"] != price:
         cost_event = core._audit(db, user, receipt.factory_id, COST_EVENT, "carton_inventory_movement", current["movement"].id,
             dict(unit_price=number(price), receipt_line_id=line.id, correction_id=proposal["id"],
-                 previous_price=number(current["cost"]), reason=proposal["reason"], impact=affected,
-                 **({"legacy_receipt_id": receipt.id, "order_line_id": line.order_line_id, "supplier_id": receipt.supplier_id}
-                    if current["legacy_direct"] else {})))
+                 previous_price=number(current["cost"]), reason=proposal["reason"], impact=affected))
         db.flush()
-        if current["cost"] != price:
-            rebuild_closings(db, user, current, affected["closings"], cost_event)
-    if current["legacy_direct"]:
-        return  # The same correction journal feeds both cost and supplier payable.
+        rebuild_closings(db, user, current, affected["closings"], cost_event)
     if review is None:
         kind, shipment_id, source_id = current["binding"]
         review = CartonPriceReview(id="CPR-"+uuid4().hex, factory_id=receipt.factory_id, supplier_id=receipt.supplier_id,

@@ -56,7 +56,7 @@ def test_warehouse_catalog_and_each_download_is_factory_scoped(client):
     entries = response.json()
     assert {entry['id'] for entry in entries} == {
         'carton-packaging', 'carton-paper-options', 'carton-locations',
-        'carton-history-orders', 'carton-opening-inventory', 'carton-weekly-schedule',
+        'carton-opening-inventory', 'carton-weekly-schedule',
     }
     for entry in entries:
         response = client.get(f"{BASE}/templates/{entry['id']}", params={'factory_id': 'huaxing'})
@@ -113,12 +113,12 @@ def test_explicit_deny_is_enforced_in_all_rollout_modes(client, monkeypatch, mod
 def test_admin_scope_and_deny_remain_canonical(client):
     admin = user(factory='*', department='system', role_code='admin', permissions=frozenset())
     acting(client, admin)
-    assert len(catalog(client).json()) == 6
+    assert len(catalog(client).json()) == 5
     denied = AuthOverrideContext(id='deny', permission_code='carton_procurement:read',
                                  effect='deny', factory_id='huaxing', department='*')
     acting(client, replace(admin, overrides=(denied,)))
     assert catalog(client).json() == []
-    assert len(catalog(client, 'huakang-a').json()) == 6
+    assert len(catalog(client, 'huakang-a').json()) == 5
 
 
 def test_cached_template_and_legacy_profile_cannot_bypass_revocation(client):

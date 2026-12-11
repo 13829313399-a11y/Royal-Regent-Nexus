@@ -230,7 +230,7 @@ def test_reopen_b_requires_its_own_agreement_and_exact_remaining_quota(monkeypat
     from test_carton_partial_shipment_receiving import begin, payload, post
     from test_carton_supplier_portal import BASE as PORTAL, supplier_login
     from test_carton_replenishment_api import body, replenish
-    from test_carton_history_identity_api import _orders
+    from carton_test_data import _orders
     from test_carton_p1_lifecycle import task_for, respond
     with make_client(monkeypatch) as client:
         _, shipment = begin(client, monkeypatch)

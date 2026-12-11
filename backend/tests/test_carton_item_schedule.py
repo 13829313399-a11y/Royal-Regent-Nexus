@@ -433,7 +433,7 @@ def test_parser_upgrade_reimports_once_and_preserves_the_previous_batch(monkeypa
     from test_molding_sample_api import make_client, login_as
 
     with make_client(monkeypatch) as client:
-        from app.api import carton_procurement as routes
+        from app.api import carton_procurement_imports as routes
         from app.services import carton_procurement_imports as imports
 
         _prepare_schedule_customer(client)
@@ -448,7 +448,7 @@ def test_parser_upgrade_reimports_once_and_preserves_the_previous_batch(monkeypa
             # The subprocess runs the current code. Supply its historical
             # parser output while exercising the genuine import identity path.
             old.setattr(routes.file_jobs, 'run_file_job',
-                        lambda action, kind, filename, content: imports.parse_carton_file(kind, filename, content))
+                        lambda action, kind, filename, content, factory: imports.parse_carton_file(kind, filename, content, factory))
             before = client.post(path, **kwargs)
         assert before.status_code == 201
         assert before.json()['parse_summary']['parser_version'] == 'schedule-item-source-customer-po-v8'

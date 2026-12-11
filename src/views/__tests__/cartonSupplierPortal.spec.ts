@@ -478,6 +478,34 @@ it('opens supplier payable receipts with the authorized factory list and an inde
     expect(w.findComponent({ name: 'CartonSettlementOverview' }).props('search')).toBe('')
   } finally { w.unmount(); routeState.query.settlement_view = undefined }
 })
+it('opens both settlement panels in the authorized entry factory and keeps a manual switch', async () => {
+  routeState.query.factory = 'huaxing'
+  routeState.query.settlement_view = 'payables'
+  api.memberships.mockResolvedValue([
+    { factory_id: 'huakang-a', supplier_name: 'East Supply' },
+    { factory_id: 'huaxing', supplier_name: 'East Supply' },
+  ])
+  const selectedFactoryPanel = {
+    props: ['selectedFactory', 'factories'],
+    emits: ['update:selectedFactory'],
+    template: '<select aria-label="Settlement factory" :value="selectedFactory" @change="$emit(&quot;update:selectedFactory&quot;, $event.target.value)"><option value="huakang-a">A</option><option value="huaxing">HX</option></select>',
+  }
+  const wrapper = mount(CartonSupplierView, { global: { stubs: {
+    ...guideOptions.global.stubs,
+    CartonSupplierChangeTasks: true,
+    CartonSettlementOverview: selectedFactoryPanel,
+    CartonPayables: selectedFactoryPanel,
+  } } })
+  try {
+    await flushPromises()
+    const select = () => wrapper.get<HTMLSelectElement>('[aria-label="Settlement factory"]')
+    expect(select().element.value).toBe('huaxing')
+    await select().setValue('huakang-a')
+    await wrapper.get('[aria-label="供应商月结子页面"]').findAll('button')
+      .find(button => button.text() === '本月对账')!.trigger('click')
+    expect(select().element.value).toBe('huakang-a')
+  } finally { wrapper.unmount(); routeState.query.settlement_view = undefined }
+})
 it('discovers return collaboration from supplier todos and keeps the return search separate from monthly review', async () => {
   const wrapper = mount(CartonSupplierView, { global: { stubs: { ...guideOptions.global.stubs, CartonSupplierReturns: true, CartonSupplierChangeTasks: true } } }); await flushPromises()
   await wrapper.findAll('button').find(item => item.text() === '查看退货签收与退款待办 →')!.trigger('click'); await flushPromises()

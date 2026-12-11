@@ -9,8 +9,7 @@ from app.models.carton_special_requests import UnifiedDelivery, SpecialShipment
 from app.schemas import carton_supplier_portal as ps
 from app.services import carton_special_requests as special
 from app.services import carton_supplier_portal as portal
-from app.services.carton_source_links import MANUAL_PAPERS_ADDED, delivery_children
-from app.services.carton_unified_deliveries import child_key, authorize, descriptors, project
+from app.services.carton_unified_deliveries import child_key, authorize, project
 
 
 def note_record(db, model, payload, vendor):
@@ -85,7 +84,7 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
         user = special.locked_actor(db, user, payload.factory_id)
         user = refresh_actor()
         vendor = authorize(db, user, payload.factory_id)
-        regular, specials = [], []
+        regular = []
         # Recheck all current source scopes even when replaying a saved command.
         for item in payload.formal_lines:
             line = db.get(CartonOrderLine, item.order_line_id)
@@ -95,16 +94,9 @@ def receive(db, user, payload, *, refresh_actor, commit=True):
             from app.services.carton_customer_assignment import ensure_receipt_customer
             ensure_receipt_customer(db, user, payload.factory_id, order.customer_code)
             regular.append((item, line, order))
-        for item in payload.special_requests:
-            row = special.access(db, user, payload.factory_id, item.id, receiving=True)
-            if row.supplier_id != vendor:
-                raise HTTPException(409, '所选订单供应商不一致')
-            specials.append((item, row))
         digest, saved = special.replay(db, user, payload, 'WAREHOUSE_BATCH_RECEIVE')
         if saved:
             return saved
-        if specials:
-            raise HTTPException(409, '旧样板或杂单仅供追溯，请从主台账选择纸品')
         from app.services.carton_supplier_evidence_guard import ensure_evidence_open
         ensure_evidence_open(db, payload.factory_id, vendor, payload.delivery_date)
         from app.services.carton_supplier_manual_evidence import DOCUMENT_EVENT

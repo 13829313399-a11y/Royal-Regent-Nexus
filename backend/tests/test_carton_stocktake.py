@@ -417,3 +417,41 @@ def test_status_filter_precedes_pagination_and_retains_factory_scope(stockdb):
     assert [row["id"] for row in list_stocktakes(stockdb, "huaxing", 1, 0, "POSTED")] == ["FILTER-1"]
     assert [row["id"] for row in list_stocktakes(stockdb, "huaxing", 1, 1, "POSTED")] == ["FILTER-2"]
     assert len(list_stocktakes(stockdb, "huaxing")) == 3
+
+
+def test_original_stocktake_saves_conclusion_and_clears_only_pending_review(stockdb):
+    from app.models.auth import AuthIamState
+    from app.schemas.carton_stocktake import PostedStocktakeReview
+    from app.services.carton_stocktake import pending_stocktake_reviews, review_posted_stocktake
+    from app.services.identity_policy import LOCK_KEY
+
+    AuthIamState.__table__.create(stockdb.get_bind())
+    stockdb.add(AuthIamState(key=LOCK_KEY, updated_at="2026-09-07"))
+    stockdb.commit()
+    doc = create(stockdb)
+    submitted = action(stockdb, doc, "SUBMIT", actual="95")
+    assert pending_stocktake_reviews(stockdb, "huaxing", "2026-09") == []
+    assert pending_stocktake_reviews(stockdb, "huadeng") == []
+    posted = action(stockdb, submitted, "CONFIRM", user=REVIEWER, posting_confirmed=True)
+    pending = pending_stocktake_reviews(stockdb, "huaxing", "2026-09")
+    assert [(row["id"], row["pending_count"]) for row in pending] == [(doc["id"], 1)]
+    assert pending_stocktake_reviews(stockdb, "huaxing", "2026-08") == []
+    fields = dict(factory_id="huaxing", expected_revision=posted["revision"], conclusion="已核对原仓位及五个差异")
+    payload = PostedStocktakeReview(**fields)
+    with pytest.raises(HTTPException) as denied:
+        review_posted_stocktake(stockdb, doc["id"], payload, REVIEWER, lambda: REVIEWER)
+    assert denied.value.status_code == 403
+    stockdb.rollback()
+    permissions = REVIEWER.permissions | {"carton_procurement:read", "carton_procurement:exception_manage"}
+    reviewer = replace(REVIEWER, permissions=permissions, grants=(replace(REVIEWER.grants[0], permissions=permissions),))
+    result = review_posted_stocktake(stockdb, doc["id"], payload, reviewer, lambda: reviewer)
+    assert result["status"] == "POSTED" and result["pending_review_count"] == 0
+    assert result["events"][-1]["action"] == "STOCKTAKE_DIFFERENCES_REVIEWED"
+    assert result["events"][-1]["detail"]["reason"] == fields["conclusion"]
+    assert pending_stocktake_reviews(stockdb, "huaxing") == []
+    assert inventory_balances(stockdb, "huaxing")[0].balance == 95
+    with pytest.raises(HTTPException) as stale:
+        review_posted_stocktake(stockdb, doc["id"], payload, reviewer, lambda: reviewer)
+    assert stale.value.status_code == 409
+    stockdb.rollback()
+    assert len(list(stockdb.scalars(select(Movement).where(Movement.source_type == "STOCKTAKE")))) == 1

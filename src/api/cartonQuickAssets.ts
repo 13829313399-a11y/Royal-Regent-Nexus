@@ -4,6 +4,7 @@ import type { CartonMarkAssetWorkflow } from '@/api/cartonMark'
 export type AssetDepartment = 'sales-business' | 'pmc-warehouse' | 'carton' | 'supplier'
 export type QuickAssetStatus = 'DRAFT' | 'PENDING' | 'READY' | 'HISTORY'
 export type QuickTargetScope = 'ALL' | 'PENDING_SCHEDULE' | 'ORDERS' | 'WAREHOUSE'
+export type QuickAssociationTargetScope = QuickTargetScope | 'OPENING_PURCHASES'
 export type QuickAssetAudience = 'SUPPLIER' | 'INTERNAL'
 export interface QuickTarget {
   kind: 'REGULAR' | 'SCHEDULE' | 'SAMPLE' | 'MISC'
@@ -53,10 +54,13 @@ export type SupplierPickerSource = import('./cartonSupplierPortal').SupplierMark
 export type PickerSource = import('./cartonMark').CartonMarkAsset | SupplierPickerSource
 export interface QuickAsset {
   linked_document_no?: string
+  issued_original?: boolean
+  latest_reviewed_revision?: { id: string; file_name: string; version: number }
   picker_source?: PickerSource
   legacy_source?: boolean
   association_blocker?: string
   can_manage_original?: boolean
+  can_rebind_opening?: boolean
   photo_group_id?: string | null
   sharing_mode?: QuickAssetAudience | 'ORDER_BOUND'
   shared_supplier_name?: string
@@ -116,7 +120,7 @@ export function createCartonQuickAssetsApi(client = http) {
       }
       return data
     },
-    async candidates(factory: string, department: AssetDepartment, contract: string, signal?: AbortSignal, scope: QuickTargetScope = 'ALL', assetId?: string) {
+    async candidates(factory: string, department: AssetDepartment, contract: string, signal?: AbortSignal, scope: QuickAssociationTargetScope = 'ALL', assetId?: string) {
       return (await client.get<{ items: QuickTarget[]; total: number }>(BASE + '/candidates', {
         params: { factory_id: factory, owner_department: department, contract_number: contract, target_scope: scope, asset_id: assetId }, signal,
       })).data.items
@@ -159,7 +163,7 @@ export function createCartonQuickAssetsApi(client = http) {
       if (data.id !== asset.id) throw new Error('保存结果与当前资料不一致，请原样重试核实。')
       return data
     },
-    async associate(factory: string, asset: Pick<QuickAsset, 'id' | 'revision'>, targets: QuickTargetRef[], requestId: string, signal?: AbortSignal, scope: QuickTargetScope = 'ALL') {
+    async associate(factory: string, asset: Pick<QuickAsset, 'id' | 'revision'>, targets: QuickTargetRef[], requestId: string, signal?: AbortSignal, scope: QuickAssociationTargetScope = 'ALL') {
       const { data } = await client.post<QuickAsset>(BASE + '/' + encodeURIComponent(asset.id) + '/associations', {
         revision: asset.revision, request_id: requestId, targets, target_scope: scope,
       }, { params: { factory_id: factory }, signal })

@@ -18,14 +18,14 @@ def source_stamp(db, asset):
     from app.services import carton_asset_targets as targets, carton_mark_sharing as sharing
     projected = asset_inputs(db, asset)
     if projected is not None:
-        kinds = (targets.EVENT, sharing.SHARED, sharing.ASSOCIATED, sharing.SPECIAL)
-        return dict(events=sorted(e.sequence for kind in kinds for e in projected["events"][kind]), targets=targets.current(db, asset))
+        kinds = (targets.EVENT, targets.EXTEND_EVENT, sharing.SHARED, sharing.ASSOCIATED, sharing.SPECIAL)
+        return dict(events=sorted(e.sequence for kind in kinds for e in projected["events"][kind]), targets=targets.current(db, asset, include_opening=False))
     events = list(db.scalars(select(CartonAuditEvent.sequence).where(
         CartonAuditEvent.factory_id == asset.factory_id,
         CartonAuditEvent.entity_type == 'carton_mark_asset', CartonAuditEvent.entity_id == asset.id,
-        CartonAuditEvent.event_type.in_([targets.EVENT, sharing.SHARED, sharing.ASSOCIATED, sharing.SPECIAL])
+        CartonAuditEvent.event_type.in_([targets.EVENT, targets.EXTEND_EVENT, sharing.SHARED, sharing.ASSOCIATED, sharing.SPECIAL])
     ).order_by(CartonAuditEvent.sequence)))
-    return dict(events=events, targets=targets.current(db,asset))
+    return dict(events=events, targets=targets.current(db, asset, include_opening=False))
 
 
 def latest(db, asset, event_type):
@@ -101,15 +101,21 @@ def selected_targets(db, asset):
     return supplier.id, rows
 
 
-def purchase_ids(db, asset, source_ids):
+def purchase_ids(db, asset, source_ids, *, include_opening=True):
     state = selected_targets(db, asset)
     if state is None:
         return source_ids
     supplier_id, rows = state
+    from app.services.carton_asset_targets import opening_purchase_order_ids
+    carried = opening_purchase_order_ids(db, asset)
     kept = {identifier for identifier in source_ids
-        if (order := db.get(CartonOrder, identifier)) and order.supplier_id != supplier_id}
+        if (include_opening and identifier in carried)
+        or (order := db.get(CartonOrder, identifier)) and order.supplier_id != supplier_id}
     from app.services.carton_mark_assets import purchase_target
-    return kept | {row['id'] for row in rows if purchase_target(row)}
+    chosen = {row['id'] for row in rows if purchase_target(row)}
+    if not include_opening:
+        chosen -= carried - source_ids
+    return kept | chosen
 
 
 def display_targets(db, asset, rows):
@@ -118,7 +124,14 @@ def display_targets(db, asset, rows):
         return rows
     supplier_id, selected = state
     # Upstream schedule links remain intact even when the supplier changes its orders.
-    return [row for row in rows if row['kind'] == 'SCHEDULE' or row.get('supplier_id') != supplier_id] + selected
+    from app.services.carton_asset_targets import opening_purchase_order_ids, target_key
+    carried = opening_purchase_order_ids(db, asset)
+    kept = {target_key(row): row for row in rows if (
+        row['kind'] == 'SCHEDULE' or row.get('supplier_id') != supplier_id or row['id'] in carried
+    )}
+    for row in selected:
+        kept.setdefault(target_key(row), row)
+    return list(kept.values())
 
 
 def share_recipients(db, user, factory_ids):

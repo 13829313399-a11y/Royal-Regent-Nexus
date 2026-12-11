@@ -1,4 +1,4 @@
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { reactive } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Component from '../CartonPriceCorrections.vue'
@@ -17,6 +17,35 @@ async function proposal(w: ReturnType<typeof mount>, amount = '3.123456') { awai
 beforeEach(() => { vi.resetAllMocks(); identity.currentUser = { id: 'warehouse' }; identity.authorizationVersion = 1; mocks.can.mockReturnValue(true); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-21T03:00:00Z')); vi.mocked(api.workspace).mockResolvedValue(correctionWorkspace()); vi.mocked(api.detail).mockResolvedValue(correctionRow()); vi.mocked(api.preview).mockResolvedValue({ ...correctionRow(), impact: correctionImpact() }); vi.mocked(api.act).mockResolvedValue(correctionRow({ status: 'APPLIED', revision: 3, current_unit_price: '3', current_cost_unit_price: '3', allowed_actions: ['PROPOSE'] })); vi.mocked(pendingPriceCorrection).mockReturnValue(null) })
 afterEach(() => vi.useRealTimers())
 describe('three-role receipt price correction', () => {
+  it('opens the exact list batch in a separate dialog while retaining the list', async () => {
+    warehouse()
+    const w = mount(Component, {
+      props: { factoryId: 'huaxing', internal: true, batchDialog: true },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await w.get('[aria-label="核对价格批次 LINE1"]').trigger('click')
+    await flushPromises()
+    const dialog = new DOMWrapper(document.body).get('[role="dialog"]')
+    expect(dialog.get('[aria-label="单价更正批次详情"]').exists()).toBe(true)
+    expect(dialog.find('[aria-label="收料价格更正清单"]').exists()).toBe(false)
+    await dialog.findAll('button').find(button => button.text() === '关闭批次详情')!.trigger('click')
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    expect(w.get('[aria-label="收料价格更正清单"]').exists()).toBe(true)
+    expect(api.act).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('opens a receipt line directly without loading or showing the list', async () => {
+    warehouse()
+    const w = mount(Component, { props: { factoryId: 'huaxing', internal: true, detailOnly: true, receiptLineId: 'LINE1' } })
+    await flushPromises()
+    expect(api.detail).toHaveBeenCalledWith(true, 'LINE1', 'huaxing', expect.any(AbortSignal))
+    expect(api.workspace).not.toHaveBeenCalled()
+    expect(w.get('[aria-label="单价更正批次详情"]').exists()).toBe(true)
+    w.unmount()
+  })
+
   it('lets warehouse propose exact receipt-line decimal evidence while withholding supervisor and supplier actions', async () => {
     warehouse(); const w = await opened(); await proposal(w)
     expect(button(w, '预览成本与账单影响')).toBeUndefined(); expect(button(w, '确认本批新价')).toBeUndefined(); expect(w.find('[aria-label="主管成本与账单预览"]').exists()).toBe(false)

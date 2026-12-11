@@ -9,7 +9,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from app.services.carton_schedule_summary import EffectiveSchedule, check_version, displayed, point, priority_key, summary_version
+from app.services.carton_schedule_summary import WORK_QUEUES, EffectiveSchedule, check_version, displayed, point, priority_key, summary_version
 from app.services.carton_schedule_display_evidence import field_reason
 
 
@@ -19,10 +19,11 @@ COLUMNS = (
     ("验货期", 23), ("客户走货期", 23), ("下单状态与变动说明", 48), ("关联采购单号", 40),
     ("来源文件", 36), ("原表页", 22), ("原表行号", 12), ("来源批次 ID", 40), ("折叠旧批次数", 14), ("来源摘要", 42), ("字段核对", 52),
 )
-QUEUE_NAMES = {"ATTENTION": "当前需处理", "DATA_ISSUE": "原表缺资料", "FUTURE": "后续待安排", "ORDERED": "已下单／历史"}
+QUEUE_NAMES = {"ATTENTION": "当前需处理", "DATA_ISSUE": "仅原表核对", "FUTURE": "后续待安排", "ORDERED": "已下单／历史"}
 SECTION_NAMES = {"PENDING": "待下单", "SHIPPED": "已走货", "CANCELLED": "退单"}
 TOTAL_TITLE = "全厂总表"
 UNBOUND_TITLE = "未绑定客户"
+AUDIT_TITLE = "原表核对"
 INVALID_SHEET_NAME = re.compile(r"[\\/*?:\[\]]")
 HEADER_FILL = PatternFill("solid", fgColor="0F766E")
 HEADER_FONT = Font(bold=True, color="FFFFFF")
@@ -94,25 +95,32 @@ def write_sheet(book, title, rows, columns=COLUMNS):
 
 def schedule_workbook(effective, context, *, refs=None, expected_version=""):
     customers = defaultdict(list)
-    all_rows, evidence = [], []
+    all_rows, evidence, audit_rows = [], [], []
     items = displayed(effective, context, refs)
     check_version(summary_version(effective, context, items), expected_version)
     for item in sorted(items, key=priority_key):
         row = export_values(item)
-        all_rows.append(row)
-        customers[EffectiveSchedule.customer_code(item.source.row)].append(row)
+        if item.queue in WORK_QUEUES:
+            all_rows.append(row)
+            customers[EffectiveSchedule.customer_code(item.source.row)].append(row)
+        else:
+            audit_rows.append(row)
         if item.folded:
             sheet, number = point(item.source.row)
             representative = f"{item.source.batch.id}/{sheet}/{number}"
             evidence.append((representative, "代表行", *export_values(item, member=True)))
-            evidence.extend((representative, "旧批次成员", *export_values(old, member=True)) for old in item.folded)
+            candidate_points = {(row["batch_id"], row["source_sheet"], row["source_row"]) for row in item.possible_revisions}
+            evidence.extend((representative, "待核对候选" if (old.source.batch.id, *point(old.source.row)) in candidate_points
+                             else "旧批次成员", *export_values(old, member=True)) for old in item.folded)
 
     book = Workbook(write_only=True)
     write_sheet(book, TOTAL_TITLE, all_rows)
     evidence_title = "折叠成员证据"
     if refs is not None:
         write_sheet(book, evidence_title, evidence, (("代表行坐标", 54), ("成员类型", 16), *COLUMNS))
-    used = {TOTAL_TITLE.casefold(), UNBOUND_TITLE.casefold(), evidence_title.casefold()}
+    if audit_rows:
+        write_sheet(book, AUDIT_TITLE, audit_rows)
+    used = {title.casefold() for title in (TOTAL_TITLE, UNBOUND_TITLE, evidence_title, AUDIT_TITLE)}
     for code in sorted(customers, key=lambda c: (not c, customers[c][0][0].casefold(), c)):
         rows = customers[code]
         write_sheet(book, sheet_title(rows[0][0], used) if code else UNBOUND_TITLE, rows)

@@ -4,7 +4,7 @@ import json
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app.models.carton_mark import CartonMarkAsset
+from app.models.carton_mark import CartonMarkAsset, CartonMarkTemplate
 from app.models.carton_procurement import CartonAuditEvent, CartonOrder, CartonPurchaseOrderIssue
 from app.models.carton_supplier_portal import SupplierAttachment
 from app.services import carton_asset_targets as targets, carton_mark_assets as assets
@@ -112,19 +112,185 @@ def issue_pins(db, asset, order_id):
     return pins
 
 
-def listing(db, user, factory, ctx, supplier, *, identifier=None):
+def open_issued_purchase(order, issue_id):
+    return bool(issue_id and order and order.status in {'PENDING_SUPPLIER', 'PARTIALLY_RECEIVED'})
+
+
+def confirmed_original(db, asset, order):
+    from app.services import carton_mark_asset_workflow as lifecycle
+
+    if lifecycle.current(db, asset).confirmed_at:
+        return True
+    reviews = db.scalars(select(CartonMarkTemplate.check_result_json).where(
+        CartonMarkTemplate.factory_id == order.factory_id,
+        CartonMarkTemplate.contract_number == order.contract_no,
+        CartonMarkTemplate.item == order.item_no,
+        CartonMarkTemplate.manual_released_at != '',
+    ))
+    for review in reviews:
+        result = json.loads(review)
+        if result.get('review_order_id') == order.id and any(
+            source['id'] == asset.id and source['sha256'] == asset.sha256 for source in result.get('source_assets', [])
+        ):
+            return True
+    return False
+
+
+ISSUED_ORIGINAL = 'CARTON_MARK_ISSUE_ORIGINAL_RETAINED'
+
+
+def issued_originals(db, order):
+    """Read immutable order/issue and file evidence saved when a revision is uploaded."""
+    if order is None:
+        return {}
+    scope = db.info.get("carton_asset_listing")
+    cache = scope.setdefault("issued_originals", {}) if scope is not None else {}
+    if order.id not in cache:
+        events = db.scalars(select(CartonAuditEvent).where(
+            CartonAuditEvent.factory_id == order.factory_id, CartonAuditEvent.entity_id == order.id,
+            CartonAuditEvent.entity_type == 'carton_order', CartonAuditEvent.event_type == ISSUED_ORIGINAL,
+        ).order_by(CartonAuditEvent.sequence))
+        cache[order.id] = {(row['revision_asset_id'], row['issue_id']): row
+                           for row in (json.loads(event.detail_json) for event in events)}
+    return cache[order.id]
+
+
+def matches_original_issue(db, asset, order, issue_id):
+    pins = issue_pins(db, asset, order.id)
+    if pins:
+        return issue_id in pins
+    # Before issue-specific targets were stored, the first issue is the only
+    # one an association to the order itself can identify.
+    issue = db.get(CartonPurchaseOrderIssue, issue_id)
+    return bool(issue and issue.order_id == order.id and issue.document_type in {'INITIAL', 'LEGACY_BASELINE'})
+
+
+def original_for_revision(db, asset, order, issue_id, evidence):
+    from app.services import carton_mark_asset_workflow as lifecycle
+
+    seen = set()
+    while asset.id not in seen:
+        seen.add(asset.id)
+        saved = evidence.get((asset.id, issue_id))
+        if saved:
+            original = db.get(CartonMarkAsset, saved['asset_id'])
+            if original and original.factory_id == order.factory_id and original.sha256 == saved['sha256']:
+                return original
+            return None
+        # A recorded revision restriction belongs to its exact issue. A new
+        # issue may use the revision after a fresh, explicit association.
+        if any(key[0] == asset.id for key in evidence):
+            return None
+        parent_id = lifecycle.current(db, asset).previous_asset_id
+        if not parent_id:
+            return None
+        parent = db.get(CartonMarkAsset, parent_id)
+        if not parent or parent.factory_id != order.factory_id or parent.is_archived:
+            return None
+        if ((parent.id, issue_id) not in evidence and matches_original_issue(db, parent, order, issue_id)
+                and order.id in targets.purchase_order_ids(db, parent) and confirmed_original(db, parent, order)):
+            return parent
+        asset = parent
+    return None
+
+
+def record_revision_originals(db, user, asset, parent):
+    """Keep the exact original used by each already-issued, still-open order."""
+    for order_id in targets.purchase_order_ids(db, asset):
+        order = db.get(CartonOrder, order_id)
+        if not order or order.factory_id != asset.factory_id:
+            continue
+        issue = portal.latest_issue(db, order)
+        if not issue or not open_issued_purchase(order, issue.id):
+            continue
+        existing = issued_originals(db, order)
+        original = original_for_revision(db, parent, order, issue.id, existing)
+        if original is None and order_id in targets.purchase_order_ids(db, parent):
+            if matches_original_issue(db, parent, order, issue.id) and confirmed_original(db, parent, order):
+                original = parent
+        if original is not None:
+            procurement._audit(db, user, order.factory_id, ISSUED_ORIGINAL, 'carton_order', order.id, dict(
+                revision_asset_id=asset.id, issue_id=issue.id, asset_id=original.id, sha256=original.sha256))
+
+
+def revision_would_replace_issued_original(db, asset, order, issue_id, *, evidence=None):
+    """Do not turn review lineage into authority to use a revision on an existing issue."""
+    if not order or not issue_id:
+        return False
+    evidence = issued_originals(db, order) if evidence is None else evidence
+    if (asset.id, issue_id) in evidence:
+        return True
+    return open_issued_purchase(order, issue_id) and original_for_revision(db, asset, order, issue_id, evidence) is not None
+
+
+def latest_reviewed_revision(db, user, original, supplier, lineage):
+    from app.services import carton_asset_access as access
+
+    candidates = []
+    assets_by_id, states = lineage
+    for identifier, state in states.items():
+        if state.version <= states[original.id].version:
+            continue
+        previous = state.previous_asset_id
+        seen = {identifier}
+        while previous in states and previous not in seen:
+            if previous == original.id:
+                candidates.append((identifier, state.version))
+                break
+            seen.add(previous)
+            previous = states[previous].previous_asset_id
+    if not candidates:
+        return None
+    released = set()
+    approvals = select(CartonMarkTemplate.check_result_json, CartonAuditEvent.detail_json).outerjoin(
+        CartonAuditEvent, (CartonAuditEvent.factory_id == CartonMarkTemplate.factory_id)
+        & (CartonAuditEvent.entity_type == 'carton_mark_template')
+        & (CartonAuditEvent.entity_id == CartonMarkTemplate.id)
+        & (CartonAuditEvent.event_type == 'CARTON_MARK_TEMPLATE_CREATED'),
+    ).where(CartonMarkTemplate.factory_id == original.factory_id, CartonMarkTemplate.is_archived.is_(False),
+            (CartonMarkTemplate.manual_released_at != '') | (CartonMarkTemplate.check_status == '核对通过'))
+    for raw, event in db.execute(approvals):
+        result = json.loads(raw)
+        released.update((source['id'], source['sha256']) for source in result.get('source_assets', ()))
+        if event:
+            context = json.loads(event).get('supplier_context') or {}
+            for file_type in ('excel', 'pdf'):
+                released.add((context.get(f'{file_type}_asset_id'), context.get(f'{file_type}_sha256')))
+    for identifier, version in sorted(candidates, key=lambda candidate: candidate[1], reverse=True):
+        revision = assets_by_id.get(identifier)
+        if revision is None or (revision.id, revision.sha256) not in released:
+            continue
+        # Viewing the revision follows the same source authorization as a direct
+        # URL. Order membership alone never grants access to this new file.
+        if not access.visible(db, user, revision, supplier=supplier, view_factory=original.factory_id):
+            continue
+        try:
+            legacy_origin_access(db, user, revision, supplier)
+        except HTTPException as exc:
+            if exc.status_code not in (403, 404):
+                raise
+            continue
+        return dict(id=revision.id, file_name=revision.file_name, version=version)
+    return None
+
+
+def listing(db, user, factory, ctx, supplier, *, identifier=None, as_asset=False):
     from app.services import carton_asset_access as access, carton_asset_quick as quick
-    from app.services import carton_mark_sharing as sharing
+    from app.services import carton_mark_asset_workflow as lifecycle, carton_mark_sharing as sharing
     origin = source(db, user, factory, ctx, supplier)
     query = select(CartonMarkAsset).where(CartonMarkAsset.factory_id == factory,
         CartonMarkAsset.is_archived.is_(False), CartonMarkAsset.recognition_source != 'materials_folder',
         CartonMarkAsset.asset_purpose == 'MATERIAL')
+    materials = query
     if 'ids' in origin:
         query = query.where(CartonMarkAsset.id.in_(origin['ids']))
     if identifier is not None:
         query = query.where(CartonMarkAsset.id == identifier)
     supplier_legacy = None
+    evidence = issued_originals(db, origin['order']) if ctx.source == 'MAIN' else {}
+    retained = {(row['asset_id'], row['sha256']) for row in evidence.values() if row['issue_id'] == origin.get('issue')}
     items = []
+    lineage = None
     for asset in db.scalars(query.order_by(CartonMarkAsset.created_at.desc(), CartonMarkAsset.id)):
         if not access.visible(db, user, asset, supplier=supplier, view_factory=factory):
             continue
@@ -134,25 +300,49 @@ def listing(db, user, factory, ctx, supplier, *, identifier=None):
             if asset.id not in supplier_legacy:
                 continue
         if ctx.source == 'MAIN':
-            linked = supplier_legacy[asset.id] if supplier and not asset.owner_department else targets.purchase_order_ids(db, asset)
-            if not origin['historical'] and ctx.id not in linked:
-                continue
-            pins = issue_pins(db, asset, ctx.id)
-            if (pins or origin['historical']) and pins != {origin['issue']}:
-                continue
+            is_retained = (asset.id, asset.sha256) in retained
+            if not is_retained:
+                linked = supplier_legacy[asset.id] if supplier and not asset.owner_department else targets.purchase_order_ids(db, asset)
+                if not origin['historical'] and ctx.id not in linked:
+                    continue
+                pins = issue_pins(db, asset, ctx.id)
+                if (pins or origin['historical']) and origin['issue'] not in pins:
+                    continue
+                if lifecycle.current(db, asset).previous_asset_id and revision_would_replace_issued_original(
+                    db, asset, origin['order'], origin['issue'], evidence=evidence
+                ):
+                    continue
+            else:
+                pins = {origin['issue']}
         if not supplier and not asset.owner_department:
             try:
                 legacy_origin_access(db, user, asset)
                 sharing.ensure_asset_access(db, user, asset)
             except HTTPException:
                 continue
-        if identifier is not None:
+        if identifier is not None and as_asset:
             return asset
         item = quick.output(db, user, asset, supplier=supplier, view_factory=factory, supplier_candidates=[])
         # Display only the resource verified above; global collaboration targets may be unrelated.
         item['targets'] = []
         if ctx.source == 'MAIN':
             item['linked_document_no'] = origin['document_no'] if pins else ''
+            old_confirmed = (item['workflow']['status'] == 'HISTORY' and item['workflow']['superseded_by_asset_id']
+                             and open_issued_purchase(origin['order'], origin['issue']) and confirmed_original(db, asset, origin['order']))
+            if not origin['historical'] and (is_retained or old_confirmed):
+                item['issued_original'] = True
+            if (not origin['historical'] and open_issued_purchase(origin['order'], origin['issue'])
+                    and (is_retained or matches_original_issue(db, asset, origin['order'], origin['issue']))
+                    and (is_retained or old_confirmed or confirmed_original(db, asset, origin['order']))):
+                if lineage is None:
+                    all_assets = {row.id: row for row in db.scalars(materials)}
+                    lineage = all_assets, lifecycle.states(db, factory, all_assets.keys())
+                if asset.id in lineage[1]:
+                    latest = latest_reviewed_revision(db, user, asset, supplier, lineage)
+                    if latest:
+                        item['latest_reviewed_revision'] = latest
+        if identifier is not None:
+            return item
         items.append(item)
     if identifier is not None:
         raise HTTPException(404, '本单没有可访问的这份资料')
@@ -190,7 +380,7 @@ def legacy_origin_access(db, user, asset, supplier=None):
         visible = portal._supplier_mark_assets(db, user, asset.factory_id, asset_ids=[asset.id])
         if not visible:
             raise HTTPException(404, '历史原件未向本供应商开放')
-        bindings = {link.order_id for link in asset.order_bindings}
+        bindings = {link.order_id for link in asset.order_bindings} | targets.opening_purchase_order_ids(db, asset)
         if asset.bound_order_id:
             bindings.add(asset.bound_order_id)
         special = sharing.current(db, asset).get('special_orders', [])

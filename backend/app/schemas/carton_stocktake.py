@@ -30,6 +30,13 @@ class StocktakeAction(BaseModel):
     reason: str = Field(default="", max_length=1000)
 
 
+class PostedStocktakeReview(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    factory_id: str = Field(min_length=1, max_length=64)
+    expected_revision: int = Field(ge=1)
+    conclusion: str = Field(min_length=1, max_length=4000)
+
+
 class StocktakePolicyUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     factory_id: str = Field(min_length=1, max_length=64)

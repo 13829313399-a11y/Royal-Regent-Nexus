@@ -1,3 +1,4 @@
+from app.services import carton_mark_model as model
 """Reusable layouts must preserve row, face and DC provenance."""
 import io
 import json
@@ -47,7 +48,7 @@ def test_bound_layout_refuses_unsafe_row_and_column_bindings(change):
     if change=='different_row_value':raw['layouts'][0]['panels'][0]['fields'].append(dict(label_id=None,source_ids=[ids['E2']],role='normal'))
     if change=='duplicate':raw['records']*=2
     if change=='fake_variant':raw['records'][0]['variant_id']='invented'
-    with pytest.raises(flow.pilot.PilotError):flow.validate(compact.expand(json.dumps(raw),src),src,review_mode=True)
+    with pytest.raises(model.ReadError):flow.validate(compact.expand(json.dumps(raw),src),src,review_mode=True)
 
 
 def test_dc_variants_select_only_nonzero_native_rows_and_own_carton_count():
@@ -63,7 +64,7 @@ def test_dc_variants_select_only_nonzero_native_rows_and_own_carton_count():
     assert [(r.row_id,r.variant_id) for r in result.records]==[('Data!row:2',ids['H1']),('Data!row:3',ids['I1'])]
     assert [r.panels[0].fields[-1].parts[0].value for r in result.records]==['4','2']
     raw['records'].pop()
-    with pytest.raises(flow.pilot.PilotError):flow.validate(compact.expand(json.dumps(raw),src),src,review_mode=True)
+    with pytest.raises(model.ReadError):flow.validate(compact.expand(json.dumps(raw),src),src,review_mode=True)
 
 
 def test_repeated_traditional_and_stacked_face_headers_have_bounded_regions():
@@ -133,7 +134,7 @@ def test_native_print_blocks_require_complete_unique_po_and_barcode_matching():
 
 
 def test_linked_layout_uses_printed_sku_and_keeps_logo_only_front():
-    from app.services.carton_mark_ai_pilot import Evidence
+    from app.services.carton_mark_model import Evidence
     from app.services.carton_mark_bound_sources import linked
     def cell(key,location,text):return Evidence(id=key,kind='current_cell',location=location,text=text)
     cells=[cell('E1','Data!A1','PO'),cell('E2','Data!B1','ITEM NO.'),cell('E3','Data!C1','SKU NO.'),cell('E4','Data!D1','Case Pack'),

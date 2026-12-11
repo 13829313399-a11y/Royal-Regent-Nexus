@@ -249,7 +249,7 @@ def test_scoped_read_only_account_exports_but_cannot_post_writes(monkeypatch, re
 
 def test_monthly_submit_and_export_require_read_despite_finance_permissions(actors):
     from sqlalchemy import select
-    from app.api.carton_procurement import _ensure_permission
+    from app.api.carton_procurement_access import _ensure_permission
     from app.db import SessionLocal
     from app.models.auth import AuthPermission, AuthUser, AuthUserPermissionOverride
     from app.services.auth import authorization_decision, build_auth_context

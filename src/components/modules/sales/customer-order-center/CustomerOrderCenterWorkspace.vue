@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CartonHuakangBScheduleDialog from '@/components/CartonHuakangBScheduleDialog.vue'
 import CustomerPOPrices from './CustomerPOPrices.vue'
 import { appendOrderFiles } from '@/lib/customerOrderFiles'
 import { isCuttingPoTestBridgeEnabled } from '@/features/cutting-operations/poTestBridge'
@@ -584,6 +585,7 @@ const emit = defineEmits<{
   'close-order': []
 }>()
 
+const huakangBOpen = ref(false)
 const poInput = ref<HTMLInputElement | null>(null)
 const scheduleInput = ref<HTMLInputElement | null>(null)
 function formatLocalDate(date: Date) {
@@ -2063,6 +2065,9 @@ onBeforeUnmount(() => {
       <span v-if="warehouseSync.state === 'error' && warehouseRetry">可补发本次定稿。已保存的订单无需再次保存。</span>
       <button v-if="warehouseSync.state === 'error' && warehouseRetry" type="button" class="button button--secondary" :disabled="fileOperationBusy" @click="retryWarehouseSync">{{ fileOperationLabel || '重试仓库同步' }}</button>
     </p>
+    <button v-if="factoryId === 'huakang-b' && !localOnly && activeSection === 'schedule'" type="button"
+      class="button button--secondary" aria-haspopup="dialog" @click="huakangBOpen = true">同步华康 B 排期</button>
+    <CartonHuakangBScheduleDialog v-if="huakangBOpen && factoryId === 'huakang-b'" origin="business" @close="huakangBOpen = false" />
     <Transition name="order-panel" mode="out-in">
       <section v-if="activeSection === 'dashboard'" key="dashboard" class="order-view" data-testid="order-dashboard">
         <header class="view-heading">

@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { effectiveSchedulePo, scheduleCustomerPo, scheduleDemandSnapshot, scheduleMarkChanges, scheduleMarkState, scheduleQuantityCandidates } from '../scheduleDemand'
 import { scheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
-import { scheduleWorkItem } from '../scheduleWorkViews'
-import { buildBusinessOrderAlerts } from '../businessAlerts'
+import { buildBusinessOrderAlerts } from './dashboardAlertFixture'
 import type { CartonImportPreviewRow, CartonScheduleOrder } from '@/api/cartonProcurement'
 
 const row: CartonImportPreviewRow = { template: 'unified-item', order_type: '正单', contract_no: 'SC', item_no: 'ITEM',
@@ -27,8 +26,6 @@ describe('weekly demand acknowledgements', () => {
     const reminder = scheduleOrderReminder(changed, { today: '2026-10-10', leadDays: 3, productionDays: 7,
       marked: true, orderCount: 0, markChanges: scheduleMarkChanges(changed, frozen) })!
     expect(reminder).toMatchObject({ state: 'CHANGE_REVIEW', attention: true })
-    const work = scheduleWorkItem({ scheduleSection: 'PENDING' } as never, { category: 'ORDERED', result: reminder.label, reminder, source: changed })
-    expect(work.attention).toBe(true)
     expect(scheduleMarkChanges(changed, { ...frozen, demand_snapshot: scheduleDemandSnapshot(changed) })).toEqual([])
   })
   it('keeps unverifiable historical acknowledgements off the actionable list', () => {

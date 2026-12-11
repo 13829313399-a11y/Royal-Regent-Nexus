@@ -2,6 +2,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, ConfigDict
 
 TargetScope = Literal['ALL', 'PENDING_SCHEDULE', 'ORDERS', 'WAREHOUSE']
+AssociationTargetScope = TargetScope | Literal['OPENING_PURCHASES']
 
 
 class Target(BaseModel):
@@ -48,7 +49,7 @@ class Upload(BaseModel):
 class Associate(BaseModel):
     model_config = ConfigDict(extra='forbid')
     revision: int = Field(ge=1)
-    target_scope: TargetScope = 'ALL'
+    target_scope: AssociationTargetScope = 'ALL'
     request_id: str = Field(min_length=8,max_length=96,pattern=r'^[A-Za-z0-9_-]+$')
     target: Target | None = None
     targets: list[Target] = Field(default_factory=list, max_length=100)

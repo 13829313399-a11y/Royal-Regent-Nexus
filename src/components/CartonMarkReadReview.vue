@@ -10,10 +10,6 @@ const checked = ref<string[]>([]), paper = ref(props.review.paper), orientation 
 const omissions = ref<string[]>([]), additions = ref<MarkReviewAddition[]>([])
 const target = ref('0:front'), newLabel = ref(''), newValue = ref(''), sourceChoice = ref(''), sourceSearch = ref('')
 const sourceAsBarcode = ref(false)
-const ignoredChanges = ref<number[]>([])
-function toggleChange(index: number) {
-  ignoredChanges.value = ignoredChanges.value.includes(index) ? ignoredChanges.value.filter(i => i !== index) : [...ignoredChanges.value, index].sort((a, b) => a - b)
-}
 const graphics = reactive<MarkGraphicSelection[]>(props.review.records.flatMap((r, index) => (['front', 'side'] as const).map(face => {
   const panel = r.panels.find(p => p.face === face)
   return { record: index, face, logo: panel?.logo ?? false, symbols: [...(panel?.symbols ?? [])] }
@@ -28,8 +24,8 @@ const issues = computed(() => props.review.issues ?? fields.filter(f => f.placeh
 const pendingIssues = computed(() => issues.value.filter(i => !i.field_ids.length || !i.field_ids.every(id => props.applied?.edits[id]?.trim())))
 const visibleIssues = computed(() => showAllIssues.value ? pendingIssues.value : pendingIssues.value.slice(0, 6))
 const issueFields = (ids: string[]) => fields.filter(f => ids.includes(f.id) && !omissions.value.includes(f.id))
-const changeSet = computed<MarkReviewEdits>(() => ({ edits: changed.value, reviewed_notes: checked.value, paper: paper.value, orientation: orientation.value, additions: additions.value, omissions: omissions.value, graphics: changedGraphics.value, include_sources: false, ...(props.review.customer_template ? { ignored_changes: ignoredChanges.value } : {}) }))
-const dirty = computed(() => JSON.stringify(changeSet.value) !== JSON.stringify({ edits: props.applied?.edits ?? {}, reviewed_notes: props.applied?.reviewed_notes ?? [], paper: props.applied?.paper ?? props.review.paper, orientation: props.applied?.orientation ?? props.review.orientation, additions: props.applied?.additions ?? [], omissions: props.applied?.omissions ?? [], graphics: props.applied?.graphics ?? [], include_sources: false, ...(props.review.customer_template ? { ignored_changes: props.applied?.ignored_changes ?? [] } : {}) }))
+const changeSet = computed<MarkReviewEdits>(() => ({ edits: changed.value, reviewed_notes: checked.value, paper: paper.value, orientation: orientation.value, additions: additions.value, omissions: omissions.value, graphics: changedGraphics.value, include_sources: false }))
+const dirty = computed(() => JSON.stringify(changeSet.value) !== JSON.stringify({ edits: props.applied?.edits ?? {}, reviewed_notes: props.applied?.reviewed_notes ?? [], paper: props.applied?.paper ?? props.review.paper, orientation: props.applied?.orientation ?? props.review.orientation, additions: props.applied?.additions ?? [], omissions: props.applied?.omissions ?? [], graphics: props.applied?.graphics ?? [], include_sources: false }))
 function add(source = false) {
   const [record, face] = target.value.split(':')
   if (source ? !sourceChoice.value : !newValue.value.trim()) return
@@ -45,12 +41,6 @@ function add(source = false) {
       <p class="mt-1 text-sm leading-6 text-slate-500">已整理 {{ review.records.length }} 组箱唛。{{ pendingIssues.length ? '只列出需补填或有歧义的项目，不用逐条勾选全部备注。' : '暂无需补填的字段，请查看下方预览；特殊制版要求仍需对照原稿。' }}修改后更新预览，不重新调用 API。</p>
     </div>
     <p v-if="review.mode === 'needs_mapping'" role="status" class="rounded-lg bg-amber-50 p-3 text-sm leading-6 text-amber-900">原稿已读取，但 AI 排版建议未通过核验。下面是按原生单元格整理的待核对内容，可以选择字段、补充内容及调整正侧唛；这不算 AI 自动排版成功。</p>
-    <p v-if="review.confirmed_template" role="status" class="rounded-lg bg-teal-50 p-3 text-sm leading-6 text-teal-900">采用 {{ review.confirmed_template.name }} V{{ review.confirmed_template.version }}。正侧唛左右排版；尺寸按宽×长×高（CM）填写，毛重带 KG，补充一次自动同步两面。认证章需按本单纸箱确认。</p>
-    <div v-if="review.customer_template" role="status" class="rounded-lg bg-teal-50 p-3 text-sm leading-6 text-teal-900">
-      <p>采用 {{ review.customer_template.name }} V{{ review.customer_template.version }}。下面的修改仅用于本次原稿，不会覆盖通用模板。</p>
-      <div v-if="review.order_changes?.length" aria-label="本单特殊修改" class="mt-2 space-y-2"><label v-for="(change, index) in review.order_changes" :key="index" class="flex items-start gap-2"><input type="checkbox" :checked="!ignoredChanges.includes(index)" :disabled="busy" :aria-label="`采用本单修改 ${index + 1}`" class="mt-1.5 shrink-0" @change="toggleChange(index)"><span>第 {{ change.record + 1 }} 组{{ change.face === 'front' ? '正唛' : '侧唛' }}：{{ change.summary }}（备注 {{ change.note_ids.join('、') }}）</span></label></div>
-      <p v-else>未自动采用额外版式修改，请查看原稿备注中的待确认项。</p>
-    </div>
     <div v-if="pendingIssues.length" class="space-y-3" aria-label="需要确认的项目">
       <article v-for="(issue, i) in visibleIssues" :key="`${issue.kind}:${i}`" class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
         <p class="font-medium leading-6 text-amber-900">{{ issue.message }}</p>
@@ -75,7 +65,7 @@ function add(source = false) {
             <span class="font-medium">{{ field.label }}</span><span v-if="field.placeholder" class="ml-2 text-amber-700">需要补充</span>
             <textarea v-model="values[field.id]" :aria-label="`第${index + 1}组${panel.face === 'front' ? '正唛' : '侧唛'} ${field.label}`" :disabled="busy || field.locked" :rows="field.value.length > 80 ? 3 : 1" maxlength="2000" class="mt-1 block w-full rounded-lg border bg-white p-2 leading-6 disabled:bg-slate-50 disabled:text-slate-600" />
             <span class="mt-1 block break-all text-xs leading-5 text-slate-500">来源：{{ field.sources.join('、') }}<template v-if="values[field.id]?.trim() !== field.value"> · 原文：{{ field.value }} · 本次人工补充</template><template v-if="field.locked"> · PO 身份取原稿</template></span>
-            <button v-if="!field.locked && !review.confirmed_template" type="button" :disabled="busy" class="mt-1 text-xs text-slate-500 underline" @click.prevent="omissions.push(field.id)">从箱面移除，保留原文</button>
+            <button v-if="!field.locked" type="button" :disabled="busy" class="mt-1 text-xs text-slate-500 underline" @click.prevent="omissions.push(field.id)">从箱面移除，保留原文</button>
           </label>
           <div v-for="(bar, b) in panel.barcodes" :key="b" class="rounded-lg bg-slate-50 p-3 text-sm leading-6">
             <p class="break-all font-medium">条码 {{ bar.value }}</p><p class="text-slate-500">{{ bar.kind }} · 条形区域 {{ bar.width_mm }} × {{ bar.height_mm }} mm<template v-if="bar.frame === 'box'"> · 黑框</template></p>
@@ -83,7 +73,7 @@ function add(source = false) {
         </section>
       </div>
     </details>
-    <details v-if="!review.confirmed_template" class="rounded-lg border p-3 sm:p-4">
+    <details class="rounded-lg border p-3 sm:p-4">
       <summary class="cursor-pointer font-semibold">核对品牌标志和搬运图案</summary>
       <p class="mt-2 text-xs leading-5 text-slate-500">请对照原图明确选择。ZURU 使用已确认素材，其他三个图案使用标准示意；这里的明确选择会另列为本次补充，不表示图片已被完整理解。</p>
       <div class="mt-3 grid gap-4 sm:grid-cols-2">
@@ -95,7 +85,7 @@ function add(source = false) {
       </div>
       <p v-if="!review.logo_available" class="mt-2 text-xs text-slate-500">原稿未提供可核实的 ZURU 品牌依据，未开放自动采用品牌素材；其他标志请对照原稿处理。</p>
     </details>
-    <details v-if="!review.confirmed_template" class="rounded-lg border p-3 sm:p-4">
+    <details class="rounded-lg border p-3 sm:p-4">
       <summary class="cursor-pointer font-semibold">添加原稿字段或本次补充</summary>
       <div class="mt-3 space-y-3 text-sm">
         <label class="block">添加到<select v-model="target" :disabled="busy" aria-label="补充字段的箱面" class="mt-1 block w-full rounded-lg border bg-white p-2"><template v-for="(_, index) in review.records" :key="index"><option :value="`${index}:front`">第 {{ index + 1 }} 组正唛</option><option :value="`${index}:side`">第 {{ index + 1 }} 组侧唛</option></template></select></label>

@@ -10,8 +10,6 @@ import {
   type CartonMarkAutoCheckResponse,
   type CartonMarkComparisonItem,
   type CartonMarkCustomer,
-  type CartonMarkDocumentContentComparison,
-  type CartonMarkDocumentContentCheckResponse,
   type CartonMarkTemplateDocumentKind,
   type CartonMarkTemplateRecordResponse,
 } from '@/api/cartonMark'
@@ -20,103 +18,14 @@ import CartonMarkCustomerRecognition from '@/components/modules/qa/CartonMarkCus
 import type { ProductionFactoryContextId } from '@/data/enterpriseMock'
 import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
-import {
-  clampRatio,
-  cropImageBlob,
-  getContainedImageFrame,
-  isUsableCropSelection,
-  normalizeCropSelection,
-  rotateImageBlob,
-  type NormalizedCropSelection,
-} from '@/lib/imageCrop'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
-
-interface CartonMarkTemplateRecord {
-  id: string
-  factoryId: ProductionFactoryContextId
-  factoryName: string
-  customerName: string
-  po: string
-  item: string
-  contractNumber: string
-  fileName: string
-  fileSize: number
-  uploadedAt: string
-  version: number
-  pdfUrl?: string
-  fileBlob?: Blob
-  excelFileName?: string
-  excelFileSize?: number
-  excelUrl?: string
-  documentCheckResult?: CartonMarkDocumentContentCheckResponse
-  documentCheckErrorMessage?: string
-  documentCheckedAt?: string
-  checkStatus: string
-  qcReady: boolean
-  createdByName: string
-  manualReleased: boolean
-  manualReleaseReason: string
-  manualReleaseSourceStatus: string
-  manualReleasedByName: string
-  manualReleasedAt: string
-}
-
-interface CartonMarkPhotoRecord {
-  server?: CartonMarkQcRecord
-  id: string
-  templateId: string
-  factoryId: ProductionFactoryContextId
-  factoryName: string
-  customerName: string
-  po: string
-  item: string
-  contractNumber: string
-  fileName: string
-  fileSize: number
-  uploadedAt: string
-  sequence: number
-  status: string
-  reviewedAt?: string
-  reviewedBy?: string
-  autoCheckResult?: CartonMarkAutoCheckResponse
-  autoCheckErrorMessage?: string
-  autoCheckedAt?: string
-  imageUrl?: string
-  imageBlob?: Blob
-  frontFileName?: string
-  frontFileSize?: number
-  frontImageUrl?: string
-  frontImageBlob?: Blob
-  sideFileName?: string
-  sideFileSize?: number
-  sideImageUrl?: string
-  sideImageBlob?: Blob
-}
-
-interface StoredCartonMarkPhotoRecord extends Omit<CartonMarkPhotoRecord, 'imageUrl' | 'frontImageUrl' | 'sideImageUrl' | 'factoryId' | 'factoryName' | 'contractNumber'> {
-  contractNumber?: string
-  factoryId?: ProductionFactoryContextId
-  factoryName?: string
-}
-
-type CartonMarkPhotoSide = 'front' | 'side'
-type CartonMarkWorkspaceMode = 'warehouse' | 'qa' | 'qc'
-
-interface PhotoCropState {
-  enabled: boolean
-  isDragging: boolean
-  startPoint: { x: number, y: number } | null
-  selection: NormalizedCropSelection | null
-  applied: boolean
-  errorMessage: string
-}
-
-interface LeftLabelFeedback {
-  total: number
-  passed: number
-  issues: CartonMarkComparisonItem[]
-}
+import CartonMarkDocumentComparison from './CartonMarkDocumentComparison.vue'
+import CartonMarkPhotoComparison from './CartonMarkPhotoComparison.vue'
+import CartonMarkReleaseDialog from './CartonMarkReleaseDialog.vue'
+import type { CartonMarkPhotoRecord, CartonMarkPhotoSide, CartonMarkTemplateRecord, CartonMarkWorkspaceMode, StoredCartonMarkPhotoRecord } from './cartonMarkRecords'
+import { useCartonMarkPhotoEditing } from './useCartonMarkPhotoEditing'
+import { getPhotoStatusClass, getDocumentCheckStatusClass, formatDate } from './cartonMarkPresentation'
 
 const DB_NAME = 'rr-carton-mark-library'
 const DB_VERSION = 2
@@ -156,21 +65,6 @@ const selectedPdfAssetId = ref('')
 const librarySelectionGeneration = { pdf: 0, excel: 0 }
 let libraryMetadataGeneration = 0
 const pendingLibraryReads = reactive({ pdf: false, excel: false })
-const selectedFrontPhotoFile = ref<File | null>(null)
-const selectedSidePhotoFile = ref<File | null>(null)
-const selectedFrontBatchFiles = ref<File[]>([])
-const selectedSideBatchFiles = ref<File[]>([])
-const activeFrontBatchPhotoIndex = ref(0)
-const activeSideBatchPhotoIndex = ref(0)
-const croppedBatchPhotoIndexes = reactive<Record<CartonMarkPhotoSide, number[]>>({
-  front: [],
-  side: [],
-})
-const selectedFrontPreviewUrl = ref('')
-const selectedSidePreviewUrl = ref('')
-const frontPreviewImage = ref<HTMLImageElement | null>(null)
-const sidePreviewImage = ref<HTMLImageElement | null>(null)
-const photoPreviewRenderTick = ref(0)
 const fileInput = ref<HTMLInputElement | null>(null)
 const excelFileInput = ref<HTMLInputElement | null>(null)
 const frontPhotoFileInput = ref<HTMLInputElement | null>(null)
@@ -262,20 +156,54 @@ let isPanelMounted = false
 const pdfUrls = new Set<string>()
 const excelUrls = new Set<string>()
 const imageUrls = new Set<string>()
-const photoCropState = reactive<Record<CartonMarkPhotoSide, PhotoCropState>>({
-  front: createPhotoCropState(),
-  side: createPhotoCropState(),
-})
-const isRotatingPhoto = reactive<Record<CartonMarkPhotoSide, boolean>>({
-  front: false,
-  side: false,
-})
-
 const activeFactory = computed(() => appStore.activeProductionFactory)
 const activeFactoryId = computed(() => activeFactory.value.id as ProductionFactoryContextId)
 const isCurrentFactoryTask = (factoryId: ProductionFactoryContextId, generation: number) => (
   activeFactoryId.value === factoryId && factoryGeneration === generation
 )
+const {
+  selectedFrontPhotoFile,
+  selectedSidePhotoFile,
+  selectedFrontBatchFiles,
+  selectedSideBatchFiles,
+  croppedBatchPhotoIndexes,
+  selectedFrontPreviewUrl,
+  selectedSidePreviewUrl,
+  frontPreviewImage,
+  sidePreviewImage,
+  photoPreviewRenderTick,
+  photoCropState,
+  isRotatingPhoto,
+  resetPhotoCropState,
+  setSelectedPhotoFile,
+  getBatchPhotoFiles,
+  setBatchPhotoFiles,
+  setActiveBatchPhotoIndex,
+  getBatchPhotoPositionLabel,
+  canMoveBatchPhoto,
+  isActiveBatchPhotoCropped,
+  resetBatchPhotoCropMarks,
+  showBatchPhotoAt,
+  switchActiveBatchPhoto,
+  enablePhotoCrop,
+  cancelPhotoCrop,
+  startPhotoCrop,
+  movePhotoCrop,
+  finishPhotoCrop,
+  getPhotoCropFrameStyle,
+  getPhotoCropSelectionStyle,
+  handlePhotoPreviewLoad,
+  rotateActiveBatchPhoto,
+  applyPhotoCrop,
+} = useCartonMarkPhotoEditing(
+  () => {
+    const factoryId = activeFactoryId.value
+    const generation = factoryGeneration
+    return () => isPanelMounted && isCurrentFactoryTask(factoryId, generation)
+  },
+  createImageUrl, revokeImageUrl, clearPhotoSelection, photoErrorMessage, photoSuccessMessage,
+)
+
 const isWarehouseWorkspace = computed(() => {
   if (props.workspaceMode) return props.workspaceMode === 'warehouse'
   return String(route.params.department ?? 'qa') === 'pmc-warehouse'
@@ -471,45 +399,8 @@ const photoSubmitLabel = computed(() => {
   if (batchPhotoCount.value > 1) return `开始批量核对（${batchPhotoCount.value} 张）`
   return '上传照片后开始核对'
 })
-const autoCheckComparisons = computed(() => autoCheckResult.value?.comparisons ?? [])
-const frontAutoCheckComparisons = computed(() => {
-  return autoCheckComparisons.value.filter((item) => item.side === 'front')
-})
-const sideAutoCheckComparisons = computed(() => {
-  return autoCheckComparisons.value.filter((item) => item.side === 'side')
-})
-const frontLeftLabelFeedback = computed(() => buildLeftLabelFeedback(frontAutoCheckComparisons.value))
-const sideLeftLabelFeedback = computed(() => buildLeftLabelFeedback(sideAutoCheckComparisons.value))
-const autoCheckExtractionMessages = computed(() => {
-  return (autoCheckResult.value?.extraction ?? []).filter((status) => status.message || !status.ok)
-})
-const autoCheckExtractionWarningMessages = computed(() => {
-  return autoCheckExtractionMessages.value.filter((status) => (
-    !status.ok || status.requires_review || /需复核|无法|失败|未识别/.test(status.message)
-  ))
-})
-const autoCheckExtractionInfoMessages = computed(() => {
-  return autoCheckExtractionMessages.value.filter((status) => (
-    status.ok && !status.requires_review && !/需复核|无法|失败|未识别/.test(status.message)
-  ))
-})
 const autoCheckMatchedPage = computed(() => {
   return (autoCheckResult.value?.extraction ?? []).find((status) => status.matched_page)?.matched_page ?? null
-})
-
-const documentCheckResult = computed(() => documentComparisonRecord.value?.documentCheckResult ?? null)
-const documentCheckExtractionMessages = computed(() => {
-  return (documentCheckResult.value?.extraction ?? []).filter((status) => status.message || !status.ok)
-})
-const documentCheckExtractionWarningMessages = computed(() => {
-  return documentCheckExtractionMessages.value.filter((status) => (
-    !status.ok || /需复核|无法|失败|未识别/.test(status.message)
-  ))
-})
-const documentCheckExtractionInfoMessages = computed(() => {
-  return documentCheckExtractionMessages.value.filter((status) => (
-    status.ok && !/需复核|无法|失败|未识别/.test(status.message)
-  ))
 })
 
 const customerGroups = computed(() => {
@@ -879,16 +770,6 @@ function formatFileSize(size: number) {
   return `${(size / 1024 / 1024).toFixed(1)} MB`
 }
 
-function formatDate(value: string) {
-  return new Intl.DateTimeFormat('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(new Date(value))
-}
-
 function createPdfUrl(blob: Blob) {
   const url = URL.createObjectURL(blob)
   pdfUrls.add(url)
@@ -969,306 +850,6 @@ function createImageUrl(blob: Blob) {
 function revokeImageUrl(url: string) {
   URL.revokeObjectURL(url)
   imageUrls.delete(url)
-}
-
-function createPhotoCropState(): PhotoCropState {
-  return {
-    enabled: false,
-    isDragging: false,
-    startPoint: null,
-    selection: null,
-    applied: false,
-    errorMessage: '',
-  }
-}
-
-function resetPhotoCropState(side: CartonMarkPhotoSide, keepApplied = false) {
-  const state = photoCropState[side]
-  state.enabled = false
-  state.isDragging = false
-  state.startPoint = null
-  state.selection = null
-  state.errorMessage = ''
-  if (!keepApplied) {
-    state.applied = false
-  }
-}
-
-function getPhotoPreviewImage(side: CartonMarkPhotoSide) {
-  return side === 'front' ? frontPreviewImage.value : sidePreviewImage.value
-}
-
-function getSelectedPhotoFile(side: CartonMarkPhotoSide) {
-  return side === 'front' ? selectedFrontPhotoFile.value : selectedSidePhotoFile.value
-}
-
-function setSelectedPhotoFile(side: CartonMarkPhotoSide, file: File) {
-  if (side === 'front') {
-    selectedFrontPhotoFile.value = file
-    if (selectedFrontPreviewUrl.value) {
-      revokeImageUrl(selectedFrontPreviewUrl.value)
-    }
-    selectedFrontPreviewUrl.value = createImageUrl(file)
-    return
-  }
-
-  selectedSidePhotoFile.value = file
-  if (selectedSidePreviewUrl.value) {
-    revokeImageUrl(selectedSidePreviewUrl.value)
-  }
-  selectedSidePreviewUrl.value = createImageUrl(file)
-}
-
-function getBatchPhotoFiles(side: CartonMarkPhotoSide) {
-  return side === 'front' ? selectedFrontBatchFiles.value : selectedSideBatchFiles.value
-}
-
-function setBatchPhotoFiles(side: CartonMarkPhotoSide, files: File[]) {
-  if (side === 'front') {
-    selectedFrontBatchFiles.value = files
-    return
-  }
-
-  selectedSideBatchFiles.value = files
-}
-
-function getActiveBatchPhotoIndex(side: CartonMarkPhotoSide) {
-  return side === 'front' ? activeFrontBatchPhotoIndex.value : activeSideBatchPhotoIndex.value
-}
-
-function setActiveBatchPhotoIndex(side: CartonMarkPhotoSide, index: number) {
-  if (side === 'front') {
-    activeFrontBatchPhotoIndex.value = index
-    return
-  }
-
-  activeSideBatchPhotoIndex.value = index
-}
-
-function getBatchPhotoPositionLabel(side: CartonMarkPhotoSide) {
-  const files = getBatchPhotoFiles(side)
-  if (!files.length) return '未选择图片'
-
-  return `第 ${getActiveBatchPhotoIndex(side) + 1} / ${files.length} 张`
-}
-
-function canMoveBatchPhoto(side: CartonMarkPhotoSide, direction: -1 | 1) {
-  const nextIndex = getActiveBatchPhotoIndex(side) + direction
-  return nextIndex >= 0 && nextIndex < getBatchPhotoFiles(side).length
-}
-
-function isActiveBatchPhotoCropped(side: CartonMarkPhotoSide) {
-  return croppedBatchPhotoIndexes[side].includes(getActiveBatchPhotoIndex(side))
-}
-
-function resetBatchPhotoCropMarks(side: CartonMarkPhotoSide) {
-  croppedBatchPhotoIndexes[side] = []
-}
-
-function markActiveBatchPhotoCropped(side: CartonMarkPhotoSide) {
-  const index = getActiveBatchPhotoIndex(side)
-  if (!croppedBatchPhotoIndexes[side].includes(index)) {
-    croppedBatchPhotoIndexes[side].push(index)
-  }
-}
-
-function showBatchPhotoAt(side: CartonMarkPhotoSide, index: number) {
-  const files = getBatchPhotoFiles(side)
-  const nextFile = files[index]
-  if (!nextFile) return
-
-  clearPhotoSelection(side, false)
-  setActiveBatchPhotoIndex(side, index)
-  setSelectedPhotoFile(side, nextFile)
-  photoPreviewRenderTick.value += 1
-}
-
-function switchActiveBatchPhoto(side: CartonMarkPhotoSide, direction: -1 | 1) {
-  if (!canMoveBatchPhoto(side, direction)) return
-  showBatchPhotoAt(side, getActiveBatchPhotoIndex(side) + direction)
-}
-
-function enablePhotoCrop(side: CartonMarkPhotoSide) {
-  const state = photoCropState[side]
-  state.enabled = true
-  state.isDragging = false
-  state.startPoint = null
-  state.selection = null
-  state.errorMessage = ''
-  photoErrorMessage.value = ''
-  photoSuccessMessage.value = ''
-  photoPreviewRenderTick.value += 1
-}
-
-function cancelPhotoCrop(side: CartonMarkPhotoSide) {
-  resetPhotoCropState(side, true)
-}
-
-function getCropPointFromPointer(event: PointerEvent) {
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  return {
-    x: clampRatio((event.clientX - rect.left) / Math.max(1, rect.width)),
-    y: clampRatio((event.clientY - rect.top) / Math.max(1, rect.height)),
-  }
-}
-
-function startPhotoCrop(event: PointerEvent, side: CartonMarkPhotoSide) {
-  const state = photoCropState[side]
-  if (!state.enabled) return
-
-  event.preventDefault()
-  ;(event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId)
-  const point = getCropPointFromPointer(event)
-  state.isDragging = true
-  state.startPoint = point
-  state.selection = {
-    x: point.x,
-    y: point.y,
-    width: 0,
-    height: 0,
-  }
-}
-
-function movePhotoCrop(event: PointerEvent, side: CartonMarkPhotoSide) {
-  const state = photoCropState[side]
-  if (!state.enabled || !state.isDragging || !state.startPoint) return
-
-  event.preventDefault()
-  state.selection = normalizeCropSelection(state.startPoint, getCropPointFromPointer(event))
-}
-
-function finishPhotoCrop(event: PointerEvent, side: CartonMarkPhotoSide) {
-  const state = photoCropState[side]
-  if (!state.isDragging) return
-
-  movePhotoCrop(event, side)
-  state.isDragging = false
-  state.startPoint = null
-  ;(event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId)
-}
-
-function getPhotoCropFrameStyle(side: CartonMarkPhotoSide) {
-  photoPreviewRenderTick.value
-  const image = getPhotoPreviewImage(side)
-  if (!image) {
-    return {
-      inset: '0px',
-    }
-  }
-
-  const frame = getContainedImageFrame(
-    image.clientWidth,
-    image.clientHeight,
-    image.naturalWidth,
-    image.naturalHeight,
-  )
-
-  return {
-    left: `${frame.left}px`,
-    top: `${frame.top}px`,
-    width: `${frame.width}px`,
-    height: `${frame.height}px`,
-  }
-}
-
-function getPhotoCropSelectionStyle(side: CartonMarkPhotoSide) {
-  const selection = photoCropState[side].selection
-  if (!selection) {
-    return {
-      display: 'none',
-    }
-  }
-
-  return {
-    left: `${selection.x * 100}%`,
-    top: `${selection.y * 100}%`,
-    width: `${selection.width * 100}%`,
-    height: `${selection.height * 100}%`,
-  }
-}
-
-function handlePhotoPreviewLoad() {
-  photoPreviewRenderTick.value += 1
-}
-
-function buildCroppedPhotoFileName(fileName: string) {
-  const dotIndex = fileName.lastIndexOf('.')
-  if (dotIndex <= 0) {
-    return `${fileName}-crop.png`
-  }
-
-  return `${fileName.slice(0, dotIndex)}-crop.png`
-}
-
-function buildRotatedPhotoFileName(fileName: string, direction: 'left' | 'right') {
-  const dotIndex = fileName.lastIndexOf('.')
-  const baseName = dotIndex > 0 ? fileName.slice(0, dotIndex) : fileName
-  return `${baseName}-rotate-${direction}.png`
-}
-
-async function rotateActiveBatchPhoto(side: CartonMarkPhotoSide, degrees: -90 | 90) {
-  const file = getSelectedPhotoFile(side)
-  if (!file || isRotatingPhoto[side]) return
-  const requestedFactoryId = activeFactoryId.value
-  const requestedGeneration = factoryGeneration
-  const requestedIndex = getActiveBatchPhotoIndex(side)
-
-  isRotatingPhoto[side] = true
-  photoErrorMessage.value = ''
-  photoSuccessMessage.value = ''
-  try {
-    const direction = degrees < 0 ? 'left' : 'right'
-    const rotatedFile = await rotateImageBlob(
-      file,
-      degrees,
-      buildRotatedPhotoFileName(file.name, direction),
-    )
-    if (!isPanelMounted || !isCurrentFactoryTask(requestedFactoryId, requestedGeneration)) return
-    const files = [...getBatchPhotoFiles(side)]
-    if (!files[requestedIndex]) return
-    files[requestedIndex] = rotatedFile
-    setBatchPhotoFiles(side, files)
-    if (getActiveBatchPhotoIndex(side) === requestedIndex) {
-      setSelectedPhotoFile(side, rotatedFile)
-      resetPhotoCropState(side, true)
-      photoPreviewRenderTick.value += 1
-    }
-    photoSuccessMessage.value = `${side === 'front' ? '正唛' : '侧唛'}第 ${requestedIndex + 1} 张已${degrees < 0 ? '向左' : '向右'}旋转 90°，将使用旋转后的图片核对。`
-  } catch (error) {
-    if (isPanelMounted && isCurrentFactoryTask(requestedFactoryId, requestedGeneration)) {
-      photoErrorMessage.value = getApiErrorMessage(error)
-    }
-  } finally {
-    isRotatingPhoto[side] = false
-  }
-}
-
-async function applyPhotoCrop(side: CartonMarkPhotoSide) {
-  const state = photoCropState[side]
-  const file = getSelectedPhotoFile(side)
-  if (!file) return
-
-  if (!isUsableCropSelection(state.selection)) {
-    state.errorMessage = '请框选完整箱唛区域后再应用。'
-    return
-  }
-
-  try {
-    const croppedFile = await cropImageBlob(file, state.selection as NormalizedCropSelection, buildCroppedPhotoFileName(file.name))
-    setSelectedPhotoFile(side, croppedFile)
-    const files = [...getBatchPhotoFiles(side)]
-    files[getActiveBatchPhotoIndex(side)] = croppedFile
-    setBatchPhotoFiles(side, files)
-    markActiveBatchPhotoCropped(side)
-    resetPhotoCropState(side)
-    photoCropState[side].applied = true
-    photoSuccessMessage.value = side === 'front'
-      ? '正唛已裁剪为箱唛区域，将使用裁剪图自动核对。'
-      : '侧唛已裁剪为箱唛区域，将使用裁剪图自动核对。'
-    photoPreviewRenderTick.value += 1
-  } catch (error) {
-    state.errorMessage = getApiErrorMessage(error)
-  }
 }
 
 function mapTemplateRecord(record: CartonMarkTemplateRecordResponse, factoryName: string): CartonMarkTemplateRecord {
@@ -2148,123 +1729,6 @@ async function submitBatchPhoto() {
 
 async function rerunAutoCheckForPhoto(photo: CartonMarkPhotoRecord) { await actOnQcPhoto(photo, '重新自动核对') }
 
-function getPhotoStatusClass(status: string) {
-  if (status === '核对通过') {
-    return 'bg-green-50 text-green-700'
-  }
-
-  if (status === '发现异常') {
-    return 'bg-red-50 text-red-700'
-  }
-
-  return 'bg-amber-50 text-amber-700'
-}
-
-function getAutoCheckStatusClass(status: string) {
-  if (status === '核对通过') {
-    return 'border-green-200 bg-green-50 text-green-700'
-  }
-
-  if (status === '发现异常') {
-    return 'border-red-200 bg-red-50 text-red-700'
-  }
-
-  if (status === '未识别') {
-    return 'border-slate-200 bg-slate-50 text-slate-600'
-  }
-
-  return 'border-amber-200 bg-amber-50 text-amber-700'
-}
-
-function getDocumentCheckStatusClass(status: string) {
-  if (status === '核对通过') return 'border-green-200 bg-green-50 text-green-700'
-  if (status === '发现差异') return 'border-red-200 bg-red-50 text-red-700'
-  return 'border-amber-200 bg-amber-50 text-amber-700'
-}
-
-function getDocumentComparisonStatusLabel(status: CartonMarkDocumentContentComparison['status']) {
-  if (status === 'pass') return '一致'
-  if (status === 'changed') return '文字改变'
-  if (status === 'missing') return 'PDF 缺失'
-  if (status === 'unexpected') return 'PDF 多出'
-  if (status === 'review') return '需复核'
-  return '待判断'
-}
-
-function getDocumentComparisonStatusClass(status: CartonMarkDocumentContentComparison['status']) {
-  if (status === 'pass') return 'bg-green-50 text-green-700'
-  if (status === 'changed') return 'bg-red-50 text-red-700'
-  if (status === 'missing' || status === 'unexpected') return 'bg-orange-50 text-orange-700'
-  return 'bg-amber-50 text-amber-700'
-}
-
-function getComparisonStatusLabel(status: CartonMarkComparisonItem['status']) {
-  if (status === 'pass') return '通过'
-  if (status === 'mismatch') return '不一致'
-  if (status === 'missing_expected') return 'PDF 未识别'
-  if (status === 'missing_actual') return '照片未识别'
-  if (status === 'review') return '需复核'
-  return '待判断'
-}
-
-function getComparisonStatusClass(status: CartonMarkComparisonItem['status']) {
-  if (status === 'pass') return 'bg-green-50 text-green-700'
-  if (status === 'mismatch') return 'bg-red-50 text-red-700'
-  if (status === 'missing_expected' || status === 'missing_actual') return 'bg-orange-50 text-orange-700'
-  return 'bg-amber-50 text-amber-700'
-}
-
-function getComparisonScopeLabel(scope: CartonMarkComparisonItem['comparison_scope'] | undefined) {
-  return scope === 'left_label' ? '左侧字段名' : '右侧数值'
-}
-
-function isLeftLabelComparison(item: CartonMarkComparisonItem) {
-  return item.comparison_scope === 'left_label' || item.field_key.startsWith('left_label:')
-}
-
-function buildLeftLabelFeedback(comparisons: CartonMarkComparisonItem[]): LeftLabelFeedback {
-  const leftLabelComparisons = comparisons.filter(isLeftLabelComparison)
-  return {
-    total: leftLabelComparisons.length,
-    passed: leftLabelComparisons.filter((item) => item.status === 'pass').length,
-    issues: leftLabelComparisons.filter((item) => item.status !== 'pass'),
-  }
-}
-
-function getLeftLabelFeedbackText(feedback: LeftLabelFeedback) {
-  if (feedback.total === 0) {
-    return '本次结果尚未返回左侧字段名核验记录；请重新自动核对以生成反馈。'
-  }
-
-  if (feedback.issues.length === 0) {
-    return `已核对 ${feedback.total} 个左侧字段名，均与 PDF 模板一致。`
-  }
-
-  return `已核对 ${feedback.total} 个左侧字段名，其中 ${feedback.passed} 个一致，${feedback.issues.length} 个需要处理。`
-}
-
-function getLeftLabelFeedbackBadge(feedback: LeftLabelFeedback) {
-  if (feedback.total === 0) return '待生成反馈'
-  if (feedback.issues.length === 0) return '左侧字段名一致'
-  return `需处理 ${feedback.issues.length} 项`
-}
-
-function getLeftLabelFeedbackClass(feedback: LeftLabelFeedback) {
-  if (feedback.total === 0) return 'border-amber-200 bg-amber-50 text-amber-800'
-  if (feedback.issues.length > 0) return 'border-red-200 bg-red-50 text-red-800'
-  return 'border-green-200 bg-green-50 text-green-800'
-}
-
-function getLeftLabelFeedbackBadgeClass(feedback: LeftLabelFeedback) {
-  if (feedback.total === 0) return 'bg-amber-100 text-amber-800'
-  if (feedback.issues.length > 0) return 'bg-red-100 text-red-800'
-  return 'bg-green-100 text-green-800'
-}
-
-function formatConfidence(confidence: number) {
-  return `${Math.round(confidence * 100)}%`
-}
-
 async function deletePhotoRecord(photo: CartonMarkPhotoRecord) { await actOnQcPhoto(photo, '作废') }
 async function reviewPhoto(photo: CartonMarkPhotoRecord, status: '核对通过' | '发现异常') { await actOnQcPhoto(photo, status) }
 
@@ -2561,162 +2025,12 @@ async function readPhotoRecordsFromDb() {
           </div>
           <p v-if="documentComparisonRecord.manualReleased" class="mt-3 text-sm text-emerald-800">人工审核通过：{{ documentComparisonRecord.manualReleasedByName }} · {{ formatDate(documentComparisonRecord.manualReleasedAt) }}；依据：{{ documentComparisonRecord.manualReleaseReason }}</p>
         </section>
-        <section
+        <CartonMarkDocumentComparison
           v-if="isWarehouseWorkspace && documentComparisonRecord && !isManualReview(documentComparisonRecord)"
-          class="order-3 rounded-lg border border-slate-200 bg-white p-6 xl:col-span-2"
-        >
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div>
-              <p class="text-xs font-semibold uppercase tracking-[0.18em] text-teal-700">Excel–PDF Check</p>
-              <h2 class="mt-2 text-xl font-semibold tracking-tight text-slate-950">纸箱部文字内容核对结果</h2>
-              <p class="mt-1 text-sm text-slate-600">
-                {{ documentComparisonRecord.customerName }} · 合同：{{ documentComparisonRecord.contractNumber || '未填写' }} · ITEM：{{ documentComparisonRecord.item }}
-              </p>
-              <p v-if="documentComparisonRecord.documentCheckedAt" class="mt-1 text-xs text-slate-500">
-                核对时间：{{ formatDate(documentComparisonRecord.documentCheckedAt) }} · 忽略空间排版及图形内文字，只比较普通业务文字
-              </p>
-            </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <span
-                v-if="documentCheckResult"
-                class="inline-flex h-9 items-center rounded-lg border px-3 text-xs font-semibold"
-                :class="getDocumentCheckStatusClass(documentCheckResult.summary.overall_status)"
-              >
-                {{ documentCheckResult.summary.overall_status }}
-              </span>
-              <button
-                v-if="canUploadTemplate"
-                type="button"
-                :disabled="recheckingDocumentId === documentComparisonRecord.id"
-                class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-200 bg-white px-3 text-xs font-semibold text-amber-700 transition hover:bg-amber-50 disabled:cursor-wait disabled:opacity-60"
-                @click="recheckTemplateRecord(documentComparisonRecord)"
-              >
-                <RefreshCw
-                  class="size-3.5"
-                  :class="recheckingDocumentId === documentComparisonRecord.id ? 'animate-spin' : ''"
-                  aria-hidden="true"
-                />
-                {{ recheckingDocumentId === documentComparisonRecord.id ? '核对中' : '重新核对' }}
-              </button>
-              <button
-                type="button"
-                :disabled="downloadingDocumentKey === `${documentComparisonRecord.id}:source_excel`"
-                class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-teal-200 bg-white px-3 text-xs font-semibold text-teal-700 transition hover:bg-teal-50"
-                @click="openTemplateDocument(documentComparisonRecord, 'source_excel')"
-              >
-                <FileSpreadsheet class="size-3.5" aria-hidden="true" />
-                {{ downloadingDocumentKey === `${documentComparisonRecord.id}:source_excel` ? '读取中' : '下载客人 Excel' }}
-              </button>
-              <button
-                type="button"
-                :disabled="downloadingDocumentKey === `${documentComparisonRecord.id}:print_pdf`"
-                class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 text-xs font-semibold text-blue-700 transition hover:bg-blue-50"
-                @click="openTemplateDocument(documentComparisonRecord, 'print_pdf')"
-              >
-                <FileText class="size-3.5" aria-hidden="true" />
-                {{ downloadingDocumentKey === `${documentComparisonRecord.id}:print_pdf` ? '读取中' : '查看打印 PDF' }}
-              </button>
-            </div>
-          </div>
-
-          <div v-if="documentCheckResult" class="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <p class="text-xs font-semibold text-slate-500">文字一致</p>
-              <p class="mt-1 text-xl font-semibold text-green-700">{{ documentCheckResult.summary.pass_count }}</p>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <p class="text-xs font-semibold text-slate-500">文字改变</p>
-              <p class="mt-1 text-xl font-semibold text-red-700">{{ documentCheckResult.summary.changed_count }}</p>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <p class="text-xs font-semibold text-slate-500">PDF 缺失</p>
-              <p class="mt-1 text-xl font-semibold text-orange-700">{{ documentCheckResult.summary.missing_count }}</p>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <p class="text-xs font-semibold text-slate-500">PDF 多出</p>
-              <p class="mt-1 text-xl font-semibold text-orange-700">{{ documentCheckResult.summary.unexpected_count }}</p>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <p class="text-xs font-semibold text-slate-500">需人工复核</p>
-              <p class="mt-1 text-xl font-semibold text-amber-700">{{ documentCheckResult.summary.review_count }}</p>
-            </div>
-          </div>
-
-          <div
-            v-if="documentCheckExtractionInfoMessages.length"
-            class="mt-4 rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-800"
-          >
-            <p class="font-semibold">文件识别信息</p>
-            <ul class="mt-2 space-y-1">
-              <li
-                v-for="(status, index) in documentCheckExtractionInfoMessages"
-                :key="`document-info-${status.source}-${status.engine}-${index}`"
-              >
-                {{ status.source }} · {{ status.engine }}：{{ status.message }}
-              </li>
-            </ul>
-          </div>
-
-          <div
-            v-if="documentCheckExtractionWarningMessages.length"
-            class="mt-4 rounded-lg border border-amber-100 bg-amber-50 px-4 py-3 text-sm text-amber-800"
-          >
-            <p class="font-semibold">文件识别警告</p>
-            <ul class="mt-2 space-y-1">
-              <li
-                v-for="(status, index) in documentCheckExtractionWarningMessages"
-                :key="`document-warning-${status.source}-${status.engine}-${index}`"
-              >
-                {{ status.source }} · {{ status.engine }}：{{ status.message || '识别结果需要复核' }}
-              </li>
-            </ul>
-          </div>
-
-          <div v-if="documentCheckResult" class="mt-5 overflow-hidden rounded-lg border border-slate-200">
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
-              <h3 class="text-sm font-semibold text-slate-950">逐项文字清单</h3>
-              <span class="text-xs text-slate-500">客人 Excel 为原文 · 打印 PDF 为核对稿</span>
-            </div>
-            <div class="max-h-[520px] overflow-auto">
-              <table class="min-w-full divide-y divide-slate-200 text-sm">
-                <thead class="sticky top-0 bg-slate-50 text-left text-xs font-semibold text-slate-500">
-                  <tr>
-                    <th class="px-4 py-3">客人 Excel</th>
-                    <th class="px-4 py-3">Excel 位置</th>
-                    <th class="px-4 py-3">打印 PDF</th>
-                    <th class="px-4 py-3">PDF 位置</th>
-                    <th class="px-4 py-3">结果</th>
-                    <th class="px-4 py-3">说明</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-slate-100 bg-white">
-                  <tr
-                    v-for="(item, index) in documentCheckResult.comparisons"
-                    :key="`document-check-${index}-${item.expected_location}-${item.actual_location}`"
-                  >
-                    <td class="min-w-48 px-4 py-3 text-slate-800">{{ item.expected || '-' }}</td>
-                    <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-500">{{ item.expected_location || '-' }}</td>
-                    <td class="min-w-48 px-4 py-3 text-slate-800">{{ item.actual || '-' }}</td>
-                    <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-500">{{ item.actual_location || '-' }}</td>
-                    <td class="whitespace-nowrap px-4 py-3">
-                      <span class="rounded-full px-2.5 py-1 text-xs font-semibold" :class="getDocumentComparisonStatusClass(item.status)">
-                        {{ getDocumentComparisonStatusLabel(item.status) }}
-                      </span>
-                    </td>
-                    <td class="min-w-48 px-4 py-3 text-xs text-slate-500">{{ item.note || '-' }}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <p
-            v-else
-            class="mt-5 rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-4 text-sm text-slate-500"
-          >
-            {{ documentComparisonRecord.documentCheckErrorMessage || '这是一份旧版 PDF 资料，尚未补充客人 Excel，也没有纸箱部内容核对结果。' }}
-          </p>
-        </section>
+          :document-comparison-record="documentComparisonRecord" :can-upload-template="canUploadTemplate"
+          :rechecking-document-id="recheckingDocumentId" :downloading-document-key="downloadingDocumentKey"
+          @recheck="recheckTemplateRecord" @open="openTemplateDocument"
+        />
 
         <form
           v-if="!isWarehouseWorkspace"
@@ -3331,386 +2645,25 @@ async function readPhotoRecordsFromDb() {
 
           <button v-if="allPhotoRecords.filter(p => p.server).length < serverPhotoTotal" type="button" :disabled="loadingServerPhotos" class="mt-4 rounded-lg border border-slate-200 px-4 py-2 text-sm" @click="loadServerPhotos(true)">{{ loadingServerPhotos ? '读取中' : '加载更多服务器记录' }}</button>
 
-          <section
-            v-if="comparisonRecord"
-            class="mt-6 border-t border-slate-200 pt-6"
-          >
-            <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div>
-                <p class="text-xs font-semibold uppercase tracking-[0.18em] text-blue-700">AUTO CHECK</p>
-                <h3 class="mt-2 text-lg font-semibold tracking-tight text-slate-950">{{ isImageQcRecord(comparisonRecord) ? '图片资料人工核验' : '自动核对结果' }}</h3>
-                <p class="mt-1 text-xs text-slate-600">
-                  {{ comparisonRecord.customerName }} · 合同：{{ comparisonRecord.contractNumber || '未填写' }} · ITEM：{{ comparisonRecord.item }}
-                  <span v-if="comparisonRecord.server"> · 留档资料 V{{ comparisonRecord.server.template_version }} · {{ comparisonRecord.status }}</span>
-                </p>
-                <p v-if="viewedAutoTime" class="mt-1 text-xs text-slate-500">
-                  {{ viewedAutoRevision ? `正在查看第 ${viewedAutoRevision} 次自动核对` : '自动核对' }}：{{ formatDate(viewedAutoTime) }}
-                </p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <span
-                  v-if="autoCheckResult"
-                  class="inline-flex h-9 items-center rounded-lg border px-3 text-xs font-semibold"
-                  :class="getAutoCheckStatusClass(autoCheckResult.summary.overall_status)"
-                >
-                  {{ autoCheckResult.summary.overall_status }}
-                </span>
-                <button
-                  v-if="comparisonTemplate"
-                  type="button"
-                  :disabled="downloadingDocumentKey === `${comparisonTemplate.id}:print_pdf`"
-                  class="inline-flex h-9 w-fit items-center justify-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 text-xs font-semibold text-blue-700 transition hover:bg-blue-50"
-                  @click="openTemplateDocument(comparisonTemplate, 'print_pdf', autoCheckMatchedPage)"
-                >
-                  <FileText class="size-3.5" aria-hidden="true" />
-                  {{ downloadingDocumentKey === `${comparisonTemplate.id}:print_pdf` ? '读取中' : (autoCheckMatchedPage ? `打开 PDF 第 ${autoCheckMatchedPage} 页` : '打开 PDF 模板') }}
-                </button>
-              </div>
-            </div>
-
-            <div v-if="comparisonRecord.server" class="mt-4 space-y-3 rounded-lg border border-slate-200 p-4">
-              <h4 class="text-sm font-semibold text-slate-900">留档与复核历史</h4>
-              <div v-if="comparisonRecord.server.template_snapshot.review_method === 'manual_sources'" class="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
-                <p>本次资料已经内部审核通过。{{ isImageQcRecord(comparisonRecord) ? '图片仅供人工对照。' : 'PDF 用于文字核对。' }}</p>
-                <p class="mt-1">审核人：{{ comparisonRecord.server.template_snapshot.manual_released_by_name }} · {{ comparisonRecord.server.template_snapshot.manual_released_at }}</p>
-                <div class="mt-2 flex flex-wrap gap-2"><button v-for="source in comparisonReviewSources" :key="source.id" type="button" class="rounded-lg border bg-white px-3 py-2 text-xs" @click="openQcReviewOriginal(comparisonRecord, source.id)">查看当时原稿：{{ source.file_name }}</button></div>
-              </div>
-              <div v-for="event in comparisonRecord.server.events" :key="event.revision" class="border-b border-slate-100 pb-2 text-xs text-slate-600">
-                <p>第 {{ event.revision }} 次 · {{ isImageQcRecord(comparisonRecord) && event.revision === 1 && event.kind === 'REVIEW' ? '照片留档' : event.kind === 'AUTO_CHECK' ? '自动核对' : event.kind === 'VOID' ? '作废' : '人工复核' }} · {{ event.status }} · {{ event.actor_name }} · {{ formatDate(event.created_at) }}</p>
-                <p v-if="event.note" class="mt-1">{{ event.note }}</p>
-                <p v-if="event.error" class="mt-1 text-amber-700">{{ event.error }}</p>
-                <button v-if="event.result" type="button" class="mt-1 text-blue-700" @click="autoCheckResult = event.result; autoCheckErrorMessage = event.error; viewedAutoRevision = event.revision; viewedAutoTime = event.created_at">查看第 {{ event.revision }} 次自动核对结果</button>
-              </div>
-              <template v-if="canReviewPhoto && comparisonRecord.status !== '已作废'">
-                <label for="qc-review-note" class="block text-sm font-semibold text-slate-700">复核说明（异常、作废至少 5 字）</label>
-                <textarea id="qc-review-note" v-model="reviewNote" maxlength="1000" rows="2" class="w-full rounded-lg border border-slate-200 p-3 text-sm" />
-                <div class="flex flex-wrap gap-2">
-                  <button type="button" :disabled="!!recheckingPhotoId" class="rounded-lg border border-green-200 px-3 py-2 text-sm text-green-700" @click="reviewPhoto(comparisonRecord, '核对通过')">确认核对通过</button>
-                  <button type="button" :disabled="!!recheckingPhotoId" class="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700" @click="reviewPhoto(comparisonRecord, '发现异常')">确认发现异常</button>
-                  <button type="button" :disabled="!!recheckingPhotoId" class="rounded-lg border border-slate-200 px-3 py-2 text-sm" @click="deletePhotoRecord(comparisonRecord)">确认作废留档</button>
-                </div>
-              </template>
-            </div>
-
-            <div
-              v-if="autoCheckResult"
-              class="mt-4 grid gap-3 sm:grid-cols-4"
-            >
-              <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <p class="text-xs font-semibold text-slate-500">通过</p>
-                <p class="mt-1 text-xl font-semibold text-green-700">{{ autoCheckResult.summary.pass_count }}</p>
-              </div>
-              <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <p class="text-xs font-semibold text-slate-500">不一致</p>
-                <p class="mt-1 text-xl font-semibold text-red-700">{{ autoCheckResult.summary.mismatch_count }}</p>
-              </div>
-              <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <p class="text-xs font-semibold text-slate-500">缺失识别</p>
-                <p class="mt-1 text-xl font-semibold text-orange-700">{{ autoCheckResult.summary.missing_count }}</p>
-              </div>
-              <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <p class="text-xs font-semibold text-slate-500">需复核</p>
-                <p class="mt-1 text-xl font-semibold text-amber-700">{{ autoCheckResult.summary.review_count }}</p>
-              </div>
-            </div>
-
-            <div
-              v-if="autoCheckErrorMessage && !autoCheckResult"
-              class="mt-4 rounded-lg border border-amber-100 bg-amber-50 px-4 py-3 text-sm text-amber-700"
-            >
-              {{ autoCheckErrorMessage }}
-            </div>
-            <div
-              v-else-if="!autoCheckResult"
-              class="mt-4 rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-4 text-sm text-slate-500"
-            >
-              {{ isImageQcRecord(comparisonRecord) ? '照片已留档。请打开当时原图，与现场照片人工对照后确认核对通过或标记异常。' : '自动核对结果尚未生成，请选择 PDF 模板并上传现场照片后开始自动核对。' }}
-            </div>
-
-            <div
-              v-if="autoCheckResult"
-              class="mt-5 space-y-5"
-            >
-              <div
-                v-if="autoCheckExtractionInfoMessages.length"
-                class="rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-800"
-              >
-                <p class="font-semibold">页面匹配信息</p>
-                <ul class="mt-2 space-y-1">
-                  <li
-                    v-for="(status, index) in autoCheckExtractionInfoMessages"
-                    :key="`photo-info-${status.source}-${status.engine}-${index}`"
-                  >
-                    {{ status.source }} · {{ status.engine }}：{{ status.message }}
-                  </li>
-                </ul>
-              </div>
-
-              <div
-                v-if="autoCheckExtractionWarningMessages.length"
-                class="rounded-lg border border-amber-100 bg-amber-50 px-4 py-3 text-sm text-amber-800"
-              >
-                <p class="font-semibold">识别警告</p>
-                <ul class="mt-2 space-y-1">
-                  <li
-                    v-for="(status, index) in autoCheckExtractionWarningMessages"
-                    :key="`photo-warning-${status.source}-${status.engine}-${index}`"
-                  >
-                    {{ status.source }} · {{ status.engine }}：{{ status.message || '识别结果需要复核' }}
-                  </li>
-                </ul>
-              </div>
-
-              <section class="rounded-lg border border-slate-200">
-                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
-                  <h4 class="text-sm font-semibold text-slate-950">正唛字段核对</h4>
-                  <span class="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700">打印 PDF 长框 vs QC 现场正唛</span>
-                </div>
-                <div class="border-b px-4 py-3" :class="getLeftLabelFeedbackClass(frontLeftLabelFeedback)">
-                  <div class="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <p class="text-xs font-semibold">左侧字段名反馈</p>
-                      <p class="mt-1 text-xs">{{ getLeftLabelFeedbackText(frontLeftLabelFeedback) }}</p>
-                    </div>
-                    <div class="flex items-center gap-2">
-                      <span class="rounded-full px-2.5 py-1 text-xs font-semibold" :class="getLeftLabelFeedbackBadgeClass(frontLeftLabelFeedback)">
-                        {{ getLeftLabelFeedbackBadge(frontLeftLabelFeedback) }}
-                      </span>
-                      <button
-                        v-if="frontLeftLabelFeedback.total === 0 && comparisonRecord.server && canReviewPhoto && comparisonRecord.status !== '已作废'"
-                        type="button"
-                        :disabled="recheckingPhotoId === comparisonRecord.id"
-                        class="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
-                        @click="rerunAutoCheckForPhoto(comparisonRecord)"
-                      >
-                        {{ recheckingPhotoId === comparisonRecord.id ? '核对中' : '重新自动核对' }}
-                      </button>
-                    </div>
-                  </div>
-                  <ul v-if="frontLeftLabelFeedback.issues.length" class="mt-2 space-y-1 text-xs">
-                    <li v-for="item in frontLeftLabelFeedback.issues" :key="`front-left-feedback-${item.field_key}`">
-                      {{ item.label }}：PDF「{{ item.expected || '未识别' }}」；照片「{{ item.actual || '未识别' }}」；{{ getComparisonStatusLabel(item.status) }}。
-                    </li>
-                  </ul>
-                </div>
-                <div
-                  v-if="frontAutoCheckComparisons.length"
-                  class="overflow-x-auto"
-                >
-                  <table class="min-w-full divide-y divide-slate-200 text-sm">
-                    <thead class="bg-slate-50 text-left text-xs font-semibold text-slate-500">
-                      <tr>
-                        <th class="px-4 py-3">字段</th>
-                        <th class="px-4 py-3">内容</th>
-                        <th class="px-4 py-3">PDF 模板</th>
-                        <th class="px-4 py-3">照片识别</th>
-                        <th class="px-4 py-3">结果</th>
-                        <th class="px-4 py-3">置信度</th>
-                        <th class="px-4 py-3">说明</th>
-                      </tr>
-                    </thead>
-                    <tbody class="divide-y divide-slate-100 bg-white">
-                      <tr
-                        v-for="item in frontAutoCheckComparisons"
-                        :key="`front-check-${item.field_key}`"
-                      >
-                        <td class="whitespace-nowrap px-4 py-3 font-semibold text-slate-900">{{ item.label }}</td>
-                        <td class="whitespace-nowrap px-4 py-3 text-xs font-medium text-slate-600">{{ getComparisonScopeLabel(item.comparison_scope) }}</td>
-                        <td class="min-w-40 px-4 py-3 text-slate-700">{{ item.expected || '-' }}</td>
-                        <td class="min-w-40 px-4 py-3 text-slate-700">{{ item.actual || '-' }}</td>
-                        <td class="whitespace-nowrap px-4 py-3">
-                          <span
-                            class="rounded-full px-2.5 py-1 text-xs font-semibold"
-                            :class="getComparisonStatusClass(item.status)"
-                          >
-                            {{ getComparisonStatusLabel(item.status) }}
-                          </span>
-                        </td>
-                        <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-500">{{ formatConfidence(item.confidence) }}</td>
-                        <td class="min-w-48 px-4 py-3 text-xs text-slate-500">{{ item.note || '-' }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <p
-                  v-else
-                  class="px-4 py-4 text-sm text-slate-500"
-                >
-                  正唛暂未识别到可核对字段。
-                </p>
-              </section>
-
-              <section class="rounded-lg border border-slate-200">
-                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
-                  <h4 class="text-sm font-semibold text-slate-950">侧唛字段核对</h4>
-                  <span class="rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700">打印 PDF 短框 vs QC 现场侧唛</span>
-                </div>
-                <div class="border-b px-4 py-3" :class="getLeftLabelFeedbackClass(sideLeftLabelFeedback)">
-                  <div class="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <p class="text-xs font-semibold">左侧字段名反馈</p>
-                      <p class="mt-1 text-xs">{{ getLeftLabelFeedbackText(sideLeftLabelFeedback) }}</p>
-                    </div>
-                    <div class="flex items-center gap-2">
-                      <span class="rounded-full px-2.5 py-1 text-xs font-semibold" :class="getLeftLabelFeedbackBadgeClass(sideLeftLabelFeedback)">
-                        {{ getLeftLabelFeedbackBadge(sideLeftLabelFeedback) }}
-                      </span>
-                      <button
-                        v-if="sideLeftLabelFeedback.total === 0 && comparisonRecord.server && canReviewPhoto && comparisonRecord.status !== '已作废'"
-                        type="button"
-                        :disabled="recheckingPhotoId === comparisonRecord.id"
-                        class="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
-                        @click="rerunAutoCheckForPhoto(comparisonRecord)"
-                      >
-                        {{ recheckingPhotoId === comparisonRecord.id ? '核对中' : '重新自动核对' }}
-                      </button>
-                    </div>
-                  </div>
-                  <ul v-if="sideLeftLabelFeedback.issues.length" class="mt-2 space-y-1 text-xs">
-                    <li v-for="item in sideLeftLabelFeedback.issues" :key="`side-left-feedback-${item.field_key}`">
-                      {{ item.label }}：PDF「{{ item.expected || '未识别' }}」；照片「{{ item.actual || '未识别' }}」；{{ getComparisonStatusLabel(item.status) }}。
-                    </li>
-                  </ul>
-                </div>
-                <div
-                  v-if="sideAutoCheckComparisons.length"
-                  class="overflow-x-auto"
-                >
-                  <table class="min-w-full divide-y divide-slate-200 text-sm">
-                    <thead class="bg-slate-50 text-left text-xs font-semibold text-slate-500">
-                      <tr>
-                        <th class="px-4 py-3">字段</th>
-                        <th class="px-4 py-3">内容</th>
-                        <th class="px-4 py-3">PDF 模板</th>
-                        <th class="px-4 py-3">照片识别</th>
-                        <th class="px-4 py-3">结果</th>
-                        <th class="px-4 py-3">置信度</th>
-                        <th class="px-4 py-3">说明</th>
-                      </tr>
-                    </thead>
-                    <tbody class="divide-y divide-slate-100 bg-white">
-                      <tr
-                        v-for="item in sideAutoCheckComparisons"
-                        :key="`side-check-${item.field_key}`"
-                      >
-                        <td class="whitespace-nowrap px-4 py-3 font-semibold text-slate-900">{{ item.label }}</td>
-                        <td class="whitespace-nowrap px-4 py-3 text-xs font-medium text-slate-600">{{ getComparisonScopeLabel(item.comparison_scope) }}</td>
-                        <td class="min-w-40 px-4 py-3 text-slate-700">{{ item.expected || '-' }}</td>
-                        <td class="min-w-40 px-4 py-3 text-slate-700">{{ item.actual || '-' }}</td>
-                        <td class="whitespace-nowrap px-4 py-3">
-                          <span
-                            class="rounded-full px-2.5 py-1 text-xs font-semibold"
-                            :class="getComparisonStatusClass(item.status)"
-                          >
-                            {{ getComparisonStatusLabel(item.status) }}
-                          </span>
-                        </td>
-                        <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-500">{{ formatConfidence(item.confidence) }}</td>
-                        <td class="min-w-48 px-4 py-3 text-xs text-slate-500">{{ item.note || '-' }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <p
-                  v-else
-                  class="px-4 py-4 text-sm text-slate-500"
-                >
-                  侧唛暂未识别到可核对字段。
-                </p>
-              </section>
-            </div>
-
-            <details class="mt-5 rounded-lg border border-slate-200 bg-white">
-              <summary class="cursor-pointer px-4 py-3 text-sm font-semibold text-slate-700">查看 PDF 与实拍图片证据</summary>
-              <div class="space-y-5 border-t border-slate-200 px-4 py-4">
-                <section>
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <h4 class="text-sm font-semibold text-slate-950">正唛对照</h4>
-                    <span class="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700">PDF 中较长的大框</span>
-                  </div>
-
-                  <div class="mt-3 grid gap-4 xl:grid-cols-2">
-                    <figure class="min-w-0">
-                      <figcaption class="mb-2 text-xs font-semibold text-slate-700">PDF 模板</figcaption>
-                      <div class="overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
-                        <object
-                          v-if="comparisonPdfPreviewUrl"
-                          :data="comparisonPdfPreviewUrl"
-                          type="application/pdf"
-                          class="h-72 w-full"
-                        >
-                          <div class="flex h-72 items-center justify-center px-4 text-center text-sm text-slate-500">
-                            当前浏览器无法预览 PDF
-                          </div>
-                        </object>
-                        <div
-                          v-else
-                          class="flex h-72 items-center justify-center px-4 text-center text-sm text-slate-500"
-                        >
-                          {{ comparisonPdfMissingMessage }}
-                        </div>
-                      </div>
-                    </figure>
-
-                    <figure class="min-w-0">
-                      <figcaption class="mb-2 text-xs font-semibold text-slate-700">QC 现场实拍正唛</figcaption>
-                      <div class="flex min-h-72 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
-                        <img
-                          v-if="comparisonRecord.frontImageUrl || comparisonRecord.imageUrl"
-                          :src="comparisonRecord.frontImageUrl || comparisonRecord.imageUrl"
-                          :alt="`${comparisonRecord.customerName} 正唛实拍对照`"
-                          class="max-h-[520px] w-full object-contain"
-                        >
-                      </div>
-                    </figure>
-                  </div>
-                </section>
-
-                <section class="border-t border-slate-200 pt-5">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <h4 class="text-sm font-semibold text-slate-950">侧唛对照</h4>
-                    <span class="rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700">PDF 中较短的小框</span>
-                  </div>
-
-                  <div class="mt-3 grid gap-4 xl:grid-cols-2">
-                    <figure class="min-w-0">
-                      <figcaption class="mb-2 text-xs font-semibold text-slate-700">PDF 模板</figcaption>
-                      <div class="overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
-                        <object
-                          v-if="comparisonPdfPreviewUrl"
-                          :data="comparisonPdfPreviewUrl"
-                          type="application/pdf"
-                          class="h-72 w-full"
-                        >
-                          <div class="flex h-72 items-center justify-center px-4 text-center text-sm text-slate-500">
-                            当前浏览器无法预览 PDF
-                          </div>
-                        </object>
-                        <div
-                          v-else
-                          class="flex h-72 items-center justify-center px-4 text-center text-sm text-slate-500"
-                        >
-                          {{ comparisonPdfMissingMessage }}
-                        </div>
-                      </div>
-                    </figure>
-
-                    <figure class="min-w-0">
-                      <figcaption class="mb-2 text-xs font-semibold text-slate-700">QC 现场实拍侧唛</figcaption>
-                      <div class="flex min-h-72 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
-                        <img
-                          v-if="comparisonRecord.sideImageUrl"
-                          :src="comparisonRecord.sideImageUrl"
-                          :alt="`${comparisonRecord.customerName} 侧唛实拍对照`"
-                          class="max-h-[520px] w-full object-contain"
-                        >
-                      </div>
-                    </figure>
-                  </div>
-                </section>
-              </div>
-            </details>
-          </section>
+          <CartonMarkPhotoComparison v-if="comparisonRecord"
+            v-model:note="reviewNote"
+            :comparison-record="comparisonRecord"
+            :comparison-template="comparisonTemplate"
+            :comparison-pdf-preview-url="comparisonPdfPreviewUrl"
+            :comparison-pdf-missing-message="comparisonPdfMissingMessage"
+            :comparison-review-sources="comparisonReviewSources"
+            :image-review="isImageQcRecord(comparisonRecord)"
+            :auto-check-result="autoCheckResult"
+            :auto-check-error-message="autoCheckErrorMessage"
+            :viewed-auto-time="viewedAutoTime"
+            :viewed-auto-revision="viewedAutoRevision"
+            :auto-check-matched-page="autoCheckMatchedPage"
+            :can-review-photo="canReviewPhoto"
+            :downloading-document-key="downloadingDocumentKey"
+            :rechecking-photo-id="recheckingPhotoId"
+            @open="openTemplateDocument" @open-original="openQcReviewOriginal" @recheck="rerunAutoCheckForPhoto"
+            @archive="deletePhotoRecord" @review="reviewPhoto"
+          />
         </section>
       </div>
 
@@ -3905,82 +2858,12 @@ async function readPhotoRecordsFromDb() {
         </div>
       </section>
     </div>
-    <div
+    <CartonMarkReleaseDialog
       v-if="manualReleaseRecord && !isManualReview(manualReleaseRecord)"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4"
-      role="presentation"
-      @click.self="closeManualRelease"
-    >
-      <section
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="carton-mark-manual-release-title"
-        class="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-2xl"
-      >
-        <div class="flex items-start justify-between gap-4">
-          <div>
-            <p class="text-xs font-semibold uppercase tracking-[0.18em] text-amber-700">MANUAL RELEASE</p>
-            <h2 id="carton-mark-manual-release-title" class="mt-2 text-xl font-semibold text-slate-950">人工审核放行箱唛模板</h2>
-            <p class="mt-2 text-sm text-slate-600">
-              {{ manualReleaseRecord.customerName }} · 合同：{{ manualReleaseRecord.contractNumber || '未填写' }} · ITEM：{{ manualReleaseRecord.item }}
-            </p>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭人工放行窗口"
-            :disabled="isManualReleasing"
-            class="rounded-lg border border-slate-200 p-2 text-slate-500 transition hover:bg-slate-50 disabled:opacity-50"
-            @click="closeManualRelease"
-          >
-            <XCircle class="size-5" aria-hidden="true" />
-          </button>
-        </div>
-
-        <div class="mt-5 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-900">
-          当前自动核对结果为“{{ manualReleaseRecord.checkStatus || '需复核' }}”。人工放行不会改写该结果，但会允许 QC 选用此模板；重新自动核对后，本次放行将自动撤销。
-        </div>
-
-        <label class="mt-5 block" for="carton-mark-manual-release-reason">
-          <span class="text-sm font-semibold text-slate-800">放行理由 <span class="text-red-600">*</span></span>
-          <textarea
-            id="carton-mark-manual-release-reason"
-            v-model="manualReleaseReason"
-            rows="4"
-            maxlength="500"
-            :disabled="isManualReleasing"
-            class="mt-2 w-full resize-y rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-amber-500 focus:ring-4 focus:ring-amber-50 disabled:bg-slate-100"
-            placeholder="请说明已人工核对的内容、差异可接受原因或现场处置依据（至少 5 个字符）"
-          />
-        </label>
-        <div class="mt-1 flex items-start justify-between gap-3 text-xs">
-          <p class="text-slate-500">审核人：{{ currentUserName }}；系统记录理由和审核时间。</p>
-          <span class="shrink-0 text-slate-400">{{ manualReleaseReason.length }}/500</span>
-        </div>
-        <p v-if="manualReleaseError" role="alert" class="mt-3 rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-sm text-red-700">
-          {{ manualReleaseError }}
-        </p>
-
-        <div class="mt-6 flex justify-end gap-3">
-          <button
-            type="button"
-            :disabled="isManualReleasing"
-            class="h-10 rounded-lg border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
-            @click="closeManualRelease"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            :disabled="isManualReleasing || manualReleaseReason.trim().length < 5"
-            class="inline-flex h-10 items-center gap-2 rounded-lg bg-amber-600 px-4 text-sm font-semibold text-white transition hover:bg-amber-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-            @click="confirmManualRelease"
-          >
-            <CheckCircle2 class="size-4" aria-hidden="true" />
-            {{ isManualReleasing ? '正在放行' : '确认人工放行' }}
-          </button>
-        </div>
-      </section>
-    </div>
+      v-model:reason="manualReleaseReason" :manual-release-record="manualReleaseRecord" :current-user-name="currentUserName"
+      :is-manual-releasing="isManualReleasing" :manual-release-error="manualReleaseError"
+      @close="closeManualRelease" @confirm="confirmManualRelease"
+    />
     <CartonMarkCustomerDialog
       :open="customerDialogOpen"
       :customers="customerOptions"

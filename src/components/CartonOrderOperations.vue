@@ -28,7 +28,7 @@ const groups: {label: string; keys: (keyof typeof config)[]}[] = [
 ]
 </script>
 <template>
-  <CartonOrderMoreMenu :order-no="orderNo" :disabled="disabled" v-model:open="opened">
+  <CartonOrderMoreMenu v-if="actions.some(item => item.visible !== false)" :order-no="orderNo" :disabled="disabled" v-model:open="opened">
     <template v-for="group in groups" :key="group.label">
       <div v-if="group.keys.some(key => actions.some(item => item.key === key && item.visible !== false))" role="group" :aria-label="group.label" class="border-b border-slate-100 py-1 last:border-0">
         <p class="px-3 py-1 text-[13px] font-semibold text-slate-500">{{ group.label }}</p>

@@ -77,6 +77,26 @@ it('sends master import files as multipart and includes the confirmed preview to
   expect((calls[1]![1] as FormData).get('preview_token')).toBe('confirmed-token')
 })
 
+it('downloads cutover field reconciliation for the current factory and respects master permissions', async () => {
+  const get = vi.spyOn(cartonMasterApi, 'get').mockResolvedValue({ ...emptyMaster(), can_manage: true })
+  const download = vi.spyOn(cartonMasterApi, 'cutoverFields').mockRejectedValue(new Error('download failed'))
+  const wrapper = mount(Workspace, { props: { factoryId: 'huaxing', customers: [] } })
+  try {
+    await flushPromises()
+    const button = () => wrapper.findAll('button').find(item => item.text() === '下载本厂启账资料字段对照表')
+    await button()!.trigger('click')
+    expect(download).toHaveBeenCalledWith('huaxing')
+    get.mockResolvedValue({ ...emptyMaster(), can_manage: false })
+    await wrapper.setProps({ factoryId: 'huadeng' })
+    await flushPromises()
+    expect(button()).toBeUndefined()
+  } finally {
+    wrapper.unmount()
+    download.mockRestore()
+    get.mockRestore()
+  }
+})
+
 it.each(['下载纸品选项模板', '下载仓位模板'])('shows backend JSON Blob detail when %s downloading fails', async label => {
   const get = vi.spyOn(cartonMasterApi, 'get').mockResolvedValue({ ...emptyMaster(), can_manage: true })
   const body = new Blob([JSON.stringify({ detail: '当前厂区无模板下载权限' })], { type: 'application/json' })
@@ -379,6 +399,8 @@ describe('纸箱基础资料', () => {
     await wrapper.get('[role="tab"][aria-selected="false"]').trigger('click')
     expect(wrapper.find('[aria-label="修改基础资料 00123"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="删除货号包装 00123"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('用于落单')
+    await wrapper.setProps({ canUseForOrders: true })
     expect(wrapper.text()).toContain('用于落单')
     get.mockResolvedValue({ ...emptyMaster(), can_manage: true, records: [a] })
     await wrapper.findAll('button').find(b => b.text() === '刷新资料')!.trigger('click'); await flushPromises()

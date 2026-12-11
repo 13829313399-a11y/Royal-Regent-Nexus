@@ -29,6 +29,20 @@ from app.services.order_workbook_bounds import worksheet_value_width
 
 
 MAX_IMPORT_ROWS = 5_000
+B_SCHEDULE_SCAN_ROWS = 8_000
+B_SCHEDULE_VERSION = "schedule-huakang-b-item-v1"
+B_TRACE_SHEETS = {"原始_华康B", "原始_取消单", "原始_问单", "原始_华康B已验货"}
+B_HEADER_FIELDS = {"子货号", "包装版本（原表）", "验货状态", "走货状态", "取消单余数", "来源工作表", "原表行号"}
+B_SECTIONS = {"在排订单": "PENDING", "问单": "PENDING", "取消单": "CANCELLED",
+              "已验货(走货另行确认)": "INSPECTED", "已走货订单(待另行确认)": "HISTORY"}
+
+
+def _b_item_header(name, rows):
+    def label(text):
+        return unicodedata.normalize("NFKC", str(text or "")).strip()
+    return (label(name).casefold() == "item表" and len(rows) > 3 and
+            {label(field) for field in B_HEADER_FIELDS} <= {label(cell) for cell in rows[2]} and
+            label(rows[3][0]) == "在排订单")
 MAX_PREVIEW_ROWS = 500
 _prepared_sheets = ContextVar("carton_prepared_sheets", default=None)
 
@@ -290,7 +304,8 @@ def _is_order_type_options_sheet(sheet, definitions):
 
 
 def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = False,
-                strict_row_limit: int | None = None, include_ignored_sheets: bool = False) -> list[tuple[str, list[list[Any]], int]]:
+                strict_row_limit: int | None = None, include_ignored_sheets: bool = False,
+                recognize_b: bool = False) -> list[tuple[str, list[list[Any]], int]]:
     prepared = _prepared_sheets.get()
     if prepared is not None and not strict_item_limit and strict_row_limit is None \
             and prepared[:2] == (filename, hashlib.sha256(content).digest()):
@@ -299,8 +314,15 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
     if suffix in {".xlsx", ".xlsm"}:
         try:
             from openpyxl import load_workbook  # type: ignore
+            from zipfile import ZipFile
 
+            if strict_item_limit:
+                with ZipFile(BytesIO(content)) as archive:
+                    if sum(info.file_size for info in archive.infolist()) > 200 * 1024**2:
+                        raise HTTPException(422, "排期解压后超过 200MB 限制")
             workbook = load_workbook(BytesIO(content), read_only=True, data_only=True)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"无法读取 Excel 文件：{exc}") from exc
         result: list[tuple[str, list[list[Any]], int]] = []
@@ -310,6 +332,16 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                 # The ITEM contract excludes duplicate summary sheets. Select
                 # before materializing cells, not after reading the whole book.
                 selected = [sheet for sheet in sheets if "item" in sheet.title.casefold()] or sheets
+                b_sheet = next((sheet for sheet in selected
+                                if sheet.title.casefold() == "item表"
+                                and _b_item_header(sheet.title, list(sheet.iter_rows(
+                                    min_row=1, max_row=4, max_col=64, values_only=True)))), None)
+                if b_sheet:
+                    if not recognize_b:
+                        raise HTTPException(422, "此模板仅可用于华康 B 多客周排期")
+                    if len(sheets) > 24:
+                        raise HTTPException(422, "华康 B 排期工作表过多，请核对原文件")
+                    selected = [b_sheet]
                 if include_ignored_sheets:
                     official_options = False
                     if (_ORDER_TYPE_OPTIONS_SHEET in workbook.sheetnames
@@ -327,7 +359,8 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                 sheets = selected
             for sheet in sheets:
                 if strict_item_limit:
-                    row_limit = MAX_IMPORT_ROWS if 'item' in sheet.title.casefold() else MAX_IMPORT_ROWS + 1
+                    row_limit = (B_SCHEDULE_SCAN_ROWS if sheet is b_sheet else MAX_IMPORT_ROWS
+                                 if 'item' in sheet.title.casefold() else MAX_IMPORT_ROWS + 1)
                     if strict_row_limit is not None:
                         row_limit = min(row_limit, strict_row_limit)
                     height, width = worksheet_value_width(
@@ -810,7 +843,14 @@ def _parse_delivery_image_table(content: bytes) -> dict[str, Any] | None:
     }
 
 
-def _item_date_text(value: Any, datemode: int) -> str:
+def _item_date_text(value: Any, datemode: int, *, iso_timestamp: bool = False) -> str:
+    if iso_timestamp and isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?", text):
+            try:
+                return datetime.fromisoformat(text).date().isoformat()
+            except ValueError:
+                return ""
     # ITEM dates must be one complete date; staged/yearless text is human evidence.
     if isinstance(value, str) and not re.fullmatch(
         r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}年\d{1,2}月\d{1,2}日?)",
@@ -851,7 +891,7 @@ def _item_duplicate_reviews(rows, item_numbers, review_reasons):
                 review_reasons[index] = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；核实前暂停标记和下单"
 
 
-def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict[str, Any]:
+def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huakang_b=False) -> dict[str, Any]:
     """Read the unified ITEM source without including its duplicate order-summary tab."""
     aliases = {
         "contract_no": {"Contract No.", "合同号"},
@@ -871,6 +911,10 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
         "customer_due_date": {"客要求走货期"},
         "note": {"备注"},
     }
+    if huakang_b:
+        aliases.update(sub_item_no={"子货号"}, customs_item_no={"报关货号"}, packaging_version={"包装版本（原表）"},
+                       cancel_balance={"取消单余数"}, original_sheet={"来源工作表"}, original_row={"原表行号"})
+    history: list[dict[str, Any]] = []
     result: list[dict[str, Any]] = []
     review_reasons: list[str] = []
     mappings: list[dict[str, Any]] = []
@@ -890,6 +934,13 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
         for source_row, cells in enumerate(rows[index + 1:], index + 2):
             values = {field: _text(_cell(cells, mapping, field)) for field in mapping}
             section_label = _text(cells[0]) if cells else ""
+            if huakang_b and not any(values.get(field) for field in ("contract_no", "source_reference", "customer_po", "item_no", "quantity", "order_type")):
+                section_label = unicodedata.normalize("NFKC", section_label)
+                if section_label in B_SECTIONS:
+                    section = B_SECTIONS[section_label]
+                elif section_label or any(values.values()):
+                    raise HTTPException(422, f"ITEM 表第 {source_row} 行分区无法识别，请核对原表")
+                continue
             if section_label in {"取消单", "退单", "退货单", "已走货订单", "已送货订单", "已送货", "已走货", "待下单", "待下订单", "未下单订单"} and not any(
                 values.get(field) for field in ("contract_no", "source_reference", "customer_po", "item_no", "quantity")
             ):
@@ -910,18 +961,27 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
                 "po_numbers": values.get("customer_po", ""),
                 "source_inspection_window": values.get("inspection_window", ""),
                 "source_customer_due_date": values.get("customer_due_date", ""),
-                "inspection_window": _item_date_text(_cell(cells, mapping, "inspection_window"), datemode),
-                "customer_due_date": _item_date_text(_cell(cells, mapping, "customer_due_date"), datemode),
+                "inspection_window": _item_date_text(_cell(cells, mapping, "inspection_window"), datemode, iso_timestamp=huakang_b),
+                "customer_due_date": _item_date_text(_cell(cells, mapping, "customer_due_date"), datemode, iso_timestamp=huakang_b),
             }
             row["date_review_required"] = any(values.get(field) and not row[field]
                                               for field in ("inspection_window", "customer_due_date"))
-            review_reasons.append(_item_review_reason(row, values.get("item_no"), quantity))
+            if huakang_b:
+                row.update(huakang_b=True, source_item_no=values.get("item_no", ""), item_no=values.get("sub_item_no", ""))
+                if section in {"INSPECTED", "HISTORY"}:
+                    history.append({key: row.get(key) for key in (
+                        "source_sheet", "source_row", "original_sheet", "original_row", "source_customer_name",
+                        "source_reference", "customer_po", "contract_no", "item_no", "order_type", "schedule_section",
+                    )})
+                    continue
+            review_reasons.append(_item_review_reason(row, row.get("item_no"), quantity))
             result.append(row)
             if len(result) > MAX_IMPORT_ROWS:
                 raise HTTPException(422, f"ITEM 数据超过 {MAX_IMPORT_ROWS} 行，请拆分文件后导入")
-    if not result:
+    if not result and not history:
         raise HTTPException(422, "ITEM 工作表没有可核对的业务明细")
-    _item_duplicate_reviews(result, [row.get("item_no") or "" for row in result], review_reasons)
+    if not huakang_b:
+        _item_duplicate_reviews(result, [row.get("item_no") or "" for row in result], review_reasons)
     for row, reason in zip(result, review_reasons):
         if reason:
             row.update(match_status="REVIEW_REQUIRED", suggestion=reason)
@@ -929,11 +989,21 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
             "warnings": ["读取 ITEM 表的待下单、取消单和已走货分区；待下单区正单、正式PO、加单和改单参与下单核对，其他记录保留待确认。接单表不重复导入。",
                          "Contract No.、SO#/Reference、P/O#: 分别保留；SO 用于排期身份，下单客户 PO 只取原表 P/O#:，空白不以 SO 或相邻行补齐。",
                          "无年份、多阶段或无效日期保留原文并标记待确认，不猜测日期。"],
-            "review_count": sum(row.get("match_status") == "REVIEW_REQUIRED" or row.get("date_review_required", False) for row in result)}
+            "review_count": sum(row.get("match_status") == "REVIEW_REQUIRED" or row.get("date_review_required", False) for row in result),
+            **({"huakang_b_history": history, "huakang_b_format": True} if huakang_b else {})}
 
 
-def _parse_weekly(filename: str, content: bytes) -> dict[str, Any]:
-    sheets = _sheet_rows(filename, content, strict_item_limit=True, include_ignored_sheets=True)
+def _parse_weekly(filename: str, content: bytes, *, recognize_b=False) -> dict[str, Any]:
+    sheets = _sheet_rows(filename, content, strict_item_limit=True, include_ignored_sheets=True, recognize_b=recognize_b)
+    b_sheet = next((sheet for sheet in sheets if recognize_b and _b_item_header(sheet[0], sheet[1])), None)
+    if b_sheet:
+        permitted = B_TRACE_SHEETS | {"接单表", "正单评审表", "映射说明", b_sheet[0]}
+        unknown = [name for name, _, _ in sheets if name not in permitted]
+        if unknown:
+            raise HTTPException(422, "华康 B 排期有未识别工作表，请先核对是否有业务明细：" + "、".join(unknown))
+        parsed = _parse_item_schedule([b_sheet], huakang_b=True)
+        parsed["warnings"] = ["只读取 ITEM 表；其余已识别工作表保留追溯。已验货与待确认走货分区仅留历史。"]
+        return parsed
     item_sheets = [sheet for sheet in sheets if "item" in sheet[0].casefold()]
     if item_sheets:
         parsed = _parse_item_schedule(item_sheets)
@@ -1466,11 +1536,11 @@ def parse_carton_import(
     return match_carton_import(db, factory_id, import_type, parsed, options)
 
 
-def parse_carton_file(import_type: str, filename: str, content: bytes) -> dict[str, Any]:
+def parse_carton_file(import_type: str, filename: str, content: bytes, factory_id: str = "") -> dict[str, Any]:
     """Pure file computation; safe to run without a database in a child process."""
     suffix = Path(filename).suffix.lower()
     if import_type in {"WEEKLY_SCHEDULE", "INSPECTION_SCHEDULE"}:
-        parsed = _parse_weekly(filename, content)
+        parsed = _parse_weekly(filename, content, recognize_b=factory_id == "huakang-b" and import_type == "WEEKLY_SCHEDULE")
     elif suffix in {".xlsx", ".xlsm", ".xls"}:
         parsed = _parse_delivery_spreadsheet(filename, content)
     else:
@@ -1501,6 +1571,8 @@ def _schedule_360_reviews(rows):
 
 
 def weekly_schedule_parser_version(parsed, options):
+    if parsed.get("huakang_b_format"):
+        return B_SCHEDULE_VERSION
     if _is_360_schedule_customer(options):
         rows = parsed.get("rows", [])
         if any(not _text(row.get("shipping_item_no")) for row in rows) or any(
@@ -1522,7 +1594,7 @@ def match_carton_import(db, factory_id, import_type, parsed, options):
                        customer_code=options["customer_code"], customer_name=options["customer_name"])
         # The selected master customer is authoritative; workbook buyer names
         # and filenames must never activate another customer's item convention.
-        if _is_360_schedule_customer(options):
+        if not parsed.get("huakang_b_format") and _is_360_schedule_customer(options):
             for row, reason in _schedule_360_reviews(rows):
                 if reason:
                     row.update(match_status="REVIEW_REQUIRED", suggestion=reason)

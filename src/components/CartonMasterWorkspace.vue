@@ -17,7 +17,7 @@ import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import CartonOrderPaperEditor from './CartonOrderPaperEditor.vue'
 import CartonPaperWeightFields from './CartonPaperWeightFields.vue'
 import type { DimensionPreferenceScope, DimensionUnit } from '@/features/carton-procurement/dimensionPreference'
-const props = defineProps<{ factoryId: string; readOnly?: boolean; customers: CartonCustomerResponse[]; initialTab?: string; search?: string; dimensionUnit?: DimensionUnit; dimensionPreferenceError?: string; preferenceScope?: DimensionPreferenceScope | null }>()
+const props = defineProps<{ factoryId: string; readOnly?: boolean; canUseForOrders?: boolean; customers: CartonCustomerResponse[]; initialTab?: string; search?: string; dimensionUnit?: DimensionUnit; dimensionPreferenceError?: string; preferenceScope?: DimensionPreferenceScope | null }>()
 const emit = defineEmits<{ changed: []; customers: [row?: CartonCustomerResponse]; use: [MasterRecord]; 'update:search': [value: string]; 'update:dimensionUnit': [value: string] }>()
 const loadedWorkspace = ref(emptyMaster())
 const workspace = computed(() => props.readOnly ? { ...loadedWorkspace.value, can_manage: false } : loadedWorkspace.value)
@@ -49,13 +49,13 @@ function chooseImportFile(event: Event) {
   importGeneration++; importPreview.value = null; importError.value = ''; importDone.value = false
   importFile.value = (event.target as HTMLInputElement).files?.[0] || null
 }
-async function downloadTemplate(kind: MasterImportKind) {
+async function downloadTemplate(kind: MasterImportKind | 'cutover') {
   const factory = props.factoryId
   try {
-    const blob = await cartonMasterApi.template(factory, kind)
+    const blob = kind === 'cutover' ? await cartonMasterApi.cutoverFields(factory) : await cartonMasterApi.template(factory, kind)
     if (factory !== props.factoryId) return
     const url = URL.createObjectURL(blob), anchor = document.createElement('a')
-    anchor.href = url; anchor.download = `${importLabels[kind]}导入模板.xlsx`
+    anchor.href = url; anchor.download = kind === 'cutover' ? `${factory}-启账资料字段对照.xlsx` : `${importLabels[kind]}导入模板.xlsx`
     anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
   } catch (e) {
     const message = await getApiErrorMessageAsync(e)
@@ -390,6 +390,7 @@ async function saveWarehouse() {
     <article class="rounded-xl border border-teal-200 bg-white p-4 shadow-sm">
       <div class="flex items-center justify-between gap-3"><div><h2 class="flex items-center gap-2 text-lg font-bold"><Database class="size-5 text-teal-700" />基础资料</h2><p class="mt-1 text-xs text-slate-500">历史正式订单自动加入；落单可直接带出，不同配置保留并提醒。修改仅影响后续引用。</p></div><button type="button" :disabled="loading" class="rounded-lg border px-3 py-2 text-xs" @click="load">刷新资料</button></div>
       <p class="mt-3 text-xs text-teal-700">{{ workspace.can_manage ? '可维护本厂基础资料：客户、规则、货号包装、车间及仓位；修改会留痕。' : workspace.warehouses.length ? `可维护仓库：${workspace.warehouses.join('、')}；其他基础资料可查询和引用。` : '可查询和引用资料；修改由主管或授权负责人处理。' }}</p>
+      <button v-if="workspace.can_manage" type="button" class="mt-2 rounded-lg border px-3 py-2 text-xs" @click="downloadTemplate('cutover')">下载本厂启账资料字段对照表</button>
     </article>
     <CartonDisplayPreferences :scope="preferenceScope" :dimension-unit="dimensionUnit" :dimension-preference-error="dimensionPreferenceError" @update:dimension-unit="emit('update:dimensionUnit', $event)" />
     <div class="flex gap-1 rounded-xl border border-slate-200 bg-white p-2" role="tablist" aria-label="基础资料页面">
@@ -426,7 +427,7 @@ async function saveWarehouse() {
               <summary class="w-fit cursor-pointer font-medium text-teal-700">工艺备注</summary>
               <p class="mt-1 whitespace-pre-wrap break-words text-slate-600">{{ line.process_note }}</p>
             </details>
-          </div><span v-if="workspace.records.filter(r => r.kind === 'CONFIG' && r.code === row.code).length > 1" class="text-amber-700">存在不同配置，落单时请核对</span><p class="mt-1 text-slate-500">{{ row.data.note }}</p></td><td data-label="来源 / 状态" class="p-3"><div>{{ row.maintained ? '高级权限维护' : '历史自动加入' }}</div><div class="mt-1" :class="row.status === 'ACTIVE' ? 'text-teal-700' : 'text-slate-400'">{{ row.status === 'ACTIVE' ? '启用' : '停用' }}{{ row.preferred ? ' · 推荐' : '' }}</div><button v-if="row.sources.length" type="button" class="mt-1 text-teal-700 underline" @click="sourceRow = row">{{ row.sources.length }} 条历史来源</button></td><td data-label="操作" class="p-3"><div class="flex justify-end gap-2 whitespace-nowrap"><button v-if="workspace.can_manage" type="button" class="rounded-lg border px-3 py-2" :aria-label="`修改基础资料 ${row.code}`" @click="edit(row)">修改</button><button v-if="workspace.can_manage && row.status === 'ACTIVE'" type="button" class="rounded-lg border border-red-200 px-3 py-2 text-red-700" :aria-label="`删除货号包装 ${row.code}`" @click="configToRemove = row; error = ''">删除</button><button v-if="workspace.can_manage && row.status === 'INACTIVE'" type="button" :disabled="busy" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-50" :aria-label="`恢复货号包装 ${row.code}`" @click="changeConfigAvailability(row, 'ACTIVE')">恢复</button><button v-if="row.status === 'ACTIVE'" type="button" :disabled="readOnly" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-40" @click="emit('use', row)">用于落单</button></div></td></tr><tr v-if="!rows.length"><td colspan="5" class="p-12 text-center text-slate-400">暂无对应资料；正式历史订单中的货号与纸品配置会自动加入。</td></tr></tbody>
+          </div><span v-if="workspace.records.filter(r => r.kind === 'CONFIG' && r.code === row.code).length > 1" class="text-amber-700">存在不同配置，落单时请核对</span><p class="mt-1 text-slate-500">{{ row.data.note }}</p></td><td data-label="来源 / 状态" class="p-3"><div>{{ row.maintained ? '高级权限维护' : '历史自动加入' }}</div><div class="mt-1" :class="row.status === 'ACTIVE' ? 'text-teal-700' : 'text-slate-400'">{{ row.status === 'ACTIVE' ? '启用' : '停用' }}{{ row.preferred ? ' · 推荐' : '' }}</div><button v-if="row.sources.length" type="button" class="mt-1 text-teal-700 underline" @click="sourceRow = row">{{ row.sources.length }} 条历史来源</button></td><td data-label="操作" class="p-3"><div class="flex justify-end gap-2 whitespace-nowrap"><button v-if="workspace.can_manage" type="button" class="rounded-lg border px-3 py-2" :aria-label="`修改基础资料 ${row.code}`" @click="edit(row)">修改</button><button v-if="workspace.can_manage && row.status === 'ACTIVE'" type="button" class="rounded-lg border border-red-200 px-3 py-2 text-red-700" :aria-label="`删除货号包装 ${row.code}`" @click="configToRemove = row; error = ''">删除</button><button v-if="workspace.can_manage && row.status === 'INACTIVE'" type="button" :disabled="busy" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-50" :aria-label="`恢复货号包装 ${row.code}`" @click="changeConfigAvailability(row, 'ACTIVE')">恢复</button><button v-if="canUseForOrders && row.status === 'ACTIVE'" type="button" :disabled="readOnly" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-40" @click="emit('use', row)">用于落单</button></div></td></tr><tr v-if="!rows.length"><td colspan="5" class="p-12 text-center text-slate-400">暂无对应资料；正式历史订单中的货号与纸品配置会自动加入。</td></tr></tbody>
       </table></div>
     </article>
     <div v-if="configToRemove" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4">

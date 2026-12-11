@@ -124,7 +124,7 @@ def test_fresh_customer_authorization_is_checked_for_every_order_and_replay(monk
         body = request_for(original)
         from app.services import carton_contract_merge as service
         def deny(*args, **kwargs): raise HTTPException(403, '客户操作权已撤销')
-        from app.api import carton_procurement as api
+        from app.api import carton_procurement_orders as api
         with monkeypatch.context() as patch:
             patch.setattr(api, 'get_current_user', deny)
             assert client.post(BASE + '/orders/merge-contract', json=body).status_code == 403

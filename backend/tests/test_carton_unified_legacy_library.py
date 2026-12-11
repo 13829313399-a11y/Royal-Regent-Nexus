@@ -230,7 +230,11 @@ def test_ambiguous_auto_regular_match_keeps_independent_special_link(monkeypatch
         factory_id='huaxing')
     orders = [SimpleNamespace(customer_code='A'), SimpleNamespace(customer_code='B')]
     monkeypatch.setattr(assets, 'available_orders', lambda db, factory: orders)
-    monkeypatch.setattr(assets, 'matching_asset_orders', lambda source, values: values)
+    def match_ordinary_orders(source, values, *, include_opening):
+        assert source is asset and include_opening is False
+        return values
+
+    monkeypatch.setattr(assets, 'matching_asset_orders', match_ordinary_orders)
     monkeypatch.setattr(sharing, 'current', lambda db, source: {'special_orders': [dict(
         order_kind='SAMPLE', order_id='explicit-sample', customer_code='A', supplier_id='supplier', line_id='line')]})
     rows = targets.legacy_targets(None, asset)

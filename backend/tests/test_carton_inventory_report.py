@@ -272,7 +272,10 @@ def test_zero_posting_orders_filter_by_placement_date_search_and_factory(db):
 def test_report_route_requires_scoped_read_and_preserves_decimal_wire_values(db, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from app.api import carton_procurement as api
+    from app.api import carton_procurement_access as access
+    from app.api.carton_procurement import router
+    from app.db import get_db
+    from app.services.auth import get_current_user
 
     seed(db, movement("allowed", "0.125"), movement("foreign", "500", factory_id="huadeng"))
     checks = []
@@ -284,12 +287,12 @@ def test_report_route_requires_scoped_read_and_preserves_decimal_wire_values(db,
     def deny(*args):
         raise HTTPException(status_code=403, detail="当前用户没有该工厂读取权限")
 
-    monkeypatch.setattr(api, "has_permission_in_scope", has_scope)
-    monkeypatch.setattr(api, "ensure_permission_in_scope", deny)
+    monkeypatch.setattr(access, "has_permission_in_scope", has_scope)
+    monkeypatch.setattr(access, "ensure_permission_in_scope", deny)
     app = FastAPI()
-    app.include_router(api.router)
-    app.dependency_overrides[api.get_db] = lambda: db
-    app.dependency_overrides[api.get_current_user] = lambda: object()
+    app.include_router(router)
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: object()
     with TestClient(app) as client:
         response = client.get("/api/carton-procurement/inventory/report", params={"factory_id": "huaxing"})
         assert response.status_code == 200, response.text

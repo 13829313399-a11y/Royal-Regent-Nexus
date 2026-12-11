@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from openpyxl import load_workbook
 
 from app.services.carton_schedule_references import References
-from app.services.carton_schedule_summary import page
+from app.services.carton_schedule_summary import classified, page
 from app.services.carton_schedule_summary_export import QUEUE_NAMES, schedule_workbook
 from app.services.carton_schedule_tracking import demand_snapshot, identity
 from test_carton_schedule_summary import batch, complete, context, coords, effective, row
@@ -46,14 +46,14 @@ def test_shipped_reentry_rejects_duplicate_batch_then_uses_corrected_source():
     ctx = context(complete(1))
     conflict = effective(shipped, duplicates)
     overview = page(conflict, ctx)
-    assert overview["counts"] == dict(ALL=3, ATTENTION=0, DATA_ISSUE=2, FUTURE=0, ORDERED=1)
-    assert coords(page(conflict, ctx, queue="DATA_ISSUE")["items"]) == {
+    assert overview["counts"] == dict(ALL=3, ATTENTION=0, FUTURE=2, ORDERED=1)
+    assert coords(page(conflict, ctx, queue="FUTURE")["items"]) == {
         ("duplicate-return", "ITEM", 6), ("duplicate-return", "ITEM", 9),
     }
     with pytest.raises(HTTPException, match="冲突"):
         conflict.guard(shipped.data["rows"][0], "shipped")
     current = page(effective(shipped, duplicates, clean), ctx)
-    assert current["counts"] == dict(ALL=1, ATTENTION=1, DATA_ISSUE=0, FUTURE=0, ORDERED=0)
+    assert current["counts"] == dict(ALL=1, ATTENTION=1, FUTURE=0, ORDERED=0)
     restored = current["items"][0]
     assert restored["previous_source"]["batch_id"] == "shipped"
     assert {"field": "排期分区", "before": "已走货", "after": "待下单"} in restored["changes"]
@@ -76,7 +76,7 @@ def test_one_mother_note_does_not_close_two_child_orders(parent_quantity, stock)
     ]
     ctx.mother_stock = lambda parents: {parent["id"]: ledgers}
     result = page(effective(children), ctx)
-    assert result["counts"] == dict(ALL=3, ATTENTION=2, DATA_ISSUE=0, FUTURE=0, ORDERED=1)
+    assert result["counts"] == dict(ALL=3, ATTENTION=0, FUTURE=2, ORDERED=1)
     for child in (item for item in result["items"] if item["queue"] != "ORDERED"):
         assert child["can_order"] and child["batch_orderable"]
         assert child["orders"] == []
@@ -145,7 +145,7 @@ def test_long_multiline_pause_split_and_date_change_all_survive_projection_and_e
     current = effective(original, changed)
     changed_view = page(current, ctx)["items"][0]
     assert changed_view["can_order"] and changed_view["batch_orderable"] and changed_view["paused"]
-    assert changed_view["label"] == "排期有新变动待核"
+    assert (changed_view["queue"], changed_view["label"]) == ("FUTURE", "排期有新变动待核")
     assert changed_view["changes"] == [{"field": "客户交期", "before": "2027-01-15", "after": "2027-02-05"}]
     assert changed_view["mother_hint"]["order_no"] == "P-1" and changed_view["note"] == note
     exported = load_workbook(BytesIO(schedule_workbook(current, ctx).getvalue()))
@@ -153,7 +153,7 @@ def test_long_multiline_pause_split_and_date_change_all_survive_projection_and_e
     assert note in details and "暂停 · 下单前核实" in details and "先核实母单 RL-910-1" in details
 
 
-def test_dirty_rows_and_two_customer_sheet_exports_match_all_four_cards():
+def test_dirty_rows_keep_the_workbook_in_sync_with_the_three_visible_queues():
     factory = "huakang-a"
     refs = References()
     invalid = row(4, customer_due_date=None, source_customer_due_date="待定",
@@ -173,19 +173,21 @@ def test_dirty_rows_and_two_customer_sheet_exports_match_all_four_cards():
     current = effective(duplicate_unidentified, source, factory=factory)
     ctx = context()
     overview = page(current, ctx, refs=refs, limit=1)
-    assert overview["counts"] == dict(ALL=6, ATTENTION=1, DATA_ISSUE=2, FUTURE=1, ORDERED=2)
+    assert overview["counts"] == dict(ALL=4, ATTENTION=1, FUTURE=2, ORDERED=1)
     views = {item["source_row"]: item for item in page(current, ctx, refs=refs)["items"]}
-    assert views[6]["label"] == "订单类型待核实" and not views[6]["can_order"]
-    assert views[7]["label"] == "退单历史"
+    assert 6 not in views and 7 not in views
     assert views[8]["label"] == "交期待确认" and views[8]["can_order"] and not views[8]["batch_orderable"]
     assert views[8]["customer_due_date"] == "待定"
     assert views[9]["label"] == "原表已走货 · 缺少合同号"
     assert views[10]["label"] == "缺少订单身份" and views[10]["folded_old_batches"] == 1
     exported = load_workbook(BytesIO(schedule_workbook(current, ctx, refs=refs, expected_version=overview["version"]).getvalue()))
     total = list(exported["全厂总表"].values)[1:]
-    assert exported.sheetnames == ["全厂总表", "折叠成员证据", "客户C1", "客户C2"]
-    assert Counter(r[1] for r in total) == {label: overview["counts"][queue] for queue, label in QUEUE_NAMES.items()}
-    assert Counter(r[18] for r in total) == {"mixed": 6}
+    assert exported.sheetnames == ["全厂总表", "折叠成员证据", "原表核对", "客户C1", "客户C2"]
+    assert Counter(r[1] for r in total) == {QUEUE_NAMES[queue]: overview["counts"][queue] for queue in ("ATTENTION", "FUTURE", "ORDERED")}
+    assert Counter(r[18] for r in total) == {"mixed": 4}
+    assert {(r[17], r[18], r[13]) for r in list(exported["原表核对"].values)[1:]} == {
+        (6, "mixed", "订单类型待核实"), (7, "mixed", "非正单退单记录"),
+    }
     folded_rows = list(exported["折叠成员证据"].values)[1:]
     assert [(r[1], r[20]) for r in folded_rows] == [
         ("代表行", "mixed"), ("旧批次成员", "older-missing-contract"),
@@ -220,8 +222,12 @@ def test_warehouse_manual_mark_stays_locked_on_quantity_amendment_and_cancellati
 @pytest.mark.parametrize("order_type", ["备料单", "正单", "", "取消单"])
 def test_nonzero_unplaced_cancellation_in_any_order_type_needs_quantity_review(order_type):
     value = row(1, order_type=order_type, quantity=40, schedule_section="CANCELLED")
-    result = page(effective(batch("preparation-cancel", [value])), context())["items"][0]
-    assert (result["queue"], result["label"]) == ("DATA_ISSUE", "取消数量待核")
+    projection = effective(batch("preparation-cancel", [value]))
+    ctx = context()
+    result, = classified(projection, ctx)
+    assert result.label == "取消数量待核"
+    assert result.queue == ("ATTENTION" if order_type == "正单" else "DATA_ISSUE")
+    assert bool(page(projection, ctx)["items"]) is (order_type == "正单")
 
 
 @pytest.mark.parametrize("quantity", [0, 40])
@@ -233,7 +239,8 @@ def test_pending_preparation_should_hold_an_older_regular_order(quantity):
     late_upload = batch("late-older", [formal], day="2026-12-02")
     current = effective(first, changed, late_upload)
     found = page(current, context())["items"]
-    assert any(item["queue"] == "DATA_ISSUE" and item["batch_id"] == "prepared" for item in found)
+    assert all(item["batch_id"] != "prepared" for item in found)
+    assert any(item.queue == "DATA_ISSUE" and item.source.batch.id == "prepared" for item in classified(current, context()))
     previous = next(item for item in found if item["batch_id"] == "regular")
     assert previous["label"] == "前版有效行 · 等待核实冲突"
     assert not previous["can_order"] and not previous["batch_orderable"]

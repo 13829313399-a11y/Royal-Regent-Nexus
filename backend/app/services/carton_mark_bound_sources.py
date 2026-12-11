@@ -8,6 +8,8 @@ import re
 from collections import defaultdict
 from openpyxl.utils.cell import coordinate_to_tuple
 
+from app.services import carton_mark_model as model
+
 
 def _key(text):
     return re.sub(r'[^a-z0-9]','',text.lower()).replace('facillity','facility')
@@ -59,7 +61,7 @@ def linked(source):
         records[key]=dict(row_id=key,panels=panels)
     if set(records)!={r['id'] for r in rows}:return None
     try:plan=flow.validate(json.dumps(dict(template_id='source-flow-v1',paper='A3',orientation='landscape',records=[records[r['id']] for r in rows]),ensure_ascii=False),source,review_mode=True)
-    except flow.pilot.PilotError:return None
+    except model.ReadError:return None
     plan._warnings.append('完整箱面按原稿标签、单元格显示值及其明确的当前行引用自动恢复；未将辅助表内部物料号、总数量等替换为印刷字段。')
     return plan
 
@@ -97,7 +99,7 @@ def table_template(source):
             if len(entries)==1:
                 if re.fullmatch(r'MADE\s+IN\s+.+',label.text,re.I):fields.append((None,[label]))
                 elif re.fullmatch(r'\d{12,14}',label.text):
-                    possible=[(col,value) for name,items in headers.items() if name in {'barcode','gtin','upc','ean'} for col,value in items if flow.pilot.normalized(value.text)==flow.pilot.normalized(label.text)]
+                    possible=[(col,value) for name,items in headers.items() if name in {'barcode','gtin','upc','ean'} for col,value in items if model.normalized(value.text)==model.normalized(label.text)]
                     if len(possible)!=1:return None
                     bindings[label.id]=possible[0][0];bars.append(label)
                 continue
@@ -105,7 +107,7 @@ def table_template(source):
             possible=headers.get(canonical(label.text),[])
             if len(possible)!=1:return None
             col,value=possible[0];parts=[c for _,c in entries[1:]]
-            exact=[c for c in parts if flow.pilot.normalized(c.text)==flow.pilot.normalized(value.text)]
+            exact=[c for c in parts if model.normalized(c.text)==model.normalized(value.text)]
             if len(exact)!=1:return None
             bindings[exact[0].id]=col;fields.append((label,parts))
         panels.append((block,fields,bars))
@@ -124,7 +126,7 @@ def table_template(source):
                 barcodes=[dict(source=selected(c),kind={12:'UPCA',13:'EAN13',14:'ITF14'}.get(len(selected(c)['value']),'Code128'),width_mm=70.,height_mm=35.,note_ids=[]) for c in bars]))
         records.append(dict(row_id=row['id'],panels=output))
     try:plan=flow.validate(json.dumps(dict(template_id='source-flow-v1',paper='A3',orientation='landscape',records=records),ensure_ascii=False),source,review_mode=True)
-    except flow.pilot.PilotError:return None
+    except model.ReadError:return None
     plan._warnings.append('已按唯一正侧唛模板的原文标签与首行明细逐项一致关系绑定当前表列，分别生成每行；模板单位和分面保留，未复制示例数字。')
     return plan
 
@@ -175,7 +177,7 @@ def build(source):
             for label,parts in fields+[(label,[value]) for label,value in bars]:
                 if not label or _key(label.text) not in identity_keys:continue
                 target=column_for(row,label.text)
-                if target is None or len(parts)!=1 or flow.pilot.normalized(parts[0].text)!=flow.pilot.normalized(target.text):valid=False;break
+                if target is None or len(parts)!=1 or model.normalized(parts[0].text)!=model.normalized(target.text):valid=False;break
                 identities.append(target.id)
             if valid and len(set(identities))>=2:candidates.append(row)
         if len(candidates)!=1:continue
@@ -188,18 +190,18 @@ def build(source):
             # Equal native identity values can use the actual current row ID.
             # Other literal print text (e.g. a shortened product name) stays as
             # the supplied print block, never rewritten from a catalog.
-            if target and len(parts)==1 and flow.pilot.normalized(parts[0].text)==flow.pilot.normalized(target.text):parts=[target]
+            if target and len(parts)==1 and model.normalized(parts[0].text)==model.normalized(target.text):parts=[target]
             printed.append(dict(label=choice(label) if label else None,parts=[choice(c) for c in parts],role='normal'))
         barcodes=[]
         for label,cell in bars:
             target=column_for(row,label.text)
-            if target and flow.pilot.normalized(target.text)==flow.pilot.normalized(cell.text):cell=target
+            if target and model.normalized(target.text)==model.normalized(cell.text):cell=target
             barcodes.append(dict(source=choice(cell),kind={12:'UPCA',13:'EAN13',14:'ITF14'}[len(cell.text)],width_mm=70.,height_mm=35.,note_ids=[]))
         if not barcodes or len(printed)<4:continue
         records[row['id']]=dict(row_id=row['id'],panels=[dict(face='front',copies=source['face_copies'][block['sheet']]['front'],logo=flow.constraints(source)['logo'],fields=printed,barcodes=barcodes,symbols=[])])
     if set(records)!={r['id'] for r in rows}:return None
     try:
         plan=flow.validate(json.dumps(dict(template_id='source-flow-v1',paper='A3',orientation='landscape',records=[records[r['id']] for r in rows]),ensure_ascii=False),source,review_mode=True)
-    except flow.pilot.PilotError:return None
+    except model.ReadError:return None
     plan._warnings.append('已按原稿完整箱面区块与当前明细的PO、目的地/条码逐组唯一对应，自动恢复全部箱面；没有沿用模型漏行结果。')
     return plan

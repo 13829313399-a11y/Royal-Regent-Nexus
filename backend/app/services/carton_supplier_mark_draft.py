@@ -10,7 +10,6 @@ from pypdf import PdfReader
 
 from app.core.config import settings
 from app.services import carton_supplier_portal as portal
-from app.services import carton_supplier_mark_ai as ai
 from app.services.carton_mark import MAX_DOCUMENT_FILE_BYTES, extract_excel_document_items, CartonMarkDocumentError
 from app.services.document_tools.document_ir import ToolError
 from app.services.document_tools.storage import root, safe_name
@@ -50,66 +49,19 @@ def source(db, user, factory, asset_id, revision):
     return dict(name=asset.file_name, content=content, sha256=asset.sha256, revision=asset.revision)
 
 
-def original(name, content, engine, consent, supplements):
+def original(name, content):
     name = safe_name(name)
     if Path(name).suffix.lower() not in {".xls", ".xlsx"}:
         raise HTTPException(422, "请选择 .xls / .xlsx 文件")
     if not 0 < len(content) <= MAX_DOCUMENT_FILE_BYTES:
         raise HTTPException(413, "Excel 文件须为 1 字节至 20 MB")
-    if set(supplements) - {"quantity", "carton_total"} or any(
-            not isinstance(v, str) or len(v) > 100 for v in supplements.values()):
-        raise HTTPException(422, "此审阅稿仅支持补齐每箱数量和总箱数")
-    if engine == "excel_original" and supplements:
-        raise HTTPException(422, "原版导出不修改 Excel 内容，请在原文件中补齐")
-    result = dict(excel_file_name=name, excel_bytes=content, unbound=True, contract_no="", item_no="",
-                  issue_id="", supplements=supplements, order_fields={}, source_item="")
-    if engine == "deepseek_zumiez":
-        if not consent:
-            raise HTTPException(422, "请先同意发送本次必要文字给 DeepSeek")
-        from app.services import carton_mark_kroger as kroger
-        try:
-            kroger_source = kroger.extract(name, content)
-        except ai.pilot.PilotError as exc:
-            raise HTTPException(422, str(exc)) from None
-        try:
-            if kroger_source:
-                if supplements:
-                    raise HTTPException(422, "数量和箱数取当前 PO 明细表，不能用共用补齐值覆盖多单数据")
-                _, signature = ai.provider_configuration()
-                result.update(ai_profile="kroger", kroger_source=kroger_source, provider_signature=signature,
-                              ai_consent_version=ai.CONSENT_VERSION)
-                return result
-            _, template, reference, signature = ai.configuration()
-        except (ai.pilot.PilotError, OSError, ValueError, KeyError):
-            raise HTTPException(503, "DeepSeek或Zumiez模板素材尚未就绪") from None
-        result.update(provider_signature=signature, ai_consent_version=ai.CONSENT_VERSION,
-                      layout=dict(config=template, reference_bytes=reference))
-        try:
-            ai.current_evidence(result)
-        except ai.pilot.PilotError as exc:
-            if not any(fragment in str(exc) for fragment in ("原稿结构未匹配", "此模板仅支持一个明确")):
-                raise HTTPException(422, str(exc)) from None
-            from app.services import carton_mark_flexible as flexible
-            try:
-                result.update(ai_profile="flexible", flexible_source=flexible.read(name, content))
-            except ai.pilot.PilotError as problem:
-                raise HTTPException(422, str(problem)) from None
-    return result
+    return dict(excel_file_name=name, excel_bytes=content)
 
 
-def prepare(original, engine):
+def prepare(original):
     if not _SLOTS.acquire(blocking=False):
         raise HTTPException(429, "正在生成其他文档，请稍后手动重试")
     try:
-        if engine == "deepseek_zumiez":
-            if original.get("ai_profile") == "flexible":
-                from app.services import carton_mark_flexible as flexible
-                return flexible.prepare(original)
-            if original.get("ai_profile") == "kroger":
-                from app.services import carton_mark_kroger as kroger
-                return kroger.prepare(original)
-            content, pages, warnings, _ = ai.prepare(original)
-            return content, pages, warnings + ["未关联订单；合同及内部货号留空，不读取其他订单数据。"]
         # Use the existing isolated Office engine: macros/link updates disabled,
         # unique profile, bounded timeout and process-tree cleanup.
         try:

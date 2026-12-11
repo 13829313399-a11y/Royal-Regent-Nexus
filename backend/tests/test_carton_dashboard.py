@@ -297,7 +297,7 @@ def test_workspace_reads_all_effective_batches_excludes_deleted_and_limits_paylo
 
 def test_schedule_audit_replays_many_events_with_one_source_index_per_reader(db, monkeypatch):
     from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch, CartonOrder
-    from app.services import carton_procurement as core
+    from app.services import carton_schedule_order_actions as actions
     from app.services.carton_schedule_tracking import identity, legacy_identity
 
     factory = "huakang-b"
@@ -338,10 +338,10 @@ def test_schedule_audit_replays_many_events_with_one_source_index_per_reader(db,
         return count
 
     for name in ("identity", "legacy_identity", "so_identity"):
-        monkeypatch.setattr(core, name, counting(getattr(core, name)))
-    marks = core.schedule_order_marks(db, factory)
+        monkeypatch.setattr(actions, name, counting(getattr(actions, name)))
+    marks = actions.schedule_order_marks(db, factory)
     assert {key: value["demand_snapshot"] for key, value in marks.items() if value["marked"]} == expected_marks
-    assert core._schedule_order_links(db, factory) == expected_links
+    assert actions._schedule_order_links(db, factory) == expected_links
     assert len(calls) <= 6 * len(rows) + 3 * 80
     assert not db.dirty
 

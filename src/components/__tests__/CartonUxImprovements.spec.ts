@@ -1,16 +1,9 @@
 import { mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import CartonReasonQuickPicks from '../CartonReasonQuickPicks.vue'
 import CartonReceiptPaperSelection from '../CartonReceiptPaperSelection.vue'
-import CartonOrderBatchActionDialog from '../CartonOrderBatchActionDialog.vue'
 import CartonSelectionSummary from '../CartonSelectionSummary.vue'
 import { applyDefaultPaperUnit, defaultUnitForPaperType } from '@/features/carton-procurement/paperCatalog'
-import { cartonSpecialRequestsApi } from '@/api/cartonSpecialRequests'
-
-vi.mock('@/api/cartonSpecialRequests', () => ({
-  cartonSpecialRequestsApi: { batchAction: vi.fn().mockResolvedValue({}) },
-}))
-
 describe('carton UX improvements', () => {
   it('auto-defaults paper units by paper type, prioritizing boxes over boards and preserving custom units', () => {
     expect(defaultUnitForPaperType('外箱')).toBe('个')
@@ -114,33 +107,5 @@ describe('carton UX improvements', () => {
     await rows[2]!.trigger('click')
     expect(wrapper.emitted('select')?.length).toBe(1)
     wrapper.unmount()
-  })
-
-  it('keeps batch cancel reason optional with quick-picks while keeping batch delete reason mandatory', async () => {
-    const entry = {
-      kind: 'PURCHASE' as const,
-      order: { order_no: 'CT-001', customer_name: '测试客户', revision: 1 },
-    } as any
-    const stubs = { DialogPortal: { template: '<div><slot /></div>' } }
-    const cancelWrapper = mount(CartonOrderBatchActionDialog, {
-      props: { open: true, factoryId: 'huaxing', viewerKey: 'u1', action: 'CANCEL', entries: [entry] },
-      global: { stubs },
-    })
-    const cancelBtn = cancelWrapper.findAll('button[type="submit"]')[0]!
-    expect(cancelBtn.attributes('disabled')).toBeUndefined()
-    await cancelWrapper.get('form').trigger('submit')
-    expect(cartonSpecialRequestsApi.batchAction).toHaveBeenCalledTimes(1)
-    cancelWrapper.unmount()
-
-    vi.mocked(cartonSpecialRequestsApi.batchAction).mockClear()
-    const deleteWrapper = mount(CartonOrderBatchActionDialog, {
-      props: { open: true, factoryId: 'huaxing', viewerKey: 'u1', action: 'DELETE', entries: [entry] },
-      global: { stubs },
-    })
-    const deleteBtn = deleteWrapper.findAll('button[type="submit"]')[0]!
-    expect(deleteBtn.attributes('disabled')).toBeDefined()
-    await deleteWrapper.get('form').trigger('submit')
-    expect(cartonSpecialRequestsApi.batchAction).not.toHaveBeenCalled()
-    deleteWrapper.unmount()
   })
 })

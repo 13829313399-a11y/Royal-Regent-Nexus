@@ -1,27 +1,24 @@
+from app.services import carton_mark_images, carton_mark_review_context
 import io
 import json
 
 import pytest
 from fastapi import HTTPException
-from PIL import Image
 from pypdf import PdfReader
 
 from app.services import carton_mark_workbench as workbench
 from app.services import carton_mark_flexible as flow
-from app.services import carton_supplier_mark_ai as ai
-from app.services import carton_mark_ai_pilot as pilot
+from app.services import carton_mark_model as model
 from test_carton_mark_flexible import table_workbook,table_plan
 
 
 def setup(monkeypatch):
     content=table_workbook();original=dict(excel_file_name="original.xlsx",excel_bytes=content)
     source=flow.read("original.xlsx",content);calls=[]
-    monkeypatch.setattr(ai,"configuration",lambda:({},pilot.load_template(),b"reference","signature"))
-    monkeypatch.setattr(workbench.carton_mark_images,"collect",lambda *args,**kwargs:([],[],[]))
-    image=io.BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG")
-    monkeypatch.setattr(flow,"crop_reference",lambda *args:image.getvalue())
+    monkeypatch.setattr(model, "provider_configuration", lambda: ({}, "signature"))
+    monkeypatch.setattr(carton_mark_images,"collect",lambda *args,**kwargs:([],[],[]))
     def provider(*args,**kwargs):calls.append(args);return json.dumps(table_plan(source)),{}
-    monkeypatch.setattr(pilot,"request_plan",provider)
+    monkeypatch.setattr(model,"request_plan",provider)
     return original,calls
 
 
@@ -46,7 +43,7 @@ def test_review_cannot_be_reused_for_another_owner_source_or_edited_plan(monkeyp
     if kind=="owner":owner="different-owner"
     if kind=="file":original={**original,"excel_bytes":original["excel_bytes"]+b"changed"}
     if kind=="payload":payload=payload.replace("PO-SYNTHETIC-A","FORGED-PO")
-    if kind=="expired":monkeypatch.setattr(workbench.time,"time",lambda:9_999_999_999)
+    if kind=="expired":monkeypatch.setattr(carton_mark_review_context.time,"time",lambda:9_999_999_999)
     if kind=="invalid_edit":edits={"r999p0f0":"test"}
     if kind=="po_edit":
         field=next(f for f in read["records"][0]["panels"][0]["fields"] if f["locked"]);edits={field["id"]:"DIFFERENT-PO"}
@@ -58,17 +55,17 @@ def test_review_cannot_be_reused_for_another_owner_source_or_edited_plan(monkeyp
 def test_local_image_reference_text_cannot_change_native_business_values_or_barcode_dimensions(monkeypatch):
     original,_=setup(monkeypatch)
     source=flow.read("original.xlsx",original["excel_bytes"])
-    source["notes"].append(pilot.Evidence(id="I1",kind="image_reference_text",location="原图!image:1",text="旧示例条码尺寸900mm x 900mm；旧PO123456"))
+    source["notes"].append(model.Evidence(id="I1",kind="image_reference_text",location="原图!image:1",text="旧示例条码尺寸900mm x 900mm；旧PO123456"))
     assert flow.constraints(source)["height"]==32
     result=table_plan(source)
     result["records"][0]["panels"][0]["fields"][0]["parts"]=[dict(source_id="I1",value="123456")]
-    with pytest.raises(pilot.PilotError):flow.validate(json.dumps(result),source)
+    with pytest.raises(model.ReadError):flow.validate(json.dumps(result),source)
 
 
 def test_source_only_fallback_and_manual_addition_keep_native_values_traceable(monkeypatch):
     original,calls=setup(monkeypatch)
-    def incomplete(*a,**k):calls.append(a);raise pilot.PilotError('模型响应不完整')
-    monkeypatch.setattr(pilot,'request_plan',incomplete)
+    def incomplete(*a,**k):calls.append(a);raise model.ReadError('模型响应不完整')
+    monkeypatch.setattr(model,'request_plan',incomplete)
     read=workbench.read(original,'owner');assert read['mode']=='needs_mapping' and len(read['records'])==2
     pdf,_,_=workbench.render(original,'owner',read['payload'],read['signature'],{},[],'A3','portrait',
         [dict(record=0,face='side',label='NW',value='2.5 KGS')],[])
@@ -93,8 +90,8 @@ def test_source_only_mark_pairs_native_labels_values_and_units_without_truncatin
     assert any(f.label and f.label.value=='CARTON NO:' for f in front.fields)
     assert front.barcodes and side.barcodes
     assert all('mark (two sides)' not in part.value.lower() for p in (front,side) for f in p.fields for part in f.parts)
-    def incomplete(*args,**kwargs):calls.append(args);raise pilot.PilotError('synthetic incomplete response')
-    monkeypatch.setattr(pilot,'request_plan',incomplete)
+    def incomplete(*args,**kwargs):calls.append(args);raise model.ReadError('synthetic incomplete response')
+    monkeypatch.setattr(model,'request_plan',incomplete)
     read=workbench.read(original,'owner')
     assert read['mode']=='needs_mapping' and read['orientation']=='landscape'
     pdf,_,_=workbench.render(original,'owner',read['payload'],read['signature'],{},[],read['paper'],read['orientation'],include_sources=False)
@@ -120,7 +117,7 @@ def test_compact_pointer_plan_materializes_unchanged_native_text_and_rejects_unk
     raw=expand(json.dumps(plan),source);assert '000123' in raw
     valid=flow.validate(raw,source,review_mode=True);assert len(valid.records)==2
     plan['records'][0]['panels'][0]['fields'][0]['source_ids']=['E999999']
-    with pytest.raises(pilot.PilotError):expand(json.dumps(plan),source)
+    with pytest.raises(model.ReadError):expand(json.dumps(plan),source)
 
 
 def test_manual_native_barcode_is_checked_and_another_po_source_is_refused(monkeypatch):
@@ -216,17 +213,17 @@ def test_multi_sheet_notes_survive_read_all_reviewed_and_rerender_without_repeat
     source=flow.read(original['excel_file_name'],content,allow_unresolved=True)
     assert len(source['notes'])==176
     assert len(flow.read(original['excel_file_name'],content,allow_unresolved=True,worksheets=['AUSYD'])['notes'])==44
-    with pytest.raises(pilot.PilotError,match='备注过多'):flow.read(original['excel_file_name'],content)
-    monkeypatch.setattr(ai,'configuration',lambda:({},pilot.load_template(),b'reference','signature'))
-    monkeypatch.setattr(workbench.carton_mark_images,'collect',lambda *a,**k:([],[],[]))
+    with pytest.raises(model.ReadError,match='备注过多'):flow.read(original['excel_file_name'],content)
+    monkeypatch.setattr(model, "provider_configuration", lambda: ({}, "signature"))
+    monkeypatch.setattr(carton_mark_images,'collect',lambda *a,**k:([],[],[]))
     calls=[]
     def provider(*a,**k):
         calls.append(a)
-        if provider_fails:raise pilot.PilotError('synthetic incomplete response')
+        if provider_fails:raise model.ReadError('synthetic incomplete response')
         return json.dumps(dict(template_id='source-flow-v1',paper='A3',orientation='portrait',records=[
             dict(panels=[dict(face='front',copies=2,logo=False,fields=[dict(label_id=None,source_ids=[c.id],role='normal')],barcodes=[],symbols=[])])
             for c in source['cells'] if c.text.startswith('CURRENT-ITEM-')])),{}
-    monkeypatch.setattr(pilot,'request_plan',provider)
+    monkeypatch.setattr(model,'request_plan',provider)
     read=workbench.read(original,'owner')
     assert read['mode']==('needs_mapping' if provider_fails else 'ai') and len(read['notes'])==176
     selected=[n['id'] for n in read['notes']]
@@ -245,7 +242,7 @@ def test_extended_note_bounds_fail_explicitly_without_dropping_source_notes(over
     texts=([f'备注 {i}' for i in range(2501)] if overflow=='count' else
            ['备注'+'字'*3998]*31 if overflow=='characters' else ['备注'+'字'*3999])
     doc=SimpleNamespace(items=[SimpleNamespace(location=f'Sheet1!A{i+1}',text=t) for i,t in enumerate(texts)])
-    with pytest.raises(pilot.PilotError,match='未调用API'):
+    with pytest.raises(model.ReadError,match='未调用API'):
         collect('bounded.xls',b'',extracted=doc,extended=True)
 
 
@@ -276,7 +273,7 @@ def test_model_gets_native_structure_and_only_source_cited_uncertainties_are_sho
     raw['uncertainties']=[dict(source_ids=[note.id],message='请核实这项制版要求'),dict(source_ids=['E999999'],message='伪造来源')]
     received=[]
     def provider(entries,*a,**k):received.extend(entries);return json.dumps(raw),{}
-    monkeypatch.setattr(pilot,'request_plan',provider)
+    monkeypatch.setattr(model,'request_plan',provider)
     read=workbench.read(original,'owner')
     assert read['mode']=='ai' and any(e.id=='S1' and e.kind=='source_structure' for e in received)
     questions=[i for i in read['issues'] if i['kind']=='question']
@@ -285,7 +282,7 @@ def test_model_gets_native_structure_and_only_source_cited_uncertainties_are_sho
     assert all('伪造来源' not in i['message'] for i in read['issues'])
     full,_,_=workbench.render(original,'owner',read['payload'],read['signature'],{},[],'A3','landscape')
     assert '请核实这项制版要求' in '\n'.join(p.extract_text() for p in PdfReader(io.BytesIO(full)).pages)
-    source['notes'].append(pilot.Evidence(id='Q1',kind='model_question',location='AI待确认!1',text='条码高度最低900mm，请确认'))
+    source['notes'].append(model.Evidence(id='Q1',kind='model_question',location='AI待确认!1',text='条码高度最低900mm，请确认'))
     assert flow.constraints(source)['height']==32
 
 

@@ -53,7 +53,7 @@ class MergeRequest(StrictModel):
     extra_columns_to_remarks: list[int] = Field(default_factory=list, max_length=256)
     resolutions: dict[str, Literal["primary", "secondary"]] = Field(default_factory=dict, max_length=250000)
     profile: Literal["generic", "carton-packaging"] = "generic"
-    template_id: Literal["carton-packaging", "carton-paper-options", "carton-locations", "carton-history-orders", "carton-opening-inventory", "carton-weekly-schedule"] | None = None
+    template_id: Literal["carton-packaging", "carton-paper-options", "carton-locations", "carton-opening-inventory", "carton-weekly-schedule"] | None = None
     factory_id: str | None = Field(default=None, max_length=64)
     batch_size: int | None = Field(default=None, ge=1, le=1000)
 

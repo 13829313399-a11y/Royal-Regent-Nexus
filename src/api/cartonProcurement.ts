@@ -160,7 +160,6 @@ export interface CartonOrderResponse {
   schedule_split_source?: CartonScheduleSplitSource | null
   can_delete?: boolean
   deletion_block_reason?: string
-  can_delete_history?: boolean
   customer_po?: string
   usage_status?: string
   usage_status_label?: string
@@ -285,18 +284,6 @@ export type CartonOrderUpdateRequest = Omit<CartonOrderCreateRequest, 'status' |
   reason: string
 }
 
-export interface CartonHistoryOrderImportResponse {
-  factory_id: string
-  original_filename: string
-  row_count: number
-  group_count: number
-  imported_count: number
-  imported_line_count: number
-  skipped_count: number
-  imported_orders: string[]
-  skipped_orders: string[]
-  warnings: string[]
-}
 
 export interface CartonOrderHistorySuggestionResponse {
   item_no: string
@@ -347,7 +334,8 @@ export interface OpeningInventoryOptions {
   customer_name: string
   warehouse: string
   snapshot_date?: string
-  dimension_unit: 'cm' | 'in'
+  cutover_date?: string
+  dimension_unit: 'cm' | 'in' | 'mm'
   currency: string
 }
 export interface OpeningInventoryBatch {
@@ -360,7 +348,8 @@ export interface OpeningBatchReversalPreview extends OpeningInventoryBatch {
   totals: Array<{ unit: string; quantity: string }>
   rows: Array<{ movement_id: string; customer_name: string; contract_no: string; item_no: string
     packaging_type: string; paper_quality: string; specification: string; quantity: string
-    unit: string; unit_price: string; location: string; occurred_at: string }>
+    unit: string; unit_price: string; location: string; occurred_at: string
+    original_inbound_at?: string; cutover_date?: string; original_supplier?: string; original_document_no?: string }>
 }
 export interface OpeningBatchReversalResult {
   factory_id: string; batch_id: string; reversed_count: number; status: 'REVERSED'
@@ -373,7 +362,7 @@ export interface OpeningInventoryPreview {
   rows: Array<{ source: string; customer_name: string; contract_no: string; item_no: string
     packaging_type: string; paper_quality: string; specification: string; unit: string
     opening_quantity: string; unit_price: string | null; amount: string | null
-    currency: string; location: string; warehouse?: string; original_inbound_at?: string; occurred_at?: string; status: 'READY' | 'DUPLICATE' | 'ZERO'; warnings: string[] }>
+    currency: string; location: string; warehouse?: string; original_inbound_at?: string; occurred_at?: string; cutover_date?: string; original_supplier?: string; original_document_no?: string; status: 'READY' | 'DUPLICATE' | 'ZERO'; warnings: string[] }>
   totals: Array<{ unit: string; currency: string; quantity: string; amount: string | null; missing_price_count: number }>
 }
 
@@ -455,6 +444,8 @@ export interface CartonInventoryBalanceResponse {
 }
 
 export interface CartonInventoryMovementCreateRequest {
+  original_supplier?: string
+  original_document_no?: string
   return_date?: string
   workshop_id?: string
   location_id?: string
@@ -605,6 +596,8 @@ export interface CartonImportBatchResponse {
     change_counts?: Record<string, number>
     schedule_customer?: { customer_code: string; customer_name: string }
     schedule_coverage?: ScheduleCoverageEvidence
+    huakang_b_archive?: string
+    huakang_b_archive_count?: number
     document?: { delivery_note_no?: string; delivery_date?: string; raw_text_excerpt?: string }
     rows?: CartonImportPreviewRow[]
   }
@@ -896,8 +889,8 @@ export const cartonProcurementApi = {
       { factory_id: factoryId, key })
     return response.data
   },
-  async reviewScheduleChange(factory_id: string, batch_id: string, source_sheet: string, source_row: number, inspection_action?: CartonInspectionAction, expected_fingerprint?: string) {
-    await http.post('/carton-procurement/schedule-change-review', { factory_id, batch_id, source_sheet, source_row, inspection_action, expected_fingerprint })
+  async reviewScheduleChange(factory_id: string, batch_id: string, source_sheet: string, source_row: number, inspection_action?: CartonInspectionAction, expected_fingerprint?: string, reason?: string) {
+    await http.post('/carton-procurement/schedule-change-review', { factory_id, batch_id, source_sheet, source_row, inspection_action, expected_fingerprint, ...(reason ? { reason } : {}) })
   },
   async reviewScheduleChanges(factory_id: string, rows: CartonScheduleReviewItem[]) {
     return (await http.post<{ reviewed_count: number }>('/carton-procurement/schedule-change-review/bulk', { factory_id, rows })).data
@@ -986,6 +979,11 @@ export const cartonProcurementApi = {
       if (!response.data.items.length || items.length >= response.data.total) return items
     }
   },
+  async submittedScheduleOrder(factoryId: string, requestId: string) {
+    return (await http.get<CartonOrderResponse | null>('/carton-procurement/schedule-summary/submitted-order', {
+      params: { factory_id: factoryId, request_id: requestId },
+    })).data
+  },
   async createOrder(payload: CartonOrderCreateRequest) {
     const response = await http.post<CartonOrderResponse>('/carton-procurement/orders', payload)
     return response.data
@@ -1036,11 +1034,6 @@ export const cartonProcurementApi = {
       { factory_id: factoryId, expected_revision: order.revision, responsibility, reason, lines },
     )
   },
-  async deleteHistoryOrder(factoryId: string, order: CartonOrderResponse, reason: string) {
-    await http.post(`/carton-procurement/orders/${encodeURIComponent(order.order_no)}/delete-history`, {
-      factory_id: factoryId, expected_revision: order.revision, reason,
-    })
-  },
   async deleteOrder(factoryId: string, order: CartonOrderResponse, reason: string) {
     await http.post(`/carton-procurement/orders/${encodeURIComponent(order.order_no)}/delete`, {
       factory_id: factoryId, expected_revision: order.revision, reason,
@@ -1048,12 +1041,6 @@ export const cartonProcurementApi = {
   },
   async bulkDeleteOrders(factoryId: string, orders: CartonOrderResponse[], reason: string) {
     await http.post('/carton-procurement/orders/bulk-delete', {
-      factory_id: factoryId, reason,
-      items: orders.map(order => ({ order_no: order.order_no, expected_revision: order.revision })),
-    })
-  },
-  async bulkDeleteHistoryOrders(factoryId: string, orders: CartonOrderResponse[], reason: string) {
-    await http.post('/carton-procurement/orders/bulk-delete-history', {
       factory_id: factoryId, reason,
       items: orders.map(order => ({ order_no: order.order_no, expected_revision: order.revision })),
     })
@@ -1162,22 +1149,6 @@ export const cartonProcurementApi = {
         expected_revision: order.revision,
       })),
     })
-    return response.data
-  },
-  async previewHistoryOrders(factoryId: string, file: File) {
-    const form = new FormData()
-    form.append('file', file)
-    return (await http.post<CartonHistoryOrderPreview>('/carton-procurement/history-orders/preview', form, { params: { factory_id: factoryId }, headers: { 'Content-Type': 'multipart/form-data' } })).data
-  },
-  async uploadHistoryOrders(factoryId: string, file: File, fingerprint?: string) {
-    const form = new FormData()
-    form.append('file', file)
-    if (fingerprint) form.append('expected_preview_fingerprint', fingerprint)
-    const response = await http.post<CartonHistoryOrderImportResponse>(
-      '/carton-procurement/orders/history-imports',
-      form,
-      { params: { factory_id: factoryId }, headers: { 'Content-Type': 'multipart/form-data' } },
-    )
     return response.data
   },
   async searchOrderHistoryItems(
@@ -1308,6 +1279,8 @@ export const cartonProcurementApi = {
     items: Array<{
       workshop_id?: string
       material_correction_id?: string
+      original_supplier?: string
+      original_document_no?: string
       order_line_id: string | null
       reference_movement_id: string | null
       quantity: number
@@ -1405,16 +1378,16 @@ export const cartonProcurementApi = {
     )
     return response.data
   },
-  async setScheduleOrderMarks(factoryId: string, batchId: string, rows: Array<{ source_sheet: string; source_row: number }>, marked: boolean, reason?: string) {
+  async setScheduleOrderMarks(factoryId: string, batchId: string, rows: Array<{ source_sheet: string; source_row: number }>, marked: boolean, reason?: string, currentOnly = false) {
     const response = await http.post<{ items: Array<{ identity: string; marked: boolean; demand_snapshot: CartonScheduleDemandSnapshot }>; changed_count: number }>(
       '/carton-procurement/schedule-order-marks/bulk',
-      { factory_id: factoryId, batch_id: batchId, rows, marked, ...(reason ? { reason } : {}) },
+      { factory_id: factoryId, batch_id: batchId, rows, marked, ...(reason ? { reason } : {}), ...(currentOnly ? { current_only: true } : {}) },
     )
     return response.data
   },
-  async setEffectiveScheduleOrderMarks(factoryId: string, rows: Array<{ batch_id: string; source_sheet: string; source_row: number }>) {
+  async setEffectiveScheduleOrderMarks(factoryId: string, rows: Array<{ batch_id: string; source_sheet: string; source_row: number }>, marked = true, reason?: string) {
     const response = await http.post<{ changed_count: number }>('/carton-procurement/schedule-order-marks/bulk',
-      { factory_id: factoryId, rows, marked: true })
+      { factory_id: factoryId, rows, marked, ...(reason ? { reason } : {}) })
     return response.data
   },
   async listImports(
@@ -1620,18 +1593,4 @@ export interface CartonReceiptSummary {
   business_kinds?: string[]
   id: string; receipt_no: string; delivery_note_no: string; delivery_date: string; acceptance_date: string | null
   status: CartonReceiptResponse['status']; confirmed_at: string | null; operator: string; line_count: number; customers: string; contracts: string
-}
-
-export interface CartonHistoryOrderPreview {
-  supplier_id?: string; supplier_name?: string;
-  factory_id: string; original_filename: string; source_fingerprint: string;
-  row_count: number; group_count: number; line_count: number; ready_count: number; draft_count: number; skipped_count: number;
-  warnings: string[]; errors: string[];
-  orders: Array<{ customer_po?: string; source_rows: string[]; order_no: string; customer_name: string; contract_no: string; item_no: string;
-    product_name: string; product_order_quantity: string | null; order_date: string; due_date: string | null; customer_due_date: string | null;
-    status: string; quantity_basis: string; duplicate: boolean; ready: boolean; warnings: string[];
-    lines: Array<{ packaging_type: string; paper_quality: string; specification: string; dimension_unit: string;
-      net_weight_kg?: string | null; gross_weight_kg?: string | null;
-      quantity_rule?: PaperQuantityRule | null;
-      usage_quantity: string | null; required_quantity: string; unit: string; unit_price: string; currency: string; process_note?: string; note: string }> }>
 }

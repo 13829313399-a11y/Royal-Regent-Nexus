@@ -51,8 +51,8 @@ describe('spreadsheet merge API contract', () => {
   })
   it('includes the factory for downloading an authorized original template', async () => {
     const blob = new Blob(['data'])
-    vi.mocked(http.get).mockResolvedValue({ data: blob, headers: { 'content-disposition': 'attachment; filename="history-template.xlsx"' } })
-    expect(await spreadsheetMergeApi.template('carton-history-orders', 'huaxing')).toEqual({ blob, filename: 'history-template.xlsx' })
-    expect(http.get).toHaveBeenCalledWith('/tools/spreadsheet-merge/templates/carton-history-orders', expect.objectContaining({ params: { factory_id: 'huaxing' }, responseType: 'blob' }))
+    vi.mocked(http.get).mockResolvedValue({ data: blob, headers: { 'content-disposition': 'attachment; filename="opening-template.xlsx"' } })
+    expect(await spreadsheetMergeApi.template('carton-opening-inventory', 'huaxing')).toEqual({ blob, filename: 'opening-template.xlsx' })
+    expect(http.get).toHaveBeenCalledWith('/tools/spreadsheet-merge/templates/carton-opening-inventory', expect.objectContaining({ params: { factory_id: 'huaxing' }, responseType: 'blob' }))
   })
 })

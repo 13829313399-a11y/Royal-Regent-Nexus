@@ -18,7 +18,7 @@ const source = { factory_id: 'huaxing', batch_id: 'batch2', source_sheet: 'ITEM'
   customer_code: 'C1', customer_name: '客户一', contract_no: 'CT-1', item_no: 'ITEM-1', product_name: null,
   source_reference: 'SO-1', customer_po: null, quantity: 100, carton_rule: '10', customer_due_date: '2026-12-13',
   queue: 'ATTENTION', label: '排期有新变动待核', changes: [], orders: [], can_order: true, can_review: false } as const
-const result = { items: [{ ...source, changes: [], orders: [] }], counts: { ALL: 53, ATTENTION: 51, DATA_ISSUE: 0, ORDERED: 1, FUTURE: 1 },
+const result = { items: [{ ...source, changes: [], orders: [] }], counts: { ALL: 53, ATTENTION: 51, ORDERED: 1, FUTURE: 1 },
   customers: [{ code: 'C1', name: '客户一' }, { code: 'EMPTY', name: '空客户' }], version: 'verified' }
 const props = { factoryId: 'huaxing', revision: 0, initialCustomer: '', initialSearch: '', canWork: () => false,
   canMark: () => true, actionBusy: false }
@@ -32,24 +32,23 @@ describe('factory schedule summary', () => {
     await flushPromises()
     expect(view.text()).toContain('当前需处理 51')
     expect(view.find('[aria-label="选择 CT-1 ITEM 17"]').exists()).toBe(true)
-    expect(view.findAll('button').some(button => button.text() === '下单')).toBe(false)
+    expect(view.findAll('button').some(button => button.text() === '去下单')).toBe(false)
     await view.findAll('button').find(button => button.text() === '标记已下单')!.trigger('click')
     expect(view.emitted('mark')?.[0]?.[0]).toMatchObject({ batch_id: 'batch2', source_row: 17 })
     await view.findAll('button').find(button => button.text().includes('第 17 行'))!.trigger('click')
     expect(view.emitted('source')?.[0]).toEqual([{ batch_id: 'batch2', source_sheet: 'ITEM', source_row: 17 }])
     expect(view.text()).not.toMatch(/切回单份历史批次|返回全厂当前有效排期汇总/)
     const batchBar = view.get('[aria-label="批量排期操作"]')
-    expect(batchBar.text()).toContain('已选 0 条')
-    expect(batchBar.findAll('button').map(button => button.text())).toEqual([
-      '清空排期选择', '批量标记已下单（0）', '同货号批量下单（0）',
-    ])
-    expect(batchBar.findAll('button:disabled')).toHaveLength(3)
+    expect(batchBar.text()).not.toMatch(/已选|清空排期选择/)
+    expect(batchBar.findAll('button')).toHaveLength(0)
+    expect(batchBar.text()).toContain('勾选后可批量标已下单')
+    expect(batchBar.findAll('button:disabled')).toHaveLength(0)
     view.unmount()
   })
 
   it('pins pagination to the current version, offers recovery, and shows a filtered empty set', async () => {
     read.mockResolvedValueOnce(result).mockRejectedValueOnce({ response: { status: 409 } })
-      .mockResolvedValueOnce(result).mockResolvedValueOnce({ ...result, items: [], counts: { ALL: 0, ATTENTION: 0, DATA_ISSUE: 0, ORDERED: 0, FUTURE: 0 } })
+      .mockResolvedValueOnce(result).mockResolvedValueOnce({ ...result, items: [], counts: { ALL: 0, ATTENTION: 0, ORDERED: 0, FUTURE: 0 } })
     const view = mount(CartonScheduleSummary, { props })
     await flushPromises()
     await view.get('[aria-label="汇总下一页"]').trigger('click')
@@ -63,6 +62,30 @@ describe('factory schedule summary', () => {
     await flushPromises()
     expect(read.mock.calls[3]?.[0]).toMatchObject({ customer_code: 'EMPTY', offset: 0 })
     expect(view.text()).toContain('当前筛选没有排期记录')
+    view.unmount()
+  })
+
+  it('opens the located queue and page directly, using the locator version and focusing only the exact row', async () => {
+    const target = { batch_id: 'batch2', source_sheet: 'ITEM', source_row: 17 }
+    const neighbor = { ...result.items[0]!, batch_id: 'batch3' }
+    read.mockResolvedValue({ ...result, items: [neighbor, result.items[0]!] })
+    const view = mount(CartonScheduleSummary, {
+      attachTo: document.body,
+      props: { ...props, initialCustomer: 'OTHER', initialSearch: 'old context', location: {
+        status: 'FOLDED', factory_id: 'huaxing', filename: 'synthetic.xlsx',
+        target, requested: { ...target, batch_id: 'old', source_row: 15 },
+        version: 'verified', queue: 'FUTURE', offset: 100, page: 3,
+      } },
+    })
+    await flushPromises()
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read.mock.calls[0]?.[0]).toMatchObject({
+      queue: 'FUTURE', offset: 100, expected_version: 'verified', customer_code: '', search: '',
+    })
+    const focusedRow = view.get('tbody tr[tabindex="-1"]')
+    expect(focusedRow.attributes('data-source-id')).toBe('["batch2","ITEM",17]')
+    expect(document.activeElement).toBe(focusedRow.element)
+    expect(view.text()).toContain('已定位折叠代表行')
     view.unmount()
   })
 
@@ -118,34 +141,31 @@ describe('factory schedule summary', () => {
     expect(view.findAll('thead th').at(-1)?.classes()).toContain('text-right')
     const operation = firstRow.get('td:last-child > div')
     expect(operation.classes()).toEqual(expect.arrayContaining(['flex', 'items-center', 'justify-end', 'gap-1.5']))
-    expect(operation.findAll('button').map(button => button.text())).toEqual(['同货号批下（2）', '下单', '标记已下单'])
-    expect(operation.findAll('button')[1]?.classes()).toEqual(expect.arrayContaining(['w-[54px]', 'bg-teal-700', 'text-white']))
-    expect(operation.findAll('button')[2]?.classes()).toEqual(expect.arrayContaining(['w-[82px]', 'bg-white', 'border-slate-200']))
+    expect(operation.findAll('button').map(button => button.text())).toEqual(['同货号批下（2）', '标记已下单', '去下单'])
+    expect(operation.findAll('[data-primary-action]').map(button => button.text())).toEqual(['去下单'])
+    expect(operation.findAll('button')[1]?.attributes('title')).toContain('不生成线上采购单')
     const problem = view.findAll('tbody tr')[2]!
-    expect(problem.get('td:last-child span').classes()).toContain('text-slate-400')
-    expect(problem.get('td:last-child span').classes().join(' ')).not.toMatch(/rounded|bg-/)
+    expect(problem.get('td:last-child [data-primary-action]').text()).toBe('核对原表')
     expect(problem.get('td:first-child').text()).toBe('')
-    expect(view.text()).toContain('先补原表类型')
+    expect(problem.text()).toContain('订单类型')
     const batchBar = view.get('[aria-label="批量排期操作"]')
     const placement = batchBar.element
     const checkbox = view.get('[aria-label="选择 CT-1 ITEM 17"]')
     await checkbox.setValue(true)
-    expect(batchBar.text()).toContain('已选 1 条')
-    expect(batchBar.text()).toContain('一键带上同货号其余 1 条')
+    expect(batchBar.text()).toContain('带上其余 1 条')
     expect(batchBar.findAll('button:enabled').map(button => button.text())).toEqual([
-      '清空排期选择', '一键带上同货号其余 1 条', '批量标记已下单（1）', '同货号批量下单（1）',
+      '带上其余 1 条', '批量标记已下单（1）', '同货号批量下单（1）',
     ])
     const innerCheckbox = view.get<HTMLInputElement>('[aria-label="选择 CT-INNER ITEM 18"]')
     expect(innerCheckbox.element.disabled).toBe(false)
     await innerCheckbox.setValue(true)
     expect(batchBar.findAll('button:enabled').map(button => button.text())).toContain('批量标记已下单（2）')
-    expect(batchBar.findAll('button:disabled').map(button => button.text())).toEqual(['同货号批量下单（0）'])
-    expect(batchBar.text()).not.toContain('一键带上同货号其余')
+    expect(batchBar.text()).not.toContain('同货号批量下单')
+    expect(batchBar.text()).not.toContain('带上其余')
     await innerCheckbox.setValue(false)
     await checkbox.setValue(false)
     expect(view.get('[aria-label="批量排期操作"]').element).toBe(placement)
-    expect(batchBar.text()).toContain('已选 0 条')
-    expect(batchBar.findAll('button:disabled')).toHaveLength(3)
+    expect(batchBar.findAll('button:disabled')).toHaveLength(0)
     await checkbox.setValue(true)
     await view.findAll('button').find(button => button.text() === '同货号批下（2）')!.trigger('click')
     await flushPromises()
@@ -163,8 +183,7 @@ describe('factory schedule summary', () => {
     await view.findAll('button').find(button => button.text() === '刷新汇总')!.trigger('click')
     await flushPromises()
     expect(view.findAll('td:last-child button').some(button => button.text().startsWith('同货号批下'))).toBe(false)
-    expect(batchBar.text()).toContain('已选 0 条')
-    expect(batchBar.findAll('button:disabled')).toHaveLength(3)
+    expect(batchBar.findAll('button:disabled')).toHaveLength(0)
     view.unmount()
   })
 
@@ -184,11 +203,9 @@ describe('factory schedule summary', () => {
     await checkbox('CT-B').setValue(true)
     expect(header.element.indeterminate).toBe(true)
     const mark = batchBar.findAll('button').find(button => button.text() === '批量标记已下单（2）')!
-    const order = batchBar.findAll('button').find(button => button.text() === '同货号批量下单（0）')!
     expect(mark.attributes('disabled')).toBeUndefined()
-    expect(order.attributes('disabled')).toBeDefined()
-    expect(order.attributes('title')).toContain('同一客户、同一货号且同一装箱结构')
-    expect(batchBar.get('span.text-slate-500').text()).toBe('可批量标记已下单')
+    expect(batchBar.text()).not.toContain('同货号批量下单')
+    expect(batchBar.text()).toContain('合并下单需同客户、同货号、同装箱')
     await mark.trigger('click')
     expect(view.emitted('bulkMark')?.[0]).toEqual([[first, second]])
     expect(view.emitted('batch')).toBeUndefined()
@@ -197,17 +214,17 @@ describe('factory schedule summary', () => {
     expect(header.element.indeterminate).toBe(false)
     expect(view.findAll('tbody input:checked')).toHaveLength(3)
     expect(batchBar.text()).toContain('批量标记已下单（3）')
-    expect(order.attributes('disabled')).toBeDefined()
+    expect(batchBar.text()).not.toContain('同货号批量下单')
     await header.setValue(false)
     expect(view.findAll('tbody input:checked')).toHaveLength(0)
-    expect(batchBar.text()).toContain('已选 0 条')
+    expect(batchBar.findAll('button')).toHaveLength(0)
     view.unmount()
   })
 
   it('limits selection across pages and clears only the current page at the cap', async () => {
     read.mockImplementation(async ({ offset }) => ({
       ...result,
-      counts: { ALL: 150, ATTENTION: 150, DATA_ISSUE: 0, ORDERED: 0, FUTURE: 0 },
+      counts: { ALL: 150, ATTENTION: 150, ORDERED: 0, FUTURE: 0 },
       items: Array.from({ length: 50 }, (_, index) => ({
         ...result.items[0]!, source_row: offset + index + 4, contract_no: `CT-${offset + index}`,
       })),
@@ -222,13 +239,13 @@ describe('factory schedule summary', () => {
       await flushPromises()
     }
     await pageCheckbox().setValue(true)
-    expect(view.get('[aria-label="批量排期操作"]').text()).toContain('已选 100 条')
+    expect(view.get('[aria-label="批量排期操作"]').text()).toContain('批量标记已下单（100）')
     expect(view.findAll('tbody input:checked')).toHaveLength(1)
     expect(view.findAll('tbody input:disabled')).toHaveLength(49)
     expect(pageCheckbox().element.indeterminate).toBe(true)
     await pageCheckbox().setValue(true)
     expect(view.findAll('tbody input:checked')).toHaveLength(0)
-    expect(view.get('[aria-label="批量排期操作"]').text()).toContain('已选 99 条')
+    expect(view.get('[aria-label="批量排期操作"]').text()).toContain('批量标记已下单（99）')
     view.unmount()
   })
 
@@ -243,8 +260,8 @@ describe('factory schedule summary', () => {
     const view = mount(CartonScheduleSummary, { props, attachTo: document.body })
     await flushPromises()
     const review = view.get('tbody tr:first-child td:last-child')
-    expect(review.findAll('button').map(button => button.text())).toEqual(['确认已核对'])
-    expect(review.get('button').classes()).toContain('bg-teal-700')
+    expect(review.findAll('button').map(button => button.text())).toEqual(['查看原单', '确认已核对'])
+    expect(review.get('[data-primary-action]').classes()).toContain('bg-teal-700')
     const original = view.get('tbody tr:first-child td:nth-child(5) button')
     expect(original.attributes('title')).toBe(one.order_no)
     expect(original.find('.truncate').exists()).toBe(true)
@@ -268,7 +285,7 @@ describe('factory schedule summary', () => {
     const batchBar = view.get('[aria-label="批量排期操作"]')
     expect(batchBar.findAll('button:enabled').map(button => button.text())).toEqual(['继续上次草稿'])
     await view.get('[aria-label="选择 CT-1 ITEM 17"]').setValue(true)
-    expect(batchBar.text()).toContain('已选 1 条')
+    expect(batchBar.text()).toContain('批量标记已下单（1）')
     expect(view.get('header').findAll('button').map(button => button.text())).toEqual(['刷新汇总'])
     expect(download).not.toHaveBeenCalled()
     expect(read.mock.calls[0]?.[0]).toMatchObject({ search: 'SO-1' })
@@ -308,22 +325,25 @@ describe('factory schedule summary', () => {
 })
 
 
-it('round2 exposes a manual-placement change review and keeps the data issue queue separate', async () => {
+it('exposes manual-placement review and shows only the three queues and total', async () => {
   const review = { ...source, changes: [], orders: [], can_order: false, can_review: true,
     manual_ordered: true, review_fingerprint: 'current-evidence' }
   read.mockReset()
   read.mockResolvedValue({ ...result, items: [review],
-    counts: { ALL: 2, ATTENTION: 1, DATA_ISSUE: 1, FUTURE: 0, ORDERED: 0 } })
+    counts: { ALL: 2, ATTENTION: 1, FUTURE: 1, ORDERED: 0 } })
   const view = mount(CartonScheduleSummary, { props })
   await flushPromises()
   expect(view.text()).toContain('已标下单')
   await view.findAll('button').find(button => button.text() === '确认已核对')!.trigger('click')
   expect(view.emitted('review')?.[0]?.[0]).toMatchObject({ review_fingerprint: 'current-evidence' })
-  const issue = view.findAll('button').find(button => button.text().includes('原表缺资料'))
-  expect(issue?.text()).toContain('1')
-  await issue!.trigger('click')
+  const cards = view.get('[aria-label="排期分类"]')
+  expect(cards.findAll('button').map(button => button.text())).toEqual([
+    '当前需处理 1', '后续待安排 1', '已下单／历史 0', '全部 2',
+  ])
+  expect(view.text()).not.toContain('先办这组')
+  await cards.findAll('button').find(button => button.text().includes('后续待安排'))!.trigger('click')
   await flushPromises()
-  expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ queue: 'DATA_ISSUE', offset: 0 })
+  expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ queue: 'FUTURE', offset: 0 })
   view.unmount()
 })
 
@@ -343,7 +363,7 @@ it('keeps the compact mother and pause labels, details and ordinary row actions'
   const row = view.get('tbody tr')
   expect(row.text()).toContain('暂停')
   expect(row.text()).not.toContain('净结存')
-  expect(row.findAll('button').map(button => button.text())).toEqual(expect.arrayContaining(['下单', '标记已下单']))
+  expect(row.findAll('button').map(button => button.text())).toEqual(expect.arrayContaining(['去下单', '标记已下单']))
   const byText = (label: string) => view.findAll('button').find(button => button.text() === label)!
   expect(byText('备注 客通知暂停').attributes('title')).toBe('客通知暂停')
   await byText('母单余 761 箱').trigger('click')
@@ -394,7 +414,7 @@ it('shows the former valid date and the new raw text on demand', async () => {
   const row = view.get('tbody tr')
   expect(row.text()).not.toContain('原有效日期')
   expect(row.text()).toContain('确认已核对')
-  await row.findAll('button').find(button => button.text() === '有效交期丢失待核')!.trigger('click')
+  await row.findAll('button').find(button => button.text() === '原来有交期，新表交期读不出')!.trigger('click')
   expect(view.get('[role="dialog"]').text()).toContain('原有效日期 2026-12-10')
   expect(view.get('[role="dialog"]').text()).toContain('新版原文 下月中')
   view.unmount()

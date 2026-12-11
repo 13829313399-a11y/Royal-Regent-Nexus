@@ -31,13 +31,18 @@ def replenished_by_line(db, line_ids):
         .group_by(CartonInventoryMovement.order_line_id))}
 
 
-def _posted_linked_samples(db, line_ids):
+def _line_events(db, line_ids, kinds):
     if not line_ids:
-        return
-    events = list(db.scalars(select(CartonAuditEvent).where(
-        CartonAuditEvent.event_type == "SUPPLIER_SAMPLE_LINKED",
+        return []
+    return list(db.scalars(select(CartonAuditEvent).where(
+        CartonAuditEvent.event_type.in_(kinds),
         CartonAuditEvent.entity_type == "carton_order_line",
         CartonAuditEvent.entity_id.in_(line_ids))))
+
+
+def _posted_linked_samples(db, line_ids, *, events=None):
+    if events is None:
+        events = _line_events(db, line_ids, ["SUPPLIER_SAMPLE_LINKED"])
     links = [(event, json.loads(event.detail_json).get("sample_receipt_line_id")) for event in events]
     samples = {sample.id: (sample, receipt) for sample, receipt in db.execute(select(CartonReceiptLine, CartonReceipt)
         .join(CartonReceipt, CartonReceipt.id == CartonReceiptLine.receipt_id)
@@ -51,10 +56,16 @@ def _posted_linked_samples(db, line_ids):
 
 def fulfilled_by_line(db, line_ids):
     from app.services.carton_procurement import _posted_received_by_line, quantity
+    from app.services.carton_opening_purchases import LINE_EVENT
     received = _posted_received_by_line(db, line_ids)
+    events = _line_events(db, line_ids, [LINE_EVENT, "SUPPLIER_SAMPLE_LINKED"])
+    for event in events:
+        if event.event_type == LINE_EVENT:
+            opening = Decimal(json.loads(event.detail_json)["received"])
+            received[event.entity_id] = received.get(event.entity_id, Decimal(0)) + opening
     # A later formal order may reconcile an already-posted sample receipt. The
     # original AD_HOC receipt and inbound remain immutable and are counted once.
-    for line_id, sample in _posted_linked_samples(db, line_ids):
+    for line_id, sample in _posted_linked_samples(db, line_ids, events=[e for e in events if e.event_type == "SUPPLIER_SAMPLE_LINKED"]):
         received[line_id] = received.get(line_id, Decimal(0)) + sample.effective_quantity
     replaced = replenished_by_line(db, line_ids)
     result = {line_id: quantity(received.get(line_id, Decimal(0)) - replaced.get(line_id, Decimal(0))) for line_id in line_ids}

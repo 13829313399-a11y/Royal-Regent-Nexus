@@ -49,6 +49,19 @@ describe('opening inventory import', () => {
     await choose(wrapper)
     expect(api.previewHistoryInventory).toHaveBeenCalledWith('huaxing', file, { ...options, customer_name: '', warehouse: '' })
   })
+  it('sends the month start and shows the source time and supplier proof separately', async () => {
+    const result = preview()
+    Object.assign(result.rows[0], { cutover_date: '2026-08-01', original_inbound_at: '2026-06-15T09:30:00+08:00',
+      occurred_at: '2026-08-01T00:00:00+08:00', original_supplier: '东康', original_document_no: 'TEST-012' })
+    api.previewHistoryInventory.mockResolvedValueOnce(result)
+    const wrapper = mount(Component, { props })
+    await configure(wrapper)
+    await wrapper.get('[aria-label="月首切账生效日"]').setValue('2026-08-01')
+    await choose(wrapper)
+    expect(api.previewHistoryInventory).toHaveBeenCalledWith('huaxing', file, { ...options, cutover_date: '2026-08-01' })
+    const table = wrapper.get('[aria-label="期初库存导入预览"]').text()
+    for (const value of ['2026-06-15 09:30', '2026-08-01', '东康', 'TEST-012']) expect(table).toContain(value)
+  })
   it('previews batch conditions and remaining quantities before explicit posting', async () => {
     const wrapper = mount(Component, { props })
     expect(wrapper.vm.navigationBlocked).toBe(false)

@@ -49,19 +49,16 @@ it('preserves Excel files through the real Axios transforms for previews and con
   }
   const file = new File(['xlsx-test-bytes'], 'history.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
   const options = { customer_name: '迪奇', warehouse: 'A', snapshot_date: '2026-08-31', dimension_unit: 'cm' as const, currency: 'CNY' }
-  await cartonProcurementApi.previewHistoryOrders('huaxing', file)
-  await cartonProcurementApi.uploadHistoryOrders('huaxing', file, 'orders-fingerprint')
   await cartonProcurementApi.previewHistoryInventory('huaxing', file, options)
   await cartonProcurementApi.uploadHistoryInventory('huaxing', file, options, 'inventory-fingerprint')
-  expect(requests).toHaveLength(4)
+  expect(requests).toHaveLength(2)
   for (const request of requests) {
     expect(request.data).toBeInstanceOf(FormData)
     expect(request.data.get('file')).toBe(file)
     expect(request.headers.getContentType()).toBe('multipart/form-data')
     expect(request.params).toEqual({ factory_id: 'huaxing' })
   }
-  expect(requests[1]!.data.get('expected_preview_fingerprint')).toBe('orders-fingerprint')
-  expect(requests[2]!.data.get('options')).toBe(JSON.stringify(options))
-  expect(requests[3]!.data.get('options')).toBe(JSON.stringify(options))
-  expect(requests[3]!.data.get('expected_preview_fingerprint')).toBe('inventory-fingerprint')
+  expect(requests[0]!.data.get('options')).toBe(JSON.stringify(options))
+  expect(requests[1]!.data.get('options')).toBe(JSON.stringify(options))
+  expect(requests[1]!.data.get('expected_preview_fingerprint')).toBe('inventory-fingerprint')
 })

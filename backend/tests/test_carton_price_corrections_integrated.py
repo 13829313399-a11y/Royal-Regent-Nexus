@@ -286,6 +286,25 @@ def test_raw_receipt_and_movement_use_acceptance_price_not_supplier_original(act
     assert_price(actors, source, qty="10", amount="30", payable="30")
 
 
+def test_warehouse_only_receipt_cannot_create_supplier_price_evidence(actors):
+    receipt = ok(actors.warehouse.post(BASE + "/receipts", json={
+        "factory_id": FACTORY, "request_id": uuid4().hex, "post_immediately": True,
+        "delivery_note_no": "WAREHOUSE-" + uuid4().hex[:8],
+        "acceptance_date": actors.clock["day"], "delivery_date": actors.clock["day"],
+        "lines": [{"order_line_id": actors.line_id, "delivered_quantity": "10",
+                   "received_quantity": "10", "unit_price": "2"}],
+    }), 201)
+    source = {"line_id": receipt["lines"][0]["id"]}
+    original = raw_snapshot()
+    before = detail(actors, source, client=actors.supervisor)
+    assert not before["can_propose"] and "PROPOSE" not in before["allowed_actions"]
+    assert any(item["code"] == "INVALID_SOURCE" for item in before["blockers"])
+    act(actors, source, "PROPOSE", client=actors.supervisor, expected=409, proposed_unit_price="3")
+    after = detail(actors, source, client=actors.supervisor)
+    assert not after["versions"] and D(after["current_cost_unit_price"]) == D("2")
+    assert raw_snapshot() == original
+
+
 def test_supervisor_single_submit_without_documents_and_original_receipt_evidence(actors, monkeypatch):
     source = receive(actors)
     raw = raw_snapshot()

@@ -100,7 +100,7 @@ def legacy_conversion(db, order, body):
 
 def authorize(db, user, factory):
     from app.services.carton_special_requests import locked_actor
-    from app.api.carton_procurement import _ensure_permission, _ensure_order_adjustment_permission
+    from app.api.carton_procurement_access import _ensure_permission, _ensure_order_adjustment_permission
     user = locked_actor(db, user, factory)
     _ensure_permission(db, user, "carton_procurement:order_write", factory)
     _ensure_order_adjustment_permission(db, user, factory)
@@ -138,6 +138,11 @@ def source_files(db, user, order):
     """Inherit only currently associated and supplier-shared production originals."""
     from app.services import carton_mark_assets as assets, carton_mark_sharing as sharing, carton_mark_asset_workflow as lifecycle
     from app.services.carton_asset_access import visible
+    from app.services.carton_asset_context import issued_originals, revision_would_replace_issued_original
+
+    issue = portal.latest_issue(db, order)
+    evidence = issued_originals(db, order) if issue else {}
+    issued_files = {(row['asset_id'], row['sha256']) for row in evidence.values() if row['issue_id'] == issue.id}
     orders = assets.available_orders(db, order.factory_id)
     audiences = sharing.states(db, order.factory_id)
     ids = []
@@ -146,7 +151,15 @@ def source_files(db, user, order):
             CartonMarkAsset.recognition_source != "materials_folder")):
         audience = audiences.get(asset.id, {})
         if audience.get("sharing_mode") == "INTERNAL" or (audience.get("sharing_mode") == "SUPPLIER" and audience.get("shared_supplier_id") != order.supplier_id): continue
-        if lifecycle.current(db, asset).status == "HISTORY" or not visible(db, user, asset, view_factory=order.factory_id): continue
+        if not visible(db, user, asset, view_factory=order.factory_id):
+            continue
+        if (asset.id, asset.sha256) in issued_files:
+            ids.append(asset.id)
+            continue
+        workflow = lifecycle.current(db, asset)
+        if workflow.status == "HISTORY" or (issue and workflow.previous_asset_id and
+                revision_would_replace_issued_original(db, asset, order, issue.id, evidence=evidence)):
+            continue
         projected = assets.asset_out(asset, orders)
         if projected.binding_status == "BOUND" and any(o.id == order.id for o in projected.orders):
             ids.append(asset.id)

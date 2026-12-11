@@ -11,6 +11,7 @@ from app.models.carton_positions import CartonLocation, CartonPositionEntry
 from app.models.carton_procurement import CartonInventoryMovement, CartonAuditEvent
 from app.services.carton_inventory_identity import inventory_key, aliases_for, resolve_key
 from app.services.carton_ledger_time import ledger_time
+from app.services.carton_opening_evidence import latest_inbound_dates
 
 
 def _position_snapshot(db, factory, prospective=()):
@@ -257,8 +258,7 @@ def position_balances(db, factory, customer_code=""):
             by_id[movement.id] = movement
     rows = sorted(by_id.values(), key=lambda row: (ledger_time(row.occurred_at), row.id))
     latest_identity = {inventory_key(row): row for row in rows}
-    identity_inbound = {inventory_key(row): row.occurred_at for row in rows
-        if row.movement_type == "INBOUND" or (row.source_type == "HISTORY_INVENTORY" and row.movement_type == "ADJUSTMENT" and row.quantity > 0)}
+    identity_inbound = latest_inbound_dates(db, factory, rows)
     result = []
     for pk, balance in totals.items():
         key, loc_id = json.loads(pk)

@@ -81,7 +81,7 @@ def _preview(db, factory, batch_id):
     reversed_ids = {row.reversal_of_movement_id for row in rows if row.reversal_of_movement_id}
     header = _header(batch_id, originals, events, reversed_ids)
     errors = []
-    evidenced = {item.get("movement_id") for event in events
+    evidenced = {item.get("movement_id"): item for event in events
                  if event.event_type == "HISTORY_INVENTORY_IMPORTED" and event.entity_id == batch_id
                  for item in json.loads(event.detail_json).get("rows", [])}
     if not original_ids.issubset(evidenced):
@@ -161,7 +161,9 @@ def _preview(db, factory, batch_id):
         "rows": [{"movement_id": row.id, "customer_name": row.customer_name, "contract_no": row.contract_no,
                   "item_no": row.item_no, "packaging_type": row.packaging_type, "paper_quality": row.paper_quality,
                   "specification": row.specification, "quantity": row.quantity, "unit": row.unit,
-                  "unit_price": row.unit_price, "location": row.location, "occurred_at": row.occurred_at}
+                  "unit_price": row.unit_price, "location": row.location, "occurred_at": row.occurred_at,
+                  **{field: evidenced.get(row.id, {}).get(field) for field in
+                     ("original_inbound_at", "cutover_date", "original_supplier", "original_document_no")}}
                  for row in sorted(originals, key=lambda row: (row.occurred_at, row.id))]}
     return json.loads(encoded(result)), originals
 

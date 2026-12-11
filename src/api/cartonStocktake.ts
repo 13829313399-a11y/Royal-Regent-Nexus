@@ -16,6 +16,7 @@ export interface StocktakeLine extends CartonInventoryBalanceResponse {
 export interface StocktakeDetail extends StocktakeHeader {
   review_assessment?: { policy: StocktakePolicy; requires_supervisor: boolean; triggers: string[]; absolute_amount_cny: string; has_difference: boolean; complete: boolean } | null
   pending_review_count?: number
+  review_conclusions?: { id: string; at: string; actor: string; conclusion: string }[]
   reconciliation_error?: string
   ledger_token: string; cutoff_at: string; basis_changed: boolean; lines: StocktakeLine[]
   events: { action: string; actor: string; at: string; detail: { reason?: string; review_assessment?: {
@@ -24,7 +25,11 @@ export interface StocktakeDetail extends StocktakeHeader {
 }
 export type StocktakeAction = 'SAVE' | 'SUBMIT' | 'APPROVE' | 'CONFIRM' | 'RETURN' | 'CANCEL'
 export interface StocktakePolicy { factory_id: string; revision: number; amount_threshold: string; ratio_threshold: string }
+export interface PendingStocktakeReview { id: string; date: string; pending_count: number }
 export const cartonStocktakeApi = {
+  async pendingReviews(factory_id: string, period = '', signal?: AbortSignal) {
+    return (await http.get<PendingStocktakeReview[]>('/carton-procurement/stocktake-review-pending', { params: { factory_id, period }, signal })).data
+  },
   async policy(factory_id: string) {
     return (await http.get<StocktakePolicy>('/carton-procurement/stocktake-policy', { params: { factory_id } })).data
   },
@@ -39,6 +44,9 @@ export const cartonStocktakeApi = {
   },
   async create(factory_id: string, position_keys: string[]) {
     return (await http.post<StocktakeDetail>('/carton-procurement/stocktakes', { factory_id, position_keys })).data
+  },
+  async reviewPosted(id: string, payload: { factory_id: string; expected_revision: number; conclusion: string }) {
+    return (await http.post<StocktakeDetail>(`/carton-procurement/stocktakes/${id}/review-posted`, payload)).data
   },
   async act(id: string, payload: {
     factory_id: string; expected_revision: number; action: StocktakeAction; ledger_token: string

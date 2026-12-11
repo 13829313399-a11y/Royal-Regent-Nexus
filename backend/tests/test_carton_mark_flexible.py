@@ -9,7 +9,8 @@ from PIL import Image
 from pypdf import PdfReader
 
 from app.services import carton_mark_flexible as flexible
-from app.services import carton_mark_ai_pilot as pilot
+from app.services import carton_mark_model as model
+from app.services.carton_mark_artwork import brand_logo_bytes
 
 
 def workbook():
@@ -79,7 +80,7 @@ def test_rejects_rewritten_numbers_wrong_faces_and_missing_required_print_symbol
         if change=="emphasis":p["fields"][1]["role"]="normal"
         if change=="symbols":
             for panel in result["records"][0]["panels"]:panel["symbols"]=[]
-        with pytest.raises(pilot.PilotError):flexible.validate(json.dumps(result),source)
+        with pytest.raises(model.ReadError):flexible.validate(json.dumps(result),source)
 
 
 @pytest.mark.parametrize("mode",["missing","duplicate","unknown","malformed","bad_action","absent","cell_alias"])
@@ -118,8 +119,7 @@ def test_unlisted_cells_remain_in_review_and_barcode_minimums_are_applied_locall
     bar=valid.records[0].panels[0].barcodes[0]
     assert bar.width_mm==80 and bar.height_mm==60
     assert valid.ignored_cells and any("待核对页" in w for w in valid._warnings)
-    image=io.BytesIO();Image.new("RGB",(200,100),"black").save(image,format="PNG")
-    pdf,_,warnings=flexible.render(valid,source,image.getvalue())
+    pdf,_,warnings=flexible.render(valid,source,brand_logo_bytes())
     text="\n".join(p.extract_text() for p in PdfReader(io.BytesIO(pdf)).pages)
     assert all(n.location in text for n in source["notes"])
     assert "minimum 60mm" in text and "待核对" in text
@@ -175,7 +175,7 @@ def test_po_tables_are_separate_from_mark_column_ownership_and_each_po_must_be_k
         if mode=="reference":
             ref=next(c for c in source["cells"] if c.kind=="reference_cell")
             bad["records"][0]["panels"][0]["fields"][0]["parts"]=[dict(source_id=ref.id,value=ref.text)]
-        with pytest.raises(pilot.PilotError):flexible.validate(json.dumps(bad),source)
+        with pytest.raises(model.ReadError):flexible.validate(json.dumps(bad),source)
 
 
 def test_table_reconciliation_excludes_extra_examples_and_only_rebinds_identical_same_column_values():
@@ -195,7 +195,7 @@ def test_table_reconciliation_excludes_extra_examples_and_only_rebinds_identical
     assert all(not coords[v.source_id].endswith("25") for p in valid.records[0].panels for f in p.fields for v in f.parts)
     bad=table_plan(source)
     bad["records"][0]["panels"][0]["fields"][-2]["parts"][-1]=copy.deepcopy(bad["records"][1]["panels"][0]["fields"][-2]["parts"][-1])
-    with pytest.raises(pilot.PilotError,match="不同数值"):flexible.validate(json.dumps(bad),source)
+    with pytest.raises(model.ReadError,match="不同数值"):flexible.validate(json.dumps(bad),source)
 
 
 def test_flow_renderer_preserves_front_side_differences_emphasis_placeholders_and_notes():
@@ -234,16 +234,4 @@ def test_literal_labels_are_resolved_to_native_cells_and_cross_face_duplicates_r
     assert any(f.label and f.label.value=="GW:" for f in valid.records[0].panels[1].fields)
     assert all(not isinstance(f.label,str) for p in valid.records[0].panels for f in p.fields)
     result["records"][0]["panels"][0]["fields"][2]["label"]="INVENTED LABEL"
-    with pytest.raises(pilot.PilotError):flexible.validate(json.dumps(result),source)
-
-
-def test_unrecognized_structure_enters_flexible_path_before_any_provider_request(monkeypatch):
-    from app.services import carton_supplier_mark_draft as draft
-    from app.services import carton_supplier_mark_ai as ai
-    monkeypatch.setattr(ai,"configuration",lambda:({},pilot.load_template(),b"reference","signature"))
-    monkeypatch.setattr(pilot,"request_plan",lambda *a,**k:pytest.fail("no provider call while reading"))
-    original=draft.original("unknown.xlsx",workbook(),"deepseek_zumiez",True,{})
-    assert original["ai_profile"]=="flexible"
-    assert len(original["flexible_source"]["cells"])>20
-    monkeypatch.setattr(flexible,"prepare",lambda original:(b"pdf",2,[]))
-    assert draft.prepare(original,"deepseek_zumiez")== (b"pdf",2,[])
+    with pytest.raises(model.ReadError):flexible.validate(json.dumps(result),source)

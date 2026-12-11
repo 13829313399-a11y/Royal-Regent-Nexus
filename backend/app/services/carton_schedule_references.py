@@ -10,9 +10,9 @@ from app.services.carton_schedule_display_evidence import source_kind
 from app.services.carton_schedule_tracking import identity, legacy_identity, normalized, so_identity
 
 ORDER_EVENTS = {"SCHEDULE_ORDER_LINKED", "SCHEDULE_BATCH_ORDERS_CREATED", "SCHEDULE_ORDER_ANCHORED",
-                "ORDER_SUBMITTED_SUPPLIER", "HISTORY_ORDER_PLACED", "HISTORY_ORDER_IMPORTED"}
+                "ORDER_SUBMITTED_SUPPLIER", "HISTORY_ORDER_PLACED", "HISTORY_ORDER_IMPORTED", "OPENING_PURCHASE_CARRIED", "OPENING_PURCHASE_IMPORTED"}
 WORK_EVENTS = {"SCHEDULE_ORDER_MARK_CHANGED", "SCHEDULE_CHANGE_REVIEWED"}
-ASSET_EVENTS = {"CARTON_ASSET_TARGETS_V1", "CARTON_ASSET_SUPPLIER_TARGETS"}
+ASSET_EVENTS = {"CARTON_ASSET_TARGETS_V1", "CARTON_ASSET_TARGETS_V1_EXTENDED", "CARTON_ASSET_SUPPLIER_TARGETS"}
 EXCEPTION_EVENTS = {"EXCEPTION_STATUS_UPDATED", "EXCEPTION_BULK_STATUS_UPDATED", "EXCEPTION_COMMENT_ADDED"}
 SOURCE_EVENT = "BUSINESS_SCHEDULE_SYNCED"
 MATERIAL_EVENT = "CARTON_MATERIAL_CHANGED"
@@ -20,6 +20,7 @@ MISSING_EVENT = "SCHEDULE_MISSING_REVIEWED"
 PURCHASE_EVENT = "ORDER_CREATED"
 PURCHASE_UPDATE_EVENT = "ORDER_UPDATED"
 SPLIT_EVENT = "ORDER_SPLIT_CREATED"
+DISTINCT_REVISION_EVENT = "SCHEDULE_POSSIBLE_REVISIONS_DISTINCT"
 
 
 def coordinate(row, *, target=False):
@@ -57,6 +58,13 @@ class References:
     purchases: dict = field(default_factory=lambda: defaultdict(dict))
     promoted: set = field(default_factory=set)
     audit_version: int = 0
+    distinct_revisions: set = field(default_factory=set)
+    verified_orders: dict = field(default_factory=lambda: defaultdict(set))
+
+    def verify_order_source(self, source, order_id):
+        location = coordinate(source) if isinstance(source, dict) else None
+        if location and isinstance(order_id, str) and order_id:
+            self.verified_orders[location].add(order_id)
 
     def add(self, data, reason, *, target=False, key=""):
         if not isinstance(data, dict):
@@ -214,7 +222,7 @@ def load(read):
     references = References()
     reviews = set()
     kinds = ORDER_EVENTS | WORK_EVENTS | ASSET_EVENTS | EXCEPTION_EVENTS | {
-        SOURCE_EVENT, MATERIAL_EVENT, MISSING_EVENT, PURCHASE_EVENT, PURCHASE_UPDATE_EVENT, SPLIT_EVENT, "SCHEDULE_IMPORT_UNDONE",
+        SOURCE_EVENT, MATERIAL_EVENT, MISSING_EVENT, PURCHASE_EVENT, PURCHASE_UPDATE_EVENT, SPLIT_EVENT, DISTINCT_REVISION_EVENT, "SCHEDULE_IMPORT_UNDONE",
     }
     query = select(CartonAuditEvent.sequence, CartonAuditEvent.event_type, CartonAuditEvent.entity_id,
                    CartonAuditEvent.detail_json).where(
@@ -238,7 +246,15 @@ def load(read):
         if data is None:
             references.unknown.add("旧操作记录无法核实")
             continue
-        if kind == PURCHASE_EVENT:
+        if kind == DISTINCT_REVISION_EVENT:
+            sources = data.get("sources")
+            if isinstance(sources, list) and len(sources) == 2 and all(isinstance(row, dict) for row in sources):
+                points = [coordinate(row) for row in sources]
+                if all(points) and points[0] != points[1]:
+                    references.distinct_revisions.add(frozenset(points))
+                    for row in sources:
+                        references.add(row, "已确认是两笔独立需求")
+        elif kind in {PURCHASE_EVENT, "OPENING_PURCHASE_IMPORTED"}:
             if data.get("order_kind") in (None, "REGULAR"):
                 references.purchase(data.get("customer_code"), data.get("contract_no"), data.get("item_no"),
                                     data.get("customer_po"), "历史采购单留痕")
@@ -289,11 +305,16 @@ def load(read):
                 references.add(source, "历史批量下单")
         elif kind in {"SCHEDULE_ORDER_LINKED", "SCHEDULE_ORDER_MARK_CHANGED"}:
             references.add(data, "采购单或人工标记留痕", key=entity)
+            if kind == "SCHEDULE_ORDER_LINKED":
+                references.verify_order_source(data, data.get("order_id"))
         elif kind == "SCHEDULE_ORDER_ANCHORED":
-            references.add(data.get("schedule_snapshot"), "旧版下单依据")
+            snapshot = data.get("schedule_snapshot")
+            references.add(snapshot, "旧版下单依据")
+            references.verify_order_source(snapshot, entity)
         elif kind == "SCHEDULE_CHANGE_REVIEWED":
             snapshot = data.get("schedule_snapshot")
             references.add(snapshot, "变更核对", key=entity)
+            references.verify_order_source(snapshot, data.get("order_id"))
             if isinstance(snapshot, dict) and "manual_return_source" in snapshot:
                 references.add(snapshot["manual_return_source"], "人工标记变更核对的前版依据")
         else:
@@ -302,6 +323,8 @@ def load(read):
             if isinstance(snapshots, list):
                 for snapshot in snapshots:
                     references.add(snapshot, "采购单下发依据")
+                    if kind == "ORDER_SUBMITTED_SUPPLIER":
+                        references.verify_order_source(snapshot, entity)
             elif snapshots is not None:
                 references.unknown.add("采购单下发依据无法核实")
     archived = select(CartonOrder.customer_code, CartonOrder.contract_no, CartonOrder.item_no, CartonOrder.customer_po)

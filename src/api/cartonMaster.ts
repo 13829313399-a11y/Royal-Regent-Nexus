@@ -53,6 +53,9 @@ export function numberWarning(rule: NumberRule, value: string) {
     (rule.characters === 'DIGITS' && !/^\d+$/.test(value)) || (rule.characters === 'ALNUM_DASH' && !/^[A-Za-z0-9_-]+$/.test(value))
 }
 export const cartonMasterApi = {
+  async cutoverFields(factory_id: string) {
+    return (await http.get<Blob>('/carton-procurement/master-data/cutover/field-workbook', { params: { factory_id }, responseType: 'blob' })).data
+  },
   async template(factory_id: string, kind: MasterImportKind) {
     return (await http.get<Blob>(`/carton-procurement/master-data/import/${kind}/template`, { params: { factory_id }, responseType: 'blob' })).data
   },
