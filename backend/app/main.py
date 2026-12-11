@@ -396,6 +396,8 @@ app.include_router(mainland_invoice_router)
 app.include_router(raw_material_router)
 app.include_router(qc_inspection_router)
 app.include_router(qc_department_router)
+from app.api.supplier_quality import router as supplier_quality_router
+app.include_router(supplier_quality_router)
 from app.api.qc_mobile import router as qc_mobile_router
 app.include_router(qc_mobile_router)
 app.include_router(system_router)
