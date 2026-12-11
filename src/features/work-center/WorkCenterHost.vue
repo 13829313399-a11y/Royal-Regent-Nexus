@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, watch } from 'vue'
+import { computed, onMounted, onUnmounted, watch } from 'vue'
 import { useWorkCenterStore } from '@/stores/workCenter'
 import { useNotificationSound } from '@/composables/useNotificationSound'
 import { BellRing, X } from '@lucide/vue'
 import { Button } from '@/components/ui'
 import { useWorkActions } from './useWorkActions'
+import { entryProgress, entryTitle, factoryLabel } from './metadata'
 import WorkIconButton from './WorkIconButton.vue'
 const center = useWorkCenterStore(),
   actions = useWorkActions(),
   sound = useNotificationSound()
+const nextToast = computed(() => center.toasts[0])
+const attribution = computed(() => {
+  const item = nextToast.value
+  return item ? [factoryLabel(item), item.department_label].filter(Boolean).join(' · ') : ''
+})
 let timer: ReturnType<typeof setTimeout> | undefined, feedbackTimer: ReturnType<typeof setTimeout> | undefined
 function pause() {
   clearTimeout(timer)
@@ -56,9 +62,10 @@ onUnmounted(() => {
       @focusout="resume"
     >
       <BellRing :size="20" />
-      <div v-if="center.toasts[0]">
-        <strong>{{ center.toasts[0].reference_label || center.toasts[0].title }}</strong>
-        <p>{{ center.toasts[0].stage_label }}</p>
+      <div v-if="nextToast" class="nc-toast-content">
+        <strong>{{ entryTitle(nextToast) }}</strong>
+        <p v-if="attribution" class="nc-toast-attribution">{{ attribution }}</p>
+        <p class="nc-toast-progress">{{ entryProgress(nextToast) }}</p>
         <Button size="sm" @click="actions.open(center.toasts.shift()!)">前往办理</Button
         ><Button size="sm" variant="ghost" @click="actions.preview(center.toasts.shift()!)"
           >工作台预览</Button

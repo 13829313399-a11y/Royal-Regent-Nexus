@@ -9,6 +9,7 @@ import { shouldShowPageNavigation } from '@/config/pageAccessPolicy'
 import { isModuleDepartmentId, navigationGroups, type NavigationItem } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
+import { useWorkCenterStore } from '@/stores/workCenter'
 import { useModuleEntryMotion } from '@/features/route-motion/useModuleEntryMotion'
 const recordEntry = useModuleEntryMotion()
 
@@ -22,6 +23,8 @@ const groupLabels: Record<string, string> = {
 const route = useRoute()
 const appStore = useAppStore()
 const authStore = useAuthStore()
+const workCenter = useWorkCenterStore()
+const workCount = computed(() => workCenter.count > 99 ? '99+' : String(workCenter.count))
 
 const props = withDefaults(
   defineProps<{
@@ -86,6 +89,7 @@ function iconKey(item: NavigationItem) {
       {
         '/': 'home',
         '/tools': 'tools',
+        '/notifications': 'bell',
         '/workbench': 'work',
         '/system/users': 'people',
         '/system/iam/roles': 'key',
@@ -97,6 +101,8 @@ function iconKey(item: NavigationItem) {
 const homeScope = computed(() => navigationScope(route))
 function isActive(item: NavigationItem, group?: string) {
   if (homeScope.value === 'tools') return item.to === '/tools'
+  if (homeScope.value === 'work-center') return item.to === '/notifications'
+  if (homeScope.value === 'collaboration') return false
   if (homeScope.value)
     return (
       group === 'MAIN' &&
@@ -215,7 +221,7 @@ function connectIndicator() {
   cancelAnimationFrame(frame)
   frame = 0
   sidebarRef.value?.removeEventListener('scroll', scheduleMeasure)
-  if (!homeScope.value) {
+  if (!homeScope.value || homeScope.value === 'collaboration') {
     cancelAnimationFrame(initialFrame)
     initialFrame = 0
     indicatorReady.value = false
@@ -235,7 +241,7 @@ onMounted(() => {
   void document.fonts?.ready.then(scheduleMeasure)
 })
 watch(
-  [() => route.params.department, homeScope, () => props.collapsed, () => props.mobileOpen],
+  [() => route.params.department, homeScope, visibleNavigationGroups, () => props.collapsed, () => props.mobileOpen],
   () => void nextTick(connectIndicator),
 )
 onBeforeUnmount(() => {
@@ -303,7 +309,7 @@ onBeforeUnmount(() => {
         v-if="homeScope"
         class="home-sidebar-indicator"
         :style="indicatorStyle"
-        :data-ready="indicatorReady"
+        :data-ready="homeScope !== 'collaboration' && indicatorReady"
         :data-moving="indicatorMoving"
         aria-hidden="true"
         ><i v-if="aurora" :key="route.fullPath" class="dn-arrive"
@@ -328,6 +334,7 @@ onBeforeUnmount(() => {
                 : 'text-slate-600 hover:bg-slate-50/90 hover:text-slate-950'
             "
             :aria-label="label(item)"
+            :aria-description="item.to === '/notifications' && workCenter.count > 0 ? `待办 ${workCenter.count} 项` : undefined"
             :aria-current="isActive(item, group.label) ? 'page' : undefined"
             :title="hint(item)"
             :style="
@@ -362,13 +369,14 @@ onBeforeUnmount(() => {
                 draggable="false"
               />
               <i
-                v-else-if="aurora && ['work', 'people', 'key'].includes(iconKey(item))"
+                v-else-if="aurora && ['work', 'people', 'key', 'bell'].includes(iconKey(item))"
                 class="dn-mini dn-symbol"
                 :data-icon="iconKey(item)"
                 aria-hidden="true"
               ></i>
               <component v-else :is="item.icon" class="size-4" aria-hidden="true" />
             </span>
+            <span v-if="item.to === '/notifications' && workCenter.count > 0" class="sidebar-work-count" aria-hidden="true">{{ workCount }}</span>
             <span class="truncate lg:sr-only 2xl:not-sr-only">{{ label(item) }}</span>
           </RouterLink>
         </nav>

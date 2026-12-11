@@ -182,7 +182,16 @@ export const useMessagingStore = defineStore('messaging', () => {
   async function select(cid: string) {
     const key = bound.value
     selectedId.value = cid; error.value = ''
-    if (!conversations.value.some(c => c.id === cid)) { try { const conv = await api.get<Conversation>(`/conversations/${cid}`, controller.signal); if (!current(key)) return; conversations.value.push(conv) } catch (caught) { if (current(key)) error.value = getApiErrorMessage(caught); return } }
+    if (!conversations.value.some(c => c.id === cid)) {
+      try {
+        const conv = await api.get<Conversation>(`/conversations/${cid}`, controller.signal)
+        if (!current(key)) return
+        if (!conversations.value.some(c => c.id === cid)) conversations.value.push(conv)
+      } catch (caught) {
+        if (current(key)) error.value = getApiErrorMessage(caught)
+        return
+      }
+    }
     await Promise.all([loadMessages(cid), !drafts[cid] ? loadDraft(cid).catch(caught => { if (current(key)) error.value = getApiErrorMessage(caught) }) : Promise.resolve()])
     if (!current(key)) return
     drafts[cid] ??= { text: '', reply_to_id: null, attachment_ids: [], version: 0, revision: 0, savedRevision: 0, error: '', saving: false, reference: null }

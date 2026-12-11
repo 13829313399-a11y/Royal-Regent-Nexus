@@ -19,6 +19,29 @@ beforeEach(() => {
 afterEach(() => { center.stop(); vi.useRealTimers() })
 
 describe('shared work center', () => {
+  it('defaults to smart ordering and passes activity sort without changing the bell feed', async () => {
+    center.workspaceOpen = true
+    await center.refresh()
+    expect(api.snapshot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ view: 'todo', sort: 'smart' }), expect.any(AbortSignal))
+    api.snapshot.mockClear()
+    await center.setQuery({ view: 'activity', sort: 'latest' })
+    expect(api.snapshot.mock.calls.map(([query]) => query)).toEqual([
+      expect.objectContaining({ view: 'activity', sort: 'latest' }), { view: 'todo', limit: 8 },
+    ])
+    await center.setQuery({ view: 'todo', sort: 'oldest' })
+    expect(api.snapshot).toHaveBeenCalledWith(expect.objectContaining({ view: 'todo', sort: 'oldest' }), expect.any(AbortSignal))
+  })
+  it('previews without patching and acknowledges only an explicit selection', async () => {
+    const item = entry()
+    api.entry.mockResolvedValue(item)
+    api.patch.mockResolvedValue({ ...item, personal: { ...item.personal, read_state: 'read' } })
+    await center.selectEntry(item.id, { markRead: false })
+    expect(center.selected?.personal.read_state).toBe('unread')
+    expect(api.patch).not.toHaveBeenCalled()
+    await center.selectEntry(item.id, { markRead: true })
+    expect(api.patch).toHaveBeenCalledExactlyOnceWith(item.id, { observed_content_version: item.content_version })
+    expect(center.selected?.personal.read_state).toBe('read')
+  })
   it('reuses the first unfiltered page for the bell and normalizes an untrusted factory query', async () => {
     center.workspaceOpen = true
     api.snapshot.mockResolvedValue(snap(Array.from({length:12}, (_,i)=>entry(String(i)))))
@@ -140,11 +163,12 @@ describe('shared work center', () => {
     expect(center.toasts).toEqual([])
   })
   it('discards a late list and information response from the prior account', async () => {
+    await center.refresh()
     let resolve!: (value: WorkSnapshot) => void
     api.snapshot.mockImplementation(() => new Promise<WorkSnapshot>(done => { resolve = done }))
     const info = center.loadInformation(); account('B'); resolve(snap()); await info
     expect(center.information).toEqual([])
-    account('A'); let resolvers: ((value: WorkSnapshot) => void)[] = []
+    center.clear(); account('A'); let resolvers: ((value: WorkSnapshot) => void)[] = []
     api.snapshot.mockImplementation(() => new Promise<WorkSnapshot>(done => resolvers.push(done)))
     const request = center.refresh(); account('B'); resolvers.forEach(done => done(snap())); await request
     expect(center.snapshot).toBeNull()
@@ -264,5 +288,79 @@ describe('shared work center', () => {
     api.snapshot.mockRejectedValue({ response: { status: 403 } }); await center.loadInformation()
     expect(center.information).toEqual([]); expect(center.selected).toBeNull()
     expect(center.informationLoading).toBe(false); expect(center.informationLoaded).toBe(false)
+  })
+  it('loads and refreshes the activity tab separately, recovering from a failed update', async () => {
+    await center.refresh()
+    center.panelOpen = true
+    center.panelTab = 'activity'
+    let finish!: (value: WorkSnapshot) => void
+    api.snapshot.mockImplementation(query => query.view === 'activity' ? new Promise<WorkSnapshot>(done => { finish = done }) : Promise.resolve(snap()))
+    const pending = center.refresh(); await flushPromises()
+    expect(api.snapshot).toHaveBeenCalledWith({ view: 'activity', limit: 10 })
+    expect(center.activityLoading).toBe(true)
+    expect(center.syncing).toBe(false)
+    expect(center.activityLoaded).toBe(false)
+    expect(center.informationLoading).toBe(false)
+    finish(snap([entry('changed')])); await pending
+    expect(center.activityLoaded).toBe(true)
+    expect(center.activityLoading).toBe(false)
+    api.snapshot.mockRejectedValueOnce(new Error('activity offline'))
+    await center.loadActivity()
+    expect(center.activity.map(item => item.id)).toEqual(['changed'])
+    expect(center.activityError).toContain('activity offline')
+    expect(center.error).toBe('')
+    api.snapshot.mockResolvedValueOnce(snap([entry('recovered')]))
+    await center.loadActivity()
+    expect(center.activity.map(item => item.id)).toEqual(['recovered'])
+    expect(center.activityError).toBe('')
+  })
+  it('waits for the main viewer before requesting activity, even if the tab is chosen while opening', async () => {
+    let main!: (value: WorkSnapshot) => void
+    const revised = snap([entry('visible-after-confirmation')])
+    revised.context.viewer_key = 'new-viewer'
+    api.snapshot.mockImplementation(({ view }) => view === 'activity' ? Promise.resolve(revised) : new Promise<WorkSnapshot>(resolve => { main = resolve }))
+    center.panelOpen = true
+    const opening = center.refresh()
+    center.panelTab = 'activity'
+    await center.loadActivity()
+    expect(api.snapshot.mock.calls.map(([query]) => query.view)).toEqual(['todo'])
+    expect(center.activity).toEqual([])
+    main(revised)
+    await opening
+    expect(api.snapshot).toHaveBeenLastCalledWith({ view: 'activity', limit: 10 })
+    expect(center.activity[0]?.id).toBe('visible-after-confirmation')
+  })
+  it.each([401, 403])('immediately clears activity and ignores an older response after %d', async (status) => {
+    await center.refresh()
+    center.panelOpen = true
+    center.panelTab = 'activity'
+    await center.loadActivity()
+    let finish!: (value: WorkSnapshot) => void
+    api.snapshot.mockImplementationOnce(() => new Promise<WorkSnapshot>(done => { finish = done }))
+    const pending = center.loadActivity()
+    api.snapshot.mockRejectedValueOnce({ response: { status } })
+    await center.loadActivity()
+    expect(center.activity).toEqual([])
+    expect(center.activityLoaded).toBe(false)
+    expect(center.activityLoading).toBe(false)
+    expect(center.panelOpen).toBe(false)
+    expect(center.panelTab).toBe('todo')
+    finish(snap([entry('denied')]))
+    await pending
+    expect(center.activity).toEqual([])
+  })
+  it('clears activity on account switch and discards an in-flight result', async () => {
+    center.start(); await flushPromises()
+    await center.loadActivity()
+    let finish!: (value: WorkSnapshot) => void
+    api.snapshot.mockImplementationOnce(() => new Promise<WorkSnapshot>(done => { finish = done }))
+    const pending = center.loadActivity()
+    account('B')
+    expect(center.activity).toEqual([])
+    expect(center.activityLoaded).toBe(false)
+    expect(center.activityLoading).toBe(false)
+    finish(snap([entry('belongs-to-A')]))
+    await pending
+    expect(center.activity).toEqual([])
   })
 })

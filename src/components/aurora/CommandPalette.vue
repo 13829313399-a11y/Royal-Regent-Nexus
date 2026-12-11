@@ -50,13 +50,15 @@ function restore(e: Event) {
 }
 function shortcut(e: KeyboardEvent) {
   if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 || e.altKey || e.shiftKey) return
-  // 集团、部门和公共工具栏共用。斜杠和 Ctrl/⌘+K 都打开顶栏搜索。
   const plain = !e.metaKey && !e.ctrlKey
   if (!(plain ? e.key === '/' : e.key.toLowerCase() === 'k')) return
+  if (plain && (route.name === 'notification-center' || document.querySelector('#app-content [data-work-search]'))) return
+  const target = e.target instanceof Element ? e.target : null
+  const fromWorkSearch = !plain && !!target?.closest('[data-work-search]')
   if (
-    (e.target as HTMLElement)?.closest?.(
+    (!fromWorkSearch && target?.closest(
       'input,textarea,select,[contenteditable]:not([contenteditable=false])',
-    ) ||
+    )) ||
     document.querySelector(
       'dialog[open],[role=dialog],[role=alertdialog],[data-reka-popper-content-wrapper],.topbar-surface [aria-controls=global-navigation][aria-expanded=true]',
     )

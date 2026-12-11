@@ -4,6 +4,45 @@ import type { WorkEntry } from './types'
 const hour = 3_600_000
 const day = 24 * hour
 
+function activityTimestamp(entry: WorkEntry) {
+  const changed = parseBusinessTimestamp(entry.updated_at)
+  const activity = parseBusinessTimestamp(entry.latest_activity?.occurred_at)
+  return changed === null ? activity ?? parseBusinessTimestamp(entry.opened_at) : Math.max(changed, activity ?? changed)
+}
+
+export function activityTime(value?: string | null, serverTime?: string) {
+  const at = parseBusinessTimestamp(value)
+  if (at === null) return { text: '', exact: '', dateTime: '' }
+  const dateTime = new Date(at).toISOString()
+  const exact = formatBusinessDateTime(dateTime, { includeSeconds: true }) + '（上海时间）'
+  const now = parseBusinessTimestamp(serverTime)
+  const elapsed = now === null ? Infinity : now - at
+  let text = exact.slice(0, 16)
+  if (elapsed >= 0 && elapsed < 60_000) text = '刚刚'
+  else if (elapsed >= 0 && elapsed < hour) text = `${Math.floor(elapsed / 60_000)} 分钟前`
+  else if (now !== null) {
+    const date = exact.slice(0, 10)
+    const today = formatBusinessDate(serverTime)
+    const yesterday = formatBusinessDate(new Date(now - day).toISOString())
+    text = date === today ? `今日 ${exact.slice(11, 16)}` :
+      date === yesterday ? `昨日 ${exact.slice(11, 16)}` : exact.slice(5, 10)
+  }
+  return { text, exact, dateTime }
+}
+
+export function recentActivityTime(entry: WorkEntry, serverTime?: string) {
+  const at = activityTimestamp(entry)
+  return activityTime(at === null ? undefined : new Date(at).toISOString(), serverTime)
+}
+
+export function activityGroup(entry: WorkEntry, serverTime?: string) {
+  const at = activityTimestamp(entry), now = parseBusinessTimestamp(serverTime)
+  if (at === null || now === null) return '时间未记录'
+  const midnight = Date.parse(formatBusinessDate(serverTime) + 'T00:00:00+08:00')
+  if (at >= midnight) return '今天'
+  return at >= midnight - 6 * day ? '近 7 天' : '更早'
+}
+
 export function aging(entry: WorkEntry, serverTime?: string) {
   const now = parseBusinessTimestamp(serverTime)
   const due = parseBusinessTimestamp(entry.due_at)

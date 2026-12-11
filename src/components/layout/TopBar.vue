@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import '@/components/aurora/chrome/navigation.css'
 import '@/components/aurora/chrome/wordmark.css'
 import { homeTarget, vLift } from '@/components/aurora/chrome/art'
-import { useCommand, useAuroraNavigation } from '@/components/aurora/scope'
+import { useCommand, useAuroraNavigation, type NavigationScope } from '@/components/aurora/scope'
 import { useFactorySwitch } from '@/components/aurora/switchFactory'
 import { Menu, Search } from '@lucide/vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -26,7 +26,7 @@ const appStore = useAppStore()
 const props = withDefaults(
   defineProps<{
     navigationOpen?: boolean
-    homeScope?: 'dashboard' | 'department' | 'tools' | null
+    homeScope?: NavigationScope | null
   }>(),
   {
     navigationOpen: false,
@@ -80,9 +80,6 @@ function selectFactory(factoryId: FactoryContextId) {
   if (aurora.value) return switchHomeFactory(factoryId)
   if (factoryId === appStore.activeFactoryId || !canChangeFactory()) return
   appStore.setActiveFactory(factoryId)
-
-  // The work center owns its explicit responsibility filter independently of the shell.
-  if (route.name === 'notification-center') return
 
   if (!route.path.startsWith('/modules') && route.query.factory === undefined) {
     return
@@ -153,7 +150,7 @@ watch(
         type="button"
         class="av-search"
         :data-yl-help="homeScope === 'department' ? 'portal.search' : undefined"
-        aria-keyshortcuts="/ Control+K Meta+K"
+        :aria-keyshortcuts="homeScope === 'work-center' ? 'Control+K Meta+K' : '/ Control+K Meta+K'"
         aria-label="搜索可用入口"
         aria-haspopup="dialog"
         @click="showCommand($event.currentTarget as HTMLElement)"

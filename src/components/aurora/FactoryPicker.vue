@@ -14,6 +14,7 @@ import {
 } from 'reka-ui'
 import { type FactoryContextId, factoryContexts } from '@/data/enterpriseMock'
 import { useHomeAppearance } from '@/composables/useHomeAppearance'
+import { navigationScope } from './scope'
 const props = defineProps<{ items: typeof factoryContexts; value: FactoryContextId; prompt?: boolean }>()
 defineEmits<{ select: [id: FactoryContextId] }>()
 const label = (f: (typeof factoryContexts)[number]) => (f.id === 'group' ? '集团' : f.shortName)
@@ -21,7 +22,7 @@ const route = useRoute()
 // A restored store selection without a matching URL still needs explicit confirmation.
 // Leave the list unselected so choosing the same site also emits a change on touch screens.
 const confirmed = computed(() =>
-  props.value === 'group' || route.query.factory === props.value ? props.value : '',
+  props.value === 'group' || navigationScope(route) === 'collaboration' || route.query.factory === props.value ? props.value : '',
 )
 const current = computed(() => props.items.find((f) => f.id === props.value) ?? props.items[0]!)
 const { density, effectiveMotion } = useHomeAppearance()

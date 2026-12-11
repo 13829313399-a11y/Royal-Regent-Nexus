@@ -12,10 +12,14 @@ import { allowedTarget, searchLaunch, useCatalog } from '@/components/aurora/cat
 import { useFactorySwitch } from '@/components/aurora/switchFactory'
 import LaunchPanel from '@/components/aurora/LaunchPanel.vue'
 import CommandPalette from '@/components/aurora/CommandPalette.vue'
+import SidebarNav from '@/components/layout/SidebarNav.vue'
 import { useInstrument } from '@/components/aurora/instrument/motion'
 import { cuttingOperationsRoutes } from '@/features/cutting-operations/routes'
 import { warehouseOperationsRoutes } from '@/features/warehouse-operations/routes'
 import ModuleCenterView from '@/views/ModuleCenterView.vue'
+import { getHomeExperienceScope } from '@/lib/portalRouteScope'
+import { useWorkCenterStore } from '@/stores/workCenter'
+import { snap } from '@/features/work-center/__tests__/fixtures'
 
 const page = { template: '<div />' }
 const wrappers: VueWrapper[] = []
@@ -60,11 +64,12 @@ async function setup(path = '/?factory=huakang-a') {
       { path: '/via', redirect: { name: 'strict' } },
       { path: '/loop', redirect: '/loop' },
       { path: '/empty', name: 'empty', children: [] },
-      ...['notifications', 'tools', 'workbench', 'me'].map((name) => ({
-        name,
-        path: '/' + name,
-        component: page,
-      })),
+      { path: '/notifications', name: 'notification-center', component: page },
+      { path: '/tools', name: 'shared-tool-center', component: page },
+      { path: '/workbench', name: 'workbench', component: page },
+      { path: '/messages', name: 'messages', component: page },
+      { path: '/people', name: 'people-directory', component: page },
+      { path: '/me', name: 'my-space', component: page },
       { path: '/:pathMatch(.*)*', redirect: '/' },
     ],
   })
@@ -135,15 +140,60 @@ describe('first hover preparation', () => {
   })
 })
 describe('home routing and navigation', () => {
-  it('uses the new shell for the dashboard, seven departments and the shared tool center', () => {
+  it('shares Aurora navigation without widening the home entrance or full-page scope', () => {
     const check = (name: string, department = '') =>
       navigationScope({ name, params: { department } }) !== null
     expect(check('dashboard')).toBe(true)
     for (const id of Object.keys(departmentModuleRegistry)) expect(check('modules-department', id)).toBe(true)
     expect(check('modules-department', 'missing')).toBe(false)
     expect(check('shared-tool-center')).toBe(true)
-    for (const name of ['module-detail', 'workbench', 'my-space', 'login', 'system-users'])
+    for (const name of ['module-detail', 'workbench', 'login', 'system-users'])
       expect(check(name, 'qc')).toBe(false)
+    for (const [name, scope] of [
+      ['notification-center', 'work-center'], ['messages', 'collaboration'],
+      ['people-directory', 'collaboration'], ['my-space', 'collaboration'],
+    ] as const) {
+      const route = { name, params: {} }
+      expect(navigationScope(route)).toBe(scope)
+      expect(getHomeExperienceScope(route)).toBeNull()
+      expect(navigationScope({ ...route, meta: { fullPage: true } })).toBeNull()
+    }
+  })
+  it.each(['/notifications?view=todo&entry=1&q=待办', '/messages?conversation=one', '/people?factory_id=huakang-b', '/me?section=preferences'])(
+    'opens a clean department link from %s and finds the work center by name and aliases', async (path) => {
+      const { catalog } = await setup(path)
+      const engineering = catalog.directories.find(item => item.id === 'engineering')
+      expect(engineering?.to).toBe('/modules/engineering?factory=huakang-a')
+      for (const word of ['事项', '待办', '通知', 'daiban', 'shixiang', 'tongzhi']) {
+        expect(searchLaunch(catalog.all, word)).toContainEqual(expect.objectContaining({ title: '事项工作台', to: '/notifications' }))
+      }
+    },
+  )
+  it('shows the real work center count on the sidebar and hides the indicator on collaboration routes', async () => {
+    const { router, options } = await setup('/notifications?view=todo')
+    const center = useWorkCenterStore()
+    center.bell = snap([])
+    center.bell.summary.actionable_total = 106
+    const sidebar = mount(SidebarNav, options)
+    wrappers.push(sidebar)
+    const link = sidebar.get('[aria-label="事项工作台"]')
+    expect(link.attributes('href')).toBe('/notifications')
+    expect(link.attributes('aria-current')).toBe('page')
+    expect(link.attributes('aria-description')).toBe('待办 106 项')
+    expect(link.get('.sidebar-work-count').text()).toBe('99+')
+    await vi.waitFor(() => expect(sidebar.get('.home-sidebar-indicator').attributes('data-ready')).toBe('true'))
+    await sidebar.setProps({ collapsed: true })
+    center.bell.summary.actionable_total = 3
+    await nextTick()
+    expect(link.get('.sidebar-work-count').text()).toBe('3')
+    for (const path of ['/messages', '/people', '/me']) {
+      await router.push(path)
+      expect(link.attributes('aria-current')).toBeUndefined()
+      expect(sidebar.get('.home-sidebar-indicator').attributes('data-ready')).toBe('false')
+    }
+    center.bell.summary.actionable_total = 0
+    await nextTick()
+    expect(link.find('.sidebar-work-count').exists()).toBe(false)
   })
   it('carries the current factory through the public tools entry and command palette', async () => {
     const { app, catalog } = await setup()
@@ -298,6 +348,30 @@ describe('home routing and navigation', () => {
     expect(app.activeFactoryId).toBe('huakang-a')
     expect(router.currentRoute.value.query.factory).toBe('huakang-a')
   })
+  it.each(['group', 'huakang-b'] as const)('honors a rapid return to %s while a work-center switch is pending', async (original) => {
+    const url = original === 'group' ? '/notifications' : '/notifications?factory=huakang-b'
+    const { router, app, catalog } = await setup(url)
+    app.setActiveFactory(original)
+    let release = () => {}
+    let entered = false
+    let guarded = 0
+    const remove = router.beforeEach(() => {
+      guarded++
+      if (entered) return true
+      entered = true
+      return new Promise<boolean>(resolve => { release = () => resolve(true) })
+    })
+    try {
+      catalog.choose(original === 'group' ? 'huakang-b' : 'group')
+      await vi.waitFor(() => expect(entered).toBe(true))
+      catalog.choose(original)
+      release()
+      await flushPromises()
+      expect(router.currentRoute.value.fullPath).toBe(url)
+      expect(app.activeFactoryId).toBe(original)
+      expect(guarded).toBe(2)
+    } finally { release(); remove() }
+  })
   it('uses one keyboard palette, protects composing Enter, and dismisses on same-user authorization changes', async () => {
     const { options, auth, router } = await setup()
     vi.stubGlobal(
@@ -332,6 +406,42 @@ describe('home routing and navigation', () => {
     await nextTick()
     await flushPromises()
     expect(document.querySelector('[role=combobox]')).toBeNull()
+  })
+  it('reserves slash for local search and keeps the global shortcut available', async () => {
+    const { options, router } = await setup('/notifications')
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+    wrappers.push(mount(CommandPalette, options))
+    const shortcut = (key: string, ctrlKey = false) => {
+      const event = new KeyboardEvent('keydown', { key, ctrlKey, bubbles: true, cancelable: true })
+      document.dispatchEvent(event)
+      return event
+    }
+    expect(shortcut('/').defaultPrevented).toBe(false)
+    await nextTick()
+    expect(document.querySelector('.av-palette')).toBeNull()
+    const search = document.createElement('input')
+    search.setAttribute('data-work-search', '')
+    document.body.append(search)
+    search.focus()
+    const globalKey = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })
+    expect(search.dispatchEvent(globalKey)).toBe(false)
+    await nextTick()
+    expect(document.querySelector('.av-palette')).not.toBeNull()
+    search.remove()
+
+    await router.push('/tools')
+    await flushPromises()
+    const workspace = document.createElement('main')
+    workspace.id = 'app-content'
+    workspace.innerHTML = '<input data-work-search>'
+    document.body.append(workspace)
+    expect(shortcut('/').defaultPrevented).toBe(false)
+    await nextTick()
+    expect(document.querySelector('.av-palette')).toBeNull()
+    workspace.remove()
+    expect(shortcut('/').defaultPrevented).toBe(true)
+    await nextTick()
+    expect(document.querySelector('.av-palette')).not.toBeNull()
   })
   it('waits for the top bar factory and matching URL without duplicating navigation', async () => {
     const { app, router, options } = await setup('/modules/qc?factory=group&from=home')
