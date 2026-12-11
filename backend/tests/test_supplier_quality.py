@@ -1,8 +1,10 @@
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
 from io import BytesIO
 
+import pytest
 from PIL import Image
 from test_molding_sample_api import grant_permission_override, login_as, make_client
 
@@ -51,6 +53,54 @@ def publish(client, base, scope, deduction, color):
     assert result["passed"] == (60 - deduction >= 55)
     assert next(i for i in result["items"] if i["key"] == "quality")["issueIds"] == ["scratch"]
     return record
+
+
+def test_photo_upload_retries_after_thumbnail_replace_fails(monkeypatch, tmp_path):
+    from app.services.iqc import intake
+    from app.services.iqc.storage import SCHEMA
+
+    with BytesIO() as photo:
+        Image.new("RGB", (12, 16), "red").save(photo, "PNG")
+        raw = photo.getvalue()
+    digest = hashlib.sha256(raw).hexdigest()
+    original = tmp_path / (digest + ".hd")
+    thumbnail = tmp_path / (digest + ".thumb")
+    service = intake.Intake(tmp_path, {}, "inspector", "huaxing")
+    temp_files = {}
+    new_temp = intake.tempfile.NamedTemporaryFile
+    replace = intake.os.replace
+
+    def track_temp(*args, **kwargs):
+        tmp = new_temp(*args, **kwargs)
+        temp_files[tmp.name] = tmp
+        return tmp
+
+    def fail_thumbnail(source, destination):
+        assert temp_files[source].closed
+        if destination == thumbnail:
+            raise OSError("thumbnail replacement failed")
+        return replace(source, destination)
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(SCHEMA)
+        with monkeypatch.context() as patch:
+            patch.setattr(intake.tempfile, "NamedTemporaryFile", track_temp)
+            patch.setattr(intake.os, "replace", fail_thumbnail)
+            with pytest.raises(OSError, match="thumbnail replacement failed"):
+                service.upload(db, "check", "receipt", raw)
+
+        assert set(tmp_path.iterdir()) == {original}
+        assert original.read_bytes() == raw
+        assert db.execute("SELECT COUNT(*) FROM media").fetchone() == (0,)
+
+        for _ in range(2):
+            assert service.upload(db, "check", "receipt", raw) == {"id": "receipt", "bytes": len(raw)}
+        assert db.execute("SELECT record_id, id, digest, bytes FROM media").fetchall() == [
+            ("check", "receipt", digest, len(raw))
+        ]
+        assert set(tmp_path.iterdir()) == {original, thumbnail}
+        with Image.open(thumbnail) as preview:
+            assert preview.format == "JPEG" and preview.size == (12, 16)
 
 
 def test_factory_archives(monkeypatch, tmp_path):

@@ -247,14 +247,16 @@ class Intake:
         for suffix, data in ((".hd", raw), (".thumb", preview.getvalue())):
             dest = self.folder / (digest + suffix)
             if old or not dest.exists():
-                with tempfile.NamedTemporaryFile(dir=self.folder, delete=False) as tmp:
-                    try:
+                tmp = tempfile.NamedTemporaryFile(dir=self.folder, delete=False)
+                try:
+                    with tmp:
                         tmp.write(data)
                         tmp.flush()
                         os.fsync(tmp.fileno())
-                        os.replace(tmp.name, dest)
-                    finally:
-                        Path(tmp.name).unlink(missing_ok=True)
+                    # Windows requires a closed handle for both replace and unlink.
+                    os.replace(tmp.name, dest)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
         with db:
             db.execute("INSERT OR IGNORE INTO media VALUES (?,?,?,?,?,?,?)",
                        (rid, pid, digest, mime, len(raw), width, height))
