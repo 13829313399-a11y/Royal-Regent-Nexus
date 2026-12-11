@@ -1,99 +1,171 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Search, RotateCcw } from '@lucide/vue'
+import { computed, onMounted, ref } from 'vue'
+import { Mail, RefreshCw, RotateCcw, Search } from '@lucide/vue'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  getShippingMailAccount,
+  listShippingBillMailCandidates,
+  type ShippingBillMailCandidate,
+  type ShippingMailAccount,
+} from '@/api/shippingMail'
+import { getApiErrorMessage } from '@/lib/http'
 
-const tabs = ['预提单', '核对提单', '从邮件识别提单'] as const
-const activeTab = ref<(typeof tabs)[number]>('预提单')
+const props = defineProps<{ factoryId: string }>()
+const emit = defineEmits<{ 'open-mail': [] }>()
 
-const filters = ref({ account: '', contract: '', subject: '', pieces: '', cbm: '' })
-const applied = ref({ ...filters.value })
+const account = ref<ShippingMailAccount>()
+const rows = ref<ShippingBillMailCandidate[]>([])
+const truncated = ref(false)
+const loading = ref(false)
+const loadError = ref('')
+const emptyFilters = { customer: '', contract: '', subject: '', cartons: '', cbm: '' }
+const filters = ref({ ...emptyFilters })
+const applied = ref({ ...emptyFilters })
 
-const rows = [
-  { id: 1, account: 'ZURU-SZ', contract: 'CT-TRK-001', subject: 'Booking Confirmation WKFSO202611', pieces: 80, cbm: 3.2, status: '待核对' },
-  { id: 2, account: 'BUZZBEE', contract: 'CT-BZ-001', subject: 'Truck Booking BZSO202612', pieces: 120, cbm: 4.8, status: '已核对' },
-  { id: 3, account: 'PLAYMATES', contract: 'SE-2026-018', subject: 'SO 822 出货明细更新', pieces: 1760, cbm: 24.64, status: '待核对' },
-  { id: 4, account: 'ZURU-SZ', contract: 'CT-WKF-002', subject: 'Booking Confirmation WKFSO202612', pieces: 75, cbm: 3.0, status: '已核对' },
-  { id: 5, account: 'MOOSE', contract: 'CT-MOOSE-006', subject: '提单补料 2026-11', pieces: 240, cbm: 8.6, status: '已识别' },
-]
+const filteredRows = computed(() => {
+  const { customer, contract, subject, cartons, cbm } = applied.value
+  return rows.value.filter((row) =>
+    row.customer.toLowerCase().includes(customer)
+    && row.contract_no.toLowerCase().includes(contract)
+    && row.subject.toLowerCase().includes(subject)
+    && (!cartons || row.cartons === Number(cartons))
+    && (!cbm || row.cbm === Number(cbm)),
+  )
+})
 
-const filteredRows = computed(() => rows.filter((row) => {
-  const f = applied.value
-  return (!f.account || row.account.toLowerCase().includes(f.account.toLowerCase()))
-    && (!f.contract || row.contract.toLowerCase().includes(f.contract.toLowerCase()))
-    && (!f.subject || row.subject.toLowerCase().includes(f.subject.toLowerCase()))
-    && (!f.pieces || row.pieces === Number(f.pieces))
-    && (!f.cbm || row.cbm === Number(f.cbm))
-}))
+const mailboxStatus = computed(() => {
+  const mailbox = account.value
+  if (!mailbox) return ''
+  if (!mailbox.configured || !mailbox.has_password) return '请前往邮件导入连接本厂邮箱'
+  if (mailbox.last_status === 'error') return '上次邮箱连接或同步失败，请前往邮件导入查看'
+  if (mailbox.last_sync_at) return '上次成功同步 ' + mailbox.last_sync_at.replace('T', ' ')
+  return '等待首次同步'
+})
+
+async function load() {
+  if (loading.value) return
+  loading.value = true
+  loadError.value = ''
+  try {
+    const [mailbox, candidates] = await Promise.all([
+      getShippingMailAccount(props.factoryId),
+      listShippingBillMailCandidates(props.factoryId),
+    ])
+    account.value = mailbox
+    rows.value = candidates.rows
+    truncated.value = candidates.truncated
+  } catch (error) {
+    loadError.value = getApiErrorMessage(error)
+  } finally {
+    loading.value = false
+  }
+}
 
 function search() {
-  applied.value = { ...filters.value }
+  const { customer, contract, subject, cartons, cbm } = filters.value
+  applied.value = {
+    customer: customer.trim().toLowerCase(),
+    contract: contract.trim().toLowerCase(),
+    subject: subject.trim().toLowerCase(),
+    cartons: cartons.trim(),
+    cbm: cbm.trim(),
+  }
 }
 
 function reset() {
-  filters.value = { account: '', contract: '', subject: '', pieces: '', cbm: '' }
-  applied.value = { ...filters.value }
+  filters.value = { ...emptyFilters }
+  applied.value = { ...emptyFilters }
 }
+
+onMounted(load)
 </script>
 
 <template>
-  <section class="space-y-4" aria-label="提单管理">
-    <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-      <h2 class="text-[18px] font-bold text-slate-900">提单管理</h2>
-      <div class="mt-3 flex flex-wrap gap-1 border-b border-slate-100">
-        <button
-          v-for="tab in tabs"
-          :key="tab"
-          type="button"
-          class="rounded-t-lg px-3 py-2 text-[12px] font-semibold"
-          :class="activeTab === tab ? 'border-b-2 border-blue-600 bg-blue-50 text-blue-700' : 'text-slate-500 hover:text-slate-800'"
-          @click="activeTab = tab"
-        >
-          {{ tab }}
-        </button>
-      </div>
+  <section aria-label="提单管理" class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+    <h2 class="text-[18px] font-bold text-slate-900">提单管理</h2>
+    <Tabs default-value="mail" class="mt-3">
+      <TabsList aria-label="提单管理页签">
+        <TabsTrigger value="draft">预提单</TabsTrigger>
+        <TabsTrigger value="checked">核对提单</TabsTrigger>
+        <TabsTrigger value="mail">从邮件识别提单</TabsTrigger>
+      </TabsList>
 
-      <div class="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-7">
-        <input v-model="filters.account" placeholder="账号（模糊）" class="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[12px]">
-        <input v-model="filters.contract" placeholder="合同号（模糊）" class="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[12px]">
-        <input v-model="filters.subject" placeholder="邮件主题（关键词）" class="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[12px]">
-        <input v-model="filters.pieces" placeholder="件数（精确）" class="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[12px]">
-        <input v-model="filters.cbm" placeholder="CBM（精确）" class="h-9 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[12px]">
-        <button type="button" class="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-blue-600 px-3 text-[12px] font-semibold text-white" @click="search">
-          <Search class="size-3.5" />搜索
-        </button>
-        <button type="button" class="inline-flex h-9 items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-[12px] font-semibold text-slate-700" @click="reset">
-          <RotateCcw class="size-3.5" />重置
-        </button>
-      </div>
+      <TabsContent value="draft">
+        <p class="py-8 text-center text-sm text-slate-600">暂无预提单</p>
+      </TabsContent>
+      <TabsContent value="checked">
+        <p class="py-8 text-center text-sm text-slate-600">暂无已核对提单</p>
+      </TabsContent>
+      <TabsContent value="mail" :aria-busy="loading">
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+          <div class="min-w-0">
+            <p class="break-all font-semibold text-slate-800">
+              {{ account?.username ? '当前同步邮箱 ' + account.username : '船务邮箱' }}
+            </p>
+            <p v-if="mailboxStatus" class="mt-0.5 text-xs text-slate-600">{{ mailboxStatus }}</p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 hover:border-teal-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600 disabled:opacity-50" :disabled="loading" @click="load">
+              <RefreshCw class="size-3.5" aria-hidden="true" />刷新列表
+            </button>
+            <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-800 px-2.5 text-xs font-semibold text-white hover:bg-emerald-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600" @click="emit('open-mail')">
+              <Mail class="size-3.5" aria-hidden="true" />前往邮件导入
+            </button>
+          </div>
+        </div>
 
-      <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200">
-        <table class="w-full min-w-[860px] text-left text-[12px]">
-          <thead class="bg-slate-50 text-slate-500">
-            <tr>
-              <th class="px-3 py-2">账号</th>
-              <th class="px-3 py-2">合同号</th>
-              <th class="px-3 py-2">邮件主题</th>
-              <th class="px-3 py-2 text-right">件数</th>
-              <th class="px-3 py-2 text-right">CBM</th>
-              <th class="px-3 py-2">状态</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr v-for="row in filteredRows" :key="row.id" class="hover:bg-slate-50">
-              <td class="px-3 py-2 font-semibold text-slate-800">{{ row.account }}</td>
-              <td class="px-3 py-2">{{ row.contract }}</td>
-              <td class="px-3 py-2 text-slate-600">{{ row.subject }}</td>
-              <td class="px-3 py-2 text-right tabular-nums">{{ row.pieces }}</td>
-              <td class="px-3 py-2 text-right tabular-nums">{{ row.cbm.toFixed(2) }}</td>
-              <td class="px-3 py-2">
-                <span class="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">{{ row.status }}</span>
-              </td>
-            </tr>
-            <tr v-if="!filteredRows.length"><td colspan="6" class="px-3 py-8 text-center text-slate-400">暂无数据</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="mt-2 text-[11px] text-slate-400">当前页签：{{ activeTab }} · 共 {{ filteredRows.length }} 条</p>
-    </div>
+        <p v-if="loadError" role="alert" class="mt-3 text-xs text-rose-700">读取提单邮件失败。{{ loadError }}</p>
+        <p v-else-if="loading" role="status" class="mt-3 text-xs text-slate-600">正在读取已同步邮件…</p>
+        <p v-else-if="!rows.length" role="status" class="py-8 text-center text-sm text-slate-600">暂无已同步的提单候选</p>
+
+        <template v-else>
+          <form class="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-7" @submit.prevent="search">
+            <input v-model="filters.customer" aria-label="客户" placeholder="客户（模糊）" class="h-9 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs">
+            <input v-model="filters.contract" aria-label="合同号" placeholder="合同号（模糊）" class="h-9 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs">
+            <input v-model="filters.subject" aria-label="邮件主题" placeholder="邮件主题（关键词）" class="h-9 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs">
+            <input v-model="filters.cartons" aria-label="件数（箱）" placeholder="件数（箱）" inputmode="numeric" class="h-9 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs">
+            <input v-model="filters.cbm" aria-label="CBM" placeholder="CBM（精确）" inputmode="decimal" class="h-9 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs">
+            <button type="submit" class="inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-emerald-800 px-3 text-xs font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600">
+              <Search class="size-3.5" aria-hidden="true" />搜索
+            </button>
+            <button type="button" class="inline-flex h-9 items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-600" @click="reset">
+              <RotateCcw class="size-3.5" aria-hidden="true" />重置
+            </button>
+          </form>
+
+          <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200">
+            <table class="w-full min-w-[720px] text-left text-xs">
+              <thead class="bg-slate-50 text-slate-600">
+                <tr>
+                  <th scope="col" class="px-3 py-2">客户</th>
+                  <th scope="col" class="px-3 py-2">合同号</th>
+                  <th scope="col" class="px-3 py-2">邮件主题</th>
+                  <th scope="col" class="whitespace-nowrap px-3 py-2 text-right">件数（箱）</th>
+                  <th scope="col" class="px-3 py-2 text-right">CBM</th>
+                  <th scope="col" class="px-3 py-2">识别依据</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <tr v-for="row in filteredRows" :key="row.id" class="hover:bg-slate-50">
+                  <td class="max-w-48 break-words px-3 py-2">{{ row.customer || '—' }}</td>
+                  <td class="max-w-48 break-words px-3 py-2">{{ row.contract_no || '—' }}</td>
+                  <td class="max-w-96 break-words px-3 py-2">
+                    <div>{{ row.subject || '无主题' }}</div>
+                    <div v-if="row.sender" class="mt-0.5 text-[11px] text-slate-600">{{ row.sender }}</div>
+                  </td>
+                  <td class="px-3 py-2 text-right tabular-nums">{{ row.cartons ?? '—' }}</td>
+                  <td class="px-3 py-2 text-right tabular-nums">{{ row.cbm?.toFixed(2) ?? '—' }}</td>
+                  <td class="max-w-60 break-words px-3 py-2">{{ row.attachment || '邮件主题' }}</td>
+                </tr>
+                <tr v-if="!filteredRows.length"><td colspan="6" class="px-3 py-6 text-center text-slate-600">没有符合条件的邮件</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p role="status" class="mt-2 text-xs text-slate-600">
+            {{ filteredRows.length }} 封候选邮件{{ truncated ? ' · 搜索范围为最近同步的 200 封候选' : '' }}
+          </p>
+        </template>
+      </TabsContent>
+    </Tabs>
   </section>
 </template>

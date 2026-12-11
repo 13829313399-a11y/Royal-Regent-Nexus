@@ -1,5 +1,5 @@
 import { http } from '@/lib/http'
-import type { WarehouseScheduleSyncResult } from '@/types/customerOrder'
+import type { CustomerOrderImportPreview, WarehouseScheduleSyncResult } from '@/types/customerOrder'
 
 export interface CustomerOrderLedgerHttpClient {
   get<T = unknown>(url: string, config?: unknown): Promise<{ data: T }>
@@ -108,8 +108,16 @@ export function createCustomerOrderLedgerApi(client: CustomerOrderLedgerHttpClie
     async reverseShipment(id: string, factoryId: string, payload: { expected_revision: number; reason: string }) {
       return (await client.post<CustomerOrderLedgerLine>(`${base}/shipments/${encodeURIComponent(id)}/reverse?${query({ factory_id: factoryId })}`, payload)).data
     },
+    async previewOrderOnly(customerCode: string, poFiles: File[], receivedDate: string, factoryId: string) {
+      const payload = new FormData()
+      payload.append('factory_id', factoryId)
+      payload.append('received_date', receivedDate)
+      poFiles.forEach(file => payload.append('po_files', file))
+      return (await client.post<CustomerOrderImportPreview>(`${base}/preview/${encodeURIComponent(customerCode)}`, payload,
+        { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 300_000 })).data
+    },
     async importConfirmed(customerCode: string, payload: FormData) {
-      return (await client.post<{ items: CustomerOrderLedgerLine[]; created_count: number; existing_count: number; reconciled_count: number; advisory_count?: number; schedule_sync?: { initialized: boolean; native_output_required?: boolean; added: number; reused: number; pending: number }; warnings?: string[]; unapplied_count?: number; warehouse_sync?: WarehouseScheduleSyncResult }>(
+      return (await client.post<{ items: CustomerOrderLedgerLine[]; created_count: number; existing_count: number; reconciled_count: number; advisory_count?: number; schedule_sync?: { initialized: boolean; native_output_required?: boolean; added: number; reused: number; pending: number }; warnings?: string[]; unapplied_count?: number; warehouse_sync?: WarehouseScheduleSyncResult | null; warehouse_retry_file?: { file_name: string; content_base64: string } }>(
         `${base}/imports/${encodeURIComponent(customerCode)}`,
         payload,
         // Leave room for the bounded worker to stop and return its final save/sync result.

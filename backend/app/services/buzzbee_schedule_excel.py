@@ -11,11 +11,13 @@ from zipfile import ZipFile
 from fastapi import HTTPException
 from lxml import etree as ET
 from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.formula.translate import Translator
+from openpyxl.worksheet.cell_range import CellRange
 from app.services.customer_order_unified import ORDER_HEADERS, ITEM_HEADERS
 from app.services.order_workbook_compat import MAIN, DOC_REL, _xml
 from app.services.order_workbook_bounds import worksheet_bounds
+from app.services.order_workbook_font import BUZZBEE_NEW_ROW_COLOR, RowFontColor
 
 SHEETS = dict(order="接单表", review="正单评审表", bullet="ITEM表-子弹枪", water="ITEM表-水枪",
               set="ITEM表-套装", figure="ITEM表-公仔")
@@ -258,26 +260,131 @@ def workbook_envelope(book):
     return output.getvalue()
 
 
+def _duplicate_review_remark(book):
+    from .buzzbee_schedule import BOOK_ID
+    review = book.layout.get("review")
+    if getattr(book, "id", "") != BOOK_ID or not review:
+        return None
+    columns = review["columns"]
+    primary = next((i for i, field in enumerate(columns) if field["key"] == "review_note"), None)
+    if primary is None:
+        return None
+    labels = [norm(field["label"]) for field in columns]
+    for i in range(primary + 3, len(columns)):
+        if labels[i-2:i+1] == ["彩盒编号", "系列", "备注"]:
+            return review, columns[i]["letter"]
+    return None
+
+
+def _hide_empty_review_remark(source, root, spec, letter):
+    from .buzzbee_schedule_space import related_parts
+    column = column_index_from_string(letter)
+
+    def includes_column(ref):
+        area = CellRange(ref)
+        return area.min_col <= column <= area.max_col
+
+    cell_ranges = ("m:mergeCells/m:mergeCell", "m:hyperlinks/m:hyperlink")
+    if root.find("m:tableParts", NS) is not None or any(
+        includes_column(node.get("ref"))
+        for path in cell_ranges for node in root.findall(path, NS)
+    ):
+        return False
+    for kind, path in related_parts(source, spec["path"]).values():
+        if kind == "comments" and any(includes_column(node.get("ref"))
+                                     for node in _xml(source.read(path)).findall(".//m:comment", NS)):
+            return False
+    sheet_data = root.find("m:sheetData", NS)
+    header = sheet_data.find(f"m:row/m:c[@r='{letter}{spec['header']}']", NS)
+    in_column = re.compile(rf"{letter}[0-9]+").fullmatch
+    value_tags = {tag("v"), tag("is"), tag("f")}
+    if header is None or any(
+        cell is not header and in_column(cell.get("r", ""))
+        and any(child.tag in value_tags for child in cell)
+        for cell in sheet_data.iter(tag("c"))
+    ):
+        return False
+    header.attrib.pop("t", None)
+    for child in list(header):
+        if child.tag in value_tags:
+            header.remove(child)
+
+    columns = root.find("m:cols", NS)
+    if columns is None:
+        columns = ET.Element(tag("cols"))
+        root.insert(root.index(sheet_data), columns)
+    for index, node in enumerate(columns):
+        start, end = int(node.get("min")), int(node.get("max"))
+        if column < start:
+            columns.insert(index, ET.Element(tag("col"), min=str(column), max=str(column), hidden="1"))
+            break
+        if start <= column <= end:
+            columns.remove(node)
+            for left, right in ((start, column - 1), (column, column), (column + 1, end)):
+                if left <= right:
+                    attrs = dict(node.attrib, min=str(left), max=str(right))
+                    if left == column:
+                        attrs["hidden"] = "1"
+                    columns.insert(index, ET.Element(tag("col"), attrs))
+                    index += 1
+            break
+    else:
+        ET.SubElement(columns, tag("col"), min=str(column), max=str(column), hidden="1")
+    return True
+
+
 def export(book, rows):
     content = workbook_envelope(book)
     changed = {}
     for row in rows:
         if row.changes:
             changed.setdefault(row.sheet, []).append(row)
-    if not changed:
+    duplicate_remark = _duplicate_review_remark(book)
+    if not changed and not duplicate_remark:
         return content
     replacements = {}
     with ZipFile(BytesIO(content)) as source:
-        wb = _xml(source.read("xl/workbook.xml"))
-        from .buzzbee_schedule_space import expanded_parts
-        replacements.update(expanded_parts(source, wb, book.layout))
-        calc = wb.find("m:calcPr", NS)
-        if calc is None:
-            calc = ET.SubElement(wb, tag("calcPr"))
-        calc.attrib.update({"fullCalcOnLoad":"1", "forceFullCalc":"1", "calcMode":"auto"})
-        replacements["xl/workbook.xml"] = ET.tostring(wb, encoding="utf-8")
+        from .buzzbee_schedule import BOOK_ID
+        mark_generated_rows = getattr(book, "id", "") == BOOK_ID
+        generated_font = None
+        price_styles, styles = {}, None
+        def disney_price_style(cell):
+            nonlocal styles
+            from copy import deepcopy
+            if styles is None:
+                styles = _xml(source.read('xl/styles.xml'))
+            xfs = styles.find(tag('cellXfs'))
+            formats = styles.find(tag('numFmts'))
+            if formats is None:
+                formats = ET.Element(tag('numFmts'), count='0')
+                styles.insert(0, formats)
+            code = '#,##0.00#####'
+            format_id = next((f.get('numFmtId') for f in formats if f.get('formatCode') == code), None)
+            if format_id is None:
+                format_id = str(max([163, *(int(f.get('numFmtId')) for f in formats)]) + 1)
+                ET.SubElement(formats, tag('numFmt'), numFmtId=format_id, formatCode=code)
+                formats.set('count', str(len(formats)))
+            base = int(cell.get('s', '0'))
+            if base not in price_styles:
+                style = deepcopy(xfs[base])
+                style.attrib.update({'numFmtId': format_id, 'applyNumberFormat': '1'})
+                price_styles[base] = str(len(xfs))
+                xfs.append(style)
+                xfs.set('count', str(len(xfs)))
+            cell.set('s', price_styles[base])
+        if changed:
+            wb = _xml(source.read("xl/workbook.xml"))
+            from .buzzbee_schedule_space import expanded_parts
+            replacements.update(expanded_parts(source, wb, book.layout))
+            calc = wb.find("m:calcPr", NS)
+            if calc is None:
+                calc = ET.SubElement(wb, tag("calcPr"))
+            calc.attrib.update({"fullCalcOnLoad":"1", "forceFullCalc":"1", "calcMode":"auto"})
+            replacements["xl/workbook.xml"] = ET.tostring(wb, encoding="utf-8")
         for sheet, records in changed.items():
             spec = book.layout[sheet]
+            first_generated = spec.get("po_boundary", 0)
+            end_generated = first_generated + spec.get("po_count", 0)
             root = _xml(replacements[spec["path"]] if spec["path"] in replacements else source.read(spec["path"]))
             physical = {int(n.get("r")): n for n in root.findall("m:sheetData/m:row", NS)}
             columns = {c["key"]: c["letter"] for c in spec["columns"]}
@@ -289,7 +396,6 @@ def export(book, rows):
                     cell = node.find(f"m:c[@r='{coord}']", NS)
                     if cell is None:
                         cell = ET.Element(tag("c"), r=coord)
-                        from openpyxl.utils import column_index_from_string
                         for i, sibling in enumerate(node):
                             other = re.match(r"[A-Z]+", sibling.get("r", ""))
                             if sibling.tag != tag("c") or (other and column_index_from_string(other[0]) > column_index_from_string(letter)):
@@ -303,6 +409,8 @@ def export(book, rows):
                     cell.attrib.pop("t", None)
                     value = record.cells.get(field, EMPTY)
                     t, v = value["t"], value["v"]
+                    if getattr(book, 'id', '') in {'huaxing/disney', 'huakang-d/disney'} and field == 'unit_price_usd' and t in {'n', 'f'}:
+                        disney_price_style(cell)
                     if t == "f":
                         ET.SubElement(cell, tag("f")).text = v[1:]
                     elif t == "d":
@@ -317,7 +425,22 @@ def export(book, rows):
                         text = ET.SubElement(ET.SubElement(cell, tag("is")), tag("t"))
                         text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
                         text.text = v
+                if mark_generated_rows and first_generated <= record.position < end_generated:
+                    if generated_font is None:
+                        styles = _xml(source.read("xl/styles.xml"))
+                        generated_font = RowFontColor(styles, BUZZBEE_NEW_ROW_COLOR)
+                    generated_font.apply(root, node)
             replacements[spec["path"]] = ET.tostring(root, encoding="utf-8")
+        if duplicate_remark:
+            spec, letter = duplicate_remark
+            path = spec["path"]
+            root = _xml(replacements[path] if path in replacements else source.read(path))
+            if _hide_empty_review_remark(source, root, spec, letter):
+                replacements[path] = ET.tostring(root, encoding="utf-8")
+        if styles is not None:
+            replacements['xl/styles.xml'] = ET.tostring(styles, encoding='utf-8')
+        if not replacements:
+            return content
         output = BytesIO()
         with ZipFile(output, "w") as target:
             for item in source.infolist():

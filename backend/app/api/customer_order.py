@@ -9,7 +9,7 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.services.customer_order_jobs import run_order_job, order_job_request
-from app.services.customer_order_carton_schedule import sync_report
+from app.services.customer_order_carton_schedule import retry_schedule, sync_report
 
 from app.core.config import settings
 from app.db import get_db
@@ -26,7 +26,6 @@ from app.services.customer_order_buzzbee import (
     MAX_BATCH_PO_BYTES,
     MAX_BATCH_PO_FILES,
     MAX_PO_BYTES,
-    MAX_SCHEDULE_BYTES,
     create_buzzbee_batch_preview,
     create_buzzbee_preview,
     export_buzzbee_batch_schedule,
@@ -90,6 +89,10 @@ MIN_CONFIRMATION_REASON_LENGTH = 4
 MAX_MANUAL_OVERRIDES = MAX_BATCH_PO_FILES * 200
 MAX_MANUAL_OVERRIDE_VALUE_LENGTH = 500
 PREVIEW_FINGERPRINT_VERSION = "customer-order-preview-fingerprint-v2-reminders"
+_CORRECTED_ORDER_PREVIEW_SCOPES = {
+    ("huadeng", "casdon"), ("huaxing", "barter"), ("huaxing", "maxx"),
+    ("huakang-c", "index"), ("huakang-c", "jazwares"), ("huakang-c", "strottman"),
+}
 TEST_DUPLICATE_ISSUE_CODES = frozenset({
     "duplicate_reference",
     "existing_order_line",
@@ -158,21 +161,14 @@ FACTORY_NAMES = {
 @router.post("/{customer_code}/warehouse-schedule")
 async def synchronize_warehouse_schedule(
     customer_code: str, request: Request, factory_id: str = Form(...),
-    source_kind: Literal["UPLOADED", "GENERATED"] = Form("UPLOADED"),
+    retry_token: str = Form(..., max_length=4096),
     schedule_file: UploadFile = File(...), db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
-    from app.services.customer_order_carton_schedule import synchronize, authorize_sales
     factory_id = factory_id.strip()
     _ensure_customer_factory(customer_code, factory_id)
-    authorize_sales(db, current_user, factory_id)
-    _validate_upload(schedule_file, kind="客户排期", supported=(".xlsx", ".xls"))
-    content = await schedule_file.read(MAX_SCHEDULE_BYTES + 1)
-    if not content or len(content) > MAX_SCHEDULE_BYTES:
-        raise HTTPException(422, f"仓库排期须为非空文件，且不超过 {MAX_SCHEDULE_BYTES // (1024 * 1024)} MB")
-    return await synchronize(db, current_user, factory_id, customer_code, CUSTOMER_NAMES[customer_code],
-        schedule_file.filename or "schedule.xlsx", content, source_kind,
-        refresh_actor=lambda: get_current_user(request, db))
+    return await retry_schedule(db, current_user, request, factory_id, customer_code,
+        CUSTOMER_NAMES[customer_code], retry_token, schedule_file)
 
 
 def _ensure_customer_order_permission(
@@ -236,14 +232,21 @@ async def run_schedule_job(operation, *, db, runner=None, **kwargs):
     from app.models.buzzbee_schedule import BuzzBeeScheduleBook
     from app.services import buzzbee_schedule as schedule, buzzbee_schedule_excel as excel
 
-    book_id = schedule.book_scope(kwargs["factory_id"], kwargs["customer_code"])
-    saved = db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id))
-    if saved:
-        digest = sha256(kwargs["schedule_content"]).hexdigest()
-        expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
-        if saved == expected:
-            kwargs["registered_layout"] = True
-    return await (runner or run_order_job)(operation, db=db, **kwargs)
+    if "schedule_content" in kwargs:
+        book_id = schedule.book_scope(kwargs["factory_id"], kwargs["customer_code"])
+        saved = db.scalar(select(BuzzBeeScheduleBook.last_digest).where(BuzzBeeScheduleBook.id == book_id))
+        if saved:
+            digest = sha256(kwargs["schedule_content"]).hexdigest()
+            expected = digest if book_id == schedule.BOOK_ID else excel.digest([book_id, digest])
+            if saved == expected:
+                kwargs["registered_layout"] = True
+    from app.services.customer_order_prices import snapshot
+    kwargs['po_price_reference'] = snapshot(db, kwargs['factory_id'], kwargs['customer_code'])
+    result = await (runner or run_order_job)(operation, db=db, **kwargs)
+    current_prices = snapshot(db, kwargs['factory_id'], kwargs['customer_code'])
+    if any(current_prices[k] != kwargs['po_price_reference'][k] for k in ('revision', 'sha256')):
+        raise HTTPException(409, '处理期间客户 PO 单价参照已更新，请重新预览后再保存或生成')
+    return result
 
 
 def _with_registered_layout(native, customer_code, registered_layout, *, exporting=False):
@@ -440,11 +443,16 @@ def _apply_customer_order_confirmation_policy(
 
 
 def _preview_fingerprint(preview: dict, received_date: str) -> str:
+    scope = (preview.get("factory_id"), preview.get("customer_code"))
+    version = PREVIEW_FINGERPRINT_VERSION
+    if scope in _CORRECTED_ORDER_PREVIEW_SCOPES:
+        version += "-customer-order-corrections-v1"
     identity = {
-        "fingerprint_version": PREVIEW_FINGERPRINT_VERSION,
+        "fingerprint_version": version,
         "preview_schema_version": preview.get("preview_schema_version", ""),
         "customer_code": preview.get("customer_code", ""),
         "factory_id": preview.get("factory_id", ""),
+        "po_price_reference": preview.get("po_price_reference") if (preview.get("po_price_reference") or {}).get('revision') else {},
         "received_date": received_date.strip(),
         "po_file_names": preview.get("po_file_names", []),
         "source_po_sha256s": preview.get("source_po_sha256s", []),
@@ -565,6 +573,13 @@ def _record_export_audit(
     output: bytes,
     file_name: str,
 ) -> CustomerOrderExportAudit:
+    preview_version = str(preview.get("preview_schema_version") or "")
+    version_limit = CustomerOrderExportAudit.__table__.c.preview_schema_version.type.length
+    if len(preview_version) > version_limit:
+        # Composite parser versions can exceed the legacy VARCHAR width that
+        # SQLite does not enforce. Keep an identifier for the full version
+        # without changing the already-confirmed preview fingerprint.
+        preview_version = "sha256:" + sha256(preview_version.encode("utf-8")).hexdigest()
     audit = CustomerOrderExportAudit(
         id=f"customer-order-export-{uuid4().hex}",
         actor_user_id=current_user.id,
@@ -573,7 +588,7 @@ def _record_export_audit(
         factory_id=str(preview.get("factory_id") or ""),
         customer_code=str(preview.get("customer_code") or ""),
         received_date=received_date.strip(),
-        preview_schema_version=str(preview.get("preview_schema_version") or ""),
+        preview_schema_version=preview_version,
         preview_fingerprint=preview_fingerprint,
         po_file_names_json=json.dumps(preview.get("po_file_names", []), ensure_ascii=False),
         source_po_sha256s_json=json.dumps(preview.get("source_po_sha256s", [])),
@@ -581,7 +596,8 @@ def _record_export_audit(
         source_schedule_sha256=str(preview.get("source_schedule_sha256") or ""),
         output_file_name=file_name,
         output_sha256=sha256(output).hexdigest(),
-        output_template=str(preview.get("target_template") or ""),
+        output_template=("READABLE_SCHEDULE_REVIEW_COPY" if preview.get("_generation_fallback")
+                         else str(preview.get("target_template") or "")),
         confirmed_issue_keys_json=json.dumps(sorted(actual_issue_keys), ensure_ascii=False),
         confirmed_issue_count=len(actual_issue_keys),
         manual_overrides_json=json.dumps(manual_overrides, ensure_ascii=False),
@@ -592,6 +608,17 @@ def _record_export_audit(
     db.add(audit)
     db.commit()
     return audit
+
+
+def _export_audit_headers(audit: CustomerOrderExportAudit) -> dict[str, str]:
+    # Capture committed evidence before optional warehouse work can roll back
+    # and expire ORM state. A sync failure must not trigger a new DB read just
+    # to return an already generated and audited download.
+    return {
+        "X-Content-SHA256": audit.output_sha256,
+        "X-Preview-Fingerprint": audit.preview_fingerprint,
+        "X-Export-Audit-ID": audit.id,
+    }
 
 
 def _complete_export_control(
@@ -709,7 +736,6 @@ async def _read_po_uploads(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_buzzbee_customer_order(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_file: UploadFile = File(...),
@@ -749,8 +775,6 @@ async def preview_buzzbee_customer_order(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -761,7 +785,6 @@ async def preview_buzzbee_customer_order(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_buzzbee_customer_order_batch(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_files: list[UploadFile] = File(...),
@@ -799,8 +822,6 @@ async def preview_buzzbee_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -877,6 +898,7 @@ async def export_buzzbee_customer_schedule(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -888,10 +910,9 @@ async def export_buzzbee_customer_schedule(
                 "true" if preview.get("_schedule_encrypted") or output.startswith(b"\xd0\xcf\x11\xe0") else "false"
             ),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -965,6 +986,7 @@ async def export_buzzbee_customer_schedule_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -977,10 +999,9 @@ async def export_buzzbee_customer_schedule_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -990,7 +1011,6 @@ async def export_buzzbee_customer_schedule_batch(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_dickie_customer_order_batch(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_files: list[UploadFile] = File(...),
@@ -1028,8 +1048,6 @@ async def preview_dickie_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1104,6 +1122,7 @@ async def export_dickie_customer_schedule_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -1116,10 +1135,9 @@ async def export_dickie_customer_schedule_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -1129,7 +1147,6 @@ async def export_dickie_customer_schedule_batch(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_caixing_customer_order_batch(
-    request: Request,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
     po_files: list[UploadFile] = File(...),
@@ -1171,8 +1188,6 @@ async def preview_caixing_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except CustomerOrderWorkbookError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1251,6 +1266,7 @@ async def export_caixing_customer_schedule_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -1267,10 +1283,9 @@ async def export_caixing_customer_schedule_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -1312,7 +1327,6 @@ def list_customer_order_export_audits(
     response_model=CustomerOrderImportPreviewOut,
 )
 async def preview_mapped_customer_order_batch(
-    request: Request,
     customer_code: str,
     factory_id: str = Form("huaxing"),
     received_date: str = Form(...),
@@ -1359,8 +1373,6 @@ async def preview_mapped_customer_order_batch(
             current_user=current_user,
             factory_id=normalized_factory_id,
         )
-        preview["warehouse_sync"] = await sync_report(db, current_user, request, preview,
-            schedule_file.filename or "schedule.xlsx", schedule_content, "UPLOADED")
         return preview
     except (
         HuaxingCustomerOrderError,
@@ -1456,6 +1468,7 @@ async def export_mapped_customer_order_batch(
         output=output,
         file_name=file_name,
     )
+    audit_headers = _export_audit_headers(audit)
     warehouse_sync = await sync_report(db, current_user, request, preview, file_name, output, "GENERATED")
     return Response(
         content=output,
@@ -1468,9 +1481,8 @@ async def export_mapped_customer_order_batch(
             ),
             "X-PO-File-Count": str(preview["po_file_count"]),
             "X-Skipped-Issue-Count": str(len(actual_issue_keys)),
-            "X-Content-SHA256": audit.output_sha256,
-            "X-Preview-Fingerprint": audit.preview_fingerprint,
-            "X-Export-Audit-ID": audit.id,
+            **audit_headers,
             "X-Warehouse-Sync": url_quote(json.dumps(warehouse_sync, ensure_ascii=False)),
+            "Cache-Control": "private, no-store",
         },
     )

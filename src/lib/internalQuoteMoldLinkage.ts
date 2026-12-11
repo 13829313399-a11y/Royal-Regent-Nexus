@@ -7,7 +7,7 @@ const text = (value: unknown) => String(value ?? '').trim()
 const newId = (prefix: string) => `${prefix}-${createRandomUuid()}`
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 
-type PartSource = EngineeringMoldRow & { part_source_id?: string; invalid_part_target?: boolean }
+type PartSource = EngineeringMoldRow & { edu_run?: boolean; theoretical_output?: number; part_source_id?: string; invalid_part_target?: boolean }
 
 function engineeringSourceKeys(molds: PartSource[]): string[] {
   const occurrences = new Map<string, number>()
@@ -47,6 +47,9 @@ export function normalizeEngineeringMoldIdentities(payload: EngineeringPayload):
 
 function moldingSources(engineering: EngineeringPayload, factoryId: string): PartSource[] {
   return engineering.molds.flatMap(mold => {
+    if (factoryId === 'huaxing' && mold.edu_runs?.length) return mold.edu_runs.filter(run => !run.reference_only).map(run => ({
+      ...mold, ...run, mold_id: `${mold.mold_id || mold.mold_no}/edu/${run.id}`, legacy_source_key: '', chinese_name: run.item, edu_run: true,
+    }))
     if (factoryId !== 'huadeng' || mold.molding_profile !== 'huadeng_parts_v1') return [mold]
     return mold.parts.map(part => ({ ...mold, parts: [], legacy_source_key: '', part_source_id: part.part_id,
       item: part.name, chinese_name: part.name, material: part.material || '', material_type: part.material_type || '',
@@ -136,6 +139,11 @@ export function linkEngineeringMolding(engineering: EngineeringPayload, molding:
       row.engineering_mold_id = mold.mold_id
       row.line_id ||= `injection:${mold.mold_id}${mold.part_source_id ? `:${mold.part_source_id}` : ''}`
     }
+    if (mold.edu_run) {
+      row.edu_run = true
+      row.edu_theoretical_output = mold.theoretical_output
+      if (index < 0) row.remark = mold.remark
+    }
     row.cost_scope = mold.part_source_id ? 'huadeng_part' : 'whole_mold'
     if (mold.part_source_id) {
       row.engineering_part_id = mold.part_source_id
@@ -196,7 +204,15 @@ export function linkEngineeringMolding(engineering: EngineeringPayload, molding:
     syncText('cavity', mold.cavity)
     syncPositive('sets', mold.quantity)
     if (mold.part_source_id) syncPositive('quantity', 1)
-    if (text(mold.machine_code)) {
+    if (mold.edu_run) {
+      const suggested = text(mold.machine_code)
+      if (!row.machine_code || row.machine_code === row.engineering_machine_hint || row.machine_code === suggested) {
+        if (row.machine_code !== suggested) row.machine_name = ''
+        row.machine_code = suggested
+        if (suggested) synced.push('machine_code')
+      }
+      row.engineering_machine_hint = suggested
+    } else if (text(mold.machine_code)) {
       const raw = token(mold.machine_code)
       const numeric = /^\d+(?:\.\d+)?A?$/.test(raw) ? Number(raw.replace(/A$/, '')) : undefined
       const bounds = token(row.machine_code).split('-', 2).map((bound) => /^\d+(?:\.\d+)?A?$/.test(bound) ? Number(bound.replace(/A$/, '')) : NaN)

@@ -257,10 +257,53 @@ def zhanxing_workbook_with_image() -> bytes:
     sheet.append(["M-03", "腿", "PP", 2, .67, None, "65*65*56", 103000, "718H", 3000, "60-80T", 17, ""])
     sheet.append([])
     sheet.append(["工模 ( 注塑模) - 套"])
+    sheet.append([None, "1. First shot time：35 天"])
+    sheet.append([None, "2. Delivery: 20 days after approval"])
     output = BytesIO()
     workbook.save(output)
     workbook.close()
     return output.getvalue()
+
+
+@pytest.mark.parametrize("capacity_header", ["产能", "日产能", "日产能（22H）"])
+def test_chinese_tooling_quote_preserves_inputs_and_ignores_priced_subtotal_and_notes(capacity_header):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["模号", "项目内容", "原料", "件", "套", "图片", "工模尺寸", "模价(RMB)",
+                  "钢材/钢料硬度", capacity_header, "机型", "胶件重量（g)", "备注"])
+    sheet.append(["M01", "测试面具", "PVC", 1, 1, None, "350*350", 32000, "718H", 2000, "12A", 62, "白色"])
+    sheet.append(["工模 （注塑模） - 1套", None, None, None, None, None, "人民币", 32000])
+    sheet.append([None, "1.First shot time（试模期）：35天"])
+    sheet.append([None, "2.Delivery: 20 days after approval"])
+    sheet.append([None, "2. 此报价含税"])
+    data = BytesIO()
+    book.save(data)
+    book.close()
+    parsed = parse_internal_quote_workbook(data.getvalue(), "mold", factory_id="huaxing")
+    row, = parsed.payload_fragment["molds"]
+    assert (row["mold_no"], row["item"], row["chinese_name"], row["material_type"], row["mold_size"],
+            row["mold_base_material"], row["cavity"], row["quantity"], row["machine_code"], row["target_output"],
+            row["net_weight_g"], row["cost_rmb"], row["remark"]) == (
+        "M01", "测试面具", "测试面具", "PVC", "350*350", "718H", "1", "1.0000", "12A", "2000.0000",
+        "62.0000", "32000.0000", "白色")
+
+
+def test_chinese_tooling_keeps_text_mold_numbers_and_stops_at_merged_description_notes():
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["模号", "项目内容", "原料", "件", "套", "图片", "工模尺寸", "模价(RMB)",
+                  "钢材/钢料硬度", "产能", "机型", "胶件重量"])
+    for code in ["M01", "工模-注塑模-02", "M03"]:
+        sheet.append([code, "测试件", "PVC", 1, 1, None, "200*200", 250, "718H", 1200, "12A", 8])
+    sheet["B5"] = "Note："
+    sheet.merge_cells("B5:L5")
+    sheet["B6"] = "1.First shot time（试模期）：35天"
+    data = BytesIO()
+    book.save(data)
+    book.close()
+    rows = parse_internal_quote_workbook(data.getvalue(), "mold").payload_fragment["molds"]
+    assert [row["mold_no"] for row in rows] == ["M01", "工模-注塑模-02", "M03"]
+    assert all(row["machine_code"] == "12A" for row in rows)
 
 
 def test_mold_import_maps_zhanxing_fixed_template_columns_and_embedded_images():

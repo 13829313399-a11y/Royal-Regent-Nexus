@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="only light"><meta name="theme-color" content="#ffffff">
+<title>IQC · 供应商档案</title><link rel="icon" href="data:,">
+<link rel="stylesheet" href="./photo-viewer.css"><link rel="stylesheet" href="./supplier-archive.css">
+<style>
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:#f2f4f5;color:#202628;font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+#rule{width:min(92vw,440px);max-height:88dvh;padding:15px;border:1px solid #dce3e5;border-radius:16px;color:inherit}
+#rule::backdrop{background:#15212b75}#rule header{display:flex;justify-content:space-between;align-items:center;gap:8px}
+#rule h2{font-size:17px;margin:0}#rule p{font-size:14px;margin:8px 0}#rule button{font:inherit;min-height:44px;border:0;background:white;color:#21536c;cursor:pointer}
+.mark-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;fill:none;stroke:#f83b38;stroke-linecap:round;stroke-linejoin:round}
+</style></head><body><main class="supplier-archive">
+<nav class="nav"><a id="back" href="./?view=entry">‹ IQC · 来料登记</a><button id="refresh" class="edition" aria-label="刷新档案">刷新</button></nav>
+<section id="directory">
+  <header><h1>供应商档案</h1><p id="counts" class="sub" role="status">正在读取…</p></header>
+  <label class="search"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg>
+    <input id="search" type="search" placeholder="搜索供应商" aria-label="搜索供应商"></label>
+  <div class="section"><h2>近期评分</h2><button class="help" id="meanHelp">均分怎么算？</button></div>
+  <div id="rows" class="tiles"></div><p id="empty" class="empty" hidden></p>
+</section><section id="supplierDetail" hidden></section><p class="empty" id="loadError" role="status" hidden></p>
+</main>
+<dialog id="rule" aria-labelledby="ruleTitle"><header><h2 id="ruleTitle" tabindex="-1" autofocus>近期均分怎么算？</h2><button id="closeRule">关闭</button></header><p>取这家供应商最近 5 笔已完成评分的验货，每笔权重相同。不足 5 笔时，按实际已评分笔数计算。</p><p>按验货日期取最近记录。未评完的不计入；同一笔改分后只取最新正式分。</p></dialog>
+<script src="./session.js"></script><script src="./suppliers.js"></script><script src="./inspection-notes.js"></script><script src="./qc-photo-shapes.js"></script><script src="./photos.js"></script><script src="./supplier-detail.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),viewer=createViewer();
+const {element,points,recent}=SupplierDetail;
+let groups=new Map(),loaded=false;
+function render(){
+  if(!loaded)return;
+  const [id,recordId]=location.hash.slice(1).split('/');
+  $('directory').hidden=!!id;$('supplierDetail').hidden=!id;
+  const scopes=new Set([...groups.values()].map(g=>g.scope)),singleScope=scopes.size===1?[...scopes][0]:'';
+  $('back').href=id?'#':'./?view=entry';$('back').textContent=id?'‹ 供应商档案':`‹ IQC · ${singleScope||'来料登记'}`;
+  $('back').setAttribute('aria-label',id?'返回供应商档案':'返回来料登记');
+  if(id){
+    const group=groups.get(id);
+    if(!group){$('supplierDetail').replaceChildren(element('p','未找到档案，请返回选择供应商。','empty'));return}
+    SupplierDetail.render($('supplierDetail'),group,recordId,viewer);
+    const row=$('supplierDetail').querySelector('.batch[open]'),url=new URL(location.href);
+    if(row){
+      if(url.searchParams.has('scored')){
+        const rating=group.records.find(r=>r.id===recordId).rating;
+        const notice=element('p',rating?.state==='submitted'?`本次 ${rating.total} 分，近期均分 ${recent(group.records).score} 分。`:'已保存已评项，补齐后计入均分。','notice');
+        notice.setAttribute('role','status');row.querySelector('.body').prepend(notice);
+        url.searchParams.delete('scored');history.replaceState(null,'',url);
+      }
+      row.querySelector('summary').focus({preventScroll:true});row.querySelector('summary').scrollIntoView({block:'nearest'});
+    }
+    return;
+  }
+  $('counts').textContent=`共 ${groups.size} 家供应商`;
+  const rows=$('rows');rows.replaceChildren();
+  for(const [sid,g] of groups){
+    if(!matchesSupplier(g.name,$('search').value))continue;
+    const tile=element('a','','tile');tile.href='#'+sid;
+    const avg=recent(g.records),foot=element('div',[singleScope?'':g.scope,avg.count?`近 ${avg.count} 笔均分`:'暂无已评分验货'].filter(Boolean).join(' · '),'foot');
+    foot.append(element('span','›'));tile.append(element('strong',g.name),points(avg.score,'/ 60'),foot);rows.append(tile);
+  }
+  $('empty').hidden=!!rows.childElementCount;$('empty').textContent=groups.size?'没有匹配的供应商':'首次登记来料后，这里会出现供应商档案。';
+}
+async function load(){
+  $('refresh').disabled=true;
+  $('loadError').hidden=true;
+  if(!loaded)$('counts').textContent='正在读取…';
+  try{
+    if(!Session.workspace)await Session.start();
+    const [arrivals,dir]=await Promise.all(['./api/archive','./api/suppliers'].map(path=>Session.api(path)));
+    const next=new Map(dir.map(s=>[String(s.id),{...s,records:[]}]));
+    for(const {record:r,supplierId,editable} of arrivals){
+      const id=String(supplierId??'old-'+r.id);
+      if(!next.has(id))next.set(id,{id,name:r.supplier,scope:supplierScope(r),records:[]});
+      next.get(id).records.push({...r,_readOnly:!editable});
+    }
+    groups=next;loaded=true;$('loadError').hidden=true;render();
+  }catch(error){
+    if(!loaded)$('counts').textContent='';
+    $('loadError').hidden=false;$('loadError').textContent=Session.workspace?'档案读取失败，请点击右上角刷新。':'无法确认集团身份，请联网后点击刷新。';
+  }finally{$('refresh').disabled=false}
+}
+$('search').oninput=render;$('meanHelp').onclick=()=>$('rule').showModal();$('closeRule').onclick=()=>$('rule').close();
+$('refresh').onclick=load;load();
+window.addEventListener('iqc-archive-confirmed',load);
+window.addEventListener('pageshow',e=>{if(e.persisted&&Session.workspace)load()});
+window.addEventListener('hashchange',()=>{render();window.scrollTo(0,0)});
+</script></body></html>

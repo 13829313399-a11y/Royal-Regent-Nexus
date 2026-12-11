@@ -1,4 +1,4 @@
-"""The W217 loose-cargo worksheet in the Huaxing SO workspace."""
+"""The W217 loose-cargo worksheet for supported SO workspaces."""
 
 import json
 import re
@@ -7,7 +7,7 @@ from datetime import date, datetime
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
@@ -23,14 +23,18 @@ from app.core.time import business_now
 from app.models.shipping_mail import ShippingGeneratedDoc
 from app.services import file_open, shipping_exports
 from app.services.shipping_mail_service import authorize
-from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, cbm_formula, normalize_shipment_line, shipping_number
+from app.services.shipping_sheet_layout import center_xlsx_table
+from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, cbm_formula, normalize_shipment_line, shipping_number, w217_weight
 from app.services.sparse_worksheet import insert_rows
+from app.services.transaction_lock import lock_transaction
+from app.services.xlsx_formula import save_with_formula_results
 
 
 SHEET_NAME = '26年W217车'
 LEGACY_FILENAME = f'{SHEET_NAME}.xlsx'
 MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 MODULE = 'so_w217'
+SUPPORTED_FACTORIES = frozenset({'huaxing', 'huakang-a'})
 TEMPLATE = Path(__file__).resolve().parent.parent / 'templates' / 'yan_tian_bulk_truck.xlsx'
 FIRST_DETAIL_ROW = 6
 TEMPLATE_DETAIL_ROWS = 6
@@ -57,6 +61,7 @@ class W217Header(BaseModel):
     preparer: str = ''
     preparedDate: date | None = None
     brand: str = ''
+    tradingHouse: str = ''
     transportCompany: str = ''
 
 
@@ -89,12 +94,13 @@ class W217Line(BaseModel):
 class W217Draft(BaseModel):
     header: W217Header = Field(default_factory=W217Header)
     lines: list[W217Line] = Field(default_factory=list, max_length=MAX_DETAIL_ROWS)
+    cbmDivisor: Literal[35.34, 35.4] | None = None
 
 
 def authorize_factory(user, factory_id: str, action: str = 'read'):
     authorize(user, factory_id, action)
-    if factory_id != 'huaxing':
-        raise HTTPException(404, '此出货表仅在华兴使用')
+    if factory_id not in SUPPORTED_FACTORIES:
+        raise HTTPException(404, '此出货表仅在华兴和华康 A 使用')
 
 
 def _export_scope(factory_id: str):
@@ -122,6 +128,8 @@ def latest_draft(db, user, factory_id: str) -> W217Draft:
 
 def _find_export(db, user, factory_id: str, export_id: str, action: str = 'read') -> ShippingGeneratedDoc:
     authorize_factory(user, factory_id, action)
+    if action == 'write':
+        lock_transaction(db, 'shipping-w217-exports', factory_id)
     doc = db.scalar(select(ShippingGeneratedDoc).where(
         *_export_scope(factory_id), ShippingGeneratedDoc.id == export_id,
     ))
@@ -144,6 +152,8 @@ def _truck_filename(truck_head: str, year: int) -> str:
 
 
 def saved_filename(doc: ShippingGeneratedDoc, header: dict) -> str:
+    if stem := header.get('filenameOverride'):
+        return f'{stem}.xlsx'
     if doc.filename != LEGACY_FILENAME:
         return doc.filename
     # Older records all stored the template name, even for other truck numbers.
@@ -184,6 +194,11 @@ def download_export(db, user, factory_id: str, export_id: str) -> tuple[str, byt
     return saved_filename(doc, header), render_workbook(_saved_draft(doc), divisor=saved_cbm_divisor(header))
 
 
+def export_draft(db, user, factory_id: str, export_id: str) -> W217Draft:
+    doc = _find_export(db, user, factory_id, export_id)
+    return _saved_draft(doc).model_copy(update={'cbmDivisor': saved_cbm_divisor(json.loads(doc.header_json))})
+
+
 def open_export(db, user, factory_id: str, export_id: str) -> dict:
     filename, content = download_export(db, user, factory_id, export_id)
     try:
@@ -191,6 +206,21 @@ def open_export(db, user, factory_id: str, export_id: str) -> dict:
     except OSError as exc:
         raise HTTPException(503, '无法启动表格应用，请检查文件关联后重试') from exc
     return {'filename': filename, 'path': path}
+
+
+def preview_export(db, user, factory_id: str, export_id: str) -> dict:
+    filename, content = download_export(db, user, factory_id, export_id)
+    return {'filename': filename, 'sheets': file_open.workbook_preview(filename, content)}
+
+
+def rename_export(db, user, factory_id: str, export_id: str, filename: str) -> dict:
+    doc = _find_export(db, user, factory_id, export_id, 'write')
+    header = json.loads(doc.header_json)
+    header['filenameOverride'] = shipping_exports.normalize_filename_stem(filename)
+    doc.header_json = json.dumps(header, ensure_ascii=False)
+    filename = saved_filename(doc, header)
+    db.commit()
+    return {'filename': filename}
 
 
 def set_export_exception(db, user, factory_id: str, export_id: str, reason: str) -> dict:
@@ -205,6 +235,7 @@ def set_export_exception(db, user, factory_id: str, export_id: str, reason: str)
 
 def delete_exports(db, user, factory_id: str, export_ids: list[str]) -> dict:
     authorize_factory(user, factory_id, 'write')
+    lock_transaction(db, 'shipping-w217-exports', factory_id)
     ids = set(export_ids)
     result = db.execute(delete(ShippingGeneratedDoc).where(
         *_export_scope(factory_id), ShippingGeneratedDoc.id.in_(ids),
@@ -292,7 +323,7 @@ def _labelled_header(value: object, label: str) -> str:
     return text[prefix.end():].strip() if prefix else ''
 
 
-def parse_workbook(content: bytes) -> W217Draft:
+def parse_workbook(content: bytes, *, restore_export: bool = False) -> W217Draft:
     try:
         with ZipFile(BytesIO(content)) as archive:
             if sum(item.file_size for item in archive.infolist()) > 100 * 1024 * 1024:
@@ -318,8 +349,11 @@ def parse_workbook(content: bytes) -> W217Draft:
         brand=_labelled_header(rows[0][11], '品牌'), transportCompany=_labelled_header(rows[1][12], '运输公司'),
     )
     lines = []
+    legacy_volume = False
     for row_number, detail in enumerate(details, start=FIRST_DETAIL_ROW):
         row = tuple(cell.value for cell in detail)
+        if restore_export and re.search(r'/\s*35\.4(?![\d.])', _text(row[10])):
+            legacy_volume = True
         if lines and detail[0].number_format == ';;;' and all(value is None for value in row):
             lines[-1].blankAfter = True
             continue
@@ -338,7 +372,11 @@ def parse_workbook(content: bytes) -> W217Draft:
             brand=_text(row[15]).strip(), so=_identifier(detail[16]), po=_identifier(detail[17]),
             shippingNote=_text(row[18]), remark=_text(row[19]),
         ))
-    return W217Draft(header=header, lines=lines)
+    if restore_export:
+        empty = W217Line()
+        while lines and lines[-1] == empty:
+            lines.pop()
+    return W217Draft(header=header, lines=lines, cbmDivisor=35.4 if legacy_volume else None)
 
 
 def _extend_detail_area(sheet, extra_rows: int) -> None:
@@ -398,6 +436,8 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
         sheet['A4'] = header.sheetDate
         sheet['A4'].number_format = 'yyyy"年"m"月"d"日"'
         sheet[f'K{total_row + 3}'] = header.preparedDate
+        results: dict[str, int | float] = {}
+        totals = dict.fromkeys('FGHIJK', 0)
         row = FIRST_DETAIL_ROW - 1
         for index in range(detail_rows - spacer_count):
             row += 1
@@ -426,6 +466,18 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
             sheet[f'K{row}'] = '=' + cbm_formula(f'G{row}', f'O{row}', divisor)
             if divisor == CUBIC_FEET_PER_CBM:
                 sheet[f'K{row}'].number_format = '0.00'
+            cartons = line.cartons
+            quantity = line.quantity if line.piecesPerCarton is None else (
+                cartons * line.piecesPerCarton if cartons is not None else None
+            )
+            gross = w217_weight(cartons, line.grossPerCarton)
+            net = w217_weight(cartons, line.netPerCarton)
+            cbm = cartons * (line.cartonVolume / divisor) if cartons is not None and line.cartonVolume is not None else None
+            for column, result in zip(totals, (quantity, cartons, line.boards, gross, net, cbm)):
+                if result is not None:
+                    totals[column] += result
+                    if sheet[f'{column}{row}'].data_type == 'f':
+                        results[f'{column}{row}'] = result
             if line.blankAfter:
                 row += 1
                 for column in range(1, len(DETAIL_HEADERS) + 1):
@@ -436,11 +488,11 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
                 sheet[f'A{row}'].number_format = ';;;'
         for column in 'FGHIJK':
             sheet[f'{column}{total_row}'] = f'=SUM({column}{FIRST_DETAIL_ROW}:{column}{last_detail})'
+            results[f'{column}{total_row}'] = totals[column]
         if divisor == CUBIC_FEET_PER_CBM:
             sheet[f'K{total_row}'].number_format = '0.00'
-        content = BytesIO()
-        workbook.save(content)
-        return content.getvalue()
+        center_xlsx_table(sheet, FIRST_DETAIL_ROW - 1, total_row, len(DETAIL_HEADERS))
+        return save_with_formula_results(workbook, sheet, results)
     finally:
         workbook.close()
 
@@ -452,14 +504,14 @@ def save_export(db, user, factory_id: str, draft: W217Draft) -> tuple[str, bytes
     filename = _truck_filename(draft.header.truckHead, year)
     if not filename:
         raise HTTPException(422, '请填写车头注明后再生成 W 车出货单')
-    content = render_workbook(draft)
+    divisor = draft.cbmDivisor or CUBIC_FEET_PER_CBM
+    content = render_workbook(draft, divisor=divisor)
     record_id = f'w217-{uuid4().hex}'
     db.add(ShippingGeneratedDoc(
         id=record_id, factory_id=factory_id, task_id=record_id, module=MODULE, filename=filename,
-        header_json=json.dumps({**draft.header.model_dump(mode='json'), 'trackViews': True, 'cbmDivisor': CUBIC_FEET_PER_CBM}, ensure_ascii=False),
+        header_json=json.dumps({**draft.header.model_dump(mode='json'), 'trackViews': True, 'cbmDivisor': divisor}, ensure_ascii=False),
         lines_json=json.dumps(draft.model_dump(mode='json')['lines'], ensure_ascii=False),
         created_at=generated_at.replace(tzinfo=None).isoformat(timespec='microseconds'), created_by=user.id,
     ))
     db.commit()
-    shipping_exports.save_desktop_copy(MODULE, filename, content, generated_at)
     return filename, content

@@ -13,11 +13,8 @@ if str(BACKEND_DIR) not in sys.path:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def shipping_export_folders(tmp_path_factory):
-    from app.services import shipping_exports
-
+def shipping_desktop_directory(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(shipping_exports, "EXPORT_ROOT", tmp_path_factory.mktemp("shipping-exports"))
         patch.setenv("SHIPPING_DESKTOP_DIR", str(tmp_path_factory.mktemp("shipping-desktop")))
         yield
 

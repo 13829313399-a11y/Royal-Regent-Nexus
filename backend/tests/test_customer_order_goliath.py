@@ -91,7 +91,7 @@ def test_latest_workbook_export_identity_history_and_duplicate_policy():
         service.create_unified_customer_preview(**{**args,'factory_id':'huakang-d'})
 
 
-def european_po(*, note_date='20-JAN-2025', pack='24', unknown_layout=False, date_label='SHIP DATE:'):
+def european_po(*, note_date='20-JAN-2025', pack='24', unknown_layout=False, date_label='SHIP DATE:', notes=()):
     commands=[]
     entries=[
         (50,50,'Purchase Order'), (300,70,'Goliath BV'),
@@ -110,6 +110,7 @@ def european_po(*, note_date='20-JAN-2025', pack='24', unknown_layout=False, dat
         (106,495,'THIS IS 3RD REVISION.'),
         (320,575,'Total USD Excl. VAT 32,820.00'),
     ]
+    entries.extend((106, 520 + i * 14, note) for i, note in enumerate(notes))
     for x,y,value in entries:
         escaped=value.replace('\\','\\\\').replace('(','\\(').replace(')','\\)')
         commands.append(f'BT /F1 8 Tf {x} {842-y} Td ({escaped}) Tj ET')
@@ -134,6 +135,70 @@ def test_european_layout_uses_explicit_casepack_and_product_delivery_date():
 
 def test_matching_european_dates_have_no_conflict():
     assert parse_po(european_po(note_date='20-JAN-2026'),'EU.pdf')[0]['flags']==[]
+
+
+@pytest.mark.parametrize('label', ['CUSTOMER PO#:', 'Customer PO No.:', 'CUSTOMER PO:'])
+def test_explicit_customer_po_label_preserves_alphanumeric_reference(label):
+    row = parse_po(european_po(note_date='20-JAN-2026', notes=(label + ' MINECRAFT',
+        'MUST BE INDICATED ON BILL OF LADING.', 'SO #S26_011220')), 'EU.pdf')[0]
+    assert row['customer_po'] == 'MINECRAFT'
+    assert row['contract_no'] == 'T_10130-PEU25_00642'
+    assert row['flags'] == []
+
+
+def test_customer_po_missing_value_does_not_consume_next_line_or_description():
+    row = parse_po(european_po(note_date='20-JAN-2026', notes=('CUSTOMER PO#:',
+        'MUST BE INDICATED ON BILL OF LADING.', 'SO #S26_011220')), 'EU.pdf')[0]
+    assert row['customer_po'] == ''
+
+
+@pytest.mark.parametrize('notes', [
+    ('CUSTOMER PO#: NEED CONFIRMATION',),
+    ('CUSTOMER PO#: VALID-001', 'CUSTOMER PO#: FIRST / SECOND'),
+])
+def test_ambiguous_customer_po_is_left_blank_with_source_reminder(notes):
+    from app.api.customer_order import _create_mapped_customer_preview
+    preview = _create_mapped_customer_preview(factory_id='huadeng', customer_code='goliath',
+        received_date='2026-12-07', po_files=[('EU.pdf', european_po(notes=notes))],
+        schedule_file_name='latest.xlsx', schedule_content=template())
+    assert preview['rows'][0]['po_no'] == ''
+    assert any(issue['code'] == 'goliath_customer_po_unrecognized' for issue in preview['rows'][0]['issues'])
+
+
+def test_customer_and_regional_po_conflict_is_not_silently_preferred():
+    from app.api.customer_order import _create_mapped_customer_preview
+    preview = _create_mapped_customer_preview(factory_id='huadeng', customer_code='goliath',
+        received_date='2026-12-07', po_files=[('EU.pdf', european_po(notes=(
+            'US PO NO.: PUS26_00435', 'CUSTOMER PO#: MINECRAFT')))],
+        schedule_file_name='latest.xlsx', schedule_content=template())
+    assert preview['rows'][0]['po_no'] == ''
+    assert any(issue['code'] == 'goliath_document_conflict' for issue in preview['rows'][0]['issues'])
+
+
+def test_conflicting_customer_po_is_advisory_without_guessing_or_blocking_export():
+    from app.api.customer_order import _export_mapped_customer_schedule
+    args = dict(factory_id='huadeng', customer_code='goliath', received_date='2026-12-07',
+        po_files=[('EU.pdf', european_po(notes=('CUSTOMER PO#: FIRST', 'CUSTOMER PO#: SECOND')))],
+        schedule_file_name='latest.xlsx', schedule_content=template())
+    output, _, preview = _export_mapped_customer_schedule(**args)
+    assert preview['rows'][0]['po_no'] == ''
+    assert any(issue['code'] == 'goliath_document_conflict' for issue in preview['rows'][0]['issues'])
+    assert openpyxl.load_workbook(BytesIO(output))[service.ITEM_SHEET]['D5'].value == 'T_10130-PEU25_00642'
+
+
+def test_customer_po_maps_to_workbook_and_does_not_duplicate_existing_contract():
+    args = dict(factory_id='huadeng', customer_code='goliath', received_date='2026-12-07',
+        po_files=[('EU.pdf', european_po(notes=('CUSTOMER PO#: 000123-A', 'CUSTOMER PO#: 000123-A')))],
+        schedule_file_name='latest.xlsx', schedule_content=template())
+    output, _, preview = service.export_unified_customer_schedule(**args)
+    assert preview['rows'][0]['po_no'] == '000123-A'
+    result = openpyxl.load_workbook(BytesIO(output))
+    assert result[service.ITEM_SHEET]['F5'].value == '000123-A'
+    # Old exports have an empty PO column; contract + product identity remains authoritative.
+    result[service.ITEM_SHEET]['F5'] = None
+    old = BytesIO(); result.save(old)
+    repeated = service.create_unified_customer_preview(**{**args, 'schedule_content': old.getvalue()})
+    assert any(issue['code'] == 'duplicate_existing_order' for issue in repeated['rows'][0]['issues'])
 
 
 def test_product_delivery_date_does_not_claim_inspection_fallback():
@@ -166,20 +231,25 @@ def preview_client(monkeypatch):
     # isolating auth/DB dependencies; no business database is started or changed.
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from unittest.mock import AsyncMock
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import StaticPool
     from app.api import customer_order as api
+    from app.models.buzzbee_schedule import BuzzBeeScheduleBook
     app=FastAPI()
     app.include_router(api.router)
-    app.dependency_overrides[api.get_db]=lambda: None
     app.dependency_overrides[api.get_current_user]=lambda: object()
     monkeypatch.setattr(api,'_ensure_customer_order_permission',lambda *a: None)
     monkeypatch.setattr(api,'_has_duplicate_confirmation_permission',lambda *a: False)
-    # The real handoff needs authentication and a database, both intentionally
-    # absent in this parser/response-serialization fixture.
-    monkeypatch.setattr(api, 'sync_report', AsyncMock(return_value={
-        'status': 'SUCCESS', 'batch_id': 'synthetic-handoff', 'duplicate': False}))
-    with TestClient(app) as client:
-        yield client
+    engine = create_engine('sqlite://', poolclass=StaticPool, connect_args={'check_same_thread': False})
+    BuzzBeeScheduleBook.__table__.create(engine)
+    try:
+        with Session(engine) as db:
+            app.dependency_overrides[api.get_db] = lambda: db
+            with TestClient(app) as client:
+                yield client
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize('document', [po, european_po], ids=['far-east','european'])
@@ -190,8 +260,7 @@ def test_preview_endpoint_serializes_warnings_without_500(preview_client, docume
                ('schedule_file',('latest.xlsx',template(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))])
     assert response.status_code==200,response.text
     data=response.json()
-    assert data['warehouse_sync'] == {
-        'status': 'SUCCESS', 'batch_id': 'synthetic-handoff', 'duplicate': False}
+    assert 'warehouse_sync' not in data
     assert data['preview_fingerprint']
     assert data['summary']['total']==1
     assert data['summary']['blocked']==0

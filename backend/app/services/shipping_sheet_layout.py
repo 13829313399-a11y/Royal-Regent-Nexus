@@ -1,5 +1,7 @@
 """Lay out shipment details without adding artificial cargo to the source lines."""
 
+from copy import copy
+
 from fastapi import HTTPException
 from xlutils.filter import BaseFilter, XLRDReader, XLWTWriter, process
 
@@ -12,6 +14,21 @@ def detail_slots(lines: list[dict]) -> list:
         if line.get('blankAfter') is True:
             slots.append(None)
     return slots
+
+
+def center_xlsx_table(sheet, header_row: int, total_row: int, columns: int) -> None:
+    """Center table contents while retaining each cell's other alignment settings."""
+    for row in sheet.iter_rows(min_row=header_row, max_row=total_row, max_col=columns):
+        for cell in row:
+            if cell.value is None:
+                continue
+            alignment = cell.alignment
+            if (alignment.horizontal, alignment.vertical, alignment.indent, alignment.relativeIndent) == ('center', 'center', 0, 0):
+                continue
+            centered = copy(alignment)
+            centered.horizontal = centered.vertical = 'center'
+            centered.indent = centered.relativeIndent = 0
+            cell.alignment = centered
 
 
 def copy_xls_with_space(book, insert_at: int, extra: int):

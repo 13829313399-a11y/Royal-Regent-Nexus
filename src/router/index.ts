@@ -40,6 +40,12 @@ const qcInspectionFullPageMeta = {
 }
 
 const routes: RouteRecordRaw[] = [
+  {
+    path: '/supplier-quality/:client(mobile)?',
+    name: 'supplier-quality',
+    component: () => import('@/views/SupplierQualityView.vue'),
+    meta: { title: '供应商质量管理', requiresAuth: true, qcFactoryWorkspace: true },
+  },
   { path: '/modules/sales-business/material-planning', name: 'material-planning', component: () => import('@/features/material-planning/MaterialPlanningView.vue'), meta: { title: '需求试算草稿', requiresAuth: true, permissions: ['material_plan:read'], strictPermissions: true, enforcePermissions: true, permissionFactoryId: 'huakang-c', permissionDepartment: 'sales-business' } },
   { path: '/modules/pmc-warehouse/process-material-dates', name: 'process-material-dates', component: () => import('@/features/material-planning/ProcessDatesView.vue'), meta: { title: '工序物料期', requiresAuth: true, permissions: ['material_plan:dates_read'], strictPermissions: true, enforcePermissions: true, permissionFactoryId: 'huakang-c', permissionDepartment: 'pmc-warehouse' } },
   { path: '/modules/pmc-warehouse/material-purchasing', name: 'material-purchasing', component: () => import('@/features/material-planning/MaterialPurchasingView.vue'), meta: { title: '采购制单与审核', requiresAuth: true, permissions: ['material_purchase:read'], strictPermissions: true, enforcePermissions: true, permissionFactoryId: 'huakang-c', permissionDepartment: 'pmc-warehouse' } },
@@ -237,6 +243,7 @@ const routes: RouteRecordRaw[] = [
       requiresAuth: true,
       permissions: ['mainland_invoice:generate'],
       permissionDepartment: 'accounting',
+      permissionFactoryContext: true,
       enforcePermissions: true,
       strictPermissions: true,
     },
@@ -643,11 +650,15 @@ interface AuthorizationRefreshRouter {
   replace: (location: { name: string; query?: Record<string, string> }) => unknown
 }
 
+const collaborationRoutes = new Set(['messages', 'my-space', 'people-directory'])
+
 function factoryQueryForRoute(route: { name?: unknown; query?: Record<string, unknown> }) {
   const query = route.query ?? {}
-  return route.name === 'login' || route.name === 'change-password'
-    ? router.resolve(applyDefaultLanding(resolvePostLoginRedirect(router, query.redirect), useAuthStore())).query
-    : query
+  const target = route.name === 'login' || route.name === 'change-password'
+    ? router.resolve(applyDefaultLanding(resolvePostLoginRedirect(router, query.redirect), useAuthStore()))
+    : route
+  // Collaboration links carry their own page filters, independent of the capsule.
+  return collaborationRoutes.has(String(target.name)) ? {} : target.query ?? {}
 }
 
 function postLoginRedirectLocation(fullPath: string) {
@@ -833,7 +844,7 @@ router.beforeEach(async (to, from) => {
     return postLoginRedirectLocation(applyDefaultLanding(resolvePostLoginRedirect(router, to.query.redirect), authStore))
   }
 
-  if (to.name === 'messages' || to.name === 'my-space' || to.name === 'people-directory') {
+  if (collaborationRoutes.has(String(to.name))) {
     if (to.name !== 'people-directory' && import.meta.env.VITE_COLLABORATION_ENABLED === 'false') return { name: 'forbidden', replace: true }
     try {
       const capability = await collaborationApi.get<Capabilities>('/capabilities')

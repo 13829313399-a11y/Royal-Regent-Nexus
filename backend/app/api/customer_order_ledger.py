@@ -1,4 +1,5 @@
 from typing import Literal
+from base64 import b64encode
 from copy import deepcopy
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -18,6 +19,7 @@ from app.api import customer_order as mapping
 from app.api import indonesia_shipping as shipping
 from app.db import get_db
 from app.models.customer_order_ledger import OrderLedgerLine as Line, OrderLedgerSource as Source, OrderLedgerDispatch as Dispatch, OrderLedgerShipment as Shipment
+from app.schemas.customer_order import CustomerOrderImportPreviewOut
 from app.schemas.customer_order_ledger import RevisionIn, AmendIn, DispatchIn, ReasonIn, RestoreIn, ShipmentIn, HistorySelection, HistoryOpeningIn, CartonChangeConfirmIn
 from app.services.auth import AuthContext, get_current_user, now_text
 from app.services.business_authz import ensure_permission_for_departments, has_permission_for_departments
@@ -26,6 +28,9 @@ from app.services import customer_order_history as history
 from app.services import customer_order_schedule as schedule
 from app.services import customer_order_queries as queries
 from app.services.customer_order_360_workbook import organize_workbook
+from app.services.customer_order_generation import normalize_ledger_source_amounts, preview_ledger_only
+from app.services.customer_order_unified import apply_manual_order_fields, _recalculate_preview_row
+from app.services.customer_order_zuru_native import read_uploads
 
 router = APIRouter(prefix="/api/customer-order-ledger", tags=["customer-order-ledger"], dependencies=[Depends(order_job_request)])
 FACTORIES = {"huaxing", "huadeng", "huakang-a", "huakang-b", "huakang-c", "huakang-d"}
@@ -170,10 +175,7 @@ async def organize_360_schedule(factory_id: str, schedule_file: UploadFile = Fil
     if factory_id != "huakang-a":
         raise HTTPException(400, "按验货日期整理仅适用于华康 A 的 360 排期")
     mapping._validate_upload(schedule_file, kind="客户排期", supported=(".xlsx",))
-    content = await schedule_file.read(mapping.MAX_SCHEDULE_BYTES + 1)
-    if not content or len(content) > mapping.MAX_SCHEDULE_BYTES:
-        raise HTTPException(400, "客户排期为空或超过 35MB 限制")
-    name = schedule_file.filename or "360排期.xlsx"
+    name, content = await read_uploads("360", schedule_file)
     try:
         output, output_name, report, source_hash = await run_order_job(organize_workbook, name, content, db=db)
     except ValueError as exc:
@@ -206,10 +208,7 @@ async def casdon_upload(db, current_user, factory_id, upload, *, exporting=False
     if exporting:
         authorize(db, current_user, factory_id, 'export')
     mapping._validate_upload(upload, kind='Casdon 排期', supported=('.xlsx',))
-    content = await upload.read(mapping.MAX_SCHEDULE_BYTES + 1)
-    if not content or len(content) > mapping.MAX_SCHEDULE_BYTES:
-        raise HTTPException(400, '客户排期为空或超过 35MB 限制')
-    return upload.filename or 'Casdon排期.xlsx', content
+    return await read_uploads('casdon', upload)
 
 
 @router.post('/schedule/casdon/preview')
@@ -284,21 +283,49 @@ def line_detail(line_id: str, factory_id: str, db: Session = Depends(get_db), cu
 @router.get("/sources/{source_id}")
 def source_download(source_id: str, factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
-    source = db.scalar(select(Source).where(Source.id == source_id, Source.factory_id == factory_id))
+    from app.services.carton_schedule_original import KIND as CARTON_WEEKLY_SOURCE
+    source = db.scalar(select(Source).where(Source.id == source_id, Source.factory_id == factory_id,
+                                            Source.kind != CARTON_WEEKLY_SOURCE))
     if not source:
         raise HTTPException(404, "原件不存在")
     return Response(source.content, media_type="application/octet-stream", headers={
         "Content-Disposition": "attachment; filename*=UTF-8''" + quote(source.file_name), "X-Content-Type-Options": "nosniff"})
 
 
+def order_po_extensions(customer_code, factory_id):
+    if customer_code == "buzzbee":
+        return (".xls", ".xlsx")
+    if customer_code in {"dickie", "caixing"}:
+        return (".pdf",)
+    return mapping._get_mapped_customer_spec(customer_code, factory_id).po_extensions
+
+
+def ensure_ledger_only_supported(customer_code):
+    if customer_code == "jp":
+        raise HTTPException(400, "JP 请使用专用导入入口")
+
+
+@router.post("/preview/{customer_code}", response_model=CustomerOrderImportPreviewOut)
+async def preview_orders_without_schedule(customer_code: str, factory_id: str = Form(...), received_date: str = Form(...),
+    po_files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    authorize(db, current_user, factory_id)
+    mapping._ensure_customer_factory(customer_code, factory_id)
+    ensure_ledger_only_supported(customer_code)
+    files = await mapping._read_po_uploads(po_files, supported=order_po_extensions(customer_code, factory_id))
+    preview = await mapping.run_schedule_job(preview_ledger_only, db=db, runner=run_order_job,
+        customer_code=customer_code, factory_id=factory_id, received_date=received_date, po_files=files)
+    return mapping._finalize_preview(preview, received_date=received_date, current_user=current_user, factory_id=factory_id)
+
+
 @router.post("/imports/{customer_code}")
-async def import_orders(customer_code: str, request: Request, factory_id: str = Form(...), received_date: str = Form(...),
+async def import_orders(customer_code: str, request: Request, response: Response, factory_id: str = Form(...), received_date: str = Form(...),
     confirmed: bool = Form(...), skipped_issue_keys: str = Form("[]"), manual_overrides: str = Form("[]"),
     preview_fingerprint: str = Form(...), confirmation_reason: str = Form(""),
     schedule_item_choices: str = Form("{}", max_length=40000),
     source_kind: Literal["formal", "supplementary"] = Form("formal"),
     reconcile_line_id: str = Form(""), expected_revision: int | None = Form(None), reconciliation_reason: str = Form(""),
-    po_files: list[UploadFile] = File(...), schedule_file: UploadFile = File(...),
+    po_files: list[UploadFile] = File(...), schedule_file: UploadFile | None = File(None),
     schedule_files: list[UploadFile] = File(default=[]),
     db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id, "write")
@@ -316,33 +343,51 @@ async def import_orders(customer_code: str, request: Request, factory_id: str = 
     overrides = mapping._parse_manual_overrides(manual_overrides)
     resolution_keys = keys | {item["issue_key"] for item in overrides}
     reason = mapping._prepare_export_confirmation(db, current_user, factory_id, resolution_keys, confirmation_reason)
-    special = customer_code in {"buzzbee", "dickie", "caixing"}
-    extensions = ((".xls", ".xlsx") if customer_code == "buzzbee" else (".pdf",)) if special else mapping._get_mapped_customer_spec(customer_code, factory_id).po_extensions
-    mapping._validate_upload(schedule_file, kind="客户排期", supported=(".xlsx",))
-    files = await mapping._read_po_uploads(po_files, supported=extensions)
-    from app.services.customer_order_zuru_native import read_uploads
-    schedule_name, schedule_content = await read_uploads(customer_code, schedule_file, schedule_files)
-    kwargs = dict(customer_code=customer_code, factory_id=factory_id, received_date=received_date,
-        po_files=files, schedule_file_name=schedule_name, schedule_content=schedule_content)
+    if schedule_file is None:
+        ensure_ledger_only_supported(customer_code)
+        if schedule_files:
+            raise HTTPException(400, "附加排期需与主排期一并上传")
+    else:
+        mapping._validate_upload(schedule_file, kind="客户排期", supported=(".xlsx",))
+    files = await mapping._read_po_uploads(po_files, supported=order_po_extensions(customer_code, factory_id))
+    kwargs = dict(customer_code=customer_code, factory_id=factory_id, received_date=received_date, po_files=files)
+    source_files = [(name, content, source_kind) for name, content in files]
+    output = None
     try:
-        # Every writer rebuilds the authoritative preview from these exact files.
-        # Reuse it instead of parsing the PO and schedule in a second worker.
-        # Nothing is persisted until the existing confirmation checks below pass.
-        export = mapping._export_special_batch_schedule if special else mapping._export_mapped_customer_schedule
-        if reconcile_line:
-            kwargs['reconciliation_target'] = {
-                'factory_id': reconcile_line.factory_id, 'customer_code': reconcile_line.customer_code,
-                'reference_no': reconcile_line.reference_no, 'product_no': reconcile_line.product_no,
-            }
-        output, file_name, resolved = await mapping.run_schedule_job(export, db=db, runner=run_order_job, **kwargs,
-            skipped_issue_keys=resolution_keys, manual_overrides=overrides)
-        # Confirmation policy can alter display status; retain the writer's
-        # original resolved rows for the ledger's existing payload contract.
+        if schedule_file is None:
+            resolved = await mapping.run_schedule_job(preview_ledger_only, db=db, runner=run_order_job, **kwargs)
+        else:
+            schedule_name, schedule_content = await read_uploads(customer_code, schedule_file, schedule_files)
+            source_files.append((schedule_name, schedule_content, "schedule"))
+            kwargs.update(schedule_file_name=schedule_name, schedule_content=schedule_content)
+            # The writer rebuilds the authoritative preview from these same files.
+            special = customer_code in {"buzzbee", "dickie", "caixing"}
+            export = mapping._export_special_batch_schedule if special else mapping._export_mapped_customer_schedule
+            if reconcile_line:
+                kwargs['reconciliation_target'] = {
+                    'factory_id': reconcile_line.factory_id, 'customer_code': reconcile_line.customer_code,
+                    'reference_no': reconcile_line.reference_no, 'product_no': reconcile_line.product_no,
+                }
+            output, file_name, resolved = await mapping.run_schedule_job(export, db=db, runner=run_order_job, **kwargs,
+                skipped_issue_keys=resolution_keys, manual_overrides=overrides)
         preview = deepcopy(resolved)
         mapping._finalize_preview(preview, received_date=received_date, current_user=current_user, factory_id=factory_id)
         mapping._ensure_preview_fingerprint(preview, received_date, preview_fingerprint)
         actual_keys = mapping._actual_confirmed_issue_keys(preview, resolution_keys)
         mapping._actual_manual_overrides(preview, overrides)
+        if schedule_file is None and overrides:
+            from app.services.customer_order_prices import ACTIVE_REFERENCE, snapshot
+            current = snapshot(db, factory_id, customer_code)
+            if any(current[key] != preview["po_price_reference"][key] for key in ("revision", "sha256")):
+                raise HTTPException(409, "客户 PO 单价参照已更新，请重新预览后再保存")
+            token = ACTIVE_REFERENCE.set(current)
+            try:
+                apply_manual_order_fields(resolved, overrides)
+                for row in resolved["rows"]:
+                    _recalculate_preview_row(row)
+                normalize_ledger_source_amounts(resolved)
+            finally:
+                ACTIVE_REFERENCE.reset(token)
     except (mapping.CustomerOrderWorkbookError, mapping.HuaxingCustomerOrderError,
             mapping.HuadengCustomerOrderError, mapping.HuakangACustomerOrderError, mapping.HuakangCCustomerOrderError) as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -350,20 +395,29 @@ async def import_orders(customer_code: str, request: Request, factory_id: str = 
         item_choices = TypeAdapter(dict[str, str]).validate_json(schedule_item_choices)
     except ValidationError as exc:
         raise HTTPException(422, "ITEM 分类选择格式有误") from exc
+    if item_choices and schedule_file is None:
+        raise HTTPException(422, "请上传排期后再选择 ITEM 分类")
     if item_choices and (source_kind != "formal" or set(item_choices) - {r["id"] for r in resolved["rows"] if r.get("row_role") != "parent"}):
         raise HTTPException(422, "请选择当前正式 PO 的明细")
     resolved["customer_name"] = mapping.CUSTOMER_NAMES.get(customer_code, customer_code)
     result = transaction(db, lambda: ledger.import_preview(db, preview=resolved,
-        files=[(name, content, source_kind) for name, content in files] + [(schedule_name, schedule_content, "schedule")],
+        files=source_files,
         source_kind=source_kind, actor=ledger.actor_name(current_user), reason=reconciliation_reason.strip() if reconcile_line else reason,
-        sync_buzzbee=source_kind == "formal" and resolved.get("target_template") != "ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1", native_schedule=output,
+        sync_buzzbee=output is not None and source_kind == "formal" and resolved.get("target_template") != "ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1",
+        native_schedule=output,
         reconcile_line=reconcile_line, expected_revision=expected_revision,
         authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id),
-        controls={"schedule_item_choices": item_choices, "preview_fingerprint": preview_fingerprint, "confirmed_issue_keys": sorted(actual_keys), "manual_overrides": overrides, "reason": reason}))
+        controls={"schedule_item_choices": item_choices, "preview_fingerprint": preview_fingerprint,
+                  "confirmed_issue_keys": sorted(actual_keys), "manual_overrides": overrides, "reason": reason,
+                  **({"ledger_only": True} if schedule_file is None else {})}))
     if result.get("schedule_sync") and any(r.get("document_kind") == "cancellation" or r.get("row_role") == "parent" for r in resolved["rows"]):
         result["schedule_sync"]["native_output_required"] = True
 
-    result["warehouse_sync"] = await mapping.sync_report(db, current_user, request, resolved, file_name, output, "GENERATED")
+    result["warehouse_sync"] = (await mapping.sync_report(db, current_user, request, resolved, file_name, output, "GENERATED")
+                                if output is not None else None)
+    if (result["warehouse_sync"] or {}).get("retry_token"):
+        response.headers["Cache-Control"] = "private, no-store"
+        result["warehouse_retry_file"] = {"file_name": file_name, "content_base64": b64encode(output).decode("ascii")}
     return result
 
 

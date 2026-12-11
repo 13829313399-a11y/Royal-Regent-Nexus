@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter, RouterLink, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import ShopFloor from '@/features/injection-planning/ShopFloor.vue'
+import { logoutToLogin } from '@/lib/postLoginRedirect'
 import ProductionHistory from '@/features/injection-planning/ProductionHistory.vue'
 import DailyWorkspace from '@/features/injection-planning/DailyWorkspace.vue'
 import MasterPanel from '@/features/injection-planning/MasterPanel.vue'
@@ -124,11 +125,8 @@ async function logout() {
   dirty.value = false
   loggingOut.value = true
   try {
-    await auth.logout()
-  } catch {
-    auth.clearSession()
+    await logoutToLogin(router, auth)
   } finally {
-    await router.replace({ name: 'login', query: { logged_out: '1' } })
     loggingOut.value = false
   }
 }

@@ -1,26 +1,32 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
+import { computed, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { AlertTriangle, Download, Trash2, X } from '@lucide/vue'
-import { getApiErrorMessage } from '@/lib/http'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
+import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
 import {
   deleteGeneratedDoc,
-  downloadGeneratedDoc,
+  downloadGeneratedDocAttachment,
   getGeneratedDoc,
   listGeneratedDocs,
-  openGeneratedDoc,
+  previewGeneratedDoc,
   updateGeneratedDocHeader,
   type GeneratedDoc,
-  type WorkbookPreviewSheet,
+  type TruckCargoType,
 } from '@/api/shippingMail'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
+import { downloadBlob } from './downloadBlob'
+import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 
 const props = defineProps<{ factoryId: string; refreshKey?: number }>()
-const emit = defineEmits<{ notify: [message: string] }>()
+const emit = defineEmits<{ notify: [message: string]; 'import-doc': [docId: string] }>()
 
 const docs = ref<GeneratedDoc[]>([])
 const loading = ref(false)
 const busy = ref(false)
 const message = ref('')
+const { href: downloadHref, prepareDownload } = useShippingHistoryDownload('generated', () => props.factoryId)
 const selected = ref<string[]>([])
 const viewedDocs = ref<Record<string, string>>({})
 const exceptionDoc = ref<GeneratedDoc | null>(null)
@@ -37,7 +43,71 @@ const exceptionContractNo = ref('')
 const exceptionPlate = ref('')
 const exceptionSaving = ref(false)
 const exceptionStatuses = ref<Record<string, { type: string; step: string; note: string; quantity?: string; quantities?: Record<string, string>; remark?: string; contractNo?: string; plate?: string }>>({})
-const previewState = ref<{ doc: GeneratedDoc; path: string; sheets: WorkbookPreviewSheet[] } | null>(null)
+const { preview, showPreview, closePreview } = useShippingWorkbookPreview<GeneratedDoc>(() => props.factoryId)
+const renameDoc = ref<GeneratedDoc | null>(null)
+const renameForm = ref<{ filenameOverride: string; cargoType: TruckCargoType } | null>(null)
+const renameError = ref('')
+const renameSaving = ref(false)
+let renameRequest = 0
+onDeactivated(() => {
+  renameRequest++
+  renameDoc.value = null
+})
+let renameTrigger: HTMLElement | null = null
+
+async function openRename(doc: GeneratedDoc, event: MouseEvent) {
+  if (renameSaving.value) return
+  const request = ++renameRequest
+  renameTrigger = event.currentTarget as HTMLElement
+  renameForm.value = null
+  renameError.value = ''
+  renameDoc.value = doc
+  try {
+    const { header } = await getGeneratedDoc(props.factoryId, doc.id)
+    if (request !== renameRequest) return
+    renameForm.value = {
+      filenameOverride: String(header.filenameOverride ?? ''),
+      cargoType: header.cargoType === '柜货' ? '柜货' : '散货',
+    }
+  } catch (error) {
+    if (request === renameRequest) renameError.value = `读取失败：${getApiErrorMessage(error)}`
+  }
+}
+
+function closeRename() {
+  if (renameSaving.value) return
+  renameRequest += 1
+  renameDoc.value = null
+}
+
+function restoreRenameFocus(event: Event) {
+  if (renameTrigger?.isConnected) {
+    event.preventDefault()
+    renameTrigger.focus({ preventScroll: true })
+  }
+  renameTrigger = null
+}
+
+async function saveRename() {
+  const doc = renameDoc.value
+  const form = renameForm.value
+  if (!doc || !form || renameSaving.value) return
+  const request = renameRequest
+  renameSaving.value = true
+  renameError.value = ''
+  try {
+    const { filename } = await updateGeneratedDocHeader(props.factoryId, doc.id, { ...form })
+    docs.value = docs.value.map(record => record.id === doc.id ? { ...record, filename } : record)
+    if (request === renameRequest) renameDoc.value = null
+    downloadHref.value = ''
+    message.value = `已保存 ${filename}`
+    emit('notify', message.value)
+  } catch (error) {
+    if (request === renameRequest) renameError.value = `保存失败：${getApiErrorMessage(error)}`
+  } finally {
+    renameSaving.value = false
+  }
+}
 
 function viewedKey(id: string) {
   return `shipping-truck-export-viewed:${props.factoryId}:${id}`
@@ -131,8 +201,8 @@ async function saveException() {
     window.localStorage.setItem(exceptionKey(exceptionDoc.value.id), JSON.stringify(status))
     exceptionStatuses.value = { ...exceptionStatuses.value, [exceptionDoc.value.id]: status }
     await load()
-    message.value = `已保存异常处理并替换原文件：${result.path}`
-    emit('notify', `已保存并覆盖 ${result.filename}`)
+    message.value = `已保存 ${result.filename} 的异常处理`
+    emit('notify', message.value)
     exceptionDoc.value = null
   } catch (error) {
     message.value = `保存失败：${getApiErrorMessage(error)}`
@@ -143,6 +213,7 @@ async function saveException() {
 
 async function load() {
   loading.value = true
+  downloadHref.value = ''
   try {
     docs.value = await listGeneratedDocs(props.factoryId, 'truck_export')
     selected.value = selected.value.filter((id) => docs.value.some((doc) => doc.id === id))
@@ -179,35 +250,28 @@ async function load() {
 }
 
 async function download(doc: GeneratedDoc) {
+  if (busy.value) return
   busy.value = true
+  message.value = `正在下载 ${doc.filename}…`
+  const { factoryId, isCurrent } = prepareDownload(doc.id)
   try {
-    const blob = await downloadGeneratedDoc(props.factoryId, doc.id)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = doc.filename
-    link.click()
-    URL.revokeObjectURL(url)
-    emit('notify', `已下载 ${doc.filename}，并按月存入 D:\\导入文件\\车的排出货表`)
+    const { blob, filename } = await downloadGeneratedDocAttachment(factoryId, doc.id)
+    if (!isCurrent()) return
+    message.value = await downloadBlob(blob, filename || doc.filename, 'truck', isCurrent)
+    if (isCurrent()) emit('notify', message.value)
   } catch (error) {
-    message.value = getApiErrorMessage(error)
+    message.value = `下载失败：${await getApiErrorMessageAsync(error)}`
   } finally {
+    if (!isCurrent()) message.value = ''
     busy.value = false
   }
 }
 
-async function open(doc: GeneratedDoc) {
-  markViewed(doc)
-  busy.value = true
+function open(doc: GeneratedDoc) {
+  if (busy.value) return
   message.value = ''
-  try {
-    const result = await openGeneratedDoc(props.factoryId, doc.id)
-    emit('notify', result.opened ? `已在 WPS 打开 ${doc.filename}` : `已保存 ${result.path}`)
-  } catch (error) {
-    message.value = getApiErrorMessage(error)
-  } finally {
-    busy.value = false
-  }
+  downloadHref.value = ''
+  return showPreview(doc, doc.filename, () => previewGeneratedDoc(props.factoryId, doc.id), () => markViewed(doc))
 }
 
 async function remove(doc: GeneratedDoc) {
@@ -263,7 +327,10 @@ defineExpose({ refresh: load })
         <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :disabled="loading" @click="load">刷新</button>
       </div>
     </header>
-    <p v-if="message" class="px-4 pt-2 text-[11px] text-rose-600">{{ message }}</p>
+    <div v-if="message || downloadHref" class="flex flex-wrap items-center gap-x-2 px-4 pt-2 text-[11px]">
+      <p v-if="message" role="status" :class="busy ? 'text-slate-600' : message.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ message }}</p>
+      <a v-if="downloadHref" :href="downloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
+    </div>
     <div v-if="docs.length" class="divide-y divide-slate-100">
       <div v-for="doc in docs" :key="doc.id" class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[11px]">
         <label class="flex min-w-0 flex-1 items-center gap-2">
@@ -274,14 +341,42 @@ defineExpose({ refresh: load })
         </label>
         <span class="tabular-nums text-slate-400">{{ doc.created_at.replace('T', ' ').slice(0, 16) }}</span>
         <div class="flex items-center gap-3">
+          <button type="button" class="text-teal-700 disabled:opacity-40" :disabled="busy" :title="`将 ${doc.filename} 导入上方表格`" :aria-label="`导入 ${doc.filename} 到上方表格`" @click="emit('import-doc', doc.id)">导入</button>
           <button type="button" class="inline-flex items-center gap-1 text-emerald-700 disabled:opacity-40" :disabled="busy" @click="download(doc)"><Download class="size-3" />下载</button>
           <button type="button" class="text-emerald-700 disabled:opacity-40" :disabled="busy" @click="open(doc)">打开</button>
+          <button type="button" class="text-teal-700 disabled:opacity-40" :disabled="busy || renameSaving" @click="openRename(doc, $event)">改名</button>
           <button type="button" class="inline-flex max-w-[180px] items-center gap-1 truncate text-amber-700 disabled:opacity-40" :class="exceptionStatuses[doc.id] ? 'font-semibold' : ''" :disabled="busy" :title="exceptionLabel(doc) || '异常处理'" @click="openException(doc)"><AlertTriangle class="size-3 shrink-0" /><span class="truncate">{{ exceptionLabel(doc) || '异常' }}</span></button>
           <button type="button" class="inline-flex items-center gap-1 text-rose-600 disabled:opacity-40" :disabled="busy" @click="remove(doc)"><Trash2 class="size-3" />删除</button>
         </div>
       </div>
     </div>
     <p v-else class="px-4 py-3 text-[11px] text-slate-400">暂无生成记录；导出一份车货表后会出现在这里。</p>
+
+    <Dialog :open="Boolean(renameDoc)" @update:open="open => { if (!open) closeRename() }">
+      <DialogContent class="gap-2" :show-close-button="!renameSaving" @close-auto-focus="restoreRenameFocus">
+        <DialogTitle>修改车货单文件名</DialogTitle>
+        <DialogDescription class="break-all">{{ renameDoc?.filename }}</DialogDescription>
+        <form class="mt-2 space-y-4" @submit.prevent="saveRename">
+          <template v-if="renameForm">
+            <label class="block text-xs font-medium text-slate-700">货类
+              <select v-model="renameForm.cargoType" :disabled="renameSaving" class="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2 text-sm">
+                <option value="散货">散货</option>
+                <option value="柜货">柜货</option>
+              </select>
+            </label>
+            <label class="block text-xs font-medium text-slate-700">文件名
+              <input v-model="renameForm.filenameOverride" :disabled="renameSaving" type="text" placeholder="留空按发车年份、港口、货类和车次命名" class="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2 text-sm">
+            </label>
+          </template>
+          <p v-else-if="!renameError" role="status" class="text-xs text-slate-600">正在读取车货单…</p>
+          <p v-if="renameError" role="alert" class="text-xs text-rose-700">{{ renameError }}</p>
+          <div class="flex justify-end gap-2">
+            <button type="button" :disabled="renameSaving" class="h-8 rounded-lg border border-slate-200 px-3 text-xs font-semibold disabled:opacity-40" @click="closeRename">取消</button>
+            <button type="submit" :disabled="!renameForm || renameSaving" class="h-8 rounded-lg bg-emerald-700 px-3 text-xs font-semibold text-white disabled:opacity-40">{{ renameSaving ? '保存中…' : '保存' }}</button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
 
     <div v-if="exceptionDoc" class="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 p-4 pt-16" @click.self="exceptionDoc = null">
       <section class="w-full max-w-lg rounded-xl border border-amber-200 bg-white shadow-2xl" aria-label="车的异常处理">
@@ -323,20 +418,24 @@ defineExpose({ refresh: load })
           </label>
           <div class="flex justify-end gap-2">
             <button type="button" class="h-8 rounded-lg border border-slate-200 px-3 text-[11px] font-semibold text-slate-600" @click="exceptionDoc = null">取消</button>
-            <button type="button" class="h-8 rounded-lg bg-amber-600 px-3 text-[11px] font-semibold text-white disabled:opacity-40" :disabled="exceptionSaving" @click="saveException">{{ exceptionSaving ? '保存中…' : '保存并替换原文件' }}</button>
+            <button type="button" class="h-8 rounded-lg bg-amber-600 px-3 text-[11px] font-semibold text-white disabled:opacity-40" :disabled="exceptionSaving" @click="saveException">{{ exceptionSaving ? '保存中…' : '保存异常处理' }}</button>
           </div>
         </div>
       </section>
     </div>
 
     <ShippingWorkbookPreviewModal
-      v-if="previewState"
-      :filename="previewState.doc.filename"
-      :path="previewState.path"
-      :sheets="previewState.sheets"
+      v-if="preview"
+      :filename="preview.filename"
+      :sheets="preview.sheets"
+      :loading="preview.loading"
+      :preview-error="preview.error"
       can-download
-      @close="previewState = null"
-      @download="download(previewState.doc)"
+      :download-busy="busy"
+      :status-message="message"
+      :browser-download-href="shippingHistoryDownloadUrl('generated', factoryId, preview.record.id)"
+      @close="closePreview"
+      @download="download(preview.record)"
     />
   </section>
 </template>

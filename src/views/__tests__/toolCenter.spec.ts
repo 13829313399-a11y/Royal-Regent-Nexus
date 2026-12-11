@@ -19,7 +19,7 @@ import {
 vi.mock('@/features/document-tools/PdfCanvas.vue', () => ({
   default: { template: '<div data-pdf-preview />', props: ['url'] },
 }))
-const routeState = reactive<{ query: Record<string, string> }>({ query: { factory: 'group' } })
+const routeState = reactive<{ name: string; query: Record<string, string> }>({ name: 'shared-tool-center', query: { factory: 'group' } })
 const routerPush = vi.hoisted(() => vi.fn())
 vi.mock('vue-router', () => ({
   useRoute: () => routeState,
@@ -205,8 +205,12 @@ describe('public tool center', () => {
     await wrapper.get('.dt-tools button:last-child').trigger('click')
     await flushPromises()
     useAppStore().setActiveFactory('group')
-    routeState.query = { factory: 'group', tool: 'pdf-batch-rename' }
     await flushPromises()
+    // The previous URL must survive the guard until the destination is confirmed.
+    expect(routeState.query).toEqual({ factory: 'huaxing', tool: 'pdf-batch-rename' })
+    routeState.query = { factory: 'group', tool: 'pdf-batch-rename', from: 'home' }
+    await flushPromises()
+    expect(routeState.query).toEqual({ factory: 'group', from: 'home' })
     expect(wrapper.find('[aria-label="华兴 PDF 批量改名"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('批量改名')
   })

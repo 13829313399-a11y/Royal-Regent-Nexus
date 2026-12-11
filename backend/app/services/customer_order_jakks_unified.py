@@ -1,15 +1,20 @@
 """Jakks source line identity and the supplied two-level ITEM header layout."""
+from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import re
 
 
+AMBIGUOUS_LEGACY_SO = '本批明细无法与排期中未带行号的旧 SO 一一对应；原排期保留，相关明细另列待核对。'
+
+
 def header_row(sheet):
-    if sheet.title != 'ITEM表':
+    if sheet.title not in {'ITEM表', '正单评审表'}:
         return 3
-    from .customer_order_unified import ITEM_HEADERS, _normalized_header
-    expected = tuple(_normalized_header(v) for v in ITEM_HEADERS[:28])
-    for row, values in enumerate(sheet.iter_rows(min_row=3, max_row=4, max_col=28, values_only=True), start=3):
+    from .customer_order_unified import ITEM_HEADERS, ORDER_HEADERS, _normalized_header
+    headers = ITEM_HEADERS[:28] if sheet.title == 'ITEM表' else ORDER_HEADERS
+    expected = tuple(_normalized_header(v) for v in headers)
+    for row, values in enumerate(sheet.iter_rows(min_row=3, max_row=4, max_col=len(expected), values_only=True), start=3):
         if tuple(_normalized_header(value) for value in values) == expected:
             return row
     return 3
@@ -57,25 +62,82 @@ def cancellation_matches(row, history, ignored_rows=()):
     return exact
 
 
-def existing_rows(row, history):
-    # A later original-PO retry must not revive a cancelled legacy bare SO.
-    return cancellation_matches(row, history)
+def resolve_order_history(rows, history):
+    fields = ('contract_no', 'po_no', 'product_no')
+    history_by_identity = defaultdict(list)
+    for old in history:
+        identity = tuple(_key(getattr(old, field)) for field in fields)
+        if all(identity):
+            history_by_identity[identity].append(old)
+    repeats = {}
+    pending_bare = {}
+    for row in rows:
+        confirmation = _key(row.get('confirmation_no'))
+        source_line = _key(row.get('source_line_no'))
+        if not confirmation or not source_line or row.get('document_kind') == 'cancellation':
+            continue
+        identity = tuple(_key(row.get(field)) for field in fields)
+        family = [old for old in history_by_identity.get(identity, ())
+                  if _key(old.reference_no) == confirmation or _key(old.reference_no).startswith(confirmation + '-')]
+        numbered = [old for old in family if _key(old.reference_no) != confirmation and same_history(row, old)]
+        if numbered:
+            repeats[row['id']] = numbered
+        else:
+            pending_bare[row['id']] = (row, family, confirmation, source_line)
+
+    # Numbered matches are reserved before testing any claim on an old bare SO.
+    reserved = {old.row for matches in repeats.values() for old in matches}
+    claims = defaultdict(set)
+    candidates = {}
+    ambiguous = set()
+    for row_id, (row, family, confirmation, source_line) in pending_bare.items():
+        remaining = [old for old in family if old.row not in reserved]
+        bare_row = dict(row, reference_no=confirmation)
+        bare = [old for old in remaining if same_history(bare_row, old)]
+        if not bare:
+            continue
+        for old in bare:
+            claims[old.row].add(source_line)
+        if len(remaining) != 1:
+            ambiguous.add(row_id)
+        else:
+            candidates[row_id] = bare[0]
+    for row_id, old in candidates.items():
+        if len(claims[old.row]) == 1:
+            repeats[row_id] = [old]
+        else:
+            ambiguous.add(row_id)
+    return repeats, ambiguous
 
 
-def describe_history(row, history, workbook=None):
-    if row.get('document_kind') == 'cancellation':
-        ignored = _proven_notices(workbook, row, history) if workbook is not None else []
-        matches = cancellation_matches(row, history, ignored)
-        safe = len(matches) == 1 and not is_shipped(matches[0])
-        message = ('已匹配原订单；在原行标为取消单，保留原单资料，不新增订单。' if safe
-                   else '未唯一匹配未走货原订单；仅保留提醒，不新增取消订单，也不改写原记录。')
-        row['issues'].append({'severity': 'warning', 'code': 'jakks_cancellation', 'field': 'order_type',
-                              'message': message, 'can_skip': False})
-    elif existing_rows(row, history):
-        for issue in row['issues']:
-            if issue.get('code') == 'duplicate_existing_order':
-                issue.update(severity='warning', can_skip=False, skip_key='',
-                    message='排期已有相同批次、合同、PO、完整货号、数量及货期；保留原记录，不重复追加。')
+def describe_history(rows, history, workbook=None):
+    from .customer_order_unified import _issue
+
+    repeats, ambiguous = resolve_order_history(rows, history)
+    for row in rows:
+        if row.get('document_kind') == 'cancellation':
+            ignored = _proven_notices(workbook, row, history) if workbook is not None else []
+            matches = cancellation_matches(row, history, ignored)
+            safe = len(matches) == 1 and not is_shipped(matches[0])
+            message = ('已匹配原订单；在原行标为取消单，保留原单资料，不新增订单。' if safe
+                       else '未唯一匹配未走货原订单；仅保留提醒，不新增取消订单，也不改写原记录。')
+            row['issues'].append({'severity': 'warning', 'code': 'jakks_cancellation', 'field': 'order_type',
+                                  'message': message, 'can_skip': False})
+            continue
+        if row['id'] in ambiguous:
+            row['issues'][:] = [issue for issue in row['issues'] if issue.get('code') != 'duplicate_existing_order']
+            row['issues'].append(_issue('warning', 'jakks_legacy_so_ambiguous', 'reference_no', AMBIGUOUS_LEGACY_SO))
+            continue
+        matches = repeats.get(row['id'], ())
+        if not matches:
+            continue
+        message = '排期已有相同批次、合同、PO、完整货号、数量及货期；保留原记录，不重复追加。'
+        existing_issue = next((issue for issue in row['issues'] if issue.get('code') == 'duplicate_existing_order'), None)
+        if existing_issue is not None:
+            existing_issue.update(severity='warning', can_skip=False, skip_key='', message=message)
+        elif len(matches) == 1:
+            row['issues'].append(_issue('warning', 'duplicate_existing_order', 'contract_no', message))
+    return bool(ambiguous)
 
 
 def _summary_matches(workbook, old):
@@ -227,13 +289,13 @@ def shipped_evidence(sheet, row, header):
     return ''
 
 
-def upgrade_supplements(workbook, rows, history, warnings):
+def upgrade_supplements(workbook, rows, repeats, warnings):
     """A formal PO can fill a proven SUP row without adding its quantity again."""
     from .customer_order_unified import _text, _number, _excel_value
     for row in rows:
         if row.get('_jakks_supplementary') or row.get('document_kind') == 'cancellation':
             continue
-        matches = existing_rows(row, history)
+        matches = repeats.get(row['id'], ())
         if len(matches) != 1 or matches[0].order_type != '补充合同' or is_shipped(matches[0]):
             continue
         old = matches[0]

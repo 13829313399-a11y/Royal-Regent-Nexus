@@ -156,6 +156,17 @@ def references(name, content):
                     if not header and number <= 20:
                         mapping = {field: col for field, aliases in ALIASES.items() for col, v in values.items() if key(v) in {key(a) for a in aliases}}
                         if {'contract_no', 'product_no', 'quantity'} <= mapping.keys() and ('requested_ship_date' in mapping or 'reference_no' in mapping):
+                            customer_column = mapping.get('customer_name')
+                            contract_index = column_index_from_string(mapping['contract_no'])
+                            if customer_column and column_index_from_string(customer_column) > contract_index:
+                                # Some invoice sections repeat 客户名称 to the right
+                                # of the order columns. Use the single matching
+                                # primary header before the order contract.
+                                primary = [col for col, value in values.items()
+                                           if key(value) == key(values[customer_column])
+                                           and column_index_from_string(col) < contract_index]
+                                if len(primary) == 1:
+                                    mapping['customer_name'] = primary[0]
                             header, fields = number, mapping
                             # WPS can leave a stray date at XFD1; only mapped
                             # headers beyond the supported range are a schema error.
@@ -176,7 +187,10 @@ def references(name, content):
                     continue
                 found = True
                 history.extend(records)
-                if re.search(r'已完成|已走货|已出货|已完货|完成订单|取消|库存|贴纸|备料|半成品|包材|包装MA|车缝MA|(?:^|[^A-Z])MA(?:$|[^A-Z])', sheet, re.I):
+                if sheet in book.hidden_sheets or re.search(
+                    r'已完成|已走货|已出货|已完货|完成订单|已打票|已开票|取消|库存|贴纸|备料|半成品|包材|包装MA|车缝MA|(?:^|[^A-Z])MA(?:$|[^A-Z])',
+                    sheet, re.I,
+                ):
                     continue
                 role = 'item' if re.search('ite[am]+m?|item', sheet, re.I) else 'orders'
                 widths = {}
@@ -191,8 +205,6 @@ def references(name, content):
                 raise ValueError(f'{filename}：未找到 ZURU 原排期的 PO、货号、数量及 CRD/SKU 表头')
         finally:
             book.close()
-    if not layouts:
-        raise ValueError('参照排期没有可用的未完成订单页')
     return files, layouts, history
 
 
@@ -257,7 +269,7 @@ def resolve(rows, layouts, history, edited=()):
 
 @ai_reviewed
 def preview(*, factory_id, received_date, po_files, schedule_file_name, schedule_content, **kwargs):
-    from .customer_order_zuru import create_rows
+    from .customer_order_zuru import create_rows, refresh_cny_notice
     from .customer_order_manual import decorate_manual_resolution_policy
     from .customer_order_unified import _combined_hash
     if factory_id not in {'huakang-a', 'huaxing'}:
@@ -279,7 +291,13 @@ def preview(*, factory_id, received_date, po_files, schedule_file_name, schedule
         '新单数据沿用原入总排期18列顺序；对应页按原排期列顺序提供可复制数值。',
         '验货期、生产进度、MA、港币价等没有本单可靠来源的字段留空，不继承历史订单状态。'],
         summary=dict(total=len(rows), valid=sum(not r['issues'] for r in rows), warning=sum(bool(r['issues']) for r in rows), blocked=0))
-    return decorate_manual_resolution_policy(result)
+    if not layouts:
+        result['warnings'].append('参照排期只有归档或隐藏的订单页。已读取历史供核对，新单仅列入汇总。')
+    decorate_manual_resolution_policy(result)
+    for row in rows:
+        if 'unit_price_cny' in row.get('_po_price_applied', {}):
+            refresh_cny_notice(row)
+    return result
 
 
 def write_value(cell, value, field):
@@ -379,7 +397,9 @@ def export(*, manual_overrides=None, skipped_issue_keys=None, **args):
         for line in ['先在“新单数据”查看全部新单；按对应“_新单”页复制数据行（不含表头），粘贴值到原排期。',
             '已有订单及本批重复列入“已有订单参考”，不重复加入新单；差异请在原表人工处理。',
             '原格式页保留列顺序，后续人工进度/验货/MA/港币价留空；美元单价金额在新单数据页；人民币价格单独列在ZURU人民币价格明细，不填入美元列。',
-            '可复制页均为数值或文本，不带依赖其他工作簿行号的公式。', *result['warnings']]: notes.append([line])
+            '可复制页均为数值或文本，不带依赖其他工作簿行号的公式。',
+            '原表有发票单价、包材差价等公式时，只粘贴要录入的订单字段。请在原工作簿按实际走货方式及原表规则续填公式。',
+            *result['warnings']]: notes.append([line])
         for r in result['rows']:
             for issue in r['issues']: notes.append([r['reference_no']+' / '+r['product_no']+'：'+issue['message']])
         notes.column_dimensions['A'].width=100

@@ -8,9 +8,9 @@ import { usePasswordResetClaim } from '@/composables/usePasswordResetClaim'
 import { useAuthStore } from '@/stores/auth'
 import { useAuthDeadline } from '@/composables/useAuthDeadline'
 import { readRecentAccount, saveRecentAccount, removeRecentAccount } from '@/lib/authAccountPreference'
-const mocks = vi.hoisted(() => ({ login: vi.fn(), getPasswordResetClaim: vi.fn(), requestPasswordReset: vi.fn(), register: vi.fn(), organizationCatalog: vi.fn(), replace: vi.fn(), push: vi.fn() }))
+const mocks = vi.hoisted(() => ({ logoutFailed: false, logout: vi.fn(), login: vi.fn(), getPasswordResetClaim: vi.fn(), requestPasswordReset: vi.fn(), register: vi.fn(), organizationCatalog: vi.fn(), replace: vi.fn(), push: vi.fn() }))
 vi.mock('@/api/auth', () => ({ authApi: mocks }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: { redirect: '/orders?factory=huaxing#item' } }), useRouter: () => ({ replace: mocks.replace, push: mocks.push, resolve: (path: string) => ({ fullPath: path, meta: { requiresAuth: true } }) }), RouterLink: { template: '<a><slot /></a>' } }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: { redirect: '/orders?factory=huaxing#item', logout_failed: mocks.logoutFailed ? '1' : undefined } }), useRouter: () => ({ replace: mocks.replace, push: mocks.push, resolve: (path: string) => ({ fullPath: path, meta: { requiresAuth: true } }) }), onBeforeRouteLeave: vi.fn(), RouterLink: { template: '<a><slot /></a>' } }))
 enableAutoUnmount(afterEach)
 const user = { id: 'qa-user', username: '001', display_name: '测试员工', force_password_change: false, roles: [], permissions: [], grants: [], factory_scopes: [], department_scopes: [] }
 const none = { status: 'none', request_id: '', can_complete: false, expires_at: '', message: '无申请' }
@@ -19,6 +19,7 @@ function deferred<T>() { let resolve!: (value: T) => void, reject!: (error?: unk
 function view(component: typeof LoginView | typeof RegisterView) { return mount(component, { attachTo: document.body, global: { plugins: [createPinia()] } }) }
 beforeEach(() => {
   vi.restoreAllMocks(); vi.clearAllMocks(); setActivePinia(createPinia()); localStorage.clear()
+  mocks.logoutFailed = false; mocks.logout.mockResolvedValue(undefined)
   mocks.login.mockResolvedValue(user); mocks.getPasswordResetClaim.mockResolvedValue(none); mocks.organizationCatalog.mockResolvedValue(catalog)
   mocks.register.mockResolvedValue({ status: 'pending', message: '已收到', request_id: 'registration-real', submitted_at: '2026-10-10T12:00:00+08:00' })
   mocks.replace.mockResolvedValue(undefined)
@@ -40,9 +41,51 @@ describe('login boundary behavior', () => {
     await wrapper.get('[name="password"]').setValue(' abc123 ')
     if (mode === 'set') await wrapper.get('[type="checkbox"]').setValue(true)
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(mocks.login).toHaveBeenCalledWith({ username: '001', password: ' abc123 ' })
+    expect(mocks.login).toHaveBeenCalledWith({ username: '001', password: ' abc123 ', keep_signed_in: mode === 'set' })
     expect(mocks.replace).toHaveBeenCalledWith('/orders?factory=huaxing#item')
     expect(wrapper.text()).not.toContain('登录失败')
+  })
+  it('prefills a remembered username without opting into seven days again', async () => {
+    saveRecentAccount(user)
+    const wrapper = view(LoginView)
+    expect(wrapper.get('#login-remember-note').text()).toContain('仅建议在个人设备上启用')
+    expect(wrapper.get('#login-remember-note').text()).toContain('默认登录 12 小时')
+    expect(wrapper.get('[type="checkbox"]').attributes('aria-describedby')).toBe('login-remember-note')
+    expect((wrapper.get('[name="username"]').element as HTMLInputElement).value).toBe('001')
+    expect((wrapper.get('[name="password"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[type="checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    await wrapper.get('[name="password"]').setValue('secret123')
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(mocks.login).toHaveBeenCalledWith({ username: '001', password: 'secret123', keep_signed_in: false })
+    expect(readRecentAccount()).toBeNull()
+  })
+  it('sends explicit consent and stores only account details after successful login', async () => {
+    const wrapper = view(LoginView)
+    await wrapper.get('[name="username"]').setValue('001')
+    await wrapper.get('[name="password"]').setValue('secret123')
+    await wrapper.get('[type="checkbox"]').setValue(true)
+    expect(wrapper.get('#login-remember-note').text()).toContain('此浏览器会记住账号')
+    mocks.login.mockRejectedValueOnce(Error('offline'))
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(readRecentAccount()).toBeNull()
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(mocks.login).toHaveBeenLastCalledWith({ username: '001', password: 'secret123', keep_signed_in: true })
+    expect(JSON.parse(localStorage.getItem('rr:last-login-account')!)).toEqual({
+      username: '001', displayName: user.display_name, savedAt: expect.any(String),
+    })
+    expect((wrapper.get('[name="password"]').element as HTMLInputElement).value).toBe('')
+  })
+  it('warns on unconfirmed logout and only returns to the form after a successful retry', async () => {
+    mocks.logoutFailed = true
+    mocks.logout.mockRejectedValueOnce(Error('offline'))
+    const wrapper = view(LoginView)
+    expect(wrapper.get('[role="alert"]').text()).toContain('可能仍处于登录状态')
+    expect(wrapper.find('form').exists()).toBe(false)
+    await wrapper.get('button').trigger('click'); await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('检查网络')
+    expect(mocks.replace).not.toHaveBeenCalled()
+    await wrapper.get('button').trigger('click'); await flushPromises()
+    expect(mocks.replace).toHaveBeenCalledWith({ name: 'login', query: { logged_out: '1' } })
   })
   it('survives malformed saved JSON and a failing remove operation', () => {
     localStorage.setItem('rr:last-login-account', '{broken')
@@ -75,7 +118,7 @@ describe('login boundary behavior', () => {
     await input.trigger('keydown', { key:'Enter', isComposing:true })
     expect(document.activeElement).toBe(input.element)
     await wrapper.get('[name="password"]').setValue('x'.repeat(300)); await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(mocks.login).toHaveBeenCalledWith({ username: '001', password: 'x'.repeat(300) })
+    expect(mocks.login).toHaveBeenCalledWith({ username: '001', password: 'x'.repeat(300), keep_signed_in: false })
   })
   it('keeps password selection and Caps Lock feedback through visibility toggle', async () => {
     const wrapper = view(LoginView), input = wrapper.get('[name="password"]')
@@ -96,6 +139,25 @@ async function stepTwo(wrapper: ReturnType<typeof view>, org='huaxing', dept='en
   await wrapper.get('form').trigger('submit'); await flushPromises()
 }
 describe('three step registration', () => {
+  it('clears the shared contact error, moves focus with progress and shows both contacts for review', async () => {
+    const wrapper = view(RegisterView); await flushPromises()
+    await wrapper.get('[name="username"]').setValue('0001')
+    await wrapper.get('[name="display_name"]').setValue('测试员工')
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[name="phone"]').element)
+    expect(wrapper.get('[name="phone"]').attributes('aria-invalid')).toBe('true')
+    await wrapper.get('[name="email"]').setValue('qa@example.test')
+    expect(wrapper.get('[name="phone"]').attributes('aria-invalid')).toBe('false')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await wrapper.get('[name="phone"]').setValue('13800000000')
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('h1').element)
+    expect(wrapper.get('[aria-current="step"]').text()).toContain('组织岗位')
+    await stepTwo(wrapper)
+    const summary = wrapper.get('[aria-label="申请信息摘要"]').text()
+    expect(summary).toContain('13800000000')
+    expect(summary).toContain('qa@example.test')
+  })
   it('submits total affairs with the authoritative empty factory mapping and shows a real receipt', async () => {
     const wrapper = view(RegisterView); await flushPromises(); await stepOne(wrapper)
     expect((wrapper.get('[name="org_unit_id"]').element as HTMLSelectElement).value).toBe('')

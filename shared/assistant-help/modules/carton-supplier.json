@@ -27,7 +27,7 @@
       {
         "path": "src/views/CartonSupplierView.vue",
         "symbol": "shipmentStatus",
-        "sha256": "c5fe2b68171dc4768381a04cdfbeb92be3e9842ac01215cbe80edc3a7221ea04"
+        "sha256": "cc594b1640834aa47ce03dc07f200507a8378cdcdbabf1ea73c4c6896ee8a6b9"
       },
       {
         "path": "src/components/CartonSupplierMarkPdf.vue",

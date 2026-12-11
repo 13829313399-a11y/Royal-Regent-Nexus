@@ -34,7 +34,7 @@ export function createRouteMotionCoordinator() {
   function animate(token: number, element: Element, frames: Keyframe[], options: KeyframeAnimationOptions) {
     if (!current(token) || typeof element.animate !== 'function' || Number(options.duration) <= 0) return
     try {
-      const animation = element.animate(frames, { ...options, fill: 'none' })
+      const animation = element.animate(frames, { fill: 'none', ...options })
       let released = false
       const release = () => {
         if (released) return

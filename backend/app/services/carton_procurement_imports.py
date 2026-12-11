@@ -24,7 +24,8 @@ from app.models.carton_procurement import CartonOrder, CartonOrderLine
 from app.services.carton_dimensions import specification_unit
 from app.services.carton_header_aliases import DELIVERY_IDENTITY_ALIASES
 from app.services.carton_material_identity import material_conflicts
-from app.services.carton_schedule_tracking import identity as schedule_identity, tracked, effective_po
+from app.services.carton_schedule_tracking import TRACKED_TYPES, identity as schedule_identity, tracked, effective_po
+from app.services.order_workbook_bounds import worksheet_value_width
 
 
 MAX_IMPORT_ROWS = 5_000
@@ -43,8 +44,8 @@ def prepared_sheets(filename, content, sheets):
 # This value is also part of the delivery-import deduplication identity. Bump it
 # whenever an OCR/parser change must reprocess files imported by an older build.
 DELIVERY_IMPORT_PARSER_VERSION = "delivery-note-local-v11-unordered"
-SCHEDULE_IMPORT_PARSER_VERSION = "schedule-item-source-customer-po-v8"
-SCHEDULE_360_FALLBACK_VERSION = "schedule-item-360-shipping-fallback-v9"
+SCHEDULE_IMPORT_PARSER_VERSION = "schedule-item-source-customer-po-v9"
+SCHEDULE_360_FALLBACK_VERSION = "schedule-item-360-shipping-fallback-v10"
 INSPECTION_IMPORT_PARSER_VERSION = "schedule-item-sections-v4-amendment"
 PACKAGING_TYPES = (
     "普通箱",
@@ -219,6 +220,75 @@ def _inspection_start_date(value: Any, reference_date: date) -> date | None:
     return result
 
 
+_ORDER_TYPE_OPTIONS_SHEET = "_360订单类型选项"
+
+
+def _is_order_type_options_sheet(sheet, definitions):
+    from openpyxl.utils.cell import get_column_letter, quote_sheetname, range_to_tuple
+    from app.services.customer_order_360_order_types import ORDER_TYPES
+
+    if sheet.sheet_state != "veryHidden":
+        return False
+    if (sheet.max_row or 0) > MAX_IMPORT_ROWS or (sheet.max_column or 0) > 256:
+        return False
+    # Some exporters leave dimensions out of date. Read the actual cells
+    # through the bounds below, including formulas without cached values.
+    sheet.reset_dimensions()
+    rows = sheet.iter_rows(values_only=True)
+    header = next(rows, ())
+    if not header or len(header) > 256 or header[0] != "华康A360订单类型选项引用_V1":
+        return False
+    # The exporter reserves A1 for its marker and writes lists only in
+    # columns with a literal/range key. A pasted business row stays visible as
+    # an unknown sheet even if the title and marker were copied.
+    prefix = "_HX360_OrderTypes_"
+    labels = {}
+    values = {}
+    for column, key in enumerate(header[1:], start=1):
+        if key is None:
+            continue
+        if not isinstance(key, str):
+            return False
+        if key.startswith('literal:"') and key.endswith('"'):
+            values[column] = set(key[9:-1].replace('""', '"').split(","))
+        elif key.startswith("range:"):
+            try:
+                source, (left, top, right, bottom) = range_to_tuple(key[6:])
+            except (TypeError, ValueError):
+                return False
+            if not all((left, top, right, bottom)) or (right - left + 1) * (bottom - top + 1) not in range(1, 1025):
+                return False
+            references = (
+                f"{quote_sheetname(source)}!${get_column_letter(col)}${row}"
+                for row in range(top, bottom + 1) for col in range(left, right + 1)
+            )
+            values[column] = set(ORDER_TYPES) | {f'=IF({ref}="","",{ref})' for ref in references}
+        else:
+            return False
+        labels[prefix + hashlib.sha256(key.encode()).hexdigest()[:12]] = column
+    limits = {}
+    for definition in definitions.values():
+        label = definition.name[:len(prefix) + 12]
+        column = labels.get(label)
+        if column is None:
+            continue
+        suffix = definition.name[len(label):]
+        if suffix and not re.fullmatch(r"_\d+", suffix):
+            continue
+        try:
+            title, (first_col, first_row, last_col, last_row) = range_to_tuple(definition.attr_text)
+        except (TypeError, ValueError):
+            continue
+        if title == sheet.title and first_col == last_col == column + 1 and first_row == 2 and last_row:
+            limits[column] = max(last_row, limits.get(column, 0))
+    if not limits or set(limits) != set(values):
+        return False
+    return all(index <= MAX_IMPORT_ROWS and len(row) <= 256
+               and all(value is None or (index <= limits.get(column, 0) and value in values[column])
+                       for column, value in enumerate(row))
+               for index, row in enumerate(rows, start=2))
+
+
 def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = False,
                 strict_row_limit: int | None = None, include_ignored_sheets: bool = False) -> list[tuple[str, list[list[Any]], int]]:
     prepared = _prepared_sheets.get()
@@ -241,13 +311,37 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                 # before materializing cells, not after reading the whole book.
                 selected = [sheet for sheet in sheets if "item" in sheet.title.casefold()] or sheets
                 if include_ignored_sheets:
-                    result.extend((sheet.title, [], 0) for sheet in sheets if sheet not in selected)
+                    official_options = False
+                    if (_ORDER_TYPE_OPTIONS_SHEET in workbook.sheetnames
+                            and workbook[_ORDER_TYPE_OPTIONS_SHEET] not in selected
+                            and workbook[_ORDER_TYPE_OPTIONS_SHEET].sheet_state == "veryHidden"):
+                        formula_book = load_workbook(BytesIO(content), read_only=True, data_only=False)
+                        try:
+                            official_options = _is_order_type_options_sheet(
+                                formula_book[_ORDER_TYPE_OPTIONS_SHEET], formula_book.defined_names)
+                        finally:
+                            formula_book.close()
+                    result.extend((sheet.title, [], 0) for sheet in sheets
+                                  if sheet not in selected
+                                  and (sheet.title != _ORDER_TYPE_OPTIONS_SHEET or not official_options))
                 sheets = selected
             for sheet in sheets:
+                if strict_item_limit:
+                    row_limit = MAX_IMPORT_ROWS if 'item' in sheet.title.casefold() else MAX_IMPORT_ROWS + 1
+                    if strict_row_limit is not None:
+                        row_limit = min(row_limit, strict_row_limit)
+                    height, width = worksheet_value_width(
+                        workbook, sheet, row_limit, 256,
+                        f'工作表“{sheet.title}”超过 {row_limit} 行或 256 列有效内容，请拆分后导入；本次未导入任何行',
+                    )
+                    # Skip distant formatting without moving or dropping stored values.
+                    rows = [list(row) for row in sheet.iter_rows(
+                        min_row=1, max_row=height, min_col=1, max_col=width, values_only=True,
+                    )] if height and width else []
+                    result.append((sheet.title, rows, 1 if workbook.epoch.year == 1904 else 0))
+                    continue
                 if strict_row_limit and (sheet.max_row or 0) > strict_row_limit:
                     raise HTTPException(422, f"送货工作表“{sheet.title}”超过 {strict_row_limit} 行，请拆分文件后导入")
-                if strict_item_limit and "item" in sheet.title.casefold() and (sheet.max_row or 0) > MAX_IMPORT_ROWS:
-                    raise HTTPException(422, f"ITEM 工作表“{sheet.title}”超过 {MAX_IMPORT_ROWS} 行，请拆分或清理空白格式后导入")
                 if (sheet.max_row or 0) > MAX_IMPORT_ROWS + 1 or (sheet.max_column or 0) > 256:
                     raise HTTPException(422, f"工作表“{sheet.title}”超过 5000 条明细或 256 列，请拆分或清理空白格式后导入；本次未导入任何行")
                 # Valid OOXML may omit dimensions (including our published templates).
@@ -256,8 +350,6 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                 for index, row in enumerate(sheet.iter_rows(values_only=True), 1):
                     if strict_row_limit and index > strict_row_limit:
                         raise HTTPException(422, f"送货工作表“{sheet.title}”超过 {strict_row_limit} 行，请拆分文件后导入")
-                    if strict_item_limit and "item" in sheet.title.casefold() and index > MAX_IMPORT_ROWS:
-                        raise HTTPException(422, f"ITEM 工作表“{sheet.title}”超过 {MAX_IMPORT_ROWS} 行，请拆分或清理空白格式后导入")
                     if index > MAX_IMPORT_ROWS + 1 or len(row) > 256:
                         raise HTTPException(422, f"工作表“{sheet.title}”超过 5000 条明细或 256 列，请拆分或清理空白格式后导入；本次未导入任何行")
                     rows.append(list(row))
@@ -736,7 +828,7 @@ def _item_review_reason(row, item_no, quantity):
         return "来源表取消单区：核对是否已经下过纸箱采购单；不会自动取消正式订单"
     if row.get("schedule_section") == "SHIPPED":
         return "来源表已走货区：保留记录，不作为当前待下单需求"
-    if row.get("order_type") not in {"正单", "改单"}:
+    if row.get("order_type") not in TRACKED_TYPES:
         return f"{row.get('order_type') or '未标订单类型'}：待人工确认，不计入正单下单核对"
     if not row.get("contract_no") or not item_no:
         return "正单缺少合同号或产品编号，不能按相邻行或单独货号推断订单"
@@ -756,7 +848,7 @@ def _item_duplicate_reviews(rows, item_numbers, review_reasons):
     for duplicates in identities.values():
         if len(duplicates) > 1:
             for index in duplicates:
-                review_reasons[index] = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；可继续标记或按此下单"
+                review_reasons[index] = "合同、货号和 SO#/Reference 相同，待人工确认是否重复或分批；核实前暂停标记和下单"
 
 
 def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict[str, Any]:
@@ -784,9 +876,9 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
     mappings: list[dict[str, Any]] = []
     for name, rows, datemode in sheets:
         header = _header_mapping(rows, aliases)
-        required = {"contract_no", "order_type", "item_no", "quantity"}
-        if header is None or not required.issubset(header[1]):
-            raise HTTPException(422, f"ITEM 工作表“{name}”缺少合同号、订单类型、产品编号或数量表头，请检查统一模板")
+        identity_headers = {"contract_no", "item_no", "source_reference", "customer_po"}
+        if header is None or "quantity" not in header[1] or not identity_headers.intersection(header[1]):
+            raise HTTPException(422, f"ITEM 工作表“{name}”缺少数量或可识别的订单字段，请检查统一模板")
         index, mapping = header
         header_keys = [_header_key(value) for value in rows[index]]
         for field, names in aliases.items():
@@ -799,7 +891,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
             values = {field: _text(_cell(cells, mapping, field)) for field in mapping}
             section_label = _text(cells[0]) if cells else ""
             if section_label in {"取消单", "退单", "退货单", "已走货订单", "已送货订单", "已送货", "已走货", "待下单", "待下订单", "未下单订单"} and not any(
-                values.get(field) for field in ("contract_no", "source_reference", "item_no", "quantity")
+                values.get(field) for field in ("contract_no", "source_reference", "customer_po", "item_no", "quantity")
             ):
                 if section_label in {"取消单", "退单", "退货单"}:
                     section = "CANCELLED"
@@ -808,7 +900,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
                 else:
                     section = "PENDING"
                 continue
-            if not any(values.get(field) for field in ("contract_no", "source_reference", "item_no", "quantity", "order_type")):
+            if not any(values.get(field) for field in ("contract_no", "source_reference", "customer_po", "item_no", "quantity", "order_type")):
                 continue
             quantity = _number(_cell(cells, mapping, "quantity"))
             row: dict[str, Any] = {
@@ -834,7 +926,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]]) -> dict
         if reason:
             row.update(match_status="REVIEW_REQUIRED", suggestion=reason)
     return {"rows": result, "engine": "unified-item-header-mapping", "field_mappings": mappings,
-            "warnings": ["读取 ITEM 表的待下单、取消单和已走货分区；待下单区正单和改单参与下单核对，其他记录保留待确认。接单表不重复导入。",
+            "warnings": ["读取 ITEM 表的待下单、取消单和已走货分区；待下单区正单、正式PO、加单和改单参与下单核对，其他记录保留待确认。接单表不重复导入。",
                          "Contract No.、SO#/Reference、P/O#: 分别保留；SO 用于排期身份，下单客户 PO 只取原表 P/O#:，空白不以 SO 或相邻行补齐。",
                          "无年份、多阶段或无效日期保留原文并标记待确认，不猜测日期。"],
             "review_count": sum(row.get("match_status") == "REVIEW_REQUIRED" or row.get("date_review_required", False) for row in result)}
@@ -848,7 +940,7 @@ def _parse_weekly(filename: str, content: bytes) -> dict[str, Any]:
         # FULL claims completeness only for the documented ITEM layout. Keep
         # ignored, unfamiliar sheets explicit rather than guessing.
         unknown = [name for name, rows, _ in sheets if "item" not in name.casefold()
-            and name.strip() != "接单表"
+            and name.strip() not in {"接单表", "正单评审表"}
             and not any(marker in _header_key(name) for marker in ("说明", "示例", "instruction", "example"))]
         parsed["coverage_parse"] = {"version": 1, "unrecognized_sheets": unknown}
         if unknown:

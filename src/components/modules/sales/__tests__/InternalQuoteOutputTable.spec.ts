@@ -5,7 +5,7 @@ import type { OutputLayout } from '@/api/internalQuoteOutput'
 import type { RouteLocationNormalized } from 'vue-router'
 import { clearQuoteNavigationGuards, guardQuoteNavigation } from '@/features/internal-quote/navigationGuard'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), preview: vi.fn(), save: vi.fn(), applySavedSections: vi.fn(), leave: vi.fn(), update: vi.fn() }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), source: vi.fn(), preview: vi.fn(), save: vi.fn(), applySavedSections: vi.fn(), leave: vi.fn(), update: vi.fn() }))
 vi.mock('@/api/internalQuoteOutput', () => ({ internalQuoteOutputApi: mocks }))
 vi.mock('@/stores/internalQuoteDesk', () => ({ useInternalQuoteDeskStore: () => mocks }))
 vi.mock('vue-router', () => ({ onBeforeRouteLeave: mocks.leave, onBeforeRouteUpdate: mocks.update }))
@@ -36,7 +36,7 @@ describe('output table source editing', () => {
   it('groups old-formula warnings, preserves real missing-data warnings and links to the current product recovery', async () => {
     mocks.get.mockResolvedValueOnce({ ...layout(), quote_price_hkd: null, warnings: [
       ...['工程部', '啤机部'].map(section_name => ({ code: 'formula_outdated', section_name, message: section_name + '：计算公式待更新，当前合计不完整。' })),
-      { code: 'section_incomplete', message: '喷油部：油漆单价待填写，当前合计不完整。' },
+      { code: 'section_incomplete', section_code: 'painting', section_name: '喷油部', message: '喷油部：油漆单价待填写，当前合计不完整。' },
     ] })
     const wrapper = await start()
     await wrapper.setProps({ collaborationRoute: '/quote-1/collaboration?factory=huakang-b' })
@@ -45,6 +45,7 @@ describe('output table source editing', () => {
     expect(wrapper.get('.output-formula-notice').text()).toContain('工程部、啤机部')
     expect(wrapper.text()).not.toContain('计算公式待更新')
     expect(wrapper.get('.output-error').text()).toContain('油漆单价待填写')
+    expect(wrapper.get('.output-warning a').attributes('href')).toBe('/quote-1/collaboration?factory=huakang-b&outputSection=painting')
     expect(wrapper.get('.output-formula-link').attributes('href')).toBe('/quote-1/collaboration?factory=huakang-b&formulaRecovery=1')
     expect(wrapper.get('.output-total-bar').text()).not.toContain('HKD 1.5000')
     expect(mocks.save).not.toHaveBeenCalled()
@@ -52,6 +53,7 @@ describe('output table source editing', () => {
     await wrapper.get('[data-cell="D20"] button').trigger('click')
     await wrapper.get('input[aria-label="原始单价 RMB"]').setValue('.8')
     expect(wrapper.find('.output-formula-link').exists()).toBe(false)
+    expect(wrapper.find('.output-warning a').exists()).toBe(false)
     expect(wrapper.text()).toContain('请先保存表格修改，再前往重算')
   })
 
@@ -68,50 +70,77 @@ describe('output table source editing', () => {
     expect(wrapper.get('.output-total-bar').text()).toContain('HKD 1.5000')
   })
 
-  it('shows the main quotation while originals load and preserves a newer live price preview', async () => {
-    let finish!: (value: OutputLayout) => void
-    mocks.get.mockResolvedValueOnce({ ...layout(), source_workbooks_pending: true })
-      .mockReturnValueOnce(new Promise<OutputLayout>(resolve => { finish = resolve }))
+  const file = { id: 'f1', file_name: '原表.xlsx', department: 'engineering', sha256: 'abc' }
+  const source = { sha256: file.sha256, sheets: [
+    { name: '部件', source: file, widths: [100], rows: [] },
+    { name: '费用', source: file, widths: [100], rows: [] },
+  ] }
+  const fileButton = (wrapper: Awaited<ReturnType<typeof start>>, label: string) =>
+    wrapper.findAll('.output-tabs button').find(b => b.text() === label)!
+
+  it('distinguishes identically named originals by department and upload order', async () => {
+    const second = { ...file, id: 'another', sha256: 'def' }
+    const painting = { ...file, id: 'paint', department: 'painting', sha256: 'ghi' }
+    mocks.get.mockResolvedValueOnce({ ...layout(), source_workbooks: [file, painting, second] })
+    mocks.source.mockResolvedValueOnce({ ...source, sha256: second.sha256 })
     const wrapper = await start()
-    expect(wrapper.find('[data-cell="D20"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('正在读取原始报价表')
-    expect(mocks.get).toHaveBeenNthCalledWith(1, 'quote-1', false)
+    expect(fileButton(wrapper, '原表.xlsx · 工程部')).toBeDefined()
+    expect(fileButton(wrapper, '原表.xlsx · 喷油部')).toBeDefined()
+    await fileButton(wrapper, '原表.xlsx · 工程部（2）').trigger('click')
+    expect(mocks.source).toHaveBeenCalledWith('quote-1', second.id)
+  })
+
+  it('loads only the requested original, reuses it, and preserves the unsaved price', async () => {
+    let finish!: (value: typeof source) => void
+    mocks.get.mockResolvedValueOnce({ ...layout(), source_workbooks: [file] })
+    mocks.source.mockReturnValueOnce(new Promise<typeof source>(resolve => { finish = resolve }))
+    const wrapper = await start()
+    expect(mocks.source).not.toHaveBeenCalled()
     await wrapper.get('[data-cell="D20"] button').trigger('click')
     await wrapper.get('input[aria-label="原始单价 RMB"]').setValue('.8')
     mocks.preview.mockResolvedValueOnce({ ...layout(), quote_price_hkd: '2.8', preview: true })
+    await fileButton(wrapper, file.file_name).trigger('click')
+    expect(wrapper.text()).toContain('正在读取所选原表')
+    expect(mocks.source).toHaveBeenCalledWith('quote-1', file.id)
     await vi.advanceTimersByTimeAsync(700)
-    finish({ ...layout(), sheets: [...layout().sheets, { name: '供应商原表', source: { file_name: '原表.xlsx', department: 'engineering' }, widths: [100], rows: [] }] })
+    finish(source)
     await flushPromises()
-    expect(wrapper.text()).toContain('供应商原表')
+    await fileButton(wrapper, '费用').trigger('click')
+    expect(fileButton(wrapper, '费用').attributes('aria-pressed')).toBe('true')
+    await fileButton(wrapper, '报价明细').trigger('click')
     expect(wrapper.text()).toContain('HKD 2.8000')
     expect(wrapper.get('[data-testid="save-output-table"]').attributes('disabled')).toBeUndefined()
-    expect((wrapper.get('input[aria-label="原始单价 RMB"]').element as HTMLInputElement).value).toBe('.8')
+    await fileButton(wrapper, file.file_name).trigger('click')
+    expect(mocks.source).toHaveBeenCalledTimes(1)
+    expect(mocks.get).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the quotation available when original-sheet loading fails and allows retry', async () => {
-    mocks.get.mockResolvedValueOnce({ ...layout(), source_workbooks_pending: true }).mockRejectedValueOnce(new Error('原表暂不可用'))
+  it('can retry an original without fetching the quotation again', async () => {
+    mocks.get.mockResolvedValueOnce({ ...layout(), source_workbooks: [file] })
+    mocks.source.mockRejectedValueOnce(new Error('暂不可用')).mockResolvedValueOnce(source)
     const wrapper = await start()
-    expect(wrapper.find('[data-cell="D20"]').exists()).toBe(true)
+    await fileButton(wrapper, file.file_name).trigger('click')
+    await flushPromises()
     expect(wrapper.text()).toContain('HKD 1.5000')
-    expect(wrapper.text()).toContain('重试读取原表')
-    mocks.get.mockResolvedValueOnce(layout())
     await wrapper.findAll('button').find(b => b.text() === '重试读取原表')!.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).not.toContain('原始报价表读取失败')
+    expect(wrapper.text()).not.toContain('原表读取失败')
+    expect(mocks.get).toHaveBeenCalledTimes(1)
   })
 
-  it('discards old original sheets after switching products', async () => {
-    let finish!: (value: OutputLayout) => void
-    mocks.get.mockResolvedValueOnce({ ...layout(), source_workbooks_pending: true })
-      .mockReturnValueOnce(new Promise<OutputLayout>(resolve => { finish = resolve }))
+  it('discards a late original from the previous product', async () => {
+    let finish!: (value: typeof source) => void
+    mocks.get.mockResolvedValueOnce({ ...layout(), source_workbooks: [file] })
+    mocks.source.mockReturnValueOnce(new Promise<typeof source>(resolve => { finish = resolve }))
     const wrapper = await start()
-    mocks.get.mockResolvedValueOnce({ ...layout(), quote_id: 'quote-2', base_token: 'b'.repeat(64), version_label: 'B-V1' })
+    await fileButton(wrapper, file.file_name).trigger('click')
+    mocks.get.mockResolvedValueOnce({ ...layout(), quote_id: 'quote-2', version_label: 'B-V1' })
     await wrapper.setProps({ quoteId: 'quote-2' })
     await flushPromises()
-    finish({ ...layout(), sheets: [{ name: '旧产品原表', source: { file_name: '旧产品.xlsx', department: 'engineering' }, widths: [], rows: [] }] })
+    finish(source)
     await flushPromises()
     expect(wrapper.text()).toContain('B-V1')
-    expect(wrapper.text()).not.toContain('旧产品原表')
+    expect(wrapper.text()).not.toContain(file.file_name)
   })
 
   it('opens adopted cost controls, sends a single pricing mode and refreshes the target gap', async () => {

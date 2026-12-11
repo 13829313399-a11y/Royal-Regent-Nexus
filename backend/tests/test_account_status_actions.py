@@ -19,7 +19,9 @@ def test_direct_stop_and_restore_revoke_sessions_and_preserve_sources(client, mo
         confirm(client, target)
     monkeypatch.setattr(importlib.import_module('app.core.config').settings, 'iam_identity_writes_enabled', False)
     browser = TestClient(client.app)
-    login(browser, 'status-target')
+    assert browser.post('/api/auth/login', json={
+        'username': 'status-target', 'password': '123456', 'keep_signed_in': True,
+    }).status_code == 200
     before = client.get(f'/api/system/users/{target}/identity').json()
     stopped = client.patch(f'/api/system/users/{target}/status', json={'status': 'suspended'})
     assert stopped.status_code == 200, stopped.text

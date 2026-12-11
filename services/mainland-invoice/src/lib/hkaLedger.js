@@ -47,6 +47,7 @@ export function computeHkaLedgerFills(parsed, lwb, months = null) {
   }
   const cancelled = new Set((parsed.warnings || []).filter((w) => w.type === 'cancelled' && w.invNo).map((w) => w.invNo))
 
+  const reviewRows = []
   const fills = []        // { sheet, row(1-based), J, K, L, kType }
   const amtMismatch = []  // 金额不符（>0.01），已按系统值回填
   const dateMismatch = [] // 日期不符，已按系统（记录）日期回填
@@ -117,7 +118,7 @@ export function computeHkaLedgerFills(parsed, lwb, months = null) {
         stat[sn].fuzzy++
         noMismatch.push(
           `面单「${sn}」第${m.row}行 票号 ${m.no} ↔ 记录「${hit.sheet}」第${hit.row}行 票号 ${hit.invNo}：金额对得上（${fmtAmt(m.leftUsd)}×0.967≈${fmtAmt(hkaInvoiceTotal(hit))}），票号疑似笔误，已照面单票号填充，请人工核对哪边写错`)
-        doFill(m, hit)
+        doFill(m, hit, true)
       } else {
         notInSys.push(
           `${m.no}（面单「${sn}」第${m.row}行，${fmtDate(m.leftDate)}，金额 ${m.leftUsd ?? '?'}）——系统 ${month} 月没有这张票${cancelled.has(m.no) ? '（记录在案：该票已标记取消发票）' : ''}`)
@@ -130,7 +131,7 @@ export function computeHkaLedgerFills(parsed, lwb, months = null) {
       onlySys.push(`${no}（记录「${inv.sheet}」第${inv.row}行，${fmtDate(inv.date)}，票面 ${fmtAmt(hkaInvoiceTotal(inv))}）——面单 ${month} 月没有这一行`)
     }
 
-    function doFill(m, inv) {
+    function doFill(m, inv, fuzzy = false) {
       const sysTotal = hkaInvoiceTotal(inv)
       if (m.leftUsd != null && Math.abs(sysTotal - m.leftUsd * 0.967) > 0.01)
         amtMismatch.push(
@@ -139,13 +140,18 @@ export function computeHkaLedgerFills(parsed, lwb, months = null) {
         dateMismatch.push(
           `${m.no}：面单「${sn}」第${m.row}行 日期 ${fmtDate(m.leftDate)} ↔ 记录 ${fmtDate(inv.date)}（记录「${inv.sheet}」第${inv.row}行）——已按记录日期回填，请人工核对`)
       fills.push({ sheet: sn, row: m.row, J: inv.date ?? m.leftDate, K: m.noRaw, L: sysTotal })
+      reviewRows.push({
+        sheet: sn, row: m.row, invoiceNo: m.no, status: 'generated',
+        leftUsd: m.leftUsd, total: sysTotal, amount: sysTotal, needsReview: fuzzy,
+        reason: fuzzy ? `按金额匹配源票 ${inv.invNo}，请核对票号` : '取生成票合计',
+      })
       stat[sn].filled++
       stat[sn].exact++
     }
   }
   // exact 计数里不含模糊配对（fuzzy 单独计）
   for (const sn of Object.keys(stat)) stat[sn].exact -= stat[sn].fuzzy
-  return { fills, stat, amtMismatch, dateMismatch, noMismatch, notInSys, onlySys, wrongMonth }
+  return { fills, stat, reviewRows, amtMismatch, dateMismatch, noMismatch, notInSys, onlySys, wrongMonth }
 }
 
 const fmtAmt = (x) => (x == null ? '?' : (+x).toFixed(4))

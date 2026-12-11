@@ -1,0 +1,16 @@
+# Append to the API's existing release configuration only after verifying the private volume.
+services:
+  api:
+    environment:
+      IQC_ARCHIVE_DIR: /app/backend/private/supplier-quality
+    volumes:
+      - type: volume
+        source: supplier-quality-archive
+        target: /app/backend/private/supplier-quality
+        volume:
+          nocopy: true
+
+volumes:
+  supplier-quality-archive:
+    external: true
+    name: royal-regent-nexus_supplier-quality-archive

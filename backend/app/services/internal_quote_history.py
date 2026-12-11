@@ -501,4 +501,7 @@ def seed_history_product(db, quote, product, sources, initial_payloads, snapshot
         if isinstance(value, list):
             return [replace_ids(item) for item in value]
         return replacements.get(value, value) if isinstance(value, str) else value
+    if whole and "engineering" in payloads:
+        from app.services.internal_quote_artifacts import copy_edu_bom_sources
+        copy_edu_bom_sources(db, whole.quote.id, quote, payloads["engineering"], replacements, user)
     return {code: canonical_json(replace_ids(value)) for code, value in payloads.items()}, evidence, required

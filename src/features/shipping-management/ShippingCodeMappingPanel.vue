@@ -4,6 +4,7 @@ import { Download, Info, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } fr
 import { exportCodeMappingRows, fetchMappingYear, importCodeMappingFile } from '@/api/shippingMail'
 
 import { isShippingFactory, shippingFactoryProfiles } from './contracts'
+import { downloadBlob } from './downloadBlob'
 import ShippingMappingPreview from './ShippingMappingPreview.vue'
 import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
 
@@ -221,7 +222,7 @@ onMounted(() => {
 onBeforeUnmount(() => window.removeEventListener('storage', onRowsStored))
 
 const showExport = ref(false)
-const exportPreview = ref<{ path: string; filename: string; rows: CodeRow[] } | null>(null)
+const exportPreview = ref<{ filename: string; rows: CodeRow[] } | null>(null)
 const exportYear = ref('')
 const exportMonth = ref('')
 const exportDay = ref('')
@@ -232,6 +233,13 @@ const addForm = reactive({
   gross: '', net: '', volume: '', port: '盐田', note: '',
 })
 const addSaving = ref(false)
+
+const showEdit = ref(false)
+const editingRow = ref<CodeRow | null>(null)
+const editForm = reactive({
+  code: '', name: '', customer: '', perCarton: '', category: '',
+  gross: '', net: '', volume: '', port: '', note: '',
+})
 
 function openAdd() {
   Object.assign(addForm, { code: '', name: '', customer: '', perCarton: '', category: '塑胶', gross: '', net: '', volume: '', port: '盐田', note: '' })
@@ -284,16 +292,71 @@ async function exportRows() {
     : ''
   const sourceRows = prefix ? filteredRows.value.filter((row) => String(row.date || '').startsWith(prefix)) : filteredRows.value
   try {
-    const result = await exportCodeMappingRows(props.factoryId, prefix, sourceRows as unknown as Array<Record<string, unknown>>)
+    const { blob, filename } = await exportCodeMappingRows(props.factoryId, prefix, sourceRows as unknown as Array<Record<string, unknown>>)
+    const saved = await downloadBlob(blob, filename)
     showExport.value = false
-    exportPreview.value = { path: result.path, filename: result.filename, rows: [...sourceRows] }
-    emit('notify', `已导出 ${result.count} 条货号映射到 ${result.path}`)
+    exportPreview.value = { filename, rows: [...sourceRows] }
+    emit('notify', saved)
   } catch (error) {
     emit('notify', `导出失败：${String(error)}`)
   }
 }
-function preview(title: string) {
-  emit('notify', `界面预览：${title}尚未接入后端接口。`)
+function openEdit(row: CodeRow) {
+  editingRow.value = row
+  Object.assign(editForm, {
+    code: row.code,
+    name: row.name === '-' ? '' : row.name,
+    customer: row.customer === '-' ? '' : row.customer,
+    perCarton: row.perCarton === '-' ? '' : row.perCarton,
+    category: row.category === '-' ? '' : row.category,
+    gross: row.gross === '-' ? '' : row.gross,
+    net: row.net === '-' ? '' : row.net,
+    volume: row.volume === '-' ? '' : row.volume,
+    port: row.port === '-' ? '' : (row.port || ''),
+    note: row.note === '-' ? '' : row.note,
+  })
+  showEdit.value = true
+}
+
+function saveEdit() {
+  const original = editingRow.value
+  const code = editForm.code.trim()
+  if (!original) return
+  if (!code) {
+    emit('notify', '请填写货号')
+    return
+  }
+  const edited: CodeRow = {
+    ...original,
+    code,
+    name: editForm.name.trim() || '-',
+    perCarton: editForm.perCarton.trim() || '-',
+    category: editForm.category.trim() || '塑胶',
+    note: editForm.note.trim() || '-',
+    gross: editForm.gross.trim() || '-',
+    net: editForm.net.trim() || '-',
+    volume: editForm.volume.trim() || '-',
+    customer: editForm.customer.trim() || '-',
+    port: editForm.port.trim() || '-',
+    status: '已同步',
+    tone: 'blue',
+  }
+  const custom = loadCustomRows(props.factoryId)
+  const originalKey = rowKey(original)
+  const customIndex = custom.findIndex(row => rowKey(row) === originalKey)
+  if (customIndex >= 0) {
+    custom[customIndex] = edited
+  } else {
+    const deleted = new Set([...loadDeletedKeys(props.factoryId), originalKey, legacyRowKey(original)])
+    if (!storeMappingData(deletedMappingKey(props.factoryId), [...deleted])) return
+    custom.unshift(edited)
+  }
+  if (!storeMappingData(CUSTOM_KEY, custom)) return
+  customRows.value = loadCustomRows(props.factoryId)
+  deletedKeys.value = new Set(loadDeletedKeys(props.factoryId))
+  mergeRows()
+  showEdit.value = false
+  emit('notify', `已更新货号映射 ${code}`)
 }
 
 function applySearch() {
@@ -423,11 +486,7 @@ function reset() {
               <th scope="col" class="w-9 px-2 py-2 text-center">
                 <input type="checkbox" aria-label="全选当前页" :checked="allPageSelected" :indeterminate="somePageSelected && !allPageSelected" @change="togglePage">
               </th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">日期</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">合同号</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">备案货号</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">柜型/T车</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">数量</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">箱数</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">每箱个数</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">玩具类别</th>
@@ -437,15 +496,7 @@ function reset() {
               <th scope="col" class="whitespace-nowrap px-2 py-2">来源</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">国家</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">客户</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">运输公司</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">车牌号</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">车次</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">柜型</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">柜号</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">封条号</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">港口</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">表格</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2">状态</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">操作</th>
             </tr>
           </thead>
@@ -454,11 +505,7 @@ function reset() {
               <td class="px-2 py-2 text-center">
                 <input type="checkbox" :aria-label="`选择 ${row.code}`" :checked="selectedKeys.includes(rowKey(row))" @change="toggleRow(row)">
               </td>
-              <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{ row.date || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-700">{{ row.contractNo || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2 font-semibold tabular-nums text-emerald-800">{{ row.code }}</td>
-              <td class="max-w-[180px] truncate px-2 py-2 text-slate-600" :title="row.mode">{{ modeLabel(row) }}</td>
-              <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-600">{{ row.quantity || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-600">{{ row.cartons || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-600">{{ row.perCarton }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.category }}</td>
@@ -470,13 +517,6 @@ function reset() {
               </td>
               <td class="whitespace-nowrap px-2 py-2 text-slate-700">{{ row.country || '-' }}</td>
               <td class="max-w-[140px] truncate px-2 py-2 text-slate-700" :title="row.customer">{{ row.customer }}</td>
-              <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.transport || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{ row.plate || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.trip || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.containerType || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{ row.containerNo || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{ row.sealNo || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.port || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-1 text-center">
                 <button
                   type="button"
@@ -486,15 +526,10 @@ function reset() {
                   @click="viewedRow = row"
                 >查看</button>
               </td>
-              <td class="whitespace-nowrap px-2 py-2">
-                <span class="inline-flex items-center gap-1.5 text-[11px] text-slate-600">
-                  <span class="size-1.5 rounded-full" :class="statusDot[row.tone]" aria-hidden="true" />
-                  {{ row.status }}
-                </span>
-              </td>
+              
               <td class="whitespace-nowrap px-2 py-2 text-right">
                 <div class="inline-flex items-center gap-2">
-                  <button type="button" class="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="preview(`编辑货号映射 ${row.code}`)">编辑</button>
+                  <button type="button" class="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="openEdit(row)">编辑</button>
                   <button type="button" class="text-[11px] font-semibold text-rose-500 hover:text-rose-700" @click="deleteRows([rowKey(row)])">删除</button>
                 </div>
               </td>
@@ -522,7 +557,7 @@ function reset() {
         <div class="flex items-center justify-between border-b border-slate-100 px-4 py-3">
           <div>
             <h3 class="text-[14px] font-bold text-emerald-950">导出表格预览</h3>
-            <p class="mt-0.5 break-all text-[11px] text-slate-500">{{ exportPreview.path }}</p>
+            <p class="mt-0.5 break-all text-[11px] text-slate-500">{{ exportPreview.filename }}</p>
           </div>
           <button type="button" class="text-slate-400 hover:text-slate-600" @click="exportPreview = null">关闭</button>
         </div>
@@ -612,6 +647,31 @@ function reset() {
         <div class="mt-4 flex justify-end gap-2">
           <button type="button" class="h-8 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="showAdd = false">取消</button>
           <button type="button" class="h-8 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="addSaving" @click="saveAdd">保存</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="showEdit" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="showEdit = false">
+      <div class="w-full max-w-lg rounded-xl bg-white p-4 shadow-xl" role="dialog" aria-label="编辑货号映射">
+        <div class="flex items-center justify-between">
+          <h3 class="text-[14px] font-bold text-emerald-950">编辑货号映射</h3>
+          <button type="button" class="text-slate-400 hover:text-slate-600" @click="showEdit = false">关闭</button>
+        </div>
+        <p class="mt-1 text-[11px] text-slate-500">保存后会覆盖当前行的映射值，并用于后续导出。</p>
+        <div class="mt-3 grid gap-2 sm:grid-cols-2">
+          <label class="text-[11px] text-slate-500">备案货号 *<input v-model="editForm.code" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">货名<input v-model="editForm.name" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">客户<input v-model="editForm.customer" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">每箱个数<input v-model="editForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">类别<input v-model="editForm.category" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">港口<input v-model="editForm.port" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">每箱毛重<input v-model="editForm.gross" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">每箱净重<input v-model="editForm.net" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">体积<input v-model="editForm.volume" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">备注<input v-model="editForm.note" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+        </div>
+        <div class="mt-4 flex justify-end gap-2">
+          <button type="button" class="h-8 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="showEdit = false">取消</button>
+          <button type="button" class="h-8 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white" @click="saveEdit">保存</button>
         </div>
       </div>
     </div>

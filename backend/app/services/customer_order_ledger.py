@@ -1,7 +1,7 @@
 """Order ledger operations. Existing PO parsers and workbook writers are reused unchanged."""
 from copy import deepcopy
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 import json
 import re
@@ -423,13 +423,318 @@ def _seasons_parser_replay_fields(db, row, line, sources):
             and line.data.get(key) == legacy[key]}
 
 
+def _goliath_parser_replay_fields(db, row, line, sources):
+    """Recognize only a source-proven customer-PO extraction correction."""
+    if line.factory_id != 'huadeng' or line.customer_code != 'goliath':
+        return set()
+    legacy, current = row.get('_goliath_legacy_po_no'), row.get('_goliath_source_po_no')
+    if (not isinstance(legacy, str) or not isinstance(current, str) or not current
+            or legacy == current or row.get('po_no') != current or line.data.get('po_no') != legacy):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    current_name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not original_name or current_name != original_name:
+        return set()
+    if not any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_goliath_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources):
+        return set()
+    return {'po_no'}
+
+
+def _disney_parser_replay_fields(db, row, line, sources):
+    """Previously omitted USD facts from the same PO are not another order."""
+    if line.factory_id not in {'huaxing', 'huakang-d'} or line.customer_code != 'disney':
+        return set()
+    prices = row.get('_disney_source_prices')
+    if (not isinstance(prices, dict) or not prices.get('unit_price_usd')
+            or any(row.get(k) != v for k, v in prices.items())
+            or any(line.data.get(k) not in (None, '') for k in ('unit_price_usd', 'amount_usd'))
+            or any(line.data.get(k) != prices.get(k) for k in ('unit_price_hkd', 'amount_hkd'))):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    current_name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not original_name or original_name != current_name:
+        return set()
+    if not any(source.kind != 'schedule' and source.file_name == original_name
+               and source.sha256 == row.get('_disney_source_sha256')
+               and db.get(LineSource, (line.id, source.id)) is not None for source in sources):
+        return set()
+    return {'unit_price_usd', 'amount_usd'}
+
+
+def _maxx_parser_replay_fields(db, row, line, sources):
+    """Newly recognized original USD facts do not create another MAXX order."""
+    if (line.factory_id, line.customer_code) != ('huaxing', 'maxx'):
+        return set()
+    prices = row.get('_maxx_source_usd_prices') or {}
+    missing = {field for field in ('unit_price_usd', 'amount_usd')
+               if prices.get(field) and row.get(field) == prices[field] and line.data.get(field) in (None, '')}
+    return missing if missing and _same_named_po_source(db, line, row, sources) else set()
+
+
+def _360_price_reference_replay_fields(db, row, line, sources):
+    if (line.factory_id, line.customer_code) != ('huakang-a', '360'):
+        return set()
+    if not row.get('po_price_source') or not isinstance(row.get('po_price_values'), dict):
+        return set()
+    original_name = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    current_name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not original_name or original_name != current_name:
+        return set()
+    # Source IDs are looked up by the submitted bytes' SHA256 and document kind.
+    # Batch intake links every supplied file to the row. Names therefore have
+    # to identify a single original on both the new and historical sides.
+    incoming = {source.id for source in sources if source.kind != 'schedule' and source.file_name == current_name}
+    if len(incoming) != 1:
+        return set()
+    linked = set(db.scalars(select(Source.id).join(LineSource, LineSource.source_id == Source.id).where(
+        LineSource.line_id == line.id, Source.kind != 'schedule', Source.file_name == original_name,
+    )))
+    if linked != incoming:
+        return set()
+    return {'po_price_source', 'po_price_values'}
+
+
+def _same_named_po_source(db, line, row, sources, *, kind=None):
+    name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    previous = str(line.data.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+    if not name or name != previous:
+        return False
+    incoming = {source.sha256 for source in sources if source.kind != 'schedule'
+                and (kind is None or source.kind == kind) and source.file_name == name}
+    if len(incoming) != 1:
+        return False
+    linked = set(db.scalars(select(Source.sha256).join(LineSource, LineSource.source_id == Source.id).where(
+        LineSource.line_id == line.id, Source.kind == kind if kind else Source.kind != 'schedule',
+        Source.file_name == name,
+    )))
+    return linked == incoming
+
+
+_JAKKS_PRICE_FIELDS = ('unit_price_usd', 'amount_usd', 'unit_price_hkd', 'amount_hkd')
+
+
+def _jakks_row_has_manual_override(controls, row_id):
+    if controls is None:
+        return False
+    if not isinstance(controls, dict):
+        return True
+    overrides = controls.get('manual_overrides')
+    if overrides is None or overrides == []:
+        return False
+
+    def valid_id(value):
+        return isinstance(value, str) and bool(value) and value == value.strip()
+
+    if not isinstance(overrides, list) or not valid_id(row_id):
+        return True
+    # Archived controls describe the whole batch. A missing row ID cannot
+    # prove which order was edited.
+    return any(not isinstance(item, dict) or not valid_id(item.get('row_id')) or item['row_id'] == row_id
+               for item in overrides)
+
+
+def _same_jakks_legacy_prices(row, old, qty):
+    from .customer_order_unified import _number
+
+    def same_price(key):
+        before, after = old.get(key), row.get(key)
+        if before in (None, '') or after in (None, ''):
+            return before in (None, '') and after in (None, '')
+        amount = _number(before)
+        return amount is not None and amount == _number(after)
+
+    if all(same_price(key) for key in _JAKKS_PRICE_FIELDS):
+        return True
+    if (any(old.get(key) not in (None, '') for key in _JAKKS_PRICE_FIELDS[:2])
+            or row.get('_huadeng_source_currency') != 'USD' or row.get('_po_price_applied')
+            or set(row.get('_schedule_price_fields') or ()) & set(_JAKKS_PRICE_FIELDS)):
+        return False
+
+    usd, amount_usd, hkd, amount_hkd = (_number(row.get(key)) for key in _JAKKS_PRICE_FIELDS)
+    cents = Decimal('0.01')
+    if usd is None or amount_usd is None:
+        return False
+    try:
+        if (qty * usd).quantize(cents, rounding=ROUND_HALF_UP) != amount_usd:
+            return False
+        if hkd is not None or amount_hkd is not None:
+            origin = (row.get('lineage') or {}).get('unit_price_hkd') or ''
+            if (not origin.startswith('原单USD单价 · 按接单表P1汇率换算') or hkd is None or amount_hkd is None
+                    or (qty * hkd).quantize(cents, rounding=ROUND_HALF_UP) != amount_hkd):
+                return False
+    except InvalidOperation:
+        return False
+    # Before Line# was exposed, Jakks stored only the fixed-rate conversion.
+    # Reproduce that writer's float rounding to prove both stored HKD fields.
+    original_usd = float(usd)
+    old_hkd = Decimal(str(round(original_usd * 7.75, 6)))
+    old_amount = Decimal(str(round(float(qty) * original_usd * 7.75, 2)))
+    return _number(old.get('unit_price_hkd')) == old_hkd and _number(old.get('amount_hkd')) == old_amount
+
+
+def _jakks_legacy_so_replay(db, row, data, sources, qty, current_line):
+    """Claim a source-proven legacy row without changing its stored reference."""
+    base = str(row.get('confirmation_no') or '').strip()
+    source_line = str(row.get('source_line_no') or '').strip()
+    if (not qty or not base or not source_line or row.get('reference_no') != f'{base}-{source_line}'
+            or row.get('_jakks_supplementary') or row.get('order_type') == '补充合同'
+            or not all(row.get(key) for key in ('contract_no', 'po_no', 'product_no', 'requested_ship_date'))):
+        return None
+    modern_identity = identity_for(row, 'jakks')
+    claim_key = digest(['jakks-legacy-so-replay', modern_identity, row['contract_no'], row['po_no']])
+    claim = db.get(Identity, ('huadeng', 'jakks', claim_key))
+    if current_line is not None and (
+        claim is None or _same_named_po_source(db, current_line, row, sources, kind='formal')
+    ):
+        return None
+    product = str(row['product_no']).strip().casefold()
+    candidates = db.scalars(select(Line).where(
+        Line.factory_id == 'huadeng', Line.customer_code == 'jakks',
+        func.lower(func.trim(Line.reference_no)) == base.casefold(),
+        func.lower(func.trim(Line.product_no)) == product,
+    ).with_for_update().execution_options(populate_existing=True)).all()
+    if not candidates:
+        return None
+
+    ignored = IMPORT_METADATA_FIELDS | {
+        'reference_no', 'confirmation_no', 'source_line_no', 'quantity', 'order_type', *_JAKKS_PRICE_FIELDS,
+    }
+    matches = []
+    for line in candidates:
+        old = line.data
+        if (old.get('source_kind') != 'formal'
+                or _jakks_row_has_manual_override(old.get('import_controls'), old.get('id'))
+                or old.get('reference_no') != line.reference_no
+                or old.get('confirmation_no') not in (None, '', base) or old.get('source_line_no')
+                or old.get('order_type') not in (row.get('order_type'), None, '')
+                or (old.get('order_type') in (None, '') and row.get('order_type') not in (None, '', '正单'))
+                or line.quantity != qty
+                or any(old.get(key) != data.get(key) and (old.get(key), data.get(key)) not in ((None, ''), ('', None))
+                       for key in (old.keys() | data.keys()) - ignored)
+                or not _same_named_po_source(db, line, row, sources, kind='formal')
+                or not _same_jakks_legacy_prices(row, old, qty)):
+            continue
+        matches.append(line)
+    if len(matches) > 1 or claim is not None and len(matches) == 1 and claim.line_id != matches[0].id:
+        raise HTTPException(409, f'Jakks {base} / {row["product_no"]} 对应多条旧台账记录，请核对原 PO 行号。')
+    if not matches:
+        return None
+
+    line = matches[0]
+    old_identity = identity_for({**row, 'reference_no': base}, 'jakks')
+    aliases = set(db.scalars(select(Identity.identity_key).where(
+        Identity.factory_id == 'huadeng', Identity.customer_code == 'jakks', Identity.line_id == line.id,
+    )))
+    if aliases - {old_identity, line.identity_key, claim_key}:
+        raise HTTPException(409, f'Jakks {base} / {row["product_no"]} 的旧台账已关联其他原 PO 行，请核对后重传。')
+    if claim is None:
+        db.add(Identity(factory_id='huadeng', customer_code='jakks', identity_key=claim_key, line_id=line.id))
+        db.flush()
+    return line
+
+
+def _barter_previous_parser_line(db, row, data, sources, controls, qty):
+    if (row.get('product_no'), row.get('product_name_en')) != ('87292', 'AF QUICK DRAW'):
+        return None
+    if not qty or not row.get('reference_no') or controls.get('manual_overrides'):
+        return None
+    line = resolve_existing_line(db, 'huaxing', 'barter', {**row, 'product_no': '88292'})
+    if not line or line.product_no != '88292' or line.quantity != qty:
+        return None
+    old = line.data
+    if (old.get('product_no') != '88292' or data.get('source_kind') != old.get('source_kind')
+            or (old.get('import_controls') or {}).get('manual_overrides')):
+        return None
+    allowed = {'product_no'}
+    date_code = row.get('date_code')
+    date_code_lineage = (row.get('lineage') or {}).get('date_code')
+    if (old.get('date_code') in ('', None) and date_code
+            and (date_code == row.get('_barter_source_date_code')
+                 or date_code_lineage == '当前排期同合同/同产品唯一日期码；原单未可靠识别')):
+        allowed.add('date_code')
+    if (not data.get('packaging') and (old.get('lineage') or {}).get('packaging')
+            == '河源业务统一排期 · 货号 88292 唯一历史值'):
+        allowed.add('packaging')
+    if any(data.get(key) != old.get(key) for key in (data.keys() | old.keys()) - IMPORT_METADATA_FIELDS - allowed):
+        return None
+    return line if _same_named_po_source(db, line, row, sources) else None
+
+
+def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields):
+    previous_controls = line.data.get('import_controls') or {}
+    if bool(previous_controls.get('ledger_only')) == bool(controls.get('ledger_only')):
+        return False
+    # Keep conflicting facts and explicit corrections subject to the ordinary
+    # variant rules. Missing schedule-derived data must not duplicate quantity.
+    edited = {
+        item['field'] for stored, row_id in ((controls, row['id']), (previous_controls, line.data.get('id')))
+        for item in stored.get('manual_overrides', []) if item['row_id'] == row_id
+    }
+    if 'carton_count' in changed_fields and line.customer_code == 'zuru' and row.get('_zuru_source_boxes'):
+        from .customer_order_unified import _number
+        printed, qty, outer = (_number(row.get(key)) for key in (
+            '_zuru_source_boxes', '_zuru_source_quantity', '_zuru_source_outer'))
+        source_only, schedule = (row, line.data) if controls.get('ledger_only') else (line.data, row)
+        if (qty is not None and outer and outer > 0 and not edited & {'quantity', 'units_per_carton', 'carton_count'}
+                and _number(source_only.get('carton_count')) == printed and _number(schedule.get('carton_count')) in {
+                    qty / outer, (qty / outer).to_integral_value(rounding='ROUND_CEILING'),
+                }):
+            changed_fields = [field for field in changed_fields if field != 'carton_count']
+    for field in changed_fields:
+        if field in edited or (field != 'price_details_text' and row.get(field) not in ('', None)
+                               and line.data.get(field) not in ('', None)):
+            return False
+    return _same_named_po_source(db, line, row, sources)
+
+
+def _same_huakang_c_layout_replay(db, line, data, sources, controls):
+    """The same original PO can use a blank reference in its review copy."""
+    if line.factory_id != "huakang-c" or line.customer_code not in {"index", "jazwares", "strottman"}:
+        return False
+    from .customer_order_huakang_c import get_huakang_c_customer_mapping
+    from .customer_order_unified import TARGET_TEMPLATE
+
+    previous = line.data
+    spec = get_huakang_c_customer_mapping(line.customer_code)
+    legacy, unified = previous, data
+    if previous.get("target_template") == TARGET_TEMPLATE:
+        legacy, unified = data, previous
+    if (
+        legacy.get("target_template") != spec.target_template
+        or not str(legacy.get("id", "")).startswith("pending-")
+        or unified.get("target_template") != TARGET_TEMPLATE
+        or data.get("source_kind") != previous.get("source_kind")
+        or controls.get("manual_overrides")
+        or (previous.get("import_controls") or {}).get("manual_overrides")
+        or data.get("product_no") != line.product_no
+    ):
+        return False
+    reference = str(legacy.get("contract_no") or legacy.get("po_no") or "").strip()
+    if not reference or not (
+        legacy.get("reference_no") in (None, "")
+        and unified.get("reference_no") == line.reference_no == reference
+    ):
+        return False
+    # These manual-form placeholders are blank in the old review-copy row
+    # and may be omitted entirely from the unified row.
+    empty_placeholders = {"date_code", "edu_reservation_row", "product_version", "shipping_item"}
+    for key in (legacy.keys() | unified.keys()) - IMPORT_METADATA_FIELDS - {"reference_no"}:
+        old, new = legacy.get(key), unified.get(key)
+        if old != new and not (key in empty_placeholders and old in (None, "") and new in (None, "")):
+            return False
+    return _same_named_po_source(db, line, data, sources)
+
+
 def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, str]], source_kind: str,
                    actor: str, reason: str, controls: dict, reconcile_line: Line | None = None, expected_revision: int | None = None,
                    authorize_dispatch=None, sync_buzzbee=False, native_schedule=None) -> dict:
     factory = preview["factory_id"]
     customer = preview["customer_code"]
     scheduled = []
-    if sync_buzzbee:
+    jakks_formal = (factory, customer, source_kind) == ('huadeng', 'jakks', 'formal')
+    if sync_buzzbee or jakks_formal:
         from .buzzbee_schedule import reserve, book_scope
         reserve(db, book_scope(factory, customer))
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
@@ -454,9 +759,11 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             db.add(source)
             db.flush()
         sources.append(source)
+    pending_source_rows: dict[tuple[str, str], int] = {}
     created = 0
     cancellation_warnings = []
     parser_replay_warnings = []
+    jakks_legacy_reused = False
     cancellation_rows = [r for r in details if factory == "huadeng" and customer == "jakks" and r.get("document_kind") == "cancellation"]
     lines = []
     seen = set()
@@ -478,8 +785,21 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         # Never invent a PO, product or quantity merely to pass an intake check.
         incomplete_identity = not reference or not product or (
             customer == 'edu' and not any(str(row.get(k) or '').strip() for k in ('contract_no', 'po_no')))
-        identity = (digest(['incomplete-intake', sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
-                    if incomplete_identity else identity_for(row, customer))
+        pending_source = None
+        if controls.get('ledger_only'):
+            name = str(row.get('source_po_file_name') or '').replace('\\', '/').split('/')[-1][:255]
+            row_sources = {source.sha256 for source in sources if source.kind != 'schedule' and source.file_name == name}
+            if len(row_sources) == 1:
+                source_key = (name, next(iter(row_sources)))
+                # Count within the actual source so unrelated source files and
+                # corrections to adjacent rows do not change pending identities.
+                pending_source_rows[source_key] = pending_source_rows.get(source_key, 0) + 1
+                pending_source = (*source_key, pending_source_rows[source_key])
+        if incomplete_identity:
+            identity = (digest(['incomplete-ledger', *pending_source]) if pending_source else
+                        digest(['incomplete-intake', sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']]))
+        else:
+            identity = identity_for(row, customer)
         data = json_copy({key: value for key, value in row.items() if not key.startswith("_")})
         data.update(source_kind=source_kind, import_controls=controls)
         try:
@@ -493,6 +813,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         facts = {key: value for key, value in data.items() if key not in IMPORT_METADATA_FIELDS}
         variant_identity = digest(['intake-variant', identity, facts])
         variant_alias = db.get(Identity, (factory, customer, variant_identity)) if not reconcile_line else None
+        matched_variant = variant_alias is not None
         alias = db.get(Identity, (factory, customer, identity))
         try:
             if variant_alias is not None:
@@ -512,6 +833,37 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
             alias = db.get(Identity, (factory, customer, identity))
             line = db.get(Line, alias.line_id) if alias else None
+        if line is None and not reconcile_line and (factory, customer) == ('huaxing', 'barter'):
+            previous = _barter_previous_parser_line(db, row, data, sources, controls, qty)
+            if previous:
+                if previous.id not in seen:
+                    lines.append(previous)
+                    seen.add(previous.id)
+                    parser_replay_warnings.append(
+                        f'{reference}：同一原件已保存，旧台账货号为 88292；原单货号为 87292，请核对旧记录。')
+                continue
+        if (line is None and not reconcile_line and (factory, customer) == ('huaxing', 'shushupapa')
+                and product == '50002011' and row.get('customer_name') == 'Meijer'
+                and row.get('country') == 'USA' and reference):
+            # The old PDF parser classified these Meijer source rows as generic
+            # Shushupapa and replaced their SKU. Reuse the archived source without
+            # changing historical facts or allocating another quantity.
+            legacy = resolve_existing_line(db, factory, customer, {**row, 'product_no': '50002010'})
+            unchanged = ('contract_no', 'po_no', 'reference_no', 'requested_ship_date',
+                         'units_per_carton', 'unit_price_usd', 'amount_usd')
+            if (legacy and legacy.status == 'active' and legacy.version == 1
+                    and legacy.data.get('customer_name') == 'SHUSHUPAPA' and legacy.quantity == qty
+                    and not controls.get('manual_overrides')
+                    and not (legacy.data.get('import_controls') or {}).get('manual_overrides')
+                    and all(str(row.get(key) or '') == str(legacy.data.get(key) or '') for key in unchanged)
+                    and _same_named_po_source(db, legacy, row, sources)):
+                if legacy.id not in seen:
+                    lines.append(legacy)
+                    seen.add(legacy.id)
+                    parser_replay_warnings.append(
+                        f"{reference}：同一原件已保存，旧台账货号为 50002010；"
+                        "原单货号为 50002011，既有台账及走货数量保留，请核对旧记录。")
+                continue
         if line is None and not reconcile_line and factory in {'huaxing', 'huakang-d'} and customer == 'seasons':
             legacy_fields = row.get('_seasons_legacy_fields') or {}
             if legacy_fields.get('reference_no') and legacy_fields['reference_no'] != row.get('reference_no'):
@@ -523,6 +875,11 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                             or value == previous.data.get(key) for key, value in data.items()):
                         line = previous
         replay_fields = _seasons_parser_replay_fields(db, row, line, sources) if line and not reconcile_line else set()
+        if line and not reconcile_line:
+            replay_fields |= _goliath_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _disney_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _maxx_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _360_price_reference_replay_fields(db, row, line, sources)
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
         if transition == 'upgrade':
             lock_line(db, line, line.revision)
@@ -559,7 +916,10 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 and not _same_zuru_contact_representation(db, key, row, line, sources)
                 and key not in replay_fields
                 and data.get(key) != line.data.get(key)]
-            if line.quantity != qty or changed_fields:
+            same_po = (line.quantity == qty and bool(changed_fields)
+                       and (_same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields)
+                            or _same_huakang_c_layout_replay(db, line, data, sources, controls)))
+            if (line.quantity != qty or changed_fields) and not same_po:
                 # An advisory must not become an unrequested amendment. Keep a
                 # separate, idempotent source variant and leave old versions,
                 # dispatches and shipment quantities exactly as they were.
@@ -569,10 +929,29 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 alias = db.get(Identity, (factory, customer, identity))
                 line = db.get(Line, alias.line_id) if alias else db.scalar(select(Line).where(
                     Line.factory_id == factory, Line.customer_code == customer, Line.identity_key == identity))
+                matched_variant = line is not None
             elif any(data.get(key) != line.data.get(key) for key in replay_fields):
-                parser_replay_warnings.append(
-                    f"{reference} / {product}：同一原件已保存，本次识别修正未重复新增数量；"
-                    '下载排期使用本次识别值，已存台账及历史版本保留，需更正旧记录时请在台账核对修改。')
+                if 'po_price_values' in replay_fields:
+                    parser_replay_warnings.append(
+                        f"{reference} / {product}：同一原件已保存，本次补价可随新排期下载。原台账单价及数量保持原样。")
+                else:
+                    parser_replay_warnings.append(
+                        f"{reference} / {product}：同一原件已保存，本次识别修正未重复新增数量；"
+                        '下载排期使用本次识别值，已存台账及历史版本保留，需更正旧记录时请在台账核对修改。')
+        if (jakks_formal and not reconcile_line and not matched_variant and not transition and not cancelled_repeat
+                and not _jakks_row_has_manual_override(controls, row.get('id'))):
+            legacy = _jakks_legacy_so_replay(db, row, data, sources, qty, line)
+            if legacy is not None:
+                jakks_legacy_reused = True
+                if legacy.id not in seen:
+                    lines.append(legacy)
+                    seen.add(legacy.id)
+                    parser_replay_warnings.append(
+                        f'{reference} / {product}：同一原件在旧台账使用 SO {legacy.reference_no}，'
+                        '已复用原记录，未重复新增数量。')
+                # The native export preserves the old SO row. Projecting the
+                # suffixed source row to the online book could append a copy.
+                continue
         if reconcile_line:
             incoming_product = full_edu_item(product, row.get('source_product_no')) if customer == "edu" else product
             existing_product = full_edu_item(reconcile_line.product_no, reconcile_line.data.get('source_product_no')) if customer == "edu" else reconcile_line.product_no
@@ -627,7 +1006,12 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     schedule_result = {}
     if sync_buzzbee:
         from .buzzbee_schedule_po import sync_confirmed
-        report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule)
+        intake_source = (next((content for _, content, kind in files if kind == "schedule"), None)
+                         if (factory, customer) == ("huaxing", "buzzbee") else None)
+        report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule,
+                                intake_source=intake_source)
+        if jakks_legacy_reused:
+            report["native_output_required"] = True
         schedule_result["schedule_sync"] = report
         schedule_warnings = report["warnings"]
     else:
@@ -662,12 +1046,15 @@ def amend(db: Session, line: Line, body, actor: str, *, authorize_dispatch=None)
     previous_version = line.version
     notices = []
     if qty != line.quantity:
-        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount_cny", "amount", "total_amount", "total_cartons"):
+        for key in ("carton_count", "cartons", "amount_hkd", "amount_usd", "amount_cny", "factory_amount_hkd", "amount", "total_amount", "total_cartons"):
             if key in data:
                 data[key] = ""
         if line.customer_code == "zuru" and "amount_cny" in data:
             from .customer_order_zuru import refresh_cny_notice
             refresh_cny_notice(data)
+        if line.factory_id == 'huakang-a' and line.customer_code == '360' and data.get('po_price_source'):
+            if isinstance(data.get('po_price_values'), dict):
+                data['po_price_values']['amount_usd'] = ''
         if line.factory_id == "huaxing" and line.customer_code == "shushupapa":
             price = data.get("unit_price_usd")
             price_text = "" if price is None else str(price).strip()

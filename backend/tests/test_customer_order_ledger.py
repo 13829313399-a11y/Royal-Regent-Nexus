@@ -86,6 +86,39 @@ def test_import_is_persisted_idempotent_and_preserves_extensions(db):
         assert service.get_line(second, "huaxing", line.id).quantity == Decimal("10000")
 
 
+@pytest.mark.parametrize("change,created", [
+    ("same original", 0), ("verified schedule date code", 0), ("unknown date code origin", 1),
+    ("different bytes", 1), ("different quantity", 1),
+    ("explicit packaging", 1), ("different source kind", 1),
+])
+def test_barter_corrected_source_sku_reuses_only_the_proven_original(db, change, created):
+    payload = dict(preview(), customer_code="barter")
+    original, = payload["rows"]
+    original.update(product_no="88292", product_name_en="AF QUICK DRAW",
+                    source_po_file_name="PO.pdf", packaging="旧货号包装")
+    original["lineage"]["packaging"] = "河源业务统一排期 · 货号 88292 唯一历史值"
+    previous = ingest(db, payload)
+    original.update(product_no="87292", packaging="", date_code="WM87292RR-1025",
+                    _barter_source_date_code="WM87292RR-1025")
+    if change in {"verified schedule date code", "unknown date code origin"}:
+        original.pop("_barter_source_date_code")
+    if change == "verified schedule date code":
+        original["lineage"]["date_code"] = "当前排期同合同/同产品唯一日期码；原单未可靠识别"
+    if change == "different quantity":
+        original["quantity"] = "500"
+    if change == "explicit packaging":
+        original["packaging"] = "客户指定包装"
+    source = b"new PO" if change == "different bytes" else b"PO"
+    kind = "supplementary" if change == "different source kind" else "formal"
+    result = service.import_preview(db, preview=payload, files=[("PO.pdf", source, kind)],
+        source_kind=kind, actor="a", reason="", controls={})
+    assert result["created_count"] == created
+    if not created:
+        assert result["items"][0]["id"] == previous.id
+        assert any("旧台账货号" in message for message in result["warnings"])
+    assert previous.product_no == "88292" and previous.version == 1
+
+
 def test_batch_conflict_preserves_old_line_and_saves_source_variant(db):
     original = ingest(db)
     payload = preview()

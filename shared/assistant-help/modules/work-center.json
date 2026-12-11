@@ -12,18 +12,18 @@
     "anchor_id": "work-center.overview",
     "field_keys": [],
     "summary": "使用顶部铃铛办理待办，在工作台按厂区、模块筛选并整理个人提醒。",
-    "content": "铃铛中点击条目或“去办理”可打开有权访问的业务单据。“在工作台预览”可先查看事项事实、业务阶段和经过。工作台有待办、我在等待、知会、历史四个视图。遇到源业务状态异常时，另有“待核对”入口。\n总览覆盖全部授权责任。厂区与模块计数按当前其他筛选条件计算，跨厂单可以在来源厂和执行厂找到。标记已读确认看过当前版本，稍后提醒会暂时移出当前聚焦，仍计入待办。可在知会或已结束事项上归档。审批、收货和任职变更都在原业务页面办理。\n健康徽章提供最近同步时间与来源说明。历史提醒缺少原单据时可在说明中查看，业务状态异常可打开待核对，来源同步失败时可重试。岗位和账户待办只对相应管理范围可见，员工结果知会指向本人的岗位与权限。",
+    "content": "可从侧栏「跨厂协同」进入事项工作台，入口角标显示待办总数。铃铛提供待办、最新进展和知会，点主区域可直达有权访问的源单据。预览按钮进入当前页签对应的工作台视图并定位该项。底部链接进入相同视图。浏览铃铛和预览保留未读状态。工作台另有我在等待、历史和来源异常时的待核对入口。\n总览覆盖全部授权责任；「今日新进展」统计过去 24 小时有变动的当前事项。最新进展按变动时间倒序，可按上海业务日期分组。厂区与模块计数按当前其他筛选条件计算，跨厂单可从来源厂和执行厂筛出。桌面自动预览首项保留未读状态。主动选择、点「标为已读」或打开源业务会确认已读。稍后提醒仍计入待办，知会和已经结束的事项可以归档。审批、收货和任职变更在原业务页面办理。\n健康徽章提供同步时间与来源说明。岗位和账户待办按职责范围展示，员工结果知会指向本人的岗位与权限。",
     "steps": [
       {
         "title": "区分总览范围",
-        "description": "脉冲条显示逾期、指派给我、团队队列和已设稍后的责任分布，可点选查看。",
+        "description": "点指挥带的待我处理、今日新进展、我在等待或未读知会切换视图。",
         "anchor_id": "work-center.summary",
         "precondition": "已进入对应页面；目标可见且当前没有未保存修改",
         "completion": "已定位，请在原页面核对；不会自动保存、审批或提交业务"
       },
       {
         "title": "设置列表筛选",
-        "description": "输入单号、姓名、产品或关键词，搭配厂区、模块、期限和仅未读筛选。需要跟随顶栏厂区时点击定位。",
+        "description": "输入单号、姓名、产品或关键词，搭配厂区、模块、期限和仅未读筛选。待办等视图支持智能、最新变动和等待最久排序。顶栏切具体厂区同步列表，选集团恢复全部授权范围。",
         "anchor_id": "work-center.filters",
         "precondition": "已进入对应页面；目标可见且当前没有未保存修改",
         "completion": "已定位，请在原页面核对；不会自动保存、审批或提交业务"
@@ -40,26 +40,36 @@
       {
         "path": "backend/app/services/work_center/service.py",
         "symbol": "flags",
-        "sha256": "b829dd773dc874f736a79fb7f191fc53431fbb37861b51dfe80e018fcc73a802"
+        "sha256": "3777f7a35559cf976d2878f436cee314c14e3d7eb16beea66f592ef954f6cfed"
       },
       {
         "path": "src/views/NotificationCenterView.vue",
         "symbol": "nc-filters",
-        "sha256": "e25e4952feed443801a754c1b0779fc5d434d98684f1125fcfac70eb40ea4b5d"
+        "sha256": "54e64f692330b398fafb12cb7816c54f49a9e6748fc5e2cb248bdd8b05be3b33"
       },
       {
         "path": "backend/app/services/work_center/registry.py",
         "symbol": "def position_queries",
-        "sha256": "ee64ed7798fdba19f9847c130e204fc4ea7860a926b0f5ac6ad74ecc4baa04dc"
+        "sha256": "055de72d6455dc83a549b16fd965536d92291f17d2c91d8352ff2908775092d9"
       },
       {
         "path": "src/features/work-center/routes.ts",
         "symbol": "entryRoute",
         "sha256": "7dad8e19f96d495f6f79a214bb9a7f1b5e1a8114941de738f8525451a0422e68"
+      },
+      {
+        "path": "src/components/aurora/switchFactory.ts",
+        "symbol": "useFactorySwitch",
+        "sha256": "65ce1074cea36a6f26928d1622229b6cf6fbf0e92edbcf72c73811d1766f3efe"
+      },
+      {
+        "path": "src/features/work-center/WorkCenterBell.vue",
+        "symbol": "nc-bell-tablist",
+        "sha256": "3736b7b94f4950dd25a59e99dbae0d44a546ee228be736051e0c813e50293440"
       }
     ],
-    "knowledge_version": "2026.11.22-work-center-redesign",
-    "verified_commit": "working-tree:work-center-redesign",
+    "knowledge_version": "2026-12-10-work-center-stage-4",
+    "verified_commit": "working-tree:39d9a365 work-center stage 4",
     "status": "verified"
   }
 ]

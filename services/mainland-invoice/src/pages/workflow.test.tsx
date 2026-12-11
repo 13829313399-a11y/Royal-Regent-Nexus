@@ -101,7 +101,12 @@ describe.skipIf(!source)('private original files through online UI', () => {
       fireEvent.click(screen.getByLabelText('华登（贸易）'))
       fireEvent.click(screen.getByLabelText('华登（实业）'))
       await act(async () => fireEvent.click(screen.getByRole('button', { name: '填充台账右侧' })))
-      await waitFor(() => expect(screen.getByRole('button', { name: '下载已填充台账（1 行）' })).toBeTruthy(), { timeout: 120000 })
+      await screen.findByText('TEST-1', { exact: true }, { timeout: 10000 })
+      expect(screen.queryByRole('button', { name: /下载已填充台账/ })).toBeNull()
+      fireEvent.click(screen.getByLabelText('缺生成票时按左侧原额回填'))
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '填充台账右侧' })))
+      expect(await screen.findByRole('button', { name: '下载已填充台账（1 行）' })).toBeTruthy()
+      expect(screen.getByText('沿用左侧原额', { selector: 'div' })).toBeTruthy()
     }
   }, 180000)
 })

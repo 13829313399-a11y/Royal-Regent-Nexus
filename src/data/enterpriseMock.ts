@@ -11,6 +11,7 @@ import {
   FileStack,
   FileText,
   GitBranch,
+  Inbox,
   LayoutDashboard,
   Network,
   PackageCheck,
@@ -493,6 +494,7 @@ export const navigationGroups: NavigationGroup[] = [
       { label: '生产部', to: getDepartmentRoute('production'), icon: Boxes, departmentId: 'production' },
       { label: 'QA 部', to: getDepartmentRoute('qa'), icon: ShieldCheck, departmentId: 'qa' },
       { label: 'QC 部', to: getDepartmentRoute('qc'), icon: CalendarCheck2, departmentId: 'qc' },
+      { label: '供应商质量管理', to: '/supplier-quality', icon: ClipboardCheck, preserveFactory: true, permissions: ['qc_inspection:read'] },
       { label: '业务部', to: getDepartmentRoute('sales-business'), icon: ClipboardCheck, departmentId: 'sales-business' },
       { label: '会计部', to: getDepartmentRoute('accounting'), icon: Calculator, departmentId: 'accounting' },
     ],
@@ -506,6 +508,9 @@ export const navigationGroups: NavigationGroup[] = [
   {
     label: 'CROSS FACTORY',
     items: [
+      ...(import.meta.env.VITE_WORK_CENTER_ENABLED !== 'false'
+        ? [{ label: '事项工作台', to: '/notifications', icon: Inbox }]
+        : []),
       { label: '跨厂区审批', to: '/workbench', icon: GitBranch },
       { label: '异常与预警', to: '/workbench', icon: AlertTriangle },
       { label: '权限与组织', to: '/system/users', icon: Users, permissions: ['system:user_manage'] },
@@ -1345,16 +1350,15 @@ export const departmentModuleRegistry: Record<ModuleDepartmentId, DepartmentModu
         id: 'mainland-invoice',
         title: '大陆发票',
         owner: '会计部',
-        summary: '华康 A、B、D 按各厂区模板生成并下载发票，第一版不保存服务器台账',
+        summary: '华兴、华登、华康 A/B/D 按本厂模板生成并下载大陆发票，记录在浏览器内处理',
         status: '需管理员启用',
         statusTone: 'amber',
-        stats: '华康 A / B / D · 按厂区授权',
+        stats: '河源五厂 · 按厂区会计部授权',
         icon: FileSpreadsheet,
         route: '/modules/accounting/mainland-invoice',
-        factoryIds: ['huakang-a', 'huakang-b', 'huakang-d'],
+        factoryIds: ['huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huaxing', 'huadeng'],
         permissions: ['mainland_invoice:generate'],
         permissionDepartment: 'accounting',
-        strictAccess: true,
         statusMetrics: [],
         todos: ['导入当前厂区记录', '核对发票后下载副本'],
         children: [

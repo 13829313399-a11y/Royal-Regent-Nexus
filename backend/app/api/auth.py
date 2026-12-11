@@ -17,9 +17,11 @@ from app.schemas.auth import (
 )
 from app.services.auth import (
     AVATAR_MAX_UPLOAD_BYTES,
+    EXTENDED_SESSION_HOURS,
     PASSWORD_RESET_CLAIM_COOKIE_MAX_AGE_SECONDS,
     PASSWORD_RESET_CLAIM_COOKIE_NAME,
     SESSION_COOKIE_NAME,
+    SESSION_HOURS,
     AuthContext,
     authenticate_user,
     build_auth_context,
@@ -40,20 +42,20 @@ from app.services.auth import (
 router = APIRouter(prefix="/api/auth")
 
 
-def session_cookie(response: Response, token: str | None = None) -> None:
+def session_cookie(response: Response, token: str | None = None, *, hours: int = SESSION_HOURS) -> None:
     options = dict(path="/", httponly=True, samesite="lax", secure=settings.effective_session_cookie_secure)
     if token is None:
         response.delete_cookie(SESSION_COOKIE_NAME, **options)
     else:
-        from app.services.auth import SESSION_HOURS
-        response.set_cookie(SESSION_COOKIE_NAME, token, max_age=SESSION_HOURS * 60 * 60, **options)
+        response.set_cookie(SESSION_COOKIE_NAME, token, max_age=hours * 60 * 60, **options)
 
 
 @router.post("/login", response_model=AuthMeResponse)
 def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     user = authenticate_user(db, payload.username, payload.password, request=request)
-    token = create_session(db, user, request=request)
-    session_cookie(response, token)
+    hours = EXTENDED_SESSION_HOURS if payload.keep_signed_in else SESSION_HOURS
+    token = create_session(db, user, request=request, hours=hours)
+    session_cookie(response, token, hours=hours)
     return to_auth_response(build_auth_context(db, user))
 
 

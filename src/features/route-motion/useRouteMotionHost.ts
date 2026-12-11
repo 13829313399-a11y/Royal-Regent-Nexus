@@ -12,6 +12,7 @@ import { historyPoint, matchReturn, rememberEntry, type ReturnEntry } from './re
 import { sameAnchors, sourceAnchors, targetAnchors, visibleAnchorRect, type AnchorSnapshot } from './spatialAnchors'
 import { readViewport, sameViewport } from './spatialGeometry'
 import { createSpatialRenderer } from './spatialRenderer'
+import { createSidebarPortalArrival, hasPortalArrival } from './sidebarPortalArrival'
 
 export interface RouteGhost { token: number; icon: Component; accent: string; soft: string; x: number; y: number }
 const easing = 'cubic-bezier(0.16, 1, 0.3, 1)'
@@ -30,6 +31,7 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
   const featureEnabled = import.meta.env.VITE_ROUTE_MOTION_ENABLED !== 'false'
   const spatialEnabled = featureEnabled && import.meta.env.VITE_ROUTE_MOTION_V2_ENABLED === 'true'
   const renderer = createSpatialRenderer(effects, getLayer)
+  const portalArrival = createSidebarPortalArrival(effects)
   let returns: ReturnEntry[] = []
   let revision = 0
   let inputRevision = 0
@@ -95,7 +97,9 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
     }
     if (commit.kind === 'none') return
     const committedAt = performance.now()
-    const candidates = toId.home && (!spatialEnabled || commit.traversalDelta === -1)
+    const sidebarActivation = commit.origin?.source === 'sidebar'
+    const sidebarSurface = sidebarActivation && !commit.from.meta.fullPage && !commit.to.meta.fullPage
+    const candidates = !sidebarActivation && toId.home && (!spatialEnabled || commit.traversalDelta === -1)
       ? returns.map(entry => matchReturn(entry, fromId.id, commit.from.fullPath,
         toId.id, commit.to.fullPath, commit.context, point, spatialEnabled, committedAt)).filter(origin => !!origin)
       : []
@@ -104,13 +108,13 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
     const startRevision = revision
     const startInput = inputRevision
     let departure: AnchorSnapshot | null = null
-    if (spatialEnabled && allowed() && appearance.effectiveMotion.value === 'expressive') {
+    if (!sidebarActivation && spatialEnabled && allowed() && appearance.effectiveMotion.value === 'expressive') {
       // Vue Router calls afterEach synchronously after commitment and before the routed DOM flush.
       const previous = getSurface(!!commit.from.meta.fullPage)
       if (returning?.spatial && sameViewport(returning.spatial.view, readViewport())) departure = targetAnchors(previous, readViewport())?.snapshot ?? null
       else if (!returning && commit.origin) departure = confirmedSource(commit.origin, previous, committedAt)
     }
-    const entry = commit.origin
+    const entry = sidebarActivation ? null : commit.origin
     if (entry) {
       const index = returns.findIndex(value => value.origin.homeId === entry.homeId && value.origin.historyPosition === entry.historyPosition)
       if (index >= 0) returns.splice(index, 1)
@@ -160,6 +164,14 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
       focusOnce(focusMain && headingHidden ? focusMain : heading ?? surface)
     }
     if (commit.silentRedirect || !allowed() || !current()) return
+    // Returning to an opted-in portal uses the same local entrance as the
+    // sidebar. History/scroll/focus restoration above still owns the return.
+    const portalReturn = commit.kind === 'module-to-home' && !commit.to.meta.fullPage && hasPortalArrival(surface)
+    if (sidebarSurface || portalReturn) {
+      if (startRevision !== revision) return
+      portalArrival.play(token, surface, appearance.effectiveMotion.value, committedAt)
+      return
+    }
     if (spatialEnabled) {
       if (startRevision !== revision) return
       const destination = () => returning
@@ -214,6 +226,7 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
     void play(commit).catch(() => { if (!commit || navigation.isCurrent(commit.token)) cancel() })
   })
   provide(routeMotionKey, {
+    registerSidebarArtwork: portalArrival.register,
     ownsEntry: () => {
       const entry = navigation.entry.value
       return Boolean(entry && entry.context === contextStamp() && entry.to.path === router.currentRoute.value.path)
@@ -221,9 +234,10 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
     record(event, visual, to) {
       const from = router.currentRoute.value
       const home = routeVisualIdentity(from)
-      // Sidebar clicks still cancel previous visual work, but only actual home
-      // entries carry a source badge. Native links and guards remain authoritative.
-      if (!home.home) { navigation.invalidate(); return }
+      // Sidebar activations carry intent, not a card-flight source. Native links
+      // and guards still own navigation; only a successful matching commit paints.
+      const sidebarActivation = visual.source === 'sidebar'
+      if (!home.home && !sidebarActivation) { navigation.invalidate(); return }
       const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
       const container = trigger?.closest('[data-route-entry-id]') ?? trigger
       const icon = container?.querySelector('[data-route-entry-icon]') ?? trigger
@@ -231,22 +245,22 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
       const destination = resolveMotionDestination(router, to)
       const main = document.getElementById('app-content')
       const origin: EntryOrigin = {
-        icon: markRaw(visual.icon), accent: style?.color ?? '#0f766e',
+        source: visual.source, icon: markRaw(visual.icon), accent: style?.color ?? '#0f766e',
         soft: style?.getPropertyValue('--home-soft').trim() || '#e5f5f2', rect: visibleRect(icon ?? null),
         viewport: [innerWidth, innerHeight], triggerId: container instanceof HTMLElement ? container.dataset.routeEntryId ?? visual.id : visual.id,
         homeId: home.id, homePath: from.fullPath, historyPosition: window.history.state?.position ?? null,
         scroll: [window.scrollX, window.scrollY, main?.scrollLeft ?? 0, main?.scrollTop ?? 0],
         expectedId: routeVisualIdentity(destination).id, expectedPath: router.resolve(to).fullPath,
-        resolvedPath: spatialEnabled ? destination.fullPath : undefined, context: contextStamp(),
+        resolvedPath: spatialEnabled || sidebarActivation ? destination.fullPath : undefined, context: contextStamp(),
       }
-      if (spatialEnabled && allowed() && appearance.effectiveMotion.value === 'expressive') {
+      if (!sidebarActivation && spatialEnabled && allowed() && appearance.effectiveMotion.value === 'expressive') {
         const view = readViewport()
         const compact = !!destination.meta.fullPage || view.width < 640
         const source = sourceAnchors(getSurface(!!from.meta.fullPage), origin.triggerId, view, trigger, compact)
         if (source) origin.spatial = { anchors: source.snapshot, captured: performance.now(), revision, view, compact }
       }
       navigation.recordIntent(origin)
-      if (allowed() && trigger) {
+      if (!sidebarActivation && allowed() && trigger) {
         const token = effects.begin()
         const frames = spatialEnabled ? [{ opacity: 0.84 }, { opacity: 1 }] : [{ transform: 'scale(0.985)' }, { transform: 'scale(1)' }]
         effects.animate(token, trigger, frames, { duration: 120, easing })
@@ -256,11 +270,12 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
   watch(context, clearContext, { flush: 'sync' })
   // A preference change cancels paint, not a legitimate in-flight navigation.
   watch(appearance.effectiveMotion, interrupt, { flush: 'sync' })
+  const input = () => { if (spatialEnabled || portalArrival.active()) userInput() }
   const inputEvents = ['pointerdown', 'keydown', 'beforeinput', 'wheel', 'touchmove'] as const
   onMounted(() => {
     window.addEventListener('resize', resized)
-    if (spatialEnabled) {
-      for (const event of inputEvents) document.addEventListener(event, userInput, { capture: true, passive: true })
+    if (featureEnabled) {
+      for (const event of inputEvents) document.addEventListener(event, input, { capture: true, passive: true })
       window.visualViewport?.addEventListener('resize', visualViewportChanged)
       window.visualViewport?.addEventListener('scroll', visualViewportChanged)
     }
@@ -269,8 +284,8 @@ export function useRouteMotionHost(appearance: HomeAppearance, getSurface: (full
   onBeforeUnmount(() => {
     detach(); effects.dispose(); ghost.value = null; returns.length = 0
     window.removeEventListener('resize', resized)
-    if (spatialEnabled) {
-      for (const event of inputEvents) document.removeEventListener(event, userInput, true)
+    if (featureEnabled) {
+      for (const event of inputEvents) document.removeEventListener(event, input, true)
       window.visualViewport?.removeEventListener('resize', visualViewportChanged)
       window.visualViewport?.removeEventListener('scroll', visualViewportChanged)
     }

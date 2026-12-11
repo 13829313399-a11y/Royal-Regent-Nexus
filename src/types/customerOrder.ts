@@ -56,6 +56,8 @@ export interface CustomerOrderPreviewRow {
   customer_release_no?: string
   customer_label?: string
   price_basis?: string
+  po_price_source?: string
+  po_price_values?: Record<string, string> | null
   price_details?: Record<string, string>[]
   price_details_text?: string
   quantity: string
@@ -64,6 +66,8 @@ export interface CustomerOrderPreviewRow {
   standard: string
   unit_price_hkd: string
   amount_hkd: string
+  factory_unit_price_hkd?: string
+  factory_amount_hkd?: string
   unit_price_usd?: string
   amount_usd?: string
   unit_price_cny?: string
@@ -81,10 +85,11 @@ export interface CustomerOrderPreviewRow {
 }
 
 export interface WarehouseScheduleSyncResult {
-  status: 'SUCCESS' | 'ERROR'
+  status: 'SUCCESS' | 'SKIPPED' | 'ERROR'
   message: string
   batch_id?: string
   duplicate?: boolean
+  retry_token?: string
 }
 
 export interface CustomerOrderImportPreview {
@@ -103,7 +108,6 @@ export interface CustomerOrderImportPreview {
     unmatched: { file: string; document_kind: string; fields: Record<string, string>; evidence: Record<string, { source: string; quote: string; text_verified: boolean }> }[]
     matched: { file: string; document_kind: string; fields: Record<string, string>; evidence: Record<string, { source: string; quote: string; text_verified: boolean }> }[]
   } | null
-  warehouse_sync?: WarehouseScheduleSyncResult | null
   preview_schema_version: string
   customer_code: string
   factory_id: string

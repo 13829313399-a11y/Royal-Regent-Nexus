@@ -53,7 +53,7 @@ export function matchesScheduleBatchSearch(query: string, ...fields: (string | u
   return !term || fields.some(field => identifier(field).includes(term))
 }
 export function schedulePacking(row: CartonImportPreviewRow): Record<string, number> | null {
-  const match = (row.carton_rule || '').trim().match(/^(\d+(?:\.\d+)?)(?:\s*[/／]\s*(\d+(?:\.\d+)?))?$/)
+  const match = (row.carton_rule || '').normalize('NFKC').replace(/\s+/g, '').match(/^(\d+(?:\.\d+)?)(?:\/(\d+(?:\.\d+)?))?$/)
   if (!match) return null
   const inner = match[2] === undefined ? 0 : Number(match[1]), outer = Number(match[2] ?? match[1])
   if (!(outer > 0) || inner < 0 || inner > outer) return null

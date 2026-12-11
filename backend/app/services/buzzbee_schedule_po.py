@@ -51,6 +51,12 @@ def po_cells(data, columns, sheet, position, buzzbee=True):
               "order_type": "正式PO" if buzzbee and original_type in ("正单", "", None) else original_type,
               "agency": data.get("third_party_inspection"),
               "inspection_date": data.get("customer_q") or data.get("line_q") or data.get("inspection_date")}
+    if data.get('_huaxing_customer') == 'disney':
+        # The ledger keeps its legacy converted HKD facts, but the schedule's
+        # HKD column is the independently entered factory price.
+        price, qty = _number(data.get('factory_unit_price_hkd')), _number(data.get('quantity'))
+        values['unit_price_hkd'] = price
+        values['amount_hkd'] = price * qty if price is not None and qty is not None else None
     result = {}
     for column in columns:
         field = column["key"]
@@ -82,11 +88,22 @@ def po_cells(data, columns, sheet, position, buzzbee=True):
     return result
 
 
-def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=None):
+def intake_source_has_more_history(content, records):
+    try:
+        _, incoming = excel.parse(content)
+    except HTTPException:
+        # The native writer may support a layout the online workbook cannot read.
+        return True
+    registered = Counter((row.sheet, row.identity) for row in records if row.identity)
+    supplied = Counter((row["sheet"], row["identity"]) for row in incoming if row["identity"])
+    return bool(supplied - registered)
+
+
+def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=None, *, intake_source=None):
     book = db.get(Book, book_id)
     result = dict(initialized=bool(book), added=0, reused=0, pending=0, warnings=[])
     if not book:
-        result["warnings"].append("订单已保存。请先导入此客户的排期，再确认同一 PO 即可补入。")
+        result["warnings"].append("订单已保存。此客户的在线排期尚未初始化，仍可单独生成 Excel 排期。")
         result["pending"] = len(pairs)
         return result
     lanes_by_name = {spec["label"]: key for key, spec in book.layout.items() if key not in ("order", "review")}
@@ -97,6 +114,11 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
             raise HTTPException(409, "ITEM 分类或排期模板已改变，请重新核对预览")
     family_for = sku_family if book_id == schedule.BOOK_ID else str
     records = list(db.scalars(select(Row).where(Row.book_id == book_id)))
+    download_from_intake = book_id == schedule.BOOK_ID and intake_source is not None and intake_source_has_more_history(
+        intake_source, records)
+    if download_from_intake:
+        result["warnings"].append("本次上传的 BuzzBee 排期含线上未收录的原有订单，下载以本次上传的 Excel 为底稿。"
+                                  "线上独有的订单和修改仍可在「各客排期」中查看。")
     by_sku = defaultdict(list)
     lanes_for_product = defaultdict(set)
     for row in records:
@@ -224,6 +246,8 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
             claimed[row.id] = key
         jobs.append((data, key, token, receipt, existing, missing, next(iter(links), token), lane, line.id, online))
     if not jobs:
+        if download_from_intake:
+            result["native_output_required"] = True
         return result
     # A projected MIX title belongs above the children in each of their ITEM sheets.
     # Use resolved child jobs so ambiguous details never assign a heading by guesswork.
@@ -291,5 +315,7 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
             schedule.audit(db, book, "po", actor, details, token)
     if result.get("native_output_required"):
         result["warnings"].append("部分客户专用公式或字段需在原模板中核对，生成并下载将使用本次客户原版排期。")
+    if download_from_intake:
+        result["native_output_required"] = True
     db.flush()
     return result

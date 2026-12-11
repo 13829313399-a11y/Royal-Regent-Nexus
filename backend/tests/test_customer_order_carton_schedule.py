@@ -19,9 +19,43 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("ONLINE_DOCUMENTS_ENABLED", "false")
 
 
-def upload(client, content, factory="huaxing", kind="UPLOADED"):
-    return client.post(URL, data=dict(factory_id=factory, source_kind=kind),
-        files={"schedule_file": ("business.xlsx", content)})
+def warehouse_counts():
+    from sqlalchemy import func, select
+    from app.db import SessionLocal
+    from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch
+
+    with SessionLocal() as db:
+        batches = db.scalar(select(func.count()).select_from(CartonImportBatch))
+        audits = dict(db.execute(select(CartonAuditEvent.event_type, func.count())
+            .where(CartonAuditEvent.event_type.in_(("BUSINESS_SCHEDULE_SYNCED", "IMPORT_BATCH_CREATED")))
+            .group_by(CartonAuditEvent.event_type)).all())
+    return batches, audits
+
+
+def retry_token(client, content, *, factory="huaxing", customer="dickie", filename="business.xlsx", received_at=None):
+    """Issue a trusted proof for focused downstream tests that start with a finished workbook."""
+    from types import SimpleNamespace
+    from sqlalchemy import select
+    from app.db import SessionLocal
+    from app.models.auth import AuthSession
+    from app.services.auth import SESSION_COOKIE_NAME, hash_session_token
+    from app.services import customer_order_carton_schedule as handoff
+
+    cookie = client.cookies[SESSION_COOKIE_NAME]
+    with SessionLocal() as db:
+        session = db.scalar(select(AuthSession).where(AuthSession.token_hash == hash_session_token(cookie)))
+        request = SimpleNamespace(state=SimpleNamespace(auth_session_id=session.id))
+        actor = SimpleNamespace(id=session.user_id)
+        return handoff._issue_retry_token(actor, request, {"factory_id": factory, "customer_code": customer},
+            filename, content, received_at or handoff.order_request_started_at())
+
+
+def upload(client, content, factory="huaxing", *, customer="dickie", token=None, received_at=None,
+           filename="business.xlsx"):
+    token = token or retry_token(client, content, factory=factory, customer=customer,
+                                 filename=filename, received_at=received_at)
+    return client.post(f"/api/customer-orders/{customer}/warehouse-schedule",
+        data={"factory_id": factory, "retry_token": token}, files={"schedule_file": (filename, content)})
 
 
 def test_real_upload_retry_change_and_existing_purchase_are_preserved(monkeypatch):
@@ -37,14 +71,14 @@ def test_real_upload_retry_change_and_existing_purchase_are_preserved(monkeypatc
         assert not first.json()["duplicate"]
         # Reuse the exact uploaded bytes; Excel ZIP timestamps can differ.
         content = workbook([source_row(qty=400)])
-        changed = upload(client, content, kind="GENERATED")
+        changed = upload(client, content)
         assert changed.status_code == 200, changed.text
-        retry = upload(client, content, kind="GENERATED")
+        retry = upload(client, content)
         assert retry.status_code == 200 and retry.json()["duplicate"], retry.text
         assert retry.json()["batch_id"] == changed.json()["batch_id"]
         from app.services import carton_procurement as carton
         monkeypatch.setattr(carton, "business_today", lambda: "2026-10-29")
-        next_day = upload(client, content, kind="GENERATED")
+        next_day = upload(client, content)
         assert next_day.status_code == 200 and next_day.json()["batch_id"] == changed.json()["batch_id"]
         stale = upload(client, workbook([source_row()]))
         assert stale.status_code == 409, stale.text
@@ -59,10 +93,10 @@ def test_real_upload_retry_change_and_existing_purchase_are_preserved(monkeypatc
         assert orders["items"][0]["id"] == purchase["id"]
         from app.services import customer_order_carton_schedule as handoff
         monkeypatch.setattr(handoff, "order_request_started_at", lambda: "2099-01-02T00:00:00.000000+00:00")
-        later_duplicate = upload(client, content, kind="GENERATED")
+        later_duplicate = upload(client, content)
         assert later_duplicate.status_code == 200 and later_duplicate.json()["duplicate"]
         monkeypatch.setattr(handoff, "order_request_started_at", lambda: "2099-01-01T00:00:00.000000+00:00")
-        older_slow_request = upload(client, workbook([source_row(qty=500)]), kind="GENERATED")
+        older_slow_request = upload(client, workbook([source_row(qty=500)]))
         assert older_slow_request.status_code == 409, older_slow_request.text
 
 
@@ -203,31 +237,25 @@ def test_large_schedule_manual_background_retry_and_automatic_handoff(monkeypatc
         rejected = client.post(BASE + "/receipt-imports", params={"factory_id": "huaxing"},
             files={"file": ("large.xlsx", content)})
         assert rejected.status_code == 413 and "20 MB" in rejected.text
-        too_large = upload(client, b"x" * (35 * 1024 * 1024 + 1))
-        assert too_large.status_code == 422 and "35 MB" in too_large.text
+        different_bytes = upload(client, content + b"extra", token=retry_token(client, content))
+        assert different_bytes.status_code == 422 and "正式定稿不一致" in different_bytes.text
 
 
-def test_normal_preview_and_export_await_warehouse_handoff(monkeypatch):
+def test_real_export_and_ledger_retry_publish_the_same_formal_version(monkeypatch):
     from urllib.parse import unquote
     import json
-    from test_customer_order_goliath import po, template
+    from test_customer_order_goliath import european_po, po, template
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
         source = template()
         files = [("po_files", ("order.pdf", po())), ("schedule_file", ("schedule.xlsx", source))]
         data = dict(factory_id="huadeng", received_date="2026-09-07")
-        missing = client.post("/api/customer-orders/goliath/preview-batch", data=data, files=files)
-        assert missing.status_code == 200, missing.text
-        assert missing.json()["warehouse_sync"]["status"] == "SUCCESS"
-        assert any(row["business_customer_code"] == "goliath" for row in client.get(
-            BASE + "/customers", params={"factory_id": "huadeng"}).json()["items"])
+        before = warehouse_counts()
         preview = client.post("/api/customer-orders/goliath/preview-batch", data=data, files=files)
         assert preview.status_code == 200, preview.text
         result = preview.json()
-        assert result["warehouse_sync"]["status"] == "SUCCESS", result["warehouse_sync"]
-        # The success response is evidence the handoff has finished already.
-        existing = client.get(BASE + f"/imports/{result['warehouse_sync']['batch_id']}", params={"factory_id": "huadeng"})
-        assert existing.status_code == 200
+        assert warehouse_counts() == before
+        assert "warehouse_sync" not in result
         output = client.post("/api/customer-orders/goliath/export-batch", data={**data, "confirmed": "true",
             "preview_fingerprint": result["preview_fingerprint"]}, files=files)
         assert output.status_code == 200, output.text[:300] if output.status_code != 200 else ""
@@ -241,8 +269,275 @@ def test_normal_preview_and_export_await_warehouse_handoff(monkeypatch):
         from app.db import Base, engine
         # Rehearse against isolated ledger tables, never upgrade the local business DB.
         Base.metadata.create_all(bind=engine, tables=[table for name, table in Base.metadata.tables.items() if name.startswith("order_ledger_")])
+        from base64 import b64decode
+        from hashlib import sha256
+        from fastapi import HTTPException
+        from sqlalchemy import func, select
+        from app.db import SessionLocal
+        from app.models.customer_order_ledger import OrderLedgerLine, OrderLedgerVersion
+        from app.services import customer_order_carton_schedule as handoff
+
+        payloads = []
+        real_synchronize = handoff.synchronize
+
+        async def fail_initial_save(*args, **kwargs):
+            if not kwargs.get("retry"):
+                payloads.append((sha256(args[6]).hexdigest(), kwargs["received_at"]))
+                raise HTTPException(503, "隔离测试：仓库暂忙")
+            assert payloads == [(sha256(args[6]).hexdigest(), kwargs["received_at"])]
+            return await real_synchronize(*args, **kwargs)
+
+        monkeypatch.setattr(handoff, "synchronize", fail_initial_save)
+        ledger_files = [("po_files", ("europe.pdf", european_po())), ("schedule_file", ("schedule.xlsx", source))]
+        ledger_preview = client.post("/api/customer-orders/goliath/preview-batch", data=data, files=ledger_files)
+        assert ledger_preview.status_code == 200, ledger_preview.text
+        pre_save = warehouse_counts()
         saved = client.post("/api/customer-order-ledger/imports/goliath", data={**data, "confirmed": "true",
-            "preview_fingerprint": result["preview_fingerprint"]}, files=files)
+            "preview_fingerprint": ledger_preview.json()["preview_fingerprint"]}, files=ledger_files)
         assert saved.status_code == 200, saved.text
-        assert saved.json()["warehouse_sync"]["status"] == "SUCCESS", saved.json()["warehouse_sync"]
-        assert saved.json()["warehouse_sync"]["duplicate"]
+        save = saved.json()
+        assert save["created_count"] == 1
+        assert save["warehouse_sync"]["status"] == "ERROR"
+        assert warehouse_counts() == pre_save
+        retry_file = save["warehouse_retry_file"]
+        content = b64decode(retry_file["content_base64"])
+        token = save["warehouse_sync"]["retry_token"]
+        assert saved.headers["cache-control"] == "private, no-store"
+        retry = upload(client, content, factory="huadeng", customer="goliath", token=token,
+            filename=retry_file["file_name"])
+        assert retry.status_code == 200, retry.text
+        assert not retry.json()["duplicate"]
+        after = warehouse_counts()
+        assert after[0] == pre_save[0] + 1
+        page = client.get(BASE + "/schedule-summary", params={"factory_id": "huadeng"}).json()
+        orders = {item["contract_no"]: (item["quantity"], item["batch_id"]) for item in page["items"]}
+        assert orders["T_10130-PHK26_00694"] == (16000, sync["batch_id"])
+        assert orders["T_10130-PEU25_00642"] == (30000, retry.json()["batch_id"])
+        repeated = upload(client, content, factory="huadeng", customer="goliath", token=token)
+        assert repeated.status_code == 200 and repeated.json()["duplicate"]
+        assert warehouse_counts() == after
+        with SessionLocal() as db:
+            assert db.scalar(select(func.count()).select_from(OrderLedgerLine)) == 1
+            assert db.scalar(select(func.count()).select_from(OrderLedgerVersion)) == 1
+
+def test_all_five_previews_leave_carton_batches_and_sync_events_unchanged(monkeypatch):
+    from copy import deepcopy
+    from test_customer_order_goliath import po, template
+
+    with make_client(monkeypatch) as client:
+        from app.api import customer_order as api
+        login_as(client, "admin")
+        # Use a populated, publishable worker result. Each endpoint still
+        # goes through real authentication and the real warehouse handoff.
+        preview = api._create_mapped_customer_preview(customer_code="goliath", factory_id="huadeng",
+            received_date="2026-09-07", po_files=[("order.pdf", po())], schedule_file_name="source.xlsx",
+            schedule_content=template())
+
+        async def parsed_preview(_worker, *, db, customer_code, factory_id, **kwargs):
+            return {**deepcopy(preview), "customer_code": customer_code, "factory_id": factory_id}
+
+        monkeypatch.setattr(api, "run_schedule_job", parsed_preview)
+        from sqlalchemy import select
+        from app.db import SessionLocal
+        from app.models.auth import AuthUser
+        from app.services.auth import build_auth_context
+        from app.services import customer_order_carton_schedule as handoff
+
+        async def inline(fn, *args, **kwargs):
+            return fn(*args)
+
+        monkeypatch.setattr(handoff, "run_order_job", inline)
+        source = workbook([source_row()])
+        # Match a previously published workbook so old previews exercise both
+        # append-only sync audit and new import-batch writes.
+        with SessionLocal() as db:
+            actor = build_auth_context(db, db.scalar(select(AuthUser).where(AuthUser.username == "admin")))
+            asyncio.run(handoff.synchronize(db, actor, "huaxing", "buzzbee", api.CUSTOMER_NAMES["buzzbee"],
+                "source.xlsx", source, "GENERATED", refresh_actor=lambda: actor))
+        before = warehouse_counts()
+        counts_after_each = []
+        replies = []
+        po_payloads = {"xlsx": template(), "pdf": po()}
+        for customer, factory, route, field, suffix in (
+            ("buzzbee", "huaxing", "preview", "po_file", "xlsx"),
+            ("buzzbee", "huaxing", "preview-batch", "po_files", "xlsx"),
+            ("dickie", "huaxing", "preview-batch", "po_files", "pdf"),
+            ("caixing", "huaxing", "preview-batch", "po_files", "pdf"),
+            ("goliath", "huadeng", "preview-batch", "po_files", "pdf"),
+        ):
+            result = client.post(f"/api/customer-orders/{customer}/{route}",
+                data={"factory_id": factory, "received_date": "2026-09-07"},
+                files=[(field, (f"po.{suffix}", po_payloads[suffix])),
+                       ("schedule_file", ("source.xlsx", source))])
+            assert result.status_code == 200, result.text
+            assert result.json()["preview_fingerprint"]
+            replies.append(result.json())
+            counts_after_each.append(warehouse_counts())
+        assert counts_after_each == [before] * 5
+        assert all("warehouse_sync" not in reply for reply in replies)
+
+
+def test_only_original_session_and_exact_formal_file_can_retry(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        content = workbook([source_row()])
+        before = warehouse_counts()
+        for kind in ("UPLOADED", "GENERATED"):
+            legacy = client.post(URL, data={"factory_id": "huaxing", "source_kind": kind},
+                files={"schedule_file": ("draft.xlsx", content)})
+            assert legacy.status_code == 422
+        token = retry_token(client, content)
+        assert upload(client, content, token=token + "a").status_code == 403
+        assert upload(client, content, token=token, customer="buzzbee").status_code == 403
+        other_factory = retry_token(client, content, customer="360", factory="huaxing")
+        assert upload(client, content, token=other_factory, customer="360", factory="huakang-a").status_code == 403
+        assert upload(client, workbook([source_row(qty=99)]), token=token).status_code == 422
+        login_as(client, "huaxing_molding_a_sales")
+        assert upload(client, content, token=token).status_code == 403
+        login_as(client, "admin")
+        assert upload(client, content, token=token).status_code == 403
+        assert warehouse_counts() == before
+
+
+def test_delayed_first_retry_is_stale_and_small_formal_update_keeps_every_other_identity(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        from app.services import customer_order_carton_schedule as handoff
+
+        async def inline(fn, *args, **kwargs):
+            return fn(*args)
+
+        monkeypatch.setattr(handoff, "run_order_job", inline)
+        start = "2026-09-07T08:00:00.000000+00:00"
+        a_time = "2026-09-07T08:10:00.000000+00:00"
+        b_time = "2026-09-07T08:20:00.000000+00:00"
+        original = upload(client, workbook([source_row(contract="SHARED", qty=100),
+            source_row(contract="OLD-DICKIE", qty=40)]), received_at=start)
+        other = upload(client, workbook([source_row(contract="SHARED", qty=80),
+            source_row(contract="OLD-BUZZBEE", qty=70)]), customer="buzzbee", received_at=start)
+        assert original.status_code == other.status_code == 200, (original.text, other.text)
+        old_version = workbook([source_row(contract="SHARED", qty=120)])
+        delayed_token = retry_token(client, old_version, received_at=a_time)
+        newer = upload(client, workbook([source_row(contract="SHARED", qty=150),
+            source_row(contract="NEW-DICKIE", qty=20)]), received_at=b_time)
+        assert newer.status_code == 200, newer.text
+        before_retry = warehouse_counts()
+        rejected = upload(client, old_version, token=delayed_token)
+        assert rejected.status_code == 409 and "已有更新" in rejected.text
+        assert warehouse_counts() == before_retry
+        page = client.get(BASE + "/schedule-summary", params={"factory_id": "huaxing"}).json()
+        assert len(page["items"]) == 5
+        actual = {(item["contract_no"], item["batch_id"]): item["quantity"]
+                  for item in page["items"]}
+        assert actual == {
+            ("SHARED", newer.json()["batch_id"]): 150,
+            ("NEW-DICKIE", newer.json()["batch_id"]): 20,
+            ("OLD-DICKIE", original.json()["batch_id"]): 40,
+            ("SHARED", other.json()["batch_id"]): 80,
+            ("OLD-BUZZBEE", other.json()["batch_id"]): 70,
+        }
+
+
+def test_withdrawn_upload_keeps_sync_watermark_and_allows_new_formal_retry(monkeypatch):
+    from test_carton_schedule_final_closure import persist, preview_request
+    from test_carton_schedule_summary import row
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        from app.services import customer_order_carton_schedule as handoff
+
+        async def inline(fn, *args, **kwargs):
+            return fn(*args)
+
+        monkeypatch.setattr(handoff, "run_order_job", inline)
+        accepted = "2026-09-07T08:20:00.000000+00:00"
+        history = persist(client, [row(99, customer="DICKIE", contract_no="OLD-PREVIEW")],
+            schedule_customer={"customer_code":"DICKIE", "customer_name":"Dickie"},
+            business_source={"system":"CUSTOMER_ORDER_CENTER", "source_kind":"UPLOADED", "received_at":accepted})
+        login_as(client, "warehouse_schedule_supervisor")
+        preview, payload = preview_request(client, history)
+        assert not preview["blockers"], preview
+        result = client.post(f"{BASE}/imports/{history['id']}/undo", json=payload)
+        assert result.status_code == 200, result.text
+        login_as(client, "admin")
+        delayed = workbook([source_row(contract="DELAYED-BEFORE-WITHDRAWAL", qty=20)])
+        response = upload(client, delayed, received_at="2026-09-07T08:10:00.000000+00:00")
+        assert response.status_code == 409 and "已有更新" in response.text
+        formal = workbook([source_row(contract="CONFIRMED-AFTER-WITHDRAWAL", qty=40)])
+        response = upload(client, formal, received_at="2026-09-07T08:30:00.000000+00:00")
+        assert response.status_code == 200, response.text
+        rows = client.get(BASE + "/schedule-summary", params={"factory_id":"huaxing"}).json()["items"]
+        assert [item["contract_no"] for item in rows] == ["CONFIRMED-AFTER-WITHDRAWAL"]
+
+
+
+def test_latest_original_bytes_follow_accepted_duplicate_and_remain_factory_scoped(monkeypatch):
+    from zipfile import ZipFile
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        original = workbook([source_row()])
+        same_rows = BytesIO(original)
+        with ZipFile(same_rows, "a") as package:
+            package.comment = b"different workbook bytes with the same schedule rows"
+        next_bytes = same_rows.getvalue()
+        first = upload(client, original, filename="first.xlsx")
+        assert first.status_code == 200, first.text
+        second = upload(client, next_bytes, filename="current.xlsx")
+        assert second.status_code == 200 and second.json()["duplicate"], second.text
+        assert second.json()["batch_id"] == first.json()["batch_id"]
+        params = {"factory_id": "huaxing", "customer_code": "DICKIE"}
+        response = client.get(BASE + "/schedule-summary/original", params=params)
+        assert response.status_code == 200, response.text
+        assert response.content == next_bytes and "current.xlsx" in response.headers["content-disposition"]
+        assert client.get(BASE + "/schedule-summary/original", params=dict(params, customer_code="OTHER")).status_code == 404
+        login_as(client, "huaxing_molding_a_sales")
+        assert client.get(BASE + "/schedule-summary/original", params=params).status_code == 403
+
+
+
+def test_hidden_examples_stay_in_scoped_original(monkeypatch):
+    from openpyxl import load_workbook
+    from test_molding_sample_api import ensure_test_user
+
+    with make_client(monkeypatch) as client:
+        _prepare_schedule_customer(client)
+        login_as(client, "admin")
+        book = load_workbook(BytesIO(workbook([source_row(contract="CTR-2608-001")])))
+        book["子弹枪ITEM表"].cell(3, 12, "备注")
+        book["子弹枪ITEM表"].cell(4, 12, "模拟数据：首单")
+        file = BytesIO()
+        book.save(file)
+        assert upload(client, file.getvalue()).status_code == 200
+
+        ensure_test_user("warehouse_keeper")
+        ensure_test_user("carton_warehouse")
+        factory = {"factory_id": "huaxing"}
+        customer_scope = dict(factory, customer_code="DICKIE")
+        from sqlalchemy import delete, select
+        from app.db import SessionLocal
+        from app.models.auth import AuthUser
+        from app.models.carton_customer_assignment import CartonCustomerAssignment
+        from app.models.carton_procurement import CartonCustomer
+
+        with SessionLocal() as db:
+            customer = db.scalar(select(CartonCustomer).where(
+                CartonCustomer.factory_id == "huaxing", CartonCustomer.customer_code == "DICKIE"))
+            owner = db.scalar(select(AuthUser).where(AuthUser.username == "warehouse_keeper"))
+            db.execute(delete(CartonCustomerAssignment).where(CartonCustomerAssignment.customer_id == customer.id))
+            db.add(CartonCustomerAssignment(factory_id="huaxing", customer_id=customer.id, user_id=owner.id))
+            db.commit()
+        summary = BASE + "/schedule-summary"
+        original = BASE + "/schedule-summary/original"
+        login_as(client, "admin")
+        assert client.get(summary, params=factory).json()["counts"]["ALL"] == 0
+        assert client.get(original, params=customer_scope).content == file.getvalue()
+        login_as(client, "carton_warehouse")
+        assert client.get(summary, params=factory).status_code == 200
+        assert client.get(original, params=customer_scope).status_code == 403
+        login_as(client, "warehouse_keeper")
+        assert client.get(original, params=customer_scope).content == file.getvalue()

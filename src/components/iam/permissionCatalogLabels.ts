@@ -131,6 +131,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   'carton_procurement:inventory_write': '纸箱库存出库与调整',
   'carton_procurement:closing_manage': '管理纸箱库存月结',
   'carton_procurement:import': '导入纸箱送货单与排期',
+  'carton_procurement:schedule_withdraw': '仓库主管退回纸箱周排期',
   'carton_procurement:exception_manage': '处理纸箱异常',
   'carton_procurement:customer_manage': '维护纸箱客户资料',
   'customer_price:compare': '比较报价差异',

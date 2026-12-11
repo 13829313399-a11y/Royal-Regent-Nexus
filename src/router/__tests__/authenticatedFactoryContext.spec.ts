@@ -14,6 +14,7 @@ import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { installIdentitySync } from '@/lib/identitySync'
 import { registerFactoryChangeGuard } from '@/lib/factoryChangeGuard'
+import { collaborationApi } from '@/api/collaboration'
 
 function user(primaryFactoryId: string, id = 'a'): AuthMeResponse {
   return {
@@ -115,6 +116,18 @@ describe('authenticated factory context with real navigation guards', () => {
     api.getMe.mockResolvedValue(user('huakang-c'))
     await refreshAndRevalidateAuthorization(useAuthStore(), router)
     expect(useAppStore().activeFactoryId).toBe('huadeng')
+  })
+
+  it('keeps a collaboration URL intact without reapplying its stale factory on refresh', async () => {
+    const capabilities = vi.spyOn(collaborationApi, 'get').mockResolvedValue({ eligible: true, enabled: true })
+    try {
+      await router.replace('/people?factory=huakang-a&org_unit_id=huakang-a')
+      const app = useAppStore()
+      app.setActiveFactory('huakang-b')
+      await refreshAndRevalidateAuthorization(useAuthStore(), router)
+      expect(router.currentRoute.value.fullPath).toBe('/people?factory=huakang-a&org_unit_id=huakang-a')
+      expect(app.activeFactoryId).toBe('huakang-b')
+    } finally { capabilities.mockRestore() }
   })
 
   it.each(['huadeng', 'group'])('returns retired material links to Sales in the %s context', async (factory) => {

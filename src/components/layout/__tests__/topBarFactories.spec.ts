@@ -1,4 +1,5 @@
-import { shallowMount } from '@vue/test-utils'
+import { flushPromises, shallowMount } from '@vue/test-utils'
+import { ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import MemberDirectoryEntry from '@/components/directory/MemberDirectoryEntry.vue'
@@ -6,6 +7,9 @@ import TopBar from '@/components/layout/TopBar.vue'
 import { factoryContexts, productionFactoryContextIds } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 import { registerFactoryChangeGuard } from '@/lib/factoryChangeGuard'
+import { auroraKey } from '@/components/aurora/scope'
+import { useWorkCenterStore } from '@/stores/workCenter'
+import { entry } from '@/features/work-center/__tests__/fixtures'
 
 const routeState = vi.hoisted(() => ({
   path: '/modules/engineering',
@@ -31,6 +35,7 @@ describe('TopBar factory switcher', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     routerReplaceMock.mockReset()
+    routerReplaceMock.mockResolvedValue(undefined)
     routeState.path = '/modules/engineering'
     routeState.name = 'modules-department'
     routeState.query = { layout: 'cards', factory: 'huaxing' }
@@ -153,5 +158,70 @@ describe('TopBar factory switcher', () => {
       expect(store.activeFactoryId).toBe('huadeng')
     }
     wrapper.unmount()
+  })
+
+  it.each([false, true])('switches the work-center filter and preserves only a matching detail (%s)', async (matchesFactory) => {
+    routeState.path = '/notifications'
+    routeState.name = 'notification-center'
+    const filters = { view: 'todo', q: '模具', module: 'molding', due: 'today', unread: '1', sort: 'latest' }
+    routeState.query = { ...filters, cursor: 'old-page', entry: 'selected' }
+    const store = useAppStore()
+    store.setActiveFactory('huakang-b')
+    useWorkCenterStore().selected = {
+      ...entry('selected'), source_factory: { id: 'huakang-a', label: '华康A' },
+      execution_factory: matchesFactory ? { id: 'huakang-b', label: '华康B' } : null,
+    }
+    const wrapper = shallowMount(TopBar, {
+      props: { homeScope: 'work-center' }, global: { provide: { [auroraKey as symbol]: ref(true) } },
+    })
+    try {
+      expect(routerReplaceMock).not.toHaveBeenCalled()
+      await wrapper.get('button[aria-label="切换至华康B"]').trigger('click')
+      await flushPromises()
+      expect(store.activeFactoryId).toBe('huakang-b')
+      const query = { ...filters, factory: 'huakang-b', cursor: undefined, entry: matchesFactory ? 'selected' : undefined }
+      expect(routerReplaceMock).toHaveBeenLastCalledWith(expect.objectContaining({ path: '/notifications', query }))
+      routeState.query = { ...filters, factory: 'huakang-b', ...(matchesFactory ? { entry: 'selected' } : {}) }
+      await wrapper.get('button[aria-label="切换至集团"]').trigger('click')
+      await flushPromises()
+      expect(store.activeFactoryId).toBe('group')
+      expect(routerReplaceMock).toHaveBeenLastCalledWith(expect.objectContaining({ path: '/notifications', query: { ...query, factory: undefined } }))
+    } finally { wrapper.unmount() }
+  })
+
+  it('respects the guard before changing a work-center factory or its address', async () => {
+    routeState.path = '/notifications'
+    routeState.name = 'notification-center'
+    routeState.query = { view: 'todo', entry: 'current' }
+    const unregister = registerFactoryChangeGuard(() => false)
+    const wrapper = shallowMount(TopBar, {
+      props: { homeScope: 'work-center' }, global: { provide: { [auroraKey as symbol]: ref(true) } },
+    })
+    try {
+      await wrapper.get('button[aria-label="切换至华康B"]').trigger('click')
+      expect(useAppStore().activeFactoryId).toBe('group')
+      expect(routerReplaceMock).not.toHaveBeenCalled()
+    } finally { unregister(); wrapper.unmount() }
+  })
+
+  it.each([
+    ['messages', '/messages', { conversation: 'thread', factory: 'huakang-a' }],
+    ['people-directory', '/people', { org_unit_id: 'huakang-c', q: '工程' }],
+    ['my-space', '/me', { section: 'appreciations', item: 'item-1' }],
+  ])('changes the %s capsule without redirecting or changing page filters', async (name, path, query) => {
+    routeState.path = path
+    routeState.name = name
+    routeState.query = { ...query } as Record<string, string>
+    const store = useAppStore()
+    const wrapper = shallowMount(TopBar, {
+      props: { homeScope: 'collaboration' }, global: { provide: { [auroraKey as symbol]: ref(true) } },
+    })
+    try {
+      await wrapper.get('button[aria-label="切换至华康B"]').trigger('click')
+      expect(store.activeFactoryId).toBe('huakang-b')
+      expect(wrapper.getComponent(MemberDirectoryEntry).props('currentFactoryId')).toBe('huakang-b')
+      expect(routeState.query).toEqual(query)
+      expect(routerReplaceMock).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 })

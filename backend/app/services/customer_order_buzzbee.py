@@ -23,6 +23,7 @@ from app.services.customer_order_manual import (
     apply_overrides_to_preview,
     decorate_manual_resolution_policy,
 )
+from app.services.order_workbook_font import BUZZBEE_NEW_ROW_COLOR, RowFontColor
 
 
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -1230,6 +1231,7 @@ class OoxmlSchedule:
         insert_row: int,
         values: dict[str, dict[str, Any]],
         reference_row_number: int | None = None,
+        row_font: RowFontColor | None = None,
     ) -> int:
         path = self.sheet_paths[sheet_name]
         root = etree.fromstring(self.parts[path])
@@ -1278,6 +1280,8 @@ class OoxmlSchedule:
             self._clear_cell(cell)
         for column, payload in values.items():
             self._set_cell(new_row, column, insert_row, **payload)
+        if row_font is not None:
+            row_font.apply(root, new_row)
 
         insertion_index = next(
             (index for index, row in enumerate(sheet_data.findall("m:row", NS)) if int(row.get("r", "0")) > insert_row),
@@ -1295,11 +1299,13 @@ class OoxmlSchedule:
         marker_column: str,
         marker: str,
         values: dict[str, dict[str, Any]],
+        row_font: RowFontColor | None = None,
     ) -> int:
         return self.insert_row_at(
             sheet_name,
             insert_row=self._find_marker_row(sheet_name, marker_column, marker),
             values=values,
+            row_font=row_font,
         )
 
     def set_recalculation(self) -> None:
@@ -1563,6 +1569,7 @@ def _build_preview_rows(
                 "standard": _clean_text(values.get("standard")),
                 "unit_price_hkd": _decimal_text(unit_price, 6),
                 "amount_hkd": _decimal_text(amount, 4),
+                "_po_price_history_fields": ["unit_price_hkd", "amount_hkd"] if unit_price is not None else [],
                 "packaging": _clean_text(values.get("packaging")),
                 "line_q": line_q,
                 "customer_q": customer_q,
@@ -1866,6 +1873,8 @@ def _item_row_values(
 def _write_item_order_row(
     workbook: OoxmlSchedule,
     row: dict[str, Any],
+    *,
+    row_font: RowFontColor | None = None,
 ) -> dict[str, Any]:
     sheet_name = _item_sheet_name(row)
     rows = workbook.read_rows(sheet_name)
@@ -1921,6 +1930,7 @@ def _write_item_order_row(
         insert_row=insert_row,
         values=_item_row_values(row, item_no=resolved_item_no, oqf_no=oqf_no),
         reference_row_number=template_row,
+        row_font=row_font,
     )
     if preparation_row is not None:
         shifted_preparation_row = preparation_row + 1
@@ -2062,6 +2072,9 @@ def export_buzzbee_batch_schedule(
 
     plain_schedule, _ = _decrypt_schedule(schedule_content)
     workbook = OoxmlSchedule(plain_schedule)
+    styles_path = "xl/styles.xml"
+    styles = etree.fromstring(workbook.parts[styles_path]) if factory_id == "huaxing" and preview["rows"] else None
+    row_font = RowFontColor(styles, BUZZBEE_NEW_ROW_COLOR) if styles is not None else None
     for row in preview["rows"]:
         order_values = _order_row_values(row)
         order_insert_row = workbook._find_marker_row("接单表", "M", "合计")
@@ -2071,6 +2084,7 @@ def export_buzzbee_batch_schedule(
             marker_column="M",
             marker="合计",
             values=order_values,
+            row_font=row_font,
         )
 
         marker = "水枪合计" if _is_water_product(row) else "子弹枪合计"
@@ -2082,11 +2096,14 @@ def export_buzzbee_batch_schedule(
             marker_column="R",
             marker=marker,
             values=review_values,
+            row_font=row_font,
         )
 
     for row in reversed(preview["rows"]):
-        _write_item_order_row(workbook, row)
+        _write_item_order_row(workbook, row, row_font=row_font)
 
+    if styles is not None:
+        workbook.parts[styles_path] = etree.tostring(styles, encoding="utf-8")
     workbook.set_recalculation()
     output = _encrypt_schedule(workbook.to_bytes())
     return output, preview["output_file_name"], preview

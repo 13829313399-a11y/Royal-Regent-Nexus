@@ -46,6 +46,7 @@ def test_empty_or_symlink_backups_are_rejected(tmp_path):
     ("20261130_0206", "unknown"), ("20261130_0205", "20261130_0206"),
     ("20261125_0204", "20261125_0210"), ("20261202_planning_merge", "20261130_0206"),
     ("20261125_0204", "20261130_0206", "unknown"),
+    ("20261207_schedule_merge", "20261208_po_prices"),
 ])
 def test_release_rejects_unknown_main_version_before_writes(tmp_path, monkeypatch, revisions):
     release=module();engine=create_engine('sqlite:///'+str(tmp_path/'main.db'))
@@ -61,7 +62,8 @@ def test_release_rejects_unknown_main_version_before_writes(tmp_path, monkeypatc
                                       "20261123_shipping_merge", "20261124_0202", "20261124_0203",
                                       "20261129_0204", "20261130_0205", "20261130_0206",
                                       "20261125_0204", "20261125_0205", "20261125_0206", "20261125_0207",
-                                      "20261125_0208", "20261125_0209", "20261125_0210", "20261202_planning_merge"])
+                                      "20261125_0208", "20261125_0209", "20261125_0210", "20261202_planning_merge",
+                                      "20261207_schedule_merge", "20261208_po_prices"])
 def test_qc_recognizes_existing_compatible_successors(tmp_path, monkeypatch, revision):
     release = module()
     engine = create_engine("sqlite:///" + (tmp_path / "main.db").as_posix())
@@ -87,9 +89,11 @@ def test_start_requires_preparation_and_readiness_requires_collection(tmp_path,m
                                               "20261125_0207", "20261125_0210", "20261202_planning_merge",
                                               ("20261125_0210", "20261130_0206"), ("20261125_0205", "20261129_0204"),
                                               ("20261202_planning_merge", "20261206_0204"),
-                                              ("20261206_0204", "20261206_0207", "20261202_planning_merge"), "20261207_schedule_merge"])
+                                              ("20261206_0204", "20261206_0207", "20261202_planning_merge"),
+                                              "20261207_schedule_merge", "20261208_po_prices"])
 def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, starting_revision):
     release = module()
+    assert release.REVISION == '20261208_po_prices'
     engine = create_engine('sqlite:///' + str(tmp_path / 'main.db'))
     with engine.begin() as conn:
         conn.execute(text('CREATE TABLE alembic_version(version_num TEXT)'))
@@ -130,6 +134,8 @@ def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, st
 
 
 @pytest.mark.parametrize('marker_revision,schema,heads', [
+    ('20261207_schedule_merge', 1, ['20261208_po_prices']),
+    ('20261208_po_prices', 1, ['20261207_schedule_merge']),
     ('20261130_0206', 1, ['20261202_planning_merge']),
     ('20261202_planning_merge', 0, ['20261202_planning_merge']),
     ('20261202_planning_merge', 1, ['20261130_0206']),

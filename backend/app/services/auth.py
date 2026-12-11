@@ -61,6 +61,7 @@ from app.services.iam_scope import (
 )
 from app.services.identity_catalog import DEPARTMENTS as IDENTITY_DEPARTMENTS
 from app.services.permission_codes import (
+    CARTON_SCHEDULE_WITHDRAW,
     INJECTION_PLANNING_PERMISSION_CODES,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
@@ -144,6 +145,7 @@ INTERNAL_QUOTE_P4_RELEASE_ROLE_PERMISSIONS = {
 DEFAULT_PASSWORD = "123456"
 PASSWORD_HASH_ITERATIONS = 160_000
 SESSION_HOURS = 12
+EXTENDED_SESSION_HOURS = 7 * 24
 MIN_SEED_ADMIN_PASSWORD_LENGTH = 12
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_FAILURE_WINDOW_MINUTES = 15
@@ -416,7 +418,7 @@ ROLE_PERMISSIONS = {
         "qc_inspection:audit_read",
         "qc_inspection:factory_summary",
     },
-    "admin": set(APPLICATION_PERMISSIONS) - {"qc_inspection:record_delete", *INJECTION_PLANNING_PERMISSION_CODES},
+    "admin": set(APPLICATION_PERMISSIONS) - {"qc_inspection:record_delete", CARTON_SCHEDULE_WITHDRAW, *INJECTION_PLANNING_PERMISSION_CODES},
 }
 
 QC_RECORD_ADMIN_ROLE_ID = "qc_record_admin"
@@ -2774,7 +2776,9 @@ def complete_password_reset_claim(
     )
 
 
-def create_session(db: Session, user: AuthUser, request: Request | None = None) -> str:
+def create_session(
+    db: Session, user: AuthUser, request: Request | None = None, *, hours: int = SESSION_HOURS
+) -> str:
     from app.services.identity_policy import lock_mutation, fail
     user_id = user.id
     verified_hash = user.password_hash
@@ -2794,7 +2798,7 @@ def create_session(db: Session, user: AuthUser, request: Request | None = None) 
         status="active",
         ip_address=request.client.host if request and request.client else "",
         user_agent=request.headers.get("user-agent", "") if request else "",
-        expires_at=(datetime.now() + timedelta(hours=SESSION_HOURS)).strftime("%Y-%m-%d %H:%M:%S"),
+        expires_at=(datetime.now() + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S"),
         created_at=now_text(),
     )
     db.add(session)
@@ -3001,6 +3005,18 @@ def authorization_decision(
     denied = [override for override in matching_overrides if override.effect == "deny"]
     if denied:
         return False, "user_override", tuple(sorted(override.id for override in denied)), "用户单独禁止"
+
+    if permission == CARTON_SCHEDULE_WITHDRAW:
+        if factory_id in ALLOWED_FACTORY_IDS and department in {"pmc-warehouse", "warehouse"}:
+            for grant in user.grants:
+                if (grant.role_id not in {"position_warehouse_supervisor", "position_warehouse_manager"}
+                        or grant.department not in {"pmc-warehouse", "warehouse"} or permission not in grant.permissions
+                        or not time_window_is_active(grant.valid_from, grant.valid_until, at)):
+                    continue
+                scope = system_position_grant_scope_source(grant, permission, factory_id)
+                if scope == "local" or scope == "cross_operate" and grant.role_id == "position_warehouse_manager":
+                    return True, scope, (grant.binding_id,), "仓库岗位授权"
+        return False, "schedule_withdraw_position_required", (), "仅有效授权范围内的仓库主管或经理可退回排期"
 
     # This capability is not delegable by a wildcard, override or another role.
     if permission == QC_RECORD_DELETE:

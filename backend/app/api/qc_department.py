@@ -42,6 +42,7 @@ EMPTY_ART_FILES = {
 }
 STATIC_FILES = {
     *EMPTY_ART_FILES,
+    "button-motion.css",
     "qc-select.js", "qc-select.css",
     "qc-empty-state.js", "qc-empty-state.css", "qc-empty-motion.js",
     "photo-swipe.js", "qc-mobile-entry.js", "qc-mobile-entry.css", "qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css",

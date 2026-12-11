@@ -6,9 +6,14 @@ import ShippingLoadingSheetPanel from './ShippingLoadingSheetPanel.vue'
 import ShippingGeneratedDocs from './ShippingGeneratedDocs.vue'
 import ShippingW217ExportHistory from './ShippingW217ExportHistory.vue'
 import ShippingW217SheetPanel from './ShippingW217SheetPanel.vue'
+import { supportsW217 } from './contracts'
 import type { LoadingDraft, LoadingHeader, LoadingLine } from '@/api/shippingMail'
+import type { W217MailSource } from './w217SourceLines'
 
-const props = defineProps<{ factoryId: string; preferW217?: boolean; initialMailTaskId?: string }>()
+const props = defineProps<{
+  factoryId: string; preferW217?: boolean; initialMailTaskId?: string; initialMailRevision?: number
+  initialCabinetTaskId?: string; initialCabinetTaskRevision?: number
+}>()
 const emit = defineEmits<{ notify: [message: string]; back: []; 'select-sheet': [sheet: 'cabinet' | 'w217'] }>()
 
 const cabinetSearch = ref('')
@@ -17,14 +22,14 @@ const sheetTypes = [
   { id: 'cabinet', label: 'DK 柜货单' },
   { id: 'w217', label: 'W车' },
 ] as const
-const requestedSheet = computed(() => props.preferW217 && props.factoryId === 'huaxing' ? 'w217' : 'cabinet')
+const showSheetToolbar = computed(() => supportsW217(props.factoryId))
+const requestedSheet = computed(() => props.preferW217 && showSheetToolbar.value ? 'w217' : 'cabinet')
 const activeSheet = ref<(typeof sheetTypes)[number]['id']>(requestedSheet.value)
 const openedW217 = ref(activeSheet.value === 'w217')
 const workspace = ref<HTMLElement>()
 const cabinetPanel = ref<InstanceType<typeof ShippingLoadingSheetPanel>>()
 const w217Panel = ref<InstanceType<typeof ShippingW217SheetPanel>>()
 const w217History = ref<InstanceType<typeof ShippingW217ExportHistory>>()
-const showSheetToolbar = computed(() => props.factoryId === 'huaxing')
 const exportPanel = computed(() => activeSheet.value === 'w217' ? w217Panel.value : cabinetPanel.value)
 const exportLabel = computed(() => activeSheet.value === 'w217' ? '生成 W 车出货单' : '生成 DK 柜货单')
 
@@ -53,10 +58,12 @@ function text(value: unknown) {
 
 function toLine(line: Record<string, unknown>): LoadingLine {
   const productCode = text(line.filingCode) || text(line.product_code)
+  const source = line.source && typeof line.source === 'object' ? line.source as Record<string, unknown> : {}
   return {
     id: newId(),
     blankAfter: line.blankAfter === true,
     tradingCompany: text(line.tradingCompany) || 'DK',
+    brand: text(line.brand ?? source.brand),
     contract: text(line.contract),
     filingCode: productCode,
     declareCode: text(line.declareCode) || productCode,
@@ -128,13 +135,21 @@ async function importCabinet(payload: { taskId: string; filename: string; header
   }
   emit('notify', `已把 ${payload.filename} 的表头与明细导入柜货单，请核对后导出。`)
 }
+
+async function importW217(payload: W217MailSource, onImported?: () => void) {
+  const panel = w217Panel.value
+  const factoryId = props.factoryId
+  const imported = await panel?.importMailDetails(payload)
+  if (imported && w217Panel.value === panel && props.factoryId === factoryId) onImported?.()
+}
 </script>
 
 <template>
   <section ref="workspace" class="scroll-mt-28 space-y-4" aria-label="SO出货表">
     <ShippingGeneratedDocs
-      :factory-id="factoryId" module="so" label="SO 出货表" :w217-target="activeSheet === 'w217'" :initial-mail-task-id="initialMailTaskId"
-      @import-cabinet="importCabinet" @import-w217="w217Panel?.importMailDetails($event)"
+      :factory-id="factoryId" module="so" label="SO 出货表" :w217-target="activeSheet === 'w217'"
+      :initial-mail-task-id="initialMailTaskId || initialCabinetTaskId" :initial-mail-revision="initialMailRevision ?? initialCabinetTaskRevision"
+      @import-cabinet="importCabinet" @import-w217="importW217"
     />
     <div v-show="activeSheet === 'cabinet'" class="space-y-4">
       <div v-if="!showSheetToolbar" class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 px-3 py-2.5">
@@ -155,11 +170,11 @@ async function importCabinet(payload: { taskId: string; filename: string; header
           </div>
         </div>
       </div>
-      <ShippingLoadingSheetPanel ref="cabinetPanel" :factory-id="factoryId" :initial-draft="cabinetDraft" :search-query="cabinetSearch" :export-in-toolbar="showSheetToolbar" @notify="emit('notify', $event)" @back="emit('back')" />
+      <ShippingLoadingSheetPanel ref="cabinetPanel" :factory-id="factoryId" :initial-draft="cabinetDraft" :initial-task-id="initialCabinetTaskId" :initial-task-revision="initialCabinetTaskRevision" :search-query="cabinetSearch" :export-in-toolbar="showSheetToolbar" @notify="emit('notify', $event)" @back="emit('back')" />
     </div>
     <div v-if="openedW217 && showSheetToolbar" v-show="activeSheet === 'w217'" class="space-y-4">
       <ShippingW217SheetPanel ref="w217Panel" :factory-id="factoryId" export-in-toolbar @notify="emit('notify', $event)" @back="emit('back')" @exported="w217History?.refresh()" />
-      <ShippingW217ExportHistory ref="w217History" :factory-id="factoryId" />
+      <ShippingW217ExportHistory ref="w217History" :factory-id="factoryId" :import-disabled="!w217Panel?.canRestore" @import="(id, filename) => w217Panel?.importSavedExport(id, filename)" />
     </div>
 
     <div v-if="showSheetToolbar" class="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 shadow-sm" role="group" aria-label="选择并生成 SO 出货单">

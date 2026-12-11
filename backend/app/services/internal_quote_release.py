@@ -1066,7 +1066,7 @@ def compare_quote_versions(
         frozen = _json_object(item.final_submission_manifest_json)
         summary = frozen.get("rr2_cost_summary") if item.module_version == "v4" and item.final_release_status == "issued" else None
         if not isinstance(summary, dict):
-            summary = _rr2_cost_summary(list(sections.values()), _cost_context(db, item), snapshot, item.qty, factory_id=item.factory_id)
+            summary = _rr2_cost_summary(list(sections.values()), _cost_context(db, item), snapshot, item.qty, factory_id=item.factory_id, customer=item.customer)
         return summary.get("shipping_pricing", {})
     header_changes.extend(_changes(prices(base, base_sections, base_snapshot), prices(target, target_sections, target_snapshot), "shipping_pricing"))
     for section_code in SECTION_NAMES:

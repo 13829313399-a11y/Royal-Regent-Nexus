@@ -10,6 +10,10 @@ export function useRegistrationForm() {
   const catalogState = ref<'loading' | 'ready' | 'empty' | 'error'>('loading')
   const catalogNotice = ref('')
   const errors = ref<FieldErrors>({})
+  const contactRequired = '手机或邮箱至少填写一项'
+  watch(() => form.email, email => {
+    if (email.trim() && errors.value.phone === contactRequired) delete errors.value.phone
+  })
   const message = ref('')
   const submitting = ref(false)
   const receipt = ref<RegisterResponse | null>(null)
@@ -40,7 +44,7 @@ export function useRegistrationForm() {
       if (!form[key].trim()) result[key] = `请填写${label}`
       else if (form[key].trim().length > max) result[key] = `${label}不能超过 ${max} 个字符`
     }
-    if (!form.phone.trim() && !form.email.trim()) result.phone = '手机或邮箱至少填写一项'
+    if (!form.phone.trim() && !form.email.trim()) result.phone = contactRequired
     if (form.phone.trim().length > 64) result.phone = '手机不能超过 64 个字符'
     if (form.email.trim().length > 128) result.email = '邮箱不能超过 128 个字符'
     else if (form.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) result.email = '请输入有效邮箱'
@@ -64,13 +68,13 @@ export function useRegistrationForm() {
   }
   async function next() {
     if (submitting.value) return
-    if (!validate()) { message.value = '请检查标出的信息'; await showErrors(); return }
+    if (!validate()) { message.value = ''; await showErrors(); return }
     message.value = ''; step.value = Math.min(3, step.value + 1)
     await nextTick(); document.querySelector<HTMLElement>('[data-auth-step-title]')?.focus()
   }
   async function submit() {
     if (submitting.value || receipt.value) return
-    if (!validate(3)) { message.value = '请检查标出的信息'; await showErrors(); return }
+    if (!validate(3)) { message.value = ''; await showErrors(); return }
     submitting.value = true; message.value = ''
     const summary = { username: form.username.trim(), name: form.display_name.trim(), organization: organization.value!.name, department: departments.value.find(d => d.code === form.department)!.name, position: form.position.trim() }
     try {
@@ -81,8 +85,9 @@ export function useRegistrationForm() {
     } catch (error) {
       if (disposed) return
       const problem = authProblem(error)
-      message.value = problem.uncertain ? '提交结果暂未确认，请核对现有申请后再手动重试。已填信息仍保留。' : problem.message
       errors.value = problem.fieldErrors
+      const repeatsFieldError = Object.values(errors.value).includes(problem.message)
+      message.value = problem.uncertain ? '提交结果暂未确认，请核对现有申请后再手动重试。已填信息仍保留。' : repeatsFieldError ? '' : problem.message
       if (['AUTH_ORGANIZATION_CHANGED','ORG_UNAVAILABLE','DEPARTMENT_UNAVAILABLE','INVALID_ORG'].includes(problem.code)) await loadCatalog()
       if (Object.keys(errors.value).length) await showErrors()
     } finally { if (!disposed) submitting.value = false }

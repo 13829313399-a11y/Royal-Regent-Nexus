@@ -111,12 +111,13 @@ function responsePasswordRequired(headers: Record<string, unknown> | undefined) 
   return String(headers?.['x-workbook-password-required'] ?? '').toLowerCase() === 'true'
 }
 
-function responseWarehouseSync(headers: Record<string, unknown> | undefined): WarehouseScheduleSyncResult {
+function responseWarehouseSync(headers: Record<string, unknown> | undefined): WarehouseScheduleSyncResult | null {
   try {
     const result = JSON.parse(decodeURIComponent(String(headers?.['x-warehouse-sync'] ?? ''))) as WarehouseScheduleSyncResult
-    if (['SUCCESS', 'ERROR'].includes(result.status) && typeof result.message === 'string') return result
+    if (result === null) return null
+    if (['SUCCESS', 'SKIPPED', 'ERROR'].includes(result.status) && typeof result.message === 'string') return result
   } catch { /* Older servers must not be presented as a successful handoff. */ }
-  return { status: 'ERROR', message: '服务端未返回仓库同步结果，请重试同步并核对仓库排期' }
+  return { status: 'ERROR', message: '服务端未返回仓库同步结果，请核对仓库排期' }
 }
 
 async function postCustomerOrderBlob(
@@ -156,11 +157,11 @@ export function createCustomerOrderApi(client: CustomerOrderHttpClient = http) {
   return {
     async synchronizeWarehouseSchedule(
       customerCode: string, scheduleFile: File, factoryId: string,
-      sourceKind: 'UPLOADED' | 'GENERATED', signal?: AbortSignal,
+      retryToken: string, signal?: AbortSignal,
     ) {
       const payload = new FormData()
       payload.append('factory_id', factoryId)
-      payload.append('source_kind', sourceKind)
+      payload.append('retry_token', retryToken)
       payload.append('schedule_file', scheduleFile)
       const response = await client.post<{ batch_id: string; duplicate: boolean; message: string }>(
         `/customer-orders/${customerCode}/warehouse-schedule`, payload,

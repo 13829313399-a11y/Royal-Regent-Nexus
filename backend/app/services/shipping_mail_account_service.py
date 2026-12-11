@@ -25,6 +25,7 @@ from app.services.shipping_mail_service import (
     create_batch_internal,
 )
 from app.services.shipping_schedule import resolve_planned_ship_date
+from app.services.transaction_lock import lock_transaction
 
 
 # The scheduler and manual requests share the deployment's single API process.
@@ -174,12 +175,12 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
             limit=max(1, min(int(limit), 500)),
             last_uid='' if include_synced else account.last_uid,
         )
-        run.fetched = len(messages)
         if messages:
             result = create_batch_internal(
                 db, factory_id, [(name, raw) for _, name, raw in messages],
                 created_by='system:imap', source='imap',
             )
+            lock_transaction(db, 'shipping-mail-records', factory_id)
             item_ids = [item['id'] for item in result.get('items') or []]
             run.imported = len(item_ids)
             run.confirmed = 0
@@ -221,6 +222,7 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
 
         else:
             run.message = '没有新邮件'
+        run.fetched = len(messages)
         account.last_sync_at = _now()
         account.last_status = 'ok'
         account.last_error = ''

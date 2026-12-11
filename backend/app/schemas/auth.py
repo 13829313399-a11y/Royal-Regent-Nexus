@@ -7,6 +7,7 @@ import re
 class LoginRequest(BaseModel):
     username: str
     password: str
+    keep_signed_in: bool = Field(default=False, strict=True)
 
 
 class RegisterRequest(BaseModel):

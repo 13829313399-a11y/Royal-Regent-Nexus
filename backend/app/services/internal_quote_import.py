@@ -9,9 +9,11 @@ from io import BytesIO
 from typing import Any, Callable
 from uuid import uuid4
 
+from PIL import Image as RasterImage
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
+from app.services.workbook_cell_images import worksheet_cell_image_paths
 from app.services.internal_quote_sewing import sewing_formula_multiplier, sewing_workbook_formulas
 
 
@@ -31,6 +33,7 @@ MAX_WORKBOOK_ROWS = 2000
 MAX_WORKBOOK_COLUMNS = 100
 MAX_OOXML_UNCOMPRESSED_SIZE = 120 * 1024 * 1024
 MAX_OOXML_ENTRIES = 5000
+MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024
 
 PAINTING_PROCESSES = (
     ("夹模", "clamp"),
@@ -65,6 +68,8 @@ class ParsedInternalQuoteImport:
     embedded_images: list[EmbeddedWorkbookImage] = field(default_factory=list)
     painting_options: list[dict[str, Any]] = field(default_factory=list)
     painting_style_row: int | None = None
+    sewing_plans: list[dict[str, Any]] = field(default_factory=list)
+    painting_styles: list[ParsedInternalQuoteImport] = field(default_factory=list)
 
 
 def text(value: object) -> str:
@@ -132,7 +137,7 @@ def _validate_ooxml(content: bytes) -> None:
         raise ValueError("文件不是有效的 xlsx/xlsm 工作簿") from error
 
 
-def _xls_workbook_rows(content: bytes) -> list[tuple[str, list[list[object]]]]:
+def _xls_workbook_rows(content: bytes, *, row_limit: int, visible_only: bool) -> list[tuple[str, list[list[object]]]]:
     import xlrd
 
     try:
@@ -140,8 +145,10 @@ def _xls_workbook_rows(content: bytes) -> list[tuple[str, list[list[object]]]]:
         try:
             sheets = []
             for sheet in workbook.sheets():
+                if visible_only and sheet.visibility != 0:
+                    continue
                 rows = []
-                for row_index in range(min(sheet.nrows, MAX_WORKBOOK_ROWS)):
+                for row_index in range(min(sheet.nrows, row_limit)):
                     rows.append([
                         xlrd.error_text_from_code.get(cell.value, "#VALUE!")
                         if cell.ctype == xlrd.XL_CELL_ERROR else cell.value
@@ -158,9 +165,10 @@ def _xls_workbook_rows(content: bytes) -> list[tuple[str, list[list[object]]]]:
     return sheets
 
 
-def workbook_rows(content: bytes, *, allow_xls: bool = False, row_limit: int = MAX_WORKBOOK_ROWS) -> list[tuple[str, list[list[object]]]]:
+def workbook_rows(content: bytes, *, allow_xls: bool = False, row_limit: int = MAX_WORKBOOK_ROWS,
+                  visible_only: bool = False) -> list[tuple[str, list[list[object]]]]:
     if allow_xls and content.startswith(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"):
-        return _xls_workbook_rows(content)
+        return _xls_workbook_rows(content, row_limit=row_limit, visible_only=visible_only)
     _validate_ooxml(content)
     try:
         workbook = load_workbook(BytesIO(content), data_only=True, read_only=True)
@@ -169,6 +177,8 @@ def workbook_rows(content: bytes, *, allow_xls: bool = False, row_limit: int = M
     sheets: list[tuple[str, list[list[object]]]] = []
     try:
         for sheet in workbook.worksheets:
+            if visible_only and sheet.sheet_state != "visible":
+                continue
             rows = [
                     list(row[:MAX_WORKBOOK_COLUMNS])
                     for row in sheet.iter_rows(
@@ -192,20 +202,41 @@ def workbook_embedded_images(
     *,
     source_column: int,
     min_source_row: int,
+    image_issues: dict[int, str] | None = None,
 ) -> list[EmbeddedWorkbookImage]:
-    """Extract floating Excel images anchored to a specific worksheet column.
-
-    openpyxl exposes worksheet drawing images separately from cell values.  The
-    importer otherwise sees only an empty picture cell; this function preserves
-    the actual image bytes and their visual row so the confirmation step can
-    attach them to the corresponding mold record.
-    """
+    """Resolve floating drawing anchors and in-cell references to their physical rows."""
     try:
         workbook = load_workbook(BytesIO(content), data_only=True, read_only=False)
     except Exception as error:
         raise ValueError("无法读取 Excel 中的嵌入图片") from error
+    if image_issues is None:
+        image_issues = {}
     extracted: list[EmbeddedWorkbookImage] = []
     row_counts: dict[int, int] = {}
+    column_letter = get_column_letter(source_column)
+    emitted = set()
+    total_bytes = 0
+
+    def record(row, data, image_format):
+        nonlocal total_bytes
+        formats = {"jpeg": (".jpg", "image/jpeg"), "png": (".png", "image/png"), "webp": (".webp", "image/webp")}
+        if image_format not in formats:
+            image_issues[row] = "图片格式无法作为报价附件，请将图片转为 PNG、JPEG 或 WebP"
+            return
+        if len(data) > MAX_ATTACHMENT_SIZE or total_bytes + len(data) > MAX_OOXML_UNCOMPRESSED_SIZE:
+            image_issues[row] = "图片超过导入大小限制，请压缩后重新导入"
+            return
+        # A fallback drawing may repeat an in-cell image on the same row.
+        identity = (row, data)
+        if identity in emitted:
+            return
+        emitted.add(identity)
+        total_bytes += len(data)
+        row_counts[row] = row_counts.get(row, 0) + 1
+        extension, content_type = formats[image_format]
+        extracted.append(EmbeddedWorkbookImage(row, source_column,
+            f"模具图片-{column_letter}{row}-{row_counts[row]}{extension}", content_type, data))
+
     try:
         if sheet_name not in workbook.sheetnames:
             return []
@@ -258,28 +289,56 @@ def workbook_embedded_images(
             try:
                 content_bytes = image._data()
             except Exception:
+                image_issues[row] = "浮动图片无法读取，请核对原表"
                 continue
-            image_format = str(getattr(image, "format", "png") or "png").lower()
-            if image_format in {"jpg", "jpeg"}:
-                extension, content_type = ".jpg", "image/jpeg"
-            elif image_format == "webp":
-                extension, content_type = ".webp", "image/webp"
-            else:
-                extension, content_type = ".png", "image/png"
-            row_counts[row] = row_counts.get(row, 0) + 1
-            column_letter = get_column_letter(source_column)
-            extracted.append(
-                EmbeddedWorkbookImage(
-                    source_row=row,
-                    source_column=column,
-                    file_name=f"模具图片-{column_letter}{row}-{row_counts[row]}{extension}",
-                    content_type=content_type,
-                    content=content_bytes,
-                )
-            )
+            # openpyxl converts BMP/TIFF drawings to PNG when reading their bytes.
+            image_format = "png" if content_bytes.startswith(b"\x89PNG\r\n\x1a\n") else str(image.format).lower()
+            record(row, content_bytes, image_format)
     finally:
         workbook.close()
-    return extracted
+    with zipfile.ZipFile(BytesIO(content)) as archive:
+        decoded = {}
+        for row, part in worksheet_cell_image_paths(archive, sheet_name, column_letter, min_source_row, MAX_WORKBOOK_ROWS):
+            if not part:
+                image_issues[row] = "图片引用缺少可用的内嵌文件，请在原表重新插入图片"
+                continue
+            if archive.getinfo(part).file_size > MAX_ATTACHMENT_SIZE:
+                image_issues[row] = "图片超过附件大小限制，请压缩后重新导入"
+                continue
+            if part not in decoded:
+                data = archive.read(part)
+                try:
+                    with RasterImage.open(BytesIO(data)) as picture:
+                        image_format = (picture.format or "").lower()
+                        picture.verify()
+                    decoded[part] = (data, image_format)
+                except (OSError, ValueError, SyntaxError, RasterImage.DecompressionBombError):
+                    decoded[part] = None
+            if decoded[part] is None:
+                image_issues[row] = "内嵌图片损坏或格式无法识别，请核对原表"
+                continue
+            record(row, *decoded[part])
+    return sorted(extracted, key=lambda image: image.source_row)
+
+
+def _apply_image_references(rows, images, issues, warnings):
+    by_row = {}
+    for image in images:
+        by_row.setdefault(image.source_row, []).append(image.file_name)
+    used = set()
+    for row in rows:
+        source_row = row.get("source_row")
+        used.add(source_row)
+        reference = str(row.get("image_reference") or "")
+        if source_row in by_row and (not reference or _image_placeholder(reference)):
+            row["image_reference"] = "；".join(by_row[source_row])
+        elif source_row in issues and _image_placeholder(reference):
+            row["image_reference"] = ""
+    warnings.extend(f"第 {row} 行{message}" for row, message in sorted(issues.items()) if row in used)
+
+
+def _image_placeholder(value):
+    return value in {"#VALUE!", "#N/A", "#REF!", "#NAME?"} or re.match(r"^=?(?:_xlfn\.)?DISPIMG\(", value, re.I)
 
 
 def row_has(row: list[object], *patterns: str) -> bool:
@@ -386,7 +445,12 @@ def _parse_mold(
         and "GATE" in layout_token(18)
         and "PICTURES" in layout_token(20)
     )
-    is_zhanxing_mold_base_layout = (
+    chinese_tooling_header = (
+        tuple(layout_token(i) for i in (0, 1, 2, 3, 4, 6)) ==
+        ("模号", "项目内容", "原料", "件", "套", "工模尺寸")
+        and "模价" in layout_token(7)
+    )
+    is_zhanxing_mold_base_layout = chinese_tooling_header or (
         len(header) >= 12
         and "ITEMDESCRIPTION" in layout_token(1)
         and "MATERIAL" in layout_token(2)
@@ -395,14 +459,14 @@ def _parse_mold(
     )
     is_zhanxing_split_capacity_machine_layout = (
         is_zhanxing_mold_base_layout
-        and len(header) >= 13
+        and len(header) >= 12
         and "产能" in layout_token(9)
         and "机型" in layout_token(10)
         and "重量" in layout_token(11)
-        and "REMARK" in layout_token(12)
     )
     is_zhanxing_combined_capacity_machine_layout = (
         is_zhanxing_mold_base_layout
+        and not is_zhanxing_split_capacity_machine_layout
         and (
             "日产能" in layout_token(9)
             or "机台大小" in layout_token(9)
@@ -491,11 +555,12 @@ def _parse_mold(
         joined = "".join(text(cell) for cell in row)
         if re.search(r"^[一二三四五六七八九十]、.+部分", joined):
             break
-        if (
-            is_zhanxing_mold_layout
-            and re.search(r"工模.*注塑模", normalized(value_at(row, 0)))
-        ):
-            break
+        raw_mold_no = text(value_at(row, columns["mold_no"]))
+        if re.fullmatch(r"工模(?:\(注塑模\)|注塑模)(?:[-－—–:：]?\d*套)?", normalized(raw_mold_no)):
+            if is_zhanxing_mold_layout:
+                break
+            last_mold_no = ""
+            continue
         if re.search(r"^(合计|小计|总计|说明|备注|客户确认|签名)", joined):
             continue
         # Merged footer clauses occupy the description column just like a
@@ -508,6 +573,10 @@ def _parse_mold(
             "machine", "target", "mold_base_type", "mold_base_material",
             "structure", "process", "cycle", "mold_size", "mold_specification",
         ))
+        if not has_detail_input:
+            note_header = normalized(raw_mold_no or value_at(row, columns["name"]))
+            if re.match(r"^NOTES?(?:[:：]|$)", note_header):
+                break
         if not has_detail_input and re.match(
             r"^(?:此报价(?:含|不含|未含)税|此報價(?:含|不含|未含)稅|"
             r"PAYMENT(?=[(:：]|$)|VALIDITY(?=[(:：]|$)|付款(?:方式|条款|條款)?(?=[(:：]|$)|"
@@ -517,7 +586,6 @@ def _parse_mold(
             last_mold_no = ""
             warnings.append(f"第 {source_row} 行为报价条款或签名栏，未作为模具导入")
             continue
-        raw_mold_no = text(value_at(row, columns["mold_no"]))
         name = text(value_at(row, columns["name"]))
         chinese_name = text(value_at(row, columns["chinese_name"]))
         price = number(value_at(row, columns["price"]))
@@ -642,7 +710,7 @@ def _parse_mold(
     elif is_zhanxing_mold_layout:
         warnings.append("F 列未识别到可提取的嵌入图片；如源表图片为链接，请改为嵌入图片后重试")
     else:
-        warnings.append("嵌入模具图片不自动写入报价，请在对应工程分段上传图片附件")
+        warnings.append("图片列未找到模具图片；可在工程部补充图片附件")
     if factory_id == "huadeng" and is_zhanxing_mold_layout:
         # Explicit new imports opt in. Existing Huadeng payloads remain whole-mold.
         grouped: list[dict[str, Any]] = []
@@ -1042,7 +1110,7 @@ def _painting_input_number(raw, formula, source_row, column_name):
     return result
 
 
-def _painting_blocks(rows, header_index, sheet_name):
+def _painting_blocks(rows, header_index, sheet_name, *, allow_empty=False):
     """Use the repeated column headers as boundaries, preserving physical Excel row numbers."""
     header = rows[header_index]
     markers = [i for i, row in enumerate(rows) if text(value_at(row, 0)) == "款号"
@@ -1074,6 +1142,8 @@ def _painting_blocks(rows, header_index, sheet_name):
             raise PaintingStyleInputError(f"喷油第 {marker + 1} 行有明细，请填写款号或款名")
         blocks.append(({"row": marker + 1, "code": code, "name": name, "detail_count": used}, end))
     if not blocks:
+        if allow_empty:
+            return None
         raise PaintingStyleInputError("喷油分款模板没有已填写的明细")
     return blocks
 
@@ -1734,44 +1804,8 @@ PARSERS: dict[str, Callable[..., tuple[dict[str, Any], int, list[str]]]] = {
 }
 
 
-def parse_internal_quote_workbook(
-    content: bytes,
-    import_type: str,
-    *,
-    rmb_hkd: Decimal = Decimal("0.85"),
-    fallback_qty: Decimal = Decimal("1"),
-    fallback_product_name: str = "",
-    factory_id: str = "",
-    painting_style_row: int | None = None,
-) -> ParsedInternalQuoteImport:
-    if import_type not in IMPORT_TYPE_DEPARTMENTS:
-        raise ValueError("不支持的内部报价导入类型")
-    sheets = workbook_rows(content, allow_xls=import_type in {"hair", "sewing"},
-                           row_limit=MAX_WORKBOOK_ROWS + (1 if import_type == "painting" else 0))
-    try:
-        sheet_name, rows, header_index = find_header(sheets, import_type)
-    except ValueError as exc:
-        if import_type == "painting" and any(name == "同系列喷油报价" or text(value_at(sheet[0], 0)) == "同系列喷油报价单" for name, sheet in sheets):
-            raise PaintingStyleInputError("请保留喷油分款模板的工序表头") from exc
-        raise
-    rows = [list(row) for row in rows]
-    blocks = _painting_blocks(rows, header_index, sheet_name) if import_type == "painting" else []
-    options = [option for option, _end in blocks]
-    if blocks:
-        if painting_style_row is None and len(blocks) > 1:
-            return ParsedInternalQuoteImport("painting", sheet_name, header_index + 1, 0, {"rows": []},
-                                             painting_options=options)
-        selected = next(((o, end) for o, end in blocks if o["row"] == (painting_style_row or options[0]["row"])), None)
-        if selected is None:
-            raise ValueError("请选择此喷油报价单中有效的款式")
-        option, end = selected
-        painting_style_row = header_index = option["row"]
-        rows = rows[:end]
-    elif painting_style_row is not None:
-        raise ValueError("该报价单没有分款标记")
-    elif import_type == "painting":
-        rows = rows[:MAX_WORKBOOK_ROWS]
-    if header_index + 1 < len(rows) and not blocks:
+def _merge_secondary_header(rows, header_index):
+    if header_index + 1 < len(rows):
         next_row = rows[header_index + 1]
         header_words = (
             "名称",
@@ -1818,8 +1852,142 @@ def parse_internal_quote_workbook(
                 for column in range(width)
             ]
             rows[header_index + 1] = []
+
+
+def _empty_painting_tab(rows, header):
+    after_total = False
+    for row in rows[header + 1:]:
+        if any(normalized(v) in {"合计", "小计", "总计", "总报价"} for v in row[:3]):
+            after_total = True
+            continue
+        # Some supplier templates end with a signature in column A after the total.
+        if after_total and not any(text(cell) for cell in row[1:]):
+            first = text(value_at(row, 0))
+            if not first or normalized(value_at(rows[header], 0)) in {"图片", "图"} or re.match(r"^(签名|签字|审核人|报价人|制表人)[:：]?", first):
+                continue
+        if any(text(cell) for cell in row):
+            return False
+    return True
+
+
+def _painting_catalog(content, sheets, selected_row, include_styles):
+    matches = []
+    for sheet_name, rows in sheets:
+        try:
+            _, _, header = find_header([(sheet_name, rows)], "painting")
+        except ValueError as exc:
+            if sheet_name == "同系列喷油报价" or text(value_at(rows[0], 0)) == "同系列喷油报价单":
+                raise PaintingStyleInputError("请保留喷油分款模板的工序表头") from exc
+            continue
+        matches.append((sheet_name, rows, header))
+    entries = []
+    for index, (sheet_name, rows, header) in enumerate(matches):
+        blocks = _painting_blocks(rows, header, sheet_name, allow_empty=len(matches) > 1)
+        if blocks is None:
+            continue
+        grouped = bool(blocks)
+        if not grouped:
+            if len(matches) == 1:
+                return None
+            if len(rows) > MAX_WORKBOOK_ROWS:
+                raise PaintingStyleInputError(f"喷油工作表超过 {MAX_WORKBOOK_ROWS} 行，请缩短后再导入")
+            _merge_secondary_header(rows, header)
+            if _empty_painting_tab(rows, header):
+                continue
+            blocks = [({"row": header + 1, "code": "", "name": sheet_name}, len(rows))]
+        for option, end in blocks:
+            physical = option["row"]
+            # Keep historical first-sheet selection IDs and distinguish equal rows on different tabs.
+            option.update(row=index * (MAX_WORKBOOK_ROWS + 1) + physical, source_row=physical, sheet_name=sheet_name)
+            entries.append((option, rows, physical if grouped else header, end, grouped))
+    if not entries:
+        if matches:
+            raise PaintingStyleInputError("喷油分款模板没有已填写的明细")
+        return None
+    options = [entry[0] for entry in entries]
+    catalog = ParsedInternalQuoteImport("painting", matches[0][0], matches[0][2] + 1, 0, {"rows": []}, painting_options=options)
+    if selected_row is not None and not any(option["row"] == selected_row for option in options):
+        raise ValueError("请选择此喷油报价单中有效的款式")
+    data_by_sheet = {}
+    selected = None
+    formulas = load_workbook(BytesIO(content), data_only=False, read_only=True)
+    try:
+        for option, rows, header, end, grouped in entries:
+            active = option["row"] == selected_row or (selected_row is None and len(entries) == 1)
+            if not (active or include_styles or not grouped):
+                continue
+            sheet = option["sheet_name"]
+            if sheet not in data_by_sheet:
+                image_col = column_index(rows[header], ("图片", "图  片", "IMAGE", "PICTURES"))
+                image_issues = {}
+                images = workbook_embedded_images(content, sheet, source_column=image_col + 1 if image_col is not None else 21,
+                                                  min_source_row=1, image_issues=image_issues)
+                data_by_sheet[sheet] = (list(formulas[sheet].iter_rows(max_row=len(rows), max_col=MAX_WORKBOOK_COLUMNS, values_only=True)), images, image_issues)
+            formula_rows, images, image_issues = data_by_sheet[sheet]
+            try:
+                fragment, count, warnings = _parse_painting(rows[:end], header, formula_rows=formula_rows, series_template=grouped)
+            except ValueError as exc:
+                raise PaintingStyleInputError(f"{sheet} · {option['name'] or option['code']}：{exc}") from exc
+            source_rows = {row["source_row"] for row in fragment["rows"]}
+            style = ParsedInternalQuoteImport("painting", sheet, header + 1, count, fragment, warnings,
+                                              [image for image in images if image.source_row in source_rows],
+                                              painting_options=options, painting_style_row=option["row"])
+            _apply_image_references(fragment["rows"], style.embedded_images, image_issues, warnings)
+            option["detail_count"] = count
+            if active:
+                selected = style
+            if include_styles:
+                catalog.painting_styles.append(style)
+    finally:
+        formulas.close()
+    if selected and (selected_row is not None or not include_styles):
+        return selected
+    return catalog
+
+
+def parse_internal_quote_workbook(
+    content: bytes,
+    import_type: str,
+    *,
+    rmb_hkd: Decimal = Decimal("0.85"),
+    fallback_qty: Decimal = Decimal("1"),
+    fallback_product_name: str = "",
+    factory_id: str = "",
+    painting_style_row: int | None = None,
+    include_painting_styles: bool = False,
+    caixing_sewing: bool = False,
+) -> ParsedInternalQuoteImport:
+    if import_type not in IMPORT_TYPE_DEPARTMENTS:
+        raise ValueError("不支持的内部报价导入类型")
+    dedicated = import_type == "sewing" and factory_id == "huaxing" and caixing_sewing
+    sheets = workbook_rows(content, allow_xls=import_type in {"hair", "sewing"}, visible_only=dedicated,
+                           row_limit=MAX_WORKBOOK_ROWS + (1 if import_type == "painting" or dedicated else 0))
+    if dedicated:
+        from app.services.internal_quote_caixing_sewing import parse_plans
+        plans = parse_plans(sheets, max_rows=MAX_WORKBOOK_ROWS)
+        if plans:
+            first = plans[0]
+            warnings = []
+            for plan in plans:
+                prefix = re.match(r"^\d{4,}", plan["sheet_name"])
+                if prefix and plan["sku"] and prefix[0] != plan["sku"]:
+                    warnings.append(f'工作表「{plan["sheet_name"]}」名称与表内货号 {plan["sku"]} 不同，请核对款号。')
+            return ParsedInternalQuoteImport(
+                "sewing", first["sheet_name"] if len(plans) == 1 else "请选择车缝方案",
+                first["header_row"], first["row_count"] if len(plans) == 1 else 0,
+                first["payload_fragment"] if len(plans) == 1 else {}, warnings=warnings, sewing_plans=plans)
+    if import_type == "painting":
+        catalog = _painting_catalog(content, sheets, painting_style_row, include_painting_styles)
+        if catalog is not None:
+            return catalog
+        if painting_style_row is not None:
+            raise ValueError("该报价单没有分款标记")
+    sheet_name, rows, header_index = find_header(sheets, import_type)
+    rows = [list(row) for row in rows[:MAX_WORKBOOK_ROWS]]
+    _merge_secondary_header(rows, header_index)
     embedded_images: list[EmbeddedWorkbookImage] = []
     embedded_images_by_row: dict[int, list[EmbeddedWorkbookImage]] = {}
+    image_issues = {}
     if import_type in {"mold", "painting"}:
         image_column = column_index(
             rows[header_index],
@@ -1830,6 +1998,7 @@ def parse_internal_quote_workbook(
             sheet_name,
             source_column=(image_column + 1) if image_column is not None else 21,
             min_source_row=header_index + 2,
+            image_issues=image_issues,
         )
         for image in embedded_images:
             embedded_images_by_row.setdefault(image.source_row, []).append(image)
@@ -1849,7 +2018,7 @@ def parse_internal_quote_workbook(
         sheet_name=sheet_name,
         factory_id=factory_id,
         embedded_images_by_row=embedded_images_by_row,
-        **({"formula_rows": formula_rows, "series_template": bool(blocks)} if import_type == "painting" else {}),
+        **({"formula_rows": formula_rows, "series_template": False} if import_type == "painting" else {}),
         **({"sewing_formulas": sewing_workbook_formulas(content, sheet_name, len(rows), MAX_WORKBOOK_COLUMNS)} if import_type == "sewing" else {}),
         **({"fallback_product_name": fallback_product_name} if import_type == "hair" else {}),
     )
@@ -1862,6 +2031,7 @@ def parse_internal_quote_workbook(
             if isinstance(row, dict)
         }
         embedded_images = [image for image in embedded_images if image.source_row in used_source_rows]
+        _apply_image_references(parsed_rows, embedded_images, image_issues, warnings)
     return ParsedInternalQuoteImport(
         target_department=IMPORT_TYPE_DEPARTMENTS[import_type],
         sheet_name=sheet_name,
@@ -1870,6 +2040,4 @@ def parse_internal_quote_workbook(
         payload_fragment=fragment,
         warnings=warnings,
         embedded_images=embedded_images,
-        painting_options=options,
-        painting_style_row=painting_style_row,
     )

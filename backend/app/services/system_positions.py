@@ -26,6 +26,7 @@ from app.services.permission_codes import (
     UV_OPS_PERMISSION_CODES,
     BUSINESS_PERMISSION_CODES,
     CARTON_PROCUREMENT_PERMISSION_CODES,
+    CARTON_SCHEDULE_WITHDRAW,
     CARTON_SPECIAL_REQUEST_PERMISSION_CODES,
     CARTON_SUPPLIER_PERMISSION_CODES,
     INTERNAL_QUOTE_SELF_REVIEW_PERMISSION_CODE,
@@ -209,6 +210,7 @@ _GENERAL_MANAGER_PERMISSION_CODE_LIST = (
 GENERAL_MANAGER_PERMISSION_CODES = frozenset(_GENERAL_MANAGER_PERMISSION_CODE_LIST)
 GENERAL_MANAGER_EXCLUDED_BUSINESS_PERMISSION_CODES: frozenset[str] = frozenset(
     (
+        CARTON_SCHEDULE_WITHDRAW,
         # Request-only access stays explicit; existing order writers already submit.
         *CARTON_SPECIAL_REQUEST_PERMISSION_CODES,
         # New material-ledger roles are granted explicitly at business cutover.
@@ -633,7 +635,7 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         sort_order=500,
         description="跨厂操作 PMC 仓库领料、发料、原料与纸箱库存及下游订单收件箱",
         scope_mode=CROSS_FACTORY_OPERATE_SCOPE,
-        permission_codes=WAREHOUSE_PERMISSION_CODES,
+        permission_codes=(*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW),
     ),
     SystemPositionDefinition(
         role_id="position_warehouse_supervisor",
@@ -642,7 +644,7 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         department_name="仓库",
         sort_order=510,
         description="仓库领料、发料与库存管理",
-        permission_codes=WAREHOUSE_PERMISSION_CODES,
+        permission_codes=(*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW),
     ),
     SystemPositionDefinition(
         role_id="position_warehouse_keeper",
@@ -931,7 +933,10 @@ def validate_system_position_definitions() -> None:
     ):
         raise RuntimeError("仓库内置职位必须可维护原料资料")
     if not all(
-        definition.permission_codes == WAREHOUSE_PERMISSION_CODES
+        definition.permission_codes == (
+            WAREHOUSE_PERMISSION_CODES if definition.role_id == "position_warehouse_keeper"
+            else (*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW)
+        )
         and definition.scope_mode == (
             CROSS_FACTORY_OPERATE_SCOPE
             if definition.role_id == "position_warehouse_manager"

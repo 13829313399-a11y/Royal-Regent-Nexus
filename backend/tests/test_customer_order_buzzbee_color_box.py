@@ -55,8 +55,8 @@ def test_append_after_body_occupied_column_preserves_notes_and_all_original_cell
             assert reopened[name][coordinate].value == value
             assert tuple(reopened[name][coordinate]._style or [0] * 9) == style
     assert boxes.prepare_review(reopened) == column
-    assert reopened["正单评审表"].max_column == column + 2
-    assert [review.cell(3, column + i).value for i in range(3)] == ["彩盒编号", "系列", "备注"]
+    assert reopened["正单评审表"].max_column == column + 1
+    assert [review.cell(3, c).value for c in (20, column, column + 1)] == ["备注", "彩盒编号", "系列"]
 
 
 def test_unique_full_identity_can_supply_history_code_and_notes_need_no_cross_row_lookup():
@@ -127,7 +127,7 @@ def test_existing_manual_or_formula_value_is_never_overwritten(existing):
     review = book["正单评审表"]
     review["W3"], review["W4"] = "彩盒编号", existing
     assert boxes.prepare_review(book) == 23
-    assert review["W4"].value == existing and review.max_column == 25
+    assert review["W4"].value == existing and review.max_column == 24
 
 
 def test_cancelled_and_shipped_sections_are_not_backfilled():
@@ -166,9 +166,52 @@ def test_new_column_extends_existing_print_area_without_moving_titles():
     review.print_title_rows = "1:3"
     review.merge_cells("A1:T1")
     boxes.prepare_review(book)
-    assert "$W$12" in review.print_area
+    assert "$V$12" in review.print_area
     assert review.print_title_rows == "$1:$3"
     assert str(review.merged_cells) == "A1:T1"
+
+
+@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize("tail_content", ["empty", "formula", "comment"])
+def test_review_keeps_primary_note_without_hiding_an_existing_tail_note(online, tail_content):
+    from types import SimpleNamespace
+    from openpyxl.comments import Comment
+    from app.services import buzzbee_schedule_excel
+
+    book = template()
+    review = book["正单评审表"]
+    review_order(book, note="保留业务备注")
+    for address, label in zip(("U3", "V3", "W3", "X3", "Y3"), ("彩盒编号", "系列", "备注", "纸箱", "拆单来源")):
+        review[address] = label
+    review.column_dimensions.group("U", "W", hidden=False)
+    review["X4"], review["Y4"] = "=J4/K4", "原拆单来源"
+    if tail_content == "formula":
+        review["W4"] = '=""'
+    if tail_content == "comment":
+        review["W4"].comment = Comment("需人工补录", "业务")
+
+    if online:
+        source = data(book)
+        layout, _ = buzzbee_schedule_excel.parse(source)
+        snapshot = SimpleNamespace(id="huaxing/buzzbee", layout=layout, source=source)
+        output = buzzbee_schedule_excel.export(snapshot, [])
+        review = openpyxl.load_workbook(BytesIO(output))["正单评审表"]
+    else:
+        boxes.prepare_review(book)
+        review = roundtrip(book)["正单评审表"]
+
+    assert review["T3"].value == "备注" and review["T4"].value == "保留业务备注"
+    assert review["X4"].value == "=J4/K4" and review["Y4"].value == "原拆单来源"
+    assert not review.column_dimensions["U"].hidden
+    if tail_content == "empty":
+        assert review["W3"].value is None and review.column_dimensions["W"].hidden
+        assert review.column_dimensions["U"].max == 22
+    else:
+        assert review["W3"].value == "备注" and review.column_dimensions["U"].max == 23
+        if tail_content == "formula":
+            assert review["W4"].value == '=""'
+        else:
+            assert review["W4"].comment.text == "需人工补录"
 
 
 @pytest.mark.parametrize("packaging", [CODE, f"{CODE}-HT(r2)", "", "普通彩盒"])

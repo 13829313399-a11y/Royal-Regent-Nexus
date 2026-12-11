@@ -51,6 +51,8 @@ class CustomerOrderLineOut(BaseModel):
     customer_release_no: str = ""
     customer_label: str = ""
     price_basis: str = ""
+    po_price_source: str = ""
+    po_price_values: dict[str, str] | None = None
     price_details: list[dict[str, str]] = []
     price_details_text: str = ""
     quantity: str
@@ -59,6 +61,8 @@ class CustomerOrderLineOut(BaseModel):
     standard: str
     unit_price_hkd: str
     amount_hkd: str
+    factory_unit_price_hkd: str = ""
+    factory_amount_hkd: str = ""
     unit_price_usd: str = ""
     amount_usd: str = ""
     unit_price_cny: str = ""
@@ -90,9 +94,9 @@ class CustomerOrderImportSummaryOut(BaseModel):
 
 
 class CustomerOrderImportPreviewOut(BaseModel):
+    po_price_reference: dict | None = None
     generation_notice: dict | None = None
     ai_recognition: dict | None = None
-    warehouse_sync: dict | None = None
     preview_schema_version: str
     customer_code: str
     factory_id: str

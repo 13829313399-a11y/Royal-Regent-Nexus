@@ -7,8 +7,13 @@ import { parseBusinessTimestamp } from '@/lib/dateTime'
 import { canArchive, normalizeFactory } from '@/features/work-center/metadata'
 import type { PersonalPatch, WorkEntry, WorkPreferences, WorkQuery, WorkSnapshot } from '@/features/work-center/types'
 
-export const defaultWorkQuery = (): WorkQuery => ({ view: 'todo', factory_scope: 'authorized', module: '', q: '', due: 'all', unread_only: false, limit: 30 })
+export const defaultWorkQuery = (): WorkQuery => ({ view: 'todo', sort: 'smart', factory_scope: 'authorized', module: '', q: '', due: 'all', unread_only: false, limit: 30 })
 const defaultPreferences = (): WorkPreferences => ({ sound_enabled: false, toast_level: 'assigned', version: 0, business_timezone: 'Asia/Shanghai' })
+
+type PanelFeed = 'activity' | 'info'
+function panelFeed(limit: number) {
+  return { limit, request: 0, items: ref<WorkEntry[]>([]), loading: ref(false), error: ref(''), loaded: ref(false) }
+}
 export const useWorkCenterStore = defineStore('work-center', () => {
   const auth = useAuthStore()
   const snapshot = ref<WorkSnapshot | null>(null)
@@ -17,14 +22,17 @@ export const useWorkCenterStore = defineStore('work-center', () => {
   const query = ref<WorkQuery>(defaultWorkQuery())
   const loading = ref(false), error = ref(''), detailError = ref(''), syncing = ref(false), pendingRefresh = ref(false)
   const workspaceOpen = ref(false), workspaceEngaged = ref(false), panelOpen = ref(false), personalBusy = ref(false)
-  const toasts = ref<WorkEntry[]>([]), toastOverflow = ref(0), information = ref<WorkEntry[]>([])
-  const panelTab = ref<'todo' | 'info'>('todo'), informationLoading = ref(false), informationError = ref(''), informationLoaded = ref(false)
+  const toasts = ref<WorkEntry[]>([]), toastOverflow = ref(0)
+  const panelTab = ref<'todo' | PanelFeed>('todo')
+  const feeds = { info: panelFeed(8), activity: panelFeed(10) }
+  const { items: information, loading: informationLoading, error: informationError, loaded: informationLoaded } = feeds.info
+  const { items: activity, loading: activityLoading, error: activityError, loaded: activityLoaded } = feeds.activity
   const preferences = ref(defaultPreferences())
   let sequence = 0, detailSequence = 0, controller: AbortController | undefined
   let timer: ReturnType<typeof setTimeout> | undefined, running = false, failures = 0, channel: BroadcastChannel | undefined
   let known = new Set<string>(), baseline = false, stopAuthWatch: (() => void) | undefined
   const account = computed(() => `${auth.currentUser?.id ?? ''}:${auth.authorizationVersion}:${auth.authzMode}:${auth.currentUser?.identity?.effective_context_key ?? ''}:${auth.currentUser?.identity?.employment_epoch ?? ''}`)
-  let infoSequence = 0, accessGeneration = 0, activeWrites = 0
+  let accessGeneration = 0, activeWrites = 0
   let snapshotReceivedAt = 0
   let preferencesLoaded = false, preferenceRequest: Promise<void> | undefined
   const feedback = ref('')
@@ -40,13 +48,22 @@ export const useWorkCenterStore = defineStore('work-center', () => {
     preferencesLoaded = false; preferenceRequest = undefined
     preferences.value = defaultPreferences()
   }
+  function clearPanelFeeds() {
+    for (const feed of Object.values(feeds)) {
+      feed.request++
+      feed.items.value = []
+      feed.loading.value = feed.loaded.value = false
+      feed.error.value = ''
+    }
+  }
   function clear() {
     ++accessGeneration; activeWrites = 0; personalBusy.value = false; feedback.value = ''
     resetPreferences()
     clearTimeout(timer)
     ++sequence; ++detailSequence; controller?.abort(); snapshot.value = bell.value = null; selected.value = null
-    ++infoSequence; information.value = []; panelOpen.value = false; toasts.value = []; toastOverflow.value = 0; known = new Set(); baseline = false; pendingRefresh.value = false; error.value = detailError.value = ''
-    informationLoading.value = informationLoaded.value = false; informationError.value = ''; panelTab.value = 'todo'
+    clearPanelFeeds()
+    panelOpen.value = false; toasts.value = []; toastOverflow.value = 0; known = new Set(); baseline = false; pendingRefresh.value = false; error.value = detailError.value = ''
+    panelTab.value = 'todo'
     query.value = defaultWorkQuery(); loading.value = syncing.value = false
     workspaceEngaged.value = false
   }
@@ -99,7 +116,7 @@ export const useWorkCenterStore = defineStore('work-center', () => {
     try {
       const current = query.value
       const bellQuery = { view: 'todo' as const, limit: 8 }
-      const shared = current.view === 'todo' && current.factory_scope === 'authorized' && !current.module &&
+      const shared = current.view === 'todo' && current.sort === 'smart' && current.factory_scope === 'authorized' && !current.module &&
         !current.q && current.due === 'all' && !current.unread_only && !current.cursor && current.limit >= 8
       const [{ snapshot: next, receivedAt }, separate] = await Promise.all([
         workCenterApi.snapshot(workspaceOpen.value ? { ...current, selected_id: selected.value?.id } : bellQuery, controller.signal)
@@ -114,8 +131,7 @@ export const useWorkCenterStore = defineStore('work-center', () => {
       if (snapshot.value && snapshot.value.context.viewer_key !== next.context.viewer_key) {
         ++accessGeneration; activeWrites = 0; personalBusy.value = false; feedback.value = ''; pendingRefresh.value = false
         resetPreferences()
-        ++detailSequence; ++infoSequence; information.value = []
-        informationLoaded.value = informationLoading.value = false; informationError.value = ''
+        ++detailSequence; clearPanelFeeds()
         selected.value = null; toasts.value = []; toastOverflow.value = 0; known.clear(); baseline = false
       }
       const ids = new Set(top.items.map(stamp))
@@ -129,13 +145,15 @@ export const useWorkCenterStore = defineStore('work-center', () => {
         const all = [...toasts.value, ...accepted]
         toasts.value = all.slice(0, 3); toastOverflow.value += Math.max(0, all.length - 3)
       }
-      const newVisible = baseline && next.items.some(item => !snapshot.value?.items.some(previous => previous.id === item.id))
       known = new Set([...known, ...ids].slice(-500)); baseline = true
-      if (background && workspaceOpen.value && (selected.value || query.value.cursor || workspaceEngaged.value) && newVisible) {
-        pendingRefresh.value = true
-        // Preserve position, but remove revoked/finished rows immediately.
-        const current = new Map(next.items.map(item => [item.id, item]))
-        next.items = (snapshot.value?.items ?? []).flatMap(item => current.has(item.id) ? [current.get(item.id)!] : [])
+      if (background && workspaceOpen.value && snapshot.value && (selected.value || query.value.cursor || workspaceEngaged.value)) {
+        const incoming = new Map(next.items.map(item => [item.id, item]))
+        const staying = snapshot.value.items.map(item => incoming.get(item.id)).filter(item => item !== undefined)
+        if (next.items.some((item, index) => item.id !== staying[index]?.id)) {
+          pendingRefresh.value = true
+          // Keep readers in place while immediately removing rows no longer returned.
+          next.items = staying
+        }
       }
       snapshotReceivedAt = receivedAt
       snapshot.value = next; bell.value = top; error.value = ''; failures = 0
@@ -150,7 +168,10 @@ export const useWorkCenterStore = defineStore('work-center', () => {
         if ('state' in next.selected_entry_state) { clearSelection(); detailError.value = '事项已失效或不在当前可见范围' }
         else selected.value = next.selected_entry_state
       }
-      if (panelOpen.value && panelTab.value === 'info') await loadInformation()
+      if (panelOpen.value && panelTab.value !== 'todo') {
+        loading.value = syncing.value = false
+        await loadPanelFeed(panelTab.value)
+      }
       return seq === sequence && identity === account.value
     } catch (failure) {
       if (seq !== sequence || identity !== account.value) return
@@ -166,14 +187,16 @@ export const useWorkCenterStore = defineStore('work-center', () => {
       if (seq === sequence) { loading.value = syncing.value = false; schedule() }
     }
   }
-  async function selectEntry(id: string) {
+  async function selectEntry(id: string, { markRead = true }: { markRead?: boolean } = {}) {
     const seq = ++detailSequence, identity = account.value
     detailError.value = ''; selected.value = null
     try {
       const item = await workCenterApi.entry(id)
       if (seq !== detailSequence || identity !== account.value) return
       selected.value = item
-      await patch(item, { observed_content_version: item.content_version }, false)
+      if (markRead && item.personal.read_state !== 'read') {
+        await patch(item, { observed_content_version: item.content_version }, false)
+      }
     } catch (failure) {
       if (seq === detailSequence && identity === account.value && !accessDenied(failure)) detailError.value = getApiErrorMessage(failure)
     }
@@ -187,7 +210,9 @@ export const useWorkCenterStore = defineStore('work-center', () => {
       if (generation !== accessGeneration || identity !== account.value || viewer !== snapshot.value?.context.viewer_key) return
       if (selected.value?.id === item.id) selected.value = result
       for (const snap of [snapshot.value, bell.value]) if (snap) snap.items = snap.items.map(row => row.id === result.id ? result : row)
-      information.value = information.value.map(row => row.id === result.id ? result : row)
+      for (const feed of Object.values(feeds)) {
+        feed.items.value = feed.items.value.map(row => row.id === result.id ? result : row)
+      }
       broadcast(); if (reload) await refresh()
       if (generation !== accessGeneration || identity !== account.value || viewer !== snapshot.value?.context.viewer_key) return
       return result
@@ -222,21 +247,28 @@ export const useWorkCenterStore = defineStore('work-center', () => {
     } finally { endWrite(generation) }
   }
   function markVisibleRead(entries = snapshot.value?.items ?? []) { return batchPatch(entries, 'read') }
-  async function loadInformation() {
+  async function loadPanelFeed(view: PanelFeed) {
     if (!auth.currentUser) { clear(); return }
-    const seq = ++infoSequence, identity = account.value, viewer = snapshot.value?.context.viewer_key
-    informationLoading.value = true; informationError.value = ''
+    const viewer = snapshot.value?.context.viewer_key
+    // The main snapshot establishes the authorized viewer before any panel feed is published.
+    if (!viewer) return
+    const feed = feeds[view]
+    const seq = ++feed.request, identity = account.value
+    const isCurrent = () => seq === feed.request && identity === account.value && viewer === snapshot.value?.context.viewer_key
+    feed.loading.value = true; feed.error.value = ''
     try {
-      const result = await workCenterApi.snapshot({ view: 'info', limit: 8 })
-      if (seq !== infoSequence || identity !== account.value || viewer !== snapshot.value?.context.viewer_key) return
-      if (viewer && result.context.viewer_key !== viewer) { clear(); void refresh(); return }
-      information.value = result.items; informationLoaded.value = true
+      const result = await workCenterApi.snapshot({ view, limit: feed.limit })
+      if (!isCurrent()) return
+      if (result.context.viewer_key !== viewer) { clear(); void refresh(); return }
+      feed.items.value = result.items; feed.loaded.value = true
     } catch (failure) {
-      if (seq !== infoSequence || identity !== account.value || viewer !== snapshot.value?.context.viewer_key) return
+      if (!isCurrent()) return
       if (accessDenied(failure)) return
-      informationError.value = getApiErrorMessage(failure)
-    } finally { if (seq === infoSequence) informationLoading.value = false }
+      feed.error.value = getApiErrorMessage(failure)
+    } finally { if (seq === feed.request) feed.loading.value = false }
   }
+  const loadInformation = () => loadPanelFeed('info')
+  const loadActivity = () => loadPanelFeed('activity')
   async function savePreferences(values: Partial<WorkPreferences>) {
     const identity = account.value, generation = accessGeneration
     try {
@@ -292,5 +324,6 @@ export const useWorkCenterStore = defineStore('work-center', () => {
     return refresh()
   }
   return { snapshot, bell, selected, query, loading, error, detailError, syncing, pendingRefresh, workspaceOpen, workspaceEngaged, panelOpen,
-    personalBusy, toasts, toastOverflow, information, informationLoading, informationError, informationLoaded, panelTab, loadInformation, preferences, summary, count, serverNow, clear, clearSelection, accessDenied, refresh, selectEntry, patch, markVisibleRead, batchPatch, feedback, savePreferences, start, stop, setQuery }
+    personalBusy, toasts, toastOverflow, information, informationLoading, informationError, informationLoaded, panelTab, loadInformation,
+    activity, activityLoading, activityError, activityLoaded, loadActivity, preferences, summary, count, serverNow, clear, clearSelection, accessDenied, refresh, selectEntry, patch, markVisibleRead, batchPatch, feedback, savePreferences, start, stop, setQuery }
 })

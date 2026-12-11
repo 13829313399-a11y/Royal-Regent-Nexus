@@ -16,14 +16,15 @@ beforeEach(() => {
   state.auth = reactive({ can: state.can, currentUser: { id: 'user-a', identity: { employment_epoch: 1 } } })
 })
 describe('accounting invoice factory workspace', () => {
-  it('sets accounting department and checks exact factory scope', () => {
+  it.each(['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'])('sets accounting department and checks exact %s factory scope', factory => {
+    state.app.activeFactory.id = factory
     const wrapper = mountView()
     expect(state.app.setActiveDepartment).toHaveBeenCalledWith('accounting')
-    expect(state.can).toHaveBeenCalledWith('mainland_invoice:generate', 'huakang-a', 'accounting')
-    expect(wrapper.get('iframe').attributes('src')).toBe('/mainland-invoice/?factory_id=huakang-a')
+    expect(state.can).toHaveBeenCalledWith('mainland_invoice:generate', factory, 'accounting')
+    expect(wrapper.get('iframe').attributes('src')).toBe('/mainland-invoice/?factory_id=' + factory)
     const links = wrapper.findAllComponents(RouterLinkStub)
     expect(links.map(link => link.text())).toEqual(['返回会计部', '会计部模块中心'])
-    expect(links.every(link => link.props('to') === '/modules/accounting?factory=huakang-a')).toBe(true)
+    expect(links.every(link => link.props('to') === '/modules/accounting?factory=' + factory)).toBe(true)
   })
   it('replaces the iframe on factory switch, discarding old results', async () => {
     const wrapper = mountView()
@@ -61,6 +62,7 @@ describe('accounting invoice factory workspace', () => {
     expect(index).toBeLessThan(router.indexOf("path: '/modules/:department/:module'"))
     expect(router.slice(index, index + 500)).toContain('strictPermissions: true')
     expect(router.slice(index, index + 500)).toContain("permissionDepartment: 'accounting'")
+    expect(router.slice(index, index + 500)).toContain('permissionFactoryContext: true')
     expect(router).toContain("path: '/modules/sales-business/mainland-invoice'")
     expect(router).toContain("redirect: to => ({ name: 'mainland-invoice', query: to.query, hash: to.hash })")
     const source = readFileSync('src/data/enterpriseMock.ts', 'utf8')

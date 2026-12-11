@@ -482,7 +482,7 @@ describe('customer pricing settings in the other customer converters', () => {
     const result = convertCaixingInternalQuote(source, '68963.xlsx', 'plastic', pricing)
     const quote = result.sheets[0]!.quoteData
     expect(quote.injectionRows).toEqual(before.injectionRows)
-    expect(quote.summary.material.packagingMaterial).toBeCloseTo(before.summary.material.packagingMaterial / 1.02 * 1.1, 4)
+    expect(quote.summary.material.packagingMaterial).toBeCloseTo((1.2 + 3.9 / 4) / .98 * 1.1, 4)
     expect(quote.summary.markupRate).toBe(.25)
     expect(quote.summary.exFactoryUsd).toBe(Math.round(quote.summary.exFactoryHkd / 8 * 1000) / 1000)
     expect(quote.summary.domesticTransportationHkd).toBe(.786)

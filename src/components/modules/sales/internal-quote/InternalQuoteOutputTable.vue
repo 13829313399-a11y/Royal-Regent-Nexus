@@ -2,13 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch, type CSSProperties } from 'vue'
 import { registerQuoteNavigationGuard } from '@/features/internal-quote/navigationGuard'
 import { ArrowLeft, Check, FileSpreadsheet, LoaderCircle, RotateCcw, Save, Search, X } from '@lucide/vue'
-import { internalQuoteOutputApi, type OutputCell, type OutputEdits, type OutputField, type OutputLayout } from '@/api/internalQuoteOutput'
+import { internalQuoteOutputApi, type OutputCell, type OutputEdits, type OutputField, type OutputLayout, type OutputSourceWorkbook } from '@/api/internalQuoteOutput'
 import InternalQuoteReplaceSourceDialog from './InternalQuoteReplaceSourceDialog.vue'
 import InternalQuotePriceAnnotationEditor from './InternalQuotePriceAnnotationEditor.vue'
 import InternalQuoteAmountAdjustment from './InternalQuoteAmountAdjustment.vue'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
 import { getApiErrorMessage } from '@/lib/http'
 import { columnLabel } from '@/features/spreadsheet-merge/mergeHelpers'
+import { internalQuoteSectionDefinitions } from '@/data/internalQuoteDeskConfig'
 
 const props = defineProps<{ quoteId: string; collaborationRoute: string }>()
 const emit = defineEmits<{ saved: []; dirty: [value: boolean] }>()
@@ -23,7 +24,10 @@ const replaceOpen = ref(false)
 const previewPending = ref(false)
 const imageReading = ref(new Set<string>())
 function setImageReading(id: string, busy: boolean) { if (busy) imageReading.value.add(id); else imageReading.value.delete(id) }
-const sourceLoading = ref(false)
+const activeSource = ref('')
+const sourceSheetName = ref('')
+const sourceSheets = ref<Record<string, OutputLayout['sheets']>>({})
+const loadingSources = ref(new Set<string>())
 const sourceError = ref('')
 const loading = ref(false)
 const saving = ref(false)
@@ -45,12 +49,29 @@ const dirty = computed(() => changedCount.value > 0)
 const outdatedFormulaWarnings = computed(() => (display.value?.warnings ?? []).filter(w => w.code === 'formula_outdated'))
 const otherWarnings = computed(() => (display.value?.warnings ?? []).filter(w => w.code !== 'formula_outdated'))
 const outdatedDepartments = computed(() => [...new Set(outdatedFormulaWarnings.value.map(w => w.section_name).filter(Boolean))].join('、'))
-const formulaRecoveryRoute = computed(() => {
+function recoveryRoute(param: 'formulaRecovery' | 'outputSection', value: string) {
   const target = new URL(props.collaborationRoute, window.location.origin)
-  target.searchParams.set('formulaRecovery', '1')
+  target.searchParams.set(param, value)
   return target.pathname + target.search + target.hash
+}
+const activeSourceSheets = computed(() => sourceSheets.value[activeSource.value] ?? [])
+const sourceTabs = computed(() => {
+  const files = base.value?.source_workbooks ?? []
+  const names = new Map<string, number>()
+  for (const file of files) names.set(file.file_name, (names.get(file.file_name) ?? 0) + 1)
+  const occurrences = new Map<string, number>()
+  return files.map(file => {
+    if (names.get(file.file_name) === 1) return { ...file, label: file.file_name }
+    const department = internalQuoteSectionDefinitions.find(s => s.code === file.department)?.label ?? file.department
+    const label = `${file.file_name} · ${department}`
+    const sequence = (occurrences.get(label) ?? 0) + 1
+    occurrences.set(label, sequence)
+    return { ...file, label: sequence === 1 ? label : `${label}（${sequence}）` }
+  })
 })
-const sheet = computed(() => display.value?.sheets.find(s => s.name === sheetName.value) ?? display.value?.sheets[0])
+const sheet = computed(() => activeSource.value
+  ? activeSourceSheets.value.find(s => s.name === sourceSheetName.value) ?? activeSourceSheets.value[0]
+  : display.value?.sheets.find(s => s.name === sheetName.value) ?? display.value?.sheets[0])
 const groupMap = computed(() => new Map((base.value?.groups ?? []).map(g => [g.id, g])))
 const visibleGroups = computed(() => (base.value?.groups ?? []).filter(g =>
   (!selectedGroups.value || selectedGroups.value.includes(g.id))
@@ -138,39 +159,42 @@ function changedCell(cell: OutputCell) {
   const ids = [cell.binding?.group, ...(cell.binding?.groups ?? [])]
   return ids.some(id => id && groupMap.value.get(id)?.fields.some(f => changedIds.value.includes(f.id)))
 }
-function withSourceSheets(layout: OutputLayout, sources: OutputLayout['sheets']): OutputLayout {
-  return { ...layout, sheets: [...layout.sheets.filter(s => !s.source), ...sources] }
-}
-async function loadSourceSheets(id = props.quoteId, context = generation) {
-  if (!base.value || sourceLoading.value) return
-  const token = base.value.base_token
-  sourceLoading.value = true
+function selectGeneratedSheet(name: string) {
+  activeSource.value = ''
   sourceError.value = ''
+  sheetName.value = name
+  selectedCell.value = ''
+}
+
+async function openSource(file: OutputSourceWorkbook) {
+  const context = generation
+  activeSource.value = file.id
+  sourceSheetName.value = ''
+  selectedCell.value = ''
+  sourceError.value = ''
+  if (sourceSheets.value[file.id] || loadingSources.value.has(file.id)) return
+  loadingSources.value.add(file.id)
   try {
-    const result = await internalQuoteOutputApi.get(id, true)
-    if (context !== generation || !base.value || !display.value) return
-    if (result.base_token !== token || base.value.base_token !== token) {
-      sourceError.value = '原始报价资料已更新，请重新读取后查看。'
-      return
-    }
-    const sources = result.sheets.filter(s => s.source)
-    // Only attach the immutable source tabs. Never overwrite a live price
-    // preview, its warnings or unsaved inputs when this slower read finishes.
-    base.value = withSourceSheets(base.value, sources)
-    display.value = withSourceSheets(display.value, sources)
+    const result = await internalQuoteOutputApi.source(props.quoteId, file.id)
+    if (generation !== context) return
+    if (result.sha256 !== file.sha256) throw new Error('原表已更换，请重新读取报价。')
+    sourceSheets.value[file.id] = result.sheets
   } catch (cause) {
-    if (context === generation) sourceError.value = `原始报价表读取失败：${messageOf(cause)}`
+    if (generation === context && activeSource.value === file.id) sourceError.value = messageOf(cause)
   } finally {
-    if (context === generation) sourceLoading.value = false
+    if (generation === context) loadingSources.value.delete(file.id)
   }
 }
+
 async function load() {
   const id = props.quoteId
   const current = ++generation
   ++previewSequence
   clearTimeout(timer)
   loading.value = true
-  sourceLoading.value = false
+  activeSource.value = ''
+  sourceSheets.value = {}
+  loadingSources.value = new Set()
   sourceError.value = ''
   error.value = ''
   try {
@@ -183,7 +207,6 @@ async function load() {
     annotations.value = {}; previewPending.value = false
     selectedCell.value = ''
     if (!result.sheets.some(s => s.name === sheetName.value)) sheetName.value = result.sheets[0]?.name ?? ''
-    if (result.source_workbooks_pending) void loadSourceSheets(id, current)
   } catch (cause) {
     if (current === generation) error.value = messageOf(cause)
   } finally {
@@ -198,7 +221,7 @@ async function preview() {
   try {
     const result = await internalQuoteOutputApi.preview(props.quoteId, payload(), false)
     if (context !== generation || current !== previewSequence) return
-    display.value = withSourceSheets(result, base.value?.sheets.filter(s => s.source) ?? [])
+    display.value = result
     previewPending.value = false
     error.value = ''
   } catch (cause) {
@@ -269,7 +292,7 @@ defineExpose({ save, dirty, canLeave })
     </header>
     <div class="output-status">
       <span v-if="sheet?.source">原始报价：{{ sheet.source.file_name }} · 只读，显示上传时的内容；调整后的金额以“报价明细”为准。</span>
-      <span v-else-if="base?.read_only">当前版本只读；需要修改时，请返回填写页复制新版本。</span>
+      <span v-else-if="base?.read_only">当前版本只读。已冻结报价可由有权限的用户在报价首页解除冻结。</span>
       <span v-else>点击有绿色标记的单元格修改。合计及换算结果自动计算。</span>
       <span v-if="previewing"><LoaderCircle class="spinning" :size="13" />正在重算…</span>
       <span v-else-if="dirty" class="dirty">{{ changedCount }} 处未保存 · {{ error ? '需核对' : '表格显示试算结果' }}</span>
@@ -285,11 +308,21 @@ defineExpose({ save, dirty, canLeave })
     <div v-if="outdatedFormulaWarnings.length" class="output-formula-notice" role="status">
       <div><strong>旧公式待重算</strong><p>已保存的部门资料仍保留，无需重新填写。请按当前公式重算后再核对总价、输出。</p><p v-if="outdatedDepartments">涉及部门：{{ outdatedDepartments }}。</p><small>重算沿用本报价原有汇率和参考价格；历史输出文件保持不变。</small></div>
       <span v-if="dirty || saving || imageReading.size" class="output-formula-pending">请先保存表格修改，再前往重算。</span>
-      <RouterLink v-else :to="formulaRecoveryRoute" class="output-formula-link"><RotateCcw :size="15" />前往重算</RouterLink>
+      <RouterLink v-else :to="recoveryRoute('formulaRecovery', '1')" class="output-formula-link"><RotateCcw :size="15" />前往重算</RouterLink>
     </div>
-    <p v-if="otherWarnings.length" class="output-error">{{ otherWarnings.map(w => w.message).filter(Boolean).join(' ') }}</p>
+    <div v-if="otherWarnings.length" class="output-error" role="status">
+      <div v-for="(warning, index) in otherWarnings" :key="index" class="output-warning">
+        <span>{{ warning.message }}</span>
+        <RouterLink v-if="warning.section_code && !dirty && !saving && !imageReading.size" :to="recoveryRoute('outputSection', warning.section_code)">前往{{ warning.section_name || '部门' }}处理</RouterLink>
+      </div>
+      <small v-if="dirty">请先保存表格修改，再前往部门处理。</small>
+    </div>
     <details v-if="base?.removed_adjustments?.length" class="output-status"><summary>旧报价单有 {{ base.removed_adjustments.length }} 项调价未匹配新项目，需核对（均未计入新报价）</summary><p v-for="(item,index) in base.removed_adjustments" :key="index">{{ item.section_name }} · {{ item.name }} · 原采用 HKD {{ item.amount_hkd }} / 件 · {{ item.reason }}。请在对应新项目重新确认调价。</p></details>
     <div v-if="loading && !display" class="output-empty"><LoaderCircle class="spinning" />正在生成报价表格…</div>
+    <div v-else-if="activeSource && loadingSources.has(activeSource)" class="output-empty" role="status"><LoaderCircle class="spinning" />正在读取所选原表…</div>
+    <div v-else-if="activeSource && sourceError" class="output-empty" role="alert">原表读取失败，{{ sourceError }}
+      <button v-for="file in base?.source_workbooks?.filter(f => f.id === activeSource)" :key="file.id" @click="openSource(file)">重试读取原表</button>
+    </div>
     <div v-else-if="sheet" class="output-grid-scroll" :aria-busy="previewing || loading">
       <div :style="{ zoom: zoom / 100, width: `${width + 38}px`, position: 'relative' }" class="output-paper">
         <table class="output-grid" :style="{ width: `${width + 38}px` }" :aria-label="sheet.name">
@@ -297,7 +330,7 @@ defineExpose({ save, dirty, canLeave })
           <thead><tr><th class="output-corner" /><th v-for="(_, i) in sheet.widths" :key="i">{{ columnLabel(i) }}</th></tr></thead>
           <tbody><tr v-for="row in sheet.rows" :key="row.index" :style="{ height: `${row.height}px` }">
             <th class="output-row-number">{{ row.index }}</th>
-            <td v-for="cell in row.cells" :key="cell.address" :rowspan="cell.rowspan" :colspan="cell.colspan" :style="cell.style as CSSProperties"
+            <td v-for="cell in row.cells" :key="cell.address" :rowspan="cell.rowspan" :colspan="cell.colspan" :style="(cell.style ?? sheet.styles?.[cell.style_id ?? -1]) as CSSProperties"
               :title="cell.comment" :data-cell="cell.address" :class="{ editable: canEditCell(cell), changed: changedCell(cell), selected: selectedCell === cell.address, unavailable: cell.unavailable }">
               <template v-if="isInline(cell)">
                 <label v-for="field in fieldsForCell(cell)" :key="field.id" class="output-inline-field">
@@ -310,10 +343,20 @@ defineExpose({ save, dirty, canLeave })
             </td>
           </tr></tbody>
         </table>
-        <img v-for="(picture, i) in sheet.images" :key="i" :src="picture.src" alt="报价产品图片" :style="{ position: 'absolute', left: `${picture.left + 38}px`, top: `${picture.top + 23}px`, width: `${picture.width}px`, height: `${picture.height}px`, objectFit: 'contain', pointerEvents: 'none' }">
+        <img v-for="(picture, i) in sheet.images" :key="i" loading="lazy" :src="picture.src" alt="报价产品图片" :style="{ position: 'absolute', left: `${picture.left + 38}px`, top: `${picture.top + 23}px`, width: `${picture.width}px`, height: `${picture.height}px`, objectFit: 'contain', pointerEvents: 'none' }">
       </div>
     </div>
-    <div class="output-total-bar" aria-live="polite"><span>当前总价 <strong>{{ previewPending || previewing || error || display?.quote_price_hkd == null ? '待核算' : `HKD ${Number(display.quote_price_hkd).toFixed(4)}` }}</strong></span><span>{{ previewPending || previewing ? '正在重算…' : dirty ? '未保存试算' : '已保存金额' }}</span><small v-if="!previewPending && !previewing && !error && display?.quote_price_hkd != null">成本 HKD {{ Number(display.factory_price_hkd).toFixed(4) }} · {{ targetComparison }}</small></div><footer class="output-tabs"><button v-for="s in display?.sheets" :key="s.name" :class="{ active: s.name === sheet?.name }" @click="sheetName = s.name; selectedCell = ''"><FileSpreadsheet :size="14" />{{ s.name }}</button><span v-if="sourceLoading" role="status">正在读取原始报价表…</span><span v-else-if="sourceError" role="alert">{{ sourceError }} <button @click="loadSourceSheets()">重试读取原表</button></span><span>已上传的 Excel 原表随报价一起导出</span></footer>
+    <div class="output-total-bar" aria-live="polite"><span>当前总价 <strong>{{ previewPending || previewing || error || display?.quote_price_hkd == null ? '待核算' : `HKD ${Number(display.quote_price_hkd).toFixed(4)}` }}</strong></span><span>{{ previewPending || previewing ? '正在重算…' : dirty ? '未保存试算' : '已保存金额' }}</span><small v-if="!previewPending && !previewing && !error && display?.quote_price_hkd != null">成本 HKD {{ Number(display.factory_price_hkd).toFixed(4) }} · {{ targetComparison }}</small></div><footer class="output-tabs">
+      <button v-for="s in display?.sheets" :key="s.name" :class="{ active: !activeSource && s.name === sheet?.name }"
+        :aria-pressed="!activeSource && s.name === sheet?.name" @click="selectGeneratedSheet(s.name)"><FileSpreadsheet :size="14" />{{ s.name }}</button>
+      <button v-for="file in sourceTabs" :key="file.id" :class="{ active: activeSource === file.id }"
+        :aria-pressed="activeSource === file.id" :title="file.label" @click="openSource(file)"><FileSpreadsheet :size="14" />{{ file.label }}</button>
+      <span>已上传的 Excel 原表随报价一起导出</span>
+    </footer>
+    <nav v-if="activeSourceSheets.length > 1" class="output-tabs" aria-label="所选原表的工作表">
+      <button v-for="s in activeSourceSheets" :key="s.name" :class="{ active: s.name === sheet?.name }"
+        :aria-pressed="s.name === sheet?.name" @click="sourceSheetName = s.name">{{ s.name }}</button>
+    </nav>
     <div v-if="drawer" class="output-drawer-backdrop" @click.self="drawer = false">
       <aside class="output-drawer" role="dialog" aria-modal="true" aria-label="修改原始名称与单价" @keydown.esc="drawer = false">
         <header><div><strong>名称与报价调价</strong><p>修改现有明细，保存到同一张报价。</p></div><button aria-label="关闭明细" @click="drawer = false"><X :size="20" /></button></header>
@@ -333,6 +376,9 @@ defineExpose({ save, dirty, canLeave })
 </template>
 
 <style scoped>
+.output-warning { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
+.output-warning + .output-warning { margin-top: 6px; }
+.output-warning a { color: inherit; text-decoration: underline; }
 .output-formula-notice{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:14px 18px;border-block:1px solid #e9d6ae;background:#fff8eb;color:#80541c;font-size:13px;line-height:1.6}.output-formula-notice p{margin:4px 0}.output-formula-notice small{font-size:12px}.output-formula-link{display:inline-flex;align-items:center;justify-content:center;gap:6px;flex-shrink:0;border:1px solid #bddbd4;border-radius:7px;background:#fff;padding:9px 12px;color:#19685b;text-decoration:none}.output-formula-link:focus-visible{outline:2px solid #14796b;outline-offset:2px}.output-formula-pending{font-weight:600}
 .output-total-bar{display:flex;gap:20px;align-items:center;flex-wrap:wrap;padding:14px 20px;background:#e6f7ee;color:#205d48;border-top:1px solid #bddbd4}.output-total-bar strong{font-size:20px;margin-left:10px}.output-total-bar small{margin-left:auto}.output-note-button{border:1px solid #b4d7c6;border-radius:4px;background:#edf9f1;color:#23715a;font:11px Arial;padding:3px 5px}
 

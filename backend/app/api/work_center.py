@@ -32,9 +32,9 @@ def viewer(request: Request, response: Response, db: Session = Depends(session))
 def snapshot(view: str = "todo", factory_scope: str = "authorized", module: str = "", q: str = Query("", max_length=160),
              unread_only: bool = False, due: str = "all", cursor: str | None = Query(None, max_length=2048),
              limit: int = Query(30, ge=1, le=100), selected_id: str | None = Query(None, max_length=512),
-             db: Session = Depends(session), user=Depends(viewer)):
+             sort: str = "smart", db: Session = Depends(session), user=Depends(viewer)):
     args = dict(view=view, factory_scope=factory_scope, module=module, q=q,
-                unread_only=unread_only, due=due, cursor=cursor, limit=limit, selected_id=selected_id)
+                unread_only=unread_only, due=due, cursor=cursor, limit=limit, selected_id=selected_id, sort=sort)
     try:
         with db.begin_nested():
             return service.snapshot(db, user, **args)

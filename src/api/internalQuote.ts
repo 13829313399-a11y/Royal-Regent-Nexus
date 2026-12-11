@@ -254,8 +254,12 @@ export interface ApiPaintingSource {
   product_name: string
 }
 
+export type PaintingAllocations = Record<string, { style_row: number; component_assignments?: Record<string, string> } | null>
 export interface ApiInternalQuoteImportPreview {
-  painting_options?: Array<{ row: number; code: string; name: string; detail_count: number }>
+  sewing_options?: Array<{ sheet_name: string; sku: string; row_count: number; group_count: number; total_hkd: string }>
+  painting_targets?: Array<{ quote_id: string; quote_no: string; product_name: string; version_label: string; scenario_name: string; components: Array<{ id: string; name: string }> }>
+  painting_options?: Array<{ row: number; code: string; name: string; detail_count: number; sheet_name?: string; source_row?: number; total_hkd?: string; image_count?: number; warnings?: string[]
+    lines?: Array<{ key: string; label: string; source_row: number }> }>
   painting_style_row?: number | null
   embedded_images?: Array<{ source_row: number; file_name: string; content_type: string; data_base64: string }>
   assignment_rows?: Array<{ key: string; label: string; source_row: string | number; mold_no: string }>
@@ -965,9 +969,10 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       })
       return response.data
     },
-    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string) {
+    async previewImport(quoteId: string, importType: ApiInternalQuoteImportPreview['import_type'], file: File, draft?: { revision: number; payload: Record<string, unknown> }, replaceAttachmentId?: string, eduCompanion?: File) {
       const form = new FormData()
       form.append('file', file)
+      if (eduCompanion) form.append('edu_companion', eduCompanion)
       if (replaceAttachmentId) form.append('replace_attachment_id', replaceAttachmentId)
       if (draft) {
         form.append('draft_payload', JSON.stringify(draft.payload))
@@ -1011,10 +1016,14 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       revision: number,
       componentAssignments?: Record<string, string>,
       electronicQuoteTarget?: string,
+      paintingAllocations?: PaintingAllocations,
+      sewingSheet?: string,
     ) {
       const response = await client.post<ApiInternalQuoteImportConfirm>(`/internal-quotes/${quoteId}/imports/${batchId}/confirm`, {
         revision,
         ...(componentAssignments ? { component_assignments: componentAssignments } : {}),
+        ...(sewingSheet ? { sewing_sheet: sewingSheet } : {}),
+        ...(paintingAllocations ? { painting_allocations: paintingAllocations } : {}),
         ...(electronicQuoteTarget ? { electronic_quote_target: electronicQuoteTarget } : {}),
       })
       return response.data

@@ -2,6 +2,7 @@ from io import BytesIO
 
 import openpyxl
 import pytest
+from openpyxl.styles import Font
 
 from app.services import customer_order_unified as service
 from app.services import customer_order_huaxing_unified as mapping
@@ -48,6 +49,7 @@ def test_summary_links_actual_lane_and_independent_row_preserving_history():
     wb[first]['H4'], wb[first]['I4'] = '40210-1', '转盘枪'
     wb[second]['H4'], wb[second]['I4'] = '57520-3', '水枪'
     wb['接单表']['B4'] = '不能覆盖的手工备注'
+    wb['接单表']['B4'].font = Font(color='FF008000')
     wb['接单表']['B5'] = '第二条备注'
     rows = [dict(id=str(i), product_no=item, quantity='12', units_per_carton='6', reference_no=f'SO{i}',
                  item_sheet_name=lane, customer_name='客', issues=[], _huaxing_customer='buzzbee')
@@ -60,6 +62,9 @@ def test_summary_links_actual_lane_and_independent_row_preserving_history():
     assert wb['正单评审表']['J5'].value == f'=IF(LEN(\'{second}\'!K5)=0,"",\'{second}\'!K5)'
     assert wb[first]['I4'].value == '转盘枪'
     assert wb['接单表']['B4'].value == '不能覆盖的手工备注'
+    assert wb['接单表']['B4'].font.color.rgb == 'FF008000'
+    for sheet, position in ((first, 5), (second, 5), ('接单表', 6), ('正单评审表', 5)):
+        assert all(cell.font.color.rgb == 'FF271CFA' for cell in wb[sheet][position] if cell.value is not None)
 
 
 def test_buzzbee_variant_requires_unique_order_or_customer_evidence():
@@ -103,6 +108,8 @@ def test_unknown_lane_cannot_be_exported_by_confirming_an_unresolved_issue():
     wb = template()
     mapping.export_rows(wb, [dict(item_sheet_name='', product_no='UNKNOWN', _huaxing_customer='buzzbee')])
     assert wb['ITEM待补资料']['H4'].value == 'UNKNOWN'
+    for sheet in ('ITEM待补资料', '接单表', '正单评审表'):
+        assert all(cell.font.color.rgb == 'FF271CFA' for cell in wb[sheet][4] if cell.value is not None)
 
 
 def test_broken_reserved_review_price_uses_exact_new_order_row_only():
@@ -275,7 +282,11 @@ def test_buzzbee_new_orders_precede_amount_footer_and_keep_detail_styles():
         for number in numbers:
             if item:
                 assert ws.cell(number, 2).value == '正式PO'
-            assert ws.cell(number, reference_column)._style == source_styles[name]
+            cell = ws.cell(number, reference_column)
+            non_font_style = copy(cell._style)
+            non_font_style.fontId = source_styles[name].fontId
+            assert non_font_style == source_styles[name]
+            assert cell.font == Font(name='Arial', size=11, color='FF271CFA')
             assert ws.row_dimensions[number].height >= 31
         assert ws.cell(4, reference_column).value == f'SYNTH-OLD-{name}-4'
     for index, (lane, item_number) in enumerate(((first, 5), (first, 6), (second, 5))):

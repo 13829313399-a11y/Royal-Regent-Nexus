@@ -112,7 +112,7 @@ def excel_cell_images(archive, cells):
         raise HTTPException(422, f'Q{row} 的 Excel 单元格图片无法读取，请重新嵌入或改为浮动图片') from exc
 
 
-def read_photos(archive, sheet_path, cell_ids, error_rows):
+def read_photos(archive, sheet_path, cell_ids, error_rows, expired_rows):
     xml = ET.fromstring(archive.read(sheet_path))
     fmt = xml.find('s:sheetFormatPr', NS)
     default_height = int(float(fmt.get('defaultRowHeight', 15) if fmt is not None else 15) * 12700)
@@ -125,6 +125,8 @@ def read_photos(archive, sheet_path, cell_ids, error_rows):
     photos, cache = defaultdict(list), {}
 
     def add(row, part):
+        if row in expired_rows:
+            return
         if row < 7:
             raise HTTPException(422, '请将照片放入第 7 行起对应验货记录的 Q 列')
         if not part:
@@ -146,6 +148,17 @@ def read_photos(archive, sheet_path, cell_ids, error_rows):
             raise HTTPException(422, '找不到工作表中的绘图，请重新保存 Excel 文件')
         images = relationships(archive, part)
         for anchor in ET.fromstring(archive.read(part)):
+            first = anchor.findtext('xdr:from/xdr:row', namespaces=NS)
+            if first is not None and int(first) + 1 in expired_rows:
+                row = int(first) + 1
+                last = anchor.findtext('xdr:to/xdr:row', namespaces=NS)
+                if last is not None and int(last) + 1 == row:
+                    continue
+                extent = anchor.find('xdr:ext', NS)
+                if extent is not None and last is None:
+                    offset = int(anchor.findtext('xdr:from/xdr:rowOff', '0', NS))
+                    if offset + int(extent.get('cy')) <= heights.get(row, default_height):
+                        continue
             for pic in anchor.findall('.//xdr:pic', NS):
                 if pic is not anchor.find('xdr:pic', NS):
                     raise HTTPException(422, '请取消照片组合，再将照片放入对应记录的 Q 列')
@@ -158,6 +171,9 @@ def read_photos(archive, sheet_path, cell_ids, error_rows):
     rich_cells = {}
     for c in xml.iterfind('s:sheetData/s:row/s:c', NS):
         address = c.get('r', '')
+        location = re.fullmatch(r'[A-Z]+(\d+)', address)
+        if location and int(location[1]) in expired_rows:
+            continue
         if re.fullmatch(r'Q\d+', address):
             if c.get('vm') is not None:
                 rich_cells[int(address[1:])] = c.get('vm')

@@ -13,10 +13,13 @@ import {
   PanelRight,
   Upload,
   X,
-  Scissors,
   AlertCircle,
   Languages,
 } from '@lucide/vue'
+import OfficeIcon from '@/components/aurora/chrome/OfficeIcon.vue'
+import FormatIcon from '@/components/aurora/chrome/FormatIcon.vue'
+import '@/components/aurora/chrome/tools.css'
+import { useHomeAppearance } from '@/composables/useHomeAppearance'
 import PageHeader from '@/components/common/PageHeader.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import { Button } from '@/components/ui/button'
@@ -47,6 +50,7 @@ import {
 } from '@/features/document-tools/coordinates'
 import '@/features/document-tools/workbench.css'
 
+const { effectiveMotion } = useHomeAppearance()
 const appStore = useAppStore()
 const route = useRoute()
 const router = useRouter()
@@ -73,13 +77,15 @@ function selectRename(active: boolean) {
   focused.value = false
   void router.replace({ query })
 }
-watch(isHuaxing, (allowed) => {
-  if (!allowed && route.query.tool === 'pdf-batch-rename') {
+// The router updates the store before it commits the destination. Replacing the
+// old query from a store watcher would cancel a switch away from Huaxing.
+watch(() => route.query, () => {
+  if (route.name === 'shared-tool-center' && !isHuaxing.value && route.query.tool === 'pdf-batch-rename') {
     const query = { ...route.query }
     delete query.tool
-    void router.replace({ query })
+    void router.replace({ query, hash: route.hash })
   }
-}, { immediate: true, flush: 'sync' })
+}, { immediate: true })
 
 interface UploadItem {
   id: string
@@ -924,6 +930,8 @@ onBeforeUnmount(() => {
     data-yl-help="document-tools.overview"
     :class="{ 'dt-narrow': narrow, 'dt-phone': phone, 'dt-focus': focused }"
   >
+    <div class="av-tools-heading">
+      <div class="av-tool-mark" data-office-target aria-hidden="true"><OfficeIcon kind="tools" :motion="effectiveMotion" /></div>
     <PageHeader
       class="tools-hero rrn-portal-region"
       data-portal-region="tools-header"
@@ -949,6 +957,7 @@ onBeforeUnmount(() => {
         ></template
       ></PageHeader
     >
+    </div>
     <input
       v-if="!mergeActive"
       ref="picker"
@@ -1019,11 +1028,7 @@ onBeforeUnmount(() => {
             :aria-pressed="operation === tool"
             @click="operation = tool"
           >
-            <Scissors
-              v-if="tool === 'pdf_split'"
-              :size="16"
-              aria-hidden="true"
-            /><Languages v-else-if="tool.endsWith('_translate')" :size="16" aria-hidden="true" /><FileText v-else :size="16" aria-hidden="true" /><span>{{
+            <FormatIcon :operation="tool" /><span>{{
               operationLabels[tool]
             }}</span>
           </button>
@@ -1085,9 +1090,9 @@ onBeforeUnmount(() => {
       <main ref="workspace" class="dt-main" aria-label="文档工作台">
         <div class="dt-document-bar">
           <div>
-            <strong>{{ currentSource?.original_name ?? '文档工作台' }}</strong
+            <strong>{{ phone ? operationLabels[operation] : (currentSource?.original_name ?? '文档工作台') }}</strong
             ><span v-if="currentSource"
-              >{{ currentSource.detected_type.toUpperCase()
+              ><template v-if="phone">{{ currentSource.original_name }} · </template>{{ currentSource.detected_type.toUpperCase()
               }}<template v-if="currentSource.manifest.pages?.length">
                 · {{ currentSource.manifest.pages.length }} 页</template
               ><template v-if="currentSource.manifest.sheets?.length">

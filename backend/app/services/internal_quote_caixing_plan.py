@@ -91,7 +91,8 @@ def caixing_plan_issue(template, payload, breakdown):
                 up = cavities = _count(row.get("output_count"))
                 target = _number(row.get("daily_capacity"))
             if up <= 0 or target <= 0:
-                return f"彩星 Tool Plan 第 {ref} 行请补齐每啤出数及 22 小时成品件数。"
+                target_label = "目标数" if process == "IN" else "22 小时成品件数"
+                return f"彩星 Tool Plan 第 {ref} 行请补齐每啤出数及{target_label}。"
             if cavities <= 0:
                 return f"彩星 Tool Plan 第 {ref} 行请填写出模数。"
             if not str(row.get("item") or "").strip():
@@ -106,7 +107,8 @@ def caixing_plan_issue(template, payload, breakdown):
                     return f"彩星 Tool Plan 第 {ref} 行请选择啤机机型。"
                 if machine in {"IN", "BL", "CP", "DC", "RC"}:
                     return f"彩星 Tool Plan 第 {ref} 行机型与客表工艺编号重复。"
-                machines.add(machine)
+                sizes = re.fullmatch(r"(\d+(?:\.\d+)?)A?(?:[-–—~至](\d+(?:\.\d+)?)A?)?", machine)
+                machines.add(min(Decimal(n) for n in sizes.groups() if n) if sizes else machine)
             material, grade = _token(row.get("material")), _token(row.get("grade"))
             family = catalog["aliases"].get(material, material)
             candidates = [i for i, label in enumerate(labels, 1) if label and _token(label) == family]
@@ -135,6 +137,9 @@ def caixing_plan_issue(template, payload, breakdown):
             choice = row.get("caixing_material_choice") or {}
             code = choice.get("code") if isinstance(choice, dict) else None
             if code not in options or choice.get("template") != template or choice.get("material") != material or choice.get("grade") != grade:
-                return f"请在啤机部为彩星 Tool Plan 第 {ref} 行「{row.get('material', '')}」选择客表材料编号。"
+                if material == "PVC" and grade == "普通本白" and 2 in options:
+                    code = 2
+                else:
+                    return f"请在啤机部为彩星 Tool Plan 第 {ref} 行「{row.get('material', '')}」选择客表材料编号。"
         used[code] = (price, label_for(code, alternate))
     return ""

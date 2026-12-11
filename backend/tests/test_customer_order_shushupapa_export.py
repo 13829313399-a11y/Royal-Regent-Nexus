@@ -19,6 +19,8 @@ def workbook():
     item = book['ITEM表']
     item['D4'], item['E4'], item['H4'] = 'SYNTH-OLD', 'SYNTH-OLD', 'SYNTH-ITEM-OLD'
     item['K4'], item['L4'], item['M4'] = 10, 2, '=K4/L4'
+    item['AE3'], item['AF3'] = '单价HK$', '总金额HK$'
+    item['AE4'], item['AF4'] = '=3*7.75', '=AE4*K4'
     item['A7'], item['D8'] = '取消单', 'SYNTH-CANCELLED'
     for name, total, cancel in (('接单表', 5, 7), ('正单评审表', 6, 8)):
         sheet = book[name]
@@ -79,6 +81,10 @@ def assert_detail_prices(book, row):
         assert sheet[f'Q{number}'].value == amount_formula(number, 'P')
         for column in ('N', 'O', 'P', 'Q'):
             assert sheet[f'{column}{number}'].number_format == '#,##0.00'
+    detail = find_row(book['ITEM表'], row['reference_no'])
+    for column, paired in (('AE', 'N'), ('AF', 'O')):
+        ref = f"'接单表'!{paired}{a}"
+        assert book['ITEM表'][f'{column}{detail}'].value == f'=IF(LEN({ref})=0,"",{ref})'
     return a, b
 
 

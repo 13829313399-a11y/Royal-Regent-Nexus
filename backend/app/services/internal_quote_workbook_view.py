@@ -205,7 +205,19 @@ def display_value(value, number_format):
     return format(value, f"{',' if ',' in pattern else ''}.{precision}f")
 
 
-def serialize_workbook(workbook, *, evaluator=None):
+def _cell_style(cell):
+    style = {"color": color(cell.font.color, "#172f2d"), "backgroundColor": color(cell.fill.fgColor, "#ffffff") if cell.fill.patternType == "solid" else "#ffffff",
+             "fontWeight": "700" if cell.font.bold else "400", "fontSize": f"{(cell.font.sz or 10) * 4 / 3:.1f}px",
+             "textAlign": {"centerContinuous": "center"}.get(cell.alignment.horizontal, cell.alignment.horizontal or "left"),
+             "whiteSpace": "pre-wrap" if cell.alignment.wrap_text else "nowrap"}
+    for side in ("left", "right", "top", "bottom"):
+        edge = getattr(cell.border, side)
+        if edge and edge.style:
+            style[f"border{side.title()}"] = f"{2 if edge.style in {'medium', 'thick', 'double'} else 1}px solid {color(edge.color, '#839994')}"
+    return style
+
+
+def serialize_workbook(workbook, *, evaluator=None, compact=False):
     if evaluator is None:
         evaluator = WorkbookValues(workbook)
     sheets, errors = [], []
@@ -213,6 +225,7 @@ def serialize_workbook(workbook, *, evaluator=None):
         if sheet.sheet_state != "visible":
             continue
         source = getattr(sheet, "_quote_source", None)
+        styles = {}
         merged, covered = {}, set()
         for area in sheet.merged_cells.ranges:
             merged[(area.min_row, area.min_col)] = (area.max_row - area.min_row + 1, area.max_col - area.min_col + 1)
@@ -234,18 +247,14 @@ def serialize_workbook(workbook, *, evaluator=None):
                 except (ValueError, ZeroDivisionError, OverflowError, KeyError, TypeError):
                     value, failed = "待核算", True
                     errors.append(f"{sheet.title}!{cell.coordinate}")
-                style = {"color": color(cell.font.color, "#172f2d"), "backgroundColor": color(cell.fill.fgColor, "#ffffff") if cell.fill.patternType == "solid" else "#ffffff",
-                         "fontWeight": "700" if cell.font.bold else "400", "fontSize": f"{(cell.font.sz or 10) * 4 / 3:.1f}px",
-                         "textAlign": {"centerContinuous": "center"}.get(cell.alignment.horizontal, cell.alignment.horizontal or "left"),
-                         "whiteSpace": "pre-wrap" if cell.alignment.wrap_text else "nowrap"}
-                for side in ("left", "right", "top", "bottom"):
-                    edge = getattr(cell.border, side)
-                    if edge and edge.style:
-                        style[f"border{side.title()}"] = f"{2 if edge.style in {'medium', 'thick', 'double'} else 1}px solid {color(edge.color, '#839994')}"
+                style_id = cell.style_id
+                if style_id not in styles:
+                    styles[style_id] = _cell_style(cell)
                 rowspan, colspan = merged.get((cell.row, cell.column), (1, 1))
                 cells.append({"address": cell.coordinate, "column": cell.column, "text": display_value(value, cell.number_format),
                               **({"comment": cell.comment.text} if cell.comment else {}),
-                              "rowspan": rowspan, "colspan": colspan, "style": style, "unavailable": failed,
+                              "rowspan": rowspan, "colspan": colspan, "unavailable": failed,
+                              **({"style_id": style_id} if compact else {"style": styles[style_id]}),
                               "binding": None if source is not None else getattr(sheet, "_quote_bindings", {}).get(cell.coordinate)})
             rows.append({"index": row[0].row, "height": max(20, (sheet.row_dimensions[row[0].row].height or 15) * 4 / 3), "cells": cells})
         widths = [round((sheet.column_dimensions[get_column_letter(c)].width or 13) * 7 + 5) for c in range(1, sheet.max_column + 1)]
@@ -260,5 +269,6 @@ def serialize_workbook(workbook, *, evaluator=None):
                                "width": anchor.ext.cx / 9525 if hasattr(anchor, "ext") else picture.width,
                                "height": anchor.ext.cy / 9525 if hasattr(anchor, "ext") else picture.height})
         sheets.append({"name": sheet.title, "widths": widths, "rows": rows, "images": images,
+                       **({"styles": styles} if compact else {}),
                        **({"source": source} if source is not None else {})})
     return sheets, errors

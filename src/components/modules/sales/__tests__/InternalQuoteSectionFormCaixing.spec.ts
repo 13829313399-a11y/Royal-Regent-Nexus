@@ -46,7 +46,7 @@ describe('InternalQuoteSectionForm Caixing fields', () => {
     expect(restored.injection_lines).toMatchObject([{}, { caixing_material_choice: { code: 14 } }])
     expect(wrapper.text()).toContain('0017')
     await wrapper.setProps({ caixingSales: { product_type: 'plush', item_number: '0018', item_name: '', quote_date: '', markup_rate_override: null } })
-    expect((wrapper.get('select[aria-label="第 2 行客户材料编号"]').element as HTMLSelectElement).value).toBe('0')
+    expect((wrapper.get('select[aria-label="第 2 行客户材料编号"]').element as HTMLSelectElement).value).toBe('2')
     expect(wrapper.text()).toContain('0018')
     await wrapper.setProps({ disabled: true })
     expect(wrapper.find('select[aria-label="第 2 行客户材料编号"]').exists()).toBe(false)

@@ -492,3 +492,22 @@ def test_checking_uncommitted_request_retires_it_without_creating_orders(monkeyp
         assert orders(client) == []
         body["request_id"] = uuid4().hex
         assert len(client.post(URL, json=body).json()) == 2
+
+
+
+def test_same_customer_and_item_can_order_from_two_actual_batches(monkeypatch):
+    with make_client(monkeypatch) as client:
+        original, body = setup(client, monkeypatch)
+        third = row("53609", quantity=720, due="2026-12-03")
+        third[5] = "57520"
+        third[8] = 12
+        later = upload(client, "later-batch.xlsx", [third])
+        body["sources"] = [source(original, "53607"), source(later, "53609")]
+        created = client.post(URL, json=body)
+        assert created.status_code == 201, created.text
+        issued = created.json()
+        assert [order["contract_no"] for order in issued] == ["53607", "53609"]
+        for order, coordinate in zip(issued, body["sources"]):
+            history = client.get(BASE + f"/orders/{order['order_no']}/schedule-changes", params={"factory_id": "huaxing"})
+            assert history.status_code == 200, history.text
+            assert any(all(item[k] == v for k, v in coordinate.items()) for item in history.json()["items"])
