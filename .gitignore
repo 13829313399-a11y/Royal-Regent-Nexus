@@ -50,7 +50,7 @@ backend/models/image-translation/
 !/AGENTS.md
 !/AGENTS.MD
 !/PROJECT_MEMORY.md
-!/docs/project-memory/*.md
+!/docs/project-memory/**/*.md
 !/docs/archive/README.md
 !/docs/archive/memory/*.md
 !/docs/archive/warehouse/progress-20261118.md
@@ -71,20 +71,6 @@ backend/models/image-translation/
 !/deploy/qc-mobile-20261124/README.md
 !/docs/document-tools/*.md
 !/docs/document-studio/evaluation.md
-!/docs/business/internal-quote-collaboration-design.md
-!/docs/business/mainland-invoice-deployment.md
-!/docs/business/indonesia-materials-implementation.md
-!/docs/business/qc-complete-business-process.md
-!/docs/business/zuru-unified-intake.md
-!/docs/business/huakang-c-cutting-p4a-acceptance.md
-!/docs/business/internal-quote-l6-release-readiness.md
-!/docs/business/纸箱模块业务逻辑说明书.md
-!/docs/business/纸箱模块使用教程.md
-!/docs/business/布料仓使用教程.md
-!/docs/business/纸箱模块-基础资料建设方案.md
-!/docs/business/纸箱月结与供应商对账方案.md
-!/docs/business/纸箱全流程核查报告.md
-!/docs/business/纸箱仓与布料仓复用对照分析.md
 !/edge/three-d-printing-agent/README.md
 !/edge/uv-printing-agent/README.md
 !/docs/injection-planning/*.md
@@ -129,29 +115,72 @@ outputs/image-translation-qa/real-samples/
 backend/data/
 outputs/history-order-template-20260909/
 outputs/opening-inventory-template-20260909/
-!/docs/business/纸箱上线前最终验收报告.md
-!/docs/business/QC验货运营中心业务需求.md
-!/docs/business/huakang-c-cutting-module-plan.md
-!/docs/business/huakang-c-cutting-p4b-acceptance.md
-!/docs/business/huakang-c-cutting-p4c-acceptance.md
-!/docs/business/huakang-c-cutting-p4d-acceptance.md
-!/docs/business/huakang-c-cutting-p4e-acceptance.md
-!/docs/business/huakang-c-cutting-p5a-acceptance.md
-!/docs/business/huakang-c-cutting-p5b-acceptance.md
-!/docs/business/huakang-c-cutting-p5c-acceptance.md
-!/docs/business/huakang-c-cutting-independent-acceptance.md
 
 # Shared Codex configuration/docs; local credentials and runtime state stay private.
-!/docs/agent-routing/*.md
-!/.agents/skills/enterprise-ui-art-director/SKILL.md
-!/.agents/skills/visual-qa-loop/SKILL.md
+!/docs/agent-routing/**/*.md
+!/.agents/skills/**/*.md
 !/docs/frontend/WORKFLOWS.md
 !/docs/cutting/customer-po-test-bridge.md
 !/docs/frontend/UI_BRIEF_TEMPLATE.md
-!/docs/frontend/exceptions/*.md
 !/docs/spray-production/*.md
 /.codex/*
 !/.codex/config.toml
+
+# Reviewed business Markdown and new public contracts only (direct children).
+!/docs/business/QC验货运营中心业务需求.md
+!/docs/business/carton-migration-identity.md
+!/docs/business/collaborative-sheets.md
+!/docs/business/customer-order-center-business-process.md
+!/docs/business/customer-order-center-downstream-data-interface.md
+!/docs/business/customer-order-center-erp-roadmap.md
+!/docs/business/customer-order-center-exception-reminder-rules.md
+!/docs/business/customer-order-center-next-steps-plan.md
+!/docs/business/customer-order-center-unified-field-dictionary.md
+!/docs/business/customer-order-price-and-production-variant-requirements.md
+!/docs/business/fabric-procurement-import.md
+!/docs/business/fabric-receiving-plan.md
+!/docs/business/fabric-workbook-analysis.md
+!/docs/business/huakang-b-jp-intake.md
+!/docs/business/huakang-c-cutting-independent-acceptance.md
+!/docs/business/huakang-c-cutting-module-plan.md
+!/docs/business/huakang-c-engineering-bom-approval-check.md
+!/docs/business/huakang-c-engineering-bom-foundation-implementation.md
+!/docs/business/huakang-c-engineering-bom-next-tasks.md
+!/docs/business/huakang-c-engineering-bom-p0-readiness.md
+!/docs/business/huakang-c-engineering-bom-phase1-plan.md
+!/docs/business/huakang-c-engineering-bom-requirements.md
+!/docs/business/huakang-c-engineering-bom-version-comparison.md
+!/docs/business/huakang-c-engineering-material-matching.md
+!/docs/business/huakang-c-engineering-material-usage.md
+!/docs/business/huakang-c-material-plan-trial.md
+!/docs/business/huakang-c-material-plan-workflow.md
+!/docs/business/huakang-c-material-purchase-foundation.md
+!/docs/business/huaxing-360-customer-mapping.md
+!/docs/business/indonesia-materials-implementation.md
+!/docs/business/internal-quote-alternatives-followups.md
+!/docs/business/internal-quote-collaboration-design.md
+!/docs/business/internal-quote-l6-release-readiness.md
+!/docs/business/mainland-invoice-deployment.md
+!/docs/business/molding-sample-business-flow.md
+!/docs/business/pdf-rename-buzzbee.md
+!/docs/business/pdf-rename-caixing.md
+!/docs/business/pilot-customer-po-template-mapping-rules.md
+!/docs/business/qc-complete-business-process.md
+!/docs/business/qc-complete-records.md
+!/docs/business/qc-department-integration.md
+!/docs/business/qc-full-integration-20261105.md
+!/docs/business/qc-legacy-runtime-contract.md
+!/docs/business/qc-production-audit-20261104.md
+!/docs/business/warehouse-framework-reuse-plan.md
+!/docs/business/zuru-unified-intake.md
+!/docs/business/布料仓使用教程.md
+!/docs/business/纸箱仓与布料仓复用对照分析.md
+!/docs/business/纸箱供应商协同使用教程.md
+!/docs/business/纸箱月结与供应商对账方案.md
+!/docs/business/纸箱模块-基础资料建设方案.md
+!/docs/business/纸箱模块业务逻辑说明书.md
+!/docs/business/纸箱模块使用教程.md
+!/docs/business/*-contract.md
 
 # IAM V2 implementation and acceptance handoff
 !docs/iam-v2-20260926/*.md
@@ -168,8 +197,6 @@ outputs/opening-inventory-template-20260909/
 /services/mainland-invoice/.local-dev/
 
 # QC embedded deployment documentation and private runtime data
-!/docs/business/qc-department-integration.md
-!/docs/business/qc-legacy-runtime-contract.md
 !/services/qc-department/README.md
 /services/qc-department/server/data/
 /services/qc-department/server/ai-config.json
@@ -182,8 +209,6 @@ outputs/opening-inventory-template-20260909/
 !/services/indonesia-shipping/**/*.md
 !/docs/indonesia-shipping.md
 !/docs/frontend/indonesia-shipping-brief.md
-# QC complete-record activation, recovery and access contract.
-!/docs/business/qc-complete-records.md
 
 # Preserve the pinned Indonesia solution as source.
 !/services/indonesia-shipping/IndoShipping.sln
@@ -195,10 +220,25 @@ outputs/opening-inventory-template-20260909/
 
 !/docs/archive/completed/**/*.md
 
-# Private task workspaces; version the lifecycle skill, not individual tasks.
+# Private task workspaces and evidence.
 /.task-work/
 /backend/private/injection-planning/
-!/.agents/skills/task-closeout/SKILL.md
 
 # 外部项目只读参考副本（如东莞船务代码）：仅供借鉴，不进 Git、不进镜像、不参与构建。
 /refs/
+
+# Private drafts and original material inside shared documentation trees.
+/.agents/**/private/
+/.agents/**/secrets/
+/.agents/**/notes/
+/.agents/**/originals/
+/.agents/**/*.local.md
+/docs/**/private/
+/docs/**/secrets/
+/docs/**/notes/
+/docs/**/originals/
+/docs/**/*.local.md
+/docs/business/**/*.xlsx
+/docs/business/**/*.xls
+/docs/business/**/*.pdf
+/docs/business/**/*.docx

@@ -72,6 +72,6 @@
 | 权限注册 | `backend/app/services/permission_codes.py`、`backend/app/services/system_positions.py`、`backend/app/services/auth.py`、`src/stores/auth.ts` |
 | 前端及目录 | `src/features/material-planning/api.ts`、`MaterialPlanningView.vue`、`TrialResults.vue`；`src/router/index.ts`、`src/data/enterpriseMock.ts`、`src/composables/useVisibleModules.ts` |
 | 测试 | `backend/tests/test_material_plan.py`、`backend/tests/test_material_plan_orders.py`、`src/features/material-planning/MaterialPlanningView.spec.ts`、`navigation.spec.ts`、`src/stores/__tests__/authScopedPermissions.spec.ts` |
-| 说明 | 本文、一期计划、下一步任务清单、`PROJECT_MEMORY.md`；复核后更新导航帮助文章的来源摘要 |
+| 说明 | 本文、一期计划、下一步任务清单、`PROJECT_MEMORY.md` |
 
 采购填期和业务自审的受控流程基础已由 T05c 接续实现；真实净需求确认仍以完整物料映射、库存／在途截止日核实和实际日期流程实例为前提。试算草稿不是采购申请；不能仅凭“保存成功”下发供应商。

@@ -363,7 +363,7 @@ interface AssistantHelpTarget {
 
 ### 6.7 知识更新与可信度
 
-构建时校验 help ID 唯一、路由可解析、字段存在、引用文件/符号存在；对来源文件生成指纹。文件变化后将受影响说明列入待复核清单，不拿旧说明继续宣称“当前规则就是如此”。
+曜灵维护者可单独校验 help ID 唯一、路由可解析、字段和引用文件／符号存在，并核对来源指纹。文件变化后将受影响说明列入待复核清单，不拿旧说明继续宣称“当前规则就是如此”。
 
 未接入或待更新不会禁用自由问答。UI 明确显示“本页说明尚未完善”或“部分说明待更新”。知识不足时可以给通用建议，但必须与系统已确认规则分开。
 
@@ -823,7 +823,7 @@ test_assistant_privacy.py
 
 这些是待创建测试，不是现有文件或已通过结果。保留并回归现有 `test_retired_assistant_migration.py`、`test_nginx_prod_config.py`、认证/身份同步、work-center、文档千问相关测试。
 
-新增 `scripts/check-assistant-help.mjs` 等知识一致性检查时，同时新增真实 npm script，测试中执行，不能文档写命令但仓库里没有脚本。
+曜灵知识的一致性可用独立命令 `npm run check:assistant-help` 复核。
 
 ### 13.2 性能目标是验收目标，不是已测结论
 

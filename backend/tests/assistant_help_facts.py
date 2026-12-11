@@ -13,9 +13,12 @@ def test_all_knowledge_fingerprints_and_scope_facts():
         for s in a['source_refs']:
             raw=(ROOT/s['path']).read_bytes().replace(b'\r\n',b'\n')
             assert hashlib.sha256(raw).hexdigest()==s['sha256'], s['path']
-    by_module={a['module_id']:a for a in articles}
-    assert 'synthetic' in by_module['uv-operations']['content']
-    assert by_module['uv-operations']['factory_ids']==['huakang-a']
-    assert by_module['carton-supplier']['audience']=='supplier'
-    assert '入库' in by_module['three-d-printing']['content']
-    assert 'partial' in by_module['work-center']['content']
+    by_id = {article["id"]: article for article in articles}
+    uv = by_id["uv-operations.overview"]
+    assert "synthetic" in uv["content"]
+    assert uv["factory_ids"] == ["huakang-a"]
+    assert by_id["carton-supplier.overview"]["audience"] == "supplier"
+    assert "入库" in by_id["three-d-printing.overview"]["content"]
+    work_center = by_id["work-center.responsibility-guide"]["content"]
+    assert "部分可用" in work_center
+    assert "不能推断其它模块没有待办" in work_center

@@ -60,12 +60,18 @@ U：各机安确切日产能表；原切换公式缺失的规格/带后缀工艺
 
 ## 5. Nexus 集成
 
-保持现有路由 /modules/production/injection-scheduling?factory=huaxing（其余 huakang-a、huakang-b、huadeng）。基线为 [占位页](../../src/views/InjectionSchedulingPlaceholderView.vue)、[路由](../../src/router/index.ts)、[模块目录](../../src/data/enterpriseMock.ts)、[目录过滤](../../src/composables/useVisibleModules.ts)、[厂区store](../../src/stores/app.ts)。activeProductionFactory 存在华兴回退，不可用作业务授权；以显式路由厂区、白名单与服务端IAM共同验证。集团只读汇总需独立授权和接口，group/华康C/D禁止排产读写，不默认华兴。切厂取消请求、清空旧数据和缓存，未保存草稿确认；URL/请求/返回厂区一致性验证。
+四厂从[排产工作区](../../src/views/InjectionPlanningWorkspace.vue)进入。核对[路由](../../src/router/index.ts)、[模块目录](../../src/data/enterpriseMock.ts)、[目录过滤](../../src/composables/useVisibleModules.ts)及[厂区状态](../../src/stores/app.ts)。目录回退不能用于业务授权。请求前读取唯一明确的四厂 ID，服务端验证厂区、开关与动作；集团和华康 C/D 不能办理四厂排产，集团汇总须有独立授权和接口。切厂取消请求、清空旧数据和缓存，未保存草稿先确认，核对 URL、请求与返回厂区一致。
 
-复用 Vue 3/TS/Vite/Pinia、Tailwind v4/shadcn-vue/reka-ui、TanStack Vue Table/Virtual、现有 Axios/认证/权限、FastAPI/SQLAlchemy/Alembic/PostgreSQL；按仓库约定开发和设计，不另建应用或换栈。建议新域 injection_planning，API /api/injection-planning；/api/injection 保留啤办。历史注塑排程已退役，禁止复活旧表/旧 API/旧授权；核对 [退役边界测试](../../backend/tests/test_injection_retirement.py) 和 [退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py)。新迁移接当前真实 Alembic heads；禁止改写已发布迁移。既有数据/系统不受影响。
+复用 Vue 3/TS/Vite/Pinia、Tailwind v4/shadcn-vue/reka-ui、TanStack Vue Table/Virtual、现有 Axios/认证/权限、FastAPI/SQLAlchemy/Alembic/PostgreSQL；按仓库约定开发和设计，不另建应用或换栈。排产域为 injection_planning，API 为 /api/injection-planning；/api/injection 保留啤办。历史注塑排程已退役，禁止复活旧表/旧 API/旧授权；核对 [退役边界测试](../../backend/tests/test_injection_retirement.py) 和 [退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py)。新迁移接当前真实 Alembic heads；禁止改写已发布迁移。
 
-源码中的生产部卡片没有 `factoryIds`，目录与通用链接生成器对集团有华兴回退，直接路由只要求登录。占位页只展示说明。FR01 的四厂范围属于目标合同。P1 在任何业务请求前验证原始 query 是唯一明确的四厂 ID，并执行厂区启用和当前动作授权。保留四厂同一路径，未启用的三个厂展示本厂占位。集团汇总另行授权到 P5。
+P0 使用[历史占位页](../../src/views/InjectionSchedulingPlaceholderView.vue)记录退役基线，P1 曾仅开放华兴试点。现行开关及各厂办理范围见[四厂开放与显式拒绝](#四厂开放与显式拒绝)。
 
 ## 6. 上线与交付
 
-功能按 [实施计划](IMPLEMENTATION_PLAN.md) 分段，不等其他厂样本即可实施共用模型，但无样本不得声称其导入已经支持。华兴先接管小范围真实队列，Excel 与Web短期对照，明确唯一写入方和接管截止。历史只读先行，不重放重复累计。逐阶段验证、独立复核、交叉审核；UI按项目真实浏览器及独立设计评审，不以模拟数据冒充业务完成。P0 复核覆盖合同、样本、现有占位和退役基线回归。新域功能与岗位现场验收由对应阶段取证。
+功能按 [实施计划](IMPLEMENTATION_PLAN.md) 分段，不等其他厂样本即可实施共用模型，但无样本不得声称其导入已经支持。华兴试点先接管小范围真实队列，Excel 与Web短期对照，明确唯一写入方和接管截止。历史只读先行，不重放重复累计。排产按 R2 做定向验证与独立技术复核，重大 UI 保留真实浏览器和独立设计评审。交叉复核按[任务风险和约定](../../AGENTS.md)启用。P0 的合同、样本、占位页和退役回归只作历史基线。新域功能与岗位现场验收由对应阶段取证。
+
+## 四厂开放与显式拒绝
+
+华兴、华登、华康 A/B 的生产部入口共用 `/modules/production/injection-scheduling`。登录会话和明确厂区由 `/api/injection-planning` 核验。临时设置 `INJECTION_PLANNING_EMPLOYEE_OPERATIONS_ENABLED=true` 后，内部员工可在四厂办理导入、映射确认、日计划修改及发布、成本、原件下载、班次报工和其余注塑动作。记录仍按厂区和实际办理人保存，显式拒绝、业务校验、版本和发布条件继续生效。华兴现场核对模板和两份已核实的华兴原件只适用于华兴。其他厂区用本厂原件核对映射和接管范围。
+
+API 与可选的独立求解 worker 均读取 `.env.production`。在所有相关服务使用同一开关，更新配置后重建容器以生效。关闭员工操作开关后恢复原有华兴试点 `INJECTION_PLANNING_HUAXING_ENABLED` 和具体岗位授权。此时 `INJECTION_PLANNING_EMPLOYEE_READ_ENABLED=true` 可继续向内部员工开放四厂的已发布车间看板与生产历史。两个员工开关默认均关闭。旧排程 API、曜灵查询和专属权限已退役。啤办使用 `/api/injection`。

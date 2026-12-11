@@ -120,3 +120,7 @@ DevTools 不可用且 Chrome 工具返回不可用后，用户明确允许内置
 - 部署与合同：`deploy/onlyoffice/`、`nginx.prod.conf`、本文及 `PROJECT_MEMORY.md` 的在线文档/部署事实。既有纸箱模块未提交改动不属于本功能。
 
 普通表格便捷操作：新增 `online_document_copy.py`、`recentDocuments.ts`、`test_online_document_convenience.py` 和 `test_online_document_business_scenarios.py`，更新文档 API/服务、文件夹版本迁移、Workspace、客户端类型及相关测试。文件夹改名与最近列表已在主应用验收，320×800 无横向溢出；截图 `folder-rename-320.png` 和 `recent.png`。
+
+## 文件夹与回收站操作
+
+文件夹导航管理当前账号的私人分类，文件列表办理所选文件的批量操作，回收站有独立的恢复与删除操作。窄屏仍能切换文件夹和区分当前选区；归类不改变文件的共享或所有权。
