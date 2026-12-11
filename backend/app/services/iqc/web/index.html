@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="only light"><meta name="theme-color" content="#ffffff">
+  <title>供应商质量看板</title><link rel="icon" href="data:,"><link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <a class="skip" href="#content">跳至内容</a>
+  <header class="topbar" id="tools" hidden>
+    <div class="topbar-inner">
+      <div class="top-left">
+        <a class="round back" id="up" data-route aria-label="返回"></a>
+        <a id="wordmark" class="brand" data-route href="?view=overview">供应商质量看板</a>
+      </div>
+      <nav id="navigation" aria-label="主导航"></nav>
+      <div class="actions">
+        <span id="scopeChip" class="scope-chip" hidden></span>
+        <button type="button" class="round" id="find" aria-label="全局搜索" title="全局搜索（/）"></button>
+        <button type="button" class="round" id="refresh" aria-label="刷新当前页" title="刷新"></button>
+      </div>
+    </div>
+  </header>
+  <div class="sheet">
+    <main id="content" tabindex="-1" aria-busy="true"><p class="notice" role="status">正在连接查阅服务…</p></main>
+    <footer class="session-foot"><span id="environment">供应商质量看板</span><button id="logout" hidden>退出查阅</button></footer>
+  </div>
+  <script src="./vendor/qc-photo-shapes.js" defer></script><script type="module" src="./app.js"></script>
+</body></html>

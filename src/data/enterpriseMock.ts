@@ -494,6 +494,7 @@ export const navigationGroups: NavigationGroup[] = [
       { label: '生产部', to: getDepartmentRoute('production'), icon: Boxes, departmentId: 'production' },
       { label: 'QA 部', to: getDepartmentRoute('qa'), icon: ShieldCheck, departmentId: 'qa' },
       { label: 'QC 部', to: getDepartmentRoute('qc'), icon: CalendarCheck2, departmentId: 'qc' },
+      { label: '供应商质量管理', to: '/supplier-quality', icon: ClipboardCheck, preserveFactory: true, permissions: ['qc_inspection:read'] },
       { label: '业务部', to: getDepartmentRoute('sales-business'), icon: ClipboardCheck, departmentId: 'sales-business' },
       { label: '会计部', to: getDepartmentRoute('accounting'), icon: Calculator, departmentId: 'accounting' },
     ],

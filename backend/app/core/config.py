@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     qc_dossier_factories: str = "huaxing"
     qc_dossier_poll_seconds: int = 30
     qc_department_managed: bool = False
+    iqc_archive_dir: Path | None = None
     # One private sidecar and dedicated database per explicitly configured factory.
     indonesia_shipping_upstreams: dict[str, str] = {}
     indonesia_shipping_bridge_key: SecretStr = SecretStr("")
