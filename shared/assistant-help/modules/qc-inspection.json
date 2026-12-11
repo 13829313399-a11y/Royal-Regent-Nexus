@@ -65,7 +65,7 @@
       {
         "path": "backend/app/api/qc_department.py",
         "symbol": "inspection_sheet_request",
-        "sha256": "7004a6b59fc59a495139358d0d061271651fd538ccc26aa004f3ae8070c8f696"
+        "sha256": "8339e06fe1a77e5412dd34ba1341cceeecfcb0437a15fb36694a668ded54cb89"
       },
       {
         "path": "src/views/QcOperationsCenterView.vue",
@@ -175,7 +175,7 @@
       {
         "path": "backend/app/api/qc_mobile.py",
         "symbol": "def create_pairing",
-        "sha256": "dc9c8e7ece778294eecc6fbb4f42764277dc918175a0dc11e9ac776481645403"
+        "sha256": "dd6d10dba693dd82f920e97a326239320bba23af0e2f5ed43498547d247a44a2"
       },
       {
         "path": "services/qc-department/mobile-inspection/remote.js",
@@ -214,7 +214,7 @@
       }
     ],
     "knowledge_version": "2026-12-07-qc-inspector",
-    "verified_commit": "1cc2816a",
+    "verified_commit": "125fe274",
     "status": "verified"
   }
 ]
