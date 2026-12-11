@@ -1,4 +1,5 @@
 """Read the two workbench templates and append checked rows to the journal."""
+from contextlib import closing
 from datetime import date, datetime
 from hashlib import sha256
 from io import BytesIO
@@ -12,6 +13,7 @@ from fastapi import HTTPException
 from openpyxl import load_workbook
 import xlrd
 
+from app.core.time import business_today
 from app.services import qc_inspection_sheet as journal, qc_photo_assets, qc_workflow as wf
 from app.services.qc_inspection_print import HEADERS as LEGACY_HEADERS
 from app.services.qc_inspection_results import workbench_result
@@ -103,52 +105,64 @@ def cell_value(value, number_format):
     return value
 
 
+def header_matches(values, headers):
+    return tuple(str(v or '').strip() for v in values) == headers
+
+
 def read_xls(content):
     book = xlrd.open_workbook(file_contents=content, on_demand=True, formatting_info=True)
     try:
-        names = [name for name in book.sheet_names() if re.sub(r'\s+', '', name.translate(str.maketrans('（）', '()'))) == '各客验货排期(2)']
-        if len(names) != 1:
-            raise HTTPException(422, '旧模板须包含「各客验货排期 (2)」工作表')
-        sheet = book.sheet_by_name(names[0])
-        # xlrd reads cell values but skips pictures. The legacy sheet has
-        # no photo column; never silently import its records without evidence.
-        pos = book._sh_abs_posn[book.sheet_names().index(names[0])]
-        depth = 0
-        while pos + 4 <= len(book.mem):
-            tag, size = unpack_from('<HH', book.mem, pos)
-            pos += 4
-            if tag in (0x0009, 0x0209, 0x0409, 0x0809):  # BOF, including embedded chart substreams
-                depth += 1
-            if tag == 0x000A:  # worksheet EOF
-                depth -= 1
-                if depth <= 0:
-                    break
-            if tag == 0x007F or (tag == 0x005D and size >= 6 and
-                    book.mem[pos:pos + 6] == b'\x15\x00\x12\x00\x08\x00'):  # IMDATA or picture OBJ
-                raise HTTPException(422, '旧 XLS 排期表含有图片，请使用客户验货排期 XLSX 模板，将照片放在对应行的 Q 列')
-            pos += size
-        if sheet.nrows > 5000 or sheet.ncols < len(LEGACY_HEADERS):
-            raise ValueError()
-        rows = []
-        for n in range(sheet.nrows):
-            values = []
-            for i, cell in enumerate(sheet.row(n)[:len(LEGACY_HEADERS)]):
-                value = cell.value
-                if cell.ctype == xlrd.XL_CELL_DATE:
-                    value = xlrd.xldate_as_datetime(value, book.datemode)
-                elif cell.ctype == xlrd.XL_CELL_ERROR:
-                    value = CELL_ERROR
-                elif i in (2, 4, 11) and cell.ctype == xlrd.XL_CELL_NUMBER:
-                    fmt = book.format_map[book.xf_list[cell.xf_index].format_key].format_str
-                    value = cell_value(value, fmt)
-                values.append(value)
-            rows.append(values)
-        return rows, {}
+        for index, name in enumerate(book.sheet_names()):
+            sheet = book.sheet_by_index(index)
+            if sheet.nrows > 2 and header_matches(sheet.row_values(2, 0, len(LEGACY_HEADERS)), LEGACY_HEADERS):
+                if sheet.nrows > 5000:
+                    raise ValueError()
+                ensure_no_legacy_pictures(book, index)
+                yield name, legacy_rows(book, sheet), {}
+            book.unload_sheet(index)
     finally:
         book.release_resources()
 
 
-def read_xlsx(content):
+def ensure_no_legacy_pictures(book, index):
+    # xlrd reads cell values but skips pictures. The legacy sheet has
+    # no photo column; never silently import its records without evidence.
+    pos = book._sh_abs_posn[index]
+    depth = 0
+    while pos + 4 <= len(book.mem):
+        tag, size = unpack_from('<HH', book.mem, pos)
+        pos += 4
+        if tag in (0x0009, 0x0209, 0x0409, 0x0809):  # BOF, including embedded chart substreams
+            depth += 1
+        if tag == 0x000A:  # worksheet EOF
+            depth -= 1
+            if depth <= 0:
+                break
+        if tag == 0x007F or (tag == 0x005D and size >= 6 and
+                book.mem[pos:pos + 6] == b'\x15\x00\x12\x00\x08\x00'):  # IMDATA or picture OBJ
+            raise HTTPException(422, '旧 XLS 排期表含有图片，请使用客户验货排期 XLSX 模板，将照片放在对应行的 Q 列')
+        pos += size
+
+
+def legacy_rows(book, sheet):
+    rows = []
+    for n in range(sheet.nrows):
+        values = []
+        for i, cell in enumerate(sheet.row(n)[:len(LEGACY_HEADERS)]):
+            value = cell.value
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                value = xlrd.xldate_as_datetime(value, book.datemode)
+            elif cell.ctype == xlrd.XL_CELL_ERROR:
+                value = CELL_ERROR
+            elif i in (2, 4, 11) and cell.ctype == xlrd.XL_CELL_NUMBER:
+                fmt = book.format_map[book.xf_list[cell.xf_index].format_key].format_str
+                value = cell_value(value, fmt)
+            values.append(value)
+        rows.append(values)
+    return rows
+
+
+def read_xlsx(content, today):
     with ZipFile(BytesIO(content)) as archive:
         members = archive.infolist()
         if (len(members) > 2000 or sum(item.file_size for item in members) > 80 * 1024 * 1024
@@ -157,89 +171,137 @@ def read_xlsx(content):
             raise ValueError()
     book = load_workbook(BytesIO(content), read_only=True, keep_links=False)
     try:
-        if DESK_SHEET not in book:
-            raise HTTPException(422, '请使用验货台导出的「客户验货排期」工作表')
-        sheet = book[DESK_SHEET]
-        if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 100:
-            raise ValueError()
-        sheet.reset_dimensions()  # Some editors save a smaller range than the actual data.
-        rows = []
-        cell_ids = {}
-        error_rows = set()
-        for n, cells in enumerate(sheet.iter_rows(max_col=len(DESK_HEADERS)), 1):
-            if n > 5000:
-                raise ValueError()
-            values = []
-            for i, cell in enumerate(cells):
-                value = cell.value
-                if cell.data_type == 'f' and i == 8 and value == f'=G{n}/H{n}':
-                    quantity, pack = cells[6].value, cells[7].value
-                    if all(c.value in (None, '') for j, c in enumerate(cells) if j != i):
-                        values.append(None)
-                        continue
-                    if type(quantity) in (int, float) and type(pack) in (int, float) and pack > 0:
-                        value = quantity / pack
-                        if abs(round(value, 4) - value) < 1e-10:
-                            value = round(value, 4)
-                if i == 16 and cell.data_type == 'f' and isinstance(value, str):
-                    ref = re.fullmatch(r'\s*=(?:_xlfn\.)?DISPIMG\(\s*"([^"\r\n]{1,200})"\s*[,;]\s*1\s*\)\s*', value, re.I)
-                    if ref:
-                        cell_ids[n] = ref[1]
-                        values.append(None)
-                        continue
-                if i == 16 and cell.data_type == 'e' and value == '#VALUE!':
-                    error_rows.add(n)  # Excel stores a local in-cell photo as #VALUE! + value metadata.
-                    values.append(None)
-                    continue
-                if i == 16 and cell.data_type in ('e', 'f'):
-                    raise HTTPException(422, f'Q{n} 的单元格图片无法读取，请改为浮动图片后导入')
-                if cell.data_type == 'e' or (cell.data_type == 'f' and type(value) not in (int, float)):
-                    raise HTTPException(422, f'第 {n} 行含公式或错误值，请填写实际数值')
-                if i in (2, 4, 11):
-                    value = cell_value(value, cell.number_format)
-                values.append(value)
-            rows.append(values)
-        with ZipFile(BytesIO(content)) as archive:
-            photos = read_photos(archive, sheet._worksheet_path, cell_ids, error_rows)
-        return rows, photos
+        for sheet in book.worksheets:
+            header = next(sheet.iter_rows(min_row=6, max_row=6, max_col=len(DESK_HEADERS), values_only=True), ())
+            if header_matches(header, DESK_HEADERS):
+                rows, photos = desk_rows(content, sheet, today)
+                yield sheet.title, rows, photos
     finally:
         book.close()
 
 
-def parse(content, *, factory=None):
+def desk_rows(content, sheet, today):
+    if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 100:
+        raise ValueError()
+    sheet.reset_dimensions()  # Some editors save a smaller range than the actual data.
+    rows = []
+    cell_ids = {}
+    error_rows = set()
+    expired = set()
+    year, span = None, None
+    for n, cells in enumerate(sheet.iter_rows(max_col=len(DESK_HEADERS)), 1):
+        if n > 5000:
+            raise ValueError()
+        values = []
+        if n == 3:
+            year, span = desk_year(cells[0].value)
+        if n > 6 and cells[0].value is not None:
+            try:
+                start, end = dates(cells[0].value, year, span)
+            except (ValueError, OverflowError) as error:
+                raise HTTPException(422, f'第 {n} 行：{error}') from error
+            if start <= end < today:
+                expired.add(n)
+                rows.append([cells[0].value])
+                continue
+        for i, cell in enumerate(cells):
+            value = cell.value
+            if cell.data_type == 'f' and i == 8 and value == f'=G{n}/H{n}':
+                quantity, pack = cells[6].value, cells[7].value
+                if all(c.value in (None, '') for j, c in enumerate(cells) if j != i):
+                    values.append(None)
+                    continue
+                if type(quantity) in (int, float) and type(pack) in (int, float) and pack > 0:
+                    value = quantity / pack
+                    if abs(round(value, 4) - value) < 1e-10:
+                        value = round(value, 4)
+            if i == 16 and cell.data_type == 'f' and isinstance(value, str):
+                ref = re.fullmatch(r'\s*=(?:_xlfn\.)?DISPIMG\(\s*"([^"\r\n]{1,200})"\s*[,;]\s*1\s*\)\s*', value, re.I)
+                if ref:
+                    cell_ids[n] = ref[1]
+                    values.append(None)
+                    continue
+            if i == 16 and cell.data_type == 'e' and value == '#VALUE!':
+                error_rows.add(n)  # Excel stores a local in-cell photo as #VALUE! + value metadata.
+                values.append(None)
+                continue
+            if i == 16 and cell.data_type in ('e', 'f'):
+                raise HTTPException(422, f'Q{n} 的单元格图片无法读取，请改为浮动图片后导入')
+            if cell.data_type == 'e' or (cell.data_type == 'f' and type(value) not in (int, float)):
+                raise HTTPException(422, f'第 {n} 行含公式或错误值，请填写实际数值')
+            if i in (2, 4, 11):
+                value = cell_value(value, cell.number_format)
+            values.append(value)
+        rows.append(values)
+    if expired and all(n in expired or not any(v is not None and str(v).strip() for v in row)
+                       for n, row in enumerate(rows[6:], 7)):
+        return rows, {}
+    with ZipFile(BytesIO(content)) as archive:
+        photos = read_photos(archive, sheet._worksheet_path, cell_ids, error_rows, expired)
+    return rows, photos
+
+
+def parse(content, *, factory=None, today=None):
     if not content or len(content) > MAX_BYTES:
         raise HTTPException(422, '请选择 35 MB 以内的 Excel 文件')
     legacy = content.startswith(bytes.fromhex('d0cf11e0a1b11ae1'))
+    today = today or business_today()
+    sheet_names, result = [], []
+    skipped = 0
+    matched = False
     try:
-        if legacy:
-            rows, photos = read_xls(content)
-        else:
-            rows, photos = read_xlsx(content)
+        with closing(read_xls(content) if legacy else read_xlsx(content, today)) as sheets:
+            for name, rows, photos in sheets:
+                matched = True
+                try:
+                    items, past = parse_rows(rows, photos, legacy, today)
+                except HTTPException as exc:
+                    raise HTTPException(exc.status_code, f'「{name}」：{exc.detail}') from exc
+                skipped += past
+                if items:
+                    sheet_names.append(name.strip())
+                    for item in items:
+                        item['sheet'] = name
+                    result.extend(items)
+                if len(result) > MAX_ROWS:
+                    raise HTTPException(422, f'读到 {len(result)} 条验货记录，每次最多导入 {MAX_ROWS} 条，请分批导入')
     except HTTPException:
         raise
     except Exception as error:
         raise HTTPException(422, '无法读取工作簿，请使用完整的 XLS 或 XLSX 模板文件') from error
+    if not matched:
+        raise HTTPException(422, '没有找到验货排期表头，请保留原模板的列名和顺序，工作表名称不限')
+    if not result:
+        if skipped:
+            raise HTTPException(422, f'{skipped} 条排期均已结束，没有今天（{today}）或以后的验货记录')
+        raise HTTPException(422, f'没有读到验货记录，请从第 {4 if legacy else 7} 行填写验货日期、客户和货号，保存后再选择文件')
+    return '、'.join(sheet_names), result
+
+
+def desk_year(title):
+    year, span = None, None
+    try:
+        if isinstance(title, str):
+            first, _, last = title.partition(' 至 ')
+            start = date.fromisoformat(dates(first)[0])
+            end = date.fromisoformat(dates(last, start.year)[1]) if last else start
+        else:
+            start, end = (date.fromisoformat(v) for v in dates(title))
+        if start.year != end.year and start <= end and end.year - start.year <= 10:
+            span = (start, end)
+        year = start.year
+    except ValueError:
+        pass
+    return year, span
+
+
+def parse_rows(rows, photos, legacy, today):
     headers, keys = (LEGACY_HEADERS, LEGACY_FIELDS) if legacy else (DESK_HEADERS, DESK_FIELDS)
     header = 2 if legacy else 5
-    if len(rows) <= header or tuple(str(v or '').strip() for v in rows[header]) != headers:
-        raise HTTPException(422, 'Excel 表头与验货台模板不一致，请保留原表头')
-    year, span = None, None
-    if not legacy:
-        try:
-            title = rows[2][0]
-            if isinstance(title, str):
-                first, _, last = title.partition(' 至 ')
-                start = date.fromisoformat(dates(first)[0])
-                end = date.fromisoformat(dates(last, start.year)[1]) if last else start
-            else:
-                start, end = (date.fromisoformat(v) for v in dates(title))
-            if start.year != end.year and start <= end and end.year - start.year <= 10:
-                span = (start, end)
-            year = start.year
-        except ValueError:
-            pass
-    elif isinstance(rows[1][0], date):
+    year, span = (None, None) if legacy else desk_year(rows[2][0])
+    if legacy and isinstance(rows[1][0], date):
         year = rows[1][0].year
+    skipped = 0
     result = []
     for n, values in enumerate(rows[header + 1:], header + 2):
         if not any(v is not None and str(v).strip() for v in values):
@@ -256,9 +318,13 @@ def parse(content, *, factory=None):
             if is_total or is_ratio:
                 continue
         try:
+            start, end = dates(values[0], year, span)
+            if start <= end < today:
+                photos.pop(n, None)
+                skipped += 1
+                continue
             if CELL_ERROR in values:
                 raise ValueError('含 Excel 错误值，请核对单元格')
-            start, end = dates(values[0], year, span)
             fields = clean_fields({**dict(zip(keys, values)), 'dateFrom': start, 'dateTo': end})
         except (ValueError, HTTPException, OverflowError) as error:
             message = error.detail if isinstance(error, HTTPException) else str(error)
@@ -268,11 +334,7 @@ def parse(content, *, factory=None):
         result.append(row)
     if photos:
         raise HTTPException(422, f'第 {min(photos)} 行的照片没有对应验货记录')
-    if not result:
-        raise HTTPException(422, f'没有读到验货记录，请从第 {header + 2} 行填写验货日期、客户和货号，保存后再选择文件')
-    if len(result) > MAX_ROWS:
-        raise HTTPException(422, f'读到 {len(result)} 条验货记录，每次最多导入 {MAX_ROWS} 条，请分批导入')
-    return LEGACY_SHEET if legacy else DESK_SHEET, result
+    return result, skipped
 
 
 def batch_record(conn, factory, batch):
@@ -283,17 +345,33 @@ def batch_record(conn, factory, batch):
 
 
 def workbook(factory, actor, content, confirmed_digest=None):
-    digest = sha256(content).hexdigest()
-    name, rows = parse(content, factory=factory)
+    today = business_today()
+    preview_day = today
+    if confirmed_digest is not None:
+        token = re.fullmatch(r'([a-f0-9]{64})\.([a-f0-9]{32})\.(\d{4}-\d{2}-\d{2})', confirmed_digest)
+        if not token:
+            raise HTTPException(409, '请重新选择文件并核对预览')
+        checksum, request_id, preview_day = token.groups()
+    digest = sha256(preview_day.encode() + b'\0' + content).hexdigest()
+    if confirmed_digest is not None:
+        if checksum != digest:
+            raise HTTPException(409, '请重新选择文件并核对预览')
+        if preview_day != today:
+            prefix = 'desk:excel:' + request_id + ':'
+            if journal.database_path().exists():
+                with journal.store() as conn:
+                    batch = conn.execute('SELECT base, count(*) AS saved FROM entries WHERE factory=? '
+                                         'AND source_key>=? AND source_key<?', (factory, prefix, prefix + '~')).fetchone()
+                    if batch['saved'] and json.loads(batch['base']).get('creationDigest') == digest:
+                        return {'count': 0, 'existing': batch['saved']}
+            raise HTTPException(409, '请重新选择文件并核对预览')
+    name, rows = parse(content, factory=factory, today=today)
     if confirmed_digest is None:
-        return {'digest': digest + '.' + uuid4().hex, 'sheet': name, 'count': len(rows), 'existing': 0,
-                'rows': [{'line': row['line'], **row['fields'], 'result': workbench_result(row['fields'].get('result', '')),
+        return {'digest': f'{digest}.{uuid4().hex}.{today}', 'sheet': name, 'count': len(rows), 'existing': 0,
+                'rows': [{'sheet': row['sheet'], 'line': row['line'], **row['fields'], 'result': workbench_result(row['fields'].get('result', '')),
                           'inspectionMethod': wf.template_inspection_method(row['fields'].get('agency')),
                           'photos': len(row['photos']),
                           'duplicate': False} for row in rows]}
-    checksum, _, request_id = confirmed_digest.partition('.')
-    if checksum != digest or not re.fullmatch(r'[a-f0-9]{32}', request_id):
-        raise HTTPException(409, '请重新选择文件并核对预览')
     # Each file selection starts a new batch, even for identical bytes.
     # Retrying the same confirmation reuses that batch.
     return append(factory, actor, 'excel:' + request_id, digest, rows)
@@ -334,6 +412,8 @@ def append(factory, actor, batch, digest, rows):
         for row in rows:
             fields = row['fields']
             key = prefix + str(row['line'])
+            if is_excel and row['sheet'] != rows[0]['sheet']:
+                key += ':' + row['sheet']
             # A fresh import is a fresh entity even when its file and row number are identical.
             identity = uuid4().hex
             base = journal.base_fields(fields)

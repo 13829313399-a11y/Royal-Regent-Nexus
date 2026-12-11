@@ -22,6 +22,7 @@ ACTOR = {'id': 'tester', 'name': '验货员'}
 @pytest.fixture(autouse=True)
 def isolated_store(monkeypatch, tmp_path):
     monkeypatch.setattr(journal.settings, 'qc_department_data_dir', str(tmp_path))
+    monkeypatch.setattr(intake, 'business_today', lambda: '2026-11-10')
 
 
 def manual_entry():
@@ -158,6 +159,46 @@ def test_invalid_excel_row_prevents_entire_batch():
     assert not journal.database_path().exists()
 
 
+@pytest.mark.parametrize('legacy', [True, False])
+def test_only_current_and_future_schedules_across_named_tabs(legacy, monkeypatch):
+    clock = ['2026-12-11']
+    monkeypatch.setattr(intake, 'business_today', lambda: clock[0])
+    book = xlwt.Workbook() if legacy else Workbook()
+    if not legacy:
+        book.remove(book.active)
+    def add(name, rows):
+        sheet = book.add_sheet(name) if legacy else book.create_sheet(name)
+        for r, values in enumerate(rows, 2 if legacy else 5):
+            for c, value in enumerate(values):
+                if legacy:
+                    sheet.write(r, c, value)
+                else:
+                    sheet.cell(r + 1, c + 1, value)
+    header = intake.LEGACY_HEADERS if legacy else intake.DESK_HEADERS
+    add('退货', [['日期', '客户'], ['2026-12-15', '无关']])
+    add('临时名', [header, ['2026-12-09', '', '', '', ''], ['2026-12-11', '甲', '', '', '当天']])
+    add('下周 (3)', [header, ['2026-12-10 至 2026-12-12', '乙', '', '', '进行中'],
+                   ['2026-12-15', '丙', '', '', '未来']])
+    raw = BytesIO()
+    book.save(raw)
+    content = raw.getvalue()
+    preview = intake.workbook('huaxing', ACTOR, content)
+    assert [(r['sheet'], r['productNo']) for r in preview['rows']] == [
+        ('临时名', '当天'), ('下周 (3)', '进行中'), ('下周 (3)', '未来')]
+    assert preview['rows'][1]['dateFrom'] == '2026-12-10'
+    unconfirmed = intake.workbook('huaxing', ACTOR, content)
+    assert intake.workbook('huaxing', ACTOR, content, preview['digest']) == {'count': 3, 'existing': 0}
+    clock[0] = '2026-12-12'
+    assert intake.workbook('huaxing', ACTOR, content, preview['digest']) == {'count': 0, 'existing': 3}
+    with pytest.raises(HTTPException, match='重新选择'):
+        intake.workbook('huaxing', ACTOR, content, unconfirmed['digest'])
+    assert intake.workbook('huaxing', ACTOR, content)['count'] == 2
+    clock[0] = '2026-12-16'
+    with pytest.raises(HTTPException, match='4 条排期均已结束'):
+        intake.workbook('huaxing', ACTOR, content)
+    assert len(journal.sync('huaxing', [])['items']) == 3
+
+
 def test_offset_photo_in_p_ending_in_q_is_imported_with_its_row():
     photos = []
     for color in ('red', 'green', 'blue'):
@@ -182,6 +223,21 @@ def test_offset_photo_in_p_ending_in_q_is_imported_with_its_row():
     assert intake.workbook('huadeng', ACTOR, raw, preview['digest']) == {'count': 1, 'existing': 0}
     entry, = journal.sync('huadeng', [])['items']
     assert len(entry['photos']) == 3
+
+
+def test_expired_photo_sheet_does_not_block_active_sheet(monkeypatch):
+    monkeypatch.setattr(intake, 'business_today', lambda: '2026-12-11')
+    book = load_workbook(BytesIO(exported_rows()))
+    book.active.title = '历史'
+    book.active.row_dimensions[7].hidden = True
+    current = book.create_sheet('本周')
+    for col, title in enumerate(intake.DESK_HEADERS, 1):
+        current.cell(6, col, title)
+    current.append(['2026-12-10 至 2026-12-12', '甲', '', '', '进行中'])
+    raw = BytesIO()
+    book.save(raw)
+    book.close()
+    assert confirm(raw.getvalue()) == {'count': 1, 'existing': 0}
 
 
 @pytest.mark.parametrize('end_col,end_row,end_offset', [(15, 6, 243205), (16, 7, 243205), (16, 6, 0), (16, 6, 1)])
@@ -443,7 +499,9 @@ def test_legacy_date_bands_and_subtotals_are_not_records(monkeypatch):
     ratio = ['', '', '', '', '', 12.5, 20, '', 5, '', 3, '', '', '']
     rows = [['标题'], [date(2026, 11, 16)], intake.LEGACY_HEADERS, row, total, ratio, band, intake.LEGACY_HEADERS,
             [date(2026, 11, 20), *row[1:]]]
-    monkeypatch.setattr(intake, 'read_xls', lambda _: (rows, {}))
+    def sheets(_):
+        yield intake.LEGACY_SHEET, rows, {}
+    monkeypatch.setattr(intake, 'read_xls', sheets)
     name, parsed = intake.parse(bytes.fromhex('d0cf11e0a1b11ae1'))
     assert name == intake.LEGACY_SHEET
     assert [item['line'] for item in parsed] == [4, 9]
@@ -597,7 +655,7 @@ def test_legacy_completion_is_original_data_not_derived_status(monkeypatch):
     def read(raw):
         completion = '待复检' if raw.endswith(b'changed') else '已完成'
         row = [date(2026, 11, 20), '客户', '00012', '', '00021', '', 20, 4, 5, '', '客验', '', completion, '备注']
-        return ([['标题'], [date(2026, 11, 20)], intake.LEGACY_HEADERS, row], {})
+        yield intake.LEGACY_SHEET, [['标题'], [date(2026, 11, 20)], intake.LEGACY_HEADERS, row], {}
 
     monkeypatch.setattr(intake, 'read_xls', read)
     assert confirm(legacy_file('first')) == {'count': 1, 'existing': 0}
