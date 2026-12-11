@@ -111,3 +111,9 @@ P1 模型把资料是否确认、机台是否实际在机、候选队列是否�
 源事实状态：raw → mapped → review_required / valid → confirmed / ignored（有理由）。需求状态：draft/incomplete、waiting_material、ready、paused、cancelled、completed；执行状态：queued、setup、trial、quality_hold、running、paused、finished；计划状态：draft、published、superseded；互相独立且有状态迁移审计。齐料由排期员确认；撤销齐料阻止未开工任务实际开工，并触发异常/重新评估，不抹除实绩。新产品签板、改模试装通过后批量生产（D，QC现场门禁需确认）；失败留hold。报工只记录有效啤数，允许分班多任务及纠错，不要求逐件不良。负差另记超啤，不能产生负工时或负用料；取消/暂停保留历史。
 
 保存草稿可缺失大部分输入；自动排产需明确需求ID、实体模/批准工艺、数量/已完成量、有效目标、机台能力/特殊约束、内部期限或人工例外、齐料、可用状态、已确认颜色/材料（按需）和切换成本（需要时）。缺净重/单价不一定阻塞排产，但用料/金额未知；胶量匹配不可用净重直接替代。无有效可匹配机台应列原因。所有系统派生字段只由后端生成；任务当前已生产量不可由导入或重新排程覆盖。
+
+## 历史退役迁移身份
+
+接管表由审核过的 Alembic 迁移创建。后端启动的 [create_all 过滤](../../backend/app/db.py)排除 `injection_planning_*`，启动成功不代表迁移已生效。
+
+已发布的退役版本 `20261116_inj_retire` 以 `20261116_0195` 为父版本，在 `20261121_inj_merge` 与 `20261119_0197` 汇合。升级会删除旧排程表和专属授权，并检查其他业务依赖。部署前须停止相关写入，备份数据库与私有文件，在独立副本验证升级、恢复和其他业务数据。遇到同名迁移以 `20261107_0193` 为父版本的早期草稿时，先核对实际库结构与迁移来源。[退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py) · [退役测试](../../backend/tests/test_injection_retirement.py)

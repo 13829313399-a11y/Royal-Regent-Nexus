@@ -606,3 +606,11 @@ PIN 规则：
 | 后端请求 / 响应 schema | `backend/app/schemas/molding_sample.py` |
 | Excel 导入导出 | `backend/app/services/molding_sample_excel.py` |
 | 后端 API 测试 | `backend/tests/test_molding_sample_api.py` |
+
+## 承接厂、结算和报告追补
+
+`/api/injection` 属于啤办。工程来源厂与执行厂分别保存，华康 C/D 的任务要明确派往华康 A/B、华登或华兴。原料货号是集团共享主档，领料、冲销和库存流水归执行厂。任务可见与可写分别授权。
+
+月报按业务开单日和执行厂取整月数据，逐模对计划、领用、消耗、配方、估价与已存结算金额。补领、冲销须有原始关联凭据。
+
+内部啤办任务完成后，承接厂有啤机回填权限的人员仍可按模具补填、修改试模报告。工程部查看最新报告，原任务的完工日期和结算记录保留。

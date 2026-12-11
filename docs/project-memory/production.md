@@ -1,142 +1,48 @@
 # 生产与质量
 
-[项目记忆](../../PROJECT_MEMORY.md) · [全部主题与验证入口](../agent-routing/context-index.md)
+[业务地图](../../PROJECT_MEMORY.md) · 排产、机会试算、报工、实物交收和质量放行分别保留来源、版本、权限与责任人。上线状态查对应环境及回执。
 
 <a id="molding"></a>
-## 啤办生产与胶料
+## 啤办与胶料
 
-`/api/injection` 属于啤办。工程来源厂与执行厂分别保存，华康 C/D 的任务要明确派往华康 A/B、华登或华兴。原料货号是集团共享主档，领料、冲销和库存流水归执行厂。任务可见与可写分别授权。
-
-月报按业务开单日和执行厂取整月数据，逐模对计划、领用、消耗、配方、估价与已存结算金额。补领、冲销须有原始关联凭据。
-
-内部啤办任务完成后，承接厂有啤机回填权限的人员仍可按模具补填、修改试模报告。工程部查看最新报告，原任务的完工日期和结算记录保留。
-
-[molding-sample-business-flow.md](../business/molding-sample-business-flow.md) · [molding_sample.py](../../backend/app/api/molding_sample.py) · [test_molding_sample_api.py](../../backend/tests/test_molding_sample_api.py)
-
-旧版字段和例外可追溯至[啤办与集团胶料](../archive/memory/molding.md)。
+[承接厂、结算和报告追补](../business/molding-sample-business-flow.md#承接厂结算和报告追补)区分工程来源厂与执行厂，月报按业务开单日期。啤办接口为 `/api/injection`。
+[页面](../../src/views/MoldingSampleView.vue) → [API](../../backend/app/api/molding_sample.py)、[业务服务](../../backend/app/services/molding_sample.py)、[Schema](../../backend/app/schemas/molding_sample.py)、[Model](../../backend/app/models/molding_sample.py)、[初始迁移](../../backend/alembic/versions/20260701_0001_create_molding_sample_schema.py)。[API 回归](../../backend/tests/test_molding_sample_api.py)核对权限与实际结算依据。
 
 <a id="cutting"></a>
 ## 华康 C 裁床
 
-裁床主导航为生产工作台、物料库存、月结、基础资料、操作日志。工作台合并看板、排期与每日记录；物料费用归月结子页，当前累计材料费用与所选月份核对／冻结版本分开。可视化卡片保留明细入口；旧排期、填报和费用链接兼容原订单、日期与版本定位。任务快捷更正通过原日报编号读取对应历史页，不因长历史分页另建重复日报；生效原单优先于另存草稿。
-
-生产工作台优先显示当日任务和待填、待验收、异常入口。待验收只取有「外发收回待验收」依据的任务，统计与分页共用该口径。无日报写权限时，「填数」「补填当日日报」显示为「查看日报」，按任务业务日期打开记录并优先定位原日报；无排期写权限时，「核定执行条件」显示为「查看排期」。两种排期入口都打开对应订单的生产排期，显示订单号与任务业务日期。读取成功后滚到订单操作区并聚焦订单标题，读取中主动移焦时保留焦点。日计划与依据按需展开。库存「有余料」按同物料同单位的本厂与外发合计大于零，在分页前筛选，链接保留该条件。月结办理入口按已读取月份和当前单据状态提示去向，快照阻断项与当前待处理明细分开呈现。裁床 BOM 可按工程读取权限跳至来源的固定版本。独立操作日志摘要按上次成功读取的条件和时间展示，行内展开原因、原单和价格凭据。
-
-订单卡进入排期实绩及每日记录时沿用已应用截止日、月份与原任务日，摘要读取中或失败也保留跳转日期。月结内费用详情将订单、月份及费用子视图写入链接，刷新恢复原定位；选单区按需展开，用户未主动移焦时明细读取完成聚焦标题。工作台订单进度读取失败保留上次成功结果、条件和北京时间取数时间，失败目标单独保存，原条件重试不应用新输入；会话边界或权限拒绝清理旧数据。读取期间主动移焦后不抢回焦点。
-
-从裁床打开布料仓原采购明细时，重试焦点意图限定原明细与原账号。连续 403 及授权刷新重建按钮后，未主动移焦时恢复重试按钮；聚焦或点击其他位置、按 Tab、切换账号／明细及卸载时取消恢复。相同列表与明细权限错误只显示一次。失败区按链接原内部编号显示短编号，复制完整原值；剪贴板拒绝或等待 10 秒后提供只读完整编号供手动选择，切换明细、账号及成功恢复后清理旧复制反馈。短编号与复制不额外读取采购内容。列表汇总按自身请求区分读取中、读取失败和无读取权限，成功才显示真实数量（含零）；详情单独失败不覆盖有效列表，旧请求失败不覆盖新结果。会话过期后的登录返回地址保留厂区、视图与原明细编号，撤权清除旧业务数据。
-
-按本厂订单来源、BOM 执行版本和已发布任务领料。`POST /api/cutting-operations/orders/{line_id}/materials/{action}` 接受 request、receive、void、close、reuse，所属路由、授权和幂等身份见源码。仓库分批实发后裁床签收，工资、月结、委外对账和付款另有锁定与纠错流程。
-
-库存台账在宽屏并排展示物料余料与所选物料的订单余料，窄屏改为单列。物料卡片跨订单按仓库物料、编码、规格、颜色和单位分别汇总本厂现场、外发在外及合计账面余料。首开预览当前页首个有余料的物料，无正余额时取首项。显式选择物料保留确切物料和截至业务日期，左右查询分别维护已应用条件。原实发按有效签收减退仓、正常耗用及损耗计算余额。明细按订单来源行归并、按余料降序每页 20 笔，余额、已签收量和余料比例按同一筛选口径计算。无有效签收显示未签收。单据与原批次按当前筛选和订单单独读取。订单领用汇总按同一日期取最新有效申请、实发、签收及退耗凭据，尚未实发的申请也纳入。汇总保留原任务／执行资源／BOM 和仓库物料版本，按单位分别汇总。可退量按布料仓同一条原实发的退料额度逐笔计算，保留后续盘余依赖限制，并可点开申请、实发批次、分批签收及可退依据。
-
-库存台账和指定物料的订单库存明细在读取失败时保留上次成功结果与北京时间取数时间，另存本次失败条件用于重试。失权或会话切换清除旧结果。成功查询后将已应用筛选及页码写入链接，原实发明细链接携带同一查询条件供返回，未查询条件不写入链接。
-
-独立验收前端通过 `VITE_CUTTING_ACCEPTANCE_STOCK_SAMPLE_CODE` 指定一个专项校验物料编码。仅在配置了验收发布标识的构建中，从默认库存卡片隐藏该样本，按编码查询仍可读取。
-
-P2b 原岗位验收件未找到，保留[独立验收说明](../business/huakang-c-cutting-independent-acceptance.md)和后续各期实录。正式切换仍依赖真实订单、岗位和凭单的闭环记录。
-
-[huakang-c-cutting-module-plan.md](../business/huakang-c-cutting-module-plan.md) · [cutting_operations.py](../../backend/app/api/cutting_operations.py) · [test_cutting_materials.py](../../backend/tests/test_cutting_materials.py)
-
-生产工作台的总订单、已排期、未排期、部分排期可跳至相应明细。工作台链接记录已查询的订单关键词和任务业务日，从统计明细或清除范围后的总台账返回时恢复这两项。台账与汇总共用现行有效下发、有效发布日计划及分页口径。部分排期属于已排期，未发布或计划失效的订单归入未排期。清除排期范围保留已查询关键词和其他已应用筛选，清除全部筛选同时移除这些条件。键盘进入统计明细后聚焦明细标题，浏览器从明细返回后聚焦原统计卡片，窄屏将卡片滚入可见区域。排期清除后聚焦结果标题，日志清除后恢复原清除按钮，读取时主动移焦则保留当前位置。窄屏独立操作日志在「更多筛选」收起业务期间及单据、操作人和原因条件，当前结果摘要继续显示已应用条件。
-
-旧版字段和例外可追溯至[裁床主档、报工与结算](../archive/memory/cutting.md)、[裁床 P5 切换、岗位与性能记录](../archive/memory/cutting-p5.md)。
+[岗位跳转、发布与退耗](../business/huakang-c-cutting-module-plan.md#发布依据岗位跳转与退耗核对)规定 BOM 执行版本、原实发与退料额度、失败后的读取/焦点和分页统计。[验收样本边界](../business/huakang-c-cutting-independent-acceptance.md#独立验收样本的可见范围)用于独立验收版，P2b 原岗位签认件仍待现场确认。
+[裁床壳](../../src/features/cutting-operations/CuttingWorkspaceShell.vue) → [API](../../backend/app/api/cutting_operations.py)、[工作台服务](../../backend/app/services/cutting_workspace.py)、[authorize](../../backend/app/services/cutting_ops.py)、[Schema](../../backend/app/services/cutting_schemas.py)、[物料耗用迁移](../../backend/alembic/versions/20261014_0156_cutting_material_usage.py)、[生产模型](../../backend/app/models/cutting_ops.py)与[物料耗用](../../backend/app/models/cutting_material_usage.py)。[定向回归](../../backend/tests/test_cutting_materials.py)结合[布料仓收发](warehouse.md#fabric)核对同厂申请、实发、签收和更正。
+工作台按日报和排期的写权限分别显示办理入口。无对应写权限时显示「查看日报」或「查看排期」，保留任务业务日并优先定位原日报。从「核定执行条件」或「查看排期」进入订单排期时，按[订单定位回归](../../src/features/cutting-operations/__tests__/contextRecovery.spec.ts)核对任务业务日、订单标题和读取期间的主动移焦。
 
 <a id="injection"></a>
-## 四厂注塑排产入口
+## 四厂注塑排产
 
-华兴、华登、华康 A/B 的生产部入口共用 `/modules/production/injection-scheduling`。登录会话和明确厂区由 `/api/injection-planning` 核验。临时设置 `INJECTION_PLANNING_EMPLOYEE_OPERATIONS_ENABLED=true` 后，内部员工可在四厂办理导入、映射确认、日计划修改及发布、成本、原件下载、班次报工和其余注塑动作。记录仍按厂区和实际办理人保存，显式拒绝、业务校验、版本和发布条件继续生效。华兴现场核对模板和两份已核实的华兴原件只适用于华兴。其他厂区用本厂原件核对映射和接管范围。
-
-API 与可选的独立求解 worker 均读取 `.env.production`。在所有相关服务使用同一开关，更新配置后重建容器以生效。关闭员工操作开关后恢复原有华兴试点 `INJECTION_PLANNING_HUAXING_ENABLED` 和具体岗位授权。此时 `INJECTION_PLANNING_EMPLOYEE_READ_ENABLED=true` 可继续向内部员工开放四厂的已发布车间看板与生产历史。两个员工开关默认均关闭。旧排程 API、曜灵查询和专属权限已退役。啤办使用 `/api/injection`。
-
-P1 领域使用版本化主档、私有原件、分组冻结、有效啤期初与源行分摊。确认、冲正、映射批准及原件/成本各有独立权限。0204–0206 继承 0203；启动时不会用 create_all 补齐接管表。资料员选择上海交班截止，核对班次和现场证据。华兴旧 v1 原件第 273 行起为参考。新版按独立签名读取 Sheet1、N 累计及 BB 起的班次。11 月 26 日原件的排机和待排区均须现场确认。其他三厂尚待真实样本。标准机安日目标、现场工艺、日历和质量放行参数须按来源和有效期核实。受管隔离库验证与真实接管签认分别记录。业务、排产及字段口径沿用六份审核合同。[四厂注塑排产 PRD](../injection-planning/PRD.md)、[数据合同](../injection-planning/DATA_CONTRACT.md)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)、[UI 简报](../injection-planning/UI_BRIEF.md)、[阶段验收](../injection-planning/IMPLEMENTATION_PLAN.md)
-
-P2 在同一入口提供日计划、手工草稿与发布、班次和现场、大屏及历史。0207 继承 0206。正式指令为厂区当前发布快照；有效啤实绩、逐笔更正、实时预测独立。日计划按需求汇总一次期初，分列待生产与超啤；业务日白夜班按核准班界，班组另行确认。显式授权的车间屏只读取发布投影。操作用厂区修订、受权本人回执及数据库事务；发布受 H01–H10、已占用实体模和锁定任务保护。机安标准、工艺例外、日历与质量须有本厂生效版本。现场试运行和正式部署另行签认。[日计划 API](../../backend/app/api/injection_daily.py) · [日计划工作台](../../src/features/injection-planning/DailyWorkspace.vue)
-
-P2.6 沿用四厂原路径，使用 `fullPage` 及显式 `factory`，以 `view` 定位岗位页面。日计划默认通栏底表，手工排程按需展开完整双机对照。正式队列与草稿各有明确版本依据，日计划工艺依据、拟定机位与服务端校验分列。用户体验和现场参数分别签认。[岗位视图定义](../../src/features/injection-planning/navigation.ts) · [UI 简报](../injection-planning/UI_BRIEF.md)
-
-已发布的退役版本 `20261116_inj_retire` 以 `20261116_0195` 为父版本，在 `20261121_inj_merge` 与 `20261119_0197` 汇合。升级会删除旧排程表和专属授权，并检查其他业务依赖。部署前须停止相关写入，备份数据库与私有文件，在独立副本验证升级、恢复和其他业务数据。遇到同名迁移以 `20261107_0193` 为父版本的早期草稿时，先核对实际库结构与迁移来源。[退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py) · [退役测试](../../backend/tests/test_injection_retirement.py)
-
-### 注塑 P3 辅助排产
-
-四厂原独立页的 `view=gantt` 连接机台/实体模时间轴、建议与局部试算。时窗按上海时间显示，有效产能按每 24 小时计算。推荐、预览、正式发布共享机模判定和排程校验。已确认的工艺单臂许可、同款组、齐料喷油和颜色等级参与有界的人工调整。已签实绩、现场占用及锁定作业受保护。接受方案持厂修订和签名产生版本化草稿，并沿用 P2 发布；故障假设不登记现场事件。实际入库或交班时间以现场签认为准。[规则和版本边界](../injection-planning/SCHEDULER_CONTRACT.md) · [交互设计](../injection-planning/UI_BRIEF.md)
-
-### 注塑 P4 智能排产
-
-注塑厂区在原全页的 `view=optimizer` 提供增量、急单、故障与显式全局范围的可解释试算。请核对后端开关、0208 作业与 0209 计算快照、同厂权限和现场修订。跨版本影子复演与 P2 受权发布是独立操作。新的机台、色级、工艺和目标参数由本厂确认，其他厂仍需单独验证输入与授权。[智能排产 API](../../backend/app/api/injection_optimizer.py) · [排产合同](../injection-planning/SCHEDULER_CONTRACT.md)
+[四厂开放与显式拒绝](../injection-planning/PRD.md#四厂开放与显式拒绝)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[数据及迁移身份](../injection-planning/DATA_CONTRACT.md)、[排产与发布](../injection-planning/SCHEDULER_CONTRACT.md)、[岗位交互](../injection-planning/UI_BRIEF.md)。华兴、华登、华康 A/B 共用 `/modules/production/injection-scheduling` 和 `/api/injection-planning`。华兴模板与核对样本只适用华兴，实际原件、主档与唯一实绩写入方按厂签认。
+[全页入口](../../src/views/InjectionPlanningWorkspace.vue) → [日计划 API](../../backend/app/api/injection_daily.py) → [get_scope / 提交时重验](../../backend/app/services/injection_planning/authz.py) → [publish](../../backend/app/services/injection_planning/schedule.py)、[execution_state](../../backend/app/services/injection_planning/daily_facts.py)。正式指令取当前发布快照，签认实绩、冲正与预测分开。P5.0 现场就绪 `view=readiness`、甘特与优化器同受原件、厂区和版本边界约束。
+[日计划 Schema](../../backend/app/schemas/injection_daily.py)、[模型](../../backend/app/models/injection_planning.py)、[授权迁移](../../backend/alembic/versions/20261125_0204_injection_planning_iam.py)、[日计划迁移](../../backend/alembic/versions/20261125_0207_injection_planning_schedule.py)、[计算快照](../../backend/alembic/versions/20261125_0209_injection_solver_snapshots.py)。[完整排产测试](../../backend/tests/injection_planning/)内查[发布与签认更正](../../backend/tests/injection_planning/test_manual_schedule.py)及[四厂员工操作与显式拒绝](../../backend/tests/injection_planning/test_employee_operations.py)。[退役保护](../../backend/tests/test_injection_retirement.py)单独检查旧域。
 
 <a id="three-d"></a>
 ## 华康 A 3D 打印
 
-华康 A 区分云端观察、现场采集和设备控制。机台编号、注册身份及日期边界要和源记录核对，历史编号不回写。图片与附件保留版本，导入保留墓碑和既有历史。
-
-18 台回传是指定时点的观测。远程暂停/继续、长时间无人值守、真实员工浏览器验证分别需要对应证据。生产更新需保护现网连接器、设备网络与专用覆盖配置。
-
-[three-d-printing-deployment.md](../three-d-printing-deployment.md) · [three_d_printing.py](../../backend/app/api/three_d_printing.py) · [test_three_d_printing_api.py](../../backend/tests/test_three_d_printing_api.py)
-
-旧版字段和例外可追溯至[3D 设备观察与历史迁移](../archive/memory/three-d.md)。
+[设备、网络与操作合同](../three-d-printing-deployment.md)区分云端观察、现场采集与实际设备控制。注册身份与日期跟随原记录，历史机号、附件版本与导入墓碑保留。远程暂停/继续与长期无人值守分别需要现场证据。
+[工作区](../../src/views/ThreeDPrintingManagementView.vue) · [注册与读取 API](../../backend/app/api/three_d_printing.py) · [按厂授权](../../backend/app/services/three_d_printing.py) · [现场服务](../../backend/app/services/three_d_live.py) · [Schema](../../backend/app/schemas/three_d_printing.py) · [Model](../../backend/app/models/three_d_printing.py) · [遥测留存迁移](../../backend/alembic/versions/20261116_0195_three_d_telemetry_retention.py) · [API 回归](../../backend/tests/test_three_d_printing_api.py)。连接器及现场代理见[子工程地图](../agent-routing/repo-map.md)。
 
 <a id="qc"></a>
-## QC 验货与审核
+## QC 验货、移动与审核
 
-供应商质量管理为与 QC 平级的独立入口；[双端入口、权限边界、厂区归档与开发同步](supplier-quality.md)。
-
-网关按 Nexus 会话、操作者、厂区及 QC 权限授权。订单事实归业务部，QC 建检查任务并维护行验、客验、审核和退回。审核锁定、附件证据和重复导入按真实记录与已确认字段处理。日报、周报、月报从相应范围的验货事实汇总。
-
-报告中心的八个日、周、月、年报模板均在完整工作簿中开放有权限的空白业务字段，以浅绿色底色提示，不加角标。桌面工作簿保留四边留缝的圆角弹窗，原表可等比适宽。桌面单击选格，双击或 F2 编辑，方向键及 Shift 支持移动和扩选，支持选区复制粘贴与撤销／重做。Ctrl+D 和右下角手柄只填同列同类的空白补录格；已有内容和只读格不会被填充。已审核原值、统计合计、公式和来源身份保持只读。
-
-工作簿补录只在当前标签页暂存，Ctrl+S／⌘S 或主动确认保存后才提交；不因切工作表或隐藏页面触发自动保存。关闭或切换模板可保存、放弃这次更改或取消；带未保存内容导出时先确认保存。保存失败保留草稿并沿用现有版本和幂等机制。该规则不改变验货台的自动保存。日报的两项 Q 货期独立补录；日报、年报统计及周／年问题跟踪按已审核记录的厂区、客户、有效月份和字段复用月报补录的版本及幂等记录，原周报明细保留独立周报库。LibreOffice 正常时预览原样式；缺失、超时或异常时从同一份导出文件读取简洁表格，保留格子、照片、补录和 Excel 导出，图表与排版简化。本机优先通过私有 `DOCUMENT_TOOLS_OFFICE_COMMAND` 指定可执行路径，不依赖启动 shell 的 PATH。[预览服务](../../backend/app/services/qc_report_workbook.py) · [补录及预览测试](../../backend/tests/test_qc_report_workbook.py)
-
-报告中心的完整工作簿先生成并校验完整 Excel。有草稿时先确认保存。支持系统保存窗口时，生成较慢则原工具栏按钮改为「选择保存位置」，写入后逐字节回读校验才提示已保存。HTTP、没有保存窗口或窗口受限的浏览器，以及不支持可靠写入的 OpenCode Electron 宿主，直接将同一份已校验附件交给浏览器下载并提示「已发起下载」。主动取消选位置不另行下载。短版月度质量汇总的打印将签核栏和汇总保留在同页；长表正常分页，工作表内容和布局不变。
-
-日报、周明细、问题整改跟踪、订单对账及质量签核明细支持「导出时自动隐藏全空辅助列」，默认开启，可在导出前关闭。按所选筛选条件与已保存补录判断；零值、照片、公式及主业务列保留。隐藏只影响 Excel 附件，不删除列、不改预览；年度验货统计仍按完整布局导出。
-
-周报整改跟踪在日历先后选择开始日和结束日，按含首尾的实际日期范围查询、预览、补录和导出；不指定范围时沿用所选日所在的周一至周日。周、月、年整改跟踪收录已审核的 FAIL 或有验货问题、原因分析、改善措施的记录，单有照片不入表。简表可查看缩略图和大图，工作簿先呈现表格，按可视区域加载照片。读取照片时重新核对会话、厂区、验货单当前已审核版本及照片是否属于同版本的审核快照。报告中心的缩略图、大图、直出表及 Excel 嵌入照均按审核冻结标注合成；缺少主快照时，只允许读取同版本的确认审计快照。验货台打印预览、PDF 及排期 Excel 按所选保存版本合成标注。合成只用于阅读和导出，原图及预览文件保持不变，交互看图仍叠加矢量。
-
-已保存的单笔报告补录按可验证的厂区与验货单 ID 只读呈现在验货汇总「QC验货 → 报告补录（本单）」；修改记录列出作者、时间与前后值，含清空。新旧报告周期、周报库与共用月度库明确区分，不覆盖已审核原值。汇总计数、整表备注、签核与未关联单笔的手工报表行不自动分摊。[完整资料及补录边界](../business/qc-complete-records.md#ui-和报告兼容)
-
-审核中心待审核首屏采用居中的八字段预览；右上角图标打开报告工作簿编辑器。完整列名、顺序、条件列和批次对应关系来自现有待审核表，不从报告补录字段推断。文字、明细和照片列表先在当前标签页暂存，再按显式保存走原待审核记录接口；保存编号绑定操作者、内容和版本，同编号重试不重复写入，不覆盖较新的记录。照片标注仍调用原独立保存接口。审核确认仍独立、按原权限和原选中记录处理；已审核记录只读。按服务端北京时间，普通质检员仅可在验货日期当天或审核确认当天反审核；超期及历史已完成记录，须由具有本厂 `qc_inspection:review` 权限的人员（如 QC 主管、经理或专用账号）反审核。
-
-待审核工作簿中，各来源单据的验货填写项（包括抽查数量、检验人员）均可按本厂填写权限更正。已有值显示白底，可填写的空格保留原填充色。仅手动录入的单据，有本厂手动录入权（订单写入和结果写入）时还可更正日期范围和手填订单字段。原始录入快照及修改审计保留，保存仍为待审核。Excel 导入、客排期和历史来源的订单字段不开放更正。
-
-待审核阅读状态按审核账号、厂区和记录版本独立保存，沿用验货单自审核的结果填写权限。成功打开完整工作簿后，只标记此次看到的待审版本；更新或重新提交后须重新查看。审核确认前提示所选未读数量，可先去展开查看，不自动确认审核。
-
-本地 Mac 可通过 `QC_MOBILE_LAN_INTERFACE` 显式启用[跟随 Wi-Fi 的受限手机监听](../../backend/app/services/qc_mobile_wifi.py)，由桌面 API 管理；断网、换网和单独重启 API 后按当前私有地址恢复。切网后重新生成二维码。签发局域网 HTTP 二维码前核对地址仍属于本机、手机监听及页面资源就绪。正式环境使用电脑和手机共用的固定 HTTPS 地址（域名或具备可信 IP 证书的固定公网 IPv4），发码前核对入口、手机资源和 QC 服务；反向代理保留正式 Host，不依赖任意转发头判断来源。发码自检不能证明厂区手机网络可达，上线须从实际使用网络探测并用真机扫码。[移动入口](../../backend/app/api/qc_mobile.py) · [局域网监听](../../backend/app/qc_mobile_app.py) · [生产验收](../aliyun-docker-deploy.md#移动验货上线验收)
-
-移动验货单张拍照或选图在本机保存成功后自动进入预览；电脑验货台单次拍照或首次单张上传／粘贴在服务端确认成功后预览；批量传图不打断工作。可编辑照片可在预览上以箭头、圆圈或文字标注。文字可选色及色底，拖动结束后一次保存；手机支持双指缩放与旋转。文字位置相对照片尺寸保存，随审核确认快照进入报告预览、Excel 和打印合成。手机每次打开可编辑照片，在照片加载且页面可见时显示原有轻提示，竖图不再因工具栏下方间隙不足而隐藏提示。审核中心每次进入有记录的待审核页显示原有展开提示，刷新列表和选择行不重复提示。两处均使用原浮层，不占业务布局空间。
-
-周报模板以[清单](../../backend/app/templates/qc-weekly/templates.json)和[加载服务](../../backend/app/services/qc_weekly_templates.py)核对。验货审核、退回与附件规则见[业务要求](../business/QC验货运营中心业务需求.md)和[运行契约](../business/qc-legacy-runtime-contract.md)。
-
-电脑验货台允许本厂同时具备 `qc_inspection:order_write`、`qc_inspection:result_write` 的人员删除未提交或历史退回记录，手机验货无删除入口。本厂固定 QC 主管、经理可删除待审核单；已审核及历史已完成记录须先反审核再删。其余人员无待审核删除权，专用账号除外。已审核直接删除、验货汇总、不良库、名单、导入清理的删除及历史批次撤回仍受独立权限 `qc_inspection:record_delete` 管控（仅限专用账号 `QC_test` 的六厂区 `qc_record_admin` 明确绑定，系统管理员与普通 QC 岗位不含该权限且无管理删权标签）。验货台、待审核和已审核均支持直接软删除（含空白草稿和历史已完成记录），保留删除审计快照。已审核记录自汇总与报表同步撤出，源自客排期的被删除任务可重新推送，业务部原始订单保持原样。历史库仅归档绑定版本相符的原件；无法核验时撤出 QC、保留原件待核，区分同编号后续恢复的新记录。已被历史记录引用的不良描述受保护，仅允许停用。
-
-验货台模板导入按本次确认追加所有有效行；同一文件可再次选择并导入，表内相同行和库内相同记录不跳过。重试同一次确认不会重复写入。
-
-[qc-department-integration.md](../business/qc-department-integration.md) · [qc_department.py](../../backend/app/api/qc_department.py) · [test_qc_weekly_template_manifest.py](../../backend/tests/test_qc_weekly_template_manifest.py)
-
-旧版字段和例外可追溯至[QC 单据、验货与审核](../archive/memory/qc.md)。
+先看[工作区、代理和现场边界](../business/qc-department-integration.md#qc-工作区与发布约定)。[反审与分级删权](../business/qc-department-integration.md#登录厂区与权限)、[待审更正与读回执](../business/qc-complete-business-process.md#待审更正读回执照片和分级删除)、[报告补录与照片冻结](../business/qc-complete-records.md#本厂工作簿补录报告区间和冻结证据)分别说明权限、操作与证据版本。业务订单事实保留在业务部。
+[验货页](../../src/views/QcOperationsCenterView.vue) → [部门代理](../../backend/app/api/qc_department.py)、[移动配对](../../backend/app/api/qc_mobile.py)、[验货与报告](../../backend/app/services/qc_workflow.py)。[Schema](../../backend/app/schemas/qc_inspection.py) · [Model](../../backend/app/models/qc_inspection.py) · [资料发件箱迁移](../../backend/alembic/versions/20261110_0194_qc_dossier_outbox.py) · [流程测试](../../backend/tests/test_qc_workflow.py) · [模板清单测试](../../backend/tests/test_qc_weekly_template_manifest.py) · [移动回归](../../backend/tests/test_qc_mobile.py)及[发布探测](../../backend/tests/test_qc_mobile_release_check.py)。
+验货台「新增验货」的表头识别和上海业务日范围见[排期导入约定](../business/qc-department-integration.md#当前交付)。[供应商质量管理](supplier-quality.md)与 QC 平级，使用独立的来料登记与厂区归档。
 
 <a id="spray"></a>
 ## 喷油生产
 
-喷油使用独立 SprayOps 域，保存真实物料批次、工艺版本、容量计划、确认报工和交接记录。工时工资独立核算。连接器可用状态与现场核验分别记录。
-
-导入保留原件、行列坐标和来源，操作授权按实际配置核对。阶段验收覆盖范围见所属文档。
-
-[API 契约](../spray-production/API_CONTRACT.md) · [阶段验收](../spray-production/ACCEPTANCE.md) · [spray_operations.py](../../backend/app/api/spray_operations.py) · [test_spray_ops.py](../../backend/tests/test_spray_ops.py)
-
-旧版字段和例外可追溯至[喷油流程与接入](../archive/memory/spray.md)。
+[业务 API](../spray-production/API_CONTRACT.md)与[公式目录](../spray-production/FORMULA_CATALOG.md)管理真实物料批次、工艺版本、产能、确认报工、交接及独立工资。导入保留原件、行列和来源。
+[路由](../../src/features/spray-production/routes.ts) · [API](../../backend/app/api/spray_operations.py) · [服务与鉴权](../../backend/app/services/spray_ops/authz.py) · [Schema](../../backend/app/services/spray_ops/schemas.py) · [Model](../../backend/app/models/spray_ops.py) · [迁移](../../backend/alembic/versions/20260922_0119_spray_ops.py) · [业务回归](../../backend/tests/test_spray_ops.py)。
 
 <a id="uv"></a>
 ## 华康 A UV 打印
 
-华康 A 独立 UvOps 域由 `UV_OPS_ENABLED` 控制。机台、夹具、子批、开完工、更正链及结算按业务记录处理，固定岗位不自动取得新增权限。
-
-手工或模拟数据可验证软件流程。现场 PrintMon 采样、实际设备可读字段和设备控制分别取证。
-
-[API 契约](../uv-operations/API_CONTRACT.md) · [阶段验收](../uv-operations/ACCEPTANCE.md) · [uv_operations.py](../../backend/app/api/uv_operations.py) · [test_uv_ops.py](../../backend/tests/test_uv_ops.py)
-
-旧版字段和例外可追溯至[UV 工作区与设备证据](../archive/memory/uv.md)。
-
-### 注塑 P5.0 华兴现场准备
-
-现场就绪入口为独立工作区的 `view=readiness`。现场模板、主档核对、原行追踪和批量核对记录沿用厂区与岗位投影。生产交接以签认的原件、范围、截止及唯一实绩写入方为依据。独立求解使用可选 Compose overlay、数据库队列、会话与工厂资源槽。影子 CLI 仅从显式只读隔离副本生成报告。详细约定见[排产合同](../injection-planning/SCHEDULER_CONTRACT.md)及[界面简报](../injection-planning/UI_BRIEF.md)。
+[UV API 与操作合同](../uv-operations/API_CONTRACT.md)管理机台、夹具、子批、开完工、更正链与结算。`UV_OPS_ENABLED` 与本厂实际授权分别检查，模拟值、现场 PrintMon 采样和设备控制分别取证。
+[路由](../../src/features/uv-operations/routes.ts) · [API](../../backend/app/api/uv_operations.py) · [服务与授权](../../backend/app/services/uv_operations/authz.py) · [Schema](../../backend/app/schemas/uv_operations.py) · [Model](../../backend/app/models/uv_operations.py) · [迁移](../../backend/alembic/versions/20260923_0121_uv_ops.py) · [业务回归](../../backend/tests/test_uv_ops.py)。
