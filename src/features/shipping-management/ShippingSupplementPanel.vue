@@ -55,6 +55,7 @@ const generatedViewed = ref<Record<string, string>>({})
 const generatedDeleteArmed = ref(false)
 const selectedGenerated = ref<string[]>([])
 const draft = ref<SupplementDraft | null>(null)
+const lastLine = computed(() => draft.value?.lines.at(-1))
 const loading = ref(false)
 const exporting = ref(false)
 const message = ref('')
@@ -77,7 +78,7 @@ const sourceGroups = computed(() => {
   return [
     { type: 'dk', label: 'DK柜货单', options: cabinets },
     { type: 'truck', label: 'SO 出货单 · W217 车', options: trucks.filter(sheet => sheet.kind === 'w217') },
-    { type: 'truck', label: '车的出货单 · 盐田散货 W 车', options: trucks.filter(sheet => sheet.kind === 'bulk') },
+    { type: 'truck', label: '车的出货单 · 盐田散货 W 柜', options: trucks.filter(sheet => sheet.kind === 'bulk') },
   ]
 })
 
@@ -86,7 +87,7 @@ const selectedSource = computed(() => sourceGroups.value.flatMap(group => group.
 
 const sourceMenus = computed(() => {
   const query = sheetSearch.value.trim().toLowerCase()
-  return [{ type: 'dk', label: 'DK柜货单' }, { type: 'truck', label: 'W车单' }].map(menu => ({
+  return [{ type: 'dk', label: 'DK柜货单' }, { type: 'truck', label: 'W柜单' }].map(menu => ({
     ...menu,
     groups: sourceGroups.value.filter(group => group.type === menu.type).map(group => ({
       ...group, options: group.options.filter(sheet => [sheet.filename, ...sheet.codes].join(' ').toLowerCase().includes(query)),
@@ -253,7 +254,7 @@ async function loadSheets() {
     sheets.value = [...cabinets.value].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
   } else errors.push(`读取柜货单失败：${getApiErrorMessage(cabinets.reason)}`)
   if (trucks.status === 'fulfilled') truckSheets.value = trucks.value
-  else errors.push(`读取 W 车出货单失败：${getApiErrorMessage(trucks.reason)}`)
+  else errors.push(`读取 W 柜出货单失败：${getApiErrorMessage(trucks.reason)}`)
   sourceListError.value = errors.join('；')
 }
 
@@ -524,12 +525,6 @@ function updateCartonTotals(line: SupplementLine) {
   }
 }
 
-function toggleEndBlank() {
-  const lines = draft.value?.lines ?? []
-  const last = lines[lines.length - 1]
-  if (last) last.blankAfter = !last.blankAfter
-}
-
 function addLine() {
   if (!draft.value) return
   const previous = draft.value.lines.at(-1)
@@ -615,7 +610,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h2 class="text-[16px] font-bold text-emerald-950">补料单 / SHIPMENT ADVICE</h2>
-          <p class="mt-0.5 text-[11px] text-slate-500">选择已导出的柜货单或 W 车出货单，核对明细后导出补料单。</p>
+          <p class="mt-0.5 text-[11px] text-slate-500">选择已导出的柜货单或 W 柜出货单，核对明细后导出补料单。</p>
         </div>
         <div class="flex items-center gap-3">
           <button type="button" class="text-[13px] font-semibold text-emerald-800 hover:underline" @click="emit('back')">← 返回工厂排期单</button>
@@ -743,7 +738,7 @@ onBeforeUnmount(() => {
                 核实总重 VGM (kgs)
                 <span class="block text-[9px] font-normal">货物总毛重＋空柜重量</span>
               </th>
-              <th scope="col" aria-label="操作"></th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">插入空行</th><th scope="col" aria-label="删除明细"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
@@ -791,10 +786,13 @@ onBeforeUnmount(() => {
                   </td>
                 </template>
                 <td class="px-1 py-1 text-center">
+                  <ShippingSpacerButton :row-number="index + 1" :active="line.blankAfter" @toggle="line.blankAfter = !line.blankAfter" />
+                </td>
+                <td class="px-1 py-1 text-center">
                   <button type="button" class="text-rose-500" aria-label="删除明细" @click="draft.lines.splice(index, 1)"><Trash2 class="size-3.5" /></button>
                 </td>
               </tr>
-              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td colspan="20" class="h-6 bg-white"></td></tr>
+              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td colspan="21" class="h-6 bg-white"></td></tr>
             </template>
             <tr class="bg-emerald-50/60 font-semibold text-emerald-950">
               <td class="px-2 py-2" colspan="9">合计</td>
@@ -807,15 +805,15 @@ onBeforeUnmount(() => {
               <td></td>
               <td class="px-2 py-2 text-center tabular-nums">{{ formatWeight(totals.tare) }}</td>
               <td></td>
-              <td></td>
+              <td colspan="2"></td>
             </tr>
           </tbody>
         </table>
-        <div class="p-3">
+        <div class="flex flex-wrap items-center gap-2 p-3">
           <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="addLine">
             <Plus class="size-3.5" />添加明细
           </button>
-          <ShippingSpacerButton :row-number="draft.lines.length" :active="!!draft.lines[draft.lines.length - 1]?.blankAfter" @toggle="toggleEndBlank" />
+          <ShippingSpacerButton v-if="lastLine" :active="lastLine.blankAfter" @toggle="lastLine.blankAfter = !lastLine.blankAfter" />
         </div>
       </div>
 

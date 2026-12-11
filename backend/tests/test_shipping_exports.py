@@ -98,6 +98,14 @@ def test_saving_either_sheet_adds_huaxing_brands_to_the_shared_list(shipping_exp
     assert client.get(f'{root}/brands', params=params).status_code == 403
 
 
+def test_factory_mapping_import_and_auto_recognition_routes_are_retired(shipping_export_client):
+    client, _ = shipping_export_client
+    paths = client.app.openapi()['paths']
+    path = '/api/shipping/loading-sheets/recognized-names'
+    assert path not in paths
+    assert f'{path}/import-workbook' not in paths
+
+
 def test_failed_so_export_does_not_add_a_brand(shipping_export_client, monkeypatch):
     client, _ = shipping_export_client
     monkeypatch.setattr(shipping_loading, 'render_xls', Mock(side_effect=RuntimeError('test render failure')))

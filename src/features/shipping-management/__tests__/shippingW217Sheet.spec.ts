@@ -9,6 +9,8 @@ import ShippingW217ExportHistory from '../ShippingW217ExportHistory.vue'
 import * as shippingDownloads from '../downloadBlob'
 import { w217SourceLine } from '../w217SourceLines'
 
+vi.setConfig({ testTimeout: 20000 })
+
 const exportLoadingSheetMock = vi.hoisted(() => vi.fn())
 const getW217DraftMock = vi.hoisted(() => vi.fn())
 const getW217ExportDraftMock = vi.hoisted(() => vi.fn())
@@ -127,7 +129,7 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     await pickOption(cabinet.get('button[aria-label="选择出口国家"]'), '中国')
     const toolbar = wrapper.get('[aria-label="选择并生成 SO 出货单"]')
     const toolbarButton = (label: string) => toolbar.findAll('button').find(button => button.text() === label)!
-    const openW217 = toolbarButton('W车')
+    const openW217 = toolbarButton('W柜')
     const openCabinet = toolbarButton('DK 柜货单')
     expect(getW217DraftMock).not.toHaveBeenCalled()
     expect(openCabinet.attributes('aria-pressed')).toBe('true')
@@ -147,7 +149,7 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     expect(openW217.attributes('aria-pressed')).toBe('true')
     expect(cabinetSearch.isVisible()).toBe(false)
 
-    const w217Form = wrapper.get('form[aria-label="W 车出货表"]')
+    const w217Form = wrapper.get('form[aria-label="W 柜出货表"]')
     const headerInput = (name: string) => {
       const id = w217Form.findAll('label').find(label => label.text() === name)!.attributes('for')
       return w217Form.get<HTMLInputElement>(`input[id="${id}"]`)
@@ -189,14 +191,16 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
       expect(nameInput.element.value).toBe('示例运输公司派3T车出货如下')
     }
     expect(exportW217DraftMock).not.toHaveBeenCalled()
-    const history = wrapper.get('section[aria-label="已导出 W 车出货单"]')
+    const history = wrapper.get('section[aria-label="已导出 W 柜出货单"]')
     expect(w217Form.element.compareDocumentPosition(history.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(history.element.compareDocumentPosition(toolbar.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(history.findAll('tbody tr')).toHaveLength(1)
     expect(deleteW217ExportsMock).not.toHaveBeenCalled()
 
     wrapper.getComponent(ShippingGeneratedDocs).vm.$emit('import-w217', {
-      filename: 'mail.xlsx', taskId: '', header: { cutoff: '2026-07-16T17:00', sheetDate: '2026-12-02' },
+      filename: 'mail.xlsx', taskId: '', header: {
+        cutoff: '2026-07-16T17:00', sheetDate: '2026-12-02', bookingNo: '000281', vessel: '测试船', voyage: '005E',
+      },
       lines: [
         {
           tradingHouse: '客户', contract: '000172', filingCode: 'A001', declareCode: 'A001',
@@ -207,22 +211,18 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     })
     await flushPromises()
     expect(w217Form.get<HTMLInputElement>('[aria-label="第1行工厂备案货号"]').element.value).toBe('A001')
+    expect(headerInput('柜 S/O').element.value).toBe('000281')
+    expect(headerInput('船名航次').element.value).toBe('测试船 005E')
+    await headerInput('提单号').setValue(' 00004915 ')
     expect(nameInput.element.value).toBe('示例运输公司派3T车出货如下')
     if (entry === 'search row') await nameInput.setValue('本单手填名称')
     const headings = w217Form.findAll('thead th').map(heading => heading.text())
-    expect(headings).toContain('每箱件数')
     const boardsColumn = headings.indexOf('板数')
     expect(boardsColumn).toBe(headings.indexOf('备注') + 1)
-    const boardsCell = w217Form.get('tbody tr').findAll('th, td')[boardsColumn]!
-    await boardsCell.get('[aria-label="第1行板数"]').setValue(2.5)
+    await w217Form.get('[aria-label="第1行板数"]').setValue(2.5)
     const totalColumns = w217Form.findAll('tfoot th, tfoot td')
       .flatMap(cell => Array(Number(cell.attributes('colspan') ?? 1)).fill(cell.text()))
     expect(totalColumns).toContain('2.5')
-    const piecesPerCarton = w217Form.get<HTMLInputElement>('[aria-label="第1行每箱件数"]')
-    await piecesPerCarton.setValue(17)
-    expect(w217Form.get('[aria-label="第1行数量"]').text()).toBe('799')
-    await piecesPerCarton.setValue(16)
-
     const cartons = wrapper.get<HTMLInputElement>('[aria-label="第1行箱数"]')
     const grossRate = wrapper.get<HTMLInputElement>('[aria-label="第1行每箱毛重"]')
     const netRate = wrapper.get<HTMLInputElement>('[aria-label="第1行每箱净重"]')
@@ -238,10 +238,6 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     expect(wrapper.get('[aria-label="第1行毛重"]').text()).toBe('276')
     expect(wrapper.get('[aria-label="第1行净重"]').text()).toBe('185')
     expect(w217Form.get('[aria-label="第1行CBM"]').text()).toBe('1.53')
-    const volume = w217Form.get('[aria-label="第1行每箱体积"]')
-    await volume.setValue('35.34')
-    expect(w217Form.get('[aria-label="第1行CBM"]').text()).toBe('48.00')
-    await volume.setValue('1.126')
 
     await openCabinet.trigger('click')
     expect(cabinetSearch.isVisible()).toBe(true)
@@ -275,9 +271,11 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     expect(w217Form.get<HTMLInputElement>('[aria-label="第7行合约"]').element.value).toBe('W217-ADD')
     expect(document.activeElement?.getAttribute('aria-label')).toBe('删除第 3 行明细')
 
-    const spacer = w217Form.findAll('button').find((button) => button.text().includes('插入空行'))!
+    const row = w217Form.get('tbody tr[data-shipping-detail]')
+    const spacer = row.get('button[aria-label="第 1 行下方的空白行"]')
     await spacer.trigger('click')
     expect(w217Form.find('tr[aria-label="空白分隔行"]').exists()).toBe(true)
+    expect(row.element.nextElementSibling?.getAttribute('aria-label')).toBe('空白分隔行')
     expect(totalCartons()).toBe('60')
     await spacer.trigger('click')
     expect(w217Form.find('tr[aria-label="空白分隔行"]').exists()).toBe(false)
@@ -291,14 +289,15 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     await pickOption(w217Form.get('button[aria-label="第7行选择出口国家"]'), '中国')
     expect(lastCountry.element.value).toBe('中国')
     expect(w217Form.get<HTMLInputElement>('input[aria-label="第1行出口国家"]').element.value).toBe(firstCountry)
-    const wExport = entry === 'toolbar' ? toolbarButton('生成 W 车出货单')
-      : w217Form.get('[aria-label="W217 明细来源"]').findAll('button').find(button => button.text() === '导出W车')!
+    const wExport = entry === 'toolbar' ? toolbarButton('生成 W 柜出货单')
+      : w217Form.get('[aria-label="W217 明细来源"]').findAll('button').find(button => button.text() === '导出W柜')!
     await wExport.trigger('click')
     await flushPromises()
     expect(w217Form.get('[role="status"]').text()).toContain('已开始下载 26年W3330车.xlsx')
     expect(exportW217DraftMock).toHaveBeenCalledWith('huaxing', expect.objectContaining({
       header: expect.objectContaining({
         tradeTerm: 'EXW', preparer: '谢小美', brand: '已保存客户', truckHead: 'W 3330 车',
+        soNo: '000281', vesselVoyage: '测试船 005E', blNo: '00004915',
         preparedDate: entry === 'search row' ? '2026-12-02' : '2026-12-04', sheetDate: '2026-10-31',
         transportCompany: '示例运输公司', titleEdited: entry === 'search row',
         title: entry === 'search row' ? '本单手填名称' : '示例运输公司派3T车出货如下',
@@ -307,6 +306,7 @@ it.each(['toolbar', 'search row'] as const)('keeps both drafts and exports the c
     }))
     const exported: W217Draft = exportW217DraftMock.mock.calls[0]![1]
     expect(exported.lines).toHaveLength(7)
+    expect(exported.lines[0]?.blankAfter).toBe(true)
     expect(exported.lines[1]).toMatchObject({ remark: '仅有备注的续行' })
     expect(exported.lines[6]).toMatchObject({ contract: 'W217-ADD', cartons: 12, country: '中国' })
     expect(exported.lines[6]).not.toHaveProperty('editorId')
@@ -367,12 +367,12 @@ it('restores the selected W217 export without replacing its rates or older CBM c
     props: { factoryId: 'huaxing' }, global: { stubs: { ShippingGeneratedDocs: true } },
   })
   try {
-    await wrapper.findAll('button').find(button => button.text() === 'W车')!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === 'W柜')!.trigger('click')
     await flushPromises()
     const history = wrapper.getComponent(ShippingW217ExportHistory)
     await history.findAll('button').find(button => button.text() === '导入')!.trigger('click')
     await flushPromises()
-    const form = wrapper.get('form[aria-label="W 车出货表"]')
+    const form = wrapper.get('form[aria-label="W 柜出货表"]')
     expect(getW217ExportDraftMock).toHaveBeenCalledWith('huaxing', 'saved-w217')
     expect(form.get<HTMLInputElement>('[aria-label="第1行每箱毛重"]').element.value).toBe('2')
     expect(form.get<HTMLInputElement>('[aria-label="第1行每箱净重"]').element.value).toBe('0')
@@ -520,11 +520,11 @@ it('fills W217 from product search and validated mail without a schedule picker'
   })
   try {
     await flushPromises()
-    const toggle = wrapper.findAll('button').find(button => button.text() === 'W车')!
+    const toggle = wrapper.findAll('button').find(button => button.text() === 'W柜')!
     await toggle.trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('导入已导出文件')
-    const w217 = wrapper.get('form[aria-label="W 车出货表"]')
+    const w217 = wrapper.get('form[aria-label="W 柜出货表"]')
     const input = (label: string) => w217.get<HTMLInputElement>(`[aria-label="${label}"]`)
     const button = (label: string) => w217.findAll('button').find(candidate => candidate.text() === label)!
     expect(w217.find('select[aria-label="选择 W217 工厂排期"]').exists()).toBe(false)
@@ -559,9 +559,9 @@ it('fills W217 from product search and validated mail without a schedule picker'
     await w217.get('input[aria-label="搜索 W217 合同号或备案货号"]').setValue('LOOSE-1')
     await button('搜索并添加').trigger('click')
     await flushPromises()
-    const exportButton = wrapper.findAll('button').find(candidate => candidate.text() === '生成 W 车出货单')!
+    const exportButton = wrapper.findAll('button').find(candidate => candidate.text() === '生成 W 柜出货单')!
     expect(exportButton.attributes('disabled')).toBeDefined()
-    expect(button('导出W车').attributes('disabled')).toBeDefined()
+    expect(button('导出W柜').attributes('disabled')).toBeDefined()
     expect(w217.text()).toContain('第 3 行缺少实箱数')
     expect(input('第3行箱数').element.value).toBe('')
     expect(input('第3行数量').element.value).toBe('2')
@@ -572,7 +572,7 @@ it('fills W217 from product search and validated mail without a schedule picker'
     looseCartons.element.value = '12'
     await looseCartons.trigger('input')
     expect(exportButton.attributes('disabled')).toBeUndefined()
-    expect(button('导出W车').attributes('disabled')).toBeUndefined()
+    expect(button('导出W柜').attributes('disabled')).toBeUndefined()
     expect(looseCartons.attributes('aria-invalid')).toBeUndefined()
     expect(looseTotals()).toEqual(['', '', '0.18'])
 

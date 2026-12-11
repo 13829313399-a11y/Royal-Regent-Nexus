@@ -3,6 +3,7 @@ import { getGeneratedDoc, getLoadingSheet, listGeneratedDocs, listLoadingSheets,
 
 export interface CodeRow {
   sourceDocId?: string
+  sizeSpecId?: string
   code: string
   name: string
   perCarton: string
@@ -12,11 +13,20 @@ export interface CodeRow {
   net: string
   source: string
   customer: string
+  cartonLength?: string
+  cartonWidth?: string
+  cartonHeight?: string
+  rawLength?: string
+  rawWidth?: string
+  rawHeight?: string
+  noteImages?: string[]
+  overridesSource?: true
   date?: string
   contractNo?: string
   quantity?: string
   cartons?: string
   volume?: string
+  cuft?: string
   country?: string
   transport?: string
   containerMode?: string
@@ -32,13 +42,21 @@ export interface CodeRow {
   tone: 'blue' | 'orange' | 'red'
 }
 
-export const yearOptions = ['2026', '2025', '2024', '2023', '2022', '2021', '2020']
+export const yearOptions = ['2026', '2025', '2024', '2023', '2022', '2021', '2020'] as const
+
+export const mappingDimensionFields = [
+  { key: 'cartonLength', rawKey: 'rawLength', label: '长（cm）', shortLabel: 'L', inchAllowance: 0.25 },
+  { key: 'cartonWidth', rawKey: 'rawWidth', label: '宽（cm）', shortLabel: 'W', inchAllowance: 0.25 },
+  { key: 'cartonHeight', rawKey: 'rawHeight', label: '高（cm）', shortLabel: 'H', inchAllowance: 0.5 },
+] as const
 
 export function legacyRowKey(row: CodeRow) {
+  if (row.sizeSpecId) return `size-spec:${row.sizeSpecId}`
   return [row.date, row.contractNo, row.code, row.quantity, row.cartons, row.trip, row.containerNo, row.sealNo].join('|')
 }
 
 export function rowKey(row: CodeRow) {
+  if (row.sizeSpecId) return legacyRowKey(row)
   return JSON.stringify([legacyRowKey(row), row.gross, row.net])
 }
 
@@ -82,7 +100,7 @@ export async function loadGeneratedMappingRows(factoryId: string) {
   const docs: GeneratedDoc[] = [...soDocs.slice(0, 12), ...truckDocs.slice(0, 12)]
   const next: CodeRow[] = []
   const seen = new Set<string>()
-  const sheetMetrics = new Map<string, { cartons: number; quantity: number; gross: number | null; net: number | null; cbm: number }>()
+  const sheetMetrics = new Map<string, { cartons: number; quantity: number; gross: number | null; net: number | null; cbm: number; cuft: number }>()
   try {
     const sheets = await listLoadingSheets(factoryId, 'dk')
     for (const sheet of sheets.slice(0, 12)) {
@@ -96,7 +114,7 @@ export async function loadGeneratedMappingRows(factoryId: string) {
         const quantity = Number(line.quantity) || 0
         const grossPerCarton = shippingNumber(line.grossPerCarton) ?? rateFromTotal(line.grossWeight, cartons)
         const netPerCarton = shippingNumber(line.netPerCarton) ?? rateFromTotal(line.netWeight, cartons)
-        sheetMetrics.set(key, { cartons, quantity, gross: grossPerCarton, net: netPerCarton, cbm: Number(line.cbm) || 0 })
+        sheetMetrics.set(key, { cartons, quantity, gross: grossPerCarton, net: netPerCarton, cbm: Number(line.cbm) || 0, cuft: Number((line as unknown as Record<string, unknown>).cuft) || 0 })
       }
     }
   } catch {
@@ -138,6 +156,7 @@ export async function loadGeneratedMappingRows(factoryId: string) {
         quantity: qty ? String(qty) : '-',
         cartons: cartons ? String(cartons) : '-',
         volume: rowCbm ? rowCbm.toFixed(3) : '-',
+        cuft: rowCbm ? (rowCbm * 35.34).toFixed(3) : (metric?.cuft ? metric.cuft.toFixed(3) : '-'),
         country: String(header.destinationCountry || header.country || row.country || '-'),
         transport: transport || '-',
         containerMode: containerType ? '柜' : (trip ? 'T车' : '-'),

@@ -19,7 +19,7 @@ import { shippingOrderStatusMeta } from './contracts'
 const props = defineProps<{ profile: ShippingFactoryProfile; initialTaskIds?: string[] }>()
 const emit = defineEmits<{ notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
 
-const PAGE_SIZE = 100
+const DEFAULT_PAGE_SIZE = 50
 
 const actionCards = [
   { id: 'so-export', title: 'SO排出货单', hint: '按 SO 汇总出货明细', icon: FileSpreadsheet },
@@ -41,6 +41,7 @@ function emptyFilters(): OrderFilters {
 }
 
 const filters = reactive<OrderFilters>(emptyFilters())
+const pageSize = ref(DEFAULT_PAGE_SIZE)
 const orderKeyword = computed(() => filters.keyword.trim().toLowerCase())
 
 const page = ref(1)
@@ -197,8 +198,8 @@ const filteredOrders = computed(() => {
 })
 
 const total = computed(() => filteredOrders.value.length)
-const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
-const pagedOrders = computed(() => filteredOrders.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE))
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const pagedOrders = computed(() => filteredOrders.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
 
 watch(filteredOrders, () => {
   page.value = 1
@@ -207,6 +208,8 @@ watch(filteredOrders, () => {
 watch(pageCount, (count) => {
   if (page.value > count) page.value = count
 })
+
+watch(pageSize, () => { page.value = 1 })
 
 function clearFilters() {
   Object.assign(filters, emptyFilters())
@@ -377,16 +380,29 @@ function statusTone(order: ShippingOrder) {
     <section class="enterprise-panel rounded-xl" aria-label="工厂货期排单">
       <header class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:px-5">
         <div class="min-w-0">
-          <h2 class="text-[17px] font-semibold tracking-[-0.02em] text-slate-950">工厂货期排单</h2>
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h2 class="text-[17px] font-semibold tracking-[-0.02em] text-slate-950">工厂货期排单</h2>
+            <p class="text-[11px] text-slate-500" role="status" aria-live="polite">
+              共 <b class="tabular-nums text-slate-800">{{ total }}</b> 条
+              <span v-if="refreshNote" class="ml-1 text-slate-400">{{ refreshNote }}</span>
+            </p>
+          </div>
           <p class="mt-1 text-[11px] text-slate-500">
-            按客要求走货期距今天由近到远 · 状态默认「已创建」 · 每页 {{ PAGE_SIZE }} 条
+            按客要求走货期距今天由近到远 · 每页可选 50 / 100 / 200 条
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <p class="text-[11px] text-slate-500" role="status" aria-live="polite">
-            共 <b class="tabular-nums text-slate-800">{{ total }}</b> 条
-            <span v-if="refreshNote" class="ml-1 text-slate-400">{{ refreshNote }}</span>
-          </p>
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <label class="relative w-full max-w-sm sm:w-64 lg:w-72 2xl:w-96">
+            <span class="sr-only">搜索合同号或备案货号</span>
+            <Search class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+            <input
+              v-model="filters.keyword"
+              type="search"
+              aria-label="搜索合同号或备案货号"
+              placeholder="搜索合同号 / 备案货号"
+              class="h-8 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-[13px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15"
+            >
+          </label>
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[12px] font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
@@ -435,45 +451,8 @@ function statusTone(order: ShippingOrder) {
         <li v-for="warning in importFileWarnings" :key="warning">{{ warning }}</li>
       </ul>
 
-      <div class="border-b border-slate-100 px-4 py-3 sm:px-5">
-        <div class="flex flex-wrap items-center gap-2">
-          <label class="relative min-w-[190px] flex-1">
-            <span class="sr-only">搜索合同号或备案货号</span>
-            <Search class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
-            <input
-              v-model="filters.keyword"
-              type="search"
-              aria-label="搜索合同号或备案货号"
-              placeholder="搜索合同号 / 备案货号"
-              class="h-9 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-[13px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15"
-            >
-          </label>
-          <select v-model="selectedYear" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-700">
-            <option value="all">全部年份</option>
-            <option v-for="year in scheduleYears" :key="year" :value="year">{{ year }}年</option>
-          </select>
-          <select v-model="filters.port" aria-label="筛选港口" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-800 outline-none transition focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15">
-            <option value="">全部港口</option>
-            <option v-for="port in ports" :key="port" :value="port">{{ port }}</option>
-          </select>
-          <select v-model="filters.containerType" aria-label="筛选柜型" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-800 outline-none transition focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15">
-            <option value="">全部柜型</option>
-            <option v-for="type in containerTypes" :key="type" :value="type">{{ type }}</option>
-          </select>
-          <select v-model="filters.status" aria-label="筛选状态" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-800 outline-none transition focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15">
-            <option value="">全部状态</option>
-            <option v-for="status in statuses" :key="status" :value="status">{{ status }}</option>
-          </select>
-          <div class="flex items-center gap-1">
-            <input v-model="filters.from" type="date" aria-label="开航日期起" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-800 outline-none transition focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15">
-            <span class="text-[11px] text-slate-400">至</span>
-            <input v-model="filters.to" type="date" aria-label="开航日期止" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-800 outline-none transition focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15">
-          </div>
-        </div>
-      </div>
-
       <div class="overflow-x-auto">
-        <table class="w-full min-w-[1500px] border-collapse text-left text-[12px] leading-4">
+        <table class="w-full min-w-[1300px] border-collapse text-left text-[12px] leading-4">
           <thead class="whitespace-nowrap bg-slate-50 text-[11px] font-semibold text-slate-500">
             <tr>
               <th scope="col" class="px-2 py-1.5">客出单日期</th>
@@ -487,12 +466,9 @@ function statusTone(order: ShippingOrder) {
               <th scope="col" class="px-2 py-1.5 text-right">数量</th>
               <th scope="col" class="px-2 py-1.5 text-right">装箱</th>
               <th scope="col" class="px-2 py-1.5">客要求走货期</th>
-              <th scope="col" class="px-2 py-1.5">国家标准</th>
               <th scope="col" class="px-2 py-1.5">验货日期</th>
               <th scope="col" class="px-2 py-1.5 text-right">CBM</th>
               <th scope="col" class="px-2 py-1.5">备注</th>
-              <th scope="col" class="px-2 py-1.5 text-right">状态</th>
-              <th scope="col" class="sticky right-0 z-20 w-[160px] border-l border-slate-100 bg-slate-50 px-2 py-1.5 text-right shadow-[-8px_0_12px_-12px_rgba(15,23,42,0.35)]">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
@@ -516,20 +492,9 @@ function statusTone(order: ShippingOrder) {
               <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.quantity ?? '—' }}</td>
               <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.packing ?? '—' }}</td>
               <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.requestedShipDate ? fullDate(order.requestedShipDate) : '待定' }}</td>
-              <td class="min-w-20 max-w-32 truncate px-2 py-1 text-slate-700" :title="order.standard || order.destination">{{ order.standard || order.destination || '—' }}</td>
               <td class="whitespace-pre-line px-2 py-1 tabular-nums text-slate-700">{{ order.inspectionDate?.match(/^\d{4}-\d{2}-\d{2}$/) ? fullDate(order.inspectionDate) : order.inspectionDate || '—' }}</td>
               <td class="px-2 py-1 text-right tabular-nums text-slate-800">{{ order.cbm.toFixed(2) }}</td>
               <td class="max-w-[190px] truncate px-2 py-1 text-slate-500" :title="order.remark">{{ order.remark || '—' }}</td>
-              <td class="whitespace-nowrap px-2 py-1"><StatusPill :label="order.status" :tone="statusTone(order)" compact /></td>
-              <td
-                class="sticky right-0 z-10 border-l border-slate-100 bg-white px-2 py-1 shadow-[-8px_0_12px_-12px_rgba(15,23,42,0.35)]"
-              >
-                <div class="flex items-center justify-end gap-1">
-                  <button type="button" class="h-7 whitespace-nowrap rounded-md border border-slate-200 bg-white px-1.5 text-[11px] font-semibold text-slate-600 hover:border-teal-200 hover:text-teal-800" @click="openDetail(order)">查看</button>
-                  <button type="button" class="h-7 whitespace-nowrap rounded-md border border-slate-200 bg-white px-1.5 text-[11px] font-semibold text-slate-600 hover:border-teal-200 hover:text-teal-800" @click="preview(`修改出货单 ${order.so}（${order.id}）`)">修改</button>
-                  <button type="button" class="h-7 whitespace-nowrap rounded-md border border-slate-200 bg-white px-1.5 text-[11px] font-semibold text-slate-600 hover:border-teal-200 hover:text-teal-800" @click="preview(`柜单 ${order.so}`)">柜单</button>
-                </div>
-              </td>
             </tr>
           </tbody>
         </table>
@@ -542,10 +507,17 @@ function statusTone(order: ShippingOrder) {
       </div>
 
       <footer class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 px-4 py-3 sm:px-5">
-        <p class="text-[11px] text-slate-500">
-          第 <span class="tabular-nums">{{ page }}</span> / <span class="tabular-nums">{{ pageCount }}</span> 页
-          · 本页 <span class="tabular-nums">{{ pagedOrders.length }}</span> 条
-        </p>
+        <p class="text-[11px] text-slate-500">共 <b class="tabular-nums text-slate-800">{{ total }}</b> 条</p>
+        <div class="flex items-center gap-2">
+          <label class="inline-flex items-center gap-1 text-[11px] text-slate-500">每页
+            <select v-model.number="pageSize" aria-label="每页条数" class="h-7 rounded-md border border-slate-200 bg-white px-1.5 text-[11px] text-slate-700">
+              <option :value="50">50 条</option>
+              <option :value="100">100 条</option>
+              <option :value="200">200 条</option>
+            </select>
+          </label>
+          <span class="text-[11px] text-slate-400">{{ page }} / {{ pageCount }} 页</span>
+        </div>
         <div class="flex items-center gap-1">
           <button
             type="button"
@@ -627,8 +599,6 @@ function statusTone(order: ShippingOrder) {
             </div>
           </div>
           <footer class="flex flex-wrap justify-end gap-2 border-t border-slate-100 px-5 py-3">
-            <button type="button" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[12px] font-semibold text-slate-600 hover:border-teal-200 hover:text-teal-800" @click="preview(`修改出货单 ${detail.so}（${detail.id}）`)">修改</button>
-            <button type="button" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[12px] font-semibold text-slate-600 hover:border-teal-200 hover:text-teal-800" @click="preview(`柜单 ${detail.so}`)">柜单</button>
             <button type="button" class="h-9 rounded-lg bg-teal-700 px-3.5 text-[12px] font-semibold text-white hover:bg-teal-800" @click="closeDetail">关闭</button>
           </footer>
         </div>

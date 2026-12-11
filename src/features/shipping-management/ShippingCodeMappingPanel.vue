@@ -1,12 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { Download, Info, Plus, RefreshCw, RotateCcw, Search, Trash2, Upload } from '@lucide/vue'
-import { exportCodeMappingRows, fetchMappingYear, importCodeMappingFile } from '@/api/shippingMail'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { ChevronDown, Download, FileDown, Info, Plus, RefreshCw, Search, Trash2, Upload } from '@lucide/vue'
+import { fetchMappingYear, importCodeMappingFile } from '@/api/shippingMail'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
+import { formatBusinessDate } from '@/lib/dateTime'
 
+import codeMappingTemplateUrl from './assets/code-mapping-template.xlsx?url'
 import { isShippingFactory, shippingFactoryProfiles } from './contracts'
 import { downloadBlob } from './downloadBlob'
+import { CUBIC_FEET_PER_CBM } from './shipmentNumbers'
 import ShippingMappingPreview from './ShippingMappingPreview.vue'
-import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
+import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, mappingDimensionFields as dimensionFields, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
 
 const props = defineProps<{ factoryId: string }>()
 const emit = defineEmits<{ notify: [message: string] }>()
@@ -23,9 +29,24 @@ const viewedRow = ref<CodeRow | null>(null)
 const deletedKeys = ref<Set<string>>(new Set(loadDeletedKeys(props.factoryId)))
 const fileInput = ref<HTMLInputElement | null>(null)
 const importingFile = ref(false)
+const exporting = ref(false)
+const exportOpen = ref(false)
+const exportYear = ref<string>(yearOptions[0])
+const exportMonth = ref('')
+const exportCustomer = ref('')
+const exportRegistrations = shallowRef<CodeRow[] | null>(null)
+const exportCatalogLoading = ref(false)
+const exportCatalogError = ref('')
+const exportMonths = Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(2, '0'))
+let exportCatalogRequest = 0
+let disposed = false
 const CUSTOM_KEY = customMappingKey(props.factoryId)
 
 const customRows = ref<CodeRow[]>(loadCustomRows(props.factoryId))
+type DimensionField = typeof dimensionFields[number]
+type MappingDimensions = Pick<CodeRow, DimensionField['key' | 'rawKey'] | 'volume' | 'cuft'>
+type DimensionRecord = MappingDimensions & Pick<CodeRow, 'sizeSpecId'>
+const workbookDimensionFormat = new Intl.NumberFormat('en-US', { useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 1 })
 
 function storeMappingData(key: string, records: CodeRow[] | string[]) {
   try {
@@ -39,29 +60,21 @@ function storeMappingData(key: string, records: CodeRow[] | string[]) {
 }
 const customers = computed(() => ['全部', ...new Set(rows.value.map((row) => row.customer).filter(Boolean))])
 
+function matchesMappingSearch(row: CodeRow, search: string) {
+  return !search || [row.code, row.name, row.contractNo, row.transport, row.plate, row.trip, row.containerType, row.containerNo, row.sealNo]
+    .some(field => String(field || '').toLowerCase().includes(search))
+}
+
 const filteredRows = computed(() => {
   const search = appliedKeyword.value.trim().toLowerCase()
-  return rows.value.filter((row) => {
-    if (activeCustomer.value !== '全部' && row.customer !== activeCustomer.value) return false
-    if (!search) return true
-    return [
-      row.code,
-      row.name,
-      row.contractNo,
-      row.transport,
-      row.plate,
-      row.trip,
-      row.containerType,
-      row.containerNo,
-      row.sealNo,
-    ].some((field) => String(field || '').toLowerCase().includes(search))
-  })
+  return rows.value.filter(row => (activeCustomer.value === '全部' || row.customer === activeCustomer.value) && matchesMappingSearch(row, search))
 })
 
 const pageCount = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / pageSize)))
 const pagedRows = computed(() => filteredRows.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 
 watch([appliedKeyword, activeCustomer], () => { page.value = 1 })
+watch(activeCustomer, customer => { exportCustomer.value = customer === '全部' ? '' : customer })
 
 const statusDot: Record<CodeRow['tone'], string> = {
   blue: 'bg-blue-500',
@@ -69,7 +82,7 @@ const statusDot: Record<CodeRow['tone'], string> = {
   red: 'bg-rose-500',
 }
 
-const selectedYear = ref('2026')
+const selectedYear = ref<string>(yearOptions[0])
 const generatedRows = ref<CodeRow[]>([])
 const importedRows = ref<CodeRow[]>([])
 const loadingYear = ref(false)
@@ -121,22 +134,59 @@ function deleteSelected() {
   deleteRows(selectedKeys.value)
 }
 
-function mergeRows() {
-  if (!registrationReady.value) {
-    rows.value = []
-    return
+function normalizeMappingRow(row: CodeRow): CodeRow {
+  if (row.sizeSpecId) return row
+  let code = row.code
+  let name = row.name || '-'
+  let note = row.note || '-'
+  const coded = /^\(([0-9][0-9\/,，\s]*)\)\s*(.*)$/.exec(name)
+  if (coded) {
+    code = coded[1].replace(/[，,\s]+/g, '/').replace(/\/+$/g, '')
+    note = coded[2].trim() || '-'
+    name = '-'
+  } else if (/^\([^)]*\)\s*/.test(name) || name.includes('客人要求')) {
+    note = name
+    name = '-'
   }
+  const category = row.category && row.category !== '-' && row.category !== '未分类' ? row.category : '塑胶'
+  return { ...row, code, name, note, category }
+}
+
+function mappingsWithRegistrations(registrations: CodeRow[]) {
   const seen = new Set<string>()
-  const combined = [...generatedRows.value, ...importedRows.value, ...customRows.value]
-  rows.value = combined.filter((row) => {
+  const editedRows = new Map(customRows.value.filter(row => row.overridesSource).map(row => [rowKey(row), row]))
+  return [...generatedRows.value, ...registrations, ...customRows.value].flatMap((row) => {
     const key = rowKey(row)
-    if (deletedKeys.value.has(key) || deletedKeys.value.has(legacyRowKey(row))) return false
-    if (seen.has(key)) return false
+    if (deletedKeys.value.has(key) || deletedKeys.value.has(legacyRowKey(row)) || seen.has(key)) return []
     seen.add(key)
-    return true
-  }).map((row) => ({ ...row, category: row.category && row.category !== '-' ? row.category : '塑胶' }))
+    const mapping = editedRows.get(key) ?? row
+    return [normalizeMappingRow(mapping)]
+  })
+}
+
+function mergeRows() {
+  rows.value = registrationReady.value ? mappingsWithRegistrations(importedRows.value) : []
   page.value = 1
 }
+
+const exportRows = computed(() => exportRegistrations.value ? mappingsWithRegistrations(exportRegistrations.value) : [])
+const exportCustomers = computed(() => {
+  const names = new Set(exportRows.value.map(row => row.customer).filter(name => name && name !== '-'))
+  if (exportCustomer.value) names.add(exportCustomer.value)
+  return [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+})
+const filteredExportRows = computed(() => {
+  const year = exportYear.value
+  const month = exportMonth.value
+  const customer = exportCustomer.value
+  const search = appliedKeyword.value.trim().toLowerCase()
+  return exportRows.value.filter(row => {
+    if ((customer && row.customer !== customer) || !matchesMappingSearch(row, search)) return false
+    if (!year && !month) return true
+    const date = /^([0-9]{4})[-/.年](0?[1-9]|1[0-2])[-/.月][0-9]{1,2}(?:\D|$)/.exec(row.date?.trim() || '')
+    return !!date && (!year || date[1] === year) && (!month || date[2]?.padStart(2, '0') === month)
+  })
+})
 
 async function importMappingFile(event: Event) {
   const input = event.target as HTMLInputElement
@@ -146,13 +196,77 @@ async function importMappingFile(event: Event) {
   importingFile.value = true
   try {
     const result = await importCodeMappingFile(props.factoryId, file)
-    const imported = result.rows as CodeRow[]
-    if (!storeMappingData(CUSTOM_KEY, [...imported, ...loadCustomRows(props.factoryId)])) return
-    emit('notify', `${file.name} 已识别导入 ${result.count} 条货号映射。`)
+    const existing = loadCustomRows(props.factoryId)
+    const knownSizes = new Set(existing.map(row => row.sizeSpecId))
+    const removed = new Set(loadDeletedKeys(props.factoryId))
+    const added = result.rows.filter(row => !row.sizeSpecId || (!knownSizes.has(row.sizeSpecId) && !removed.has(rowKey(row))))
+    if (added.length > 0 && !storeMappingData(CUSTOM_KEY, [...added, ...existing])) return
+    emit('notify', `${file.name} 已新增 ${added.length} 条货号映射。`)
   } catch (error) {
     emit('notify', `文件识别失败：${String(error)}`)
   } finally {
     importingFile.value = false
+  }
+}
+
+async function loadExportCatalog() {
+  if (exportRegistrations.value || exportCatalogLoading.value) return
+  const request = ++exportCatalogRequest
+  const factoryId = props.factoryId
+  const generation = getAuthenticationGeneration()
+  const isCurrent = () => !disposed && request === exportCatalogRequest && factoryId === props.factoryId && generation === getAuthenticationGeneration()
+  exportCatalogLoading.value = true
+  exportCatalogError.value = ''
+  try {
+    const registrations: CodeRow[][] = []
+    for (let index = 0; index < yearOptions.length; index += 3) {
+      const batches = await Promise.all(yearOptions.slice(index, index + 3).map(async year => ({
+        year, rows: yearCache.get(year) ?? await fetchMappingYear(factoryId, year),
+      })))
+      if (!isCurrent()) return
+      for (const batch of batches) {
+        yearCache.set(batch.year, batch.rows)
+        registrations.push(batch.rows)
+      }
+    }
+    exportRegistrations.value = registrations.flat()
+  } catch {
+    if (isCurrent()) exportCatalogError.value = '读取历年出货登记失败，请重试。'
+  } finally {
+    if (request === exportCatalogRequest) exportCatalogLoading.value = false
+  }
+}
+
+function toggleExport(open: boolean) {
+  exportOpen.value = open
+  if (open) void loadExportCatalog()
+}
+
+async function exportMappingWorkbook(scope: 'filtered' | 'all') {
+  const mappings = scope === 'all' ? exportRows.value : filteredExportRows.value
+  if (loading.value || exportCatalogLoading.value || exporting.value || !mappings.length) return
+  const factoryId = props.factoryId
+  const generation = getAuthenticationGeneration()
+  const isCurrent = () => !disposed && props.factoryId === factoryId && getAuthenticationGeneration() === generation
+  const period = [exportYear.value, exportMonth.value && `${exportMonth.value}月`].filter(Boolean).join('-')
+  const scopeLabel = scope === 'all' ? '全部' : period || '筛选'
+  const filename = `货号映射-${factoryName.value}-${scopeLabel}-${formatBusinessDate(new Date().toISOString())}.xlsx`
+  exportOpen.value = false
+  exporting.value = true
+  try {
+    const [response, { createCodeMappingWorkbook }] = await Promise.all([
+      fetch(codeMappingTemplateUrl), import('./shippingCodeMappingWorkbook'),
+    ])
+    if (!response.ok) throw new Error('无法读取下载模板')
+    const template = new Uint8Array(await response.arrayBuffer())
+    if (!isCurrent()) return
+    const workbook = createCodeMappingWorkbook(template, mappings)
+    const message = await downloadBlob(workbook, filename, 'codeMapping', isCurrent)
+    if (isCurrent()) emit('notify', `${message}（${mappings.length} 条）`)
+  } catch (error) {
+    if (isCurrent()) emit('notify', `导出失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    exporting.value = false
   }
 }
 
@@ -200,7 +314,10 @@ async function loadGeneratedRows() {
 }
 
 async function loadMappings() {
-  yearCache.delete(selectedYear.value)
+  exportCatalogRequest += 1
+  exportCatalogLoading.value = false
+  exportRegistrations.value = null
+  yearCache.clear()
   try {
     await Promise.all([loadGeneratedRows(), loadYear(selectedYear.value)])
   } catch (error) {
@@ -219,30 +336,111 @@ onMounted(() => {
   window.addEventListener('storage', onRowsStored)
   void loadMappings()
 })
-onBeforeUnmount(() => window.removeEventListener('storage', onRowsStored))
+onBeforeUnmount(() => {
+  disposed = true
+  window.removeEventListener('storage', onRowsStored)
+})
 
-const showExport = ref(false)
-const exportPreview = ref<{ filename: string; rows: CodeRow[] } | null>(null)
-const exportYear = ref('')
-const exportMonth = ref('')
-const exportDay = ref('')
-const exportYears = computed(() => ['2026', '2025', '2024', '2023', '2022', '2021', '2020'])
 const showAdd = ref(false)
 const addForm = reactive({
   code: '', name: '', customer: '', perCarton: '', category: '塑胶',
-  gross: '', net: '', volume: '', port: '盐田', note: '',
+  gross: '', net: '', volume: '', cuft: '', port: '盐田', note: '',
+  cartonLength: '', cartonWidth: '', cartonHeight: '', rawLength: '', rawWidth: '', rawHeight: '',
 })
 const addSaving = ref(false)
 
+const noteRow = ref<CodeRow | null>(null)
+const noteDraft = ref('')
+const noteImages = ref<string[]>([])
+const noteFileInput = ref<HTMLInputElement | null>(null)
+const noteRows = computed(() => Math.min(24, Math.max(6, noteDraft.value.split('\n').length + Math.ceil(noteDraft.value.length / 70))))
 const showEdit = ref(false)
 const editingRow = ref<CodeRow | null>(null)
 const editForm = reactive({
   code: '', name: '', customer: '', perCarton: '', category: '',
-  gross: '', net: '', volume: '', port: '', note: '',
+  gross: '', net: '', volume: '', cuft: '', port: '', note: '',
+  cartonLength: '', cartonWidth: '', cartonHeight: '', rawLength: '', rawWidth: '', rawHeight: '',
+  sizeSpecId: '',
 })
 
+function dimensionInputValue(dimensions: MappingDimensions, field: DimensionField) {
+  const raw = dimensions[field.rawKey]
+  if (raw) return raw
+  const inches = Number(dimensions[field.key]) / 2.54 - field.inchAllowance
+  return Number.isFinite(inches) && inches >= 0.0005 ? inches.toFixed(3) : ''
+}
+
+function centimetersFromInches(input: string, field: DimensionField) {
+  const inches = Number(input)
+  const centimeters = (inches + field.inchAllowance) * 2.54
+  return /^\d*\.?\d+$/.test(input.trim()) && inches > 0 && Number.isFinite(centimeters) ? centimeters : 0
+}
+
+function effectiveCentimeters(dimensions: DimensionRecord, field: DimensionField) {
+  const saved = Number(dimensions[field.key])
+  const savedCentimeters = Number.isFinite(saved) && saved > 0 ? saved : 0
+  if (dimensions.sizeSpecId) return savedCentimeters
+  return centimetersFromInches(dimensions[field.rawKey] ?? '', field) || savedCentimeters
+}
+
+function displayCentimeters(dimensions: DimensionRecord, key: DimensionField['key']) {
+  const value = dimensions[key]
+  if (!value) return '—'
+  const centimeters = Number(value)
+  return dimensions.sizeSpecId && Number.isFinite(centimeters) ? workbookDimensionFormat.format(centimeters) : value
+}
+
+function updateDimension(dimensions: DimensionRecord, field: DimensionField, input: string) {
+  const previouslyComplete = dimensionFields.every(item => effectiveCentimeters(dimensions, item) > 0)
+  dimensions[field.rawKey] = input
+  const centimeters = centimetersFromInches(input, field)
+  dimensions[field.key] = centimeters ? (dimensions.sizeSpecId ? String(centimeters) : centimeters.toFixed(1)) : ''
+  const cbm = dimensionFields.reduce((volume, item) => volume * effectiveCentimeters(dimensions, item), 1) / 1_000_000
+  if (cbm > 0 && Number.isFinite(cbm * CUBIC_FEET_PER_CBM)) {
+    dimensions.volume = cbm.toFixed(6)
+    dimensions.cuft = (cbm * CUBIC_FEET_PER_CBM).toFixed(3)
+  } else if (previouslyComplete) {
+    dimensions.volume = ''
+    dimensions.cuft = ''
+  }
+}
+
+function formatCuft(value: string | undefined, volume: string | undefined) {
+  const cbm = Number(volume)
+  return Number.isFinite(cbm) && cbm > 0 ? (cbm * CUBIC_FEET_PER_CBM).toFixed(3) : value
+}
+
+function formatCbm(value: string | undefined) {
+  if (!value) return value
+  const numeric = Number(value)
+  return Number.isFinite(numeric) && numeric > 0 && numeric < 0.001 ? numeric.toFixed(6) : (Number.isFinite(numeric) ? numeric.toFixed(3) : value)
+}
+
+function validDimension(input: string, field: DimensionField) {
+  if (!input || centimetersFromInches(input, field) > 0) return true
+  emit('notify', `请输入大于 0 的 ${field.shortLabel}（inch），或留空。`)
+  return false
+}
+
+function validDimensions(form: Pick<typeof addForm, DimensionField['rawKey']>) {
+  return dimensionFields.every(field => validDimension(form[field.rawKey].trim(), field))
+}
+
+function dimensionsForSave(form: Required<MappingDimensions>): MappingDimensions {
+  return {
+    cartonLength: form.cartonLength,
+    cartonWidth: form.cartonWidth,
+    cartonHeight: form.cartonHeight,
+    rawLength: form.rawLength.trim(),
+    rawWidth: form.rawWidth.trim(),
+    rawHeight: form.rawHeight.trim(),
+    volume: form.volume || '-',
+    cuft: form.cuft || '-',
+  }
+}
+
 function openAdd() {
-  Object.assign(addForm, { code: '', name: '', customer: '', perCarton: '', category: '塑胶', gross: '', net: '', volume: '', port: '盐田', note: '' })
+  Object.assign(addForm, { code: '', name: '', customer: '', perCarton: '', category: '塑胶', gross: '', net: '', volume: '', cuft: '', port: '盐田', note: '', cartonLength: '', cartonWidth: '', cartonHeight: '', rawLength: '', rawWidth: '', rawHeight: '' })
   showAdd.value = true
 }
 
@@ -252,6 +450,7 @@ function saveAdd() {
     emit('notify', '请填写货号')
     return
   }
+  if (!validDimensions(addForm)) return
   addSaving.value = true
   try {
     const row: CodeRow = {
@@ -262,9 +461,9 @@ function saveAdd() {
       note: addForm.note.trim() || '-',
       gross: addForm.gross.trim() || '-',
       net: addForm.net.trim() || '-',
-      volume: addForm.volume.trim() || '-',
       source: '手工',
       customer: addForm.customer.trim() || '-',
+      ...dimensionsForSave(addForm),
       date: new Date().toISOString().slice(0, 10),
       port: addForm.port.trim() || '盐田',
       status: '已同步',
@@ -278,29 +477,6 @@ function saveAdd() {
   }
 }
 
-function openExport() {
-  const today = new Date()
-  exportYear.value = String(today.getFullYear())
-  exportMonth.value = ''
-  exportDay.value = ''
-  showExport.value = true
-}
-
-async function exportRows() {
-  const prefix = exportYear.value
-    ? `${exportYear.value}${exportMonth.value ? `-${exportMonth.value.padStart(2, '0')}` : ''}${exportDay.value ? `-${exportDay.value.padStart(2, '0')}` : ''}`
-    : ''
-  const sourceRows = prefix ? filteredRows.value.filter((row) => String(row.date || '').startsWith(prefix)) : filteredRows.value
-  try {
-    const { blob, filename } = await exportCodeMappingRows(props.factoryId, prefix, sourceRows as unknown as Array<Record<string, unknown>>)
-    const saved = await downloadBlob(blob, filename)
-    showExport.value = false
-    exportPreview.value = { filename, rows: [...sourceRows] }
-    emit('notify', saved)
-  } catch (error) {
-    emit('notify', `导出失败：${String(error)}`)
-  }
-}
 function openEdit(row: CodeRow) {
   editingRow.value = row
   Object.assign(editForm, {
@@ -311,7 +487,15 @@ function openEdit(row: CodeRow) {
     category: row.category === '-' ? '' : row.category,
     gross: row.gross === '-' ? '' : row.gross,
     net: row.net === '-' ? '' : row.net,
-    volume: row.volume === '-' ? '' : row.volume,
+    volume: row.volume && row.volume !== '-' ? row.volume : '',
+    cuft: row.cuft && row.cuft !== '-' ? row.cuft : '',
+    cartonLength: row.cartonLength || '',
+    cartonWidth: row.cartonWidth || '',
+    cartonHeight: row.cartonHeight || '',
+    rawLength: row.rawLength || '',
+    rawWidth: row.rawWidth || '',
+    rawHeight: row.rawHeight || '',
+    sizeSpecId: row.sizeSpecId || '',
     port: row.port === '-' ? '' : (row.port || ''),
     note: row.note === '-' ? '' : row.note,
   })
@@ -326,37 +510,117 @@ function saveEdit() {
     emit('notify', '请填写货号')
     return
   }
+  if (!validDimensions(editForm)) return
   const edited: CodeRow = {
     ...original,
     code,
     name: editForm.name.trim() || '-',
     perCarton: editForm.perCarton.trim() || '-',
-    category: editForm.category.trim() || '塑胶',
+    category: editForm.category.trim() || (original.sizeSpecId ? '-' : '塑胶'),
     note: editForm.note.trim() || '-',
     gross: editForm.gross.trim() || '-',
     net: editForm.net.trim() || '-',
-    volume: editForm.volume.trim() || '-',
     customer: editForm.customer.trim() || '-',
+    ...dimensionsForSave(editForm),
     port: editForm.port.trim() || '-',
     status: '已同步',
     tone: 'blue',
   }
+  if (persistEditedMapping(original, edited)) showEdit.value = false
+}
+
+function persistEditedMapping(original: CodeRow, edited: CodeRow) {
+  const currentPage = page.value
   const custom = loadCustomRows(props.factoryId)
   const originalKey = rowKey(original)
   const customIndex = custom.findIndex(row => rowKey(row) === originalKey)
+  const matchesSource = [...generatedRows.value, ...importedRows.value].some(row => rowKey(row) === originalKey)
+  if (matchesSource || customIndex < 0 || original.overridesSource) {
+    if (rowKey(edited) === originalKey) {
+      // A dimension-only edit keeps the source key and must remain visible at its original position.
+      edited.overridesSource = true
+    } else {
+      delete edited.overridesSource
+      const deleted = new Set([...loadDeletedKeys(props.factoryId), originalKey])
+      if (!storeMappingData(deletedMappingKey(props.factoryId), [...deleted])) return false
+    }
+  }
   if (customIndex >= 0) {
     custom[customIndex] = edited
   } else {
-    const deleted = new Set([...loadDeletedKeys(props.factoryId), originalKey, legacyRowKey(original)])
-    if (!storeMappingData(deletedMappingKey(props.factoryId), [...deleted])) return
     custom.unshift(edited)
   }
+  if (!storeMappingData(CUSTOM_KEY, custom)) return false
+  page.value = Math.min(currentPage, pageCount.value)
+  emit('notify', `已更新货号映射 ${edited.code}`)
+  return true
+}
+
+function saveDimension(row: CodeRow, field: DimensionField, event: Event) {
+  const input = event.target as HTMLInputElement
+  const previous = dimensionInputValue(row, field)
+  const value = input.value.trim()
+  input.value = previous
+  if (value === previous || !validDimension(value, field)) return
+
+  const edited = { ...row }
+  updateDimension(edited, field, value)
+  if (persistEditedMapping(row, edited)) input.value = value
+}
+
+function cancelDimension(row: CodeRow, field: DimensionField, event: KeyboardEvent) {
+  const input = event.target as HTMLInputElement
+  input.value = dimensionInputValue(row, field)
+  input.blur()
+}
+
+function openNote(row: CodeRow) {
+  noteRow.value = row
+  noteDraft.value = row.note && row.note !== '-' ? row.note : ''
+  noteImages.value = [...(row.noteImages ?? [])]
+}
+
+async function addNoteImage(file: File) {
+  if (!file.type.startsWith('image/')) return
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+  if (!dataUrl) return
+  noteImages.value = [...noteImages.value, dataUrl]
+}
+
+async function pasteNoteImage(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.items ?? [])
+    .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+    .map(item => item.getAsFile())
+    .filter((file): file is File => !!file)
+  if (!files.length) return
+  event.preventDefault()
+  for (const file of files) await addNoteImage(file)
+}
+
+async function importNoteImage(event: Event) {
+  const input = event.target as HTMLInputElement
+  for (const file of Array.from(input.files ?? [])) await addNoteImage(file)
+  input.value = ''
+}
+
+function saveNote() {
+  const original = noteRow.value
+  if (!original) return
+  const edited: CodeRow = { ...original, note: noteDraft.value.trim() || '-', noteImages: [...noteImages.value], overridesSource: true }
+  const custom = loadCustomRows(props.factoryId)
+  const index = custom.findIndex(row => rowKey(row) === rowKey(original))
+  if (index >= 0) custom[index] = edited
+  else custom.unshift(edited)
   if (!storeMappingData(CUSTOM_KEY, custom)) return
   customRows.value = loadCustomRows(props.factoryId)
-  deletedKeys.value = new Set(loadDeletedKeys(props.factoryId))
   mergeRows()
-  showEdit.value = false
-  emit('notify', `已更新货号映射 ${code}`)
+  noteRow.value = null
+  emit('notify', '备注已更新')
 }
 
 function applySearch() {
@@ -364,13 +628,6 @@ function applySearch() {
   page.value = 1
 }
 
-function reset() {
-  keyword.value = ''
-  appliedKeyword.value = ''
-  activeCustomer.value = '全部'
-  selectedKeys.value = []
-  page.value = 1
-}
 </script>
 
 <template>
@@ -412,19 +669,80 @@ function reset() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 disabled:opacity-60"
+            title="可导入出货登记，或导入分别标有英寸和厘米的尺码表"
             :disabled="importingFile || !registrationReady"
             @click="fileInput?.click()"
           >
             <Upload class="size-3.5" aria-hidden="true" />{{ importingFile ? '识别中…' : '导入文件' }}
           </button>
           <input ref="fileInput" type="file" accept=".xlsx,.xls" class="hidden" @change="importMappingFile">
-          <button
-            type="button"
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50"
-            @click="reset"
+          <Popover :open="exportOpen" @update:open="toggleExport">
+            <PopoverTrigger as-child>
+              <button
+                type="button"
+                class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600 disabled:opacity-60"
+                :disabled="loading || exporting"
+              >
+                <FileDown class="size-3.5" aria-hidden="true" />{{ exporting ? '导出中…' : '导出文档' }}
+                <ChevronDown class="size-3" aria-hidden="true" />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent
+              align="end" aria-label="货号映射导出"
+              class="w-80 max-w-[calc(100vw-2rem)] space-y-3 rounded-xl border border-emerald-100 bg-white text-[12px]"
+            >
+              <div class="grid grid-cols-2 gap-2.5">
+                <label class="min-w-0 space-y-1 text-slate-600">
+                  <span>年份</span>
+                  <select v-model="exportYear" class="h-8 w-full rounded-lg border border-emerald-200 bg-white px-2 text-slate-900 focus-visible:outline-2 focus-visible:outline-emerald-600">
+                    <option value="">全部年份</option>
+                    <option v-for="year in yearOptions" :key="year" :value="year">{{ year }} 年</option>
+                  </select>
+                </label>
+                <label class="min-w-0 space-y-1 text-slate-600">
+                  <span>月份</span>
+                  <select v-model="exportMonth" class="h-8 w-full rounded-lg border border-emerald-200 bg-white px-2 text-slate-900 focus-visible:outline-2 focus-visible:outline-emerald-600">
+                    <option value="">全部月份</option>
+                    <option v-for="month in exportMonths" :key="month" :value="month">{{ Number(month) }} 月</option>
+                  </select>
+                </label>
+                <label class="col-span-2 min-w-0 space-y-1 text-slate-600">
+                  <span>客户</span>
+                  <select v-model="exportCustomer" class="h-8 w-full rounded-lg border border-emerald-200 bg-white px-2 text-slate-900 focus-visible:outline-2 focus-visible:outline-emerald-600">
+                    <option value="">全部客户</option>
+                    <option v-for="customer in exportCustomers" :key="customer" :value="customer">{{ customer }}</option>
+                  </select>
+                </label>
+              </div>
+              <p v-if="appliedKeyword.trim()" class="truncate text-slate-600" :title="appliedKeyword">沿用列表搜索「{{ appliedKeyword.trim() }}」</p>
+              <div v-if="exportCatalogError" class="flex flex-wrap items-center gap-2 text-rose-700" role="alert">
+                {{ exportCatalogError }}
+                <button type="button" class="rounded font-semibold underline focus-visible:outline-2" @click="loadExportCatalog">重试</button>
+              </div>
+              <p v-else class="text-slate-600" role="status">
+                {{ exportCatalogLoading ? '正在读取历年出货登记…' : `筛选结果 ${filteredExportRows.length} 条 · 本厂全部 ${exportRows.length} 条` }}
+              </p>
+              <div class="flex flex-wrap justify-end gap-2 border-t border-emerald-100 pt-2.5">
+                <button
+                  type="button" class="h-8 rounded-lg border border-emerald-200 px-2.5 font-semibold text-emerald-900 hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600 disabled:opacity-50"
+                  :disabled="exportCatalogLoading || !exportRows.length || exporting"
+                  @click="exportMappingWorkbook('all')"
+                >下载全部</button>
+                <button
+                  type="button" class="h-8 rounded-lg bg-emerald-800 px-2.5 font-semibold text-white hover:bg-emerald-900 focus-visible:outline-2 focus-visible:outline-emerald-600 disabled:opacity-50"
+                  :disabled="exportCatalogLoading || !filteredExportRows.length || exporting"
+                  @click="exportMappingWorkbook('filtered')"
+                >下载筛选结果</button>
+              </div>
+            </PopoverContent>
+          </Popover>
+          <a
+            :href="codeMappingTemplateUrl"
+            download="货号映射管理-空白计算模板.xlsx"
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600"
           >
-            <RotateCcw class="size-3.5" aria-hidden="true" />重置
-          </button>
+            <Download class="size-3.5" aria-hidden="true" />下载模板
+          </a>
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 text-[12px] font-semibold text-rose-600 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -432,14 +750,6 @@ function reset() {
             @click="deleteSelected"
           >
             <Trash2 class="size-3.5" aria-hidden="true" />删除选中{{ selectedKeys.length ? `（${selectedKeys.length}）` : '' }}
-          </button>
-          <button
-            type="button"
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50"
-            :disabled="!registrationReady"
-            @click="openExport"
-          >
-            <Download class="size-3.5" aria-hidden="true" />导出
           </button>
           <button
             type="button"
@@ -453,29 +763,24 @@ function reset() {
       </div>
 
       <div class="mt-3 flex flex-wrap items-center gap-3">
-        <label class="flex items-center gap-1.5 text-[11px] text-slate-500">年份
-          <select v-model="selectedYear" class="h-7 rounded-lg border border-emerald-200 bg-white px-2 text-[11px] font-medium text-emerald-900" :disabled="loadingYear" @change="changeYear">
-            <option v-for="year in yearOptions" :key="year" :value="year">{{ year }}</option>
-          </select>
-        </label>
         <span v-if="loading" class="text-[11px] text-emerald-700">读取中…</span>
-        <span class="text-[11px] text-slate-500">客户筛选：</span>
-        <button
-          v-for="customer in customers"
-          :key="customer"
-          type="button"
-          class="rounded-full px-2.5 py-1 text-[11px] font-medium transition"
-          :class="activeCustomer === customer ? 'bg-emerald-900 text-white' : 'border border-emerald-100 bg-white text-slate-600 hover:border-emerald-200 hover:text-emerald-900'"
-          @click="activeCustomer = customer; page = 1"
-        >
-          {{ customer }}
-        </button>
+        <span class="text-[11px] text-slate-600">客户筛选</span>
+        <Select v-model="activeCustomer">
+          <SelectTrigger size="sm" aria-label="客户筛选" :title="activeCustomer" class="h-8 w-56 max-w-full border-emerald-200 bg-white text-[12px] text-emerald-900 hover:border-emerald-400">
+            <SelectValue>{{ activeCustomer }}</SelectValue>
+          </SelectTrigger>
+          <SelectContent align="start" aria-label="客户选项" class="max-w-[min(24rem,calc(100vw-2rem))] border border-emerald-100 bg-white">
+            <SelectItem v-for="customer in customers" :key="customer" :value="customer" class="whitespace-normal break-words text-[12px]">
+              {{ customer }}
+            </SelectItem>
+          </SelectContent>
+        </Select>
       </div>
     </div>
 
     <p class="flex items-start gap-2 rounded-lg border border-emerald-100 bg-emerald-50/70 px-3 py-2 text-[11px] leading-5 text-emerald-900/80">
       <Info class="mt-0.5 size-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
-      多规格匹配规则：备案货号相同、货名相同、每箱个数不同 → 视为独立记录，分行展示，导出时各自对应正确重量。
+      同一备案货号和货名的商品，每箱个数不同时分行显示。L、W、H 按英寸输入，长、宽、高按厘米显示。
     </p>
 
     <div class="overflow-hidden rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/40">
@@ -489,15 +794,21 @@ function reset() {
               <th scope="col" class="whitespace-nowrap px-2 py-2">备案货号</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">箱数</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">每箱个数</th>
+              <th v-for="field in dimensionFields" :key="field.rawKey" scope="col" :title="`${field.shortLabel}（inch）`" class="w-16 whitespace-nowrap px-2 py-2 text-center">{{ field.shortLabel }}</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">产品名称</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">玩具类别</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">每箱毛重（kg）</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">每箱净重（kg）</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">体积</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">来源</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">国家</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">客户</th>
+              <th v-for="field in dimensionFields" :key="`display-${field.key}`" scope="col" class="w-16 whitespace-nowrap px-2 py-2 text-right">{{ field.label }}</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">CBM / 体积</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">CUFT</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">表格</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">操作</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2">备注</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">删除</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50/80">
@@ -508,15 +819,31 @@ function reset() {
               <td class="whitespace-nowrap px-2 py-2 font-semibold tabular-nums text-emerald-800">{{ row.code }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-600">{{ row.cartons || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-600">{{ row.perCarton }}</td>
+              <td v-for="field in dimensionFields" :key="field.rawKey" class="px-2 py-1 text-right">
+                <input
+                  type="text"
+                  inputmode="decimal"
+                  :aria-label="`${row.code} ${field.shortLabel}（inch）`"
+                  :value="dimensionInputValue(row, field)"
+                  placeholder="—"
+                  class="h-7 w-14 rounded border border-emerald-100 bg-white px-1 text-right tabular-nums text-slate-700 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-2 focus:outline-emerald-100"
+                  @blur="saveDimension(row, field, $event)"
+                  @keydown.enter.prevent="($event.currentTarget as HTMLInputElement).blur()"
+                  @keydown.esc.prevent="cancelDimension(row, field, $event)"
+                >
+              </td>
+              <td class="max-w-[180px] truncate px-2 py-2 text-slate-700" :title="row.name">{{ row.name || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.category }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ row.gross }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ row.net }}</td>
-              <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ row.volume || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-2">
                 <span class="rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">{{ row.source }}</span>
               </td>
               <td class="whitespace-nowrap px-2 py-2 text-slate-700">{{ row.country || '-' }}</td>
               <td class="max-w-[140px] truncate px-2 py-2 text-slate-700" :title="row.customer">{{ row.customer }}</td>
+              <td v-for="field in dimensionFields" :key="`display-${field.key}`" class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ displayCentimeters(row, field.key) }}</td>
+              <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ formatCbm(row.volume) || '-' }}</td>
+              <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ formatCuft(row.cuft, row.volume) || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-1 text-center">
                 <button
                   type="button"
@@ -526,12 +853,18 @@ function reset() {
                   @click="viewedRow = row"
                 >查看</button>
               </td>
-              
               <td class="whitespace-nowrap px-2 py-2 text-right">
-                <div class="inline-flex items-center gap-2">
-                  <button type="button" class="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="openEdit(row)">编辑</button>
-                  <button type="button" class="text-[11px] font-semibold text-rose-500 hover:text-rose-700" @click="deleteRows([rowKey(row)])">删除</button>
-                </div>
+                <button type="button" class="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="openEdit(row)">编辑</button>
+              </td>
+              <td class="max-w-[220px] px-2 py-2">
+                <button type="button" class="text-left text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="openNote(row)">
+                  {{ row.noteImages?.length || (row.note && row.note !== '-') ? '修改备注' : '添加备注' }}
+                </button>
+                <span v-if="row.note && row.note !== '-'" class="mt-0.5 block max-w-[200px] truncate text-[10px] text-slate-400">{{ row.note }}</span>
+                <span v-if="row.noteImages?.length" class="mt-0.5 block text-[10px] text-slate-400">图片 {{ row.noteImages.length }} 张</span>
+              </td>
+              <td class="whitespace-nowrap px-2 py-2 text-right">
+                <button type="button" class="text-[11px] font-semibold text-rose-500 hover:text-rose-700" @click="deleteRows([rowKey(row)])">删除</button>
               </td>
             </tr>
           </tbody>
@@ -552,80 +885,6 @@ function reset() {
       v-if="viewedRow" :row="viewedRow" :factory-id="factoryId"
       @close="viewedRow = null"
     />
-    <div v-if="exportPreview" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="exportPreview = null">
-      <div class="max-h-[90vh] w-full max-w-5xl overflow-hidden rounded-xl bg-white shadow-xl" role="dialog" aria-label="导出表格预览">
-        <div class="flex items-center justify-between border-b border-slate-100 px-4 py-3">
-          <div>
-            <h3 class="text-[14px] font-bold text-emerald-950">导出表格预览</h3>
-            <p class="mt-0.5 break-all text-[11px] text-slate-500">{{ exportPreview.filename }}</p>
-          </div>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="exportPreview = null">关闭</button>
-        </div>
-        <div class="max-h-[70vh] overflow-auto">
-          <table class="w-full min-w-[900px] text-left text-[11px]">
-            <thead class="sticky top-0 bg-emerald-50 text-emerald-900/70">
-              <tr>
-                <th v-for="label in ['日期','合同号','备案货号','货名','每箱个数','类别','毛重','净重','体积','客户','港口','来源','状态']" :key="label" class="px-2 py-1.5 font-medium">{{ label }}</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100">
-              <tr v-for="(row, index) in exportPreview.rows.slice(0, 200)" :key="`${rowKey(row)}-${index}`">
-                <td class="px-2 py-1.5">{{ row.date || '-' }}</td>
-                <td class="px-2 py-1.5">{{ row.contractNo || '-' }}</td>
-                <td class="px-2 py-1.5 font-semibold text-emerald-800">{{ row.code }}</td>
-                <td class="max-w-[180px] truncate px-2 py-1.5">{{ row.name }}</td>
-                <td class="px-2 py-1.5">{{ row.perCarton }}</td>
-                <td class="px-2 py-1.5">{{ row.category }}</td>
-                <td class="px-2 py-1.5 text-right">{{ row.gross }}</td>
-                <td class="px-2 py-1.5 text-right">{{ row.net }}</td>
-                <td class="px-2 py-1.5 text-right">{{ row.volume }}</td>
-                <td class="px-2 py-1.5">{{ row.customer }}</td>
-                <td class="px-2 py-1.5">{{ row.port || '-' }}</td>
-                <td class="px-2 py-1.5">{{ row.source }}</td>
-                <td class="px-2 py-1.5">{{ row.status }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="flex items-center justify-between border-t border-slate-100 px-4 py-2 text-[11px] text-slate-500">
-          <span>共 {{ exportPreview.rows.length }} 条{{ exportPreview.rows.length > 200 ? '，预览前 200 条' : '' }}</span>
-          <button type="button" class="rounded border border-emerald-200 px-2 py-1 font-semibold text-emerald-800" @click="exportPreview = null">关闭</button>
-        </div>
-      </div>
-    </div>
-    <div v-if="showExport" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="showExport = false">
-      <div class="w-full max-w-sm rounded-xl bg-white p-4 shadow-xl" role="dialog" aria-label="选择导出日期">
-        <div class="flex items-center justify-between">
-          <h3 class="text-[14px] font-bold text-emerald-950">导出货号映射</h3>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="showExport = false">关闭</button>
-        </div>
-        <p class="mt-1 text-[11px] text-slate-500">按年月日筛选，留空表示全部。</p>
-        <div class="mt-3 grid grid-cols-3 gap-2">
-          <label class="text-[11px] text-slate-500">年
-            <select v-model="exportYear" class="mt-1 h-8 w-full rounded border border-emerald-200 px-1 text-[12px]">
-              <option value="">全部</option>
-              <option v-for="year in exportYears" :key="year" :value="year">{{ year }}</option>
-            </select>
-          </label>
-          <label class="text-[11px] text-slate-500">月
-            <select v-model="exportMonth" class="mt-1 h-8 w-full rounded border border-emerald-200 px-1 text-[12px]">
-              <option value="">全部</option>
-              <option v-for="month in 12" :key="month" :value="String(month)">{{ month }}</option>
-            </select>
-          </label>
-          <label class="text-[11px] text-slate-500">日
-            <select v-model="exportDay" class="mt-1 h-8 w-full rounded border border-emerald-200 px-1 text-[12px]">
-              <option value="">全部</option>
-              <option v-for="day in 31" :key="day" :value="String(day)">{{ day }}</option>
-            </select>
-          </label>
-        </div>
-        <div class="mt-4 flex justify-end gap-2">
-          <button type="button" class="h-8 rounded-lg border border-slate-200 px-3 text-[12px] font-semibold text-slate-600" @click="showExport = false">取消</button>
-          <button type="button" class="h-8 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white" @click="exportRows">导出</button>
-        </div>
-      </div>
-    </div>
     <div v-if="showAdd" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="showAdd = false">
       <div class="w-full max-w-lg rounded-xl bg-white p-4 shadow-xl" role="dialog" aria-label="新增货号映射">
         <div class="flex items-center justify-between">
@@ -641,12 +900,47 @@ function reset() {
           <label class="text-[11px] text-slate-500">港口<input v-model="addForm.port" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱毛重<input v-model="addForm.gross" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱净重<input v-model="addForm.net" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">体积<input v-model="addForm.volume" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">备注<input v-model="addForm.note" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <div class="grid grid-cols-3 gap-2 sm:col-span-2">
+            <label v-for="field in dimensionFields" :key="field.rawKey" class="text-[11px] text-slate-500">{{ field.shortLabel }}（inch）
+              <input :value="dimensionInputValue(addForm, field)" inputmode="decimal" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]" @input="updateDimension(addForm, field, ($event.target as HTMLInputElement).value)">
+            </label>
+          </div>
+          <p class="text-[10px] text-slate-500 sm:col-span-2">换算：长 {{ addForm.cartonLength || '—' }} cm · 宽 {{ addForm.cartonWidth || '—' }} cm · 高 {{ addForm.cartonHeight || '—' }} cm</p>
+          <label class="text-[11px] text-slate-500">CBM / 体积<input :value="addForm.volume" readonly class="mt-1 h-8 w-full rounded border border-emerald-100 bg-slate-50 px-2 text-[12px]"></label><label class="text-[11px] text-slate-500">CUFT<input :value="addForm.cuft" readonly class="mt-1 h-8 w-full rounded border border-emerald-100 bg-slate-50 px-2 text-[12px]"></label><p class="text-[10px] text-slate-500 sm:col-span-2">CBM = 长 × 宽 × 高 ÷ 1,000,000 · CUFT = CBM × 35.34</p>
+          <label class="text-[11px] text-slate-500 sm:col-span-2">备注<textarea v-model="addForm.note" rows="3" class="mt-1 w-full rounded border border-emerald-200 px-2 py-1 text-[12px]"></textarea></label>
         </div>
         <div class="mt-4 flex justify-end gap-2">
           <button type="button" class="h-8 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="showAdd = false">取消</button>
           <button type="button" class="h-8 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="addSaving" @click="saveAdd">保存</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="noteRow" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" @click.self="noteRow = null">
+      <div class="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-xl bg-white p-4 shadow-xl" role="dialog" aria-label="编辑备注">
+        <div class="flex items-center justify-between">
+          <div>
+            <h3 class="text-[14px] font-bold text-emerald-950">编辑备注</h3>
+            <p class="mt-0.5 text-[11px] text-slate-500">{{ noteRow.code }}</p>
+          </div>
+          <button type="button" class="text-slate-400 hover:text-slate-600" @click="noteRow = null">关闭</button>
+        </div>
+        <textarea v-model="noteDraft" :rows="noteRows" placeholder="输入备注，可直接 Ctrl+V 粘贴图片" class="mt-3 min-h-[180px] w-full resize-y rounded-lg border border-slate-200 px-3 py-2 text-[12px] leading-6 text-slate-700 outline-none focus:border-slate-400" style="field-sizing: content" @paste="pasteNoteImage"></textarea>
+        <div v-if="noteImages.length" class="mt-2 flex flex-wrap gap-2">
+          <div v-for="(image, index) in noteImages" :key="index" class="relative">
+            <img :src="image" alt="备注图片" class="h-24 w-24 rounded border border-slate-200 object-cover">
+            <button type="button" class="absolute -right-1.5 -top-1.5 flex size-5 items-center justify-center rounded-full bg-rose-600 text-[11px] text-white" @click="noteImages.splice(index, 1)">×</button>
+          </div>
+        </div>
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <button type="button" class="h-8 rounded-lg border border-slate-200 px-3 text-[12px] font-semibold text-slate-700" @click="noteFileInput?.click()">导入图片</button>
+            <span class="text-[10px] text-slate-400">或粘贴图片到备注框</span>
+            <input ref="noteFileInput" type="file" accept="image/*" multiple class="hidden" @change="importNoteImage">
+          </div>
+          <div class="flex gap-2">
+            <button type="button" class="h-8 rounded-lg border border-slate-200 px-3 text-[12px] font-semibold text-slate-600" @click="noteRow = null">取消</button>
+            <button type="button" class="h-8 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white" @click="saveNote">保存备注</button>
+          </div>
         </div>
       </div>
     </div>
@@ -666,8 +960,14 @@ function reset() {
           <label class="text-[11px] text-slate-500">港口<input v-model="editForm.port" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱毛重<input v-model="editForm.gross" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱净重<input v-model="editForm.net" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">体积<input v-model="editForm.volume" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">备注<input v-model="editForm.note" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <div class="grid grid-cols-3 gap-2 sm:col-span-2">
+            <label v-for="field in dimensionFields" :key="field.rawKey" class="text-[11px] text-slate-500">{{ field.shortLabel }}（inch）
+              <input :value="dimensionInputValue(editForm, field)" inputmode="decimal" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]" @input="updateDimension(editForm, field, ($event.target as HTMLInputElement).value)">
+            </label>
+          </div>
+          <p class="text-[10px] text-slate-500 sm:col-span-2">换算：长 {{ displayCentimeters(editForm, 'cartonLength') }} cm · 宽 {{ displayCentimeters(editForm, 'cartonWidth') }} cm · 高 {{ displayCentimeters(editForm, 'cartonHeight') }} cm</p>
+          <label class="text-[11px] text-slate-500">CBM / 体积<input :value="editForm.volume" readonly class="mt-1 h-8 w-full rounded border border-emerald-100 bg-slate-50 px-2 text-[12px]"></label><label class="text-[11px] text-slate-500">CUFT<input :value="editForm.cuft" readonly class="mt-1 h-8 w-full rounded border border-emerald-100 bg-slate-50 px-2 text-[12px]"></label><p class="text-[10px] text-slate-500 sm:col-span-2">CBM = 长 × 宽 × 高 ÷ 1,000,000 · CUFT = CBM × 35.34</p>
+          <label class="text-[11px] text-slate-500 sm:col-span-2">备注<textarea v-model="editForm.note" rows="3" class="mt-1 w-full rounded border border-emerald-200 px-2 py-1 text-[12px]"></textarea></label>
         </div>
         <div class="mt-4 flex justify-end gap-2">
           <button type="button" class="h-8 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="showEdit = false">取消</button>

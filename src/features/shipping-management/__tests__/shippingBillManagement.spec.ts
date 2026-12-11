@@ -46,8 +46,8 @@ it('distinguishes a failed candidate request from a successful empty list on ret
   await flushPromises()
 
   expect(wrapper.get('[role="alert"]').text()).toContain('读取提单邮件失败')
-  expect(wrapper.text()).not.toContain('暂无已同步的提单候选')
+  expect(wrapper.text()).toContain('没有符合条件的邮件')
   await wrapper.findAll('button').find((button) => button.text() === '刷新列表')!.trigger('click')
   await flushPromises()
-  expect(wrapper.text()).toContain('暂无已同步的提单候选')
+  expect(wrapper.text()).toContain('没有符合条件的邮件')
 })

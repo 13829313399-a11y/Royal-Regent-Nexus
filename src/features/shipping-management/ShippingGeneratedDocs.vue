@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ShippingCountryInput from './ShippingCountryInput.vue'
 import { computed, onMounted, onScopeDispose, reactive, ref, useId, watch } from 'vue'
-import { ChevronDown, Download, FileSpreadsheet, Mail, RefreshCw, Trash2 } from '@lucide/vue'
+import { ChevronDown, Download, FileSpreadsheet, RefreshCw, Trash2 } from '@lucide/vue'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { downloadBlob } from './downloadBlob'
@@ -45,7 +45,6 @@ const bulkDeleting = ref(false)
 const imported = reactive(new Set<string>())
 const selectedId = ref('')
 const detail = ref<GeneratedDocDetail | null>(null)
-const showDetail = ref(false)
 const loadingDetail = ref(false)
 const saving = ref(false)
 let detailRequest = 0
@@ -60,7 +59,6 @@ onScopeDispose(() => {
 })
 const isSo = computed(() => props.module === 'so')
 const simplifyMailPanel = computed(() => props.factoryId === 'huaxing' && (isSo.value || props.module === 'truck'))
-const showSelectedMailActions = computed(() => !simplifyMailPanel.value && !props.w217Target)
 const panelHeading = computed(() => props.heading || (isSo.value ? '邮件信息资料' : `已自动生成${props.label ? ` · ${props.label}` : ''}`))
 const selectedDoc = computed(() => docs.value.find((doc) => doc.id === selectedId.value) ?? null)
 const allDocsSelected = computed(() => docs.value.length > 0 && docs.value.every((doc) => selectedDocIds.value.includes(doc.id)))
@@ -382,7 +380,7 @@ async function load() {
     await loadDetail(selectedDoc.value)
     if (!isCurrent()) return
     if (!selectedDoc.value && props.initialMailTaskId) {
-      message.value = `未找到本次${props.w217Target ? ' W 车' : ''}的邮件资料，请在列表中选择后导入。`
+      message.value = `未找到本次${props.w217Target ? ' W 柜' : ''}的邮件资料，请在列表中选择后导入。`
     }
     else if (detail.value || !selectedId.value) message.value = ''
   } catch (error) {
@@ -395,7 +393,6 @@ async function load() {
 async function selectDoc(doc: GeneratedDoc) {
   if (selectedId.value === doc.id) return
   selectedId.value = doc.id
-  showDetail.value = false
   message.value = ''
   await loadDetail(doc)
 }
@@ -738,7 +735,7 @@ async function importTruck(mode: 'buzzbee' | 'bulk') {
     lines: applyEditedCountry(resolvedLines, form.country),
   })
   markImported(factoryId, doc.id)
-  message.value = `已把 ${doc.filename} 导到${mode === 'buzzbee' ? '运输公司派车' : '盐田散货W车'}。`
+  message.value = `已把 ${doc.filename} 导到${mode === 'buzzbee' ? '运输公司派车' : '盐田散货W柜'}。`
 }
 
 function onFieldChange(key: string) {
@@ -845,53 +842,9 @@ async function importTruckDoc(doc: GeneratedDoc) {
       lines: resolvedLines,
     })
     markImported(factoryId, data.id)
-    message.value = `已把 ${doc.filename} 导入盐田散货W车。`
+    message.value = `已把 ${doc.filename} 导入盐田散货W柜。`
   } catch (error) {
     if (isCurrent()) message.value = `导入失败：${getApiErrorMessage(error)}`
-  }
-}
-
-async function exportEmail() {
-  if (!selectedDoc.value || !detail.value) return
-  const subject = form.subject || `${props.module === 'truck' ? 'Truck' : 'Shipment'} Advice ${form.soNo || form.contractNo || ''}`.trim()
-  const lines = detail.value.lines ?? []
-  const summary = lines.map((line) => {
-    const row = line as Record<string, unknown>
-    return `- ${String(row.product_code || row.filingCode || '')} | ${String(row.product_name || row.description || '')} | qty ${String(row.quantity ?? '')} | ctns ${String(row.cartons ?? '')}`
-  }).join('\n')
-  const body = [
-    `合同号: ${form.contractNo || ''}`,
-    `订单号: ${form.orderNo || ''}`,
-    `备案货号: ${form.filingCode || ''}`,
-    `PO（箱唛）: ${form.poNo || ''}`,
-    `SO: ${form.soNo || ''}`,
-    `订舱号: ${form.bookingNo || ''}`,
-    `船名: ${form.vesselName || ''}`,
-    `航次: ${form.voyageNo || ''}`,
-    `运输公司: ${form.transportCompany || ''}`,
-    `截单日期: ${form.sailingDate || form.cutoff || ''}`,
-    `装货港: ${form.originPort || ''}`,
-    `出口国家: ${form.country || ''}`,
-    '',
-    '明细:',
-    summary,
-  ].join('\n')
-  const eml = [
-    `From: ${form.shipper || 'shipping@example.com'}`,
-    `To: ${form.consignee || 'customer@example.com'}`,
-    `Subject: ${subject}`,
-    `Date: ${new Date().toUTCString()}`,
-    'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset=UTF-8',
-    '',
-    body,
-  ].join('\r\n')
-  const blob = new Blob([eml], { type: 'message/rfc822' })
-  const filename = `${selectedDoc.value.filename.replace(/\.[^.]+$/, '')}_邮件资料.eml`
-  try {
-    message.value = await downloadBlob(blob, filename, props.module)
-  } catch (error) {
-    message.value = `导出邮件失败：${getApiErrorMessage(error)}`
   }
 }
 
@@ -959,7 +912,6 @@ watch(() => props.factoryId, load)
 watch([() => props.initialMailTaskId, () => props.initialMailRevision], ([taskId]) => {
   if (!taskId) return
   selectedId.value = ''
-  showDetail.value = false
   void loadDetail(null)
   void load()
 })
@@ -1111,41 +1063,9 @@ watch(
               class="inline-flex h-7 items-center gap-1 rounded-md bg-emerald-600 px-3 text-[10px] font-semibold text-white disabled:opacity-50"
               :disabled="loadingDetail"
               @click="importTruck('bulk')"
-            >导入盐田散货W车</button>
-            <template v-if="showSelectedMailActions">
-              <button type="button" :disabled="downloadingDoc" @click="downloadDoc(selectedDoc)" class="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-200 px-2.5 text-[10px] font-semibold text-emerald-700 disabled:opacity-50">
-                <Download class="size-3" />下载
-              </button>
-              <button type="button" class="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 px-2.5 text-[10px] font-semibold text-slate-700" :disabled="!detail" @click="exportEmail">
-                <Mail class="size-3" />导出邮件
-              </button>
-              <button type="button" class="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 px-2.5 text-[10px] font-semibold text-slate-600" @click="showDetail = !showDetail">
-                <ChevronDown class="size-3" :class="showDetail ? 'rotate-180' : ''" />打开详情信息
-              </button>
-            </template>
-            <template v-if="!simplifyMailPanel">
-              <button
-                v-if="pendingId === selectedDoc.id"
-                type="button"
-                class="inline-flex h-7 items-center gap-1 rounded-md border border-rose-300 px-2.5 text-[10px] font-semibold text-rose-700 disabled:opacity-50"
-                :disabled="busyId === selectedDoc.id"
-                @click="confirmDelete(selectedDoc)"
-              >
-                <Trash2 class="size-3" />确认删除
-              </button>
-              <button v-else type="button" class="inline-flex h-7 items-center gap-1 rounded-md border border-rose-200 px-2.5 text-[10px] font-semibold text-rose-600" @click="askDelete(selectedDoc)">
-                <Trash2 class="size-3" />删除
-              </button>
-            </template>
+            >导入盐田散货W柜</button>
           </div>
 
-          <dl v-if="showSelectedMailActions && showDetail" class="mt-3 grid gap-2 rounded-lg bg-slate-50 p-3 text-[11px] text-slate-600 sm:grid-cols-2">
-            <div><dt class="text-slate-400">文件名</dt><dd class="break-all font-medium text-slate-700">{{ selectedDoc.filename }}</dd></div>
-            <div><dt class="text-slate-400">模块</dt><dd class="font-medium text-slate-700">{{ selectedDoc.module }}</dd></div>
-            <div><dt class="text-slate-400">任务 ID</dt><dd class="break-all font-medium text-slate-700">{{ selectedDoc.task_id || '—' }}</dd></div>
-            <div><dt class="text-slate-400">生成时间</dt><dd class="font-medium text-slate-700">{{ selectedDoc.created_at.replace('T', ' ') }}</dd></div>
-            <div><dt class="text-slate-400">明细行数</dt><dd class="font-medium text-slate-700">{{ detail?.lines.length ?? 0 }}</dd></div>
-          </dl>
         </div>
       </template>
 

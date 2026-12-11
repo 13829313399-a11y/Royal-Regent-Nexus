@@ -1,4 +1,9 @@
+from io import BytesIO
 from urllib.parse import unquote
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from openpyxl import Workbook
 
 from test_identity_changes import client  # noqa: F401
 from test_iam_api import create_user, login
@@ -58,3 +63,40 @@ def test_export_same_period_downloads_separate_factory_files(client, monkeypatch
         assert factory_id in response.content.decode('utf-8-sig')
         assert 'x-saved-path' not in response.headers
     assert not list(tmp_path.iterdir())
+
+
+def test_carton_size_import_requires_write_access_for_requested_factory(monkeypatch):
+    from app.api.shipping_mail import router
+    from app.services.auth import AuthContext, AuthGrantContext, get_current_user
+
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    book = Workbook()
+    sheet = book.active
+    sheet.append(['货号', '做箱SIZE inch', None, None, '外箱唛CM'])
+    sheet.append([None, 'L', 'W', 'H', '长', '宽', '高'])
+    sheet.append(['00123', 8.75, 6.5, 8.875, 22.86, 17.145, 23.8125])
+    buffer = BytesIO()
+    book.save(buffer)
+
+    def importer(permission):
+        permissions = frozenset({'shipping:read', permission})
+        return AuthContext(
+            id='shipping-user', username='shipping-user', display_name='测试', roles=('船务',), role_codes=('shipping',),
+            permissions=permissions, factory_scopes=('huaxing',), department_scopes=('*',),
+            grants=(AuthGrantContext('shipping', '船务', 'huaxing', '*', permissions),),
+        )
+
+    def upload(factory_id):
+        return client.post('/api/shipping/code-mappings/import', data={'factory_id': factory_id},
+                           files={'file': ('尺码.xlsx', buffer.getvalue())})
+
+    monkeypatch.setitem(client.app.dependency_overrides, get_current_user, lambda: importer('shipping:read'))
+    assert upload('huaxing').status_code == 403
+    monkeypatch.setitem(client.app.dependency_overrides, get_current_user, lambda: importer('shipping:write'))
+    assert upload('huadeng').status_code == 403
+    response = upload('huaxing')
+    assert response.status_code == 200, response.text
+    assert response.json()['count'] == 1
+    assert response.json()['rows'][0]['code'] == '00123'

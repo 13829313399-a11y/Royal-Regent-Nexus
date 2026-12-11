@@ -31,6 +31,7 @@ const props = defineProps<{ factoryId: string; exportInToolbar?: boolean }>()
 const emit = defineEmits<{ notify: [message: string]; back: []; exported: [] }>()
 const { prepareDownload } = useShippingHistoryDownload('w217', () => props.factoryId)
 const draft = ref<{ header: W217Draft['header']; lines: EditableW217Line[] }>()
+const lastLine = computed(() => draft.value?.lines.at(-1))
 const tradingHouseEdits = createShipmentLineEdits('tradingHouse')
 const brandEdits = createShipmentLineEdits('brand')
 const headerTradingHouse = computed({
@@ -90,6 +91,9 @@ const headerFields: { key: Exclude<keyof W217Draft['header'], 'titleEdited'>; la
   { key: 'recipient', label: '收件人', type: 'text' },
   { key: 'secondRecipient', label: '第二收件人', type: 'text' },
   { key: 'truckHead', label: '车头注明', type: 'text' },
+  { key: 'soNo', label: '柜 S/O', type: 'text' },
+  { key: 'vesselVoyage', label: '船名航次', type: 'text' },
+  { key: 'blNo', label: '提单号', type: 'text' },
   { key: 'sheetDate', label: '出货日期', type: 'date' },
   { key: 'transportCompany', label: '运输公司', type: 'text' },
   { key: 'tradeTerm', label: '成交方式', type: 'text', options: ['FOB', 'EXW'] },
@@ -106,7 +110,6 @@ const identifiers = [
 const rates = [
   { key: 'grossPerCarton', total: 'grossWeight', label: '每箱毛重' },
   { key: 'netPerCarton', total: 'netWeight', label: '每箱净重' },
-  { key: 'cartonVolume', total: 'cbm', label: '每箱体积' },
 ] as const
 const details = [
   { key: 'brand', label: '品牌', width: 'w-[104px]' },
@@ -197,12 +200,6 @@ function trimTrailingEmptyLines<T extends W217Line>(lines: T[]) {
   return lines.slice(0, end)
 }
 
-function toggleEndBlank() {
-  const lines = draft.value?.lines ?? []
-  const last = lines[lines.length - 1]
-  if (last) toggleSpacer(last)
-}
-
 function toggleSpacer(line: EditableW217Line) {
   line.blankAfter = !line.blankAfter
   priorSource.value = null
@@ -249,7 +246,7 @@ function setCartons(line: EditableW217Line, event: Event) {
 
 function setRate(line: EditableW217Line, field: (typeof rates)[number], event: Event) {
   line[field.key] = inputNumber(event)
-  if (field.key !== 'cartonVolume') weightMapping.manual(line)
+  weightMapping.manual(line)
   if (line.sourceTotals) line.sourceTotals[field.total] = null
 }
 
@@ -415,6 +412,9 @@ function initializeDraft(header: W217Header) {
   draft.value = {
     header: {
       ...header,
+      soNo: '',
+      vesselVoyage: '',
+      blNo: '',
       preparedDate: formatBusinessDate(new Date().toISOString()),
       brand: header.brand ?? '',
       tradingHouse: header.tradingHouse ?? '',
@@ -450,11 +450,14 @@ async function save() {
     const { header, lines } = draft.value
     finishTitleEdit()
     if (!header.truckHead.replace(/\s+/g, '').replace(/车+$/, '')) {
-      error.value = '请填写车头注明后再生成 W 车出货单'
+      error.value = '请填写车头注明后再生成 W 柜出货单'
       return
     }
     const exportHeader = {
       ...header,
+      soNo: header.soNo?.trim() ?? '',
+      vesselVoyage: header.vesselVoyage?.trim() ?? '',
+      blNo: header.blNo?.trim() ?? '',
       transportCompany: header.transportCompany?.trim() ?? '',
       title: tableName.value,
       titleEdited: manualTitle.value !== null,
@@ -494,7 +497,7 @@ function restoreExport(value: W217Draft, filename: string) {
   draft.value = { header, lines }
   priorSource.value = null
   error.value = ''
-  message.value = `已从 ${filename} 恢复 ${value.lines.length} 行 W 车明细。`
+  message.value = `已从 ${filename} 恢复 ${value.lines.length} 行 W 柜明细。`
   emit('notify', message.value)
 }
 
@@ -514,9 +517,9 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
 </script>
 
 <template>
-  <form ref="w217Form" class="overflow-hidden rounded-xl border border-emerald-100 bg-white" aria-label="W 车出货表" @submit.prevent="save">
+  <form ref="w217Form" class="overflow-hidden rounded-xl border border-emerald-100 bg-white" aria-label="W 柜出货表" @submit.prevent="save">
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-100 bg-emerald-50/60 px-4 py-3">
-      <h2 class="text-sm font-bold text-emerald-950">W 车出货单</h2>
+      <h2 class="text-sm font-bold text-emerald-950">W 柜出货单</h2>
       <div class="flex flex-wrap items-center gap-2">
         <button type="button" class="h-9 rounded-lg px-2 text-[12px] font-semibold text-emerald-800 hover:underline" @click="emit('back')">返回工厂排期单</button>
         <button v-if="!exportInToolbar" type="submit" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-60" :disabled="!canExport">
@@ -561,7 +564,7 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
         <input v-model="productQuery" type="search" aria-label="搜索 W217 合同号或备案货号" placeholder="合同号 / 备案货号" class="h-9 w-[180px] max-w-full rounded-lg border border-emerald-200 bg-white px-2.5 text-[12px]" @keydown.enter.prevent="addProductMatches">
         <button type="button" :disabled="!productQuery.trim()" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-40" @click="addProductMatches">搜索并添加</button>
         <button v-if="exportInToolbar" type="button" :disabled="!canExport" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-emerald-500 disabled:opacity-60" @click="requestExport">
-          <Download class="size-3.5" aria-hidden="true" />{{ saving ? '导出中…' : '导出W车' }}
+          <Download class="size-3.5" aria-hidden="true" />{{ saving ? '导出中…' : '导出W柜' }}
         </button>
         <button v-if="priorSource" type="button" class="h-9 px-2 text-[12px] text-emerald-800 hover:underline" @click="undoSource">撤销带入</button>
       </div>
@@ -575,17 +578,18 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
             <tr class="*:py-2 *:font-semibold">
               <th scope="col" class="w-10 px-1.5">序号</th>
               <th v-for="field in identifiers" :key="field.key" scope="col" class="px-1.5" :class="field.width">{{ field.label }}</th>
-              <th scope="col" class="w-20 px-2.5 text-right">每箱件数</th>
+              <th scope="col" class="w-[76px] whitespace-nowrap px-1.5 text-right">每箱件数</th>
               <th scope="col" class="w-[78px] px-2.5 text-right">数量</th>
               <th scope="col" class="w-[60px] px-2.5 text-right">箱数</th>
               <th scope="col" class="w-[58px] px-2.5 text-right">毛重</th>
               <th scope="col" class="w-[58px] px-2.5 text-right">净重</th>
               <th scope="col" class="w-[66px] px-2.5 text-right">CBM</th>
               <th scope="col" class="w-[72px] px-1.5">出口国家</th>
-              <th v-for="field in rates" :key="field.key" scope="col" class="w-[72px] px-1.5">{{ field.label }}{{ field.key === 'cartonVolume' ? ' (ft³)' : '' }}</th>
+              <th v-for="field in rates" :key="field.key" scope="col" class="w-[72px] px-1.5">{{ field.label }}</th>
               <th v-for="field in details" :key="field.key" scope="col" class="px-1.5" :class="field.width">{{ field.label }}</th>
               <th scope="col" class="w-[60px] px-2.5 text-right">板数</th>
-              <th scope="col" class="w-11 px-1.5 text-center">操作</th>
+              <th scope="col" class="w-[84px] whitespace-nowrap px-1.5 text-center">插入空行</th>
+              <th scope="col" class="w-11" aria-label="删除明细"></th>
             </tr>
           </thead>
           <tbody ref="detailRows" class="divide-y divide-emerald-100
@@ -594,7 +598,7 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
             [&_output]:ring-1 [&_output]:ring-inset [&_output]:ring-emerald-100
             [&_output:empty]:bg-transparent [&_output:empty]:ring-0" @input="priorSource = null">
             <tr v-if="!draft.lines.length">
-              <td colspan="23" class="px-3 py-4 text-slate-500">暂无明细</td>
+              <td colspan="22" class="px-3 py-4 text-slate-500">暂无明细</td>
             </tr>
             <template v-for="(line, index) in draft.lines" :key="line.editorId">
               <tr data-shipping-detail class="align-top *:px-1 *:py-1.5 odd:bg-emerald-50/25">
@@ -624,6 +628,9 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
                 <td v-for="field in details" :key="field.key"><input v-model="line[field.key]" :aria-label="`第${index + 1}行${field.label}`" :class="inputClass" @input="field.key === 'brand' && brandEdits.markEdited(line)"></td>
                 <td><input :value="line.boards" type="number" min="0" step="any" :aria-label="`第${index + 1}行板数`" :class="inputClass" class="text-right tabular-nums" @input="line.boards = inputNumber($event)"></td>
                 <td class="text-center">
+                  <ShippingSpacerButton :row-number="index + 1" :active="line.blankAfter" @toggle="toggleSpacer(line)" />
+                </td>
+                <td class="text-center">
                   <button type="button" :aria-label="`删除第 ${index + 1} 行明细`" title="删除明细" class="inline-flex size-8 items-center justify-center rounded text-rose-600 hover:bg-rose-50 hover:text-rose-800 focus-visible:outline-2 focus-visible:outline-rose-500" @click="removeLine(index)">
                     <Trash2 class="size-4" aria-hidden="true" />
                   </button>
@@ -634,19 +641,19 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
           </tbody>
           <tfoot class="bg-emerald-50 font-semibold tabular-nums">
             <tr class="*:px-2.5 *:py-2 text-right">
-              <th scope="row" colspan="7" class="text-left">合计</th>
+              <th scope="row" colspan="6" class="text-left">合计</th>
               <td>{{ totals.quantity }}</td><td>{{ totals.cartons }}</td>
               <td>{{ totals.gross }}</td><td>{{ totals.net }}</td><td>{{ totals.cbm.toFixed(2) }}</td>
-              <td :colspan="rates.length + details.length - 1" /><td>{{ totals.boards }}</td><td />
+              <td :colspan="1 + rates.length + details.length" /><td>{{ totals.boards }}</td><td colspan="2" />
             </tr>
           </tfoot>
         </table>
       </div>
-      <div class="border-t border-emerald-100 px-3 py-2.5">
+      <div class="flex flex-wrap items-center gap-2 border-t border-emerald-100 px-3 py-2.5">
         <button ref="addDetailButton" type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800 hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-500" @click="addLine">
           <Plus class="size-3.5" aria-hidden="true" />添加明细
         </button>
-        <ShippingSpacerButton v-if="draft?.lines.length" :row-number="draft.lines.length" :active="!!draft.lines[draft.lines.length - 1]?.blankAfter" @toggle="toggleEndBlank" />
+        <ShippingSpacerButton v-if="lastLine" :active="lastLine.blankAfter" @toggle="toggleSpacer(lastLine)" />
       </div>
     </fieldset>
   </form>
