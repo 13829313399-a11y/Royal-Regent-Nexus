@@ -22,7 +22,8 @@ import { installBrowserBackExitGuard } from '@/lib/browserBackExitGuard'
 import { applyDefaultLanding, resolvePostLoginRedirect } from '@/lib/postLoginRedirect'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
-import { collaborationApi, type Capabilities } from '@/api/collaboration'
+import { messagingCapabilities, messagingEnabled } from '@/features/collaboration/capabilities'
+import { setPageTitle } from '@/lib/documentTitle'
 import { installRouteMotionNavigation } from '@/features/route-motion/navigation'
 import { installCuttingResourceRecovery } from '@/features/cutting-operations/resourceRecovery'
 
@@ -844,12 +845,14 @@ router.beforeEach(async (to, from) => {
     return postLoginRedirectLocation(applyDefaultLanding(resolvePostLoginRedirect(router, to.query.redirect), authStore))
   }
 
-  if (collaborationRoutes.has(String(to.name))) {
-    if (to.name !== 'people-directory' && import.meta.env.VITE_COLLABORATION_ENABLED === 'false') return { name: 'forbidden', replace: true }
+  if (to.name === 'people-directory' || to.name === 'my-space') {
+    if (!authStore.currentUser?.internal_member) return { name: 'forbidden', replace: true }
+  } else if (collaborationRoutes.has(String(to.name))) {
+    if (!messagingEnabled) return { name: authStore.currentUser?.internal_member ? 'people-directory' : 'forbidden', replace: true }
     try {
-      const capability = await collaborationApi.get<Capabilities>('/capabilities')
+      const capability = await messagingCapabilities()
       if (navigationVersion !== latestNavigationVersion) return false
-      if (!capability.eligible || (!capability.enabled && to.name !== 'people-directory')) return { name: 'forbidden', replace: true }
+      if (!capability.eligible || !capability.enabled) return { name: authStore.currentUser?.internal_member ? 'people-directory' : 'forbidden', replace: true }
     } catch { return { name: 'forbidden', replace: true } }
   }
 
@@ -900,7 +903,7 @@ router.afterEach((to, _from, failure) => {
     ? getDepartmentModule(department, moduleId)?.title ?? routeTitle
     : routeTitle
 
-  document.title = `${title} | Royal Regent Nexus`
+  setPageTitle(`${title} | Royal Regent Nexus`)
 })
 
 router.onError((_error, to) => {

@@ -10,29 +10,12 @@
     padding: var(--av-main-top) clamp(20px, 2.1vw, 38px) var(--av-main-bottom);
   }
   &[data-portal-material='collaboration'] {
-    & .app-main:has(> .connect-messages-page) {
-      --av-main-bottom: var(--av-main-top);
-    }
-    & .app-main > :is(.connect-page, .connect-messages-page) {
+    & .app-main:has(> .connect-workspace) { --av-main-bottom: var(--av-main-top); }
+    & .app-main > .connect-workspace {
       min-width: 0;
-      padding: 0;
+      height: max(360px, calc(100dvh - var(--home-topbar-height) - var(--av-main-top) - var(--av-main-bottom)));
     }
-    & .connect-messages-page {
-      background: transparent;
-    }
-    & .connect-messages-page .connect-chat--full {
-      margin-top: 0;
-      min-height: 0;
-      height: max(320px, calc(100dvh - var(--home-topbar-height) - var(--av-main-top) - var(--av-main-bottom)));
-    }
-    & .connect-space-section[id] {
-      scroll-margin-top: calc(var(--home-topbar-height) + 12px);
-    }
-    @media (max-width: 639px) {
-      & .connect-directory-detail {
-        top: calc(var(--home-topbar-height) + 8px);
-      }
-    }
+    & .connect-space-card[id] { scroll-margin-top: calc(var(--home-topbar-height) + 12px); }
   }
   & .topbar-surface,
   & .sidebar-surface {
@@ -67,7 +50,8 @@
   & .av-search {
     flex: 1;
     max-width: 340px;
-    min-width: 120px;
+    min-width: max-content;
+    white-space: nowrap;
     display: flex;
     align-items: center;
     gap: 9px;

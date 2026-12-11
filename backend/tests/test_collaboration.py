@@ -11,7 +11,7 @@ def collab(monkeypatch, tmp_path):
     with make_client(monkeypatch) as client:
         cookies = {}
         for name in ["alice", "bob", "carol"]:
-            add_member(user_id=name, username=name, display_name=name)
+            add_member(user_id=name, username=name, display_name=name, with_avatar=name == "bob")
             login(client, name)
             cookies[name] = dict(client.cookies)
         login(client, "admin", ADMIN_TEST_PASSWORD)
@@ -96,9 +96,14 @@ def test_pair_idempotency_read_retract_epoch_and_admin_boundary(collab):
     b = collab("bob")
     assert direct(b, "alice") == cid
     assert b.get("/api/collaboration/bootstrap").json()["unread"] == 1
+    listing = "/api/collaboration/conversations"
+    assert [item["id"] for item in b.get(listing, params={"view": "unread", "q": "ALI"}).json()["items"]] == [cid]
+    assert b.get(listing, params={"q": "carol"}).json()["items"] == []
+    assert b.get(listing, params={"view": "archived"}).json()["items"] == []
     assert b.post(f"/api/collaboration/conversations/{cid}/read", json={"through_message_seq": 99}).status_code == 422
     read = b.post(f"/api/collaboration/conversations/{cid}/read", json={"through_message_seq": 1})
     assert read.json()["unread"] == 0
+    assert b.get(listing, params={"view": "unread"}).json()["items"] == []
     assert collab("alice").get("/api/collaboration/conversations").json()["items"][0]["peer_read_seq"] is None
     for user in ["carol", "admin"]:
         assert collab(user).get(f"/api/collaboration/conversations/{cid}/messages").status_code == 404
@@ -140,13 +145,20 @@ def test_draft_cas_and_identity_bound_cursor(collab):
     assert collab("bob").get(path).json()["text"] == ""
 
 
-def test_assets_upload_retry_participant_scope_and_retraction(collab):
+def test_assets_upload_retry_participant_scope_and_retraction(collab, monkeypatch):
     a = collab("alice")
     cid = direct(a)
     path = f"/api/collaboration/conversations/{cid}/attachments"
     def upload(data):
         return a.post(path, data={"client_upload_id": "upload-0001"}, files={"file": ("photo.png", data, "image/png")})
-    first = upload(avatar_png())
+    sample = avatar_png()
+    with monkeypatch.context() as patch:
+        from PIL import PngImagePlugin
+        def reject_checksum(_image):
+            raise SyntaxError("image checksum mismatch")
+        patch.setattr(PngImagePlugin.PngImageFile, "verify", reject_checksum)
+        assert upload(sample).status_code == 422
+    first = upload(sample)
     assert first.status_code == 200, first.text
     asset = first.json()
     assert upload(avatar_png()).json()["id"] == asset["id"]
@@ -161,10 +173,12 @@ def test_assets_upload_retry_participant_scope_and_retraction(collab):
 
 def test_profiles_contacts_private_appreciation_and_validation(collab):
     a = collab("alice")
-    assert a.patch("/api/collaboration/me/profile", json={"expected_version": 0, "help_topics": "试模协调", "skill_tags": ["试模"], "theme": "jade"}).status_code == 200
+    assert a.patch("/api/collaboration/me/profile", json={"expected_version": 0, "help_topics": "试模协调", "bio": "个人介绍", "skill_tags": ["独立专长"], "theme": "jade"}).status_code == 200
     assert a.patch("/api/collaboration/me/profile", json={"expected_version": 0, "bio": "旧版本"}).status_code == 409
     assert a.patch("/api/collaboration/me/profile", json={"expected_version": 1, "primary_factory_id": "huaxing"}).status_code == 422
-    assert collab("bob").get("/api/directory/members?q=试模").json()["items"][0]["self_profile"]["theme"] == "jade"
+    for text in ["试模协调", "个人介绍", "独立专长"]:
+        assert collab("bob").get("/api/directory/members", params={"q": text}).json()["items"] == []
+    assert collab("bob").get("/api/directory/members/alice").json()["self_profile"]["theme"] == "jade"
     assert collab("alice").put("/api/collaboration/me/contacts/bob").status_code == 200
     assert collab("alice").get("/api/collaboration/me/contacts").json()["items"][0]["id"] == "bob"
     assert collab("bob").get("/api/collaboration/me/contacts").json()["items"] == []
@@ -305,3 +319,62 @@ def test_business_references_recheck_permissions_and_expired_staging_keeps_text(
         assert db.get(models.Attachment, ids[1]).state == "attached"
     draft = a.get(draft_path).json()
     assert draft["text"] == "保留这段文字" and draft["unavailable_attachment_ids"] == [ids[0]]
+
+@pytest.mark.parametrize("change", ["new_epoch", "supplier_only"])
+def test_conversation_profile_rechecks_current_eligibility_and_employment(collab, change):
+    from sqlalchemy import select
+    cid = direct(collab("alice"))
+    path = f"/api/collaboration/conversations/{cid}"
+    assert collab("bob").post("/api/directory/presence/heartbeat").status_code == 200
+    before = collab("alice").get(path).json()["peer"]
+    assert before["available"] and before["position"] == "工程师"
+    assert before["additional_assignments"] == []
+    assert before["avatar_url"].startswith("/api/directory/members/bob/avatar?")
+    assert before["presence_state"] == "online"
+    assert before["org_unit_id"] == "huakang-a" and before["org_name"]
+    assert before["primary_department"] == "engineering"
+    dbm = importlib.import_module("app.db")
+    models = importlib.import_module("app.models.auth")
+    with dbm.SessionLocal() as db:
+        profile = db.get(models.EmployeeProfile, "bob")
+        profile.position = "新岗位"
+        if change == "new_epoch":
+            profile.employment_epoch += 1
+        else:
+            permission = db.scalar(select(models.AuthPermission).where(models.AuthPermission.code == "carton_supplier:read"))
+            db.add(models.AuthUserPermissionOverride(id="new-external-role", user_id="bob", permission_id=permission.id,
+                effect="allow", factory_id="*", department="*", source_type="manual"))
+        db.commit()
+    for peer in [collab("alice").get(path).json()["peer"], collab("alice").get("/api/collaboration/conversations").json()["items"][0]["peer"]]:
+        assert not peer["available"] and peer["presence_state"] is None
+        assert not any(peer[key] for key in ("avatar_url", "org_unit_id", "org_name", "position", "primary_department"))
+        assert not peer.get("additional_assignments")
+    assert collab("alice").get(f"{path}/messages").status_code == 200
+    if change == "new_epoch":
+        assert direct(collab("alice")) != cid
+
+
+def test_secondary_assignment_counts_and_primary_catalog(collab):
+    add_member(user_id="finance", username="finance", display_name="财务同事", department="accounting", position="核算员")
+    initial_total = collab("alice").get("/api/directory/summary").json()["total_members"]
+    dbm = importlib.import_module("app.db")
+    models = importlib.import_module("app.models.identity")
+    auth = importlib.import_module("app.models.auth")
+    with dbm.SessionLocal() as db:
+        db.get(auth.EmployeeProfile, "bob").identity_mode = "v2"
+        for org, dept, primary in [("huaxing", "engineering", True), ("huakang-a", "engineering", False)]:
+            db.add(models.EmployeeAssignment(id="bob-" + org, user_id="bob", org_unit_id=org, department_code=dept,
+                official_position_title="项目工程师", is_primary=primary, valid_from="2020-01-01T00:00:00Z", employment_epoch=1,
+                created_by="test", confirmed_by="test", created_at="2020-01-01T00:00:00Z", updated_at="2020-01-01T00:00:00Z"))
+        db.commit()
+    a = collab("alice")
+    assert a.get("/api/directory/summary").json()["total_members"] == initial_total
+    assert [r["id"] for r in a.get("/api/directory/members", params={"q": "会计部"}).json()["items"]] == ["finance"]
+    member = a.get("/api/directory/members", params={"q": "bob", "org_unit_id": "huaxing"}).json()["items"][0]
+    assert member["additional_assignment_count"] == 1
+    assert len(a.get("/api/directory/members/bob").json()["additional_assignments"]) == 1
+    assert not a.get("/api/directory/members", params={"q": "bob", "org_unit_id": "huakang-a"}).json()["items"]
+    catalog = a.get("/api/directory/catalog").json()["organizations"]
+    department = next(d for o in catalog if o["id"] == "huaxing" for d in o["departments"] if d["id"] == "engineering")
+    listing = a.get("/api/directory/members", params={"org_unit_id": "huaxing", "department": "engineering"}).json()
+    assert department["total"] == listing["total"] and department["online"] == listing["state_counts"]["online"]

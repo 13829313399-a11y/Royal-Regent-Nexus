@@ -34,7 +34,9 @@
 <a id="collaboration"></a>
 ## 成员协作
 
-目录与连接状态取真实组织。桌面聊天保持业务页可操作，手机全屏隔离背景、约束焦点与滚动。协调器让业务弹窗优先，收起聊天保留发送和服务端草稿。关闭动效仍反馈状态。
+内部成员在 `/people` 和 `/messages` 使用同一个工作台。通讯录按主岗统计组织和部门的在线人数及总人数，档案列出有效兼职。历史会话仅在对方仍具内部资格且任期匹配时提供现职资料。分享单据的可见字段由接收方当次读取权限决定。
+
+关闭前端私信开关时，顶栏、内部业务全页微入口和 `/people` 均可查人，协作 API 请求数为零。仅关闭服务端私信时，每个已登录页面会话可探测一次能力。桌面侧栏支持原地回复，手机侧栏约束焦点与滚动。业务弹窗优先，关闭侧栏保留本机与云端草稿。
 [成员与聊天面板](../../src/features/collaboration/CollaborationHost.vue) → [协作 API](../../backend/app/api/collaboration.py)、[成员与消息服务](../../backend/app/services/collaboration/core.py)、[分享引用鉴权](../../backend/app/services/collaboration/references.py)。[Schema](../../backend/app/schemas/collaboration.py) · [Model](../../backend/app/models/collaboration.py) · [迁移](../../backend/alembic/versions/20261010_0156_member_collaboration.py) · [业务回归](../../backend/tests/test_collaboration.py) · [PostgreSQL 回归](../../backend/tests/test_collaboration_postgres.py) · [面板恢复](../../src/features/collaboration/__tests__)。
 
 <a id="assistant"></a>

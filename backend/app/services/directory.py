@@ -6,7 +6,7 @@ from math import ceil
 from urllib.parse import quote
 
 from fastapi import HTTPException
-from sqlalchemy import String, case, cast, func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -21,10 +21,11 @@ from app.schemas.directory import (
 )
 from app.services.auth import AuthContext
 from app.core.config import settings
-from app.models.identity import IamOrgUnit, IamOrgDepartment
+from app.models.identity import EmployeeAssignment, IamOrgUnit, IamOrgDepartment
 from app.models.collaboration import MemberProfile, MemberContact
-from app.services.internal_members import eligible_member_ids
+from app.services.internal_members import eligible_member_ids, eligible_assignments
 from app.services.identity_resolver import stamp
+from app.services.identity_catalog import DEPARTMENTS
 
 ONLINE_WINDOW_SECONDS = 120
 AWAY_WINDOW_SECONDS = 15 * 60
@@ -141,17 +142,14 @@ def _base_conditions(
             profile_department.ilike(pattern),
             org.in_(select(IamOrgUnit.id).where(IamOrgUnit.name.ilike(pattern))),
         ]
-        if settings.collaboration_enabled:
-            search_conditions.append(AuthUser.id.in_(select(MemberProfile.user_id).join(EmployeeProfile,
-                (EmployeeProfile.user_id == MemberProfile.user_id) & (EmployeeProfile.employment_epoch == MemberProfile.epoch))
-                .where(or_(MemberProfile.help_topics.ilike(pattern), MemberProfile.bio.ilike(pattern),
-                           cast(MemberProfile.skill_tags, String).ilike(pattern)))))
         matching_factories = _matching_alias_codes(
             normalized_query, FACTORY_SEARCH_ALIASES
         )
         matching_departments = _matching_alias_codes(
             normalized_query, DEPARTMENT_SEARCH_ALIASES
         )
+        matching_departments.extend(code for code, name in DEPARTMENTS.items()
+                                    if _normalized_search_label(normalized_query) in _normalized_search_label(name))
         if matching_factories:
             search_conditions.append(
                 factory.in_(matching_factories)
@@ -172,6 +170,21 @@ def _base_conditions(
     return conditions
 
 
+def _additional_assignment_count(at):
+    return (select(func.count(EmployeeAssignment.id)).select_from(EmployeeAssignment)
+            .join(IamOrgUnit, IamOrgUnit.id == EmployeeAssignment.org_unit_id)
+            .join(IamOrgDepartment, (IamOrgDepartment.org_unit_id == EmployeeAssignment.org_unit_id) &
+                  (IamOrgDepartment.department_code == EmployeeAssignment.department_code))
+            .where(EmployeeAssignment.user_id == AuthUser.id,
+                   EmployeeAssignment.employment_epoch == EmployeeProfile.employment_epoch,
+                   EmployeeAssignment.lifecycle_state == "approved", EmployeeAssignment.is_primary.is_(False),
+                   EmployeeAssignment.valid_from <= at,
+                   or_(EmployeeAssignment.valid_until.is_(None), EmployeeAssignment.valid_until > at),
+                   EmployeeProfile.employment_status != "left",
+                   IamOrgUnit.status == "active", IamOrgDepartment.status == "active")
+            .correlate(AuthUser, EmployeeProfile).scalar_subquery())
+
+
 def _member_select(expressions):
     presence_state, presence_rank, display_name, position, factory, department, org = (
         expressions
@@ -186,6 +199,7 @@ def _member_select(expressions):
             AuthUser.avatar_version.label("avatar_version"),
             AuthUser.avatar_png.is_not(None).label("has_avatar"),
             presence_state.label("presence_state"),
+            _additional_assignment_count(stamp()).label("additional_assignment_count"),
             org.label("org_unit_id"),
             select(IamOrgUnit.name).where(IamOrgUnit.id == org).scalar_subquery().label("org_name"),
             select(IamOrgUnit.kind).where(IamOrgUnit.id == org).scalar_subquery().label("org_kind"),
@@ -215,11 +229,20 @@ def _member_from_row(row) -> DirectoryMemberOut:
         primary_department=str(row.primary_department or FALLBACK_DEPARTMENT),
         avatar_url=avatar_url,
         avatar_version=avatar_version,
+        additional_assignment_count=row.additional_assignment_count,
         presence_state=str(row.presence_state),
         org_unit_id=str(row.org_unit_id or ""),
         org_name=str(row.org_name or "未登记组织"),
         org_kind=str(row.org_kind or "unknown"),
     )
+
+
+def conversation_members(db, peer_ids):
+    """Project only the peers on the requested conversation page."""
+    rows = db.execute(_member_select(_directory_expressions()).add_columns(
+        AuthUser.status.label("account_status"), EmployeeProfile).where(AuthUser.id.in_(peer_ids))).all()
+    eligible = eligible_assignments(db, {r.id: (r.account_status, r.EmployeeProfile) for r in rows})
+    return {r.id: (r.epoch, _member_from_row(r), eligible.get(r.id)) for r in rows}
 
 
 def _state_counts(db: Session, conditions, expressions) -> DirectoryStateCounts:
@@ -342,7 +365,7 @@ def _enrich_members(db, rows, viewer=None):
 def directory_member(db, viewer, user_id):
     expressions = _directory_expressions()
     row = db.execute(_member_select(expressions).where(AuthUser.id == user_id,
-        *_base_conditions(expressions=expressions, eligible_ids=eligible_member_ids(db)))).one_or_none()
+        *_base_conditions(expressions=expressions, eligible_ids=eligible_member_ids(db, user_ids=[user_id])))).one_or_none()
     if row is None:
         raise HTTPException(404, "成员不存在或不可查看")
     item = _enrich_members(db, [row], viewer)[0].model_dump()
@@ -356,16 +379,20 @@ def directory_member(db, viewer, user_id):
 def directory_catalog(db):
     expressions = _directory_expressions()
     conditions = _base_conditions(expressions=expressions, eligible_ids=eligible_member_ids(db))
-    rows = db.execute(select(expressions[6].label("org"), func.count(AuthUser.id).label("total"),
+    rows = db.execute(select(expressions[6].label("org"), expressions[5].label("department"), func.count(AuthUser.id).label("total"),
         func.sum(case((expressions[0] == "online", 1), else_=0)).label("online"))
         .select_from(AuthUser).outerjoin(EmployeeProfile, EmployeeProfile.user_id == AuthUser.id)
-        .outerjoin(AuthUserPresence, AuthUserPresence.user_id == AuthUser.id).where(*conditions).group_by(expressions[6])).all()
-    counts = {r.org: (r.total, int(r.online or 0)) for r in rows}
-    from app.services.identity_catalog import DEPARTMENTS
+        .outerjoin(AuthUserPresence, AuthUserPresence.user_id == AuthUser.id).where(*conditions).group_by(expressions[6], expressions[5])).all()
+    counts, department_counts = {}, {}
+    for r in rows:
+        previous_total, previous_online = counts.get(r.org, (0, 0))
+        counts[r.org] = (previous_total + r.total, previous_online + int(r.online or 0))
+        department_counts[(r.org, r.department)] = {"total": r.total, "online": int(r.online or 0)}
     departments = list(db.scalars(select(IamOrgDepartment).where(IamOrgDepartment.status == "active")))
     return {"organizations": [dict(id=o.id, name=o.name, kind=o.kind, factory_id=o.legacy_factory_id,
         parent_id=o.parent_id, total=counts.get(o.id, (0, 0))[0], online=counts.get(o.id, (0, 0))[1],
-        departments=[dict(id=d.department_code, name=DEPARTMENTS.get(d.department_code, d.department_code)) for d in departments if d.org_unit_id == o.id])
+        departments=[dict(id=d.department_code, name=DEPARTMENTS.get(d.department_code, d.department_code),
+                          **department_counts.get((o.id, d.department_code), {"total": 0, "online": 0})) for d in departments if d.org_unit_id == o.id])
         for o in db.scalars(select(IamOrgUnit).where(IamOrgUnit.status == "active", IamOrgUnit.kind != "group").order_by(IamOrgUnit.id))], "server_now": stamp()}
 
 
@@ -419,7 +446,7 @@ def read_directory_avatar(db: Session, user_id: str) -> tuple[bytes, str]:
         select(AuthUser.avatar_png, AuthUser.avatar_version).where(
             AuthUser.id == user_id,
             AuthUser.status == "active",
-            AuthUser.id.in_(eligible_member_ids(db)),
+            AuthUser.id.in_(eligible_member_ids(db, user_ids=[user_id])),
         )
     ).one_or_none()
     if row is None or not row.avatar_png:

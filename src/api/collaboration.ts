@@ -1,3 +1,4 @@
+import type { DirectoryMember, PresenceState } from './directory'
 import { http } from '@/lib/http'
 
 export interface Owner { user_id: string; employment_epoch: number }
@@ -20,8 +21,14 @@ export interface Message {
   attachments: Attachment[]; reference: ReferenceProjection | null
 }
 export interface MessagePayload { client_message_id: string; kind: Message['kind']; body: string; reply_to_id: string | null; attachment_ids: string[]; reference: Reference | null; draft_version: number | null }
+export interface ConversationPeer {
+  id: string; display_name: string; available: boolean
+  avatar_url?: string; presence_state?: PresenceState | null; org_unit_id?: string
+  org_name?: string; primary_department?: string; primary_factory_id?: string; position?: string
+  additional_assignments?: DirectoryMember['additional_assignments']
+}
 export interface Conversation {
-  id: string; peer: { id: string; display_name: string; available: boolean }; last_message_seq: number; last_read_seq: number
+  id: string; peer: ConversationPeer; last_message_seq: number; last_read_seq: number
   unread: number; revision: number; updated_at: string; mute_until: string | null; pin_order: number; archived_at: string | null
   version: number; peer_read_seq: number | null; last_message: Message | null
 }

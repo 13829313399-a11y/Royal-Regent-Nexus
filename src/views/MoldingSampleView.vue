@@ -245,7 +245,7 @@ function getTodayText(date = new Date()) {
   return formatBusinessDate(date.toISOString(), '')
 }
 
-const activeView = ref<ViewKey>('overview')
+const activeView = ref<ViewKey>(route.query.view === 'detail' && readQueryString(route.query.order_id) ? 'detail' : 'overview')
 const overviewDisplayMode = ref<OverviewDisplayMode>('board')
 const materialBalancePeriodMode = ref<MaterialBalancePeriodMode>('day')
 const selectedOrderId = ref(readQueryString(route.query.order_id))
@@ -3672,13 +3672,14 @@ watchEffect(() => {
   appStore.setActiveFactory(selectedFactoryId.value)
 })
 
-watch(() => readQueryString(route.query.order_id), (queryOrderId) => {
+watch(() => [readQueryString(route.query.order_id), route.query.view] as const, ([queryOrderId, view]) => {
   if (!queryOrderId) {
     deepLinkedOrderRequestId += 1
     return
   }
 
   selectedOrderId.value = queryOrderId
+  if (view === 'detail') activeView.value = 'detail'
   const requestedFactoryId = selectedFactoryId.value
   const shouldTrackDetailLoad = activeView.value === 'detail'
     && !apiRecords.value.some((record) => record.order.id === queryOrderId)

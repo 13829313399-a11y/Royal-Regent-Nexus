@@ -11,7 +11,6 @@ const auth = useAuthStore()
 const privateHostsReady = computed(() => auth.isAuthenticated && !auth.currentUser?.force_password_change && !auth.isConfirmingSession)
 import '@/features/work-center/work-center.css'
 const workCenterEnabled = import.meta.env.VITE_WORK_CENTER_ENABLED !== 'false'
-const collaborationEnabled = import.meta.env.VITE_COLLABORATION_ENABLED !== 'false'
 const authorizationChanged = ref(false)
 const onChanged = () => { authorizationChanged.value = true }
 onMounted(() => window.addEventListener('authorization-context-changed', onChanged))
@@ -24,7 +23,7 @@ onUnmounted(() => window.removeEventListener('authorization-context-changed', on
   <DeploymentNotice />
   <CuttingResourceRecoveryNotice v-if="privateHostsReady" />
   <AssistantHost v-if="privateHostsReady" />
-  <CollaborationHost v-if="privateHostsReady && collaborationEnabled" />
+  <CollaborationHost v-if="privateHostsReady" />
   <WorkCenterHost v-if="privateHostsReady && workCenterEnabled" />
   <aside v-if="privateHostsReady && authorizationChanged" role="status" class="authorization-update-notice">
     <span>任职或授权已更新。提交前请核对当前厂区与可用操作。</span>
