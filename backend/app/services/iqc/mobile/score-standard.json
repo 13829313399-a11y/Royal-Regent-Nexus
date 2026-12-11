@@ -1,0 +1,14 @@
+{
+  "version": "IQC-60-test-v1",
+  "passScore": 55,
+  "factories": ["华兴", "华康", "华登"],
+  "items": [
+    {"key":"deliveryDate","label":"交货日期","max":15,"basis":"是否按照订单约定日期交货。只核对日期，具体到货时段在「送货时间」评价。"},
+    {"key":"quality","label":"来料质量","max":20,"basis":"产品是否符合质量要求。"},
+    {"key":"packaging","label":"包装情况","max":5,"basis":"包装方式、标识及完好程度是否符合要求。"},
+    {"key":"cooperation","label":"送货配合","max":5,"basis":"是否配合卸货、货物摆放及验收工作。"},
+    {"key":"documents","label":"单据准确性","max":5,"basis":"送货单是否填写清晰、准确，是否与实物一致。"},
+    {"key":"deliveryTime","label":"送货时间","max":5,"basis":"是否按照约定的具体时间送达。不要对已在「交货日期」扣过的同一事实重复扣分。"},
+    {"key":"quantity","label":"来料数量","max":5,"basis":"实际来料数量是否符合订单要求及允许偏差。"}
+  ]
+}

@@ -2,7 +2,7 @@
 
 当前说明已对照源码核对主要字段、状态、权限限制与操作步骤，并更新来源指纹。`verified` 表示该条所述规则已核对，不表示模块所有字段和所有子页面均已登记。
 
-范围包括已注册模块的总览和字段说明，条目数以注册表校验结果为准。总览步骤定位模块总览锚点，并提示用户在原页面完成业务操作；没有把总览定位写成具体按钮已高亮或业务已办理。未注册字段继续明确提示暂无说明，源码变化会触发构建失败或运行时 needs_review。
+范围包括已注册模块的总览和字段说明，条目数以注册表校验结果为准。总览步骤定位模块总览锚点，并提示用户在原页面完成业务操作；没有把总览定位写成具体按钮已高亮或业务已办理。未注册字段继续明确提示暂无说明，运行时根据来源核验结果标记 needs_review。
 
 | 模块 / 条目 | 受众 | 状态 | 已核对范围 | 代码依据 |
 |---|---|---|---|---|
@@ -21,4 +21,4 @@
 | uv-operations / uv-operations.overview | internal | verified | 当前 UV 工作区固定为华康 A。 | src/features/uv-operations/contracts.ts :: UV_FACTORY |
 | work-center / work-center.overview | internal | verified | 阅读状态与业务办理状态是两件事。 | backend/app/services/work_center/service.py :: flags；backend/app/services/work_center/registry.py :: position_queries |
 
-校验：`node scripts/check-assistant-help.mjs` 返回 articles=17、partial=[]、issues=[]；源码指纹测试和完整构建均检查相同注册表。人员与权限新流程的验证记录见 `docs/position-workbench/test-results.md`。
+曜灵进入冻结维护。维护该模块时可单独运行 `npm run check:assistant-help` 复核注册表；`--module <module_id>` 可限定范围，`--strict` 可将来源指纹漂移计为本次检查失败。实际文章的范围和全量指纹可在 `backend` 目录按需运行 `python -m pytest tests/assistant_help_facts.py`。其他业务模块按自身工程与发布检查交付，无需同步曜灵文章或指纹。

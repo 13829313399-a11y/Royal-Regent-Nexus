@@ -1,87 +1,43 @@
 # 账号、门户与工作台
 
-[项目记忆](../../PROJECT_MEMORY.md) · [全部主题与验证入口](../agent-routing/context-index.md)
+[业务地图](../../PROJECT_MEMORY.md) · 集团身份为 `group`，六厂标识为 `huakang-a` 至 `huakang-d`、`huadeng`、`huaxing`。按厂选择、岗位任职及服务端对具体动作的授权分别核对。
 
 <a id="iam"></a>
-## 账号与 IAM
+## 账号、IAM、组织与厂区权限
 
-账号凭证建立服务端会话。注册、同浏览器重置、岗位申报分别持久化。固定职位由后端目录维护，任职来源、生效时间、employment epoch 与显式拒绝共同决定实际权限。身份交接只转移允许接手的业务对象，历史作者和审计来源保留。集团总经理跨厂业务授权与系统管理员通配权分开。
-
-人员界面展示实际登录账号。员工找回密码时可只填写姓名与联系电话或邮箱。未匹配账号的申请由超级管理员办理。首次批准前，超级管理员可在线下核实员工本人和原浏览器的申请编号后，选择或更正目标账号；审批记录保留原填信息、目标账号及核验依据。批准后，员工在原浏览器的四小时窗口内自行设置新密码，成功页提供实际登录账号。重新开放窗口沿用原批准账号。
-
-默认入口在 `/system`。开发与兼容预览按构建开关选择界面。生产 Web 使用 Studio，构建时须同时开启 `VITE_IAM_IDENTITY_UI_ENABLED`、`VITE_POSITION_WORKBENCH_ENABLED`、`VITE_IAM_CONSOLIDATED_UI_ENABLED` 和 `VITE_IAM_STUDIO_ENABLED`。发布及回退按实际路由和组件验收静态包，运行与站点回执应与获准候选一致。[Web 成品验收](../aliyun-docker-deploy.md#iam-前端包验收与回退) 查看权限、身份写入和 Studio 写入各受后端控制。Studio 写入还须核对 `IAM_ACCESS_STUDIO_WRITES_ENABLED`、身份写入及授权模式等[服务端条件](../../backend/app/services/access_studio.py)。兼容深链、授权对账、回退及旧截图见[版本资料](../archive/README.md)。
-
-[iam-navigation.ts](../../src/components/iam/workspace/iam-navigation.ts) · [identity.py](../../backend/app/api/identity.py) · [test_iam_api.py](../../backend/tests/test_iam_api.py)
-
-旧版字段和例外可追溯至[身份、授权与历史环境](../archive/memory/iam.md)、[架构入口、全局约束与鉴权](../archive/memory/platform-contracts.md)。
+[会话与账号恢复合同](../position-workbench/implementation-map.md#账号会话恢复与认证页面)涵盖 12 小时默认会话、主动勾选的 7 日会话、注册、四小时原浏览器重置、账号交接及认证品牌。[办理行为](../position-workbench/implementation-map.md#人员与权限办理行为)与[生产静态包开关](../aliyun-docker-deploy.md#iam-前端包验收与回退)分别核对。生产授权模式、身份写入及 Studio 写开关由目标环境确认。
+从[工作区导航](../../src/components/iam/workspace/iam-navigation.ts)到[认证 API](../../backend/app/api/auth.py)、[身份 API](../../backend/app/api/identity.py)。跨厂检查先看[can 与授权决策](../../backend/app/services/auth.py)、[有效任职解析](../../backend/app/services/identity_resolver.py)、[权限码](../../backend/app/services/permission_codes.py)。集团总经理跨厂业务权、系统管理员通配权分别管理。确认任职生效期、epoch、有效拒绝及旧会话撤销。
+[身份 Schema](../../backend/app/schemas/identity.py) · [AuthUserPermissionOverride 与会话](../../backend/app/models/auth.py) · [任职模型](../../backend/app/models/identity.py) · [任职周期迁移](../../backend/alembic/versions/20260926_0125_identity_lifecycle.py) · [各授权模式回归](../../backend/tests/test_iam_identity_mode.py) · [IAM API 回归](../../backend/tests/test_iam_api.py)。
 
 <a id="dashboard"></a>
 ## 集团首页
 
-首页的业务入口按明确选定的厂区和当前身份筛选。集团视图提供部门目录与选厂入口。个人常用入口仅在已保存偏好可用、主部门与当前范围匹配时优先展示。
-
-“我的待办”复用铃铛快照，覆盖全部授权责任。稍后提醒保留在总数内。运营指标、厂区评分、跨厂时间轴和模块健康度为静态示例，不得据此判断实际产量、审批数量或现场在线率。示例区默认展开，按账号记住折叠选择。
-
-变更正式统计前须确认来源、口径、厂区和权限。
-
-[DashboardView.vue](../../src/views/DashboardView.vue) · [enterpriseMock.ts](../../src/data/enterpriseMock.ts) · [dashboardVisual.spec.ts](../../src/components/dashboard/__tests__/dashboardVisual.spec.ts)
-
-旧版字段和例外可追溯至[首页指标与展示](../archive/memory/dashboard.md)。
+业务入口按身份和选定厂区过滤，常用入口须已保存且主部门与范围匹配。待办复用铃铛授权快照；运营指标、厂区评分、跨厂时间轴及模块健康度为静态示例，默认展开，按账号记住折叠选择。转正式指标前确认来源、口径、厂区与权限。
+主动登录或强改密后直达首页，横幅显示业务日期、星期和当前工作台，RR 徽章展开并扫光，入口依次上浮，待办稳定。已有会话在同一浏览器按账号和业务日最多一次简版。内部导航返回门户时立体图标与入口轻错峰，真实悬停可接管。新输入、切换身份或厂区打断动效，轻动效、关闭及系统减少动态时跳过自动播放。
+[首页](../../src/views/DashboardView.vue) · [入场合同测试](../../src/components/aurora/__tests__/homeWelcome.spec.ts) · [状态、权限摘要、减少动态与样式隔离测试](../../src/components/dashboard/__tests__/dashboardVisual.spec.ts)。
 
 <a id="portal"></a>
-## 部门门户
+<a id="catalog"></a>
+## 部门门户、目录与共享壳层
 
-集团首页、七个部门门户和公共工具栏共享顶栏、可折叠侧栏及入口搜索。按 Ctrl/⌘+K 或 / 查找入口。输入文字、组合输入和弹窗操作保留原有键盘行为。公共工具栏使用同一套导航，模块详情和独立全屏页仍按原路由渲染。
-
-部门目录要求顶栏选定具体厂区，且地址中的厂区与选择一致。集团视图只提示选厂。模块图标按业务和部门区分，悬停或键盘聚焦可查看说明，Esc 收起。无可用目标的卡片仅提供说明。首页按部门筛选后再合并相同目标，个人常用入口也要通过当前范围校验。项目中的权限检查和各厂区业务开关继续决定实际可用范围。
-
-首页待办覆盖全部授权范围，稍后提醒仍计入总数，查看摘要不会自动标为已读。运营示例可折叠，不能用于实时判断。
-
-各部门首页复用同一门户组件。路由参数改变时重新计算展示与厂区范围。模块可见性、页面准入和服务端业务权限分别执行。
-
-展示数据、空状态、响应式和可用操作按目标厂区及真实路由核对。
-
-[WORKFLOWS.md](../frontend/WORKFLOWS.md) · [ModuleCenterView.vue](../../src/views/ModuleCenterView.vue) · [moduleCenterFactoryScope.spec.ts](../../src/views/__tests__/moduleCenterFactoryScope.spec.ts)
-
-旧版字段和例外可追溯至[部门门户与导航](../archive/memory/portal.md)。
+七个部门、主页、公共工具、事项、私信、成员目录和我的空间共享导航、通知与入口搜索。Ctrl/⌘+K 打开全局搜索，工作台的 `/` 聚焦事项搜索。组合输入和弹窗保持键盘优先；切换全局厂区时保留页面合法的筛选和会话参数。独立业务全页仍按各自路由工作。
+部门目录要求 URL 与已选具体厂区一致；集团提示选厂。悬停或键盘聚焦查看图标说明、Esc 关闭。按部门过滤后再合并相同目标，常用入口同样核验范围。无目标卡片只显示说明，规划卡片接入或移除由业务决定。
+[AppShell](../../src/components/layout/AppShell.vue) · [部门页](../../src/views/ModuleCenterView.vue) · [目录解析](../../src/components/aurora/catalog.ts) · [路由准入](../../src/config/pageAccessPolicy.ts) · [厂区切换](../../src/views/__tests__/moduleCenterFactoryScope.spec.ts) · [入口回归](../../src/views/__tests__/productionModuleEntry.spec.ts)。共享壳通过业务模块的 API 读写，页面可见性不产生数据授权。
 
 <a id="work-center"></a>
-## 通知与事项工作台
+## 事项工作台与通知
 
-通知页与顶部铃铛共用工作台。是否已读属于个人，完成业务待办必须由原模块处理并产生事实。列表、数量、退回链接及处理动作按当前操作者权限取数。
+[快照、责任与阅读范围](../work-center/IMPLEMENTATION.md#快照责任与阅读范围)说明同一快照的统计、分面、分页与详情，稍后提醒、个人已读和源业务完结各自独立。新来源明确责任人、可见性、完成条件与返回原单入口。
+[页面](../../src/views/NotificationCenterView.vue) → [API](../../backend/app/api/work_center.py) → [authorized_rows／snapshot](../../backend/app/services/work_center/service.py)、[来源注册 scoped／current_query](../../backend/app/services/work_center/registry.py)。[Schema](../../backend/app/schemas/work_center.py) · [Model](../../backend/app/models/work_center.py) · [迁移](../../backend/alembic/versions/20260928_0126_work_center.py)。
+[API 测试](../../backend/tests/test_work_center_api.py)含 `test_snapshot_is_one_read_transaction_during_concurrent_completion` 及 `test_identity_approval_reads_only_changes_linked_to_this_recipient`，分别覆盖并发完结和当前收件人授权。
 
-铃铛和工作台的快照在同一数据库语句内物化本次已授权事项一次，供计数、分面、分页、健康检查和所选明细使用。注册及密码范围仅在本次读取共享。身份审批只核对当前收件人实际收到通知的关联申请，不保留跨请求权限或结果。
+<a id="collaboration"></a>
+## 成员协作
 
-铃铛主操作直达源单据，预览进入工作台。工作台默认展示全部授权责任。厂区与模块分面使用同一快照，跨厂事项可从来源厂或执行厂筛出。顶栏厂区通过显式筛选联动，稍后提醒不减少责任总数。
-
-新来源须明确责任人、可见范围、结束条件和回到原单的入口。
-
-[IMPLEMENTATION.md](../work-center/IMPLEMENTATION.md) · [work_center.py](../../backend/app/api/work_center.py) · [test_work_center_api.py](../../backend/tests/test_work_center_api.py)
-
-旧版字段和例外可追溯至[工作台事项与阅读](../archive/memory/work-center.md)。
-
-<a id="catalog"></a>
-## 模块目录与占位页
-
-模块目录同时承载业务入口和演示卡片。判断能力需找到已注册路由、客户端、服务端与测试。船务管理等入口另按明确厂区范围展示。
-
-未接通的卡片由业务决定接入、保留占位或移除。
-
-[pageAccessPolicy.ts](../../src/config/pageAccessPolicy.ts) · [enterpriseMock.ts](../../src/data/enterpriseMock.ts) · [productionModuleEntry.spec.ts](../../src/views/__tests__/productionModuleEntry.spec.ts)
-
-旧版字段和例外可追溯至[目录与规划中卡片](../archive/memory/catalog.md)。
+目录与连接状态取真实组织。桌面聊天保持业务页可操作，手机全屏隔离背景、约束焦点与滚动。协调器让业务弹窗优先，收起聊天保留发送和服务端草稿。关闭动效仍反馈状态。
+[成员与聊天面板](../../src/features/collaboration/CollaborationHost.vue) → [协作 API](../../backend/app/api/collaboration.py)、[成员与消息服务](../../backend/app/services/collaboration/core.py)、[分享引用鉴权](../../backend/app/services/collaboration/references.py)。[Schema](../../backend/app/schemas/collaboration.py) · [Model](../../backend/app/models/collaboration.py) · [迁移](../../backend/alembic/versions/20261010_0156_member_collaboration.py) · [业务回归](../../backend/tests/test_collaboration.py) · [PostgreSQL 回归](../../backend/tests/test_collaboration_postgres.py) · [面板恢复](../../src/features/collaboration/__tests__)。
 
 <a id="assistant"></a>
 ## 曜灵助手
 
-曜灵使用独立 `/api/assistant`。会话、运行、重试及 SSE 恢复保留身份与请求绑定，业务事实只能在当前身份和数据范围内查询。搜索、附件解析及持久运行依各自配置和服务端能力响应。
-
-`0188/0189` 是助手迁移身份。旧库冲突处理与功能版本见[迁移说明](../assistant/MIGRATION_IDENTITY.md)，全库终点从部署版本的迁移图读取。
-
-[RUNBOOK.md](../assistant/RUNBOOK.md) · [assistant.py](../../backend/app/api/assistant.py) · [test_assistant_api.py](../../backend/tests/test_assistant_api.py)
-
-旧版字段和例外可追溯至[曜灵运行与数据边界](../archive/memory/assistant.md)。
-
-## 跨域背景
-
-[金蝶工作流及样本的适用范围](../archive/memory/platform-history.md) · [发布与迁移的历次记录](../archive/memory/release.md) · [当轮待决事项与测试基线](../archive/memory/open-issues.md)
+[运行与面板合同](../assistant/RUNBOOK.md)管理注册锚点、滚动和真实能力。[会话与 SSE](../assistant/DURABLE_RUNS.md)绑定用户、任职和请求；引用业务事实先核对来源权限。[API](../../backend/app/api/assistant.py) · [前端](../../src/features/assistant) · [接口测试](../../backend/tests/test_assistant_api.py)。旧库的 0188/0189 身份按[迁移说明](../assistant/MIGRATION_IDENTITY.md)核对。

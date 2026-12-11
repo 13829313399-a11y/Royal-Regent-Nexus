@@ -4,3 +4,7 @@
 /test-artifacts/
 /.playwright-cli/
 /.task-work/
+
+/outputs/
+/tmp/
+/.tmp/

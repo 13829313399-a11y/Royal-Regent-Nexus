@@ -1,14 +1,20 @@
 """Confirmation adds a PO detail once to the business workbook; no live databases."""
+from copy import copy
 from functools import lru_cache
 from io import BytesIO
 import json
 
 from openpyxl import load_workbook
 from openpyxl.comments import Comment
+from openpyxl.styles import Font, PatternFill
 
 from test_buzzbee_workbook_collaboration import accounts, book, ok, patch, edit, upload, simultaneous, BASE, FACTORY, ITEMS
 from test_customer_order_huaxing_unified import template, data
 from test_customer_order_buzzbee import build_wmu_po
+
+
+HISTORY_CONTRACT = "DEMO-CT-041"
+HISTORY_PO = "0010000041"
 
 
 def source(lane="water"):
@@ -47,7 +53,11 @@ def test_actual_confirm_and_concurrent_retry_add_every_po_once(accounts, monkeyp
     from app.services import customer_order_jobs
     monkeypatch.setattr(customer_order_jobs, 'LOCK_PATH', tmp_path/'confirm-worker.lock')
     alice, bob = accounts("confirm_alice"), accounts("confirm_bob")
-    content = source()
+    original = load_workbook(BytesIO(source()))
+    original["接单表"]["J5"].font = Font(name="Arial", bold=True, color="FF008000")
+    original["接单表"]["J5"].fill = PatternFill("solid", fgColor="FFFFFF00")
+    original["接单表"]["J5"].number_format = "#,##0"
+    content = data(original)
     ok(upload(alice, content))
     parsed = preview(alice, content)
     assert len(parsed["rows"]) > 1
@@ -65,6 +75,7 @@ def test_actual_confirm_and_concurrent_retry_add_every_po_once(accounts, monkeyp
     results = [ok(save(bob, content, parsed) if r.status_code == 429 else r)["schedule_sync"] for r in responses]
     assert sorted(r["added"] for r in results) == [0, 3*n]
     assert not any(r["pending"] for r in results)
+    assert not any(r.get("native_output_required") for r in results)
     for s, total in before.items():
         assert book(alice,s)["total"] == total + (n if s in ("order","review","water") else 0)
     po = parsed["rows"][0]["po_no"]
@@ -83,11 +94,100 @@ def test_actual_confirm_and_concurrent_retry_add_every_po_once(accounts, monkeyp
     assert saved["接单表"][f"J{read('order')['position']}"].value == 700
     assert saved["接单表"][f"E{read('order')['position']}"].value == po
     assert sum(c.value == po for c in saved["接单表"]["E"]) == 1
-    for s in ("order", "review", "water"):
+    for s, title in (("order", "接单表"), ("review", "正单评审表"), ("water", ITEMS["water"])):
         assert read(s)["linked"]
+        generated = saved[title][read(s)["position"]]
+        assert all(cell.font.color.type == "rgb" and cell.font.color.rgb == "FF271CFA"
+                   for cell in generated if cell.value is not None)
+    quantity = saved["接单表"][f"J{read('order')['position']}"]
+    assert quantity.font.name == "Arial" and quantity.font.bold
+    assert quantity.fill == copy(original["接单表"]["J5"].fill)
+    assert quantity.number_format == original["接单表"]["J5"].number_format
+    assert saved["接单表"]["J5"].font == copy(original["接单表"]["J5"].font)
     report = ok(upload(alice, response.content))
     assert not report["unmatched"] and not report["conflicts"]
     assert book(alice,"order")["total"] == before["order"] + n
+
+
+def with_wmc_history(original):
+    revised = load_workbook(BytesIO(original))
+    for name in ("接单表", "正单评审表"):
+        ws = revised[name]
+        ws["B6"], ws["C6"], ws["E6"], ws["F6"], ws["G6"], ws["J6"] = (
+            "正式PO", HISTORY_CONTRACT, HISTORY_PO, "Demo Market", "90041", 1800)
+    item = revised[ITEMS["bullet"]]
+    item["B6"], item["D6"], item["F6"], item["G6"], item["H6"], item["K6"] = (
+        "正单", HISTORY_CONTRACT, HISTORY_PO, "Demo Market", "90041-2", 1800)
+    return data(revised)
+
+
+def test_revisioned_reupload_restores_complete_history_despite_unchanged_duplicate_rows(accounts):
+    client = accounts("buzzbee_recover_history")
+    original = load_workbook(BytesIO(source()))
+    water = original[ITEMS["water"]]
+    water["D5"], water["F5"], water["H5"], water["K5"] = "OLD", "PO-HIST", "11019", 500
+    seed = data(original)
+    ok(upload(client, seed))
+    before = [r for r in book(client, "water")["rows"] if r["values"].get("contract_no") == "OLD"]
+    assert len(before) == 2
+    observed = book(client, "order")["revision"]
+    new = with_wmc_history(seed)
+    path = "/api/customer-order-ledger/workbooks/buzzbee/import"
+
+    def refresh():
+        return client.post(path, params=FACTORY, data={"expected_revision": observed},
+                           files={"file": ("BuzzBee.xlsx", new)})
+
+    report = ok(refresh())
+    assert report["imported"] == 3 and not report.get("kept_layout")
+    assert not report["ambiguous"]
+    for sheet in ("order", "review", "bullet"):
+        rows = [r for r in book(client, sheet)["rows"] if r["values"].get("contract_no") == HISTORY_CONTRACT]
+        assert len(rows) == 1 and rows[0]["linked"]
+        assert rows[0]["values"]["po_no"] == HISTORY_PO
+    after = [r for r in book(client, "water")["rows"] if r["values"].get("contract_no") == "OLD"]
+    assert [r["id"] for r in after] == [r["id"] for r in before]
+    assert [r["values"] for r in after] == [r["values"] for r in before]
+    assert ok(refresh())["duplicate"]
+
+
+def test_download_uses_intake_workbook_when_registered_history_is_incomplete(accounts, monkeypatch, tmp_path):
+    from app.services import customer_order_jobs
+
+    monkeypatch.setattr(customer_order_jobs, "LOCK_PATH", tmp_path / "intake-history-worker.lock")
+    client = accounts("buzzbee_intake_history")
+    original = source()
+    ok(upload(client, original))
+    old = book(client, "water")["rows"][0]
+    ok(patch(client, [edit(old, "water", "product_name_zh", "已在线核定")]))
+    online_only = dict(id="online", contract_no="ONLINE", po_no="PO-ONLINE", product_no="ONLINE-PRODUCT",
+                       quantity=20, units_per_carton=4, item_sheet_name=ITEMS["water"])
+    assert confirm_details([online_only])["added"] == 3
+    content = with_wmc_history(original)
+    parsed = preview(client, content)
+    first = ok(save(client, content, parsed))
+    assert first["schedule_sync"]["native_output_required"]
+    assert any("线上未收录的原有订单" in message for message in first["warnings"])
+
+    response = client.post("/api/customer-orders/buzzbee/export-batch",
+        data={**FACTORY, "received_date":"2026-11-15", "confirmed":"true",
+              "preview_fingerprint":parsed["preview_fingerprint"]},
+        files=form_files(content))
+    assert response.status_code == 200, response.text
+    exported = load_workbook(BytesIO(response.content))
+    for name, contract_column, po_column in (("接单表", "C", "E"), ("正单评审表", "C", "E"),
+                                            (ITEMS["bullet"], "D", "F")):
+        history = [c.row for c in exported[name][contract_column] if c.value == HISTORY_CONTRACT]
+        assert len(history) == 1
+        assert exported[name][f"{po_column}{history[0]}"].value == HISTORY_PO
+    for sheet in ("接单表", "正单评审表"):
+        assert sum(c.value == parsed["rows"][0]["po_no"] for c in exported[sheet]["E"]) == 1
+        assert all(c.value != "PO-ONLINE" for c in exported[sheet]["E"])
+    retry = ok(save(client, content, parsed))
+    assert retry["schedule_sync"]["native_output_required"]
+    assert retry["created_count"] == retry["schedule_sync"]["added"] == 0
+    assert next(r for r in book(client,"water")["rows"] if r["id"] == old["id"])["values"]["product_name_zh"] == "已在线核定"
+    assert sum(r["values"].get("po_no") == "PO-ONLINE" for r in book(client, "order")["rows"]) == 1
 
 
 def test_unmapped_sku_can_be_completed_later_without_readding_summaries(accounts, monkeypatch, tmp_path):
@@ -114,6 +214,36 @@ def test_unmapped_sku_can_be_completed_later_without_readding_summaries(accounts
     assert corrected()["schedule_sync"]["added"] == 0
     assert corrected()["schedule_sync"]["pending"] == 0
     assert sum(r["values"].get("product_no") == "11019" for r in book(client,"set")["rows"]) == n
+
+
+def test_intake_download_retains_confirmed_item_category(accounts, monkeypatch, tmp_path):
+    from app.services import customer_order_jobs
+
+    monkeypatch.setattr(customer_order_jobs, "LOCK_PATH", tmp_path / "intake-item-worker.lock")
+    client = accounts("admin", role=None)
+    seed = load_workbook(BytesIO(source()))
+    seed[ITEMS["water"]]["H4"] = "ANOTHER"
+    original = data(seed)
+    ok(upload(client, original))
+    content = with_wmc_history(original)
+    parsed = preview(client, content)
+    choices = {row["id"]: ITEMS["set"] for row in parsed["rows"]}
+    overrides = [
+        dict(row_id=row["id"], field=issue["edit_field"], issue_key=issue["skip_key"], value=choices[row["id"]])
+        for row in parsed["rows"] for issue in row["issues"] if issue.get("edit_field") == "buzzbee_item_lane"
+    ]
+    assert len(overrides) == len(choices)
+    saved = ok(save(client, content, parsed, manual_overrides=json.dumps(overrides),
+                    schedule_item_choices=json.dumps(choices)))["schedule_sync"]
+    assert saved["native_output_required"] and not saved["pending"]
+    response = client.post("/api/customer-orders/buzzbee/export-batch",
+        data={**FACTORY, "received_date":"2026-11-15", "confirmed":"true",
+              "preview_fingerprint":parsed["preview_fingerprint"], "manual_overrides":json.dumps(overrides)},
+        files=form_files(content))
+    assert response.status_code == 200, response.text
+    exported = load_workbook(BytesIO(response.content))
+    assert sum(c.value == "11019" for c in exported[ITEMS["set"]]["H"]) == len(choices)
+    assert sum(c.value == HISTORY_CONTRACT for c in exported[ITEMS["bullet"]]["D"]) == 1
 
 
 def confirm_details(rows):

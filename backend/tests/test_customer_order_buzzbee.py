@@ -652,6 +652,10 @@ def test_buzzbee_export_requires_confirmation_and_returns_updated_encrypted_sche
         assert item_rows[5]["H"] == "2000"
         assert item_rows[5]["M"] == "备料单"
         assert workbook.read_cell_formula("子弹枪ITEM表", 5, "H") == "5000-3000"
+        styled = openpyxl.load_workbook(BytesIO(decrypt_xlsx(exported.content)))
+        for sheet, position in (("接单表", 5), ("正单评审表", 5), ("子弹枪ITEM表", 4)):
+            assert all(cell.font.color.rgb == "FF271CFA" for cell in styled[sheet][position] if cell.value is not None)
+        assert styled["子弹枪ITEM表"]["H5"].font.color.type == "theme"
 
 
 def test_batch_preview_and_export_merge_multiple_po_files_without_renaming_schedule(monkeypatch):

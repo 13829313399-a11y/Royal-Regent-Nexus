@@ -19,6 +19,7 @@ from app.models.molding_sample import MoldingSampleAuditLog, MoldingSampleOrder,
 from app.services.auth import ALLOWED_DEPARTMENTS, ALLOWED_FACTORY_IDS, can
 from app.services.business_authz import has_permission_for_departments, molding_read_access, has_general_molding_read_access
 from app.services.internal_quote import ALL_QUOTE_DEPARTMENTS, SECTION_DEFINITIONS, _is_sales_quote_reviewer
+from app.services.work_center.timestamps import Epoch, latest_timestamp
 
 COVERAGE = [
     {"module": key, "state": "active"} for key in
@@ -57,12 +58,12 @@ def key(*parts):
 
 
 def projection(*, module, entity_id, stage, cycle=1, factory="", execution="", department="",
-               assignee="", watcher="", title, reference, summary="", opened="", due="",
+               assignee="", watcher="", title, reference, summary="", opened="", updated=None, due="",
                version=1, can_act=True, visible=True, kind="task", lifecycle="open", verified=True):
     values = dict(id=key(module, entity_id, stage, cycle), module=module, entity_id=entity_id,
                   stage=stage, cycle=cast(expr(cycle), String), factory=factory, execution=execution,
                   department=department, assignee=assignee, watcher=watcher, title=title,
-                  reference=reference, summary=summary, opened=opened, due=due,
+                  reference=reference, summary=summary, opened=opened, updated=opened if updated is None else updated, due=due,
                   content_version=version, can_act=can_act, kind=kind, lifecycle=lifecycle, verified=verified)
     return select(*(expr(value).label(name) for name, value in values.items())).where(expr(visible))
 
@@ -82,6 +83,17 @@ def scoped(user, column, permission, departments, *, local_molding=False, duty=T
                  if has_permission_for_departments(actor, permission, f, departments)
                  and (not local_molding or molding_read_access(actor, f) in {"local", "cross_operate"})]
     return column.in_(factories)
+
+
+def problem_audit_matches(problem, audit):
+    # Older problem audits store the description instead of an issue ID.
+    # With repeated descriptions the problem record is the only exact evidence.
+    other = aliased(MoldingSampleProblem)
+    return and_(audit.order_id == problem.order_id, audit.action == "生产问题处理",
+                audit.reason.in_([problem.description + suffix for suffix in (" -> 已解决", " -> 待处理")]),
+                Epoch(audit.created_at) + 1 > Epoch(problem.created_at),
+                ~exists(select(other.id).where(other.order_id == problem.order_id,
+                    other.description == problem.description, other.id != problem.id)).correlate(problem))
 
 
 def molding_queries(user):
@@ -108,15 +120,31 @@ def molding_queries(user):
         yield projection(module="molding", entity_id=o.id, stage=stage, cycle=cycle,
                          factory=o.factory_id, execution=production, department="production" if is_production else departments[0],
                          watcher=func.coalesce(opener, ""), title=title, reference=case((o.order_number != "", o.order_number), else_=o.id),
-                         summary=o.product_name + " " + func.coalesce(o.client_name, ""), opened=o.created_at, can_act=act, visible=visible,
+                         summary=o.product_name + " " + func.coalesce(o.client_name, ""), opened=o.created_at,
+                         updated=func.coalesce(func.nullif(o.updated_at, ""), o.created_at), can_act=act, visible=visible,
                          verified=production != "" if is_production else True,
                          lifecycle="in_progress" if is_production and stage == "production_fill" else "open").where(o.status == status)
     p = MoldingSampleProblem
+    updated = latest_timestamp(
+        select(func.coalesce(func.nullif(p.resolved_at, ""), p.created_at).label("at")).correlate(p),
+        select(a.created_at).where(problem_audit_matches(p, a)).correlate(p),
+    )
     yield projection(module="molding", entity_id=o.id, stage=key("problem", p.id), cycle=p.responsibility_revision,
                      factory=o.factory_id, execution=production, department="production", title="处理生产问题",
                      reference=o.order_number, summary=o.product_name + " " + func.coalesce(o.client_name, ""), opened=p.created_at,
+                     updated=updated,
                      visible=visible, can_act=scoped(user, o.factory_id, "molding_sample:edit_draft", ("engineering", "management"), local_molding=True)
                      ).select_from(p).join(o, p.order_id == o.id).where(p.status == "待处理")
+
+
+def quote_updated(q):
+    section = aliased(InternalQuoteSection)
+    required = and_(section.quote_id == q.id, section.is_required.is_(True))
+    return latest_timestamp(
+        select(func.coalesce(func.nullif(q.updated_at, ""), q.created_at).label("at")).correlate(q),
+        select(section.updated_at).where(required).correlate(q),
+        select(section.filled_at).where(required).correlate(q),
+    )
 
 
 def quote_queries(user):
@@ -127,7 +155,8 @@ def quote_queries(user):
         q.factory_id.in_([f for f in ALLOWED_FACTORY_IDS if _is_sales_quote_reviewer(user, f) and can(user, "internal_quote:sales_review", f, "sales-business")]),
         and_(q.created_by == user.id, q.factory_id.in_([f for f in ALLOWED_FACTORY_IDS if _is_sales_quote_reviewer(user, f) and can(user, "internal_quote:self_review", f, "sales-business")]))))
     base = dict(module="internal_quote", entity_id=q.id, factory=q.factory_id, watcher=q.created_by,
-                reference=q.quote_no, summary=q.product_name + " " + func.coalesce(q.customer, ""), opened=q.created_at, due=q.target_date, visible=visible)
+                reference=q.quote_no, summary=q.product_name + " " + func.coalesce(q.customer, ""), opened=q.created_at,
+                updated=quote_updated(q), due=q.target_date, visible=visible)
     sibling = aliased(InternalQuote)
     same_batch = and_(sibling.factory_id == q.factory_id, or_(and_(q.batch_id != "", sibling.batch_id == q.batch_id), and_(q.batch_id == "", sibling.id == q.id)))
     from app.services.internal_quote_calculator import FORMULA_VERSION
@@ -181,6 +210,20 @@ def quote_queries(user):
                      ).where(active, q.module_version == "v2", q.status == "final_reviewing", q.final_release_status == "pending")
 
 
+SHIPMENT_EVENTS = (
+    "SUPPLIER_SHIPMENT_CREATED", "SUPPLIER_SHIPMENT_RECEIVED", "SUPPLIER_SHIPMENT_NOT_RECEIVED",
+    "SUPPLIER_SHIPMENT_RECEIPT_REVERSED", "SUPPLIER_SHIPMENT_RECEIPT_LINKED", "SUPPLIER_SHIPMENT_LINE_LINKED",
+    "SUPPLIER_SHIPMENT_DEFERRED", "SUPPLIER_SHIPMENT_NON_ARRIVAL_REOPENED",
+)
+
+
+def shipment_audit_matches(s, a):
+    return and_(a.factory_id == s.factory_id, or_(
+        and_(a.entity_type == "supplier_shipment", a.entity_id == s.id, a.event_type.in_(SHIPMENT_EVENTS)),
+        and_(a.entity_type == "carton_receipt", a.entity_id == s.receipt_id,
+             a.event_type.in_(("RECEIPT_CONFIRMED", "RECEIPT_REVERSED")))))
+
+
 def shipment_queries(user):
     s, r, a = SupplierShipment, CartonReceipt, CartonAuditEvent
     supplier_name = select(CartonSupplier.supplier_name).where(
@@ -191,10 +234,12 @@ def shipment_queries(user):
     reversal = select(func.coalesce(func.max(a.sequence), 0)).where(a.factory_id == s.factory_id,
         or_(a.entity_id == s.id, a.entity_id == s.receipt_id),
         a.event_type.in_(("SUPPLIER_SHIPMENT_RECEIPT_REVERSED", "RECEIPT_REVERSED"))).correlate(s).scalar_subquery()
+    updated = latest_timestamp(select(s.created_at.label("at")).correlate(s),
+                               select(a.created_at).where(shipment_audit_matches(s, a)).correlate(s))
     yield projection(module="carton_supplier", entity_id=s.id, stage=case((reversed_receipt, "receipt_correction"), else_="receipt"),
                      cycle=key(s.revision, reversal), factory=s.factory_id, execution=s.factory_id, department="pmc-warehouse",
                      title=case((reversed_receipt, "更正送货验收"), else_="核实这张送货单"), reference=s.delivery_note_no,
-                     summary=func.coalesce(supplier_name, ""), opened=s.created_at,
+                     summary=func.coalesce(supplier_name, ""), opened=s.created_at, updated=updated,
                      can_act=act, visible=act).where(or_(s.status == "SENT", and_(s.status == "RECEIVED", reversed_receipt)))
 
 
@@ -227,21 +272,24 @@ def account_queries(db, user, visibility=None):
     yield projection(module="account_requests", entity_id=r.id, stage="registration", factory=r.factory_id,
                      department=r.department, title="审核注册申请", reference=applicant_reference(r),
                      summary=literal("申请岗位：") + func.coalesce(func.nullif(func.trim(r.position), ""), "未填写") + "；请核对申请组织与任职资料。",
-                     opened=r.submitted_at, visible=scope, can_act=True).where(r.status == "pending")
+                     opened=r.submitted_at, updated=func.coalesce(func.nullif(r.updated_at, ""), r.submitted_at),
+                     visible=scope, can_act=True).where(r.status == "pending")
     p = AuthPasswordResetRequest
     # IAM target scope includes scheduled/additional assignments. Reuse the
     # authoritative domain check; do not approximate it with a profile join.
     reset_scope = true() if user is None else p.id.in_(visibility.reset_ids)
+    updated = func.coalesce(func.nullif(p.updated_at, ""), func.nullif(p.approved_at, ""), p.submitted_at)
     yield projection(module="account_requests", entity_id=p.id, stage="password_reset", factory=p.factory_id,
                      department=p.department, title="核验密码重置申请", reference=applicant_reference(p),
-                     summary=func.coalesce(func.nullif(func.trim(p.note), ""), "申请人未填写说明；请先核实本人身份，再审批密码重置。"), opened=p.submitted_at,
+                     summary=func.coalesce(func.nullif(func.trim(p.note), ""), "申请人未填写说明；请先核实本人身份，再审批密码重置。"),
+                     opened=p.submitted_at, updated=updated,
                      visible=reset_scope, can_act=True
                      ).where(p.status == "pending", p.claim_token_hash.is_not(None))
     from app.services.auth import now_text
     yield projection(module="account_requests", entity_id=p.id, stage="password_reset_claim", cycle=p.issue_count,
                      factory=p.factory_id, department=p.department, watcher=func.coalesce(p.reviewer_user_id, ""),
                      title="等待申请人完成密码重置", reference=applicant_reference(p), summary="管理员已批准，等待申请人在原浏览器完成密码重置。",
-                     opened=p.approved_at, due=p.expires_at, visible=reset_scope, can_act=False
+                     opened=p.approved_at, updated=updated, due=p.expires_at, visible=reset_scope, can_act=False
                      ).where(p.status == "approved", p.expires_at > now_text())
 
 
@@ -279,6 +327,7 @@ def identity_queries(db, user):
     yield projection(module="identity", entity_id=n.id, stage="identity_approval", cycle=r.id,
         assignee=n.target_user_id, title="审核职位与权限调整", reference="职位与权限调整",
         summary="请核对目标职位、权限包和生效范围后办理。", opened=n.created_at,
+        updated=func.coalesce(func.nullif(r.updated_at, ""), n.created_at),
         visible=visible, can_act=and_(pending, actionable),
         lifecycle=case((pending, "open"), (r.lifecycle_state.in_(("rejected", "cancelled")), "cancelled"), else_="resolved")
         ).select_from(n).join(r, r.id == PayloadValue(n.payload_json, literal("change_id"))).where(
@@ -300,13 +349,14 @@ def position_queries(db, user):
         visible = and_(r.user_id.in_(visible_user_ids(db, user)), or_(false(), *[and_(org == f, dept == d) for f, d in scopes]))
     active = and_(AuthUser.status == "active", r.employment_epoch == EmployeeProfile.employment_epoch,
                   EmployeeProfile.employment_status != "left")
+    updated = func.coalesce(func.nullif(r.updated_at, ""), func.nullif(r.last_submitted_at, ""), r.created_at)
     yield (projection(module="position_reviews", entity_id=r.id, stage="position_review", title="核对岗位与权限",
-        reference=AuthUser.display_name, summary=PayloadValue(r.declared_snapshot_json, literal("position")), opened=r.created_at,
+        reference=AuthUser.display_name, summary=PayloadValue(r.declared_snapshot_json, literal("position")), opened=r.created_at, updated=updated,
         factory=org, department=dept, version=r.revision, visible=visible, can_act=and_(active, literal(writes_enabled())))
         .select_from(r).join(AuthUser, AuthUser.id == r.user_id).join(EmployeeProfile, EmployeeProfile.user_id == r.user_id).where(r.status == "pending"))
     yield (projection(module="position_reviews", entity_id=r.id, stage="position_result", cycle=r.revision,
         title=case((r.status == "returned", "岗位更新需要补充"), (r.status == "applied", "岗位与权限已确认"), else_="岗位更新状态已变化"),
-        reference="我的岗位与权限", summary=r.review_comment, opened=r.updated_at, assignee=r.user_id,
+        reference="我的岗位与权限", summary=r.review_comment, opened=r.updated_at, updated=updated, assignee=r.user_id,
         kind="info", lifecycle=None, can_act=False, version=r.revision,
         visible=true() if user is None else and_(r.user_id == user.id, r.employment_epoch == user.identity["employment_epoch"]))
         .where(r.status.in_(("returned", "applied", "withdrawn", "invalidated"))))
@@ -390,11 +440,12 @@ def legacy_history_queries(user):
         scoped(user, o.production_factory_id, "molding_sample:production_read", ("production", "molding"), duty=False))
     yield projection(module="molding", entity_id=o.id, stage="legacy_history", title="历史啤办提醒已结束",
         reference=o.order_number, summary="源单据已完成。原提醒及业务操作可在源单据审计中追溯。", opened=o.created_at,
+        updated=func.coalesce(func.nullif(o.updated_at, ""), o.created_at),
         factory=o.factory_id, execution=func.coalesce(o.production_factory_id, ""), can_act=False,
         visible=readable, lifecycle="resolved").where(o.status == "已完成", exists(select(n.id).where(n.order_id == o.id)))
     q, message = InternalQuote, SystemNotification
     yield projection(module="internal_quote", entity_id=q.id, stage="legacy_history", title="历史报价提醒已结束",
-        reference=q.quote_no, summary="源报价已结束该办理阶段。历史提醒不能代替新的责任轮次。", opened=q.created_at,
+        reference=q.quote_no, summary="源报价已结束该办理阶段。历史提醒不能代替新的责任轮次。", opened=q.created_at, updated=quote_updated(q),
         factory=q.factory_id, can_act=False, lifecycle=case((q.status == "archived", "cancelled"), else_="resolved"),
         visible=scoped(user, q.factory_id, "internal_quote:read", ALL_QUOTE_DEPARTMENTS, duty=False)).where(
             or_(q.status == "archived", q.final_release_status.in_(("approved", "issued"))),

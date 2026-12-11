@@ -361,6 +361,7 @@
   }
   function intakePreview(data) {
     const columns = [['line','Excel 行'], ['duplicate','导入状态'], ...manualFields.filter(([key]) => key !== 'dateTo' && key !== 'remark')];
+    if (new Set(data.rows.map(row => row.sheet)).size > 1) columns.unshift(['sheet','工作表']);
     for (const field of [['result','验货结果'], ['sampleQuantity','抽查数量'], ['inspectionProblem','验货问题'],
       ['inspector','检验人员'], ['photos','照片'], ['completion','原表完成情况']]) {
       if (data.rows.some(row => row[field[0]])) columns.push(field);
@@ -409,7 +410,7 @@
             </span>
             <svg width="16" height="20" viewBox="0 0 16 20" aria-hidden="true"><path d="m5 4 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <p class="qis-intake-templates"><span>适用模板</span><span>客户验货排期 <i aria-hidden="true">/</i> 各客验货排期 (2)</span></p>
+          <p class="qis-intake-templates"><span>排期导入</span><span>按表头识别，表名不限。只导入今天及以后（含进行中）的排期。</span></p>
           <p role="status" data-preview-count></p>
           <div data-preview></div>
         </div>

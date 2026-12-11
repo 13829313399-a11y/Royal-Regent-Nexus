@@ -1,12 +1,12 @@
 # 项目记忆旧稿对照
 
-以下资料来自 `b178eb67` 的 `PROJECT_MEMORY.md`。旧稿混合了业务规则、实现细节和各轮回执。变更业务请先查[主题索引](../../agent-routing/context-index.md)，再按旧行号定位当时的原话。表中间隔连续，覆盖原稿 839 行。
+以下资料来自 `b178eb67` 的 `PROJECT_MEMORY.md`。旧稿混合了业务规则、实现细节和各轮回执。变更业务请先查[业务地图](../../../PROJECT_MEMORY.md)，再按旧行号定位当时的原话。表中间隔连续，覆盖原稿 839 行。
 
 | 原行号 | 专题记录 | 现行承接 |
 | --- | --- | --- |
 | 1–59 | [项目范围、金蝶参照与技术环境](platform-history.md) | [账号、门户与工作台](../../project-memory/platform.md) |
 | 60–70 | [曜灵运行与数据边界](assistant.md) | [账号、门户与工作台](../../project-memory/platform.md) |
-| 71–132 | [架构入口、全局约束与鉴权](platform-contracts.md) | [全局约束](../../../PROJECT_MEMORY.md#厂区身份与记账) · [IAM](../../project-memory/platform.md#iam) |
+| 71–132 | [架构入口、全局约束与鉴权](platform-contracts.md) | [全局业务与授权边界](../../../AGENTS.md#安全与业务真实性) · [IAM](../../project-memory/platform.md#iam) |
 | 133–153 | [身份、授权与历史环境](iam.md) | [账号、门户与工作台](../../project-memory/platform.md) |
 | 154–169 | [啤办与集团胶料](molding.md) | [生产与质量](../../project-memory/production.md) |
 | 170–229 | [内部协作、公式与受控导出](quotes.md) | [报价、订单与发票](../../project-memory/commerce.md) |
@@ -34,6 +34,6 @@
 | 735–750 | [送印尼物料与导出](materials-id.md) | [公共工具与印尼业务](../../project-memory/documents-and-shipping.md) |
 | 751–756 | [目录与规划中卡片](catalog.md) | [账号、门户与工作台](../../project-memory/platform.md) |
 | 757–812 | [发布回执、回退与迁移历史](release.md) | [现网发布与回退](../../aliyun-docker-deploy.md) |
-| 813–839 | [当轮限制与尚需业务决定的事项](open-issues.md) | [根记忆待确认项](../../../PROJECT_MEMORY.md#待业务或现场确认) |
+| 813–839 | [当轮限制与尚需业务决定的事项](open-issues.md) | [按业务域核实现行合同及待确认事项](../../../PROJECT_MEMORY.md) |
 
 迁移身份、失效资料指引和裁床领料状态已就地加注或修正，各页的固定提交可查看修订前文字。原机指纹回到对应版本追溯。

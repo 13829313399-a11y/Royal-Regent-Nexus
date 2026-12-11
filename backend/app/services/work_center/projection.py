@@ -16,8 +16,12 @@ def materialize(db, rows, *, legacy=False):
             continue
         evidence = {key: value for key, value in dict(row).items() if key != "can_act"}
         record = db.get(Entry, row["id"])
-        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        if record and record.evidence == evidence and record.lifecycle == row["lifecycle"]:
+        # Activity metadata alone does not create a new notification version.
+        content = {key: value for key, value in evidence.items() if key != "updated"}
+        digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if record and {key: value for key, value in record.evidence.items() if key != "updated"} == content and record.lifecycle == row["lifecycle"]:
+            if record.evidence != evidence:
+                record.evidence = evidence
             counts["unchanged"] += 1
             continue
         if record is None:

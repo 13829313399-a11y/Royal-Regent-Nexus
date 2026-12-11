@@ -286,7 +286,7 @@ npm run build
 npm run preview
 ```
 
-根构建会先校验助手帮助注册和 Tailwind 扫描边界，再完成 Vue 类型检查、Vite 构建及两个子工程构建。独立服务的运行配置、模型安装和生产发布不由前端预览替代。
+根构建会先校验 Tailwind 扫描边界，再完成 Vue 类型检查、Vite 构建及两个子工程构建。独立服务的运行配置、模型安装和生产发布不由前端预览替代。
 
 <p align="center">
   <picture>
@@ -303,7 +303,7 @@ npm run preview
 | `npm run typecheck:test` | 测试 TypeScript 工程检查 |
 | `npm run test:unit` | 主站 Vitest 测试 |
 | `npm run test:unit -- <测试路径>` | 定向回归 |
-| `npm run check:assistant-help` | 助手帮助注册检查 |
+| `npm run check:assistant-help` | 曜灵冻结维护期间可单独运行的帮助注册检查 |
 | `npm run check:tailwind-sources` | Tailwind 扫描边界检查 |
 | `npm run test:task-lifecycle` | 开发任务生命周期工具测试 |
 | `npm run build` | 完整前端与子工程构建 |
@@ -312,19 +312,7 @@ npm run preview
 
 ### Agent 协作与质量闭环
 
-```mermaid
-flowchart LR
-    A["需求与源码核对"] --> B["业务合同 / UI 简报"]
-    B --> C["分阶段实现"]
-    C --> D["定向测试与验收"]
-    D --> E["独立复核"]
-    E --> F["外部交叉审核"]
-    F --> G["知识沉淀与归档"]
-    E -. 返工 .-> C
-    F -. 返工 .-> C
-```
-
-开发者及 AI Agent 在修改项目前先阅读 [AGENTS.md](AGENTS.md) 和 [PROJECT_MEMORY.md](PROJECT_MEMORY.md)，按 [主题索引](docs/agent-routing/context-index.md) 查证实际实现。复杂或跨模块任务沿用 [任务生命周期](docs/agent-routing/task-lifecycle.md)，仅沉淀长期业务事实与有效技术约束。UI 变更遵循 [DESIGN.md](DESIGN.md) 和 [前端工作流](docs/frontend/WORKFLOWS.md)，按任务适用范围进行视觉验证与设计评审。
+按[开发约定](AGENTS.md)判断风险，从[业务地图](PROJECT_MEMORY.md)定位合同、实现与测试。重大界面按[设计指导](DESIGN.md)与[前端工作流](docs/frontend/WORKFLOWS.md)评审成品。高风险任务及需要交接、保留复杂证据的工作使用[任务工具](docs/agent-routing/task-lifecycle.md)。
 
 <p align="center">
   <picture>
@@ -338,9 +326,8 @@ flowchart LR
 | 文档 | 阅读目的 |
 | :--- | :--- |
 | [AGENTS.md](AGENTS.md) | 开发约定、验证、Git 与 Agent 规则 |
-| [PROJECT_MEMORY.md](PROJECT_MEMORY.md) | 现行业务事实、架构与安全边界 |
+| [PROJECT_MEMORY.md](PROJECT_MEMORY.md) | 业务域、现行合同、源码与定向回归 |
 | [DESIGN.md](DESIGN.md) | 品牌、布局、交互与设计质量 |
-| [主题索引](docs/agent-routing/context-index.md) | 按业务定位合同、源码与回归测试 |
 | [仓库地图](docs/agent-routing/repo-map.md) | 工程入口与实际可用命令 |
 | [任务生命周期](docs/agent-routing/task-lifecycle.md) | 开发任务、复核、验收与归档 |
 | [现网发布手册](docs/aliyun-docker-deploy.md) | Compose 组合、备份、冻结点、发布与回退 |

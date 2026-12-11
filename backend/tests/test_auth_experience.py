@@ -12,6 +12,73 @@ from test_password_reset_workflow import (
 )
 
 
+@pytest.mark.parametrize(("options", "hours"), [
+    ({}, 12), ({"keep_signed_in": False}, 12), ({"keep_signed_in": True}, 168),
+])
+def test_login_has_matching_fixed_cookie_and_server_deadlines(monkeypatch, options, hours):
+    with make_client(monkeypatch) as client:
+        auth = importlib.import_module("app.services.auth")
+        start = datetime.now().replace(microsecond=0)
+
+        class Clock(datetime):
+            current = start
+
+            @classmethod
+            def now(cls):
+                return cls.current
+
+        monkeypatch.setattr(auth, "datetime", Clock)
+        response = client.post("/api/auth/login", json={
+            "username": "admin", "password": ADMIN_TEST_PASSWORD, **options,
+        })
+        assert response.status_code == 200
+        cookie = response.headers["set-cookie"]
+        assert f"Max-Age={hours * 3600}" in cookie
+        assert "HttpOnly" in cookie and "SameSite=lax" in cookie
+        Clock.current = start + timedelta(hours=hours, seconds=-1)
+        last = client.get("/api/auth/me")
+        assert last.status_code == 200
+        assert "rr_session" not in last.headers.get("set-cookie", "")
+        Clock.current += timedelta(seconds=1)
+        assert client.get("/api/auth/me").status_code == 401
+
+
+def test_extended_login_requires_boolean_and_logout_invalidates_replayed_cookie(monkeypatch):
+    with make_client(monkeypatch) as client:
+        credentials = {"username": "admin", "password": ADMIN_TEST_PASSWORD}
+        for invalid in ("true", 1, 365, None):
+            assert client.post("/api/auth/login", json={
+                **credentials, "keep_signed_in": invalid,
+            }).status_code == 422
+        assert "rr_session" not in client.cookies
+        assert client.post("/api/auth/login", json={**credentials, "keep_signed_in": True}).status_code == 200
+        old = client.cookies["rr_session"]
+        assert client.post("/api/auth/logout").status_code == 204
+        assert "rr_session" not in client.cookies
+        client.cookies.set("rr_session", old)
+        assert client.get("/api/auth/me").status_code == 401
+
+
+def test_password_change_revokes_extended_sessions_and_issues_normal_cookie(monkeypatch):
+    with make_client(monkeypatch) as client:
+        create_user("extended-change")
+        credentials = {"username": "extended-change", "password": EMPLOYEE_PASSWORD, "keep_signed_in": True}
+        old = []
+        for _ in range(2):
+            assert client.post("/api/auth/login", json=credentials).status_code == 200
+            old.append(client.cookies["rr_session"])
+        changed = client.post("/api/auth/change-password", json={
+            "current_password": EMPLOYEE_PASSWORD, "new_password": NEW_PASSWORD, "confirm_password": NEW_PASSWORD,
+        })
+        assert changed.status_code == 200
+        assert "Max-Age=43200" in changed.headers["set-cookie"]
+        assert client.get("/api/auth/me").status_code == 200
+        for token in old:
+            client.cookies.clear()
+            client.cookies.set("rr_session", token)
+            assert client.get("/api/auth/me").status_code == 401
+
+
 def test_historical_long_password_can_complete_forced_change(monkeypatch):
     with make_client(monkeypatch) as client:
         uid = create_user("historical-long")

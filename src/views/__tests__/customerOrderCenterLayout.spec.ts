@@ -307,6 +307,51 @@ describe('customer order center static frontend', () => {
     expect(customerOrderApiMock.exportBuzzbeeBatch).not.toHaveBeenCalled()
   })
 
+  it('applies the selected BuzzBee ITEM category to save and to the original workbook download', async () => {
+    workbookApi.revisionSettings.mockResolvedValueOnce({ import_enabled: false, item_sheets: ['ITEM表-水枪', 'ITEM表-套装'] })
+    const wrapper = mount(CustomerOrderCenterWorkspace, { props: {
+      activeSection: 'import', factoryId: 'huaxing', factoryName: '华兴', integratedLedger: true,
+    } })
+    onTestFinished(() => wrapper.unmount())
+    customerOrderApiMock.previewBuzzbeeBatch.mockResolvedValueOnce({
+      customer_code: 'buzzbee', factory_id: 'huaxing', preview_fingerprint: 'po-intake', warnings: [],
+      rows: [{
+        id: 'buzzbee-row', status: 'warning', status_label: '有提醒', received_date: '2026-12-03', po_no: 'PO-1',
+        contract_no: 'CONTRACT-1', customer_name: 'BuzzBee', customer_country: 'BuzzBee', country: '',
+        product_no: 'ITEM-1', product_name_zh: '测试玩具', product_name_en: 'Test toy', quantity: '12',
+        units_per_carton: '6', carton_count: '2', item_sheet_name: '', source_po_file_name: 'PO.xlsx', lineage: {},
+        issues: [{
+          code: 'unmapped_item_sheet', field: 'item_sheet_name', message: '请核对分类',
+          severity: 'warning', can_edit: true, edit_field: 'buzzbee_item_lane', skip_key: 'item-choice',
+        }],
+      }],
+      summary: { total: 1, valid: 0, warning: 1, blocked: 0 }, output_file_name: 'schedule.xlsx',
+    })
+    await wrapper.get('[data-testid="customer-choice-buzzbee"]').trigger('click')
+    for (const [i, input] of wrapper.findAll('input[type=file]').entries()) {
+      Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['test'], i ? 'schedule.xlsx' : 'PO.xlsx')] })
+      await input.trigger('change')
+    }
+    await wrapper.findAll('button').find(b => b.text().includes('解析并进入预览'))!.trigger('click')
+    await flushPromises()
+    await wrapper.setProps({ activeSection: 'preview' })
+    const category = wrapper.findAll('select').find(select => select.find('option[value="ITEM表-套装"]').exists())!
+    await category.setValue('ITEM表-套装')
+    customerOrderLedgerApiMock.importConfirmed.mockResolvedValueOnce({
+      created_count: 1, existing_count: 0, schedule_sync: { initialized: true, added: 3, pending: 0, native_output_required: true },
+    })
+    customerOrderApiMock.exportBuzzbeeBatch.mockResolvedValueOnce({ blob: new Blob(['native']), fileName: 'native.xlsx' })
+    const button = wrapper.findAll('button').find(b => b.text() === '保存并下载排期')!
+    await button.trigger('click')
+    await flushPromises()
+    const overrides = [{ row_id: 'buzzbee-row', issue_key: 'item-choice', field: 'buzzbee_item_lane', value: 'ITEM表-套装' }]
+    const payload: FormData = customerOrderLedgerApiMock.importConfirmed.mock.calls[0]![1]
+    expect(JSON.parse(String(payload.get('schedule_item_choices')))).toEqual({ 'buzzbee-row': 'ITEM表-套装' })
+    expect(JSON.parse(String(payload.get('manual_overrides')))).toEqual(overrides)
+    expect(customerOrderApiMock.exportBuzzbeeBatch.mock.calls[0]?.[8]).toEqual(overrides)
+    expect(workbookApi.exportBlob).not.toHaveBeenCalled()
+  })
+
   it('saves once before download and retries only the failed export', async () => {
     const wrapper = await mountDickieExportPreview({ integratedLedger: true, withWarning: true })
     const actions = wrapper.get('[aria-label="本批订单操作"]')

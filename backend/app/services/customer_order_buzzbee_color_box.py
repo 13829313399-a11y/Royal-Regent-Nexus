@@ -188,13 +188,45 @@ def _insert_extension_column(workbook, sheet, start):
             page_break.id += 1
 
 
+def _hide_empty_duplicate_remark(sheet, column):
+    if any(c == column and (number != 3 and cell.value is not None
+                           or getattr(cell, "comment", None) is not None or getattr(cell, "hyperlink", None))
+           for (number, c), cell in sheet._cells.items()):
+        return
+    ranges = [*sheet.merged_cells.ranges, *(CellRange(table.ref) for table in sheet.tables.values())]
+    if any(area.min_col <= column <= area.max_col for area in ranges):
+        return
+
+    sheet.cell(3, column).value = None
+    # An Excel column dimension can cover U:W. Keep the source formatting of
+    # each segment while hiding only W and leaving every cell address in place.
+    letter = get_column_letter(column)
+    for key, dimension in list(sheet.column_dimensions.items()):
+        start = dimension.min or column_index_from_string(key)
+        end = dimension.max or start
+        if start <= column <= end:
+            del sheet.column_dimensions[key]
+            for left, right in ((start, column - 1), (column, column), (column + 1, end)):
+                if left <= right:
+                    part = copy(dimension)
+                    part.index = get_column_letter(left)
+                    part.min, part.max = left, right
+                    part.hidden = left == column or dimension.hidden
+                    sheet.column_dimensions[part.index] = part
+            return
+    sheet.column_dimensions[letter].hidden = True
+
+
 def _review_tail(workbook, sheet, column):
-    """Keep 彩盒编号/系列/备注 adjacent, retaining existing notes on insertion."""
+    """Keep 彩盒编号/系列 adjacent and reuse the review's remarks field."""
     from app.services.customer_order_unified import CustomerOrderUnifiedError, _normalized_header
     series = [cell.column for cell in sheet[3] if _normalized_header(cell.value) == "系列"]
     if len(series) > 1 or (series and series[0] != column + 1):
         raise CustomerOrderUnifiedError("BuzzBee 的“系列”应位于“彩盒编号”后一列，请先核对表头")
-    for offset, header in ((1, "系列"), (2, "备注")):
+    primary_remark = any(19 < cell.column < column and _normalized_header(cell.value) == "备注"
+                         for cell in sheet[3])
+    extensions = ((1, "系列"),) if primary_remark else ((1, "系列"), (2, "备注"))
+    for offset, header in extensions:
         destination = column + offset
         if _normalized_header(sheet.cell(3, destination).value) == header:
             if any(sheet.cell(3, destination).coordinate in area for area in sheet.merged_cells.ranges):
@@ -208,12 +240,15 @@ def _review_tail(workbook, sheet, column):
         cell = sheet.cell(3, destination, header)
         cell._style = copy(sheet.cell(3, column)._style)
         sheet.column_dimensions[get_column_letter(destination)].width = 22
+    trailing = sheet._cells.get((3, column + 2))
+    if primary_remark and trailing is not None and _normalized_header(trailing.value) == "备注":
+        _hide_empty_duplicate_remark(sheet, column + 2)
     if sheet.print_area:
         from openpyxl.worksheet.print_settings import PrintArea
         areas = PrintArea.from_string(sheet.print_area)
         for area in areas.ranges:
             if area.min_col <= 20 <= area.max_col:
-                area.max_col = max(area.max_col, column + 2)
+                area.max_col = max(area.max_col, column + extensions[-1][0])
         sheet.print_area = [str(area) for area in areas.ranges]
 
 
@@ -313,8 +348,7 @@ def prepare_review(workbook):
             key = _identity(sheet, number, (5, 8, 7))  # SO, full item, end customer
             if key:
                 sources[key].append(_code(sheet.cell(number, 20)))
-    # Original remarks (usually T) remain a source; the new trailing manual
-    # remarks field must not make that previously unique source ambiguous.
+    # The original remarks (usually T) are the source for historical packaging.
     remarks = [cell.column for cell in review[3]
                if 19 < cell.column < column and _normalized_header(cell.value) == "备注"]
     for number in range(4, _active_end(review)):
@@ -343,7 +377,7 @@ def prepare_review(workbook):
 
 def write_new_row(workbook, column, review_row, item_sheet, item_row, *, order_row=None, row=None):
     """A newly generated order links to its exact ITEM row, never another PO."""
-    from app.services.customer_order_unified import _fit_generated_text
+    from app.services.customer_order_unified import _fit_generated_text, _normalized_header
 
     review = workbook["正单评审表"]
     targets = [(item_sheet, item_row), (review, review_row)]
@@ -361,8 +395,10 @@ def write_new_row(workbook, column, review_row, item_sheet, item_row, *, order_r
         ref = f"'{name}'!T{item_row}"
         value = f'=IF(LEN({ref})=0,"",{ref})'
     _write(review, review_row, column, value)
-    for extra in (column + 1, column + 2):
-        _write(review, review_row, extra, None)
+    _write(review, review_row, column + 1, None)
+    trailing = review._cells.get((3, column + 2))
+    if trailing is not None and _normalized_header(trailing.value) == "备注":
+        _write(review, review_row, column + 2, None)
     # Restore the source's complete style, then grow only generated rows for
     # wrapped long text, including values behind exact-row summary formulas.
     for sheet, number in targets:

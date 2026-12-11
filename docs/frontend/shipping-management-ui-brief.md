@@ -1,4 +1,6 @@
-# 船务管理 · UI 设计简报
+# 船务管理早期原型简报（历史）
+
+以下是示例数据原型的范围及当时验收记录。当前五厂工作区已有真实后端，现行业务与回归入口见[船务管理](../project-memory/warehouse.md#shipping-management)。
 
 - 模块 / 路由：PMC / 仓管 · 船务管理，`/modules/pmc-warehouse/shipping-management`（`fullPage` 工作区）
 - 使用人群与上下文：船务员、船务主管、仓库文员；厂区固定为华兴、华登、华康 A、华康 B、华康 D，页面数据按当前厂区切换，不跨厂合并。

@@ -5,15 +5,20 @@ import { createPinia } from 'pinia'
 import { installUnauthorizedSessionHandler } from '@/lib/sessionExpiryHandler'
 import { router } from '@/router'
 import { installIdentitySync } from '@/lib/identitySync'
+import { installHomeWelcome } from '@/components/aurora/homeWelcome'
 
 const app = createApp(App)
 const pinia = createPinia()
 
 app.use(pinia)
+const stopWelcome = installHomeWelcome(router)
 app.use(router)
 installUnauthorizedSessionHandler(router, pinia)
 const stopIdentitySync = installIdentitySync(router, pinia)
-if (import.meta.hot) import.meta.hot.dispose(stopIdentitySync)
+if (import.meta.hot) {
+  import.meta.hot.dispose(stopIdentitySync)
+  import.meta.hot.dispose(stopWelcome)
+}
 
 // Resolve the initial session and factory before rendering the shared shell.
 void router.isReady().then(() => app.mount('#app')).catch(() => {

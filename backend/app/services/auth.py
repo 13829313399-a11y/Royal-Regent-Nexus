@@ -145,6 +145,7 @@ INTERNAL_QUOTE_P4_RELEASE_ROLE_PERMISSIONS = {
 DEFAULT_PASSWORD = "123456"
 PASSWORD_HASH_ITERATIONS = 160_000
 SESSION_HOURS = 12
+EXTENDED_SESSION_HOURS = 7 * 24
 MIN_SEED_ADMIN_PASSWORD_LENGTH = 12
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_FAILURE_WINDOW_MINUTES = 15
@@ -2775,7 +2776,9 @@ def complete_password_reset_claim(
     )
 
 
-def create_session(db: Session, user: AuthUser, request: Request | None = None) -> str:
+def create_session(
+    db: Session, user: AuthUser, request: Request | None = None, *, hours: int = SESSION_HOURS
+) -> str:
     from app.services.identity_policy import lock_mutation, fail
     user_id = user.id
     verified_hash = user.password_hash
@@ -2795,7 +2798,7 @@ def create_session(db: Session, user: AuthUser, request: Request | None = None) 
         status="active",
         ip_address=request.client.host if request and request.client else "",
         user_agent=request.headers.get("user-agent", "") if request else "",
-        expires_at=(datetime.now() + timedelta(hours=SESSION_HOURS)).strftime("%Y-%m-%d %H:%M:%S"),
+        expires_at=(datetime.now() + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S"),
         created_at=now_text(),
     )
     db.add(session)

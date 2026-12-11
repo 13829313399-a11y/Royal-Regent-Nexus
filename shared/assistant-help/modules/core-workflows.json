@@ -33,7 +33,7 @@
       },
       {
         "title": "核对源事项",
-        "description": "选择事项预览责任依据；已读不代表完成。",
+        "description": "查看为什么需要我、最新进展与流转经过。桌面自动预览保留首项的未读状态，业务完成由源单据确认。",
         "anchor_id": "work-center.list",
         "precondition": "在当前模块的对应页面，等待数据加载完成",
         "completion": "已定位并核对该区域；后续业务操作仍由你在原页面确认"
@@ -43,16 +43,16 @@
       {
         "path": "src/views/NotificationCenterView.vue",
         "symbol": "nc-filters",
-        "sha256": "e25e4952feed443801a754c1b0779fc5d434d98684f1125fcfac70eb40ea4b5d"
+        "sha256": "54e64f692330b398fafb12cb7816c54f49a9e6748fc5e2cb248bdd8b05be3b33"
       },
       {
         "path": "backend/app/services/work_center/service.py",
         "symbol": "actionable",
-        "sha256": "b829dd773dc874f736a79fb7f191fc53431fbb37861b51dfe80e018fcc73a802"
+        "sha256": "3777f7a35559cf976d2878f436cee314c14e3d7eb16beea66f592ef954f6cfed"
       }
     ],
     "knowledge_version": "2026.10.26-core-workflows-v1",
-    "verified_commit": "2065b2d8ed9a448b2f58afd28754703fd8823c56",
+    "verified_commit": "working-tree:39d9a365 work-center stage 3",
     "status": "verified"
   },
   {
@@ -174,16 +174,16 @@
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def amend",
-        "sha256": "9d73a6a3541bbfbc953943aba35fd1fe51f18e518ee5584d6bdc9ddd90fc62df"
+        "sha256": "383b7b0ba0b92abf7c17f54f3681276afd56de635f14cc620561ce5f3e9bde6a"
       },
       {
         "path": "backend/app/services/customer_order_ledger.py",
         "symbol": "def _apply_jakks_cancellation",
-        "sha256": "9d73a6a3541bbfbc953943aba35fd1fe51f18e518ee5584d6bdc9ddd90fc62df"
+        "sha256": "383b7b0ba0b92abf7c17f54f3681276afd56de635f14cc620561ce5f3e9bde6a"
       }
     ],
     "knowledge_version": "2026.12.02-order-source-review",
-    "verified_commit": "95bf2f87",
+    "verified_commit": "95bf2f87; 6f823d0f import-only ledger changes reviewed against shipment actions",
     "status": "verified"
   },
   {

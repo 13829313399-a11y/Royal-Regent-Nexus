@@ -80,6 +80,38 @@ def linked_rows(records, normalize_sku=True):
     return links
 
 
+def recoverable_history(incoming, existing, previous):
+    from .buzzbee_schedule_po import historical_key, matches, sku_family
+
+    prior_by_product = defaultdict(list)
+    for row in existing:
+        for cells in (row.cells, row.baseline):
+            key = historical_key(cells)
+            if key[3]:
+                prior_by_product[(row.sheet, sku_family(key[3]))].append(key)
+    links = linked_rows(incoming)
+    groups = defaultdict(list)
+    for record in incoming:
+        position = (record["sheet"], record["position"])
+        link = links.get(position)
+        if link:
+            groups[link].append(record)
+    recoverable = set()
+    for rows in groups.values():
+        if len(rows) != 3 or not {"order", "review"} <= {r["sheet"] for r in rows}:
+            continue
+        keys = [(r, historical_key(r["cells"])) for r in rows]
+        if any(not all(key[:2]) or (r["sheet"], r["identity"]) in previous or
+               any(key[:2] == prior[:2] or matches(key, prior)
+                   for prior in prior_by_product[(r["sheet"], sku_family(key[3]))])
+               for r, key in keys):
+            continue
+        # This is a complete, independently identified existing order in the
+        # source workbook, so import all three rows together or leave it alone.
+        recoverable.update((r["sheet"], r["position"]) for r in rows)
+    return recoverable
+
+
 def adopt_uploaded_layout(db, book, existing, incoming, layout, content, filename, revision, report):
     """Reuse physical IDs and PO receipts when replacing the Excel envelope is lossless."""
     def locator(sheet, identity, position):
@@ -87,20 +119,39 @@ def adopt_uploaded_layout(db, book, existing, incoming, layout, content, filenam
     previous = defaultdict(list)
     for row in existing:
         previous[locator(row.sheet, row.identity, row.position)].append(row)
-    incoming_keys = Counter(locator(r["sheet"], r["identity"], r["position"]) for r in incoming)
-    if any(len(rows) != 1 or incoming_keys[key] != 1 for key, rows in previous.items()):
-        return False
+    incoming_by_key = defaultdict(dict)
+    for record in incoming:
+        key = locator(record["sheet"], record["identity"], record["position"])
+        incoming_by_key[key][record["position"]] = record
+    matched = {}
+    for key, rows in previous.items():
+        candidates = incoming_by_key.get(key, {})
+        if len(rows) == len(candidates) == 1:
+            matched[(key, next(iter(candidates)))] = rows[0]
+            continue
+        # Duplicate identities cannot be reassigned. An unchanged set at the
+        # same physical addresses does not make other rows unsafe to restore.
+        if book.id != BOOK_ID or len(rows) != len(candidates) or set(candidates) != {r.position for r in rows}:
+            return False
+        for row in rows:
+            cells = candidates[row.position]["cells"]
+            if book.layout[row.sheet]["columns"] != layout[row.sheet]["columns"] or any(
+                    not same(cell(row, field), cells.get(field, excel.EMPTY)) for field in row.cells.keys() | cells.keys()):
+                return False
+            matched[(key, row.position)] = row
+    recovered = recoverable_history(incoming, existing, previous) if book.id == BOOK_ID else set()
     registered = {r.identity for r in existing if r.identity}
     pairs = []
     skipped = []
     for record in incoming:
         key = locator(record["sheet"], record["identity"], record["position"])
-        matches = previous.get(key)
-        if not matches and (incoming_keys[key] > 1 or record["sheet"] in book.layout or
-                            (record["identity"] and record["identity"] not in registered)):
+        row = matched.get((key, record["position"]))
+        if row is None and (record["sheet"], record["position"]) not in recovered and (
+                len(incoming_by_key[key]) > 1 or record["sheet"] in book.layout or
+                (record["identity"] and record["identity"] not in registered)):
             skipped.append(record)
             continue
-        pairs.append((record, matches[0] if matches else None))
+        pairs.append((record, row))
     # Under the book write lock, park positions before moving or swapping two rows.
     db.execute(update(Row).where(Row.book_id == book.id).values(position=-Row.position)
                .execution_options(synchronize_session=False))
@@ -109,7 +160,7 @@ def adopt_uploaded_layout(db, book, existing, incoming, layout, content, filenam
         spec = layout[record["sheet"]]
         spec.setdefault("excluded_positions", []).append(record["position"])
         key = locator(record["sheet"], record["identity"], record["position"])
-        kind = "ambiguous" if incoming_keys[key] > 1 else "unmatched"
+        kind = "ambiguous" if len(incoming_by_key[key]) > 1 else "unmatched"
         report[kind] += 1
         if len(report["issues"]) < 100:
             report["issues"].append(dict(kind=kind, sheet=spec["label"], row=record["position"], field=""))

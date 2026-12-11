@@ -66,3 +66,7 @@ python tools/factory-trial-delivery/verify_delivery.py /absolute/delivery
 后端测试分别在独立进程加载各自 `app`，不能把两套后端放进同一次 pytest 导入。交付检查在临时解压副本运行宿主机 Python，不修改 ZIP，也不冒充 Windows 原生执行。
 
 在 macOS 上通过的 API、组件、类型与构建测试不能替代 Windows 原生运行、浏览器视觉验收或实际金山导入。交付说明必须明确这些待现场核对项。GitHub 源码更新也不代表服务器已经部署；此构建不操作生产服务器。
+
+## 独立试用实例与原生验收
+
+Windows 独立订单试用包固定厂区及客户，业务记录仅在本包 `data` 中。Win7 SP1/Win10 x86 运行环境另提供 `OPEN.vbs`（随包 pythonw，无控制台）与 `START.cmd` 两个入口；前者关闭程序窗口时退出本机服务。两者共用数据与实例锁，重复打开先验证后端实例；浏览器缓存按后端实例隔离，后端退出回收其自有浏览器。宿主机测试和 PE 静态检查不能替代 Windows 原生验收。

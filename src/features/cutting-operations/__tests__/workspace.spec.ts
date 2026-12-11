@@ -24,6 +24,34 @@ const button=(name:string)=>wrapper.findAll('button').find(b=>b.text()===name)!
 beforeEach(()=>{vi.resetAllMocks()})
 afterEach(()=>{wrapper?.unmount();vi.useRealTimers()})
 describe('cutting read-only workspaces',()=>{
+  it('opens the exact daily report and plan for read-only users and labels writing actions by permission',async()=>{
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:[{...task.data[0]!,
+      daily_document_id:'original-daily-report',reasons:['已结束业务日未填报','物料及前置条件待实际核定']}]})
+    wrapper=mount(TaskBoard,{props:{reporting:true,cards:true,actionable:true,permissions:['read']},global:{plugins:[router]}})
+    await flushPromises()
+    const links=(label:string)=>wrapper.findAll('a').filter(a=>a.text()===label).map(a=>router.resolve(a.attributes('href')!))
+    const reports=links('查看日报')
+    expect(reports).toHaveLength(2)
+    for(const report of reports){
+      expect(report.path).toBe('/modules/production/cutting/reporting')
+      expect(report.query).toMatchObject({factory:'huakang-c',line_id:'line-1',day:'2026-10-10',task_day:'2026-10-10',
+        focus_kind:'report',focus_id:'original-daily-report',reporting_view:'records'})
+      expect(report.query).not.toHaveProperty('quick_report')
+    }
+    expect(links('查看排期')[0]).toMatchObject({path:'/modules/production/cutting/planning',query:{
+      line_id:'line-1',day:'2026-10-10',plan_action:'readiness'}})
+    for(const label of ['填数','补填当日日报','核定执行条件'])expect(links(label)).toHaveLength(0)
+
+    await wrapper.setProps({permissions:['read','report_write']})
+    expect(links('填数')[0]?.query).toMatchObject({quick_report:'1',focus_id:'original-daily-report'})
+    expect(links('补填当日日报')).toHaveLength(1)
+    expect(links('查看排期')).toHaveLength(1)
+
+    await wrapper.setProps({permissions:['read','plan_write']})
+    expect(links('查看日报')).toHaveLength(2)
+    expect(links('核定执行条件')).toHaveLength(1)
+  })
+
   it('offers acceptance handling and sends stale historical tasks to review instead of quick filling',async()=>{
     const base=task.data[0]!
     vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,stats:{...task.stats,waiting_acceptance:1},data:[
@@ -748,7 +776,7 @@ describe('cutting read-only workspaces',()=>{
 
   it('splits exception actions and retains the result day and correct reporting view',async()=>{
     vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:task.data.map(r=>({...r,reasons:['外发收回待验收','已结束业务日未填报','计划依据已变更','物料及前置条件待实际核定']}))})
-    wrapper=mount(TaskBoard,{global:{plugins:[router]}});await flushPromises()
+    wrapper=mount(TaskBoard,{props:{permissions:['read','report_write','plan_write']},global:{plugins:[router]}});await flushPromises()
     await wrapper.get('input[type=date]').setValue('2026-10-19')
     const link=(name:string)=>wrapper.findAll('a').find(a=>a.text()===name)!.attributes('href')
     expect(link('收回与验收')).toContain('reporting_view=external')
@@ -758,7 +786,7 @@ describe('cutting read-only workspaces',()=>{
     expect(router.resolve(link('复核计划')).query).toMatchObject({focus_kind:'task',focus_id:'task-1'})
     const readiness=router.resolve(link('核定执行条件'))
     expect(readiness.path).toBe('/modules/production/cutting/planning')
-    expect(readiness.query).toEqual({factory:'huakang-c',line_id:'line-1',month:'2026-10',day:'2026-10-10'})
+    expect(readiness.query).toEqual({factory:'huakang-c',line_id:'line-1',month:'2026-10',day:'2026-10-10',plan_action:'readiness'})
   })
   it('refreshes inventory after a write without clearing its filters',async()=>{
     vi.mocked(workspaceApi.inventory).mockResolvedValue({...empty,units:{}})
@@ -795,7 +823,7 @@ describe('cutting read-only workspaces',()=>{
     wrapper=mount(TaskBoard,{global:{plugins:[router]}});await flushPromises()
     expect(wrapper.text()).toContain('51')
     await wrapper.get('input[type=date]').setValue('2026-10-19')
-    const link=wrapper.findAll('a').find(a=>a.text()==='填数／查看')!
+    const link=wrapper.findAll('a').find(a=>a.text()==='查看日报')!
     expect(link.attributes('href')).toContain('day=2026-10-10')
     await button('下一页').trigger('click');await flushPromises()
     expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({page:2}))

@@ -45,6 +45,30 @@ beforeEach(()=>{
 })
 afterEach(()=>{wrapper?.unmount();vi.restoreAllMocks()})
 
+it.each([false,true])('opens the readiness order with the task date and respects deliberate focus changes (%s)',async moveFocus=>{
+  const path='/modules/production/cutting/planning'
+  const router=createRouter({history:createMemoryHistory(),routes:[
+    {path,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
+  ]})
+  const request=deferred<CuttingOrder>()
+  vi.mocked(ordersApi.read).mockReturnValueOnce(request.promise)
+  const query={factory:'huakang-c',line_id:'line-1',day:'2026-11-19',month:'2026-11'}
+  await router.push({path,query:{...query,plan_action:'readiness'}})
+  wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs:{...stubs,CuttingLocationNotice:false,CuttingPlanningMetrics:true}}})
+  await flushPromises()
+  const search=wrapper.get<HTMLInputElement>('input[name="order_q"]').element
+  if(moveFocus)search.focus()
+  request.resolve(order);await flushPromises()
+  expect(ordersApi.read).toHaveBeenCalledWith('line-1')
+  const heading=wrapper.findAll('h2').find(el=>el.text()==='ORDER-1 · ITEM')!
+  expect(document.activeElement).toBe(moveFocus?search:heading.element)
+  expect(wrapper.get('time[datetime="2026-11-19"]').element.parentElement?.textContent).toContain('订单 ORDER-1 · 任务业务日期')
+  expect(wrapper.text()).not.toContain('返回该月核对')
+  expect(wrapper.find('[data-cutting-focused]').exists()).toBe(false)
+  await router.push({path,query});await flushPromises()
+  expect(wrapper.text()).toContain('返回该月核对')
+})
+
 it('opens every workbench total with its matching ledger scope and the last applied search',async()=>{
   const base='/modules/production/cutting'
   const router=createRouter({history:createMemoryHistory(),routes:[

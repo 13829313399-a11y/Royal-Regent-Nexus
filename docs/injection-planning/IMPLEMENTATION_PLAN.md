@@ -91,8 +91,8 @@ P1 分四步验收。先固定工作树/退役保护、四厂入口与 IAM 投�
 
 工程验证：定向 pytest（新增 tests/injection_planning/ 等实际路径，含数据库并发与 PostgreSQL），保留既有退役/迁移/啤办/IAM测试；前端 npm run test:unit -- 实际测试路径、npm run typecheck:app、npm run typecheck:test、npm run build（按当前包提供的实际命令）；真实浏览器按项目规则。P0定义数据量与测试机配置：建议用真实76机规模附近及10k需求/大量班次合成负载，记录首屏、搜索、求解、导入峰值内存及交互延迟，验收目标由实测基线和岗位共同确认；避免将未测性能写为承诺。所有失败/阻塞单列。
 
-## 6. Codex 执行约束与交接
+## 6. 执行与交接
 
-每阶段独立工作区/任务，先确认HEAD/未提交文件、依据、计划和范围；复杂高风险使用 high-risk 或 high-risk-ui profile，遵循 [task lifecycle](../agent-routing/task-lifecycle.md) 和 [task-closeout](../../.agents/skills/task-closeout/SKILL.md)。先实现再真实验证，独立review、design-review（适用）、cross-review；未执行不能记PASS。不为通过测试删弱退役或授权保护；独立评审与现场验收不是同一件事。每阶段记录实际文件、命令和输出、基线/候选、迁移副本、浏览器截图（适用）、不足和下一阶段入口。文档、代码、测试及实际业务证据分别维护，现行规则变更原位更新并同步项目记忆。生产发布、正式导入、Git提交/推送/PR均需用户明确范围，不由本文自动授权。
+排产属于 R2。按[根开发约定](../../AGENTS.md)和[任务证据协议](../agent-routing/task-lifecycle.md)保留候选、定向风险验证、独立技术复核及适用的真实 UI 证据。退役边界与鉴权回归继续验证；现场签认、生产部署、正式导入与 Git 操作按当次授权执行。
 
 A01–A14 是分阶段的产品与现场验收矩阵。P0 的源码核查、原件结构取证与现有退役回归仅作基线，不能代替 P1–P5 的功能验收。每项记录来源、实际环境、待核岗位、影响与放行条件；核实前只开发/验证不依赖该参数的部分。

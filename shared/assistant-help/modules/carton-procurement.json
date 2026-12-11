@@ -55,7 +55,7 @@
       {
         "path": "src/router/index.ts",
         "symbol": "carton-supplier-management",
-        "sha256": "3ffbf6f9a4fa787302adc4177f4a450b8fae9d39e9994ba84728da7b1fdac703"
+        "sha256": "f6e34d9a16c18772adf52685cc0673a7940aec65ac90b267619a67d7df1aa889"
       },
       {
         "path": "backend/app/services/carton_customer_assignment.py",
@@ -549,7 +549,7 @@
       }
     ],
     "knowledge_version": "2026-12-08-schedule-display-and-withdrawal",
-    "verified_commit": "Carton acceptance, returns and attachments reviewed on 078b1459. Schedule batch entry and per-order dates reviewed in worktree based on a65713d7. Router-only invoice factory guard reviewed on 95bf2f87 worktree; carton route unchanged. Schedule closure source reviewed on the candidate based on 4be1d598.",
+    "verified_commit": "Carton acceptance, returns and attachments reviewed on 078b1459. Schedule batch entry and per-order dates reviewed in worktree based on a65713d7. Router-only invoice factory guard reviewed on 95bf2f87 worktree; carton route unchanged. Schedule closure source reviewed on the candidate based on 4be1d598. Collaboration capsule routing reviewed in working tree 39d9a365; carton routes retain their permission checks.",
     "status": "verified"
   }
 ]

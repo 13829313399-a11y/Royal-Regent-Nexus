@@ -9,6 +9,7 @@ import { crossFactoryItems, moduleHealth, overviewMetrics } from '@/data/enterpr
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkCenterStore } from '@/stores/workCenter'
+import { workCenterApi } from '@/api/workCenter'
 import { entry, snap } from '@/features/work-center/__tests__/fixtures'
 import { revealTarget } from '@/features/assistant/anchors'
 import { commandKey, auroraKey } from '@/components/aurora/scope'
@@ -68,6 +69,34 @@ describe('dashboard surfaces and data boundaries', () => {
     expect(show).toHaveBeenCalledWith(wrapper.get('.st-find').element)
     expect(wrapper.get('.av-foot a').attributes('href')).toBe('/notifications')
     expect(wrapper.get('.av-examples h2').text()).toContain('非实时数据')
+  })
+  it('shows the action, object, latest progress and unfiltered shortcuts without marking anything read', async () => {
+    const patch = vi.spyOn(workCenterApi, 'patch')
+    const { center } = await openDashboard()
+    const row = {
+      ...entry('kk'), module: 'position_reviews', title: '核对岗位与权限', stage_label: '核对岗位与权限',
+      updated_at: '2026-09-28T01:45:00Z',
+      latest_activity: { kind: 'comment' as const, actor_name: '张工', summary: '张工 补充了岗位说明', occurred_at: '2026-09-28T01:45:00Z' },
+    }
+    const snapshot = snap([row, entry('more')])
+    Object.assign(snapshot.summary, { recent_activity_total: 4, info_unread_total: 1, waiting_total: 2 })
+    center.bell = snapshot
+    await nextTick()
+    const first = wrapper.get('.av-tasks li:first-child')
+    expect(first.get('strong').text()).toBe('核对岗位与权限 · kk')
+    expect(first.text().match(/核对岗位与权限/g)).toHaveLength(1)
+    expect(first.get('small').text()).toContain('华康C → 华康A')
+    expect(first.get('small').text()).toContain('张工 补充了岗位说明')
+    expect(first.get('time').text()).toBe('15 分钟前')
+    expect(first.get('time').attributes('title')).toContain('2026-09-28 09:45:00')
+    expect(wrapper.findAll('.av-focus-shortcuts a').map(link => [link.text(), link.attributes('href')])).toEqual([
+      ['今日进展 4', '/notifications?view=activity'],
+      ['未读知会 1', '/notifications?view=info&unread=1'],
+      ['我在等待 2', '/notifications?view=waiting'],
+    ])
+    await wrapper.get('.st-rest').trigger('click')
+    expect(patch).not.toHaveBeenCalled()
+    expect(center.bell.items[0]?.personal.read_state).toBe('unread')
   })
   it('keeps all four original labels, literal values, details and distinct noninteractive icons', async () => {
     await openDashboard()

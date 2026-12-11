@@ -4,12 +4,15 @@ from __future__ import annotations
 from collections import Counter
 import re
 
+from .order_workbook_font import BUZZBEE_NEW_ROW_COLOR
+
 CUSTOMERS = {'seasons', 'zuru', 'buzzbee', 'dickie', 'caixing', 'edu', '360', 'yinhui', 'disney', 'maxx', 'shushupapa', 'barter'}
 TARGET_TEMPLATE = 'HEYUAN_BUSINESS_UNIFIED_HUAXING_V2'
 BUZZBEE_SHEETS = ('ITEM表-子弹枪', 'ITEM表-水枪', 'ITEM表-套装', 'ITEM表-公仔')
 DICKIE_EXTRA = '恐龙蛋口水车Iteam表'
 ADVISORY_CUSTOMERS = {'dickie', 'seasons', 'maxx', 'shushupapa', 'barter'}
 DUPLICATE_CODES = {'duplicate_reference', 'existing_order_line', 'duplicate_batch_order_line', 'duplicate_existing_order'}
+DUPLICATE_MARKS = DUPLICATE_CODES | {'duplicate_order_warning'}
 
 
 def apply_advisory_policy(rows):
@@ -60,14 +63,14 @@ def _extension_column(sheet, header, *, after=19):
     return column
 
 
-def _mark_generated_row(sheet, number, *, duplicate=False, blue=False, last_column=None):
+def _mark_generated_row(sheet, number, *, duplicate=False, blue=False, blue_color='FF0000FF', last_column=None):
     if not duplicate and not blue:
         return
     from copy import copy
     from openpyxl.styles import Font
     from openpyxl.formatting.rule import FormulaRule
     from openpyxl.utils import get_column_letter
-    color = 'FFFF0000' if duplicate else 'FF0000FF'
+    color = 'FFFF0000' if duplicate else blue_color
     last_column = last_column or sheet.max_column
     for column in range(1, last_column + 1):
         cell = sheet.cell(number, column)
@@ -607,9 +610,17 @@ def export_advisory_rows(workbook, rows, message):
         number = slots[name][index]
         unified._write_item_row(workbook[name], number, row)
         workbook[name].cell(number, 29, message).data_type = 's'
+        buzzbee = row.get('_huaxing_customer') == 'buzzbee'
+        duplicate = any(i.get('code') in DUPLICATE_MARKS for i in row['issues'])
+        if buzzbee:
+            _mark_generated_row(workbook[name], number, duplicate=duplicate, blue=True, blue_color=BUZZBEE_NEW_ROW_COLOR)
         for summary in ('接单表', '正单评审表'):
-            unified._write_summary_row(workbook[summary], slots[summary][index], row,
-                                      item_row=number, item_sheet=workbook[name])
+            summary_sheet = workbook[summary]
+            summary_row = slots[summary][index]
+            unified._write_summary_row(summary_sheet, summary_row, row, item_row=number, item_sheet=workbook[name])
+            if buzzbee:
+                _mark_generated_row(summary_sheet, summary_row, duplicate=duplicate,
+                                    blue=True, blue_color=BUZZBEE_NEW_ROW_COLOR)
 
 
 def export_rows(workbook, rows):
@@ -743,12 +754,13 @@ def export_rows(workbook, rows):
                 workbook[title].cell(number, 16).number_format = '#,##0.00#####'
                 workbook[title].cell(number, 17).value = f'=IF(OR(LEN(J{number})=0,LEN(P{number})=0),"",ROUND(J{number}*P{number},2))'
                 workbook[title].cell(number, 17).number_format = '#,##0.00'
-        duplicate = any(i.get('code') in DUPLICATE_CODES | {'duplicate_order_warning'} for i in row.get('issues', []))
-        blue = row.get('_huaxing_customer') == 'dickie'
-        _mark_generated_row(workbook[name], item_row, duplicate=duplicate, blue=blue)
+        duplicate = any(i.get('code') in DUPLICATE_MARKS for i in row.get('issues', []))
+        blue = row.get('_huaxing_customer') in {'dickie', 'buzzbee'}
+        blue_color = BUZZBEE_NEW_ROW_COLOR if row.get('_huaxing_customer') == 'buzzbee' else 'FF0000FF'
+        _mark_generated_row(workbook[name], item_row, duplicate=duplicate, blue=blue, blue_color=blue_color)
         for summary in ('接单表', '正单评审表'):
             summary_row = grouped_handles[index][summary].row if grouped_handles is not None else slots[summary][index]
-            _mark_generated_row(workbook[summary], summary_row, duplicate=duplicate, blue=blue)
+            _mark_generated_row(workbook[summary], summary_row, duplicate=duplicate, blue=blue, blue_color=blue_color)
             from .customer_order_prices import write_source_amounts
             write_source_amounts(workbook[summary], summary_row, row)
         # Some supplied EDU reserved rows have a broken price lookup anchor.

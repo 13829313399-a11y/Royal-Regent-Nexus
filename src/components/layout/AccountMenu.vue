@@ -23,6 +23,7 @@ import { useDialogFocus } from '@/composables/useDialogFocus'
 import { acquireBodyScrollLock, type BodyScrollLockRelease } from '@/lib/bodyScrollLock'
 import { getApiErrorMessage } from '@/lib/http'
 import { useAuthStore } from '@/stores/auth'
+import { logoutToLogin } from '@/lib/postLoginRedirect'
 
 withDefaults(defineProps<{
   compact?: boolean
@@ -289,12 +290,9 @@ async function handleLogout() {
 
   isLoggingOut.value = true
   try {
-    await authStore.logout()
-  } catch {
-    authStore.clearSession()
+    await logoutToLogin(router, authStore)
   } finally {
     isMenuOpen.value = false
-    await router.replace({ name: 'login', query: { logged_out: '1' } })
     isLoggingOut.value = false
   }
 }

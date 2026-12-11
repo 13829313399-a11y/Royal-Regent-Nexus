@@ -1,0 +1,72 @@
+/* Confine light to the cover. The search control, task list and navigation stay usable. */
+html body .app-shell[data-home-experience='aurora-v5'] .st-board .welcome-cover {
+  & .welcome-halo, & .welcome-light {
+    position: absolute;
+    pointer-events: none;
+    opacity: 0;
+  }
+  & .welcome-halo {
+    inset: 0;
+    background: radial-gradient(ellipse 45% 95% at 76% 52%, #57ffbc66, #17b78230 47%, transparent 85%);
+  }
+  & .welcome-light {
+    inset: -28% auto -28% 40%;
+    width: 43%;
+    transform: skewX(-26deg);
+    mix-blend-mode: screen;
+    background: linear-gradient(90deg, transparent, #43e6ad13 27%, #81ffcd47 46%, #dbfff997 49%,
+      #b1ffe744 50%, #5ee7c11c 55%, #caffef38 59%, transparent 78%);
+    mask-image: linear-gradient(transparent, black 38% 63%, transparent);
+  }
+  & .welcome-trace {
+    position: absolute;
+    inset: 13%;
+    border-radius: 50%;
+    background: conic-gradient(transparent 200deg, #55efae44 235deg, #aeffe1 270deg, transparent 271deg);
+    mask: radial-gradient(closest-side, transparent calc(100% - 2px), black calc(100% - 1px));
+    opacity: 0;
+  }
+  & header > div:first-child { max-width: 100%; min-width: 0; }
+  & header > div:first-child > div:first-child > span:first-child {
+    display: block;
+    width: 22px;
+    height: 1px;
+    background: #85d5b7;
+  }
+  & header > div:first-child > div:first-child > span:last-child {
+    color: #a8e1cd;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: .06em;
+    white-space: pre-wrap;
+  }
+  & h1 {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 620;
+    letter-spacing: -.025em;
+    line-height: 1.32;
+  }
+  & header p { color: #d2e4dd; white-space: pre-wrap; }
+}
+
+@container dashboard-page (max-width: 680px) {
+  html body .app-shell[data-home-experience='aurora-v5'] .st-board .welcome-cover {
+    & .dn-seal { width: 43%; height: auto; left: 79%; top: 43%; }
+    & header { max-width: 60%; }
+    & header > div:first-child > div:first-child > span:first-child { display: none; }
+    & header > div:first-child > div:first-child > span:last-child { font-size: 11px; letter-spacing: .02em; }
+    & h1 {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      white-space: normal;
+      text-wrap: balance;
+      overflow-wrap: anywhere;
+      font-size: clamp(23px, 5.7cqw, 32px);
+    }
+    & header p { font-size: 12px; line-height: 1.65; }
+  }
+}

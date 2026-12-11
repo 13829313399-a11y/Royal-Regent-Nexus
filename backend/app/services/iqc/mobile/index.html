@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="only light">
+<title>IQC · 来料验货与评估</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:only light;background:#fff;--ink:#202124;--quiet:#62656b;--light:#e7e8eb;--blue:#0060cc}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:white;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Helvetica Neue","PingFang SC","Microsoft YaHei",sans-serif}
+button,select,summary{font:inherit;color:inherit;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+button{border:0;cursor:pointer;background:none}
+[hidden]{display:none!important}.app{isolation:isolate;position:relative;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;width:100%}
+#scorePaging{position:absolute;inset:0;z-index:-1;display:flex}
+#scorePaging .advance{flex:1;padding:0}
+.top,.question,.results{width:min(100%,540px);margin-inline:auto;padding-inline:24px}.top,.question{pointer-events:none}
+.top{padding-top:max(14px,env(safe-area-inset-top));display:grid;grid-template-columns:48px 1fr auto;align-items:center;gap:8px}
+.back{pointer-events:auto;width:46px;height:46px;border-radius:50%;background:#f4f4f6;display:grid;place-items:center}.back:disabled{color:#b1b3b8;background:#f8f8f9;cursor:default}
+.back svg{width:20px;height:20px}.select-wrap{justify-self:start;position:relative;max-width:100%;pointer-events:auto}.select-wrap:after{content:"⌄";position:absolute;right:1px;top:9px;color:var(--quiet);pointer-events:none}
+select{max-width:100%;min-height:44px;font-weight:650;font-size:14px;appearance:none;border:0;padding:0 18px 0 4px;background:transparent;cursor:pointer}
+.counter{font-variant-numeric:tabular-nums;font-size:14px;color:var(--quiet);white-space:nowrap}.counter strong{color:var(--ink)}
+.track{grid-column:1/-1;display:flex;gap:4px;margin-top:8px}.track i{height:3px;border-radius:2px;background:var(--light);flex:1}.track i.done{background:#767b83}.track i.active{background:var(--blue)}
+.question{flex:1;display:flex;flex-direction:column;align-items:center;text-align:center;padding-bottom:max(26px,env(safe-area-inset-bottom));user-select:none}
+.center{margin-block:auto;width:100%;padding:24px 0 15px}.micro{margin:0;color:var(--quiet);font-size:12px;letter-spacing:.08em}.name{max-width:18em;margin:10px auto 16px;font-size:clamp(23px,5.5vw,32px);line-height:1.32;letter-spacing:-.035em;text-wrap:balance}
+.number{display:inline-block;font-size:clamp(98px,18svh,158px);letter-spacing:-.075em;line-height:1;font-weight:560;font-variant-numeric:tabular-nums;padding-right:.075em}
+.caption{color:var(--quiet);font-size:14px;margin-top:7px;font-variant-numeric:tabular-nums}
+.criteria{display:inline-block;max-width:100%;pointer-events:auto;margin-top:7px;text-align:left;color:var(--quiet);font-size:13px}.criteria summary{cursor:pointer;text-align:center;list-style:none;color:var(--blue);min-height:44px;padding:10px}.criteria summary::-webkit-details-marker{display:none}.criteria summary:after{content:" ﹀";font-size:10px}.criteria[open] summary:after{content:" ﹀";display:inline-block;transform:rotate(180deg)}
+.criteria ul{margin:0;padding:0;list-style:none}.criteria li{display:flex;justify-content:space-between;gap:12px;border-top:1px solid var(--light);padding:5px 0}.criteria b{white-space:nowrap}.criteria p{font-size:12px;margin:7px 0 0}
+.adjust{display:flex;gap:clamp(22px,8vw,50px);padding:12px 0 0}.step{pointer-events:auto;border-radius:50%;width:72px;height:72px;display:grid;place-items:center;background:#f0f1f3;user-select:none}.step svg{width:25px;height:25px}.step:disabled{color:#b4b7bd;background:#f7f7f8;cursor:default}
+.results{padding-top:clamp(25px,8vh,85px);padding-bottom:32px}.results h1{font-size:30px;margin:6px 0}.sum{font-size:82px;line-height:1.2;letter-spacing:-.06em;font-weight:600}.results h2{font-size:17px;margin:28px 0 6px}.deductions{list-style:none;padding:0;margin:0}.deductions li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--light)}.deductions small{display:block;color:var(--quiet)}.deductions b{color:var(--blue);white-space:nowrap}.source{padding-top:26px;color:var(--quiet);font-size:12px;line-height:1.65}.empty{color:var(--quiet);font-size:14px}
+.sr{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden;white-space:nowrap}
+.entry{width:min(100%,500px);margin:0 auto;padding:clamp(28px,8vh,70px) 24px 30px}.entry h1{margin:6px 0 22px;font-size:30px}.entry label{display:block;margin:15px 0 5px;font-weight:650}.entry input,.entry textarea{display:block;width:100%;padding:11px 12px;font:inherit;background:#fafafa;color:var(--ink);border:1px solid #cdd0d5;border-radius:9px}.entry textarea{resize:vertical}.entry button,.reselect{min-height:44px;color:var(--blue)}.entry button[type=submit]{width:100%;background:var(--ink);color:white;border-radius:12px;font-weight:600}.match{margin:12px 0;color:var(--quiet);font-size:13px}.match button{display:block;text-align:left;text-decoration:underline}.context{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--quiet);font-size:13px}.context span,#resultContext{overflow-wrap:anywhere}.reselect{pointer-events:auto;flex:none}.storage{width:min(100%,540px);padding:6px 24px;margin:auto;color:#85450c;font-size:13px}
+@media(min-height:850px){.question{padding-bottom:max(7vh,env(safe-area-inset-bottom))}}
+@media(max-height:620px){.name{margin:5px auto 8px}.center{padding:12px 0 4px}.number{font-size:90px}.step{width:58px;height:58px}.question{padding-bottom:max(12px,env(safe-area-inset-bottom))}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<link rel="stylesheet" href="./intake.css">
+<link rel="stylesheet" href="./photo-viewer.css">
+<link rel="stylesheet" href="./supplier-archive.css">
+<link rel="stylesheet" href="./qc-photo-text.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="cameraIcon" viewBox="0 0 24 24"><path d="M4 7h3.4L9 4h6l1.6 3H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="4"/></symbol>
+  <symbol id="albumIcon" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><circle cx="8" cy="9" r="1" fill="currentColor"/><path d="m3 17 5-5 3 3 5-6 5 6"/></symbol>
+</svg>
+<main class="app" inert>
+  <section class="entry" id="home" hidden>
+    <header>
+      <span class="home-kicker">IQC</span>
+      <h1>来料验货</h1>
+      <p>登记来料、记录现场问题，完成本次评分。</p>
+    </header>
+    <div class="flow-actions">
+      <button class="score-action" id="newEvaluation">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>登记本次来料
+      </button>
+      <a class="archive-link" href="./records.html">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>查询供应商档案
+      </a>
+    </div>
+    <details id="pendingWork" hidden>
+      <summary>草稿箱 <span id="draftCount"></span></summary>
+      <div id="pendingList"></div>
+    </details>
+  </section>
+  <nav id="flowNav" aria-label="评价步骤" hidden><button id="flowHome">‹ 首页</button><strong id="stepTitle"></strong></nav>
+  <section class="supplier-archive" id="scoreArchive" aria-label="供应商档案" hidden>
+    <nav class="nav"><a href="./records.html">‹ 供应商档案</a></nav><div id="scoreArchiveBody"></div>
+  </section>
+  <section class="entry intake" id="entry" hidden>
+    <header class="entry-header">
+      <div id="saveState" hidden role="status" aria-live="polite"><svg viewBox="0 0 24 24" aria-hidden="true"><path/></svg><span></span><button type="button" hidden>重试</button></div>
+    </header>
+    <div class="entry-body">
+      <div class="intake-scroll">
+        <div class="supplier-field">
+          <label for="supplier">供应商名称</label>
+          <input id="supplier" maxlength="120" autocomplete="off" enterkeyhint="done" placeholder="首次填全称，已登记可搜关键字">
+          <div id="suggestions" class="choices" aria-label="按最近登记排序的供应商"></div>
+        </div>
+        <label for="arrivalDate">来料日期</label><input id="arrivalDate" type="date">
+        <h2>来料单</h2>
+        <div id="receiptList" class="photos"></div>
+      </div>
+      <div class="photo-actions">
+        <button type="button" id="takeReceipt" class="camera">
+          <svg aria-hidden="true"><use href="#cameraIcon"/></svg>
+          拍摄来料单
+        </button>
+        <button type="button" id="pickReceipt">
+          <svg aria-hidden="true"><use href="#albumIcon"/></svg>
+          从相册选
+        </button>
+      </div>
+    </div>
+    <div class="flow-actions">
+      <button class="primary" id="toNotes" aria-label="下一步：验货记录">下一步<span>：验货记录</span></button>
+    </div>
+  </section>
+  <section class="entry intake" id="memo" hidden>
+    <nav class="memo-tools" aria-label="随手记操作">
+      <button id="toReceipt"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>基本信息</button>
+       <details id="memoMore"><summary aria-label="更多随手记操作">⋯</summary><div>
+          <button type="button" id="deleteIssue" hidden>删除当前随手记</button>
+       </div></details>
+       <button type="button" id="openReport" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m-4 4 4-4 4 4M7 10H5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1h-2"/></svg>分享报告</button>
+    </nav>
+    <div class="intake-scroll">
+      <header class="memo-title"></header>
+      <p id="memoContext"><span id="memoSupplier"></span><span id="memoDate"></span><span id="memoItems"></span></p>
+      <details id="legacyScores" hidden><summary>历史评分（原表）</summary><div id="legacyValues"></div></details>
+      <div id="issueNotebook" class="fold-lines"></div>
+      <div class="note-paper" id="notePaper">
+        <label for="noteText" id="noteLabel">验货随手记（选填）</label>
+        <textarea id="noteText" rows="4" placeholder="品名/料号：&#10;问题记录："></textarea>
+        <div id="issueList" class="photos" role="group" aria-label="本条问题的照片"></div>
+        <div class="paper-tools">
+          <button type="button" id="attachIssue"><svg aria-hidden="true"><use href="#cameraIcon"/></svg>加照片 <small id="issueCount"></small></button>
+          <button type="button" id="nextIssue" hidden>记下一条<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6"/></svg></button>
+        </div>
+      </div>
+      <div id="followingIssues" class="fold-lines"></div>
+      <details id="ungrouped" hidden><summary>历史现场照片 · 未分组</summary><div class="photos" id="ungroupedPhotos"></div></details>
+    </div>
+    <div class="flow-actions">
+      <div id="memoSubmit">
+        <button type="button" id="saveMemo">稍后评分</button>
+        <button type="button" class="primary" id="scoreNow">去评分</button>
+      </div>
+      <div id="writingActions" hidden><button id="endWriting">完成编辑</button></div>
+    </div>
+  </section>
+  <input id="cameraFile" type="file" accept="image/*" capture="environment" hidden>
+  <input id="albumFiles" type="file" accept="image/*" multiple hidden>
+  <dialog id="photoSource" aria-labelledby="sourceTitle"><form method="dialog">
+    <header><h2 id="sourceTitle" tabindex="-1" autofocus>加照片</h2><button>取消</button></header>
+    <button type="button" id="takeIssue">拍照</button><button type="button" id="pickIssue">从相册选</button>
+    <button type="button" id="photoFolder" hidden>另存拍摄原图到文件夹…</button>
+    <button type="button" id="stopPhotoFolder" hidden>停止另存到文件夹</button>
+    <small id="folderStatus" role="status"></small>
+  </form></dialog>
+  <div class="storage" id="feedback" role="status" hidden></div>
+  <div id="scorePaging" hidden>
+    <button id="previousBlank" class="advance" tabindex="-1" aria-label="上一项"></button>
+    <button id="advance" class="advance" tabindex="-1" aria-label="下一项"></button>
+  </div>
+  <header class="top" id="top" hidden>
+    <button class="back" id="back" aria-label="上一项">‹</button><strong id="runningTotal"></strong>
+    <button id="nextField" class="counter" aria-label="下一项"><span id="counter"></span> <span aria-hidden="true">›</span></button>
+    <div id="track" class="track" aria-hidden="true"></div>
+    <div class="context"><button class="reselect" id="chooseArrival">‹ 验货记录</button><span id="context"></span><button class="reselect" id="discardScore">取消评分</button></div>
+  </header>
+  <section id="question" class="question" hidden aria-label="供应商评分">
+    <div class="center">
+      <h1 class="name"><button id="criterion" aria-expanded="false" aria-controls="basis"></button></h1>
+      <p id="basis" class="hint" hidden></p>
+      <div class="rating-line"><button id="minus" class="step" aria-label="扣一分">−</button><output id="score" class="number"></output><button id="plus" class="step" aria-label="恢复一分">+</button></div>
+      <p id="scoreMax" class="caption"></p>
+      <button id="unrated" class="rating-link"></button>
+      <div id="scoreEvidence" class="evidence-slot" inert></div>
+    </div>
+    <p id="pagingHint" class="micro"></p>
+  </section>
+  <section id="results" class="results" hidden>
+    <header class="result-nav"><button id="resultBack">‹ 返回修改</button></header>
+    <p id="resultSupplier"></p>
+    <div class="score-summary" aria-live="polite"><small id="summaryLabel"></small><div><strong id="summaryPoints"></strong> <span id="summaryMax"></span></div><p id="resultTitle"></p></div>
+    <p id="totalLoss"></p><ul id="ratingRows" aria-label="各项评分"></ul>
+    <p id="resultMeta"></p><p class="micro" id="version"></p>
+    <p id="resultHint" class="hint"></p><button id="submitRating" class="score-action"></button>
+  </section>
+  <div id="live" class="sr" aria-live="polite" aria-atomic="true"></div>
+</main>
+<dialog id="rateDialog" aria-labelledby="rateTitle">
+  <div class="rate-head"><h2 id="rateTitle" tabindex="-1" autofocus>补评</h2><button id="cancelRate" type="button">取消</button></div>
+  <p id="rateContext"></p>
+  <div id="rateFields"></div><p id="rateError" role="alert" hidden></p>
+  <button id="finishScore" type="button">确认评分</button>
+</dialog>
+<dialog id="supplierDialog" aria-labelledby="supplierHeading" aria-describedby="supplierQuestion">
+  <form method="dialog">
+    <h2 id="supplierHeading" tabindex="-1" autofocus>未找到这家供应商</h2>
+    <p id="supplierQuestion">按「<strong id="supplierFullName"></strong>」这个全称登记？</p>
+    <div><button value="edit">返回修改</button><button value="confirm">确认全称</button></div>
+  </form>
+</dialog>
+<dialog id="reportDialog" aria-labelledby="reportTitle">
+  <header><strong id="reportTitle" tabindex="-1" autofocus>分享报告</strong><button type="button" id="closeReport">关闭</button></header>
+  <div id="reportSheet">
+    <div id="reportContent" class="report-content"></div>
+  </div>
+  <p id="reportInfo" role="status"></p>
+  <textarea id="reportText" aria-label="完整报告文字" readonly hidden></textarea>
+  <footer>
+    <button type="button" id="downloadAll" class="report-primary">下载图片</button>
+    <button type="button" id="copyReport" aria-live="polite">复制完整说明</button>
+  </footer>
+</dialog>
+<script src="./session.js"></script>
+<script src="./suppliers.js"></script>
+<script src="./inspection-notes.js"></script>
+<script src="./supplier-detail.js"></script>
+<script src="./scoring.js"></script>
+<script src="./qc-photo-shapes.js"></script>
+<script src="./photos.js"></script>
+<script src="./draft-store.js"></script>
+<script src="./draft-sync.js"></script>
+<script src="./intake.js"></script>
+<script src="./report.js"></script>
+</body>
+</html>

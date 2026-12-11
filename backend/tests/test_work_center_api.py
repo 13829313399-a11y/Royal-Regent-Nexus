@@ -3,7 +3,7 @@ import importlib
 from urllib.parse import quote
 from test_auth_api import make_client, ADMIN_TEST_PASSWORD
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, func, text
 import pytest
 
@@ -34,6 +34,24 @@ def login(client):
     return response.json()["id"]
 
 
+def snapshot_page(client, **params):
+    response = client.get("/api/work-center/snapshot", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def all_pages(fetch, **params):
+    items, cursor = [], None
+    for _ in range(30):
+        page = fetch(**params, **({"cursor": cursor} if cursor else {}))
+        items.extend(page["items"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            assert len({item["id"] for item in items}) == len(items)
+            return items
+    pytest.fail("游标未在预期页数内结束")
+
+
 def applicant(db, models, uid, factory="huakang-a"):
     # A real pending person, not an application attached to the global admin.
     db.add(models.AuthUser(id=uid, username=uid, display_name="测试申请人", status="pending",
@@ -52,7 +70,7 @@ def test_identity_is_info_and_personal_read_does_not_write_old_notification(monk
         auth = importlib.import_module("app.models.auth")
         with dbm.SessionLocal() as db:
             db.add(auth.SystemNotification(id="identity-test", type="identity_changed", target_user_id=user_id,
-                                           title="任职更新", created_at="2026-09-28 10:00:00"))
+                                           title="任职更新", message="工程部任职已生效", created_at="2026-09-28 10:00:00"))
             db.commit()
         response = client.get("/api/work-center/snapshot?view=info")
         assert response.status_code == 200, response.text
@@ -61,6 +79,9 @@ def test_identity_is_info_and_personal_read_does_not_write_old_notification(monk
         assert data["summary"]["info_unread_total"] == 1
         item = data["items"][0]
         assert item["actions"][0]["mode"] == "refresh_identity"
+        assert item["updated_at"] == "2026-09-28T02:00:00+00:00"
+        assert item["latest_activity"] == {"summary": "工程部任职已生效", "actor_name": None,
+                                          "occurred_at": item["updated_at"], "kind": "status"}
         response = client.patch(f'/api/work-center/entries/{quote(item["id"], safe="")}/user-state',
                                 json={"observed_content_version": item["content_version"]})
         assert response.status_code == 200, response.text
@@ -321,6 +342,9 @@ def test_password_reset_approved_waiting_not_actionable(monkeypatch):
         assert data["summary"]["waiting_total"] == 1
         assert data["items"][0]["can_act_now"] is False
         entry = data["items"][0]
+        assert entry["updated_at"] == "2026-09-28T02:00:00+00:00"
+        assert entry["latest_activity"]["actor_name"] == "系统管理员"
+        assert "原浏览器" in entry["latest_activity"]["summary"]
         assert client.patch(f'/api/work-center/entries/{quote(entry["id"], safe="")}/user-state', json={"following": False, "state_version": 0}).status_code == 200
         assert client.get("/api/work-center/snapshot?view=waiting").json()["summary"]["waiting_total"] == 0
         with dbm.SessionLocal() as db:
@@ -479,7 +503,8 @@ def test_position_facts_keep_personal_decision_and_priority(monkeypatch):
         login(client)
         dbm, svc = services()
         auth = importlib.import_module("app.models.auth")
-        position = importlib.import_module("app.models.position_review").PositionReview
+        models = importlib.import_module("app.models.position_review")
+        position = models.PositionReview
         with dbm.SessionLocal() as db:
             uid = applicant(db, auth, "qa-position")
             db.get(auth.AuthUser, uid).status = "active"
@@ -494,16 +519,28 @@ def test_position_facts_keep_personal_decision_and_priority(monkeypatch):
         pending, = snap["items"]
         assert pending["summary"] == "申报岗位：工程主管（原：工程员）"
         assert pending["priority"] == "high" and "等待超过 3 天" in pending["priority_reasons"]
+        assert pending["latest_activity"]["summary"] == "员工自报：工程员 → 工程主管"
+        assert pending["latest_activity"]["actor_name"] == "测试申请人"
         assert {"label": "发起方式", "value": "员工自报"} in pending["details"]
         assert snap["facets"]["modules"] == [{"id": "position_reviews", "label": "岗位核对", "count": 1}]
         with dbm.SessionLocal() as db:
             review = db.get(position, "p")
             review.status, review.review_comment, review.revision = "returned", "请补充任职日期", 2
+            review.updated_at = "2026-12-08T07:30:00Z"
+            db.add(models.PositionReviewEvent(id="position-returned", review_id="p", revision=2, actor_id="user-admin",
+                event_type="returned", after_json="{}", comment=review.review_comment, created_at=review.updated_at))
             db.commit()
             result, = svc.snapshot(db, actor(uid), view="info")["items"]
             assert result["summary"] == "请补充任职日期" and result["priority"] == "normal"
             assert {"label": "核对意见", "value": "请补充任职日期"} in result["details"]
+            assert result["updated_at"] == "2026-12-08T07:30:00+00:00"
+            assert result["latest_activity"] == {"summary": "退回了岗位核对：请补充任职日期", "actor_name": "系统管理员",
+                                                 "occurred_at": result["updated_at"], "kind": "status"}
+            assert svc.events(db, actor(uid), result["id"])["items"][0]["actor_name"] == "系统管理员"
             assert not svc.snapshot(db, actor("another-person"), view="info")["items"]
+            with pytest.raises(Exception) as error:
+                svc.events(db, actor("another-person"), result["id"])
+            assert error.value.status_code == 404
 
 
 def test_shipment_facts_and_supplier_search_are_factory_scoped(monkeypatch):
@@ -531,6 +568,43 @@ def test_shipment_facts_and_supplier_search_are_factory_scoped(monkeypatch):
             assert {"label": "明细项数", "value": "1"} in item["details"]
             assert snap["facets"]["factories"][0]["count"] == 1
             assert svc.snapshot(db, reader, q="乙方纸业")["facets"] == {"factories": [], "modules": []}
+
+
+def test_shipment_latest_activity_joins_receipt_and_deduplicates_reversal(monkeypatch):
+    with make_client(monkeypatch):
+        dbm, svc = services()
+        models = importlib.import_module("app.models.carton_procurement")
+        portal = importlib.import_module("app.models.carton_supplier_portal")
+        reader = actor(department="pmc-warehouse", permissions=("carton_procurement:read",
+                       "carton_procurement:receipt_write", "carton_procurement:inventory_write"))
+        with dbm.SessionLocal() as db:
+            db.add(models.CartonSupplier(id="qa-carton", supplier_code="qa-carton", factory_id="huakang-a", supplier_name="甲方纸业",
+                        created_at="2026-12-01", updated_at="2026-12-01"))
+            db.flush()
+            db.add(models.CartonReceipt(id="receipt-a", factory_id="huakang-a", receipt_no="receipt-a", delivery_note_no="note-a",
+                        delivery_date="2026-12-01", supplier_id="qa-carton", supplier_name_snapshot="甲方纸业", status="REVERSED",
+                        created_by="user-admin", created_at="2026-12-01", updated_at="2026-12-02"))
+            db.flush()
+            db.add(portal.SupplierShipment(id="shipment-a", factory_id="huakang-a", supplier_id="qa-carton", delivery_note_no="note-a",
+                delivery_date="2026-12-01", request_id="ship-a", fingerprint="test", created_by="warehouse",
+                created_at="2026-12-01T01:00:00Z", receipt_id="receipt-a"))
+            for identifier, factory, entity_type, entity_id, event_type, when, actor_name, detail in (
+                ("receipt-reversal", "huakang-a", "carton_receipt", "receipt-a", "RECEIPT_REVERSED", "2026-12-02T02:00:00Z", "仓管甲", {}),
+                ("ship-reversal", "huakang-a", "supplier_shipment", "shipment-a", "SUPPLIER_SHIPMENT_RECEIPT_REVERSED",
+                 "2026-12-02T10:00:00+08:00", "仓管甲", {"receipt_id": "receipt-a", "reason": "数量核对有误"}),
+                ("cross-factory", "huakang-b", "supplier_shipment", "shipment-a", "SUPPLIER_SHIPMENT_RECEIVED", "2026-12-09T09:00:00Z", "禁止泄漏", {}),
+                ("other-entity", "huakang-a", "carton_order", "shipment-a", "SUPPLIER_SHIPMENT_RECEIVED", "2026-12-09T09:00:00Z", "禁止泄漏", {}),
+            ):
+                db.add(models.CartonAuditEvent(id=identifier, factory_id=factory, entity_type=entity_type, entity_id=entity_id,
+                    event_type=event_type, actor_user_id="user-admin", actor_name=actor_name, created_at=when, detail_json=json.dumps(detail)))
+            db.commit()
+            item, = svc.snapshot(db, reader, view="activity", module="carton_supplier")["items"]
+            assert item["updated_at"] == "2026-12-02T02:00:00+00:00"
+            assert item["latest_activity"] == {"summary": "验收已冲销，等待更正：数量核对有误", "actor_name": "仓管甲",
+                                              "occurred_at": item["updated_at"], "kind": "status"}
+            history = svc.events(db, reader, item["id"])["items"]
+            assert [row["id"] for row in history] == ["shipment_audit:ship-reversal", "shipment_created:shipment-a"]
+            assert history[-1]["summary"] == "供应商送货单已发出"
 
 
 def test_identity_approval_reads_only_changes_linked_to_this_recipient(monkeypatch):
@@ -566,3 +640,233 @@ def test_identity_approval_reads_only_changes_linked_to_this_recipient(monkeypat
             branches = list(registry.identity_queries(db, reader))
             assert len(branches) == 2 and calls == [({"identity-linked"}, {uid})]
             assert db.execute(branches[1]).mappings().one()["entity_id"] == "approval-this"
+
+
+def test_activity_view_includes_recent_closures_and_respects_all_filters(monkeypatch):
+    with make_client(monkeypatch) as client:
+        uid = login(client)
+        dbm, svc = services()
+        auth = importlib.import_module("app.models.auth")
+        wc = importlib.import_module("app.models.work_center")
+        clock = datetime(2026, 12, 10, 4, tzinfo=timezone.utc)
+        monkeypatch.setattr(svc, "now", lambda: clock)
+        with dbm.SessionLocal() as db:
+            a = applicant(db, auth, "activity-a")
+            b = applicant(db, auth, "activity-b", "huakang-b")
+            for name, user_id, factory, updated in (
+                ("recent", a, "huakang-a", clock - timedelta(hours=24)),
+                ("closure-edge", a, "huakang-a", clock - timedelta(days=20)),
+                ("closure-old", a, "huakang-a", clock - timedelta(days=21)),
+                ("old-active", b, "huakang-b", clock - timedelta(days=53)),
+            ):
+                db.add(auth.AuthRegistrationRequest(id=name, user_id=user_id, username=f"activity-{name}",
+                    factory_id=factory, department="engineering", submitted_at="2026-09-01 10:00:00", updated_at=updated.isoformat()))
+            db.add(auth.AuthPasswordResetRequest(id="activity-reset", user_id=uid, username="activity-reset", status="approved",
+                reviewer_user_id=uid, approved_at="2026-12-10T03:00:00Z", expires_at="2099-01-01 00:00:00", issue_count=1,
+                factory_id="huakang-a", department="engineering"))
+            for name, target in (("visible", uid), ("archived", uid), ("someone-else", a)):
+                db.add(auth.SystemNotification(id=name, type="identity_changed", target_user_id=target,
+                    title="任职更新", message=f"任职知会 {name}", created_at="2026-12-10T02:00:00Z"))
+            db.commit()
+            for name, age in (("closure-edge", timedelta(days=14)), ("closure-old", timedelta(days=14, seconds=1))):
+                db.get(auth.AuthRegistrationRequest, name).status = "approved"
+                db.commit()
+                entry = db.get(wc.WorkCenterEntry, f"account_requests:{name}:registration:1")
+                entry.resolved_at = clock - age
+            db.add(wc.WorkCenterUserState(user_id=uid, employment_epoch=1, entry_id="identity:archived:identity_changed:1", archived_at=clock))
+            db.add(wc.WorkCenterUserState(user_id=uid, employment_epoch=1, entry_id="identity:visible:identity_changed:1", read_version=1))
+            db.commit()
+
+        def fetch(**params):
+            return snapshot_page(client, view="activity", **params)
+
+        page = fetch(limit=2)
+        assert {key: page["summary"][key] for key in ("actionable_total", "waiting_total", "info_total", "info_unread_total",
+                "history_recent_total", "recent_activity_total")} == {
+            "actionable_total": 2, "waiting_total": 1, "info_total": 1, "info_unread_total": 0,
+            "history_recent_total": 1, "recent_activity_total": 3,
+        }
+        assert page["query"]["filtered_total"] == 5
+        assert {facet["id"]: facet["count"] for facet in page["facets"]["modules"]} == {"account_requests": 4, "identity": 1}
+        assert [item["id"].split(":")[1] for item in all_pages(fetch, limit=2)] == [
+            "activity-reset", "visible", "recent", "closure-edge", "old-active"]
+        scoped = fetch(factory_scope="huakang-a", module="account_requests")
+        assert scoped["query"]["filtered_total"] == 3 and scoped["summary"] == page["summary"]
+        assert {facet["id"]: facet["count"] for facet in scoped["facets"]["factories"]} == {"huakang-a": 3, "huakang-b": 1}
+        assert fetch(q="activity-recent", due="none", unread_only=True)["query"]["filtered_total"] == 1
+        assert fetch(module="identity", unread_only=True)["items"] == []
+        assert fetch(due="none")["query"]["filtered_total"] == 4
+        assert fetch(due="overdue")["items"] == []
+        assert {item["id"].split(":")[1] for item in snapshot_page(client, view="history")["items"]} == {
+            "archived", "closure-old", "closure-edge"}
+
+
+def test_snapshot_sort_handles_deadlines_snooze_and_ties_across_pages(monkeypatch):
+    with make_client(monkeypatch) as client:
+        uid = login(client)
+        dbm, svc = services()
+        models = importlib.import_module("app.models.internal_quote")
+        api = importlib.import_module("app.api.work_center")
+        user = actor(uid, permissions=("internal_quote:read", "internal_quote:engineering_edit"))
+        monkeypatch.setattr(api, "get_current_user", lambda request, db: user)
+        clock = datetime(2026, 12, 10, 4, tzinfo=timezone.utc)
+        monkeypatch.setattr(svc, "now", lambda: clock)
+        with dbm.SessionLocal() as db:
+            for name, due, opened, updated in (
+                ("overdue-first", "2026-12-08", "2026-12-05", "2026-12-09"),
+                ("overdue-second", "2026-12-09", "2026-12-02", "2026-12-08"),
+                ("due-today", "2026-12-10", "2026-11-10", "2026-12-07"),
+                ("fresh-a", "", "2026-11-01", "2026-12-10T10:00:00+08:00"),
+                ("fresh-z", "", "2026-11-01", "2026-12-10T02:00:00Z"),
+                ("future", "2026-12-11", "2026-11-02", "2026-12-06"),
+                ("old", "", "2026-10-18", ""),
+                ("snoozed", "2026-12-07", "2026-11-01", "2026-12-10 11:00:00"),
+            ):
+                db.add(new_quote(models.InternalQuote, name, module_version="v2", target_date=due, created_at=opened, updated_at=updated))
+                db.add(models.InternalQuoteSection(id=f"section-{name}", quote_id=name, department="engineering", department_name="工程部", status="draft"))
+            db.commit()
+        first = snapshot_page(client, limit=20)
+        snoozed = next(item for item in first["items"] if item["reference_label"] == "snoozed")
+        url = f'/api/work-center/entries/{quote(snoozed["id"], safe="")}/user-state'
+        assert client.patch(url, json={"state_version": 0, "snoozed_until": (clock + timedelta(hours=1)).isoformat()}).status_code == 200
+
+        def fetch(**params):
+            return snapshot_page(client, **params)
+
+        labels = lambda items: [item["reference_label"] for item in items]
+        smart = ["overdue-first", "overdue-second", "due-today", "fresh-a", "fresh-z", "future", "old", "snoozed"]
+        latest = ["snoozed", "fresh-z", "fresh-a", "overdue-first", "overdue-second", "due-today", "future", "old"]
+        oldest = ["snoozed", "overdue-first", "overdue-second", "due-today", "future", "old", "fresh-a", "fresh-z"]
+        assert labels(fetch()["items"]) == smart
+        assert labels(all_pages(fetch, sort="smart", limit=2)) == smart
+        assert labels(all_pages(fetch, sort="latest", limit=2)) == latest
+        assert labels(all_pages(fetch, sort="oldest", limit=2)) == oldest
+        assert labels(all_pages(fetch, view="activity", sort="oldest", limit=2)) == latest
+        for old_sort, new_sort in (("smart", "latest"), ("latest", "smart")):
+            cursor = fetch(sort=old_sort, limit=2)["next_cursor"]
+            assert client.get("/api/work-center/snapshot", params={"sort": new_sort, "cursor": cursor}).status_code == 409
+        assert client.get("/api/work-center/snapshot", params={"sort": "newest"}).status_code == 422
+        first = fetch(sort="smart", limit=2)
+        clock += timedelta(days=1)
+        rest = fetch(sort="smart", limit=20, cursor=first["next_cursor"])
+        assert labels(first["items"] + rest["items"]) == smart
+        assert rest["summary"]["snoozed_total"] == 0
+
+
+def test_molding_activity_with_source_timeline_and_unauthorized_event_request(monkeypatch):
+    with make_client(monkeypatch) as client:
+        uid = login(client)
+        dbm, svc = services()
+        models = importlib.import_module("app.models.molding_sample")
+        wc = importlib.import_module("app.models.work_center")
+        api = importlib.import_module("app.api.work_center")
+        permissions = ("molding_sample:read", "molding_sample:edit_draft")
+        viewer = actor(uid, permissions=permissions)
+        monkeypatch.setattr(api, "get_current_user", lambda request, db: viewer)
+        with dbm.SessionLocal() as db:
+            db.add(models.MoldingSampleOrder(id="m-activity", factory_id="huakang-a", product_name="活动啤办单",
+                date="2026-12-01", status="已驳回", created_at="2026-12-01T01:00:00Z", updated_at="2026-12-03T01:00:00.123456Z"))
+            db.add(models.MoldingSampleProblem(id="m-problem", factory_id="huakang-a", order_id="m-activity", description="飞边",
+                reported_by="啤机甲", created_at="2026-12-02 08:00:00"))
+            for identifier, when, before, after, action, reason in (
+                ("audit-submit", "2026-12-02T01:00:00Z", "草稿", "待审核", "提交审核", ""),
+                ("audit-problem", "2026-12-02 11:00:00", "生产中", "生产中", "生产问题处理", "飞边 -> 待处理"),
+                ("audit-reject", "2026-12-03T01:00:00.123456Z", "待审核", "已驳回", "审核驳回", "请补胶料规格"),
+            ):
+                db.add(models.MoldingSampleAuditLog(id=identifier, order_id="m-activity", action=action, actor_name="工程主管",
+                    from_status=before, to_status=after, created_at=when, reason=reason))
+            db.commit()
+            entry_id = db.scalar(select(wc.WorkCenterEntry.id).where(wc.WorkCenterEntry.evidence["stage"].as_string() == "rework"))
+            db.add(wc.WorkCenterEvent(id="wc-extra", entry_id=entry_id, source_event_key="qa-event",
+                    occurred_at=datetime(2026, 12, 3, 1, 0, 0, 123456, tzinfo=timezone.utc), event_kind="status", safe_summary="源单据需要补充资料"))
+            db.commit()
+            assert svc.snapshot(db, viewer, module="molding")["query"]["filtered_total"] == 2
+
+        data = snapshot_page(client, module="molding")
+        rework = next(item for item in data["items"] if item["stage_code"] == "rework")
+        problem = next(item for item in data["items"] if item["stage_code"].startswith("problem:"))
+        assert rework["updated_at"] == "2026-12-03T01:00:00.123456+00:00"
+        assert rework["latest_activity"] == {"summary": "工程主管 将状态从「待审核」变更为「已驳回」：请补胶料规格",
+            "actor_name": "工程主管", "occurred_at": rework["updated_at"], "kind": "status"}
+        assert rework["stage_label"] == rework["title"] and rework["why_me"]
+        assert problem["updated_at"] == "2026-12-02T03:00:00+00:00"
+        assert problem["latest_activity"]["summary"] == "将生产问题标记为待处理"
+        url = f'/api/work-center/entries/{quote(rework["id"], safe="")}/events'
+
+        def fetch(**params):
+            response = client.get(url, params=params)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        timeline = all_pages(fetch, limit=1)
+        assert [item["id"] for item in timeline] == ["wc-extra", "molding_audit:audit-reject", "molding_audit:audit-problem", "molding_audit:audit-submit"]
+        assert timeline[0]["occurred_at"] == timeline[1]["occurred_at"] == rework["updated_at"]
+        assert timeline[1]["actor_name"] == "工程主管" and "请补胶料规格" in timeline[1]["summary"]
+        viewer = actor(uid, "huakang-b", permissions=permissions)
+        assert client.get(url).status_code == 404
+        hidden = snapshot_page(client, view="activity", module="molding", selected_id=rework["id"])
+        assert hidden["items"] == [] and hidden["selected_entry_state"] == {"id": rework["id"], "state": "unavailable"}
+
+
+def test_quote_activity_uses_section_times_and_only_enriches_authorized_page(monkeypatch):
+    from sqlalchemy import event
+
+    with make_client(monkeypatch) as client:
+        uid = login(client)
+        dbm, svc = services()
+        models = importlib.import_module("app.models.internal_quote")
+        auth = importlib.import_module("app.models.auth")
+        reader = actor(uid, permissions=("internal_quote:read", "internal_quote:engineering_edit", "internal_quote:timeline_read"))
+        with dbm.SessionLocal() as db:
+            for name, factory in (("quote-public", "huakang-a"), ("quote-older", "huakang-a"), ("quote-hidden", "huakang-b")):
+                db.add(new_quote(models.InternalQuote, name, factory_id=factory, module_version="v2", updated_at="2026-12-01T02:00:00Z"))
+                filled = "2026-12-03T07:00:00+08:00" if name == "quote-public" else "2026-12-01 11:00:00"
+                db.add(models.InternalQuoteSection(id=f"section-{name}", quote_id=name, department="engineering", department_name="工程部", status="rejected",
+                    filled_at=filled, filled_by="工程甲", updated_at="2026-12-02T12:00:00Z",
+                    reviewed_at="2026-12-03T01:00:00Z" if name == "quote-public" else "", reviewed_by="部门审核甲", review_comment="补齐模具明细"))
+                db.add(models.InternalQuoteAuditLog(id=f"audit-{name}", quote_id=name, factory_id=factory, department="engineering", actor_id=uid,
+                    actor_name="审核甲" if name != "quote-hidden" else "其他厂人员", action="reject", created_at="2026-12-03T01:00:00Z",
+                    reason="补齐模具明细", detail="不在工作台响应中暴露的原始审计字段"))
+            db.add_all([
+                auth.SystemNotification(id="quote-notice", target_user_id=uid, type="internal_quote", target_factory_id="huakang-a",
+                    title="报价审核结果", message="整批报价已通过", created_at="2026-12-04T01:00:00Z",
+                    payload_json=json.dumps({"quote_id": "quote-public", "event": "whole_quote_approved"})),
+                auth.SystemNotification(id="quote-broadcast", target_permission="customer_price:import_internal_quote", type="internal_quote",
+                    target_factory_id="huakang-a", target_department="sales-business", title="报价成果可导入", message="限业务部读取的正文",
+                    created_at="2026-12-04T01:00:00Z", payload_json=json.dumps({"quote_id": "quote-public", "event": "customer_price_artifact_available"})),
+            ])
+            db.commit()
+
+            queries = []
+
+            def capture(conn, cursor, statement, parameters, context, executemany):
+                if "AS business_events" in statement:
+                    queries.append(parameters)
+
+            event.listen(dbm.engine, "before_cursor_execute", capture)
+            try:
+                snap = svc.snapshot(db, reader, view="todo", sort="latest", limit=1)
+            finally:
+                event.remove(dbm.engine, "before_cursor_execute", capture)
+            item, = snap["items"]
+            assert snap["query"]["filtered_total"] == 2
+            assert item["reference_label"] == "quote-public" and item["updated_at"] == "2026-12-02T23:00:00+00:00"
+            department = importlib.import_module("app.services.internal_quote").SECTION_NAMES["engineering"]
+            assert item["latest_activity"] == {"summary": f"审核甲 驳回了{department}报价：补齐模具明细", "actor_name": "审核甲",
+                "occurred_at": "2026-12-03T01:00:00+00:00", "kind": "status"}
+            assert len(queries) == 1
+            params = queries[0].values() if isinstance(queries[0], dict) else queries[0]
+            assert "quote-public" in params and "quote-older" not in params and "quote-hidden" not in params
+            timeline = svc.events(db, reader, item["id"])["items"]
+            assert len([row for row in timeline if "补齐模具明细" in row["summary"]]) == 1
+            assert all("原始审计字段" not in row["summary"] for row in timeline)
+            notices = svc.snapshot(db, reader, view="info")["items"]
+            notice = next(item for item in notices if item["title"] == "报价审核结果")
+            broadcast = next(item for item in notices if item["title"] == "报价成果可导入")
+            assert broadcast["latest_activity"]["summary"] == "报价成果可导入"
+            assert notice["latest_activity"]["summary"] == "整批报价已通过"
+            assert notice["updated_at"] == "2026-12-04T01:00:00+00:00"
+            no_timeline = actor(uid, permissions=("internal_quote:read", "internal_quote:engineering_edit"))
+            fallback = svc.detail(db, no_timeline, item["id"])["latest_activity"]
+            assert fallback["actor_name"] == "部门审核甲" and "补齐模具明细" in fallback["summary"]
+            assert all(not row["id"].startswith("quote_audit:") for row in svc.events(db, no_timeline, item["id"])["items"])

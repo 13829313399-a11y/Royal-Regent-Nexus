@@ -3,6 +3,36 @@ import { scenes, type Scene } from './scenes'
 import { decodeImage, warmWhenIdle } from '../warm'
 const clamp = (n: number) => Math.min(1, Math.max(-1, n))
 
+function createWorker() {
+  return new Worker(new URL('./instrument.worker.ts', import.meta.url), { type: 'module' })
+}
+
+// Compile the seal while the user fills the login form. Only geometry goes to
+// the worker. Transfer ownership on mount, including any frame still in flight.
+let warmSeal: { worker: Worker; busy: boolean; timeout: number } | undefined
+export function prepareWelcomeSeal() {
+  if (warmSeal || document.hidden || typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined' ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ||
+      (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return
+  try {
+    const worker = createWorker()
+    const release = () => {
+      if (warmSeal?.worker !== worker) return
+      clearTimeout(warmSeal.timeout)
+      worker.terminate()
+      warmSeal = undefined
+    }
+    warmSeal = { worker, busy: true, timeout: window.setTimeout(release, 45_000) }
+    worker.onerror = release
+    worker.onmessage = ({ data }: MessageEvent<ImageBitmap | null>) => {
+      if (!data) return release()
+      data.close()
+      if (warmSeal?.worker === worker) warmSeal.busy = false
+    }
+    worker.postMessage({ kind: 'group', size: 256, x: 0, y: 0, open: 0 })
+  } catch { /* The dashboard can still use its static artwork. */ }
+}
+
 type Axis = { value: number; velocity: number; target: number }
 const axis = (): Axis => ({ value: 0, velocity: 0, target: 0 })
 
@@ -126,7 +156,13 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
       return
     }
     try {
-      const w = new Worker(new URL('./instrument.worker.ts', import.meta.url), { type: 'module' })
+      const warmed = kind.value === 'group' ? warmSeal : undefined
+      if (warmed) {
+        clearTimeout(warmed.timeout)
+        warmSeal = undefined
+        busy = warmed.busy
+      }
+      const w = warmed?.worker ?? createWorker()
       worker = w
       w.onerror = () => {
         if (worker === w) fallback()
@@ -203,7 +239,7 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     // atlas or painting the new route. A stalled first frame cannot eat the cue.
     if (arrival) {
       arrival.elapsed += dt
-      if (arrival.elapsed >= 0.5) spread.target = 0
+      if (arrival.elapsed >= 0.5) horizontal.target = vertical.target = spread.target = 0
     }
     last = now
     const ax = step(horizontal, dt, 16),
@@ -220,7 +256,7 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
   }
   // Route arrival drives the very same spread spring, atlas and poster as hover.
   // Actual pointer intent takes over without clearing the spring's velocity.
-  function arrive() {
+  function arrive(welcome = false) {
     const el = canvas.value
     if (!el || !allowed() || motion.value !== 'expressive' || spread.target || arrival) return
     const width = el.getBoundingClientRect().width
@@ -228,7 +264,8 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     const pulse = { elapsed: 0 }
     arrival = pulse
     resize(width)
-    horizontal.target = vertical.target = 0
+    horizontal.target = welcome ? -.78 : 0
+    vertical.target = welcome ? .28 : 0
     spread.target = 1
     prepare()
     schedule()

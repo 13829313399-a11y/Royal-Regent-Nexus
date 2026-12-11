@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  Activity,
   CheckCircle2,
   ChevronDown,
   CircleHelp,
@@ -13,6 +14,7 @@ import {
   SlidersHorizontal,
   X,
 } from '@lucide/vue'
+import { factoryContexts } from '@/data/enterpriseMock'
 import {
   Button,
   Checkbox,
@@ -57,10 +59,10 @@ import WorkCenterHealth from '@/features/work-center/WorkCenterHealth.vue'
 import WorkPulseBar from '@/features/work-center/WorkPulseBar.vue'
 import { sourceLabel, workEmptyState, verificationCount } from '@/features/work-center/health'
 import { attentionGroup, canArchive, normalizeFactory } from '@/features/work-center/metadata'
-import { isSnoozed, snoozePresets } from '@/features/work-center/time'
+import { activityGroup, isSnoozed, snoozePresets } from '@/features/work-center/time'
 import { useWorkActions } from '@/features/work-center/useWorkActions'
 import { useWorkCenterShortcuts } from '@/features/work-center/useWorkCenterShortcuts'
-import type { WorkEntry, WorkPreferences, WorkQuery, WorkView } from '@/features/work-center/types'
+import type { WorkEntry, WorkPreferences, WorkQuery, WorkSort, WorkView } from '@/features/work-center/types'
 
 const center = useWorkCenterStore(),
   actions = useWorkActions(),
@@ -86,49 +88,85 @@ const helpOpen = ref(false),
   showSnoozed = ref(false),
   loadingEntry = ref(false)
 const orderedViews = [
-  { id: 'todo', label: '待办' },
-  { id: 'waiting', label: '我在等待' },
-  { id: 'info', label: '知会' },
-  { id: 'history', label: '历史' },
+  { id: 'todo', label: '待办', count: 'actionable_total' },
+  { id: 'activity', label: '最新进展', count: 'recent_activity_total', hint: '过去 24 小时有变动的当前事项' },
+  { id: 'waiting', label: '我在等待', count: 'waiting_total' },
+  { id: 'info', label: '知会', count: 'info_total' },
+  { id: 'history', label: '历史', count: 'history_recent_total', hint: '近 14 天结束的事项' },
 ] as const
-const views = new Set<WorkView>(['todo', 'assigned', 'team', 'waiting', 'info', 'history', 'verification'])
+const metrics = [
+  { id: 'todo', label: '待我处理', count: 'actionable_total', icon: ListTodo },
+  { id: 'activity', label: '今日新进展', count: 'recent_activity_total', icon: Activity, hint: '过去 24 小时有变动的当前事项' },
+  { id: 'waiting', label: '我在等待', count: 'waiting_total', icon: Clock3 },
+  { id: 'info', label: '未读知会', count: 'info_unread_total', icon: Inbox },
+] as const
+const sorts = [
+  { id: 'smart', label: '智能优先', detail: '到期置顶 + 最新' },
+  { id: 'latest', label: '最新变动优先' },
+  { id: 'oldest', label: '等待最久优先' },
+] as const
+const views = new Set<WorkView>([...orderedViews.map(item => item.id), 'assigned', 'team', 'verification'])
 const primary = computed(() =>
   ['assigned', 'team'].includes(center.query.view) ? 'todo' : center.query.view,
 )
+const activeSort = computed(() => primary.value === 'activity' ? 'latest' : center.query.sort)
+const sortLabel = computed(() => sorts.find(sort => sort.id === activeSort.value)?.label)
 const snap = computed(() => center.snapshot),
   time = computed(() => snap.value?.context.server_time)
+const range = computed(() => {
+  const name = factoryContexts.find(factory => factory.id === center.query.factory_scope)?.shortName
+  return name ? `仅看：${name}` : '全部授权范围'
+})
 const entryId = computed(() => (typeof route.query.entry === 'string' ? route.query.entry : ''))
 const drawerOpen = computed(
-  () => compact.value && !!entryId.value && (!!center.selected || loadingEntry.value),
+  () => compact.value && !!entryId.value && (center.selected?.id === entryId.value || loadingEntry.value),
 )
 const rows = computed(() => snap.value?.items ?? [])
-const active = computed(() =>
-  rows.value
-    .filter((item) => !isSnoozed(item, time.value))
-    .sort((a, b) => Number(b.personal.pinned) - Number(a.personal.pinned)),
-)
+const active = computed(() => {
+  const items = rows.value.filter(item => !isSnoozed(item, time.value))
+  if (center.query.sort === 'smart' && primary.value !== 'activity') {
+    items.sort((a, b) => Number(b.personal.pinned) - Number(a.personal.pinned))
+  }
+  return items
+})
 const deferred = computed(() => rows.value.filter((item) => isSnoozed(item, time.value)))
-const grouping = ref<'priority' | 'module' | 'none'>('priority')
-const groups = computed(() => {
+type Grouping = 'priority' | 'module' | 'time' | 'none'
+const chosenGrouping = ref<Grouping>()
+watch(primary, () => { chosenGrouping.value = undefined })
+const grouping = computed({
+  get: () => chosenGrouping.value ?? (primary.value === 'activity' ? 'time' :
+    primary.value === 'todo' && center.query.sort === 'smart' ? 'priority' : 'none'),
+  set: (value: Grouping) => { chosenGrouping.value = value },
+})
+const grouped = computed((previous?: { mode: Grouping; groups: [string, WorkEntry[]][] }) => {
+  const mode = grouping.value
+  if (center.pendingRefresh && previous?.mode === mode) {
+    const rowsById = new Map(active.value.map(item => [item.id, item]))
+    const groups = previous.groups.map(([name, items]): [string, WorkEntry[]] => [name,
+      items.map(item => rowsById.get(item.id)).filter(item => item !== undefined),
+    ]).filter(([, items]) => items.length)
+    return { mode, groups }
+  }
   const collected = new Map<string, WorkEntry[]>()
   for (const item of active.value) {
-    const label =
-      grouping.value === 'module'
-        ? item.module
-        : grouping.value === 'priority' && primary.value === 'todo'
-          ? attentionGroup(item)
-          : ''
+    const label = mode === 'module' ? item.module :
+      mode === 'time' ? activityGroup(item, time.value) :
+      mode === 'priority' ? attentionGroup(item) : ''
     const group = collected.get(label) ?? []
     group.push(item)
     collected.set(label, group)
   }
-  const rank = ['逾期 / 紧急', '指派给我', '团队队列']
-  return [...collected].sort(([a], [b]) => rank.indexOf(a) - rank.indexOf(b))
+  const rank = mode === 'time' ? ['今天', '近 7 天', '更早', '时间未记录'] :
+    ['逾期 / 紧急', '指派给我', '团队队列', '我跟进的', '知会给我']
+  return { mode, groups: [...collected].sort(([a], [b]) => rank.indexOf(a) - rank.indexOf(b)) }
 })
+const groups = computed(() => grouped.value.groups)
 const visible = computed(() => [
   ...groups.value.flatMap(([, items]) => items),
   ...(showSnoozed.value ? deferred.value : []),
 ])
+const autoDismissed = ref(false)
+const firstId = computed(() => visible.value[0]?.id ?? deferred.value[0]?.id ?? '')
 const selected = computed(() => visible.value.filter((item) => checked.value.includes(item.id)))
 const allChecked = computed(() => !!visible.value.length && selected.value.length === visible.value.length)
 const eligibleArchive = computed(() => !!selected.value.length && selected.value.every(canArchive))
@@ -151,6 +189,7 @@ const unregister = registerAssistantSelection('work-center', () => ({
   filters: {
     factory_id: center.query.factory_scope,
     view: center.query.view,
+    sort: center.query.sort,
     module: center.query.module,
     q: center.query.q,
     due: center.query.due,
@@ -159,7 +198,9 @@ const unregister = registerAssistantSelection('work-center', () => ({
 }))
 let trigger: HTMLElement | null = null,
   lastQuery = '',
+  clearingCursor = '',
   currentEntry = '',
+  requestedRead = '',
   detailRequest = 0,
   selectionRevision = 0
 let debounce: ReturnType<typeof setTimeout> | undefined
@@ -178,10 +219,13 @@ function navigate(values: Record<string, string | undefined>) {
   return router.replace({ query: { ...route.query, entry: undefined, cursor: undefined, ...values } })
 }
 function clearFilters() {
-  return router.replace({ query: { view: primary.value } })
+  return router.replace({ query: { view: primary.value, sort: route.query.sort } })
+}
+function changeView(view: string, unread?: string) {
+  return navigate({ view, unread: view === 'info' ? unread : undefined })
 }
 function choose(id: string, source?: HTMLElement) {
-  if (id === entryId.value && (center.selected?.id === id || loadingEntry.value)) return
+  requestedRead = id
   const row = rows.value.find(item => item.id === id)
   const glyph = source?.querySelector<HTMLElement>('.nc-module-icon')
   if (row && !compact.value && source?.dataset.workEntry === id && glyph) handoff.select(id, glyph, moduleMeta(row.module).icon)
@@ -190,8 +234,8 @@ function choose(id: string, source?: HTMLElement) {
     Array.from(root.value?.querySelectorAll<HTMLElement>('[data-work-entry]') ?? []).find(
       (el) => el.dataset.workEntry === id,
     ) ?? (document.activeElement as HTMLElement)
-  if (id === entryId.value && !center.selected && !loadingEntry.value) {
-    currentEntry = ''
+  if (id === entryId.value) {
+    if (!center.selected && !loadingEntry.value) currentEntry = ''
     return applyRoute()
   }
   return router.replace({ query: { ...route.query, entry: id } })
@@ -205,7 +249,9 @@ function restoreFocus() {
 async function close() {
   const wasDrawerOpen = drawerOpen.value
   if (center.selected && !compact.value) handoff.depart(center.selected.id, root.value?.querySelector<HTMLElement>('[data-rr-detail-target]') ?? null)
-  center.clearSelection()
+  autoDismissed.value = true
+  requestedRead = ''
+  resetEntry()
   if (entryId.value) await router.replace({ query: { ...route.query, entry: undefined } })
   if (!wasDrawerOpen) restoreFocus()
 }
@@ -215,6 +261,11 @@ function resetEntry() {
   loadingEntry.value = false
   center.clearSelection()
 }
+function previewFirst() {
+  autoDismissed.value = false
+  resetEntry()
+  applyRoute()
+}
 function setChecked(ids: string[]) {
   selectionRevision++
   checked.value = ids
@@ -222,6 +273,7 @@ function setChecked(ids: string[]) {
 function applyRoute() {
   if (route.name !== 'notification-center') return
   const raw = route.query
+  if (clearingCursor && raw.cursor === clearingCursor) return
   const factory = normalizeFactory(raw.factory)
   if (raw.factory && factory === 'authorized') {
     void router.replace({ query: { ...raw, factory: undefined } })
@@ -231,6 +283,7 @@ function applyRoute() {
   const value: WorkQuery = {
     ...defaultWorkQuery(),
     view,
+    sort: (sorts.some(sort => sort.id === raw.sort) ? raw.sort : 'smart') as WorkSort,
     factory_scope: factory,
     module: typeof raw.module === 'string' ? raw.module : '',
     q: typeof raw.q === 'string' ? raw.q : '',
@@ -238,24 +291,42 @@ function applyRoute() {
     unread_only: raw.unread === '1',
     cursor: typeof raw.cursor === 'string' ? raw.cursor : undefined,
   }
-  const key = JSON.stringify(value),
-    id = entryId.value
+  const key = JSON.stringify(value)
   if (lastQuery !== key) {
     lastQuery = key
     clearTimeout(debounce)
     search.value = value.q
     setChecked([])
     showSnoozed.value = false
+    autoDismissed.value = false
+    requestedRead = ''
     resetEntry()
     void center.setQuery(value)
   }
-  if (currentEntry && currentEntry !== id) resetEntry()
-  if (!id || id === currentEntry || !snap.value || center.syncing || center.error) return
+  const id = entryId.value || (!compact.value && !autoDismissed.value ? firstId.value : '')
+  if (!id) {
+    if (currentEntry) resetEntry()
+    return
+  }
+  if (!snap.value || center.syncing || center.error) return
+  if (id === currentEntry) {
+    const item = center.selected
+    if (requestedRead === id && item?.id === id) {
+      requestedRead = ''
+      if (item.personal.read_state !== 'read') void center.patch(item, { observed_content_version: item.content_version }, false)
+    }
+    return
+  }
   const request = ++detailRequest
   currentEntry = id
   loadingEntry.value = true
-  void center.selectEntry(id).finally(() => {
-    if (request === detailRequest) loadingEntry.value = false
+  const markRead = requestedRead === id
+  if (markRead) requestedRead = ''
+  void center.selectEntry(id, { markRead }).finally(() => {
+    if (request === detailRequest) {
+      loadingEntry.value = false
+      if (requestedRead === id) applyRoute()
+    }
   })
 }
 function engaged() {
@@ -308,11 +379,11 @@ function rowBinding(item: WorkEntry) {
 const rowEvents = { select: choose, open: actions.open, check: tick, pin, read }
 function nextEntry(offset: number) {
   if (!visible.value.length) return
-  const index = visible.value.findIndex((item) => item.id === entryId.value)
+  const index = visible.value.findIndex((item) => item.id === (entryId.value || center.selected?.id))
   const row = visible.value[Math.max(0, Math.min(visible.value.length - 1, index < 0 ? 0 : index + offset))]!
   void choose(row.id)
   trigger?.focus({ preventScroll: true })
-  trigger?.scrollIntoView({
+  trigger?.scrollIntoView?.({
     block: 'nearest',
     behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ? 'instant' : 'smooth',
   })
@@ -324,7 +395,7 @@ const onShortcut = useWorkCenterShortcuts((key) => {
   else if (key === '?') helpOpen.value = !helpOpen.value
   else if (key === 'Escape') {
     if (checked.value.length) setChecked([])
-    else if (entryId.value) void close()
+    else if (entryId.value || center.selected) void close()
     else return false
   } else {
     const item = center.selected
@@ -333,7 +404,8 @@ const onShortcut = useWorkCenterShortcuts((key) => {
     else if (key === 'm') read(item)
     else if (key === 'p') pin(item)
     else if (key === 's' && item.can_act_now)
-      Array.from(root.value?.querySelectorAll<HTMLButtonElement>('[data-snooze-entry]') ?? [])
+      Array.from(root.value?.querySelectorAll<HTMLButtonElement>('.nc-focus [data-snooze-entry], .nc-row [data-snooze-entry]') ?? [])
+        .sort((a, b) => Number(!!b.closest('.nc-focus')) - Number(!!a.closest('.nc-focus')))
         .find((el) => el.dataset.snoozeEntry === item.id)
         ?.click()
     else return false
@@ -345,6 +417,17 @@ watch(() => center.selected?.id, (id, previous) => {
   if (id && !compact.value) handoff.arrive(id, root.value?.querySelector<HTMLElement>('[data-rr-detail-target]') ?? null)
 }, { flush: 'post' })
 watch(() => route.query, applyRoute)
+watch(() => center.query.cursor, (cursor, previous) => {
+  if (cursor || !previous || route.query.cursor !== previous || center.error) return
+  clearingCursor = previous
+  lastQuery = JSON.stringify(center.query)
+  void router.replace({ query: { ...route.query, cursor: undefined } }).finally(() => {
+    if (clearingCursor === previous) clearingCursor = ''
+  })
+})
+watch([firstId, compact], () => {
+  if (!entryId.value && !center.syncing && JSON.stringify(center.query) === lastQuery) applyRoute()
+})
 watch(visible, (items) => {
   const ids = new Set(items.map((i) => i.id))
   if (checked.value.some((id) => !ids.has(id))) checked.value = checked.value.filter((id) => ids.has(id))
@@ -393,12 +476,28 @@ onUnmounted(() => {
     @focusin="engaged"
     @focusout="engaged"
   >
-    <header class="nc-page-head">
-      <div>
+    <header class="nc-page-head" data-yl-help="work-center.summary">
+      <div class="nc-heading">
         <h1>事项工作台</h1>
-        <p>
-          与我相关 · {{ center.query.factory_scope === 'authorized' ? '全部授权责任范围' : '按厂区查看' }}
-        </p>
+        <p>{{ range }}</p>
+        <p v-if="center.query.factory_scope !== 'authorized'" class="nc-count-scope">总览计数覆盖全部授权范围</p>
+      </div>
+      <div class="nc-metrics" role="group" aria-label="事项概览">
+        <button
+          v-for="metric in metrics"
+          :key="metric.id"
+          type="button"
+          class="nc-metric"
+          :title="'hint' in metric ? metric.hint : undefined"
+          :aria-pressed="primary === metric.id && (metric.id !== 'info' || center.query.unread_only)"
+          @click="changeView(metric.id, metric.id === 'info' ? '1' : undefined)"
+        >
+          <span class="nc-metric-label"><component :is="metric.icon" :size="15" aria-hidden="true" />{{ metric.label }}</span>
+          <span class="nc-metric-value">
+            <strong>{{ snap?.summary[metric.count] ?? '—' }}</strong>
+            <small v-if="metric.id === 'todo' && snap?.summary.overdue_total">{{ snap.summary.overdue_total }} 逾期</small>
+          </span>
+        </button>
       </div>
       <div class="nc-tools">
         <WorkCenterHealth badge :snapshot="snap" :syncing="center.syncing" />
@@ -472,14 +571,14 @@ onUnmounted(() => {
       ><Button size="xs" variant="ghost" @click="center.refresh()">重新同步</Button>
     </div>
     <WorkCenterHealth :snapshot="snap" :syncing="center.syncing" @retry="center.refresh()" />
-    <section class="nc-command glass-chrome" data-yl-help="work-center.summary" aria-label="事项视图与筛选">
+    <section class="nc-command av-panel" aria-label="事项视图与筛选">
       <div class="nc-command-top">
-        <Tabs :model-value="primary" @update:model-value="(v) => navigate({ view: String(v) })"
+        <Tabs :model-value="primary" @update:model-value="(v) => changeView(String(v))"
           ><TabsList :motion="localMotion" class="nc-tabs" aria-label="事项视图"
-            ><TabsTrigger v-for="v in orderedViews" :key="v.id" :value="v.id"
+            ><TabsTrigger v-for="v in orderedViews" :key="v.id" :value="v.id" :title="'hint' in v ? v.hint : undefined"
               >{{ v.label
-              }}<span v-if="v.id === 'todo' && snap?.summary.actionable_total" class="nc-tab-count">{{
-                snap.summary.actionable_total
+              }}<span v-if="snap?.summary[v.count]" class="nc-tab-count">{{
+                snap.summary[v.count]
               }}</span></TabsTrigger
             ><TabsTrigger v-if="verification" value="verification"
               >待核对 {{ verification }}</TabsTrigger
@@ -508,6 +607,17 @@ onUnmounted(() => {
             /><kbd>/</kbd></label
           >
           <Select
+            :model-value="activeSort"
+            :disabled="primary === 'activity'"
+            @update:model-value="(v) => navigate({ sort: v === 'smart' ? undefined : String(v) })"
+            ><SelectTrigger class="nc-sort" aria-label="排序" :title="primary === 'activity' ? '最新进展按变动时间倒序' : undefined"><SelectValue>{{ sortLabel }}</SelectValue></SelectTrigger
+            ><SelectContent>
+              <SelectItem v-for="sort in sorts" :key="sort.id" :value="sort.id">
+                {{ sort.label }}<small v-if="'detail' in sort" class="nc-sort-note">（{{ sort.detail }}）</small>
+              </SelectItem>
+            </SelectContent></Select
+          >
+          <Select
             :model-value="center.query.due"
             @update:model-value="(v) => navigate({ due: v === 'all' ? undefined : String(v) })"
             ><SelectTrigger class="nc-due" aria-label="期限筛选"><SelectValue /></SelectTrigger
@@ -529,7 +639,7 @@ onUnmounted(() => {
       </div>
     </section>
     <div class="nc-layout">
-      <section class="surface-l1 nc-list-panel" data-yl-help="work-center.list" aria-label="事项列表">
+      <section class="av-panel nc-list-panel" data-yl-help="work-center.list" aria-label="事项列表">
         <header class="nc-list-head">
           <Checkbox
             aria-label="全选本页"
@@ -538,11 +648,12 @@ onUnmounted(() => {
             @update:model-value="checkPage"
           />
           <h2>事项列表</h2>
-          <span v-if="filtered && snap" class="nc-sub">{{ snap.query.filtered_total }} 项匹配</span>
+          <span v-if="snap?.query.filtered_total != null" class="nc-sub">{{ snap.query.filtered_total }} 项{{ filtered ? '匹配' : '' }}</span>
           <Select v-model="grouping"
             ><SelectTrigger class="nc-group-select" aria-label="列表分组"><SelectValue /></SelectTrigger
             ><SelectContent
               ><SelectItem value="priority">按优先级</SelectItem><SelectItem value="module">按模块</SelectItem
+              ><SelectItem value="time">按时间段</SelectItem
               ><SelectItem value="none">不分组</SelectItem></SelectContent
             ></Select
           >
@@ -583,13 +694,13 @@ onUnmounted(() => {
             <p v-if="filtered && primary === 'todo'">全部待办 {{ snap.summary.actionable_total }} 项</p>
             <Button v-if="filtered" size="sm" variant="soft" @click="clearFilters">清除筛选</Button>
             <div v-else class="nc-tools">
-              <Button v-if="primary !== 'info'" size="sm" variant="ghost" @click="navigate({ view: 'info' })"
-                ><Inbox :size="14" />查看知会</Button
+              <Button v-if="primary !== 'activity'" size="sm" variant="ghost" @click="changeView('activity')"
+                ><Activity :size="14" />查看最新进展</Button
               ><Button
                 v-if="primary !== 'history'"
                 size="sm"
                 variant="ghost"
-                @click="navigate({ view: 'history' })"
+                @click="changeView('history')"
                 >查看历史</Button
               >
             </div>
@@ -611,11 +722,16 @@ onUnmounted(() => {
           >
         </footer>
       </section>
-      <aside v-if="!compact" class="surface-l1 nc-focus">
+      <aside v-if="!compact" class="av-panel nc-focus" aria-label="事项详情">
         <WorkEntryDetail v-if="center.selected" :spatial="!!localMotion" :entry="center.selected" @close="close" />
-        <div v-else class="nc-empty">
+        <div v-else class="nc-empty nc-focus-status">
           <ListTodo :size="28" />
-          <h2>{{ loadingEntry ? '正在读取事项' : center.detailError || '选择事项查看详情' }}</h2>
+          <h2>{{ loadingEntry || center.loading ? '正在读取事项' : center.detailError || (firstId ? '选择事项查看详情' : '暂无事项可预览') }}</h2>
+          <Button v-if="center.detailError || (firstId && autoDismissed)" size="sm" variant="soft" @click="previewFirst">{{ center.detailError ? '重试读取' : '预览首项' }}</Button>
+          <Button v-else-if="!firstId && snap && filtered && !center.syncing" size="sm" variant="soft" @click="clearFilters">清除筛选</Button>
+          <Button v-else-if="!firstId && snap && !center.syncing" size="sm" variant="soft" @click="changeView(primary === 'activity' ? 'history' : 'activity')">
+            {{ primary === 'activity' ? '查看历史' : '查看最新进展' }}
+          </Button>
         </div>
       </aside>
     </div>

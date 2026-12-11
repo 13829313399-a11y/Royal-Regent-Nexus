@@ -31,6 +31,8 @@ def make_client(monkeypatch):
     TEST_TMP_DIR.mkdir(exist_ok=True)
     database_url = f"sqlite:///{TEST_TMP_DIR / f'molding_sample_{uuid4().hex}.db'}"
     monkeypatch.setenv("DATABASE_URL", database_url)
+    # These isolated databases need the built-in admin used by login_as().
+    monkeypatch.setenv("SEED_DEFAULT_ACCOUNTS", "true")
     monkeypatch.setenv("SEED_ADMIN_PASSWORD", ADMIN_TEST_PASSWORD)
 
     for module_name in list(sys.modules):
@@ -56,6 +58,7 @@ def make_client(monkeypatch):
 
 def make_client_with_database(monkeypatch, database_path: Path):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{database_path}")
+    monkeypatch.setenv("SEED_DEFAULT_ACCOUNTS", "true")
     monkeypatch.setenv("SEED_ADMIN_PASSWORD", ADMIN_TEST_PASSWORD)
 
     for module_name in list(sys.modules):

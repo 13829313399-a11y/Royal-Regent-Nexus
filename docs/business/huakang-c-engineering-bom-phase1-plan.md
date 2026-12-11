@@ -425,11 +425,11 @@ npm run build
 
 新领域另增独立的 BOM、需求、占用、采购、适配和变更测试文件，文件创建后再指定真实运行路径。SQLite 测试不能替代 PostgreSQL 锁序与并发验收；现有 `test_cutting_postgres_concurrency.py` 可作为环境隔离参考，新占用竞争需要独立案例和数据库。
 
-当前 `npm run build` 还包含助手帮助校验、Tailwind 来源校验及图片翻译子项目构建；不能只跑 Vue 类型检查后声称完整 build 通过。当前没有 lint 脚本。
+主站及子工程的完整构建命令见[仓库地图](../agent-routing/repo-map.md#主站与后端)。单独运行 Vue 类型检查时，验收记录注明实际覆盖范围。当前没有 lint 脚本。
 
 ### 9.3 UI 和人工验收
 
-新页面实施时使用项目 UI 简报、企业页面设计技能和现有组件；实际验证使用 Chrome DevTools MCP，并按 [前端工作流](../frontend/WORKFLOWS.md) 和 DESIGN.md 的视口要求执行。工具不可用时记录未验证项，不默默换工具。
+新页面依据 [UI 简报](../frontend/UI_BRIEF_TEMPLATE.md) 和 [ui-craft](../../.agents/skills/ui-craft/SKILL.md) 设计。按[前端工作流](../frontend/WORKFLOWS.md)用已获授权的浏览器实际办理长 BOM、冲突恢复和跨岗位流程，覆盖现场视口。用户指定工具时遵循其要求，无法执行时记录阻塞和未验证项。
 
 工程、业务、采购和仓库分别走完一条真实样本链，另做供应商未生产取消、已生产保留、内部供料、委外和开工后补单案例。独立审查需要检查真实差异、数量证据、权限和失败恢复；不能由单次自测“通过”替代。
 

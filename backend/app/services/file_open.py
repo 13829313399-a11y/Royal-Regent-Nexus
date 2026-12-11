@@ -35,7 +35,7 @@ def open_bytes(filename: str, content: bytes, *, require_launch: bool = False) -
     return open_path(str(target), require_launch=require_launch)
 
 
-def format_workbook_cell(value: object, num_fmt: str = '') -> str:
+def _format_cell(value: object, num_fmt: str = '') -> str:
     if value is None:
         return ''
     if isinstance(value, bool):
@@ -72,6 +72,16 @@ def format_workbook_cell(value: object, num_fmt: str = '') -> str:
             return f'{value:.6f}'.rstrip('0').rstrip('.')
         return str(value)
     return str(value)
+
+
+def format_workbook_cell(value: object, num_fmt: str = '') -> str:
+    """Preserve zero-padded identifiers in workbook previews."""
+    if re.fullmatch(r'0+', num_fmt or '') and (
+        type(value) is int or (isinstance(value, float) and value.is_integer())
+    ):
+        number = int(value)
+        return ('-' if number < 0 else '') + str(abs(number)).zfill(len(num_fmt))
+    return _format_cell(value, num_fmt)
 
 
 DEFAULT_XLSX_THEME = [

@@ -2,6 +2,8 @@
   --ng-ink: #152328;
   --ng-muted: #53615d;
   --ng-jade: #066956;
+  --ng-label: #29423b;
+  --ng-hint: #626963;
   --ng-line: #30291f20;
   --ng-canvas: #e1ddd8;
   --ng-panel: linear-gradient(147deg, #f6f3ef, #ede8e3);
@@ -101,17 +103,7 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   background: var(--ng-tile);
   box-shadow: var(--ng-edge), 2px 5px 9px -3px #1117179c;
 }
-.rr-auth .ng-logo > svg { display: block; width: 100%; height: auto; }
-.rr-auth .ng-logo :is(.hd-mark, .hd-wordmark, .hd-sheen, .hd-word-sheen, .hd-ambient) {
-  animation-play-state: paused;
-}
-/* Preserve the official 16-second timeline on deliberate pointer hover. */
-@media (min-width: 900px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .rr-auth .ng-brand:not([data-hidden]) .ng-logo:hover
-    :is(.hd-mark, .hd-wordmark, .hd-sheen, .hd-word-sheen, .hd-ambient) {
-    animation-play-state: running;
-  }
-}
+.rr-auth .ng-logo > img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .rr-auth .ng-brand-name { min-width: 0; }
 .rr-auth .ng-brand-word {
   font: 680 clamp(18px, 1.75vw, 21px)/1.12 "Segoe UI Variable Display", "Segoe UI", sans-serif;
@@ -137,21 +129,6 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   margin-inline: -14px;
   translate: 0 -9px;
 }
-.rr-auth .ng-motion-toggle {
-  position: absolute;
-  z-index: 3;
-  inset: auto 18px 12px auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  min-height: 44px;
-  padding: 0;
-  border-radius: 12px;
-  color: #b7c9bd;
-}
-.rr-auth .ng-motion-toggle:hover { color: #edf6ee; background: #cfe8da11; }
-.rr-auth .ng-motion-toggle:focus-visible { outline-color: #a8e0bd; }
 
 /* The sheet has one common left axis for the segmenter, title and controls. */
 .rr-auth .ng-panel {
@@ -233,25 +210,43 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
 @keyframes ng-content-in { from { opacity: .75; transform: translateY(4px); } }
 .rr-auth .ng-form-header { margin-bottom: 22px; }
 .rr-auth :is(.ng-form-header, .ng-receipt) h1 { margin: 0; font-size: clamp(27px, 2.45vw, 33px); font-weight: 650; line-height: 1.22; letter-spacing: -.025em; }
-.rr-auth .ng-form-header p { margin: 9px 0 0; color: var(--ng-muted); font-size: 13px; line-height: 1.65; }
-.rr-auth .ng-field { min-width: 0; margin-bottom: 15px; }
-.rr-auth .ng-field > label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 650; }
-.rr-auth .auth-required { color: var(--ng-muted); }
+.rr-auth .ng-form-region, .rr-auth.ng-dialog {
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+}
+.rr-auth .ng-form-header p { margin: 9px 0 0; color: var(--ng-muted); font-size: 14px; line-height: 1.65; }
+.rr-auth .ng-field { min-width: 0; margin-bottom: 20px; }
+.rr-auth .ng-field > label {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--ng-label);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.rr-auth .ng-label-note { color: var(--ng-hint); font-size: 12px; font-weight: 400; }
 .rr-auth .ng-control {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 11px;
   min-height: 48px;
-  padding-inline: 12px;
-  border: 1px solid #6a5d4d53;
+  padding-inline: 15px;
+  border: 1px solid #c8c5bd;
   border-radius: 11px;
-  background: #fcfaf7;
-  box-shadow: inset 1px 2px 3px #4c403412, 0 1px 0 #fffaf3b8;
+  background: #fcfbf8;
+  box-shadow: 0 1px 1px #41382a06;
   transition: box-shadow 160ms, background-color 160ms, border-color 160ms;
 }
-.rr-auth .ng-control > .ng-icon { color: #536a62; }
-.rr-auth .ng-control:focus-within { border-color: #0c917e; background: white; box-shadow: inset 0 0 0 1px #0c917e, 0 0 0 3px #0c917e23; }
+.rr-auth .ng-control .ng-icon { stroke-width: 1.6; }
+.rr-auth .ng-control > .ng-icon { color: #586e65; transition: color 150ms; }
+.rr-auth .ng-control:focus-within {
+  border-color: var(--ng-jade);
+  background: #fff;
+  box-shadow: 0 0 0 3px #06695617;
+}
+.rr-auth .ng-control:focus-within > .ng-icon { color: var(--ng-jade); }
 .rr-auth .ng-field[data-invalid='true'] .ng-control { border-color: var(--ng-error); }
+.rr-auth .ng-field[data-invalid='true'] .ng-control:focus-within { box-shadow: 0 0 0 3px #8e342d18; }
+.rr-auth .ng-field[data-invalid='true'] .ng-control > .ng-icon { color: var(--ng-error); }
 .rr-auth .ng-control :is(input, select, textarea) {
   width: 100%;
   min-width: 0;
@@ -262,11 +257,25 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   outline: none;
   color: var(--ng-ink);
   background: transparent;
-  font-size: 14px;
+  font-size: 15px;
+  caret-color: var(--ng-jade);
 }
-.rr-auth .ng-control select { color-scheme: light; }
-.rr-auth .ng-control select option { background: #fff; color: var(--ng-ink); }
-.rr-auth .ng-control :is(input, textarea)::placeholder { color: #626b66; opacity: 1; }
+.rr-auth .ng-control :is(input, textarea)::placeholder { color: #70746f; opacity: 1; font-weight: 400; }
+/* The focus ring belongs to the whole control, including its icons. */
+.rr-auth .ng-control :is(input, select, textarea):focus { box-shadow: none; }
+.rr-auth .ng-select { position: relative; padding-inline: 0; }
+.rr-auth .ng-select .ng-icon { position: absolute; inset-inline-start: 15px; pointer-events: none; }
+.rr-auth .ng-select .ng-icon:last-child { inset-inline: auto 15px; }
+.rr-auth .ng-select select {
+  appearance: none;
+  color-scheme: light;
+  cursor: pointer;
+  padding-inline: 44px;
+  text-overflow: ellipsis;
+}
+.rr-auth .ng-select select:invalid { color: #70746f; }
+.rr-auth .ng-select select option { background: #fff; color: var(--ng-ink); }
+.rr-auth .ng-select:has(select:disabled) { background: #f0eee9; }
 .rr-auth .ng-control :is(input, select, textarea):disabled { opacity: .65; cursor: not-allowed; }
 .rr-auth .ng-eye, .rr-auth .ng-dialog-close {
   display: grid;
@@ -277,18 +286,76 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   border-radius: 9px;
   color: #435c53;
 }
-.rr-auth .ng-control .ng-eye { margin-inline-end: -9px; }
+.rr-auth .ng-control .ng-eye { margin-inline-end: -9px; color: #68756e; transition: color 150ms, background-color 150ms; }
 .rr-auth :is(.ng-eye, .ng-dialog-close):hover:not(:disabled) { background: #e6eae2; color: var(--ng-jade); }
+.rr-auth .ng-control .ng-eye:is(:hover, :focus-visible, [aria-pressed='true']):not(:disabled) { color: var(--ng-jade); background: transparent; }
 .rr-auth :is(.ng-field-error, .auth-hint) { margin: 6px 0 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .rr-auth .ng-field-error { color: var(--ng-error); }
 .rr-auth .auth-hint { color: var(--ng-muted); }
-.rr-auth .ng-form-options { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 10px; }
-.rr-auth .ng-checkbox { display: flex; align-items: center; gap: 7px; min-height: 44px; color: #394a43; font-size: 13px; cursor: pointer; }
-.rr-auth .ng-checkbox input { width: 16px; height: 16px; margin: 0; accent-color: var(--ng-jade); }
-.rr-auth .ng-text-link { display: inline-flex; align-items: center; min-height: 44px; padding: 0 2px; border-radius: 4px; color: var(--ng-jade); font-size: 13px; font-weight: 600; text-align: start; }
+.rr-auth .ng-text-link { display: inline-flex; align-items: center; min-height: 44px; padding: 0 2px; gap: 7px; border-radius: 4px; color: var(--ng-jade); font-size: 14px; font-weight: 500; text-align: start; }
 .rr-auth .ng-text-link:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
 .rr-auth .ng-text-link:disabled { opacity: .65; }
-.rr-auth .ng-login-note { margin: -3px 0 14px; color: var(--ng-muted); font-size: 11.5px; line-height: 1.5; }
+
+.rr-auth .ng-text-link .ng-icon { width: 15px; height: 15px; }
+.rr-auth .ng-login-form { --check-size: 18px; --check-gap: 9px; }
+.rr-auth .ng-form-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+  margin: -8px 0 22px;
+}
+.rr-auth .ng-form-options .ng-text-link { padding-inline: 0; white-space: nowrap; }
+.rr-auth .ng-checkbox {
+  display: flex;
+  justify-self: start;
+  align-items: center;
+  gap: var(--check-gap);
+  min-height: 44px;
+  color: var(--ng-label);
+  font-size: 14px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.rr-auth .ng-check-mark { display: grid; flex: none; place-items: center; }
+.rr-auth .ng-check-mark input, .rr-auth .ng-check-mark svg { grid-area: 1 / 1; }
+.rr-auth .ng-check-mark input {
+  appearance: none;
+  width: var(--check-size);
+  height: var(--check-size);
+  margin: 0;
+  border: 1px solid #78877e;
+  border-radius: 5px;
+  background: #fcfbf8;
+  cursor: inherit;
+  transition: background-color 140ms, border-color 140ms, box-shadow 140ms;
+}
+.rr-auth .ng-check-mark svg {
+  width: 14px;
+  height: 14px;
+  stroke: white;
+  stroke-width: 2.6;
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(.75);
+  transition: opacity 120ms, transform var(--ng-spring);
+}
+.rr-auth .ng-check-mark input:checked { border-color: var(--ng-jade); background: var(--ng-jade); }
+.rr-auth .ng-check-mark input:checked + svg { opacity: 1; transform: scale(1); }
+.rr-auth .ng-checkbox:has(:disabled) { opacity: .65; cursor: default; }
+.rr-auth .ng-login-note {
+  grid-column: 1 / -1;
+  margin: -5px 0 0 calc(var(--check-size) + var(--check-gap));
+  color: var(--ng-hint);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.rr-auth .ng-login-note span { display: inline-block; }
+@media (hover: hover) {
+  .rr-auth .ng-login-duration { opacity: 0; transition: opacity 150ms; }
+  .rr-auth .ng-checkbox:is(:hover, :focus-within) ~ .ng-login-note .ng-login-duration { opacity: 1; }
+  .rr-auth .ng-checkbox:hover input:enabled { border-color: var(--ng-jade); box-shadow: 0 0 0 3px #06695612; }
+}
 .rr-auth .ng-primary {
   display: flex;
   align-items: center;
@@ -303,8 +370,9 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   background: linear-gradient(157deg, #147e6d, #076d59 44%, #004d43);
   box-shadow: inset .5px 1px 0 #a8e7ce80, 1px 3px 6px -2px #093f3768;
   color: white;
-  font-size: 14px;
-  font-weight: 650;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: .04em;
   line-height: 1.5;
   text-align: center;
   text-decoration: none;
@@ -338,45 +406,42 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
 .rr-auth .auth-recent > button:first-child { min-width: 0; min-height: 44px; text-align: start; overflow-wrap: anywhere; }
 .rr-auth .auth-recent small { display: block; margin-top: 2px; color: var(--ng-muted); font-size: 11px; }
 .rr-auth .ng-claim, .rr-auth .auth-status { margin: 10px 0 15px; padding: 10px 11px; border: 1px solid var(--ng-line); border-radius: 10px; background: #f3f1eb; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
-.rr-auth .auth-status .ng-primary { margin-top: 10px; }
+.rr-auth .ng-expiry + .ng-primary { margin-top: 14px; }
 .rr-auth .ng-claim .ng-text-link { display: flex; }
-.rr-auth .ng-stepper { display: flex; align-items: flex-start; margin: 0 0 14px; padding: 0; list-style: none; }
-.rr-auth .ng-stepper li { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; color: var(--ng-muted); font-size: 11.5px; }
-.rr-auth .ng-stepper li::after { content: ''; flex: 1; min-width: 4px; height: 1px; margin-inline-end: 7px; background: #5a635a3e; }
+.rr-auth .ng-registration .ng-form-header { margin-bottom: 10px; }
+.rr-auth .ng-registration .ng-field, .rr-auth.ng-dialog .ng-field { margin-bottom: 16px; }
+.rr-auth .ng-stepper { display: flex; align-items: center; margin: 0 0 15px; padding: 0; list-style: none; }
+.rr-auth .ng-stepper li { display: flex; align-items: center; flex: 1; min-width: 0; color: var(--ng-hint); font-size: 13px; }
+.rr-auth .ng-stepper li:not(:last-child)::after { content: ''; flex: 1; height: 1px; margin-inline: clamp(4px, 1vw, 12px); background: #c6c8be; }
 .rr-auth .ng-stepper li:last-child { flex: none; }
-.rr-auth .ng-stepper li:last-child::after { display: none; }
-.rr-auth .ng-stepper button { display: flex; align-items: center; gap: 5px; min-height: 44px; text-align: start; }
-.rr-auth .ng-step-index { display: grid; place-items: center; width: 22px; height: 22px; flex: none; border: 1px solid #6a5d4d38; border-radius: 50%; background: var(--ng-tile); }
-.rr-auth .ng-stepper li[aria-current='step'] { color: #084e41; font-weight: 700; }
-.rr-auth .ng-stepper li[aria-current='step'] .ng-step-index { background: #076954; border-color: #076954; color: white; }
-.rr-auth .ng-stepper .ng-step-done .ng-step-index { color: var(--ng-jade); border-color: #538b7766; }
-.rr-auth .ng-step-title { margin: 0 0 13px; font-size: 14px; font-weight: 650; }
-.rr-auth .ng-step-title span { margin-inline-end: 7px; color: var(--ng-muted); font: 600 11px "Segoe UI", sans-serif; letter-spacing: .07em; }
-.rr-auth .ng-fields-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.rr-auth .ng-stepper button { display: flex; align-items: center; gap: 7px; min-height: 44px; border-radius: 6px; }
+.rr-auth .ng-step-index { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border: 1px solid #b9bdb4; border-radius: 50%; font-size: 12px; font-weight: 500; }
+.rr-auth .ng-stepper li[aria-current='step'] { color: var(--ng-jade); font-weight: 600; }
+.rr-auth .ng-stepper li[aria-current='step'] .ng-step-index { background: var(--ng-jade); border-color: var(--ng-jade); color: white; }
+.rr-auth .ng-stepper .ng-step-done .ng-step-index { background: #e2eee7; color: var(--ng-jade); border-color: #97b5a6; }
+.rr-auth .ng-stepper .ng-step-done:not(:last-child)::after { background: #87a799; }
+.rr-auth .ng-step-done button:hover { color: var(--ng-jade); }
+.rr-auth .ng-catalog-tools, .rr-auth .ng-reset-links { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.rr-auth .ng-catalog-tools { margin-top: -8px; }
+.rr-auth .ng-catalog-tools .auth-hint { margin: 0; }
+.rr-auth .ng-catalog-tools button { flex: none; }
+.rr-auth .ng-reset-links { margin-top: 10px; flex-wrap: wrap; }
 .rr-auth .ng-form-actions { display: flex; gap: 10px; margin-top: 16px; }
 .rr-auth .ng-form-actions .ng-primary { flex: 1; min-width: 0; }
-.rr-auth .ng-secondary { display: flex; flex: none; align-items: center; justify-content: center; gap: 5px; min-height: 48px; padding: 8px 12px; border: 1px solid #6a5d4d55; border-radius: 11px; background: var(--ng-tile); box-shadow: var(--ng-edge); color: #364b42; font-size: 13px; font-weight: 650; }
-.rr-auth .ng-secondary:hover:not(:disabled) { background: #f6f3ee; }
+.rr-auth .ng-secondary { display: flex; flex: none; align-items: center; justify-content: center; gap: 7px; min-height: 48px; padding: 8px 16px; border: 1px solid #c8c5bd; border-radius: 11px; background: #fcfbf8; color: var(--ng-label); font-size: 14px; font-weight: 500; }
+.rr-auth .ng-secondary:hover:not(:disabled) { color: var(--ng-jade); border-color: var(--ng-jade); }
 .rr-auth .ng-secondary .ng-icon { width: 15px; height: 15px; }
 .rr-auth .ng-form-note, .rr-auth .ng-dialog-note { margin: 15px 0 0; padding-top: 10px; border-top: 1px solid var(--ng-line); color: var(--ng-muted); font-size: 12px; line-height: 1.65; }
-.rr-auth .auth-preview, .rr-auth .ng-summary { margin: 12px 0 15px; padding: 10px 12px; border: 1px solid var(--ng-line); border-radius: 11px; background: #f8f5f0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
-.rr-auth .auth-preview small { color: var(--ng-muted); }
-.rr-auth .auth-preview strong { display: block; margin: 4px 0; font-size: 17px; color: #244b40; }
-.rr-auth .auth-preview p { margin: 4px 0 0; color: var(--ng-muted); }
-.rr-auth .ng-summary-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.rr-auth .ng-summary h3 { margin: 0; font-weight: 650; }
-.rr-auth .ng-summary dl { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 5px 6px; margin: 0; }
+.rr-auth .ng-summary { margin: 14px 0 20px; padding: 15px 17px; border: 1px solid var(--ng-line); border-radius: 11px; background: #fcfbf899; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.rr-auth .ng-summary-top { margin: -9px 0 7px; border-bottom: 1px solid var(--ng-line); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rr-auth .ng-summary h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.rr-auth .ng-summary dl { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 7px 9px; margin: 0; }
 .rr-auth .ng-summary dt { color: var(--ng-muted); }
 .rr-auth .ng-summary dd { margin: 0; }
 .rr-auth .ng-success-icon { display: grid; place-items: center; width: 52px; height: 52px; margin-bottom: 14px; border: 1px solid #59877642; border-radius: 14px; background: linear-gradient(146deg, #f1f4ec, #e0e8de); box-shadow: var(--ng-edge); color: var(--ng-jade); }
 .rr-auth .ng-success-icon .ng-icon { width: 24px; height: 24px; }
-.rr-auth .ng-receipt-copy { margin: 9px 0 12px; color: var(--ng-muted); font-size: 13px; line-height: 1.65; }
-.rr-auth .ng-receipt-status { display: inline-flex; margin-bottom: 13px; padding: 4px 8px; border: 1px solid #7b622644; border-radius: 6px; background: #f3ebd8; color: #715727; font-size: 12px; font-weight: 600; }
-.rr-auth .ng-progress-story { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; font-size: 12px; line-height: 1.55; }
-.rr-auth .ng-progress-story li { display: flex; gap: 8px; }
-.rr-auth .ng-progress-story li::before { content: ''; width: 6px; height: 6px; flex: none; margin-top: 6px; border-radius: 50%; background: #748078; }
-.rr-auth .ng-progress-story li:first-child::before { background: var(--ng-jade); }
-.rr-auth .ng-progress-story span { display: block; color: var(--ng-muted); }
+.rr-auth .ng-receipt-copy { margin: 9px 0 18px; color: var(--ng-muted); font-size: 14px; line-height: 1.65; }
+.rr-auth .ng-receipt-status { display: flex; align-items: center; gap: 7px; color: var(--ng-jade); font-size: 14px; font-weight: 500; }
 .rr-auth .auth-restart { display: flex; width: fit-content; margin: 5px auto 0; }
 
 /* Reka teleports the surface and overlay; each retains its local token scope. */
@@ -387,7 +452,7 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   top: 50%;
   left: 50%;
   translate: -50% -50%;
-  width: min(460px, calc(100% - 28px));
+  width: min(496px, calc(100% - 28px));
   max-height: calc(100dvh - 28px - env(safe-area-inset-bottom));
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -396,12 +461,18 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   background: var(--ng-panel);
   box-shadow: var(--ng-edge), 6px 22px 52px -12px #251f1b7d;
 }
-.rr-auth .ng-dialog-inner { padding: clamp(16px, 4vw, 27px); }
-.rr-auth .ng-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
-.rr-auth .ng-dialog-head h2 { margin: 0; font-size: 23px; font-weight: 650; }
-.rr-auth .ng-dialog-head p { margin: 5px 0 0; color: var(--ng-muted); font-size: 13px; line-height: 1.55; }
-.rr-auth .ng-dialog-close { border: 1px solid var(--ng-line); background: var(--ng-tile); }
-
+.rr-auth .ng-dialog-inner { padding: clamp(19px, 4vw, 31px); }
+.rr-auth .ng-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 22px; }
+.rr-auth .ng-dialog-head h2 { margin: 0; font-size: 26px; font-weight: 650; letter-spacing: -.025em; line-height: 1.3; }
+.rr-auth .ng-dialog-head p { margin: 8px 0 0; color: var(--ng-muted); font-size: 14px; line-height: 1.6; }
+.rr-auth .ng-dialog-close { margin: -6px -10px 0 0; }
+.rr-auth .ng-dialog-note { margin-top: 0; }
+.rr-auth p.ng-expiry { margin: 6px 0 0; color: var(--ng-muted); font-size: 12px; }
+@media (min-width: 900px) {
+  .rr-auth[data-page='register'].ng-shell { padding-block: 20px; }
+  .rr-auth[data-page='register'] .ng-panel { padding-block: 26px 17px; }
+  .rr-auth[data-page='register'] .ng-form-region { padding-block: 20px 12px; }
+}
 @media (min-width: 900px) and (max-height: 760px) {
   .rr-auth.ng-shell { padding-block: 20px max(20px, env(safe-area-inset-bottom)); }
   .rr-auth .ng-board { min-height: 580px; }
@@ -429,20 +500,25 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   .rr-auth .ng-heading { width: fit-content; max-width: 68%; margin: 0; font-size: clamp(19px, 4.5vw, 26px); letter-spacing: 0; }
   .rr-auth .ng-heading span { margin-top: 2px; }
   .rr-auth .ng-art { position: absolute; top: 60%; right: 7px; width: clamp(132px, 45%, 228px); height: 78%; margin: 0; translate: 0 -50%; pointer-events: none; }
-  .rr-auth .ng-motion-toggle { inset: 5px 9px auto auto; }
   .rr-auth .ng-panel { padding: 19px clamp(17px, 5.5vw, 34px) 16px; }
   .rr-auth .ng-form-region { padding: 18px 0 9px; }
   .rr-auth .ng-form-header { margin-bottom: 15px; }
   .rr-auth .ng-form-header p { margin-top: 6px; }
-  .rr-auth .ng-field { margin-bottom: 12px; }
+  .rr-auth .ng-field { margin-bottom: 16px; }
   .rr-auth .ng-control :is(input, select, textarea) { font-size: 16px; }
-  .rr-auth .ng-fields-pair { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .rr-auth .ng-form-options { margin-bottom: 18px; }
 }
 
 @media (max-width: 479px) {
   .rr-auth.ng-shell { align-items: start; padding: 0 0 env(safe-area-inset-bottom); }
   .rr-auth .ng-board { border-inline: 0; border-top: 0; border-radius: 0 0 20px 20px; }
   .rr-auth .ng-form-header h1 { font-size: 27px; }
+  .rr-auth .ng-stepper li { font-size: 12px; }
+  .rr-auth .ng-stepper button { gap: 4px; }
+  .rr-auth .ng-step-index { width: 21px; height: 21px; }
+  .rr-auth .ng-registration .ng-field, .rr-auth.ng-dialog .ng-field { margin-bottom: 14px; }
+  .rr-auth .ng-form-actions .ng-primary { padding-inline: 14px; }
+  .rr-auth .ng-form-actions .ng-arrow { display: none; }
 }
 @media (max-width: 899px) and (max-height: 630px) {
   .rr-auth .ng-brand { min-height: 118px; gap: 8px; padding-block: 10px; }
@@ -451,7 +527,7 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   .rr-auth .ng-form-region { padding-top: 13px; }
   .rr-auth .ng-form-header { margin-bottom: 12px; }
   .rr-auth .ng-field { margin-bottom: 9px; }
-  .rr-auth .ng-login-note { margin-bottom: 11px; }
+  .rr-auth .ng-form-options { margin-bottom: 14px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .rr-auth *, .rr-auth *::before, .rr-auth *::after { animation-duration: 0s !important; transition-duration: 0s !important; }
@@ -462,6 +538,8 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
   .rr-auth.ng-overlay { background: #343936; backdrop-filter: none; }
 }
 @media (forced-colors: active) {
+  .rr-auth .ng-check-mark input { appearance: auto; }
+  .rr-auth .ng-check-mark svg { display: none; }
   .rr-auth .ng-tab-text { color: LinkText; background: none; }
   .rr-auth .ng-tab[aria-current='page'] { outline: 2px solid Highlight; outline-offset: -2px; }
   .rr-auth .ng-tab:focus-visible { outline: 2px solid CanvasText; outline-offset: 1px; }

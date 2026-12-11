@@ -159,6 +159,31 @@
   & .av-focus .av-section {
     margin-bottom: 4px;
   }
+  & .av-focus-shortcuts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 4px 0 10px;
+  }
+  & .av-focus-shortcuts a {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 31px;
+    padding: 4px 9px;
+    border: 1px solid #cde3dc;
+    border-radius: 9px;
+    background: #f2f8f6;
+    color: #00594e;
+    font-size: 12px;
+    font-weight: 610;
+  }
+  & .av-focus-shortcuts a:hover { background: #e1f0ea; }
+  & .av-focus-shortcuts b { font-variant-numeric: tabular-nums; }
+  & .av-task-copy { min-width: 0; }
+  & .av-task-copy strong { font-size: inherit; font-weight: 660; }
+  & .av-task-copy small { max-width: 100%; overflow-wrap: anywhere; }
+  & .av-task-copy time { display: inline-block; white-space: nowrap; font-variant-numeric: tabular-nums; }
   & .av-tasks li + li {
     border-top: 1px solid #e8eef1;
   }
@@ -214,6 +239,7 @@
     color: #89500a;
     background: #fff3da;
   }
+  & .av-tasks .av-overdue { color: #8b242d; background: #fce7e9; }
   & .av-notice {
     background: #fff5d9;
     color: #714412;
@@ -466,6 +492,10 @@
     }
   }
 }
+@media (width < 640px) {
+  [data-home-experience='aurora-v5'] .av-focus-shortcuts a { min-height: 44px; }
+}
+
 @media (hover: hover) and (pointer: fine) {
   [data-home-experience='aurora-v5'][data-home-motion='expressive'] .av-tile:hover {
     transform: translateY(-2px);

@@ -66,4 +66,4 @@ backend/scripts/smoke_image_translation.py --output <目录> 使用合成图片�
 
 通用真实资料回归使用 `backend/scripts/benchmark_general_translation.py --manifest <私有清单> --output <私有目录> --engine online`。清单项包含 name/path/pages 和可选 direction/glossary。执行成功、源件哈希不变与语义/视觉验收分别记录，不能以状态或可打开文件替代准确率。测试资料包括服装技术图、18页规格表、17页毛绒纸样/工艺、大幅设计 PDF、刺绣材料表和历史 DECO 源页渲染；后者不能证明原 JPEG 元数据兼容。中译英、模糊旋转扫描、异常文字层与生产负载仍需要对应真实资料验收。原件和衍生结果不提交 Git。当前真实测试报告见私有 outputs/general-translation-20261104/qa/；实际已验证范围以报告为准。
 
-前端通过项目 visual-qa-loop 使用 Chrome DevTools MCP。本次浏览器配置目录被占用，实际路由、桌面/窄屏、键盘与下载交互尚未完成浏览器复核；构建和组件测试不能替代它。本地翻译使用已绑定的 MiMo-V2.6-Flash，生产镜像/配置不因此变更，生产部署及并发验收另行授权。
+当前验收按[前端工作流](../frontend/WORKFLOWS.md)选用具备所需能力的工具。该次历史点验的浏览器配置目录被占用，实际路由、桌面/窄屏、键盘与下载交互尚未完成浏览器复核；构建和组件测试不能替代它。本地翻译使用已绑定的 MiMo-V2.6-Flash，生产镜像/配置不因此变更，生产部署及并发验收另行授权。

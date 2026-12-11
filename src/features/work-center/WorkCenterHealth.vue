@@ -6,11 +6,12 @@ import { formatBusinessDateTime } from '@/lib/dateTime'
 import { sourceLabel, workHealth } from './health'
 import type { WorkSnapshot } from './types'
 const props = defineProps<{ snapshot?: WorkSnapshot | null; syncing?: boolean; badge?: boolean }>()
+const open = defineModel<boolean>('open', { default: false })
 defineEmits<{ retry: []; navigate: [] }>()
 const health = computed(() => workHealth(props.snapshot))
 </script>
 <template>
-  <Popover v-if="badge"
+  <Popover v-if="badge" v-model:open="open"
     ><PopoverTrigger as-child
       ><Button
         variant="ghost"
@@ -20,7 +21,7 @@ const health = computed(() => workHealth(props.snapshot))
           :is="syncing ? RefreshCw : health?.warning ? CircleAlert : health ? Info : CircleCheck"
           :size="15"
           :class="syncing ? 'nc-spin' : health?.warning ? 'text-amber-700' : 'text-primary'"
-        />{{
+        /><span class="nc-health-caption">{{
           syncing
             ? '同步中'
             : !snapshot
@@ -30,7 +31,7 @@ const health = computed(() => workHealth(props.snapshot))
                 : health
                   ? '来源说明'
                   : '已核验'
-        }}</Button
+        }}</span></Button
       ></PopoverTrigger
     >
     <PopoverContent class="nc-health-card" align="end" aria-label="核验与覆盖说明"
