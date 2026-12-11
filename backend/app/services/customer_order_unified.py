@@ -1457,6 +1457,7 @@ def create_unified_customer_preview(
             finish_row(row)
     from .customer_order_prices import apply_reference
     apply_reference(dict(factory_id=factory_id, customer_code=customer_code, rows=rows))
+    jakks_history_review = False
     if factory_id == 'huadeng' and customer_code in {'jakks', 'goliath', 'casdon', 'spin', 'simba'}:
         from .customer_order_huadeng_usd import apply_preview
         book = _load_workbook(schedule_content, read_only=customer_code != 'jakks')
@@ -1464,8 +1465,7 @@ def create_unified_customer_preview(
             apply_preview(book, detail_rows)
             if customer_code == 'jakks':
                 from .customer_order_jakks_unified import describe_history
-                for row in detail_rows:
-                    describe_history(row, history, book)
+                jakks_history_review = describe_history(detail_rows, history, book)
         finally: book.close()
     if factory_id in {'huaxing', 'huakang-d'} and customer_code == 'seasons':
         from .customer_order_seasons_layout import annotate, old_filename_conflict
@@ -1582,6 +1582,8 @@ def create_unified_customer_preview(
         "rows": rows if customer_code == "caixing" else detail_rows,
         "warnings": warnings,
     }
+    if jakks_history_review:
+        preview['_generation_fallback'] = True
     return decorate_manual_resolution_policy(preview)
 
 
@@ -1996,6 +1998,10 @@ def export_unified_customer_schedule(
     requested = set(skipped_issue_keys or set())
     _validate_resolutions(preview, requested, reconciliation_target)
 
+    if (factory_id, customer_code) == ('huadeng', 'jakks') and preview.get('_generation_fallback'):
+        from .customer_order_jakks_unified import AMBIGUOUS_LEGACY_SO
+        raise CustomerOrderUnifiedError(AMBIGUOUS_LEGACY_SO)
+
     if (factory_id, customer_code) == ('huaxing', 'barter') and any(
         issue.get('code') == 'barter_old_sku_replay' for row in preview['rows'] for issue in row.get('issues', [])
     ):
@@ -2020,18 +2026,18 @@ def export_unified_customer_schedule(
             from .customer_order_huadeng_usd import apply_preview
             apply_preview(workbook, rows)
         if (factory_id, customer_code) == ('huadeng', 'jakks'):
-            from .customer_order_jakks_unified import existing_rows
+            from .customer_order_jakks_unified import AMBIGUOUS_LEGACY_SO, export_cancellations, resolve_order_history, upgrade_supplements
             history = read_unified_history(schedule_content, factory_id=factory_id, customer_code=customer_code, _workbook=workbook)
             cancellations = [row for row in rows if row.get('document_kind') == 'cancellation']
-            from .customer_order_jakks_unified import export_cancellations
             export_cancellations(workbook, cancellations, history, preview['warnings'], price_columns=huadeng_columns)
             rows = [row for row in rows if row not in cancellations]
-            from .customer_order_jakks_unified import upgrade_supplements
-            upgrade_supplements(workbook, rows, history, preview['warnings'])
-            repeats = [row for row in rows if existing_rows(row, history)]
+            repeats, ambiguous = resolve_order_history(rows, history)
+            if ambiguous:
+                raise CustomerOrderUnifiedError(AMBIGUOUS_LEGACY_SO)
+            upgrade_supplements(workbook, rows, repeats, preview['warnings'])
             if repeats:
                 preview['warnings'].append(f'Jakks 排期已有 {len(repeats)} 条相同批次、合同、PO、完整货号、数量及货期；本次未重复追加，原记录与走货资料保留。')
-                rows = [row for row in rows if row not in repeats]
+                rows = [row for row in rows if row['id'] not in repeats]
         if huaxing.enabled(factory_id, customer_code):
             huaxing.export_rows(workbook, rows)
         elif huakang_unified.enabled(factory_id, customer_code) or regional.enabled(factory_id, customer_code):

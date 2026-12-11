@@ -1,11 +1,18 @@
 from io import BytesIO
 from copy import deepcopy
 from dataclasses import replace
+import json
+from urllib.parse import unquote
 import openpyxl
+import pytest
 from openpyxl.styles import PatternFill
+from app.services.auth import get_current_user
 from app.services import customer_order_unified as u
 from app.services.customer_order_jakks_unified import cancellation_matches
 from app.services.huadeng_order_legacy import jakks_po_parser as p
+from test_customer_order_goliath_compact import pdf_page
+from test_customer_order_ledger import user
+from test_customer_order_zuru_api import client
 from test_jakks_supplementary_contract import contract_text, workbook_bytes
 
 
@@ -26,6 +33,17 @@ def args(schedule=None, files=None):
         schedule_content=schedule or workbook_bytes())
 
 
+def legacy_so_workbook(content, references):
+    workbook = openpyxl.load_workbook(BytesIO(content))
+    for sheet in workbook:
+        reference_column = 5 if sheet.title == u.ITEM_SHEET else 4
+        for row in range(4, sheet.max_row + 1):
+            cell = sheet.cell(row, reference_column)
+            if cell.value in references:
+                cell.value = '5475162'
+    return workbook
+
+
 def test_line_numbers_not_enumeration_same_quantity_and_retry(monkeypatch):
     monkeypatch.setattr(p, 'extract_text', lambda _: (text(same=True), False))
     v = u.create_unified_customer_preview(**args())
@@ -36,6 +54,86 @@ def test_line_numbers_not_enumeration_same_quantity_and_retry(monkeypatch):
     assert sum(float(r.quantity) for r in h if r.contract_no=='811784') == 848
     monkeypatch.setattr(p, 'extract_text', lambda _: (text(two=False).replace('Line#: 1.000','Line#: 2.000'), False))
     assert u.create_unified_customer_preview(**args(out))['rows'][0]['reference_no']=='5475162-2'
+
+
+@pytest.mark.parametrize('ambiguous', [False, True])
+def test_old_bare_so_repeat_warning_requires_unique_history(monkeypatch, ambiguous):
+    source = text()
+    second_item = source.index('416984-PB SONIC', source.index('Line#: 1.000'))
+    source = source[:second_item] + source[second_item:].replace('416984-PB', '999999-PB')
+    monkeypatch.setattr(p, 'extract_text', lambda _: (source, False))
+    generated, _, _ = u.export_unified_customer_schedule(**args())
+    workbook = legacy_so_workbook(generated, {'5475162-1', '5475162-2'})
+    if ambiguous:
+        item = workbook[u.ITEM_SHEET]
+        first_line = next(row for row in item.values if row[3:4] == ('811784',) and row[7] == '416984-PB')
+        item.append(first_line)
+    buf = BytesIO()
+    workbook.save(buf)
+
+    preview = u.create_unified_customer_preview(**args(buf.getvalue()))
+    by_product = {
+        row['product_no']: [
+            (issue['severity'], issue['field'], issue['message'])
+            for issue in row['issues'] if issue['code'] == 'duplicate_existing_order'
+        ]
+        for row in preview['rows']
+    }
+    assert set(by_product) == {'416984-PB', '999999-PB'}
+    expected = ('warning', 'contract_no',
+        '排期已有相同批次、合同、PO、完整货号、数量及货期；保留原记录，不重复追加。')
+    assert by_product['999999-PB'] == [expected]
+    assert by_product['416984-PB'] == ([] if ambiguous else [expected])
+    assert preview['summary']['blocked'] == 0
+    assert bool(preview.get('_generation_fallback')) == ambiguous
+
+
+def test_numbered_repeat_reserves_old_line_before_bare_so_matching(monkeypatch):
+    monkeypatch.setattr(p, 'extract_text', lambda _: (text(same=True), False))
+    generated, _, _ = u.export_unified_customer_schedule(**args())
+    workbook = legacy_so_workbook(generated, {'5475162-1'})
+    buf = BytesIO()
+    workbook.save(buf)
+    preview = u.create_unified_customer_preview(**args(buf.getvalue()))
+    assert [row['reference_no'] for row in preview['rows']] == ['5475162-1', '5475162-2']
+    assert all(any(issue['code'] == 'duplicate_existing_order' for issue in row['issues']) for row in preview['rows'])
+    output, _, result = u.export_unified_customer_schedule(**args(buf.getvalue()))
+    assert any('已有 2 条相同' in warning for warning in result['warnings'])
+    old = [row for row in u.read_unified_history(output, factory_id='huadeng', customer_code='jakks')
+           if row.contract_no == '811784']
+    assert [row.reference_no for row in old] == ['5475162', '5475162-2']
+
+
+def test_real_http_ambiguous_bare_so_keeps_original_and_both_source_lines(client):
+    client.test_app.dependency_overrides[get_current_user] = lambda: user(['read', 'export'], factory='huadeng')
+    one_line = pdf_page([(50, h * 12, line) for h, line in enumerate(text(two=False).splitlines(), start=5)])
+    source, _, _ = u.export_unified_customer_schedule(**args(files=[('old.pdf', one_line)]))
+    original = legacy_so_workbook(source, {'5475162-1'})
+    buf = BytesIO()
+    original.save(buf)
+    two_lines = pdf_page([(50, h * 12, line) for h, line in enumerate(text(same=True).splitlines(), start=5)])
+    files = [('po_files', ('formal.pdf', two_lines)), ('schedule_file', ('schedule.xlsx', buf.getvalue()))]
+    form = {'factory_id': 'huadeng', 'received_date': '2026-11-19'}
+    response = client.post('/api/customer-orders/jakks/preview-batch', files=files, data=form)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview['generation_notice']['mode'] == 'pending'
+    assert [row['reference_no'] for row in preview['rows']] == ['5475162-1', '5475162-2']
+    for row in preview['rows']:
+        codes = {issue['code'] for issue in row['issues']}
+        assert 'jakks_legacy_so_ambiguous' in codes and 'duplicate_existing_order' not in codes
+
+    response = client.post('/api/customer-orders/jakks/export-batch', files=files,
+        data=dict(form, confirmed='true', preview_fingerprint=preview['preview_fingerprint']))
+    assert response.status_code == 200, response.text
+    assert response.headers['x-preview-fingerprint'] == preview['preview_fingerprint']
+    assert json.loads(unquote(response.headers['x-warehouse-sync']))['status'] == 'SKIPPED'
+    assert '识别结果待核对' in unquote(response.headers['content-disposition'])
+    output = openpyxl.load_workbook(BytesIO(response.content))
+    for sheet in original:
+        assert list(output[sheet.title].values) == list(sheet.values)
+    review = output['本次识别结果']
+    assert [row[3] for row in review.iter_rows(min_row=2, values_only=True)] == ['5475162-1', '5475162-2']
 
 
 def test_row4_header_styles_and_existing_shipped_rows_survive(monkeypatch):
