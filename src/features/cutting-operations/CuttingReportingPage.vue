@@ -477,7 +477,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
           </div>
       </SectionPanel>
         <CuttingSubnav v-if="selected" :model-value="reportingView" :items="reportingTabs" label="每日记录工作视图" @update:model-value="changeReportingView" />
-        <CuttingTaskBoard v-show="reportingView==='tasks'" cards reporting @loaded-query="taskQueryLoaded">
+        <CuttingTaskBoard v-show="reportingView==='tasks'" cards reporting :permissions="access?.permissions" @loaded-query="taskQueryLoaded">
           <template #order-changes="{ count, query: keyword }"><Button variant="outline" size="sm" @click="showOrders(true,keyword)"><StatusPill :label="`订单变更待确认 · ${count} 笔`" tone="amber" compact /></Button></template>
         </CuttingTaskBoard>
         <SectionPanel v-show="reportingView!=='tasks'||!!entry||!!pending" class="cutting-content-panel report-main" :title="orderTitle">

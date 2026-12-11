@@ -11,7 +11,9 @@ import CuttingVisualCard from './CuttingVisualCard.vue'
 import { workspaceApi,businessDay,type TaskView } from './workspaceApi'
 import { errorMessage } from './api'
 import { cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, type TaskFilters } from './location'
-const props=defineProps<{reporting?:boolean;cards?:boolean;actionable?:boolean}>()
+const props=defineProps<{reporting?:boolean;cards?:boolean;actionable?:boolean;permissions?:string[]}>()
+const canWriteReport=computed(()=>props.permissions?.includes('report_write')??false)
+const canWritePlan=computed(()=>props.permissions?.includes('plan_write')??false)
 const emit=defineEmits<{ 'loaded-query': [filters: TaskFilters, lineId: unknown] }>()
 const filterId=`cutting-tasks-${useId()}`
 const route=inject(routeLocationKey,undefined)
@@ -49,13 +51,16 @@ const metrics=computed(()=>{const s=result.value?.stats;return props.reporting?[
   {label:'已交接',value:s?.handed??'—',unit:'套'},
 ]})
 const exceptionPreview=computed(()=>result.value?.data.filter(row=>row.reasons.length).slice(0,3)??[])
-function quickDestination(row:TaskView['data'][number]){
+function reportDestination(row:TaskView['data'][number]){
   const date=result.value?.day??day.value
   const target=cuttingDestination(row.line_id,date.slice(0,7),'reporting',row.daily_document_id?'report':'task',row.daily_document_id??row.task_id)
-  return {...target,query:{...target.query,day:date,task_day:date,quick_report:'1',quick_reported:row.reported?'1':undefined}}
+  return {...target,query:{...target.query,day:date,task_day:date,...(canWriteReport.value
+    ? {quick_report:'1',quick_reported:row.reported?'1':undefined}
+    : {reporting_view:'records'})}}
 }
 function exceptionLink(row:TaskView['data'][number],reason:string) {
   const date=result.value?.day??day.value
+  if(reason===missingReport&&!canWriteReport.value)return reportDestination(row)
   if(reason===pendingReadiness){
     const target=cuttingDestination(row.line_id,date.slice(0,7),'planning')
     return {...target,query:{...target.query,day:date,plan_action:'readiness'}}
@@ -65,7 +70,13 @@ function exceptionLink(row:TaskView['data'][number],reason:string) {
   return {...target,query:{...target.query,day:date,...(isReport?{task_day:date,reporting_view:reason==='外发收回待验收'?'external':'records'}:{})}}
 }
 const pendingReadiness='物料及前置条件待实际核定'
-const exceptionLabels:Record<string,string>={'外发收回待验收':'收回与验收','已结束业务日未填报':'补填当日日报','计划依据已变更':'复核计划','计划已逾期未完成':'核对逾期计划',[pendingReadiness]:'核定执行条件'}
+const missingReport='已结束业务日未填报'
+const exceptionLabels:Record<string,string>={'外发收回待验收':'收回与验收',[missingReport]:'补填当日日报','计划依据已变更':'复核计划','计划已逾期未完成':'核对逾期计划',[pendingReadiness]:'核定执行条件'}
+function exceptionLabel(reason:string,fallback=reason){
+  if(reason===missingReport&&!canWriteReport.value)return '查看日报'
+  if(reason===pendingReadiness&&!canWritePlan.value)return '查看排期'
+  return exceptionLabels[reason]??fallback
+}
 const waitingAcceptance='外发收回待验收'
 const stalePlan='计划依据已变更'
 function taskDetail(row:TaskView['data'][number]){
@@ -77,7 +88,7 @@ function taskAction(row:TaskView['data'][number]){
   if(row.reasons.includes(waitingAcceptance))return {label:'处理外发验收',to:exceptionLink(row,waitingAcceptance)}
   if(!row.reported&&row.reasons.includes(stalePlan))return {label:'复核计划',to:exceptionLink(row,stalePlan)}
   if(row.historical)return {label:'查看任务记录',to:taskDetail(row)}
-  return {label:row.reported?'查看／更正日报':'填数',to:quickDestination(row)}
+  return {label:canWriteReport.value?(row.reported?'查看／更正日报':'填数'):'查看日报',to:reportDestination(row)}
 }
 function load(page=applied.value?.page??1){return read({...baseFilters.value,page})}
 function queryTasks(){return read({day:day.value,q:query.value,execution:execution.value,scope:baseFilters.value.scope,page:1})}
@@ -204,7 +215,7 @@ watchCuttingWorkspace(()=>void load())
             <strong>{{row.order_no}} · {{row.task_name}}</strong>
             <span class="cutting-muted">{{row.customer}} · {{row.item_no}} · {{row.resource_name}}</span>
             <div class="cutting-master-actions">
-              <Button v-for="reason in row.reasons" :key="reason" as-child size="sm" variant="outline"><RouterLink :to="exceptionLink(row,reason)">{{exceptionLabels[reason]??reason}}</RouterLink></Button>
+              <Button v-for="reason in row.reasons" :key="reason" as-child size="sm" variant="outline"><RouterLink :to="exceptionLink(row,reason)">{{exceptionLabel(reason)}}</RouterLink></Button>
             </div>
           </li>
         </ul>
@@ -230,9 +241,9 @@ watchCuttingWorkspace(()=>void load())
         <CuttingVisualCard v-for="row in result?.data" :key="row.line_id+row.task_id" :title="row.task_name" :eyebrow="`${row.order_no} · ${row.customer} · ${row.item_no}`" :status="row.reasons.length?row.reasons.join(' · '):row.reported?'已填报':'待填报'" :value="row.day_completed+' / '+row.planned" unit="套 · 当日合格／计划" :progress="row.planned>0?row.day_completed/row.planned*100:undefined" :to="taskDetail(row)">
           <p>{{row.resource_name}} · {{row.execution==='internal'?'本厂':'外发'}} · 累计完成 {{row.completed}}／{{row.target_sets}} 套</p>
           <p class="cutting-muted">当日已交接 {{row.day_handed}} 套<span v-if="row.execution==='outsourced'"> · 收回 {{row.returned}}／验收 {{row.accepted}} 套</span></p>
-          <template #headingAction><RouterLink class="cutting-card-action" :to="actionable?taskAction(row).to:quickDestination(row)">{{actionable?taskAction(row).label:'填数／办理'}}</RouterLink></template>
+          <template #headingAction><RouterLink class="cutting-card-action" :to="actionable?taskAction(row).to:reportDestination(row)">{{actionable?taskAction(row).label:canWriteReport?'填数／办理':'查看日报'}}</RouterLink></template>
           <div v-if="row.reasons.length" class="cutting-task-reasons">
-            <template v-if="actionable"><RouterLink v-for="reason in row.reasons" :key="reason" :to="exceptionLink(row,reason)" class="cutting-detail-link" :title="reason">{{exceptionLabels[reason]??reason}}</RouterLink></template>
+            <template v-if="actionable"><RouterLink v-for="reason in row.reasons" :key="reason" :to="exceptionLink(row,reason)" class="cutting-detail-link" :title="reason">{{exceptionLabel(reason)}}</RouterLink></template>
             <p v-else class="cutting-muted">{{row.reasons.join(' · ')}}</p>
           </div>
         </CuttingVisualCard>
@@ -246,8 +257,8 @@ watchCuttingWorkspace(()=>void load())
           <td><StatusPill :label="row.reported?'已填报':row.planned?'未填报':'计划外实绩'" compact /></td>
           <td><p v-for="reason in row.reasons" :key="reason">{{reason}}</p><span v-if="!row.reasons.length">—</span></td>
           <td><div class="cutting-master-actions">
-            <Button as-child size="sm" variant="outline"><RouterLink :to="{...cuttingDestination(row.line_id,(result?.day??day).slice(0,7),'reporting','task',row.task_id),query:{...cuttingDestination(row.line_id,(result?.day??day).slice(0,7),'reporting','task',row.task_id).query,day:result?.day??day,task_day:result?.day??day}}">填数／查看</RouterLink></Button>
-            <Button v-for="reason in row.reasons" :key="reason" as-child size="sm" variant="outline"><RouterLink :to="exceptionLink(row,reason)">{{exceptionLabels[reason]??'处理异常'}}</RouterLink></Button>
+            <Button as-child size="sm" variant="outline"><RouterLink :to="canWriteReport?taskDetail(row):reportDestination(row)">{{canWriteReport?'填数／查看':'查看日报'}}</RouterLink></Button>
+            <Button v-for="reason in row.reasons" :key="reason" as-child size="sm" variant="outline"><RouterLink :to="exceptionLink(row,reason)">{{exceptionLabel(reason,'处理异常')}}</RouterLink></Button>
           </div></td>
         </tr></tbody>
       </table></div>
