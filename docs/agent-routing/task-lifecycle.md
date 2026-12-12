@@ -9,9 +9,9 @@
 ## 记录候选和检查
 
 1. `npm run task:list` 只读显示当前工作区的任务、原状态、分支、HEAD、候选状态和原候选未通过的检查。无有效清单的目录单列。`CURRENT` 仅表示工作区与封存候选匹配；最终证据完整性和关闭资格以 `npm run task:close -- <id>` 的只读预览为准。过期候选的历史 PASS 保留原含义。
-2. `npm run task:open -- <id> <profile> <owner> [--cross-review]` 记录已有改动，在被忽略的 `.task-work/<id>/` 保留材料。需要独立交叉复核时启用选项。可在重新封存时显式追加该要求。
-3. `npm run task:knowledge -- <id> UNCHANGED "原因"`，或 `UPDATED "原因" <已改现行文档路径...>`。随后 `npm run task:seal -- <id> [--cross-review] <全部实际变化路径...>`。封存计入未跟踪文件、删除及原有改动的变化，排除未改变的原有脏文件。docs 允许只读任务的空范围。
-4. `npm run task:record -- <id> <check> <PASS|FAIL|BLOCKED> <actor> <reports/或evidence/下的文件...>`。各项检查可独立记录，基于同一候选。修订知识决定或重新封存后需对新候选重新取证。
+2. `npm run task:open -- <id> <profile> <owner> [--cross-review] [--alongside <其他任务文件...>]` 记录已有改动，在被忽略的 `.task-work/<id>/` 保留材料。工具分别核对已有暂存版本与工作副本，原样保留暂存区。
+3. `npm run task:knowledge -- <id> UNCHANGED "原因"`，或 `UPDATED "原因" <已改现行文档路径...>`。随后 `npm run task:seal -- <id> [--cross-review] <本任务全部实际变化路径...>`。封存计入未跟踪文件、删除及已有改动的变化。docs 可封存空范围的已授权审计。
+4. `npm run task:record -- <id> <check> <PASS|FAIL|BLOCKED> <actor> <reports/或evidence/下的文件...>`。各项检查可独立记录。重复相同知识决定或封存相同指纹会保留检查结果，关闭时仍核验证据。候选、知识决定或必要检查变化后重新取证。
 
 | profile | 默认必要证据 |
 | --- | --- |
@@ -21,6 +21,14 @@
 | high-risk-ui | high-risk 各项，另加 browser、design-review |
 
 `--cross-review` 增加独立技术复核（若尚无）和另一位评审者的交叉审核。评审者与实施者分离，交叉审核还与前面的评审者分离。独立评审使用各自的证据文件。工具校验标签、候选与哈希，身份、内容和结论须据实说明。旧 v1 清单沿用原必选检查。
+
+## 同一工作区并行
+
+已有暂存文件保持原样时可以直接开工。任务内变动在封存和验证期间留在工作副本。遇到合并冲突或暂存版本变化，先核对改动归属，保留各方现场。
+
+两个互不依赖的任务共用工作区时，docs、code、ui 可在开工时用 `--alongside` 逐个声明**另一项工作**会改的文件。例如改报价页时，另一人独立维护使用文档，可用 `npm run task:open -- quote-layout ui designer --alongside README.md`。使用仓库相对路径和正斜杠，按文件精确匹配。任务自身的改动和共享依赖留在验证范围。分不清依赖关系时沿用默认全工作区核对。
+
+并行清单 v3 把约定的路径绑定到候选，封存和关闭记录当时的并行差异。并行文件变化可沿用同一候选证据，关闭预览后再变化则刷新预览。未声明的变化仍参与指纹。两个 high-risk 档始终核对整个工作区。
 
 ## 基线变化与归档
 

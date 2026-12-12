@@ -2,7 +2,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import MemberDirectoryEntry from '@/components/directory/MemberDirectoryEntry.vue'
+import CollaborationEntry from '@/features/collaboration/CollaborationEntry.vue'
 import TopBar from '@/components/layout/TopBar.vue'
 import { factoryContexts, productionFactoryContextIds } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
@@ -84,7 +84,7 @@ describe('TopBar factory switcher', () => {
     } finally { unregister(); wrapper.unmount() }
   })
 
-  it('places the member directory in the global header with the current scope', () => {
+  it('places a single combined collaboration entry in the global header', () => {
     const pinia = createPinia()
     setActivePinia(pinia)
     const store = useAppStore()
@@ -102,10 +102,10 @@ describe('TopBar factory switcher', () => {
       },
     })
 
-    const entry = wrapper.getComponent(MemberDirectoryEntry)
+    expect(wrapper.findAllComponents(CollaborationEntry)).toHaveLength(1)
     expect(wrapper.find('[data-testid="topbar-member-directory-slot"]').exists()).toBe(true)
-    expect(entry.props('currentFactoryId')).toBe('huakang-b')
-    expect(entry.props('currentDepartment')).toBe('qc')
+    expect(wrapper.getComponent(CollaborationEntry).props('edge')).toBe(false)
+    wrapper.unmount()
   })
 
   it.each([
@@ -219,7 +219,7 @@ describe('TopBar factory switcher', () => {
     try {
       await wrapper.get('button[aria-label="切换至华康B"]').trigger('click')
       expect(store.activeFactoryId).toBe('huakang-b')
-      expect(wrapper.getComponent(MemberDirectoryEntry).props('currentFactoryId')).toBe('huakang-b')
+      expect(wrapper.findAllComponents(CollaborationEntry)).toHaveLength(1)
       expect(routeState.query).toEqual(query)
       expect(routerReplaceMock).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }

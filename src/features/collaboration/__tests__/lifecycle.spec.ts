@@ -6,6 +6,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useDirectoryQuery } from '@/composables/useDirectoryQuery'
 import { useMessagingStore } from '@/stores/messaging'
 import ChatPanel from '../ChatPanel.vue'
+import BusinessShareButton from '../BusinessShareButton.vue'
 const mocks = vi.hoisted(() => ({ members: vi.fn(), get: vi.fn(), patch: vi.fn(), post: vi.fn() }))
 vi.mock('@/api/directory', () => ({ directoryApi: { getMembers: mocks.members } }))
 vi.mock('@/api/collaboration', () => ({ collaborationApi: { get: mocks.get, patch: mocks.patch, post: mocks.post } }))
@@ -113,7 +114,7 @@ describe('collaboration request ownership', () => {
     store.history.cid = [...Array.from({length:50}, (_,i)=>message(i+1)),...Array.from({length:50}, (_,i)=>message(i+151))]; store.hasMore.cid = true
     const loaded = deferred<object>()
     mocks.get.mockReturnValueOnce(loaded.promise)
-    const wrapper = mount(ChatPanel, {props:{fullPage:true},global:{stubs:{RouterLink:true,Teleport:true,AppreciationDialog:true}}})
+    const wrapper = mount(ChatPanel, {props:{fullPage:true},global:{stubs:{RouterLink:true,Teleport:true}}})
     const scroller = wrapper.get('.connect-message-scroll').element as HTMLElement
     scroller.scrollTop = 300
     const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function(this: HTMLElement) {
@@ -130,28 +131,44 @@ describe('collaboration request ownership', () => {
     expect(scroller.scrollTop).toBe(mode === 'same' ? 300 : 900)
     bounds.mockRestore(); wrapper.unmount(); store.bind('')
   })
-  it('retains attachments when sharing a reference and ignores a preview from a previous conversation', async () => {
+  it('rechecks a historical peer in the conversation before opening their employment profile', async () => {
+    const store=useMessagingStore();store.bind('alice:1');store.selectedId='cid'
+    const peer={id:'bob',display_name:'王工',available:true,org_name:'原厂区',position:'工程师'}
+    const conv={id:'cid',peer,last_message_seq:0,last_read_seq:0,unread:0,revision:1,updated_at:'',mute_until:null,pin_order:0,archived_at:null,version:1,peer_read_seq:null,last_message:null}
+    store.conversations=[conv]
+    store.drafts.cid={text:'',reply_to_id:null,attachment_ids:[],version:0,revision:0,savedRevision:0,saving:false,error:'',reference:null}
+    mocks.get.mockResolvedValueOnce({...conv,peer:{id:'bob',display_name:'王工',available:false}})
+    const wrapper=mount(ChatPanel,{props:{fullPage:true},global:{stubs:{RouterLink:true,Teleport:true}}})
+    await wrapper.get('[aria-label="查看对方任职档案"]').trigger('click');await flushPromises()
+    expect(mocks.get).toHaveBeenCalledWith('/conversations/cid',expect.any(AbortSignal))
+    expect(wrapper.find('.connect-profile').exists()).toBe(false)
+    expect(wrapper.text()).toContain('成员当前不可联系，仍可查看历史')
+    expect(wrapper.text()).not.toContain('原厂区')
+    expect(wrapper.get('[aria-label="查看对方任职档案"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount();store.bind('')
+  })
+  it('validates a business share without overwriting an attachment draft or applying a dismissed preview', async () => {
     const store = useMessagingStore(); store.bind('alice:1')
-    for (const id of ['first', 'second']) {
-      store.conversations.push({ id, peer: { id, display_name: id, available: true }, last_message_seq: 0, last_read_seq: 0, unread: 0, revision: 1, updated_at: '', mute_until: null, pin_order: 0, archived_at: null, version: 1, peer_read_seq: null, last_message: null })
-      store.drafts[id] = { text: '保留说明', reply_to_id: null, attachment_ids: [], version: 0, revision: 0, savedRevision: 0, saving: false, error: '', reference: null }
-    }
-    store.selectedId = 'first'; store.drafts.first!.attachment_ids = ['staged-image']
-    const wrapper = mount(ChatPanel, { props: { fullPage: true }, global: { stubs: { RouterLink: true, Teleport: true, AppreciationDialog: true } } })
-    await wrapper.get('[aria-label="分享业务记录"]').trigger('click')
-    await wrapper.get('[aria-label="业务记录 ID"]').setValue('order-1')
-    await wrapper.get('.connect-reference-form').trigger('submit')
-    expect(mocks.post).not.toHaveBeenCalled()
-    expect(store.drafts.first!.attachment_ids).toEqual(['staged-image'])
-    expect(wrapper.text()).toContain('当前草稿还有附件')
-    store.drafts.first!.attachment_ids = []
+    store.capabilities = {enabled:true, eligible:true, owner:{user_id:'alice',employment_epoch:1}, features:{}}
+    store.drafts.first = { text:'保留说明',reply_to_id:null,attachment_ids:['staged-image'],version:0,revision:0,savedRevision:0,saving:false,error:'',reference:null }
+    const openPeer = vi.spyOn(store, 'openPeer').mockResolvedValue('first')
+    mocks.members.mockResolvedValue({ items: [{id:'bob',display_name:'王工',actions:{can_message:true}}] })
+    const wrapper = mount(BusinessShareButton, { props: {reference:{resource_type:'molding_sample',resource_id:'sample',factory_id:'huakang-a'}},global:{stubs:{Teleport:true}} })
+    await wrapper.get('.connect-share').trigger('click'); await flushPromises()
+    mocks.post.mockResolvedValueOnce({reference:{available:true},peer_can_view:true})
+    await wrapper.get('.connect-contact-link').trigger('click'); await flushPromises()
+    expect(openPeer).toHaveBeenCalledWith('bob')
+    expect(store.drafts.first.attachment_ids).toEqual(['staged-image'])
+    expect(store.error).toContain('当前草稿还有附件')
+    store.drafts.first.attachment_ids = []
     const preview = deferred<object>(); mocks.post.mockReturnValueOnce(preview.promise)
-    await wrapper.get('.connect-reference-form').trigger('submit')
-    store.selectedId = 'second'; await flushPromises()
-    preview.resolve({ reference: { available: true }, peer_can_view: true }); await flushPromises()
-    expect(store.drafts.first!.reference).toBeNull()
-    expect(store.drafts.second!.reference).toBeNull()
-    expect(store.drafts.second!.text).toBe('保留说明')
+    await wrapper.get('.connect-share').trigger('click'); await flushPromises()
+    await wrapper.get('.connect-contact-link').trigger('click')
+    await wrapper.get('[aria-label="关闭分享"]').trigger('click')
+    preview.resolve({reference:{available:true},peer_can_view:true}); await flushPromises()
+    expect(store.drafts.first.reference).toBeNull()
+    expect(store.drafts.first.text).toBe('保留说明')
+    expect(openPeer).toHaveBeenCalledTimes(1)
     wrapper.unmount(); store.bind('')
   })
 })

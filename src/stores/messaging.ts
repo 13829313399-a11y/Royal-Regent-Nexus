@@ -1,9 +1,10 @@
 import { computed, reactive, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
-import { collaborationApi as api, type Capabilities, type Conversation, type Message, type MessagePayload, type MessagePage, type Draft, type Bootstrap, type SyncBatch, type Page, type MemberProfile, type Preferences, type Reference, type Attachment } from '@/api/collaboration'
+import { collaborationApi as api, type Capabilities, type Conversation, type Message, type MessagePayload, type MessagePage, type Draft, type Bootstrap, type SyncBatch, type Page, type Preferences, type Reference, type Attachment } from '@/api/collaboration'
 import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
+import { messagingCapabilities, messagingEnabled } from '@/features/collaboration/capabilities'
 import { consumeStream } from '@/features/collaboration/stream'
 import { requestSurface, releaseSurface } from '@/features/collaboration/panelCoordinator'
 
@@ -17,8 +18,11 @@ export const useMessagingStore = defineStore('messaging', () => {
   const history = reactive<Record<string, Message[]>>({}), drafts = reactive<Record<string, Composer>>({}), pending = reactive<Record<string, Pending[]>>({})
   const hasMore = reactive<Record<string, boolean>>({}), loading = reactive<Record<string, boolean>>({})
   const selectedId = ref(''), opened = ref(false), unread = ref(0), cursor = ref(''), status = ref('正在连接'), error = ref('')
-  const profile = ref<MemberProfile | null>(null), preferences = ref<Preferences | null>(null), nextConversationCursor = ref<string | null>(null)
-  const ready = computed(() => Boolean(capabilities.value?.enabled && capabilities.value.eligible))
+  const preferences = ref<Preferences | null>(null), nextConversationCursor = ref<string | null>(null)
+  const canViewDirectory = computed(() => auth.currentUser?.internal_member === true)
+  const ready = computed(() => messagingEnabled && Boolean(capabilities.value?.enabled && capabilities.value.eligible))
+  const panelMessage = ref<{cid: string; seq: number} | null>(null)
+  const panelTab = ref<'messages' | 'directory'>('directory')
   const selected = computed(() => conversations.value.find(c => c.id === selectedId.value))
   const visibleMessages = computed(() => history[selectedId.value] ?? [])
   let controller = new AbortController(), streamController: AbortController | undefined
@@ -30,22 +34,22 @@ export const useMessagingStore = defineStore('messaging', () => {
   const current = (key: string) => bound.value === key && identityKey.value === key && !controller.signal.aborted
 
   function stopNetwork() { networkVersion += 1; clearTimeout(timer); timer = undefined; streamController?.abort(); streamController = undefined }
-  function bind(key: string) {
+  function bind(key: string, preserveDirectory = false) {
     if (bound.value === key) return
     stopNetwork(); refreshVersion++; controller.abort(); controller = new AbortController(); bound.value = key
     draftTimers.forEach(clearTimeout); draftTimers.clear(); draftFlights.clear()
     for (const record of [history, drafts, pending, hasMore, loading]) for (const id of Object.keys(record)) delete record[id]
-    capabilities.value = null; conversations.value = []; selectedId.value = ''; opened.value = false; unread.value = 0; cursor.value = ''; profile.value = null; preferences.value = null; error.value = ''
-    releaseSurface('messages')
+    capabilities.value = null; panelMessage.value = null; conversations.value = []; selectedId.value = ''; if (!preserveDirectory) opened.value = false; panelTab.value = 'directory'; unread.value = 0; cursor.value = ''; preferences.value = null; error.value = ''
+    if (!preserveDirectory) releaseSurface('messages')
   }
   async function refreshCapabilities() {
     const key = bound.value, version = ++refreshVersion
-    if (!key) return
+    if (!key || !messagingEnabled) return
     try {
-      const result = await api.get<Capabilities>('/capabilities', controller.signal)
+      const result = await messagingCapabilities()
       if (!current(key) || version !== refreshVersion) return
       capabilities.value = result
-      if (!ready.value) { bind(''); return }
+      if (!ready.value) { bind('', canViewDirectory.value); return }
       if (cursor.value) {
         try {
           let batch: SyncBatch
@@ -68,16 +72,15 @@ export const useMessagingStore = defineStore('messaging', () => {
           cursor.value = ''; for (const id of Object.keys(history)) delete history[id]
         }
       }
-      const [boot, self] = await Promise.all([api.get<Bootstrap>('/bootstrap', controller.signal), api.get<MemberProfile>('/me/profile', controller.signal)])
+      const boot = await api.get<Bootstrap>('/bootstrap', controller.signal)
       if (!current(key) || version !== refreshVersion || cursorSeq(boot.cursor) < cursorSeq(cursor.value)) return
       conversations.value = boot.conversations.items; nextConversationCursor.value = boot.conversations.next_cursor
-      unread.value = boot.unread; preferences.value = boot.preferences; profile.value = self; cursor.value = boot.cursor; error.value = ''
+      unread.value = boot.unread; preferences.value = boot.preferences; cursor.value = boot.cursor; error.value = ''
       if (selectedId.value) await select(selectedId.value)
     } catch (caught) { if (current(key)) error.value = getApiErrorMessage(caught) }
   }
   function merge(items: Message[]) {
     for (const message of items) {
-      if (message.client_message_id && message.sender_user_id === capabilities.value?.owner.user_id) pending[message.conversation_id] = (pending[message.conversation_id] ?? []).filter(entry => entry.payload.client_message_id !== message.client_message_id)
       const rows = history[message.conversation_id] ??= []
       const index = rows.findIndex(old => old.id === message.id || old.message_seq === message.message_seq)
       if (index < 0) rows.push(message)
@@ -105,10 +108,10 @@ export const useMessagingStore = defineStore('messaging', () => {
         conversations.value = [conv, ...conversations.value.filter(c => c.id !== cid)]
       }
     }
-    if (batch.events.some(e => e.type === 'preferences.updated' || e.type === 'profile.changed')) {
-      const [p, pref] = await Promise.all([api.get<MemberProfile>('/me/profile', controller.signal), api.get<Preferences>('/me/preferences', controller.signal)])
+    if (batch.events.some(e => e.type === 'preferences.updated')) {
+      const pref = await api.get<Preferences>('/me/preferences', controller.signal)
       if (!current(key)) throw new Error('身份已变化')
-      profile.value = p; preferences.value = pref
+      if (!preferences.value || pref.version >= preferences.value.version) preferences.value = pref
     }
     for (const event of batch.events) {
       if (event.message) merge([event.message])
@@ -116,14 +119,13 @@ export const useMessagingStore = defineStore('messaging', () => {
         const draft = drafts[event.conversation_id]
         if (draft && draft.revision === draft.savedRevision && !draft.saving) await loadDraft(event.conversation_id)
       }
-      if (event.type.startsWith('appreciation.')) window.dispatchEvent(new Event('collaboration-appreciations-changed'))
     }
     if (!current(key)) throw new Error('身份已变化')
     if (cursorSeq(batch.cursor) < cursorSeq(cursor.value)) return
     unread.value = batch.unread; cursor.value = batch.cursor
     if (notify && !batch.has_more) for (const event of batch.events) {
-      if ((event.type === 'message.created' && event.message?.sender_user_id !== capabilities.value?.owner.user_id && !event.message?.retracted_at) || (event.type === 'appreciation.created' && event.notify_receiver)) {
-        window.dispatchEvent(new CustomEvent('collaboration-notification', { detail: { type: event.type, id: event.entity_id, conversation_id: event.conversation_id } }))
+      if (event.type === 'message.created' && event.message && event.message.sender_user_id !== capabilities.value?.owner.user_id && !event.message.retracted_at) {
+        window.dispatchEvent(new CustomEvent('collaboration-notification', { detail: { type: event.type, id: event.message.id, conversation_id: event.conversation_id } }))
       }
     }
   }
@@ -196,20 +198,30 @@ export const useMessagingStore = defineStore('messaging', () => {
     if (!current(key)) return
     drafts[cid] ??= { text: '', reply_to_id: null, attachment_ids: [], version: 0, revision: 0, savedRevision: 0, error: '', saving: false, reference: null }
   }
-  async function openPeer(peer: string) {
+  async function openPeer(peer: string, inPanel = true) {
     const key = bound.value
     if (!ready.value) return
     try {
       const conv = await api.post<Conversation>('/conversations/direct', { peer_user_id: peer }, controller.signal)
       if (!current(key)) return
       conversations.value = [conv, ...conversations.value.filter(c => c.id !== conv.id)]
-      if (requestSurface('messages')) opened.value = true
+      if (inPanel) openPanel('messages')
       await select(conv.id)
       return conv.id
     } catch (caught) { if (current(key)) error.value = getApiErrorMessage(caught) }
   }
-  function openPanel() { if (requestSurface('messages')) opened.value = true }
-  function closePanel() { opened.value = false; releaseSurface('messages') }
+  function openPanel(tab: 'messages' | 'directory' = ready.value ? 'messages' : 'directory') {
+    if (!canViewDirectory.value || !requestSurface('messages')) return false
+    panelTab.value = tab === 'messages' && ready.value ? 'messages' : 'directory'
+    opened.value = true
+    return true
+  }
+  async function openConversationInPanel(cid: string, seq?: number) {
+    if (!ready.value || !openPanel('messages')) return
+    panelMessage.value = seq ? {cid, seq} : null
+    await select(cid)
+  }
+  function closePanel() { panelMessage.value = null; opened.value = false; releaseSurface('messages') }
   function edit(cid: string, patch: Partial<Pick<Composer, 'text' | 'reply_to_id' | 'attachment_ids' | 'reference'>>) {
     const draft = drafts[cid]; if (!draft) return
     Object.assign(draft, patch); draft.revision += 1
@@ -292,7 +304,7 @@ export const useMessagingStore = defineStore('messaging', () => {
     if (!current(key)) return
     payload.draft_version = draft.revision === revision ? draft.version : null
     if ((pending[cid] ?? []).some(entry => entry.revision === revision)) return
-    const entry: Pending = { payload, state: 'sending', error: '', revision }; (pending[cid] ??= []).push(entry)
+    const entry = reactive<Pending>({ payload, state: 'sending', error: '', revision }); (pending[cid] ??= []).push(entry)
     await transmit(cid, entry)
     if (!current(key)) return
   }
@@ -305,10 +317,14 @@ export const useMessagingStore = defineStore('messaging', () => {
   async function locate(cid: string, seq: number) { const key = bound.value; const result = await api.get<MessagePage>(`/conversations/${cid}/messages`, controller.signal, { before_seq: seq + 1 }); if (current(key)) { merge(result.items); updateHistoryAvailability(cid) } }
   async function firstUnread(cid: string) { const key = bound.value, conv = conversations.value.find(c => c.id === cid); if (!conv) return; const result = await api.get<MessagePage>(`/conversations/${cid}/messages`, controller.signal, { after_seq: conv.last_read_seq }); if (current(key)) { merge(result.items); updateHistoryAvailability(cid) } }
   async function changeConversation(value: Conversation, patch: { mute_until?: string | null; pin_order?: number; archived?: boolean }) { const key = bound.value; const result = await api.patch<Conversation>(`/conversations/${value.id}/preferences`, { expected_version: value.version, mute_until: value.mute_until, pin_order: value.pin_order, archived: !!value.archived_at, ...patch }, controller.signal); if (current(key)) conversations.value = conversations.value.map(c => c.id === result.id ? result : c) }
+  async function refreshPreferences() {
+    const key = bound.value
+    const result = await api.get<Preferences>('/me/preferences', controller.signal)
+    if (current(key) && (!preferences.value || preferences.value.version <= result.version)) preferences.value = result
+  }
   async function moreConversations() { const key = bound.value; if (!nextConversationCursor.value) return; const page = await api.get<Page<Conversation>>('/conversations', controller.signal, { cursor: nextConversationCursor.value, include_archived: true }); if (current(key)) { conversations.value.push(...page.items.filter(c => !conversations.value.some(x => x.id === c.id))); nextConversationCursor.value = page.next_cursor } }
-  async function saveProfile(value: MemberProfile) { const key = bound.value; const { version, ...body } = value; const result = await api.patch<MemberProfile>('/me/profile', { ...body, expected_version: version }, controller.signal); if (current(key)) profile.value = result; return current(key) ? result : null }
-  async function savePreferences(value: Preferences) { const key = bound.value; const { version, ...body } = value; const result = await api.patch<Preferences>('/me/preferences', { ...body, expected_version: version }, controller.signal); if (current(key)) preferences.value = result }
+  async function savePreferences(value: Preferences) { const key = bound.value; const { version, ...body } = value; const result = await api.patch<Preferences>('/me/preferences', { ...body, expected_version: version }, controller.signal); if (current(key) && (!preferences.value || preferences.value.version <= result.version)) preferences.value = result }
   async function upload(cid: string, file: File, clientId: string, progress: (n: number) => void): Promise<Attachment | null> { const key = bound.value; const result = await api.upload(cid, file, clientId, n => { if (current(key)) progress(n) }, controller.signal); if (!current(key)) return null; edit(cid, { attachment_ids: [...(drafts[cid]?.attachment_ids ?? []), result.id] }); return result }
-  return { identityKey, bound, capabilities, ready, conversations, history, drafts, pending, hasMore, loading, selectedId, selected, visibleMessages, opened, unread, cursor, status, error, profile, preferences, nextConversationCursor,
-    bind, refreshCapabilities, resume, stopNetwork, select, openPeer, openPanel, closePanel, loadMessages, loadDraft, edit, saveDraft, keepLocalDraft, send, transmit, markRead, retract, saveProfile, savePreferences, upload, applyBatch, locate, firstUnread, changeConversation, moreConversations }
+  return { identityKey, bound, capabilities, ready, conversations, history, drafts, pending, hasMore, loading, selectedId, selected, visibleMessages, opened, unread, cursor, status, error, preferences, nextConversationCursor, canViewDirectory, panelTab, panelMessage, openConversationInPanel, refreshPreferences,
+    bind, refreshCapabilities, resume, stopNetwork, select, openPeer, openPanel, closePanel, loadMessages, loadDraft, edit, saveDraft, keepLocalDraft, send, transmit, markRead, retract, savePreferences, upload, applyBatch, locate, firstUnread, changeConversation, moreConversations }
 })

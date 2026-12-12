@@ -64,38 +64,82 @@ class _Sources:
         return self.rows[model].get(key)
 
 
-def eligible_member_ids(db, *, at=None) -> list[str]:
+def eligible_member_ids(db, *, at=None, user_ids=None) -> list[str]:
+    query = select(AuthUser.id, AuthUser.status, EmployeeProfile).outerjoin(
+        EmployeeProfile, EmployeeProfile.user_id == AuthUser.id)
+    if user_ids is not None:
+        query = query.where(AuthUser.id.in_(user_ids))
+    accounts = {uid: (status, profile) for uid, status, profile in db.execute(query)}
+    return list(eligible_assignments(db, accounts, at=at))
+
+
+def eligible_assignments(db, accounts, *, at=None):
+    """Return active assignments of eligible accounts in this batch, including legacy staff."""
+    if not accounts:
+        return {}
     at = at or utc_now()
-    users = list(db.execute(select(AuthUser.id, AuthUser.status)).all())
-    profiles = {p.user_id: p for p in db.scalars(select(EmployeeProfile))}
-    orgs = {o.id: o for o in db.scalars(select(IamOrgUnit))}
-    departments = {(d.org_unit_id, d.department_code): d for d in db.scalars(select(IamOrgDepartment))}
-    assignments = {a.id: a for a in db.scalars(select(EmployeeAssignment))}
-    versions = {v.id: v for v in db.scalars(select(IamRoleVersion))}
+    profiles = {uid: profile for uid, (_, profile) in accounts.items()}
+    orgs, departments, assignments, versions = {}, {}, {}, {}
+    formal = set()
+    current = defaultdict(list)
+    assignment_rows = select(EmployeeAssignment, IamOrgUnit, IamOrgDepartment).select_from(
+        EmployeeAssignment).join(IamOrgUnit, IamOrgUnit.id == EmployeeAssignment.org_unit_id).outerjoin(
+        IamOrgDepartment, (IamOrgDepartment.org_unit_id == EmployeeAssignment.org_unit_id) &
+        (IamOrgDepartment.department_code == EmployeeAssignment.department_code)
+    ).where(EmployeeAssignment.user_id.in_(accounts)).order_by(EmployeeAssignment.valid_from, EmployeeAssignment.id)
+    for assignment, org, dept in db.execute(assignment_rows):
+        assignments[assignment.id] = assignment
+        orgs[org.id] = org
+        if dept:
+            departments[(dept.org_unit_id, dept.department_code)] = dept
+        profile = profiles[assignment.user_id]
+        if profile and dept and org.status == dept.status == "active" and assignment_active(assignment, profile, at):
+            current[assignment.user_id].append((assignment, org))
+            if org.kind in {"factory", "functional_unit"}:
+                formal.add(assignment.user_id)
     source_db = _Sources({EmployeeAssignment: assignments, IamOrgUnit: orgs,
                           IamOrgDepartment: departments, IamRoleVersion: versions})
-    formal = set()
-    for a in assignments.values():
-        p, org, dept = profiles.get(a.user_id), orgs.get(a.org_unit_id), departments.get((a.org_unit_id, a.department_code))
-        if p and org and dept and org.kind in {"factory", "functional_unit"} and org.status == dept.status == "active" and assignment_active(a, p, at):
-            formal.add(a.user_id)
-    permissions = {p.id: p for p in db.scalars(select(AuthPermission))}
-    permission_meta = {m.permission_id: m for m in db.scalars(select(AuthPermissionMetadata))}
-    active_codes = frozenset(p.code for p in permissions.values() if p.id not in permission_meta or permission_meta[p.id].status == "active")
-    roles = {r.id: r for r in db.scalars(select(AuthRole))}
-    role_meta = {m.role_id: m for m in db.scalars(select(AuthRoleMetadata))}
-    role_codes, role_read = defaultdict(set), defaultdict(set)
-    for item in db.scalars(select(AuthRolePermission)):
-        p = permissions.get(item.permission_id)
-        if not p or p.code not in active_codes:
+
+    catalog = db.execute(select(AuthPermission, AuthPermissionMetadata).outerjoin(
+        AuthPermissionMetadata, AuthPermissionMetadata.permission_id == AuthPermission.id))
+    permissions, read_codes = {}, set()
+    for permission, metadata in catalog:
+        if metadata and metadata.status != "active":
             continue
-        role_codes[item.role_id].add(p.code)
-        kind = permission_meta[p.id].access_kind if p.id in permission_meta else default_permission_access_kind(p.code)
-        if kind == "read":
-            role_read[item.role_id].add(p.code)
-    binding_meta = {m.user_role_id: m for m in db.scalars(select(AuthRoleBindingMetadata))}
+        permissions[permission.id] = permission
+        if (metadata.access_kind if metadata else default_permission_access_kind(permission.code)) == "read":
+            read_codes.add(permission.code)
+    active_codes = frozenset(p.code for p in permissions.values())
+
+    bindings = {}
+    binding_meta, role_meta, roles = {}, {}, {}
+    role_codes, role_read = defaultdict(set), defaultdict(set)
+    binding_rows = select(AuthUserRole, AuthRoleBindingMetadata, AuthRole, AuthRoleMetadata,
+                          IamRoleVersion, AuthRolePermission.permission_id).select_from(AuthUserRole).outerjoin(
+        AuthRoleBindingMetadata, AuthRoleBindingMetadata.user_role_id == AuthUserRole.id).outerjoin(
+        AuthRole, AuthRole.id == AuthUserRole.role_id).outerjoin(
+        AuthRoleMetadata, AuthRoleMetadata.role_id == AuthUserRole.role_id).outerjoin(
+        IamRoleVersion, IamRoleVersion.id == AuthRoleBindingMetadata.role_version_id).outerjoin(
+        AuthRolePermission, AuthRolePermission.role_id == AuthUserRole.role_id
+    ).where(AuthUserRole.user_id.in_(accounts))
+    for binding, meta, role, role_info, version, permission_id in db.execute(binding_rows):
+        bindings[binding.id] = binding
+        if meta:
+            binding_meta[binding.id] = meta
+        if role:
+            roles[role.id] = role
+        if role_info:
+            role_meta[role_info.role_id] = role_info
+        if version:
+            versions[version.id] = version
+        permission = permissions.get(permission_id)
+        if permission:
+            role_codes[binding.role_id].add(permission.code)
+            if permission.code in read_codes:
+                role_read[binding.role_id].add(permission.code)
+
     grants = defaultdict(list)
-    for b in db.scalars(select(AuthUserRole)):
+    for b in bindings.values():
         meta, profile = binding_meta.get(b.id), profiles.get(b.user_id)
         if not source_is_active(source_db, meta, profile, at):
             continue
@@ -112,18 +156,18 @@ def eligible_member_ids(db, *, at=None) -> list[str]:
             valid_from=meta.valid_from if meta else "", valid_until=meta.valid_until if meta else "")
         grants[b.user_id].extend(binding_grants(source_db, [grant], binding_meta, active_codes))
     overrides = defaultdict(list)
-    for o in db.scalars(select(AuthUserPermissionOverride).where(AuthUserPermissionOverride.status == "active")):
+    for o in db.scalars(select(AuthUserPermissionOverride).where(
+            AuthUserPermissionOverride.user_id.in_(accounts), AuthUserPermissionOverride.status == "active")):
         p = permissions.get(o.permission_id)
         if p and p.code in active_codes and source_is_active(source_db, o, profiles.get(o.user_id), at) and time_window_is_active(o.valid_from, o.valid_until, at):
             overrides[o.user_id].append(AuthOverrideContext(id=o.id, permission_code=p.code, effect=o.effect,
                 factory_id=o.factory_id, department=o.department, valid_from=o.valid_from, valid_until=o.valid_until, source_type=o.source_type))
-    result = []
-    for uid, status in users:
-        p = profiles.get(uid)
+    result = {}
+    for uid, (status, p) in accounts.items():
         if status != "active" or (p and p.employment_status == "left"):
             continue
         if uid in formal:
-            result.append(uid)
+            result[uid] = current[uid]
             continue
         gs, os = tuple(grants[uid]), tuple(overrides[uid])
         ctx = AuthContext(id=uid, username="", display_name="", roles=(), role_codes=(), permissions=frozenset(),
@@ -141,5 +185,5 @@ def eligible_member_ids(db, *, at=None) -> list[str]:
             continue
         if p and p.identity_mode == "v2" and not allowed:
             continue
-        result.append(uid)
+        result[uid] = current[uid]
     return result

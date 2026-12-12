@@ -9,6 +9,7 @@ import { shouldShowPageNavigation } from '@/config/pageAccessPolicy'
 import { isModuleDepartmentId, navigationGroups, type NavigationItem } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
+import { useMessagingStore } from '@/stores/messaging'
 import { useWorkCenterStore } from '@/stores/workCenter'
 import { useModuleEntryMotion } from '@/features/route-motion/useModuleEntryMotion'
 const recordEntry = useModuleEntryMotion()
@@ -24,6 +25,7 @@ const route = useRoute()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const workCenter = useWorkCenterStore()
+const messaging = useMessagingStore()
 const workCount = computed(() => workCenter.count > 99 ? '99+' : String(workCenter.count))
 
 const props = withDefaults(
@@ -47,9 +49,9 @@ const permittedGroups = computed(() =>
   navigationGroups
     .map((group) => ({
       ...group,
-      items: group.items.filter((item) =>
-        shouldShowPageNavigation(item.permissions, (permission) => authStore.can(permission)),
-      ),
+      items: group.items.filter(item => (item.to !== '/messages' || messaging.canViewDirectory)
+        && shouldShowPageNavigation(item.permissions, permission => authStore.can(permission)))
+        .map(item => item.to === '/messages' && !messaging.ready ? { ...item, label: '成员目录', to: '/people' } : item),
     }))
     .filter((group) => group.items.length),
 )
@@ -90,6 +92,8 @@ function iconKey(item: NavigationItem) {
         '/': 'home',
         '/tools': 'tools',
         '/notifications': 'bell',
+        '/messages': 'people',
+        '/people': 'people',
         '/workbench': 'work',
         '/system/users': 'people',
         '/system/iam/roles': 'key',
@@ -102,7 +106,7 @@ const homeScope = computed(() => navigationScope(route))
 function isActive(item: NavigationItem, group?: string) {
   if (homeScope.value === 'tools') return item.to === '/tools'
   if (homeScope.value === 'work-center') return item.to === '/notifications'
-  if (homeScope.value === 'collaboration') return false
+  if (homeScope.value === 'collaboration') return route.name !== 'my-space' && (item.to === '/messages' || item.to === '/people')
   if (homeScope.value)
     return (
       group === 'MAIN' &&
@@ -221,7 +225,7 @@ function connectIndicator() {
   cancelAnimationFrame(frame)
   frame = 0
   sidebarRef.value?.removeEventListener('scroll', scheduleMeasure)
-  if (!homeScope.value || homeScope.value === 'collaboration') {
+  if (!homeScope.value || route.name === 'my-space') {
     cancelAnimationFrame(initialFrame)
     initialFrame = 0
     indicatorReady.value = false
@@ -241,7 +245,7 @@ onMounted(() => {
   void document.fonts?.ready.then(scheduleMeasure)
 })
 watch(
-  [() => route.params.department, homeScope, visibleNavigationGroups, () => props.collapsed, () => props.mobileOpen],
+  [() => route.name, () => route.params.department, homeScope, visibleNavigationGroups, () => props.collapsed, () => props.mobileOpen],
   () => void nextTick(connectIndicator),
 )
 onBeforeUnmount(() => {
@@ -309,7 +313,7 @@ onBeforeUnmount(() => {
         v-if="homeScope"
         class="home-sidebar-indicator"
         :style="indicatorStyle"
-        :data-ready="homeScope !== 'collaboration' && indicatorReady"
+        :data-ready="indicatorReady"
         :data-moving="indicatorMoving"
         aria-hidden="true"
         ><i v-if="aurora" :key="route.fullPath" class="dn-arrive"
@@ -376,6 +380,7 @@ onBeforeUnmount(() => {
               ></i>
               <component v-else :is="item.icon" class="size-4" aria-hidden="true" />
             </span>
+            <span v-if="item.to === '/messages' && messaging.unread" class="sidebar-work-count connect-count" :aria-label="messaging.unread + ' 条私信未读'">{{ messaging.unread > 99 ? '99+' : messaging.unread }}</span>
             <span v-if="item.to === '/notifications' && workCenter.count > 0" class="sidebar-work-count" aria-hidden="true">{{ workCount }}</span>
             <span class="truncate lg:sr-only 2xl:not-sr-only">{{ label(item) }}</span>
           </RouterLink>

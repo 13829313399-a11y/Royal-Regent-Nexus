@@ -86,22 +86,52 @@ function locate(cwd) {
 function archivePath(repo, id) { return safe(repo.anchor, repo.archiveRel + '/' + id) }
 function taskPath(repo, id) { return safe(repo.root, '.task-work/' + id) }
 function snapshot(repo) {
-  return git(repo.root, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames', '--ignore-submodules=none').split('\0').filter(Boolean).map(row => {
-    const status = row.slice(0, 2), name = relativeFile(row.slice(3))
-    ensure(status === '??' || status[0] === ' ', 'Staged changes/conflicts detected; keep index untouched.')
+  // Keep the v1 representation for worktree edits. For staged paths also bind
+  // the index blob and mode, even if the working copy has different bytes.
+  const rows = git(repo.root, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--no-renames', '--ignore-submodules=none')
+  const entries = new Map()
+  for (const row of rows.split('\0').filter(Boolean)) {
+    const unknown = row.startsWith('? ')
+    ensure(unknown || row.startsWith('1 '), 'Unmerged or unsupported Git status. Resolve conflicts before sealing.')
+    const [, xy, , , mode, , , blob, ...parts] = row.split(' ')
+    const name = relativeFile(unknown ? row.slice(2) : parts.join(' '))
+    // A staged deletion followed by a recreated untracked file has two rows.
+    if (unknown && entries.has(name)) continue
+    const status = unknown ? '??' : xy.replaceAll('.', ' ')
     const file = safe(repo.root, name)
-    return { path: name, status, ...(exists(file) ? digest(file) : { sha256: null, bytes: 0 }) }
-  }).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+    entries.set(name, { path: name, status, ...(!unknown && xy[0] !== '.' ? { index: { mode, blob } } : {}),
+      ...(exists(file) ? digest(file) : { sha256: null, bytes: 0 }) })
+  }
+  return [...entries.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
 }
 function delta(before, after) {
   const a = new Map(before.map(x => [x.path, x])), b = new Map(after.map(x => [x.path, x]))
   return [...new Set([...a.keys(), ...b.keys()])].filter(k => !equal(a.get(k), b.get(k))).sort()
 }
+// Only exact paths declared when opening a non-R2 task can vary independently.
+// An undeclared change, including an edit to an existing staged file, is visible.
+function validateAlongside(profile, paths) {
+  ensure(['docs', 'code', 'ui'].includes(profile), 'High-risk tasks require a full workspace snapshot.')
+  ensure(Array.isArray(paths) && paths.length && new Set(paths.map(p => canonical(relativeFile(p)))).size === paths.length,
+    'Provide distinct parallel file paths after --alongside.')
+  ensure(!paths.some(p => p.startsWith('--')), 'Unexpected option in parallel file list.')
+}
+function partition(t, current) {
+  const other = new Set((t.alongside ?? []).map(canonical))
+  const parallel = row => other.has(canonical(row.path))
+  const included = current.filter(row => !parallel(row))
+  const scope = delta(t.baseline.filter(row => !parallel(row)), included)
+  const changed = new Set(scope)
+  for (const row of [...t.baseline, ...included]) {
+    ensure(!row.index || !changed.has(row.path), 'Staged path changed during task: ' + row.path)
+  }
+  return { scope, included, parallel: current.filter(parallel) }
+}
 function defaults(t) {
   const table = t.schemaVersion === 1 ? legacyProfiles : profiles
   ensure(Object.hasOwn(table, t.profile), 'Unknown profile: ' + t.profile)
   const keys = new Set(table[t.profile])
-  if (t.schemaVersion === 2 && t.crossReview) { keys.add('review'); keys.add('cross-review') }
+  if (t.schemaVersion >= 2 && t.crossReview) { keys.add('review'); keys.add('cross-review') }
   return Object.fromEntries([...keys].map(k => [k, { status: 'NOT_RUN' }]))
 }
 function lock(repo, id, action) {
@@ -114,10 +144,12 @@ function load(repo, id, historical = false) {
   const folder = taskPath(repo, id)
   ensure(exists(folder), 'Open task not found: ' + id)
   const file = safe(folder, 'task.json'), t = readJson(file)
-  ensure([1, 2].includes(t.schemaVersion) && t.id === id && t.state === 'OPEN', 'Invalid task manifest.')
+  ensure([1, 2, 3].includes(t.schemaVersion) && t.id === id && t.state === 'OPEN', 'Invalid task manifest.')
   ensure(t.repo && canonical(t.repo.root) === canonical(repo.root), 'Worktree identity mismatch.')
   ensure(/^[a-f0-9]{40,64}$/.test(t.repo.head), 'Invalid baseline HEAD.')
-  if (t.schemaVersion === 2) ensure(typeof t.crossReview === 'boolean', 'Invalid cross-review selection.')
+  if (t.schemaVersion >= 2) ensure(typeof t.crossReview === 'boolean', 'Invalid cross-review selection.')
+  if (t.schemaVersion === 3) validateAlongside(t.profile, t.alongside)
+  else ensure(!Object.hasOwn(t, 'alongside'), 'Unexpected parallel scope in legacy manifest.')
   if (!historical) ensure(equal(t.repo, repo.stamp), 'Worktree, branch or HEAD changed; inspect list, rebind or abandon explicitly.')
   ensure(equal(Object.keys(t.checks ?? {}).sort(), Object.keys(defaults(t)).sort()), 'Required gates changed.')
   for (const check of Object.values(t.checks)) ensure(['NOT_RUN', 'PASS', 'FAIL', 'BLOCKED'].includes(check?.status), 'Invalid check status.')
@@ -139,12 +171,13 @@ function validateKnowledge(t, scope, current) {
 }
 function fingerprint(t, current, scope) {
   validateKnowledge(t, scope, current)
-  return sha(JSON.stringify({ repo: t.repo, owner: t.owner, profile: t.profile, baseline: t.baseline, knowledge: t.knowledge, scope, current, ...(t.schemaVersion === 2 ? { required: Object.keys(defaults(t)) } : {}) }))
+  return sha(JSON.stringify({ repo: t.repo, owner: t.owner, profile: t.profile, baseline: t.baseline, knowledge: t.knowledge, scope, current,
+    ...(t.schemaVersion >= 2 ? { required: Object.keys(defaults(t)) } : {}), alongside: t.alongside }))
 }
 function verify(repo, t, current = snapshot(repo)) {
   ensure(t.candidate && Array.isArray(t.candidate.scope), 'Seal candidate first.')
-  const scope = delta(t.baseline, current)
-  ensure(equal(scope, t.candidate.scope) && fingerprint(t, current, scope) === t.candidate.fingerprint, 'Candidate stale; reseal and revalidate.')
+  const { scope, included } = partition(t, current)
+  ensure(equal(scope, t.candidate.scope) && fingerprint(t, included, scope) === t.candidate.fingerprint, 'Candidate stale; reseal and revalidate.')
   return t.candidate.fingerprint
 }
 function evidence(folder, name) {
@@ -214,6 +247,7 @@ function listTasks(repo) {
         idCheck(id)
         const { t } = load(repo, id, true)
         return { id, state: t.state, branch: t.repo.branch, head: t.repo.head, candidate: t.candidate?.fingerprint ?? null,
+          ...(t.alongside ? { alongside: t.alongside } : {}),
           candidateStatus: candidateStatus(repo, t, () => current ??= snapshot(repo)),
           unfinished: Object.fromEntries(Object.entries(t.checks).filter(([, c]) => c.status !== 'PASS').map(([k, c]) => [k, c.status])) }
       } catch (error) { return { id, state: 'INVALID_MANIFEST', reason: error.message } }
@@ -234,7 +268,8 @@ function historyIssues(l) {
 
 function preview(repo, l, reason) {
   ensure(equal(readJson(l.file), l.t), 'Task manifest changed during inspection.')
-  const t = l.t, fp = reason ? t.candidate?.fingerprint ?? null : verify(repo, t)
+  const t = l.t, current = reason ? null : snapshot(repo)
+  const fp = reason ? t.candidate?.fingerprint ?? null : verify(repo, t, current)
   const blockers = [], usedPaths = new Map(), evidenceIssues = []
   const historyProblems = historyIssues(l)
   if (reason) evidenceIssues.push(...historyProblems)
@@ -263,6 +298,7 @@ function preview(repo, l, reason) {
   const archive = archivePath(repo, l.t.id)
   if (exists(archive)) blockers.push('Archive already exists.')
   const result = { id: l.t.id, candidate: fp, scope: t.candidate?.scope ?? [], archive, blockers, files: inventory(l.folder),
+    ...(current && t.alongside ? { alongside: t.alongside, parallelAtClose: partition(t, current).parallel } : {}),
     ...(reason ? { reason, originalRepo: t.repo, currentRepo: repo.stamp, candidateStatus: candidateStatus(repo, t, () => snapshot(repo)),
       checks: t.checks, evidenceIssues } : {}) }
   return { ...result, ready: !blockers.length, planDigest: sha(JSON.stringify(result)) }
@@ -299,7 +335,9 @@ function rebind(repo, l, reason) {
     ensure(equal(source, inventory(dest)) && equal(readJson(l.file), t), 'Historical copy changed during rebind.')
     const from = t.candidate
     t.repo = repo.stamp
-    t.candidate = { scope: from.scope, fingerprint: fingerprint(t, current, from.scope), sealedAt: now() }
+    const { included, parallel } = partition(t, current)
+    t.candidate = { scope: from.scope, fingerprint: fingerprint(t, included, from.scope), sealedAt: now(),
+      ...(t.alongside ? { parallelAtSeal: parallel } : {}) }
     const entry = { reason, from: old, to: repo.stamp, oldCandidate: from.fingerprint, newCandidate: t.candidate.fingerprint,
       changedPaths: changed, history: rel, historyDigest: sha(JSON.stringify(source)), reboundAt: now() }
     t.rebindings = [...(t.rebindings ?? []), entry]
@@ -340,9 +378,14 @@ export function run(cwd, argv) {
   return lock(repo, id, () => {
     const folder = taskPath(repo, id), archive = archivePath(repo, id)
     if (cmd === 'open') {
-      ensure(args.length === 2 || (args.length === 3 && args[2] === '--cross-review'), 'open <id> <profile> <owner> [--cross-review]')
-      const [profile, owner] = args
-      const policy = { schemaVersion: 2, profile, crossReview: args.length === 3 }, checks = defaults(policy)
+      const [profile, owner, ...options] = args
+      const crossReview = options.includes('--cross-review')
+      if (crossReview) options.splice(options.indexOf('--cross-review'), 1)
+      ensure(!options.length || options[0] === '--alongside', 'open <id> <profile> <owner> [--cross-review] [--alongside <files...>]')
+      const alongside = options.length ? options.slice(1).sort() : null
+      if (alongside) validateAlongside(profile, alongside)
+      const policy = { schemaVersion: alongside ? 3 : 2, profile, crossReview, ...(alongside ? { alongside } : {}) }
+      const checks = defaults(policy)
       label(owner, 'owner')
       ensure(!exists(folder) && !exists(archive), 'Task ID already exists.')
       const baseline = snapshot(repo)
@@ -351,7 +394,8 @@ export function run(cwd, argv) {
       const t = { ...policy, state: 'OPEN', id, owner, repo: repo.stamp, createdAt: now(), baseline, knowledge: null, candidate: null, checks }
       fs.writeFileSync(safe(folder, 'task.json'), json(t), { flag: 'wx' })
       fs.writeFileSync(safe(folder, 'inputs/PLAN.md'), '# Task plan\n\nPending: user goal, scope, acceptance criteria, risks and references. Task-only document.\n', { flag: 'wx' })
-      return { id, folder, profile, requiredChecks: Object.keys(checks), existingDirtyPaths: baseline.length }
+      return { id, folder, profile, requiredChecks: Object.keys(checks), existingDirtyPaths: baseline.length,
+        stagedPaths: baseline.filter(row => row.index).map(row => row.path), ...(alongside ? { alongside } : {}) }
     }
     if (cmd === 'restore') {
       ensure(equal(args, ['--apply']), 'restore <id> --apply')
@@ -383,19 +427,25 @@ export function run(cwd, argv) {
       ensure(['UNCHANGED', 'UPDATED'].includes(status) && (status === 'UPDATED' ? paths.length > 0 : !paths.length), 'knowledge <id> <UNCHANGED|UPDATED> <reason> [paths...]')
       label(note, 'knowledge reason'); paths.forEach(relativeFile)
       ensure(new Set(paths).size === paths.length, 'Duplicate knowledge path.')
-      t.knowledge = { status, note, paths: paths.sort() }; reset(t)
+      const knowledge = { status, note, paths: paths.sort() }
+      if (equal(t.knowledge, knowledge)) return { id, knowledge }
+      t.knowledge = knowledge; reset(t)
       saveJson(l.file, t)
       return { id, knowledge: t.knowledge }
     }
     if (cmd === 'seal') {
-      if (t.schemaVersion === 2 && args[0] === '--cross-review') { t.crossReview = true; args.shift() }
+      if (t.schemaVersion >= 2 && args[0] === '--cross-review') { t.crossReview = true; args.shift() }
       args.forEach(relativeFile)
-      const current = snapshot(repo), scope = delta(t.baseline, current)
+      const { scope, included, parallel } = partition(t, snapshot(repo))
       ensure(equal(args.sort(), scope), 'Declared scope differs from actual changes: ' + JSON.stringify(scope))
       ensure(scope.length || t.profile === 'docs', 'No changed paths (only docs profile permits read-only audit).')
-      t.candidate = { scope, fingerprint: fingerprint(t, current, scope), sealedAt: now() }
-      t.checks = defaults(t); saveJson(l.file, t)
-      return { id, ...t.candidate, requiredChecks: Object.keys(t.checks) }
+      const fp = fingerprint(t, included, scope)
+      const unchanged = fp === t.candidate?.fingerprint
+      if (!unchanged) {
+        t.candidate = { scope, fingerprint: fp, sealedAt: now(), ...(t.alongside ? { parallelAtSeal: parallel } : {}) }
+        t.checks = defaults(t); saveJson(l.file, t)
+      }
+      return { id, ...t.candidate, unchanged, requiredChecks: Object.keys(t.checks), ...(t.alongside ? { alongside: t.alongside } : {}) }
     }
     if (cmd === 'record') {
       const [key, status, actor, ...paths] = args, keys = Object.keys(defaults(t))
@@ -416,6 +466,7 @@ export function run(cwd, argv) {
       const receipt = safe(archive, 'receipt.json'), state = reason ? 'INCOMPLETE' : 'CLOSED'
       try {
         fs.writeFileSync(receipt, json({ schemaVersion: 2, state, id, closedAt: now(), repo: t.repo,
+          ...(plan.alongside ? { alongside: plan.alongside, parallelAtClose: plan.parallelAtClose } : {}),
           ...(reason ? { reason, archivedAtRepo: repo.stamp, candidateStatus: plan.candidateStatus, checks: t.checks, evidenceIssues: plan.evidenceIssues } : {}), candidate: plan.candidate, planDigest: plan.planDigest, files: plan.files }), { flag: 'wx' })
         fs.renameSync(folder, safe(archive, 'task'))
       } catch (e) {

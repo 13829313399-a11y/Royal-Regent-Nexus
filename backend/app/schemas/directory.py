@@ -12,6 +12,7 @@ class DirectoryMemberOut(BaseModel):
     primary_factory_id: str
     primary_department: str
     avatar_url: str
+    additional_assignment_count: int = 0
     avatar_version: str
     presence_state: PresenceState
     org_unit_id: str = ""

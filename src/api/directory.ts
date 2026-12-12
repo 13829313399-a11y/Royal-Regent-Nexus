@@ -18,6 +18,7 @@ export interface DirectoryMember {
   self_profile?: Partial<import('./collaboration').MemberProfile>
   actions?: { can_message: boolean; can_appreciate: boolean }
   is_contact?: boolean
+  additional_assignment_count?: number
   additional_assignments?: { org_name: string; department: string; position: string }[]
 }
 
@@ -53,7 +54,7 @@ export interface DirectoryMembersParams {
   contacts_only?: boolean
 }
 
-export interface DirectoryOrganization { id: string; name: string; kind: string; factory_id: string; parent_id: string; total: number; online: number; departments: { id: string; name: string }[] }
+export interface DirectoryOrganization { id: string; name: string; kind: string; factory_id: string; parent_id: string; total: number; online: number; departments: { id: string; name: string; online: number; total: number }[] }
 
 export interface DirectoryHeartbeatResponse {
   status: 'ok'
