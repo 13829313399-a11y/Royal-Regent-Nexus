@@ -10,6 +10,11 @@ vi.mock('../api', async importOriginal => {
   return { ...actual, cuttingApi: { access: vi.fn(), list: vi.fn(), save: vi.fn(), state: vi.fn(), versions: vi.fn() } }
 })
 const record: MasterRecord = { id: 'material-1', kind: 'material', factory_id: 'huakang-c', code: '001', version: 1, status: 'active', data: { name: '测试布', category: 'fabric', unit: '米', color: '蓝', specification: '', source_reference: '工程-M1' }, actor_id: 'synthetic', created_at: '2026-10-07T00:00:00Z', reason: '测试来源' }
+
+const legacyDraft: MasterRecord = {
+  ...record, id: 'legacy-bom', kind: 'bom', code: 'B01', status: 'draft',
+  data: { name:'旧产品', item_no:'SKU1', style:'款式', color:'蓝', source_reference:'旧工程资料', parts:[], requirements:[] },
+}
 let wrapper: VueWrapper
 beforeEach(() => {
   vi.resetAllMocks()
@@ -32,13 +37,14 @@ async function materialForm() {
 }
 
 describe('cutting master data', () => {
-  it('does not let a slow linked-history request close a newly edited form',async()=>{
+  it('does not let a slow linked-history request close a newly edited legacy form',async()=>{
+    vi.mocked(cuttingApi.list).mockResolvedValue({data:[legacyDraft],total:1,page:1,page_size:50})
     let resolve!:(value:import('../api').MasterPage)=>void
     vi.mocked(cuttingApi.versions).mockReturnValueOnce(new Promise(r=>resolve=r))
     const router=createRouter({history:createMemoryHistory(),routes:[{path:'/master',component:CuttingMasterPage}]})
     await router.push('/master?master_id=material-1&master_version=1');await router.isReady()
     wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises()
-    await button('新增 BOM 草稿').trigger('click');await input('资料编码','DRAFT-KEEP')
+    await button('修订旧版').trigger('click');await input('产品名称','DRAFT-KEEP')
     resolve({data:[record],total:1,page:1,page_size:50});await flushPromises()
     expect(wrapper.find('form.cutting-master-form').exists()).toBe(true)
     expect(wrapper.get('form.cutting-master-form').findAll('input').some(i=>(i.element as HTMLInputElement).value==='DRAFT-KEEP')).toBe(true)
@@ -127,7 +133,9 @@ describe('cutting master data', () => {
     expect(wrapper.text()).toContain('当前为只读')
     expect(wrapper.text()).toContain('版本记录')
     expect(wrapper.text()).not.toContain('新增 BOM 草稿')
-    expect(wrapper.text()).not.toContain('修订草稿')
+    expect(wrapper.text()).not.toContain('修订旧版')
+    expect(wrapper.text()).not.toContain('工程 BOM Excel 导入')
+    expect(wrapper.text()).not.toContain('前往工程 BOM')
   })
   it('saves actual server data with explicit factory and source', async () => {
     vi.mocked(cuttingApi.save).mockResolvedValue(record)
@@ -158,8 +166,8 @@ describe('cutting master data', () => {
     expect(wrapper.text()).not.toContain('重试原操作')
   })
   it('BOM required-material setting remains independently editable', async () => {
-    vi.mocked(cuttingApi.list).mockImplementation(async kind => ({ data: kind === 'material' ? [record] : [], total: kind === 'material' ? 1 : 0, page: 1, page_size: 50 }))
-    await open(); await button('新增 BOM 草稿').trigger('click')
+    vi.mocked(cuttingApi.list).mockImplementation(async kind => ({ data: kind === 'material' ? [record] : [legacyDraft], total: 1, page: 1, page_size: 50 }))
+    await open(); await button('修订旧版').trigger('click')
     await button('添加部件').trigger('click')
     await input('部件编码', 'P01'); await input('部件名称', '前片')
     await button('查询物料').trigger('click'); await flushPromises()
@@ -176,7 +184,7 @@ describe('cutting master data', () => {
     const bom: MasterRecord = { ...record, id: 'bom-1', code: 'B01', kind: 'bom', status: 'published', material_references: { 'material-1:1': { code: '001', name: '原版蓝布' } }, data: { name: '产品', item_no: '0001', style: 'S1', color: '蓝', source_reference: '工程BOM', parts: [{ code: 'P1', name: '前片', pieces_per_set: 2 }], requirements: [{ material_id: 'material-1', material_version: 1, part_codes: ['P1'], quantity_per_set: '0.1', unit: '米', required_for_cutting: true, stage: '裁剪', note: '' }] } }
     vi.mocked(cuttingApi.list).mockImplementation(async kind => ({ data: kind === 'bom' ? [bom] : [{ ...record, version: 2, data: { ...record.data, name: '新版红布' } }], total: 1, page: 1, page_size: 50 }))
     vi.mocked(cuttingApi.versions).mockResolvedValue({ data: [bom], total: 1, page: 1, page_size: 50 })
-    await open(); await button('修订草稿').trigger('click')
+    await open(); await button('修订旧版').trigger('click')
     expect(wrapper.text()).toContain('001 · 原版蓝布 / V1')
     await button('查询物料').trigger('click'); await flushPromises()
     expect(wrapper.text()).toContain('001 · 原版蓝布 / V1')

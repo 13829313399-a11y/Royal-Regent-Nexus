@@ -568,6 +568,17 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
             </summary>
             <div class="report-record-detail">
               <p>{{ (doc.posted||doc.draft||doc.history[0])?.data.context.task_name }} · {{ doc.review?'主管已抽查':'尚未抽查' }}<template v-if="doc.draft"> · 有草稿</template></p>
+              <div v-if="effectiveEntry(doc).kind==='daily'&&effectiveEntry(doc).mode==='parts'&&effectiveEntry(doc).parts.length" class="cutting-report-quantity">
+                <p>{{doc.voided?'作废记录数量':doc.posted?'生效裁片数量':'草稿裁片数量（未计入实绩）'}}</p>
+                <div class="cutting-table-scroll" role="region" aria-label="原日报裁片数量" tabindex="0">
+                  <table>
+                    <thead><tr><th scope="col">部件</th><th scope="col">合格</th><th scope="col">不良</th><th scope="col">报废</th></tr></thead>
+                    <tbody><tr v-for="piece in effectiveEntry(doc).parts" :key="piece.code">
+                      <th scope="row">{{piece.code}}</th><td>{{piece.good}} 片</td><td>{{piece.rejected}} 片</td><td>{{piece.scrap}} 片</td>
+                    </tr></tbody>
+                  </table>
+                </div>
+              </div>
           <div class="cutting-master-actions" v-if="!doc.voided"><template v-if="can(reportPermission(effectiveEntry(doc).kind))"><Button variant="outline" :disabled="loading||saving||!!pending" @click="edit(doc)">编辑／更正</Button><Button variant="outline" v-if="doc.draft" :disabled="loading||saving||!!pending" @click="edit(doc,'discard')">放弃草稿</Button><Button variant="outline" v-if="doc.posted" :disabled="loading||saving||!!pending" @click="edit(doc,'void')">作废</Button></template><Button variant="outline" v-if="doc.posted&&can('report_review')" :disabled="loading||saving||!!pending" @click="edit(doc,'review')">主管抽查</Button></div>
           <details><summary>版本与操作依据</summary><article v-for="event in doc.history" :key="event.id"><p>V{{ event.version }} · {{ {save:'保存草稿',post:'提交生效',void:'作废',review:'主管抽查',discard:'放弃草稿'}[event.action] }} · {{ event.actor_id }} · {{ event.created_at }}</p><p>{{ event.reason }}；{{ event.data.entry.evidence }}；{{ event.data.entry.exception_reason }}</p><p>{{ event.data.entry.day }} · {{ event.data.entry.sets }} 套／不良 {{ event.data.entry.rejected }}／报废 {{ event.data.entry.scrap }} · BOM V{{ event.data.context.bom_version }} · {{ event.data.context.resource_name }}</p><p v-for="p in event.data.entry.parts" :key="p.code">{{ p.code }}：合格 {{ p.good }}／不良 {{ p.rejected }}／报废 {{ p.scrap }} 片</p></article></details>
             </div>

@@ -100,7 +100,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="validFactory" class="cutting-shell" :class="{'cutting-shell-stock':cuttingMainWorkspace(route.path)==='materials'}">
+  <div v-if="validFactory" class="cutting-shell">
     <a class="cutting-skip" href="#cutting-main">跳到工作区内容</a>
     <header class="cutting-header">
       <CuttingAcceptanceNotice :show-samples="samplesAllowed" :permissions="samplePermissions" />

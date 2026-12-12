@@ -9,7 +9,6 @@ import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
 import { cuttingApi, errorMessage, type Access, type Kind, type MasterRecord, type MaterialData, type ResourceData, type BomData, type SaveCommand, type StateCommand } from './api'
 import CuttingCalendarEditor from './CuttingCalendarEditor.vue'
-import CuttingBomImport from './CuttingBomImport.vue'
 import { CUTTING_FACTORY } from './navigation'
 import { workspaceApi } from './workspaceApi'
 const masterStats=ref<{bom:number;draft:number;material:number;resource:number}>()
@@ -56,7 +55,7 @@ const access = ref<Access | null>(null)
 const loading = ref(true), saving = ref(false), editor = ref(false)
 const error = ref(''), notice = ref(''), query = ref(''), code = ref(''), reason = ref('')
 const kind = ref<Kind>('bom'), records = ref<MasterRecord[]>([]), editing = ref<MasterRecord | null>(null)
-const createLabel=computed(()=>calendarView.value?'新增执行方及日历':{bom:'新增 BOM 草稿',material:'新增物料',resource:'新增执行方'}[kind.value])
+const createLabel=computed(()=>calendarView.value?'新增执行方及日历':(kind.value==='material'?'新增物料':'新增执行方'))
 const page = ref(1), total = ref(0)
 const appliedQuery=ref('')
 const material = reactive<MaterialData>({ name: '', category: 'fabric', unit: '', specification: '', color: '', source_reference: '' })
@@ -68,13 +67,31 @@ const materialReferences = reactive<Record<string, { code: string; name: string 
 const history = ref<MasterRecord | null>(null), historyRows = ref<MasterRecord[]>([])
 const historyPage = ref(1), historyTotal = ref(0), historyBusy = ref(false)
 const historyFocus=ref<number>()
+const visibleRevision=computed(()=>historyFocus.value===undefined?historyRows.value[0]:historyRows.value.find(r=>r.version===historyFocus.value))
+const engineeringSource=computed(()=>(visibleRevision.value?.data as BomData|undefined)?.engineering_source)
+const historyId=queryId+'-history'
+const historyPanel=ref<InstanceType<typeof SectionPanel>>()
+let historyTrigger:HTMLElement|undefined
+async function selectHistory(row:MasterRecord,event:MouseEvent){
+  historyTrigger=event.currentTarget instanceof HTMLElement?event.currentTarget:undefined
+  void showHistory(row)
+  await nextTick()
+  if(history.value?.id===row.id)historyPanel.value?.focusTitle()
+}
+async function dismissHistory(){
+  const trigger=historyTrigger
+  closeHistory()
+  historyTrigger=undefined
+  await nextTick()
+  if(trigger?.isConnected)trigger.focus()
+}
 const transition = ref<MasterRecord | null>(null), transitionReason = ref('')
 type Pending = { type: 'save'; body: SaveCommand; id?: string } | { type: 'state'; body: StateCommand; id: string }
 const pending = ref<Pending | null>(null)
 const pendingUncertain = ref(false), needsLogin = ref(false)
-const bomImport = ref<InstanceType<typeof CuttingBomImport>>()
 const editorBaseline = ref('')
-const editorSnapshot = () => JSON.stringify({ code: code.value, reason: reason.value, data: kind.value === 'material' ? material : kind.value === 'resource' ? resource : bom })
+const editableData = () => kind.value === 'material' ? material : kind.value === 'resource' ? resource : bom
+const editorSnapshot = () => JSON.stringify({ code: code.value, reason: reason.value, data: editableData() })
 const dirty = computed(() => (editor.value && editorSnapshot() !== editorBaseline.value) || (!!transition.value && !!transitionReason.value))
 let generation = 0, materialGeneration = 0, historyGeneration = 0, alive = true
 function closeHistory() { historyGeneration++; history.value = null; historyRows.value = []; historyBusy.value = false;historyFocus.value=undefined }
@@ -89,7 +106,6 @@ function permitDiscard() {
     return false
   }
   return (!dirty.value || window.confirm('有尚未保存的内容，离开将放弃这些内容。确定继续？'))
-    && (bomImport.value?.discard() ?? true)
 }
 onBeforeRouteLeave(permitDiscard)
 if(route){
@@ -108,7 +124,8 @@ onBeforeUnmount(() => {
 })
 const available = computed(() => access.value?.enabled && access.value?.schema_ready)
 const can = (action: string) => access.value?.permissions.includes(action) ?? false
-const canEdit = computed(() => can(kind.value === 'bom' ? 'bom_write' : 'master_write'))
+const canEdit = computed(() => kind.value === 'bom' ? can('bom_write') : can('master_write'))
+const legacyBom=(row:MasterRecord)=>row.kind==='bom'&&!(row.data as BomData).engineering_source
 const labels: Record<Kind, string> = { bom: '产品与配套 BOM', material: '物料与单位', resource: '本厂与外发资源' }
 const statuses = { active: '有效', inactive: '停用', draft: '草稿', published: '已发布' }
 const fieldLabels: Record<string, string> = { name: '名称', category: '类别', unit: '单位', specification: '规格', color: '颜色', source_reference: '来源', execution: '执行方式', process: '工序', contact: '联系资料', calendar: '工作日历', preparation_workdays: '默认供数准备工作日' }
@@ -116,7 +133,6 @@ const valueLabels: Record<string, string> = { fabric: '布料', accessory: '辅�
 const businessTime = (value: string) => new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(new Date(value))
 
 async function load(apply=false) {
-  if (bomImport.value?.unsettled) return
   linkedGeneration++
   if(apply){appliedQuery.value=query.value;page.value=1}
   const request = ++generation
@@ -133,10 +149,6 @@ async function load(apply=false) {
   } catch (e) { if (alive && request === generation) { access.value = null; error.value = errorMessage(e) } }
   finally { if (alive && request === generation) loading.value = false }
 }
-function showImportedBom(record: MasterRecord) {
-  query.value = record.code
-  void load(true)
-}
 onMounted(async()=>{await load();await openLinkedMaster()})
 function switchKind(next: Kind) {
   if ((next === kind.value&&!calendarView.value) || !permitDiscard()) return
@@ -144,15 +156,13 @@ function switchKind(next: Kind) {
   closeHistory(); kind.value = next; page.value = 1; query.value = ''; appliedQuery.value='';editor.value = false; transition.value = null; notice.value = ''; void load()
 }
 function openEditor(record?: MasterRecord) {
-  if (!permitDiscard()) return
+  if (!canEdit.value || (kind.value==='bom'&&(!record||!legacyBom(record))) || !permitDiscard()) return
   linkedGeneration++
   transition.value = null; resetMaterialSearch()
   editing.value = record ?? null; code.value = record?.code ?? ''; reason.value = ''; error.value = ''; notice.value = ''
-  materialOptions.value = []; selectedMaterial.value = ''; materialQuery.value = ''
   Object.assign(material, { name: '', category: 'fabric', unit: '', specification: '', color: '', source_reference: '' })
   Object.assign(resource, { name: '', execution: 'internal', process: 'cutting', contact: '', source_reference: '', calendar: null, preparation_workdays: 3 })
-  Object.assign(bom, { name: '', item_no: '', style: '', color: '', source_reference: '', parts: [], requirements: [] })
-  if (record) Object.assign(kind.value === 'material' ? material : kind.value === 'resource' ? resource : bom, JSON.parse(JSON.stringify(record.data)))
+  if (record) Object.assign(editableData(), JSON.parse(JSON.stringify(record.data)))
   Object.assign(materialReferences, record?.material_references ?? {})
   editorBaseline.value = editorSnapshot()
   editor.value = true
@@ -161,7 +171,7 @@ function closeEditor() {
   if (permitDiscard()) editor.value = false
 }
 function openTransition(record: MasterRecord) {
-  if (!permitDiscard()) return
+  if (!(record.kind==='bom' ? legacyBom(record)&&record.status==='draft'&&can('bom_publish') : canEdit.value) || !permitDiscard()) return
   linkedGeneration++
   editor.value = false; transition.value = record; transitionReason.value = ''
 }
@@ -191,18 +201,18 @@ function materialLabel(id: string, version: number) {
   return option ? `${option.code} · ${option.name} / V${version}` : `物料资料待核对 / V${version}`
 }
 function submit() {
-  if (saving.value || pending.value) return
+  if (!canEdit.value || saving.value || pending.value) return
   pendingUncertain.value = false; needsLogin.value = false
-  const data = kind.value === 'material' ? material : kind.value === 'resource' ? resource : bom
+  const data = editableData()
   pending.value = { type: 'save', id: editing.value?.id, body: JSON.parse(JSON.stringify({ factory_id: CUTTING_FACTORY, operation_id: crypto.randomUUID(), expected_version: editing.value?.version ?? 0, reason: reason.value, kind: kind.value, code: code.value, data })) }
   void executePending()
 }
 function confirmTransition() {
   if (saving.value || pending.value) return
   const record = transition.value
-  if (!record) return
+  if (!record || !(record.kind==='bom' ? legacyBom(record)&&can('bom_publish') : canEdit.value)) return
   pendingUncertain.value = false; needsLogin.value = false
-  pending.value = { type: 'state', id: record.id, body: { factory_id: CUTTING_FACTORY, operation_id: crypto.randomUUID(), expected_version: record.version, reason: transitionReason.value, status: record.kind === 'bom' ? 'published' : record.status === 'active' ? 'inactive' : 'active' } }
+  pending.value = { type: 'state', id: record.id, body: { factory_id: CUTTING_FACTORY, operation_id: crypto.randomUUID(), expected_version: record.version, reason: transitionReason.value, status: record.kind==='bom'?'published':record.status==='active'?'inactive':'active' } }
   void executePending()
 }
 async function executePending() {
@@ -253,7 +263,7 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
 
 <template>
   <section class="cutting-page cutting-review-page cutting-master">
-    <PageHeader title="基础资料" description="登记物料、执行方及工程生产 BOM；修订保留原版本。"></PageHeader>
+    <PageHeader class="cutting-workspace-heading" title="基础资料" description="查看工程发布的执行 BOM、物料、执行方与工作日历。" />
     <p v-if="error" role="alert" class="cutting-error">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
     <Button variant="outline" v-if="pending" type="button" :disabled="saving" @click="executePending">重试原操作</Button>
     <a v-if="pending && needsLogin" href="/login" target="_blank" rel="noopener noreferrer">在新标签页重新登录</a>
@@ -265,18 +275,21 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
       <div><dt>有效执行方</dt><dd>{{masterStats?.resource??'—'}} 个</dd></div>
     </dl>
     <div v-if="available&&!loading" class="cutting-review-filters">
-      <div class="cutting-master-search"><form class="order-toolbar cutting-compact-query" @submit.prevent="load(true)"><label :for="queryId">编码／名称／货号 <input :id="queryId" v-model="query" name="q" maxlength="80" /></label><Button :disabled="saving || !!pending">查询</Button></form><Button v-if="canEdit" :disabled="saving || !!pending" type="button" variant="outline" @click="openEditor()">{{createLabel}}</Button><span v-else class="cutting-muted">当前为只读</span></div>
+      <div class="cutting-master-search"><form class="order-toolbar cutting-compact-query" @submit.prevent="load(true)"><label :for="queryId">编码／名称／货号 <input :id="queryId" v-model="query" name="q" maxlength="80" /></label><Button :disabled="saving || !!pending">查询</Button></form><Button v-if="kind!=='bom'&&canEdit" :disabled="saving || !!pending" type="button" variant="outline" @click="openEditor()">{{createLabel}}</Button><span v-else-if="!canEdit" class="cutting-muted">当前为只读</span>
+        <Button v-if="kind==='bom'&&canReadEngineering" as-child variant="outline" class="cutting-master-engineering">
+          <RouterLink :to="{path:'/modules/engineering/bom',query:{factory:CUTTING_FACTORY}}">前往工程 BOM</RouterLink>
+        </Button>
+      </div>
     </div>
     <p v-if="statsError" role="alert">统计暂不可用：{{statsError}}</p>
-    <CuttingBomImport v-if="available && kind === 'bom' && canEdit && !editor && !transition && !pending"
-      ref="bomImport" @imported="showImportedBom" />
+    <div class="cutting-master-directory" :class="{'cutting-master-split':history&&available&&!editor&&!transition}">
     <SectionPanel class="cutting-content-panel" :title="calendarView?'工作日历':labels[kind]">
-      <details v-if="available&&kind==='bom'&&!calendarView" class="cutting-comparison"><summary>BOM 发布与版本</summary><p class="cutting-muted">BOM 由工程核对并发布。历史订单保留原执行版本。</p></details>
+      <details v-if="available&&kind==='bom'&&!calendarView" class="cutting-comparison"><summary>BOM 发布与版本</summary><p class="cutting-muted">由工程部导入、审核并发布裁床执行版本。历史订单保留原执行版本。</p></details>
       <p v-if="calendarView" class="cutting-notice">未配置日历时按周一至周六工作、周日休息。休息、调休或加班需登记例外及依据；日历修订会提示关联计划复核，不自动改写已发布日期。</p><p v-if="loading" role="status" class="cutting-master-message">正在读取基础资料…</p>
       <div v-else-if="!available" class="cutting-master-message"><p>{{ access ? '基础资料尚未启用，请由管理员完成迁移与启用。' : '基础资料暂不可读取，请检查账号权限或服务状态。' }}</p><Button variant="outline" type="button" @click="load()">重新检查</Button></div>
       <template v-else>
         <div class="cutting-table-scroll" tabindex="0" role="region" aria-label="业务明细，可横向滚动"><table><thead><tr><th>编码</th><th>名称</th><th>{{calendarView?'工作周／例外':kind==='bom'?'货号／款式／配套':kind==='material'?'规格／颜色／单位':'执行方式／准备周期'}}</th><th>{{kind==='bom'?'裁床执行版本':'版本'}}</th><th>{{kind==='bom'?'发布状态':'状态'}}</th><th>资料来源</th><th>操作</th></tr></thead><tbody>
-          <tr v-for="row in records" :key="row.id"><td>{{ row.code }}</td><td>{{ row.data.name }}</td><td>
+          <tr v-for="row in records" :key="row.id" :class="{'cutting-master-selected':history?.id===row.id}"><td>{{ row.code }}</td><td>{{ row.data.name }}</td><td>
             <template v-if="calendarView&&'execution' in row.data">{{row.data.calendar?row.data.calendar.weekdays.map(d=>'周'+['一','二','三','四','五','六','日'][d-1]).join('、'):'默认周一至周六'}}<br />{{row.data.calendar?.exceptions.length??0}} 个例外日期 · 准备 {{row.data.preparation_workdays??3}} 个工作日</template>
             <template v-else-if="'parts' in row.data">{{row.data.item_no}}<br />{{row.data.style}} / {{row.data.color}}<br />{{row.data.parts.length}} 种裁片 · {{row.data.requirements.filter(r=>r.required_for_cutting).length}} 项裁剪必需料</template>
             <template v-else-if="'unit' in row.data">{{row.data.specification}} / {{row.data.color}}<br />{{row.data.unit}}</template>
@@ -288,15 +301,38 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
             </template>
             <p class="cutting-muted">{{row.data.source_reference}}</p>
           </td><td><div class="cutting-master-actions">
-            <Button variant="outline" :disabled="saving || !!pending" @click="showHistory(row)">版本记录</Button><Button variant="outline" v-if="canEdit && row.status !== 'inactive' && !(row.data as BomData).engineering_source" :disabled="saving || !!pending" @click="openEditor(row)">{{ calendarView?'设置日历':row.kind === 'bom' ? '修订草稿' : '修订' }}</Button>
-            <Button variant="outline" v-if="row.kind === 'bom' ? row.status === 'draft' && can('bom_publish') : can('master_write')" :disabled="saving || !!pending" @click="openTransition(row)">{{ row.kind === 'bom' ? '发布' : row.status === 'active' ? '停用' : '启用' }}</Button>
+            <Button variant="outline" :disabled="saving || !!pending" @click="selectHistory(row,$event)" :aria-expanded="history?.id===row.id" :aria-controls="history?.id===row.id?historyId:undefined">版本记录</Button><Button variant="outline" v-if="canEdit && row.status!=='inactive' && (row.kind!=='bom'||legacyBom(row))" :disabled="saving || !!pending" @click="openEditor(row)">{{ calendarView?'设置日历':row.kind==='bom'?'修订旧版':'修订' }}</Button>
+            <Button variant="outline" v-if="row.kind==='bom'?legacyBom(row)&&row.status==='draft'&&can('bom_publish'):canEdit" :disabled="saving || !!pending" @click="openTransition(row)">{{ row.kind==='bom'?'发布旧草稿':row.status==='active'?'停用':'启用' }}</Button>
           </div></td></tr>
         </tbody></table></div><p v-if="!records.length&&!loading&&!error" class="cutting-no-records" role="status">{{appliedQuery?'当前筛选无匹配资料，请清除筛选后查看。':'暂无此类基础资料，请由有权限的负责人登记。'}}<Button v-if="appliedQuery" variant="outline" @click="query='';load(true)">清除筛选</Button></p>
         <nav class="cutting-pagination" aria-label="基础资料分页"><span>共 {{ total }} 条 · 第 {{ page }} 页</span><div class="cutting-master-actions"><Button variant="outline" :disabled="page <= 1 || saving || !!pending" @click="page--; load()">上一页</Button><Button variant="outline" :disabled="page * 50 >= total || saving || !!pending" @click="page++; load()">下一页</Button></div></nav>
       </template>
     </SectionPanel>
-    <SectionPanel v-if="editor && available" :title="`${editing ? '修订' : '新增'}${labels[kind]}`"><form class="cutting-master-form" @submit.prevent="submit">
-      <p v-if="kind === 'bom'">保存为草稿，需具有工程发布权限的人员核对后发布。已发布版本继续保留。</p>
+    <SectionPanel v-if="history && available" :id="historyId" ref="historyPanel" class="cutting-content-panel cutting-master-history" :title="`${history.code} · 版本记录`"><div class="cutting-master-form"><p v-if="historyBusy">正在读取版本…</p><p v-if="historyFocus" role="status">正在追溯指定历史版本 V{{historyFocus}}；修订仍以列表中的最新资料为依据。</p><div v-if="visibleRevision?.kind==='bom'&&engineeringSource" class="cutting-bom-source-versions">
+      <div><span>工程审核版本</span><strong>V{{engineeringSource.version}}</strong></div>
+      <span aria-hidden="true">→</span>
+      <div><span>裁床执行版本 · {{statuses[visibleRevision.status]}}</span><strong>V{{visibleRevision.version}}</strong></div>
+    </div>
+    <RouterLink v-if="engineeringSource&&canReadEngineering" class="cutting-detail-link" :to="engineeringLink(engineeringSource)">查看工程原版</RouterLink>
+    <details v-for="revision in historyRows" :key="revision.version" :id="`cutting-master-version-${revision.version}`" :open="revision.version===historyFocus"><summary>V{{ revision.version }} · {{ statuses[revision.status] }} · {{ businessTime(revision.created_at) }}</summary><p v-if="revision.version===historyFocus" class="cutting-notice">日志关联版本 V{{revision.version}}</p><p>{{ revision.data.name }} · 来源：{{ revision.data.source_reference }}</p><p>操作人：{{ revision.actor_id }} · 原因：{{ revision.reason }}</p>
+      <div v-if="(revision.data as BomData).engineering_source" class="cutting-notice">
+        <p>工程来源 V{{ (revision.data as BomData).engineering_source?.version }} · 审核人 {{ (revision.data as BomData).engineering_source?.actor_id }} · {{ businessTime((revision.data as BomData).engineering_source!.occurred_at) }}</p>
+        <p class="break-all">工程审核记录 {{ (revision.data as BomData).engineering_source?.event_id }} · 新执行版本由工程部生成。</p>
+        <RouterLink v-if="canReadEngineering&&revision.version!==visibleRevision?.version" class="cutting-detail-link" :to="engineeringLink((revision.data as BomData).engineering_source!)">查看工程原版</RouterLink>
+        <details>
+          <summary>原工程行对应关系</summary>
+          <ul>
+            <li v-for="part in (revision.data as BomData).engineering_source?.parts" :key="part.key">裁片 {{ part.code }} · 工程第 {{ part.row }} 行</li>
+            <li v-for="(material, index) in (revision.data as BomData).engineering_source?.materials" :key="material.key">用料 {{ index + 1 }} {{ material.code }} · 工程第 {{ material.row }} 行 · 来源物料 V{{ material.material_version }}</li>
+          </ul>
+        </details>
+      </div>
+      <dl v-if="revision.kind !== 'bom'"><template v-for="(value, key) in revision.data" :key="key"><dt>{{ fieldLabels[key] ?? key }}</dt><dd>{{ key === 'calendar' ? (value ? '已配置（见下方日历明细）' : '默认周一至周六工作；预计交期预排、实领后核定') : valueLabels[String(value)] ?? value }}</dd></template></dl>
+      <template v-else><p>货号：{{ (revision.data as BomData).item_no }} · 款式：{{ (revision.data as BomData).style }} · 颜色：{{ (revision.data as BomData).color }}</p><ul><li v-for="part in parts(revision.data)" :key="part.code">{{ part.code }} · {{ part.name }}：每套 {{ part.pieces_per_set }} 片</li></ul><ul><li v-for="(row, i) in requirements(revision.data)" :key="i">{{ materialLabel(row.material_id, row.material_version) }}：每套 {{ row.quantity_per_set }} {{ row.unit }}；部件 {{ row.part_codes.join('、') }}；{{ row.stage }}；{{ row.required_for_cutting ? '裁剪必需' : '后续辅料' }}；{{ row.note }}</li></ul></template>
+    <template v-if="revision.kind === 'resource' && (revision.data as ResourceData).calendar"><p>工作周：{{ (revision.data as ResourceData).calendar!.weekdays.map(d => ['周一','周二','周三','周四','周五','周六','周日'][d-1]).join('、') }} · {{ (revision.data as ResourceData).calendar!.basis }}</p><ul><li v-for="e in (revision.data as ResourceData).calendar!.exceptions" :key="e.day">{{ e.day }}：{{ e.working ? '工作' : '休息' }} · {{ e.reason }}</li></ul></template>
+    </details><div class="cutting-master-toolbar"><Button variant="outline" :disabled="historyPage <= 1 || historyBusy" @click="showHistory(history, historyPage - 1)">较新版本</Button><Button variant="outline" :disabled="historyPage * 50 >= historyTotal || historyBusy" @click="showHistory(history, historyPage + 1)">较早版本</Button><Button variant="outline" @click="dismissHistory()">关闭记录</Button></div></div></SectionPanel>
+    </div>
+    <SectionPanel v-if="editor && available && canEdit" :title="`${editing ? '修订' : '新增'}${labels[kind]}`"><form class="cutting-master-form" @submit.prevent="submit">
       <fieldset :disabled="saving || !!pending"><div class="cutting-master-fields">
         <label>资料编码<input v-model="code" required maxlength="80" :disabled="!!editing" /></label>
         <template v-if="kind === 'material'">
@@ -317,25 +353,8 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
         <section v-for="(row, i) in bom.requirements" :key="i" class="cutting-master-line"><p>{{ materialLabel(row.material_id, row.material_version) }}</p><div class="cutting-master-fields"><label>每套净用量（{{ row.unit }}）<input v-model="row.quantity_per_set" type="number" min="0.000001" step="0.000001" required /></label><label>适用部件（可多选）<select v-model="row.part_codes" multiple required><option v-for="part in bom.parts" :key="part.code" :value="part.code">{{ part.code }} · {{ part.name }}</option></select></label><label>适用阶段<input v-model="row.stage" required maxlength="120" /></label><label class="cutting-master-checkbox"><input v-model="row.required_for_cutting" type="checkbox" />当前裁剪必需物料</label><label>未到料影响／备注<input v-model="row.note" maxlength="300" /></label><Button variant="outline" type="button" @click="bom.requirements.splice(i, 1)">移除物料</Button></div></section>
         <p>未勾选的辅料继续跟进，但不统一阻止裁剪排期。当前仅配置用量依据，不计算库存或自动排期。</p>
       </template>
-      <label>登记／修订原因<input v-model="reason" required maxlength="500" /></label><div class="cutting-master-toolbar"><Button type="submit">{{ kind === 'bom' ? '保存草稿' : '保存资料' }}</Button><Button variant="outline" type="button" @click="closeEditor">取消</Button></div></fieldset>
+      <label>登记／修订原因<input v-model="reason" required maxlength="500" /></label><div class="cutting-master-toolbar"><Button type="submit">{{kind==='bom'?'保存草稿':'保存资料'}}</Button><Button variant="outline" type="button" @click="closeEditor">取消</Button></div></fieldset>
     </form></SectionPanel>
-    <SectionPanel v-if="transition && available" :title="`${transition.kind === 'bom' ? '确认发布 BOM' : '确认变更资料状态'}：${transition.code}`"><form class="cutting-master-form" @submit.prevent="confirmTransition"><p>本次操作保留原资料版本及操作依据。</p><fieldset :disabled="saving || !!pending"><label>核对依据／原因<input v-model="transitionReason" required maxlength="500" /></label><div class="cutting-master-toolbar"><Button>确认</Button><Button variant="outline" type="button" @click="closeTransition">取消</Button></div></fieldset></form></SectionPanel>
-    <SectionPanel v-if="history && available" class="cutting-content-panel" :title="`${history.code} · 版本记录`"><div class="cutting-master-form"><p v-if="historyBusy">正在读取版本…</p><p v-if="historyFocus" role="status">正在追溯指定历史版本 V{{historyFocus}}；修订仍以列表中的最新资料为依据。</p><details v-for="revision in historyRows" :key="revision.version" :id="`cutting-master-version-${revision.version}`" :open="revision.version===historyFocus"><summary>V{{ revision.version }} · {{ statuses[revision.status] }} · {{ businessTime(revision.created_at) }}</summary><p v-if="revision.version===historyFocus" class="cutting-notice">日志关联版本 V{{revision.version}}</p><p>{{ revision.data.name }} · 来源：{{ revision.data.source_reference }}</p><p>操作人：{{ revision.actor_id }} · 原因：{{ revision.reason }}</p>
-      <div v-if="(revision.data as BomData).engineering_source" class="cutting-notice">
-        <p>工程来源 V{{ (revision.data as BomData).engineering_source?.version }} · 审核人 {{ (revision.data as BomData).engineering_source?.actor_id }} · {{ businessTime((revision.data as BomData).engineering_source!.occurred_at) }}</p>
-        <p class="break-all">工程审核记录 {{ (revision.data as BomData).engineering_source?.event_id }} · 新执行版本由工程部生成。</p>
-        <RouterLink v-if="canReadEngineering" class="cutting-detail-link" :to="engineeringLink((revision.data as BomData).engineering_source!)">查看工程原版</RouterLink>
-        <details>
-          <summary>原工程行对应关系</summary>
-          <ul>
-            <li v-for="part in (revision.data as BomData).engineering_source?.parts" :key="part.key">裁片 {{ part.code }} · 工程第 {{ part.row }} 行</li>
-            <li v-for="(material, index) in (revision.data as BomData).engineering_source?.materials" :key="material.key">用料 {{ index + 1 }} {{ material.code }} · 工程第 {{ material.row }} 行 · 来源物料 V{{ material.material_version }}</li>
-          </ul>
-        </details>
-      </div>
-      <dl v-if="revision.kind !== 'bom'"><template v-for="(value, key) in revision.data" :key="key"><dt>{{ fieldLabels[key] ?? key }}</dt><dd>{{ key === 'calendar' ? (value ? '已配置（见下方日历明细）' : '默认周一至周六工作；预计交期预排、实领后核定') : valueLabels[String(value)] ?? value }}</dd></template></dl>
-      <template v-else><p>货号：{{ (revision.data as BomData).item_no }} · 款式：{{ (revision.data as BomData).style }} · 颜色：{{ (revision.data as BomData).color }}</p><ul><li v-for="part in parts(revision.data)" :key="part.code">{{ part.code }} · {{ part.name }}：每套 {{ part.pieces_per_set }} 片</li></ul><ul><li v-for="(row, i) in requirements(revision.data)" :key="i">{{ materialLabel(row.material_id, row.material_version) }}：每套 {{ row.quantity_per_set }} {{ row.unit }}；部件 {{ row.part_codes.join('、') }}；{{ row.stage }}；{{ row.required_for_cutting ? '裁剪必需' : '后续辅料' }}；{{ row.note }}</li></ul></template>
-    <template v-if="revision.kind === 'resource' && (revision.data as ResourceData).calendar"><p>工作周：{{ (revision.data as ResourceData).calendar!.weekdays.map(d => ['周一','周二','周三','周四','周五','周六','周日'][d-1]).join('、') }} · {{ (revision.data as ResourceData).calendar!.basis }}</p><ul><li v-for="e in (revision.data as ResourceData).calendar!.exceptions" :key="e.day">{{ e.day }}：{{ e.working ? '工作' : '休息' }} · {{ e.reason }}</li></ul></template>
-    </details><div class="cutting-master-toolbar"><Button variant="outline" :disabled="historyPage <= 1 || historyBusy" @click="showHistory(history, historyPage - 1)">较新版本</Button><Button variant="outline" :disabled="historyPage * 50 >= historyTotal || historyBusy" @click="showHistory(history, historyPage + 1)">较早版本</Button><Button variant="outline" @click="closeHistory()">关闭记录</Button></div></div></SectionPanel>
+    <SectionPanel v-if="transition && available" :title="`确认变更资料状态：${transition.code}`"><form class="cutting-master-form" @submit.prevent="confirmTransition"><p>本次操作保留原资料版本及操作依据。</p><fieldset :disabled="saving || !!pending"><label>核对依据／原因<input v-model="transitionReason" required maxlength="500" /></label><div class="cutting-master-toolbar"><Button>确认</Button><Button variant="outline" type="button" @click="closeTransition">取消</Button></div></fieldset></form></SectionPanel>
   </section>
 </template>

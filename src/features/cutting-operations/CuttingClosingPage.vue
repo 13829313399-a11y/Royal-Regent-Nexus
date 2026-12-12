@@ -47,6 +47,7 @@ async function changeClosingView(value:string){
  if(value==='payment')paymentPanel.value?.activateMonth(month.value)
  void persistOverviewLocation()
 }
+const closingBasis='内部材料月结与外发加工费结算分别办理。实时核对不代表锁月；冻结报表按所选版本追溯，当前有效状态以版本提示为准。付款登记与核销不操作银行。'
 const closingTabs=[{id:'overview',label:'月结总览'},{id:'costs',label:'物料费用'},{id:'period',label:'内部月结'},{id:'settlement',label:'外发对账与结算'},{id:'payment',label:'付款与核销'},{id:'exports',label:'冻结报表'},{id:'opening',label:'历史期初'}]
 const periodPanel=ref<InstanceType<typeof CuttingPeriodClosing>>()
 const route=inject(routeLocationKey,undefined)
@@ -202,7 +203,7 @@ async function load(nextPage=1,followLocation=false,apply=false){
   if(target?.month)month.value=target.month
   reportTab.value='production'
   failedPreview.value=undefined
-  const ticket=++generation;result.value=undefined;selected.value=undefined;rows.value=[];access.value=undefined;accessUnavailable.value=false;loading.value=true;error.value=''
+  const ticket=++generation;result.value=undefined;selected.value=undefined;rows.value=[];accessUnavailable.value=false;loading.value=true;error.value=''
   try{
     const rights=await cuttingApi.access();if(!alive||ticket!==generation)return;access.value=rights
     if(closingView.value==='costs')return
@@ -218,7 +219,14 @@ async function load(nextPage=1,followLocation=false,apply=false){
       rows.value=response.data;page.value=response.page;total.value=response.total
       if(closingView.value==='overview')void persistOverviewLocation()
     }
-  }catch(e){if(alive&&ticket===generation){const status=(e as {response?:{status?:number}}).response?.status;accessUnavailable.value=status!==401&&status!==403;access.value=undefined;error.value=errorMessage(e)}}
+  }catch(e){
+    if(alive&&ticket===generation){
+      const status=(e as {response?:{status?:number}}).response?.status
+      accessUnavailable.value=status!==401&&status!==403
+      if(!accessUnavailable.value)access.value=undefined
+      error.value=errorMessage(e)
+    }
+  }
   finally{if(alive&&ticket===generation)loading.value=false}
 }
 async function preview(
@@ -236,6 +244,7 @@ async function preview(
   try{
     const rights=await cuttingApi.access();if(!alive||ticket!==generation)return
     if(!ready(rights)){access.value=rights;result.value=undefined;rows.value=[];selected.value=undefined;failedPreview.value=undefined;return}
+    access.value=rights
     const withCosts=rights.permissions.includes('cost_read')
     if(!withCosts&&result.value?.costs!==undefined)result.value=undefined
     const response=await closingApi.read(order.line_id,requestedMonth,withCosts)
@@ -255,7 +264,7 @@ async function preview(
     failedPreview.value=canRetry?{order,month:requestedMonth,tab,connectionFailed}:undefined
     if(!canRetry){result.value=undefined;rows.value=[];selected.value=undefined}
     accessUnavailable.value=status!==401&&status!==403
-    access.value=undefined
+    if(!accessUnavailable.value)access.value=undefined
     error.value=errorMessage(e)
   }
   finally{
@@ -279,11 +288,32 @@ onMounted(()=>void loadLocation())
 
 <template>
   <section class="cutting-page cutting-review-page cutting-master">
-    <PageHeader :title="workspace.title" description="内部月结、外发加工费与付款分别办理，实时核对和冻结快照分别追溯。" />
+    <PageHeader class="cutting-workspace-heading" :title="workspace.title" description="实时核对与冻结报表分别追溯。" />
     <CuttingSubnav :model-value="closingView" :items="closingTabs" label="月结工作视图" @update:model-value="changeClosingView" />
     <CuttingCostsPage v-if="closingView==='costs'" ref="costsPanel" :workspace="costsWorkspace" embedded />
-    <details class="cutting-comparison"><summary>月结与冻结口径</summary><p class="cutting-notice">内部材料月结与外发加工费结算分别办理。实时核对不代表锁月；冻结报表按所选版本追溯，当前有效状态以版本提示为准。付款登记与核销不操作银行。</p></details>
-    <CuttingMonthlyOverview v-model:month="month" v-if="access?.enabled" v-show="closingView==='overview'||closingView==='exports'" :access="access" :exports-only="closingView==='exports'" @open="openMonthly" @loaded="overviewLoaded" @costs="changeClosingView('costs')" />
+    <CuttingMonthlyOverview v-model:month="month" v-if="access?.enabled" v-show="closingView==='overview'||closingView==='exports'" :access="access" :exports-only="closingView==='exports'" @open="openMonthly" @loaded="overviewLoaded" @costs="changeClosingView('costs')" >
+      <template #basis>
+    <details class="cutting-comparison"><summary>月结与冻结口径</summary><p class="cutting-notice">{{closingBasis}}</p></details>
+      </template>
+      <template #lookup>
+      <SectionPanel v-if="access&&ready(access)" title="实时核对" :subtitle="month" class="cutting-content-panel">
+        <form class="order-toolbar cutting-compact-query" @submit.prevent="load(1,false,true)">
+          <label :for="`${formId}-query`">订单号／货号<input :id="`${formId}-query`" name="order_q" v-model="query" maxlength="80" /></label>
+          <Button type="submit" variant="outline" :disabled="loading">查询订单</Button>
+          <Button v-if="selected" type="button" variant="outline" :disabled="loading||!month" @click="preview(selected,month,reportTab,$event)">刷新所选订单核对</Button>
+        </form>
+        <div class="cutting-table-scroll" role="region" aria-label="月结核对订单" tabindex="0"><table>
+          <thead><tr><th>订单号／货号</th><th>客户／货名</th><th>款式分类</th><th>操作</th></tr></thead>
+          <tbody><tr v-for="order in rows" :key="order.line_id"><td><strong>{{order.snapshot.reference_no}}</strong><br />{{order.snapshot.product_no}}</td><td>{{order.snapshot.customer_name}}<br />{{orderProductName(order.snapshot)}}</td><td :title="unclassifiedStyleHint">{{unclassifiedStyle}}</td><td><Button size="sm" variant="outline" :disabled="loading||!month||!order.current" @click="preview(order,month,undefined,$event)">{{order.current?'月度核对':'待签收订单'}}</Button></td></tr></tbody>
+        </table></div>
+        <p v-if="!rows.length&&!loading&&!error" class="cutting-no-records">{{appliedQuery?'当前筛选无匹配订单，请清除筛选后查看。':'暂无已下发裁床订单。'}}<Button v-if="appliedQuery" variant="outline" @click="query='';load(1,false,true)">清除筛选</Button></p>
+        <nav class="order-pagination" aria-label="月结订单分页"><span>第 {{page}} 页 · 共 {{total}} 条</span><Button variant="outline" :disabled="loading||page<=1" @click="load(page-1)">上一页</Button><Button variant="outline" :disabled="loading||page*50>=total" @click="load(page+1)">下一页</Button></nav>
+      </SectionPanel>
+      </template>
+    </CuttingMonthlyOverview>
+    <details v-else-if="closingView==='overview'" class="cutting-comparison">
+      <summary>月结与冻结口径</summary><p class="cutting-notice">{{closingBasis}}</p>
+    </details>
     <div v-show="closingView==='opening'"><CuttingCutover :access="access" :access-loading="loading" @payment="openPayment" @settlement="openSettlement" /></div>
     <div v-show="closingView==='period'"><CuttingPeriodClosing ref="periodPanel" :access="access" :access-loading="loading" :access-unavailable="accessUnavailable" :navigation-context="financialContext" @located="(target,context)=>recordLocated('period',target,context)" @restored="(target,context)=>restoredMonth('period',target,context)" /></div>
     <div v-show="closingView==='settlement'"><CuttingSettlement ref="settlementPanel" :access="access" :access-loading="loading" :access-unavailable="accessUnavailable" :navigation-context="financialContext" @located="(target,context)=>recordLocated('settlement',target,context)" @restored="(target,context)=>restoredMonth('settlement',target,context)" @payment="openPayment" /></div>
@@ -297,20 +327,6 @@ onMounted(()=>void loadLocation())
     <p v-if="access&&!access.enabled" class="cutting-notice">月结前核对尚未启用。</p>
     <p v-else-if="access&&!ready(access)" class="cutting-notice">请先完成订单、每日填数及耗用的显式迁移；缺少依据时不以零数代替。</p>
     <div v-if="(access&&ready(access))||previousResult" v-show="closingView==='overview'" class="cutting-overview">
-      <SectionPanel v-if="access&&ready(access)" title="实时核对 · 选择订单与月份" class="cutting-content-panel">
-        <form class="order-toolbar cutting-compact-query" @submit.prevent="load(1,false,true)">
-          <label :for="`${formId}-month`">核对月份<input :id="`${formId}-month`" name="month" v-model="month" aria-label="核对月份" type="month" min="2000-01" :max="currentMonth" required @change="clearPreview" /></label>
-          <label :for="`${formId}-query`">订单号／货号<input :id="`${formId}-query`" name="order_q" v-model="query" maxlength="80" /></label>
-          <Button type="submit" variant="outline" :disabled="loading">查询订单</Button>
-          <Button v-if="selected" type="button" variant="outline" :disabled="loading||!month" @click="preview(selected,month,reportTab,$event)">刷新所选订单核对</Button>
-        </form>
-        <div class="cutting-table-scroll" role="region" aria-label="月结核对订单" tabindex="0"><table>
-          <thead><tr><th>客户</th><th>订单号</th><th>货号</th><th>货名</th><th>款式分类</th><th>操作</th></tr></thead>
-          <tbody><tr v-for="order in rows" :key="order.line_id"><td>{{order.snapshot.customer_name}}</td><td>{{order.snapshot.reference_no}}</td><td>{{order.snapshot.product_no}}</td><td>{{orderProductName(order.snapshot)}}</td><td :title="unclassifiedStyleHint">{{unclassifiedStyle}}</td><td><Button size="sm" variant="outline" :disabled="loading||!month||!order.current" @click="preview(order,month,undefined,$event)">{{order.current?'月度核对':'待签收订单'}}</Button></td></tr></tbody>
-        </table></div>
-        <p v-if="!rows.length&&!loading&&!error" class="cutting-no-records">{{appliedQuery?'当前筛选无匹配订单，请清除筛选后查看。':'暂无已下发裁床订单。'}}<Button v-if="appliedQuery" variant="outline" @click="query='';load(1,false,true)">清除筛选</Button></p>
-        <nav class="order-pagination" aria-label="月结订单分页"><span>第 {{page}} 页 · 共 {{total}} 条</span><Button variant="outline" :disabled="loading||page<=1" @click="load(page-1)">上一页</Button><Button variant="outline" :disabled="loading||page*50>=total" @click="load(page+1)">下一页</Button></nav>
-      </SectionPanel>
       <p v-if="selected">当前订单：{{selected.snapshot.reference_no}} · {{orderProductName(selected.snapshot)}}</p>
       <CuttingClosingReport v-if="result" ref="previewReport" :key="result.line_id+result.month" :tab="reportTab" :value="result" :previous-result="previousResult" @update:tab="selectReportTab" />
     </div>

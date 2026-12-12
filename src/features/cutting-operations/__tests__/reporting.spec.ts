@@ -38,6 +38,26 @@ beforeEach(()=>{vi.resetAllMocks();vi.spyOn(window,'confirm').mockReturnValue(fa
 afterEach(()=>{wrapper?.unmount();vi.restoreAllMocks()})
 
 describe('cutting production facts and save protection',()=>{
+  it('shows effective pieces without opening history or presenting a draft as posted',async()=>{
+    const event = {
+      id:'report-event', version:7, document_id:'daily-doc', action:'post', actor_id:'qa', created_at:view.as_of, reason:'原日报',
+      data:{
+        entry:{task_id:'task-1',plan_version:6,day:view.as_of,mode:'parts',kind:'daily',sets:0,rejected:0,scrap:0,
+          parts:[{code:'P1',good:7,rejected:2,scrap:1}],evidence:'原记录',exception_reason:''},
+        context:{plan_version:6,dispatch_id:'d',bom_id:'b',bom_version:1,parts:[],task_name:'本厂任务',
+          task_target:50,resource_id:'r',resource_name:'本厂',execution:'internal',actual_review_pending:false},
+      },
+    } satisfies ReportEvent
+    const draft:ReportEvent={...event,id:'draft-event',version:8,action:'save',data:{...event.data,
+      entry:{...event.data.entry,parts:[{code:'P1',good:99,rejected:0,scrap:0}]}}}
+    await open(['read'],{...clone(view),documents:[{document_id:'daily-doc',posted:event,draft,review:null,voided:false,
+      history:[draft,event],first_version:7}]})
+    const record=wrapper.get('details[data-cutting-report="daily-doc"]')
+    const quantity=record.get('[aria-label="原日报裁片数量"]')
+    expect(quantity.findAll('td').map(cell=>cell.text())).toEqual(['7 片','2 片','1 片'])
+    expect(record.text()).toContain('生效裁片数量')
+    expect(record.findAll('button')).toHaveLength(0)
+  })
   it('pins a quick correction to its original report beyond page one without opening another daily report',async()=>{
     const original={id:'event-21',version:7,document_id:'doc-21',action:'post' as const,actor_id:'clerk',created_at:'2026-10-10',reason:'原日报',data:{entry:{task_id:'task-1',plan_version:6,day:view.as_of,mode:'sets' as const,kind:'daily' as const,sets:12,rejected:0,scrap:0,parts:[],evidence:'原凭据',exception_reason:''},context:{plan_version:6,dispatch_id:'d',bom_id:'b',bom_version:1,parts:[],task_name:'本厂任务',task_target:50,resource_id:'r',resource_name:'本厂',execution:'internal' as const,actual_review_pending:false}}}
     vi.mocked(cuttingApi.access).mockResolvedValue({enabled:true,schema_ready:true,orders_schema_ready:true,reporting_schema_ready:true,permissions:['read','report_write']})
