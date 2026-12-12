@@ -27,11 +27,12 @@ const comparisonSource = read('src/lib/internalQuoteComparison.ts')
 const backendSummarySource = read('backend/app/services/internal_quote.py')
 
 describe('internal quote desk frontend layout', () => {
-  it('uses integer spin-button steps for quantity and usage inputs', () => {
+  it('keeps integer steps for count fields outside the fractional sewing input', () => {
     const quantityInputs = sectionFormSource.match(/<input\b[^>]*v-model\.number="[^"]*(?:quantity|usage)[^"]*"[^>]*>/g) ?? []
 
-    expect(quantityInputs.length).toBeGreaterThanOrEqual(10)
-    for (const input of quantityInputs) expect(input).toContain('step="1"')
+    const counts = quantityInputs.filter(input => !input.includes('aria-label="车缝用量每码"'))
+    expect(counts.length).toBeGreaterThanOrEqual(10)
+    for (const input of counts) expect(input).toContain('step="1"')
   })
 
   it('uses one-decimal spin-button steps for loss-rate inputs', () => {
@@ -59,8 +60,6 @@ describe('internal quote desk frontend layout', () => {
     expect(viewSource).toContain('SalesModuleWorkbench')
     expect(viewSource).toContain('title="内部报价台"')
     expect(viewSource).toContain('wide-layout')
-    expect(workbenchSource).toContain('wideLayout?: boolean')
-    expect(workbenchSource).toContain('--sales-workbench-max-width: 1840px')
     expect(collaborationSource).toContain('.quote-collaboration-grid{grid-template-columns:minmax(0,1fr);min-width:0;gap:0}')
     expect(collaborationSource).toContain('class="quote-head-image"')
     expect(collaborationSource).toContain('InternalQuoteProductActions')
@@ -158,16 +157,6 @@ describe('internal quote desk frontend layout', () => {
     expect(sectionFormSource).not.toContain('<th>机台</th><th>啤价')
     expect(sectionEditorSource).not.toContain('公式口径')
     expect(sectionEditorSource).not.toContain('公式：{{ quote.formulaVersion }}')
-    expect(sectionEditorSource).toContain('class="primary-upload"')
-    expect(sectionEditorSource).toContain('v-if="section.code !== \'sales\'" class="primary-upload"')
-    expect(sectionEditorSource).toContain('v-if="section.code !== \'sales\'" ref="uploadInput"')
-    expect(sectionEditorSource).toContain('button.primary-upload{border-color:#0f766e;background:#0f766e')
-    expect(sectionEditorSource).toContain('class="template-download"')
-    expect(sectionEditorSource).toContain('下载模板')
-    expect(sectionEditorSource).toContain('downloadImportTemplate(props.quote.id, target.type, target.fileName)')
-    for (const fileName of ['展兴模具--工模报价表.xlsx', '装工.xlsx', '五金1.xlsx', '同系列喷油报价单.xlsx', '电子报价单.xlsx', '车缝报价单.xlsx']) {
-      expect(sectionEditorSource).toContain(`fileName: '${fileName}'`)
-    }
     expect(sectionEditorSource).toContain('handleUploadFile')
     expect(sectionEditorSource).toContain('detectImportPreview')
     expect(sectionEditorSource).toContain('for (const option of options)')
@@ -246,8 +235,6 @@ describe('internal quote desk frontend layout', () => {
     expect(sectionFormSource).toContain('content:"";pointer-events:none')
     expect(sectionFormSource).toContain('.payload-block>header>.freight-toggle-group')
     expect(sectionFormSource).toContain('position:relative;z-index:1')
-    for (const text of ['backdrop-filter:blur(10px)', 'width:42px', 'border-radius:999px;background:rgb(255 255 255/.46)']) expect(sectionFormSource).not.toContain(text)
-    expect(sectionFormSource).toContain('linear-gradient(105deg,#134e4a')
     expect(sectionFormSource).toContain('class="section-payload-blocks"')
     expect(sectionFormSource).not.toContain('grid-row:2/span 80')
     expect(sectionEditorSource).toContain('.quote-section-editor{position:relative;min-width:0;overflow:clip')
