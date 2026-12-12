@@ -2,6 +2,7 @@ import { beforeEach,afterEach,it,expect,vi } from 'vitest'
 import { mount,flushPromises,type VueWrapper } from '@vue/test-utils'
 import { createRouter,createMemoryHistory,RouterView } from 'vue-router'
 import Closing from '../CuttingClosingPage.vue'
+vi.mock('../workspaceApi',()=>import('./workspaceFixtures'))
 import { CUTTING_WORKSPACES } from '../navigation'
 import { cuttingApi,type Access } from '../api'
 import { ordersApi } from '../ordersApi'
@@ -34,7 +35,7 @@ async function interrupted(kind:Kind){
  vi.mocked(apis[kind].read).mockImplementationOnce(()=>new Promise<never>((_resolve,r)=>reject=r)).mockResolvedValue(records[kind] as never)
  const router=createRouter({history:createMemoryHistory(),routes:[{path:'/',component:Closing,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='closing')!}}]})
  await router.push(`/?factory=huakang-c&view=${kind}&month=2026-09&document_id=chosen-doc&event_id=chosen-event`);await router.isReady()
- wrapper=mount(RouterView,{global:{plugins:[router],stubs:{CuttingMonthlyOverview:true,CuttingCutover:true,CuttingReportExport:true,CuttingPeriodReview:true}}});await flushPromises()
+ wrapper=mount(RouterView,{global:{plugins:[router],stubs:{CuttingCutover:true,CuttingReportExport:true,CuttingPeriodReview:true}}});await flushPromises()
  await button('月结总览').trigger('click')
  await wrapper.findAll('form').find(f=>f.findAll('button').some(b=>b.text()==='查询订单'))!.trigger('submit');await flushPromises()
  reject(new Error('late failure'));await flushPromises()

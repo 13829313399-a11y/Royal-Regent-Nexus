@@ -469,7 +469,8 @@ function status(row: CuttingOrder) {
       订单 {{ selected.snapshot.reference_no }} · 任务业务日期 <time :datetime="readinessDay">{{ readinessDay }}</time>
     </p>
     <CuttingLocationNotice v-else :location="manualLocation??location" :selected-id="selected?.line_id" />
-    <PageHeader :title="workspace.title" :description="workspace.path === 'materials' ? '查看各物料的本厂余料和外发余料，按订单追溯原实发。' : '订单、工程需求与生产预排'" />
+    <PageHeader :class="{'cutting-workspace-heading':workspace.path==='materials'}" :title="workspace.title"
+      :description="workspace.path==='materials'?'本厂现场与外发在外，按订单追溯原实发。':'订单、工程需求与生产预排'" />
     <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
       <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
       <p>原订单单位：{{selected.snapshot.order_unit}}；目标套数仍由工程按 BOM 明确核定。</p>

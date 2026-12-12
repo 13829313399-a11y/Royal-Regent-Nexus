@@ -17,6 +17,11 @@ const record: MasterRecord = {
   data: { name: '测试布料', category: 'fabric', unit: '米', color: '', specification: '', source_reference: '工程-M01' },
   actor_id: 'synthetic', created_at: '2026-10-08T00:00:00Z', reason: '测试',
 }
+
+const legacyDraft: MasterRecord = {
+  ...record, id: 'legacy-bom', kind: 'bom', code: 'B01', status: 'draft',
+  data: { name:'旧产品', item_no:'SKU1', style:'款式', color:'蓝', source_reference:'旧工程资料', parts:[], requirements:[] },
+}
 const page = (data: MasterRecord[] = [], number = 1, total = data.length): MasterPage => ({ data, total, page: number, page_size: 50 })
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: Error) => void
@@ -28,7 +33,7 @@ beforeEach(async () => {
   vi.resetAllMocks()
   vi.spyOn(window, 'confirm').mockReturnValue(false)
   vi.mocked(cuttingApi.access).mockResolvedValue({ enabled: true, schema_ready: true, permissions: ['read', 'master_write', 'bom_write', 'bom_publish'] })
-  vi.mocked(cuttingApi.list).mockResolvedValue(page())
+  vi.mocked(cuttingApi.list).mockImplementation(async kind=>kind==='bom'?page([legacyDraft]):page())
   router = createRouter({ history: createMemoryHistory(), routes: [
     ...cuttingOperationsRoutes,
     { path: '/modules/production', component: { template: '<div>生产部</div>' } },
@@ -64,7 +69,7 @@ const options = () => wrapper.get('select[aria-label="选择物料版本"]')
 
 describe('cutting master edit and navigation protection', () => {
   it('preserves a dirty BOM when category discard is cancelled, and switches on confirmation', async () => {
-    await button('新增 BOM 草稿').trigger('click'); await field('产品名称').setValue('保留此产品')
+    await button('修订旧版').trigger('click'); await field('产品名称').setValue('保留此产品')
     await button('物料与单位').trigger('click'); await flushPromises()
     expect(window.confirm).toHaveBeenCalledOnce()
     expect(field('产品名称').element.value).toBe('保留此产品')
@@ -75,11 +80,11 @@ describe('cutting master edit and navigation protection', () => {
     expect(cuttingApi.list).toHaveBeenLastCalledWith('material', 1, '')
   })
   it('protects nested BOM edits from cancel and replacement, without prompting for unchanged forms', async () => {
-    await button('新增 BOM 草稿').trigger('click'); await button('取消').trigger('click')
+    await button('修订旧版').trigger('click'); await button('取消').trigger('click')
     expect(window.confirm).not.toHaveBeenCalled()
-    await button('新增 BOM 草稿').trigger('click'); await button('添加部件').trigger('click')
+    await button('修订旧版').trigger('click'); await button('添加部件').trigger('click')
     await field('部件名称').setValue('前片')
-    await button('取消').trigger('click'); await button('新增 BOM 草稿').trigger('click')
+    await button('取消').trigger('click'); await button('修订旧版').trigger('click')
     expect(window.confirm).toHaveBeenCalledTimes(2)
     expect(field('部件名称').element.value).toBe('前片')
     vi.mocked(window.confirm).mockReturnValue(true)
@@ -180,7 +185,7 @@ describe('cutting master edit and navigation protection', () => {
 })
 
 describe('cutting material lookup ordering', () => {
-  beforeEach(async () => { await button('新增 BOM 草稿').trigger('click') })
+  beforeEach(async () => { await button('修订旧版').trigger('click') })
   it('keeps the newest search when the earlier response arrives last', async () => {
     const first = deferred<MasterPage>(), second = deferred<MasterPage>()
     vi.mocked(cuttingApi.list).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
@@ -219,7 +224,7 @@ describe('cutting material lookup ordering', () => {
   it('ignores an old lookup after opening a different editor, even with identical query text', async () => {
     const old = deferred<MasterPage>()
     vi.mocked(cuttingApi.list).mockReturnValueOnce(old.promise)
-    await button('查询物料').trigger('click'); await button('新增 BOM 草稿').trigger('click')
+    await button('查询物料').trigger('click'); await button('修订旧版').trigger('click')
     old.resolve(page([record])); await flushPromises()
     expect(options().findAll('option')).toHaveLength(1)
     expect(window.confirm).not.toHaveBeenCalled()

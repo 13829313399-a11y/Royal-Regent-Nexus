@@ -74,19 +74,28 @@ const missingReport='已结束业务日未填报'
 const exceptionLabels:Record<string,string>={'外发收回待验收':'收回与验收',[missingReport]:'补填当日日报','计划依据已变更':'复核计划','计划已逾期未完成':'核对逾期计划',[pendingReadiness]:'核定执行条件'}
 function exceptionLabel(reason:string,fallback=reason){
   if(reason===missingReport&&!canWriteReport.value)return '查看日报'
-  if(reason===pendingReadiness&&!canWritePlan.value)return '查看排期'
+  if((reason===pendingReadiness||reason===stalePlan)&&!canWritePlan.value)return '查看排期'
+  if(reason===waitingAcceptance&&!canCheckExternal.value)return '查看外发记录'
   return exceptionLabels[reason]??fallback
 }
 const waitingAcceptance='外发收回待验收'
 const stalePlan='计划依据已变更'
+const canCheckExternal=computed(()=>props.permissions?.includes('acceptance_write')??false)
+function readOnlyReportAction(row:TaskView['data'][number]){
+  return !canWriteReport.value && !row.historical && !row.reasons.includes(waitingAcceptance)
+    && (row.reported || !row.reasons.includes(stalePlan))
+}
+function hasReportDraft(row:TaskView['data'][number]){
+  return !row.reported && Boolean(row.daily_document_id)
+}
 function taskDetail(row:TaskView['data'][number]){
   const date=result.value?.day??day.value
   const target=cuttingDestination(row.line_id,date.slice(0,7),'reporting','task',row.task_id)
   return {...target,query:{...target.query,day:date,task_day:date}}
 }
 function taskAction(row:TaskView['data'][number]){
-  if(row.reasons.includes(waitingAcceptance))return {label:'处理外发验收',to:exceptionLink(row,waitingAcceptance)}
-  if(!row.reported&&row.reasons.includes(stalePlan))return {label:'复核计划',to:exceptionLink(row,stalePlan)}
+  if(row.reasons.includes(waitingAcceptance))return {label:canCheckExternal.value?'处理外发验收':'查看外发记录',to:exceptionLink(row,waitingAcceptance)}
+  if(!row.reported&&row.reasons.includes(stalePlan))return {label:exceptionLabel(stalePlan),to:exceptionLink(row,stalePlan)}
   if(row.historical)return {label:'查看任务记录',to:taskDetail(row)}
   return {label:canWriteReport.value?(row.reported?'查看／更正日报':'填数'):'查看日报',to:reportDestination(row)}
 }
@@ -238,12 +247,20 @@ watchCuttingWorkspace(()=>void load())
       <details v-if="cards" class="cutting-task-definition"><summary>统计口径</summary><p class="cutting-muted">应报任务以当日有效发布日计划为准；外厂自报不计合格完成。实收条件待核定不直接判为缺料。</p></details>
       <p v-else class="cutting-muted">应报任务以当日有效发布日计划为准；外厂自报不计合格完成。实收条件待核定不直接判为缺料。</p>
       <div v-if="cards" class="cutting-visual-grid">
-        <CuttingVisualCard v-for="row in result?.data" :key="row.line_id+row.task_id" :title="row.task_name" :eyebrow="`${row.order_no} · ${row.customer} · ${row.item_no}`" :status="row.reasons.length?row.reasons.join(' · '):row.reported?'已填报':'待填报'" :value="row.day_completed+' / '+row.planned" unit="套 · 当日合格／计划" :progress="row.planned>0?row.day_completed/row.planned*100:undefined" :to="taskDetail(row)">
+        <CuttingVisualCard v-for="row in result?.data" :key="row.line_id+row.task_id" :title="row.task_name" :eyebrow="`${row.order_no} · ${row.customer} · ${row.item_no}`" :status="row.reasons.length?row.reasons.join(' · '):row.reported?'已填报':'待填报'" :value="row.day_completed+' / '+row.planned" unit="套 · 当日合格／计划" :progress="row.planned>0?row.day_completed/row.planned*100:undefined" :to="taskDetail(row)" :hide-detail="actionable&&readOnlyReportAction(row)">
           <p>{{row.resource_name}} · {{row.execution==='internal'?'本厂':'外发'}} · 累计完成 {{row.completed}}／{{row.target_sets}} 套</p>
           <p class="cutting-muted">当日已交接 {{row.day_handed}} 套<span v-if="row.execution==='outsourced'"> · 收回 {{row.returned}}／验收 {{row.accepted}} 套</span></p>
           <template #headingAction><RouterLink class="cutting-card-action" :to="actionable?taskAction(row).to:reportDestination(row)">{{actionable?taskAction(row).label:canWriteReport?'填数／办理':'查看日报'}}</RouterLink></template>
-          <div v-if="row.reasons.length" class="cutting-task-reasons">
-            <template v-if="actionable"><RouterLink v-for="reason in row.reasons" :key="reason" :to="exceptionLink(row,reason)" class="cutting-detail-link" :title="reason">{{exceptionLabel(reason)}}</RouterLink></template>
+          <div v-if="row.reasons.length||(actionable&&hasReportDraft(row))" class="cutting-task-reasons">
+            <span v-if="actionable&&hasReportDraft(row)" class="cutting-task-warning">日报草稿未生效</span>
+            <template v-if="actionable">
+              <template v-for="reason in row.reasons" :key="reason">
+                <template v-if="reason===missingReport&&readOnlyReportAction(row)">
+                  <span v-if="!hasReportDraft(row)" class="cutting-task-warning">当日未填报</span>
+                </template>
+                <RouterLink v-else :to="exceptionLink(row,reason)" class="cutting-detail-link" :title="reason">{{exceptionLabel(reason)}}</RouterLink>
+              </template>
+            </template>
             <p v-else class="cutting-muted">{{row.reasons.join(' · ')}}</p>
           </div>
         </CuttingVisualCard>
