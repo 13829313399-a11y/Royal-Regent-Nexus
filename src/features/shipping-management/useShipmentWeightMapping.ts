@@ -4,7 +4,7 @@ import { roundShippingNumber, shippingNumber } from './shipmentNumbers'
 
 type Line = CartonWeights & { filingCode: string; cartons: number | null; grossWeight?: number | null; netWeight?: number | null }
 type Match = { code: string; options: WeightOption[]; manual?: boolean }
-const emptyWeights: CartonWeights = { grossPerCarton: null, netPerCarton: null }
+const emptyWeights: CartonWeights = { grossPerCarton: null, netPerCarton: null, cbmPerCarton: null, cuftPerCarton: null }
 
 export function setShipmentWeights(line: Line, weights: CartonWeights) {
   const total = (value: unknown) => {
@@ -15,6 +15,9 @@ export function setShipmentWeights(line: Line, weights: CartonWeights) {
   line.netPerCarton = weights.netPerCarton
   if ('grossWeight' in line) line.grossWeight = total(weights.grossPerCarton)
   if ('netWeight' in line) line.netWeight = total(weights.netPerCarton)
+  const editable = line as unknown as Record<string, unknown>
+  if (weights.cuftPerCarton != null && 'cartonVolume' in line) editable.cartonVolume = weights.cuftPerCarton
+  if (weights.cbmPerCarton != null && 'cbm' in line && line.cartons != null) editable.cbm = line.cartons * weights.cbmPerCarton
 }
 
 export function useShipmentWeightMapping(factory: () => string, lines: () => readonly Line[]) {

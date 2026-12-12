@@ -50,7 +50,7 @@ def _read_rows(raw: bytes) -> list[list]:
                 _xls_value(cell, workbook.datemode)
                 for cell in sheet.row(row)[:20]
             ] for row in range(sheet.nrows)]
-    except (BadZipFile, InvalidFileException, xlrd.XLRDError, IndexError, KeyError, ValueError, OSError) as error:
+    except (BadZipFile, InvalidFileException, xlrd.XLRDError, IndexError, KeyError, ValueError, OSError, SyntaxError) as error:
         raise HTTPException(422, '无法读取此 Excel 工作簿') from error
 
 

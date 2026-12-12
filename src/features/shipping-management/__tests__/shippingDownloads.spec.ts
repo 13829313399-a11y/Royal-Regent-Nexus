@@ -41,9 +41,10 @@ afterEach(() => {
 
 it.each([
   ['so', 'SO排出货单'],
-  ['w217', 'W车单'],
+  ['w217', 'W柜单'],
   ['truck', '车的出货单'],
   ['supplement', '补料'],
+  ['codeMapping', '货号映射'],
 ] as const)('remembers the downloads folder and saves %s by module and month without overwriting', async (module, moduleName) => {
   mockPreference()
   vi.setSystemTime(new Date('2026-12-31T16:01:00Z'))

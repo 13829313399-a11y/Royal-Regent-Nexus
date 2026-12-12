@@ -244,6 +244,7 @@ describe('ShippingLoadingSheetPanel', () => {
     const deptIdx = headers.indexOf('部门')
     expect(deptIdx).toBeGreaterThan(-1)
     expect(headers[deptIdx + 1]).toBe('卡板数量')
+    expect(headers[deptIdx + 2]).toBe('插入空行')
 
     const palletInput = wrapper.find('input[aria-label="卡板数量"]')
     expect(palletInput.exists()).toBe(true)
@@ -253,12 +254,26 @@ describe('ShippingLoadingSheetPanel', () => {
     const totalCells = wrapper.find('tbody tr:last-child').findAll('td')
     expect(totalCells.at(-2)?.text().trim()).toBe('8')
 
+    await wrapper.findAll('button').find(button => button.text() === '添加明细')!.trigger('click')
+    const firstRow = wrapper.get('tr[data-shipping-detail]')
+    const spacer = firstRow.get('button[aria-label="第 1 行下方的空白行"]')
+    await spacer.trigger('click')
+    expect(firstRow.element.nextElementSibling?.getAttribute('aria-label')).toBe('空白分隔行')
+    expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(2)
+    expect(wrapper.findAll('button[aria-label="第 2 行下方的空白行"]')).toHaveLength(1)
+    const trailingSpacer = wrapper.get('button[aria-label="明细末尾的空白行"]')
+    await trailingSpacer.trigger('click')
+    expect(wrapper.findAll('tr[data-shipping-detail]')[1]!.element.nextElementSibling?.getAttribute('aria-label')).toBe('空白分隔行')
+    await trailingSpacer.trigger('click')
+    expect(spacer.attributes('aria-pressed')).toBe('true')
+
     await wrapper.findAll('button').find((b) => b.text().includes('导出柜货单'))!.trigger('click')
     await flushPromises()
 
     expect(exportLoadingSheetMock).toHaveBeenCalledTimes(1)
     const exportedDraft = exportLoadingSheetMock.mock.calls[0][1]
     expect(exportedDraft.lines[0].pallet).toBe(8)
+    expect(exportedDraft.lines[0].blankAfter).toBe(true)
   })
 
   it('uses whole cartons and weights for older drafts, live edits, totals and exports', async () => {
@@ -283,11 +298,12 @@ describe('ShippingLoadingSheetPanel', () => {
 
     const headers = wrapper.findAll('thead th').map((th) => th.text())
     const row = wrapper.get('tbody tr')
-    const headerTradingHouse = wrapper.findAll('label').find(label => label.text().trim().startsWith('洋行'))!.get('select')
-    await headerTradingHouse.setValue('360')
+    const label = wrapper.findAll('label').find(label => label.text().trim() === '洋行')!
+    const headerTradingHouse = wrapper.get<HTMLInputElement>(`input[id="${label.attributes('for')}"]`)
+    await headerTradingHouse.setValue('自定义洋行')
     expect(row.get<HTMLInputElement>('input[aria-label="第1行洋行"]').element.value).toBe('已保存的逐行洋行')
     const input = (label: string) => row.findAll('td')[headers.indexOf(label)]!.get<HTMLInputElement>('input')
-    const wholeMeasures = () => ['件数', '毛重', '净重'].map((label) => input(label).element.value)
+    const wholeMeasures = () => ['箱数', '毛重', '净重'].map((label) => input(label).element.value)
     expect(wholeMeasures()).toEqual(['46', '3036', '3036'])
 
     await input('数量').setValue('1235')
@@ -300,6 +316,7 @@ describe('ShippingLoadingSheetPanel', () => {
 
     await wrapper.findAll('button').find((button) => button.text().includes('导出柜货单'))!.trigger('click')
     await flushPromises()
+    expect(exportLoadingSheetMock.mock.calls[0]![1].header.tradingCompany).toBe('自定义洋行')
     expect(exportLoadingSheetMock.mock.calls[0]![1].lines[0]).toMatchObject({
       quantity: 1200, cartons: 46, grossWeight: 3036, netWeight: 2956, cbm: 2.5,
     })

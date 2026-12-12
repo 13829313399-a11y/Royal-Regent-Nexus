@@ -2,7 +2,7 @@ import { fetchMappingYear } from '@/api/shippingMail'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import { loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
 
-export type CartonWeights = { grossPerCarton: number | null; netPerCarton: number | null }
+export type CartonWeights = { grossPerCarton: number | null; netPerCarton: number | null; cbmPerCarton?: number | null; cuftPerCarton?: number | null }
 export type WeightOption = CartonWeights & { date: string; source: string }
 type Entry = WeightOption & { code: string; key: string; legacyKey: string }
 export type WeightCatalog = { byCode: Map<string, WeightOption[]>; incomplete: boolean }
@@ -14,10 +14,17 @@ function kilos(value: unknown) {
 }
 
 function weightEntries(rows: CodeRow[]): Entry[] {
-  return rows.map(row => ({
-    code: String(row.code ?? '').trim(), key: rowKey(row), legacyKey: legacyRowKey(row), date: row.date || '', source: row.source,
-    grossPerCarton: kilos(row.gross), netPerCarton: kilos(row.net),
-  }))
+  return rows.map(row => {
+    const cartons = kilos(row.cartons)
+    const volume = kilos(row.volume)
+    const cuft = kilos(row.cuft)
+    return {
+      code: String(row.code ?? '').trim(), key: rowKey(row), legacyKey: legacyRowKey(row), date: row.date || '', source: row.source,
+      grossPerCarton: kilos(row.gross), netPerCarton: kilos(row.net),
+      cbmPerCarton: volume === null ? null : (cartons && cartons > 0 ? volume / cartons : volume),
+      cuftPerCarton: cuft === null ? null : (cartons && cartons > 0 ? cuft / cartons : cuft),
+    }
+  })
 }
 
 // Reuse only the compact weight fields for the same factory and signed-in session.

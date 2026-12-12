@@ -20,7 +20,7 @@ const cabinetSearch = ref('')
 const cabinetDraft = ref<LoadingDraft | null>(null)
 const sheetTypes = [
   { id: 'cabinet', label: 'DK 柜货单' },
-  { id: 'w217', label: 'W车' },
+  { id: 'w217', label: 'W柜' },
 ] as const
 const showSheetToolbar = computed(() => supportsW217(props.factoryId))
 const requestedSheet = computed(() => props.preferW217 && showSheetToolbar.value ? 'w217' : 'cabinet')
@@ -31,7 +31,7 @@ const cabinetPanel = ref<InstanceType<typeof ShippingLoadingSheetPanel>>()
 const w217Panel = ref<InstanceType<typeof ShippingW217SheetPanel>>()
 const w217History = ref<InstanceType<typeof ShippingW217ExportHistory>>()
 const exportPanel = computed(() => activeSheet.value === 'w217' ? w217Panel.value : cabinetPanel.value)
-const exportLabel = computed(() => activeSheet.value === 'w217' ? '生成 W 车出货单' : '生成 DK 柜货单')
+const exportLabel = computed(() => activeSheet.value === 'w217' ? '生成 W 柜出货单' : '生成 DK 柜货单')
 
 async function selectSheet(sheet: typeof activeSheet.value) {
   if (activeSheet.value === sheet) return

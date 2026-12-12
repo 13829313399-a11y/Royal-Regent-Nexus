@@ -43,7 +43,7 @@ async function chooseLocation(action: () => Promise<void>) {
     <PopoverContent align="end" class="space-y-3 border border-slate-200 bg-white text-xs shadow-lg">
       <p class="break-words text-slate-600" role="status">当前位置 {{ shippingDownloadFolderName || '浏览器默认' }}</p>
       <p class="text-slate-600">
-        {{ supported ? '请选择保存「船务表格」的文件夹。SO排出货单、W车单、车的出货单和补料分开保存，各自按北京时间划分年月。' : '当前浏览器使用默认下载位置。按模块和年月归档需要支持文件夹授权的浏览器。' }}
+        {{ supported ? '请选择保存「船务表格」的文件夹。各类出货单、补料和货号映射分开保存，按北京时间划分年月。' : '当前浏览器使用默认下载位置。按模块和年月归档需要支持文件夹授权的浏览器。' }}
       </p>
       <div v-if="supported" class="flex flex-wrap gap-2">
         <button type="button" :disabled="busy" class="rounded-md bg-emerald-800 px-2.5 py-1.5 font-semibold text-white disabled:opacity-50" @click="chooseLocation(chooseShippingDownloadFolder)">

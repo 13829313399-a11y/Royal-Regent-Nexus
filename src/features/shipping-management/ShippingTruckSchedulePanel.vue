@@ -29,7 +29,7 @@ function importTruck(payload: { taskId: string; header: Record<string, unknown>;
   seedTaskId.value = payload.taskId
   seedHeader.value = header
   seedLines.value = payload.lines?.length ? [...payload.lines] : null
-  emit('notify', '已导入盐田散货 W 车。')
+  emit('notify', '已导入盐田散货 W 柜。')
 }
 </script>
 

@@ -213,7 +213,7 @@ export function isShippingFactory(value: string): value is ShippingFactoryId {
 }
 
 export function supportsW217(factoryId: string) {
-  return factoryId === 'huaxing' || factoryId === 'huakang-a'
+  return factoryId === 'huaxing' || factoryId === 'huakang-a' || factoryId === 'huakang-b' || factoryId === 'huakang-d'
 }
 
 export const shipmentStatusMeta: Record<ShipmentStatus, { label: string; tone: Tone; hint: string }> = {

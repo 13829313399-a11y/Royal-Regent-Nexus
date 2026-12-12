@@ -125,7 +125,7 @@ onBeforeUnmount(()=>{window.removeEventListener('auth-session-boundary-changed',
           <CuttingStockLink v-if="!preview" class="cutting-detail-link" :to="stockInventoryLocation(home)" @follow="emit('returnToStock')">← 返回库存台账</CuttingStockLink>
         </div>
       </template>
-      <header v-if="result?.material" class="cutting-order-stock-header">
+      <header v-if="result?.material" class="cutting-order-stock-header cutting-stock-context">
         <div><h3>{{result.material.name}}</h3><p class="cutting-muted">{{materialDescription}} · 截至 {{result.day}}</p></div>
         <div class="cutting-order-stock-subtotal"><p class="cutting-muted">当前筛选合计</p><p class="cutting-stock-total">{{displayQuantity(result.total_quantity)}} <small>{{result.material.unit}}</small></p></div>
       </header>
@@ -146,7 +146,7 @@ onBeforeUnmount(()=>{window.removeEventListener('auth-session-boundary-changed',
       <button v-if="failed" ref="retryButton" type="button" class="cutting-detail-link" :aria-disabled="busy" @click="!busy&&read(failed,$event)">按原条件重试</button>
       <div v-if="result?.data.length" class="cutting-order-stock-table-wrap" role="region" aria-label="按订单查看余料" tabindex="0">
         <table class="cutting-order-stock-table" aria-label="订单库存与余料比例">
-          <thead class="sr-only"><tr><th scope="col">订单号与存放位置</th><th scope="col" aria-sort="descending">余料与签收量</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">订单号与存放位置</th><th scope="col" aria-sort="descending">余料与签收量</th><th scope="col">操作</th></tr></thead>
           <tbody>
             <template v-for="row in result.data" :key="row.line_id">
               <tr class="cutting-order-stock-record">

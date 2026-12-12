@@ -197,7 +197,7 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             yield db
 
     permissions = frozenset({'shipping:read', 'shipping:import', 'shipping:write'})
-    factories = ('huaxing', 'huadeng', 'huakang-a')
+    factories = ('huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d')
     user = AuthContext(
         id='test-user', username='tester', display_name='船务', roles=('船务',), role_codes=('shipping',),
         permissions=permissions, factory_scopes=factories, department_scopes=('*',),
@@ -228,21 +228,27 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             assert exported.content.startswith(b'PK')
             assert unquote(exported.headers['content-disposition']).endswith(filename)
             assert not (tmp_path / '船务表格').exists()
-            a_params = {'factory_id': 'huakang-a'}
-            a_draft = client.get(f'{root}/draft', params=a_params)
-            assert a_draft.status_code == 200 and a_draft.json()['lines'] == []
-            saved_a = client.post(f'{root}/export', json={**draft, **a_params, 'header': {**draft['header'], 'brand': '华康 A 客户'}})
-            assert saved_a.status_code == 200
-            records_a = client.get(f'{root}/exports', params=a_params).json()['records']
-            assert len(records_a) == 1
-            record_a = records_a[0]['id']
-            restored_a = client.get(f'{root}/exports/{record_a}/draft', params=a_params)
-            assert restored_a.status_code == 200 and restored_a.json()['header']['brand'] == '华康 A 客户'
-            assert client.get(f'{root}/exports/{record_a}/draft', params=params).status_code == 404
-            assert client.get(f'{root}/draft', params={'factory_id': 'huakang-b'}).status_code == 403
             sources = '/api/shipping/loading-sheets/supplement/truck-sources'
-            assert {record['id'] for record in client.get(sources, params=a_params).json()['records']} == {record_a}
-            assert record_a not in {record['id'] for record in client.get(sources, params=params).json()['records']}
+            for factory_id in ('huakang-a', 'huakang-b', 'huakang-d'):
+                factory_params = {'factory_id': factory_id}
+                initial = client.get(f'{root}/draft', params=factory_params)
+                assert initial.status_code == 200 and initial.json()['lines'] == []
+                brand = f'{factory_id} 测试客户'
+                saved = client.post(f'{root}/export', json={**draft, **factory_params, 'header': {**draft['header'], 'brand': brand}})
+                assert saved.status_code == 200
+                records = client.get(f'{root}/exports', params=factory_params).json()['records']
+                assert len(records) == 1
+                record_id = records[0]['id']
+                restored = client.get(f'{root}/exports/{record_id}/draft', params=factory_params)
+                assert restored.status_code == 200 and restored.json()['header']['brand'] == brand
+                assert client.get(f'{root}/exports/{record_id}/draft', params=params).status_code == 404
+                assert {record['id'] for record in client.get(sources, params=factory_params).json()['records']} == {record_id}
+                assert record_id not in {record['id'] for record in client.get(sources, params=params).json()['records']}
+            app.dependency_overrides[get_current_user] = lambda: replace(user, factory_scopes=('huaxing',), grants=user.grants[:1])
+            for factory_id in ('huakang-a', 'huakang-b', 'huakang-d'):
+                assert client.get(f'{root}/draft', params={'factory_id': factory_id}).status_code == 403
+                assert client.post(f'{root}/export', json={**draft, 'factory_id': factory_id}).status_code == 403
+            app.dependency_overrides[get_current_user] = lambda: user
             assert client.get(f'{root}/draft', params=params).json() == draft
             assert client.get('/api/shipping/loading-sheets/brands', params=params).json() == {'brands': ['测试客户']}
             book = load_workbook(BytesIO(exported.content))
@@ -292,13 +298,33 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
 
             assert client.get(f'{history}/{w217_id}/draft', params=params).json() == {**draft, 'cbmDivisor': 35.4}
 
-            newer = {**draft, 'header': {**draft['header'], 'title': '第二次导出', 'titleEdited': True, 'truckHead': ' w 007 '}}
-            assert client.post(f'{root}/export', json={**newer, **params}).status_code == 200
+            newer = {**draft, 'header': {
+                **draft['header'], 'title': '第二次导出', 'titleEdited': True, 'truckHead': ' w 007 ',
+                'soNo': '000281', 'vesselVoyage': '测试船 005E', 'blNo': '00004915',
+            }}
+            new_export = client.post(f'{root}/export', json={**newer, **params})
+            assert new_export.status_code == 200
+            book = load_workbook(BytesIO(new_export.content))
+            try:
+                sheet = book.active
+                assert [sheet[f'J{row}'].value for row in (4, 5, 6)] == ['柜S/O：', '船名航次：', '提单号：']
+                assert [(sheet[f'L{row}'].value, sheet[f'L{row}'].data_type) for row in (4, 5, 6)] == [
+                    ('000281', 's'), ('测试船 005E', 's'), ('00004915', 's'),
+                ]
+                assert sheet['P7'].value == '成交方式：EXW'
+                assert sheet['G16'].value == '=SUM(G9:G15)'
+                assert sheet['N18'].value == '谢小美'
+            finally:
+                book.close()
+            assert shipping_w217.parse_workbook(new_export.content, restore_export=True).header.model_dump(mode='json') == {
+                **newer['header'], 'truckHead': 'w 007', 'titleEdited': None,
+            }
             records = client.get(history, params=params).json()['records']
             assert [record['title'] for record in records] == ['第二次导出', draft['header']['title']]
             assert [record['trackViews'] for record in records] == [True, False]
             assert [record['filename'] for record in records] == ['27年W007车.xlsx', filename]
             new_id = records[0]['id']
+            assert client.get(f'{history}/{new_id}/draft', params=params).json() == {**newer, 'cbmDivisor': 35.34}
             download = client.get(f'{history}/{w217_id}/download', params=params)
             assert download.status_code == 200
             assert unquote(download.headers['content-disposition']).endswith(filename)

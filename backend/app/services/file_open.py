@@ -75,8 +75,8 @@ def _format_cell(value: object, num_fmt: str = '') -> str:
 
 
 def format_workbook_cell(value: object, num_fmt: str = '') -> str:
-    """Preserve zero-padded identifiers in customs attachment previews."""
-    if re.fullmatch(r'0+', num_fmt) and (
+    """Preserve zero-padded identifiers in workbook previews."""
+    if re.fullmatch(r'0+', num_fmt or '') and (
         type(value) is int or (isinstance(value, float) and value.is_integer())
     ):
         number = int(value)
@@ -399,7 +399,7 @@ def _xlsx_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
                     elif raw_val is None and not (isinstance(raw_c.value, str) and raw_c.value.startswith('=')):
                         raw_val = raw_c.value
 
-                    text = _format_cell(raw_val, raw_c.number_format)
+                    text = format_workbook_cell(raw_val, raw_c.number_format)
                     cell_obj: dict = {'v': text}
                     if box:
                         rs = min(box[2], max_r) - box[0] + 1
@@ -566,7 +566,7 @@ def _xls_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
                 elif cell.ctype == xlrd.XL_CELL_ERROR:
                     val = ''
 
-                text = _format_cell(val, num_fmt)
+                text = format_workbook_cell(val, num_fmt)
                 cell_obj: dict = {'v': text}
                 if box:
                     rs = min(box[2] + 1, max_r) - box[0]

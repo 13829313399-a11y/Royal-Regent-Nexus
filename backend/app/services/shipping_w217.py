@@ -14,6 +14,7 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import HTTPException
 from openpyxl import load_workbook
 from openpyxl.cell.cell import MergedCell
+from openpyxl.styles import Alignment, Border, Side
 from openpyxl.utils.datetime import from_excel
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel, Field, field_validator
@@ -34,13 +35,15 @@ SHEET_NAME = '26年W217车'
 LEGACY_FILENAME = f'{SHEET_NAME}.xlsx'
 MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 MODULE = 'so_w217'
-SUPPORTED_FACTORIES = frozenset({'huaxing', 'huakang-a'})
+SUPPORTED_FACTORIES = frozenset({'huaxing', 'huakang-a', 'huakang-b', 'huakang-d'})
 TEMPLATE = Path(__file__).resolve().parent.parent / 'templates' / 'yan_tian_bulk_truck.xlsx'
 FIRST_DETAIL_ROW = 6
 TEMPLATE_DETAIL_ROWS = 6
 TEMPLATE_TOTAL_ROW = FIRST_DETAIL_ROW + TEMPLATE_DETAIL_ROWS
 FOOTER_ROWS = 3
 TEMPLATE_LAST_ROW = TEMPLATE_TOTAL_ROW + FOOTER_ROWS
+SHIPPING_HEADER_START = 4
+SHIPPING_HEADER_FIELDS = (('soNo', '柜S/O'), ('vesselVoyage', '船名航次'), ('blNo', '提单号'))
 EXCEL_ROW_LIMIT = 1_048_576
 MAX_DETAIL_ROWS = EXCEL_ROW_LIMIT - (TEMPLATE_LAST_ROW - TEMPLATE_DETAIL_ROWS)
 DETAIL_HEADERS = (
@@ -54,6 +57,9 @@ class W217Header(BaseModel):
     recipient: str = ''
     secondRecipient: str = ''
     truckHead: str = 'W 217 车'
+    soNo: str | None = None
+    vesselVoyage: str | None = None
+    blNo: str | None = None
     sheetDate: date | None = None
     title: str = ''
     titleEdited: bool | None = None
@@ -100,7 +106,7 @@ class W217Draft(BaseModel):
 def authorize_factory(user, factory_id: str, action: str = 'read'):
     authorize(user, factory_id, action)
     if factory_id not in SUPPORTED_FACTORIES:
-        raise HTTPException(404, '此出货表仅在华兴和华康 A 使用')
+        raise HTTPException(404, '此出货表仅在华兴及华康 A、B、D 使用')
 
 
 def _export_scope(factory_id: str):
@@ -290,21 +296,26 @@ def _read_table(sheet):
     max_row = max(sheet.max_row or 0, TEMPLATE_LAST_ROW)
     rows = iter(sheet.iter_rows(max_row=min(max_row, EXCEL_ROW_LIMIT), max_col=len(DETAIL_HEADERS)))
     headers = list(islice(rows, FIRST_DETAIL_ROW - 1))
-    if len(headers) != FIRST_DETAIL_ROW - 1 or tuple(_compact_text(cell.value) for cell in headers[-1]) != DETAIL_HEADERS:
+    if headers and tuple(_compact_text(cell.value) for cell in headers[-1]) != DETAIL_HEADERS:
+        headers.extend(islice(rows, len(SHIPPING_HEADER_FIELDS)))
+    if not headers or tuple(_compact_text(cell.value) for cell in headers[-1]) != DETAIL_HEADERS:
         raise HTTPException(422, f'「{SHEET_NAME}」的表头与出货表格式不符')
 
+    first_detail_row = len(headers) + 1
+    total_row = first_detail_row + TEMPLATE_DETAIL_ROWS
+    last_row = total_row + FOOTER_ROWS
     details = []
-    for row_number, row in enumerate(rows, start=FIRST_DETAIL_ROW):
-        if row_number >= TEMPLATE_TOTAL_ROW and all(
+    for row_number, row in enumerate(rows, start=first_detail_row):
+        if row_number >= total_row and all(
             _compact_text(row[column_index].value).upper().replace('$', '')
-            == f'=SUM({column}{FIRST_DETAIL_ROW}:{column}{row_number - 1})'
+            == f'=SUM({column}{first_detail_row}:{column}{row_number - 1})'
             for column_index, column in enumerate('FGHIJK', start=5)
         ):
             footer = list(islice(rows, FOOTER_ROWS))
             if len(footer) == FOOTER_ROWS:
                 return headers, details, footer
             break
-        if row_number >= TEMPLATE_TOTAL_ROW + 2:
+        if row_number >= total_row + 2:
             signer_label = _compact_text(row[11].value).upper().rstrip(':：')
             if signer_label == 'FROM' and all(cell.value is None for cell in (*row[:11], *row[14:])):
                 prepared = next(rows, None)
@@ -312,7 +323,7 @@ def _read_table(sheet):
                     return headers, details[:-2], [details[-1], row, prepared]
                 break
         details.append(row)
-        if row_number == TEMPLATE_LAST_ROW and max_row == TEMPLATE_LAST_ROW:
+        if row_number == last_row and max_row == last_row:
             return headers, details[:TEMPLATE_DETAIL_ROWS], details[-FOOTER_ROWS:]
     raise HTTPException(422, f'「{SHEET_NAME}」的合计和签名区格式不符')
 
@@ -339,18 +350,27 @@ def parse_workbook(content: bytes, *, restore_export: bool = False) -> W217Draft
     except (BadZipFile, InvalidFileException, KeyError, OSError, ValueError) as error:
         raise HTTPException(422, '无法读取此 Excel 工作簿') from error
 
+    shipping_header = {}
+    if len(header_cells) > FIRST_DETAIL_ROW - 1:
+        for offset, (field, label) in enumerate(SHIPPING_HEADER_FIELDS):
+            cells = header_cells[SHIPPING_HEADER_START - 1 + offset]
+            if _compact_text(cells[9].value).rstrip('：:') != label:
+                raise HTTPException(422, f'「{SHEET_NAME}」的表头与出货表格式不符')
+            shipping_header[field] = _identifier(cells[11])
     rows = [tuple(cell.value for cell in row) for row in header_cells]
+    title_row = rows[-2]
     header = W217Header(
         recipient=_text(rows[0][2]), secondRecipient=_text(rows[1][2]),
         truckHead=_text(rows[2][11]).removeprefix('车头注明').strip(),
-        sheetDate=_date(rows[3][0], epoch), title=_text(rows[3][4]),
-        tradeTerm=re.sub(r'^成交方式\s*[:：]\s*', '', _text(rows[3][15])),
+        sheetDate=_date(title_row[0], epoch), title=_text(title_row[4]),
+        tradeTerm=re.sub(r'^成交方式\s*[:：]\s*', '', _text(title_row[15])),
         preparer=_text(footer[1][13].value), preparedDate=_date(footer[2][10].value, epoch),
         brand=_labelled_header(rows[0][11], '品牌'), transportCompany=_labelled_header(rows[1][12], '运输公司'),
+        **shipping_header,
     )
     lines = []
     legacy_volume = False
-    for row_number, detail in enumerate(details, start=FIRST_DETAIL_ROW):
+    for row_number, detail in enumerate(details, start=len(header_cells) + 1):
         row = tuple(cell.value for cell in detail)
         if restore_export and re.search(r'/\s*35\.4(?![\d.])', _text(row[10])):
             legacy_volume = True
@@ -379,11 +399,7 @@ def parse_workbook(content: bytes, *, restore_export: bool = False) -> W217Draft
     return W217Draft(header=header, lines=lines, cbmDivisor=35.4 if legacy_volume else None)
 
 
-def _extend_detail_area(sheet, extra_rows: int) -> None:
-    if not extra_rows:
-        return
-
-    insert_at = TEMPLATE_TOTAL_ROW - 1
+def _insert_template_rows(sheet, insert_at: int, extra_rows: int) -> None:
     moved_merges = [copy(merged) for merged in sheet.merged_cells.ranges if merged.min_row >= insert_at]
     for merged in moved_merges:
         sheet.unmerge_cells(str(merged))
@@ -397,6 +413,14 @@ def _extend_detail_area(sheet, extra_rows: int) -> None:
             dimension = sheet.row_dimensions.pop(row_number)
             dimension.index = row_number + extra_rows
             sheet.row_dimensions[dimension.index] = dimension
+
+
+def _extend_detail_area(sheet, first_detail_row: int, extra_rows: int) -> None:
+    if not extra_rows:
+        return
+
+    insert_at = first_detail_row + TEMPLATE_DETAIL_ROWS - 1
+    _insert_template_rows(sheet, insert_at, extra_rows)
     source_row = insert_at - 1
     for row_number in range(insert_at, insert_at + extra_rows):
         dimension = copy(sheet.row_dimensions[source_row])
@@ -404,6 +428,31 @@ def _extend_detail_area(sheet, extra_rows: int) -> None:
         sheet.row_dimensions[row_number] = dimension
         for column in range(1, len(DETAIL_HEADERS) + 1):
             sheet.cell(row_number, column)._style = copy(sheet.cell(source_row, column)._style)
+
+
+def _write_shipping_header(sheet, header: W217Header) -> int:
+    values = [(label, getattr(header, field)) for field, label in SHIPPING_HEADER_FIELDS]
+    # Saved workbooks created before the fields were added keep their original layout.
+    if all(value is None for _, value in values):
+        return 0
+
+    _insert_template_rows(sheet, SHIPPING_HEADER_START, len(values))
+    heading = sheet['L3']
+    for row, (label, value) in enumerate(values, start=SHIPPING_HEADER_START):
+        sheet.row_dimensions[row].height = sheet.row_dimensions[3].height
+        label_cell, value_cell = sheet[f'J{row}'], sheet[f'L{row}']
+        label_cell.value = f'{label}：'
+        label_cell.font = copy(heading.font)
+        label_cell.alignment = Alignment(horizontal='right', vertical='center')
+        value_cell.value = value or None
+        if value:
+            value_cell.data_type = 's'
+        value_cell.font = copy(heading.font)
+        value_cell.alignment = Alignment(horizontal='center', vertical='center', shrink_to_fit=True)
+        value_cell.border = Border(bottom=Side(style='thin', color='000000'))
+        sheet.merge_cells(f'J{row}:K{row}')
+        sheet.merge_cells(f'L{row}:P{row}')
+    return len(values)
 
 
 def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
@@ -416,29 +465,32 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
         workbook.calculation.iterate = True
         workbook.calculation.iterateCount = 100
         workbook.calculation.iterateDelta = 0.001
+        header = draft.header
+        header_offset = _write_shipping_header(sheet, header)
+        first_detail_row = FIRST_DETAIL_ROW + header_offset
+        title_row = first_detail_row - 2
         spacer_count = sum(line.blankAfter for line in draft.lines)
         detail_rows = max(TEMPLATE_DETAIL_ROWS, len(draft.lines) + spacer_count)
-        if detail_rows > MAX_DETAIL_ROWS:
+        if detail_rows > MAX_DETAIL_ROWS - header_offset:
             raise HTTPException(422, '明细和空白行超过工作表行数上限')
-        _extend_detail_area(sheet, detail_rows - TEMPLATE_DETAIL_ROWS)
-        total_row = FIRST_DETAIL_ROW + detail_rows
+        _extend_detail_area(sheet, first_detail_row, detail_rows - TEMPLATE_DETAIL_ROWS)
+        total_row = first_detail_row + detail_rows
         last_detail = total_row - 1
-        header = draft.header
         for cell, value in {
             'C1': header.recipient, 'C2': header.secondRecipient, 'L3': f'车头注明   {header.truckHead}',
             'L1': f'品牌：{header.brand}' if header.brand else '',
             'M2': f'运输公司：{header.transportCompany}' if header.transportCompany else '',
-            'E4': header.title, 'P4': f'成交方式：{header.tradeTerm}', f'N{total_row + 2}': header.preparer,
+            f'E{title_row}': header.title, f'P{title_row}': f'成交方式：{header.tradeTerm}', f'N{total_row + 2}': header.preparer,
         }.items():
             sheet[cell].value = value or None
             if value:
                 sheet[cell].data_type = 's'
-        sheet['A4'] = header.sheetDate
-        sheet['A4'].number_format = 'yyyy"年"m"月"d"日"'
+        sheet[f'A{title_row}'] = header.sheetDate
+        sheet[f'A{title_row}'].number_format = 'yyyy"年"m"月"d"日"'
         sheet[f'K{total_row + 3}'] = header.preparedDate
         results: dict[str, int | float] = {}
         totals = dict.fromkeys('FGHIJK', 0)
-        row = FIRST_DETAIL_ROW - 1
+        row = first_detail_row - 1
         for index in range(detail_rows - spacer_count):
             row += 1
             line = draft.lines[index] if index < len(draft.lines) else W217Line()
@@ -487,11 +539,11 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
                 # Recognize an intentional gap on re-import without storing visible data.
                 sheet[f'A{row}'].number_format = ';;;'
         for column in 'FGHIJK':
-            sheet[f'{column}{total_row}'] = f'=SUM({column}{FIRST_DETAIL_ROW}:{column}{last_detail})'
+            sheet[f'{column}{total_row}'] = f'=SUM({column}{first_detail_row}:{column}{last_detail})'
             results[f'{column}{total_row}'] = totals[column]
         if divisor == CUBIC_FEET_PER_CBM:
             sheet[f'K{total_row}'].number_format = '0.00'
-        center_xlsx_table(sheet, FIRST_DETAIL_ROW - 1, total_row, len(DETAIL_HEADERS))
+        center_xlsx_table(sheet, first_detail_row - 1, total_row, len(DETAIL_HEADERS))
         return save_with_formula_results(workbook, sheet, results)
     finally:
         workbook.close()

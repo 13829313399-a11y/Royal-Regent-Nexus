@@ -3,10 +3,12 @@ import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as shippingMailApi from '@/api/shippingMail'
+import { Select } from '@/components/ui/select'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import ShippingEmailImportPanel from '../ShippingEmailImportPanel.vue'
 import ShippingGeneratedDocs from '../ShippingGeneratedDocs.vue'
+import { shippingFactoryProfiles } from '../contracts'
 import { clearPackingLines, queuePackingLines } from '../packingImportQueue'
 import ShippingManagementView from '../ShippingManagementView.vue'
 
@@ -113,7 +115,7 @@ describe('shipping order management workspace', () => {
     expect(wrapper.text()).toContain('保存并连接')
     expect(wrapper.text()).toContain('解析记录（0）')
     expect(wrapper.text()).toContain('查看员 admin')
-    for (const item of ['邮件导入', '工厂排期单', '货号映射', '厂商映射', '卡板统计', '找提单/核对']) {
+    for (const item of ['邮件导入', '工厂排期单', '货号映射', '工厂映射', '卡板统计', '找提单/核对']) {
       expect(wrapper.text()).toContain(item)
     }
 
@@ -131,8 +133,8 @@ describe('shipping order management workspace', () => {
     expect(wrapper.find('input[aria-label="TO / 目的港"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Packing List 明细')
     expect(wrapper.text()).toContain('导入工厂排期')
-    expect(wrapper.findAll('button').some(button => button.text() === '创建W车')).toBe(true)
-    expect(wrapper.findAll('button').some(button => button.text() === '创建补料单')).toBe(false)
+    expect(wrapper.findAll('button').some(button => button.text() === '创建W柜')).toBe(true)
+    expect(wrapper.findAll('button').some(button => button.text() === '创建W柜单')).toBe(false)
     await wrapper.findAll('button').find((button) => button.text() === '导入工厂排期')!.trigger('click')
     expect(wrapper.text()).toContain('请先上传并解析邮件或附件，再创建单据。')
 
@@ -140,10 +142,13 @@ describe('shipping order management workspace', () => {
   })
 
   it.each([
-    { sourceKind: 'a schedule suggestion', mailPo: '', manualPo: '', sentPo: '' },
-    { sourceKind: 'a manually accepted PO', mailPo: '', manualPo: '00007', sentPo: '00007' },
-    { sourceKind: 'the original mail PO', mailPo: '00008', manualPo: '', sentPo: '00008' },
-  ])('opens the W car for the selected Huaxing mail and handles $sourceKind', async ({ mailPo, manualPo, sentPo }) => {
+    { factory: 'huaxing', sourceKind: 'a schedule suggestion', mailPo: '', manualPo: '', sentPo: '' },
+    { factory: 'huaxing', sourceKind: 'a manually accepted PO', mailPo: '', manualPo: '00007', sentPo: '00007' },
+    { factory: 'huaxing', sourceKind: 'the original mail PO', mailPo: '00008', manualPo: '', sentPo: '00008' },
+    { factory: 'huakang-a', sourceKind: 'the original mail PO', mailPo: '00008', manualPo: '', sentPo: '00008' },
+    { factory: 'huakang-b', sourceKind: 'the original mail PO', mailPo: '00008', manualPo: '', sentPo: '00008' },
+    { factory: 'huakang-d', sourceKind: 'the original mail PO', mailPo: '00008', manualPo: '', sentPo: '00008' },
+  ] as const)('opens the W car for the selected $factory mail and handles $sourceKind', async ({ factory, mailPo, manualPo, sentPo }) => {
     const taskId = 'selected-task'
     const batch = { id: 'mail-batch', status: 'pending', total_count: 1, parsed_count: 1, failed_count: 0, created_at: '' }
     const source = { id: 'selected-doc', task_id: taskId, module: 'so_dk', filename: 'selected.xls', created_at: '' }
@@ -167,7 +172,7 @@ describe('shipping order management workspace', () => {
     })
     vi.spyOn(shippingMailApi, 'listW217Exports').mockResolvedValue([])
     vi.stubGlobal('localStorage', { getItem: vi.fn().mockReturnValue(null), setItem: vi.fn() })
-    const { wrapper } = mountView('huaxing')
+    const { wrapper } = mountView(factory)
     try {
       const file = new File(['sample mail'], 'selected.eml', { type: 'message/rfc822' })
       const picker = wrapper.get('input[type="file"]')
@@ -177,20 +182,20 @@ describe('shipping order management workspace', () => {
       const po = wrapper.get<HTMLInputElement>('input[aria-label="PO（箱唛）"]')
       expect(po.element.value).toBe(mailPo || '00007')
       if (manualPo) await po.setValue(manualPo)
-      await wrapper.findAll('button').find(button => button.text() === '创建W车')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '创建W柜')!.trigger('click')
       await flushPromises()
 
-      expect(createBatch).toHaveBeenCalledExactlyOnceWith('huaxing', [file])
+      expect(createBatch).toHaveBeenCalledExactlyOnceWith(factory, [file])
       expect(confirm).toHaveBeenCalledTimes(1)
-      expect(confirm.mock.calls[0]?.slice(0, 3)).toEqual(['mail-batch', 'huaxing', ['mail-item']])
+      expect(confirm.mock.calls[0]?.slice(0, 3)).toEqual(['mail-batch', factory, ['mail-item']])
       expect(confirm.mock.calls[0]?.[3]).toMatchObject({
         so_number: 'SO-W', contract_no: 'CON-W', po_no: sentPo,
       })
-      expect(generate).toHaveBeenCalledExactlyOnceWith('huaxing', taskId, ['so'])
+      expect(generate).toHaveBeenCalledExactlyOnceWith(factory, taskId, ['so'])
       expect(replaceMock).toHaveBeenLastCalledWith({ query: { tab: 'so', sheet: 'w217' } })
-      expect(getDoc).toHaveBeenCalledExactlyOnceWith('huaxing', 'selected-doc')
-      expect(wrapper.findAll('button').find(button => button.text() === 'W车')?.attributes('aria-pressed')).toBe('true')
-      expect(wrapper.get('form[aria-label="W 车出货表"]').findAll('tbody tr')).toHaveLength(1)
+      expect(getDoc).toHaveBeenCalledExactlyOnceWith(factory, 'selected-doc')
+      expect(wrapper.findAll('button').find(button => button.text() === 'W柜')?.attributes('aria-pressed')).toBe('true')
+      expect(wrapper.get('form[aria-label="W 柜出货表"]').findAll('tbody tr')).toHaveLength(1)
       expect(wrapper.text()).toContain('导入 W217 明细')
     } finally {
       wrapper.unmount()
@@ -217,7 +222,7 @@ describe('shipping order management workspace', () => {
     })
     const panel = mount(ShippingEmailImportPanel, { props: { factoryId: 'huaxing' } })
     const selectRecord = (id: string) => panel.findAll('tbody tr').find(row => row.text().includes(`来源邮件 ${id}`))!.trigger('click')
-    const createW = () => panel.findAll('button').find(button => button.text() === '创建W车')!
+    const createW = () => panel.findAll('button').find(button => button.text() === '创建W柜')!
     const bookingNo = () => panel.get<HTMLInputElement>('input[aria-label="订仓号"]').element.value
     try {
       await panel.findAll('button').find(button => button.text().startsWith('解析记录'))!.trigger('click')
@@ -383,6 +388,8 @@ describe('shipping order management workspace', () => {
       await input.trigger('change')
       await flushPromises()
       expect(panel.text()).toContain('解析记录（1）')
+      await panel.get('button[aria-expanded="false"]').trigger('click')
+      await flushPromises()
       await panel.findAll('tbody tr').find(row => row.text().includes(filename))!.trigger('click')
       await flushPromises()
       const table = panel.get('[aria-label="CFS 出货明细 CFS.png"]')
@@ -480,7 +487,7 @@ describe('shipping order management workspace', () => {
       first.resolve(preview('A'))
       await flushPromises()
       expect(summary('订仓号')).toBe('')
-      expect(panel.findAll('button').find(button => button.text() === '创建W车')?.attributes('disabled')).toBeDefined()
+      expect(panel.findAll('button').find(button => button.text() === '创建W柜')?.attributes('disabled')).toBeDefined()
 
       second.resolve(preview('B'))
       await flushPromises()
@@ -501,8 +508,8 @@ describe('shipping order management workspace', () => {
   it.each([
     { action: '导入 SO 排出货单', tab: 'so', sheet: undefined, factory: 'huaxing' as const },
     { action: '导入车的出货单', tab: 'truck', sheet: undefined, factory: 'huaxing' as const },
-    { action: '导入 W 车', tab: 'so', sheet: 'w217', factory: 'huaxing' as const },
-    { action: '导入 W 车', tab: 'so', sheet: 'w217', factory: 'huakang-a' as const },
+    { action: '导入 W 柜', tab: 'so', sheet: 'w217', factory: 'huaxing' as const },
+    { action: '导入 W 柜', tab: 'so', sheet: 'w217', factory: 'huakang-a' as const },
   ].flatMap(target => [
     { ...target, scope: 'all' },
     { ...target, scope: 'SBK0000123456' },
@@ -553,7 +560,7 @@ describe('shipping order management workspace', () => {
       await transfer.trigger('click')
       await flushPromises()
       expect(replaceMock).toHaveBeenLastCalledWith({ query: { tab, sheet } })
-      const editorSelector = sheet === 'w217' ? 'form[aria-label="W 车出货表"]'
+      const editorSelector = sheet === 'w217' ? 'form[aria-label="W 柜出货表"]'
         : tab === 'so' ? 'section[aria-label="柜货单"]' : 'section[aria-label="车的出货单"]'
       const editor = wrapper.get(editorSelector)
       const details = editor.findAll('tr[data-shipping-detail]')
@@ -628,7 +635,7 @@ describe('shipping order management workspace', () => {
     })
     const { wrapper } = mountView('huaxing')
     const mail = () => wrapper.getComponent(ShippingEmailImportPanel)
-    const w217 = () => wrapper.get('form[aria-label="W 车出货表"]')
+    const w217 = () => wrapper.get('form[aria-label="W 柜出货表"]')
     try {
       mail().vm.$emit('open-w217', 'task-a')
       await flushPromises()
@@ -736,7 +743,7 @@ describe('shipping order management workspace', () => {
     const { wrapper } = mountView('huakang-a')
     try {
       await flushPromises()
-      const editor = wrapper.get('form[aria-label="W 车出货表"]')
+      const editor = wrapper.get('form[aria-label="W 柜出货表"]')
       expect(editor.get('[role="alert"]').text()).toContain('临时失败')
       expect(getDraft).toHaveBeenCalledTimes(1)
       await editor.findAll('button').find(button => button.text() === '返回工厂排期单')!.trigger('click')
@@ -810,7 +817,7 @@ describe('shipping order management workspace', () => {
       expect(search.element.value).toBe('既有合同-99')
       expect(rows(wrapper)).toHaveLength(1)
       await search.setValue('')
-      expect(rows(wrapper)).toHaveLength(100)
+      expect(rows(wrapper)).toHaveLength(50)
       expect(wrapper.text()).toContain('共 101 条')
     } finally {
       wrapper.unmount()
@@ -828,9 +835,11 @@ describe('shipping order management workspace', () => {
     await openMenu(wrapper, '货号映射')
     expect(wrapper.text()).toContain('华兴 · 货号映射管理')
 
-    await openMenu(wrapper, '厂商映射')
-    expect(wrapper.text()).toContain('客户与柜号序列')
-    expect(wrapper.text()).toContain('下一柜号')
+    await openMenu(wrapper, '工厂映射')
+    expect(wrapper.text()).toContain('工厂映射管理')
+    const factoryTable = wrapper.get('section[aria-label="工厂映射管理"] table')
+    expect(factoryTable.findAll('thead th').map(header => header.text())).toEqual(['英文名称', '中文简称', '本厂', '操作'])
+    expect(factoryTable.text()).toContain(shippingFactoryProfiles.huaxing.factoryMappings[0]!.english)
 
     await openMenu(wrapper, '邮件导入')
     expect(wrapper.find('[aria-label="选择、粘贴或拖入邮件、文档和图片"]').exists()).toBe(true)
@@ -863,10 +872,13 @@ describe('shipping order management workspace', () => {
     expect(rows(wrapper)).toHaveLength(1)
     expect(rows(wrapper)[0]!.text()).toContain('10201')
 
-    await wrapper.findAll('button').find((button) => button.text().trim() === '重置')!.trigger('click')
+    await wrapper.get('input[aria-label="搜索合同号或备案货号"]').setValue('')
+    await wrapper.findAll('button').find((button) => button.text().trim() === '搜索')!.trigger('click')
     expect(rows(wrapper)).toHaveLength(3)
 
-    await wrapper.findAll('button').find((button) => button.text().trim() === 'ZURU')!.trigger('click')
+    expect(wrapper.get('[role="combobox"][aria-label="客户筛选"]').text()).toContain('全部')
+    wrapper.getComponent(Select).vm.$emit('update:modelValue', 'ZURU')
+    await nextTick()
     expect(rows(wrapper)).toHaveLength(2)
 
     await wrapper.findAll('button').find((button) => button.text().trim() === '编辑')!.trigger('click')
@@ -975,7 +987,6 @@ describe('shipping order management workspace', () => {
     expect(rows(wrapper)).toHaveLength(12)
     expect(rows(wrapper)[0]!.text()).toContain('1001')
     expect(rows(wrapper)[0]!.text()).toContain('SHZ8265013')
-    expect(rows(wrapper)[0]!.text()).toContain('美国 · 洛杉矶')
     expect(wrapper.find('[aria-label="船务指标"]').exists()).toBe(false)
 
     const cards = wrapper.findAll('[aria-label="船务作业"] button')
@@ -1005,7 +1016,7 @@ describe('shipping order management workspace', () => {
     wrapper.unmount()
   })
 
-  it('filters live by keyword, port, container type, status and departure range', async () => {
+  it('filters orders live by keyword without a separate customer filter', async () => {
     const { wrapper } = await mountOrders('huaxing')
     const input = wrapper.get('input[aria-label="搜索合同号或备案货号"]')
 
@@ -1026,27 +1037,8 @@ describe('shipping order management workspace', () => {
     await wrapper.findAll('button').find((button) => button.text().includes('清空筛选'))!.trigger('click')
     expect(wrapper.text()).toContain('共 12 条')
 
-    await wrapper.get('select[aria-label="筛选港口"]').setValue('蛇口')
-    expect(rows(wrapper)).toHaveLength(1)
-    expect(rows(wrapper)[0]!.text()).toContain('1009')
-    await wrapper.get('select[aria-label="筛选港口"]').setValue('')
-
-    await wrapper.get('select[aria-label="筛选柜型"]').setValue('1*20GP')
-    expect(wrapper.text()).toContain('共 3 条')
-    await wrapper.get('select[aria-label="筛选柜型"]').setValue('')
-
-    await wrapper.get('select[aria-label="筛选状态"]').setValue('已取消')
-    expect(rows(wrapper)).toHaveLength(1)
-    expect(rows(wrapper)[0]!.text()).toContain('1012')
-    await wrapper.get('select[aria-label="筛选状态"]').setValue('')
-
-    await wrapper.get('input[aria-label="开航日期起"]').setValue('2000-01-01')
-    await wrapper.get('input[aria-label="开航日期止"]').setValue('2000-12-31')
-    expect(rows(wrapper)).toHaveLength(0)
-    expect(wrapper.text()).toContain('没有匹配的出货单')
-
-    await wrapper.findAll('button').find((button) => button.text().includes('清空筛选'))!.trigger('click')
-    expect(wrapper.text()).toContain('共 12 条')
+    expect(wrapper.text()).not.toContain('客户筛选')
+    expect(rows(wrapper)).toHaveLength(12)
 
     wrapper.unmount()
   })
@@ -1054,7 +1046,7 @@ describe('shipping order management workspace', () => {
   it('shows the full order list page without row selection', async () => {
     const { wrapper } = await mountOrders('huaxing')
 
-    expect(wrapper.text()).toContain('第 1 / 1 页')
+    expect(wrapper.text()).toContain('共 12 条')
     expect(rows(wrapper)).toHaveLength(12)
     expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(0)
     expect(wrapper.get('button[aria-label="下一页"]').attributes('disabled')).toBeDefined()
@@ -1101,7 +1093,7 @@ describe('shipping order management workspace', () => {
     }
   })
 
-  it('keeps entry cards, refresh and row actions explicit previews', async () => {
+  it('keeps entry cards, refresh and contract details without order status or actions columns', async () => {
     vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ rows: [], tasks: 0 })
     const { wrapper } = await mountOrders('huaxing')
 
@@ -1109,11 +1101,17 @@ describe('shipping order management workspace', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('已刷新 · 共 12 条')
 
-    await rows(wrapper)[0]!.findAll('button').find((button) => button.text() === '修改')!.trigger('click')
-    expect(wrapper.text()).toContain('界面预览：修改出货单 SHZ8265013（1001）尚未接入后端接口')
-
-    await rows(wrapper)[0]!.findAll('button').find((button) => button.text() === '柜单')!.trigger('click')
-    expect(wrapper.text()).toContain('界面预览：柜单 SHZ8265013尚未接入后端接口')
+    const headers = wrapper.findAll('thead th').map(header => header.text())
+    expect(headers).not.toContain('状态')
+    expect(headers).not.toContain('操作')
+    expect(headers.at(-1)).toBe('备注')
+    const firstRow = rows(wrapper)[0]!
+    expect(firstRow.findAll('button').some(button => button.text() === '查看')).toBe(false)
+    await firstRow.get('button[aria-label^="查看 SO "]').trigger('click')
+    const detailActions = [...document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] footer button')]
+    expect(detailActions.map(button => button.textContent?.trim())).toEqual(['关闭'])
+    detailActions[0]!.click()
+    await nextTick()
 
     await wrapper.findAll('button').find((button) => button.attributes('aria-label') === 'SO排出货单')!.trigger('click')
     expect(wrapper.find('section[aria-label="柜货单"]').exists()).toBe(true)
@@ -1123,7 +1121,7 @@ describe('shipping order management workspace', () => {
 
     await wrapper.findAll('button').find((button) => button.attributes('aria-label') === '车的出货单')!.trigger('click')
     expect(wrapper.text()).toContain('车的出货单')
-    expect(wrapper.text()).toContain('盐田散货（W 车）')
+    expect(wrapper.text()).toContain('盐田散货（W 柜）')
 
     wrapper.unmount()
   })

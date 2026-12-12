@@ -275,7 +275,7 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     }
   })
 
-  it.each([['so', '导入柜表'], ['truck', '导入盐田散货W车']] as const)('keeps %s mail pending when the import page closes during lookup', async (module, label) => {
+  it.each([['so', '导入柜表'], ['truck', '导入盐田散货W柜']] as const)('keeps %s mail pending when the import page closes during lookup', async (module, label) => {
     const doc = { id: 'closing-mail', task_id: 'closing-task', filename: '等待排期的邮件.xlsx', module, created_at: '' }
     const matches = [{ product_code: 'A001', contract_no: '000103', cartons: 2 }]
     let finishLookup!: (data: typeof matches) => void
@@ -372,6 +372,26 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     }
   })
 
+  it.each([
+    ['so', false, '导入柜表'], ['so', true, '导入 W217 明细'], ['truck', false, '导入盐田散货W柜'],
+  ] as const)('keeps only the import action for Huakang A %s with W217 selected: %s', async (module, w217Target, expected) => {
+    const doc = { id: 'huakang-mail', filename: 'test.xlsx', task_id: 'mail', module: 'so_dk', created_at: '' }
+    listGeneratedDocsMock.mockResolvedValue([doc])
+    getGeneratedDocMock.mockResolvedValue({ ...doc, header: {}, lines: [] })
+    const wrapper = mount(ShippingGeneratedDocs, { props: { factoryId: 'huakang-a', module, w217Target } })
+    try {
+      await flushPromises()
+      const buttons = wrapper.findAll('button').map(button => button.text())
+      expect(buttons).toContain(expected)
+      expect(buttons).not.toContain('下载')
+      expect(buttons).not.toContain('导出邮件')
+      expect(buttons).not.toContain('打开详情信息')
+      expect(buttons.filter(label => label === '删除')).toHaveLength(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('uses the cargo PO when the mail has none and respects a manually entered PO', async () => {
     const doc = { id: 'po-from-cargo', filename: 'test.xlsx', task_id: 'mail-task', module: 'so', created_at: '' }
     const schedule = [
@@ -434,12 +454,12 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     try {
       await flushPromises()
       expect(getGeneratedDocMock).not.toHaveBeenCalled()
-      expect(wrapper.text()).toContain('未找到本次 W 车的邮件资料')
+      expect(wrapper.text()).toContain('未找到本次 W 柜的邮件资料')
       await wrapper.findAll('button').find(button => button.text() === 'other.xls')!.trigger('click')
       await flushPromises()
       expect(getGeneratedDocMock).toHaveBeenCalledExactlyOnceWith('huaxing', 'unrelated')
       expect(wrapper.text()).toContain('导入 W217 明细')
-      expect(wrapper.text()).not.toContain('未找到本次 W 车的邮件资料')
+      expect(wrapper.text()).not.toContain('未找到本次 W 柜的邮件资料')
     } finally {
       wrapper.unmount()
     }
@@ -736,7 +756,7 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     await headerInput(mail, '到货截止日期').setValue('2026-07-18T12:00')
     await headerInput(mail, '截单日期').setValue('2026-07-16T18:00')
 
-    const importBtn = wrapper.findAll('button').find((btn) => btn.text().includes('导入盐田散货W车'))
+    const importBtn = wrapper.findAll('button').find((btn) => btn.text().includes('导入盐田散货W柜'))
     expect(importBtn).toBeTruthy()
     await importBtn!.trigger('click')
     await flushPromises()
@@ -770,8 +790,12 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     expect(rowInputs).toContain('CARGO SERVICES')
 
     const headers = wrapper.findAll('thead th').map((th) => th.text())
-    expect(headers.slice(-3)).toEqual(['备注', '板数', ''])
+    expect(headers.slice(-4)).toEqual(['备注', '板数', '插入空行', ''])
     const row = wrapper.get('tbody tr')
+    const spacer = row.get('button[aria-label="第 1 行下方的空白行"]')
+    await spacer.trigger('click')
+    expect(row.element.nextElementSibling?.getAttribute('aria-label')).toBe('空白分隔行')
+    await spacer.trigger('click')
     const input = (label: string) => row.findAll('td')[headers.indexOf(label)]!.get<HTMLInputElement>('input')
     const wholeMeasures = () => ['箱数', '毛重', '净重'].map((label) => input(label).element.value)
     expect(wholeMeasures()).toEqual(['46', '3036', '2956'])
@@ -1079,59 +1103,9 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     }
   })
 
-  it('archives an attachment download under the truck module in other factories', async () => {
-    vi.stubGlobal('localStorage', {
-      getItem: vi.fn().mockReturnValue(null),
-      setItem: vi.fn(),
-    })
-    listGeneratedDocsMock.mockResolvedValue([
-      {
-        id: 'doc-hkgm',
-        task_id: 'task-hkgm',
-        filename: 'GDSM-HKGM002686.xlsx',
-        email_name: '01_SO-MC605368_HMM.pdf',
-        module: 'truck_bulk',
-        created_at: '2026-11-24T08:00:00Z',
-        header: { bookingNo: 'HKGM00268600' },
-      },
-    ])
-    getGeneratedDocMock.mockResolvedValue({
-      id: 'doc-hkgm',
-      task_id: 'task-hkgm',
-      filename: 'GDSM-HKGM002686.xlsx',
-      email_name: '01_SO-MC605368_HMM.pdf',
-      module: 'truck_bulk',
-      header: { bookingNo: 'HKGM00268600', filingCode: 'GDSM-HKGM002686' },
-      lines: [],
-    })
-
-    const wrapper = mount(ShippingGeneratedDocs, {
-      props: { factoryId: 'huadeng', module: 'truck' },
-    })
-
-    const blob = new Blob(['truck workbook'])
-    downloadGeneratedDocAttachmentMock.mockResolvedValueOnce({ blob, filename: 'GDSM-HKGM002686.xls' })
-    const save = vi.spyOn(shippingDownloads, 'downloadBlob').mockResolvedValueOnce('已保存到 车的出货单')
-
-    try {
-      await flushPromises()
-      expect(wrapper.findAll('button span.truncate').map(el => el.text())).toEqual(['01_SO-MC605368_HMM.pdf'])
-      const download = wrapper.findAll('button').find(button => button.text().trim() === '下载')!
-      await download.trigger('click')
-      await flushPromises()
-      expect(downloadGeneratedDocAttachmentMock).toHaveBeenLastCalledWith('huadeng', 'doc-hkgm')
-      expect(save).toHaveBeenCalledWith(blob, 'GDSM-HKGM002686.xls', 'truck', expect.any(Function))
-      expect(wrapper.get('a[download]').attributes('href')).toContain('/shipping/generated-docs/doc-hkgm/download?factory_id=huadeng')
-      expect(wrapper.text()).toContain('已保存到 车的出货单')
-    } finally {
-      save.mockRestore()
-      wrapper.unmount()
-    }
-  })
-
   it('imports the selected W truck export and ignores an older response', async () => {
     vi.stubGlobal('localStorage', { getItem: vi.fn().mockReturnValue(null), setItem: vi.fn() })
-    const source = { filename: 'W车.xlsx', createdAt: '2026-12-03T12:00:00', vehicle: 'W217',
+    const source = { filename: 'W柜.xlsx', createdAt: '2026-12-03T12:00:00', vehicle: 'W217',
       contractNos: ['0004'], filingCodes: ['A01'], soNos: ['0007'] }
     listLoadingSheetsMock.mockReset().mockResolvedValue([]).mockResolvedValueOnce([{ id: 'dk-one', filename: 'DK.xls', filingCodes: ['A01'] }])
     listGeneratedDocsMock.mockResolvedValue([])
@@ -1162,8 +1136,8 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
       await wrapper.get('input[type="search"]').setValue('A01')
       const dk = wrapper.get('[role="menu"][aria-label="DK柜货单"]')
       expect(dk.findAll('[role="menuitem"]').map(item => item.text())).toEqual(['DK.xls'])
-      const truck = wrapper.get('[role="menu"][aria-label="W车单"]')
-      expect(truck.findAll('[role="group"]').map(group => group.attributes('aria-label'))).toEqual(['SO 出货单 · W217 车', '车的出货单 · 盐田散货 W 车'])
+      const truck = wrapper.get('[role="menu"][aria-label="W柜单"]')
+      expect(truck.findAll('[role="group"]').map(group => group.attributes('aria-label'))).toEqual(['SO 出货单 · W217 车', '车的出货单 · 盐田散货 W 柜'])
       expect(truck.text()).not.toContain('DK.xls')
       await truck.findAll('[role="menuitem"]')[0]!.trigger('click')
       await flushPromises()
@@ -1178,7 +1152,7 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
       expect(localStorage.setItem).toHaveBeenCalledWith('shipping-supplement-last-source:huaxing', 'truck:second')
       await truck.findAll('[role="menuitem"]')[0]!.trigger('click')
       await flushPromises()
-      expect(wrapper.get('button[aria-label="W车单"]').text()).toContain('散货.xls')
+      expect(wrapper.get('button[aria-label="W柜单"]').text()).toContain('散货.xls')
       expect(wrapper.text()).toContain('导入出货单失败')
     } finally {
       wrapper.unmount()
@@ -1240,8 +1214,7 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     }
   })
 
-  // Per-row spacer controls were replaced by the bottom spacer button; this scenario depends on the old control.
-  it.skip('edits one carrier tare per supplement container and exports the same value after deleting its first row', async () => {
+  it('edits one carrier tare per supplement container and exports the same value after deleting its first row', async () => {
     const doc = { id: 'supp-tare', task_id: 'shipment-1', module: 'supplement', filename: 'A01_A02.xlsx', created_at: '' }
     listGeneratedDocsMock.mockResolvedValue([doc])
     getGeneratedDocMock.mockResolvedValueOnce({

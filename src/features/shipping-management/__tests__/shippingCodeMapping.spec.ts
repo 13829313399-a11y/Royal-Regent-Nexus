@@ -1,23 +1,24 @@
+import { readFileSync } from 'node:fs'
 import { flushPromises, mount } from '@vue/test-utils'
+import { strFromU8, unzipSync } from 'fflate'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ShippingCodeMappingPanel from '../ShippingCodeMappingPanel.vue'
+import * as shippingDownloads from '../downloadBlob'
+import { legacyRowKey, yearOptions, type CodeRow } from '../shippingCodeMappings'
 
 const fetchMappingYearMock = vi.hoisted(() => vi.fn())
+const importCodeMappingFileMock = vi.hoisted(() => vi.fn())
 const listGeneratedDocsMock = vi.hoisted(() => vi.fn())
 const getGeneratedDocMock = vi.hoisted(() => vi.fn())
 const previewGeneratedDocMock = vi.hoisted(() => vi.fn())
-const exportCodeMappingRowsMock = vi.hoisted(() => vi.fn())
-const downloadBlobMock = vi.hoisted(() => vi.fn())
-
-vi.mock('../downloadBlob', () => ({ downloadBlob: downloadBlobMock }))
 
 vi.mock('@/api/shippingMail', () => ({
   fetchMappingYear: fetchMappingYearMock,
+  importCodeMappingFile: importCodeMappingFileMock,
   listLoadingSheets: vi.fn().mockResolvedValue([]),
   listGeneratedDocs: listGeneratedDocsMock,
   getGeneratedDoc: getGeneratedDocMock,
   previewGeneratedDoc: previewGeneratedDocMock,
-  exportCodeMappingRows: exportCodeMappingRowsMock,
 }))
 
 const SAMPLE_ROWS = [
@@ -49,6 +50,18 @@ const SAMPLE_ROWS = [
   },
 ]
 
+async function readExportWorkbook(blob: Blob) {
+  const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as ArrayBuffer)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsArrayBuffer(blob)
+  })
+  const parts = unzipSync(new Uint8Array(bytes))
+  const xml = new DOMParser().parseFromString(strFromU8(parts['xl/worksheets/sheet1.xml']!), 'application/xml')
+  return { parts, xml }
+}
+
 describe('ShippingCodeMappingPanel columns', () => {
   beforeEach(() => {
     const storage = new Map<string, string>()
@@ -64,35 +77,216 @@ describe('ShippingCodeMappingPanel columns', () => {
     listGeneratedDocsMock.mockReset()
     getGeneratedDocMock.mockReset()
     previewGeneratedDocMock.mockReset()
-    exportCodeMappingRowsMock.mockReset()
-    downloadBlobMock.mockReset().mockResolvedValue('已开始下载货号映射')
     listGeneratedDocsMock.mockResolvedValue([])
     fetchMappingYearMock.mockReset().mockResolvedValue(SAMPLE_ROWS)
+    importCodeMappingFileMock.mockReset()
   })
 
-  it('downloads the selected factory CSV and shows its filename in the preview', async () => {
-    const blob = new Blob(['code\n1019461'], { type: 'text/csv' })
-    const filename = '货号映射_huaxing_2026.csv'
-    exportCodeMappingRowsMock.mockResolvedValue({ blob, filename })
+  it('exports every filtered page as a styled template workbook with live formulas', async () => {
+    const template = readFileSync('src/features/shipping-management/assets/code-mapping-template.xlsx')
+    const rows = Array.from({ length: 94 }, (_, index) => ({
+      ...SAMPLE_ROWS[0], code: `00${String(index).padStart(3, '0')}`, name: '导出样品',
+      rawLength: '8.75', rawWidth: '6.5', rawHeight: index === 1 ? '' : '8.875',
+      note: '=1+1\nA & B',
+    }))
+    fetchMappingYearMock.mockResolvedValueOnce([...rows, { ...SAMPLE_ROWS[0], name: '其他货品' }])
+    const fetchTemplate = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Uint8Array(template)))
+    const download = vi.spyOn(shippingDownloads, 'downloadBlob').mockResolvedValue('已开始下载')
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' }, attachTo: document.body })
+    try {
+      await flushPromises()
+      const search = wrapper.get('input[type="search"]')
+      await search.setValue('导出样品')
+      await search.trigger('keydown.enter')
+      expect(wrapper.findAll('tbody tr')).toHaveLength(50)
+      await wrapper.findAll('button').find(button => button.text() === '导出文档')!.trigger('click')
+      const filtered = () => [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === '下载筛选结果')
+      await vi.waitFor(() => expect(filtered()?.disabled).toBe(false))
+      filtered()!.click()
+      await vi.waitFor(() => expect(download).toHaveBeenCalledOnce(), { timeout: 6_000 })
+      const [blob, filename, module, isCurrent] = download.mock.calls[0]!
+      expect(filename).toMatch(/^货号映射-华兴-2026-\d{4}-\d{2}-\d{2}\.xlsx$/)
+      expect(module).toBe('codeMapping')
+      expect(isCurrent?.()).toBe(true)
+
+      const original = unzipSync(template)
+      const { parts: exported, xml } = await readExportWorkbook(blob)
+      const sheetPath = 'xl/worksheets/sheet1.xml'
+      for (const path of Object.keys(original).filter(path => path !== sheetPath)) {
+        expect(Buffer.compare(exported[path]!, original[path]!)).toBe(0)
+      }
+      const cell = (ref: string) => xml.querySelector(`c[r="${ref}"]`)
+      expect(cell('A4')?.getAttribute('t')).toBe('inlineStr')
+      expect(cell('A4')?.textContent).toBe('00000')
+      expect(cell('B4')?.textContent).toBe('2224')
+      expect(cell('C4')?.textContent).toBe('1')
+      expect(cell('E4')?.textContent).toBe('8.75')
+      expect(cell('S4')?.textContent).toBe('=1+1\nA & B')
+      expect(cell('S4')?.querySelector('f')).toBeNull()
+      expect(cell('A97')?.textContent).toBe('00093')
+      expect(cell('A98')?.textContent).toBe('')
+      expect(cell('M5')?.querySelector('v')).toBeNull()
+      for (const col of ['H', 'K', 'L', 'M', 'N']) {
+        expect(cell(`${col}97`)?.querySelector('f')?.textContent).toBe(cell(`${col}4`)?.querySelector('f')?.textContent?.replace(/([A-Z])4\b/g, (_ref, name) => `${name}97`))
+      }
+      expect(Number(cell('K97')?.querySelector('v')?.textContent)).toBeCloseTo(22.86, 8)
+      expect(Number(cell('N97')?.querySelector('v')?.textContent)).toBeCloseTo(0.009332945, 8)
+      expect(xml.querySelector('autoFilter')?.getAttribute('ref')).toBe('A3:S97')
+      expect(xml.querySelector('dimension')?.getAttribute('ref')).toBe('A1:S98')
+    } finally {
+      wrapper.unmount()
+      fetchTemplate.mockRestore()
+      download.mockRestore()
+    }
+  }, 15_000)
+
+  it('downloads by actual year, month and customer, or all available years without changing the list', async () => {
+    const template = new Uint8Array(readFileSync('src/features/shipping-management/assets/code-mapping-template.xlsx'))
+    const mapping = (code: string, date: string, customer = '客户 A'): CodeRow => ({
+      ...SAMPLE_ROWS[0]!, code, date, customer, tone: 'blue',
+    })
+    const deleted = mapping('REMOVED', '2025-01-22')
+    const monthly = [mapping('JAN-A', '2025-01-02'), mapping('JAN-B', '2025-01-03', '客户 B'), mapping('FEB-A', '2025-02-04'), deleted]
+    localStorage.setItem('shipping-code-mapping-deleted', JSON.stringify([legacyRowKey(deleted)]))
+    localStorage.setItem('shipping-code-mapping-imported:huaxing', JSON.stringify([mapping('NO-DATE', '')]))
+    localStorage.setItem('shipping-code-mapping-imported:huadeng', JSON.stringify([mapping('OTHER-FACTORY', '')]))
+    fetchMappingYearMock.mockImplementation(async (_factory, year) => ({
+      '2026': [mapping('CURRENT', '2026-01-08')], '2025': monthly, '2024': [mapping('CROSS-YEAR', '2025/1/15')],
+    })[year as '2026' | '2025' | '2024'] ?? [])
+    const fetchTemplate = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(template))
+    const download = vi.spyOn(shippingDownloads, 'downloadBlob').mockResolvedValue('已开始下载')
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' }, attachTo: document.body })
+    const button = (label: string) => [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === label)
+    const rowCodes = async (blob: Blob) => {
+      const { xml } = await readExportWorkbook(blob)
+      return [...xml.querySelectorAll('c[t="inlineStr"]')]
+        .filter(cell => /^A\d+$/.test(cell.getAttribute('r') || '')).map(cell => cell.textContent)
+    }
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(item => item.text() === '导出文档')!.trigger('click')
+      await vi.waitFor(() => expect(button('下载全部')?.disabled).toBe(false))
+      const [year, month, customer] = document.querySelectorAll<HTMLSelectElement>('[aria-label="货号映射导出"] select')
+      for (const [select, value] of [[year!, '2025'], [month!, '01'], [customer!, '客户 A']] as const) {
+        select.value = value
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+      await flushPromises()
+      button('下载筛选结果')!.click()
+      await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1))
+      expect(await rowCodes(download.mock.calls[0]![0])).toEqual(['JAN-A', 'CROSS-YEAR'])
+      expect(download.mock.calls[0]![1]).toContain('2025-01月')
+
+      await wrapper.findAll('button').find(item => item.text() === '导出文档')!.trigger('click')
+      await vi.waitFor(() => expect(button('下载全部')?.disabled).toBe(false))
+      button('下载全部')!.click()
+      await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(2))
+      expect(await rowCodes(download.mock.calls[1]![0])).toEqual(['CURRENT', 'JAN-A', 'JAN-B', 'FEB-A', 'CROSS-YEAR', 'NO-DATE'])
+      expect(download.mock.calls[1]![1]).toContain('-全部-')
+      expect(fetchMappingYearMock.mock.calls).toEqual(yearOptions.map(year => ['huaxing', year]))
+      expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[1]?.text())).toEqual(['CURRENT', 'NO-DATE'])
+    } finally {
+      wrapper.unmount()
+      fetchTemplate.mockRestore()
+      download.mockRestore()
+    }
+  }, 15_000)
+
+  it('imports carton sizes into the selected factory as distinct packages without replacing shipping records', async () => {
+    const firstSize = {
+      ...SAMPLE_ROWS[0], sizeSpecId: 'first-size', code: '1019461', name: '样品', source: '尺码表', customer: '示例客户',
+      gross: '-', net: '-', date: '', contractNo: '', perCarton: '24 个',
+      rawLength: '8.75', rawWidth: '6.5', rawHeight: '8.875', cartonLength: '22.86', cartonWidth: '17.145', cartonHeight: '23.8125',
+    }
+    const secondSize = { ...firstSize, sizeSpecId: 'second-size', perCarton: '12 个', cartonWidth: '17.2', cartonHeight: '24.2' }
+    importCodeMappingFileMock.mockResolvedValue({ rows: [firstSize, secondSize], count: 2 })
     const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
     try {
       await flushPromises()
-      await wrapper.findAll('button').find(button => button.text() === '导出')!.trigger('click')
-      const dialog = wrapper.get('[role="dialog"][aria-label="选择导出日期"]')
-      await dialog.get('select').setValue('2026')
-      await dialog.findAll('button').find(button => button.text() === '导出')!.trigger('click')
+      const upload = wrapper.get<HTMLInputElement>('input[type="file"]')
+      const file = new File([], '尺码表.xlsx')
+      Object.defineProperty(upload.element, 'files', { value: [file] })
+      await upload.trigger('change')
       await flushPromises()
-      expect(exportCodeMappingRowsMock).toHaveBeenCalledWith('huaxing', '2026', expect.arrayContaining([
-        expect.objectContaining({ code: '1019461' }),
-      ]))
-      expect(downloadBlobMock).toHaveBeenCalledWith(blob, filename)
-      expect(wrapper.get('[role="dialog"][aria-label="导出表格预览"]').text()).toContain(filename)
+      expect(importCodeMappingFileMock).toHaveBeenCalledWith('huaxing', file)
+      const rows = wrapper.findAll('tbody tr')
+      expect(rows).toHaveLength(3)
+      expect(rows[0]!.text()).toContain('1.700')
+      expect(rows[1]!.text()).toContain('24 个')
+      expect(rows[2]!.text()).toContain('12 个')
+      expect(rows[1]!.findAll<HTMLInputElement>('input[inputmode="decimal"]').map(input => input.element.value)).toEqual(['8.75', '6.5', '8.875'])
+      const firstMetric = wrapper.findAll('thead th').findIndex(cell => cell.text() === '长（cm）')
+      expect(rows[1]!.findAll('td').slice(firstMetric, firstMetric + 3).map(cell => cell.text())).toEqual(['22.9', '17.1', '23.8'])
+
+      const length = rows[2]!.get<HTMLInputElement>('input[inputmode="decimal"]')
+      await length.setValue('9')
+      await length.trigger('blur')
+      const edited = JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huaxing')!)[1]
+      expect(edited).toMatchObject({ cartonWidth: '17.2', cartonHeight: '24.2', volume: ((9.25 * 2.54 * 17.2 * 24.2) / 1_000_000).toFixed(6) })
+
+      await upload.trigger('change')
+      await flushPromises()
+      expect(JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huaxing')!)).toHaveLength(2)
+      expect(localStorage.getItem('shipping-code-mapping-imported:huadeng')).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('shares inch values with the edit dialog and displays converted dimensions after the customer', async () => {
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      const toolbar = wrapper.findAll('button').map(button => button.text())
+      expect(toolbar).not.toContain('导出')
+      expect(toolbar).not.toContain('重置')
+      const template = wrapper.get('a[download="货号映射管理-空白计算模板.xlsx"]')
+      expect(template.text()).toBe('下载模板')
+      expect(template.attributes('href')).toMatch(/code-mapping-template\.xlsx$/)
+      const headers = wrapper.findAll('thead th').map(th => th.text())
+      expect(headers.slice(headers.indexOf('每箱个数') + 1, headers.indexOf('产品名称'))).toEqual(['L', 'W', 'H'])
+      const firstDimensionColumn = headers.indexOf('客户') + 1
+      const volumeColumn = headers.indexOf('CBM / 体积')
+      expect(headers.slice(firstDimensionColumn, volumeColumn)).toEqual(['长（cm）', '宽（cm）', '高（cm）'])
+      const displayedDimensions = () => wrapper.get('tbody tr').findAll('td').slice(firstDimensionColumn, volumeColumn + 2).map(cell => cell.text())
+      expect(displayedDimensions().slice(0, 3)).toEqual(['—', '—', '—'])
+      expect(wrapper.get('tbody tr').findAll('td').slice(-2).map(cell => cell.get('button').text())).toEqual(['修改备注', '删除'])
+
+      const dimensions = wrapper.get('tbody tr').findAll<HTMLInputElement>('input[inputmode="decimal"]')
+      await dimensions[0]!.setValue('-5')
+      await dimensions[0]!.trigger('blur')
+      expect(dimensions[0]!.element.value).toBe('')
+      await dimensions[0]!.setValue('17')
+      await dimensions[0]!.trigger('blur')
+      expect(displayedDimensions().slice(0, 4)).toEqual(['43.8', '—', '—', '60.048'])
+      await dimensions[1]!.setValue('8.375')
+      await dimensions[1]!.trigger('blur')
+      await dimensions[2]!.setValue('7.75')
+      await dimensions[2]!.trigger('blur')
+      expect(displayedDimensions()).toEqual(['43.8', '21.9', '21.0', '0.020', '0.711'])
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      const saved = JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huaxing')!)
+      expect(saved).toEqual([expect.objectContaining({ rawLength: '17', rawWidth: '8.375', rawHeight: '7.75', cartonLength: '43.8', cartonWidth: '21.9', cartonHeight: '21.0', volume: '0.020114', cuft: '0.711', overridesSource: true })])
+
+      await wrapper.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      const dialog = wrapper.get('[aria-label="编辑货号映射"]')
+      const dialogDimensions = dialog.findAll<HTMLInputElement>('input[inputmode="decimal"]')
+      expect(dialogDimensions.map(input => input.element.value)).toEqual(['17', '8.375', '7.75'])
+      await dialogDimensions[0]!.setValue('18')
+      expect(dialog.text()).toContain('长 46.4 cm')
+      await dialog.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      expect(dimensions[0]!.element.value).toBe('18')
+      await dimensions[2]!.setValue('')
+      await dimensions[2]!.trigger('blur')
+      expect(displayedDimensions()).toEqual(['46.4', '21.9', '—', '-', '-'])
+      expect(JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huaxing')!)[0]).toMatchObject({ cartonHeight: '', rawHeight: '' })
     } finally {
       wrapper.unmount()
     }
   })
 
   it('edits a mapping row and keeps the updated values in the table', async () => {
+    fetchMappingYearMock.mockResolvedValueOnce([{ ...SAMPLE_ROWS[0], cartonLength: '17', cartonWidth: '8.375', cartonHeight: '7.75' }])
     const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' }, global: { stubs: { teleport: true } } })
     try {
       await flushPromises()
@@ -100,6 +294,9 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(edit).toBeDefined()
       await edit!.trigger('click')
       const dialog = wrapper.get('[role="dialog"][aria-label="编辑货号映射"]')
+      const inches = dialog.findAll<HTMLInputElement>('input[inputmode="decimal"]')
+      expect(inches.map(input => input.element.value)).toEqual(['6.443', '3.047', '2.551'])
+      expect(dialog.text()).toContain('长 17 cm')
       const inputs = dialog.findAll('input')
       await inputs[0]!.setValue('1019462')
       await inputs[6]!.setValue('2.000')
@@ -108,6 +305,9 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(wrapper.find('[aria-label="编辑货号映射"]').exists()).toBe(false)
       expect(wrapper.text()).toContain('1019462')
       expect(wrapper.text()).toContain('2.000')
+      expect(wrapper.text()).toContain('60.048')
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="1019462 L（inch）"]').element.value).toBe('6.443')
+      expect(JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huadeng')!)[0]).toMatchObject({ cartonLength: '17', cartonWidth: '8.375', cartonHeight: '7.75' })
     } finally {
       wrapper.unmount()
     }
@@ -121,6 +321,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(headers).toEqual(expect.arrayContaining(['备案货号', '客户', '表格', '操作']))
       expect(headers).not.toContain('日期')
       expect(headers).not.toContain('合同号')
+      expect(wrapper.get('tbody tr td:nth-last-child(2) button').text()).toBe('修改备注')
       await wrapper.get('button[aria-label="查看 1019461 的表格"]').trigger('click')
       const dialog = wrapper.get('[role="dialog"]')
       expect(dialog.get('table').text()).toContain('RL-447283-116-1')
@@ -131,6 +332,41 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     } finally {
       wrapper.unmount()
+    }
+  })
+
+  it.each([false, true])('preserves a dimensions-only edit on a registration row with a duplicate import: %s', async (duplicateImport) => {
+    const props = { factoryId: 'huaxing' }
+    fetchMappingYearMock.mockResolvedValueOnce([{ ...SAMPLE_ROWS[0], volume: undefined }])
+    if (duplicateImport) {
+      localStorage.setItem('shipping-code-mapping-imported:huaxing', JSON.stringify(SAMPLE_ROWS))
+    }
+    const wrapper = mount(ShippingCodeMappingPanel, { props })
+    try {
+      await flushPromises()
+      const dimensions = () => wrapper.get('tbody tr').findAll<HTMLInputElement>('input[inputmode="decimal"]').map(input => input.element.value)
+      expect(dimensions()).toEqual(['', '', ''])
+      await wrapper.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      const dialog = wrapper.get('[aria-label="编辑货号映射"]')
+      const [length, width] = dialog.findAll('input[inputmode="decimal"]')
+      await length!.setValue('42.5')
+      await width!.setValue('31')
+      await dialog.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(dimensions()).toEqual(['42.5', '31', ''])
+      expect(wrapper.get('tbody tr').text()).toContain('108.6')
+      expect(wrapper.get('tbody tr').text()).toContain('79.4')
+    } finally {
+      wrapper.unmount()
+    }
+    const reloaded = mount(ShippingCodeMappingPanel, { props })
+    try {
+      await flushPromises()
+      expect(reloaded.findAll('tbody tr')).toHaveLength(1)
+      expect(reloaded.get<HTMLInputElement>('input[aria-label="1019461 L（inch）"]').element.value).toBe('42.5')
+      expect(reloaded.get('tbody tr').text()).toContain('108.6')
+    } finally {
+      reloaded.unmount()
     }
   })
 

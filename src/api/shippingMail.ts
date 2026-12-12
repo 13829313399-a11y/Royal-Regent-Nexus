@@ -769,6 +769,9 @@ export interface W217Header {
   recipient: string
   secondRecipient: string
   truckHead: string
+  soNo?: string | null
+  vesselVoyage?: string | null
+  blNo?: string | null
   sheetDate: string | null
   title: string
   titleEdited?: boolean | null
@@ -1059,6 +1062,14 @@ export async function importFactorySchedule(factoryId: string, history = false) 
 }
 
 export interface CodeMappingImportRow {
+  sizeSpecId?: string
+  rawLength?: string
+  rawWidth?: string
+  rawHeight?: string
+  cartonLength?: string
+  cartonWidth?: string
+  cartonHeight?: string
+  cuft?: string
   date: string
   contractNo: string
   code: string
