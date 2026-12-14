@@ -60,7 +60,7 @@
       {
         "path": "src/components/aurora/switchFactory.ts",
         "symbol": "useFactorySwitch",
-        "sha256": "65ce1074cea36a6f26928d1622229b6cf6fbf0e92edbcf72c73811d1766f3efe"
+        "sha256": "dcdc5476d72ace71f2496f8853e66a1e0e26e689175c248cd30df4d7627144ab"
       },
       {
         "path": "src/features/work-center/WorkCenterBell.vue",

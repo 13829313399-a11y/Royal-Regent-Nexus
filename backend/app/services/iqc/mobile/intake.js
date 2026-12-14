@@ -65,6 +65,16 @@ async function migrateLegacy(){
 }
 function legacy(r){return !!(r.items?.length||r.parts?.length)}
 function summary(r){return `${r.supplier||'未填供应商'} · ${r.date||'日期未记录'}${r.orderNo?' · '+r.orderNo:''}`}
+function hasIntakeEdits(r){
+  const saved=r._archiveBody;
+  if(!saved)return false;
+  if(r.date!==saved.date||(r.note||'')!==(saved.note||''))return true;
+  // Compare business fields only. Local photo IDs and upload states can change during sync.
+  const issues=doc=>(doc.issues||[]).map(i=>[i.id,i.note,i.materialNo,i.productName,i.description]);
+  const photos=doc=>(doc.photos||[]).map(p=>[p.remoteId||p.id,p.kind,p.issueId,p.caption,p.marks||[]]);
+  return JSON.stringify(issues(r))!==JSON.stringify(issues(saved))||
+    JSON.stringify(photos(r))!==JSON.stringify(photos(saved));
+}
 function pendingStatus(r){
   if(r._blocked||r._branch||localState(r).error)return '保存失败，待核对';
   if(r._correction)return '修分待保存';
@@ -73,6 +83,7 @@ function pendingStatus(r){
   if(r.rating?.state==='draft')return r._review?'待核对提交':'评分未提交';
   if(!r._rev)return r._page==='memo'?'验货记录填写中':'基本信息填写中';
   if(r._dirty)return '待同步';
+  if(r.rating?.state==='submitted'&&hasIntakeEdits(r))return '验货记录待保存';
   if(r.rating)return {partial:'待补评',submitted:confirmedRating(r,r.rating)?'':'评分待提交确认'}[r.rating.state];
   const ss=Object.values(r.sessions||{});
   if(ss.some(s=>s.finished))return '';
