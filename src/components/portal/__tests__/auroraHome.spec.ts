@@ -42,6 +42,7 @@ async function setup(path = '/?factory=huakang-a') {
       { path: '/modules/production/three-d-printing', name: '3d', component: page },
       { path: '/modules/production/uv-printing/live', name: 'uv', component: page },
       { path: '/modules/qc/inspection-operations', name: 'qc', component: page },
+      { path: '/supplier-quality/:client(mobile)?', name: 'supplier-quality', component: page },
       ...cuttingOperationsRoutes,
       ...warehouseOperationsRoutes,
       {
@@ -347,6 +348,16 @@ describe('home routing and navigation', () => {
     await nextTick()
     expect(panel.find('.av-star').exists()).toBe(false)
     expect(searchLaunch(catalog.all, 'uvdayin')).toHaveLength(0)
+  })
+  it.each(['/supplier-quality', '/supplier-quality/mobile'])('drops factory-specific IQC links on a switch at %s', async path => {
+    const { router, catalog } = await setup(path + '?factory=huakang-a&supplier=s1&record=r1&view=board#here')
+    catalog.choose('huakang-a')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({ supplier: 's1', record: 'r1' })
+    catalog.choose('huaxing')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ factory: 'huaxing', view: 'board' })
+    expect(router.currentRoute.value.hash).toBe('#here')
   })
   it('writes the explicitly selected factory with the existing query and hash, without committing a rejected switch', async () => {
     const { router, app, catalog } = await setup('/?keep=yes#here')
