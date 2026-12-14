@@ -161,25 +161,23 @@ function updateRateButton(){
     updateEvidenceUsage(field,active.rating,field.dataset.key);
   }
 }
-function showRateArchive(record){
-  const key=supplierKey(record.supplier),scope=supplierScope(record);
-  const supplier=suppliers.find(s=>s.scope===scope&&supplierKey(s.name)===key);
-  const sid=record._supplierId||supplier?.id,root=$('scoreArchiveBody');
+let rateRequest=0;
+async function showRateArchive(record){
+  const scope=supplierScope(record),root=$('scoreArchiveBody'),token=++rateRequest;
   $('scoreArchive').hidden=false;
-  if(!archivedArrivals){
-    const {element}=SupplierDetail,header=element('header');
-    header.append(element('h1',record.supplier),element('p',serviceOffline?'联网后显示供应商档案':'正在读取供应商档案…','sub'));
-    root.replaceChildren(header);return;
+  root.textContent='正在读取供应商档案…';
+  try{
+    const sid=record._archiveBody?.supplier===record.supplier&&record._supplierId||
+      (await Session.directory(record.supplier)).exact?.id;
+    const group=sid?await SupplierDetail.groupPage(sid):{name:record.supplier,scope,records:[],total:0};
+    if(token!==rateRequest||record!==active)return;
+    group.records=[{...record,rating:record._rateBase},...group.records.filter(r=>r.id!==record.id)];
+    SupplierDetail.render(root,group,record.id,viewPhoto,(img,r,p)=>{
+      if(r.id===record.id)ratingThumbnail(img,record,r,p);else showThumbnail(img,r.id,p.remoteId||p.id);
+    });
+  }catch{
+    if(token===rateRequest)root.replaceChildren(button('联网后重试读取供方档案',()=>showRateArchive(record)));
   }
-  const list=[{...record,rating:record._rateBase}];
-  for(const {record:saved,supplierId} of archivedArrivals.values()){
-    const matches=sid!=null&&supplierId!=null?String(sid)===String(supplierId):
-      supplierKey(saved.supplier)===key&&supplierScope(saved)===scope;
-    if(saved.id!==record.id&&matches)list.push(saved);
-  }
-  SupplierDetail.render(root,{id:sid,name:record.supplier,scope,records:list},record.id,viewPhoto,(img,r,p)=>{
-    if(r.id===record.id)ratingThumbnail(img,record,r,p);else showThumbnail(img,r.id,p.remoteId||p.id);
-  });
 }
 function scoreStep(label,delta,action){
   const step=button('',action);
@@ -364,8 +362,8 @@ function drawRating(){
   $('summaryLabel').textContent=stats.missing?'已评小计':'本次总分';
   $('summaryPoints').textContent=stats.missing===fields.length?'—':stats.subtotal;
   $('summaryMax').textContent=`/ ${fields.reduce((sum,f)=>sum+f.max,0)}`;
-  $('resultTitle').textContent=confirmed?(r.passed?'合格':'不合格'):correction?'修改待保存':stats.missing?`${stats.missing} 项待补评`:final?'待提交':'待确认';
-  $('resultTitle').className=confirmed?(r.passed?'pass':'fail'):'';
+  $('resultTitle').textContent=confirmed?(r.passed==null?'标准待核':r.passed?'合格':'不合格'):correction?'修改待保存':stats.missing?`${stats.missing} 项待补评`:final?'待提交':'待确认';
+  $('resultTitle').className=confirmed&&r.passed!=null?(r.passed?'pass':'fail'):'';
   $('resultBack').disabled=submitting||(final&&pending);
   $('resultMeta').textContent=[r.factory||Session.factory,r.scorer,r.date].filter(Boolean).join(' · ');
   const deducted=fields.filter(f=>r.items[f.key].score!==null&&r.items[f.key].score<f.max);

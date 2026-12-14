@@ -33,6 +33,7 @@ export function entryNote(module: EnterpriseModule, department?: string) {
     return module.owner === '供应商协同' ? '本供应商订单 · 印刷资料核对' : '纸箱采购 · 客人原件与排版核对'
   if (module.id === 'inspection-operations' && department === 'qa') return '质量部协同 · 验货审核与报表'
   if (module.id === 'inspection-operations') return '业务部协同 · 客排期暂未接通'
+  if (module.id === 'supplier-quality') return 'IQC · 查看来料评分与供应商档案'
   if (module.id === 'carton-mark-check') return '按纸箱部确认的 PDF 核对现场箱唛照片'
   return module.owner
 }

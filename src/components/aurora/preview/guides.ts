@@ -63,6 +63,15 @@ const guides: Record<string, Guide> = {
       [FileCheck2, '审核与报表', '按权限审核验货记录，查看汇总报表。', '复核记录与报表'],
     ],
   },
+  'supplier-quality': {
+    color: '#006f62',
+    title: '跟踪每批来料的验货结果',
+    features: [
+      [Camera, '来料登记', '在手机上选择供应商，拍摄来料单。', '登记供应商和来料单'],
+      [ClipboardCheck, '现场评分', '记录问题、标注照片，完成本次评分。', '记录问题并评分'],
+      [ChartColumn, '供应商档案', '在看板查看近期评分，追溯异常批次。', '查看评分与异常批次'],
+    ],
+  },
   'carton-mark-check': {
     color: '#a3520b',
     title: '对照打印原稿，逐项核验箱唛',

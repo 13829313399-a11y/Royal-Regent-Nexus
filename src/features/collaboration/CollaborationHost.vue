@@ -37,6 +37,7 @@ const excludedPages = new Set([
   'change-password',
   'forbidden',
   'material-handover-external',
+  'supplier-quality',
 ])
 const privatePage = computed(
   () =>

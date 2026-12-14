@@ -3,6 +3,7 @@ const paths = {
   back:'m14 5-7 7 7 7', right:'m9 5 7 7-7 7',
   refresh:'M20 5v5h-5M19.5 10a8 8 0 1 0 0 5',
   search:'M16.5 10a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0 M15 15l5 5',
+  calendar:'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7 3v4m10-4v4M3 10h18',
   filter:'M3 7h9m4 0h5M3 17h3m4 0h11 M12 4v6M8 14v6',
   folder:'M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M3 10h18',
   photo:'M3 5h18v15H3z M3 17l5-6 5 5 3-3 5 5 M16 9h1',

@@ -10,6 +10,7 @@
   <header class="topbar" id="tools" hidden>
     <div class="topbar-inner">
       <div class="top-left">
+        <a data-iqc-return hidden target="_top" aria-label="返回本厂 QC 部">‹ QC 部</a>
         <a class="round back" id="up" data-route aria-label="返回"></a>
         <a id="wordmark" class="brand" data-route href="?view=overview">供应商质量看板</a>
       </div>
@@ -23,7 +24,7 @@
   </header>
   <div class="sheet">
     <main id="content" tabindex="-1" aria-busy="true"><p class="notice" role="status">正在连接查阅服务…</p></main>
-    <footer class="session-foot"><span id="environment">供应商质量看板</span><button id="logout" hidden>退出查阅</button></footer>
+    <footer class="session-foot"><span id="environment">供应商质量看板</span><span data-iqc-scope></span><button id="logout" hidden>退出查阅</button></footer>
   </div>
   <script src="./vendor/qc-photo-shapes.js" defer></script><script type="module" src="./app.js"></script>
 </body></html>

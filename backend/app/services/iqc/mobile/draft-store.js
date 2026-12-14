@@ -165,22 +165,54 @@ const DraftStore = (() => {
       };
     });
   }
-  return {save,branch,freeArchived,adopt,
+  // Commit the cursor and its pending invalidations together. Reject stale tab writes.
+  function checkpoint(space,previous,next){
+    return transaction(['settings'],'readwrite',(tx,done,abort)=>{
+      const store=tx.objectStore('settings'),key=[space,'sync-v2'],request=store.get(key);
+      request.onsuccess=()=>{
+        if(request.result?.cursor!==previous){abort(Error('另一窗口已刷新，请重试'));return}
+        store.put(next,key);
+      };
+    });
+  }
+  function discard(space,{id,_branch:tab,_branchRev,_localRev}){
+    return transaction(['documents','branches','photos','settings'],'readwrite',(tx,done,abort)=>{
+      const key=[space,id],docs=tx.objectStore('documents'),copies=tx.objectStore('branches');
+      const photos=tx.objectStore('photos'),store=tab?copies:docs,target=tab?[...key,tab]:key;
+      const get=store.get(target);
+      get.onsuccess=()=>{
+        const current=get.result;
+        if(current&&(tab?current._branchRev!==_branchRev:current._localRev!==_localRev)){
+          abort(Error('另一窗口已修改这笔草稿，请刷新后核对'));return;
+        }
+        store.delete(target);
+        // Copies may still read the main version's images as their fallback.
+        const main=docs.count(key),remaining=copies.count(range(key));
+        remaining.onsuccess=()=>{
+          if(!main.result&&!remaining.result){photos.delete(range(key));return}
+          if(!tab)return;
+          const cursor=photos.openKeyCursor(range(key));
+          cursor.onsuccess=()=>{
+            const item=cursor.result;if(!item)return;
+            if(item.key[3]===tab)photos.delete(item.key);
+            item.continue();
+          };
+        };
+        const settings=tx.objectStore('settings'),last=settings.get([space,'last']);
+        last.onsuccess=()=>{
+          const saved=last.result;
+          if((!tab&&saved===id)||(saved?.id===id&&saved.copy===tab))settings.delete([space,'last']);
+        };
+      };
+    });
+  }
+  return {save,branch,freeArchived,adopt,checkpoint,discard,
     hydrate:(space,rid,pid,data)=>transaction(['photos'],'readwrite',tx=>{
       const store=tx.objectStore('photos'),key=[space,rid,pid],req=store.count(key);
       req.onsuccess=()=>{if(!req.result)store.put(data,key)};
     }),
     list:space=>read('documents',range([space]),true),
     branches:space=>read('branches',range([space]),true),
-    removeBranch:(space,id,tab,rev)=>transaction(['branches','photos'],'readwrite',(tx,done,abort)=>{
-      const store=tx.objectStore('branches'),key=[space,id,tab],req=store.get(key);
-      req.onsuccess=()=>{
-        if(req.result?._branchRev!==rev){abort(Error('保留版本已改变，请重新读取'));return}
-        store.delete(key);
-        const cursor=tx.objectStore('photos').openCursor(range([space,id]));
-        cursor.onsuccess=()=>{const item=cursor.result;if(item){if(item.key[3]===tab)item.delete();item.continue()}};
-      };
-    }),
     file:async(space,rid,pid,tab)=>(tab&&await read('photos',[space,rid,pid,tab]))||read('photos',[space,rid,pid]),
     legacyFile:id=>read('files',id),
     setting:(space,key)=>read('settings',[space,key]),
