@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { routeLocationKey, routerKey, RouterLink, type LocationQueryRaw } from 'vue-router'
-import { ChevronRight } from '@lucide/vue'
+import { ChevronRight, LayoutDashboard } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import CuttingTaskBoard from './CuttingTaskBoard.vue'
 import CuttingVisualCard from './CuttingVisualCard.vue'
@@ -141,7 +141,11 @@ watchCuttingWorkspace(()=>void load())
 </script>
 <template>
   <section class="cutting-page cutting-review-page cutting-workbench">
-    <header class="cutting-page-heading"><div><h1>生产工作台</h1><p>订单进度、生产排期与每日记录，一处办理。</p></div></header>
+    <header class="cutting-workspace-heading">
+      <LayoutDashboard aria-hidden="true" />
+      <h1 data-route-motion-anchor>生产工作台</h1>
+      <span class="cutting-muted">业务日期 {{day}}</span>
+    </header>
     <CuttingWorkViews active="daily" />
     <div v-if="failedTarget!==undefined||error" class="cutting-error">
       <p v-if="error" role="alert">{{result?'刷新失败，仍显示上次结果，请检查连接后重试。':error}}</p>
@@ -152,7 +156,8 @@ watchCuttingWorkspace(()=>void load())
     <template v-if="access?.enabled&&access.orders_schema_ready">
       <div class="cutting-workbench-body">
       <CuttingTaskBoard cards reporting actionable :permissions="access.permissions" @loaded-query="taskLoaded" />
-      <section aria-label="订单进度" class="cutting-workbench-orders">
+      <section aria-labelledby="cutting-order-progress" class="cutting-workbench-orders cutting-workbench-panel">
+        <h2 id="cutting-order-progress" ref="resultTitle" tabindex="-1" class="cutting-workbench-panel-title">订单进度</h2>
         <nav ref="summaryCards" class="cutting-workbench-summary" aria-label="订单排期汇总">
           <RouterLink v-for="(label,bucket) in scheduleBuckets" :key="bucket" :to="orderGroup(bucket)" custom v-slot="{href}">
             <a :href="href" :data-schedule-bucket="bucket" :class="{'cutting-workbench-pending':bucket==='unscheduled'}" @click="openOrderGroup(bucket,$event)">
@@ -162,7 +167,7 @@ watchCuttingWorkspace(()=>void load())
             </a>
           </RouterLink>
         </nav>
-        <div class="cutting-card-section-heading"><h2 ref="resultTitle" tabindex="-1">订单进度</h2><form class="order-toolbar" @submit.prevent="load(true,$event)"><label :for="id">订单／货号<input :id="id" v-model="query" name="workbench_order_q" maxlength="80" /></label><Button type="submit" :disabled="busy">查询订单</Button></form><RouterLink class="cutting-detail-link" :to="{path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY}}">全部订单 →</RouterLink></div>
+        <div class="cutting-card-section-heading"><form class="order-toolbar" @submit.prevent="load(true,$event)"><label :for="id">订单／货号<input :id="id" v-model="query" name="workbench_order_q" maxlength="80" /></label><Button type="submit" :disabled="busy">查询订单</Button></form><RouterLink class="cutting-detail-link" :to="{path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY}}">全部订单 →</RouterLink></div>
         <p v-if="busy" role="status">{{result?'正在刷新订单进度，仍显示上次结果…':'正在读取订单进度…'}}</p>
         <p v-if="readAt" class="cutting-muted">已应用：订单／货号 {{applied||'全部'}} · 取数时间：<time :datetime="readAt">{{closingReadTime(readAt)}}</time></p>
         <p v-if="query!==applied" role="status" class="cutting-muted">订单筛选尚未应用。</p>

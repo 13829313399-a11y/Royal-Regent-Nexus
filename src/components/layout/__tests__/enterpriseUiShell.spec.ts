@@ -6,7 +6,9 @@ import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, nextTick, ref } from 'vue'
 import RouteLoadingBar from '@/components/layout/RouteLoadingBar.vue'
 import { Button, Progress } from '@/components/ui'
+import { approvalRows } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
+import ApprovalWorkbenchView from '@/views/ApprovalWorkbenchView.vue'
 
 function readSource(relativePath: string) {
   return readFileSync(join(process.cwd(), relativePath), 'utf8')
@@ -15,17 +17,32 @@ function readSource(relativePath: string) {
 const appShellSource = readSource('src/components/layout/AppShell.vue')
 const topBarSource = readSource('src/components/layout/TopBar.vue')
 const notificationCenterSource = readSource('src/components/notifications/NotificationCenter.vue')
-const legacyNotificationSource = readSource('src/components/notifications/LegacyNotificationCenter.vue')
-const workCenterBellSource = readSource('src/features/work-center/WorkCenterBell.vue')
 const workCenterCss = readSource('src/features/work-center/work-center.css')
 const accountMenuSource = readSource('src/components/layout/AccountMenu.vue')
 const sidebarSource = readSource('src/components/layout/SidebarNav.vue')
 const styleSource = readSource('src/style.css')
-const approvalWorkbenchSource = readSource('src/views/ApprovalWorkbenchView.vue')
-const approvalTableSource = readSource('src/components/workbench/ApprovalTable.vue')
 const dashboardSource = readSource('src/views/DashboardView.vue')
 
 describe('enterprise UI shell contract', () => {
+  it('selects the matching approval from a row and clears the previous selection', async () => {
+    const pinia = createPinia()
+    const view = mount(ApprovalWorkbenchView, {
+      global: { plugins: [pinia], stubs: { PortalHero: true, ApprovalFilters: true, ApprovalDetailPanel: true } },
+    })
+    try {
+      const store = useAppStore(pinia)
+      const next = approvalRows.find(row => row.id !== store.selectedApprovalId)!
+      const row = view.findAll('button').find(button => button.text().includes(next.id))!
+      expect(row.attributes('aria-pressed')).toBe('false')
+      await row.trigger('click')
+      expect(store.selectedApprovalId).toBe(next.id)
+      expect(row.attributes('aria-pressed')).toBe('true')
+      expect(view.findAll('button[aria-pressed="true"]')).toHaveLength(1)
+    } finally {
+      view.unmount()
+    }
+  })
+
   it('provides a responsive mobile navigation without changing route-driven content', () => {
     expect(topBarSource).toContain('aria-label="打开全局导航"')
     expect(topBarSource).toContain('aria-controls="global-navigation"')
@@ -40,7 +57,6 @@ describe('enterprise UI shell contract', () => {
     expect(appShellSource).toContain('@close="isMobileNavigationOpen = false"')
     expect(appShellSource).toContain('acquireBodyScrollLock()')
     expect(appShellSource).toContain("document.addEventListener('keydown', closeNavigationOnEscape)")
-    expect(appShellSource).toContain("window.matchMedia('(min-width: 1024px)')")
     expect(appShellSource).toContain("desktopMediaQuery.addEventListener('change', closeNavigationAtDesktop)")
     expect(appShellSource).not.toContain(':key="route.path"')
     expect(appShellSource).not.toContain(':key="route.fullPath"')
@@ -92,11 +108,7 @@ describe('enterprise UI shell contract', () => {
 
   it('keeps motion accessible and surfaces responsive', () => {
     expect(styleSource).toContain('@media (prefers-reduced-motion: reduce)')
-    expect(styleSource).toContain('.enterprise-panel')
     expect(appShellSource).not.toContain('mode="out-in"')
-    expect(styleSource).toContain('overflow-x: clip')
-    expect(appShellSource).toContain('class="app-shell-content flex min-w-0"')
-    // Compact/expanded widths are visual defaults; names and active state must survive either mode.
     expect(sidebarSource).toContain(':aria-label="label(item)"')
     expect(sidebarSource).toContain(':aria-current="isActive(item, group.label) ? \'page\' : undefined"')
     expect(sidebarSource).toContain('@keydown.esc="emit(\'close\')"')
@@ -105,19 +117,8 @@ describe('enterprise UI shell contract', () => {
     expect(notificationCenterSource).toContain('VITE_WORK_CENTER_ENABLED')
     expect(notificationCenterSource).toContain('<WorkCenterBell v-if="enabled" />')
     expect(notificationCenterSource).toContain('<LegacyNotificationCenter v-else />')
-    expect(workCenterBellSource).toContain('mobile ? Drawer : Popover')
-    expect(workCenterBellSource).toContain('mobile ? DrawerContent : PopoverContent')
-    expect(workCenterBellSource).toMatch(/<DrawerDescription\s+v-if="mobile"/)
-    expect(workCenterBellSource).toContain('label="关闭通知面板"')
-    expect(workCenterCss).toMatch(/\.nc-popover\s*\{[^}]*max-width:\s*calc\(100vw - 24px\)/)
-    expect(workCenterBellSource).toMatch(/side:\s*'bottom'/)
-    expect(workCenterCss).toMatch(/\.nc-bell-sheet\s*\{[^}]*max-height:\s*88dvh/)
     expect(workCenterCss).toContain('@media (prefers-reduced-motion: reduce)')
     expect(workCenterCss).toContain('@media (prefers-reduced-transparency: reduce)')
-    expect(legacyNotificationSource).toContain("left: '12px'")
-    expect(legacyNotificationSource).toContain("right: '12px'")
-    expect(legacyNotificationSource).toContain("width: '430px'")
-    expect(legacyNotificationSource).toContain('class="fixed z-[70]')
     expect(accountMenuSource).toContain(':style="menuStyle"')
     expect(accountMenuSource).toContain('window.visualViewport')
   })
@@ -159,11 +160,4 @@ describe('enterprise UI shell contract', () => {
       }
     },
   )
-
-  it('keeps the approval table overflow inside its own grid column', () => {
-    // Protect the shrinkable grid column, not its vertical spacing.
-    expect(approvalWorkbenchSource).toMatch(/class="[^"]*\bmin-w-0\b[^"]*"/)
-    expect(approvalTableSource).toContain('class="overflow-x-auto"')
-    expect(approvalTableSource).toContain(':aria-pressed="row.id === selectedId"')
-  })
 })

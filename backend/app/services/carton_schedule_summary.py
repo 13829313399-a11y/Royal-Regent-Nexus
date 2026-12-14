@@ -469,6 +469,15 @@ class Item:
             and (not (filters.date_from or filters.date_to) or bool(self.filter_date(filters)))
         )
 
+    @property
+    def supplier_send_candidate(self):
+        # Only an unambiguous, pending demand can offer the existing confirmation dialog.
+        row = self.source.row
+        return (row.get("schedule_section") == "PENDING" and self.queue == "ATTENTION"
+                and not (self.needs_attention or self.review or self.marked or self.source.problem)
+                and len(self.orders) == 1 and self.orders[0]["status"] == "CONFIRMED"
+                and self.orders[0]["customer_code"] == EffectiveSchedule.customer_code(row))
+
     def response(self, batch_count=0):
         source, row = self.source, self.source.row
         return dict(factory_id=source.batch.factory_id, batch_id=source.batch.id, source_sheet=point(row)[0],
@@ -481,6 +490,7 @@ class Item:
                     customer_due_date=row.get("customer_due_date") or row.get("source_customer_due_date"),
                     queue=self.queue, label=self.label, changes=list(self.changes), can_order=self.can_order, can_review=self.review,
                     manual_ordered=self.marked, review_fingerprint=self.review_fingerprint,
+                    supplier_send_candidate=self.supplier_send_candidate,
                     batch_orderable=not self.batch_exclusion,
                     same_item_batch_count=batch_count,
                     has_inner_box=self.batch_group[2] if self.batch_group else None,
@@ -646,7 +656,7 @@ def summary_version(effective, context, items):
     for start in range(0, len(items), 512):
         rows = [
             (item.source.batch.id, point(item.source.row), item.queue, item.label, item.can_order,
-             item.review, item.review_fingerprint, item.marked, item.needs_attention, item.customer_label,
+             item.review, item.review_fingerprint, item.marked, item.needs_attention, item.supplier_send_candidate, item.customer_label,
              tuple((order["order_no"], order["status"]) for order in item.orders) if item.orders else (),
              item.source.fields, item.fold_protected, item.review_fields, item.mother_hint,
              tuple((member.source.batch.id, point(member.source.row)) for member in item.folded))

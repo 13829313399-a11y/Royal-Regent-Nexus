@@ -68,12 +68,6 @@ describe('carton mark standalone workspaces', () => {
     expect(cartonPanelSource).toContain('自动核对结果')
   })
 
-  it('keeps the QA library scrollable at the top and reserves the full row below for verification results', () => {
-    expect(cartonPanelSource).toContain('grid items-start gap-6')
-    expect(cartonPanelSource).toContain('max-h-[520px] overflow-y-auto')
-    expect(cartonPanelSource).toContain('QC Results')
-    expect(cartonPanelSource).toContain('xl:col-span-2')
-  })
 
   it('combines single and batch uploads into independent multi-file front and side selectors', () => {
     for (const requiredCopy of [

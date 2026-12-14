@@ -119,7 +119,8 @@ describe('authenticated factory context with real navigation guards', () => {
   })
 
   it('keeps a collaboration URL intact without reapplying its stale factory on refresh', async () => {
-    const capabilities = vi.spyOn(collaborationApi, 'get').mockResolvedValue({ eligible: true, enabled: true })
+    useAuthStore().applySession({...user('huakang-a'), internal_member: true})
+    const capabilities = vi.spyOn(collaborationApi, 'get')
     try {
       await router.replace('/people?factory=huakang-a&org_unit_id=huakang-a')
       const app = useAppStore()
@@ -127,6 +128,7 @@ describe('authenticated factory context with real navigation guards', () => {
       await refreshAndRevalidateAuthorization(useAuthStore(), router)
       expect(router.currentRoute.value.fullPath).toBe('/people?factory=huakang-a&org_unit_id=huakang-a')
       expect(app.activeFactoryId).toBe('huakang-b')
+      expect(capabilities).not.toHaveBeenCalled()
     } finally { capabilities.mockRestore() }
   })
 

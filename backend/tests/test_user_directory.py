@@ -132,7 +132,7 @@ def test_directory_whitelists_fields_excludes_inactive_and_applies_fallbacks(
         members = response.json()["items"]
         active = next(item for item in members if item["id"] == "member-active")
         assert set(active) == {
-            "org_unit_id", "org_name", "org_kind", "self_profile", "actions", "is_contact",
+            "org_unit_id", "org_name", "org_kind", "self_profile", "actions", "is_contact", "additional_assignment_count",
             "id",
             "display_name",
             "position",
@@ -145,7 +145,7 @@ def test_directory_whitelists_fields_excludes_inactive_and_applies_fallbacks(
         assert active == {
             "org_unit_id": "", "org_name": "未登记组织", "org_kind": "unknown",
             "self_profile": {}, "actions": {"can_message": False, "can_appreciate": False}, "is_contact": False,
-            "id": "member-active",
+            "id": "member-active", "additional_assignment_count": 0,
             "display_name": "未命名成员",
             "position": "职位待完善",
             "primary_factory_id": "未确认厂区",
@@ -370,6 +370,5 @@ def test_summary_is_fixed_query_count_without_per_member_lookup(monkeypatch):
 
         assert summary.total_members >= 3
         assert len(summary.preview_members) <= 6
-        # Fourteen bounded IAM provenance reads replace active-only visibility;
-        # counts and online preview remain two SQL queries, with no per-user load.
-        assert len(statements) == 16
+        # Five bounded membership reads plus state counts and online preview.
+        assert len(statements) <= 7

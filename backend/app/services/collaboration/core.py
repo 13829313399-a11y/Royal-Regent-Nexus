@@ -192,20 +192,23 @@ def unread(db, cid, who, through):
         Message.sender_user_id != who[0], Message.retracted_at.is_(None), Message.message_seq > through)) or 0
 
 
-def conversation_out(db, user, conv):
-    return conversation_batch(db, user, [conv])[0]
+def conversation_out(db, user, conv, *, include_profile=False):
+    return conversation_batch(db, user, [conv], include_profile=include_profile)[0]
 
 
-def conversation_batch(db, user, rows):
+def conversation_batch(db, user, rows, *, include_profile=False):
     if not rows:
         return []
     who = identity(user)
     ids = [c.id for c in rows]
     peer_ids = {peer_identity(c, who)[0] for c in rows}
-    members = {(m.conversation_id, m.user_id, m.epoch): m for m in db.scalars(select(ConversationMember).where(ConversationMember.conversation_id.in_(ids)))}
-    people = {p.id: p for p in db.scalars(select(AuthUser).where(AuthUser.id.in_(peer_ids)))}
-    profiles = {p.user_id: p for p in db.scalars(select(EmployeeProfile).where(EmployeeProfile.user_id.in_(peer_ids)))}
-    prefs = {(p.user_id, p.epoch): p.values for p in db.scalars(select(MemberPreferences).where(MemberPreferences.user_id.in_(peer_ids)))}
+    from app.services.directory import conversation_members
+    people = conversation_members(db, peer_ids)
+    participant_rows = db.execute(select(ConversationMember, MemberPreferences).outerjoin(MemberPreferences,
+        (MemberPreferences.user_id == ConversationMember.user_id) & (MemberPreferences.epoch == ConversationMember.epoch)
+    ).where(ConversationMember.conversation_id.in_(ids)))
+    members = {(m.conversation_id, m.user_id, m.epoch): (m, pref.values if pref else {})
+               for m, pref in participant_rows}
     latest = {m.conversation_id: m for m in db.scalars(select(Message).join(DirectConversation,
         and_(DirectConversation.id == Message.conversation_id, DirectConversation.last_message_seq == Message.message_seq)).where(Message.conversation_id.in_(ids)))}
     unread_counts = dict(db.execute(select(Message.conversation_id, func.count()).join(ConversationMember,
@@ -215,13 +218,22 @@ def conversation_batch(db, user, rows):
     context = message_context(db, list(latest.values()))
     result = []
     for conv in rows:
-        member = members[(conv.id, *who)]
+        member, _ = members[(conv.id, *who)]
         peer_id, peer_epoch = peer_identity(conv, who)
-        person, profile = people.get(peer_id), profiles.get(peer_id)
-        available = bool(person and person.status == "active" and (profile.employment_epoch if profile else 1) == peer_epoch and (not profile or profile.employment_status != "left"))
-        peer_member = members[(conv.id, peer_id, peer_epoch)]
-        receipt = prefs.get((peer_id, peer_epoch), {}).get("read_receipts_enabled", DEFAULT_PREFERENCES["read_receipts_enabled"])
-        result.append(dict(id=conv.id, peer=dict(id=peer_id, display_name=person.display_name if person else "成员不可用", available=available),
+        epoch, person, assignments = people.get(peer_id, (None, None, None))
+        available = epoch == peer_epoch and assignments is not None
+        peer = dict(id=peer_id, display_name=person.display_name if person else "成员不可用", available=available,
+                    avatar_url="", presence_state=None, org_unit_id="", org_name="", primary_department="", position="")
+        if available:
+            peer.update(person.model_dump(include={"avatar_url", "presence_state", "org_unit_id", "org_name",
+                                                   "primary_department", "position", "primary_factory_id"}))
+            if include_profile:
+                peer["additional_assignments"] = [
+                    {"org_name": org.name, "department": assignment.department_code, "position": assignment.official_position_title}
+                    for assignment, org in assignments if not assignment.is_primary]
+        peer_member, peer_prefs = members[(conv.id, peer_id, peer_epoch)]
+        receipt = peer_prefs.get("read_receipts_enabled", DEFAULT_PREFERENCES["read_receipts_enabled"])
+        result.append(dict(id=conv.id, peer=peer,
             last_message_seq=conv.last_message_seq, revision=conv.revision, updated_at=conv.updated_at,
             last_read_seq=member.last_read_seq, unread=unread_counts.get(conv.id, 0), mute_until=member.mute_until,
             pin_order=member.pin_order, archived_at=member.archived_at, version=member.version,
@@ -230,11 +242,21 @@ def conversation_batch(db, user, rows):
     return result
 
 
-def conversations(db, user, before=None, limit=30, include_archived=False):
+def conversations(db, user, before=None, limit=30, include_archived=False, *, q='', view='all'):
     who = identity(user)
     query = select(DirectConversation).join(ConversationMember).where(ConversationMember.user_id == who[0], ConversationMember.epoch == who[1])
-    if not include_archived:
+    if view == "archived":
+        query = query.where(ConversationMember.archived_at.is_not(None))
+    elif not include_archived or view == "unread":
         query = query.where(ConversationMember.archived_at.is_(None))
+    if view == "unread":
+        query = query.where(select(Message.id).where(Message.conversation_id == DirectConversation.id,
+            Message.sender_user_id != who[0], Message.retracted_at.is_(None),
+            Message.message_seq > ConversationMember.last_read_seq).exists())
+    if q.strip():
+        query = query.join(AuthUser, and_(AuthUser.id != who[0], or_(
+            AuthUser.id == DirectConversation.low_user_id, AuthUser.id == DirectConversation.high_user_id
+        ))).where(func.lower(AuthUser.display_name).contains(q.strip().lower(), autoescape=True))
     if before:
         pin, updated, cid = page_position(before, 3)
         query = query.where(or_(ConversationMember.pin_order < pin,

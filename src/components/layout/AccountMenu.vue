@@ -400,8 +400,8 @@ onBeforeUnmount(() => {
 
         <div class="space-y-1 p-2">
           <RouterLink to="/account/position" class="flex min-h-11 items-center gap-2 rounded-lg px-2.5 text-sm font-semibold text-teal-800" @click="isMenuOpen = false"><BriefcaseBusiness class="size-4" />我的岗位与权限</RouterLink>
-          <RouterLink v-if="messaging.ready" to="/me" class="flex h-10 items-center gap-2 rounded-lg bg-teal-50 px-2.5 text-sm font-semibold text-teal-800" @click="isMenuOpen = false"><UserRound class="size-4" />我的空间</RouterLink>
-          <RouterLink v-if="messaging.ready" to="/messages" class="flex h-10 items-center gap-2 rounded-lg px-2.5 text-sm text-slate-700" @click="isMenuOpen = false">私信 <span v-if="messaging.unread">{{ messaging.unread }} 未读</span></RouterLink>
+          <RouterLink v-if="messaging.canViewDirectory" to="/me" class="flex h-10 items-center gap-2 rounded-lg bg-teal-50 px-2.5 text-sm font-semibold text-teal-800" @click="isMenuOpen = false"><UserRound class="size-4" />我的空间</RouterLink>
+          <RouterLink v-if="messaging.canViewDirectory" :to="messaging.ready ? '/messages' : '/people'" class="flex h-10 items-center gap-2 rounded-lg px-2.5 text-sm text-slate-700" @click="isMenuOpen = false">{{ messaging.ready ? '消息与通讯录' : '成员目录' }} <span v-if="messaging.ready && messaging.unread">{{ messaging.unread }} 未读</span></RouterLink>
           <button
             type="button"
             class="flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-[12px] font-semibold text-slate-700 transition hover:bg-teal-50 hover:text-teal-800"

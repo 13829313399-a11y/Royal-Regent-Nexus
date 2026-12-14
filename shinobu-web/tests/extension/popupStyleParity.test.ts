@@ -11,21 +11,31 @@ function declarationsFor(selector: string): string {
   return match?.[1].replace(/\s+/gu, ' ').trim() ?? '';
 }
 
+function dimension(rule: string, property: 'height' | 'width') {
+  const value = rule.split(';').map(item => item.trim()).find(item => item.startsWith(property + ':'));
+  const size = value?.slice(property.length + 1).trim();
+  expect(size).toBeTruthy();
+  expect(size).not.toMatch(/^0(?:[a-z%]+)?$/iu);
+  return size;
+}
+
 describe('popup browser style parity', () => {
   it('neutralizes Firefox native range styling behind the custom thinking slider', () => {
     const track = declarationsFor('.thinking-slider::-moz-range-track');
-    expect(track).toContain('height: 16px');
+    const webkitTrack = declarationsFor('.thinking-slider::-webkit-slider-runnable-track');
+    expect(dimension(track, 'height')).toBe(dimension(webkitTrack, 'height'));
     expect(track).toContain('border: 0');
     expect(track).toContain('background: transparent');
 
     const progress = declarationsFor('.thinking-slider::-moz-range-progress');
-    expect(progress).toContain('height: 16px');
+    expect(dimension(progress, 'height')).toBe(dimension(track, 'height'));
     expect(progress).toContain('border: 0');
     expect(progress).toContain('background: transparent');
 
     const thumb = declarationsFor('.thinking-slider::-moz-range-thumb');
-    expect(thumb).toContain('width: 20px');
-    expect(thumb).toContain('height: 20px');
+    const webkitThumb = declarationsFor('.thinking-slider::-webkit-slider-thumb');
+    expect(dimension(thumb, 'width')).toBe(dimension(webkitThumb, 'width'));
+    expect(dimension(thumb, 'height')).toBe(dimension(webkitThumb, 'height'));
     expect(thumb).toContain('border: 0');
     expect(thumb).toContain('background: transparent');
     expect(thumb).toContain('opacity: 0');

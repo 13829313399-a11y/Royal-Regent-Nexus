@@ -9,8 +9,7 @@ import { Menu, Search } from '@lucide/vue'
 import { useRoute, useRouter } from 'vue-router'
 import { factoryContexts, type FactoryContextId } from '@/data/enterpriseMock'
 import AccountMenu from '@/components/layout/AccountMenu.vue'
-import MessageEntry from '@/features/collaboration/MessageEntry.vue'
-import MemberDirectoryEntry from '@/components/directory/MemberDirectoryEntry.vue'
+import CollaborationEntry from '@/features/collaboration/CollaborationEntry.vue'
 import NotificationCenter from '@/components/notifications/NotificationCenter.vue'
 import RouteLoadingBar from '@/components/aurora/chrome/RouteLight.vue'
 import { useAppStore } from '@/stores/app'
@@ -177,10 +176,7 @@ watch(
       </div>
 
       <div data-testid="topbar-member-directory-slot" class="ml-auto shrink-0 lg:ml-0">
-        <MemberDirectoryEntry
-          :current-factory-id="appStore.activeFactoryId"
-          :current-department="appStore.activeDepartmentId"
-        />
+        <CollaborationEntry />
       </div>
 
       <div
@@ -236,7 +232,6 @@ watch(
         </select></label
       >
       <NotificationCenter />
-      <MessageEntry />
       <AccountMenu />
     </div>
     <RouteLoadingBar />

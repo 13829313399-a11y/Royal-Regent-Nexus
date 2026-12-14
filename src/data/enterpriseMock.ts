@@ -508,6 +508,7 @@ export const navigationGroups: NavigationGroup[] = [
   {
     label: 'CROSS FACTORY',
     items: [
+      { label: '消息与通讯录', to: '/messages', icon: Users },
       ...(import.meta.env.VITE_WORK_CENTER_ENABLED !== 'false'
         ? [{ label: '事项工作台', to: '/notifications', icon: Inbox }]
         : []),

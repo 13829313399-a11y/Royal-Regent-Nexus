@@ -31,7 +31,8 @@ describe('cutting read-only workspaces',()=>{
     await flushPromises()
     const links=(label:string)=>wrapper.findAll('a').filter(a=>a.text()===label).map(a=>router.resolve(a.attributes('href')!))
     const reports=links('查看日报')
-    expect(reports).toHaveLength(2)
+    expect(reports).toHaveLength(1)
+    expect(wrapper.text()).toContain('日报草稿未生效')
     for(const report of reports){
       expect(report.path).toBe('/modules/production/cutting/reporting')
       expect(report.query).toMatchObject({factory:'huakang-c',line_id:'line-1',day:'2026-10-10',task_day:'2026-10-10',
@@ -48,7 +49,7 @@ describe('cutting read-only workspaces',()=>{
     expect(links('查看排期')).toHaveLength(1)
 
     await wrapper.setProps({permissions:['read','plan_write']})
-    expect(links('查看日报')).toHaveLength(2)
+    expect(links('查看日报')).toHaveLength(1)
     expect(links('核定执行条件')).toHaveLength(1)
   })
 
@@ -58,7 +59,7 @@ describe('cutting read-only workspaces',()=>{
       base,{...base,task_id:'stale',historical:true,reasons:['计划依据已变更']},
       {...base,task_id:'history',historical:true,reasons:[]},
     ]})
-    wrapper=mount(TaskBoard,{props:{reporting:true,cards:true,actionable:true},global:{plugins:[router]}});await flushPromises()
+    wrapper=mount(TaskBoard,{props:{reporting:true,cards:true,actionable:true,permissions:['read','acceptance_write','plan_write']},global:{plugins:[router]}});await flushPromises()
     await button('待验收 1').trigger('click');await flushPromises()
     expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'acceptance',page:1}))
     const link=(label:string)=>wrapper.findAll('a').find(a=>a.text()===label)!.attributes('href')
@@ -776,7 +777,7 @@ describe('cutting read-only workspaces',()=>{
 
   it('splits exception actions and retains the result day and correct reporting view',async()=>{
     vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:task.data.map(r=>({...r,reasons:['外发收回待验收','已结束业务日未填报','计划依据已变更','物料及前置条件待实际核定']}))})
-    wrapper=mount(TaskBoard,{props:{permissions:['read','report_write','plan_write']},global:{plugins:[router]}});await flushPromises()
+    wrapper=mount(TaskBoard,{props:{permissions:['read','report_write','plan_write','acceptance_write']},global:{plugins:[router]}});await flushPromises()
     await wrapper.get('input[type=date]').setValue('2026-10-19')
     const link=(name:string)=>wrapper.findAll('a').find(a=>a.text()===name)!.attributes('href')
     expect(link('收回与验收')).toContain('reporting_view=external')

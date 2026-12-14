@@ -3,9 +3,9 @@ import { computed } from 'vue'
 import type { ScheduleSummaryRow } from '@/features/carton-procurement/scheduleSummary'
 
 const props = defineProps<{
-  row: ScheduleSummaryRow; canBatch: boolean; canOrder: boolean; canMark: boolean; canReview: boolean; busy: boolean
+  row: ScheduleSummaryRow; canBatch: boolean; canOrder: boolean; canMark: boolean; canReview: boolean; canSend: boolean; busy: boolean
 }>()
-const emit = defineEmits<{ pick: [event: MouseEvent]; order: []; mark: []; review: []; source: []; linked: [event: MouseEvent] }>()
+const emit = defineEmits<{ pick: [event: MouseEvent]; order: []; send: []; mark: []; review: []; source: []; linked: [event: MouseEvent] }>()
 const action = 'inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-md px-2 text-xs font-semibold disabled:opacity-45'
 const primary = 'bg-teal-700 text-white hover:bg-teal-800'
 const secondary = 'border border-slate-200 bg-white text-slate-700 hover:border-teal-300 hover:bg-slate-50'
@@ -40,6 +40,8 @@ const blockedLabel = computed(() => {
       {{ row.queue === 'ORDERED' ? '查看原行' : row.label === '取消数量待核' ? '核对取消数量' : '核对原表' }}
     </button>
     <span v-else-if="!canMark" class="whitespace-nowrap text-xs text-slate-400">{{ blockedLabel }}</span>
+    <button v-if="canSend" type="button" :class="[action, primary]" :disabled="busy"
+      :aria-label="'发送排期订单 ' + row.contract_no + ' 给供应商'" @click="emit('send')">发给供应商</button>
     <button v-if="!canReview && canMark" type="button" :class="[action, secondary, 'w-[82px]']"
       :disabled="busy" @click="emit('mark')">标记已下单</button>
     <span v-else-if="!canReview && canOrder" aria-hidden="true" class="w-[82px] shrink-0" />

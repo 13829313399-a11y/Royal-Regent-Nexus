@@ -9,54 +9,57 @@ const entries = [
 ]
 
 describe('InternalQuoteInteractiveDonut', () => {
-  it('renders individual high-contrast slices and keeps zero values out of the ring', () => {
+  it('summarizes participating departments and keeps zero amounts in the legend only', () => {
     const wrapper = mount(InternalQuoteInteractiveDonut, {
       props: { entries, totalLabel: '部门合计', displayTotal: 10 },
     })
 
-    expect(wrapper.findAll('.donut-slice')).toHaveLength(2)
-    expect(wrapper.get('.donut-center').text()).toContain('部门合计')
-    expect(wrapper.get('.donut-center').text()).toContain('10.0000')
-    expect(wrapper.findAll('.donut-legend-row')).toHaveLength(3)
-    expect(wrapper.findAll('.donut-legend-row')[2].classes()).toContain('inactive')
+    const ring = wrapper.get('[role="img"]')
+    expect(ring.findAll('[role="button"]')).toHaveLength(2)
+    expect(ring.find('[aria-label^="喷油部"]').exists()).toBe(false)
+    expect(wrapper.get('[aria-live="polite"]').text()).toContain('部门合计')
+    expect(wrapper.get('[aria-live="polite"]').text()).toContain('10.0000')
+    const inactive = wrapper.get('[role="button"][aria-label^="喷油部"]')
+    expect(inactive.text()).toContain('未参与')
+    expect(inactive.attributes('aria-label')).toContain('0.0%')
   })
 
-  it('expands a hovered slice and shows its amount and percentage in the center', async () => {
+  it('previews a department and restores the total when the pointer leaves', async () => {
     const wrapper = mount(InternalQuoteInteractiveDonut, {
       props: { entries, totalLabel: '部门合计', displayTotal: 10 },
     })
-    const engineeringSlice = wrapper.findAll('.donut-slice')[0]
+    const engineeringSlice = wrapper.get('[role="img"] [aria-label^="工程部"]')
 
     await engineeringSlice.trigger('mouseenter')
 
-    expect(engineeringSlice.classes()).toContain('active')
-    expect(engineeringSlice.attributes('style')).not.toContain('translate(0, 0)')
-    expect(wrapper.get('.donut-center').text()).toContain('工程部')
-    expect(wrapper.get('.donut-center').text()).toContain('3.0000')
-    expect(wrapper.get('.donut-center').text()).toContain('30.0%')
+    const summary = wrapper.get('[aria-live="polite"]')
+    expect(summary.text()).toContain('工程部')
+    expect(summary.text()).toContain('3.0000')
+    expect(summary.text()).toContain('30.0%')
 
     await engineeringSlice.trigger('mouseleave')
-    expect(wrapper.get('.donut-center').text()).toContain('部门合计')
+    expect(summary.text()).toContain('部门合计')
   })
 
   it('links legend hover to its slice and supports click-to-pin details', async () => {
     const wrapper = mount(InternalQuoteInteractiveDonut, {
       props: { entries, totalLabel: '部门合计', displayTotal: 10 },
     })
-    const assemblyLegend = wrapper.findAll('.donut-legend-row')[1]
-    const assemblySlice = wrapper.findAll('.donut-slice')[1]
+    const assembly = wrapper.get('dl [aria-label^="装配部"]')
+    const engineering = wrapper.get('[role="img"] [aria-label^="工程部"]')
+    const summary = wrapper.get('[aria-live="polite"]')
+    await assembly.trigger('mouseenter')
+    expect(summary.text()).toContain('装配部')
+    expect(summary.text()).toContain('70.0%')
+    await assembly.trigger('click')
+    await assembly.trigger('mouseleave')
+    expect(summary.text()).toContain('装配部')
 
-    await assemblyLegend.trigger('mouseenter')
-    expect(assemblySlice.classes()).toContain('active')
-    expect(wrapper.get('.donut-center').text()).toContain('装配部')
-    expect(wrapper.get('.donut-center').text()).toContain('70.0%')
-
-    await assemblyLegend.trigger('click')
-    await assemblyLegend.trigger('mouseleave')
-    expect(assemblySlice.classes()).toContain('pinned')
-    expect(wrapper.get('.donut-center').text()).toContain('装配部')
-
-    await assemblyLegend.trigger('click')
-    expect(wrapper.get('.donut-center').text()).toContain('部门合计')
+    await engineering.trigger('focus')
+    expect(summary.text()).toContain('工程部')
+    await engineering.trigger('blur')
+    expect(summary.text()).toContain('装配部')
+    await assembly.trigger('keydown', { key: 'Enter' })
+    expect(summary.text()).toContain('部门合计')
   })
 })

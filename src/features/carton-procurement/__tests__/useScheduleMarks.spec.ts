@@ -9,6 +9,9 @@ vi.mock('@/api/cartonScheduleMarks', () => ({ cartonScheduleMarksApi: api }))
 const response = (factory_id = 'huaxing', batch_id = 'B1'): ScheduleMarksWorkspace => ({ factory_id, batch_id,
   rows: [{ source_sheet: 'ITEM', source_row: 4, status: 'UPLOADED', asset_ids: ['FILE'] }],
   assets: [{ id: 'FILE', file_name: '原箱唛.pdf', usage_status: 'READY' }] })
+const page = (scope: { factory: string; batch: string; viewer: string; enabled: boolean }) => ({
+  ...scope, points: [{ batch_id: scope.batch, source_sheet: 'ITEM', source_row: 4 }],
+})
 beforeEach(() => vi.resetAllMocks())
 
 describe('live schedule mark hints', () => {
@@ -19,32 +22,35 @@ describe('live schedule mark hints', () => {
       .mockImplementationOnce(() => new Promise((_resolve, reject) => { second = reject }))
       .mockResolvedValue(response('huakang-a', 'B2'))
     let state!: ReturnType<typeof useScheduleMarks>
-    const wrapper = mount(defineComponent({ setup() { state = useScheduleMarks(() => ({ ...scope })); return () => null } }))
-    scope.factory = 'huakang-a'; scope.batch = 'B2'; scope.viewer = 'B'; await flushPromises()
+    const wrapper = mount(defineComponent({ setup() { state = useScheduleMarks(() => page(scope)); return () => null } }))
+    scope.factory = 'huakang-a'; scope.batch = 'B2'; await flushPromises()
+    scope.viewer = 'B'; await flushPromises()
+    expect(api.get).toHaveBeenCalledTimes(3)
     first(response()); second(new Error('old failure')); await flushPromises()
-    expect(state.data.value).toMatchObject({ factory_id: 'huakang-a', batch_id: 'B2' })
-    expect(state.error.value).toBe('')
+    expect(state.hint('B2', 'ITEM', 4).row?.asset_ids).toEqual(['FILE'])
+    expect(state.batches.has('B1')).toBe(false)
+    expect(state.hint('B2').error).toBeUndefined()
     scope.enabled = false; await flushPromises()
-    expect(state.data.value).toBeNull(); expect(state.loading.value).toBe(false)
+    expect(state.batches.size).toBe(0); expect(state.hint('B2', 'ITEM', 4).loading).toBe(false)
     wrapper.unmount()
   })
   it('does not treat read failures as missing files and refreshes after focus', async () => {
     api.get.mockRejectedValueOnce(new Error('read failed')).mockResolvedValue(response())
     let state!: ReturnType<typeof useScheduleMarks>
-    const wrapper = mount(defineComponent({ setup() { state = useScheduleMarks(() => ({ factory: 'huaxing', batch: 'B1', viewer: 'A', enabled: true })); return () => null } }))
-    await flushPromises(); expect(state.error.value).toContain('read failed'); expect(state.find({ sourceSheet: 'ITEM', sourceRow: 4 })).toBeUndefined()
+    const wrapper = mount(defineComponent({ setup() { state = useScheduleMarks(() => page({ factory: 'huaxing', batch: 'B1', viewer: 'A', enabled: true })); return () => null } }))
+    await flushPromises(); expect(state.hint('B1').error).toContain('read failed'); expect(state.hint('B1', 'ITEM', 4).row).toBeUndefined()
     window.dispatchEvent(new Event('focus')); await flushPromises()
-    expect(state.find({ sourceSheet: 'ITEM', sourceRow: 4 })).toMatchObject({ status: 'UPLOADED' })
+    expect(state.hint('B1', 'ITEM', 4).row).toMatchObject({ status: 'UPLOADED' })
     wrapper.unmount()
   })
   it('rejects mismatched response scopes and never requests without read permission', async () => {
     const scope = reactive({ factory: 'huaxing', batch: 'B1', viewer: 'A', enabled: false })
     api.get.mockResolvedValue(response('huakang-a'))
     let state!: ReturnType<typeof useScheduleMarks>
-    const wrapper = mount(defineComponent({ setup() { state = useScheduleMarks(() => ({ ...scope })); return () => null } }))
+    const wrapper = mount(defineComponent({ setup() { state = useScheduleMarks(() => page(scope)); return () => null } }))
     expect(api.get).not.toHaveBeenCalled()
     scope.enabled = true; await flushPromises()
-    expect(state.data.value).toBeNull(); expect(state.error.value).toContain('范围')
+    expect(state.hint('B1', 'ITEM', 4).row).toBeUndefined(); expect(state.hint('B1').error).toContain('范围')
     wrapper.unmount()
   })
 })

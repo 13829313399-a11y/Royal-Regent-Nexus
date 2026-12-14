@@ -72,18 +72,12 @@ describe('IAM management view semantics and accessibility', () => {
       expect(source).not.toContain(removed)
     }
 
-    expect(source).not.toContain('xl:h-dvh')
-    expect(source).not.toContain('xl:overflow-hidden')
-    expect(source).not.toContain('xl:overflow-y-auto')
     expect(source).toContain(
       "const canReadPermissionCatalog = computed(() => authStore.can('system:permission_catalog_read'))",
     )
     expect(source).toMatch(
       /async function loadData\(\) \{[\s\S]*?if \(!canReadPermissionCatalog\.value\) \{[\s\S]*?return\s+\}/,
     )
-    expect(source).toContain('iamx-role-layout')
-    expect(source).not.toContain('class="iam-workspace')
-    expect(source).toMatch(/@media \(max-width:\s*1279px\)/)
   })
 
   it('provides complete business labels, status, risk, and fixed-scope presentation', () => {

@@ -1,4 +1,4 @@
 <script setup lang="ts">
-import ConnectDirectoryView from '@/features/collaboration/ConnectDirectoryView.vue'
+import CollaborationWorkspace from '@/features/collaboration/CollaborationWorkspace.vue'
 </script>
-<template><ConnectDirectoryView /></template>
+<template><CollaborationWorkspace /></template>

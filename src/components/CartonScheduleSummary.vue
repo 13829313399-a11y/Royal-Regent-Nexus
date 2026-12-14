@@ -13,15 +13,20 @@ import CartonScheduleSummaryActionsCell from './CartonScheduleSummaryActionsCell
 import CartonScheduleSummaryFilters from './CartonScheduleSummaryFilters.vue'
 import CartonScheduleBatchPicker from './CartonScheduleBatchPicker.vue'
 import CartonOrderDetailDialog from './CartonOrderDetailDialog.vue'
+import CartonScheduleMarkHint from './CartonScheduleMarkHint.vue'
+import { useScheduleMarks, type ScheduleMarkPreview } from '@/features/carton-procurement/useScheduleMarks'
 
 const props = defineProps<{
   factoryId: string; revision: number; initialCustomer: string; initialSearch: string; searchSubmit?: number;
   canWork: (customer: string) => boolean; actionBusy: boolean; canMark: (customer: string) => boolean; draftLabel?: string
+  canSend?: (row: ScheduleSummaryRow) => boolean
+  markViewer?: string
 }>()
 const emit = defineEmits<{
   source: [point: ScheduleSourcePoint]; order: [row: ScheduleSummaryRow]; batch: [rows: ScheduleSummaryRow[]]
   resume: [event: MouseEvent]; mark: [row: ScheduleSummaryRow]; bulkMark: [rows: ScheduleSummaryRow[]]
   review: [row: ScheduleSummaryRow]; linked: [orderNo: string]; clearSearch: []
+  send: [row: ScheduleSummaryRow]; previewMarks: [preview: ScheduleMarkPreview]; pageChange: []
 }>()
 const cards = [
   { key: 'ATTENTION', label: '当前需处理' }, { key: 'DATA_ISSUE', label: '原表缺资料' },
@@ -42,6 +47,14 @@ const loading = ref(true)
 const error = ref('')
 const stale = ref(false)
 const pickerError = ref('')
+const marks = useScheduleMarks(() => {
+  const enabled = !!props.markViewer && !loading.value && !error.value && !invalidDates.value
+  return { factory: props.factoryId, viewer: props.markViewer ?? '', enabled,
+    points: enabled ? (data.value?.items ?? []).flatMap(row => {
+      const point = schedulePoint(row)
+      return point && row.factory_id === props.factoryId ? [point] : []
+    }) : [] }
+})
 const linkedOrders = shallowRef<ScheduleSummaryRow['orders'] | null>(null)
 let linkedTrigger: HTMLElement | null = null
 const pickerLoading = ref(false)
@@ -144,6 +157,7 @@ watch([() => props.factoryId, () => props.revision], ([factory], prior) => {
 })
 watch([queue, customer, search, filters], reset, { deep: true })
 watch([offset, request], async ([skip], _, onCleanup) => {
+  emit('pageChange')
   if (invalidDates.value) {
     loading.value = false
     return
@@ -330,6 +344,9 @@ function openSource(row: ScheduleSummaryRow) {
               </td>
               <td class="schedule-status-cell min-w-0 px-3 py-2">
                 <CartonScheduleRowEvidence :row="row" :busy="busy" @linked="openLinked(row, $event)" />
+                <CartonScheduleMarkHint v-if="schedulePoint(row) && row.factory_id === factoryId"
+                  :hint="marks.hint(row.batch_id, row.source_sheet, row.source_row)" :allowed="!!markViewer"
+                  :contract="row.contract_no ?? ''" :item="row.item_no ?? ''" @open="emit('previewMarks', $event)" />
               </td>
               <td class="schedule-source-cell px-3 py-2.5">
                 <button v-if="schedulePoint(row)" type="button" class="block max-w-full truncate whitespace-nowrap text-left font-semibold text-teal-800 hover:underline"
@@ -339,6 +356,7 @@ function openSource(row: ScheduleSummaryRow) {
               <td class="schedule-actions-cell px-4 py-2.5">
                 <CartonScheduleSummaryActionsCell :row="row" :can-batch="showBatch(row)" :can-order="canOrder(row)"
                   :can-mark="canMark(row)" :can-review="row.can_review && props.canMark(row.customer_code) && !!schedulePoint(row)" :busy="busy"
+                  :can-send="!!canSend?.(row)" @send="emit('send', row)"
                   @pick="openPicker(row, $event)" @order="emit('order', row)" @mark="emit('mark', row)"
                   @review="emit('review', row)" @linked="openLinked(row, $event)" @source="openSource(row)" />
               </td>

@@ -12,7 +12,7 @@ import {businessDay,workspaceApi} from './workspaceApi'
 type Domain='period'|'settlement'|'payment'
 interface Frozen {kind:Domain;event_id:string;document_id:string;version:number;month:string;valid:boolean;actor:string;date:string}
 interface MonthView {month:string;domains:Array<{kind:Domain;available:boolean;reason?:string;states?:Record<string,number>;count?:number}>;frozen:Frozen[]}
-defineProps<{access?:Access;exportsOnly?:boolean}>()
+const props=defineProps<{access?:Access;exportsOnly?:boolean}>()
 const emit=defineEmits<{open:[kind:Domain,month:string,id:string,eventId?:string];loaded:[month:string];costs:[]}>()
 const formId=`cutting-monthly-${useId()}`
 const month=defineModel<string>('month',{default:businessDay().slice(0,7)})
@@ -52,17 +52,17 @@ async function load(target=month.value,keyboardRetry=false){
   }
 }
 function retry(event?:MouseEvent){if(failedRead.value&&!busy.value)void load(failedRead.value.month,event?.detail===0&&event.currentTarget===document.activeElement)}
-watch(month,()=>void load(),{immediate:true});onBeforeUnmount(()=>{alive=false;generation++;for(const cleanup of focusCleanups)cleanup()})
+watch([month,()=>[...(props.access?.permissions??[])].sort().join(',')],()=>void load(),{immediate:true});onBeforeUnmount(()=>{alive=false;generation++;for(const cleanup of focusCleanups)cleanup()})
 watchCuttingWorkspace(()=>void load())
 </script>
 <template>
   <div class="cutting-overview">
-    <div class="cutting-review-filters"><form class="order-toolbar cutting-compact-query" @submit.prevent="load()"><label :for="`${formId}-month`">核对月份<input :id="`${formId}-month`" name="month" v-model="month" type="month" min="2000-01" :max="businessDay().slice(0,7)" required /></label><Button :disabled="busy">{{exportsOnly?'查询／刷新':'刷新月结总览'}}</Button></form></div>
+    <div class="cutting-review-filters cutting-month-toolbar"><form class="order-toolbar cutting-compact-query" @submit.prevent="load()"><label :for="`${formId}-month`">核对月份<input aria-label="核对月份" :id="`${formId}-month`" name="month" v-model="month" type="month" min="2000-01" :max="businessDay().slice(0,7)" required /></label><Button :disabled="busy">{{exportsOnly?'查询／刷新':'刷新月结总览'}}</Button></form><slot v-if="!exportsOnly" name="basis" /></div>
     <p v-if="busy" role="status">正在读取 {{readingMonth}} 月结进度…</p><p v-if="error" role="alert">{{error}}</p>
     <div v-if="failedRead" ref="retryRegion"><CuttingReadTarget :target="failedRead" :label="exportsOnly?'冻结报表列表':'月结进度'" retry-label="按原月份重试" :disabled="busy" readable @retry="retry" /></div>
-    <div v-if="value" ref="resultRegion" class="cutting-overview" role="region" tabindex="-1" :aria-label="exportsOnly?'冻结报表读取结果':'月结总览读取结果'">
-      <SectionPanel v-if="!exportsOnly" title="月结办理与核对" :subtitle="`${value.month} · 单据当前状态`" class="cutting-content-panel">
-        <div class="cutting-visual-grid">
+    <div v-if="value||(!exportsOnly&&$slots.lookup)" ref="resultRegion" class="cutting-overview" role="region" tabindex="-1" :aria-label="exportsOnly?'冻结报表读取结果':'月结总览读取结果'">
+      <SectionPanel v-if="value&&!exportsOnly" title="月结办理与核对" :subtitle="`${value.month} · 单据当前状态`" class="cutting-content-panel">
+        <div class="cutting-month-cards">
           <CuttingVisualCard v-for="d in value.domains" :key="d.kind" :title="names[d.kind]" :eyebrow="value.month" :detail-label="d.available?`查看${names[d.kind]}`:'当前不可办理'" :unavailable="!d.available" @detail="d.available&&$emit('open',d.kind,value.month,'')">
             <template v-if="d.available">
               <ul v-if="d.count" class="cutting-month-state" :aria-label="`${names[d.kind]}单据状态`">
@@ -73,11 +73,15 @@ watchCuttingWorkspace(()=>void load())
             </template>
             <p v-else class="cutting-muted">{{d.reason||'当前不可办理'}}</p>
           </CuttingVisualCard>
-          <CuttingVisualCard v-if="access?.permissions.includes('cost_read')" title="物料费用" value="按原批次" unit="分币种核对" status="当前累计费用" @detail="$emit('costs')"><p class="cutting-muted">正常耗用、损耗、完工与在制分别核对。历史月份金额见月度订单核对，锁月金额见冻结版本。</p></CuttingVisualCard>
+          <CuttingVisualCard v-if="access?.permissions.includes('cost_read')" title="物料费用" detail-label="查看物料费用" @detail="$emit('costs')"><p class="cutting-muted">按原实发与批次成本核对，历史金额见月度订单核对。</p></CuttingVisualCard>
         </div>
         <p class="cutting-muted">内部月结按裁床部整月锁定。外发对账提交后占用验收数量，付款待复核时占用可核销金额。</p>
       </SectionPanel>
-      <SectionPanel :title="exportsOnly?'冻结报表与版本导出':'本月冻结记录'" :subtitle="value.month" class="cutting-content-panel">
+      <div :class="{'cutting-month-columns':!exportsOnly&&$slots.lookup}">
+        <div v-if="$slots.lookup" v-show="!exportsOnly" class="cutting-overview">
+          <slot name="lookup" />
+        </div>
+        <SectionPanel v-if="value" :title="exportsOnly?'冻结报表与版本导出':'本月冻结记录'" :subtitle="value.month" class="cutting-content-panel">
         <p class="cutting-muted">导出读取对应不可变快照。历史已失效版本仅供追溯，不计入当前有效月结、应付或已付。</p>
         <article v-for="row in frozenVersions" :key="row.event_id" class="cutting-review-card">
           <div class="cutting-review-card-heading">
@@ -90,7 +94,8 @@ watchCuttingWorkspace(()=>void load())
         </article>
         <p v-if="!value.frozen.length" class="cutting-no-records">本月暂无当前权限可查看的冻结版本。</p>
       </SectionPanel>
-      <SectionPanel v-if="exportsOnly&&access?.permissions.includes('payment_read')" title="付款登记与当前未付余额" class="cutting-content-panel">
+      </div>
+      <SectionPanel v-if="value&&exportsOnly&&access?.permissions.includes('payment_read')" title="付款登记与当前未付余额" class="cutting-content-panel">
         <p>此表按当前全量有效付款及余额导出，不作为历史时点冻结余额。单笔历史付款请在上方查看原版本。</p>
         <CuttingReportExport :selection="{kind:'payments',month:value.month}" :access="access" />
       </SectionPanel>

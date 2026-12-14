@@ -43,7 +43,7 @@ def validate(content, filename):
                 required = "word/document.xml" if extension == ".docx" else "xl/workbook.xml"
                 if "[Content_Types].xml" not in names or required not in names or any("vbaproject" in n.lower() for n in names):
                     raise ValueError()
-    except (ValueError, OSError, UnidentifiedImageError, BadZipFile, Image.DecompressionBombError):
+    except (ValueError, SyntaxError, OSError, UnidentifiedImageError, BadZipFile, Image.DecompressionBombError):
         fail("INVALID_FILE", "文件内容与格式不符或文件已损坏", 422)
     return name, mime
 

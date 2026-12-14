@@ -92,11 +92,26 @@ describe('P4a monthly reconciliation',()=>{
     expect(router.currentRoute.value.query.month).toBe('2026-09')
     expect((reason.element as HTMLInputElement).value).toBe('九月尚未保存的核对原因')
   })
+  it('keeps the independently loaded frozen list when a live order lookup fails',async()=>{
+    vi.spyOn(workspaceApi,'monthly').mockResolvedValue({month:'2026-09',domains:[],frozen:[
+      {kind:'period',event_id:'locked-v3',document_id:'period',version:3,month:'2026-09',valid:true,actor:'验收',date:'2026-10-01'},
+    ]})
+    await open('/?factory=huakang-c&month=2026-09')
+    expect(wrapper.text()).toContain('内部月结 · V3')
+    vi.mocked(ordersApi.list).mockRejectedValueOnce(new Error('offline'))
+    await overviewForm().trigger('submit');await flushPromises()
+    expect(wrapper.text()).toContain('内部月结 · V3')
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="核对月份"]').element.value).toBe('2026-09')
+    vi.mocked(ordersApi.list).mockRejectedValueOnce({response:{status:403}})
+    await overviewForm().trigger('submit');await flushPromises()
+    expect(wrapper.text()).not.toContain('内部月结 · V3')
+  })
   it('gives all mounted monthly controls unique IDs, stable names and accessible labels',async()=>{
     vi.mocked(cuttingApi.access).mockResolvedValue({...rights,periods_schema_ready:true,settlements_schema_ready:true,payments_schema_ready:true,permissions:['read','cost_read','settlement_read','payment_read']})
     await open()
     const fields=wrapper.findAll<HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement>('input,select,textarea')
-    expect(fields.length).toBeGreaterThanOrEqual(10)
+    expect(fields.length).toBeGreaterThanOrEqual(9)
+    expect(wrapper.findAll('input[aria-label="核对月份"]')).toHaveLength(1)
     expect(new Set(fields.map(f=>f.element.id)).size).toBe(fields.length)
     for(const field of fields){
       expect(field.attributes('name')).toBeTruthy()
@@ -277,7 +292,7 @@ describe('P4a monthly reconciliation',()=>{
     expect(ordersApi.read).toHaveBeenCalledWith('line');expect(ordersApi.list).not.toHaveBeenCalled()
     expect(closingApi.read).toHaveBeenCalledWith('line','2026-09',true)
     expect(router.currentRoute.value.query.line_id).toBe('line')
-    await overviewForm().get('input[name=month]').setValue('2026-08');await flushPromises()
+    await wrapper.get('input[aria-label="核对月份"]').setValue('2026-08');await flushPromises()
     expect(router.currentRoute.value.query).toMatchObject({line_id:'line',month:'2026-09'})
   })
   it('retains the live report tab across refresh and restores the selected order, month and tab from the URL',async()=>{
@@ -301,7 +316,7 @@ describe('P4a monthly reconciliation',()=>{
     expect(wrapper.get('time').attributes('datetime')).toBe(updated.generated_at)
     expect(closingApi.read).toHaveBeenCalledTimes(2)
 
-    await overviewForm().get('input[name=month]').setValue('2026-09');await flushPromises()
+    await wrapper.get('input[aria-label="核对月份"]').setValue('2026-09');await flushPromises()
     expect(router.currentRoute.value.query.month).toBe('2026-10')
     vi.mocked(closingApi.read).mockResolvedValue({...snapshot,month:'2026-09'})
     await button('刷新所选订单核对').trigger('click');await flushPromises()
@@ -315,7 +330,7 @@ describe('P4a monthly reconciliation',()=>{
     expect(closingApi.read).toHaveBeenLastCalledWith('line','2026-09',true)
     expect(wrapper.text()).toContain('当前订单：ORDER-1')
     expect(button('来源及更正追溯').attributes('aria-pressed')).toBe('true')
-    expect(overviewForm().get<HTMLInputElement>('input[name=month]').element.value).toBe('2026-09')
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="核对月份"]').element.value).toBe('2026-09')
     await overviewForm().trigger('submit');await flushPromises()
     expect(restored.currentRoute.value.query).toEqual({factory:'huakang-c',view:'overview',month:'2026-09'})
     expect(wrapper.text()).not.toContain('当前订单：')
@@ -324,7 +339,7 @@ describe('P4a monthly reconciliation',()=>{
     const router=await open('/?factory=huakang-c&view=overview&month=2026-10')
     await button('月度核对').trigger('click');await flushPromises()
     await button('材料费用试算').trigger('click');await flushPromises()
-    await overviewForm().get('input[name=month]').setValue('2026-09');await flushPromises()
+    await wrapper.get('input[aria-label="核对月份"]').setValue('2026-09');await flushPromises()
     vi.mocked(cuttingApi.access).mockRejectedValueOnce(new Error('offline'))
     await button('刷新所选订单核对').trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('ORDER-1 · 2026-09 · 材料费用试算')

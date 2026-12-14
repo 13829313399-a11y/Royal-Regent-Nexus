@@ -94,14 +94,15 @@ def direct(payload: DirectRequest, db=Depends(session), user=Depends(viewer)):
 
 @router.get("/conversations")
 def conversations(cursor: str | None = Query(None, max_length=512), limit: int = Query(30, ge=1, le=100),
-                  include_archived: bool = False, db=Depends(session), user=Depends(viewer)):
-    return core.conversations(db, user, cursor, limit, include_archived)
+                  include_archived: bool = False, q: str = Query("", max_length=64),
+                  view: str = Query("all", pattern="^(all|unread|archived)$"), db=Depends(session), user=Depends(viewer)):
+    return core.conversations(db, user, cursor, limit, include_archived, q=q, view=view)
 
 
 @router.get("/conversations/{cid}")
 def conversation(cid: str, db=Depends(session), user=Depends(viewer)):
     row, _ = core.conversation(db, user, cid)
-    return core.conversation_out(db, user, row)
+    return core.conversation_out(db, user, row, include_profile=True)
 
 
 @router.get("/appreciations/{aid}")

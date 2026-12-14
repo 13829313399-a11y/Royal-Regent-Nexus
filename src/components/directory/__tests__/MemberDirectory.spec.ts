@@ -3,14 +3,17 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import AvatarPreviewDialog from '@/components/directory/AvatarPreviewDialog.vue'
-import MemberDirectoryDrawer from '@/components/directory/MemberDirectoryDrawer.vue'
-import MemberDirectoryEntry from '@/components/directory/MemberDirectoryEntry.vue'
-import MemberRow from '@/components/directory/MemberRow.vue'
+import DirectoryPane from '@/features/collaboration/DirectoryPane.vue'
+import CollaborationEntry from '@/features/collaboration/CollaborationEntry.vue'
+import { useDirectorySummary } from '@/features/collaboration/directorySummary'
+import { useMessagingStore } from '@/stores/messaging'
+vi.mock('vue-router', async original => ({...await original<typeof import('vue-router')>(),useRoute:()=>({name:'business',query:{}}),useRouter:()=>({})}))
 import { useAuthStore } from '@/stores/auth'
 import type { DirectoryMember } from '@/api/directory'
 
 const apiMocks = vi.hoisted(() => ({
   getSummary: vi.fn(),
+  getCatalog: vi.fn(),
   getMembers: vi.fn(),
   getMember: vi.fn(),
   sendHeartbeat: vi.fn(),
@@ -53,6 +56,7 @@ describe('member directory experience', () => {
       state_counts: { online: 1, away: 0, offline: 1 },
       preview_members: [onlineMember],
     })
+    apiMocks.getCatalog.mockResolvedValue({ organizations: [{id:'huakang-a',name:'华康A',departments:[],online:1,total:1}] })
     apiMocks.getMembers.mockReset().mockResolvedValue(membersResponse())
     apiMocks.getMember.mockReset().mockResolvedValue(onlineMember)
     document.body.innerHTML = ''
@@ -64,62 +68,30 @@ describe('member directory experience', () => {
     document.body.innerHTML = ''
   })
 
-  it('renders the global summary entry and opens the organization drawer', async () => {
-    const wrapper = mount(MemberDirectoryEntry, {
-      props: { currentFactoryId: 'huakang-a', currentDepartment: 'engineering' },
-      global: {
-        stubs: { RouterLink: { template: '<a><slot /></a>' } },
-      },
-    })
-    await flushPromises()
-
-    expect(wrapper.get('button').text()).toContain('成员目录')
-    expect(wrapper.get('button').text()).toContain('1 位在线')
-    expect(wrapper.get('button').attributes('aria-label')).toBe('打开组织成员目录，1 人在线，共 2 人')
+  it('opens the shared panel as a directory when messaging is unavailable', async () => {
+    useDirectorySummary().summary = await apiMocks.getSummary()
+    const wrapper = mount(CollaborationEntry)
+    expect(wrapper.text()).toContain('成员目录')
+    expect(wrapper.text()).toContain('1 在线')
     await wrapper.get('button').trigger('click')
-    await flushPromises()
-
-    expect(document.body.textContent).toContain('成员目录')
-    expect(document.body.textContent).toContain('测试成员')
-    wrapper.unmount()
+    expect(useMessagingStore().opened).toBe(true)
+    expect(useMessagingStore().panelTab).toBe('directory')
+    useMessagingStore().closePanel(); wrapper.unmount()
   })
 
-  it('debounces search for 250ms and applies presence and current-scope filters', async () => {
-    const wrapper = mount(MemberDirectoryDrawer, {
-      props: {
-        open: true,
-        currentFactoryId: 'huakang-a',
-        currentDepartment: 'engineering',
-      },
-      attachTo: document.body,
-      global: {
-        stubs: { RouterLink: { template: '<a><slot /></a>' } },
-      },
-    })
+  it('debounces searches and filters by presence and organization without messaging', async () => {
+    const wrapper = mount(DirectoryPane, { props: {compact:true} })
     await flushPromises()
+    expect(wrapper.text()).toContain('华康A · 工程部')
+    expect(wrapper.text()).not.toContain('发私信')
+    await wrapper.get('input[type=search]').setValue('测试')
+    await vi.advanceTimersByTimeAsync(249)
     expect(apiMocks.getMembers).toHaveBeenCalledTimes(1)
-    expect(apiMocks.getMembers).toHaveBeenLastCalledWith(expect.objectContaining({ presence: 'online' }), expect.any(AbortSignal))
-    expect(document.body.querySelector('[data-presence="online"].directory-presence')?.textContent).toContain('在线')
-
-    const search = document.body.querySelector<HTMLInputElement>('input[type="search"]')!
-    search.value = '测试'
-    search.dispatchEvent(new Event('input', { bubbles: true }))
-    await nextTick()
-    vi.advanceTimersByTime(249)
-    await nextTick()
-    expect(apiMocks.getMembers).toHaveBeenCalledTimes(1)
-    vi.advanceTimersByTime(1)
-    await flushPromises()
-    expect(apiMocks.getMembers).toHaveBeenLastCalledWith(expect.objectContaining({ q: '测试' }), expect.any(AbortSignal))
-
-    const presence = document.body.querySelector<HTMLButtonElement>('button[aria-label="全部成员"]')!
-    presence.click()
-    await flushPromises()
-    expect(apiMocks.getMembers).toHaveBeenLastCalledWith(expect.objectContaining({ presence: 'all', org_unit_id: 'huakang-a' }), expect.any(AbortSignal))
-    const scope = document.body.querySelector<HTMLSelectElement>('select[aria-label="成员范围"]')!
-    scope.value = 'all'; scope.dispatchEvent(new Event('change', { bubbles: true }))
-    await flushPromises()
-    expect(apiMocks.getMembers).toHaveBeenLastCalledWith(expect.objectContaining({ org_unit_id: '' }), expect.any(AbortSignal))
+    await vi.advanceTimersByTimeAsync(1); await flushPromises()
+    expect(apiMocks.getMembers).toHaveBeenLastCalledWith(expect.objectContaining({q:'测试'}), expect.any(AbortSignal))
+    await wrapper.get('[aria-label="在线状态"]').setValue('online')
+    await wrapper.get('[aria-label="组织筛选"]').setValue('huakang-a'); await flushPromises()
+    expect(apiMocks.getMembers).toHaveBeenLastCalledWith(expect.objectContaining({presence:'online',org_unit_id:'huakang-a'}),expect.any(AbortSignal))
     wrapper.unmount()
   })
 
@@ -147,64 +119,22 @@ describe('member directory experience', () => {
     wrapper.unmount()
   })
 
-  it('previews a card avatar above the drawer, restores its focus, and keeps name navigation separate', async () => {
-    const previousOverflow = document.body.style.overflow
-    const wrapper = mount(MemberDirectoryDrawer, {
-      props: { open: true }, attachTo: document.body,
-      global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } },
-    })
+  it('loads the selected official profile, previews its avatar and restores focus on Escape', async () => {
+    const wrapper = mount(DirectoryPane, {props:{compact:true}, attachTo:document.body})
     await flushPromises()
-    const drawer = document.body.querySelector<HTMLElement>('.connect-backdrop')!
-    const drawerLayer = [...document.body.children].find(el => el.contains(drawer)) as HTMLElement
-    const avatar = drawer.querySelector<HTMLButtonElement>('[aria-label="预览测试成员的头像"]')!
-    avatar.focus(); avatar.click()
+    await wrapper.get('[aria-label="查看测试成员的档案"]').trigger('click'); await flushPromises()
+    expect(apiMocks.getMember).toHaveBeenCalledWith(onlineMember.id,expect.any(AbortSignal))
+    expect(wrapper.text()).not.toContain('member-1')
+    const avatar = wrapper.get<HTMLButtonElement>('[aria-label="预览测试成员的头像"]')
+    avatar.element.focus(); await avatar.trigger('click'); await flushPromises()
+    expect(document.querySelector('.directory-avatar-dialog img')?.getAttribute('src')).toBe(onlineMember.avatar_url)
+    const close = document.querySelector<HTMLButtonElement>('[aria-label="关闭头像预览"]')!
+    close.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
     await flushPromises()
-    const preview = document.body.querySelector<HTMLElement>('.directory-avatar-dialog')!
-    expect(preview.closest('.rr-connect')).not.toBeNull()
-    expect(preview.querySelector('img')?.getAttribute('src')).toBe(onlineMember.avatar_url)
-    expect(apiMocks.getMember).not.toHaveBeenCalled()
-    expect(drawerLayer.inert).toBe(true)
-    const close = preview.querySelector<HTMLButtonElement>('[aria-label="关闭头像预览"]')!
-    expect(document.activeElement).toBe(close)
-    close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
-    expect(document.activeElement).toBe(close)
-    close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    await flushPromises()
-    expect(document.body.querySelector('.directory-avatar-dialog')).toBeNull()
-    expect(wrapper.emitted('close')).toBeUndefined()
-    expect(drawerLayer.inert).not.toBe(true)
-    expect(document.activeElement).toBe(avatar)
-    expect(document.body.style.overflow).toBe('hidden')
-
-    drawer.querySelector<HTMLButtonElement>('.connect-name-button')!.click()
-    await flushPromises()
-    expect(apiMocks.getMember).toHaveBeenCalledWith(onlineMember.id, expect.any(AbortSignal))
-    expect(document.body.textContent).toContain('返回成员列表')
-    document.body.querySelector<HTMLButtonElement>('[aria-label="预览测试成员的头像"]')!.click()
-    await flushPromises()
-    const image = document.body.querySelector<HTMLImageElement>('.directory-avatar-dialog img')!
-    image.dispatchEvent(new Event('error'))
-    await nextTick()
-    expect(document.body.querySelector('.directory-avatar-large')?.textContent).toContain('测')
-    document.body.querySelector<HTMLElement>('.directory-avatar-backdrop')!.click()
-    await flushPromises()
-    expect(document.body.querySelector('.directory-avatar-dialog')).toBeNull()
-    expect(document.body.textContent).toContain('返回成员列表')
-
-    document.body.querySelector<HTMLButtonElement>('[aria-label="预览测试成员的头像"]')!.click()
-    await flushPromises()
-    await wrapper.setProps({ open: false })
-    await flushPromises()
-    expect(document.body.querySelector('.directory-avatar-dialog')).toBeNull()
-    expect(document.body.style.overflow).toBe(previousOverflow)
+    expect(document.querySelector('.directory-avatar-dialog')).toBeNull()
+    expect(document.activeElement).toBe(avatar.element)
+    await wrapper.get('[aria-label="关闭成员档案"]').trigger('click')
+    expect(wrapper.find('.connect-profile').exists()).toBe(false)
     wrapper.unmount()
-  })
-
-  it('renders internal factory and department codes as Chinese labels', () => {
-    const wrapper = mount(MemberRow, { props: { member: onlineMember } })
-
-    expect(wrapper.text()).toContain('华康A · 工程部')
-    expect(wrapper.text()).not.toContain('huakang-a')
-    expect(wrapper.text()).not.toContain('engineering')
   })
 })

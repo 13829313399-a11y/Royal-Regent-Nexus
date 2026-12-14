@@ -169,8 +169,12 @@ describe('home routing and navigation', () => {
       }
     },
   )
-  it('shows the real work center count on the sidebar and hides the indicator on collaboration routes', async () => {
-    const { router, options } = await setup('/notifications?view=todo')
+  it('shows work and messaging counts and moves the sidebar indicator to the active workspace', async () => {
+    const { router, auth, options } = await setup('/notifications?view=todo')
+    auth.currentUser!.internal_member = true
+    const messaging = useMessagingStore()
+    messaging.capabilities = { enabled: true, eligible: true, owner: { user_id: 'a', employment_epoch: 1 }, features: {} }
+    messaging.unread = 2
     const center = useWorkCenterStore()
     center.bell = snap([])
     center.bell.summary.actionable_total = 106
@@ -186,11 +190,19 @@ describe('home routing and navigation', () => {
     center.bell.summary.actionable_total = 3
     await nextTick()
     expect(link.get('.sidebar-work-count').text()).toBe('3')
-    for (const path of ['/messages', '/people', '/me']) {
+    for (const path of ['/messages', '/people']) {
       await router.push(path)
       expect(link.attributes('aria-current')).toBeUndefined()
-      expect(sidebar.get('.home-sidebar-indicator').attributes('data-ready')).toBe('false')
+      const collaboration = sidebar.get('[aria-label="消息与通讯录"]')
+      expect(collaboration.attributes('aria-current')).toBe('page')
+      expect(collaboration.get('.connect-count').text()).toBe('2')
+      await vi.waitFor(() => expect(sidebar.get('.home-sidebar-indicator').attributes('data-ready')).toBe('true'))
     }
+    messaging.capabilities = null
+    await nextTick()
+    expect(sidebar.get('[aria-label="成员目录"]').attributes('href')).toBe('/people')
+    await router.push('/me')
+    await vi.waitFor(() => expect(sidebar.get('.home-sidebar-indicator').attributes('data-ready')).toBe('false'))
     center.bell.summary.actionable_total = 0
     await nextTick()
     expect(link.find('.sidebar-work-count').exists()).toBe(false)
