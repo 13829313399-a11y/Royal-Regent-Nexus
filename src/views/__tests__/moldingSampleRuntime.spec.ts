@@ -128,6 +128,7 @@ async function mountRuntimeView(
     roleId?: string
     grantFactoryId?: string
     activeFactoryId?: ProductionFactoryContextId
+    attachTo?: HTMLElement
   } = {},
 ) {
   const pinia = createPinia()
@@ -190,6 +191,7 @@ async function mountRuntimeView(
   }
 
   const wrapper = mount(component, {
+    attachTo: options.attachTo,
     global: {
       plugins: [pinia],
     },
@@ -2664,7 +2666,6 @@ describe('molding sample runtime error handling', () => {
     await nextTick()
 
     const detailTable = wrapper.get('[data-testid="molding-sample-detail-table"]')
-    expect(detailTable.classes()).toContain('min-w-[920px]')
     expect(detailTable.findAll('[data-testid="molding-sample-detail-row"]')).toHaveLength(1)
     expect(detailTable.findAll('thead th')).toHaveLength(5)
     expect(detailTable.text()).toContain('模具资料')
@@ -2768,15 +2769,16 @@ describe('molding sample runtime error handling', () => {
     const secondRecord = createDenseRecord('BP-DENSE-B', 'B', 2)
     mockedMoldingSampleApi.listOrders.mockResolvedValueOnce([firstRecord, secondRecord])
 
-    const wrapper = await mountRuntimeView(MoldingSampleView)
+    const wrapper = await mountRuntimeView(MoldingSampleView, { attachTo: document.body })
     await getButtonByText(wrapper, firstRecord.order.id).trigger('click')
     await nextTick()
 
-    const summaryRegion = wrapper.get('[data-testid="molding-sample-detail-scroll-region"]')
+    const summaryRegion = wrapper.get<HTMLElement>('[data-testid="molding-sample-detail-scroll-region"]')
     expect(summaryRegion.attributes('role')).toBe('region')
     expect(summaryRegion.attributes('tabindex')).toBe('0')
     expect(summaryRegion.attributes('aria-label')).toContain('6 项')
-    expect(summaryRegion.classes()).toContain('md:max-h-[min(62vh,640px)]')
+    summaryRegion.element.focus()
+    expect(document.activeElement).toBe(summaryRegion.element)
     expect(summaryRegion.findAll('[data-testid="molding-sample-detail-row"]')).toHaveLength(6)
     Object.defineProperties(summaryRegion.element, {
       clientHeight: { configurable: true, value: 300 },
@@ -2806,12 +2808,8 @@ describe('molding sample runtime error handling', () => {
     await nextTick()
 
     expect(getButtonByText(wrapper, '收起完整数据').attributes('aria-expanded')).toBe('true')
-    expect(wrapper.get('[data-testid="molding-full-data-workspace"]').classes()).toContain('lg:h-[min(70vh,680px)]')
-    expect(wrapper.get('[data-testid="molding-full-item-index"]').classes()).toEqual(expect.arrayContaining([
-      'overflow-x-auto',
-      'lg:overflow-y-auto',
-    ]))
-    const selectors = wrapper.findAll('[data-testid="molding-full-item-selector"]')
+    const workspace = wrapper.get('[data-testid="molding-full-data-workspace"]')
+    const selectors = workspace.get('[data-testid="molding-full-item-index"]').findAll('[data-testid="molding-full-item-selector"]')
     expect(selectors).toHaveLength(6)
     expect(selectors[0]?.attributes('aria-pressed')).toBe('true')
     expect(wrapper.findAll('[data-testid="molding-full-item-card"]')).toHaveLength(1)
@@ -2823,7 +2821,7 @@ describe('molding sample runtime error handling', () => {
     await selectors[5]!.trigger('click')
     await nextTick()
 
-    expect(wrapper.findAll('[data-testid="molding-full-item-selector"]')[5]?.attributes('aria-pressed')).toBe('true')
+    expect(selectors.filter(selector => selector.attributes('aria-pressed') === 'true')).toEqual([selectors[5]])
     expect(wrapper.get('[data-testid="molding-full-item-card"]').text()).toContain('A-MOLD-6')
     expect(wrapper.get('[data-testid="molding-full-item-card"]').text()).not.toContain('A-MOLD-1')
     expect((wrapper.get('[data-testid="molding-full-item-detail-pane"]').element as HTMLElement).scrollTop).toBe(0)

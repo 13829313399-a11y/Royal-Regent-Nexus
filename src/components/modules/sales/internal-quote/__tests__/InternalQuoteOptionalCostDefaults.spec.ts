@@ -39,6 +39,10 @@ describe('optional quote cost defaults', () => {
     expect(reloaded.testing_fee_enabled).toBe(false)
     expect(reloaded.testing_fee_total_usd).toBe(100)
     expect(reloaded.freight_calc).toMatchObject({ enabled: false, freight_enabled: false, lifting_enabled: false })
+    await wrapper.setProps({ disabled: true })
+    for (const label of ['启用运费计算', '启用吊柜费计算']) {
+      expect(wrapper.get<HTMLInputElement>(`input[aria-label="${label}"]`).element.disabled).toBe(true)
+    }
     wrapper.unmount()
   })
 

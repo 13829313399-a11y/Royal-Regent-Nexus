@@ -124,9 +124,9 @@ describe('IAM navigation authorization', () => {
     authStore.applySession(session('admin', ['system:user_manage', 'system:access_manage']))
 
     const wrapper = mountNavigation(true)
-    expect(wrapper.get('header > div').classes()).toContain('py-2')
-    expect(wrapper.get('header > div').classes()).toContain('gap-1')
-    expect(wrapper.text()).toContain('用户与授权')
-    expect(wrapper.text()).toContain('内置职位权限')
+    expect(wrapper.get('a[href="/system/users"]').text()).toContain('用户与授权')
+    expect(wrapper.get('a[href="/system/iam/roles"]').text()).toContain('内置职位权限')
+    const links = (nav: typeof wrapper) => nav.findAll('a').map(link => link.attributes('href')).sort()
+    expect(links(wrapper)).toEqual(links(mountNavigation()))
   })
 })

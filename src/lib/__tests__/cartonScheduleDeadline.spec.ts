@@ -68,9 +68,9 @@ describe('current schedule order deadline', () => {
     expect(scheduleOrderReminder({ ...source, quantity: 0 }, options)).toMatchObject({ state: 'REVIEW' })
   })
 
-  it('shows a soft SO collision warning without hiding invalid quantities', () => {
+  it('explains the SO hold without hiding invalid quantities', () => {
     expect(scheduleOrderReminder({ ...source, schedule_identity_duplicate: true, schedule_change: 'REVIEW_REQUIRED' }, options))
-      .toMatchObject({ state: 'REVIEW', label: '待人工确认', detail: expect.stringContaining('仍可标记已下单或按此下单') })
+      .toMatchObject({ state: 'REVIEW', label: '待人工确认', detail: expect.stringContaining('核实前暂停下单和标记') })
     expect(scheduleOrderReminder({ ...source, schedule_identity_duplicate: true, quantity: 0 }, options))
       .toMatchObject({ state: 'REVIEW', detail: expect.stringContaining('数量不完整') })
   })

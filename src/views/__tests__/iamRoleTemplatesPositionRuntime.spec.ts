@@ -231,9 +231,12 @@ describe('IamRoleTemplatesView fixed position viewer', () => {
   })
 
   it('keeps search and module filters in the read-only catalog', async () => {
-    listSystemPositionsMock.mockResolvedValue([engineerRole])
     const wrapper = mountView()
     await flushPromises()
+    const selector = wrapper.findAll('select').find(control => control.find(`option[value="${engineerRole.id}"]`).exists())!
+    await selector.setValue(engineerRole.id)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="role-summary-panel"]').text()).toContain(engineerRole.name)
 
     const searchInput = wrapper.get('input[placeholder="搜索权限名称、模块或代码"]')
     await searchInput.setValue('客户不存在')

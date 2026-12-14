@@ -55,6 +55,23 @@ def complete(index):
                 customer_po=f"SO-{index}", product_order_quantity=100)
 
 
+def test_supplier_shortcut_requires_one_unissued_order_and_an_uncontested_current_demand():
+    pending = {**complete(1), "status": "CONFIRMED"}
+
+    def offered(*orders, **fields):
+        items = page(effective(batch("current", [row(1, **fields)])), context(*orders), queue="ALL")["items"]
+        return items[0]["supplier_send_candidate"]
+
+    assert offered(pending)
+    assert not offered()
+    assert not offered(complete(1))
+    assert not offered({**pending, "status": "PENDING_SUPPLIER"})
+    assert not offered(pending, {**pending, "id": "P-2", "order_no": "P-2"})
+    assert not offered(pending, schedule_section="CANCELLED")
+    assert not offered(pending, schedule_section="SHIPPED")
+    assert not offered(pending, customer_po="CONFLICT", source_reference="ANOTHER-SO")
+
+
 def test_large_snapshot_survives_dirty_four_row_update_with_seven_customers():
     large = batch("large", [row(i) for i in range(1, 1201)])
     other = [batch(f"customer-{i}", [row(1, f"C{i}", physical=4)], owner=f"C{i}") for i in range(2, 8)]

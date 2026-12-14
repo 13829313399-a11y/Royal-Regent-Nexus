@@ -312,7 +312,7 @@ npm run preview
 
 ### Agent 协作与质量闭环
 
-按[开发约定](AGENTS.md)判断风险，从[业务地图](PROJECT_MEMORY.md)定位合同、实现与测试。重大界面按[设计指导](DESIGN.md)与[前端工作流](docs/frontend/WORKFLOWS.md)评审成品。高风险任务及需要交接、保留复杂证据的工作使用[任务工具](docs/agent-routing/task-lifecycle.md)。
+按[开发约定](AGENTS.md)判断风险，从[业务地图](PROJECT_MEMORY.md)定位合同、实现与测试。重大界面按[设计指导](DESIGN.md)与[前端工作流](docs/frontend/WORKFLOWS.md)评审成品。R2 须完成定向风险验证和独立技术复核。交接或归档时可按需选用[任务工具](docs/agent-routing/task-lifecycle.md)。
 
 <p align="center">
   <picture>

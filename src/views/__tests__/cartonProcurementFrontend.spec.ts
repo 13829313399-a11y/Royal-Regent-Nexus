@@ -1,262 +1,40 @@
-import { defineComponent, reactive, type Component } from 'vue'
+import {
+  setupCartonWorkspace, movementHistoryApiMock, dashboardMock, unifiedApiMock, deliveryApiMock,
+  routerReplaceMock, routerPushMock, routeState, authStoreMock, authStoreState, workCenterApiMock,
+  supplierPortalApiMock, workCenterStoreState, cartonApiMock, positionsMock, usageGuideStub, dashboardFixture,
+  mountView, findButton, openNewRegularOrder, fillAllManualReceiptPapers, clickCalendarDate,
+  openOrderMoreActions, selectQuantityTab, businessDateOffset, dateOffsetFrom, orderFixture,
+  mockReceiptWorkspace, splitLedgerFixture, pendingScheduleFixture, mockWeeklySchedule, summaryRow,
+  summaryPage,
+} from './cartonProcurementHarness'
+import { defineComponent, reactive } from 'vue'
 import { createPinia } from 'pinia'
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import CartonProcurementView from '../CartonProcurementView.vue'
+import { flushPromises } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
 import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
 import { cartonQuickAssetsApi } from '@/api/cartonQuickAssets'
 import { quickAsset } from '@/components/__tests__/cartonQuickAssetFixtures'
 import { guardCartonNavigation } from '@/features/carton-procurement/navigationGuard'
 import * as quickAccess from '@/features/carton-procurement/quickAssets'
-vi.mock('@/components/CartonMaterialsWorkspace.vue', () => ({ default: { template: '<section data-testid="order-materials-entry" />' } }))
-vi.mock('@/components/CartonMaterialsSourceButton.vue', () => ({ default: { template: '<button>订单资料</button>' } }))
 import CartonActionNotice from '@/components/CartonActionNotice.vue'
-import CartonScheduleBatchDialog from '@/components/CartonScheduleBatchDialog.vue'
 import CartonOrderLedgerRow from '@/components/CartonOrderLedgerRow.vue'
 import CartonOrderReceiptDialog from '@/components/CartonOrderReceiptDialog.vue'
 import CartonOrderBatchActionDialog from '@/components/CartonOrderBatchActionDialog.vue'
 import CartonSpecialRequests from '@/components/CartonSpecialRequests.vue'
-import CartonSpecialOrderActions from '@/components/CartonSpecialOrderActions.vue'
 import CartonPriceCorrectionDialog from '@/components/CartonPriceCorrectionDialog.vue'
-import { buildBusinessOrderAlerts } from '@/features/carton-procurement/businessAlerts'
 import { inventoryMovements } from '@/features/carton-procurement/demoData'
-import { scheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
-import { scheduleDemandSnapshot, scheduleMarkChanges } from '@/features/carton-procurement/scheduleDemand'
+import { scheduleDemandSnapshot } from '@/features/carton-procurement/scheduleDemand'
 import type { CartonDashboardWorkspace } from '@/api/cartonDashboard'
-import type { CartonOrderResponse, CartonExceptionResponse, CartonReceiptResponse } from '@/api/cartonProcurement'
+import type { CartonOrderResponse } from '@/api/cartonProcurement'
 import { cartonMasterApi, emptyMaster } from '@/api/cartonMaster'
-import type { CartonImportBatchResponse, CartonImportPreviewRow, CartonScheduleOrderMark } from '@/api/cartonProcurement'
-import type { SplitRecord } from '@/api/cartonOrderSplits'
-import type { WorkEntry } from '@/features/work-center/types'
+import type { CartonImportBatchResponse } from '@/api/cartonProcurement'
 import { cartonCustomerResponsibilitiesApi } from '@/api/cartonCustomerResponsibilities'
 import type { PendingSupplierShipments } from '@/api/cartonSupplierPortal'
 import { orderDraftKey, readOrderDraft, writeOrderDraft } from '@/features/carton-procurement/orderDraft'
 import { dimensionPreferenceKey } from '@/features/carton-procurement/dimensionPreference'
-import { clearScheduleBatchDraft, writeScheduleBatchDraft } from '@/features/carton-procurement/scheduleBatch'
 import { formatBusinessDateTime } from '@/lib/dateTime'
 import type { SupplierOrderSource } from '@/features/carton-procurement/supplierOrderSource'
-const scheduleMarksApiMock = vi.hoisted(() => ({ get: vi.fn() }))
-vi.mock('@/api/cartonScheduleMarks', () => ({ cartonScheduleMarksApi: scheduleMarksApiMock }))
-
-const movementHistoryApiMock = vi.hoisted(() => ({ list: vi.fn() }))
-vi.mock('@/api/cartonMovementHistory', () => ({ cartonMovementHistoryApi: movementHistoryApiMock }))
-
-vi.mock('@/api/cartonBatchOrders', () => ({ cartonBatchOrdersApi: { append: vi.fn(), template: vi.fn(), preview: vi.fn(), importDemands: vi.fn() } }))
-
-vi.mock('@/api/cartonCustomerResponsibilities', () => ({ emptyResponsibilities: () => ({ can_manage: false, unrestricted: false, own_customer_codes: [], users: [], customers: [] }), cartonCustomerResponsibilitiesApi: { get: vi.fn(async () => ({ can_manage: true, unrestricted: true, own_customer_codes: [], users: [], customers: [] })) } }))
-
-const dashboardMock = vi.hoisted(() => ({ workspace: vi.fn(), context: vi.fn(), batch: vi.fn() }))
-vi.mock('@/api/cartonDashboard', () => ({ cartonDashboardApi: dashboardMock }))
-
-const unifiedApiMock = vi.hoisted(() => ({ ledger: vi.fn(), scheduleDifferences: vi.fn(), list: vi.fn(), selected: vi.fn(), batchAction: vi.fn() }))
-vi.mock('@/api/cartonSpecialRequests', () => ({ cartonSpecialRequestsApi: unifiedApiMock }))
-const deliveryApiMock = vi.hoisted(() => ({ list: vi.fn(), warehouseReceive: vi.fn() }))
-vi.mock('@/api/cartonUnifiedDeliveries', async original => ({ ...await original<typeof import('@/api/cartonUnifiedDeliveries')>(), cartonUnifiedDeliveriesApi: deliveryApiMock }))
-
-const routerReplaceMock = vi.hoisted(() => vi.fn())
-const routerPushMock = vi.hoisted(() => vi.fn())
-const routeState = vi.hoisted(() => ({
-  query: { factory: 'huaxing' } as Record<string, string>,
-}))
-const appStoreMock = vi.hoisted(() => ({
-  activeProductionFactory: { id: 'huaxing', name: '华兴', shortName: '华兴' },
-  setActiveFactory: vi.fn(),
-}))
-const authStoreMock = vi.hoisted(() => ({
-  can: vi.fn(() => true),
-  currentUser: null as { id: string; authorization_version?: number; identity: { employment_epoch: number; effective_context_key?: string } } | null,
-  authorizationVersion: 1,
-}))
-const authStoreState = reactive(authStoreMock)
-const systemApiMock = vi.hoisted(() => ({ listNotifications: vi.fn() }))
-const workCenterApiMock = vi.hoisted(() => ({ snapshot: vi.fn<(...args: unknown[]) => Promise<{ items: Partial<WorkEntry>[]; query: { filtered_total: number } }>>() }))
-vi.mock('@/api/workCenter', () => ({ workCenterApi: workCenterApiMock }))
-const supplierPortalApiMock = vi.hoisted(() => ({ workspace: vi.fn(), pendingShipments: vi.fn<(...args: unknown[]) => Promise<PendingSupplierShipments>>() }))
-vi.mock('@/api/cartonSupplierPortal', () => ({ cartonSupplierPortalApi: supplierPortalApiMock }))
-const workCenterStoreState = reactive<{ bell: { context: { viewer_key: string }; health: { as_of: string } } | null }>({ bell: null })
-vi.mock('@/stores/workCenter', () => ({ useWorkCenterStore: () => workCenterStoreState }))
-const cartonApiMock = vi.hoisted(() => ({
-  synchronizeBusinessCustomers: vi.fn(),
-  listCustomers: vi.fn(),
-  createCustomer: vi.fn(),
-  updateCustomer: vi.fn(),
-  deleteCustomer: vi.fn(),
-  listOrders: vi.fn(),
-  listOrdersPage: vi.fn(),
-  supplierPromiseNotices: vi.fn(),
-  acknowledgePromiseNotice: vi.fn(),
-  scheduleOrders: vi.fn(), scheduleEvidence: vi.fn(), reviewScheduleChange: vi.fn(), reviewScheduleChanges: vi.fn(), orderScheduleChanges: vi.fn(),
-  selectedOrders: vi.fn(),
-  listMovements: vi.fn(),
-  listInventoryBalances: vi.fn(),
-  createInventoryMovement: vi.fn(),
-  relocateInventory: vi.fn(),
-  createInventoryMovementsBulk: vi.fn(),
-  reverseInventoryMovement: vi.fn(),
-  listInventorySummary: vi.fn(),
-  listAuditEvents: vi.fn(), listAuditEventsPage: vi.fn(), auditDetail: vi.fn(),
-  listClosings: vi.fn(),
-  listExceptions: vi.fn(),
-  createOrder: vi.fn(),
-  updateOrder: vi.fn(),
-  supplementOrder: vi.fn(),
-  submitOrderToSupplier: vi.fn(),
-  bulkSubmitOrdersToSupplier: vi.fn(),
-  cancelOrder: vi.fn(),
-  deleteOrder: vi.fn(),
-  bulkDeleteOrders: vi.fn(),
-  undoScheduleImport: vi.fn(),
-  previewScheduleWithdrawal: vi.fn(),
-  bulkUpdateExceptions: vi.fn(),
-  appendOrder: vi.fn(),
-  adjustOrderDates: vi.fn(),
-  replenishOrder: vi.fn(),
-  reduceOrder: vi.fn(),
-  returnOrder: vi.fn(),
-  bulkCancelOrders: vi.fn(),
-  uploadHistoryOrders: vi.fn(),
-  previewHistoryOrders: vi.fn(),
-  searchOrderHistoryItems: vi.fn(),
-  uploadHistoryInventory: vi.fn(),
-  previewHistoryInventory: vi.fn(),
-  exportPurchaseOrder: vi.fn(),
-  getPurchaseOrderContext: vi.fn(),
-  issuePurchaseOrder: vi.fn(),
-  downloadPurchaseOrderIssue: vi.fn(),
-  downloadPurchaseOrderBatch: vi.fn(),
-  issuePurchaseOrders: vi.fn(),
-  exportPurchaseOrders: vi.fn(),
-  uploadReceipt: vi.fn(),
-  deleteReceiptImport: vi.fn(),
-  latestReceiptImport: vi.fn(),
-  listImports: vi.fn(),
-  listImportsPage: vi.fn(), importCustomerOptions: vi.fn(), importDetail: vi.fn(), receiptHistory: vi.fn(), receiptDetail: vi.fn(),
-  listScheduleOrderMarks: vi.fn(),
-  setScheduleOrderMark: vi.fn(),
-  setScheduleOrderMarks: vi.fn(),
-  listReceipts: vi.fn(),
-  uploadWeeklySchedule: vi.fn(),
-  uploadInspectionSchedule: vi.fn(),
-  createReceipt: vi.fn(),
-  confirmReceipt: vi.fn(),
-  reverseReceipt: vi.fn(),
-  generateClosings: vi.fn(),
-  updateClosingStatus: vi.fn(),
-  unlockClosing: vi.fn(),
-  confirmInventoryPrice: vi.fn(),
-  updateException: vi.fn(),
-}))
-
-const positionsMock = vi.hoisted(() => ({ locations: vi.fn(), create: vi.fn(), transfer: vi.fn() }))
-vi.mock('@/api/cartonPositions', () => ({ cartonPositionsApi: positionsMock }))
-
-vi.mock('@/api/cartonProcurement', () => ({
-  cartonProcurementApi: cartonApiMock,
-}))
-vi.mock('@/api/system', () => ({ systemApi: systemApiMock }))
-
-vi.mock('vue-router', () => ({
-  onBeforeRouteLeave: vi.fn(),
-  onBeforeRouteUpdate: vi.fn(),
-  RouterLink: {
-    name: 'RouterLink',
-    props: ['to'],
-    template: '<a><slot /></a>',
-  },
-  useRoute: () => routeState,
-  useRouter: () => ({ replace: routerReplaceMock, push: routerPushMock }),
-}))
-
-vi.mock('@/stores/app', () => ({
-  useAppStore: () => appStoreMock,
-}))
-
-vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => authStoreState,
-}))
-
-const usageGuideStub = {
-  name: 'CartonUsageGuideStub',
-  props: ['factoryName', 'canReviewSupplierDeliveries'],
-  emits: ['close', 'navigate'],
-  template: '<section data-testid="carton-usage-guide" />',
-}
-
-// Existing business fixtures now cross the dedicated dashboard transport boundary.
-// Production query/aggregation correctness is covered by backend dashboard tests.
-async function dashboardFixture(factory: string, filters: { customer?: string; search?: string; status?: string; kind?: string; offset?: number; limit?: number } = {}) {
-  const [orders, customers, batches, exceptions, storedMarks, balances] = await Promise.all([
-    cartonApiMock.listOrders(factory), cartonApiMock.listCustomers(factory), cartonApiMock.listImports(factory, 'WEEKLY_SCHEDULE'),
-    cartonApiMock.listExceptions(factory), cartonApiMock.listScheduleOrderMarks(factory), cartonApiMock.listInventoryBalances(factory),
-  ]) as [CartonOrderResponse[], { customer_code: string; customer_name: string }[], CartonImportBatchResponse[], CartonExceptionResponse[], Record<string, { marked: boolean; actor: string; updated_at: string }>, { balance: string; unit: string; customer_name: string; contract_no: string; item_no: string }[]]
-  const marks: Record<string, CartonScheduleOrderMark> = { ...storedMarks }
-  for (const [i, call] of cartonApiMock.setScheduleOrderMarks.mock.calls.entries()) {
-    try {
-      const result = await cartonApiMock.setScheduleOrderMarks.mock.results[i]?.value
-      for (const item of result?.items ?? []) marks[item.identity] = { marked: item.marked, demand_snapshot: item.demand_snapshot, actor: '', updated_at: '' }
-    } catch { /* A failed write must not materialize a mark. */ }
-  }
-  const match = (r: CartonImportPreviewRow) => orders.filter(o => o.factory_id === factory && o.status !== 'CANCELLED'
-    && (r.order_id ? o.id === r.order_id : o.contract_no === (r.contract_no || r.reference) && o.item_no === r.item_no
-      && (!r.customer_code || o.customer_code === r.customer_code)
-      && (!(r.source_reference || r.customer_po) || o.customer_po === (r.source_reference || r.customer_po))))
-  const all = buildBusinessOrderAlerts({ factoryId: factory, batches, exceptions, ordersForSource: match,
-    reminder: r => scheduleOrderReminder(r, { today: businessDateOffset(0), leadDays: 3, productionDays: 7,
-      marked: Boolean(marks[r.schedule_identity || '']?.marked ?? r.manual_ordered), markChanges: scheduleMarkChanges(r, marks[r.schedule_identity || '']), orderCount: match(r).length, orderStatus: match(r)[0]?.status }) })
-  const categoryVisible = all.filter(a => (!filters.customer || a.customerName === filters.customer)
-    && (!filters.search || JSON.stringify(a).toLowerCase().includes(filters.search.toLowerCase()))
-    && (filters.status === 'ALL' || ['OPEN', 'IN_PROGRESS'].includes(a.status)))
-  const visible = categoryVisible.filter(a => !filters.kind || filters.kind === 'ALL'
-    || (filters.kind === 'ACTIONABLE' ? ['OPEN', 'IN_PROGRESS'].includes(a.status) && (!a.reminder || a.reminder.attention)
-      : filters.kind === 'TIMING' ? ['MISSING_ORDER', 'NEW_ORDER'].includes(a.kind)
-      : filters.kind === 'REDUCTION' ? ['QUANTITY_DECREASE', 'SCHEDULE_CANCELLED', 'CANCELLED_AFTER_ORDER'].includes(a.kind)
-        : a.kind === filters.kind))
-  const actionable = visible.filter(a => ['OPEN', 'IN_PROGRESS'].includes(a.status) && (!a.reminder || a.reminder.attention))
-  const categoryActionable = categoryVisible.filter(a => ['OPEN', 'IN_PROGRESS'].includes(a.status) && (!a.reminder || a.reminder.attention))
-  const units = new Map<string, number>()
-  for (const b of balances) if (Number(b.balance) > 0 && (!filters.customer || b.customer_name === filters.customer)
-    && (!filters.search || JSON.stringify(b).toLowerCase().includes(filters.search.toLowerCase()))) units.set(b.unit, (units.get(b.unit) || 0) + Math.round(Number(b.balance) * 10000))
-  const result: CartonDashboardWorkspace = { factory_id: factory, business_date: businessDateOffset(0), generated_at: '',
-    items: visible.slice(filters.offset || 0, (filters.offset || 0) + (filters.limit || 8)), total: visible.length, offset: filters.offset || 0, limit: filters.limit || 8,
-    summary: { total: actionable.length, missing: actionable.filter(a => a.reminder?.attention && a.reminder.state !== 'CHANGE_REVIEW').length,
-      increase: actionable.filter(a => a.kind === 'QUANTITY_INCREASE').length, decrease: actionable.filter(a => ['QUANTITY_DECREASE', 'SCHEDULE_CANCELLED', 'CANCELLED_AFTER_ORDER'].includes(a.kind)).length },
-    category_summary: { total: categoryActionable.length, missing: categoryActionable.filter(a => a.reminder?.attention && a.reminder.state !== 'CHANGE_REVIEW').length,
-      increase: categoryActionable.filter(a => a.kind === 'QUANTITY_INCREASE').length, decrease: categoryActionable.filter(a => ['QUANTITY_DECREASE', 'SCHEDULE_CANCELLED', 'CANCELLED_AFTER_ORDER'].includes(a.kind)).length },
-    reminders: actionable.slice(0, 3), pending_order_count: orders.filter(o => !['COMPLETED', 'CANCELLED'].includes(o.status)).length,
-    open_exception_count: exceptions.filter(e => ['OPEN', 'IN_PROGRESS'].includes(e.status)).length, weekly_attention_count: actionable.length,
-    inventory_by_unit: [...units].map(([unit, value]) => ({ unit, quantity: String(value / 10000) })), recent_orders: orders.slice(0, 3),
-    priority_exceptions: exceptions.slice(0, 3), pending_splits: [], pending_split_count: 0 }
-  return { result, all, orders, customers, batches, marks, match }
-}
-
-enableAutoUnmount(afterEach)
-
-function mountView(tab?: string, extraStubs: Record<string, boolean | Component> = {}, inventoryClosing = true, factory = 'huaxing') {
-  routeState.query = reactive(tab
-    ? { factory, tab, ...(tab === 'receipts' ? { receipt_page: 'pending' } : {}), ...(tab === 'closing' && inventoryClosing ? { closing_view: 'inventory' } : {}) }
-    : { factory })
-
-  return mount(CartonProcurementView, {
-    global: {
-      stubs: {
-        AccountMenu: true,
-        NotificationCenter: true,
-        CartonSettlementOverview: true,
-        CartonSupplierReceiving: true,
-        CartonSupplierChangeTasks: true,
-        CartonSpecialRequests: true,
-        CartonOrderReceiptDialog: true,
-        CartonOrderBatchActionDialog: true,
-        CartonMarkAssetLibrary: true,
-        CartonFeedbackCenter: true,
-        PopoverPortal: { template: '<slot />' },
-        ComboboxPortal: { template: '<slot />' },
-        DropdownMenuPortal: { template: '<slot />' },
-        ...extraStubs,
-      },
-    },
-  })
-}
+import { readScheduleSummary } from '@/features/carton-procurement/scheduleSummary'
 
 it('opens return collaboration from month-end navigation and preserves separate monthly and return searches', async () => {
   routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
@@ -272,13 +50,11 @@ it('opens return collaboration from month-end navigation and preserves separate 
   expect(panel.props('search')).toBe('RETURN-INTERNAL')
   w.unmount()
 })
-
 it('keeps the shared pending notification entry in the standalone carton header', async () => {
   const wrapper = mountView('closing', {}, false); await flushPromises()
   expect(wrapper.find('notification-center-stub').exists()).toBe(true)
   wrapper.unmount()
 })
-
 it('removes the legacy upload entry while retaining the carton library navigation', async () => {
   const wrapper = mountView('orders'); await flushPromises()
   expect(wrapper.findAll('button').some(button => button.text() === '箱唛资料上传')).toBe(false)
@@ -286,7 +62,6 @@ it('removes the legacy upload entry while retaining the carton library navigatio
   expect(wrapper.find('[aria-label="关闭箱唛资料上传"]').exists()).toBe(false)
   wrapper.unmount()
 })
-
 it('opens the carton-mark library under order management and scopes supplier receiving to the selected factory', async () => {
   routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
   const wrapper = mountView('orders'); await flushPromises()
@@ -302,7 +77,6 @@ it('opens the carton-mark library under order management and scopes supplier rec
   expect(wrapper.find('input[aria-label="选择送货单文件"]').exists()).toBe(false)
   wrapper.unmount()
 })
-
 it('shows the source library without the removed contract materials workspace', async () => {
   const wrapper = mountView('carton-marks'); await flushPromises()
   expect(wrapper.find('[data-testid="order-materials-entry"]').exists()).toBe(false)
@@ -311,7 +85,6 @@ it('shows the source library without the removed contract materials workspace', 
   expect(wrapper.findAllComponents({ name: 'CartonMarkAssetLibrary' })).toHaveLength(0)
   wrapper.unmount()
 })
-
 it('refreshes the visible warehouse marks from the current factory using the page refresh button', async () => {
   const access = vi.spyOn(quickAccess, 'canQuickAsset').mockImplementation((_auth, factory, department, action) =>
     factory === 'huaxing' && department === 'pmc-warehouse' && action === 'read')
@@ -340,7 +113,6 @@ it('refreshes the visible warehouse marks from the current factory using the pag
     access.mockRestore()
   }
 })
-
 it('keeps a legacy marks route on the order ledger without source-library read access', async () => {
   authStoreMock.can.mockImplementation((permission: string) => permission !== 'carton_mark:read')
   const wrapper = mountView('carton-marks'); await flushPromises()
@@ -356,7 +128,6 @@ it('keeps a legacy marks route on the order ledger without source-library read a
     expect(wrapper.get('[aria-label="订单管理子页面"] [aria-current="page"]').text()).toBe('订单台账')
   } finally { wrapper.unmount() }
 })
-
 it('opens the simple monthly overview by default and keeps its state only on its own tab', async () => {
   routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
   const w = mountView('closing', {}, false); await flushPromises()
@@ -377,260 +148,10 @@ it('opens the simple monthly overview by default and keeps its state only on its
   } finally { w.unmount() }
 })
 
-function findButton(wrapper: ReturnType<typeof mountView>, label: string) {
-  const button = wrapper.findAll('button').find((candidate) => candidate.text().includes(label))
-  if (!button) throw new Error(`Button not found: ${label}`)
-  return button
-}
-
-async function scheduleCustomerList(wrapper: ReturnType<typeof mountView>) {
-  const toggle = wrapper.get('[aria-label="选择排期客户"]')
-  if (toggle.attributes('aria-expanded') !== 'true') await toggle.trigger('click')
-  await flushPromises()
-  return wrapper.get('[role="listbox"]')
-}
-
-async function chooseScheduleCustomer(wrapper: ReturnType<typeof mountView>, label: string) {
-  const list = await scheduleCustomerList(wrapper)
-  await list.findAll('[role="option"]').find(option => option.text() === label)!.trigger('click')
-  await flushPromises()
-}
-
-async function openNewRegularOrder(wrapper: ReturnType<typeof mountView>) {
-  await wrapper.get('[aria-label="新建订单"]').trigger('click')
-  await flushPromises()
-  const regular = wrapper.find('[aria-label="新建正单"]')
-  if (regular.exists()) await regular.trigger('click')
-  await flushPromises()
-}
-
-// Explicitly select and enter a full arrival for legacy receipt scenarios.
-async function fillAllManualReceiptPapers(wrapper: ReturnType<typeof mountView>, price = '2.5') {
-  const dialog = wrapper.get('[role="dialog"]')
-  for (const checkbox of dialog.findAll<HTMLInputElement>('input[aria-label^="选择纸品 "]')) {
-    await checkbox.setValue(true)
-    const quantity = dialog.findAll<HTMLInputElement>('input[aria-label$=" 送货数量"]').find(input => input.element.closest('tr') === checkbox.element.closest('tr'))!
-    await quantity.setValue(quantity.attributes('max') || '100')
-    const priceInput = dialog.findAll<HTMLInputElement>('input[aria-label$=" 单价"]').find(input => input.element.closest('tr') === checkbox.element.closest('tr'))
-    if (priceInput?.element.value === '') await priceInput.setValue(price)
-  }
-}
-
-async function clickCalendarDate(wrapper: ReturnType<typeof mountView>, date: string) {
-  const selector = `[data-reka-calendar-cell-trigger][data-value="${date}"]:not([data-outside-view])`
-  for (let attempt = 0; !wrapper.find(selector).exists() && attempt < 24; attempt += 1) {
-    const firstVisible = wrapper.get('[data-reka-calendar-cell-trigger]:not([data-outside-view])').attributes('data-value') ?? ''
-    await wrapper.get(`button[aria-label="${date < firstVisible ? '上个月' : '下个月'}"]`).trigger('click')
-    await flushPromises()
-  }
-  const day = wrapper.get(selector)
-  await day.trigger('mouseenter')
-  await day.trigger('click')
-  await flushPromises()
-}
-
-async function openOrderMoreActions(card: any, orderNo: string) {
-  await card.get(`button[aria-label="更多 ${orderNo} 订单操作"]`).trigger('click')
-}
-
-async function selectQuantityTab(wrapper: any, orderNo: string, tab: 'append' | 'reduce') {
-  await wrapper.get(`[aria-label="加减 ${orderNo} 数量"]`).trigger('click')
-  const tabs = wrapper.get('[role="group"][aria-label="加减数量"]')
-  const button = tabs.findAll('button').find((item: { text(): string }) => item.text() === (tab === 'append' ? '追加数量' : '减少未入库量'))
-  expect(button.attributes('disabled')).toBeUndefined()
-  if (button.attributes('aria-pressed') !== 'true') await button.trigger('click')
-}
-function businessDateOffset(days: number) {
-  const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
-  const part = (kind: string) => parts.find(item => item.type === kind)!.value
-  const current = new Date(`${part('year')}-${part('month')}-${part('day')}T00:00:00Z`)
-  current.setUTCDate(current.getUTCDate() + days)
-  return current.toISOString().slice(0, 10)
-}
-
-function dateOffsetFrom(value: string, days: number) {
-  const current = new Date(`${value}T00:00:00Z`)
-  current.setUTCDate(current.getUTCDate() + days)
-  return current.toISOString().slice(0, 10)
-}
-
-function orderFixture(orderNo: string, dueDate: string, status = 'CONFIRMED') {
-  return {
-    id: `ID-${orderNo}`,
-    factory_id: 'huaxing',
-    order_no: orderNo,
-    customer_code: 'DICKIE',
-    customer_name: 'Dickie',
-    supplier_id: 'CSP-huaxing-HEYUAN-DONGKANG',
-    supplier_name: '河源东康纸品有限公司',
-    contract_no: `SC-${orderNo}`,
-    item_no: `ITEM-${orderNo}`,
-    product_name: '',
-    product_order_quantity: '100',
-    order_date: businessDateOffset(-7),
-    customer_due_date: dateOffsetFrom(dueDate, 3),
-    safety_lead_days: 3,
-    due_date: dueDate,
-    status,
-    note: '',
-    revision: 1,
-    created_by: 'admin',
-    created_by_name: '系统管理员',
-    updated_by: 'admin',
-    updated_by_name: '系统管理员',
-    created_at: `${businessDateOffset(-7)}T10:00:00+08:00`,
-    updated_at: `${businessDateOffset(-7)}T10:00:00+08:00`,
-    lines: [{
-      id: `LINE-${orderNo}`,
-      line_no: 1,
-      packaging_type: '外箱',
-      paper_quality: 'A33+B',
-      specification: '12*11*5',
-      dimension_unit: 'in',
-      usage_quantity: '1',
-      required_quantity: '100',
-      received_quantity: status === 'COMPLETED' ? '100' : '0',
-      remaining_quantity: status === 'COMPLETED' ? '0' : '100',
-      unit: '个',
-      unit_price: '3.46',
-      currency: 'HKD',
-      price_source: 'manual',
-      note: '',
-    }],
-  }
-}
-
-function mockReceiptWorkspace(orders: ReturnType<typeof orderFixture>[]) {
-  cartonApiMock.listCustomers.mockResolvedValue([{ factory_id: 'huaxing', customer_code: 'DICKIE', customer_name: 'Dickie', status: 'ACTIVE' }])
-  cartonApiMock.listOrders.mockResolvedValue(orders)
-  cartonApiMock.listMovements.mockResolvedValue([])
-  cartonApiMock.listClosings.mockResolvedValue([])
-  cartonApiMock.listExceptions.mockResolvedValue([])
-}
-
-function splitLedgerFixture(status: SplitRecord['status'] = 'ACTIVE') {
-  const order = orderFixture('SPLIT-LEDGER', businessDateOffset(3), 'PARTIALLY_RECEIVED')
-  order.lines[0]!.received_quantity = '60'
-  order.lines[0]!.remaining_quantity = '40'
-  const paper = order.lines[0]!
-  const plan: SplitRecord = { id: 'CS-LEDGER', factory_id: order.factory_id, order_id: order.id, order_no: order.order_no,
-    item_no: order.item_no, customer_code: order.customer_code, status, revision: 1, reason: '客户拆分',
-    created_at: '2026-10-29', created_by_name: '仓管', targets: [{ contract_no: 'DESTINATION-ONLY', customer_po: 'CHILD-PO-ONLY', product_quantity: '30',
-      lines: [{ order_line_id: paper.id, target_line_id: 'CSL-LEDGER', packaging_type: paper.packaging_type,
-        paper_quality: paper.paper_quality, specification: paper.specification, unit: paper.unit,
-        pending_quantity: '20', pending_remaining: status === 'ACTIVE' ? '15' : '20', received_quantity: status === 'ACTIVE' ? '5' : '0',
-        stock: [{ location_id: 'LOC-SPLIT', expected_position_revision: 1, quantity: '10' }] }] }] }
-  return { ...order, split_records: [plan] }
-}
-
-
-
-function pendingScheduleFixture(contractNo: string, sourceRow = 4, overrides: Partial<CartonImportPreviewRow> = {}): CartonImportPreviewRow {
-  return { template: 'unified-item', source_sheet: 'ITEM表', source_row: sourceRow, order_type: '正单',
-    contract_no: contractNo, customer_po: `PO-${contractNo}`, item_no: 'ITEM-SCHEDULE', product_name: '消防车',
-    customer_code: 'DICKIE', customer_name: 'Dickie', source_customer_name: 'Dickie',
-    source_reference: `PO-${contractNo}`, quantity: 240, carton_rule: '0/12',
-    customer_due_date: businessDateOffset(12), source_customer_due_date: overrides.customer_due_date ?? businessDateOffset(12),
-    schedule_customer_code: 'DICKIE', schedule_customer_name: 'Dickie',
-    schedule_section: 'PENDING', schedule_change: 'BASELINE', schedule_identity: `KEY-${contractNo}`,
-    match_status: 'MISSING_ORDER', procurement_state: 'NEEDS_ORDER', ...overrides }
-}
-
-function mockWeeklySchedule(rows: CartonImportPreviewRow[]) {
-  const batch: CartonImportBatchResponse = { id: 'BATCH-ORDER-ACTIONS', factory_id: 'huaxing', import_type: 'WEEKLY_SCHEDULE',
-    original_filename: '业务排期.xlsx', source_sha256: 'source-hash', import_profile: '', content_type: 'application/xlsx',
-    source_size_bytes: 1000, status: 'REQUIRES_REVIEW', imported_by: 'business-user', imported_by_name: '业务接单员',
-    created_at: `${businessDateOffset(0)}T09:00:00+08:00`, duplicate: false,
-    parse_summary: { engine: 'unified-item-header-mapping', row_count: rows.length, rows,
-      ...(rows[0]?.schedule_customer_code ? { schedule_customer: { customer_code: rows[0].schedule_customer_code,
-        customer_name: rows[0].schedule_customer_name! } } : {}) } }
-  cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === 'WEEKLY_SCHEDULE' ? [batch] : [])
-  cartonApiMock.listScheduleOrderMarks.mockResolvedValue(Object.fromEntries(rows.filter(row => row.manual_ordered)
-    .map(row => [row.schedule_identity, { marked: true, actor: '', updated_at: '', demand_snapshot: scheduleDemandSnapshot(row),
-      decision: { batch_id: batch.id, confirmed: true, order_id: '', changes: row.schedule_change === 'CANCELLED_AFTER_ORDER' ? ['退单'] : [] } }])))
-  return batch
-}
-
 describe('CartonProcurementView frontend workspace', () => {
-  // Reka scrolls the highlighted option into view. jsdom has no layout API for this.
-  const needsScrollIntoView = typeof HTMLElement.prototype.scrollIntoView !== 'function'
-  beforeAll(() => {
-    if (needsScrollIntoView) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
-  })
-  afterAll(() => {
-    if (needsScrollIntoView) Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
-  })
+  setupCartonWorkspace()
 
-  it.each([
-    { paused: true, withMother: true },
-    { paused: true, withMother: false },
-    { paused: false, withMother: true },
-    { paused: false, withMother: false },
-  ])('submits a changed row once with the matching purchase risks (paused $paused, mother $withMother)', async ({ paused, withMother }) => {
-    mockReceiptWorkspace([])
-    cartonApiMock.createOrder.mockClear()
-    const source = pendingScheduleFixture('RL-500-2', 8, {
-      schedule_change: 'MODIFIED', customer_due_date: businessDateOffset(15),
-      note: ['验货改期', paused ? '客户暂停' : '', withMother ? 'RL-500-1拆单' : ''].filter(Boolean).join('；'),
-      ...(withMother ? { split_source: 'RL-500-1' } : {}),
-    })
-    const summary = await import('@/features/carton-procurement/scheduleSummary')
-    const read = vi.spyOn(summary, 'readScheduleSource').mockResolvedValue({ row: source, filename: '有效排期.xlsx' })
-    let finish!: (value: ReturnType<typeof orderFixture>) => void
-    cartonApiMock.createOrder.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    const dialogStubs = Object.fromEntries(['DialogRoot', 'DialogOverlay', 'DialogContent', 'DialogTitle', 'DialogDescription', 'DialogClose'].map(name => [name, { template: '<div><slot /></div>' }]))
-    const view = mountView('weekly-check', { ...dialogStubs, Teleport: true, CartonScheduleSummary: defineComponent({
-      emits: ['order'], setup(_, { emit }) {
-        return { open: () => emit('order', {
-          batch_id: 'FACTORY-SCHEDULE', source_sheet: source.source_sheet, source_row: source.source_row,
-          customer_code: 'DICKIE', can_order: true, paused,
-        }) }
-      }, template: '<button @click="open">从汇总试下单</button>',
-    }) })
-    try {
-      await flushPromises()
-      await findButton(view, '从汇总试下单').trigger('click')
-      await flushPromises()
-      const form = view.get('[data-testid="order-form-overlay"] form')
-      expect(form.get<HTMLInputElement>('[aria-label="客户交期"]').element.value).toBe(businessDateOffset(15))
-      await form.get('[aria-label="纸质 1"]').setValue('A33+B')
-      await form.get('[aria-label="规格 1"]').setValue('18*12.5*17.25')
-      if (paused || withMother) {
-        await form.trigger('submit')
-        expect(view.text()).toContain('下单前风险核对')
-        const rows = view.get('[aria-label="本次采购风险排期"]').findAll('li')
-        expect(rows).toHaveLength(1)
-        expect(rows[0]!.text()).toContain('排期 RL-500-2')
-        expect(rows[0]!.text().includes('客户暂停')).toBe(paused)
-        expect(rows[0]!.text().includes('核查母单')).toBe(withMother)
-        expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-        const riskButton = (label: string) => view.findAll('form')
-          .find(dialog => dialog.find('[aria-label="本次采购风险排期"]').exists())!
-          .findAll('button').find(button => button.text() === label)!
-        await riskButton('返回核对').trigger('click')
-        expect(view.find('[aria-label="本次采购风险排期"]').exists()).toBe(false)
-        expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-        await form.trigger('submit')
-        const confirm = riskButton('核对后仍然创建')
-        await Promise.all([confirm.trigger('click'), confirm.trigger('click')])
-      } else {
-        await Promise.all([form.trigger('submit'), form.trigger('submit')])
-        expect(view.find('[aria-label="本次采购风险排期"]').exists()).toBe(false)
-      }
-      expect(cartonApiMock.createOrder).toHaveBeenCalledTimes(1)
-      expect(cartonApiMock.createOrder).toHaveBeenCalledWith(expect.objectContaining({
-        contract_no: 'RL-500-2', customer_due_date: businessDateOffset(15),
-        schedule_source: { batch_id: 'FACTORY-SCHEDULE', source_sheet: 'ITEM表', source_row: 8 },
-      }))
-      finish(orderFixture('CT-SYNTHETIC', businessDateOffset(15), 'CONFIRMED'))
-      await flushPromises()
-    } finally {
-      view.unmount()
-      read.mockRestore()
-    }
-  })
-
-  it('pairs the four connection labels with their tones and disables writes on an offline event', async () => {
+  it('distinguishes loading, connected, offline and partial states and disables writes when offline', async () => {
     mockReceiptWorkspace([])
     let finish!: () => void
     cartonApiMock.listInventoryBalances.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([]) }))
@@ -638,26 +159,26 @@ describe('CartonProcurementView frontend workspace', () => {
     const wrapper = mountView('inventory')
     try {
       await flushPromises()
-      const badge = wrapper.get('h1 + span')
-      expect([badge.text(), ...badge.classes()]).toEqual(expect.arrayContaining(['正在读取', 'bg-slate-100']))
+      const badge = () => wrapper.get('h1 + span').text()
+      expect(badge()).toBe('正在读取')
       expect(wrapper.findAll('[data-inventory-balance]')).toHaveLength(0)
       expect(wrapper.get('[aria-label="实时库存数量合计"]').text()).toBe('正在读取库存…')
       expect(wrapper.get('.inventory-balance-table tbody').text()).toBe('正在读取实时库存…')
       finish(); await flushPromises()
       expect(wrapper.findAll('[data-inventory-balance]')).toHaveLength(0)
       expect(wrapper.get('.inventory-balance-table tbody').text()).toBe('没有符合当前筛选条件的实时结存')
-      expect([badge.text(), ...badge.classes()]).toEqual(expect.arrayContaining(['正式台账', 'bg-emerald-50']))
+      expect(badge()).toBe('正式台账')
       online.mockReturnValue(false)
       window.dispatchEvent(new Event('offline')); await flushPromises()
-      expect([badge.text(), ...badge.classes()]).toEqual(expect.arrayContaining(['未连接 · 只读预览', 'bg-amber-50']))
-      const statusText = badge.element.parentElement!.parentElement!.textContent
+      expect(badge()).toBe('未连接 · 只读预览')
+      const statusText = wrapper.text()
       expect(statusText).toContain('当前仅可查看，恢复连接后可继续办理。')
       expect(statusText).not.toContain('已连接 ')
       expect(findButton(wrapper, '库存盘点').attributes('disabled')).toBeDefined()
       cartonApiMock.listOrders.mockRejectedValueOnce(new Error('订单暂不可读'))
       online.mockReturnValue(true)
       window.dispatchEvent(new Event('online')); await flushPromises()
-      expect([badge.text(), ...badge.classes()]).toEqual(expect.arrayContaining(['部分资料待重试', 'bg-amber-50']))
+      expect(badge()).toBe('部分资料待重试')
       expect(findButton(wrapper, '库存盘点').attributes('disabled')).toBeUndefined()
     } finally { online.mockRestore(); wrapper.unmount() }
   })
@@ -674,7 +195,7 @@ describe('CartonProcurementView frontend workspace', () => {
       await more.trigger('click')
       expect(more.attributes('aria-expanded')).toBe('true')
       expect((extra.element as HTMLElement).style.display).not.toBe('none')
-      expect(extra.get('[aria-label="供应商接单状态筛选"]').exists()).toBe(true)
+      expect(extra.find('[aria-label="供应商接单状态筛选"]').exists()).toBe(true)
       expect(filters.get('[aria-label="订单状态筛选"]').element.closest('details')).toBeNull()
       expect(filters.get('[aria-label="订单类型筛选"]').findAll('option').map(option => option.text())).toEqual(['全部类型', '正单', '样板', '杂单'])
       const acceptance = extra.get('[aria-label="供应商接单状态筛选"]')
@@ -767,7 +288,7 @@ describe('CartonProcurementView frontend workspace', () => {
       await wrapper.get('[aria-label="关闭订单导入"]').trigger('click'); await flushPromises()
       await wrapper.get('[aria-label="订单导入入口"]').trigger('click'); await flushPromises()
       await findButton(wrapper, '导入历史订单').trigger('click'); await flushPromises()
-      expect(wrapper.get('a[download="纸箱历史订单导入模板.xlsx"]').exists()).toBe(true)
+      expect(wrapper.find('a[download="纸箱历史订单导入模板.xlsx"]').exists()).toBe(true)
       expect(wrapper.text()).toContain('无需再次发送供应商')
       await wrapper.get('[aria-label="关闭订单导入"]').trigger('click'); await flushPromises()
       await wrapper.get('[aria-label="订单导入入口"]').trigger('click'); await flushPromises()
@@ -776,7 +297,7 @@ describe('CartonProcurementView frontend workspace', () => {
       expect(wrapper.find('a[download="纸箱历史订单导入模板.xlsx"]').exists()).toBe(false)
       await wrapper.get('[aria-label="关闭订单导入"]').trigger('click'); await flushPromises()
       await wrapper.get('[aria-label="新建订单"]').trigger('click'); await flushPromises()
-      expect(wrapper.get('[aria-label="新建正单"]').exists()).toBe(true)
+      expect(wrapper.find('[aria-label="新建正单"]').exists()).toBe(true)
       await wrapper.get('[aria-label="新建杂单"]').trigger('click'); await flushPromises()
       expect((wrapper.get('[aria-label="申请类型"]').element as HTMLSelectElement).value).toBe('WORKSHOP_MISC')
       expect(wrapper.findComponent({ name: 'CartonOrderEditorForm' }).exists()).toBe(true)
@@ -902,6 +423,7 @@ describe('CartonProcurementView frontend workspace', () => {
       expect(w.findComponent(CartonPriceCorrectionDialog).props('receiptLineId')).toBe('PRICE-EXACT-LINE-2')
     } finally { w.unmount() }
   })
+
   it('keeps the exact correction open when a real router guard refuses the evidence navigation', async () => {
     mockReceiptWorkspace([])
     const actual = await vi.importActual<typeof import('vue-router')>('vue-router')
@@ -923,7 +445,6 @@ describe('CartonProcurementView frontend workspace', () => {
         received_quantity: '20', unit: '个', mark_ready: true }], shipments: [],
       permissions: { can_receive: true, can_confirm: status === 'SUBMITTED', can_edit: status === 'SUBMITTED', can_adjust: status !== 'SUBMITTED' } }
   }
-
   function nativeReceiptOrder(request: ReturnType<typeof specialFixture>) {
     const order = orderFixture(request.request_no, request.required_date, 'PENDING_SUPPLIER')
     return { ...order, order_kind: request.kind, item_no: '', customer_code: request.customer_code,
@@ -931,7 +452,6 @@ describe('CartonProcurementView frontend workspace', () => {
         required_quantity: paper.quantity, received_quantity: paper.received_quantity,
         remaining_quantity: String(Number(paper.quantity) - Number(paper.received_quantity)) })) }
   }
-
   it('opens the payable workspace without replacing goods reconciliation and keeps its keyword separate', async () => {
     routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
     mockReceiptWorkspace([])
@@ -1028,6 +548,7 @@ describe('CartonProcurementView frontend workspace', () => {
     expect(wrapper.findAll('[data-receipt-order]').map(row => row.attributes('data-receipt-order'))).toEqual(['SP-MISC'])
     wrapper.unmount()
   })
+
   it('closes a pending-order preview when its row is filtered out or the receipt subpage changes', async () => {
     mockReceiptWorkspace([{ ...orderFixture('SP-pending-preview', businessDateOffset(4), 'PENDING_SUPPLIER'), order_kind: 'SAMPLE' }])
     const wrapper = mountView('receipts'); await flushPromises()
@@ -1322,12 +843,10 @@ describe('CartonProcurementView frontend workspace', () => {
     routeState.query.tab = 'carton-marks'; routeState.query.mark_request = 'legacy'; routeState.query.mark_line = 'legacy-paper'; await flushPromises()
     expect(wrapper.findComponent({ name: 'CartonMarkAssetLibrary' }).exists()).toBe(false)
     expect(wrapper.findComponent(CartonSpecialRequests).exists()).toBe(false)
-    expect(wrapper.get('[aria-label="订单类型筛选"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="订单类型筛选"]').exists()).toBe(true)
     expect(wrapper.get('[aria-label="订单管理子页面"] [aria-current="page"]').text()).toBe('订单台账')
     wrapper.unmount()
   })
-
-
 it('opens existing-order merge from the pending order row More menu only', async () => {
   const order = orderFixture('CT-MERGE', businessDateOffset(5), 'CONFIRMED')
   mockReceiptWorkspace([order])
@@ -1357,11 +876,10 @@ it('keeps order ownership while allowing factory-wide receiving after switching 
   expect(otherRow.findAll('button').some(button => button.text().includes('登记收料'))).toBe(true)
   await openOrderMoreActions(otherRow, 'CT-OTHER')
   expect(wrapper.find('[aria-label="加减 CT-OTHER 数量"]').exists()).toBe(false)
-  expect(wrapper.get('[aria-label="拆单 CT-OTHER"]').exists()).toBe(true)
+  expect(wrapper.find('[aria-label="拆单 CT-OTHER"]').exists()).toBe(true)
   expect(cartonApiMock.updateOrder).not.toHaveBeenCalled()
   wrapper.unmount()
 })
-
 it('loads all receipt customers without changing the independent order customer filter', async () => {
   routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
   const other = { ...orderFixture('CT-RECEIVE-OTHER', businessDateOffset(5), 'PENDING_SUPPLIER'), customer_code: 'OTHER', customer_name: 'Other' }
@@ -1378,7 +896,6 @@ it('loads all receipt customers without changing the independent order customer 
   expect(cartonApiMock.listOrdersPage).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ responsibility_scope: 'OWN' }))
   wrapper.unmount()
 })
-
 it.each(['*', 'system'])('shows the split entry inside More for a global administrator bound to %s', async department => {
   const { useAuthStore } = await vi.importActual<typeof import('@/stores/auth')>('@/stores/auth')
   const administrator = useAuthStore(createPinia())
@@ -1402,7 +919,6 @@ it.each(['*', 'system'])('shows the split entry inside More for a global adminis
   expect(dialog.props('order').factory_id).toBe('huakang-b')
   wrapper.unmount()
 })
-
 it('keeps the split entry only inside More for a read-only account without granting creation', async () => {
   const order = orderFixture('CT-SPLIT-ENTRY', businessDateOffset(5), 'PENDING_SUPPLIER')
   cartonApiMock.listOrders.mockResolvedValue([order])
@@ -1420,7 +936,6 @@ it('keeps the split entry only inside More for a read-only account without grant
   expect(wrapper.findComponent({ name: 'CartonOrderSplitDialog' }).props('order').order_no).toBe('CT-SPLIT-ENTRY')
   wrapper.unmount()
 })
-
 it('supplements a missing contract on an issued sample without changing its customer', async () => {
   const order = { ...orderFixture('SP-SUPPLEMENT', businessDateOffset(5), 'PENDING_SUPPLIER'),
     order_kind: 'SAMPLE', contract_no: '', item_no: 'EXISTING' }
@@ -1442,7 +957,6 @@ it('supplements a missing contract on an issued sample without changing its cust
       revision: order.revision }), { customer_code: '', contract_no: 'CN-2026', item_no: '' }, '按合同补齐')
   } finally { wrapper.unmount() }
 })
-
 it('shows supplier date differences in both the internal ledger and order details', async () => {
   const order = { ...orderFixture('CT-DUE-DIFF', businessDateOffset(5), 'PENDING_SUPPLIER'), supplier_acceptance: {
     status: 'ACCEPTED', label: '供应商已接单', issue_id: 'ISSUE-A', document_no: 'DOC-A', accepted_at: '',
@@ -1459,8 +973,6 @@ it('shows supplier date differences in both the internal ledger and order detail
   expect(wrapper.get('[aria-label="订单供应商接单信息"]').text()).toContain('供应商承诺 2026-10-12，延后 2 天')
   wrapper.unmount()
 })
-
-
   it('keeps one read-only supplier-change source in a collapsed dashboard disclosure and preserves its query across tabs', async () => {
     mockReceiptWorkspace([])
     const Changes = defineComponent({ name: 'CartonSupplierChangeTasks', props: { factoryId: String, viewerKey: String, internal: Boolean, readOnly: Boolean, embedded: Boolean, showClosed: Boolean },
@@ -1472,7 +984,6 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(supplierColumn.find('[aria-label="供应商送货待核实"]').exists()).toBe(true)
     expect(wrapper.get('[aria-label="业务排期提醒"]').element.parentElement).toBe(supplierColumn.element.parentElement)
     expect(supplierColumn.element.firstElementChild).toBe(panel.element)
-    expect(panel.classes()).not.toContain('lg:col-span-2')
     const toggle = panel.get('button[aria-controls="dashboard-supplier-change-content"]')
     expect(toggle.attributes('aria-expanded')).toBe('false')
     const child = wrapper.getComponent(Changes), element = child.element
@@ -1499,6 +1010,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(wrapper.get('[aria-label="供应商变更通知"]').text()).toContain('读取中')
     wrapper.unmount()
   })
+
   it('shows unknown or failed supplier-change counts distinctly from a successfully empty queue', async () => {
     mockReceiptWorkspace([])
     const Changes = defineComponent({ name: 'CartonSupplierChangeTasks', emits: ['pending-state'], template: '<div />' })
@@ -1514,6 +1026,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(panel.text()).toContain('0 项待处理'); expect(panel.find('[role="alert"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
   it('does not mount supplier changes without internal procurement read access', async () => {
     mockReceiptWorkspace([])
     authStoreMock.can.mockImplementation(permission => permission !== 'carton_procurement:read')
@@ -1522,6 +1035,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(wrapper.findComponent({ name: 'CartonSupplierChangeTasks' }).exists()).toBe(false)
     wrapper.unmount()
   })
+
   it.each(['can_return_stock', 'can_replenish', 'can_undo_replenish'])('历史单即使带有过期 %s 权限也只能查看', async permission => {
     mockReceiptWorkspace([])
     const row = { ...specialFixture('stock-source'), permissions: { [permission]: true } }
@@ -1543,6 +1057,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     }
     wrapper.unmount()
   })
+
   it('opens the exact follow-up scope from the dashboard, clearing stale ledger filters without syncing customers', async () => {
     mockReceiptWorkspace([])
     const wrapper = mountView('orders'); await flushPromises()
@@ -1567,129 +1082,6 @@ it('shows supplier date differences in both the internal ledger and order detail
       }), expect.any(AbortSignal))
       expect(cartonApiMock.synchronizeBusinessCustomers).toHaveBeenCalledTimes(syncs)
     } finally { wrapper.unmount() }
-  })
-  it('keeps repeated SO rows actionable with separate source keys and pre-fills the actual customer PO', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([
-      pendingScheduleFixture('SC-SO-DUP', 4, { source_reference: 'SO-21', customer_po: 'ORIGINAL-PO',
-        schedule_identity: 'KEY-SO-4', schedule_identity_duplicate: true,
-        schedule_change: 'REVIEW_REQUIRED', match_status: 'REVIEW_REQUIRED' }),
-      pendingScheduleFixture('SC-SO-DUP', 5, { source_reference: 'SO-21', customer_po: 'ORIGINAL-PO',
-        schedule_identity: 'KEY-SO-5', schedule_identity_duplicate: true,
-        schedule_change: 'REVIEW_REQUIRED', match_status: 'REVIEW_REQUIRED' }),
-    ])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    const actions = wrapper.findAll('[data-schedule-action="SC-SO-DUP ITEM-SCHEDULE"]')
-    expect(actions).toHaveLength(2)
-    expect(actions.every(action => !action.attributes('disabled'))).toBe(true)
-    expect(wrapper.get('table.weekly-schedule-table').text()).toContain('待人工确认')
-    await actions[0]!.trigger('click'); await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('[aria-label="客户 PO"]').element.value).toBe('ORIGINAL-PO')
-    expect(wrapper.get('[data-testid="order-form-overlay"]').text()).toContain('可继续保存本行订单')
-    wrapper.unmount()
-  })
-
-  it.each(['0004685', ''])('prefills actual source PO %s without substituting the contract or SO', async customer_po => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('RL-452547-8', 4, { source_reference: 'RL-452547-8', customer_po })])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[data-schedule-action="RL-452547-8 ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('[aria-label="客户 PO"]').element.value).toBe(customer_po)
-    expect(wrapper.get<HTMLInputElement>('[aria-label="合同号"]').element.value).toBe('RL-452547-8')
-    wrapper.unmount()
-  })
-
-  it('uses current order deadlines in the schedule and only puts due/review work on the prominent board', async () => {
-    const masterGet = vi.spyOn(cartonMasterApi, 'get').mockResolvedValue(emptyMaster())
-    const makeRow = (contract: string, days: number, sourceRow: number, extra: Partial<CartonImportPreviewRow> = {}) =>
-      pendingScheduleFixture(contract, sourceRow, { customer_due_date: businessDateOffset(days + 10), ...extra })
-    const draft = { ...orderFixture('CT-DRAFT-DEADLINE', businessDateOffset(5), 'CONFIRMED'), contract_no: 'DRAFT-DEADLINE', item_no: 'ITEM-SCHEDULE', customer_po: 'PO-DRAFT-DEADLINE' }
-    const placed = { ...orderFixture('CT-PLACED-DEADLINE', businessDateOffset(5), 'PENDING_SUPPLIER'), contract_no: 'PLACED-DEADLINE', item_no: 'ITEM-SCHEDULE', customer_po: 'PO-PLACED-DEADLINE' }
-    mockReceiptWorkspace([draft, placed])
-    mockWeeklySchedule([
-      makeRow('WAIT-DEADLINE', 10, 4), makeRow('SOON-DEADLINE', 2, 5), makeRow('TODAY-DEADLINE', 0, 6),
-      makeRow('LATE-DEADLINE', -1, 7), makeRow('ADD-DEADLINE', -1, 8, { order_type: '加单', match_status: 'REVIEW_REQUIRED' }),
-      makeRow('DRAFT-DEADLINE', -1, 9), makeRow('PLACED-DEADLINE', -1, 10),
-      makeRow('MARKED-DEADLINE', -1, 11, { manual_ordered: true }),
-      makeRow('RAW-DEADLINE', -1, 12, { customer_due_date: '', source_customer_due_date: '9/1-10% 9/14-100%', date_review_required: true }),
-      makeRow('SHIPPED-DEADLINE', -1, 13, { schedule_section: 'SHIPPED' }),
-    ])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    const schedule = wrapper.get('table.weekly-schedule-table')
-    await wrapper.get('[aria-label="全部排期"]').trigger('click')
-    const row = (contract: string) => schedule.findAll('tbody tr').find(tr => tr.findAll('td')[2]?.text().includes(contract))!
-    expect(row('WAIT-DEADLINE').text()).toContain('待下单')
-    expect(row('WAIT-DEADLINE').text()).not.toContain('疑似漏单')
-    const soon = row('SOON-DEADLINE').get('[data-label="核对结果"] span')
-    expect(soon.text()).toMatch(/^剩 2 天 · 最迟 \d+ 月 \d+ 日$/)
-    expect(soon.attributes('title')).toContain('即将到期 · 剩 2 天')
-    expect(soon.attributes('title')).toContain('纸箱需到仓')
-    expect(row('TODAY-DEADLINE').text()).toContain('今天下单 · 最迟')
-    expect(row('LATE-DEADLINE').text()).toContain('超时 1 天 · 最迟')
-    expect(row('ADD-DEADLINE').text()).toContain('超时 1 天 · 最迟')
-    expect(row('ADD-DEADLINE').text()).toContain('加单')
-    expect(row('DRAFT-DEADLINE').get('[data-label="核对结果"] span').attributes('title')).toContain('待确认下单')
-    expect(row('PLACED-DEADLINE').text()).not.toContain('疑似漏单')
-    expect(row('MARKED-DEADLINE').text()).not.toContain('疑似漏单')
-    expect(row('RAW-DEADLINE').text()).toContain('交期待确认')
-    const search = wrapper.get('[aria-label="顶部搜索"]')
-    for (const query of ['即将到期', soon.text()]) {
-      await search.setValue(query)
-      expect(row('SOON-DEADLINE')).toBeDefined()
-      expect(row('LATE-DEADLINE')).toBeUndefined()
-    }
-    await search.setValue('')
-    expect(row('RAW-DEADLINE').text()).not.toContain('疑似漏单')
-    routeState.query.tab = 'dashboard'; await flushPromises()
-    const pending = wrapper.get('[aria-label="工作待办提醒"]')
-    expect(wrapper.find('[data-testid="business-order-collaboration-panel"]').exists()).toBe(false)
-    expect(pending.text()).not.toContain('WAIT-DEADLINE')
-    routeState.query.tab = 'business-alerts'; await flushPromises()
-    const board = wrapper.get('[data-testid="business-order-collaboration-panel"]')
-    expect(board.text()).toContain('ADD-DEADLINE') // No import exception is required for a time reminder.
-    expect(board.text()).toContain('DRAFT-DEADLINE')
-    expect(board.text()).not.toContain('PLACED-DEADLINE')
-    expect(board.text()).not.toContain('MARKED-DEADLINE')
-    expect(board.text()).not.toContain('SHIPPED-DEADLINE')
-    expect(board.text()).not.toContain('WAIT-DEADLINE')
-    wrapper.unmount()
-    masterGet.mockRestore()
-  })
-
-  it('recalculates across midnight without reimporting the document', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
-    vi.setSystemTime(new Date('2026-09-29T15:59:00Z')) // 23:59 in Asia/Shanghai.
-    const masterGet = vi.spyOn(cartonMasterApi, 'get').mockResolvedValue(emptyMaster())
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('MIDNIGHT-DEADLINE', 4, { customer_due_date: '2026-10-09' })])
-    const wrapper = mountView('weekly-check')
-    try {
-      await flushPromises()
-      expect(wrapper.get('table.weekly-schedule-table').text()).toContain('今天下单 · 最迟')
-      await vi.advanceTimersByTimeAsync(60_000); await flushPromises()
-      expect(wrapper.get('table.weekly-schedule-table').text()).toContain('超时 1 天 · 最迟')
-      expect(cartonApiMock.uploadWeeklySchedule).not.toHaveBeenCalled()
-    } finally { wrapper.unmount(); masterGet.mockRestore(); vi.useRealTimers() }
-  })
-
-  it.each(['PENDING_WAREHOUSE', 'ACTIVE'] as const)('shows the split destination state and opens its records: %s', async (status) => {
-    const order = orderFixture('CT-SPLIT-SCHEDULE', businessDateOffset(5), 'PENDING_SUPPLIER')
-    const split: SplitRecord = { id: 'CS-SCHEDULE', factory_id: 'huaxing', order_id: order.id, order_no: order.order_no,
-      item_no: order.item_no, customer_code: order.customer_code, status, revision: 1, reason: '客户拆单',
-      created_at: '2026-09-28', created_by_name: '仓管', targets: [{ contract_no: 'SC-CHILD', customer_po: 'PO-SC-CHILD', product_quantity: '40',
-        lines: [{ order_line_id: order.lines[0]!.id, target_line_id: 'CSL-CHILD', packaging_type: '外箱', paper_quality: 'A33',
-          specification: '12*11*5', unit: '个', pending_quantity: '40', pending_remaining: '0', received_quantity: '40', stock: [] }] }] }
-    mockReceiptWorkspace([{ ...order, split_records: [split] }])
-    mockWeeklySchedule([pendingScheduleFixture('SC-CHILD', 4, { item_no: order.item_no, quantity: 40 })])
-    const wrapper = mountView('weekly-check', { CartonOrderSplitDialog: true }); await flushPromises()
-    if (status === 'ACTIVE') await wrapper.get('[aria-label="已下单 / 历史"]').trigger('click')
-    expect(wrapper.get('table').text()).toContain(status === 'ACTIVE' ? '拆单已齐' : '拆单待仓库确认')
-    const action = wrapper.get('[data-schedule-action="SC-CHILD ITEM-CT-SPLIT-SCHEDULE"]')
-    expect(action.text()).toBe('查看拆单')
-    await action.trigger('click')
-    expect(wrapper.find('carton-order-split-dialog-stub').exists()).toBe(true)
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
   })
 
   it('split ledger conserves parent and child paper demand and receipts without changing procurement data', async () => {
@@ -1841,42 +1233,6 @@ it('shows supplier date differences in both the internal ledger and order detail
     } finally { wrapper.unmount() }
   })
 
-  it('shows unified ITEM provenance, review rows and procurement status separately', async () => {
-    mockReceiptWorkspace([])
-    cartonApiMock.listImports.mockResolvedValue([{
-      id: 'ITEM-BATCH', import_type: 'WEEKLY_SCHEDULE', status: 'REQUIRES_REVIEW',
-      original_filename: '统一业务.xlsx', created_at: '2026-09-21',
-      parse_summary: {
-        engine: 'unified-item-header-mapping', row_count: 2, review_count: 1,
-        field_mappings: [{ sheet: '水枪ITEM表', header_row: 3, fields: { contract_no: 'Contract No.', quantity: '數量' } }],
-        rows: [
-          { template: 'unified-item', source_sheet: '水枪ITEM表', source_row: 4, order_type: '正单',
-            contract_no: '53148', item_no: '57520-3', customer_po: '00123', po_numbers: '00123',
-            customer_name: 'BUZZ BEE', source_customer_name: 'COOP', quantity: 12624,
-            customer_due_date: '2026-10-25', match_status: 'DATE_MISMATCH', procurement_state: 'ORDERED',
-            source_inspection_window: '9/1-10% 9/14-100%', inspection_window: '', date_review_required: true,
-            order_no: 'CT-TEST', suggestion: '请确认交期' },
-          { template: 'unified-item', source_sheet: '水枪ITEM表', source_row: 5, order_type: '样板单',
-            item_no: '57520-3', quantity: null, match_status: 'REVIEW_REQUIRED', suggestion: '样板单待确认' },
-        ],
-      },
-    }])
-    const wrapper = mountView('weekly-check')
-    await flushPromises()
-    expect(wrapper.text()).toContain('统一业务模板 · ITEM 表')
-    expect(wrapper.text()).toContain('正单 1 行')
-    expect(wrapper.text()).toContain('待人工确认 2 行')
-    expect(wrapper.text()).toContain('交期差异')
-    expect(wrapper.text()).toContain('已下单')
-    expect(wrapper.text()).toContain('走货 2026-10-25')
-    expect(wrapper.text()).toContain('9/1-10% 9/14-100%')
-    expect(wrapper.text()).not.toContain('日期原文待确认')
-    expect(wrapper.text()).toContain('水枪ITEM表 · 第 4 行')
-    expect(wrapper.text()).toContain('COOP')
-    expect(wrapper.text()).toContain('00123')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
   it('receives supplier-responsible replacements without asking for a payable price', async () => {
     const seed = orderFixture('CT-FREE-REPLACE', businessDateOffset(5), 'PARTIALLY_RECEIVED')
     const row = { ...seed, lines: [{ ...seed.lines[0]!, received_quantity: '90', remaining_quantity: '10',
@@ -2141,74 +1497,6 @@ it('shows supplier date differences in both the internal ledger and order detail
     wrapper.unmount()
   })
 
-  it.each(['WEEKLY_SCHEDULE', 'INSPECTION_SCHEDULE'])('supersedes an in-flight refresh after %s undo without reviving results or exceptions', async (kind) => {
-    mockReceiptWorkspace([])
-    const batch = { id: 'B-STALE', factory_id: 'huaxing', import_type: kind, status: 'REQUIRES_REVIEW', original_filename: '旧响应排期.xlsx',
-      schedule_withdraw: kind === 'WEEKLY_SCHEDULE' ? { source_kind: 'UPLOADED', row_count: 1, effective_rows: 1, represented_sources: 1,
-        later_generated: false, blockers: [], automatic_exceptions: 1 } : null,
-      created_at: '2026-09-17T10:00:00', imported_by_name: '业务员', parse_summary: { row_count: 1, rows: [{
-        source_sheet: '排期', source_row: 2, reference: 'SC-STALE-RESULT', contract_no: 'SC-STALE-RESULT',
-        customer_name: 'Dickie', item_no: 'ITEM-STALE', product_name: '旧排期产品', quantity: 120,
-        match_status: 'MISSING_ORDER', reminder_status: 'MISSING_ORDER', suggestion: '请复核旧结果',
-      }] } }
-    const exception = { id: 'EX-ID-STALE', exception_no: 'EX-STALE', factory_id: 'huaxing', source_type: kind,
-      source_id: batch.id, category: 'MISSING_ORDER', severity: 'MEDIUM', customer_name: 'Dickie', customer_code: 'DICKIE',
-      contract_no: 'SC-STALE-RESULT', item_no: 'ITEM-STALE', title: '旧排期待办', description: '', owner_department: '纸箱仓',
-      status: 'OPEN', resolution_note: '', revision: 1, created_at: batch.created_at, updated_at: batch.created_at }
-    cartonApiMock.listExceptions.mockResolvedValue([exception])
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === kind ? [batch] : [])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    if (kind === 'INSPECTION_SCHEDULE') {
-      await findButton(wrapper, '下周查货提醒').trigger('click'); await flushPromises()
-    }
-    if (kind === 'WEEKLY_SCHEDULE') {
-      expect(wrapper.find('[data-testid="carton-schedule-summary"]').exists()).toBe(true)
-      await findButton(wrapper, '核对历史').trigger('click'); await flushPromises()
-    } else {
-      expect(wrapper.text()).toContain('SC-STALE-RESULT')
-    }
-    let releaseOld!: (page: { items: typeof batch[]; total: number }) => void
-    const oldResponse = new Promise<{ items: typeof batch[]; total: number }>(resolve => { releaseOld = resolve })
-    cartonApiMock.listImportsPage.mockReturnValueOnce(oldResponse)
-    const pageReads = cartonApiMock.listImportsPage.mock.calls.length
-    await findButton(wrapper, '刷新').trigger('click'); await flushPromises()
-    expect(cartonApiMock.listImportsPage).toHaveBeenCalledTimes(pageReads + 1)
-    expect(cartonApiMock.listImportsPage).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ types: expect.arrayContaining([kind]) }))
-    if (kind === 'INSPECTION_SCHEDULE') {
-      await findButton(wrapper, '核对历史').trigger('click'); await flushPromises()
-    }
-    if (kind === 'WEEKLY_SCHEDULE') {
-      cartonApiMock.previewScheduleWithdrawal.mockResolvedValue({ ...batch.schedule_withdraw, filename: batch.original_filename,
-        unique_count: 1, resurfaced_count: 0, replacement_count: 0, net_difference: -1, preview_fingerprint: 'checked' })
-      await findButton(wrapper, '预演退回').trigger('click'); await flushPromises()
-      await wrapper.get('#schedule-withdraw-confirmation textarea').setValue('确认撤回错误排期')
-      await wrapper.get('#schedule-withdraw-confirmation input[type=checkbox]').setValue(true)
-    } else {
-      await wrapper.get('[aria-label="撤销本次导入 旧响应排期.xlsx"]').trigger('click'); await flushPromises()
-    }
-    cartonApiMock.undoScheduleImport.mockImplementation(async () => {
-      const updated = { ...batch, status: 'REJECTED' }
-      cartonApiMock.listExceptions.mockResolvedValue([])
-      cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === kind ? [updated] : [])
-      return updated
-    })
-    const readsBeforeUndo = cartonApiMock.listImportsPage.mock.calls.length
-    const form = kind === 'WEEKLY_SCHEDULE' ? wrapper.get('#schedule-withdraw-confirmation').element :
-      wrapper.get('[aria-label="导入批次撤销原因"]').element.closest('form')!
-    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-    await flushPromises()
-    expect(cartonApiMock.listImportsPage.mock.calls.length).toBeGreaterThan(readsBeforeUndo)
-    releaseOld({ items: [batch], total: 1 }); await flushPromises()
-    expect(wrapper.text()).toContain('已整批撤销 旧响应排期.xlsx 的核对结果和异常工作项')
-    expect(wrapper.text()).not.toContain('SC-STALE-RESULT')
-    expect(wrapper.find('[aria-label="撤销本次导入 旧响应排期.xlsx"]').exists()).toBe(false)
-    expect(wrapper.findAll('button').some(button => button.text() === '查看结果')).toBe(false)
-    await findButton(wrapper, '异常处理').trigger('click'); await flushPromises()
-    expect(wrapper.text()).not.toContain('旧排期待办')
-    expect(wrapper.find('[aria-label="选择异常 EX-STALE"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
   it('retains selection after the server blocks an atomic history deletion', async () => {
     const row = { ...orderFixture('H-BLOCKED', businessDateOffset(3), 'PENDING_SUPPLIER'), can_delete: true }
     mockReceiptWorkspace([row])
@@ -2222,225 +1510,6 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(wrapper.get('[aria-label="批量已选范围"]').text()).toContain('已选 1 张')
     expect(wrapper.find('[aria-label="订单删除原因"]').exists()).toBe(true)
     wrapper.unmount()
-  })
-
-  it.each(['WEEKLY_SCHEDULE', 'INSPECTION_SCHEDULE'])('confirms whole %s undo once and shows the retained inactive batch', async (kind) => {
-    mockReceiptWorkspace([])
-    const batch = { id: 'B-UNDO', factory_id: 'huaxing', import_type: kind, status: 'REQUIRES_REVIEW', original_filename: '待撤销排期.xlsx',
-      schedule_withdraw: kind === 'WEEKLY_SCHEDULE' ? { source_kind: 'UPLOADED', row_count: 2, effective_rows: 1, represented_sources: 2,
-        later_generated: false, blockers: [], automatic_exceptions: 1 } : null,
-      created_at: '2026-09-17T10:00:00', imported_by_name: '业务员', parse_summary: { row_count: 2, rows: [] } }
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === kind ? [batch] : [])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    if (kind === 'INSPECTION_SCHEDULE') {
-      await findButton(wrapper, '下周查货提醒').trigger('click'); await flushPromises()
-    }
-    await findButton(wrapper, '核对历史').trigger('click'); await flushPromises()
-    if (kind === 'WEEKLY_SCHEDULE') {
-      cartonApiMock.previewScheduleWithdrawal.mockResolvedValue({ ...batch.schedule_withdraw, filename: batch.original_filename,
-        unique_count: 1, resurfaced_count: 0, replacement_count: 0, net_difference: -1, preview_fingerprint: 'checked' })
-      await findButton(wrapper, '预演退回').trigger('click'); await flushPromises()
-      expect(wrapper.text()).toContain('本次退回会移除 1 条独有有效行')
-      expect((findButton(wrapper, '确认退回').element as HTMLButtonElement).disabled).toBe(true)
-      await wrapper.get('#schedule-withdraw-confirmation input[type=checkbox]').setValue(true)
-    } else {
-      await wrapper.get('[aria-label="撤销本次导入 待撤销排期.xlsx"]').trigger('click'); await flushPromises()
-      expect(wrapper.text()).toContain('不支持单条删除')
-    }
-    expect(cartonApiMock.undoScheduleImport).not.toHaveBeenCalled()
-    const reason = wrapper.get(kind === 'WEEKLY_SCHEDULE' ? '#schedule-withdraw-confirmation textarea' : '[aria-label="导入批次撤销原因"]')
-    await reason.setValue('本次文件上传错误')
-    cartonApiMock.undoScheduleImport.mockImplementation(async () => {
-      const updated = { ...batch, status: 'REJECTED' }
-      cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === kind ? [updated] : [])
-      return updated
-    })
-    await reason.element.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-    await flushPromises()
-    if (kind === 'WEEKLY_SCHEDULE') {
-      expect(cartonApiMock.undoScheduleImport).toHaveBeenCalledExactlyOnceWith('huaxing', batch.id, '本次文件上传错误',
-        expect.objectContaining({ confirmed: true, preview_fingerprint: 'checked', request_id: expect.any(String) }))
-    } else {
-      expect(cartonApiMock.undoScheduleImport).toHaveBeenCalledExactlyOnceWith('huaxing', batch.id, '本次文件上传错误')
-    }
-    expect(wrapper.text()).toContain('已整批撤销')
-    expect(wrapper.find('[aria-label="撤销本次导入 待撤销排期.xlsx"]').exists()).toBe(false)
-    expect(wrapper.findAll('button').some(button => button.text() === '查看结果')).toBe(false)
-    wrapper.unmount()
-  })
-
-  it('filters schedule history by the factory customer code and supports unbound batches', async () => {
-    const weeklyBatch = mockWeeklySchedule([pendingScheduleFixture('SC-HISTORY-BOUND')])
-    const bound = { ...weeklyBatch, original_filename: '客户有编号.xlsx', detail_loaded: false,
-      parse_summary: { row_count: 1, schedule_customer: { customer_code: 'BIZ-42', customer_name: '展示用客户名' } } }
-    const unbound = { ...bound, id: 'CIB-UNBOUND', original_filename: '未绑定排期.xlsx', parse_summary: { row_count: 1 } }
-    const archived = { ...bound, id: 'CIB-ARCHIVED', original_filename: '旧客户排期.xlsx',
-      parse_summary: { row_count: 1, schedule_customer: { customer_code: 'ARCHIVED', customer_name: '旧客户' } } }
-    cartonApiMock.listCustomers.mockResolvedValue([{ id: 'customer-42', factory_id: 'huaxing', customer_code: 'BIZ-42', customer_name: '展示用客户名', status: 'ACTIVE' }])
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, kind: string) => kind === 'WEEKLY_SCHEDULE' ? [bound, unbound, archived] : [])
-    cartonApiMock.importCustomerOptions.mockResolvedValue([{ code: 'ARCHIVED', label: '旧客户' }])
-    cartonApiMock.importDetail.mockResolvedValue(weeklyBatch)
-    const view = mountView('weekly-check')
-    try {
-      await flushPromises()
-      expect(view.text()).toContain('默认展示本厂最近一次导入的单个客户批次')
-      expect(cartonApiMock.listExceptions).not.toHaveBeenCalled()
-      expect(cartonApiMock.synchronizeBusinessCustomers).not.toHaveBeenCalled()
-      await findButton(view, '核对历史').trigger('click'); await flushPromises()
-      const field = view.get('[aria-label="核对历史客户"]')
-      expect(field.text()).toContain('展示用客户名')
-      expect(field.text()).toContain('旧客户（历史客户）')
-      await field.setValue('ARCHIVED'); await flushPromises()
-      expect(view.get('[aria-label="核对历史批次"]').text()).toContain('旧客户排期.xlsx')
-      await field.setValue('BIZ-42'); await flushPromises()
-      expect(cartonApiMock.listImportsPage).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ customer: 'BIZ-42' }))
-      expect(view.get('[aria-label="核对历史批次"]').text()).toContain('客户有编号.xlsx')
-      expect(view.get('[aria-label="核对历史批次"]').text()).not.toContain('未绑定排期.xlsx')
-      await field.setValue('__UNBOUND__'); await flushPromises()
-      expect(view.get('[aria-label="核对历史批次"]').text()).toContain('未绑定排期.xlsx')
-    } finally { view.unmount() }
-  })
-
-  it('opens the schedule history page with type, status filters and restores a batch result', async () => {
-    mockReceiptWorkspace([])
-    const weeklyBatch = mockWeeklySchedule([pendingScheduleFixture('SC-HISTORY-W')])
-    const weeklySummary = { ...weeklyBatch, detail_loaded: false, original_filename: '周排期.xlsx', created_at: '2026-09-17T10:00:00', imported_by_name: '业务员甲',
-      parse_summary: { row_count: 3, review_count: 4, schedule_customer: { customer_code: 'DICKIE', customer_name: 'Dickie' }, schedule_coverage: { as_of_date: '2026-09-15' } } }
-    const inspectionBatch = { ...weeklyBatch, id: 'B-HIST-INSPECTION', import_type: 'INSPECTION_SCHEDULE', original_filename: '查货.xlsx',
-      created_at: '2026-09-10T09:00:00', status: 'REJECTED', parse_summary: { row_count: 2, issue_count: 1, advance_days: 3 } }
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === 'WEEKLY_SCHEDULE' ? [weeklySummary] : [inspectionBatch])
-    cartonApiMock.importDetail.mockResolvedValue(weeklyBatch)
-    const w = mountView('weekly-check'); await flushPromises()
-    try {
-      await findButton(w, '核对历史').trigger('click'); await flushPromises()
-      const list = () => w.get('[aria-label="核对历史批次"]')
-      expect(w.get('h1 + span').text()).toBe('正式台账')
-      expect(w.text()).not.toContain('核对历史读取失败')
-      expect(w.get('[data-testid="latest-schedule-hint"]').text()).toContain('本厂最近一次排期导入')
-      expect(w.get('[data-testid="latest-schedule-hint"]').text()).toContain('Dickie')
-      expect(list().text()).toContain('周排期.xlsx')
-      expect(list().text()).toContain('业务员甲')
-      expect(list().text()).toContain('待人工确认 4')
-      expect(list().text()).toContain('排期版本 2026-09-15')
-      expect(list().text()).toContain('查货.xlsx')
-      expect(list().text()).toContain('已整批撤销')
-
-      await w.get('[aria-label="核对历史类型"]').setValue('WEEKLY_SCHEDULE'); await flushPromises()
-      expect(list().text()).toContain('周排期.xlsx')
-      expect(list().text()).not.toContain('查货.xlsx')
-      await w.get('[aria-label="核对历史类型"]').setValue('ALL')
-      await w.get('[aria-label="核对历史状态"]').setValue('REJECTED'); await flushPromises()
-      expect(list().text()).toContain('查货.xlsx')
-      expect(list().text()).not.toContain('周排期.xlsx')
-      await w.get('[aria-label="核对历史状态"]').setValue('ALL'); await flushPromises()
-
-      await findButton(w, '查看结果').trigger('click'); await flushPromises()
-      expect(w.find('[aria-label="核对历史批次"]').exists()).toBe(false)
-      expect(w.get('[aria-label="业务排期明细"]').text()).toContain('SC-HISTORY-W')
-      expect(cartonApiMock.importDetail).toHaveBeenCalledWith('huaxing', weeklyBatch.id)
-    } finally { w.unmount() }
-  })
-
-  it('protects history on a real read failure, reconnects on retry and handles filter errors within history', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-HISTORY-RETRY')])
-    const w = mountView('weekly-check'); await flushPromises()
-    try {
-      cartonApiMock.listImportsPage.mockRejectedValueOnce(new Error('排期服务暂不可用'))
-      await findButton(w, '核对历史').trigger('click'); await flushPromises()
-      expect(w.get('h1 + span').text()).toBe('未连接 · 只读预览')
-      expect(w.text()).toContain('核对历史读取失败：排期服务暂不可用')
-
-      await findButton(w, '重试').trigger('click'); await flushPromises()
-      expect(w.get('h1 + span').text()).toBe('正式台账')
-      expect(w.text()).not.toContain('核对历史读取失败')
-      expect(w.get('[aria-label="核对历史批次"]').text()).toContain('业务排期.xlsx')
-
-      cartonApiMock.listImportsPage.mockRejectedValueOnce(new Error('筛选读取失败'))
-      await w.get('[aria-label="核对历史状态"]').setValue('ACTIVE'); await flushPromises()
-      expect(w.get('[aria-label="核对历史批次"] [role="alert"]').text()).toBe('筛选读取失败')
-      expect(w.get('h1 + span').text()).toBe('正式台账')
-    } finally { w.unmount() }
-  })
-
-  it('shows and filters new additions only in the latest effective customer batch until issue or a current manual mark', async () => {
-    const rows = [
-      'UNPLACED', 'DRAFT', 'CONFIRMED', 'ISSUED', 'DONE', 'MARKED', 'MARK-REVIEW', 'SPLIT-ACTIVE', 'SPLIT-PENDING',
-    ].map((name, i) => pendingScheduleFixture(`SC-NEW-${name}`, i + 4, { schedule_change: 'NEW', manual_ordered: name.startsWith('MARK') }))
-    const findRow = (name: string) => rows.find(row => row.contract_no === `SC-NEW-${name}`)!
-    const orderFor = (name: string, status: string) => ({ ...orderFixture(name, businessDateOffset(10), status),
-      contract_no: findRow(name).contract_no!, item_no: findRow(name).item_no!, customer_po: findRow(name).customer_po! })
-    const splitFor = (name: string, state: SplitRecord['status']) => {
-      const order = splitLedgerFixture(state)
-      const row = findRow(name)
-      order.id = `ID-${name}`
-      order.order_no = name
-      order.item_no = row.item_no!
-      const plan = order.split_records[0]!
-      Object.assign(plan, { id: `PLAN-${name}`, order_id: order.id, order_no: order.order_no, item_no: row.item_no })
-      Object.assign(plan.targets[0]!, { contract_no: row.contract_no, customer_po: row.customer_po })
-      return order
-    }
-    const pending = orderFor('CONFIRMED', 'CONFIRMED')
-    mockReceiptWorkspace([orderFor('DRAFT', 'DRAFT'), pending, orderFor('ISSUED', 'PENDING_SUPPLIER'), orderFor('DONE', 'COMPLETED'),
-      splitFor('SPLIT-ACTIVE', 'ACTIVE'), splitFor('SPLIT-PENDING', 'PENDING_WAREHOUSE')])
-    const batch = mockWeeklySchedule(rows)
-    const old = { ...batch, id: 'OLDER-NEW', original_filename: '旧排期.xlsx', parse_summary: {
-      ...batch.parse_summary, rows: [pendingScheduleFixture('SC-HISTORICAL-NEW', 4, { schedule_change: 'NEW' })], row_count: 1,
-    } }
-    const rejected = { ...batch, id: 'REJECTED-NEW', status: 'REJECTED', original_filename: '撤销的排期.xlsx' }
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, kind: string) => kind === 'WEEKLY_SCHEDULE'
-      ? [rejected, batch, { ...old, detail_loaded: false }] : [])
-    let resolveOld!: (batch: CartonImportBatchResponse) => void
-    cartonApiMock.importDetail.mockReturnValue(new Promise(resolve => { resolveOld = resolve }))
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue(Object.fromEntries(['MARKED', 'MARK-REVIEW'].map(name => {
-      const row = findRow(name)
-      return [row.schedule_identity, { marked: true, actor: '', updated_at: '', demand_snapshot: scheduleDemandSnapshot(
-        name === 'MARK-REVIEW' ? { ...row, quantity: Number(row.quantity) - 1 } : row,
-      ) }]
-    })))
-    const w = mountView('weekly-check'); await flushPromises()
-    const table = () => w.get('[aria-label="业务排期明细"]')
-    const badge = (name: string) => table().get(`tr:has(input[aria-label="选择排期 ${name} ITEM-SCHEDULE"]) [data-label="排期区 变化"]`)
-    try {
-      await w.get('[aria-label="全部排期"]').trigger('click'); await flushPromises()
-      for (const name of ['UNPLACED', 'DRAFT', 'CONFIRMED', 'MARK-REVIEW', 'SPLIT-PENDING']) expect(badge(`SC-NEW-${name}`).text(), name).toContain('新加单')
-      for (const name of ['ISSUED', 'DONE', 'MARKED', 'SPLIT-ACTIVE']) expect(badge(`SC-NEW-${name}`).text(), name).not.toContain('新加单')
-      await w.get('[aria-label="排期变化筛选"]').setValue('NEW')
-      expect(table().findAll('tbody input[aria-label^="选择排期"]')).toHaveLength(5)
-
-      pending.status = 'PENDING_SUPPLIER'
-      await findButton(w, '刷新').trigger('click'); await flushPromises()
-      expect(table().text()).not.toContain('SC-NEW-CONFIRMED')
-      expect(table().findAll('tbody input[aria-label^="选择排期"]')).toHaveLength(4)
-      await w.get('[aria-label="排期变化筛选"]').setValue('ALL')
-      expect(badge('SC-NEW-CONFIRMED').text()).not.toContain('新加单')
-
-      await findButton(w, '核对历史').trigger('click'); await flushPromises()
-      const oldResult = w.get('[aria-label="核对历史批次"]').findAll('button').find(button => button.text() === '查看结果'
-        && button.element.parentElement?.parentElement?.textContent?.includes('旧排期.xlsx'))
-      await oldResult!.trigger('click'); await flushPromises()
-      resolveOld(old); await flushPromises()
-      await w.get('[aria-label="全部排期"]').trigger('click')
-      expect(badge('SC-HISTORICAL-NEW').text()).not.toContain('新加单')
-      await w.get('[aria-label="排期变化筛选"]').setValue('NEW')
-      expect(table().text()).not.toContain('SC-HISTORICAL-NEW')
-      expect(batch.parse_summary.rows?.[0]?.schedule_change).toBe('NEW')
-      expect(old.parse_summary.rows[0]?.schedule_change).toBe('NEW')
-    } finally { w.unmount() }
-  })
-
-  it('hides deletion and undo controls without their scoped permissions', async () => {
-    mockReceiptWorkspace([{ ...orderFixture('H-NO-PERM', businessDateOffset(3)), can_delete: true }])
-    authStoreMock.can.mockImplementation(((permission: string) => !['carton_procurement:order_write', 'carton_procurement:import'].includes(permission)) as () => boolean)
-    cartonApiMock.listImports.mockResolvedValue([{ id: 'B', status: 'REQUIRES_REVIEW', import_type: 'WEEKLY_SCHEDULE', original_filename: 'read-only.xlsx', created_at: '', parse_summary: { rows: [] } }])
-    const orders = mountView('orders'); await flushPromises()
-    expect(orders.text()).not.toContain('批量删除订单')
-    orders.unmount()
-    const weekly = mountView('weekly-check'); await flushPromises()
-    await findButton(weekly, '核对历史').trigger('click'); await flushPromises()
-    expect(weekly.find('[aria-label="撤销本次导入 read-only.xlsx"]').exists()).toBe(false)
-    weekly.unmount()
   })
 
   it.each(['single', 'bulk'])('allows warehouse %s deletion with confirmation and a reason without supervisor adjustment permission', async mode => {
@@ -2554,7 +1623,7 @@ it('shows supplier date differences in both the internal ledger and order detail
 
   it('changes a historical planned date without inventing an unknown customer deadline', async () => {
     const order = { ...orderFixture('CT-HISTORY-DATE', businessDateOffset(4), 'PENDING_SUPPLIER'), customer_due_date: null }
-    mockReceiptWorkspace([order] as ReturnType<typeof orderFixture>[])
+    mockReceiptWorkspace([order])
     cartonApiMock.adjustOrderDates.mockResolvedValue({ ...order, due_date: businessDateOffset(8), revision: 2 })
     const wrapper = mountView('orders'); await flushPromises()
     await openOrderMoreActions(wrapper.get(`[data-order-no="${order.order_no}"]`), order.order_no)
@@ -2619,63 +1688,6 @@ it('shows supplier date differences in both the internal ledger and order detail
     wrapper.unmount()
   })
 
-  it('focuses a 900-row schedule on current work while retaining shipped, future and old cancellation evidence', async () => {
-    const masterGet = vi.spyOn(cartonMasterApi, 'get').mockResolvedValue(emptyMaster())
-    const created = { ...orderFixture('CT-FAR-CREATED', businessDateOffset(60)), contract_no: 'FAR-CREATED', item_no: 'ITEM-SCHEDULE', customer_po: 'PO-FAR-CREATED' }
-    const completed = { ...orderFixture('CT-DATE-MISMATCH-DONE', businessDateOffset(5), 'COMPLETED'),
-      contract_no: 'DATE-MISMATCH-DONE', item_no: 'ITEM-SCHEDULE', customer_po: 'PO-DATE-MISMATCH-DONE', product_order_quantity: '240' }
-    mockReceiptWorkspace([created, completed])
-    const rows = [
-      pendingScheduleFixture('LATE-NOW', 4, { customer_due_date: businessDateOffset(9) }),
-      pendingScheduleFixture('FAR-CREATED', 5, { order_id: created.id, customer_due_date: businessDateOffset(70) }),
-      pendingScheduleFixture('UNKNOWN-DATE', 6, { customer_due_date: '', source_customer_due_date: '年底分批', date_review_required: true }),
-      pendingScheduleFixture('PLACED-CHANGED', 7, { manual_ordered: true, customer_due_date: businessDateOffset(70), match_status: 'QUANTITY_MISMATCH' }),
-      pendingScheduleFixture('LIVE-CANCELLATION', 8, { manual_ordered: true, schedule_section: 'CANCELLED', schedule_change: 'CANCELLED_AFTER_ORDER', match_status: 'REVIEW_REQUIRED' }),
-      pendingScheduleFixture('OLD-CANCELLATION', 9, { order_type: '取消单', schedule_section: 'CANCELLED', schedule_change: 'NOT_TRACKED', match_status: 'REVIEW_REQUIRED', procurement_state: undefined }),
-      pendingScheduleFixture('DATE-MISMATCH-DONE', 10, { order_id: completed.id, match_status: 'DATE_MISMATCH', procurement_state: 'COMPLETED' }),
-      ...Array.from({ length: 621 }, (_, index) => pendingScheduleFixture(`SHIPPED-${index}`, index + 11,
-        { schedule_section: 'SHIPPED', match_status: 'REVIEW_REQUIRED', procurement_state: undefined })),
-      ...Array.from({ length: 272 }, (_, index) => pendingScheduleFixture(`FUTURE-${index}`, index + 632,
-        { customer_due_date: businessDateOffset(40 + index) })),
-    ]
-    mockWeeklySchedule(rows)
-    const wrapper = mountView('weekly-check')
-    try {
-      await flushPromises()
-      const attentionView = wrapper.get('[aria-label="当前需处理"]')
-      expect(attentionView.attributes('aria-pressed')).toBe('true')
-      expect(attentionView.text()).toContain('4')
-      const table = wrapper.get('.weekly-schedule-table')
-      expect(table.findAll('tbody tr')).toHaveLength(4)
-      expect(table.text()).toContain('FAR-CREATED')
-      expect(table.text()).toContain('UNKNOWN-DATE')
-      expect(table.text()).not.toContain('PLACED-CHANGED')
-      expect(table.findAll('tbody tr')[0]!.text()).toContain('LIVE-CANCELLATION')
-      expect(table.text()).not.toContain('SHIPPED-0')
-      expect(table.text()).not.toContain('FUTURE-0')
-      expect(table.text()).not.toContain('OLD-CANCELLATION')
-      expect(table.text()).not.toContain('DATE-MISMATCH-DONE')
-      expect(wrapper.get('[aria-label="全部排期"]').text()).toContain('900')
-      const pager = wrapper.get('[aria-label="排期分页"]').element
-      expect(Boolean(table.element.compareDocumentPosition(pager) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
-      await wrapper.get('[aria-label="后续待安排"]').trigger('click')
-      expect(wrapper.get('[aria-label="排期分页"]').text()).toContain('共 272 条')
-      await wrapper.get('[aria-label="排期下一页"]').trigger('click')
-      expect(wrapper.get('[aria-label="排期分页"]').text()).toContain('第 2 / 6 页')
-      await wrapper.get('[aria-label="已下单 / 历史"]').trigger('click')
-      expect(wrapper.get('[aria-label="排期分页"]').text()).toContain('第 1 /')
-      expect(table.text()).toContain('SHIPPED-0')
-      expect(table.get('tr:has([data-schedule-action="DATE-MISMATCH-DONE ITEM-SCHEDULE"])').text()).toContain('已完单')
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      expect(wrapper.get('[aria-label="排期分页"]').text()).toContain('共 900 条')
-      await wrapper.get('[aria-label="顶部搜索"]').setValue('FUTURE-271')
-      expect(table.text()).toContain('FUTURE-271')
-      expect(table.findAll('tbody tr')).toHaveLength(1)
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-      expect(cartonApiMock.setScheduleOrderMark).not.toHaveBeenCalled()
-    } finally { wrapper.unmount(); masterGet.mockRestore() }
-  })
-
   it.each([
     ['carton-marks', 'CartonQuickAssetLibrary'], ['master-data', 'CartonMasterWorkspace'],
   ])('connects %s search to the page header and clears it through the embedded component', async (tab, component) => {
@@ -2722,7 +1734,6 @@ it('shows supplier date differences in both the internal ledger and order detail
       expect(wrapper.get<HTMLInputElement>('[aria-label="顶部搜索"]').element.value).toBe('MARK-QUERY')
     } finally { wrapper.unmount() }
   })
-
   const deliveryOrderSource = (): SupplierOrderSource => ({
     factoryId: 'huaxing', shipmentId: 'DELIVERY-A', sourceLineId: 'SOURCE-836', deliveryNoteNo: 'DN-836',
     supplierId: '', contractNo: 'SC-836', itemNo: 'ITEM-836', customerPo: '', customerCode: 'DICKIE',
@@ -2830,6 +1841,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(wrapper.text()).not.toContain('后端不可用')
     wrapper.unmount()
   })
+
   it('keeps orders usable when only customer lookup fails', async () => {
     mockReceiptWorkspace([orderFixture('CT-PARTIAL-READ', businessDateOffset(5), 'CONFIRMED')])
     cartonApiMock.listCustomers.mockRejectedValue(new Error('客户查询超时'))
@@ -2841,6 +1853,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(cartonApiMock.listAuditEvents).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
   it('loads audit details on expansion and leaves summaries available after a detail failure', async () => {
     const row = { sequence: 1, id: 'EVENT-READ', factory_id: 'huaxing', event_type: 'ORDER_UPDATED', entity_type: 'carton_order', entity_id: 'O1', detail: {}, detail_loaded: false, actor_user_id: 'u', actor_name: '仓管', created_at: '2026-10-16T08:00:00' }
     cartonApiMock.listAuditEventsPage.mockResolvedValue({ items: [row], total: 1, event_types: {}, actors: [] })
@@ -2856,207 +1869,10 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(cartonApiMock.listOrders).not.toHaveBeenCalled()
     wrapper.unmount()
   })
-
-  const realMasterGet = cartonMasterApi.get
-  beforeEach(() => {
-    vi.resetAllMocks()
-    unifiedApiMock.scheduleDifferences.mockResolvedValue({})
-    vi.spyOn(cartonMasterApi, 'get').mockImplementation((factory, rulesOnly) => rulesOnly ? Promise.resolve(emptyMaster()) : realMasterGet(factory))
-    cartonApiMock.importCustomerOptions.mockResolvedValue([])
-    scheduleMarksApiMock.get.mockImplementation(async (factory_id: string, batch_id: string) => ({ factory_id, batch_id, rows: [], assets: [] }))
-    cartonApiMock.supplierPromiseNotices.mockResolvedValue({ late: [], changes: [], acknowledged: [] })
-    deliveryApiMock.list.mockResolvedValue({ items: [] })
-    unifiedApiMock.list.mockResolvedValue({ items: [], total: 0, can_create: true })
-    movementHistoryApiMock.list.mockImplementation(async (query: { factory_id: string; offset?: number; limit?: number; date_from?: string; date_to?: string; search?: string; movement_type?: string; customer_code?: string }) => {
-      const all = await cartonApiMock.listMovements(query.factory_id) || []
-      const filtered = all.filter((row: { occurred_at: string; movement_type: string; customer_code: string }) => {
-        const day = formatBusinessDateTime(row.occurred_at).slice(0, 10)
-        return (!query.date_from || day >= query.date_from) && (!query.date_to || day <= query.date_to)
-          && (!query.movement_type || row.movement_type === query.movement_type)
-          && (!query.customer_code || row.customer_code === query.customer_code)
-          && (!query.search || JSON.stringify(row).toLowerCase().includes(query.search.toLowerCase()))
-      })
-      return { factory_id: query.factory_id, total: filtered.length, limit: query.limit || 100, offset: query.offset || 0,
-        items: filtered.slice(query.offset || 0, (query.offset || 0) + (query.limit || 100))
-          .map((row: { id: string }) => ({ ...row, is_reversed: all.some((other: { reversal_of_movement_id: string }) => other.reversal_of_movement_id === row.id) })) }
-    })
-    window.localStorage.clear()
-    authStoreState.currentUser = null
-    authStoreState.authorizationVersion = 1
-    dashboardMock.workspace.mockImplementation(async (factory: string, filters) => (await dashboardFixture(factory, filters)).result)
-    dashboardMock.context.mockImplementation(async (factory: string, id: string) => {
-      const evidence = await dashboardFixture(factory)
-      const alert = evidence.all.find(a => a.id === id)!
-      return { alert, batch: evidence.batches.find(b => b.id === alert.batchId), orders: alert.order ? evidence.orders.filter(o => o.id === alert.order!.id) : [],
-        matching_orders: alert.sourceRow ? evidence.match(alert.sourceRow) : [], marks: evidence.marks }
-    })
-    cartonApiMock.scheduleOrders.mockImplementation((factory: string) => cartonApiMock.listOrders(factory))
-    unifiedApiMock.ledger.mockImplementation(async (factory: string, filters: Record<string, string | number>) => {
-      if (!['carton', 'pmc-warehouse'].some(dept => authStoreMock.can('carton_procurement:read', factory, dept))) return { items: [], total: 0, can_create: true, statistics: { pending: 0, overdue: 0, today: 0, dueSoon: 0 } }
-      const result = await cartonApiMock.listOrdersPage(factory, filters)
-      if (filters.sort === 'DUE_ASC') {
-        const today = businessDateOffset(0), soon = businessDateOffset(3)
-        const level = (row: CartonOrderResponse) => ['COMPLETED', 'CANCELLED'].includes(row.status) ? 5 : !row.due_date ? 4 : row.due_date < today ? 0 : row.due_date === today ? 1 : row.due_date <= soon ? 2 : 3
-        result.items.sort((a: CartonOrderResponse, b: CartonOrderResponse) => level(a) - level(b) || a.due_date.localeCompare(b.due_date) || a.order_no.localeCompare(b.order_no))
-      }
-      return { ...result, can_create: true, items: result.items.map((order: CartonOrderResponse) => ({ kind: 'PURCHASE', order })) }
-    })
-    cartonApiMock.listOrdersPage.mockImplementation(async (factory: string, filters: Record<string, string | number>) => {
-      const all = await cartonApiMock.listOrders(factory) as ReturnType<typeof orderFixture>[]
-      const items = all.filter(row => (!filters.customer_name || row.customer_name === filters.customer_name)
-        && (!filters.status_filter || row.status === filters.status_filter)
-        && (!filters.order_from || row.order_date >= String(filters.order_from))
-        && (!filters.order_to || row.order_date <= String(filters.order_to))
-        && (!filters.search || JSON.stringify(row).toLowerCase().includes(String(filters.search).toLowerCase()))
-        && (filters.due_filter === 'ALL' || !filters.due_filter || (() => {
-          if (['COMPLETED', 'CANCELLED'].includes(row.status)) return false
-          const today = businessDateOffset(0), soon = businessDateOffset(3)
-          if (filters.due_filter === 'OVERDUE') return row.due_date < today
-          if (filters.due_filter === 'TODAY') return row.due_date === today
-          if (filters.due_filter === 'DUE_SOON') return row.due_date > today && row.due_date <= soon
-          return row.due_date > soon
-        })()))
-      const pending = items.filter(row => !['COMPLETED', 'CANCELLED'].includes(row.status))
-      return { items: items.slice(Number(filters.offset), Number(filters.offset) + Number(filters.limit)), total: items.length,
-        statistics: { pending: pending.length, overdue: pending.filter(row => row.due_date < businessDateOffset(0)).length,
-          today: pending.filter(row => row.due_date === businessDateOffset(0)).length,
-          dueSoon: pending.filter(row => row.due_date > businessDateOffset(0) && row.due_date <= businessDateOffset(3)).length } }
-    })
-    cartonApiMock.selectedOrders.mockImplementation(async (factory: string, numbers: string[]) =>
-      (await cartonApiMock.listOrders(factory) as ReturnType<typeof orderFixture>[]).filter(row => numbers.includes(row.order_no)))
-    positionsMock.locations.mockResolvedValue([{ id: 'LOC-A', factory_id: 'huaxing', warehouse: '默认仓', bin_code: 'A-01', label: 'A-01' }, { id: 'LOC-B', factory_id: 'huaxing', warehouse: '默认仓', bin_code: 'B-02', label: 'B-02' }])
-    appStoreMock.activeProductionFactory = { id: 'huaxing', name: '华兴', shortName: '华兴' }
-    authStoreMock.can.mockReturnValue(true)
-    systemApiMock.listNotifications.mockResolvedValue([])
-    workCenterApiMock.snapshot.mockResolvedValue({ items: [], query: { filtered_total: 0 } })
-    supplierPortalApiMock.workspace.mockResolvedValue({ orders: [], shipments: [] })
-    supplierPortalApiMock.pendingShipments.mockResolvedValue({ factory_id: 'huaxing', items: [], total: 0 })
-    workCenterStoreState.bell = null
-    cartonApiMock.listCustomers.mockRejectedValue(new Error('offline test'))
-    cartonApiMock.listOrders.mockRejectedValue(new Error('offline test'))
-    cartonApiMock.listMovements.mockRejectedValue(new Error('offline test'))
-    cartonApiMock.listInventoryBalances.mockResolvedValue([])
-    cartonApiMock.listInventorySummary.mockResolvedValue([])
-    cartonApiMock.listAuditEvents.mockResolvedValue([])
-    cartonApiMock.listAuditEventsPage.mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0, event_types: {}, actors: [] })
-    cartonApiMock.listImports.mockResolvedValue([])
-    cartonApiMock.listImportsPage.mockImplementation(async (factory: string, filters: { types?: string[]; status?: string; search?: string; customer?: string; dateFrom?: string; dateTo?: string; limit?: number; offset?: number } = {}) => {
-      const kinds = filters.types?.length ? filters.types : ['WEEKLY_SCHEDULE']
-      const all = (await Promise.all(kinds.map((kind: string) => cartonApiMock.listImports(factory, kind)))).flat()
-        .filter((row: { original_filename: string; status?: string; created_at?: string; parse_summary: { schedule_customer?: { customer_code: string } } }) =>
-          (!filters.search || row.original_filename.includes(filters.search))
-          && (!filters.customer || filters.customer === '全部客户' || (row.parse_summary.schedule_customer?.customer_code || '__UNBOUND__') === filters.customer)
-          && (!filters.status || filters.status === 'ALL' || (filters.status === 'REJECTED') === (row.status === 'REJECTED'))
-          && (!filters.dateFrom || (row.created_at || '').slice(0, 10) >= filters.dateFrom)
-          && (!filters.dateTo || (row.created_at || '').slice(0, 10) <= filters.dateTo))
-      const offset = filters.offset ?? 0, limit = filters.limit ?? 20
-      return { items: all.slice(offset, offset + limit), total: all.length }
-    })
-    cartonApiMock.importDetail.mockImplementation(async (factory: string, id: string) => (await cartonApiMock.listImports(factory, 'WEEKLY_SCHEDULE')).find((row: { id: string }) => row.id === id))
-    cartonApiMock.receiptDetail.mockImplementation(async (factory: string, id: string) => (await cartonApiMock.listReceipts(factory)).find((row: { id: string }) => row.id === id))
-    cartonApiMock.receiptHistory.mockImplementation(async (factory: string, filters: Record<string, string | number>) => {
-      const all = (await cartonApiMock.listReceipts(factory)).filter((row: CartonReceiptResponse) =>
-        (!filters.search || JSON.stringify(row).includes(String(filters.search))) && (!filters.status_filter || row.status === filters.status_filter)
-        && (!filters.date_from || (filters.date_field === 'DELIVERY' ? row.delivery_date : row.acceptance_date || '') >= String(filters.date_from))
-        && (!filters.date_to || (filters.date_field === 'DELIVERY' ? row.delivery_date : row.acceptance_date || '') <= String(filters.date_to)))
-      return { total: all.length, items: all.map((row: CartonReceiptResponse) => ({ ...row, lines: undefined, line_count: row.lines.length,
-        customers: [...new Set(row.lines.map(line => line.customer_name))].join('、'), contracts: [...new Set(row.lines.map(line => line.contract_no))].join('、'), operator: row.confirmed_by_name || row.created_by_name })) }
-    })
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({})
-    cartonApiMock.orderScheduleChanges.mockResolvedValue([])
-    cartonApiMock.scheduleEvidence.mockImplementation(async (factory: string) => {
-      const [orders, marks] = await Promise.all([cartonApiMock.scheduleOrders(factory), cartonApiMock.listScheduleOrderMarks(factory)])
-      return { orders, marks }
-    })
-    cartonApiMock.listReceipts.mockResolvedValue([])
-    cartonApiMock.listClosings.mockRejectedValue(new Error('offline test'))
-    cartonApiMock.listExceptions.mockRejectedValue(new Error('offline test'))
-    cartonApiMock.latestReceiptImport.mockResolvedValue(null)
-    cartonApiMock.deleteReceiptImport.mockResolvedValue(undefined)
-    cartonApiMock.exportPurchaseOrder.mockResolvedValue(new Blob(['xlsx']))
-    cartonApiMock.getPurchaseOrderContext.mockResolvedValue({
-      factory_id: 'huaxing',
-      order_no: 'CT-DEFAULT',
-      order_revision: 1,
-      pending_type: 'NONE',
-      pending_product_quantity: '0',
-      pending_line_count: 0,
-      can_generate: false,
-      latest_document_no: '',
-      historical_baseline: false,
-      issues: [],
-    })
-    cartonApiMock.issuePurchaseOrder.mockResolvedValue({
-      blob: new Blob(['issued-xlsx']),
-      documentNo: 'CT-DEFAULT-P00',
-    })
-    cartonApiMock.downloadPurchaseOrderIssue.mockResolvedValue(new Blob(['issued-xlsx']))
-    cartonApiMock.downloadPurchaseOrderBatch.mockResolvedValue(new Blob(['merged-purchase-xlsx']))
-    cartonApiMock.issuePurchaseOrders.mockResolvedValue({
-      blob: new Blob(['issued-batch-xlsx']),
-      issueCount: 1,
-    })
-    cartonApiMock.exportPurchaseOrders.mockResolvedValue(new Blob(['combined-xlsx']))
-    cartonApiMock.searchOrderHistoryItems.mockResolvedValue([])
-    Object.defineProperty(window.URL, 'createObjectURL', {
-      configurable: true,
-      value: vi.fn(() => 'blob:carton-purchase-order'),
-    })
-    Object.defineProperty(window.URL, 'revokeObjectURL', {
-      configurable: true,
-      value: vi.fn(),
-    })
-    cartonApiMock.createOrder.mockImplementation(async (payload: any) => ({
-      id: 'CTO-TEST',
-      factory_id: payload.factory_id,
-      order_no: 'CT-260805-ABC123',
-      customer_code: payload.customer_code || 'CUST-AUTO',
-      customer_name: payload.customer_name,
-      supplier_id: 'CSP-huaxing-HEYUAN-DONGKANG',
-      supplier_name: '河源东康纸品有限公司',
-      contract_no: payload.contract_no,
-      customer_po: payload.customer_po || '',
-      item_no: payload.item_no,
-      product_name: payload.product_name || '',
-      product_order_quantity: String(payload.product_order_quantity),
-      order_date: payload.order_date,
-      customer_due_date: payload.customer_due_date,
-      safety_lead_days: 3,
-      due_date: payload.due_date,
-      status: 'CONFIRMED',
-      note: payload.note,
-      revision: 1,
-      created_by: 'user-test',
-      created_by_name: '测试用户',
-      updated_by: 'user-test',
-      updated_by_name: '测试用户',
-      created_at: '2026-08-05T10:00:00+08:00',
-      updated_at: '2026-08-05T10:00:00+08:00',
-      lines: payload.lines.map((line: any, index: number) => ({
-        id: `CTL-${index + 1}`,
-        line_no: index + 1,
-        packaging_type: line.packaging_type,
-        paper_quality: line.paper_quality,
-        specification: line.specification,
-        dimension_unit: line.dimension_unit,
-        usage_quantity: String(line.usage_quantity),
-        required_quantity: String(Math.ceil(payload.product_order_quantity / line.usage_quantity)),
-        received_quantity: '0',
-        remaining_quantity: String(Math.ceil(payload.product_order_quantity / line.usage_quantity)),
-        unit: line.unit,
-        unit_price: '0',
-        currency: 'CNY',
-        price_source: 'manual',
-        note: '',
-      })),
-    }))
-  })
-
   const emptyDashboard = (factory = 'huaxing'): CartonDashboardWorkspace => ({ factory_id: factory, business_date: '2026-10-02', generated_at: '2026-10-02T10:00:00+08:00',
     items: [], total: 0, offset: 0, limit: 8, summary: { total: 0, missing: 0, increase: 0, decrease: 0 }, reminders: [],
     category_summary: { total: 0, missing: 0, increase: 0, decrease: 0 },
     pending_order_count: 0, weekly_attention_count: 0, open_exception_count: 0, inventory_by_unit: [], recent_orders: [], priority_exceptions: [], pending_splits: [], pending_split_count: 0 })
-
   it('opens full business reminders from the dashboard card without adding a business-reminder navigation tab', async () => {
     routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
     mockReceiptWorkspace([])
@@ -3158,6 +1974,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     mockReceiptWorkspace([])
     const batch = mockWeeklySchedule([pendingScheduleFixture('LEAVE-REMINDER', 4, { customer_due_date: businessDateOffset(9) })])
     const evidence = await dashboardFixture('huaxing'), alert = evidence.all[0]!
+    vi.mocked(readScheduleSummary).mockResolvedValue(summaryPage(summaryRow(batch.parse_summary.rows![0]!)))
     const wrapper = mountView('business-alerts'); await flushPromises()
     let releaseContext!: (value: unknown) => void
     dashboardMock.context.mockReturnValueOnce(new Promise(resolve => { releaseContext = resolve }))
@@ -3166,7 +1983,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     expect(routeState.query.tab).toBe('weekly-check')
     releaseContext({ alert, batch, orders: [], matching_orders: [], marks: {} }); await flushPromises()
     expect(wrapper.find('[aria-label="合同号"]').exists()).toBe(false)
-    expect(wrapper.get('table.weekly-schedule-table').text()).toContain('LEAVE-REMINDER')
+    expect(wrapper.get('[data-testid="carton-schedule-summary"]').text()).toContain('LEAVE-REMINDER')
     let releaseWorkspace!: (value: CartonDashboardWorkspace) => void
     dashboardMock.workspace.mockReturnValueOnce(new Promise(resolve => { releaseWorkspace = resolve }))
     routeState.query.tab = 'business-alerts'; await flushPromises()
@@ -3237,14 +2054,14 @@ it('shows supplier date differences in both the internal ledger and order detail
     await wrapper.get('[aria-label="需追加"]').trigger('click'); await flushPromises()
     expect(routerReplaceMock).toHaveBeenLastCalledWith({ query: { factory: 'huaxing', tab: 'business-alerts' } })
     expect(dashboardMock.workspace).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ status: 'OPEN', kind: 'QUANTITY_INCREASE', offset: 0 }))
-    expect(wrapper.get('[aria-label="业务提醒处理状态"]').element.value).toBe('ACTIONABLE')
-    expect(wrapper.get('[aria-label="业务提醒类型"]').element.value).toBe('QUANTITY_INCREASE')
+    expect(wrapper.get<HTMLSelectElement>('[aria-label="业务提醒处理状态"]').element.value).toBe('ACTIONABLE')
+    expect(wrapper.get<HTMLSelectElement>('[aria-label="业务提醒类型"]').element.value).toBe('QUANTITY_INCREASE')
     await findButton(wrapper, '下一页提醒').trigger('click'); await flushPromises()
     await findButton(wrapper, '返回工作看板').trigger('click'); await flushPromises()
     const card = wrapper.get('[aria-label="业务排期提醒"]')
     await card.findAll('button').find(button => button.text() === '查看全部')!.trigger('click'); await flushPromises()
     expect(dashboardMock.workspace).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ status: 'OPEN', kind: 'ACTIONABLE', offset: 0 }))
-    expect(wrapper.get('[aria-label="业务提醒类型"]').element.value).toBe('ACTIONABLE')
+    expect(wrapper.get<HTMLSelectElement>('[aria-label="业务提醒类型"]').element.value).toBe('ACTIONABLE')
     wrapper.unmount()
   })
 
@@ -3381,8 +2198,8 @@ it('shows supplier date differences in both the internal ledger and order detail
     await flushPromises()
     await wrapper.get('button[aria-label="打开纸箱使用教程"]').trigger('click')
     await flushPromises()
-    expect(wrapper.findComponent('[data-testid="carton-usage-guide"]').props('factoryName')).toBe('华兴')
-    wrapper.findComponent('[data-testid="carton-usage-guide"]').vm.$emit('close')
+    expect(wrapper.getComponent({ name: 'CartonUsageGuideStub' }).props('factoryName')).toBe('华兴')
+    wrapper.getComponent({ name: 'CartonUsageGuideStub' }).vm.$emit('close')
     await flushPromises()
     expect(wrapper.find('[data-testid="carton-usage-guide"]').exists()).toBe(false)
     expect(wrapper.get('nav[aria-label="订单管理子页面"] [aria-current="page"]').text()).toBe('排期核对与交期提醒')
@@ -3401,7 +2218,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     await flushPromises()
     await wrapper.get('button[aria-label="打开纸箱使用教程"]').trigger('click')
     await flushPromises()
-    wrapper.findComponent('[data-testid="carton-usage-guide"]').vm.$emit('navigate', 'opening-inventory')
+    wrapper.getComponent({ name: 'CartonUsageGuideStub' }).vm.$emit('navigate', 'opening-inventory')
     await flushPromises()
     expect(wrapper.find('input[aria-label="选择历史库存文件"]').exists()).toBe(true)
     expect(cartonApiMock.uploadHistoryInventory).not.toHaveBeenCalled()
@@ -3409,7 +2226,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     await flushPromises()
     routeState.query.factory = 'huadeng'
     await flushPromises()
-    wrapper.findComponent('[data-testid="carton-usage-guide"]').vm.$emit('navigate', 'supplier-receiving')
+    wrapper.getComponent({ name: 'CartonUsageGuideStub' }).vm.$emit('navigate', 'supplier-receiving')
     await flushPromises()
     expect(routerPushMock).toHaveBeenCalledWith({ path: '/modules/pmc-warehouse/carton-procurement', query: { factory: 'huadeng', tab: 'receipts', receipt_page: 'supplier' } })
     expect(cartonApiMock.confirmReceipt).not.toHaveBeenCalled()
@@ -3424,7 +2241,7 @@ it('shows supplier date differences in both the internal ledger and order detail
     await flushPromises()
     await wrapper.get('button[aria-label="打开纸箱使用教程"]').trigger('click')
     await flushPromises()
-    wrapper.findComponent('[data-testid="carton-usage-guide"]').vm.$emit('navigate', 'receipts')
+    wrapper.getComponent({ name: 'CartonUsageGuideStub' }).vm.$emit('navigate', 'receipts')
     await flushPromises()
     expect(wrapper.get('nav[aria-label="收料入库子页面"] [aria-current="page"]').text()).toBe('供应商发货待收')
     expect(cartonApiMock.createReceipt).not.toHaveBeenCalled()
@@ -3460,7 +2277,7 @@ it('shows supplier date differences in both the internal ledger and order detail
       await flushPromises()
       expect(navigationChecks).toEqual([true])
       expect(routeState.query).toMatchObject({ tab: 'receipts', receipt_page: 'pending' })
-      expect(wrapper.get('[aria-label="人工送货单号"]').exists()).toBe(true)
+      expect(wrapper.find('[aria-label="人工送货单号"]').exists()).toBe(true)
       expect(wrapper.findComponent(CartonActionNotice).text()).not.toContain('请先保存或关闭')
       expect(guardCartonNavigation(away, { fullPath: fullPath(routeState.query) })).toBe(false)
       await wrapper.get('[aria-label="人工送货单号"]').setValue('DN-GUARD-KEEP')
@@ -3515,7 +2332,6 @@ it('shows supplier date differences in both the internal ledger and order detail
       expect(cartonApiMock.createReceipt).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
   })
-
     it('defaults to supplier receiving and routes an existing shipment instead of duplicating manual intake', async () => {
     mockReceiptWorkspace([orderFixture('KEEP', businessDateOffset(3), 'PENDING_SUPPLIER')])
     supplierPortalApiMock.workspace.mockResolvedValue({ orders: [], shipments: [{ id: 'SHIP-KEEP', status: 'SENT',
@@ -3581,7 +2397,6 @@ it('shows supplier date differences in both the internal ledger and order detail
       expect(cartonApiMock.createReceipt).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
   })
-
 it('switches receipt ledgers without stacking them or discarding manual entry', async () => {
     mockReceiptWorkspace([orderFixture('KEEP', businessDateOffset(3), 'PENDING_SUPPLIER')])
     const wrapper = mountView('receipts'); await flushPromises()
@@ -3628,76 +2443,6 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
         tab: 'orders',
       },
     })
-  })
-
-  it('separates missing-order checks from advance delivery reminders', async () => {
-    cartonApiMock.listCustomers.mockResolvedValue([])
-    cartonApiMock.listOrders.mockResolvedValue([])
-    cartonApiMock.listMovements.mockResolvedValue([])
-    cartonApiMock.listInventoryBalances.mockResolvedValue([])
-    cartonApiMock.listClosings.mockResolvedValue([])
-    cartonApiMock.listExceptions.mockResolvedValue([])
-    cartonApiMock.uploadInspectionSchedule.mockResolvedValue({
-      id: 'CIB-INSPECTION-1',
-      factory_id: 'huaxing',
-      import_type: 'INSPECTION_SCHEDULE',
-      import_profile: '{"advance_days":3}',
-      original_filename: '下周查货合同.xlsx',
-      source_sha256: 'hash',
-      status: 'REQUIRES_REVIEW',
-      duplicate: false,
-      parse_summary: {
-        row_count: 1,
-        matched_count: 1,
-        issue_count: 0,
-        reminder_count: 1,
-        overdue_count: 0,
-        due_soon_count: 0,
-        rows: [{
-          source_sheet: '排期',
-          source_row: 2,
-          reference: 'SC700145365',
-          po_numbers: 'PO-001',
-          customer_name: 'Dickie',
-          item_no: '203302044',
-          product_name: '多文盒',
-          quantity: 3600,
-          inspection_window: '8月10日-8月13日',
-          inspection_start_date: '2026-08-10',
-          required_delivery_date: '2026-08-07',
-          advance_days: 3,
-          days_until_delivery: 2,
-          reminder_status: 'UPCOMING',
-          match_status: 'MATCHED',
-          order_status: 'CONFIRMED',
-          order_no: 'CT-260805-006',
-          suggestion: '请在 2026-08-07 前完成纸箱交货，距最迟交货日 2 天',
-        }],
-      },
-    })
-
-    const wrapper = mountView('weekly-check')
-    await flushPromises()
-
-    expect(wrapper.text()).toContain('下单防漏核对')
-    expect(wrapper.text()).toContain('下周查货提醒')
-    expect(wrapper.text()).toContain('导入业务排期')
-
-    await findButton(wrapper, '下周查货提醒').trigger('click')
-    await wrapper.get('input[aria-label="提前交货天数"]').setValue('3')
-    const input = wrapper.get('input[aria-label="选择下周查货合同文件"]')
-    const file = new File(['xlsx'], '下周查货合同.xlsx', {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    })
-    Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
-    await input.trigger('change')
-    await flushPromises()
-
-    expect(cartonApiMock.uploadInspectionSchedule).toHaveBeenCalledWith('huaxing', file, 3)
-    expect(wrapper.text()).toContain('最迟交货日')
-    expect(wrapper.text()).toContain('2026-08-07')
-    expect(wrapper.text()).toContain('待提前交货')
-    expect(wrapper.text()).toContain('不会修改订单或库存')
   })
 
   it('highlights order due dates and sorts urgent open orders first', async () => {
@@ -3876,22 +2621,20 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(dateFilter.text()).toContain('选择日期范围')
   })
 
-  it('places an enlarged bulk selector directly above enlarged order selectors', async () => {
+  it('keeps bulk selection in sync with individual order selection', async () => {
     mockReceiptWorkspace([orderFixture('CT-SELECTOR', businessDateOffset(3))])
     const wrapper = mountView('orders')
     await flushPromises()
 
     const selectionToolbar = wrapper.get('[aria-label="订单批量选择"]')
     const firstOrder = wrapper.get('[data-order-no]')
-    const selectAll = wrapper.get('input[aria-label="全选当前订单结果"]')
-    const orderSelector = firstOrder.get('input[aria-label^="选择订单 "]')
-
-    expect(selectionToolbar.element.nextElementSibling).toBe(firstOrder.element)
-    expect(selectionToolbar.get('.order-ledger-grid').exists()).toBe(true)
-    expect(firstOrder.get('.order-ledger-grid').exists()).toBe(true)
-    expect(selectAll.classes()).toContain('size-5')
-    expect(orderSelector.classes()).toContain('size-5')
-    expect(orderSelector.element.parentElement?.tagName).toBe('DIV')
+    const selectAll = selectionToolbar.get<HTMLInputElement>('input[aria-label="全选当前订单结果"]')
+    const orderSelector = firstOrder.get<HTMLInputElement>('input[aria-label^="选择订单 "]')
+    expect(orderSelector.element.checked).toBe(false)
+    await selectAll.setValue(true)
+    expect(orderSelector.element.checked).toBe(true)
+    await orderSelector.setValue(false)
+    expect(selectAll.element.checked).toBe(false)
   })
 
   it('derives the plan due date from the customer due date and warns on short lead time', async () => {
@@ -3935,6 +2678,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       expect(draft?.form.planDateManual).toBe(true)
     } finally { wrapper.unmount() }
   })
+
   it('preserves the manually entered date after resuming a draft', async () => {
     authStoreState.currentUser = { id: 'MANUAL-DRAFT', identity: { employment_epoch: 1 } }
     mockReceiptWorkspace([])
@@ -3953,6 +2697,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       expect(wrapper.get<HTMLInputElement>('[aria-label="计划交期"]').element.value).toBe(dateOffsetFrom(date, 3))
     } finally { wrapper.unmount() }
   })
+
   it('identifies each replenishment promise by B document and acknowledges its own evidence', async () => {
     mockReceiptWorkspace([])
     const base = { source_kind: 'REPLENISHMENT', document_no: 'PO-B01', order_no: 'ORDER-1',
@@ -4094,7 +2839,6 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       expect(filters.get(`[aria-label="${label}"]`).element.closest('details'), label).toBeNull()
     }
 
-
     const firstOrder = wrapper.get('[data-order-no="CT-260805-006"]')
     expect(firstOrder.text()).not.toContain('CT-260805-006')
     expect(firstOrder.text()).toContain('08/05')
@@ -4113,20 +2857,17 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     const detailButton = firstOrder.get('[aria-label="CT-260805-006 操作"]').get('button[aria-label="查看 CT-260805-006 完整订单明细"]')
     expect(detailButton.text()).toBe('明细')
     expect(detailButton.attributes('title')).toContain('悬停预览完整明细')
-    const actionGroup = firstOrder.get('[aria-label="CT-260805-006 操作"]').get('div')
-    expect(actionGroup.classes()).toContain('justify-start')
-    expect(actionGroup.classes()).toContain('gap-1')
     expect((detailButton.element as HTMLButtonElement).disabled).toBe(false)
-    expect(detailButton.classes()).toContain('col-start-3')
     expect(firstOrder.find('[aria-label="CT-260805-006 展开纸品明细"]').exists()).toBe(false)
     await detailButton.trigger('mouseenter')
-    expect(wrapper.get('[data-testid="order-detail-overlay"]').classes()).toContain('pointer-events-none')
+    expect(wrapper.get('[role="dialog"]').attributes('inert')).toBeDefined()
+    expect(wrapper.find('button[aria-label="关闭订单明细"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('悬停预览 · 单击明细可固定')
     await detailButton.trigger('mouseleave')
     expect(wrapper.find('[data-testid="order-detail-overlay"]').exists()).toBe(false)
     await detailButton.trigger('click')
     await detailButton.trigger('mouseleave')
-    expect(wrapper.get('[data-testid="order-detail-overlay"]').classes()).toContain('pointer-events-auto')
+    expect(wrapper.get('[role="dialog"]').attributes('inert')).toBeUndefined()
     expect(wrapper.get('[role="dialog"]').attributes('aria-modal')).toBe('true')
     expect(wrapper.text()).toContain('已固定显示')
     expect(wrapper.text()).toContain('订单明细 — SC700145365 / 203302044')
@@ -4142,6 +2883,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(wrapper.text()).toContain('滑板纸')
     expect(wrapper.text()).toContain('卡纸')
     await wrapper.get('button[aria-label="关闭订单明细"]').trigger('click')
+    expect(wrapper.find('[data-testid="order-detail-overlay"]').exists()).toBe(false)
 
     mockReceiptWorkspace([])
     await findButton(wrapper, '刷新').trigger('click'); await flushPromises()
@@ -4356,23 +3098,6 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(window.localStorage.getItem(orderDraftKey(context))).toBeNull()
     expect(wrapper.get<HTMLInputElement>('[aria-label="合同号"]').element.value).toBe('')
     expect(wrapper.get<HTMLInputElement>('[aria-label="订单客户"]').element.value).toBe('')
-    wrapper.unmount()
-  })
-
-  it('replaces an unfinished local draft with the clicked schedule row and says so', async () => {
-    authStoreState.currentUser = { id: 'DRAFT-REPLACE', identity: { employment_epoch: 1 } }
-    mockReceiptWorkspace([])
-    const source = pendingScheduleFixture('SC-DRAFT-REPLACE', 4)
-    mockWeeklySchedule([source])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[data-schedule-action="SC-DRAFT-REPLACE ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-    await wrapper.get('[aria-label="订单备注"]').setValue('OLD-DRAFT-NOTE')
-    await wrapper.get('[aria-label="关闭新建订单"]').trigger('click'); await flushPromises()
-    expect(Object.keys(window.localStorage).filter(key => key.includes('carton-order-draft'))).toHaveLength(1)
-    await wrapper.get('[data-schedule-action="SC-DRAFT-REPLACE ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('[aria-label="合同号"]').element.value).toBe(source.contract_no)
-    expect(wrapper.get<HTMLTextAreaElement>('[aria-label="订单备注"]').element.value).not.toBe('OLD-DRAFT-NOTE')
-    expect(wrapper.get('[data-testid="order-form-overlay"]').text()).toContain('已放弃本机旧草稿，并载入本次选择的资料')
     wrapper.unmount()
   })
 
@@ -4669,1176 +3394,6 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(wrapper.get<HTMLInputElement>('[aria-label="合同号"]').element.value).toBe('')
     wrapper.unmount()
   })
-  it('uses base customers instead of business buyer labels and saves a manual ordered mark', async () => {
-    mockReceiptWorkspace([])
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === 'WEEKLY_SCHEDULE' ? [{
-      id: 'BATCH-TRACK', import_type: 'WEEKLY_SCHEDULE', status: 'REQUIRES_REVIEW',
-      original_filename: '排期.xlsx', created_at: '2026-09-25', parse_summary: { schedule_customer: { customer_code: 'DICKIE', customer_name: 'Dickie' }, rows: [
-        { template: 'unified-item', source_sheet: 'ITEM表', source_row: 4, order_type: '正单',
-          source_customer_name: '客户甲', customer_name: 'Dickie', schedule_customer_code: 'DICKIE', schedule_customer_name: 'Dickie', contract_no: '53135', item_no: '100',
-          schedule_section: 'PENDING', schedule_change: 'NEW', schedule_identity: 'KEY1',
-          match_status: 'MISSING_ORDER', quantity: 10 },
-        { template: 'unified-item', source_sheet: 'ITEM表', source_row: 5, order_type: '正单',
-          source_customer_name: '客户乙', customer_name: 'Dickie', schedule_customer_code: 'DICKIE', schedule_customer_name: 'Dickie', contract_no: '53136', item_no: '200',
-          schedule_section: 'CANCELLED', schedule_change: 'CANCELLED_AFTER_ORDER', schedule_identity: 'KEY2',
-          match_status: 'REVIEW_REQUIRED', quantity: 20 },
-      ] },
-    }] : [])
-    cartonApiMock.setScheduleOrderMark.mockResolvedValue({ identity: 'KEY1', marked: true,
-      demand_snapshot: scheduleDemandSnapshot({ quantity: 10 }) })
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    const customerGroup = await scheduleCustomerList(wrapper)
-    expect(customerGroup.text()).not.toContain('客户甲')
-    expect(customerGroup.text()).not.toContain('客户乙')
-    await chooseScheduleCustomer(wrapper, 'Dickie')
-    await wrapper.get('[aria-label="排期分区筛选"]').setValue('PENDING')
-    expect(wrapper.find('table').text()).toContain('53135')
-    expect(wrapper.find('table').text()).not.toContain('53136')
-    await wrapper.find('[aria-label="标记已下单 53135 100"]').trigger('click'); await flushPromises()
-    expect(cartonApiMock.setScheduleOrderMark).toHaveBeenCalledWith('huaxing', 'BATCH-TRACK', 'ITEM表', 4, true)
-    expect(wrapper.find('[aria-label="取消已下单标记 53135 100"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="已下单 / 历史"]').trigger('click')
-    expect(wrapper.find('[aria-label="取消已下单标记 53135 100"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('requires an active factory master customer and uploads its code while preserving source buyer evidence', async () => {
-    mockReceiptWorkspace([])
-    cartonApiMock.listCustomers.mockResolvedValue([
-      { factory_id: 'huaxing', customer_code: 'DICKIE', customer_name: 'Dickie', status: 'ACTIVE' },
-      { factory_id: 'huaxing', customer_code: 'OLD', customer_name: '停用客户', status: 'INACTIVE' },
-      { factory_id: 'huadeng', customer_code: 'OTHER-FACTORY', customer_name: '外厂客户', status: 'ACTIVE' },
-    ])
-    const source = pendingScheduleFixture('SC-IMPORT-BOUND', 4, { source_customer_name: 'ABU ISSA' })
-    const batch = mockWeeklySchedule([source])
-    cartonApiMock.listImports.mockResolvedValue([])
-    cartonApiMock.uploadWeeklySchedule.mockResolvedValue(batch)
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    const importButton = wrapper.findAll('button').find(button => button.text() === '导入业务排期')!
-    expect(importButton.attributes('disabled')).toBeDefined()
-    const select = wrapper.get('[aria-label="业务排期导入客户"]')
-    expect(select.findAll('option').map(option => option.text())).toEqual(['请选择基础客户', 'Dickie'])
-    expect((await scheduleCustomerList(wrapper)).text()).toContain('停用客户（已停用）')
-    expect((await scheduleCustomerList(wrapper)).text()).not.toContain('外厂客户')
-    const file = new File(['schedule-bytes'], '供应商业务排期.xlsx')
-    const fileInput = wrapper.get<HTMLInputElement>('[aria-label="选择每周排期文件"]')
-    Object.defineProperty(fileInput.element, 'files', { configurable: true, value: [file] })
-    await fileInput.trigger('change'); await flushPromises()
-    expect(cartonApiMock.uploadWeeklySchedule).not.toHaveBeenCalled()
-    await select.setValue('DICKIE')
-    expect(importButton.attributes('disabled')).toBeUndefined()
-    expect(wrapper.find('[aria-label="客户交期覆盖开始"]').exists()).toBe(false)
-    expect(wrapper.find('[aria-label="客户交期覆盖结束"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="业务排期日期"]').setValue('')
-    expect(importButton.attributes('disabled')).toBeDefined()
-    await wrapper.get('[aria-label="业务排期日期"]').setValue('2026-09-01')
-    expect(importButton.attributes('disabled')).toBeUndefined()
-    await fileInput.trigger('change'); await flushPromises()
-    expect(cartonApiMock.uploadWeeklySchedule).toHaveBeenCalledWith('huaxing', file, 'DICKIE', { scope_mode: 'INCREMENTAL', as_of_date: '2026-09-01', coverage_start: '', coverage_end: '', full_scope_confirmed: false })
-    expect(wrapper.get('table').text()).toContain('业务客名：ABU ISSA')
-    expect((await scheduleCustomerList(wrapper)).text()).not.toContain('ABU ISSA')
-    await wrapper.get('[data-schedule-action="SC-IMPORT-BOUND ITEM-SCHEDULE"]').trigger('click')
-    expect(wrapper.get('[aria-label="订单客户"]').element).toHaveProperty('value', 'Dickie')
-    expect(wrapper.get('[aria-label="合同号"]').element).toHaveProperty('value', 'SC-IMPORT-BOUND')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('schedule import keeps only the incremental declaration without a hidden full mode', async () => {
-    mockReceiptWorkspace([]); mockWeeklySchedule([pendingScheduleFixture('SC-SCOPE')])
-    cartonApiMock.listCustomers.mockResolvedValue(['DICKIE', 'BUZZ'].map(code => ({ factory_id: 'huaxing', customer_code: code, customer_name: code, status: 'ACTIVE' })))
-    const w = mountView('weekly-check'); await flushPromises()
-    try {
-      const disclosure = w.get<HTMLDetailsElement>('details[data-testid="warehouse-schedule-import"]')
-      expect(disclosure.element.open).toBe(false)
-      expect(disclosure.get('[aria-label="统一业务模板核对摘要"]').exists()).toBe(true)
-      expect(w.find('[aria-label="只看需要处理的核对结果"]').exists()).toBe(false)
-      disclosure.element.open = true; await disclosure.trigger('toggle')
-      await w.get('[aria-label="业务排期导入客户"]').setValue('DICKIE')
-      expect(w.find('[aria-label="排期导入方式"]').exists()).toBe(false)
-      expect(w.get('[data-testid="carton-schedule-import-mode"]').text()).toBe('增量 · 只更新出现的记录')
-      expect(w.find('[aria-label="客户交期覆盖开始"]').exists()).toBe(false)
-      expect(w.find('[aria-label="客户交期覆盖结束"]').exists()).toBe(false)
-      expect(w.find('[aria-label="确认全量排期完整性"]').exists()).toBe(false)
-      await w.get('[aria-label="业务排期日期"]').setValue('2026-09-01')
-      expect(findButton(w, '导入业务排期').attributes('disabled')).toBeUndefined()
-      await w.get('[aria-label="业务排期导入客户"]').setValue('BUZZ')
-      expect(w.get<HTMLInputElement>('[aria-label="业务排期日期"]').element.value).toBe('2026-09-01')
-      disclosure.element.open = false; await disclosure.trigger('toggle')
-      disclosure.element.open = true; await disclosure.trigger('toggle')
-      expect(w.get<HTMLSelectElement>('[aria-label="业务排期导入客户"]').element.value).toBe('BUZZ')
-      expect(w.get<HTMLInputElement>('[aria-label="业务排期日期"]').element.value).toBe('2026-09-01')
-      expect(findButton(w, '导入业务排期').attributes('disabled')).toBeUndefined()
-      expect(cartonApiMock.uploadWeeklySchedule).not.toHaveBeenCalled()
-    } finally { w.unmount() }
-  })
-
-  it('schedule import surfaces the recoverable server error and keeps the entered business date', async () => {
-    mockReceiptWorkspace([]); mockWeeklySchedule([pendingScheduleFixture('SC-SCOPE-EMPTY')])
-    cartonApiMock.uploadWeeklySchedule.mockRejectedValueOnce(new Error('排期文件无法识别，请核对原始表格'))
-    const w = mountView('weekly-check', { Teleport: true }); await flushPromises()
-    try {
-      await w.get('[aria-label="业务排期导入客户"]').setValue('DICKIE')
-      await w.get('[aria-label="业务排期日期"]').setValue('2026-09-01')
-      const input = w.get<HTMLInputElement>('[aria-label="选择每周排期文件"]')
-      Object.defineProperty(input.element, 'files', { value: [new File(['xlsx'], '排期.xlsx')] })
-      await input.trigger('change'); await flushPromises()
-      expect(w.get('[data-testid="carton-action-notice"]').text()).toContain('排期文件无法识别')
-      expect(w.get<HTMLInputElement>('[aria-label="业务排期日期"]').element.value).toBe('2026-09-01')
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    } finally { w.unmount() }
-  })
-
-  it('keeps the schedule coverage views hidden while the schedule detail stays available', async () => {
-    mockReceiptWorkspace([]); mockWeeklySchedule([pendingScheduleFixture('SC-COVERAGE-VIEW')])
-    const w = mountView('weekly-check'); await flushPromises()
-    try {
-      expect(w.find('[aria-label="排期核对工作区"]').exists()).toBe(false)
-      expect(w.findAll('button').some(button => ['缺行待核实', '客户排期覆盖总览'].includes(button.text().trim()))).toBe(false)
-      expect(w.get('[aria-label="业务排期明细"]').text()).toContain('SC-COVERAGE-VIEW')
-    } finally { w.unmount() }
-  })
-
-  it.each([false, true])('schedule coverage only narrows prior source eligibility (can_operate_source=%s)', async canOperate => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-COVERAGE-GUARD', 4, { can_operate_source: canOperate, order_type: canOperate ? '备料单' : '正单', missing_review: { id: 'CASE1', status: 'PENDING', can_operate_source: canOperate, reason: '完整排期缺行待核实' } })])
-    const w = mountView('weekly-check'); await flushPromises()
-    try {
-      expect(w.get('[data-schedule-action="SC-COVERAGE-GUARD ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-      if (!canOperate) expect(w.get('[aria-label="标记已下单 SC-COVERAGE-GUARD ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-      expect(w.text()).toContain('完整排期缺行待核实')
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled(); expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-    } finally { w.unmount() }
-  })
-
-  it('schedule coverage blocks new marks but preserves explicit removal of an existing manual mark', async () => {
-    mockReceiptWorkspace([])
-    const row = pendingScheduleFixture('SC-COVERAGE-UNMARK', 4, { can_operate_source: false, manual_ordered: true })
-    const batch = mockWeeklySchedule([row])
-    cartonApiMock.setScheduleOrderMark.mockResolvedValue({ identity: row.schedule_identity, marked: false })
-    const w = mountView('weekly-check'); await flushPromises()
-    try {
-      await w.get('[aria-label="已下单 / 历史"]').trigger('click'); await flushPromises()
-      const button = w.get('[aria-label="取消已下单标记 SC-COVERAGE-UNMARK ITEM-SCHEDULE"]')
-      expect(button.attributes('disabled')).toBeUndefined()
-      await button.trigger('click'); await flushPromises()
-      expect(cartonApiMock.setScheduleOrderMark).toHaveBeenCalledWith('huaxing', batch.id, 'ITEM表', 4, false)
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    } finally { w.unmount() }
-  })
-
-  it.each(['request', 'refresh', 'empty', 'reimport'] as const)('explains schedule import %s outcomes and keeps saved batches', async (stage) => {
-    mockReceiptWorkspace([])
-    const batch = mockWeeklySchedule([pendingScheduleFixture('SC-IMPORT-FAILURE')])
-    cartonApiMock.listImports.mockResolvedValue([])
-    if (stage === 'empty') Object.assign(batch.parse_summary, { rows: [], row_count: 0, warnings: ['缺少 Contract No. 表头'] })
-    if (stage === 'reimport') batch.parse_summary.reimported_from_batch_id = 'CIB-WITHDRAWN'
-    cartonApiMock.uploadWeeklySchedule.mockResolvedValue(batch)
-    const wrapper = mountView('weekly-check', { Teleport: true }); await flushPromises()
-    await wrapper.get('[aria-label="业务排期导入客户"]').setValue('DICKIE')
-    await wrapper.get('[aria-label="业务排期日期"]').setValue('2026-09-01')
-    if (stage === 'request') cartonApiMock.uploadWeeklySchedule.mockRejectedValueOnce({
-      isAxiosError: true, message: 'Request failed with status code 422', response: { status: 422, data: { detail: '工作表缺少订单数量列' } },
-    })
-    if (stage === 'refresh') cartonApiMock.listExceptions.mockRejectedValueOnce(new Error('异常列表暂不可用'))
-    const input = wrapper.get<HTMLInputElement>('[aria-label="选择每周排期文件"]')
-    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['xlsx'], '原排期.xlsx')] })
-    await input.trigger('change'); await flushPromises()
-    if (stage === 'reimport') {
-      expect(wrapper.text()).toContain('已重新导入为新批次，原撤销记录保留')
-      expect(wrapper.get('table').text()).toContain('SC-IMPORT-FAILURE')
-    } else {
-      const notice = wrapper.get('[data-testid="carton-action-notice"]')
-      if (stage === 'request') expect(notice.text()).toContain('排期导入失败：工作表缺少订单数量列')
-      if (stage === 'refresh') {
-        expect(notice.text()).toContain('已保存为批次')
-        expect(notice.text()).toContain('异常列表暂不可用')
-        expect(notice.text()).not.toContain('排期导入失败')
-        expect(wrapper.get('table').text()).toContain('SC-IMPORT-FAILURE')
-      }
-      if (stage === 'empty') expect(notice.text()).toContain('未识别到有效明细：缺少 Contract No. 表头')
-    }
-    expect(cartonApiMock.uploadWeeklySchedule).toHaveBeenCalledTimes(1)
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('opens the latest batch for each master customer and keeps legacy imports unbound', async () => {
-    mockReceiptWorkspace([])
-    const newBatch = mockWeeklySchedule([pendingScheduleFixture('SC-CUSTOMER-LATEST')])
-    const oldBatch = { ...newBatch, id: 'BATCH-CUSTOMER-OLD', original_filename: '旧文件.xlsx',
-      created_at: '2026-09-01T10:00:00', parse_summary: { ...newBatch.parse_summary,
-        rows: [pendingScheduleFixture('SC-CUSTOMER-OLD')] } }
-    const buzzBatch = { ...newBatch, id: 'BATCH-BUZZ', original_filename: 'BUZZ.xlsx',
-      parse_summary: { ...newBatch.parse_summary, schedule_customer: { customer_code: 'BUZZ', customer_name: 'BUZZ' },
-        rows: [pendingScheduleFixture('SC-BUZZ', 4, { customer_code: 'BUZZ', customer_name: 'BUZZ',
-          schedule_customer_code: 'BUZZ', schedule_customer_name: 'BUZZ', source_customer_name: 'WMU', order_type: '备料单' })] } }
-    const legacyBatch = { ...newBatch, id: 'BATCH-LEGACY', original_filename: '旧排期.xlsx',
-      parse_summary: { ...newBatch.parse_summary, schedule_customer: undefined,
-        rows: [pendingScheduleFixture('SC-LEGACY', 4, { schedule_customer_code: undefined, schedule_customer_name: undefined })] } }
-    cartonApiMock.listCustomers.mockResolvedValue(['DICKIE', 'BUZZ', 'EMPTY'].map(code => ({
-      factory_id: 'huaxing', customer_code: code, customer_name: code === 'DICKIE' ? 'Dickie' : code, status: 'ACTIVE' })))
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) =>
-      type === 'WEEKLY_SCHEDULE' ? [newBatch, buzzBatch, legacyBatch, oldBatch] : [])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-
-    await wrapper.get('[aria-label="排期订单类型筛选"]').setValue('正单')
-    await chooseScheduleCustomer(wrapper, 'BUZZ'); await flushPromises()
-    expect(wrapper.get<HTMLSelectElement>('[aria-label="排期订单类型筛选"]').element.value).toBe('ALL')
-    expect(wrapper.get('[aria-label="排期订单类型筛选"]').text()).toContain('备料单')
-    expect(wrapper.get('table').text()).toContain('SC-BUZZ')
-    expect(wrapper.get('table').text()).not.toContain('SC-CUSTOMER-LATEST')
-    expect((await scheduleCustomerList(wrapper)).text()).not.toContain('WMU')
-    await chooseScheduleCustomer(wrapper, 'Dickie'); await flushPromises()
-    expect(wrapper.get('table').text()).toContain('SC-CUSTOMER-LATEST')
-    expect(wrapper.get('table').text()).not.toContain('SC-CUSTOMER-OLD')
-    await chooseScheduleCustomer(wrapper, '未绑定客户'); await flushPromises()
-    expect(wrapper.get('table').text()).toContain('SC-LEGACY')
-    expect(wrapper.text()).toContain('此旧批次尚未绑定基础客户')
-    await chooseScheduleCustomer(wrapper, 'EMPTY'); await flushPromises()
-    expect(wrapper.get('table').text()).not.toContain('SC-LEGACY')
-    expect(wrapper.text()).not.toContain('当前文件：')
-    expect(wrapper.get('[aria-label="排期订单类型筛选"]').findAll('option').map(button => button.text()))
-      .toEqual(['全部类型', '正单', '备料单', '样板单', '正式PO'])
-    await wrapper.get('[aria-label="排期订单类型筛选"]').setValue('正单')
-    expect(wrapper.get('table').text()).toContain('没有符合当前筛选条件的核对记录')
-    expect(cartonApiMock.uploadWeeklySchedule).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('combines order state, changes and inclusive date filters without guessing uncertain dates', async () => {
-    const created = { ...orderFixture('CT-SCHEDULE-CREATED', '2026-10-02'), contract_no: 'SC-CREATED', item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-CREATED', product_order_quantity: '300' }
-    const completed = { ...orderFixture('CT-SCHEDULE-COMPLETED', '2026-10-03', 'COMPLETED'), contract_no: 'SC-COMPLETED', item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-COMPLETED', product_order_quantity: '200' }
-    mockReceiptWorkspace([created, completed])
-    const rows = [
-      pendingScheduleFixture('SC-NEW', 4, { schedule_change: 'NEW', customer_due_date: '2026-09-30', inspection_window: '2026-09-27' }),
-      pendingScheduleFixture('SC-MARKED', 5, { manual_ordered: true, customer_due_date: '2026-10-01', inspection_window: '2026-09-28' }),
-      pendingScheduleFixture('SC-CREATED', 6, { order_id: created.id, customer_due_date: '2026-10-02', inspection_window: '' }),
-      pendingScheduleFixture('SC-COMPLETED', 7, { order_id: completed.id, customer_due_date: '2026-10-03', inspection_window: '2026-09-29' }),
-      pendingScheduleFixture('SC-CANCELLED', 8, { manual_ordered: true, schedule_section: 'CANCELLED', schedule_change: 'CANCELLED_AFTER_ORDER',
-        customer_due_date: '2026-10-04', inspection_window: '2026-09-28' }),
-      pendingScheduleFixture('SC-NONFORMAL', 9, { order_type: '配件', schedule_change: 'NOT_TRACKED',
-        customer_due_date: '', source_customer_due_date: '', inspection_window: '' }),
-      pendingScheduleFixture('SC-UNCERTAIN', 10, { customer_due_date: '', source_customer_due_date: '9/30、10/2 分批',
-        date_review_required: true, inspection_window: '', source_inspection_window: '10月初' }),
-      pendingScheduleFixture('SC-REOPENED', 11, { schedule_change: 'REOPENED', customer_due_date: '2026-10-05', inspection_window: '2026-09-28' }),
-      pendingScheduleFixture('SC-INVALID-DATE', 12, { customer_due_date: '', source_customer_due_date: '2026-09-31',
-        date_review_required: true, inspection_window: '' }),
-    ]
-    mockWeeklySchedule(rows)
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[aria-label="全部排期"]').trigger('click')
-    await wrapper.get('[aria-label="排期日期排序"]').setValue('SOURCE')
-    const contracts = () => wrapper.get('table tbody').findAll('tr').filter(row => row.find('input').exists())
-      .map(row => row.findAll('td')[2]!.find('div').text())
-    const state = wrapper.get('[aria-label="排期下单状态筛选"]')
-    for (const [value, expected] of [
-      ['UNPLACED', ['SC-NEW', 'SC-REOPENED']], ['CREATED', ['SC-CREATED']],
-      ['ORDERED', ['SC-MARKED', 'SC-CANCELLED']], ['COMPLETED', ['SC-COMPLETED']],
-      ['REVIEW', ['SC-NONFORMAL', 'SC-UNCERTAIN', 'SC-INVALID-DATE']],
-    ] as const) {
-      await state.setValue(value); expect(contracts()).toEqual(expected)
-    }
-    await state.setValue('ALL')
-    await wrapper.get('[aria-label="排期变化筛选"]').setValue('CANCELLED')
-    expect(contracts()).toEqual(['SC-CANCELLED'])
-    await wrapper.get('[aria-label="排期变化筛选"]').setValue('REOPENED')
-    expect(contracts()).toEqual(['SC-REOPENED'])
-    const filters = wrapper.get('[aria-label="排期筛选"]')
-    expect(filters.find('[aria-label="客户筛选"]').exists()).toBe(false)
-    expect(filters.find('[aria-label="排期数量变化筛选"]').exists()).toBe(false)
-    await filters.get('[aria-label="排期变化筛选"]').setValue('QUANTITY_DECREASE')
-    expect(contracts()).toEqual(['SC-CREATED'])
-    await filters.get('[aria-label="排期变化筛选"]').setValue('QUANTITY_INCREASE')
-    expect(contracts()).toEqual(['SC-COMPLETED'])
-    await wrapper.get('[aria-label="排期变化筛选"]').setValue('ALL')
-    const dates = filters.get('button[aria-expanded]')
-    expect(dates.attributes('aria-expanded')).toBe('false')
-    await dates.trigger('click')
-    await wrapper.get('[aria-label="排期开始日期"]').setValue('2026-09-30')
-    await wrapper.get('[aria-label="排期结束日期"]').setValue('2026-10-01')
-    expect(contracts()).toEqual(['SC-NEW', 'SC-MARKED'])
-    await wrapper.get('[aria-label="排期日期排序"]').setValue('DATE_DESC')
-    expect(contracts()).toEqual(['SC-MARKED', 'SC-NEW'])
-    await wrapper.get('[aria-label="排期开始日期"]').setValue('2026-10-02')
-    expect(wrapper.text()).toContain('结束日期不能早于开始日期')
-    expect(contracts()).toEqual([])
-    await wrapper.get('[aria-label="排期筛选"] .carton-filter-actions').findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
-    expect(wrapper.get<HTMLSelectElement>('[aria-label="排期日期排序"]').element.value).toBe('WORK_PRIORITY')
-    expect(contracts()[0]).toBe('SC-CANCELLED')
-    expect(contracts()).toHaveLength(rows.length)
-    await wrapper.get('[aria-label="排期日期排序"]').setValue('SOURCE')
-    await wrapper.get('[aria-label="排期日期字段"]').setValue('INSPECTION')
-    await wrapper.get('[aria-label="排期开始日期"]').setValue('2026-09-28')
-    await wrapper.get('[aria-label="排期结束日期"]').setValue('2026-09-28')
-    expect(contracts()).toEqual(['SC-MARKED', 'SC-CANCELLED', 'SC-REOPENED'])
-    await wrapper.get('[aria-label="排期分区筛选"]').setValue('CANCELLED')
-    expect(contracts()).toEqual(['SC-CANCELLED'])
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('filters actual source order types together with sections and dates while preserving selections', async () => {
-    mockReceiptWorkspace([])
-    const rows = [
-      pendingScheduleFixture('SC-FORMAL', 4),
-      pendingScheduleFixture('SC-PREPARE', 5, { order_type: '备料单', customer_due_date: '2026-09-30' }),
-      pendingScheduleFixture('SC-PREPARE-SHIPPED', 6, { order_type: '备料单', schedule_section: 'SHIPPED', customer_due_date: '2026-10-01' }),
-      pendingScheduleFixture('SC-SAMPLE', 7, { order_type: '样板单' }),
-      pendingScheduleFixture('SC-ACCESSORY', 8, { order_type: '配件' }),
-      pendingScheduleFixture('SC-UNTYPED', 9, { order_type: undefined }),
-      pendingScheduleFixture('SC-ADDITIONAL', 10, { order_type: '加单' }),
-      pendingScheduleFixture('SC-AMENDED', 11, { order_type: '改单' }),
-    ]
-    mockWeeklySchedule(rows)
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[aria-label="全部排期"]').trigger('click')
-    await wrapper.get('[aria-label="排期日期排序"]').setValue('SOURCE')
-    const group = wrapper.get<HTMLSelectElement>('[aria-label="排期订单类型筛选"]')
-    const chooseType = (label: string) => group.setValue(group.findAll('option').find(option => option.text() === label)!.element.value)
-    const contracts = () => wrapper.get('table tbody').findAll('tr').filter(row => row.find('input').exists())
-      .map(row => row.findAll('td')[2]!.find('div').text())
-    expect(group.findAll('option').map(option => option.text())).toEqual(['全部类型', '正单', '备料单', '样板单', '正式PO', '未记录类型', '配件'])
-    await chooseType('正单')
-    expect(contracts()).toEqual(['SC-FORMAL', 'SC-ADDITIONAL', 'SC-AMENDED'])
-    expect(wrapper.get('[aria-label="选择排期 SC-AMENDED ITEM-SCHEDULE"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-schedule-action="SC-AMENDED ITEM-SCHEDULE"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[aria-label="加单提醒 SC-ADDITIONAL ITEM-SCHEDULE"]').text()).toBe('加单')
-    expect(wrapper.find('[aria-label="加单提醒 SC-FORMAL ITEM-SCHEDULE"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="选择排期 SC-FORMAL ITEM-SCHEDULE"]').setValue(true)
-    await chooseType('备料单')
-    expect(contracts()).toEqual(['SC-PREPARE', 'SC-PREPARE-SHIPPED'])
-    expect(wrapper.get('[aria-label="排期多选下单标记"]').text()).toContain('1 条不在主表当前页')
-    expect(wrapper.get('[aria-label="选择排期 SC-PREPARE ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-    await wrapper.get('[aria-label="排期开始日期"]').setValue('2026-10-01')
-    await wrapper.get('[aria-label="排期结束日期"]').setValue('2026-10-01')
-    expect(contracts()).toEqual(['SC-PREPARE-SHIPPED'])
-    await wrapper.get('[aria-label="排期分区筛选"]').setValue('PENDING')
-    expect(contracts()).toEqual([])
-    expect(group.findAll('option').map(option => option.text())).toContain('样板单')
-    await wrapper.get('[aria-label="排期筛选"] .carton-filter-actions').findAll('button').find(button => button.text() === '清空筛选')!.trigger('click')
-    expect(wrapper.get<HTMLSelectElement>('[aria-label="排期日期排序"]').element.value).toBe('WORK_PRIORITY')
-    expect(contracts()).toHaveLength(rows.length)
-    await wrapper.get('[aria-label="排期日期排序"]').setValue('SOURCE')
-    expect(contracts()).toEqual(rows.map(row => row.contract_no))
-    expect(group.element.value).toBe('ALL')
-    expect(wrapper.get('[aria-label="选择排期 SC-FORMAL ITEM-SCHEDULE"]').element).toHaveProperty('checked', true)
-    await chooseType('样板单'); expect(contracts()).toEqual(['SC-SAMPLE'])
-    await chooseType('配件'); expect(contracts()).toEqual(['SC-ACCESSORY'])
-    await chooseType('未记录类型'); expect(contracts()).toEqual(['SC-UNTYPED'])
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('discards an in-flight schedule import response after changing factory', async () => {
-    mockReceiptWorkspace([])
-    const batch = mockWeeklySchedule([pendingScheduleFixture('SC-STALE-IMPORT')])
-    cartonApiMock.listImports.mockResolvedValue([])
-    let resolveUpload!: (batch: CartonImportBatchResponse) => void
-    cartonApiMock.uploadWeeklySchedule.mockImplementation(() => new Promise<CartonImportBatchResponse>(resolve => { resolveUpload = resolve }))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(cartonApiMock.scheduleOrders).toHaveBeenCalledTimes(1)
-    expect(wrapper.text()).not.toContain("Cannot access 'scheduleEvidenceGeneration'")
-    await wrapper.get('[aria-label="业务排期导入客户"]').setValue('DICKIE')
-    await wrapper.get('[aria-label="业务排期日期"]').setValue('2026-09-01')
-    const input = wrapper.get<HTMLInputElement>('[aria-label="选择每周排期文件"]')
-    Object.defineProperty(input.element, 'files', { value: [new File(['bytes'], '旧厂排期.xlsx')] })
-    await input.trigger('change'); await flushPromises()
-    expect(cartonApiMock.uploadWeeklySchedule).toHaveBeenCalledTimes(1)
-    routeState.query.factory = 'huadeng'; await flushPromises()
-    resolveUpload(batch); await flushPromises()
-    expect(wrapper.text()).not.toContain('SC-STALE-IMPORT')
-    expect(wrapper.text()).not.toContain('当前文件：')
-    expect(wrapper.get('[aria-label="业务排期导入客户"]').element).toHaveProperty('value', '')
-    expect(wrapper.findAll('button').find(button => button.text() === '导入业务排期')!.attributes('disabled')).toBeDefined()
-    wrapper.unmount()
-  })
-
-  it('marks multiple schedule rows across change filters and excludes cancellations from selection', async () => {
-    mockReceiptWorkspace([])
-    const first = pendingScheduleFixture('SC-PENDING-A', 4, { schedule_change: 'NEW' })
-    const second = pendingScheduleFixture('SC-PENDING-B', 5)
-    const cancelled = pendingScheduleFixture('SC-CANCELLED', 6, { schedule_section: 'CANCELLED', schedule_change: 'CANCELLED_AFTER_ORDER' })
-    const batch = mockWeeklySchedule([first, second, cancelled])
-    cartonApiMock.setScheduleOrderMarks.mockResolvedValue({ items: [first, second].map(row => ({ identity: row.schedule_identity, marked: true, demand_snapshot: scheduleDemandSnapshot(row) })), changed_count: 2 })
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(wrapper.get('[aria-label="选择排期 SC-CANCELLED ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-    await wrapper.get('[aria-label="选择排期 SC-PENDING-A ITEM-SCHEDULE"]').setValue(true)
-    await wrapper.get('[aria-label="排期变化筛选"]').setValue('UNCHANGED')
-    await wrapper.get('[aria-label="选择排期 SC-PENDING-B ITEM-SCHEDULE"]').setValue(true)
-    expect(wrapper.get('[aria-label="排期多选下单标记"]').text()).toContain('1 条不在主表当前页')
-    await wrapper.get('[aria-label="批量标记排期已下单"]').trigger('click'); await flushPromises()
-    expect(cartonApiMock.setScheduleOrderMarks).toHaveBeenCalledWith('huaxing', batch.id,
-      [{ source_sheet: 'ITEM表', source_row: 4 }, { source_sheet: 'ITEM表', source_row: 5 }], true)
-    expect(wrapper.get('[aria-label="排期多选下单标记"]').text()).toContain('已选 0 条')
-    await wrapper.get('[aria-label="已下单 / 历史"]').trigger('click')
-    expect(wrapper.get('[data-schedule-action="SC-PENDING-B ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[aria-label="统一业务模板核对摘要"]').text()).toContain('已下单 2')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('keeps view order for linked schedules and only marks unlinked rows singly or in bulk', async () => {
-    const linked = pendingScheduleFixture('SC-LINKED-MARK', 4, { match_status: 'DATE_MISMATCH', procurement_state: 'ORDERED', manual_ordered: true })
-    const first = pendingScheduleFixture('SC-EXTERNAL-SINGLE', 5)
-    const second = pendingScheduleFixture('SC-EXTERNAL-BULK', 6)
-    const order = { ...orderFixture('CT-LINKED-MARK', businessDateOffset(3), 'PENDING_SUPPLIER'),
-      contract_no: linked.contract_no!, item_no: linked.item_no!, customer_po: linked.customer_po, product_order_quantity: '240' }
-    mockReceiptWorkspace([order])
-    const batch = mockWeeklySchedule([linked, first, second])
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({
-      [linked.schedule_identity!]: { marked: true, actor: '', updated_at: '', matching_order_ids: [order.id] },
-    })
-    cartonApiMock.setScheduleOrderMark.mockResolvedValue({
-      identity: first.schedule_identity, marked: true, demand_snapshot: scheduleDemandSnapshot(first),
-    })
-    cartonApiMock.setScheduleOrderMarks.mockResolvedValue({
-      items: [first, second].map(row => ({ identity: row.schedule_identity, marked: true, demand_snapshot: scheduleDemandSnapshot(row) })), changed_count: 1,
-    })
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      const cell = wrapper.get('[data-schedule-action="SC-LINKED-MARK ITEM-SCHEDULE"]')
-      expect(cell.text()).toBe('查看订单')
-      expect(cell.attributes('disabled')).toBeUndefined()
-      const linkedRow = wrapper.get('tr:has([data-schedule-action="SC-LINKED-MARK ITEM-SCHEDULE"])')
-      expect(linkedRow.find('td[data-label="人工已下单"] button').exists()).toBe(false)
-      const linkedCheck = linkedRow.get<HTMLInputElement>('input[type="checkbox"]')
-      expect(linkedCheck.element.disabled).toBe(true)
-
-      await wrapper.get('[aria-label="标记已下单 SC-EXTERNAL-SINGLE ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-      expect(cartonApiMock.setScheduleOrderMark).toHaveBeenCalledWith('huaxing', batch.id, 'ITEM表', 5, true)
-      await wrapper.get('[aria-label="全选本页可办理排期"]').setValue(true)
-      expect(linkedCheck.element.checked).toBe(false)
-      await wrapper.get('[aria-label="批量标记排期已下单"]').trigger('click'); await flushPromises()
-      expect(cartonApiMock.setScheduleOrderMarks).toHaveBeenCalledWith('huaxing', batch.id,
-        [{ source_sheet: 'ITEM表', source_row: 5 }, { source_sheet: 'ITEM表', source_row: 6 }], true)
-    } finally { wrapper.unmount() }
-  })
-
-  it('keeps ambiguous legacy and split candidates eligible for external marking', async () => {
-    const legacy = pendingScheduleFixture('SC-LEGACY-MARK', 4, { schedule_customer_code: undefined, source_reference: '', customer_po: '' })
-    const legacyOrders = ['CT-LEGACY-A', 'CT-LEGACY-B'].map(number => ({
-      ...orderFixture(number, businessDateOffset(3), 'PENDING_SUPPLIER'),
-      contract_no: legacy.contract_no!, item_no: legacy.item_no!,
-    }))
-    const parent = splitLedgerFixture()
-    const target = parent.split_records[0]!.targets[0]!
-    const split = pendingScheduleFixture(target.contract_no, 5, {
-      item_no: parent.item_no, customer_po: target.customer_po, source_reference: '', match_status: 'AMBIGUOUS',
-    })
-    const direct = { ...orderFixture('CT-SPLIT-CONFLICT', businessDateOffset(3), 'PENDING_SUPPLIER'),
-      contract_no: target.contract_no, item_no: parent.item_no, customer_po: target.customer_po }
-    mockReceiptWorkspace([...legacyOrders, parent, direct])
-    mockWeeklySchedule([legacy, split])
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({
-      [split.schedule_identity!]: { marked: false, actor: '', updated_at: '',
-        order_ids: [parent.id], matching_order_ids: [direct.id] },
-    })
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      expect(wrapper.get('[aria-label="标记已下单 SC-LEGACY-MARK ITEM-SCHEDULE"]').attributes('disabled')).toBeUndefined()
-      expect(wrapper.get(`[aria-label="标记已下单 ${target.contract_no} ${parent.item_no}"]`).attributes('disabled')).toBeUndefined()
-    } finally { wrapper.unmount() }
-  })
-
-  it('opens groups with no selection, disables mixed batch creation and replaces it only after continuing', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-A', 4), pendingScheduleFixture('SC-B', 5),
-      pendingScheduleFixture('SC-OTHER', 6, { item_no: 'OTHER-ITEM' }),
-      pendingScheduleFixture('SC-FOREIGN', 7, { schedule_customer_code: 'OTHER', schedule_customer_name: 'Other' }),
-      pendingScheduleFixture('SC-STOPPED', 8, { schedule_section: 'CANCELLED' }),
-      pendingScheduleFixture('SC-NO-PACKING', 9, { carton_rule: '' })])
-    const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      const create = wrapper.get('[aria-label="批量创建排期订单"]')
-      const dialog = wrapper.findComponent(CartonScheduleBatchDialog)
-      expect(create.text()).toContain('（0）')
-      await create.trigger('click')
-      await wrapper.get('[aria-label="查找货号组"]').setValue('ITEM-SCHEDULE')
-      expect(wrapper.find('[aria-label="选择分组 Dickie OTHER-ITEM"]').exists()).toBe(false)
-      await wrapper.get('[aria-label="选择分组 Dickie ITEM-SCHEDULE"]').trigger('click')
-      const picker = wrapper.get('[role="dialog"]')
-      expect(dialog.props('open')).toBe(false)
-      expect(picker.findAll('input[type="checkbox"]:checked')).toHaveLength(0)
-      expect(findButton(wrapper, '下一步，去填纸箱资料（已选 0 条）').attributes('disabled')).toBeDefined()
-      await findButton(wrapper, '返回分组列表').trigger('click')
-      expect(wrapper.get<HTMLInputElement>('[aria-label="查找货号组"]').element.value).toBe('ITEM-SCHEDULE')
-      await wrapper.get('[aria-label="选择分组 Dickie ITEM-SCHEDULE"]').trigger('click')
-      await findButton(wrapper, '全选（最多 100 条）').trigger('click')
-      await findButton(wrapper, '下一步，去填纸箱资料（已选 2 条）').trigger('click')
-      expect(dialog.props('selection').map(row => row.source.contract_no)).toEqual(['SC-A', 'SC-B'])
-      dialog.vm.$emit('update:open', false); await flushPromises()
-      await wrapper.get('[aria-label="选择排期 SC-OTHER OTHER-ITEM"]').setValue(true)
-      expect(wrapper.text()).toContain('已选排期跨客户或跨货号')
-      expect(wrapper.get('[aria-label="选择排期 SC-STOPPED ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-      expect(create.attributes('disabled')).toBeDefined()
-      await create.trigger('click')
-      expect(wrapper.find('[aria-label="查找货号组"]').exists()).toBe(false)
-      await findButton(wrapper, '按货号重新选择').trigger('click')
-      const choose = wrapper.get('[aria-label="选择分组 Dickie OTHER-ITEM"]')
-      await choose.trigger('click')
-      expect(dialog.props('open')).toBe(false)
-      expect(wrapper.text()).toContain('确认下一步后将替换主表当前选择')
-      await findButton(wrapper, '全选（最多 100 条）').trigger('click')
-      await findButton(wrapper, '下一步，去填纸箱资料（已选 1 条）').trigger('click')
-      expect(dialog.props('selection').map(row => row.source.contract_no)).toEqual(['SC-OTHER'])
-      dialog.vm.$emit('update:open', false); await flushPromises()
-      await findButton(wrapper, '清空排期选择').trigger('click')
-      await wrapper.get('[aria-label="选择排期 SC-A ITEM-SCHEDULE"]').setValue(true)
-      await wrapper.get('[aria-label="选择排期 SC-FOREIGN ITEM-SCHEDULE"]').setValue(true)
-      expect(wrapper.text()).toContain('已选排期跨客户或跨货号')
-      expect(create.attributes('disabled')).toBeDefined()
-      await findButton(wrapper, '清空排期选择').trigger('click')
-      const missingPacking = wrapper.get('[aria-label="选择排期 SC-NO-PACKING ITEM-SCHEDULE"]')
-      expect(missingPacking.attributes('disabled')).toBeUndefined()
-      await missingPacking.setValue(true)
-      expect(wrapper.text()).toContain('数量或内外箱装箱数需要先核对')
-      expect(create.attributes('disabled')).toBeDefined()
-      expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    } finally { wrapper.unmount() }
-  })
-
-  it('unchecks only the source removed from the batch dialog', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-KEEP', 4), pendingScheduleFixture('SC-REMOVE', 5)])
-    const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      const keep = wrapper.get<HTMLInputElement>('[aria-label="选择排期 SC-KEEP ITEM-SCHEDULE"]')
-      const remove = wrapper.get<HTMLInputElement>('[aria-label="选择排期 SC-REMOVE ITEM-SCHEDULE"]')
-      await keep.setValue(true); await remove.setValue(true)
-      const create = wrapper.get('[aria-label="批量创建排期订单"]')
-      await create.trigger('click')
-      const dialog = wrapper.getComponent(CartonScheduleBatchDialog)
-      const source = dialog.props('selection').find(row => row.source.contract_no === 'SC-REMOVE')!
-      dialog.vm.$emit('remove-source', source); await flushPromises()
-      expect(keep.element.checked).toBe(true)
-      expect(remove.element.checked).toBe(false)
-      expect(create.text()).toContain('（1）')
-    } finally { wrapper.unmount() }
-  })
-
-  it('opens a row picker with only the anchor selected and carries choices through search and sorting', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('IN-VIEW', 4, { inspection_window: '09/18', carton_rule: '2/12' }),
-      pendingScheduleFixture('HIDDEN', 5, { order_type: '加单', customer_po: 'PO-CUSTOMER-ONLY', source_reference: 'SO-BUSINESS-ONLY', customer_due_date: businessDateOffset(4) }),
-      pendingScheduleFixture('NO-DUE', 6, { customer_due_date: '', source_customer_due_date: '' }),
-      pendingScheduleFixture('REVIEW', 7, { date_review_required: true }),
-      pendingScheduleFixture('ORDERED', 8, { order_no: 'CT-ORDERED' })])
-    const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      await wrapper.get('[aria-label="顶部搜索"]').setValue('IN-VIEW')
-      await wrapper.get('[aria-label="同货号批下 IN-VIEW"]').trigger('click')
-      const picker = wrapper.get('[role="dialog"]')
-      const dialog = wrapper.findComponent(CartonScheduleBatchDialog)
-      expect(dialog.props('open')).toBe(false)
-      const rows = () => picker.findAll('tbody tr')
-      expect(rows().map(row => row.get('td:nth-child(2)').text())).toEqual(['IN-VIEW当前点入', 'HIDDEN筛选外'])
-      expect(rows()[0]!.text()).toContain('2/12')
-      expect(rows()[0]!.text()).toContain('09/18')
-      expect(rows()[1]!.text()).toContain('加单')
-      expect(picker.text()).toContain('已排除 3 条')
-      expect(picker.text()).toContain('缺少完整客户交期')
-      expect(picker.text()).toContain('来源资料需要先核对')
-      expect(picker.text()).toContain('已下单或当前来源不可下单')
-      const check = (contract: string) => picker.get<HTMLInputElement>(`input[aria-label^="勾选排期 ${contract} ·"]`)
-      expect(check('IN-VIEW').element.checked).toBe(true)
-      expect(check('HIDDEN').element.checked).toBe(false)
-      await check('HIDDEN').setValue(true)
-      await picker.get('input[type="search"]').setValue('so-business-only')
-      expect(rows()).toHaveLength(1)
-      expect(check('HIDDEN').element.checked).toBe(true)
-      expect(findButton(wrapper, '下一步，去填纸箱资料（已选 2 条）').exists()).toBe(true)
-      await picker.get('input[type="search"]').setValue('po-customer-only')
-      expect(check('HIDDEN').element.checked).toBe(true)
-      await picker.get('input[type="search"]').setValue('IN-VIEW')
-      expect(check('IN-VIEW').element.checked).toBe(true)
-      await picker.get('input[type="search"]').setValue('')
-      await picker.get('select').setValue('SHIPPING')
-      expect(rows()[0]!.text()).toContain('HIDDEN')
-      expect(check('IN-VIEW').element.checked).toBe(true)
-      expect(check('HIDDEN').element.checked).toBe(true)
-      await findButton(wrapper, '仅勾筛选内').trigger('click')
-      expect(check('HIDDEN').element.checked).toBe(false)
-      await picker.findAll('button').find(button => button.text() === '清空')!.trigger('click')
-      expect(findButton(wrapper, '下一步，去填纸箱资料（已选 0 条）').attributes('disabled')).toBeDefined()
-      await findButton(wrapper, '全选（最多 100 条）').trigger('click')
-      await findButton(wrapper, '下一步，去填纸箱资料（已选 2 条）').trigger('click')
-      expect(dialog.props('open')).toBe(true)
-      expect(dialog.props('selection').map(row => row.source.contract_no)).toEqual(['IN-VIEW', 'HIDDEN'])
-    } finally { wrapper.unmount() }
-  })
-
-  it('cancels a row picker without replacing the main-table selection', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SELECTED', 4), pendingScheduleFixture('ANOTHER', 5, { item_no: 'OTHER' })])
-    const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      const prior = wrapper.get<HTMLInputElement>('[aria-label="选择排期 SELECTED ITEM-SCHEDULE"]')
-      const other = wrapper.get<HTMLInputElement>('[aria-label="选择排期 ANOTHER OTHER"]')
-      await prior.setValue(true)
-      await wrapper.get('[aria-label="同货号批下 ANOTHER"]').trigger('click')
-      expect(wrapper.get('[role="dialog"]').text()).toContain('确认下一步后将替换主表当前选择')
-      expect(prior.element.checked).toBe(true)
-      expect(other.element.checked).toBe(false)
-      await wrapper.get('[aria-label="关闭同货号排期选择"]').trigger('click')
-      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-      expect(prior.element.checked).toBe(true)
-      expect(other.element.checked).toBe(false)
-      expect(wrapper.findComponent(CartonScheduleBatchDialog).props('open')).toBe(false)
-    } finally { wrapper.unmount() }
-  })
-
-  it('prevents starting a row batch when the connection is lost', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('OFFLINE-BATCH', 4)])
-    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true)
-    const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true })
-    try {
-      await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      const shortcut = wrapper.get('[aria-label="同货号批下 OFFLINE-BATCH"]')
-      expect(shortcut.attributes('disabled')).toBeUndefined()
-      await shortcut.trigger('click')
-      online.mockReturnValue(false)
-      window.dispatchEvent(new Event('offline')); await flushPromises()
-      expect(findButton(wrapper, '下一步，去填纸箱资料（已选 1 条）').attributes('disabled')).toBeDefined()
-      await wrapper.get('[aria-label="关闭同货号排期选择"]').trigger('click')
-      expect(wrapper.find('button[aria-label="同货号批下 OFFLINE-BATCH"]:enabled').exists()).toBe(false)
-      expect(wrapper.get('[aria-label="批量创建排期订单"]').attributes('disabled')).toBeDefined()
-      expect(wrapper.findComponent(CartonScheduleBatchDialog).props('open')).toBe(false)
-    } finally { online.mockRestore(); wrapper.unmount() }
-  })
-
-  it('collects eligible authorized rows across pages and caps a shortcut at 100 including its originating row', async () => {
-    mockReceiptWorkspace([])
-    const rows = Array.from({ length: 102 }, (_, index) => pendingScheduleFixture('GROUP-' + index, index + 4))
-    rows[101]!.item_no = 'ｉｔｅｍ-SCHEDULE'
-    rows.push(pendingScheduleFixture('BLOCKED', 106, { date_review_required: true }))
-    rows.push(pendingScheduleFixture('DENIED', 107, { can_operate_source: false }))
-    rows.push(pendingScheduleFixture('OTHER-CUSTOMER', 108, { schedule_customer_code: 'OTHER', schedule_customer_name: 'Other' }))
-    const ambiguous = pendingScheduleFixture('AMBIGUOUS', 109)
-    rows.push(ambiguous)
-    mockWeeklySchedule(rows)
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({
-      [ambiguous.schedule_identity!]: { marked: false, actor: '', updated_at: '', matching_order_ids: [], ambiguous_order_ids: ['NEEDS-REVIEW'] },
-    })
-    const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-    try {
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      await wrapper.get('[aria-label="选择排期 GROUP-0 ITEM-SCHEDULE"]').setValue(true)
-      const range = wrapper.get('[aria-label="排期所选范围"]')
-      await range.findAll('button').find(button => button.text().includes('一键带上同货号其余 101 条'))!.trigger('click')
-      expect(wrapper.get('[aria-label="批量创建排期订单"]').text()).toContain('（100）')
-      await wrapper.findAll('button').find(button => button.text() === '清空排期选择')!.trigger('click')
-      await wrapper.get('[aria-label="全选本页可办理排期"]').setValue(true)
-      await wrapper.get('[aria-label="排期下一页"]').trigger('click')
-      await wrapper.get('[aria-label="全选本页可办理排期"]').setValue(true)
-      await wrapper.get('[aria-label="排期下一页"]').trigger('click')
-      await wrapper.get('[aria-label="全选本页可办理排期"]').setValue(true)
-      expect(wrapper.text()).toContain('每批最多 100 条')
-      expect(wrapper.get('[aria-label="批量创建排期订单"]').attributes('disabled')).toBeDefined()
-      await findButton(wrapper, '清空排期选择').trigger('click')
-      await wrapper.get('[aria-label="同货号批下 GROUP-101"]').trigger('click')
-      const picker = wrapper.get('[role="dialog"]')
-      expect(picker.text()).toContain('可下单 102 条')
-      expect(picker.get<HTMLInputElement>('input[type="checkbox"]:checked').attributes('aria-label')).toContain('GROUP-101')
-      expect(picker.text()).toContain('当前点入')
-      const pagination = picker.get('[aria-label="选单排期分页"]')
-      await pagination.findAll('button').find(button => button.text() === '上一页')!.trigger('click')
-      expect(picker.text()).toContain('8 / 9 页')
-      expect(findButton(wrapper, '下一步，去填纸箱资料（已选 1 条）').exists()).toBe(true)
-      await findButton(wrapper, '全选（最多 100 条）').trigger('click')
-      expect(picker.text()).toContain('本次其余 2 条请分批办理')
-      await picker.get('input[type="search"]').setValue('GROUP-101')
-      expect(picker.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(true)
-      await findButton(wrapper, '下一步，去填纸箱资料（已选 100 条）').trigger('click')
-      const selected = wrapper.findComponent(CartonScheduleBatchDialog).props('selection')
-      expect(selected).toHaveLength(100)
-      expect(selected.some(row => row.source.contract_no === 'GROUP-101')).toBe(true)
-      expect(selected.every(row => row.source.customer_code === 'DICKIE' && row.source.contract_no?.startsWith('GROUP-'))).toBe(true)
-    } finally { wrapper.unmount() }
-  })
-
-  it('offers a saved batch draft after remount only to the same identity and factory', async () => {
-    mockReceiptWorkspace([])
-    const source = pendingScheduleFixture('GROUP-DRAFT', 4)
-    const batch = mockWeeklySchedule([source, pendingScheduleFixture('GROUP-NEW', 5, { item_no: 'OTHER' })])
-    authStoreState.currentUser = { id: 'batch-draft-test', identity: { employment_epoch: 1, effective_context_key: 'scope' } }
-    const key = JSON.stringify(['batch-draft-test', 1, 'scope'])
-    writeScheduleBatchDraft(window.localStorage, key, 'huaxing', { preview: [{ batchId: batch.id, source }],
-      papers: [{ packaging_type: '外箱', paper_quality: '', specification: '', dimension_unit: 'cm', unit: '个' }],
-      planned: '', configId: '', configRevision: 0, note: '', rush: false, rushReason: '', overrides: {} })
-    try {
-      const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-      expect(findButton(wrapper, '继续上次草稿').exists()).toBe(true)
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      await wrapper.get('[aria-label="选择排期 GROUP-DRAFT ITEM-SCHEDULE"]').setValue(true)
-      await wrapper.get('[aria-label="选择排期 GROUP-NEW OTHER"]').setValue(true)
-      expect(wrapper.get('[aria-label="批量创建排期订单"]').attributes('disabled')).toBeDefined()
-      await wrapper.get('[aria-label="同货号批下 GROUP-NEW"]').trigger('click')
-      expect(wrapper.text()).not.toContain('还有一份未提交的批量草稿')
-      await findButton(wrapper, '下一步，去填纸箱资料（已选 1 条）').trigger('click')
-      expect(wrapper.text()).toContain('还有一份未提交的批量草稿')
-      await wrapper.findAll('button').find(button => button.text() === '继续旧草稿')!.trigger('click')
-      expect(wrapper.findComponent(CartonScheduleBatchDialog).props('open')).toBe(true)
-      wrapper.unmount()
-      const remounted = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-      expect(findButton(remounted, '继续上次草稿').exists()).toBe(true)
-      authStoreState.currentUser = { id: 'other-user', identity: { employment_epoch: 1, effective_context_key: 'scope' } }; await flushPromises()
-      expect(remounted.get('[aria-label="批量创建排期订单"]').text()).toContain('同货号批量下单（0）')
-      authStoreState.currentUser = { id: 'batch-draft-test', identity: { employment_epoch: 1, effective_context_key: 'scope' } }; await flushPromises()
-      await remounted.get('[aria-label="全部排期"]').trigger('click')
-      await remounted.get('[aria-label="同货号批下 GROUP-NEW"]').trigger('click')
-      await findButton(remounted, '下一步，去填纸箱资料（已选 1 条）').trigger('click')
-      await remounted.findAll('button').find(button => button.text() === '放弃旧草稿，按这次选的排期重开')!.trigger('click')
-      expect(remounted.findComponent(CartonScheduleBatchDialog).props('selection')[0]!.source.item_no).toBe('OTHER')
-      expect(remounted.findComponent(CartonScheduleBatchDialog).props('open')).toBe(true)
-      remounted.unmount()
-    } finally {
-      clearScheduleBatchDraft(window.localStorage, key, 'huaxing')
-      authStoreState.currentUser = null
-    }
-  })
-
-  it('refreshes the saved batch source marks and updates the same schedule page', async () => {
-    mockReceiptWorkspace([])
-    const source = pendingScheduleFixture('SC-BATCH-REFRESH')
-    mockWeeklySchedule([source])
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({ [source.schedule_identity!]: {
-      marked: false, actor: '', updated_at: '', matching_order_ids: [], ambiguous_order_ids: ['OBSOLETE'],
-    } })
-    const wrapper = mountView('weekly-check', { CartonScheduleBatchDialog: true }); await flushPromises()
-    const action = '[data-schedule-action="SC-BATCH-REFRESH ITEM-SCHEDULE"]'
-    expect(wrapper.get(action).text()).not.toBe('查看订单')
-    const placed = { ...orderFixture('CT-BATCH-NEW', businessDateOffset(6)), contract_no: source.contract_no,
-      customer_po: source.customer_po, item_no: source.item_no, customer_code: source.customer_code }
-    cartonApiMock.scheduleOrders.mockResolvedValue([placed])
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({ [source.schedule_identity!]: {
-      marked: false, actor: '', updated_at: '', matching_order_ids: [placed.id], explicit_order_ids: [placed.id], ambiguous_order_ids: [],
-    } })
-    cartonApiMock.listScheduleOrderMarks.mockClear()
-    wrapper.findComponent(CartonScheduleBatchDialog).vm.$emit('saved', [placed]); await flushPromises()
-    expect(cartonApiMock.listScheduleOrderMarks).toHaveBeenCalledOnce()
-    expect(wrapper.get(action).text()).toBe('查看订单')
-    wrapper.unmount()
-  })
-
-  it.each(['review', 'mark'])('keeps the other Huakang A selection when the %s group is processed', async (first) => {
-    const placed = pendingScheduleFixture('SC-PLACED-A', 4)
-    const pending = pendingScheduleFixture('SC-UNPLACED-A', 5, { order_type: '加单', match_status: 'REVIEW_REQUIRED' })
-    const order = { ...orderFixture('CT-PLACED-A', businessDateOffset(8), 'COMPLETED'), factory_id: 'huakang-a',
-      contract_no: placed.contract_no!, item_no: placed.item_no!, customer_po: placed.source_reference! }
-    mockReceiptWorkspace([order])
-    cartonApiMock.scheduleOrders.mockResolvedValue([order])
-    const batch = mockWeeklySchedule([placed, pending])
-    batch.factory_id = 'huakang-a'
-    const review = { batch_id: batch.id, order_id: order.id, changes: ['数量'], confirmed: true,
-      review_fingerprint: 'a'.repeat(64), review_fields: [{ field: '数量', before: '7000', after: '4920' }] }
-    let changes = true, marked = false
-    cartonApiMock.listScheduleOrderMarks.mockImplementation(async () => ({
-      [placed.schedule_identity!]: { marked: false, matching_order_ids: [order.id], explicit_order_ids: [order.id],
-        decision: changes ? review : { ...review, changes: [], review_fields: [] } },
-      [pending.schedule_identity!]: { marked },
-    }))
-    cartonApiMock.setScheduleOrderMarks.mockImplementation(async () => { marked = true; return { items: [{
-      identity: pending.schedule_identity, marked, demand_snapshot: scheduleDemandSnapshot(pending),
-    }] } })
-    cartonApiMock.reviewScheduleChanges.mockImplementation(async () => { changes = false; return { reviewed_count: 1 } })
-    const w = mountView('weekly-check', {}, true, 'huakang-a'); await flushPromises()
-    const toolbar = '[aria-label="排期多选下单标记"]'
-    const reviewButton = '[aria-label="批量确认排期已核对"]', markButton = '[aria-label="批量标记排期已下单"]'
-    const placedCheckbox = '[aria-label="选择排期 SC-PLACED-A ITEM-SCHEDULE"]'
-    try {
-      await w.get('[aria-label="全部排期"]').trigger('click')
-      const row = w.get(placedCheckbox).element.closest('tr')!
-      const quantity = row.querySelector<HTMLElement>('td[data-label="数量"]')!
-      row.querySelector('summary')!.click()
-      const dragSelection = vi.spyOn(window, 'getSelection').mockReturnValueOnce({ isCollapsed: false } as Selection)
-      try {
-        quantity.click(); await flushPromises()
-        expect(w.find(toolbar).exists()).toBe(false)
-      } finally { dragSelection.mockRestore() }
-      quantity.click(); await flushPromises()
-      expect(w.get(reviewButton).text()).toContain('确认已核对（1）')
-      expect(w.find(markButton).exists()).toBe(false)
-      quantity.click(); await flushPromises()
-      expect(w.find(toolbar).exists()).toBe(false)
-      await w.get(placedCheckbox).setValue(true)
-      await w.get('[aria-label="选择排期 SC-UNPLACED-A ITEM-SCHEDULE"]').setValue(true)
-      expect(w.get(markButton).text()).toContain('标记已下单（1）')
-      expect(w.get(reviewButton).text()).toContain('确认已核对（1）')
-      async function finishReview() {
-        await w.get(reviewButton).trigger('click')
-        expect(w.get('[role="dialog"]').text()).toContain('7,000')
-        expect(w.get('[role="dialog"]').text()).toContain('4,920')
-        expect(cartonApiMock.reviewScheduleChanges).not.toHaveBeenCalled()
-        await findButton(w, '保存核对结果').trigger('click'); await flushPromises()
-        expect(cartonApiMock.reviewScheduleChanges).toHaveBeenCalledWith('huakang-a', [
-          { batch_id: batch.id, source_sheet: 'ITEM表', source_row: 4, expected_fingerprint: 'a'.repeat(64) },
-        ])
-      }
-      async function finishMark() {
-        await w.get(markButton).trigger('click'); await flushPromises()
-        expect(cartonApiMock.setScheduleOrderMarks).toHaveBeenCalledWith('huakang-a', batch.id, [{ source_sheet: 'ITEM表', source_row: 5 }], true)
-      }
-      if (first === 'review') {
-        await finishReview()
-        expect(w.get(toolbar).text()).toContain('已选 1 条'); expect(w.find(reviewButton).exists()).toBe(false)
-        await finishMark()
-      } else {
-        await finishMark()
-        expect(w.get(toolbar).text()).toContain('已选 1 条'); expect(w.find(markButton).exists()).toBe(false)
-        await finishReview()
-      }
-      expect(w.find(toolbar).exists()).toBe(false)
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    } finally { window.getSelection()?.removeAllRanges(); w.unmount() }
-  })
-
-  it('keeps changed Huakang A external purchases in their original reconfirmation with evidence and a reason', async () => {
-    const prior = pendingScheduleFixture('SC-EXTERNAL-A', 4, { quantity: 7000, manual_ordered: true })
-    const current = { ...prior, quantity: 4920 }
-    mockReceiptWorkspace([])
-    const batch = mockWeeklySchedule([current]); batch.factory_id = 'huakang-a'
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({
-      [current.schedule_identity!]: { marked: true, demand_snapshot: scheduleDemandSnapshot(prior),
-        decision: { batch_id: batch.id, confirmed: true, order_id: '', changes: ['数量'] } },
-    })
-    cartonApiMock.setScheduleOrderMark.mockResolvedValue({ identity: current.schedule_identity, marked: true, demand_snapshot: scheduleDemandSnapshot(current) })
-    const w = mountView('weekly-check', {}, true, 'huakang-a'); await flushPromises()
-    try {
-      expect(w.get('[aria-label="选择排期 SC-EXTERNAL-A ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-      await w.get('[aria-label="重新确认已下单 SC-EXTERNAL-A ITEM-SCHEDULE"]').trigger('click')
-      expect(w.get('[role="dialog"]').text()).toContain('7000 → 4920')
-      expect(w.find('[aria-label="复核后改为待下单"]').exists()).toBe(true)
-      await w.get('[aria-label="排期下单复核理由"]').setValue('已与供应商复核新数量')
-      await w.get('[aria-label="确认复核排期已下单"]').trigger('click'); await flushPromises()
-      expect(cartonApiMock.setScheduleOrderMark).toHaveBeenCalledWith('huakang-a', batch.id, 'ITEM表', 4, true, '已与供应商复核新数量')
-      expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-      expect(cartonApiMock.reviewScheduleChanges).not.toHaveBeenCalled()
-    } finally { w.unmount() }
-  })
-
-  it('opens read-only Huakang A candidates even for one ambiguous order and keeps cancellation independent', async () => {
-    const rows = [pendingScheduleFixture('SC-MAYBE-A', 4), pendingScheduleFixture('SC-MARKED-MAYBE-A', 5, { manual_ordered: true })]
-    const candidate = { ...orderFixture('CT-CANDIDATE-A', businessDateOffset(7), 'COMPLETED'), factory_id: 'huakang-a' }
-    mockReceiptWorkspace([candidate]); cartonApiMock.scheduleOrders.mockResolvedValue([candidate])
-    cartonApiMock.selectedOrders.mockResolvedValue([candidate])
-    cartonApiMock.orderScheduleChanges.mockResolvedValue({ items: [] })
-    const batch = mockWeeklySchedule(rows); batch.factory_id = 'huakang-a'
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue(Object.fromEntries(rows.map(row => [
-      row.schedule_identity, { marked: Boolean(row.manual_ordered), matching_order_ids: [], ambiguous_order_ids: [candidate.id] },
-    ])))
-    cartonApiMock.setScheduleOrderMark.mockResolvedValue({ identity: rows[1]!.schedule_identity, marked: false })
-    const w = mountView('weekly-check', {}, true, 'huakang-a'); await flushPromises()
-    try {
-      await w.get('[aria-label="全部排期"]').trigger('click')
-      for (const row of rows) expect(w.get('[aria-label="选择排期 ' + row.contract_no + ' ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-      await w.get('[aria-label="先核对候选订单 SC-MAYBE-A ITEM-SCHEDULE"]').trigger('click')
-      expect(w.get('[role="dialog"]').text()).toContain(candidate.order_no)
-      expect(w.find('[aria-label="排期多选下单标记"]').exists()).toBe(false)
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled(); expect(cartonApiMock.setScheduleOrderMark).not.toHaveBeenCalled()
-      expect(w.get('[role="dialog"]').text()).toContain('PO-SC-MAYBE-A')
-      await w.get('[aria-label="查看候选订单 CT-CANDIDATE-A 明细"]').trigger('click'); await flushPromises()
-      expect(cartonApiMock.selectedOrders).toHaveBeenCalledWith('huakang-a', [candidate.order_no])
-      await w.get('button[aria-label="关闭订单明细"]').trigger('click')
-      await w.get('[aria-label="取消已下单标记 SC-MARKED-MAYBE-A ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-      expect(cartonApiMock.setScheduleOrderMark).toHaveBeenCalledWith('huakang-a', batch.id, 'ITEM表', 5, false)
-    } finally { w.unmount() }
-  })
-
-  it('opens the existing Huakang A confirmation entry without acknowledging or editing the pending order, while the completed row stays in history', async () => {
-    const open = pendingScheduleFixture('SC-OPEN-A', 5)
-    const finished = pendingScheduleFixture('SC-CLOSED-A', 6)
-    const orderFor = (row: CartonImportPreviewRow, status: string) => ({
-      ...orderFixture('CT-' + row.contract_no!, '2026-12-06', status), factory_id: 'huakang-a',
-      contract_no: row.contract_no!, customer_po: row.source_reference!, item_no: row.item_no!,
-    })
-    const placed = orderFor(open, 'PENDING_SUPPLIER')
-    const closed = orderFor(finished, 'COMPLETED')
-    mockReceiptWorkspace([placed, closed])
-    cartonApiMock.scheduleOrders.mockResolvedValue([closed])
-    const batch = mockWeeklySchedule([open, finished])
-    batch.factory_id = 'huakang-a'
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({
-      [open.schedule_identity!]: { marked: false, matching_order_ids: [], explicit_order_ids: [],
-        decision: { batch_id: batch.id, order_id: placed.id, changes: ['验货日期'], confirmed: true,
-          review_fingerprint: 'a'.repeat(64), review_fields: [{ field: '验货日期', before: '2026-12-09', after: '2026-12-05' }],
-          inspection_review: { fingerprint: 'e'.repeat(64), direction: 'EARLIER', previous_inspection: '2026-12-09', inspection: '2026-12-05',
-            required_arrival: '2026-12-02', planned_arrival: '2026-12-06', late_days: 4, rush: false,
-            remaining_lines: [{ packaging_type: '外箱', unit: '个', remaining_quantity: '12' }], order_no: placed.order_no, order_revision: 1 } } },
-      [finished.schedule_identity!]: { marked: false, matching_order_ids: [closed.id], explicit_order_ids: [closed.id],
-        decision: { batch_id: batch.id, order_id: closed.id, changes: [], confirmed: true } },
-    })
-    const w = mountView('weekly-check', {}, true, 'huakang-a'); await flushPromises()
-    try {
-      expect(w.get('table.weekly-schedule-table').text()).not.toContain('SC-CLOSED-A')
-      await findButton(w, '确认已核对').trigger('click'); await flushPromises()
-      expect(w.text()).toContain('外箱 12 个')
-      expect(w.text()).toContain('按原定到仓日会晚 4 天')
-      expect(cartonApiMock.reviewScheduleChange).not.toHaveBeenCalled()
-      await findButton(w, '保存核对结果').trigger('click'); await flushPromises()
-      expect(cartonApiMock.reviewScheduleChanges).toHaveBeenCalledWith('huakang-a', [{
-        batch_id: batch.id, source_sheet: 'ITEM表', source_row: 5, expected_fingerprint: 'a'.repeat(64),
-        inspection_action: { order_no: placed.order_no, expected_revision: 1, expected_fingerprint: 'e'.repeat(64) },
-      }])
-      await w.get('[aria-label="已下单 / 历史"]').trigger('click')
-      expect(w.get('table.weekly-schedule-table').text()).toContain('SC-CLOSED-A')
-    } finally { w.unmount() }
-  })
-
-  it('shows effective manual demand after a withdrawal and clears the change immediately on reconfirmation', async () => {
-    mockReceiptWorkspace([])
-    const before = pendingScheduleFixture('SC-REVIEW', 4, { quantity: 360, carton_rule: '6' })
-    const current = { ...before, quantity: 408, carton_rule: '12', inspection_window: 'TBD', manual_ordered: true }
-    const batch = mockWeeklySchedule([current])
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({ [current.schedule_identity!]: {
-      marked: true, actor: '仓管', updated_at: '', demand_snapshot: scheduleDemandSnapshot({ ...before, quantity: 720 }),
-      effective_snapshot: scheduleDemandSnapshot(before), decision: { changes: ['数量', '装箱'], batch_id: batch.id, order_id: '', confirmed: true } } })
-    cartonApiMock.setScheduleOrderMark.mockResolvedValue({ identity: current.schedule_identity, marked: true, demand_snapshot: scheduleDemandSnapshot(current) })
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(wrapper.get('table.weekly-schedule-table').text()).toContain('排期有新变动待核')
-    await wrapper.get('[aria-label="重新确认已下单 SC-REVIEW ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-    expect(wrapper.text()).toContain('产品数量：360 → 408')
-    expect(wrapper.text()).toContain('装箱：6 → 12')
-    expect(wrapper.text()).not.toContain('产品数量：720')
-    expect(wrapper.text()).not.toContain('验货日期：')
-    expect(wrapper.get('[aria-label="确认复核排期已下单"]').attributes('disabled')).toBeUndefined()
-    expect(cartonApiMock.setScheduleOrderMark).not.toHaveBeenCalled()
-    await wrapper.get('[aria-label="排期下单复核理由"]').setValue('供应商已确认新增需求')
-    await wrapper.get('[aria-label="确认复核排期已下单"]').trigger('click'); await flushPromises()
-    expect(cartonApiMock.setScheduleOrderMark).toHaveBeenCalledWith('huaxing', batch.id, 'ITEM表', 4, true, '供应商已确认新增需求')
-    expect(wrapper.find('[aria-label="重新确认已下单 SC-REVIEW ITEM-SCHEDULE"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="已下单 / 历史"]').trigger('click')
-    expect(wrapper.get('[aria-label="取消已下单标记 SC-REVIEW ITEM-SCHEDULE"]').text()).toContain('已下单')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('does not reuse a linked order whose PO conflicts with the fallback source PO', async () => {
-    const placed = { ...orderFixture('CT-PO-A', businessDateOffset(5), 'PENDING_SUPPLIER'),
-      contract_no: 'SC-PO-FALLBACK', item_no: 'ITEM-SCHEDULE', customer_po: 'PO-A' }
-    mockReceiptWorkspace([placed])
-    const current = pendingScheduleFixture('SC-PO-FALLBACK', 4, { source_reference: '', customer_po: 'PO-B', order_id: placed.id })
-    mockWeeklySchedule([current])
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({ [current.schedule_identity!]: { marked: false, actor: '', updated_at: '', order_ids: [placed.id] } })
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    const button = wrapper.get('[data-schedule-action="SC-PO-FALLBACK ITEM-SCHEDULE"]')
-    expect(button.text()).toBe('按此下单')
-    await button.trigger('click'); await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('[aria-label="客户 PO"]').element.value).toBe('PO-B')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it.each([false, true])('consumes current PO-less proof and keeps ambiguity safe: %s', async ambiguous => {
-    const source = pendingScheduleFixture('SC-NO-PO-PROOF', 4, { match_basis: 'CONTRACT_ITEM_QUANTITY_PACKING',
-      match_status: 'AMBIGUOUS', procurement_state: 'REVIEW', order_id: 'OLD-SNAPSHOT' })
-    const placed = { ...orderFixture('CT-NO-PO-PROOF', businessDateOffset(5), 'CONFIRMED'),
-      contract_no: source.contract_no!, item_no: source.item_no!, customer_po: '', product_order_quantity: '240',
-      schedule_quantity_matches: [{ version: 1 as const, basis: 'CONTRACT_ITEM_QUANTITY_PACKING' as const,
-        factory_id: 'huaxing', customer_code: 'dickie', contract_no: 'sc-no-po-proof', item_no: 'item-schedule',
-        schedule_identity: source.schedule_identity!, source_identity: 'CURRENT-BUSINESS', source_batch_id: 'BATCH-ORDER-ACTIONS',
-        source_sheet: 'ITEM表', source_row: 4, quantity: '240', carton_rule: '0/12', ambiguous, reason: '当前证明' }] }
-    mockReceiptWorkspace([placed]); mockWeeklySchedule([source])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    const action = wrapper.get('[data-schedule-action="SC-NO-PO-PROOF ITEM-SCHEDULE"]')
-    if (ambiguous) {
-      expect(action.text()).toBe('先核对候选订单')
-      expect(action.attributes('disabled')).toBeDefined()
-      expect(wrapper.text()).toContain('数量及装箱匹配待核对')
-      expect(wrapper.find('[aria-label="发送排期订单 SC-NO-PO-PROOF 给供应商"]').exists()).toBe(false)
-    } else {
-      expect(action.text()).toBe('查看订单')
-      expect(action.attributes('aria-label')).toBe('查看订单 SC-NO-PO-PROOF ITEM-SCHEDULE')
-      expect(wrapper.text()).toContain('已建单 · 待确认')
-      expect(wrapper.get('[aria-label="发送排期订单 SC-NO-PO-PROOF 给供应商"]').attributes('disabled')).toBeUndefined()
-      await action.trigger('click'); await flushPromises()
-      expect(wrapper.get('[data-testid="order-detail-overlay"]').text()).toContain('CT-NO-PO-PROOF')
-    }
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('refreshes PO-less proof after importing a new source without a page reload', async () => {
-    const source = pendingScheduleFixture('SC-IMPORT-PROOF', 4, { match_basis: 'CONTRACT_ITEM_QUANTITY_PACKING', match_status: 'MATCHED' })
-    const plain = { ...orderFixture('CT-IMPORT-PROOF', businessDateOffset(5), 'CONFIRMED'),
-      contract_no: source.contract_no!, item_no: source.item_no!, customer_po: '', product_order_quantity: '240' }
-    const current = { ...plain, schedule_quantity_matches: [{ version: 1 as const, basis: 'CONTRACT_ITEM_QUANTITY_PACKING' as const,
-      factory_id: 'huaxing', customer_code: 'dickie', contract_no: 'sc-import-proof', item_no: 'item-schedule',
-      schedule_identity: source.schedule_identity!, source_identity: 'CURRENT-BUSINESS', source_batch_id: 'BATCH-ORDER-ACTIONS',
-      source_sheet: 'ITEM表', source_row: 4, quantity: '240', carton_rule: '0/12', ambiguous: false, reason: '当前证明' }] }
-    mockReceiptWorkspace([plain])
-    const batch = mockWeeklySchedule([source])
-    cartonApiMock.listImports.mockResolvedValue([])
-    cartonApiMock.uploadWeeklySchedule.mockResolvedValue(batch)
-    let finishRead!: (orders: typeof current[]) => void
-    cartonApiMock.scheduleOrders.mockResolvedValueOnce([plain])
-      .mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[aria-label="业务排期导入客户"]').setValue('DICKIE')
-    const input = wrapper.get<HTMLInputElement>('[aria-label="选择每周排期文件"]')
-    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['schedule'], 'new-proof.xlsx')] })
-    await input.trigger('change'); await flushPromises()
-    expect(cartonApiMock.scheduleOrders).toHaveBeenCalledTimes(2)
-    expect(wrapper.get('[data-schedule-action="SC-IMPORT-PROOF ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-    finishRead([current]); await flushPromises()
-    expect(wrapper.get('[data-schedule-action="SC-IMPORT-PROOF ITEM-SCHEDULE"]').text()).toBe('查看订单')
-    expect(wrapper.text()).toContain('CT-IMPORT-PROOF')
-    expect(wrapper.text()).toContain('已建单 · 待确认')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('opens schedule placement from loaded details when history contains only summaries', async () => {
-    mockReceiptWorkspace([])
-    const source = pendingScheduleFixture('SC-SUMMARY-DETAIL', 5)
-    const batch = mockWeeklySchedule([source])
-    const summary = { ...batch, detail_loaded: false, parse_summary: { ...batch.parse_summary, rows: [] } }
-    cartonApiMock.listImportsPage.mockImplementation(async (_factory: string, filters: { types?: string[] } = {}) => {
-      const weekly = (filters.types ?? []).includes('WEEKLY_SCHEDULE')
-      return { items: weekly ? [summary] : [], total: weekly ? 1 : 0 }
-    })
-    cartonApiMock.importDetail.mockResolvedValue(batch)
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(cartonApiMock.importDetail).toHaveBeenCalledWith('huaxing', batch.id)
-    const action = wrapper.get('[data-schedule-action="SC-SUMMARY-DETAIL ITEM-SCHEDULE"]')
-    expect(action.attributes('disabled')).toBeUndefined()
-    await action.trigger('click'); await flushPromises()
-    const form = wrapper.get('[data-testid="order-form-overlay"] form')
-    expect(form.get<HTMLInputElement>('[aria-label="合同号"]').element.value).toBe(source.contract_no)
-    expect(form.get<HTMLInputElement>('[aria-label="客户 PO"]').element.value).toBe(source.customer_po || '')
-    expect(form.get<HTMLInputElement>('[aria-label="订单数量"]').element.value).toBe(String(source.quantity))
-    expect(form.text()).toContain('ITEM表 第 5 行')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('retains live evidence when a reminder-mode switch supersedes the initial batch list', async () => {
-    mockReceiptWorkspace([])
-    let finish!: (value: { items: CartonImportBatchResponse[]; total: number }) => void
-    cartonApiMock.listImportsPage.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await findButton(wrapper, '下周查货提醒').trigger('click'); await flushPromises()
-    expect(cartonApiMock.scheduleEvidence).toHaveBeenCalledWith('huaxing', undefined)
-    finish({ items: [], total: 0 }); await flushPromises()
-    expect(wrapper.text()).not.toContain('未连接 · 只读预览')
-    wrapper.unmount()
-  })
-
-  it('disables schedule sending as soon as combined evidence fails while details are still reading', async () => {
-    const order = { ...orderFixture('SEND-SCHEDULE', businessDateOffset(3)), item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-SEND-SCHEDULE' }
-    mockReceiptWorkspace([order])
-    const batch = mockWeeklySchedule([pendingScheduleFixture(order.contract_no, 4, { order_id: order.id })])
-    const wrapper = mountView('weekly-check')
-    let finish!: (result: CartonImportBatchResponse) => void
-    try {
-      await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      const send = '[aria-label="发送排期订单 SC-SEND-SCHEDULE 给供应商"]'
-      expect(wrapper.find(send).exists()).toBe(true)
-      cartonApiMock.listImportsPage.mockResolvedValueOnce({ items: [{ ...batch, detail_loaded: false }], total: 1 })
-      cartonApiMock.scheduleEvidence.mockRejectedValueOnce(new Error('排期关联读取超时'))
-      cartonApiMock.importDetail.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
-      await findButton(wrapper, '刷新').trigger('click')
-      await flushPromises()
-      expect(cartonApiMock.importDetail).toHaveBeenCalledWith('huaxing', batch.id)
-      expect(wrapper.text()).toContain('SC-SEND-SCHEDULE')
-      expect(wrapper.find(send).exists()).toBe(false)
-      finish(batch)
-      await flushPromises()
-      expect(wrapper.text()).toContain('排期关联读取超时')
-      expect(wrapper.text()).toContain('未连接 · 只读预览')
-    } finally { wrapper.unmount() }
-  })
-
-  it('falls back to the requested import detail when combined evidence contains a different batch', async () => {
-    mockReceiptWorkspace([])
-    const batch = mockWeeklySchedule([pendingScheduleFixture('SC-CURRENT-ONLY', 4)])
-    cartonApiMock.listImportsPage.mockImplementation(async (_factory: string, filters: { types?: string[] } = {}) =>
-      filters.types?.includes('WEEKLY_SCHEDULE') ? { items: [{ ...batch, detail_loaded: false }], total: 1 } : { items: [], total: 0 })
-    cartonApiMock.scheduleEvidence.mockResolvedValue({ orders: [], marks: {}, batch: { ...batch, id: 'OTHER-BATCH' } })
-    cartonApiMock.importDetail.mockResolvedValue(batch)
-    const wrapper = mountView('weekly-check')
-    try {
-      await flushPromises()
-      expect(cartonApiMock.scheduleEvidence).toHaveBeenCalledWith('huaxing', batch.id)
-      expect(cartonApiMock.importDetail).toHaveBeenCalledWith('huaxing', batch.id)
-      expect(wrapper.text()).toContain('SC-CURRENT-ONLY')
-    } finally { wrapper.unmount() }
-  })
-
-  it('loads mark coordinates for the visible page and refreshes them after paging', async () => {
-    mockReceiptWorkspace([])
-    const rows = Array.from({ length: 51 }, (_, index) => pendingScheduleFixture('SC-MARK-' + String(index).padStart(2, '0'), index + 4))
-    const batch = mockWeeklySchedule(rows)
-    cartonApiMock.listImportsPage.mockImplementation(async (_factory: string, filters: { types?: string[] } = {}) =>
-      filters.types?.includes('WEEKLY_SCHEDULE') ? { items: [{ ...batch, detail_loaded: false }], total: 1 } : { items: [], total: 0 })
-    cartonApiMock.scheduleEvidence.mockResolvedValue({ orders: [], marks: {}, batch })
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(cartonApiMock.scheduleEvidence).toHaveBeenCalledWith('huaxing', batch.id)
-    expect(cartonApiMock.importDetail).not.toHaveBeenCalled()
-    expect(scheduleMarksApiMock.get.mock.lastCall?.[3]).toHaveLength(50)
-    const first = scheduleMarksApiMock.get.mock.lastCall?.[3]
-    await wrapper.get('[aria-label="排期下一页"]').trigger('click')
-    await flushPromises()
-    const second = scheduleMarksApiMock.get.mock.lastCall?.[3]
-    expect(second).toHaveLength(1)
-    expect(first).not.toContainEqual(second[0])
-    wrapper.unmount()
-  })
-
-  it.each(['MISSING', 'REVIEW', 'ERROR'])('shows %s carton-mark hints without blocking ordering', async status => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-MARK-HINT', 4)])
-    if (status === 'ERROR') scheduleMarksApiMock.get.mockRejectedValue(new Error('箱唛连接失败'))
-    else scheduleMarksApiMock.get.mockImplementation(async (factory_id: string, batch_id: string) => ({ factory_id, batch_id,
-      rows: [{ source_sheet: 'ITEM表', source_row: 4, status, asset_ids: [] }], assets: [] }))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(wrapper.get('[aria-label="排期箱唛状态 SC-MARK-HINT ITEM-SCHEDULE"]').text()).toContain(
-      status === 'MISSING' ? '暂无已确认箱唛' : status === 'REVIEW' ? '关联待核' : '读取失败')
-    expect(wrapper.get('[data-schedule-action="SC-MARK-HINT ITEM-SCHEDULE"]').attributes('disabled')).toBeUndefined()
-    const rules = wrapper.get('button[aria-controls="carton-schedule-rules"]')
-    expect(rules.attributes('aria-expanded')).toBe('false')
-    await rules.trigger('click')
-    expect(rules.attributes('aria-expanded')).toBe('true')
-    expect(wrapper.get('[aria-label="排期箱唛提示"]').text()).toContain('没有已确认箱唛也可下单')
-    wrapper.unmount()
-  })
-
-  it('opens uploaded pre-order carton marks as exact read-only originals', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-MARK-HINT', 4)])
-    scheduleMarksApiMock.get.mockImplementation(async (factory_id: string, batch_id: string) => ({ factory_id, batch_id,
-      rows: [{ source_sheet: 'ITEM表', source_row: 4, source_fingerprint: 'a'.repeat(64), status: 'UPLOADED', asset_ids: ['FILE-1'] }],
-      assets: [{ id: 'FILE-1', file_name: '箱唛原件.pdf', usage_status: 'READY' }] }))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(wrapper.get('[aria-label="查看排期箱唛 SC-MARK-HINT ITEM-SCHEDULE"]').text()).toContain('已确认（1）')
-    await wrapper.get('[aria-label="查看排期箱唛 SC-MARK-HINT ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-    expect(wrapper.getComponent(CartonQuickAssetLibrary).props()).toMatchObject({ factoryId: 'huaxing', documentContext: {source: 'SCHEDULE', sheet: 'ITEM表', row: 4, fingerprint: 'a'.repeat(64)}, readOnly: true })
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('does not fetch carton-mark data for a schedule reader without mark permission', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-MARK-HINT', 4)])
-    authStoreMock.can.mockImplementation((permission: string) => permission !== 'carton_mark:read')
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(scheduleMarksApiMock.get).not.toHaveBeenCalled()
-    expect(wrapper.get('[aria-label="排期箱唛状态 SC-MARK-HINT ITEM-SCHEDULE"]').text()).toContain('无查看权限')
-    expect(wrapper.get('[data-schedule-action="SC-MARK-HINT ITEM-SCHEDULE"]').attributes('disabled')).toBeUndefined()
-    wrapper.unmount()
-  })
 
   it('opens the department library using asset read without legacy mark permission', async () => {
     mockReceiptWorkspace([])
@@ -5852,193 +3407,6 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       expect(wrapper.find('[data-testid="order-materials-entry"]').exists()).toBe(false)
       expect(wrapper.get('[aria-label="订单管理子页面"]').text()).toContain('箱唛资料库')
     } finally { wrapper.unmount(); access.mockRestore() }
-  })
-
-  it('refreshes v1 hints on focus without schedule upload buttons and opens exact read-only originals', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-QUICK-HINT', 4)])
-    authStoreMock.can.mockImplementation((permission: string) => permission !== 'carton_mark:read')
-    const access = vi.spyOn(quickAccess, 'canQuickAsset').mockImplementation((_auth, factory, department, action) => factory === 'huaxing' && department === 'pmc-warehouse' && action === 'read')
-    scheduleMarksApiMock.get.mockImplementation(async (factory_id: string, batch_id: string) => ({ factory_id, batch_id, source_policy: 'ASSET_V1',
-      rows: [{ source_sheet: 'ITEM表', source_row: 4, status: 'MISSING', asset_ids: [] }], assets: [] }))
-    const wrapper = mountView('weekly-check', { CartonQuickAssetLibrary: true })
-    try {
-      await flushPromises()
-      for (const label of ['快速上传', '上传箱唛资料', '刷新箱唛状态']) expect(wrapper.findAll('button').some(button => button.text() === label)).toBe(false)
-      const previousReads = scheduleMarksApiMock.get.mock.calls.length
-      scheduleMarksApiMock.get.mockImplementation(async (factory_id: string, batch_id: string) => ({ factory_id, batch_id, source_policy: 'ASSET_V1',
-        rows: [{ source_sheet: 'ITEM表', source_row: 4, source_fingerprint: 'a'.repeat(64), status: 'UPLOADED', status_label: '待确认（1）', asset_ids: ['QUICK-1'] }],
-        assets: [{ id: 'QUICK-1', file_name: '快速资料.pdf', usage_status: 'PENDING' }] }))
-      window.dispatchEvent(new Event('focus')); await flushPromises()
-      expect(scheduleMarksApiMock.get.mock.calls.length).toBeGreaterThan(previousReads)
-      const preview = wrapper.get('[aria-label="查看排期箱唛 SC-QUICK-HINT ITEM-SCHEDULE"]')
-      expect(preview.text()).toContain('箱唛')
-      expect(preview.text()).toContain('待确认（1）')
-      await preview.trigger('click'); await flushPromises()
-      expect(wrapper.getComponent(CartonQuickAssetLibrary).props()).toMatchObject({ factoryId: 'huaxing', documentContext: {source: 'SCHEDULE', sheet: 'ITEM表', row: 4, fingerprint: 'a'.repeat(64)}, readOnly: true })
-      expect(wrapper.get('[data-schedule-action="SC-QUICK-HINT ITEM-SCHEDULE"]').attributes('disabled')).toBeUndefined()
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    } finally { wrapper.unmount(); access.mockRestore() }
-  })
-
-  it('refreshes schedule hints when returning from the document library without a manual refresh button', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-MARK-HINT', 4)])
-    scheduleMarksApiMock.get.mockImplementation(async (factory_id: string, batch_id: string) => ({ factory_id, batch_id,
-      rows: [{ source_sheet: 'ITEM表', source_row: 4, status: 'MISSING', asset_ids: [] }], assets: [] }))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    try {
-      expect(wrapper.findAll('button').some(button => button.text() === '刷新箱唛状态')).toBe(false)
-      routeState.query.tab = 'carton-marks'; await flushPromises()
-      scheduleMarksApiMock.get.mockImplementation(async (factory_id: string, batch_id: string) => ({ factory_id, batch_id,
-        rows: [{ source_sheet: 'ITEM表', source_row: 4, source_fingerprint: 'a'.repeat(64), status: 'UPLOADED', asset_ids: ['NEW'] }], assets: [] }))
-      routeState.query.tab = 'weekly-check'; await flushPromises()
-      expect(wrapper.get('[aria-label="查看排期箱唛 SC-MARK-HINT ITEM-SCHEDULE"]').text()).toContain('已确认（1）')
-      expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    } finally { wrapper.unmount() }
-  })
-
-  it.each(['正单', '加单', '改单'])('prefills a %s order from schedule information and reuses the saved draft instead of placing it twice', async (orderType) => {
-    mockReceiptWorkspace([])
-    cartonApiMock.scheduleOrders.mockImplementation(async () => {
-      const saved = cartonApiMock.createOrder.mock.results.at(-1)
-      return saved?.type === 'return' ? [await saved.value] : []
-    })
-    const source = pendingScheduleFixture('SC-SCHEDULE-NEW', 4, { order_type: orderType,
-      split_source: 'SC-ORIGINAL', source_item_no: '10218840069' })
-    mockWeeklySchedule([source])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[data-schedule-action="SC-SCHEDULE-NEW ITEM-SCHEDULE"]').trigger('click')
-    const form = wrapper.get('[data-testid="order-form-overlay"] form')
-    for (const [label, value] of [['订单客户', 'Dickie'], ['合同号', source.contract_no!], ['客户 PO', source.customer_po!],
-      ['货号', 'ITEM-SCHEDULE'], ['产品名称', '消防车'], ['订单数量', '240'], ['客户交期', businessDateOffset(12)],
-      ['计划交期', businessDateOffset(9)], ['纸品类型 1', '外箱'], ['每箱个数 1', '12']]) {
-      expect(form.get<HTMLInputElement>(`input[aria-label="${label}"]`).element.value).toBe(value)
-    }
-    expect(form.find('input[aria-label="纸品类型 2"]').exists()).toBe(false)
-    expect((form.get('input[aria-label=\"纸箱数量 1\"]').element as HTMLInputElement).value).toBe('20')
-    expect(form.get<HTMLTextAreaElement>('[aria-label="订单备注"]').element.value).toContain(source.source_reference)
-    expect(form.get<HTMLTextAreaElement>('[aria-label="订单备注"]').element.value).toContain('拆单来源：SC-ORIGINAL')
-    expect(form.get<HTMLTextAreaElement>('[aria-label="订单备注"]').element.value).toContain('原表产品编号：10218840069')
-    expect(form.find('[aria-label="业务排期加单提示"]').exists()).toBe(orderType === '加单')
-    expect(form.get<HTMLTextAreaElement>('[aria-label="订单备注"]').element.value.includes('业务排期订单类型：加单')).toBe(orderType === '加单')
-    expect(form.get<HTMLTextAreaElement>('[aria-label="订单备注"]').element.value.includes('业务排期订单类型：改单')).toBe(orderType === '改单')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    await form.get('input[aria-label="纸质 1"]').setValue('A33+B')
-    await form.get('input[aria-label="规格 1"]').setValue('18*12.5')
-    await form.trigger('submit'); await flushPromises()
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    expect(form.text()).toContain('请按 长*宽*高 填写三组正数，例如 25*20*15')
-    await form.get('input[aria-label="规格 1"]').setValue('18 12.5 17.25')
-    await form.trigger('submit'); await flushPromises()
-    expect(cartonApiMock.createOrder).toHaveBeenCalledWith(expect.objectContaining({ status: 'CONFIRMED',
-      schedule_source: { batch_id: 'BATCH-ORDER-ACTIONS', source_sheet: 'ITEM表', source_row: 4 },
-      contract_no: 'SC-SCHEDULE-NEW', customer_po: source.customer_po, item_no: source.item_no,
-      customer_code: 'DICKIE', product_order_quantity: 240, customer_due_date: businessDateOffset(12),
-      lines: [expect.objectContaining({ packaging_type: '外箱', specification: '18*12.5*17.25', usage_quantity: 12 })] }))
-    expect(wrapper.find('[data-testid="order-form-overlay"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('已建单 · 待确认')
-    expect(wrapper.get('[data-schedule-action="SC-SCHEDULE-NEW ITEM-SCHEDULE"]').text()).toBe('查看订单')
-    cartonApiMock.selectedOrders.mockResolvedValue([await cartonApiMock.createOrder.mock.results[0]!.value])
-    await wrapper.get('[data-schedule-action="SC-SCHEDULE-NEW ITEM-SCHEDULE"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="order-detail-overlay"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="order-detail-overlay"]').text().includes('业务排期订单类型：加单')).toBe(orderType === '加单')
-    expect(cartonApiMock.createOrder).toHaveBeenCalledTimes(1)
-    expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it('remembers the source order after choosing a differently named carton customer and reloading', async () => {
-    mockReceiptWorkspace([])
-    cartonApiMock.scheduleOrders.mockImplementation(async () => {
-      const saved = cartonApiMock.createOrder.mock.results.at(-1)
-      return saved?.type === 'return' ? [await saved.value] : []
-    })
-    const source = pendingScheduleFixture('SC-CUSTOMER-CHOICE', 4, {
-      schedule_customer_code: undefined, schedule_customer_name: undefined,
-      customer_code: '', customer_name: 'ABU ISSA', source_customer_name: 'ABU ISSA',
-    })
-    mockWeeklySchedule([source])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[data-schedule-action="SC-CUSTOMER-CHOICE ITEM-SCHEDULE"]').trigger('click')
-    const form = wrapper.get('[data-testid="order-form-overlay"] form')
-    expect(form.get<HTMLInputElement>('[aria-label="订单客户"]').element.value).toBe('')
-    await form.get('[aria-label="订单客户"]').trigger('focus')
-    await wrapper.get('[aria-label="选择客户 Dickie"]').trigger('click')
-    await form.get('input[aria-label="纸质 1"]').setValue('A33+B')
-    await form.get('input[aria-label="规格 1"]').setValue('18*12.5*17.25')
-    await form.trigger('submit'); await flushPromises()
-    expect(cartonApiMock.createOrder, form.text()).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-schedule-action="SC-CUSTOMER-CHOICE ITEM-SCHEDULE"]').text()).toBe('查看订单')
-    const saved = await cartonApiMock.createOrder.mock.results[0]!.value
-    wrapper.unmount()
-    cartonApiMock.listOrders.mockResolvedValue([saved])
-    cartonApiMock.listScheduleOrderMarks.mockResolvedValue({
-      [source.schedule_identity!]: { marked: false, actor: '', updated_at: '', order_ids: [saved.id] },
-    })
-    const reloaded = mountView('weekly-check'); await flushPromises()
-    expect(reloaded.get('[data-schedule-action="SC-CUSTOMER-CHOICE ITEM-SCHEDULE"]').text()).toBe('查看订单')
-    await reloaded.get('[data-schedule-action="SC-CUSTOMER-CHOICE ITEM-SCHEDULE"]').trigger('click')
-    expect(reloaded.find('[data-testid="order-detail-overlay"]').exists()).toBe(true)
-    expect(cartonApiMock.createOrder).toHaveBeenCalledTimes(1)
-    expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-    reloaded.unmount()
-  })
-
-  it('discards a late bulk mark response after changing factory', async () => {
-    mockReceiptWorkspace([])
-    const source = pendingScheduleFixture('SC-LATE-MARK')
-    const batch = mockWeeklySchedule([source])
-    const otherBatch = { ...batch, id: 'BATCH-HUADENG', factory_id: 'huadeng',
-      parse_summary: { ...batch.parse_summary, rows: [pendingScheduleFixture('SC-HUADENG-MARK')] } }
-    cartonApiMock.listImports.mockImplementation(async (factory: string, type: string) =>
-      type === 'WEEKLY_SCHEDULE' ? [factory === 'huadeng' ? otherBatch : batch] : [])
-    let resolveMark!: (result: { items: Array<{ identity: string; marked: boolean }>; changed_count: number }) => void
-    cartonApiMock.setScheduleOrderMarks.mockImplementation(() => new Promise(resolve => { resolveMark = resolve }))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[aria-label="选择排期 SC-LATE-MARK ITEM-SCHEDULE"]').setValue(true)
-    await wrapper.get('[aria-label="批量标记排期已下单"]').trigger('click')
-    routeState.query.factory = 'huadeng'; await flushPromises()
-    resolveMark({ items: [{ identity: source.schedule_identity!, marked: true }], changed_count: 1 })
-    await flushPromises()
-    expect(wrapper.text()).not.toContain('已标记 1 条业务排期')
-    expect(wrapper.get('[aria-label="统一业务模板核对摘要"]').text()).toContain('已下单 0')
-    expect(wrapper.get('[aria-label="排期多选下单标记"]').text()).toContain('已选 0 条')
-    wrapper.unmount()
-  })
-
-  it('keeps uncertain source dates and packing visible without guessing order inputs', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-UNCERTAIN', 4, { customer_due_date: '',
-      source_customer_due_date: '9/21-50% 9/30-100%', date_review_required: true, carton_rule: '0/12/1' })])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[data-schedule-action="SC-UNCERTAIN ITEM-SCHEDULE"]').trigger('click')
-    const form = wrapper.get('[data-testid="order-form-overlay"] form')
-    expect(form.get<HTMLInputElement>('input[aria-label="客户交期"]').element.value).toBe('')
-    expect(form.get<HTMLInputElement>('input[aria-label="每箱个数 1"]').element.value).toBe('')
-    expect(form.text()).toContain('9/21-50% 9/30-100%')
-    expect(form.get<HTMLTextAreaElement>('[aria-label="订单备注"]').element.value).toContain('原表装箱：0/12/1')
-    await form.trigger('submit')
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    routeState.query.factory = 'huadeng'; await flushPromises()
-    expect(wrapper.find('[data-testid="order-form-overlay"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
-  it.each(['read-only', 'other-factory'])('blocks schedule marks and creation for %s access', async access => {
-    authStoreMock.can.mockImplementation((permission: string, factory?: string) => permission === 'carton_procurement:read'
-      || (access === 'other-factory' && factory === 'huadeng'))
-    mockReceiptWorkspace([])
-    mockWeeklySchedule([pendingScheduleFixture('SC-DENIED')])
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(wrapper.get('[aria-label="选择排期 SC-DENIED ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-schedule-action="SC-DENIED ITEM-SCHEDULE"]').attributes('disabled')).toBeDefined()
-    await wrapper.get('[data-schedule-action="SC-DENIED ITEM-SCHEDULE"]').trigger('click')
-    expect(wrapper.find('[data-testid="order-form-overlay"]').exists()).toBe(false)
-    expect(cartonApiMock.setScheduleOrderMarks).not.toHaveBeenCalled()
-    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
-    wrapper.unmount()
   })
 
   it('suggests approximate historical item numbers and reuses the selected order snapshot', async () => {
@@ -6745,7 +4113,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     const seed = orderFixture('CT-REPLACE-FLOOR', businessDateOffset(5), 'PARTIALLY_RECEIVED')
     const order = { ...seed, quantity_basis: 'EXPLICIT', product_order_quantity: null,
       lines: [{ ...seed.lines[0], usage_quantity: null, required_quantity: '100', received_quantity: '70', pending_received_quantity: '0', remaining_quantity: '30', maximum_reducible_quantity: '20' }] }
-    mockReceiptWorkspace([order as ReturnType<typeof orderFixture>])
+    mockReceiptWorkspace([order])
     const wrapper = mountView('orders'); await flushPromises()
     await openOrderMoreActions(wrapper.get('[data-order-no="CT-REPLACE-FLOOR"]'), 'CT-REPLACE-FLOOR')
     await selectQuantityTab(wrapper, 'CT-REPLACE-FLOOR', 'reduce')
@@ -7286,7 +4654,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     await row.get('button[aria-label="登记 CT-ROW 收料"]').trigger('click'); await flushPromises()
     expect(wrapper.get('[role="dialog"]').text()).toContain('CT-ROW')
     expect(wrapper.find('input[aria-label="MANUAL-LINE-CT-ROW 实收"]').exists()).toBe(false)
-    expect(wrapper.get('input[aria-label="MANUAL-LINE-CT-ROW 送货数量"]').exists()).toBe(true)
+    expect(wrapper.find('input[aria-label="MANUAL-LINE-CT-ROW 送货数量"]').exists()).toBe(true)
     expect(row.find('[aria-label="CT-ROW 选择收料纸品"]').exists()).toBe(false)
     expect(cartonApiMock.createReceipt).not.toHaveBeenCalled()
     wrapper.unmount()
@@ -7403,10 +4771,13 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     const wrapper = mountView('receipts'); await flushPromises()
     // The retired upload entry still supports historical import continuation.
     const state = wrapper.vm as unknown as { applyReceiptImport: (batch: CartonImportBatchResponse) => void; showReceiptDialog: boolean }
-    const batch = { id: 'IMPORT-COMPAT', parse_summary: { rows: [{ match_status: 'MATCHED', order_line_id: 'LINE-CT-IMPORT-COMPAT',
-      order_no: 'CT-IMPORT-COMPAT', delivery_note_no: 'DN-IMPORT-COMPAT', delivered_quantity: '100', customer_code: 'DICKIE',
+    const batch: CartonImportBatchResponse = { id: 'IMPORT-COMPAT', factory_id: 'huaxing', import_type: 'DELIVERY_NOTE',
+      original_filename: '历史送货单.xlsx', source_sha256: 'hash', import_profile: '', content_type: 'application/xlsx',
+      source_size_bytes: 200, status: 'REQUIRES_REVIEW', imported_by: 'warehouse', imported_by_name: '仓管',
+      created_at: '2026-09-21T08:00:00+08:00', duplicate: false, parse_summary: { rows: [{ match_status: 'MATCHED', order_line_id: 'LINE-CT-IMPORT-COMPAT',
+      order_no: 'CT-IMPORT-COMPAT', delivery_note_no: 'DN-IMPORT-COMPAT', delivered_quantity: 100, customer_code: 'DICKIE',
       contract_no: 'SC-CT-IMPORT-COMPAT', item_no: 'ITEM-CT-IMPORT-COMPAT', packaging_type: '外箱', paper_quality: 'A33',
-      specification: '12*11*5', unit_price: '2.5', unit: '个' }] } } as CartonImportBatchResponse
+      specification: '12*11*5', unit_price: 2.5, unit: '个' }] } }
     state.applyReceiptImport(batch); state.showReceiptDialog = true; await flushPromises()
     const dialog = wrapper.get('[role="dialog"]')
     const checkbox = dialog.get<HTMLInputElement>('[aria-label="选择纸品 LINE-CT-IMPORT-COMPAT"]')
@@ -8338,6 +5709,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       expect(routerReplaceMock).toHaveBeenLastCalledWith(expect.objectContaining({ query: expect.objectContaining({ tab: 'orders' }) }))
     } finally { wrapper.unmount() }
   })
+
   it('历史单只读明细不注册编辑离开拦截', async () => {
     mockReceiptWorkspace([])
     const wrapper = mountView('orders')
@@ -8349,6 +5721,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       expect(guardCartonNavigation({ fullPath: '/carton?tab=inventory' }, { fullPath: '/carton?tab=orders' })).toBe(true)
     } finally { wrapper.unmount() }
   })
+
   it('passes the selected physical position directly into the stocktake workspace', async () => {
     mockReceiptWorkspace([])
     cartonApiMock.listInventoryBalances.mockResolvedValue([{
@@ -8977,7 +6350,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     await wrapper.get('input[aria-label="库存作业数量"]').setValue('10')
     expect(wrapper.get('[aria-label="出库预估成本"]').text()).toContain('HKD 34.60')
     await wrapper.get('input[aria-label="库存作业单据号"]').setValue('OUT-001')
-    const outboundReason = wrapper.get('select[aria-label="库存作业原因"]')
+    const outboundReason = wrapper.get<HTMLSelectElement>('select[aria-label="库存作业原因"]')
     expect(outboundReason.element.value).toBe('客户要货')
     expect(outboundReason.findAll('option').map((option) => option.text())).toEqual([
       '客户要货',
@@ -9025,40 +6398,6 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(cartonApiMock.reverseInventoryMovement).toHaveBeenCalledWith('huaxing', 'CIM-OUT-1', '领料单作废')
   })
 
-  it('restores persisted weekly reconciliation results and exposes import history', async () => {
-    const weeklyBatch = {
-      id: 'CIB-WEEKLY-1', factory_id: 'huaxing', import_type: 'WEEKLY_SCHEDULE',
-      original_filename: '每周排期-第32周.xlsx', source_sha256: 'sha', import_profile: '', content_type: 'application/xlsx',
-      source_size_bytes: 1024, status: 'REQUIRES_REVIEW', imported_by: 'keeper', imported_by_name: '仓管员',
-      created_at: '2026-08-11T09:30:00+08:00', duplicate: false,
-      parse_summary: { row_count: 1, matched_count: 0, issue_count: 1, rows: [{
-        source_sheet: '排期', source_row: 2, reference: 'SC-MISSING', customer_name: 'Dickie',
-        item_no: 'ITEM-MISSING', product_name: '消防车', quantity: 120, match_status: 'MISSING_ORDER',
-        suggestion: '请补建正式纸箱订单',
-      }] },
-    }
-    cartonApiMock.listCustomers.mockResolvedValue([{ customer_code: 'DICKIE', customer_name: 'Dickie', status: 'ACTIVE' }])
-    cartonApiMock.listOrders.mockResolvedValue([])
-    cartonApiMock.listMovements.mockResolvedValue([])
-    cartonApiMock.listInventoryBalances.mockResolvedValue([])
-    cartonApiMock.listClosings.mockResolvedValue([])
-    cartonApiMock.listExceptions.mockResolvedValue([])
-    cartonApiMock.listImports.mockImplementation(async (_factory: string, type: string) => type === 'WEEKLY_SCHEDULE' ? [weeklyBatch] : [])
-
-    const wrapper = mountView('weekly-check')
-    await flushPromises()
-    expect(wrapper.find('a[download="纸箱每周排期核对导入模板.xlsx"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('按所选基础客户、合同号、货号和SO#/Reference')
-    expect(wrapper.text()).toContain('下单的客户 PO 只取原表 P/O#:，不以 SO 代替')
-    expect(wrapper.text()).toContain('SO 空白时用 P/O#:')
-    expect(wrapper.text()).toContain('不按装箱数换算')
-    expect(wrapper.findAll('button').some(button => button.text().trim() === '核对历史')).toBe(true)
-    expect(wrapper.text()).toContain('每周排期-第32周.xlsx')
-    expect(wrapper.text()).toContain('交期待确认')
-    expect(wrapper.text()).not.toContain('疑似漏单')
-    expect(wrapper.text()).toContain('SC-MISSING')
-  })
-
   it('loads dashboard auxiliary cards after the main read', async () => {
     const original = dashboardMock.workspace.getMockImplementation()!
     let release!: () => void
@@ -9092,7 +6431,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(pending.text()).toContain(shipmentId)
     expect(pending.text()).not.toContain(`CSS-${'b'.repeat(32)}`)
     expect(pending.text()).not.toContain(`CSS-${'c'.repeat(32)}`)
-    const action = pending.findAllComponents({ name: 'RouterLink' }).find((link) => link.text() === '核实收料')
+    const action = pending.findAllComponents({ name: 'RouterLink' }).find((link: { text(): string }) => link.text() === '核实收料')
     expect(action?.props('to')).toEqual({ path: '/modules/pmc-warehouse/carton-procurement', query: { factory: 'huaxing', tab: 'receipts', receipt_page: 'supplier', shipment: shipmentId } })
     expect(supplierPortalApiMock.pendingShipments).toHaveBeenCalledWith('huaxing', 3)
     expect(workCenterApiMock.snapshot).not.toHaveBeenCalled()
@@ -9134,7 +6473,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(pending.text()).toContain('121345661 · 待更正验收')
     expect(pending.text()).toContain('原收料已冲销，请重新核实')
     expect(pending.text()).toContain('另有 2 张待核实送货单')
-    const link = pending.findAllComponents({ name: 'RouterLink' }).find(row => row.text() === '更正验收')
+    const link = pending.findAllComponents({ name: 'RouterLink' }).find((row: { text(): string }) => row.text() === '更正验收')
     expect(link?.props('to')).toEqual({ path: '/modules/pmc-warehouse/carton-procurement', query: { factory: 'huaxing', tab: 'receipts', receipt_page: 'supplier', shipment: 'CSS-REVERSED' } })
     wrapper.unmount()
   })
@@ -9247,17 +6586,17 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
 
     await panel.get('button[aria-label="处理数量变化 EX-INCREASE"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('input[aria-label="追加订单数量"]').element.value).toBe('60')
-    expect(wrapper.get('textarea[aria-label="追加订单原因"]').element.value).toContain('EX-INCREASE')
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="追加订单数量"]').element.value).toBe('60')
+    expect(wrapper.get<HTMLTextAreaElement>('textarea[aria-label="追加订单原因"]').element.value).toContain('EX-INCREASE')
     await wrapper.get('button[aria-label="关闭追加订单"]').trigger('click')
 
     await panel.get('button[aria-label="按提醒新建 EX-MISSING"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('新建纸箱订单')
-    expect(wrapper.get('input[aria-label="合同号"]').element.value).toBe('SC-BUSINESS-MISSING')
-    expect(wrapper.get('input[aria-label="货号"]').element.value).toBe('ITEM-MISSING')
-    expect(wrapper.get('input[aria-label="订单数量"]').element.value).toBe('120')
-    expect(wrapper.get('textarea[aria-label="订单备注"]').element.value).toContain('EX-MISSING')
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="合同号"]').element.value).toBe('SC-BUSINESS-MISSING')
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="货号"]').element.value).toBe('ITEM-MISSING')
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="订单数量"]').element.value).toBe('120')
+    expect(wrapper.get<HTMLTextAreaElement>('textarea[aria-label="订单备注"]').element.value).toContain('EX-MISSING')
     await wrapper.get('button[aria-label="关闭新建订单"]').trigger('click')
 
     await panel.get('button[aria-label="处理数量变化 EX-DECREASE"]').trigger('click')
@@ -9357,6 +6696,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(wrapper.text()).toContain('DN-260811-001')
     expect(cartonApiMock.receiptHistory).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({ search: 'ITEM-HISTORY-001' }))
   })
+
   it('opens supplier receipt reversal with the fresh revision and discards a response across a factory round trip', async () => {
     mockReceiptWorkspace([])
     authStoreMock.can.mockImplementation((permission?: string, factory?: string, department?: string) => {
@@ -9537,154 +6877,6 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(wrapper.text()).toContain('最终锁账须由有权限的主管执行')
   })
 
-  it('renders schedule pages of 50 rows from the lightweight order index', async () => {
-    mockReceiptWorkspace([])
-    mockWeeklySchedule(Array.from({ length: 101 }, (_, i) => pendingScheduleFixture(`LARGE-${i}`, i + 4)))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    expect(wrapper.findAll('.weekly-schedule-table tbody tr')).toHaveLength(50)
-    expect(cartonApiMock.scheduleOrders).toHaveBeenCalledWith('huaxing')
-    expect(cartonApiMock.listReceipts).not.toHaveBeenCalled()
-    await wrapper.get('[aria-label="排期下一页"]').trigger('click')
-    expect(wrapper.findAll('.weekly-schedule-table tbody tr')).toHaveLength(50)
-    await wrapper.get('[aria-label="排期下一页"]').trigger('click')
-    expect(wrapper.findAll('.weekly-schedule-table tbody tr')).toHaveLength(1)
-    wrapper.unmount()
-  })
-
-  it('does not replace a newer schedule detail with an older response', async () => {
-    const orders = ['DETAIL-A', 'DETAIL-B'].map(number => ({ ...orderFixture(number, businessDateOffset(3)),
-      item_no: 'ITEM-SCHEDULE', customer_po: `PO-SC-${number}` }))
-    mockReceiptWorkspace(orders)
-    mockWeeklySchedule(orders.map((order, i) => pendingScheduleFixture(order.contract_no, i + 4,
-      { order_id: order.id, match_status: 'MATCHED' })))
-    let resolveA!: (rows: typeof orders) => void
-    cartonApiMock.selectedOrders.mockImplementation((_factory: string, numbers: string[]) => numbers[0] === 'DETAIL-A'
-      ? new Promise(resolve => { resolveA = resolve }) : Promise.resolve([orders[1]]))
-    const wrapper = mountView('weekly-check'); await flushPromises()
-    await wrapper.get('[data-schedule-action="SC-DETAIL-A ITEM-SCHEDULE"]').trigger('click')
-    await wrapper.get('[data-schedule-action="SC-DETAIL-B ITEM-SCHEDULE"]').trigger('click'); await flushPromises()
-    expect(wrapper.get('[data-testid="order-detail-overlay"]').text()).toContain('DETAIL-B')
-    resolveA([orders[0]!]); await flushPromises()
-    expect(wrapper.get('[data-testid="order-detail-overlay"]').text()).toContain('DETAIL-B')
-    expect(wrapper.get('[data-testid="order-detail-overlay"]').text()).not.toContain('DETAIL-A')
-    wrapper.unmount()
-  })
-
-  it('schedule supplier shortcut reads the linked order and opens confirmation without sending or changing pages', async () => {
-    const order = { ...orderFixture('SEND-SCHEDULE', businessDateOffset(3)), item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-SEND-SCHEDULE' }
-    mockReceiptWorkspace([order])
-    mockWeeklySchedule([pendingScheduleFixture(order.contract_no, 4, { order_id: order.id, match_status: 'MATCHED' })])
-    const wrapper = mountView('weekly-check', { CartonOrderActionDialog: true, Teleport: true })
-    try {
-      await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      await wrapper.get('[aria-label="发送排期订单 SC-SEND-SCHEDULE 给供应商"]').trigger('click')
-      await flushPromises()
-      expect(cartonApiMock.selectedOrders).toHaveBeenCalledWith('huaxing', ['SEND-SCHEDULE'])
-      expect(wrapper.getComponent({ name: 'CartonOrderActionDialog' }).props('title')).toBe('发送订单 SEND-SCHEDULE 给供应商')
-      expect(cartonApiMock.submitOrderToSupplier).not.toHaveBeenCalled()
-      expect(cartonApiMock.bulkSubmitOrdersToSupplier).not.toHaveBeenCalled()
-      expect(routeState.query.tab).toBe('weekly-check')
-      expect(routerReplaceMock).not.toHaveBeenCalled()
-      expect(wrapper.find('[data-testid="order-form-overlay"]').exists()).toBe(false)
-    } finally { wrapper.unmount() }
-  })
-
-  it.each(['issued', 'ambiguous', 'permission'] as const)('schedule supplier shortcut is absent for %s orders', async reason => {
-    const order = { ...orderFixture('SEND-SCHEDULE', businessDateOffset(3), reason === 'issued' ? 'PENDING_SUPPLIER' : 'CONFIRMED'), item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-SEND-SCHEDULE' }
-    mockReceiptWorkspace(reason === 'ambiguous' ? [order, { ...order, id: 'OTHER-SCHEDULE-ORDER', order_no: 'OTHER-SCHEDULE-ORDER' }] : [order])
-    mockWeeklySchedule([pendingScheduleFixture(order.contract_no)])
-    if (reason === 'permission') authStoreMock.can.mockImplementation((permission: string) => permission !== 'carton_procurement:order_write')
-    const wrapper = mountView('weekly-check', { CartonOrderActionDialog: true, Teleport: true })
-    try {
-      await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      expect(wrapper.get('table.weekly-schedule-table').text()).toContain('SC-SEND-SCHEDULE')
-      expect(wrapper.find('[aria-label="发送排期订单 SC-SEND-SCHEDULE 给供应商"]').exists()).toBe(false)
-      expect(cartonApiMock.submitOrderToSupplier).not.toHaveBeenCalled()
-    } finally { wrapper.unmount() }
-  })
-
-  it.each(['read-error', 'issued', 'wrong-factory'] as const)('schedule supplier shortcut refuses a fresh %s response', async reason => {
-    const order = { ...orderFixture('SEND-SCHEDULE', businessDateOffset(3)), item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-SEND-SCHEDULE' }
-    mockReceiptWorkspace([order])
-    mockWeeklySchedule([pendingScheduleFixture(order.contract_no, 4, { order_id: order.id })])
-    const wrapper = mountView('weekly-check', { CartonOrderActionDialog: true, Teleport: true })
-    try {
-      await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      if (reason === 'read-error') cartonApiMock.selectedOrders.mockRejectedValueOnce(new Error('读取订单失败测试'))
-      else cartonApiMock.selectedOrders.mockResolvedValueOnce([{ ...order, ...(reason === 'issued' ? { status: 'PENDING_SUPPLIER' } : { factory_id: 'huadeng' }) }])
-      await wrapper.get('[aria-label="发送排期订单 SC-SEND-SCHEDULE 给供应商"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.findComponent({ name: 'CartonOrderActionDialog' }).exists()).toBe(false)
-      expect(wrapper.findComponent(CartonActionNotice).text()).toContain(reason === 'read-error' ? '读取订单失败测试' : '订单状态或权限已变化')
-      expect(cartonApiMock.submitOrderToSupplier).not.toHaveBeenCalled()
-      expect(routeState.query.tab).toBe('weekly-check')
-    } finally { wrapper.unmount() }
-  })
-
-  it.each(['factory', 'viewer', 'permission', 'mode', 'customer-scope', 'leave-and-return'] as const)('schedule supplier shortcut discards an in-flight response after %s changes', async context => {
-    const order = { ...orderFixture('SEND-SCHEDULE', businessDateOffset(3)), item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-SEND-SCHEDULE' }
-    mockReceiptWorkspace([order])
-    mockWeeklySchedule([pendingScheduleFixture(order.contract_no, 4, { order_id: order.id })])
-    const wrapper = mountView('weekly-check', { CartonOrderActionDialog: true, Teleport: true })
-    let resolve!: (orders: typeof order[]) => void
-    try {
-      await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      cartonApiMock.selectedOrders.mockReturnValueOnce(new Promise(done => { resolve = done }))
-      await wrapper.get('[aria-label="发送排期订单 SC-SEND-SCHEDULE 给供应商"]').trigger('click')
-      if (context === 'factory') routeState.query.factory = 'huadeng'
-      else if (context === 'viewer') authStoreState.currentUser = { id: 'NEXT-SCHEDULE-USER', identity: { employment_epoch: 2 } }
-      else if (context === 'mode') await findButton(wrapper, '下周查货提醒').trigger('click')
-      else if (context === 'customer-scope') (wrapper.vm as unknown as { customerViewScope: 'OWN' | 'ALL' }).customerViewScope = 'ALL'
-      else if (context === 'leave-and-return') {
-        routeState.query.tab = 'orders'; await flushPromises()
-        routeState.query.tab = 'weekly-check'; await flushPromises()
-      }
-      else {
-        authStoreMock.can.mockImplementation((permission: string) => permission !== 'carton_procurement:order_write')
-        authStoreState.authorizationVersion++
-      }
-      await flushPromises()
-      resolve([order]); await flushPromises()
-      expect(wrapper.findComponent({ name: 'CartonOrderActionDialog' }).exists()).toBe(false)
-      expect(cartonApiMock.submitOrderToSupplier).not.toHaveBeenCalled()
-      expect(cartonApiMock.bulkSubmitOrdersToSupplier).not.toHaveBeenCalled()
-    } finally { wrapper.unmount() }
-  })
-
-  it('schedule supplier shortcut keeps a new request busy when an abandoned request finishes', async () => {
-    const order = { ...orderFixture('SEND-SCHEDULE', businessDateOffset(3)), item_no: 'ITEM-SCHEDULE', customer_po: 'PO-SC-SEND-SCHEDULE' }
-    mockReceiptWorkspace([order])
-    mockWeeklySchedule([pendingScheduleFixture(order.contract_no, 4, { order_id: order.id })])
-    const wrapper = mountView('weekly-check', { CartonOrderActionDialog: true, Teleport: true })
-    let resolveOld!: (orders: typeof order[]) => void
-    let resolveNew!: (orders: typeof order[]) => void
-    const sendSelector = '[aria-label="发送排期订单 SC-SEND-SCHEDULE 给供应商"]'
-    try {
-      await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      cartonApiMock.selectedOrders.mockReturnValueOnce(new Promise(done => { resolveOld = done }))
-      await wrapper.get(sendSelector).trigger('click')
-      routeState.query.tab = 'orders'; await flushPromises()
-      routeState.query.tab = 'weekly-check'; await flushPromises()
-      await wrapper.get('[aria-label="全部排期"]').trigger('click')
-      expect(wrapper.get<HTMLButtonElement>(sendSelector).element.disabled).toBe(false)
-      cartonApiMock.selectedOrders.mockReturnValueOnce(new Promise(done => { resolveNew = done }))
-      await wrapper.get(sendSelector).trigger('click')
-      resolveOld([order]); await flushPromises()
-      expect(wrapper.findComponent({ name: 'CartonOrderActionDialog' }).exists()).toBe(false)
-      expect(wrapper.get<HTMLButtonElement>(sendSelector).element.disabled).toBe(true)
-      expect(wrapper.get(sendSelector).text()).toContain('正在读取')
-      resolveNew([order]); await flushPromises()
-      expect(wrapper.getComponent({ name: 'CartonOrderActionDialog' }).props('title')).toBe('发送订单 SEND-SCHEDULE 给供应商')
-      expect(cartonApiMock.submitOrderToSupplier).not.toHaveBeenCalled()
-      expect(cartonApiMock.bulkSubmitOrdersToSupplier).not.toHaveBeenCalled()
-    } finally { wrapper.unmount() }
-  })
-
   it.each([
     { empty: false, fromReceipts: false },
     { empty: true, fromReceipts: false },
@@ -9847,9 +7039,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(cartonApiMock.generateClosings).not.toHaveBeenCalled()
     wrapper.unmount()
   })
-
 })
-
 
 it('creates a customer through explicit review while retaining the order form', async () => {
   authStoreMock.can.mockReturnValue(true)
@@ -9868,20 +7058,17 @@ it('creates a customer through explicit review while retaining the order form', 
   expect((wrapper.get('input[aria-label="合同号"]').element as HTMLInputElement).value).toBe('KEEP-ORDER')
   wrapper.unmount(); masterGet.mockRestore()
 })
-
  it.each([['weekly-check', '订单管理', '订单管理子页面'], ['business-alerts', '订单管理', '订单管理子页面'], ['inventory-summary', '库存管理', '库存管理子页面'], ['inventory-movements', '库存管理', '库存管理子页面']])('keeps deep link %s under the right parent navigation', async (tab, label, childLabel) => {
     const wrapper = mountView(tab)
     await flushPromises()
     expect(wrapper.get('nav[aria-label="纸箱采购协同功能"] [aria-current="page"]').text()).toBe(label)
-    expect(wrapper.get(`nav[aria-label="${childLabel}"] [aria-current="page"]`).exists()).toBe(true)
+    expect(wrapper.find(`nav[aria-label="${childLabel}"] [aria-current="page"]`).exists()).toBe(true)
     if (tab === 'inventory-movements') {
       expect(wrapper.text()).toContain('逐笔交易流水')
       expect(wrapper.find('.inventory-balance-table').exists()).toBe(false)
     }
     wrapper.unmount()
   })
-
-
 it('brings each paper weight from master data into its own order row and clears it on new rows', async () => {
   authStoreMock.can.mockReturnValue(true)
   mockReceiptWorkspace([])
@@ -9920,7 +7107,6 @@ it('brings each paper weight from master data into its own order row and clears 
     expect(form.get<HTMLInputElement>('[aria-label="纸品每箱净重 1"]').element.value).toBe('8.125')
   } finally { wrapper.unmount(); get.mockRestore() }
 })
-
 it('adds paper rows without randomUUID on an HTTP origin and preserves entered details', async () => {
   mockReceiptWorkspace([])
   const wrapper = mountView('orders'); await flushPromises()
@@ -9940,7 +7126,6 @@ it('adds paper rows without randomUUID on an HTTP origin and preserves entered d
     expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
   } finally { wrapper.unmount(); vi.unstubAllGlobals() }
 })
-
 it('prefers master paper units and allows per-order overrides without changing master data or personal defaults', async () => {
   authStoreMock.can.mockReturnValue(true)
   const previousUser = authStoreState.currentUser

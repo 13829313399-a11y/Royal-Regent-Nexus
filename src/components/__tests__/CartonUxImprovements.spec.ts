@@ -44,13 +44,23 @@ describe('carton UX improvements', () => {
     wrapper.unmount()
   })
 
-  it('opens the selection summary list upward when rendered inside a bottom floating bar', () => {
+  it('removes the correct filtered order and closes the summary when cleared', async () => {
     const wrapper = mount(CartonSelectionSummary, {
-      props: { rows: [{ id: 'O1', label: 'O1' }], visibleIds: ['O1'], unit: '张', dropUp: true },
+      props: { rows: [{ id: 'O1', label: '甲单' }, { id: 'O2', label: '乙单' }], visibleIds: ['O1'], unit: '张', dropUp: true },
     })
-    const list = wrapper.get('ul')
-    expect(list.classes()).toContain('bottom-full')
-    expect(list.classes()).not.toContain('top-full')
+    expect(wrapper.text()).toContain('其中 1 张不在当前筛选内')
+    const details = wrapper.get<HTMLDetailsElement>('details')
+    details.element.open = true
+    await wrapper.get('button[aria-label="取消选择 乙单"]').trigger('click')
+    expect(wrapper.emitted('remove')).toEqual([['O2']])
+    await wrapper.setProps({ rows: [{ id: 'O1', label: '甲单' }] })
+    expect(wrapper.text()).not.toContain('当前筛选外')
+    expect(details.element.open).toBe(true)
+    await wrapper.findAll('button').find(button => button.text() === '清空选择')!.trigger('click')
+    expect(wrapper.emitted('clear')).toHaveLength(1)
+    await wrapper.setProps({ rows: [] })
+    expect(details.element.open).toBe(false)
+    expect(wrapper.get('summary').attributes('aria-disabled')).toBe('true')
     wrapper.unmount()
   })
 

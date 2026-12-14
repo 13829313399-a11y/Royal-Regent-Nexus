@@ -304,7 +304,7 @@ def test_missing_review_preserves_factory_denies_and_refreshes_actor_after_facto
         assert business_snapshot() == before
 
 
-def test_returned_nonformal_and_zero_rows_block_old_sources_but_latest_duplicate_coordinates_work(monkeypatch):
+def test_nonformal_and_zero_rows_block_old_sources_and_latest_duplicates_still_require_review(monkeypatch):
     with make_client(monkeypatch) as client:
         prepare(client, monkeypatch)
         baseline = upload(client, 'base.xlsx', [row('REAPPEAR1'), row('STAYS2')], declared=scope('FULL', '2026-10-10'))
@@ -330,19 +330,16 @@ def test_returned_nonformal_and_zero_rows_block_old_sources_but_latest_duplicate
         current = client.get(BASE + f"/imports/{duplicate['id']}", params={'factory_id': 'huaxing'})
         assert current.status_code == 200, current.text
         current_rows = current.json()['parse_summary']['rows']
+        # Coverage eligibility alone does not clear a duplicate identity hold.
         assert len(current_rows) == 2 and all(item['schedule_identity_duplicate'] and item['can_operate_source'] for item in current_rows)
         assert business_snapshot() == before
-        identities = []
         for value in current_rows:
             response = client.post(BASE + '/schedule-order-marks', json=dict(factory_id='huaxing',
                 batch_id=duplicate['id'], source_sheet=value['source_sheet'], source_row=value['source_row'],
                 marked=True, reason='逐行核实同SO的独立分批采购记录'))
-            assert response.status_code == 200, response.text
-            identities.append(response.json()['identity'])
-        assert len(set(identities)) == 2
-        after = business_snapshot()
-        assert {key: value for key, value in after.items() if key != 'marks'} == {
-            key: value for key, value in before.items() if key != 'marks'}
+            assert response.status_code == 409, response.text
+            assert '暂不能下单或标记' in response.json()['detail']
+        assert business_snapshot() == before
 
 
 def test_inactive_customers_are_read_only_and_source_omission_requires_a_current_review(monkeypatch):

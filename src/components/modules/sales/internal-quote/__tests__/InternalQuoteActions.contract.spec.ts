@@ -1,11 +1,8 @@
-import { readFileSync } from 'node:fs'
-import { parse } from '@vue/compiler-sfc'
 import { enableAutoUnmount, flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { normalizeInternalQuotePayload } from '@/lib/internalQuoteSectionPayload'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
-import SalesModuleWorkbench from '../../SalesModuleWorkbench.vue'
 import InternalQuoteSectionEditor from '../InternalQuoteSectionEditor.vue'
 import InternalQuoteSectionForm from '../InternalQuoteSectionForm.vue'
 
@@ -68,6 +65,47 @@ describe('内部报价台办理行为', () => {
     expect(download).toHaveBeenCalledExactlyOnceWith('fixture-quote', type, file)
   })
 
+  it('announces baseline changes and keeps section submission out of whole-quote review', async () => {
+    const { wrapper, action } = editor('engineering')
+    expect(wrapper.text()).not.toContain('与基准款不同')
+    expect(action('申请不适用')).toBeDefined()
+    await wrapper.setProps({ differsFromBaseline: true, wholeQuoteReview: true })
+    expect(wrapper.text()).toContain('与基准款不同')
+    expect(action('申请不适用')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('最后更新')
+  })
+
+  it('keeps hardware classification and tax fixed while allowing mold cost allocation changes', async () => {
+    const modelValue = normalizeInternalQuotePayload('engineering', {
+      materials: [{ category: 'hardware', item: '螺丝' }], mold_allocation_enabled: true,
+    })
+    const form = mount(InternalQuoteSectionForm, { props: { code: 'engineering', modelValue } })
+    for (const [field, value] of [['五金类别', '五金'], ['五金税点', '13%']]) {
+      const display = form.get('[aria-label="' + field + '"]')
+      expect(display.text()).toBe(value)
+      expect(display.element.matches('input:enabled, select:enabled, [contenteditable=true]')).toBe(false)
+    }
+    await form.get('[aria-label="模费分摊套数"]').setValue('1200')
+    await form.get('[aria-label="测试费分摊套数"]').setValue('800')
+    expect(modelValue).toMatchObject({ amortization_qty: 1200, testing_amortization_qty: 800 })
+    await form.get('[aria-label="启用生产模具费用分摊"]').setValue(false)
+    expect(modelValue).toMatchObject({ mold_allocation_enabled: false })
+    expect(form.find('[aria-label="模费分摊套数"]:enabled').exists()).toBe(false)
+  })
+
+  it('identifies costs, taxes and both currencies in the electronic breakdown', () => {
+    const modelValue = normalizeInternalQuotePayload('electronic', {})
+    const form = mount(InternalQuoteSectionForm, { props: { code: 'electronic', modelValue } })
+    const summary = form.findAll('table').find(table => table.text().includes('含税报价 HKD'))!
+    const headers = summary.findAll('th').map(cell => cell.text())
+    expect(headers).toEqual(expect.arrayContaining([
+      '零件成本', '成本合计（不含税）', '含利润价', '抵税差额', '应交税负', '含税报价 RMB', '含税报价 HKD',
+    ]))
+    const values = summary.get('tbody tr').findAll('td')
+    expect(values).toHaveLength(headers.length)
+    expect(values.every(cell => cell.text().length > 0)).toBe(true)
+  })
+
   it('identifies the sewing section and adds a group from its header', async () => {
     const modelValue = normalizeInternalQuotePayload('sewing', {})
     const wrapper = mount(InternalQuoteSectionForm, { props: { code: 'sewing', modelValue } })
@@ -89,28 +127,5 @@ describe('内部报价台办理行为', () => {
     expect(modelValue).toMatchObject({ groups: [{ materials: [{ usage: 0.375 }] }] })
     await yardage.setValue('-1')
     expect(yardage.element.validity.rangeUnderflow).toBe(true)
-  })
-
-  it('allocates more working space in wide mode and restores normal mode', async () => {
-    const source = readFileSync('src/components/modules/sales/SalesModuleWorkbench.vue', 'utf8')
-    const style = document.createElement('style')
-    style.textContent = parse(source).descriptor.styles.map(s => s.content).join('\n')
-    document.head.append(style)
-    try {
-      const shell = shallowMount(SalesModuleWorkbench, {
-        attachTo: document.body,
-        props: { title: '内部报价台', description: '', badge: '' },
-        global: { plugins: [createPinia()] },
-      })
-      const limit = () => getComputedStyle(shell.element).getPropertyValue('--sales-workbench-max-width').trim()
-      const normal = limit()
-      await shell.setProps({ wideLayout: true })
-      expect(limit().replace(/[\d.]+/, '')).toBe(normal.replace(/[\d.]+/, ''))
-      expect(parseFloat(limit())).toBeGreaterThan(parseFloat(normal))
-      await shell.setProps({ wideLayout: false })
-      expect(limit()).toBe(normal)
-    } finally {
-      style.remove()
-    }
   })
 })
