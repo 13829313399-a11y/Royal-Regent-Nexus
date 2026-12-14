@@ -44,11 +44,7 @@ export interface CodeRow {
 
 export const yearOptions = ['2026', '2025', '2024', '2023', '2022', '2021', '2020'] as const
 
-export const mappingDimensionFields = [
-  { key: 'cartonLength', rawKey: 'rawLength', label: '长（cm）', shortLabel: 'L', inchAllowance: 0.25 },
-  { key: 'cartonWidth', rawKey: 'rawWidth', label: '宽（cm）', shortLabel: 'W', inchAllowance: 0.25 },
-  { key: 'cartonHeight', rawKey: 'rawHeight', label: '高（cm）', shortLabel: 'H', inchAllowance: 0.5 },
-] as const
+export { mappingDimensionFields } from './cartonDimensions'
 
 export function legacyRowKey(row: CodeRow) {
   if (row.sizeSpecId) return `size-spec:${row.sizeSpecId}`

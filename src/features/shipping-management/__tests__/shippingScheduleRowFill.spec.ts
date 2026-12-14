@@ -18,6 +18,9 @@ vi.mock('../shipmentWeightMappings', () => ({
     byCode: new Map([
       ['A 001', [{ grossPerCarton: 10.5, netPerCarton: 8, date: '', source: '手工' }]],
     ]),
+    sizesByCode: new Map([
+      ['VOLUME-ONLY', [{ dimensions: { cbmPerCarton: 0.2 }, customer: '', perCarton: '' }]],
+    ]),
   }),
 }))
 
@@ -121,6 +124,42 @@ it.each(tradingHouseCases)('edits each $name trading house and brand independent
 })
 
 describe('fill a shipment row by exact contract and filing code', () => {
+  it.each(tradingHouseCases)('fills $name CBM by exact filing code and lets manual totals take precedence', async ({
+    panel, code, contract, draftMock, exportMock, exportLabel,
+  }) => {
+    listScheduleRowsMock.mockResolvedValueOnce(result({ ...cargo, product_code: 'VOLUME-ONLY', cbm: 0.72 }))
+    draftMock?.mockResolvedValueOnce({
+      number: 'W1', taskId: 'plan-1', totals: {},
+      header: { number: 'W1', contractNo: '', tableName: '试单', soNo: 'SO-123', tradeTerm: 'FOB' },
+      lines: [],
+    })
+    exportMock.mockReset().mockResolvedValue({ blob: new Blob(), filename: 'test.xls', number: 'W1' })
+    const wrapper = mount(panel, {
+      props: { factoryId: 'huaxing' }, global: { stubs: { ShippingTruckExportHistory: true } }, attachTo: document.body,
+    })
+    try {
+      await flushPromises()
+      await field(wrapper, `第1行${contract}`).setValue('00012')
+      await field(wrapper, code).setValue('VOLUME-ONLY')
+      await flushPromises()
+      const cbm = field(wrapper, '第1行CBM')
+      expect(cbm.element.placeholder).toBe('2.40')
+      await field(wrapper, '第1行箱数').setValue('6')
+      expect(cbm.element.placeholder).toBe('1.20')
+      await cbm.setValue('1.125')
+      await wrapper.findAll('button').find(button => button.text() === exportLabel)!.trigger('click')
+      await flushPromises()
+      expect(exportMock.mock.calls[0]?.[1].lines[0]).toMatchObject({
+        cartons: 6, cartonDimensions: { cbmPerCarton: 0.2 }, cbmOverride: 1.125,
+      })
+      await cbm.setValue('')
+      expect(cbm.element.value).toBe('')
+      expect(cbm.element.placeholder).toBe('1.20')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('fills the same W217 row on Enter and keeps the carton formulas', async () => {
     listScheduleRowsMock.mockResolvedValueOnce(result(cargo, { ...cargo, contract_no: '12', quantity: 999 }))
     const wrapper = mount(ShippingW217SheetPanel, { props: { factoryId: 'huaxing' } })
@@ -151,7 +190,7 @@ describe('fill a shipment row by exact contract and filing code', () => {
       await code.trigger('input')
       expect(wrapper.get('[aria-label="第1行毛重"]').text()).toBe('126')
       expect(wrapper.get('[aria-label="第1行净重"]').text()).toBe('96')
-      expect(wrapper.get('[aria-label="第1行CBM"]').text()).toBe('1.20')
+      expect(wrapper.get('input[aria-label="第1行CBM"]').attributes('placeholder')).toBe('1.20')
     } finally {
       wrapper.unmount()
     }
@@ -233,7 +272,7 @@ describe('fill a shipment row by exact contract and filing code', () => {
       expect(mockDraft).toHaveBeenCalledExactlyOnceWith('huaxing', 'plan-1')
       expect(wrapper.findAll('tbody input[aria-label$="行合同号"]')).toHaveLength(1)
       expect(rowValues(wrapper)).toEqual(expect.arrayContaining(['00012', 'A 001', 'DECL-001', '192', '12', '126', '96', '0007']))
-      expect(wrapper.get('[aria-label="第1行CBM"]').text()).toBe('1.20')
+      expect(wrapper.get('input[aria-label="第1行CBM"]').attributes('placeholder')).toBe('1.20')
       expect(rowValues(wrapper)).not.toContain('OTHER-ITEM-ON-THE-SAME-TASK')
       expect(wrapper.get('tbody [role="status"]').text()).toBe('已带入工厂排期')
       const declareCode = field(wrapper, declareLabel)

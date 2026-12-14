@@ -74,7 +74,7 @@ def test_loading_workbook_exports_whole_cartons_and_weights(use_template, monkey
     if not use_template:
         monkeypatch.setattr(shipping_loading, 'DK_TEMPLATE', tmp_path / 'missing.xls')
     lines = [
-        {'quantity': 1200, 'coefficient': 26, 'cartons': 46.154, 'grossWeight': 3046.2,
+        {'quantity': 1300, 'coefficient': 26, 'cartons': 46.154, 'grossWeight': 3046.2,
          'netWeight': 2965.4, 'grossPerCarton': 66, 'netPerCarton': 64.25, 'cbm': 2.345, 'brand': '自定义品牌一'},
         {'quantity': 5, 'coefficient': 2, 'grossWeight': 1.5, 'netWeight': 0.49, 'cbm': 0.125, 'brand': '自定义品牌二'},
         {},
@@ -83,13 +83,13 @@ def test_loading_workbook_exports_whole_cartons_and_weights(use_template, monkey
     book = xlrd.open_workbook(file_contents=content, formatting_info=True)
     sheet = book.sheet_by_index(0)
     quantity_col = 5 if use_template else 4
-    assert sheet.row_values(7, quantity_col, quantity_col + 5) == [1200, 46, 3036, 2956, 2.345]
+    assert sheet.row_values(7, quantity_col, quantity_col + 5) == [1300, 46, 3036, 2956, 2.345]
     assert sheet.row_values(8, quantity_col, quantity_col + 5) == [5, 3, 2, 0, 0.125]
     assert sheet.row_values(9, quantity_col + 1, quantity_col + 4) == ['', '', '']
     brand_col = 16 if use_template else 14
     assert sheet.col_values(brand_col, 6, 10) == ['品牌', '自定义品牌一', '自定义品牌二', '']
     total_row = 19 if use_template else 20
-    assert sheet.row_values(total_row, quantity_col, quantity_col + 5) == [1205, 49, 3038, 2956, 2.47]
+    assert sheet.row_values(total_row, quantity_col, quantity_col + 5) == [1305, 49, 3038, 2956, 2.47]
     for row in (6, 7, 8, total_row):
         for col in range(brand_col + 1):
             if sheet.cell_value(row, col) == '':
@@ -107,6 +107,21 @@ def test_loading_workbook_exports_whole_cartons_and_weights(use_template, monkey
     preview, = file_open.workbook_preview('柜货单.xls', content)
     brand = next(cell for row in preview['cells'] for cell in row if cell.get('v') == '自定义品牌一')
     assert (brand['align'], brand['valign']) == ('center', 'middle')
+
+
+def test_loading_workbook_uses_manual_total_cbm_with_or_without_cartons():
+    lines = [
+        {'cartons': 10, 'cartonVolume': 3.534, 'cbmOverride': 1.25},
+        {'cbmOverride': 0.75},
+        {'cartons': 10, 'cartonVolume': 3.534, 'cartonDimensions': {'cartonLength': 50, 'cartonWidth': 40, 'cartonHeight': 30}},
+        {'cartons': 5, 'cbm': 4, 'cartonDimensions': {'cbmPerCarton': 0.08}},
+    ]
+    content = render_xls({'lines': lines})
+    sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
+    assert sheet.col_values(9, 7, 11) == pytest.approx([1.25, 0.75, 0.6, 0.4])
+    assert sheet.cell_value(9, 19) == pytest.approx(0.06 * 35.34)
+    assert sheet.cell_value(10, 19) == pytest.approx(0.08 * 35.34)
+    assert sheet.cell_value(19, 9) == pytest.approx(3)
 
 
 def test_pallet_count_is_not_written_into_exported_xls_or_hq():

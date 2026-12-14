@@ -6,8 +6,18 @@ export function shippingGuideDownloadUrl(factoryId: string) {
 }
 
 export async function openShippingGuide(factoryId: string) {
-  const { data } = await http.post<{ filename: string }>('/shipping/guide/open', null, {
+  const { data } = await http.post<{ filename: string; edit_path: string }>('/shipping/guide/open', null, {
     params: { factory_id: factoryId },
+  })
+  return data
+}
+
+export async function importShippingGuide(factoryId: string, file: File, signal?: AbortSignal) {
+  const body = new FormData()
+  body.append('file', file)
+  const { data } = await http.post<{ filename: string }>('/shipping/guide', body, {
+    params: { factory_id: factoryId },
+    signal,
   })
   return data
 }
@@ -365,7 +375,9 @@ export async function listShippingMailRuns(factoryId: string) {
 }
 
 export interface LoadingLine {
+  cartonDimensions?: import('@/features/shipping-management/cartonDimensions').CartonDimensions | null
   cartonVolume?: number | null
+  cbmOverride?: number | null
   blankAfter?: boolean
   id: string
   tradingCompany: string
@@ -376,6 +388,7 @@ export interface LoadingLine {
   coefficient?: number | null
   quantity: number | null
   cartons: number | null
+  cartonsEdited?: boolean
   grossWeight: number | null
   netWeight: number | null
   cbm: number | null
@@ -675,6 +688,8 @@ export async function exportTruckSheet(factoryId: string, draft: TruckDraft): Pr
 }
 
 export interface BulkTruckLine {
+  cartonDimensions?: LoadingLine['cartonDimensions']
+  cbmOverride?: number | null
   cartonVolume?: number | null
   blankAfter?: boolean
   id: string
@@ -784,6 +799,8 @@ export interface W217Header {
 }
 
 export interface W217Line {
+  cartonDimensions?: LoadingLine['cartonDimensions']
+  cbmOverride?: number | null
   blankAfter?: boolean
   tradingHouse: string
   contract: string

@@ -58,6 +58,7 @@ services:
       - qc-api-data:${QC_DEPARTMENT_DATA_DIR:-/app/backend/data/qc-department/companies}
       - three-d-assets:/app/backend/data/three-d-printing-assets
       - document-assets:/app/backend/data/document-tools
+      - shipping-guide-assets:/app/backend/data/shipping-guides
       - assistant-assets:/app/backend/data/assistant
       - collaboration-assets:/app/backend/data/collaboration-assets
       - image-translation-models:/app/backend/models/image-translation:ro
@@ -111,6 +112,7 @@ volumes:
   postgres-data:
   three-d-assets:
   document-assets:
+  shipping-guide-assets:
   assistant-assets:
   collaboration-assets:
   image-translation-models:

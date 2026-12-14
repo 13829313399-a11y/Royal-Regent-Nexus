@@ -30,7 +30,8 @@ import {
 } from '@/api/shippingMail'
 import type { ShippingScheduleTask } from '@/api/shippingTasks'
 import { productNameForCode } from './productName'
-import { cartonsFromPacking, initializeShipmentVolume, updateShipmentVolume, normalizeShipmentLine, recalculateShipmentWeights, roundShippingNumber, shippingNumber } from './shipmentNumbers'
+import { cartonsFromPacking, editShipmentCartons, initializeShipmentVolume, updateShipmentCartons, updateShipmentVolume, normalizeShipmentLine, recalculateShipmentWeights, roundShippingNumber, shipmentAutomaticCbm, shipmentLineCbm, shippingNumber } from './shipmentNumbers'
+import ShippingCbmInput from './ShippingCbmInput.vue'
 import { commonPackingListHeader, factoryScheduleLineSource, findLoadingProducts, listLoadingSchedules, loadingScheduleLabel as scheduleOptionLabel, matchesLoadingSchedule } from './shippingLoadingSources'
 import ShippingBrandField from './ShippingBrandField.vue'
 import { packingImportVersion, takePackingLines } from './packingImportQueue'
@@ -41,6 +42,7 @@ import ShippingCountryInput from './ShippingCountryInput.vue'
 import { downloadBlob } from './downloadBlob'
 import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
 import { useShippingHistoryDownload } from './useShippingHistoryDownload'
+import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import ShippingWeightOptions from './ShippingWeightOptions.vue'
 import { useShipmentWeightMapping, setShipmentWeights } from './useShipmentWeightMapping'
 import ShippingScheduleRowFeedback from './ShippingScheduleRowFeedback.vue'
@@ -97,7 +99,7 @@ onDeactivated(() => {
 })
 const sheetMessage = ref('')
 const sheetActionId = ref('')
-const { href: sheetDownloadHref, prepareDownload } = useShippingHistoryDownload('loading', () => props.factoryId)
+const { href: sheetDownloadHref, receipt: sheetDownloadReceipt, prepareDownload, clearDownload } = useShippingHistoryDownload('loading', () => props.factoryId)
 const sheetLoading = ref(false)
 const sheetBusy = ref(false)
 const sheetDeleteArmed = ref(false)
@@ -117,6 +119,7 @@ const exceptionForm = reactive({
 
 async function openException(sheet: LoadingSheetRecord) {
   if (sheetBusy.value) return
+  clearDownload()
   sheetActionId.value = ''
   exceptionSheet.value = sheet
   exceptionForm.reason = exceptions.value[sheet.id] || ''
@@ -243,12 +246,14 @@ const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
       ensureTableName()
     }
     const weights = { grossPerCarton: line.grossPerCarton, netPerCarton: line.netPerCarton }
+    const editedCartons = line.cartonsEdited ? line.cartons : null
     const mapped = lineFromSchedule(source)
     Object.assign(line, mapped, {
       id: line.id, filingCode: isHq.value ? source.product_code : line.filingCode, declareCode: source.declareCode,
       pallet: line.pallet, tradingCompany: tradingHouseEdits.fromSchedule(line, mapped.tradingCompany),
       brand: brandEdits.fromSchedule(line, mapped.brand ?? ''),
     })
+    if (editedCartons !== null) updateShipmentCartons(line, editedCartons)
     if (!isHq.value) setShipmentWeights(line, weights)
   },
 })
@@ -263,7 +268,7 @@ const totals = computed(() => {
     cartons: sum('cartons'),
     grossWeight: sum('grossWeight'),
     netWeight: sum('netWeight'),
-    cbm: sum('cbm'),
+    cbm: sheetLines.value.reduce((total, line) => total + (shipmentLineCbm(line) ?? 0), 0),
     pallet: Math.round(sum('pallet') * 1000) / 1000,
   }
 })
@@ -547,7 +552,7 @@ function applyPackingList(lines: ShippingMailLine[], fileName: string) {
     }
   })
   draft.value.lines = [
-    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.cartons != null),
+    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.cartons != null || line.cbmOverride != null || line.cartonDimensions != null),
     ...imported,
   ]
   const shared = commonPackingListHeader(lines)
@@ -628,9 +633,25 @@ function normalizeLine(line: LoadingLine) {
 }
 
 function recalcLine(line: LoadingLine) {
-  line.cartons = roundShippingNumber(cartonsFromPacking(line.quantity, line.coefficient))
-  recalculateShipmentWeights(line)
-  if (!isHq.value) initializeShipmentVolume(line)
+  if (line.cartonsEdited) return
+  const cartons = roundShippingNumber(cartonsFromPacking(line.quantity, line.coefficient))
+  if (isHq.value) {
+    line.cartons = cartons
+    recalculateShipmentWeights(line)
+  } else {
+    updateShipmentCartons(line, cartons)
+  }
+}
+
+function editCartons(line: LoadingLine, event: Event) {
+  editShipmentCartons(line, event)
+  line.cartonsEdited = line.cartons !== null
+}
+
+function finishCartonEdit(line: LoadingLine) {
+  if (isHq.value) return
+  if (line.cartons === null) recalcLine(line)
+  initializeShipmentVolume(line)
 }
 
 async function download() {
@@ -660,6 +681,7 @@ defineExpose({ canExport, exporting, requestExport: download })
 
 async function loadSheets() {
   sheetLoading.value = true
+  clearDownload()
   try {
     sheets.value = await listLoadingSheets(props.factoryId, props.variant === 'hq' ? 'hq' : 'dk')
     const ids = new Set(sheets.value.map((sheet) => sheet.id))
@@ -729,7 +751,7 @@ function markSheetViewed(sheet: LoadingSheetRecord) {
 
 async function runSheetAction(sheet: LoadingSheetRecord, action: string, run: () => Promise<string | void>) {
   if (sheetBusy.value) return
-  sheetDownloadHref.value = ''
+  clearDownload()
   sheetBusy.value = true
   sheetActionId.value = sheet.id
   sheetMessage.value = `正在${action} ${sheet.filename || sheet.number}…`
@@ -797,24 +819,24 @@ function restoreSheetDetailFocus(event: Event) {
 
 function downloadSheet(sheet: LoadingSheetRecord) {
   return runSheetAction(sheet, '下载', async () => {
-    const { factoryId, isCurrent } = prepareDownload(sheet.id)
+    const { factoryId, isCurrent, save } = prepareDownload(sheet.id)
     const { blob, filename } = await downloadLoadingSheet(factoryId, sheet.id)
     if (!isCurrent()) return
-    const result = await downloadBlob(blob, filename || sheet.filename || `${sheet.number}.xls`, 'so', isCurrent)
+    await save(blob, filename || sheet.filename || `${sheet.number}.xls`, 'so')
     if (isCurrent()) markSheetViewed(sheet)
-    return result
   })
 }
 
 function openSheet(sheet: LoadingSheetRecord) {
   if (sheetBusy.value) return
   sheetMessage.value = ''
+  clearDownload()
   return showPreview(sheet, sheet.filename || (sheet.number + '.xls'), () => previewLoadingSheet(props.factoryId, sheet.id), () => markSheetViewed(sheet))
 }
 
 function showRenamedSheet(sheetId: string, filename: string) {
   sheets.value = sheets.value.map(sheet => sheet.id === sheetId ? { ...sheet, filename } : sheet)
-  sheetDownloadHref.value = ''
+  clearDownload()
   sheetActionId.value = sheetId
   sheetMessage.value = `已改名为 ${filename}`
 }
@@ -956,6 +978,10 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
   const merged: LoadingLine[] = []
   const emitted = new Set<string>()
   for (const line of imported) {
+    if (line.cartonsEdited || line.cbmOverride != null) {
+      merged.push(line)
+      continue
+    }
     const matches = byCode.get(lineCode(line)) ?? []
     if (!matches.length) {
       merged.push(brandEdits.retainEdit(line, { ...line, id: newId(), contract: contract || line.contract }))
@@ -968,6 +994,7 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
       emitted.add(key)
       merged.push(brandEdits.retainEdit(line, {
         ...match, id: newId(), contract: match.contract || contract, brand: line.brand || match.brand,
+        ...(matches.length === 1 && line.cartonDimensions !== undefined ? { cartonDimensions: line.cartonDimensions } : {}),
       }))
     }
     if (line.blankAfter && merged.length > groupStart) merged[merged.length - 1]!.blankAfter = true
@@ -1055,7 +1082,7 @@ watch(() => props.initialDraft, async (value) => {
       }
       const contract = (draft.value.header.contractNo || '').trim()
       draft.value.lines = mergeScheduleLines(draft.value.lines, scheduled.lines, contract)
-      draft.value.lines.forEach(normalizeLine)
+      draft.value.lines.filter(line => !line.cartonsEdited).forEach(normalizeLine)
       if (contract && !multiContract) {
         for (const line of draft.value.lines) line.contract = contract
       }
@@ -1295,12 +1322,19 @@ watch(() => props.initialDraft, async (value) => {
                 </td>
                 <td class="px-2 py-1"><input v-model="line.declareCode" :aria-label="`第${index + 1}行走货申报货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1"><input v-model.number="line.quantity" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
-                <td class="px-2 py-1"><input v-model.number="line.cartons" type="number" class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="数量 ÷ 出箱数，四舍五入取整"></td>
+                <td class="px-2 py-1">
+                  <input :value="line.cartons ?? ''" :aria-label="`第${index + 1}行箱数`" type="number" min="0" step="1"
+                    :readonly="isHq" :class="{ 'bg-slate-50': isHq }" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right"
+                    :title="isHq ? '数量 ÷ 出箱数，四舍五入取整' : '填写实箱数，清空后按数量和出箱数计算'"
+                    @focus="!isHq && initializeShipmentVolume(line)" @input="editCartons(line, $event)" @blur="finishCartonEdit(line)">
+                </td>
                 <td class="px-2 py-1"><input v-model.number="line.grossWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="KG/箱毛重 × 件数，四舍五入取整"></td>
                 <td class="px-2 py-1"><input v-model.number="line.netWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="KG/箱净重 × 件数，四舍五入取整"></td>
                 <td class="px-2 py-1">
                   <input v-if="isHq" v-model.number="line.cbm" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right">
-                  <output v-else :aria-label="`第${index + 1}行CBM`" class="block py-1 text-right tabular-nums">{{ line.cbm?.toFixed(2) }}</output>
+                  <ShippingCbmInput v-else v-model="line.cbmOverride" v-model:dimensions="line.cartonDimensions"
+                    :automatic="shipmentAutomaticCbm(line)" :cartons="line.cartons" :row-number="index + 1"
+                    :options="weightMapping.sizes(line)" :loading-sizes="weightMapping.loading.value" />
                 </td>
                 <td class="px-2 py-1"><input v-model="line.category" class="h-7 w-16 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
@@ -1374,7 +1408,10 @@ watch(() => props.initialDraft, async (value) => {
         </div>
       </div>
 
-      <p v-if="sheetMessage && (!sheetActionId || !sheetPanelOpen || !filteredSheets.some(sheet => sheet.id === sheetActionId))" role="status" class="mt-2 text-[11px]" :class="sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
+      <template v-if="!sheetActionId || !sheetPanelOpen || !filteredSheets.some(sheet => sheet.id === sheetActionId)">
+        <ShippingDownloadFeedback v-if="sheetDownloadReceipt" :receipt="sheetDownloadReceipt" class="mt-2" />
+        <p v-else-if="sheetMessage" role="status" class="mt-2 text-[11px]" :class="sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
+      </template>
 
       <template v-if="sheetPanelOpen">
 
@@ -1412,9 +1449,10 @@ watch(() => props.initialDraft, async (value) => {
                 <button type="button" class="max-w-[110px] truncate rounded border border-rose-200 px-1.5 py-0.5 text-[10px] text-rose-600" :aria-disabled="sheetBusy" :title="exceptions[sheet.id] || '异常处理'" @click="openException(sheet)">{{ exceptions[sheet.id] || '异常' }}</button>
               </td>
             </tr>
-            <tr v-if="sheetMessage && sheetActionId === sheet.id">
+            <tr v-if="(sheetDownloadReceipt || sheetMessage) && sheetActionId === sheet.id">
               <td colspan="8" class="px-2 py-1.5 text-right">
-                <p role="status" class="whitespace-normal break-all" :class="sheetBusy ? 'text-slate-600' : sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
+                <ShippingDownloadFeedback v-if="sheetDownloadReceipt" :receipt="sheetDownloadReceipt" />
+                <p v-else role="status" class="whitespace-normal break-all" :class="sheetBusy ? 'text-slate-600' : sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
                 <a v-if="sheetDownloadHref" :href="sheetDownloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
               </td>
             </tr>
@@ -1454,6 +1492,7 @@ watch(() => props.initialDraft, async (value) => {
       can-download
       :download-busy="sheetBusy"
       :status-message="sheetMessage"
+      :download-receipt="sheetDownloadReceipt"
       :browser-download-href="shippingHistoryDownloadUrl('loading', factoryId, preview.record.id)"
       @close="closePreview"
       @download="downloadSheet(preview.record)"

@@ -68,6 +68,32 @@ def test_export_workbook_restores_printed_data(kind, use_template, monkeypatch, 
     assert mismatch.value.status_code == 422
 
 
+@pytest.mark.parametrize('kind', ['dk', 'truck'])
+@pytest.mark.parametrize('use_template', [True, False])
+def test_manual_cbm_survives_reimport_and_reexport(kind, use_template, monkeypatch, tmp_path):
+    if kind == 'dk':
+        render = shipping_loading.render_xls
+        module, template_name = shipping_loading, 'DK_TEMPLATE'
+    else:
+        render = shipping_bulk_truck.render_bulk_xlsx
+        module, template_name = shipping_bulk_truck, 'BULK_TEMPLATE'
+    if not use_template:
+        monkeypatch.setattr(module, template_name, tmp_path / 'missing.xls')
+
+    lines = [
+        {'filingCode': 'A001', 'cartons': 10, 'cartonVolume': 3.534, 'cbmOverride': 1.25},
+        {'filingCode': 'A002', 'cartons': 10, 'cartonVolume': 3.534, 'cbmOverride': 0},
+        {'filingCode': 'A003', 'cartons': 10, 'cartonVolume': 3.534},
+        {'filingCode': 'A004', 'cbmOverride': 0.75},
+    ]
+    draft = {'header': {}, 'lines': lines}
+    for _ in range(2):
+        draft = read_shipment_workbook(render(draft), kind)
+        assert [line['cbm'] for line in draft['lines']] == pytest.approx([1.25, 0, 1, 0.75])
+        assert [line.get('cbmOverride') for line in draft['lines']] == [1.25, 0, None, 0.75]
+        assert [line['cartonVolume'] for line in draft['lines'][:3]] == pytest.approx([3.534] * 3)
+
+
 @pytest.mark.parametrize('table_name', ['客户:早班', ''])
 def test_truck_fallback_can_reexport_a_restored_table_after_changing_vehicle_type(table_name, monkeypatch, tmp_path):
     monkeypatch.setattr(shipping_bulk_truck, 'BULK_TEMPLATE', tmp_path / 'missing.xls')

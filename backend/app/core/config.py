@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     shipping_mail_imap_poll_seconds: int = Field(default=300, ge=30, le=86400)
     shipping_mail_imap_factories: str = "huaxing,huadeng,huakang-a,huakang-b,huakang-d"
     shipping_schedule_import_enabled: bool = False
+    shipping_guide_path: Path | None = None
+    shipping_guide_app_path: Path | None = None
+    shipping_guide_storage_dir: Path = BACKEND_DIR / "data" / "shipping-guides"
+    shipping_guide_edit_dir: Path | None = None
     app_name: str = "Royal Regent Nexus API"
     app_env: str = "development"
     database_url: str = f"sqlite:///{BACKEND_DIR / 'data' / 'royal_regent_nexus.db'}"

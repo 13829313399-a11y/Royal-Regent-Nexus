@@ -11,7 +11,7 @@ from sqlalchemy import select
 from app.models.shipping_mail import ShippingGeneratedDoc
 from app.services import shipping_w217
 from app.services.shipping_mail_service import authorize
-from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, shipping_number
+from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, carton_cbm_from_specification, manual_shipment_cbm, shipment_line_cbm, shipping_number
 from app.services.shipping_supplement import compute_totals
 
 
@@ -67,6 +67,7 @@ def list_truck_sources(db, user, factory_id):
 
 def _line(line, kind, sheet_date, divisor):
     cartons = shipping_number(line.get('cartons'))
+    spec_rate = carton_cbm_from_specification(line.get('cartonDimensions'))
     qty = shipping_number(line.get('quantity'))
     gross_rate = shipping_number(line.get('grossPerCarton'))
     if kind == 'w217':
@@ -78,16 +79,22 @@ def _line(line, kind, sheet_date, divisor):
             product = Decimal(str(cartons)) * Decimal(str(gross_rate))
             gross = int(round(product, 12).to_integral_value(rounding=ROUND_HALF_UP))
         volume = shipping_number(line.get('cartonVolume'))
-        cbm_rate = volume / divisor if volume is not None else None
+        cbm_rate = spec_rate if spec_rate is not None else (volume / divisor if volume is not None else None)
         cbm = cartons * cbm_rate if cartons is not None and cbm_rate is not None else None
     else:
         pack = line.get('coefficient')
         gross = shipping_number(line.get('grossWeight'))
-        cbm = shipping_number(line.get('cbm'))
+        cbm = shipment_line_cbm(line)
         cbm_rate = shipping_number(line.get('cbmPerCarton'))
         cubic_feet = shipping_number(line.get('cartonVolume'))
         if cbm_rate is None and cubic_feet is not None:
             cbm_rate = cubic_feet / CUBIC_FEET_PER_CBM
+        if spec_rate is not None:
+            cbm_rate = spec_rate
+    manual_cbm = manual_shipment_cbm(line)
+    if manual_cbm is not None:
+        cbm = manual_cbm
+        cbm_rate = cbm / cartons if cartons else None
     boards = line.get('boards')
     return {
         'id': uuid4().hex, 'blankAfter': line.get('blankAfter') is True,

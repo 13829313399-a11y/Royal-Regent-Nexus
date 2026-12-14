@@ -40,6 +40,28 @@ def test_printed_truck_cbm_uses_cubic_feet_and_preserves_decimal_totals():
     assert book.format_map[total_style.format_key].format_str == '0.00'
 
 
+@pytest.mark.parametrize('use_template', [True, False])
+def test_truck_workbook_uses_manual_total_cbm_and_preserves_automatic_rows(use_template, monkeypatch, tmp_path):
+    if not use_template:
+        monkeypatch.setattr(shipping_bulk_truck, 'BULK_TEMPLATE', tmp_path / 'missing.xls')
+    content = render_bulk_xlsx({'lines': [
+        {'cartons': 10, 'cartonVolume': 3.534, 'cbmOverride': 0},
+        {'cbmOverride': 1.25},
+        {'cartons': 10, 'cartonVolume': 3.534, 'cartonDimensions': {'cartonLength': 50, 'cartonWidth': 40, 'cartonHeight': 30}},
+        {'cartons': 5, 'cartonVolume': 4, 'cartonDimensions': {'cbmPerCarton': 0.08}},
+    ]})
+    if use_template:
+        sheet = xlrd.open_workbook(file_contents=content).sheet_by_index(0)
+        values = [sheet.cell_value(row, 11) for row in (6, 7, 8, 9, 19)]
+    else:
+        book = load_workbook(io.BytesIO(content), data_only=True)
+        try:
+            values = [book.active[cell].value for cell in ('K6', 'K7', 'K8', 'K9', 'K10')]
+        finally:
+            book.close()
+    assert values == pytest.approx([0, 1.25, 0.6, 0.4, 2.25])
+
+
 def test_bulk_truck_workbook_uses_supplied_xls_template():
     header = {
         'toNames': ['苏迪', '罗梓良'], 'fromName': '农建壮', 'sheetDate': '2026-10-31',

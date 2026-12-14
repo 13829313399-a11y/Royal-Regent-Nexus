@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { readCartonDimensions } from './cartonDimensions'
 import { newId } from './ids'
 import { computed, nextTick, ref, watch } from 'vue'
 import { Download } from '@lucide/vue'
@@ -74,6 +75,8 @@ function toLine(line: Record<string, unknown>): LoadingLine {
     netWeight: line.netWeight == null ? null : Number(line.netWeight),
     cartonVolume: line.cartonVolume == null ? null : Number(line.cartonVolume),
     cbm: line.cbm == null ? null : Number(line.cbm),
+    cartonDimensions: readCartonDimensions(line.cartonDimensions),
+    ...(line.cbmOverride == null ? {} : { cbmOverride: Number(line.cbmOverride) }),
     category: text(line.category) || '塑胶',
     grossPerCarton: line.grossPerCarton == null ? null : Number(line.grossPerCarton),
     netPerCarton: line.netPerCarton == null ? null : Number(line.netPerCarton),

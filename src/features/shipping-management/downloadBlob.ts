@@ -23,7 +23,11 @@ const shippingModuleFolders = {
   supplement: '补料',
   codeMapping: '货号映射',
 } as const
-type ShippingDownloadModule = keyof typeof shippingModuleFolders
+export type ShippingDownloadModule = keyof typeof shippingModuleFolders
+export type ShippingDownloadReceipt = {
+  message: string
+  path: string | null
+}
 
 const directory = shallowRef<ShippingDownloadDirectory>()
 export const shippingDownloadFolderName = computed(() => directory.value ? archiveFolderLabel(directory.value) : '')
@@ -156,7 +160,7 @@ export function validateShippingDownload(blob: Blob) {
   }
 }
 
-export async function downloadBlob(blob: Blob, filename: string, module?: ShippingDownloadModule, isCurrent?: () => boolean): Promise<string> {
+export async function saveShippingDownload(blob: Blob, filename: string, module?: ShippingDownloadModule, isCurrent?: () => boolean): Promise<ShippingDownloadReceipt> {
   validateShippingDownload(blob)
   const generation = getAuthenticationGeneration()
   const verifyContext = () => {
@@ -181,7 +185,8 @@ export async function downloadBlob(blob: Blob, filename: string, module?: Shippi
         target = await target.getDirectoryHandle(subfolder, { create: true })
       }
       const saved = await writeToFolder(target, filename, blob, verifyContext)
-      return '已保存到 ' + [archiveLabel, ...subfolders].join('/') + ' · ' + saved
+      const path = [archiveLabel, ...subfolders].join('/')
+      return { message: '已保存到 ' + path + ' · ' + saved, path: path + '/' + saved }
     }
     try {
       const write = pendingWrite.then(() => navigator.locks
@@ -192,11 +197,15 @@ export async function downloadBlob(blob: Blob, filename: string, module?: Shippi
     } catch {
       verifyContext()
       startBrowserDownload(blob, filename)
-      return '无法保存到 ' + archiveLabel + '，已开始使用浏览器下载 ' + filename
+      return { message: '无法保存到 ' + archiveLabel + '，已开始使用浏览器下载 ' + filename, path: null }
     }
   }
   startBrowserDownload(blob, filename)
-  return '已开始下载 ' + filename
+  return { message: '已开始下载 ' + filename, path: null }
+}
+
+export async function downloadBlob(blob: Blob, filename: string, module?: ShippingDownloadModule, isCurrent?: () => boolean): Promise<string> {
+  return (await saveShippingDownload(blob, filename, module, isCurrent)).message
 }
 
 function startBrowserDownload(blob: Blob, filename: string) {

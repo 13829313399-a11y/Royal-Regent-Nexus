@@ -129,6 +129,25 @@ def test_w217_displays_calculated_lines_and_totals_without_recalculation(divisor
         assert cells[11][10] == f'{first_cbm + second_cbm:.2f}'
 
 
+def test_w217_manual_cbm_survives_workbook_export_and_import():
+    draft = shipping_w217.W217Draft(lines=[
+        shipping_w217.W217Line(filingCode='A001', cartons=10, cartonVolume=3.534, cbmOverride=1.125),
+        shipping_w217.W217Line(
+            filingCode='A002', cartons=10, cartonVolume=3.534,
+            cartonDimensions={'cartonLength': 50, 'cartonWidth': 40, 'cartonHeight': 30},
+        ),
+        shipping_w217.W217Line(filingCode='A003', cartons=5, cartonDimensions={'cbmPerCarton': 0.08}),
+    ])
+    content = shipping_w217.render_workbook(draft)
+    book = load_workbook(BytesIO(content), data_only=True)
+    try:
+        assert [book.active[cell].value for cell in ('K6', 'K7', 'K8', 'K12')] == pytest.approx([1.125, 0.6, 0.4, 2.125])
+    finally:
+        book.close()
+    restored = shipping_w217.parse_workbook(content, restore_export=True)
+    assert [line.cbmOverride for line in restored.lines] == [1.125, None, None]
+
+
 def test_w217_expands_detail_area_and_preserves_shifted_footer_and_formulas():
     draft = shipping_w217.parse_workbook(_source_workbook())
     draft.lines.pop(0)
