@@ -198,6 +198,7 @@ export interface InternalQuoteRr2CostSummary {
   rmbPurchaseCostHkd: number
   totalDeductionHkd: number
   afterDeductionCostHkd: number
+  afterDeductionProfitHkd?: number
   shippingPricing: {
     enabled: boolean
     freightEnabled: boolean

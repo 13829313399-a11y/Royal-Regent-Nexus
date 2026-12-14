@@ -17,6 +17,9 @@ from sqlalchemy.orm import Session, object_session
 from app.core.time import business_today
 from app.services.transaction_lock import lock_transaction
 from app.services.internal_quote_metrics import first_output_metrics
+from app.services.internal_quote_tax import (
+    purchase_deduction_rate, purchase_tax_percent, sewing_deduction_rate, tax_point_text,
+)
 from app.services.internal_quote_document import document_archive, document_versions, lock_documents, ensure_not_archived
 
 from app.models.auth import AuthUser, AuthUserRole, EmployeeProfile, SystemNotification
@@ -1348,6 +1351,7 @@ def _rr2_cost_summary(
         for line in lines("sales", "customer_supplied_material")
     ]
     engineering_payload = payload("engineering")
+    sales_has_packaging_materials = _sales_owns_packaging_material_cost(sales_payload)
     engineering_lines = lines("engineering", "material")
     engineering_materials = engineering_payload.get("materials", [])
     engineering_materials = engineering_materials if isinstance(engineering_materials, list) else []
@@ -1362,6 +1366,9 @@ def _rr2_cost_summary(
         "其他外购": Decimal("0"),
     }
     hardware_motor = Decimal("0")
+    # Cost categories and tax points are independent. A single category can
+    # contain zero-rated lines and several different positive rates.
+    purchase_by_tax: dict[Decimal, Decimal] = defaultdict(Decimal)
     for index, line in enumerate(engineering_lines):
         source = engineering_materials[index] if index < len(engineering_materials) and isinstance(engineering_materials[index], dict) else {}
         amount = _summary_decimal(line.get("amount_hkd"))
@@ -1371,8 +1378,11 @@ def _rr2_cost_summary(
         if category == "hardware":
             if text_matches(name, r"马达|motor"):
                 hardware_motor += amount
+        elif category == "packaging" and sales_has_packaging_materials:
+            continue
         elif auxiliary_category in categorized:
             categorized[auxiliary_category] += amount
+            purchase_by_tax[purchase_tax_percent(line)] += amount
 
     for line in lines("sales", "packaging_material"):
         amount = _summary_decimal(line.get("amount_hkd"))
@@ -1384,6 +1394,7 @@ def _rr2_cost_summary(
             "other_purchase": "其他外购",
         }.get(category, "其他外购")
         categorized[mapped] += amount
+        purchase_by_tax[purchase_tax_percent(line)] += amount
     # These automatic JustPlay packing costs already enter the product price.
     # Include them in management costs too, but retain their non-refundable basis.
     fixed_packaging_cost = sum((
@@ -1573,7 +1584,6 @@ def _rr2_cost_summary(
     molding_surcharge = (molding_material + injection_labor) * Decimal("0.05") if edu else Decimal("0")
     shipping_floor = factory_price + additional_tax + molding_surcharge
     sales_has_cartons = bool(sales_payload.get("cartons"))
-    sales_has_packaging_materials = _sales_owns_packaging_material_cost(sales_payload)
     section_labels = {
         "engineering": "工程采购",
         "electronic": "电子",
@@ -1662,6 +1672,9 @@ def _rr2_cost_summary(
             })
             continue
         allocation_factor = target / candidate_total if candidate_total else Decimal("1")
+        # The section total and each line are independently rounded to four
+        # places. Such differences do not change a supplier's unit price.
+        rounding_only = abs(target - candidate_total) <= Decimal("0.00005") * (len(candidates) + 1)
         for line, amount in candidates:
             label = str(line.get("group") or line.get("item") or line.get("process") or section_labels[section_code]).strip()
             entry: dict[str, object] = {
@@ -1684,8 +1697,11 @@ def _rr2_cost_summary(
                     else None
                 ),
             }
+            if line.get("kind") in {"material", "packaging_material"} and rounding_only:
+                entry["formula_allocation_factor"] = "1.0000"
             for field in (
                 "quote_amount_adopted",
+                "tax_rate_percent",
                 "source_path",
                 "original_amount_hkd_pcs",
                 "process",
@@ -1979,13 +1995,14 @@ def _rr2_cost_summary(
 
     tax_13_cost = (
         t1_values["hardware"] + t1_values["motor"]
-        + t2_values["color_box"] + t2_values["battery"] + t2_values["libao"]
-        + t2_values["other_buy"] - customer_supplied_hkd - fixed_packaging_cost
-        + t3_values["paint_material"] + t1_values["glue_bag"]
+        + t3_values["paint_material"] + purchase_by_tax[13]
     )
     tax_rates = snapshot.get("tax_rates", {})
     tax_rates = tax_rates if isinstance(tax_rates, dict) else {}
-    from app.services.internal_quote_tax import sewing_deduction_rate
+
+    def purchase_rate(points: int | Decimal) -> Decimal:
+        return purchase_deduction_rate(tax_rates, Decimal(points)) * 100
+
     hair_rate = sewing_deduction_rate(snapshot, "sewing_hair", factory_id)
     cloth_rate = sewing_deduction_rate(snapshot, "sewing_clothes", factory_id)
     tax_specs = (
@@ -1994,7 +2011,7 @@ def _rr2_cost_summary(
         # Carton is carried as a cost category only.  It is intentionally
         # excluded from tax deduction in the authoritative summary.
         ("carton", "纸箱类", t2_values["carton"], None),
-        ("tax1", "含税1%", t2_values["plating"], _summary_decimal(tax_rates.get("tax_1_percent"), "0.0099") * 100),
+        ("tax1", "含税1%", purchase_by_tax[1], purchase_rate(1)),
         ("slush3", "搪胶", t1_values["slush"], None),
         ("sewhair13", "车发类13%" if hair_rate is not None else "车发", t1_values["sewing_hair"], None if hair_rate is None else hair_rate * 100),
         (
@@ -2003,9 +2020,13 @@ def _rr2_cost_summary(
             sewing_clothes_material,
             None if cloth_rate is None else cloth_rate * 100,
         ),
-        ("suction6", "吸塑类6%", t1_values["suction"], _summary_decimal(tax_rates.get("blister"), "0.06") * 100),
+        ("suction6", "含税6%", purchase_by_tax[6], purchase_rate(6)),
         ("freight9", "运费类9%", t2_values["freight"], _summary_decimal(tax_rates.get("freight_tax_9"), "0.0826") * 100),
-        ("tax13b", "含税13%类", tax_13_cost, _summary_decimal(tax_rates.get("tax_13_percent"), "0.115") * 100),
+        ("tax13b", "含税13%类", tax_13_cost, purchase_rate(13)),
+        *((f"purchase_tax_{tax_point_text(points)}", f"含税{tax_point_text(points)}%",
+           amount, purchase_rate(points))
+          for points, amount in sorted(purchase_by_tax.items())
+          if points not in (0, 1, 6, 13) and amount),
     )
     tax_rows: list[dict[str, object]] = []
     total_deduction = Decimal("0")
@@ -2095,6 +2116,7 @@ def _rr2_cost_summary(
         "t2": t2_rows,
         "t3": t3_rows,
         "t4": tax_rows,
+        "purchase_tax_basis": "line",
         "raw_injection_labor_hkd": decimal_text(injection_labor),
         "molding_material_breakdown": {
             "total_hkd": decimal_text(molding_material),
@@ -2112,6 +2134,7 @@ def _rr2_cost_summary(
             ),
             "total_deduction_hkd": decimal_text(total_deduction),
             "after_deduction_cost_hkd": decimal_text(after_deduction),
+            "after_deduction_profit_hkd": decimal_text(base_price - after_deduction),
         },
         "shipping_pricing": {
             "enabled": freight_enabled,

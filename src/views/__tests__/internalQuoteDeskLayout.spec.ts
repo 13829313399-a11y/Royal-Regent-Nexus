@@ -235,7 +235,7 @@ describe('internal quote desk frontend layout', () => {
     expect(summarySource).toContain('@saved="quoteStore.refreshAfterMutation(quote.id)"')
     expect(summarySource).toContain('请先保存表格修改，再继续输出。')
     for (const text of ['等待第二名业务主管复核', '另一名业务主管批准放行', '最终提交人与最终放行人不得相同']) expect(summarySource).not.toContain(text)
-    for (const text of ['含税13%类成本', '人工类13%', '纸箱类', '含税1%', '"slush3", "搪胶"', '"车发类13%" if hair_rate is not None else "车发"', '"车衣材料13%" if cloth_rate is not None else "车衣"', '吸塑类6%', '运费类9%', '含税13%类']) expect(backendSummarySource).toContain(text)
+    for (const text of ['含税13%类成本', '人工类13%', '纸箱类', '含税1%', '"slush3", "搪胶"', '"车发类13%" if hair_rate is not None else "车发"', '"车衣材料13%" if cloth_rate is not None else "车衣"', '含税6%', 'purchase_tax_', '运费类9%', '含税13%类']) expect(backendSummarySource).toContain(text)
     expect(summarySource).not.toContain('减税额 = 金额 × 税率')
     expect(summarySource).not.toContain('<th>项目</th>')
     for (const text of ['rr2T1Fields', 'rr2T2Fields', 'rr2T3Fields', 'rr2T4Fields', "['glue_bag', '胶袋']", "['misc', '杂项']", "['total_cost', '总成本'", "['tax13b', '含税13%类'"]) expect(storeSource).toContain(text)
