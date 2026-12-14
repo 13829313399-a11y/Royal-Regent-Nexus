@@ -28,7 +28,7 @@ async function phone(userAgent, pending=[]) {
   };
   Object.assign(w,{$,app:$('app'),sheet:$('sheet'),rows:[row],resultValues:['PASS','FAIL','PENDING','LG'],
     maxPhotoBytes:10*1024*1024,newPhotoId:()=> 'fixture-id',escapeHtml:x=>String(x),icon:()=>'',renderList:()=>{},
-    releasePhotoUrls:()=>{},closeSheet:()=>$('sheet').close(),
+    photoUrl:photo=>w.URL.createObjectURL(photo.blob),releasePhotoUrls:()=>{},closeSheet:()=>$('sheet').close(),
     showSheet:(title,html)=>{ $('sheet-content').innerHTML=html;$('sheet').showModal(); },
     showPhoto:()=>{ $('sheet-content').innerHTML='<div class="photo-markup-stage"></div>';$('sheet').showModal(); },
     db:{transaction(){
@@ -50,6 +50,37 @@ async function phone(userAgent, pending=[]) {
     await camera.onchange({currentTarget:camera});
   };
   return {w,doc,row,jobs,shoot,downloads:()=>downloads,close:()=>dom.window.close()};
+}
+
+for(const preview of [true,false]){
+  test(`标注初始化失败，${preview?'仍可预览':'预览也失败'}时保留本单照片，确认后仅入队一次`,async()=>{
+    const p=await phone(android);
+    try{
+      const {w,doc,jobs}=p;
+      w.showPhoto=()=>{throw Error('editor unavailable');};
+      if(!preview)w.URL.createObjectURL=()=>{throw Error('preview unavailable');};
+      await p.shoot();
+      const file=doc.querySelector('#inspector-camera').files[0];
+      assert.equal(w.ui.mode,'edit');
+      assert.equal(!!doc.querySelector('.photo-markup-stage img'),preview);
+      assert.match(doc.querySelector('#sheet-content [role=status]').textContent,/保存原照片/);
+      assert.equal(jobs.size,0);
+      assert.equal(w.ui.hasDraft,true);
+      doc.querySelector('[data-choice="FAIL"]').click();
+      w.sheet.close();
+      w.ui.start({...p.row,id:'another'},false);
+      assert.ok(w.sheet.open);
+      const finish=doc.querySelector('[data-finish]');
+      finish.click();finish.click();
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(jobs.size,1);
+      const [job]=jobs.values();
+      assert.equal(job.blob,file);
+      assert.equal(job.entry,p.row.id);
+      assert.equal(job.result,'FAIL');
+      assert.equal(w.ui.hasDraft,false);
+    }finally{p.close();}
+  });
 }
 
 test('保留已关闭任务的草稿后，仍能处理另一单的判定冲突',async()=>{
