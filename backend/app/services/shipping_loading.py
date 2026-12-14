@@ -27,7 +27,7 @@ from app.services.shipping_mail_service import authorize, task_fields
 from app.services.transaction_lock import lock_transaction
 from app.services.xls_formula import XlsFormula, write_xls_value
 from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots
-from app.services.shipping_sheet_numbers import normalize_shipment_line, normalize_shipment_volume, shipping_number, xls_cbm
+from app.services.shipping_sheet_numbers import normalize_shipment_line, normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm
 
 SHIPPER = '华兴玩具制品（河源）有限公司'
 PREPARERS = ('农建壮', '小美')
@@ -135,14 +135,13 @@ def _line_from_item(item: dict, fields: dict) -> dict:
 
 def compute_totals(lines: list[dict]) -> dict:
     def total(key: str) -> float:
-        value = sum(_number(line.get(key)) or 0 for line in lines)
-        return value if key == 'cbm' else round(value, 3)
+        return round(sum(_number(line.get(key)) or 0 for line in lines), 3)
     return {
         'quantity': total('quantity'),
         'cartons': total('cartons'),
         'grossWeight': total('grossWeight'),
         'netWeight': total('netWeight'),
-        'cbm': total('cbm'),
+        'cbm': sum(shipment_line_cbm(line) or 0 for line in lines),
     }
 
 
@@ -531,7 +530,7 @@ def _render_template(payload: dict) -> bytes:
             )
         for col, value in enumerate(values):
             write(row, col, value, style_row=style_row, detail=True)
-        sheet.write(row, 19, line.get('cartonVolume'))
+        sheet.write(row, 19, shipment_carton_volume(line))
 
     write(15, 6, f'车牌:{header.get("plate") or ""}')
     write(16, 4, header.get('photoNote') or '注:要照相')
@@ -685,7 +684,7 @@ def _render_built(payload: dict) -> bytes:
         for col, value in enumerate(values):
             if value is not None:
                 put(row, col, value, detail_style, detail=True)
-        sheet.write(row, 19, line.get('cartonVolume'))
+        sheet.write(row, 19, shipment_carton_volume(line))
 
     put(20, 3, '合计', bold)
     for col, key in ((5, 'cartons'), (6, 'grossWeight'), (7, 'netWeight')):

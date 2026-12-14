@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -86,22 +86,57 @@ describe('shipping order management workspace', () => {
     replaceMock.mockReset()
   })
 
-  it('downloads the guide for readers and opens the editable original once for local writers', async () => {
+  it('downloads the guide for readers and opens an edit copy for local writers', async () => {
     const { wrapper } = mountView('huaxing')
     expect(wrapper.get('a[title="下载最新版船务指南"]').attributes('href')).toContain('/shipping/guide?factory_id=huaxing')
+    expect(wrapper.find('button[aria-label="船务指南文件操作"]').exists()).toBe(false)
     useAuthStore().$patch({ permissions: ['shipping:read', 'shipping:write'], factoryScopes: ['huaxing'] })
     await nextTick()
-    const result = deferred<{ filename: string }>()
+    const result = deferred<{ filename: string; edit_path: string }>()
     const open = vi.spyOn(shippingMailApi, 'openShippingGuide').mockReturnValueOnce(result.promise)
     const button = wrapper.get('button[title*="打开船务指南"]')
     await button.trigger('click')
     expect(button.attributes('disabled')).toBeDefined()
     expect(open).toHaveBeenCalledExactlyOnceWith('huaxing')
-    result.resolve({ filename: '船务指南.ppt' })
+    const editPath = 'C:/Users/Admin/Downloads/船务指南编辑/huaxing/船务指南-编辑-示例.ppt'
+    result.resolve({ filename: '船务指南.ppt', edit_path: editPath })
     await flushPromises()
     expect(wrapper.get('[role="status"]').text()).toContain('Ctrl+S')
     expect(button.attributes('disabled')).toBeUndefined()
+    open.mockRejectedValueOnce(new Error('无法打开船务指南'))
+    await button.trigger('click')
+    await flushPromises()
+    const popover = new DOMWrapper(document.body).get('[aria-label="船务指南文件操作"][data-slot="popover-content"]')
+    expect(popover.get('code').text()).toBe(editPath)
+    const alert = popover.get('[role="alert"]')
+    expect(alert.text()).toContain('无法打开船务指南')
+    expect(popover.get('a').attributes('href')).toContain('/shipping/guide?factory_id=huaxing')
+    open.mockRestore()
     wrapper.unmount()
+  })
+
+  it('downloads a guide copy and imports the saved file only after submitting', async () => {
+    const { wrapper } = mountView('huaxing')
+    useAuthStore().$patch({ permissions: ['shipping:read', 'shipping:write'], factoryScopes: ['huaxing'] })
+    await nextTick()
+    const upload = vi.spyOn(shippingMailApi, 'importShippingGuide').mockResolvedValue({ filename: '新版船务指南.pptx' })
+    try {
+      await wrapper.get('button[aria-label="船务指南文件操作"]').trigger('click')
+      const popover = new DOMWrapper(document.body).get('[aria-label="船务指南文件操作"][data-slot="popover-content"]')
+      expect(popover.get('a').attributes('href')).toContain('/shipping/guide?factory_id=huaxing')
+      const input = popover.get<HTMLInputElement>('input[type="file"]')
+      const file = new File(['updated'], '新版船务指南.pptx')
+      Object.defineProperty(input.element, 'files', { value: [file] })
+      await input.trigger('change')
+      expect(upload).not.toHaveBeenCalled()
+      await popover.get('form').trigger('submit')
+      await flushPromises()
+      expect(upload).toHaveBeenCalledExactlyOnceWith('huaxing', file, expect.any(AbortSignal))
+      expect(wrapper.get('[role="status"]').text()).toContain('已将《新版船务指南.pptx》保存为当前厂区的船务指南')
+    } finally {
+      wrapper.unmount()
+      upload.mockRestore()
+    }
   })
 
   it('opens the email import page by default with upload, mailbox and record blocks', async () => {
@@ -580,13 +615,13 @@ describe('shipping order management workspace', () => {
       }
       if (sheet === 'w217') {
         expect(wDraft).toHaveBeenCalledExactlyOnceWith(factory)
-        expect(wrapper.get('output[aria-label="第1行CBM"]').text()).toBe('0.60')
+        expect(editor.get('input[aria-label="第1行CBM"]').attributes('placeholder')).toBe('0.60')
         const cartons = wrapper.get('input[aria-label="第2行箱数"]')
         expect(cartons.attributes('aria-invalid')).toBe('true')
         await cartons.setValue('3')
         expect(wrapper.get('output[aria-label="第2行毛重"]').text()).toBe('12')
         expect(wrapper.get('output[aria-label="第2行净重"]').text()).toBe('9')
-        expect(wrapper.get('output[aria-label="第2行CBM"]').text()).toBe('0.60')
+        expect(editor.get('input[aria-label="第2行CBM"]').attributes('placeholder')).toBe('0.60')
       }
       const titleLabel = editor.findAll('label').find(label => label.text().trim() === '表格名称')!
       const titleFor = titleLabel.attributes('for')

@@ -3,6 +3,8 @@ import { computed, nextTick, onMounted, ref, watch, type CSSProperties } from 'v
 import { Download, FileSpreadsheet, X } from '@lucide/vue'
 import { FocusScope } from 'reka-ui'
 import type { WorkbookPreviewCell, WorkbookPreviewSheet } from '@/api/shippingMail'
+import type { ShippingDownloadReceipt } from './downloadBlob'
+import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 
 const props = defineProps<{
   filename: string
@@ -12,6 +14,7 @@ const props = defineProps<{
   browserDownloadHref?: string
   downloadBusy?: boolean
   statusMessage?: string
+  downloadReceipt?: ShippingDownloadReceipt
   loading?: boolean
   previewError?: string
   previewNote?: string
@@ -164,7 +167,8 @@ function cellStyle(cell: WorkbookPreviewCell, row: WorkbookPreviewCell[], index:
       </div>
 
       <div class="min-h-[240px] flex-1 overflow-auto bg-slate-100/80 p-4">
-        <p v-if="statusMessage" role="status" class="mb-2 text-[12px] text-slate-600">{{ statusMessage }}</p>
+        <ShippingDownloadFeedback v-if="downloadReceipt" :receipt="downloadReceipt" class="mb-2" />
+        <p v-else-if="statusMessage" role="status" class="mb-2 text-[12px] text-slate-600">{{ statusMessage }}</p>
         <p v-if="currentSheet?.truncated" role="status" class="mb-2 rounded bg-amber-50 px-3 py-2 text-xs text-amber-900">
           此工作表共 {{ currentSheet.totalRows }} 行、{{ currentSheet.totalColumns }} 列，网页显示部分内容。{{ canDownload ? '下载原文件可查看完整表格。' : '' }}
         </p>
@@ -211,7 +215,7 @@ function cellStyle(cell: WorkbookPreviewCell, row: WorkbookPreviewCell[], index:
             </tr>
           </tbody>
         </table>
-        <p v-else-if="!statusMessage" class="py-8 text-center text-[12px] text-slate-400">当前表格没有可预览的内容。</p>
+        <p v-else-if="!statusMessage && !downloadReceipt" class="py-8 text-center text-[12px] text-slate-400">当前表格没有可预览的内容。</p>
       </div>
     </section>
   </div>

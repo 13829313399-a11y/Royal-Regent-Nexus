@@ -1,6 +1,7 @@
 import type { W217Line } from '@/api/shippingMail'
 import { formatBusinessDate } from '@/lib/dateTime'
 import { CUBIC_FEET_PER_CBM, cartonsFromPacking, roundShippingNumber, shippingNumber } from './shipmentNumbers'
+import { readCartonDimensions } from './cartonDimensions'
 
 export type W217MailSource = {
   taskId: string
@@ -86,6 +87,8 @@ export function w217SourceLine(
   const rawCartons = measure(item.cartons, item.carton_count) ?? cartonsFromPacking(rawQuantity, coefficient)
   const grossWeight = measure(item.grossWeight, item.gross_weight)
   const netWeight = measure(item.netWeight, item.net_weight)
+  const cbmOverride = measure(item.cbmOverride)
+  const cartonDimensions = readCartonDimensions(item.cartonDimensions)
   const cartons = roundShippingNumber(rawCartons)
   const originalTotals = {
     grossWeight: measure(details.grossWeight, grossWeight),
@@ -113,6 +116,8 @@ export function w217SourceLine(
     grossPerCarton: null,
     netPerCarton: null,
     cartonVolume: measure(item.cartonVolume) ?? w217CartonVolume(originalTotals, cartons, divisor),
+    ...(cartonDimensions === undefined ? {} : { cartonDimensions }),
+    ...(cbmOverride === null ? {} : { cbmOverride }),
     brand: firstText(details.brand, item.brand, item.brandName, item.brand_name, defaults.brand),
     so: firstText(details.so, item.so, item.so_number, item.soNo, item.booking_no, item.bookingNo, defaults.so),
     po: firstText(item.po, item.customer_po, item.cartonMark, item.poNo, defaults.po),
@@ -149,6 +154,8 @@ export function reconcileW217MailLines(imported: W217SourceRow[], scheduled: W21
     return {
       ...match,
       blankAfter: line.blankAfter ?? match.blankAfter,
+      ...(line.cbmOverride == null ? {} : { cbmOverride: line.cbmOverride }),
+      ...(line.cartonDimensions === undefined ? {} : { cartonDimensions: line.cartonDimensions }),
       declareCode: line.declareCode || match.declareCode,
       tradingHouse: match.tradingHouse || line.tradingHouse,
       boards: match.boards ?? line.boards,

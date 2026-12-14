@@ -9,10 +9,12 @@ import { formatBusinessDate } from '@/lib/dateTime'
 
 import codeMappingTemplateUrl from './assets/code-mapping-template.xlsx?url'
 import { isShippingFactory, shippingFactoryProfiles } from './contracts'
-import { downloadBlob } from './downloadBlob'
+import { saveShippingDownload, type ShippingDownloadReceipt } from './downloadBlob'
 import { CUBIC_FEET_PER_CBM } from './shipmentNumbers'
+import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import ShippingMappingPreview from './ShippingMappingPreview.vue'
 import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, mappingDimensionFields as dimensionFields, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
+import { centimetersFromInches as cartonCentimetersFromInches, formatCartonCentimeters } from './cartonDimensions'
 
 const props = defineProps<{ factoryId: string }>()
 const emit = defineEmits<{ notify: [message: string] }>()
@@ -30,6 +32,9 @@ const deletedKeys = ref<Set<string>>(new Set(loadDeletedKeys(props.factoryId)))
 const fileInput = ref<HTMLInputElement | null>(null)
 const importingFile = ref(false)
 const exporting = ref(false)
+const downloadingTemplate = ref(false)
+const templateFilename = '货号映射管理-空白计算模板.xlsx'
+const downloadReceipt = shallowRef<{ result: ShippingDownloadReceipt; count?: number }>()
 const exportOpen = ref(false)
 const exportYear = ref<string>(yearOptions[0])
 const exportMonth = ref('')
@@ -46,7 +51,6 @@ const customRows = ref<CodeRow[]>(loadCustomRows(props.factoryId))
 type DimensionField = typeof dimensionFields[number]
 type MappingDimensions = Pick<CodeRow, DimensionField['key' | 'rawKey'] | 'volume' | 'cuft'>
 type DimensionRecord = MappingDimensions & Pick<CodeRow, 'sizeSpecId'>
-const workbookDimensionFormat = new Intl.NumberFormat('en-US', { useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 1 })
 
 function storeMappingData(key: string, records: CodeRow[] | string[]) {
   try {
@@ -242,17 +246,41 @@ function toggleExport(open: boolean) {
   if (open) void loadExportCatalog()
 }
 
-async function exportMappingWorkbook(scope: 'filtered' | 'all') {
-  const mappings = scope === 'all' ? exportRows.value : filteredExportRows.value
-  if (loading.value || exportCatalogLoading.value || exporting.value || !mappings.length) return
+function downloadContext() {
   const factoryId = props.factoryId
   const generation = getAuthenticationGeneration()
-  const isCurrent = () => !disposed && props.factoryId === factoryId && getAuthenticationGeneration() === generation
+  return () => !disposed && props.factoryId === factoryId && getAuthenticationGeneration() === generation
+}
+
+async function downloadTemplate() {
+  if (downloadingTemplate.value || exporting.value) return
+  const isCurrent = downloadContext()
+  downloadingTemplate.value = true
+  downloadReceipt.value = undefined
+  try {
+    const response = await fetch(codeMappingTemplateUrl)
+    if (!response.ok) throw new Error('无法读取下载模板')
+    const blob = await response.blob()
+    if (!isCurrent()) return
+    const result = await saveShippingDownload(blob, templateFilename, 'codeMapping', isCurrent)
+    if (isCurrent()) downloadReceipt.value = { result }
+  } catch (error) {
+    if (isCurrent()) emit('notify', `下载模板失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    downloadingTemplate.value = false
+  }
+}
+
+async function exportMappingWorkbook(scope: 'filtered' | 'all') {
+  const mappings = scope === 'all' ? exportRows.value : filteredExportRows.value
+  if (loading.value || exportCatalogLoading.value || exporting.value || downloadingTemplate.value || !mappings.length) return
+  const isCurrent = downloadContext()
   const period = [exportYear.value, exportMonth.value && `${exportMonth.value}月`].filter(Boolean).join('-')
   const scopeLabel = scope === 'all' ? '全部' : period || '筛选'
   const filename = `货号映射-${factoryName.value}-${scopeLabel}-${formatBusinessDate(new Date().toISOString())}.xlsx`
   exportOpen.value = false
   exporting.value = true
+  downloadReceipt.value = undefined
   try {
     const [response, { createCodeMappingWorkbook }] = await Promise.all([
       fetch(codeMappingTemplateUrl), import('./shippingCodeMappingWorkbook'),
@@ -261,8 +289,8 @@ async function exportMappingWorkbook(scope: 'filtered' | 'all') {
     const template = new Uint8Array(await response.arrayBuffer())
     if (!isCurrent()) return
     const workbook = createCodeMappingWorkbook(template, mappings)
-    const message = await downloadBlob(workbook, filename, 'codeMapping', isCurrent)
-    if (isCurrent()) emit('notify', `${message}（${mappings.length} 条）`)
+    const result = await saveShippingDownload(workbook, filename, 'codeMapping', isCurrent)
+    if (isCurrent()) downloadReceipt.value = { result, count: mappings.length }
   } catch (error) {
     if (isCurrent()) emit('notify', `导出失败：${error instanceof Error ? error.message : String(error)}`)
   } finally {
@@ -372,8 +400,7 @@ function dimensionInputValue(dimensions: MappingDimensions, field: DimensionFiel
 
 function centimetersFromInches(input: string, field: DimensionField) {
   const inches = Number(input)
-  const centimeters = (inches + field.inchAllowance) * 2.54
-  return /^\d*\.?\d+$/.test(input.trim()) && inches > 0 && Number.isFinite(centimeters) ? centimeters : 0
+  return /^\d*\.?\d+$/.test(input.trim()) && inches > 0 ? (cartonCentimetersFromInches(inches, field) ?? 0) : 0
 }
 
 function effectiveCentimeters(dimensions: DimensionRecord, field: DimensionField) {
@@ -387,7 +414,7 @@ function displayCentimeters(dimensions: DimensionRecord, key: DimensionField['ke
   const value = dimensions[key]
   if (!value) return '—'
   const centimeters = Number(value)
-  return dimensions.sizeSpecId && Number.isFinite(centimeters) ? workbookDimensionFormat.format(centimeters) : value
+  return dimensions.sizeSpecId && Number.isFinite(centimeters) ? formatCartonCentimeters(centimeters) : value
 }
 
 function updateDimension(dimensions: DimensionRecord, field: DimensionField, input: string) {
@@ -681,7 +708,7 @@ function applySearch() {
               <button
                 type="button"
                 class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600 disabled:opacity-60"
-                :disabled="loading || exporting"
+                :disabled="loading || exporting || downloadingTemplate"
               >
                 <FileDown class="size-3.5" aria-hidden="true" />{{ exporting ? '导出中…' : '导出文档' }}
                 <ChevronDown class="size-3" aria-hidden="true" />
@@ -725,12 +752,12 @@ function applySearch() {
               <div class="flex flex-wrap justify-end gap-2 border-t border-emerald-100 pt-2.5">
                 <button
                   type="button" class="h-8 rounded-lg border border-emerald-200 px-2.5 font-semibold text-emerald-900 hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600 disabled:opacity-50"
-                  :disabled="exportCatalogLoading || !exportRows.length || exporting"
+                  :disabled="exportCatalogLoading || !exportRows.length || exporting || downloadingTemplate"
                   @click="exportMappingWorkbook('all')"
                 >下载全部</button>
                 <button
                   type="button" class="h-8 rounded-lg bg-emerald-800 px-2.5 font-semibold text-white hover:bg-emerald-900 focus-visible:outline-2 focus-visible:outline-emerald-600 disabled:opacity-50"
-                  :disabled="exportCatalogLoading || !filteredExportRows.length || exporting"
+                  :disabled="exportCatalogLoading || !filteredExportRows.length || exporting || downloadingTemplate"
                   @click="exportMappingWorkbook('filtered')"
                 >下载筛选结果</button>
               </div>
@@ -738,10 +765,12 @@ function applySearch() {
           </Popover>
           <a
             :href="codeMappingTemplateUrl"
-            download="货号映射管理-空白计算模板.xlsx"
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600"
+            :download="templateFilename"
+            :aria-disabled="downloadingTemplate || exporting"
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600 aria-disabled:opacity-60"
+            @click.prevent="downloadTemplate"
           >
-            <Download class="size-3.5" aria-hidden="true" />下载模板
+            <Download class="size-3.5" aria-hidden="true" />{{ downloadingTemplate ? '正在下载…' : '下载模板' }}
           </a>
           <button
             type="button"
@@ -777,6 +806,8 @@ function applySearch() {
         </Select>
       </div>
     </div>
+
+    <ShippingDownloadFeedback v-if="downloadReceipt" :receipt="downloadReceipt.result" :count="downloadReceipt.count" />
 
     <p class="flex items-start gap-2 rounded-lg border border-emerald-100 bg-emerald-50/70 px-3 py-2 text-[11px] leading-5 text-emerald-900/80">
       <Info class="mt-0.5 size-3.5 shrink-0 text-emerald-700" aria-hidden="true" />

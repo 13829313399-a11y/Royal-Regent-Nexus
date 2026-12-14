@@ -18,7 +18,8 @@ import ShippingWeightOptions from './ShippingWeightOptions.vue'
 import { useShipmentWeightMapping } from './useShipmentWeightMapping'
 import ShippingScheduleRowFeedback from './ShippingScheduleRowFeedback.vue'
 import { newId } from './ids'
-import { CUBIC_FEET_PER_CBM, roundShippingNumber, shipmentCbm, shippingNumber } from './shipmentNumbers'
+import { CUBIC_FEET_PER_CBM, roundShippingNumber, shipmentAutomaticCbm, shipmentCbm, shippingNumber } from './shipmentNumbers'
+import ShippingCbmInput from './ShippingCbmInput.vue'
 import { factoryScheduleLineSource, findLoadingProducts } from './shippingLoadingSources'
 import { scheduleRowLookupHint, useFactoryScheduleRowLookup } from './useFactoryScheduleRowLookup'
 import { reconcileW217MailLines, w217CartonVolume, w217MailHeaderFields, w217SourceDefaults, w217SourceLine, type W217MailSource, type W217SourceRow } from './w217SourceLines'
@@ -382,6 +383,9 @@ async function importMailDetails(source: W217MailSource) {
 
 const calculated = computed(() => (draft.value?.lines ?? []).map(line => {
   const cartons = needsCartonCount(line) ? null : roundShippingNumber(line.cartons)
+  const automaticCbm = shipmentAutomaticCbm({
+    cartons, cartonDimensions: line.cartonDimensions, cbm: shipmentCbm(cartons, line.cartonVolume, cbmDivisor.value),
+  })
   const multiply = (rate: number | null) => cartons !== null && rate !== null ? cartons * rate : null
   const wholeWeight = (rate: number | null) => {
     const amount = multiply(rate)
@@ -391,7 +395,7 @@ const calculated = computed(() => (draft.value?.lines ?? []).map(line => {
   return {
     quantity: line.piecesPerCarton === null ? line.quantity : multiply(line.piecesPerCarton),
     cartons, boards: line.boards, gross: wholeWeight(line.grossPerCarton), net: wholeWeight(line.netPerCarton),
-    cbm: shipmentCbm(cartons, line.cartonVolume, cbmDivisor.value),
+    automaticCbm, cbm: line.cbmOverride ?? automaticCbm,
   }
 }))
 const emptyTotals = { quantity: 0, cartons: 0, boards: 0, gross: 0, net: 0, cbm: 0 }
@@ -583,7 +587,7 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
               <th scope="col" class="w-[60px] px-2.5 text-right">箱数</th>
               <th scope="col" class="w-[58px] px-2.5 text-right">毛重</th>
               <th scope="col" class="w-[58px] px-2.5 text-right">净重</th>
-              <th scope="col" class="w-[66px] px-2.5 text-right">CBM</th>
+              <th scope="col" class="w-[96px] px-2.5 text-right">CBM</th>
               <th scope="col" class="w-[72px] px-1.5">出口国家</th>
               <th v-for="field in rates" :key="field.key" scope="col" class="w-[72px] px-1.5">{{ field.label }}</th>
               <th v-for="field in details" :key="field.key" scope="col" class="px-1.5" :class="field.width">{{ field.label }}</th>
@@ -622,7 +626,10 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
                 <td><input :value="line.cartons" type="number" :min="line.sourceTotals ? 1 : 0" step="1" :aria-label="`第${index + 1}行箱数`" :aria-invalid="needsCartonCount(line) ? 'true' : undefined" :class="inputClass" class="text-right tabular-nums" @input="setCartons(line, $event)"></td>
                 <td><output :aria-label="`第${index + 1}行毛重`" title="箱数 × 每箱毛重，四舍五入取整">{{ calculated[index]?.gross }}</output></td>
                 <td><output :aria-label="`第${index + 1}行净重`" title="箱数 × 每箱净重，四舍五入取整">{{ calculated[index]?.net }}</output></td>
-                <td><output :aria-label="`第${index + 1}行CBM`" :title="`箱数 ×（每箱体积 ÷ ${cbmDivisor}）`">{{ calculated[index]?.cbm?.toFixed(2) }}</output></td>
+                <td><ShippingCbmInput v-model="line.cbmOverride" v-model:dimensions="line.cartonDimensions"
+                  :automatic="calculated[index]?.automaticCbm ?? null" :cartons="calculated[index]?.cartons ?? null"
+                  :row-number="index + 1" :divisor="cbmDivisor"
+                  :options="weightMapping.sizes(line)" :loading-sizes="weightMapping.loading.value" /></td>
                 <td><ShippingCountryInput v-model="line.country" :row-number="index + 1" /></td>
                 <td v-for="field in rates" :key="field.key"><input :value="line[field.key]" type="number" min="0" step="any" :aria-label="`第${index + 1}行${field.label}`" :class="inputClass" @input="setRate(line, field, $event)"></td>
                 <td v-for="field in details" :key="field.key"><input v-model="line[field.key]" :aria-label="`第${index + 1}行${field.label}`" :class="inputClass" @input="field.key === 'brand' && brandEdits.markEdited(line)"></td>

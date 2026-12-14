@@ -26,7 +26,7 @@ from app.services.shipping_loading import _style_from_template
 from app.services.xls_formula import XlsFormula, write_xls_value
 from app.services.xlsx_formula import save_with_formula_results
 from app.services.shipping_sheet_layout import center_xlsx_table, copy_xls_with_space, detail_slots
-from app.services.shipping_sheet_numbers import cbm_formula, normalize_shipment_volume, shipping_number, xls_cbm
+from app.services.shipping_sheet_numbers import cbm_formula, manual_shipment_cbm, normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm
 
 TO_NAMES = ('苏迪', '罗梓良')
 FROM_NAME = '农建壮'
@@ -118,9 +118,11 @@ def _line(item: dict, contract: str, so_number: str) -> dict:
 
 def compute_totals(lines: list[dict]) -> dict:
     def total(key: str) -> float:
-        value = sum(_number(line.get(key)) or 0 for line in lines)
-        return value if key == 'cbm' else round(value, 3)
-    return {key: total(key) for key in ('quantity', 'cartons', 'grossWeight', 'netWeight', 'cbm')}
+        return round(sum(_number(line.get(key)) or 0 for line in lines), 3)
+    return {
+        **{key: total(key) for key in ('quantity', 'cartons', 'grossWeight', 'netWeight')},
+        'cbm': sum(shipment_line_cbm(line) or 0 for line in lines),
+    }
 
 
 def _blank_line(so_number: str) -> dict:
@@ -338,7 +340,7 @@ def _render_template(payload: dict) -> bytes:
             )
         for col, value in enumerate(values):
             write(row, col, value, style_row=style_row, detail=True)
-        sheet.write(row, 19, line.get('cartonVolume'))
+        sheet.write(row, 19, shipment_carton_volume(line))
 
     write(11, 13, f"国家：{next((str(line.get('country') or '') for line in lines if line.get('country')), '')}")
     write(12, 13, str(header.get('consolidator') or ''))
@@ -418,19 +420,21 @@ def _render_generated(payload: dict) -> bytes:
     row = 6
     results: dict[str, int | float] = {}
     for seq, line in enumerate(lines, start=1):
+        carton_volume = shipment_carton_volume(line)
+        cbm = shipment_line_cbm(line)
         values = [seq, line.get('tradingHouse'), line.get('contract'), line.get('filingCode'),
                   line.get('declareCode'), line.get('quantity'), line.get('cartons'), line.get('boards'),
-                  line.get('grossWeight'), line.get('netWeight'), line.get('cbm'), line.get('country'),
-                  line.get('grossPerCarton'), line.get('netPerCarton'), line.get('cartonVolume'),
+                  line.get('grossWeight'), line.get('netWeight'), cbm, line.get('country'),
+                  line.get('grossPerCarton'), line.get('netPerCarton'), carton_volume,
                   line.get('brand'), line.get('so'), line.get('po'), line.get('shippingNote'), line.get('remark')]
         for index, value in enumerate(values, start=1):
             put(f'{get_column_letter(index)}{row}', value if value is not None else '')
         if isinstance(line.get('brand'), str):
             sheet[f'P{row}'].data_type = 's'
-        if line.get('cartonVolume') is not None or line.get('cbm') is None:
+        if manual_shipment_cbm(line) is None and (carton_volume is not None or cbm is None):
             put(f'K{row}', '=' + cbm_formula(f'G{row}', f'O{row}'))
-            if line.get('cbm') is not None:
-                results[f'K{row}'] = line['cbm']
+            if cbm is not None:
+                results[f'K{row}'] = cbm
         sheet[f'K{row}'].number_format = '0.00'
         row += 2 if line.get('blankAfter') is True else 1
 

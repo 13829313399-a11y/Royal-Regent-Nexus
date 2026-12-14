@@ -17,6 +17,9 @@ vi.mock('../shipmentWeightMappings', () => ({
     byCode: new Map([
       ['950590-2171173340', [{ grossPerCarton: 66, netPerCarton: 66, date: '', source: '手工' }]],
     ]),
+    sizesByCode: new Map([
+      ['SIZE-001', [{ dimensions: { cartonLength: 50, cartonWidth: 40, cartonHeight: 30 }, customer: '', perCarton: '' }]],
+    ]),
   }),
 }))
 
@@ -314,11 +317,81 @@ describe('ShippingLoadingSheetPanel', () => {
     expect(wrapper.get('tbody tr:last-child').findAll('td').slice(2, 7).map((cell) => cell.text()))
       .toEqual(['1200', '46', '3036', '2956', '2.50'])
 
+    const cartons = wrapper.get<HTMLInputElement>('input[aria-label="第1行箱数"]')
+    expect(cartons.element.readOnly).toBe(false)
+    await cartons.setValue('50')
+    await cartons.setValue('')
+    await cartons.trigger('blur')
+    expect(wholeMeasures()).toEqual(['46', '3036', '2956'])
+    await cartons.setValue('50')
+    await input('数量').setValue('1350')
+    expect(wholeMeasures()).toEqual(['50', '3300', '3213'])
+    expect(wrapper.get('tbody tr:last-child').findAll('td').slice(2, 7).map((cell) => cell.text()))
+      .toEqual(['1350', '50', '3300', '3213', '2.72'])
+
+    const cbm = row.get<HTMLInputElement>('input[aria-label="第1行CBM"]')
+    const totalCbm = () => wrapper.get('tbody tr:last-child').findAll('td')[6]!.text()
+    expect(cbm.element.placeholder).toBe('2.72')
+    await cbm.setValue('0')
+    expect(totalCbm()).toBe('0.00')
+    await cbm.setValue('')
+    expect(totalCbm()).toBe('2.72')
+    await cbm.setValue('5.126')
+    await cartons.setValue('55')
+    expect(totalCbm()).toBe('5.13')
     await wrapper.findAll('button').find((button) => button.text().includes('导出柜货单'))!.trigger('click')
     await flushPromises()
     expect(exportLoadingSheetMock.mock.calls[0]![1].header.tradingCompany).toBe('自定义洋行')
+    const exportedLine = exportLoadingSheetMock.mock.calls[0]![1].lines[0]
+    expect(exportedLine).toMatchObject({
+      quantity: 1350, cartons: 55, cartonsEdited: true, grossWeight: 3630, netWeight: 3534, cbmOverride: 5.126,
+    })
+    expect(exportedLine.cbm).toBeCloseTo(2.5 / 46 * 55, 9)
+    wrapper.unmount()
+  })
+
+  it('uses the exact mapped carton size for the total and keeps it in the export draft', async () => {
+    const initialDraft = {
+      ...SAMPLE_DRAFT, taskId: '', lines: [{
+        ...SAMPLE_DRAFT.lines[0]!, filingCode: 'SIZE-001', cartons: 60,
+      }],
+    }
+    const wrapper = mount(ShippingLoadingSheetPanel, { props: { factoryId: 'huaxing', initialDraft } })
+    await flushPromises()
+    const cbm = wrapper.get<HTMLInputElement>('input[aria-label="第1行CBM"]')
+    expect(cbm.element.placeholder).toBe('3.60')
+    await wrapper.get('input[aria-label="第1行箱数"]').setValue('20')
+    expect(cbm.element.placeholder).toBe('1.20')
+    await wrapper.findAll('button').find(button => button.text().includes('导出柜货单'))!.trigger('click')
+    await flushPromises()
     expect(exportLoadingSheetMock.mock.calls[0]![1].lines[0]).toMatchObject({
-      quantity: 1200, cartons: 46, grossWeight: 3036, netWeight: 2956, cbm: 2.5,
+      cartons: 20, cartonDimensions: { cartonLength: 50, cartonWidth: 40, cartonHeight: 30 },
+    })
+    await wrapper.get('input[aria-label="第1行备案货号"]').setValue('size-001')
+    expect(cbm.element.placeholder).not.toBe('1.20')
+    wrapper.unmount()
+  })
+
+  it('accepts a carton count when an imported row has no count or packing quantity', async () => {
+    const initialDraft = {
+      ...SAMPLE_DRAFT, taskId: '', lines: [{
+        ...SAMPLE_DRAFT.lines[0]!, quantity: 12000, coefficient: null, cartons: null,
+        grossWeight: null, netWeight: null, cbm: 2.5,
+      }],
+    }
+    const wrapper = mount(ShippingLoadingSheetPanel, { props: { factoryId: 'huaxing', initialDraft } })
+    await flushPromises()
+    const cartons = wrapper.get<HTMLInputElement>('input[aria-label="第1行箱数"]')
+    expect(cartons.element.value).toBe('')
+    await cartons.trigger('focus')
+    await cartons.setValue('1')
+    await cartons.setValue('12')
+    await cartons.setValue('120')
+    await cartons.trigger('blur')
+    await wrapper.findAll('button').find(button => button.text().includes('导出柜货单'))!.trigger('click')
+    await flushPromises()
+    expect(exportLoadingSheetMock.mock.calls[0]![1].lines[0]).toMatchObject({
+      quantity: 12000, cartons: 120, grossWeight: 7920, netWeight: 7920, cbm: 2.5,
     })
     wrapper.unmount()
   })

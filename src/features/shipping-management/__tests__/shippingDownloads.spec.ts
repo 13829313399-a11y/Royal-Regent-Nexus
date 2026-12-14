@@ -84,7 +84,10 @@ it.each([
   vi.resetModules()
   downloads = await import('../downloadBlob')
   const blob = new Blob(['sheet'])
-  await expect(downloads.downloadBlob(blob, '出货单.xls', module)).resolves.toBe(`已保存到 Downloads/船务表格/${moduleName}/2027年/01月 · 出货单 (3).xls`)
+  await expect(downloads.saveShippingDownload(blob, '出货单.xls', module)).resolves.toEqual({
+    message: `已保存到 Downloads/船务表格/${moduleName}/2027年/01月 · 出货单 (3).xls`,
+    path: `Downloads/船务表格/${moduleName}/2027年/01月/出货单 (3).xls`,
+  })
   expect(downloads.shippingDownloadFolderName.value).toBe('Downloads/船务表格')
   expect(downloadsFolder.getDirectoryHandle).toHaveBeenCalledWith('船务表格', { create: true })
   expect(shippingFolder.getDirectoryHandle).toHaveBeenCalledExactlyOnceWith(moduleName, { create: true })
@@ -148,7 +151,10 @@ it('falls back to a browser download when the folder permission expires or is re
   await downloads.chooseShippingDownloadFolder()
   const blob = new Blob(['sheet'])
 
-  await expect(downloads.downloadBlob(blob, '补料单.xlsx', 'supplement')).resolves.toContain('已开始使用浏览器下载')
+  await expect(downloads.saveShippingDownload(blob, '补料单.xlsx', 'supplement')).resolves.toEqual({
+    message: '无法保存到 桌面/船务表格，已开始使用浏览器下载 补料单.xlsx',
+    path: null,
+  })
   expect(getFileHandle).not.toHaveBeenCalled()
   expect(click).toHaveBeenCalledOnce()
 

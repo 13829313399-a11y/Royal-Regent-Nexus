@@ -62,6 +62,34 @@ async function readExportWorkbook(blob: Blob) {
   return { parts, xml }
 }
 
+function expectPlainWorkbookGrid(parts: Record<string, Uint8Array>, lastRow: number) {
+  const parser = new DOMParser()
+  const sheet = parser.parseFromString(strFromU8(parts['xl/worksheets/sheet1.xml']!), 'application/xml')
+  const styles = parser.parseFromString(strFromU8(parts['xl/styles.xml']!), 'application/xml')
+  const formats = [...styles.querySelectorAll('cellXfs > xf')]
+  const borders = [...styles.querySelectorAll('borders > border')]
+  const rows = [...sheet.querySelectorAll('sheetData > row')].slice(3)
+  expect(rows).toHaveLength(lastRow - 3)
+  const invalidStyles: string[] = []
+  const columns = 'ABCDEFGHIJKLMNOPQRS'
+  for (const [index, row] of rows.entries()) {
+    const number = index + 4
+    const rowFormat = formats[Number(row.getAttribute('s') ?? 0)]
+    if (rowFormat?.getAttribute('fillId') !== '0') invalidStyles.push(`row ${number}`)
+    const cells = [...row.children]
+    if (cells.map(cell => cell.getAttribute('r')).join(' ') !== [...columns].map(col => `${col}${number}`).join(' ')) {
+      invalidStyles.push(`row ${number} columns`)
+    }
+    for (const cell of cells) {
+      const format = formats[Number(cell.getAttribute('s') ?? 0)]
+      const border = borders[Number(format?.getAttribute('borderId'))]
+      const fullBorder = ['left', 'right', 'top', 'bottom'].every(edge => border?.querySelector(edge)?.getAttribute('style') === 'thin')
+      if (format?.getAttribute('fillId') !== '0' || !fullBorder) invalidStyles.push(cell.getAttribute('r')!)
+    }
+  }
+  expect(invalidStyles).toEqual([])
+}
+
 describe('ShippingCodeMappingPanel columns', () => {
   beforeEach(() => {
     const storage = new Map<string, string>()
@@ -91,7 +119,8 @@ describe('ShippingCodeMappingPanel columns', () => {
     }))
     fetchMappingYearMock.mockResolvedValueOnce([...rows, { ...SAMPLE_ROWS[0], name: '其他货品' }])
     const fetchTemplate = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new Uint8Array(template)))
-    const download = vi.spyOn(shippingDownloads, 'downloadBlob').mockResolvedValue('已开始下载')
+    const path = '下载/船务表格/货号映射/2026年/12月/货号映射-华兴.xlsx'
+    const download = vi.spyOn(shippingDownloads, 'saveShippingDownload').mockResolvedValue({ message: '已保存', path })
     const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' }, attachTo: document.body })
     try {
       await flushPromises()
@@ -108,9 +137,14 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(filename).toMatch(/^货号映射-华兴-2026-\d{4}-\d{2}-\d{2}\.xlsx$/)
       expect(module).toBe('codeMapping')
       expect(isCurrent?.()).toBe(true)
+      const receipt = wrapper.get('[aria-label="下载回执"]')
+      expect(receipt.text()).toContain('94 条')
+      expect(receipt.get('code').text()).toBe(path)
 
       const original = unzipSync(template)
       const { parts: exported, xml } = await readExportWorkbook(blob)
+      expectPlainWorkbookGrid(original, 94)
+      expectPlainWorkbookGrid(exported, 98)
       const sheetPath = 'xl/worksheets/sheet1.xml'
       for (const path of Object.keys(original).filter(path => path !== sheetPath)) {
         expect(Buffer.compare(exported[path]!, original[path]!)).toBe(0)
@@ -123,6 +157,8 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(cell('E4')?.textContent).toBe('8.75')
       expect(cell('S4')?.textContent).toBe('=1+1\nA & B')
       expect(cell('S4')?.querySelector('f')).toBeNull()
+      expect(['P', 'Q', 'R', 'S'].map(column => cell(`${column}88`)?.textContent))
+        .toEqual(['出货登记', '美国', 'SALLING GROUP A/S', '=1+1\nA & B'])
       expect(cell('A97')?.textContent).toBe('00093')
       expect(cell('A98')?.textContent).toBe('')
       expect(cell('M5')?.querySelector('v')).toBeNull()
@@ -154,7 +190,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       '2026': [mapping('CURRENT', '2026-01-08')], '2025': monthly, '2024': [mapping('CROSS-YEAR', '2025/1/15')],
     })[year as '2026' | '2025' | '2024'] ?? [])
     const fetchTemplate = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(template))
-    const download = vi.spyOn(shippingDownloads, 'downloadBlob').mockResolvedValue('已开始下载')
+    const download = vi.spyOn(shippingDownloads, 'saveShippingDownload').mockResolvedValue({ message: '已开始下载', path: null })
     const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' }, attachTo: document.body })
     const button = (label: string) => [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === label)
     const rowCodes = async (blob: Blob) => {
@@ -191,6 +227,50 @@ describe('ShippingCodeMappingPanel columns', () => {
       download.mockRestore()
     }
   }, 15_000)
+
+  it('shows the template path, copies it, and handles browser-managed downloads', async () => {
+    const template = readFileSync('src/features/shipping-management/assets/code-mapping-template.xlsx')
+    const fetchTemplate = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(new Uint8Array(template)))
+    const filename = '货号映射管理-空白计算模板.xlsx'
+    const path = `下载/船务表格/货号映射/2026年/12月/${filename}`
+    const download = vi.spyOn(shippingDownloads, 'saveShippingDownload')
+      .mockResolvedValueOnce({ message: '已保存', path })
+      .mockResolvedValueOnce({ message: `已开始下载 ${filename}`, path: null })
+    const clipboard = vi.fn().mockResolvedValue(undefined)
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      const link = wrapper.get(`a[download="${filename}"]`)
+      await link.trigger('click')
+      await flushPromises()
+      expect(download).toHaveBeenCalledWith(expect.any(Blob), filename, 'codeMapping', expect.any(Function))
+      const receipt = wrapper.get('[aria-label="下载回执"]')
+      const copy = receipt.get('button')
+      expect(receipt.get('code').text()).toBe(path)
+      await copy.trigger('click')
+      await flushPromises()
+      expect(clipboard).toHaveBeenCalledWith(path)
+      expect(receipt.text()).toContain('已复制下载位置')
+
+      clipboard.mockRejectedValueOnce(new Error('clipboard denied'))
+      await copy.trigger('click')
+      await flushPromises()
+      expect(receipt.text()).toContain('可选中路径后手动复制')
+
+      await link.trigger('click')
+      await flushPromises()
+      const browserReceipt = wrapper.get('[aria-label="下载回执"]')
+      expect(browserReceipt.text()).toContain('在文件夹中显示')
+      expect(browserReceipt.find('button').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      fetchTemplate.mockRestore()
+      download.mockRestore()
+      if (original) Object.defineProperty(navigator, 'clipboard', original)
+      else Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
 
   it('imports carton sizes into the selected factory as distinct packages without replacing shipping records', async () => {
     const firstSize = {

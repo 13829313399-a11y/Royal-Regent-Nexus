@@ -9,7 +9,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
 import { useAuthStore } from '@/stores/auth'
-import { downloadBlob } from './downloadBlob'
+import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 import ShippingExportRenameAction from './ShippingExportRenameAction.vue'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
@@ -32,7 +32,7 @@ const loading = ref(false)
 const listError = ref('')
 const busy = ref(false)
 const feedback = ref<{ text: string; error: boolean } | null>(null)
-const { href: downloadHref, prepareDownload } = useShippingHistoryDownload('w217', () => props.factoryId)
+const { href: downloadHref, receipt: downloadReceipt, prepareDownload, clearDownload } = useShippingHistoryDownload('w217', () => props.factoryId)
 const { preview, showPreview, closePreview } = useShippingWorkbookPreview<W217ExportRecord>(() => props.factoryId)
 let loadRequest = 0
 
@@ -69,7 +69,7 @@ async function refresh() {
   const request = ++loadRequest
   loading.value = true
   listError.value = ''
-  downloadHref.value = ''
+  clearDownload()
   try {
     const next = await listW217Exports(props.factoryId)
     if (request !== loadRequest) return
@@ -137,7 +137,7 @@ async function runAction(failure: string, action: () => Promise<string | void>) 
   if (busy.value) return
   busy.value = true
   feedback.value = null
-  downloadHref.value = ''
+  clearDownload()
   try {
     const message = await action()
     feedback.value = message ? { text: message, error: false } : null
@@ -150,24 +150,24 @@ async function runAction(failure: string, action: () => Promise<string | void>) 
 
 function downloadRecord(record: W217ExportRecord) {
   return runAction('下载失败', async () => {
-    const { factoryId, isCurrent } = prepareDownload(record.id)
+    const { factoryId, isCurrent, save } = prepareDownload(record.id)
     feedback.value = { text: `正在下载 ${record.filename}…`, error: false }
     const { blob, filename } = await downloadW217Export(factoryId, record.id)
     if (!isCurrent()) return
-    return downloadBlob(blob, filename || record.filename, 'w217', isCurrent)
+    await save(blob, filename || record.filename, 'w217')
   })
 }
 
 function showRenamedRecord(recordId: string, filename: string) {
   records.value = records.value.map(record => record.id === recordId ? { ...record, filename } : record)
-  downloadHref.value = ''
+  clearDownload()
   feedback.value = { text: `已改名为 ${filename}`, error: false }
 }
 
 function openRecord(record: W217ExportRecord) {
   if (busy.value) return
   feedback.value = null
-  downloadHref.value = ''
+  clearDownload()
   return showPreview(record, record.filename, () => previewW217Export(props.factoryId, record.id), () => { if (record.trackViews) markViewed(viewKey(record)) })
 }
 
@@ -190,6 +190,7 @@ function removeSelected() {
 
 function editException(record: W217ExportRecord) {
   feedback.value = null
+  clearDownload()
   reason.value = record.exceptionReason
   editing.value = record
 }
@@ -232,6 +233,7 @@ function saveException() {
     </div>
 
     <p v-if="listError" role="alert" class="mt-2 text-[11px] text-rose-700">{{ listError }}</p>
+    <ShippingDownloadFeedback v-if="downloadReceipt && !editing" :receipt="downloadReceipt" class="mt-2" />
     <div v-if="!editing && (feedback || downloadHref)" class="mt-2 flex flex-wrap items-center gap-x-2 text-[11px]">
       <p v-if="feedback" :role="feedback.error ? 'alert' : 'status'" :class="feedback.error ? 'text-rose-700' : busy ? 'text-slate-600' : 'text-emerald-700'">{{ feedback.text }}</p>
       <a v-if="downloadHref" :href="downloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
@@ -307,6 +309,7 @@ function saveException() {
       can-download
       :download-busy="busy"
       :status-message="feedback?.text"
+      :download-receipt="downloadReceipt"
       :browser-download-href="shippingHistoryDownloadUrl('w217', factoryId, preview.record.id)"
       @close="closePreview"
       @download="downloadRecord(preview.record)"
