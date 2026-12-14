@@ -1,5 +1,47 @@
 import type { Model } from './kit'
 export const quality: Record<string, Model> = {
+  'supplier-quality': ({ g, move, path, plate, line, rect, disc, tick, cube }) => [
+    // The parcel slides off the score sheet as the checks and seal come into view.
+    move('score-board', 9, -6, 9, 85, 78, [
+      g(
+        'rotate(-6 85 78)',
+        plate(35, 21, 98, 121, 'jade', 12, 5, '#064e4c'),
+        plate(42, 29, 84, 104, 'paper', 6, 3, '#749396'),
+        rect(61, 26, 47, 14, '#11263c24', 4),
+        plate(60, 20, 48, 14, 'steel', 4, 3),
+        disc(84, 20, 9, 'steel', '#334c5b'),
+        disc(84, 20, 4, '#153d49'),
+        line('M66 30h36', '#eefaff', 1.5),
+        rect(52, 45, 38, 6, 'jade', 3),
+        ...['hinge', 'leaf1', 'leaf2'].map((phase, i) =>
+          g(
+            `translate(0 ${i * 20})`,
+            rect(52, 60, 13, 13, '#d2efe9', 3, '#519d96'),
+            move('score-check-' + i, 0, 0, 0, 59, 67, [tick(59, 66, 12, '#006e60')], phase, 1.25, 1.25),
+            rect(71, 60, i === 1 ? 34 : 44, 4, '#4e7184'),
+            rect(71, 68, i === 2 ? 22 : 30, 3, '#a4bbca'),
+          ),
+        ),
+      ),
+    ]),
+    move('delivery', -19, 3, -5, 45, 109, [
+      cube(11, 75, 70, 'amber', 'kraft'),
+      g(
+        'translate(16 103) skewY(28)',
+        rect(0, 0, 23, 15, '#fffff9', 1),
+        line('M4 3v9m3-9v9m6-9v9m6-9v9', '#203953', 1.3),
+        line('M10 3v9m6-9v9', '#203953', 2.3),
+      ),
+    ], 'spread'),
+    move('inspection-seal', 14, -14, 13, 114, 115, [
+      disc(114, 119, 32, '#053d3a'),
+      disc(114, 115, 32, 'brass', '#79521c'),
+      disc(114, 115, 28, 'jade', '#fff4bf', 2),
+      disc(114, 115, 23, 'none', '#cdfff788'),
+      path('M90 108A25 25 0 0 1 135 101Q112 100 92 124Z', '#ffffff30'),
+      move('seal-check', 0, 0, -5, 114, 115, [tick(114, 115, 27)], 'leaf2', 1.2, 1.2),
+    ], 'leaf1', 1.1, 1.1),
+  ],
   'incoming-inspection': ({ g, move, rect, plate, line, cube }) => [
     cube(55, 70, 53, 'mint', 'jade'),
     g(

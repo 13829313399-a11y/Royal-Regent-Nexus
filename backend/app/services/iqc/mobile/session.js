@@ -64,6 +64,12 @@ const Session = (() => {
     document.addEventListener('visibilitychange',revalidate);
     return grant;
   }
-  return {start,api,lock,requireScope,get lease(){return grant&&`${grant.workspace}.${grant.expires}`},
+  function read(path,timeout){
+    return api('./api/v2/'+path,{},timeout);
+  }
+  const record=id=>read('records/'+encodeURIComponent(id));
+  const directory=(name='',page=1)=>read('suppliers?'+new URLSearchParams({q:name,page}),4500);
+  const arrivals=(id,page=1)=>read(`suppliers/${encodeURIComponent(id)}/arrivals?page=${page}`);
+  return {start,api,read,record,directory,arrivals,lock,requireScope,get lease(){return grant&&`${grant.workspace}.${grant.expires}`},
     get workspace(){return grant?.workspace},get factory(){return grant?.factory}};
 })();

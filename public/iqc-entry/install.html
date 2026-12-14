@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#f6f6f8">
+    <title>IQC 来料验货 · 手机安装指引</title>
+    <link rel="icon" href="./icon-192.png">
+    <link rel="stylesheet" href="./install.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V5a3 3 0 0 1 3-3h3m8 0h3a3 3 0 0 1 3 3v3m0 8v3a3 3 0 0 1-3 3h-3m-8 0H5a3 3 0 0 1-3-3v-3M7 12l3.5 3.5L17 9"/></svg>
+          IQC <span>来料验货</span>
+        </div>
+        <h1>把 IQC 放到桌面</h1>
+        <p>下次验货，点图标就能打开。</p>
+        <div class="phone" aria-hidden="true">
+          <img src="./icon-192.png" alt="" width="80" height="80">
+          IQC 验货
+        </div>
+      </header>
+      <section aria-label="设置指引">
+        <aside hidden>
+          <strong>先从微信切到手机浏览器</strong>
+          点右上角「···」，选「在浏览器打开」。没有这个选项？长按复制下方地址，粘贴到手机浏览器。
+          <code></code>
+        </aside>
+        <fieldset>
+          <legend>选择手机类型</legend>
+          <input type="radio" name="phone" id="ios" checked><label for="ios">iPhone</label>
+          <input type="radio" name="phone" id="android"><label for="android">安卓</label>
+          <input type="radio" name="phone" id="huawei"><label for="huawei">华为</label>
+          <ol role="list">
+            <li>
+              <h2>用<span class="ios"> Safari </span><span class="android">手机浏览器</span><span class="huawei">华为浏览器</span>打开</h2>
+              <p>在微信点右上角「···」，选「在浏览器打开」。已在浏览器可跳过。</p>
+            </li>
+            <li>
+              <h2>登录自己的员工账号</h2>
+              <p>在浏览器点「打开 IQC」，登录后按提示选择验货厂区。</p>
+            </li>
+            <li>
+              <h2>在「来料验货」首页添加图标</h2>
+              <div class="ios">
+                <p>在 Safari 点「分享」，向下找到「添加到主屏幕」，再点「添加」。</p>
+                <div class="menu" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M8 9H4v12h16V9h-4M12 15V2m-4 4 4-4 4 4"/></svg>
+                  <i></i>添加到主屏幕
+                  <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 7v10M7 12h10"/></svg>
+                </div>
+              </div>
+              <div class="android">
+                <p>打开浏览器菜单，选择「添加到主屏幕」或「安装应用」，按提示确认。</p>
+                <div class="menu" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path stroke-width="4" d="M12 5h.01M12 12h.01M12 19h.01"/></svg>
+                  <i></i>添加到主屏幕
+                  <svg viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M12 7v8m-4-4h8"/></svg>
+                </div>
+              </div>
+              <div class="huawei">
+                <p>打开浏览器菜单，找「添加至」或「添加到桌面」，选择「桌面」并确认。</p>
+                <div class="menu" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+                  <i></i>添加至<i></i>桌面
+                  <svg viewBox="0 0 24 24"><path d="m3 10 9-8 9 8v11H3zM9 21v-7h6v7"/></svg>
+                </div>
+              </div>
+            </li>
+          </ol>
+        </fieldset>
+        <a class="launch" href="/supplier-quality/mobile">打开 IQC
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h18m-7-7 7 7-7 7"/></svg>
+        </a>
+        <details>
+          <summary>找不到添加选项？</summary>
+          <p>请确认已离开微信，并打开了「来料验货」首页。iPhone 的「分享」可能在「更多」里，可在分享列表底部点「编辑操作」查找。其他手机可检查浏览器有没有创建桌面快捷方式的权限。</p>
+          <p>仍找不到时，把验货首页加入浏览器书签，以后用同一个浏览器打开即可。</p>
+        </details>
+        <a class="pdf" href="./guide.pdf" download="IQC来料验货-手机安装指引.pdf">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>
+          下载一步一步的安装图解（PDF）
+        </a>
+      </section>
+    </main>
+    <script>
+      // Only preselect a guide. All three instructions remain selectable without detection.
+      const ua = navigator.userAgent
+      const device = /HUAWEI|HarmonyOS|OpenHarmony|HuaweiBrowser/i.test(ua)
+        ? 'huawei' : /Android/i.test(ua) ? 'android' : 'ios'
+      document.getElementById(device).checked = true
+      if (/MicroMessenger/i.test(ua)) {
+        const hint = document.querySelector('aside')
+        hint.querySelector('code').textContent = location.origin + location.pathname
+        hint.hidden = false
+        document.querySelector('.launch').hidden = true
+      }
+    </script>
+  </body>
+</html>

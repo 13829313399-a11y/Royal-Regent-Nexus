@@ -1,7 +1,7 @@
 'use strict';
 const cachedPrefix='iqc-intake-v2:',legacyPrefix='hx-score-arrival-v1:';
 const previewURLs=new Set();
-let suppliers=[],branches=[],archivedArrivals=null;
+let suppliers=[],branches=[],workPage=null,refreshTask;
 function storeSuppliers(){
   suppliers.sort((a,b)=>b.used.localeCompare(a.used)||a.id-b.id);
   DraftStore.set(deviceSpace,'suppliers',suppliers).catch(()=>{});
@@ -9,7 +9,7 @@ function storeSuppliers(){
 function rememberSupplier(s){
   suppliers=suppliers.filter(item=>item.id!==s.id);suppliers.push(s);storeSuppliers();
 }
-const viewPhoto=createViewer();
+const viewPhoto=createViewer((r,p)=>r.id===active?.id?getFile(active,p):null);
 let page='entry',busy=false,processing=false,photoTarget=null,renderVersion=0,archiveOrigin=null;
 const uid=()=>Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 function today(){
@@ -76,6 +76,8 @@ function hasIntakeEdits(r){
     JSON.stringify(photos(r))!==JSON.stringify(photos(saved));
 }
 function pendingStatus(r){
+  if(r._blocked?.code==='draft_deleted')return '其他设备已删除 · 仅存本机';
+  if(r._dismissed)return '';
   if(r._blocked||r._branch||localState(r).error)return '保存失败，待核对';
   if(r._correction)return '修分待保存';
   if(queuedRating(r))return '等待提交回执';
@@ -102,28 +104,148 @@ function remoteRecords(archived,drafts){
   }
   return rows;
 }
-async function fetchVersions(){
-  const [archived,drafts]=await Promise.all(['./api/archive','./api/drafts'].map(path=>Session.api(path)));
-  archivedArrivals=new Map(archived.map(row=>[row.record.id,{...row,record:{...row.record,_readOnly:!row.editable}}]));
-  return remoteRecords(archived.filter(row=>row.editable),drafts);
+async function fetchVersion(id){
+  const row=await Session.record(id);
+  if(!row.editable)throw Error('此记录仅供查阅');
+  const record=remoteRecords(row.record?[row]:[],row.draft?[row.draft]:[]).get(id);
+  if(row.dismissed)Object.assign(record,{_draftRev:row.draftRev,_dismissed:true});
+  return record;
 }
-async function refresh(){
-  const [rows,directory]=await Promise.all([fetchVersions(),Session.api('./api/suppliers')]);
-  serviceOffline=false;suppliers=directory;storeSuppliers();
-  for(const [id,r] of rows){
-    const local=records.get(id);
-    if(local?._dirty||local?._jobs?.length||writes.has(id)||local&&localState(local).error)continue;
-    if(!local)records.set(id,r);
-    else if((local._rev||0)<(r._rev||0)||(local._draftRev||0)<(r._draftRev||0)||
-            (local._rev===r._rev&&local._officialRating===undefined&&r._officialRating)){
-      Object.assign(local,r);cache(local,false);
-      if(active===local)show(local._page||'memo',false);
+// Serialize version reads and removals per ID, including work started by a
+// background refresh. A rejected operation must not consume the next event.
+const draftTasks=new Map();
+function withDraftLock(id,action){
+  const previous=draftTasks.get(id)||Promise.resolve();
+  const task=previous.catch(()=>{}).then(action).finally(()=>{
+    if(draftTasks.get(id)===task){draftTasks.delete(id);updatePendingWork()}
+  });
+  draftTasks.set(id,task);updatePendingWork();
+  return task;
+}
+function reconcile(id){
+  return withDraftLock(id,()=>loadVersion(id));
+}
+async function loadVersion(id){
+  const r=await fetchVersion(id),local=records.get(id);
+  if(!local){records.set(id,r);return r}
+  if((local._rev||0)>=(r._rev||0)&&(local._draftRev||0)>=(r._draftRev||0))return local;
+  if(local._flight||writes.has(id)||localState(local).error||local._blocked)return local;
+  if(local._dirty||local._jobs?.length||local._correction||local===active&&page!=='home'){
+    local._blocked={status:409,message:'服务器版本已改变，本机修改已保留，请核对'};
+    cache(local,false);drawSaveState();return local;
+  }
+  r._localRev=local._localRev;records.set(id,r);cache(r,false);return r;
+}
+function applyDeletion(id,rev){
+  return withDraftLock(id,async()=>{
+    await writes.get(id)?.catch(()=>{});
+    const r=records.get(id);
+    if(!r||rev<=(r._draftRev||0))return;
+    const state=localState(r);
+    if(r!==active&&!r._dirty&&!r._flight&&!r._jobs?.length&&!r._blocked&&!state.error&&!state.pending&&
+        !state.files.size&&!state.preparing?.size&&state.saved===state.ticket){
+      state.discarding=true;
+      try{await forgetDraft(r)}catch(error){state.discarding=false;throw error}
+      return;
+    }
+    // An in-memory conflict flag is not an acknowledgement: a prior write
+    // may have failed. Retry persistence before advancing the checkpoint.
+    if(r._blocked?.code!=='draft_deleted'||r._blocked.rev<rev){
+      r._blocked={status:409,code:'draft_deleted',rev,message:'其他设备已删除这份草稿，本机内容已保留'};
+      cache(r,false);
+    }
+    await persist(r);
+    if(records.has(id)&&records.get(id)!==r)throw Error('另一窗口已修改草稿，请重新核对');
+  });
+}
+async function checkCachedDrafts(ids){
+  for(let i=0;i<ids.length;i+=20){
+    const {deleted}=await Session.read('work?checkDrafts='+encodeURIComponent(ids.slice(i,i+20).join(',')));
+    for(const {id,rev} of deleted)await applyDeletion(id,rev);
+  }
+}
+async function syncSummary(){
+  const space=Session.requireScope();
+  let saved=await DraftStore.setting(space,'sync-v2');
+  const scope=location.pathname.split('/mobile/')[0];
+  const commit=async next=>{
+    if(space!==Session.requireScope())throw Error('账号已切换');
+    await DraftStore.checkpoint(space,saved?.cursor,next);saved=next;
+  };
+  if(saved?.scope===scope&&saved.format===4){
+    let more=true,expired=false;
+    while(more){
+      const known=new Map([...saved.summary.items,...saved.summary.directory.items].map(r=>[r.tag,r]));
+      let delta;
+      try{delta=await Session.read('changes?cursor='+encodeURIComponent(saved.cursor)+'&known='+[...known.keys()].join(','))}
+      catch(e){if(e.status!==410)throw e;expired=true;break}
+      more=delta.hasMore;
+      const pending=new Map((saved.pending||[]).map(v=>[v.kind+':'+v.id,v]));
+      for(const change of delta.items){
+        const key=change.kind+':'+change.id;
+        if((pending.get(key)?.rev||0)<change.rev)pending.set(key,change);
+      }
+      const summary=delta.summary||{...saved.summary,cursor:delta.cursor};
+      if(delta.summary){
+        for(const group of [summary,summary.directory]){
+          group.items=group.items.map(r=>typeof r==='string'?known.get(r):r);
+          if(group.items.some(r=>!r))throw Error('本机摘要不完整，请重新读取');
+        }
+      }
+      if(delta.cursor!==saved.cursor)await commit({...saved,summary,cursor:delta.cursor,pending:[...pending.values()]});
+      if(!more&&!pending.size)return saved.summary;
+    }
+    const changes=saved.pending||[],drafts=new Map();
+    for(const change of changes){
+      if((change.kind==='draft'||change.kind==='draft_deleted')&&change.rev>(drafts.get(change.id)?.rev||0)){
+        drafts.set(change.id,change);
+      }
+    }
+    for(const id of new Set(changes.map(v=>v.id))){
+      const local=records.get(id);
+      if(!local&&!draftTasks.has(id))continue;
+      const draft=drafts.get(id);
+      if(draft?.kind==='draft_deleted'){
+        await applyDeletion(id,draft.rev);
+        continue;
+      }
+      if(local&&(local===active||pendingStatus(local)||local._dismissed))await reconcile(id);
+    }
+    if(!expired){
+      await commit({...saved,pending:[]});
+      return saved.summary;
     }
   }
-  choices();updatePendingWork();if($('rateDialog').open)showRateArchive(active);
+  const summary=await Session.read('work?initial=1');
+  const ids=[...records.values()].filter(r=>!r._branch&&pendingStatus(r)&&(r._draftRev||r._rev||r._flight))
+    .map(r=>r.id);
+  await checkCachedDrafts(ids);
+  await commit({scope,format:4,summary,cursor:summary.cursor,pending:[]});
+  return summary;
 }
-const supplierChoiceBatch=30;
-let supplierChoiceLimit=supplierChoiceBatch;
+let refreshErrorNode;
+function refresh(){
+  if(refreshTask)return refreshTask;
+  refreshTask=syncSummary().then(summary=>{
+    workPage=summary;serviceOffline=false;
+    if(refreshErrorNode&&$('feedback').firstChild===refreshErrorNode)tell('');
+    refreshErrorNode=null;
+    if(document.activeElement!==$('supplier')){suppliers=summary.directory.items;storeSuppliers()}
+    choices();updatePendingWork();if($('rateDialog').open)showRateArchive(active);
+  }).catch(error=>{
+    const unsaved=[...records.values(),...branches,active].some(r=>r&&localState(r).error);
+    if(!unsaved)serviceOffline=true;
+    if(Session.workspace){
+      tell(unsaved?'最新修改尚未保存，请保持页面打开并重试。':'摘要刷新失败，请联网后重试。','重试',()=>refresh().catch(()=>{}));
+      refreshErrorNode=$('feedback').firstChild;
+    }
+    throw error;
+  }).finally(()=>{refreshTask=null});
+  return refreshTask;
+}
+window.addEventListener('online',()=>{if(Session.workspace&&active)refresh().catch(()=>{})});
+const supplierChoiceBatch=20;
+let supplierChoiceLimit=supplierChoiceBatch,choiceNext,choiceTimer,choiceRequest=0;
 function choices(){
   const out=$('suggestions'),input=$('supplier');
   if(page!=='entry'||input.readOnly||!input.parentElement.contains(document.activeElement))return;
@@ -168,8 +290,8 @@ async function resolveSupplier({requireDirectory=false}={}){
     page===stage&&record.supplier===name&&supplierScope(record)===scope;
   let directory;
   try{
-    directory=await Session.api('./api/suppliers',{},4500);
-    if(!Array.isArray(directory))throw Error('供应商库响应无效');
+    directory=await Session.directory(name);
+    if(!Array.isArray(directory.items))throw Error('供应商库响应无效');
   }catch(e){
     if(!current())return false;
     if(e.status===401||e.status===403)throw e;
@@ -177,21 +299,20 @@ async function resolveSupplier({requireDirectory=false}={}){
     return 'unverified';
   }
   if(!current())return false;
-  suppliers=directory;storeSuppliers();choices();
-  const list=scopedSuppliers();
-  const exact=list.find(s=>supplierKey(s.name)===key);
+  suppliers=directory.items;choices();
+  const exact=directory.exact;
   if(exact){
     // Existing arrivals keep the original spelling, including on later score corrections.
     if(!record._rev||record._supplierEdited)useSupplier(exact.name);
     else delete record._newSupplier;
     return true;
   }
-  const byStem=list.filter(s=>supplierStem(supplierKey(s.name))===key);
+  const byStem=directory.similar;
   if(byStem.length===1){useSupplier(byStem[0].name);return true}
   if(byStem.length>1){
     show('entry');$('supplier').focus();tell('这个简称对应多家供应商，请选择全称。');return false;
   }
-  if(supplierStem(key)===key&&list.some(s=>supplierKey(s.name).includes(key))&&
+  if(supplierStem(key)===key&&directory.total>0&&
      !(distinct?.name===name&&distinct.scope===scope)&&!confirmedNewSupplier(record)){
     show('entry');$('supplier').focus();
     tell('找到相近名称，请选择供应商或补全名称。','这是另一家，已填全称',()=>{
@@ -212,32 +333,131 @@ async function resolveSupplier({requireDirectory=false}={}){
   }
   record._newSupplier=name;record._newSupplierScope=scope;cache(record);return true;
 }
+let draftMessageTimer;
+function draftMessage(text){
+  const box=$('draftMessage');
+  clearTimeout(draftMessageTimer);box.textContent=text;
+  draftMessageTimer=setTimeout(()=>{box.textContent=''},3500);
+}
+async function forgetDraft(r){
+  const state=localState(r);
+  await DraftStore.discard(deviceSpace,r);
+  state.discarded=true;state.discarding=true;
+  clearTimeout(state.scrollTimer);clearTimeout(timers.get(r.id));timers.delete(r.id);
+  records.delete(r.id);
+  if(homeReceipt?.record===r){homeReceipt=null;tell('')}
+}
+async function discardDraft(item){
+  const id=item.id;
+  if(page!=='home'||draftTasks.has(id)||localState(item).discarded)return;
+  const stale=await withDraftLock(id,()=>removeDraft(item));
+  if(stale){
+    // Another device may have updated and then deleted this draft. Recheck
+    // ownership and revision independently of the current summary cursor.
+    try{await checkCachedDrafts([id])}
+    catch{draftMessage('删除状态未核实，请联网后重试')}
+  }
+}
+async function removeDraft(item){
+  const id=item.id;
+  const r=item._branch?item:records.get(id)||item,state=localState(r);
+  try{
+    if(item._branch){
+      await DraftStore.discard(deviceSpace,item);
+      branches=branches.filter(b=>b.id!==id||b._branch!==item._branch);
+      draftMessage('已删除本机副本');return;
+    }
+    state.discarding=true;
+    clearTimeout(timers.get(id));clearTimeout(state.scrollTimer);
+    await writes.get(id)?.catch(()=>{});
+    await Promise.allSettled(state.preparing?.values()||[]);
+    await state.pending;
+    if(r._blocked?.code==='draft_deleted'){
+      if(!confirm('其他设备已删除此草稿。移除本机副本及其未同步内容？正式档案不受影响。')){
+        state.discarding=false;return;
+      }
+      await forgetDraft(r);
+      draftMessage('已移除本机副本');return;
+    }
+    if(r._branch||r._flight&&!r._blocked?.rejectedFlight)throw Error('正在核对提交结果，请同步后再删除');
+    const base=r._rev||r.rev||0,rev=r._draftRev||r.draftRev||0;
+    if(base||rev){
+      const ack=await Session.api(`./api/drafts/${encodeURIComponent(id)}`,{method:'DELETE',
+        headers:{'If-Match':String(rev),'X-IQC-Record-Revision':String(base)}});
+      if(ack.id!==id||!ack.discarded||ack.rev!==rev+1)throw Error('未收到删除回执，请刷新后核对');
+    }
+    await forgetDraft(r);
+    if(workPage?.items.some(v=>v.id===id)){
+      workPage={...workPage,total:workPage.total-1,items:workPage.items.filter(v=>v.id!==id)};
+    }
+    draftMessage(base?'已移出草稿箱，正式档案保留':'已删除草稿');
+    if(base||rev)refresh().catch(()=>{});
+  }catch(error){
+    state.discarding=false;
+    if(r._dirty||r._flight||r._jobs?.length)setTimer(r,1500);
+    draftMessage(error.status===409?'版本已更新，请刷新后核对':
+      error instanceof TypeError||error.name==='AbortError'?'删除未确认，请联网后重试':error.message||'删除失败，请重试');
+    return error.status===409||error.status===404;
+  }
+}
 function draftRow(r,status,open){
-  const {element}=SupplierDetail,row=button('',open);
+  const {element}=SupplierDetail,wrap=element('div','','draft-row'),row=button('',open);
+  row.className='draft-open';
   row.append(element('strong',r.supplier||'尚未填写供应商'),
     element('span',status,'draft-status'),
     element('small',[r.date||'未填日期',r.orderNo?`来料单 ${r.orderNo}`:`记录尾号 ${r.id.slice(-5)}`].join(' · ')));
-  const arrow=element('span','›','draft-arrow');arrow.setAttribute('aria-hidden','true');row.append(arrow);
-  return row;
+  const remove=button('',()=>discardDraft(r));
+  remove.className='draft-delete';
+  remove.setAttribute('aria-label',`删除${r._branch?'副本':'草稿'}：${r.supplier||'未填供应商'}，尾号 ${r.id.slice(-5)}`);
+  remove.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3.5 6.5h17M9 6.5V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2.5M6 7l.9 12.2A2 2 0 0 0 9 21h6a2 2 0 0 0 2.1-1.8L18 7M10 10.5v6M14 10.5v6"/></svg>';
+  row.disabled=remove.disabled=draftTasks.has(r.id);
+  wrap.append(row,remove);return wrap;
 }
 function updatePendingWork(){
   if(page!=='home')return;
   const panel=$('pendingWork'),out=$('pendingList');out.replaceChildren();
   const rows=[...records.values()].filter(r=>r!==active&&pendingStatus(r));
   const copies=branches.filter(r=>r.id!==active?.id||r._branch!==active?._branch);
-  const count=rows.length+copies.length;
-  panel.hidden=count===0;
+  const remote=(workPage?.items||[]).filter(item=>{
+    const local=records.get(item.id);
+    if(!local)return true;
+    // A newer draft from another device can supersede a completed local copy.
+    return !pendingStatus(local)&&(item.rev>(local._rev||0)||item.draftRev>(local._draftRev||0));
+  });
+  const count=rows.length+copies.length+remote.length+(workPage?workPage.total-workPage.items.length:0);
+  panel.hidden=count===0;$('draftCount').textContent=`${count} 笔`;
   if(!count){panel.open=false;return}
-  $('draftCount').textContent=`${count} 笔`;
   if(!panel.open)return;
   rows.sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(b.createdAt||'').localeCompare(a.createdAt||''));
-  for(const r of rows)out.append(draftRow(r,pendingStatus(r),()=>{
-    if(processing||busy)return;
-    openRecord(r,r._page||(!r._rev&&!legacy(r)?'entry':'memo'));
+  for(const r of rows)out.append(draftRow(r,pendingStatus(r),async()=>{
+    if(processing||busy||draftTasks.has(r.id)||records.get(r.id)!==r)return;
+    const remoteVersion=workPage?.items.find(item=>item.id===r.id);
+    let current=r;
+    if(remoteVersion&&(remoteVersion.rev>(r._rev||0)||remoteVersion.draftRev>(r._draftRev||0))){
+      try{current=await reconcile(r.id)}catch{tell('未能核对版本，已保留本机内容')}
+    }
+    if(page==='home'&&records.get(r.id)===current&&!draftTasks.has(r.id))
+      openRecord(current,current._page||(!current._rev&&!legacy(current)?'entry':'memo'));
   }));
   for(const r of copies)out.append(draftRow(r,'核对保留的版本',async()=>{
     const copy=(await DraftStore.branches(deviceSpace)).find(b=>b.id===r.id&&b._branch===r._branch);
-    if(copy)openRecord(copy,copy._page||'entry');
+    if(page==='home'&&copy&&branches.some(b=>b.id===r.id&&b._branch===r._branch))openRecord(copy,copy._page||'entry');
+  }));
+  for(const item of remote)out.append(draftRow(item,!item.rev?'草稿':item.state==='partial'?'待补评':'待处理',async()=>{
+    if(draftTasks.has(item.id)||!workPage?.items.includes(item))return;
+    try{
+      const r=await reconcile(item.id);
+      if(page==='home'&&records.get(item.id)===r&&!r._dismissed)openRecord(r,r._page||(r._rev?'memo':'entry'));
+    }catch(e){tell(e.message||'读取失败，请重试')}
+  }));
+  if(workPage?.nextPage)out.append(button('加载更多待办',async()=>{
+    const old=workPage;
+    try{
+      const next=await Session.read('work?page='+old.nextPage);
+      if(old!==workPage)return;
+      if(next.cursor!==old.cursor){await refresh();return}
+      workPage={...next,items:[...old.items,...next.items]};updatePendingWork();
+    }catch{tell('待办读取失败，请重试')}
   }));
 }
 function recordPath(r){
@@ -294,7 +514,7 @@ function show(next,saveProgress=true){
   }
   if(next==='score'||leavingScore)history.replaceState(null,'',recordPath(active));
   if(saveProgress&&active._page!==next&&substantive(active)){
-    active._page=next;cache(active);
+    active._page=next;cache(active,!active._dismissed);
   }
   drawSaveState();
   window.scrollTo(0,0);
@@ -324,6 +544,12 @@ function rememberRecord(r){
   DraftStore.set(deviceSpace,'last',{id:r.id,copy:r._branch}).catch(()=>{});
 }
 function openRecord(r,stage,{remember=true}={}){
+  if(draftTasks.has(r.id)||localState(r).discarding||localState(r).discarded)return;
+  // Early archived images predate the phone's local upload-state field.
+  const published=new Set(r._archiveBody?.photos?.map(p=>p.id));
+  for(const photo of r.photos){
+    if(!photo.state&&published.has(photo.remoteId||photo.id))photo.state='ready';
+  }
   active=r;
   if(stage==='score'&&!r.rating)stage='memo';
   if(remember)rememberRecord(r);
@@ -341,6 +567,7 @@ async function cacheEvidence(r){
       if(p.state!=='ready'||await getFile(r,p))continue;
       const id=p.remoteId||p.id;
       const archive=await readMedia(r.id,id),thumb=await readMedia(r.id,id,true);
+      if(active!==r||s.discarding||!Session.workspace)return;
       await DraftStore.hydrate(deviceSpace,r.id,p.id,{archive,thumb,sent:true,uploadId:id,w:p.w,h:p.h});
     }
   }catch(e){
@@ -366,12 +593,15 @@ function drawSaveState(){
   else if(writes.has(r.id)){state='sync';text='正在同步'}
   else if(r._dirty||r._jobs?.length||r._flight){state='local';text='已保存至本机，'+(serviceOffline?'等待联网':'等待同步')}
   if(r._blocked?.code==='supplier_confirmation_required')text='待确认供应商全称';
+  const conflict=r._branch||r._blocked?.status===409;
+  if(conflict&&!s.error)text=r._blocked?.code==='rule_review'?'评分标准待核':
+    s.pending||s.saved!==s.ticket?'正在保存本机版本':'版本冲突，本机已保留';
   el.hidden=false;el.style.visibility=!substantive(r)&&!s.error?'hidden':'visible';el.dataset.state=state;
   el.classList.toggle('offline',serviceOffline);
   if(el.querySelector('span').textContent!==text)el.querySelector('span').textContent=text;
   el.querySelector('path').setAttribute('d',statusIcons[state]);
   el.querySelector('button').hidden=state!=='failed';
-  el.querySelector('button').textContent=r._blocked?.code==='supplier_confirmation_required'?'确认供应商':'重试';
+  el.querySelector('button').textContent=s.error?'重试':conflict?'核对':r._blocked?.code==='supplier_confirmation_required'?'确认供应商':'重试';
 }
 async function retrySave(){
   const r=active,s=localState(r);
@@ -379,10 +609,21 @@ async function retrySave(){
     if(writes.has(r.id))await writes.get(r.id).catch(()=>{});
     if(s.error?.name==='QuotaExceededError'&&confirm('释放其他已归档照片的手机缓存（含拍摄原图）？之后只能读取归档版。尚未另存的原图细节无法恢复。本笔、待提交和冲突记录保留。'))
       await DraftStore.freeArchived(deviceSpace,r.id);
+    if(!r._branch&&r._blocked?.code==='draft_deleted'){
+      await persist(r);
+      if(refreshErrorNode&&$('feedback').firstChild===refreshErrorNode)await refresh();
+      return tell('其他设备已删除这份草稿。本机修改仍在，核对后可从首页草稿箱移除本机副本。');
+    }
+    if(!r._branch&&r._blocked?.code==='rule_review'&&r._flight){
+      const f=r._flight,rule=(f.archive?f.body:f.body.record).rating?.standard;
+      if(!rule?.version||f.reviewedRule)return tell('标准无法核实，请保留本机草稿，联系负责人核对。');
+      if(!confirm(`请核对旧版 ${rule.version}，合格线 ${rule.passScore} 分。确认沿用原版和原分值提交服务器复核？`))return;
+      f.reviewedRule=rule.version;delete r._blocked;cache(r,false);await persist(r);await sync(r);return;
+    }
     if(r._branch||(r._blocked?.status===409&&!r._blocked.photo)){
-      const other=r._branch?await DraftStore.get(deviceSpace,r.id):(await fetchVersions()).get(r.id);
+      const other=r._branch?await DraftStore.get(deviceSpace,r.id):await fetchVersion(r.id);
       if(!other)throw Error('未读取到可核对的版本，本机修改仍保留');
-      const describe=v=>`${summary(v)}\n${v.note||'无异常文字'}\n${v.photos.length} 张照片；评分 ${v.rating?.subtotal??'未评'}`;
+      const describe=v=>`${summary(v)}\n${v.note||'无异常文字'}\n${v.photos.length} 张照片；评分 ${v._correction?.subtotal??v.rating?.subtotal??'未评'}`;
       if(r._branch){
         tell(`保留副本：${describe(r)}\n主版本：${describe(other)}`,'采用此副本为工作草稿',async()=>{
           try{
@@ -396,7 +637,7 @@ async function retrySave(){
         $('feedback').append(button('移除此副本',async()=>{
           if(!confirm('移除此保留副本？主版本保留。'))return;
           try{
-            await persist(r);await DraftStore.removeBranch(deviceSpace,r.id,r._branch,r._branchRev);
+            await persist(r);await DraftStore.discard(deviceSpace,r);
             branches=await DraftStore.branches(deviceSpace);openRecord(other,other._page||'entry');
           }catch(e){tell(e.message)}
         }));
@@ -524,7 +765,7 @@ async function picked(e){
   try{
     try{await persist(r)}
     catch{
-      tell('照片尚未写入本机。请保持页面打开，腾出空间后点重试。','查看并保存照片',()=>inspectPhoto(r,added[0]));
+      tell('照片尚未写入本机。请保持页面打开，腾出空间后点重试。','查看照片',()=>inspectPhoto(r,added[0]));
       if(fromCamera&&kind==='issue')await copyCameraOriginal(space,added[0].id,files[0][1].original).catch(()=>{});
       return;
     }
@@ -536,7 +777,7 @@ async function picked(e){
         copyCameraOriginal(space,id,original).catch(()=>{
           if(active===r&&Session.workspace===space)tell('原图已保存在验货记录中，未另存到所选文件夹。');
         });
-        await inspectPhoto(r,added[0],true);
+        await inspectPhoto(r,added[0]);
       }
     }
   }catch{tell('原图已保存在验货记录中，可重新打开预览。')}
@@ -554,7 +795,7 @@ function removePhoto(r,p){
   cache(r);
   paintPhotos();
 }
-function inspectPhoto(r,p,startEditing=false){
+function inspectPhoto(r,p){
   const tools=$('photoTools');
   tools.replaceChildren();
   function action(label,fn){
@@ -564,14 +805,14 @@ function inspectPhoto(r,p,startEditing=false){
     action('重拍',()=>picker(p.kind,true,p.id));
     action('删除',()=>removePhoto(r,p));
   }
-  return viewPhoto(r,p,marks=>{
+  return viewPhoto(r,p,{onEdit:marks=>{
     p.marks=marks;cache(r);
     const preview=$('preview-'+p.id);
     if(preview){
       preview.querySelector('.mark-layer')?.remove();
       if(marks.length)preview.append(QcPhotoShapes.thumbnail(p));
     }
-  },startEditing);
+  }});
 }
 function paintPhotos(){
   const generation=++renderVersion;
@@ -671,12 +912,22 @@ $('chooseArrival').onclick=()=>show('memo');
 function resetSupplierChoices(){
   supplierChoiceLimit=supplierChoiceBatch;
   choices();$('suggestions').scrollTop=0;
+  clearTimeout(choiceTimer);choiceNext=null;choiceRequest++;
+  choiceTimer=setTimeout(()=>loadChoices(1),180);
+}
+async function loadChoices(number){
+  const name=$('supplier').value,request=++choiceRequest;
+  choiceNext=null;
+  try{
+    const result=await Session.directory(name,number);
+    if(request!==choiceRequest||name!==$('supplier').value)return;
+    suppliers=number===1?result.items:[...suppliers,...result.items];
+    choiceNext=result.nextPage;supplierChoiceLimit=number*supplierChoiceBatch;choices();
+  }catch{if(request===choiceRequest)choiceNext=number}
 }
 $('supplier').onfocus=resetSupplierChoices;
 $('suggestions').onscroll=({currentTarget:list})=>{
-  if(list.childElementCount===supplierChoiceLimit&&list.scrollTop+list.clientHeight>=list.scrollHeight-48){
-    supplierChoiceLimit+=supplierChoiceBatch;choices();
-  }
+  if(choiceNext&&list.scrollTop+list.clientHeight>=list.scrollHeight-48)loadChoices(choiceNext);
 };
 $('suggestions').addEventListener(window.PointerEvent?'pointerdown':'mousedown',e=>{
   // Keep the keyboard and focus-within list in place through the tap. A pan is not a selection.
@@ -933,11 +1184,11 @@ async function startIntake(){
     last=await DraftStore.setting(deviceSpace,'last');
   }catch(e){localError=e}
   warmStandard().catch(()=>{});
-  if(id&&!records.has(id)){
+  if(id&&(!records.has(id)||(!params.get('copy')&&!pendingStatus(records.get(id))))){
     const notice=document.createElement('p');notice.id='recordNotice';notice.setAttribute('role','status');
     document.querySelector('main').hidden=true;document.body.prepend(notice);notice.textContent='正在读取指定记录…';
     let unavailable=false;
-    try{await refresh()}catch{unavailable=true;serviceOffline=true}
+    try{await reconcile(id)}catch{unavailable=true;serviceOffline=true}
     if(!records.has(id)){
       notice.textContent=unavailable?'本机没有这笔记录，联网后可重试。':'此账号没有这笔记录。';
       const back=document.createElement('a');back.href='./?view=entry';back.textContent='返回登记';
@@ -953,7 +1204,7 @@ async function startIntake(){
   if(home||newEntry)initial=fresh();
   else if(newSupplier){
     initial=fresh();
-    try{suppliers=await Session.api('./api/suppliers');storeSuppliers()}catch{serviceOffline=true}
+    try{rememberSupplier((await Session.arrivals(newSupplier)).supplier)}catch{serviceOffline=true}
     const supplier=suppliers.find(s=>String(s.id)===newSupplier);
     if(supplier){initial.supplier=supplier.name;if(supplier.scope)initial.factory=supplier.scope}
     else history.replaceState(null,'','./');
