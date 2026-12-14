@@ -60,6 +60,7 @@ DEFAULT_MACHINE_PRICES = (
 DEFAULT_TAX_RATES = {
     "carton": "0.10",
     "tax_1_percent": "0.0099",
+    "tax_3_percent": "0.0291",
     "slush": "0.03",
     "sewing_hair": "0.115",
     "sewing_clothes": "0.115",
@@ -268,7 +269,7 @@ SECTION_INPUT_CONTRACTS: dict[str, dict[str, Any]] = {
         },
     },
     "engineering": {
-        "materials": [{"item": "text", "category": "hardware|auxiliary|packaging; hardware is fixed", "specification": "text", "auxiliary_category": "五金(fixed for hardware)|吸塑|胶袋|彩盒/内卡|电池|利宝|电镀|其他外购", "quantity": "decimal>=0", "unit_price_rmb": "decimal>=0; original hardware source, original auxiliary RMB source or derived", "unit_price_hkd": "decimal>=0; original auxiliary HKD source or derived", "unit_price_source_currency": "RMB|HKD for auxiliary; omitted legacy rows prefer RMB unless only HKD exists", "loss_rate": "decimal>0; multiplier, default 1", "tax_rate_percent": "hardware fixed 13; others decimal>=0; record only", "remark": "text", "resin_processing_formula": {"scope": "optional; Huaxing BuzzBee auxiliary 其他外购 only", "material": "snapshot resin", "grade": "snapshot grade", "weight_g": "decimal>0 per piece", "labor_rmb": "decimal>=0 per piece", "price_hkd_lb": "derived from quote snapshot"}, "legacy_fields": "purpose/unit/material/surface_treatment/supplier/contact remain readable but are not editable or imported", "disney_description": "text", "disney_section": "product|package", "disney_unit_price_usd": "decimal>=0", "disney_included": "decimal>=0"}],
+        "materials": [{"item": "text", "category": "hardware|auxiliary|packaging; hardware is fixed", "specification": "text", "auxiliary_category": "五金(fixed for hardware)|吸塑|胶袋|彩盒/内卡|电池|利宝|电镀|其他外购", "quantity": "decimal>=0", "unit_price_rmb": "decimal>=0; original hardware source, original auxiliary RMB source or derived", "unit_price_hkd": "decimal>=0; original auxiliary HKD source or derived", "unit_price_source_currency": "RMB|HKD for auxiliary; omitted legacy rows prefer RMB unless only HKD exists", "loss_rate": "decimal>0; multiplier, default 1", "tax_rate_percent": "hardware fixed 13; others 0..100; blank or zero has no deduction", "remark": "text", "resin_processing_formula": {"scope": "optional; Huaxing BuzzBee auxiliary 其他外购 only", "material": "snapshot resin", "grade": "snapshot grade", "weight_g": "decimal>0 per piece", "labor_rmb": "decimal>=0 per piece", "price_hkd_lb": "derived from quote snapshot"}, "legacy_fields": "purpose/unit/material/surface_treatment/supplier/contact remain readable but are not editable or imported", "disney_description": "text", "disney_section": "product|package", "disney_unit_price_usd": "decimal>=0", "disney_included": "decimal>=0"}],
         "molds": [{"item": "text", "mold_no": "text", "chinese_name": "text", "mold_base_type": "text", "mold_base_material": "text", "structure": "text", "process": "text", "material": "text", "material_type": "text", "color": "text", "cavity": "text", "quantity": "sets; record only", "net_weight_g": "decimal>=0", "cycle_time_seconds": "decimal>=0", "mold_size": "text", "mold_specification": "text", "image_reference": "section attachment name/reference", "cost_rmb": "whole-mold quote RMB", "remark": "text", "disney_mold_no": "text", "disney_parts": "text", "disney_material": "text", "disney_cavities": "decimal>0", "disney_parts_per_shot": "decimal>0", "disney_tool_cost_usd": "decimal>=0", "dickie_project_name_en": "English text", "dickie_mold_no": "text", "dickie_parts_en": "English text", "dickie_resin": "text", "dickie_mold_size": "text", "dickie_mold_material": "text", "dickie_cavities": "decimal>0", "dickie_parts_per_shot": "decimal>0", "dickie_mold_cost_hkd": "decimal>0", "dickie_remark_en": "English text", "caixing_tool_plan_ref": "text", "caixing_mold_cost_hkd": "decimal>=0", "caixing_customer_mold_cost_hkd": "decimal>=0", "caixing_mold_price_mode": "auto|manual"}],
         "mold_allocation_enabled": "boolean; default true; false preserves inputs but excludes all production mold/prototype/testing allocation",
         "production_mold_costs": [{"item": "text", "cost_rmb": "decimal>=0"}],
@@ -724,6 +725,8 @@ def _engineering(payload: dict[str, Any], snapshot: dict[str, Any], result: dict
             if category == "hardware"
             else decimal_value(row.get("tax_rate_percent"), f"工程材料第 {index + 1} 行税点")
         )
+        if tax_rate > 100:
+            raise CalculationInputError(f"工程材料第 {index + 1} 行税点不能大于 100%")
         material_category = "五金" if category == "hardware" else str(row.get("auxiliary_category", "其他外购"))
         category_hkd[category] += line_hkd
         material_rmb += line_rmb
@@ -750,9 +753,9 @@ def _engineering(payload: dict[str, Any], snapshot: dict[str, Any], result: dict
                 f"({formula_inputs['price_hkd_lb']} ÷ 454 × {formula_inputs['weight_g']} + "
                 f"{formula_inputs['labor_rmb']} ÷ {fx}) × {quantity} × {loss_rate}"
                 if formula_inputs else
-                "用量 × 原单价 HKD × 损耗率；RMB = HKD × 冻结 RMB→HKD 汇率（税点仅记录，不重复加价）"
+                "用量 × 原单价 HKD × 损耗率；RMB = HKD × 冻结 RMB→HKD 汇率（税点用于汇总减税，不重复加价）"
                 if source_currency == "HKD"
-                else "用量 × 原单价 RMB × 损耗率 ÷ 冻结 RMB→HKD 汇率（税点仅记录，不重复加价）"
+                else "用量 × 原单价 RMB × 损耗率 ÷ 冻结 RMB→HKD 汇率（税点用于汇总减税，不重复加价）"
             ),
         })
 
@@ -2234,9 +2237,9 @@ def _sales_packaging_materials(
             "amount_hkd": decimal_text(amount_hkd),
             "remark": str(row.get("remark", "")),
             "formula": (
-                "用量 × 原单价 HKD × 损耗率；RMB = HKD × 冻结 RMB→HKD 汇率（税点仅记录，不重复加价）"
+                "用量 × 原单价 HKD × 损耗率；RMB = HKD × 冻结 RMB→HKD 汇率（税点用于汇总减税，不重复加价）"
                 if source_currency == "HKD"
-                else "用量 × 原单价 RMB × 损耗率 ÷ 冻结 RMB→HKD 汇率（税点仅记录，不重复加价）"
+                else "用量 × 原单价 RMB × 损耗率 ÷ 冻结 RMB→HKD 汇率（税点用于汇总减税，不重复加价）"
             ),
         })
     return total_hkd, total_rmb

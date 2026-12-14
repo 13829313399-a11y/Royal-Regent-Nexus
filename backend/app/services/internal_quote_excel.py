@@ -22,7 +22,7 @@ from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.worksheet.worksheet import Worksheet
 from app.services.internal_quote_output_fields import SourceLabel, bind_source_label
 from app.services.internal_quote_sewing import uses_sewing_quoted_price
-from app.services.internal_quote_tax import deduction_excluded
+from app.services.internal_quote_tax import deduction_excluded, purchase_tax_percent, tax_point_text
 from PIL import Image as PillowImage, ImageOps
 
 from app.models.internal_quote import (
@@ -43,7 +43,7 @@ from app.services.internal_quote_calculator import (
 
 P3_TEMPLATE_VERSION = "internal-quote-p3-v1"
 P4_TEMPLATE_VERSION = "internal-quote-p4-v2"
-WORKBOOK_LAYOUT_VERSION = "internal-quote-unified-desk-v48"
+WORKBOOK_LAYOUT_VERSION = "internal-quote-unified-desk-v49"
 ENGINEERING_WORKBOOK_TEMPLATE_VERSION = "internal-quote-engineering-template-v2"
 ENGINEERING_WORKBOOK_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -714,6 +714,9 @@ def _purchase_pricing_entries(entries, sections) -> list[dict[str, Any]]:
         if match is not None:
             remaining.remove(match)
             enriched = {**match, **entry}
+            if (entry.get("kind") in {"material", "packaging_material"} and "tax_rate_percent" in entry
+                    and _float_value(entry.get("formula_allocation_factor")) == 1):
+                enriched["amount_hkd"] = match["amount_hkd"]
             if abs(_float_value(entry.get("amount_hkd")) - _float_value(match.get("amount_hkd"))) < 0.00005:
                 # Four-decimal snapshot rounding is not a supplier surcharge.
                 enriched["formula_allocation_factor"] = 1
@@ -828,10 +831,21 @@ def _pricing_entry_category(entry: dict[str, Any]) -> str:
     return label or "其他成本"
 
 
-def _pricing_entry_tax_tag(entry: dict[str, Any]) -> str:
-    if str(entry.get("kind") or "") == "justplay_fixed_packaging":
+def _uses_line_tax(quote: InternalQuote, summary: dict[str, Any]) -> bool:
+    # Issued snapshots from before line taxation retain their original basis.
+    return getattr(quote, "final_release_status", "") != "issued" or summary.get("purchase_tax_basis") == "line"
+
+
+def _pricing_entry_tax_tag(entry: dict[str, Any], *, line_tax: bool = True) -> str:
+    if entry.get("kind") in {"justplay_fixed_packaging", "customer_supplied_material"}:
         return ""
     category = _pricing_entry_category(entry)
+    if line_tax and (
+        (entry.get("section") == "engineering" and entry.get("kind") == "material" and category != "五金")
+        or (entry.get("section") == "sales" and entry.get("kind") == "packaging_material")
+    ):
+        points = purchase_tax_percent(entry)
+        return f"¥{tax_point_text(points)}%" if points else ""
     if category == "电镀":
         return "¥1%"
     if category == "搪胶":
@@ -1906,6 +1920,128 @@ def _applicable_tax_rows(summary: dict[str, Any], factory_id: str) -> dict[str, 
     return rows
 
 
+_TAX_COLUMNS = (
+    "tax1", "slush3", "sewhair13", "sewcloth13", "suction6", "freight9", "tax13b", "carton", "labor13",
+)
+
+
+def _write_tax_formulas(
+    sheet: Worksheet,
+    summary: dict[str, Any],
+    taxes: dict[str, dict[str, Any]],
+    first: int,
+    detail_ranges: list[tuple[int, int]],
+    line_tax: bool,
+    outer_right_column: int,
+) -> None:
+    """Use each sheet's own visible detail ranges, including detached purchases."""
+    second, third, header = first + 3, first + 6, first + 8
+    rates, deductions = header + 1, header + 3
+    line_basis = summary.get("purchase_tax_basis") == "line"
+    first_detail = min(start for start, _ in detail_ranges)
+    last_detail = max(end for _, end in detail_ranges)
+    delta = get_column_letter(outer_right_column + 1)
+    # Preserve source price formulas and commercial subtotals. Only the
+    # management tables use the saved four-decimal amount of each purchase.
+    if line_basis:
+        sheet.column_dimensions[delta].hidden = True
+        purchase_categories = {"五金", "马达", "吸塑", "彩盒/内卡", "电池", "利宝/说明书", "电镀", "其他外购"}
+        for start, end in detail_ranges:
+            for row in range(start, end + 1):
+                if sheet.cell(row, 2).value in purchase_categories:
+                    sheet[f"{delta}{row}"] = f"=ROUND(D{row},4)-D{row}"
+
+    def rounding_delta(column: str, criterion: str) -> str:
+        return (f"+SUMIF(${column}${first_detail}:${column}${last_detail},{criterion},"
+                f"${delta}${first_detail}:${delta}${last_detail})")
+
+    if line_basis:
+        for row, columns in ((first, range(10, 15)), (second, range(6, 10))):
+            for col in columns:
+                if sheet.cell(row - 1, col).value in purchase_categories:
+                    sheet.cell(row, col).value += rounding_delta("B", f"{get_column_letter(col)}{row - 1}")
+
+    def tagged(points: str) -> str:
+        expression = "+".join(
+            f'SUMIF($A${start}:$A${end},"¥{points}%",$D${start}:$D${end})'
+            for start, end in detail_ranges
+        ) or "0"
+        return expression + rounding_delta("A", f'"¥{points}%"') if line_basis else expression
+
+    basis13 = tagged("13")
+    if line_basis:
+        # Electronic quotations retain their fixed 13% display, but only their
+        # motor share enters the management deduction (the rest is settled separately).
+        t1 = _rr2_values(summary, "t1")
+        electronic = _float_value(t1.get("electronic"))
+        if electronic:
+            basis13 += f"-{electronic:.12g}"
+        # Changing a tax point cannot change the purchase cost. Follow the
+        # management total, excluding resin other than domestic, blow molding,
+        # slush, blister, transport and customer-supplied custody charges.
+        custody = _float_value(_dict_value(summary.get("shipping_pricing", {})).get("customer_supplied_hkd"))
+        sheet[f"C{rates}"] = (
+            f"=N{second}-SUM(E{first}:G{first},M{first},K{second}:L{second})"
+            f"+{_float_value(t1.get('dom_mat')):.12g}-{custody:.12g}"
+        )
+        sheet[f"D{third - 1}"] = "减税后利润"
+        sheet[f"D{third}"] = f"=D{first}-P{deductions}"
+    else:
+        sheet[f"C{rates}"] = f"=D{rates}+{tagged('1')}"
+    sheet[f"D{rates}"] = f"={basis13}"
+
+    bases = {
+        "tax1": f"({tagged('1')})" if line_tax else f"H{second}",
+        "sewhair13": str(_float_value(taxes.get("sewhair13", {}).get("amount_hkd"))),
+        "sewcloth13": str(_float_value(taxes.get("sewcloth13", {}).get("amount_hkd"))),
+        "suction6": f"({tagged('6')})" if line_tax else f"M{first}",
+        "freight9": f"K{second}",
+        "tax13b": f"D{rates}",
+    }
+    for column, key in enumerate(_TAX_COLUMNS, start=6):
+        applicable = key in bases and taxes.get(key, {}).get("rate_percent") is not None
+        sheet.cell(deductions, column).value = (
+            f"={bases[key]}*{get_column_letter(column)}{rates}" if applicable else ""
+        )
+
+    # Reuse the two spare cells. G used to be reserved for non-refundable
+    # slush. Keep a distinct 3% purchase group even if other rates coexist.
+    extra = [(key.removeprefix("purchase_tax_"), row) for key, row in taxes.items()
+             if key.startswith("purchase_tax_") and row.get("rate_percent") is not None]
+    extra.sort(key=lambda pair: pair[0] != "3")
+    for column, group in (("G", extra[:1]), ("E", extra[1:])):
+        if not group:
+            continue
+        rate_cell = sheet[f"{column}{rates}"]
+        if len(group) == 1:
+            points, row = group[0]
+            sheet[f"{column}{header}"] = row["label"]
+            rate_cell.value = _float_value(row["rate_percent"]) / 100
+            rate_cell.number_format = "0.00%"
+            sheet[f"{column}{deductions}"] = f"=({tagged(points)})*{rate_cell.coordinate}"
+        else:
+            sheet[f"{column}{header}"] = "其他税点"
+            rate_cell.value = "分项计算"
+            rate_cell.comment = Comment("\n".join(
+                f"{row['label']} 按 {_float_value(row['rate_percent']):g}% 减税" for _, row in group
+            ), "内部报价")
+            # Keep individual Excel formulas short for many rates and many
+            # independent multiplier blocks.
+            helper = get_column_letter(outer_right_column + 2)
+            sheet.column_dimensions[helper].hidden = True
+            for index, (points, row) in enumerate(group, start=1):
+                sheet[f"{helper}{index}"] = f"=({tagged(points)})*{_float_value(row['rate_percent']) / 100:.12g}"
+            sheet[f"{column}{deductions}"] = f"=SUM({helper}1:{helper}{len(group)})"
+    start_column = "E" if len(extra) > 1 else "F"
+    sheet[f"O{deductions}"] = f"=SUM({start_column}{deductions}:N{deductions})"
+    sheet[f"P{deductions}"] = f"=N{third}-O{deductions}"
+    if line_basis:
+        # A small purchase such as HKD 0.017 at 2.91% must not display as 0.00.
+        for column in range(5, 17):
+            sheet.cell(deductions, column).number_format = "0.0000"
+        sheet[f"D{third}"].number_format = "0.0000"
+
+
 def _build_summary_sheet(
     workbook: Workbook,
     quote: InternalQuote,
@@ -1940,6 +2076,7 @@ def _build_summary_sheet(
     t2 = _rr2_values(rr2_cost_summary, "t2")
     t3 = _rr2_values(rr2_cost_summary, "t3")
     t4 = _applicable_tax_rows(rr2_cost_summary, str(getattr(quote, "factory_id", "")))
+    line_tax = _uses_line_tax(quote, rr2_cost_summary)
     markup_tiers = _shipping_markup_tiers(shipping)
     active_tier = next((row for row in markup_tiers if row.get("is_active")), markup_tiers[-1])
     testing_fee_total_usd, testing_fee_tiers = _testing_fee_values(
@@ -2040,7 +2177,7 @@ def _build_summary_sheet(
             1,
             (
                 ("含税1%", _tax_rate(reference_snapshot, "tax_1_percent", 0.0099)),
-                ("", ""),
+                ("含税3%", _tax_rate(reference_snapshot, "tax_3_percent", 0.0291)) if "purchase_tax_3" in t4 else ("", ""),
                 (t4.get("sewhair13", {}).get("label", ""), _percent_fraction(t4.get("sewhair13", {}).get("rate_percent")) if t4.get("sewhair13", {}).get("rate_percent") is not None else ""),
                 (t4.get("sewcloth13", {}).get("label", ""), _percent_fraction(t4.get("sewcloth13", {}).get("rate_percent")) if t4.get("sewcloth13", {}).get("rate_percent") is not None else ""),
             ),
@@ -2048,7 +2185,7 @@ def _build_summary_sheet(
         (
             3,
             (
-                ("吸塑类4%", _tax_rate(reference_snapshot, "blister", 0.04)),
+                ("含税6%" if line_tax else "吸塑类6%", _tax_rate(reference_snapshot, "blister", 0.06)),
                 ("运费含税9%", _tax_rate(reference_snapshot, "freight_tax_9", 0.0826)),
                 ("含税13%类", _tax_rate(reference_snapshot, "tax_13_percent", 0.115)),
                 ("纸箱类", ""),
@@ -2227,6 +2364,9 @@ def _build_summary_sheet(
         return category
 
     def add_purchase_details(tax_tag: str, category: str, amount: object) -> None:
+        if line_tax and category not in {"五金", "马达"}:
+            # An unallocated adjustment has no supplier tax point.
+            tax_tag = ""
         matches = [line for line in purchase_lines
                    if ordinary_purchase_category(line) == category
                    and _float_value(line.get("amount_hkd")) > 0]
@@ -2234,7 +2374,7 @@ def _build_summary_sheet(
             add_detail(tax_tag, category, category, amount)
             return
         for line in matches:
-            detail_rows.append((tax_tag, category, _purchase_detail_label(line, category),
+            detail_rows.append((_pricing_entry_tax_tag(line, line_tax=line_tax), category, _purchase_detail_label(line, category),
                                 _pricing_entry_amount(line)))
         # Electronic department totals include supplier overhead/profit/tax.
         # Preserve those costs separately instead of disguising them as unit prices.
@@ -2980,6 +3120,8 @@ def _build_summary_sheet(
                         for row in range(detail_start_row, detail_formula_end_row + 1)
                         if _safe_text(sheet.cell(row, 2).value) == category
                         and _safe_text(sheet.cell(row, 3).value) == description
+                        and (entry.get("kind") not in {"material", "packaging_material"}
+                             or (sheet.cell(row, 1).value or "") == _pricing_entry_tax_tag(entry, line_tax=line_tax))
                         and row not in detached_purchase_rows
                     ),
                     None,
@@ -3032,7 +3174,7 @@ def _build_summary_sheet(
                     amount_formula = f"={format(_float_value(amount_formula), '.10g')}"
                 for column, value in enumerate(
                     (
-                        _pricing_entry_tax_tag(entry),
+                        _pricing_entry_tax_tag(entry, line_tax=line_tax),
                         category,
                         description,
                         amount_formula,
@@ -3322,12 +3464,6 @@ def _build_summary_sheet(
             for start, end in summary_detail_ranges
         )
 
-    def sum_tax_tag(tax_tag: str) -> str:
-        return "=" + "+".join(
-            f'SUMIF($A${start}:$A${end},"{tax_tag}",$D${start}:$D${end})'
-            for start, end in summary_detail_ranges
-        )
-
     def style_summary_pair(
         header_row: int,
         headers: list[object],
@@ -3450,19 +3586,8 @@ def _build_summary_sheet(
     sheet.cell(third_header_row, 14).font = Font(name="宋体", size=10, bold=True, color=TEMPLATE_BLUE)
     sheet.cell(third_value_row, 14).font = Font(name="宋体", size=10, bold=True, color=TEMPLATE_BLUE)
 
-    tax_keys = (
-        "tax1",
-        "slush3",
-        "sewhair13",
-        "sewcloth13",
-        "suction6",
-        "freight9",
-        "tax13b",
-        "carton",
-        "labor13",
-    )
     tax_headers = ["人民币外购件成本", "含税13%类成本", ""] + [
-        _safe_text(t4.get(key, {}).get("label", "")) for key in tax_keys
+        _safe_text(t4.get(key, {}).get("label", "")) for key in _TAX_COLUMNS
     ]
     for column in range(3, 17):
         value = tax_headers[column - 3] if column - 3 < len(tax_headers) else ""
@@ -3478,25 +3603,17 @@ def _build_summary_sheet(
         )
 
     tax_amount_row = tax_header_row + 1
-    tax_13_formula = sum_tax_tag("¥13%")
-    rmb_purchase_formula = f"=D{tax_amount_row}+{sum_tax_tag('¥1%')[1:]}"
     for column in range(3, 17):
-        if column == 3:
-            value: object = rmb_purchase_formula
-            number_format = amount_format
-        elif column == 4:
-            value = tax_13_formula
-            number_format = amount_format
-        elif column == 5:
-            value = ""
+        if column <= 5:
+            value: object = ""
             number_format = amount_format
         elif 6 <= column <= 14:
-            key = tax_keys[column - 6]
+            key = _TAX_COLUMNS[column - 6]
             rate_percent = t4.get(key, {}).get("rate_percent")
             value = (
                 ""
                 if t4.get(key, {}).get("rate_percent") is None
-                else _percent_fraction(rate_percent)
+                else _float_value(rate_percent) / 100 if line_tax else _percent_fraction(rate_percent)
             )
             number_format = "0.00%"
         elif column == 15:
@@ -3531,31 +3648,13 @@ def _build_summary_sheet(
             wrap_text=False,
             number_format=amount_format,
         )
-    tax_amount_references = {
-        "tax1": f"H{second_value_row}",
-        "slush3": f"G{first_value_row}",
-        "sewhair13": str(_float_value(t4.get("sewhair13", {}).get("amount_hkd"))),
-        "sewcloth13": str(_float_value(t4.get("sewcloth13", {}).get("amount_hkd"))),
-        "suction6": f"M{first_value_row}",
-        "freight9": f"K{second_value_row}",
-        "tax13b": f"D{tax_amount_row}",
-        "carton": f"J{second_value_row}",
-        "labor13": f"SUM(E{third_value_row}:F{third_value_row},H{third_value_row})",
-    }
-    for column, key in enumerate(tax_keys, start=6):
-        if t4.get(key, {}).get("rate_percent") is None:
-            sheet.cell(deduction_row, column).value = ""
-        else:
-            amount_reference = tax_amount_references[key]
-            sheet.cell(deduction_row, column).value = (
-                f"={amount_reference}*{get_column_letter(column)}{tax_amount_row}"
-            )
-    sheet.cell(deduction_row, 15).value = f"=SUM(F{deduction_row}:N{deduction_row})"
-    sheet.cell(deduction_row, 16).value = f"=N{third_value_row}-O{deduction_row}"
+    _write_tax_formulas(sheet, rr2_cost_summary, t4, first_value_row, summary_detail_ranges, line_tax, outer_right_column)
 
     # Workbook presentation/printing settings.
+    tax_point_width = max([2, *(len(key.removeprefix("purchase_tax_")) for key in t4
+                                if key.startswith("purchase_tax_"))])
     widths = {
-        "A": 3.5833333333,
+        "A": tax_point_width + 3.5 if line_tax else 3.5833333333,
         "B": 7.5,
         "C": 26.5,
         "D": 10.3333333333,
@@ -3725,6 +3824,7 @@ def _replace_with_component_summary_sheet(
     source.title = "_报价明细计算"
     target = workbook.create_sheet("报价明细", 0)
     target._quote_material_cells = source._quote_material_cells
+    line_tax = _uses_line_tax(quote, rr2_cost_summary)
     shipping = _dict_value(rr2_cost_summary.get("shipping_pricing", {}))
     pricing_groups = _list_of_dicts(shipping.get("pricing_groups", []))
     pricing_entries = _purchase_pricing_entries(_list_of_dicts(shipping.get("pricing_entries", [])), sections)
@@ -3901,7 +4001,7 @@ def _replace_with_component_summary_sheet(
                     detail_values.append(("¥13%", category, label, f"=H{start_row}-SUM(D{row}:D{row + pcb_offset - 1})"))
                 if key == "电池":
                     for entry in battery_entries:
-                        detail_values.append(("¥13%", category, _purchase_detail_label(entry, key),
+                        detail_values.append((_pricing_entry_tax_tag(entry, line_tax=line_tax), category, _purchase_detail_label(entry, key),
                                               _pricing_entry_amount(entry)))
                 if not selected and key != "PCB" and not (key == "电池" and battery_entries):
                     detail_values.append(("¥13%", category, key, 0))
@@ -3913,7 +4013,7 @@ def _replace_with_component_summary_sheet(
                     total_formula += f"+{format(external_battery, '.12g')}"
             _template_cell(target, start_row, 8, total_formula, number_format="0.000")
         else:
-            detail_values = [(_pricing_entry_tax_tag(entry), _pricing_entry_summary_category(entry),
+            detail_values = [(_pricing_entry_tax_tag(entry, line_tax=line_tax), _pricing_entry_summary_category(entry),
                               _purchase_detail_label(entry, department_name), _pricing_entry_amount(entry))
                              for entry in entries]
         for values in detail_values:
@@ -4126,7 +4226,7 @@ def _replace_with_component_summary_sheet(
             category = _pricing_entry_summary_category(entry)
             detail_values.append(
                 (
-                    _pricing_entry_tax_tag(entry),
+                    _pricing_entry_tax_tag(entry, line_tax=line_tax),
                     category,
                     _purchase_detail_label(entry, category),
                     _pricing_entry_amount(entry),
@@ -4388,7 +4488,7 @@ def _replace_with_component_summary_sheet(
         if entry.get("source_path") and (not is_carton or entry.get("carton_price_label")):
             description = SourceLabel(description, entry["section"], entry["source_path"])
         for column, value in enumerate(
-            (_pricing_entry_tax_tag(entry), category, description, amount), start=1,
+            (_pricing_entry_tax_tag(entry, line_tax=line_tax), category, description, amount), start=1,
         ):
             _template_cell(
                 target,
@@ -4746,7 +4846,6 @@ def _replace_with_component_summary_sheet(
         third_header_row = first_header_row + 6
         third_value_row = third_header_row + 1
         tax_header_row = first_header_row + 9
-        tax_amount_row = tax_header_row + 1
         deduction_row = tax_header_row + 3
 
         def visible_sumif(
@@ -4845,49 +4944,8 @@ def _replace_with_component_summary_sheet(
             f"+M{second_value_row}"
         )
 
-        tax_13_formula = visible_sumif("A", '"¥13%"')
-        tax_1_formula = visible_sumif("A", '"¥1%"')[1:]
-        target.cell(tax_amount_row, 4).value = tax_13_formula
-        target.cell(tax_amount_row, 3).value = (
-            f"=D{tax_amount_row}+{tax_1_formula}"
-        )
         t4 = _applicable_tax_rows(rr2_cost_summary, str(getattr(quote, "factory_id", "")))
-        tax_keys = (
-            "tax1",
-            "slush3",
-            "sewhair13",
-            "sewcloth13",
-            "suction6",
-            "freight9",
-            "tax13b",
-            "carton",
-            "labor13",
-        )
-        tax_amount_references = {
-            "tax1": f"H{second_value_row}",
-            "slush3": f"G{first_value_row}",
-            "sewhair13": str(_float_value(t4.get("sewhair13", {}).get("amount_hkd"))),
-            "sewcloth13": str(_float_value(t4.get("sewcloth13", {}).get("amount_hkd"))),
-            "suction6": f"M{first_value_row}",
-            "freight9": f"K{second_value_row}",
-            "tax13b": f"D{tax_amount_row}",
-            "carton": f"J{second_value_row}",
-            "labor13": f"SUM(E{third_value_row}:F{third_value_row},H{third_value_row})",
-        }
-        for column, key in enumerate(tax_keys, start=6):
-            if t4.get(key, {}).get("rate_percent") is None:
-                target.cell(deduction_row, column).value = ""
-                continue
-            amount_reference = tax_amount_references[key]
-            target.cell(deduction_row, column).value = (
-                f"={amount_reference}*{get_column_letter(column)}{tax_amount_row}"
-            )
-        target.cell(deduction_row, 15).value = (
-            f"=SUM(F{deduction_row}:N{deduction_row})"
-        )
-        target.cell(deduction_row, 16).value = (
-            f"=N{third_value_row}-O{deduction_row}"
-        )
+        _write_tax_formulas(target, rr2_cost_summary, t4, first_value_row, visible_detail_ranges, line_tax, outer_right_column)
 
     target.freeze_panes = "A8"
     target.sheet_view.showGridLines = source.sheet_view.showGridLines
