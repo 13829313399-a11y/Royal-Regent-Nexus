@@ -8,7 +8,9 @@ from struct import error as StructError
 import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from xml.etree.ElementTree import ParseError, fromstring
 from zipfile import BadZipFile, ZipFile
+from zlib import error as ZlibError
 
 from fastapi import HTTPException
 from xlrd.compdoc import CompDoc, CompDocError
@@ -20,6 +22,55 @@ GUIDE_NAME = '船务指南.ppt'
 BUNDLED_GUIDE = BACKEND_DIR.parent / 'src' / 'features' / 'shipping-management' / 'assets' / 'shipping-guide.ppt'
 GUIDE_SUFFIXES = {'.ppt', '.pptx'}
 CURRENT_VERSION = 'current'
+PPTX_PACKAGE_NS = 'http://schemas.openxmlformats.org/package/2006'
+PPTX_NAMESPACES = {
+    'http://schemas.openxmlformats.org/presentationml/2006/main':
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+    'http://purl.oclc.org/ooxml/presentationml/main':
+        'http://purl.oclc.org/ooxml/officeDocument/relationships',
+}
+PPTX_MAIN_TYPE = 'application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml'
+
+
+def _is_pptx(content: bytes) -> bool:
+    try:
+        with ZipFile(BytesIO(content)) as archive:
+            if sum(entry.file_size for entry in archive.infolist()) > 100 * 1024 * 1024 or archive.testzip():
+                return False
+            manifest = fromstring(archive.read('[Content_Types].xml'))
+            main_type = manifest.find(f"{{{PPTX_PACKAGE_NS}/content-types}}Override[@PartName='/ppt/presentation.xml']")
+            if main_type is None or main_type.get('ContentType') != PPTX_MAIN_TYPE:
+                return False
+            presentation = fromstring(archive.read('ppt/presentation.xml'))
+            namespace, _, root = presentation.tag.removeprefix('{').partition('}')
+            office_rel = PPTX_NAMESPACES.get(namespace)
+            if root != 'presentation' or office_rel is None:
+                return False
+            package_relationships = fromstring(archive.read('_rels/.rels'))
+            if not any(
+                rel.get('Type') == f'{office_rel}/officeDocument'
+                and rel.get('Target', '').lstrip('/') == 'ppt/presentation.xml'
+                and rel.get('TargetMode') != 'External' for rel in package_relationships
+            ):
+                return False
+            slides = presentation.findall(f'{{{namespace}}}sldIdLst/{{{namespace}}}sldId')
+            if not slides:
+                return True
+            relationships = fromstring(archive.read('ppt/_rels/presentation.xml.rels'))
+            slide_targets = {
+                rel.get('Id'): rel.get('Target', '').removeprefix('/ppt/')
+                for rel in relationships
+                if rel.get('Type') == f'{office_rel}/slide' and rel.get('TargetMode') != 'External'
+            }
+            for slide in slides:
+                target = slide_targets.get(slide.get(f'{{{office_rel}}}id'), '')
+                if not re.fullmatch(r'slides/[^/]+\.xml', target):
+                    return False
+                if fromstring(archive.read(f'ppt/{target}')).tag != f'{{{namespace}}}sld':
+                    return False
+            return True
+    except (BadZipFile, KeyError, OSError, ParseError, RuntimeError, ValueError, ZlibError):
+        return False
 
 
 def _imported_guide(factory_id: str) -> Path | None:
@@ -70,11 +121,7 @@ def open_edit_copy(factory_id: str, path: Path) -> Path:
 
 def _is_presentation(content: bytes, suffix: str) -> bool:
     if suffix == '.pptx':
-        try:
-            with ZipFile(BytesIO(content)) as archive:
-                return {'[Content_Types].xml', 'ppt/presentation.xml'}.issubset(archive.namelist())
-        except BadZipFile:
-            return False
+        return _is_pptx(content)
     if not content.startswith(bytes.fromhex('D0 CF 11 E0 A1 B1 1A E1')):
         return False
     try:

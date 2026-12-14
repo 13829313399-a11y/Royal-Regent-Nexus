@@ -11,7 +11,9 @@ from openpyxl.utils.exceptions import InvalidFileException
 import xlrd
 
 from app.services.shipping_bulk_truck import HEADERS as TRUCK_XLSX_HEADERS
-from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, normalize_shipment_line, shipping_number
+from app.services.shipping_sheet_numbers import (
+    CUBIC_FEET_PER_CBM, MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, normalize_shipment_line, shipping_number,
+)
 
 
 DK_TEMPLATE = ('序号', '洋行', '合同', '备案货号', '走货申报货号', '数量', '件数', '毛重', '净重', '体积CBM')
@@ -37,7 +39,7 @@ def _read_rows(raw: bytes) -> list[list]:
                 if sheet.max_row and sheet.max_row > MAX_WORKBOOK_ROWS:
                     raise HTTPException(413, '工作簿行数超过上限')
                 rows = []
-                for row in sheet.iter_rows(max_col=20, values_only=True):
+                for row in sheet.iter_rows(max_col=MANUAL_CBM_COLUMN + 1, values_only=True):
                     if len(rows) == MAX_WORKBOOK_ROWS:
                         raise HTTPException(413, '工作簿行数超过上限')
                     rows.append(list(row))
@@ -48,7 +50,7 @@ def _read_rows(raw: bytes) -> list[list]:
             sheet = workbook.sheet_by_index(0)
             return [[
                 _xls_value(cell, workbook.datemode)
-                for cell in sheet.row(row)[:20]
+                for cell in sheet.row(row)[:MANUAL_CBM_COLUMN + 1]
             ] for row in range(sheet.nrows)]
     except (BadZipFile, InvalidFileException, xlrd.XLRDError, IndexError, KeyError, ValueError, OSError, SyntaxError) as error:
         raise HTTPException(422, '无法读取此 Excel 工作簿') from error
@@ -132,7 +134,8 @@ def _detail_rows(rows: list[list], heading: int, total_col: int, *, numbered: bo
     return result, rows[:heading] + rows[end:], total_row
 
 
-def _measurements(row: list, cartons: int, gross: int, net: int, cbm: int, gross_rate: int, net_rate: int, volume: int) -> dict:
+def _measurements(row: list, cartons: int, gross: int, net: int, cbm: int, gross_rate: int, net_rate: int,
+                  volume: int, *, has_override_column: bool) -> dict:
     def number(index: int):
         return shipping_number(_cell(row, index))
 
@@ -141,6 +144,8 @@ def _measurements(row: list, cartons: int, gross: int, net: int, cbm: int, gross
         'grossPerCarton': number(gross_rate), 'netPerCarton': number(net_rate),
     })
     line.update(cbm=number(cbm), cartonVolume=number(volume))
+    if has_override_column and _cell(row, MANUAL_CBM_COLUMN) == 1 and line['cbm'] is not None and line['cbm'] >= 0:
+        line['cbmOverride'] = line['cbm']
     if line['cbm'] is None and line['cartons'] is not None and line['cartonVolume'] is not None:
         line['cbm'] = line['cartons'] * (line['cartonVolume'] / CUBIC_FEET_PER_CBM)
     return line
@@ -159,10 +164,12 @@ def _cabinet(rows: list[list]) -> dict:
     offset = 1 if template else 0
     details, info, total = _detail_rows(rows, 6, 3 + offset, numbered=template, footer_size=7 if template else 8)
     has_brand = _compact(_cell(rows[6], 16 if template else 14)) == '品牌'
+    has_override_column = _cell(rows[6], MANUAL_CBM_COLUMN) == MANUAL_CBM_HEADER
     lines = []
     for row, blank_after in details:
         values = [_text(_cell(row, i + offset)) for i in range(14)]
-        measured = _measurements(row, 5 + offset, 6 + offset, 7 + offset, 8 + offset, 10 + offset, 11 + offset, 19)
+        measured = _measurements(row, 5 + offset, 6 + offset, 7 + offset, 8 + offset, 10 + offset, 11 + offset, 19,
+                                 has_override_column=has_override_column)
         quantity = shipping_number(_cell(row, 4 + offset))
         lines.append({
             'id': f'row-{len(lines) + 1}', 'blankAfter': blank_after, 'tradingCompany': values[0],
@@ -203,13 +210,14 @@ def _truck(rows: list[list]) -> dict:
         raise HTTPException(422, '所选文件不是本模块导出的盐田散货车货单')
     details, info, total = _detail_rows(rows, 5 if template else 4, 7 if template else 0, numbered=True, trailing_gap=not template)
     has_brand = not template or _compact(_cell(rows[5], 18)) == '品牌'
+    has_override_column = _cell(rows[5 if template else 4], MANUAL_CBM_COLUMN) == MANUAL_CBM_HEADER
     lines = []
     for row, blank_after in details:
         def text(index: int) -> str:
             return _text(_cell(row, index))
 
-        measured = (_measurements(row, 8, 9, 10, 11, 15, 16, 19) if template
-                    else _measurements(row, 6, 8, 9, 10, 12, 13, 14))
+        columns = (8, 9, 10, 11, 15, 16, 19) if template else (6, 8, 9, 10, 12, 13, 14)
+        measured = _measurements(row, *columns, has_override_column=has_override_column)
         quantity = shipping_number(_cell(row, 7 if template else 5))
         lines.append({
             'id': f'row-{len(lines) + 1}', 'blankAfter': blank_after, 'tradingHouse': text(1), 'contract': text(2),

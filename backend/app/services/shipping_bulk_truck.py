@@ -26,7 +26,10 @@ from app.services.shipping_loading import _style_from_template
 from app.services.xls_formula import XlsFormula, write_xls_value
 from app.services.xlsx_formula import save_with_formula_results
 from app.services.shipping_sheet_layout import center_xlsx_table, copy_xls_with_space, detail_slots
-from app.services.shipping_sheet_numbers import cbm_formula, manual_shipment_cbm, normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm
+from app.services.shipping_sheet_numbers import (
+    MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, cbm_formula, manual_shipment_cbm, normalize_shipment_volume,
+    shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm,
+)
 
 TO_NAMES = ('苏迪', '罗梓良')
 FROM_NAME = '农建壮'
@@ -249,6 +252,8 @@ def _render_template(payload: dict) -> bytes:
     sheet.fit_height_to_pages = 1
     sheet.print_grid = False
     sheet.col(19).hidden = True
+    sheet.col(MANUAL_CBM_COLUMN).hidden = True
+    sheet.write(5, MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER)
     sheet.write(5, 19, '每箱体积 (ft³)')
     source = book_in.sheet_by_index(0)
     cache: dict[tuple[int, bool, bool], xlwt.XFStyle] = {}
@@ -341,6 +346,8 @@ def _render_template(payload: dict) -> bytes:
         for col, value in enumerate(values):
             write(row, col, value, style_row=style_row, detail=True)
         sheet.write(row, 19, shipment_carton_volume(line))
+        if manual_shipment_cbm(line) is not None:
+            sheet.write(row, MANUAL_CBM_COLUMN, True)
 
     write(11, 13, f"国家：{next((str(line.get('country') or '') for line in lines if line.get('country')), '')}")
     write(12, 13, str(header.get('consolidator') or ''))
@@ -416,6 +423,9 @@ def _render_generated(payload: dict) -> bytes:
     put('P4', f"成交方式：{header.get('tradeTerm') or 'FOB'}", bordered=False)
     for index, text in enumerate(HEADERS, start=1):
         put(f'{get_column_letter(index)}5', text, bold=True)
+    override_col = get_column_letter(MANUAL_CBM_COLUMN + 1)
+    sheet.column_dimensions[override_col].hidden = True
+    sheet.cell(5, MANUAL_CBM_COLUMN + 1, MANUAL_CBM_HEADER)
 
     row = 6
     results: dict[str, int | float] = {}
@@ -431,7 +441,9 @@ def _render_generated(payload: dict) -> bytes:
             put(f'{get_column_letter(index)}{row}', value if value is not None else '')
         if isinstance(line.get('brand'), str):
             sheet[f'P{row}'].data_type = 's'
-        if manual_shipment_cbm(line) is None and (carton_volume is not None or cbm is None):
+        if manual_shipment_cbm(line) is not None:
+            sheet.cell(row, MANUAL_CBM_COLUMN + 1, True)
+        elif carton_volume is not None or cbm is None:
             put(f'K{row}', '=' + cbm_formula(f'G{row}', f'O{row}'))
             if cbm is not None:
                 results[f'K{row}'] = cbm
@@ -445,7 +457,7 @@ def _render_generated(payload: dict) -> bytes:
     if row > 6:
         results[f'K{row}'] = totals['cbm']
     sheet[f'K{row}'].number_format = '0.00'
-    center_xlsx_table(sheet, 5, row, len(HEADERS))
+    center_xlsx_table(sheet, 5, row, MANUAL_CBM_COLUMN + 1)
     row += 2
     put(f'L{row}', 'FROM:', bordered=False)
     put(f'N{row}', header.get('fromName') or FROM_NAME, bordered=False)

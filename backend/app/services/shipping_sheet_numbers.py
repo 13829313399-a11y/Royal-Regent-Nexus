@@ -4,6 +4,8 @@ from app.services.xls_formula import XlsFormula
 
 
 CUBIC_FEET_PER_CBM = 35.34
+MANUAL_CBM_COLUMN = 20  # U is outside the printed and editable shipment columns.
+MANUAL_CBM_HEADER = '手填CBM'
 
 
 def normalize_shipment_volume(line: dict) -> dict:

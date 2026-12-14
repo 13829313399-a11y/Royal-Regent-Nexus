@@ -13,6 +13,32 @@ from app.services import file_open, shipping_exports, shipping_guides
 from app.services.auth import AuthContext, AuthGrantContext, get_current_user
 
 
+def _pptx(*, include_slide=True):
+    package = 'http://schemas.openxmlformats.org/package/2006'
+    presentation = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+    office_rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    content = BytesIO()
+    with ZipFile(content, 'w') as workbook:
+        workbook.writestr('[Content_Types].xml', f'<Types xmlns="{package}/content-types">'
+                         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                         '<Override PartName="/ppt/presentation.xml" '
+                         'ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+                         '<Override PartName="/ppt/slides/slide1.xml" '
+                         'ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>')
+        workbook.writestr('_rels/.rels', f'<Relationships xmlns="{package}/relationships">'
+                         f'<Relationship Id="rId1" Type="{office_rel}/officeDocument" Target="ppt/presentation.xml"/></Relationships>')
+        workbook.writestr('ppt/presentation.xml', f'<p:presentation xmlns:p="{presentation}" xmlns:r="{office_rel}">'
+                         '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+                         '<p:sldSz cx="9144000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>')
+        workbook.writestr('ppt/_rels/presentation.xml.rels', f'<Relationships xmlns="{package}/relationships">'
+                         f'<Relationship Id="rId1" Type="{office_rel}/slide" Target="slides/slide1.xml"/></Relationships>')
+        if include_slide:
+            workbook.writestr('ppt/slides/slide1.xml', f'<p:sld xmlns:p="{presentation}"><p:cSld><p:spTree>'
+                             '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+                             '<p:grpSpPr/></p:spTree></p:cSld></p:sld>')
+    return content.getvalue()
+
+
 def test_guide_opens_independent_edit_copies_and_enforces_shipping_access(tmp_path, monkeypatch):
     guide = tmp_path / '船务指南.ppt'
     guide.write_bytes(b'original')
@@ -113,7 +139,8 @@ def test_import_activates_the_saved_guide_for_one_factory_only(tmp_path, monkeyp
     with ZipFile(buf, 'w') as pptx:
         pptx.writestr('[Content_Types].xml', '<Types/>')
         pptx.writestr('ppt/presentation.xml', '<presentation/>')
-    updated = buf.getvalue()
+    spoofed = buf.getvalue()
+    updated = _pptx()
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_current_user] = user
@@ -125,6 +152,8 @@ def test_import_activates_the_saved_guide_for_one_factory_only(tmp_path, monkeyp
         assert client.post(url, params=hx, files={'file': ('第一版.ppt', original)}).json() == {'filename': '第一版.ppt'}
         assert client.post(url, params=hx, files={'file': ('更新指南.pptx', updated)}).json() == {'filename': '更新指南.pptx'}
         assert client.post(url, params=hx, files={'file': ('损坏的指南.pptx', b'not a pptx')}).status_code == 422
+        assert client.post(url, params=hx, files={'file': ('假指南.pptx', spoofed)}).status_code == 422
+        assert client.post(url, params=hx, files={'file': ('缺页指南.pptx', _pptx(include_slide=False))}).status_code == 422
         assert client.post(url, params=hx, files={'file': ('损坏的指南.ppt', original[:64])}).status_code == 422
 
         downloaded = client.get(url, params=hx)

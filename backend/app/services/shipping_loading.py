@@ -27,7 +27,10 @@ from app.services.shipping_mail_service import authorize, task_fields
 from app.services.transaction_lock import lock_transaction
 from app.services.xls_formula import XlsFormula, write_xls_value
 from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots
-from app.services.shipping_sheet_numbers import normalize_shipment_line, normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm
+from app.services.shipping_sheet_numbers import (
+    MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, manual_shipment_cbm, normalize_shipment_line,
+    normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm,
+)
 
 SHIPPER = '华兴玩具制品（河源）有限公司'
 PREPARERS = ('农建壮', '小美')
@@ -422,6 +425,8 @@ def _render_template(payload: dict) -> bytes:
     sheet.row(4).height = 600
     sheet.row(5).height = 620
     sheet.col(19).hidden = True
+    sheet.col(MANUAL_CBM_COLUMN).hidden = True
+    sheet.write(6, MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER)
     sheet.write(6, 19, '每箱体积 (ft³)')
     source = book_in.sheet_by_index(0)
     cache: dict[tuple[int, bool], xlwt.XFStyle] = {}
@@ -531,6 +536,8 @@ def _render_template(payload: dict) -> bytes:
         for col, value in enumerate(values):
             write(row, col, value, style_row=style_row, detail=True)
         sheet.write(row, 19, shipment_carton_volume(line))
+        if manual_shipment_cbm(line) is not None:
+            sheet.write(row, MANUAL_CBM_COLUMN, True)
 
     write(15, 6, f'车牌:{header.get("plate") or ""}')
     write(16, 4, header.get('photoNote') or '注:要照相')
@@ -575,6 +582,8 @@ def _render_built(payload: dict) -> bytes:
     book = xlwt.Workbook(encoding='utf-8')
     sheet = book.add_sheet((sheet_title(header) or 'SO 出货表')[:31])
     sheet.col(19).hidden = True
+    sheet.col(MANUAL_CBM_COLUMN).hidden = True
+    sheet.write(6, MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER)
     sheet.write(6, 19, '每箱体积 (ft³)')
 
     widths = [1900, 3264, 3264, 4454, 1632, 1568, 1952, 1920, 1792, 1344, 1632, 1600, 3402, 1300]
@@ -685,6 +694,8 @@ def _render_built(payload: dict) -> bytes:
             if value is not None:
                 put(row, col, value, detail_style, detail=True)
         sheet.write(row, 19, shipment_carton_volume(line))
+        if manual_shipment_cbm(line) is not None:
+            sheet.write(row, MANUAL_CBM_COLUMN, True)
 
     put(20, 3, '合计', bold)
     for col, key in ((5, 'cartons'), (6, 'grossWeight'), (7, 'netWeight')):
