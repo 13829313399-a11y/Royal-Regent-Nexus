@@ -169,64 +169,125 @@ function createMarkup(dialog,stage,frame,image){
   return {
     open(p,onEdit){
       editor.reset();drawing=null;photo=p;save=onEdit;tool='browse';ready=false;
-      marks=p?.marks||[];history.reset(marks);bar.hidden=true;redraw();
+      marks=p?.marks||[];history.reset(marks);bar.hidden=!onEdit||p.kind!=='issue';redraw();
     },
-    editing(enabled){bar.hidden=!enabled||photo?.kind!=='issue';editor.reset();select('browse')},
     loaded(){ready=true;layer.setAttribute('viewBox',`0 0 ${image.naturalWidth} ${image.naturalHeight}`);redraw()}
   };
 }
-// Viewer opens the archive itself. Two fingers zoom about their midpoint; one drags.
-function createViewer(){
+// Like QC's photo gallery, scroll a photo and its marks as a single slide.
+// The two end caps let a swipe cross the seam without pulling the page sideways.
+function mountPhotoGallery(track,photos,first,source,onSelect){
+  const loop=photos.length>1,sequence=loop?[photos.at(-1),...photos,photos[0]]:photos;
+  const slides=sequence.map(()=>{
+    const slide=document.createElement('div');
+    slide.className='gallery-slide';track.append(slide);return slide;
+  });
+  const loaded=new Map();
+  let slot=photos.indexOf(first)+Number(loop),settle;
+  function release(i){
+    const frame=loaded.get(i);
+    if(!frame)return;
+    loaded.delete(i);
+    const img=frame.firstChild;
+    if(img.src.startsWith('blob:'))URL.revokeObjectURL(img.src);
+    img.removeAttribute('src');slides[i].replaceChildren();
+  }
+  async function load(i){
+    if(!slides[i]||loaded.has(i))return;
+    const slide=slides[i],photo=sequence[i],frame=document.createElement('div');
+    // Move the decoded end cap into its matching slot instead of flashing a reload.
+    for(const [j,old] of loaded){
+      if(sequence[j]===photo&&old.isConnected&&Math.abs(j-slot)>1){
+        loaded.delete(j);loaded.set(i,old);slide.replaceChildren(old);return;
+      }
+    }
+    loaded.set(i,frame);frame.className='gallery-image';
+    frame.innerHTML='<img draggable="false"><svg class="mark-layer" aria-hidden="true"></svg>';
+    const image=frame.firstChild,layer=frame.lastChild;
+    image.alt=photo.kind==='receipt'?'来料单原图':'现场照片原图';
+    slide.textContent='正在读取照片…';
+    try{
+      const src=await source(photo);
+      if(loaded.get(i)!==frame)return;
+      image.src=typeof src==='string'?src:URL.createObjectURL(src);
+      await image.decode();
+      if(loaded.get(i)!==frame)return;
+      const w=image.naturalWidth,h=image.naturalHeight;
+      frame.style.setProperty('--ratio',w/h);
+      layer.setAttribute('viewBox',`0 0 ${w} ${h}`);
+      QcPhotoShapes.paint(layer,w,h,photo.marks||[]);
+      slide.replaceChildren(frame);
+      if(slot===i)onSelect(frame,index());
+    }catch{
+      if(loaded.get(i)!==frame)return;
+      const retry=document.createElement('button');
+      retry.type='button';retry.textContent='照片未加载，点此重试';
+      retry.onclick=()=>{release(i);load(i)};
+      slide.replaceChildren(retry);
+    }
+  }
+  const index=()=>(slot-Number(loop)+photos.length)%photos.length;
+  function select(i){
+    slot=i;
+    for(const [j,slide] of slides.entries()){
+      slide.inert=j!==slot;slide.setAttribute('aria-hidden',String(slide.inert));
+    }
+    load(slot);load(slot-1);load(slot+1);
+    for(const j of loaded.keys())if(Math.abs(j-slot)>1)release(j);
+    onSelect(loaded.get(slot),index());
+  }
+  function resize(){track.scrollLeft=slot*track.clientWidth}
+  function wrap(){
+    if(!loop||Math.abs(track.scrollLeft-slot*track.clientWidth)>1)return;
+    if(slot===0||slot===slides.length-1){select(index()+1);resize()}
+  }
+  select(slot);resize();
+  track.onscroll=()=>{
+    if(!track.clientWidth)return;
+    const i=Math.max(0,Math.min(slides.length-1,Math.round(track.scrollLeft/track.clientWidth)));
+    if(i!==slot)select(i);
+    clearTimeout(settle);settle=setTimeout(wrap,150);
+  };
+  track.onscrollend=wrap;
+  return {
+    resize,
+    turn(step){
+      wrap();
+      track.scrollTo({left:(slot+step)*track.clientWidth,
+        behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
+    },
+    destroy(){
+      clearTimeout(settle);track.onscroll=track.onscrollend=null;
+      for(const i of loaded.keys())release(i);
+      track.replaceChildren();
+    }
+  };
+}
+// Both modes zoom about the fingers' midpoint; only the editor captures a stationary press.
+function createViewer(localFile){
   const dialog=document.createElement('dialog');dialog.id='viewer';dialog.setAttribute('aria-label','高清照片预览');
-  dialog.innerHTML=`<header tabindex="-1" autofocus><h2 id="photoTitle" hidden></h2><span id="imageInfo" role="status"></span><button id="savePhoto" aria-haspopup="dialog" hidden>保存原图</button><button id="editPhoto" hidden>编辑</button><button id="closePhoto" aria-label="关闭照片">×</button></header>
-    <p id="photoContext" hidden></p>
+  dialog.innerHTML=`<header tabindex="-1" autofocus><div id="photoCaption" hidden><h2 id="photoTitle"></h2><p id="photoContext"></p></div>
+    <button type="button" id="closePhoto" aria-label="关闭照片"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header>
+    <span id="imageInfo" role="status"></span>
     <div id="markTools" class="photo-markup-tools" aria-label="照片标记" role="group" hidden></div>
-    <div id="imageStage"><div id="photoFrame"><img id="fullImage" draggable="false" alt=""><svg id="markLayer" class="mark-layer"></svg></div></div>
+    <div id="imageStage">
+      <div id="photoFrame"><img id="fullImage" draggable="false" alt=""><svg id="markLayer" class="mark-layer"></svg></div>
+      <div id="photoTrack" hidden></div>
+    </div>
     <footer id="photoTools" hidden></footer>
-    <nav id="photoNav" aria-label="本组照片" hidden><button type="button">‹ 上一张</button><span role="status"></span><button type="button">下一张 ›</button></nav>`;
+    <nav id="photoNav" aria-label="本组照片" hidden>
+      <button type="button" aria-label="上一张"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+      <div><span role="status"></span><small hidden>长按图片保存到手机</small></div>
+      <button type="button" aria-label="下一张"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+    </nav>`;
   document.body.append(dialog);
   const stage=dialog.querySelector('#imageStage'),image=dialog.querySelector('#fullImage'),frame=dialog.querySelector('#photoFrame');
-  const info=dialog.querySelector('#imageInfo'),edit=dialog.querySelector('#editPhoto'),tools=dialog.querySelector('#photoTools');
-  const save=dialog.querySelector('#savePhoto');
-  // A plain image allows the OS long-press menu, outside the viewer's drawing
-  // and pinch gestures. Open it only on an explicit save tap.
-  const exportDialog=document.createElement('dialog');
-  exportDialog.className='photo-export';exportDialog.setAttribute('aria-label','保存照片');
-  exportDialog.innerHTML=`<form method="dialog"><strong tabindex="-1" autofocus>保存照片</strong><button>关闭</button></form>
-    <p>长按图片，选择手机提供的存图选项；也可以下载原文件。</p>
-    <img alt="待保存的照片"><button type="button" class="download-photo">下载图片文件</button>`;
-  document.body.append(exportDialog);
-  const exportImage=exportDialog.querySelector('img'),download=exportDialog.querySelector('.download-photo');
-  let downloadName='';
-  save.onclick=async()=>{
-    const source=url;
-    try{await Session.api('./api/report-permission')}catch(error){info.textContent=error.message;return}
-    if(source!==url||!dialog.open)return;
-    if(!url||!Session.requireScope())return;
-    exportImage.src=url;exportDialog.showModal();
-  };
-  download.onclick=async()=>{
-    const source=url;
-    download.disabled=true;
-    try{
-      await Session.api('./api/report-permission');
-      if(!source||source!==url||!exportDialog.open||!dialog.open)return;
-      const link=document.createElement('a');
-      link.href=source;link.download=downloadName;link.click();
-    }catch(error){
-      if(exportDialog.open)exportDialog.close();
-      info.textContent=error.message;
-    }finally{download.disabled=false}
-  };
-  exportDialog.onclose=()=>exportImage.removeAttribute('src');
-  let markup=null,editing=false,backgroundTap=null;
-  function setEditing(enabled){
-    editing=enabled;markup?.editing(enabled);tools.hidden=!enabled||!tools.childElementCount;
-    edit.textContent=enabled?'结束编辑':'编辑';
-  }
-  edit.onclick=()=>setEditing(!editing);
+  const info=dialog.querySelector('#imageInfo'),tools=dialog.querySelector('#photoTools');
+  const nav=dialog.querySelector('#photoNav'),hint=nav.querySelector('small'),[back,next]=nav.querySelectorAll('button');
+  const track=dialog.querySelector('#photoTrack');
+  let markup=null,backgroundTap=null,gallery=null,zoomFrame=frame;
   // A tap must start and end off the photo. A pan/pinch must never dismiss it.
-  const onBackground=e=>e.target===dialog||e.target===stage;
+  const onBackground=e=>e.target===dialog||e.target===stage||e.target.classList.contains('gallery-slide');
   dialog.addEventListener('pointerdown',e=>{
     backgroundTap=e.isPrimary&&onBackground(e)?{id:e.pointerId,x:e.clientX,y:e.clientY}:null;
   },true);
@@ -241,12 +302,19 @@ function createViewer(){
   const pointers=new Map();
   let scale=1,x=0,y=0,url='',generation=0;
   function apply(){
-    const limitX=Math.max(0,(image.clientWidth*scale-stage.clientWidth)/2);
-    const limitY=Math.max(0,(image.clientHeight*scale-stage.clientHeight)/2);
+    const limitX=Math.max(0,(zoomFrame.clientWidth*scale-stage.clientWidth)/2);
+    const limitY=Math.max(0,(zoomFrame.clientHeight*scale-stage.clientHeight)/2);
     x=Math.max(-limitX,Math.min(limitX,x));y=Math.max(-limitY,Math.min(limitY,y));
-    frame.style.transform=`translate(${x}px,${y}px) scale(${scale})`;
+    zoomFrame.style.transform=`translate(${x}px,${y}px) scale(${scale})`;
+    track.classList.toggle('zoomed',scale>1);
+  }
+  function resetZoom(target){
+    zoomFrame.style.transform='';zoomFrame=target;
+    scale=1;x=y=0;track.classList.remove('zoomed');
+    pointers.clear();backgroundTap=null;
   }
   function fit(){
+    if(gallery){gallery.resize();apply();return}
     if(!image.naturalWidth||!stage.clientWidth)return;
     const ratio=Math.min(1,stage.clientWidth/image.naturalWidth,stage.clientHeight/image.naturalHeight);
     frame.style.width=image.naturalWidth*ratio+'px';frame.style.height=image.naturalHeight*ratio+'px';apply();
@@ -261,68 +329,77 @@ function createViewer(){
     const [a,b]=pointers.values();
     return b?{x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.hypot(a.x-b.x,a.y-b.y)}:{...a,d:0};
   }
-  stage.onpointerdown=e=>{stage.setPointerCapture(e.pointerId);pointers.set(e.pointerId,{x:e.clientX,y:e.clientY})};
+  stage.onpointerdown=e=>{
+    if(e.button!==0)return;
+    // Keep a stationary touch on the actual image for the phone's native save menu.
+    if(!gallery||(scale>1&&e.pointerType==='mouse'))stage.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  };
   stage.onpointermove=e=>{
-    if(!pointers.has(e.pointerId))return;
+    if(!pointers.has(e.pointerId)||(gallery&&pointers.size===1&&scale===1))return;
     const old=geometry();pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});const cur=geometry();
     x+=cur.x-old.x;y+=cur.y-old.y;
     if(old.d&&cur.d)zoom(scale*cur.d/old.d,cur.x,cur.y);else apply();
   };
-  stage.onpointerup=stage.onpointercancel=e=>pointers.delete(e.pointerId);
+  stage.onpointerup=stage.onpointercancel=stage.onlostpointercapture=e=>pointers.delete(e.pointerId);
+  stage.oncontextmenu=()=>{backgroundTap=null};
+  dialog.onkeydown=e=>{
+    if(!gallery||!['ArrowLeft','ArrowRight'].includes(e.key))return;
+    e.preventDefault();gallery.turn(e.key==='ArrowLeft'?-1:1);
+  };
+  back.onclick=()=>gallery.turn(-1);next.onclick=()=>gallery.turn(1);
   stage.ondblclick=e=>zoom(scale>1?1:3,e.clientX,e.clientY);
-  stage.onwheel=e=>{e.preventDefault();zoom(scale*(e.deltaY<0?1.2:.83),e.clientX,e.clientY)};
+  stage.onwheel=e=>{
+    if(gallery&&Math.abs(e.deltaX)>Math.abs(e.deltaY))return;
+    e.preventDefault();zoom(scale*(e.deltaY<0?1.2:.83),e.clientX,e.clientY);
+  };
   document.getElementById('closePhoto').onclick=()=>dialog.close();
   function clearImage(){
     image.removeAttribute('src');dialog.querySelector('#markLayer').replaceChildren();
-    save.hidden=true;if(exportDialog.open)exportDialog.close();
-    if(url)URL.revokeObjectURL(url);url='';pointers.clear();backgroundTap=null;
+    gallery?.destroy();gallery=null;resetZoom(frame);
+    track.classList.remove('can-save');hint.hidden=true;info.textContent='';
+    if(url)URL.revokeObjectURL(url);url='';
   }
   dialog.onclose=()=>{if(!dialog.open){generation++;markup?.open(null,null);clearImage()}};
-  const title=dialog.querySelector('#photoTitle'),context=dialog.querySelector('#photoContext'),nav=dialog.querySelector('#photoNav');
-  return async function open(record,p,onEdit,startEditing=false,localFile=null,gallery=null){
-    const token=++generation;scale=1;x=y=0;apply();
+  return async function open(record,p,{onEdit,photos,title,context}){
+    const token=++generation;
     clearImage();
-    dialog.classList.toggle('gallery-view',!!gallery);
-    title.hidden=context.hidden=nav.hidden=!gallery;
-    dialog.querySelector('#closePhoto').textContent=gallery?'关闭':'×';
-    if(gallery){
-      const {photos}=gallery,index=photos.indexOf(p),[back,next]=nav.querySelectorAll('button');
-      title.textContent=gallery.title;context.textContent=gallery.context;
-      nav.querySelector('span').textContent=`${index+1} / ${photos.length}`;
-      back.disabled=index===0;next.disabled=index===photos.length-1;
-      back.onclick=()=>open(record,photos[index-1],null,false,localFile,gallery);
-      next.onclick=()=>open(record,photos[index+1],null,false,localFile,gallery);
-    }
+    dialog.classList.toggle('gallery-view',!!photos);
+    dialog.querySelector('#photoCaption').hidden=nav.hidden=track.hidden=!photos;
+    frame.hidden=!!photos;
     if(onEdit&&!markup)markup=createMarkup(dialog,stage,frame,image);
-    markup?.open(p,onEdit);edit.hidden=!onEdit;setEditing(startEditing&&!!onEdit);
-    image.alt=p.kind==='receipt'?'来料单原图':'现场照片原图';info.textContent='正在读取照片…';
+    markup?.open(p,onEdit);tools.hidden=!onEdit||!tools.childElementCount;
     if(!dialog.open)dialog.showModal();
+    if(photos){
+      dialog.querySelector('#photoTitle').textContent=title;
+      dialog.querySelector('#photoContext').textContent=context;
+      back.hidden=next.hidden=photos.length===1;
+      const source=async photo=>{
+        const cached=await localFile?.(record,photo);
+        if(cached?.archive||cached?.original)return cached.archive||cached.original;
+        const id=photo.remoteId||photo.id;
+        return Session.readMedia?readMedia(record.id,id):mediaURL(record.id,id);
+      };
+      gallery=mountPhotoGallery(track,photos,p,source,(target,index)=>{
+        resetZoom(target);
+        nav.querySelector('span').textContent=`${index+1} / ${photos.length}`;
+        hint.hidden=!target.isConnected||!track.classList.contains('can-save');
+      });
+      const permission=await Session.api('./api/report-permission').catch(()=>null);
+      if(token!==generation||!dialog.open||!permission?.allowed)return;
+      track.classList.add('can-save');hint.hidden=!zoomFrame.isConnected;
+      return;
+    }
+    image.alt=p.kind==='receipt'?'来料单原图':'现场照片原图';info.textContent='正在读取照片…';
     try{
-      let src=mediaURL(record.id,p.remoteId||p.id);
-      if(onEdit||localFile||Session.readMedia){
-        const cached=localFile?await localFile(p):onEdit?await getFile(record,p):null;
-        if(token!==generation)return;
-        if(!cached&&onEdit&&p.state!=='ready')throw Error('本机照片不可用');
-        const blob=cached?.original||cached?.archive||((Session.readMedia||onEdit)?await readMedia(record.id,p.remoteId||p.id):null);
-        if(token!==generation)return;
-        if(blob){
-          url=URL.createObjectURL(blob);src=url;
-          if(onEdit){
-            save.textContent=cached?.original?'保存原图':'保存归档图';
-            const ext=blob.type.split('/')[1]?.replace('jpeg','jpg')||'jpg';
-            downloadName=blob.name||`IQC-${p.id}.${ext}`;save.hidden=false;
-          }
-        }
-      }
-      image.src=src;await image.decode();
+      const cached=await localFile(record,p);
       if(token!==generation)return;
-      fit();info.textContent='';
-      if(markup)markup.loaded();
-      else{
-        const layer=dialog.querySelector('#markLayer');
-        layer.setAttribute('viewBox',`0 0 ${image.naturalWidth} ${image.naturalHeight}`);
-        QcPhotoShapes.paint(layer,image.naturalWidth,image.naturalHeight,p.marks||[]);
-      }
+      if(!cached&&p.state!=='ready')throw Error('本机照片不可用');
+      const blob=cached?.original||cached?.archive||await readMedia(record.id,p.remoteId||p.id);
+      if(token!==generation)return;
+      url=URL.createObjectURL(blob);image.src=url;await image.decode();
+      if(token!==generation)return;
+      fit();info.textContent='';markup.loaded();
     }catch{if(token===generation)info.textContent='照片未能打开，请关闭后重试。'}
   };
 }

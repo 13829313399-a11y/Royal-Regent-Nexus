@@ -1,0 +1,16 @@
+{
+  "id": "/supplier-quality/mobile",
+  "name": "IQC 来料验货",
+  "short_name": "IQC 验货",
+  "lang": "zh-CN",
+  "start_url": "/supplier-quality",
+  "scope": "/supplier-quality",
+  "display": "standalone",
+  "background_color": "#f7f7f8",
+  "theme_color": "#f7f7f8",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

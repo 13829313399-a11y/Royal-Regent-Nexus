@@ -494,7 +494,6 @@ export const navigationGroups: NavigationGroup[] = [
       { label: '生产部', to: getDepartmentRoute('production'), icon: Boxes, departmentId: 'production' },
       { label: 'QA 部', to: getDepartmentRoute('qa'), icon: ShieldCheck, departmentId: 'qa' },
       { label: 'QC 部', to: getDepartmentRoute('qc'), icon: CalendarCheck2, departmentId: 'qc' },
-      { label: '供应商质量管理', to: '/supplier-quality', icon: ClipboardCheck, preserveFactory: true, permissions: ['qc_inspection:read'] },
       { label: '业务部', to: getDepartmentRoute('sales-business'), icon: ClipboardCheck, departmentId: 'sales-business' },
       { label: '会计部', to: getDepartmentRoute('accounting'), icon: Calculator, departmentId: 'accounting' },
     ],
@@ -1190,7 +1189,18 @@ export const departmentModuleRegistry: Record<ModuleDepartmentId, DepartmentModu
     heroSubtitle: '统一管理本厂验货、审核、质量统计与报表；客排期业务部数据接入待适配',
     panelTitle: 'QC 部模块',
     panelSubtitle: '独立于 QA 来料与成品检验，所有正式数据按厂区和 QC 权限读取',
-    modules: [qcInspectionOperationsModule, qcCartonMarkVerificationModule],
+    modules: [
+      qcInspectionOperationsModule,
+      qcCartonMarkVerificationModule,
+      {
+        id: 'supplier-quality', title: '供应商质量管理', owner: 'QC 部 · IQC',
+        summary: '电脑查看供应商质量看板，手机登记来料、记录现场问题与照片。',
+        status: '已接入', statusTone: 'teal', stats: '按厂区归档',
+        icon: ClipboardCheck, route: '/supplier-quality?view=board',
+        permissions: ['qc_inspection:read'], permissionDepartment: 'qc', strictAccess: true,
+        statusMetrics: [], todos: [], children: [],
+      },
+    ],
     quickCandidates: ['客户验货配置', '验货机构维护', 'QC 审计查询', '集团汇总授权'],
     permissionRows: [
       { role: 'QC 检验员', view: true, edit: true, approve: false },

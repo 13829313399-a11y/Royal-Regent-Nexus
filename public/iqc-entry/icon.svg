@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>IQC 来料验货</title>
+  <defs>
+    <linearGradient id="graphite" x1=".12" y1="0" x2=".7" y2="1">
+      <stop stop-color="#3b3c41"/>
+      <stop offset=".48" stop-color="#1d1e22"/>
+      <stop offset="1" stop-color="#0d0d10"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".85" y2=".86">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#d3d4d9"/>
+    </linearGradient>
+    <linearGradient id="fold" x2=".2" y2="1">
+      <stop stop-color="#f7f8fb"/>
+      <stop offset="1" stop-color="#aaaeb7"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#graphite)"/>
+  <g id="mark">
+    <path d="M91 168v-40q0-37 37-37h40m176 0h40q37 0 37 37v40m0 176v40q0 37-37 37h-40m-176 0h-40q-37 0-37-37v-40"
+      fill="none" stroke="#fff" stroke-width="30" stroke-linecap="round"/>
+    <path d="M147 180l100-52q9-5 18 0l100 52-109 56Z" fill="#fff"/>
+    <path d="M186 160l32-17 110 56-33 17Z" fill="#55565d"/>
+    <path d="M140 196l116 59 116-59v117q0 12-11 18l-96 51q-9 5-18 0l-96-51q-11-6-11-18Z" fill="url(#paper)"/>
+    <path d="M256 255l116-59v117q0 12-11 18l-96 51q-4 3-9 3Z" fill="url(#fold)"/>
+    <path d="M200 288l40 40 76-76" fill="none" stroke="#17181b" stroke-width="29"
+      stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

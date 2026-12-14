@@ -1,32 +1,47 @@
 html:has(#viewer[open]){overflow:hidden}
-#viewer{position:fixed;inset:0;box-sizing:border-box;margin:auto;width:min(94vw,920px);height:84vh;height:84dvh;max-width:none;max-height:none;padding:0;border:0;background:transparent;color:#202124;overflow:visible}
-#viewer::backdrop{background:rgb(0 0 0 / 24%)}
-#viewer[open]{display:flex;flex-direction:column;gap:6px}
-#viewer header,#viewer footer{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-#viewer header{justify-content:flex-end}
-#viewer footer{justify-content:center}
-#viewer header button,#viewer footer button,#imageInfo{background:#fff;border:1px solid #e5e5e5;border-radius:24px;padding:0 14px;font:inherit;color:inherit}
-#viewer header button,#viewer footer button{min-width:44px;min-height:44px;font-size:14px}
-.photo-export{width:min(92vw,520px);max-height:90dvh;padding:14px 16px;border:0;border-radius:16px;color:#202124}
-.photo-export::backdrop{background:#0006}
-.photo-export form{display:flex;align-items:center;justify-content:space-between}
-.photo-export button,.photo-export a{display:inline-flex;align-items:center;min-height:44px;font:inherit;color:inherit}
-.photo-export p{margin:4px 0 12px;font-size:.875rem}
-.photo-export img{display:block;width:100%;height:auto;max-height:56dvh;object-fit:contain;-webkit-touch-callout:default}
-#viewer #closePhoto{font-size:22px;padding:0}
-#imageInfo{margin-right:auto;padding:6px 12px;font-size:13px}
+#viewer{position:fixed;inset:0;box-sizing:border-box;margin:0;width:100%;height:100vh;height:100dvh;max-width:none;max-height:none;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  border:0;border-radius:0;background:#090a0c;color:white;overflow:hidden;overscroll-behavior:contain}
+#viewer::backdrop{background:#090a0c}
+#viewer[open]{display:flex;flex-direction:column}
+#viewer>header,#viewer>footer,#photoNav{flex:none;display:flex;align-items:center;gap:10px;padding:10px 16px}
+#viewer>header{justify-content:space-between;outline:none}
+#viewer>footer{justify-content:center}
+#viewer>footer button,#viewer #closePhoto,#photoNav button{display:grid;place-items:center;min-width:44px;min-height:44px;
+  font:inherit;font-size:14px;color:inherit;cursor:pointer;background:#ffffff18;border:0;border-radius:24px;padding:0 18px}
+#viewer #closePhoto,#photoNav button{width:44px;padding:0}
+#viewer #closePhoto{margin-left:auto}
+#viewer #closePhoto svg,#photoNav svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#viewer #photoTools button:last-child{color:#ffada6}
+#imageInfo{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2;width:max-content;max-width:90%;
+  color:white;background:#111c;border-radius:16px;padding:8px 14px;font-size:14px;pointer-events:none}
 #imageInfo:empty,#viewer [hidden]{display:none!important}
-#imageStage{position:relative;min-height:0;flex:1;display:grid;place-items:center;overflow:hidden;touch-action:none}
+#imageStage{position:relative;min-height:0;flex:1;display:grid;grid-template:100% / 100%;place-items:center;overflow:hidden;touch-action:none}
 #photoFrame{position:relative;touch-action:none}
 #photoFrame #fullImage{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none;user-select:none}
-#viewer.gallery-view{width:min(92vw,440px);height:auto;max-height:88dvh;padding:15px;border:1px solid #dce3e5;border-radius:16px;background:white;color:#202628;overflow:auto;gap:0}
-#viewer.gallery-view::backdrop{background:#15212b75}
-#viewer.gallery-view header,#photoNav{display:flex;align-items:center;justify-content:space-between;gap:8px}
-#photoTitle{font-size:17px;line-height:1.4;margin:0;overflow-wrap:anywhere}
-#photoContext{font-size:14px;color:#57666e;margin:8px 0;overflow-wrap:anywhere}
-#viewer.gallery-view #imageStage{height:min(50dvh,350px);flex:none;background:#f4f7f8;border-radius:8px}
-#viewer.gallery-view #closePhoto,#photoNav button{font:inherit;min-height:44px;color:#21536c;border:0;background:transparent;cursor:pointer}
-#photoNav button:disabled{color:#a1a9ad;cursor:default}#photoNav span{color:#57666e;font-size:13px}
+#viewer.gallery-view #imageStage{touch-action:pan-x}
+#photoTrack{position:absolute;inset:0;display:flex;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;
+  scrollbar-width:none;overscroll-behavior-x:contain;touch-action:pan-x}
+#photoTrack::-webkit-scrollbar{display:none}
+#photoTrack.zoomed{touch-action:none;overflow-x:hidden}
+.gallery-slide{flex:none;width:100%;height:100%;display:grid;place-items:center;container-type:size;
+  scroll-snap-align:center;scroll-snap-stop:always;overflow:clip;color:#b9bec7;font-size:14px}
+.gallery-slide button{font:inherit;min-height:44px;padding:0 16px;color:#fff;background:#ffffff18;border:none;border-radius:24px}
+.gallery-image{position:relative;width:min(100cqw,100cqh * var(--ratio));aspect-ratio:var(--ratio)}
+.gallery-image img{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none;user-select:none;-webkit-touch-callout:none}
+#photoTrack.can-save img{pointer-events:auto;-webkit-touch-callout:default;-webkit-user-select:auto;user-select:auto}
+#photoCaption{min-width:0}
+#photoTitle,#photoContext{margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#photoTitle{font-size:16px;line-height:1.5;font-weight:600}
+#photoContext,#photoNav small{display:block;color:#b9bec7;font-size:13px;line-height:1.6}
+#photoNav{justify-content:space-between;min-height:74px}
+#photoNav div{flex:1;text-align:center;font-size:15px;font-variant-numeric:tabular-nums}
+#photoNav button:disabled{opacity:.35;cursor:default}
+@media(max-height:480px){
+  #viewer>header,#viewer>footer,#photoNav{min-height:0;padding-block:3px}
+  #viewer:not(.gallery-view)>header{position:absolute;right:env(safe-area-inset-right);top:env(safe-area-inset-top);z-index:3}
+  #viewer:not(.gallery-view) .photo-markup-tools{max-width:calc(100% - 88px);margin-right:76px}
+}
 .field-notes{background:#f7f7f5;padding:0 14px;border-radius:14px;text-align:left}
 .field-observation{padding:12px 0}
 .field-observation+.field-observation{border-top:1px solid #dededb}

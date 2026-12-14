@@ -52,34 +52,29 @@ function measure() {
   }
   const tiny = bounds.width < 520,
     compact = bounds.width < 740
-  const gap = compact ? 12 : 18
-  const min = tiny ? 144 : compact ? 170 : bounds.width > 900 ? 157 : 170
+  // In the two-row QC directory both previews should point to their own row.
+  const card = row.closest<HTMLElement>('.st-row')!
+  const iqc = host.querySelector<HTMLElement>('.st-row[data-route-entry-id="supplier-quality"]')
+  const upperRow = !!iqc && card.offsetTop < iqc.offsetTop
+  const lowerRow = card === iqc
+  const gap = compact || (iqc && innerHeight < 680) ? 12 : 18
+  const min = tiny ? 144 : compact ? 170 : iqc ? 112 : bounds.width > 900 ? 157 : 170
   const below = innerHeight - bounds.bottom - gap - 15,
     before = bounds.top - gap - top
   const desired = tiny ? 205 : compact ? 190 : Math.min(248, Math.max(205, bounds.width * 0.218))
-  // Use a gap in the grid only when the header has scrolled away and neither outer edge fits.
-  const card = row.closest<HTMLElement>('.st-row')!
   const existing = host.querySelector<HTMLElement>('.mp-space:not([hidden])')?.getBoundingClientRect()
   if (props.active && existing && (existing.top < top - 1 || existing.bottom > innerHeight)) {
     emit('dismiss')
     return
   }
-  const slotBox = reserveSpace(
-    host,
-    card,
-    top,
-    gap,
-    min,
-    desired,
-    below < min && before < min,
-    props.active,
-    props.reduced,
-  )
+  const slotBox = lowerRow
+    ? undefined
+    : reserveSpace(host, card, top, gap, min, desired, below < min && before < min, props.active, props.reduced)
   if (slotBox) {
     bounds = host.getBoundingClientRect()
     source = row.getBoundingClientRect()
   }
-  above = slotBox ? slotBox.top < source.top : below < min && before >= min
+  above = slotBox ? slotBox.top < source.top : !lowerRow && before >= min && (upperRow || below < min)
   const onHero = !slotBox && above && hero && hero.top >= top - 5 && hero.height >= min
   const height =
     slotBox?.height ?? (onHero ? hero.height : Math.max(min, Math.min(desired, above ? before : below)))
@@ -92,6 +87,7 @@ function measure() {
   el.dataset.compact = String(compact)
   el.dataset.tiny = String(tiny)
   el.dataset.short = String(height < 185)
+  el.dataset.dense = String(!compact && height < 157)
   el.style.setProperty(
     '--bridge',
     slotBox
@@ -209,6 +205,10 @@ onMounted(() => {
     return
   }
   measure()
+  // In a very short window reveal the lower panel once, never chase a user's scroll.
+  const panel = frame.value
+  if (props.active && props.module.id === 'supplier-quality' && panel && panel.getBoundingClientRect().bottom > innerHeight)
+    panel.scrollIntoView({ block: 'nearest', behavior: 'instant' })
   play()
   observer = new ResizeObserver(schedule)
   if (frame.value?.parentElement) observer.observe(frame.value.parentElement)
