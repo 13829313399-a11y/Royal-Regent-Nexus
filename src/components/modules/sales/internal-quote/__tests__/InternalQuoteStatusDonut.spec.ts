@@ -9,34 +9,49 @@ const rows = [
 ]
 
 describe('InternalQuoteStatusDonut', () => {
-  it('renders a scalable vector ring with accessible status segments', () => {
+  it('exposes counts, shares and keyboard controls for each status', () => {
     const wrapper = mount(InternalQuoteStatusDonut, { props: { rows, total: 10, periodLabel: '本月' } })
 
-    expect(wrapper.get('svg').attributes('viewBox')).toBe('0 0 160 160')
-    expect(wrapper.findAll('.quote-status-segment')).toHaveLength(3)
-    expect(wrapper.get('.quote-status-center').text()).toContain('10')
-    expect(wrapper.get('.quote-status-center').text()).toContain('总报价')
-    expect(wrapper.get('input[type="range"]').attributes('max')).toBe('3')
+    const segments = wrapper.findAll('[role="button"][aria-pressed]')
+    expect(segments).toHaveLength(rows.length)
+    for (const row of rows) {
+      const control = segments.find(segment => segment.attributes('aria-label')?.startsWith(row.label))!
+      expect(control.attributes('aria-label')).toContain(row.count + ' 份')
+      expect(control.attributes('aria-label')).toContain(row.percentage.toFixed(1) + '%')
+      expect(control.attributes('tabindex')).toBe('0')
+    }
+    const summary = wrapper.get('[aria-live="polite"]')
+    expect(summary.text()).toContain('10')
+    expect(summary.text()).toContain('总报价')
+    expect(wrapper.get('[aria-label="滑动查看报价状态"]').attributes('max')).toBe(String(rows.length))
   })
 
   it('previews, locks and slides between status details', async () => {
     const wrapper = mount(InternalQuoteStatusDonut, { props: { rows, total: 10, periodLabel: '本月' } })
-    const segments = wrapper.findAll('.quote-status-segment')
+    const ongoing = wrapper.get('[role="button"][aria-label^="进行中"]')
+    const completed = wrapper.get('[role="button"][aria-label^="已完成"]')
+    const summary = wrapper.get('[aria-live="polite"]')
+    await ongoing.trigger('click')
+    expect(ongoing.attributes('aria-pressed')).toBe('true')
+    await completed.trigger('mouseenter')
+    expect(summary.text()).toContain('已完成')
+    expect(summary.text()).toContain('30.0%')
+    await completed.trigger('mouseleave')
+    expect(summary.text()).toContain('进行中')
+    expect(summary.text()).toContain('60.0%')
 
-    await segments[0]!.trigger('mouseenter')
-    expect(wrapper.get('.quote-status-center').text()).toContain('进行中')
-    expect(wrapper.get('.quote-status-center').text()).toContain('60.0%')
-
-    await segments[0]!.trigger('click')
-    await segments[0]!.trigger('mouseleave')
-    expect(wrapper.get('.quote-status-center').text()).toContain('进行中')
-    expect(segments[0]!.attributes('aria-pressed')).toBe('true')
-
-    await wrapper.get('input[type="range"]').setValue('2')
-    expect(wrapper.get('.quote-status-center').text()).toContain('已完成')
-    expect(wrapper.get('.quote-status-center').text()).toContain('3')
-
+    await completed.trigger('keydown', { key: 'Enter' })
+    expect(completed.attributes('aria-pressed')).toBe('true')
+    expect(ongoing.attributes('aria-pressed')).toBe('false')
+    await wrapper.get('[aria-label="滑动查看报价状态"]').setValue('1')
+    expect(summary.text()).toContain('进行中')
     await wrapper.get('button[aria-label="查看下一个报价状态"]').trigger('click')
-    expect(wrapper.get('.quote-status-center').text()).toContain('已取消')
+    expect(summary.text()).toContain('已完成')
+    expect(summary.text()).toContain('3')
+
+    await wrapper.setProps({ rows: [{ ...rows[0]!, percentage: 100 }], total: 6 })
+    expect(summary.text()).toContain('总报价')
+    expect(summary.text()).toContain('6')
+    expect(ongoing.attributes('aria-pressed')).toBe('false')
   })
 })

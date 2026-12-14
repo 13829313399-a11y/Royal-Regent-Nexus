@@ -25,7 +25,7 @@ const salesSection: InternalQuoteSection = {
 }
 
 describe('internal quote baseline difference navigation', () => {
-  it('marks only departments that differ from the baseline product', () => {
+  it('shows section readiness and routes department and whole-quote actions separately', async () => {
     const wrapper = mount(InternalQuoteSectionRail, {
       props: {
         sections: [salesSection],
@@ -38,8 +38,15 @@ describe('internal quote baseline difference navigation', () => {
       },
     })
 
-    const departmentButton = wrapper.get('.quote-section-entry button')
-    expect(departmentButton.classes()).toContain('baseline-different')
+    const departmentButton = wrapper.findAll('button').find(button => button.text().includes('业务部'))!
     expect(departmentButton.text()).toContain('与基准款不同')
+    expect(wrapper.get('[role="status"]').text()).toContain('业务部填写状态')
+    expect(wrapper.get('[role="status"]').text()).toContain('测试费部分')
+    await departmentButton.trigger('click')
+    expect(wrapper.emitted('select')).toEqual([['sales']])
+    await wrapper.findAll('button').find(button => button.text().includes('整单操作'))!.trigger('click')
+    expect(wrapper.emitted('select-page')).toEqual([['actions']])
+    await wrapper.setProps({ differentSectionCodes: [] })
+    expect(departmentButton.text()).not.toContain('与基准款不同')
   })
 })

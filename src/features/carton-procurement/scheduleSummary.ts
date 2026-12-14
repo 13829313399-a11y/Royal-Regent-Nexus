@@ -69,6 +69,7 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
   same_item_batch_count?: number
   has_inner_box?: boolean | null
   can_review: boolean
+  supplier_send_candidate?: boolean
   manual_ordered?: boolean
   review_fingerprint?: string
   previous_source?: SchedulePoint | null

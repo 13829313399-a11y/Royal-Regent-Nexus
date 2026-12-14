@@ -24,7 +24,7 @@ import CartonScheduleWithdrawControl from '@/components/CartonScheduleWithdrawCo
 import CartonScheduleWithdrawDialog from '@/components/CartonScheduleWithdrawDialog.vue'
 import CartonScheduleHistoryDownload from '@/components/CartonScheduleHistoryDownload.vue'
 import CartonScheduleSourceDialog from '@/components/CartonScheduleSourceDialog.vue'
-import type { ScheduleSourcePoint } from '@/features/carton-procurement/scheduleSummary'
+import type { ScheduleSourcePoint, ScheduleSummaryRow } from '@/features/carton-procurement/scheduleSummary'
 import CartonSchedulePurchaseCheck from '@/components/CartonSchedulePurchaseCheck.vue'
 import { hasSchedulePurchaseRisk } from '@/features/carton-procurement/schedulePurchaseCheck'
 import { useCartonScheduleSummaryActions } from '@/features/carton-procurement/useCartonScheduleSummaryActions'
@@ -56,10 +56,11 @@ import { paperStandard, showPaperWeightInputs } from '@/features/carton-procurem
 import CartonQuantityRuleInput from '@/components/CartonQuantityRuleInput.vue'
 import { paperDemands, reusableQuantityRule, referencesAfterRemoval, quantityRuleLabel } from '@/features/carton-procurement/paperQuantity'
 
-import { mainDocument, type CartonDocumentContext } from '@/api/cartonQuickAssets'
+import { mainDocument } from '@/api/cartonQuickAssets'
 import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
 import { canQuickAsset } from '@/features/carton-procurement/quickAssets'
-import { useScheduleMarks } from '@/features/carton-procurement/useScheduleMarks'
+import { useScheduleMarks, type ScheduleMarkPreview } from '@/features/carton-procurement/useScheduleMarks'
+import CartonScheduleMarkHint from '@/components/CartonScheduleMarkHint.vue'
 import CartonSupplierReceiving from '@/components/CartonSupplierReceiving.vue'
 import CartonSupplierChangeTasks from '@/components/CartonSupplierChangeTasks.vue'
 import type { SupplierChangeFilter, SupplierChangePendingState } from '@/api/cartonSupplierChanges'
@@ -592,6 +593,7 @@ function confirmSchedulePurchase() {
 }
 const orderChangeReason = ref('')
 const submitSupplierOrderNo = ref('')
+let scheduleConfirmation: Pick<CartonOrderResponse, 'id' | 'order_no' | 'customer_code'> | null = null
 const bulkSubmitSupplierOrderNos = ref<string[]>([])
 const submittingSupplierOrder = ref(false)
 const cancelOrderNo = ref('')
@@ -845,7 +847,7 @@ const activeWeeklyBatch = ref<CartonImportBatchResponse | null>(null)
 const latestCustomerWeeklyBatchId = ref('')
 let latestKnownForRestoredBatch = ''
 const activeInspectionBatch = ref<CartonImportBatchResponse | null>(null)
-const scheduleMarkPreview = ref<{ contract: string; context: CartonDocumentContext } | null>(null)
+const scheduleMarkPreview = ref<ScheduleMarkPreview | null>(null)
 let scheduleHistorySequence = 0, importDetailSequence = 0
 function matchesScheduleDetail(detail: CartonImportBatchResponse | undefined, factory: string, id: string,
   kind: CartonImportBatchResponse['import_type']): detail is CartonImportBatchResponse {
@@ -1971,34 +1973,15 @@ watch(mobileWorkspace, (workspace, previous) => {
 
 
 watch([selectedFactoryId, selectedWeeklyBatchId, specialViewerKey, customerViewScope, activeTab, weeklyCheckMode,
-  () => canReadAnyMarks.value], () => { scheduleMarkPreview.value = null }, { flush: 'sync' })
+  canReadAnyMarks, canReadRegularCarton, apiConnected], () => { scheduleMarkPreview.value = null }, { flush: 'sync' })
 watch([selectedFactoryId, selectedWeeklyBatchId, specialViewerKey, customerViewScope, activeTab, canIssuePurchaseOrders], () => {
   draftChoice.value = null; selectedScheduleRowIds.value = []; schedulePickerOpen.value = false; scheduleBatchPicker.value = null; scheduleBatchOpen.value = false; scheduleBatchSelection.value = []
   scheduleItemSearch.value = ''
   expectedScheduleDraft.value = undefined
 }, { flush: 'sync' })
 watch(weeklyCheckMode, () => { schedulePickerOpen.value = false; scheduleBatchPicker.value = null; draftChoice.value = null }, { flush: 'sync' })
-function scheduleMarkLabel(row: WeeklyCheckRow) {
-  if (!canReadAnyMarks.value) return '箱唛：无查看权限'
-  if (scheduleMarks.loading.value) return '箱唛读取中…'
-  if (scheduleMarks.error.value) return '箱唛读取失败'
-  const current = scheduleMarks.find(row)
-  if (scheduleMarks.data.value?.source_policy === 'ASSET_V1' && current?.status_label) return current.status_label
-  return current?.status === 'UPLOADED' ? `箱唛已确认（${current.asset_ids.length}）`
-    : current?.status === 'MISSING' ? '暂无已确认箱唛' : current?.status === 'RESTRICTED' ? '箱唛：无客户权限'
-      : current?.status === 'REVIEW' ? '箱唛关联待核' : '箱唛未读取'
-}
-function scheduleMarkTone(row: WeeklyCheckRow) {
-  if (!canReadAnyMarks.value || scheduleMarks.loading.value) return 'border-slate-200 bg-slate-50 text-slate-600'
-  if (scheduleMarks.error.value) return 'border-red-200 bg-red-50 text-red-700'
-  return scheduleMarks.find(row)?.status === 'UPLOADED'
-    ? 'border-teal-200 bg-teal-50 text-teal-800' : 'border-amber-200 bg-amber-50 text-amber-800'
-}
-function openScheduleMarks(row: WeeklyCheckRow) {
-  const current = scheduleMarks.find(row)
-  if (canReadAnyMarks.value && current && current.status !== 'RESTRICTED' && current.source_fingerprint)
-    scheduleMarkPreview.value = { contract: row.reference, context: { source: 'SCHEDULE', kind: 'SCHEDULE', id: selectedWeeklyBatchId.value,
-      sheet: current.source_sheet, row: current.source_row, fingerprint: current.source_fingerprint } }
+function previewScheduleMarks(preview: ScheduleMarkPreview) {
+  if (canReadRegularCarton.value && canReadAnyMarks.value && apiConnected.value) scheduleMarkPreview.value = preview
 }
 
 const activeModule = computed<CartonTab>(() => ['weekly-check', 'business-alerts', 'carton-marks'].includes(activeTab.value) ? 'orders'
@@ -2463,13 +2446,17 @@ const schedulePageCount = computed(() => Math.max(1, Math.ceil(visibleWeeklyChec
 const pagedWeeklyChecks = computed(() => visibleWeeklyChecks.value.slice((schedulePage.value - 1) * schedulePageSize, schedulePage.value * schedulePageSize))
 const scheduleMarkPageMounted = ref(false)
 onMounted(() => { scheduleMarkPageMounted.value = true })
-const scheduleMarks = useScheduleMarks(() => ({ factory: selectedFactoryId.value,
-  batch: selectedWeeklyBatchId.value, viewer: JSON.stringify([specialViewerKey.value, customerViewScope.value]),
-  coordinates: scheduleMarkPageMounted.value && activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'ORDER_GAP'
-    ? pagedWeeklyChecks.value.flatMap(row => row.sourceRow === undefined ? [] : [{ source_sheet: row.sourceSheet || '', source_row: row.sourceRow }])
-    : [],
-  enabled: activeTab.value === 'weekly-check' && weeklyCheckMode.value === 'ORDER_GAP' && canReadRegularCarton.value && canReadAnyMarks.value && apiConnected.value,
-}))
+const scheduleMarkViewer = computed(() => canReadRegularCarton.value && canReadAnyMarks.value && apiConnected.value
+  ? JSON.stringify([specialViewerKey.value, customerViewScope.value]) : '')
+const scheduleMarks = useScheduleMarks(() => {
+  const batch = selectedWeeklyBatchId.value
+  const enabled = !!scheduleMarkViewer.value && scheduleMarkPageMounted.value && activeTab.value === 'weekly-check'
+    && weeklyCheckMode.value === 'ORDER_GAP' && legacyWeeklyBatch.value
+  return { factory: selectedFactoryId.value, viewer: scheduleMarkViewer.value, enabled,
+    points: enabled ? pagedWeeklyChecks.value.flatMap(row => row.sourceRow && row.sourceSheet
+      ? [{ batch_id: batch, source_sheet: row.sourceSheet, source_row: row.sourceRow }] : []) : [] }
+})
+const historyMarks = computed(() => scheduleMarks.batches.get(selectedWeeklyBatchId.value))
 const selectableVisibleScheduleRows = computed(() => pagedWeeklyChecks.value.filter(canSelectScheduleRow))
 const allVisibleScheduleRowsSelected = computed(() => selectableVisibleScheduleRows.value.length > 0
   && selectableVisibleScheduleRows.value.every(row => selectedScheduleRowIds.value.includes(row.id)))
@@ -5784,6 +5771,7 @@ function openBulkSubmitSupplierOrders() {
 }
 
 function closeSubmitSupplierDialog() {
+  scheduleConfirmation = null
   submitSupplierOrderNo.value = ''
   bulkSubmitSupplierOrderNos.value = []
   if (supplierOrderSource.value?.createdOrderNo && !submittingSupplierOrder.value) showOrderModal.value = true
@@ -5845,6 +5833,13 @@ async function confirmSubmitSupplierOrder() {
 
   let order = orderRecords.value.find((item) => item.order_no === submitSupplierOrderNo.value)
   const source = supplierOrderSource.value?.createdOrderNo === order?.order_no ? supplierOrderSource.value : null
+  if (scheduleConfirmation && (!order || order.id !== scheduleConfirmation.id || order.order_no !== scheduleConfirmation.order_no
+    || order.customer_code !== scheduleConfirmation.customer_code || order.factory_id !== selectedFactoryId.value
+    || !canIssuePurchaseOrders.value || !responsibleForCustomer(order.customer_code))) {
+    closeSubmitSupplierDialog()
+    reportActionFailure('订单状态或权限已变化，请刷新排期后核对。')
+    return
+  }
   if (!order || (order.status !== 'CONFIRMED' && !source)) {
     reportActionFailure('订单状态已变化，请刷新后重试。')
     closeSubmitSupplierDialog()
@@ -7621,10 +7616,24 @@ function scheduleShowsNewOrder(row: WeeklyCheckRow) {
 
 const scheduleSendBusy = ref('')
 let scheduleSendGeneration = 0
-watch([selectedFactoryId, specialViewerKey, selectedWeeklyBatchId, activeTab, weeklyCheckMode, customerViewScope, canIssuePurchaseOrders], () => {
+function invalidateScheduleSend() {
+  if (scheduleConfirmation && !submittingSupplierOrder.value) closeSubmitSupplierDialog()
   scheduleSendGeneration++
   scheduleSendBusy.value = ''
-}, { flush: 'sync' })
+}
+watch([selectedFactoryId, specialViewerKey, selectedWeeklyBatchId, activeTab, weeklyCheckMode, customerViewScope,
+  canIssuePurchaseOrders, apiConnected, showScheduleSummary, summaryRevision], invalidateScheduleSend, { flush: 'sync' })
+
+function canSendSummary(row: ScheduleSummaryRow) {
+  return row.factory_id === selectedFactoryId.value && row.supplier_send_candidate === true && row.queue === 'ATTENTION'
+    && !row.can_review && !row.can_order && row.orders.length === 1 && row.orders[0]?.status === 'CONFIRMED'
+    && !!row.customer_code && canWorkSummary(row.customer_code)
+}
+
+function openSummarySend(row: ScheduleSummaryRow) {
+  if (!showScheduleSummary.value || !canSendSummary(row)) return
+  return readScheduleSendOrder({ order_no: row.orders[0]!.order_no, customer_code: row.customer_code }, row.orders[0]!.order_no)
+}
 function scheduleSendOrder(row: WeeklyCheckRow) {
   if (scheduleEvidenceLoading.value || scheduleEvidenceError.value || !canIssuePurchaseOrders.value || row.scheduleSection && row.scheduleSection !== 'PENDING') return null
   const source = scheduleSourceRow(row)
@@ -7634,20 +7643,27 @@ function scheduleSendOrder(row: WeeklyCheckRow) {
 }
 async function openScheduleSend(row: WeeklyCheckRow) {
   const candidate = scheduleSendOrder(row)
-  if (!candidate || !apiConnected.value || scheduleSendBusy.value || submittingSupplierOrder.value) return
+  if (candidate) return readScheduleSendOrder(candidate, row.id)
+}
+
+async function readScheduleSendOrder(candidate: { order_no: string; customer_code: string; id?: string }, key: string) {
+  if (!apiConnected.value || scheduleSendBusy.value || submittingSupplierOrder.value || submitSupplierOrderNo.value) return
   const factory = selectedFactoryId.value, viewer = specialViewerKey.value, batch = selectedWeeklyBatchId.value
   const generation = ++scheduleSendGeneration
   const current = () => generation === scheduleSendGeneration && factory === selectedFactoryId.value && viewer === specialViewerKey.value
     && batch === selectedWeeklyBatchId.value && activeTab.value === 'weekly-check'
-  scheduleSendBusy.value = row.id
+  scheduleSendBusy.value = key
   try {
-    const [order] = await cartonProcurementApi.selectedOrders(factory, [candidate.order_no])
+    const matches = await cartonProcurementApi.selectedOrders(factory, [candidate.order_no])
+    const order = matches.length === 1 ? matches[0] : undefined
     if (!current()) return
-    if (!order || order.id !== candidate.id || order.factory_id !== factory || order.status !== 'CONFIRMED'
+    if (!order || (candidate.id && order.id !== candidate.id) || order.order_no !== candidate.order_no
+      || order.factory_id !== factory || order.customer_code !== candidate.customer_code || order.status !== 'CONFIRMED'
       || !canIssuePurchaseOrders.value || !responsibleForCustomer(order.customer_code)) {
       reportActionFailure('订单状态或权限已变化，请刷新排期后核对。'); return
     }
-    replaceOrderState(order)
+    replaceOrderState(order, { refreshSchedule: false })
+    scheduleConfirmation = { id: order.id, customer_code: order.customer_code, order_no: order.order_no }
     openSubmitSupplierOrder(order.order_no)
   } catch (error) {
     if (current()) reportActionFailure(`订单读取失败：${getApiErrorMessage(error)}`)
@@ -9104,7 +9120,7 @@ watch([selectedFactoryId, () => authStore.currentUser?.id, () => authStore.autho
 watch(weeklyCheckMode, (mode, previous) => {
   if (activeTab.value !== 'weekly-check') return
   if (showScheduleSummary.value || mode === 'HISTORY') void loadBackendData(selectedFactoryId.value, { supersede: true })
-  else if (previous === 'HISTORY') {
+  else if (previous === 'HISTORY' || mode === 'INSPECTION_REMINDER') {
     void loadBackendData(selectedFactoryId.value, { supersede: true, restoreSchedule: !openingHistoryResult })
   } else reloadScheduleSelection(!openingHistoryResult)
 })
@@ -9219,6 +9235,7 @@ watch([() => authStore.currentUser?.id, () => authStore.currentUser?.identity?.e
   orderFormContextGeneration++
   savingOrder.value = false
   supplierReceiptReturnSource.value = null
+  scheduleConfirmation = null
   submitSupplierOrderNo.value = ''; bulkSubmitSupplierOrderNos.value = []; submittingSupplierOrder.value = false
   showOrderModal.value = false
   resetOrderForm()
@@ -9871,7 +9888,9 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
       <section v-else-if="activeTab === 'weekly-check'" class="space-y-4">
         <CartonScheduleSummary v-if="showScheduleSummary" :key="specialViewerKey" :factory-id="selectedFactoryId"
           :revision="summaryRevision" :initial-customer="summaryInitialCustomer" :initial-search="globalSearch" :search-submit="summarySearchSubmit" :can-work="canWorkSummary" :can-mark="canMarkSummary"
-          :action-busy="summaryActions.busy.value || scheduleBatchBusy"
+          :action-busy="summaryActions.busy.value || scheduleBatchBusy || !!scheduleSendBusy || submittingSupplierOrder"
+          :mark-viewer="scheduleMarkViewer" :can-send="canSendSummary"
+          @preview-marks="previewScheduleMarks" @send="openSummarySend" @page-change="invalidateScheduleSend"
           :draft-label="canIssuePurchaseOrders && (savedScheduleDraft || scheduleNeedsVerification) ? (scheduleNeedsVerification ? '核对原提交结果' : '继续上次草稿') : undefined"
           @resume="resumeScheduleBatch($event)" @source="openScheduleSource" @order="summaryActions.order"
           @batch="summaryActions.batch" @bulk-mark="summaryActions.bulkMark" @clear-search="globalSearch = ''" @mark="summaryActions.mark" @review="summaryActions.review" @linked="summaryActions.linked" />
@@ -9952,7 +9971,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
             <p>下单时已确认的差异归入历史。下单后业务改量、改期或退单会重新提醒，仓库核对最新排期后归回历史。三组互斥，合计为全部排期。</p><p>未下单取验货期和客户走货期中最早的有效日期倒推。验货待定时使用有效走货期，两项均无有效日期时才提示核实日期。</p>
             <p>首次导入作为基准；以后按同一客户的上次有效排期识别新加单、退单和已送货。未出现在新文件里的订单不自动判退单。</p>
             <p>人工“已下单”标记跨批次保留；退单仍需人工核实采购单</p>
-            <p aria-label="排期箱唛提示">{{ scheduleMarks.data.value?.source_policy === 'ASSET_V1' ? '按有效订单或排期关联显示有资料、待确认及已确认；资料状态不限制下单。' : '箱唛按合同号关联，仅提示分类为“已确认可用”的资料；没有已确认箱唛也可下单。' }}</p>
+            <p aria-label="排期箱唛提示">{{ historyMarks?.policy === 'ASSET_V1' ? '按有效订单或排期关联显示有资料、待确认及已确认；资料状态不限制下单。' : '箱唛按合同号关联，仅提示分类为“已确认可用”的资料；没有已确认箱唛也可下单。' }}</p>
           </div>
           <div class="grid grid-cols-2 gap-2 px-4 pb-4 sm:grid-cols-4" role="group" aria-label="排期工作视图">
             <button v-for="view in scheduleWorkViewOptions" :key="view.id" type="button" :aria-label="view.label" :aria-pressed="scheduleWorkView === view.id" class="flex min-w-0 items-center justify-between gap-2 whitespace-nowrap rounded-xl border px-4 py-3 text-left text-xs font-semibold" :class="scheduleWorkView === view.id ? 'border-teal-500 bg-teal-50 text-teal-900 ring-1 ring-teal-100' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'" @click="scheduleWorkView = view.id">
@@ -9986,7 +10005,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <p v-if="activeWeeklyBatch && !activeWeeklyBatch.parse_summary.schedule_customer" class="mx-4 mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[11px] text-amber-800">此旧批次尚未绑定基础客户。请在上方选择客户并重新导入；旧标记保留在原批次，新批次的已下单状态需重新确认。</p>
           <p v-else-if="activeWeeklyBatch" class="mx-4 mt-3 text-[11px] text-slate-500">当前批次客户：{{ activeWeeklyBatch.parse_summary.schedule_customer?.customer_name }} · 排期版本 {{ activeWeeklyBatch.parse_summary.schedule_coverage?.as_of_date || '未声明' }} · 导入时间 {{ activeWeeklyBatch.created_at.replace('T', ' ').slice(0, 16) }}</p>
           <p v-if="activeWeeklyBatch && scheduleCustomer === '全部客户'" class="mx-4 mt-1 text-[11px] text-slate-500">当前查看单份历史批次。查看其他客户，请在上方选择具体客户或前往核对历史。</p>
-          <p v-if="scheduleMarks.error.value" role="alert" class="mx-4 my-2 text-xs text-red-700">箱唛状态读取失败：{{ scheduleMarks.error.value }}；不影响下单，可刷新重试。</p>
+          <p v-if="historyMarks?.error" role="alert" class="mx-4 my-2 text-xs text-red-700">箱唛状态读取失败：{{ historyMarks?.error }}；不影响下单，可刷新重试。</p>
           <div v-if="huakangSchedule && canIssuePurchaseOrders && (savedScheduleDraft || scheduleNeedsVerification)" class="px-4 py-2">
             <button type="button" :disabled="scheduleBatchBusy" class="carton-workspace-button" @click="resumeScheduleBatch($event)">{{ scheduleNeedsVerification ? '核对原提交结果' : '继续上次草稿' }}</button>
           </div>
@@ -10041,8 +10060,8 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
                   <td data-label="合同" class="px-4 py-3"><div class="break-words font-semibold">{{ row.reference || '合同待确认' }}</div>
                     <div v-if="row.splitSource" class="mt-2 rounded-md border border-sky-200 bg-sky-50 p-2 text-[11px] text-sky-800"><strong class="block">排期拆单 · 来源</strong><span class="break-words">{{ row.splitSource }}</span><span class="mt-1 block">→ 本合同</span></div>
                     <div v-for="hint in schedulePurchaseSplitHints(row)" :key="hint" class="mt-2 rounded-md border border-sky-200 bg-sky-50 p-2 text-[11px] text-sky-800"><strong class="block">采购拆单</strong>{{ hint }}</div><details v-if="row.poNumbers || row.sourceReference || row.sourceItemNo || row.sourceLocation || scheduleAssessment(row).suggestion" class="mt-1 text-[10px] text-slate-500"><summary class="cursor-pointer">原表信息</summary><div v-if="row.poNumbers">P/O#: {{ row.poNumbers }}</div><div v-if="row.sourceReference">SO: {{ row.sourceReference }}</div><div v-if="row.sourceItemNo" class="break-words">原表产品编号：{{ row.sourceItemNo }}</div><div v-if="row.sourceLocation" class="mt-0.5 text-slate-400">{{ row.sourceLocation }}</div><div v-if="scheduleAssessment(row).suggestion" class="mt-0.5 leading-4 text-slate-600">{{ scheduleAssessment(row).suggestion }}</div></details>
-                    <button v-if="scheduleMarks.find(row)?.source_fingerprint && scheduleMarks.find(row)?.status !== 'RESTRICTED' && canReadAnyMarks && !scheduleMarks.loading.value" type="button" :aria-label="`查看排期箱唛 ${row.reference} ${row.itemNo}`" class="mt-1.5 inline-flex max-w-full items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-[10px] font-semibold" :class="scheduleMarkTone(row)" @click="openScheduleMarks(row)">箱唛 · {{ scheduleMarkLabel(row) }}</button>
-                    <span v-else :aria-label="`排期箱唛状态 ${row.reference} ${row.itemNo}`" class="mt-1.5 inline-flex max-w-full items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-[10px] font-semibold" :class="scheduleMarkTone(row)">箱唛 · {{ scheduleMarkLabel(row) }}</span>
+                    <CartonScheduleMarkHint :hint="scheduleMarks.hint(selectedWeeklyBatchId, row.sourceSheet, row.sourceRow)"
+                      :contract="row.reference" :item="row.itemNo" :allowed="canReadAnyMarks" @open="previewScheduleMarks" />
 
                   </td>
                   <td data-label="货号 / 订单类型" class="px-4 py-3"><div class="font-mono font-semibold">{{ row.itemNo }}</div><span v-if="row.orderType?.trim() === '加单'" :aria-label="`加单提醒 ${row.reference} ${row.itemNo}`" class="mt-1 inline-flex rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800 ring-1 ring-inset ring-amber-200">加单</span><div v-else class="text-[10px] text-slate-500">{{ row.orderType }}</div></td>
@@ -10127,7 +10146,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
           <p v-if="historyCustomerOptionsError" role="status" class="px-4 text-xs text-amber-800">历史客户列表暂时无法加载。<button type="button" class="ml-2 underline" @click="refreshHistoryCustomerOptions">重试客户列表</button></p>
           <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" ref="scheduleHistoryList" aria-label="核对历史批次" tabindex="-1">
             <div v-if="historyItems.length" class="divide-y divide-slate-100">
-              <div v-for="batch in historyItems" :key="batch.id" class="flex flex-col gap-2 px-4 py-3 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
+              <div v-for="batch in historyItems" :key="batch.id" role="group" :aria-label="batch.original_filename" class="flex flex-col gap-2 px-4 py-3 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="rounded px-1.5 py-0.5 text-[10px] font-bold" :class="batch.import_type === 'INSPECTION_SCHEDULE' ? 'bg-blue-50 text-blue-800' : 'bg-teal-50 text-teal-800'">{{ historyTypeLabel(batch.import_type) }}</span>
@@ -11169,7 +11188,7 @@ watch([selectedFactoryId, specialViewerKey], () => { assistantCarton.value = nul
         </form>
       </div>
   </main>
-  <CartonOrderDetailDialog v-if="scheduleMarkPreview && canReadAnyMarks" :title="`排期箱唛资料 · ${scheduleMarkPreview.contract}`" close-label="关闭排期箱唛资料" :description="scheduleMarks.data.value?.source_policy === 'ASSET_V1' ? '列入有效关联的待处理、待确认及已确认原件；资料状态不代表 QC 放行，也不影响下单。' : '仅列入分类为已确认可用的关联原文件；资料分类不代替 QC 放行，也不影响下单。'" @close="scheduleMarkPreview = null">
+  <CartonOrderDetailDialog v-if="scheduleMarkPreview && canReadAnyMarks" :title="`排期箱唛资料 · ${scheduleMarkPreview.contract}`" close-label="关闭排期箱唛资料" :description="scheduleMarkPreview.policy === 'ASSET_V1' ? '列入有效关联的待处理、待确认及已确认原件；资料状态不代表 QC 放行，也不影响下单。' : '仅列入分类为已确认可用的关联原文件；资料分类不代替 QC 放行，也不影响下单。'" @close="scheduleMarkPreview = null">
     <CartonQuickAssetLibrary :factory-id="selectedFactoryId" audience="warehouse" :document-context="scheduleMarkPreview.context" read-only />
   </CartonOrderDetailDialog>
     <CartonSpecialStockActionDialog v-if="orderStockActionTarget" :key="`${selectedFactoryId}:${specialViewerKey}:${customerViewScope}:${orderStockActionTarget.id}:${orderStockActionTarget.action}:${Boolean(orderStockActionTarget.regularOrder)}`" :factory-id="selectedFactoryId" :request-id="orderStockActionTarget.id" :request-no="orderStockActionTarget.requestNo" :action="orderStockActionTarget.action" :regular-order="orderStockActionTarget.regularOrder" :viewer-key="specialViewerKey" @close="orderStockActionTarget = null" @changed="orderStockActionChanged" />

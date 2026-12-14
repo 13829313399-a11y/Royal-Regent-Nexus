@@ -68,7 +68,7 @@ export function scheduleOrderReminder(source: CartonImportPreviewRow, options: {
     return result('REVIEW', '待人工确认', 'amber', '合同、货号或数量不完整，请核实后计算下单时限。')
   }
   if (source.schedule_identity_duplicate) return result('REVIEW', '待人工确认', 'amber',
-    '合同、货号和 SO#/Reference 相同，请核实是否重复或分批；仍可标记已下单或按此下单。')
+    '合同、货号和 SO#/Reference 相同，请核实是否重复或分批；核实前暂停下单和标记。')
   if (source.schedule_change === 'REVIEW_REQUIRED')
     return result('REVIEW', '待人工确认', 'amber', '订单身份或关联不唯一，请核实后判断是否已下单。')
   const dates = [...scheduleDates(source.inspection_window), ...scheduleDates(source.customer_due_date),

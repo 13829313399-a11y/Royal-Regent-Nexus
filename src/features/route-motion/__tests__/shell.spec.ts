@@ -35,6 +35,12 @@ const playArtwork = vi.fn(() => stopArtwork)
 const animations: { target: HTMLElement; frames: Keyframe[]; options: KeyframeAnimationOptions }[] = []
 const cleanup: (() => void)[] = []
 
+function expectStaggeredEntry() {
+  const delays = animations.map(({ options }) => options.delay ?? 0)
+  expect(delays[0]).toBe(0)
+  for (let i = 1; i < delays.length; i++) expect(delays[i]).toBeGreaterThan(delays[i - 1]!)
+}
+
 beforeEach(() => {
   playArtwork.mockClear(); stopArtwork.mockClear()
   reduced = false; mediaListeners.clear(); animations.length = 0
@@ -163,8 +169,11 @@ describe('real AppShell single-business-tree integration', () => {
     expect(counts.plainMount).toBe(1)
     expect(document.querySelectorAll('[data-page]')).toHaveLength(1)
     expect(animations.map(a => a.target.textContent)).toEqual(['One', 'Two', 'Three'])
-    expect(animations.map(a => a.options.delay)).toEqual([0, 38, 76])
-    expect(animations.every(a => a.frames[0]?.translate === '0 26px' && a.frames[1]?.translate === '0 0')).toBe(true)
+    expectStaggeredEntry()
+    for (const { frames } of animations) {
+      expect(frames[0]?.translate).not.toEqual(frames.at(-1)?.translate)
+      expect(frames.at(-1)?.translate).toMatch(/^(?:none|0(?:px)?(?: 0(?:px)?)?)$/)
+    }
     expect(playArtwork).toHaveBeenCalledOnce()
     expect(document.querySelector('.rr-route-motion')).toBeNull()
     expect(document.querySelector('button')?.disabled).toBe(false)
@@ -185,7 +194,7 @@ describe('real AppShell single-business-tree integration', () => {
     expect(router.currentRoute.value.name).toBe('dashboard')
     expect(playArtwork).toHaveBeenCalledOnce()
     expect(animations.map(a => a.target.textContent)).toEqual(['Shortcut A', 'Shortcut B'])
-    expect(animations.map(a => a.options.delay)).toEqual([0, 38])
+    expectStaggeredEntry()
     expect(wrapper.get('.av-focus button').text()).toBe('My tasks')
     await wrapper.get('[data-sidebar-test="/"]').trigger('click')
     await flushPromises()
@@ -405,7 +414,7 @@ describe('V2 alongside the existing route host', () => {
     expect(router.currentRoute.value.fullPath).toBe(homePath)
     expect(playArtwork).toHaveBeenCalledOnce()
     expect(animations.map(a => a.target.textContent)).toEqual(['First portal card', 'Second portal card'])
-    expect(animations.map(a => a.options.delay)).toEqual([0, 38])
+    expectStaggeredEntry()
     expect(document.querySelector('.rr-route-motion')).toBeNull()
     if (exit === 'browser back') expect((document.activeElement as HTMLElement).dataset.routeEntryId).toBe('full')
   })

@@ -34,16 +34,18 @@ describe('IamPermissionMatrix', () => {
     expect(wrapper.text()).toContain('继承')
     expect(wrapper.text()).toContain('允许')
     expect(wrapper.text()).toContain('禁止')
-    expect(wrapper.get('[data-testid="mobile-permission-list"]').classes()).toContain('md:hidden')
-    expect(wrapper.get('[data-testid="desktop-permission-table"]').classes()).toContain('hidden')
     expect(wrapper.get('legend').text()).toBe('设备维修 · 修改用户级调整')
 
-    const allowButton = wrapper
-      .get('[data-testid="mobile-permission-list"]')
-      .findAll('button')
-      .find((button) => button.text().includes('允许'))
-    await allowButton?.trigger('click')
-    expect(wrapper.emitted('change')).toEqual([['maintenance:update', 'allow']])
+    for (const [label, effect] of [['允许', 'allow'], ['禁止', 'deny'], ['继承', 'inherit']] as const) {
+      const buttons = wrapper.findAll('button').filter(button => button.text() === label)
+      expect(buttons.length).toBeGreaterThan(0)
+      for (const button of buttons) {
+        await button.trigger('click')
+        expect(wrapper.emitted('change')?.at(-1)).toEqual(['maintenance:update', effect])
+      }
+      await wrapper.setProps({ states: { 'maintenance:update': effect } })
+      expect(wrapper.findAll('button[aria-pressed="true"]').map(b => b.text())).toEqual(buttons.map(() => label))
+    }
   })
 
   it('blocks an inapplicable grant while keeping inherit available to clean a stale override', async () => {

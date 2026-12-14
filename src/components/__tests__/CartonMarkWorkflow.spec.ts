@@ -108,7 +108,11 @@ describe('carton source check and QC workflow', () => {
   })
 
   it('selects a ready library card and clears photos when a refresh revokes its eligibility', async () => {
+    const other = { ...template, id: 'T2', item: 'other', pdf_file_name: 'other.pdf',
+      check_result: { ...template.check_result, pdf_file_name: 'other.pdf' } }
+    api.listTemplates.mockResolvedValueOnce([other, template])
     const wrapper = mount(CartonMarkCheckPanel, { props: { workspaceMode: 'qc' } }); await flushPromises()
+    expect(wrapper.findAll('button[aria-label^="选用模板 "]')).toHaveLength(2)
     await wrapper.get('[aria-label="选用模板 print.pdf"]').trigger('click'); await flushPromises()
     expect(wrapper.get('[aria-label="选择箱唛模板"]').element).toHaveProperty('value', 'T1')
     await chooseFiles(wrapper, '[aria-label="拍摄正唛照片"]', [new File(['image'], 'front.jpg', { type: 'image/jpeg' })])

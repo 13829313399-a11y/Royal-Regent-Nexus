@@ -213,12 +213,14 @@ describe('InternalQuoteSectionForm dimension units', () => {
       },
     })
 
+    await wrapper.get('input[aria-label="产品长度 IN"]').setValue('15')
     expect(wrapper.get('input[aria-label="彩盒长度 inch"]').element).toHaveProperty('value', '10')
     await wrapper.get('select[aria-label="彩盒尺寸单位"]').setValue('cm')
     expect(payload.color_box_size_unit).toBe('cm')
     expect(wrapper.get('input[aria-label="彩盒长度 cm"]').element).toHaveProperty('value', '25.4')
     await wrapper.get('input[aria-label="彩盒长度 cm"]').setValue('30.48')
     expect(payload.color_box_size_in.length).toBe(12)
+    expect(payload.product_size_in.length).toBe(15)
 
     await wrapper.get('select[aria-label="纸箱 1 尺寸单位"]').setValue('cm')
     expect(payload.cartons[0].size_unit).toBe('cm')

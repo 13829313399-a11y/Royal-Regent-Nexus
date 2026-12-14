@@ -73,8 +73,8 @@ describe('UserAccessManagementView contract', () => {
     ]) {
       expect(source).not.toContain(removed)
     }
-    expect(source).toContain('iamx-access-page')
-    expect(source).toContain('grid min-w-0 gap-4')
+    expect(source).toContain('data-testid="system-position-action-panel"')
+    expect(source).toContain('data-testid="selected-position-fixed-metadata"')
     expect(source).toContain('aria-label="选择新的内置权限职位"')
     expect(source).toContain('IamDialogSurface')
   })

@@ -1,33 +1,86 @@
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { cartonScheduleMarksApi, type ScheduleMarkCoordinate, type ScheduleMarksWorkspace } from '@/api/cartonScheduleMarks'
+import { computed, onBeforeUnmount, shallowReactive, watch } from 'vue'
+import { cartonScheduleMarksApi, type ScheduleMarkCoordinate, type ScheduleMarkRow, type ScheduleMarksWorkspace } from '@/api/cartonScheduleMarks'
 import { getApiErrorMessage } from '@/lib/http'
+import type { SchedulePoint } from './scheduleSummary'
 
-export function useScheduleMarks(scope: () => { factory: string; batch: string; viewer: string; enabled: boolean; coordinates?: ScheduleMarkCoordinate[] }) {
-  const data = ref<ScheduleMarksWorkspace | null>(null), loading = ref(false), error = ref('')
-  const context = computed(() => JSON.stringify(scope()))
-  let sequence = 0, controller: AbortController | undefined
-  async function refresh() {
-    const original = context.value, current = scope(), token = ++sequence
-    controller?.abort(); controller = new AbortController()
-    data.value = null; error.value = ''; loading.value = false
-    if (!current.enabled || !current.batch || current.coordinates?.length === 0) return
-    loading.value = true
-    try {
-      const result = current.coordinates
-        ? await cartonScheduleMarksApi.get(current.factory, current.batch, controller.signal, current.coordinates)
-        : await cartonScheduleMarksApi.get(current.factory, current.batch, controller.signal)
-      if (token !== sequence || context.value !== original) return
-      if (result.factory_id !== current.factory || result.batch_id !== current.batch) throw new Error('箱唛资料范围与当前排期不一致，请重新读取。')
-      data.value = result
-    } catch (cause) { if (token === sequence && context.value === original) error.value = getApiErrorMessage(cause) }
-    finally { if (token === sequence) loading.value = false }
-  }
-  watch(context, refresh, { immediate: true, flush: scope().coordinates ? 'pre' : 'sync' })
-  const key = (sheet?: string, row?: number) => JSON.stringify([sheet || '', row || 0])
-  const rows = computed(() => new Map(data.value?.rows.map(row => [key(row.source_sheet, row.source_row), row]) ?? []))
-  const find = (row: { sourceSheet?: string; sourceRow?: number }) => rows.value.get(key(row.sourceSheet, row.sourceRow))
-  const focus = () => { if (scope().enabled) void refresh() }
-  window.addEventListener('focus', focus)
-  onBeforeUnmount(() => { sequence++; controller?.abort(); window.removeEventListener('focus', focus) })
-  return { data, loading, error, refresh, find }
+interface MarkScope {
+  factory: string
+  viewer: string
+  enabled: boolean
+  points: SchedulePoint[]
 }
+
+interface BatchMarks {
+  error?: string
+  policy?: ScheduleMarksWorkspace['source_policy']
+  rows?: Map<string, ScheduleMarkRow>
+}
+
+export interface ScheduleMarkPreview {
+  contract: string
+  policy?: ScheduleMarksWorkspace['source_policy']
+  context: { source: 'SCHEDULE'; kind: 'SCHEDULE'; id: string; sheet: string; row: number; fingerprint: string }
+}
+
+const coordinateKey = (sheet: string, row: number) => JSON.stringify([sheet, row])
+
+export function useScheduleMarks(scope: () => MarkScope) {
+  const batches = shallowReactive(new Map<string, BatchMarks>())
+  const page = computed(scope)
+  const context = computed(() => JSON.stringify(page.value))
+  let controller: AbortController | undefined
+
+  async function refresh() {
+    controller?.abort()
+    batches.clear()
+    const { enabled, factory, points } = page.value
+    if (!enabled || !points.length) return
+    const original = context.value
+    controller = new AbortController()
+    const { signal } = controller
+    const groups = new Map<string, ScheduleMarkCoordinate[]>()
+    for (const { batch_id, source_sheet, source_row } of points) {
+      if (!batch_id || !source_sheet || !source_row) continue
+      const coordinates = groups.get(batch_id) ?? []
+      coordinates.push({ source_sheet, source_row })
+      groups.set(batch_id, coordinates)
+    }
+    // A page can span many imports. Keep independent results and bound simultaneous reads.
+    const pending = groups.entries()
+    const current = () => !signal.aborted && context.value === original
+    async function readNext() {
+      while (current()) {
+        const next = pending.next()
+        if (next.done) return
+        const [batch, coordinates] = next.value
+        try {
+          const result = await cartonScheduleMarksApi.get(factory, batch, signal, coordinates)
+          if (!current()) return
+          if (result.factory_id !== factory || result.batch_id !== batch) throw new Error('箱唛资料范围与当前排期不一致，请重新读取。')
+          const rows = new Map(result.rows.map(row => [coordinateKey(row.source_sheet, row.source_row), row]))
+          batches.set(batch, { rows, policy: result.source_policy })
+        } catch (cause) {
+          if (current()) batches.set(batch, { error: getApiErrorMessage(cause) })
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(groups.size, 4) }, readNext))
+  }
+
+  watch(context, refresh, { immediate: true })
+  const focus = () => { if (page.value.enabled) void refresh() }
+  window.addEventListener('focus', focus)
+  onBeforeUnmount(() => { controller?.abort(); window.removeEventListener('focus', focus) })
+
+  function hint(batch: string, sheet?: string | null, row?: number | null) {
+    const status = batches.get(batch)
+    const available = !!(sheet && row && batch)
+    return {
+      batch, loading: available && page.value.enabled && !status, error: status?.error, policy: status?.policy,
+      row: sheet && row ? status?.rows?.get(coordinateKey(sheet, row)) : undefined,
+    }
+  }
+  return { batches, refresh, hint }
+}
+
+export type ScheduleMarkHint = ReturnType<ReturnType<typeof useScheduleMarks>['hint']>
