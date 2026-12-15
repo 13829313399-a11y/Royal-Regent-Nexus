@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.carton_procurement_access import _read_carton_upload
@@ -79,6 +80,9 @@ def confirm(identifier: str, factory_id: str, payload: Confirm, request: Request
         try:
             result = service.confirm(db, user, origin, args[1], args[2], parsed, job.metadata["as_of_date"],
                                      payload.fingerprint, job.metadata["content_type"], refresh_actor=lambda: get_current_user(request, db), overrides=payload.overrides)
+        except (IntegrityError, OperationalError) as exc:
+            db.rollback()
+            raise HTTPException(409, "订单或仓库排期正在更新，请重新预览。此次未部分保存。") from exc
         except BaseException:
             db.rollback()
             raise

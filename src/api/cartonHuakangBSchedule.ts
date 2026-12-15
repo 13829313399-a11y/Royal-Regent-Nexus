@@ -4,6 +4,7 @@ const base = '/carton-procurement/huakang-b-schedule'
 const params = { factory_id: 'huakang-b' }
 
 export interface HuakangBMappingRow {
+  remembered?: boolean
   source_customer: string
   customer_code: string
   customer_name: string
@@ -16,6 +17,8 @@ export interface HuakangBMappingRow {
 }
 
 export interface HuakangBSchedulePreview {
+  order_count?: number
+  ledger?: { created: number; updated: number; unchanged: number }
   fingerprint: string
   archive_key: string
   as_of_date: string
@@ -66,7 +69,9 @@ export async function confirmHuakangBSchedule(id: string, fingerprint: string, o
   return data
 }
 
-export type HuakangBEvidence = Omit<HuakangBSchedulePreview, 'fingerprint' | 'customers'> & { filename: string; record_id: string }
+export type HuakangBEvidence = Omit<HuakangBSchedulePreview, 'fingerprint' | 'customers'> & {
+  filename: string; record_id: string; batches: HuakangBScheduleResult['batches']
+}
 
 export async function listHuakangBEvidence(origin: 'warehouse' | 'business', signal: AbortSignal) {
   const { data } = await http.get<HuakangBEvidence[]>(base + '/evidence', { params: { ...params, origin }, signal })

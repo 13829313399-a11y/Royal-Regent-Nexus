@@ -913,6 +913,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
     }
     if huakang_b:
         aliases.update(sub_item_no={"子货号"}, customs_item_no={"报关货号"}, packaging_version={"包装版本（原表）"},
+                       production_note={"生产备注"}, sampling_date={"抽板日期"},
                        cancel_balance={"取消单余数"}, original_sheet={"来源工作表"}, original_row={"原表行号"})
     history: list[dict[str, Any]] = []
     result: list[dict[str, Any]] = []
@@ -968,6 +969,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
                                               for field in ("inspection_window", "customer_due_date"))
             if huakang_b:
                 row.update(huakang_b=True, source_item_no=values.get("item_no", ""), item_no=values.get("sub_item_no", ""))
+                row["sampling_date"] = _item_date_text(_cell(cells, mapping, "sampling_date"), datemode, iso_timestamp=True)
                 if section in {"INSPECTED", "HISTORY"}:
                     history.append({key: row.get(key) for key in (
                         "source_sheet", "source_row", "original_sheet", "original_row", "source_customer_name",

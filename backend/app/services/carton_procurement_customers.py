@@ -146,6 +146,15 @@ def get_active_customer_by_name(
     return matches[0]
 
 
+def _protect_b_ledger_customer(db, factory_id, *codes):
+    if factory_id != "huakang-b":
+        return
+    from app.models.customer_order_ledger import OrderLedgerLine
+    if db.scalar(select(OrderLedgerLine.id).where(
+            OrderLedgerLine.factory_id == factory_id, OrderLedgerLine.customer_code.in_(codes)).limit(1)):
+        raise HTTPException(409, "客户编号已有华康 B 业务订单，不能更换、删除或复用。可修改名称或停用客户。")
+
+
 def create_customer(db: Session, payload: CartonCustomerCreate, user: AuthContext) -> CartonCustomer:
     from app.services.carton_procurement import _audit, _lock_receipt_factory, now_text, uuid4
 
@@ -168,6 +177,7 @@ def create_customer(db: Session, payload: CartonCustomerCreate, user: AuthContex
     internal_code = payload.customer_code.upper() or (
         "CUST-" + hashlib.sha256(payload.customer_name.casefold().encode("utf-8")).hexdigest()[:12].upper()
     )
+    _protect_b_ledger_customer(db, factory_id, internal_code)
     customer = CartonCustomer(
         id=f"CCU-{uuid4().hex}",
         factory_id=factory_id,
@@ -243,6 +253,8 @@ def update_customer(
             raise HTTPException(status_code=409, detail="当前厂区已存在相同客户名称")
     if "customer_code" in changes:
         changes["customer_code"] = changes["customer_code"].upper()
+        if changes["customer_code"] != customer.customer_code:
+            _protect_b_ledger_customer(db, factory_id, customer.customer_code, changes["customer_code"])
         from app.services.carton_business_customers import source_code
         if changes["customer_code"] != customer.customer_code and source_code(db, factory_id, customer.id):
             raise HTTPException(409, "来自业务的客户可以改名，内部编号须保留以延续排期关联")
@@ -278,6 +290,7 @@ def delete_customer(db: Session, factory_id: str, customer_id: str, user: AuthCo
     _lock_receipt_factory(db, factory_id)
     customer = _get_customer(db, factory_id, customer_id)
     ensure_customer_operation(db, user, factory_id, customer.customer_code)
+    _protect_b_ledger_customer(db, factory_id, customer.customer_code)
     order_count = db.scalar(
         select(func.count(CartonOrder.id)).where(
             CartonOrder.factory_id == factory_id,

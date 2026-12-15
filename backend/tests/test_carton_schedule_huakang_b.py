@@ -238,3 +238,127 @@ def test_huakang_b_changes_and_cancellation_leave_purchase_facts(monkeypatch, tm
         preview, payload = preview_request(client, {"id": archived["batch_id"], **FACTORY})
         assert not preview["blockers"]
         assert client.post(f"{BASE}/imports/{archived['batch_id']}/undo", json=payload).status_code == 200
+
+
+def test_business_intake_receipt_and_retry(monkeypatch, tmp_path):
+    import test_molding_sample_api as auth
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    for name, role, department in (("b-sales", "position_sales_business", "sales-business"),
+                                   ("b-store", "position_carton_supervisor", "carton")):
+        monkeypatch.setitem(auth.TEST_USER_SPECS, name, (name, name, role, "huakang-b", department))
+    with make_client(monkeypatch) as client:
+        from app.services import carton_file_jobs
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        aa = customer(client, "AA", "Alpha")
+        customer(client, "BB", "Beta")
+        login_as(client, "b-sales")
+        base = "/api/customer-order-ledger"
+        def lines():
+            response = client.get(base + "/lines", params=FACTORY)
+            assert response.status_code == 200
+            return response.json()["items"]
+
+        source = workbook([row("Alpha", "A"), row("简称", "B"), row("Alpha", "MAT", kind="备料单"),
+                           row("Alpha", "QUERY", kind="问单"), row("Unknown", "UNBOUND")],
+                          inspected=[row("Alpha", "INSPECTED")], cancelled=[row("Beta", "C", kind="取消单")])
+        job, before = start(client, source, "business")
+        assert before["order_count"] == 1
+        mapping = {"简称": "BB"}
+        review = client.post(B + "/jobs/" + job + "/mapping", params=FACTORY, json={"overrides": mapping}).json()
+        assert review["order_count"] == 2 and review["unresolved_count"] == 1
+        assert not lines()
+        receipt = confirm(client, job, review, overrides=mapping)
+        assert receipt["preview"]["ledger"] == {"created": 2, "updated": 0, "unchanged": 0}
+        assert confirm(client, job, review, overrides=mapping)["preview"]["ledger"]["unchanged"] == 2
+        assert {(item["customer_code"], item["product_no"], item["reference_no"]) for item in lines()} == {
+            ("AA", "ROOT-X", "SO-A"), ("BB", "ROOT-X", "SO-B")}
+        for item in lines():
+            assert item["data"]["line_q"] == "2026-12-03"
+            assert item["data"]["requested_ship_date"] == "2026-12-10"
+        next_source = workbook([row("简称", "B", quantity=90)])
+        next_job, plan = start(client, next_source, "business", day="2026-12-04")
+        assert plan["mapping"][0]["remembered"] and plan["mapping"][0]["customer_code"] == "BB"
+        assert confirm(client, next_job, plan)["preview"]["ledger"]["updated"] == 1
+        found = client.get(base + "/schedule", params={**FACTORY, "customer_code": "BB"}).json()
+        assert found["summary"]["order_count"] == 1 and found["summary"]["ordered_quantity"] == "90"
+        assert client.get(B + "/jobs/" + job, params={"factory_id": "huakang-a"}).status_code in (403, 404)
+        late = workbook([row("Alpha", "ROLLBACK"), row("Beta", "LATE")])
+        confirm(client, *start(client, late, "business"), expected=409)
+        assert len(lines()) == 2
+        login_as(client, "b-store")
+        assert client.get(B + "/jobs/" + next_job, params=FACTORY).status_code == 404
+        assert summary(client, search="ROLLBACK")["counts"]["ALL"] == 0
+        assert {(x["contract_no"], int(x["quantity"])) for x in summary(client)["items"]} == {("A", 60), ("B", 90)}
+        only_store = workbook([row("Alpha", "NEW-STORE")])
+        confirm(client, *start(client, only_store, day="2026-12-05"))
+        login_as(client, "b-sales")
+        assert len(lines()) == 2
+        assert confirm(client, *start(client, only_store, "business", day="2026-12-05"))["batches"][0]["duplicate"]
+        assert len(lines()) == 3
+        login_as(client, "b-store")
+        assert summary(client, search="NEW-STORE")["counts"]["ALL"] == 1
+        monkeypatch.setitem(auth.TEST_USER_SPECS, "b-supervisor",
+                            ("b-supervisor", "B 仓库主管", "position_warehouse_supervisor", "huakang-b", "pmc-warehouse"))
+        login_as(client, "b-supervisor")
+        from test_carton_schedule_final_closure import preview_request
+        for contract in ("NEW-STORE", "B"):
+            batch = next(x for x in summary(client)["items"] if x["contract_no"] == contract)
+            info, _ = preview_request(client, {"id": batch["batch_id"], **FACTORY})
+            assert any("正式定稿" in str(reason) for reason in info["blockers"])
+        # A formerly learned name must not be trusted after a new master collision.
+        login_as(client, "admin")
+        path = BASE + "/customers/" + aa["id"]
+        assert client.patch(path, json={**FACTORY, "customer_code": "AB", "expected_revision": aa["revision"]}).status_code == 409
+        assert client.delete(path, params=FACTORY).status_code == 409
+        customer(client, "CC", "简称")
+        login_as(client, "b-sales")
+        _, collision = start(client, next_source, "business", day="2026-12-04")
+        assert collision["mapping"][0]["state"] == "AMBIGUOUS" and collision["order_count"] == 0
+        assert collision["mapping"][0]["candidate_codes"] == ["BB", "CC"]
+        full_width = list(row("Beta", "B", quantity=110))
+        full_width[3] = "ＳＯ-B"
+        full_width[11] = "ＲＯＯＴ-X"
+        day = "2026-12-06"
+        stale = start(client, workbook([row("Beta", "B", quantity=95)]), "business", day)
+        change = confirm(client, *start(client, workbook([full_width]), "business", day))
+        assert change["preview"]["ledger"]["updated"] == 1
+        confirm(client, *stale, expected=409)
+        assert len(lines()) == 3
+        # A warehouse-first file must not become a partial business receipt.
+        mixed = workbook([row("Alpha", "X"), row("AliasAA", "Y")])
+        login_as(client, "b-store")
+        key, _ = start(client, mixed, day=day)
+        targets = {"AliasAA": "AA"}
+        full = client.post(B + "/jobs/" + key + "/mapping", params=FACTORY, json={"overrides": targets}).json()
+        confirm(client, key, full, overrides=targets)
+        login_as(client, "b-sales")
+        key, partial = start(client, mixed, "business", day)
+        confirm(client, key, partial, expected=409)
+        assert len(lines()) == 3
+        full = client.post(B + "/jobs/" + key + "/mapping", params=FACTORY, json={"overrides": targets}).json()
+        assert confirm(client, key, full, overrides=targets)["preview"]["ledger"]["created"] == 2
+        assert len(lines()) == 5
+        extra = workbook([row("Alpha", "S"), row("Later", "T")])
+        key, partial = start(client, extra, "business", day)
+        assert confirm(client, key, partial)["preview"]["ledger"]["created"] == 1
+        targets = {"Later": "AA"}
+        full = client.post(B + "/jobs/" + key + "/mapping", params=FACTORY, json={"overrides": targets}).json()
+        assert "增量排期" in confirm(client, key, full, expected=409, overrides=targets)["detail"]
+        supplement = workbook([row("Later", "T")])
+        key, _ = start(client, supplement, "business", day)
+        full = client.post(B + "/jobs/" + key + "/mapping", params=FACTORY, json={"overrides": targets}).json()
+        assert confirm(client, key, full, overrides=targets)["preview"]["ledger"]["created"] == 1
+        assert len(lines()) == 7
+        # Fresh preview of a same-day older warehouse file cannot roll the
+        # ledger back while reusing a warehouse batch that is no longer current.
+        early = workbook([row("Alpha", "SAME", quantity=50)])
+        later = workbook([row("Alpha", "SAME", quantity=110)])
+        login_as(client, "b-store")
+        confirm(client, *start(client, early, day=day))
+        login_as(client, "b-sales")
+        confirm(client, *start(client, later, "business", day))
+        assert "更新的仓库批次" in confirm(client, *start(client, early, "business", day), expected=409)["detail"]
+        assert [r["quantity"] for r in lines() if r["reference_no"] == "SO-SAME"] == ["110"]
+        login_as(client, "b-store")
+        assert [int(r["quantity"]) for r in summary(client, search="SAME")["items"]] == [110]
