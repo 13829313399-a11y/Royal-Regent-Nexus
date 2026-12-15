@@ -15,7 +15,9 @@ from app.services import carton_business_customers, carton_schedule_coverage, hu
 from app.services.carton_schedule_tracking import TRACKED_TYPES, identity, normalized
 
 FACTORY = "huakang-b"
-ARCHIVE_KIND = "carton-huakang-b-original"
+# PostgreSQL limits kind to 24 characters. Older SQLite archives used a longer key.
+ARCHIVE_KIND = "carton-hkb-original"
+ARCHIVE_KINDS = (ARCHIVE_KIND, "carton-huakang-b-original")
 ARCHIVE_CUSTOMER = "__HK_B_SCHEDULE__"
 ARCHIVE_EVENT = "HUAKANG_B_SCHEDULE_IMPORTED"
 
@@ -164,7 +166,7 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
     if preview["fingerprint"] != fingerprint:
         raise HTTPException(409, "排期版本、客户归属或权限有变化，请重新预览确认")
     archive = db.scalar(select(OrderLedgerSource).where(OrderLedgerSource.factory_id == FACTORY,
-        OrderLedgerSource.customer_code == ARCHIVE_CUSTOMER, OrderLedgerSource.kind == ARCHIVE_KIND,
+        OrderLedgerSource.customer_code == ARCHIVE_CUSTOMER, OrderLedgerSource.kind.in_(ARCHIVE_KINDS),
         OrderLedgerSource.sha256 == digest))
     eligible = {}
     for batch in db.scalars(select(CartonImportBatch).where(CartonImportBatch.factory_id == FACTORY,

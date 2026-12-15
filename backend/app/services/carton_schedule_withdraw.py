@@ -80,7 +80,7 @@ def _profile(read, batch, items, context):
     if read.factory == "huakang-b" and isinstance(raw, dict) and raw.get("huakang_b_format"):
         from app.models.customer_order_ledger import OrderLedgerSource
         from app.services.carton_procurement_imports import B_SCHEDULE_SCAN_ROWS
-        from app.services.carton_schedule_huakang_b import ARCHIVE_CUSTOMER, ARCHIVE_KIND
+        from app.services.carton_schedule_huakang_b import ARCHIVE_CUSTOMER, ARCHIVE_KINDS
 
         key = raw.get("huakang_b_archive")
         points = raw.get("huakang_b_history_points")
@@ -88,7 +88,7 @@ def _profile(read, batch, items, context):
                 and len(set(points)) == len(points) == raw.get("huakang_b_archive_count")
                 and points and isinstance(key, str) and key == batch.source_sha256
                 and read.db.scalar(select(OrderLedgerSource.id).where(OrderLedgerSource.factory_id == read.factory,
-                    OrderLedgerSource.customer_code == ARCHIVE_CUSTOMER, OrderLedgerSource.kind == ARCHIVE_KIND,
+                    OrderLedgerSource.customer_code == ARCHIVE_CUSTOMER, OrderLedgerSource.kind.in_(ARCHIVE_KINDS),
                     OrderLedgerSource.sha256 == key))):
             history_points = set(points)
         elif points:
