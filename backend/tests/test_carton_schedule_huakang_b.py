@@ -388,3 +388,210 @@ def test_business_intake_receipt_and_retry(monkeypatch, tmp_path):
         assert [r["quantity"] for r in lines() if r["reference_no"] == "SO-SAME"] == ["110"]
         login_as(client, "b-store")
         assert [int(r["quantity"]) for r in summary(client, search="SAME")["items"]] == [110]
+
+
+def justplay(*, suffix=" CB0", hidden=False, duplicate=False):
+    book = Workbook()
+    book.active.title = "接单汇总"
+    book.active.append(["参考汇总", 999999])
+    book.create_sheet("车衣部").sheet_state = "hidden"
+    headers = ["订单\n编号", "客名", "客PO", "来单\n日期", "合同", "货号", "子货号", "报关货号",
+               "产品名称", "版本", "数量", "装箱数", "国家", "日期码", "行Q期", "截数期", "货价(HK$)",
+               "产值\n(万)", "箱数", "箱唛", "订单备注", "出货日期", "接单类型", "发票号"]
+    for title, kind in (("华康B", "正单"), ("华康B已验货", "正单"), ("取消单", "取消单"), ("问单", "问单")):
+        sheet = book.create_sheet(title)
+        sheet.append(["Justplay"])
+        sheet.append(["汇总"])
+        sheet.append(headers + (["客PO"] if duplicate else []))
+        sheet.append(["汇总", None, None, None, None, "001", None, None, "合计", None, 120])
+        values = ["SO-A" if title == "华康B" else title, "Alpha", "00003", "2026-11-11", "A", "ROOT",
+                  "ROOT" + suffix, "01", "货品", "AC", 60, 3, "中国", "3136HK01", "2026-12-24", "2026-12-18",
+                  26.832, 0.160992, 20, "箱唛原文", "=1+1", "2027-01-01", kind, "发票号不作生产备注"]
+        sheet.append(values)
+        sheet["U5"].data_type = "s"
+        if title == "华康B":
+            if hidden:
+                sheet.sheet_state = "hidden"
+            sheet.append(["SO-B", "Beta", "", *values[3:14], "2026-12-16", *values[15:]])
+            sheet["U6"].data_type = "s"
+            sheet.append(["SO-C", "Alpha", *values[2:22], "备料单"])
+            sheet["U7"].data_type = "s"
+    out = BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def test_justplay_requires_official_sheet_and_exact_headers():
+    from app.services.carton_procurement_imports import parse_carton_file
+    from app.services.huakang_b_heyuan_export import export_heyuan
+    for source in (justplay(hidden=True), justplay(duplicate=True)):
+        with pytest.raises(HTTPException, match="华康B"):
+            parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", source, "huakang-b")
+        with pytest.raises(HTTPException, match="华康B"):
+            export_heyuan(source, "test.xlsx")
+    with pytest.raises(HTTPException, match="华康 B"):
+        parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", justplay(), "huakang-a")
+    with pytest.raises(HTTPException, match="Justplay"):
+        export_heyuan(workbook([row("Alpha", "A")]), "统一表.xlsx")
+
+
+def test_justplay_conversion_is_read_only_and_intake_is_per_customer(monkeypatch, tmp_path):
+    from openpyxl import load_workbook
+    import test_molding_sample_api as auth
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    monkeypatch.setitem(auth.TEST_USER_SPECS, "jp-sales", ("jp", "业务", "position_sales_business", "huakang-b", "sales-business"))
+    with make_client(monkeypatch) as client:
+        from app.services import carton_file_jobs
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonImportBatch
+        from app.models.customer_order_ledger import OrderLedgerLine, OrderLedgerSource
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        customer(client, "AA", "Alpha")
+        customer(client, "BB", "Beta")
+        login_as(client, "jp-sales")
+        source = justplay()
+        files = {"file": ("外部系统.xlsx", source)}
+        url = B + "/export-heyuan"
+        assert client.post(url, params={"factory_id": "huaxing"}, files=files).status_code == 404
+        response = client.post(url, params=FACTORY, files=files)
+        assert response.status_code == 200 and response.headers["cache-control"] == "private, no-store"
+        book = load_workbook(BytesIO(response.content))
+        assert book.sheetnames[:3] == ["接单表", "正单评审表", "ITEM表"]
+        assert len(book.sheetnames) == 8
+        for title in book.sheetnames[:2]:
+            sheet = book[title]
+            assert sheet["N5"].value == 26.832 and sheet["O5"].value == 1609.92
+            assert sheet["P5"].data_type == "f" and sheet["T5"].data_type == "s"
+            assert sheet["T5"].value == "=1+1" and sheet["AA5"].value == 5
+        sheet = book["ITEM表"]
+        assert sheet["E5"].value == "SO-A" and sheet["F5"].value == "00003" and sheet["F6"].value is None
+        assert sheet["H5"].value == "ROOT" and sheet["AF5"].value == "ROOT CB0"
+        assert sheet["AM5"].value is None and sheet["AS5"].value == 5
+        assert book["原始_华康B"]["X4"].data_type == "s"
+        # A row moved from the inspected section cannot become an active order.
+        from app.services.carton_procurement_imports import parse_carton_file
+        sheet["AR5"] = "华康B已验货"
+        moved = BytesIO()
+        book.save(moved)
+        with pytest.raises(HTTPException, match="分区不符"):
+            parse_carton_file("WEEKLY_SCHEDULE", "跨区排序.xlsx", moved.getvalue(), "huakang-b")
+        job, preview = start(client, source, "business")
+        assert preview["order_count"] == 2 and preview["active_count"] == 3 and preview["history_count"] == 0
+        assert preview["mapping"][0]["source_rows"] == [5, 7]
+        assert len(preview["source_warnings"]) == 2
+        with SessionLocal() as db:
+            assert not any(db.query(model).count() for model in (OrderLedgerLine, CartonImportBatch, OrderLedgerSource))
+        assert confirm(client, job, preview)["preview"]["ledger"]["created"] == 2
+        assert confirm(client, *start(client, source, "business"))["preview"]["ledger"]["unchanged"] == 2
+        changed = load_workbook(BytesIO(source))
+        changed["华康B"]["Q5"] = "=1+1"  # missing formula cache cannot erase the prior price
+        missing = BytesIO()
+        changed.save(missing)
+        blocked = start(client, missing.getvalue(), "business", day="2026-12-04")
+        assert "港币单价" in confirm(client, *blocked, expected=409)["detail"]
+        roundtrip = start(client, response.content, "business")
+        assert roundtrip[1]["history_count"] == 1
+        assert confirm(client, *roundtrip)["preview"]["ledger"]["unchanged"] == 2
+        with SessionLocal() as db:
+            rows = db.query(OrderLedgerLine).order_by(OrderLedgerLine.customer_code).all()
+            assert [(r.customer_code, r.reference_no, r.product_no) for r in rows] == [
+                ("AA", "SO-A", "ROOT CB0"), ("BB", "SO-B", "ROOT CB0")]
+            data = rows[0].data
+            assert data["unit_price_hkd"] == "26.832" and data["amount_hkd"] == "1609.920000"
+            assert data["line_q"] == "2026-12-24" and data["requested_ship_date"] == "2026-12-18"
+            assert "华康B 第 5 行" in data["lineage"]["source"] and not rows[0].shipped_quantity
+            assert db.query(OrderLedgerSource).filter_by(sha256=preview["archive_key"]).one().content == source
+            for batch in db.query(CartonImportBatch):
+                assert "business_details" not in batch.parse_summary_json and "unit_price_hkd" not in batch.parse_summary_json
+
+
+@pytest.mark.parametrize("origin", ["warehouse", "business"])
+def test_justplay_changed_subitem_is_not_new_demand(monkeypatch, tmp_path, origin):
+    import test_molding_sample_api as auth
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        from app.services import carton_file_jobs
+        from app.db import SessionLocal
+        from app.models.customer_order_ledger import OrderLedgerLine
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        customer(client, "AA", "Alpha")
+        customer(client, "BB", "Beta")
+        before = workbook([row("Alpha", "A", suffix="")])
+        confirm(client, *start(client, before, origin))
+        for _ in range(2):
+            job, preview = start(client, justplay(), "business", day="2026-12-10")
+            assert preview["order_count"] == 1 and len(preview["held_items"]) == 1
+            assert "华康B 第 5 行" in preview["held_items"][0]
+            confirm(client, job, preview)
+        with SessionLocal() as db:
+            old = {line.product_no for line in db.query(OrderLedgerLine).filter_by(customer_code="AA")}
+            assert old == ({"ROOT"} if origin == "business" else set())
+            assert db.query(OrderLedgerLine).count() == 1 + len(old)
+        assert len(start(client, justplay(), "warehouse", day="2026-12-10")[1]["held_items"]) == 1
+
+        legacy = list(row("Alpha", "M", suffix="-M"))
+        legacy[3] = ""
+        confirm(client, *start(client, workbook([legacy]), origin, day="2026-12-11"))
+        legacy[3] = "SO-LATER"
+        upgraded = start(client, workbook([legacy]), "business", day="2026-12-12")
+        assert "核对原 SO" in upgraded[1]["held_items"][0]
+        assert not confirm(client, *upgraded)["batches"]
+        dropped = list(row("Alpha", "A", suffix=""))
+        dropped[3] = ""
+        reverse = start(client, workbook([dropped]), "business", day="2026-12-13")
+        assert "核对原 SO" in reverse[1]["held_items"][0]
+        assert not confirm(client, *reverse)["batches"]
+        new = list(row("Beta", "NEW"))
+        mixed = workbook([new, [*new[:3], "", *new[4:]], [*new[:3], "SO-SECOND", *new[4:]]])
+        combined = start(client, mixed, "business", day="2026-12-14")
+        assert combined[1]["order_count"] == 2 and "本行缺 SO" in combined[1]["held_items"][0]
+        assert confirm(client, *combined)["preview"]["ledger"]["created"] == 2
+
+
+def test_justplay_preserves_formatted_ids_and_rejects_error_cells():
+    from openpyxl import load_workbook
+    from app.services.carton_procurement_imports import parse_carton_file
+    from app.services.huakang_b_heyuan_export import export_heyuan
+    book = load_workbook(BytesIO(justplay()))
+    cell = book["华康B"]["C5"]
+    cell.value, cell.number_format = 3, "00000"
+    book["华康B"]["D5"] = 45567
+    source = BytesIO()
+    book.save(source)
+    def parse():
+        return parse_carton_file("WEEKLY_SCHEDULE", "report.xlsx", source.getvalue(), "huakang-b")
+
+    assert parse()["rows"][0]["customer_po"] == "00003"
+    assert parse()["business_details"][5]["received_date"] == "2024-10-02"
+    out = load_workbook(BytesIO(export_heyuan(source.getvalue(), "report.xlsx")))
+    assert out["ITEM表"]["F5"].value == out["原始_华康B"]["F4"].value == "00003"
+    cell.value = "#REF!"
+    source = BytesIO()
+    book.save(source)
+    with pytest.raises(HTTPException, match="第 5 行客PO"):
+        parse()
+    cell.value = "00003"
+    book["华康B"]["Q5"] = -1
+    source = BytesIO()
+    book.save(source)
+    with pytest.raises(HTTPException, match="货价或产值为负数"):
+        parse()
+
+
+@pytest.mark.parametrize("action", ["read", "write"])
+def test_justplay_honors_explicit_denials_in_legacy_mode(action, monkeypatch):
+    from dataclasses import replace
+    from app.core.config import settings
+    from app.services.auth import AuthOverrideContext
+    from app.services.carton_schedule_huakang_b import authorize_business
+    from test_customer_order_ledger import user
+    monkeypatch.setattr(settings, "authz_mode", "legacy")
+    permission = "customer_order:" + action
+    actor = user([action], factory="huakang-b")
+    authorize_business(None, actor, "huakang-b", permission)
+    denied = replace(actor, overrides=(AuthOverrideContext("blocked", permission, "deny", "huakang-b", "sales-business"),))
+    with pytest.raises(HTTPException) as error:
+        authorize_business(None, denied, "huakang-b", permission)
+    assert error.value.status_code == 403

@@ -17,6 +17,9 @@ export interface HuakangBMappingRow {
 }
 
 export interface HuakangBSchedulePreview {
+  source_sheet?: string
+  source_warnings?: string[]
+  held_items?: string[]
   order_count?: number
   ledger?: { created: number; updated: number; unchanged: number }
   fingerprint: string
@@ -80,6 +83,19 @@ export async function listHuakangBEvidence(origin: 'warehouse' | 'business', sig
 
 export async function downloadHuakangBOriginal(digest: string, filename: string) {
   const { data } = await http.get<Blob>(base + '/original', { params: { ...params, digest }, responseType: 'blob' })
+  download(data, filename)
+}
+
+export async function exportHuakangBHeyuan(file: File, signal: AbortSignal) {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await http.post<Blob>(base + '/export-heyuan', form, {
+    params, responseType: 'blob', headers: { 'Content-Type': 'multipart/form-data' }, signal, timeout: 245_000,
+  })
+  if (!signal.aborted) download(data, file.name.replace(/\.xlsx$/i, '') + '_河源业务统一排期.xlsx')
+}
+
+function download(data: Blob, filename: string) {
   const url = URL.createObjectURL(data)
   const link = document.createElement('a')
   link.href = url

@@ -196,7 +196,7 @@ function navigate(section: CustomerOrderCenterSection) {
           当前阶段
         </div>
         <ol v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">
-          <li><b>01</b><span>各客排期上传统一 ITEM 表</span></li>
+          <li><b>01</b><span>上传 Justplay 原表或统一排期</span></li>
           <li><b>02</b><span>核对客名与在排正单</span></li>
           <li><b>03</b><span>确认入账并同步纸箱仓</span></li>
         </ol>

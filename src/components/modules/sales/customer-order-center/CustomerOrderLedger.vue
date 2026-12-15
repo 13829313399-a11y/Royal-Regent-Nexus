@@ -9,6 +9,7 @@ import {
   type CustomerOrderLedgerView,
 } from '@/api/customerOrderLedger'
 import { customerOrderHistoryApi } from '@/api/customerOrderHistory'
+import CartonHuakangBScheduleDialog from '@/components/CartonHuakangBScheduleDialog.vue'
 import CustomerOrderHistoryImport from './CustomerOrderHistoryImport.vue'
 import { getApiErrorMessage } from '@/lib/http'
 import type { FeedbackContext } from '@/api/moduleFeedback'
@@ -57,6 +58,8 @@ const shipment = ref({ quantity: '', ship_date: '', document_no: '', note: '', i
 const reversalReason = ref('')
 const historyOpening = ref({ quantity: '', reason: '' })
 const showHistoryImport = ref(false)
+const huakangB = computed(() => props.factoryId === 'huakang-b' && !props.localOnly)
+const historyReview = ref(false)
 const importReceipt = ref('')
 watch(() => props.historyImportEnabled, enabled => { if (!enabled) showHistoryImport.value = false })
 let listRequestSequence = 0
@@ -264,6 +267,14 @@ function displayHistoryOriginalValue(value: unknown) {
   if (value === null || value === undefined || value === '') return '—'
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value)
   try { return JSON.stringify(value) } catch { return '（无法显示的原始值）' }
+}
+
+function refreshHuakangB() {
+  customerCode.value = ''
+  query.value = ''
+  view.value = 'all'
+  applyFilters()
+  emit('changed')
 }
 
 function handleHistoryMigrationSaved(result?: { customer: string; created: number; existing: number }) {
@@ -515,7 +526,14 @@ onBeforeUnmount(() => {
         <h2>{{ title }}</h2>
         <p>{{ displayMode === 'schedule' ? '仅展示本厂各客户订单的公共字段、发送状态和走货数量。' : '显示本厂已保存的订单、版本、发送和业务人员凭出货单确认的分批走货记录。' }}</p>
       </div>
-      <div class="ledger__header-actions"><button v-if="historyImportEnabled" class="ledger__button" type="button" :disabled="!capabilities.read" title="识别河源统一排期或客户专用排期，可核对后迁入台账" @click="showHistoryImport = true">上传排期识别</button><button class="ledger__button ledger__button--primary" type="button" @click="emit('import')">新建导入</button></div>
+      <div class="ledger__header-actions">
+        <button v-if="historyImportEnabled && huakangB" class="ledger__button" type="button" :disabled="!capabilities.read"
+          @click="historyReview = true; showHistoryImport = true">核对历史统一表</button>
+        <button v-if="historyImportEnabled" class="ledger__button" type="button" :disabled="!capabilities.read"
+          :title="huakangB ? '上传 Justplay 原表，导出河源统一表或按客户入账' : '识别河源统一排期或客户专用排期，可核对后迁入台账'"
+          @click="historyReview = false; showHistoryImport = true">上传排期识别</button>
+        <button class="ledger__button ledger__button--primary" type="button" @click="emit('import')">新建导入</button>
+      </div>
     </header>
 
     <div class="ledger__filters" data-yl-help="customer-orders.filters">
@@ -587,7 +605,9 @@ onBeforeUnmount(() => {
         </template>
       </aside>
     </div>
-    <CustomerOrderHistoryImport v-if="historyImportEnabled && showHistoryImport" :factory-id="factoryId" :initial-customer-code="customerCode" @close="showHistoryImport = false" @saved="handleHistoryMigrationSaved" />
+    <CartonHuakangBScheduleDialog v-if="historyImportEnabled && showHistoryImport && huakangB && !historyReview"
+      origin="business" :read-only="!capabilities.write" @close="showHistoryImport = false" @imported="refreshHuakangB" />
+    <CustomerOrderHistoryImport v-else-if="historyImportEnabled && showHistoryImport" :factory-id="factoryId" :initial-customer-code="customerCode" @close="showHistoryImport = false" @saved="handleHistoryMigrationSaved" />
   </section>
 </template>
 

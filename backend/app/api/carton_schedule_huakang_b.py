@@ -124,3 +124,21 @@ def original(factory_id: str, digest: str = Query(pattern=r"^[a-f0-9]{64}$"), db
     return StreamingResponse(BytesIO(source.content), media_type="application/octet-stream",
         headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(source.file_name),
                  "Cache-Control": "private, no-store"})
+
+
+@router.post("/export-heyuan")
+def export_heyuan(factory_id: str, file: UploadFile = File(...), db: Session = Depends(get_db),
+                  user: AuthContext = Depends(get_current_user)):
+    from pathlib import Path
+    from urllib.parse import quote
+
+    service.authorize_business(db, user, factory_id, "customer_order:read")
+    filename = Path((file.filename or "").replace("\\", "/")).name
+    if not filename.lower().endswith(".xlsx"):
+        raise HTTPException(422, "请选择 Justplay 原始 .xlsx 排货报表")
+    content = _read_carton_upload(file, "WEEKLY_SCHEDULE")
+    db.rollback()
+    output = jobs.run_file_job("huakang_b_export", content, filename)
+    return StreamingResponse(BytesIO(output), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote("华康B_河源业务统一排期.xlsx"),
+                 "Cache-Control": "private, no-store"})

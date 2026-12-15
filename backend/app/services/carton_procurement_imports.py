@@ -329,6 +329,15 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
         try:
             sheets = workbook.worksheets
             if strict_item_limit:
+                from app.services import huakang_b_justplay as justplay
+                for sheet in sheets:
+                    if justplay.label(sheet.title) != justplay.MAIN:
+                        continue
+                    if recognize_b:
+                        return justplay.native_sheets(workbook)
+                    headers = next(sheet.iter_rows(min_row=3, max_row=3, max_col=64, values_only=True), ())
+                    if {"订单编号", "接单类型", "子货号", "截数期"} <= set(map(justplay.label, headers)):
+                        raise HTTPException(422, "请在华康 B 多客户排期入口上传 Justplay 原表")
                 # The ITEM contract excludes duplicate summary sheets. Select
                 # before materializing cells, not after reading the whole book.
                 selected = [sheet for sheet in sheets if "item" in sheet.title.casefold()] or sheets
@@ -912,7 +921,8 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
         "note": {"备注"},
     }
     if huakang_b:
-        aliases.update(sub_item_no={"子货号"}, customs_item_no={"报关货号"}, packaging_version={"包装版本（原表）"},
+        from app.services.huakang_b_justplay import SECTIONS
+        aliases.update(inspection_status={"验货状态"}, sub_item_no={"子货号"}, customs_item_no={"报关货号"}, packaging_version={"包装版本（原表）"},
                        production_note={"生产备注"}, sampling_date={"抽板日期"},
                        cancel_balance={"取消单余数"}, original_sheet={"来源工作表"}, original_row={"原表行号"})
     history: list[dict[str, Any]] = []
@@ -932,6 +942,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
         mappings.append({"sheet": name, "header_row": index + 1,
                          "fields": {field: _text(rows[index][column]) for field, column in mapping.items()}})
         section = "PENDING"
+        b_partition = "在排订单"
         for source_row, cells in enumerate(rows[index + 1:], index + 2):
             values = {field: _text(_cell(cells, mapping, field)) for field in mapping}
             section_label = _text(cells[0]) if cells else ""
@@ -939,6 +950,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
                 section_label = unicodedata.normalize("NFKC", section_label)
                 if section_label in B_SECTIONS:
                     section = B_SECTIONS[section_label]
+                    b_partition = section_label
                 elif section_label or any(values.values()):
                     raise HTTPException(422, f"ITEM 表第 {source_row} 行分区无法识别，请核对原表")
                 continue
@@ -968,6 +980,11 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
             row["date_review_required"] = any(values.get(field) and not row[field]
                                               for field in ("inspection_window", "customer_due_date"))
             if huakang_b:
+                # Sorting across section rows must never turn an inspected/cancelled line into live demand.
+                expected = SECTIONS.get(values.get("original_sheet"))
+                if section != "HISTORY" and ((expected and unicodedata.normalize("NFKC", expected) != b_partition)
+                        or (section == "PENDING" and values.get("inspection_status") == "已验货")):
+                    raise HTTPException(422, f"ITEM 第 {source_row} 行来源或验货状态与分区不符，请检查是否跨区排序")
                 row.update(huakang_b=True, source_item_no=values.get("item_no", ""), item_no=values.get("sub_item_no", ""))
                 row["sampling_date"] = _item_date_text(_cell(cells, mapping, "sampling_date"), datemode, iso_timestamp=True)
                 if section in {"INSPECTED", "HISTORY"}:
@@ -997,6 +1014,9 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
 
 def _parse_weekly(filename: str, content: bytes, *, recognize_b=False) -> dict[str, Any]:
     sheets = _sheet_rows(filename, content, strict_item_limit=True, include_ignored_sheets=True, recognize_b=recognize_b)
+    if recognize_b and len(sheets) == 1 and sheets[0][0] == "华康B":
+        from app.services.huakang_b_justplay import parse_native
+        return parse_native(sheets[0])
     b_sheet = next((sheet for sheet in sheets if recognize_b and _b_item_header(sheet[0], sheet[1])), None)
     if b_sheet:
         permitted = B_TRACE_SHEETS | {"接单表", "正单评审表", "映射说明", b_sheet[0]}

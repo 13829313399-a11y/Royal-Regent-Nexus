@@ -22,13 +22,22 @@ ARCHIVE_CUSTOMER = "__HK_B_SCHEDULE__"
 ARCHIVE_EVENT = "HUAKANG_B_SCHEDULE_IMPORTED"
 
 
+def authorize_business(db, user, factory, permission):
+    from app.services.business_authz import canonical_permission_for_departments, ensure_permission_for_departments
+    if factory != FACTORY:
+        raise HTTPException(404, "本厂没有华康 B 多客排期入口")
+    departments = ("sales-business",)
+    ensure_permission_for_departments(db, user, permission, factory, departments)
+    if not canonical_permission_for_departments(user, permission, factory, departments):
+        raise HTTPException(403, "没有华康 B 业务排期操作权限")
+
+
 def authorize(db, user, factory, origin, *, customer_code=None):
     if factory != FACTORY:
         raise HTTPException(404, "本厂没有华康 B 多客排期入口")
     if origin == "business":
-        from app.services.business_authz import ensure_permission_for_departments
         from app.services.carton_special_requests import ensure_customer_operation
-        ensure_permission_for_departments(db, user, "customer_order:write", factory, ("sales-business",))
+        authorize_business(db, user, factory, "customer_order:write")
         if customer_code:
             ensure_customer_operation(db, user, factory, customer_code)
     else:
@@ -65,7 +74,7 @@ def _remembered(db, user):
 
 def build_plan(db, user, origin, parsed, source_digest, as_of_date, overrides=None):
     if not parsed.get("huakang_b_format"):
-        raise HTTPException(422, "请选用含子货号、验货状态和原表行号的华康 B 统一 ITEM 排期")
+        raise HTTPException(422, "请上传含「华康B」页的 Justplay 原表或华康 B 统一 ITEM 排期")
     index, customers = customer_index(db)
     allowed = {}
     for code, customer in customers.items():
@@ -136,8 +145,15 @@ def build_plan(db, user, origin, parsed, source_digest, as_of_date, overrides=No
         customers=[dict(code=customer.customer_code, name=customer.customer_name)
                    for customer in sorted(allowed.values(), key=lambda item: (item.customer_name, item.customer_code))],
         unresolved_count=sum(row["active_count"] + row["history_count"] for row in mapping if row["state"] != "MAPPED"))
+    if parsed.get("engine") == "huakang-b-justplay":
+        preview["source_sheet"] = "华康B"
+        preview["source_warnings"] = parsed["source_warnings"]
+    held = huakang_b_order_sync.hold_changed_items(db, groups, business=origin == "business")
+    if held:
+        preview["held_items"] = held
+        preview["customer_count"] = len(groups.keys() | history.keys())
     if origin == "business":
-        orders = huakang_b_order_sync.orders(groups)
+        orders = huakang_b_order_sync.orders(groups, parsed.get("business_details"))
         preview["order_count"] = sum(map(len, orders.values()))
         preview["confirmed_aliases"] = {label: allowed[code].id for label, code in assigned.items()}
         # Include competing versions for these customers, excluding this exact
@@ -224,7 +240,7 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
                 if latest.get(code) != eligible[code].id:
                     raise HTTPException(409, f"客户 {code} 已有更新的仓库批次，请按最新排期确认，或仅补入新行。")
         preview["ledger"] = huakang_b_order_sync.publish(
-            db, user, huakang_b_order_sync.orders(groups), names, digest, as_of_date, published)
+            db, user, huakang_b_order_sync.orders(groups, parsed.get("business_details")), names, digest, as_of_date, published)
     if archive is None:
         db.add(OrderLedgerSource(id=core.uuid4().hex, factory_id=FACTORY, customer_code=ARCHIVE_CUSTOMER,
             sha256=digest, file_name=Path(filename.replace("\\", "/")).name[:255], kind=ARCHIVE_KIND, content=content))
@@ -243,7 +259,7 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
         keys = [(identity(dict(row, schedule_customer_code=code)), row) for row in historical]
         counts = Counter(key for key, _ in keys if key)
         terminal_rows = [row for key, row in keys if key and key not in protected and counts[key] == 1]
-        data = {key: value for key, value in parsed.items() if key not in {"rows", "huakang_b_history"}}
+        data = {key: value for key, value in parsed.items() if key not in {"rows", "huakang_b_history", "business_details", "source_warnings"}}
         data.update(rows=rows, huakang_b_archive=digest, huakang_b_archive_count=len(archived),
                     huakang_b_terminal_rows=terminal_rows, huakang_b_history_points=[row["source_row"] for row in archived])
         if origin == "business":
