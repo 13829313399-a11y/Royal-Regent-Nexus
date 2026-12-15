@@ -357,7 +357,8 @@ async def import_orders(customer_code: str, request: Request, response: Response
         if schedule_file is None:
             resolved = await mapping.run_schedule_job(preview_ledger_only, db=db, runner=run_order_job, **kwargs)
         else:
-            schedule_name, schedule_content = await read_uploads(customer_code, schedule_file, schedule_files)
+            schedule_name, schedule_content = await read_uploads(
+                customer_code, schedule_file, schedule_files, factory_id=factory_id)
             source_files.append((schedule_name, schedule_content, "schedule"))
             kwargs.update(schedule_file_name=schedule_name, schedule_content=schedule_content)
             # The writer rebuilds the authoritative preview from these same files.

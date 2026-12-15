@@ -14,6 +14,7 @@ from app.models.buzzbee_schedule import BuzzBeeScheduleBook as Book, BuzzBeeSche
 from app.services import buzzbee_schedule as service, buzzbee_schedule_excel as excel
 from app.services.auth import get_current_user, AuthContext
 from app.services.business_authz import has_permission_for_departments
+from app.services.customer_order_buzzbee import BUZZBEE_SCHEDULE_MAX_MB
 from app.services.customer_order_ledger import actor_name
 
 routes = APIRouter()
@@ -100,7 +101,8 @@ def import_excel(request: Request, factory_id: str, file: UploadFile = File(...)
     book_id = scope(request, db, user, factory_id, "write")
     if not settings.buzzbee_schedule_excel_import:
         raise HTTPException(409, "过渡期导入已关闭")
-    content = file.file.read(excel.LIMIT + 1)
+    max_mb = BUZZBEE_SCHEDULE_MAX_MB if book_id == service.BOOK_ID else excel.DEFAULT_WORKBOOK_MAX_MB
+    content = file.file.read(max_mb * 1024**2 + 1)
     filename = PurePath((file.filename or "BuzzBee.xlsx").replace("\\","/")).name
     if not filename.lower().endswith(".xlsx") or len(filename) > 255:
         raise HTTPException(422, "请选择 XLSX 客户排期")
@@ -110,7 +112,7 @@ def import_excel(request: Request, factory_id: str, file: UploadFile = File(...)
             expected_import = state.last_digest if state else "new"
         if expected_revision is None and "customer_code" in request.path_params:
             expected_revision = state.revision if state else 0
-    parsed = excel.parse(content)
+    parsed = excel.parse(content, max_mb=max_mb)
     if request.path_params.get("customer_code") == "zuru" and not {"order","review"}.issubset(parsed[0]):
         raise HTTPException(422, "ZURU 周排期用于本批 PO 参照，在线工作簿请上传接单、评审和 ITEM 三类业务页。")
     return transaction(db, lambda: service.apply_workbook(db, parsed, content, filename, actor_name(user), expected_import, book_id, expected_revision))

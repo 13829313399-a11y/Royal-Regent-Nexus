@@ -21,6 +21,7 @@ from app.services.business_authz import (
     has_permission_for_departments,
 )
 from app.services.customer_order_buzzbee import (
+    BUZZBEE_SCHEDULE_MAX_MB,
     CustomerOrderWorkbookError,
     XLSX_CONTENT_TYPE,
     MAX_BATCH_PO_BYTES,
@@ -297,7 +298,7 @@ def _export_unified_single_schedule(
 
 
 def _create_special_batch_preview(*, customer_code: str, registered_layout=False, **kwargs):
-    if is_unified_schedule(kwargs["schedule_content"]):
+    if is_unified_schedule(kwargs["schedule_content"], factory_id=kwargs["factory_id"], customer_code=customer_code):
         return _create_mapped_customer_preview(customer_code=customer_code, registered_layout=registered_layout, **kwargs)
     legacy = {
         "buzzbee": create_buzzbee_batch_preview,
@@ -309,7 +310,7 @@ def _create_special_batch_preview(*, customer_code: str, registered_layout=False
 
 
 def _export_special_batch_schedule(*, customer_code: str, registered_layout=False, **kwargs):
-    if is_unified_schedule(kwargs["schedule_content"]):
+    if is_unified_schedule(kwargs["schedule_content"], factory_id=kwargs["factory_id"], customer_code=customer_code):
         return _export_mapped_customer_schedule(customer_code=customer_code, registered_layout=registered_layout, **kwargs)
     # The scoped quantity reconciliation contract belongs to the unified writer.
     kwargs.pop("reconciliation_target", None)
@@ -344,6 +345,14 @@ def _validate_upload(
     if not file_name.lower().endswith(resolved_supported):
         suffixes = " / ".join(resolved_supported)
         raise HTTPException(status_code=400, detail=f"{kind} 文件只支持 {suffixes}")
+
+
+async def _read_buzzbee_schedule_upload(file: UploadFile) -> bytes:
+    max_bytes = BUZZBEE_SCHEDULE_MAX_MB * 1024**2
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(400, f"客户排期超过 {BUZZBEE_SCHEDULE_MAX_MB}MB 限制")
+    return content
 
 
 def _is_macos_metadata_upload(file_name: str) -> bool:
@@ -754,7 +763,7 @@ async def preview_buzzbee_customer_order(
     _validate_upload(po_file, kind="PO")
     _validate_upload(schedule_file, kind="客户排期")
     po_content = await po_file.read()
-    schedule_content = await schedule_file.read()
+    schedule_content = await _read_buzzbee_schedule_upload(schedule_file)
     if not po_content or not schedule_content:
         raise HTTPException(status_code=400, detail="PO 和客户排期文件都不能为空")
     try:
@@ -802,7 +811,7 @@ async def preview_buzzbee_customer_order_batch(
     )
     _validate_upload(schedule_file, kind="客户排期")
     uploaded_po_files = await _read_po_uploads(po_files)
-    schedule_content = await schedule_file.read()
+    schedule_content = await _read_buzzbee_schedule_upload(schedule_file)
     if not schedule_content:
         raise HTTPException(status_code=400, detail="客户排期文件不能为空")
     try:
@@ -867,7 +876,7 @@ async def export_buzzbee_customer_schedule(
     _validate_upload(po_file, kind="PO")
     _validate_upload(schedule_file, kind="客户排期")
     po_content = await po_file.read()
-    schedule_content = await schedule_file.read()
+    schedule_content = await _read_buzzbee_schedule_upload(schedule_file)
     if not po_content or not schedule_content:
         raise HTTPException(status_code=400, detail="PO 和客户排期文件都不能为空")
     try:
@@ -956,7 +965,7 @@ async def export_buzzbee_customer_schedule_batch(
     )
     _validate_upload(schedule_file, kind="客户排期")
     uploaded_po_files = await _read_po_uploads(po_files)
-    schedule_content = await schedule_file.read()
+    schedule_content = await _read_buzzbee_schedule_upload(schedule_file)
     if not schedule_content:
         raise HTTPException(status_code=400, detail="客户排期文件不能为空")
     try:
@@ -1355,7 +1364,8 @@ async def preview_mapped_customer_order_batch(
         supported=spec.po_extensions,
     )
     from app.services.customer_order_zuru_native import read_uploads
-    schedule_name, schedule_content = await read_uploads(customer_code, schedule_file, schedule_files)
+    schedule_name, schedule_content = await read_uploads(
+        customer_code, schedule_file, schedule_files, factory_id=normalized_factory_id)
     try:
         preview = await run_schedule_job(
             _create_mapped_customer_preview,
@@ -1434,7 +1444,8 @@ async def export_mapped_customer_order_batch(
         supported=spec.po_extensions,
     )
     from app.services.customer_order_zuru_native import read_uploads
-    schedule_name, schedule_content = await read_uploads(customer_code, schedule_file, schedule_files)
+    schedule_name, schedule_content = await read_uploads(
+        customer_code, schedule_file, schedule_files, factory_id=normalized_factory_id)
     try:
         output, file_name, preview = await run_schedule_job(
             _export_mapped_customer_schedule,

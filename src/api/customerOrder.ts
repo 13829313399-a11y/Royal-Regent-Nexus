@@ -6,6 +6,8 @@ import type {
   WarehouseScheduleSyncResult,
 } from '@/types/customerOrder'
 
+const BUZZBEE_FILE_TIMEOUT = 300_000
+
 export interface CustomerOrderHttpClient {
   post<T = unknown>(
     url: string,
@@ -178,7 +180,7 @@ export function createCustomerOrderApi(client: CustomerOrderHttpClient = http) {
       const response = await client.post<CustomerOrderImportPreview>(
         '/customer-orders/buzzbee/preview',
         buildFormData(poFile, scheduleFile, receivedDate, factoryId),
-        { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 60_000 },
+        { headers: { 'Content-Type': 'multipart/form-data' }, timeout: BUZZBEE_FILE_TIMEOUT },
       )
       return response.data
     },
@@ -196,7 +198,7 @@ export function createCustomerOrderApi(client: CustomerOrderHttpClient = http) {
       const payload = buildFormData(poFile, scheduleFile, receivedDate, factoryId)
       appendExportControls(payload, skippedIssueKeys, previewFingerprint, confirmationReason, manualOverrides)
       const response = await postCustomerOrderBlob(
-        client, '/customer-orders/buzzbee/export', payload, 120_000,
+        client, '/customer-orders/buzzbee/export', payload, BUZZBEE_FILE_TIMEOUT,
       )
       return {
         blob: response.data,
@@ -214,7 +216,7 @@ export function createCustomerOrderApi(client: CustomerOrderHttpClient = http) {
       const response = await client.post<CustomerOrderImportPreview>(
         '/customer-orders/buzzbee/preview-batch',
         buildBatchFormData(poFiles, scheduleFile, receivedDate, factoryId),
-        { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120_000 },
+        { headers: { 'Content-Type': 'multipart/form-data' }, timeout: BUZZBEE_FILE_TIMEOUT },
       )
       return response.data
     },
@@ -232,7 +234,7 @@ export function createCustomerOrderApi(client: CustomerOrderHttpClient = http) {
       const payload = buildBatchFormData(poFiles, scheduleFile, receivedDate, factoryId)
       appendExportControls(payload, skippedIssueKeys, previewFingerprint, confirmationReason, manualOverrides)
       const response = await postCustomerOrderBlob(
-        client, '/customer-orders/buzzbee/export-batch', payload, 180_000,
+        client, '/customer-orders/buzzbee/export-batch', payload, BUZZBEE_FILE_TIMEOUT,
       )
       return {
         blob: response.data,

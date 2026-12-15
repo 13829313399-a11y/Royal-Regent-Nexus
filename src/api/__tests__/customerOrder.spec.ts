@@ -64,7 +64,7 @@ describe('customer order api', () => {
     expect(post).toHaveBeenCalledWith(
       '/customer-orders/buzzbee/preview',
       expect.any(FormData),
-      expect.objectContaining({ timeout: 60_000 }),
+      expect.objectContaining({ timeout: 300_000 }),
     )
     const payload = post.mock.calls[0]![1] as FormData
     expect(payload.get('factory_id')).toBe('huaxing')
@@ -117,7 +117,7 @@ describe('customer order api', () => {
     }]))
     expect(post.mock.calls[0]![2]).toEqual(expect.objectContaining({
       responseType: 'blob',
-      timeout: 120_000,
+      timeout: 300_000,
     }))
   })
 
@@ -172,7 +172,7 @@ describe('customer order api', () => {
     expect(post.mock.calls[1]![0]).toBe('/customer-orders/buzzbee/export-batch')
     expect(post.mock.calls[1]![2]).toEqual(expect.objectContaining({
       responseType: 'blob',
-      timeout: 180_000,
+      timeout: 300_000,
     }))
   })
 

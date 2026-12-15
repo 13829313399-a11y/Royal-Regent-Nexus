@@ -34,7 +34,7 @@ IDENTITY = ("contract_no", "reference_no", "po_no", "product_no", "split_source"
 SHARED = set(ORDER_FIELDS) - {"order_type", "carton_count", "amount_hkd", "amount_usd"}
 NUMERIC = {"quantity", "units_per_carton", "carton_count", "unit_price_hkd", "amount_hkd", "unit_price_usd", "amount_usd"}
 DATES = {"received_date", "release_date", "sample_date", "requested_ship_date", "inspection_date"}
-LIMIT = 45 * 1024 ** 2
+DEFAULT_WORKBOOK_MAX_MB = 45
 EMPTY = {"t": "s", "v": ""}
 NS = {"m": MAIN}
 tag = lambda local: f"{{{MAIN}}}{local}"
@@ -119,9 +119,9 @@ def typed(cell):
     return {"t": "e" if cell.data_type == "e" else "s", "v": str(v or "")}
 
 
-def parse(content):
-    if len(content) > LIMIT:
-        raise HTTPException(413, "排期文件不能超过 45 MB")
+def parse(content, *, max_mb=DEFAULT_WORKBOOK_MAX_MB):
+    if len(content) > max_mb * 1024**2:
+        raise HTTPException(413, f"排期文件不能超过 {max_mb} MB")
     try:
         with ZipFile(BytesIO(content)) as z:
             if len(z.infolist()) > 5000 or sum(i.file_size for i in z.infolist()) > 200 * 1024**2:

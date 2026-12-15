@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from . import buzzbee_schedule as schedule, buzzbee_schedule_excel as excel
 from .buzzbee_schedule_space import first_boundary, make_room
-from .customer_order_buzzbee import packaging_references
+from .customer_order_buzzbee import BUZZBEE_SCHEDULE_MAX_MB, packaging_references
 from .customer_order_unified import _number, _number_text
 from app.models.buzzbee_schedule import BuzzBeeScheduleBook as Book, BuzzBeeScheduleRow as Row, BuzzBeeScheduleEdit as Edit
 
@@ -90,7 +90,7 @@ def po_cells(data, columns, sheet, position, buzzbee=True):
 
 def intake_source_has_more_history(content, records):
     try:
-        _, incoming = excel.parse(content)
+        _, incoming = excel.parse(content, max_mb=BUZZBEE_SCHEDULE_MAX_MB)
     except HTTPException:
         # The native writer may support a layout the online workbook cannot read.
         return True

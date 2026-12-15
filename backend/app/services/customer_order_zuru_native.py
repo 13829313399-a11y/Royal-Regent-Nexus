@@ -100,10 +100,14 @@ def unpack_references(name, content):
         return files
 
 
-async def read_uploads(customer, first, extra=()):
+async def read_uploads(customer, first, extra=(), *, factory_id=""):
     from fastapi import HTTPException
+    from .customer_order_buzzbee import BUZZBEE_SCHEDULE_MAX_MB
     if extra and customer != 'zuru':
         raise HTTPException(400, '只有 ZURU 支持多份参照排期')
+    buzzbee = (factory_id, customer) == ('huaxing', 'buzzbee')
+    max_mb = BUZZBEE_SCHEDULE_MAX_MB if buzzbee else 35
+    max_bytes = max_mb * 1024**2 if buzzbee else MAX_FILE_BYTES
     uploads = [first, *(extra or [])]
     if len(uploads) > MAX_FILES:
         raise HTTPException(400, 'ZURU 参照排期最多10份')
@@ -112,16 +116,16 @@ async def read_uploads(customer, first, extra=()):
         name = (upload.filename or '').replace('\\', '/').rsplit('/', 1)[-1]
         if not name.lower().endswith('.xlsx') or name.startswith('._'):
             raise HTTPException(400, '客户排期只支持真实的 XLSX 文件')
-        content = await upload.read(MAX_FILE_BYTES + 1)
+        content = await upload.read(max_bytes + 1)
         total += len(content)
         if not content:
             raise HTTPException(400, f'{name}：客户排期为空，请重新选择文件')
-        if len(content) > MAX_FILE_BYTES:
-            raise HTTPException(400, f'{name}：单份客户排期超过35MB')
-        if total > MAX_BYTES:
+        if len(content) > max_bytes:
+            raise HTTPException(400, f'{name}：单份客户排期超过{max_mb}MB')
+        if customer == 'zuru' and total > MAX_BYTES:
             raise HTTPException(400, 'ZURU 参照排期合计超过100MB，请缩小批次')
         files.append((name, content))
-    return pack_references(files)
+    return pack_references(files) if customer == 'zuru' else files[0]
 
 
 def family(value):

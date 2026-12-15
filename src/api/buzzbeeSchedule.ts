@@ -46,11 +46,13 @@ export interface ImportReport {
   issues: Array<{kind: string; sheet: string; row: number; field: string; column?: string}>
 }
 function createWorkbook(factoryId: string, customer: string) {
-  const base = factoryId === 'huaxing' && customer === 'buzzbee' ? '/customer-order-ledger/schedule/buzzbee' : '/customer-order-ledger/workbooks/' + encodeURIComponent(customer)
+  const isBuzzBee = factoryId === 'huaxing' && customer === 'buzzbee'
+  const base = isBuzzBee ? '/customer-order-ledger/schedule/buzzbee' : '/customer-order-ledger/workbooks/' + encodeURIComponent(customer)
   const factory = { factory_id: factoryId }
+  const fileTimeout = isBuzzBee ? 300_000 : 180_000
 
   async function exportBlob() {
-    return (await http.get<Blob>(base + '/export', { params: factory, responseType: 'blob', timeout: 180000 })).data
+    return (await http.get<Blob>(base + '/export', { params: factory, responseType: 'blob', timeout: fileTimeout })).data
   }
 
   return {
@@ -73,7 +75,7 @@ function createWorkbook(factoryId: string, customer: string) {
       if (token !== undefined) body.append('expected_import', token)
       if (revision !== undefined) body.append('expected_revision', String(revision))
       return (await http.post<ImportReport>(base + '/import', body, {
-        params: factory, headers: { 'Content-Type': 'multipart/form-data' }, timeout: 180000,
+        params: factory, headers: { 'Content-Type': 'multipart/form-data' }, timeout: fileTimeout,
       })).data
     },
     async download(filename: string) {

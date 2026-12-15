@@ -30,7 +30,8 @@ from app.services.customer_order_buzzbee import (
     MAX_BATCH_PO_BYTES,
     MAX_BATCH_PO_FILES,
     MAX_PO_BYTES,
-    MAX_SCHEDULE_BYTES,
+    DEFAULT_SCHEDULE_MAX_MB,
+    schedule_max_mb,
 )
 from app.services.customer_order_manual import (
     apply_overrides_to_preview,
@@ -149,13 +150,14 @@ def _combined_hash(file_names: list[str], hashes: list[str]) -> str:
     return sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _load_workbook(content: bytes, *, read_only: bool = False, data_only: bool = False):
+def _load_workbook(content: bytes, *, read_only: bool = False, data_only: bool = False,
+                   max_mb: int = DEFAULT_SCHEDULE_MAX_MB):
     try:
         if not content.startswith(b"PK"):
             from app.services.customer_order_buzzbee import _decrypt_schedule
             content, _ = _decrypt_schedule(content)
-        if len(content) > MAX_SCHEDULE_BYTES:
-            raise ValueError("解密后的排期超过 35MB 限制")
+        if len(content) > max_mb * 1024**2:
+            raise ValueError(f"解密后的排期超过 {max_mb}MB 限制")
         from .order_workbook_compat import normalize_table_ranges
         content, _ = normalize_table_ranges(content)
         return openpyxl.load_workbook(BytesIO(content), data_only=data_only, read_only=read_only)
@@ -172,9 +174,11 @@ def ensure_unified_schedule(
 ) -> None:
     if Path(schedule_file_name).suffix.lower() != ".xlsx":
         raise CustomerOrderUnifiedError("客户排期必须使用 .xlsx 格式的《河源业务统一排期》")
-    if len(schedule_content) > MAX_SCHEDULE_BYTES:
-        raise CustomerOrderUnifiedError("客户排期超过 35MB 限制")
-    workbook = _load_workbook(schedule_content, read_only=factory_id == 'huadeng' and customer_code in {'jakks','goliath','casdon','spin','simba'})
+    max_mb = schedule_max_mb(factory_id, customer_code)
+    if len(schedule_content) > max_mb * 1024**2:
+        raise CustomerOrderUnifiedError(f"客户排期超过 {max_mb}MB 限制")
+    workbook = _load_workbook(schedule_content, max_mb=max_mb,
+                              read_only=factory_id == 'huadeng' and customer_code in {'jakks','goliath','casdon','spin','simba'})
     try:
         if factory_id == 'huaxing' and customer_code == 'yinhui':
             from .customer_order_yinhui_unified import validate
@@ -219,9 +223,9 @@ def ensure_unified_schedule(
         workbook.close()
 
 
-def is_unified_schedule(schedule_content: bytes) -> bool:
+def is_unified_schedule(schedule_content: bytes, *, factory_id: str = "", customer_code: str = "") -> bool:
     try:
-        workbook = _load_workbook(schedule_content, read_only=True)
+        workbook = _load_workbook(schedule_content, read_only=True, max_mb=schedule_max_mb(factory_id, customer_code))
     except Exception:
         return False
     try:
@@ -241,7 +245,8 @@ def _marker_row(worksheet) -> int:
 def read_unified_history(
     schedule_content: bytes, *, factory_id: str = "", customer_code: str = "", _workbook=None,
 ) -> list[UnifiedHistoryRow]:
-    workbook = _workbook if _workbook is not None else _load_workbook(schedule_content)
+    workbook = _workbook if _workbook is not None else _load_workbook(
+        schedule_content, max_mb=schedule_max_mb(factory_id, customer_code))
     try:
         if huaxing.enabled(factory_id, customer_code):
             return huaxing.read_history(workbook, customer_code)
@@ -1394,8 +1399,9 @@ def create_unified_customer_preview(
             if key in recovery:
                 parser_warnings.append(f"{row['po_no']} / {row['product_no']}：两张摘要一致但缺少 ITEM 明细；导出时恢复明细和公式关联，保留原编号及人工价格。")
     huaxing_sheets = []
+    max_mb = schedule_max_mb(factory_id, customer_code)
     if huaxing.enabled(factory_id, customer_code):
-        workbook = _load_workbook(schedule_content)
+        workbook = _load_workbook(schedule_content, max_mb=max_mb)
         try:
             huaxing_sheets = huaxing.item_sheets(workbook, customer_code)
             if customer_code == 'edu':
@@ -1407,7 +1413,7 @@ def create_unified_customer_preview(
     price_rule = schedule_prices.RULES.get((factory_id, customer_code))
     price_index = {}
     if price_rule and any(schedule_prices.missing_source_price(row) for row in detail_rows):
-        workbook = _load_workbook(schedule_content, read_only=True, data_only=True)
+        workbook = _load_workbook(schedule_content, read_only=True, data_only=True, max_mb=max_mb)
         try:
             price_index = schedule_prices.read_schedule_prices(workbook, price_rule)
         finally:
@@ -1971,8 +1977,9 @@ def export_unified_customer_schedule(
             workbook.close()
     for row in preview['rows']:
         _recalculate_preview_row(row)
+    max_mb = schedule_max_mb(factory_id, customer_code)
     if huaxing.enabled(factory_id, customer_code) and manual_overrides:
-        workbook = _load_workbook(schedule_content)
+        workbook = _load_workbook(schedule_content, max_mb=max_mb)
         try:
             huaxing.validate_edited_identities(preview, original_identities,
                 huaxing.read_history(workbook, customer_code), huaxing.item_sheets(workbook, customer_code), manual_overrides or [])
@@ -2017,7 +2024,7 @@ def export_unified_customer_schedule(
             '排期已有相同订单身份或存在数量差异，保留原排期，识别明细另列待核对页。',
         )
 
-    workbook = _load_workbook(schedule_content)
+    workbook = _load_workbook(schedule_content, max_mb=max_mb)
     try:
         rows = [row for row in preview["rows"] if row.get("row_role") != "parent" or customer_code == "caixing"]
         from .customer_order_huadeng_headers import ensure_headers, link_new_prices, clear_new_manual_fields
