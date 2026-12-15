@@ -45,6 +45,63 @@ services:
 
 回退前保存本次已批准镜像、完整 Compose 组合及对应回执。在维护期复验拟回退的既有 Studio 镜像，核对指定镜像与回执后只切换 Web，再执行容器与站点检查。需要恢复历史兼容界面时，先取得该界面变更的明确授权，另行评审对应发布合同。不要通过删除挂载或手填摘要放行旧包。此流程不涉及数据库、授权来源或服务端写开关。
 
+### 华康 C 裁床主管只读试点
+
+GitHub PR 合并只确认源码进入主线。先按现有发布流程核对 Web 和 API 的发布回执、固定镜像和目标 SHA。业务排期 Excel 的单位选填包含前后端变更，验收时核对实际页面显示「单位选填」。试点账号仅查看现有业务。订单导入另行安排。
+
+在正式 API 仍关闭裁床功能时，运维从现有部署目录按实际 Compose 组合运行以下命令。示例中的 `docker compose` 需沿用现网项目名、环境文件和全部 `-f` 参数。该命令在现有 API 容器中执行，只读 PostgreSQL 事务结束后回滚，输出迁移版本及结构检查结果。当前镜像的源码终点用于解释回执，拟发布版本的源码终点另在候选镜像上核对。
+
+```sh
+docker compose exec -T api python - <<'PY'
+import json
+
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import inspect
+
+from app.core.config import settings
+from app.db import engine
+from app.models.customer_order_ledger import OrderLedgerDispatch, OrderLedgerLine
+from app.services import cutting_ops, cutting_orders, cutting_reporting
+
+if engine.dialect.name != "postgresql":
+    raise SystemExit("Expected the production PostgreSQL dialect")
+
+source_heads = sorted(ScriptDirectory.from_config(Config("alembic.ini")).get_heads())
+with engine.connect() as connection:
+    connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+    database_heads = sorted(MigrationContext.configure(connection).get_current_heads())
+    inspector = inspect(connection)
+    tables = set(inspector.get_table_names())
+    ledger_ready = all(
+        table.name in tables
+        and set(table.columns.keys()) <= {column["name"] for column in inspector.get_columns(table.name)}
+        for table in (OrderLedgerLine.__table__, OrderLedgerDispatch.__table__)
+    )
+    checks = {
+        "foundation": cutting_ops.schema_ready(connection),
+        "orders_and_published_plans": cutting_orders.schema_ready(connection) and ledger_ready,
+        "daily_reports": cutting_reporting.schema_ready(connection),
+    }
+    connection.rollback()
+
+print(json.dumps({
+    "cutting_enabled": settings.cutting_ops_enabled,
+    "source_heads": source_heads,
+    "database_heads": database_heads,
+    "checks": checks,
+}, sort_keys=True))
+if database_heads != source_heads or not all(checks.values()):
+    raise SystemExit(1)
+PY
+```
+
+- 发布前须校验备份及恢复材料。数据库版本与拟发布镜像不一致、结构缺失，或版本无法确认时，保持开关关闭，先在独立恢复副本演练迁移和回退。
+- 在现行 IAM 授权模式下，核对指定华康 C 裁床主管的有效任职及「华康 C／生产部／`cutting_ops:read`」。首批仅授这项裁床权限。用实际岗位核对显式拒绝及其他任职带来的额外权限。开关对所有已有裁床授权的账号生效，启用前须核对影响范围。
+- 发布版本、数据库结构和岗位权限确认后，在受管运行配置中设置 `CUTTING_OPS_ENABLED=true`，按现有发布流程重建 API 容器并复核。用试点账号读取同一笔订单台账、已发布排期和原日报，确认界面只显示「查看排期」「查看日报」。在恢复副本验证排期编辑、接单导入及日报提交均被接口拒绝，正式复验只读现有业务。
+- 试点异常时，在受管配置中关闭开关、恢复 API 并确认入口停用。保留原有订单和日报，记录发布 SHA、迁移版本、岗位范围和复验结果。
+
 ## 首次安装独立的新实例
 
 以下基础配置用于没有既有数据卷和服务器覆盖配置的新实例。
