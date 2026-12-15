@@ -38,10 +38,10 @@ def worksheet_bounds(book, sheet, row_limit, column_limit, message, status=422):
     return rows, columns
 
 
-def worksheet_value_width(book, sheet, row_limit, column_limit, message):
+def worksheet_value_width(book, sheet, row_limit, column_limit, message, *, values_only_bounds=False):
     """Bound a schedule's real columns without expanding distant formatting.
 
-    Row limits remain unchanged. Inspect every stored cell even when dimension
+    History can ignore style-only trailing rows. Inspect every stored cell even when dimension
     metadata understates the range; formulas count even without cached results.
     This is a read-only projection and never edits the uploaded workbook.
     """
@@ -49,7 +49,7 @@ def worksheet_value_width(book, sheet, row_limit, column_limit, message):
 
     if sum(info.file_size for info in book._archive.infolist()) > 200 * 1024**2:
         raise HTTPException(422, '排期解压后超过 200MB 限制')
-    rows, columns = sheet.max_row or 0, 0
+    rows, columns = (0 if values_only_bounds else sheet.max_row or 0), 0
     if rows > row_limit:
         raise HTTPException(422, message)
     ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
@@ -61,8 +61,9 @@ def worksheet_value_width(book, sheet, row_limit, column_limit, message):
             if event == 'start' and element.tag == ns + 'row':
                 current_row = int(element.get('r', current_row + 1))
                 current_column = 0
-                rows = max(rows, current_row)
-                if not 1 <= current_row <= row_limit:
+                if not values_only_bounds:
+                    rows = max(rows, current_row)
+                if not 1 <= current_row <= (1048576 if values_only_bounds else row_limit):
                     raise HTTPException(422, message)
             elif event == 'end' and element.tag == ns + 'c':
                 reference = element.get('r')
@@ -72,13 +73,17 @@ def worksheet_value_width(book, sheet, row_limit, column_limit, message):
                 else:
                     row = current_row
                     current_column += 1
-                if not 1 <= row <= row_limit or not 1 <= current_column <= 16384:
+                if not 1 <= row <= (1048576 if values_only_bounds else row_limit) or not 1 <= current_column <= 16384:
                     raise HTTPException(422, message)
-                rows = max(rows, row)
+                if not values_only_bounds:
+                    rows = max(rows, row)
                 meaningful = element.find(ns + 'f') is not None or any(
                     node.text not in (None, '') for node in element.iter()
                     if node.tag in {ns + 'v', ns + 't'})
                 if meaningful:
+                    rows = max(rows, current_row, row)
+                    if rows > row_limit:
+                        raise HTTPException(422, message)
                     columns = max(columns, current_column)
                     if columns > column_limit:
                         raise HTTPException(422, message)
