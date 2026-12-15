@@ -75,6 +75,17 @@ function loadPreview(query,background=false){
     .catch(error=>{if(previewSlot===slot)previewSlot=null;throw error;});
   return slot.promise;
 }
+function openReportPhoto(photos,currentIndex,trigger,detailDialog=null,refreshPhotos=null){
+  if(window.QcPhotoAnnotation?.open){
+    return window.QcPhotoAnnotation.open({embedded:true,photos,currentIndex,trigger,detailDialog,refreshPhotos});
+  }
+  if(window.QcInspectionSummary?.openPhoto){
+    return window.QcInspectionSummary.openPhoto(null,photos,currentIndex,detailDialog,trigger);
+  }
+  const error='照片预览暂不可用，请刷新后重试。';
+  if(detailDialog)statusText.textContent=error;
+  else window.showToast?.(error,'error');
+}
 function workbookPhotoKey(src){
   if(!src)return '';
   let url;
@@ -226,7 +237,7 @@ function mount(periodKey, kind, host, data, refresh){
       const trigger=event.target.closest('[data-report-photo]');
       if(!trigger)return;
       const photos=[...trigger.parentElement.querySelectorAll('img')].map(img=>({src:img.src,name:img.alt}));
-      window.QcInspectionSummary.openPhoto(null,photos,Number(trigger.dataset.reportPhoto),null,trigger);
+      openReportPhoto(photos,Number(trigger.dataset.reportPhoto),trigger);
     };
   }
   button.onclick=()=>{period=periodKey;selected[period]=kind;reload=refresh;opener=button;openBook();};
@@ -695,7 +706,8 @@ function drawSheet(index){
       button.setAttribute('aria-label','放大现场照片 '+image.closest('td').dataset.addr);
       button.onclick=event=>{
         event.stopPropagation();
-        window.QcInspectionSummary.openWorkbookPhotos(images,i,dialog,syncLightboxPhotos);
+        const photos=images.map(img=>({src:img.getAttribute('src')||img.currentSrc||img.src,name:'现场照片 · '+img.closest('td').dataset.addr}));
+        openReportPhoto(photos,i,button,dialog,syncLightboxPhotos);
       };
       image.replaceWith(button);button.append(image);
     });
