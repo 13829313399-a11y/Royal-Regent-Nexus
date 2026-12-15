@@ -66,7 +66,7 @@ function close(){if(discard()){open.value=false;file.value=undefined;preview.val
     <template #action><Button v-if="!open" type="button" variant="outline" @click="open=true">排期 Excel 导入</Button><Button v-else type="button" variant="outline" :disabled="busy||!!pending" @click="close">收起导入</Button></template>
     <p class="schedule-note">导入预览 → 确认导入并自动接单 → 工程关联 BOM → 发布任务 → 物料库存提交领料 → 布料仓核对发料 → 裁床签收物料。</p>
     <div v-if="open" class="schedule-intake">
-      <p class="schedule-note">仅接收本厂客户的 .xlsx，单批最多 500 行。请按模板整理七列，单位须明确；首批不生成采购、成本或月结。可先发布任务而不排日计划，待实际领料后再核定日期。</p>
+      <p class="schedule-note">仅接收本厂客户的 .xlsx，单批最多 500 行。客户、订单号、货号、货名、数量和交期必填，单位选填。未填单位时仅登记订单数量；首批不生成采购、成本或月结。可先发布任务而不排日计划，待实际领料后再核定日期。</p>
       <div class="schedule-toolbar"><Button type="button" variant="outline" :disabled="busy||!!pending" @click="download">下载导入模板</Button></div>
       <label :for="`${id}-file`">业务排期 Excel<input ref="fileInput" :id="`${id}-file`" name="cutting_schedule_file" type="file" accept=".xlsx" :disabled="busy||!!pending" @change="choose" /></label>
       <Button type="button" :disabled="!file||busy||!!pending" @click="read">{{busy&&!pending?'正在读取…':'读取导入预览'}}</Button>
@@ -81,11 +81,11 @@ function close(){if(discard()){open.value=false;file.value=undefined;preview.val
         <p v-else role="alert" class="cutting-error">当前服务未提供工作表核对结果，不能确认导入，请联系管理员更新服务后重新预览。</p>
         <div class="cutting-table-scroll" role="region" aria-label="排期导入预览，可横向滚动" tabindex="0"><table>
           <thead><tr><th>来源行</th><th>客户</th><th>订单号／货号</th><th>货名</th><th>数量／单位</th><th>交期</th><th>校验结果</th></tr></thead>
-          <tbody><tr v-for="r in preview.rows" :key="`${r.sheet}-${r.row}`"><td>{{r.sheet}} · {{r.row}}</td><td>{{r.data.customer_name}}</td><td>{{r.data.reference_no}}<br>{{r.data.product_no}}</td><td>{{r.data.product_name_zh}}</td><td>{{r.data.quantity}} {{r.data.unit}}</td><td>{{r.data.requested_ship_date}}</td><td><StatusPill :label="labels[r.status]" compact/><p v-for="message in r.errors" :key="message">{{message}}</p></td></tr></tbody>
+          <tbody><tr v-for="r in preview.rows" :key="`${r.sheet}-${r.row}`"><td>{{r.sheet}} · {{r.row}}</td><td>{{r.data.customer_name}}</td><td>{{r.data.reference_no}}<br>{{r.data.product_no}}</td><td>{{r.data.product_name_zh}}</td><td>{{r.data.quantity}}{{r.data.unit ? ` ${r.data.unit}` : ''}}</td><td>{{r.data.requested_ship_date}}</td><td><StatusPill :label="labels[r.status]" compact/><p v-for="message in r.errors" :key="message">{{message}}</p></td></tr></tbody>
         </table></div>
         <p v-if="!preview.can_confirm||!sheetsReady" class="cutting-error">请先修正未读取的工作表、文件错误或已有订单冲突，再重新预览；本批不能确认，不会覆盖原订单。</p>
         <label :for="`${id}-reason`">核对说明<textarea :id="`${id}-reason`" name="cutting_schedule_reason" v-model="reason" rows="2" maxlength="500" :disabled="busy||!!pending" placeholder="至少四字，说明排期来源及本批核对依据" /></label>
-        <label class="schedule-check" :for="`${id}-confirmed`"><input :id="`${id}-confirmed`" name="cutting_schedule_confirmed" type="checkbox" v-model="confirmed" :disabled="busy||!!pending" />已核对客户、订单、数量、单位和交期；这不是生产完成或库存入库。</label>
+        <label class="schedule-check" :for="`${id}-confirmed`"><input :id="`${id}-confirmed`" name="cutting_schedule_confirmed" type="checkbox" v-model="confirmed" :disabled="busy||!!pending" />已核对客户、订单、数量和交期。原表有单位时已核对。</label>
         <Button v-if="!pending" type="button" :disabled="!ready||busy" @click="submit">确认导入并自动接单</Button>
       </template>
       <div v-if="pending" class="schedule-toolbar"><Button type="button" :disabled="busy" @click="submit">重试原导入</Button><Button type="button" variant="outline" :disabled="busy" @click="recover">恢复核对原操作</Button></div>
