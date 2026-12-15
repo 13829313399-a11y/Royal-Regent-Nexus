@@ -8,15 +8,33 @@ function Write-AtomicJson($path,$value) {
     [IO.File]::WriteAllText($tmp,($value|ConvertTo-Json -Depth 9 -Compress),[Text.UTF8Encoding]::new($false))
     if([IO.File]::Exists($path)){[IO.File]::Replace($tmp,$path,[NullString]::Value)}else{[IO.File]::Move($tmp,$path)}
 }
-function New-GuardState {
+function Get-FleetSize($config) {
+    $size=@($config.devices).Count
+    if($size -notin @(18,26) -or (@($config.devices.no) -join ',') -cne (1..$size -join ',')){throw 'invalid_site_inventory'}
+    return $size
+}
+function New-GuardState([int]$size) {
+    if($size -notin @(18,26)){throw 'invalid_site_inventory'}
     [pscustomobject]@{version=1;tick=0;snapshot=0;last_paired=0;last_majority=0;overlay_start=0;overlay_count=0;stopped_since=0;stopped_count=0;history=@();
-        printers=@(foreach($n in 1..18){[pscustomobject]@{n=$n;good=0;since=0;votes=0;last_proof=0}})}
+        printers=@(foreach($n in 1..$size){[pscustomobject]@{n=$n;good=0;since=0;votes=0;last_proof=0}})}
+}
+function Sync-GuardState($state,[int]$size) {
+    $previous=@($state.printers).Count
+    if($state.version -ne 1 -or $previous -notin @(18,26) -or (@($state.printers.n) -join ',') -cne (1..$previous -join ',')){throw 'invalid_guard_state'}
+    if($previous -eq $size){return $state}
+    if($previous -ne 18 -or $size -ne 26){throw 'invalid_guard_state'}
+    # Retain daily budgets and cooldowns. Require fresh evidence against the
+    # expanded mapping before allowing any action, including a VPN restart.
+    $expanded=New-GuardState $size
+    $expanded.history=@($state.history)
+    return $expanded
 }
 function Read-Health($config) {
+    $size=Get-FleetSize $config
     $d=[RRFleetStatus]::Read($config.cloud,$config.port,$config.pin,[string]$script:guardReceipt) | ConvertFrom-Json
     $age=(Epoch)-[long]$d.timestamp
-    if($d.version -ne 1 -or $d.fleet -cne 'huakang-a/heyuan/18' -or $d.mapping -cne $config.mapping -or $age -lt -5 -or $age -gt 60){throw 'stale_or_unpaired_cloud_evidence'}
-    if((@($d.printers.n) -join ',') -cne (1..18 -join ',')){throw 'incomplete_cloud_evidence'}
+    if($d.version -ne 1 -or $d.fleet -cne "huakang-a/heyuan/$size" -or $d.mapping -cne $config.mapping -or $age -lt -5 -or $age -gt 60){throw 'stale_or_unpaired_cloud_evidence'}
+    if((@($d.printers.n) -join ',') -cne (1..$size -join ',')){throw 'incomplete_cloud_evidence'}
     if($d.collector_ok -isnot [bool] -or !$d.collector_ok -or $d.routes_ok -isnot [bool] -or !$d.routes_ok){throw 'cloud_or_routes_unhealthy'}
     foreach($p in $d.printers){
         if($p.fresh -isnot [bool] -or $p.silent -isnot [bool] -or $p.tcp_open -isnot [bool] -or ($p.fresh -and $p.silent)){throw 'invalid_printer_evidence'}
@@ -79,7 +97,7 @@ function Update-Evidence($state,$data,[long]$now) {
     if($dt -lt 0 -or $dt -gt 360 -or ($state.snapshot -gt 0 -and $data.timestamp-$state.snapshot -gt 360)){Clear-PrinterVotes $state;$state.last_majority=0}
     if($gap){$state.last_majority=0}
     $state.snapshot=$data.timestamp;$state.last_paired=$now;$state.overlay_count=0;$state.overlay_start=0
-    if(@($data.printers | Where-Object fresh -eq $true).Count -ge 12){$state.last_majority=$now}
+    if(@($data.printers | Where-Object fresh -eq $true).Count -ge [Math]::Ceiling(2*$state.printers.Count/3)){$state.last_majority=$now}
     foreach($p in $data.printers){
         $s=$state.printers[[int]$p.n-1]
         if(!$s.PSObject.Properties['last_proof']){$s|Add-Member -NotePropertyName last_proof -NotePropertyValue 0}
@@ -156,9 +174,10 @@ function Release-Orphan($binding,$device,$owner) {
 }
 function Inspect-Stalls($cfg,$state,$data,$vpn,$binding,$note) {
     $now=Epoch;$mature=@(Mature-Machines $state $now)
-    $eligible=@(foreach($n in (@(17,18) + @(1..16))){if($n -in $mature){$n}})
+    $quorum=[Math]::Ceiling(2*$state.printers.Count/3)
+    $eligible=@(foreach($n in (@(17..($state.printers.Count)) + @(1..16))){if($n -in $mature){$n}})
     if(!$eligible.Count -or $vpn.other_online -ne 0){return}
-    $bulk=($eligible.Count -ge 12 -and $state.last_majority -gt 0 -and $now-$state.last_majority -lt 43200 -and (May-Repair $state 'gateway' 0 $now))
+    $bulk=($eligible.Count -ge $quorum -and $state.last_majority -gt 0 -and $now-$state.last_majority -lt 43200 -and (May-Repair $state 'gateway' 0 $now))
     $service=Read-ServiceIdentity;$sockets=@(Read-PrinterSockets);$matches=@()
     foreach($n in $eligible){
         if(!$bulk -and ($data.printers[$n-1].tcp_open -or !(May-Repair $state 'printer' $n $now))){continue}
@@ -172,7 +191,7 @@ function Inspect-Stalls($cfg,$state,$data,$vpn,$binding,$note) {
     $confirmation=Confirm-NewHealth $cfg $data
     $b=Get-Binding;$v=Read-SiteVpn $cfg
     if($b.ip -ne $binding.ip -or $b.index -ne $binding.index -or $v.other_online -ne 0 -or !(Test-PhysicalCloud $cfg $b)){return}
-    if($bulk -and $matches.Count -ge 3 -and @($eligible | Where-Object {$confirmation.printers[$_-1].silent}).Count -ge 12){
+    if($bulk -and $matches.Count -ge 3 -and @($eligible | Where-Object {$confirmation.printers[$_-1].silent}).Count -ge $quorum){
         if(@($matches | Where-Object {!$confirmation.printers[$_.n-1].silent -or !(Test-StalledEndpoint $cfg.devices[$_.n-1] $b)}).Count){return}
         Reset-Vpn $cfg $state $vpn 'confirmed_fleet_forwarding_stall';$note.result='restarted_gateway';return
     }
@@ -223,8 +242,8 @@ try {
     if($env:COMPUTERNAME -ine $cfg.hostname){throw 'wrong_gateway_computer'}
     try { $lock=[IO.File]::Open((Join-Path $root 'guard.lock'),'OpenOrCreate','ReadWrite','None') }
     catch [IO.IOException] { return }
-    $state=if(Test-Path -LiteralPath $stateFile){Get-Content -Raw -LiteralPath $stateFile|ConvertFrom-Json}else{New-GuardState}
-    if($state.version -ne 1 -or (@($state.printers.n) -join ',') -ne (1..18 -join ',')){throw 'invalid_guard_state'}
+    $size=Get-FleetSize $cfg
+    $state=if(Test-Path -LiteralPath $stateFile){Sync-GuardState (Get-Content -Raw -LiteralPath $stateFile|ConvertFrom-Json) $size}else{New-GuardState $size}
     $lastAttempt=@($state.history|Select-Object -Last 1)
     $script:guardReceipt=if($lastAttempt.Count){'4|{0}|{1}|{2}' -f $lastAttempt[0].at,$lastAttempt[0].n,$lastAttempt[0].outcome}else{'4|0|0|none'}
     foreach($native in @('RRFleetStatus','RRLinkAddress','RRWiredProbe','RRTcpSession')){Add-Type -Path (Join-Path $PSScriptRoot ($native+'.cs'))}
@@ -249,7 +268,7 @@ try {
     if($data.timestamp -eq $state.snapshot){$note.result='already_sampled';return}
     Update-Evidence $state $data $now;$note.result='sampled'
     foreach($h in @($state.history | Where-Object {$_.outcome -in @('service_running_awaiting_telemetry','released_awaiting_telemetry')})) {
-        if(($h.kind -eq 'gateway' -and $note.fresh -eq 18) -or ($h.kind -eq 'printer' -and $data.printers[$h.n-1].fresh)){$h.outcome='telemetry_recovered'}
+        if(($h.kind -eq 'gateway' -and $note.fresh -eq $size) -or ($h.kind -eq 'printer' -and $data.printers[$h.n-1].fresh)){$h.outcome='telemetry_recovered'}
     }
     Write-AtomicJson $stateFile $state
     if(!$ObserveOnly){Inspect-Stalls $cfg $state $data $vpn $binding $note}

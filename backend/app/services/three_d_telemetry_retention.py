@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models import three_d_printing as m
 from app.services import three_d_telemetry_storage as storage
+from app.services import three_d_telemetry_packs as packs
 
 FACTORY = "huakang-a"
 LOCK_KEY = 531603702
@@ -38,6 +39,7 @@ def retire_rows(db, rows, printer):
         meta = json.loads(printer.status_payload_json or "{}").get("connector", {})
         protected.add(meta.get("last_state_event_id"))
     moved = shortened = 0
+    facts = []
     for row in rows:
         if row.payload_version not in (storage.FULL_EVENT, storage.JOURNAL_FRAME) or row.raw_payload_json == "{}":
             continue
@@ -48,9 +50,13 @@ def retire_rows(db, rows, printer):
             if (body["connected"] and row.observed_at and row.error_code in ("", "0")
                     and row.state not in {"FAILED", "ERROR", "UNKNOWN", "STALE"}
                     and body["nozzle_temperature"] <= 320 and body["bed_temperature"] <= 130):
-                db.add(Tick(id=row.id, factory_id=row.factory_id, machine_no=row.machine_no,
-                            observed_at=row.observed_at, received_at=row.received_at, state=row.state,
-                            payload_digest=storage.payload_digest(row.raw_payload_json)))
+                digest = storage.payload_digest(row.raw_payload_json)
+                if packs.available(db.get_bind()) and packs.canonical_id(row.id):
+                    facts.append((row.machine_no, row.state, row.id, row.observed_at, row.received_at, digest))
+                else:
+                    db.add(Tick(id=row.id, factory_id=row.factory_id, machine_no=row.machine_no,
+                                observed_at=row.observed_at, received_at=row.received_at, state=row.state,
+                                payload_digest=digest))
                 db.delete(row)
                 moved += 1
                 continue
@@ -58,6 +64,7 @@ def retire_rows(db, rows, printer):
         row.raw_payload_json = storage.compact_payload(row.raw_payload_json)
         row.payload_version = storage.RETAINED_EVIDENCE
         shortened += 1
+    db.add_all(packs.clocks(facts))
     return shortened, moved
 
 
@@ -94,6 +101,10 @@ def process_due(engine, *, days=storage.KEEP_DAYS, batch_per_printer=180, now=No
         ids = list(db.scalars(select(m.ThreeDPrintingPrinter.id).where(
             m.ThreeDPrintingPrinter.factory_id == FACTORY).order_by(m.ThreeDPrintingPrinter.id)))
     totals = [0, 0, 0]
+    if packs.available(engine):
+        with Session(engine) as db, db.begin():
+            if lock(db):
+                totals[2] += packs.expire_journals(db, cutoff)
     for printer_id in ids:
         with Session(engine) as db, db.begin():
             if not lock(db):

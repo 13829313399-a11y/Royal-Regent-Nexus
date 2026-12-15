@@ -92,7 +92,7 @@ def test_templates_restrict_exact_printers_without_global_firewall_reset(config)
     assert "--snat-subnet-routes=false" in files["tailscale-commands.txt"]
 
 
-@pytest.mark.parametrize("count", [16, 18])
+@pytest.mark.parametrize("count", [16, 18, 26])
 def test_expanded_device_topology_keeps_exact_host_scope(config, count):
     sample = config['printers'][0]
     config['printers'] = [

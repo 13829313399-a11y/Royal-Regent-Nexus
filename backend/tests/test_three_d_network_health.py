@@ -66,7 +66,7 @@ def publish(client, value):
     )
 
 
-@pytest.mark.parametrize("count", [16, 18])
+@pytest.mark.parametrize("count", [16, 18, 26])
 def test_expanded_fleet_requires_new_complete_report_and_invalidates_old_health(client, count):
     old = report()
     assert publish(client, old).status_code == 200

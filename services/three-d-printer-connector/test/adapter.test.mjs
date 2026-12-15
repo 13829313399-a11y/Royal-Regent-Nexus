@@ -126,6 +126,23 @@ test('certificate mismatch sends no credentials or MQTT CONNECT', async t => {
   assert.equal(server.stats.connects, 0);
 });
 
+test('observer suppresses redundant full refresh only with current identified job reports', async t => {
+  let now = 100000;
+  const {adapter, server} = await setup(t, {}, { heartbeatMs:120, clock:() => now, passiveRefresh:true },
+    {...config(), controlVerified:false});
+  adapter.start();
+  await until(() => adapter.ready && server.requests.length === 1);
+  server.report({gcode_state:'RUNNING'}); server.report({gcode_state:'RUNNING'});
+  await until(() => server.requests.length >= 2);
+  const requests = server.requests.length, pings = server.stats.pings;
+  for (let i=0;i<3;i++) server.report({gcode_state:'RUNNING', subtask_id:'job', subtask_name:'test.3mf'});
+  await until(() => server.stats.pings > pings);
+  assert.equal(server.requests.length, requests);
+  now += 8000;
+  await until(() => server.requests.length > requests);
+  assert.equal(server.commands.length,0);
+});
+
 for (const [name, serverOptions] of [['authentication', { connack: 5 }], ['subscription', { suback: 128 }]]) {
   test(`rejects MQTT ${name} failure without readiness/control`, async t => {
     const { adapter, server } = await setup(t, serverOptions);
@@ -308,10 +325,10 @@ test('a silent subscribed printer reconnects and recovers without refreshing old
   assert.equal(server.commands.length, 0);
 });
 
-test('18 independent simulated printers connect and recover without duplicate local sessions', async t => {
-  const pairs = await Promise.all(Array.from({ length: 18 }, (_, n) => setup(t, {}, {}, config(n + 1))));
+test('26 independent simulated printers connect and recover without duplicate local sessions', async t => {
+  const pairs = await Promise.all(Array.from({ length: 26 }, (_, n) => setup(t, {}, {}, config(n + 1))));
   await Promise.all(pairs.map(({ adapter, server }) => running(adapter, server)));
-  assert.equal(pairs.filter(({ adapter }) => adapter.snapshot().state === 'RUNNING').length, 18);
+  assert.equal(pairs.filter(({ adapter }) => adapter.snapshot().state === 'RUNNING').length, 26);
   const sessions = pairs.map(({ adapter }) => adapter.session);
   for (const { server } of pairs) server.outage();
   await until(() => pairs.every(({ adapter }, n) => adapter.session !== sessions[n] && adapter.ready));
@@ -325,8 +342,8 @@ test('renumbered printers retain their physical credential reference', () => {
   assert.equal(adapter.config.machineNo, 9);
   assert.equal(adapter.config.credentialRef, 'printer-06');
   assert.equal(adapter.config.controlVerified, false);
-  for (const number of [17, 18]) {
+  for (const number of [17, 18, 19, 26]) {
     assert.equal(new BambuAdapter(config(number)).config.machineNo, number);
   }
-  assert.throws(() => new BambuAdapter(config(19)), /invalid_printer_config/);
+  assert.throws(() => new BambuAdapter(config(27)), /invalid_printer_config/);
 });

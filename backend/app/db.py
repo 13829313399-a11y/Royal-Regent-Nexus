@@ -534,6 +534,11 @@ def ensure_internal_quote_paper_schema_ready() -> None:
 
 def ensure_three_d_printing_schema_ready() -> None:
     """Reject partial/old schemas before create_all can disguise a missed migration."""
+    if engine.dialect.name == "postgresql":
+        from app.services import three_d_event_archive
+        from app.services.three_d_pack_schema import available
+        available(engine)
+        three_d_event_archive.available(engine)
     with engine.connect() as connection:
         inspector = inspect(connection)
         tables = set(inspector.get_table_names())

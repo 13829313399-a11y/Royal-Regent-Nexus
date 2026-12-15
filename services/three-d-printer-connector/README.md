@@ -16,13 +16,17 @@ node services/three-d-printer-connector/src/main.mjs
 
 - `THREE_D_API_URL`：API 根地址。远程必须 HTTPS，只有 loopback 允许 HTTP。禁止凭据 URL 与重定向。
 - `THREE_D_CONNECTOR_TOKEN_FILE`：独立服务令牌文件，32～512 个可打印 ASCII 字符，不能复用用户/Edge/网络采集令牌。
-- `THREE_D_SECRET_DIR`：按 `printer-01.json` 至 `printer-11.json` 引用读取的秘密目录；文件仅含 `serial`、`access_code`。只在证书指纹核验成功之后读取并发送设备凭据。Linux 文件不得向组或其他用户开放，Windows ACL 需部署时单独核验。
+- `THREE_D_SECRET_DIR`：按机台现有 `credential_ref` 读取对应 JSON 文件的秘密目录。最多接入 26 台，机台重编号不得改变设备凭据引用；文件仅含 `serial`、`access_code`。只在证书指纹核验成功之后读取并发送设备凭据。Linux 文件不得向组或其他用户开放，Windows ACL 需部署时单独核验。
 
 API 进程配置：`THREE_D_CONNECTOR_ENABLED=true`、`THREE_D_CONNECTOR_TOKEN` 与令牌文件一致。`THREE_D_CONNECTOR_CONTROL_ENABLED` 默认 false；`THREE_D_CONNECTOR_VERIFIED_MACHINES` 默认 `[]`，只填写已完成固件控制验收的机号 JSON 数组。缺任一条件都不允许控制。站点网络报告必须 healthy，连接表必须显式启用并设置 `connection_owner=cloud-connector`、私网 IP、8883、凭据引用及已核对的证书 SHA256 指纹。服务不会自动移交设备。
 
 每次启动自动生成新的实例 ID。SIGINT/SIGTERM 先停止 MQTT、停止重连，再释放租约。日志包含时间、固定诊断码、机台 ID 和失败阶段，区分 TCP 建连、TLS 握手、MQTT 握手、状态静默及 API 状态码；相同设备故障最多每分钟重复记录一次，恢复立即记录。API 响应正文、网络地址、产品名称、设备凭据不输出到日志。
 
 ## 所有权与有序事件
+
+只读设备的可选批量模式由 `THREE_D_BATCH_OBSERVERS=1` 和租约中的 `batch_observer=true` 共同启用。旧 API 不返回该能力时沿用单条上报。具备控制权的连接始终走原路径。批量模式仍然逐条监听设备，稳定打印时最多等 10 秒，完成或待机时最多等 15 秒，每批最多 12 帧。切换任务、文件、耗材、会话、状态、目标温度、进度百分比或整点等边界先冲刷缓存，再立即单发。错误和温度越界逐条上报。保留真实时间、顺序和重试标识，心跳不续期观测证据。
+
+只读连接在连续收到带任务身份和文件信息的有效推送或空闲推送时可以跳过冗余的全量查询。首次连接和重新连接立即请求完整状态，推送稀疏、缺少运行任务身份或长时间未全量校准时恢复主动请求。每 10 秒检查一次，60 秒达到校准间隔。关闭服务时立即禁止新连接和控制，仅排空仍在有效租期内的观察队列。
 
 每台打印机只有一个数据库 leader lease，期限30秒；worker 以单调时钟和请求开始时间计算本地截止时间，至少提前3秒停止操作。API 失联、租约过期或连接配置版本变化会关闭对应会话；单台连接错误不会停止其余机台。全局 API 失联仍立即关闭全部本地连接，随后以1、2、4、8、15秒上限退避重试，成功后复位。未获 `control_verified=true` 的连接只采集状态和续租，不轮询硬件指令；服务端控制权限校验仍是最终边界。设备协议有独立连接/鉴权超时、指数退避及抖动。
 
@@ -86,4 +90,4 @@ python -m pytest backend/tests/test_three_d_connector_postgres.py -q
 
 集成测试在本机隔离 API、SQLite 与11台真实 TLS/MQTT 模拟器上运行两个 Node worker，覆盖单会话竞争、唯一暂停指令、SSE、退出接管、逻辑时钟推进30分钟断网及恢复、完成/失败和无重复任务。30分钟是逻辑时间模拟，不声称完成真实 VPN 30分钟断网实验。PostgreSQL 覆盖实际行锁/SKIP LOCKED、唯一发送许可、通知提交/回滚和订阅 fan-out。前端另有实时连接/静默中断/回退/卸载测试。
 
-现场 VPN、11台身份/证书、Windows 转发/ACL、设备真实会话交接、完整班次灰度与生产部署尚未验收。它们不再阻塞 PR-06 代码开发，但仍是正式切换的前置条件。
+初期 11 台方案的验收历史如下。现场 VPN、11台身份/证书、Windows 转发/ACL、设备真实会话交接、完整班次灰度与生产部署尚未验收。它们不再阻塞 PR-06 代码开发，但仍是正式切换的前置条件。

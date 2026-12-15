@@ -14,8 +14,10 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from app.core.config import settings
 from app.core.time import parse_business_timestamp
 from app.models import three_d_printing as m
+from app.schemas.three_d_printing import MAX_MACHINE_NO
 from app.services.three_d_network_health import network_health_snapshot
 from app.services import three_d_telemetry_storage as history
+from app.services import three_d_telemetry_packs as packs
 
 FACTORY = "huakang-a"
 SITE = "3dsite-huakang-a-heyuan"
@@ -60,6 +62,7 @@ def write(function):
             # PostgreSQL locks only the addressed printer, permitting independent printers.
             if db.bind.dialect.name == "sqlite" or function.__name__ in {
                 "store_event",
+                "store_batch",
                 "reconcile",
                 "heartbeat",
                 "release",
@@ -122,7 +125,7 @@ def connection(db, printer_id):
         or not printer.enabled
         or printer.factory_id != FACTORY
         or printer.site_id not in (None, SITE)
-        or not 1 <= printer.machine_no <= 18
+        or not 1 <= printer.machine_no <= MAX_MACHINE_NO
     ):
         raise HTTPException(409, "打印机未启用")
     return row, printer
@@ -274,7 +277,7 @@ def list_printers(db, payload):
             m.ThreeDPrintingPrinterConnection.connection_enabled.is_(True),
         )
         .order_by(m.ThreeDPrintingPrinterConnection.printer_id)
-        .limit(18)
+        .limit(MAX_MACHINE_NO)
     )
     return {"printers": [{"printer_id": row.printer_id} for row in rows]}
 
@@ -323,6 +326,7 @@ def acquire(db, payload):
         else 0,
         "control_verified": row.connection_owner == OWNER and printer.machine_no
         in settings.three_d_connector_verified_machines,
+        "batch_observer": row.connection_owner == OBSERVER,
     }
 
 
@@ -455,6 +459,10 @@ def start_session(db, payload):
 
 @write
 def store_event(db, payload):
+    return _store_event(db, payload)
+
+
+def _store_event(db, payload):
     instance, row, printer, now, meta = require_session(db, payload)
     encoded = encode(payload.model_dump(mode="json"))
     existing = db.get(m.ThreeDPrintingPrinterStateEvent, payload.event_id)
@@ -467,8 +475,14 @@ def store_event(db, payload):
         if tick.factory_id != FACTORY or tick.payload_digest != history.payload_digest(encoded):
             raise HTTPException(409, "事件标识已用于不同内容")
         return {"event_id": tick.id, "accepted": True, "duplicate": True}
+    archived = packs.find_ids(db, [payload.event_id]).get(payload.event_id)
+    if archived is not None:
+        if archived != history.payload_digest(encoded):
+            raise HTTPException(409, "归档事件标识已用于不同内容")
+        return {"event_id": payload.event_id, "accepted": True, "duplicate": True}
     if payload.sequence <= meta.get("sequence", 0):
         raise HTTPException(409, "拒绝乱序状态事件")
+    packs.guard_sequence(db, payload, payload.sequence)
     if payload.observed_at:
         age = (now - payload.observed_at).total_seconds()
         previous = parse_business_timestamp(meta.get("observed_at"))
@@ -547,6 +561,7 @@ def store_event(db, payload):
         printer.last_seen_at = stamp(payload.observed_at)
     meta.update(
         observation_only=observation_only,
+        recording_active=record_reconcile_allowed(row, payload.observed_at),
         nozzle_target=payload.nozzle_target,
         bed_target=payload.bed_target,
         layer_num=payload.layer_num,
@@ -570,6 +585,76 @@ def store_event(db, payload):
         apply_telemetry_backfill(db, printer, payload, instance.id, now)
     notify(db, "printer_state", event.id)
     return {"event_id": event.id, "accepted": True, "duplicate": False}
+
+
+def _can_pack(db, row, printer, now, meta, events):
+    if (not packs.available(db.get_bind()) or not settings.three_d_telemetry_sparse_history
+            or not printer.connected or not meta.get("observation_only")
+            or not meta.get("last_state_event_id") or not meta.get("observed_at")
+            or events[0].sequence != meta.get("sequence", 0) + 1):
+        return False
+    previous = parse_business_timestamp(meta["observed_at"])
+    if previous is None:
+        return False
+    start_hour = stamp(previous)[:13]
+    for event in events:
+        # Never skip a boundary, alarm, periodic sample, recording activation
+        # or ambiguous job. Non-optimizable input goes through full processing.
+        observed = event.observed_at
+        if (not observed or not event.connected or not packs.canonical_id(event.event_id)
+                or observed <= previous or stamp(observed)[:13] != start_hour
+                or not -5 <= (now - observed).total_seconds() <= 30
+                or (event.state == "RUNNING" and event.device_job_key.strip() in {"", "0", "-1"})
+                or event.progress_percent != printer.progress_percent
+                or history.history_policy(printer, meta, event, now, dispatching=False)[0]
+                or record_reconcile_allowed(row, observed) != meta.get("recording_active")):
+            return False
+        previous = observed
+    ids = [e.event_id for e in events]
+    for model in (m.ThreeDPrintingPrinterStateEvent, m.ThreeDPrintingTelemetryTick):
+        if db.scalar(select(model.id).where(model.id.in_(ids)).limit(1)):
+            return False
+    if packs.find_ids(db, ids):
+        return False
+    packs.guard_sequence(db, events[0], events[-1].sequence)
+    return True
+
+
+@write
+def store_batch(db, events):
+    _, row, printer, _, _ = require_session(db, events[0])
+    if row.connection_owner != OBSERVER:
+        raise HTTPException(409, "仅只读设备允许批量观测")
+    # The first real frame may start recording, match a just-edited manual
+    # record, or supply missing material data. Run it at its own timestamp.
+    first = _store_event(db, events[0])
+    db.flush()
+    rest = events[1:]
+    now = database_now(db)
+    if (len(rest) > 1 and not first["duplicate"]
+            and _can_pack(db, row, printer, now, metadata(printer), rest)):
+        # The final frame is a normal journal entry, available to gateway
+        # freshness checks and promotable by the next business transition.
+        frames = rest[:-1]
+        printer.revision += len(frames)
+        db.add(packs.block(
+            kind="journal", printer_id=printer.id, machine_no=printer.machine_no,
+            state=printer.state, session_id=frames[0].connection_session_id,
+            first_seq=frames[0].sequence, last_seq=frames[-1].sequence,
+            ids=[e.event_id for e in frames], observed=[stamp(e.observed_at) for e in frames],
+            received=[stamp(now)] * len(frames),
+            values=[encode(e.model_dump(mode="json")) for e in frames],
+        ))
+        result = _store_event(db, events[-1])
+        if result["duplicate"]:
+            raise HTTPException(409, "批次末帧冲突")
+        return {**result, "count": len(events), "packed": len(frames)}
+    duplicate = first["duplicate"]
+    for event in rest:
+        result = _store_event(db, event)
+        duplicate = duplicate and result["duplicate"]
+        db.flush()
+    return {**result, "duplicate": duplicate, "count": len(events), "packed": 0}
 
 
 def record_reconcile_allowed(row, observed_at, *, start_guard=True) -> bool:
