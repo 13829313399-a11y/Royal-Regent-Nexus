@@ -6,6 +6,7 @@ import io
 import json
 import math
 import re
+import unicodedata
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -22,10 +23,48 @@ from openpyxl.xml.constants import SHEET_MAIN_NS
 from sqlalchemy import select
 
 from app.models.shipping_mail import ShippingTask
+from app.services.shipping_code_mapping import huaxing_schedule_sizes
+from app.services.shipping_schedule import accepts_schedule_contract
 from app.services.transaction_lock import lock_transaction
 
 
 EXCEL_ERRORS = {'#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A', '#GETTING_DATA'}
+OLE_HEADER = bytes.fromhex('D0 CF 11 E0 A1 B1 1A E1')
+
+
+def _open_schedule_bytes(raw: bytes, suffix: str, password: str) -> bytes:
+    if not raw.startswith(OLE_HEADER):
+        return raw
+
+    import msoffcrypto
+    from msoffcrypto.exceptions import InvalidKeyError
+
+    try:
+        workbook = msoffcrypto.OfficeFile(io.BytesIO(raw))
+        encrypted = workbook.is_encrypted()
+    except Exception:
+        # Some ordinary BIFF files cannot be probed by the encryption reader.
+        return raw
+    if not encrypted:
+        return raw
+    if not password:
+        raise HTTPException(422, {'code': 'PASSWORD_REQUIRED', 'message': '排期表已加密，请输入打开密码。'})
+    if len(password) > 255:
+        raise HTTPException(422, {'code': 'INVALID_PASSWORD', 'message': '打开密码过长，请重新输入。'})
+
+    try:
+        output = io.BytesIO()
+        if suffix == '.xls':
+            workbook.load_key(password=password)
+            workbook.decrypt(output)
+        else:
+            workbook.load_key(password=password, verify_password=True)
+            workbook.decrypt(output, verify_integrity=True)
+        return output.getvalue()
+    except InvalidKeyError:
+        raise HTTPException(422, {'code': 'INVALID_PASSWORD', 'message': '打开密码不正确，请重新输入。'}) from None
+    except Exception:
+        raise HTTPException(422, '无法解密此排期表，请检查文件及加密格式。') from None
 
 
 def _text(value) -> str:
@@ -80,6 +119,7 @@ class ScheduleSheet:
     rows: list[list] = field(default_factory=list)
     merges: list[tuple[int, int, int]] = field(default_factory=list)
     identifiers: dict[tuple[int, int], str] = field(default_factory=dict)
+    mini_ball: bool = False
 
     def add_row(self, values, formats):
         index = len(self.rows)
@@ -99,9 +139,175 @@ class FormattedIdentifier(str):
         return value
 
 
-def _schedule_sheets(sheets, name):
+HUAKANG_A_RBC_SHEETS = ('92120', '92121', '92167', '92157', '92158', '92159')
+HUAKANG_A_MINI_BALL_SHEETS = ('77902', '77903')
+HUAKANG_A_HS_SHEET = '2026年HS客排期表'
+HUAKANG_A_DICKIE_SHEET = '迪奇排期'
+HUAKANG_A_FILENAME_CUSTOMERS = {
+    'ZURU': r'ZURU',
+    'Green Toys': r'Green[\s_-]*Toys',
+    'HeadStart': r'Head[\s_-]*Start',
+    '360': r'Three[\s_-]*Sixty',
+}
+
+
+def _huakang_a_filename_customer(filename: str) -> str:
+    stem = Path(unicodedata.normalize('NFKC', filename).replace('\\', '/')).stem
+    matches = {}
+    if re.search(r'迪奇\s*(?:客|排货|排期)', stem):
+        matches['迪奇'] = '迪奇'
+    for name, pattern in HUAKANG_A_FILENAME_CUSTOMERS.items():
+        # Mask the entire alias so "Green Toys客" cannot also yield "Toys".
+        stem, count = re.subn(rf'(?<![a-z0-9])(?:{pattern})(?![a-z0-9])', '@', stem, flags=re.I)
+        if count:
+            matches[name.upper()] = name
+
+    # HS and 360 outside a customer position can be customs codes or quantities.
+    labels = re.findall(
+        r'(?:^|年|华康\s*A|客户|[和、+&@])[\s_:-]*(HS|360)(?=[\s_-]*(?:客|(?:生产|统一|周|总)?排期|[和、+&@]|$))',
+        stem, re.I,
+    )
+    # Other short names need an explicit customer label or the year's customer slot.
+    labels += re.findall(r'(?<![a-z0-9])([a-z]{2,30})\s*客(?:户)?(?=[\s_-]|生产|统一|排期|$)', stem, re.I)
+    labels += re.findall(r'^\d{4}年[\s_-]*([a-z]{2,30})[\s_-]*(?=RBC\d|#\d|(?:生产|统一)?排期)', stem, re.I)
+    for label in labels:
+        if label.upper() == 'HS':
+            label = 'HeadStart'
+        if label.upper() not in {'RBC', 'PO', 'SKU', 'SO', 'OEM', 'SCHEDULE'}:
+            matches.setdefault(label.upper(), label)
+    return next(iter(matches.values())) if len(matches) == 1 else ''
+
+
+def _compact_title(value: str) -> str:
+    return ''.join(value.split()).upper()
+
+
+def _mini_ball_header(value) -> str:
+    # The ITEM# heading on 77902 adds (货号), and the quantity headings add (只).
+    label = _compact_title(unicodedata.normalize('NFKC', _text(value)))
+    return re.sub(r'\((?:货号|只)\)$', '', label)
+
+
+def _schedule_sheets(workbook_sheets, name, visible, header_rows, *, factory_id: str, filename: str):
+    """Select worksheets and identify the ZURU layout, if any."""
+    sheets = [sheet for sheet in workbook_sheets if visible(sheet)]
+    if factory_id == 'huakang-a':
+        # Check all tab names, including hidden tabs, before any generic header scan.
+        stem = _compact_title(Path(filename.replace('\\', '/')).stem)
+        titles = [_compact_title(name(sheet)) for sheet in workbook_sheets]
+        required = ''
+        if 'HS客排期表' in stem:
+            required = HUAKANG_A_HS_SHEET
+        elif re.search(r'迪奇客?排[货期]', stem):
+            required = HUAKANG_A_DICKIE_SHEET
+        elif ('ZURU' in stem and ('迷你球' in stem or re.search(r'(?<!\d)7790[23](?!\d)', stem))) or any(
+            _compact_title(name(sheet)).startswith(HUAKANG_A_MINI_BALL_SHEETS)
+            and any(_mini_ball_header(cell) == 'ZURUPONO#' for row in header_rows(sheet) for cell in row)
+            for sheet in workbook_sheets
+        ):
+            active = [s for s in sheets if name(s).strip() in HUAKANG_A_MINI_BALL_SHEETS]
+            if not active or len({name(s).strip() for s in active}) != len(active):
+                raise HTTPException(422, '请核对华康 A 迷你球排期的可见工作表「77902」「77903」，请勿重名。')
+            return active, 'mini_ball'
+        elif any('HS客排期表' in title for title in titles):
+            required = HUAKANG_A_HS_SHEET
+        elif any(HUAKANG_A_DICKIE_SHEET in title or title == '迪奇已验货' for title in titles):
+            required = HUAKANG_A_DICKIE_SHEET
+        if required:
+            active = [sheet for sheet in sheets if _compact_title(name(sheet)) == required]
+            if len(active) != 1:
+                raise HTTPException(422, f'华康 A 排期需有且仅有一个可见的「{required}」工作表。')
+            return active, None
+
+    def has_zuru_header(sheet):
+        return any(_zuru_columns(row) for row in header_rows(sheet))
+
+    def current_orders(candidates):
+        if factory_id != 'huaxing' or not any(name(sheet).strip() == '尺码' for sheet in sheets):
+            return candidates
+        # Apply exclusions *after* selecting the original first sheet. Removing
+        # 尺码 up front could promote an unrelated archive to the order source.
+        return [sheet for sheet in candidates if not re.search(
+            r'^尺码$|已完成|已验货|取消|作废|历史|归档|备份|货价表|(?:包装|生产)ma扣数表',
+            re.sub(r'\s+', '', name(sheet)), re.I,
+        )]
+
     selected = [sheet for sheet in sheets if '接单表' in name(sheet)]
-    return selected or sheets[:1]
+    if factory_id == 'huakang-a':
+        # The RBC tabs take precedence over any other order sheets in this workbook.
+        active = [
+            sheet for sheet in sheets
+            if name(sheet).strip() in HUAKANG_A_RBC_SHEETS and has_zuru_header(sheet)
+        ]
+        if active:
+            return active, 'rbc'
+
+        # An archive-only RBC workbook may have a summary with ordinary order
+        # headers. Don't import it through the generic first-sheet fallback.
+        if any(has_zuru_header(sheet) for sheet in sheets if name(sheet).strip() not in HUAKANG_A_RBC_SHEETS):
+            return [], 'rbc'
+        return [
+            sheet for sheet in (selected or sheets[:1])
+            if not re.search(r'已完成|已验货|取消订单|货价表|(?:包装|生产)ma扣数表', re.sub(r'\s+', '', name(sheet)), re.I)
+        ], None
+
+    if selected:
+        return current_orders(selected), None
+    active = []
+    recognized_zuru = False
+    for sheet in sheets:
+        title = name(sheet).strip()
+        if re.fullmatch(r'\d{5}(?:排期|已完成|已验货)?|取消订单', title) and has_zuru_header(sheet):
+            recognized_zuru = True
+            if re.fullmatch(r'\d{5}(?:排期)?', title):
+                active.append(sheet)
+    return (active, 'rbc') if recognized_zuru else (current_orders(sheets[:1]), None)
+
+
+ZURU_COLUMNS = {
+    'contract': '正单合同号',
+    'code': '产品货号',
+    'quantity': 'PO数量',
+    'po': '第三方客户PONO#',
+    'country': '走货国家',
+    'order_date': '来单日期',
+    'date': '走货日期',
+    'requested_ship_date': 'CRD',
+    'coefficient': '外箱装箱数',
+    'cartons': '总箱数',
+}
+ZURU_HEADER_SCAN_COLUMNS = 96
+MINI_BALL_COLUMNS = {
+    'contract': 'ZURU PO NO#', 'po': '第三方客户 PO NO#', 'code': 'ITEM#',
+    'name': '货品名称', 'quantity': 'PO数量', 'cartons': '总箱数',
+    'coefficient': '外箱装箱数量', 'customer': '第三方客户名称', 'country': '走货国家',
+    'order_date': '香港接单日期', 'requested_ship_date': 'CRD', 'inspection_date': '计划验货期',
+    'remark': '备注',
+}
+
+
+HS_COLUMNS = {
+    'contract': '正单合同号', 'code': '产品货号', 'name': '产品名称',
+    'quantity': 'PO数量', 'cartons': '总箱数', 'coefficient': '外箱装箱数',
+    'customer': '客户', 'po': '第三方客户PONO#', 'country': '走货国家',
+    'order_date': '入单日期', 'inspection_date': '验货日期',
+    'requested_ship_date': '走货期', 'date': '走货日期', 'cbm': 'CBM', 'remark': '备注',
+}
+DICKIE_COLUMNS = {
+    **HS_COLUMNS,
+    'customer': '客名', 'trading_house': '客户名称', 'order_date': '来单日期',
+    'quantity': '订单数量', 'inspection_result': '验货结果',
+}
+
+
+def _template_columns(row: list, labels: dict[str, str]) -> dict[str, int]:
+    positions = {_normalize(value): index for index, value in reversed(list(enumerate(row)))}
+    return {name: positions[_normalize(label)] for name, label in labels.items() if _normalize(label) in positions}
+
+
+def _zuru_columns(row: list) -> dict[str, int]:
+    fields = _template_columns(row, ZURU_COLUMNS)
+    return fields if {'contract', 'code', 'quantity', 'requested_ship_date'} <= fields.keys() else {}
 
 
 def _xlsx_merges(sheet) -> list[tuple[int, int, int]]:
@@ -121,23 +327,29 @@ def _xlsx_merges(sheet) -> list[tuple[int, int, int]]:
     return merges
 
 
-def _rows_from_xlsx(raw: bytes) -> list[ScheduleSheet]:
-    workbook = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
+def _rows_from_xlsx(raw: bytes, *, factory_id: str, filename: str) -> tuple[list[ScheduleSheet], list[dict] | None]:
+    workbook = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True, keep_links=False)
     try:
-        visible = [sheet for sheet in workbook.worksheets if sheet.sheet_state == 'visible']
+        selected, zuru = _schedule_sheets(
+            workbook.worksheets, lambda item: item.title, lambda item: item.sheet_state == 'visible',
+            lambda item: item.iter_rows(max_row=15, max_col=ZURU_HEADER_SCAN_COLUMNS, values_only=True),
+            factory_id=factory_id, filename=filename,
+        )
         result = []
-        for sheet in _schedule_sheets(visible, lambda item: item.title):
-            source = ScheduleSheet(sheet.title, int(workbook.epoch == CALENDAR_MAC_1904), merges=_xlsx_merges(sheet))
+        for sheet in selected:
+            source = ScheduleSheet(sheet.title, int(workbook.epoch == CALENDAR_MAC_1904),
+                                   merges=_xlsx_merges(sheet), mini_ball=zuru == 'mini_ball')
             sheet.reset_dimensions()  # WPS may store a smaller range than the data actually occupies.
-            for row in sheet.iter_rows():
+            for row in sheet.iter_rows(max_col=ZURU_HEADER_SCAN_COLUMNS if zuru else None):
                 source.add_row([cell.value for cell in row], (cell.number_format for cell in row))
             result.append(source)
-        return result
+        sizes = huaxing_schedule_sizes(workbook, filename) if factory_id == 'huaxing' else None
+        return result, sizes
     finally:
         workbook.close()
 
 
-def _rows_from_xls(raw: bytes) -> list[ScheduleSheet]:
+def _rows_from_xls(raw: bytes, *, factory_id: str, filename: str) -> tuple[list[ScheduleSheet], list[dict] | None]:
     workbook = xlrd.open_workbook(file_contents=raw, formatting_info=True)
     try:
         def cell_value(cell):
@@ -151,15 +363,20 @@ def _rows_from_xls(raw: bytes) -> list[ScheduleSheet]:
             return cell.value
 
         formats = [workbook.format_map[style.format_key].format_str for style in workbook.xf_list]
-        visible = [sheet for sheet in workbook.sheets() if sheet.visibility == 0]
         result = []
-        for sheet in _schedule_sheets(visible, lambda item: item.name):
+        selected, zuru = _schedule_sheets(
+            workbook.sheets(), lambda item: item.name, lambda item: item.visibility == 0,
+            lambda item: (item.row_values(index) for index in range(min(item.nrows, 15))),
+            factory_id=factory_id, filename=filename,
+        )
+        for sheet in selected:
             merges = [(top, bottom, left) for top, bottom, left, right in sheet.merged_cells if left + 1 == right and top + 1 < bottom]
-            source = ScheduleSheet(sheet.name, workbook.datemode, merges=merges)
+            source = ScheduleSheet(sheet.name, workbook.datemode, merges=merges, mini_ball=zuru == 'mini_ball')
             for row in sheet.get_rows():
                 source.add_row([cell_value(cell) for cell in row], (formats[cell.xf_index] for cell in row))
             result.append(source)
-        return result
+        sizes = huaxing_schedule_sizes(workbook, filename) if factory_id == 'huaxing' else None
+        return result, sizes
     finally:
         workbook.release_resources()
 
@@ -250,7 +467,25 @@ def _assign_compatible_rows(candidates: list[list[int]]) -> dict[int, int]:
     return assigned
 
 
-def _merge_items(current: list[dict], incoming: list[dict]) -> list[dict]:
+def _certain_split_slots(candidates: list[list[int]], assigned: dict[int, int]) -> set[int]:
+    """Only update splits that every valid assignment of a partial file covers."""
+    covered = set(assigned.values())
+    alternatives = defaultdict(list)
+    for position, slot in assigned.items():
+        for other in candidates[position]:
+            if other != slot:
+                alternatives[other].append(slot)
+    # Any split that can move into a free slot may itself be omitted.
+    free = list(alternatives.keys() - covered)
+    while free:
+        for slot in alternatives[free.pop()]:
+            if slot in covered:
+                covered.remove(slot)
+                free.append(slot)
+    return covered
+
+
+def _merge_items(current: list[dict], incoming: list[dict], *, file_customer: str | None = None) -> list[dict]:
     existing = defaultdict(list)
     incoming_groups = defaultdict(list)
     for item in current:
@@ -266,15 +501,35 @@ def _merge_items(current: list[dict], incoming: list[dict]) -> list[dict]:
             for values in fields
         ]
         assigned = _assign_compatible_rows(candidates)
+        partial = file_customer is not None and len(assigned) < len(old_rows)
+        covered = _certain_split_slots(candidates, assigned) if partial else None
         for position, ((index, item), values) in enumerate(zip(items, fields)):
             if position in assigned:
-                continue
-            if len(old_rows) == len(items) == 1:
-                old_rows[0].update(values)
+                if covered is not None and assigned[position] not in covered:
+                    continue
+                target = old_rows[assigned[position]]
+            elif len(old_rows) == len(items) == 1:
+                target = old_rows[0]
+                # A correction from a different template can replace the original
+                # HS cell. Its language variants only belong to that original name.
+                if values.get('product_name') and values['product_name'] != target.get('product_name'):
+                    target.pop('schedule_product_names', None)
+                target.update(values)
             else:
+                target = item
                 additions.append((index, item))
+            # Apply only to the matched line, after matching the original worksheet fields.
+            if file_customer:
+                target['schedule_file_customer'] = file_customer
+            elif file_customer == '':
+                target.pop('schedule_file_customer', None)
     current.extend(item for _, item in sorted(additions))
     return current
+
+
+def _agrees_with_sheet(saved: dict, source: dict) -> bool:
+    return all(source.get(key) == value for key, value in saved.items()
+               if key != 'schedule_file_customer' and value not in (None, ''))
 
 
 def _matches_legacy_group(task: ShippingTask, items: list[dict], *, allow_new_items: bool = False) -> bool:
@@ -282,7 +537,7 @@ def _matches_legacy_group(task: ShippingTask, items: list[dict], *, allow_new_it
     if not saved or (not allow_new_items and {_line_key(item) for item in saved} != {_line_key(item) for item in items}):
         return False
     candidates = [
-        [i for i, item in enumerate(items) if all(item.get(field) == value for field, value in row.items() if value not in (None, ''))]
+        [i for i, item in enumerate(items) if _agrees_with_sheet(row, item)]
         for row in saved
     ]
     return len(_assign_compatible_rows(candidates)) == len(saved)
@@ -299,21 +554,18 @@ def _restore_saved_identifiers(current: list[dict], incoming: list[dict], legacy
     if not choices:
         return
 
-    def agrees(saved: dict, source: dict) -> bool:
-        return all(source.get(key) == value for key, value in saved.items() if value not in (None, ''))
-
     saved_by_key = defaultdict(list)
     for index, saved in enumerate(current):
         saved_by_key[_line_key(saved)].append(index)
     exact = _assign_compatible_rows([
-        [index for index in saved_by_key[_line_key(item)] if agrees(item, current[index])]
+        [index for index in saved_by_key[_line_key(item)] if _agrees_with_sheet(item, current[index])]
         for item in incoming
     ])
     occupied = set(exact.values())
     candidates = []
     for index, saved in enumerate(current):
         options = [position for position, original in choices[_line_key(saved)]
-                   if index not in occupied and position not in exact and agrees(saved, original)]
+                   if index not in occupied and position not in exact and _agrees_with_sheet(saved, original)]
         targets = {tuple(incoming[position][key] for key in fields) for position in options}
         candidates.append(options if len(targets) == 1 else [])
     for saved, position in _assign_compatible_rows(candidates).items():
@@ -352,13 +604,71 @@ def _restore_worksheet_fields(sheet: ScheduleSheet, header: int, columns: dict[s
                 row[col] = anchor[col]
 
 
+def _hs_product_names(name: str) -> dict[str, str]:
+    """Split the HS product cell for display only. Keep model numbers and assortment details intact."""
+    han = re.search(r'[\u3400-\u9fff]', name)
+    if not han:
+        return {'en': name}
+    first, *rest = [line.strip() for line in name.splitlines() if line.strip()]
+    other = ' '.join(rest)
+    if other and re.search(r'[a-zA-Z]', first) and not re.search(r'[\u3400-\u9fff]', first):
+        return {'zh': other, 'en': first}
+    if other and re.search(r'[a-zA-Z]', other) and not re.search(r'[\u3400-\u9fff]', other):
+        return {'zh': first, 'en': other}
+
+    prefix = name[:han.start()]
+    if not re.search(r'[a-zA-Z]', prefix):
+        return {'zh': name}
+    # The Chinese part can begin with a size (4寸 / 13 寸) or a repeated
+    # brand (BFF ... NEW-BFF惊喜手提包). Wave and year numbers stay in English.
+    start = han.start()
+    size = re.search(r'\d+(?:\.\d+)?\s*$', prefix) if name[start] in '寸吋' else None
+    brand = re.match(r'[A-Za-z]+', name)
+    if size:
+        start = size.start()
+    elif brand and prefix.endswith(brand.group()) and prefix[:-brand.end()].endswith((' ', '-')):
+        start -= brand.end()
+    english = name[:start].rstrip()
+    chinese = name[start:].strip()
+    if (english.endswith('（') and chinese.endswith('）')) or (english.endswith('(') and chinese.endswith(')')):
+        english, chinese = english[:-1].rstrip(), chinese[:-1].rstrip()
+    return {'zh': chinese, 'en': english.rstrip(' -/')}
+
+
 def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, skipped: list[dict]) -> tuple[int, int] | None:
     rows, datemode = sheet.rows, sheet.datemode
+    title = _compact_title(sheet.name) if factory_id == 'huakang-a' else ''
+    hs = title == HUAKANG_A_HS_SHEET
+    dickie = title == HUAKANG_A_DICKIE_SHEET
+    template = HS_COLUMNS if hs else DICKIE_COLUMNS if dickie else None
     for header_row, row in enumerate(rows[:15]):
+        if sheet.mini_ball:
+            columns = _template_columns([_mini_ball_header(c) for c in row], MINI_BALL_COLUMNS)
+            if {'contract', 'po', 'code', 'quantity', 'cartons', 'requested_ship_date'} <= columns.keys():
+                break
+            continue
+        if template:
+            columns = _template_columns(row, template)
+            if {'contract', 'code', 'name', 'quantity', 'cartons'} <= columns.keys():
+                if dickie and 'requested_ship_date' not in columns:
+                    continue
+                break
+            continue
         columns = _header_map(row)
+        zuru = _zuru_columns(row)
+        if zuru:
+            # A generic worksheet may reveal more columns than the bounded header scan.
+            if factory_id == 'huakang-a' and sheet.name.strip() not in HUAKANG_A_RBC_SHEETS:
+                return None
+            columns.update(zuru)
         if 'code' in columns and ('contract' in columns or 'so' in columns):
             break
     else:
+        if sheet.mini_ball:
+            raise HTTPException(422, f'请核对「{sheet.name}」的 ZURU PO NO#、第三方客户 PO NO#、ITEM#、PO数量、总箱数和 CRD 表头。')
+        if template:
+            labels = '订单数量、走货期' if dickie else 'PO数量'
+            raise HTTPException(422, f'请核对「{title}」的正单合同号、产品货号、产品名称、{labels}和总箱数表头。')
         return None
     _restore_worksheet_fields(sheet, header_row, columns)
 
@@ -374,12 +684,17 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
         return raw.original if isinstance(raw, FormattedIdentifier) else _text(raw)
 
     imported = undated_rows = 0
-    code_headers = {_normalize(alias) for alias in ALIASES['code']}
+    code_headers = {_normalize(alias) for alias in (*ALIASES['code'], ZURU_COLUMNS['code'])}
     reference_headers = {_normalize(alias) for field in ('contract', 'so') for alias in ALIASES[field]}
+    reference_headers.add(_normalize(ZURU_COLUMNS['contract']))
     totals_labels = {'合计', '小计', '总计', '合計', '小計', '總計', 'total', 'subtotal', 'grandtotal'}
     legacy_date_headers = {_normalize(alias) for alias in ('客要求走货期', '要求走货期', *ALIASES['date'])}
     legacy_date_column = next((i for i, title in enumerate(rows[header_row]) if _normalize(title) in legacy_date_headers), None)
+    dickie_history = False
     for number, row in enumerate(rows[header_row + 1:], start=header_row + 2):
+        if dickie and any(_normalize(c).startswith('以下为验货合格订单') for c in row[:3]):
+            dickie_history = True
+            continue
         code = value(row, 'code')
         contract = value(row, 'contract')
         so = value(row, 'so')
@@ -387,9 +702,13 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
         po = value(row, 'po')
         if any(_normalize(text) in totals_labels for text in (code, contract, so, name)):
             continue
+        if sheet.mini_ball and _mini_ball_header(contract) == 'ZURUPONO#':
+            continue
         if _normalize(code) in code_headers and _normalize(so or contract) in reference_headers:
             continue
-        if not code or not (contract or so):
+        # Slashes inside identifiers and in the third-party PO are valid.
+        missing_code = not code or ((hs or sheet.mini_ball) and code in ('/', '／'))
+        if missing_code or not (contract or so) or not accepts_schedule_contract(factory_id, contract):
             measures = ('quantity', 'cartons', 'coefficient', 'gross', 'net', 'cbm')
             if code or contract or so or po or (name and any(_number(cell(row, field)) is not None for field in measures)):
                 skipped.append({'sheet': sheet.name, 'row': number})
@@ -431,6 +750,15 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
             'brand': value(row, 'brand'),
             'origin_port': port,
         }
+        if hs and name:
+            item['schedule_product_names'] = _hs_product_names(name)
+        if dickie:
+            if value(row, 'trading_house'):
+                item['trading_house'] = value(row, 'trading_house')
+            # These are sections inside the selected worksheet, not task status transitions.
+            mo = any(_compact_title(value(row, field)) == 'MO' for field in ('inspection_date', 'requested_ship_date'))
+            passed = _compact_title(value(row, 'inspection_result')) in ('PASS', '合格', '验货合格')
+            item['dickie_section'] = 'MO' if mo else '验货合格区' if dickie_history or passed else '在排'
         group['items'].append(item)
         old_contract = previous_identifier(row, 'contract')
         old_reference = previous_identifier(row, 'so') or old_contract
@@ -448,14 +776,18 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
     return imported, undated_rows
 
 
-def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: bytes) -> dict:
+def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: bytes, *, password: str = '') -> dict:
     from app.services.shipping_mail_service import authorize  # local import avoids a cycle
     authorize(user, factory_id, 'write')
     suffix = Path(filename).suffix.lower()
     if suffix not in ('.xlsx', '.xlsm', '.xls'):
         raise HTTPException(422, '请上传 Excel 排期表（.xlsx / .xlsm / .xls）')
+    raw = _open_schedule_bytes(raw, suffix, password)
     try:
-        sheets = _rows_from_xls(raw) if suffix == '.xls' else _rows_from_xlsx(raw)
+        read_sheets = _rows_from_xls if suffix == '.xls' else _rows_from_xlsx
+        sheets, sizes = read_sheets(raw, factory_id=factory_id, filename=filename)
+    except HTTPException:
+        raise
     except Exception as error:  # noqa: BLE001
         raise HTTPException(422, f'Excel 读取失败：{type(error).__name__}') from error
 
@@ -470,12 +802,34 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
         else:
             imported += counts[0]
             undated_rows += counts[1]
+
+    result = {
+        'filename': filename, 'rows': imported, 'groups': len(groups), 'undated_rows': undated_rows,
+        'created': 0, 'updated': 0, 'task_ids': [],
+    }
+    if skipped:
+        result.update(skipped_rows=len(skipped), skipped_locations=skipped[:10])
+    if unrecognized_sheets:
+        result['unrecognized_sheets'] = unrecognized_sheets
+    if sizes is not None:
+        result['size_mappings'] = sizes
+    if sizes and not groups:
+        # The browser can save valid sizes even when the order template is
+        # unsupported. Never manufacture an order from a size row.
+        return result
+    if not sheets and factory_id == 'huakang-a':
+        names = '、'.join(HUAKANG_A_RBC_SHEETS)
+        raise HTTPException(422, f'未找到可导入的排期。华康 A 的 ZURU RBC 表只读取可见的在排工作表（{names}）。')
     if not sheets or len(unrecognized_sheets) == len(sheets):
         raise HTTPException(422, '未找到货号/合同号表头，请使用工厂排期模板')
     if not groups:
         location = f'（{skipped[0]["sheet"]} 第 {skipped[0]["row"]} 行）' if skipped else ''
+        if factory_id == 'huakang-a':
+            raise HTTPException(422, f'未读取到有效排期行，华康 A 需同时填写合同号和货号{location}')
         raise HTTPException(422, f'未读取到有效排期行，请核对货号与合同号或 SO{location}')
 
+    # The original worksheet customer still identifies the task and its trading house.
+    file_customer = _huakang_a_filename_customer(filename) if factory_id == 'huakang-a' else None
     lock_transaction(db, 'shipping-schedule-file', factory_id)
     current_tasks = db.scalars(select(ShippingTask).where(
         ShippingTask.factory_id == factory_id,
@@ -539,19 +893,13 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
         else:
             updated += 1
         saved = _task_items(task)
-        if not task.mail_item_id and task.status in ('waiting', 'review'):
+        editable = not task.mail_item_id and task.status in ('waiting', 'review')
+        if editable:
             _restore_saved_identifiers(saved, group['items'], group['legacy_items'])
-        task.items_json = json.dumps(_merge_items(saved, group['items']), ensure_ascii=False)
+        merged = _merge_items(saved, group['items'], file_customer=file_customer if editable else None)
+        task.items_json = json.dumps(merged, ensure_ascii=False)
         task.updated_at = now
         task_ids.append(task.id)
     db.commit()
-    result = {
-        'filename': filename, 'rows': imported, 'groups': len(groups),
-        'created': created, 'updated': updated, 'undated_rows': undated_rows,
-        'task_ids': task_ids,
-    }
-    if skipped:
-        result.update(skipped_rows=len(skipped), skipped_locations=skipped[:10])
-    if unrecognized_sheets:
-        result['unrecognized_sheets'] = unrecognized_sheets
+    result.update(created=created, updated=updated, task_ids=task_ids)
     return result

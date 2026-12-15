@@ -49,7 +49,7 @@ def _contract_from_filename(filename: str) -> str:
     return match.group(1) if match else ''
 
 
-def parse_shipping_email(raw: bytes, filename: str = 'message.eml', *, received_at: str = '') -> dict:
+def parse_shipping_email(raw: bytes, filename: str = 'message.eml', *, received_at: str = '', factory_id: str = '') -> dict:
     message = read_eml(raw)
     contact = received_at or message.received_at
     body = f'{message.subject}\n{message.body_text}'
@@ -73,7 +73,7 @@ def parse_shipping_email(raw: bytes, filename: str = 'message.eml', *, received_
     attachments: list[dict] = []
     booking_fields: dict = {}
     def parse_one(attachment):
-        return _parse_attachment(attachment.filename, attachment.data)
+        return _parse_attachment(attachment.filename, attachment.data, factory_id=factory_id)
 
     workers = min(4, len(message.attachments)) or 1
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -123,9 +123,9 @@ def parse_shipping_email(raw: bytes, filename: str = 'message.eml', *, received_
     }
 
 
-def parse_shipping_document(data: bytes, filename: str) -> dict:
+def parse_shipping_document(data: bytes, filename: str, *, factory_id: str = '') -> dict:
     """Parse one attachment on its own, for direct upload or preview."""
-    parsed = _parse_attachment(filename, data, direct_upload=True)
+    parsed = _parse_attachment(filename, data, direct_upload=True, factory_id=factory_id)
     return {
         'filename': filename,
         'fields': parsed.get('fields') or {},
@@ -138,19 +138,23 @@ def parse_shipping_document(data: bytes, filename: str) -> dict:
     }
 
 
-_ATTACHMENT_CACHE: dict[tuple[str, str, bool], dict] = {}
+_ATTACHMENT_CACHE: dict[tuple[str, str, bool, bool], dict] = {}
 _ATTACHMENT_CACHE_LOCK = threading.Lock()
 
 
-def _parse_attachment(filename: str, data: bytes, *, direct_upload: bool = False) -> dict:
+def _parse_attachment(filename: str, data: bytes, *, direct_upload: bool = False, factory_id: str = '') -> dict:
     suffix = Path(filename).suffix.lower()
     upload_only = direct_upload and suffix in _UPLOAD_ONLY_SUFFIXES
-    key = (filename, hashlib.sha256(data).hexdigest(), upload_only)
+    explicit_contract = factory_id == 'huakang-a'
+    key = (filename, hashlib.sha256(data).hexdigest(), upload_only, explicit_contract)
     with _ATTACHMENT_CACHE_LOCK:
         cached = _ATTACHMENT_CACHE.get(key)
     if cached is not None:
         return copy.deepcopy(cached)
-    result = _parse_uploaded_media(filename, data, suffix) if upload_only else _parse_attachment_uncached(filename, data)
+    if upload_only:
+        result = _parse_uploaded_media(filename, data, suffix, explicit_contract=explicit_contract)
+    else:
+        result = _parse_attachment_uncached(filename, data, explicit_contract=explicit_contract)
     if result['kind'] == 'image' and result['status'] == 'needs_ocr':
         return result  # An OCR engine error can be retried with the same file.
     with _ATTACHMENT_CACHE_LOCK:
@@ -168,7 +172,7 @@ def _parsed_text_document(filename: str, text: str, kind: str = 'text_document')
     }
 
 
-def _parse_cfs_image(filename: str, document: ImageText) -> dict | None:
+def _parse_cfs_image(filename: str, document: ImageText, *, explicit_contract: bool) -> dict | None:
     if not (re.search(r'\bCFS[ \t]+S\s*/?\s*O\b', document.text, re.I)
             and re.search(r'\bITEM\s*(?:#|NO\b)|货号', document.text, re.I)
             and re.search(r'\bCBM\b', document.text, re.I)):
@@ -180,7 +184,7 @@ def _parse_cfs_image(filename: str, document: ImageText) -> dict | None:
     required = {'booking_no', 'customer_po', 'product_code', 'cartons', 'gross_weight', 'cbm'}
     for index, row in enumerate(document.rows):
         headers = [re.sub(r'\s+', ' ', cell.lower().replace('s/o', 'so')).strip() for cell in row]
-        mapping = _column_map(headers)
+        mapping = _column_map(headers, explicit_contract=explicit_contract)
         if required <= mapping.keys() and headers[mapping['booking_no']].startswith('cfs so'):
             break
     else:
@@ -190,7 +194,7 @@ def _parse_cfs_image(filename: str, document: ImageText) -> dict | None:
     for line_number, row in enumerate(document.rows[index + 1:], start=1):
         if not any(row) or any(cell.lower() in {'total', '合计', '小计'} for cell in row):
             continue
-        item = _row_item(row, mapping, filename)
+        item = _row_item(row, mapping, filename, explicit_contract=explicit_contract)
         if (not item or not re.fullmatch(r'[A-Z0-9][A-Z0-9-]{4,}', item['booking_no'], re.I)
                 or any(
                     row[mapping[key]] and (item[key] is None or not math.isfinite(item[key]) or item[key] < 0)
@@ -211,12 +215,18 @@ def _parse_cfs_image(filename: str, document: ImageText) -> dict | None:
         purchase_orders = {item['customer_po'] for item in result['items'] if item['customer_po']}
         if len(purchase_orders) == 1:
             po = next(iter(purchase_orders))
-            result['fields'].update(contract_no=po, po_no=po)
+            result['fields']['po_no'] = po
+            if not explicit_contract:
+                result['fields']['contract_no'] = po
+        if explicit_contract:
+            contracts = {item['contract_no'] for item in result['items']}
+            if len(contracts) == 1 and '' not in contracts:
+                result['fields']['contract_no'] = next(iter(contracts))
         result['review_only'] = False
     return result
 
 
-def _parse_uploaded_media(filename: str, data: bytes, suffix: str) -> dict:
+def _parse_uploaded_media(filename: str, data: bytes, suffix: str, *, explicit_contract: bool) -> dict:
     if suffix in IMAGE_SUFFIXES:
         empty = {'filename': filename, 'kind': 'image', 'fields': {}, 'items': []}
         try:
@@ -227,7 +237,9 @@ def _parse_uploaded_media(filename: str, data: bytes, suffix: str) -> dict:
             return {**empty, 'status': 'needs_ocr', 'warnings': [f'{filename} 的图片识别失败，请重试或改用原文档。']}
         if not document.text:
             return {**empty, 'status': 'needs_ocr', 'warnings': [f'{filename} 未识别到文字，请换一张更清晰的图片。']}
-        return _parse_cfs_image(filename, document) or _parsed_text_document(filename, document.text, kind='image')
+        return _parse_cfs_image(filename, document, explicit_contract=explicit_contract) or _parsed_text_document(
+            filename, document.text, kind='image',
+        )
 
     try:
         if len(data) > _MAX_TEXT_BYTES:
@@ -260,7 +272,7 @@ def _delivery_date(text: str) -> str:
             return ''
 
 
-def _delivery_order_items(tables: list[list[list]]) -> list[dict]:
+def _delivery_order_items(tables: list[list[list]], *, explicit_contract: bool) -> list[dict]:
     for table in tables:
         header_index = None
         for index, row in enumerate(table):
@@ -278,6 +290,8 @@ def _delivery_order_items(tables: list[list[list]]) -> list[dict]:
             return fallback
         col_no = column('no', 0)
         col_contract = column('s/c number', 1)
+        if explicit_contract:
+            col_contract = next((i for i, label in enumerate(header) if _is_contract_header(label)), None)
         col_item = column('item no.', 3)
         col_qty = column('qty', 4)
         col_ctns = column('ctns', 5)
@@ -305,7 +319,7 @@ def _delivery_order_items(tables: list[list[list]]) -> list[dict]:
                 'quantity': number(col_qty),
                 'cartons': number(col_ctns),
                 'cbm': number(col_cbm),
-                'contract_no': value(col_contract),
+                'contract_no': value(col_contract) if col_contract is not None else '',
                 'customer_po': value(col_po),
                 'remark': ' '.join(part for part in (value(col_material), value(col_remark)) if part),
             })
@@ -314,9 +328,9 @@ def _delivery_order_items(tables: list[list[list]]) -> list[dict]:
     return []
 
 
-def _parse_delivery_order(filename: str, data: bytes, text: str) -> dict:
+def _parse_delivery_order(filename: str, data: bytes, text: str, *, explicit_contract: bool) -> dict:
     tables = read_pdf_tables(data)
-    items = _delivery_order_items(tables)
+    items = _delivery_order_items(tables, explicit_contract=explicit_contract)
     customer = ''
     match = re.search(r'Customer\s+([^\n]+)', text, re.I)
     if match:
@@ -472,7 +486,7 @@ def _parse_truck_requisition(filename: str, data: bytes, text: str) -> dict:
     }
 
 
-def _parse_attachment_uncached(filename: str, data: bytes) -> dict:
+def _parse_attachment_uncached(filename: str, data: bytes, *, explicit_contract: bool) -> dict:
     suffix = Path(filename).suffix.lower()
     empty = {'filename': filename, 'kind': 'unknown', 'status': 'ignored', 'fields': {}, 'items': [], 'warnings': []}
     if suffix not in PACKING_SUFFIXES:
@@ -483,15 +497,21 @@ def _parse_attachment_uncached(filename: str, data: bytes) -> dict:
             rows = read_xls_rows(data) if suffix == '.xls' else read_xlsx_rows(data)
         except Exception as error:  # noqa: BLE001 - 单个附件失败不能中断整封邮件
             return {**empty, 'status': 'failed', 'warnings': [f'Excel 附件读取失败：{filename}（{type(error).__name__}）']}
-        items = _packing_items(rows, filename)
+        items = _packing_items(rows, filename, explicit_contract=explicit_contract)
         warnings = [] if items else [f'已读取 {filename}，但未识别到货号/数量列，请人工确认表格格式']
         return {'filename': filename, 'kind': 'packing_list', 'status': 'parsed', 'fields': {}, 'items': items, 'warnings': warnings}
     if suffix == '.pdf':
         document = read_pdf_text(data)
         if _TRUCK_REQUISITION.search(document.text):
-            return _parse_truck_requisition(filename, data, document.text)
+            result = _parse_truck_requisition(filename, data, document.text)
+            if explicit_contract:
+                # This form supplies a Sales Order Number, not a contract column.
+                for item in result['items']:
+                    item['sales_order_no'] = item['contract_no']
+                    item['contract_no'] = ''
+            return result
         if _DELIVERY_ORDER.search(document.text):
-            return _parse_delivery_order(filename, data, document.text)
+            return _parse_delivery_order(filename, data, document.text, explicit_contract=explicit_contract)
         if document.scanned:
             try:
                 document = read_pdf_ocr_text(data)
@@ -525,32 +545,45 @@ def _parse_attachment_uncached(filename: str, data: bytes) -> dict:
     return _parsed_text_document(filename, text)
 
 
-def _packing_items(rows: list[list], filename: str) -> list[dict]:
+def _packing_items(rows: list[list], filename: str, *, explicit_contract: bool) -> list[dict]:
     for index, row in enumerate(rows[:40]):
         headers = [str(cell or '').strip().lower() for cell in row]
-        mapping = _column_map(headers)
+        mapping = _column_map(headers, explicit_contract=explicit_contract)
         if len(mapping) < 2 or 'product_code' not in mapping:
             continue
         items = []
         for values in rows[index + 1:]:
-            item = _row_item(values, mapping, filename)
+            item = _row_item(values, mapping, filename, explicit_contract=explicit_contract)
             if item:
                 items.append(item)
         return items
     return []
 
 
-def _column_map(headers: list[str]) -> dict:
+def _is_contract_header(header: str) -> bool:
+    compact = re.sub(r'\s+', '', header)
+    return '合同号' in compact or compact in {
+        '合同', 'contract', 'contractno', 'contractno.', 'contract#', 'contractnumber', 's/cnumber', 'zurupono#',
+    }
+
+
+def _column_map(headers: list[str], *, explicit_contract: bool) -> dict:
     mapping: dict[str, int] = {}
     for field, aliases in _HEADER_ALIASES.items():
         for position, header in enumerate(headers):
-            if any(header == alias or (len(alias) > 2 and alias in header) for alias in aliases):
-                mapping.setdefault(field, position)
+            if explicit_contract and field == 'contract_no':
+                matches = _is_contract_header(header)
+            elif explicit_contract and field == 'customer_po' and _is_contract_header(header):
+                continue
+            else:
+                matches = any(header == alias or (len(alias) > 2 and alias in header) for alias in aliases)
+            if matches:
+                mapping[field] = position
                 break
     return mapping
 
 
-def _row_item(values, mapping: dict, filename: str) -> dict | None:
+def _row_item(values, mapping: dict, filename: str, *, explicit_contract: bool) -> dict | None:
     def cell(field: str):
         index = mapping.get(field)
         return values[index] if index is not None and index < len(values) else None
@@ -562,10 +595,13 @@ def _row_item(values, mapping: dict, filename: str) -> dict | None:
     cartons = _number(cell('cartons'))
     if quantity is None and cartons is None:
         return None
+    contract = cell('contract_no')
+    if not explicit_contract and not contract:
+        contract = cell('customer_po')
     return {
         'product_code': code,
         'product_name': str(cell('product_name') or '').strip(),
-        'contract_no': str(cell('contract_no') or cell('customer_po') or '').strip(),
+        'contract_no': str(contract or '').strip(),
         'booking_no': str(cell('booking_no') or '').strip(),
         'client': str(cell('client') or '').strip(),
         'customer_po': str(cell('customer_po') or '').strip(),

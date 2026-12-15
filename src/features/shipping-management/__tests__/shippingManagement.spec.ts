@@ -202,7 +202,7 @@ describe('shipping order management workspace', () => {
     ])
     vi.spyOn(shippingMailApi, 'listLoadingSheets').mockResolvedValue([])
     vi.spyOn(shippingMailApi, 'getW217Draft').mockResolvedValue({
-      header: { recipient: '', secondRecipient: '', truckHead: 'W 217 车', sheetDate: null, title: '', tradeTerm: '', preparer: '', preparedDate: null, brand: '', transportCompany: '' },
+      header: { recipient: '', secondRecipient: '', truckHead: 'W 217 车', sheetDate: null, title: '', tradeTerm: '', preparer: '', preparedDate: null, brand: '', transportCompany: '', tradingHouse: '' },
       lines: [],
     })
     vi.spyOn(shippingMailApi, 'listW217Exports').mockResolvedValue([])
@@ -474,9 +474,9 @@ describe('shipping order management workspace', () => {
       await flushPromises()
       expect(importSchedule).toHaveBeenCalledExactlyOnceWith('saved-batch', 'huaxing', 'cfs-image')
       expect(replaceMock).toHaveBeenLastCalledWith({ query: { tab: 'orders', sheet: undefined } })
-      expect(rows(wrapper).map(row => row.text()).join(' ')).toContain('SBK0000123456')
-      expect(rows(wrapper).map(row => row.text()).join(' ')).toContain('SBK0000123457')
-      expect(rows(wrapper)).toHaveLength(2)
+      expect(rows(wrapper).map(row => [row.get('button').text(), row.get('button').attributes('aria-label')])).toEqual([
+        ['00057', '查看 SO SBK0000123456'], ['00059', '查看 SO SBK0000123457'],
+      ])
       await wrapper.findAll('button').find(button => button.text() === '查看全部排期')!.trigger('click')
       expect(rows(wrapper)).toHaveLength(3)
 
@@ -793,6 +793,142 @@ describe('shipping order management workspace', () => {
     }
   })
 
+  it('shares Huaxing sizes between uploads, retaining edits, deletions and separate cartons', async () => {
+    stubMappingStorage()
+    const storageKey = 'shipping-code-mapping-imported:huaxing'
+    const mapping = (id: string, cartons: string) => ({
+      code: '00123', name: '样品', customer: '客户甲', cartons, sizeSpecId: id, source: '尺码表',
+      cartonLength: '35', cartonWidth: '28', cartonHeight: '25', perCarton: '-', gross: '5.4', net: '4.1',
+    } as shippingMailApi.CodeMappingImportRow)
+    const sizes = [mapping('existing', '6'), mapping('removed', '8'), mapping('new', '12')]
+    localStorage.setItem(storageKey, JSON.stringify([{ ...sizes[0], name: '已编辑' }]))
+    localStorage.setItem('shipping-code-mapping-deleted', JSON.stringify(['size-spec:removed']))
+    const file = new File([], '2027-客户甲排期.xlsx')
+    const list = vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ rows: [], tasks: 0 })
+    vi.spyOn(shippingMailApi, 'importFactoryScheduleFile').mockResolvedValue({
+      filename: file.name, rows: 0, groups: 0, created: 0, updated: 0, size_mappings: sizes,
+    })
+    vi.spyOn(shippingMailApi, 'fetchMappingYear').mockResolvedValue([])
+    vi.spyOn(shippingMailApi, 'listGeneratedDocs').mockResolvedValue([])
+    vi.spyOn(shippingMailApi, 'listLoadingSheets').mockResolvedValue([])
+    vi.spyOn(shippingMailApi, 'importCodeMappingFile').mockResolvedValue({ filename: file.name, rows: sizes, count: 3 })
+    const { wrapper } = await mountOrders()
+    async function upload() {
+      const input = wrapper.get('input[type="file"]')
+      Object.defineProperty(input.element, 'files', { value: [file] })
+      await input.trigger('change')
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      list.mockClear()
+      await upload()
+      expect(wrapper.text()).toContain('货号映射新增 1 条')
+      expect(wrapper.text()).toContain('工厂排期单未更新')
+      expect(list).not.toHaveBeenCalled()
+      await openMenu(wrapper, '货号映射')
+      await flushPromises()
+      await upload()
+      expect(rows(wrapper)).toHaveLength(2)
+      expect(wrapper.text()).toContain('已编辑')
+      expect(wrapper.text()).toContain('已新增 0 条货号映射')
+      expect(JSON.parse(localStorage.getItem(storageKey)!)).toMatchObject([
+        { sizeSpecId: 'new', cartons: '12' }, { sizeSpecId: 'existing', cartons: '6', name: '已编辑' },
+      ])
+      expect(localStorage.getItem('shipping-code-mapping-imported:huakang-a')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('reports storage failure independently from order success and allows retry', async () => {
+    stubMappingStorage()
+    const list = vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ rows: [], tasks: 0 })
+    vi.spyOn(shippingMailApi, 'importFactoryScheduleFile').mockResolvedValue({
+      filename: '样本.xlsx', rows: 1, groups: 1, created: 1, updated: 0, task_ids: ['one'],
+      size_mappings: [{ sizeSpecId: 'one', code: '00123' } as shippingMailApi.CodeMappingImportRow],
+    })
+    const { wrapper } = await mountOrders()
+    try {
+      await flushPromises()
+      list.mockClear()
+      const input = wrapper.get('input[type="file"]')
+      Object.defineProperty(input.element, 'files', { value: [new File([], '样本.xlsx')] })
+      vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw new Error('quota') })
+      await input.trigger('change')
+      await flushPromises()
+      expect(wrapper.text()).toContain('尺码未保存')
+      expect(wrapper.text()).toContain('1 组 / 1 行')
+      expect(wrapper.text()).not.toContain('排期表导入失败')
+      expect(list).toHaveBeenCalledOnce()
+      await input.trigger('change')
+      await flushPromises()
+      expect(wrapper.text()).toContain('货号映射新增 1 条')
+      expect(wrapper.text()).not.toContain('尺码未保存')
+    } finally {
+      wrapper.unmount()
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('saves a pending schedule upload only to the original factory when switching away', async () => {
+    stubMappingStorage()
+    const response = deferred<shippingMailApi.ScheduleFileImportResult>()
+    vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ rows: [], tasks: 0 })
+    vi.spyOn(shippingMailApi, 'importFactoryScheduleFile').mockReturnValue(response.promise)
+    const { wrapper } = await mountOrders()
+    try {
+      const input = wrapper.get('input[type="file"]')
+      Object.defineProperty(input.element, 'files', { value: [new File([], '华兴排期.xlsx')] })
+      await input.trigger('change')
+      await wrapper.get('select[aria-label="切换厂区"]').setValue('huadeng')
+      await flushPromises()
+      response.resolve({
+        filename: '华兴排期.xlsx', rows: 0, groups: 0, created: 0, updated: 0,
+        size_mappings: [{ sizeSpecId: 'huaxing-size', code: '00123' } as shippingMailApi.CodeMappingImportRow],
+      })
+      await flushPromises()
+      expect(JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huaxing')!)).toEqual([
+        { sizeSpecId: 'huaxing-size', code: '00123' },
+      ])
+      expect(localStorage.getItem('shipping-code-mapping-imported:huadeng')).toBeNull()
+      expect(wrapper.text()).not.toContain('货号映射新增')
+    } finally {
+      wrapper.unmount()
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('ignores a late size response after an account change', async () => {
+    stubMappingStorage()
+    const { advanceAuthenticationGeneration } = await import('@/lib/authenticationGeneration')
+    const response = deferred<shippingMailApi.ScheduleFileImportResult>()
+    vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ rows: [], tasks: 0 })
+    vi.spyOn(shippingMailApi, 'importFactoryScheduleFile').mockReturnValue(response.promise)
+    const { wrapper } = await mountOrders()
+    try {
+      const input = wrapper.get('input[type="file"]')
+      Object.defineProperty(input.element, 'files', { value: [new File([], '旧账号.xlsx')] })
+      await input.trigger('change')
+      advanceAuthenticationGeneration()
+      response.resolve({
+        filename: '旧账号.xlsx', rows: 0, groups: 0, created: 0, updated: 0,
+        size_mappings: [{ sizeSpecId: 'early', code: 'AAAA' } as shippingMailApi.CodeMappingImportRow],
+      })
+      await flushPromises()
+      expect(localStorage.getItem('shipping-code-mapping-imported:huaxing')).toBeNull()
+      expect(wrapper.text()).not.toContain('货号映射新增')
+    } finally {
+      wrapper.unmount()
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('shows a persistent import error, then reveals undated rows and counts after a successful retry', async () => {
     const source: shippingMailApi.ShippingScheduleRow = {
       task_id: 'schedule-1', so_number: 'SO-101', customer: '测试客户', port: '', container_type: '',
@@ -854,6 +990,41 @@ describe('shipping order management workspace', () => {
       await search.setValue('')
       expect(rows(wrapper)).toHaveLength(50)
       expect(wrapper.text()).toContain('共 101 条')
+    } finally {
+      wrapper.unmount()
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('retries an encrypted schedule with the selected file and a fresh password', async () => {
+    vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ rows: [], tasks: 0 })
+    const encrypted = (code: string, message: string) => ({
+      isAxiosError: true, response: { status: 422, data: { detail: { code, message } } },
+    })
+    const importer = vi.spyOn(shippingMailApi, 'importFactoryScheduleFile')
+      .mockRejectedValueOnce(encrypted('PASSWORD_REQUIRED', '排期表已加密'))
+      .mockRejectedValueOnce(encrypted('INVALID_PASSWORD', '打开密码不正确'))
+      .mockResolvedValueOnce({ filename: '排期.xlsx', groups: 1, rows: 1, created: 1, updated: 0 })
+    const { wrapper } = await mountOrders()
+    try {
+      const input = wrapper.get('input[type="file"]')
+      const file = new File(['fixture'], '排期.xlsx')
+      Object.defineProperty(input.element, 'files', { value: [file] })
+      await input.trigger('change')
+      await flushPromises()
+      expect(importer).toHaveBeenLastCalledWith('huaxing', file)
+      const password = wrapper.get<HTMLInputElement>('input[type="password"]')
+      await password.setValue('incorrect-fixture')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toContain('打开密码不正确')
+      expect(password.element.value).toBe('')
+      await password.setValue('correct-fixture')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(importer).toHaveBeenLastCalledWith('huaxing', file, 'correct-fixture')
+      expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('排期.xlsx 已导入')
     } finally {
       wrapper.unmount()
       vi.restoreAllMocks()
@@ -1020,8 +1191,8 @@ describe('shipping order management workspace', () => {
     expect(wrapper.text()).toContain('工厂货期排单')
     expect(wrapper.text()).toContain('共 12 条')
     expect(rows(wrapper)).toHaveLength(12)
-    expect(rows(wrapper)[0]!.text()).toContain('1001')
-    expect(rows(wrapper)[0]!.text()).toContain('SHZ8265013')
+    expect(rows(wrapper)[0]!.text()).not.toContain('1001')
+    expect(rows(wrapper)[0]!.get('td').text()).toBe('SHZ8265013')
     expect(wrapper.find('[aria-label="船务指标"]').exists()).toBe(false)
 
     const cards = wrapper.findAll('[aria-label="船务作业"] button')
@@ -1106,6 +1277,241 @@ describe('shipping order management workspace', () => {
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
 
     wrapper.unmount()
+  })
+
+  it('keeps a cleared Huakang A schedule empty until real rows are available again', async () => {
+    const list = vi.spyOn(shippingMailApi, 'listScheduleRows')
+      .mockResolvedValueOnce({ tasks: 0, rows: [] })
+      .mockResolvedValueOnce({ tasks: 1, rows: [
+        { task_id: 'new', so_number: 'SO-A', contract_no: 'CT-NEW', product_code: '92120', status: 'review' } as shippingMailApi.ShippingScheduleRow,
+      ] })
+      .mockResolvedValueOnce({ tasks: 0, rows: [] })
+    const { wrapper } = await mountOrders('huakang-a')
+    const refresh = async () => {
+      await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      expect(rows(wrapper)).toHaveLength(0)
+      expect(wrapper.text()).toContain('共 0 条')
+      expect(wrapper.text()).toContain('华康 A 暂无排单')
+      expect(wrapper.text()).not.toContain('清空筛选')
+      await refresh()
+      expect(rows(wrapper)).toHaveLength(1)
+      expect(rows(wrapper)[0]!.text()).toContain('CT-NEW')
+      expect(wrapper.text()).not.toContain('华康 A 暂无排单')
+      await refresh()
+      expect(rows(wrapper)).toHaveLength(0)
+      expect(wrapper.text()).toContain('已刷新 · 共 0 条')
+    } finally {
+      wrapper.unmount()
+      list.mockRestore()
+    }
+  })
+
+  it('filters all Huakang A pages by customer together with search, and clears obsolete selections', async () => {
+    const makeRow = (customer: string, contract: string, code = 'ITEM-A') => ({
+      task_id: contract, so_number: contract, customer, contract_no: contract, product_code: code, status: 'review',
+    } as shippingMailApi.ShippingScheduleRow)
+    const source = [
+      ...Array.from({ length: 51 }, (_, i) => makeRow('HeadStart', 'HS-' + i)),
+      makeRow('ZURU', 'CT-1'), makeRow(' ZURU ', 'CT-2', 'ITEM-B'), makeRow('迪奇', 'CT-3'),
+      makeRow(' ', 'CT-4'), makeRow('无效行', '/'),
+    ]
+    const list = vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ tasks: source.length, rows: source })
+    const { wrapper, store } = await mountOrders('huakang-a')
+    const selector = 'select[aria-label="客户筛选"]'
+    try {
+      await flushPromises()
+      const customer = wrapper.get<HTMLSelectElement>(selector)
+      const search = wrapper.get('input[type="search"]')
+      const options = () => customer.findAll('option').map(option => option.text())
+      expect(customer.element.value).toBe('')
+      expect(options()[0]).toBe('全部客户')
+      expect(options().slice(1).sort()).toEqual(['HeadStart', 'ZURU', '迪奇'])
+      await wrapper.get('button[aria-label="下一页"]').trigger('click')
+      await customer.setValue('ZURU')
+      expect(wrapper.text()).toContain('1 / 1 页')
+      expect(wrapper.text()).toContain('共 2 条')
+      expect(rows(wrapper)).toHaveLength(2)
+      await search.setValue('ITEM-A')
+      expect(rows(wrapper)).toHaveLength(1)
+      expect(rows(wrapper)[0]!.text()).toContain('CT-1')
+      await search.setValue('CT-3')
+      expect(rows(wrapper)).toHaveLength(0)
+      await customer.setValue('迪奇')
+      expect(rows(wrapper)[0]!.text()).toContain('CT-3')
+      await customer.setValue('')
+      expect(rows(wrapper)).toHaveLength(1)
+      await search.setValue('')
+      expect(wrapper.text()).toContain('共 55 条')
+      expect(list).toHaveBeenCalledTimes(1)
+      await customer.setValue('ZURU')
+      list.mockResolvedValue({ tasks: 1, rows: [makeRow('新客户', 'CT-5')] })
+      await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+      await flushPromises()
+      expect(customer.element.value).toBe('')
+      expect(options()).toEqual(['全部客户', '新客户'])
+      expect(rows(wrapper)[0]!.text()).toContain('CT-5')
+      store.setActiveFactory('huaxing')
+      await flushPromises()
+      expect(wrapper.find(selector).exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      list.mockRestore()
+    }
+  })
+
+  it('restores the imported Huakang A group when its customer and keyword filters are both cleared', async () => {
+    const row = {
+      task_id: 'existing', contract_no: 'CT-OLD', product_code: 'ITEM', customer: 'ZURU', status: 'review',
+    } as shippingMailApi.ShippingScheduleRow
+    const imported = { ...row, task_id: 'new', contract_no: 'CT-NEW', customer: 'HeadStart' }
+    const list = vi.spyOn(shippingMailApi, 'listScheduleRows')
+      .mockResolvedValueOnce({ tasks: 1, rows: [row] })
+      .mockResolvedValue({ tasks: 2, rows: [row, imported] })
+    const upload = vi.spyOn(shippingMailApi, 'importFactoryScheduleFile').mockResolvedValue({
+      filename: '排期.xlsx', groups: 1, rows: 1, created: 1, updated: 0, task_ids: ['new'],
+    })
+    const { wrapper } = await mountOrders('huakang-a')
+    try {
+      await flushPromises()
+      const customer = wrapper.get<HTMLSelectElement>('select[aria-label="客户筛选"]')
+      await customer.setValue('ZURU')
+      const file = wrapper.get('input[type="file"]')
+      Object.defineProperty(file.element, 'files', { value: [new File(['test'], '排期.xlsx')] })
+      await file.trigger('change')
+      await flushPromises()
+      expect(customer.element.value).toBe('')
+      expect(rows(wrapper)).toHaveLength(1)
+      expect(rows(wrapper)[0]!.text()).toContain('CT-NEW')
+      await customer.setValue('ZURU')
+      expect(wrapper.text()).toContain('正在搜索当前厂区的全部排期')
+      expect(rows(wrapper)[0]!.text()).toContain('CT-OLD')
+      const search = wrapper.get('input[type="search"]')
+      await search.setValue('CT-OLD')
+      await customer.setValue('')
+      expect(rows(wrapper)[0]!.text()).toContain('CT-OLD')
+      await search.setValue('')
+      expect(wrapper.text()).toContain('正在查看本次导入涉及的排期组')
+      expect(rows(wrapper)[0]!.text()).toContain('CT-NEW')
+    } finally {
+      wrapper.unmount()
+      list.mockRestore()
+      upload.mockRestore()
+    }
+  })
+
+  it('switches Huakang A product names without changing rows, search, pages or other factories', async () => {
+    const bilingual = {
+      task_id: 'task-file-hs', so_number: 'SO-HS', customer: 'HeadStart', status: 'review',
+      contract_no: '9000001AB', product_code: '99001-0036', customer_po: '0007/10',
+      product_name: 'BFF狗仔(36个装)新包装', product_name_en: 'BFF Single Pack CDU Wave 3',
+      quantity: 36036, cartons: 1001, packing: 36,
+    } as shippingMailApi.ShippingScheduleRow
+    const source = [
+      bilingual,
+      { ...bilingual, task_id: 'zh', product_name: '中文单名', product_name_en: undefined },
+      { ...bilingual, task_id: 'en', product_name: 'English Only', product_name_en: 'English Only' },
+      ...Array.from({ length: 48 }, (_, i) => ({ ...bilingual, task_id: 'more-' + i, contract_no: 'PO-' + i })),
+    ]
+    const list = vi.spyOn(shippingMailApi, 'listScheduleRows').mockResolvedValue({ tasks: source.length, rows: source })
+    const { wrapper, store } = await mountOrders('huakang-a')
+    const language = 'select[aria-label="产品名称语言"]'
+    const product = (index: number) => rows(wrapper)[index]!.findAll('td')[4]!.text()
+    try {
+      await flushPromises()
+      expect(product(0)).toBe(bilingual.product_name)
+      expect(wrapper.get(language).findAll('option').map(item => item.text())).toEqual(['产品中文名称', '产品英文名称'])
+      await wrapper.get(language).setValue('en')
+      expect(rows(wrapper)[0]!.findAll('td').map(td => td.text()).slice(0, 7)).toEqual([
+        '9000001AB', '99001-0036', 'HeadStart', '0007/10', 'BFF Single Pack CDU Wave 3', '36036', '1001',
+      ])
+      expect([product(1), product(2)]).toEqual(['中文单名', 'English Only'])
+      await wrapper.get('button[aria-label="下一页"]').trigger('click')
+      expect(rows(wrapper)).toHaveLength(1)
+      expect(product(0)).toBe(bilingual.product_name_en)
+      await wrapper.get(language).setValue('zh')
+      expect(rows(wrapper)).toHaveLength(1)
+      expect(product(0)).toBe(bilingual.product_name)
+      const search = wrapper.get('input[type="search"]')
+      await search.setValue('single pack')
+      expect(rows(wrapper)).toHaveLength(49)
+      await wrapper.get(language).setValue('en')
+      await search.setValue('狗仔')
+      expect(rows(wrapper)).toHaveLength(49)
+      expect(product(0)).toBe(bilingual.product_name_en)
+      expect(list).toHaveBeenCalledTimes(1)
+      store.setActiveFactory('huaxing')
+      await flushPromises()
+      expect(wrapper.find(language).exists()).toBe(false)
+      expect(product(0)).toBe(bilingual.product_name)
+    } finally {
+      wrapper.unmount()
+      list.mockRestore()
+    }
+  })
+
+  it('keeps separate schedule columns and carton semantics for Huakang A, Huaxing and Huadeng', async () => {
+    const source: shippingMailApi.ShippingScheduleRow = {
+      task_id: 'task-file-a', so_number: 'SO-A', customer: '测试客户', port: '', container_type: '',
+      destination_country: '', planned_ship_date: '', si_deadline: '', cutoff_date: '', status: 'review',
+      contract_no: '00042/10', product_code: '92120A-S001', product_name: '玩具', customer_po: '0007AX/10',
+      quantity: 3000, cartons: 500, packing: 6, cbm: 1.5, order_date: '2026-11-01',
+      requested_ship_date: '2026-12-09', inspection_date: '2026-12-07', sales_order_no: 'SALES-A',
+      standard: '', remark: '分批',
+    }
+    const list = vi.spyOn(shippingMailApi, 'listScheduleRows').mockImplementation(async factory => (
+      factory === 'huakang-a'
+        ? { tasks: 5, rows: [
+            source,
+            { ...source, task_id: 'empty', contract_no: '', customer_po: '', cartons: null },
+            { ...source, task_id: 'blank', contract_no: '   ' },
+            { ...source, task_id: 'slash', contract_no: ' / ' },
+            { ...source, task_id: 'zero', contract_no: 'CT-0', quantity: 0, cartons: 0 },
+          ] }
+        : { tasks: 1, rows: [{ ...source, task_id: 'task-file-x', so_number: 'SO-X' }] }
+    ))
+    const { wrapper, store } = await mountOrders('huakang-a')
+    const headers = () => wrapper.findAll('thead th').map(th => th.text())
+    const cells = () => rows(wrapper).map(row => row.findAll('td').map(td => td.text()))
+    try {
+      await flushPromises()
+      expect(list).toHaveBeenLastCalledWith('huakang-a')
+      expect(headers()).toEqual(['合同号', '备案号', '客户', '箱唛数', '产品中文名称', '数量', '装箱', 'CBM', '备注'])
+      expect(cells()).toEqual([
+        ['00042/10', '92120A-S001', '测试客户', '0007AX/10', '玩具', '3000', '500', '1.50', '分批'],
+        ['CT-0', '92120A-S001', '测试客户', '0007AX/10', '玩具', '0', '0', '1.50', '分批'],
+      ])
+      await wrapper.get('input[type="search"]').setValue('00042/10')
+      expect(rows(wrapper)).toHaveLength(1)
+      await rows(wrapper)[0]!.get('button').trigger('click')
+      expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('SO-A')
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+
+      store.setActiveFactory('huaxing')
+      await flushPromises()
+      expect(list).toHaveBeenLastCalledWith('huaxing')
+      expect(headers()).toEqual(['合同号', '备案号', '客户', '箱唛 / PO', '产品中文名称', '数量', '装箱', '客要求走货期', 'CBM', '备注'])
+      expect(cells()).toEqual([['00042', '92120A-S001', '测试客户', '0007AX', '玩具', '3000', '6', '2026/12/09', '1.50', '分批']])
+      await wrapper.get('input[type="search"]').setValue('SALES-A')
+      expect(rows(wrapper)).toHaveLength(1)
+      await rows(wrapper)[0]!.get('button').trigger('click')
+      expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('SO-X')
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+
+      store.setActiveFactory('huadeng')
+      await flushPromises()
+      expect(list).toHaveBeenLastCalledWith('huadeng')
+      expect(headers()).toEqual(['客出单日期', 'ID', '合同号', '备案号', '销售订单号', '客户', '箱唛 / PO',
+        '产品中文名称', '数量', '装箱', '客要求走货期', '验货日期', 'CBM', '备注'])
+      expect(cells()).toEqual([['2026/11/01', 'SO-X', '00042', '92120A-S001', 'SALES-A', '测试客户',
+        '0007AX', '玩具', '3000', '6', '2026/12/09', '2026/12/07', '1.50', '分批']])
+    } finally {
+      wrapper.unmount()
+      list.mockRestore()
+    }
   })
 
   it('filters imported schedule rows by contract even when the SO repeats', async () => {

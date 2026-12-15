@@ -46,6 +46,13 @@ class ShippingRuleError(ValueError):
     """A schedule input that cannot be turned into a valid plan without human review."""
 
 
+def accepts_schedule_contract(factory_id: str, contract_no: object) -> bool:
+    """Huakang A requires a contract on the detail itself, even when a booking exists."""
+    return factory_id != 'huakang-a' or str(contract_no or '').strip() not in {
+        '', '/', '／', '-', '—', '未填合同号',
+    }
+
+
 def parse_schedule_date(value, fallback_year: int | None = None) -> date | None:
     """Read the first usable date from free text; returns None instead of guessing.
 

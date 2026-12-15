@@ -37,6 +37,7 @@ import ShippingBrandField from './ShippingBrandField.vue'
 import { packingImportVersion, takePackingLines } from './packingImportQueue'
 import { SHIPPING_TRADING_HOUSE_OPTIONS } from './shippingTradingHouseOptions'
 import ShippingTradingHouseInput from './ShippingTradingHouseInput.vue'
+import ShippingToyCategoryField from './ShippingToyCategoryField.vue'
 import { createShipmentLineEdits } from './shipmentLineEdits'
 import ShippingCountryInput from './ShippingCountryInput.vue'
 import { downloadBlob } from './downloadBlob'
@@ -180,6 +181,7 @@ const { preview, showPreview, closePreview } = useShippingWorkbookPreview<Loadin
 
 const preparers = ['农建壮', '小美']
 const isHq = computed(() => props.variant === 'hq')
+const isHuaxingDk = computed(() => props.factoryId === 'huaxing' && !isHq.value)
 const cabinetNumber = ref('')
 let previewRequest = 0
 
@@ -252,6 +254,7 @@ const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
       id: line.id, filingCode: isHq.value ? source.product_code : line.filingCode, declareCode: source.declareCode,
       pallet: line.pallet, tradingCompany: tradingHouseEdits.fromSchedule(line, mapped.tradingCompany),
       brand: brandEdits.fromSchedule(line, mapped.brand ?? ''),
+      category: isHuaxingDk.value && line.category ? line.category : mapped.category,
     })
     if (editedCartons !== null) updateShipmentCartons(line, editedCartons)
     if (!isHq.value) setShipmentWeights(line, weights)
@@ -994,6 +997,7 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
       emitted.add(key)
       merged.push(brandEdits.retainEdit(line, {
         ...match, id: newId(), contract: match.contract || contract, brand: line.brand || match.brand,
+        category: isHuaxingDk.value && line.category ? line.category : match.category,
         ...(matches.length === 1 && line.cartonDimensions !== undefined ? { cartonDimensions: line.cartonDimensions } : {}),
       }))
     }
@@ -1336,7 +1340,10 @@ watch(() => props.initialDraft, async (value) => {
                     :automatic="shipmentAutomaticCbm(line)" :cartons="line.cartons" :row-number="index + 1"
                     :options="weightMapping.sizes(line)" :loading-sizes="weightMapping.loading.value" />
                 </td>
-                <td class="px-2 py-1"><input v-model="line.category" class="h-7 w-16 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1">
+                  <ShippingToyCategoryField v-if="isHuaxingDk" v-model="line.category" mode="line" :prefix="`第${index + 1}行`" />
+                  <input v-else v-model="line.category" class="h-7 w-16 rounded border border-emerald-100 px-1">
+                </td>
                 <td class="px-2 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
                 <td class="px-2 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
                 <td class="px-2 py-1"><input v-model="line.description" class="h-7 w-40 rounded border border-emerald-100 px-1"></td>

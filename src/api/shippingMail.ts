@@ -1147,6 +1147,7 @@ export async function importCodeMappingFile(factoryId: string, file: File): Prom
 
 export interface ScheduleFileImportResult {
   filename: string
+  size_mappings?: CodeMappingImportRow[]
   rows: number
   groups: number
   created: number
@@ -1158,10 +1159,11 @@ export interface ScheduleFileImportResult {
   unrecognized_sheets?: string[]
 }
 
-export async function importFactoryScheduleFile(factoryId: string, file: File): Promise<ScheduleFileImportResult> {
+export async function importFactoryScheduleFile(factoryId: string, file: File, password = ''): Promise<ScheduleFileImportResult> {
   const form = new FormData()
   form.append('factory_id', factoryId)
   form.append('file', file)
+  if (password) form.append('password', password)
   const { data } = await http.post<ScheduleFileImportResult>('/shipping/schedule-import/file', form, {
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 120_000,
@@ -1330,6 +1332,7 @@ export interface ShippingScheduleRow {
   product_code: string
   declare_code?: string
   product_name: string
+  product_name_en?: string
   customer_po: string
   trading_house?: string
   country?: string
