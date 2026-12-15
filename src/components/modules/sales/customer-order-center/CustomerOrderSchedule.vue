@@ -14,6 +14,9 @@ import { listShippingTasks, type ShippingScheduleTask } from '@/api/shippingTask
 import CustomerOrderLedger from './CustomerOrderLedger.vue'
 import CasdonWorkbookTools from './CasdonWorkbookTools.vue'
 import BuzzBeeScheduleBook from './BuzzBeeScheduleBook.vue'
+import CartonHuakangBScheduleDialog from '@/components/CartonHuakangBScheduleDialog.vue'
+import { customerOrderLedgerApi } from '@/api/customerOrderLedger'
+import type { HuakangBScheduleResult } from '@/api/cartonHuakangBSchedule'
 
 const props = withDefaults(defineProps<{ factoryId: string; factoryName: string; workbookToolsEnabled?: boolean; historyImportEnabled?: boolean; localOnly?: boolean }>(), { workbookToolsEnabled: true, historyImportEnabled: true, localOnly: false })
 const emit = defineEmits<{ import: []; feedback: [context: FeedbackContext] }>()
@@ -30,7 +33,11 @@ const draft = ref<AppliedFilters>({ customerCode: '', q: '', dateFrom: '', dateT
 const bookRef = ref<InstanceType<typeof BuzzBeeScheduleBook> | null>(null)
 const showSavedOrders = ref(false)
 const bookReady = ref(false)
-const workbookSelected = computed(() => !props.localOnly && !!draft.value.customerCode)
+const huakangB = computed(() => !props.localOnly && props.factoryId === 'huakang-b')
+const canSync = ref(false)
+const syncOpen = ref(false)
+const syncButton = ref<HTMLButtonElement>()
+const workbookSelected = computed(() => !huakangB.value && !props.localOnly && !!draft.value.customerCode)
 const onlineBook = computed(() => workbookSelected.value && !showSavedOrders.value)
 const applied = ref<AppliedFilters | null>(null)
 const schedule = ref<CustomerOrderScheduleResult | null>(null)
@@ -372,6 +379,35 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', refreshAcrossDate)
 })
 
+async function afterSync(result: HuakangBScheduleResult) {
+  if (!huakangB.value || !result.preview.order_count) return
+  const token = customersRequestSequence + 1
+  await loadCustomers()
+  if (!huakangB.value || token !== customersRequestSequence) return
+  const codes = new Set(result.batches.map(batch => batch.customer_code))
+  const first = customers.value.find(customer => codes.has(customer.code))
+  if (!first) return
+  resetForCustomer()
+  draft.value = { customerCode: first.code, q: '', dateFrom: '', dateTo: '' }
+  applyFilters()
+}
+
+function closeSync() {
+  syncOpen.value = false
+  syncButton.value?.focus()
+}
+
+watch(huakangB, (enabled, _, cleanup) => {
+  syncOpen.value = false
+  canSync.value = false
+  if (!enabled) return
+  let active = true
+  cleanup(() => { active = false })
+  void customerOrderLedgerApi.capabilities('huakang-b').then(caps => {
+    if (active) canSync.value = caps.write
+  }).catch(() => { if (active) customerMessage.value = '无法核对同步权限，请刷新后重试。' })
+}, { immediate: true })
+
 watch(() => props.factoryId, () => {
   resetForFactory()
   void loadCustomers()
@@ -389,7 +425,11 @@ watch(() => props.factoryId, () => {
         <p v-else>选择客户后查看已保存订单。未走货、已走货和已取消订单分开列示，数量汇总按订单只计算一次。</p>
       </div>
       <button v-if="localOnly" class="customer-schedule__button customer-schedule__button--primary" type="button" @click="emit('import')">导入客户订单</button>
+      <button v-else-if="huakangB && canSync" ref="syncButton" type="button" aria-haspopup="dialog"
+        class="customer-schedule__button customer-schedule__button--primary" @click="syncOpen = true">同步华康 B 排期</button>
     </header>
+    <CartonHuakangBScheduleDialog v-if="huakangB && syncOpen && canSync" origin="business"
+      @close="closeSync" @imported="afterSync" />
 
     <section v-if="localOnly" class="shipping-schedule mb-4 rounded-xl border border-slate-200 bg-white p-4" aria-label="客户订单中心船务排期">
       <h3 class="text-[14px] font-bold text-slate-900">船务排期（来自邮件导入）</h3>

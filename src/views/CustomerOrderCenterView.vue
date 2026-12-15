@@ -85,6 +85,10 @@ watch(() => activeFactory.value.id, factory => {
   else if (activeSection.value === 'jp-intake') activeSection.value = 'ledger'
 }, { immediate: true })
 // Old PO-import bookmarks must not reopen the unrelated formal-order workspace in B.
+watch(() => [route.query.factory, route.query.section, activeFactory.value.id, focusedOrderId.value], () => {
+  if (!focusedOrderId.value && route.query.factory === 'huakang-b' && activeFactory.value.id === 'huakang-b'
+    && route.query.section === 'customer-schedule') activeSection.value = 'customer-schedule'
+}, { immediate: true })
 watch(() => route.query.section, section => {
   if (activeFactory.value.id === 'huakang-b' && typeof section === 'string'
     && ['dashboard', 'import', 'preview', 'exceptions', 'schedule', 'jp-intake'].includes(section)) {
@@ -161,8 +165,8 @@ function navigate(section: CustomerOrderCenterSection) {
       <div class="order-sidebar__heading">
         <span class="order-sidebar__mark"><CalendarRange aria-hidden="true" /></span>
         <div>
-          <component :is="activeSection === 'jp-intake' ? 'p' : 'h1'" class="order-sidebar__title">{{ activeFactory.id === 'huakang-b' ? '华康B问单' : '客户订单中心' }}</component>
-          <p class="order-sidebar__subtitle">{{ activeFactory.id === 'huakang-b' ? '邮件问单与金山导出' : '客户订单与统一排期' }}</p>
+          <component :is="activeSection === 'jp-intake' ? 'p' : 'h1'" class="order-sidebar__title">客户订单中心</component>
+          <p class="order-sidebar__subtitle">{{ activeFactory.id === 'huakang-b' ? '华康 B · 问单与多客户排期' : '客户订单与统一排期' }}</p>
         </div>
       </div>
 
@@ -191,7 +195,12 @@ function navigate(section: CustomerOrderCenterSection) {
           <CircleAlert aria-hidden="true" />
           当前阶段
         </div>
-        <ol v-if="activeFactory.id === 'huakang-b'">
+        <ol v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">
+          <li><b>01</b><span>各客排期上传统一 ITEM 表</span></li>
+          <li><b>02</b><span>核对客名与在排正单</span></li>
+          <li><b>03</b><span>确认入账并同步纸箱仓</span></li>
+        </ol>
+        <ol v-else-if="activeFactory.id === 'huakang-b'">
           <li><b>01</b><span>准备排期与货价参照</span></li>
           <li><b>02</b><span>导入邮件并核对问单明细</span></li>
           <li><b>03</b><span>确认编号并导出金山 Excel</span></li>
@@ -201,7 +210,8 @@ function navigate(section: CustomerOrderCenterSection) {
           <li><b>02</b><span>确认后保存订单台账</span></li>
           <li><b>03</b><span>发送订单与凭出货单确认走货</span></li>
         </ol>
-        <p>{{ activeFactory.id === 'huakang-b' ? '问单导出不等于已录入金山或成为正式订单。' : '订单中心不维护生产、物料、库存或排产数据。' }}</p>
+        <p v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">纸箱仓同步结果见「我的导入记录」。订单的发送状态单独记录。</p>
+        <p v-else>{{ activeFactory.id === 'huakang-b' ? '问单导出不等于已录入金山或成为正式订单。' : '订单中心不维护生产、物料、库存或排产数据。' }}</p>
       </div>
     </aside>
 
