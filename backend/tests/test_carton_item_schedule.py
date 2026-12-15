@@ -433,7 +433,7 @@ def test_parser_upgrade_reimports_once_and_preserves_the_previous_batch(monkeypa
     from test_molding_sample_api import make_client, login_as
 
     with make_client(monkeypatch) as client:
-        from app.api import carton_procurement as routes
+        from app.api import carton_procurement_imports as routes
         from app.services import carton_procurement_imports as imports
 
         _prepare_schedule_customer(client)

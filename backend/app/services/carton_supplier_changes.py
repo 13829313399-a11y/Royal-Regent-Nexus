@@ -311,11 +311,7 @@ def _task(db, user, row, version, kind, *, internal=False, projection=None):
         closed_without_acceptance = bool(papers) and all(Decimal(str(paper.get("remaining_to_ship", "0"))) <= 0 for paper in papers)
     if closed_without_acceptance and state["status"] not in {"ACCEPTED", "CANCEL_ACKNOWLEDGED"}:
         state["status"] = "CLOSED_WITHOUT_ACCEPTANCE"
-    if kind == "SPECIAL":
-        from app.services.carton_special_requests import can_continue
-        live = can_continue(db, row)
-    else:
-        live = True
+    live = kind != "SPECIAL"
     pending = live and state["status"] not in {"ACCEPTED", "CANCEL_ACKNOWLEDGED", "SUPPLIER_ORIGIN", "CLOSED_WITHOUT_ACCEPTANCE", "CLOSED_BY_CANCELLATION"}
     try:
         age_days = (date.fromisoformat(core.now_text()[:10]) - date.fromisoformat(created[:10])).days
@@ -422,20 +418,14 @@ def respond(db, user, payload):
         if evidence.get("fingerprint") != digest:
             raise HTTPException(409, "提交标识已用于其他变更回应")
         return evidence["result"]
-    legacy = payload.source_kind == "SPECIAL"
-    if legacy:
-        special.require_continuation(db, row)
-        if payload.action == "ACCEPT":
-            confirmation = special_confirmation(db, row)
-            current_receipt = confirmation["acceptance_id"] if confirmation["status"] == "ACCEPTED" else None
-            if current_receipt != payload.expected_acceptance_id:
-                raise HTTPException(409, "接单回执已变化，请刷新核对当前接单与承诺交期")
+    if payload.source_kind == "SPECIAL":
+        raise HTTPException(409, "历史纸品变更只供查证，请在当前采购单办理")
     if row.revision != payload.expected_revision:
         raise HTTPException(409, "订单修订已变化，请刷新后重新核对")
     if payload.action != "READ" and row.status == "COMPLETED" and payload.source_kind != "REPLENISHMENT":
         raise HTTPException(409, "此订单已收料完成，仅保留历史回执，不补造供应商接单")
     cancelled = row.status == "CANCELLED" and payload.source_kind != "REPLENISHMENT"
-    if payload.action == "ACCEPT" and not legacy and row.order_kind != "REGULAR" and not cancelled:
+    if payload.action == "ACCEPT" and row.order_kind != "REGULAR" and not cancelled:
         current = _task(db, user, row, version, payload.source_kind)
         if current["status"] == "ACCEPTED":
             raise HTTPException(409, "该版已接单。修改承诺交期请在订单台账核对各行当前版本后整版提交")
@@ -460,23 +450,20 @@ def respond(db, user, payload):
         if payload.promised_date is None:
             raise HTTPException(422, "确认接单须填写承诺交期")
         promise = payload.promised_date.isoformat()
-        if legacy:
-            row.promised_date = promise
+        if payload.source_kind == "REPLENISHMENT":
+            from app.services import carton_replenishment_supplier as replacements
+            source = next((item for item in replacements.sources(db, row) if item["issue_id"] == version.id), None)
+            papers = source["lines"] if source else []
         else:
-            if payload.source_kind == "REPLENISHMENT":
-                from app.services import carton_replenishment_supplier as replacements
-                source = next((item for item in replacements.sources(db, row) if item["issue_id"] == version.id), None)
-                papers = source["lines"] if source else []
-            else:
-                projected = portal.order_out(db, row)
-                papers = projected["lines"]
-            selected = [{"order_line_id": paper["id"], "issue_id": version.id,
-                "expected_revision": paper["commitment_revision"], "promised_date": promise}
-                for paper in papers if Decimal(str(paper["required_quantity"])) > 0]
-            if not selected:
-                raise HTTPException(409, "当前版本没有待执行纸品")
-            portal.accept_lines(db, user, BatchCommitmentSave(factory_id=payload.factory_id, lines=selected),
-                commit=False, resolve_dispute=True)
+            projected = portal.order_out(db, row)
+            papers = projected["lines"]
+        selected = [{"order_line_id": paper["id"], "issue_id": version.id,
+            "expected_revision": paper["commitment_revision"], "promised_date": promise}
+            for paper in papers if Decimal(str(paper["required_quantity"])) > 0]
+        if not selected:
+            raise HTTPException(409, "当前版本没有待执行纸品")
+        portal.accept_lines(db, user, BatchCommitmentSave(factory_id=payload.factory_id, lines=selected),
+            commit=False, resolve_dispute=True)
         record_response(db, user, payload.factory_id, payload.source_kind, version.id, "ACCEPTED", promised_date=promise)
         if payload.source_kind == "REGULAR" and core._purchase_order_snapshot(version).get("order_division_id"):
             core._refresh_order_statuses(db, {row.id}, user)

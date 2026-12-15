@@ -107,6 +107,139 @@ def test_signed_detail_changes_at_zero_difference_and_historical_export(actors):
     assert vendor.get(external+"export.xlsx",params=QUERY | {"scope":"CONFIRMED"}).status_code == 403
 
 
+def test_reopen_signed_month_and_register_late_return(actors):
+    from test_carton_price_corrections_integrated import raw_snapshot, financial_facts
+    source = receive(actors)
+    admin, vendor = actors.supervisor, actors.supplier
+    internal, external = BASE + "/monthly-settlements/", SUPPLIER + "/monthly-settlements/"
+
+    def sign():
+        ok(admin.post(internal + "submit", json=command(read_month(admin, BASE, QUERY))))
+        ok(vendor.post(external + "confirm", json=command(read_month(vendor, SUPPLIER, QUERY))))
+        return read_month(admin, BASE, QUERY)
+
+    first = sign()
+    old = QUERY | {"scope": "CONFIRMED", "version": 1}
+    original = vendor.get(external + "export.xlsx", params=old)
+    assert original.status_code == 200
+    actors.clock["day"] = "2026-10-02"
+    late = dict(factory_id="huaxing", request_id=uuid4().hex, movement_type="OUTBOUND",
+        order_line_id=actors.line_id, location_id=source["location_id"], quantity="2",
+        document_no="LATE-RETURN", reason="补录实际退货交接", issue_kind="RETURN", return_date="2026-09-28")
+    before = raw_snapshot(), financial_facts()
+    blocked = actors.warehouse.post(BASE + "/inventory/movements", json=late)
+    assert blocked.status_code == 409 and "供应商月账" in blocked.text
+    assert admin.post(internal + "submit", json=command(first)).status_code == 409
+    path = internal + "reopen"
+    cmd = command(first) | {"reason": "补录九月退货"}
+    for client in (actors.warehouse, vendor):
+        assert client.post(path, json=cmd).status_code == 403
+    assert admin.post(path, json=cmd | {"factory_id": "huakang-a"}).status_code == 403
+    assert admin.post(path, json=cmd | {"reason": "   短  "}).status_code == 422
+    assert admin.post(path + "?search=x", json=cmd).status_code == 422
+    assert admin.post(path, json=cmd | {"expected_version": 0}).status_code == 409
+    assert admin.post(path, json=cmd | {"source_fingerprint": "0" * 64}).status_code == 409
+    assert first["can_reopen"] and not first["can_submit"]
+    assert not read_month(actors.warehouse, BASE, QUERY)["can_reopen"]
+    opened = ok(admin.post(path, json=cmd))
+    assert opened["status"] == "OPEN" and opened["version"] == 1
+    assert ok(admin.post(path, json=cmd)) == opened
+    assert admin.post(path, json=cmd | {"reason": "不同重开原因"}).status_code == 409
+    assert admin.post(path, json=cmd | {"request_id": uuid4().hex}).status_code == 409
+    work = read_month(admin, BASE, QUERY)
+    assert work["can_submit"] and not work["can_reopen"] and work["reopened_reason"] == cmd["reason"]
+    assert work["latest_confirmed"] == first["latest_confirmed"] and not work["supplier_confirmed_at"]
+    assert "reopened_reason" not in read_month(vendor, SUPPLIER, QUERY)
+    assert before == (raw_snapshot(), financial_facts())
+    second = sign()
+    assert second["confirmed_versions"] == [1, 2] and second["totals"] == first["totals"]
+    assert admin.post(path, json=cmd | {"request_id": uuid4().hex}).status_code == 409
+    ok(admin.post(path, json=command(second) | {"reason": cmd["reason"]}))
+    from test_carton_return_collaboration import detail as return_detail, command as return_action
+    returned = ok(actors.warehouse.post(BASE + "/inventory/movements", json=late), 201)
+    assert not read_month(admin, BASE, QUERY)["can_submit"]
+    return_action(vendor, return_detail(vendor, returned["id"], True), "RECEIVE_AND_PROPOSE_CREDIT",
+                  external=True, quantity="2", unit_price="2", document_no="RET-CREDIT-LATE",
+                  receipt_date="2026-09-29", credit_date="2026-09-29")
+    credit = return_detail(admin, returned["id"])
+    return_action(admin, credit, "CONFIRM_CREDIT", target_event_id=credit["credit"]["id"])
+    third = sign()
+    assert third["confirmed_versions"] == [1, 2, 3]
+    assert Decimal(third["totals"]["net"]) == 16
+    assert vendor.get(external + "export.xlsx", params=old).content == original.content
+
+
+def test_reopen_keeps_settlement_allocations_and_inventory_locks(actors):
+    from test_carton_price_corrections_integrated import opening, settle, pay_action, payables, financial_facts
+    from test_carton_supplier_settlement_api import action
+    source = receive(actors)
+    admin, vendor = actors.supervisor, actors.supplier
+    internal, external = BASE + "/monthly-settlements/", SUPPLIER + "/monthly-settlements/"
+    ok(admin.post(internal + "submit", json=command(read_month(admin, BASE, QUERY))))
+    ok(vendor.post(external + "confirm", json=command(read_month(vendor, SUPPLIER, QUERY))))
+    actors.clock["day"] = "2026-10-02"
+    opening(actors)
+    bill = settle(actors)
+    payment = pay_action(actors, "RECORD_PAYMENT", amount="20", payment_date="2026-10-01",
+                         document_no="REOPEN-PMT", bank_reference="REOPEN-BANK")["changed_record_id"]
+    pay_action(actors, "RECEIVE_PAYMENT", external=True, target_id=payment, decision="CONFIRMED")
+    target = next(row for row in payables(actors)["obligations"] if row["record_id"] == bill["id"])
+    pay_action(actors, "ALLOCATE", source_kind="PAYMENT", source_id=payment,
+               targets=[dict(target_kind="SETTLEMENT", target_id=target["id"], amount="20")])
+    cash = financial_facts()
+    allocations = payables(actors)["allocations"]
+    cmd = command(read_month(admin, BASE, QUERY)) | {"reason": "补录退货并重核"}
+    blocked = admin.post(internal + "reopen", json=cmd)
+    assert blocked.status_code == 409 and "核销" in blocked.text
+    assert payables(actors)["allocations"] == allocations
+    pay_action(actors, "DEALLOCATE", allocation_ids=[row["id"] for row in allocations if row["status"] == "ACTIVE"])
+    assert admin.post(internal + "reopen", json=cmd).status_code == 409
+    ok(action(admin, bill, "reopen", reason=cmd["reason"]))
+    closing = ok(admin.post(BASE + "/closings/generate", json=dict(factory_id="huaxing", period="2026-09")))[0]
+    for status in ("PENDING", "CONFIRMED", "LOCKED"):
+        closing = ok(admin.post(BASE + f"/closings/{closing['id']}/status", json=dict(
+            factory_id="huaxing", expected_revision=closing["revision"], status=status)))
+    ok(admin.post(internal + "reopen", json=cmd))
+    assert financial_facts() == cash
+    blocked = actors.warehouse.post(BASE + "/inventory/movements", json=dict(
+        factory_id="huaxing", request_id=uuid4().hex, movement_type="OUTBOUND",
+        order_line_id=actors.line_id, location_id=source["location_id"], quantity="2",
+        document_no="LOCKED-RETURN", reason="补录实际退货交接", issue_kind="RETURN", return_date="2026-09-28"))
+    assert blocked.status_code == 409 and "库存成本月结已锁账" in blocked.text
+
+
+def test_reopen_rechecks_current_permission_and_historical_lock(actors):
+    from sqlalchemy import select
+    from app.db import SessionLocal
+    from app.models.auth import AuthPermission, AuthUser, AuthUserPermissionOverride
+    from app.models.carton_procurement import CartonAuditEvent
+    from app.services import carton_monthly_settlement as monthly
+
+    admin, vendor = actors.supervisor, actors.supplier
+    internal, external = BASE + "/monthly-settlements/", SUPPLIER + "/monthly-settlements/"
+    ok(admin.post(internal + "submit", json=command(read_month(admin, BASE, QUERY))))
+    ok(vendor.post(external + "confirm", json=command(read_month(vendor, SUPPLIER, QUERY))))
+    work = read_month(admin, BASE, QUERY)
+    cmd = command(work) | {"reason": "核对退货单据"}
+    with SessionLocal() as db:
+        user = db.scalar(select(AuthUser).where(AuthUser.username == "carton_supervisor"))
+        permission = db.scalar(select(AuthPermission).where(AuthPermission.code == "carton_procurement:order_adjust"))
+        db.add(AuthUserPermissionOverride(id="monthly-deny-adjust", user_id=user.id, permission_id=permission.id,
+            effect="deny", factory_id=QUERY["factory_id"], department="*", status="active", reason="主管调整权已撤销"))
+        db.commit()
+    assert not read_month(admin, BASE, QUERY)["can_reopen"]
+    assert admin.post(internal + "reopen", json=cmd).status_code == 403
+    with SessionLocal() as db:
+        db.delete(db.get(AuthUserPermissionOverride, "monthly-deny-adjust"))
+        db.add(CartonAuditEvent(id="OLD-LOCK", factory_id=QUERY["factory_id"], event_type=monthly.LOCK_EVENT,
+            entity_type=monthly.ENTITY, entity_id=monthly.entity_id(work["supplier_id"], QUERY["period"], QUERY["currency"]),
+            actor_user_id="supervisor", created_at="2026-10-01"))
+        db.commit()
+    locked = read_month(admin, BASE, QUERY)
+    assert locked["status"] == "LOCKED" and not locked["can_reopen"]
+    assert admin.post(internal + "reopen", json=cmd).status_code == 409
+
+
 def test_missing_date_only_blocks_related_currency_and_provisional_period(actors):
     receipt = receive(actors)
     from app.db import SessionLocal
@@ -216,6 +349,7 @@ def test_scoped_read_only_account_exports_but_cannot_post_writes(monkeypatch, re
     admin, vendor, reader = actors.supervisor, actors.supplier, actors.warehouse
     ok(admin.post(internal + "submit", json=command(read_month(admin, BASE, QUERY))))
     ok(vendor.post(external + "confirm", json=command(read_month(vendor, SUPPLIER, QUERY))))
+    ok(admin.post(internal + "reopen", json=command(read_month(admin, BASE, QUERY)) | {"reason": "补录签认前的退货"}))
     returned = outbound(actors, "1", kind="RETURN")
     grant_permission_override("warehouse_keeper", "carton_procurement:read", factory_id="huaxing", department="pmc-warehouse")
     with SessionLocal() as db:
@@ -235,6 +369,11 @@ def test_scoped_read_only_account_exports_but_cannot_post_writes(monkeypatch, re
         assert reader.get(internal + "export.xlsx", params=QUERY | params | {"factory_id":"huakang-a"}).status_code == 403
         assert vendor.get(internal + "export.xlsx", params=QUERY | params).status_code == 403
     assert reader.post(internal + "submit", json=command(work)).status_code == 403
+    assert reader.post(internal + "reopen", json=command(work) | {"reason": "越权重开测试"}).status_code == 403
+    for client, factory in ((reader, "huakang-a"), (vendor, "huaxing")):
+        query = QUERY | {"factory_id": factory}
+        assert client.post(internal + "compare", data=query, files={"files": ("a.xls", b"invalid")}).status_code == 403
+        assert client.get(BASE + "/closings/live", params=query).status_code == 403
     price = read_price(actors, batch)
     assert price["allowed_actions"] == []
     price_action(actors, batch, "PROPOSE", current=price, proposed_unit_price="5", document_no="采购核价单",
@@ -249,7 +388,7 @@ def test_scoped_read_only_account_exports_but_cannot_post_writes(monkeypatch, re
 
 def test_monthly_submit_and_export_require_read_despite_finance_permissions(actors):
     from sqlalchemy import select
-    from app.api.carton_procurement import _ensure_permission
+    from app.api.carton_procurement_access import _ensure_permission
     from app.db import SessionLocal
     from app.models.auth import AuthPermission, AuthUser, AuthUserPermissionOverride
     from app.services.auth import authorization_decision, build_auth_context
@@ -272,3 +411,57 @@ def test_monthly_submit_and_export_require_read_despite_finance_permissions(acto
 
     assert admin.post(internal + "submit", json=cmd).status_code == 403
     assert admin.get(internal + "export.xlsx", params=QUERY).status_code == 403
+
+
+def test_cash_refunds_require_reopening_only_the_signed_cash_month(actors):
+    from test_carton_return_collaboration import detail, command as act
+
+    source = receive(actors)
+    admin, vendor = actors.supervisor, actors.supplier
+    internal, external = BASE + "/monthly-settlements/", SUPPLIER + "/monthly-settlements/"
+    october = QUERY | {"period": "2026-10"}
+
+    def sign(query, net):
+        ok(admin.post(internal + "submit", json=command(read_month(admin, BASE, query)) | query))
+        ok(vendor.post(external + "confirm", json=command(read_month(vendor, SUPPLIER, query)) | query))
+        signed = read_month(admin, BASE, query)
+        assert Decimal(signed["totals"]["net"]) == net
+        assert read_month(vendor, SUPPLIER, query)["totals"] == signed["totals"]
+        return signed
+
+    actors.clock["day"] = "2026-10-02"
+    move = ok(actors.warehouse.post(BASE + "/inventory/movements", json=dict(
+        factory_id="huaxing", request_id=uuid4().hex, movement_type="OUTBOUND",
+        order_line_id=actors.line_id, location_id=source["location_id"], quantity="2",
+        document_no="RETURN-CASH", reason="退货核实", issue_kind="RETURN", return_date="2026-09-28")), 201)
+    key = move["id"]
+    act(vendor, detail(vendor, key, True), "RECEIVE_AND_PROPOSE_CREDIT", external=True,
+        quantity="2", unit_price="2", document_no="CREDIT-CASH", receipt_date="2026-09-29", credit_date="2026-09-29")
+    credit = detail(admin, key)
+    act(admin, credit, "CONFIRM_CREDIT", target_event_id=credit["credit"]["id"])
+
+    def declare(day, number, expected=200):
+        return act(vendor, detail(vendor, key, True), "DECLARE_REFUND", external=True,
+                   kind="CASH", amount="1", refund_date=day, document_no=number, expected=expected)[0]
+
+    pending = declare("2026-09-30", "RF-SEP")["refunds"][-1]["id"]
+    september = sign(QUERY, 16)
+    before = detail(admin, key)
+    assert "2026-09" in declare("2026-09-30", "RF-SEP-LATE", 409)["detail"]
+    rejected, _ = act(admin, before, "CONFIRM_REFUND", target_event_id=pending,
+                      confirmation_reference="BANK-SEP", expected=409)
+    assert "2026-09" in rejected["detail"] and detail(admin, key)["revision"] == before["revision"]
+
+    cash = declare("2026-10-01", "RF-OCT")["refunds"][-1]["id"]
+    act(admin, detail(admin, key), "CONFIRM_REFUND", target_event_id=cash, confirmation_reference="BANK-OCT")
+    signed = sign(october, 1)
+    original = vendor.get(external + "export.xlsx", params=october | {"scope": "CONFIRMED", "version": 1})
+    assert original.status_code == 200
+    void = dict(target_event_id=cash, confirmation_reference="BANK-OCT-VOID")
+    rejected, _ = act(admin, detail(admin, key), "VOID", expected=409, **void)
+    assert "2026-10" in rejected["detail"]
+    ok(admin.post(internal + "reopen", json=command(signed) | october | {"reason": "核实现金退款冲销"}))
+    act(admin, detail(admin, key), "VOID", **void)
+    assert Decimal(read_month(admin, BASE, october)["totals"]["net"]) == 0
+    assert read_month(admin, BASE, QUERY)["source_fingerprint"] == september["source_fingerprint"]
+    assert vendor.get(external + "export.xlsx", params=october | {"scope": "CONFIRMED", "version": 1}).content == original.content

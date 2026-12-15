@@ -3,6 +3,8 @@ import json
 import re
 import copy
 
+from app.services import carton_mark_model as model
+
 from app.services import carton_mark_flexible as flow
 
 PROMPT="""阅读箱唛原稿，返回JSON排版选择。只选E开头的原生单元格编号，不抄写或改写业务值；程序按编号取原文。
@@ -36,25 +38,25 @@ def _layouts(data, source):
     """Bind shared layouts to explicit native rows, never to model-provided values."""
     if 'layouts' not in data:return
     layouts=data.pop('layouts')
-    if not isinstance(layouts,list) or not 1<=len(layouts)<=30:raise flow.pilot.PilotError('复用版式数量无效')
+    if not isinstance(layouts,list) or not 1<=len(layouts)<=30:raise model.ReadError('复用版式数量无效')
     by_id={}
     for layout in layouts:
         if not isinstance(layout,dict) or set(layout)-{'id','panels'} or not isinstance(layout.get('id'),str) or layout['id'] in by_id:
-            raise flow.pilot.PilotError('复用版式编号无效或重复')
+            raise model.ReadError('复用版式编号无效或重复')
         by_id[layout['id']]=layout
     cells={c.id:c for c in source['cells']};locations={c.location:c for c in source['cells']}
     rows={r['id']:r for r in source.get('detail_rows',[])};expanded=[]
     from openpyxl.utils.cell import coordinate_to_tuple
     from openpyxl.utils import get_column_letter
     for record in data['records']:
-        if not isinstance(record,dict):raise flow.pilot.PilotError('版式分组格式无效')
+        if not isinstance(record,dict):raise model.ReadError('版式分组格式无效')
         if 'layout_id' not in record:
             expanded.append(record);continue
-        if set(record)-{'layout_id','row_id','row_ids','when_column_id','variant_id'}:raise flow.pilot.PilotError('版式绑定参数无效')
+        if set(record)-{'layout_id','row_id','row_ids','when_column_id','variant_id'}:raise model.ReadError('版式绑定参数无效')
         layout=by_id.get(record['layout_id'])
-        if layout is None:raise flow.pilot.PilotError('引用不存在的复用版式')
+        if layout is None:raise model.ReadError('引用不存在的复用版式')
         keys=record.get('row_ids',[record.get('row_id')])
-        if not isinstance(keys,list) or not 1<=len(keys)<=100:raise flow.pilot.PilotError('明细行绑定数量无效')
+        if not isinstance(keys,list) or not 1<=len(keys)<=100:raise model.ReadError('明细行绑定数量无效')
         for key in keys:
             row=rows.get(key)
             if row is None:
@@ -67,7 +69,7 @@ def _layouts(data, source):
                 selected=[cells.get(i) for p in static for f in p.get('fields',[]) for i in f.get('source_ids',[])]
                 dynamic=any('column_ids' in f for p in static for f in p.get('fields',[])) or any('column_id' in b for p in static for b in p.get('barcodes',[]))
                 if dynamic or any(r['id'].rsplit('!row:',1)[0]==sh for r in rows.values()) or not selected or any(c is None or c.location.rsplit('!',1)[0]!=sh for c in selected):
-                    raise flow.pilot.PilotError('引用不存在的当前明细行')
+                    raise model.ReadError('引用不存在的当前明细行')
                 prior=next((r for r in expanded if r.get('_native_group')==key),None)
                 if prior and not ({p['face'] for p in prior['panels']}&{p['face'] for p in static}):prior['panels']+=static
                 else:expanded.append(dict(panels=static,_native_group=key))
@@ -75,58 +77,58 @@ def _layouts(data, source):
             sheet,number=key.rsplit('!row:',1)
             def column(header_id,optional=False):
                 header=cells.get(header_id)
-                if header is None:raise flow.pilot.PilotError('列绑定引用不存在的表头')
+                if header is None:raise model.ReadError('列绑定引用不存在的表头')
                 sh,coord=header.location.rsplit('!',1);r,col=coordinate_to_tuple(coord)
                 # A native value may name a column, but never supply the value
                 # of a different row: materialization still uses this row only.
                 same_table=any(header.id in other['cell_ids'] and other['header_row']==row['header_row'] and other['id'].rsplit('!row:',1)[0]==sheet for other in rows.values())
-                if sh!=sheet or (r!=row['header_row'] and not same_table):raise flow.pilot.PilotError('列绑定不能跨越当前明细的表头区域')
+                if sh!=sheet or (r!=row['header_row'] and not same_table):raise model.ReadError('列绑定不能跨越当前明细的表头区域')
                 target=locations.get(f'{sheet}!{get_column_letter(col)}{number}')
                 if target is None and optional:return None
-                if target is None or target.id not in row['cell_ids']:raise flow.pilot.PilotError('当前明细列缺少值，不能使用示例替代')
+                if target is None or target.id not in row['cell_ids']:raise model.ReadError('当前明细列缺少值，不能使用示例替代')
                 return target.id
             condition=record.get('when_column_id')
             if condition:
                 target=column(condition,optional=True)
                 if target is None or re.fullmatch(r'0+(?:\.0+)?',cells[target].text.strip()):continue
-                if record.get('variant_id')!=condition:raise flow.pilot.PilotError('DC分组身份必须引用对应的原生表头')
+                if record.get('variant_id')!=condition:raise model.ReadError('DC分组身份必须引用对应的原生表头')
             result=dict(row_id=key,panels=copy.deepcopy(layout['panels']))
             if record.get('variant_id'):result['variant_id']=record['variant_id']
             for panel in result['panels']:
                 for field in panel.get('fields',[]):
                     if 'column_ids' in field:
                         ids=field.pop('column_ids')
-                        if not isinstance(ids,list) or not 1<=len(ids)<=20:raise flow.pilot.PilotError('列引用数量无效')
+                        if not isinstance(ids,list) or not 1<=len(ids)<=20:raise model.ReadError('列引用数量无效')
                         field['source_ids']=field.get('source_ids',[])+[column(h) for h in ids]
                 for bar in panel.get('barcodes',[]):
                     if 'column_id' in bar:bar['source_id']=column(bar.pop('column_id'))
             expanded.append(result)
-            if len(expanded)>100:raise flow.pilot.PilotError('箱唛分组超过100组，请分批处理')
+            if len(expanded)>100:raise model.ReadError('箱唛分组超过100组，请分批处理')
     for record in expanded:record.pop('_native_group',None)
     data['records']=expanded
 
 
 def expand(raw,source):
-    data=json.loads(raw,object_pairs_hook=flow.pilot._unique_object)
-    if not isinstance(data,dict) or not isinstance(data.get("records"),list):raise flow.pilot.PilotError("模型返回格式不完整，原生字段已保留")
+    data=json.loads(raw,object_pairs_hook=model.unique_object)
+    if not isinstance(data,dict) or not isinstance(data.get("records"),list):raise model.ReadError("模型返回格式不完整，原生字段已保留")
     data.pop('uncertainties',None)
     data.pop('template_changes',None)  # Validated separately against this document's notes.
     _layouts(data,source)
     cells={c.id:c for c in source["cells"]}
     def selected(key):
-        if not isinstance(key,str) or key not in cells:raise flow.pilot.PilotError("模型引用不存在的原生单元格")
+        if not isinstance(key,str) or key not in cells:raise model.ReadError("模型引用不存在的原生单元格")
         return dict(source_id=key,value=cells[key].text)
     def materialize(value):
         key=value.get("source_id")
-        if key not in cells:raise flow.pilot.PilotError("模型引用不存在的原生单元格")
-        native=flow.pilot.normalized(cells[key].text);chosen=flow.pilot.normalized(value.get("value",""))
+        if key not in cells:raise model.ReadError("模型引用不存在的原生单元格")
+        native=model.normalized(cells[key].text);chosen=model.normalized(value.get("value",""))
         if not chosen or not re.search(r"(?<!\w)"+re.escape(chosen)+r"(?!\w)",native):value["value"]=cells[key].text
     for record in data.get("records",[]):
-        if not isinstance(record,dict) or not isinstance(record.get("panels"),list):raise flow.pilot.PilotError("模型箱面格式不完整")
+        if not isinstance(record,dict) or not isinstance(record.get("panels"),list):raise model.ReadError("模型箱面格式不完整")
         for panel in record.get("panels",[]):
-            if not isinstance(panel,dict):raise flow.pilot.PilotError("模型箱面格式不完整")
+            if not isinstance(panel,dict):raise model.ReadError("模型箱面格式不完整")
             for field in panel.get("fields",[]):
-                if not isinstance(field,dict):raise flow.pilot.PilotError("模型字段格式不完整")
+                if not isinstance(field,dict):raise model.ReadError("模型字段格式不完整")
                 if "source_ids" in field:
                     field["parts"]=[selected(key) for key in field.pop("source_ids")]
                     key=field.pop("label_id",None);field["label"]=selected(key) if key else None
@@ -157,7 +159,7 @@ def expand(raw,source):
                         slots.sort(key=lambda item:item[0])
                         unit=lambda c:bool(re.fullmatch(r'PCS(?:/CTN)?|KGS?\.?|LBS|CM|MM|INCH(?:ES)?|x|×|/|of',c.text.strip(),re.I))
                         values=[c for _,c in slots if not unit(c)]
-                        if len(values)==len(current) and all(flow.pilot.normalized(c.text)==flow.pilot.normalized(p['value']) for c,p in zip(values,current)):
+                        if len(values)==len(current) and all(model.normalized(c.text)==model.normalized(p['value']) for c,p in zip(values,current)):
                             bindings={c.id:p for c,p in zip(values,current)}
                             field['parts']=[selected(c.id) if unit(c) else bindings[c.id] for _,c in slots]
                     if expected and current:
@@ -173,7 +175,7 @@ def expand(raw,source):
                         used={p['source_id'] for p in restored}
                         field['parts']=restored+[p for p in fixed if p['source_id'] not in used]
             for bar in panel.get("barcodes",[]):
-                if not isinstance(bar,dict):raise flow.pilot.PilotError("模型条码格式不完整")
+                if not isinstance(bar,dict):raise model.ReadError("模型条码格式不完整")
                 if "source_id" in bar:bar["source"]=selected(bar.pop("source_id"))
                 materialize(bar["source"])
                 bar.setdefault("note_ids",[])

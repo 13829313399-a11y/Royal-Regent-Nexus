@@ -4,13 +4,12 @@ import CartonSupplierAssetStatus from '@/components/CartonSupplierAssetStatus.vu
 import CartonReasonQuickPicks from '@/components/CartonReasonQuickPicks.vue'
 import { CARTON_REASON_PRESETS } from '@/features/carton-procurement/reasonPresets'
 import { Button } from '@/components/ui/button'
+import { useCartonMarkAssetUpload } from '@/features/carton-procurement/useCartonMarkAssetUpload'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { checkUploadReceipt, validateUploadFile } from '@/features/carton-procurement/quickUploadQueue'
-import { responseStatus } from '@/features/carton-procurement/quickAssets'
 import { Download, Eye, FileSpreadsheet, FileText, FolderOpen, Image as ImageIcon, RefreshCw, UploadCloud } from '@lucide/vue'
 import { cartonSupplierPortalApi, type SupplierMarkAsset } from '@/api/cartonSupplierPortal'
 import { http } from '@/lib/http'
-import { cartonMarkApi, type CartonMarkAsset, type CartonMarkAssetUploadResult, type CartonMarkBindingTarget, type CartonMarkAssociationTarget } from '@/api/cartonMark'
+import { cartonMarkApi, type CartonMarkAsset, type CartonMarkBindingTarget, type CartonMarkAssociationTarget } from '@/api/cartonMark'
 import { formatBusinessDateTime } from '@/lib/dateTime'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
@@ -141,15 +140,6 @@ function chooseSupplierExcel(asset: CartonMarkAsset, generate = false) {
     else emit('supplierExcel', source)
   }
 }
-const results = ref<CartonMarkAssetUploadResult[]>([])
-const pendingFiles = ref<File[]>([])
-const pendingOptions = ref<import('@/api/cartonMark').CartonMarkUploadOptions[]>([])
-const activeUpload = ref('')
-const outcomeSlots = new Map<string, number>()
-const frozenOptions = new Map<string, import('@/api/cartonMark').CartonMarkUploadOptions>()
-const uploadOwners = computed(() => internalDepartments.filter(department => canQuickAsset(auth, props.factoryId, department, 'manage')))
-const uploadOwner = ref<import('@/api/cartonQuickAssets').AssetDepartment | ''>('')
-const replacement = ref<CartonMarkAsset | null>(null)
 const usageLabels = { UNCLASSIFIED: '待分类', DRAFT: '待打版', PENDING: '待确认', READY: '已确认可用', HISTORY: '历史版本' }
 const usageFilter = ref('ALL')
 const usageOf = (asset: CartonMarkAsset) => asset.workflow?.status || 'UNCLASSIFIED'
@@ -224,12 +214,6 @@ async function saveStatus() {
     if (current === generation) statusError.value = getApiErrorMessage(cause)
   } finally { if (current === generation) busy.value = false }
 }
-function uploadRevision(asset: CartonMarkAsset) {
-  if (!canWrite.value || busy.value || props.managementMode || usageOf(asset) === 'HISTORY' || asset.workflow?.superseded_by_asset_id || asset.photo_group_id || asset.kind === 'text') return
-  replacement.value = asset; pendingFiles.value = []; pendingOptions.value = []; results.value = []; outcomeSlots.clear(); frozenOptions.clear()
-  void nextTick(() => fileInput.value?.click())
-}
-const fileInput = ref<HTMLInputElement | null>(null)
 const sourcePanel = ref<HTMLElement | null>(null)
 const sourceGroup = ref(''), sourceExcelId = ref(''), sourcePdfId = ref('')
 function groupKey(asset: CartonMarkAsset) {
@@ -311,6 +295,15 @@ function contractsLabel(asset: CartonMarkAsset) { return [...new Set(asset.order
 let controller = new AbortController()
 let generation = 0
 let listSequence = 0
+
+const {
+  results, pendingFiles, pendingOptions, activeUpload, uploadOwners, uploadOwner, replacement,
+  fileInput, uploadRevision, selectFiles, upload, chooseFiles, resetUpload,
+} = useCartonMarkAssetUpload({
+  props, canWrite, busy, error, recipients, uploadSharing, uploadSupplierId, addedRevisionIds, usageOf,
+  context: () => ({ generation, signal: controller.signal }),
+  onSaved: async () => { emit('changed'); await refresh() },
+})
 const statuses = { BOUND: '已关联订单', NO_ORDER: '等待订单', UNBOUND: '未关联订单', AMBIGUOUS: '需确认订单' }
 function factoryDisplayName(id: string) { return factoryContexts.find(factory => factory.id === id)?.shortName ?? id }
 const visible = computed(() => entries.value.filter(asset => {
@@ -392,99 +385,6 @@ async function refresh() {
     }
   } finally {
     if (current === generation && sequence === listSequence) loading.value = false
-  }
-}
-
-function selectFiles(files: File[]) {
-  if (frozenOptions.size) { error.value = '请先核对上一件上传结果，再选择新文件。'; return }
-  if (!canWrite.value || busy.value) return
-  if (replacement.value && files.length > 1) { error.value = '每次请选择一个修改稿文件。'; return }
-  pendingFiles.value = files
-  pendingOptions.value = files.map(() => ({ status: replacement.value ? 'PENDING' : 'DRAFT', note: '', request_id: createRandomUuid(),
-    ...(replacement.value ? { previous_asset_id: replacement.value.id,
-      previous_revision: replacement.value.id === props.initialAssetId
-        ? Math.max(replacement.value.revision, props.savedAudienceRevision ?? 0) : replacement.value.revision } : {}) }))
-  results.value = []
-  frozenOptions.clear(); outcomeSlots.clear()
-  error.value = ''
-  if (fileInput.value) fileInput.value.value = ''
-}
-
-async function upload(only?: number) {
-  if (!canWrite.value || busy.value || !pendingFiles.value.length) return
-  const current = generation
-  const factory = props.factoryId
-  const files = [...pendingFiles.value]
-  const options = pendingOptions.value.map(option => ({ ...option }))
-  const selected = only === undefined ? files.map((_, index) => index) : [only]
-  if (!replacement.value && uploadSharing.value === 'SUPPLIER' && !recipients.value.some(row => row.id === uploadSupplierId.value)) {
-    error.value = '请选择共享给哪家供应商，或选择仅内部可见。'; return
-  }
-  if (files.length > 50 || files.reduce((sum, file) => sum + file.size, 0) > 100 * 1024 * 1024) {
-    error.value = '每批最多 50 个文件、合计 100 MB，单个文件最多 20 MB。'
-    return
-  }
-  if (uploadOwners.value.length > 1 && !uploadOwners.value.some(owner => owner === uploadOwner.value) && !replacement.value) {
-    error.value = '请选择本次资料归属部门。'; return
-  }
-  busy.value = true
-  error.value = ''
-  const done = new Set<number>()
-  try {
-    for (const index of selected) {
-      const file = files[index]!
-      const option = options[index]!
-      const key = option.request_id!
-      const body = frozenOptions.get(key) ?? {
-        ...option,
-        ...(!replacement.value ? { sharing_mode: uploadSharing.value,
-          supplier_id: uploadSharing.value === 'SUPPLIER' ? uploadSupplierId.value : undefined,
-          owner_department: uploadOwner.value || uploadOwners.value[0] } : {}),
-      }
-      activeUpload.value = file.name
-      let outcome: Awaited<ReturnType<typeof cartonMarkApi.uploadAssets>>[number] | undefined
-      const validation = validateUploadFile(file)
-      try {
-        if (validation) outcome = { file_name: file.name, status: 'failed', message: validation, asset: null }
-        else [outcome] = await cartonMarkApi.uploadAssets(factory, [file], controller.signal, [body])
-      } catch (cause) {
-        if (current !== generation) return
-        const status = responseStatus(cause)
-        if (status === undefined || status >= 500 || frozenOptions.has(key)) {
-          outcome = await checkUploadReceipt(() => cartonMarkApi.uploadResult(factory, key, controller.signal))
-          if (current !== generation) return
-          if (!outcome) {
-            frozenOptions.set(key, body)
-            error.value = `${file.name} 的保存结果待核对。请重试该件，后面的文件已暂停。`
-            break
-          }
-        } else {
-          outcome = { file_name: file.name, status: 'failed', message: getApiErrorMessage(cause), asset: null }
-        }
-      }
-      if (current !== generation) return
-      if (!outcome) {
-        frozenOptions.set(key, body)
-        error.value = `${file.name} 未返回保存结果，请原样重试该件。`
-        break
-      }
-      frozenOptions.delete(key)
-      const existing = outcomeSlots.get(key)
-      if (existing === undefined) {
-        outcomeSlots.set(key, results.value.length)
-        results.value.push(outcome)
-      } else results.value[existing] = outcome
-      if (outcome.status !== 'failed') {
-        done.add(index)
-        if (props.detailsOnly && outcome.asset) addedRevisionIds.value.push(outcome.asset.id)
-      }
-    }
-    pendingFiles.value = files.filter((_, index) => !done.has(index))
-    pendingOptions.value = options.filter((_, index) => !done.has(index))
-    if (!pendingFiles.value.length) replacement.value = null
-    if (done.size) { emit('changed'); await refresh() }
-  } finally {
-    if (current === generation) { busy.value = false; activeUpload.value = '' }
   }
 }
 
@@ -602,7 +502,6 @@ function previewUrl(asset: CartonMarkAsset) {
   return props.supplier ? cartonSupplierPortalApi.previewMarkAssetUrl(asset.id, asset.factory_id)
     : http.getUri({ url: `/carton-mark/assets/${encodeURIComponent(asset.id)}/document`, params: { factory_id: props.factoryId, preview: true } })
 }
-function chooseFiles() { if (canWrite.value && !busy.value) fileInput.value?.click() }
 watch(busy, value => emit('busy', value), { flush: 'sync' })
 defineExpose({ chooseFiles, refresh })
 watch([() => props.factoryId, () => props.supplierFactories?.join('\0'), () => props.orderId, () => props.supplierIssueId,
@@ -616,7 +515,7 @@ watch([() => props.factoryId, () => props.supplierFactories?.join('\0'), () => p
   supplierSources.value = []
   results.value = []
   pendingFiles.value = []
-  pendingOptions.value = []; replacement.value = null; frozenOptions.clear(); outcomeSlots.clear(); uploadOwner.value = ''; activeUpload.value = ''; closeStatus()
+  resetUpload(); closeStatus()
   recipients.value = []; recipientsError.value = ''; recipientsLoading.value = false; uploadSharing.value = 'SUPPLIER'; uploadSupplierId.value = ''
   sharingAsset.value = null; closeTarget()
   closeBinding(); selectedPhotos.value = [...(props.initialPhotoIds || [])]; allOrders.value = []; gallery.value = []

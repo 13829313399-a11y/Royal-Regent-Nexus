@@ -473,6 +473,8 @@ def act(db, user, payload, *, external=False):
     returned = state["returns"].get(payload.target_id)
     if name == "PROPOSE_OPENING":
         cutoff = day(payload.cutoff_date, "月首切账日期")
+        from app.services.carton_cutover_date import check
+        check(db, factory, cutoff)
         if cutoff[-2:] != "01": raise HTTPException(422, "切账日必须是月首，避免同一月账单与期初重复")
         if opening and opening["active"]:
             if cutoff != opening["active"]["cutoff_date"]: raise HTTPException(409, "已启用切账日期永久固定，不能移动后覆盖既有资金及账单")
@@ -488,6 +490,9 @@ def act(db, user, payload, *, external=False):
         row = opening if name.endswith("OPENING") else fee
         if not row or row["id"] != payload.target_id: raise HTTPException(404, "未找到本账户对应凭证")
         proposal = _proposal_current(db, factory, supplier.id, currency, row)
+        if name == "CONFIRM_OPENING":
+            from app.services.carton_cutover_date import check
+            check(db, factory, proposal["cutoff_date"])
         data["record_id"] = row["id"]
         if name.startswith("REVIEW"):
             if payload.decision is None: raise HTTPException(422, "请明确同意或提出异议")

@@ -155,11 +155,16 @@ def _statement_values(**values):
         raise HTTPException(422, "贷项或现金金额超过月结凭证允许的位数或精度，请核实真实凭证") from exc
 
 
-def _period_open(db, movement, supplier, day=None):
+def _period_open(db, movement, supplier, day=None, *, supporting_document=False):
+    from app.services import carton_monthly_settlement as monthly
     from app.services.carton_supplier_settlement import ensure_open
     current = dates.state(db, movement)
     period = (day or current["return_date"] or current["posting_date"])[:7]
     ensure_open(db, movement.factory_id, supplier, period)
+    # The bilateral ledger uses the actual return month or cash arrival month.
+    # A signature or credit document date alone does not post to that month.
+    if not supporting_document:
+        monthly.ensure_return_month_open(db, movement.factory_id, supplier, period, core.normalize_currency(movement.currency))
 
 
 def _untouched_return(counts, active_credits):
@@ -414,7 +419,7 @@ def act(db, user, identifier, payload, *, external=False):
             data = {"supplier_id": supplier, "date_fingerprint": current["fingerprint"],
                     **_credit_values(payload, quantity, totals)}
             for period in {receipt_data["receipt_date"][:7], data["credit_date"][:7]} - {current["return_date"][:7]}:
-                _period_open(db, movement, supplier, period)
+                _period_open(db, movement, supplier, period, supporting_document=True)
     elif name == "PROPOSE_CREDIT":
         if counts["RECEIVE"] != quantity or counts["DISPUTE"]:
             raise HTTPException(409, "尚有未签收或异议数量，不能核定整笔退货贷项")

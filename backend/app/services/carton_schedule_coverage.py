@@ -119,11 +119,13 @@ def customer_of(data):
 
 
 def require_current_version(db, factory, profile):
-    if not profile.get("as_of_date"):
-        return
     code = profile["customer_code"]
     active = [entry for entry in batches(db, factory) if entry["batch"].status != "REJECTED" and customer_of(entry["summary"]) == code]
     declared = [entry["summary"]["schedule_coverage"] for entry in active if summary_object(entry["summary"], "schedule_coverage").get("scope_mode") in {"FULL", "INCREMENTAL"}]
+    # Identical historical uploads have already returned their original batch.
+    # A new undated upload must not displace a customer's dated evidence.
+    if declared and not profile.get("as_of_date"):
+        raise HTTPException(409, "该客户已有注明版本的有效排期，请确认业务排期日期后再导入新文件")
     if declared and profile["as_of_date"] < max(item["as_of_date"] for item in declared):
         raise HTTPException(409, "此排期版本早于该客户最新有效声明，不能用迟到旧文件覆盖当前排期")
 

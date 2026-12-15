@@ -100,7 +100,7 @@ def legacy_conversion(db, order, body):
 
 def authorize(db, user, factory):
     from app.services.carton_special_requests import locked_actor
-    from app.api.carton_procurement import _ensure_permission, _ensure_order_adjustment_permission
+    from app.api.carton_procurement_access import _ensure_permission, _ensure_order_adjustment_permission
     user = locked_actor(db, user, factory)
     _ensure_permission(db, user, "carton_procurement:order_write", factory)
     _ensure_order_adjustment_permission(db, user, factory)

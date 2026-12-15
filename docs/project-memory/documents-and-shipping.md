@@ -17,6 +17,8 @@
 <a id="marks-invoice"></a>
 ## 箱唛与印尼发票核对
 
+箱唛库保留客户原件、工作表范围、文件指纹、版本和放行身份。把订单或排期与模板关联之前要按授权核对客户及明确的业务来源。供应商、仓库、QC 和客户可见的资料依各自范围。东康制版使用通用原稿读稿、Excel 原样导出或按订单保存的通用客户模板。读稿连接独立于历史制版素材；已有专版生成记录和对应原件继续按原权限查阅。
+
 箱唛的[订单与资料合同](../business/纸箱模块业务逻辑说明书.md)、[资料工作区](../../src/views/CartonMarkWorkspaceView.vue)、[核验 API](../../backend/app/api/carton_mark.py)、[模板模型](../../backend/app/models/carton_mark.py)、[QC 证据迁移](../../backend/alembic/versions/20261010_0153_carton_mark_qc_evidence.py)及[回归](../../backend/tests/test_carton_mark_api.py)用于核对厂区、客户、资料权限、原件指纹、工作表、精确版本及放行身份。供应商提交与内部 QC 放行分别验证。
 印尼发票是独立文件工具，只处理约定版式的 Faith Jet 与 RRI 原单。[页面](../../src/views/IndonesiaInvoiceReconciliationView.vue)、[API](../../backend/app/api/indonesia_invoice.py)、[Schema](../../backend/app/schemas/indonesia_invoice.py)、[处理服务](../../backend/app/services/indonesia_invoice.py)、[文件回归](../../backend/tests/test_indonesia_invoice_service.py)。
 

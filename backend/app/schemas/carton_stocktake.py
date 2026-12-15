@@ -1,3 +1,4 @@
+from datetime import date
 from decimal import Decimal
 from typing import Literal
 
@@ -22,12 +23,21 @@ class StocktakeAction(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     factory_id: str = Field(min_length=1, max_length=64)
     expected_revision: int = Field(ge=1)
-    action: Literal["SAVE", "SUBMIT", "APPROVE", "CONFIRM", "RETURN", "CANCEL"]
+    action: Literal["SAVE", "AUTO_SUBMIT", "SUBMIT", "APPROVE", "CONFIRM", "RETURN", "CANCEL", "TRANSFER"]
+    assignee_id: str = Field(default="", max_length=128)
+    posting_date: date | None = None
     posting_confirmed: bool = False
     ledger_token: str = Field(default="", max_length=64)
     cutoff_acknowledged: bool = False
     lines: list[StocktakeCount] = Field(default_factory=list, max_length=500)
     reason: str = Field(default="", max_length=1000)
+
+
+class PostedStocktakeReview(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    factory_id: str = Field(min_length=1, max_length=64)
+    expected_revision: int = Field(ge=1)
+    conclusion: str = Field(min_length=1, max_length=4000)
 
 
 class StocktakePolicyUpdate(BaseModel):

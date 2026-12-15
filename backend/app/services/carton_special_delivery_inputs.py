@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from app.models.carton_customer_assignment import CartonCustomerAssignment
 from app.models.carton_procurement import CartonClosing, CartonCustomer, CartonInventoryMovement, CartonReceipt, CartonReceiptLine
-from app.models.carton_special_requests import (SpecialAttachment, SpecialContinuation, SpecialLine, SpecialMessage,
+from app.models.carton_special_requests import (SpecialAttachment, SpecialLine, SpecialMessage,
     SpecialReceiptLink, SpecialRequest, SpecialShipment, SpecialShipmentLine, SpecialVersion)
 from app.services.carton_supplier_read_inputs import batches
 
@@ -94,7 +94,7 @@ def request_inputs(db, factory, vendor, identifiers, *, external):
     if not identifiers:
         return {}
     result = {key: {"row": None, "authorized_vendor": vendor} for key in identifiers}
-    rows, confirmations, members = {}, {}, set()
+    rows, confirmations = {}, {}
     grouped = defaultdict(lambda: defaultdict(list))
     for part in batches(sorted(identifiers)):
         query = select(SpecialRequest).where(SpecialRequest.factory_id == factory, SpecialRequest.id.in_(part))
@@ -106,8 +106,6 @@ def request_inputs(db, factory, vendor, identifiers, *, external):
         keys = [row.id for row in own]
         if not keys:
             continue
-        members.update(db.scalars(select(SpecialContinuation.request_id).where(SpecialContinuation.factory_id == factory,
-            SpecialContinuation.request_id.in_(keys))))
         for key, model, order in [
             ("lines", SpecialLine, (SpecialLine.line_no,)), ("attachments", SpecialAttachment, (SpecialAttachment.version,)),
             ("versions", SpecialVersion, (SpecialVersion.revision,)), ("messages", SpecialMessage, (SpecialMessage.created_at, SpecialMessage.id)),
@@ -134,7 +132,7 @@ def request_inputs(db, factory, vendor, identifiers, *, external):
     for key, row in rows.items():
         own = grouped[key]
         result[key].update({field: own[field] for field in ("lines", "attachments", "messages", "versions", "shipments")})
-        result[key].update(row=row, member=key in members, confirmation=confirmations[key], groups=groups,
+        result[key].update(row=row, confirmation=confirmations[key], groups=groups,
             deleted=any(v.action == "DELETED" for v in own["versions"]), price_links=price_links,
             stock=stock, closed=closed[key], counts=count_evidence(shipped[key], linked[key], closed[key]),
             assignees=assignees[row.customer_code.strip().upper()], **receipt_info)

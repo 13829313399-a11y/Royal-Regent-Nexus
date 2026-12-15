@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from openpyxl.utils.cell import coordinate_to_tuple
 
-from app.services.carton_mark_ai_pilot import Evidence
+from app.services.carton_mark_model import Evidence
 
 
 def structure(source):

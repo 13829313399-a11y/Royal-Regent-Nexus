@@ -93,6 +93,20 @@ def test_daily_balances_carry_full_history_without_mixing_units(db):
         assert row.ending_quantity == row.opening_quantity + row.inbound_quantity - row.outbound_quantity + row.adjustment_quantity
 
 
+def test_cutover_reversal_preserves_prior_month_end_in_both_reports(db):
+    opening = dict(source_type="HISTORY_INVENTORY", movement_type="ADJUSTMENT")
+    seed(db, movement("CIM-OPEN-a", "10", unit_price=D(2), **opening),
+         movement("CIM-OPEN-b", "20", unit_price=D(3), **opening),
+         movement("rev", "-10", at="2026-10-15T09:00:00+08:00", movement_type="REVERSAL",
+                  source_type="REVERSAL", reversal_of_movement_id="CIM-OPEN-a", unit_price=D(2)))
+    prior = inventory_report(db, "huaxing", date_to="2026-09-30")
+    current = inventory_report(db, "huaxing", date_from="2026-10-01", date_to="2026-10-31")
+    for previous, row in [(prior.rows[0], current.rows[0]), (prior.order_rows[0], current.order_rows[0])]:
+        assert previous.ending_quantity == row.opening_quantity == 30
+        assert (row.adjustment_quantity, row.ending_quantity) == (-10, 20)
+    assert current.movements[0].flow_category == "ADJUSTMENT"
+
+
 def test_reversals_keep_original_receipt_and_signed_categories_on_reversal_day(db):
     seed(db, movement("receipt", "10", source_type="RECEIPT"),
          movement("issue", "-2", at="2026-09-02T09:00:00+08:00"),
@@ -272,7 +286,10 @@ def test_zero_posting_orders_filter_by_placement_date_search_and_factory(db):
 def test_report_route_requires_scoped_read_and_preserves_decimal_wire_values(db, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from app.api import carton_procurement as api
+    from app.api import carton_procurement_access as access
+    from app.api.carton_procurement import router
+    from app.db import get_db
+    from app.services.auth import get_current_user
 
     seed(db, movement("allowed", "0.125"), movement("foreign", "500", factory_id="huadeng"))
     checks = []
@@ -284,12 +301,12 @@ def test_report_route_requires_scoped_read_and_preserves_decimal_wire_values(db,
     def deny(*args):
         raise HTTPException(status_code=403, detail="当前用户没有该工厂读取权限")
 
-    monkeypatch.setattr(api, "has_permission_in_scope", has_scope)
-    monkeypatch.setattr(api, "ensure_permission_in_scope", deny)
+    monkeypatch.setattr(access, "has_permission_in_scope", has_scope)
+    monkeypatch.setattr(access, "ensure_permission_in_scope", deny)
     app = FastAPI()
-    app.include_router(api.router)
-    app.dependency_overrides[api.get_db] = lambda: db
-    app.dependency_overrides[api.get_current_user] = lambda: object()
+    app.include_router(router)
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: object()
     with TestClient(app) as client:
         response = client.get("/api/carton-procurement/inventory/report", params={"factory_id": "huaxing"})
         assert response.status_code == 200, response.text

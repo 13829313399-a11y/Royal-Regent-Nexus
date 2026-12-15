@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useMonthlyReturnContext, type MonthlyReturnContext } from '@/features/carton-procurement/monthlyReturn'
 import CartonPrintSplitInfo from '@/components/CartonPrintSplitInfo.vue'
 import CartonSupplierPurchaseOrders from '@/components/CartonSupplierPurchaseOrders.vue'
 import CartonOrderDetailContent from '@/components/CartonOrderDetailContent.vue'
@@ -261,14 +262,21 @@ function openPriceCorrection(factory = '', line = '') {
 }
 watch(() => route.query.receipt_line_id || route.query.price_correction, value => { if (typeof value === 'string' && value) openPriceCorrection(typeof route.query.factory === 'string' ? route.query.factory : '', value === 'workspace' ? '' : value) }, { immediate: true })
 watch(() => route.query.settlement_view, value => { settlementView.value = value === 'returns' ? 'RETURNS' : value === 'payables' ? 'PAYABLES' : 'MONTHLY'; if (value === 'returns' || value === 'payables') activeTab.value = 'settlements' }, { immediate: true })
+function closeReturnSource() {
+  clearReturnContext()
+  monthlyReturnSource.value = null
+}
 function selectSettlementView(value: 'RETURNS' | 'PAYABLES' | 'MONTHLY') {
+  if (value !== 'MONTHLY') clearReturnContext()
   monthlyReturnSource.value = null
   settlementView.value = value; activeTab.value = 'settlements'
   void router.replace({ query: { ...route.query, settlement_view: value === 'MONTHLY' ? undefined : value.toLowerCase() } })
 }
-function openMonthlyReturn(factory: string, id: string, refundId?: string) {
+function openMonthlyReturn(factory: string, id: string, refundId?: string, context?: MonthlyReturnContext) {
   if (!memberships.value.some(row => row.factory_id === factory)) return
   selectSettlementView('RETURNS')
+  monthlyFactory.value = factory
+  returnContext.value = context
   monthlyReturnSource.value = { factory, id, refundId }
 }
 watch([activeTab, settlementView], ([tab, view]) => {
@@ -437,6 +445,15 @@ const importContext = computed(() => JSON.stringify([
   auth.currentUser?.identity?.effective_context_key, auth.currentUser?.identity?.employment_epoch,
   canEdit.value, canApprove.value, auth.can('carton_supplier:read', '*', '*'),
 ]))
+const { returnContext, clearReturnContext } = useMonthlyReturnContext([
+  importContext, activeTab, monthlyFactory, monthlyPeriod, monthlyCurrency,
+  () => settlementView.value === 'PAYABLES',
+])
+watch(() => memberships.value.some(row => row.factory_id === monthlyFactory.value), available => {
+  if (available) return
+  closeReturnSource()
+  monthlySearch.value = ''
+}, { flush: 'sync' })
 watch(importContext, () => {
   workspaceController.abort(); workspaceController = new AbortController(); workspaceStates.value = {}; lastReadStarted = 0
   auxiliaryController.abort(); auxiliaryController = new AbortController(); auxiliaryGeneration++; auxiliaryLoading = false
@@ -725,6 +742,7 @@ function orderStage(order: PortalOrder) {
   if (order.status === 'CANCELLED') return 'CANCELLED'
   if (order.status === 'COMPLETED') return 'COMPLETED'
   if (order.lines.some(line => Number(line.in_transit_quantity) > 0)) return 'RECEIPT_PENDING'
+  if (order.opening_cutoff && !order.lines.some(line => line.accepted)) return 'OPENING'
   if (order.lines.some(needsAcceptance)) return 'PENDING_ACCEPTANCE'
   if (order.status === 'PARTIALLY_RECEIVED' && regularAwaitingShipment(order)) return 'WAITING_SHIPMENT'
   return 'ACCEPTED'
@@ -738,7 +756,7 @@ function progressLines(order: PortalOrder) {
 }
 function orderStatus(order: PortalOrder) {
   const labels: Record<string, string> = {
-    CANCELLED: '已取消', COMPLETED: '已完成', PENDING_ISSUE: '变更待生成',
+    CANCELLED: '已取消', COMPLETED: '已完成', PENDING_ISSUE: '变更待生成', OPENING: '期初原单 · 待续收',
     RECEIPT_PENDING: '待仓库验收', PENDING_ACCEPTANCE: '待接单', WAITING_SHIPMENT: '待送货', ACCEPTED: '已确认接单',
   }
   return labels[orderStage(order)]
@@ -1776,7 +1794,7 @@ async function confirmDeliveryImport() {
               </section>
             </div>
           </section>
-        <div :inert="detailDocumentPinned || mergedDocumentsOpen ? true : undefined" class="grid grid-cols-2 gap-2 lg:grid-cols-4" aria-label="供应商工作统计">
+        <div v-if="activeTab !== 'settlements' || settlementView !== 'MONTHLY'" :inert="detailDocumentPinned || mergedDocumentsOpen ? true : undefined" class="grid grid-cols-2 gap-2 lg:grid-cols-4" aria-label="供应商工作统计">
           <div class="rounded-xl border bg-white px-4 py-2"><p class="text-xs text-slate-500">已发送订单</p><p class="text-xl font-bold">{{ orderCount(orders.length + specialRequests.length) }} <span class="text-xs font-normal">张</span></p></div>
           <div class="rounded-xl border bg-white px-4 py-2"><p class="text-xs text-slate-500">待接单</p><p class="text-xl font-bold text-teal-700">{{ orderCount(workCounts.acceptance) }} <span class="text-xs font-normal">张订单</span></p></div>
             <button type="button" class="rounded-xl border bg-white px-4 py-2 text-left hover:border-teal-400" @click="openPendingShipments"><p class="text-xs text-slate-500">待发货</p><p class="text-xl font-bold text-teal-700">{{ orderCount(workCounts.shipment) }} <span class="text-xs font-normal">张订单</span></p></button>
@@ -1796,10 +1814,12 @@ async function confirmDeliveryImport() {
           </nav>
           <CartonSettlementOverview v-if="settlementView === 'MONTHLY'" supplier :factories="memberships" v-model:search="monthlySearch"
             v-model:selected-factory="monthlyFactory" v-model:period="monthlyPeriod" v-model:currency="monthlyCurrency"
-            :viewer-key="importContext" :refresh-key="monthlyRefreshKey" :read-only="!!membershipReadError" @open-return="openMonthlyReturn" />
+            :viewer-key="importContext" :refresh-key="monthlyRefreshKey" :read-only="!!membershipReadError" :return-context="returnContext"
+            @return-restored="clearReturnContext" @open-return="openMonthlyReturn" />
           <CartonSupplierReturns v-else-if="settlementView === 'RETURNS'" :factories="monthlyReturnSource ? undefined : serviceFactories"
             :factory-id="monthlyReturnSource?.factory" :viewer-key="importContext" v-model:search="returnSearch"
-            :source-id="monthlyReturnSource?.id" :refund-id="monthlyReturnSource?.refundId" @close-source="monthlyReturnSource = null" />
+            :source-id="monthlyReturnSource?.id" :refund-id="monthlyReturnSource?.refundId" :from-monthly="!!returnContext"
+            @return-monthly="selectSettlementView('MONTHLY')" @close-source="closeReturnSource" />
           <template v-else>
             <button type="button" class="carton-workspace-button" @click="selectSettlementView('MONTHLY')">返回本月对账</button>
             <CartonPayables :factories="memberships" :viewer-key="importContext" v-model:search="payablesSearch" />
@@ -1812,7 +1832,7 @@ async function confirmDeliveryImport() {
               <label v-if="serviceFactories.length > 1">厂区<select v-model="factoryFilter" aria-label="供应商订单厂区筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold text-slate-700"><option value="">全部厂区</option><option v-for="item in serviceFactories" :key="item.factory_id" :value="item.factory_id">{{ factoryDisplayName(item.factory_id) }} · {{ item.supplier_name }}</option></select></label>
               <label >类型<select v-model="orderKind" aria-label="供应商订单类型筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="ALL">全部类型</option><option value="PURCHASE">正单</option><option value="SAMPLE">样板单</option><option value="WORKSHOP_MISC">车间杂单</option><option value="SUPPLIER_GIFT">供应商赠送</option></select></label>
               <label >客户<select v-model="customerFilter" aria-label="供应商订单客户筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="">全部客户</option><option v-for="name in customers" :key="name" :value="name">{{ name }}</option></select></label>
-              <label >状态<select v-model="statusFilter" aria-label="供应商订单状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="ALL">全部状态</option><option value="PENDING_ACCEPTANCE">待接单</option><option value="WAITING_SHIPMENT">待发货</option><option value="ACCEPTED">已确认接单</option><option value="PARTIALLY_RECEIVED">部分收料</option><option value="RECEIPT_PENDING">待仓库验收</option><option value="COMPLETED">已完成</option><option value="CANCELLED">已取消</option><option value="PENDING_ISSUE">变更待生成</option></select></label>
+              <label >状态<select v-model="statusFilter" aria-label="供应商订单状态筛选" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="ALL">全部状态</option><option v-if="orders.some(order => order.opening_cutoff)" value="OPENING">期初原单 · 待续收</option><option value="PENDING_ACCEPTANCE">待接单</option><option value="WAITING_SHIPMENT">待发货</option><option value="ACCEPTED">已确认接单</option><option value="PARTIALLY_RECEIVED">部分收料</option><option value="RECEIPT_PENDING">待仓库验收</option><option value="COMPLETED">已完成</option><option value="CANCELLED">已取消</option><option value="PENDING_ISSUE">变更待生成</option></select></label>
               <template #more>
                 <label class="flex items-center gap-1 text-xs text-slate-600">起始日期<input v-model="orderDateFrom" type="date" aria-label="下单日期开始" :max="orderDateTo || undefined" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
                 <label class="flex items-center gap-1 text-xs text-slate-600">至<input v-model="orderDateTo" type="date" aria-label="下单日期结束" :min="orderDateFrom || undefined" class="h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs"></label>
@@ -1868,7 +1888,7 @@ async function confirmDeliveryImport() {
               <div v-if="detailPinned" data-testid="supplier-order-marks"><CartonQuickAssetLibrary :factory-id="detailOrder.factory_id" audience="supplier" :document-context="mainDocument(detailOrder)" /></div>
               <CartonSupplierPurchaseOrders v-if="purchaseSelection" :key="purchaseSelection.factoryId + purchaseSelection.orderNo" :factory-id="purchaseSelection.factoryId" :order-no="purchaseSelection.orderNo" @close="purchaseSelection = null" />
             </template>
-            <CartonSpecialRequests v-else-if="specialSelection" :key="specialSelection.factoryId + ':' + specialSelection.id + ':' + detailPinned" :factory-id="specialSelection.factoryId" :viewer-key="importContext" supplier mode="detail" :request-id="detailPinned ? specialSelection.id : undefined" :preview-request="detailPinned ? undefined : detailSpecial || undefined" @changed="loadSpecialRequests" />
+            <CartonSpecialRequests v-else-if="specialSelection" :key="specialSelection.factoryId + ':' + specialSelection.id + ':' + detailPinned" :factory-id="specialSelection.factoryId" :viewer-key="importContext" supplier mode="detail" :request-id="detailPinned ? specialSelection.id : undefined" :preview-request="detailPinned ? undefined : detailSpecial || undefined" />
             <template v-if="detailOrder" #footer><Button type="button" @click="openDetailPurchase">查看采购单</Button></template>
           </CartonOrderDetailDialog>
 

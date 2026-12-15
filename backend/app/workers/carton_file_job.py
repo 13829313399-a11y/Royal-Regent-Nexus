@@ -50,6 +50,9 @@ def main():
             elif operation == "order_import_read":
                 from app.services.carton_order_import_file import read
                 value = read(*args)
+            elif operation == "opening_purchases":
+                from app.services.carton_opening_purchase_file import read_file
+                value = read_file(*args)
             elif operation == "issue_photo":
                 from app.services.carton_issue_photo import read_issue_photo
                 value = read_issue_photo(*args)

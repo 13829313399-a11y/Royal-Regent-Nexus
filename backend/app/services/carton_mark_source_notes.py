@@ -6,7 +6,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
-from app.services import carton_mark_ai_pilot as pilot
+from app.services import carton_mark_model as model
 from app.services.carton_mark import extract_excel_document_items
 
 MAX_REVIEW_SOURCE_NOTES = 2500
@@ -38,12 +38,12 @@ def collect(filename, content, extracted=None,worksheets=None,*,extended=False):
                             notes.append((f"{sheet.title}!{cell.coordinate}/comment", cell.comment.text))
         finally:
             book.close()
-    unique = list(dict.fromkeys((location, pilot.normalized(text)) for location, text in notes if text.strip()))
+    unique = list(dict.fromkeys((location, model.normalized(text)) for location, text in notes if text.strip()))
     count_limit = MAX_REVIEW_SOURCE_NOTES if extended else 50
     character_limit = MAX_REVIEW_NOTE_CHARACTERS if extended else 16000
     if len(unique) > count_limit or any(len(text) > 4000 for _, text in unique) or sum(len(t) for _, t in unique) > character_limit:
         if extended:
-            raise pilot.PilotError(f"所选工作表备注超过{count_limit}条、{character_limit}字或单条4000字，请缩小工作表范围；未调用API")
-        raise pilot.PilotError("制版备注过多，请整理到单份原稿后重试")
-    return [pilot.Evidence(id=f"N{i+1}", kind="current_note", location=location, text=text)
+            raise model.ReadError(f"所选工作表备注超过{count_limit}条、{character_limit}字或单条4000字，请缩小工作表范围；未调用API")
+        raise model.ReadError("制版备注过多，请整理到单份原稿后重试")
+    return [model.Evidence(id=f"N{i+1}", kind="current_note", location=location, text=text)
             for i, (location, text) in enumerate(unique)], image_count

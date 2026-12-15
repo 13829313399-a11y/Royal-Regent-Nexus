@@ -5,18 +5,17 @@ import { getApiErrorMessage } from '@/lib/http'
 const props = defineProps<{ factory: string; order: SupplierMarkUploadOrder; current: SupplierMarkLayout | null }>()
 const emit = defineEmits<{ saved: [layout: SupplierMarkLayout]; close: [] }>()
 const name = ref(props.current?.name ?? props.order.customer_name + '箱唛')
-const config = ref<MarkLayoutConfig>(props.current ? { frame_style: 'plain', series: 'standard', ...JSON.parse(JSON.stringify(props.current.config)) } : {
+const config = ref<MarkLayoutConfig>(props.current ? { frame_style: 'plain', ...JSON.parse(JSON.stringify(props.current.config)), series: 'standard', ...(props.current.config.series === 'zuru' ? { barcode: 'Code128' } : {}), front_artwork_region: null, side_artwork_region: null, origin_artwork_region: null } : {
   mode: 'front_side', paper: 'A4', font: 'Helvetica', font_size: 11, front_percent: 55, front_copies: 2, side_copies: 2,
   frame_style: 'original_red', series: 'standard',
   barcode: 'Code128', side_address: '', instructions: '', reference_page: 0, logo_region: null, stamp_region: null, field_cells: {},
 })
 const file = ref<File | null>(null), preview = ref<MarkLayoutPreview | null>(null), error = ref(''), busy = ref(false)
-type ArtworkKey = 'logo_region' | 'stamp_region' | 'front_artwork_region' | 'side_artwork_region' | 'origin_artwork_region'
+type ArtworkKey = 'logo_region' | 'stamp_region'
 const image = ref<HTMLImageElement | null>(null), selecting = ref<ArtworkKey | null>(null)
-const artworkKeys: ArtworkKey[] = ['logo_region', 'stamp_region', 'front_artwork_region', 'side_artwork_region', 'origin_artwork_region']
+const artworkKeys: ArtworkKey[] = ['logo_region', 'stamp_region']
 const artworkSelections = computed(() => artworkKeys.map(key => ({ key, region: config.value[key] })))
 function clearArtwork() { for (const key of artworkKeys) config.value[key] = null }
-function changeSeries() { if (config.value.series === 'zuru') { config.value.font = 'ArialNarrowBold'; config.value.barcode = 'none' } }
 async function importSettings(event: Event) {
   const settings = (event.target as HTMLInputElement).files?.[0]
   if (!settings || busy.value) return
@@ -27,6 +26,7 @@ async function importSettings(event: Event) {
     if (!active || token !== revision) return
     const allowed = ['series', 'mode', 'frame_style', 'paper', 'font', 'font_size', 'front_percent', 'front_copies', 'side_copies', 'barcode', 'side_address', 'instructions', 'reference_page', ...artworkKeys, 'field_cells']
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !allowed.includes(key)) || !['front_side', 'front_only', 'separate_pages'].includes(value.mode)) throw new Error('模板设置格式无效；不能包含订单、厂区或客户身份字段。')
+    if (value.series && value.series !== 'standard') throw new Error('此历史版式已退役，请设置通用模板。')
     if ('field_cells' in value && (!value.field_cells || typeof value.field_cells !== 'object' || Array.isArray(value.field_cells) ||
       Object.entries(value.field_cells).some(([key, cell]) => !fields.some(field => field.key === key) || typeof cell !== 'string' || (cell.trim() !== '' && !/^[A-Za-z]{1,3}[1-9][0-9]{0,4}$/.test(cell.trim()))))) throw new Error('字段位置设置无效，请填写支持的字段和 Excel 单元格，如 C15。')
     for (const key of artworkKeys) {
@@ -111,24 +111,23 @@ onBeforeUnmount(() => { active = false; revision++; controller.abort() })
       <label class="text-sm">框线样式<select v-model="config.frame_style" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"><option value="original_red">原版红框（带折边线）</option><option value="plain">普通黑框</option></select></label>
       <label class="text-sm">字体<select v-model="config.font" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"><option value="Helvetica">Arial 风格</option><option value="Courier">等宽字体</option><option value="ArialNarrow">Arial Narrow 窄体</option><option value="ArialNarrowBold">Arial Narrow 窄体粗字</option></select></label>
       <label class="text-sm">字号<input v-model.number="config.font_size" type="number" min="7" max="16" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"></label>
-      <label v-if="config.series !== 'zuru'" class="text-sm">条码<select v-model="config.barcode" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"><option>Code128</option><option>ITF14</option><option value="none">无需条码</option></select></label>
+      <label class="text-sm">条码<select v-model="config.barcode" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"><option>Code128</option><option>ITF14</option><option value="none">无需条码</option></select></label>
       <label v-if="config.mode === 'front_side'" class="text-sm">正唛宽度占比 %<input v-model.number="config.front_percent" type="number" min="40" max="60" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"></label>
       <label class="text-sm">正唛面数<input v-model.number="config.front_copies" type="number" min="1" max="4" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"></label>
       <label v-if="config.mode !== 'front_only'" class="text-sm">侧唛面数<input v-model.number="config.side_copies" type="number" min="1" max="4" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"></label>
-      <label class="text-sm">版式系列<select v-model="config.series" aria-label="客户版式系列" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2" @change="changeSeries"><option value="standard">通用表格</option><option value="zuru">ZURU（FTC / Zumiez / ESAL / ARCHIBRAND / ANKO / Hy-Vee）</option></select></label>
     </div>
-    <p v-if="config.series === 'zuru'" class="mt-2 text-xs text-slate-600">按 Excel 的箱唛块自动识别版式和货号。ARCHIBRAND 正侧唛按同一货号配对，ANKO 保留 SSCC 贴标预留示意。Hy-Vee 按外箱数据表重生成外箱和单品条码，正侧唛并排使用 A3，或选择 A4 分别两页。其他版式条码按原稿显示号码；ESAL 图案及阿拉伯文字需从确认稿分别选取固定内容。实际印刷尺寸需确认。</p>
     <div class="mt-3 grid gap-3 sm:grid-cols-2"><label class="text-sm">客户固定侧唛地址<textarea v-model="config.side_address" rows="3" maxlength="500" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2" placeholder="从历史稿确认后保存"></textarea></label><label class="text-sm">固定制作说明<textarea v-model="config.instructions" rows="3" maxlength="500" :disabled="busy" class="mt-1 w-full rounded border bg-white p-2"></textarea></label></div>
-    <details v-if="config.series !== 'zuru'" class="mt-3 text-sm"><summary class="cursor-pointer">Excel 字段位置（自动识别不适用时设置）</summary><p class="my-2 text-xs text-slate-500">填写单元格，如 C15。留空按字段名称识别，每张可见工作表使用相同位置。</p><div class="grid grid-cols-2 gap-2 sm:grid-cols-4"><label v-for="field in fields" :key="field.key">{{ field.title }}<input v-model="config.field_cells[field.key]" :disabled="busy" placeholder="自动识别" class="mt-1 w-full rounded border bg-white p-2"></label></div></details>
+    <details class="mt-3 text-sm"><summary class="cursor-pointer">Excel 字段位置（自动识别不适用时设置）</summary><p class="my-2 text-xs text-slate-500">填写单元格，如 C15。留空按字段名称识别，每张可见工作表使用相同位置。</p><div class="grid grid-cols-2 gap-2 sm:grid-cols-4"><label v-for="field in fields" :key="field.key">{{ field.title }}<input v-model="config.field_cells[field.key]" :disabled="busy" placeholder="自动识别" class="mt-1 w-full rounded border bg-white p-2"></label></div></details>
     <div v-if="preview" class="mt-4">
       <label v-if="file && preview.page_count > 1" class="mb-2 block text-sm">取素材页<select v-model.number="config.reference_page" :disabled="busy" class="ml-2 rounded border bg-white p-1" @change="clearArtwork(); loadPreview()"><option v-for="page in preview.page_count" :key="page" :value="page - 1">第 {{ page }} 页</option></select></label>
-      <div class="mb-2 flex flex-wrap items-center gap-2 text-sm"><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="selecting = 'logo_region'">选取 LOGO</button><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="selecting = 'stamp_region'">选取图章</button><template v-if="config.series === 'zuru'"><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="selecting = 'front_artwork_region'">选取 ESAL 正唛素材</button><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="selecting = 'side_artwork_region'">选取侧唛图案</button><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="selecting = 'origin_artwork_region'">选取阿拉伯产地文字</button></template><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="clearArtwork">清除选区</button><span>{{ selecting ? '在历史稿上拖出矩形，框住需要保留的固定素材。' : '蓝框 LOGO · 橙框图章 · 绿框固定素材。' }}</span></div>
+      <div class="mb-2 flex flex-wrap items-center gap-2 text-sm"><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="selecting = 'logo_region'">选取 LOGO</button><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="selecting = 'stamp_region'">选取图章</button><button type="button" :disabled="busy" class="rounded border bg-white px-3 py-1" @click="clearArtwork">清除选区</button><span>{{ selecting ? '在历史稿上拖出矩形，框住需要保留的固定素材。' : '蓝框 LOGO · 橙框图章。' }}</span></div>
       <div class="relative mx-auto max-w-4xl border bg-white" :class="selecting ? 'cursor-crosshair' : ''" style="touch-action: none" @pointerdown.prevent="begin" @pointermove="move" @pointerup="finish" @pointercancel="start = null; pending = null">
         <img ref="image" :src="preview.preview_data_url" alt="客户历史 PDF，框选固定素材" class="block w-full select-none" draggable="false">
         <svg class="pointer-events-none absolute inset-0 h-full w-full" :viewBox="`0 0 ${preview.page_width_mm} ${preview.page_height_mm}`"><template v-for="selection in artworkSelections" :key="selection.key"><rect v-if="selection.region" v-bind="selection.region" :fill="selection.key === 'logo_region' ? '#38bdf822' : selection.key === 'stamp_region' ? '#fb923c22' : '#22c55e22'" :stroke="selection.key === 'logo_region' ? '#0284c7' : selection.key === 'stamp_region' ? '#ea580c' : '#15803d'" stroke-width="0.6"/></template><rect v-if="pending" v-bind="pending" fill="#38bdf822" stroke="#0284c7" stroke-width="0.6"/></svg>
       </div>
       <p class="mt-2 text-xs text-slate-500">当前取历史稿第 {{ config.reference_page + 1 }} 页素材。此模板生成排版审阅稿，实际箱面尺寸需另行确认。</p>
     </div>
+    <p v-if="current?.config.series === 'zuru'" class="mt-2 text-xs text-slate-600">请核对通用模板的条码和历史 PDF 素材，再保存新版本。</p>
     <p v-if="error" role="alert" class="mt-3 rounded bg-red-50 p-3 text-sm text-red-800">{{ error }}</p>
     <div class="mt-4 flex items-center gap-3"><button type="button" :disabled="busy || !preview || !name.trim()" class="rounded-lg bg-teal-700 px-4 py-2 text-white disabled:opacity-50" @click="save">{{ busy ? '处理中…' : `确认并保存为 V${(current?.version ?? 0) + 1}` }}</button><span class="text-xs text-slate-500">保存后应用于同厂区、同供应商、同客户的后续订单。</span></div>
   </section>

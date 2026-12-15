@@ -74,13 +74,23 @@ export interface MonthlySettlementLine {
 }
 export type MonthlySettlementStatus = 'OPEN' | 'SUBMITTED' | 'CONFIRMED' | 'DISPUTED' | 'STALE' | 'LOCKED'
 export interface MonthlySnapshot {
+  first_party?: 'SUPPLIER' | 'INTERNAL'
   version: number; as_of: string; status: MonthlySettlementStatus; source_fingerprint: string;
   totals: MonthlyReconciliation['totals']; confirmed_at?: string; confirmed_by?: string; disputed_reason?: string;
 }
+export interface MonthlyDispute {
+  version: number; party: 'INTERNAL' | 'SUPPLIER'; at: string; reason: string; net: string | null
+  lines: (Pick<MonthlySettlementLine, 'source_key' | 'kind' | 'document_no' | 'item_no' | 'specification' | 'packaging_type' | 'unit' | 'quantity' | 'unit_price' | 'amount'> & {
+    after: Pick<MonthlySettlementLine, 'quantity' | 'unit_price' | 'amount'> | null
+  })[]
+  next_version: number | null; next_net: string | null; changed: boolean; review_note: string
+}
 export interface MonthlyReconciliation {
+  dispute_history?: MonthlyDispute[]
   read_only?: boolean; version?: number; as_of?: string; source_fingerprint?: string; snapshot_net_diff?: string | null;
   latest_confirmed?: MonthlySnapshot | null; current_submission?: MonthlySnapshot | null; confirmed_versions?: number[];
   detail_changed?: boolean; can_submit?: boolean; can_confirm?: boolean; can_dispute?: boolean; can_export?: boolean; can_review_prices?: boolean;
+  can_reopen?: boolean; reopened_reason?: string; same_signer?: boolean;
   factory_id: string; supplier_name: string; period: string; currency: string;
   totals: { inbound: string | null; returns: string | null; refunds: string | null; net: string | null;
     verified_net: string | null; pending_price_lines: number;
@@ -105,11 +115,11 @@ export interface SupplierMonthlySummary extends MonthlyReconciliation {
   submitted_at: string | null; supplier_confirmed_at: string | null; disputed_reason: string;
   can_confirm: boolean; can_dispute: boolean;
 }
-export type MonthlyAction = 'submit' | 'confirm' | 'dispute'
+export type MonthlyAction = 'submit' | 'confirm' | 'dispute' | 'reopen'
 export type MonthlyExportScope = 'LIVE' | 'FILTERED' | 'CONFIRMED'
 export const supplierSettlementApi = {
-  async monthlyAction(action: MonthlyAction, body: { factory_id: string; period: string; currency: string; expected_version: number; source_fingerprint: string; request_id: string; reason: string }) {
-    const portal = action === 'submit' ? 'carton-procurement' : 'carton-supplier'
+  async monthlyAction(action: MonthlyAction, body: { factory_id: string; period: string; currency: string; expected_version: number; source_fingerprint: string; request_id: string; reason: string; source_keys?: string[]; review_note?: string }, supplier: boolean) {
+    const portal = supplier ? 'carton-supplier' : 'carton-procurement'
     return (await http.post('/' + portal + '/monthly-settlements/' + action, body)).data
   },
   async monthlyExport(supplier: boolean, params: { factory_id: string; period: string; currency: string; scope: MonthlyExportScope; version?: number; customer_key?: string; search?: string }) {

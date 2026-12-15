@@ -41,11 +41,11 @@ it('retries direct receipt posting with the same request identity after a lost r
   expect(post.mock.calls[1]).toEqual(['/carton-procurement/receipts', { ...payload, request_id: requestId }])
 })
 
-it('sends every selected history revision in one atomic deletion request', async () => {
+it('sends every selected order revision in one atomic deletion request', async () => {
   post.mockReset().mockResolvedValue({ data: null })
   const orders = [{ order_no: 'H-A', revision: 2 }, { order_no: 'H-B', revision: 5 }] as CartonOrderResponse[]
-  await cartonProcurementApi.bulkDeleteHistoryOrders('huaxing', orders, '重复导入需要删除')
-  expect(post).toHaveBeenCalledExactlyOnceWith('/carton-procurement/orders/bulk-delete-history', {
+  await cartonProcurementApi.bulkDeleteOrders('huaxing', orders, '重复导入需要删除')
+  expect(post).toHaveBeenCalledExactlyOnceWith('/carton-procurement/orders/bulk-delete', {
     factory_id: 'huaxing', reason: '重复导入需要删除', items: [
       { order_no: 'H-A', expected_revision: 2 }, { order_no: 'H-B', expected_revision: 5 },
     ],

@@ -10,6 +10,43 @@ from test_carton_opening_preview import workbook
 BASE = "/api/carton-procurement/inventory/history-imports/batches"
 
 
+def test_warehouse_reverses_consumed_unpriced_opening_across_open_months(monkeypatch):
+    root = "/api/carton-procurement"
+    factory = {"factory_id": "huaxing"}
+    with make_client(monkeypatch) as client:
+        setup(client, monkeypatch)
+        content = workbook([["PO", "I", "A33外箱", 30, 20, 15, "A1", 10, None],
+                            ["PO", "I", "A33外箱", 30, 20, 15, "A1", 20, 3]])
+        preview = upload(client, content).json()
+        imported = upload(client, content, preview=False, token=preview["source_fingerprint"])
+        assert imported.status_code == 201, imported.text
+        position = balances(client)[0]
+        issue = client.post(f"{root}/inventory/movements", json={
+            **factory, "request_id": uuid4().hex, "reference_movement_id": position["latest_movement_id"],
+            "location_id": position["location_id"], "movement_type": "OUTBOUND", "quantity": 6,
+            "document_no": "ISSUE-6", "reason": "正常领用"})
+        assert issue.status_code == 201, issue.text
+        august = client.post(f"{root}/closings/generate", json={**factory, "period": "2026-08"}).json()[0]
+        assert Decimal(august["ending_amount"]) == 48
+        original = august["pricing_issues"][0]["movement_id"]
+        path = f"{root}/inventory/movements/{original}/reverse"
+        from app.services import carton_procurement as ledger
+        monkeypatch.setattr(ledger, "now_text", lambda: "2026-09-15T09:00:00+08:00")
+        login_as(client, "warehouse_keeper")
+        result = client.post(path, json={**factory, "reason": "期初重复导入"})
+        assert result.status_code == 201, result.text
+        assert result.json()["occurred_at"].startswith("2026-08-01")
+        balance = balances(client)[0]
+        assert (Decimal(balance["balance"]), Decimal(balance["cost_amount"])) == (14, 42)
+        movements = client.get(f"{root}/inventory/movements", params=factory).json()["items"]
+        debit = next(row for row in movements if row["id"] == issue.json()["id"])
+        assert Decimal(debit["cost_amount"]) == -18
+        current = client.get(f"{root}/closings", params={**factory, "period": "2026-08"}).json()[0]
+        assert not current["pricing_issues"] and not current["snapshot_stale"]
+        assert (Decimal(current["ending_quantity"]), Decimal(current["ending_amount"])) == (14, 42)
+        assert client.post(path, json={**factory, "reason": "重复提交"}).status_code == 409
+
+
 def test_batch_reversal_reimport_replay_and_factory_permission_boundaries(monkeypatch):
     with make_client(monkeypatch) as client:
         assert client.get(BASE, params={"factory_id": "huaxing"}).status_code == 401
