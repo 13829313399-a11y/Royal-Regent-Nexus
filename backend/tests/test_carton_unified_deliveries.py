@@ -3,72 +3,40 @@ from uuid import uuid4
 from decimal import Decimal
 import pytest
 from test_molding_sample_api import make_client, login_as
-from test_carton_special_requests import command, create_body, created, setup, ok, accept, BASE, SUP, FACTORY, isolated_database_directory
+from test_carton_special_requests import command, create_body, setup, ok, FACTORY
 from test_carton_supplier_portal import supplier_login, accept_all, grant_supplier_permissions
 
 INTERNAL = "/api/carton-unified-deliveries"
 EXTERNAL = "/api/carton-supplier/unified-deliveries"
 
 
-def test_unified_dispatch_requires_explicit_vendor_price_for_special_lines():
+def test_retired_special_sources_are_rejected_in_native_delivery_commands():
     from pydantic import ValidationError
-    from app.schemas.carton_unified_deliveries import Dispatch
-    payload = command(delivery_note_no="MIX-MISSING-PRICE", delivery_date="2026-10-18", special_requests=[
-        {"id": "request-1", "expected_revision": 1, "version_id": "version-1",
-         "lines": [{"line_id": "line-1", "quantity": "2"}]}])
-    with pytest.raises(ValidationError, match="不能留空"):
-        Dispatch.model_validate(payload)
-    payload["special_requests"][0]["lines"][0]["unit_price"] = "0"
-    assert Dispatch.model_validate(payload).special_requests[0].lines[0].unit_price == 0
+    from app.schemas.carton_unified_deliveries import Dispatch, WarehouseReceive, Receive, ReopenShortfall
+
+    for command_type, field in ((Dispatch, "special_requests"), (WarehouseReceive, "special_requests"),
+                                (Receive, "special"), (ReopenShortfall, "special")):
+        with pytest.raises(ValidationError) as invalid:
+            command_type.model_validate(command(**{field: [{"id": "archived"}]}))
+        assert any(error["loc"][0] == field for error in invalid.value.errors())
 
 
-def test_pre_upgrade_special_retry_preserves_identity_without_ignoring_new_choices():
-    import hashlib
-    from types import SimpleNamespace
-    from fastapi import HTTPException
-    from app.schemas.carton_special_requests import Ship
-    from app.services import carton_special_requests as service
+def test_archived_special_requests_expose_original_evidence_and_mark_resources_only():
+    from app.api.carton_special_requests import make_router
 
-    original = command(expected_revision=2, version_id="version-before-upgrade", delivery_note_no="OLD-1",
-        delivery_date="2026-10-18", lines=[{"line_id": "line-1", "quantity": "2", "unit_price": "1"}])
-    current = Ship.model_validate(original)
-    legacy = current.model_dump(mode="json")
-    legacy["lines"][0].pop("free_confirmed")
-    digest = hashlib.sha256(service.pack({"action": "SHIP", "id": "request-1", "payload": legacy,
-        "extra": None}).encode()).hexdigest()
-    event = SimpleNamespace(detail_json=service.pack({"fingerprint": digest, "response": {"id": "saved-response"}}))
-    db = SimpleNamespace(scalar=lambda statement: event)
-    user = SimpleNamespace(id="supplier-1")
-    assert service.replay(db, user, current, "SHIP", "request-1")[1] == {"id": "saved-response"}
-    original["lines"][0]["free_confirmed"] = True
-    with pytest.raises(HTTPException) as error:
-        service.replay(db, user, Ship.model_validate(original), "SHIP", "request-1")
-    assert error.value.status_code == 409
+    for external in (False, True):
+        router = make_router(external)
+        routes = {(route.path.removeprefix(router.prefix), method) for route in router.routes for method in route.methods}
+        assert {(path, method) for path, method in routes if method != "GET"} == {
+            ("/{identifier}/attachments", "POST"), ("/{identifier}/lines/{line_id}/mark", "POST")}
+        assert {("", "GET"), ("/{identifier}", "GET"), ("/{identifier}/attachments/{attachment_id}", "GET"),
+                ("/{identifier}/purchase-orders/{version_id}/export", "GET")} <= routes
 
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
     import test_molding_sample_api
     monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path)
-
-
-def dispatch_body(row, formal=None):
-    return command(delivery_note_no="MIX-" + uuid4().hex[:12], delivery_date="2026-10-18",
-        formal_lines=[{"order_line_id": line["id"], "issue_id": formal["issue_id"], "quantity": "2", "unit_price": "2"}
-                      for line in formal["lines"]] if formal else [],
-        special_requests=[{"id": row["id"], "expected_revision": row["revision"], "version_id": row["current_version_id"],
-            "lines": [{"line_id": row["lines"][0]["id"], "quantity": "10", "unit_price": "0", "free_confirmed": True}]}])
-
-
-def receive_body(group, place, quantity="4"):
-    detail = group["special"][0]
-    shipment = detail["shipments"][0]
-    return command(acceptance_date="2026-10-18", formal={"expected_revision": group["formal"]["revision"],
-        "remaining_action": "WAIT", "lines": [{"shipment_line_id": line["id"], "received_quantity": "2", "unit_price": "2",
-            "location_allocations": [{"location_id": place["id"], "quantity": "2"}]} for line in group["formal"]["lines"]]} if group["formal"] else None,
-        special=[{"request_id": detail["id"], "shipment_id": shipment["id"], "expected_revision": detail["revision"],
-            "lines": [{"shipment_line_id": shipment["lines"][0]["id"], "received_quantity": quantity,
-                "location_allocations": [{"location_id": place["id"], "quantity": quantity}]}]}])
 
 
 def issued_sample(client, kind="SAMPLE", *, paper_count=1, accepted=True, customer_code=""):

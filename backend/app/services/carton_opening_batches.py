@@ -12,7 +12,8 @@ from app.models.carton_procurement import CartonAuditEvent, CartonClosing, Carto
 from app.models.carton_stocktake import CartonStocktake, CartonStocktakeLine
 from app.services import carton_positions as positions, carton_procurement as ledger
 from app.services.carton_inventory_identity import aliases_for, inventory_key
-from app.services.carton_inventory_valuation import cost_key, load_valuation
+from app.services.carton_inventory_valuation import cost_key, load_valuation, value_movements
+from app.services.carton_ledger_time import ledger_time
 from app.services.carton_opening_preview import digest, encoded
 
 REVERSED_EVENT = "HISTORY_INVENTORY_BATCH_REVERSED"
@@ -43,6 +44,90 @@ def _originals(rows, batch_id):
     if not originals:
         raise HTTPException(404, "本厂区未找到该期初导入批次")
     return originals
+
+
+def _check_replay_positions(db, original, events):
+    key = inventory_key(original)
+    entries = [part for part, _, _, identity in positions._position_snapshot(db, original.factory_id)
+               if identity == key]
+    parts = [part for part in entries if part.movement_id == original.id]
+    if not parts or sum(part.quantity for part in parts) != original.quantity:
+        raise HTTPException(409, "期初仓位凭证不完整，无法追溯冲销，请先核实原始库存")
+    # Previously replayed openings already net to zero at their original instant.
+    # Their new position IDs may follow issues and transfers in the same second.
+    allocations = defaultdict(dict)
+    for part in entries:
+        if part.movement_id:
+            allocations[part.movement_id][part.location_id] = (part.occurred_at, part.quantity)
+    excluded = {original.id}
+    for event in events:
+        if event.event_type != "INVENTORY_MOVEMENT_REVERSED" or event.entity_id not in allocations:
+            continue
+        detail = json.loads(event.detail_json)
+        if detail.get("opening_replay"):
+            undo_id = detail["reversal_id"]
+            expected = {loc: (at, -qty) for loc, (at, qty) in allocations[event.entity_id].items()}
+            if allocations.get(undo_id) != expected:
+                raise HTTPException(409, "历史期初冲销与原仓位分账不一致，请先核对原单")
+            excluded.update((event.entity_id, undo_id))
+    locations = {part.location_id for part in parts}
+    balances = defaultdict(Decimal)
+    for part in sorted(entries, key=lambda p: (ledger_time(p.occurred_at), p.id)):
+        if part.location_id not in locations or part.movement_id in excluded:
+            continue
+        balances[part.location_id] += part.quantity
+        if balances[part.location_id] < 0:
+            day = ledger_time(part.occurred_at).date()
+            raise HTTPException(409, f"冲销后 {day} 的原仓位库存不足，请核对当时的出库及调仓记录")
+
+
+def replay_closings(db, original):
+    """None means ordinary reversal. An empty list still requires retroactive posting."""
+    factory = original.factory_id
+    rows, events = _state(db, factory)
+    before = value_movements(rows, events)
+    if original.id not in before.consumed_unpriced_sources:
+        return None
+    if not any(event.event_type == "HISTORY_INVENTORY_IMPORTED" and event.entity_id == original.source_id
+               and any(item.get("movement_id") == original.id for item in json.loads(event.detail_json).get("rows", []))
+               for event in events):
+        raise HTTPException(409, "缺少该笔期初的原始导入凭证，请先核实原单")
+    ledger._ensure_period_open(db, factory, original.customer_code, original.occurred_at)
+    _check_replay_positions(db, original, events)
+
+    # Preview without the erroneous row, including costs carried to other orders by splits.
+    remaining = [row for row in rows if row.id != original.id]
+    after = value_movements(remaining, events)
+    touched = {cost_key(original)}
+    touched.update(cost_key(row) for row in remaining
+                   if before.amounts[row.id] != after.amounts[row.id]
+                   or (row.id in before.unpriced_movements) != (row.id in after.unpriced_movements))
+    for row, message in after.errors:
+        if cost_key(row) in touched:
+            raise HTTPException(409, f"期初冲销后无法重新计价。{message}")
+
+    start = ledger_time(original.occurred_at)
+    keys = {inventory_key(row) for row in rows if cost_key(row) in touched}
+    aliases = aliases_for(rows)
+    counts = db.execute(select(CartonStocktake, CartonStocktakeLine)
+        .join(CartonStocktakeLine, (CartonStocktakeLine.stocktake_id == CartonStocktake.id)
+              & (CartonStocktakeLine.factory_id == CartonStocktake.factory_id))
+        .where(CartonStocktake.factory_id == factory, CartonStocktake.status != "CANCELLED"))
+    for doc, line in counts:
+        raw = line.inventory_key
+        base = json.loads(raw)[0] if raw.startswith("[") else raw
+        if line.reference_movement_id != original.id and not (aliases.get(base, set()) & keys):
+            continue
+        if doc.status != "POSTED" or not doc.reviewed_at or ledger_time(doc.reviewed_at) >= start:
+            raise HTTPException(409, f"该期初涉及盘点单 {doc.id}，请先核对实盘记录，不能自动追溯冲销")
+
+    scopes = {(key[1], key[-1]) for key in touched}
+    affected = [closing for closing in db.scalars(select(CartonClosing).where(
+        CartonClosing.factory_id == factory, CartonClosing.period >= start.strftime("%Y-%m")))
+        if (closing.customer_code, ledger.normalize_currency(closing.currency)) in scopes]
+    if any(closing.status == "LOCKED" for closing in affected):
+        raise HTTPException(409, "期初冲销影响已锁账月份，请先由主管核实")
+    return affected
 
 
 def _header(batch_id, originals, events, reversed_ids):
@@ -81,7 +166,7 @@ def _preview(db, factory, batch_id):
     reversed_ids = {row.reversal_of_movement_id for row in rows if row.reversal_of_movement_id}
     header = _header(batch_id, originals, events, reversed_ids)
     errors = []
-    evidenced = {item.get("movement_id") for event in events
+    evidenced = {item.get("movement_id"): item for event in events
                  if event.event_type == "HISTORY_INVENTORY_IMPORTED" and event.entity_id == batch_id
                  for item in json.loads(event.detail_json).get("rows", [])}
     if not original_ids.issubset(evidenced):
@@ -161,7 +246,9 @@ def _preview(db, factory, batch_id):
         "rows": [{"movement_id": row.id, "customer_name": row.customer_name, "contract_no": row.contract_no,
                   "item_no": row.item_no, "packaging_type": row.packaging_type, "paper_quality": row.paper_quality,
                   "specification": row.specification, "quantity": row.quantity, "unit": row.unit,
-                  "unit_price": row.unit_price, "location": row.location, "occurred_at": row.occurred_at}
+                  "unit_price": row.unit_price, "location": row.location, "occurred_at": row.occurred_at,
+                  **{field: evidenced.get(row.id, {}).get(field) for field in
+                     ("original_inbound_at", "cutover_date", "original_supplier", "original_document_no")}}
                  for row in sorted(originals, key=lambda row: (row.occurred_at, row.id))]}
     return json.loads(encoded(result)), originals
 

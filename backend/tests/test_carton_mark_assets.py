@@ -137,7 +137,7 @@ def test_reuse_stored_pair_runs_original_check_and_keeps_qc_gate(monkeypatch):
         db_module = importlib.import_module("app.db")
         model = importlib.import_module("app.models.carton_mark")
         schema = importlib.import_module("app.schemas.carton_mark")
-        api = importlib.import_module("app.api.carton_mark")
+        api = importlib.import_module("app.api.carton_mark_verification")
         with db_module.SessionLocal() as db:
             _seed_carton_mark_customer(db, model, customer_id="asset-customer")
             db.commit()

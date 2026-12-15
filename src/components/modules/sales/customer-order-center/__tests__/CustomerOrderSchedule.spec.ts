@@ -5,8 +5,16 @@ import CustomerOrderSchedule from '../CustomerOrderSchedule.vue'
 vi.mock('@/components/CartonMaterialsSourceButton.vue', () => ({ default: { template: '<span>订单资料</span>' } }))
 
 const api = vi.hoisted(() => ({ customers: vi.fn(), get: vi.fn(), organize360: vi.fn() }))
+const capabilities = vi.hoisted(() => vi.fn())
+vi.mock('@/api/customerOrderLedger', () => ({ customerOrderLedgerApi: { capabilities } }))
+vi.mock('@/components/CartonHuakangBScheduleDialog.vue', () => ({
+  default: {
+    name: 'CartonHuakangBScheduleDialog', props: ['origin'], emits: ['imported', 'close'],
+    template: '<aside data-testid="multi-sync">{{ origin }}</aside>',
+  },
+}))
 enableAutoUnmount(afterEach)
-beforeEach(() => { vi.resetAllMocks() })
+beforeEach(() => { vi.resetAllMocks(); capabilities.mockResolvedValue({ write: false }) })
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 vi.mock('@/api/customerOrderSchedule', () => ({ customerOrderScheduleApi: api }))
 vi.mock('../CustomerOrderLedger.vue', () => ({
@@ -81,6 +89,25 @@ async function chooseWorkbook(wrapper: ReturnType<typeof mount>, file = new File
 }
 
 describe('CustomerOrderSchedule', () => {
+  it('shows sync to B writers, refreshes received orders and clears the dialog on factory change', async () => {
+    const props = { factoryId: 'huakang-b', factoryName: '华康 B' }
+    api.customers.mockResolvedValueOnce({ factory_id: props.factoryId, items: [] })
+      .mockResolvedValue({ factory_id: props.factoryId, items: [{ code: 'AA', name: 'Alpha' }] })
+    capabilities.mockResolvedValue({ write: true })
+    api.get.mockResolvedValue(result({ factory_id: props.factoryId, customer_code: 'AA', customer_name: 'Alpha' }))
+    const wrapper = mount(CustomerOrderSchedule, { props })
+    await flushPromises()
+    await wrapper.get('button[aria-haspopup="dialog"]').trigger('click')
+    expect(wrapper.get('[data-testid="multi-sync"]').text()).toBe('business')
+    wrapper.getComponent({ name: 'CartonHuakangBScheduleDialog' }).vm.$emit('imported',
+      { preview: { order_count: 1 }, batches: [{ customer_code: 'AA' }] })
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith('huakang-b', expect.objectContaining({ customerCode: 'AA' }))
+    await wrapper.setProps({ factoryId: 'huakang-a' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="multi-sync"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('同步华康 B 排期')
+  })
   it.each(['huaxing', 'huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huadeng'])(
     'queries saved orders directly on the %s business schedule',
     async factoryId => {
@@ -94,6 +121,7 @@ describe('CustomerOrderSchedule', () => {
       const wrapper = mount(CustomerOrderSchedule, { props: { factoryId, factoryName: '测试厂区' } })
       await flushPromises()
       expect(wrapper.find('[aria-label="客户订单中心船务排期"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('同步华康 B 排期')
       expect(wrapper.findAll('button').some(button => button.text() === '导入客户订单')).toBe(false)
       await wrapper.get('select').setValue('example')
       await wrapper.get('form').trigger('submit')

@@ -33,7 +33,7 @@ import type { LoadingSheetDetail } from '@/api/shippingMail'
 import { filingCodeFilename } from './contracts'
 import { downloadBlob, validateShippingDownload } from './downloadBlob'
 import { useShippingHistoryDownload } from './useShippingHistoryDownload'
-import { shippingNumber } from './shipmentNumbers'
+import { shipmentLineCbm, shippingNumber } from './shipmentNumbers'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 
 const props = defineProps<{ factoryId: string }>()
@@ -485,6 +485,7 @@ async function importCabinet(detail: LoadingSheetDetail) {
   })
   base.purchaseOrderPairs = sourcePairs
   base.lines = detail.lines.map((line, index) => {
+    const cbm = shipmentLineCbm(line)
     const pair = sourcePairs[index]!
     const matchingHeaderPo = !contradictsHeader && matchesHeader(pair) ? headerPo : ''
     return {
@@ -503,8 +504,8 @@ async function importCabinet(detail: LoadingSheetDetail) {
       qty: line.quantity ?? null,
       booking: detail.header.soNo || '',
       deliveryDate: detail.sheetDate || '',
-      cbmPerCarton: line.cbm && line.cartons ? Number(line.cbm) / Number(line.cartons) : null,
-      cbm: line.cbm ?? null,
+      cbmPerCarton: cbm !== null && line.cartons ? cbm / Number(line.cartons) : null,
+      cbm,
       gwPerCarton: line.grossWeight && line.cartons ? Number(line.grossWeight) / Number(line.cartons) : null,
       gw: line.grossWeight ?? null,
       pack: line.coefficient != null ? String(line.coefficient) : '',

@@ -1,7 +1,7 @@
+from app.services import carton_mark_images
 import io
 import json
 
-from PIL import Image
 from pypdf import PdfReader
 
 from test_molding_sample_api import make_client
@@ -15,19 +15,15 @@ def test_read_review_render_rechecks_source_permission_and_does_not_persist_or_r
     with make_client(monkeypatch) as client:
         prepare(client)
         from app.services import carton_mark_flexible as flow
-        from app.services import carton_mark_workbench as workbench
-        from app.services import carton_supplier_mark_ai as ai
-        from app.services import carton_mark_ai_pilot as pilot
+        from app.services import carton_mark_model as model
         from app.db import SessionLocal
         from app.models.carton_mark import CartonMarkAsset,CartonMarkTemplate
         from sqlalchemy import select,func
         content=table_workbook();source=flow.read('source.xlsx',content);calls=[]
-        monkeypatch.setattr(ai,'configuration',lambda:({},pilot.load_template(),b'reference','signature'))
-        monkeypatch.setattr(workbench.carton_mark_images,'collect',lambda *a,**k:([],[],[]))
-        image=io.BytesIO();Image.new('RGB',(200,100),'black').save(image,format='PNG')
-        monkeypatch.setattr(flow,'crop_reference',lambda *a,**k:image.getvalue())
+        monkeypatch.setattr(model, "provider_configuration", lambda: ({}, "signature"))
+        monkeypatch.setattr(carton_mark_images,'collect',lambda *a,**k:([],[],[]))
         def provider(*a,**k):calls.append(a);return json.dumps(table_plan(source)),{}
-        monkeypatch.setattr(pilot,'request_plan',provider)
+        monkeypatch.setattr(model,'request_plan',provider)
         files={'excel':('source.xlsx',content)};base='/api/carton-supplier/carton-mark/'
         inspection=client.post(base+'inspect-pdf-draft',files=files)
         assert inspection.status_code==200 and len(inspection.json()['worksheets'])==2
@@ -61,12 +57,12 @@ def test_read_review_render_rechecks_source_permission_and_does_not_persist_or_r
 def test_multi_sheet_note_review_transport_preserves_all_sources_and_reuses_one_read(monkeypatch):
     with make_client(monkeypatch) as client:
         prepare(client)
-        from app.services import carton_mark_workbench as workbench,carton_supplier_mark_ai as ai,carton_mark_ai_pilot as pilot
-        monkeypatch.setattr(ai,'configuration',lambda:({},pilot.load_template(),b'reference','signature'))
-        monkeypatch.setattr(workbench.carton_mark_images,'collect',lambda *a,**k:([],[],[]))
+        from app.services import carton_mark_workbench as workbench,carton_mark_model as model
+        monkeypatch.setattr(model, "provider_configuration", lambda: ({}, "signature"))
+        monkeypatch.setattr(carton_mark_images,'collect',lambda *a,**k:([],[],[]))
         calls=[]
         def provider(*a,**k):calls.append(a);return '{}',{}
-        monkeypatch.setattr(pilot,'request_plan',provider)
+        monkeypatch.setattr(model,'request_plan',provider)
         files={'excel':('multiple-ports.xlsx',multi_sheet_notes_workbook())};base='/api/carton-supplier/carton-mark/'
         response=client.post(base+'read-pdf-draft',data={'ai_consent':'true'},files=files)
         assert response.status_code==200,response.text

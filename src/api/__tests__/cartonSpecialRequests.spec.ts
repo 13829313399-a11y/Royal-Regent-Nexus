@@ -4,15 +4,9 @@ vi.mock('@/lib/http', () => ({ http }))
 import { cartonSpecialRequestsApi as api } from '../cartonSpecialRequests'
 
 describe('special order mark request contracts', () => {
-  it('uses distinct internal adjustment and actual receipt routes and forwards responsibility scope', async () => {
+  it('forwards responsibility scope when reading archived orders', async () => {
     http.post.mockResolvedValue({ data: {} }); http.get.mockResolvedValue({ data: {} })
     const signal = new AbortController().signal
-    const adjustment = { factory_id: 'huaxing', request_id: 'A', expected_revision: 4, reason: '调整需求数量', kind: 'SAMPLE' as const, requester_name: '员工', purpose: '', customer_code: '', workshop_id: '', required_date: '2026-10-20', lines: [] }
-    await api.adjust('R/1', adjustment, signal)
-    expect(http.post).toHaveBeenLastCalledWith('/carton-special-requests/R%2F1/adjust', adjustment, { signal })
-    const receipt = { factory_id: 'huaxing', request_id: 'M', expected_revision: 4, delivery_note_no: 'REAL', delivery_date: '2026-10-20', acceptance_date: '2026-10-20', lines: [] }
-    await api.manualReceive('R/1', receipt, signal)
-    expect(http.post).toHaveBeenLastCalledWith('/carton-special-requests/R%2F1/manual-receive', receipt, { signal })
     await api.list('huaxing', false, signal, 'ALL')
     expect(http.get).toHaveBeenLastCalledWith('/carton-special-requests', { params: { factory_id: 'huaxing', responsibility_scope: 'ALL' }, signal })
   })

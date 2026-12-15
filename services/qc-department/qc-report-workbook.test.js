@@ -799,6 +799,34 @@ test('close offers save, discard and cancel; tab hiding and focus changes never 
   assert.deepEqual(calls.map(c=>c.value),['明确保存']);
 });
 
+test('both report views can still open their revision-bound photo without the annotation bundle',async t=>{
+  const dom=new JSDOM('<main><input id="monthlyMonth" value="2026-11"><select id="qmtCustomer"></select><section class="template-sheet"><div id="summary"></div></section></main>',{runScripts:'outside-only',url:'http://localhost/qc/'});
+  const w=dom.window,doc=w.document;
+  t.after(()=>w.close());
+  w.__QC_NEXUS={factory:'huaxing'};
+  w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'));};
+  w.HTMLElement.prototype.scrollTo=()=>{};
+  const url='api/report-workbook/photo?entry=e1&revision=7&photo=p2';
+  const html=`<table><tr><td data-addr="M7"><img src="${url}"></td></tr></table>`;
+  w.fetch=async()=>({ok:true,json:async()=>({sheets:[{name:'问题整改跟踪',html}],cells:{}})});
+  for(const file of ['qc-inspection-summary.js','qc-export-columns.js','qc-report-workbook.js'])w.eval(fs.readFileSync(path.join(__dirname,file),'utf8'));
+  const row={id:'e1',revision:7,photos:[{id:'p1'},{id:'p2'}],values:Array(19).fill('')};
+  w.QcReportWorkbook.mount('monthly','tracking',doc.getElementById('summary'),{rows:[row],total:1},()=>{});
+  function verify(trigger){
+    trigger.click();
+    const preview=doc.querySelector('.qsum-photo-preview');
+    assert.equal(preview.querySelector('img').src,new URL(url,w.location.href).href);
+    preview.querySelector('[data-close]').click();
+    assert.equal(preview.isConnected,false);
+  }
+  verify(doc.querySelector('[data-report-photo="1"]'));
+  doc.querySelector('.wb-open').click();
+  await new Promise(setImmediate);
+  verify(doc.getElementById('wb-grid').shadowRoot.querySelector('.wb-photo'));
+  assert.ok(doc.getElementById('wb-dialog').open);
+});
+
 test('workbook photo retry and thumbnail error refresh stale approved revision without losing edits',async t=>{
   const dom=new JSDOM('<main><input id="monthlyMonth" value="2026-11"><select id="qmtCustomer"><option value="">全部</option></select><section class="template-sheet"><div id="summary"></div></section></main>',{runScripts:'outside-only',url:'http://localhost/qc/',pretendToBeVisual:true});
   const w=dom.window,doc=w.document;
@@ -823,7 +851,7 @@ test('workbook photo retry and thumbnail error refresh stale approved revision w
     throw new Error('unexpected fetch: '+url);
   };
   w.eval(fs.readFileSync(path.join(__dirname,'qc-photo-shapes.js'),'utf8'));
-  w.eval(fs.readFileSync(path.join(__dirname,'qc-inspection-summary.js'),'utf8'));
+  w.eval(fs.readFileSync(path.join(__dirname,'qc-photo-annotation.js'),'utf8'));
   w.eval(fs.readFileSync(path.join(__dirname,'qc-export-columns.js'),'utf8'));
   w.eval(fs.readFileSync(path.join(__dirname,'qc-report-workbook.js'),'utf8'));
   w.QcReportWorkbook.mount('monthly','tracking',doc.getElementById('summary'),{tables:{tracking:[{values:Array(19).fill('')}]},total:1},()=>{});

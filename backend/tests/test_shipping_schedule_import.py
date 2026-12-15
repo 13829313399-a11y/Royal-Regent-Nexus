@@ -50,6 +50,27 @@ def test_import_upserts_schedule_tasks_once():
     assert len(db.scalars(select(ShippingTask)).all()) == 1
 
 
+def test_huakang_a_sync_and_history_never_substitute_reference_or_po_for_contract():
+    with _session() as db:
+        for index, (factory, contract) in enumerate([
+            ('huakang-a', None), ('huakang-a', '/'), ('huakang-a', 'CT-01'), ('huaxing', None),
+        ]):
+            db.add(OrderLedgerLine(
+                id=f'line-{index}', factory_id=factory, customer_code='zuru', customer_name='ZURU',
+                identity_key=f'idem-{index}', reference_no='SO1', product_no=f'SKU-{index}',
+                quantity=100, shipped_quantity=0, status='active', version=1, revision=1,
+                data={'requested_ship_date': date.today().isoformat(), 'contract_no': contract, 'po_no': 'PO-1'},
+                created_at='2026-01-01T00:00:00', updated_at='2026-01-01T00:00:00',
+            ))
+        db.commit()
+        for history in (False, True):
+            result = import_factory_schedule(db, 'huakang-a', include_history=history)
+            assert result['groups'] == 1
+            task, = db.scalars(select(ShippingTask)).all()
+            assert [row['product_code'] for row in json.loads(task.items_json)] == ['SKU-2']
+        assert import_factory_schedule(db, 'huaxing')['created'] == 1
+
+
 def test_schedule_item_contract_fills_so_and_truck_lines():
     from app.services.shipping_bulk_truck import _line as bulk_line
     from app.services.shipping_loading import _line_from_item

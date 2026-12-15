@@ -60,7 +60,7 @@ test('desktop opens the acknowledged first single or camera upload, but not a mu
   const p=await page();try{
     const {w,d}=p,opened=[];
     d.getElementById('page-records').classList.add('active');
-    w.QcInspectionSummary={openPhoto:(row,photos,index)=>opened.push([row.entryId,photos[index].name])};
+    w.QcPhotoAnnotation={open:({entryId,photos,currentIndex})=>opened.push([entryId,photos[currentIndex].name])};
     const upload=async(selector,names)=>{
       const control=d.querySelector(selector);
       Object.defineProperty(control,'files',{configurable:true,value:names.map(name=>new w.File(['photo'],name,{type:'image/png'}))});
@@ -152,7 +152,7 @@ test('workbench opens the fitted photo overlay and loads metadata only when clic
   p.w.requestAnimationFrame=fn=>frames.push(fn);
   p.w.cancelAnimationFrame=()=>{};
   p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-photo-shapes.js'),'utf8'));
-  p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-inspection-summary.js'),'utf8'));
+  p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-photo-annotation.js'),'utf8'));
   await p.w.QcInspectionSheet.load();
   assert.equal(p.calls.filter(c=>c.url?.endsWith('/photo-info')).length,0);
   const preview=p.d.querySelector('[data-view-photo="p1"]');
@@ -188,7 +188,7 @@ test('workbench opens the fitted photo overlay and loads metadata only when clic
   assert.equal(overlay.isConnected,false);
   assert.equal(p.d.activeElement,preview);
 
-  p.w.QcInspectionSummary.openPhoto({entryId:'a'},[{id:'p1',name:'手机照片.JPG'}],0,null,preview);
+  p.w.QcPhotoAnnotation.open({entryId:'a',photos:[{id:'p1',name:'手机照片.JPG'}],trigger:preview});
   const single=p.d.querySelector('#qis-photo-viewer[open]');
   const singleActions=single.querySelector('.qis-photo-viewer-actions');
   assert.equal(singleActions.hidden,true);
@@ -208,7 +208,7 @@ test('workbench marks follow the image and autosave drawing, undo and redo witho
   p.w.requestAnimationFrame=fn=>frames.push(fn);
   p.w.cancelAnimationFrame=()=>{};
   p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-photo-shapes.js'),'utf8'));
-  p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-inspection-summary.js'),'utf8'));
+  p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-photo-annotation.js'),'utf8'));
   await p.w.QcInspectionSheet.load();
   const thumbnail=p.d.querySelector('[data-view-photo="p1"]');
   const open=()=>thumbnail.onclick(new p.w.MouseEvent('click',{cancelable:true}));
@@ -282,7 +282,7 @@ test('review replays an unacknowledged undo before autosaving a redo',async()=>{
   Object.assign(p.rows[0],{reviewState:'pending',submittedAt:'2026-10-29T09:00:00Z',photos:[{id:'p1',name:'审核照片',annotations:[arrow],annotationVersion:1}]});
   p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-schedule.js'),'utf8'));
   p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-photo-shapes.js'),'utf8'));
-  p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-inspection-summary.js'),'utf8'));
+  p.w.eval(fs.readFileSync(path.join(sourceRoot,'services/qc-department/qc-photo-annotation.js'),'utf8'));
   await p.w.QcInspectionSheet.load('review','pending');
   const thumb=p.d.querySelector('#page-review [data-view-photo="p1"]');
   await thumb.onclick(new p.w.MouseEvent('click',{cancelable:true}));

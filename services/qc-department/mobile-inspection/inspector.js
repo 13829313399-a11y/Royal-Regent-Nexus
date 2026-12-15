@@ -55,6 +55,11 @@ const Inspector = (() => {
   }
   function start(row,gallery){
     if(committing)return;
+    // A failed or interrupted editor must not let another task replace an unconfirmed capture.
+    if(session?.frames.some(p=>p.draft)){
+      if(!sheet.open)drawEditor();
+      return;
+    }
     const frames=gallery?galleryFrames(row):[];
     if(gallery&&!frames.length)return;
     session={row,frames,index:0,mode:gallery?'view':'edit',result:row.result,expected:row.result,changed:false};
@@ -74,7 +79,21 @@ const Inspector = (() => {
   }
   function drawEditor(){
     const s=session,p=s.frames[s.index],row=s.row;
-    showPhoto(p,row);
+    try{
+      showPhoto(p,row);
+    }catch{
+      // The original File can still be confirmed even if markup or preview failed to load.
+      showSheet(p.name,`<p class="photo-markup-status" role="status">标注暂不可用，点“完成”可保存原照片。</p>
+        <div class="photo-markup-stage"><img class="photo-preview" alt="验货照片"></div>`);
+      sheet.classList.add('photo-markup-sheet');
+      const image=$('sheet-content').querySelector('img');
+      const unavailable=()=>{
+        image.closest('#sheet-content')?.querySelector('[role=status]')?.replaceChildren('无法预览，点“完成”可保存原照片。');
+        image.remove();
+      };
+      image.onerror=unavailable;
+      try{image.src=photoUrl(p);}catch{unavailable();}
+    }
     sheet.classList.add('inspector-edit-sheet');
     const title=[row.customer,row.po,row.sku,row.returned].filter(Boolean).join(' · ');
     $('sheet-title').textContent=title;

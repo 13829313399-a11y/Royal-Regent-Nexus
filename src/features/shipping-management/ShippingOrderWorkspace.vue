@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { isAxiosError } from 'axios'
 import {
   CalendarClock,
   ChevronLeft,
@@ -11,10 +12,12 @@ import {
   X,
 } from '@lucide/vue'
 import StatusPill from '@/components/common/StatusPill.vue'
+import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import { getApiErrorMessage } from '@/lib/http'
 import { importFactorySchedule, importFactoryScheduleFile, listScheduleRows, type ShippingScheduleRow } from '@/api/shippingMail'
 import type { ShippingFactoryProfile, ShippingOrder, ShippingOrderStatus } from './contracts'
 import { shippingOrderStatusMeta } from './contracts'
+import { saveImportedMappings } from './shippingCodeMappings'
 
 const props = defineProps<{ profile: ShippingFactoryProfile; initialTaskIds?: string[] }>()
 const emit = defineEmits<{ notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
@@ -29,6 +32,7 @@ const actionCards = [
 
 interface OrderFilters {
   keyword: string
+  customer: string
   port: string
   containerType: string
   status: '' | ShippingOrderStatus
@@ -37,12 +41,16 @@ interface OrderFilters {
 }
 
 function emptyFilters(): OrderFilters {
-  return { keyword: '', port: '', containerType: '', status: '', from: '', to: '' }
+  return { keyword: '', customer: '', port: '', containerType: '', status: '', from: '', to: '' }
 }
 
 const filters = reactive<OrderFilters>(emptyFilters())
 const pageSize = ref(DEFAULT_PAGE_SIZE)
+const isHuakangA = computed(() => props.profile.factoryId === 'huakang-a')
+const isHuaxing = computed(() => props.profile.factoryId === 'huaxing')
+const showOrderMetadata = computed(() => !isHuakangA.value && !isHuaxing.value)
 const orderKeyword = computed(() => filters.keyword.trim().toLowerCase())
+const searchingAllSchedules = computed(() => Boolean(orderKeyword.value || filters.customer))
 
 const page = ref(1)
 const detail = ref<ShippingOrder | null>(null)
@@ -50,6 +58,10 @@ const refreshNote = ref('')
 const closeButton = ref<HTMLButtonElement | null>(null)
 
 const scheduleRows = ref<ShippingScheduleRow[]>([])
+const customerOptions = computed(() => {
+  const names = scheduleRows.value.map(row => row.customer?.trim()).filter(name => name && name !== '—' && name !== '-')
+  return [...new Set(names)].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+})
 const fileImportTaskIds = ref<Set<string> | null>(props.initialTaskIds?.length ? new Set(props.initialTaskIds) : null)
 const scheduleTaskCount = ref(0)
 const scheduleLoading = ref(false)
@@ -64,10 +76,21 @@ function scheduleOrderStatus(value: string): ShippingOrderStatus {
 
 const shownScheduleRows = computed(() => {
   const taskIds = fileImportTaskIds.value
-  return taskIds && !orderKeyword.value
+  return taskIds && !searchingAllSchedules.value
     ? scheduleRows.value.filter((row) => taskIds.has(row.task_id))
     : scheduleRows.value
 })
+
+const nameLanguage = ref<'zh' | 'en'>('zh')
+const hasBilingualNames = computed(() => isHuakangA.value && shownScheduleRows.value.some(
+  row => row.product_name_en && row.product_name_en !== row.product_name,
+))
+
+function displayProductName(order: ShippingOrder) {
+  const product = order.products[0]
+  if (hasBilingualNames.value && nameLanguage.value === 'en' && product?.nameEn) return product.nameEn
+  return product?.name || '—'
+}
 
 const importedOrders = computed<ShippingOrder[]>(() => shownScheduleRows.value.map((row, index) => ({
   id: row.so_number || `schedule-${index + 1}`,
@@ -91,15 +114,18 @@ const importedOrders = computed<ShippingOrder[]>(() => shownScheduleRows.value.m
   requestedShipDate: row.requested_ship_date || '',
   salesOrderNo: row.sales_order_no || row.so_number || '',
   packing: row.packing,
+  cartons: row.cartons,
   quantity: row.quantity,
   standard: row.standard || row.destination_country || '',
   remark: row.remark || '',
-  poNo: String(row.customer_po || '').replace(/\/10$/, ''),
-  products: [{ code: row.product_code || '', name: row.product_name || '' }],
+  poNo: displayIdentifier(row.customer_po),
+  products: [{ code: row.product_code || '', name: row.product_name || '', nameEn: row.product_name_en }],
 })))
 
 const orderSource = computed<ShippingOrder[]>(() =>
-  fileImportTaskIds.value || importedOrders.value.length || scheduleError.value ? importedOrders.value : props.profile.orders,
+  isHuakangA.value || fileImportTaskIds.value || importedOrders.value.length || scheduleError.value
+    ? importedOrders.value
+    : props.profile.orders,
 )
 
 /** 一个备案货号对应多个合同号时，接口已拆行；这里标记出来便于人工核对。 */
@@ -120,7 +146,8 @@ const visibleScheduleRows = computed(() => {
   return scheduleRows.value.filter((row) =>
     row.contract_no.toLowerCase().includes(keyword)
     || row.product_code.toLowerCase().includes(keyword)
-    || row.product_name.toLowerCase().includes(keyword),
+    || row.product_name.toLowerCase().includes(keyword)
+    || row.product_name_en?.toLowerCase().includes(keyword),
   )
 })
 
@@ -131,7 +158,10 @@ async function loadScheduleRows() {
   try {
     const result = await listScheduleRows(props.profile.factoryId)
     if (request !== scheduleRequest) return false
-    scheduleRows.value = result.rows
+    scheduleRows.value = isHuakangA.value
+      ? result.rows.filter(row => !['', '/', '／', '-', '—', '未填合同号'].includes((row.contract_no || '').trim()))
+      : result.rows
+    if (filters.customer && !customerOptions.value.includes(filters.customer)) filters.customer = ''
     scheduleTaskCount.value = result.tasks
     return true
   } catch (error) {
@@ -166,9 +196,11 @@ const filteredOrders = computed(() => {
   const keyword = orderKeyword.value
   return orderSource.value
     .filter((order) => {
+      if (filters.customer && order.customer.trim() !== filters.customer) return false
       if (keyword) {
         const matched = order.products.some((product) =>
-          product.code.toLowerCase().includes(keyword) || product.name.toLowerCase().includes(keyword),
+          product.code.toLowerCase().includes(keyword) || product.name.toLowerCase().includes(keyword)
+          || product.nameEn?.toLowerCase().includes(keyword),
         ) || [order.contractNo, order.filingNo, order.so, order.salesOrderNo, order.poNo, order.special, order.customer].some((value) =>
           String(value || '').toLowerCase().includes(keyword),
         )
@@ -211,6 +243,11 @@ watch(pageCount, (count) => {
 
 watch(pageSize, () => { page.value = 1 })
 
+// A refresh notice includes the count before the user changed the filters.
+watch([orderKeyword, () => filters.customer], () => {
+  if (isHuakangA.value) refreshNote.value = ''
+}, { flush: 'sync' })
+
 function clearFilters() {
   Object.assign(filters, emptyFilters())
   selectedYear.value = 'all'
@@ -241,6 +278,15 @@ const importing = ref(false)
 const importFileError = ref('')
 const importFileWarnings = ref<string[]>([])
 const scheduleFileInput = ref<HTMLInputElement | null>(null)
+const encryptedScheduleFile = ref<File | null>(null)
+const schedulePassword = ref('')
+const schedulePasswordInput = ref<HTMLInputElement | null>(null)
+
+function cancelSchedulePassword() {
+  encryptedScheduleFile.value = null
+  schedulePassword.value = ''
+  importFileError.value = ''
+}
 
 async function importSchedule(history = false) {
   importing.value = true
@@ -265,30 +311,82 @@ async function importScheduleFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (!file || importing.value) return
+  cancelSchedulePassword()
+  await uploadScheduleFile(file)
+}
+
+async function retryScheduleFile() {
+  const file = encryptedScheduleFile.value
+  const password = schedulePassword.value
+  if (!file || !password || importing.value) return
+  schedulePassword.value = ''
+  await uploadScheduleFile(file, password)
+}
+
+async function uploadScheduleFile(file: File, password = '') {
+  const factoryId = props.profile.factoryId
+  const generation = getAuthenticationGeneration()
+  const isCurrent = () => workspaceActive && factoryId === props.profile.factoryId && generation === getAuthenticationGeneration()
   importing.value = true
   importFileError.value = ''
   importFileWarnings.value = []
   refreshNote.value = ''
   try {
-    const result = await importFactoryScheduleFile(props.profile.factoryId, file)
-    if (!workspaceActive) return
+    const result = password
+      ? await importFactoryScheduleFile(factoryId, file, password)
+      : await importFactoryScheduleFile(factoryId, file)
+    if (generation !== getAuthenticationGeneration()) return
+    let sizeNote = ''
+    let sizeWarning = ''
+    const sizes = factoryId === 'huaxing' ? result.size_mappings?.filter(row => row.sizeSpecId) : undefined
+    if (sizes?.length) {
+      try {
+        const added = saveImportedMappings(factoryId, sizes)
+        sizeNote = `识别 ${sizes.length} 条尺码，货号映射新增 ${added} 条`
+      } catch {
+        sizeWarning = '尺码未保存，请检查浏览器存储空间或权限，再从货号映射导入该文件。'
+      }
+    } else if (sizes) {
+      sizeWarning = '「尺码」页没有有效明细，请核对货号、装箱数和外箱厘米长宽高。'
+    }
+    if (!isCurrent()) return
+    cancelSchedulePassword()
+    if (sizeWarning) importFileWarnings.value.push(sizeWarning)
+    if (sizes && !result.groups) {
+      refreshNote.value = sizeNote
+      importFileWarnings.value.push('未识别到有效排单行，工厂排期单未更新。')
+      if (sizeNote) emit('notify', sizeNote)
+      return
+    }
     clearFilters()
+    nameLanguage.value = 'zh'
     fileImportTaskIds.value = result.task_ids?.length ? new Set(result.task_ids) : null
     const undated = result.undated_rows ? ` · ${result.undated_rows} 行走货期待定` : ''
     refreshNote.value = `${result.filename} 已导入 · ${result.groups} 组 / ${result.rows} 行${undated}`
+    if (sizeNote) refreshNote.value += ` · ${sizeNote}`
     if (result.skipped_rows) {
       const locations = result.skipped_locations?.map(({ sheet, row }) => `${sheet}第 ${row} 行`).join('、')
       const remaining = result.skipped_rows - (result.skipped_locations?.length ?? 0)
-      importFileWarnings.value.push(`${result.skipped_rows} 行未导入，请核对货号、合同号或 SO。${locations || ''}${locations && remaining > 0 ? `等 ${result.skipped_rows} 行` : ''}`)
+      const required = isHuakangA.value ? '合同号和货号' : '货号、合同号或 SO'
+      importFileWarnings.value.push(`${result.skipped_rows} 行未导入，请核对${required}。${locations || ''}${locations && remaining > 0 ? `等 ${result.skipped_rows} 行` : ''}`)
     }
     if (result.unrecognized_sheets?.length) {
       importFileWarnings.value.push(`未识别排期表头的工作表：${result.unrecognized_sheets.join('、')}`)
     }
-    emit('notify', `排期表导入完成：新增 ${result.created} 组、更新 ${result.updated} 组。`)
+    emit('notify', `排期表导入完成，新增 ${result.created} 组、更新 ${result.updated} 组。${sizeNote}`)
     await loadScheduleRows()
   } catch (error) {
-    if (workspaceActive) importFileError.value = `排期表导入失败：${getApiErrorMessage(error)}`
+    if (!isCurrent()) return
+    const code = isAxiosError<{ detail?: { code?: string } }>(error) ? error.response?.data?.detail?.code : undefined
+    if (code === 'PASSWORD_REQUIRED' || code === 'INVALID_PASSWORD') {
+      encryptedScheduleFile.value = file
+      if (code === 'INVALID_PASSWORD') importFileError.value = getApiErrorMessage(error)
+      void nextTick(() => schedulePasswordInput.value?.focus())
+    } else {
+      cancelSchedulePassword()
+      importFileError.value = `排期表导入失败：${getApiErrorMessage(error)}`
+    }
   } finally {
     importing.value = false
   }
@@ -339,8 +437,9 @@ function shortDate(value: string) {
   return value ? value.slice(5).replace('-', '/') : ''
 }
 
-function displayContract(value?: string) {
-  return String(value || '').replace(/\/10$/, '')
+function displayIdentifier(value?: string) {
+  const identifier = String(value || '')
+  return isHuakangA.value ? identifier : identifier.replace(/\/10$/, '')
 }
 
 function fullDate(value: string) {
@@ -388,11 +487,11 @@ function statusTone(order: ShippingOrder) {
             </p>
           </div>
           <p class="mt-1 text-[11px] text-slate-500">
-            按客要求走货期距今天由近到远 · 每页可选 50 / 100 / 200 条
+            {{ isHuakangA ? '按货期距今天由近到远 · 装箱显示总箱数' : '按客要求走货期距今天由近到远 · 每页可选 50 / 100 / 200 条' }}
           </p>
         </div>
         <div class="flex min-w-0 flex-wrap items-center gap-2">
-          <label class="relative w-full max-w-sm sm:w-64 lg:w-72 2xl:w-96">
+          <label class="relative w-full max-w-sm" :class="isHuakangA ? 'sm:w-56 lg:w-64 2xl:w-80' : 'sm:w-64 lg:w-72 2xl:w-96'">
             <span class="sr-only">搜索合同号或备案货号</span>
             <Search class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
             <input
@@ -403,6 +502,16 @@ function statusTone(order: ShippingOrder) {
               class="h-8 w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-[13px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15"
             >
           </label>
+          <select
+            v-if="isHuakangA"
+            v-model="filters.customer"
+            aria-label="客户筛选"
+            :title="filters.customer || '全部客户'"
+            class="h-8 w-full max-w-sm cursor-pointer rounded-lg border border-slate-200 bg-white px-2 text-[13px] text-slate-700 outline-none transition hover:border-teal-300 focus:border-teal-500 focus:ring-3 focus:ring-teal-500/15 sm:w-32"
+          >
+            <option value="">全部客户</option>
+            <option v-for="customer in customerOptions" :key="customer" :value="customer">{{ customer }}</option>
+          </select>
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[12px] font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
@@ -414,10 +523,11 @@ function statusTone(order: ShippingOrder) {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-2.5 text-[12px] font-semibold text-teal-800 transition hover:bg-teal-100 disabled:opacity-60"
+            :title="isHuaxing ? '同时将「尺码」页的有效明细填入华兴货号映射' : undefined"
             :disabled="importing"
             @click="scheduleFileInput?.click()"
           >
-            <FileSpreadsheet class="size-3.5" aria-hidden="true" />导入表格
+            <FileSpreadsheet class="size-3.5" aria-hidden="true" />只读导入表格
           </button>
           <input ref="scheduleFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" @change="importScheduleFile">
           <button
@@ -439,8 +549,18 @@ function statusTone(order: ShippingOrder) {
         </div>
       </header>
 
+      <form v-if="encryptedScheduleFile" class="flex flex-wrap items-end gap-2 border-b border-emerald-100 bg-emerald-50/60 px-4 py-3 sm:px-5" @submit.prevent="retryScheduleFile">
+        <label class="grid gap-1 text-[12px] text-slate-700">
+          排期表打开密码
+          <input ref="schedulePasswordInput" v-model="schedulePassword" type="password" required maxlength="255" autocomplete="off" class="h-8 w-52 rounded-lg border border-emerald-200 bg-white px-2">
+        </label>
+        <button type="submit" class="h-8 rounded-lg bg-emerald-800 px-3 text-[12px] font-semibold text-white disabled:opacity-50" :disabled="!schedulePassword || importing">只读导入</button>
+        <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] text-emerald-900" :disabled="importing" @click="cancelSchedulePassword">取消</button>
+        <span class="max-w-full break-all text-[12px] text-slate-600">{{ encryptedScheduleFile.name }}</span>
+      </form>
+
       <div v-if="fileImportTaskIds" class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-slate-100 px-4 py-2 text-[12px] sm:px-5">
-        <span class="text-slate-600">{{ orderKeyword ? '正在搜索当前厂区的全部排期' : '正在查看本次导入涉及的排期组' }}</span>
+        <span class="text-slate-600">{{ searchingAllSchedules ? '正在搜索当前厂区的全部排期' : '正在查看本次导入涉及的排期组' }}</span>
         <button type="button" class="font-semibold text-teal-700 hover:underline" @click="showAllSchedules">查看全部排期</button>
       </div>
 
@@ -452,21 +572,57 @@ function statusTone(order: ShippingOrder) {
       </ul>
 
       <div class="overflow-x-auto">
-        <table class="w-full min-w-[1300px] border-collapse text-left text-[12px] leading-4">
+        <table
+          class="w-full border-collapse text-left text-[12px] leading-4"
+          :class="isHuakangA ? 'min-w-[840px] table-fixed [overflow-wrap:anywhere]' : isHuaxing ? 'min-w-[880px]' : 'min-w-[1300px]'"
+        >
+          <colgroup v-if="hasBilingualNames">
+            <col class="w-[12%]">
+            <col class="w-[14%]">
+            <col class="w-[12%]">
+            <col class="w-[10%]">
+            <col class="w-[20%]">
+            <col class="w-[9%]">
+            <col span="2" class="w-[7%]">
+            <col>
+          </colgroup>
+          <colgroup v-else-if="isHuakangA">
+            <col class="w-[13%]">
+            <col class="w-[16%]">
+            <col class="w-[20%]">
+            <col class="w-[12%]">
+            <col class="w-[11%]">
+            <col class="w-[7%]">
+            <col span="2" class="w-[6%]">
+            <col>
+          </colgroup>
           <thead class="whitespace-nowrap bg-slate-50 text-[11px] font-semibold text-slate-500">
             <tr>
-              <th scope="col" class="px-2 py-1.5">客出单日期</th>
-              <th scope="col" class="px-2 py-1.5">ID</th>
+              <template v-if="showOrderMetadata">
+                <th scope="col" class="px-2 py-1.5">客出单日期</th>
+                <th scope="col" class="px-2 py-1.5">ID</th>
+              </template>
               <th scope="col" class="px-2 py-1.5">合同号</th>
               <th scope="col" class="px-2 py-1.5">备案号</th>
-              <th scope="col" class="px-2 py-1.5">销售订单号</th>
+              <th v-if="showOrderMetadata" scope="col" class="px-2 py-1.5">销售订单号</th>
               <th scope="col" class="px-2 py-1.5">客户</th>
-              <th scope="col" class="px-2 py-1.5">箱唛 / PO</th>
-              <th scope="col" class="px-2 py-1.5">产品中文名称</th>
+              <th scope="col" class="px-2 py-1.5" :title="isHuakangA ? '第三方客户 PO NO' : undefined">{{ isHuakangA ? '箱唛数' : '箱唛 / PO' }}</th>
+              <th scope="col" class="px-2 py-1.5">
+                <select
+                  v-if="hasBilingualNames"
+                  v-model="nameLanguage"
+                  aria-label="产品名称语言"
+                  class="h-6 rounded-md border border-teal-200 bg-white px-1 text-[11px] font-semibold text-teal-800 focus-visible:outline-2 focus-visible:outline-teal-600"
+                >
+                  <option value="zh">产品中文名称</option>
+                  <option value="en">产品英文名称</option>
+                </select>
+                <template v-else>产品中文名称</template>
+              </th>
               <th scope="col" class="px-2 py-1.5 text-right">数量</th>
               <th scope="col" class="px-2 py-1.5 text-right">装箱</th>
-              <th scope="col" class="px-2 py-1.5">客要求走货期</th>
-              <th scope="col" class="px-2 py-1.5">验货日期</th>
+              <th v-if="!isHuakangA" scope="col" class="px-2 py-1.5">客要求走货期</th>
+              <th v-if="showOrderMetadata" scope="col" class="px-2 py-1.5">验货日期</th>
               <th scope="col" class="px-2 py-1.5 text-right">CBM</th>
               <th scope="col" class="px-2 py-1.5">备注</th>
             </tr>
@@ -477,22 +633,33 @@ function statusTone(order: ShippingOrder) {
               :key="`${order.id}-${order.contractNo || ''}-${order.filingNo || ''}-${index}`"
               class="bg-white hover:bg-slate-50/60"
             >
-              <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.orderDate ? fullDate(order.orderDate) : '—' }}</td>
-              <td class="px-2 py-1 font-semibold tabular-nums text-slate-800">{{ order.id }}</td>
+              <template v-if="showOrderMetadata">
+                <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.orderDate ? fullDate(order.orderDate) : '—' }}</td>
+                <td class="px-2 py-1 font-semibold tabular-nums text-slate-800">{{ order.id }}</td>
+              </template>
               <td class="px-2 py-1">
-                <button type="button" class="font-semibold tabular-nums text-teal-700 underline-offset-2 hover:underline" :aria-label="`查看 SO ${order.so}`" @click="openDetail(order)">
-                  {{ displayContract(order.contractNo) || order.so }}
+                <button
+                  type="button"
+                  class="font-semibold tabular-nums text-teal-700 underline-offset-2 hover:underline"
+                  :aria-label="`查看 SO ${order.so}`"
+                  @click="openDetail(order)"
+                >
+                  {{ displayIdentifier(order.contractNo) || order.so }}
                 </button>
               </td>
               <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.products.map((product) => product.code).join(' / ') || '—' }}</td>
-              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.salesOrderNo || order.so || '—' }}</td>
+              <td v-if="showOrderMetadata" class="px-2 py-1 tabular-nums text-slate-700">{{ order.salesOrderNo || order.so || '—' }}</td>
               <td class="px-2 py-1 text-slate-700">{{ order.customer || '—' }}</td>
               <td class="px-2 py-1 tabular-nums text-slate-600">{{ order.poNo || '—' }}</td>
-              <td class="max-w-[160px] truncate px-2 py-1 text-slate-700" :title="order.products[0]?.name">{{ order.products[0]?.name || '—' }}</td>
+              <td
+                class="px-2 py-1 text-slate-700"
+                :class="hasBilingualNames ? 'whitespace-normal' : 'max-w-[160px] truncate'"
+                :title="displayProductName(order)"
+              >{{ displayProductName(order) }}</td>
               <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.quantity ?? '—' }}</td>
-              <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ order.packing ?? '—' }}</td>
-              <td class="px-2 py-1 tabular-nums text-slate-700">{{ order.requestedShipDate ? fullDate(order.requestedShipDate) : '待定' }}</td>
-              <td class="whitespace-pre-line px-2 py-1 tabular-nums text-slate-700">{{ order.inspectionDate?.match(/^\d{4}-\d{2}-\d{2}$/) ? fullDate(order.inspectionDate) : order.inspectionDate || '—' }}</td>
+              <td class="px-2 py-1 text-right tabular-nums text-slate-700">{{ (isHuakangA ? order.cartons : order.packing) ?? '—' }}</td>
+              <td v-if="!isHuakangA" class="px-2 py-1 tabular-nums text-slate-700">{{ order.requestedShipDate ? fullDate(order.requestedShipDate) : '待定' }}</td>
+              <td v-if="showOrderMetadata" class="whitespace-pre-line px-2 py-1 tabular-nums text-slate-700">{{ order.inspectionDate?.match(/^\d{4}-\d{2}-\d{2}$/) ? fullDate(order.inspectionDate) : order.inspectionDate || '—' }}</td>
               <td class="px-2 py-1 text-right tabular-nums text-slate-800">{{ order.cbm.toFixed(2) }}</td>
               <td class="max-w-[190px] truncate px-2 py-1 text-slate-500" :title="order.remark">{{ order.remark || '—' }}</td>
             </tr>
@@ -500,7 +667,14 @@ function statusTone(order: ShippingOrder) {
         </table>
       </div>
 
-      <div v-if="!pagedOrders.length" class="px-5 py-12 text-center" role="status">
+      <div v-if="isHuakangA && !scheduleRows.length && !orderKeyword && !fileImportTaskIds && !scheduleError" class="px-5 py-12 text-center" role="status">
+        <p v-if="scheduleLoading" class="text-[12px] text-slate-500">正在读取排单…</p>
+        <template v-else>
+          <p class="text-[13px] font-semibold text-slate-800">华康 A 暂无排单</p>
+          <p class="mt-1 text-[12px] text-slate-500">点击「只读导入表格」导入排期。</p>
+        </template>
+      </div>
+      <div v-else-if="!pagedOrders.length && !(isHuakangA && scheduleError)" class="px-5 py-12 text-center" role="status">
         <p class="text-[13px] font-semibold text-slate-800">没有匹配的出货单</p>
         <p class="mt-1 text-[12px] text-slate-500">调整关键字或筛选条件，或清空筛选查看全部 {{ orderSource.length }} 票。</p>
         <button type="button" class="mt-3 text-[12px] font-semibold text-teal-700 hover:underline" @click="clearFilters">清空筛选</button>

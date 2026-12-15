@@ -115,6 +115,41 @@ def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F81
     assert [row['id'] for row in tasks] == [task['id']]
 
 
+def test_huakang_a_schedule_skips_booking_placeholders_and_po_only_packing_lines(client):  # noqa: F811
+    from openpyxl import Workbook
+
+    factory = 'huakang-a'
+    params = {'factory_id': factory}
+    booking = upload(client, factory, 'booking.eml', booking_email()).json()
+    confirmed = client.post(
+        f"/api/shipping/mail/batches/{booking['batch']['id']}/confirm",
+        json={**params, 'item_ids': [booking['items'][0]['id']], 'modules': ['so']},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    task_id = confirmed.json()['tasks'][0]['id']
+    docs = client.get('/api/shipping/generated-docs', params={**params, 'module': 'so'}).json()['docs']
+    doc = next(doc for doc in docs if doc['task_id'] == task_id)
+    assert client.get('/api/shipping/schedule/rows', params=params).json() == {'rows': [], 'tasks': 0}
+
+    book = Workbook()
+    book.active.append(['订舱号', '货号', '数量', '合同号', '客户PO'])
+    book.active.append(['B1', 'SKIP', 3, '', 'PO-1'])
+    book.active.append(['B1', 'KEEP', 4, '00042/10', 'PO-2'])
+    buffer = BytesIO()
+    book.save(buffer)
+    batch = upload(client, factory, 'packing.xlsx', buffer.getvalue()).json()
+    item, = batch['items']
+    assert item['packing_schedule_rows'] == 1 and len(item['items']) == 2
+    url = f"/api/shipping/mail/batches/{batch['batch']['id']}/packing-schedule"
+    for _ in range(2):
+        imported = client.post(url, json={**params, 'item_id': item['id']})
+        assert imported.status_code == 200, imported.text
+        assert [line['product_code'] for line in imported.json()['tasks'][0]['items']] == ['KEEP']
+    schedule = client.get('/api/shipping/schedule/rows', params=params).json()
+    assert schedule['tasks'] == 1 and [r['contract_no'] for r in schedule['rows']] == ['00042/10']
+    assert client.get(f"/api/shipping/generated-docs/{doc['id']}", params=params).status_code == 200
+
+
 def test_bulk_truck_export_and_history_use_xlsx_when_template_is_unavailable(client, monkeypatch, tmp_path):  # noqa: F811
     from openpyxl import load_workbook
 

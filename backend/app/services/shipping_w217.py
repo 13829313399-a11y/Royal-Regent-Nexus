@@ -25,7 +25,7 @@ from app.models.shipping_mail import ShippingGeneratedDoc
 from app.services import file_open, shipping_exports
 from app.services.shipping_mail_service import authorize
 from app.services.shipping_sheet_layout import center_xlsx_table
-from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, cbm_formula, normalize_shipment_line, shipping_number, w217_weight
+from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, carton_cbm_from_specification, cbm_formula, normalize_shipment_line, shipping_number, w217_weight
 from app.services.sparse_worksheet import insert_rows
 from app.services.transaction_lock import lock_transaction
 from app.services.xlsx_formula import save_with_formula_results
@@ -51,6 +51,7 @@ DETAIL_HEADERS = (
     'CBM', '出口国家', '每箱毛重', '每箱净重', '每箱体积', '品牌', 'SO', 'PO', '船期', '备注',
 )
 Number = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+DimensionKey = Literal['rawLength', 'rawWidth', 'rawHeight', 'cartonLength', 'cartonWidth', 'cartonHeight', 'cbmPerCarton']
 
 
 class W217Header(BaseModel):
@@ -85,6 +86,8 @@ class W217Line(BaseModel):
     grossPerCarton: Number | None = None
     netPerCarton: Number | None = None
     cartonVolume: Number | None = None
+    cartonDimensions: dict[DimensionKey, Number | None] | None = None
+    cbmOverride: Number | None = None
     brand: str = ''
     so: str = ''
     po: str = ''
@@ -389,6 +392,7 @@ def parse_workbook(content: bytes, *, restore_export: bool = False) -> W217Draft
             piecesPerCarton=int(packing[1]) if packing else None, quantity=None if packing else _number(detail[5]),
             cartons=_number(detail[6]), boards=_number(detail[7]), country=_text(row[11]),
             grossPerCarton=_number(detail[12]), netPerCarton=_number(detail[13]), cartonVolume=_number(detail[14]),
+            cbmOverride=_number(detail[10]) if isinstance(row[10], (int, float)) else None,
             brand=_text(row[15]).strip(), so=_identifier(detail[16]), po=_identifier(detail[17]),
             shippingNote=_text(row[18]), remark=_text(row[19]),
         ))
@@ -494,7 +498,9 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
         for index in range(detail_rows - spacer_count):
             row += 1
             line = draft.lines[index] if index < len(draft.lines) else W217Line()
-            if row == last_detail and (line.cartonVolume is not None or line.brand):
+            carton_cbm = carton_cbm_from_specification(line.cartonDimensions)
+            carton_volume = line.cartonVolume if carton_cbm is None else carton_cbm * divisor
+            if row == last_detail and (carton_volume is not None or line.brand):
                 sheet.unmerge_cells(f'O{row}:P{row}')
                 sheet[f'P{row}']._style = copy(sheet[f'P{row - 1}']._style)
             values = line.model_dump(exclude_defaults=True, exclude={'remark', 'blankAfter'})
@@ -502,7 +508,7 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
                 'A': index + 1 if values else None,
                 'B': line.tradingHouse, 'C': line.contract, 'D': line.filingCode, 'E': line.declareCode,
                 'F': line.quantity, 'G': line.cartons, 'H': line.boards, 'I': None, 'J': None, 'K': None,
-                'L': line.country, 'M': line.grossPerCarton, 'N': line.netPerCarton, 'O': line.cartonVolume,
+                'L': line.country, 'M': line.grossPerCarton, 'N': line.netPerCarton, 'O': carton_volume,
                 'P': line.brand, 'Q': line.so, 'R': line.po, 'S': line.shippingNote, 'T': line.remark,
             }.items():
                 cell = sheet[f'{column}{row}']
@@ -515,7 +521,9 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
                 sheet[f'F{row}'] = f'=IF(G{row}="","",ROUND(G{row}*{line.piecesPerCarton},0))'
             for column, rate in (('I', 'M'), ('J', 'N')):
                 sheet[f'{column}{row}'] = f'=IF(OR(G{row}="",{rate}{row}=""),"",ROUND(ROUND(G{row}*{rate}{row},12),0))'
-            sheet[f'K{row}'] = '=' + cbm_formula(f'G{row}', f'O{row}', divisor)
+            sheet[f'K{row}'] = (
+                '=' + cbm_formula(f'G{row}', f'O{row}', divisor) if line.cbmOverride is None else line.cbmOverride
+            )
             if divisor == CUBIC_FEET_PER_CBM:
                 sheet[f'K{row}'].number_format = '0.00'
             cartons = line.cartons
@@ -524,7 +532,9 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
             )
             gross = w217_weight(cartons, line.grossPerCarton)
             net = w217_weight(cartons, line.netPerCarton)
-            cbm = cartons * (line.cartonVolume / divisor) if cartons is not None and line.cartonVolume is not None else None
+            cbm = line.cbmOverride
+            if cbm is None and cartons is not None and carton_volume is not None:
+                cbm = cartons * (carton_volume / divisor)
             for column, result in zip(totals, (quantity, cartons, line.boards, gross, net, cbm)):
                 if result is not None:
                     totals[column] += result

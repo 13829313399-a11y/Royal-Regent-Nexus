@@ -14,7 +14,7 @@ from app.services import file_open
 from app.services import shipping_mail_service as service
 from app.services import shipping_mail_account_service as accounts
 from app.services import shipping_loading
-from app.services import shipping_exports
+from app.services import shipping_guides
 from app.services import shipping_zuru
 from app.services import shipping_truck
 from app.services import shipping_bulk_truck
@@ -124,18 +124,17 @@ class ZuruExportRequest(BaseModel):
     lines: list[dict] = Field(default_factory=list)
 
 
-def _shipping_guide():
-    path = settings.shipping_guide_path or shipping_exports.desktop_directory() / '船务指南.ppt'
-    if path.suffix.lower() not in {'.ppt', '.pptx'} or not path.is_file():
-        raise HTTPException(404, '找不到船务指南，请检查桌面文件或 SHIPPING_GUIDE_PATH 配置。')
-    return path
-
-
 @router.get('/guide')
 def download_shipping_guide(user: User, factory_id: str):
     service.authorize(user, factory_id, 'read')
-    path = _shipping_guide()
-    return FileResponse(path, filename=path.name, headers={'Cache-Control': 'no-store'})
+    path, filename = shipping_guides.resolve(factory_id)
+    return FileResponse(path, filename=filename, headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/guide')
+def import_shipping_guide(user: User, factory_id: str, file: Annotated[UploadFile, File()]):
+    service.authorize(user, factory_id, 'write')
+    return {'filename': shipping_guides.publish(factory_id, file.filename or '', _read(file))}
 
 
 @router.post('/guide/open')
@@ -145,12 +144,9 @@ def open_shipping_guide(request: Request, user: User, factory_id: str):
     if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
             or urlsplit(request.headers.get('origin', str(request.base_url))).hostname not in local_hosts):
         raise HTTPException(400, '请在运行船务服务的电脑上打开指南进行编辑。')
-    path = _shipping_guide()
-    try:
-        file_open.open_path(str(path), require_launch=True)
-    except OSError as exc:
-        raise HTTPException(503, '无法打开船务指南，请检查本机的 WPS 或 PowerPoint 文件关联。') from exc
-    return {'filename': path.name}
+    path, filename = shipping_guides.resolve(factory_id)
+    copy = shipping_guides.open_edit_copy(factory_id, path)
+    return {'filename': filename, 'edit_path': str(copy)}
 
 
 @router.post('/mail/preview')
@@ -674,7 +670,7 @@ async def code_mapping_import(
 ):
     service.authorize(user, factory_id, 'write')
     raw = await file.read()
-    rows = shipping_code_mapping.parse_code_mapping_workbook(raw, file.filename or 'mapping.xlsx')
+    rows = shipping_code_mapping.parse_code_mapping_workbook(raw, file.filename or 'mapping.xlsx', factory_id=factory_id)
     return {'filename': file.filename or 'mapping.xlsx', 'rows': rows, 'count': len(rows)}
 
 
@@ -683,9 +679,10 @@ def schedule_file_import(
     db: Db, user: User,
     factory_id: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
+    password: Annotated[str, Form()] = '',
 ):
     return shipping_schedule_file.import_schedule_workbook(
-        db, user, factory_id, file.filename or 'schedule.xlsx', _read(file),
+        db, user, factory_id, file.filename or 'schedule.xlsx', _read(file), password=password,
     )
 
 
@@ -704,6 +701,8 @@ def schedule_import_status(db: Db, user: User, factory_id: str = Query(...)):
     rows = db.scalars(select(ShippingTask).where(
         ShippingTask.factory_id == factory_id, ShippingTask.source == 'schedule',
     )).all()
+    if factory_id == 'huakang-a':
+        return {'tasks': len({row['task_id'] for row in service.expand_schedule_rows(rows)})}
     return {'tasks': len(rows)}
 
 

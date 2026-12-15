@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from app.models.customer_order_ledger import OrderLedgerLine
 from app.models.shipping_mail import ShippingTask
+from app.services.shipping_schedule import accepts_schedule_contract
 
 SOURCE = 'schedule'
 
@@ -121,6 +122,8 @@ def import_factory_schedule(db, factory_id: str, *, window_days: int = 120, incl
     groups: dict[str, dict] = {}
     for line in lines:
         data = line.data or {}
+        if not accepts_schedule_contract(factory_id, data.get('contract_no')):
+            continue
         ship_date = _text(data.get('requested_ship_date'))
         if not ship_date or not (floor <= ship_date <= ceiling):
             continue

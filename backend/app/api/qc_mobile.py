@@ -34,7 +34,7 @@ COOKIE = "qc_mobile_session"
 TTL = 8 * 60 * 60
 TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 HEADERS = {**NO_CACHE, "Referrer-Policy": "no-referrer"}
-SHARED_ASSETS = frozenset({"button-motion.css", "qc-photo-shapes.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css", "qc-layer-back.js", "photo-swipe.js"})
+SHARED_ASSETS = frozenset({"button-motion.css", "qc-photo-shapes.js", "qc-photo-annotation.js", "qc-photo-text.css", "qc-glass-guide.js", "qc-glass-guide.css", "qc-layer-back.js", "photo-swipe.js"})
 MOBILE_ASSETS = frozenset({"index.html", "app.js", "app.css", "icon.svg", "remote.js", "photo-gallery.js", "inspector.js"}) | SHARED_ASSETS
 MOBILE_READY = {"service": "qc-mobile", "ready": True}
 DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -160,13 +160,17 @@ async def pairing_body(request: Request):
     return await body(request)
 
 
+def ensure_pairing_access(db, user, factory):
+    _ensure_permission(db, user, "qc_inspection:read", factory)
+    _ensure_permission(db, user, "qc_inspection:result_write", factory)
+
+
 def validate(grant, db, request):
     parent = db.get(AuthSession, grant["parent_session"])
     user = authenticated_session_user(db, parent, method=request.method, path=request.url.path)
     if user.id != grant["actor"] or user.authorization_version != grant["auth_version"]:
         raise HTTPException(401, "账号权限已变化，请重新扫码")
-    _ensure_permission(db, user, "qc_inspection:read", grant["factory"])
-    _ensure_permission(db, user, "qc_inspection:result_write", grant["factory"])
+    ensure_pairing_access(db, user, grant["factory"])
     return user
 
 
@@ -251,9 +255,12 @@ async def create_pairing(request: Request, db: Session = Depends(get_db), user=D
     if set(data) - {"factory","mode"} or not isinstance(data.get("factory"),str) or data["factory"] not in COMPANIES or mode not in ("inspector","clerk"):
         raise HTTPException(422, "请选择有效厂区")
     factory = data["factory"]
-    _ensure_permission(db, user, "qc_inspection:read", factory)
-    _ensure_permission(db, user, "qc_inspection:result_write", factory)
+    ensure_pairing_access(db, user, factory)
     origin = await pairing_origin(factory)
+    # Re-read the desktop session and authorization after waiting for the network.
+    db.expire_all()
+    user = get_current_user(request, db)
+    ensure_pairing_access(db, user, factory)
     import qrcode
     token, pairing_id = secrets.token_urlsafe(32), secrets.token_hex(16)
     expires = time.time() + (3600 if mode == "inspector" else 300)
@@ -286,7 +293,13 @@ async def manage_pairing(identifier: str, request: Request, db: Session = Depend
             (identifier,request.state.auth_session_id,user.id)).fetchone()
         if not row:
             raise HTTPException(404,"未找到此二维码，请换码")
-        _ensure_permission(db,user,"qc_inspection:result_write",row["factory"])
+        if request.method == "POST":
+            # The issuer can still retire a stale code with write permission.
+            _ensure_permission(db, user, "qc_inspection:result_write", row["factory"])
+        else:
+            ensure_pairing_access(db, user, row["factory"])
+            if user.authorization_version != row["auth_version"]:
+                raise HTTPException(409, "账号权限已变化，请换码")
         revoked = bool(row["revoked"]) or request.method=="POST"
         if request.method=="POST":
             conn.execute("UPDATE pairing_roles SET revoked=1 WHERE grant_id=?", (identifier,))

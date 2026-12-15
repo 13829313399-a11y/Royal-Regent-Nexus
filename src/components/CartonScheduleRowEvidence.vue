@@ -17,7 +17,18 @@ const motherLabel = computed(() => {
   const unit = /箱/.test(line.packaging_type) && ['个', '箱'].includes(line.unit) ? '箱' : line.unit
   return `母单余 ${scheduleAmount(line.balance)} ${unit}`
 })
-const statusText = computed(() => props.row.label === '排期有新变动待核' ? '排期变动待核' : props.row.label)
+const statusText = computed(() => {
+  const { row } = props
+  if (row.date_lost) return '原来有交期，新表交期读不出'
+  if (row.label === '排期有新变动待核') return '排期有变化，先核对'
+  if (row.label === '待核对并确认下单') return '已有采购单，等确认'
+  if (row.label === '前版有效行 · 等待核实冲突') return '新版有冲突，先核对'
+  if (row.label === '取消数量待核') return '排期取消了，先核对剩余数量'
+  if (row.label === '退单待核对') return '排期已退，核对原采购单'
+  return row.label.replace('缺少订单身份', '原表缺合同号、货号或 SO／PO，不能确认这单')
+    .replace('缺少有效数量', '原表没有有效数量，先核对')
+    .replace('同批重号', '同一份排期有重号，先核对')
+})
 const lostDate = computed(() => props.row.changes.find(change => change.field === '客户交期'))
 const statusHelp = computed(() => props.row.label === '取消数量待核'
   ? '先核对取消后是否还有需求。原表更正为零并补导后，未下单记录自动归历史。'
@@ -38,12 +49,12 @@ function restoreFocus(event: Event) {
 
 <template>
   <div class="min-w-0 space-y-0.5">
-    <div class="flex min-w-0 items-center gap-1 whitespace-nowrap">
+    <div class="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5">
       <button v-if="row.date_lost" type="button" aria-haspopup="dialog" title="查看原有效日期和新版原文"
-        class="min-w-0 truncate rounded-full bg-amber-50 px-1.5 py-0.5 font-semibold text-amber-900 underline decoration-dotted underline-offset-2 focus-visible:outline focus-visible:outline-teal-700"
+        class="min-w-0 text-left font-semibold leading-4 text-amber-900 underline decoration-dotted underline-offset-2 focus-visible:outline focus-visible:outline-teal-700"
         @click="open('date', $event)">{{ statusText }}</button>
-      <span v-else class="min-w-0 truncate rounded-full px-1.5 py-0.5 font-semibold"
-        :class="row.queue === 'ATTENTION' || row.queue === 'DATA_ISSUE' ? 'bg-amber-50 text-amber-900' : 'bg-slate-100 text-slate-700'"
+      <span v-else class="min-w-0 line-clamp-2 font-semibold leading-4"
+        :class="row.queue === 'ATTENTION' ? 'text-amber-900' : 'text-slate-700'"
         :title="statusHelp">{{ statusText }}</span>
       <span v-if="row.paused" class="shrink-0 rounded bg-amber-100 px-1 py-0.5 text-amber-950" title="暂停 · 下单前核实">暂停</span>
       <button v-if="row.mother_hint" type="button" aria-haspopup="dialog" :title="motherLabel + ' · 查看母单明细'"

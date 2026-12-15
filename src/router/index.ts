@@ -45,7 +45,7 @@ const routes: RouteRecordRaw[] = [
     path: '/supplier-quality/:client(mobile)?',
     name: 'supplier-quality',
     component: () => import('@/views/SupplierQualityView.vue'),
-    meta: { title: '供应商质量管理', requiresAuth: true, qcFactoryWorkspace: true },
+    meta: { title: '供应商质量管理', requiresAuth: true, qcFactoryWorkspace: true, fullPage: true },
   },
   { path: '/modules/sales-business/material-planning', name: 'material-planning', component: () => import('@/features/material-planning/MaterialPlanningView.vue'), meta: { title: '需求试算草稿', requiresAuth: true, permissions: ['material_plan:read'], strictPermissions: true, enforcePermissions: true, permissionFactoryId: 'huakang-c', permissionDepartment: 'sales-business' } },
   { path: '/modules/pmc-warehouse/process-material-dates', name: 'process-material-dates', component: () => import('@/features/material-planning/ProcessDatesView.vue'), meta: { title: '工序物料期', requiresAuth: true, permissions: ['material_plan:dates_read'], strictPermissions: true, enforcePermissions: true, permissionFactoryId: 'huakang-c', permissionDepartment: 'pmc-warehouse' } },

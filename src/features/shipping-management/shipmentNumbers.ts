@@ -1,3 +1,5 @@
+import { cartonCbmFromSpecification, type CartonDimensions } from './cartonDimensions'
+
 export const CUBIC_FEET_PER_CBM = 35.34
 
 type ShipmentVolume = {
@@ -9,6 +11,16 @@ type ShipmentVolume = {
 
 export function shipmentCbm(cartons: number | null, cubicFeet: number | null, divisor = CUBIC_FEET_PER_CBM) {
   return cartons === null || cubicFeet === null ? null : cartons * (cubicFeet / divisor)
+}
+
+export function shipmentAutomaticCbm(line: { cartons?: number | null; cbm?: number | null; cartonDimensions?: CartonDimensions | null }) {
+  const rate = cartonCbmFromSpecification(line.cartonDimensions)
+  if (rate === null) return line.cbm ?? null
+  return line.cartons == null ? null : line.cartons * rate
+}
+
+export function shipmentLineCbm(line: Parameters<typeof shipmentAutomaticCbm>[0] & { cbmOverride?: number | null }) {
+  return line.cbmOverride ?? shipmentAutomaticCbm(line)
 }
 
 export function updateShipmentVolume(line: ShipmentVolume, cubicFeet: unknown) {
@@ -62,6 +74,31 @@ function wholeWeight(cartons: number | null, perCarton: number | null, weight: n
 export function recalculateShipmentWeights(line: ShipmentMeasures, recalculate = true) {
   line.grossWeight = wholeWeight(line.cartons, line.grossPerCarton, line.grossWeight, recalculate)
   line.netWeight = wholeWeight(line.cartons, line.netPerCarton, line.netWeight, recalculate)
+}
+
+export function updateShipmentCartons(line: ShipmentMeasures & ShipmentVolume, cartons: number | null) {
+  if (cartons === line.cartons) return
+  // Older drafts can have only a total CBM. Derive the rate using the old count first.
+  initializeShipmentVolume(line)
+  applyCartons(line, cartons)
+  initializeShipmentVolume(line)
+}
+
+function applyCartons(line: ShipmentMeasures & ShipmentVolume, cartons: number | null) {
+  if (cartons === line.cartons) return
+  line.cartons = cartons
+  recalculateShipmentWeights(line)
+  if (line.cartonVolume != null) updateShipmentVolume(line, line.cartonVolume)
+}
+
+export function editShipmentCartons(line: ShipmentMeasures & ShipmentVolume, event: Event) {
+  const input = event.target as HTMLInputElement
+  const value = shippingNumber(input.value)
+  const cartons = value === null || value < 0 ? null : roundShippingNumber(value)
+  // A row without an original count keeps its source CBM until the input is committed.
+  applyCartons(line, cartons)
+  const display = String(cartons ?? '')
+  if (input.value !== display) input.value = display
 }
 
 export function normalizeShipmentLine(line: ShipmentMeasures) {

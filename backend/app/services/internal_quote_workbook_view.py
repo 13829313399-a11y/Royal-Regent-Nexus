@@ -231,7 +231,12 @@ def serialize_workbook(workbook, *, evaluator=None, compact=False):
             merged[(area.min_row, area.min_col)] = (area.max_row - area.min_row + 1, area.max_col - area.min_col + 1)
             covered.update((r, c) for r in range(area.min_row, area.max_row + 1) for c in range(area.min_col, area.max_col + 1) if (r, c) != (area.min_row, area.min_col))
         rows = []
-        for row in sheet:
+        visible_end = sheet.max_column
+        # Calculation-only columns at the right of a generated quotation
+        # stay available to WorkbookValues but do not expand the preview.
+        while source is None and visible_end > 1 and sheet.column_dimensions[get_column_letter(visible_end)].hidden:
+            visible_end -= 1
+        for row in sheet.iter_rows(max_col=visible_end):
             cells = []
             for cell in row:
                 if (cell.row, cell.column) in covered:
@@ -257,7 +262,7 @@ def serialize_workbook(workbook, *, evaluator=None, compact=False):
                               **({"style_id": style_id} if compact else {"style": styles[style_id]}),
                               "binding": None if source is not None else getattr(sheet, "_quote_bindings", {}).get(cell.coordinate)})
             rows.append({"index": row[0].row, "height": max(20, (sheet.row_dimensions[row[0].row].height or 15) * 4 / 3), "cells": cells})
-        widths = [round((sheet.column_dimensions[get_column_letter(c)].width or 13) * 7 + 5) for c in range(1, sheet.max_column + 1)]
+        widths = [round((sheet.column_dimensions[get_column_letter(c)].width or 13) * 7 + 5) for c in range(1, visible_end + 1)]
         images = []
         for picture in sheet._images:
             anchor = picture.anchor

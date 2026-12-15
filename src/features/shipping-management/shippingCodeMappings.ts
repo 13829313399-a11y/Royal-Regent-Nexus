@@ -44,11 +44,7 @@ export interface CodeRow {
 
 export const yearOptions = ['2026', '2025', '2024', '2023', '2022', '2021', '2020'] as const
 
-export const mappingDimensionFields = [
-  { key: 'cartonLength', rawKey: 'rawLength', label: '长（cm）', shortLabel: 'L', inchAllowance: 0.25 },
-  { key: 'cartonWidth', rawKey: 'rawWidth', label: '宽（cm）', shortLabel: 'W', inchAllowance: 0.25 },
-  { key: 'cartonHeight', rawKey: 'rawHeight', label: '高（cm）', shortLabel: 'H', inchAllowance: 0.5 },
-] as const
+export { mappingDimensionFields } from './cartonDimensions'
 
 export function legacyRowKey(row: CodeRow) {
   if (row.sizeSpecId) return `size-spec:${row.sizeSpecId}`
@@ -85,6 +81,33 @@ export function loadCustomRows(factoryId: string): CodeRow[] {
   } catch {
     return []
   }
+}
+
+export function saveImportedMappings(factoryId: string, incoming: CodeRow[]): number {
+  if (!incoming.length) return 0
+  const key = customMappingKey(factoryId)
+  // Read again after the upload. A failed read must never replace the saved
+  // mappings or reintroduce a previously deleted specification.
+  let added: CodeRow[]
+  try {
+    const existing: CodeRow[] = JSON.parse(window.localStorage.getItem(key) ?? '[]')
+    const deleted: string[] = JSON.parse(window.localStorage.getItem(deletedMappingKey(factoryId)) ?? '[]')
+    if (!Array.isArray(existing) || !Array.isArray(deleted)) throw new Error()
+    const known = new Set([...deleted, ...existing.filter(row => row.sizeSpecId).map(rowKey)])
+    added = incoming.filter(row => {
+      if (!row.sizeSpecId) return true
+      const id = rowKey(row)
+      if (known.has(id)) return false
+      known.add(id)
+      return true
+    })
+    if (!added.length) return 0
+    window.localStorage.setItem(key, JSON.stringify([...added, ...existing]))
+  } catch {
+    throw new Error('货号映射未保存，请检查浏览器存储空间或权限后重试。')
+  }
+  window.dispatchEvent(new StorageEvent('storage', { key }))
+  return added.length
 }
 
 function rateFromTotal(total: unknown, cartons: number) {

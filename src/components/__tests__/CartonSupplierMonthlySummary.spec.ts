@@ -41,7 +41,7 @@ it('includes verified cash refunds in the source formula without displaying a go
   expect(refund.text()).toContain('CASH-1')
   expect(refund.findAll('td')[5]?.text()).toBe('—')
   await refund.get('button').trigger('click')
-  expect(wrapper.emitted('open-return')).toEqual([['huaxing', 'return-1', 'refund-1']])
+  expect(wrapper.emitted('open-return')).toEqual([['huaxing', 'return-1', 'refund-1', { customerKey: '', search: '', sourceKey: 'REFUND:1' }]])
   wrapper.unmount()
 })
 
@@ -125,10 +125,28 @@ it('checks the supplier signs the full exact revision, shows zero-net stale and 
     expect(monthlyExport).toHaveBeenCalledWith(true, expect.objectContaining({ scope: 'CONFIRMED', version: 1 }))
     await wrapper.setProps({ search: '' })
     await button('提出异议').trigger('click')
+    await wrapper.get('input[value="month"]').setValue()
     await wrapper.get('textarea').setValue('核对')
     expect(button('提交异议').attributes('disabled')).toBeDefined()
     await wrapper.get('textarea').setValue('请核对原送货单')
     await button('提交异议').trigger('click'); await flushPromises()
-    expect(monthlyAction).toHaveBeenCalledWith('dispute', expect.objectContaining({ expected_version: 2, source_fingerprint: 'current', reason: '请核对原送货单' }))
+    expect(monthlyAction).toHaveBeenCalledWith('dispute', expect.objectContaining({ expected_version: 2, source_fingerprint: 'current', reason: '请核对原送货单' }), true)
+  } finally { wrapper.unmount() }
+})
+
+it('allows Dongkang to sign first without an Excel file and waits for warehouse confirmation', async () => {
+  monthlyAction.mockReset().mockResolvedValue({})
+  const start = summary({ version: 0, source_fingerprint: 'fresh', can_submit: true, read_only: false })
+  monthlyMock.mockResolvedValueOnce(start).mockResolvedValue({ ...start, can_submit: false, version: 1,
+    current_submission: { first_party: 'SUPPLIER', version: 1, status: 'SUBMITTED', source_fingerprint: 'fresh' } })
+  const wrapper = mount(Component, { props: { supplier: true, factories: [{ factory_id: 'huaxing' }] } })
+  try {
+    await flushPromises()
+    expect(wrapper.find('input[type=file]').exists()).toBe(false)
+    const action = () => wrapper.findAll('button').find(b => b.text() === '确认全月对账')
+    await action()!.trigger('click'); await flushPromises()
+    expect(monthlyAction).toHaveBeenCalledWith('submit', expect.objectContaining({ expected_version: 0 }), true)
+    expect(wrapper.text()).toContain('东康已确认，待仓库确认')
+    expect(action()).toBeUndefined()
   } finally { wrapper.unmount() }
 })

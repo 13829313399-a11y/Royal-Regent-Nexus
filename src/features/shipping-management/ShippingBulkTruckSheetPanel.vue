@@ -19,7 +19,9 @@ import {
 import { listShippingTasks, type ShippingScheduleTask } from '@/api/shippingTasks'
 import { downloadBlob } from './downloadBlob'
 import { productNameForCode } from './productName'
-import { cartonsFromPacking, initializeShipmentVolume, updateShipmentVolume, normalizeShipmentLine, recalculateShipmentWeights, roundShippingNumber, shippingNumber } from './shipmentNumbers'
+import { cartonsFromPacking, editShipmentCartons, initializeShipmentVolume, updateShipmentVolume, normalizeShipmentLine, shipmentAutomaticCbm, shipmentLineCbm, shippingNumber } from './shipmentNumbers'
+import ShippingCbmInput from './ShippingCbmInput.vue'
+import { readCartonDimensions } from './cartonDimensions'
 import { commonPackingListHeader, factoryScheduleLineSource } from './shippingLoadingSources'
 import { formatTruckTableName, manualTruckTableName } from './truckTableName'
 import ShippingBrandField from './ShippingBrandField.vue'
@@ -93,6 +95,8 @@ const rowLookup = useFactoryScheduleRowLookup<BulkTruckLine>({
     Object.assign(line, mapped, {
       id: line.id, filingCode: line.filingCode, tradingHouse: tradingHouseEdits.fromSchedule(line, source.tradingHouse), boards: line.boards, manual: line.manual,
       brand: brandEdits.fromSchedule(line, mapped.brand),
+      cartonDimensions: line.cartonDimensions === undefined ? mapped.cartonDimensions : line.cartonDimensions,
+      cbmOverride: line.cbmOverride === undefined ? mapped.cbmOverride : line.cbmOverride,
     })
     setShipmentWeights(line, weights)
   },
@@ -103,7 +107,8 @@ const totals = computed(() => {
     .reduce((total, line) => total + (Number(line[key]) || 0), 0)
   return {
     quantity: sum('quantity'), cartons: sum('cartons'), grossWeight: sum('grossWeight'),
-    netWeight: sum('netWeight'), cbm: sum('cbm'),
+    netWeight: sum('netWeight'),
+    cbm: sheetLines.value.reduce((total, line) => total + (shipmentLineCbm(line) ?? 0), 0),
   }
 })
 
@@ -235,6 +240,8 @@ function isBlankBulkLine(line: BulkTruckLine) {
     && !String(line.filingCode || '').trim()
     && (line.quantity == null || Number(line.quantity) === 0)
     && (line.cartons == null || Number(line.cartons) === 0)
+    && line.cbmOverride == null
+    && line.cartonDimensions == null
 }
 
 function lineFromSeed(row: Record<string, unknown>, header: Partial<BulkTruckHeader> = draft.value!.header): BulkTruckLine {
@@ -261,6 +268,8 @@ function lineFromSeed(row: Record<string, unknown>, header: Partial<BulkTruckHea
     grossWeight,
     netWeight,
     cbm,
+    cbmOverride: shippingNumber(row.cbmOverride),
+    cartonDimensions: readCartonDimensions(row.cartonDimensions),
     cartonVolume: shippingNumber(row.cartonVolume),
     country: String(row.country || row.destination_country || header.country || '').trim(),
     grossPerCarton: shippingNumber(row.grossPerCarton) ?? grossPerCarton,
@@ -431,7 +440,8 @@ async function runSearch() {
       }
       normalizeTruckLine(mapped)
       existing.add(key)
-      const blankIndex = draft.value.lines.findIndex((line) => !line.filingCode?.trim() && (line.cartons == null || Number(line.cartons) === 0))
+      const blankIndex = draft.value.lines.findIndex((line) => !line.filingCode?.trim()
+        && (line.cartons == null || Number(line.cartons) === 0) && line.cbmOverride == null && line.cartonDimensions == null)
       if (blankIndex >= 0) {
         const blank = draft.value.lines[blankIndex]!
         draft.value.lines.splice(blankIndex, 1, { ...mapped, id: blank.id })
@@ -552,7 +562,7 @@ function applyPackingList(lines: ShippingMailLine[], fileName: string) {
     }
   })
   draft.value.lines = [
-    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.cartons != null),
+    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.cartons != null || line.cbmOverride != null || line.cartonDimensions != null),
     ...imported,
   ]
   const shared = commonPackingListHeader(lines)
@@ -607,17 +617,11 @@ function normalizeTruckLine(line: BulkTruckLine) {
 }
 
 function recalcCartons(line: BulkTruckLine, event: Event) {
-  const input = event.target as HTMLInputElement
-  const cartons = roundShippingNumber(input.value)
+  editShipmentCartons(line, event)
   const coefficient = shippingNumber(line.coefficient)
-  line.cartons = cartons
-  if (cartons !== null) {
-    const value = String(cartons)
-    if (input.value !== value) input.value = value
-    if (coefficient !== null && coefficient > 0) line.quantity = Math.round(cartons * coefficient * 1000) / 1000
+  if (line.cartons !== null && coefficient !== null && coefficient > 0) {
+    line.quantity = Math.round(line.cartons * coefficient * 1000) / 1000
   }
-  recalculateShipmentWeights(line)
-  initializeShipmentVolume(line)
 }
 
 function emptyTruckLine(country = DEFAULT_COUNTRY): BulkTruckLine {
@@ -888,10 +892,16 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) =
                 <td class="px-1 py-1"><input v-model="line.declareCode" :aria-label="`第${index + 1}行出货申报货号`" :readonly="!line.manual" :class="line.manual ? 'bg-white' : 'bg-slate-50'" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <td class="px-1 py-1"><input v-model="line.name" placeholder="待补货名" class="h-7 w-36 rounded border border-emerald-100 bg-white px-1"></td>
                 <td class="px-1 py-1"><input v-model.number="line.quantity" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right"></td>
-                <td class="px-1 py-1"><input :value="line.cartons ?? ''" type="number" step="1" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="recalcCartons(line, $event)"></td>
+                <td class="px-1 py-1">
+                  <input :value="line.cartons ?? ''" :aria-label="`第${index + 1}行箱数`" type="number" min="0" step="1"
+                    class="h-7 w-16 rounded border border-emerald-100 px-1 text-right"
+                    @focus="initializeShipmentVolume(line)" @input="recalcCartons(line, $event)" @blur="initializeShipmentVolume(line)">
+                </td>
                 <td class="px-1 py-1"><input v-model.number="line.grossWeight" type="number" readonly class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right"></td>
                 <td class="px-1 py-1"><input v-model.number="line.netWeight" type="number" readonly class="h-7 w-16 rounded border border-emerald-100 bg-slate-50 px-1 text-right"></td>
-                <td class="px-1 py-1"><output :aria-label="`第${index + 1}行CBM`" class="block py-1 text-right tabular-nums">{{ line.cbm?.toFixed(2) }}</output></td>
+                <td class="px-1 py-1"><ShippingCbmInput v-model="line.cbmOverride" v-model:dimensions="line.cartonDimensions"
+                  :automatic="shipmentAutomaticCbm(line)" :cartons="line.cartons" :row-number="index + 1"
+                  :options="weightMapping.sizes(line)" :loading-sizes="weightMapping.loading.value" /></td>
                 <td class="px-1 py-1"><ShippingCountryInput v-model="line.country" :row-number="index + 1" class="w-20" /></td>
                 <td class="px-1 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="weightMapping.manual(line)"></td>
                 <td class="px-1 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-14 rounded border border-emerald-100 px-1 text-right" @input="weightMapping.manual(line)"></td>

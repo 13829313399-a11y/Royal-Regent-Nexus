@@ -106,7 +106,10 @@ async function render() {
   const seq=++generation, ctx=context();
   closePhotos(); frame(ctx); document.title=`${titles[ctx.view]||'查询'} · 供应商质量看板`;
   content.setAttribute('aria-busy','true');
-  content.replaceChildren(el('p',{class:'notice',role:'status'},'正在读取数据…'));
+  // 同页筛选保留控件和焦点，新结果返回前禁止打开旧记录。
+  const results=ctx.view==='issues' && content.querySelector('.issue-results');
+  if(results) results.inert=true;
+  else content.replaceChildren(el('p',{class:'notice',role:'status'},'正在读取数据…'));
   try {
     if(ctx.params.ws && ctx.params.ws!==grant.workspace) throw Object.assign(Error('链接属于其他工作区。'),{status:403});
     const data=await load(ctx);
@@ -115,8 +118,11 @@ async function render() {
     else if(ctx.view==='issues' && typeof data.todayTotal==='number') { todayIssueBadge=data.todayTotal; renderNav(ctx); }
     const [label,href]=views.parentLink(ctx,data);
     $('up').href=href; $('up').setAttribute('aria-label',label); $('up').title=label;
-    const nodes=views[ctx.view](ctx,data);
-    content.replaceChildren(...nodes.flat(Infinity).filter(Boolean));
+    if(ctx.view==='issues') views.renderIssues(content,ctx,data);
+    else {
+      const nodes=views[ctx.view](ctx,data);
+      content.replaceChildren(...nodes.flat(Infinity).filter(Boolean));
+    }
     content.setAttribute('aria-busy','false');
     if(ctx.params.photo && ['arrival','issue'].includes(ctx.view)) {
       openArchivePhoto(data.record,ctx.params.photo);

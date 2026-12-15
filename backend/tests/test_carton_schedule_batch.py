@@ -145,7 +145,7 @@ def test_second_creation_failure_rolls_back_first_order_and_source_link(monkeypa
 def test_permission_is_refreshed_inside_lock(monkeypatch):
     with make_client(monkeypatch) as client:
         batch, body = setup(client, monkeypatch)
-        from app.api import carton_procurement as api
+        from app.api import carton_procurement_orders as api
         from fastapi import HTTPException
         original = api._ensure_permission
         calls = 0

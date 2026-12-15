@@ -50,9 +50,15 @@ def main():
             elif operation == "order_import_read":
                 from app.services.carton_order_import_file import read
                 value = read(*args)
+            elif operation == "opening_purchases":
+                from app.services.carton_opening_purchase_file import read_file
+                value = read_file(*args)
             elif operation == "issue_photo":
                 from app.services.carton_issue_photo import read_issue_photo
                 value = read_issue_photo(*args)
+            elif operation == "huakang_b_export":
+                from app.services.huakang_b_heyuan_export import export_heyuan
+                value = export_heyuan(*args)
             elif operation == "combined_export":
                 from app.services.carton_procurement_export import build_combined_purchase_order_workbook
                 value = build_combined_purchase_order_workbook(args[0], generated_at=args[1])

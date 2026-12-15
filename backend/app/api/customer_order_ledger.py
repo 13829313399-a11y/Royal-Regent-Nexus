@@ -9,6 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 from urllib.parse import quote
 
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -80,36 +81,64 @@ def capabilities(factory_id: str, recipient: Literal["pmc", "warehouse", "inject
     return result
 
 
+# The Huakang B master covers multiple customers. It has no single-customer
+# order mapping and must never be confirmed under a synthetic ledger identity.
+B_MASTER = "huakang-b-master"
+B_MASTER_NAME = "华康 B 多客户统一排期（仅预览）"
+
+
 @router.get("/history/customers")
 def history_customers(factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
+    if factory_id == "huakang-b":
+        return {"items": [{"code": B_MASTER, "name": B_MASTER_NAME, "preview_only": True}]}
     return {"items": [{"code": code, "name": mapping.CUSTOMER_NAMES[code]}
                       for code, factories in mapping.CUSTOMER_FACTORY_OPTIONS.items() if factory_id in factories]}
 
 
-async def history_parse(db, user, factory, customer, upload):
+def refresh_history_user(request, db):
+    return get_current_user(request, db)
+
+
+async def history_parse(db, user, factory, customer, upload, request, *, confirming=False):
     authorize(db, user, factory)
-    mapping._ensure_customer_factory(customer, factory)
-    content = await upload.read(history.MAX_BYTES + 1)
-    workbook = await run_order_job(history.parse_workbook, content, recover_edu_items=customer == 'edu', db=db)
-    parsed = history.preview(db, content, upload.filename or "", factory, customer, mapping.CUSTOMER_NAMES[customer], workbook=workbook)
-    return content, parsed
+    master = factory == 'huakang-b' and customer == B_MASTER
+    if not master:
+        mapping._ensure_customer_factory(customer, factory)
+    history.validate_filename(upload.filename or "")
+    content = await upload.read(history.limit_mb(factory, customer) * 1024**2 + 1)
+    workbook = await run_order_job(history.parse_workbook, content, factory=factory, customer=customer,
+                                    include_layout=True, db=db)
+    user = refresh_history_user(request, db)
+    authorize(db, user, factory)
+    if confirming:
+        authorize(db, user, factory, "write")
+        authorize(db, user, factory, "shipment_confirm")
+    name = B_MASTER_NAME if master else mapping.CUSTOMER_NAMES[customer]
+    parsed = history.preview(db, content, upload.filename or "", factory, customer, name, workbook=workbook,
+                             customer_names=None if master else mapping.CUSTOMER_NAMES)
+    if master:
+        parsed["preview_only"] = True
+        parsed["warnings"][0] = "多客户排期仅供核对，不会整表写入同一个客户的台账。"
+    return content, parsed, user
 
 
 @router.post("/history/preview")
-async def history_preview(factory_id: str = Form(...), customer_code: str = Form(...), schedule_file: UploadFile = File(...),
+async def history_preview(request: Request, factory_id: str = Form(...), customer_code: str = Form(...), schedule_file: UploadFile = File(...),
                           db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    _, parsed = await history_parse(db, current_user, factory_id, customer_code, schedule_file)
-    return parsed
+    _, parsed, _ = await history_parse(db, current_user, factory_id, customer_code, schedule_file, request)
+    return JSONResponse(parsed)
 
 
 @router.post("/history/confirm")
-async def history_confirm(factory_id: str = Form(...), customer_code: str = Form(...), schedule_file: UploadFile = File(...),
+async def history_confirm(request: Request, factory_id: str = Form(...), customer_code: str = Form(...), schedule_file: UploadFile = File(...),
                           fingerprint: str = Form(...), cutoff_date: date = Form(...), reason: str = Form(...),
                           selections: str = Form(...), confirmed: bool = Form(...),
                           db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id, "write")
     authorize(db, current_user, factory_id, "shipment_confirm")
+    if customer_code == B_MASTER:
+        raise HTTPException(400, "多客户排期仅供预览，请核对实际客户后分别入账")
     if not confirmed or not 4 <= len(reason.strip()) <= 500:
         raise HTTPException(400, "请确认所选订单的数量、状态及期初口径，并填写 4 至 500 字核对说明")
     if len(selections) > 150000:
@@ -120,7 +149,8 @@ async def history_confirm(factory_id: str = Form(...), customer_code: str = Form
         raise HTTPException(400, "所选订单或期初走货数量格式不正确") from exc
     if not 1 <= len(selected) <= 500:
         raise HTTPException(400, "请选择 1 至 500 条订单")
-    content, parsed = await history_parse(db, current_user, factory_id, customer_code, schedule_file)
+    content, parsed, current_user = await history_parse(db, current_user, factory_id, customer_code, schedule_file,
+                                                      request, confirming=True)
     return transaction(db, lambda: history.confirm(db, parsed=parsed, content=content, selections=selected,
         fingerprint=fingerprint, cutoff_date=cutoff_date, reason=reason.strip(), actor=ledger.actor_name(current_user)))
 
@@ -283,9 +313,10 @@ def line_detail(line_id: str, factory_id: str, db: Session = Depends(get_db), cu
 @router.get("/sources/{source_id}")
 def source_download(source_id: str, factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
+    from app.services.carton_schedule_huakang_b import ARCHIVE_KINDS
     from app.services.carton_schedule_original import KIND as CARTON_WEEKLY_SOURCE
     source = db.scalar(select(Source).where(Source.id == source_id, Source.factory_id == factory_id,
-                                            Source.kind != CARTON_WEEKLY_SOURCE))
+                                            Source.kind.not_in((CARTON_WEEKLY_SOURCE, *ARCHIVE_KINDS))))
     if not source:
         raise HTTPException(404, "原件不存在")
     return Response(source.content, media_type="application/octet-stream", headers={
@@ -357,7 +388,8 @@ async def import_orders(customer_code: str, request: Request, response: Response
         if schedule_file is None:
             resolved = await mapping.run_schedule_job(preview_ledger_only, db=db, runner=run_order_job, **kwargs)
         else:
-            schedule_name, schedule_content = await read_uploads(customer_code, schedule_file, schedule_files)
+            schedule_name, schedule_content = await read_uploads(
+                customer_code, schedule_file, schedule_files, factory_id=factory_id)
             source_files.append((schedule_name, schedule_content, "schedule"))
             kwargs.update(schedule_file_name=schedule_name, schedule_content=schedule_content)
             # The writer rebuilds the authoritative preview from these same files.

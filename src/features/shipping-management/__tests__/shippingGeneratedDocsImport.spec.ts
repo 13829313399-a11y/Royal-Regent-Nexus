@@ -802,11 +802,19 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     await input('每箱毛重').setValue('66.25')
     expect(input('数量').element.value).toBe('1200')
     expect(wholeMeasures()).toEqual(['46', '3048', '2956'])
-    await input('箱数').setValue('47.5')
+    const cartons = row.get<HTMLInputElement>('input[aria-label="第1行箱数"]')
+    expect(cartons.element.readOnly).toBe(false)
+    await cartons.setValue('')
+    expect(wholeMeasures()).toEqual(['', '', ''])
+    const cbm = row.get<HTMLInputElement>('input[aria-label="第1行CBM"]')
+    expect(cbm.element.placeholder).toBe('')
+    await cartons.setValue('47.5')
     expect(wholeMeasures()).toEqual(['48', '3180', '3084'])
     const totalCells = wrapper.get('tbody tr:last-child').findAll<HTMLTableCellElement>('td')
     expect(totalCells.reduce((count, cell) => count + cell.element.colSpan, 0)).toBe(headers.length)
     expect(totalCells.slice(1, 6).map((cell) => cell.text())).toEqual(['1248', '48', '3180', '3084', '4.30'])
+    await cbm.setValue('5.123')
+    expect(totalCells[5]!.text()).toBe('5.12')
     await input('板数').setValue('2')
 
     const brandField = truck.getComponent(ShippingBrandField)
@@ -885,7 +893,7 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
           warehouseNo: '8', truckType: '5T', cutoff: '2026-07-16T18:00', arrivalCutoff: '2026-07-18T12:00',
           brandName: 'EDU', brandNote: 'EDU', tradingHouse: '自定义洋行', vehicle: 'W218', tradeTerm: 'EXW', remark: '原出货备注',
         }),
-        lines: [expect.objectContaining({ quantity: 1248, cartons: 48, grossWeight: 3180, netWeight: 3084, cbm: expect.closeTo(48 * (4.125 / 46), 10), boards: '2', brand: '行内品牌', tradingHouse: '自定义洋行', country: '中国' })],
+        lines: [expect.objectContaining({ quantity: 1248, cartons: 48, grossWeight: 3180, netWeight: 3084, cbm: expect.closeTo(48 * (4.125 / 46), 10), cbmOverride: 5.123, boards: '2', brand: '行内品牌', tradingHouse: '自定义洋行', country: '中国' })],
       }))
       expect(save).toHaveBeenCalledWith(truckBlob, truckFilename, 'truck')
     } finally {
@@ -903,7 +911,8 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     getGeneratedDocMock.mockResolvedValueOnce({ ...record, header: { cargoType: '散货' }, lines: [] })
     updateGeneratedDocHeaderMock.mockResolvedValueOnce({ updated: true, filename })
     downloadGeneratedDocAttachmentMock.mockResolvedValueOnce({ blob, filename })
-    const saveFile = vi.spyOn(shippingDownloads, 'downloadBlob').mockResolvedValueOnce(`已保存到 ${filename}`)
+    const path = `下载/船务表格/车的出货单/2026年/12月/${filename}`
+    const saveFile = vi.spyOn(shippingDownloads, 'saveShippingDownload').mockResolvedValueOnce({ message: '已保存', path })
     const wrapper = mount(ShippingTruckExportHistory, { props: { factoryId: 'huaxing' }, attachTo: document.body })
     try {
       await flushPromises()
@@ -924,6 +933,9 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
       expect(downloadGeneratedDocAttachmentMock).toHaveBeenCalledWith('huaxing', record.id)
       expect(saveFile).toHaveBeenCalledWith(blob, filename, 'truck', expect.any(Function))
       expect(wrapper.get('a[download]').attributes('href')).toContain(`/shipping/generated-docs/${record.id}/download?factory_id=huaxing`)
+      const receipt = wrapper.get('[aria-label="下载回执"]')
+      expect(receipt.get('code').text()).toBe(path)
+      expect(receipt.get('button').text()).toBe('复制下载位置')
     } finally {
       saveFile.mockRestore()
       wrapper.unmount()
@@ -1035,9 +1047,24 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     await flushPromises()
     expect(downloadLoadingSheetMock).toHaveBeenLastCalledWith('huaxing', record.id)
     expect(row.element.nextElementSibling?.textContent).toContain('已开始下载 DK盐田W3柜.xls')
+    expect(row.element.nextElementSibling?.textContent).toContain('在文件夹中显示')
+
+    const path = '下载/船务表格/SO排出货单/2026年/12月/DK盐田W3柜 (2).xls'
+    const saveAgain = vi.spyOn(shippingDownloads, 'saveShippingDownload').mockResolvedValueOnce({ message: '已保存', path })
+    try {
+      downloadLoadingSheetMock.mockResolvedValueOnce({ blob: new Blob(['xls-bytes']), filename: 'DK盐田W3柜.xls' })
+      await action('下载').trigger('click')
+      await flushPromises()
+      const receipt = new DOMWrapper(row.element.nextElementSibling!).get('[aria-label="下载回执"]')
+      expect(receipt.get('code').text()).toBe(path)
+      expect(receipt.get('button').text()).toBe('复制下载位置')
+    } finally {
+      saveAgain.mockRestore()
+    }
 
     await action('导入').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[aria-label="下载回执"]').exists()).toBe(false)
     expect(getLoadingSheetMock).toHaveBeenLastCalledWith('huaxing', record.id)
     expect(wrapper.text()).toContain(`已导入 ${record.filename}（W3）。修改后导出会覆盖这份柜货单。`)
     expect(wrapper.get<HTMLInputElement>('input[title="当前导入的柜货单编号"]').element.value).toBe('W3')

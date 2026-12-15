@@ -153,9 +153,12 @@ def ledger_router(history,fixed_factory,scoped,prepare_confirmed,registered):
 
     async def history_parse(db,factory_id,customer_code,upload):
         factory(factory_id);profile=scoped(customer_code,factory_id)
-        content=await upload.read(migration.MAX_BYTES+1)
-        workbook=await run_order_job(migration.parse_workbook,content,db=db)
-        parsed=migration.preview(db,content,upload.filename or '',fixed_factory,customer_code,profile['name'],workbook=workbook)
+        migration.validate_filename(upload.filename or '')
+        content=await upload.read(migration.limit_mb(fixed_factory, customer_code)*1024**2+1)
+        workbook=await run_order_job(migration.parse_workbook,content,db=db,factory=fixed_factory,
+                                     customer=customer_code,include_layout=True)
+        parsed=migration.preview(db,content,upload.filename or '',fixed_factory,customer_code,profile['name'],workbook=workbook,
+                                 customer_names={item['code']:item['name'] for item in registered})
         return content,parsed
 
     @router.post('/history/preview',dependencies=[Depends(order_job_request)])

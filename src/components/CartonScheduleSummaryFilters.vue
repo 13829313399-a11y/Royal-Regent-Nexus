@@ -42,13 +42,13 @@ const activeMore = computed(() => {
       <select v-model="filters.change_type">
         <option value="ALL">全部变化</option><option value="NEW">新加单 / 漏单提醒</option>
         <option value="MODIFIED">数量 / 交期等变动</option><option value="CANCELLED">退单提醒</option>
-        <option value="PROBLEM">缺类型 / 重号等异常</option>
+        <option value="PROBLEM">资料缺失 / 原表重号</option>
       </select>
     </label>
     <template #actions><button type="button" @click="emit('clear')">清空筛选</button></template>
     <template #more>
       <label>订单类型<select v-model="filters.order_type">
-        <option v-for="(label, value) in orderTypes" :key="value" :value="value">{{ label }}</option>
+        <template v-for="(label, value) in orderTypes" :key="value"><option v-if="value !== 'MISSING'" :value="value">{{ label }}</option></template>
       </select></label>
       <label>排期分区<select v-model="filters.schedule_section">
         <option v-for="(label, value) in sections" :key="value" :value="value">{{ label }}</option>

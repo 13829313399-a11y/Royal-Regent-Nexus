@@ -363,6 +363,23 @@
 .mp-short {
   display: none;
 }
+.mp-frame[data-dense='true'] {
+  & .mp-copy h3 {
+    margin: 2px 0 6px;
+    font-size: 18px;
+  }
+  & .mp-copy p {
+    margin-top: 2px;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  & .mp-full {
+    display: none;
+  }
+  & .mp-short {
+    display: inline;
+  }
+}
 .mp-frame[data-tiny='true'][data-short='true'] {
   & .mp-stage {
     top: 18%;

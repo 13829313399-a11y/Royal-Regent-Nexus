@@ -8,7 +8,7 @@ def links(filename, content, cells):
     import openpyxl
     from openpyxl.utils.cell import coordinate_to_tuple
     from openpyxl.utils import get_column_letter
-    from app.services.carton_mark_ai_pilot import normalized
+    from app.services.carton_mark_model import normalized
     native={c.location:c for c in cells};result={}
     book=openpyxl.load_workbook(io.BytesIO(content),read_only=True,data_only=False,keep_links=False)
     try:

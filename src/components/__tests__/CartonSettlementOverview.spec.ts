@@ -240,7 +240,7 @@ it('offers Excel to a read-only account and keeps writing actions hidden', async
   expect(labels).toContain('导出已确认原版 Excel')
   await wrapper.setProps({ search: 'DN-2' })
   expect(wrapper.findAll('button').map(b => b.text())).toContain('导出筛选明细 Excel')
-  expect(labels).not.toContain('提交全月对账')
+  expect(labels).not.toContain('确认全月对账')
   expect(labels).not.toContain('核价 / 改价')
   expect(labels).not.toContain('提交供应商核对')
   expect(labels).not.toContain('完成月结并锁定')
@@ -276,7 +276,7 @@ it('keeps full-month signing separate from filtered Excel, read-only mode and a 
   const button = (label: string) => wrapper.findAll('button').find(b => b.text() === label)!
   try {
     await flushPromises()
-    expect(button('提交全月对账').attributes('disabled')).toBeDefined()
+    expect(button('确认全月对账').attributes('disabled')).toBeDefined()
     monthlyExport.mockRejectedValueOnce(new Error('download'))
     await button('导出筛选明细 Excel').trigger('click'); await flushPromises()
     expect(monthlyExport).toHaveBeenCalledWith(false, expect.objectContaining({ scope: 'FILTERED', search: 'DN-2' }))
@@ -286,13 +286,13 @@ it('keeps full-month signing separate from filtered Excel, read-only mode and a 
     expect((wrapper.get('[aria-label="本月对账月份"]').element as HTMLInputElement).value).toBe(priorPeriod)
     expect(workspaceMock).toHaveBeenCalledTimes(1)
     await wrapper.setProps({ search: '', readOnly: true })
-    expect(button('提交全月对账').attributes('disabled')).toBeDefined()
+    expect(button('确认全月对账').attributes('disabled')).toBeDefined()
     await wrapper.setProps({ readOnly: false })
     monthlyAction.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce({})
-    await button('提交全月对账').trigger('click'); await flushPromises()
-    await button('提交全月对账').trigger('click'); await flushPromises()
+    await button('确认全月对账').trigger('click'); await flushPromises()
+    await button('确认全月对账').trigger('click'); await flushPromises()
     expect(monthlyAction.mock.calls[0]).toEqual(monthlyAction.mock.calls[1])
-    expect(monthlyAction).toHaveBeenCalledWith('submit', expect.objectContaining({ expected_version: 1, request_id: expect.any(String) }))
+    expect(monthlyAction).toHaveBeenCalledWith('submit', expect.objectContaining({ expected_version: 1, request_id: expect.any(String) }), false)
   } finally { wrapper.unmount() }
 })
 
@@ -313,7 +313,8 @@ it('filters details and differences by customer and opens the exact receipt with
     await wrapper.get('[aria-label="本月对账客户"]').setValue('code:DICKIE')
     expect(wrapper.get('[aria-label="本厂东康总额"]').text()).toContain('1,380.00')
     expect(wrapper.get('[aria-label="所选客户小计"]').text()).toContain('480.00')
-    const issues = wrapper.get('[aria-label="本月对账待处理清单"]')
+    const issues = wrapper.get('[aria-label="本月对账明细表"] tr[data-issue]')
+    expect(issues.text()).toContain('验收资料待核对')
     expect(issues.text()).toContain('DN-1')
     expect(issues.text()).not.toContain('另一客户的差异')
     expect(wrapper.get('[aria-label="本月对账明细表"]').text()).not.toContain('DN-2')
@@ -335,13 +336,262 @@ it('opens 3B on the exact pending receipt line and refreshes the ledger after a 
   const wrapper = mount(Component, { props: { factoryId: 'huaxing', refreshKey: 0 } })
   try {
     await flushPromises()
-    const action = wrapper.get('[aria-label="本月对账待处理清单"]').findAll('button').find(b => b.text() === '核价 / 改价')!
+    const action = wrapper.get('[aria-label="本月对账明细表"] tr[data-issue]').findAll('button').find(b => b.text() === '核价 / 改价')!
     expect(wrapper.text()).toContain('当前账号可核对价格')
-    expect(wrapper.findAll('button').some(b => b.text() === '提交全月对账')).toBe(false)
+    expect(wrapper.findAll('button').some(b => b.text() === '确认全月对账')).toBe(false)
     await action.trigger('click')
     expect(wrapper.emitted('open-price')).toEqual([['line-492']])
     await wrapper.setProps({ refreshKey: 1 }); await flushPromises()
     expect(workspaceMock).toHaveBeenCalledTimes(2)
-    expect(wrapper.get('[aria-label="本月对账待处理清单"]').text()).not.toContain('核价 / 改价')
+    expect(wrapper.find('[aria-label="本月对账明细表"] tr[data-issue]').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="本月对账明细表"]').text()).not.toContain('核价 / 改价')
   } finally { wrapper.unmount() }
+})
+
+it('starts in detail and opens correction only for the billed receipt, keeping the full month separate', async () => {
+  workspaceMock.mockResolvedValue(settlement({ can_review_prices: true, lines: [
+    line({ source_key: 'RECEIPT:priced-3', reference: { kind: 'RECEIPT', id: 'header-1' } }),
+    line({ source_key: 'RECEIPT:free', unit_price: '0.0000', amount: '0.00' }),
+    line({ source_key: 'RETURN:rt1', kind: 'RETURN', reference: { kind: 'RETURN', id: 'rt1' } }),
+    line({ source_key: 'RETURN_REFUND:cash', kind: 'RETURN_REFUND', reference: { kind: 'RETURN', id: 'rt1', refund_id: 'cash' } }),
+  ] }))
+  const wrapper = mount(Component, { props: { factoryId: 'huaxing' } })
+  try {
+    await flushPromises()
+    const detail = wrapper.get('[aria-label="本月对账明细表"]')
+    expect(detail.isVisible()).toBe(true)
+    const priceButtons = () => detail.findAll('button').filter(button => button.text() === '核价 / 改价')
+    expect(priceButtons()).toHaveLength(1)
+    await priceButtons()[0]!.trigger('click')
+    expect(wrapper.emitted('open-price')).toEqual([['priced-3']])
+    await detail.findAll('button').find(button => button.text() === '查看原退款凭证')!.trigger('click')
+    expect(wrapper.emitted('open-return')).toEqual([['huaxing', 'rt1', 'cash', { sourceKey: 'RETURN_REFUND:cash', customerKey: '', search: '' }]])
+    await wrapper.setProps({ readOnly: true })
+    expect(priceButtons()[0]!.attributes('disabled')).toBeDefined()
+    await wrapper.findAll('button').find(button => button.text() === '汇总表')!.trigger('click')
+    expect(wrapper.find('[aria-label="本月对账明细表"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('按客户汇总')
+    expect(wrapper.get('[aria-label="本厂东康总额"]').text()).toContain('1,380.00')
+  } finally { wrapper.unmount() }
+})
+
+it('requires a reason for reopening and keeps supplier access separate', async () => {
+  monthlyAction.mockReset().mockResolvedValue({})
+  workspaceMock.mockResolvedValue(settlement({ can_reopen: true, version: 2, status: 'CONFIRMED', read_only: false }))
+  const wrapper = mount(Component, { props: { factoryId: 'huaxing' } })
+  try {
+    await flushPromises()
+    const button = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!
+    await button('重开本月对账').trigger('click')
+    expect(button('确认重开').attributes('disabled')).toBeDefined()
+    await wrapper.get('textarea').setValue(' 补登漏记的退货 ')
+    await button('确认重开').trigger('click')
+    await flushPromises()
+    expect(monthlyAction).toHaveBeenCalledWith('reopen', expect.objectContaining({
+      expected_version: 2, reason: '补登漏记的退货', source_fingerprint: 'fingerprint', factory_id: 'huaxing',
+    }), false)
+    await wrapper.setProps({ supplier: true })
+    await flushPromises()
+    expect(button('重开本月对账')).toBeUndefined()
+    expect(wrapper.find('input[type="file"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('confirms an existing supplier signature from the warehouse without a spreadsheet', async () => {
+  monthlyAction.mockReset().mockResolvedValue({})
+  workspaceMock.mockResolvedValue(settlement({ can_confirm: true, can_dispute: true, version: 5, read_only: false,
+    current_submission: { version: 5, status: 'SUBMITTED', first_party: 'SUPPLIER', source_fingerprint: 'fingerprint' } }))
+  const wrapper = mount(Component, { props: { factoryId: 'huaxing' } })
+  try {
+    await flushPromises()
+    const button = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!
+    expect(wrapper.text()).toContain('东康已确认，待仓库确认')
+    expect(wrapper.get('input[type=file]').element.closest('details')?.open).toBe(false)
+    await button('提出异议').trigger('click')
+    expect(button('确认全月对账').attributes('disabled')).toBeDefined()
+    await wrapper.get('[aria-label="取消异议"]').trigger('click')
+    await button('确认全月对账').trigger('click')
+    await flushPromises()
+    expect(monthlyAction).toHaveBeenCalledWith('confirm', expect.objectContaining({ expected_version: 5 }), false)
+  } finally { wrapper.unmount() }
+})
+const prior = {
+  version: 3, party: 'SUPPLIER', at: '2026-10-14T12:00', reason: '含退货，核对原价', net: '1380.00',
+  lines: [{ ...line({}), after: { quantity: '100', unit_price: '3.10', amount: '310.00' } }],
+  next_version: null, next_net: '1370.00', changed: true, review_note: '',
+}
+function disputed() {
+  return settlement({ version: 3, read_only: false, can_submit: true, dispute_history: [prior],
+    current_submission: { version: 3, first_party: 'INTERNAL', status: 'DISPUTED', source_fingerprint: 'older', disputed_reason: prior.reason } })
+}
+it.each([true, false])('disputes only the selected source rows without losing checks on search or leaking them to a whole-month dispute (whole=%s)', async whole => {
+  monthlyAction.mockReset().mockResolvedValue({})
+  workspaceMock.mockResolvedValue(settlement({ can_confirm: true, can_dispute: true, version: 3, read_only: false }))
+  const w = mount(Component, {props: { supplier: true, factories: [{factory_id: 'huaxing'}] }})
+  try {
+    await flushPromises()
+    const click = (s: string) => w.findAll('button').find(b => b.text() === s)!.trigger('click')
+    await click('提出异议')
+    const send = () => w.findAll('button').find(b => b.text() === '提交异议')!
+    const d = w.get('[role="dialog"]')
+    await d.get('textarea').setValue('核实原单和退货')
+    expect(send().attributes('disabled')).toBeDefined()
+    await d.findAll('input[type=checkbox]')[1]!.setValue(true)
+    await d.get('input[type=search]').setValue('DN-2')
+    await d.get('input[type=checkbox]').setValue(true)
+    expect(d.text()).toContain('已选 2 条')
+    if (whole) await d.get('input[value=month]').setValue()
+    await click('提交异议')
+    await flushPromises()
+    const [action, body, supplier] = monthlyAction.mock.calls[0]!
+    expect(action).toBe('dispute')
+    expect(supplier).toBe(true)
+    expect(body.source_keys).toEqual(whole ? undefined : ['RECEIPT:2', 'RECEIPT:3'])
+    expect(body.reason).toBe('核实原单和退货')
+  } finally { w.unmount() }
+})
+
+it.each(['', '对照原送货凭证已调整'])('reviews disputed originals, allows offline resolution without requiring notes and signs only explicitly (%s)', async note => {
+  monthlyAction.mockReset().mockResolvedValue({})
+  workspaceMock.mockResolvedValue(disputed())
+  const w = mount(Component, { props: {factoryId:'huaxing'}, attachTo: document.body })
+  try {
+    await flushPromises()
+    const click = (s: string) => w.findAll('button').find(b => b.text() === s)!.trigger('click')
+    await click('查看异议并核对')
+    expect(monthlyAction).not.toHaveBeenCalled()
+    const d = w.get('[role="dialog"]')
+    expect(d.text()).toContain(prior.reason)
+    expect(d.get('article').element.closest('details')).toBeNull()
+    expect(d.text()).toContain('如有差错，请先更正原单')
+    expect(d.text()).toContain('若双方已核实当前账单无误')
+    expect(d.text()).toContain('310.00')
+    await click('前往核对')
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-source-key')).toBe('RECEIPT:1')
+    expect(monthlyAction).not.toHaveBeenCalled()
+    await click('查看异议并核对')
+    if (note) await w.get('[role="dialog"] textarea').setValue(note)
+    await click('已核实，确认全月对账')
+    await flushPromises()
+    expect(monthlyAction).toHaveBeenCalledTimes(1)
+    expect(monthlyAction).toHaveBeenCalledWith('submit',expect.objectContaining({expected_version:3,reason:''}),false)
+    expect(monthlyAction.mock.calls[0]![1].review_note).toBe(note || undefined)
+  } finally { w.unmount() }
+})
+
+it('shows the selected delivery and return as distinct effects, without inferring a resolution', async () => {
+  const reason = '请核实这笔退货的货款是否已经扣减，避免重复扣款。'
+  const selected = [
+    line({ document_no: 'DN-A02', quantity: '50', unit_price: '4.00', amount: '200.00' }),
+    line({ source_key: 'RETURN:2', kind: 'RETURN', document_no: 'RT-A02', quantity: '5', unit_price: '4.00', amount: '20.00' }),
+  ]
+  const record = { ...prior, reason, net: '480.00', next_version: 4, next_net: '480.0', changed: false,
+    lines: selected.map(row => ({ ...row, after: { ...row } })) }
+  workspaceMock.mockResolvedValue(settlement({ lines: selected, confirmed_versions: [4], dispute_history: [record] }))
+  const w = mount(Component, { props: { factoryId: 'huaxing' }, attachTo: document.body })
+  try {
+    await flushPromises()
+    const recordRow = w.get('details:has(> article)')
+    const summary = recordRow.get('summary')
+    expect(recordRow.attributes('open')).toBeUndefined()
+    expect(summary.text()).toContain(reason)
+    expect(summary.text()).toContain('金额未变')
+    expect(summary.text()).toContain('双方已重新确认')
+    expect(summary.text()).not.toContain('480.00')
+    await summary.trigger('click')
+    expect(recordRow.attributes('open')).toBeDefined()
+    const history = recordRow.get('article')
+    expect(history.text()).toContain(reason)
+    expect(history.text()).toContain('金额未变')
+    expect(history.text()).toContain('第 4 版 · 双方已重新确认')
+    expect(history.find('table').exists()).toBe(false)
+    expect(history.find('details').exists()).toBe(false)
+    await history.get('button[aria-label*="RT-A02"]').trigger('click')
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-source-key')).toBe('RETURN:2')
+    const rows = history.findAll('li')
+    expect(rows[0]!.text()).toContain('送货单 DN-A02')
+    expect(rows[0]!.text()).toContain('计入货款 200.00元')
+    expect(rows[1]!.text()).toContain('退货单 RT-A02')
+    expect(rows[1]!.text()).toContain('5 个 · 单价 4.00元')
+    expect(rows[1]!.text()).toContain('退货扣减 20.00元')
+    expect(history.text()).toContain('未填写')
+    expect(history.text()).not.toContain('已解决')
+    await summary.trigger('click')
+    expect(recordRow.attributes('open')).toBeUndefined()
+  } finally { w.unmount() }
+})
+
+it('shows only changed fields, links duplicate document numbers by source and distinguishes one signature from two', async () => {
+  const a = line({ document_no: 'DN-A02', quantity: '50', unit_price: '4.00', amount: '200' })
+  const b = line({ document_no: 'DN-A02', source_key: 'RECEIPT:2' })
+  const correction = { ...a, unit_price: '4.50', amount: '225' }
+  const record = { ...prior, net: '480', next_version: 4, next_net: '505',
+    lines: [{ ...a, after: correction }, { ...b, after: { ...b, quantity: '100.0000' } }] }
+  workspaceMock.mockResolvedValue(settlement({ lines: [correction, b], dispute_history: [record], confirmed_versions: [2],
+    current_submission: { version: 4, status: 'SUBMITTED', first_party: 'INTERNAL', source_fingerprint: 'fingerprint' } }))
+  const w = mount(Component, { props: { factoryId: 'huaxing' }, attachTo: document.body })
+  try {
+    await flushPromises()
+    const summary = w.get('details:has(> article) > summary')
+    expect(summary.text()).toContain('DN-A02')
+    expect(summary.text()).toContain('单价 4.00元 → 4.50元')
+    expect(summary.text()).toContain('应结 480.00元 → 505.00元')
+    expect(summary.text()).toContain('仓库已确认，待东康确认')
+    await summary.trigger('click')
+    const history = w.get('details:has(article) article')
+    const rows = history.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.findAll('td').map(cell => cell.text())).toEqual(['4.00元', '4.50元'])
+    expect(rows[1]!.findAll('td').map(cell => cell.text())).toEqual(['200.00元', '225.00元'])
+    expect(history.text()).toContain('第 4 版 505.00元')
+    expect(history.text()).toContain('仓库已确认，待东康确认')
+    expect(history.text()).not.toContain('双方已重新确认')
+    const links = history.findAll('button')
+    expect(links[0]!.text()).not.toBe(links[1]!.text())
+    await links[1]!.trigger('click')
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-source-key')).toBe('RECEIPT:2')
+  } finally { w.unmount() }
+})
+
+it('keeps the reviewed version and note, including a missing return and an added-back cash refund', async () => {
+  const refund = line({ source_key: 'REFUND:1', kind: 'RETURN_REFUND', document_no: 'CASH-1', amount: '20.00' })
+  const missing = line({ source_key: 'RETURN:1', kind: 'RETURN', document_no: 'RT-1', amount: null })
+  const checked = { ...prior, next_version: 4, next_net: prior.net, review_note: '已看到账凭证',
+    lines: [{ ...missing, after: null }, { ...refund, after: { ...refund } }] }
+  workspaceMock.mockResolvedValue(settlement({ dispute_history: [checked, { ...prior, version: 4, lines: [], next_net: null }] }))
+  const w = mount(Component, { props: { supplier: true, factories: [{ factory_id: 'huaxing' }] } })
+  try {
+    await flushPromises()
+    const [history, whole] = w.findAll('details:has(article) article')
+    expect(history!.text()).toContain('已看到账凭证')
+    expect(history!.text()).toContain('再次提出异议')
+    expect(history!.text()).toContain('金额未变')
+    expect(history!.text()).toContain('月账依据有变化')
+    expect(history!.text()).toContain('退货扣减 待核实')
+    expect(history!.text()).toContain('第 4 版已无此行')
+    expect(history!.text()).toContain('现金退款加回 20.00元')
+    expect(whole!.text()).toContain('整月对账，未指定单据')
+    expect(whole!.text()).toContain('金额待核实')
+    expect(whole!.text()).not.toContain('金额未变')
+  } finally { w.unmount() }
+})
+
+it('keeps prior disputes separate from confirmed versions and clears a review when the period changes', async () => {
+  monthlyAction.mockReset()
+  workspaceMock.mockResolvedValueOnce(disputed()).mockResolvedValueOnce(settlement({ period:'2030-02' }))
+  const w = mount(Component, { props: { factoryId:'huaxing' } })
+  try {
+    await flushPromises()
+    expect(w.text()).toContain('异议与更正记录')
+    expect(w.text()).not.toContain('历史确认记录')
+    await w.findAll('button').find(b => b.text() === '查看异议并核对')!.trigger('click')
+    await w.get('[aria-label="本月对账月份"]').setValue('2030-02')
+    await flushPromises()
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+    expect(w.text()).not.toContain(prior.reason)
+    expect(monthlyAction).not.toHaveBeenCalled()
+  } finally { w.unmount() }
 })

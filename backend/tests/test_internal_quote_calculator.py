@@ -1048,7 +1048,7 @@ def test_sales_owns_carton_flat_card_and_cuft_calculation():
         "amount_rmb": "6.8000",
         "amount_hkd": "8.0000",
         "remark": "FSC",
-        "formula": "用量 × 原单价 RMB × 损耗率 ÷ 冻结 RMB→HKD 汇率（税点仅记录，不重复加价）",
+        "formula": "用量 × 原单价 RMB × 损耗率 ÷ 冻结 RMB→HKD 汇率（税点用于汇总减税，不重复加价）",
     }
     assert sales["line_breakdown"][1] == {
         "source_path": ["cartons", 0],

@@ -213,7 +213,7 @@ def test_document_content_check_requires_template_upload_and_returns_stable_sche
         login_as(client, "carton_warehouse")
         service = importlib.import_module("app.services.carton_mark")
         schema = importlib.import_module("app.schemas.carton_mark")
-        api = importlib.import_module("app.api.carton_mark")
+        api = importlib.import_module("app.api.carton_mark_verification")
         original_run_in_threadpool = api.run_in_threadpool
         threadpool_calls: list[object] = []
 
@@ -223,7 +223,7 @@ def test_document_content_check_requires_template_upload_and_returns_stable_sche
 
         monkeypatch.setattr(api, "run_in_threadpool", run_in_threadpool_spy)
         monkeypatch.setattr(
-            service,
+            importlib.import_module("app.services.carton_mark_verification"),
             "extract_pdf_document_items",
             lambda _content: service.DocumentExtraction(
                 items=[schema.CartonMarkDocumentTextItem(
@@ -272,7 +272,7 @@ def test_document_content_check_requires_template_upload_and_returns_stable_sche
 def test_document_content_check_rejects_oversized_and_spoofed_uploads(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "carton_warehouse")
-        api = importlib.import_module("app.api.carton_mark")
+        api = importlib.import_module("app.api.carton_mark_common")
         monkeypatch.setattr(api, "MAX_DOCUMENT_FILE_BYTES", 16)
         oversized = client.post(
             "/api/carton-mark/document-content-check",
@@ -299,7 +299,7 @@ def test_document_content_check_rejects_oversized_and_spoofed_uploads(monkeypatc
 def test_document_content_check_maps_server_parser_configuration_to_503(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "carton_warehouse")
-        api = importlib.import_module("app.api.carton_mark")
+        api = importlib.import_module("app.api.carton_mark_verification")
         service = importlib.import_module("app.services.carton_mark")
 
         def raise_configuration_error(**_kwargs):
@@ -442,7 +442,7 @@ def test_persisted_templates_support_qc_read_download_duplicate_and_soft_archive
 ):
     with make_client(monkeypatch) as client:
         login_as(client, "carton_warehouse")
-        api = importlib.import_module("app.api.carton_mark")
+        api = importlib.import_module("app.api.carton_mark_verification")
         schema = importlib.import_module("app.schemas.carton_mark")
         db_module = importlib.import_module("app.db")
         customer_model = importlib.import_module("app.models.carton_mark")

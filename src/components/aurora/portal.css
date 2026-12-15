@@ -921,6 +921,7 @@ html body .app-shell[data-home-experience='aurora-v5'] {
   &
     .st-row:is(
       [data-route-entry-id='molding-sample-production-task'],
+      [data-route-entry-id='supplier-quality'],
       [data-route-entry-id='three-d-printing']
     ) {
     --tint: #ceefea;
@@ -1119,9 +1120,32 @@ html body .app-shell[data-home-experience='aurora-v5'] {
     }
   }
 }
+/* Leave room for the second row's preview before hover, so the pointer stays on its card. */
+@container home-page (min-width: 700px) {
+  .app-shell[data-home-experience='aurora-v5']
+    .av-page.av-department[data-department='qc']:has(.st-row[data-route-entry-id='supplier-quality']:nth-child(3)) {
+    --qc-space: max(500px, 100dvh - var(--home-topbar-height, 72px) - 56px);
+    --gap: min(1.9cqi, var(--qc-space) * 0.025, 26px);
+    --art-size: min(clamp(72px, 8.5cqi, 110px), var(--qc-space) * 0.135);
+    & .st-intro {
+      min-height: min(var(--banner), var(--qc-space) * 0.28);
+      padding-block: min(24px, var(--qc-space) * 0.025);
+    }
+    & .st-heading {
+      gap: min(1.23cqi, var(--qc-space) * 0.018, 16px);
+    }
+    & .st-intro h1 {
+      font-size: min(clamp(44px, 5.2cqi, 70px), var(--qc-space) * 0.09);
+    }
+    & .st-row-main {
+      min-height: min(var(--entry-height), var(--qc-space) * 0.18);
+      padding-block: min(var(--entry-pad), var(--qc-space) * 0.019);
+    }
+  }
+}
 @container home-page (min-width:960px) {
   .app-shell[data-home-experience='aurora-v5']
-    .av-page.av-department
+    .av-page.av-department:not([data-department='qc'])
     .st-directory
     .portal-module-grid:is([data-module-count='3'], :has(> .st-row:nth-child(5))) {
     grid-template-columns: repeat(3, minmax(0, 1fr));

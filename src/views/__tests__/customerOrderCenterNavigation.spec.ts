@@ -34,6 +34,15 @@ beforeEach(() => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
 })
 
+it('supports the B customer schedule bookmark without reopening the general PO intake', async () => {
+  state.route.query = { factory: 'huakang-b', section: 'customer-schedule' }
+  const wrapper = mount(CustomerOrderCenterView)
+  await flushPromises()
+  expect(wrapper.get('[data-testid="formal-workspace"]').text()).toContain('huakang-b customer-schedule')
+  expect(wrapper.text()).toContain('确认入账并同步纸箱仓')
+  expect(wrapper.find('[data-testid="jp-workspace"]').exists()).toBe(false)
+})
+
 it('opens B directly on enquiry intake and removes the unrelated PO and preview entry points', async () => {
   const wrapper = mount(CustomerOrderCenterView)
   await flushPromises()

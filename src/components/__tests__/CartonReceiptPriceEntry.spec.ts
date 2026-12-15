@@ -1,4 +1,5 @@
 import { mount } from '@vue/test-utils'
+import { ref } from 'vue'
 import { expect, it } from 'vitest'
 import Component from '../CartonReceiptDetail.vue'
 import type { CartonReceiptResponse } from '@/api/cartonProcurement'
@@ -19,5 +20,26 @@ it('reports the exact posted receipt paper while preserving and labelling the or
 it('offers no price report during hover preview, for an unauthorized user, or for a reversed receipt', () => {
   for (const context of [{ pinned: false, canReportPrice: true, receipt }, { pinned: true, canReportPrice: false, receipt }, { pinned: true, canReportPrice: true, receipt: { ...receipt, status: 'REVERSED' as const } }]) {
     const w = mount(Component, { props: { ...context, canContinue: false }, global: { stubs: { CartonSourceLinks: true } } }); expect(w.find('[aria-label="核价 / 改价 EXACT-LINE1"]').exists()).toBe(false); w.unmount()
+  }
+})
+it('leaves hover focus alone and restores the opener after a pinned receipt closes', async () => {
+  const opener = document.body.appendChild(document.createElement('button'))
+  opener.focus()
+  const wrapper = mount({
+    components: { Detail: Component },
+    setup: () => ({ receipt, pinned: ref(false), visible: ref(true) }),
+    template: '<div><Detail v-if="visible" :receipt="receipt" :pinned="pinned" :can-continue="false" @close="visible=false" /></div>',
+  }, { attachTo: document.body, global: { stubs: { CartonSourceLinks: true } } })
+  try {
+    expect(document.activeElement).toBe(opener)
+    wrapper.vm.pinned = true
+    await wrapper.vm.$nextTick()
+    expect(document.activeElement).toBe(wrapper.get('[aria-label="关闭收料明细"]').element)
+    await wrapper.get('[aria-label="关闭收料明细"]').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(opener)
+  } finally {
+    wrapper.unmount()
+    opener.remove()
   }
 })

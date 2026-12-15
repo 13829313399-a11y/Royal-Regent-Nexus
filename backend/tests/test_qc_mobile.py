@@ -107,6 +107,7 @@ def test_expiry_and_public_assets(monkeypatch,tmp_path):
         assert client.get('/api/qc-mobile/ready').status_code==404
         assert client.get('/api/qc-mobile/app/remote.js').status_code==200
         assert client.get('/api/qc-mobile/app/qc-photo-shapes.js').status_code==200
+        assert 'root.QcPhotoAnnotation=' in client.get('/api/qc-mobile/app/qc-photo-annotation.js').text
         assert client.get('/api/qc-mobile/app/qc-photo-text.css').status_code==200
         assert client.get('/api/qc-mobile/app/../../.isolation/main.sqlite3').status_code==404
         assert client.get('/api/qc-mobile/app/source-manifest.json').status_code==404
@@ -336,3 +337,102 @@ def test_production_qr_origin_rejects_unusable_values(monkeypatch, origin):
     with pytest.raises(HTTPException) as error:
         mobile.configured_origin()
     assert error.value.status_code==503
+
+
+def test_pairing_status_rejects_stale_version_and_replacement_uses_latest(monkeypatch, tmp_path):
+    import test_molding_sample_api
+
+    monkeypatch.setenv("QC_DOSSIER_EMERGENCY_DISABLED", "true")
+    monkeypatch.setenv("QC_DEPARTMENT_DATA_DIR", str(tmp_path / "companies"))
+    monkeypatch.setenv("QC_MOBILE_PUBLIC_ORIGIN", "http://testserver")
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path / "main")
+    with make_client(monkeypatch) as client:
+        login_as(client, "qc_inspector")
+        mobile = importlib.import_module("app.api.qc_mobile")
+        from app.db import SessionLocal
+        from app.models.auth import AuthUserAuthorizationRevision
+
+        user_id = client.get("/api/auth/me").json()["id"]
+        pairs = "/api/qc-mobile/pairings"
+        old = client.post(pairs, json={"factory": "huaxing"}).json()
+        base = pairs + "/" + old["id"]
+        ticket = {"ticket": old["url"].split("#pair=")[1]}
+        def change_version():
+            with SessionLocal() as db:
+                revision = db.get(AuthUserAuthorizationRevision, user_id)
+                if revision is None:
+                    db.add(AuthUserAuthorizationRevision(user_id=user_id, revision=1))
+                else:
+                    revision.revision += 1
+                db.commit()
+
+        change_version()
+        response = client.get(base + "/status")
+        assert response.status_code == 409 and "换码" in response.json()["detail"]
+        assert client.post("/api/qc-mobile/exchange", json=ticket).status_code == 401
+        assert client.post(base + "/revoke", json={}).json()["revoked"]
+
+        async def authorization_changes(factory):
+            change_version()
+            return "http://phone.example"
+
+        monkeypatch.setattr(mobile, "pairing_origin", authorization_changes)
+        replacement = pair(client)
+        assert client.post("/api/qc-mobile/exchange", json={"ticket": replacement}).status_code == 200
+
+
+@pytest.mark.parametrize("permission", ["read", "result_write"])
+def test_pairing_requires_both_permissions_for_the_issuing_factory(monkeypatch, tmp_path, permission):
+    import test_molding_sample_api
+
+    monkeypatch.setenv("AUTHZ_MODE", "enforce")
+    monkeypatch.setenv("QC_DOSSIER_EMERGENCY_DISABLED", "true")
+    monkeypatch.setenv("QC_DEPARTMENT_DATA_DIR", str(tmp_path / "companies"))
+    monkeypatch.setenv("QC_MOBILE_PUBLIC_ORIGIN", "http://testserver")
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path / "main")
+    with make_client(monkeypatch) as client:
+        login_as(client, "qc_inspector")
+        pairs = "/api/qc-mobile/pairings"
+        old = client.post(pairs, json={"factory": "huaxing", "mode": "inspector"}).json()
+        base = pairs + "/" + old["id"]
+        ticket = {"ticket": old["url"].split("#pair=")[1]}
+
+        def deny(factory):
+            test_molding_sample_api.grant_permission_override(
+                "qc_inspector", "qc_inspection:" + permission, factory_id=factory, department="qc", effect="deny"
+            )
+        deny("huadeng")
+        assert client.get(base + "/status").status_code == 200
+
+        async def revoke_during_probe(factory):
+            deny(factory)
+            return "http://phone.example"
+
+        mobile = importlib.import_module("app.api.qc_mobile")
+        monkeypatch.setattr(mobile, "pairing_origin", revoke_during_probe)
+        assert client.post(pairs, json={"factory": "huaxing", "mode": "inspector"}).status_code == 403
+        assert client.get(base + "/status").status_code == 403
+        assert client.post("/api/qc-mobile/exchange", json=ticket).status_code == 403
+        revoke = client.post(base + "/revoke", json={})
+        assert revoke.status_code == (200 if permission == "read" else 403)
+
+
+def test_pairing_stops_if_desktop_session_ends_during_probe(monkeypatch, tmp_path):
+    import test_molding_sample_api
+
+    monkeypatch.setenv("QC_DOSSIER_EMERGENCY_DISABLED", "true")
+    monkeypatch.setenv("QC_DEPARTMENT_DATA_DIR", str(tmp_path / "companies"))
+    monkeypatch.setenv("QC_MOBILE_PUBLIC_ORIGIN", "http://testserver")
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path / "main")
+    with make_client(monkeypatch) as client:
+        login_as(client, "qc_inspector")
+        mobile = importlib.import_module("app.api.qc_mobile")
+        endpoint, payload = "/api/qc-mobile/pairings", {"factory": "huaxing"}
+
+        async def sign_out(factory):
+            response = await mobile.run_in_threadpool(client.post, "/api/auth/logout")
+            assert response.is_success
+            return "http://phone.example"
+
+        monkeypatch.setattr(mobile, "pairing_origin", sign_out)
+        assert client.post(endpoint, json=payload).status_code == 401

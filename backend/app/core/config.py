@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     shipping_mail_imap_poll_seconds: int = Field(default=300, ge=30, le=86400)
     shipping_mail_imap_factories: str = "huaxing,huadeng,huakang-a,huakang-b,huakang-d"
     shipping_schedule_import_enabled: bool = False
+    shipping_guide_path: Path | None = None
+    shipping_guide_app_path: Path | None = None
+    shipping_guide_storage_dir: Path = BACKEND_DIR / "data" / "shipping-guides"
+    shipping_guide_edit_dir: Path | None = None
     app_name: str = "Royal Regent Nexus API"
     app_env: str = "development"
     database_url: str = f"sqlite:///{BACKEND_DIR / 'data' / 'royal_regent_nexus.db'}"
@@ -114,7 +118,6 @@ class Settings(BaseSettings):
     carton_asset_v1_enabled: bool = False
     carton_asset_v1_writes_enabled: bool = False
     carton_mark_ai_connection_file: str = ""
-    carton_mark_ai_reference_file: str = ""
     carton_mark_template_font_file: str = ""
     assistant_enabled: bool = False
     assistant_durable_runs_enabled: bool = False

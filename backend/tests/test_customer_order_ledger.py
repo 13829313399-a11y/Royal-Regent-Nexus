@@ -311,6 +311,7 @@ def client(db, monkeypatch):
     monkeypatch.setattr(business_authz, "add_auth_audit", lambda *args, **kwargs: None)
     app = FastAPI()
     app.include_router(api.router)
+    monkeypatch.setattr(api, "refresh_history_user", lambda request, db: app.dependency_overrides[get_current_user]())
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_current_user] = lambda: user(["read", "write", "dispatch", "shipment_confirm"])
     with TestClient(app) as client:

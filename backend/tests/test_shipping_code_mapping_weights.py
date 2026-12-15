@@ -1,5 +1,7 @@
 from io import BytesIO
 
+import pytest
+from fastapi import HTTPException
 from openpyxl import Workbook
 
 from app.services.shipping_code_mapping import parse_code_mapping_workbook
@@ -83,3 +85,179 @@ def test_carton_workbook_recognizes_a_supported_template_without_data_rows():
     buffer = BytesIO()
     book.save(buffer)
     assert parse_code_mapping_workbook(buffer.getvalue(), '空白尺码表.xlsx') == []
+
+
+def huaxing_schedule(visible=True, group='外箱SIZE (CM)'):
+    book = Workbook()
+    orders = book.active
+    orders.title = '接单表'
+    orders.append(['合同号', '货号', '装箱数'])
+    orders.append(['CT-1', 'ORDER-1', 9])
+    size = book.create_sheet('尺码')
+    size.append([None, None, '彩盒SIZE (CM)', None, None, group, None, None, '外箱+彩盒+产品',
+                 '彩盒+产品', '外箱SIZE (英寸)', None, None, None, None, None, None, '装柜数量（40HQ）'])
+    size.append(['货号', '装箱数', 'L', 'W', 'H', 'L', 'W', 'H', '毛重 (KG)', '净重（KG）',
+                 'L（英寸）', 'W（英寸）', 'H（英寸）', '毛重 (lbs)', '净重 (lbs)', 'CBM', 'CBFT', '数量'])
+    size.merge_cells('F1:H1')
+    size.column_dimensions['K'].hidden = True
+    size.sheet_state = 'visible' if visible else 'hidden'
+    for count, height, gross, net in [(4, 53, 3.85, 3.24), (6, 79, 5.61, 4.83)]:
+        size.append([99011, count, 2, 3, 4, 37, 33, height, gross, net, 14.57, 12.99, height / 2.54,
+                     gross * 2.2046, net * 2.2046, 37 * 33 * height / 1_000_000, 2.29 if count == 4 else 3.41, 999])
+    buffer = BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def test_huaxing_schedule_reads_only_outer_cartons_and_keeps_kg_per_carton():
+    raw = huaxing_schedule()
+    filename = '2026-银辉排期2026-1-2.xlsx'
+    rows = parse_code_mapping_workbook(raw, filename, factory_id='huaxing')
+    assert [(r['code'], r['cartons'], r['perCarton'], r['cartonLength'], r['cartonWidth'], r['cartonHeight'],
+             r['gross'], r['net'], r['volume'], r['cuft']) for r in rows] == [
+        ('99011', '4', '-', '37', '33', '53', '3.85', '3.24', '0.064713', '2.29'),
+        ('99011', '6', '-', '37', '33', '79', '5.61', '4.83', '0.096459', '3.41'),
+    ]
+    assert all(r['customer'] == '银辉' and r['source'] == '尺码表' and not r['contractNo']
+               and r['quantity'] == '-' and not r['rawLength'] for r in rows)
+    assert len({r['sizeSpecId'] for r in rows}) == 2
+    assert rows == parse_code_mapping_workbook(raw, '2026-银辉排期2026-8-1.xlsx', factory_id='huaxing')
+    other, = parse_code_mapping_workbook(raw, filename, factory_id='huakang-a')
+    assert (other['code'], other['perCarton'], other['cartons']) == ('ORDER-1', '9.0 个', '-')
+
+
+def test_huaxing_sizes_preserve_identifiers_and_skip_invalid_and_duplicate_rows():
+    book = Workbook()
+    size = book.active
+    size.title = '尺码'
+    size.append(['排期尺码'])
+    size.append([None, None, '外箱 SIZE（CM）', None, None, '装柜数量'])
+    size.append(['装箱数', '货号', '长', '宽', '高', '数量', 'CBM'])
+    for count, code, height in [(4, 123, 53), (6, '00123', 53), (4, '00123', 53), (0, 234, 51),
+                                (1.5, 345, 54), (4, None, 52), (4, '合计', 56), (6, 456, None), (4, 567, 0)]:
+        size.append([count, code, 37, 33, height, 888, '=C4*D4*E4/1000000'])
+    size['B4'].number_format = '00000'
+    size.append([None, None, 36.83, 31.75, 52.705])
+    buffer = BytesIO()
+    book.save(buffer)
+    rows = parse_code_mapping_workbook(buffer.getvalue(), '排期.xlsx', factory_id='huaxing')
+    assert [(r['code'], r['cartons']) for r in rows] == [('00123', '4'), ('00123', '6')]
+    assert len({r['sizeSpecId'] for r in rows}) == 2
+    assert all(r['volume'] == '0.064713' and r['gross'] == r['net'] == r['customer'] == '-' for r in rows)
+
+
+@pytest.mark.parametrize('visible,group', [(False, '外箱SIZE (CM)'), (True, '彩盒SIZE (CM)'), (True, '外箱SIZE (英寸)')])
+def test_huaxing_schedule_never_substitutes_order_lines_for_unreadable_sizes(visible, group):
+    with pytest.raises(HTTPException) as error:
+        parse_code_mapping_workbook(huaxing_schedule(visible, group), '银辉排期.xlsx', factory_id='huaxing')
+    assert error.value.status_code == 422 and '尺码' in error.value.detail
+
+
+def test_huaxing_legacy_inch_first_sheet_can_still_be_named_size():
+    book = Workbook()
+    book.active.title = '接单表'
+    size = book.create_sheet('尺码')
+    size.append(['货号', '装箱数', '做箱SIZE inch', None, None, '外箱唛CM'])
+    size.append([None, '个', 'L', 'W', 'H', '长', '宽', '高'])
+    size.append(['00123', '0/24', 8.75, 6.5, 8.875, 22.86, 17.145, 23.8125])
+    buffer = BytesIO()
+    book.save(buffer)
+    row, = parse_code_mapping_workbook(buffer.getvalue(), '尺码.xlsx', factory_id='huaxing')
+    assert (row['code'], row['cartons'], row['perCarton'], row['rawLength']) == ('00123', '-', '24 个', '8.75')
+
+
+def test_huaxing_size_tab_with_flat_headers_keeps_different_customers_and_ignores_order_tabs():
+    book = Workbook()
+    book.active.title = '订单明细'
+    book.active.append(['合同号', '货号', '箱数'])
+    book.active.append(['CT-2', 'ORDER-2', 12])
+    size = book.create_sheet(' 尺码 ')
+    size.append(['货号', '客户', '装箱数', '外箱长(cm)', '外箱宽(cm)', '外箱高(cm)'])
+    for customer in ('客户甲', '客户乙', '客户甲'):
+        size.append(['00123', customer, 3, 50, 45, 30])
+    buf = BytesIO()
+    book.save(buf)
+    rows = parse_code_mapping_workbook(buf.getvalue(), '供货计划.xlsx', factory_id='huaxing')
+    assert [(r['code'], r['customer'], r['cartons']) for r in rows] == [
+        ('00123', '客户甲', '3'), ('00123', '客户乙', '3'),
+    ]
+    assert len({r['sizeSpecId'] for r in rows}) == 2
+    size.sheet_state = 'hidden'
+    buf = BytesIO()
+    book.save(buf)
+    with pytest.raises(HTTPException) as error:
+        parse_code_mapping_workbook(buf.getvalue(), '供货计划.xlsx', factory_id='huaxing')
+    assert error.value.status_code == 422 and '尺码' in error.value.detail
+
+
+@pytest.mark.parametrize('state', ['visible', 'hidden'])
+@pytest.mark.parametrize('title', ['2026年出货登记', '2026年出货表', '货号映射'])
+def test_huaxing_empty_size_sheet_does_not_block_a_named_shipping_register(state, title):
+    book = Workbook()
+    book.active.title = '接单表'
+    book.create_sheet('尺码').sheet_state = state
+    register = book.create_sheet(title)
+    register.append(['合同号', '货号', '箱数'])
+    register.append(['A123', 'P99', 4])
+    buffer = BytesIO()
+    book.save(buffer)
+    row, = parse_code_mapping_workbook(buffer.getvalue(), '出货登记.xlsx', factory_id='huaxing')
+    assert (row['contractNo'], row['code'], row['cartons']) == ('A123', 'P99', '4')
+
+
+def disney_schedule(*, state='visible', complete=False, fill_later=False):
+    book = Workbook()
+    orders = book.active
+    orders.title = '订单走货表'
+    orders.append(['合同号', '货号', '箱数'])
+    orders.append(['CT-1', 'ORDER-1', 88])
+    book.create_sheet('接单表')
+    size = book.create_sheet('尺码')
+    if state == 'hidden':
+        size.sheet_state = 'hidden'
+    size.append([None] * 5 + ['外箱SIZE (CM)', None, None, '外箱SIZE (INCH)', None, None, '外箱SIZE (CM)'])
+    size.append([None] * 5 + ['彩盒SIZE (CM)', None, None, '彩盒SIZE (英寸)', None, None, '外箱SIZE (CM)',
+                              None, None, '外箱+彩盒+产品', '彩盒+产品', None, None, '外箱SIZE (英寸)'])
+    size.merge_cells('L2:N2')
+    size.append(['货号', '中文名称', '产品英文描述', '装箱数', '纸质', 'L', 'W', 'H', 'L（英寸）', 'W（英寸）', 'H（英寸）',
+                 'L', 'W', 'H', '毛重 (KG)', '净重 (KG)', '毛重 (lbs)', '净重 (lbs)', 'L（英寸）', 'W（英寸）',
+                 'H（英寸）', 'CBM', 'CBFT'])
+    if complete:
+        size.append([9900000001, '飞碟', 'MM FLYING DISC', 6, 'L+H+H', 3, 4, 5, 0, 0, 0, 24, 19.5, 24.5,
+                     1.29, 0.15, 2.84, 0.33, 9.45, 7.68, 9.65, 0.011466, 0.404918])
+    # A product and count, retail-box dimensions and formula zeroes do not identify a usable outer carton.
+    size.append([9900000002, '飞船', 'MM ASTRO PULLBACK', 6, 'L+H+H', 3, 4, 5, 0, 0, 0, *([None] * 5), *([0] * 7)])
+    size.append([9900000003, '回力车仔', 'MM SAFARI PULLBACK', 6])
+    size.append([9900000004, '回力车', None, 6, *([None] * 7), 0, 0, 0, 0, 0])
+    if fill_later:
+        size.append(['000102', None, 'NEW ITEM', 2, *([None] * 7), 16, 18, 20])
+    if state == 'missing':
+        book.remove(size)
+    buffer = BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def test_disney_schedule_requires_outer_dimensions_even_with_a_code_and_carton_count():
+    filename = '2026-迪士尼排期2026-1-2.xlsx'
+    assert parse_code_mapping_workbook(disney_schedule(), filename, factory_id='huaxing') == []
+    raw = disney_schedule(complete=True)
+    row, = parse_code_mapping_workbook(raw, filename, factory_id='huaxing')
+    assert (row['code'], row['name'], row['customer'], row['cartons'], row['perCarton']) == (
+        '9900000001', '飞碟', '迪士尼', '6', '-',
+    )
+    assert [row[k] for k in ('cartonLength', 'cartonWidth', 'cartonHeight', 'gross', 'net', 'volume')] == [
+        '24', '19.5', '24.5', '1.29', '0.15', '0.011466',
+    ]
+    old, = parse_code_mapping_workbook(raw, '排期.xlsx', factory_id='huaxing')
+    assert old['customer'] == '-' and old['sizeSpecId'] == row['sizeSpecId']
+    updated = parse_code_mapping_workbook(disney_schedule(complete=True, fill_later=True), filename, factory_id='huaxing')
+    assert updated[0] == row
+    assert [(r['code'], r['name'], r['cartons']) for r in updated[1:]] == [('000102', 'NEW ITEM', '2')]
+
+
+@pytest.mark.parametrize('state', ['hidden', 'missing'])
+def test_disney_schedule_never_falls_back_to_order_shipping_sheet(state):
+    with pytest.raises(HTTPException) as exc:
+        parse_code_mapping_workbook(disney_schedule(state=state), '迪士尼排期.xlsx', factory_id='huaxing')
+    assert exc.value.status_code == 422 and '尺码' in exc.value.detail

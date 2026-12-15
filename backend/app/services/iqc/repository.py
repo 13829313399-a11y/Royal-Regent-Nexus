@@ -1,5 +1,7 @@
 """Server-side read model. Each instance is bound to one authorized workspace database."""
 import json
+from . import rules
+from .history import revisions
 from app.core.time import business_today
 
 from .business import (Filters, LEGACY, Problem, criteria, fold, has_issue, iso_day,
@@ -27,6 +29,16 @@ CREATE VIRTUAL TABLE record_terms USING fts5(terms,tokenize='trigram');
 """
 
 
+def evaluation_rows(record, sid):
+    rating = record.get("rating") or {}
+    for form in ("rating", *LEGACY):
+        fields = criteria(record, form)
+        if fields:
+            yield (record["id"], form, sid, rating["date"] if form == "rating" else iso_day(record.get("date")),
+                   sum(f["score"] for f in fields), sum(f["max"] for f in fields),
+                   string(rating.get("scorer")) if form == "rating" else None)
+
+
 def refresh_record(db, rid):
     db.execute("DELETE FROM record_terms WHERE rowid IN (SELECT rowid FROM arrival_lookup WHERE id=?)", (rid,))
     db.execute("DELETE FROM arrival_lookup WHERE id=?", (rid,))
@@ -47,30 +59,41 @@ def refresh_record(db, rid):
         db.execute("INSERT INTO arrival_lookup VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                    (rid, sid, day, json.dumps(codes, ensure_ascii=False), po, note[:140],
                      len(issue_photos(r)), int(has_issue(r)), terms, string(r.get("createdAt")), pending_rating(r)))
-        for form in ("rating", *LEGACY):
-            fields = criteria(r, form)
-            if fields:
-                db.execute("INSERT INTO evaluation_lookup VALUES (?,?,?,?,?,?,?)", (
-                    rid, form, sid, rating["date"] if form == "rating" else day,
-                    sum(f["score"] for f in fields), sum(f["max"] for f in fields),
-                    string(rating.get("scorer")) if form == "rating" else None))
+        db.executemany("INSERT INTO evaluation_lookup VALUES (?,?,?,?,?,?,?)", evaluation_rows(r, sid))
         db.execute("INSERT INTO record_terms(rowid,terms) SELECT rowid,terms FROM arrival_lookup WHERE id=?", (rid,))
 
 
-ISSUE_COLS = """a.id,s.id AS supplierId,s.name AS supplier,s.scope AS factory,a.day AS date,
-    a.materials,a.po,a.excerpt,a.photo_count AS photoCount,e.total AS score,e.maximum"""
+PASS_LINE = """(SELECT iqc_line(body,e.total) FROM records WHERE id=e.id AND e.form='rating')"""
+ISSUE_COLS = f"""a.id,s.id AS supplierId,s.name AS supplier,s.scope AS factory,a.day AS date,
+    a.materials,a.po,a.excerpt,a.photo_count AS photoCount,e.total AS score,e.maximum,{PASS_LINE} AS passScore"""
 ARRIVAL_COLS = """a.id,s.id AS supplierId,s.name AS supplier,s.scope AS factory,a.day AS date,
     a.materials,a.po,a.issue AS hasIssue,a.pending_rating AS pendingRating"""
-EVAL_COLS = """e.id,e.form,s.id AS supplierId,s.name AS supplier,s.scope AS factory,
-    e.day AS date,e.total,e.maximum,e.scorer"""
+EVAL_COLS = f"""e.id,e.form,s.id AS supplierId,s.name AS supplier,s.scope AS factory,
+    e.day AS date,e.total,e.maximum,e.scorer,{PASS_LINE} AS passScore"""
 PHOTO_FIELDS = ("id", "kind", "issueId", "caption", "marks", "w", "h")
 SORT_COLUMNS = {"score": "score", "issues": "issueCount", "evaluations": "evaluationCount",
                 "date": "lastDate", "name": "name"}
+ARRIVAL_ORDER = "a.day DESC,a.created DESC,a.id DESC"
+RECENT = f"""SELECT v.id,v.total FROM arrival_lookup a JOIN evaluation_lookup v
+    ON v.id=a.id AND v.supplier_id=a.supplier_id AND v.form='rating'
+    WHERE a.supplier_id=s.id ORDER BY {ARRIVAL_ORDER} LIMIT {rules.SAMPLE_SIZE}"""
+RISK = f"""(SELECT AVG(iqc_comparable(r.body,recent.total)) FROM ({RECENT}) recent
+            JOIN records r ON r.id=recent.id) < {rules.RISK_LINE}"""
+
+
+def decision(item):
+    if "passScore" in item:
+        total = item.get("score", item.get("total"))
+        item["passed"] = rules.verdict(total, item if item["passScore"] is not None else None)
+        item["review"] = total is not None and item["passed"] is None and item.get("form", "rating") == "rating"
+    return item
 
 
 class Repository:
     def __init__(self, db, factories, params, media_folder, directory_query=False):
         self.db = db
+        db.create_function("iqc_line", 2, rules.line, deterministic=True)
+        db.create_function("iqc_comparable", 2, rules.comparable, deterministic=True)
         self.media_folder = media_folder
         self.filters = Filters(params, parse_dates=not directory_query)
         factory = params.get("factory")
@@ -90,7 +113,7 @@ class Repository:
         size = preview or self.filters.number("size", default, 50)
         total = self.db.execute(f"SELECT COUNT(*) FROM ({sql})", args).fetchone()[0]
         rows = self.db.execute(f"{sql} ORDER BY {order} LIMIT ? OFFSET ?", [*args, size, (page-1)*size])
-        items = [dict(row) for row in rows]
+        items = [decision(dict(row)) for row in rows]
         for item in items:
             if "materials" in item:
                 item["materials"] = json.loads(item["materials"])
@@ -99,17 +122,14 @@ class Repository:
     def suppliers(self, sid=None, search=False, preview=None):
         f, args = self.filters, []
         # Only the most recent individual evaluation is displayed. Never average scores.
-        rated = "FROM evaluation_lookup v WHERE v.supplier_id=s.id AND v.form='rating'"
+        rated = """FROM evaluation_lookup v JOIN arrival_lookup a ON a.id=v.id AND a.supplier_id=v.supplier_id
+                   WHERE v.supplier_id=s.id AND v.form='rating'"""
         issues = "FROM arrival_lookup v WHERE v.supplier_id=s.id AND v.issue=1"
         counts = (f"(SELECT COUNT(*) {rated}{f.dates('v.day', args)}) AS evaluationCount,"
                   f"(SELECT COUNT(*) {issues}{f.dates('v.day', args)}) AS issueCount")
-        latest = f"SELECT v.id {rated}{f.dates('v.day', args)} ORDER BY v.day DESC,v.id DESC LIMIT 1"
-        recent_avg = """(SELECT ROUND(AVG(total),1) FROM (
-            SELECT v.total FROM evaluation_lookup v JOIN arrival_lookup a ON a.id=v.id
-            WHERE v.supplier_id=s.id AND v.form='rating'
-            ORDER BY a.day DESC,a.created DESC,a.id DESC LIMIT 5)) AS recentAvg"""
+        latest = f"SELECT v.id {rated}{f.dates('v.day', args)} ORDER BY v.day DESC,{ARRIVAL_ORDER} LIMIT 1"
         sql = f"""SELECT s.id,s.name,s.scope AS factory,e.total AS score,e.maximum,e.day AS lastDate,
-            e.id AS latestId,{counts},{recent_avg} FROM suppliers s LEFT JOIN evaluation_lookup e
+            e.id AS latestId,{counts},{PASS_LINE} AS passScore FROM suppliers s LEFT JOIN evaluation_lookup e
             ON e.form='rating' AND e.id=({latest}) WHERE {self.access(args)}
             AND EXISTS (SELECT 1 FROM supplier_arrivals a WHERE a.supplier_id=s.id)"""
         if sid is not None:
@@ -123,19 +143,13 @@ class Repository:
             if status not in ("fail", "low5", "issues", "pass", "unrated"):
                 raise Problem(400, "不支持的状态筛选")
             if status == "fail":
-                sql += " AND e.total IS NOT NULL AND e.total < 55"
+                sql += f" AND e.total < {PASS_LINE}"
             elif status == "low5":
-                sql += """ AND s.id IN (
-                    SELECT supplier_id FROM (
-                        SELECT e2.supplier_id,e2.total,ROW_NUMBER() OVER (
-                            PARTITION BY e2.supplier_id ORDER BY a2.day DESC,a2.created DESC,a2.id DESC
-                        ) AS position FROM evaluation_lookup e2 JOIN arrival_lookup a2 ON a2.id=e2.id
-                        WHERE e2.form='rating'
-                    ) WHERE position<=5 GROUP BY supplier_id HAVING AVG(total)<55)"""
+                sql += f" AND {RISK}"
             elif status == "issues":
                 sql += f" AND EXISTS(SELECT 1 {issues}{f.dates('v.day', args)})"
             elif status == "pass":
-                sql += " AND e.total IS NOT NULL AND e.total >= 55"
+                sql += f" AND e.total >= {PASS_LINE}"
             elif status == "unrated":
                 sql += " AND e.total IS NULL"
         if search and (f.start or f.end):
@@ -146,8 +160,31 @@ class Repository:
         if sort not in SORT_COLUMNS or direction not in ("asc", "desc"):
             raise Problem(400, "不支持的排序")
         col = SORT_COLUMNS[sort]
-        return self.page(sql, args, f"{col} IS NULL,{col} {direction},s.id",
+        page = self.page(sql, args, f"{col} IS NULL,{col} {direction},s.id",
                          "sp" if search else "page", 5 if search else 15, preview)
+        page["riskLine"] = rules.RISK_LINE
+        for item in page["items"]:
+            self.recent(item)
+        return page
+
+    def recent(self, item):
+        rows = self.db.execute(f"""SELECT r.body,x.total FROM ({RECENT.replace('s.id', '?')}) x
+                                JOIN records r ON r.id=x.id""", (item["id"],))
+        groups = {}
+        for raw, total in rows:
+            if rules.line(raw, total) is None:
+                continue
+            rule = json.loads(raw)["rating"]["standard"]
+            key = "default" if rules.compatible(rule) else rule["version"]
+            group = groups.setdefault(key, dict(maximum=sum(i["max"] for i in rule["items"]), scores=[]))
+            group["scores"].append(total)
+        for group in groups.values():
+            scores = group.pop("scores")
+            group.update(count=len(scores), average=rules.average(scores))
+        current = groups.get("default", {})
+        avg = current.get("average")
+        item.update(recentAvg=avg, recentCount=current.get("count", 0), recentMaximum=current.get("maximum"),
+                    risk=avg is not None and avg < rules.RISK_LINE, scoreGroups=groups)
 
     def records(self, kind, *, sid=None, history=False, group=False, preview=None):
         args = []
@@ -156,7 +193,7 @@ class Repository:
                 ON a.id=e.id AND a.supplier_id=e.supplier_id"""
         elif kind == "issues":
             sql = f"""SELECT {ISSUE_COLS} FROM arrival_lookup a
-                LEFT JOIN evaluation_lookup e ON e.id=a.id AND e.form='rating'"""
+                LEFT JOIN evaluation_lookup e ON e.id=a.id AND e.supplier_id=a.supplier_id AND e.form='rating'"""
         else:
             sql = f"SELECT {ARRIVAL_COLS} FROM arrival_lookup a"
         sql += f" JOIN suppliers s ON s.id=a.supplier_id WHERE {self.access(args)}"
@@ -180,7 +217,7 @@ class Repository:
                 else:
                     sql += " AND instr(a.terms,?)>0"
                     args.append(term)
-        order = "e.day DESC,a.id DESC,e.form" if kind == "evaluations" else "a.day DESC,a.created DESC,a.id DESC"
+        order = f"e.day DESC,{ARRIVAL_ORDER},e.form" if kind == "evaluations" else ARRIVAL_ORDER
         key = {"arrivals":"ap", "evaluations":"ep", "issues":"ip"}[kind] if group or history else "page"
         page = self.page(sql, args, order, key, 5 if group or history else 15, preview)
         if kind == "arrivals":
@@ -222,13 +259,14 @@ class Repository:
             JOIN arrival_lookup a ON a.id=e.id AND a.supplier_id=e.supplier_id
             JOIN suppliers s ON s.id=a.supplier_id WHERE a.id IN ({slots}) AND {self.access(args)}
             ORDER BY e.id,e.form""",args)
-        return [dict(row) for row in rows]
+        return [decision(dict(row)) for row in rows]
 
     def overview(self):
         suppliers = self.suppliers(preview=4)
         issues = self.records("issues", preview=4)
         args = []
         count = self.db.execute(f"""SELECT COUNT(DISTINCT e.supplier_id) FROM evaluation_lookup e
+            JOIN arrival_lookup a ON a.id=e.id AND a.supplier_id=e.supplier_id
             JOIN suppliers s ON s.id=e.supplier_id WHERE {self.access(args)} AND e.form='rating'
             {self.filters.dates('e.day', args)}""", args).fetchone()[0]
         today = business_today()
@@ -237,19 +275,11 @@ class Repository:
             JOIN suppliers s ON s.id=a.supplier_id
             WHERE a.issue=1 AND a.day=? AND {self.access(args)}""", args).fetchone()[0]
         args = []
-        low_score_suppliers = self.db.execute(f"""WITH ranked AS (
-            SELECT e.supplier_id,e.total,ROW_NUMBER() OVER (
-                PARTITION BY e.supplier_id ORDER BY a.day DESC,a.created DESC,a.id DESC
-            ) AS position
-            FROM evaluation_lookup e JOIN arrival_lookup a ON a.id=e.id
-            JOIN suppliers s ON s.id=e.supplier_id WHERE e.form='rating' AND {self.access(args)}
-        ) SELECT COUNT(*) FROM (
-            SELECT supplier_id FROM ranked WHERE position<=5
-            GROUP BY supplier_id HAVING AVG(total)<55
-        )""", args).fetchone()[0]
+        low_score_suppliers = self.db.execute(f"""SELECT COUNT(*) FROM suppliers s
+            WHERE {self.access(args)} AND {RISK}""", args).fetchone()[0]
         return dict(supplierCount=suppliers["total"], evaluatedCount=count, issueCount=issues["total"],
                     today=today, todayIssueCount=today_issues, lowScoreSupplierCount=low_score_suppliers,
-                    suppliers=suppliers, issues=issues)
+                    suppliers=suppliers, issues=issues, riskLine=rules.RISK_LINE)
 
     def supplier(self, sid):
         rows = self.suppliers(sid=sid)["items"]
@@ -303,6 +333,7 @@ class Repository:
                       orderNo=string(r.get("orderNo")), items=r.get("items") or [], parts=r.get("parts") or [],
                       note=r.get("note") or "", photos=photos,
                       issues=r.get("issues", [{"id": "original-note", "note": r["note"]}] if r.get("note") else []))
+        record["revisions"] = revisions(self.db, rid)
         return r, record
 
     def detail(self, rid, form=None, *, arrival=False):
@@ -317,8 +348,8 @@ class Repository:
                 rating = raw.get("rating") if form == "rating" else {}
                 standard = rating.get("standard", {})
                 return dict(record=record, evaluation=row, items=criteria(raw, form),
-                            version=standard.get("version"), passScore=standard.get("passScore"),
-                            passed=rating.get("passed"), hasIssue=has_issue(raw))
+                            version=standard.get("version"), passScore=row["passScore"],
+                            passed=row["passed"], hasIssue=has_issue(raw))
         raise Problem(404, "未找到可查看的记录")
 
     def media(self, rid, pid, thumb):

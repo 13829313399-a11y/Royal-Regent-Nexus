@@ -13,15 +13,16 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from typing import Literal
+from typing import Any, Literal
 from sqlalchemy import select
 
 from app.models.carton_procurement import CartonAuditEvent, CartonCustomer, CartonOrder, CartonOrderLine, CartonInventoryMovement, CartonClosing
 from app.models.carton_positions import CartonLocation, CartonPositionEntry
+from app.services import carton_opening_evidence as proof
+from app.models.carton_procurement import CartonSupplier
 from app.services import carton_positions as positions
-from app.services.carton_history_wide import date_value, number
 from app.services.carton_material_identity import carton_dimension_tokens, dimension_unit
-from app.services.carton_procurement_imports import _cell, _header_mapping, _sheet_rows, _text
+from app.services.carton_procurement_imports import _cell, _date_text, _header_mapping, _number, _sheet_rows, _text
 from app.services.carton_procurement import MAX_IMPORT_BYTES, _audit, _ensure_period_open, _lock_receipt_factory, get_active_customer_by_name, require_carton_factory
 from app.schemas.carton_procurement import CartonHistoryInventoryImportOut
 
@@ -32,7 +33,8 @@ class OpeningOptions(BaseModel):
     warehouse: str=Field(default="",max_length=64)
     # Compatibility for old clients only; the current UI reads each document row.
     snapshot_date: str = ""
-    dimension_unit: Literal["cm","in"]
+    cutover_date: str = ""
+    dimension_unit: Literal["cm","in","mm"]
     currency: Literal["CNY"]="CNY"
 
 
@@ -48,6 +50,8 @@ ALIASES={
     "note":{"备注","说明"},"ignored_inbound":{"入库箱","入库数量","入库箱数"},
     "ignored_amount":{"入库金额","原入库金额"},"original_inbound_at":{"原入库时间","入库时间","原入库日期","日期","原日期","入库日期"},
     "customer_name":{"客户名称","客户"},"warehouse":{"仓库"},"snapshot_date":{"库存基准日期","盘点日期","库存日期"},
+    "original_supplier":{"原供应商","原供应商编码"}, "original_document_no":{"原凭证号"},
+    "cutover_date":{"月首切账生效日","切账生效日"},
     "dimension_unit":{"尺寸单位","规格单位"},"currency":{"币种"},
 }
 PAPER_TYPES=("滑板纸","展示盒","外箱","内箱","平卡","刀卡","卡纸","卡")
@@ -59,14 +63,44 @@ def normalize(value): return "".join(str(value or "").casefold().split())
 def fail(source,message): raise HTTPException(422,detail=f"{source}：{message}")
 
 
+def number(value: Any, source: str, label: str, *, positive=False) -> Decimal | None:
+    if not _text(value):
+        return None
+    result = _number(value)
+    if result is None or not result.is_finite() or result < 0 or (positive and result == 0):
+        fail(source, f"{label}必须为{'大于零' if positive else '非负'}数字")
+    return result
+
+
+def date_value(value: Any, datemode: int, source: str, label: str, required=False) -> str | None:
+    if not _text(value) and not required:
+        return None
+    try:
+        result = _date_text(value, datemode)
+    except (ValueError, OverflowError):
+        result = ""
+    if not result:
+        fail(source, f"{label}必须是带四位年份的完整日期，例如 2026-09-02")
+    return result
+
+
 def options_from_json(raw):
     try:
         options=OpeningOptions.model_validate(json.loads(raw) if isinstance(raw,str) else raw)
         if options.snapshot_date:
             options.snapshot_date=date_value(options.snapshot_date,0,"导入设置","库存基准日期",True)
+        if options.cutover_date:
+            options.cutover_date = cutover_day(options.cutover_date, 0, "导入设置")
         return options
     except (ValidationError,ValueError,TypeError) as exc:
-        raise HTTPException(422,detail="请选择尺寸单位（cm/in），币种为CNY；入库时间在文件中逐行填写，客户、仓库可逐行填写") from exc
+        raise HTTPException(422,detail="请选择尺寸单位（cm/in/mm），币种为CNY；入库时间在文件中逐行填写，客户、仓库可逐行填写") from exc
+
+
+def cutover_day(value, datemode, source):
+    day = date_value(value, datemode, source, "月首切账生效日", True)
+    if date.fromisoformat(day).day != 1:
+        fail(source, "月首切账生效日须为该月1日")
+    return day
 
 
 def inbound_time(value, datemode, source):
@@ -105,6 +139,11 @@ def _specification_unit(spec):
     return "in" if unit == "inch" else unit
 
 
+def stored_unit(value):
+    unit = str(value or "").strip().casefold()
+    return {"inch": "in", "inches": "in", "英寸": "in", "厘米": "cm", "毫米": "mm"}.get(unit, unit)
+
+
 def dimensions(spec):
     parsed = carton_dimension_tokens(spec)
     if parsed is not None:
@@ -139,10 +178,12 @@ def parse_rows(filename,content,options):
             if len(rows_out)>=5000: fail("期初库存导入","单次最多5000行")
             for field in ("dimension_unit","currency"):
                 cell=_text(_cell(row,mapping,field))
+                if cell and field == "dimension_unit":
+                    cell = stored_unit(cell)
                 if cell and normalize(cell)!=normalize(getattr(options,field)):
                     label={"customer_name":"客户","warehouse":"仓库","dimension_unit":"尺寸单位","currency":"币种"}[field]
                     fail(source,f"行内{label}与批次设置不一致，请分批导入，不能覆盖行内原值")
-            entry={key:_text(_cell(row,mapping,key)) for key in ("contract_no","item_no","packaging_type","paper_quality","location","document_no","legacy_row_no","note","original_inbound_at")}
+            entry={key:_text(_cell(row,mapping,key)) for key in ("contract_no","item_no","packaging_type","paper_quality","location","document_no","legacy_row_no","note","original_inbound_at","original_supplier","original_document_no")}
             if not entry["item_no"]: fail(source,"货号不能为空")
             entry.update(source=source,source_sheet=sheet,source_row=rownum,customer_name=_text(_cell(row,mapping,"customer_name")) or options.customer_name,
                 warehouse=_text(_cell(row,mapping,"warehouse")) or options.warehouse,
@@ -167,6 +208,18 @@ def parse_rows(filename,content,options):
             entry["original_inbound_at"] = entry["occurred_at"]
             if _text(old_date) and date_value(old_date,datemode,source,"库存基准日期",True)!=entry["snapshot_date"]:
                 fail(source,"行内库存基准日期与入库时间不一致，请核实原表")
+            cutover_cell = _cell(row, mapping, "cutover_date")
+            cutover = cutover_day(cutover_cell, datemode, source) if _text(cutover_cell) else options.cutover_date
+            if cutover and options.cutover_date and cutover != options.cutover_date:
+                fail(source, "月首切账生效日与本批设置不一致")
+            entry["cutover_date"] = cutover
+            if cutover:
+                if entry["original_inbound_at"][:10] > cutover:
+                    fail(source, "原入库日期晚于月首切账生效日，请核对期初结余所属月份")
+                entry["occurred_at"] = inbound_time(cutover, 0, source)
+                entry["snapshot_date"] = cutover
+            if len(entry["original_supplier"]) > 255 or len(entry["original_document_no"]) > 128:
+                fail(source, "原供应商或原凭证号过长")
             if entry["unit_price"] is None:
                 entry["warnings"].append("单价未核实，按待核价入账，不表示免费")
             combined=_text(_cell(row,mapping,"paper"))
@@ -213,10 +266,17 @@ def parse_rows(filename,content,options):
                 if entry["amount"] is None: entry["warnings"].append("原结余金额缺少可核实单价，暂不用于估价或倒推单价")
                 elif amount!=entry["amount"]: fail(source,"原结余金额与期初数量×单价不一致，请核实")
             if any(_text(_cell(row,mapping,key)) for key in ("ignored_inbound","ignored_amount","original_inbound_at")):
-                entry["warnings"].append("按本行入库时间登记期初结余；原入库箱数和入库金额不重放，不计供应商进货")
+                basis = "按月首切账生效日登记期初结余" if cutover else "按本行入库时间登记期初结余"
+                entry["warnings"].append(basis + "；原入库箱数和入库金额不重放，不计供应商进货")
             entry["status"]="READY";rows_out.append(entry)
             if len(rows_out)>5000: fail("期初库存导入","单次最多5000行")
     if not found or not rows_out: fail("期初库存导入","未找到可导入数据，请填写期初库存模板")
+    active = [row for row in rows_out if row["status"] != "ZERO"]
+    cutover = next((row["cutover_date"] for row in active if row["cutover_date"]), "")
+    if cutover:
+        for row in active:
+            if row["cutover_date"] != cutover:
+                fail(row["source"], f"同批切账库存须使用同一月首生效日 {cutover}，请填齐该行或在页面统一选择")
     return rows_out,warnings
 
 
@@ -230,9 +290,11 @@ def semantic(row):
     return tuple(normalize(row[key]) for key in ("customer_code","contract_no","item_no","packaging_type","paper_quality","specification","unit","location_id"))
 
 
-def opening_value(quantity, price, currency, occurred_at):
+def opening_value(quantity, price, currency, occurred_at, row):
     """Compare source lots independently of Excel row order and decimal formatting."""
-    return (Decimal(quantity), Decimal(price or 0), currency, inbound_time(occurred_at, 0, "期初库存"))
+    return (Decimal(quantity), Decimal(price or 0), currency, inbound_time(occurred_at, 0, "期初库存"),
+            row.get("original_inbound_at") or inbound_time(occurred_at, 0, "期初库存"),
+            row.get("cutover_date") or "", row.get("original_supplier_id") or "", row.get("original_document_no") or "")
 
 
 def _preview(db,factory,filename,content,options):
@@ -249,7 +311,9 @@ def _preview(db,factory,filename,content,options):
     lines=list(db.scalars(select(CartonOrderLine).where(CartonOrderLine.factory_id==factory)))
     closings=list(db.scalars(select(CartonClosing).where(CartonClosing.factory_id==factory)))
     parts=list(db.scalars(select(CartonPositionEntry).where(CartonPositionEntry.factory_id==factory)))
-    evidence={"version":8,"factory":factory,"file":hashlib.sha256(content).hexdigest(),"options":options.model_dump(),
+    suppliers=list(db.scalars(select(CartonSupplier).where(CartonSupplier.factory_id==factory)))
+    originals=proof.opening_rows(db, factory)
+    evidence={"version":9,"suppliers":sorted((s.id,s.supplier_code,s.supplier_name) for s in suppliers),"factory":factory,"file":hashlib.sha256(content).hexdigest(),"options":options.model_dump(),
         "retired_openings":sorted(retired),
         "customers":sorted((r.id,r.revision,r.customer_name,r.status) for r in customers),
         "locations":sorted((r.id,r.revision,r.warehouse,r.bin_code,r.status) for r in locations),
@@ -261,6 +325,10 @@ def _preview(db,factory,filename,content,options):
         "skipped_count":0,"missing_price_count":0,"rows":[],"warnings":[],"errors":[],"totals":[]}
     try:
         rows,warnings=parse_rows(filename,content,options)
+        cutover = next((r["cutover_date"] for r in rows if r.get("cutover_date")), "")
+        if cutover:
+            from app.services import carton_cutover_date
+            carton_cutover_date.check(db, factory, cutover)
     except HTTPException as exc:
         result["errors"].append(str(exc.detail));return result,[]
     result["row_count"]=len(rows);result["warnings"]=warnings
@@ -278,8 +346,7 @@ def _preview(db,factory,filename,content,options):
         saved={key:getattr(movement,key) for key in ("customer_code","contract_no","item_no","packaging_type","paper_quality","specification","unit")}
         saved["location_id"]=allocations[0].location_id
         linked=line_by_id.get(movement.order_line_id)
-        if linked and linked.dimension_unit in {"cm", "in"}:
-            unit = linked.dimension_unit
+        if linked and (unit := stored_unit(linked.dimension_unit)) in {"cm", "in", "mm"}:
             if any(_specification_unit(spec) not in ("", unit) for spec in (linked.specification, movement.specification)):
                 conflicting_linked_openings.add(movement.id)
             elif linked_dimensions := dimensions(linked.specification):
@@ -290,8 +357,13 @@ def _preview(db,factory,filename,content,options):
         if row["status"]=="ZERO":
             result["skipped_count"]+=1;result["rows"].append(row);continue
         try:
-            if datetime.fromisoformat(row["occurred_at"]) > now:
+            if max(datetime.fromisoformat(row[key]) for key in ("occurred_at","original_inbound_at")) > now:
                 fail(row["source"], "入库时间不能晚于当前时间，请核实文件日期和时分秒")
+            if row["original_supplier"]:
+                try:
+                    row["original_supplier_id"] = proof.supplier_id(suppliers, row["original_supplier"])
+                except HTTPException as exc:
+                    fail(row["source"], exc.detail)
             if row["customer_name"]:
                 customer=get_active_customer_by_name(db,factory,row["customer_name"])
                 row.update(customer_code=customer.customer_code,customer_name=customer.customer_name)
@@ -313,7 +385,7 @@ def _preview(db,factory,filename,content,options):
             matches=[line for line in lines if line.customer_code==row["customer_code"] and normalize(line.item_no)==normalize(row["item_no"])
                 and row["contract_no"] and normalize(line.contract_no)==normalize(row["contract_no"])
                 and line.packaging_type==row["packaging_type"] and line.paper_quality==row["paper_quality"] and line.unit==row["unit"]
-                and line.dimension_unit==options.dimension_unit
+                and stored_unit(line.dimension_unit)==options.dimension_unit
                 and _specification_unit(line.specification) in ("", options.dimension_unit)
                 and dimensions(line.specification)==row["dimensions"]]
             key=semantic(row)
@@ -325,12 +397,16 @@ def _preview(db,factory,filename,content,options):
                 and any(part.location_id==loc.id for part in parts_by_movement[movement.id])]
             if uncertain_openings:
                 fail(row["source"],"已有同纸品同数字规格的期初记录未明确尺寸单位或存在单位冲突，请先核实旧记录，不能猜测合并或再次入账")
+            if row.get("original_supplier_id"):
+                matches = [line for line in matches if orders_by_id[line.order_id].supplier_id == row["original_supplier_id"]]
             if len(matches)==1:
                 row.update(order_line_id=matches[0].id,posting_specification=matches[0].specification)
                 row["warnings"].append("按相同尺寸单位唯一关联正式纸品；仅恢复期初库存，不增加到货进度")
             else:
                 row.update(order_line_id=None,posting_specification=canonical_spec)
                 row["warnings"].append("未按相同尺寸单位唯一匹配订单，作为带明确尺寸单位的独立旧库存")
+                if not row.get("original_supplier_id") or not row["original_document_no"]:
+                    row["warnings"].append("原供应商或凭证待核。可按仓位入账，退货时请凭旧备份补齐。")
             groups[key].append(row)
             result["rows"].append(row)
         except HTTPException as exc: result["errors"].append(str(exc.detail))
@@ -341,10 +417,10 @@ def _preview(db,factory,filename,content,options):
             previous=existing.get(key,[])
             saved_by_value=defaultdict(list)
             for saved in previous:
-                saved_by_value[opening_value(saved.quantity,saved.unit_price,saved.currency,saved.occurred_at)].append(saved)
-            values=[opening_value(row["opening_quantity"],row["unit_price"],row["currency"],row["occurred_at"]) for row in group]
+                saved_by_value[opening_value(saved.quantity,saved.unit_price,saved.currency,saved.occurred_at,originals.get(saved.id, {}))].append(saved)
+            values=[opening_value(row["opening_quantity"],row["unit_price"],row["currency"],row["occurred_at"],row) for row in group]
             if previous and Counter(values)!=Counter({value:len(saved) for value,saved in saved_by_value.items()}):
-                fail(group[0]["source"],"同一库存身份已有不同入库时间、数量或价格的期初记录，或分笔行数不一致；请核实整组原单，不能覆盖或再次累计")
+                fail(group[0]["source"],"同一库存身份已有不同入库时间、数量或价格的期初记录，或原供应商、凭证、切账日、分笔行数不一致；请核实整组原单，不能覆盖或再次累计")
             total=sum((row["opening_quantity"] for row in group),Decimal(0))
             if total>Decimal("99999999999999.9999"):
                 fail(group[0]["source"],"相同库存合并数量超过库存数量范围，请核实整组结余")
@@ -355,7 +431,7 @@ def _preview(db,factory,filename,content,options):
             for row,value in zip(group,values,strict=True):
                 occurrences[value]+=1
                 # Equal-valued rows are intentional lots too; their ordinal makes IDs unique.
-                identity=[format(value[0].normalize(),'f'),format(value[1].normalize(),'f'),value[2],value[3]]
+                identity=[format(value[0].normalize(),'f'),format(value[1].normalize(),'f'),*value[2:]]
                 row["source_line_id"]="CHI2-LINE-"+digest([factory,key,identity,occurrences[value],retirement_generation])[:48]
                 if previous:
                     saved=saved_by_value[value].pop()
@@ -401,7 +477,7 @@ def import_opening_inventory(db,factory_id,filename,content,user,options,expecte
         for row in prepared:
             occurred_at=row["occurred_at"]
             _ensure_period_open(db,factory,row["customer_code"],occurred_at)
-            movement=CartonInventoryMovement(id="CIM-"+uuid4().hex,factory_id=factory,
+            movement=CartonInventoryMovement(id=(proof.CUTOVER_ID_PREFIX if row["cutover_date"] else "CIM-")+uuid4().hex,factory_id=factory,
                 order_line_id=row["order_line_id"],customer_code=row["customer_code"],customer_name=row["customer_name"],
                 contract_no=row["contract_no"],item_no=row["item_no"],packaging_type=row["packaging_type"],paper_quality=row["paper_quality"],
                 specification=row["posting_specification"],movement_type="ADJUSTMENT",quantity=row["opening_quantity"],unit=row["unit"],
@@ -418,7 +494,7 @@ def import_opening_inventory(db,factory_id,filename,content,user,options,expecte
                  "totals":preview["totals"],"source_fingerprint":expected_preview_fingerprint,
                  "rows":json.loads(encoded([{**{key:row.get(key) for key in ("source","source_sheet","source_row","legacy_row_no","document_no",
                     "customer_code","contract_no","item_no","packaging_type","paper_quality","specification","dimension_unit","unit",
-                    "opening_quantity","unit_price","amount","currency","location","location_id","source_line_id","note","warehouse","original_inbound_at","occurred_at")},
+                    "opening_quantity","unit_price","amount","currency","location","location_id","source_line_id","note","warehouse","original_inbound_at","cutover_date","occurred_at","original_supplier","original_supplier_id","original_document_no")},
                     "movement_id":movement_id} for row,movement_id in zip(prepared,ids,strict=True)]))})
         db.commit()
         return CartonHistoryInventoryImportOut(factory_id=factory,original_filename=filename,row_count=preview["row_count"],

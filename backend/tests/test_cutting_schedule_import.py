@@ -19,8 +19,8 @@ from app.services import customer_order_ledger as ledger
 URL=BASE+'/schedule-import'
 HEAD=['客户','订单号','货号','货名','数量','交期','单位']
 ROW=['合成洋行','SCHEDULE-TEST-01','00012','测试产品',100,'2026-11-03','PCS']
-def workbook(rows=None):
-    b=openpyxl.Workbook();w=b.active;w.title='业务排期';w.append(HEAD)
+def workbook(rows=None, headers=HEAD):
+    b=openpyxl.Workbook();w=b.active;w.title='业务排期';w.append(headers)
     for row in (rows if rows is not None else [ROW]):w.append(row)
     result=BytesIO();b.save(result);b.close();return result.getvalue()
 def preview(p,content,factory='huakang-c'):
@@ -67,13 +67,45 @@ def test_archive_dispatch_receipt_bom_and_duplicates(flow):
     assert updated['snapshot']['order_unit']=='PCS' and updated['current']['data']['receipt']['mode']=='note_only'
     assert updated['current']['data']['bom']==bound.json()['current']['data']['bom']
 
-@pytest.mark.parametrize('field,value',[('quantity',0),('quantity','NaN'),('quantity','=50+50'),('requested_ship_date','bad-date'),('unit',''),('customer_name','未知客户')])
+@pytest.mark.parametrize('field,value',[('quantity',0),('quantity','NaN'),('quantity','=50+50'),('requested_ship_date','bad-date'),('unit','=1+1'),('customer_name','未知客户')])
 def test_invalid_input_never_writes(flow,field,value):
     row=ROW.copy();row[['customer_name','reference_no','product_no','product_name_zh','quantity','requested_ship_date','unit'].index(field)]=value
     content=workbook([row]);v=preview(flow,content).json()
     assert not v['can_confirm'] and v['rows'][0]['status']=='invalid'
     r,_=confirm(flow,content,v);assert r.status_code==409,r.text
     assert count(flow,Source)==0 and count(flow,Line)==1
+
+@pytest.mark.parametrize('include_unit_header', [True, False])
+def test_optional_unit_import_does_not_infer_target_sets(flow, include_unit_header):
+    blank_column = workbook([ROW[:-1] + ['']])
+    omitted_column = workbook([ROW[:-1]], headers=HEAD[:-1])
+    content = blank_column if include_unit_header else omitted_column
+
+    data = preview(flow, content).json()
+    assert data['can_confirm'] and data['new_count'] == 1
+    assert data['rows'][0]['data']['unit'] == ''
+    assert count(flow, Source) == 0
+
+    response, _ = confirm(flow, content, data)
+    assert response.status_code == 200, response.text
+    line_id = response.json()['rows'][0]['line_id']
+    order = flow.get(BASE + '/orders/' + line_id, params={'factory_id': 'huakang-c'}).json()
+    assert order['snapshot']['quantity'] == '100'
+    assert order['snapshot']['order_unit'] == ''
+    assert not order['needs_receipt']
+    assert not order['current']['data'].get('bom')
+
+    other_content = omitted_column if include_unit_header else blank_column
+    other = preview(flow, other_content).json()
+    assert other['can_confirm'] and other['duplicate_count'] == 1
+    assert confirm(flow, other_content, other)[0].json()['created'] == 0
+
+    specified = preview(flow, workbook()).json()
+    assert not specified['can_confirm'] and specified['rows'][0]['status'] == 'conflict'
+    with Session(flow.engine) as db:
+        assert db.get(Line, line_id).data['unit'] == ''
+    assert count(flow, OrderLedgerVersion) == 1
+
 
 def test_file_duplicates_conflicts_and_preview_tampering(flow):
     p=flow;content=workbook([ROW,ROW]);v=preview(p,content).json();assert not v['can_confirm']
@@ -146,7 +178,7 @@ def multiple_sheets(second_headers, second_rows, hidden=False):
 
 @pytest.mark.parametrize('hidden', [False, True])
 def test_populated_incomplete_sheet_blocks_whole_import(flow, hidden):
-    content = multiple_sheets(HEAD[:-1], [ROW[:-1]], hidden=hidden)
+    content = multiple_sheets(HEAD[:5], [ROW[:5]], hidden=hidden)
     response = preview(flow, content)
     assert response.status_code == 200, response.text
     data = response.json()
@@ -156,7 +188,7 @@ def test_populated_incomplete_sheet_blocks_whole_import(flow, hidden):
     assert sheets['标准排期']['status'] == 'ready'
     assert sheets['标准排期']['row_count'] == 1
     assert sheets['待核对排期']['status'] == 'blocked'
-    assert '单位' in sheets['待核对排期']['message']
+    assert '缺少：交期。' in sheets['待核对排期']['message']
     result, _ = confirm(flow, content, data)
     assert result.status_code == 409
     assert '工作表' in result.json()['detail']
@@ -189,14 +221,15 @@ def test_nonstandard_data_after_header_scan_limit_is_not_treated_as_empty(flow):
     data = preview(flow, content).json()
     assert not data['can_confirm']
     assert data['sheets'][1]['status'] == 'blocked'
-    assert '七列' in data['sheets'][1]['message']
+    assert '六项必填表头' in data['sheets'][1]['message']
+    assert '单位' not in data['sheets'][1]['message']
     assert confirm(flow, content, data)[0].status_code == 409
     assert count(flow, Source) == 0
 
 
 def test_schedule_only_task_request_partial_issues_and_signatures_without_procurement(bridge):
     p=bridge;p.cutting_auth['user']=actor('order_receive','bom_write','plan_write','plan_publish','material_request','material_receive')
-    v=preview(p,workbook()).json();r,_=confirm(p,workbook(),v)
+    content=workbook();v=preview(p,content).json();r,_=confirm(p,content,v)
     assert r.status_code==200,r.text
     identifier=r.json()['rows'][0]['line_id'];base=BASE+'/orders/'+identifier
     def read():return p.get(base,params={'factory_id':'huakang-c'}).json()

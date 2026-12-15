@@ -16,7 +16,7 @@ import {
   type TruckCargoType,
 } from '@/api/shippingMail'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
-import { downloadBlob } from './downloadBlob'
+import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 
 const props = defineProps<{ factoryId: string; refreshKey?: number }>()
@@ -26,7 +26,7 @@ const docs = ref<GeneratedDoc[]>([])
 const loading = ref(false)
 const busy = ref(false)
 const message = ref('')
-const { href: downloadHref, prepareDownload } = useShippingHistoryDownload('generated', () => props.factoryId)
+const { href: downloadHref, receipt: downloadReceipt, prepareDownload, clearDownload } = useShippingHistoryDownload('generated', () => props.factoryId)
 const selected = ref<string[]>([])
 const viewedDocs = ref<Record<string, string>>({})
 const exceptionDoc = ref<GeneratedDoc | null>(null)
@@ -99,7 +99,7 @@ async function saveRename() {
     const { filename } = await updateGeneratedDocHeader(props.factoryId, doc.id, { ...form })
     docs.value = docs.value.map(record => record.id === doc.id ? { ...record, filename } : record)
     if (request === renameRequest) renameDoc.value = null
-    downloadHref.value = ''
+    clearDownload()
     message.value = `已保存 ${filename}`
     emit('notify', message.value)
   } catch (error) {
@@ -213,7 +213,7 @@ async function saveException() {
 
 async function load() {
   loading.value = true
-  downloadHref.value = ''
+  clearDownload()
   try {
     docs.value = await listGeneratedDocs(props.factoryId, 'truck_export')
     selected.value = selected.value.filter((id) => docs.value.some((doc) => doc.id === id))
@@ -253,12 +253,13 @@ async function download(doc: GeneratedDoc) {
   if (busy.value) return
   busy.value = true
   message.value = `正在下载 ${doc.filename}…`
-  const { factoryId, isCurrent } = prepareDownload(doc.id)
+  const { factoryId, isCurrent, save } = prepareDownload(doc.id)
   try {
     const { blob, filename } = await downloadGeneratedDocAttachment(factoryId, doc.id)
     if (!isCurrent()) return
-    message.value = await downloadBlob(blob, filename || doc.filename, 'truck', isCurrent)
-    if (isCurrent()) emit('notify', message.value)
+    const result = await save(blob, filename || doc.filename, 'truck')
+    message.value = ''
+    if (isCurrent()) emit('notify', result.message)
   } catch (error) {
     message.value = `下载失败：${await getApiErrorMessageAsync(error)}`
   } finally {
@@ -270,7 +271,7 @@ async function download(doc: GeneratedDoc) {
 function open(doc: GeneratedDoc) {
   if (busy.value) return
   message.value = ''
-  downloadHref.value = ''
+  clearDownload()
   return showPreview(doc, doc.filename, () => previewGeneratedDoc(props.factoryId, doc.id), () => markViewed(doc))
 }
 
@@ -327,7 +328,8 @@ defineExpose({ refresh: load })
         <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :disabled="loading" @click="load">刷新</button>
       </div>
     </header>
-    <div v-if="message || downloadHref" class="flex flex-wrap items-center gap-x-2 px-4 pt-2 text-[11px]">
+    <ShippingDownloadFeedback v-if="downloadReceipt" :receipt="downloadReceipt" class="mx-4 mt-2" />
+    <div v-if="message || downloadHref" class="flex flex-wrap items-center gap-x-2 px-4 py-1.5 text-[11px]">
       <p v-if="message" role="status" :class="busy ? 'text-slate-600' : message.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ message }}</p>
       <a v-if="downloadHref" :href="downloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
     </div>
@@ -433,6 +435,7 @@ defineExpose({ refresh: load })
       can-download
       :download-busy="busy"
       :status-message="message"
+      :download-receipt="downloadReceipt"
       :browser-download-href="shippingHistoryDownloadUrl('generated', factoryId, preview.record.id)"
       @close="closePreview"
       @download="download(preview.record)"

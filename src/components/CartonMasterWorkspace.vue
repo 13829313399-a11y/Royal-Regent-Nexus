@@ -49,13 +49,13 @@ function chooseImportFile(event: Event) {
   importGeneration++; importPreview.value = null; importError.value = ''; importDone.value = false
   importFile.value = (event.target as HTMLInputElement).files?.[0] || null
 }
-async function downloadTemplate(kind: MasterImportKind) {
+async function downloadTemplate(kind: MasterImportKind | 'cutover') {
   const factory = props.factoryId
   try {
-    const blob = await cartonMasterApi.template(factory, kind)
+    const blob = kind === 'cutover' ? await cartonMasterApi.cutoverFields(factory) : await cartonMasterApi.template(factory, kind)
     if (factory !== props.factoryId) return
     const url = URL.createObjectURL(blob), anchor = document.createElement('a')
-    anchor.href = url; anchor.download = `${importLabels[kind]}导入模板.xlsx`
+    anchor.href = url; anchor.download = kind === 'cutover' ? `${factory}-启账资料字段对照.xlsx` : `${importLabels[kind]}导入模板.xlsx`
     anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
   } catch (e) {
     const message = await getApiErrorMessageAsync(e)
@@ -390,6 +390,7 @@ async function saveWarehouse() {
     <article class="rounded-xl border border-teal-200 bg-white p-4 shadow-sm">
       <div class="flex items-center justify-between gap-3"><div><h2 class="flex items-center gap-2 text-lg font-bold"><Database class="size-5 text-teal-700" />基础资料</h2><p class="mt-1 text-xs text-slate-500">历史正式订单自动加入；落单可直接带出，不同配置保留并提醒。修改仅影响后续引用。</p></div><button type="button" :disabled="loading" class="rounded-lg border px-3 py-2 text-xs" @click="load">刷新资料</button></div>
       <p class="mt-3 text-xs text-teal-700">{{ workspace.can_manage ? '可维护本厂基础资料：客户、规则、货号包装、车间及仓位；修改会留痕。' : workspace.warehouses.length ? `可维护仓库：${workspace.warehouses.join('、')}；其他基础资料可查询和引用。` : '可查询和引用资料；修改由主管或授权负责人处理。' }}</p>
+      <button v-if="workspace.can_manage" type="button" class="mt-2 rounded-lg border px-3 py-2 text-xs" @click="downloadTemplate('cutover')">下载本厂启账资料字段对照表</button>
     </article>
     <CartonDisplayPreferences :scope="preferenceScope" :dimension-unit="dimensionUnit" :dimension-preference-error="dimensionPreferenceError" @update:dimension-unit="emit('update:dimensionUnit', $event)" />
     <div class="flex gap-1 rounded-xl border border-slate-200 bg-white p-2" role="tablist" aria-label="基础资料页面">

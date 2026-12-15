@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { FolderDown } from '@lucide/vue'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import ShippingDownloadPath from './ShippingDownloadPath.vue'
 import {
   canChooseShippingDownloadFolder,
   chooseShippingDownloadFolder,
@@ -41,10 +42,12 @@ async function chooseLocation(action: () => Promise<void>) {
       </button>
     </PopoverTrigger>
     <PopoverContent align="end" class="space-y-3 border border-slate-200 bg-white text-xs shadow-lg">
-      <p class="break-words text-slate-600" role="status">当前位置 {{ shippingDownloadFolderName || '浏览器默认' }}</p>
-      <p class="text-slate-600">
-        {{ supported ? '请选择保存「船务表格」的文件夹。各类出货单、补料和货号映射分开保存，按北京时间划分年月。' : '当前浏览器使用默认下载位置。按模块和年月归档需要支持文件夹授权的浏览器。' }}
-      </p>
+      <div v-if="shippingDownloadFolderName" class="space-y-1.5">
+        <p class="text-slate-600">当前保存目录（从所选文件夹起）</p>
+        <ShippingDownloadPath :path="shippingDownloadFolderName" />
+      </div>
+      <p v-else class="text-slate-600">当前位置为浏览器默认下载目录。可在浏览器下载记录中选择「在文件夹中显示」。</p>
+      <p v-if="supported" class="text-slate-600">选择文件夹后，船务表格按模块和北京时间的年月归档。</p>
       <div v-if="supported" class="flex flex-wrap gap-2">
         <button type="button" :disabled="busy" class="rounded-md bg-emerald-800 px-2.5 py-1.5 font-semibold text-white disabled:opacity-50" @click="chooseLocation(chooseShippingDownloadFolder)">
           选择文件夹

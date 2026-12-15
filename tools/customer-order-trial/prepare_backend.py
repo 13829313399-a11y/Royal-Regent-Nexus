@@ -13,14 +13,15 @@ BACKEND = ROOT / 'backend'
 TOOL = Path(__file__).resolve().parent
 SEEDS = [f'app.services.customer_order_{name}' for name in ('unified', 'buzzbee', 'dickie', 'caixing', 'manual')]
 SEEDS += ['app.services.customer_order_generation', 'app.services.huaxing_order_legacy.order_ocr_worker','app.services.customer_order_casdon',
-          'app.services.customer_order_360_workbook','app.services.order_workbook_bounds']
-HELPERS = {'_get_mapped_customer_spec', '_create_mapped_customer_preview', '_export_mapped_customer_schedule',
+          'app.services.customer_order_360_workbook','app.services.order_workbook_bounds',
+          'app.services.customer_order_history_layout']
+HELPERS = {'_with_registered_layout', '_get_mapped_customer_spec', '_create_mapped_customer_preview', '_export_mapped_customer_schedule',
  '_create_special_batch_preview', '_export_special_batch_schedule', '_validate_upload', '_is_macos_metadata_upload',
  '_parse_skipped_issue_keys', '_parse_manual_overrides', '_is_test_duplicate_issue_key',
  '_ensure_test_duplicate_confirmation_allowed', '_apply_customer_order_confirmation_policy',
  '_preview_fingerprint', '_validated_confirmation_reason', '_actual_confirmed_issue_keys',
  '_actual_manual_overrides', '_ensure_preview_fingerprint'}
-CONSTANTS = {'MAX_SKIPPED_ISSUE_KEYS','MAX_CONFIRMATION_REASON_LENGTH','MIN_CONFIRMATION_REASON_LENGTH',
+CONSTANTS = {'_CORRECTED_ORDER_PREVIEW_SCOPES','MAX_SKIPPED_ISSUE_KEYS','MAX_CONFIRMATION_REASON_LENGTH','MIN_CONFIRMATION_REASON_LENGTH',
  'MAX_MANUAL_OVERRIDES','MAX_MANUAL_OVERRIDE_VALUE_LENGTH','PREVIEW_FINGERPRINT_VERSION','TEST_DUPLICATE_ISSUE_CODES'}
 IMPORT_MODULES = {'hashlib','hmac','json','fastapi','app.services.customer_order_buzzbee',
  'app.services.customer_order_dickie','app.services.customer_order_caixing','app.services.customer_order_huaxing',

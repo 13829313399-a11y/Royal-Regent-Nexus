@@ -7,16 +7,19 @@ import re
 import tempfile
 import unicodedata
 import warnings
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from .business import factory_ids_match, iso_day
 from .repository import refresh_record
+from .history import retain
+from .rules import STANDARD, registered, totals
 from app.services.identity_catalog import FACTORIES
 
 ROOT = Path(__file__).resolve().parent
-STANDARD = json.loads((ROOT / "mobile" / "score-standard.json").read_text())
 PHOTO_BYTE_LIMIT = 1_000_000  # Exclusive; archived historical photos are grandfathered.
 KEY = r"[a-zA-Z0-9_-]{1,100}"
 # Limits mirror the existing form definitions; do not calculate or combine forms here.
@@ -105,12 +108,14 @@ def validate_issue_links(record, previous=None, *, draft=False):
             raise Problem(400, "未评或满分项不应关联扣分依据")
 
 
-def validate_rating(record, previous, correct_score=False):
+def validate_rating(record, previous, correct_score=False, draft_rule=None):
     rating, old = record.get("rating"), previous.get("rating")
     if old and not rating:
         raise Problem(409, "不能移除已有评分，请刷新记录")
     if rating is None:
         return
+    if not isinstance(rating, dict) or not registered(rating.get("standard")):
+        raise Problem(409, "评分版本待核，已保留原值和依据，请核对标准", code="rule_review")
     if old and old["state"] == "submitted":
         if record["supplier"] != previous["supplier"]:
             raise Problem(409, "已提交的评分不能覆盖")
@@ -131,9 +136,9 @@ def validate_rating(record, previous, correct_score=False):
                 or any(rating.get(k) != old.get(k) for k in ("state", "factory", "date"))
                 or any(record.get(k) != previous.get(k) for k in record.keys() | previous.keys() if k != "rating")):
             raise Problem(409, "请从评分结果页保存修改")
-    standard = old["standard"] if old else STANDARD
+    standard = old["standard"] if old else draft_rule or STANDARD
     if not isinstance(rating, dict) or rating.get("standard") != standard:
-        raise Problem(409, "评分版本不一致，请重新打开记录")
+        raise Problem(409, "请人工核对旧版评分标准后确认", code="rule_review")
     if rating.get("scorer") != (old or {}).get("scorer"):
         raise Problem(400, "评分人员不能手动指定")
     validate_rating_values(rating, standard)
@@ -142,30 +147,12 @@ def validate_rating(record, previous, correct_score=False):
 def validate_rating_values(rating, standard):
     if rating.get("factory") is not None and rating["factory"] not in FACTORIES.values():
         raise Problem(400, "来料记录的厂区无效")
-    date.fromisoformat(rating["date"])
-    fields = standard["items"]
-    values = rating["items"]
-    if not isinstance(values, dict) or set(values) != {f["key"] for f in fields}:
-        raise Problem(400, "评分项目不完整")
-    missing, subtotal = 0, 0
-    for f in fields:
-        item = values[f["key"]]
-        value, status = item["score"], item["status"]
-        if status == "unrated" and value is None:
-            missing += 1
-        elif status in ("draft", "rated") and type(value) is int and 0 <= value <= f["max"]:
-            subtotal += value
-        else:
-            raise Problem(400, "项目分值或未评状态错误")
-    state = rating["state"]
-    if state not in ("draft", "partial", "submitted"):
-        raise Problem(400, "无效的提交状态")
-    if state != "draft" and (any(i["status"] == "draft" for i in values.values())
-                              or (state == "partial") != bool(missing)):
-        raise Problem(400, "请统一确认各项，未评项目不能判定合格")
-    rating["total"] = None if missing else subtotal
-    rating["subtotal"] = subtotal
-    rating["passed"] = subtotal >= standard["passScore"] if state == "submitted" else None
+    if not iso_day(rating.get("date")):
+        raise Problem(400, "评分日期须为有效的 YYYY-MM-DD 日期")
+    try:
+        rating.update(totals(rating, standard))
+    except ValueError as exc:
+        raise Problem(400, str(exc)) from None
 
 
 def valid_marks(marks):
@@ -201,7 +188,7 @@ class Intake:
 
     def bind_factory(self, record):
         rating = record.get("rating") or {}
-        if any(record.get(key, self.factory_id) != self.factory_id for key in ("factoryId", "factory_id")):
+        if not factory_ids_match(record, self.factory_id):
             raise Problem(403, "不能变更记录归属")
         if record.get("factory") not in (None, "", self.factory) or rating.get("factory") not in (None, self.factory):
             raise Problem(403, "记录厂区与授权入口不一致")
@@ -275,6 +262,31 @@ class Intake:
             raise Problem(503, "服务器照片不完整，请从本机副本恢复", code="missing_media", photo=pid)
         return size
 
+    def discard_draft(self, db, rid):
+        """Forget this actor's working copy, never an arrival or its history."""
+        expected = self.headers.get("If-Match")
+        base = self.headers.get("X-IQC-Record-Revision")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT d.rev,d.body,coalesce(r.rev,0) AS base FROM owners o
+                LEFT JOIN drafts d ON d.id=o.id LEFT JOIN records r ON r.id=o.id
+                WHERE o.id=? AND o.actor=?""", (rid, self.actor)).fetchone()
+            if not row:
+                raise Problem(404, "未找到本人的草稿")
+            rev = row["rev"] or 0
+            if base != str(row["base"]):
+                raise Problem(409, "归档已更新，请刷新后核对")
+            if rev and row["body"] is None and expected == str(rev - 1):
+                return {"id": rid, "discarded": True, "rev": rev}
+            if expected != str(rev):
+                raise Problem(409, "草稿已更新，请刷新后核对")
+            # Keep only a revision fence so an offline tab cannot replay the deleted draft.
+            rev += 1
+            db.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,NULL)", (rid, rev))
+            db.execute("INSERT INTO sync_changes(kind,object_id,rev,private_actor) VALUES ('draft_deleted',?,?,?)",
+                       (rid, rev, self.actor))
+        return {"id": rid, "discarded": True, "rev": rev}
+
     def save_draft(self, db, rid, envelope):
         record = envelope["record"]
         if (record.get("id") != rid or not isinstance(envelope["progress"], dict)
@@ -301,14 +313,26 @@ class Intake:
                 seen.add(pid)
                 if self.media_size(db, rid, pid) >= PHOTO_BYTE_LIMIT and pid not in historical:
                     raise Problem(413, "新增草稿照片必须小于 1,000,000 字节")
-            saved = json.loads(previous[1]) if previous else None
+            if previous and previous[1] is None and not archived:
+                raise Problem(409, "草稿已删除，请重新登记")
+            saved = json.loads(previous[1]) if previous and previous[1] is not None else None
             if saved is not None:
                 self.bind_factory(saved["record"])
+            if record.get("rating"):
+                snapshot = record["rating"].get("standard")
+                prior = (json.loads(archived[1]).get("rating") or {}) if archived else {}
+                prior = prior or ((saved or {}).get("record", {}).get("rating") or {})
+                expected = prior.get("standard") or STANDARD
+                if (not registered(snapshot) or (snapshot != expected and
+                        (prior or unquote(self.headers.get("X-IQC-Reviewed-Rule", "")) != snapshot["version"]))):
+                    raise Problem(409, "旧草稿标准待核，原值与照片保留在本机", code="rule_review")
             if saved != envelope:
                 if self.headers.get("If-Match") != str(rev):
                     raise Problem(409, "这笔草稿已在其他设备更新")
                 rev += 1
                 db.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,?)", (rid, rev, encoded))
+                db.execute("INSERT INTO sync_changes(kind,object_id,rev,private_actor) VALUES ('draft',?,?,?)",
+                           (rid, rev, self.actor))
         return {"id": rid, "rev": rev}
 
     def save_record(self, db, rid, record):
@@ -318,8 +342,8 @@ class Intake:
             raise Problem(400, "请填写供应商")
         self.bind_factory(record)
         is_legacy = bool(record.get("items") or record.get("parts"))
-        if not is_legacy or record.get("date"):
-            date.fromisoformat(record["date"])
+        if (not is_legacy or record.get("date")) and not iso_day(record.get("date")):
+            raise Problem(400, "来料日期须为有效的 YYYY-MM-DD 日期")
         sessions = record.get("sessions")
         for form, limits in (FORM_LIMITS.items() if sessions is not None else ()):
             length = len(limits)
@@ -360,7 +384,18 @@ class Intake:
                     raise Problem(413, "新增归档照片必须小于 1,000,000 字节，请重新选择照片")
             if "sessions" in previous and record.get("sessions") != previous["sessions"]:
                 raise Problem(409, "旧评分保留为历史记录，不能覆盖")
-            validate_rating(record, previous, self.headers.get("X-IQC-Correct-Score") == "1")
+            draft = db.execute("SELECT rev,body FROM drafts WHERE id=?", (rid,)).fetchone()
+            rule = None
+            if draft and draft["body"] is None and not row:
+                raise Problem(409, "草稿已删除，请重新登记")
+            if draft and draft["body"] is not None:
+                saved = json.loads(draft["body"])
+                if saved["baseRev"] == rev:
+                    rule = registered((saved["record"].get("rating") or {}).get("standard"))
+            snapshot = registered((record.get("rating") or {}).get("standard"))
+            if not rule and snapshot and unquote(self.headers.get("X-IQC-Reviewed-Rule", "")) == snapshot["version"]:
+                rule = snapshot
+            validate_rating(record, previous, self.headers.get("X-IQC-Correct-Score") == "1", rule)
             validate_issue_links(record, previous)
             encoded = json.dumps(record, ensure_ascii=False, sort_keys=True)
             # A replay after a lost acknowledgement must not duplicate or overwrite an edit.
@@ -368,7 +403,7 @@ class Intake:
             if changed:
                 if self.headers.get("If-Match") != str(rev):
                     raise Problem(409, "这笔记录已在其他设备更新，请先核对服务器版本")
-                draft_rev = db.execute("SELECT rev FROM drafts WHERE id=?", (rid,)).fetchone()
+                draft_rev = draft
                 expected_draft = self.headers.get("X-IQC-Draft-Revision")
                 if (draft_rev or expected_draft is not None) and expected_draft != str(draft_rev[0] if draft_rev else 0):
                     raise Problem(409, "另一设备已保存新的工作草稿，请先核对")
@@ -377,11 +412,16 @@ class Intake:
                 # media accessible to its owner for pending edits and older conflict copies.
                 db.execute("INSERT OR REPLACE INTO records VALUES (?,?,?,?)",
                            (rid, rev, encoded, datetime.now(timezone.utc).isoformat()))
+            prior = db.execute("SELECT supplier_id FROM supplier_arrivals WHERE record_id=?", (rid,)).fetchone()
             sid = link_supplier(db, record, datetime.now(timezone.utc).isoformat(),
                                 self.headers.get("X-IQC-New-Supplier") == "1"
                                  or (previous.get("supplier") == record["supplier"]
                                      and supplier_scope(previous) == supplier_scope(record)))
             if changed:
+                reason = unquote(self.headers.get("X-IQC-Correction-Reason", "")).strip()
+                if len(reason) > 500:
+                    raise Problem(400, "更正原因请限制在 500 字以内")
+                retain(db, rid, sid, self.actor, reason or None, prior[0] if prior else None)
                 refresh_record(db, rid)
             supplier = db.execute("SELECT name,scope FROM suppliers WHERE id=?", (sid,)).fetchone()
             used, = db.execute("SELECT MAX(used) FROM supplier_arrivals WHERE supplier_id=?", (sid,)).fetchone()

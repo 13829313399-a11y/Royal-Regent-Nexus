@@ -33,7 +33,7 @@ export function useFactoryScheduleRowLookup<Line extends ShipmentIdentifiers>(op
   // Mapping weights can resolve while the independent contract/filing-code request is running.
   function scheduleSnapshot(line: ShipmentIdentifiers) {
     if (options.includeWeightsInSnapshot?.()) return JSON.stringify(line)
-    return JSON.stringify(line, (key, value) => ['grossWeight', 'netWeight', 'grossPerCarton', 'netPerCarton'].includes(key) ? undefined : value)
+    return JSON.stringify(line, (key, value) => ['grossWeight', 'netWeight', 'grossPerCarton', 'netPerCarton', 'cartonDimensions'].includes(key) ? undefined : value)
   }
 
   function lookupFor(line: Line) {

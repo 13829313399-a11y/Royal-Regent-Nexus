@@ -10,6 +10,7 @@ import pytest
 from openpyxl import load_workbook
 
 from test_molding_sample_api import make_client, login_as
+from test_carton_schedule_coverage_integrated import detail as read_detail
 from test_carton_item_schedule import workbook, source_row, _prepare_schedule_customer
 
 BASE = "/api/carton-procurement"
@@ -36,9 +37,9 @@ def upload(client, content, *, mode="FULL", day="2026-10-10", expected=201):
 
 
 def workspace(client, status="ALL", **params):
-    response = client.get(COVERAGE + "/workspace", params=dict(factory_id="huaxing", status=status, **params))
-    assert response.status_code == 200, response.text
-    return response.json()
+    from test_carton_schedule_coverage_integrated import workspace as read_workspace
+
+    return read_workspace(client, status, **params)
 
 
 def body(row, decision="KEEP_REQUIRED"):
@@ -144,12 +145,12 @@ def test_concurrent_review_has_one_winner_old_tasks_supersede_and_undo_restores(
         newer = upload(client, workbook([source_row(contract="STAYS", qty=400)]), day="2026-10-12")
         pending = workspace(client, "PENDING")["missing"]["items"]
         assert len(pending) == 1 and pending[0]["id"] != row["id"]
-        old = client.get(COVERAGE + f"/missing/{row['id']}", params={"factory_id": "huaxing"}).json()
+        old = read_detail(client, row['id'])
         assert old["status"] == "SUPERSEDED" and not old["can_review"]
         assert client.post(COVERAGE + f"/missing/{row['id']}/review", json=body(old)).status_code == 409
         appeared = upload(client, workbook([source_row("备料单", contract="MISSING"), source_row(contract="STAYS")]),
             mode="INCREMENTAL", day="2026-10-13")
-        returned = client.get(COVERAGE + f"/missing/{pending[0]['id']}", params={"factory_id": "huaxing"}).json()
+        returned = read_detail(client, pending[0]['id'])
         assert returned["status"] == "RETURNED" and not returned["can_operate_source"]
         old_source = next(item for item in baseline["parse_summary"]["rows"] if item["contract_no"] == "MISSING")
         forbidden = client.post(BASE + "/schedule-order-marks", json=dict(factory_id="huaxing", batch_id=baseline["id"],
@@ -157,10 +158,10 @@ def test_concurrent_review_has_one_winner_old_tasks_supersede_and_undo_restores(
         assert forbidden.status_code == 409, forbidden.text
         from test_carton_schedule_final_closure import seed_legacy_rejection
         seed_legacy_rejection(appeared)
-        restored = client.get(COVERAGE + f"/missing/{pending[0]['id']}", params={"factory_id": "huaxing"}).json()
+        restored = read_detail(client, pending[0]['id'])
         assert restored["status"] == "PENDING" and not restored["can_operate_source"]
         seed_legacy_rejection(newer)
-        old = client.get(COVERAGE + f"/missing/{row['id']}", params={"factory_id": "huaxing"}).json()
+        old = read_detail(client, row['id'])
         assert old["status"] in {"KEEP_REQUIRED", "SOURCE_OMISSION"} and old["can_review"]
         current = client.get(BASE + f"/imports/{baseline['id']}", params={"factory_id": "huaxing"}).json()
         source = next(item for item in current["parse_summary"]["rows"] if item["contract_no"] == "MISSING")
