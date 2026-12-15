@@ -635,6 +635,7 @@ body.qc-liquid-glass .qsum-record-detail .qsum-photo-thumb {
   filter:drop-shadow(0 0 1px #280706);
 }
 #qis-photo-viewer .is-marking img{cursor:crosshair}
+.qis-photo-markup-toolbar[hidden]{display:none}
 .qis-photo-markup-toolbar{
   display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px;
   align-self:center;flex-shrink:0;box-sizing:border-box;max-width:calc(100% - 16px);

@@ -413,6 +413,12 @@
         enabled=ready&&browsing;
       },
       reset(){stop();select(-1);lastTap=null;},
+      destroy(){
+        parent.removeEventListener('close',stop);
+        enabled=false;button.disabled=true;
+        if(composer?.open)composer.close();
+        stop();
+      },
       cancel(){if(gesture){stop();redraw();}},
     };
   }

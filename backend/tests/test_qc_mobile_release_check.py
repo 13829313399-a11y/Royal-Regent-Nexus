@@ -14,7 +14,10 @@ CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
 
 
-@pytest.mark.parametrize("broken", [None, "redirect", "wrong-asset", "cached", "csrf-proxy", "unready"])
+@pytest.mark.parametrize("broken", [
+    None, "redirect", "wrong-asset", "cached", "csrf-proxy", "unready",
+    "app/remote.js", "app/qc-photo-shapes.js", "app/qc-photo-annotation.js", "app/qc-glass-guide.js",
+])
 def test_release_probe_traverses_real_paths_without_credentials(broken):
     origin = "https://qc.company.example"
     seen = []
@@ -37,6 +40,12 @@ def test_release_probe_traverses_real_paths_without_credentials(broken):
             elif path in CHECK.ASSETS:
                 types, content = CHECK.ASSETS[path]
                 mime = sorted(types)[0]
+                if path.endswith(".js"):
+                    asset = "app.js" if broken == path else Path(path).name
+                    directory = ROOT / "services/qc-department"
+                    if not asset.startswith("qc-"):
+                        directory /= "mobile-inspection"
+                    content = (directory / asset).read_text()
                 if path == "app/remote.js":
                     if broken == "redirect":
                         raise HTTPError(req.full_url, 302, "Moved", Message(), BytesIO())
@@ -65,7 +74,7 @@ def test_release_probe_traverses_real_paths_without_credentials(broken):
     else:
         with pytest.raises(ValueError):
             CHECK.verify(origin, opener=Proxy())
-        if broken in {"redirect", "wrong-asset", "cached", "unready"}:
+        if broken != "csrf-proxy":
             assert "exchange" not in seen
 
 

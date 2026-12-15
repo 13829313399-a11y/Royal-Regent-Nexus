@@ -28,7 +28,7 @@ test('live phone starts from server, switches fields with focus, saves locally a
   else result=url.endsWith('/entries')?{items:row.submittedAt?[]:[row]}:row;
   return {ok:true,json:async()=>JSON.parse(JSON.stringify(result))};};
  try{
-  w.eval(fs.readFileSync(__dirname+'/qc-photo-shapes.js','utf8'));w.eval(fs.readFileSync(folder+'remote.js','utf8'));for(const file of ['../qc-layer-back.js','../photo-swipe.js','photo-gallery.js','inspector.js','app.js'])w.eval(fs.readFileSync(folder+file,'utf8')+(file==='inspector.js'?'\nwindow.Inspector=Inspector;':''));await wait(100);
+  for(const file of ['../qc-photo-shapes.js','remote.js','../qc-layer-back.js','../photo-swipe.js','../qc-photo-annotation.js','photo-gallery.js','inspector.js','app.js'])w.eval(fs.readFileSync(folder+file,'utf8')+(file==='inspector.js'?'\nwindow.Inspector=Inspector;':''));await wait(100);
   assert.equal(d.querySelectorAll('#task-list .task').length,1);q('[data-task]').click();await wait();
   q('[data-result=PASS]').click();await wait();assert.equal(row.result,'PASS');
   const group=$('record-group');
@@ -228,4 +228,43 @@ test('desktop entry is immediately left of unified submit and cannot mutate reco
   dialog.querySelector('[data-close]').click();assert.equal(d.querySelector('dialog'),null);assert.equal(d.activeElement,entry);
   assert(calls.every(([url])=>url.startsWith('/api/qc-mobile/pairings')));
  }finally{dom.window.close();}
+});
+test('授权失效隐藏旧码和试用入口，迟到的成功轮询不能恢复旧码，仍可停用',async t=>{
+ const dom=new JSDOM('<div id="page-records"><button id="qis-record-batch"></button></div>',{runScripts:'outside-only'});
+ const w=dom.window,q=s=>w.document.querySelector(s);
+ t.after(()=>w.close());
+ w.__QC_NEXUS={factory:'huaxing',workflow:{edit:true}};
+ w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+ let poll,finish,stopped=false,issued=0;
+ const response=(body,ok=true)=>({ok,json:async()=>body});
+ w.setInterval=(fn,ms)=>{if(ms===4000)poll=fn;};
+ w.fetch=async(url,options)=>{
+   if(url.endsWith('/status')){
+     if(!finish)return new Promise(resolve=>{finish=()=>resolve(response({claimCount:0,revoked:false}));});
+     return response({detail:'账号权限已变化，请换码'},false);
+   }
+   if(url.endsWith('/inspector/revoke')){
+     stopped=true;
+     return response({claimCount:0,revoked:true});
+   }
+   const {mode}=JSON.parse(options.body);
+   issued++;
+   return response({id:mode,url:'https://qc.example.test/#pair=test',qr:'data:image/png;base64,AA==',
+     expiresAt:Date.now()/1000+300,maxClaims:1,claimCount:0});
+ };
+ const flush=()=>new Promise(setImmediate);
+ w.eval(fs.readFileSync(__dirname+'/qc-mobile-entry.js','utf8'));
+ q('#qc-mobile-entry').click();await flush();
+ assert.equal(q('dialog img').hidden,false);
+ poll();
+ q('input[value=clerk]').click();await flush();
+ q('input[value=inspector]').click();await flush();
+ finish();await flush();
+ assert.match(q('[role=status]').textContent,/权限已变化/);
+ assert.equal(q('dialog img').hidden,true);
+ assert.equal(q('[data-preview]').hasAttribute('href'),false);
+ q('[data-more]').click();q('[data-stop]').click();await flush();
+ assert.ok(stopped);
+ assert.match(q('[role=status]').textContent,/已停用/);
+ assert.equal(issued,2);
 });

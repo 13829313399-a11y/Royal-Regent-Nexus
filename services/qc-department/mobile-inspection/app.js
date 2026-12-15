@@ -421,7 +421,7 @@ function renderPhotos(row) {
   $('photo-list').innerHTML = row.photos.map(photo =>
     '<div class="photo-row"><button class="photo-open" type="button" data-photo="' + photo.id + '">' +
       '<span class="thumb"><img src="' + escapeHtml(photoUrl(photo)) + '" alt=""></span>' +
-      '<span class="photo-text">' + escapeHtml(photo.name) + '<small>'+(photo.annotationLocked?'标注已定稿':row.submittedAt?'查看照片':'查看 · 可标注')+'</small></span></button>' +
+      '<span class="photo-text">' + escapeHtml(photo.name) + '<small>'+(photo.annotationLocked?'标注已定稿':row.submittedAt||!window.QcPhotoAnnotation?.open?'查看照片':'查看 · 可标注')+'</small></span></button>' +
       (row.submittedAt ? '' : '<button class="icon-button" type="button" data-remove-photo="' + photo.id +
         '" aria-label="移除 ' + escapeHtml(photo.name) + '">' + icon('close') + '</button>') + '</div>').join('');
   for (const img of $('photo-list').querySelectorAll('img')) {
@@ -813,145 +813,57 @@ function showMobileFilters() {
   content.querySelector('[data-filter-page]').focus({preventScroll:true});
 }
 
-let releaseMarkup;
-function showPhoto(photo, captureRow) {
-  releaseMarkup?.();
-  const row=captureRow||current,shapes=window.QcPhotoShapes;
-  const editable=!photo.annotationLocked&&!row.submittedAt&&(!captureRow||photo.draft)&&shapes;
-  let marks=photo.annotations||[],tool='browse',drawing=null,loaded=false;
-  const history=shapes?.history();
-  history?.reset(marks);
-  showSheet(photo.name,(editable?`<div class="photo-markup-tools" role="group" aria-label="照片标记">${shapes.toolButtons}</div>`:'')+
-    '<p class="photo-markup-status" role="status" hidden></p><div class="photo-markup-stage"><div class="photo-markup-image"><img class="photo-preview" alt="验货照片"><svg aria-hidden="true"></svg></div></div>');
+function showReadOnlyPhoto(photo, onStep) {
+  showSheet(photo.name, '<p class="photo-markup-status" role="status">标注暂不可用，当前为只读预览。点空白处关闭。</p><div class="photo-markup-stage"><img class="photo-preview" alt="验货照片"></div>');
   sheet.classList.add('photo-markup-sheet');
   paintViewport(readViewport());
-  const content=$('sheet-content'),stage=content.querySelector('.photo-markup-stage'),frame=stage.firstElementChild;
-  const image=frame.querySelector('img'),layer=frame.querySelector('svg');
-  const undo=content.querySelector('[data-mark-undo]'),redo=content.querySelector('[data-mark-redo]');
-  const tools=content.querySelectorAll('[data-mark-tool]');
-  const status=content.querySelector('[role=status]');
-  const message=text=>{status.textContent=text;status.hidden=!text;};
-  let text;
-  const paint=()=>shapes?.paint(layer,image.naturalWidth,image.naturalHeight,drawing?[...marks,drawing.mark]:marks,text?.paint);
-  const redraw=()=>{controls();paint();};
-  function fitPhoto(){
-    if(!loaded||!stage.clientWidth||!stage.clientHeight)return;
-    const scale=Math.min(1,Math.max(1,stage.clientWidth-32)/image.naturalWidth,Math.max(1,stage.clientHeight-32)/image.naturalHeight);
-    frame.style.width=image.naturalWidth*scale+'px';
-    frame.style.height=image.naturalHeight*scale+'px';
+  const content=$('sheet-content'), stage=content.querySelector('.photo-markup-stage');
+  const image=stage.querySelector('img'), status=content.querySelector('[role=status]');
+  if(onStep)window.bindPhotoSwipe?.(stage,onStep);
+  function unavailable(){
+    status.textContent='无法预览照片，请关闭后重试。';
+    image.remove();
   }
-  const observer=window.ResizeObserver?new ResizeObserver(fitPhoto):null;
-  observer?.observe(stage);
-  let guide;
-  releaseMarkup=()=>{observer?.disconnect();guide?.destroy();};
-  function controls(){
-    if(!editable)return;
-    frame.classList.toggle('is-marking',tool!=='browse'&&loaded);
-    for(const button of tools){
-      button.disabled=!loaded;
-      button.setAttribute('aria-pressed',String(button.dataset.markTool===tool));
-    }
-    text?.controls(loaded,tool==='browse');
-    undo.disabled=!loaded||!history.canUndo;
-    redo.disabled=!loaded||!history.canRedo;
+  image.onerror=unavailable;
+  try{image.src=photoUrl(photo);}catch{unavailable();}
+}
+
+function showPhoto(photo, captureRow) {
+  const row=captureRow||current;
+  const onStep=!captureRow&&row.photos.length>1?step=>{
+    const index=row.photos.findIndex(p=>p.id===photo.id);
+    if(index>=0)showPhoto(row.photos[(index+step+row.photos.length)%row.photos.length]);
+  }:null;
+  if(!window.QcPhotoAnnotation?.open){
+    // Inspector.drawEditor handles its own failure path with a confirm-original action.
+    if(captureRow)throw Error('照片标注暂不可用');
+    return showReadOnlyPhoto(photo,onStep);
   }
-  image.onload=()=>{
-    loaded=true;layer.setAttribute('viewBox',`0 0 ${image.naturalWidth} ${image.naturalHeight}`);
-    fitPhoto();redraw();
-  };
-  image.onerror=()=>{loaded=false;frame.hidden=true;message('无法加载照片，请联网后重试。');controls();};
-  image.draggable=false;
-  image.src=photoUrl(photo);
-  controls();
-  if(!captureRow&&row.photos.length>1){
-    bindPhotoSwipe(stage,step=>{
-      const index=row.photos.findIndex(p=>p.id===photo.id);
-      if(index>=0)showPhoto(row.photos[(index+step+row.photos.length)%row.photos.length]);
-    },()=>tool==='browse'&&!text?.active&&!drawing);
-  }
-  if(!editable)return;
-  const actor=remote.context?.actor?.id;
-  function selectTool(next){
-    tool=next;
-    if(next!=='browse')guide?.fade();
-    redraw();
-  }
-  // The inspector capture editor has a result dock directly below the toolbar.
-  // Keep the markup tools, but don't mount the tutorial over those buttons.
-  if(!captureRow)guide=window.QcGlassGuide?.photo(content.querySelector('.photo-markup-tools'),{actor,mobile:true});
-  for(const button of tools)button.onclick=()=>selectTool(button.dataset.markTool);
-  text=shapes.textEditor({parent:sheet,surface:frame,binHost:stage,image,layer,mobile:true,
-    button:content.querySelector('[data-mark-text]'),read:()=>marks,target:()=>photo.id,syncOption:Boolean(captureRow),
-    edit:next=>alter('edit',next),selectBrowse:()=>selectTool('browse'),redraw,message});
-  controls();
-  function commitMarks(next){
-    if(captureRow){photo.annotations=marks=next;return true;}
-    const target=remote.findPhoto(row,photo.id);
-    if(!target||row.submittedAt){message('照片已移除或任务已提交，请核对当前记录。');return false;}
-    if(!shapes.equal(target.annotations,marks)){
-      message('照片标记已更新，请关闭后重新打开核对。');return false;
-    }
-    marks=next;
-    const version=state(row).version+1;
-    Object.assign(target,{annotations:marks,_annotationsPending:true,_annotationEditVersion:version});
-    message('');
-    void change(row,true).then(stored=>{
-      if(!stored&&status.isConnected&&sheet.open&&state(row).version===version)message(state(row).localError);
-    });
-    return true;
-  }
-  function alter(action,next){
-    if(drawing||text.active)return false;
-    let ok=false;
-    if(action==='edit')ok=history.edit(marks,next,commitMarks);
-    else{ok=history[action](marks,commitMarks);if(ok)text.reset();}
-    redraw();
-    return ok;
-  }
-  undo.onclick=()=>alter('undo');
-  redo.onclick=()=>alter('redo');
-  const fraction=value=>Math.round(Math.max(0,Math.min(1,value))*1e6)/1e6;
-  const point=(event,bounds)=>[
-    fraction((event.clientX-bounds.left)/bounds.width),fraction((event.clientY-bounds.top)/bounds.height),
-  ];
-  frame.addEventListener('pointerdown',event=>{
-    if(text.start(event))return;
-    if(!loaded||tool==='browse'||event.button!==0||drawing)return;
-    if(marks.length>=40){message('每张照片最多 40 笔标记');return;}
-    const bounds=image.getBoundingClientRect();
-    if(!bounds.width||!bounds.height)return;
-    const [x,y]=point(event,bounds);
-    event.preventDefault();
-    drawing={id:event.pointerId,bounds,mark:{type:tool,x1:x,y1:y,x2:x,y2:y}};
-    frame.setPointerCapture?.(event.pointerId);
-  });
-  stage.addEventListener('pointerdown',event=>{
-    if(text.active&&!frame.contains(event.target))text.start(event);
-  });
-  function move(event){
-    if(text.update(event))return;
-    if(!drawing||drawing.id!==event.pointerId)return;
-    const [x,y]=point(event,drawing.bounds);
-    Object.assign(drawing.mark,{x2:x,y2:y});paint();
-  }
-  frame.addEventListener('pointermove',move);
-  for(const name of ['pointerup','pointercancel','lostpointercapture'])frame.addEventListener(name,event=>{
-    if(text.finish(event,name==='pointerup'))return;
-    if(!drawing||drawing.id!==event.pointerId)return;
-    if(name==='pointerup'){
-      move(event);
-      const {mark,bounds}=drawing;
-      const dx=(mark.x2-mark.x1)*bounds.width,dy=(mark.y2-mark.y1)*bounds.height;
-      if(mark.type==='circle'?Math.abs(dx)>=4&&Math.abs(dy)>=4:Math.hypot(dx,dy)>=4){
-        drawing=null;
-        history.edit(marks,[...marks,mark],next=>{
-          if(!commitMarks(next))return false;
-          window.QcGlassGuide?.completePhoto(actor);
-          return true;
-        });
+  const editable=!photo.annotationLocked&&!row.submittedAt&&(!captureRow||photo.draft);
+  window.QcPhotoAnnotation.open({
+    photos:[photo],mode:editable?'edit':'readonly',actor:remote.context?.actor?.id,
+    offerGuide:!captureRow,
+    mobile:{
+      sheet,content:$('sheet-content'),showSheet,src:photoUrl(photo),syncOption:Boolean(captureRow),
+      updateViewport:()=>paintViewport(readViewport()),
+      onStep,
+    },
+    // Accept into the existing draft/outbox synchronously. Never treat this as a server receipt.
+    onSave(next,previous,message){
+      if(captureRow){photo.annotations=next;return true;}
+      const target=remote.findPhoto(row,photo.id);
+      if(!target||row.submittedAt){message('照片已移除或任务已提交，请核对当前记录。');return false;}
+      if(!window.QcPhotoShapes.equal(target.annotations,previous)){
+        message('照片标记已更新，请关闭后重新打开核对。');return false;
       }
-    }
-    drawing=null;paint();controls();
+      const version=state(row).version+1;
+      Object.assign(target,{annotations:next,_annotationsPending:true,_annotationEditVersion:version});
+      message('');
+      void change(row,true).then(stored=>{
+        if(!stored&&sheet.open&&state(row).version===version)message(state(row).localError);
+      });
+      return true;
+    },
   });
 }
 
@@ -1043,7 +955,7 @@ sheet.addEventListener('click',event=>{
   if(Inspector.mode==='edit'||!photoIsOpen())return;
   if(event.target===sheet||event.target=== $('sheet-content')||event.target.matches('.photo-markup-stage,.gallery-slide,.inspector-top-bar,.viewer-footer'))exitPhotoSheet();
 });
-sheet.addEventListener('close', () => {releaseMarkup?.();releaseMarkup=null;paintViewport(readViewport());dialogTrigger?.focus({ preventScroll: true });});
+sheet.addEventListener('close', () => {paintViewport(readViewport());dialogTrigger?.focus({ preventScroll: true });});
 $('search').addEventListener('input', () => renderList());
 $('clear-search').onclick = () => {
   $('search').value = '';

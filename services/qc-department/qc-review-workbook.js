@@ -257,7 +257,7 @@
       photoBusy=true;
       try{
         assertRow(entryId,false);
-        const viewer=root.QcInspectionSummary?.openPhoto;
+        const viewer=root.QcPhotoAnnotation?.open;
         if(!viewer)throw Error('照片预览尚未就绪，请重试');
         const {items}=await api('entries/'+encodeURIComponent(entryId)+'/photo-info');
         if(!trigger.isConnected||!scope(false))return;
@@ -271,7 +271,7 @@
           record(current,saved.entry);
           return saved.photo;
         }:null;
-        photoViewer=viewer({entryId},photos,index,null,trigger,annotate);
+        photoViewer=viewer({entryId,photos,currentIndex:index,trigger,mode:annotate?'edit':'readonly',onSave:annotate});
       }catch(error){onError(error);}
       finally{photoBusy=false;}
     }

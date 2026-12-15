@@ -22,18 +22,19 @@ async function page(store,api,online=true,visualViewport=false,iphone=false){
  w.URL.createObjectURL=()=> 'blob:photo';w.URL.revokeObjectURL=()=>{};
  if(store.context)w.localStorage.setItem('qc-mobile-main-v1-context',store.context);
  w.indexedDB={open(name,version){
-  assert.equal(name,'qc-mobile-main-v1-huaxing-qc');
+  assert.equal(name,api.inspector?'qc-mobile-inspector-v1-huaxing-qc':'qc-mobile-main-v1-huaxing-qc');
   assert(version===undefined||version===1,'old clerk tabs must not be blocked by a database upgrade');
   const request={};queueMicrotask(()=>{request.result={transaction(name,mode){
+  const records=name==='inspector_queue'?store.jobs:store.rows;
   // Async completion and atomic abort are important: returning must wait for commit.
-  const staged=new Map(),tx={objectStore:()=>({getAll(){const r={result:[...store.rows.values()].map(copy)};queueMicrotask(()=>r.onsuccess());return r;},get(id){const r={result:copy(store.rows.get(id))};queueMicrotask(()=>r.onsuccess());return r;},put(row){staged.set(row.id,copy(row));}})};
-  if(mode==='readwrite')setTimeout(()=>{if(store.fail){tx.error=Error('QuotaExceededError');tx.onabort?.();}else{for(const [k,v]of staged)store.rows.set(k,v);tx.oncomplete?.();}},10);return tx;
+  const staged=new Map(),tx={objectStore:()=>({getAll(){const r={result:[...records.values()].map(copy)};queueMicrotask(()=>r.onsuccess());return r;},get(id){const r={result:copy(records.get(id))};queueMicrotask(()=>r.onsuccess());return r;},put(row){staged.set(row.id,copy(row));}})};
+  if(mode==='readwrite')setTimeout(()=>{if(store.fail){tx.error=Error('QuotaExceededError');tx.onabort?.();}else{for(const [k,v]of staged)records.set(k,v);tx.oncomplete?.();}},10);return tx;
  }};request.onsuccess();});return request;}};
  w.fetch=async(url,options={})=>{
   if(!online)throw TypeError('网络断开');
   const action=url.split('/').at(-1),body=options.body?JSON.parse(options.body):null;
   let result;
-  if(action==='context')result={factory:'huaxing',actor:{id:'qc',name:'验货员'}};
+  if(action==='context')result={factory:'huaxing',actor:{id:'qc',name:'验货员'},mode:api.inspector?'inspector':'clerk'};
   else if(action==='options')result={inspectors:[]};
   else if(body){
    api.calls.push(action);assert.notEqual(action,'submit');
@@ -48,10 +49,72 @@ async function page(store,api,online=true,visualViewport=false,iphone=false){
   }else result=action==='entries'?{items:[api.row]}:api.row;
   return {ok:true,json:async()=>copy(result)};
  };
- w.eval(fs.readFileSync(folder+'remote.js','utf8'));for(const file of ['../qc-layer-back.js','../photo-swipe.js','photo-gallery.js','inspector.js','app.js'])w.eval(fs.readFileSync(folder+file,'utf8')+(file==='inspector.js'?'\nwindow.Inspector=Inspector;':''));await wait(100);
+ const scripts=['../qc-photo-shapes.js','remote.js','../qc-layer-back.js','../photo-swipe.js','../qc-photo-annotation.js','photo-gallery.js','inspector.js','app.js'];
+ // The inspector and app share top-level lexical bindings in the real page.
+ w.eval(scripts.filter(file=>file!==api.missing).map(file=>fs.readFileSync(folder+file,'utf8')).join('\n;\n'));
+ await wait(100);
  store.context=w.localStorage.getItem('qc-mobile-main-v1-context');
  return {w,d,$,q,errors,close:()=>dom.window.close(),setOnline(value){online=value;w.dispatchEvent(new w.Event(value?'online':'offline'));},async open(){q('[data-task]').click();await wait();},edit(field,text){const note=q('[data-note="'+field+'"]');note.focus();note.value=text;note.dispatchEvent(new w.Event('input',{bubbles:true}));},async finish(){ d.activeElement.blur();$('save-return').click();await wait(70); }};
 }
+test('验货人员离线拍照缺少标注脚本，保留原片并可重试保存',async()=>{
+ const db={...storage(),jobs:new Map()},api={...server(),inspector:true,missing:'../qc-photo-annotation.js'};
+ const p=await page(db,api);
+ try{
+  p.setOnline(false);
+  const camera=p.$('inspector-camera');
+  p.q('[data-task]').click();
+  const file=new p.w.File(['original'],'现场.jpg',{type:'image/jpeg'});
+  Object.defineProperty(camera,'files',{value:[file]});
+  await camera.onchange({currentTarget:camera});
+  assert.ok(p.$('sheet').open);
+  assert.match(p.q('.photo-markup-status').textContent,/保存原照片/);
+  assert.equal(db.jobs.size,0);
+  const alerts=[];p.w.alert=message=>alerts.push(message);
+  db.fail=true;p.q('[data-finish]').click();await wait();
+  assert.match(alerts[0],/草稿仍在/);
+  assert.ok(p.$('sheet').open);
+  db.fail=false;p.q('[data-finish]').click();await wait(60);
+  assert.equal(db.jobs.size,1);
+  assert.equal([...db.jobs.values()][0].blob,file);
+  assert.match(p.$('sync-summary').textContent,/1 项待处理.*重试同步/);
+  assert.deepEqual(p.errors,[]);
+ }finally{p.close();}
+});
+test('文员缺少标注脚本仍能查看旧照片、自动预览离线新照片并保留原片',async()=>{
+ const db=storage(),api={...server(),missing:'../qc-photo-annotation.js'};
+ api.row.photos=[{id:'old',name:'旧照片.jpg',annotationLocked:true}];
+ const p=await page(db,api);
+ try{
+  await p.open();
+  p.q('[data-photo="old"]').click();
+  assert.ok(p.$('sheet').open);
+  assert.match(p.q('#sheet .photo-preview').src,/entries\/a\/photos\/old$/);
+  assert.match(p.q('.photo-markup-status').textContent,/只读/);
+  assert.equal(p.q('[data-mark-tool]'),null);
+  p.q('.photo-markup-stage').click();
+  assert.equal(p.$('sheet').open,false);
+  p.setOnline(false);
+  const file=new p.w.File(['original'],'现场.jpg',{type:'image/jpeg'});
+  const camera=p.$('camera');
+  Object.defineProperty(camera,'files',{value:[file]});
+  await camera.onchange({currentTarget:camera});
+  assert.ok(p.$('sheet').open);
+  assert.equal(p.q('#sheet .photo-preview').src,'blob:photo');
+  assert.equal(db.rows.get('a').photos.at(-1).blob,file);
+  assert.equal(db.rows.get('a')._pending,true);
+  p.q('#sheet .photo-preview').dispatchEvent(new p.w.Event('error'));
+  assert.match(p.q('.photo-markup-status').textContent,/无法预览/);
+  const stage=p.q('.photo-markup-stage');
+  const start={identifier:1,clientX:60,clientY:100};
+  stage.dispatchEvent(Object.assign(new p.w.Event('touchstart'),{touches:[start]}));
+  stage.dispatchEvent(Object.assign(new p.w.Event('touchend'),{touches:[],changedTouches:[{...start,clientX:180}]}));
+  assert.match(p.q('#sheet .photo-preview').src,/entries\/a\/photos\/old$/);
+  assert.equal(p.$('sheet').open,true);
+  assert.equal(db.rows.get('a').photos.at(-1).blob,file);
+  assert.deepEqual(api.calls,[]);
+  assert.deepEqual(p.errors,[]);
+ }finally{p.close();}
+});
 test('offline text and photo commit before return; reload restores them; reconnect syncs once without submitting',async()=>{
  const db=storage(),api=server();let p=await page(db,api);
  try{
