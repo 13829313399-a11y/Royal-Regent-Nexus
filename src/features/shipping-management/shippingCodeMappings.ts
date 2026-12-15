@@ -83,6 +83,33 @@ export function loadCustomRows(factoryId: string): CodeRow[] {
   }
 }
 
+export function saveImportedMappings(factoryId: string, incoming: CodeRow[]): number {
+  if (!incoming.length) return 0
+  const key = customMappingKey(factoryId)
+  // Read again after the upload. A failed read must never replace the saved
+  // mappings or reintroduce a previously deleted specification.
+  let added: CodeRow[]
+  try {
+    const existing: CodeRow[] = JSON.parse(window.localStorage.getItem(key) ?? '[]')
+    const deleted: string[] = JSON.parse(window.localStorage.getItem(deletedMappingKey(factoryId)) ?? '[]')
+    if (!Array.isArray(existing) || !Array.isArray(deleted)) throw new Error()
+    const known = new Set([...deleted, ...existing.filter(row => row.sizeSpecId).map(rowKey)])
+    added = incoming.filter(row => {
+      if (!row.sizeSpecId) return true
+      const id = rowKey(row)
+      if (known.has(id)) return false
+      known.add(id)
+      return true
+    })
+    if (!added.length) return 0
+    window.localStorage.setItem(key, JSON.stringify([...added, ...existing]))
+  } catch {
+    throw new Error('货号映射未保存，请检查浏览器存储空间或权限后重试。')
+  }
+  window.dispatchEvent(new StorageEvent('storage', { key }))
+  return added.length
+}
+
 function rateFromTotal(total: unknown, cartons: number) {
   const kg = shippingNumber(total)
   return kg !== null && cartons > 0 ? kg / cartons : null

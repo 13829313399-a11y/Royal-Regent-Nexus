@@ -13,7 +13,8 @@ import { saveShippingDownload, type ShippingDownloadReceipt } from './downloadBl
 import { CUBIC_FEET_PER_CBM } from './shipmentNumbers'
 import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import ShippingMappingPreview from './ShippingMappingPreview.vue'
-import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, mappingDimensionFields as dimensionFields, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
+import ShippingToyCategoryField from './ShippingToyCategoryField.vue'
+import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, mappingDimensionFields as dimensionFields, rowKey, saveImportedMappings, yearOptions, type CodeRow } from './shippingCodeMappings'
 import { centimetersFromInches as cartonCentimetersFromInches, formatCartonCentimeters } from './cartonDimensions'
 
 const props = defineProps<{ factoryId: string }>()
@@ -196,18 +197,18 @@ async function importMappingFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (!file || importingFile.value) return
+  const factoryId = props.factoryId
+  const generation = getAuthenticationGeneration()
+  const isCurrent = mappingContext()
   importingFile.value = true
   try {
-    const result = await importCodeMappingFile(props.factoryId, file)
-    const existing = loadCustomRows(props.factoryId)
-    const knownSizes = new Set(existing.map(row => row.sizeSpecId))
-    const removed = new Set(loadDeletedKeys(props.factoryId))
-    const added = result.rows.filter(row => !row.sizeSpecId || (!knownSizes.has(row.sizeSpecId) && !removed.has(rowKey(row))))
-    if (added.length > 0 && !storeMappingData(CUSTOM_KEY, [...added, ...existing])) return
-    emit('notify', `${file.name} 已新增 ${added.length} 条货号映射。`)
+    const result = await importCodeMappingFile(factoryId, file)
+    if (generation !== getAuthenticationGeneration()) return
+    const added = saveImportedMappings(factoryId, result.rows)
+    if (isCurrent()) emit('notify', `${file.name} 已新增 ${added} 条货号映射。`)
   } catch (error) {
-    emit('notify', `文件识别失败：${String(error)}`)
+    if (isCurrent()) emit('notify', `文件导入失败，${String(error)}`)
   } finally {
     importingFile.value = false
   }
@@ -246,7 +247,7 @@ function toggleExport(open: boolean) {
   if (open) void loadExportCatalog()
 }
 
-function downloadContext() {
+function mappingContext() {
   const factoryId = props.factoryId
   const generation = getAuthenticationGeneration()
   return () => !disposed && props.factoryId === factoryId && getAuthenticationGeneration() === generation
@@ -254,7 +255,7 @@ function downloadContext() {
 
 async function downloadTemplate() {
   if (downloadingTemplate.value || exporting.value) return
-  const isCurrent = downloadContext()
+  const isCurrent = mappingContext()
   downloadingTemplate.value = true
   downloadReceipt.value = undefined
   try {
@@ -274,7 +275,7 @@ async function downloadTemplate() {
 async function exportMappingWorkbook(scope: 'filtered' | 'all') {
   const mappings = scope === 'all' ? exportRows.value : filteredExportRows.value
   if (loading.value || exportCatalogLoading.value || exporting.value || downloadingTemplate.value || !mappings.length) return
-  const isCurrent = downloadContext()
+  const isCurrent = mappingContext()
   const period = [exportYear.value, exportMonth.value && `${exportMonth.value}月`].filter(Boolean).join('-')
   const scopeLabel = scope === 'all' ? '全部' : period || '筛选'
   const filename = `货号映射-${factoryName.value}-${scopeLabel}-${formatBusinessDate(new Date().toISOString())}.xlsx`
@@ -564,7 +565,7 @@ function persistEditedMapping(original: CodeRow, edited: CodeRow) {
   const matchesSource = [...generatedRows.value, ...importedRows.value].some(row => rowKey(row) === originalKey)
   if (matchesSource || customIndex < 0 || original.overridesSource) {
     if (rowKey(edited) === originalKey) {
-      // A dimension-only edit keeps the source key and must remain visible at its original position.
+      // An inline edit keeps the source key and its original position.
       edited.overridesSource = true
     } else {
       delete edited.overridesSource
@@ -581,6 +582,10 @@ function persistEditedMapping(original: CodeRow, edited: CodeRow) {
   page.value = Math.min(currentPage, pageCount.value)
   emit('notify', `已更新货号映射 ${edited.code}`)
   return true
+}
+
+function saveCategory(row: CodeRow, category: string) {
+  if (category !== row.category) persistEditedMapping(row, { ...row, category })
 }
 
 function saveDimension(row: CodeRow, field: DimensionField, event: Event) {
@@ -696,13 +701,13 @@ function applySearch() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 disabled:opacity-60"
-            title="可导入出货登记，或导入分别标有英寸和厘米的尺码表"
+            :title="factoryId === 'huaxing' ? '可导入出货登记、尺码表或排期文件中的「尺码」页' : '可导入出货登记，或导入分别标有英寸和厘米的尺码表'"
             :disabled="importingFile || !registrationReady"
             @click="fileInput?.click()"
           >
             <Upload class="size-3.5" aria-hidden="true" />{{ importingFile ? '识别中…' : '导入文件' }}
           </button>
-          <input ref="fileInput" type="file" accept=".xlsx,.xls" class="hidden" @change="importMappingFile">
+          <input ref="fileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" @change="importMappingFile">
           <Popover :open="exportOpen" @update:open="toggleExport">
             <PopoverTrigger as-child>
               <button
@@ -864,7 +869,11 @@ function applySearch() {
                 >
               </td>
               <td class="max-w-[180px] truncate px-2 py-2 text-slate-700" :title="row.name">{{ row.name || '-' }}</td>
-              <td class="whitespace-nowrap px-2 py-2 text-slate-600">{{ row.category }}</td>
+              <td class="whitespace-nowrap px-2 py-1 text-slate-600">
+                <ShippingToyCategoryField v-if="factoryId === 'huaxing'" mode="mapping" :prefix="`${row.code} `"
+                  :model-value="row.category" @update:model-value="saveCategory(row, $event)" />
+                <template v-else>{{ row.category }}</template>
+              </td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ row.gross }}</td>
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-700">{{ row.net }}</td>
               <td class="whitespace-nowrap px-2 py-2">
@@ -927,7 +936,8 @@ function applySearch() {
           <label class="text-[11px] text-slate-500">货名<input v-model="addForm.name" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">客户<input v-model="addForm.customer" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱个数<input v-model="addForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">类别<input v-model="addForm.category" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <ShippingToyCategoryField v-if="factoryId === 'huaxing'" v-model="addForm.category" mode="form" />
+          <label v-else class="text-[11px] text-slate-500">类别<input v-model="addForm.category" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">港口<input v-model="addForm.port" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱毛重<input v-model="addForm.gross" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱净重<input v-model="addForm.net" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
@@ -987,7 +997,8 @@ function applySearch() {
           <label class="text-[11px] text-slate-500">货名<input v-model="editForm.name" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">客户<input v-model="editForm.customer" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱个数<input v-model="editForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">类别<input v-model="editForm.category" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <ShippingToyCategoryField v-if="factoryId === 'huaxing'" v-model="editForm.category" mode="form" />
+          <label v-else class="text-[11px] text-slate-500">类别<input v-model="editForm.category" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">港口<input v-model="editForm.port" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱毛重<input v-model="editForm.gross" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">每箱净重<input v-model="editForm.net" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>

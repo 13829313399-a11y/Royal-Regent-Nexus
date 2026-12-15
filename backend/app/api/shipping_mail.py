@@ -670,7 +670,7 @@ async def code_mapping_import(
 ):
     service.authorize(user, factory_id, 'write')
     raw = await file.read()
-    rows = shipping_code_mapping.parse_code_mapping_workbook(raw, file.filename or 'mapping.xlsx')
+    rows = shipping_code_mapping.parse_code_mapping_workbook(raw, file.filename or 'mapping.xlsx', factory_id=factory_id)
     return {'filename': file.filename or 'mapping.xlsx', 'rows': rows, 'count': len(rows)}
 
 
@@ -679,9 +679,10 @@ def schedule_file_import(
     db: Db, user: User,
     factory_id: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
+    password: Annotated[str, Form()] = '',
 ):
     return shipping_schedule_file.import_schedule_workbook(
-        db, user, factory_id, file.filename or 'schedule.xlsx', _read(file),
+        db, user, factory_id, file.filename or 'schedule.xlsx', _read(file), password=password,
     )
 
 
@@ -700,6 +701,8 @@ def schedule_import_status(db: Db, user: User, factory_id: str = Query(...)):
     rows = db.scalars(select(ShippingTask).where(
         ShippingTask.factory_id == factory_id, ShippingTask.source == 'schedule',
     )).all()
+    if factory_id == 'huakang-a':
+        return {'tasks': len({row['task_id'] for row in service.expand_schedule_rows(rows)})}
     return {'tasks': len(rows)}
 
 

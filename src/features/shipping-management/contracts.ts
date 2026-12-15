@@ -106,6 +106,7 @@ export const shippingOrderStatusMeta: Record<ShippingOrderStatus, { tone: Tone }
 export interface ShippingProduct {
   code: string
   name: string
+  nameEn?: string
 }
 
 export interface ShippingOrder {
@@ -131,6 +132,7 @@ export interface ShippingOrder {
   requestedShipDate?: string
   salesOrderNo?: string
   packing?: number | null
+  cartons?: number | null
   quantity?: number | null
   standard?: string
   remark?: string
