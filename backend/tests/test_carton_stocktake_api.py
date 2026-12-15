@@ -7,8 +7,9 @@ from test_carton_procurement_api import _ensure_dickie_customer, _freeze_carton_
 from test_molding_sample_api import make_client, login_as
 
 
+@pytest.mark.parametrize("command", ["CONFIRM", "AUTO_SUBMIT"])
 @pytest.mark.parametrize("role", ["warehouse_keeper", "admin"])
-def test_keeper_or_supervisor_confirms_own_count_atomically(monkeypatch, role):
+def test_keeper_or_supervisor_confirms_own_count_atomically(monkeypatch, role, command):
     with make_client(monkeypatch) as client:
         login_as(client, role)
         _ensure_dickie_customer(client)
@@ -24,7 +25,7 @@ def test_keeper_or_supervisor_confirms_own_count_atomically(monkeypatch, role):
         balance = client.get(base + "/inventory/balances", params={"factory_id": "huaxing"}).json()[0]
         doc = client.post(base + "/stocktakes", json={"factory_id": "huaxing", "reference_movement_ids": [balance["latest_movement_id"]]}).json()
         path = base + f"/stocktakes/{doc['id']}"
-        values = dict(factory_id="huaxing", expected_revision=doc["revision"], action="CONFIRM",
+        values = dict(factory_id="huaxing", expected_revision=doc["revision"], action=command,
                       ledger_token=doc["ledger_token"], cutoff_acknowledged=True,
                       lines=[{"id": doc["lines"][0]["id"], "actual_quantity": "98", "reason": "盘亏"}])
         assert client.post(path + "/actions", json=values).status_code == 422

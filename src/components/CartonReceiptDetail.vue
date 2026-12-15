@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import '@/features/carton-procurement/layout.css'
-import { computed, onMounted, onBeforeUnmount } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { X } from '@lucide/vue'
 import CartonSourceLinks from './CartonSourceLinks.vue'
 import type { CartonReceiptResponse } from '@/api/cartonProcurement'
@@ -16,8 +16,24 @@ function quantity(value: string) {
   return `${whole}${decimal ? `.${decimal}` : ''}`
 }
 function escape(event: KeyboardEvent) { if (event.key === 'Escape') emit('close') }
-onMounted(() => window.addEventListener('keydown', escape))
-onBeforeUnmount(() => window.removeEventListener('keydown', escape))
+const closeButton = ref<HTMLButtonElement>()
+let opener: HTMLElement | null = null
+function pinFocus(pinned: boolean) {
+  if (!pinned) return
+  opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  closeButton.value?.focus({ preventScroll: true })
+}
+watch(() => props.pinned, pinFocus, { flush: 'post' })
+onMounted(() => {
+  window.addEventListener('keydown', escape)
+  pinFocus(props.pinned)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', escape)
+  if (opener?.isConnected && closeButton.value?.closest('[role="dialog"]')?.contains(document.activeElement)) {
+    opener.focus({ preventScroll: true })
+  }
+})
 </script>
 
 <template>
@@ -25,7 +41,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', escape))
     <div role="dialog" aria-labelledby="receipt-detail-title" :aria-modal="pinned ? 'true' : undefined" :inert="!pinned" class="flex max-h-[88vh] w-full max-w-[1400px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
       <div class="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
         <div><h2 id="receipt-detail-title" class="text-lg font-bold text-slate-950">收料明细 — {{ receipt.original_delivery_note_no || receipt.delivery_note_no }}</h2><p class="mt-1 text-xs text-teal-700">{{ pinned ? '已固定显示 · 可滚动查看整单明细' : '悬停预览 · 单击明细可固定' }}</p></div>
-        <button type="button" aria-label="关闭收料明细" class="rounded-lg p-2 text-slate-400 hover:bg-slate-100" @click="emit('close')"><X class="size-4" /></button>
+        <button ref="closeButton" type="button" aria-label="关闭收料明细" class="rounded-lg p-2 text-slate-400 hover:bg-slate-100" @click="emit('close')"><X class="size-4" /></button>
       </div>
       <div class="min-h-0 overflow-auto carton-table-wrap">
         <CartonSourceLinks class="border-b px-5 py-3" :factory-id="receipt.factory_id" :sources="receipt.source_requests" :delivery-id="receipt.delivery_id" receiving marks />

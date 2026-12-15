@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch
 from app.services import carton_dashboard, carton_procurement as core, carton_schedule_summary as summary
-from app.services.auth import authorization_decision
+from app.services.auth import authorization_decision, time_window_is_active
 from app.services.carton_schedule_coverage import customer_of, digest
 from app.services.carton_schedule_display_evidence import source_kind, summary_object
 from app.services.carton_schedule_read import schedule_read
@@ -26,9 +26,24 @@ def allowed(user, factory):
     return not any(item[1] == "user_override" for item in decisions) and any(item[0] for item in decisions)
 
 
-def require(user, factory):
-    if not allowed(user, factory):
-        raise HTTPException(403, "仅仓库主管可退回本厂周排期，仓库经理限授权厂区")
+def can_withdraw_own(user, factory):
+    departments = ("pmc-warehouse", "warehouse", "carton")
+    restrictions = [authorization_decision(user, CARTON_SCHEDULE_WITHDRAW, factory, dept) for dept in departments]
+    if any(decision[1] in {"user_override", "inactive_permission", "account_unavailable"} for decision in restrictions):
+        return False
+    roles = {"position_warehouse_keeper": {"pmc-warehouse", "warehouse"},
+             "position_carton_warehouse_keeper": {"carton"}}
+    return any(grant.factory_id == factory and grant.department in roles.get(grant.role_id, ())
+               and (grant.factory_ceiling is None or factory in grant.factory_ceiling)
+               and time_window_is_active(grant.valid_from, grant.valid_until)
+               and authorization_decision(user, "carton_procurement:import", factory, grant.department)[0]
+               for grant in user.grants)
+
+
+def require(user, factory, batch):
+    if allowed(user, factory) or (batch.imported_by == user.id and can_withdraw_own(user, factory)):
+        return
+    raise HTTPException(403, "仓管可退回本人在本厂导入的周排期；其他批次由授权主管或经理办理")
 
 
 def _context(read):
@@ -60,10 +75,34 @@ def _profile(read, batch, items, context):
     raw = read.summary(batch)
     rows = raw.get("rows") if isinstance(raw, dict) else None
     reasons = set()
+    customer = summary_object(raw, "schedule_customer").get("customer_code")
+    history_points = []
+    if read.factory == "huakang-b" and isinstance(raw, dict) and raw.get("huakang_b_format"):
+        from app.models.customer_order_ledger import OrderLedgerSource
+        from app.services.carton_procurement_imports import B_SCHEDULE_SCAN_ROWS
+        from app.services.carton_schedule_huakang_b import ARCHIVE_CUSTOMER, ARCHIVE_KIND
+
+        key = raw.get("huakang_b_archive")
+        points = raw.get("huakang_b_history_points")
+        if (isinstance(points, list) and all(type(number) is int and 1 <= number <= B_SCHEDULE_SCAN_ROWS for number in points)
+                and len(set(points)) == len(points) == raw.get("huakang_b_archive_count")
+                and points and isinstance(key, str) and key == batch.source_sha256
+                and read.db.scalar(select(OrderLedgerSource.id).where(OrderLedgerSource.factory_id == read.factory,
+                    OrderLedgerSource.customer_code == ARCHIVE_CUSTOMER, OrderLedgerSource.kind == ARCHIVE_KIND,
+                    OrderLedgerSource.sha256 == key))):
+            history_points = set(points)
+        elif points:
+            reasons.add("华康 B 历史原件或坐标无法核实")
     if not isinstance(rows, list):
         reasons.add("批次解析摘要无法核实")
         rows = []
     else:
+        terminal = raw.get("huakang_b_terminal_rows", ()) if history_points and isinstance(customer, str) and customer else ()
+        if history_points and (not isinstance(terminal, (tuple, list))
+                or any(not isinstance(row, dict) or row.get("source_row") not in history_points for row in terminal)):
+            reasons.add("华康 B 历史原件或坐标无法核实")
+            terminal = ()
+        rows = [*rows, *({**row, "schedule_customer_code": customer, "template": "unified-item"} for row in terminal)]
         reasons.update(refs.batch_reasons(batch.id, rows))
     kind = source_kind(raw) if isinstance(raw, dict) else "UNKNOWN"
     if kind == "GENERATED":
@@ -74,7 +113,7 @@ def _profile(read, batch, items, context):
         reasons.add("存在采购关联或待核实匹配")
     if batch.status == "REJECTED":
         reasons.add("批次已撤销")
-    if "业务同步来源无法核实" not in reasons and not rows:
+    if "业务同步来源无法核实" not in reasons and not rows and not history_points:
         reasons.add("批次没有可核实的原始明细")
     exceptions = refs.exceptions.get(batch.id, ())
     automatic = [item for item in exceptions if automatic_exception(item, refs, batch)]
@@ -84,13 +123,12 @@ def _profile(read, batch, items, context):
                         ("schedule_coverage", "范围声明证据无法核实")):
         if isinstance(raw, dict) and key in raw and not isinstance(raw[key], dict):
             reasons.add(reason)
-    customer = summary_object(raw, "schedule_customer").get("customer_code")
     if customer is not None and not isinstance(customer, str):
         reasons.add("客户绑定证据无法核实")
         customer = ""
     return {
         "source_kind": kind, "created_at": batch.created_at, "customer_code": customer or "",
-        "row_count": len(rows), "effective_rows": sum(item.source.batch.id == batch.id for item in items),
+        "row_count": len(raw.get("rows", [])) + len(history_points) if isinstance(raw, dict) and isinstance(raw.get("rows"), list) else len(rows), "effective_rows": sum(item.source.batch.id == batch.id for item in items),
         "represented_sources": sum(item.source.batch.id == batch.id for item in items)
             + sum(member.source.batch.id == batch.id for item in items for member in item.folded),
         "later_generated": _is_following_generated(read, batch.id, customer),
@@ -99,9 +137,11 @@ def _profile(read, batch, items, context):
 
 
 def history(db, user, factory, batches):
-    if not allowed(user, factory):
+    manages_factory = allowed(user, factory)
+    if not manages_factory and not can_withdraw_own(user, factory):
         return {}
-    candidates = [batch for batch in batches if batch.import_type == "WEEKLY_SCHEDULE" and batch.status != "REJECTED"]
+    candidates = [batch for batch in batches if batch.import_type == "WEEKLY_SCHEDULE" and batch.status != "REJECTED"
+                  and (manages_factory or batch.imported_by == user.id)]
     if not candidates:
         return {}
     with schedule_read(db, factory) as read:
@@ -150,11 +190,11 @@ def replacement_pairs(removed, surfaced):
 
 
 def build_preview(db, user, factory, batch_id):
-    require(user, factory)
     with schedule_read(db, factory) as read:
         batch = read.batch(batch_id)
         if batch is None or batch.import_type != "WEEKLY_SCHEDULE":
             raise HTTPException(404, "本厂周排期批次不存在")
+        require(user, factory, batch)
         context, effective = _context(read)
         refs = read.references
         before = summary.displayed(effective, context, refs)
@@ -190,7 +230,11 @@ def withdraw(db, batch_id, payload, user):
 
     factory = core.require_carton_factory(payload.factory_id)
     user = locked_actor(db, user, factory)
-    require(user, factory)
+    batch = db.scalar(select(CartonImportBatch).where(CartonImportBatch.id == batch_id,
+        CartonImportBatch.factory_id == factory, CartonImportBatch.import_type == "WEEKLY_SCHEDULE"))
+    if batch is None:
+        raise HTTPException(404, "本厂周排期批次不存在")
+    require(user, factory, batch)
     if not payload.confirmed or not payload.preview_fingerprint or not payload.request_id:
         raise HTTPException(422, "请先预演，确认影响并填写退回原因")
     # IAM locking serializes this actor-scoped request key across factories.
@@ -208,8 +252,6 @@ def withdraw(db, batch_id, payload, user):
         raise HTTPException(409, "禁止退回：" + "；".join(preview["blockers"]))
     if not hmac.compare_digest(preview["preview_fingerprint"].encode(), payload.preview_fingerprint.encode()):
         raise HTTPException(409, "排期或关联证据已变化，请重新预演")
-    batch = db.scalar(select(CartonImportBatch).where(CartonImportBatch.id == batch_id,
-                                                    CartonImportBatch.factory_id == factory))
     original = core.import_batch_out(batch).model_dump(mode="json")
     original["parse_summary"] = json.loads(batch.parse_summary_json)
     from app.schemas.carton_procurement import CartonExceptionOut

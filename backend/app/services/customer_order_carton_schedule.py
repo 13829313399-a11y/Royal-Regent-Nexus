@@ -76,13 +76,13 @@ def authorize_sales(db, user, factory):
     ensure_permission_for_departments(db, user, permission, factory, departments)
 
 
-def parse_business_schedule(filename, content):
+def parse_business_schedule(filename, content, factory_id=''):
     # Decryption, Excel expansion and parsing stay inside the bounded worker.
     from app.services.customer_order_buzzbee import _decrypt_schedule
     from app.services.carton_procurement_imports import parse_carton_file
     if Path(filename).suffix.lower() == ".xlsx":
         content, _ = _decrypt_schedule(content)
-    parsed = parse_carton_file("WEEKLY_SCHEDULE", filename, content)
+    parsed = parse_carton_file("WEEKLY_SCHEDULE", filename, content, factory_id)
     rows = parsed.get("rows", [])
     if not rows or any(row.get("template") != "unified-item" for row in rows):
         raise ValueError("自动同步需要可识别合同、货号的统一 ITEM 排期；请使用业务统一排期文件")
@@ -97,7 +97,9 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
     byte_limit = carton.import_byte_limit("WEEKLY_SCHEDULE")
     if len(content) > byte_limit:
         raise HTTPException(413, f"导入文件不能超过 {byte_limit // (1024 * 1024)} MB")
-    parsed = await run_order_job(parse_business_schedule, filename, content, db=db)
+    parsed = await run_order_job(parse_business_schedule, filename, content, factory, db=db)
+    if parsed.get("huakang_b_format"):
+        raise HTTPException(422, "华康 B 多客定稿请在客户订单中心打开「同步华康 B 排期」，核对客户归属后发布")
     from app.services.carton_procurement_imports import weekly_schedule_parser_version
     parser_version = weekly_schedule_parser_version(parsed, {"business_customer_code": customer_code})
     semantic_sha256 = sha256(json.dumps([parser_version, parsed],

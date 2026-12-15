@@ -1,8 +1,24 @@
-import { reactive, type Component } from 'vue'
+import { defineComponent, reactive, type Component } from 'vue'
+import { createPinia } from 'pinia'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import CartonProcurementView from '../CartonProcurementView.vue'
-import { buildBusinessOrderAlerts } from '@/features/carton-procurement/businessAlerts'
+import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
+import { cartonStocktakeApi } from '@/api/cartonStocktake'
+import { cartonQuickAssetsApi } from '@/api/cartonQuickAssets'
+import { quickAsset } from '@/components/__tests__/cartonQuickAssetFixtures'
+import { guardCartonNavigation } from '@/features/carton-procurement/navigationGuard'
+import * as quickAccess from '@/features/carton-procurement/quickAssets'
+vi.mock('@/components/CartonMaterialsWorkspace.vue', () => ({ default: { template: '<section data-testid="order-materials-entry" />' } }))
+vi.mock('@/components/CartonMaterialsSourceButton.vue', () => ({ default: { template: '<button>订单资料</button>' } }))
+import CartonActionNotice from '@/components/CartonActionNotice.vue'
+import CartonScheduleBatchDialog from '@/components/CartonScheduleBatchDialog.vue'
+import CartonOrderLedgerRow from '@/components/CartonOrderLedgerRow.vue'
+import CartonSpecialRequests from '@/components/CartonSpecialRequests.vue'
+import CartonSpecialOrderActions from '@/components/CartonSpecialOrderActions.vue'
+import CartonPriceCorrectionDialog from '@/components/CartonPriceCorrectionDialog.vue'
+import { buildBusinessOrderAlerts } from '@/features/carton-procurement/__tests__/dashboardAlertFixture'
+import { inventoryMovements } from '@/features/carton-procurement/demoData'
 import { scheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
 import { scheduleDemandSnapshot, scheduleMarkChanges } from '@/features/carton-procurement/scheduleDemand'
 import type { CartonDashboardWorkspace } from '@/api/cartonDashboard'
@@ -11,29 +27,33 @@ import { cartonMasterApi, emptyMaster } from '@/api/cartonMaster'
 import type { CartonImportBatchResponse, CartonImportPreviewRow, CartonScheduleOrderMark } from '@/api/cartonProcurement'
 import type { SplitRecord } from '@/api/cartonOrderSplits'
 import type { WorkEntry } from '@/features/work-center/types'
+import { cartonCustomerResponsibilitiesApi } from '@/api/cartonCustomerResponsibilities'
 import type { PendingSupplierShipments } from '@/api/cartonSupplierPortal'
+import { orderDraftKey, readOrderDraft, writeOrderDraft, type OrderDraft } from '@/features/carton-procurement/orderDraft'
+import { dimensionPreferenceKey } from '@/features/carton-procurement/dimensionPreference'
+import { clearScheduleBatchDraft, writeScheduleBatchDraft } from '@/features/carton-procurement/scheduleBatch'
 import { formatBusinessDateTime } from '@/lib/dateTime'
-import { readScheduleSummary, type ScheduleSummaryRow } from '@/features/carton-procurement/scheduleSummary'
-
-vi.mock('@/components/CartonMaterialsWorkspace.vue', () => ({ default: { template: '<section data-testid="order-materials-entry" />' } }))
-vi.mock('@/components/CartonMaterialsSourceButton.vue', () => ({ default: { template: '<button>订单资料</button>' } }))
-vi.mock('@/features/carton-procurement/scheduleSummary', async importActual => ({
-  ...await importActual<typeof import('@/features/carton-procurement/scheduleSummary')>(),
-  readScheduleSummary: vi.fn(),
-  readScheduleSource: vi.fn(),
-}))
+import { http } from '@/lib/http'
+import * as summaryApi from '@/features/carton-procurement/scheduleSummary'
+import type { SupplierOrderSource } from '@/features/carton-procurement/supplierOrderSource'
 const scheduleMarksApiMock = vi.hoisted(() => ({ get: vi.fn() }))
 vi.mock('@/api/cartonScheduleMarks', () => ({ cartonScheduleMarksApi: scheduleMarksApiMock }))
+
 const movementHistoryApiMock = vi.hoisted(() => ({ list: vi.fn() }))
 vi.mock('@/api/cartonMovementHistory', () => ({ cartonMovementHistoryApi: movementHistoryApiMock }))
+
 vi.mock('@/api/cartonBatchOrders', () => ({ cartonBatchOrdersApi: { append: vi.fn(), template: vi.fn(), preview: vi.fn(), importDemands: vi.fn() } }))
+
 vi.mock('@/api/cartonCustomerResponsibilities', () => ({ emptyResponsibilities: () => ({ can_manage: false, unrestricted: false, own_customer_codes: [], users: [], customers: [] }), cartonCustomerResponsibilitiesApi: { get: vi.fn(async () => ({ can_manage: true, unrestricted: true, own_customer_codes: [], users: [], customers: [] })) } }))
+
 const dashboardMock = vi.hoisted(() => ({ workspace: vi.fn(), context: vi.fn(), batch: vi.fn() }))
 vi.mock('@/api/cartonDashboard', () => ({ cartonDashboardApi: dashboardMock }))
+
 const unifiedApiMock = vi.hoisted(() => ({ ledger: vi.fn(), scheduleDifferences: vi.fn(), list: vi.fn(), selected: vi.fn(), batchAction: vi.fn() }))
 vi.mock('@/api/cartonSpecialRequests', () => ({ cartonSpecialRequestsApi: unifiedApiMock }))
 const deliveryApiMock = vi.hoisted(() => ({ list: vi.fn(), warehouseReceive: vi.fn() }))
 vi.mock('@/api/cartonUnifiedDeliveries', async original => ({ ...await original<typeof import('@/api/cartonUnifiedDeliveries')>(), cartonUnifiedDeliveriesApi: deliveryApiMock }))
+
 const routerReplaceMock = vi.hoisted(() => vi.fn())
 const routerPushMock = vi.hoisted(() => vi.fn())
 const routeState = vi.hoisted(() => ({
@@ -44,7 +64,7 @@ const appStoreMock = vi.hoisted(() => ({
   setActiveFactory: vi.fn(),
 }))
 const authStoreMock = vi.hoisted(() => ({
-  can: vi.fn<(_permission: string, _factory?: string, _department?: string) => boolean>(() => true),
+  can: vi.fn((_permission: string, _factory?: string, _department?: string) => true),
   currentUser: null as { id: string; authorization_version?: number; identity: { employment_epoch: number; effective_context_key?: string } } | null,
   authorizationVersion: 1,
 }))
@@ -66,7 +86,8 @@ const cartonApiMock = vi.hoisted(() => ({
   listOrdersPage: vi.fn(),
   supplierPromiseNotices: vi.fn(),
   acknowledgePromiseNotice: vi.fn(),
-  scheduleOrders: vi.fn(), scheduleEvidence: vi.fn(), reviewScheduleChange: vi.fn(), reviewScheduleChanges: vi.fn(), orderScheduleChanges: vi.fn(),
+  setEffectiveScheduleOrderMarks: vi.fn(), scheduleOrders: vi.fn(), scheduleEvidence: vi.fn(), submittedScheduleOrder: vi.fn(),
+  reviewScheduleChange: vi.fn(), reviewScheduleChanges: vi.fn(), orderScheduleChanges: vi.fn(),
   selectedOrders: vi.fn(),
   listMovements: vi.fn(),
   listInventoryBalances: vi.fn(),
@@ -95,8 +116,6 @@ const cartonApiMock = vi.hoisted(() => ({
   reduceOrder: vi.fn(),
   returnOrder: vi.fn(),
   bulkCancelOrders: vi.fn(),
-  uploadHistoryOrders: vi.fn(),
-  previewHistoryOrders: vi.fn(),
   searchOrderHistoryItems: vi.fn(),
   uploadHistoryInventory: vi.fn(),
   previewHistoryInventory: vi.fn(),
@@ -115,7 +134,6 @@ const cartonApiMock = vi.hoisted(() => ({
   listScheduleOrderMarks: vi.fn(),
   setScheduleOrderMark: vi.fn(),
   setScheduleOrderMarks: vi.fn(),
-  setEffectiveScheduleOrderMarks: vi.fn(),
   listReceipts: vi.fn(),
   uploadWeeklySchedule: vi.fn(),
   uploadInspectionSchedule: vi.fn(),
@@ -128,12 +146,15 @@ const cartonApiMock = vi.hoisted(() => ({
   confirmInventoryPrice: vi.fn(),
   updateException: vi.fn(),
 }))
+
 const positionsMock = vi.hoisted(() => ({ locations: vi.fn(), create: vi.fn(), transfer: vi.fn() }))
 vi.mock('@/api/cartonPositions', () => ({ cartonPositionsApi: positionsMock }))
+
 vi.mock('@/api/cartonProcurement', () => ({
   cartonProcurementApi: cartonApiMock,
 }))
 vi.mock('@/api/system', () => ({ systemApi: systemApiMock }))
+
 vi.mock('vue-router', () => ({
   onBeforeRouteLeave: vi.fn(),
   onBeforeRouteUpdate: vi.fn(),
@@ -145,18 +166,22 @@ vi.mock('vue-router', () => ({
   useRoute: () => routeState,
   useRouter: () => ({ replace: routerReplaceMock, push: routerPushMock }),
 }))
+
 vi.mock('@/stores/app', () => ({
   useAppStore: () => appStoreMock,
 }))
+
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => authStoreState,
 }))
+
 const usageGuideStub = {
   name: 'CartonUsageGuideStub',
   props: ['factoryName', 'canReviewSupplierDeliveries'],
   emits: ['close', 'navigate'],
   template: '<section data-testid="carton-usage-guide" />',
 }
+
 // Existing business fixtures now cross the dedicated dashboard transport boundary.
 // Production query/aggregation correctness is covered by backend dashboard tests.
 async function dashboardFixture(factory: string, filters: { customer?: string; search?: string; status?: string; kind?: string; offset?: number; limit?: number } = {}) {
@@ -203,6 +228,7 @@ async function dashboardFixture(factory: string, filters: { customer?: string; s
     priority_exceptions: exceptions.slice(0, 3), pending_splits: [], pending_split_count: 0 }
   return { result, all, orders, customers, batches, marks, match }
 }
+
 enableAutoUnmount(afterEach)
 
 function mountView(tab?: string, extraStubs: Record<string, boolean | Component> = {}, inventoryClosing = true, factory = 'huaxing') {
@@ -219,8 +245,6 @@ function mountView(tab?: string, extraStubs: Record<string, boolean | Component>
         CartonSupplierReceiving: true,
         CartonSupplierChangeTasks: true,
         CartonSpecialRequests: true,
-        CartonOrderReceiptDialog: true,
-        CartonOrderBatchActionDialog: true,
         CartonMarkAssetLibrary: true,
         CartonFeedbackCenter: true,
         PopoverPortal: { template: '<slot />' },
@@ -238,19 +262,6 @@ function findButton(wrapper: Pick<ReturnType<typeof mountView>, 'findAll'>, labe
   return button
 }
 
-async function scheduleCustomerList(wrapper: ReturnType<typeof mountView>) {
-  const toggle = wrapper.get('[aria-label="选择排期客户"]')
-  if (toggle.attributes('aria-expanded') !== 'true') await toggle.trigger('click')
-  await flushPromises()
-  return wrapper.get('[role="listbox"]')
-}
-
-async function chooseScheduleCustomer(wrapper: ReturnType<typeof mountView>, label: string) {
-  const list = await scheduleCustomerList(wrapper)
-  await list.findAll('[role="option"]').find(option => option.text() === label)!.trigger('click')
-  await flushPromises()
-}
-
 async function openNewRegularOrder(wrapper: ReturnType<typeof mountView>) {
   await wrapper.get('[aria-label="新建订单"]').trigger('click')
   await flushPromises()
@@ -258,6 +269,7 @@ async function openNewRegularOrder(wrapper: ReturnType<typeof mountView>) {
   if (regular.exists()) await regular.trigger('click')
   await flushPromises()
 }
+
 // Explicitly select and enter a full arrival for legacy receipt scenarios.
 async function fillAllManualReceiptPapers(wrapper: ReturnType<typeof mountView>, price = '2.5') {
   const dialog = wrapper.get('[role="dialog"]')
@@ -294,7 +306,6 @@ async function selectQuantityTab(wrapper: any, orderNo: string, tab: 'append' | 
   expect(button.attributes('disabled')).toBeUndefined()
   if (button.attributes('aria-pressed') !== 'true') await button.trigger('click')
 }
-
 function businessDateOffset(days: number) {
   const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
   const part = (kind: string) => parts.find(item => item.type === kind)!.value
@@ -355,7 +366,7 @@ function orderFixture(orderNo: string, dueDate: string, status = 'CONFIRMED') {
   }
 }
 
-function mockReceiptWorkspace<T extends Pick<CartonOrderResponse, 'id' | 'factory_id' | 'customer_code' | 'order_no' | 'status'>>(orders: T[]) {
+function mockReceiptWorkspace<T extends { order_no: string }>(orders: T[]) {
   cartonApiMock.listCustomers.mockResolvedValue([{ factory_id: 'huaxing', customer_code: 'DICKIE', customer_name: 'Dickie', status: 'ACTIVE' }])
   cartonApiMock.listOrders.mockResolvedValue(orders)
   cartonApiMock.listMovements.mockResolvedValue([])
@@ -377,6 +388,8 @@ function splitLedgerFixture(status: SplitRecord['status'] = 'ACTIVE') {
         stock: [{ location_id: 'LOC-SPLIT', expected_position_revision: 1, quantity: '10' }] }] }] }
   return { ...order, split_records: [plan] }
 }
+
+
 
 function pendingScheduleFixture(contractNo: string, sourceRow = 4, overrides: Partial<CartonImportPreviewRow> = {}): CartonImportPreviewRow {
   return { template: 'unified-item', source_sheet: 'ITEM表', source_row: sourceRow, order_type: '正单',
@@ -404,6 +417,25 @@ function mockWeeklySchedule(rows: CartonImportPreviewRow[]) {
   return batch
 }
 
+function mountCurrentScheduleSource(source: CartonImportPreviewRow) {
+  const point = { batch_id: 'BATCH-ORDER-ACTIONS', source_sheet: source.source_sheet, source_row: source.source_row }
+  const read = vi.spyOn(summaryApi, 'readScheduleSource').mockResolvedValue({ row: source, filename: '有效排期.xlsx' })
+  const current = defineComponent({
+    props: { singleDraftLabel: String },
+    emits: ['order', 'linked', 'resumeSingle'],
+    setup(_, { emit }) {
+      return {
+        open: () => emit('order', { ...point, customer_code: 'DICKIE', can_order: true }),
+        openNext: () => emit('order', { ...point, source_row: (point.source_row ?? 0) + 1, customer_code: 'DICKIE', can_order: true }),
+        linked: (orderNo: string) => emit('linked', orderNo),
+      }
+    },
+    template: '<div><button @click="open">从当前汇总下单</button><button @click="openNext">打开另一条排期</button><button v-if="singleDraftLabel" @click="$emit(\'resumeSingle\')">{{ singleDraftLabel }}</button><button @click="linked(\'DETAIL-A\')">查看采购单 A</button><button @click="linked(\'DETAIL-B\')">查看采购单 B</button></div>',
+  })
+  return { view: mountView('weekly-check', { CartonScheduleSummary: current, Teleport: true }), read }
+}
+
+import type { ScheduleSummaryRow } from '@/features/carton-procurement/scheduleSummary'
 function summaryRow(source: CartonImportPreviewRow, overrides: Partial<ScheduleSummaryRow> = {}): ScheduleSummaryRow {
   return {
     factory_id: 'huaxing', batch_id: 'BATCH-ORDER-ACTIONS', filename: '业务排期.xlsx',
@@ -418,29 +450,11 @@ function summaryRow(source: CartonImportPreviewRow, overrides: Partial<ScheduleS
 
 function summaryPage(...items: ScheduleSummaryRow[]) {
   const count = (key: ScheduleSummaryRow['queue']) => items.filter(row => row.queue === key).length
-  return { items, counts: { ALL: items.length, ATTENTION: count('ATTENTION'), DATA_ISSUE: count('DATA_ISSUE'),
+  return { items, counts: { ALL: items.length, ATTENTION: count('ATTENTION'),
     ORDERED: count('ORDERED'), FUTURE: count('FUTURE') }, customers: [{ code: 'DICKIE', name: 'Dickie' }], version: 'test-version' }
 }
 
-async function openWeeklyHistory(view: ReturnType<typeof mountView>, filename?: string) {
-  await findButton(view, '核对历史').trigger('click')
-  await flushPromises()
-  const open = view.get('[aria-label="核对历史批次"]').findAll('button').find(button =>
-    button.text() === '查看结果' && (!filename || button.element.closest('[role="group"]')?.getAttribute('aria-label') === filename))
-  if (!open) throw new Error('找不到历史排期 ' + (filename ?? ''))
-  await open.trigger('click')
-  await flushPromises()
-}
-
-async function mountWeeklyBatch(stubs: Parameters<typeof mountView>[1] = {}, factory = 'huaxing') {
-  const view = mountView('weekly-check', stubs, true, factory)
-  await flushPromises()
-  await openWeeklyHistory(view)
-  return view
-}
-
 function setupCartonWorkspace() {
-
   // Reka scrolls the highlighted option into view. jsdom has no layout API for this.
   const needsScrollIntoView = typeof HTMLElement.prototype.scrollIntoView !== 'function'
   beforeAll(() => {
@@ -449,10 +463,10 @@ function setupCartonWorkspace() {
   afterAll(() => {
     if (needsScrollIntoView) Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
   })
+
   const realMasterGet = cartonMasterApi.get
   beforeEach(() => {
     vi.resetAllMocks()
-    vi.mocked(readScheduleSummary).mockResolvedValue(summaryPage())
     unifiedApiMock.scheduleDifferences.mockResolvedValue({})
     vi.spyOn(cartonMasterApi, 'get').mockImplementation((factory, rulesOnly) => rulesOnly ? Promise.resolve(emptyMaster()) : realMasterGet(factory))
     cartonApiMock.importCustomerOptions.mockResolvedValue([])
@@ -647,11 +661,12 @@ function setupCartonWorkspace() {
 }
 
 export {
-  setupCartonWorkspace, summaryRow, summaryPage, pendingScheduleFixture, scheduleMarksApiMock, cartonApiMock,
-  mountView, mockReceiptWorkspace, orderFixture, businessDateOffset, findButton, authStoreMock,
-  authStoreState, routeState, routerReplaceMock, movementHistoryApiMock, dashboardMock, unifiedApiMock,
-  deliveryApiMock, routerPushMock, workCenterApiMock, supplierPortalApiMock, workCenterStoreState,
-  positionsMock, usageGuideStub, dashboardFixture, openNewRegularOrder, fillAllManualReceiptPapers,
-  clickCalendarDate, openOrderMoreActions, selectQuantityTab, dateOffsetFrom, splitLedgerFixture,
-  mockWeeklySchedule, scheduleCustomerList, chooseScheduleCustomer, openWeeklyHistory, mountWeeklyBatch,
+  scheduleMarksApiMock, movementHistoryApiMock, dashboardMock, unifiedApiMock, deliveryApiMock,
+  routerReplaceMock, routerPushMock, routeState, appStoreMock, authStoreMock,
+  authStoreState, systemApiMock, workCenterApiMock, supplierPortalApiMock, workCenterStoreState,
+  cartonApiMock, positionsMock, usageGuideStub, dashboardFixture, mountView,
+  findButton, openNewRegularOrder, fillAllManualReceiptPapers, clickCalendarDate, openOrderMoreActions,
+  selectQuantityTab, businessDateOffset, dateOffsetFrom, orderFixture, mockReceiptWorkspace,
+  splitLedgerFixture, pendingScheduleFixture, mockWeeklySchedule, mountCurrentScheduleSource, summaryRow,
+  summaryPage, setupCartonWorkspace,
 }

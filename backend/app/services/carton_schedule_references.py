@@ -10,9 +10,9 @@ from app.services.carton_schedule_display_evidence import source_kind
 from app.services.carton_schedule_tracking import identity, legacy_identity, normalized, so_identity
 
 ORDER_EVENTS = {"SCHEDULE_ORDER_LINKED", "SCHEDULE_BATCH_ORDERS_CREATED", "SCHEDULE_ORDER_ANCHORED",
-                "ORDER_SUBMITTED_SUPPLIER", "HISTORY_ORDER_PLACED", "HISTORY_ORDER_IMPORTED"}
+                "ORDER_SUBMITTED_SUPPLIER", "HISTORY_ORDER_PLACED", "HISTORY_ORDER_IMPORTED", "OPENING_PURCHASE_CARRIED", "OPENING_PURCHASE_IMPORTED"}
 WORK_EVENTS = {"SCHEDULE_ORDER_MARK_CHANGED", "SCHEDULE_CHANGE_REVIEWED"}
-ASSET_EVENTS = {"CARTON_ASSET_TARGETS_V1", "CARTON_ASSET_SUPPLIER_TARGETS"}
+ASSET_EVENTS = {"CARTON_ASSET_TARGETS_V1", "CARTON_ASSET_TARGETS_V1_EXTENDED", "CARTON_ASSET_SUPPLIER_TARGETS"}
 EXCEPTION_EVENTS = {"EXCEPTION_STATUS_UPDATED", "EXCEPTION_BULK_STATUS_UPDATED", "EXCEPTION_COMMENT_ADDED"}
 SOURCE_EVENT = "BUSINESS_SCHEDULE_SYNCED"
 MATERIAL_EVENT = "CARTON_MATERIAL_CHANGED"
@@ -238,7 +238,7 @@ def load(read):
         if data is None:
             references.unknown.add("旧操作记录无法核实")
             continue
-        if kind == PURCHASE_EVENT:
+        if kind in {PURCHASE_EVENT, "OPENING_PURCHASE_IMPORTED"}:
             if data.get("order_kind") in (None, "REGULAR"):
                 references.purchase(data.get("customer_code"), data.get("contract_no"), data.get("item_no"),
                                     data.get("customer_po"), "历史采购单留痕")

@@ -2,7 +2,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.db import get_db
-from app.api.carton_procurement import _ensure_permission
+from app.api.carton_procurement_access import _ensure_permission
 from app.services.auth import AuthContext, get_current_user
 from app.schemas.carton_supplier_settlement import SettlementSave, SettlementAction, AcceptanceDateUpdate, ReturnDateUpdate, ReturnDateCorrection, MonthlySettlementAction, MonthlySnapshotAction
 from app.services import carton_supplier_settlement as service
@@ -26,16 +26,33 @@ def monthly_workspace(factory_id: str, period: str = Query(pattern=r"^\d{4}-(0[1
                       currency: str = "CNY", db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
     monthly.require_monthly_read(db, user, factory_id)
     from app.services.carton_price_correction import can_role
-    authorized = monthly.can_submit(user, factory_id)
+    authorized = monthly.can_submit(user, factory_id) and monthly.can_reopen(user, factory_id)
     can_review_prices = can_role(db, user, factory_id, "propose") or can_role(db, user, factory_id, "final")
     db.close()
-    data = monthly.public_workspace(monthly.read_workspace(factory_id, period, currency), external=False, authorized=authorized)
-    return dict(data, can_review_prices=can_review_prices)
+    data = monthly.public_workspace(monthly.read_workspace(factory_id, period, currency), external=False,
+                                    authorized=authorized, actor_id=user.id)
+    return dict(data, can_review_prices=can_review_prices,
+                can_reopen=data["can_reopen"] and monthly.can_reopen(user, factory_id))
 
 
 @router.post("/monthly-settlements/submit", dependencies=[Depends(monthly.whole_month_request)])
 def monthly_submit(payload: MonthlySnapshotAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
     return monthly.snapshot_action(db, user, payload, monthly.SUBMIT_EVENT)
+
+
+@router.post("/monthly-settlements/confirm", dependencies=[Depends(monthly.whole_month_request)])
+def monthly_internal_confirm(payload: MonthlySnapshotAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return monthly.snapshot_action(db, user, payload, monthly.INTERNAL_CONFIRM)
+
+
+@router.post("/monthly-settlements/dispute", dependencies=[Depends(monthly.whole_month_request)])
+def monthly_internal_dispute(payload: MonthlySnapshotAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return monthly.snapshot_action(db, user, payload, monthly.INTERNAL_DISPUTE)
+
+
+@router.post("/monthly-settlements/reopen", dependencies=[Depends(monthly.whole_month_request)])
+def monthly_reopen(payload: MonthlySnapshotAction, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return monthly.snapshot_action(db, user, payload, monthly.REOPEN_EVENT)
 
 
 @router.post("/monthly-settlements/lock")

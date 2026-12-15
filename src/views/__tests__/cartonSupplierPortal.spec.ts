@@ -458,12 +458,41 @@ it('shows the shared monthly summary in the supplier portal without a standalone
   try {
     await w.findAll('button').find(row => row.text() === '月结对账')!.trigger('click'); await flushPromises()
     expect(w.findComponent({ name: 'CartonSettlementOverview' }).exists()).toBe(true)
+    expect(w.find('[aria-label="供应商工作统计"]').exists()).toBe(false)
     expect(w.findAll('button').some(row => row.text().includes('收料单价更正'))).toBe(false)
     expect(w.get('[aria-label="供应商月结子页面"]').text()).toContain('本月对账')
     const panel = w.findComponent({ name: 'CartonSettlementOverview' })
     const version = panel.props('refreshKey') as number
     await w.findAll('button').find(row => row.text() === '刷新')!.trigger('click'); await flushPromises()
     expect(panel.props('refreshKey')).toBe(version + 1)
+  } finally { w.unmount(); routeState.query.settlement_view = undefined }
+})
+it('keeps the authorized supplier month and return anchor once and clears it on leaving the source for the list', async () => {
+  routeState.query.settlement_view = undefined
+  const w = mount(CartonSupplierView, { global: { stubs: { ...guideOptions.global.stubs, CartonSupplierReturns: true, CartonSupplierChangeTasks: true } } })
+  try {
+    await flushPromises()
+    const tab = (label: string) => w.findAll('button').find(row => row.text() === label)!
+    await tab('月结对账').trigger('click'); await flushPromises()
+    const month = () => w.findComponent({ name: 'CartonSettlementOverview' })
+    const returns = () => w.findComponent({ name: 'CartonSupplierReturns' })
+    const context = { sourceKey: 'RETURN:M1', customerKey: 'code:LAB-A02', search: 'RT-A02' }
+    month().vm.$emit('update:period', '2025-10')
+    month().vm.$emit('update:currency', 'HKD')
+    month().vm.$emit('update:search', context.search)
+    month().vm.$emit('open-return', 'not-authorized', 'M1', undefined, context); await flushPromises()
+    expect(returns().exists()).toBe(false)
+    month().vm.$emit('open-return', 'huaxing', 'M1', undefined, context); await flushPromises()
+    expect(returns().props()).toMatchObject({ fromMonthly: true, sourceId: 'M1', factoryId: 'huaxing', search: '' })
+    returns().vm.$emit('return-monthly'); await flushPromises()
+    expect(month().props()).toMatchObject({ selectedFactory: 'huaxing', period: '2025-10', currency: 'HKD', search: 'RT-A02', returnContext: context })
+    month().vm.$emit('return-restored'); await flushPromises()
+    expect(month().props('returnContext')).toBeUndefined()
+    month().vm.$emit('open-return', 'huaxing', 'M1', undefined, context); await flushPromises()
+    returns().vm.$emit('close-source'); await flushPromises()
+    expect(returns().props('fromMonthly')).toBe(false)
+    await tab('本月对账').trigger('click'); await flushPromises()
+    expect(month().props('returnContext')).toBeUndefined()
   } finally { w.unmount(); routeState.query.settlement_view = undefined }
 })
 it('opens supplier payable receipts with the authorized factory list and an independent keyword', async () => {
@@ -511,7 +540,7 @@ beforeEach(() => {
   }))
   unifiedApi.list.mockImplementation(async (factory: string) => {
     await Promise.resolve()
-    const callIndex = api.workspace.mock.calls.findLastIndex(call => call[0] === factory)
+    const callIndex = api.workspace.mock.calls.map(call => call[0]).lastIndexOf(factory)
     const data = await api.workspace.mock.results[callIndex]?.value || fixture()
     return { items: (data.shipments || []).map((formal: PortalWorkspace['shipments'][number]) => ({ ...formal, id: `FORMAL:${formal.id}`, factory_id: factory, formal, special: [], receipts: formal.acceptance_history || [], lines: formal.lines.map(line => ({ ...line, source_kind: 'FORMAL', receivable_quantity: line.receivable_quantity ?? line.quantity })), can_operate: true })), total: data.shipments?.length || 0 }
   })
@@ -655,9 +684,9 @@ describe('combined supplier order ledger', () => {
       expect(wrapper.get<HTMLSelectElement>('[aria-label="供应商订单厂区筛选"]').element.value).toBe('huaxing')
       expect(wrapper.get<HTMLSelectElement>('[aria-label="供应商订单状态筛选"]').element.value).toBe('WAITING_SHIPMENT')
       expect(wrapper.get('tbody').findAll('[data-testid^="supplier-"]')).toHaveLength(3)
-      expect(wrapper.get('[aria-label="查看订单 SP-1 明细"]').exists()).toBe(true)
-      expect(wrapper.get('[aria-label="查看订单 SP-MISC 明细"]').exists()).toBe(true)
-      expect(wrapper.get('[aria-label="查看订单 ORDER-A 明细"]').exists()).toBe(true)
+      expect(wrapper.find('[aria-label="查看订单 SP-1 明细"]').exists()).toBe(true)
+      expect(wrapper.find('[aria-label="查看订单 SP-MISC 明细"]').exists()).toBe(true)
+      expect(wrapper.find('[aria-label="查看订单 ORDER-A 明细"]').exists()).toBe(true)
       expect(wrapper.get('tbody').text()).toContain('待仓库验收')
       expect(wrapper.get<HTMLInputElement>('[aria-label="选择订单 ORDER-A"]').element.checked).toBe(true)
     } finally { wrapper.unmount() }
@@ -682,9 +711,9 @@ describe('combined supplier order ledger', () => {
       await card.trigger('click')
       const rows = wrapper.get('tbody')
       expect(rows.findAll('[data-testid^="supplier-"]')).toHaveLength(3)
-      expect(rows.get('[aria-label="查看订单 ORDER-A 明细"]').exists()).toBe(true)
-      expect(rows.get('[aria-label="查看订单 SP-1 明细"]').exists()).toBe(true)
-      expect(rows.get('[aria-label="查看订单 SP-MISC 明细"]').exists()).toBe(true)
+      expect(rows.find('[aria-label="查看订单 ORDER-A 明细"]').exists()).toBe(true)
+      expect(rows.find('[aria-label="查看订单 SP-1 明细"]').exists()).toBe(true)
+      expect(rows.find('[aria-label="查看订单 SP-MISC 明细"]').exists()).toBe(true)
       expect(rows.text()).not.toContain('SP-GIFT')
       expect(rows.text()).not.toContain('SP-DISPUTED')
       expect(rows.text()).not.toContain('SP-SUPERSEDED')
@@ -948,7 +977,7 @@ describe('late supplier documents use existing warehouse receipts', () => {
     expect(wrapper.text()).not.toContain('关联已入库记录')
     await wrapper.findAll('button').find(button => button.attributes('aria-label') === '显示已处理送货单')!.trigger('click')
     expect(wrapper.text()).toContain('DN-POSTED')
-    expect(wrapper.find('[aria-label="冲销送货单 DN-POSTED 的收料"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="冲销送货单 DN-POSTED 的本次收料"]').exists()).toBe(false)
     expect(api.receive).not.toHaveBeenCalled()
     expect(api.linkReceipt).not.toHaveBeenCalled()
     wrapper.unmount()
@@ -1643,7 +1672,7 @@ describe('supplier batches and document desk', () => {
     const order = fixture().orders[0]!
     const purchase: SupplierDocument = { id: 'ISSUE-1', kind: 'PURCHASE', factory_id: 'huaxing', document_no: 'PO-1',
       document_type: 'INITIAL', date: '2026-09-24', created_at: '2026-09-24T10:00:00', status: '已生成',
-      replenishment: false, export_count: 0, orders: [order],
+      replenishment: false, export_count: 0, orders: [{ ...order, order_kind: order.order_kind === 'WORKSHOP_MISC' ? 'MISC' : order.order_kind }],
       lines: order.lines.map(line => ({ ...line, order_no: order.order_no, quantity: line.required_quantity, change_quantity: line.required_quantity })),
       supplier_acceptance: { status: 'ACCEPTED', label: '供应商已接单', total_line_count: 2, accepted_line_count: 2 } }
     const special = (order_kind: 'SAMPLE' | 'MISC'): SupplierDocument => ({
@@ -1705,7 +1734,7 @@ describe('supplier batches and document desk', () => {
       id: order.issue_id, kind: 'PURCHASE', factory_id, document_no: order.document_no,
       document_type: delta === '0' ? 'ADJUSTMENT' : 'INITIAL', date: '2026-09-24', created_at: '2026-09-24T10:00:00',
       status: '已生成', replenishment: false, export_count: 1, order_import_export_count: 0,
-      orders: [order], lines: order.lines.map(line => ({
+      orders: [{ ...order, order_kind: order.order_kind === 'WORKSHOP_MISC' ? 'MISC' : order.order_kind }], lines: order.lines.map(line => ({
         ...line, order_no: order.order_no, quantity: line.required_quantity, change_quantity: delta,
       })),
     })
@@ -1824,7 +1853,7 @@ describe('supplier batches and document desk', () => {
       id: 'BATCH-A', kind: 'PURCHASE', factory_id: 'huaxing', document_no: 'CG-MERGED',
       document_type: 'INITIAL', date: '2026-09-25', created_at: '2026-09-25T10:00:00',
       status: '已生成', replenishment: false, export_count: 0, order_import_export_count: 0,
-      orders: data.orders,
+      orders: data.orders.map(order => ({ ...order, order_kind: order.order_kind === 'WORKSHOP_MISC' ? 'MISC' : order.order_kind })),
       source_documents: data.orders.map(order => ({ id: order.issue_id, document_no: order.document_no, order_no: order.order_no })),
       lines: data.orders.flatMap(order => order.lines.map(line => ({
         ...line, order_no: order.order_no, quantity: line.required_quantity, change_quantity: line.required_quantity,
@@ -1898,7 +1927,7 @@ describe('supplier batches and document desk', () => {
     const purchase: SupplierDocument = {
       id: task.source_id, kind: 'PURCHASE', factory_id: task.factory_id, document_no: task.document_no,
       document_type: 'INITIAL', date: '2026-09-24', created_at: '2026-09-24T10:00:00', status: '已生成',
-      replenishment: false, export_count: 1, order_import_export_count: 0, orders: [order],
+      replenishment: false, export_count: 1, order_import_export_count: 0, orders: [{ ...order, order_kind: order.order_kind === 'WORKSHOP_MISC' ? 'MISC' : order.order_kind }],
       lines: order.lines.map(line => ({ ...line, order_no: order.order_no, quantity: line.required_quantity, change_quantity: line.required_quantity })),
       supplier_acceptance: { status: 'ACCEPTED', label: '供应商已接单', accepted_line_count: 2, total_line_count: 2 },
     }
@@ -2397,14 +2426,14 @@ describe('internal supplier collaboration', () => {
     api.workspace.mockResolvedValue(data)
     const wrapper = mount(CartonSupplierReceiving, options); await flushPromises()
     await wrapper.findAll('button').find(button => button.attributes('aria-label') === '显示已处理送货单')!.trigger('click')
-    await wrapper.get('[aria-label="冲销送货单 DN-A 的收料"]').trigger('click')
+    await wrapper.get('[aria-label="冲销送货单 DN-A 的本次收料"]').trigger('click')
     expect(wrapper.emitted('reverse')).toEqual([['CTR-POSTED']])
     expect(api.receive).not.toHaveBeenCalled()
     wrapper.unmount()
     can.mockImplementation(permission => permission === 'carton_procurement:read')
     const readOnly = mount(CartonSupplierReceiving, options); await flushPromises()
     await readOnly.findAll('button').find(button => button.attributes('aria-label') === '显示已处理送货单')!.trigger('click')
-    expect(readOnly.find('[aria-label="冲销送货单 DN-A 的收料"]').exists()).toBe(false)
+    expect(readOnly.find('[aria-label="冲销送货单 DN-A 的本次收料"]').exists()).toBe(false)
     readOnly.unmount()
   })
   it('requires a reason before correcting reversed receipt and carries it with the original note', async () => {

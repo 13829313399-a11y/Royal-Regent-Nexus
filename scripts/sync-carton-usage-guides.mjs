@@ -28,6 +28,9 @@ function render(title, introduction, image, sections, checklist) {
     output.push('**完成后检查：** ' + section.result, '', '**操作时留意：**', '')
     section.reminders.forEach(reminder => output.push('- ' + reminder))
     output.push('')
+    if (section.id === 'monthly' || section.id === 'supplier-monthly') {
+      output.push('**异议提醒**　微信沟通后可以直接核对并确认，无需补录异议。已在系统提交异议时，点「查看异议并核对」先看提醒。点「前往核对」查明细，核实后点「已核实，确认全月对账」发起新版，核对说明选填。详见[异议核对与重新确认](纸箱月结与供应商对账方案.md#异议核对与重新确认)。', '')
+    }
     for (const frame of section.images ?? []) {
       output.push('![' + frame.alt + '](' + frame.src.replace('/carton-guide/', '../../public/carton-guide/') + ')', '', frame.caption, '')
     }
@@ -40,10 +43,10 @@ function render(title, introduction, image, sections, checklist) {
 
 const documents = [
   ['纸箱模块使用教程.md', render('纸箱模块使用教程',
-    '从每天日常工作开始，跟着图中的红框编号找入口。月底按清待核价 → 核实退货和贷项/退款 → 核对并提交或导出全月对账 → 内部成本核对并由主管锁账。页面顶部「使用教程」提供搜索、直达和打印。供应商请看[供应商协同使用教程](纸箱供应商协同使用教程.md)。',
+    '从每天日常工作开始，跟着图中的红框编号找入口。月底核实单价、退货贷项和退款，再由仓库主管与东康授权人员分别确认全月对账，双方均可先确认。内部成本锁账单独办理。页面顶部「使用教程」提供搜索、直达和打印。供应商请看[供应商协同使用教程](纸箱供应商协同使用教程.md)。',
     cartonWarehouseWorkflow.src.replace('/carton-guide/', ''), cartonGuideSections, cartonDailyChecklist)],
   ['纸箱供应商协同使用教程.md', render('纸箱供应商协同使用教程',
-    '先选目的厂区，按当前采购版本接单，登记真实发货后查仓库验收。月底核对送退货、退款和应结金额，按权限确认仓库提交的版本或提交异议。页面右上角「使用教程」提供搜索、直达和打印。仓管请看[纸箱模块使用教程](纸箱模块使用教程.md)。',
+    '先选目的厂区，按当前采购版本接单，登记真实发货后查仓库验收。月底核对送退货、退款和应结金额。东康授权人员和仓库主管均可先确认，另一方核实后确认或提出异议。页面右上角「使用教程」提供搜索、直达和打印。仓管请看[纸箱模块使用教程](纸箱模块使用教程.md)。',
     cartonSupplierWorkflow.src.replace('/carton-guide/', ''), cartonSupplierGuideSections, cartonSupplierChecklist)],
 ]
 for (const [name, content] of documents) {

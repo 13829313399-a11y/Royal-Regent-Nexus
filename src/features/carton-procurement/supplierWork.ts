@@ -15,9 +15,6 @@ export function specialSupplierAccepted(order: SpecialRequest) {
 export function specialSupplierNeedsAcceptance(order: SpecialRequest) {
   return specialSupplierActive(order) && !specialSupplierAccepted(order)
 }
-export function specialSupplierCanPromise(order: SpecialRequest) {
-  return specialSupplierActive(order) && Boolean(order.current_version_id) && !specialSupplierOrigin(order)
-}
 export function specialSupplierPromise(order: SpecialRequest) {
   return specialSupplierAccepted(order) ? order.supplier_confirmation?.promised_date || order.promised_date || '' : ''
 }
@@ -45,11 +42,12 @@ export function awaitsWarehouseReceipt(shipment: PortalShipment) {
     || shipment.status === 'RECEIPT_REVERSED' || shipment.status === 'SENT')
 }
 
-export function supplierWorkCounts(orders: PortalOrder[], shipments: PortalShipment[], special: SpecialRequest[] = []) {
+export function supplierWorkCounts(orders: PortalOrder[], shipments: PortalShipment[]) {
   const active = orders.filter(order => !order.awaiting_issue && ['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED'].includes(order.status))
   return {
-    acceptance: active.filter(order => order.lines.some(line => Number(line.required_quantity) > 0 && !line.accepted)).length + special.filter(specialSupplierNeedsAcceptance).length,
-    shipment: active.filter(regularAwaitingShipment).length + special.filter(specialAwaitingShipment).length,
+    acceptance: active.filter(order => (!order.opening_cutoff || order.lines.some(line => line.accepted))
+      && order.lines.some(line => Number(line.required_quantity) > 0 && !line.accepted)).length,
+    shipment: active.filter(regularAwaitingShipment).length,
     receipt: shipments.filter(awaitsWarehouseReceipt).length,
   }
 }

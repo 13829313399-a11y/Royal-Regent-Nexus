@@ -190,7 +190,7 @@ def legacy_origin_access(db, user, asset, supplier=None):
         visible = portal._supplier_mark_assets(db, user, asset.factory_id, asset_ids=[asset.id])
         if not visible:
             raise HTTPException(404, '历史原件未向本供应商开放')
-        bindings = {link.order_id for link in asset.order_bindings}
+        bindings = {link.order_id for link in asset.order_bindings} | targets.opening_purchase_order_ids(db, asset)
         if asset.bound_order_id:
             bindings.add(asset.bound_order_id)
         special = sharing.current(db, asset).get('special_orders', [])

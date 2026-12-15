@@ -7,7 +7,7 @@ from sqlalchemy import select, func, or_
 from app.models.carton_procurement import CartonAuditEvent, CartonReceipt, CartonReceiptLine
 from app.models.carton_supplier_portal import SupplierShipment
 from app.models.carton_special_requests import UnifiedDelivery, SpecialShipment, SpecialShipmentLine, SpecialReceiptLink
-from app.schemas import carton_special_requests as ss, carton_supplier_portal as ps
+from app.schemas import carton_supplier_portal as ps
 from app.services import carton_special_requests as special, carton_supplier_portal as portal
 from app.services.carton_source_links import delivery_children, delivery_extensions
 
@@ -148,13 +148,7 @@ def project(db, user, factory, identifier, *, external=False, read_only_all=Fals
         CartonAuditEvent.entity_id == identifier, CartonAuditEvent.event_type == 'SUPPLIER_DELIVERY_IMPORTED'))
     source_file = json.loads(imported.detail_json).get('source_file', {}) if imported else {}
     formal_allowed = bool(formal and (external or (formal.id in inputs["allowed"] if inputs is not None else portal.visible_shipment(db, user, formal))))
-    formal_pending = bool(formal_out and (
-        formal_out.get("requires_correction") or any(
-            Decimal(str(line.get("receivable_quantity", line.get("remaining_quantity")) or 0)) > 0
-            for line in formal_out["lines"])))
-    special_allowed = any(item["continuation"] if external else item["permissions"]["can_receive"] for item in output)
-    can_operate = (identifier.startswith("FORMAL:") and formal_allowed) or (
-        special_allowed or (formal_allowed and formal_pending))
+    can_operate = identifier.startswith("FORMAL:") and formal_allowed
     return {"id": identifier, "factory_id": factory, "delivery_note_no": note, "delivery_date": day, "created_at": created,
         "source_filename": source_file.get('filename', ''), "source_sha256": source_file.get('sha256', ''),
         "formal": formal_out, "special": output, "lines": papers, "receipts": receipts,
@@ -285,8 +279,6 @@ def dispatch(db, user, payload, *, commit=True, source=None, unmatched_lines=Non
             if previous.event_type != "CARTON_DELIVERY_DISPATCHED" or detail.get("fingerprint") != digest:
                 raise HTTPException(409, "此提交标识已用于其他送货内容")
             return project(db, user, payload.factory_id, detail["delivery_id"], external=True)
-        if payload.special_requests:
-            return dispatch_continuation(db, user, vendor, payload, digest, extras, evidence, commit=commit)
         shipment = portal.create_shipment(db, user, ps.ShipmentCreate(factory_id=payload.factory_id,
             request_id=payload.request_id, delivery_note_no=payload.delivery_note_no, delivery_date=payload.delivery_date,
             lines=payload.formal_lines, unmatched_lines=extras), commit=False, source=evidence)
@@ -302,71 +294,17 @@ def dispatch(db, user, payload, *, commit=True, source=None, unmatched_lines=Non
         db.rollback(); raise
 
 
-def dispatch_continuation(db, user, vendor, payload, digest, extras, evidence, *, commit):
-    from app.services.carton_supplier_evidence_guard import ensure_evidence_open
-
-    factory = payload.factory_id
-    note = payload.delivery_note_no
-    ensure_evidence_open(db, factory, vendor.id, payload.delivery_date)
-    for model in (UnifiedDelivery, SupplierShipment, SpecialShipment, CartonReceipt):
-        if db.scalar(select(model.id).where(model.factory_id == factory, model.supplier_id == vendor.id,
-                                            model.delivery_note_no == note).limit(1)):
-            raise HTTPException(409, "供应商原送货单号已登记，请核对原单")
-    formal_id = ""
-    if payload.formal_lines or extras:
-        formal = portal.create_shipment(db, user, ps.ShipmentCreate(factory_id=factory,
-            request_id=child_key(payload.request_id, "FORMAL"), delivery_note_no=note,
-            delivery_date=payload.delivery_date, lines=payload.formal_lines, unmatched_lines=extras),
-            commit=False, source=evidence)
-        formal_id = formal["id"]
-    special_ids = []
-    for item in payload.special_requests:
-        result = special.ship(db, user, item.id, ss.Ship(factory_id=factory,
-            request_id=child_key(payload.request_id, item.id), expected_revision=item.expected_revision,
-            version_id=item.version_id, delivery_note_no=note, delivery_date=payload.delivery_date, lines=item.lines),
-            commit=False, allow_shared_note=True, source=evidence)
-        special_ids.append(next(shipment["id"] for shipment in result["shipments"] if shipment["delivery_note_no"] == note))
-    group = UnifiedDelivery(id=special.uid("CUD-"), factory_id=factory, supplier_id=vendor.id,
-        delivery_note_no=note, delivery_date=payload.delivery_date.isoformat(),
-        children_json=special.pack({"formal_id": formal_id, "special_ids": special_ids}), request_key=payload.request_id,
-        fingerprint=digest, created_by=user.id, created_at=special.core.now_text())
-    db.add(group)
-    db.flush()
-    if evidence:
-        special.core._audit(db, user, factory, "SUPPLIER_DELIVERY_IMPORTED", "carton_unified_delivery",
-                            group.id, {"source_file": evidence, "registration_mode": "SHIPMENT"})
-        db.flush()
-    result = project(db, user, factory, group.id, external=True)
-    if commit:
-        db.commit()
-    return result
-
-
 def receive(db, user, identifier, payload):
     try:
         user = special.locked_actor(db, user, payload.factory_id)
-        formal, shipments, _, _, _ = descriptors(db, user, payload.factory_id, identifier)
+        formal, _, _, _, _ = descriptors(db, user, payload.factory_id, identifier)
         digest, saved = special.replay(db, user, payload, "UNIFIED_RECEIVE", identifier)
         if saved: return saved
-        available = {shipment.id: shipment for shipment in shipments}
-        for item in payload.special:
-            shipment = available.get(item.shipment_id)
-            if shipment is None or shipment.request_id != item.request_id:
-                raise HTTPException(422, "样板或杂单明细不属于此原送货单")
-            request = special.access(db, user, payload.factory_id, item.request_id, receiving=True)
-            special.require_continuation(db, request)
-        if payload.formal:
-            if formal is None: raise HTTPException(422, "此送货单没有采购订单明细")
-            portal.receive_shipment(db, user, formal.id, ps.ShipmentReceive(factory_id=payload.factory_id,
-                request_id=child_key(payload.request_id, "FORMAL"), acceptance_date=payload.acceptance_date,
-                **payload.formal.model_dump()), commit=False, delivery_group_id=identifier)
-        for item in payload.special:
-            shipment = available[item.shipment_id]
-            special.receive(db, user, shipment.request_id, shipment.id, ss.Receive(factory_id=payload.factory_id,
-                request_id=child_key(payload.request_id, shipment.id), expected_revision=item.expected_revision,
-                acceptance_date=payload.acceptance_date, lines=item.lines, received_kind=item.received_kind,
-                workshop_id=item.workshop_id, requester_name=item.requester_name,
-                remaining_action=item.remaining_action, close_reason=item.close_reason), commit=False)
+        if not identifier.startswith("FORMAL:"):
+            raise HTTPException(409, "旧送货单仅供查证，请从当前订单与送货单办理")
+        portal.receive_shipment(db, user, formal.id, ps.ShipmentReceive(factory_id=payload.factory_id,
+            request_id=child_key(payload.request_id, "FORMAL"), acceptance_date=payload.acceptance_date,
+            **payload.formal.model_dump()), commit=False)
         result = project(db, user, payload.factory_id, identifier)
         event = special.core._audit(db, user, payload.factory_id, "UNIFIED_RECEIVED", "carton_unified_delivery", identifier,
             {"fingerprint": digest, "request_id": payload.request_id, "response": result})
@@ -381,14 +319,12 @@ def reopen_shortfall(db, user, identifier, payload):
     from app.services import carton_delivery_reopening as reopening
     try:
         user = special.locked_actor(db, user, payload.factory_id)
-        formal, shipments, _, _, _ = descriptors(db, user, payload.factory_id, identifier)
+        formal, _, _, _, _ = descriptors(db, user, payload.factory_id, identifier)
         digest, saved = special.replay(db, user, payload, "UNIFIED_REOPEN_SHORTFALL", identifier)
         if saved: return saved
-        if not identifier.startswith("FORMAL:") or payload.special:
+        if not identifier.startswith("FORMAL:"):
             raise HTTPException(409, "历史送货单仅供追溯")
-        if payload.formal:
-            if formal is None: raise HTTPException(422, "此原单没有普通采购明细")
-            reopening.formal(db, user, formal, payload.formal, payload.reason)
+        reopening.formal(db, user, formal, payload.formal, payload.reason)
         result = project(db, user, payload.factory_id, identifier)
         event = special.core._audit(db, user, payload.factory_id, "UNIFIED_CLOSURE_REOPENED", "carton_unified_delivery", identifier,
             {"fingerprint": digest, "request_id": payload.request_id, "response": result})

@@ -1,0 +1,240 @@
+from io import BytesIO
+from time import sleep
+
+import pytest
+from fastapi import HTTPException
+from openpyxl import Workbook
+
+from test_molding_sample_api import login_as, make_client
+from test_carton_procurement_api import _order_payload
+
+BASE = "/api/carton-procurement"
+B = BASE + "/huakang-b-schedule"
+FACTORY = {"factory_id": "huakang-b"}
+HEADERS = ("客出单日期", "订单类型", "Contract No.", "SO#/Reference", "P/O#:", "客名", "产品编号",
+           "數量", "装箱", "验货日期", "客要求走货期", "子货号", "包装版本（原表）", "验货状态",
+           "走货状态", "取消单余数", "来源工作表", "原表行号")
+
+
+def row(name, contract, *, kind="正单", quantity=60, suffix="-X", cancel_balance=None):
+    return ("2026-12-03", kind, contract, "SO-" + contract, "PO-" + contract, name, "ROOT",
+            quantity, 6, "2026-12-03T00:00:00+00:00", "2026-12-10T00:00:00+00:00",
+            "ROOT" + suffix, "X", "", "", (quantity if cancel_balance is None else cancel_balance) if kind == "取消单" else "", "测试源", 12)
+
+
+def workbook(active, *, inspected=(), cancelled=(), extra=None, last_row=None):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "ITEM表"
+    sheet.append(["统一排期"])
+    sheet.append(["合同基本信息"])
+    sheet.append(HEADERS)
+    sheet.append(["在排订单"])
+    for values in active:
+        sheet.append(values)
+    sheet.append(["已验货（走货另行确认）"])
+    for values in inspected:
+        sheet.append(values)
+    sheet.append(["取消单"])
+    for values in cancelled:
+        sheet.append(values)
+    sheet.append(["已走货订单（待另行确认）"])
+    if last_row:
+        sheet.cell(last_row, 1, "已走货订单（待另行确认）")
+    app = book.create_sheet("原始_华康B已验货")
+    app.append(["追溯附页"])
+    if extra:
+        book.create_sheet(extra).append(["Unknown"])
+    output = BytesIO()
+    book.save(output)
+    return output.getvalue()
+
+
+def start(client, source, origin="warehouse", day="2026-12-03"):
+    started = client.post(B + "/jobs", params={**FACTORY, "origin": origin},
+                          data={"as_of_date": day}, files={"file": ("fixture.xlsx", source)})
+    assert started.status_code == 202, started.text
+    identifier = started.json()["id"]
+    for _ in range(100):
+        found = client.get(B + "/jobs/" + identifier, params=FACTORY)
+        assert found.status_code == 200, found.text
+        if found.json()["status"] != "PROCESSING":
+            assert found.json()["status"] == "READY", found.text
+            return identifier, found.json()["preview"]
+        sleep(.05)
+    pytest.fail("schedule preview worker did not finish")
+
+
+def confirm(client, identifier, preview, expected=200, overrides=None):
+    response = client.post(B + "/jobs/" + identifier + "/confirm", params=FACTORY,
+                           json={"fingerprint": preview["fingerprint"], "overrides": overrides or {}})
+    assert response.status_code == expected, response.text
+    return response.json()
+
+
+def customer(client, code, name):
+    response = client.post(BASE + "/customers", json={**FACTORY, "customer_code": code, "customer_name": name})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def summary(client, **search):
+    response = client.get(BASE + "/schedule-summary", params={**FACTORY, **search})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    counts = result["counts"]
+    assert counts["ALL"] == counts["ATTENTION"] + counts["FUTURE"] + counts["ORDERED"]
+    return result
+
+
+def test_huakang_b_bounds_dates_and_exact_sheet_allowlist():
+    from app.services.carton_procurement_imports import parse_carton_file
+
+    source = workbook([row("Alpha", "A")], inspected=[row("Alpha", str(i)) for i in range(5100)],
+                      cancelled=[row("Alpha", "C", kind="取消单")])
+    result = parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", source, "huakang-b")
+    active, cancelled = result["rows"]
+    assert active["inspection_window"] == "2026-12-03"
+    assert active["source_inspection_window"].endswith("+00:00")
+    assert active["item_no"] == "ROOT-X" and active["source_item_no"] == "ROOT"
+    assert (cancelled["order_type"], cancelled["cancel_balance"]) == ("取消单", "60")
+    assert len(result["huakang_b_history"]) == 5100
+    assert result["huakang_b_history"][0]["source_row"] == 7
+    with pytest.raises(HTTPException, match="仅可用于华康 B"):
+        parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", source, "huakang-a")
+    with pytest.raises(HTTPException, match="8000"):
+        parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", workbook([row("Alpha", "A")], last_row=8001), "huakang-b")
+    with pytest.raises(HTTPException, match="5000"):
+        parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", workbook([row("Alpha", str(i)) for i in range(5001)]), "huakang-b")
+    with pytest.raises(HTTPException, match="原始_陌生"):
+        parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", workbook([row("Alpha", "A")], extra="原始_陌生"), "huakang-b")
+
+
+def test_huakang_b_preview_scopes_customer_batches_and_protects_original(monkeypatch, tmp_path):
+    import test_molding_sample_api
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        from app.services import carton_file_jobs
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        customer(client, "AA", "Alpha")
+        customer(client, "BB", "Beta")
+        original = workbook([row("Alpha", "LIVE"), row("Beta", "BETA", suffix="-Y"),
+                             row("Beta", "SAMPLE", kind="备料单"), row("Alpha", "ASK", kind="确认单"),
+                             row("Unknown", "UNMAPPED"), row("Alias", "AMBIG")])
+        job, plan = start(client, original)
+        assert (plan["customer_count"], plan["unresolved_count"]) == (2, 2)
+        assert summary(client)["counts"]["ALL"] == 0
+        customer(client, "AL1", "Alias")
+        customer(client, "ALIAS", "Other alias target")
+        confirm(client, job, plan, expected=409)
+        jobs, plan = start(client, original, "business")
+        assert {entry["state"] for entry in plan["mapping"]} == {"MAPPED", "AMBIGUOUS", "UNMATCHED"}
+        result = confirm(client, jobs, plan)
+        assert {batch["customer_code"] for batch in result["batches"]} == {"AA", "BB"}
+        assert all(batch["duplicate"] for batch in confirm(client, jobs, plan)["batches"])
+        confirm(client, *start(client, original, day="2026-12-04"), expected=409)
+        assert client.get(B + "/original", params={**FACTORY, "digest": plan["archive_key"]}).content == original
+        records = client.get(B + "/evidence", params={**FACTORY, "origin": "business"}).json()
+        assert records[0]["unresolved_count"] == 2
+        from sqlalchemy import select
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonAuditEvent
+        from app.models.customer_order_ledger import OrderLedgerSource
+        from app.services.carton_schedule_huakang_b import ARCHIVE_EVENT, ARCHIVE_KIND
+        with SessionLocal() as db:
+            archive = db.scalar(select(OrderLedgerSource).where(OrderLedgerSource.kind == ARCHIVE_KIND))
+            private_event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.event_type == ARCHIVE_EVENT))
+        assert client.get(f"/api/customer-order-ledger/sources/{archive.id}", params=FACTORY).status_code == 404
+        assert client.get(f"{BASE}/audit-events/{private_event.id}", params=FACTORY).status_code == 404
+        assert client.get(B + "/original", params={"factory_id": "huakang-a", "digest": plan["archive_key"]}).status_code == 404
+        out = summary(client, search="ROOT")
+        assert {(row["contract_no"], row["item_no"]) for row in out["items"]} == {("LIVE", "ROOT-X"), ("BETA", "ROOT-Y")}
+        assert client.get(BASE + "/schedule-coverage/workspace", params=FACTORY).status_code == 404
+        assert client.get(BASE + "/schedule-coverage/missing/old", params=FACTORY).status_code == 404
+        assert confirm(client, *start(client, workbook([row("Beta", "CURRENT")]), day="2026-12-04"))["batches"]
+        stale_file = workbook([row("Alpha", "NO-PARTIAL"), row("Beta", "STALE")])
+        stale_job, stale_plan = start(client, stale_file)
+        confirm(client, stale_job, stale_plan, expected=409)
+        assert summary(client, search="NO-PARTIAL")["counts"]["ALL"] == 0
+        assert client.get(B + "/original", params={**FACTORY, "digest": stale_plan["archive_key"]}).status_code == 404
+        just_unmatched = workbook([row("Still unassigned", "NO-CUSTOMER")])
+        assert confirm(client, *start(client, just_unmatched))["batches"] == []
+        confirm(client, *start(client, just_unmatched, day="2026-12-04"), expected=409)
+        manual_job, manual_plan = start(client, workbook([row("Review by name", "MANUAL")]), day="2026-12-04")
+        assert manual_plan["customer_count"] == 0
+        selected = {"Review by name": "AA"}
+        path = B + "/jobs/" + manual_job + "/mapping"
+        assert client.post(path, params=FACTORY, json={"overrides": {"Review by name": "INVALID"}}).status_code == 422
+        remapped = client.post(path, params=FACTORY, json={"overrides": selected})
+        assert remapped.status_code == 200, remapped.text
+        assert confirm(client, manual_job, remapped.json(), overrides=selected)["batches"][0]["customer_code"] == "AA"
+        assert summary(client, search="MANUAL")["items"][0]["customer_code"] == "AA"
+        login_as(client, "warehouse_schedule_supervisor")
+        assert client.get(B + "/jobs/" + jobs, params=FACTORY).status_code == 404
+
+
+def test_huakang_b_changes_and_cancellation_leave_purchase_facts(monkeypatch, tmp_path):
+    import test_molding_sample_api
+    monkeypatch.setattr(test_molding_sample_api, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        from app.services import carton_file_jobs
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        customer(client, "AA", "Alpha")
+        first = workbook([row("Alpha", "CANCEL"), row("Alpha", "CHANGE"), row("Alpha", "DONE"), row("Alpha", "DUP")])
+        result = confirm(client, *start(client, first))
+        batch = result["batches"][0]["batch_id"]
+        for contract, number in (("CANCEL", 5), ("CHANGE", 6)):
+            payload = {**_order_payload(), **FACTORY, "customer_name": "Alpha", "customer_code": "AA",
+                       "contract_no": contract, "item_no": "ROOT-X", "customer_po": "PO-" + contract,
+                       "product_order_quantity": "60", "customer_due_date": "2026-12-10",
+                       "schedule_source": {"batch_id": batch, "source_sheet": "ITEM表", "source_row": number}}
+            created = client.post(BASE + "/orders", json=payload)
+            assert created.status_code == 201, created.text
+            order = created.json()
+            released = client.post(f"{BASE}/orders/{order['order_no']}/submit-supplier",
+                                   json={**FACTORY, "expected_revision": order["revision"]})
+            assert released.status_code == 200, released.text
+        duplicates = workbook([row("Alpha", "DUP", quantity=61), row("Alpha", "DUP", quantity=62)])
+        confirm(client, *start(client, duplicates))
+        changed = workbook([row("Alpha", "CHANGE", quantity=72)], inspected=[row("Alpha", "DONE"), row("Alpha", "DUP")],
+                           cancelled=[row("Alpha", "CANCEL", kind="取消单"), row("Alpha", "UNPROVEN", kind="取消单")])
+        confirm(client, *start(client, changed))
+        shown = summary(client)["items"]
+        assert any(entry["contract_no"] == "DUP" and "重号" in entry["label"] for entry in shown)
+        rows = {row["contract_no"]: row for row in shown if row["contract_no"] != "DUP"}
+        assert set(rows) == {"CANCEL", "CHANGE"}
+        assert rows["CANCEL"]["label"] == "退单待核对"
+        assert not rows["CANCEL"]["can_order"]
+        assert rows["CHANGE"]["queue"] == "ATTENTION"
+        assert any(field["field"] == "数量" for field in rows["CHANGE"]["changes"])
+        dashboard = client.get(BASE + "/dashboard/workspace", params=FACTORY)
+        assert dashboard.status_code == 200, dashboard.text
+        assert '"DONE"' not in dashboard.text
+        for entry in rows.values():
+            payload = {**FACTORY, **{field: entry[field] for field in ("batch_id", "source_sheet", "source_row")},
+                       "expected_fingerprint": entry["review_fingerprint"]}
+            unversioned = {**payload, "expected_fingerprint": None}
+            assert client.post(BASE + "/schedule-change-review", json=unversioned).status_code == 409
+            response = client.post(BASE + "/schedule-change-review", json=payload)
+            assert response.status_code == 200, response.text
+        final = {row["contract_no"]: row for row in summary(client)["items"]}
+        assert final["CANCEL"]["queue"] == final["CHANGE"]["queue"] == "ORDERED"
+        balance_only = workbook([], cancelled=[row("Alpha", "CANCEL", kind="取消单", cancel_balance=20)])
+        confirm(client, *start(client, balance_only))
+        again = next(row for row in summary(client)["items"] if row["contract_no"] == "CANCEL")
+        assert again["queue"] == "ATTENTION"
+        assert {"field": "取消单余数", "before": "60", "after": "20"} in again["changes"]
+
+        supervisor = "test_huakang_b_warehouse_supervisor"
+        monkeypatch.setitem(test_molding_sample_api.TEST_USER_SPECS, supervisor,
+                            ("test-hkb-supervisor", "华康 B 测试主管", "position_warehouse_supervisor", "huakang-b", "pmc-warehouse"))
+        login_as(client, supervisor)
+        history_only = workbook([], inspected=[row("Alpha", "DONE")])
+        archived = confirm(client, *start(client, history_only))["batches"][0]
+        assert (archived["row_count"], archived["history_count"]) == (0, 1)
+        from test_carton_schedule_final_closure import preview_request
+        preview, payload = preview_request(client, {"id": archived["batch_id"], **FACTORY})
+        assert not preview["blockers"]
+        assert client.post(f"{BASE}/imports/{archived['batch_id']}/undo", json=payload).status_code == 200
