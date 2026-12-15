@@ -117,7 +117,7 @@ def original(factory_id: str, digest: str = Query(pattern=r"^[a-f0-9]{64}$"), db
     if not allowed(user, factory_id, "order_adjust"):
         raise HTTPException(403, "只有本厂主管可下载跨客户原件")
     source = db.scalar(select(OrderLedgerSource).where(OrderLedgerSource.factory_id == factory_id,
-        OrderLedgerSource.customer_code == service.ARCHIVE_CUSTOMER, OrderLedgerSource.kind == service.ARCHIVE_KIND,
+        OrderLedgerSource.customer_code == service.ARCHIVE_CUSTOMER, OrderLedgerSource.kind.in_(service.ARCHIVE_KINDS),
         OrderLedgerSource.sha256 == digest))
     if source is None or sha256(source.content).hexdigest() != digest:
         raise HTTPException(404, "华康 B 混客原件未留存")

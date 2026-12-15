@@ -87,6 +87,13 @@ def summary(client, **search):
     return result
 
 
+def test_huakang_b_archive_kind_fits_postgresql():
+    from app.models.customer_order_ledger import OrderLedgerSource
+    from app.services.carton_schedule_huakang_b import ARCHIVE_KIND
+
+    assert len(ARCHIVE_KIND) <= OrderLedgerSource.kind.type.length
+
+
 def test_huakang_b_bounds_dates_and_exact_sheet_allowlist():
     from app.services.carton_procurement_imports import parse_carton_file
 
@@ -148,6 +155,16 @@ def test_huakang_b_preview_scopes_customer_batches_and_protects_original(monkeyp
         assert client.get(f"/api/customer-order-ledger/sources/{archive.id}", params=FACTORY).status_code == 404
         assert client.get(f"{BASE}/audit-events/{private_event.id}", params=FACTORY).status_code == 404
         assert client.get(B + "/original", params={"factory_id": "huakang-a", "digest": plan["archive_key"]}).status_code == 404
+        # Simulate a pre-fix SQLite archive. Replays must reuse it and preserve its access boundary.
+        with SessionLocal() as db:
+            db.get(OrderLedgerSource, archive.id).kind = "carton-huakang-b-original"
+            db.commit()
+        assert client.get(f"/api/customer-order-ledger/sources/{archive.id}", params=FACTORY).status_code == 404
+        assert client.get(B + "/original", params={**FACTORY, "digest": plan["archive_key"]}).content == original
+        assert all(batch["duplicate"] for batch in confirm(client, jobs, plan)["batches"])
+        with SessionLocal() as db:
+            assert db.scalars(select(OrderLedgerSource.id).where(
+                OrderLedgerSource.sha256 == plan["archive_key"])).all() == [archive.id]
         out = summary(client, search="ROOT")
         assert {(row["contract_no"], row["item_no"]) for row in out["items"]} == {("LIVE", "ROOT-X"), ("BETA", "ROOT-Y")}
         assert client.get(BASE + "/schedule-coverage/workspace", params=FACTORY).status_code == 404
@@ -232,7 +249,16 @@ def test_huakang_b_changes_and_cancellation_leave_purchase_facts(monkeypatch, tm
                             ("test-hkb-supervisor", "华康 B 测试主管", "position_warehouse_supervisor", "huakang-b", "pmc-warehouse"))
         login_as(client, supervisor)
         history_only = workbook([], inspected=[row("Alpha", "DONE")])
-        archived = confirm(client, *start(client, history_only))["batches"][0]
+        historic_job, historic_plan = start(client, history_only)
+        archived = confirm(client, historic_job, historic_plan)["batches"][0]
+        from sqlalchemy import select
+        from app.db import SessionLocal
+        from app.models.customer_order_ledger import OrderLedgerSource
+        with SessionLocal() as db:
+            record = db.scalars(select(OrderLedgerSource).where(
+                OrderLedgerSource.sha256 == historic_plan["archive_key"])).one()
+            record.kind = "carton-huakang-b-original"
+            db.commit()
         assert (archived["row_count"], archived["history_count"]) == (0, 1)
         from test_carton_schedule_final_closure import preview_request
         preview, payload = preview_request(client, {"id": archived["batch_id"], **FACTORY})
