@@ -2,6 +2,7 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
+from app.schemas.fabric_roll_issues import RollMode
 
 
 class GroupSave(BaseModel):
@@ -27,6 +28,7 @@ class GroupIssueLine(BaseModel):
     original_id: str = Field(min_length=1, max_length=64)
     batch_id: str = Field(min_length=1, max_length=64)
     quantity: str = Field(min_length=1, max_length=32)
+    mode: RollMode | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class GroupIssue(GroupPreview):
@@ -35,6 +37,7 @@ class GroupIssue(GroupPreview):
     token: str = Field(min_length=64, max_length=64)
     confirmed: bool = False
     reason: str = Field(default='', max_length=1000)
+    approval_action: Literal['SUBMIT'] | None = Field(default=None, exclude_if=lambda value: value is None)
     items: list[GroupIssueLine] = Field(min_length=1, max_length=500)
 
 

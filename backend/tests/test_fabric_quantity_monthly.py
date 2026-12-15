@@ -1,3 +1,4 @@
+from fabric_paper_fixtures import paper_requirements
 """All stock entry channels reconcile once, with distinct counterparties/units."""
 import importlib
 from decimal import Decimal
@@ -67,11 +68,11 @@ def test_subcontract_rework_and_raw_returns_balance_by_processor_unit_and_vouche
 
     raw = post(client, payload(client, 'RECEIPT', quantity='30'))
     product = client.post('/api/fabric-warehouse/master', json=master(
-        code='0012', name='返工捆条', data={'category': 'ACCESSORY', 'unit': '条'})).json()
+        code='0012', name='返工捆条', data={'category': 'ACCESSORY', 'unit': '码'})).json()
     processor = submit('/processors', code='JG1', name='返工加工厂', processes=['捆条'])
     day = '2026-07-20'
-    order = submit('/orders', process='捆条', processor_id=processor['id'], business_date=day, due_date=day,
-                   inputs=[dict(id=raw['id'], quantity='10')], outputs=[dict(id=product['id'], quantity='20')])
+    order = submit('/orders', process='捆条', processor_id=processor['id'], business_date=day, due_date=day, source_no='ENG-MONTH',
+                   inputs=[], requirements=paper_requirements(client, [dict(id=raw['id'], quantity='10')]), outputs=[dict(revision=1, id=product['id'], quantity='20')])
 
     def act(kind, target, quantity=None, business_date=day, **fields):
         voucher = uuid4().hex
@@ -95,7 +96,7 @@ def test_subcontract_rework_and_raw_returns_balance_by_processor_unit_and_vouche
         month_report = report(client, month)
         by_party = {r['party_key']: r for r in month_report['summary']}
         inbound = by_party['processor-in:' + processor['id']]
-        assert (inbound['unit'], inbound['net_received'], inbound['subcontract_reworked']) == ('条', received, reworked)
+        assert (inbound['unit'], inbound['net_received'], inbound['subcontract_reworked']) == ('码', received, reworked)
         assert inbound['supplier_returned'] == '0'
         outgoing = by_party['processor-out:' + processor['id']]
         assert (outgoing['unit'], outgoing['net_outbound'], outgoing['subcontract_raw_returned'], outgoing['returned']) == (
@@ -122,15 +123,15 @@ def test_subcontract_rework_and_raw_returns_balance_by_processor_unit_and_vouche
                 assert sum(Decimal(str(row[column].value)) for row in unit_rows) == Decimal(total[expected])
 
     july_order = order_report(client, date_to='2026-07-31')
-    assert {r['unit']: Decimal(r['balance']) for r in july_order['totals']} == {'条': Decimal('17.875'), '码': 23}
+    assert {r['unit']: Decimal(r['balance']) for r in july_order['totals']} == {'码': Decimal('40.875')}
     august = order_report(client, date_from='2026-08-01')
     by_code = {row['id']: row for row in august['details']}
     assert (by_code[rework_void['stock_id']]['mode'], by_code[rework_void['stock_id']]['label']) == ('INBOUND', '委外退厂返工冲销')
     assert (by_code[return_void['stock_id']]['mode'], by_code[return_void['stock_id']]['label']) == ('OUTBOUND', '委外原料退回冲销')
     stock = workspace(client)['stock']
     for row in august['totals']:
-        assert Decimal(row['balance']) == sum(Decimal(b['quantity']) for b in stock if b['unit'] == row['unit']) == 20
-    assert next(r for r in august['rows'] if r['unit'] == '条')['subcontract_order_id'] == order['id']
+        assert Decimal(row['balance']) == sum(Decimal(b['quantity']) for b in stock if b['unit'] == row['unit']) == 40
+    assert next(r for r in august['rows'] if r['item_code'] == '0012')['subcontract_order_id'] == order['id']
 
 
 def test_scanned_return_and_free_replacement_keep_cross_month_receipt_evidence(client):
@@ -303,17 +304,18 @@ def test_return_reversals_update_both_reports_in_their_own_month(client):
     next_month = post(client, payload(client, 'CORRECTION', original_id=replacement['id'], business_date='2026-11-01'))
 
     october = report(client, '2026-10', direction='OUT')
-    assert october['totals'][0]['returned'] == '2' and october['totals'][0]['net_outbound'] == '4'
+    assert october['totals'][0]['returned'] == '0' and october['totals'][0]['net_outbound'] == '6'
     assert {row['id']: Decimal(row['quantity']) for row in october['details'] if row['kind'] == 'RETURN'} == {
-        returned['id']: Decimal(2), same_month['id']: Decimal(-2), replacement['id']: Decimal(2),
+        returned['id']: Decimal(2), same_month['id']: Decimal(-2),
     }
     november = report(client, '2026-11')
-    correction, = november['details']
+    correction, = [row for row in november['details'] if row['correction']]
+    assert {row['id'] for row in november['details']} == {replacement['id'], next_month['id']}
     assert correction['id'] == next_month['id'] and correction['original_id'] == replacement['id']
     assert correction['kind'] == 'RETURN' and correction['correction'] and correction['party_name'] == '车间一'
     assert correction['unit'] == '码' and Decimal(correction['quantity']) == -2
-    assert november['totals'][0]['returned'] == '-2' and november['totals'][0]['net_outbound'] == '2'
-    assert november['totals'][0]['stock_change'] == '-2'
+    assert november['totals'][0]['returned'] == '0' and november['totals'][0]['net_outbound'] == '0'
+    assert november['totals'][0]['stock_change'] == '0'
 
     october_order = order_report(client, date_from='2026-10-01', date_to='2026-10-31')
     assert Decimal(october_order['rows'][0]['balance']) == 46

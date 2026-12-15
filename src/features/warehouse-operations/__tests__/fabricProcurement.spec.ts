@@ -44,12 +44,12 @@ const linkedDetail = {
   id: 'source-1', revision: 1, active: true, evidence: [], warehouse_outstanding_quantity: '3',
   facts: purchaseFacts,
 } as PurchaseDetail
-async function openLinkedPurchase() {
+async function openLinkedPurchase(returnQuery = '') {
   const router = createRouter({ history: createMemoryHistory(), routes: [{
     path: '/receipts', component: Workspace,
     props: route => ({ mode: 'pending', purchaseId: route.query.purchase_id }),
-  }] })
-  await router.push('/receipts?factory=huakang-c&view=pending&purchase_id=source-1')
+  }, { path: '/modules/pmc-warehouse/fabric-warehouse/inventory', component: { template: '<div />' } }] })
+  await router.push('/receipts?factory=huakang-c&view=pending&purchase_id=source-1' + returnQuery)
   wrapper = mount({ template: '<input aria-label="查找采购明细"><router-view />' }, {
     attachTo: document.body,
     global: { plugins: [router], provide: {
@@ -61,6 +61,16 @@ async function openLinkedPurchase() {
 }
 
 describe('real fabric procurement workspace', () => {
+  it('shows the link to the original cutover batch and filters inside the open purchase dialog', async () => {
+    api.detail.mockResolvedValueOnce(linkedDetail)
+    const router = await openLinkedPurchase('&cutover_from=cutover-1&cutover_page=3&cutover_filter=LINKED')
+    const back = document.querySelector<HTMLAnchorElement>('[role="dialog"] a.cutover-return')!
+    expect(back.textContent).toContain('返回活账切账')
+    expect(router.resolve(back.getAttribute('href')!).query).toEqual({
+      factory: 'huakang-c', view: 'cutover', cutover_batch: 'cutover-1', cutover_page: '3', cutover_filter: 'LINKED',
+    })
+  })
+
   it.each([404, 403, 503])('identifies and copies the original detail on read failure %s, then clears the target on successful retry', async status => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
@@ -117,55 +127,55 @@ describe('real fabric procurement workspace', () => {
     [{ isAxiosError: true, response: { status: 403 } }, '无读取权限'],
   ])('ends the list loading summary on failure and recovers on original-detail retry (%s)', async (failure, label) => {
     let rejectList!: (error: unknown) => void
-    api.groups.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectList = reject }))
+    api.lines.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectList = reject }))
     api.detail.mockRejectedValueOnce(failure).mockResolvedValueOnce(linkedDetail)
     await openLinkedPurchase()
-    expect(wrapper!.get('.fabric-group-total').text()).toBe('读取中…')
+    expect(wrapper!.get('.fabric-list-total').text()).toBe('读取中…')
     rejectList(failure); await flushPromises()
-    expect(wrapper!.get('.fabric-group-total').text()).toBe(label)
+    expect(wrapper!.get('.fabric-list-total').text()).toBe(label)
     expect(wrapper!.text()).not.toContain('正在读取…')
     let finishList!: (value: unknown) => void
-    api.groups.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    api.lines.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
     await button('重试原采购明细').trigger('click'); await flushPromises()
-    expect(wrapper!.get('.fabric-group-total').text()).toBe('读取中…')
-    finishList({ total: 2, line_total: 3, groups: [] }); await flushPromises()
-    expect(wrapper!.get('.fabric-group-total').text()).toContain('2 个物料组 · 3 条采购明细')
+    expect(wrapper!.get('.fabric-list-total').text()).toBe('读取中…')
+    finishList({ total: 1, items: [linkedDetail] }); await flushPromises()
+    expect(wrapper!.get('.fabric-list-total').text()).toContain('1 条采购明细')
     expect(api.detail.mock.calls).toEqual([['source-1'], ['source-1']])
   })
 
   it('keeps a successful zero list distinct from a failed or forbidden linked detail', async () => {
     api.detail.mockRejectedValue({ isAxiosError: true, response: { status: 403 } })
     await openLinkedPurchase()
-    expect(wrapper!.get('.fabric-group-total').text()).toContain('0 个物料组 · 0 条采购明细')
-    expect(wrapper!.get('.fabric-group-total').text()).not.toContain('无读取权限')
+    expect(wrapper!.get('.fabric-list-total').text()).toContain('0 条采购明细')
+    expect(wrapper!.get('.fabric-list-total').text()).not.toContain('无读取权限')
   })
 
   it('ends the list summary independently while the linked detail is still pending', async () => {
     let finishDetail!: (value: PurchaseDetail) => void
     api.detail.mockImplementationOnce(() => new Promise(resolve => { finishDetail = resolve }))
-    api.groups.mockRejectedValueOnce({ isAxiosError: true, code: 'ERR_NETWORK' })
+    api.lines.mockRejectedValueOnce({ isAxiosError: true, code: 'ERR_NETWORK' })
     await openLinkedPurchase()
-    expect(wrapper!.get('.fabric-group-total').text()).toBe('读取失败')
+    expect(wrapper!.get('.fabric-list-total').text()).toBe('读取失败')
     finishDetail(linkedDetail); await flushPromises()
-    expect(wrapper!.get('.fabric-group-total').text()).toBe('读取失败')
+    expect(wrapper!.get('.fabric-list-total').text()).toBe('读取失败')
   })
 
   it('replaces valid counts with the actual background-read failure state', async () => {
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
     api.detail.mockRejectedValue({ isAxiosError: true, response: { status: 404 } })
-    api.groups.mockResolvedValueOnce({ total: 2, line_total: 3, groups: [] })
+    api.lines.mockResolvedValueOnce({ total: 1, items: [linkedDetail] })
     await openLinkedPurchase()
     let rejectRead!: (error: unknown) => void
-    api.groups.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRead = reject }))
+    api.lines.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRead = reject }))
     window.dispatchEvent(new Event('focus')); await flushPromises()
-    expect(wrapper!.get('.fabric-group-total').text()).toContain('2 个物料组 · 3 条采购明细')
+    expect(wrapper!.get('.fabric-list-total').text()).toContain('1 条采购明细')
     rejectRead({ isAxiosError: true, response: { status: 403 } }); await flushPromises()
-    expect(wrapper!.get('.fabric-group-total').text()).toBe('无读取权限')
+    expect(wrapper!.get('.fabric-list-total').text()).toBe('无读取权限')
   })
 
   it('does not let an obsolete list failure replace the current successful summary', async () => {
     let rejectOld!: (error: unknown) => void
-    api.groups.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject }))
+    api.lines.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject }))
     api.detail.mockResolvedValue(linkedDetail)
     const router = await openLinkedPurchase()
     await router.push('/receipts?factory=huakang-c&view=pending'); await flushPromises()
@@ -219,7 +229,7 @@ describe('real fabric procurement workspace', () => {
 
   it('retries the same linked detail when the first detail and list reads lose connection', async () => {
     const offline = { isAxiosError: true, code: 'ERR_NETWORK' }
-    api.groups.mockRejectedValueOnce(offline)
+    api.lines.mockRejectedValueOnce(offline)
     api.detail.mockRejectedValueOnce(offline).mockResolvedValueOnce(linkedDetail)
     await openLinkedPurchase()
     expect(button('返回采购列表')).toBeUndefined()
@@ -227,7 +237,7 @@ describe('real fabric procurement workspace', () => {
     await button('重试原采购明细').trigger('click')
     await flushPromises()
     expect(api.detail.mock.calls).toEqual([['source-1'], ['source-1']])
-    expect(api.groups).toHaveBeenCalledTimes(2)
+    expect(api.lines).toHaveBeenCalledTimes(2)
     expect(document.querySelector('[role="dialog"] h2')?.textContent).toBe('采购来源详情')
     expect(wrapper!.find('[role="alert"]').exists()).toBe(false)
   })
@@ -413,12 +423,15 @@ describe('real fabric procurement workspace', () => {
     expect(wrapper!.text()).not.toContain('确认导入可用明细')
     expect(api.apply).not.toHaveBeenCalled()
   })
-  it('opens dashboard chase filters and rejects unknown tracking filters', async () => {
+  it('opens a located order in purchase lines including completed sources, and resets on exit', async () => {
     await open('pending')
     await wrapper!.setProps({ tracking: 'OVERDUE', orderNo: 'PO-12' }); await flushPromises()
-    expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'OVERDUE', expect.objectContaining({ order_no: 'PO-12' }))
+    expect(api.lines).toHaveBeenLastCalledWith('ALL', '', 0, undefined, expect.objectContaining({ located_order_no: 'PO-12' }))
+    expect(wrapper!.get('[aria-label="采购单定位"]').text()).toContain('PO-12')
+    expect(wrapper!.find('[aria-label="采购跟进快捷筛选"]').exists()).toBe(false)
     await wrapper!.setProps({ tracking: 'unknown', orderNo: undefined }); await flushPromises()
     expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'OUTSTANDING', expect.objectContaining({ order_no: '' }))
+    expect(wrapper!.find('[aria-label="采购跟进快捷筛选"]').exists()).toBe(true)
   })
   it('refreshes pending receipts when returning from another tab and removes its focus listener on leave', async () => {
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
@@ -508,10 +521,21 @@ describe('real fabric procurement workspace', () => {
     await button('采购报到货 · 待核对 2').trigger('click'); await flushPromises()
     expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'ARRIVAL_REVIEW', expect.any(Object))
     expect(wrapper!.text()).toContain('不代表仓库已确认')
-    await wrapper!.get('select[aria-label="待收料跟进范围"]').setValue('NOT_ARRIVED'); await flushPromises()
+    const more = button('更多筛选')
+    const extra = wrapper!.get('select[aria-label="待收料跟进范围"]')
+    expect(extra.isVisible()).toBe(false)
+    await more.trigger('click')
+    expect(extra.isVisible()).toBe(true)
+    await extra.setValue('NOT_ARRIVED'); await flushPromises()
     expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'NOT_ARRIVED', expect.any(Object))
-    await button('订单变更 · 未读 1').trigger('click'); await flushPromises()
+    await extra.setValue('CHANGED'); await flushPromises()
     expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'CHANGED', expect.any(Object))
+    const advanced = wrapper!.get('[aria-label="更多采购筛选"]')
+    expect(advanced.findAll('select')).toHaveLength(9)
+    expect(advanced.findAll('button').map(button => button.attributes('aria-label'))).toEqual(['选择供应商复期范围'])
+    await advanced.get('[aria-label="物料来源"]').setValue('LOCAL'); await flushPromises()
+    await advanced.get('[aria-label="采购用途"]').setValue('INDONESIA'); await flushPromises()
+    expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'CHANGED', expect.objectContaining({ source_type: 'LOCAL', usage: 'INDONESIA' }))
     expect(api.apply).not.toHaveBeenCalled()
   })
   it('uses tracking scope by default and explicitly excludes unrelated returned history', async () => {
@@ -563,15 +587,21 @@ describe('real fabric procurement workspace', () => {
 
   it('keeps routine purchase details compact and puts original shortage correction with its evidence', async () => {
     const detail = {
-      id: 'L1', revision: 2, active: true, can_review: true, evidence: [],
+      id: 'L1', revision: 2, active: true, can_review: true, evidence: [], receipt_count: 1,
       starting_chase_quantity: '37', warehouse_received_quantity: '10', warehouse_outstanding_quantity: '27',
       promise_text: '下周交货', facts: { ...purchaseFacts, order_no: 'CGDD1', supplier: '供货方', material_code: '000123', material_name: '白色布', unit: '码' },
     } as PurchaseDetail
     api.lines.mockResolvedValue({ total: 1, items: [detail] })
     api.detail.mockResolvedValue(detail)
-    await open('pending'); await button('采购详情').trigger('click'); await flushPromises()
+    await open('pending')
+    const list = wrapper!.get('[aria-label="采购来源列表"]')
+    expect(list.findAll('thead th').at(-1)?.text()).toBe('操作')
+    expect(list.findAll('tbody a').some(link => link.text() === '入库记录')).toBe(false)
+    await button('采购详情').trigger('click'); await flushPromises()
 
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    const receiptLink = [...dialog.querySelectorAll<HTMLAnchorElement>('a')].find(link => link.textContent?.trim() === '查看入库记录')
+    expect(receiptLink?.getAttribute('href')).toContain('purchase_id=L1')
     expect(dialog.querySelector('[aria-label="待收概览"]')?.textContent).toContain('27 码')
     expect(dialog.querySelector('[aria-label="待收概览"]')?.textContent).toContain('下周交货')
     expect(dialog.querySelector('.purchase-detail-review')).toBeNull()

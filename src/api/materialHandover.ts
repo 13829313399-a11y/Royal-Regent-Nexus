@@ -2,8 +2,8 @@ import axios from 'axios'
 import { http } from '@/lib/http'
 import type { WarehouseOperationsWorkspace } from './warehouseOperations'
 import type { MasterRecord } from './fabricMaster'
-import type { PurchasePriceReference } from './fabricProcurement'
-import type { ReceiptCounts } from './fabricReceiving'
+import type { PurchasePriceReference, ReceiptPriceDefault } from './fabricProcurement'
+import type { ReceiptCounts, ReceiptPackaging, ReceiptPackagingInput } from './fabricReceiving'
 
 export const HANDOVER_FACTORY = 'huakang-c' as const
 export interface HandoverLine {
@@ -20,11 +20,16 @@ export interface HandoverData {
   purchase_order_no?: string
 }
 export interface HandoverDocument {
+  posted_receipt_ids?: string[]
+  void_reason?: string
   id: string; factory_id: string; issuer_id: string | null; status: 'DRAFT' | 'CONFIRMED' | 'VOID'; revision: number
   code_version: number; code: string; data: HandoverData; warnings: string[]; evidence: Record<string, unknown>
   engine: string; raw_text: string; file_name: string; source_sha256: string; confirmed_at: string; created_at: string
   progress: Record<string, { processed: string; remaining: string }>; processing_status: 'PENDING' | 'PARTIAL' | 'COMPLETE'
-  movements: { operation_id?: string; line_id: string; quantity: string; business_date: string; reversed: boolean; manual_reference?: string }[]
+  movements: {
+    operation_id?: string; line_id: string; quantity: string; business_date: string; reversed: boolean; manual_reference?: string
+    receipt_id?: string; receipt_actor_name?: string; receipt_occurred_at?: string
+  }[]
   receipt_observations?: HandoverReceiptObservation[]
   receipt_rejection?: HandoverRejectionSummary
   prior_receipts?: Record<string, { items: HandoverPriorReceipt[]; review_token: string }>
@@ -84,6 +89,7 @@ export interface HandoverReceiptObservation {
     item_name: string
     item_code: string
     unit: string
+    packaging?: ReceiptPackaging
     delivered_quantity?: string
     shortage_quantity?: string
     full_rejection?: {
@@ -110,12 +116,14 @@ export interface PendingDeliveries { total: number; items: PendingDelivery[]; li
 export interface HandoverIssuer { id: string; name: string; kind: 'SUPPLIER' | 'REQUESTOR'; active: number; revision: number; expires_at: string; created_at: string; token?: string; supplier_id?: string; supplier_code?: string; replayed?: boolean }
 export interface HandoverWorkspace { factory_id: string; inventory: WarehouseOperationsWorkspace; can_operate: boolean; can_manage: boolean; can_read_purchase?: boolean; materials: { id: string; code: string; name: string }[]; suppliers?: MasterRecord[] }
 export interface HandoverPurchaseSource {
+  source_type?: 'PURCHASE' | 'LOCAL' | 'CUSTOMER'
   customer_name?: string
   id: string; revision: number; receipt_count: number; remaining: string | null; received: string
   order_no: string; production_no: string; plan_no: string; contract_no: string; supplier: string
   item_code: string; item_name: string; unit: string; can_receive: boolean; suggested: boolean
   primary_match?: boolean; ordered_quantity?: string | null; ordered_quantity_matches?: boolean
   purchase_price?: PurchasePriceReference | null
+  receipt_price_default?: ReceiptPriceDefault | null
 }
 export type HandoverPurchaseMatchStatus = 'MATCHED' | 'NO_REFERENCE' | 'NOT_FOUND' | 'CONFLICT'
 export interface HandoverPurchaseSources {
@@ -150,6 +158,8 @@ export interface HandoverPosting {
   expected_inventory_revision: number
   code_version: number
   business_date: string
+  issue_destination?: 'INDONESIA'
+  receipt_packaging?: Record<string, ReceiptPackagingInput>
   delivery_quantities?: Record<string, string>
   manual_receipt_reviews?: Record<string, string>
   lines: {
@@ -167,6 +177,7 @@ export interface HandoverPosting {
     procurement_pending_reason?: string
     receipt_counts?: ReceiptCounts
     customer_name?: string
+    issue_roll_mode?: 'WHOLE' | 'CUT'
   }[]
 }
 export interface HandoverSave { request_id: string; expected_revision: number; data: HandoverData }

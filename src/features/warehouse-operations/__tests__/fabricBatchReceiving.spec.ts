@@ -134,6 +134,20 @@ describe('carton-style fabric selection and batch receiving', () => {
     expect(body().text()).toContain('第 1 项和第 2 项的缸号、卷号和仓位相同')
     expect(button('保存全部并入库').attributes('disabled')).toBeDefined()
   })
+  it('sums only the priced segment for fabric while keeping the received yardage and accessory amount', async () => {
+    const first = { ...source('L1'), quota_occupied_quantity: '99.975' }
+    await openDialog([first, source('L2', '个', 'ACCESSORY')]); await fill()
+    const toggles = body().findAll('button').filter(item => item.text() === '补充本次入库单价')
+    await toggles[0]!.trigger('click'); await toggles[1]!.trigger('click')
+    await body().get('[aria-label="第1项入库单价"]').setValue('8')
+    await body().get('[aria-label="第2项入库单价"]').setValue('10')
+    expect(body().get('[aria-label="第1项本次计价分段"]').findAll('dd').map(item => item.text())).toEqual(['0.125 码', '0.025 码', '0.1 码'])
+    expect(body().find('[aria-label="第2项本次计价分段"]').exists()).toBe(false)
+    expect(body().text()).toContain('本批已填写金额合计：1.45 CNY')
+    api.receiveBatch.mockResolvedValue({ request_id: 'batch', receipts: [] })
+    await button('保存全部并入库').trigger('click'); await flushPromises()
+    expect(api.receiveBatch.mock.calls[0]![0].items[0]).toMatchObject({ delivery_quantity: '0.125', batches: [{ quantity: '0.125' }] })
+  })
   it('calculates each item and groups batch amounts by currency without mixing inventory units', async () => {
     const first = source('L1')
     first.facts.unit_price = '0.04'

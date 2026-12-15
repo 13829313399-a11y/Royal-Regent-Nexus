@@ -7,7 +7,7 @@ export interface MaterialRequestRow {
   due_date?: string|null; accepted_plan_version?: number; history?: Array<{id:string;original_id:string;kind:string;date:string;occurred_at:string;actor:string;reason:string;quantity:string;reversed:boolean;plan_version?:number|null}>
   id: string; date: string; quantity: string; issued_quantity: string; unit: string; item_code: string; item_name: string; closed: boolean; close_reason: string; reason: string
   context: { dispatch_id?: string; bom_id?: string; resource_id?: string; resource_version?: number; order_no: string; plan_version: number; bom_version: number; task_id: string; task_name: string; resource_name: string; execution: string; row: number; mapping_basis: string; cutting_material: MaterialData & {code:string}; warehouse_material: WarehouseMaterial }
-  issues: Array<{ id:string; date:string; quantity:string; received_quantity:string; returned_quantity:string; reversed:boolean; lot:string; roll_no:string; location:string }>
+  issues: Array<{ id:string; date:string; quantity:string; received_quantity:string; returned_quantity:string; reversed:boolean; lot:string; roll_no:string; location:string; batch_id?:string }>
   receipts: Array<{id:string;original_id:string;date:string;quantity:string;reason:string;actor:string;reversed:boolean}>
 }
 export interface MaterialTotals {

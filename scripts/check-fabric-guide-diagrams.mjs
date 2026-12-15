@@ -50,6 +50,10 @@ for (const chapter of fabricGuideChapters) {
     assert(svg.includes('<title id="title">' + escapedCaption + '</title>'), name + ' 图注与图片标题不符')
     assert.doesNotMatch(svg, /<script\b|<foreignObject\b|<use\b|on(?:click|load|error)=/i, name + ' 包含动态内容')
     const images = [...svg.matchAll(/<image\b[^>]*\bhref="data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})"[^>]*\/>/g)]
+    if (photo.kind === 'diagram') {
+      assert(svg.includes('操作示意'), name + ' 须注明操作示意')
+      assert.doesNotMatch(svg, /<image\b|\bhref=/i, name + ' 示意图仅使用原生矢量')
+    } else {
     assert.equal(images.length, 1, name + ' 需要一张内嵌 JPEG')
     assert.match(images[0][0], /width="1440" height="900"/, name + ' 截图元素尺寸不符')
     assert.equal([...svg.matchAll(/\bhref=/g)].length, 1, name + ' 包含其他资源')
@@ -57,6 +61,7 @@ for (const chapter of fabricGuideChapters) {
     assert.equal(bytes.toString('base64'), images[0][1], name + ' 的截图内容不完整')
     assert.deepEqual(jpegSize(bytes, name), [1440, 900], name)
     assert(svg.includes('source-sha256:' + createHash('sha256').update(bytes).digest('hex')), name + ' 截图指纹不符')
+    }
 
     const markers = [...svg.matchAll(/<g data-step="([1-4])">([\s\S]*?)<\/g>/g)]
     const declared = photo.marks.map(mark => mark.step)
@@ -79,4 +84,4 @@ assert(flow.includes('viewBox="0 0 ' + fabricGuideWorkflow.width + ' ' + fabricG
 assert(fabricGuideWorkflow.labels.every(label => flow.includes(label)))
 const found = (await readdir(imageDir)).filter(name => name.endsWith('.svg')).sort()
 assert.deepEqual(found, [...used, workflowName].sort(), '配图目录存在遗留或缺失 SVG')
-console.log('布料仓配图通过核对，12 章、' + used.size + ' 张 1440×900 实景图及 1 张横向总览')
+console.log('布料仓配图通过核对，12 章、' + used.size + ' 张 1440×900 实景或操作示意图及 1 张横向总览')

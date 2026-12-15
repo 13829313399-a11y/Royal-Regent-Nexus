@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
+import { fabricApprovalsApi } from '@/api/fabricApprovals'
+import { fabricApprovalLink } from './fabricApprovalLinks'
 import { isAxiosError } from 'axios'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
 import { Button } from '@/components/ui/button'
@@ -10,13 +12,22 @@ import { getApiErrorMessage } from '@/lib/http'
 import { receiptQuantity, quantityText } from './receiptQuantities'
 import { warehouseRequestId } from './requestIdentity'
 
-const props = defineProps<{ operationId: string; material: string }>()
+import type { MaterialCategory } from '@/api/fabricReceiving'
+
+const props = defineProps<{ operationId: string; material: string; category?: MaterialCategory }>()
 const emit = defineEmits<{ close: []; saved: [orderNo: string] }>()
-const client = handoverApi()
+const client = handoverApi(), router = useRouter()
+const needsReview = ref(false), reviewReason = ref('')
 const review = ref<HandoverPurchaseReview>(), sourceId = ref(''), differenceReason = ref('')
 const loading = ref(false), saving = ref(false), error = ref('')
 const frozen = ref<HandoverPurchaseLink>()
-const choice = computed(() => review.value?.sources.find(source => source.id === sourceId.value))
+const originLabels = { PURCHASE: '采购部下单', LOCAL: '仓库自采', CUSTOMER: '客供物料' }
+const choices = computed(() => {
+  const preferred = props.category === 'FABRIC' ? 'PURCHASE' : props.category ? 'LOCAL' : undefined
+  return [...(review.value?.sources ?? [])].sort((a, b) =>
+    Number((b.source_type ?? 'PURCHASE') === preferred) - Number((a.source_type ?? 'PURCHASE') === preferred))
+})
+const choice = computed(() => choices.value.find(source => source.id === sourceId.value))
 const remainingAfter = computed(() => {
   const remainder = receiptQuantity(choice.value?.remaining ?? '')
   const received = receiptQuantity(review.value?.quantity ?? '')
@@ -26,7 +37,7 @@ const overage = computed(() => remainingAfter.value !== undefined && remainingAf
 const canSubmit = computed(() => !!choice.value?.can_receive && (!overage.value || !!differenceReason.value.trim()))
 let alive = true
 
-function canLeave() { return !saving.value && !frozen.value }
+function canLeave() { return !saving.value && (!frozen.value || needsReview.value) }
 function close() { if (canLeave()) emit('close') }
 function beforeUnload(event: BeforeUnloadEvent) {
   if (!canLeave()) { event.preventDefault(); event.returnValue = '' }
@@ -40,7 +51,10 @@ onBeforeUnmount(() => {
 })
 
 async function load() {
-  if (loading.value || frozen.value) return
+  if (loading.value || saving.value || (frozen.value && !needsReview.value)) return
+  frozen.value = undefined
+  needsReview.value = false
+  reviewReason.value = ''
   loading.value = true
   error.value = ''
   review.value = undefined
@@ -72,16 +86,29 @@ async function submit() {
   saving.value = true
   error.value = ''
   try {
+    if (needsReview.value) {
+      if (!reviewReason.value.trim()) return
+      const submitted = await fabricApprovalsApi.post('PURCHASE_LINK', props.operationId, { ...frozen.value, review_reason: reviewReason.value.trim() })
+      if (alive) {
+        frozen.value = undefined; saving.value = false
+        await router.push(fabricApprovalLink('mine', submitted.approval_id, true))
+      }
+      return
+    }
     const result = await client.linkPurchase(props.operationId, frozen.value)
     if (alive) { frozen.value = undefined; emit('saved', result.purchase_order_no) }
   } catch (e) {
     if (!alive) return
     const status = isAxiosError(e) ? e.response?.status : undefined
-    if (status === undefined || status === 408 || status >= 500) {
+    const message = getApiErrorMessage(e)
+    if (status === 403 && message.includes('请提交补关联审批')) {
+      needsReview.value = true
+      error.value = message
+    } else if (status === undefined || status === 408 || status >= 500) {
       error.value = '补关联结果待确认，请用原内容重试。'
     } else {
       frozen.value = undefined
-      const message = getApiErrorMessage(e)
+      needsReview.value = false
       if (status === 409) await load()
       if (status === 401 || status === 403) review.value = undefined
       error.value = message
@@ -112,8 +139,8 @@ async function submit() {
               <label>对应采购明细
                 <select v-model="sourceId" aria-label="选择补关联采购明细">
                   <option value="">请选择正确的采购明细</option>
-                  <option v-for="source in review.sources" :key="source.id" :value="source.id" :disabled="!source.can_receive">
-                    {{ [source.order_no, source.contract_no, source.production_no, source.id.slice(-8)].filter(Boolean).join(' · ') }}{{ source.primary_match ? ' · 原单编号相符' : '' }} · 尚欠 {{ fabricQuantity(source.remaining ?? '待核对') }} {{ source.unit }}{{ source.can_receive ? '' : ' · 须核对' }}
+                  <option v-for="source in choices" :key="source.id" :value="source.id" :disabled="!source.can_receive">
+                    {{ originLabels[source.source_type ?? 'PURCHASE'] }} · {{ [source.order_no, source.contract_no, source.production_no, source.id.slice(-8)].filter(Boolean).join(' · ') }}{{ source.primary_match ? ' · 原单编号相符' : '' }} · 尚欠 {{ fabricQuantity(source.remaining ?? '待核对') }} {{ source.unit }}{{ source.can_receive ? '' : ' · 须核对' }}
                   </option>
                 </select>
               </label>
@@ -123,10 +150,11 @@ async function submit() {
             </fieldset>
           </template>
           <p v-if="error" class="fabric-error" role="alert">{{ error }}</p>
+          <label v-if="needsReview">客户或计价变更依据<textarea v-model="reviewReason" rows="2" maxlength="1000" :disabled="saving" required /></label>
           <div class="fabric-dialog-actions">
             <Button type="button" variant="outline" :disabled="!canLeave()" @click="close">返回</Button>
-            <Button v-if="!loading && !saving && !frozen" type="button" variant="outline" @click="load">重新读取</Button>
-            <Button type="submit" :disabled="loading || saving || (!frozen && !canSubmit)">{{ saving ? '正在补关联…' : frozen ? '用原内容重试' : '确认补关联采购' }}</Button>
+            <Button v-if="!loading && !saving && (!frozen || needsReview)" type="button" variant="outline" @click="load">重新读取</Button>
+            <Button type="submit" :disabled="loading || saving || (!frozen && !canSubmit) || (needsReview && !reviewReason.trim())">{{ saving ? '正在补关联…' : needsReview ? '提交补关联审批' : frozen ? '用原内容重试' : '确认补关联采购' }}</Button>
           </div>
         </form>
       </DialogContent>

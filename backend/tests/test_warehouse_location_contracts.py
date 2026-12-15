@@ -66,6 +66,8 @@ def test_formal_locations_required_and_bulk_issue_atomicity(monkeypatch, domain)
 
 
 def test_legacy_binding_keeps_quantity_and_original_document(monkeypatch):
+    from dataclasses import replace
+
     with make_client(monkeypatch) as client:
         login_as(client, 'admin')
         db_module = importlib.import_module('app.db')
@@ -99,8 +101,12 @@ def test_legacy_binding_keeps_quantity_and_original_document(monkeypatch):
         post(client, payload(client, 'LOCATION_BIND', batch_id='legacy-receipt', location_id=location['id'], confirmed=True), status=409)
         with db_module.SessionLocal() as db:
             assert db.get(model, 'legacy-receipt').payload_json == encoded
-        api = importlib.import_module('app.api.warehouse_operations')
-        monkeypatch.setattr(api, 'can', lambda actor, code, factory, department: code.endswith((':read', ':operate')))
+            auth = importlib.import_module('app.services.auth')
+            admin = auth.build_auth_context(db, db.get(user_model, 'user-admin'))
+        overrides = tuple(auth.AuthOverrideContext(code, code, 'deny', 'huakang-c', 'pmc-warehouse')
+                          for code in ('fabric_operations:correct', 'semi_operations:master'))
+        monkeypatch.setitem(client.app.dependency_overrides, auth.get_current_user,
+                            lambda: replace(admin, overrides=overrides))
         post(client, binding, status=403)
         assert client.post(BASE + '/semi/locations', json=dict(factory_id='huakang-c', request_id=str(uuid4()), expected_revision=0, warehouse='一仓', code='A')).status_code == 403
 

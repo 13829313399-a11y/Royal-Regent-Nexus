@@ -82,6 +82,21 @@ export function receiptTotal(values: string[]): string | undefined {
   const total = amounts.reduce<bigint>((sum, value) => sum + value!, 0n)
   return total < 1_000_000_000_000n * scale ? quantityText(total) : undefined
 }
+
+export interface ReceiptValuationSplit { priced: string; free: string }
+
+export function receiptValuationSplit(quantity: string | undefined, ordered: string | null | undefined, occupied: string | undefined,
+  customerSupply = false): ReceiptValuationSplit | undefined {
+  const total = receiptQuantity(quantity ?? '')
+  if (total === undefined) return
+  if (customerSupply) return { priced: '0', free: quantityText(total) }
+  const order = receiptQuantity(ordered ?? '')
+  const used = receiptQuantity(occupied ?? '0')
+  if (order === undefined || used === undefined) return
+  const available = order > used ? order - used : 0n
+  const priced = total < available ? total : available
+  return { priced: quantityText(priced), free: quantityText(total - priced) }
+}
 // Round the complete receipt once to cents, matching Decimal HALF_UP.
 export function receiptAmount(quantity: string, price: string): string | undefined {
   const count = receiptQuantity(quantity), rate = receiptQuantity(price)

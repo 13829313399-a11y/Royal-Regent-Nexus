@@ -66,3 +66,25 @@ class FabricInventoryMovement(Base):
     batch_id: Mapped[str] = mapped_column(String(64), index=True)
     kind: Mapped[str] = mapped_column(String(16), default="RECEIPT")
     quantity: Mapped[str] = mapped_column(String(32))
+
+
+class FabricReceiptBudget(Base):
+    """Monthly planning amounts, versioned independently of stock postings."""
+
+    __tablename__ = "fabric_receipt_budgets"
+    __table_args__ = (
+        UniqueConstraint("factory_id", "month", "revision", name="uq_fabric_budget_revision"),
+        CheckConstraint("factory_id = 'huakang-c'", name="ck_fabric_budget_factory"),
+        CheckConstraint("currency IN ('CNY','HKD','USD','EUR')", name="ck_fabric_budget_currency"),
+        CheckConstraint("CAST(amount AS NUMERIC) > 0", name="ck_fabric_budget_amount"),
+    )
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    factory_id: Mapped[str] = mapped_column(String(64))
+    month: Mapped[str] = mapped_column(String(7))
+    revision: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(3))
+    amount: Mapped[str] = mapped_column(String(32))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[str] = mapped_column(String(64))
+    actor_name: Mapped[str] = mapped_column(String(128))
+    occurred_at: Mapped[str] = mapped_column(String(40))

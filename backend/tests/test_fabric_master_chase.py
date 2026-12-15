@@ -29,7 +29,7 @@ def master(kind="MATERIAL", code="000123", name="白色布 58寸", **changes):
 def test_unknown_physical_receipt_stays_unknown_until_audited_start_and_never_double_subtracts(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
-        batch = save(client, book([row(采购明细ID="K1", 订单数量=665, 入库数量="#VALUE!", 交货明细="")]))
+        batch = save(client, book([row(采购明细ID="K1", 订单数量=665, 入库数量=None, 交货明细="到货数量待核对")]))
         line = stored(client)["items"][0]
         detail = client.get(f"{BASE}/lines/{line['id']}", params={"factory_id": "huakang-c"}).json()
         assert detail["can_receive"] and detail["starting_chase_quantity"] is None

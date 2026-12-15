@@ -30,7 +30,7 @@ def public_result(result):
     # Keep internal purchase IDs, warehouse batch IDs and staff identities within the warehouse.
     data = result['data']
     lines = [{**line, 'purchase_detail_id': ''} for line in data['lines']]
-    return {**{k: v for k, v in result.items() if k not in {'receipt_observations', 'receipt_rejection', 'prior_receipts', 'revoked_receipt_links'}}, 'data': {**data, 'lines': lines},
+    return {**{k: v for k, v in result.items() if k not in {'receipt_observations', 'receipt_rejection', 'prior_receipts', 'revoked_receipt_links', 'void_reason'}}, 'data': {**data, 'lines': lines},
         'movements': [{k: movement[k] for k in ('business_date', 'line_id', 'kind', 'quantity', 'reversed')}
         for movement in result.get('movements', [])]}
 
@@ -366,7 +366,8 @@ def receipt_purchase_review(operation_id: str, factory_id: str, db: Session = De
 def receipt_purchase_link(request: Request, operation_id: str, payload: ReceiptPurchaseLinkInput,
                           db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     actor, _ = refresh_staff(request, db, payload.factory_id)
-    return purchase_review.link_purchase(db, actor, operation_id, payload)
+    from app.services import fabric_approvals
+    return fabric_approvals.post(db, actor, 'PURCHASE_LINK', operation_id, payload, submit=False, conditional_link=True)
 
 
 @router.get('/external/context')

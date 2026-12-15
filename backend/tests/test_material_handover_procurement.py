@@ -44,13 +44,16 @@ def current(client, source_id):
     return next(item for item in stored(client)['items'] if item['id'] == source_id)
 
 
-def counts():
+def counts(*, kinds=None):
     db_module = importlib.import_module('app.db')
     receipt_model = importlib.import_module('app.models.fabric_receiving').FabricReceipt
     operation_model = importlib.import_module('app.models.warehouse_operations').WarehouseOperation
+    operations = select(func.count()).select_from(operation_model).where(operation_model.warehouse == 'fabric')
+    if kinds is not None:
+        operations = operations.where(operation_model.kind.in_(kinds))
     with db_module.SessionLocal() as db:
         return (db.scalar(select(func.count()).select_from(receipt_model)),
-            db.scalar(select(func.count()).select_from(operation_model).where(operation_model.warehouse == 'fabric')))
+                db.scalar(operations))
 
 
 def test_partial_and_complete_delivery_reduce_chase_without_duplicate_stock_or_monthly_totals(client):
@@ -132,6 +135,21 @@ def receipt_link_request(doc, candidate, line_id='L1'):
                 line_id=line_id, receipt_id=candidate['id'])
 
 
+def test_split_manual_receipt_evidence_uses_the_original_header_and_receiver():
+    from app.services.material_handover_receipts import attach_receipt_evidence
+    movements = [dict(operation_id='MHRL-1', kind='RECEIPT', reversed=False, actor_name='补关联人'),
+                 dict(operation_id='MHRL-2', kind='RECEIPT', reversed=True)]
+    entries = {'FB-1': dict(kind='RECEIPT', data={'manual_receipt_id': 'HEADER'}),
+               'HEADER': dict(id='HEADER', actor_name='原仓管', occurred_at='2026-07-18T09:42:00+08:00')}
+    links = {'FB-1': dict(id='MHRL-1', receipt_id='FB-1', document_id='D1'),
+             'FB-2': dict(id='MHRL-2', receipt_id='FB-2', document_id='D1')}
+    attach_receipt_evidence(None, movements, entries, links, 'D1')
+    assert movements[0]['receipt_id'] == 'HEADER'
+    assert movements[0]['receipt_actor_name'] == '原仓管'
+    assert movements[0]['receipt_occurred_at'] == entries['HEADER']['occurred_at']
+    assert 'receipt_id' not in movements[1]
+
+
 @pytest.mark.parametrize('purchase_entry', [False, True])
 def test_link_existing_receipt_updates_progress_without_reposting(client, purchase_entry):
     save(client, source_book())
@@ -161,6 +179,10 @@ def test_link_existing_receipt_updates_progress_without_reposting(client, purcha
     assert linked['progress']['L1'] == {'processed': '20', 'remaining': '20'}
     assert linked['processing_status'] == 'PARTIAL' and linked['code'] == doc['code']
     assert linked['prior_receipts'] == {}
+    movement, = linked['movements']
+    assert movement['operation_id'].startswith('MHRL-')
+    assert movement['receipt_id'] == candidate['id'].removeprefix('FR-')
+    assert movement['receipt_actor_name'] and movement['receipt_occurred_at']
     assert client.post(document_url + '/link-receipt', json=body).json() == linked
     assert client.post(document_url + '/link-receipt', json=receipt_link_request(linked, candidate)).status_code == 409
     assert (counts(), workspace(client), current(client, source['id'])['warehouse_received_quantity']) == before
@@ -442,6 +464,36 @@ def test_one_delivery_line_receives_into_two_warehouses_in_one_transaction(clien
     assert 'purchase_price' not in public_report.text and public_report.json()['details'][0]['unit_price'] == '7'
 
 
+def test_scanned_local_rolls_use_the_approved_price_only_for_frozen_paid_yards(client):
+    from test_fabric_receipt_history import history
+    from test_fabric_sources import add_source
+
+    source, _ = add_source(client, supplier='测试供应商', material_code='01-01-00001', material_name='测试布料',
+                          material_category='FABRIC', unit='码', quantity='30', unit_price='8.5', currency='HKD')
+    _, headers = issuer(client)
+    document = confirmed(client, headers, workbook(
+        headers=['物料编码', '物料名称', '数量', '单位', '缸号', '单价', '币种', '计价单位'],
+        rows=[['01-01-00001', '测试布料', '50', '码', 'LOT-LOCAL', 12, 'HKD', '码']],
+    ))
+    first = linked_part(client, document, '20', roll_no='R-LOCAL-1', difference_reason='多送的布为赠料')
+    second = {**first, 'quantity': '30', 'roll_no': 'R-LOCAL-2', 'location_id': 'fabric-A02'}
+    result, body = send(client, document, [first, second])
+    assert send(client, document, [first, second], body=body)[0] == result
+    assert result['progress']['L1']['processed'] == '50'
+
+    rows = {item['batches'][0]['roll_no']: item for item in history(client, purchase_id=source['source_id'])['items']}
+    assert (rows['R-LOCAL-1']['unit_price'], rows['R-LOCAL-1']['currency'], rows['R-LOCAL-1']['amount']) == ('8.5', 'HKD', '170.00')
+    assert rows['R-LOCAL-2']['quantity'] == '30'
+    assert rows['R-LOCAL-2']['amount'] == '85.00'
+    assert rows['R-LOCAL-2']['order_basis']['occupied_quantity'] == '10'
+    assert rows['R-LOCAL-2']['order_basis']['outside_quota_quantity'] == '20'
+    assert sum(Decimal(row['amount']) for row in rows.values()) == Decimal('255.00')
+    monthly = client.get('/api/warehouse-operations/fabric/monthly', params={'factory_id': FACTORY, 'month': '2026-07'})
+    assert monthly.status_code == 200, monthly.text
+    by_roll = {item['roll_no']: item for item in monthly.json()['details']}
+    assert (by_roll['R-LOCAL-2']['unit_price'], by_roll['R-LOCAL-2']['currency'], by_roll['R-LOCAL-2']['amount']) == ('8.5', 'HKD', '85.00')
+
+
 def test_correction_restores_pending_and_document_remainder_without_rewriting_history(client):
     batch = save(client, source_book())
     _, headers = issuer(client)
@@ -507,7 +559,9 @@ def test_re_receiving_cannot_predate_the_same_handover_line_reversal(client, lin
     replacement = posting(doc, workspace(client)['revision'], [part])
     response, _ = send(client, doc, [part], status=409, body=replacement)
     assert '冲销日期' in response['detail']
-    assert counts() == (0, 2)
+    assert counts(kinds=('RECEIPT', 'CORRECTION')) == (0, 2)
+    assert counts(kinds=('FABRIC_ISSUE_APPROVAL', 'FABRIC_ISSUE_DECISION')) == (0, 2)
+    assert counts() == (0, 4)
     assert send(client, doc, [part], body=original_body)[0] == result
     replacement['business_date'] = '2026-08-01'
     send(client, doc, [part], body=replacement)
@@ -540,7 +594,9 @@ def test_uploaded_note_preserves_original_manual_correction_path(client):
     send(client, doc, [receipt(amount='15')], status=409)
     operation_post(client, {**replacement, 'request_id': str(uuid4()),
         'expected_revision': workspace(client)['revision']}, status=409)
-    assert counts() == (0, 3)
+    assert counts(kinds=('RECEIPT', 'CORRECTION')) == (0, 3)
+    assert counts(kinds=('FABRIC_ISSUE_APPROVAL', 'FABRIC_ISSUE_DECISION')) == (0, 2)
+    assert counts() == (0, 5)
     assert sum(Decimal(item['quantity']) for item in workspace(client)['stock']) == 15
 
 

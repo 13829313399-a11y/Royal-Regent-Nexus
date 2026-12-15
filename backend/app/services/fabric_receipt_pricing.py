@@ -20,12 +20,34 @@ def excel_reference_price(value):
 
 
 def purchase_price_reference(facts):
-    """Huakang C tracking prices use CNY per the source row's basic unit."""
+    """Old tracking rows without an explicit currency used CNY."""
     unit = facts.get('unit')
     if not unit:
         return None
     price = facts.get('unit_price')
-    return dict(unit_price=None if price in (None, '') else excel_reference_price(str(price)), price_unit=unit, currency='CNY')
+    return dict(unit_price=None if price in (None, '') else excel_reference_price(str(price)), price_unit=unit, currency=facts.get('currency') or 'CNY')
+
+
+def purchase_receipt_default(facts, context, revision):
+    """Use only this revision's confirmed price or its own valid purchase price."""
+    if (facts.get('source_type') or 'PURCHASE') != 'PURCHASE':
+        return None
+    prior = (context or {}).get('confirmed_prices', {}).get(revision)
+    candidate = prior or purchase_price_reference(facts)
+    if not candidate or candidate.get('price_unit') != facts.get('unit'):
+        return None
+    currency = candidate.get('currency')
+    if currency not in ('CNY', 'HKD', 'USD', 'EUR'):
+        return None
+    price = candidate.get('unit_price')
+    if price in ('', None):
+        return None
+    raw = str(price).strip()
+    if '.' in raw:
+        raw = raw.rstrip('0').rstrip('.')
+    if not re.fullmatch(r'[0-9]{1,12}(?:\.[0-9]{1,6})?', raw):
+        return None
+    return dict(unit_price=raw, price_unit=facts['unit'], currency=currency, from_prior=bool(prior))
 
 
 def omit_empty_prices(body):

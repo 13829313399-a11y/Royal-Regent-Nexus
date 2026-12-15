@@ -51,12 +51,20 @@ def test_v2_1000_delivered_980_counted_20_rejected_posts_960_and_owes_40(v2_rece
         assert caught.value.status_code == 409
 
 
-def test_v2_all_unusable_keeps_evidence_count_and_no_stock(v2_receiving, monkeypatch):
+def test_v2_all_unusable_keeps_evidence_count_and_no_stock(v2_receiving):
     from sqlalchemy import select, func
     from app.services import fabric_receipt_corrections as corrections
     from app.api import fabric_procurement as endpoint
     from app.schemas.fabric_receiving import ReverseReceiptRequest
+    from app.services.auth import AuthContext, AuthOverrideContext
+    from app.services.permission_codes import FABRIC_ROLL_APPROVE
     engine, actor, line, receiving, data = v2_receiving
+    codes = ('fabric_warehouse:read', 'fabric_operations:read', 'fabric_operations:operate',
+             FABRIC_ROLL_APPROVE, 'fabric_operations:correct')
+    supervisor = AuthContext(id=actor.id, username='receipt-supervisor', display_name=actor.display_name,
+                             roles=(), role_codes=(), permissions=frozenset(codes), factory_scopes=('huakang-c',),
+                             department_scopes=('pmc-warehouse',), account_available=True,
+                             overrides=tuple(AuthOverrideContext(code, code, 'allow', 'huakang-c', 'pmc-warehouse') for code in codes))
     data['items'][0]['batches'][0].update(quantity='0', counted_quantity='1000', rejected_quantity='970', damaged_quantity='20', other_unusable_quantity='10')
     with Session(engine) as db:
         posted = receiving.receive(db, actor, line['id'], single(data))
@@ -70,13 +78,11 @@ def test_v2_all_unusable_keeps_evidence_count_and_no_stock(v2_receiving, monkeyp
         assert receiving.receive(db, actor, line['id'], single(data)) == posted
         assert corrections.preview(db, posted['id'])['blocked_reason'] == corrections.ZERO_RECEIPT_MESSAGE
         db.rollback()
-        # Keep permission tests in the existing API suite; exercise the real reversal endpoint guard here.
-        monkeypatch.setattr(endpoint, 'authorize_receipt_reversal', lambda *args: None)
         reverse = ReverseReceiptRequest(factory_id='huakang-c', request_id=uuid4(), expected_revision=0,
             business_date='2026-10-10', reason='核对', confirmed=True)
         for _ in range(2):
             with pytest.raises(HTTPException) as caught:
-                endpoint.reverse_receipt(posted['id'], reverse, db, actor)
+                endpoint.reverse_receipt(posted['id'], reverse, db, supervisor)
             assert caught.value.status_code == 422 and caught.value.detail == corrections.ZERO_RECEIPT_MESSAGE
         duplicate = copy.deepcopy(data)
         duplicate['request_id'] = str(uuid4())

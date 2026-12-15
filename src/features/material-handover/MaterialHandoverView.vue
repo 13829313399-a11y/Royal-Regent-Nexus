@@ -1,8 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ChevronDown, FileText, Plus, RefreshCw } from '@lucide/vue'
+import DeliveryReceiptEvidence from './DeliveryReceiptEvidence.vue'
 import WarehouseLocationPicker from '../warehouse-operations/WarehouseLocationPicker.vue'
+import FabricReceiptPackaging from '../warehouse-operations/FabricReceiptPackaging.vue'
+import { newReceiptPackaging, receiptPackagingDirty, validReceiptPackaging, remainingBundles } from '../warehouse-operations/receiptPackaging'
+import FabricRollPaste from '../warehouse-operations/FabricRollPaste.vue'
+import HandoverIssueRollDialog from './HandoverIssueRollDialog.vue'
+import { rollCandidates } from '../warehouse-operations/fabricRollIssue'
+import type { FabricIssuePlanLine } from '@/api/warehouseOperations'
+import { warehouseRequestId } from '../warehouse-operations/requestIdentity'
 import { fabricCustomerLabel } from '../warehouse-operations/fabricDisplay'
+import { purchaseLocation, purchaseLocationId, receiptHistory } from '../warehouse-operations/fabricReceiptLinks'
 import HandoverPurchaseDetails from './HandoverPurchaseDetails.vue'
 import HandoverOriginalPrint from './HandoverOriginalPrint.vue'
 import HandoverSummaryPrint from './HandoverSummaryPrint.vue'
@@ -10,7 +19,7 @@ import HandoverRejectionSummary from './HandoverRejectionSummary.vue'
 import MaterialHandoverMonthly from './MaterialHandoverMonthly.vue'
 import { handoverReviewIssues } from './handoverReview'
 import { suggestMaterialCategory } from '../warehouse-operations/materialCategorySuggestion'
-import { duplicateReceiptSplitMessage, newReceiptCounts, quantityText, receiptCountFields, receiptNetQuantity, receiptQuantity } from '../warehouse-operations/receiptQuantities'
+import { duplicateReceiptSplitMessage, newReceiptCounts, quantityText, receiptCountFields, receiptNetQuantity, receiptQuantity, type ReceiptRow } from '../warehouse-operations/receiptQuantities'
 import type { ReceiptCounts } from '@/api/fabricReceiving'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, RouterLink } from 'vue-router'
 import axios from 'axios'
@@ -19,9 +28,15 @@ import { useAuthStore } from '@/stores/auth'
 import { handoverApi, HANDOVER_FACTORY, type HandoverAction, type HandoverData, type HandoverDocument, type HandoverIssuer, type HandoverLine, type HandoverPosting, type HandoverSave, type HandoverSummary, type HandoverWorkspace, type HandoverLinkInput, type HandoverLinkAction, type HandoverPurchaseSources, type HandoverListFilters } from '@/api/materialHandover'
 import type { HandoverPriorReceipt, HandoverReceiptLink, HandoverReceiptUnlink, HandoverRejectionFollowup, HandoverRejectionStatus } from '@/api/materialHandover'
 
+import { useId } from 'vue'
+import { materials, useOptions, useRecipients } from '@/features/warehouse-operations/fabricCatalog'
 const props = defineProps<{ external?: boolean }>()
 const supplierTemplateUrl = `${import.meta.env.BASE_URL}templates/material-handover/supplier-delivery-v1.xlsx`
 const route = useRoute(), auth = useAuthStore()
+const sourceReturn = computed(() => purchaseLocationId(route.query.purchase_id))
+const receiptResults = ref<string[]>([])
+const receiptReadError = ref('')
+const pendingReceiptRoute = '/modules/pmc-warehouse/fabric-warehouse/receipts?factory=huakang-c&view=pending'
 const key = computed(() => props.external ? new URLSearchParams(route.hash.replace(/^#/, '')).get('key') || '' : '')
 const api = computed(() => handoverApi(key.value))
 const tab = ref<'documents' | 'scan' | 'issuers' | 'monthly'>('documents')
@@ -36,7 +51,8 @@ const selected = ref<HandoverDocument | null>(null), draft = ref<HandoverData | 
 const movementLines = computed(() => new Map(selected.value?.data.lines.map((line, index) =>
   [line.id, { label: `第 ${index + 1} 行 ${line.item_name}`, unit: line.unit }])))
 const documentPanel = ref<HTMLElement | null>(null)
-const supplierDetailsOpen = ref(false)
+const documentDetailsOpen = ref(false)
+const printPanelOpen = ref(false)
 const manualCategories = new Set<string>()
 const error = ref(''), notice = ref(''), busy = ref(false), loading = ref(false)
 const showOptional = ref(false), voidReason = ref(''), showVoid = ref(false)
@@ -54,9 +70,11 @@ const originalPrintActive = ref(false)
 const printTrigger = ref<HTMLButtonElement | null>(null), summaryPrintTrigger = ref<HTMLButtonElement | null>(null)
 const codeHeading = ref<HTMLElement | null>(null)
 let printSequence = 0
-type PostingPart = { key: number; quantity: string; warehouse: string; location_id: string; lot: string; roll_no: string; counts?: ReceiptCounts }
+type PostingPart = { key: number; quantity: string; warehouse: string; location_id: string; lot: string; roll_no: string; counts?: ReceiptCounts; suggestedQuantity?: string }
 type PostingRow = {
   selected: boolean
+  packaging: ReturnType<typeof newReceiptPackaging>
+  issueRolls?: FabricIssuePlanLine[]
   parts: PostingPart[]
   batch_id: string
   purchase_source_id: string
@@ -66,6 +84,7 @@ type PostingRow = {
   showReceiptCounts: boolean
   previousRemaining?: string
   purchaseChoiceNeedsReview?: boolean
+  showPurchase?: boolean
 }
 const posting = ref<Record<string, PostingRow>>({})
 const receiptToLink = ref<{ lineId: string; receiptId: string } | null>(null)
@@ -75,11 +94,14 @@ const receiptObservationHistory = ref<HTMLDetailsElement | null>(null)
 const rejectionDraft = ref<{ observationId: string; lineId: string; status: HandoverRejectionStatus | ''; reason: string } | null>(null)
 const confirmedNewReceipts = ref<Record<string, boolean>>({})
 const maxPostingParts = 100
+const receiptRollDraftId = ref('')
 let nextPostingPartKey = 0
+const allocatePostingPartKey = () => ++nextPostingPartKey
 const receivingLocations = computed(() => (workspace.value?.inventory.locations ?? []).filter(location => location.status === 'ACTIVE'))
 const purchaseSources = ref<HandoverPurchaseSources | null>(null), purchaseLoading = ref(false), purchaseReady = ref(false), purchaseError = ref('')
 let purchaseSequence = 0
 const businessDate = ref(new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date()))
+const outboundDestination = ref('')
 const issuerName = ref(''), issuerSupplier = ref(''), issuerKind = ref<HandoverIssuer['kind']>('SUPPLIER'), issuerDays = ref(365), newLink = ref('')
 const bindSupplier = ref<Record<string,string>>({})
 type Management = { kind: 'create' | 'renew' | 'bind' | 'revoke'; id: string; body: HandoverLinkInput | HandoverLinkAction }
@@ -94,6 +116,14 @@ const receiptProgress = {
 const dirty = computed(() => Boolean(selected.value?.status === 'DRAFT' && draft.value && JSON.stringify(draft.value) !== JSON.stringify(selected.value.data)))
 const canUpload = computed(() => Boolean(props.external ? issuer.value : workspace.value?.can_operate))
 const warehouseSupplierDocument = computed(() => !props.external && Boolean(selected.value?.issuer_id) && selected.value?.data.kind === 'DELIVERY')
+const warehousePosting = computed(() => !props.external && selected.value?.status === 'CONFIRMED'
+  && selected.value.factory_id === 'huakang-c' && workspace.value?.can_operate)
+const compactDocument = computed(() => warehouseSupplierDocument.value || warehousePosting.value)
+function lineReference(line: HandoverLine) {
+  return [line.specification, line.color, line.lot && '缸号 ' + line.lot, line.roll_no && '卷号 ' + line.roll_no,
+    line.production_no && line.production_no !== selected.value?.data.production_no && '生产单 ' + line.production_no,
+    line.note].filter(Boolean).join(' · ')
+}
 const summaryDocument = computed(() =>
   (tab.value === 'documents' || tab.value === 'scan') && draft.value && !warehouseSupplierDocument.value
     ? selected.value
@@ -106,6 +136,20 @@ const locked = computed(() => busy.value || loading.value || purchaseLoading.val
 const printButtonsLocked = computed(() => locked.value || printPreparing.value !== null)
 const draftEditable = computed(() => selected.value?.status === 'DRAFT' && canPrepare.value && !locked.value)
 const suppliers = computed(() => workspace.value?.suppliers || [])
+const choiceId = useId()
+const { people: recipients } = useRecipients(() => !props.external && !!workspace.value && (tab.value === 'issuers' || (draftEditable.value && draft.value?.kind === 'ISSUE')),
+  () => workspace.value?.inventory?.documents ?? [])
+const { items: materialOptions } = useOptions('materials', materials, () => !props.external && !!workspace.value && draftEditable.value)
+function suggestMaterial(line: import('@/api/materialHandover').HandoverLine) {
+  if (props.external || !draftEditable.value) return
+  const row = materialOptions.value.find(item => item.code === line.item_code.trim())
+  if (!row || line.item_name && line.item_name !== row.name) return
+  line.item_name ||= row.name
+  line.specification ||= row.data.spec || ''
+  line.color ||= row.data.color || ''
+  line.unit ||= row.data.unit || ''
+  line.material_category ||= row.data.category || ''
+}
 const activeSuppliers = computed(() => suppliers.value.filter(row => row.status === 'ACTIVE'))
 const canMonthly = computed(() => props.external && Boolean(issuer.value?.kind === 'SUPPLIER' && issuer.value.supplier_id))
 type Pending = { kind: 'save' | 'confirm' | 'void' | 'post' | 'linkReceipt' | 'unlinkReceipt' | 'rejectionFollowup'; id: string; body: HandoverSave | HandoverAction | HandoverPosting | HandoverReceiptLink | HandoverReceiptUnlink | HandoverRejectionFollowup; print_after?: boolean }
@@ -126,7 +170,7 @@ function releasePrint() {
   originalPrintActive.value = false
 }
 function releaseUrls() { fileSequence.source++; fileSequence.qr++; for (const value of [sourceUrl.value, qrUrl.value]) if (value) URL.revokeObjectURL(value); sourceUrl.value = ''; qrUrl.value = ''; releasePrint() }
-function clear() { generation++; purchaseSequence++; purchaseSources.value = null; purchaseLoading.value = false; purchaseReady.value = false; purchaseError.value = ''; workspace.value = null; issuer.value = null; summaries.value = []; moreAvailable.value = false; total.value = 0; filters.value = emptyFilters(); appliedFilters.value = emptyFilters(); selected.value = null; draft.value = null; rejectionDraft.value = null; posting.value = {}; issuers.value = []; pending.value = null; managementPending.value = null; bindSupplier.value = {}; failedFiles.value = []; newLink.value = ''; scanCode.value = ''; releaseUrls(); error.value = ''; notice.value = ''; busy.value = false; loading.value = false }
+function clear() { generation++; purchaseSequence++; receiptReadError.value = ''; receiptResults.value = []; purchaseSources.value = null; purchaseLoading.value = false; purchaseReady.value = false; purchaseError.value = ''; workspace.value = null; issuer.value = null; summaries.value = []; moreAvailable.value = false; total.value = 0; filters.value = emptyFilters(); appliedFilters.value = emptyFilters(); selected.value = null; draft.value = null; rejectionDraft.value = null; posting.value = {}; issuers.value = []; pending.value = null; managementPending.value = null; bindSupplier.value = {}; failedFiles.value = []; newLink.value = ''; scanCode.value = ''; releaseUrls(); error.value = ''; notice.value = ''; busy.value = false; loading.value = false }
 function showError(e: unknown, message = getApiErrorMessage(e)) { if (axios.isAxiosError(e) && [401, 403].includes(e.response?.status || 0)) clear(); error.value = message }
 function scopeValid() { return props.external ? Boolean(key.value) : route.query.factory === HANDOVER_FACTORY }
 function readList(offset = 0) { return pendingDeliveriesOnly.value ? api.value.pendingDeliveries(offset) : api.value.list(offset, appliedFilters.value) }
@@ -145,8 +189,9 @@ watch([tab, locked, selected], async () => {
   if (tab.value === 'scan' && !locked.value && !selected.value) { await nextTick(); scanInput.value?.focus() }
 })
 watch(() => selected.value?.id, () => {
-  supplierDetailsOpen.value = false
-  if (warehouseSupplierDocument.value && selected.value?.status === 'CONFIRMED' && workspace.value?.can_operate) {
+  documentDetailsOpen.value = false
+  printPanelOpen.value = false
+  if (warehousePosting.value || (warehouseSupplierDocument.value && selected.value?.status === 'CONFIRMED' && workspace.value?.can_operate)) {
     documentPanel.value?.scrollIntoView?.({ block: 'start', inline: 'nearest' })
   }
 }, { flush: 'post' })
@@ -177,8 +222,14 @@ watch([
 ], initialize, { immediate: true })
 function accept(row: HandoverDocument, preserveReceipt = false) {
   const previous = selected.value
+  receiptReadError.value = ''
+  if (previous?.id !== row.id || previous?.revision !== row.revision || row.status === 'VOID') {
+    receiptResults.value = []; notice.value = ''
+  }
   const keepReceipt = preserveReceipt && previous?.id === row.id && previous.factory_id === row.factory_id &&
-    previous.status === 'CONFIRMED' && row.status === 'CONFIRMED' && row.data.kind === 'DELIVERY'
+    previous.status === 'CONFIRMED' && row.status === 'CONFIRMED' && previous.code_version === row.code_version && row.data.kind === previous.data.kind
+  if (!keepReceipt) outboundDestination.value = ''
+  if (!keepReceipt && !props.external && row.data.kind === 'DELIVERY') receiptRollDraftId.value = warehouseRequestId()
   receiptToLink.value = null
   receiptToUnlink.value = ''
   unlinkReason.value = ''
@@ -191,7 +242,8 @@ function accept(row: HandoverDocument, preserveReceipt = false) {
   posting.value = Object.fromEntries(row.data.lines.map(line => {
     const remaining = row.progress[line.id]?.remaining
     const quantity = remaining || line.quantity
-    const existing = keepReceipt ? posting.value[line.id] : undefined
+    const canKeepLine = row.data.kind !== 'DELIVERY' || (receiptQuantity(remaining ?? '') ?? 0n) > 0n
+    const existing = keepReceipt && canKeepLine ? posting.value[line.id] : undefined
     if (existing && previous) {
       const oldRemaining = previous.progress[line.id]?.remaining
       existing.previousRemaining = receiptDisplayQuantity(oldRemaining) !== receiptDisplayQuantity(remaining) ? oldRemaining : undefined
@@ -199,19 +251,21 @@ function accept(row: HandoverDocument, preserveReceipt = false) {
       // Only an untouched quantity suggestion follows the refreshed remainder.
       if (!existing.selected && existing.parts.length === 1 && first && !first.counts &&
         !first.warehouse && !first.location_id && first.quantity === (oldRemaining || line.quantity)) {
+        if (first.suggestedQuantity === first.quantity) first.suggestedQuantity = quantity
         first.quantity = quantity
       }
       return [line.id, existing]
     }
     return [line.id, {
-      selected: false, parts: [newPostingPart(line, quantity)],
+      selected: false, packaging: newReceiptPackaging(), parts: [newPostingPart(line, quantity)],
       batch_id: '', purchase_source_id: '', difference_reason: '', showReceiptCounts: false,
       procurementPending: false, procurementPendingReason: '',
     }]
   }))
 }
 function newPostingPart(line: HandoverLine, quantity = ''): PostingPart {
-  return { key: ++nextPostingPartKey, quantity, warehouse: '', location_id: '', lot: line.lot, roll_no: line.roll_no }
+  return { key: allocatePostingPartKey(), quantity, warehouse: '', location_id: '', lot: line.lot, roll_no: line.roll_no,
+    ...(quantity ? { suggestedQuantity: quantity } : {}) }
 }
 function receiptWarehouses(line: HandoverLine) {
   return [...new Set(receivingLocations.value.filter(location => location.category === line.material_category).map(location => location.warehouse))]
@@ -245,7 +299,7 @@ function toggleReceiptCounts(row: PostingRow) {
       const defaults = receiptCountDefaults(part)
       return receiptCountFields.every(field => part.counts?.[field.key] === defaults[field.key])
     })
-    if (untouched) for (const part of row.parts) delete part.counts
+    if (untouched && !receiptPackagingDirty(row.packaging)) for (const part of row.parts) delete part.counts
   }
   row.showReceiptCounts = !row.showReceiptCounts
 }
@@ -253,6 +307,37 @@ function addReceiptPart(row: PostingRow, line: HandoverLine) {
   const part = newPostingPart(line)
   if (row.parts[0]?.counts) part.counts = newReceiptCounts()
   row.parts.push(part)
+}
+function receiptRollRows(row: PostingRow): ReceiptRow[] {
+  return row.parts.map(part => {
+    const defaults = receiptCountDefaults(part)
+    const suggested = part.suggestedQuantity === part.quantity && (!part.counts ||
+      receiptCountFields.every(field => part.counts?.[field.key] === defaults[field.key]))
+    return { key: part.key, dye_lot: part.lot, roll_no: part.roll_no, location_id: part.location_id,
+      ...(suggested ? newReceiptCounts() : part.counts ?? defaults) }
+  })
+}
+function packagingRows(line: HandoverLine, row: PostingRow): ReceiptRow[] {
+  return row.parts.map(part => ({
+    key: part.key, dye_lot: part.lot.trim() || line.lot, roll_no: part.roll_no,
+    location_id: postingPartAmount(part) === 0n ? '未入库' : part.location_id,
+    ...(part.counts ?? receiptCountDefaults(part)),
+  }))
+}
+function receiptRollLimit(lineId: string) {
+  return maxPostingParts - Object.entries(posting.value).reduce((count, [id, row]) =>
+    count + (id !== lineId && row.selected ? row.parts.length : 0), 0)
+}
+function setReceiptRolls(row: PostingRow, rolls: ReceiptRow[]) {
+  const previous = new Map(row.parts.map(part => [part.key, part]))
+  const locations = new Map(receivingLocations.value.map(place => [place.id, place.warehouse]))
+  row.parts = rolls.map(roll => {
+    const original = previous.get(roll.key)
+    if (original && original.roll_no === roll.roll_no) return original
+    return { key: roll.key, quantity: roll.counted_quantity, lot: roll.dye_lot, roll_no: roll.roll_no,
+      location_id: roll.location_id, warehouse: locations.get(roll.location_id) ?? '',
+      ...(row.showReceiptCounts || receiptPackagingDirty(row.packaging) || original?.counts ? { counts: newReceiptCounts(roll.counted_quantity) } : {}) }
+  })
 }
 function postingPartAmount(part: PostingPart) {
   return part.counts ? receiptNetQuantity(part.counts) : postingPartQuantity(part.quantity)
@@ -281,6 +366,10 @@ function receiptDuplicateIssue(line: HandoverLine, row: PostingRow) {
 function receiptInputIssue(line: HandoverLine, row: PostingRow) {
   const progressIssue = receiptProgressIssue(line.id, row)
   if (progressIssue) return progressIssue
+  if (!validReceiptPackaging(row.packaging, line.material_category)) return '请核对整捆标准，须为大于零的数字，最多六位小数。'
+  if (receiptPackagingDirty(row.packaging) && row.parts.some(part => !part.lot.trim() && !line.lot)) {
+    return '登记交接包装请填写缸号。'
+  }
   for (const part of row.parts) {
     const amount = postingPartAmount(part)
     if (part.counts) {
@@ -305,15 +394,29 @@ function receiptDisplayQuantity(value: string | undefined) {
   const amount = value ? receiptQuantity(value) : undefined
   return amount === undefined ? value || '—' : quantityText(amount)
 }
+function receiptLineComplete(id: string) {
+  return receiptQuantity(selected.value?.progress[id]?.remaining ?? '') === 0n
+}
+const deliveryComplete = computed(() => {
+  const doc = selected.value
+  return !props.external && doc?.status === 'CONFIRMED' && doc.data.kind === 'DELIVERY' &&
+    (doc.processing_status === 'COMPLETE' || (doc.data.lines.length > 0 && doc.data.lines.every(line => receiptLineComplete(line.id))))
+})
 function receiptProgressIssue(id: string, row: PostingRow) {
   const remaining = receiptQuantity(selected.value?.progress[id]?.remaining ?? '')
-  if (remaining === 0n) return row.selected ? '该物料已收货完成，请取消勾选。' : undefined
+  if (remaining === undefined) return '未能确认这项的剩余数量，请刷新进度。'
+  if (remaining === 0n) return '这项已收完，不能重复入库。'
   const total = postingTotal(row.parts)
-  if (remaining !== undefined && total !== undefined && total > remaining) return '分仓净入库合计超过单据尚余，请核对各仓位数量。'
+  if (total !== undefined && total > remaining) {
+    const unit = selected.value?.data.lines.find(line => line.id === id)?.unit ?? ''
+    return '分仓净入库合计超过单据尚余，最多还可收 ' + quantityText(remaining) + ' ' + unit + '。'
+  }
 }
-async function loadPurchaseSources() {
+const receiptProgressBlocked = computed(() =>
+  Object.entries(posting.value).some(([id, row]) => row.selected && !!receiptProgressIssue(id, row)))
+async function loadPurchaseSources(recheckOnChange = true) {
   const doc = selected.value
-  if (props.external || !doc || doc.status !== 'CONFIRMED' || doc.data.kind !== 'DELIVERY') return
+  if (props.external || !doc || doc.status !== 'CONFIRMED' || doc.data.kind !== 'DELIVERY' || deliveryComplete.value) return
   const epoch = generation, ticket = ++purchaseSequence, client = api.value
   purchaseSources.value = null
   if (workspace.value?.can_read_purchase === false) {
@@ -324,9 +427,14 @@ async function loadPurchaseSources() {
   try {
     const result = await client.purchaseSources(doc.id)
     if (epoch !== generation || ticket !== purchaseSequence || selected.value?.id !== doc.id) return
-    if (result.document_revision !== selected.value.revision) { purchaseError.value = '单据已变化，请重新打开后核对采购实收进度。'; return }
+    if (result.document_revision !== selected.value.revision) {
+      purchaseError.value = '单据已变化，请点「刷新进度」核对后再收料。'
+      if (recheckOnChange) await recheckDelivery(true)
+      return
+    }
     purchaseSources.value = result
     for (const [lineId, state] of Object.entries(posting.value)) {
+      if (receiptLineComplete(lineId)) continue
       const values = result.lines[lineId] ?? []
       if (state.purchase_source_id) {
         if (!values.some(value => value.id === state.purchase_source_id && value.can_receive)) {
@@ -346,6 +454,21 @@ async function loadPurchaseSources() {
 function purchaseChoice(line: HandoverLine) {
   const state = posting.value[line.id]
   return state?.procurementPending ? undefined : purchaseSources.value?.lines[line.id]?.find(value => value.id === state?.purchase_source_id)
+}
+const matchedPurchases = computed(() => Object.fromEntries(
+  (selected.value?.data.lines ?? []).map(line => [line.id, matchedPurchase(line)] as const),
+))
+function matchedPurchase(line: HandoverLine) {
+  const source = purchaseChoice(line)
+  if (!warehousePosting.value || !source?.can_receive || (source.source_type && source.source_type !== 'PURCHASE')
+    || !source.suggested || !source.primary_match || source.remaining == null
+    || purchaseSources.value?.match_status?.[line.id] !== 'MATCHED'
+    || !purchaseReady.value || Number(selected.value?.progress[line.id]?.remaining) <= 0
+    || postingTotal(posting.value[line.id]!.parts) === 0n || purchaseOverage(line)) return
+  if (purchaseSources.value.lines[line.id]?.filter(item => item.primary_match).length === 1) return source
+}
+function purchaseCollapsed(line: HandoverLine) {
+  return !posting.value[line.id]?.showPurchase && !!matchedPurchases.value[line.id]
 }
 function purchaseMatchMessage(line: HandoverLine) {
   const state = posting.value[line.id]
@@ -369,6 +492,63 @@ function purchaseOverage(line: HandoverLine) {
   const total = postingTotal(parts)
   return total !== undefined && total > remaining
 }
+function pauseReceipt() {
+  receiptReadError.value = '暂时无法核对最新入库进度，已暂停收料。请点「刷新进度」核对后再办理。'
+  purchaseReady.value = false
+}
+// Revisiting an old receipt window or receiving a definite conflict only triggers reads.
+// Keep the frozen request intact if a previous submission has an unknown outcome.
+async function recheckDelivery(afterConflict = false) {
+  const before = selected.value
+  if (props.external || !scopeValid() || !workspace.value?.can_operate || before?.status !== 'CONFIRMED' ||
+      before.data.kind !== 'DELIVERY' || pending.value || managementPending.value ||
+      (!afterConflict && (locked.value || printPreparing.value || !['documents', 'scan'].includes(tab.value)))) return
+  const epoch = generation, client = api.value
+  loading.value = true
+  try {
+    const latest = await client.detail(before.id)
+    if (epoch !== generation || selected.value !== before) return
+    if (latest.id !== before.id || latest.factory_id !== before.factory_id || latest.data.kind !== 'DELIVERY') {
+      throw new Error('无法核对当前送货单。')
+    }
+    const changed = latest.status !== before.status || latest.revision !== before.revision ||
+      latest.code_version !== before.code_version || latest.processing_status !== before.processing_status ||
+      JSON.stringify(latest.progress) !== JSON.stringify(before.progress) ||
+      JSON.stringify(latest.movements) !== JSON.stringify(before.movements)
+    const reviewChanged = JSON.stringify(latest.prior_receipts) !== JSON.stringify(before.prior_receipts)
+    if (!changed && !reviewChanged && !afterConflict && !receiptReadError.value) return
+    if (latest.status !== 'CONFIRMED' || latest.code_version !== before.code_version) releaseUrls()
+    if (changed || reviewChanged || receiptReadError.value) {
+      accept(latest, true)
+      notice.value = ''; receiptResults.value = []; error.value = ''
+      if (latest.status === 'CONFIRMED' && !deliveryComplete.value) {
+        if (changed) error.value = '送货单进度已变化，请核对最新剩余数量后再确认。'
+        else if (reviewChanged) error.value = '相关入库记录已变化，请重新核对原实收。'
+      }
+      if (afterConflict || deliveryComplete.value || latest.status === 'VOID') {
+        await nextTick()
+        if (epoch !== generation) return
+        documentPanel.value?.scrollIntoView?.({ block: 'start', inline: 'nearest' })
+      }
+    }
+    if (latest.status === 'CONFIRMED' && !deliveryComplete.value) {
+      const fresh = await client.workspace()
+      if (epoch !== generation) return
+      workspace.value = fresh
+      // At most one follow-up read if the original and purchase sources changed between requests.
+      await loadPurchaseSources(false)
+    }
+    if (changed && epoch === generation) {
+      try { await reloadList() }
+      catch (failure) { if (epoch === generation) showError(failure, '原单已更新，左侧列表刷新失败，请重新查询列表。') }
+    }
+  } catch (failure) {
+    if (epoch === generation) { pauseReceipt(); showError(failure) }
+  } finally { if (epoch === generation) loading.value = false }
+}
+function checkOnReturn() {
+  if (document.visibilityState !== 'hidden') void recheckDelivery()
+}
 async function open(id: string, { preserveReceipt = false } = {}) {
   if (locked.value || dirty.value) { error.value = dirty.value ? '请先保存当前核对内容，再切换单据。' : '请先核对未确认的提交结果。'; return }
   releaseUrls()
@@ -378,9 +558,12 @@ async function open(id: string, { preserveReceipt = false } = {}) {
     accept(row, preserveReceipt)
     if (!props.external) { const latest = await client.workspace(); if (epoch !== generation) return; workspace.value = latest }
     await loadPurchaseSources()
-  }
-  catch (e) { if (epoch === generation) showError(e) }
-  finally { if (epoch === generation) loading.value = false }
+  } catch (e) {
+    if (epoch === generation) {
+      if (preserveReceipt && selected.value?.id === id && selected.value.data.kind === 'DELIVERY') pauseReceipt()
+      showError(e)
+    }
+  } finally { if (epoch === generation) loading.value = false }
 }
 async function upload(files: File[]) {
   if (!canUpload.value || locked.value || dirty.value) { error.value = '请先保存当前草稿或核对未确认的提交结果。'; return }
@@ -421,7 +604,7 @@ function unsure(e: unknown) { return axios.isAxiosError(e) && (!e.response || [4
 async function mutate(value: Pending) {
   if (busy.value) return
   const epoch = generation, client = api.value; pending.value ||= clone(value); const frozen = pending.value
-  busy.value = true; error.value = ''; notice.value = ''
+  busy.value = true; error.value = ''; notice.value = ''; receiptResults.value = []
   try {
     let result: HandoverDocument
     if (frozen.kind === 'save') result = await client.save(frozen.id, frozen.body as HandoverSave)
@@ -443,6 +626,7 @@ async function mutate(value: Pending) {
       notice.value = '拒收处理结果已保存。'
     } else if (frozen.kind === 'post') {
       const lines = (frozen.body as HandoverPosting).lines
+      receiptResults.value = result.posted_receipt_ids ?? []
       if (lines.every(line => line.receipt_counts && receiptQuantity(line.quantity) === 0n)) {
         notice.value = '本次收料差异已保存，净入库量为零。可在本单收料差异记录中查看。'
       } else if (lines.some(line => line.procurement_pending_reason)) {
@@ -461,11 +645,20 @@ async function mutate(value: Pending) {
         ? '已保存为待核对单据。仓库可在单据管理中查看原件并补全；补齐并确认后才能打印交接二维码。'
         : '单据已保存。'
     }
-    if (frozen.print_after) await startPrint('original')
+    if (frozen.print_after) {
+      printPanelOpen.value = true
+      await startPrint('original')
+    }
     // Refresh failures must never change a completed write into a failed write.
     try { await reloadList(); if (!props.external) { const inventory = await client.workspace(); if (epoch === generation) { workspace.value = inventory; await loadPurchaseSources() } } }
     catch (e) { if (epoch === generation) error.value = `操作已保存；刷新失败，请重新打开单据核对：${getApiErrorMessage(e)}` }
-  } catch (e) { if (epoch === generation) { if (!unsure(e)) pending.value = null; showError(e) } }
+  } catch (e) {
+    if (epoch !== generation) return
+    if (!unsure(e)) pending.value = null
+    showError(e)
+    if (epoch === generation && !pending.value && ['post', 'linkReceipt', 'unlinkReceipt'].includes(frozen.kind)
+        && axios.isAxiosError(e) && e.response?.status === 409) await recheckDelivery(true)
+  }
   finally { if (epoch === generation) busy.value = false }
 }
 function draftSnapshot() {
@@ -493,15 +686,42 @@ function voidDocument() {
   showVoid.value = false
 }
 async function scan() {
-  if (locked.value || dirty.value) return
+  if (props.external || locked.value || dirty.value || !scopeValid()) return
   releaseUrls()
-  const epoch = generation; loading.value = true; error.value = ''
-  try { const row = await api.value.scan(scanCode.value.trim()); if (epoch !== generation) return; accept(row); tab.value = 'scan'; const latest = await api.value.workspace(); if (epoch === generation) { workspace.value = latest; await loadPurchaseSources() } }
-  catch (e) { if (epoch === generation) showError(e) }
+  const epoch = generation, client = api.value
+  loading.value = true; error.value = ''
+  try {
+    let row: HandoverDocument
+    try { row = await client.scan(scanCode.value.trim()) }
+    catch (failure) {
+      if (epoch !== generation) return
+      const detail = axios.isAxiosError(failure) && failure.response?.status === 409
+        ? failure.response.data?.detail : undefined
+      if (detail?.code !== 'DELIVERY_VOID' || typeof detail.document_id !== 'string') throw failure
+      // The QR code is invalid for posting. Only display its voided original.
+      selected.value = null; draft.value = null; receiptResults.value = []; notice.value = ''
+      try { row = await client.detail(detail.document_id) }
+      catch (lookupError) {
+        if (epoch === generation) {
+          const denied = axios.isAxiosError(lookupError) && [401, 403].includes(lookupError.response?.status ?? 0)
+          if (denied) showError(lookupError)
+          else showError(lookupError, (detail.message || '这张送货单已作废，不能入库。') + ' 未能读取原单，请稍后再查。')
+        }
+        return
+      }
+      if (row.id !== detail.document_id || row.factory_id !== HANDOVER_FACTORY ||
+          row.status !== 'VOID' || row.data.kind !== 'DELIVERY') throw failure
+    }
+    if (epoch !== generation) return
+    accept(row)
+    tab.value = 'scan'
+    const latest = await client.workspace()
+    if (epoch === generation) { workspace.value = latest; await loadPurchaseSources() }
+  } catch (e) { if (epoch === generation) showError(e) }
   finally { if (epoch === generation) loading.value = false }
 }
 function confirmReceiptLink(lineId: string, receipt: HandoverPriorReceipt) {
-  if (!selected.value || locked.value || !receipt.can_link) return
+  if (!selected.value || locked.value || receiptReadError.value || deliveryComplete.value || receiptLineComplete(lineId) || !receipt.can_link) return
   void mutate({ kind: 'linkReceipt', id: selected.value.id, body: {
     factory_id: HANDOVER_FACTORY, request_id: uuid(), expected_revision: selected.value.revision,
     line_id: lineId, receipt_id: receipt.id,
@@ -550,8 +770,9 @@ function saveRejectionFollowup() {
   } })
 }
 function post() {
-  if (!selected.value || !workspace.value || locked.value) return
+  if (props.external || selected.value?.status !== 'CONFIRMED' || !workspace.value?.can_operate || locked.value) return
   const receiving = selected.value.data.kind === 'DELIVERY'
+  if (receiving && (deliveryComplete.value || receiptReadError.value || receiptProgressBlocked.value)) return
   if (receiving && !purchaseReady.value) { error.value = '请先加载并核对采购待收明细。'; return }
   const selectedRows = Object.entries(posting.value).filter(([, row]) => row.selected)
   if (!selectedRows.length) { error.value = '请勾选本次实际收到或发出的明细。'; return }
@@ -584,7 +805,11 @@ function post() {
       if (issue) { error.value = issue; return }
     }
   }
-  const lines = selectedRows.flatMap(([line_id, row]) => {
+  const lines = selectedRows.flatMap<HandoverPosting['lines'][number]>(([line_id, row]) => {
+    if (!receiving && row.issueRolls?.length) {
+      return row.issueRolls.map(pick => ({ line_id, quantity: pick.quantity, batch_id: pick.batch_id,
+        location_id: '', lot: '', roll_no: '', issue_roll_mode: pick.mode }))
+    }
     const originalRoll = selected.value?.data.lines.find(line => line.id === line_id)?.roll_no
     const choice = row.procurementPending ? undefined : purchaseSources.value?.lines[line_id]?.find(value => value.id === row.purchase_source_id)
     return row.parts.map(part => {
@@ -598,14 +823,38 @@ function post() {
     })
   })
   if (lines.length > maxPostingParts) { error.value = '一次最多办理 100 条收发明细，请分次办理。'; return }
+  const packaging = Object.fromEntries(selectedRows.flatMap(([id, row]) =>
+    receiving && row.packaging.standard_quantity ? [[id, { ...row.packaging }]] : []))
   void mutate({ kind: 'post', id: selected.value.id, body: {
+    ...(Object.keys(packaging).length ? { receipt_packaging: packaging } : {}),
     factory_id: HANDOVER_FACTORY, request_id: uuid(), expected_revision: selected.value.revision,
     expected_inventory_revision: workspace.value.inventory.revision, code_version: selected.value.code_version,
     business_date: businessDate.value, lines,
+    ...(!receiving && outboundDestination.value === 'INDONESIA' ? { issue_destination: 'INDONESIA' as const } : {}),
     ...(Object.keys(manualReceiptReviews).length ? { manual_receipt_reviews: manualReceiptReviews } : {}),
   } })
 }
 function batches(line: HandoverLine) { return (workspace.value?.inventory.stock || []).filter(b => b.item_code === line.item_code && b.unit === line.unit && Number(b.available_quantity) > 0 && (!line.lot || b.lot === line.lot)) }
+function selectedFabricBatches(line: HandoverLine, row: PostingRow) {
+  if (line.material_category !== 'FABRIC') return []
+  const ids = new Set(row.issueRolls?.length ? row.issueRolls.map(pick => pick.batch_id) : [row.batch_id])
+  return batches(line).filter(batch => batch.material_category === 'FABRIC' && ids.has(batch.id))
+}
+function issueRollCandidates(line: HandoverLine) {
+  return rollCandidates(batches(line).filter(batch => batch.item_name === line.item_name
+    && batch.material_category === line.material_category && (!line.roll_no || line.roll_no === batch.roll_no)))
+}
+function issuePickLabel(row: PostingRow, batchId: string, unit: string) {
+  const pick = row.issueRolls?.find(item => item.batch_id === batchId)
+  return pick ? `${pick.mode === 'CUT' ? '散剪' : '整卷'} ${pick.quantity} ${unit}` : ''
+}
+function chooseIssueRolls(lineId: string, picks: FabricIssuePlanLine[]) {
+  const row = posting.value[lineId]
+  if (row) {
+    row.issueRolls = picks
+    row.selected = !!picks.length
+  }
+}
 async function preview(kind: 'source' | 'qr') {
   if (!selected.value || loading.value || busy.value || (kind === 'qr' && (warehouseSupplierDocument.value || selected.value.status !== 'CONFIRMED'))) return
   const identifier = selected.value.id, ticket = ++fileSequence[kind]
@@ -754,6 +1003,8 @@ function finishPrint() { originalPrintActive.value = false }
 function preventUnload(event: BeforeUnloadEvent) { if (dirty.value || pending.value || managementPending.value) { event.preventDefault(); event.returnValue = '' } }
 function refreshAuthorization() { void initialize() }
 window.addEventListener('authorization-context-changed', refreshAuthorization)
+window.addEventListener('focus', checkOnReturn)
+document.addEventListener('visibilitychange', checkOnReturn)
 window.addEventListener('beforeunload', preventUnload)
 window.addEventListener('afterprint', finishPrint)
 onBeforeRouteLeave(() => { if (dirty.value || pending.value || managementPending.value) { error.value = '请先保存核对内容或确认提交结果，再离开。'; return false }; return true })
@@ -762,6 +1013,8 @@ onBeforeUnmount(() => {
   generation++
   releaseUrls()
   window.removeEventListener('authorization-context-changed', refreshAuthorization)
+  window.removeEventListener('focus', checkOnReturn)
+  document.removeEventListener('visibilitychange', checkOnReturn)
   window.removeEventListener('beforeunload', preventUnload)
   window.removeEventListener('afterprint', finishPrint)
 })
@@ -772,12 +1025,23 @@ onBeforeUnmount(() => {
     <HandoverSummaryPrint v-if="summaryDocument" :document="summaryDocument" :qr-url="qrUrl" />
     <HandoverOriginalPrint v-if="printBlob" :file="printBlob" :token="printToken" @ready="originalReady" @failed="originalFailed" />
     <header class="handover-header">
-      <RouterLink v-if="!external" class="handover-back" to="/modules/pmc-warehouse/fabric-warehouse/receipts?factory=huakang-c&view=pending"><span aria-hidden="true">←</span> 返回待收料</RouterLink>
+      <RouterLink v-if="!external" class="handover-back" :to="sourceReturn ? purchaseLocation(sourceReturn) : pendingReceiptRoute"><span aria-hidden="true">←</span> {{ sourceReturn ? '返回来源单' : '返回待收料' }}</RouterLink>
       <div><p class="eyebrow">{{ external ? '专用制单入口' : '华康C · 布料仓' }}</p><h1>制单与扫码交接</h1><p>{{ external ? `${issuer?.name || '制单方'} · 上传原单，核对明细后生成交接二维码` : '统一整理送货与领料单据，按实际数量分批收发' }}</p></div>
       <span class="scope-badge">{{ external ? (issuer?.name || '专用制单入口') : '仓库端 · 全部制单方' }}</span>
     </header>
+    <template v-if="!external">
+      <datalist :id="choiceId"><option v-for="name in recipients" :key="name" :value="name" /></datalist>
+      <datalist :id="choiceId + '-materials'"><option v-for="row in materialOptions" :key="row.id" :value="row.code">{{ row.name }}</option></datalist>
+    </template>
     <nav class="handover-tabs" aria-label="单据交接功能"><button :class="{ active: tab === 'documents' }" :aria-current="tab === 'documents' ? 'page' : undefined" @click="tab = 'documents'">{{ external ? '上传与打印' : '单据管理' }}</button><button v-if="!external" :class="{ active: tab === 'scan' }" :aria-current="tab === 'scan' ? 'page' : undefined" @click="tab = 'scan'">扫码收发</button><button v-if="canMonthly" :class="{ active: tab === 'monthly' }" @click="tab = 'monthly'">本供应商数量记录</button><button v-if="!external && workspace?.can_manage" :class="{ active: tab === 'issuers' }" @click="tab = 'issuers'">制单方与链接</button></nav>
-    <p v-if="error" class="handover-message error" role="alert">{{ error }}</p><p v-if="notice" class="handover-message success" role="status">{{ notice }}</p>
+    <p v-if="error" class="handover-message error" role="alert">{{ error }}</p>
+    <div v-if="notice" class="handover-message success" role="status">
+      {{ notice }}
+      <div v-if="!external && workspace?.can_read_purchase === true && receiptResults.length" class="handover-receipt-result">
+        <RouterLink v-for="(id, index) in receiptResults" :key="id" :to="receiptHistory(id)">查看本次入库{{ receiptResults.length > 1 ? ' ' + (index + 1) : '' }}</RouterLink>
+        <RouterLink :to="pendingReceiptRoute">继续收料</RouterLink>
+      </div>
+    </div>
     <p v-if="loading || busy" class="handover-message" role="status">{{ busy ? '正在处理，请稍候…' : '正在加载…' }}</p>
     <aside v-if="pending && !busy" class="handover-message warning"><p>提交结果尚未确认，已保留原提交内容。可重试原提交；请勿另建一笔重复收发。</p><button @click="mutate(pending)">重试原提交</button></aside>
     <aside v-if="managementPending && !busy" class="handover-message warning"><p>链接操作结果待确认，已保留原请求。</p><button @click="manage(managementPending)">重试原链接操作</button></aside>
@@ -785,7 +1049,7 @@ onBeforeUnmount(() => {
     <section v-else-if="tab === 'issuers' && !external && workspace?.can_manage" class="card">
       <h2>发放专用制单链接</h2><p>每家供应商使用固定入口，只能查看本供应商通过专用入口提交的单据；领用方只能查看本入口单据。仓库内部上传的原件不会自动对外开放，实物收发由仓库确认。</p>
       <p v-if="!activeSuppliers.length" class="review-warning">请先在布料仓「基础资料 → 往来单位」维护并启用供应商，再回到这里发放链接。</p>
-      <form class="fields" @submit.prevent="createIssuer"><label>用途<select v-model="issuerKind" :disabled="locked"><option value="SUPPLIER">供应商送货</option><option value="REQUESTOR">裁床 / 车间领料</option></select></label><label v-if="issuerKind==='SUPPLIER'">供应商基础资料<select v-model="issuerSupplier" required :disabled="locked" aria-label="入口供应商"><option value="">请选择已启用供应商</option><option v-for="party in activeSuppliers" :key="party.id" :value="party.id">{{ party.code }} · {{ party.name }}</option></select></label><label v-else>领用方名称<input v-model="issuerName" required maxlength="255" :disabled="locked" /></label><label>有效天数<input v-model.number="issuerDays" type="number" min="1" max="365" :disabled="locked" /></label><button :disabled="locked">生成专用链接</button></form>
+      <form class="fields" @submit.prevent="createIssuer"><label>用途<select v-model="issuerKind" :disabled="locked"><option value="SUPPLIER">供应商送货</option><option value="REQUESTOR">裁床 / 车间领料</option></select></label><label v-if="issuerKind==='SUPPLIER'">供应商基础资料<select v-model="issuerSupplier" required :disabled="locked" aria-label="入口供应商"><option value="">请选择已启用供应商</option><option v-for="party in activeSuppliers" :key="party.id" :value="party.id">{{ party.code }} · {{ party.name }}</option></select></label><label v-else>领用方名称<input v-model="issuerName" :list="external ? undefined : choiceId" required maxlength="255" :disabled="locked" /></label><label>有效天数<input v-model.number="issuerDays" type="number" min="1" max="365" :disabled="locked" /></label><button :disabled="locked">生成专用链接</button></form>
       <label v-if="newLink" class="link-result">请保存并发给对应制单方<input :value="newLink" readonly aria-label="专用制单链接" /></label>
       <p>更新链接会让旧密钥失效，原单据和月度记录仍归同一供应商。旧入口必须先关联基础资料，不能凭名称自动合并。</p><div class="table-scroll"><table><thead><tr><th>制单方 / 编号</th><th>用途</th><th>有效期</th><th>状态</th><th>操作</th></tr></thead><tbody><tr v-for="value in issuers" :key="value.id"><td>{{ value.name }}<small>{{ value.supplier_code || (value.kind==='SUPPLIER'?'基础资料待关联':'领用方') }}</small></td><td>{{ value.kind === 'SUPPLIER' ? '送货' : '领料' }}</td><td>{{ value.expires_at.slice(0, 10) }}</td><td>{{ value.active ? '可用' : '已停用' }}</td><td><template v-if="value.kind==='SUPPLIER' && !value.supplier_id"><select v-model="bindSupplier[value.id]" :disabled="locked" :aria-label="`${value.name}关联供应商`"><option value="">选择同名基础资料</option><option v-for="party in activeSuppliers.filter(p=>p.name===value.name)" :key="party.id" :value="party.id">{{ party.code }} · {{ party.name }}</option></select><button :disabled="locked || !bindSupplier[value.id]" @click="linkAction(value,'bind')">关联原入口</button></template><button v-else :disabled="locked" @click="linkAction(value,'renew')">续期并更新链接</button><button v-if="value.active" :disabled="locked" @click="linkAction(value,'revoke')">停用链接</button></td></tr></tbody></table></div>
     </section>
@@ -847,10 +1111,10 @@ onBeforeUnmount(() => {
           </button>
           <button v-if="moreAvailable" :disabled="locked" @click="loadMore">加载更早单据</button>
         </aside>
-        <section ref="documentPanel" class="card document-detail">
+        <section ref="documentPanel" class="card document-detail" :class="{ 'posting-detail': warehousePosting }">
           <div v-if="!selected" class="empty"><span class="empty-symbol" aria-hidden="true">{{ tab === 'scan' ? '▦' : '≡' }}</span><h2>{{ tab === 'scan' ? '等待扫描交接二维码' : '选择单据，查看原件与明细' }}</h2><p>{{ tab === 'scan' ? '使用上方扫码框，或从左侧选择单据。' : external ? '从左侧选择已有单据，也可上传原单后开始核对。' : '从左侧选择单据。供应商已确认的送货单可直接收料。' }}</p><div class="empty-steps"><span><b>01</b>{{ !external ? '打开交接单' : '上传或选择原单' }}</span><span><b>02</b>{{ !external ? '核对本次数量与仓位' : '核对数量与单位' }}</span><span><b>03</b>{{ !external ? '确认本次实物收发' : '确认并打印二维码' }}</span></div><small>{{ !external ? '未到货或未发出的物料不勾选，剩余数量保留到下次办理。' : '原件与核对明细一起保留；确认单据后，实物收发仍需仓库办理。' }}</small></div>
           <template v-else-if="draft">
-            <div v-if="warehouseSupplierDocument" class="detail-heading supplier-document-heading">
+            <div v-if="compactDocument" class="detail-heading supplier-document-heading">
               <div>
                 <div class="supplier-document-title">
                   <h2>{{ selected.data.source_no || selected.file_name }}</h2>
@@ -858,8 +1122,10 @@ onBeforeUnmount(() => {
                   <span v-if="selected.status !== 'VOID'" class="supplier-document-progress">{{ progressLabels[selected.processing_status] }}</span>
                 </div>
                 <p class="supplier-document-meta">
+                  <span>{{ selected.data.kind === 'DELIVERY' ? '送货单' : '领料单' }}</span>
                   <strong>{{ selected.data.counterparty || '制单方待补' }}</strong>
-                  <span v-if="selected.data.document_date">送货日期 <time :datetime="selected.data.document_date">{{ selected.data.document_date }}</time></span>
+                  <span v-if="selected.data.document_date"><time :datetime="selected.data.document_date">{{ selected.data.document_date }}</time></span>
+                  <span v-if="selected.data.production_no">生产单 {{ selected.data.production_no }}</span>
                   <span>{{ selected.data.lines.length }} 项物料</span>
                 </p>
               </div>
@@ -870,11 +1136,16 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="receipt-secondary-action"
-                  :aria-expanded="supplierDetailsOpen"
-                  aria-controls="handover-supplier-document-details"
-                  @click="supplierDetailsOpen = !supplierDetailsOpen"
+                  :aria-expanded="documentDetailsOpen"
+                  :aria-controls="warehouseSupplierDocument ? 'handover-supplier-document-details' : 'handover-document-details'"
+                  @click="documentDetailsOpen = !documentDetailsOpen"
                 >
-                  <ChevronDown :size="15" aria-hidden="true" />单据明细
+                  <ChevronDown :size="15" aria-hidden="true" />单据明细<span v-if="selected.warnings.length">（{{ selected.warnings.length }} 条提示）</span>
+                </button>
+                <button v-if="!warehouseSupplierDocument" type="button" class="receipt-secondary-action"
+                  :aria-expanded="printPanelOpen" aria-controls="handover-print-panel" :disabled="!!printPreparing"
+                  @click="printPanelOpen = !printPanelOpen">
+                  <ChevronDown :size="15" aria-hidden="true" />二维码与打印
                 </button>
               </div>
             </div>
@@ -886,6 +1157,10 @@ onBeforeUnmount(() => {
               </div>
               <button @click="preview('source')">查看原件</button>
             </div>
+            <DeliveryReceiptEvidence v-if="!external && selected.data.kind === 'DELIVERY' && selected.status !== 'DRAFT'"
+              :document="selected" :complete="deliveryComplete" :can-read-history="workspace?.can_read_purchase === true"
+              :busy="locked" @refresh="open(selected.id, { preserveReceipt: true })" />
+            <p v-if="!external && selected.data.kind === 'DELIVERY' && receiptReadError" class="review-warning error" role="alert">{{ receiptReadError }}</p>
             <div v-if="!external && selected.receipt_rejection" class="receipt-rejection-overview">
               <HandoverRejectionSummary :summary="selected.receipt_rejection" />
               <button type="button" class="receipt-secondary-action" @click="showReceiptObservations">查看收料差异</button>
@@ -900,11 +1175,11 @@ onBeforeUnmount(() => {
                <p v-else>{{ external ? '不清楚的信息可留空，点击下方“保存，交仓库补全”。仓库可查看原件并继续补录。' : '可先保存待核对单据，补齐后再确认。保存和确认单据均不会直接入库。' }}</p>
             </section>
             <div
-              v-show="!warehouseSupplierDocument || supplierDetailsOpen"
-              :id="warehouseSupplierDocument ? 'handover-supplier-document-details' : undefined"
-              :class="warehouseSupplierDocument ? 'supplier-document-details' : 'document-review-fields'"
+              v-show="!compactDocument || documentDetailsOpen"
+              :id="warehouseSupplierDocument ? 'handover-supplier-document-details' : 'handover-document-details'"
+              :class="compactDocument ? 'supplier-document-details' : 'document-review-fields'"
             >
-              <p v-if="warehouseSupplierDocument" class="supplier-document-note">原始文件 {{ selected.file_name }}</p>
+              <p v-if="compactDocument" class="supplier-document-note">原始文件 {{ selected.file_name }}</p>
               <p v-if="warehouseSupplierDocument && selected.status === 'CONFIRMED'" class="supplier-document-note">
                 原单有误请联系供应商更正重开。
               </p>
@@ -913,13 +1188,13 @@ onBeforeUnmount(() => {
                 <p v-if="!warehouseSupplierDocument">识别提示供对照原件参考，不影响保存。确认打印前请核对数量和单位。</p>
                 <ul><li v-for="text in selected.warnings" :key="text">{{ text }}</li></ul>
               </details>
-              <fieldset class="fields document-fields" :class="{ compact: compactSupplierForm }" :disabled="!draftEditable"><label>单据用途<select v-model="draft.kind" :disabled="external || Boolean(selected.issuer_id)"><option value="DELIVERY">送货单</option><option value="ISSUE">领料申请 / 发料依据</option></select></label><label>原单号<input v-model="draft.source_no" maxlength="128" aria-label="原单号" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('原单号')" /></label><label>单据日期<input v-model="draft.document_date" type="date" aria-label="单据日期" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('单据日期')" /></label><label v-if="!external && !selected.issuer_id && draft.kind==='DELIVERY'">供应商基础资料<select v-model="draft.supplier_id" @change="chooseSupplier" aria-label="制单供应商" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('制单供应商')"><option value="">请选择已启用供应商</option><option v-for="party in activeSuppliers" :key="party.id" :value="party.id">{{ party.code }} · {{ party.name }}</option></select></label><label>供应商 / 领用方<input v-model="draft.counterparty" :readonly="external || Boolean(selected.issuer_id) || draft.kind==='DELIVERY'" maxlength="255" aria-label="制单方" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('制单方')" /></label><label v-if="draft.kind === 'DELIVERY'" class="optional-field">采购订单号（行未注明时用）<input v-model="draft.purchase_order_no" maxlength="128" aria-label="整单采购订单号" /></label><label class="optional-field">合同号<input v-model="draft.contract_no" maxlength="128" /></label><label class="optional-field">放产 / 生产单号<input v-model="draft.production_no" maxlength="128" /></label><label class="optional-field">货号<input v-model="draft.product_no" maxlength="128" /></label><label class="optional-field">说明<input v-model="draft.note" maxlength="1000" /></label></fieldset>
+              <fieldset class="fields document-fields" :class="{ compact: compactSupplierForm }" :disabled="!draftEditable"><label>单据用途<select v-model="draft.kind" :disabled="external || Boolean(selected.issuer_id)"><option value="DELIVERY">送货单</option><option value="ISSUE">领料申请 / 发料依据</option></select></label><label>原单号<input v-model="draft.source_no" maxlength="128" aria-label="原单号" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('原单号')" /></label><label>单据日期<input v-model="draft.document_date" type="date" aria-label="单据日期" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('单据日期')" /></label><label v-if="!external && !selected.issuer_id && draft.kind==='DELIVERY'">供应商基础资料<select v-model="draft.supplier_id" @change="chooseSupplier" aria-label="制单供应商" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('制单供应商')"><option value="">请选择已启用供应商</option><option v-for="party in activeSuppliers" :key="party.id" :value="party.id">{{ party.code }} · {{ party.name }}</option></select></label><label>供应商 / 领用方<input v-model="draft.counterparty" :list="external || draft.kind === 'DELIVERY' ? undefined : choiceId" :readonly="external || Boolean(selected.issuer_id) || draft.kind==='DELIVERY'" maxlength="255" aria-label="制单方" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has('制单方')" /></label><label v-if="draft.kind === 'DELIVERY'" class="optional-field">采购订单号（行未注明时用）<input v-model="draft.purchase_order_no" maxlength="128" aria-label="整单采购订单号" /></label><label class="optional-field">合同号<input v-model="draft.contract_no" maxlength="128" /></label><label class="optional-field">放产 / 生产单号<input v-model="draft.production_no" maxlength="128" /></label><label class="optional-field">货号<input v-model="draft.product_no" maxlength="128" /></label><label class="optional-field">说明<input v-model="draft.note" maxlength="1000" /></label></fieldset>
               <div class="line-heading"><h3 id="handover-lines-title">物料明细</h3><div class="actions"><button v-if="external" :aria-expanded="showOptional" @click="showOptional = !showOptional">{{ showOptional ? '收起选填信息' : '展开选填信息' }}</button><button v-if="selected.status === 'DRAFT' && canPrepare" :disabled="!draftEditable || draft.lines.length >= 200" @click="addLine">添加明细</button></div></div>
                <p v-if="supplierPortal && selected.status === 'DRAFT'" class="line-help">每行须填物料编码、名称、数量、单位和分类。规格、缸号和价格等按原单选填。</p>
                <p v-else-if="external && selected.status === 'DRAFT'" class="line-help">按原单核对名称、数量和单位。物料编码不清楚可留空，由仓库补全；规格、缸号和价格等可展开选填。</p>
               <p v-if="selected.status === 'DRAFT'" class="line-help">分类按单位默认建议，可手动修改；无法判断时请自行选择。</p>
               <p v-if="!external && selected.status === 'DRAFT' && draft.kind === 'DELIVERY' && workspace?.can_operate" class="line-help">确认单据后，在「本次实际收料入库」选择仓库和仓位。同一条物料可分到多个仓位。</p>
-              <div class="table-scroll lines-scroll" role="region" aria-labelledby="handover-lines-title" tabindex="0"><table class="lines" :class="{ compact: compactSupplierForm }"><thead><tr><th>物料编码 / 名称</th><th>规格 / 颜色</th><th>单据数量 / 单位</th><th>类别</th><th>单价依据（选填）</th><th>缸号 / 卷号</th><th>关联 / 说明</th><th>进度 / 操作</th></tr></thead><tbody><tr v-for="(line, index) in draft.lines" :key="line.id"><td data-label="物料编码 / 名称"><input v-model="line.item_code" :disabled="!draftEditable" :aria-label="`第${index+1}行物料编码`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行物料编码`)" placeholder="物料编码" /><input v-model="line.item_name" :disabled="!draftEditable" :aria-label="`第${index+1}行物料名称`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行物料名称`)" placeholder="物料名称" /><small class="line-source">{{ line.source_line || `补录第 ${index + 1} 行` }}</small></td><td data-label="规格 / 颜色"><input v-model="line.specification" :disabled="!draftEditable" placeholder="规格" /><input v-model="line.color" :disabled="!draftEditable" placeholder="颜色" /></td><td data-label="单据数量 / 单位"><input v-model="line.quantity" inputmode="decimal" :disabled="!draftEditable" :aria-label="`第${index+1}行单据数量`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行单据数量`)" /><input :value="line.unit" @input="unitChanged(line, $event)" :disabled="!draftEditable" :aria-label="`第${index+1}行单位`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行单位`)" placeholder="单位" /></td><td data-label="类别"><select v-model="line.material_category" @change="manualCategories.add(line.id)" :aria-label="`第${index+1}行物料分类`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行物料分类`)" :disabled="!draftEditable"><option value="">待分类</option><option value="FABRIC">布料</option><option value="ACCESSORY">辅料</option><option value="THREAD">线</option></select></td><td data-label="单价依据（选填）"><input v-model="line.unit_price" inputmode="decimal" :disabled="!draftEditable" :aria-label="`第${index+1}行参考单价`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行参考单价`)" placeholder="单价，空白为未记录" /><small class="price-unit-hint" v-if="linePriceUnit(line)">{{ line.price_unit && line.price_unit !== line.unit ? '原单按' : '单价按' }}{{ linePriceUnit(line) }}计价</small><small v-else-if="line.unit_price" class="price-unit-hint">计价单位未注明</small><select :value="lineCurrency(line)" @change="currencyChanged(line, $event)" :aria-label="`第${index+1}行币种`" :disabled="!draftEditable"><option v-if="selected.status !== 'DRAFT' || draft.kind !== 'DELIVERY'" value="">币种未注明</option><option value="CNY">CNY 人民币</option><option value="HKD">HKD 港币</option><option value="USD">USD 美元</option><option value="EUR">EUR 欧元</option></select><input v-model="line.price_note" :disabled="!draftEditable" placeholder="报价 / 含税口径等原单依据" /></td><td data-label="缸号 / 卷号"><input v-model="line.lot" :disabled="!draftEditable" placeholder="缸号" /><input v-model="line.roll_no" :disabled="!draftEditable" placeholder="卷号" /><small v-if="line.roll_quantities">逐卷：{{ line.roll_quantities }}</small></td><td data-label="关联 / 说明"><input v-model="line.production_no" :disabled="!draftEditable" placeholder="放产 / 生产单号" :aria-label="`第${index+1}行生产单号`" /><input v-model="line.note" :disabled="!draftEditable" placeholder="说明" />
+              <div class="table-scroll lines-scroll" role="region" aria-labelledby="handover-lines-title" tabindex="0"><table class="lines" :class="{ compact: compactSupplierForm }"><thead><tr><th>物料编码 / 名称</th><th>规格 / 颜色</th><th>单据数量 / 单位</th><th>类别</th><th>单价依据（选填）</th><th>缸号 / 卷号</th><th>关联 / 说明</th><th>进度 / 操作</th></tr></thead><tbody><tr v-for="(line, index) in draft.lines" :key="line.id"><td data-label="物料编码 / 名称"><input v-model="line.item_code" :list="external ? undefined : choiceId + '-materials'" @change="suggestMaterial(line)" :disabled="!draftEditable" :aria-label="`第${index+1}行物料编码`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行物料编码`)" placeholder="物料编码" /><input v-model="line.item_name" :disabled="!draftEditable" :aria-label="`第${index+1}行物料名称`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行物料名称`)" placeholder="物料名称" /><small class="line-source">{{ line.source_line || `补录第 ${index + 1} 行` }}</small></td><td data-label="规格 / 颜色"><input v-model="line.specification" :disabled="!draftEditable" placeholder="规格" /><input v-model="line.color" :disabled="!draftEditable" placeholder="颜色" /></td><td data-label="单据数量 / 单位"><input v-model="line.quantity" inputmode="decimal" :disabled="!draftEditable" :aria-label="`第${index+1}行单据数量`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行单据数量`)" /><input :value="line.unit" @input="unitChanged(line, $event)" :disabled="!draftEditable" :aria-label="`第${index+1}行单位`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行单位`)" placeholder="单位" /></td><td data-label="类别"><select v-model="line.material_category" @change="manualCategories.add(line.id)" :aria-label="`第${index+1}行物料分类`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行物料分类`)" :disabled="!draftEditable"><option value="">待分类</option><option value="FABRIC">布料</option><option value="ACCESSORY">辅料</option><option value="THREAD">线</option></select></td><td data-label="单价依据（选填）"><input v-model="line.unit_price" inputmode="decimal" :disabled="!draftEditable" :aria-label="`第${index+1}行参考单价`" :aria-invalid="selected.status === 'DRAFT' && invalidFields.has(`第${index+1}行参考单价`)" placeholder="单价，空白为未记录" /><small class="price-unit-hint" v-if="linePriceUnit(line)">{{ line.price_unit && line.price_unit !== line.unit ? '原单按' : '单价按' }}{{ linePriceUnit(line) }}计价</small><small v-else-if="line.unit_price" class="price-unit-hint">计价单位未注明</small><select :value="lineCurrency(line)" @change="currencyChanged(line, $event)" :aria-label="`第${index+1}行币种`" :disabled="!draftEditable"><option v-if="selected.status !== 'DRAFT' || draft.kind !== 'DELIVERY'" value="">币种未注明</option><option value="CNY">CNY 人民币</option><option value="HKD">HKD 港币</option><option value="USD">USD 美元</option><option value="EUR">EUR 欧元</option></select><input v-model="line.price_note" :disabled="!draftEditable" placeholder="报价 / 含税口径等原单依据" /></td><td data-label="缸号 / 卷号"><input v-model="line.lot" :disabled="!draftEditable" placeholder="缸号" /><input v-model="line.roll_no" :disabled="!draftEditable" placeholder="卷号" /><small v-if="line.roll_quantities">逐卷：{{ line.roll_quantities }}</small></td><td data-label="关联 / 说明"><input v-model="line.production_no" :disabled="!draftEditable" placeholder="放产 / 生产单号" :aria-label="`第${index+1}行生产单号`" /><input v-model="line.note" :disabled="!draftEditable" placeholder="说明" />
                 <details v-if="draft.kind === 'DELIVERY'" class="line-purchase-references">
                   <summary>原单采购信息<span v-if="line.purchase_order_no || line.ordered_quantity"> · {{ line.purchase_order_no }} {{ line.ordered_quantity ? `${line.ordered_quantity} ${line.unit}` : '' }}</span></summary>
                   <fieldset :disabled="!draftEditable">
@@ -940,7 +1215,8 @@ onBeforeUnmount(() => {
                <p v-if="supplierPortal" id="confirmation-help" class="confirmation-help">{{ reviewIssues.length ? '请更正上面列出的问题后再确认。' : '确认后单据锁定并生成交接二维码，之后可选择打印方式。' }}</p>
                <p v-else id="confirmation-help" class="confirmation-help">{{ reviewIssues.length ? '上方已列出待补项。可先保存，补齐后再确认打印。' : '点击“确认并打印原单”表示已对照原件核对明细、数量和单位；确认后明细将锁定。' }}</p>
             </footer>
-             <section v-if="selected.status === 'CONFIRMED' && !warehouseSupplierDocument" class="code-card" @keydown.esc="printPreparing && cancelPrint()">
+             <section v-if="selected.status === 'CONFIRMED' && !warehouseSupplierDocument"
+              v-show="!compactDocument || printPanelOpen" id="handover-print-panel" class="code-card" @keydown.esc="printPreparing && cancelPrint()">
               <div>
                 <h3 ref="codeHeading" tabindex="-1">交接二维码</h3>
                 <p>原单纸面保留供应商信息与物料表，二维码放在新增顶部空白区域，不盖住原内容。可重复打印、分批使用；每次扫码仍需核对本次实物。</p>
@@ -958,12 +1234,12 @@ onBeforeUnmount(() => {
               </div>
               <img v-if="qrUrl" :src="qrUrl" alt="交接二维码" class="qr-image" />
             </section>
-            <section v-if="selected.status === 'CONFIRMED' && !external && workspace?.can_operate" class="posting-card" :class="{ 'receipt-card': selected.data.kind === 'DELIVERY' }">
+            <section v-if="selected.status === 'CONFIRMED' && !external && workspace?.can_operate && !deliveryComplete" class="posting-card" :class="{ 'receipt-card': selected.data.kind === 'DELIVERY' }">
               <template v-if="selected.data.kind === 'DELIVERY'">
                 <div class="receipt-toolbar">
                   <div>
                     <h3>本次实际收料入库</h3>
-                    <p>勾选本次核对的物料。展开「实点与差异」后，按点到的总数核对实点。</p>
+                    <p>勾选到货物料，选择仓位，核对净入库量。破损、拒收请填「实点与差异」。</p>
                   </div>
                   <div class="receipt-toolbar-controls">
                     <label class="receipt-date">实际日期<input v-model="businessDate" type="date" :disabled="locked" /></label>
@@ -985,20 +1261,26 @@ onBeforeUnmount(() => {
               </template>
               <template v-else>
                 <div class="line-heading"><h3>本次实际发料出库</h3><label>实际日期<input v-model="businessDate" type="date" :disabled="locked" /></label></div>
+                <label>出库去向<select v-model="outboundDestination" :disabled="locked"><option value="">本厂领用</option><option value="INDONESIA">发印尼（印尼专员领走打包）</option></select></label>
                 <p>勾选本次发料明细，按原单位填写实际发出量。同一行可分批发料。</p>
               </template>
-              <fieldset :disabled="locked">
+              <fieldset :disabled="locked || !!receiptReadError">
                 <div
                   v-for="(line, lineIndex) in selected.data.lines"
                   :key="line.id"
                   class="posting-row"
                   :class="{ 'receipt-line': selected.data.kind === 'DELIVERY', 'receipt-line-selected': posting[line.id]!.selected }"
                 >
-                  <template v-if="selected.data.kind === 'DELIVERY'">
+                  <div v-if="selected.data.kind === 'DELIVERY' && receiptLineComplete(line.id)" role="status">
+                    第 {{ lineIndex + 1 }} 行 · {{ line.item_name }} · {{ line.item_code }} 已收完 {{ receiptDisplayQuantity(line.quantity) }} {{ line.unit }}，不能重复入库。
+                  </div>
+                  <template v-else-if="selected.data.kind === 'DELIVERY'">
                     <div class="receipt-line-heading">
                       <label class="check-label receipt-material">
-                        <input v-model="posting[line.id]!.selected" type="checkbox" :disabled="!posting[line.id]!.selected && Number(selected.progress[line.id]?.remaining) <= 0" />
-                        <span><strong>{{ line.item_name }}</strong><small>{{ line.item_code }}</small></span>
+                        <input v-model="posting[line.id]!.selected" type="checkbox" />
+                        <span><strong>{{ line.item_name }}</strong>
+                          <small>{{ [line.item_code, lineReference(line)].filter(Boolean).join(' · ') }}</small>
+                        </span>
                       </label>
                       <div class="receipt-line-summary">
                         <dl class="receipt-metrics">
@@ -1006,23 +1288,6 @@ onBeforeUnmount(() => {
                           <div><dt>单据尚余</dt><dd>{{ receiptDisplayQuantity(selected.progress[line.id]?.remaining) }} {{ line.unit }}</dd></div>
                           <div class="receipt-metric-total"><dt>本次净入库合计</dt><dd>{{ receiptTotalLabel(line) }}</dd></div>
                         </dl>
-                        <button
-                          type="button"
-                          class="receipt-secondary-action"
-                          :aria-expanded="posting[line.id]!.showReceiptCounts"
-                          :disabled="Number(selected.progress[line.id]?.remaining) <= 0"
-                          @click="toggleReceiptCounts(posting[line.id]!)"
-                        >
-                          <ChevronDown :size="15" aria-hidden="true" />实点与差异
-                        </button>
-                        <button
-                          type="button"
-                          class="receipt-secondary-action"
-                          :disabled="Number(selected.progress[line.id]?.remaining) <= 0 || posting[line.id]!.parts.length >= maxPostingParts"
-                          @click="addReceiptPart(posting[line.id]!, line)"
-                        >
-                          <Plus :size="15" aria-hidden="true" />增加仓位
-                        </button>
                       </div>
                     </div>
                     <details v-if="selected.prior_receipts?.[line.id]?.items.length" open class="prior-receipts">
@@ -1090,7 +1355,8 @@ onBeforeUnmount(() => {
                           <label v-if="!posting[line.id]!.showReceiptCounts || !part.counts" class="receipt-quantity">
                             本次净入库量
                             <input v-if="part.counts" :value="calculatedNetText(part)" readonly :aria-label="`第${lineIndex + 1}项第${partIndex + 1}个仓位净入库量`" />
-                            <input v-else v-model="part.quantity" inputmode="decimal" maxlength="32" :aria-label="`第${lineIndex + 1}项第${partIndex + 1}个仓位净入库量`" />
+                            <input v-else v-model="part.quantity" inputmode="decimal" maxlength="32" :aria-label="`第${lineIndex + 1}项第${partIndex + 1}个仓位净入库量`"
+                              @input="delete part.suggestedQuantity" />
                           </label>
                           <label>本次缸号<input v-model="part.lot" maxlength="128" /></label>
                           <label>卷号<input v-model="part.roll_no" maxlength="128" /></label>
@@ -1103,6 +1369,7 @@ onBeforeUnmount(() => {
                               inputmode="decimal"
                               maxlength="32"
                               :aria-label="`第${lineIndex + 1}项第${partIndex + 1}个仓位${field.label}`"
+                              @input="delete part.suggestedQuantity"
                             />
                           </label>
                           <label class="receipt-quantity">
@@ -1113,48 +1380,120 @@ onBeforeUnmount(() => {
                         <p v-if="part.counts && receiptQuantity(part.counts.counted_quantity) !== 0n && calculatedNetText(part) === '0'" class="receipt-count-note">本分项净入库为零，仅保存差异。</p>
                       </div>
                     </div>
-                    <div v-if="!posting[line.id]!.procurementPending && postingTotal(posting[line.id]!.parts) !== 0n && purchaseSources?.lines[line.id]?.length" class="receipt-purchase-source">
-                      <label>对应采购待收明细
+                    <div class="receipt-tools">
+                      <button
+                        type="button"
+                        class="receipt-secondary-action"
+                        :aria-expanded="posting[line.id]!.showReceiptCounts"
+                        :disabled="Number(selected.progress[line.id]?.remaining) <= 0"
+                        @click="toggleReceiptCounts(posting[line.id]!)"
+                      >
+                        <ChevronDown :size="15" aria-hidden="true" />实点与差异
+                      </button>
+                      <button
+                        type="button"
+                        class="receipt-secondary-action"
+                        :disabled="Number(selected.progress[line.id]?.remaining) <= 0 || posting[line.id]!.parts.length >= maxPostingParts"
+                        @click="addReceiptPart(posting[line.id]!, line)"
+                      >
+                        <Plus :size="15" aria-hidden="true" />增加仓位
+                      </button>
+                      <FabricRollPaste v-if="line.material_category === 'FABRIC' && !line.roll_no.trim() && Number(selected.progress[line.id]?.remaining) > 0"
+                        :key="`${receiptRollDraftId}:${line.id}`" :rows="receiptRollRows(posting[line.id]!)" :label="`第${lineIndex + 1}项`"
+                        :unit="line.unit" :locations="receivingLocations" :max-rows="receiptRollLimit(line.id)" :request-id="receiptRollDraftId"
+                        :next-key="allocatePostingPartKey" :disabled="locked" @update:rows="rows => setReceiptRolls(posting[line.id]!, rows)" />
+                      <FabricReceiptPackaging v-if="line.material_category === 'FABRIC' && Number(selected.progress[line.id]?.remaining) > 0"
+                        v-model="posting[line.id]!.packaging" :label="`第${lineIndex + 1}项`" :unit="line.unit"
+                        :rows="packagingRows(line, posting[line.id]!)" :locations="receivingLocations" :disabled="locked"
+                        @input="!posting[line.id]!.showReceiptCounts && toggleReceiptCounts(posting[line.id]!)" />
+                    </div>
+                    <div v-if="matchedPurchases[line.id]" class="matched-purchase">
+                      <span>采购单 <strong>{{ matchedPurchases[line.id]!.order_no }}</strong></span>
+                      <span>客户 <strong>{{ fabricCustomerLabel(matchedPurchases[line.id]!.customer_name) }}</strong></span>
+                      <span>采购尚欠 <strong>{{ matchedPurchases[line.id]!.remaining }} {{ line.unit }}</strong></span>
+                      <button type="button" class="receipt-secondary-action" :aria-expanded="!!posting[line.id]!.showPurchase"
+                        @click="posting[line.id]!.showPurchase = !posting[line.id]!.showPurchase">
+                        <ChevronDown :size="15" aria-hidden="true" />核对采购
+                      </button>
+                    </div>
+                    <div v-if="!posting[line.id]!.procurementPending && postingTotal(posting[line.id]!.parts) !== 0n && purchaseSources?.lines[line.id]?.length" class="receipt-purchase-source" :class="{ 'receipt-summary-only': purchaseCollapsed(line) }">
+                      <label v-show="!purchaseCollapsed(line)">对应采购待收明细
                         <select v-model="posting[line.id]!.purchase_source_id" :aria-label="`${line.id}采购待收明细`">
                           <option value="">请选择对应采购单</option>
                           <option v-for="source in purchaseSources.lines[line.id]" :key="source.id" :value="source.id" :disabled="!source.can_receive">{{ source.order_no }} · {{ source.production_no || source.plan_no || '生产单未注明' }}{{ source.ordered_quantity ? ` · 下单 ${source.ordered_quantity} ${source.unit}` : '' }}{{ source.ordered_quantity_matches ? '（下单量相符）' : '' }} · 客户 {{ fabricCustomerLabel(source.customer_name) }} · 尚欠 {{ source.remaining ?? '待核对' }} {{ source.unit }} · {{ source.id.slice(-8) }}{{ source.can_receive ? '' : '（须核对或授权）' }}</option>
                         </select>
                       </label>
-                      <p v-if="Number(selected.progress[line.id]?.remaining) > 0" class="purchase-match-message" role="status">{{ purchaseMatchMessage(line) }}</p>
-                      <HandoverPurchaseDetails v-if="Number(selected.progress[line.id]?.remaining) > 0 && purchaseReady && purchaseChoice(line)" :source="purchaseChoice(line)!" :line="line" />
+                      <p v-if="Number(selected.progress[line.id]?.remaining) > 0" v-show="!purchaseCollapsed(line)" class="purchase-match-message" role="status">{{ purchaseMatchMessage(line) }}</p>
+                      <HandoverPurchaseDetails v-if="Number(selected.progress[line.id]?.remaining) > 0 && purchaseReady && purchaseChoice(line)" :source="purchaseChoice(line)!" :line="line" :collapsed="purchaseCollapsed(line)" />
                     </div>
                     <p v-else-if="!posting[line.id]!.procurementPending && postingTotal(posting[line.id]!.parts) !== 0n && purchaseReady && workspace.can_read_purchase !== false" class="receipt-source-note">
                       <strong>{{ posting[line.id]!.purchaseChoiceNeedsReview ? '原关联采购明细已不可用' : '未匹配采购来源' }}</strong>
                       <span>可登记实收，采购待收保持原数量。请核对采购资料。</span>
                     </p>
-                    <div v-if="postingTotal(posting[line.id]!.parts) !== 0n && purchaseReady && workspace.can_read_purchase !== false" class="receipt-purchase-source">
+                    <div v-if="postingTotal(posting[line.id]!.parts) !== 0n && purchaseReady && workspace.can_read_purchase !== false" v-show="!purchaseCollapsed(line)" class="receipt-purchase-source">
                       <label class="check-label"><input v-model="posting[line.id]!.procurementPending" type="checkbox" :aria-label="`${line.id}采购待核对`" />采购待核对</label>
                       <label v-if="posting[line.id]!.procurementPending">待核对原因
                         <input v-model="posting[line.id]!.procurementPendingReason" :aria-label="`${line.id}采购待核对原因`" maxlength="1000" placeholder="例如原件合同号与候选采购单不符" />
                       </label>
                     </div>
-                    <p class="receipt-source-note">客户名称 · {{ fabricCustomerLabel(purchaseChoice(line)?.customer_name) }}<template v-if="!purchaseChoice(line)">（补关联采购后自动同步）</template></p>
+                    <p v-if="!matchedPurchases[line.id]" class="receipt-source-note">客户名称 · {{ fabricCustomerLabel(purchaseChoice(line)?.customer_name) }}<template v-if="!purchaseChoice(line)">（补关联采购后自动同步）</template></p>
                     <label v-if="purchaseOverage(line)">超收说明<input v-model="posting[line.id]!.difference_reason" :aria-label="`${line.id}超收说明`" maxlength="1000" /></label>
                   </template>
                   <template v-else>
-                    <label class="check-label"><input v-model="posting[line.id]!.selected" type="checkbox" :disabled="Number(selected.progress[line.id]?.remaining) <= 0" />{{ line.item_name }} · {{ line.item_code }}</label>
-                    <label>本次数量<input v-model="posting[line.id]!.parts[0]!.quantity" inputmode="decimal" :aria-label="`本次${line.item_code}数量`" /><small>{{ line.unit }} · 单据尚余 {{ selected.progress[line.id]?.remaining }}</small></label>
-                    <label>实际出库批次<select v-model="posting[line.id]!.batch_id"><option value="">请选择批次与仓位</option><option v-for="batch in batches(line)" :key="batch.id" :value="batch.id">{{ batch.location }} · {{ batch.lot || '无缸号' }} / {{ batch.roll_no || '无卷号' }} · 可发 {{ batch.available_quantity }} {{ batch.unit }}</option></select></label>
+                    <div class="issue-line">
+                      <div class="issue-heading">
+                        <label class="check-label">
+                          <input v-model="posting[line.id]!.selected" type="checkbox" :disabled="Number(selected.progress[line.id]?.remaining) <= 0" />
+                          <span><strong>{{ line.item_name }}</strong> · {{ line.item_code }}
+                            <small v-if="warehousePosting" class="issue-reference">{{ lineReference(line) }}</small>
+                          </span>
+                        </label>
+                        <span class="issue-due">本单待发 <strong>{{ selected.progress[line.id]?.remaining }} {{ line.unit }}</strong></span>
+                        <HandoverIssueRollDialog v-if="issueRollCandidates(line).length && Number(selected.progress[line.id]?.remaining) > 0"
+                          :key="selected.id + ':' + line.id" :line="line" :remaining="selected.progress[line.id]!.remaining"
+                          :candidates="issueRollCandidates(line)" :picks="posting[line.id]!.issueRolls ?? []" :disabled="locked"
+                          @apply="chooseIssueRolls(line.id, $event)" />
+                      </div>
+                      <div v-if="!posting[line.id]!.issueRolls?.length" class="issue-fields">
+                        <label>实际出库批次
+                          <select v-model="posting[line.id]!.batch_id">
+                            <option value="">请选择批次与仓位</option>
+                            <option v-for="batch in batches(line)" :key="batch.id" :value="batch.id">{{ batch.location }} · {{ batch.lot || '无缸号' }} / {{ batch.roll_no || '无卷号' }} · 可发 {{ batch.available_quantity }} {{ batch.unit }}</option>
+                          </select>
+                        </label>
+                        <label>本次数量（{{ line.unit }}）<input v-model="posting[line.id]!.parts[0]!.quantity" inputmode="decimal" :aria-label="`本次${line.item_code}数量`" /></label>
+                      </div>
+                      <div v-else class="issue-picked">
+                        <strong role="status">已选 {{ posting[line.id]!.issueRolls!.length }} 卷 · 本次发出 {{ quantityText(posting[line.id]!.issueRolls!.reduce((total, item) => total + (receiptQuantity(item.quantity) ?? 0n), 0n)) }} {{ line.unit }}</strong>
+                        <button type="button" @click="chooseIssueRolls(line.id, [])">改用批次</button>
+                      </div>
+                      <p v-for="batch in selectedFabricBatches(line, posting[line.id]!)" :key="batch.id" class="issue-bundle">
+                        <strong v-if="posting[line.id]!.issueRolls?.length">{{ issuePickLabel(posting[line.id]!, batch.id, line.unit) }} · </strong>
+                        {{ [batch.location, batch.lot, batch.roll_no].filter(Boolean).join(' / ') }} · {{ remainingBundles(batch) }}
+                      </p>
+                    </div>
                   </template>
                 </div>
               </fieldset>
               <footer class="posting-submit">
                 <span>{{ selected.data.kind === 'DELIVERY' ? '按勾选物料的净入库量记账，同一批货只登记一次。' : '只办理已勾选明细，按本次实物数量记账。' }}</span>
-                <button class="primary" :disabled="locked || (selected.data.kind === 'DELIVERY' && !purchaseReady)" @click="post">确认本次实物收发</button>
+                <button class="primary" :disabled="locked || (selected.data.kind === 'DELIVERY' && (!purchaseReady || !!receiptReadError || receiptProgressBlocked))" @click="post">确认本次实物收发</button>
               </footer>
             </section>
             <details v-if="!external && selected.receipt_observations?.length" :key="selected.id" ref="receiptObservationHistory"
               :open="Boolean(selected.receipt_rejection)" class="history receipt-observation-history">
-              <summary>收料差异记录 · {{ selected.receipt_observations.length }} 次</summary>
+              <summary>收料差异记录{{ selected.receipt_observations.some(entry => entry.lines.some(line => line.packaging)) ? '与原收货包装' : '' }} · {{ selected.receipt_observations.length }} 次</summary>
               <article v-for="entry in selected.receipt_observations" :key="entry.request_id">
                 <strong>{{ entry.business_date }} · {{ entry.actor_name }}</strong>
                 <div v-for="line in entry.lines" :key="line.line_id">
                   <p>{{ line.item_name }} · {{ line.item_code }}</p>
+                  <div v-if="line.packaging" class="original-packaging">
+                    <strong>原收货包装 · 每捆 {{ line.packaging.standard_quantity }} {{ line.unit }}</strong>
+                    <p v-for="group in line.packaging.groups" :key="group.id">
+                      缸号 {{ group.dye_lot }} · {{ group.location }} · 实点 {{ group.counted_quantity }} {{ line.unit }} · {{ group.whole_bundle_count }} 整捆<template v-if="group.tail_quantity"> · 1 尾捆 {{ group.tail_quantity }} {{ line.unit }}</template>
+                    </p>
+                    <p v-if="line.packaging.note">包装备注 {{ line.packaging.note }}</p>
+                  </div>
                   <p v-if="line.delivered_quantity">本批送货 {{ line.delivered_quantity }} {{ line.unit }} · 短少 {{ line.shortage_quantity }} {{ line.unit }}</p>
                   <p v-for="(part, index) in line.parts" :key="index">
                     {{ [part.location, part.lot, part.roll_no].filter(Boolean).join(' / ') || '本次分项' }}
@@ -1234,6 +1573,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.handover-receipt-result { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 6px; }
+.handover-receipt-result a { color: var(--primary); text-decoration: underline; }
 .handover{min-height:100vh;background:#f4f6f5;color:#233a35;padding:28px;font:14px/1.6 sans-serif}.handover-header,.detail-heading,.list-heading,.line-heading{display:flex;align-items:center;justify-content:space-between;gap:20px}.handover-header{margin-bottom:22px}h1{font-size:28px;font-weight:650}h2{font-size:19px;font-weight:650}h3{font-size:16px;font-weight:650}.eyebrow{font-size:12px;letter-spacing:1.5px;color:#467468}p,small{color:#667a73}small{display:block;font-size:12px}a{color:#0e7867}button{border:1px solid #cadbd5;border-radius:7px;background:white;padding:8px 14px;color:#264d42;cursor:pointer;white-space:nowrap}button:disabled{opacity:.45;cursor:not-allowed}.primary,.handover-tabs .active{background:#126d5b;color:white;border-color:#126d5b}.handover-tabs,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:16px 0}.handover-layout{display:grid;grid-template-columns:280px minmax(0,1fr);gap:18px}.card{background:white;border:1px solid #dce5e1;border-radius:12px;padding:20px;min-width:0}.document-list{align-self:start}.upload-box{border:1px dashed #84b4a2;border-radius:9px;padding:22px 14px;text-align:center;background:#f4faf7;margin-bottom:22px}.upload-box p{margin:8px 0 14px}.document-item{display:flex;flex-direction:column;text-align:left;width:100%;margin:9px 0;padding:12px;white-space:normal}.document-item.selected{border-color:#278772;background:#f0faf5}.document-item span{font-weight:600}.fields{display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:16px;border:0;padding:0;margin:20px 0}label{display:flex;flex-direction:column;gap:5px;color:#53665e}input,select{border:1px solid #cfdbd6;border-radius:6px;background:#fff;padding:8px;min-width:0;font:inherit;color:#233a35;max-width:100%}input:focus,select:focus{outline:2px solid #a6d4c3}input:disabled,select:disabled{background:#f8faf9;color:#566a60}.table-scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}th{padding:11px;background:#f4f8f5;font-size:12px;white-space:nowrap}td{padding:11px;border-bottom:1px solid #e8eee9;vertical-align:top}.lines input{display:block;width:155px;margin:5px 0}.lines td:nth-child(3) input{width:105px}.review-warning,.handover-message{padding:13px 16px;border-radius:8px;background:#f1f5f3;margin:14px 0}.review-warning,.warning{background:#fff7e8;color:#835f24}.review-warning li{margin:5px 0}.review-warning ul{padding-left:20px}.error{background:#fff0ec;color:#a2392d}.success{background:#eaf7ee;color:#287050}.source-preview{display:block;max-width:100%;width:100%;max-height:580px;border:1px solid #e5e9e6;border-radius:8px;margin:14px 0}iframe.source-preview{height:520px}.code-card{display:flex;align-items:center;justify-content:space-between;padding:20px;background:#f4faf6;margin:20px 0;border-radius:10px;gap:20px}.code-card code{display:block;overflow-wrap:anywhere;font-size:12px}.qr-image{width:160px;height:160px}.posting-card{border-top:1px solid #dce6df;padding-top:20px}.posting-card>p{margin:10px 0}.posting-card fieldset{border:0;padding:0}.posting-row{display:flex;align-items:start;gap:16px;flex-wrap:wrap;padding:16px 0;border-top:1px solid #e8eee9}.posting-row label:first-child{flex:1;min-width:200px}.posting-row input{max-width:160px}.posting-row select{max-width:400px}.check-label{flex-direction:row;align-items:center}.check-label input{width:auto}.history{padding:12px 0;border-top:1px solid #e6eee8}.history pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;padding:14px;background:#f6f8f6;font-size:12px}.empty{padding:90px 20px;text-align:center}.scan-card{margin-bottom:18px}.scan-card form{display:flex;align-items:end;gap:16px}.scan-card label{flex:1}.link-result{padding:16px;background:#ecf8f0}.link-result input{width:100%}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}@media(max-width:1100px){.fields{grid-template-columns:repeat(2,minmax(120px,1fr))}.handover-layout{grid-template-columns:240px minmax(0,1fr)}}@media(max-width:720px){.handover{padding:14px}.handover-layout{grid-template-columns:1fr}.handover-header{align-items:start}.handover-header a{font-size:12px}h1{font-size:22px}.document-list{max-height:430px;overflow:auto}.fields{grid-template-columns:1fr 1fr}.card{padding:15px}.code-card{flex-direction:column;align-items:start}.scan-card form{flex-direction:column;align-items:stretch}.posting-row{flex-direction:column}.posting-row label{width:100%}.posting-row input,.posting-row select{max-width:100%}}@media print{.handover{background:white;padding:0}.handover-header,.handover-tabs,.document-list,.scan-card,.handover-message,.actions,.posting-card,.history,.review-warning,.source-preview{display:none!important}.handover-layout{display:block}.document-detail{border:0;padding:0}.detail-heading button,.line-heading button{display:none}.fields{grid-template-columns:repeat(4,1fr)}input,select{border:0;padding:0;appearance:none}th,td{padding:5px}.lines input{width:auto}.qr-image{width:190px;height:190px}.code-card{break-inside:avoid;background:white}.lines{font-size:10px}.lines th:last-child,.lines td:last-child{display:none}}
 </style>
 <style scoped>
@@ -1394,6 +1735,7 @@ onBeforeUnmount(() => {
   display: contents;
 }
 .supplier-document-heading {
+  flex-wrap: wrap;
   gap: 10px 20px;
 }
 .supplier-document-title {
@@ -1442,7 +1784,7 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .supplier-document-actions {
-  flex-shrink: 0;
+  max-width: 100%;
 }
 .receipt-secondary-action {
   display: inline-flex;
@@ -1519,11 +1861,53 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   font-variant-numeric: tabular-nums;
 }
+.issue-line { width: 100%; min-width: 0; display: grid; gap: 10px; }
+.issue-heading, .issue-picked { display: flex; align-items: center; gap: 8px 20px; flex-wrap: wrap; }
+.issue-line .issue-heading .check-label { min-width: 0; flex: 1 1 200px; overflow-wrap: anywhere; font-size: 14px; }
+.issue-heading input { flex: none; width: 16px; height: 16px; accent-color: var(--primary); }
+.issue-heading strong { color: var(--foreground); }
+.issue-due { font-size: 13px; color: var(--muted-foreground); }
+.issue-due strong { color: var(--primary); font-size: 16px; font-variant-numeric: tabular-nums; }
+.issue-line :deep(.roll-trigger) { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); font-weight: 600; }
+.issue-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 22%); gap: 14px; }
+.posting-row .issue-fields label:first-child, .issue-fields label { min-width: 0; }
+.issue-fields :is(input,select) { width: 100%; min-width: 0; max-width: none; }
+.issue-picked { justify-content: space-between; }
+.issue-line .issue-bundle { margin: 0; }
+@media (max-width: 700px) {
+  .issue-fields { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .issue-line .issue-heading .check-label { flex-basis: 100%; }
+  .issue-heading { justify-content: space-between; }
+}
+.issue-reference { display: block; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.posting-row .receipt-packaging { margin: 0; min-width: 0; }
+.posting-row :deep(.receipt-packaging-controls input) {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 45%, var(--border));
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 14px;
+}
+.posting-row :deep(.receipt-packaging-controls input[inputmode="decimal"]) {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 4%, var(--card));
+  font-variant-numeric: tabular-nums;
+}
+.posting-row :deep(.receipt-packaging-controls input[aria-invalid="true"]) { border-color: var(--destructive); }
+.posting-row :deep(.receipt-packaging-controls input:focus) { outline: 2px solid var(--ring); outline-offset: 2px; }
+@media (max-width: 720px) {
+  .posting-row :deep(.receipt-packaging-controls input) { min-height: 44px; font-size: 16px; }
+}
+.issue-bundle, .original-packaging { font-size: 13px; color: var(--primary); overflow-wrap: anywhere; }
 .posting-row.receipt-line {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
-  padding: 12px;
+  gap: 16px;
+  padding: 16px;
   margin: 0 0 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1574,7 +1958,7 @@ onBeforeUnmount(() => {
 .receipt-metrics {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 16px;
+  gap: 4px clamp(14px, 2.5vw, 36px);
   min-width: 0;
   margin: 0;
 }
@@ -1635,7 +2019,43 @@ onBeforeUnmount(() => {
 .receipt-allocations{min-width:0;display:grid;gap:8px}
 .receipt-allocation-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px}
 .receipt-allocation-heading strong{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
-.receipt-allocation{background:#f6f8f9;border-radius:8px;padding:10px 12px;min-width:0}
+.receipt-allocation{min-width:0}
+.receipt-allocation + .receipt-allocation { padding-top: 12px; border-top: 1px solid var(--border); }
+.receipt-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.receipt-tools .fabric-roll-paste { background: transparent; border: none; max-width: 100%; }
+.receipt-tools :deep(.roll-paste-bar) { padding: 0; }
+.receipt-tools :deep(.roll-paste-bar > button) { min-height: 34px; margin: 0; color: var(--primary); font-size: 13px; box-shadow: none; }
+.receipt-tools :deep(.roll-paste-heading:not(:has(.roll-paste-total))) { display: none; }
+.receipt-tools .fabric-roll-paste:has(.roll-paste-panel, .roll-paste-notice, .roll-paste-total),
+.receipt-tools .receipt-packaging[open] { flex-basis: 100%; }
+.receipt-tools .receipt-packaging:not([open]) { padding: 6px 10px; min-height: 34px; color: var(--primary); line-height: 1.5; }
+.receipt-tools :deep(.receipt-packaging summary) { font-weight: 500; }
+.matched-purchase {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.matched-purchase strong { color: var(--foreground); font-weight: 600; margin-left: 4px; }
+.matched-purchase button { margin-left: auto; border: none; padding-inline: 4px; }
+.receipt-line .receipt-summary-only { display: contents; }
+.receipt-line .receipt-purchase-source select { max-width: 100%; width: 100%; }
+@media (max-width: 720px) {
+  .receipt-tools > button, .receipt-tools .fabric-roll-paste, .receipt-tools .receipt-packaging:not([open]) {
+    flex: 1 1 max(132px, calc(50% - 4px));
+    text-align: center;
+  }
+  .receipt-tools :deep(.roll-paste-bar > button) { min-height: 44px; flex: auto; }
+  .receipt-tools .receipt-packaging:not([open]) { min-height: 44px; }
+  .receipt-tools .receipt-packaging:not([open]) { padding-block: 11px; }
+  .receipt-line .receipt-metrics { justify-content: space-between; gap: 6px; width: 100%; }
+  .matched-purchase { gap: 6px 12px; }
+}
 .receipt-allocation-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 8.5rem),1fr));gap:10px 12px}
 .receipt-allocation-heading + .receipt-allocation-fields{margin-top:8px}
 .receipt-count-note {
@@ -1685,6 +2105,29 @@ onBeforeUnmount(() => {
 .line-purchase-references label{display:block;margin-bottom:6px}
 .posting-submit{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .posting-submit span{font-size:12px;color:#53665e}
+@media screen and (min-width: 721px) {
+  .document-detail.posting-detail {
+    align-self: start;
+    min-height: 0;
+    padding-block: 24px;
+  }
+  .posting-detail .posting-card {
+    margin-block: 22px 0;
+    padding-top: 20px;
+  }
+  .posting-detail .receipt-toolbar,
+  .posting-detail .posting-card > .line-heading { margin-bottom: 18px; }
+  .posting-detail .posting-card > p { margin-block: 14px; }
+  .posting-detail .posting-row { padding: 20px; margin: 0 0 16px; }
+  .posting-detail .posting-row:not(.receipt-line) {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+  }
+  .posting-detail .receipt-line, .posting-detail .issue-line { gap: 20px; }
+  .posting-detail .posting-submit { padding-block: 4px 20px; }
+  .posting-detail > .history { padding-block: 16px; }
+}
 @media screen and (max-width:720px){
   .supplier-document-heading{flex-wrap:wrap}
   .receipt-line-heading .receipt-material{flex-basis:100%}
@@ -1708,5 +2151,28 @@ onBeforeUnmount(() => {
   .handover-warehouse-mobile .posting-row :is(input:not([type="checkbox"]),select){width:100%;max-width:100%}
   .handover-warehouse-mobile .posting-submit{position:sticky;bottom:0;z-index:2;display:grid;gap:8px;background:white;border-top:1px solid #dce5e1;padding:12px 0 max(12px,env(safe-area-inset-bottom))}
   .posting-submit span{font-size:12px;color:#53665e}
+@media screen and (min-width: 721px) {
+  .document-detail.posting-detail {
+    align-self: start;
+    min-height: 0;
+    padding-block: 24px;
+  }
+  .posting-detail .posting-card {
+    margin-block: 22px 0;
+    padding-top: 20px;
+  }
+  .posting-detail .receipt-toolbar,
+  .posting-detail .posting-card > .line-heading { margin-bottom: 18px; }
+  .posting-detail .posting-card > p { margin-block: 14px; }
+  .posting-detail .posting-row { padding: 20px; margin: 0 0 16px; }
+  .posting-detail .posting-row:not(.receipt-line) {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+  }
+  .posting-detail .receipt-line, .posting-detail .issue-line { gap: 20px; }
+  .posting-detail .posting-submit { padding-block: 4px 20px; }
+  .posting-detail > .history { padding-block: 16px; }
+}
 }
 </style>
