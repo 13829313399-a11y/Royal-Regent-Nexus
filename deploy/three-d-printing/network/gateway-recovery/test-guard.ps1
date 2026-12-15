@@ -3,11 +3,11 @@ $ErrorActionPreference='Stop'
 function Assert($value,$why){if(!$value){throw $why}}
 function Epoch { $script:at }
 function Cloud($time,$silent) {
-    [pscustomobject]@{timestamp=$time;printers=@(foreach($i in 1..18){[pscustomobject]@{n=$i;fresh=($i -notin $silent);silent=($i -in $silent);tcp_open=($i -notin $silent)}})}
+    [pscustomobject]@{timestamp=$time;printers=@(foreach($i in 1..($cfg.devices.Count)){[pscustomobject]@{n=$i;fresh=($i -notin $silent);silent=($i -in $silent);tcp_open=($i -notin $silent)}})}
 }
 $cfg=[pscustomobject]@{devices=@(1..18|ForEach-Object{[pscustomobject]@{no=$_;ip="192.168.1.$_"}})}
 function Scenario($silent) {
-    $state=New-GuardState;$script:at=100000;$d=Cloud $script:at @();Update-Evidence $state $d $script:at
+    $state=New-GuardState $cfg.devices.Count;$script:at=100000;$d=Cloud $script:at @();Update-Evidence $state $d $script:at
     foreach($age in @(60,120,180,240)){$script:at=100000+$age;$d=Cloud $script:at $silent;Update-Evidence $state $d $script:at}
     return $state
 }
@@ -15,8 +15,8 @@ $state=Scenario @();Assert (@(Mature-Machines $state $at).Count -eq 0) 'healthy 
 $state=Scenario @(18);Assert ((@(Mature-Machines $state $at) -join ',') -eq '18') 'isolated stale printer'
 $d=Cloud ($at+60) @();Update-Evidence $state $d ($at+60);Assert (@(Mature-Machines $state ($at+60)).Count -eq 0) 'new device frame must cancel repair'
 $state=Scenario @(18);$d=Cloud ($at+190) @(18);Update-Evidence $state $d ($at+190);Assert (@(Mature-Machines $state ($at+190)).Count -eq 0) 'missed intervals cannot count'
-$state=New-GuardState;$d=Cloud 99999 (1..18);Update-Evidence $state $d 99999;Assert (!$state.printers[17].votes) 'offline at installation is not a verified failure'
-$state=New-GuardState
+$state=New-GuardState $cfg.devices.Count;$d=Cloud 99999 (1..18);Update-Evidence $state $d 99999;Assert (!$state.printers[17].votes) 'offline at installation is not a verified failure'
+$state=New-GuardState $cfg.devices.Count
 foreach($time in @(100000,100060,100120,100180)){
     $d=Cloud $time (1..18)
     foreach($pair in @(@(1,99000),@(2,75000),@(3,105000))){
@@ -35,7 +35,7 @@ function SilentWithProof($when,$proof) {
     $cloud.printers[0]|Add-Member -NotePropertyName last_good_utc -NotePropertyValue $proof
     return $cloud
 }
-$state=New-GuardState
+$state=New-GuardState $cfg.devices.Count
 foreach($when in @(100000,100060)){Update-Evidence $state (SilentWithProof $when 99000) $when}
 Hold-AfterReadFailure $state 'status_transport_unreachable' 100120
 Assert ($state.printers[0].votes -eq 2 -and !@(Mature-Machines $state 100200).Count) 'missing reads cannot manufacture votes'
@@ -108,4 +108,21 @@ Assert (($diag.devices.n -join ',') -ceq '2,3,4,5') 'read-only receipt lists onl
 Assert (($script:probed -join ',') -ceq '2') 'fresh, active cloud socket, unresolved and mismatched MAC must skip auxiliary connection'
 Assert (($diag.devices.lan_tcp -join ',') -ceq 'timeout,skipped_cloud_socket,not_tested,not_tested') 'field probe outcomes'
 Assert ($null -eq $diag.devices[0].verified_gateway_sockets -and $diag.issue -eq 'gateway_socket_inventory_unavailable') 'unavailable inventory stays unknown'
+# The same cooldown applies across a verified 18 -> 26 handover.
+$before=Scenario @(18)
+$before.history=@([pscustomobject]@{at=$at-300;kind='gateway';n=0;outcome='attempted'})
+$expanded=Sync-GuardState $before 26
+Assert ($expanded.printers.Count -eq 26 -and !$expanded.last_paired -and !$expanded.last_majority) 'new mapping needs new evidence'
+Assert (!(May-Repair $expanded 'gateway' 0 $at) -and $expanded.printers[17].votes -eq 0) 'retain cooldown but not stalled votes'
+$rejected=$false
+try { Sync-GuardState $expanded 18 } catch { $rejected=$true }
+Assert $rejected 'never truncate a larger guard state'
+$cfg.devices+=@(19..26|ForEach-Object{[pscustomobject]@{no=$_;ip="192.168.1.$_"}})
+Assert ((Get-FleetSize $cfg) -eq 26) 'full new inventory'
+$stalled=1..26
+Exercise @(26) @(26) @() 'printer-26'
+Exercise @(26) @(26) @(26) ''
+Exercise (1..17) (1..17) @() 'printer-17'
+Exercise (1..18) (1..18) @() 'gateway'
+Exercise (1..18) (1..17) @() 'printer-17'
 Write-Output 'Gateway recovery policy tests passed.'

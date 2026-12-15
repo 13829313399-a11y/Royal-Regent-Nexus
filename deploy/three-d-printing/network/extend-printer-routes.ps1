@@ -24,7 +24,7 @@ function Read-Routes {
 $report=$null; $reportPath=$null
 try {
     $rows=@(Import-Csv -LiteralPath $PrinterFile)
-    if ($rows.Count -lt 1 -or $rows.Count -gt 18) { throw 'invalid_inventory' }
+    if ($rows.Count -lt 1 -or $rows.Count -gt 26) { throw 'invalid_inventory' }
     $requested=@(); $numbers=@()
     foreach ($row in $rows) {
         $ip=[Net.IPAddress]::Parse($row.ip); $bytes=$ip.GetAddressBytes()
@@ -32,7 +32,7 @@ try {
             -not ($bytes[0] -eq 10 -or ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) -or ($bytes[0] -eq 192 -and $bytes[1] -eq 168))) { throw 'invalid_private_ipv4' }
         $number=[int]$row.machine_no
         $route=$ip.ToString()+'/32'
-        if ($number -lt 1 -or $number -gt 18 -or $number -in $numbers -or $route -in $requested) { throw 'duplicate_or_invalid_inventory' }
+        if ($number -lt 1 -or $number -gt 26 -or $number -in $numbers -or $route -in $requested) { throw 'duplicate_or_invalid_inventory' }
         $numbers+=$number; $requested+=$route
     }
     $requested=@($requested | Sort-Object -Unique)
@@ -51,7 +51,11 @@ try {
         if (-not $RestoreFile) { throw 'restore_report_required' }
         $restore=Get-Content -LiteralPath $RestoreFile -Raw | ConvertFrom-Json
         if ($restore.action -ne 'Apply' -or $restore.gateway_ip -ne $ExpectedGatewayIP -or
-            @($restore.added_routes | Where-Object { $_ -notin $requested }).Count -gt 0) { throw 'restore_report_scope_mismatch' }
+            $restore.status -ne 'advertised_pending_cloud_verification' -or $restore.mutation_attempted -isnot [bool] -or
+            !$restore.mutation_attempted -or $null -eq $restore.before_routes -or
+            @($restore.added_routes | Where-Object {
+                $_ -notin $requested -or $_ -in $restore.before_routes -or $_ -notin $restore.after_routes
+            }).Count -gt 0) { throw 'restore_report_scope_mismatch' }
         # Remove only routes that this specific application added. Retain all
         # other current routes, including those added after the application.
         $removed=@($before | Where-Object { $_ -in @($restore.added_routes) })

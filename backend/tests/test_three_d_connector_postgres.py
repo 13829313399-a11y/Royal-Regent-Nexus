@@ -191,6 +191,52 @@ def postgres(environment, monkeypatch):
         admin.dispose()
 
 
+def test_packed_observer_timing_and_retry_after_expiry(postgres, monkeypatch):
+    from datetime import datetime, UTC, timedelta
+    from fastapi import HTTPException
+
+    env, engine, sessions, _ = postgres
+    m, service = env[2], env[3]
+    schema = importlib.import_module("app.schemas.three_d_connector")
+    packs = importlib.import_module("app.services.three_d_telemetry_packs")
+    retention = importlib.import_module("app.services.three_d_telemetry_retention")
+    rollups = importlib.import_module("app.services.three_d_telemetry_rollups")
+    packs.Pack.__table__.create(engine)
+    now = datetime.now(UTC).replace(minute=12, second=30, microsecond=0)
+    monkeypatch.setattr(service, "database_now", lambda db: now)
+    pid = env[5][0]
+    with sessions.begin() as db:
+        db.get(m.ThreeDPrintingPrinterConnection, pid).connection_owner = service.OBSERVER
+    with sessions() as db:
+        service.heartbeat(db, schema.Heartbeat(instance_id="observer", version="v1"))
+        request = schema.LeaseRequest(instance_id="observer", printer_id=pid)
+        grant = service.acquire(db, request)
+        assert grant["batch_observer"] and not grant["control_verified"]
+        ref = dict(**request.model_dump(), leader_lease_id=grant["leader_lease_id"],
+                   connection_session_id=str(uuid4()))
+        service.start_session(db, schema.SessionStart(**ref, generation=1))
+        events = [schema.StateEvent(
+            **ref, event_id=str(uuid4()), sequence=i, observed_at=now-timedelta(seconds=6-i),
+            state="RUNNING", connected=True, current_file="isolated.3mf", device_job_key="job-1"
+        ) for i in range(1, 7)]
+        service.store_event(db, events[0])
+        assert service.store_batch(db, events[1:])["packed"] == 3
+        assert service.store_batch(db, events[1:])["duplicate"]
+        with pytest.raises(HTTPException) as conflict:
+            service.store_event(db, events[2].model_copy(update={"progress_percent": 94}))
+        assert conflict.value.status_code == 409
+        begin = now - timedelta(seconds=6)
+        measured = rollups.scan(db, begin, now, include_end=True)
+        assert measured["1"]["observed_seconds"] == 5
+        assert rollups.scan(db, now-timedelta(seconds=2), now, include_end=True)["1"]["observed_seconds"] == 2
+        db.rollback()
+        assert retention.process_due(engine, now=now+timedelta(hours=71)) == [0, 0, 0]
+        retention.process_due(engine, now=now+timedelta(hours=73))
+        assert service.store_batch(db, events[1:])["duplicate"]
+        assert rollups.scan(db, begin, now, include_end=True) == measured
+        assert db.scalar(select(func.count()).select_from(m.ThreeDPrintingProductionRecord)) == 1
+
+
 def test_real_postgres_competing_leaders_claim_dispatch_and_skip_locked(postgres):
     env, _engine, sessions, _ = postgres
     service = env[3]

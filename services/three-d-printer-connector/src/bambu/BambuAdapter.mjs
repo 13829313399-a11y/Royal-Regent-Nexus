@@ -5,6 +5,7 @@ import tls from 'node:tls';
 import { Decoder, connectPacket, packet, publishBody, publishPacket, subscribePacket } from './mqtt.mjs';
 import { initialStatus, mergeReport } from './status.mjs';
 
+export const maxMachineNo = 26;
 const commandResponseFields = new Set(['command', 'sequence_id', 'result', 'reason', 'msg', 'param', 'err_code']);
 
 function privateAddress(value) {
@@ -22,14 +23,14 @@ export class BambuAdapter extends EventEmitter {
    * leaseValid?: () => boolean, transport?: (options: import('node:tls').ConnectionOptions) => import('node:tls').TLSSocket,
    * clock?: () => number, random?: () => number, connectTimeoutMs?: number,
    * reconnectBaseMs?: number, reconnectMaxMs?: number, heartbeatMs?: number,
-   * freshMs?: number, leaseCheckMs?: number}} options
+   * freshMs?: number, leaseCheckMs?: number, passiveRefresh?: boolean}} options
    */
   constructor(config, { secretStore, leaseValid = () => false, transport = tls.connect,
     clock = () => Date.now(), random = Math.random, connectTimeoutMs = 10000,
     reconnectBaseMs = 1000, reconnectMaxMs = 30000, heartbeatMs = 10000, freshMs = 30000,
-    leaseCheckMs = 250 } = {}) {
+    leaseCheckMs = 250, passiveRefresh = false } = {}) {
     super();
-    if (config.factoryId !== 'huakang-a' || !Number.isInteger(config.machineNo) || config.machineNo < 1 || config.machineNo > 18 ||
+    if (config.factoryId !== 'huakang-a' || !Number.isInteger(config.machineNo) || config.machineNo < 1 || config.machineNo > maxMachineNo ||
         !privateAddress(config.host) || !/^[a-fA-F0-9]{64}$/.test(config.certificateFingerprint) ||
         !/^printer-\d{2}$/.test(config.credentialRef) || !/^[a-zA-Z0-9_-]{1,96}$/.test(config.printerId) ||
         Object.keys(config).some(key => !['factoryId', 'machineNo', 'host', 'printerId', 'credentialRef', 'certificateFingerprint', 'controlVerified'].includes(key)) ||
@@ -44,6 +45,7 @@ export class BambuAdapter extends EventEmitter {
     this.reconnectBaseMs = reconnectBaseMs;
     this.reconnectMaxMs = reconnectMaxMs;
     this.heartbeatMs = heartbeatMs;
+    this.passiveRefresh = passiveRefresh && !config.controlVerified;
     this.freshMs = freshMs;
     this.leaseCheckMs = leaseCheckMs;
     this.stopped = true;
@@ -80,6 +82,8 @@ export class BambuAdapter extends EventEmitter {
     this.state = initialStatus();
     this.ready = false;
     this.phase = 'tcp';
+    this.lastFullRequest = -Infinity;
+    this.activeReports = 0;
     this.pingOutstanding = false;
     this.protocolSafe = true;
     this.decoder = new Decoder();
@@ -167,7 +171,14 @@ export class BambuAdapter extends EventEmitter {
           this.pingOutstanding = true;
           this.socket?.write(packet(0xc0));
         }
-        this.requestFullStatus();
+        // Suppress redundant pushall only on a demonstrated live feed.
+        // Keep transport pings, initial full sync, silence fallback and a
+        // bounded resync for firmware that publishes partial updates.
+        const sinceFull = this.clock() - this.lastFullRequest;
+        if (!this.passiveRefresh || this.activeReports < 2 || age >= 6000 ||
+            this.state.state === 'UNKNOWN' || sinceFull < 0 || sinceFull >= 60000)
+          this.requestFullStatus();
+        this.activeReports = 0;
       }, this.heartbeatMs);
       this.emit('ready', { printer_id: this.config.printerId, connection_session_id: this.session });
       return;
@@ -188,6 +199,12 @@ export class BambuAdapter extends EventEmitter {
       if (!report) return; // Other device information is not a live print-state update.
       if (typeof report === 'object' && !Array.isArray(report) && Object.keys(report).every(key => commandResponseFields.has(key))) return;
       this.state = mergeReport(this.state, report, new Date(this.clock()).toISOString());
+      const job = String(report.subtask_id ?? '').trim();
+      if (report.gcode_state !== undefined && (this.state.state === 'IDLE' ||
+          (job && !['0', '-1'].includes(job) && this.state.current_file &&
+           (report.subtask_name || report.gcode_file)))) this.activeReports++;
+      else if (!this.state.current_file || ['', '0', '-1'].includes(this.state.device_job_key.trim()))
+        this.activeReports = 0;
     } catch {
       this.protocolSafe = false;
       this.finishCommand('unknown', 'invalid_report');
@@ -220,6 +237,7 @@ export class BambuAdapter extends EventEmitter {
 
   requestFullStatus() {
     if (!this.ready || !this.ownsLease()) return;
+    this.lastFullRequest = this.clock();
     this.socket.write(publishPacket(`device/${this.serial}/request`, {
       pushing: { sequence_id: this.nextRequestSequence(), command: 'pushall' },
     }));
