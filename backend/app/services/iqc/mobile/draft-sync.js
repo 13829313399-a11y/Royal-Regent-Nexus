@@ -11,12 +11,13 @@ function substantive(r){
 }
 function setTimer(r,delay){
   clearTimeout(timers.get(r.id));
-  if(!Session.workspace||r._blocked||r._branch||localState(r).error)return;
+  if(!Session.workspace||r._blocked||r._branch||localState(r).error||localState(r).discarding)return;
   timers.set(r.id,setTimeout(()=>sync(r).catch(()=>{}),delay));
 }
 function cache(r,changed=true,files=[]){
   const s=localState(r);
-  if(changed){r._dirty=true;r._version=(r._version||0)+1}
+  if(s.discarded)return;
+  if(changed){delete r._dismissed;r._dirty=true;r._version=(r._version||0)+1}
   if(!r._branch)records.set(r.id,r);
   s.ticket++;
   for(const [id,data] of files)s.files.set(id,data);
@@ -46,7 +47,8 @@ async function persist(r){
         snapshot._branch=uid();snapshot._branchRev=0;
         const rev=await DraftStore.branch(space,snapshot,files,prior);
         r._branch=snapshot._branch;r._branchRev=rev;
-        records.set(r.id,await DraftStore.get(space,r.id));
+        const main=await DraftStore.get(space,r.id);
+        if(main)records.set(r.id,main);else records.delete(r.id);
         branches=await DraftStore.branches(space);
       }
       if(firstSave&&active===r&&Session.workspace===space)rememberRecord(r);
@@ -137,19 +139,20 @@ async function materialize(r,record){
   result.photos=photos;return result;
 }
 async function drain(r){
+  const s=localState(r);
   // The exact request and its precondition go to disk BEFORE it goes on the wire.
   // A lost response is replayed before taking a snapshot of any later edits.
   while(r._dirty||r._jobs?.length||r._flight){
     await persist(r);
-    if(r._branch)return;
+    if(r._branch||s.discarding)return;
     if(deviceSpace!==Session.requireScope())throw Error('账号已切换');
     if(!r._flight){
       const job=r._jobs?.[0],version=r._version||0;
       const view=clone(progress(r)),source=job?.record||business(r);
       let record,localIds;
       if((job?.correct||job?.keepArchivedRating)&&!r._archiveBody){
-        const row=(await Session.api('./api/records')).find(x=>x.record.id===r.id);
-        if(!row||row.rev!==r._rev)throw Object.assign(Error('正式版本已改变，请先核对'),{status:409});
+        const row=await Session.record(r.id);
+        if(!row.editable||row.rev!==r._rev)throw Object.assign(Error('正式版本已改变，请先核对'),{status:409});
         r._archiveBody=row.record;
       }
       if(job?.correct){
@@ -163,7 +166,7 @@ async function drain(r){
         }
         localIds=Object.fromEntries(record.photos.map((p,i)=>[p.id,source.photos[i].id]));
       }
-      if(r._branch)return;
+      if(r._branch||s.discarding)return;
       const body=job?record:{record,progress:view,baseRev:r._rev||0};
       r._flight={archive:!!job,correct:job?.correct,newSupplier:job?.newSupplier,
         rev:(job?r._rev:r._draftRev)||0,draftRev:r._draftRev||0,version,body,localIds};
@@ -174,6 +177,7 @@ async function drain(r){
     const headers={'If-Match':String(f.rev),'Content-Type':'application/json'};
     if(f.archive&&f.draftRev!==undefined)headers['X-IQC-Draft-Revision']=String(f.draftRev);
     if(f.correct)headers['X-IQC-Correct-Score']='1';
+    if(f.reviewedRule)headers['X-IQC-Reviewed-Rule']=encodeURIComponent(f.reviewedRule);
     if(f.newSupplier)headers['X-IQC-New-Supplier']='1';
     let ack;
     try{ack=await Session.api(`./api/${path}/${r.id}`,{method:'PUT',headers,body:JSON.stringify(f.body)})}
@@ -194,18 +198,17 @@ async function drain(r){
       r._archiveBody=clone(f.body);
       if(ack.rating)r._archiveBody.rating=clone(ack.rating);
       if(ack.supplier){r._supplierId=ack.supplier.id;rememberSupplier(ack.supplier)}
-      archivedArrivals?.set(r.id,{record:r._archiveBody,supplierId:r._supplierId,rev:ack.rev});
     }else{
       r._draftRev=ack.rev;r._dirty=f.version!==r._version;
     }
     delete r._flight;delete r._blocked;
     cache(r,false);await persist(r);
   }
-  const s=localState(r);s.attempt=0;
+  s.attempt=0;
 }
 function sync(r){
   if(writes.has(r.id))return writes.get(r.id);
-  if(!Session.workspace||r._blocked||r._branch||localState(r).error)return Promise.resolve();
+  if(!Session.workspace||r._blocked||r._branch||localState(r).error||localState(r).discarding)return Promise.resolve();
   const task=drain(r).catch(async e=>{
     const s=localState(r);
     if(!s.error&&Session.workspace){

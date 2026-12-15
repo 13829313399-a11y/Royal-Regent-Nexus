@@ -63,10 +63,21 @@ def upload(client, name, rows=None, *, content=None, declared=None, expected=201
     return response.json()
 
 
-def workspace(client, status='ALL', factory='huaxing'):
-    response = client.get(COVERAGE + '/workspace', params=dict(factory_id=factory, status=status, limit=100))
-    assert response.status_code == 200, response.text
-    return response.json()
+def coverage_read(client, action, factory, *args, **kwargs):
+    from starlette.requests import Request
+    from app.db import SessionLocal
+    from app.services.auth import SESSION_COOKIE_NAME, get_current_user
+    from app.services import carton_schedule_coverage as service
+
+    cookie = f"{SESSION_COOKIE_NAME}={client.cookies.get(SESSION_COOKIE_NAME)}".encode()
+    request = Request({"type": "http", "method": "GET", "path": BASE, "headers": [(b"cookie", cookie)]})
+    with SessionLocal() as db:
+        user = get_current_user(request, db)
+        return getattr(service, action)(db, user, factory, *args, **kwargs)
+
+
+def workspace(client, status='ALL', factory='huaxing', **filters):
+    return coverage_read(client, 'workspace', factory, status=status, **({'limit': 100} | filters))
 
 
 def missing(client, contract):
@@ -74,9 +85,7 @@ def missing(client, contract):
 
 
 def detail(client, case_id):
-    response = client.get(COVERAGE + f'/missing/{case_id}', params={'factory_id': 'huaxing'})
-    assert response.status_code == 200, response.text
-    return response.json()
+    return coverage_read(client, 'detail', 'huaxing', case_id)
 
 
 def review_body(case, decision, **extra):
@@ -156,11 +165,20 @@ def test_full_partial_reappearance_and_withdrawal_keep_demand_stock_and_manual_e
         assert business_snapshot() == before
 
         blocked_body = order_body(baseline, 'NEW3')
+        def current_demand():
+            response = client.get(BASE + '/schedule-summary', params={'factory_id': 'huaxing', 'queue': 'ALL'})
+            assert response.status_code == 200, response.text
+            return next(item for item in response.json()['items'] if item['contract_no'] == 'NEW3')
+
+        held = current_demand()
+        assert not held['can_order'] and not held['supplier_send_candidate']
+        assert '缺行' in held['label']
         assert client.post(BASE + '/orders', json=blocked_body).status_code == 409
         mark(client, baseline, 'NEW3', expected=409)
         mark(client, baseline, 'NEW3', marked=False)
         assert business_snapshot() == before
         kept, body = review(client, missing(client, 'NEW3'), 'KEEP_REQUIRED')
+        assert current_demand()['can_order']
         assert kept['can_operate_source']
         replay = client.post(COVERAGE + f"/missing/{kept['id']}/review", json=body)
         assert replay.status_code == 200, replay.text
@@ -315,6 +333,10 @@ def test_nonformal_and_zero_rows_block_old_sources_and_latest_duplicates_still_r
         upload(client, 'nonformal.xlsx', [nonformal], declared=scope('INCREMENTAL', '2026-10-12'))
         returned = detail(client, case['id'])
         assert returned['status'] == 'RETURNED' and not returned['can_operate_source']
+        page = client.get(BASE + '/schedule-summary', params={'factory_id': 'huaxing', 'queue': 'ALL'}).json()
+        reappeared = [item for item in page['items'] if item['contract_no'] == 'REAPPEAR1']
+        assert len(reappeared) == 1 and reappeared[0]['batch_id'] == baseline['id']
+        assert not reappeared[0]['can_order'] and '缺行' not in reappeared[0]['label']
         assert client.post(BASE + '/orders', json=order_body(baseline, 'REAPPEAR1')).status_code == 409
         mark(client, baseline, 'REAPPEAR1', expected=409)
         upload(client, 'zero.xlsx', [row('REAPPEAR1', 0)], declared=scope('INCREMENTAL', '2026-10-13'))
@@ -339,6 +361,35 @@ def test_nonformal_and_zero_rows_block_old_sources_and_latest_duplicates_still_r
                 marked=True, reason='逐行核实同SO的独立分批采购记录'))
             assert response.status_code == 409, response.text
             assert '暂不能下单或标记' in response.json()['detail']
+        assert business_snapshot() == before
+
+
+def test_legacy_unbound_row_cannot_bypass_a_bound_missing_hold(monkeypatch):
+    import json
+    from test_molding_sample_api import make_client
+
+    with make_client(monkeypatch) as client:
+        prepare(client, monkeypatch)
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonImportBatch
+        from app.services.carton_schedule_tracking import identity
+
+        old = upload(client, 'old.xlsx', [row('UNBOUND1')])
+        with SessionLocal() as db:
+            batch = db.get(CartonImportBatch, old['id'])
+            data = json.loads(batch.parse_summary_json)
+            previous = data['rows'][0]
+            previous.pop('schedule_customer_code')
+            previous['schedule_identity'] = identity(previous)
+            batch.parse_summary_json = json.dumps(data)
+            db.commit()
+        upload(client, 'bound.xlsx', [row('UNBOUND1'), row('STAYS2')], declared=scope('FULL', '2026-10-10'))
+        upload(client, 'missing.xlsx', [row('STAYS2')], declared=scope('FULL', '2026-10-11'))
+        assert missing(client, 'UNBOUND1')['status'] == 'PENDING'
+        before = business_snapshot()
+        result = client.post(BASE + '/orders', json=order_body(old, 'UNBOUND1'))
+        assert result.status_code == 409 and '待核实的新版' in result.text
+        mark(client, old, 'UNBOUND1', expected=409)
         assert business_snapshot() == before
 
 

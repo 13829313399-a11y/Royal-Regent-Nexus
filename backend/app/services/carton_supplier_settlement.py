@@ -90,6 +90,13 @@ def movement_guard(db, movement, *, return_date=None):
 
 
 def return_supplier(db, movement):
+    if movement.source_type == "HISTORY_INVENTORY" and not movement.order_line_id:
+        from app.services.carton_opening_evidence import opening_rows
+        row = opening_rows(db, movement.factory_id, [movement.source_id]).get(movement.id, {})
+        return row.get("original_supplier_id") if row.get("original_document_no") else None
+    if movement.source_type == "OPENING_RETURN":
+        from app.services.carton_opening_evidence import verified_return_supplier
+        return verified_return_supplier(db, movement)
     if movement.source_type == "SPECIAL_RETURN":
         event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == movement.factory_id,
             CartonAuditEvent.event_type == "SPECIAL_STOCK_SOURCE_LINKED", CartonAuditEvent.entity_id == movement.id))
@@ -600,6 +607,9 @@ def set_acceptance_date(db, receipt_id, payload, user):
     if receipt.revision != payload.expected_revision or receipt.status == "REVERSED":
         raise HTTPException(409, "收料单状态或版本已变化")
     date_check(payload.acceptance_date)
+    from app.services.carton_opening_purchases import check_receipt_date
+    check_receipt_date(db, [line.order_line_id for line in core._receipt_lines(db, receipt.id) if line.order_line_id],
+                       payload.acceptance_date)
     receipt_guard(db, receipt)
     ensure_open(db, factory, receipt.supplier_id, payload.acceptance_date[:7])
     before = receipt.acceptance_date

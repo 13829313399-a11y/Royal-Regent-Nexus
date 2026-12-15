@@ -91,6 +91,9 @@ def test_session_factory_boundary_and_no_local_accounts(monkeypatch):
         assert asset.status_code == 200
         assert "root.renderSalesSchedule=refresh" in asset.text
         assert asset.headers["cache-control"] == "no-store"
+        annotation = client.get(base + "qc-photo-annotation.js")
+        assert annotation.status_code == 200
+        assert "root.QcPhotoAnnotation=" in annotation.text
         for path in ("empty-art/clerk-inspection-rest.webp", "empty-art/clerk-reports-middle.webp"):
             frame = client.get(base + path)
             assert frame.status_code == 200 and frame.headers["content-type"] == "image/webp"

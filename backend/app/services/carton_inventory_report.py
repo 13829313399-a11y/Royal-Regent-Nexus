@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.time import parse_business_timestamp
+from app.services.carton_opening_evidence import cutover_ids
 from app.models.carton_procurement import CartonAuditEvent, CartonInventoryMovement, CartonOrder, CartonOrderLine
 from app.schemas.carton_inventory_report import (
     CartonInventoryReportMovement,
@@ -63,8 +64,8 @@ def _legacy_return_batches(db, factory_id, movements, formal_lines):
 def _document_identity(movement: CartonInventoryMovement, legacy_return_batches) -> tuple:
     if movement.id in legacy_return_batches:
         return ("RETURN_BATCH", legacy_return_batches[movement.id])
-    return ((movement.source_type, movement.movement_type, movement.document_no)
-            if movement.source_type == "MANUAL" and movement.document_no
+    return (("MANUAL", movement.movement_type, movement.document_no)
+            if movement.source_type in {"MANUAL", "OPENING_RETURN"} and movement.document_no
             else (movement.source_type, movement.source_id or movement.document_no or movement.id))
 
 
@@ -104,7 +105,7 @@ def _order_report(dated_rows, formal_lines, matched_lines, details, date_from, d
             row.opening_quantity += Decimal(movement.quantity)
             continue
         detail = detail_by_id[movement.id]
-        field = {"INBOUND": "inbound_quantity", "OUTBOUND": "outbound_quantity",
+        field = {"OPENING": "opening_quantity", "INBOUND": "inbound_quantity", "OUTBOUND": "outbound_quantity",
                  "ADJUSTMENT": "adjustment_quantity"}[detail.flow_category]
         setattr(row, field, getattr(row, field) + detail.flow_quantity)
         row.line_count += 1
@@ -136,6 +137,17 @@ def _order_report(dated_rows, formal_lines, matched_lines, details, date_from, d
                   key=lambda row: (row.last_movement_at or row.order_date, row.key), reverse=True)
 
 
+def flow_category(movement, by_id):
+    """A reversal offsets the original flow on the date of the reversal."""
+    if movement.movement_type != "REVERSAL":
+        return movement.movement_type
+    original = by_id.get(movement.reversal_of_movement_id)
+    if (original is None or original.movement_type == "REVERSAL"
+            or _inventory_identity(original) != _inventory_identity(movement)):
+        raise HTTPException(status_code=409, detail="库存冲销缺少一致的原始流水，无法生成可靠汇总")
+    return original.movement_type
+
+
 def inventory_report(
     db: Session, factory_id: str, *, customer_code: str = "",
     date_from: str = "", date_to: str = "", search: str = "",
@@ -145,6 +157,7 @@ def inventory_report(
     if customer_code:
         query = query.where(CartonInventoryMovement.customer_code == customer_code)
     all_rows = list(db.scalars(query))
+    openings = cutover_ids(all_rows)
     by_id = {row.id: row for row in all_rows}
     sources = movement_sources(db, factory_id, all_rows)
     line_query = select(CartonOrderLine, CartonOrder).join(
@@ -201,14 +214,7 @@ def inventory_report(
         if date_from and day < date_from:
             continue
 
-        original = movement
-        if movement.movement_type == "REVERSAL":
-            original = by_id.get(movement.reversal_of_movement_id)
-            if original is None or original.movement_type == "REVERSAL" or (
-                _inventory_identity(original) != _inventory_identity(movement)
-            ):
-                raise HTTPException(status_code=409, detail="库存冲销缺少一致的原始流水，无法生成可靠汇总")
-        category = original.movement_type
+        category = "OPENING" if movement.id in openings else flow_category(movement, by_id)
         flow_quantity = -amount if category == "OUTBOUND" else amount
         group_key = (day, *customer_unit)
         if group_key not in groups:
@@ -220,7 +226,7 @@ def inventory_report(
             )
         group = groups[group_key]
         group.customer_name = movement.customer_name
-        field = {"INBOUND": "inbound_quantity", "OUTBOUND": "outbound_quantity",
+        field = {"OPENING": "opening_quantity", "INBOUND": "inbound_quantity", "OUTBOUND": "outbound_quantity",
                  "ADJUSTMENT": "adjustment_quantity"}[category]
         setattr(group, field, getattr(group, field) + flow_quantity)
         group.ending_quantity = balances[customer_unit]
@@ -267,6 +273,7 @@ def _annotate_current_stock(db, factory_id, rows, movements, sources, date_from,
         if position.balance > 0:
             positions[position.inventory_key].append(
                 {"location": position.latest_location, "quantity": str(position.balance)})
+    openings = cutover_ids(movements)
     unresolved = defaultdict(Decimal)
     unresolved_opening = defaultdict(Decimal)
     unresolved_current = defaultdict(Decimal)
@@ -278,7 +285,7 @@ def _annotate_current_stock(db, factory_id, rows, movements, sources, date_from,
         day = timestamp.date().isoformat() if timestamp else ""
         for key in affected:
             unresolved_current[key] += movement.quantity
-            if date_from and day < date_from:
+            if (date_from and day < date_from) or (movement.id in openings and (not date_to or day <= date_to)):
                 unresolved_opening[key] += movement.quantity
             if not date_to or day <= date_to:
                 unresolved[key] += movement.quantity

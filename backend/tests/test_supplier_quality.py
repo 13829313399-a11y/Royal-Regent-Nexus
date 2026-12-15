@@ -171,6 +171,94 @@ def test_explicit_denial_and_actor_media(monkeypatch, tmp_path):
         assert client.get(other + "mobile/api/suppliers", headers=headers).status_code == 200
 
 
+def test_discard_draft_private_revision_and_archive_protection(monkeypatch, tmp_path):
+    monkeypatch.setenv("IQC_ARCHIVE_DIR", str(tmp_path))
+    with make_client(monkeypatch) as client:
+        login_as(client, "qc_inspector")
+        base, scope = entry(client, "huaxing")
+        api = base + "mobile/api/"
+        draft = dict(record=dict(id="temp", supplier="临时来料", photos=[]), baseRev=0, progress={})
+        url = api + "drafts/temp"
+        assert client.put(url, headers={**scope, "If-Match": "0"}, json=draft).json()["rev"] == 1
+        start = client.get(api + "v2/work", headers=scope).json()
+        assert start["total"] == 1
+        headers = {**scope, "If-Match": "1", "X-IQC-Record-Revision": "0"}
+        assert client.delete(url, headers={**headers, "If-Match": "0"}).status_code == 409
+        assert client.delete(url, headers={**headers, "X-IQC-Workspace": "other"}).status_code == 403
+        assert client.delete(url, headers={**headers, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+        login_as(client, "qc_supervisor")
+        other, other_scope = entry(client, "huaxing")
+        assert client.delete(other + "mobile/api/drafts/temp", headers={**headers, **other_scope}).status_code == 404
+        login_as(client, "qc_inspector")
+        base, scope = entry(client, "huaxing")
+        api = base + "mobile/api/"
+        start = client.get(api + "v2/work", headers=scope).json()
+        url = api + "drafts/temp"
+        for _ in range(2):
+            assert client.delete(url, headers=headers).json() == dict(id="temp", discarded=True, rev=2)
+        assert client.get(api + "drafts", headers=scope).json() == []
+        assert client.get(api + "v2/records/temp", headers=scope).status_code == 404
+        delta = client.get(api + "v2/changes", params={"cursor": start["cursor"], "known": ""}, headers=scope).json()
+        assert [item["kind"] for item in delta["items"]] == ["draft_deleted"]
+        assert delta["summary"]["total"] == 0
+        assert client.put(url, headers={**headers, "If-Match": "0"}, json=draft).status_code == 409
+        record = publish(client, base, scope, 2, "yellow")
+        url = api + "drafts/check"
+        assert client.delete(url, headers=headers).status_code == 409
+        assert client.delete(url, headers={**headers, "X-IQC-Record-Revision": "1"}).status_code == 200
+        row = client.get(api + "v2/records/check", headers=scope).json()
+        assert row["rev"] == 1 and row["draftRev"] == 2 and "draft" not in row
+        assert client.get(base + "web/api/media/check/issue", headers=scope).status_code == 200
+        assert client.delete(api + "records/check", headers=headers).status_code == 405
+        new = dict(record=record, baseRev=1, progress={"page": "memo"})
+        assert client.put(url, headers={**headers, "If-Match": "2"}, json=new).json()["rev"] == 3
+
+
+def test_cached_draft_check_after_another_session_edits_and_discards(monkeypatch, tmp_path):
+    monkeypatch.setenv("IQC_ARCHIVE_DIR", str(tmp_path))
+    with make_client(monkeypatch) as client:
+        def open_mobile(role):
+            login_as(client, role)
+            base, headers = entry(client, "huaxing")
+            return base + "mobile/api/", headers
+
+        record = dict(id="cached", supplier="同一笔来料", photos=[])
+        body = dict(record=record, baseRev=0, progress={})
+        for rev in (0, 1):
+            api, headers = open_mobile("qc_inspector")
+            if rev:
+                record["note"] = "另一台手机更新"
+            saved = client.put(api + "drafts/cached", headers={**headers, "If-Match": str(rev)}, json=body)
+            assert saved.json()["rev"] == rev + 1
+        check = "v2/work?checkDrafts=cached"
+        assert client.get(api + check, headers=headers).json() == {"deleted": []}
+        assert client.delete(api + "drafts/cached", headers={**headers, "If-Match": "2",
+                             "X-IQC-Record-Revision": "0"}).json()["rev"] == 3
+        api, headers = open_mobile("qc_supervisor")
+        assert client.get(api + check, headers=headers).json() == {"deleted": []}
+        api, headers = open_mobile("qc_inspector")
+        assert client.get(api + check, headers=headers).json() == {"deleted": [{"id": "cached", "rev": 3}]}
+        assert client.get(api + "v2/work?checkDrafts=" + ",".join(["cached"] * 21), headers=headers).status_code == 400
+        assert client.put(api + "drafts/cached", headers={**headers, "If-Match": "1"}, json=body).status_code == 409
+
+
+def test_home_entry_lists_only_effective_mobile_factories(monkeypatch, tmp_path):
+    monkeypatch.setenv("IQC_ARCHIVE_DIR", str(tmp_path))
+    path = "/api/supplier-quality/mobile-factories"
+    with make_client(monkeypatch) as client:
+        assert client.get(path).status_code == 401
+        login_as(client, "admin")
+        assert set(client.get(path).json()["factories"]) == {
+            "huaxing", "huadeng", "huakang-a", "huakang-b", "huakang-c", "huakang-d"}
+        login_as(client, "qc_inspector")
+        assert client.get(path).json()["factories"] == ["huaxing"]
+        grant_permission_override("qc_inspector", "qc_inspection:result_write", factory_id="huaxing", effect="deny")
+        assert client.get(path).json()["factories"] == []
+        assert not list(tmp_path.rglob("archive.sqlite3"))
+        base, _ = entry(client, "huaxing")  # Desktop read still allowed.
+        assert client.get(base + "mobile/api/session").status_code == 403
+
+
 def test_archive_required_and_unused_supplier_excluded(monkeypatch, tmp_path):
     monkeypatch.setenv("IQC_ARCHIVE_DIR", str(tmp_path))
     with make_client(monkeypatch) as client:

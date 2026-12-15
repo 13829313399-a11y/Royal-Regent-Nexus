@@ -62,12 +62,17 @@ select{max-width:100%;min-height:44px;font-weight:650;font-size:14px;appearance:
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>查询供应商档案
       </a>
     </div>
+    <div class="home-identity">
+      <select data-iqc-switch hidden aria-label="切换评分厂区"></select>
+      <span data-iqc-scope></span>
+    </div>
     <details id="pendingWork" hidden>
       <summary>草稿箱 <span id="draftCount"></span></summary>
       <div id="pendingList"></div>
     </details>
+    <div id="draftMessage" role="status"></div>
   </section>
-  <nav id="flowNav" aria-label="评价步骤" hidden><button id="flowHome">‹ 首页</button><strong id="stepTitle"></strong></nav>
+  <nav id="flowNav" aria-label="评价步骤" hidden><button id="flowHome">‹ 首页</button><strong id="stepTitle"></strong><span data-iqc-scope></span></nav>
   <section class="supplier-archive" id="scoreArchive" aria-label="供应商档案" hidden>
     <nav class="nav"><a href="./records.html">‹ 供应商档案</a></nav><div id="scoreArchiveBody"></div>
   </section>

@@ -4,7 +4,7 @@ from uuid import uuid4
 from decimal import Decimal
 
 from test_molding_sample_api import make_client,login_as
-from test_carton_history_identity_api import _customer
+from carton_test_data import _customer
 from test_carton_opening_preview import workbook,OPTIONS,HEADERS
 from test_carton_procurement_api import _freeze_carton_time,_history_inventory_workbook_bytes
 

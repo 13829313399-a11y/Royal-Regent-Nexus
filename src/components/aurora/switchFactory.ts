@@ -30,6 +30,11 @@ export function useFactorySwitch() {
       version = ++selection
     const replacesPendingSelection = workCenter && pendingWorkSelection !== undefined
     const query: LocationQueryRaw = { ...route.query, factory: queryFactory }
+    if (route.name === 'supplier-quality' && route.query.factory !== queryFactory) {
+      // Supplier and arrival IDs are local to one factory archive.
+      delete query.supplier
+      delete query.record
+    }
     if (workCenter) {
       pendingWorkSelection = version
       const entryId = query.entry

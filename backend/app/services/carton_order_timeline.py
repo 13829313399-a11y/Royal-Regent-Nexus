@@ -22,6 +22,7 @@ from app.services.carton_inventory_report_sources import (
 
 ORDER_LABELS = {
     "ORDER_CONTRACT_MERGED": "合单归入新合同",
+    "OPENING_PURCHASE_IMPORTED": "在途采购期初导入", "OPENING_PURCHASE_CARRIED": "原单待续收",
     "ORDER_CREATED": "落单", "HISTORY_ORDER_IMPORTED": "历史订单导入",
     "ORDER_UPDATED": "修改订单", "ORDER_DATES_CHANGED": "调整订单交期", "ORDER_SUBMITTED_SUPPLIER": "确认订单并锁定",
     "ORDER_REPLENISHED": "补单出库", "ORDER_APPENDED": "追加订单", "ORDER_REDUCED": "减少订单",
@@ -182,7 +183,7 @@ def order_timeline(db: Session, factory_id: str, *, customer_code: str = "", dat
                 if "note" in old and "note" in new and old["note"] != new["note"]:
                     changes.append(f"备注：{old['note'] or '未填写'} → {new['note'] or '未填写'}")
                 event.description = "；".join(changes)
-            elif audit.event_type in {"ORDER_CREATED", "HISTORY_ORDER_IMPORTED"}:
+            elif audit.event_type in {"ORDER_CREATED", "HISTORY_ORDER_IMPORTED", "OPENING_PURCHASE_IMPORTED"}:
                 after = _number(detail.get("product_order_quantity"))
                 before = "0" if after is not None else None
                 if detail.get("quantity_basis") == "EXPLICIT" and detail.get("paper_demand"):

@@ -27,5 +27,5 @@ export function pageContext(routeName: unknown, factory: string, queryFactory?: 
   return { module_id: entry[0], route_name: routeName, factory_id: ['uv-operations','three-d-printing'].includes(entry[0]) ? 'huakang-a' : scopedQuery ? queryFactory : factory }
 }
 export function eligible(user: AuthMeResponse | null, routeName: unknown) {
-  return !!user && !user.force_password_change && !['login', 'register', 'reset-password', 'change-password', 'forbidden'].includes(String(routeName))
+  return !!user && !user.force_password_change && !['login', 'register', 'reset-password', 'change-password', 'forbidden', 'supplier-quality'].includes(String(routeName))
 }

@@ -10,8 +10,9 @@
     if (!r.ok) throw Error(body.detail || '连接失败');
     return body;
   }
-  async function checkTicket(ticket){
+  async function checkTicket(ticket,current=()=>true){
     const state=await api(`/${ticket.id}/status`);
+    if(!current())return;
     return Object.assign(ticket,state,{claimCount:Math.max(ticket.claimCount,state.claimCount),revoked:ticket.revoked||state.revoked});
   }
   // Reopening the sheet while a ticket is being issued must reuse that request.
@@ -42,11 +43,12 @@
     function setMenu(open){
       menu.hidden=!open;more.setAttribute('aria-expanded',String(open));
     }
-    let mode='inspector',busy=false,polling=false,error='';
+    let mode='inspector',busy=false,polling=null,error='';
     function render(){
       const t=cache.get(mode);
       const seconds=Math.max(0,Math.ceil((t?.expiresAt||0)-Date.now()/1000));
-      const active=t && seconds && !t.revoked && t.claimCount<t.maxClaims && !busy && !error;
+      const canStop=t && seconds && !t.revoked && t.claimCount<t.maxClaims && !busy;
+      const active=canStop && !error;
       img.hidden=!active;
       img.alt=modes[mode][0]+'扫码入口';
       find('[data-hint]').textContent=modes[mode][1];
@@ -55,16 +57,19 @@
       if(active)preview.href='/api/qc-mobile/app/'+new URL(t.url).hash;
       else preview.removeAttribute('href');
       if(active && img.getAttribute('src')!==t.qr) img.src=t.qr;
-      stop.disabled=!active;renew.disabled=busy;
+      stop.disabled=!canStop;renew.disabled=busy;
       out.textContent=active?`剩余 ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')} · ${t.claimCount} / ${t.maxClaims} 台`:'';
       const message=error || (busy?'正在核对二维码…':active?'':t?.revoked?'此码已停用':t?.claimCount>=t?.maxClaims?'接入名额已用完，请换码':'二维码已过期，请换码');
       const status=find('.pair-code [role=status]');
       if(status.textContent!==message)status.textContent=message;
-      if(!active)setMenu(false);
-      more.disabled=!active;
+      if(!canStop)setMenu(false);
+      more.disabled=!canStop;
     }
     async function update(action){
       if(busy)return;
+      // A role round-trip can reuse the very same ticket. Retire the old poll
+      // before a foreground check so neither its link nor its error can win.
+      polling=null;
       busy=true;error='';find('fieldset').disabled=true;render();
       try{
         await request(mode,action);
@@ -84,11 +89,12 @@
     };
     document.body.append(dialog);dialog.showModal();
     const clock=setInterval(render,1000),poll=setInterval(()=>{if(!busy && !polling && cache.has(mode)) {
-      const key=mode,t=cache.get(key);
-      polling=true;
-      checkTicket(t).then(()=>{
-        if(mode===key&&cache.get(key)===t){error='';render();}
-      }).catch(e=>{if(mode===key&&cache.get(key)===t){error=e.message;render();}}).finally(()=>{polling=false;});}},4000);
+      const key=mode,t=cache.get(key),requestId=Symbol();
+      const current=()=>polling===requestId&&dialog.open&&mode===key&&cache.get(key)===t&&!busy;
+      polling=requestId;
+      checkTicket(t,current).then(()=>{
+        if(current()){error='';render();}
+      }).catch(e=>{if(current()&&!t.revoked){error=e.message;render();}}).finally(()=>{if(polling===requestId)polling=null;});}},4000);
     dialog.onclose=()=>{clearInterval(clock);clearInterval(poll);dialog.remove();document.querySelector('#qc-mobile-entry')?.focus();};
     void update('status');
   }

@@ -3,6 +3,7 @@ import calendar
 import re
 import unicodedata
 from datetime import date
+from . import rules
 
 
 class Problem(Exception):
@@ -29,6 +30,12 @@ def fold(text):
 
 def string(value):
     return value if isinstance(value, str) and value.strip() else None
+
+
+def factory_ids_match(record, factory_id):
+    """Legacy IDs are optional, but all supplied aliases must agree with the archive."""
+    return all(part.get(key, factory_id) == factory_id
+               for part in (record, record.get("rating") or {}) for key in ("factoryId", "factory_id"))
 
 
 def iso_day(value):
@@ -84,9 +91,8 @@ def criteria(record, form):
         return []
     if form == "rating":
         total = sum(f["score"] for f in fields)
-        threshold = standard.get("passScore")
-        if (type(rating.get("total")) is not int or total != rating["total"] or type(threshold) is not int
-                or rating.get("passed") is not (total >= threshold)):
+        if (type(rating.get("total")) is not int or total != rating["total"] or
+                not rules.registered(standard)):
             return []
     return fields
 
@@ -110,6 +116,8 @@ def has_issue(r):
 
 def pending_rating(record):
     state = (record.get("rating") or {}).get("state")
+    if state == "submitted" and not criteria(record, "rating"):
+        return "review"
     return state if state in ("draft", "partial") else None
 
 

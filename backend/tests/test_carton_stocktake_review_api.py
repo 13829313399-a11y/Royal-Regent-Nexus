@@ -28,6 +28,24 @@ def test_policy_handoff_and_fresh_exception_authorization(monkeypatch):
         balance = client.get(base + '/inventory/balances', params={'factory_id': 'huaxing'}).json()[0]
         doc = client.post(base + '/stocktakes', json={'factory_id': 'huaxing', 'reference_movement_ids': [balance['latest_movement_id']]}).json()
         path = base + '/stocktakes/' + doc['id']
+        endpoint = base + '/stocktake-assignees'
+        params = {'factory_id': 'huaxing'}
+        assert client.get(endpoint, params=params).status_code == 403
+        login_as(client, 'admin')
+        response = client.get(endpoint, params=params)
+        assert response.status_code == 200, response.text
+        assert any(person['id'] == doc['created_by'] for person in response.json())
+        command = dict(**params, action='TRANSFER', expected_revision=doc['revision'])
+        assert client.post(path + '/actions', json=dict(**command, assignee_id='not-member')).status_code == 422
+        boss = client.get('/api/auth/me').json()['id']
+        taken = client.post(path + '/actions', json=dict(**command, assignee_id=boss))
+        assert taken.status_code == 200, taken.text
+        command['expected_revision'] = taken.json()['revision']
+        returned = client.post(path + '/actions', json=dict(**command, assignee_id=doc['created_by']))
+        assert returned.status_code == 200, returned.text
+        doc = returned.json()
+        assert doc['assignee_id'] == doc['created_by']
+        login_as(client, 'warehouse_keeper')
         values = {'factory_id': 'huaxing', 'expected_revision': doc['revision'], 'action': 'CONFIRM', 'posting_confirmed': True,
                   'ledger_token': doc['ledger_token'], 'cutoff_acknowledged': True,
                   'lines': [{'id': doc['lines'][0]['id'], 'actual_quantity': '0', 'reason': '整仓差异请主管核实'}]}
@@ -49,7 +67,7 @@ def test_policy_handoff_and_fresh_exception_authorization(monkeypatch):
         from app.db import SessionLocal
         from app.models.auth import AuthUser
         from app.services.auth import build_auth_context, AuthOverrideContext
-        from app.api import carton_procurement as api
+        from app.api import carton_procurement_operations as api
         identifier = client.get('/api/auth/me').json()['id']
         with SessionLocal() as db:
             actor = build_auth_context(db, db.get(AuthUser, identifier))

@@ -15,10 +15,11 @@ from app.api.qc_inspection import _ensure_permission
 from app.core.time import business_today
 from app.db import get_db
 from app.models.auth import AuthSession
-from app.services.auth import AuthContext, can, get_current_user, parse_time
+from app.services.auth import AuthContext, can, get_current_user, has_permission_in_scope, parse_time
 from app.services.identity_catalog import FACTORIES
 from app.services.iqc import business, intake
 from app.services.iqc.repository import Repository
+from app.services.iqc.mobile_read import Mobile
 from app.services.iqc.storage import archive
 
 router = APIRouter(prefix="/api/supplier-quality", tags=["supplier-quality"])
@@ -30,6 +31,7 @@ ASSETS = {view: {p.relative_to(ROOT / view).as_posix() for p in (ROOT / view).rg
           for view in ("web", "mobile")}
 KEY = intake.KEY
 MEDIA = re.compile(rf"media/({KEY})/({KEY})(/thumb)?")
+MOBILE_WRITE = ("order_write", "result_write")
 
 
 def require(db, user, permission, factory):
@@ -68,6 +70,18 @@ def entry(ctx=Depends(context)):
     return JSONResponse({"base": f"/api/supplier-quality/{ctx['factory']}/{ctx['actor']}/"}, headers=HEADERS)
 
 
+@router.get("/mobile-factories")
+def mobile_factories(user: AuthContext = Depends(get_current_user)):
+    # Use the same scope and canonical decisions as require(), without opening
+    # six business archives or recording denied attempts when listing choices.
+    codes = tuple("qc_inspection:" + p for p in ("read", *MOBILE_WRITE))
+    factories = [factory for factory in FACTORIES if all(
+        has_permission_in_scope(user, code, factory, "qc") and can(user, code, factory, "qc")
+        for code in codes
+    )]
+    return JSONResponse({"factories": factories}, headers=HEADERS)
+
+
 def web_read(repo, path):
     if path == "overview":
         return repo.overview()
@@ -95,7 +109,8 @@ def mobile_read(db, folder, actor, path):
             FROM suppliers s JOIN supplier_arrivals a ON a.supplier_id=s.id GROUP BY s.id ORDER BY used DESC""")]
     if path == "drafts":
         return [{"draft": json.loads(body), "rev": rev} for body, rev in db.execute("""
-            SELECT d.body,d.rev FROM drafts d JOIN owners o ON d.id=o.id WHERE o.actor=?""", (actor,))]
+            SELECT d.body,d.rev FROM drafts d JOIN owners o ON d.id=o.id
+            WHERE o.actor=? AND d.body IS NOT NULL""", (actor,))]
     if path in ("archive", "records"):
         sql = """SELECT r.body,r.rev,a.supplier_id,o.actor FROM records r
             JOIN supplier_arrivals a ON a.record_id=r.id JOIN owners o ON r.id=o.id"""
@@ -125,11 +140,17 @@ def business_request(ctx, view, path, params, method, headers, raw):
                 if view == "web":
                     repo = Repository(db, [factory], params, folder, directory_query=path == "suppliers")
                     result = web_read(repo, path)
+                elif path.startswith("v2/"):
+                    result = Mobile(db, folder, ctx["user"].id, ctx["actor"], params).read(path[3:])
                 else:
                     result = mobile_read(db, folder, ctx["user"].id, path)
             else:
                 service = intake.Intake(folder, headers, ctx["user"].id, ctx["factory"])
-                if match := re.fullmatch(rf"media/({KEY})/({KEY})", path):
+                if method == "DELETE":
+                    if view != "mobile" or not (match := re.fullmatch(rf"drafts/({KEY})", path)):
+                        raise HTTPException(405)
+                    result = service.discard_draft(db, match[1])
+                elif match := re.fullmatch(rf"media/({KEY})/({KEY})", path):
                     result = service.upload(db, match[1], match[2], raw)
                 elif match := re.fullmatch(rf"(drafts|records)/({KEY})", path):
                     save = service.save_draft if match[1] == "drafts" else service.save_record
@@ -147,21 +168,25 @@ def business_request(ctx, view, path, params, method, headers, raw):
         raise HTTPException(503, "供应商档案存储不可用") from None
 
 
-@router.api_route("/{factory_id}/{actor}/{view}/{path:path}", methods=["GET", "PUT"])
+@router.api_route("/{factory_id}/{actor}/{view}/{path:path}", methods=["GET", "PUT", "DELETE"])
 async def workspace(actor: str, view: Literal["mobile", "web"], path: str, request: Request,
                     ctx=Depends(context), db: Session = Depends(get_db)):
     if actor != ctx["actor"]:
         raise HTTPException(403, "账号或权限已改变，请重新打开模块")
     factory = ctx["factory"]
     if view == "mobile":
-        for permission in ("order_write", "result_write"):
+        for permission in MOBILE_WRITE:
             require(db, ctx["user"], permission, factory)
     if not path.startswith("api/"):
+        if request.method == "DELETE":
+            raise HTTPException(405)
         name = path or "index.html"
         if request.method != "GET" or name not in ASSETS[view]:
             raise HTTPException(404)
         return FileResponse(ROOT / view / name, headers=HEADERS)
     path = path[4:]
+    if request.method == "DELETE" and (view != "mobile" or not re.fullmatch(rf"drafts/{KEY}", path)):
+        raise HTTPException(405)
     if path == "session" and request.method == "GET":
         await run_in_threadpool(check_archive, factory)
         return JSONResponse({"workspace": ctx["space"], "factory": FACTORIES[factory],
@@ -185,11 +210,12 @@ async def workspace(actor: str, view: Literal["mobile", "web"], path: str, reque
             return JSONResponse({"error": "本厂未授权报告导出", "code": "export_denied"}, status_code=403, headers=HEADERS)
         return JSONResponse({"allowed": True}, headers=HEADERS)
     raw = bytearray()
-    if request.method == "PUT":
+    if request.method in ("PUT", "DELETE"):
         if view != "mobile":
             raise HTTPException(405)
         if request.headers.get("sec-fetch-site") == "cross-site" or "X-IQC-Workspace" not in request.headers:
             raise HTTPException(403)
+    if request.method == "PUT":
         limit = intake.PHOTO_BYTE_LIMIT - 1 if path.startswith("media/") else 2 * 1024 * 1024
         async for chunk in request.stream():
             if len(raw) + len(chunk) > limit:

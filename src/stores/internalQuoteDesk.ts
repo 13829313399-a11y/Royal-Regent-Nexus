@@ -297,7 +297,7 @@ const rr2T3Fields = [
 const rr2T4Fields = [
   ['tax13', '含税13%类成本', null], ['labor13', '人工类13%', null], ['carton', '纸箱类', null],
   ['tax1', '含税1%', .99], ['slush3', '搪胶', null], ['sewhair13', '车发', null],
-  ['sewcloth13', '车衣', null], ['suction6', '吸塑类6%', 6], ['freight9', '运费类9%', 8.26],
+  ['sewcloth13', '车衣', null], ['suction6', '含税6%', 6], ['freight9', '运费类9%', 8.26],
   ['tax13b', '含税13%类', 11.5],
 ] as const
 
@@ -342,6 +342,12 @@ function rr2CostSummary(summary?: Pick<ApiInternalQuoteSummary, 'rr2_cost_summar
         },
       ]
   const taxRowsByKey = new Map((source?.t4 ?? []).map((row) => [row.key, row]))
+  const taxFields: ReadonlyArray<readonly [string, string, number | null]> = [
+    ...rr2T4Fields,
+    ...Array.from(taxRowsByKey.values())
+      .filter((row) => row.key.startsWith('purchase_tax_'))
+      .map((row) => [row.key, row.label, null] as const),
+  ]
   return {
     currency: source?.currency || 'HKD',
     indonesiaFreightHkd: numberValue(source?.indonesia_freight_hkd),
@@ -353,7 +359,7 @@ function rr2CostSummary(summary?: Pick<ApiInternalQuoteSummary, 'rr2_cost_summar
       importedHkd: numberValue(source?.molding_material_breakdown?.imported_hkd, importedMaterialHkd),
       domesticHkd: numberValue(source?.molding_material_breakdown?.domestic_hkd, domesticMaterialHkd),
     },
-    t4: rr2T4Fields.map(([key, label, defaultRate]) => {
+    t4: taxFields.map(([key, label, defaultRate]) => {
       const row = taxRowsByKey.get(key)
       // An authoritative null means that this tax category does not apply to
       // the current quote.  Do not replace it with a browser-side default.
@@ -373,6 +379,8 @@ function rr2CostSummary(summary?: Pick<ApiInternalQuoteSummary, 'rr2_cost_summar
     rmbPurchaseCostHkd: numberValue(source?.totals.rmb_purchase_cost_hkd),
     totalDeductionHkd: numberValue(source?.totals.total_deduction_hkd),
     afterDeductionCostHkd: numberValue(source?.totals.after_deduction_cost_hkd),
+    afterDeductionProfitHkd: source?.totals.after_deduction_profit_hkd == null
+      ? undefined : numberValue(source.totals.after_deduction_profit_hkd),
     shippingPricing: {
       enabled: shipping?.enabled ?? false,
       freightEnabled: shipping?.freight_enabled ?? shipping?.enabled ?? false,

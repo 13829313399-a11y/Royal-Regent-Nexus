@@ -405,8 +405,8 @@ describe('module center factory scope', () => {
       expect(wrapper.get('.st-site').text()).toContain('华康C')
 
       const huakangCModules = moduleSnapshots(wrapper)
-      // This session has no grants for the C-only material and procurement workspaces.
-      const restricted = ['material-planning', 'material-purchasing', 'process-material-dates', 'carton-procurement', 'material-handover']
+      // This session has no grants for the restricted material, procurement or IQC workspaces.
+      const restricted = ['material-planning', 'material-purchasing', 'process-material-dates', 'carton-procurement', 'material-handover', 'supplier-quality']
       const expectedHuakangCModules = departmentModuleRegistry[departmentId].modules
         .filter((module) => !module.factoryIds?.length || module.factoryIds.includes('huakang-c'))
         .filter((module) => !restricted.includes(module.id))
@@ -415,7 +415,9 @@ describe('module center factory scope', () => {
         expectedHuakangCModules.map((module) => ({
           id: module.id,
           title: module.id === 'bom-process' ? '工程 BOM' : module.title,
-          childLabels: module.id === 'bom-process' ? ['工程资料'] : module.children.filter(child => departmentId !== 'pmc-warehouse' || module.id !== 'carton-mark-check' || ['客人 Excel', '印刷 PDF', '内容核对'].includes(child.label)).map((child) => child.label),
+          childLabels: module.id === 'bom-process' ? ['工程资料']
+            : module.id === 'mainland-invoice' ? []
+              : module.children.filter(child => departmentId !== 'pmc-warehouse' || module.id !== 'carton-mark-check' || ['客人 Excel', '印刷 PDF', '内容核对'].includes(child.label)).map((child) => child.label),
         })),
       )
       if (departmentId === 'engineering') {
@@ -424,6 +426,13 @@ describe('module center factory scope', () => {
         })
       }
       expectNoForeignFactoryData(wrapper, huakangCModules, 'huakang-c', '华康C')
+      if (departmentId === 'accounting') {
+        // Huakang C has an informational card only; no invoice template or action.
+        expect(huakangCModules.find(module => module.id === 'mainland-invoice')).toMatchObject({
+          stats: '华康 C · 待接入', route: undefined, href: undefined, childLabels: [],
+        })
+        expect(wrapper.get('[data-route-entry-id="mainland-invoice"]').find('a').exists()).toBe(false)
+      }
       if (departmentId === 'pmc-warehouse') {
         const rawMaterialModule = huakangCModules.find((module) => module.id === 'raw-material-management')
         expect(rawMaterialModule?.stats).toBe('华康C · 公共原料资料已接入')
@@ -437,12 +446,11 @@ describe('module center factory scope', () => {
       expect(wrapper.getComponent(PageHeader).props('title')).not.toContain('华兴')
       const huakangDModules = moduleSnapshots(wrapper)
       // Compare shared entries separately from the two factories' distinct catalogs.
-      const cSpecific = ['cutting', 'fabric-warehouse', 'semi-finished-warehouse', 'material-handover', 'bom-process']
+      const cSpecific = ['cutting', 'fabric-warehouse', 'semi-finished-warehouse', 'material-handover', 'bom-process', 'mainland-invoice']
       const dSpecific = ['shipping-management', 'bom-process', 'mainland-invoice']
       expect(sharedStructure(huakangDModules.filter(module => !dSpecific.includes(module.id))))
         .toEqual(sharedStructure(huakangCModules.filter(module => !cSpecific.includes(module.id))))
       if (departmentId === 'accounting') {
-        expect(huakangCModules.some(module => module.id === 'mainland-invoice')).toBe(false)
         const invoice = wrapper.get('[data-route-entry-id="mainland-invoice"]')
         expect(invoice.text()).toContain('权限待开通')
         expect(invoice.find('a').exists()).toBe(false)

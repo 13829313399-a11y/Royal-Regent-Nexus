@@ -45,6 +45,16 @@ def test_customer_order_proxy_accepts_real_batches_and_long_running_excel_work()
     customer_order_start = config.index("location ~ ^/api/customer-orders/")
     generic_api_start = config.index("location /api/")
     customer_order_block = config[customer_order_start:generic_api_start]
+    ledger_pattern = next(
+        line.strip().removeprefix("location ~ ").removesuffix(" {")
+        for line in config.splitlines()
+        if line.strip().startswith("location ~ ^/api/customer-order-ledger/(?:imports/")
+    )
+    for route in ("schedule", "workbooks"):
+        for action in ("import", "export"):
+            assert re.fullmatch(ledger_pattern, f"/api/customer-order-ledger/{route}/buzzbee/{action}")
+    assert not re.fullmatch(ledger_pattern, "/api/customer-order-ledger/workbooks/dickie/import")
+    assert not re.fullmatch(ledger_pattern, "/api/customer-order-ledger/workbooks/buzzbee/revision")
 
     assert "client_max_body_size 128m;" in config
     assert customer_order_start < generic_api_start

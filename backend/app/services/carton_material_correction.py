@@ -47,7 +47,7 @@ def guard_issue(db, order):
 
 def internal_access(db, user, factory, *, write=False):
     # Reuse canonical warehouse adjustment permissions; supplier rights never grant these.
-    from app.api.carton_procurement import _ensure_permission, _ensure_order_adjustment_permission
+    from app.api.carton_procurement_access import _ensure_permission, _ensure_order_adjustment_permission
     _ensure_permission(db, user, 'carton_procurement:read', factory)
     if write:
         _ensure_permission(db, user, 'carton_procurement:order_write', factory)

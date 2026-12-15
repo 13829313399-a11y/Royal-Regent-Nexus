@@ -2,12 +2,11 @@ import {api} from './data.js';
 import {btn,el,icon,link,score,empty,pager,text,scopeName,formName} from './ui.js';
 import {gallery,photoStrip,thumbFrame} from './gallery.js';
 
-const PASS_LINE = 55;
 const field=(label,control)=>el('label',{class:'field'},el('span',{},label),control);
 const more=(label,href)=>link([label,icon('right')],href,'more');
 const paged=(body,page,key,ctx)=>el('div',{},body,pager(page,key,ctx));
 const monthName=ctx=>ctx.month?ctx.month.replace('-',' 年 ')+' 月':'全部月份';
-const pendingLabel=state=>({draft:'评分草稿',partial:'待补评'})[state]||'';
+const pendingLabel=state=>({draft:'评分草稿',partial:'待补评',review:'标准待核'})[state]||'';
 
 function parseNote(note) {
   const raw=(note||'').replace(/\r\n?/g,'\n').trim();
@@ -90,29 +89,30 @@ function toggle(label,region,children,className) {
   return button;
 }
 
-function scoreMeter(value,max=60) {
-  const fail=value!=null&&value<PASS_LINE;
-  const bar=el('progress',{class:`meter-progress${fail?' fail':value==null?' muted':''}`,max:max||60,value:value??0,'aria-label':value==null?'暂无评分':`${value} / ${max||60} 分`});
-  return el('div',{class:'meter',title:`合格线 ${PASS_LINE} 分`},bar,el('div',{class:'meter-mark'}));
+function scoreMeter(value,max,{passed,passScore}) {
+  const bar=el('progress',{class:`meter-progress${passed===false?' fail':passed==null?' muted':''}`,max:max||1,value:value??0,'aria-label':value==null?'暂无评分':`${value} / ${max} 分`});
+  return el('div',{class:'meter',title:passScore==null?null:`合格线 ${passScore} 分`},bar,
+    passScore!=null&&max?el('div',{class:'meter-mark',style:`left:${passScore/max*100}%`}):null);
 }
 
 function supplierCard(ctx,s) {
-  const isFail=s.score!=null&&s.score<PASS_LINE;
+  const isFail=s.passed===false;
   const isUnrated=s.score==null;
   const badge=isFail?el('span',{class:'badge red'},'不合格')
+    :s.review?el('span',{class:'badge gray'},'标准待核')
     :isUnrated?el('span',{class:'badge gray'},'待评分')
     :el('span',{class:'badge green'},'合格');
   const scoreNode=isUnrated
     ?el('div',{class:'s-score unrated'},'暂无评分')
-    :el('div',{class:`s-score num${isFail?' fail':''}`},String(s.score),el('span',{class:'s-max'},`/ ${s.maximum||60} 分`));
+    :el('div',{class:`s-score num${isFail?' fail':''}`},String(s.score),el('span',{class:'s-max'},`/ ${s.maximum} 分`));
   const issueNode=s.issueCount>0
     ?el('span',{class:'badge amber num'},`异常 ${s.issueCount} 笔`)
     :el('span',{class:'muted'},'无异常');
   return link([
     el('div',{class:'s-top'},el('strong',{class:'s-name'},s.name),badge),
     el('div',{},
-      el('div',{class:'s-score-row'},scoreNode,isFail?el('span',{class:'s-gap num'},`差 ${PASS_LINE-s.score} 分`):null),
-      scoreMeter(s.score,s.maximum||60)),
+      el('div',{class:'s-score-row'},scoreNode,isFail?el('span',{class:'s-gap num'},`差 ${s.passScore-s.score} 分`):null),
+      scoreMeter(s.score,s.maximum,s)),
     el('div',{class:'s-foot'},
       el('span',{class:'s-foot-left'},
         el('span',{class:'badge factory'},scopeName(s.factory)),
@@ -166,7 +166,7 @@ function issueFeedItem(ctx,r) {
       el('div',{class:'feed-top'},
         el('span',{class:'feed-supplier'},r.supplier),
         el('span',{class:'badge factory'},scopeName(r.factory)),
-        r.score!=null?el('span',{class:`badge num ${r.score<PASS_LINE?'red':'green'}`},`${r.score} 分`):null,
+        r.score!=null?scoreBadge(r):null,
         el('span',{class:'feed-date num'},text(r.date,''))),
       el('p',{class:'feed-note'},noteText),
       tags.length?el('div',{class:'feed-tags'},tags):null),
@@ -188,7 +188,7 @@ function issueWideCard(ctx,r) {
       el('div',{class:'feed-top'},
         el('span',{class:'feed-supplier wide'},r.supplier),
         el('span',{class:'badge factory'},scopeName(r.factory)),
-        r.score!=null?el('span',{class:`badge num ${r.score<PASS_LINE?'red':'green'}`},`${r.score} 分`):null,
+        r.score!=null?scoreBadge(r):null,
         el('span',{class:'feed-date num'},text(r.date,'日期未记录'))),
       el('p',{class:'issue-wide-note'},noteText),
       el('div',{class:'feed-tags'},
@@ -213,7 +213,7 @@ export function overview(ctx,d) {
   return [
     pageHead('质量总览',null,globalSearchBox(ctx)),
     el('section',{class:'kpi-grid'},
-      kpiCard('异常供应商',d.lowScoreSupplierCount,'家','近 5 笔 < 55',d.lowScoreSupplierCount>0?'red':'gray','查看 ›',
+      kpiCard('异常供应商',d.lowScoreSupplierCount,'家',`近 5 笔 < ${d.riskLine}`,d.lowScoreSupplierCount>0?'red':'gray','查看 ›',
         ctx.to('suppliers',{month:'all',factory,status:'low5'}),lowAlert),
       kpiCard('今日异常',d.todayIssueCount,'笔',d.today,d.todayIssueCount>0?'amber':'gray','查看 ›',
         ctx.to('issues',{from:d.today,to:d.today,factory}),todayWarn),
@@ -280,8 +280,8 @@ export function suppliers(ctx,d) {
           sortSelect)),
       el('div',{class:'pills'},
         statusPill('','全部'),
-        statusPill('fail','不合格 <55','active-red'),
-        statusPill('low5','近 5 笔 <55','active-red'),
+        statusPill('fail','不合格','active-red'),
+        statusPill('low5',`近 5 笔 <${d.riskLine}`,'active-red'),
         statusPill('issues','有异常','active-amber'),
         statusPill('pass','合格'),
         statusPill('unrated','待评分'),
@@ -292,12 +292,15 @@ export function suppliers(ctx,d) {
 }
 
 /* ==================== 3. 供应商详情 ==================== */
+function scoreBadge(r) {
+  return el('span',{class:`badge num ${r.review?'gray':r.passed?'green':'red'}`},r.review?'标准待核':`${r.score} 分`);
+}
 function arrivalCard(ctx,r) {
   const primary=r.evaluations.find(e=>e.form==='rating')||r.evaluations[0];
-  const isFail=primary&&primary.form==='rating'&&primary.total<PASS_LINE;
-  const isPass=primary&&primary.form==='rating'&&primary.total>=PASS_LINE;
+  const isFail=primary?.passed===false;
+  const isPass=primary?.passed===true;
   const boxCls=isFail?'fail':isPass?'pass':'';
-  const tagText=isFail?`不合格 · 差 ${PASS_LINE-primary.total} 分`
+  const tagText=primary?.review?'标准待核':isFail?`不合格 · 差 ${primary.passScore-primary.total} 分`
     :isPass?(primary.total===primary.maximum?'满分':'合格')
     :primary?formName(primary.form)
     :r.pendingRating?pendingLabel(r.pendingRating):'暂无评分';
@@ -331,8 +334,8 @@ function arrivalCard(ctx,r) {
 
 export function supplier(ctx,d) {
   const s=d.supplier, section=ctx.params.section||'arrivals', isIssues=section==='issues', page=d[section];
-  const latestFail=s.score!=null&&s.score<PASS_LINE;
-  const avgFail=s.recentAvg!=null&&s.recentAvg<PASS_LINE;
+  const latestFail=s.passed===false;
+  const avgFail=s.risk;
   const monthInput=el('input',{type:'month',name:'month',class:'native-control num',value:ctx.month,'aria-label':'统计月份'});
   monthInput.onchange=()=>ctx.navigate(ctx.change({month:monthInput.value||'all'}));
 
@@ -355,12 +358,13 @@ export function supplier(ctx,d) {
       el('div',{class:`stat-box${latestFail?' fail':''}`},
         el('small',{},'最近评分'),
         s.latestId
-          ?link(el('strong',{class:'num'},String(s.score),el('span',{class:'stat-sub'},` / ${s.maximum||60}`)),
+          ?link(el('strong',{class:'num'},s.review?'待核':String(s.score),el('span',{class:'stat-sub'},` / ${s.maximum}`)),
               recordUrl(ctx,'evaluation',s.latestId,{form:'rating'}),'stat-link')
           :el('strong',{class:'num muted'},'—')),
       el('div',{class:`stat-box${avgFail?' fail':''}`},
         el('small',{},'近 5 笔均分'),
-        el('strong',{class:'num'},s.recentAvg!=null?String(s.recentAvg):'—')),
+        el('strong',{class:'num'},s.recentAvg!=null?String(s.recentAvg):'—'),
+        Object.entries(s.scoreGroups).filter(([key])=>key!=='default').map(([key,g])=>el('small',{},`${key}：${g.average}/${g.maximum}（${g.count} 笔）`))),
       el('div',{class:'stat-box'},
         el('small',{},'评价次数'),
         el('strong',{class:'num'},`${s.evaluationCount} 次`)),
@@ -383,57 +387,69 @@ export function supplier(ctx,d) {
 }
 
 /* ==================== 4. 异常记录 ==================== */
-export function issues(ctx,d) {
-  const p=ctx.params, today=d.today||'';
-  const singleDate=p.from&&p.to&&p.from===p.to?p.from:'';
-  const isToday=!!today&&singleDate===today;
-  const supplierVal=p.supplier||'';
-  const queryVal=p.q||'';
+function issueToolbar(ctx) {
+  const date=el('input',{id:'issueDateFilter',name:'date',type:'date','aria-label':'按日期筛选'});
+  // 鼠标打开日历时保持中文标题，键盘操作时显示原生日期分段。
+  date.onpointerdown=()=>date.classList.add('pointer');
+  date.onkeydown=date.onblur=()=>date.classList.remove('pointer');
+  return el('form',{class:'issue-toolbar',role:'search','aria-label':'异常记录筛选'},
+    el('div',{class:'seg-tabs'},link('全部异常',ctx.to('issues')),link('今日异常',ctx.to('issues'))),
+    link('重置',ctx.to('issues'),'btn ghost'),
+    el('div',{class:'search-box'},
+      el('button',{type:'submit','aria-label':'搜索'},icon('search')),
+      el('input',{type:'search',name:'q',placeholder:'搜索料号、PO 或异常',
+        enterkeyhint:'search',maxlength:240,autocomplete:'off','aria-label':'搜索异常记录'})),
+    el('label',{class:'issue-picker issue-date',for:date.id},
+      date,icon('calendar'),el('span',{class:'num','aria-hidden':true}),icon('right')),
+    el('label',{class:'issue-picker issue-supplier',for:'issueSupplierFilter'},
+      el('select',{id:'issueSupplierFilter',name:'supplier','aria-label':'按供应商名称筛选'}),icon('right')));
+}
 
-  const searchInput=el('input',{type:'search',name:'q',placeholder:'搜索料号、PO 或异常文字…',value:queryVal,
-    enterkeyhint:'search',maxlength:240,autocomplete:'off','aria-label':'搜索异常记录'});
-  const searchForm=el('form',{class:'search-box',role:'search'},
-    el('button',{type:'submit','aria-label':'搜索'},icon('search')),searchInput);
-  searchForm.onsubmit=e=>{
-    e.preventDefault();
-    ctx.navigate(ctx.change({q:searchInput.value.trim(),page:null}));
+export function renderIssues(root,ctx,d) {
+  let form=root.querySelector('.issue-toolbar');
+  if(!form) {
+    form=issueToolbar(ctx);
+    root.replaceChildren(pageHead('异常记录',`共 ${d.total} 笔`),form,el('div',{class:'issue-results'}));
+  }
+  const p=ctx.params, day=p.from&&p.from===p.to?p.from:'';
+  const {q,date,supplier}=form.elements;
+  const options=[['','全部供应商'],...(d.suppliers||[]).map(s=>[String(s.id),s.name])];
+  if(options.length!==supplier.length || options.some(([id,name],i)=>
+    supplier.options[i].value!==id || supplier.options[i].textContent!==name)) {
+    supplier.replaceChildren(...options.map(([value,name])=>el('option',{value},name)));
+  }
+  if(document.activeElement!==q) q.value=p.q||'';
+  if(date.value!==day) date.value=day;
+  supplier.value=p.supplier||'';
+  const syncPickers=()=>{
+    form.querySelector('.issue-date span').textContent=date.value||'全部日期';
+    for(const input of [date,supplier]) input.parentElement.classList.toggle('selected',!!input.value);
   };
-
-  // 原生日期筛选框
-  const dateInput=el('input',{id:'issueDateFilter',name:'date',type:'date',class:'native-control num',
-    value:singleDate,'aria-label':'按日期筛选'});
-  dateInput.onchange=()=>{
-    const day=dateInput.value;
-    ctx.navigate(ctx.change({from:day||null,to:day||null,month:null,page:null}));
+  syncPickers();
+  const apply=()=>{
+    syncPickers();
+    const range=date.value===day?{}:{from:date.value,to:date.value,month:null};
+    ctx.navigate(ctx.change({q:q.value.trim(),supplier:supplier.value,page:null,...range}));
   };
+  form.onsubmit=e=>{ e.preventDefault(); apply(); };
+  date.onchange=supplier.onchange=apply;
+  q.oninput=e=>{ if(!e.isComposing && p.q && !q.value) apply(); };
 
-  // 原生供应商名称下拉框
-  const supplierOptions=[['','全部供应商'],...(d.suppliers||[]).map(s=>[String(s.id),s.name])];
-  const supplierSelect=select('supplier',supplierOptions,supplierVal,
-    {id:'issueSupplierFilter',class:'native-control','aria-label':'按供应商名称筛选'});
-  supplierSelect.onchange=()=>{
-    ctx.navigate(ctx.change({supplier:supplierSelect.value||null,page:null}));
+  const [all,today]=form.querySelectorAll('.seg-tabs a');
+  const period=(a,label,count,value,active)=>{
+    a.textContent=typeof count==='number'?`${label} (${count})`:label;
+    a.href=ctx.to('issues',{from:value,to:value,supplier:p.supplier,q:p.q});
+    if(active) a.setAttribute('aria-current','true');
+    else a.removeAttribute('aria-current');
   };
-
-  const hasFilter=singleDate||p.from||p.to||supplierVal||queryVal||p.factory||ctx.month;
-  const allCount=typeof d.allTotal==='number'?` (${d.allTotal})`:'';
-  const todayCount=typeof d.todayTotal==='number'?` (${d.todayTotal})`:'';
-
-  return [
-    pageHead('异常记录',`共 ${d.total} 笔`,searchForm),
-    el('div',{class:'filter-bar'},
-      el('div',{class:'filter-row'},
-        el('div',{class:'pills'},
-          link(`全部异常${allCount}`,ctx.to('issues',{supplier:supplierVal||null,q:queryVal||null}),
-            `pill${!isToday&&!singleDate&&!p.from&&!p.to?' active':''}`),
-          today?link(`今日异常${todayCount}`,ctx.to('issues',{from:today,to:today,supplier:supplierVal||null,q:queryVal||null}),
-            `pill${isToday?' active-amber':''}`):null),
-        el('div',{class:'native-filters'},
-          el('label',{class:'native-field',for:'issueDateFilter'},el('span',{},'日期'),dateInput),
-          el('label',{class:'native-field',for:'issueSupplierFilter'},el('span',{},'供应商'),supplierSelect),
-          hasFilter?link('重置',ctx.to('issues'),'btn ghost'):null))),
-    paged(issueWideList(ctx,d),d,'page',ctx)
-  ];
+  period(all,'全部异常',d.allTotal,null,!p.from&&!p.to);
+  period(today,'今日异常',d.todayTotal,d.today,day===d.today);
+  today.hidden=!d.today;
+  form.querySelector('.ghost').hidden=!(p.from||p.to||p.supplier||p.q||p.factory||ctx.month);
+  root.querySelector('.page-head .sub').textContent=`共 ${d.total} 笔`;
+  const results=root.querySelector('.issue-results');
+  results.replaceChildren(paged(issueWideList(ctx,d),d,'page',ctx));
+  results.inert=false;
 }
 
 /* ==================== 5. 验货随手记详情 ==================== */
@@ -454,7 +470,18 @@ function archiveFacts(ctx,r) {
   if(r.parts?.length) entries.push(['旧明细',r.parts.join('、')]);
   return el('dl',{class:'kv-list facts'},entries.map(([key,value])=>[el('dt',{},key),el('dd',{},value)]));
 }
-const archiveFooter=r=>el('p',{class:'archive-info'},`记录 ${r.id} · 版本 ${r.rev}`);
+function archiveFooter(r) {
+  const versions=r.revisions||[];
+  return [el('details',{class:'section-card'},
+    el('summary',{class:'section-head'},`更正记录（${versions.length} 版）`),
+    versions.slice().reverse().map(v=>el('div',{class:'section-body'},
+      el('strong',{},`第 ${v.rev} 版 · ${v.action} · ${v.previousRev?`${v.previousScore??'未评'} → `:''}${v.score==null?'未评':v.score+' 分'}`),
+      el('p',{},`${v.occurred?new Date(v.occurred).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'时间未知'} · 操作人：${v.actor||'未知'}`),
+      v.previousRev?el('p',{},`变化：${v.fields.join('、')||'记录内容'} · 原因：${v.reason||'未填写'}`):null,
+      v.evidence.map(i=>el('p',{},`${i.label} · 关联问题 ${i.issues.join('、')}`)),
+      el('small',{class:'muted'},v.attachments.map((p,i)=>`${i+1}. ${p.kind==='receipt'?'来料单':'问题照片'} ${p.issue||''}${p.marked?'（已标注）':''}`).join(' · ')||'无附件')))),
+    el('p',{class:'archive-info'},`记录 ${r.id} · 版本 ${r.rev}`)];
+}
 function receipts(r) {
   const count=r.photos.filter(p=>p.kind==='receipt').length;
   return count?el('details',{class:'disclosure'},el('summary',{},`来料单原件（${count} 张）`),gallery(r,'receipt')):null;
@@ -465,7 +492,7 @@ export function issue(ctx,d) {
   const grouped=(r.issues||[]).some(i=>i.id!=='original-note')||r.photos.some(p=>p.issueId);
   const loose=r.photos.filter(p=>p.kind==='issue'&&!p.issueId);
   const primaryEval=d.evaluations.find(e=>e.form==='rating')||d.evaluations[0];
-  const isFail=primaryEval&&primaryEval.form==='rating'&&primaryEval.total<PASS_LINE;
+  const isFail=primaryEval?.passed===false;
 
   const copyBtn=btn('复制完整说明',async e=>{
     const button=e.currentTarget;
@@ -519,7 +546,7 @@ export function issue(ctx,d) {
       el('div',{class:'section-body'},
         el('div',{class:'side-eval-top'},
           el('span',{class:'side-eval-label'},'关联评分'),
-          primaryEval.form==='rating'
+          primaryEval.review?el('span',{class:'badge gray'},'标准待核'):primaryEval.form==='rating'
             ?el('span',{class:`badge ${isFail?'red':'green'}`},isFail?'不合格':'合格')
             :el('span',{class:'badge gray'},formName(primaryEval.form))),
         el('div',{class:'side-eval-row'},
@@ -582,7 +609,7 @@ export function evaluation(ctx,d) {
   const verdictBadge=isFail
     ?el('span',{class:'badge red'},`不合格${d.passScore!=null?` · 差 ${d.passScore-e.total} 分`:''}`)
     :isPass?el('span',{class:'badge green'},'合格')
-    :el('span',{class:'badge gray'},formName(e.form));
+    :el('span',{class:'badge gray'},e.review?'标准待核':formName(e.form));
 
   const linkedIds=new Set(loss.flatMap(f=>f.issueIds||[]));
   const showGeneralEvidence=d.hasIssue&&(!linkedIds.size||r.photos.some(p=>p.kind==='issue'&&!linkedIds.has(p.issueId)));
@@ -600,7 +627,7 @@ export function evaluation(ctx,d) {
         el('div',{class:`verdict-score ${verdictCls}`},
           el('strong',{class:'num'},String(e.total)),
           el('span',{class:'num'},`/ ${e.maximum} 分`)),
-        scoreMeter(e.total,e.maximum))),
+        scoreMeter(e.total,e.maximum,d))),
     sectionCard(`扣分项目（${loss.length}）`,
       totalLoss?el('span',{class:'minus-pill num'},`−${totalLoss} 分`):el('span',{class:'badge green'},'无扣分'),
       loss.length?deductionRows(loss,r,ctx):empty('本次没有扣分项目')),
@@ -622,12 +649,12 @@ export function evaluation(ctx,d) {
 function evaluationEntries(ctx,items) {
   if(!items.length) return empty('暂无正式评分');
   return el('div',{class:'arrival-list'},items.map(e=>{
-    const isFail=e.form==='rating'&&e.total<PASS_LINE;
-    const isPass=e.form==='rating'&&e.total>=PASS_LINE;
+    const isFail=e.passed===false;
+    const isPass=e.passed===true;
     return el('article',{class:`arrival-card compact${isFail?' is-fail':''}`},
       el('div',{class:`score-pill-box ${isFail?'fail':isPass?'pass':''}`},
         el('div',{class:'big num'},String(e.total),el('span',{class:'sub'},` / ${e.maximum}`)),
-        el('div',{class:'tag'},isFail?'不合格':isPass?'合格':formName(e.form))),
+        el('div',{class:'tag'},isFail?'不合格':isPass?'合格':e.review?'标准待核':formName(e.form))),
       el('div',{class:'arrival-mid'},
         el('div',{class:'arrival-date-line'},el('strong',{},e.supplier),el('span',{class:'badge factory'},scopeName(e.factory)),
           el('span',{class:'muted num'},text(e.date))),

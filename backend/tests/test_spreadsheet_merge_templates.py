@@ -1,4 +1,4 @@
-"""Real parser contracts for six public-tool template layouts and isolated audit data."""
+"""Real parser contracts for five public-tool template layouts and isolated audit data."""
 from io import BytesIO
 import json
 from pathlib import Path
@@ -14,7 +14,6 @@ from app.services import spreadsheet_merge_templates as templates
 
 PUBLIC = Path(__file__).resolve().parents[2] / 'public' / 'templates'
 STATIC = {
-    'carton-history-orders': 'carton-history-order-import-template.xlsx',
     'carton-opening-inventory': 'carton-history-inventory-import-template.xlsx',
     'carton-weekly-schedule': 'carton-weekly-schedule-template.xlsx',
 }
@@ -46,10 +45,10 @@ def test_catalogue_is_bounded_native_and_has_no_business_queries(monkeypatch):
     records = templates.list_templates()
     assert [record['id'] for record in records] == [
         'carton-packaging', 'carton-paper-options', 'carton-locations',
-        'carton-history-orders', 'carton-opening-inventory', 'carton-weekly-schedule',
+        'carton-opening-inventory', 'carton-weekly-schedule',
     ]
-    assert [record['header_row'] for record in records] == [1, 1, 1, 2, 2, 3]
-    assert [record['profile'] for record in records] == ['carton-packaging'] + ['generic'] * 5
+    assert [record['header_row'] for record in records] == [1, 1, 1, 2, 3]
+    assert [record['profile'] for record in records] == ['carton-packaging'] + ['generic'] * 4
     for record in records:
         assert record['description'] and record['headers'] and record['sheet_name']
         book = load_workbook(BytesIO(templates.download_template(record['id'])))
@@ -80,7 +79,7 @@ def test_registry_rejects_unknown_paths_and_selection_contract_changes():
         with pytest.raises(HTTPException) as error:
             templates.download_template(identifier)
         assert error.value.status_code == 404
-    request = payload('carton-history-orders', [])
+    request = payload('carton-opening-inventory', [])
     with pytest.raises(HTTPException):
         merge.merge(request.model_copy(update={'profile': 'carton-packaging'}))
     request.primary.headers[0] = '错误列名'
@@ -105,23 +104,6 @@ def test_master_exports_parse_only_real_input_and_keep_canonical_examples(templa
     entries, errors = parse(content, 'export.xlsx', kind)
     assert len(entries) == 1 and errors == []
     assert book['说明与示例'].max_row > 20
-
-
-def test_history_wide_layout_title_supplement_and_examples_are_preserved_but_audit_never_imports():
-    from app.services.carton_procurement_history_import import _parse_rows
-    request = payload('carton-history-orders', [examples('carton-history-orders', 6)])
-    assert not merge.merge(request)['ready_for_import']
-    content, filename, _ = merge.export(request)
-    assert filename.endswith('pending.xlsx')
-    book = load_workbook(BytesIO(content))
-    assert book.sheetnames == ['历史订单导入', '附加纸品明细', '填写示例', '字段说明']
-    assert book['历史订单导入']['A1'].value == '历史订单导入'
-    assert book['历史订单导入']['A2'].value == '客户名称'
-    assert not any(c.value is not None for row in book['附加纸品明细'].iter_rows(min_row=3) for c in row)
-    parsed, _ = _parse_rows('history.xlsx', content)
-    assert len(parsed) == 1 and parsed[0]['item_no'] == '000203307004'
-    assert parsed[0]['product_name'] == '' and parsed[0]['product_order_quantity'] is None
-    assert '待补版' in str(list(book['字段说明'].values))
 
 
 def test_opening_layout_uses_per_row_time_and_never_imports_examples_or_audit():
@@ -174,8 +156,8 @@ def test_selected_template_native_row_limits_require_explicit_batches():
 
 
 def test_batched_template_audit_references_actual_native_instruction_sheet():
-    first, second = examples('carton-history-orders', 6), examples('carton-history-orders', 7)
-    content, _, _ = merge.export(payload('carton-history-orders', [first, second], batch_size=1))
+    first, second = examples('carton-opening-inventory', 6), examples('carton-opening-inventory', 7)
+    content, _, _ = merge.export(payload('carton-opening-inventory', [first, second], batch_size=1))
     with ZipFile(BytesIO(content)) as archive:
         book = load_workbook(BytesIO(archive.read(archive.namelist()[1])))
     assert '第 001 批文件的字段说明页' in str(list(book['字段说明'].values))

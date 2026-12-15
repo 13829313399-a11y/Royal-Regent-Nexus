@@ -81,7 +81,8 @@ function page(){
  w.__QC_NEXUS={exportAllowed:true,summaryImportAllowed:false};
  w.fetch=async url=>{calls.push(url);return {ok:true,json:async()=>({items:[{id:'one',customer:'<script>bad</script>',productNo:'00042',scheduleDate:'2026-11-03',inspectionDate:'2026-11-07',inspectionType:'待确认',status:'unverified',result:'PENDING'}],total:1,page:1,pageSize:30,years:['2024','2025','2026'],counts:{历史待核实:1},unknownDates:1})};};
  w.eval(readFileSync(new URL('./qc-inspection-audit.js',import.meta.url),'utf8'));
- w.eval(readFileSync(new URL('./qc-photo-shapes.js',import.meta.url),'utf8'));w.eval(script);return {w,dom,calls,d:w.document};
+ for(const file of ['qc-photo-shapes.js','qc-photo-annotation.js'])w.eval(readFileSync(new URL(file,import.meta.url),'utf8'));
+ w.eval(script);return {w,dom,calls,d:w.document};
 }
 test('year/month/day cascade resets stale dates and handles leap years',async()=>{
  const p=page();try{await p.w.QcInspectionSummary.load();const set=async(id,value)=>{const e=p.d.getElementById(id);e.value=value;e.dispatchEvent(new p.w.Event('change'));await tick();};
@@ -157,6 +158,21 @@ test('photo empty state, stable URLs, errors and closable enlargement',async()=>
   p.d.querySelector('[data-photo]').click();assert.equal(p.d.querySelectorAll('dialog').length,2);assert.equal(p.d.querySelector('.qsum-lightbox img').src,image.src);
   p.d.querySelector('.qsum-lightbox [data-photo-close]').click();assert.equal(p.d.querySelectorAll('dialog').length,1);
  }finally{p.dom.window.close();}
+});
+
+test('summary without the annotation bundle shows only the selected preview and closes with its parent',t=>{
+ const {w,d}=page();t.after(()=>w.close());
+ delete w.QcPhotoAnnotation;
+ w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'));};
+ const parent=d.createElement('dialog');d.body.append(parent);parent.showModal();
+ const preview=w.QcInspectionSummary.openPhoto({entryId:'a/b'},[{id:'1'},{id:'2',name:'<b>原片</b>'}],1,parent,null,assert.fail);
+ assert.ok(preview.open);
+ assert.match(preview.querySelector('img').src,/entries\/a%2Fb\/photos\/2$/);
+ assert.equal(preview.querySelector('b,[data-mark-tool]'),null);
+ preview.querySelector('img').dispatchEvent(new w.Event('error'));
+ assert.equal(preview.querySelector('[data-photo-error]').hidden,false);
+ parent.close();
+ assert.equal(preview.isConnected,false);
 });
 
 test('final date display retains original plan and photo zoom/navigation never scales the page',async()=>{

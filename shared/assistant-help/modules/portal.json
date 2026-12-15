@@ -60,7 +60,7 @@
       {
         "path": "src/components/aurora/catalog.ts",
         "symbol": "useCheckedModules",
-        "sha256": "f1d2e61c53538ffca12b5642a8b24afbf05bcc20e6af2249846410d174e98249"
+        "sha256": "b7e9a2f06817462c3dc9b18b3421f6867b575b9271d33ca2c22115f2fab780b0"
       },
       {
         "path": "src/components/aurora/preview/ModuleShelf.vue",
@@ -70,7 +70,7 @@
       {
         "path": "src/components/aurora/preview/guides.ts",
         "symbol": "guideFor",
-        "sha256": "b31034acd14bed1ded30343f70c92ab094c7aac81e08973ce0bf3347f9c3b964"
+        "sha256": "2a1d34f2da2ef3b997d9c3db5ecc10d89446dfb3d9efac666ce194a7da18a0e8"
       },
       {
         "path": "src/components/aurora/scope.ts",

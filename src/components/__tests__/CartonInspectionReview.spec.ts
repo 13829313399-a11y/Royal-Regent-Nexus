@@ -86,20 +86,25 @@ it('shows unknowns and keeps plan and rush choices scoped to their order and per
   noLines.unmount()
 })
 
-it('rechecks every row after an unknown result, preserving drafts and omitting already resolved rows', async () => {
-  const w = open([inspectionRow, quantityRow])
+it('rechecks rows from their own batches after an unknown result and preserves the active draft', async () => {
+  const w = open([inspectionRow, { ...quantityRow, batchId: 'other-batch',
+    decision: { ...quantityRow.decision, batch_id: 'other-batch' } }])
   await w.get('input[type="radio"][value="true"]').setValue()
   await w.get('input[type="date"]').setValue('2026-12-01')
   await w.get('input[type="checkbox"]').setValue()
   vi.mocked(api.reviewScheduleChanges).mockRejectedValueOnce(new Error('断线'))
   await w.get('button').trigger('click'); await flushPromises()
   expect(w.get('button').text()).toBe('重新核对当前状态')
-  vi.mocked(api.scheduleEvidence).mockResolvedValue({ orders: [], marks: {
+  vi.mocked(api.scheduleEvidence).mockResolvedValueOnce({ orders: [], marks: {
     identity: { actor: '', updated_at: '', marked: false, decision: { ...inspectionRow.decision, review_fingerprint: 'n'.repeat(64),
       inspection_review: { ...initial, order_revision: 4, rush: true, fingerprint: 'd'.repeat(64) } } },
-    qty: { actor: '', updated_at: '', marked: false, decision: { ...quantityRow.decision, changes: [] } },
+  } }).mockResolvedValueOnce({ orders: [], marks: {
+    qty: { actor: '', updated_at: '', marked: false, decision: { ...quantityRow.decision, batch_id: 'other-batch', changes: [] } },
   } })
   await w.get('button').trigger('click'); await flushPromises()
+  expect(api.scheduleEvidence).toHaveBeenNthCalledWith(1, 'huakang-a', 'batch')
+  expect(api.scheduleEvidence).toHaveBeenNthCalledWith(2, 'huakang-a', 'other-batch')
+  expect(vi.mocked(api.reviewScheduleChanges).mock.calls[0]?.[1].map(row => row.batch_id)).toEqual(['batch', 'other-batch'])
   expect(api.reviewScheduleChanges).toHaveBeenCalledTimes(1)
   expect(w.findAll('li')).toHaveLength(1)
   expect(w.get('input[type="date"]').element).toHaveProperty('value', '2026-12-01')

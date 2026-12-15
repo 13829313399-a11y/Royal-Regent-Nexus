@@ -180,7 +180,7 @@ export interface ApiInternalQuoteSummary extends ApiInternalQuotePricingComplete
     t3: Array<{ key: string; label: string; value: string; format?: string; display?: boolean }>
     molding_material_breakdown?: { total_hkd: string; imported_hkd: string; domestic_hkd: string }
     t4: Array<{ key: string; label: string; amount_hkd: string; rate_percent: string | null; deduction_hkd: string | null }>
-    totals: { rmb_purchase_cost_hkd: string; total_deduction_hkd: string; after_deduction_cost_hkd: string }
+    totals: { rmb_purchase_cost_hkd: string; total_deduction_hkd: string; after_deduction_cost_hkd: string; after_deduction_profit_hkd?: string }
     shipping_pricing: {
       enabled: boolean
       freight_enabled?: boolean

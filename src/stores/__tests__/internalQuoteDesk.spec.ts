@@ -459,8 +459,28 @@ describe('internal quote desk real API state', () => {
     expect(loaded?.rr2CostSummary.t1.filter((item) => item.display !== false).map((item) => item.label)).toEqual(['货价', '料价', '吹气', '搪胶', '车发', '车衣', '五金', '电子', '马达', '吸塑', '胶袋'])
     expect(loaded?.rr2CostSummary.t2.map((item) => item.label)).toEqual(['彩盒/内咭', '未减税前码数', '减税后码数', '电池', '利宝', '电镀', '其他外购', '纸箱', '运费', '吊柜费', '杂项'])
     expect(loaded?.rr2CostSummary.t3.map((item) => item.label)).toEqual(['啤工', '喷油工', '油漆', '装配工', '不含人工成本', '人工比例', '毛利', '毛利率', '利润', '利润率', '总成本'])
-    expect(loaded?.rr2CostSummary.t4.map((item) => item.label)).toEqual(['含税13%类成本', '人工类13%', '纸箱类', '含税1%', '吸塑类6%', '运费类9%', '含税13%类'])
+    expect(loaded?.rr2CostSummary.t4.map((item) => item.label)).toEqual(['含税13%类成本', '人工类13%', '纸箱类', '含税1%', '含税6%', '运费类9%', '含税13%类'])
     expect(loaded?.rr2CostSummary.t4.map((item) => item.ratePercent)).toEqual([null, null, null, .99, 6, 8.26, 11.5])
+  })
+
+  it('retains the server purchase tax groups and post-deduction profit', async () => {
+    apiMock.getSummary.mockResolvedValueOnce({
+      rr2_cost_summary: {
+        currency: 'HKD', t1: [], t2: [], t3: [],
+        t4: [
+          { key: 'purchase_tax_3', label: '含税3%', amount_hkd: '100', rate_percent: '2.9100', deduction_hkd: '2.9100' },
+          { key: 'suction6', label: '含税6%', amount_hkd: '0', rate_percent: '6.0000', deduction_hkd: '0' },
+        ],
+        totals: { total_deduction_hkd: '2.9100', after_deduction_cost_hkd: '98.2500', after_deduction_profit_hkd: '1.7500' },
+        shipping_pricing: { enabled: false },
+      },
+    })
+    const loaded = await useInternalQuoteDeskStore().loadQuote('quote-1')
+    expect(loaded?.rr2CostSummary.t4).toContainEqual({
+      key: 'purchase_tax_3', label: '含税3%', amountHkd: 100, ratePercent: 2.91, deductionHkd: 2.91,
+    })
+    expect(loaded?.rr2CostSummary.t4.find(row => row.key === 'suction6')?.deductionHkd).toBe(0)
+    expect(loaded?.rr2CostSummary.afterDeductionProfitHkd).toBe(1.75)
   })
 
   it('merges legacy imported and domestic molding material values into one visible material price', async () => {
