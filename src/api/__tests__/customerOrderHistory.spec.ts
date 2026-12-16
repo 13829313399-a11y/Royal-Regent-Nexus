@@ -36,4 +36,21 @@ describe('customer order history api', () => {
       expected_revision: 4, opening_shipped_quantity: '0002.50', reason: '核对原排期',
     })
   })
+
+  it('downloads the full schedule with no confirmation or selection payload', async () => {
+    const blob = new Blob(['workbook'])
+    const post = vi.fn().mockResolvedValue({ data: blob })
+    const api = createCustomerOrderHistoryApi({ get: vi.fn(), post })
+    const file = new File(['schedule'], 'native.xls')
+    const { signal } = new AbortController()
+    expect(await api.exportHeyuan('huadeng', 'casdon', file, signal)).toBe(blob)
+    expect(post).toHaveBeenCalledWith('/customer-order-ledger/history/export-heyuan', expect.any(FormData),
+      expect.objectContaining({ responseType: 'blob', signal }))
+    const form = post.mock.calls[0]![1] as FormData
+    expect(form.get('factory_id')).toBe('huadeng')
+    expect(form.get('customer_code')).toBe('casdon')
+    expect(form.get('schedule_file')).toBe(file)
+    expect(form.has('confirmed')).toBe(false)
+    expect(form.has('selections')).toBe(false)
+  })
 })

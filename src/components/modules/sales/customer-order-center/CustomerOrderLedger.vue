@@ -530,7 +530,7 @@ onBeforeUnmount(() => {
         <button v-if="historyImportEnabled && huakangB" class="ledger__button" type="button" :disabled="!capabilities.read"
           @click="historyReview = true; showHistoryImport = true">核对历史统一表</button>
         <button v-if="historyImportEnabled" class="ledger__button" type="button" :disabled="!capabilities.read"
-          :title="huakangB ? '上传 Justplay 原表，导出河源统一表或按客户入账' : '识别河源统一排期或客户专用排期，可核对后迁入台账'"
+          :title="huakangB ? '上传 Justplay 原表，导出河源统一表或按客户入账' : '上传客户原排期，导出河源统一表或核对后迁入台账'"
           @click="historyReview = false; showHistoryImport = true">上传排期识别</button>
         <button class="ledger__button ledger__button--primary" type="button" @click="emit('import')">新建导入</button>
       </div>

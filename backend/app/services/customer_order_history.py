@@ -27,7 +27,7 @@ MARKERS = {
     "已走货订单": "shipped", "已走货": "shipped", "已出货": "shipped", "已出货订单": "shipped",
     "已验货（走货另行确认）": "unknown", "已走货订单（待另行确认）": "unknown",
     "已验货(走货另行确认)": "unknown", "已走货订单(待另行确认)": "unknown",
-    "未走货订单": "unshipped", "未走货": "unshipped", "在排订单": "unshipped",
+    "状态待核对": "unknown", "未走货订单": "unshipped", "未走货": "unshipped", "在排订单": "unshipped",
     "备料单": "stock", "备料": "stock", "预备单": "unshipped",
     # Date-based placement is not evidence of a shipment or an opening shipped balance.
     "已完成（按验货日期）": "unshipped",
@@ -208,9 +208,13 @@ def _is_reservation(cells, fields):
                for f in ('reference_no', 'product_no', 'quantity'))
 
 
-def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items=False, include_layout=False):
+def row_limit_for(customer):
+    return 50000 if customer == 'zuru' else MAX_ROWS
+
+
+def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items=False, include_layout=False, export_info=None):
     plain = readable_book(content, factory, customer)
-    row_limit = 50000 if customer == 'zuru' else MAX_ROWS
+    row_limit = row_limit_for(customer)
     try:
         formulas = openpyxl.load_workbook(BytesIO(plain), read_only=True, data_only=False, keep_links=False)
         values = openpyxl.load_workbook(BytesIO(plain), read_only=True, data_only=True, keep_links=False)
@@ -220,6 +224,14 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
     summaries = defaultdict(list)
     try:
         plans, ignored = layouts(formulas, factory, customer, row_limit)
+        if export_info is not None:
+            from . import customer_order_huaxing_unified as huaxing
+            custom_reader = huaxing.enabled(factory, customer)
+            item_tabs = huaxing.item_sheets(formulas, customer) if custom_reader else ['ITEM表']
+            # read_unified_history uses column A boundaries for both of these sheets.
+            required_markers = set() if custom_reader else {'ITEM表', '接单表'}
+            export_info.update(plans=plans, sheets=formulas.sheetnames, plain=plain, item_tabs=item_tabs,
+                               missing_markers=required_markers)
         if ignored:
             warnings.append('未作为订单明细读取的工作表：' + '、'.join(ignored))
         for plan in plans:
@@ -237,6 +249,8 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
             for r, (cells, caches) in enumerate(pairs, plan.header + 1):
                 raw = [cell_text(c, v) for c, v in zip(cells, caches)]
                 data = {f: raw[i] for i, f in enumerate(fields) if f and counts[f] == 1}
+                if export_info is not None and raw and raw[0] == '取消单' and cells[0].data_type != 'f':
+                    export_info['missing_markers'].discard(plan.title)
                 # Several WPS versions keep the section marker in B or C.
                 marker = next((i for i, v in enumerate(raw[:3]) if key(v) in MARKERS), None)
                 banner = MARKERS[key(raw[marker])] if marker is not None else None
@@ -256,7 +270,7 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                     continue
                 if plan.group and not data.get('product_no') and not data.get('quantity'):
                     continue
-                if not any(data.get(f) for f in ('reference_no', 'po_no', 'contract_no', 'product_no')):
+                if not data.get('conversion_hold') and not any(data.get(f) for f in ('reference_no', 'po_no', 'contract_no', 'product_no')):
                     # A preformatted formula-only tail is not an order. Keep rows with
                     # actual quantity and uncalculated identity formulas for review.
                     if not (data.get('quantity') and any(c.data_type == 'f' and fields[i] in
@@ -311,6 +325,9 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                             before_marker.append(summary)
                         summaries[plan.role, _order_key(data)].append(summary)
                     continue
+                if data.get('conversion_hold'):
+                    issues.append('原排期仍需核对，不能直接迁入：' + data['conversion_hold'][:500])
+                    blocked = True
                 reservation = customer == 'edu' and _is_reservation(cells, fields)
                 stock = reservation or key(data.get('order_type')) in STOCK or key(data['reference_no']) in STOCK
                 if (factory, customer) == ('huaxing', '360') and key(data.get('note')) == '备料单':
@@ -420,12 +437,14 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
     validate_filename(filename)
     rows, warnings, *layout = workbook if workbook is not None else parse_workbook(
         content, factory=factory, customer=customer, include_layout=True)
-    identities = defaultdict(list)
-    aliases = defaultdict(dict)
-    names = {key(label): code for code, label in (customer_names or {}).items()}
-    names.update({key(code): code for code in (customer_names or {})})
-    if customer_names:
-        names['spinmaster'] = 'spin'
+    validate_rows(rows, factory, customer, customer_names, db=db)
+    return {"layout": layout[0] if layout else (rows[0]['layout'] if rows else None), "factory_id": factory, "customer_code": customer, "customer_name": customer_name,
+            "file_name": filename, "fingerprint": ledger.digest(["history-v2", factory, customer, ledger.sha256(content).hexdigest()]),
+            "rows": rows, "warnings": warnings,
+            "summary": {"total": len(rows), "blocked": sum(r["blocked"] for r in rows), "existing": sum(r["existing"] for r in rows)}}
+
+
+def _existing_rows(db, factory, customer):
     existing = set(db.scalars(select(Identity.identity_key).where(
         Identity.factory_id == factory, Identity.customer_code == customer)))
     stored = defaultdict(set)
@@ -439,6 +458,18 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
         for value in (reference, contract, po):
             if value:
                 stored[key(product), key(value)].add((key(reference), key(contract), key(po)))
+    return existing, stored, current
+
+
+def validate_rows(rows, factory, customer, customer_names, *, db=None):
+    """Use the same in-file checks for conversion, with ledger matching only for previews."""
+    identities = defaultdict(list)
+    aliases = defaultdict(dict)
+    names = {key(label): code for code, label in (customer_names or {}).items()}
+    names.update({key(code): code for code in (customer_names or {})})
+    if customer_names:
+        names['spinmaster'] = 'spin'
+    existing, stored, current = _existing_rows(db, factory, customer) if db is not None else (set(), {}, {})
     for row in rows:
         data = row['data']
         name = names.get(key(row.get('customer_name')))
@@ -454,6 +485,8 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
             identity = ledger.identity_for(row["data"], customer)
             row["identity"] = identity
             identities[identity].append(row)
+            if db is None:
+                continue
             matched = ledger.resolve_existing_line(db, factory, customer, row["data"], identity) if customer == "edu" else None
             if (matched is not None if customer == "edu" else identity in existing):
                 row["existing"] = True
@@ -508,10 +541,6 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
             for row in group:
                 row["blocked"] = True
                 row["issues"].append("文件中同订单、同货号重复，可能有多批交付；请先整理，不能直接相加或覆盖")
-    return {"layout": layout[0] if layout else (rows[0]['layout'] if rows else None), "factory_id": factory, "customer_code": customer, "customer_name": customer_name,
-            "file_name": filename, "fingerprint": ledger.digest(["history-v2", factory, customer, ledger.sha256(content).hexdigest()]),
-            "rows": rows, "warnings": warnings,
-            "summary": {"total": len(rows), "blocked": sum(r["blocked"] for r in rows), "existing": sum(r["existing"] for r in rows)}}
 
 
 def opening_number(value):

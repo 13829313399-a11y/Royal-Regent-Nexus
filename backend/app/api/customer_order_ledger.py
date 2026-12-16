@@ -26,6 +26,7 @@ from app.services.auth import AuthContext, get_current_user, now_text
 from app.services.business_authz import ensure_permission_for_departments, has_permission_for_departments
 from app.services import customer_order_ledger as ledger
 from app.services import customer_order_history as history
+from app.services.customer_order_history_export import export_history_heyuan
 from app.services import customer_order_schedule as schedule
 from app.services import customer_order_queries as queries
 from app.services.customer_order_360_workbook import organize_workbook
@@ -121,6 +122,24 @@ async def history_parse(db, user, factory, customer, upload, request, *, confirm
         parsed["preview_only"] = True
         parsed["warnings"][0] = "多客户排期仅供核对，不会整表写入同一个客户的台账。"
     return content, parsed, user
+
+
+@router.post("/history/export-heyuan")
+async def history_heyuan(request: Request, factory_id: str = Form(...), customer_code: str = Form(...),
+                         schedule_file: UploadFile = File(...), db: Session = Depends(get_db),
+                         current_user: AuthContext = Depends(get_current_user)):
+    authorize(db, current_user, factory_id)
+    mapping._ensure_customer_factory(customer_code, factory_id)
+    filename = (schedule_file.filename or "").replace("\\", "/").split("/")[-1]
+    history.validate_filename(filename)
+    content = await schedule_file.read(history.limit_mb(factory_id, customer_code) * 1024**2 + 1)
+    result = await run_order_job(export_history_heyuan, content, filename, factory_id, customer_code,
+                                 mapping.CUSTOMER_NAMES, db=db)
+    authorize(db, refresh_history_user(request, db), factory_id)
+    name = mapping.FACTORY_NAMES[factory_id] + "_" + mapping.CUSTOMER_NAMES[customer_code] + "_河源业务统一排期.xlsx"
+    return Response(result, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name, safe=""),
+                             "Cache-Control": "no-store"})
 
 
 @router.post("/history/preview")

@@ -267,6 +267,12 @@ def _fixed_fields(spec, n, labels, fields):
 
 
 def layouts(book, factory, customer, row_limit):
+    converted = False
+    if '映射说明' in book.sheetnames:
+        origin = next(book['映射说明'].iter_rows(max_row=1, max_col=3, values_only=True), ())
+        converted = bool(origin and origin[0] == '河源统一排期 · 转换来源')
+        if converted and factory and origin[1:] != (factory, customer):
+            raise HTTPException(400, '该统一表由其他厂区或客户的原排期转换，请核对厂区和客户')
     options = profiles(factory, customer)
     unified, native, ignored = [], [], []
     unresolved, native_errors = [], []
@@ -319,6 +325,15 @@ def layouts(book, factory, customer, row_limit):
             if width > max_cols:
                 ignored.append(f'{sheet.title} 第 {max_cols} 列以后的附加列')
             width = min(width, max_cols)
+            if standard and item and not role:
+                if converted and any(labels.count(k) != 1 for k in ('原表待核对原因', '来源工作表', '原表行号')):
+                    raise HTTPException(400, '转换表的来源或待核对列缺失或重复，请重新导出完整统一表')
+                if not converted and ('原表待核对原因' in labels or {'来源工作表', '原表行号', '来源产品组'}.issubset(labels)):
+                    raise HTTPException(400, '转换表的映射说明缺失或已修改，请重新导出完整统一表')
+            if converted and standard:
+                extra = aliases(conversion_hold='原表待核对原因', history_group='来源产品组',
+                                source_product_no='原始产品型号', system_product_no='系统货号')
+                base = [extra.get(v, field) for v, field in zip(labels, base)]
             if not profile and base.count('date_code') > 1 and base[20] == 'date_code':
                 # The unified template reserves U for the order date code.
                 for j, field in enumerate(base):

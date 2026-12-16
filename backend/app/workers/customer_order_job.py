@@ -58,6 +58,9 @@ def compute(source):
     elif operation == "parse_business_schedule":
         from app.services.customer_order_carton_schedule import parse_business_schedule
         function = parse_business_schedule
+    elif operation == "export_history_heyuan":
+        from app.services.customer_order_history_export import export_history_heyuan
+        function = export_history_heyuan
     elif operation == "parse_workbook":
         from app.services.customer_order_history import parse_workbook
         function = parse_workbook
