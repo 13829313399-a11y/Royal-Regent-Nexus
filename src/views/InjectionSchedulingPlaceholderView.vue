@@ -10,8 +10,8 @@ const back = computed(() => getFactoryScopedRoute('/modules/production', app.act
 </script>
 
 <template>
-  <div class="space-y-6">
-    <RouterLink :to="back" class="inline-flex items-center gap-2 rounded-md text-sm text-slate-600 hover:text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-teal-600">
+  <div class="mx-auto max-w-3xl space-y-4 px-4 py-5 sm:px-6 sm:py-10">
+    <RouterLink :to="back" class="inline-flex min-h-11 items-center gap-2 rounded-md text-sm text-slate-600 hover:text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-teal-600">
       <ArrowLeft class="size-4" aria-hidden="true" />返回生产部模块中心
     </RouterLink>
     <section class="enterprise-panel rounded-xl p-6 sm:p-8" data-testid="injection-placeholder">

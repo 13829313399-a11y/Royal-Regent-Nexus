@@ -62,10 +62,9 @@ from app.services.iam_scope import (
 from app.services.identity_catalog import DEPARTMENTS as IDENTITY_DEPARTMENTS
 from app.services.permission_codes import (
     CARTON_SCHEDULE_WITHDRAW,
-    INJECTION_PLANNING_PERMISSION_CODES,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
-    RETIRED_PERMISSION_CODES,
+    is_retired_permission,
     CUTTING_OPS_PERMISSION_CODES,
     ENGINEERING_BOM_PERMISSION_CODES,
     MATERIAL_PLAN_PERMISSION_CODES,
@@ -418,7 +417,7 @@ ROLE_PERMISSIONS = {
         "qc_inspection:audit_read",
         "qc_inspection:factory_summary",
     },
-    "admin": set(APPLICATION_PERMISSIONS) - {"qc_inspection:record_delete", CARTON_SCHEDULE_WITHDRAW, *INJECTION_PLANNING_PERMISSION_CODES},
+    "admin": set(APPLICATION_PERMISSIONS) - {"qc_inspection:record_delete", CARTON_SCHEDULE_WITHDRAW},
 }
 
 QC_RECORD_ADMIN_ROLE_ID = "qc_record_admin"
@@ -659,7 +658,6 @@ POSITION_DEPARTMENT_ALIAS_GROUPS = (
 )
 POSITION_DEPARTMENT_SENSITIVE_PERMISSION_CODES = frozenset(
     {
-        *INJECTION_PLANNING_PERMISSION_CODES,
         *CARTON_ASSET_PERMISSION_CODES,
         'indonesia_material:read',
         'indonesia_material:write',
@@ -2084,8 +2082,6 @@ def seed_auth_defaults(db: Session) -> None:
     }
 
     for code in APPLICATION_PERMISSIONS:
-        if code in INJECTION_PLANNING_PERMISSION_CODES:
-            continue  # The pilot catalog is installed only by its explicit migration.
         permission_id = f"perm-{code.replace(':', '-')}"
         if db.get(AuthPermission, permission_id) is None:
             db.add(AuthPermission(id=permission_id, code=code, name=code, description=""))
@@ -3147,7 +3143,7 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
     active_permission_codes = frozenset(
         permission.code
         for permission in all_permissions
-        if permission.code not in RETIRED_PERMISSION_CODES
+        if not is_retired_permission(permission.code)
         and permission_status_by_id.get(permission.id, "active") == "active"
     )
 

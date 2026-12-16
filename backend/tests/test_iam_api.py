@@ -761,12 +761,9 @@ def test_permission_catalog_supports_active_inactive_and_all(monkeypatch):
         permission_codes = importlib.import_module("app.services.permission_codes")
         catalog_retired = permission_codes.RETIRED_PERMISSION_CODES.intersection(permission_codes.APPLICATION_PERMISSION_CODES)
         assert {item["code"] for item in inactive.json()} == catalog_retired | {inactive_code}
-        # This SQLite fixture starts from the standard seed. The injection
-        # planning pilot installs its additional catalog via an explicit migration.
-        pilot_codes = set(permission_codes.INJECTION_PLANNING_PERMISSION_CODES)
         returned_codes = {item["code"] for item in all_permissions.json()}
-        assert returned_codes.isdisjoint(pilot_codes)
-        assert returned_codes == set(permission_codes.APPLICATION_PERMISSION_CODES) - pilot_codes
+        assert returned_codes == set(permission_codes.APPLICATION_PERMISSION_CODES)
+        assert not any(code.startswith("injection_planning:") for code in returned_codes)
         inactive_item = next(
             item for item in all_permissions.json() if item["code"] == inactive_code
         )
@@ -780,6 +777,58 @@ def test_permission_catalog_supports_active_inactive_and_all(monkeypatch):
         assert access_kinds["molding_sample:dispatch"] == "operate"
         assert access_kinds["internal_quote:read"] == "read"
         assert access_kinds["internal_quote:create"] == "operate"
+
+
+def test_historical_planning_grants_are_inactive_and_cannot_be_reassigned(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "admin")
+        db_module = importlib.import_module("app.db")
+        models = importlib.import_module("app.models.auth")
+        auth = importlib.import_module("app.services.auth")
+        code = "injection_planning:plan_publish"
+        with db_module.SessionLocal() as db:
+            # An upgraded database retains the migrated permission and old bindings.
+            permission = models.AuthPermission(id="perm-injection_planning-plan_publish", code=code)
+            db.add(permission)
+            db.flush()
+            db.add(models.AuthRolePermission(id="old-grant", role_id="admin", permission_id=permission.id))
+            db.add(models.AuthAccessRequest(id="old-request", target_user_id="user-admin", base_revision=1))
+            db.flush()
+            db.add(models.AuthAccessRequestItem(
+                id="old-item", request_id="old-request", operation="set", target_type="permission_override",
+                permission_id=permission.id, effect="allow", factory_id="huaxing", department="production",
+            ))
+            db.commit()
+            actor = auth.build_auth_context(db, db.get(models.AuthUser, "user-admin"))
+            assert code not in actor.active_permission_codes
+            assert not auth.can(actor, code, "huaxing", "production")
+            assert "molding_sample:read" in actor.active_permission_codes
+
+        assert code not in {item["code"] for item in client.get("/api/iam/permissions").json()}
+        assert code in {item["code"] for item in client.get("/api/iam/permissions?status=inactive").json()}
+        effective = client.get("/api/iam/users/user-admin/access").json()["effective_access"]
+        assert not any(row["permission_code"] == code and row["allowed"] for row in effective)
+        package = client.get("/api/iam/roles/admin/access").json()
+        abilities = client.get("/api/iam/access-studio/package-abilities").json()["admin"]
+        assert code not in package["permission_codes"]
+        assert package["permission_count"] == len(abilities)
+        assert {item["code"] for item in abilities} == set(package["permission_codes"])
+
+        approval = client.post("/api/iam/access-requests/old-request/approve", json={"reason": "核对旧申请"})
+        assert approval.status_code == 409 and "权限已停用" in approval.json()["detail"]
+        with db_module.SessionLocal() as db:
+            assert db.get(models.AuthRolePermission, "old-grant") is not None
+            assert not db.query(models.AuthUserPermissionOverride).filter_by(
+                permission_id="perm-injection_planning-plan_publish"
+            ).count()
+
+        role = client.get("/api/iam/roles/engineer/access").json()
+        response = client.post("/api/iam/roles/engineer/access/preview", json={
+            "base_version": role["version"], "reason": "核对历史权限",
+            "permission_codes": [*role["permission_codes"], code],
+        })
+        assert response.status_code == 400
+        assert "权限已停用" in response.json()["detail"]
 
 
 def test_system_position_get_contract_is_code_locked(monkeypatch):
@@ -800,7 +849,7 @@ def test_system_position_get_contract_is_code_locked(monkeypatch):
             item for item in positions if item["id"] == "position_general_manager"
         )
         assert general_manager["scope_mode"] == "cross_factory_operate"
-        assert general_manager["permission_count"] == 85
+        assert general_manager["permission_count"] == 84
 
         detail = client.get(
             "/api/iam/roles/position_general_manager/access"
@@ -810,9 +859,10 @@ def test_system_position_get_contract_is_code_locked(monkeypatch):
         assert detail.json()["source"] == "code"
         assert detail.json()["scope_mode_locked"] is True
         assert detail.json()["definition_hash"] == general_manager["definition_hash"]
-        assert len(detail.json()["permission_codes"]) == 85
+        assert len(detail.json()["permission_codes"]) == general_manager["permission_count"]
+        assert "carton_procurement:schedule_withdraw" not in detail.json()["permission_codes"]
         assert not any(
-            code.startswith(("system:", "injection_scheduling:", "injection_ops:")) for code in detail.json()["permission_codes"]
+            code.startswith(("system:", "injection_scheduling:", "injection_ops:", "injection_planning:")) for code in detail.json()["permission_codes"]
         )
 
 

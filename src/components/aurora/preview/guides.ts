@@ -83,11 +83,11 @@ const guides: Record<string, Guide> = {
   },
   'injection-scheduling': {
     color: '#ac510d',
-    title: '衔接注塑日计划与现场生产',
+    title: '注塑排产功能待重新设计',
     features: [
-      [CalendarDays, '日计划', '在当前厂区查看注塑排产安排。', '查看本厂排产'],
-      [Factory, '生产接管', '按厂区开放范围和岗位权限处理生产任务。', '按权限处理任务'],
-      [Layers, '排产协同', '啤机部与 PMC 通过同一入口查看排产信息。', '啤机部与 PMC 协同'],
+      [Factory, '厂区入口', '进入后可返回当前厂区的生产部。', '保留当前厂区'],
+      [CalendarDays, '排产计划', '暂不提供计划查询和发布。', '暂未开放'],
+      [ClipboardList, '啤办任务', '请从生产部的「啤办生产任务单」进入。', '请前往啤办生产任务单'],
     ],
   },
   'three-d-printing': {
