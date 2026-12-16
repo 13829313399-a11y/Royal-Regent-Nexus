@@ -22,6 +22,28 @@ fail() {
   exit 1
 }
 
+cutting_check=backend/scripts/check_cutting_release.py
+
+cutting_preflight() {
+  # Use the running API settings, not just the possibly edited environment file.
+  previous_cutting="$(docker exec -i "$api_id" python -B - current < "$cutting_check")" \
+    || fail "Cannot determine the running API cutting state"
+  # POSIX sh has no portable pipefail. Check Compose separately even if it emitted JSON.
+  cutting_model="$(compose config --format json)" || fail "Cannot render the API release configuration"
+  cutting_expected="$(printf '%s' "$cutting_model" | python3 "$cutting_check" plan --previous "$previous_cutting")" \
+    || fail "Cutting release preflight failed; keep the current services running"
+  unset cutting_model
+  case "$cutting_expected" in
+    enabled|disabled) ;;
+    *) fail "Cannot establish cutting release state" ;;
+  esac
+}
+
+verify_cutting_api() {
+  docker exec -i "$api_id" python -B - live --expected "$cutting_expected" < "$cutting_check" \
+    || fail "Cutting readiness failed; check API configuration, ledger and cutting schemas"
+}
+
 capture_environment_manifest() {
   env_file="$1"
   manifest_path="$2"
@@ -305,6 +327,8 @@ git fetch --prune origin
 target_commit="$(git rev-parse "$UPSTREAM")"
 
 if [ "$old_commit" = "$target_commit" ]; then
+  cutting_preflight
+  verify_cutting_api
   echo "Production is already at $target_commit; verifying served IAM workspace and QC readiness"
   iam_installed="$(python3 deploy/check_iam_frontend.py --container "$web_id")"
   iam_served="$(python3 deploy/check_iam_frontend.py --url http://127.0.0.1)"
@@ -390,6 +414,7 @@ if [ "$MAINTENANCE_NOTICE_ENABLED" = 0 ]; then
     || fail "Web-only rollback cannot reproduce the current verified site; use the maintenance-window workflow"
 fi
 
+cutting_preflight
 begin_maintenance_notice
 
 # QC now owns persistent SQLite data in the API as well as the legacy QC service.
@@ -440,6 +465,7 @@ if [ -z "$migration_changes" ]; then
   compose up -d --no-deps api
   api_id="$(compose ps -q api)"
   wait_for_healthy "$api_id" "API"
+  verify_cutting_api > "$backup_dir/cutting-readiness.txt"
 
   docker rm -f "$candidate_id" >/dev/null
   candidate_id=""
@@ -452,6 +478,7 @@ else
   compose up -d --no-deps api
   api_id="$(compose ps -q api)"
   wait_for_healthy "$api_id" "API"
+  verify_cutting_api > "$backup_dir/cutting-readiness.txt"
   compose up -d --no-deps web
   web_id="$(compose ps -q web)"
   wait_for_healthy "$web_id" "Web"
