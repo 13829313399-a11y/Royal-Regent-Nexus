@@ -15,6 +15,8 @@ from app.services.permission_codes import (
     SHIPPING_MANAGEMENT_PERMISSION_CODES,
     INJECTION_PLANNING_PERMISSION_CODES,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
+    FABRIC_CONTROL_CODES,
+    FABRIC_READ_CODES,
     APPLICATION_PERMISSION_CODES,
     INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
     FABRIC_WAREHOUSE_PERMISSION_CODES,
@@ -159,7 +161,7 @@ _GENERAL_MANAGER_PERMISSION_CODE_LIST = (
     "carton_mark:photo_upload",
     "carton_mark:review",
     *CARTON_PROCUREMENT_PERMISSION_CODES,
-    *FABRIC_WAREHOUSE_PERMISSION_CODES,
+    *FABRIC_READ_CODES,
     "customer_price:read",
     "customer_price:import_internal_quote",
     "customer_price:export_customer_quote",
@@ -220,7 +222,8 @@ GENERAL_MANAGER_EXCLUDED_BUSINESS_PERMISSION_CODES: frozenset[str] = frozenset(
         # 船务管理按厂区单独授权，总经理默认不自动获得。
         *SHIPPING_MANAGEMENT_PERMISSION_CODES,
         *INJECTION_PLANNING_PERMISSION_CODES,
-        *WAREHOUSE_OPERATIONS_PERMISSION_CODES,
+        *(code for code in WAREHOUSE_OPERATIONS_PERMISSION_CODES if code not in FABRIC_READ_CODES),
+        *(code for code in FABRIC_WAREHOUSE_PERMISSION_CODES if code not in FABRIC_READ_CODES),
         *UV_OPS_PERMISSION_CODES,
         *SPRAY_OPS_PERMISSION_CODES,
         *CUTTING_OPS_PERMISSION_CODES,
@@ -635,7 +638,7 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         sort_order=500,
         description="跨厂操作 PMC 仓库领料、发料、原料与纸箱库存及下游订单收件箱",
         scope_mode=CROSS_FACTORY_OPERATE_SCOPE,
-        permission_codes=(*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW),
+        permission_codes=(*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW, *FABRIC_CONTROL_CODES),
     ),
     SystemPositionDefinition(
         role_id="position_warehouse_supervisor",
@@ -644,7 +647,7 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         department_name="仓库",
         sort_order=510,
         description="仓库领料、发料与库存管理",
-        permission_codes=(*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW),
+        permission_codes=(*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW, *FABRIC_CONTROL_CODES),
     ),
     SystemPositionDefinition(
         role_id="position_warehouse_keeper",
@@ -935,7 +938,7 @@ def validate_system_position_definitions() -> None:
     if not all(
         definition.permission_codes == (
             WAREHOUSE_PERMISSION_CODES if definition.role_id == "position_warehouse_keeper"
-            else (*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW)
+            else (*WAREHOUSE_PERMISSION_CODES, CARTON_SCHEDULE_WITHDRAW, *FABRIC_CONTROL_CODES)
         )
         and definition.scope_mode == (
             CROSS_FACTORY_OPERATE_SCOPE

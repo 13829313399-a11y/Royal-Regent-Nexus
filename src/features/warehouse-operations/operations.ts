@@ -1,16 +1,21 @@
 import type { SupplierReturnPolicy, WarehouseDocument, WarehouseDomain, WarehouseOperationKind, WarehouseQuality } from '@/api/warehouseOperations'
 import type { Batch, SubOrder } from '@/api/fabricSubcontract'
+import { requestExtra, requestRemainder } from './fabricRollIssue'
 
-export const operationLabels: Record<WarehouseOperationKind, string> = {
+export const operationLabels: Record<WarehouseOperationKind | 'FABRIC_STOCK_POLICY' | 'STOCK_POLICY', string> = {
+  FABRIC_STOCK_POLICY: '库存状态 / 单价变更', STOCK_POLICY: '库存状态 / 单价变更',
   CUTTING_REQUEST_REUSE: '确认领料申请续用', REQUEST_CLOSE: '关闭申请余量', CUTTING_RECEIPT: '裁床物料签收', CUTTING_RECEIPT_VOID: '撤销裁床签收',
-  OPENING: '期初库存', STOCKTAKE: '盘点差异', SEMI_RELEASE: '登记放产明细', SUB_REWORK: '委外退厂返工',
+  OPENING: '期初库存', STOCKTAKE: '盘点差异', SEMI_RELEASE: '登记放产明细', SUB_REWORK: '委外退厂返工', SUB_LOSS: '委外损耗出库',
   SUPPLIER_REPLACEMENT: '供应商补回', SUPPLIER_RETURN: '退给供应商', RECEIPT: '登记实收', REQUEST: '登记领料申请', ISSUE: '登记出库', RETURN: '登记退料', TRANSFER: '登记调仓',
   LOCATION_BIND: '核实仓位', QUALITY: '登记质检结论', CORRECTION: '冲销录错单据', TASK: '登记加工任务', PROCESS_SEND: '登记加工发出',
   PROCESS_RETURN: '登记加工回货', PACK_SEND: '登记包装发出', PACK_RECEIVE: '代录包装接收回执',
 }
 export const qualityLabels: Record<WarehouseQuality, string> = { PENDING_INSPECTION: '待检', QUALIFIED: '合格', REJECTED: '不合格', HOLD: '暂停' }
-export function fabricOperationLabel(kind: WarehouseOperationKind) {
-  return kind === 'RECEIPT' ? '入库' : operationLabels[kind]
+export function isStockPolicyOperation(kind: string) {
+  return kind === 'FABRIC_STOCK_POLICY' || kind === 'STOCK_POLICY'
+}
+export function fabricOperationLabel(kind: string) {
+  return kind === 'RECEIPT' ? '入库' : (operationLabels[kind as keyof typeof operationLabels] || '仓储操作')
 }
 export function isSubcontractSend(row: WarehouseDocument) {
   return row.kind === 'ISSUE' && row.data.subcontract_stage === 'SEND' && !!row.data.subcontract_order_id
@@ -77,6 +82,22 @@ export function pendingHandoffQuantity(row: WarehouseDocument): string | undefin
   return Number(pending) > 0 ? pending : undefined
 }
 
+export function subcontractNeedsSupply(order: SubOrder) {
+  return !order.closure && order.outputs.some(row => Number(row.outstanding) > 0 || Number(row.uncounted) > 0)
+}
+
+export function engineeringRolls(order: SubOrder, stock: Batch[], materialId?: string) {
+  const line = order.requirements?.find(row => row.id === materialId)
+  if (!line || !subcontractNeedsSupply(order)) return []
+  const due = remaining(line.planned, line.net_sent)
+  if (Number(due) <= 0) return []
+  return stock.flatMap(batch => {
+    if (batch.item_code !== line.item_code || batch.unit !== line.unit || batch.material_category !== line.material_category
+      || !batch.available || Number(batch.available) <= 0 || ['HOLD','REJECTED'].includes(batch.quality_status ?? '')) return []
+    return [{batch, max: remaining(due, batch.available).startsWith('-') ? due : batch.available}]
+  })
+}
+
 export function sendableSubcontractInputs(inputs: SubOrder['inputs'], stock: Batch[]) {
   const currentStock = new Map(stock.map(batch => [batch.id, batch]))
   return inputs.flatMap(input => {
@@ -124,7 +145,10 @@ export function documentProgress(row: WarehouseDocument, outputUnit?: string, sh
     return `已退 ${showQuantity(returned)}${extra} · 已补 ${showQuantity(row.replaced_quantity || '0')} · 待补 ${showQuantity(remaining(expected, row.replaced_quantity))} ${row.data.unit}`
   }
   if (row.kind === 'REQUEST' && row.closed) return `已关闭未发余量；已发 ${showQuantity(row.issued_quantity ?? '0')} ${row.data.unit} · ${row.close_reason ?? ''}`
-  if (row.kind === 'REQUEST') return `申请 ${showQuantity(row.data.quantity)} · 已发 ${showQuantity(row.issued_quantity ?? '0')} · 待发 ${showQuantity(remaining(row.data.quantity, row.issued_quantity))} ${row.data.unit}`
+  if (row.kind === 'REQUEST') {
+    const extra = requestExtra(row.data.quantity, row.issued_quantity)
+    return `申请 ${showQuantity(row.data.quantity)} · 已发 ${showQuantity(row.issued_quantity ?? '0')} · 待发 ${showQuantity(requestRemainder(row.data.quantity, row.issued_quantity))}${extra === '0' ? '' : ` · 超发 ${showQuantity(extra)}`} ${row.data.unit}`
+  }
   if (row.kind === 'TASK') return `计划产出 ${row.data.quantity} · 已回 ${row.received_quantity ?? '0'} ${row.data.unit}`
   if (row.kind === 'PROCESS_SEND') return `待核销 ${remaining(row.data.quantity, row.consumed_quantity)} ${row.batch_snapshot?.unit ?? ''} · 已回 ${row.returned_quantity ?? '0'}${outputUnit ? ` ${outputUnit}` : '（产出单位见任务）'}`
   if (row.kind === 'PACK_SEND') return `实发 ${row.data.quantity} · 接收 ${row.received_quantity ?? '0'} · 退回 ${row.returned_quantity ?? '0'} ${row.batch_snapshot?.unit ?? ''}`

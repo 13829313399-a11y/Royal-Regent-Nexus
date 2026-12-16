@@ -267,7 +267,7 @@ def totals(requests, db):
         group['requested_quantity'] += quantity
         group['effective_requested_quantity'] += issued if request['closed'] else quantity
         group['issued_quantity'] += issued
-        group['outstanding_quantity'] += Decimal(0) if request['closed'] else quantity - issued
+        group['outstanding_quantity'] += Decimal(0) if request['closed'] else max(Decimal(0), quantity - issued)
         group['received_quantity'] += sum((wh.decimal(r['quantity']) for r in request['receipts'] if not r['reversed']), Decimal(0))
         group['returned_quantity'] += sum((wh.decimal(i['returned_quantity']) for i in request['issues'] if not i['reversed']), Decimal(0))
     result = []
@@ -305,7 +305,8 @@ def read(db, line_id):
             context=request['data']['cutting_request'], reason=request['data']['reason'],
             issues=[dict(id=e['id'], date=e['business_date'], quantity=e['data']['quantity'], reversed=e.get('reversed', False),
                 received_quantity=e.get('cutting_received_quantity', '0'), returned_quantity=e.get('returned_quantity', '0'),
-                lot=e['batch_snapshot']['lot'], roll_no=e['batch_snapshot']['roll_no'], location=e['batch_snapshot']['location']) for e in issues],
+                lot=e['batch_snapshot']['lot'], roll_no=e['batch_snapshot']['roll_no'], location=e['batch_snapshot']['location'],
+                batch_id=e['data'].get('batch_id', ''), source_no=e['data'].get('source_no', '')) for e in issues],
             receipts=[dict(id=e['id'], original_id=e['data']['original_id'], date=e['business_date'], quantity=e['data']['quantity'],
                 reason=e['data']['reason'], actor=e['actor_name'], reversed=e.get('reversed', False)) for e in receipts]))
     return dict(revision=max((e['sequence'] for e in entries.values()), default=0), requests=result, totals=totals(result, db))

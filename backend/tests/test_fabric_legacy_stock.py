@@ -249,12 +249,14 @@ def test_service_only_reads_catalogs_without_posting_or_database_writes(monkeypa
 
 
 def test_endpoint_read_permission_factory_boundary_and_no_sql_writes(monkeypatch):
+    from dataclasses import replace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from sqlalchemy import create_engine, event
     from sqlalchemy.orm import Session
     from sqlalchemy.pool import StaticPool
     from app.models import fabric_master as master, fabric_procurement as procurement
+    from app.services.auth import AuthContext, AuthOverrideContext
 
     # Exercise the actual router and SQL readers without starting unrelated app modules.
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
@@ -274,8 +276,12 @@ def test_endpoint_read_permission_factory_boundary_and_no_sql_writes(monkeypatch
         with Session(engine) as db:
             yield db
     app.dependency_overrides[api.get_db] = database
-    app.dependency_overrides[api.get_current_user] = lambda: object()
-    monkeypatch.setattr(api, 'can', lambda actor, permission, *args: permission == 'fabric_operations:read')
+    reader = AuthContext(id='legacy-reader', username='legacy-reader', display_name='库存预览员',
+                         roles=(), role_codes=(), permissions=frozenset(), factory_scopes=('huakang-c',),
+                         department_scopes=('pmc-warehouse',), account_available=True, overrides=(
+                             AuthOverrideContext('legacy-read', 'fabric_operations:read', 'allow', 'huakang-c', 'pmc-warehouse'),
+                         ))
+    monkeypatch.setitem(app.dependency_overrides, api.get_current_user, lambda: reader)
     statements = []
     def capture(conn, cursor, statement, parameters, context, executemany):
         statements.append(statement.strip().split()[0].upper())
@@ -289,7 +295,7 @@ def test_endpoint_read_permission_factory_boundary_and_no_sql_writes(monkeypatch
             assert response.headers['cache-control'] == 'no-store'
             assert client.post('/api/warehouse-operations/fabric/legacy-stock/preview', data={'factory_id': 'huakang-b'}, files={'file': ('legacy.xlsx', book())}).status_code in (403, 422)
             assert client.post('/api/warehouse-operations/fabric/legacy-stock/preview', data={'factory_id': 'huakang-c'}, files={'file': ('legacy.xlsx', b'x' * (service.MAX_BYTES + 1))}).status_code == 413
-            monkeypatch.setattr(api, 'can', lambda *_: False)
+            monkeypatch.setitem(app.dependency_overrides, api.get_current_user, lambda: replace(reader, overrides=()))
             assert client.post('/api/warehouse-operations/fabric/legacy-stock/preview', data={'factory_id': 'huakang-c'}, files={'file': ('legacy.xlsx', book())}).status_code == 403
         assert statements and not set(statements) & {'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'REPLACE'}
     finally:

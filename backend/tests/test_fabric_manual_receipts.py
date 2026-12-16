@@ -1,8 +1,11 @@
 """Manual intake, purchase attribution and inbound correction share one stock receipt."""
+from datetime import datetime
 from decimal import Decimal
 from uuid import uuid4
 
-from test_fabric_procurement import BASE as PURCHASE, stored
+import pytest
+
+from test_fabric_procurement import BASE as PURCHASE, book, row, stored
 from test_fabric_procurement_tracking import save
 from test_fabric_receipt_corrections import preview, quantities, reverse
 from test_fabric_receipt_history import history
@@ -40,19 +43,89 @@ def supplier_record(client):
     return next(row for row in result if row['name'] == '测试供应商')
 
 
+def test_manual_result_reads_only_the_signed_in_keepers_original_posting(client):
+    from test_fabric_approvals import login, role
+
+    issuer(client)
+    body = manual_body(client, supplier_record(client), unit_price='5', price_unit='码', currency='CNY')
+    request_id = body['request_id']
+    url = f'{INTAKE}/requests/{request_id}'
+    missing = {'request_id': request_id, 'receipt': None}
+    before = client.get(url, params=PARAMS)
+    assert before.status_code == 200 and before.json() == missing
+    assert 'no-store' in before.headers['cache-control']
+    assert quantities(client) == 0
+
+    receipt = registered(client, body)
+    for _ in range(2):
+        response = client.get(url, params=PARAMS)
+        assert response.status_code == 200 and response.json() == {'request_id': request_id, 'receipt': receipt}
+        record = response.json()['receipt']
+        assert (record['quantity'], record['amount'], record['currency']) == ('10', '50.00', 'CNY')
+        assert [batch['location_id'] for batch in record['batches']] == ['fabric-A01', 'fabric-A02']
+        assert quantities(client) == 10
+    assert client.get(url, params={'factory_id': 'huakang-d'}).status_code == 422
+    role('second-fabric-keeper', 'keeper')
+    login(client, 'second-fabric-keeper')
+    assert client.get(url, params=PARAMS).json() == missing
+    role('other-factory-keeper', 'keeper', factory='huakang-d')
+    login(client, 'other-factory-keeper')
+    assert client.get(url, params=PARAMS).status_code == 403
+
+
+@pytest.mark.parametrize(('link_day', 'july_amount'), [('2026-07-31', '51.03'), ('2026-08-01', '85.05')])
+def test_manually_reattributed_document_prices_all_rolls_once_at_frozen_quota(client, monkeypatch, link_day, july_amount):
+    from app.services import fabric_manual_receipts
+
+    save(client, book([row(供应商='测试供应商', 物料编码='01-01-00001', 物料名称='测试布料',
+                         订单数量=6, 入库数量=0, 交货明细='', 采购明细ID='M3-PAID')]))
+    issuer(client)
+    body = manual_body(client, supplier_record(client), unit_price='8.505', price_unit='码', currency='HKD')
+    original = registered(client, body)
+    assert original['amount'] == '85.05'
+    url = f"{HANDOVER}/receipts/{original['operation_id']}"
+    review_response = client.get(url + '/purchase-review', params=PARAMS)
+    assert review_response.status_code == 200, review_response.text
+    review = review_response.json()
+    choice, = review['sources']
+    monkeypatch.setattr(fabric_manual_receipts, 'business_now', lambda: datetime.fromisoformat(f'{link_day}T12:00:00+08:00'))
+    link = client.post(url + '/purchase-link', json=dict(**PARAMS, request_id=str(uuid4()),
+        expected_revision=review['expected_revision'], operation_ids=review['operation_ids'],
+        purchase_source_id=choice['id'], expected_source_revision=choice['revision'],
+        expected_receipt_count=choice['receipt_count'], difference_reason='超订赠料'))
+    assert link.status_code == 200, link.text
+
+    received, = history(client, receipt_id=original['id'])['items']
+    assert (received['quantity'], received['unit_price'], received['currency'], received['amount']) == ('10', '8.505', 'HKD', '51.03')
+    assert '计价段' in received['price_basis']
+    assert received['order_basis']['occupied_quantity'] == '6'
+    assert received['order_basis']['outside_quota_quantity'] == '4'
+    assert {stock['roll_no']: stock['valuation_segments'] for stock in workspace(client)['stock']} == {
+        'R1': {'priced_quantity': '3', 'free_quantity': '0'},
+        'R2': {'priced_quantity': '3', 'free_quantity': '4'},
+    }
+    monthly = client.get('/api/warehouse-operations/fabric/monthly', params={**PARAMS, 'month': '2026-07'})
+    assert monthly.status_code == 200, monthly.text
+    monthly_row, = monthly.json()['details']
+    assert (monthly_row['id'], monthly_row['quantity'], monthly_row['amount']) == (original['id'], '10', july_amount)
+
+
 def test_manual_splits_link_once_to_purchase_and_later_delivery_and_reverse_as_one(client):
     save(client, source_book())
     purchase, = stored(client)['items']
     _, headers = issuer(client)
     body = manual_body(client, supplier_record(client))
-    refused = registered(client, {**body, 'request_id': str(uuid4()), 'batches': [
+    refused_id = str(uuid4())
+    refused = registered(client, {**body, 'request_id': refused_id, 'batches': [
         {**body['batches'][0], 'quantity': '0', 'counted_quantity': '10', 'rejected_quantity': '10'},
     ]})
     assert not refused['stock_posted'] and not preview(client, refused)['can_reverse']
+    assert client.get(f'{INTAKE}/requests/{refused_id}', params=PARAMS).json()['receipt'] == refused
     receipt = registered(client, body)
     assert registered(client, body) == receipt
     assert client.post(INTAKE, json={**body, 'request_id': str(uuid4())}).status_code == 409
-    duplicate = receive(client, purchase, request(purchase, delivery_reference='doc-001'))
+    duplicate = receive(client, purchase, request(purchase, delivery_reference='doc-001',
+        delivery_quantity='3', batches=[body['batches'][0]]))
     assert duplicate.status_code == 409, duplicate.text
     assert '已有入库记录' in duplicate.json()['detail']
 
@@ -106,6 +179,8 @@ def test_manual_splits_link_once_to_purchase_and_later_delivery_and_reverse_as_o
     assert client.get(delivery_url, params=PARAMS).json()['progress']['L1'] == {'processed': '0', 'remaining': '40'}
     old, = history(client, search=receipt['id'])['items']
     assert old['reversed'] and len(old['batches']) == 2 and old['reversal']['reason'] == retry['reason']
+    result = client.get(f"{INTAKE}/requests/{body['request_id']}", params=PARAMS).json()['receipt']
+    assert result['id'] == old['id'] and result['reversed'] and quantities(client) == 0
     october = client.get(report, params={**PARAMS, 'month': '2026-10'}).json()
     monthly_reversal, = october['details']
     assert Decimal(monthly_reversal['quantity']) == -10
@@ -161,6 +236,13 @@ def test_manual_reversal_is_atomic_if_a_later_split_is_used(client):
     assert failed.status_code == 409, failed.text
     assert quantities(client) == 8
     assert all(row['kind'] != 'CORRECTION' for row in workspace(client)['documents'])
+    issue = next(row for row in workspace(client)['documents'] if row['kind'] == 'ISSUE')
+    assert before['blocked_reason'].splitlines()[1:] == ['出库 2 码 · 车间一']
+    post(client, operation_payload(client, 'CORRECTION', original_id=issue['id'], confirmed=True))
+    assert quantities(client) == 10 and preview(client, receipt)['can_reverse']
+    result, _ = reverse(client, receipt)
+    assert result.status_code == 200, result.text
+    assert quantities(client) == 0
 
 
 def test_original_online_delivery_receipt_reverses_from_inbound_history(client):

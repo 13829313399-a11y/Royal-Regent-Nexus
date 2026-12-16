@@ -1,4 +1,34 @@
-import { quantityText } from './receiptQuantities'
+import type { PurchaseDetail } from '@/api/fabricProcurement'
+import type { ReceiptPriceInput } from '@/api/fabricReceiving'
+import { quantityText, receiptQuantity } from './receiptQuantities'
+
+type IntakePrice = { unitPrice: string; currency: NonNullable<ReceiptPriceInput['currency']> }
+
+export function initialReceiptPrice(source?: PurchaseDetail): IntakePrice {
+  const facts = source?.facts
+  const currency = facts?.currency || 'CNY'
+  if (!facts || (facts.source_type && facts.source_type !== 'PURCHASE')) {
+    return { unitPrice: facts?.unit_price ?? '', currency }
+  }
+  const suggested = source?.receipt_price_default
+  if (suggested !== undefined) {
+    return suggested && suggested.price_unit === facts.unit
+      ? { unitPrice: suggested.unit_price, currency: suggested.currency }
+      : { unitPrice: '', currency }
+  }
+  const value = canonicalPurchasePrice(facts.unit_price)
+  return { unitPrice: value !== undefined && receiptQuantity(value) !== undefined ? value : '', currency }
+}
+
+export function priceEdited(source: PurchaseDetail | undefined, price: string, currency: IntakePrice['currency']) {
+  const initial = initialReceiptPrice(source)
+  return price !== initial.unitPrice || currency !== initial.currency
+}
+
+export function validIntakePrice(source: PurchaseDetail | undefined, price: string, currency: IntakePrice['currency']) {
+  if (price.trim()) return !!currency && receiptQuantity(price) !== undefined
+  return !source || source.facts.source_type === 'CUSTOMER' || !initialReceiptPrice(source).unitPrice
+}
 
 // Older tracking sheets can contain the 16th significant digit of an Excel
 // binary value. Compare scaled integers so a genuine seventh decimal survives.
@@ -21,8 +51,8 @@ function displayReference(price: string) {
   return quantityText(rounded / scale)
 }
 
-export function purchasePriceText(price: string | null | undefined, unit: string) {
-  return price ? `${displayReference(price)} 元／${unit}` : '待补价'
+export function purchasePriceText(price: string | null | undefined, unit: string, currency = 'CNY') {
+  return price ? `${displayReference(price)} ${currency === 'CNY' ? '元' : currency}／${unit}` : '待补价'
 }
 
 export function canonicalPurchasePrice(price: string | null | undefined) {

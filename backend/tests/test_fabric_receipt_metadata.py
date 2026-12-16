@@ -50,7 +50,7 @@ def immutable_rows():
         for table in tables:
             query = select(table.__table__).order_by(table.id)
             if table is model:
-                query = query.where(model.kind != 'FABRIC_RECEIPT_METADATA')
+                query = query.where(~model.kind.in_(('FABRIC_RECEIPT_METADATA', 'FABRIC_ISSUE_APPROVAL', 'FABRIC_ISSUE_DECISION')))
             result[table.__tablename__] = db.execute(query).all()
         return result
 
@@ -145,11 +145,10 @@ def test_permission_concurrency_lot_validation_and_reversed_receipt(client, monk
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda body: client.post(PATH, json=body).status_code, choices))
     assert sorted(results) == [200, 409]
-    api = importlib.import_module('app.api.warehouse_operations')
+    from app.services import fabric_authorization
     with monkeypatch.context() as scope:
-        allow = api.can
-        scope.setattr(api, 'can', lambda actor, permission, *args: permission != 'fabric_operations:correct' and allow(actor, permission, *args))
-        assert client.get(PATH, params={**PARAMS, **target}).status_code == 403
+        scope.setattr(fabric_authorization, 'can_correct', lambda actor: False)
+        assert client.get(PATH, params={**PARAMS, **target}).status_code == 200
         correct(client, 403, **choices[0])
     assert reverse(client, received)[0].status_code == 200
     assert client.get(PATH, params={**PARAMS, **target}).status_code == 409

@@ -142,12 +142,17 @@ FABRIC_WAREHOUSE_PERMISSION_CODES = (
     "fabric_warehouse:receive",
 )
 
-# Separate grants: ordinary receiving never grants quality release or reversal.
+# Fabric controls are distinct from the shared warehouse role scopes.
+FABRIC_READ_CODES = ("fabric_warehouse:read", "fabric_operations:read")
+FABRIC_ROLL_APPROVE = "fabric_operations:approve_issue"
+FABRIC_STOCK_MANAGE = "fabric_operations:master"
+FABRIC_MONTH_CONTROL = "fabric_operations:close_month"
+FABRIC_CONTROL_CODES = (FABRIC_ROLL_APPROVE, "fabric_operations:correct", FABRIC_STOCK_MANAGE, FABRIC_MONTH_CONTROL)
 WAREHOUSE_OPERATIONS_PERMISSION_CODES = tuple(
     f"{family}:{action}"
     for family in ("fabric_operations", "semi_operations")
     for action in ("read", "operate", "quality", "correct")
-) + ("semi_operations:master",)
+) + ("semi_operations:master", FABRIC_ROLL_APPROVE, FABRIC_STOCK_MANAGE, FABRIC_MONTH_CONTROL)
 
 THREE_D_PRINTING_PERMISSION_CODES = (
     "three_d_printing:read",

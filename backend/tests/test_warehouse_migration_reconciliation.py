@@ -18,6 +18,8 @@ from alembic.script import ScriptDirectory
 BACKEND = Path(__file__).resolve().parents[1]
 LEGACY = BACKEND / 'alembic/legacy/20261009_0150_warehouse_operations.py'
 CURRENT = BACKEND / 'alembic/versions/20261009_0152_warehouse_operations.py'
+WAREHOUSE_RECONCILED = '20261009_0152'
+FABRIC_HEAD = '20261215_fabric_merge'
 
 
 def migrate(database, revision='head', *, success=True):
@@ -56,7 +58,12 @@ def local_legacy(database):
 
 def test_archive_is_unchanged_and_canonical_graph_has_one_head():
     assert hashlib.sha256(LEGACY.read_bytes().replace(b'\r\n', b'\n')).hexdigest() == '3d91bed295960672a7d36124ca74b02daf4c76d51dd822d9b85250ba8c4a3502'
-    assert ScriptDirectory.from_config(Config(str(BACKEND / 'alembic.ini'))).get_heads() == ['20261009_0152']
+    scripts = ScriptDirectory.from_config(Config(str(BACKEND / 'alembic.ini')))
+    assert scripts.get_heads() == [FABRIC_HEAD]
+    assert set(scripts.get_revision(FABRIC_HEAD).down_revision) == {'20261208_po_prices', '20261213_fabric_spool_flow'}
+    assert scripts.get_revision('20261213_fabric_spool_flow').down_revision == '20261207_fabric_periods'
+    assert scripts.get_revision('20261207_fabric_periods').down_revision == '20261207_fabric_spools'
+    assert scripts.get_revision('20261207_fabric_spools').down_revision == '20261206_fabric_budget'
 
 
 @pytest.mark.parametrize('legacy', [False, True])
@@ -67,13 +74,43 @@ def test_published_and_legacy_databases_upgrade_without_changing_existing_values
     else:
         migrate(database, '20261009_0151')
     before = snapshot(database)
-    migrate(database); migrate(database)
+    # The historical warehouse reconciliation must preserve every pre-existing column and value.
+    migrate(database, WAREHOUSE_RECONCILED)
+    migrate(database, WAREHOUSE_RECONCILED)
     unchanged(database, before)
     with sqlite3.connect(database) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261009_0152',)]
-        assert 'quote_target_daily_qty' in {r[1] for r in db.execute('PRAGMA table_info(molding_sample_items)')}
         assert db.execute('SELECT COUNT(*) FROM warehouse_operations_documents').fetchone()[0] == int(legacy)
+        if not legacy:
+            db.execute("INSERT INTO warehouse_operations_documents VALUES "
+                       "('published-fabric','huakang-c','fabric',1,'published-request','hash','RECEIPT',"
+                       "'2026-10-09','{\"quantity\":\"18\",\"location\":\"A01\"}','actor','仓管','2026-10-09')")
+    # Later released migrations intentionally retire other modules' tables and add IAM seeds.
+    # Keep the warehouse, cutting and fabric rows unchanged through the full remaining chain.
+    protected = {name: values for name, values in snapshot(database).items()
+                 if name.startswith(('warehouse_operations_', 'cutting_ops_', 'fabric_'))}
+    migrate(database)
+    upgraded = snapshot(database)
+    migrate(database)
+    unchanged(database, protected)
+    assert snapshot(database) == upgraded
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(FABRIC_HEAD,)]
+        assert 'quote_target_daily_qty' in {r[1] for r in db.execute('PRAGMA table_info(molding_sample_items)')}
+        assert db.execute('SELECT id FROM warehouse_operations_documents').fetchall() == [
+            ('old' if legacy else 'published-fabric',),
+        ]
         assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('cutting_ops_orders','cutting_ops_order_revisions')").fetchone()[0] == 2
+        assert {'fabric_period_events', 'fabric_receipt_budgets', 'fabric_spool_entries',
+                'fabric_spool_ledger_state', 'fabric_spool_flows', 'customer_po_price_references'} <= upgraded.keys()
+
+    if legacy:
+        with sqlite3.connect(database) as db:
+            db.execute('DROP INDEX ix_cutting_period_headers')
+        drifted = snapshot(database)
+        assert '0185 cutting header index is missing' in migrate(database, success=False)
+        unchanged(database, drifted)
+        with sqlite3.connect(database) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(FABRIC_HEAD,)]
 
 
 @pytest.mark.parametrize('drift', ['column', 'index', 'trigger', 'cutting', 'quote'])

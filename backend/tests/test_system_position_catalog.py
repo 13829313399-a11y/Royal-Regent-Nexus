@@ -145,7 +145,8 @@ def test_fixed_system_position_definition_contract():
             *permission_codes.CARTON_SUPPLIER_PERMISSION_CODES,
             *permission_codes.CARTON_ASSET_PERMISSION_CODES,
             *permission_codes.CARTON_SPECIAL_REQUEST_PERMISSION_CODES,
-            *permission_codes.WAREHOUSE_OPERATIONS_PERMISSION_CODES,
+            *(code for code in permission_codes.WAREHOUSE_OPERATIONS_PERMISSION_CODES if code not in permission_codes.FABRIC_READ_CODES),
+            *(code for code in permission_codes.FABRIC_WAREHOUSE_PERMISSION_CODES if code not in permission_codes.FABRIC_READ_CODES),
         )
     )
     assert not any(
@@ -312,10 +313,11 @@ def test_fixed_system_position_definition_contract():
         "position_warehouse_keeper",
     ):
         warehouse = positions.get_system_position(role_id)
-        assert warehouse.permission_codes == positions.WAREHOUSE_PERMISSION_CODES
+        fabric_control = permission_codes.FABRIC_CONTROL_CODES if role_id != "position_warehouse_keeper" else ()
+        assert warehouse.permission_codes == positions.WAREHOUSE_PERMISSION_CODES + fabric_control
         assert {"fabric_operations:read", "fabric_operations:operate",
                 "semi_operations:read", "semi_operations:operate"} <= set(warehouse.permission_codes)
-        assert not {"fabric_operations:quality", "fabric_operations:correct",
+        assert not {"fabric_operations:quality",
                     "semi_operations:quality", "semi_operations:correct", "semi_operations:master"} & set(warehouse.permission_codes)
         assert {"carton_mark:read", "carton_mark:template_upload"} <= set(warehouse.permission_codes)
         assert warehouse.scope_mode == (

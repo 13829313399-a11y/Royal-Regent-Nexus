@@ -1,19 +1,27 @@
 <script setup lang="ts">
-import { fabricQuantity } from './fabricDisplay'
+import FabricApprovalBackLink from './FabricApprovalBackLink.vue'
+import { fabricApprovalsApi } from '@/api/fabricApprovals'
+import { fabricApprovalLink } from './fabricApprovalLinks'
+import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
 import { computed, inject, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { useAuthStore } from '@/stores/auth'
 import { getApiErrorMessage } from '@/lib/http'
-import { actionLabels, processes, stageLabels, subcontractApi, type Processor, type Stage, type SubOrder, type SubWorkspace } from '@/api/fabricSubcontract'
+import { actionLabels, processes, stageLabels, subcontractApi, subcontractOrderLink, subcontractReturnable, type Processor, type Stage, type SubOrder, type SubWorkspace } from '@/api/fabricSubcontract'
 import { warehouseOperationsApi, type WarehouseBatch } from '@/api/warehouseOperations'
 import { inventorySearchKey } from './inventorySearch'
 import { purchaseSearchKey } from './purchaseSearch'
 import { warehouseRequestId } from './requestIdentity'
-import { remaining, sendableSubcontractInputs } from './operations'
+import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogDescription, DialogTitle } from 'reka-ui'
+import FabricSubcontractFlow from './FabricSubcontractFlow.vue'
 import FabricSubcontractOrderForm from './FabricSubcontractOrderForm.vue'
 import FabricSubcontractActionForm from './FabricSubcontractActionForm.vue'
 import FabricSubcontractProgress from './FabricSubcontractProgress.vue'
+import FabricSubcontractReport from './FabricSubcontractReport.vue'
+import FabricSubcontractLossReview from './FabricSubcontractLossReview.vue'
+import { fabricRecord, fabricRollStock } from './fabricRollIssue'
+import { quantityText, receiptQuantity } from './receiptQuantities'
 import './fabric-subcontract.css'
 
 const props = defineProps<{ mode: 'orders' | 'processors' }>()
@@ -23,9 +31,24 @@ const router = useRouter()
 const search = inject(inventorySearchKey, undefined), masterSearch = inject(purchaseSearchKey, undefined)
 const data = ref<SubWorkspace>(), selected = ref(''), create = ref(false), editor = ref<Processor>(), stage = ref<Stage>(), original = ref('')
 const busy = ref(false), loading = ref(false), error = ref(''), notice = ref('')
-const actionBar = ref<HTMLElement>()
+const touched = ref(false)
+let initiator: HTMLElement | null = null
+const titles: Partial<Record<Stage, string>> = {
+  SEND:'办理发料', ISSUE:'办理领用', RECEIVE:'办理点收', DELIVER:'登记到货',
+}
+const instructions: Partial<Record<Stage, string>> = {
+  SEND:'核对卷号和实发数量，确认后扣减这批原料的库存。',
+  DELIVER:'填写本次送回数量。可当场点收入库，也可以先登记到货。',
+  RECEIVE:'按送货单核对实物，填写本次实收和回仓仓位。',
+  ISSUE:'按部门来单填写领用数量和实际去向，确认后扣减回仓库存。',
+  REWORK:'把已回仓的加工品发回加工厂，确认后扣减该批库存。',
+  RAW_RETURN:'按原实发凭证收回剩余原料，确认后增加原料库存。',
+  CLOSE:'结单前请先核对实收、余料和返工情况。结单后仍可领用已入库的加工品。',
+}
+const actionTitle = computed(() => stage.value ? titles[stage.value] ?? actionLabels[stage.value] : '')
 const actionForm = ref<InstanceType<typeof FabricSubcontractActionForm>>()
 const restrictedReceiptIds = ref<ReadonlySet<string>>()
+const content = ref<HTMLElement>()
 const order = computed(() => {
   if (selected.value) return data.value?.orders.find(o => o.id === selected.value)
   const stockId = route.query.raw_return_from
@@ -36,47 +59,54 @@ const order = computed(() => {
 const term = computed(() => (props.mode === 'orders' ? search : masterSearch)?.search.value.trim().toLowerCase() || '')
 const matchingOrders = computed(() => (data.value?.orders ?? []).filter(o => [o.id,o.processor.name,o.process,o.source_no,
   ...o.outputs.map(p => p.item_code+' '+p.item_name)].join(' ').toLowerCase().includes(term.value)))
-const showFinished = ref(false)
-const finishedToggle = ref<InstanceType<typeof Button>>()
+const filters = ['全部', '进行中', '已收齐', '已结单'] as const
+type OrderFilter = typeof filters[number]
+const activeFilter = ref<OrderFilter>('全部')
 const resultsId = useId()
-const finishedCount = computed(() => matchingOrders.value.filter(isFinished).length)
-const hiddenCount = computed(() => showFinished.value ? 0 : finishedCount.value)
-const visibleOrders = computed(() => showFinished.value ? matchingOrders.value : matchingOrders.value.filter(o => !isFinished(o)))
+const openOnly = computed(() => props.mode === 'orders' && route.query.subcontract_scope === 'open')
+watch(openOnly, () => { activeFilter.value = '全部' })
+const orderGroups = computed(() => {
+  const groups: Record<OrderFilter, SubOrder[]> = { 全部: matchingOrders.value, 进行中: [], 已收齐: [], 已结单: [] }
+  for (const order of matchingOrders.value) groups[orderCategory(order)].push(order)
+  return groups
+})
+const visibleOrders = computed(() => openOnly.value
+  ? matchingOrders.value.filter(order => !order.closure)
+  : orderGroups.value[activeFilter.value])
+const emptyMessage = computed(() => {
+  if (term.value && !matchingOrders.value.length) return '没有匹配的委外单。'
+  if (openOnly.value) return '当前没有未结案的委外单。'
+  if (activeFilter.value === '全部') return '暂无委外单。'
+  return term.value ? `没有匹配的${activeFilter.value}委外单。` : `暂无${activeFilter.value}委外单。`
+})
 const processors = computed(() => (data.value?.processors ?? []).filter(p => [p.code,p.name,...p.processes].join(' ').toLowerCase().includes(term.value)))
-const moreOpen = ref(false)
-const sendableInputs = computed(() => sendableSubcontractInputs(order.value?.inputs ?? [], data.value?.stock ?? []))
-const hasNewInput = computed(() => data.value?.stock.some(batch => !order.value?.inputs.some(input => input.id === batch.id)))
-const dailyActions = computed<Stage[]>(() => {
+const progressSummary = computed(() => {
   const current = order.value
   if (!current) return []
-  if (current.closure) return current.batches.length ? ['ISSUE'] : []
-  const actions: Stage[] = []
-  if (current.outputs.some(line => Number(line.uncounted) > 0)) actions.push('RECEIVE')
-  if (sendableInputs.value.length) actions.push('SEND')
-  else if (hasNewInput.value && ((!current.inputs.length && current.outputs.every(line => Number(line.delivered) === 0))
-    || current.inputs.some(line => Number(remaining(line.planned, line.net_sent ?? line.sent)) > 0))) actions.push('SELECT')
-  if (current.batches.some(batch => Number(batch.available) > 0)) actions.push('ISSUE')
-  if (current.outputs.some(line => Number(line.undelivered) > 0)) actions.push('DELIVER')
-  return actions
+  return [
+    { label: '仍在厂', field: 'undelivered' },
+    { label: '到厂待点收', field: 'uncounted' },
+    { label: '净实收', field: 'received' },
+  ] as const
 })
-const otherActions = computed<Stage[]>(() => {
+function totalOutput(field: 'undelivered' | 'uncounted' | 'received') {
   const current = order.value
-  if (!current) return []
-  if (current.closure) return current.source_no ? [] : ['SOURCE']
-  const actions: Stage[] = []
-  if (!dailyActions.value.includes('SELECT') && hasNewInput.value) actions.push('SELECT')
-  if (current.inputs.length) actions.push('ADD_INPUT')
-  if (current.events.some(event => event.kind === 'SEND' && !event.voided && Number(event.returnable) > 0)) actions.push('RAW_RETURN')
-  if (current.rework_batches?.some(batch => Number(batch.rework_limit) > 0)) actions.push('REWORK')
-  if (current.events.some(event => event.kind === 'SEND' && !event.voided && Number(event.remaining) > 0)) actions.push('SIGN')
-  if (!current.source_no) actions.push('SOURCE')
-  return actions
-})
+  if (!current) return '—'
+  const totals = new Map<string, bigint>()
+  const dispatched = current.inputs.some(row => Number(row.net_sent ?? row.sent) > 0)
+    || current.outputs.some(row => Number(row.delivered) > 0 || Number(row.reworked) > 0)
+  for (const row of current.outputs) {
+    const quantity = field === 'undelivered' && !dispatched ? 0n : receiptQuantity(row[field]) ?? 0n
+    totals.set(row.unit, (totals.get(row.unit) ?? 0n) + quantity)
+  }
+  return [...totals.entries()].map(([unit, qty]) => `${fabricQuantity(quantityText(qty))} ${unit}`).join(' · ')
+}
 const movementLabels = { ISSUE:'出库领用', TRANSFER:'调仓', RETURN:'退料', CORRECTION:'冲销' }
-type Pending = { path: string; body: Record<string,unknown> }
+type Pending = { path: string; body: Record<string,unknown>; correctionTarget?: string }
 const pending = ref<Pending>()
 const canRetry = computed(() => pending.value?.path === '/processors' ? data.value?.can_manage
-  : pending.value?.body.kind === 'VOID' ? data.value?.can_correct : data.value?.can_operate)
+  : pending.value?.body.decision ? data.value?.can_approve_loss
+  : pending.value?.body.kind === 'VOID' && !pending.value.correctionTarget ? data.value?.can_correct : data.value?.can_operate)
 const storageKey = () => 'fabric-subcontract:huakang-c:'+auth.currentUser?.id+':'+props.mode
 const locked = computed(() => busy.value || !!pending.value)
 let generation = 0, loadId = 0
@@ -111,12 +141,12 @@ async function loadRestrictedReceipts(seq: number, revision: number) {
     // Keep the affected progress node pending until its stock status can be confirmed.
   }
 }
-function close() { selected.value=''; create.value=false; editor.value=undefined; stage.value=undefined; original.value=''; moreOpen.value=false }
+function close() { selected.value=''; create.value=false; editor.value=undefined; stage.value=undefined; original.value='' }
 function selectOrder(id: string) {
   close()
   selected.value = id
   if (route.query.subcontract_id !== (id || undefined) || route.query.raw_return_from) {
-    void router.replace({ path:route.path, query:{...route.query, subcontract_id:id || undefined, raw_return_from:undefined} })
+    void router.replace({ path:route.path, query:{...route.query, subcontract_id:id || undefined, raw_return_from:undefined, subcontract_record:undefined} })
   }
 }
 watch(() => route.query.subcontract_id, id => {
@@ -126,7 +156,7 @@ watch(() => route.query.subcontract_id, id => {
   }
 })
 watch([() => props.mode, () => auth.currentUser?.id, () => auth.authorizationVersion], () => {
-  showFinished.value = false
+  activeFilter.value = '全部'
   generation++; close(); if(props.mode === 'orders' && typeof route.query.subcontract_id === 'string') selected.value=route.query.subcontract_id; data.value=undefined; busy.value=false; notice.value=''; error.value=''; pending.value=undefined
   try { const saved = sessionStorage.getItem(storageKey()); if(saved) pending.value=JSON.parse(saved) } catch { /* storage may be disabled */ }
   void load()
@@ -134,7 +164,7 @@ watch([() => props.mode, () => auth.currentUser?.id, () => auth.authorizationVer
 watch([order, () => route.query.raw_return_from], async ([current, stockId]) => {
   if (!current || typeof stockId !== 'string' || !data.value?.can_operate || locked.value) return
   const event = current.events.find(row => row.kind === 'SEND' && row.stock_id === stockId)
-  if (current.closure || !event || event.voided || !(Number(event.returnable) > 0)) {
+  if (current.closure || !event || event.voided || !(Number(subcontractReturnable(event)) > 0)) {
     stage.value=undefined
     error.value='这笔原料实发当前不能退回，请核对委外单状态及可退数量。'
     return
@@ -145,6 +175,17 @@ watch([order, () => route.query.raw_return_from], async ([current, stockId]) => 
   form?.scrollIntoView?.({block:'center', behavior:'instant'})
   form?.querySelector<HTMLInputElement>('input[inputmode=decimal]')?.focus({preventScroll:true})
 }, {flush:'post'})
+watch([order, () => route.query.subcontract_record], async ([current, id]) => {
+  if (!current || typeof id !== 'string') return
+  await nextTick()
+  revealRecord(id)
+}, {flush:'post', immediate:true})
+function revealRecord(id: string) {
+  const target = content.value?.querySelector<HTMLElement>(`[data-subcontract-record="${CSS.escape(id)}"]`)
+  if (target instanceof HTMLDetailsElement) target.open = true
+  target?.scrollIntoView?.({block:'center', behavior:'instant'})
+  target?.focus({preventScroll:true})
+}
 onBeforeUnmount(() => { generation++; loadId++ })
 function remember(value?: Pending) {
   pending.value=value
@@ -152,38 +193,87 @@ function remember(value?: Pending) {
 }
 async function submit(path: string, body: Record<string,unknown>) {
   if (!data.value || locked.value) return
-  remember({path, body:JSON.parse(JSON.stringify({...body, factory_id:'huakang-c',request_id:warehouseRequestId(),expected_revision:data.value.revision}))})
-  await retry()
+  const correctionTarget = body.kind === 'VOID' && !data.value.can_correct ? order.value?.id : undefined
+  remember({path, correctionTarget, body:JSON.parse(JSON.stringify({...body, factory_id:'huakang-c',request_id:warehouseRequestId(),expected_revision:data.value.revision}))})
+  await retry(true)
 }
-async function retry() {
+async function retry(firstAttempt = false) {
   const command = pending.value
   if (busy.value || !command || !canRetry.value) return
   const epoch=generation
   busy.value=true; error.value=''; notice.value=''
   try {
+    if (command.correctionTarget) {
+      const submitted = await fabricApprovalsApi.post('SUBCONTRACT', command.correctionTarget, command.body)
+      if (epoch !== generation) return
+      remember(); stage.value = undefined; busy.value = false
+      await router.push(fabricApprovalLink('mine', submitted.approval_id, true))
+      return
+    }
     const result = await subcontractApi.save(command.path,command.body)
     if(epoch !== generation) return
     remember(); create.value=false; editor.value=undefined; stage.value=undefined
+    if (result.approval?.status === 'PENDING' && result.approval.id) {
+      busy.value = false
+      await router.push(fabricApprovalLink('mine', result.approval.id, true))
+      return
+    }
     if (command.path === '/orders' && result.id) selectOrder(result.id)
     else if (result.order_id) selectOrder(result.order_id)
     await load()
     if(epoch !== generation || !data.value) return
-    notice.value = command.body.kind === 'DELIVER_AND_RECEIVE' ? '已登记送货，实收数量已入库。'
-      : command.body.kind === 'DELIVER' ? '已登记到货，可在「点收已到货」办理入库。'
+    notice.value = result.approval?.status === 'PENDING' ? '损耗结案已提交，待审批，欠料继续保留。'
+      : result.status === 'APPROVED' ? '已批准损耗结案。'
+      : result.status === 'RETURNED' ? '损耗审批已退回，请从原单重新核对。'
+      : command.body.kind === 'DELIVER_AND_RECEIVE' ? '已登记送货，实收数量已入库。'
+      : command.body.kind === 'DELIVER' ? '已登记到货，到「加工厂送回」按送货单办理点收。'
+      : command.body.kind === 'RECEIVE' ? '已点收入库，可按回仓批次办理领用。'
+      : command.path === '/orders' ? '委外单已建立，料号和数量已锁定。请在「按单发料」中选卷。'
+      : command.body.kind === 'SEND' ? '已发给加工厂，原料库存已扣减。'
+      : command.body.kind === 'ISSUE' ? '已登记部门领用，回仓库存已扣减。'
       : command.body.kind === 'CLOSE' ? '委外单已结单。' : '已保存。'
     await nextTick()
-    const bar = actionBar.value
-    if (bar && (bar.getBoundingClientRect().top < 130 || bar.getBoundingClientRect().bottom > window.innerHeight)) {
-      bar.scrollIntoView?.({ block:'center', behavior:'instant' })
+    if (result.approval?.id || (result.status && result.id)) {
+      revealRecord((result.approval?.id || result.id)!)
+      return
     }
+    content.value?.querySelector<HTMLElement>('.sub-success')?.scrollIntoView?.({block:'center',behavior:'instant'})
   } catch(e) {
     if(epoch !== generation) return
     const status=(e as { response?: {status:number} }).response?.status
     error.value=getApiErrorMessage(e)
-    if(status && [400,401,403,404,409,422].includes(status)) { remember(); await load() }
+    if (status && ([400, 404, 409, 422].includes(status) || (firstAttempt && [401, 403].includes(status)))) {
+      remember()
+      await load()
+    }
   } finally { if(epoch === generation) busy.value=false }
 }
-function startStage(kind: Stage, target='') { original.value=target; stage.value=kind; error.value=''; notice.value='' }
+function startStage(kind: Stage, target='') {
+  if (locked.value || !data.value?.can_operate) return
+  initiator = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  touched.value=false
+  original.value=target
+  stage.value=kind
+  error.value=''
+  notice.value=''
+}
+function dismissAction() {
+  if (locked.value || (touched.value && !window.confirm('已填写的内容尚未保存，确定关闭吗？'))) return
+  stage.value=undefined
+  error.value=''
+}
+function restoreActionFocus(event: Event) {
+  event.preventDefault()
+  if (initiator?.isConnected) initiator.focus({preventScroll:true})
+}
+function focusAction(event: Event) {
+  const form = actionForm.value?.$el as HTMLFormElement | undefined
+  const first = form?.querySelector<HTMLInputElement | HTMLSelectElement>('select:not(:disabled),input:not(:disabled)')
+  if (!first) return
+  event.preventDefault()
+  first.focus({preventScroll:true})
+  if (first instanceof HTMLInputElement && first.inputMode === 'decimal') first.select()
+}
 function editProcessor(p?: Processor) {
   if(locked.value) return
   editor.value=p ? {...p, processes:[...p.processes]} : {id:'',code:'',name:'',phone:'',contact:'',active:true,processes:[]}
@@ -195,23 +285,18 @@ function saveProcessor() {
 function fullyReceived(outputs: SubOrder['outputs']) {
   return outputs.length > 0 && outputs.every(p => Number(p.outstanding) === 0 && Number(p.uncounted) === 0)
 }
-function isFinished(order: SubOrder) {
-  return Boolean(order.closure) || fullyReceived(order.outputs)
+function orderCategory(order: SubOrder) {
+  if (order.closure) return '已结单'
+  return fullyReceived(order.outputs) ? '已收齐' : '进行中'
 }
 function orderState(outputs: SubOrder['outputs']) {
   return fullyReceived(outputs) ? '已收齐' : outputs.some(p => Number(p.received) > 0) ? '部分回仓' : '待回仓'
 }
-async function revealFinished() {
-  showFinished.value = true
-  await nextTick()
-  const toggle = finishedToggle.value?.$el as HTMLButtonElement | undefined
-  toggle?.focus()
-}
 </script>
 <template>
-  <section class="fabric-subcontract" :aria-label="mode === 'orders' ? '布料仓委外加工' : '加工厂资料'">
+  <section ref="content" class="fabric-subcontract" :aria-label="mode === 'orders' ? '布料仓委外加工' : '加工厂资料'">
     <p v-if="error" class="sub-error" role="alert">{{ error }}</p><p v-if="notice" role="status" class="sub-success">{{ notice }}</p>
-    <div v-if="pending && !busy" class="sub-card" role="status">上次提交结果待核对。<Button v-if="canRetry" variant="outline" @click="retry">按原请求核对</Button></div>
+    <div v-if="pending && !busy" class="sub-card" role="status">上次提交结果待核对。<Button v-if="canRetry" variant="outline" @click="retry()">按原请求核对</Button></div>
     <p v-if="loading && !data" role="status">正在读取布料仓资料…</p>
     <Button v-if="!data && !loading" variant="outline" @click="error=''; load()">重新读取</Button>
     <template v-if="data">
@@ -232,52 +317,99 @@ async function revealFinished() {
       </template>
       <FabricSubcontractOrderForm v-else-if="create" :data="data" :locked="locked" @save="submit" @cancel="close" />
       <template v-else-if="order">
-        <header class="sub-head"><div><small>委外单 · {{ order.closure ? '已结单' : orderState(order.outputs) }}</small><h2>{{ order.process }} · {{ order.processor.name }}</h2><p>{{ order.id }}　交期 {{ order.due_date }}　来源 {{ order.source_no || '手工开单' }}</p><small v-if="order.previous_order_id">前序单 {{ order.previous_order_id }}</small><p v-if="order.closure">结单日期 {{ order.closure.business_date }}　确认人 {{ order.closure.actor }}<template v-if="order.closure.reason">　{{ order.closure.reason }}</template></p></div><Button variant="outline" :disabled="locked" @click="selectOrder('')">返回台账</Button></header>
+        <header class="sub-head sub-detail-head"><div><small>委外单 · {{ order.closure ? '已结单' : orderState(order.outputs) }}</small><h2>{{ order.process }} · {{ order.processor.name }}</h2><p>{{ order.id }}　交期 {{ order.due_date }}　{{ order.requirements ? '工程单' : '来源' }} {{ order.source_no || '手工开单' }}</p><small v-if="order.previous_order_id">前序单 {{ order.previous_order_id }}</small><p v-if="order.closure">结单日期 {{ order.closure.business_date }}　确认人 {{ order.closure.actor }}<template v-if="order.closure.reason">　{{ order.closure.reason }}</template></p></div><Button variant="outline" :disabled="locked" @click="selectOrder('')">返回台账</Button></header>
+        <FabricApprovalBackLink class="sub-detail-return" />
+        <FabricSubcontractFlow :order="order" :data="data" :locked="locked"
+          :restricted-receipt-ids="restrictedReceiptIds" @start="startStage" />
+        <DialogRoot v-if="stage && data.can_operate" :open="true" @update:open="value => { if (!value) dismissAction() }">
+          <DialogPortal>
+            <DialogOverlay class="warehouse-guide-overlay" />
+            <DialogContent class="fabric-receipt-dialog fabric-touch-dialog fabric-entry-receipt sub-entry"
+              @interact-outside.prevent @open-auto-focus="focusAction" @close-auto-focus="restoreActionFocus">
+              <header class="fabric-intake-header">
+                <div><span class="fabric-intake-eyebrow">{{ order.process }} · {{ order.processor.name }}</span>
+                  <DialogTitle>{{ actionTitle }}</DialogTitle>
+                  <DialogDescription>{{ instructions[stage] || order.id }}</DialogDescription>
+                </div>
+                <Button type="button" variant="outline" :disabled="locked" @click="dismissAction">关闭</Button>
+              </header>
+              <div class="fabric-subcontract sub-entry-body" @input="touched = true">
+                <FabricSubcontractActionForm ref="actionForm" :key="order.id+stage+original" :data="data" :order="order"
+                  :stage="stage" :original="original" :locked="locked" @cancel="dismissAction" @save="submit" />
+                <p v-if="error" role="alert" class="sub-error">{{ error }}</p>
+                <div v-if="pending && !busy" role="status" class="sub-retry">保存结果待核对，请勿重复登记。
+                  <Button v-if="canRetry" variant="outline" @click="retry()">按原请求核对</Button>
+                </div>
+              </div>
+            </DialogContent>
+          </DialogPortal>
+        </DialogRoot>
+        <FabricSubcontractLossReview v-if="order.loss_approvals?.length" :approvals="order.loss_approvals"
+          :can-approve="!!data.can_approve_loss" />
+        <details class="sub-trace"><summary>查看整体进度和加工产物</summary>
+        <dl class="sub-order-totals" aria-label="委外当前实物进度">
+          <div v-for="entry in progressSummary" :key="entry.field"><dt>{{ entry.label }}</dt><dd>{{ totalOutput(entry.field) }}</dd></div>
+        </dl>
         <section class="sub-products">
           <h3>加工产物</h3>
           <FabricSubcontractProgress v-for="p in order.outputs" :key="p.id" :order="order" :output="p" :restricted-receipt-ids="restrictedReceiptIds" />
         </section>
-        <div v-if="data.can_operate" ref="actionBar" class="sub-actions" role="group" aria-label="单内操作">
-          <Button v-for="(action, index) in dailyActions" :key="action" :variant="index === 0 ? 'default' : 'outline'" :disabled="locked" @click="startStage(action)">{{ actionLabels[action] }}</Button>
-          <Button v-if="!order.closure" variant="outline" :disabled="locked" @click="startStage('CLOSE')">手动结单</Button>
-          <Button v-if="otherActions.length" variant="ghost" :aria-expanded="moreOpen" :disabled="locked" @click="moreOpen = !moreOpen">其他操作</Button>
-          <div v-if="moreOpen && otherActions.length" class="sub-extra-actions">
-            <Button v-for="action in otherActions" :key="action" variant="outline" :disabled="locked" @click="startStage(action)">{{ actionLabels[action] }}</Button>
-          </div>
-        </div>
-        <FabricSubcontractActionForm v-if="stage && (stage === 'VOID' ? data.can_correct : data.can_operate)" ref="actionForm" :key="order.id+stage+original" :data="data" :order="order" :stage="stage" :original="original" :locked="locked" @cancel="stage=undefined" @save="submit" />
-        <section class="sub-card"><h3>投入原料</h3><p v-if="!order.inputs.length">尚未选入本仓原料。</p><ul v-else><li v-for="b in order.inputs" :key="b.id">{{ b.item_code }} · {{ b.item_name }} · {{ b.location }} {{ b.lot }} {{ b.roll_no }}　计划 {{ fabricQuantity(b.planned) }} {{ b.unit }}，已发 {{ fabricQuantity(b.sent) }} {{ b.unit }}<template v-if="Number(b.returned) > 0">，已退 {{ fabricQuantity(b.returned) }} {{ b.unit }}，净发 {{ fabricQuantity(b.net_sent) }} {{ b.unit }}</template><template v-if="!order.closure && Number(remaining(b.planned, b.net_sent ?? b.sent)) > 0">，当前可发 {{ sendableInputs.find(line => line.batch.id === b.id)?.max ?? '0' }} {{ b.unit }}</template></li></ul></section>
+        </details>
         <section class="sub-card"><h3>单内流水</h3><p v-if="!order.events.length">尚无收发凭证。</p>
-          <ol v-else class="sub-history"><li v-for="e in [...order.events].reverse()" :key="e.id"><div><strong>{{ stageLabels[e.kind] }}<template v-if="e.quantity"> · {{ fabricQuantity(e.quantity) }} {{ e.unit }}</template></strong><small>{{ e.business_date }}　{{ e.actor }}　{{ e.voided ? '已更正' : '' }}</small></div>
+          <ol v-else class="sub-history"><li v-for="e in [...order.events].reverse()" :key="e.id" :data-subcontract-record="e.stock_id || e.id" tabindex="-1"><div><strong>{{ stageLabels[e.kind] }}<template v-if="e.quantity"> · {{ fabricQuantity(e.quantity) }} {{ e.unit }}</template></strong><small>{{ e.business_date }}　{{ e.actor }}　{{ e.voided ? '已更正' : '' }}</small></div>
             <p v-if="e.kind !== 'CLOSE'">{{ e.item_name }}　凭证 {{ e.voucher }}　{{ e.recipient }} {{ e.destination }} {{ e.location || e.batch?.location }} {{ e.lot || e.batch?.lot }} {{ e.roll_no || e.batch?.roll_no }}</p>
             <small v-if="e.kind === 'RAW_RETURN'">原料实发凭证 {{ order.events.find(r=>r.id===e.target_id)?.voucher }}<template v-if="e.legacy"> · 历史退料</template></small>
             <small v-if="e.kind !== 'VOID' && e.kind !== 'CLOSE' && e.reason">原因 {{ e.reason }}</small>
-            <small v-if="e.stock_id">库存凭证 {{ e.stock_id }}</small><small v-if="e.kind==='VOID'">原凭证 {{ order.events.find(r=>r.id===e.target_id)?.voucher }} · {{ e.reason }}</small>
-            <template v-if="e.kind === 'CLOSE'"><small v-for="line in e.shortfalls" :key="line.output_id">{{ line.item_name }} · 结单少回 {{ fabricQuantity(line.quantity) }} {{ line.unit }}</small><small v-if="e.reason">{{ e.reason }}</small></template>
-            <Button v-if="data.can_correct && !e.voided && !['SELECT','VOID','SOURCE'].includes(e.kind) && (!order.closure || e.kind === 'CLOSE' || e.kind === 'ISSUE')" variant="outline" :disabled="locked" @click="startStage('VOID', e.id)">{{ e.kind === 'CLOSE' ? '更正结单' : '更正' }}</Button></li></ol>
+            <small v-if="e.packaging?.length">包装 {{ e.packaging.map(part => part.count + part.kind + ' × ' + part.quantity_per_package + '码').join('、') }}</small>
+            <div v-if="e.stock_id" class="sub-history-links">
+              <RouterLink v-if="e.cutover" :to="{ path: route.path, query: { factory: 'huakang-c', view: 'cutover', cutover_batch: e.cutover.import_id } }">查看切账批次</RouterLink>
+              <RouterLink v-else :to="fabricRecord(e.stock_id)">查看库存凭证</RouterLink>
+              <RouterLink v-if="e.kind === 'RECEIVE' || e.kind === 'RAW_RETURN' || e.kind === 'CUTOVER_RAW_RETURN'" :to="fabricRollStock(e.stock_id)">查看主库存批次</RouterLink>
+              <RouterLink v-if="e.kind === 'REWORK' && e.batch" :to="fabricRollStock(e.batch.id)">查看原回仓批次</RouterLink>
+            </div>
+            <small v-if="e.rework_id"><RouterLink :to="subcontractOrderLink(order.id, order.events.find(row => row.id === e.rework_id)?.stock_id || e.rework_id)">原退修凭证 {{ order.events.find(row => row.id === e.rework_id)?.voucher }}</RouterLink></small>
+            <details v-if="e.attribution" class="sub-history-sources">
+              <summary>{{ e.kind === 'REWORK' ? '随原卷退修的归属' : '原料与客户分摊' }}</summary>
+              <p v-for="share in e.attribution.shares" :key="share.customer_name">{{ fabricCustomerLabel(share.customer_name) }} · {{ fabricQuantity(share.quantity) }} {{ e.unit }}
+                <span v-for="(amount, currency) in share.amounts" :key="currency"> · {{ currency }} {{ Number(amount).toLocaleString('zh-CN', {minimumFractionDigits:2,maximumFractionDigits:2}) }}</span></p>
+              <p v-for="part in e.allocations" :key="part.send_id"><RouterLink :to="fabricRollStock(part.batch_id)">{{ part.item_code }} · 原批次</RouterLink>
+                · 投入 {{ fabricQuantity(part.quantity) }} {{ part.unit }} · 分摊成品 {{ fabricQuantity(part.output_quantity) }} {{ e.unit }}</p>
+              <RouterLink v-for="id in e.attribution.sources" :key="id" :to="fabricRecord(id)">查看原实发 {{ id }}</RouterLink>
+            </details>
+            <small v-if="e.kind==='VOID'">原凭证 {{ order.events.find(r=>r.id===e.target_id)?.voucher }} · {{ e.reason }}</small>
+            <template v-if="e.kind === 'CLOSE'">
+              <small v-for="line in e.shortfalls" :key="line.output_id">{{ line.item_name }} · 结单少回 {{ fabricQuantity(line.quantity) }} {{ line.unit }}</small>
+              <small v-if="e.reason">{{ e.reason }}</small>
+              <div v-if="e.approved_by" class="sub-history-links">
+                <RouterLink :to="fabricRecord(e.id)">查看损耗出库</RouterLink>
+                <RouterLink v-if="e.approval_id && e.approval_id !== 'DIRECT'" :to="fabricApprovalLink('audit', e.approval_id)">查看结案审批</RouterLink>
+              </div>
+            </template>
+            <Button v-if="data.can_operate && !e.voided && !e.cutover && !['SELECT','VOID','SOURCE'].includes(e.kind) && (!order.closure || e.kind === 'CLOSE' || e.kind === 'ISSUE')" variant="outline" :disabled="locked" @click="startStage('VOID', e.id)">{{ data.can_correct ? (e.kind === 'CLOSE' ? '更正结单' : '更正') : '申请更正' }}</Button></li></ol>
         </section>
         <section v-if="order.other_movements.length" class="sub-card"><h3>回仓批次的其他库存流水</h3>
-          <ol class="sub-history"><li v-for="m in [...order.other_movements].reverse()" :key="m.id"><strong>{{ movementLabels[m.kind] }} · {{ fabricQuantity(m.quantity) }} {{ m.unit }}</strong>
-            <small>{{ m.business_date }}　{{ m.actor }}　{{ m.reversed ? '已冲销' : '' }}</small><p>{{ m.item_name }}　{{ m.voucher }}　{{ m.recipient }} {{ m.destination }}</p><small>库存凭证 {{ m.id }}</small></li></ol>
+          <ol class="sub-history"><li v-for="m in [...order.other_movements].reverse()" :key="m.id" :data-subcontract-record="m.id" tabindex="-1"><strong>{{ movementLabels[m.kind] }} · {{ fabricQuantity(m.quantity) }} {{ m.unit }}</strong>
+            <small>{{ m.business_date }}　{{ m.actor }}　{{ m.reversed ? '已冲销' : '' }}</small><p>{{ m.item_name }}　{{ m.voucher }}　{{ m.recipient }} {{ m.destination }}</p><RouterLink :to="fabricRecord(m.id)">查看库存凭证</RouterLink></li></ol>
         </section>
       </template>
       <template v-else>
         <header class="sub-head sub-orders-head">
-          <div class="sub-orders-title"><h2>委外加工</h2><p>布料仓委外单</p></div>
-          <Button ref="finishedToggle" class="sub-finished-toggle" type="button" variant="outline" size="sm"
-            :aria-expanded="showFinished" :aria-controls="resultsId" @click="showFinished = !showFinished">
-            {{ showFinished ? '收起' : '显示' }}已收齐 / 已结单（{{ finishedCount }}）
+          <div class="sub-orders-title"><h2>委外加工</h2><p>{{ openOnly ? '未结案委外单' : '布料仓委外单' }}</p></div>
+          <Button v-if="openOnly" as-child variant="outline" size="sm">
+            <RouterLink :to="{ path: route.path, query: { ...route.query, subcontract_scope: undefined } }">查看全部委外单</RouterLink>
           </Button>
-          <Button v-if="data.can_operate" class="sub-create-order" :disabled="locked" @click="create=true; notice=''">新建委外单</Button>
         </header>
-        <div :id="resultsId">
-          <div v-if="hiddenCount && (term || !visibleOrders.length)" class="sub-hidden-notice" :class="{ 'sub-empty': !visibleOrders.length }">
-            <div role="status">
-              <p v-if="!visibleOrders.length" class="sub-hidden-title">{{ term ? '没有匹配的进行中委外单。' : '当前无进行中委外单。' }}</p>
-              <p>另有 {{ hiddenCount }} 张{{ term ? '匹配的' : '' }}已收齐 / 已结单委外单已隐藏。</p>
-            </div>
-            <Button type="button" variant="outline" size="sm" @click="revealFinished">展开查看</Button>
+        <FabricSubcontractReport :processors="data.processors" />
+        <div v-if="!openOnly || data.can_operate" class="sub-order-toolbar">
+          <div v-if="!openOnly" class="sub-filters" role="group" aria-label="委外单状态">
+            <button v-for="filter in filters" :key="filter" type="button" :aria-controls="resultsId"
+              :aria-pressed="activeFilter === filter" @click="activeFilter = filter">
+              {{ filter }}<span>{{ orderGroups[filter].length }}</span>
+            </button>
           </div>
+          <Button v-if="data.can_operate" class="sub-create-order" :disabled="locked" @click="create=true; notice=''">新建委外单</Button>
+        </div>
+        <div :id="resultsId">
           <ul v-if="visibleOrders.length" class="sub-orders">
             <li v-for="o in visibleOrders" :key="o.id" :data-order-id="o.id">
               <article class="sub-order-group">
@@ -287,7 +419,7 @@ async function revealFinished() {
                     <small>{{ o.id }}</small>
                     <small>交期 {{ o.due_date }}</small>
                     <small v-if="o.customer_name">客户 {{ o.customer_name }}</small>
-                    <span v-if="isFinished(o)" class="sub-finished-label">{{ o.closure ? '已结单' : '已收齐' }}</span>
+                    <span v-if="orderCategory(o) !== '进行中'" class="sub-finished-label">{{ o.closure ? '已结单' : openOnly ? '已收齐 · 待结案' : '已收齐' }}</span>
                   </div>
                   <Button variant="outline" size="sm" :disabled="locked" @click="selectOrder(o.id);notice=''">查看委外单</Button>
                 </header>
@@ -296,7 +428,7 @@ async function revealFinished() {
               </article>
             </li>
           </ul>
-          <p v-else-if="!hiddenCount" class="sub-empty">{{ term ? '没有匹配的委外单。' : '暂无委外单。' }}</p>
+          <p v-else class="sub-empty" role="status">{{ emptyMessage }}</p>
         </div>
       </template>
     </template>

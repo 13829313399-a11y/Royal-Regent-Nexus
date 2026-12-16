@@ -12,8 +12,9 @@ from app.models.material_handover import HandoverDocument, HandoverEvent
 from app.models.warehouse_operations import WarehouseOperation
 from app.services.auth import can
 from app.services.fabric_procurement_parser import number
-from app.services.fabric_receipt_pricing import purchase_price_reference
+from app.services.fabric_receipt_pricing import purchase_price_reference, purchase_receipt_default
 from app.services.fabric_supplier_identity import supplier_aliases
+from app.services.fabric_sources import intake_pricing, price_at_frozen_quota, quota_evidence, source_traits
 from app.services.warehouse_operations import MANUAL_PURCHASE_LINK_KIND
 
 FACTORY = 'huakang-c'
@@ -32,14 +33,14 @@ def reference_key(value):
     return unicodedata.normalize('NFKC', str(value or '')).strip().casefold()
 
 
-def purchase_choice(source, facts, progress, *, can_receive=True, exact=False, quantity_match=False, suggested=False):
+def purchase_choice(source, facts, progress, *, receipt_default=None, can_receive=True, exact=False, quantity_match=False, suggested=False):
     return dict(id=source.id, revision=source.revision,
         receipt_count=progress['receipt_count'], remaining=progress['warehouse_outstanding_quantity'],
-        received=progress['warehouse_received_quantity'], order_no=facts.get('order_no', ''),
+        received=progress['warehouse_received_quantity'], source_type=source_traits(facts)['source_type'], order_no=facts.get('order_no', ''),
         production_no=facts.get('production_no', ''), plan_no=facts.get('plan_no', ''),
         contract_no=facts.get('contract_no', ''), supplier=facts.get('supplier', ''),
         item_code=facts.get('material_code', ''), item_name=facts.get('material_name', ''), unit=facts.get('unit', ''),
-        purchase_price=purchase_price_reference(facts), ordered_quantity=facts.get('ordered_quantity'), customer_name=facts.get('customer_name', ''),
+        receipt_price_default=receipt_default, purchase_price=purchase_price_reference(facts), ordered_quantity=facts.get('ordered_quantity'), customer_name=facts.get('customer_name', ''),
         ordered_quantity_matches=quantity_match, primary_match=exact, suggested=suggested,
         can_receive=can_receive and not progress['receipt_identity_review_required'] and not progress['receipt_quantity_conflict'])
 
@@ -53,6 +54,7 @@ def prepare_purchase_link(source, facts, context, part, reference):
         raise HTTPException(409, '采购来源身份或数量存在冲突，请先核对待收料')
     return dict(source_line_id=source.id, source_revision=source.revision,
         source_facts=facts, prior_received_quantity=progress['prior_received_quantity'],
+        quota_history_estimated=progress['quota_history_estimated'],
         baseline_known=progress['prior_received_quantity'] is not None,
         chase_reference=(context or {}).get('chase_reference'), starting_chase_quantity=progress['starting_chase_quantity'],
         chase_resolution=progress['chase_resolution'], delivery_reference=reference,
@@ -120,6 +122,7 @@ def source_choices(db, actor, row, *, line_id=None):
                                                        known_system_ids=known_system_ids)
         match_status[line.id] = status
         result[line.id] = [purchase_choice(source, facts, receipt_progress(facts, context.get(source.id)),
+            receipt_default=purchase_receipt_default(facts, context.get(source.id), source.revision) if can_link else None,
             can_receive=can_link, exact=exact, quantity_match=quantity_match, suggested=exact and matched == 1)
             for source, facts, exact, quantity_match in ranked
         ]
@@ -139,7 +142,7 @@ def prepare_links(db, actor, row, data, selections):
     supplier_id = supplier_identity(db, row, data.model_dump(mode='json'))
     context = receipt_context(db)
     lines = {line.id: line for line in data.lines}
-    totals, reasons, limits = defaultdict(Decimal), defaultdict(list), {}
+    totals, occupied, reasons, limits = defaultdict(Decimal), defaultdict(Decimal), defaultdict(list), {}
     source_per_line = {}
     results = []
     for part in selections:
@@ -169,11 +172,24 @@ def prepare_links(db, actor, row, data, selections):
         if part.purchase_source_id not in choices:
             raise HTTPException(422, '采购来源不存在、已撤销，或供应商、物料编码和单位不一致')
         source, facts = choices[part.purchase_source_id]
-        link, outstanding = prepare_purchase_link(source, facts, context.get(source.id), part, data.source_no)
-        totals[source.id] += quantity(part.quantity, '本次数量')
+        current = context.get(source.id) or {}
+        link, outstanding = prepare_purchase_link(source, facts, current, part, data.source_no)
+        amount = quantity(part.quantity, '本次数量')
+        kind = source_traits(facts)['source_type']
+        reference = dict(unit_price=line.unit_price, price_unit=line.price_unit, currency=line.currency) if kind == 'CUSTOMER' else {}
+        pricing = intake_pricing(amount, facts, reference, current, source.revision)
+        if kind == 'PURCHASE' and not pricing:
+            # Keep the supplier quote in the original snapshot, never as a substitute cost.
+            pricing = {'awaiting_purchase_price': True}
+        link['order_basis'] = quota_evidence(facts, source.revision, current.get('quota_occupied', Decimal(0)) + occupied[source.id], amount, pricing)
+        link['order_basis'].update(history_estimated=link['quota_history_estimated'], prior_delivery_reference=link['prior_received_quantity'])
+        if kind != 'CUSTOMER' and pricing.get('unit_price'):
+            pricing = price_at_frozen_quota(pricing, link['order_basis'])
+        occupied[source.id] += Decimal(link['order_basis']['occupied_quantity'])
+        totals[source.id] += amount
         reasons[source.id].append(part.difference_reason)
         limits[source.id] = valid_reference(outstanding)
-        results.append({'procurement_receipt': link})
+        results.append({'procurement_receipt': link, **pricing})
     for identifier, total in totals.items():
         if limits[identifier] is not None and total > limits[identifier] and not all(reasons[identifier]):
             raise HTTPException(422, '本次合计实收超过采购待收数量，请填写超收说明')
@@ -200,16 +216,34 @@ def purchase_attributions(db, *, through=None):
     for raw in (raw for stream in streams for raw in db.scalars(stream)):
         event = json.loads(raw)
         for identifier in event['operation_ids']:
-            result[identifier] = event['procurement_receipt']
+            link = dict(event['procurement_receipt'])
+            basis = (event.get('order_bases') or {}).get(identifier)
+            pricing = (event.get('receipt_prices') or {}).get(identifier)
+            if basis is not None:
+                link['order_basis'] = basis
+            if pricing is not None:
+                link['receipt_pricing'] = pricing
+            if valuation := (event.get('valuation_segments') or {}).get(identifier):
+                link['valuation_segments'] = valuation
+            result[identifier] = link
     return result
 
 
-def apply_purchase_attribution(entry, links, *, include_customer=True):
+def apply_purchase_attribution(entry, links, *, active_for_date=True):
     body = entry['data']
     if entry['kind'] == 'RECEIPT' and not body.get('procurement_receipt') and (link := links.get(entry['id'])):
-        body['procurement_receipt'] = link
-        if include_customer:
+        if active_for_date:
+            body['procurement_receipt'] = link
+            body.update(link.get('receipt_pricing') or {})
+            if link.get('valuation_segments'):
+                body['valuation_segments'] = dict(link['valuation_segments'])
             body['customer_name'] = (link.get('source_facts', {}).get('customer_name') or '').strip()
+        else:
+            source_facts = {field: value for field, value in link.get('source_facts', {}).items()
+                            if field not in {'source_type', 'usage'}}
+            body['procurement_receipt'] = {field: value for field, value in link.items()
+                if field not in {'receipt_pricing', 'order_basis', 'valuation_segments'}}
+            body['procurement_receipt']['source_facts'] = source_facts
 
 
 def linked_operations(db):
@@ -227,6 +261,51 @@ def linked_operations(db):
         if link := body.get('procurement_receipt') or links.get(row.id):
             receipts.append((row, body, link, row.id in reversed_ids))
     return receipts
+
+
+def delivery_documents(db, source_id, facts):
+    from app.models.fabric_receiving import FabricReceipt
+    from app.services.fabric_receipt_corrections import PREFIX
+    from app.services.material_handover_receipts import receipt_links
+    if not inspect(db.connection()).has_table(HandoverDocument.__tablename__):
+        return []
+    ids = {body.get('handover_document_id') for _, body, link, _ in linked_operations(db) if link['source_line_id'] == source_id}
+    links = receipt_links(db)
+    if links and inspect(db.connection()).has_table(FabricReceipt.__tablename__):
+        receipts = db.scalars(select(FabricReceipt.id).where(
+            FabricReceipt.factory_id == FACTORY, FabricReceipt.source_line_id == source_id))
+        ids.update(links.get(PREFIX + identifier, {}).get('document_id') for identifier in receipts)
+    ref_fields = ('delivery_note_no', 'source_document_no')
+    refs = {reference_key(facts.get(field)) for field in ref_fields} - {''}
+    external_id = reference_key(facts.get('source_line_id'))
+    upstream, by_reference = defaultdict(set), defaultdict(set)
+    source_query = select(FabricProcurementLine.id, FabricProcurementLine.payload_json).where(
+        FabricProcurementLine.factory_id == FACTORY, FabricProcurementLine.material_code == facts['material_code'],
+        FabricProcurementLine.status != 'WITHDRAWN')
+    for identifier, raw in db.execute(source_query):
+        item = json.loads(raw)
+        if item.get('unit') != facts['unit'] or reference_key(item.get('supplier')) != reference_key(facts.get('supplier')):
+            continue
+        if detail_id := reference_key(item.get('source_line_id')):
+            upstream[detail_id].add(identifier)
+        for field in ref_fields:
+            if reference := reference_key(item.get(field)):
+                by_reference[reference].add(identifier)
+    result = []
+    query = select(HandoverDocument).where(HandoverDocument.factory_id == FACTORY, HandoverDocument.status == 'CONFIRMED')
+    for row in db.scalars(query.execution_options(yield_per=100)):
+        data = json.loads(row.data_json)
+        if data.get('kind') != 'DELIVERY':
+            continue
+        matching_lines = [line for line in data.get('lines', []) if line.get('item_code') == facts['material_code'] and line.get('unit') == facts['unit']]
+        detail_ids = [reference_key(line.get('purchase_detail_id')) for line in matching_lines]
+        exact = source_id in detail_ids or (external_id and external_id in detail_ids and upstream[external_id] == {source_id})
+        same_party = reference_key(data.get('counterparty')) == reference_key(facts.get('supplier'))
+        reference = reference_key(data.get('source_no'))
+        unassigned = bool(matching_lines) and not any(detail_ids)
+        if row.id in ids or (same_party and (exact or (unassigned and reference in refs and by_reference[reference] == {source_id}))):
+            result.append({"id": row.id, "source_no": data['source_no']})
+    return sorted(result, key=lambda item: (item['source_no'], item['id']))
 
 
 def guard_manual_delivery(db, reference, item_code, unit, counterparty, *, source_id=None, operation=None, entries=None):

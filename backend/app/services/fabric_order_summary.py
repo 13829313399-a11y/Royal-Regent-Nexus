@@ -66,6 +66,20 @@ def collect(receipts, entries, stock):
             label = '委外回仓'
         q = Decimal(value)
         change = -q if mode == 'OUTBOUND' else q
+        # A reversal points back to the actual movement, not another receipt with the same paper number.
+        if receipt_id := batch.get('receipt_record_id'):
+            info['receipt_record_id'] = receipt_id
+            if batch.get('packaging_group_id') or batch.get('has_packaging'):
+                info['packaging_receipt_id'] = receipt_id
+                if receipt_id in reversed_purchases or origin.get('reversed'):
+                    info['packaging_reversed'] = True
+                if group_id := batch.get('packaging_group_id'):
+                    info['packaging_group_id'] = group_id
+        if batch.get('id') in stock:
+            info['stock_batch_id'] = batch['id']
+        movement = entries.get(body.get('original_id')) if entry['kind'] == 'CORRECTION' else entry
+        if movement and movement['kind'] == 'ISSUE':
+            info['issue_id'] = movement['id']
         events.append(dict(**info, id=entry['id'], date=entry['business_date'], mode=mode, label=label,
             quantity=operations.text(q), stock_change=operations.text(change), moved_quantity=moved,
             source_no=body.get('source_no') or entry['id'], original_id=body.get('original_id', ''),
@@ -88,12 +102,19 @@ def collect(receipts, entries, stock):
         else:
             add(entry, batch, 'ADJUSTMENT', -quantity if reverse else quantity, '退料冲销' if reverse else '车间退料')
 
+    packaged_purchase_ids = set()
+    reversed_purchases = {row['data']['procurement_original_receipt_id'] for row in entries.values()
+                          if row['kind'] == 'CORRECTION' and row['data'].get('procurement_original_receipt_id')}
     # Original receipt headers are counted once even if stored in multiple rolls/bins.
     for receipt in receipts:
         facts, payload = json.loads(receipt.source_json), json.loads(receipt.payload_json)
+        if payload.get('packaging'):
+            packaged_purchase_ids.add(receipt.id)
         batch = dict(item_code=facts.get('material_code', ''), item_name=facts.get('material_name', ''), unit=receipt.unit,
-            procurement_receipt=dict(source_line_id=receipt.source_line_id, source_facts=facts))
+            procurement_receipt=dict(source_line_id=receipt.source_line_id, source_facts=facts),
+            receipt_record_id=receipt.id, has_packaging=receipt.id in packaged_purchase_ids)
         add(dict(id=receipt.id, business_date=receipt.receipt_date, actor_name=receipt.actor_name,
+            kind='RECEIPT', reversed=receipt.id in reversed_purchases,
             data=dict(source_no=payload.get('delivery_reference', receipt.delivery_reference))), batch, 'INBOUND', receipt.quantity, '采购实收入库')
     for entry in entries.values():
         body, kind = entry['data'], entry['kind']
@@ -122,7 +143,8 @@ def collect(receipts, entries, stock):
                 original = next(row for row in receipts if row.id == body['procurement_original_receipt_id'])
                 facts = json.loads(original.source_json)
                 batch = dict(item_code=facts.get('material_code', ''), item_name=facts.get('material_name', ''), unit=original.unit,
-                    procurement_receipt=dict(source_line_id=original.source_line_id, source_facts=facts))
+                    procurement_receipt=dict(source_line_id=original.source_line_id, source_facts=facts),
+                    receipt_record_id=original.id, has_packaging=original.id in packaged_purchase_ids)
                 add(entry, batch, 'INBOUND', str(-Decimal(body['quantity'])), '整单入库冲销')
             else:
                 original = entries.get(body.get('original_id'))

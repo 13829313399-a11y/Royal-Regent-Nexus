@@ -10,6 +10,7 @@ class MasterFields(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     category: Literal["", "FABRIC", "ACCESSORY", "THREAD"] = ""
     unit: str = Field(default="", max_length=32)
+    spools_per_unit: str = Field(default="", pattern=r"^(?:[1-9][0-9]{0,5})?$")
     old_code: str = Field(default="", max_length=128)
     spec: str = Field(default="", max_length=255)
     color: str = Field(default="", max_length=128)

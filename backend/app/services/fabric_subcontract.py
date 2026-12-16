@@ -2,7 +2,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal
-from uuid import uuid4, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
@@ -11,13 +11,15 @@ from app.core.time import business_now
 from app.models.warehouse_operations import WarehouseOperation
 from app.schemas.fabric_subcontract import Action, Order, Processor
 from app.schemas.warehouse_operations import WarehouseDocumentRequest
-from app.services import fabric_master, warehouse_operations as wh
+from app.services import fabric_master, fabric_roll_issues as approvals, warehouse_operations as wh
+from app.services import fabric_subcontract_attribution as allocation
 from app.services.transaction_lock import lock_transaction
 
 SOURCE = 'FABRIC_SUBCONTRACT'
 PROCESSOR, ORDER, ACTION = 'SUB_PROCESSOR', 'SUB_ORDER', 'SUB_ACTION'
 ENGINEERING = {'电绣', '丝印'}
 ZERO = Decimal(0)
+LOSS_APPROVAL = 'SUBCONTRACT_LOSS'
 
 
 def require(condition, detail, status=422):
@@ -32,7 +34,7 @@ def materials(db):
             data = fabric_master.record_data(row)['data']
             if data.get('category') and data.get('unit'):
                 result[row.id] = dict(id=row.id, item_code=row.code, item_name=row.name,
-                                      material_category=data['category'], unit=data['unit'])
+                                      material_category=data['category'], unit=data['unit'], revision=row.revision)
     return result
 
 
@@ -42,12 +44,39 @@ def indexed(entries, kind, key):
 
 def batch_info(batch):
     return {k: batch.get(k, '') for k in ('id', 'item_code', 'item_name', 'unit', 'material_category',
-                                           'location', 'location_id', 'lot', 'roll_no')}
+                                           'location', 'location_id', 'lot', 'roll_no', 'customer_name')}
 
 
 def usable(batch, places):
     return (batch.get('location_id') in places and batch['quality_status'] not in {'REJECTED', 'HOLD'}
             and Decimal(batch['quantity']) > 0)
+
+
+def loss_index(entries):
+    decisions = {row['data']['approval_id']: row for row in entries.values() if row['kind'] == approvals.DECISION}
+    requests = {}
+    for row in entries.values():
+        body = row['data']
+        if row['kind'] != approvals.APPROVAL or body.get('approval_type') != LOSS_APPROVAL:
+            continue
+        decision = decisions.get(row['id'])
+        decided = decision['data'] if decision else {}
+        requests[row['id']] = dict(id=row['id'], order_id=body['order_id'],
+            status=decided.get('status', 'PENDING'), business_date=body['proposed']['business_date'],
+            submitted_at=row['occurred_at'], submitted_by=row['actor_name'], reason=body['proposed']['reason'],
+            shortfalls=body['proposed']['shortfalls'], raw_loss=body['proposed']['raw_loss'],
+            rework_loss=body['proposed']['rework_loss'], decision_note=decided.get('reason', ''),
+            closure_id=decided.get('closure_id', ''), decided_by=decision['actor_name'] if decision else '',
+            decided_at=decision['occurred_at'] if decision else '')
+    return requests
+
+
+def has_loss(facts):
+    return bool(facts['shortfalls'] or facts.get('raw_loss') or facts.get('rework_loss'))
+
+
+def close_basis(entries, order_id):
+    return [row['id'] for row in entries.values() if row['kind'] == ACTION and row['data']['order_id'] == order_id]
 
 
 @dataclass
@@ -56,6 +85,7 @@ class OrderRecords:
     legacy_returns: list = field(default_factory=list)
     movements: list = field(default_factory=list)
     batches: list = field(default_factory=list)
+    loss_requests: list = field(default_factory=list)
 
 
 def group_order_records(entries, stock):
@@ -73,6 +103,8 @@ def group_order_records(entries, stock):
                 receipts[body['stock_id']].add(order_id)
         elif entry['kind'] in {'ISSUE', 'TRANSFER', 'RETURN', 'CORRECTION'}:
             movements.append(entry)
+    for approval in loss_index(entries).values():
+        groups[approval['order_id']].loss_requests.append(approval)
 
     # Stock postings can precede their order voucher. Resolve ownership after all vouchers are known.
     for entry in movements:
@@ -127,6 +159,9 @@ def detail(order, entries, stock, places, records):
     for r in active:
         if r['kind'] == 'SELECT':
             inputs[r['batch']['id']] = {**r['batch'], 'planned': r['quantity']}
+        elif order.get('requirements') and r['kind'] == 'SEND':
+            # Batches are actuals. The immutable material plan lives on the order.
+            inputs.setdefault(r['target_id'], {**r['batch'], 'planned': '0'})
     def total(kind, key, field='target_id'):
         return sum((Decimal(r['quantity']) for r in active if r['kind'] == kind and r.get(field) == key), ZERO)
     for line in inputs.values():
@@ -135,8 +170,18 @@ def detail(order, entries, stock, places, records):
         line['sent'] = wh.text(total('SEND', line['id']))
         returned = sum((Decimal(entries[r['stock_id']]['returned_quantity']) for r in active
                         if r['kind'] == 'SEND' and r['target_id'] == line['id']), ZERO)
+        returned += total('CUTOVER_RAW_RETURN', line['id'], 'cutover_input')
         line['returned'] = wh.text(returned)
         line['net_sent'] = wh.text(Decimal(line['sent']) - returned)
+        if order.get('requirements'):
+            line['planned'] = line['sent']
+    if order.get('requirements'):
+        totals = defaultdict(Decimal)
+        for line in inputs.values():
+            totals[material_key(line)] += Decimal(line['net_sent'])
+        order = {**order, 'requirements': [
+            {**line, 'net_sent': wh.text(totals[material_key(line)])} for line in order['requirements']
+        ]}
     receipts = {r['stock_id']: r['output_id'] for r in active if r['kind'] == 'RECEIVE'}
     linked_stock = {r['stock_id'] for r in rows if r.get('stock_id')}
     other_movements = []
@@ -180,17 +225,35 @@ def detail(order, entries, stock, places, records):
                         'available': wh.text(sum((Decimal(b['available']) for b in batches if b['output_id'] == key), ZERO))})
     for row in rows:
         row['voided'] = row['id'] in voided
+    allocatable = {row['id'] for row in allocation.eligible_sends(rows, entries, '9999-12-31')} if order['process'] == '贴合' else set()
+    for row in rows:
         if row['kind'] == 'DELIVER':
             row['remaining'] = wh.text(Decimal(row['quantity']) - total('RECEIVE', row['id']))
         elif row['kind'] == 'SEND':
-            unreturned = Decimal(row['quantity']) - Decimal(entries[row['stock_id']]['returned_quantity'])
+            unreturned = (Decimal(row['quantity']) - Decimal(entries[row['stock_id']]['returned_quantity'])
+                          - total('CUTOVER_RAW_RETURN', row['id']))
             row['returnable'] = wh.text(unreturned)
             row['remaining'] = wh.text(max(ZERO, unreturned - total('SIGN', row['id'])))
+            if row.get('cutover'):
+                physical = Decimal(row['batch']['cutover_raw_outside']) - total('CUTOVER_RAW_RETURN', row['id'])
+                row['returnable'] = wh.text(max(ZERO, min(unreturned, physical)))
+                row['remaining'] = '0'
+            if row['id'] in allocatable:
+                source, (available, _, _) = allocation.raw_capacity({'events': rows}, row, entries, '9999-12-31')
+                row['raw_source'] = source
+                row['unallocated'] = wh.text(max(ZERO, available))
+                if row.get('cutover'):
+                    row['returnable'] = wh.text(min(Decimal(row['returnable']), max(ZERO, available)))
+        elif row['kind'] == 'REWORK' and not row['voided']:
+            row['remaining'] = wh.text(allocation.rework_available({'events': rows}, row, '9999-12-31'))
     source_no = next((r['voucher'] for r in reversed(rows) if r['kind'] == 'SOURCE'), order['source_no'])
-    customers = {line['customer_name'] for line in inputs.values() if Decimal(line['net_sent']) > 0}
+    customers = {entry['batch_snapshot'].get('customer_name', '') for row in active if row['kind'] == 'SEND'
+                 for entry in (entries[row['stock_id']],)
+                 if Decimal(row['quantity']) > Decimal(entry['returned_quantity'])}
     customer = next(iter(customers)) if len(customers) == 1 else ''
     return {**order, 'source_no': source_no, 'customer_name': customer, 'inputs': list(inputs.values()), 'outputs': outputs, 'batches': batches, 'events': rows,
-            'rework_batches': rework_batches, 'other_movements': other_movements, 'closure': closure}
+            'rework_batches': rework_batches, 'other_movements': other_movements, 'closure': closure,
+            'loss_approvals': records.loss_requests}
 
 
 def workspace(db):
@@ -204,6 +267,40 @@ def workspace(db):
                 processors=list(indexed(entries, PROCESSOR, 'id').values()), materials=list(materials(db).values()),
                 stock=[{**batch_info(b), 'available': b['quantity']} for b in stock.values() if usable(b, places)],
                 locations=locations, orders=[detail(o, entries, stock, places, records[o['id']]) for o in reversed(orders.values())])
+
+
+def pending_summary(db, stock, entries, day):
+    places = {row['id'] for row in wh.locations.catalog(db, 'fabric')}
+    records = group_order_records(entries, stock)
+    pending = []
+
+    def quantities(outputs, field):
+        totals = defaultdict(Decimal)
+        for line in outputs:
+            quantity = Decimal(line[field])
+            if quantity > 0:
+                totals[line['unit']] += quantity
+        return [dict(unit=unit, quantity=wh.text(quantity)) for unit, quantity in sorted(totals.items())]
+
+    for order in indexed(entries, ORDER, 'id').values():
+        current = detail(order, entries, stock, places, records[order['id']])
+        if current['closure']:
+            continue
+        outputs = current['outputs']
+        undelivered = quantities(outputs, 'undelivered')
+        waiting = quantities(outputs, 'uncounted')
+        sent = any(Decimal(line['net_sent']) > 0 for line in current['inputs'])
+        outside = bool(undelivered and (sent or any(
+            Decimal(line['delivered']) > 0 or Decimal(line['reworked']) > 0 for line in outputs)))
+        pending.append(dict(id=order['id'], source_no=current['source_no'],
+            processor=order['processor']['name'], process=order['process'], due_date=order['due_date'],
+            outside=outside, late=outside and order['due_date'] < day, waiting=waiting,
+            outstanding=quantities(outputs, 'outstanding'), undelivered=undelivered if outside else [],
+            loss_pending=any(item['status'] == 'PENDING' for item in current['loss_approvals'])))
+    pending.sort(key=lambda row: (not row['late'], not row['waiting'], row['due_date'], row['id']))
+    return dict(total=len(pending), outside=sum(row['outside'] for row in pending),
+                late=sum(row['late'] for row in pending), waiting=sum(bool(row['waiting']) for row in pending),
+                items=pending[:3])
 
 
 def processor_catalog(db):
@@ -230,10 +327,8 @@ def save_processor(payload, entries):
             'id': payload.id or 'JG-' + uuid4().hex[:16]}
 
 
-def plan_batch(stock, places, key, qty):
-    batch = stock.get(key)
-    require(batch and usable(batch, places), '请选择有可用库存的原料批次', 409)
-    return {**batch_info(batch), 'planned': wh.text(wh.quantity(qty, '计划投入'))}
+def material_key(row):
+    return row['item_code'], row['unit'], row['material_category']
 
 
 def open_order(db, payload, stock, entries, places):
@@ -243,15 +338,26 @@ def open_order(db, payload, stock, entries, places):
     require(payload.due_date >= payload.business_date, '交期不能早于开单日期')
     if payload.previous_order_id:
         require(payload.previous_order_id in indexed(entries, ORDER, 'id'), '前序委外单不属于本仓', 404)
+    require(payload.source_no, '请填写工程单号，按工程单登记加工需求和用料')
+    # Keep the old schema readable for exact retries, never open new batch-based plans.
+    require(payload.requirements and not payload.inputs, '请按工程单登记用料和数量，发料时再选择库存卷')
     catalog = materials(db)
+    for line in [*payload.requirements, *payload.outputs]:
+        require(line.id in catalog and line.revision == catalog[line.id]['revision'],
+                '物料资料已变化，请刷新并重新核对工程单上的料号、名称和单位', 409)
+    requirements = []
+    for line in payload.requirements or []:
+        requirements.append({**catalog[line.id], 'planned': wh.text(wh.quantity(line.quantity, '工程用量'))})
+    require(len({r['item_code'] for r in requirements}) == len(requirements), '请合并同料号工程用量')
     outputs = []
     for line in payload.outputs:
-        require(line.id in catalog, '计划产物须选用已启用且具有分类和单位的物料')
         outputs.append({**catalog[line.id], 'planned': wh.text(wh.quantity(line.quantity, '应回数量'))})
+    if payload.process == '捆条':
+        require(all(line['unit'] == '码' for line in outputs + requirements), '捆条原料和产物的主账单位须为码')
     return dict(id='WW-' + uuid4().hex[:16].upper(), process=payload.process, processor=processor,
                 warehouse='fabric', business_date=payload.business_date.isoformat(), due_date=payload.due_date.isoformat(),
                 source_no=payload.source_no, customer_name='', previous_order_id=payload.previous_order_id, outputs=outputs,
-                inputs=[plan_batch(stock, places, line.id, line.quantity) for line in payload.inputs])
+                trace_attribution=payload.process == '贴合', inputs=[], requirements=requirements)
 
 
 def safe_allowance(rows, day, current, changes):
@@ -274,6 +380,15 @@ def safe_allowance(rows, day, current, changes):
 
 
 def raw_allowance(view, line, day):
+    if view.get('requirements'):
+        key = material_key(line)
+        plan = next((p for p in view['requirements'] if material_key(p) == key), None)
+        require(plan, '该卷料号、分类或单位与工程用料不符', 409)
+        # Include every roll and voided event for backdated checks across the material.
+        sends = [r for r in view['events'] if r['kind'] == 'SEND' and material_key(r['batch']) == key]
+        changes = {('SEND', r['target_id']): -1 for r in sends}
+        changes.update({('RAW_RETURN', r['id']): 1 for r in sends})
+        return safe_allowance(view['events'], day, Decimal(plan['planned']) - Decimal(plan['net_sent']), changes)
     batch = line['id']
     changes = {('ADD_INPUT', batch): 1, ('SEND', batch): -1, ('SELECT', batch): 1}
     changes.update({('RAW_RETURN', send['id']): 1 for send in view['events']
@@ -318,8 +433,15 @@ def record_action(db, actor, state, payload, order_id, stock, entries, places):
         require(all(day >= r['business_date'] for r in view['events']), '结单日期不能早于本单已登记的业务日期')
         shortfalls = [dict(output_id=line['id'], item_name=line['item_name'], unit=line['unit'],
                           quantity=line['outstanding']) for line in outputs.values() if Decimal(line['outstanding']) > 0]
-        require(not shortfalls or payload.reason, '请填写少回原因，再确认结单')
-        return {**facts, 'shortfalls': shortfalls, 'reason': payload.reason, 'item_name': '', 'unit': '', 'quantity': ''}
+        raw_loss, rework_loss = allocation.loss_evidence(view, entries, day)
+        loss = bool(shortfalls or raw_loss or rework_loss)
+        require(not loss or payload.reason, '请填写少回或余料损耗原因，再确认结单')
+        require(not loss or any(event['kind'] in {'SEND', 'DELIVER'} for event in events.values()),
+                '尚无原料实发或加工厂送达记录，不能登记委外损耗', 409)
+        facts.update(shortfalls=shortfalls, raw_loss=raw_loss, rework_loss=rework_loss,
+                     reason=payload.reason, item_name='', unit='', quantity='')
+        check_period(db, facts, stock, entries)
+        return facts
     if kind == 'SOURCE':
         require(target == order_id and not view['source_no'], '该单已有来源依据，不能覆盖', 409)
         return {**facts, 'item_name':'', 'quantity':'', 'unit':''}
@@ -330,24 +452,19 @@ def record_action(db, actor, state, payload, order_id, stock, entries, places):
                         and (kind != 'RECEIVE' or (r.get('location_id',''), r.get('lot',''), r.get('roll_no','')) ==
                              (payload.location_id, payload.lot, payload.roll_no)) for r in events.values())
         require(kind == 'ADD_INPUT' or not duplicate, '该明细与凭证已登记，请核对原流水；录错请先办理更正', 409)
-    if kind == 'SELECT':
-        require(target not in inputs, '此批次已经在计划中', 409)
-        facts['batch'] = plan_batch(stock, places, target, payload.quantity)
-        facts.update(unit=facts['batch']['unit'], item_name=facts['batch']['item_name'])
-    elif kind == 'ADD_INPUT':
-        line = inputs.get(target)
-        require(line, '只能向本单已选原料批次追加投入')
-        selected = next((r for r in events.values() if r['kind'] == 'SELECT' and r['target_id'] == target), None)
-        require(not selected or day >= selected['business_date'], '追加日期不能早于选入原料日期')
-        facts.update(unit=line['unit'], item_name=line['item_name'], reason=payload.reason)
-    elif kind == 'SEND':
-        line = inputs.get(target)
-        require(line, '请先在委外单上选择原料批次')
-        require(q <= raw_allowance(view, line, day), '超过该原料批次在所选日期的计划待发量', 409)
+    require(kind not in {'SELECT', 'ADD_INPUT'}, '开单后用料和数量已锁定，请按工程单发料', 409)
+    if kind == 'SEND':
+        require(any(Decimal(row['outstanding']) > 0 or Decimal(row['uncounted']) > 0
+                    for row in outputs.values()), '加工产物已收齐，不能继续发料', 409)
+        batch = stock.get(target)
+        require(batch and usable(batch, places), '请选择有可用库存的原料批次', 409)
+        line = batch_info(batch) if view.get('requirements') else inputs.get(target)
+        require(line and material_key(line) == material_key(batch), '请选择本单指定的原料批次', 409)
+        require(q <= raw_allowance(view, line, day), '超过该原料在所选日期的计划待发量', 409)
         facts.update(unit=line['unit'], item_name=line['item_name'], destination=supplier, batch=line)
         posted = dict(kind='ISSUE', batch_id=target, counterparty=supplier, purpose='委外原料实发')
     elif kind == 'SIGN':
-        require(parent and parent['kind'] == 'SEND', '请选本单有效的实发凭证')
+        require(parent and parent['kind'] == 'SEND' and not parent.get('cutover'), '请选本单本系统的有效实发凭证')
         signed = sum((Decimal(e['quantity']) for e in events.values()
                       if e['kind'] == 'SIGN' and e['target_id'] == target), ZERO)
         available = safe_allowance(view['events'], day, Decimal(parent['returnable']) - signed,
@@ -360,6 +477,24 @@ def record_action(db, actor, state, payload, order_id, stock, entries, places):
         facts.update(unit=parent['unit'], item_name=parent['item_name'], location_id=payload.location_id, reason=payload.reason)
         posted = dict(kind='RETURN', original_id=parent['stock_id'], location_id=payload.location_id,
                       lot=parent['batch']['lot'], roll_no=parent['batch']['roll_no'], reason=payload.reason)
+        carried = entries[parent['stock_id']]['kind'] == 'SUB_CUTOVER_RAW'
+        if carried:
+            original = entries[parent['stock_id']]['batch_snapshot']
+            facts.update(kind='CUTOVER_RAW_RETURN', cutover_input=parent['target_id'])
+            metadata.update(original.get('pricing') or {}, subcontract_cutover_input=True,
+                            subcontract_source_ids=[parent['stock_id']])
+            posted = dict(kind='RECEIPT', location_id=payload.location_id, lot=payload.lot,
+                          roll_no=payload.roll_no, counterparty=supplier, reason=payload.reason,
+                          purpose='切账在外原料退回', customer_name=original['customer_name'],
+                          **{key: original[key] for key in ('item_code', 'item_name', 'unit', 'material_category')})
+        if order['process'] == '贴合':
+            source = allocation.raw_take(view, parent, entries, day, q, q)
+            if carried:
+                metadata['valuation_segments'] = {key: source[key] for key in ('priced_quantity', 'free_quantity')}
+            if entries[parent['stock_id']]['data'].get('moved_segments'):
+                metadata['moved_segments'] = {key: source[key] for key in ('priced_quantity', 'free_quantity')}
+            if source.get('input_attribution'):
+                metadata['moved_subcontract_attribution'] = source['input_attribution']
     elif kind == 'DELIVER':
         output = outputs.get(target)
         require(output, '请选本单的计划产物')
@@ -369,6 +504,53 @@ def record_action(db, actor, state, payload, order_id, stock, entries, places):
         require(q <= Decimal(parent['remaining']), '超过该送达批次待点收数量', 409)
         output = outputs[parent['output_id']]
         customer = view['customer_name']
+        received = allocation.receive_attribution(view, payload, output, q, entries, day)
+        facts.update(received)
+        slices = received.get('allocations', [])
+        carried = [part for part in slices if entries[part['stock_issue_id']]['kind'] == 'SUB_CUTOVER_RAW']
+        if carried and len(carried) == len(slices):
+            metadata['subcontract_cutover_input'] = True
+        elif carried:
+            metadata['subcontract_cutover_shares'] = [share for part in carried for share in part['shares']]
+        if received.get('rework_id'):
+            metadata['subcontract_rework_source_id'] = events[received['rework_id']]['stock_id']
+        if view['process'] != '贴合' and received.get('rework_id'):
+            original = entries[events[received['rework_id']]['stock_id']]['batch_snapshot']
+            customer = original.get('customer_name', '')
+            for field in ('stock_policy_history', 'shared_ownership', 'subcontract_source_ids'):
+                if field in original:
+                    metadata[field] = original[field]
+            price = original.get('valuation_override') or original.get('pricing', {})
+            metadata.update({field: price[field] for field in ('unit_price', 'price_unit', 'currency', 'price_basis') if field in price})
+        elif view['process'] != '贴合':
+            sent = {r['stock_id']: entries[r['stock_id']]['batch_snapshot'] for r in events.values()
+                    if r['kind'] == 'SEND' and r['business_date'] <= str(day)
+                    and Decimal(r['quantity']) > Decimal(entries[r['stock_id']]['returned_quantity'])}
+            if sent:
+                owners = {part.get('customer_name', '') for part in sent.values()}
+                customer = next(iter(owners)) if len(owners) == 1 else ''
+                metadata['subcontract_source_ids'] = list(sent)
+                history = {event['id']: event for part in sent.values() for event in part.get('stock_policy_history', [])}
+                if history:
+                    metadata['stock_policy_history'] = list(history.values())
+                if customer == '共用':
+                    metadata['shared_ownership'] = True
+        if attribution := received.get('attribution'):
+            shares = attribution['shares']
+            customer = attribution.get('owner_override') or (allocation.share_owner(shares[0]) if len(shares) == 1 else '')
+            metadata['subcontract_attribution'] = attribution
+            if history := attribution.get('stock_policy_history'):
+                metadata['stock_policy_history'] = history
+            if attribution.get('owner_override'):
+                metadata['shared_ownership'] = True
+            amounts = {}
+            for share in shares:
+                allocation.add_amounts(amounts, share['amounts'])
+            if len(amounts) == 1 and not any(share['unpriced'] for share in shares):
+                currency, amount = next(iter(amounts.items()))
+                metadata.update(currency=currency, price_unit=output['unit'],
+                                unit_price=wh.text(allocation.multiply(amount, Decimal(1), q)),
+                                price_basis='按原实发计价成本结转')
         posted = dict(kind='RECEIPT', item_code=output['item_code'], item_name=output['item_name'], unit=output['unit'],
                       material_category=output['material_category'], location_id=payload.location_id, lot=payload.lot,
                       roll_no=payload.roll_no, counterparty=supplier, purpose='委外产物回仓', customer_name=customer)
@@ -392,8 +574,11 @@ def record_action(db, actor, state, payload, order_id, stock, entries, places):
     elif kind == 'VOID':
         require(parent and parent['kind'] not in {'VOID', 'SELECT', 'SOURCE'}, '请选本单可更正的有效凭证', 409)
         require(payload.reason, '请填写更正原因')
+        require(not parent.get('cutover'), '切账承接凭证保留原始依据，请核对后续实际凭证', 409)
         require(not any(r['target_id'] == target and r['kind'] != 'VOID' for r in events.values()),
                 '此凭证已有后续业务，请先核对并更正后续凭证', 409)
+        require(not any(r.get('rework_id') == target or any(part['send_id'] == target for part in r.get('allocations', []))
+                        for r in events.values()), '已有回仓分摊或回修关联，须先更正后续回仓', 409)
         if parent['kind'] in {'ADD_INPUT', 'RAW_RETURN', 'REWORK'}:
             amount = Decimal(parent['quantity'])
             require(payload.quantity is None or wh.quantity(payload.quantity, '更正数量') == amount, '仅支持整笔冲销')
@@ -409,15 +594,34 @@ def record_action(db, actor, state, payload, order_id, stock, entries, places):
             posted = dict(kind='CORRECTION', original_id=parent['stock_id'], reason=payload.reason)
     if output:
         facts.update(output_id=output['id'], item_name=output['item_name'], unit=output['unit'])
+    if payload.packaging and kind in {'SEND', 'RECEIVE'}:
+        require(order['process'] == '捆条' and facts['unit'] == '码', '包装明细仅供按码收发的捆条交接')
+        facts['packaging'] = [part.model_dump(mode='json') for part in payload.packaging]
     if posted:
         body = WarehouseDocumentRequest(factory_id=wh.FACTORY, request_id=uuid5(payload.request_id, 'stock'),
             expected_revision=payload.expected_revision, business_date=payload.business_date, source_system=SOURCE,
             source_no=payload.voucher, source_line=str(payload.request_id), quantity=facts['quantity'], **posted)
-        recorded = wh.post(db, actor, 'fabric', body, _state=state, _commit=False, _metadata=metadata)
+        recorded = wh.post(db, actor, 'fabric', body, _state=state, _commit=False, _metadata=metadata, _rollback=False)
         facts['stock_id'] = recorded['id']
+        if kind == 'SEND' and order['process'] == '贴合':
+            facts['raw_source'] = allocation.freeze_send({**recorded, 'batch_snapshot': stock[target]})
+        if kind == 'REWORK' and recorded['data'].get('moved_subcontract_attribution'):
+            facts['attribution'] = recorded['data']['moved_subcontract_attribution']
+            if stock[target].get('shared_ownership'):
+                facts['attribution'] = {**facts['attribution'], 'owner_override': '共用'}
+            if history := stock[target].get('stock_policy_history'):
+                facts['attribution'] = {**facts['attribution'], 'stock_policy_history': history}
         if kind in {'RECEIVE', 'RAW_RETURN'}:
             facts['location'] = recorded['data']['location']
+    if kind == 'VOID':
+        check_period(db, facts, stock, entries)
     return facts
+
+
+def check_period(db, facts, stock, entries):
+    from app.services import fabric_periods
+    candidate = dict(kind=ACTION, data=facts, business_date=facts['business_date'])
+    facts['accounting_month'] = fabric_periods.assign(fabric_periods.load(db), candidate, stock, entries, writing=True)
 
 
 def append_entry(db, actor, kind, facts, day, now, sequence, request_id, signature):
@@ -429,7 +633,73 @@ def append_entry(db, actor, kind, facts, day, now, sequence, request_id, signatu
     return row
 
 
-def execute(db, actor, payload, order_id=''):
+def submit_loss(db, actor, state, entries, payload, result, signature):
+    body = dict(approval_type=LOSS_APPROVAL, order_id=result['order_id'], submitted_actor_id=actor.id,
+                command=payload.model_dump(mode='json'), proposed=result, basis=close_basis(entries, result['order_id']))
+    row = approvals.append(db, actor, state, entries, approvals.APPROVAL, payload.request_id, signature, body)
+    entries[row['id']] = row
+    return {**result, 'approval': loss_index(entries)[row['id']]}
+
+
+def approve_loss(db, actor, order_id, approval_id, decision):
+    wh.ensure_schema(db)
+    try:
+        state = wh.procurement.lock_factory(db)
+        stock, entries = wh.projection(db, 'fabric')
+        current = loss_index(entries).get(approval_id)
+        require(current and current['order_id'] == order_id, '找不到本张委外单的损耗审批', 404)
+        reviewer = approvals.current_actor(db, actor.id)
+        require(reviewer and approvals.can_approve(reviewer), '无布料仓损耗结案审批权限', 403)
+        if approvals.prior_decision(db, entries, approval_id, reviewer):
+            db.rollback()
+            return current
+        proposed = entries[approval_id]['data']
+        status, note, closure_id = 'RETURNED', decision.reason, ''
+        if decision.decision == 'RETURN':
+            require(note, '请填写退回原因')
+        else:
+            submitted = approvals.current_actor(db, proposed['submitted_actor_id'])
+            if not submitted or not approvals.can_operate(submitted):
+                note = '提审人的发料权限已变化，请由原单重新提交'
+            elif close_basis(entries, order_id) != proposed['basis']:
+                note = '原单收发、返工或欠料已变化，请从原委外单重新核对'
+            else:
+                command = Action(**{**proposed['command'], 'expected_revision': approvals.revision(entries),
+                                    'approval_action': None})
+                places = {p['id'] for p in wh.locations.catalog(db, 'fabric')}
+                try:
+                    facts = record_action(db, reviewer, state, command, order_id, stock, entries, places)
+                    comparable = facts if 'accounting_month' in proposed['proposed'] else {key: value for key, value in facts.items() if key != 'accounting_month'}
+                    require(comparable == proposed['proposed'] and has_loss(facts),
+                            '拟结案尾差或来源已变化，请核对原委外单', 409)
+                except HTTPException as error:
+                    if error.status_code not in {409, 422}:
+                        raise
+                    note = str(error.detail)
+                else:
+                    original = db.get(WarehouseOperation, approval_id)
+                    facts.update(approval_id=approval_id, approved_by=reviewer.display_name)
+                    row = append_entry(db, reviewer, ACTION, facts, command.business_date, business_now(),
+                                       approvals.revision(entries) + 1, uuid5(UUID(original.request_id), 'loss-close'),
+                                       original.request_hash)
+                    db.flush()
+                    state.revision += 1
+                    entries[row.id] = wh.entry_data(row)
+                    status, closure_id = 'APPROVED', row.id
+        original = db.get(WarehouseOperation, approval_id)
+        facts = dict(approval_id=approval_id, status=status, reason=note, closure_id=closure_id, reviewer_id=reviewer.id)
+        row = approvals.append(db, reviewer, state, entries, approvals.DECISION,
+                               uuid5(UUID(original.request_id), 'loss-decision'), wh.digest(facts), facts)
+        entries[row['id']] = row
+        result = loss_index(entries)[approval_id]
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
+
+
+def execute(db, actor, payload, order_id='', *, state=None):
     kind = PROCESSOR if isinstance(payload, Processor) else ORDER if isinstance(payload, Order) else ACTION
     combined_receipt = kind == ACTION and payload.kind == 'DELIVER_AND_RECEIVE'
     command = payload.model_dump(mode='json')
@@ -438,16 +708,24 @@ def execute(db, actor, payload, order_id=''):
         command.pop('received_quantity', None)
     signature = wh.digest([kind, order_id, actor.id, command])
     wh.ensure_schema(db)
+    own_transaction = state is None
     try:
-        if isinstance(payload, Action) and payload.kind == 'VOID':
+        if own_transaction and isinstance(payload, Action) and payload.kind == 'VOID':
             lock_transaction(db, 'cutting-master', wh.FACTORY)
-        state = wh.procurement.lock_factory(db)
+        if own_transaction:
+            state = wh.procurement.lock_factory(db)
         old = db.scalar(select(WarehouseOperation).where(WarehouseOperation.factory_id == wh.FACTORY,
             WarehouseOperation.warehouse == 'fabric', WarehouseOperation.request_id == str(payload.request_id)))
         if old:
-            require(old.kind == kind and old.request_hash == signature, '请求编号已用于其他操作', 409)
-            result = wh.entry_data(old)['data']
-            db.rollback()
+            require(old.request_hash == signature, '请求编号已用于其他操作', 409)
+            if old.kind == approvals.APPROVAL and kind == ACTION and payload.kind == 'CLOSE':
+                _, entries = wh.projection(db, 'fabric')
+                result = {**wh.entry_data(old)['data']['proposed'], 'approval': loss_index(entries)[old.id]}
+            else:
+                require(old.kind == kind, '请求编号已用于其他操作', 409)
+                result = wh.entry_data(old)['data']
+            if own_transaction:
+                db.rollback()
             return result
         if kind != PROCESSOR:
             require(not payload.customer_name, '委外回仓的客户名称由投入原料继承，不能手工填写')
@@ -473,13 +751,44 @@ def execute(db, actor, payload, order_id=''):
                 payload = payload.model_copy(update={'kind': 'RECEIVE', 'target_id': row.id,
                     'quantity': payload.received_quantity, 'received_quantity': None, 'expected_revision': revision})
             result = record_action(db, actor, state, payload, order_id, stock, entries, places)
-        append_entry(db, actor, kind, result, day, now, revision + (2 if result.get('stock_id') else 1),
-                     payload.request_id, signature)
+        direct_loss = None
+        if kind == ACTION and payload.kind == 'CLOSE':
+            require(not any(row['order_id'] == order_id and row['status'] == 'PENDING'
+                            for row in loss_index(entries).values()),
+                    '这张委外单已有待审批的损耗结案，请从原审批办理', 409)
+            if has_loss(result):
+                current = approvals.current_actor(db, actor.id)
+                require(current and approvals.can_operate(current), '布料仓收发权限已变化', 403)
+                if payload.approval_action == 'SUBMIT':
+                    reply = submit_loss(db, current, state, entries, payload, result, signature)
+                    db.commit()
+                    return reply
+                require(approvals.can_approve(current), '损耗或少回须由主管或经理批准，请先提交审批', 403)
+                direct_loss = dict(approval_type=LOSS_APPROVAL, order_id=order_id, command=command,
+                                   proposed=result.copy(), reason=result['reason'])
+                result.update(approved_by=current.display_name, approval_id='FA-' + uuid5(payload.request_id, 'direct-loss').hex[:20])
+            else:
+                require(not payload.approval_action, '原单已对清，直接结单即可')
+        if own_transaction and kind == ACTION and payload.kind == 'VOID':
+            target = entries.get(payload.target_id, {}).get('data', {})
+            if target.get('kind') == 'CLOSE' and has_loss(target):
+                current = approvals.current_actor(db, actor.id)
+                require(current and approvals.can_approve(current), '无损耗结案冲销权限', 403)
+        row = append_entry(db, actor, kind, result, day, now, revision + (2 if result.get('stock_id') else 1),
+                           payload.request_id, signature)
         # wh.post already advanced the shared factory revision for this combined command.
         if not combined_receipt:
             state.revision += 1
-        db.commit()
+        if direct_loss:
+            from app.services.fabric_approvals import direct_audit
+            db.flush()
+            entries[row.id] = wh.entry_data(row)
+            direct_audit(db, current, state, entries, payload.request_id, signature, direct_loss, result, [row.id],
+                         identifier=result['approval_id'], closure_id=row.id)
+        if own_transaction:
+            db.commit()
         return result
     except Exception:
-        db.rollback()
+        if own_transaction:
+            db.rollback()
         raise

@@ -1,0 +1,123 @@
+.fabric-cutover {
+  --cutover-accent: var(--primary);
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  padding: clamp(12px, 2vw, 24px);
+  color: var(--foreground);
+}
+.fabric-cutover :where(h2, h3, p, ul) { margin: 0; }
+.cutover-intro, .cutover-results > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+.cutover-intro {
+  padding: 4px 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+.cutover-intro h2 { font-size: clamp(22px, 2.25vw, 33px); line-height: 1.16; font-weight: 700; letter-spacing: -.025em; }
+.fabric-cutover h3 { font-size: 1rem; font-weight: 700; }
+.fabric-cutover p, .cutover-history span, .cutover-category span, .cutover-checks small {
+  color: var(--muted-foreground);
+  font-size: .875rem;
+  line-height: 1.55;
+}
+.cutover-intro p, .cutover-results header p { margin-top: 6px; }
+.cutover-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(235px, 1fr); gap: 16px; }
+.cutover-upload, .cutover-coverage, .cutover-history, .cutover-results {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+}
+.cutover-upload, .cutover-results, .cutover-history { display: grid; gap: 14px; padding: clamp(12px, 2vw, 20px); }
+.cutover-upload h3, .cutover-history h3 { display: flex; align-items: center; gap: 9px; }
+.cutover-upload h3 svg, .cutover-history h3 svg, .cutover-category svg { flex-shrink: 0; color: var(--cutover-accent); }
+.cutover-upload > button, .cutover-upload > :last-child { justify-self: start; }
+.cutover-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.cutover-upload label { min-width: 0; display: grid; gap: 5px; font-size: .875rem; font-weight: 600; }
+.cutover-upload input {
+  min-width: 0;
+  width: 100%;
+  min-height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+  padding: 6px 9px;
+  font: inherit;
+  color: var(--foreground);
+}
+.cutover-upload input::file-selector-button {
+  border: 0;
+  background: var(--muted);
+  border-radius: 4px;
+  padding: 4px 8px;
+  margin-inline-end: 7px;
+  color: var(--foreground);
+}
+.cutover-upload input:focus-visible, .cutover-table:focus-visible, .cutover-results h3:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.cutover-coverage {
+  display: grid;
+  align-content: center;
+  background: color-mix(in srgb, var(--primary) 5%, var(--card));
+}
+.cutover-category { display: flex; align-items: center; gap: 12px; padding: 12px 15px; min-width: 0; }
+.cutover-category + .cutover-category { border-top: 1px solid var(--border); }
+.cutover-category > div { display: grid; gap: 2px; }
+.cutover-category .cutover-count { margin-inline-start: auto; color: var(--foreground); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fabric-cutover .cutover-alert, .fabric-cutover .cutover-message, .cutover-missing {
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--muted);
+  color: var(--foreground);
+}
+.fabric-cutover .cutover-alert, .cutover-row-errors { color: var(--destructive); }
+.fabric-cutover .cutover-alert { border-inline-start: 3px solid var(--destructive); }
+.cutover-missing { padding-inline-start: 30px; line-height: 1.65; }
+.cutover-table { overflow: auto; min-width: 0; border: 1px solid var(--border); border-radius: 8px; max-height: 420px; }
+.cutover-table table { width: 100%; min-width: 550px; border-collapse: separate; border-spacing: 0; text-align: start; font-size: .875rem; }
+.cutover-table :is(th, td) { padding: 9px 12px; text-align: start; vertical-align: top; border-bottom: 1px solid var(--border); }
+.cutover-table thead { position: sticky; top: 0; background: var(--muted); }
+.cutover-table tr:last-child td { border-bottom: 0; }
+.cutover-table :is(td, li), .cutover-history, .cutover-missing { overflow-wrap: anywhere; }
+.cutover-table a svg { display: inline-block; vertical-align: baseline; }
+.cutover-row-errors { padding-inline-start: 15px; }
+.fabric-cutover a { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
+.cutover-pagination, .cutover-commit { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.cutover-pagination > span { font-size: .825rem; font-variant-numeric: tabular-nums; }
+.cutover-checks {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 10px 10px;
+}
+.cutover-checks legend { padding: 0 5px; font-weight: 650; }
+.cutover-checks label { display: flex; align-items: flex-start; gap: 8px; padding: 7px; font-size: .875rem; }
+.cutover-checks small { display: block; }
+.cutover-checks input { flex-shrink: 0; margin-block-start: 3px; width: 16px; height: 16px; accent-color: var(--primary); }
+.cutover-history ul { padding: 0; list-style: none; }
+.cutover-history li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px; padding: 7px 0; }
+.cutover-history li + li { border-top: 1px solid var(--border); }
+.cutover-confirm { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.cutover-confirm > p { flex-basis: 100%; }
+@media (max-width: 767px) {
+  .cutover-layout, .cutover-checks { grid-template-columns: minmax(0, 1fr); }
+  .cutover-coverage { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cutover-category { padding: 9px 10px; gap: 7px; font-size: .82rem; }
+  .cutover-category + .cutover-category { border-top: 0; }
+  .cutover-category:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .cutover-category:nth-child(even) { border-inline-start: 1px solid var(--border); }
+  .cutover-category div span { display: none; }
+}
+@media (max-width: 400px) {
+  .cutover-form-row { grid-template-columns: 1fr; }
+}

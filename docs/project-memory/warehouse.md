@@ -62,8 +62,21 @@
 <a id="fabric"></a>
 ## 华康 C 布料仓与半成品仓
 
+工作看板「采购追货」下的「已入库，待确认采购单」按「入库记录 → 待补关联」跨账期计笔，独立于待追货明细数。沿用采购及收发查询权限，点击进入待补关联记录，补关联生效或冲销后刷新移除，零笔隐藏。
+
+送货单列表与扫码共用原单收料进度。按行限制分仓净入库合计，收完或作废后停止该单收料，仍可核对原单与原因。切回旧窗口或提交冲突只读重查。有效实收按原入库凭证展示经办人和时间，补关联不以关联人替代收货人，外部制单方不展示仓库凭证。
+
+工作看板的领料待办同时统计系统申请和已确认、未发完的交接领料单，按来源回原单核对与发料。两类单据独立保留，查看待办不创建申请或出库记录。库存直接出库按同一领用方、物料编码、分类和原单位找待发原单，系统申请核加工状态，交接明细核指定缸卷。仓管逐批确认是否关联，单一候选也不默认选中。确认时复核原单和合计待发量，同一次实发更新库存及所选原单进度，冲销恢复，独立出库不消耗待发量。
+
 [收料与历史兼容](../business/fabric-receiving-plan.md)、[供应商退料与补回](../business/fabric-receiving-plan.md#供应商退料与补回)、[委外与半成品交接](../business/warehouse-framework-reuse-plan.md#跨岗位交接委外回仓与半成品单据)、[原单核对](../business/布料仓使用教程.md#从看板核实原单)。裁床申请、仓库实发、裁床签收分别记账。双边退料、半成品跨仓回执、工程 BOM 与真实订单配料和现场岗位试走需业务确认。
+
+无单手动入库结果不明时锁定表单，按当前经办人的原请求只读查证。未查到时仍需核对，不能据此判定未入账或重新登记。详见[收料与历史兼容](../business/fabric-receiving-plan.md)。
+
+[追货与实收取价](../business/fabric-receiving-plan.md#当前范围) · [期初、切账与盘点](../business/fabric-receiving-plan.md#期初库存与盘点) · [审批与归属](../business/warehouse-framework-reuse-plan.md#布料仓审批与库存归属) · [委外与线筒](../business/warehouse-framework-reuse-plan.md#布料仓委外单) · [计价、锁月与导出](../business/fabric-receiving-plan.md#月结核对与锁月)
+
 [工作区路由](../../src/features/warehouse-operations/routes.ts) → [收发 API](../../backend/app/api/warehouse_operations.py) → [库存服务](../../backend/app/services/warehouse_operations.py)。核对本厂岗位、对象与原单额度。[Schema](../../backend/app/schemas/warehouse_operations.py) · [库存模型](../../backend/app/models/warehouse_operations.py) · [采购实收迁移](../../backend/alembic/versions/20261008_0142_fabric_receiving.py) · [仓内单据迁移](../../backend/alembic/versions/20261009_0152_warehouse_operations.py) · [收发回归](../../backend/tests/test_warehouse_operations.py)。
+
+[收料、盘点与月结的已知限制](../business/fabric-receiving-plan.md#已知软件与架构技术债) · [仓库交接与未决事项](../archive/warehouse/progress-20261118.md) · [旧版字段与例外](../archive/memory/fabric.md)
 
 <a id="bom"></a>
 ## 华康 C 工程 BOM 与物料计划

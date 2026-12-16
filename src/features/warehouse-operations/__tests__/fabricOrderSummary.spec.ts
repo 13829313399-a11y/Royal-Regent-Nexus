@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount, DOMWrapper, type VueWrapper } from '@vue/test-utils'
+import { RouterLinkStub, flushPromises, mount, DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { ref } from 'vue'
 import { parseDate } from '@internationalized/date'
 import DateRangeFilter from '@/components/DateRangeFilter.vue'
@@ -19,6 +19,30 @@ beforeEach(() => { vi.resetAllMocks(); api.orderSummary.mockResolvedValue(struct
 afterEach(() => { wrapper?.unmount(); document.body.innerHTML = ''; vi.useRealTimers() })
 async function open() { wrapper = mount(Summary, { attachTo: document.body }); await flushPromises() }
 describe('fabric order receiving issuing and adjustments', () => {
+  it('keeps trace links in the timeline and details and separates receipts sharing one paper number', async () => {
+    const details = ['a', 'b'].map(id => ({ ...report.details[0]!, id, source_no: 'SAME',
+      issue_id: 'issue-' + id, stock_batch_id: 'stock-' + id, packaging_receipt_id: 'receipt-' + id, packaging_group_id: '1' }))
+    api.orderSummary.mockResolvedValue({ ...report, details })
+    wrapper = mount(Summary, { attachTo: document.body, global: { stubs: { RouterLink: RouterLinkStub } } })
+    await flushPromises()
+    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0)
+    const links = () => wrapper.findAllComponents(RouterLinkStub).map(link => {
+      const to = link.props('to')
+      return typeof to === 'string' ? {} : to.query
+    })
+    await wrapper.get('tbody button').trigger('click')
+    await flushPromises()
+    expect(links()).toEqual(['a', 'b'].flatMap(id => [
+      expect.objectContaining({ record: 'issue-' + id }), expect.objectContaining({ batch: 'stock-' + id }),
+      expect.objectContaining({ receipt: 'receipt-' + id, packaging_group: '1' }),
+    ]))
+    await new DOMWrapper(document.body).get('[role="dialog"] button').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('nav button').find(button => button.text() === '出库明细')!.trigger('click')
+    await flushPromises()
+    expect(links().map(link => link.receipt).filter(Boolean)).toEqual(['receipt-a', 'receipt-b'])
+  })
+
   it('identifies subcontract receipts across summary, timeline and detail while keeping ordinary receipts distinct', async () => {
     const origin = { linked: false, order_no: '', subcontract_order_id: 'WW-001', subcontract_source_no: '纸单-092' }
     const row = { ...report.rows[0]!, ...origin }

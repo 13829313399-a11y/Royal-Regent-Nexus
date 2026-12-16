@@ -68,3 +68,89 @@ def test_pending_dashboard_preserves_staff_and_factory_guards(client, monkeypatc
     assert client.get(BASE + '/pending-deliveries', params={'factory_id': FACTORY}).status_code == 403
     client.cookies.clear()
     assert client.get(BASE + '/pending-deliveries', params={'factory_id': FACTORY}).status_code == 401
+
+
+ISSUES = '/api/warehouse-operations/fabric/pending-requests'
+
+
+def pending_issues(client, **params):
+    result = client.get(ISSUES, params={'factory_id': FACTORY, **params})
+    assert result.status_code == 200, result.text
+    assert 'no-store' in result.headers['cache-control']
+    return result.json()
+
+
+def test_issue_dashboard_keeps_system_requests_and_paper_documents_separate(client, monkeypatch):
+    from test_warehouse_operations import payload, post
+
+    ordinary = post(client, payload(client, 'REQUEST', quantity='45', source_no='A45'))
+    _, supplier = issuer(client)
+    confirmed(client, supplier, source='DELIVERY')
+    _, employee = issuer(client, '领用车间', 'REQUESTOR')
+    upload(client, employee, workbook(title='领料单 单号：草稿'))
+    voided = confirmed(client, employee, source='VOID')
+    result = client.post(BASE + '/external/documents/' + voided['id'] + '/void', headers=employee, json={
+        'request_id': str(uuid4()), 'expected_revision': voided['revision'], 'reason': '取消领料'})
+    assert result.status_code == 200, result.text
+    paper = confirmed(client, employee, workbook(rows=[
+        ['A', '布A', '45', '码', 'A'], ['B', '布B', '0.25', '米', 'B']]), source='A45')
+    more = [confirmed(client, employee, source=f'NEXT-{i}') for i in range(2)]
+    inventory = importlib.import_module('app.services.warehouse_operations')
+
+    def no_stock(*args, **kwargs):
+        raise AssertionError('the issue panel must not replay inventory')
+
+    monkeypatch.setattr(inventory, 'projection', no_stock)
+    first = pending_issues(client)
+    assert (first['total'], first['request_total'], first['handover_total'], first['pages']) == (4, 1, 3, 2)
+    last = pending_issues(client, page=99)
+    assert last['page'] == 2 and len(last['items']) == 1
+    assert {r['id'] for r in first['items'] + last['items']} == {ordinary['id'], paper['id'], *(r['id'] for r in more)}
+    system, = pending_issues(client, source='REQUEST')['items']
+    assert system['source'] == 'REQUEST' and system['id'] == ordinary['id']
+    documents = pending_issues(client, source='HANDOVER')
+    assert documents['total'] == 4 and documents['pages'] == 1
+    row = next(r for r in documents['items'] if r['id'] == paper['id'])
+    assert (row['source'], row['source_no'], row['pending_line_count']) == ('HANDOVER', 'A45', 2)
+    assert row['remaining'] is None and row['unit'] == ''
+    assert not {'raw_text', 'code', 'data', 'issuer_id', 'owner_key'} & row.keys()
+    assert client.get(ISSUES, params={'factory_id': FACTORY, 'source': 'DELIVERY'}).status_code == 422
+    assert client.get(ISSUES, params={'factory_id': 'huakang-b'}).status_code == 422
+    client.cookies.clear()
+    assert client.get(ISSUES, params={'factory_id': FACTORY}).status_code == 401
+
+
+def test_issue_dashboard_tracks_partial_posting_completion_and_correction_by_original_line(client):
+    _, supplier = issuer(client)
+    received = confirmed(client, supplier, workbook(rows=[['A', '布料', '60', '码', 'LOT-1']]))
+    result = client.post(BASE + '/documents/' + received['id'] + '/post',
+                         json=posting(received, 0, [receipt(amount='60')]))
+    assert result.status_code == 200, result.text
+    batch, = workspace(client)['stock']
+    _, employee = issuer(client, '领用车间', 'REQUESTOR')
+    doc = confirmed(client, employee, workbook(rows=[['A', '布料', '45', '码', 'LOT-1']]), source='A45')
+    url = BASE + '/documents/' + doc['id']
+    assert pending_issues(client)['items'][0]['remaining'] == '45'
+    for revision, qty, due in [(1, '15', '30'), (2, '30', '0')]:
+        command = posting(doc, revision, [dict(line_id='L1', quantity=qty, batch_id=batch['id'])])
+        result = client.post(url + '/post', json=command)
+        assert result.status_code == 200, result.text
+        doc = result.json()
+        assert client.post(url + '/post', json=command).json() == doc
+        assert doc['progress']['L1']['remaining'] == due
+        summary = pending_issues(client)
+        if due == '0':
+            assert summary['total'] == 0 and not summary['items']
+        else:
+            row, = summary['items']
+            assert (row['id'], row['remaining'], row['unit']) == (doc['id'], due, '码')
+    assert workspace(client)['stock'][0]['quantity'] == '15'
+    last = next(m for m in doc['movements'] if m['quantity'] == '30')
+    corrected = client.post('/api/warehouse-operations/fabric/documents', json=dict(
+        factory_id=FACTORY, request_id=str(uuid4()), expected_revision=3, kind='CORRECTION',
+        business_date='2026-07-18', original_id=last['operation_id'], reason='核对原领料单后撤销第二笔'))
+    assert corrected.status_code == 200, corrected.text
+    restored, = pending_issues(client)['items']
+    actual = client.get(url, params={'factory_id': FACTORY}).json()['progress']['L1']['remaining']
+    assert restored['id'] == doc['id'] and restored['remaining'] == actual == '30'
+    assert workspace(client)['stock'][0]['quantity'] == '45'

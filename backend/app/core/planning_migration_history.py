@@ -1,4 +1,4 @@
-"""Known independent Alembic branches joining the main and Huaxing planning schemas."""
+"""Recognized planning, shipping, customer schedule and fabric migration histories."""
 from collections.abc import Collection
 
 MERGED_REVISION = "20261202_planning_merge"
@@ -17,12 +17,28 @@ SCHEDULE_REVISIONS = frozenset({
     SHIPPING_DK_REVISION, CUSTOMER_SCHEDULE_REVISION, SCHEDULE_MERGE, CUSTOMER_PO_PRICES_REVISION,
 })
 
+# Fabric and the customer schedule share the planning merge. The final
+# join is a descendant of both tips, never an independent branch tip.
+FABRIC_REVISIONS = frozenset({
+    "20261206_fabric_budget", "20261207_fabric_spools",
+    "20261207_fabric_periods", "20261213_fabric_spool_flow",
+})
+FABRIC_MERGE = "20261215_fabric_merge"
+
 
 def is_known_split_history(revisions: Collection[str]) -> bool:
     """Recognize only heads on independent branches after the shipping fork."""
-    if len(revisions) < 2:
+    heads = set(revisions)
+    if len(heads) < 2 or len(heads) != len(revisions):
         return False
-    independent = set(revisions) - {SHIPPING_DK_REVISION}
+    fabric = heads & FABRIC_REVISIONS
+    if fabric:
+        other = heads - fabric
+        return len(fabric) == 1 and (
+            (len(other) == 1 and other <= SCHEDULE_REVISIONS)
+            or other == {SHIPPING_DK_REVISION, CUSTOMER_SCHEDULE_REVISION}
+        )
+    independent = heads - {SHIPPING_DK_REVISION}
     if len(independent) == 1:
         return (SHIPPING_DK_REVISION in revisions
                 and independent <= (CARTON_REVISIONS | PLANNING_REVISIONS | {MERGED_REVISION, CUSTOMER_SCHEDULE_REVISION}))

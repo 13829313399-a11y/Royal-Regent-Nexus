@@ -1,4 +1,5 @@
 """Atomic warehouse confirmation. Procurement references never post inventory."""
+from collections import defaultdict
 from decimal import Decimal
 from uuid import uuid4, uuid5
 import json
@@ -13,7 +14,8 @@ from app.models.fabric_receiving import FabricReceipt, FabricStockBatch, FabricI
 from app.models.fabric_master import FabricChaseResolution
 from app.services import fabric_procurement as source
 from app.services.fabric_procurement_parser import number, decimal_text, digest, dump
-from app.services.fabric_receipt_pricing import omit_empty_prices, evidence as price_evidence, purchase_price_reference
+from app.services.fabric_receipt_pricing import omit_empty_prices, purchase_price_reference
+from app.services.fabric_sources import intake_pricing, quota_evidence, source_traits
 
 MODELS = (FabricReceipt, FabricStockBatch, FabricInventoryMovement)
 
@@ -98,15 +100,20 @@ def receipt_context(db, *, source_ids=None):
         return totals
     known_column = FabricReceipt.baseline_known if "baseline_known" in {c["name"] for c in inspector.get_columns("fabric_receipts")} else literal(True).label("baseline_known")
     # Existing 0135 receipts remain readable until the explicit additive upgrade.
-    receipt_query = select(FabricReceipt.id, FabricReceipt.source_line_id, FabricReceipt.prior_received_quantity,
+    receipt_query = select(FabricReceipt.id, FabricReceipt.source_line_id, FabricReceipt.source_revision, FabricReceipt.prior_received_quantity,
         FabricReceipt.source_json, FabricReceipt.payload_json, FabricReceipt.quantity, FabricReceipt.occurred_at, known_column).where(FabricReceipt.factory_id == source.FACTORY)
     if source_ids is not None:
         receipt_query = receipt_query.where(FabricReceipt.source_line_id.in_(source_ids))
     receipt_rows = db.execute(receipt_query)
-    frozen_receipts = [dict(id=receipt.id, source_line_id=receipt.source_line_id,
-        prior_received_quantity=receipt.prior_received_quantity, baseline_known=receipt.baseline_known,
-        facts=json.loads(receipt.source_json), chase_reference=json.loads(receipt.payload_json).get('chase_reference'),
-        quantity=Decimal(receipt.quantity), occurred_at=receipt.occurred_at) for receipt in receipt_rows]
+    frozen_receipts = []
+    for receipt in receipt_rows:
+        payload = json.loads(receipt.payload_json)
+        frozen_receipts.append(dict(id=receipt.id, source_line_id=receipt.source_line_id,
+            prior_received_quantity=receipt.prior_received_quantity, baseline_known=receipt.baseline_known,
+            facts=json.loads(receipt.source_json), chase_reference=payload.get('chase_reference'),
+            quota=(payload.get('order_basis') or {}).get('occupied_quantity'), source_revision=receipt.source_revision,
+            pricing={key: payload.get(key) for key in ('unit_price', 'price_unit', 'currency')} if payload.get('price_basis') else {},
+            quantity=Decimal(receipt.quantity), original_quantity=Decimal(receipt.quantity), occurred_at=receipt.occurred_at))
     from app.services.fabric_receipt_corrections import reversal_rows
     reversed_originals = reversal_rows(db)
     for receipt in frozen_receipts:
@@ -121,16 +128,25 @@ def receipt_context(db, *, source_ids=None):
         if selected_sources is not None and link['source_line_id'] not in selected_sources:
             continue
         amount = Decimal(0) if reversed_receipt else Decimal(body['quantity'])
+        allocation = body.get('order_basis') or link.get('order_basis') or {}
+        quota = number(allocation.get('occupied_quantity'))
         group_id = body.get('manual_receipt_id')
         if group_id in grouped:
             grouped[group_id]['quantity'] += amount
+            grouped[group_id]['original_quantity'] += Decimal(body['quantity'])
+            if quota is not None and amount > 0:
+                grouped[group_id]['quota'] = (number(grouped[group_id].get('quota')) or Decimal(0)) + min(quota, amount)
             continue
         linked = dict(id=receipt.id, source_line_id=link['source_line_id'], prior_received_quantity=link['prior_received_quantity'],
             baseline_known=link['baseline_known'], facts=link['source_facts'], chase_reference=link.get('chase_reference'),
-            quantity=amount, occurred_at=receipt.occurred_at)
+            source_revision=link.get('source_revision'), pricing={key: body.get(key) for key in ('unit_price', 'price_unit', 'currency')}
+            if body.get('price_basis') else {},
+            quantity=amount, original_quantity=Decimal(body['quantity']),
+            quota=min(quota, amount) if quota is not None else None, occurred_at=receipt.occurred_at)
         frozen_receipts.append(linked)
         if group_id:
             grouped[group_id] = linked
+    legacy_reserved = defaultdict(Decimal)
     for receipt in sorted(frozen_receipts, key=lambda receipt: (receipt['occurred_at'], receipt['id'])):
         item = totals.setdefault(receipt['source_line_id'], {"receipt_count": 0, "warehouse_received_quantity": Decimal(0)})
         if not item["receipt_count"]:
@@ -139,6 +155,17 @@ def receipt_context(db, *, source_ids=None):
             item["first_receipt_id"] = receipt['id']
         item["receipt_count"] += 1
         item["warehouse_received_quantity"] += receipt['quantity']
+        if receipt['quantity'] > 0 and receipt['pricing'] and all(receipt['pricing'].values()):
+            item.setdefault('confirmed_prices', {})[receipt['source_revision']] = receipt['pricing']
+        already = item.get("quota_occupied", Decimal(0))
+        allocation = number(receipt.get('quota'))
+        if allocation is None:
+            identifier = receipt['source_line_id']
+            allocation = number(quota_evidence(receipt['facts'], 0, legacy_reserved[identifier], receipt['original_quantity'], {})['occupied_quantity'])
+            legacy_reserved[identifier] += allocation
+            if receipt['quantity'] > 0:
+                item['quota_history_estimated'] = True
+        item["quota_occupied"] = already + min(receipt['quantity'], allocation)
     from app.services.fabric_master import ready
     if ready(db):
         resolution_query = select(FabricChaseResolution).where(FabricChaseResolution.factory_id == source.FACTORY)
@@ -174,11 +201,18 @@ def receipt_progress(facts, context=None):
         needs_review = ordered is None or resolution["facts"].get("ordered_quantity") != facts.get("ordered_quantity")
         quantity_conflict = needs_review
         starting = Decimal(resolution["starting_quantity"]) if not needs_review and not mismatch else None
+    occupied = item.get("quota_occupied", Decimal(0))
+    reduced_below_quota = ordered is not None and ordered < occupied
+    if reduced_below_quota:
+        quantity_conflict = needs_review = True
+        starting = None
     outstanding = max(starting - received, Decimal(0)) if starting is not None else None
     return {"receipt_count": item.get("receipt_count", 0), "warehouse_received_quantity": decimal_text(received),
             "prior_received_quantity": decimal_text(prior), "warehouse_outstanding_quantity": decimal_text(outstanding),
             "starting_chase_quantity": decimal_text(starting), "chase_resolution": resolution,
             "receipt_reconciliation_required": mismatch, "receipt_quantity_review_required": needs_review,
+            "quota_occupied_quantity": decimal_text(occupied), "reduced_below_quota": reduced_below_quota,
+            "quota_history_estimated": bool(item.get("quota_history_estimated")),
             "receipt_quantity_conflict": quantity_conflict,
             "receipt_identity_review_required": mismatch or not all(str(facts.get(key) or "").strip() for key in ("material_code", "material_name", "unit", "supplier"))}
 
@@ -190,7 +224,9 @@ def quantity(value, label, allow_zero=False):
     return result
 
 
-def receipt_data(db, receipt, *, reversals=None):
+def receipt_data(db, receipt, *, reversals=None, periods=None):
+    from app.services.fabric_periods import load
+    periods = periods or load(db)
     rows = db.execute(select(FabricStockBatch, FabricInventoryMovement).join(FabricInventoryMovement,
         FabricInventoryMovement.batch_id == FabricStockBatch.id).where(FabricStockBatch.factory_id == source.FACTORY,
         FabricStockBatch.receipt_id == receipt.id).order_by(FabricStockBatch.id))
@@ -200,6 +236,8 @@ def receipt_data(db, receipt, *, reversals=None):
     payload = json.loads(receipt.payload_json)
     return {"id": receipt.id, "source_line_id": receipt.source_line_id, "source_revision": receipt.source_revision,
         "facts": facts, **payload, "quantity": receipt.quantity,
+        'accounting_month': periods.date_month(receipt.receipt_date, 'RECEIPT'),
+        **source_traits(facts),
         'customer_name': payload.get('customer_name', facts.get('customer_name', '')),
         'purchase_price': purchase_price_reference(facts),
         "unit": receipt.unit, "actor_name": receipt.actor_name, "occurred_at": receipt.occurred_at, "stock_posted": Decimal(receipt.quantity) > 0,
@@ -274,7 +312,7 @@ def line_evidence(item, category, unit, shortage):
             'disposition': 'RETURNED_TO_SUPPLIER' if Decimal(item['returned_to_supplier']) > 0 else 'ACCEPTED'}
 
 
-def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _commit=True):
+def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _roll_check=None, _commit=True):
     ensure_schema(db)
     body = receipt_request_body(payload)
     for item in body.get("items", [body]):
@@ -306,10 +344,12 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
         raise HTTPException(409, "采购来源已变化，请重新查看后登记入库")
     facts = json.loads(line.payload_json)
     customer = receipt_customer(facts.get('customer_name'), payload.customer_name)
-    context = receipt_context(db).get(line_id)
+    context = receipt_context(db, source_ids=[line_id]).get(line_id)
     progress = receipt_progress(facts, context)
     if payload.expected_receipt_count != progress["receipt_count"] or progress["receipt_identity_review_required"]:
         raise HTTPException(409, "收料次数或来源物料、单位、供应商已变化，请重新核对入库记录")
+    if progress["reduced_below_quota"]:
+        raise HTTPException(422, "订货量低于已占计价额度，请先处理异常")
     if progress["receipt_quantity_conflict"]:
         raise HTTPException(422, "来源数量回退、订单数量变化或历史先后冲突，请负责人核对起始待收量")
     prior = valid_reference(progress["prior_received_quantity"])
@@ -317,34 +357,45 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
         raise HTTPException(409, "追货参考由导入数据确定，请刷新来源后登记")
     if payload.receipt_date > business_now().date():
         raise HTTPException(422, "实际收货日期不能晚于今天")
-    month = payload.receipt_date.strftime("%Y-%m")
+    from app.services.fabric_periods import intake
+    month = intake(db, payload.receipt_date.isoformat())
     if payload.accounting_month is not None and payload.accounting_month != month:
-        raise HTTPException(422, "记账月份须与收货日期一致")
+        raise HTTPException(422, f"实际收货日期对应 {month} 账期，请刷新后核对")
     if not payload.delivery_reference.strip():
         raise HTTPException(422, "请填写送货单号或手工收料依据编号")
     reference = payload.delivery_reference.strip()
     from app.services.material_handover_procurement import guard_manual_delivery
-    guard_manual_delivery(db, reference, facts['material_code'], facts['unit'], facts['supplier'], source_id=line_id)
-    from app.services.fabric_manual_receipts import guard_same_receipt
-    guard_same_receipt(db, reference, facts, payload.receipt_date.isoformat())
-    from app.services.fabric_receipt_corrections import same_reference_receipts, reversal_rows
+    from app.services.fabric_receipt_corrections import PREFIX, same_reference_receipts, reversal_rows
     same_notes = same_reference_receipts(db, reference, line_id)
     reversed_originals = reversal_rows(db)
-    if any(receipt.id not in reversed_originals for receipt in same_notes):
-        raise HTTPException(409, "该来源的这张送货依据已入库，请查看入库记录；同单分仓位在一次收料中填写")
+    active_notes = any(receipt.id not in reversed_originals for receipt in same_notes)
+    if payload.material_category != 'FABRIC':
+        from app.services.fabric_manual_receipts import guard_same_receipt
+        guard_same_receipt(db, reference, facts, payload.receipt_date.isoformat())
+        if active_notes:
+            raise HTTPException(409, "该来源的这张送货依据已入库，请查看入库记录；同单分仓位在一次收料中填写")
     # A previous immutable row can still occupy the storage key after its
     # displayed reference was corrected. Give the new receipt its own key.
     occupied = db.scalar(select(FabricReceipt.id).where(FabricReceipt.factory_id == source.FACTORY,
         FabricReceipt.source_line_id == line_id, FabricReceipt.delivery_reference == reference))
     storage_reference = ('reposted:' + str(payload.request_id)) if same_notes or occupied else reference
-    if same_notes and payload.receipt_date.isoformat() < max(reversed_originals[receipt.id].business_date for receipt in same_notes):
-        raise HTTPException(422, '更正重收日期不能早于原单冲销日期，请保留原期间记录')
     batches, totals, delivered, shortage, master_references = prepare_receipt(db, facts, payload)
+    if payload.material_category == 'FABRIC':
+        from app.services.fabric_receipt_roll_check import guard
+        reentered = guard(db, reference, facts, batches, payload.receipt_date.isoformat(),
+                          supplier_id=(master_references.get('supplier') or {}).get('id', ''),
+                          source_line_id=line_id, check=_roll_check)
+        replaced_ids = [identifier.removeprefix(PREFIX) for identifier in reentered if identifier.startswith(PREFIX)]
+    else:
+        if same_notes and payload.receipt_date.isoformat() < max(reversed_originals[receipt.id].business_date for receipt in same_notes):
+            raise HTTPException(422, '更正重收日期不能早于原单冲销日期，请保留原期间记录')
+        replaced_ids = [receipt.id for receipt in same_notes]
+    guard_manual_delivery(db, reference, facts['material_code'], facts['unit'], facts['supplier'], source_id=line_id)
     total = totals['accepted_quantity']
     if total == 0 and not any(check['name'] == 'ck_fabric_receipt_quantity' and '>=' in check['sqltext']
             for check in inspect(db.connection()).get_check_constraints('fabric_receipts')):
         raise HTTPException(503, '零入库差异单需要数据库迁移 20261023_0176，请先备份并升级')
-    pricing = price_evidence(total, facts['unit'], body)
+    pricing = intake_pricing(total, facts, body, context, line.revision)
     remaining = valid_reference(progress["warehouse_outstanding_quantity"])
     if remaining is not None and total > remaining and not payload.difference_reason.strip():
         raise HTTPException(422, "本次实收超过待收数量，请填写超收说明")
@@ -355,11 +406,26 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
     frozen_body.update(delivery_reference=reference, prior_received_quantity=decimal_text(prior), accounting_month=month,
         starting_chase_quantity=progress["starting_chase_quantity"], chase_resolution=progress["chase_resolution"], master_references=master_references)
     frozen_body['customer_name'] = customer
-    if same_notes:
-        frozen_body['replaces_receipt_ids'] = [receipt.id for receipt in same_notes]
+    if replaced_ids:
+        frozen_body['replaces_receipt_ids'] = replaced_ids
     frozen_body.update(pricing)
+    frozen_body["order_basis"] = quota_evidence(facts, line.revision,
+        number(progress["quota_occupied_quantity"]) or Decimal(0), total, pricing)
+    frozen_body["order_basis"].update(history_estimated=progress["quota_history_estimated"], prior_delivery_reference=decimal_text(prior))
+    from app.services.fabric_rolls import frozen_segments
+    valuation = frozen_segments(total, frozen_body["order_basis"])
+    if valuation:
+        frozen_body["valuation_segments"] = valuation
+    if valuation and Decimal(valuation["free_quantity"]) and pricing.get("price_basis") and facts.get("source_type") != "CUSTOMER":
+        from app.services.fabric_receipt_pricing import evidence as price_evidence
+        frozen_body.update(price_evidence(Decimal(valuation["priced_quantity"]), facts["unit"], pricing))
+        frozen_body["price_basis"] = "按本次冻结的计价段入账，超订段免费"
+        frozen_body.update(memo_unit_price=pricing['unit_price'], memo_price_unit=pricing['price_unit'], memo_currency=pricing['currency'])
     frozen_body.update({field: decimal_text(value) for field, value in totals.items()})
     frozen_body.update(delivered_quantity=decimal_text(delivered), shortage_quantity=shortage, receipt_lines=[])
+    from app.services.fabric_receipt_packaging import freeze
+    if packaging := freeze(payload.packaging, payload.material_category, facts['unit'], batches):
+        frozen_body['packaging'] = packaging
     if context and context.get("chase_reference"):
         frozen_body["chase_reference"] = context["chase_reference"]
     receipt = FabricReceipt(id=uuid4().hex, factory_id=source.FACTORY, source_line_id=line_id, source_revision=line.revision,
@@ -372,6 +438,7 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
     db.flush()
     movements = []
     frozen_body["batch_locations"] = {}
+    priced_remaining = Decimal(valuation["priced_quantity"]) if valuation else None
     for item in batches:
         evidence = line_evidence(item, payload.material_category, facts['unit'], shortage)
         frozen_body['receipt_lines'].append(evidence)
@@ -380,16 +447,28 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
         batch = FabricStockBatch(id=uuid4().hex, factory_id=source.FACTORY, receipt_id=receipt.id,
             material_category=payload.material_category, quality_status="PENDING_INSPECTION", **{k: item[k] for k in ('location', 'dye_lot', 'roll_no')})
         evidence['batch_id'] = batch.id
+        if payload.material_category == "FABRIC" and item["roll_no"]:
+            evidence["physical_roll"] = True
+        if priced_remaining is not None:
+            from app.services.fabric_rolls import segments
+            rolled = Decimal(item["quantity"])
+            priced = min(priced_remaining, rolled)
+            evidence["valuation_segments"] = segments(priced, rolled - priced)
+            priced_remaining -= priced
         frozen_body["batch_locations"][batch.id] = item["location_record"]
         db.add(batch)
         movements.append(FabricInventoryMovement(id=uuid4().hex, factory_id=source.FACTORY, receipt_id=receipt.id,
             batch_id=batch.id, kind="RECEIPT", quantity=item["quantity"]))
+    from app.services import fabric_spool_flow
+    fabric_spool_flow.receive(db, actor, receipt, facts, frozen_body, payload.material_category)
     receipt.payload_json = dump(frozen_body)
     db.flush()
     db.add_all(movements)
     state.revision += 1
     db.flush()
     result = receipt_data(db, receipt)
+    if _roll_check is not None and payload.material_category == 'FABRIC' and result['stock_posted']:
+        _roll_check.remember_purchase(result)
     if _commit:
         db.commit()
     return result
@@ -432,11 +511,17 @@ def receive_many(db, actor, payload):
             FabricReceipt.request_id.in_([batch_id, *child_ids]))):
             raise HTTPException(409, "该请求编号已登记入库，请先查询记录核对")
         receipts = []
+        roll_check = None
+        if any(item.material_category == 'FABRIC' for item in payload.items):
+            from app.services.fabric_receipt_roll_check import RollCheck
+            # Share one view of the original rolls under the factory lock. Each
+            # posted child adds its own rolls before the next child is validated.
+            roll_check = RollCheck(db, payload.delivery_reference.strip(), batch_source_ids=ids)
         common = payload.model_dump(exclude={"items", "request_id"})
         for item, child_id in zip(payload.items, child_ids):
             entry = ReceiveSourceRequest(**common, request_id=child_id,
                 **item.model_dump(exclude={"source_line_id"}))
-            receipts.append(receive(db, actor, item.source_line_id, entry, _state=state, _commit=False,
+            receipts.append(receive(db, actor, item.source_line_id, entry, _state=state, _roll_check=roll_check, _commit=False,
                 _batch_metadata={"batch_request_id": batch_id, "batch_request_hash": batch_hash, "batch_source_ids": ids}))
         db.commit()
         return {"request_id": batch_id, "receipts": receipts}
@@ -479,12 +564,16 @@ def list_receipts(db, search="", offset=0, limit=50, *, supplier="", category=""
         items.sort(key=lambda item: item[0].occurred_at, reverse=True)
     elif sort == "SUPPLIER":
         items.sort(key=lambda item: item[1].casefold())
+    from app.services import fabric_periods
+    periods = fabric_periods.load(db)
     return {"total": len(items), "offset": offset, "limit": limit, "options": {"suppliers": sorted(suppliers, key=str.casefold)},
-        "items": [metadata.receipt(receipt_data(db, record, reversals=reversals)) for record, _ in items[offset:offset+limit]]}
+        "items": [metadata.receipt(receipt_data(db, record, reversals=reversals, periods=periods)) for record, _ in items[offset:offset+limit]]}
 
 
 def list_stock(db, search="", offset=0, limit=50):
     ensure_schema(db)
+    from app.services import fabric_periods
+    periods = fabric_periods.load(db)
     from app.services.fabric_receipt_metadata import ReceiptMetadata, events
     metadata = ReceiptMetadata(events(db))
     rows = db.execute(select(FabricStockBatch, FabricReceipt, FabricInventoryMovement).join(FabricReceipt,
@@ -496,7 +585,8 @@ def list_stock(db, search="", offset=0, limit=50):
         item = {"id": batch.id, "receipt_id": receipt.id, "movement_id": movement.id, "kind": movement.kind,
             "source_line_id": receipt.source_line_id, "facts": facts, "quantity": movement.quantity, "unit": receipt.unit,
             "location": batch.location, "dye_lot": batch.dye_lot, "roll_no": batch.roll_no, "material_category": batch.material_category,
-            "quality_status": batch.quality_status, "receipt_date": receipt.receipt_date, "accounting_month": receipt.accounting_month,
+            "quality_status": batch.quality_status, "receipt_date": receipt.receipt_date,
+            "accounting_month": periods.date_month(receipt.receipt_date, 'RECEIPT'),
             "delivery_reference": json.loads(receipt.payload_json).get('delivery_reference', receipt.delivery_reference), "actor_name": receipt.actor_name, "occurred_at": receipt.occurred_at}
         item = metadata.batch({**item, **metadata.headers.get(receipt.id, {})})
         if not needle or needle in dump(item).casefold():

@@ -8,7 +8,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import inspect, select
 
-from app.models.fabric_receiving import FabricReceipt
+from app.models.fabric_receiving import FabricInventoryMovement, FabricReceipt, FabricStockBatch
 from app.models.material_handover import HandoverEvent
 from app.schemas.material_handover import HandoverData
 from app.services import material_handover as handover
@@ -50,10 +50,13 @@ def reversals_by_receipt(entries):
             if entry['kind'] == 'CORRECTION' and entry['data'].get('original_id')}
 
 
-def manual_receipts(db, entries, *, include_purchase=True):
+def manual_receipts(db, entries, *, include_purchase=True, reference=None):
     from app.services.fabric_receipt_metadata import ReceiptMetadata
     from app.services.warehouse_operations import RECEIPT_METADATA_KIND
     metadata = ReceiptMetadata(entry for entry in entries.values() if entry['kind'] == RECEIPT_METADATA_KIND)
+    links = {key: entry['data']['procurement_receipt'] for entry in entries.values()
+             if entry['kind'] == handover.inventory.MANUAL_PURCHASE_LINK_KIND
+             for key in entry['data']['operation_ids']}
     for entry in entries.values():
         body = entry['data']
         if entry['kind'] == handover.inventory.MANUAL_RECEIPT_KIND:
@@ -63,22 +66,36 @@ def manual_receipts(db, entries, *, include_purchase=True):
             purchase = entries.get(ids[0], {}).get('data', {}).get('procurement_receipt', {})
             facts = purchase.get('source_facts', {})
             body = metadata.receipt({**body, 'id': entry['id']})
-            yield dict(id=ids[0], reference=body['delivery_reference'], date=entry['business_date'],
+            if reference is not None and reference_key(body['delivery_reference']) != reference:
+                continue
+            linked = links.get(ids[0], {}).get('source_facts', {})
+            yield dict(id=ids[0], channel='MANUAL', reference=body['delivery_reference'], date=entry['business_date'],
                 counterparty=body['facts']['supplier'], supplier_id=body['supplier_id'], item_code=body['facts']['material_code'],
                 unit=body['unit'], quantity=body['quantity'], production_no=facts.get('production_no', ''),
                 contract_no=facts.get('contract_no', ''), order_no=facts.get('order_no', ''),
                 purchase_ids=(purchase.get('source_line_id'), facts.get('source_line_id')),
-                parts=[{'lot': part['dye_lot'], 'roll_no': part['roll_no'], 'location': part['location']} for part in body['batches']])
+                original_order_no=linked.get('order_no', ''),
+                parts=[{'lot': part['dye_lot'], 'roll_no': part['roll_no'], 'location': part['location'],
+                        'quantity': part['quantity']} for part in body['batches']])
             continue
-        if entry['kind'] != 'RECEIPT' or body.get('handover_document_id') or body.get('manual_receipt_id'):
+        if (entry['kind'] != 'RECEIPT' or body.get('manual_receipt_id')
+                or reference is None and body.get('handover_document_id')):
             continue
         displayed = metadata.batch({'dye_lot': body.get('lot', ''), 'roll_no': body.get('roll_no', '')}, entry['id'])
-        yield dict(id=entry['id'], reference=metadata.headers.get(entry['id'], {}).get('delivery_reference', body.get('source_no', '')),
+        displayed_reference = metadata.headers.get(entry['id'], {}).get('delivery_reference', body.get('source_no', ''))
+        if reference is not None and (reference_key(displayed_reference) != reference
+                                      or body.get('subcontract_order_id') or body.get('legacy_opening')):
+            continue
+        channel = 'HANDOVER' if body.get('handover_document_id') else 'MANUAL'
+        yield dict(id=entry['id'], channel=channel, reference=displayed_reference,
             date=entry['business_date'],
-            counterparty=body.get('counterparty', ''), supplier_id='', item_code=body['item_code'], unit=body['unit'],
+            counterparty=body.get('counterparty', ''), supplier_id=body.get('receipt_supplier_id', '') if reference is not None else '',
+            item_code=body['item_code'], unit=body['unit'],
             quantity=body['quantity'], production_no=body.get('production_no', ''),
-            contract_no=body.get('contract_no', ''), order_no='', purchase_ids=(), parts=[{
-                'lot': displayed['dye_lot'], 'roll_no': displayed['roll_no'], 'location': body.get('location', ''),
+            contract_no=body.get('contract_no', ''), order_no='',
+            original_order_no=(body.get('procurement_receipt') or {}).get('source_facts', {}).get('order_no', ''),
+            purchase_ids=(), parts=[{
+                'lot': displayed['dye_lot'], 'roll_no': displayed['roll_no'], 'location': body.get('location', ''), 'quantity': body['quantity'],
             }])
     if not include_purchase:
         return
@@ -87,10 +104,21 @@ def manual_receipts(db, entries, *, include_purchase=True):
             continue
         facts, body = json.loads(row.source_json), json.loads(row.payload_json)
         body = metadata.receipt({**body, 'id': row.id})
+        displayed_reference = body.get('delivery_reference', row.delivery_reference)
+        if reference is not None and reference_key(displayed_reference) != reference:
+            continue
         supplier = (body.get('master_references') or {}).get('supplier') or {}
-        parts = [{'lot': part.get('dye_lot', ''), 'roll_no': part.get('roll_no', ''), 'location': part.get('location', '')}
+        parts = [{'lot': part.get('dye_lot', ''), 'roll_no': part.get('roll_no', ''), 'location': part.get('location', ''),
+                  'quantity': part.get('accepted_quantity', '')}
                  for part in (body.get('receipt_lines') or []) if part.get('batch_id')]
-        yield dict(id=PREFIX + row.id, reference=body.get('delivery_reference', row.delivery_reference),
+        if reference is not None and not parts:
+            parts = [{'lot': part['dye_lot'], 'roll_no': part['roll_no'], 'location': batch.location, 'quantity': quantity}
+                     for batch, quantity in db.execute(select(FabricStockBatch, FabricInventoryMovement.quantity)
+                         .join(FabricInventoryMovement, FabricInventoryMovement.batch_id == FabricStockBatch.id)
+                         .where(FabricStockBatch.factory_id == handover.FACTORY, FabricStockBatch.receipt_id == row.id,
+                                FabricInventoryMovement.factory_id == handover.FACTORY))
+                     for part in [metadata.batch({'dye_lot': batch.dye_lot, 'roll_no': batch.roll_no}, batch.id)]]
+        yield dict(id=PREFIX + row.id, channel='PURCHASE', reference=displayed_reference,
             date=row.receipt_date, counterparty=facts.get('supplier', ''), supplier_id=supplier.get('id', ''),
             item_code=facts.get('material_code', ''), unit=row.unit, quantity=row.quantity, parts=parts,
             production_no=facts.get('production_no', ''), contract_no=facts.get('contract_no', ''),
@@ -179,6 +207,35 @@ def prior_receipts(db, row, data, entries, amounts, links, *, line_ids=None, pos
         items.sort(key=lambda item: (item['exact_reference'], item['can_link'], item['date'], item['id']), reverse=True)
         result[line_id] = {'items': items, 'review_token': digest(items)}
     return result
+
+
+def attach_receipt_evidence(db, movements, entries, links, document_id):
+    """Resolve history IDs and the actual receiver, never the user who linked an old receipt."""
+    linked = {row['id']: row['receipt_id'] for row in links.values() if row['document_id'] == document_id}
+    purchase_ids = {key[len(PREFIX):] for key in linked.values() if key.startswith(PREFIX)}
+    purchases = {}
+    if purchase_ids:
+        purchases = {row.id: row for row in db.execute(
+            select(FabricReceipt.id, FabricReceipt.actor_name, FabricReceipt.occurred_at).where(
+                FabricReceipt.factory_id == handover.FACTORY, FabricReceipt.id.in_(purchase_ids)))}
+    for movement in movements:
+        if movement['kind'] != 'RECEIPT' or movement['reversed']:
+            continue
+        operation = movement['operation_id']
+        key = linked.get(operation, operation)
+        if key.startswith(PREFIX):
+            purchase = purchases.get(key[len(PREFIX):])
+            if purchase:
+                movement.update(receipt_id=purchase.id, receipt_actor_name=purchase.actor_name,
+                                receipt_occurred_at=purchase.occurred_at)
+            continue
+        receipt = entries.get(key)
+        if not receipt or receipt['kind'] != 'RECEIPT':
+            continue
+        # Manual receipts use the header ID in history, even for a split across bins.
+        header = entries.get(receipt['data'].get('manual_receipt_id')) or receipt
+        movement.update(receipt_id=header['id'], receipt_actor_name=header['actor_name'],
+                        receipt_occurred_at=header['occurred_at'])
 
 
 def can_review(actor):

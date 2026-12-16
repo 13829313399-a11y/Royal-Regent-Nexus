@@ -8,6 +8,13 @@ import {
   fabricGuidePhotoNote, fabricGuideTitle, fabricGuideWorkflow as workflow, type FabricGuideDestination,
 } from './fabricUsageGuide'
 import './fabric-usage-guide.css'
+import { initializationViews } from './navigation'
+
+const props = defineProps<{ setupAccess?: string[] }>()
+function visibleDestination(destination: FabricGuideDestination) {
+  const id = destination.query.view
+  return !id || !initializationViews.includes(id) || props.setupAccess?.includes(id)
+}
 
 const emit = defineEmits<{ close: []; navigate: [destination: FabricGuideDestination] }>()
 const query = ref('')
@@ -204,7 +211,7 @@ async function printGuide() {
                   <p v-if="failed.has(photo.src)" class="fabric-guide-image-error" role="alert">截图未能加载，可刷新页面重试。文字步骤仍可阅读。</p>
                 </figure>
                 <div class="fabric-guide-destinations fabric-guide-tools">
-                  <button v-for="destination in chapter.destinations" :key="destination.label" type="button" @click="emit('navigate', destination)">
+                  <button v-for="destination in chapter.destinations.filter(visibleDestination)" :key="destination.label" type="button" @click="emit('navigate', destination)">
                     {{ destination.label }} <ArrowRight :size="15" aria-hidden="true" />
                   </button>
                 </div>

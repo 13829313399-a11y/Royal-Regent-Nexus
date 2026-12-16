@@ -11,6 +11,16 @@
 .fabric-entry-document textarea {
   resize: vertical;
 }
+.fabric-entry-document .fabric-intake-readonly {
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
 .fabric-entry-receipt .fabric-batch-customer { max-width: 23rem; margin-bottom: 12px; }
 .fabric-entry-receipt .fabric-receipt-fields {
   margin-top: 0;
@@ -26,8 +36,8 @@
   .fabric-entry-document .fabric-entry-document-batch {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .fabric-entry-receipt:not(.fabric-batch-receipt) .fabric-entry-document .fabric-intake-extra-fields {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.2fr);
+  .fabric-entry-receipt:not(.fabric-batch-receipt) .fabric-entry-document :is(.fabric-intake-document-fields, .fabric-intake-extra-fields) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr);
   }
   .fabric-entry-receipt .fabric-intake-header,
   .fabric-entry-receipt .fabric-intake-body {
@@ -50,6 +60,10 @@
   }
 }
 @media (max-width: 700px) {
+  .fabric-entry-document .fabric-intake-readonly {
+    min-height: 44px;
+    font-size: 16px;
+  }
   .fabric-entry-receipt.fabric-touch-dialog[role="dialog"] .receipt-lines-table tr {
     grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 8px;

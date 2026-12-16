@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { DOMWrapper, mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { ref } from 'vue'
 import { CalendarDate } from '@internationalized/date'
+import { remainingBundles } from '../receiptPackaging'
 import StockLedger from '../WarehouseStockLedger.vue'
 import { inventorySearchKey } from '../inventorySearch'
 import { sortStockRows } from '../stockLedger'
@@ -26,6 +27,20 @@ function open(rows: WarehouseBatch[], canOperate = true) {
 afterEach(() => { wrapper?.unmount(); wrapper = undefined })
 
 describe('fabric stock queries and selection', () => {
+  it('converts each row separately even when two rolls share one frozen packaging group', () => {
+    const common = { receipt_record_id: 'R', packaging_group_id: '1', bundle_standard: '20' }
+    const view = open([batch('X', { ...common, quantity: '23' }), batch('Y', { ...common, quantity: '17' }),
+      batch('Z', { quantity: '1' })])
+    const rows = view.findAll('tbody tr').map(row => row.text())
+    expect(rows.filter(text => text.includes('按标准剩余：1整捆＋3码尾料'))).toHaveLength(1)
+    expect(rows.filter(text => text.includes('按标准剩余：17码尾料'))).toHaveLength(1)
+    expect(rows.filter(text => text.includes('未记整捆标准'))).toHaveLength(1)
+    expect(remainingBundles(batch('A', { ...common, quantity: '40' }))).toBe('按标准剩余：2整捆')
+    expect(remainingBundles(batch('B', { ...common, quantity: '0' }))).toBe('按标准剩余：0整捆')
+    expect(remainingBundles(batch('C', { bundle_standard: '0.1', quantity: '0.300001', unit: '米' })))
+      .toBe('按标准剩余：3整捆＋0.000001米尾料')
+  })
+
   it('separates net outbound and rework in the row and batch details', async () => {
     const view = open([batch('RW', { outbound_quantity:'2', rework_quantity:'3' })])
     const row = view.get('tbody tr')
@@ -44,7 +59,7 @@ describe('fabric stock queries and selection', () => {
   })
   it('shows current quantity and location while keeping batch identifiers in the collapsed history', async () => {
     const view = open([batch('BATCH-1', { quality_status: 'HOLD' })])
-    const trigger = view.findAll('tbody button').find(button => button.text() === '详情')!
+    const trigger = view.findAll<HTMLButtonElement>('tbody button').find(button => button.text() === '详情')!
     trigger.element.focus()
     await trigger.trigger('click'); await flushPromises()
     const dialog = new DOMWrapper(document.body).get('[role="dialog"]')
@@ -121,7 +136,7 @@ describe('fabric stock queries and selection', () => {
     const a = batch('A'), b = batch('B', { quantity: '10' })
     const view = open([a, b])
     await view.get('[aria-label="选择库存 A"]').setValue(true)
-    expect(view.get<HTMLInputElement>('[aria-label="选择当前页可出库库存"]').element.indeterminate).toBe(true)
+    expect(view.get<HTMLInputElement>('[aria-label="选择当前页有仓位的库存"]').element.indeterminate).toBe(true)
     await view.get('[aria-label="库存排序"]').setValue('QUANTITY_DESC')
     expect(view.get('tbody tr').text()).toContain('布料B')
     search.value = '布料B'; await flushPromises()
