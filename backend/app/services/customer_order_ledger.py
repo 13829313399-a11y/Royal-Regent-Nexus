@@ -1010,7 +1010,9 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                          if (factory, customer) == ("huaxing", "buzzbee") else None)
         report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule,
                                 intake_source=intake_source)
-        if jakks_legacy_reused:
+        # The shared online row projection does not move QF groups or debit
+        # the pre-existing ITEM quantities. Download the native schedule.
+        if jakks_legacy_reused or (factory, customer) == ('huaxing', 'seasons'):
             report["native_output_required"] = True
         schedule_result["schedule_sync"] = report
         schedule_warnings = report["warnings"]

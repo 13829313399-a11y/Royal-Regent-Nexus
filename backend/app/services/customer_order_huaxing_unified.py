@@ -291,6 +291,7 @@ def map_record(row, record, customer_code):
         row.update(reference_no=get('oc_no') or get('oqf_no'), production_no=get('oqf_no'),
                    order_type=get('document_type'), _seasons_qf=get('oqf_no'),
                    _seasons_explicit_qf=bool(record.get('_explicit_qf')),
+                   _seasons_conflicting_qf=bool(record.get('_conflicting_qf')),
                    _seasons_source_difference=bool(record.get('_advisory_source_difference')),
                    product_name_en=get('english_name'))
         row['_seasons_source_sha256'] = get('_source_sha256')

@@ -1478,7 +1478,7 @@ def create_unified_customer_preview(
         book = _load_workbook(schedule_content)
         try:
             if factory_id == 'huaxing':
-                annotate(book, detail_rows)
+                annotate(book, detail_rows, parser_warnings)
             else:
                 for row in detail_rows:
                     old_filename_conflict(book, row)
