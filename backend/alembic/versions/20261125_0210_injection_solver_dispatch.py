@@ -2,9 +2,9 @@
 
 from alembic import op
 import sqlalchemy as sa
-from app.models.injection_planning_schema_0205 import define_tables
-from app.models.injection_planning_schema_0208 import add_optimizer
-from app.models.injection_planning_schema_0210 import add_dispatch
+from app.migration_support.injection_planning_schema_0205 import define_tables
+from app.migration_support.injection_planning_schema_0208 import add_optimizer
+from app.migration_support.injection_planning_schema_0210 import add_dispatch
 
 revision = "20261125_0210"
 down_revision = "20261125_0209"

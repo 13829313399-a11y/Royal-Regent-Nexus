@@ -19,6 +19,7 @@ from app.services.identity_resolver import assignment_active, utc_now
 from app.services.identity_sources import source_is_active, binding_grants
 from app.services.system_positions import get_system_position
 from app.services.iam_scope import default_permission_access_kind
+from app.services.permission_codes import is_retired_permission
 
 
 def external_only(permissions, overrides=(), *, at=None) -> bool:
@@ -104,7 +105,7 @@ def eligible_assignments(db, accounts, *, at=None):
         AuthPermissionMetadata, AuthPermissionMetadata.permission_id == AuthPermission.id))
     permissions, read_codes = {}, set()
     for permission, metadata in catalog:
-        if metadata and metadata.status != "active":
+        if is_retired_permission(permission.code) or (metadata and metadata.status != "active"):
             continue
         permissions[permission.id] = permission
         if (metadata.access_kind if metadata else default_permission_access_kind(permission.code)) == "read":

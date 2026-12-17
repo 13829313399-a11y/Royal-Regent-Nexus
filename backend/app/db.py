@@ -896,6 +896,8 @@ def validate_injection_retirement_history(connection, revisions) -> None:
 
 
 def init_db() -> None:
+    if settings.injection_center_enabled:
+        from app.models import injection_center  # noqa: F401
     with engine.connect() as connection:
         if inspect(connection).has_table("alembic_version"):
             validate_injection_retirement_history(
@@ -1014,7 +1016,11 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine, tables=[table for name, table in Base.metadata.tables.items()
                             # Cutting, engineering and JP intake require explicit migrations.
                             if not name.startswith(("cutting_ops_", "jp_intake_", "engineering_bom_", "material_plan_", "material_purchase_", "qc_dossier_"))
-                            and not name.startswith(("online_document", "injection_planning_"))
+                            and not name.startswith("online_document")
+                            and (not name.startswith("injection_center_") or (
+                                settings.injection_center_enabled and "auth_users" not in existing_tables
+                                and settings.app_env.lower().strip() in {"development", "test", "local"}
+                            ))
                             and (not name.startswith("carton_special_") or "auth_users" not in existing_tables)
                             and (name != "carton_price_reviews" or "auth_users" not in existing_tables)
                             # Existing stores add the reference cache only through canonical 0186.

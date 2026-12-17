@@ -11,7 +11,7 @@
 | [backend](../../backend) | [FastAPI 注册](../../backend/app/main.py)、[服务](../../backend/app/services)、[Schema](../../backend/app/schemas)、[模型](../../backend/app/models)、[迁移](../../backend/alembic/versions) | 在项目 Python 环境从 backend 执行 `python -m pytest tests/<文件>`。只读检查迁移端点用 `python -m alembic -c alembic.ini heads` |
 | 治理 CLI | [任务证据与交接](task-lifecycle.md) | `npm run check:agent-docs`（只读自检，独立于构建）、`npm run test:task-lifecycle`、`npm run test:agent-docs` |
 
-后端按 Asia/Shanghai 解释业务日期，API 从 /api 注册，健康检查为 /health。本地数据库按模块支持范围选择，生产使用 PostgreSQL。六厂区 ID 见后端 [ALLOWED_FACTORY_IDS](../../backend/app/services/auth.py) 和前端 [productionFactoryContextIds](../../src/data/enterpriseMock.ts)。`group` 是集团上下文；具体业务操作由服务端按厂区及任职授权。啤办使用 `/api/injection`，四厂排产使用 [injection-planning](../project-memory/production.md#injection)。
+后端按 Asia/Shanghai 解释业务日期，API 从 /api 注册，健康检查为 /health。本地数据库按模块支持范围选择，生产使用 PostgreSQL。六厂区 ID 见后端 [ALLOWED_FACTORY_IDS](../../backend/app/services/auth.py) 和前端 [productionFactoryContextIds](../../src/data/enterpriseMock.ts)。`group` 是集团上下文；具体业务操作由服务端按厂区及任职授权。啤办使用 `/api/injection`，[注塑排产中枢](../project-memory/production.md#injection)在本地隔离试跑时使用 `/api/injection-center/{factory}`，见[启动说明](../business/injection-center-contract.md#隔离启动与验证)。
 
 ## 服务、边缘程序与独立工具
 

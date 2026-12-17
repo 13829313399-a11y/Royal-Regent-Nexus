@@ -123,6 +123,7 @@ def test_fixed_system_position_definition_contract():
     assert set(general_manager.permission_codes) == positions.GENERAL_MANAGER_PERMISSION_CODES
     assert positions.GENERAL_MANAGER_EXCLUDED_BUSINESS_PERMISSION_CODES == frozenset(
         (
+            permission_codes.CARTON_SCHEDULE_WITHDRAW,
             "customer_price:settings_read",
             "customer_price:settings_manage",
             *permission_codes.INDONESIA_MATERIAL_PERMISSION_CODES,
@@ -131,12 +132,6 @@ def test_fixed_system_position_definition_contract():
             *permission_codes.QC_INSPECTION_PERMISSION_CODES,
             *permission_codes.SPRAY_OPS_PERMISSION_CODES,
             "shipping:read", "shipping:import", "shipping:confirm", "shipping:write",
-            *("injection_planning:" + action for action in (
-                "read", "master_write", "settings_write", "import_preview", "import_confirm",
-                "template_approve", "source_download", "opening_correct", "cost_read", "cost_write",
-                "plan_read", "plan_write", "plan_publish", "material_ready", "execution_write", "quality_confirm",
-                "report_write", "report_correct", "board_read", "history_read", "export",
-            )),
             *permission_codes.CUTTING_OPS_PERMISSION_CODES,
             *permission_codes.ENGINEERING_BOM_PERMISSION_CODES,
             *permission_codes.MATERIAL_PLAN_PERMISSION_CODES,
@@ -313,8 +308,10 @@ def test_fixed_system_position_definition_contract():
         "position_warehouse_keeper",
     ):
         warehouse = positions.get_system_position(role_id)
-        fabric_control = permission_codes.FABRIC_CONTROL_CODES if role_id != "position_warehouse_keeper" else ()
-        assert warehouse.permission_codes == positions.WAREHOUSE_PERMISSION_CODES + fabric_control
+        controls = () if role_id == "position_warehouse_keeper" else (
+            permission_codes.CARTON_SCHEDULE_WITHDRAW, *permission_codes.FABRIC_CONTROL_CODES,
+        )
+        assert warehouse.permission_codes == positions.WAREHOUSE_PERMISSION_CODES + controls
         assert {"fabric_operations:read", "fabric_operations:operate",
                 "semi_operations:read", "semi_operations:operate"} <= set(warehouse.permission_codes)
         assert not {"fabric_operations:quality",
