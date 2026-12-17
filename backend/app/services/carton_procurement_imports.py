@@ -334,7 +334,9 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                     if justplay.label(sheet.title) != justplay.MAIN:
                         continue
                     if recognize_b:
-                        return justplay.native_sheets(workbook)
+                        if any(justplay.label(sh.title).casefold() == "item表" for sh in sheets):
+                            raise HTTPException(422, "原表与 ITEM 表不能混在同一文件，请分开上传")
+                        return justplay.native_sheets(workbook, include_history=True)
                     headers = next(sheet.iter_rows(min_row=3, max_row=3, max_col=64, values_only=True), ())
                     if {"订单编号", "接单类型", "子货号", "截数期"} <= set(map(justplay.label, headers)):
                         raise HTTPException(422, "请在华康 B 多客户排期入口上传 Justplay 原表")
@@ -351,6 +353,13 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                     if len(sheets) > 24:
                         raise HTTPException(422, "华康 B 排期工作表过多，请核对原文件")
                     selected = [b_sheet]
+                    first = next(b_sheet.iter_rows(max_row=1, max_col=1, values_only=True), (None,))
+                    if justplay.jp_item_title(first[0]) and "接单表" in workbook.sheetnames:
+                        if workbook["接单表"].sheet_state != "visible" or b_sheet.sheet_state != "visible":
+                            raise HTTPException(422, "请核对 JP 接单表和 ITEM 表是否都可见")
+                        selected.append(workbook["接单表"])
+                        if "原始_华康B" in workbook.sheetnames:
+                            selected.append(workbook["原始_华康B"])
                 if include_ignored_sheets:
                     official_options = False
                     if (_ORDER_TYPE_OPTIONS_SHEET in workbook.sheetnames
@@ -368,7 +377,7 @@ def _sheet_rows(filename: str, content: bytes, *, strict_item_limit: bool = Fals
                 sheets = selected
             for sheet in sheets:
                 if strict_item_limit:
-                    row_limit = (B_SCHEDULE_SCAN_ROWS if sheet is b_sheet else MAX_IMPORT_ROWS
+                    row_limit = (B_SCHEDULE_SCAN_ROWS if b_sheet is not None else MAX_IMPORT_ROWS
                                  if 'item' in sheet.title.casefold() else MAX_IMPORT_ROWS + 1)
                     if strict_row_limit is not None:
                         row_limit = min(row_limit, strict_row_limit)
@@ -1014,9 +1023,9 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
 
 def _parse_weekly(filename: str, content: bytes, *, recognize_b=False) -> dict[str, Any]:
     sheets = _sheet_rows(filename, content, strict_item_limit=True, include_ignored_sheets=True, recognize_b=recognize_b)
-    if recognize_b and len(sheets) == 1 and sheets[0][0] == "华康B":
+    if recognize_b and sheets and sheets[0][0] == "华康B" and sheets[0][1]:
         from app.services.huakang_b_justplay import parse_native
-        return parse_native(sheets[0])
+        return parse_native(sheets)
     b_sheet = next((sheet for sheet in sheets if recognize_b and _b_item_header(sheet[0], sheet[1])), None)
     if b_sheet:
         permitted = B_TRACE_SHEETS | {"接单表", "正单评审表", "映射说明", b_sheet[0]}
@@ -1024,6 +1033,8 @@ def _parse_weekly(filename: str, content: bytes, *, recognize_b=False) -> dict[s
         if unknown:
             raise HTTPException(422, "华康 B 排期有未识别工作表，请先核对是否有业务明细：" + "、".join(unknown))
         parsed = _parse_item_schedule([b_sheet], huakang_b=True)
+        from app.services.huakang_b_justplay import read_jp_item
+        read_jp_item(parsed, b_sheet, sheets)
         parsed["warnings"] = ["只读取 ITEM 表；其余已识别工作表保留追溯。已验货与待确认走货分区仅留历史。"]
         return parsed
     item_sheets = [sheet for sheet in sheets if "item" in sheet[0].casefold()]

@@ -297,7 +297,7 @@ def test_workspace_reads_all_effective_batches_excludes_deleted_and_limits_paylo
 
 def test_schedule_audit_replays_many_events_with_one_source_index_per_reader(db, monkeypatch):
     from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch, CartonOrder
-    from app.services import carton_procurement as core
+    from app.services import carton_schedule_order_actions as core
     from app.services.carton_schedule_tracking import identity, legacy_identity
 
     factory = "huakang-b"

@@ -431,8 +431,31 @@ def test_justplay_requires_official_sheet_and_exact_headers():
             export_heyuan(source, "test.xlsx")
     with pytest.raises(HTTPException, match="华康 B"):
         parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", justplay(), "huakang-a")
-    with pytest.raises(HTTPException, match="Justplay"):
+    with pytest.raises(HTTPException, match="文件已有 ITEM 表"):
         export_heyuan(workbook([row("Alpha", "A")]), "统一表.xlsx")
+
+
+def test_export_distinguishes_item_header_from_sheet_name():
+    from app.services.huakang_b_heyuan_export import export_heyuan
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "item表"
+    sheet.append(["统一排期"])
+    sheet.append(["合同基本信息"])
+    sheet.append(HEADERS)
+    sheet.append(["在排订单"])
+    data = BytesIO()
+    book.save(data)
+    with pytest.raises(HTTPException, match="文件已有 ITEM 表"):
+        export_heyuan(data.getvalue(), "小写.xlsx")
+
+    other = Workbook()
+    other.active.title = "ITEM表"
+    other.active.append(["其他格式"])
+    data = BytesIO()
+    other.save(data)
+    with pytest.raises(HTTPException, match="需有唯一可见"):
+        export_heyuan(data.getvalue(), "同名.xlsx")
 
 
 def test_justplay_conversion_is_read_only_and_intake_is_per_customer(monkeypatch, tmp_path):
@@ -595,3 +618,214 @@ def test_justplay_honors_explicit_denials_in_legacy_mode(action, monkeypatch):
     with pytest.raises(HTTPException) as error:
         authorize_business(None, denied, "huakang-b", permission)
     assert error.value.status_code == 403
+
+
+def test_business_one_upload_export_date_revision_and_permissions(monkeypatch, tmp_path):
+    from openpyxl import load_workbook
+    import test_molding_sample_api as auth
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    monkeypatch.setitem(auth.TEST_USER_SPECS, "jp-sales", ("jp", "业务", "position_sales_business", "huakang-b", "sales-business"))
+    with make_client(monkeypatch) as client:
+        from app.services import carton_file_jobs as jobs
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonImportBatch
+        from app.models.customer_order_ledger import OrderLedgerLine, OrderLedgerSource
+        monkeypatch.setattr(jobs, "LOCK_ROOT", tmp_path)
+        monkeypatch.setattr(jobs, "_jobs", {})
+        login_as(client, "admin")
+        customer(client, "AA", "Alpha")
+        customer(client, "BB", "Beta")
+        source = justplay()
+        files = {"file": ("fixture.xlsx", source)}
+        assert client.post(B + "/jobs", params={**FACTORY, "origin": "warehouse"}, files=files).status_code == 422
+        wh, _ = start(client, source)
+        assert client.post(f"{B}/jobs/{wh}/export-heyuan", params=FACTORY).status_code == 404
+        login_as(client, "jp-sales")
+        identifier, undated = start(client, source, "business", day="")
+        base = f"{B}/jobs/{identifier}"
+        assert undated["as_of_date"] == "" and undated["order_count"] == 2
+        confirm(client, identifier, undated, expected=422)
+        output = client.post(base + "/export-heyuan", params=FACTORY)
+        assert output.status_code == 200 and output.headers["cache-control"] == "private, no-store"
+        book = load_workbook(BytesIO(output.content))
+        assert book["ITEM表"]["E5"].value == "SO-A"
+        assert book["映射说明"]["C2"].value == "fixture.xlsx"
+        assert client.post(base + "/export-heyuan", params={"factory_id": "huaxing"}).status_code == 404
+        login_as(client, "admin")
+        assert client.post(base + "/export-heyuan", params=FACTORY).status_code == 404
+        login_as(client, "jp-sales")
+        assert client.post(base + "/mapping", params=FACTORY, json={"as_of_date": "2026-02-30"}).status_code == 422
+        dated = {"as_of_date": "2026-12-15"}
+        check = client.post(base + "/mapping", params=FACTORY, json=dated).json()
+        assert check["as_of_date"] == dated["as_of_date"] and check["fingerprint"] != undated["fingerprint"]
+        assert client.get(base, params=FACTORY).json()["preview"]["as_of_date"] == ""
+        stale = {**dated, "fingerprint": undated["fingerprint"]}
+        assert client.post(base + "/confirm", params=FACTORY, json=stale).status_code == 409
+        with SessionLocal() as db:
+            assert not any(db.query(model).count() for model in (OrderLedgerLine, OrderLedgerSource, CartonImportBatch))
+        body = {**dated, "fingerprint": check["fingerprint"]}
+        saved = client.post(base + "/confirm", params=FACTORY, json=body)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["preview"]["ledger"]["created"] == 2
+        assert len(saved.json()["batches"]) == 2
+        unified, _ = start(client, output.content, "business", day="2026-12-15")
+        assert client.post(f"{B}/jobs/{unified}/export-heyuan", params=FACTORY).status_code == 422
+
+        # Independent auto-previews must not share a lease, even for identical bytes.
+        assert client.post(base + "/release", params=FACTORY).status_code == 404
+        def begin_temporary():
+            r = client.post(B + "/jobs", params={**FACTORY, "origin": "business"},
+                            data={"temporary": "true"}, files=files)
+            assert r.status_code == 202, r.text
+            url = B + "/jobs/" + r.json()["id"]
+            for _ in range(100):
+                state = client.get(url, params=FACTORY).json()
+                if state.get("preview"):
+                    return url
+                sleep(.05)
+            pytest.fail("temporary preview not ready")
+
+        first = begin_temporary()
+        second = begin_temporary()
+        assert first != second
+        login_as(client, "admin")
+        assert client.post(first + "/release", params=FACTORY).status_code == 404
+        login_as(client, "jp-sales")
+        assert client.post(first + "/release", params=FACTORY).status_code == 204
+        assert client.get(first, params=FACTORY).status_code == 410
+        assert client.get(second, params=FACTORY).json()["preview"]["active_count"] == 3
+        assert client.post(second + "/release", params=FACTORY).status_code == 204
+
+
+def jp_report(*, changed=False, mixed=False, restored=False):
+    from openpyxl import load_workbook
+    book = load_workbook(BytesIO(justplay(suffix="")))
+    for name, heading in (("华康B", "接单未完成报表"), ("问单", "问单排货报表"),
+                          ("取消单", "接单取消单报表"), ("华康B已验货", "2026年接单已验货排货报表")):
+        tab = book[name]
+        tab["E1"] = "华康B车间JP客" + heading
+        tab["Y3"] = "备注"
+    main = book["华康B"]
+    main["Y5"] = "换纸箱，成品库存转单"
+    main["B6"], main["E6"] = "WM", "B"
+    if mixed:
+        book["问单"]["E1"] = "另一客户"
+    for so in ("DONE", "CANCEL", "SPLIT"):
+        vals = [cell.value for cell in main[5]]
+        vals[0] = vals[4] = so
+        if changed and so == "SPLIT":
+            continue
+        if changed and so in {"DONE", "CANCEL"}:
+            target = book["取消单" if so == "CANCEL" else "华康B已验货"]
+            if so == "CANCEL":
+                vals[22] = "取消单"
+            target.append(vals)
+        else:
+            main.append(vals)
+    if changed:
+        main["G5"], main["J5"], main["L5"], main["T5"] = "ROOT CB0", "密封盒", 12, 5
+        main["J6"] = "新版"
+    if restored:
+        main["I5"] = "恢复"
+    data = BytesIO()
+    book.save(data)
+    return data.getvalue()
+
+
+def test_jp_file_identification_and_commercial_alignment():
+    from openpyxl import load_workbook
+    from app.services.carton_procurement_imports import parse_carton_file
+    from app.services.huakang_b_heyuan_export import export_heyuan
+    def parse(source):
+        return parse_carton_file("WEEKLY_SCHEDULE", "test.xlsx", source, "huakang-b")
+    with pytest.raises(HTTPException, match="客户标题"):
+        parse(jp_report(mixed=True))
+    damaged = load_workbook(BytesIO(jp_report()))
+    damaged["华康B"]["E1"] = "另一客户"
+    stream = BytesIO()
+    damaged.save(stream)
+    with pytest.raises(HTTPException, match="客户标题"):
+        parse(stream.getvalue())
+    data = jp_report(changed=True)
+    original = parse(data)
+    output = export_heyuan(data, "source.xlsx")
+    mapped = parse(output)
+    assert original["jp_complete"] and mapped["jp_complete"]
+    assert original["section_counts"] == mapped["section_counts"]
+    assert len(original["huakang_b_history"]) == 2
+    from decimal import Decimal
+    def commercial_fields(info):
+        return [dict(values, amount_hkd=Decimal(values["amount_hkd"])) for values in info["business_details"].values()]
+    assert commercial_fields(original) == commercial_fields(mapped)
+    assert "换纸箱" in original["rows"][0]["note"] == mapped["rows"][0]["note"]
+    legacy = load_workbook(BytesIO(output))
+    legacy["ITEM表"]["AD5"] = "订单备注"
+    past = BytesIO()
+    legacy.save(past)
+    assert "换纸箱" in parse(past.getvalue())["rows"][0]["note"]
+    broken = load_workbook(BytesIO(output))
+    broken["接单表"]["D5"] = "SO-OTHER"
+    stream = BytesIO()
+    broken.save(stream)
+    with pytest.raises(HTTPException, match="不一致"):
+        parse(stream.getvalue())
+
+
+def test_jp_full_report_holds_old_demand_and_recovers(monkeypatch, tmp_path):
+    import test_molding_sample_api as auth
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        from app.services import carton_file_jobs
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonImportBatch
+        from app.models.customer_order_ledger import OrderLedgerLine
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        customer(client, "JP", "JP")
+        customer(client, "BB", "Beta")
+        job, first = start(client, jp_report(), "business")
+        assert first["unresolved_count"] == 0 and first["order_count"] == 5
+        assert {item["customer_code"] for item in first["mapping"]} == {"JP"}
+        confirm(client, job, first, expected=422, overrides={"WM": "BB"})
+        original = confirm(client, job, first)
+        draft_payload = {**_order_payload(), **FACTORY, "customer_name": "JP", "customer_code": "JP",
+                         "contract_no": "SPLIT", "item_no": "ROOT", "customer_po": "00003",
+                         "product_order_quantity": "60", "customer_due_date": "2026-12-18",
+                         "schedule_source": {"batch_id": original["batches"][0]["batch_id"],
+                                             "source_sheet": "华康B", "source_row": 10}}
+        created = client.post(BASE + "/orders", json=draft_payload)
+        assert created.status_code == 201, created.text
+        draft = created.json()
+        second = start(client, jp_report(changed=True), "business", day="2026-12-15")
+        info = second[1]["jp_changes"]
+        assert info["inspected"] == 1 and info["cancelled"] == ["CANCEL"]
+        assert len(info["holds"]) == 2 and "包装版本" in info["changed"][0]
+        receipt = confirm(client, *second)
+        assert receipt["preview"]["ledger"]["updated"] == 1
+        retry = confirm(client, *second)
+        assert retry["batches"][0]["duplicate"] and retry["preview"]["jp_changes"] == info
+        shown = {item["contract_no"]: item for item in summary(client)["items"]}
+        assert set(shown) == {"A", "B", "SPLIT"}
+        assert all(not shown[k]["can_order"] for k in ("A", "SPLIT"))
+        assert "货号或包装" in shown["A"]["label"]
+        assert "拆单" in shown["SPLIT"]["label"]
+        rejected = client.post(f"{BASE}/orders/{draft['order_no']}/submit-supplier",
+                               json={**FACTORY, "expected_revision": draft["revision"]})
+        assert rejected.status_code == 409 and "暂停下单" in rejected.text
+        payload = {**_order_payload(), **FACTORY, "customer_name": "JP", "customer_code": "JP",
+                   "contract_no": "A", "item_no": "ROOT", "customer_po": "00003",
+                   "schedule_source": {"batch_id": original["batches"][0]["batch_id"],
+                                       "source_sheet": "华康B", "source_row": 5}}
+        response = client.post(BASE + "/orders", json=payload)
+        assert response.status_code == 409 and "货号或包装" in response.text
+        with SessionLocal() as db:
+            assert db.query(OrderLedgerLine).count() == 5
+            assert all("unit_price_hkd" not in b.parse_summary_json for b in db.query(CartonImportBatch))
+        again = start(client, jp_report(restored=True), "business", day="2026-12-16")
+        assert len(again[1]["jp_changes"]["restored"]) == 2
+        confirm(client, *again)
+        shown = {item["contract_no"]: item for item in summary(client)["items"]}
+        assert shown["A"]["can_order"] and "暂停" not in shown["SPLIT"]["label"]
+        released = client.post(f"{BASE}/orders/{draft['order_no']}/submit-supplier",
+                               json={**FACTORY, "expected_revision": draft["revision"]})
+        assert released.status_code == 200, released.text

@@ -198,7 +198,7 @@ function navigate(section: CustomerOrderCenterSection) {
         <ol v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">
           <li><b>01</b><span>上传 Justplay 原表或统一排期</span></li>
           <li><b>02</b><span>核对客名与在排正单</span></li>
-          <li><b>03</b><span>确认入账并同步纸箱仓</span></li>
+          <li><b>03</b><span>生成统一表或同步已有排期</span></li>
         </ol>
         <ol v-else-if="activeFactory.id === 'huakang-b'">
           <li><b>01</b><span>准备排期与货价参照</span></li>
@@ -210,7 +210,7 @@ function navigate(section: CustomerOrderCenterSection) {
           <li><b>02</b><span>确认后保存订单台账</span></li>
           <li><b>03</b><span>发送订单与凭出货单确认走货</span></li>
         </ol>
-        <p v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">纸箱仓同步结果见「我的导入记录」。订单的发送状态单独记录。</p>
+        <p v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">生成河源统一表时自动入账并同步纸箱仓。可查「我的导入记录」。</p>
         <p v-else>{{ activeFactory.id === 'huakang-b' ? '问单导出不等于已录入金山或成为正式订单。' : '订单中心不维护生产、物料、库存或排产数据。' }}</p>
       </div>
     </aside>

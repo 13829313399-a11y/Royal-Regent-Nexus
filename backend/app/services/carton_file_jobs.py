@@ -115,6 +115,11 @@ def _expire(identifier):
             job.lock.release()
 
 
+def release_preview(job):
+    """Retire an unshared preview using the same locking rules as timeout cleanup."""
+    _expire(job.id)
+
+
 def start_job(owner, factory, operation, args, metadata):
     slot = _slots[_lane(operation)]
     fingerprint = hashlib.sha256(pickle.dumps((operation, args, metadata), protocol=5)).hexdigest()

@@ -1,5 +1,6 @@
 """Publish only confirmed, customer-scoped Huakang B orders in the warehouse transaction."""
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation
 from unicodedata import normalize
 
 from fastapi import HTTPException
@@ -164,6 +165,14 @@ def publish(db, user, by_customer, names, digest, as_of_date, published):
                     or not previous.get("huakang_b_archive") or line.data.get("contract_no") != facts["contract_no"]
                     or previous.get("as_of_date", "") > as_of_date):
                 raise HTTPException(409, f"{sheet} 第 {number} 行已有其他来源、更新版本或不同状态的订单，请先核对台账")
+            # Excel may serialize the same HKD value with fewer trailing zeros.
+            for key in ("unit_price_hkd", "amount_hkd"):
+                if facts.get(key) and line.data.get(key):
+                    try:
+                        if Decimal(str(facts[key])) == Decimal(str(line.data[key])):
+                            facts[key] = data[key] = line.data[key]
+                    except InvalidOperation:
+                        raise HTTPException(409, f"{sheet} 第 {number} 行原币金额无法核对，请先确认台账")
             if all(line.data.get(k) == value for k, value in facts.items()):
                 counts["unchanged"] += 1
                 continue
