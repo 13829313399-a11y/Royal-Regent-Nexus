@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     shipping_guide_edit_dir: Path | None = None
     app_name: str = "Royal Regent Nexus API"
     app_env: str = "development"
+    injection_center_enabled: bool = False
     database_url: str = f"sqlite:///{BACKEND_DIR / 'data' / 'royal_regent_nexus.db'}"
     session_cookie_secure: bool = False
     qc_mobile_public_origin: str = ""

@@ -28,8 +28,8 @@ describe('production module entry', () => {
     expect(enterpriseSource).not.toContain("injection_scheduling:read")
     expect(enterpriseSource).not.toContain('production:injection_scheduling:')
     expect(routerSource).toContain("path: '/modules/production/injection-scheduling'")
-    expect(routerSource).toContain('InjectionSchedulingPlaceholderView.vue')
-    expect(routerSource).not.toContain('InjectionSchedulingView.vue')
+    expect(routerSource).toContain('InjectionSchedulingView.vue')
+    expect(routerSource).not.toContain('InjectionSchedulingPlaceholderView.vue')
     expect(routerSource).not.toContain('injection_scheduling:read')
 
     const entry = getDepartmentModule('production', 'injection-scheduling')!
@@ -38,7 +38,7 @@ describe('production module entry', () => {
     }
     for (const factory of ['huaxing', 'huakang-a', 'huakang-b', 'huadeng'] as const) {
       const scoped = getFactoryScopedModule(entry, factory)
-      expect(scoped).toMatchObject({ status: '待重新设计', stats: '', statusMetrics: [], children: [], todos: [] })
+      expect(scoped).toMatchObject({ status: '排期工作台', stats: '', statusMetrics: [], children: [], todos: [] })
       expect(scoped.route).toBe('/modules/production/injection-scheduling?factory=' + factory)
     }
   })

@@ -151,7 +151,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/modules/production/injection-scheduling',
     name: 'injection-scheduling',
-    component: () => import('@/views/InjectionSchedulingPlaceholderView.vue'),
+    component: () => import('@/views/InjectionSchedulingView.vue'),
     meta: { title: '注塑排产中枢', fullPage: true, requiresAuth: true },
   },
   {

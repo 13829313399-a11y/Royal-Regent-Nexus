@@ -83,11 +83,11 @@ const guides: Record<string, Guide> = {
   },
   'injection-scheduling': {
     color: '#ac510d',
-    title: '注塑排产功能待重新设计',
+    title: '注塑排产中枢',
     features: [
-      [Factory, '厂区入口', '进入后可返回当前厂区的生产部。', '保留当前厂区'],
-      [CalendarDays, '排产计划', '暂不提供计划查询和发布。', '暂未开放'],
-      [ClipboardList, '啤办任务', '请从生产部的「啤办生产任务单」进入。', '请前往啤办生产任务单'],
+      [Factory, '机台排期', '查看车间队列与交期变化。', '试排与发布'],
+      [CalendarDays, '换模安排', '跟进已发布的换模顺序。', '查看现场进度'],
+      [ClipboardList, '产量登记', '打印登记表，逐笔核对班次产量。', '核对欠数'],
     ],
   },
   'three-d-printing': {
