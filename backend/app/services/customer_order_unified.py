@@ -1557,7 +1557,7 @@ def create_unified_customer_preview(
             warnings[2] = 'EDU 按客户完整合同/PO＋完整货号查重；同货号可手填相同生产单号，不合并不同订单，源排期不会被覆盖。'
             warnings.extend([
                 '已有同PO备料时沿用原EDUHX编号并续编子号，未匹配时续编新编号；重复单不再次写入或扣料。货期遇周末提前到周五，验货期提前一周，空白日期保持空白。',
-                '绿色行是备料：按纯PO号和货号匹配有余额的原备料；匹配不唯一或余额无法读取时提示核对，不扣最后一行。MK050-C301允许同PO下按该系列归组，其他颜色尾码保持独立。',
+                '绿色行是备料：按纯PO号和货号匹配有余额的原备料；匹配不唯一或余额无法读取时提示核对，不扣最后一行。同 PO 下仅 MK050-C301 和已确认的 TH001、BL201 货号组合可跨尾码扣原 MO。本批余量不足时不扣、不另建备料。',
             ])
     if cancel_only:
         warnings[:3] = [
@@ -1566,7 +1566,7 @@ def create_unified_customer_preview(
             '下载的是更新后的排期副本，上传的原文件保持不变。',
         ]
     preview = {
-        "preview_schema_version": PREVIEW_SCHEMA_VERSION + ('-huadeng-source-price-v1' if factory_id == 'huadeng' else '') + ('-goliath-compact-table-v1' if (factory_id, customer_code) == ('huadeng', 'goliath') else '') + ('-casdon-original-sku-v1' if (factory_id, customer_code) == ('huadeng', 'casdon') else '') + ('-yinhui-layout-v1' if factory_id == 'huaxing' and customer_code == 'yinhui' else '-edu-existing-po-reservation-v4' if factory_id == 'huaxing' and customer_code == 'edu' else '-caixing-mix-price-v1' if factory_id == 'huaxing' and customer_code == 'caixing' else '-jakks-cancel-original-v3' if factory_id == 'huadeng' and customer_code == 'jakks' else ''),
+        "preview_schema_version": PREVIEW_SCHEMA_VERSION + ('-huadeng-source-price-v1' if factory_id == 'huadeng' else '') + ('-goliath-compact-table-v1' if (factory_id, customer_code) == ('huadeng', 'goliath') else '') + ('-casdon-original-sku-v1' if (factory_id, customer_code) == ('huadeng', 'casdon') else '') + ('-yinhui-layout-v1' if factory_id == 'huaxing' and customer_code == 'yinhui' else '-edu-existing-po-reservation-v5' if factory_id == 'huaxing' and customer_code == 'edu' else '-caixing-mix-price-v1' if factory_id == 'huaxing' and customer_code == 'caixing' else '-jakks-cancel-original-v3' if factory_id == 'huadeng' and customer_code == 'jakks' else ''),
         "customer_code": customer_code,
         "factory_id": factory_id,
         "po_file_name": file_names[0] if len(file_names) == 1 else f"{len(file_names)}个文件",

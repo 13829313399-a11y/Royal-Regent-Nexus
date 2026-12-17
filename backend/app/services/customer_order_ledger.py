@@ -662,6 +662,34 @@ def _barter_previous_parser_line(db, row, data, sources, controls, qty):
     return line if _same_named_po_source(db, line, row, sources) else None
 
 
+def _edu_pack_replay_fields(db, row, line, sources, controls):
+    """The same PO can gain or lose a derived case pack when the MO template changes."""
+    from .customer_order_unified import _number, _number_text
+
+    if (line.factory_id, line.customer_code) != ('huaxing', 'edu') or row.get('_edu_source_case_pack'):
+        return set()
+    old = line.data
+    fields = {'units_per_carton', 'carton_count'}
+    for data, options in ((row, controls), (old, old.get('import_controls') or {})):
+        if any(edit.get('row_id') == data.get('id') and edit.get('field') in fields | {'product_no', 'quantity'}
+               for edit in options.get('manual_overrides') or []):
+            return set()
+    blank, filled = (old, row) if row.get('units_per_carton') else (row, old)
+    # A download used as the next input can prove the same pack from the
+    # formal row instead of the MO. Neither source is an edit to the PO.
+    derived = (filled.get('lineage') or {}).get('units_per_carton')
+    if any(blank.get(key) not in (None, '') for key in fields) or derived not in {
+            '同 PO 对应备料行的装箱数', '当前排期同客户合同/PO与货号的唯一装箱数',
+            '当前排期同基础货号唯一装箱数；完整货号仍独立识别'}:
+        return set()
+    pack, qty = _number(filled.get('units_per_carton')), _number(filled.get('quantity'))
+    if (not pack or pack <= 0 or not qty or qty <= 0
+            or _number(filled.get('carton_count')) != _number(_number_text(qty / pack))
+            or not _same_named_po_source(db, line, row, sources, kind='formal')):
+        return set()
+    return fields
+
+
 def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields):
     previous_controls = line.data.get('import_controls') or {}
     if bool(previous_controls.get('ledger_only')) == bool(controls.get('ledger_only')):
@@ -878,6 +906,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         if line and not reconcile_line:
             replay_fields |= _goliath_parser_replay_fields(db, row, line, sources)
             replay_fields |= _disney_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _edu_pack_replay_fields(db, row, line, sources, controls)
             replay_fields |= _maxx_parser_replay_fields(db, row, line, sources)
             replay_fields |= _360_price_reference_replay_fields(db, row, line, sources)
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
@@ -1010,9 +1039,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                          if (factory, customer) == ("huaxing", "buzzbee") else None)
         report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule,
                                 intake_source=intake_source)
-        # The shared online row projection does not move QF groups or debit
-        # the pre-existing ITEM quantities. Download the native schedule.
-        if jakks_legacy_reused or (factory, customer) == ('huaxing', 'seasons'):
+        # Only the native writer preserves QF/MO grouping and new budgets.
+        if jakks_legacy_reused or (factory == 'huaxing' and customer in {'seasons', 'edu'}):
             report["native_output_required"] = True
         schedule_result["schedule_sync"] = report
         schedule_warnings = report["warnings"]
