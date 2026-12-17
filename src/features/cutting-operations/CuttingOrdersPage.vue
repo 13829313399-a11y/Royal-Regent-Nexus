@@ -743,7 +743,9 @@ function status(row: CuttingOrder) {
 .order-filter-control::placeholder { color: var(--muted-foreground); }
 .order-query-button { justify-self: start; }
 .order-ledger-grid { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); }
-.order-ledger-table { min-width: 900px; font-size: 14px; line-height: 20px; }
+.order-ledger-table { table-layout: fixed; min-width: 900px; font-size: 14px; line-height: 20px; }
+.order-ledger-grid .order-ledger-table :is(th, td) { padding-inline: 12px; }
+.order-ledger-table td.cutting-order-product-name { min-width: 0; max-width: none; }
 .order-ledger-table tbody tr:last-child td { border-bottom: 0; }
 .order-ledger-table tbody tr:hover { background: var(--muted); }
 .order-cell-note { margin-top: 6px; color: var(--muted-foreground); font-size: 12px; line-height: 18px; }
