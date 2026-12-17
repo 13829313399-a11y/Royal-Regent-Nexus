@@ -50,6 +50,9 @@ def changes(before, after, *, manual=False):
     for key, label in (("quantity", "数量"), ("carton_rule", "装箱")):
         if before.get(key) != after.get(key):
             result.append(label)
+    if ("packaging_version" in before and "packaging_version" in after
+            and normalized(before["packaging_version"]) != normalized(after["packaging_version"])):
+        result.append("包装版本")
     date_fields = [("customer_due_date", "客户交期")]
     if not manual:
         date_fields.append(("inspection_window", "验货日期"))
@@ -63,7 +66,7 @@ def changes(before, after, *, manual=False):
 
 
 def field_change(label, before, after):
-    field = {"数量": "quantity", "验货日期": "inspection_window", "装箱": "carton_rule",
+    field = {"包装版本": "packaging_version", "数量": "quantity", "验货日期": "inspection_window", "装箱": "carton_rule",
              "客户交期": "customer_due_date", "退单": "section", "排期分区": "section", "取消单余数": "cancel_balance"}[label]
     old, new = before.get(field), after.get(field)
     if field == "section":
@@ -710,11 +713,28 @@ def order_history(db, order):
 
 
 def submission_snapshots(db, factory, order_ids):
+    from fastapi import HTTPException
     from app.services.carton_schedule_read import schedule_read
     if not order_ids:
         return {}
     with schedule_read(db, factory) as read:
         decisions = read.decisions
+        if factory == "huakang-b":
+            from app.services.carton_schedule_summary import for_read
+            effective = for_read(read)
+            # A draft can predate a JP amendment. Check the live source again
+            # under the same factory lock for both single and combined submission.
+            for key in set(read.links) | set(decisions.matches):
+                if not (order_ids.intersection(read.links.get(key, ())) or
+                        order_ids.intersection(decisions.matches.get(key, ()))):
+                    continue
+                if key in effective.jp_holds:
+                    raise HTTPException(409, "原排期已暂停下单，请先核对最新 JP 排期及包装版本")
+                current = effective.good.get(key)
+                if ((key in effective.archived_b_keys and not current) or
+                        (current and current.row.get("huakang_b") and
+                         current.row.get("schedule_section") == "CANCELLED")):
+                    raise HTTPException(409, "原排期已验货或已取消，请先核实原采购，不可直接发送")
         result = defaultdict(list)
         for key, ids in decisions.matches.items():
             if len(ids) == 1 and ids[0] in order_ids and key in decisions.history:

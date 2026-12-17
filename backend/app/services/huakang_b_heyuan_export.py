@@ -9,17 +9,25 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from app.services.huakang_b_justplay import ITEM, MAIN, SECTIONS, SUMMARY, details, native_sheets
+from app.services.huakang_b_justplay import ITEM, MAIN, SECTIONS, SUMMARY, details, is_jp, label, native_sheets
 
 
 def export_heyuan(content: bytes, filename: str) -> bytes:
-    from app.services.carton_procurement_imports import B_SCHEDULE_SCAN_ROWS, MAX_IMPORT_ROWS
+    from app.services.carton_procurement_imports import B_SCHEDULE_SCAN_ROWS, MAX_IMPORT_ROWS, _b_item_header
     try:
         with ZipFile(BytesIO(content)) as archive:
             if sum(info.file_size for info in archive.infolist()) > 200 * 1024**2:
                 raise HTTPException(422, "排期解压后超过 200MB 限制")
         source = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
         try:
+            sheets = source.worksheets
+            if len(sheets) <= 24 and not any(label(sheet.title) == MAIN for sheet in sheets) and any(
+                sheet.sheet_state == "visible" and sheet.title.casefold() == "item表"
+                and _b_item_header(sheet.title, list(sheet.iter_rows(
+                    min_row=1, max_row=4, max_col=64, values_only=True)))
+                for sheet in sheets
+            ):
+                raise HTTPException(422, "文件已有 ITEM 表，无需转换。请选择 Justplay 原表")
             tables = native_sheets(source, include_history=True)
         finally:
             source.close()
@@ -35,6 +43,7 @@ def export_heyuan(content: bytes, filename: str) -> bytes:
                                                if name != "华康B已验货") > MAX_IMPORT_ROWS:
         raise HTTPException(422, "明细超过统一排期可回读范围，请分批导出")
 
+    report_name = "华康B Justplay" if is_jp(tables) else "华康B"
     book = Workbook(write_only=True)
     book.epoch = source.epoch
     styles = {}
@@ -79,7 +88,7 @@ def export_heyuan(content: bytes, filename: str) -> bytes:
             sheet.column_dimensions[get_column_letter(index)].width = 24 if index == 1 else width
         sheet.merged_cells.add("A1:H1")
         sheet.merged_cells.add("A2:M2")
-        heading = [f"{title} ｜ 华康B Justplay · 河源业务统一排期"] + [None] * (len(headers) - 1)
+        heading = [f"{title} ｜ {report_name} · 河源业务统一排期"] + [None] * (len(headers) - 1)
         if prices:
             heading[13] = "汇率（港币/美元）"
             sheet.merged_cells.add("N1:O1")

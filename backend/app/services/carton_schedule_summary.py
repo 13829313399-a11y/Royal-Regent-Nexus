@@ -75,6 +75,7 @@ class Source:
 class EffectiveSchedule:
     def __init__(self, read):
         self.missing_reviews = {}
+        self.jp_holds = {}
         self.good = {}
         self.conflicts = {}
         self.review_barriers = {}
@@ -115,6 +116,12 @@ class EffectiveSchedule:
             day = summary_object(data, "schedule_coverage").get("as_of_date")
             version = Version(day if isinstance(day, str) else None, sync_time(business.get("received_at")))
             if data.get("huakang_b_format") and batch.factory_id == "huakang-b" and owner:
+                for key, reason in data.get("jp_holds", {}).items():
+                    prior = self.good.get(key)
+                    if (prior and self.customer_code(prior.row) == owner and
+                            not (key in watermarks and version.predates(watermarks[key]))):
+                        self.jp_holds[key] = reason
+                        watermarks[key] = version
                 for row in data.get("huakang_b_terminal_rows", ()):
                     key = identity({**row, "schedule_customer_code": owner})
                     watermark = watermarks.get(key)
@@ -122,6 +129,7 @@ class EffectiveSchedule:
                         continue
                     if key in self.conflicts or key in self.other_types:
                         continue
+                    self.jp_holds.pop(key, None)
                     self.archived_b_keys.add(key)
                     prior = self.good.get(key)
                     if prior and prior.row.get("schedule_section") == "PENDING":
@@ -195,6 +203,7 @@ class EffectiveSchedule:
                     elif before["section"] == after["section"]:
                         source.before, source.difference, source.previous_source = prior.before, prior.difference, prior.previous_source
                 self.accepted.add((batch.id, key, point(row)))
+                self.jp_holds.pop(key, None)
                 self.good[key] = source
                 self.conflicts.pop(key, None)
                 self.other_types.pop(key, None)
@@ -235,6 +244,8 @@ class EffectiveSchedule:
         return key in self.conflicts or key in self.other_types
 
     def missing_hold(self, row, batch_id, *, display=False):
+        if self.key(row) in self.jp_holds:
+            return True
         if not self.missing_reviews:
             return False
         review = self.missing_reviews.get(identity(row))
@@ -245,7 +256,7 @@ class EffectiveSchedule:
 
     def guard(self, row, batch_id):
         if self.missing_hold(row, batch_id):
-            raise HTTPException(409, "最新全量排期缺失此来源，需核实后再下单或标记")
+            raise HTTPException(409, self.jp_holds.get(self.key(row)) or "最新全量排期缺失此来源，需核实后再下单或标记")
         key = self.key(row)
         current = self.good.get(key)
         if not current or self.blocked(key):
@@ -615,7 +626,8 @@ def classified(effective, context):
         if can_order and linked:
             queue, label, needs_attention = "ATTENTION", "原采购单关联待核对", True
         if missing_hold:
-            queue, label, can_order, needs_attention = "ATTENTION", "全量排期缺行，暂停下单", False, True
+            reason = effective.jp_holds.get(effective.key(row))
+            queue, label, can_order, needs_attention = "ATTENTION", reason or "全量排期缺行，暂停下单", False, True
         if (decision or {}).get("cancellation_placement") and not linked:
             previous = context.archived_orders.get(decision.get("order_id"))
             if previous:
