@@ -829,3 +829,64 @@ def test_jp_full_report_holds_old_demand_and_recovers(monkeypatch, tmp_path):
         released = client.post(f"{BASE}/orders/{draft['order_no']}/submit-supplier",
                                json={**FACTORY, "expected_revision": draft["revision"]})
         assert released.status_code == 200, released.text
+
+
+@pytest.mark.parametrize("unified", [False, True])
+def test_jp_report_converts_numbered_enquiry_once_on_business_confirmation(monkeypatch, tmp_path, unified):
+    from openpyxl import load_workbook
+    import test_molding_sample_api as auth
+
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.models.huakang_b_jp import JPExport
+        from app.services import carton_file_jobs
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        customer(client, "JP", "JP")
+        with SessionLocal() as db:
+            JPExport.__table__.create(db.connection(), checkfirst=True)
+            db.add(JPExport(id="historical", factory_id="huakang-b", actor="sales",
+                first_number=9999, last_number=10000, request_hash="old", created_at="2026-11-12T01:02:03",
+                content=b"original", data={"prefix": "0126", "rows": [
+                    {"qty": "0"}, {"customer_po": "PO-OLD", "qty": "50", "item_t": "ROOT"}]}))
+            db.commit()
+
+        url = "/api/customer-order-ledger/lines"
+        number = "0126-10000"
+
+        def current():
+            result = client.get(url, params={**FACTORY, "jp_enquiries": "include", "q": number}).json()
+            assert result["total"] == 1
+            return result["items"][0]
+
+        book = load_workbook(BytesIO(jp_report()))
+        book["华康B"]["A5"] = number
+        book["华康B"]["C5"] = book["华康B"]["E5"] = number
+        for day, stage in (("11", "确认单"), ("12", "正单")):
+            book["华康B"]["W5"] = stage
+            data = BytesIO()
+            book.save(data)
+            source = data.getvalue()
+            if unified:
+                from app.services.huakang_b_heyuan_export import export_heyuan
+                source = export_heyuan(source, "original.xlsx")
+            first = start(client, source, "business", "2026-12-" + day)
+            assert current()["status"] == "enquiry"  # preview alone never converts
+            confirm(client, *first)
+            row = current()
+            assert row["jp_schedule"]["stage"] == stage
+            if stage == "确认单":
+                assert row["status"] == "enquiry"
+                continue
+            assert row["jp_converted"] and row["quantity"] == "60"
+            again = start(client, source, "business", "2026-12-" + day)
+            counts = confirm(client, *again)["preview"]["ledger"]
+            assert counts["created"] == counts["updated"] == 0
+            assert current() == row
+            detail = client.get(url + "/" + row["id"], params=FACTORY).json()
+            assert len(detail["versions"]) == 1
+            assert detail["jp_enquiry"]["data"]["po_no"] == "PO-OLD"
+            assert detail["jp_enquiry"]["quantity"] == "50"
+            pending = client.get(url, params={**FACTORY, "jp_enquiries": "only"}).json()
+            assert [item["reference_no"] for item in pending["items"]] == ["0126-9999"]

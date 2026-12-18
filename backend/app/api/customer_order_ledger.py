@@ -355,7 +355,13 @@ def list_lines(factory_id: str, customer_code: str = "", view: Literal["all", "u
 @router.get("/lines/{line_id}")
 def line_detail(line_id: str, factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
-    return ledger.detail(db, ledger.get_line(db, factory_id, line_id))
+    line = ledger.get_line(db, factory_id, line_id)
+    detail = ledger.detail(db, line)
+    if _can_read_jp_enquiries(current_user, factory_id) and inspect(db.connection()).has_table("jp_intake_exports"):
+        from app.services.huakang_b_jp import ledger as jp
+        if original := jp.original_enquiry(db, line):
+            detail["jp_enquiry"] = original
+    return detail
 
 
 @router.get("/sources/{source_id}")

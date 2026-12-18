@@ -79,6 +79,35 @@ describe('CustomerOrderLedger', () => {
     wrapper.unmount()
   })
 
+  it('shows the original JP record inside its single converted order without overwriting formal values', async () => {
+    const order = { ...line, factory_id: 'huakang-b', reference_no: '0126-21615', jp_converted: true }
+    const original = {
+      status: 'enquiry', customer_name: '问单客户', created_at: '2026-10-13T11:22:33',
+      data: { order_number: order.reference_no, po_no: '000112', quantity: '648', unit_price_hkd: '0', private: 'secret' },
+      jp_schedule: { stage: '正单', as_of: '2026-12-15' },
+    }
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true })
+    api.list.mockResolvedValue({ items: [order], total: 1, customers: [] })
+    api.detail.mockResolvedValue({ line: order, jp_enquiry: original, versions: [], sources: [], dispatches: [], shipments: [] })
+    const wrapper = mount(CustomerOrderLedger, { props: { factoryId: 'huakang-b', factoryName: '华康 B' } })
+    await flushPromises()
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.text()).toContain('问单已转正')
+    expect(rows[0]!.findAll('td')[3]!.text()).toBe(order.quantity)
+    await rows[0]!.get('button').trigger('click')
+    await flushPromises()
+    const panel = wrapper.get('[role="dialog"] details')
+    expect(panel.get('summary').text()).toContain('原 JP 问单 · 0126-21615')
+    expect(panel.text()).toContain('2026-12-15 排期显示「正单」')
+    expect(panel.text()).toContain('客户 P/O000112')
+    expect(panel.text()).toContain('订单数量648')
+    expect(panel.text()).toContain('单价（HKD）0')
+    expect(panel.text()).not.toContain('secret')
+    expect(panel.findAll('input,button')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
   it('shows saved CNY money with currency labels and its source evidence', async () => {
     const wrapper = mountLedger()
     api.detail.mockResolvedValue({ line: { ...line, customer_code: 'zuru', data: {

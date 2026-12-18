@@ -18,7 +18,14 @@ export interface CustomerOrderLedgerCapabilities {
   inbox_receive: boolean
 }
 
+interface JpScheduleStage {
+  stage: string
+  as_of: string
+}
+
 export interface CustomerOrderLedgerLine {
+  jp_converted?: boolean
+  jp_schedule?: JpScheduleStage
   id: string
   factory_id: string
   customer_code: string
@@ -41,6 +48,8 @@ export interface JpEnquiryLedgerLine extends Pick<CustomerOrderLedgerLine,
   'id' | 'factory_id' | 'customer_code' | 'customer_name' | 'reference_no' | 'product_no' |
   'quantity' | 'created_at' | 'updated_at'> {
   status: 'enquiry'
+  jp_conflict?: boolean
+  jp_schedule?: JpScheduleStage
   data: Record<string, string>
 }
 
@@ -55,6 +64,7 @@ export interface CustomerOrderLedgerList {
 }
 
 export interface CustomerOrderLedgerDetail {
+  jp_enquiry?: JpEnquiryLedgerLine
   line: CustomerOrderLedgerLine
   versions: Array<{ version: number; data: Record<string, unknown>; reason: string; actor: string; created_at: string }>
   dispatches: Array<{ id: string; recipient: string; version: number; status: 'sent' | 'received'; created_at: string; received_at: string | null; received_by: string | null }>

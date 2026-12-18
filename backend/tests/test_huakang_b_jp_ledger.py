@@ -1,10 +1,12 @@
 """Enquiry ledger is read-only and has no production/shipment side effects."""
 from dataclasses import replace
+import json
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.dialects import postgresql
 from app.api.customer_order_ledger import router
+from app.models.carton_procurement import CartonAuditEvent, CartonImportBatch
 from app.models.customer_order_ledger import OrderLedgerLine as Line
 from app.services.huakang_b_jp import ledger
 from app.models.huakang_b_jp import JPExport
@@ -108,3 +110,121 @@ def test_enquiries_require_sales_read_even_in_compatibility_modes(client, db, mo
         assert response.status_code == 403 or (response.status_code == 200 and response.json()["total"] == 0)
         caps = client.get(URL.removesuffix("lines") + "capabilities", params={"factory_id": "huakang-b"})
         assert not caps.json()["jp_enquiries"]
+
+
+def receipt(db, number, *, stage="正单", origin="business", digest="report", event_id="receipt"):
+    for table in (CartonAuditEvent.__table__, CartonImportBatch.__table__):
+        table.create(db.connection(), checkfirst=True)
+    batch_id = 'batch-' + digest
+    if not db.get(CartonImportBatch, batch_id):
+        db.add(CartonImportBatch(id=batch_id, factory_id="huakang-b", original_filename="test.xlsx",
+            source_sha256=digest, imported_by="u", created_at="2026-12-15", import_type="WEEKLY_SCHEDULE",
+            parse_summary_json=json.dumps({"rows": [{"source_reference": number, "order_type": stage}]})))
+    data = dict(origin=origin, jp_customer="Just Play", ledger={"created": 1}, as_of_date="2026-12-15",
+                batches=[dict(customer_code="JP-account", batch_id=batch_id)])
+    db.add(CartonAuditEvent(id=event_id, factory_id="huakang-b", event_type="HUAKANG_B_SCHEDULE_IMPORTED",
+        entity_type="huakang_b_schedule", entity_id=digest, detail_json=json.dumps(data),
+        created_at="2026-12-15", actor_user_id="u"))
+    db.commit()
+
+
+def formal(number, key="formal", *, code="JP-account", factory="huakang-b", digest="report"):
+    return Line(id=key, factory_id=factory, customer_code=code, customer_name="Just Play",
+                identity_key=key, reference_no=number, product_no="SKU-" + key, quantity=720,
+                data=dict(import_controls={"huakang_b_archive": digest}, source_kind="formal",
+                          item_sheet_name="华康B", po_no="NEW", unit_price_hkd="88"),
+                created_at="2026-12-15 09:10:11", updated_at="2026-12-15 09:10:11")
+
+
+def test_jp_number_joins_once_and_keeps_the_original_read_only(client, db, monkeypatch):
+    client.test_app.include_router(router)
+    install(db)
+    saved, book, _ = generate(client, mail())
+    number = book.active["A2"].value
+    original, = client.get(URL, params=SCOPE).json()["items"]
+    assert original["data"]["order_number"] == number
+    old = db.get(JPExport, saved["id"]).content
+    receipt(db, number, stage="确认单", digest="pre", event_id="before")
+    pending, = client.get(URL, params=SCOPE).json()["items"]
+    assert pending["status"] == "enquiry" and pending["jp_schedule"]["stage"] == "确认单"
+    receipt(db, number)
+    receipt(db, number, event_id="retry")
+    db.add(formal(number))
+    db.commit()
+    for term in ("", number, "NEW", original["data"]["po_no"], original["data"]["long_code"]):
+        result = client.get(URL, params={**SCOPE, "q": term, "page_size": 1}).json()
+        assert result["total"] == 1
+        item, = result["items"]
+        assert item["id"] == "formal" and item["jp_converted"] and item["quantity"] == "720"
+        assert item["data"]["unit_price_hkd"] == "88"
+    assert client.get(URL, params={**SCOPE, "jp_enquiries": "only"}).json()["total"] == 0
+    detail = client.get(URL + "/formal", params=SCOPE).json()
+    assert detail["jp_enquiry"]["data"] == original["data"]
+    assert detail["jp_enquiry"]["quantity"] == "648"
+    assert "jp_enquiry" not in detail["line"]["data"]
+    assert db.get(JPExport, saved["id"]).content == old
+    assert db.scalar(select(func.count()).select_from(Line)) == 1
+    monkeypatch.setattr(business_authz.settings, "authz_mode", "legacy")
+    other = user(["read"], factory="huakang-b", department="warehouse")
+    client.test_app.dependency_overrides[get_current_user] = lambda: other
+    response = client.get(URL + "/formal", params=SCOPE)
+    assert response.status_code == 403 or (response.status_code == 200 and "jp_enquiry" not in response.json())
+
+
+def test_same_number_outside_confirmed_jp_scope_or_with_multiple_products(client, db):
+    client.test_app.include_router(router)
+    install(db)
+    _, book, _ = generate(client, mail())
+    number = book.active["A2"].value
+    receipt(db, number, origin="warehouse", digest="stock", event_id="warehouse")
+    receipt(db, number)
+    fallback = formal(number, "po-only")
+    fallback.data.update(item_sheet_name="ITEM表", id="ITEM-12", po_no="０１２６－２１６１５")
+    batch = db.get(CartonImportBatch, "batch-report")
+    batch.parse_summary_json = json.dumps({"rows": [
+        dict(source_sheet="ITEM表", source_row=12, source_reference="", order_type="正单", schedule_section="PENDING"),
+        dict(source_sheet="ITEM表", source_row=13, source_reference=number, order_type="正单", schedule_section="PENDING"),
+    ]})
+    db.add_all([formal(number, "stock", digest="stock"), formal(number, "other", code="other"),
+                formal(number, "other-factory", factory="huaxing"), fallback])
+    db.commit()
+    assert client.get(URL, params=SCOPE).json()["total"] == 4
+    assert client.get(URL, params={**SCOPE, "jp_enquiries": "only"}).json()["total"] == 1
+    db.add_all([formal(number, "first"), formal(number, "second")])
+    db.commit()
+    assert client.get(URL, params=SCOPE).json()["total"] == 6
+    # A filter should not turn an ambiguous number into a unique match.
+    row, = client.get(URL, params={**SCOPE, "q": "0117978388"}).json()["items"]
+    assert row["jp_conflict"] and row["status"] == "enquiry"
+    assert "jp_enquiry" not in client.get(URL + "/first", params=SCOPE).json()
+
+
+def test_unified_item_uses_original_so_when_po_and_contract_are_identical(client, db):
+    client.test_app.include_router(router)
+    install(db)
+    _, book, _ = generate(client, mail())
+    number = book.active["A2"].value
+    receipt(db, number)
+    line = formal(number)
+    line.data.update(item_sheet_name="ITEM表", id="ITEM-9", po_no=number, contract_no=number)
+    db.add(line)
+    batch = db.get(CartonImportBatch, "batch-report")
+    batch.parse_summary_json = json.dumps({"rows": [
+        dict(source_sheet="ITEM表", source_row=9, source_reference=number, order_type="正单", schedule_section="PENDING")
+    ]})
+    db.commit()
+    item, = client.get(URL, params=SCOPE).json()["items"]
+    assert item["jp_converted"] and item["id"] == "formal"
+    assert client.get(URL + "/formal", params=SCOPE).json()["jp_enquiry"]["reference_no"] == number
+
+
+def test_unnumbered_enquiry_does_not_match_on_po_even_if_it_looks_like_an_so(client, db):
+    client.test_app.include_router(router)
+    number = "0126-21615"
+    generate(client, mail(body(po=number)))
+    receipt(db, number)
+    db.add(formal(number))
+    db.commit()
+    result = client.get(URL, params={**SCOPE, "q": number}).json()
+    assert result["total"] == 2
+    assert all("jp_converted" not in item for item in result["items"])

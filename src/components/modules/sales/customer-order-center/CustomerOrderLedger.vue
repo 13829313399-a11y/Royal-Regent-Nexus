@@ -12,6 +12,7 @@ import {
 } from '@/api/customerOrderLedger'
 import { customerOrderHistoryApi } from '@/api/customerOrderHistory'
 import CartonHuakangBScheduleDialog from '@/components/CartonHuakangBScheduleDialog.vue'
+import JpEnquiryFields from './JpEnquiryFields.vue'
 import CustomerOrderHistoryImport from './CustomerOrderHistoryImport.vue'
 import { getApiErrorMessage } from '@/lib/http'
 import type { FeedbackContext } from '@/api/moduleFeedback'
@@ -105,13 +106,11 @@ const INTERNAL_DATA_FIELDS = new Set([
   'source_po_file_name', 'received_date', 'input_template', 'target_template', 'item_sheet_name', 'recheck_notice', 'history_migration', 'history_fields', 'history_review',
 ])
 
-const enquiryHeaders = {
-  order_number: '问单编号', po_no: '客户 P/O', received_date: '来单日期',
-  parent_product_no: '母货号', child_product_no: '子货号', customs_item: '报关货号',
-  long_code: '长货号', product_name: '产品名称', product_version: '版本',
-  quantity: '订单数量', units_per_carton: '装箱数', unit_price_hkd: '单价（HKD）',
-  requested_ship_date: '客户要求交期（截数期）', planned_inspection_date: '验货日期（行 Q 期）',
-  country: '国家', merchandiser: '跟单员', note: '备注',
+function enquiryLabel(line: JpEnquiryLedgerLine) {
+  if (line.jp_conflict) return 'JP 问单 · 同号多条待核对'
+  const stage = line.jp_schedule?.stage
+  if (stage === '确认单') return 'JP 确认单'
+  return stage && stage !== '问单' ? `JP 问单 · 排期${stage}` : 'JP 问单'
 }
 
 function resetForFactory() {
@@ -559,7 +558,7 @@ onBeforeUnmount(() => {
       <div>
         <p class="ledger__eyebrow">订单事实台账</p>
         <h2>{{ title }}</h2>
-        <p v-if="showEnquiries">全部客户下可查询正式订单和已生成的 JP 问单。问单缺失的字段显示为“—”，不计入走货。</p>
+        <p v-if="showEnquiries">按订单编号关联 JP 问单。转正后只列正单，可在详情查看原问单。「仅 JP 问单」显示未关联正单的记录。</p>
         <p v-else>{{ displayMode === 'schedule' ? '仅展示本厂各客户订单的公共字段、发送状态和走货数量。' : '显示本厂已保存的订单、版本、发送和业务人员凭出货单确认的分批走货记录。' }}</p>
       </div>
       <div class="ledger__header-actions">
@@ -588,14 +587,14 @@ onBeforeUnmount(() => {
         <tbody>
           <template v-for="line in displayLines" :key="line.id">
             <tr v-if="line.status === 'enquiry'">
-              <td>{{ line.customer_name || '—' }}<div class="ledger__enquiry-mobile">JP 问单</div></td>
+              <td>{{ line.customer_name || '—' }}<div class="ledger__enquiry-mobile">{{ enquiryLabel(line) }}</div></td>
               <td class="mono">{{ line.reference_no || '—' }}<div v-if="line.data.order_number && line.data.po_no" class="ledger__muted">{{ line.data.po_no }}</div></td>
               <td class="mono">{{ line.product_no || '—' }}</td>
               <td>{{ line.quantity || '—' }}</td><td>{{ line.data.requested_ship_date || '—' }}</td>
-              <td>—</td><td>—</td><td><strong>JP 问单</strong></td><td>—</td><td>—</td>
+              <td>—</td><td>—</td><td><strong>{{ enquiryLabel(line) }}</strong></td><td>—</td><td>—</td>
               <td><button type="button" class="ledger__link" @click="showEnquiry(line)">详情</button></td>
             </tr>
-            <tr v-else><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}</td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
+            <tr v-else><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}<div v-if="showEnquiries && line.jp_converted" class="ledger__muted">问单已转正</div></td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
           </template>
           <tr v-if="!loading && displayLines.length === 0"><td colspan="11">当前筛选范围没有订单记录。</td></tr>
         </tbody>
@@ -615,18 +614,15 @@ onBeforeUnmount(() => {
         <p v-else-if="!selected && actionError" class="ledger__message">{{ actionError }}</p>
         <template v-else-if="enquiryDetail">
           <h3>JP 问单详情</h3>
-          <p class="ledger__muted">来自华康 B 已生成的问单，缺失字段显示为“—”。</p>
-          <p v-if="enquiryDetail.data.unit_price_hkd" class="ledger__recheck">问单单价待核对，正式订单价格另行确认。</p>
-          <dl>
-            <dt>客户</dt><dd>{{ enquiryDetail.customer_name || '—' }}</dd>
-            <template v-for="(label, key) in enquiryHeaders" :key="key">
-              <dt>{{ label }}</dt><dd>{{ enquiryDetail.data[key] || '—' }}</dd>
-            </template>
-          </dl>
+          <JpEnquiryFields :enquiry="enquiryDetail" />
         </template>
         <template v-else-if="selected">
           <h3>{{ selected.line.customer_name || selected.line.customer_code }} · {{ selected.line.product_no }}</h3>
           <p class="ledger__muted">参考号 {{ selected.line.reference_no }} · V{{ selected.line.version }} · 修订 {{ selected.line.revision }}</p>
+          <details v-if="showEnquiries && selected.jp_enquiry" class="ledger__details">
+            <summary>原 JP 问单 · {{ selected.jp_enquiry.data.order_number }}</summary>
+            <JpEnquiryFields :enquiry="selected.jp_enquiry" original />
+          </details>
           <button v-if="!localOnly" type="button" class="ledger__button" @click="emit('feedback', { page: '订单详情', section: displayMode === 'schedule' ? 'schedule' : 'ledger', order_id: selected.line.id, customer_code: selected.line.customer_code, order_reference: selected.line.reference_no, product_no: selected.line.product_no, error_message: actionError.slice(0, 1000) || undefined })">反馈此订单的问题</button>
           <p v-if="actionError" class="ledger__message">{{ actionError }}</p>
           <button v-if="actionError" type="button" class="ledger__button" :disabled="actionBusy || detailLoading" @click="openDetail({ id: selected.line.id })">刷新订单详情后核对</button>
