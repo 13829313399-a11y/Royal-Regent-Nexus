@@ -19,6 +19,7 @@ from app.models.carton_procurement import CartonOrder, CartonCustomer, CartonImp
 from app.models.carton_master import CartonMasterRecord
 from app.schemas.carton_procurement import CartonExceptionOut
 from app.services import carton_procurement as core, carton_order_split
+from app.services.carton_import_batches import trial_schedule_ids
 from app.services.carton_schedule_decisions import PLACED, row_dates
 from app.services.carton_schedule_business_evidence import (
     confirmed_split, mother_stock, order_key, split_candidates, template_example,
@@ -449,11 +450,11 @@ def read_context(db, factory):
     return Context(factory, orders, customers, state, rules, core.business_now().date(), db=db), orders
 
 
-def active_batches(read):
+def active_batches(read, trial_ids):
     # The first audit row per batch has the maximum import sequence.
     seen = set()
     for batch, _ in read.ordered_entries:
-        if batch.status == "REJECTED" or batch.id in seen:
+        if batch.status == "REJECTED" or batch.id in seen or batch.id in trial_ids:
             continue
         seen.add(batch.id)
         yield dict(id=batch.id, factory_id=batch.factory_id, status=batch.status,
@@ -467,10 +468,11 @@ def read_alerts(db, factory, *, include_weekly=False):
 
     with schedule_read(db, factory) as read:
         context, orders = read_context(db, factory)
+        trial_ids = trial_schedule_ids(db, factory)
         # Resolved schedule exceptions still belong in the historical alert view.
         # Other exception kinds only contribute to the open count and previews.
         query = select(*(getattr(CartonException, key) for key in CartonExceptionOut.model_fields)).where(
-            CartonException.factory_id == factory, core._visible_exception(),
+            CartonException.factory_id == factory, core._visible_exception(trial_ids),
             or_(CartonException.status.in_(("OPEN", "IN_PROGRESS")),
                 and_(CartonException.source_type == "WEEKLY_SCHEDULE", CartonException.category.in_(SCHEDULE_ALERT_CATEGORIES))),
         ).order_by(CartonException.created_at.desc(), CartonException.id.desc())
@@ -479,7 +481,7 @@ def read_alerts(db, factory, *, include_weekly=False):
         effective = for_read(read) if include_weekly or factory == "huakang-b" else None
         if include_weekly:
             context.schedule_queue = displayed(effective, context, read.references)
-        return context, orders, exceptions, build_alerts(context, active_batches(read), exceptions, effective=effective)
+        return context, orders, exceptions, build_alerts(context, active_batches(read, trial_ids), exceptions, effective=effective)
 
 
 def text_matches(values, search):

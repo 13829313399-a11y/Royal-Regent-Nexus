@@ -12,7 +12,7 @@ from app.models.carton_procurement import (
     CartonOrderLine, CartonReceipt,
 )
 from app.schemas.carton_procurement import CartonDashboardOut
-from app.services.carton_import_batches import _visible_exception
+from app.services.carton_import_batches import _visible_exception, trial_schedule_ids
 from app.services.carton_procurement_shared import quantity, require_carton_factory
 
 
@@ -50,7 +50,7 @@ def dashboard(db: Session, factory_id: str) -> CartonDashboardOut:
         select(func.count()).select_from(CartonException).where(
             CartonException.factory_id == factory_id,
             CartonException.status.in_(("OPEN", "IN_PROGRESS")),
-            _visible_exception(),
+            _visible_exception(trial_schedule_ids(db, factory_id)),
         )
     ) or 0
     if open_exception_count and factory_id == "huakang-a":
